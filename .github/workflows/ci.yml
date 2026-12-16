@@ -223,6 +223,9 @@ jobs:
       - name: Check session usage boundary
         run: ./scripts/check-session-usage-boundary.sh
 
+      - name: Check task snapshot boundary
+        run: ./scripts/check-task-snapshot-boundary.sh
+
       - name: Check child environment boundary
         run: ./scripts/check-child-env-boundary.sh
 
@@ -330,7 +333,7 @@ jobs:
           python3 -m unittest "${modules[@]}"
 
       - name: Test benchmark scripts
-        run: python3 -m unittest benchmarks.shell_command_overhead_test benchmarks.mcp_tools_ready_test benchmarks.first_frame_test benchmarks.check_budgets_test benchmarks.ps_deadline_test benchmarks.session_list_pages_test benchmarks.startup_saved_sessions_test
+        run: python3 -m unittest benchmarks.shell_command_overhead_test benchmarks.mcp_tools_ready_test benchmarks.first_frame_test benchmarks.check_budgets_test benchmarks.ps_deadline_test benchmarks.session_list_pages_test benchmarks.startup_saved_sessions_test benchmarks.agent_capacity_test benchmarks.long_turn_memory_test
 
       - name: Test the zig skill's scripts and examples
         run: python3 -m unittest discover -s .fx/skills/zig/scripts
@@ -428,8 +431,19 @@ jobs:
       - name: Model-check live steering and its planted bugs
         run: TLA2TOOLS_JAR="$RUNNER_TEMP/tla2tools.jar" tests/tla/live_steering/check.sh
 
+      - name: Model-check the Fast Talker attempts and their planted bugs
+        run: TLA2TOOLS_JAR="$RUNNER_TEMP/tla2tools.jar" tests/tla/talker/check.sh
+
       - name: Model-check who billed each request of a session and its planted bugs
         run: TLA2TOOLS_JAR="$RUNNER_TEMP/tla2tools.jar" tests/tla/session_usage/check.sh
+      - name: Model-check confirmed Gateway charges and their planted bugs
+        run: TLA2TOOLS_JAR="$RUNNER_TEMP/tla2tools.jar" tests/tla/gateway_charge/check.sh
+
+      - name: Model-check the task snapshot and its planted bugs
+        run: TLA2TOOLS_JAR="$RUNNER_TEMP/tla2tools.jar" tests/tla/task_snapshot/check.sh
+
+      - name: Model-check when a chat's worker thread starts and its planted bugs
+        run: TLA2TOOLS_JAR="$RUNNER_TEMP/tla2tools.jar" tests/tla/agents/check.sh
       - name: Model-check one turn with user hooks and its planted bugs
         run: TLA2TOOLS_JAR="$RUNNER_TEMP/tla2tools.jar" tests/tla/hooks/check.sh
 
@@ -462,8 +476,25 @@ jobs:
       - name: Walk the live steering module along its model
         run: TLA2TOOLS_JAR="$RUNNER_TEMP/tla2tools.jar" bun tests/tla/drivers/live_steering/driver.ts --self-check
 
+      - name: Walk the Fast Talker attempts and live steering along their model
+        run: TLA2TOOLS_JAR="$RUNNER_TEMP/tla2tools.jar" bun tests/tla/drivers/talker/driver.ts
+
+      - name: Walk the Fast Talker route on the Codex and Grok serializers along its model
+        run: TLA2TOOLS_JAR="$RUNNER_TEMP/tla2tools.jar" bun tests/tla/drivers/talker/connection.ts
+
+      - name: Walk the Fast Talker route on the Google adapter along its model
+        run: TLA2TOOLS_JAR="$RUNNER_TEMP/tla2tools.jar" bun tests/tla/drivers/talker/google.ts
+
+      - name: Walk the Fast Talker route on a custom connection along its model
+        run: TLA2TOOLS_JAR="$RUNNER_TEMP/tla2tools.jar" bun tests/tla/drivers/talker/custom.ts
+
       - name: Walk the session usage record along its model
         run: TLA2TOOLS_JAR="$RUNNER_TEMP/tla2tools.jar" bun tests/tla/drivers/session_usage/walk.ts --self-check
+
+      - name: Walk the Gateway charge decoder along its model
+        run: TLA2TOOLS_JAR="$RUNNER_TEMP/tla2tools.jar" bun tests/tla/drivers/gateway_charge/walk.ts --self-check
+      - name: Walk the task snapshot board along its model
+        run: TLA2TOOLS_JAR="$RUNNER_TEMP/tla2tools.jar" bun tests/tla/drivers/task_snapshot/driver.ts --self-check
 
       - name: Save Zig cache
         uses: ./.github/actions/save-zig-cache
@@ -533,6 +564,9 @@ jobs:
       - name: Walk the TUI's close paths along their model
         run: TLA2TOOLS_JAR="$RUNNER_TEMP/tla2tools.jar" bun test ./tests/tla/drivers/tui_close/
 
+      - name: Walk the TUI's chats and their worker threads along their model
+        run: TLA2TOOLS_JAR="$RUNNER_TEMP/tla2tools.jar" bun test ./tests/tla/drivers/agents/
+
       - name: Walk the TUI's paced reveal along its trace model
         run: TLA2TOOLS_JAR="$RUNNER_TEMP/tla2tools.jar" bun test ./tests/tla/drivers/assistant_stream/paced-trace.test.ts
 
@@ -580,6 +614,9 @@ jobs:
 
       - name: Smoke test fresh binary
         run: scripts/smoke-binary.sh zig-out/bin/fx
+
+      - name: Check the binary's static thread-local storage
+        run: python3 -m scripts.check_static_tls zig-out/bin/fx
 
       - name: Share the binary with E2E jobs
         uses: actions/upload-artifact@v4
@@ -1556,16 +1593,19 @@ jobs:
           scripts/download-tla2tools.sh "$jar"
           TLA2TOOLS_JAR="$jar" tests/tla/transcript_window/check.sh --ci
 
-  # The subagent steering, stop-then-message, main-mail and wait-nudge models,
-  # the turn cancel model, the session-write, live sessions, and accepted-input
-  # models, and the drivers that run a built fx along them. Only the design
-  # configs and the session witnesses run here; the planted bugs, simulations,
-  # and fx's old defects stay local (each check.sh with no arguments): they
-  # measure the checks, not the code.
+  # The subagent models in tests/tla/subagent/ (steering, stop-then-message,
+  # main-mail, wait-nudge, and the others), the turn cancel model in
+  # tests/tla/turn_cancel/, the session-write, live sessions, and
+  # accepted-input models in tests/tla/session/, the submit gate models in
+  # tests/tla/submit_gate/, and the drivers that run a built fx along them.
+  # Only the design configs and the session witnesses run here; the planted
+  # bugs, simulations, and fx's old defects stay local (each check.sh with no
+  # arguments): they measure the checks, not the code.
   # The check.sh scripts run only TLC and start no fx, so they do not wait for
   # the build job; the drivers job does. The subagent configs are split across
   # two jobs by their run time: the four deep ones take about 14 minutes on
-  # main, the rest with turn cancel and the session models about 10.
+  # main, the rest with turn cancel, the session models, and the submit gate
+  # about 10.
   tla-subagent-deep:
     name: TLA+ subagent deep models
     if: ${{ !inputs.dev_gate }}
@@ -1599,7 +1639,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         if: needs.ci-need.outputs.subagent == 'true'
-      - name: Model-check subagent messages, turn cancel, session writes, live sessions, and accepted input
+      - name: Model-check subagent messages, turn cancel, session writes, live sessions, accepted input, and the submit gate
         if: needs.ci-need.outputs.subagent == 'true'
         run: |
           set -euo pipefail
@@ -1609,6 +1649,7 @@ jobs:
           tests/tla/subagent/check.sh steer-queue stop-message main-mail main-mail-acp main-mail-handoff quiet-relay wait-nudge turn-stop view-waits-design-a view-waits-chart question-route
           tests/tla/turn_cancel/check.sh design-a design-b full-today full-reserved
           tests/tla/session/check.sh session-write session-write-witness-added-during-write session-write-witness-waits session-write-witness-relisted live-holds live-simulate live-witness-stale live-witness-idle-parent live-witness-open-fails-on-scan accepted-design-a accepted-design-a2 accepted-design-b
+          tests/tla/submit_gate/check.sh design design-held-starts record-design
 
   tla-subagent-drivers:
     name: TLA+ subagent and session-write drivers
@@ -2015,6 +2056,7 @@ jobs:
           scripts=(
             benchmarks/startup.sh
             scripts/check-agents-boundary.sh
+            scripts/check-architecture-ratchet.sh
             scripts/check-capability-resolver-boundary.sh
             scripts/check-child-env-boundary.sh
             scripts/check-compactor-boundary.sh
@@ -2034,6 +2076,7 @@ jobs:
             scripts/check-session-log-writer-boundary.sh
             scripts/check-session-store-boundary.sh
             scripts/check-session-usage-boundary.sh
+            scripts/check-task-snapshot-boundary.sh
             scripts/check-team-readiness-boundary.sh
             scripts/check-thread-start-boundary.sh
             scripts/check-tmux-door-boundary.sh
@@ -2063,9 +2106,11 @@ jobs:
             tests/tla/acp/check.sh
             tests/tla/acp_eof/check.sh
             tests/tla/agent_runtime/check.sh
+            tests/tla/agents/check.sh
             tests/tla/cli_hangup/check.sh
             tests/tla/compaction_progress/check.sh
             tests/tla/configured_provider/check.sh
+            tests/tla/gateway_charge/check.sh
             tests/tla/gateway_open/check.sh
             tests/tla/hooks/check.sh
             tests/tla/live_steering/check.sh
@@ -2078,6 +2123,9 @@ jobs:
             tests/tla/session_title/check.sh
             tests/tla/session_usage/check.sh
             tests/tla/subagent/check.sh
+            tests/tla/submit_gate/check.sh
+            tests/tla/talker/check.sh
+            tests/tla/task_snapshot/check.sh
             tests/tla/team_readiness/check.sh
             tests/tla/terminal/check.sh
             tests/tla/terminal_hangup/check.sh

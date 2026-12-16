@@ -118,12 +118,12 @@ pub const Lookup = struct {
     /// such as one renewing the sign-in, which is never cut off
     /// (`oauth_transport.Request` `outlives_cancel`), is cancelled and left to
     /// end with the process. It holds only its own copies and static providers.
+    /// It stays on `retired`, so only `deinit`, which the process exit skips,
+    /// frees it, and frees it once.
     pub fn leaveForExit(self: *Lookup) void {
         self.cancel();
         self.reapRetired();
         if (self.retired == null) return;
-        // Each one left is cancelled and holds only its own copies.
-        self.retired = null;
         debug_trace.logf("credits", "lookup left running reason=process_exit", .{});
     }
 
@@ -298,6 +298,34 @@ fn takeWhenDone(lookup: *Lookup) Result {
     }
 }
 
+test "credits lookup at exit keeps a lookup still running for its deinit, after a start freed the retired one that ended" {
+    if (builtin.single_threaded) return error.SkipZigTest;
+    var ended: HeldCredits = .{};
+    var running: HeldCredits = .{ .ignores_cancel = true };
+    var lookup: Lookup = .{};
+    // Frees each lookup once, also the one left for exit, after the release
+    // below, and when a check fails first.
+    defer lookup.deinit();
+    defer running.release();
+    ended.release();
+
+    try std.testing.expectEqual(Start.started, try lookup.start(ended.provider(), .{ .credential = null, .tenant = null }, null, 0));
+    const ended_task = lookup.task.?;
+    lookup.cancel();
+    // The retired lookup ends before the next start, as it often does on macOS.
+    ended_task.done.waitUncancelable(io_mod.getIo());
+    try std.testing.expectEqual(Start.started, try lookup.start(running.provider(), .{ .credential = null, .tenant = null }, null, 1));
+    try std.testing.expect(lookup.retired == null);
+    const running_task = lookup.task.?;
+
+    lookup.leaveForExit();
+    try std.testing.expect(lookup.task == null);
+    try std.testing.expect(lookup.retired == running_task);
+    try std.testing.expect(running_task.next == null);
+    try std.testing.expect(running_task.cancel.load(.seq_cst));
+    try std.testing.expect(!running_task.done.isSet());
+}
+
 test "credits lookup hands over its finished snapshot once" {
     if (builtin.single_threaded) return error.SkipZigTest;
     var fake: HeldCredits = .{};
@@ -353,9 +381,12 @@ test "credits lookup wakes a waiter when it finishes, and a wait with none runni
     const seen = lookup.wakeCount();
     const releaser = try std.Thread.spawn(.{}, HeldCredits.releaseOnceWaiting, .{ &fake, &lookup.task.?.sleepers, 2 * wait_ms });
     started_ms = io_mod.awakeMilliTimestamp();
-    try lookup.awaitFinish(seen, wait_ms);
+    const waited = lookup.awaitFinish(seen, wait_ms);
     const waited_ms = io_mod.awakeMilliTimestamp() - started_ms;
+    // Joined before the wait's error returns, since the thread reads the
+    // fake and the task, which the deinit frees.
     releaser.join();
+    try waited;
 
     var result = lookup.take() orelse return error.TestExpectedFinished;
     result.deinit();
@@ -366,19 +397,19 @@ test "credits lookup at exit is cancelled and left running instead of waited for
     if (builtin.single_threaded) return error.SkipZigTest;
     var fake: HeldCredits = .{ .ignores_cancel = true };
     var lookup: Lookup = .{};
+    // The process would end before this deinit; the test frees the lookup
+    // left for exit with it, after the release below.
+    defer lookup.deinit();
+    defer fake.release();
 
     try std.testing.expectEqual(Start.started, try lookup.start(fake.provider(), .{ .credential = null, .tenant = null }, null, 0));
     while (fake.calls.load(.seq_cst) == 0) std.Thread.yield() catch {};
     const task = lookup.task.?;
     lookup.leaveForExit();
     try std.testing.expect(lookup.task == null);
+    try std.testing.expect(lookup.retired == task);
     try std.testing.expect(task.cancel.load(.seq_cst));
     try std.testing.expect(!task.done.isSet());
-
-    // The process would end here; the test lets the task finish and frees it.
-    fake.release();
-    var result = task.finish();
-    result.deinit();
 }
 
 test "credits lookup frees several retired lookups that ended in one pass, with no wait the guard counts" {
@@ -421,8 +452,8 @@ test "credits lookup at exit frees a retired lookup that ended and leaves the on
     var running: HeldCredits = .{ .ignores_cancel = true };
     var current: HeldCredits = .{ .ignores_cancel = true };
     var lookup: Lookup = .{};
-    // Frees what the lookup still holds when a check fails before it is left
-    // for exit, after the releases below.
+    // The process would end before this deinit; the test frees the lookups
+    // left for exit with it, after the releases below.
     defer lookup.deinit();
     defer ended.release();
     defer running.release();
@@ -447,19 +478,11 @@ test "credits lookup at exit frees a retired lookup that ended and leaves the on
     input_loop_guard.enter();
     lookup.leaveForExit();
     input_loop_guard.leave();
-    // The process would end here; the test lets the two left finish and frees
-    // them, also when a check below fails.
-    defer {
-        running.release();
-        current.release();
-        var running_result = running_task.finish();
-        running_result.deinit();
-        var current_result = current_task.finish();
-        current_result.deinit();
-    }
     try std.testing.expectEqual(reports, input_loop_guard.reportCountForTest());
     try std.testing.expect(lookup.task == null);
-    try std.testing.expect(lookup.retired == null);
+    try std.testing.expect(lookup.retired == current_task);
+    try std.testing.expect(current_task.next == running_task);
+    try std.testing.expect(running_task.next == null);
     try std.testing.expect(current_task.cancel.load(.seq_cst));
     try std.testing.expect(!running_task.done.isSet());
     try std.testing.expect(!current_task.done.isSet());

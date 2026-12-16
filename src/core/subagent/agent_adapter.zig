@@ -20,6 +20,7 @@ const tool_result_errors = @import("../tooling/tool_result_errors.zig");
 const model_tool_schema = @import("../tooling/model_tool_schema.zig");
 const tool_runtime = @import("../tooling/tool_runtime.zig");
 const toolbox = @import("../tooling/toolbox.zig");
+const permissions = @import("../permissions/permissions.zig");
 const tool_mcp_runtime = @import("../tooling/tool_mcp_runtime.zig");
 const mcp_access = @import("../mcp/access_policy.zig");
 const context_contract = @import("../workspace/context_contract.zig");
@@ -62,6 +63,9 @@ pub const Config = struct {
     /// The built-in tools the parent offers through toolbox; the child offers
     /// those of them its profile allows.
     toolbox_behind: []const []const u8 = &toolbox.default_behind,
+    /// Reads the tool names the child's first toolbox menu lists for the
+    /// servers of its view; null lists them by name.
+    mcp_tool_names: ?toolbox.ToolNamesReader = null,
     advertised_tool_names: []const []const u8 = &.{},
     advertised_functions: []const model_tool_schema.FunctionSchema = &.{},
     custom_tool_guidance: []const u8 = "",
@@ -154,14 +158,13 @@ const Context = struct {
         result.output_chunk_ctx = self;
         result.on_output_chunk = pushLiveOutputChunk;
         // A child's tool calls are no rows of the parent's, so neither are
-        // the calls its commands make, nor their status lines.
+        // the calls its commands make, nor their status lines or progress.
         result.nested_tool_lifecycle = null;
-        result.command_status_ctx = null;
-        result.on_command_status = null;
-        result.web_search_progress_ctx = null;
-        result.on_web_search_progress = null;
-        result.web_fetch_progress_ctx = null;
-        result.on_web_fetch_progress = null;
+        result.command_status = null;
+        result.mcp_progress = null;
+        result.tool_progress = null;
+        result.web_search_progress = null;
+        result.web_fetch_progress = null;
         result.model_capability_resolver = childModelCapabilityResolver(
             result.model_capability_resolver,
         );
@@ -510,6 +513,11 @@ pub fn run(
                 arena_for_toolbox,
                 if (admission.mcp_view) |*view| view else null,
             ),
+            .toolbox_mcp_tools = childMenuTools(
+                config.mcp_tool_names,
+                context.turn.liveToolAuthorityProvider().livePermissionMode(arena_for_toolbox) orelse admission.permission_mode,
+                admission.rules,
+            ),
             .gateway_retry_count = config.tool_context.gateway_retry_count,
             .gateway_chat_url = config.tool_context.gateway_chat_url,
             .advertised_tool_names = child_tool_names,
@@ -526,6 +534,7 @@ pub fn run(
             .root_user_evidence_complete = message.root_user_evidence_complete,
             .session_child_capability = turn.childCapability() catch null,
             .subagent_id = trace_context.subagent_id,
+            .trace_chat = config.tool_context.trace_chat,
             .context_limits = config.tool_context.context_limits,
         },
         prompt,
@@ -590,7 +599,8 @@ pub fn childSystemPrompt(
     const base_prompt = if (profile) |value| try profiles.systemPrompt(alloc, value, base) else base;
     const with_role = try alloc.print(
         "{s}\n\n<subagent_role>\nYou are the subagent \"{s}\", started by \"{s}\". When work it gives you " ++
-            "ends, your output reaches it on its own as your report. To message it sooner, for example when the " ++
+            "ends, your output becomes your report, which reaches it on its own unless it asked to hear only of " ++
+            "failures. To message it sooner, for example when the " ++
             "user asks you to tell {s} something, call the subagent tool with action \"message\" and agent " ++
             "\"parent\", if you have that tool. Your questions go to {s}, never the user: ask_user_question sends " ++
             "them to it, and its answer comes back as a message.\n</subagent_role>",
@@ -789,6 +799,7 @@ test "child runtime capability callbacks preserve fallback and child cancellatio
             return if (std.mem.eql(u8, model, "child-model")) .{ .supports_vision = true, .image_input_support = .native } else .{};
         }
         fn output(_: *anyopaque, _: ?types.ToolLifecycleId, _: command_output_content.Stream, _: []const u8) anyerror!void {}
+        fn progress(_: *anyopaque, _: types.ToolLifecycleId, _: []const u8) void {}
     };
     const alloc = std.testing.allocator;
     var parent: child_state.TestParent = undefined;
@@ -860,6 +871,12 @@ test "child runtime capability callbacks preserve fallback and child cancellatio
     try std.testing.expectEqual(@as(u64, 3), child.writer_turn.load(.seq_cst));
     // A child's tool context never starts remote setup (spec U2).
     try std.testing.expect(!context.toolContext().remote_setup_allowed);
+    // A child's calls are no rows of the parent's, so the parent's rows take
+    // none of their progress.
+    context.config.tool_context.mcp_progress = .{ .context = &fixture, .show_fn = Fixture.progress };
+    context.config.tool_context.tool_progress = .{ .context = &fixture, .show_fn = Fixture.progress };
+    try std.testing.expect(context.toolContext().mcp_progress == null);
+    try std.testing.expect(context.toolContext().tool_progress == null);
     const fallback = model_capabilities.capabilitiesForModel("legacy-fast");
     try model_capabilities.expectCapabilitiesEqualForTest(fallback, deps.available_model_capabilities(deps.ctx, "legacy-fast"));
     try model_capabilities.expectCapabilitiesEqualForTest(fallback, try deps.resolve_model_capabilities(deps.ctx, alloc, "legacy-fast"));
@@ -1021,6 +1038,36 @@ fn appendStaticContext(raw: *anyopaque, arena: Allocator, messages: *std.ArrayLi
     }, arena, messages);
     // The toolbox menu lists the child's MCP servers (its config's
     // toolbox_mcp_servers), so there is no MCP block here.
+}
+
+/// Where the child's first toolbox menu reads its servers' tool names: under
+/// the rules of the mode its tool calls resolve now, as they hide a tool
+/// (`permissions.mcpRules`). `rules` are the admission's, which outlive the turn.
+fn childMenuTools(reader: ?toolbox.ToolNamesReader, mode: types.PermissionMode, rules: types.PermissionRuleSet) ?toolbox.MenuTools {
+    return .{ .reader = reader orelse return null, .rules = permissions.mcpRules(mode, rules) };
+}
+
+test "a subagent's first menu reads its servers' tool names under the rules of its own mode" {
+    const Reader = struct {
+        rules_seen: usize = 0,
+
+        fn read(raw: *anyopaque, _: Allocator, _: []const []const u8, rules: types.PermissionRuleSet) []const toolbox.ServerTools {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.rules_seen = rules.rules.len;
+            return &.{};
+        }
+    };
+    var reader: Reader = .{};
+    const names: toolbox.ToolNamesReader = .{ .context = &reader, .read_fn = Reader.read };
+    var deny = [_]types.PermissionRule{.{ .permission = @constCast("mcp_paper_*"), .pattern = @constCast("*"), .action = .deny }};
+    const rules: types.PermissionRuleSet = .{ .rules = &deny };
+
+    try std.testing.expect(childMenuTools(null, .auto, rules) == null);
+    _ = childMenuTools(names, .auto, rules).?.read(std.testing.allocator, &.{"paper"});
+    try std.testing.expectEqual(@as(usize, 1), reader.rules_seen);
+    // Full access hides no MCP tool, whatever the rules say.
+    _ = childMenuTools(names, .yolo, rules).?.read(std.testing.allocator, &.{"paper"});
+    try std.testing.expectEqual(@as(usize, 0), reader.rules_seen);
 }
 
 /// The names of the MCP servers in the child's captured view, for its
@@ -1355,6 +1402,8 @@ fn noteCallActivity(context: *Context, event: types.ToolLifecycleEvent) void {
                 .name = started.tool_name,
                 .arguments_json = started.arguments_json orelse "{}",
                 .mcp_tool = started.mcp_tool,
+                .toolbox_entry = started.toolbox_entry,
+                .mcp_server_hint = started.mcp_server_hint,
             };
             const target = resolveToolActionDisplayTarget(context, arena.allocator(), call) catch null;
             const label = describeToolAction(context, arena.allocator(), call, target, &.{}) catch started.tool_name;
@@ -1441,7 +1490,8 @@ test "a child's system prompt names it and who started it, then wraps the run's 
     defer arena.deinit();
     const role: Role = .{ .name = "reviewer", .parent = "main" };
     const expected_role = "<subagent_role>\nYou are the subagent \"reviewer\", started by \"main\". When work it " ++
-        "gives you ends, your output reaches it on its own as your report. To message it sooner, for example when " ++
+        "gives you ends, your output becomes your report, which reaches it on its own unless it asked to hear only " ++
+        "of failures. To message it sooner, for example when " ++
         "the user asks you to tell main something, call the subagent tool with action \"message\" and agent " ++
         "\"parent\", if you have that tool. Your questions go to main, never the user: ask_user_question sends " ++
         "them to it, and its answer comes back as a message.\n</subagent_role>";

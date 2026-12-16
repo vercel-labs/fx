@@ -335,6 +335,21 @@ pub fn isControlSequenceDiscardStage(stage: u8) bool {
     return baseEscapeStage(stage) == control_sequence_discard_stage;
 }
 
+/// Whether an unfinished sequence, as `stage` and its parameters hold it, is
+/// the start of a bracketed paste's start marker, `ESC [ 200 ~`. In the CSI
+/// parameter stage, `digit_count` counts the digits that `param` holds. An
+/// Esc right before it makes it meta-prefixed, and `consumeKeyReport` still
+/// decodes it as the start marker, so its start is one too.
+pub fn startsPasteStartMarker(stage: u8, param: u16, digit_count: u16) bool {
+    return switch (baseEscapeStage(stage)) {
+        1, 2 => true,
+        3 => (digit_count == 1 and param == 2) or
+            (digit_count == 2 and param == 20) or
+            (digit_count == 3 and param == 200),
+        else => false,
+    };
+}
+
 fn resetMouseEscapeDecode(stage: *u8, param: *u16, param2: *u16, mouse: *MouseInput) void {
     stage.* = 0;
     param.* = 0;

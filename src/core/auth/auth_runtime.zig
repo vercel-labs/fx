@@ -34,6 +34,7 @@ const configured_provider = @import("../config/configured_provider.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
 const fuzzy_match = @import("../shared/fuzzy_match.zig");
 const io_mod = @import("../shared/io.zig");
+const store_file = @import("store.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const types = @import("../shared/types.zig");
 
@@ -1231,6 +1232,15 @@ pub const PromptCredentialRefreshPoll = union(enum) {
     }
 };
 
+/// Joins a task's worker thread. The input loop guard reports the join
+/// unless the task already set `done`, its last step.
+fn joinWorker(thread: std.Thread, done: *const std.atomic.Value(bool)) void {
+    const finished_wait = input_loop_guard.beginFinishedWait(done.load(.acquire));
+    defer finished_wait.end();
+    input_loop_guard.noteBlockingWork(.thread_join);
+    thread.join();
+}
+
 /// Refreshes the prompt's credential on its own thread. A refresh is never
 /// cut off once it starts (`oauth_transport.Request` `outlives_cancel`): an
 /// issuer that rotates the refresh token has already retired the stored one,
@@ -1290,7 +1300,7 @@ const PromptCredentialRefreshTask = struct {
     }
 
     fn takeResult(self: *PromptCredentialRefreshTask) PromptCredentialRefreshPoll {
-        if (self.thread) |thread| thread.join();
+        if (self.thread) |thread| joinWorker(thread, &self.done);
         self.thread = null;
         const result: PromptCredentialRefreshPoll = if (self.credential) |credential|
             .{ .ready = credential }
@@ -1306,7 +1316,7 @@ const PromptCredentialRefreshTask = struct {
 
     /// Waits for the refresh to end and frees the task.
     fn deinit(self: *PromptCredentialRefreshTask) void {
-        if (self.thread) |thread| thread.join();
+        if (self.thread) |thread| joinWorker(thread, &self.done);
         self.thread = null;
         if (self.credential) |*credential| credential.deinit(std.heap.c_allocator);
         self.credential = null;
@@ -1718,7 +1728,7 @@ const StartupCredentialTask = struct {
     }
 
     fn takeOutcome(self: *StartupCredentialTask) StartupCredentialOutcome {
-        if (self.thread) |thread| thread.join();
+        if (self.thread) |thread| joinWorker(thread, &self.done);
         self.thread = null;
         const outcome = self.outcome;
         self.outcome = .{ .resolved = .{} };
@@ -1943,7 +1953,7 @@ pub const ProviderPreparation = struct {
     pub fn deinit(self: *ProviderPreparation) void {
         if (self.thread) |thread| {
             self.requestCancel();
-            thread.join();
+            joinWorker(thread, &self.done);
         }
         if (self.credential) |*credential| credential.deinit(self.alloc);
         if (self.input.candidate) |*credential| credential.deinit(self.alloc);
@@ -1991,6 +2001,20 @@ const PreparationTestCatalog = struct {
         return .{ .catalog = catalog };
     }
 };
+
+/// Frees a preparation that `leaveProviderPreparationForExit` left running,
+/// once it ends; the caller releases its catalog first. A preparation the
+/// runtime still holds, as when the exit kept it, is left for the runtime's
+/// deinit, so it is freed once.
+fn finishPreparationLeftForExit(runtime: *const Runtime, task: *ProviderPreparation) void {
+    if (runtime.provider_preparation == task) return;
+    for (runtime.cancelled_provider_preparations.items) |held| {
+        if (held == task) return;
+    }
+    // A failed yield only spins once more.
+    while (!task.done.load(.acquire)) std.Thread.yield() catch {};
+    task.deinit();
+}
 
 fn waitForPreparationTest(flag: *const std.atomic.Value(bool)) !void {
     const deadline = io_mod.milliTimestamp() + 5000;
@@ -2055,6 +2079,8 @@ test "provider preparation at exit is cancelled and left running instead of wait
     var runtime: Runtime = .{};
     defer runtime.deinit(alloc);
     var catalog: PreparationTestCatalog = .{ .ignores_cancel = true };
+    // Released before a failed check waits for the task.
+    defer catalog.release.store(true, .release);
     const candidate: credentials.Credential = .{ .source = .ai_gateway_api_key, .token = @constCast("key") };
     try runtime.beginProviderPreparation(alloc, .{
         .intent = .{ .provider = .{ .target = .gateway, .allow_login = false, .origin = .manual } },
@@ -2066,14 +2092,15 @@ test "provider preparation at exit is cancelled and left running instead of wait
     const task = runtime.provider_preparation.?;
 
     runtime.leaveProviderPreparationForExit();
+    // The process would end here; the test lets the task finish and frees it,
+    // also when a check below fails.
+    defer {
+        catalog.release.store(true, .release);
+        finishPreparationLeftForExit(&runtime, task);
+    }
     try std.testing.expect(!runtime.providerPreparationPending());
     try std.testing.expect(task.cancel_requested.load(.seq_cst));
     try std.testing.expect(!task.done.load(.acquire));
-
-    // The process would end here; the test lets the task finish and frees it.
-    catalog.release.store(true, .release);
-    try waitForPreparationTest(&task.done);
-    task.deinit();
 }
 
 test "a cancelled provider switch ends at once while its sign-in refresh finishes and saves the new login" {
@@ -2159,13 +2186,54 @@ test "process exit leaves a cancelled provider preparation running instead of wa
     try std.testing.expect(runtime.takeCancelledProviderPreparation());
 
     runtime.leaveProviderPreparationForExit();
+    // The process would end here; the test lets the task finish and frees it,
+    // also when a check below fails.
+    defer {
+        catalog.release.store(true, .release);
+        finishPreparationLeftForExit(&runtime, task);
+    }
     try std.testing.expectEqual(@as(usize, 0), runtime.cancelled_provider_preparations.items.len);
     try std.testing.expect(!task.done.load(.acquire));
+}
 
-    // The process would end here; the test lets the task finish and frees it.
-    catalog.release.store(true, .release);
-    try waitForPreparationTest(&task.done);
-    task.deinit();
+test "provider preparation cleanup after exit leaves a preparation the runtime still holds to its deinit, which frees it once" {
+    const alloc = std.testing.allocator;
+    var runtime: Runtime = .{};
+    defer runtime.deinit(alloc);
+    // Runs on through its cancel, so the runtime keeps it as cancelled.
+    var cancelled_catalog: PreparationTestCatalog = .{ .ignores_cancel = true };
+    var running_catalog: PreparationTestCatalog = .{};
+    // Released before a failed check waits for the tasks.
+    defer cancelled_catalog.release.store(true, .release);
+    defer running_catalog.release.store(true, .release);
+    try runtime.beginProviderPreparation(alloc, .{
+        .intent = .{ .provider = .{ .target = .gateway, .allow_login = false, .origin = .manual } },
+        .catalog_provider = cancelled_catalog.provider(),
+        .models_path = "/models",
+        .candidate = .{ .source = .ai_gateway_api_key, .token = @constCast("key") },
+    });
+    try waitForPreparationTest(&cancelled_catalog.entered);
+    const cancelled = runtime.provider_preparation.?;
+    try std.testing.expect(runtime.cancelProviderPreparation());
+    try std.testing.expect(runtime.takeCancelledProviderPreparation());
+    try runtime.beginProviderPreparation(alloc, .{
+        .intent = .{ .provider = .{ .target = .gateway, .allow_login = false, .origin = .manual } },
+        .catalog_provider = running_catalog.provider(),
+        .models_path = "/models",
+        .candidate = .{ .source = .ai_gateway_api_key, .token = @constCast("key") },
+    });
+    const running = runtime.provider_preparation.?;
+    // Both end first, and the cleanup must still leave them to the deinit.
+    cancelled_catalog.release.store(true, .release);
+    running_catalog.release.store(true, .release);
+    try waitForPreparationTest(&cancelled.done);
+    try waitForPreparationTest(&running.done);
+
+    finishPreparationLeftForExit(&runtime, cancelled);
+    finishPreparationLeftForExit(&runtime, running);
+    try std.testing.expectEqual(@as(usize, 1), runtime.cancelled_provider_preparations.items.len);
+    try std.testing.expect(runtime.cancelled_provider_preparations.items[0] == cancelled);
+    try std.testing.expect(runtime.provider_preparation == running);
 }
 
 test "provider preparation retains cancellation when a result wins the transport race" {
@@ -2249,7 +2317,7 @@ const InventoryRefreshTask = struct {
     }
 
     fn deinit(self: *InventoryRefreshTask) void {
-        if (self.thread) |thread| thread.join();
+        if (self.thread) |thread| joinWorker(thread, &self.done);
         const alloc = self.alloc;
         alloc.destroy(self);
     }
@@ -2878,6 +2946,7 @@ pub const StatusSnapshot = struct {
     /// auth is set: its mod when `definition` came from one, else settings.json.
     /// Null exactly when `missingHelp` is. Caller owns the text.
     pub fn missingHelpFor(self: StatusSnapshot, alloc: Allocator, surface: MissingHelpSurface, definition: ?*const configured_provider.Definition) Allocator.Error!?[]u8 {
+        if (try self.refusedFileHelp(alloc, surface)) |help| return help;
         const help = self.missingHelp(surface) orelse return null;
         // `missingHelp` reaches its custom-connection text only after the checks above it, so comparing
         // with that shared text finds this case without repeating them.
@@ -2887,8 +2956,29 @@ pub const StatusSnapshot = struct {
         return try alloc.print(configured_help_for_place, .{where});
     }
 
+    /// `missingHelp` for a saved key file the profile store refuses: the
+    /// file's place and the fix for its cause, which only a look at the file
+    /// can say. Null when no such file is why. Caller owns the text.
+    fn refusedFileHelp(self: StatusSnapshot, alloc: Allocator, surface: MissingHelpSurface) Allocator.Error!?[]u8 {
+        if (self.active_source != null) return null;
+        var buffer: [store_file.fix_text_bytes]u8 = undefined;
+        if (self.stored_key_status == .unavailable) {
+            const why = credentials.storedKeyRefusalText(&buffer) orelse return null;
+            if (self.required_source == .stored_key) return try alloc.print("The selected stored API key could not be read: {s} {s}", .{ why, switch (surface) {
+                .cli => "Or start fx and open /provider to choose an available credential; no other credential was selected.",
+                .interactive => "Or run /provider to choose an available credential; no other credential was selected.",
+            } });
+            return try alloc.print("fx could not read the stored API key: {s} Set FX_TRACE_LOG for the failing step, or set AI_GATEWAY_API_KEY.", .{why});
+        }
+        const failure = self.failure orelse return null;
+        if (failure.source != .gemini_api_key or failure.reason != .invalid_storage) return null;
+        const why = gemini_api_key.refusalText(&buffer) orelse return null;
+        return try alloc.print("fx could not read the saved Gemini API key: {s}", .{why});
+    }
+
     /// Returns owned doctor status text containing no credential bytes.
     pub fn formatDoctorDetail(self: StatusSnapshot, alloc: Allocator) ![]u8 {
+        if (try self.refusedFileHelp(alloc, .cli)) |help| return help;
         if (self.missingHelp(.cli)) |help| return alloc.dupe(u8, help);
 
         var out: std.Io.Writer.Allocating = .init(alloc);
@@ -3132,8 +3222,10 @@ pub const Runtime = struct {
     /// How many secret entries have opened, counting on and wrapping: an
     /// API key field, inline or staged, or the sign-in code entry. A
     /// clipboard read compares it to learn that one opened while it ran
-    /// (`clipboard_read.Runtime.noteKeyEntriesOpened`).
-    secret_entries_opened: u32 = 0,
+    /// (`clipboard_read.Runtime.noteKeyEntriesOpened`). Only the loop bumps
+    /// it; Ctrl+V's text read loads it in its task right before it reads
+    /// (`clipboard_read.SecretGuard`), so it is atomic.
+    secret_entries_opened: std.atomic.Value(u32) = .init(0),
     api_key_save: ApiKeySaveRuntime = .{},
     /// The running save's ticket, or null when its caller keeps no provider
     /// choice generation.
@@ -3245,7 +3337,7 @@ pub const Runtime = struct {
         storage.api_key_inline = false;
         storage.api_key_returns_to_root = false;
         storage.api_key_target = .gateway;
-        storage.secret_entries_opened = 0;
+        storage.secret_entries_opened = .init(0);
         storage.api_key_save = .{};
         storage.api_key_save_ticket = null;
         storage.inventory_refresh_task = null;
@@ -3623,7 +3715,7 @@ pub const Runtime = struct {
     pub fn takeProviderPreparation(self: *Self) ?*ProviderPreparation {
         const task = self.provider_preparation orelse return null;
         if (!task.done.load(.acquire)) return null;
-        if (task.thread) |thread| thread.join();
+        if (task.thread) |thread| joinWorker(thread, &task.done);
         task.thread = null;
         self.provider_preparation = null;
         return task;
@@ -3704,7 +3796,7 @@ pub const Runtime = struct {
         const task = self.inventory_refresh_task orelse return null;
         if (!task.done.load(.acquire)) return null;
         if (task.thread) |thread| {
-            thread.join();
+            joinWorker(thread, &task.done);
             task.thread = null;
         }
         self.inventory_refresh_task = null;
@@ -4045,7 +4137,7 @@ pub const Runtime = struct {
         self.api_key_returns_to_root = returns_to_root;
         self.api_key_inline = is_inline;
         self.api_key_target = target;
-        self.secret_entries_opened +%= 1;
+        _ = self.secret_entries_opened.fetchAdd(1, .release);
     }
 
     pub fn apiKeyInlineActive(self: *const Self) bool {
@@ -4201,7 +4293,7 @@ pub const Runtime = struct {
             return false;
         }
         self.sign_in_code_visible = !self.sign_in_code_visible;
-        if (self.sign_in_code_visible) self.secret_entries_opened +%= 1;
+        if (self.sign_in_code_visible) _ = self.secret_entries_opened.fetchAdd(1, .release);
         return true;
     }
 
@@ -4276,7 +4368,14 @@ pub const Runtime = struct {
     }
 
     pub fn secretEntriesOpened(self: *const Self) u32 {
-        return self.secret_entries_opened;
+        return self.secret_entries_opened.load(.monotonic);
+    }
+
+    /// The count of secret entries opened, for a task that must see one open
+    /// the moment it does (`clipboard_read.SecretGuard`). Valid while the
+    /// runtime lives.
+    pub fn secretEntriesCounter(self: *const Self) *const std.atomic.Value(u32) {
+        return &self.secret_entries_opened;
     }
 
     pub fn appendApiKeyByte(self: *Self, alloc: Allocator, byte: u8) !bool {
@@ -8598,6 +8697,10 @@ test "a prompt that leaves during its credential refresh lets the refresh finish
     try home.store("stale-token", "team-id", 1);
     var transport: HeldRefreshTransport = .{};
     var runtime: Runtime = .{ .oauth_transport = transport.provider() };
+    // Frees the refresh when a check fails before the shutdown below.
+    defer runtime.deinit(alloc);
+    // Before the deinit, which waits for the refresh, when a check fails first.
+    defer transport.release.store(true, .seq_cst);
     runtime.prompt_credential_refresh_task = try PromptCredentialRefreshTask.start(transport.provider(), .fx_login, null);
     while (!transport.token_request_seen.load(.seq_cst)) std.Thread.yield() catch {};
 
@@ -8612,9 +8715,25 @@ test "a prompt that leaves during its credential refresh lets the refresh finish
     // A full shutdown waits for it, and the new login is saved.
     transport.release.store(true, .seq_cst);
     runtime.deinit(alloc);
+    // Leaves the deferred deinit nothing to free.
+    runtime = .{};
     var stored = (try readStoredCredential(alloc, .{ .source = .fx_login, .team = "team-id" })).?;
     defer stored.deinit(alloc);
     try std.testing.expectEqualStrings("renewed-token", stored.token);
+}
+
+/// Frees a refresh that `leavePromptRefreshesForExit` left running, once it
+/// ends; the caller releases its transport first. A refresh the runtime still
+/// holds, as when the exit kept it, is left for the runtime's deinit, so it
+/// is freed once.
+fn finishPromptRefreshLeftForExit(runtime: *const Runtime, task: *PromptCredentialRefreshTask) void {
+    if (runtime.prompt_credential_refresh_task == task) return;
+    for (runtime.abandoned_prompt_refreshes.items) |held| {
+        if (held == task) return;
+    }
+    // A failed yield only spins once more.
+    while (!task.poll()) std.Thread.yield() catch {};
+    task.deinit();
 }
 
 test "process exit leaves a prompt's credential refresh running instead of waiting for it" {
@@ -8627,19 +8746,217 @@ test "process exit leaves a prompt's credential refresh running instead of waiti
     var transport: HeldRefreshTransport = .{};
     var runtime: Runtime = .{ .oauth_transport = transport.provider() };
     defer runtime.deinit(alloc);
+    // Before the deinit, which waits for the refresh, when a check fails first.
+    defer transport.release.store(true, .seq_cst);
     runtime.prompt_credential_refresh_task = try PromptCredentialRefreshTask.start(transport.provider(), .fx_login, null);
     while (!transport.token_request_seen.load(.seq_cst)) std.Thread.yield() catch {};
     runtime.cancelPromptCredentialRefresh();
     const task = runtime.abandoned_prompt_refreshes.items[0];
 
     runtime.leavePromptRefreshesForExit();
+    // The process would end here; the test lets the refresh finish and frees
+    // it, also when a check below fails.
+    defer {
+        transport.release.store(true, .seq_cst);
+        finishPromptRefreshLeftForExit(&runtime, task);
+    }
     try std.testing.expectEqual(@as(usize, 0), runtime.abandoned_prompt_refreshes.items.len);
     try std.testing.expect(!task.poll());
+}
 
-    // The process would end here; the test lets the refresh finish and frees it.
-    transport.release.store(true, .seq_cst);
-    while (!task.poll()) std.Thread.yield() catch {};
-    task.deinit();
+/// Holds a task's worker until the input loop guard reports a wait after
+/// `seen`, or for 5 seconds, so a join on the input loop that the guard does
+/// not report fails its test instead of hanging.
+fn holdUntilJoinReported(seen: u32) void {
+    const until_ms = io_mod.awakeMilliTimestamp() + 5_000;
+    while (input_loop_guard.reportCountForTest() == seen and io_mod.awakeMilliTimestamp() < until_ms) std.Thread.yield() catch {};
+}
+
+/// Answers discovery, then holds the token request until the input loop
+/// guard reports a wait, and refuses it.
+const JoinReportRefreshTransport = struct {
+    hold: bool,
+    seen: u32 = 0,
+    token_request_seen: std.atomic.Value(bool) = .init(false),
+
+    fn provider(self: *JoinReportRefreshTransport) oauth_transport.Provider {
+        return .{ .context = self, .execute_fn = execute };
+    }
+
+    fn execute(raw: ?*anyopaque, alloc: Allocator, request: oauth_transport.Request) !oauth_transport.Response {
+        const self: *JoinReportRefreshTransport = @ptrCast(@alignCast(raw.?));
+        if (request.method == .get) return .{
+            .disposition = .accepted,
+            .body = try alloc.dupe(u8, "{\"issuer\":\"https://vercel.com\",\"device_authorization_endpoint\":\"https://vercel.com/oauth/device\",\"token_endpoint\":\"https://vercel.com/oauth/token\"}"),
+        };
+        self.token_request_seen.store(true, .seq_cst);
+        if (self.hold) holdUntilJoinReported(self.seen);
+        return error.Cancelled;
+    }
+};
+
+test "the input loop guard reports joining a prompt's running credential refresh, and not taking one that ended" {
+    if (builtin.single_threaded) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var home: stored_login_testing.StoredLoginHome = undefined;
+    try home.install(alloc);
+    defer home.deinit();
+    try home.store("stale-token", "team-id", 1);
+
+    var held: JoinReportRefreshTransport = .{ .hold = true, .seen = input_loop_guard.reportCountForTest() };
+    const running = try PromptCredentialRefreshTask.start(held.provider(), .fx_login, null);
+    while (!held.token_request_seen.load(.seq_cst)) std.Thread.yield() catch {};
+    // As `cancelPromptCredentialRefresh` does when it has no memory to keep the refresh.
+    input_loop_guard.enter();
+    running.deinit();
+    input_loop_guard.leave();
+    try std.testing.expectEqual(held.seen + 1, input_loop_guard.reportCountForTest());
+
+    var quick: JoinReportRefreshTransport = .{ .hold = false };
+    var runtime: Runtime = .{ .oauth_transport = quick.provider() };
+    defer runtime.deinit(alloc);
+    runtime.prompt_credential_refresh_task = try PromptCredentialRefreshTask.start(quick.provider(), .fx_login, null);
+    while (!runtime.prompt_credential_refresh_task.?.poll()) std.Thread.yield() catch {};
+    const reports = input_loop_guard.reportCountForTest();
+    input_loop_guard.enter();
+    var result = runtime.pollPromptCredentialRefresh();
+    input_loop_guard.leave();
+    defer result.deinit();
+    try std.testing.expect(result == .failed);
+    try std.testing.expectEqual(reports, input_loop_guard.reportCountForTest());
+}
+
+test "the input loop guard reports joining a running launch credential load, and not taking one that ended" {
+    if (builtin.single_threaded) return error.SkipZigTest;
+    const HeldSecretStore = struct {
+        hold: bool,
+        seen: u32 = 0,
+
+        fn secretStore(self: *@This()) host.SecretStore {
+            var store = host.unavailable_secret_store;
+            store.context = self;
+            store.load_fn = load;
+            return store;
+        }
+
+        fn load(raw: ?*anyopaque, _: Allocator) host.SecretStoreLoadError!?[]u8 {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            if (self.hold) holdUntilJoinReported(self.seen);
+            return null;
+        }
+    };
+    const request: StartupCredentialRequest = .{ .provider = .gateway, .preferred = .stored_key };
+
+    var held: HeldSecretStore = .{ .hold = true, .seen = input_loop_guard.reportCountForTest() };
+    const running = try StartupCredentialTask.start(held.secretStore(), request);
+    input_loop_guard.enter();
+    running.deinit();
+    input_loop_guard.leave();
+    try std.testing.expectEqual(held.seen + 1, input_loop_guard.reportCountForTest());
+
+    const alloc = std.testing.allocator;
+    var quick: HeldSecretStore = .{ .hold = false };
+    var runtime: Runtime = .{ .secret_store = quick.secretStore() };
+    defer runtime.deinit(alloc);
+    try std.testing.expect(runtime.beginStartupCredentialLoad(request));
+    try waitForPreparationTest(&runtime.startup_credential_task.?.done);
+    const reports = input_loop_guard.reportCountForTest();
+    input_loop_guard.enter();
+    var outcome = runtime.takeStartupCredentialLoad().?;
+    input_loop_guard.leave();
+    outcome.deinit();
+    try std.testing.expectEqual(reports, input_loop_guard.reportCountForTest());
+}
+
+test "the input loop guard reports joining a running provider preparation, and not taking one that ended" {
+    if (builtin.single_threaded) return error.SkipZigTest;
+    const HeldCatalog = struct {
+        hold: bool,
+        seen: u32 = 0,
+        entered: std.atomic.Value(bool) = .init(false),
+
+        fn provider(self: *@This()) model_catalog.Provider {
+            return .{ .context = self, .fetch_fn = fetch };
+        }
+
+        fn fetch(raw: ?*anyopaque, _: Allocator, _: model_catalog.FetchInput) Allocator.Error!model_catalog.ProviderResult {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.entered.store(true, .release);
+            if (self.hold) holdUntilJoinReported(self.seen);
+            return .{ .failure = .{ .category = .cancellation } };
+        }
+    };
+    const alloc = std.testing.allocator;
+    var runtime: Runtime = .{};
+    defer runtime.deinit(alloc);
+    const candidate: credentials.Credential = .{ .source = .ai_gateway_api_key, .token = @constCast("key") };
+
+    var held: HeldCatalog = .{ .hold = true, .seen = input_loop_guard.reportCountForTest() };
+    try runtime.beginProviderPreparation(alloc, .{
+        .intent = .{ .provider = .{ .target = .gateway, .allow_login = false, .origin = .manual } },
+        .catalog_provider = held.provider(),
+        .models_path = "/models",
+        .candidate = candidate,
+    });
+    // In the catalog request, so the cancel below cannot end it before the join.
+    try waitForPreparationTest(&held.entered);
+    const running = runtime.provider_preparation.?;
+    runtime.provider_preparation = null;
+    input_loop_guard.enter();
+    running.deinit();
+    input_loop_guard.leave();
+    try std.testing.expectEqual(held.seen + 1, input_loop_guard.reportCountForTest());
+
+    var quick: HeldCatalog = .{ .hold = false };
+    try runtime.beginProviderPreparation(alloc, .{
+        .intent = .{ .provider = .{ .target = .gateway, .allow_login = false, .origin = .manual } },
+        .catalog_provider = quick.provider(),
+        .models_path = "/models",
+        .candidate = candidate,
+    });
+    try waitForPreparationTest(&runtime.provider_preparation.?.done);
+    const reports = input_loop_guard.reportCountForTest();
+    input_loop_guard.enter();
+    const prepared = runtime.takeProviderPreparation().?;
+    input_loop_guard.leave();
+    prepared.deinit();
+    try std.testing.expectEqual(reports, input_loop_guard.reportCountForTest());
+}
+
+test "the input loop guard reports joining a running source inventory refresh, and not taking one that ended" {
+    if (builtin.single_threaded) return error.SkipZigTest;
+    const HeldProbe = struct {
+        hold: bool,
+        seen: u32 = 0,
+
+        fn exists(ctx: ?*anyopaque, _: Allocator, _: credentials.Source) !bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            if (self.hold) holdUntilJoinReported(self.seen);
+            return false;
+        }
+    };
+    const alloc = std.testing.allocator;
+    var runtime: Runtime = .{};
+    defer runtime.deinit(alloc);
+
+    var held: HeldProbe = .{ .hold = true, .seen = input_loop_guard.reportCountForTest() };
+    try std.testing.expectEqual(InventoryRefreshStart.started, runtime.beginSourceInventoryRefreshWithDeps(alloc, .{ .provider = .gateway }, .{ .ctx = &held, .probe = HeldProbe.exists }));
+    const running = runtime.inventory_refresh_task.?;
+    runtime.inventory_refresh_task = null;
+    input_loop_guard.enter();
+    running.deinit();
+    input_loop_guard.leave();
+    try std.testing.expectEqual(held.seen + 1, input_loop_guard.reportCountForTest());
+
+    var quick: HeldProbe = .{ .hold = false };
+    try std.testing.expectEqual(InventoryRefreshStart.started, runtime.beginSourceInventoryRefreshWithDeps(alloc, .{ .provider = .gateway }, .{ .ctx = &quick, .probe = HeldProbe.exists }));
+    try waitForPreparationTest(&runtime.inventory_refresh_task.?.done);
+    const reports = input_loop_guard.reportCountForTest();
+    input_loop_guard.enter();
+    const result = runtime.takeSourceInventoryRefresh();
+    input_loop_guard.leave();
+    try std.testing.expect(result.? == .ready);
+    try std.testing.expectEqual(reports, input_loop_guard.reportCountForTest());
 }
 
 const PreparationTestCredits = struct {
@@ -8956,6 +9273,81 @@ test "performApiKeySave for gateway stores and reloads .stored_key when FX_DISAB
     }
     const stat = try tmp.dir.statFile(std.testing.io, ".fx/" ++ profile_paths.api_key_file_name, .{});
     try std.testing.expectEqual(@as(u32, 0o600), stat.permissions.toMode() & 0o777);
+}
+
+test "a stored key file the profile store refuses is named with its own fix, on every surface" {
+    if (native_keychain.mayUseKeychain()) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "");
+    defer alloc.free(home);
+    var env = std.process.Environ.Map.init(alloc);
+    defer env.deinit();
+    try env.put("HOME", home);
+    try env.put("FX_DISABLE_KEYCHAIN", "1");
+    io_mod.setEnvironMap(&env);
+    defer io_mod.resetEnvironForTest();
+    var fx_dir = try io_mod.openOrCreateVerifiedPrivateDirFromDir(tmp.dir, ".fx");
+    defer fx_dir.close();
+    try fx_dir.dir.writeFile(io_mod.getIo(), .{ .sub_path = profile_paths.api_key_file_name, .data = "fxsentinel-f5001-status", .flags = .{ .permissions = .fromMode(0o644) } });
+
+    const unreadable = StatusSnapshot{ .stored_key_status = .unavailable };
+    const selected = StatusSnapshot{ .stored_key_status = .unavailable, .required_source = .stored_key };
+    const cli = (try unreadable.missingHelpFor(alloc, .cli, null)).?;
+    defer alloc.free(cli);
+    try std.testing.expectEqualStrings("fx could not read the stored API key: ~/.fx/api-key is open to other users, so fx does not read it. Run `chmod 600 ~/.fx/api-key`, then try again. Set FX_TRACE_LOG for the failing step, or set AI_GATEWAY_API_KEY.", cli);
+    const picked = (try selected.missingHelpFor(alloc, .interactive, null)).?;
+    defer alloc.free(picked);
+    try std.testing.expect(std.mem.startsWith(u8, picked, "The selected stored API key could not be read: ~/.fx/api-key is open to other users"));
+    const doctor = try selected.formatDoctorDetail(alloc);
+    defer alloc.free(doctor);
+    try std.testing.expect(std.mem.find(u8, doctor, "chmod 600 ~/.fx/api-key") != null);
+    for ([_][]const u8{ cli, picked, doctor }) |text| try std.testing.expect(std.mem.find(u8, text, "fxsentinel") == null);
+
+    // With FX_HOME outside the home folder, the text names the real place.
+    var moved_tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer moved_tmp.cleanup();
+    const moved_parent = try io_mod.dirRealpathAlloc(alloc, moved_tmp.dir, "");
+    defer alloc.free(moved_parent);
+    const moved = try std.Io.Dir.path.join(alloc, &.{ moved_parent, "fx-profile" });
+    defer alloc.free(moved);
+    try profile_paths.useFxHome(moved, home);
+    defer profile_paths.resetFxHomeForTest();
+    var moved_dir = try io_mod.openOrCreateVerifiedPrivateDirFromDir(moved_tmp.dir, "fx-profile");
+    defer moved_dir.close();
+    try moved_dir.dir.writeFile(io_mod.getIo(), .{ .sub_path = profile_paths.api_key_file_name, .data = "fxsentinel-f5001-moved", .flags = .{ .permissions = .fromMode(0o600) } });
+    try std.Io.Dir.hardLink(moved_dir.dir, profile_paths.api_key_file_name, moved_tmp.dir, "second-link", io_mod.getIo(), .{});
+    const moved_text = (try unreadable.missingHelpFor(alloc, .cli, null)).?;
+    defer alloc.free(moved_text);
+    const moved_key = try std.Io.Dir.path.join(alloc, &.{ moved, profile_paths.api_key_file_name });
+    defer alloc.free(moved_key);
+    try std.testing.expect(std.mem.find(u8, moved_text, moved_key) != null);
+    try std.testing.expect(std.mem.find(u8, moved_text, "Remove the other link") != null);
+    try std.testing.expect(std.mem.find(u8, moved_text, "~/.fx") == null);
+}
+
+test "a Gemini key file the profile store refuses is named with its fix in the status" {
+    if (native_keychain.mayUseKeychain()) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "");
+    defer alloc.free(home);
+    var env = std.process.Environ.Map.init(alloc);
+    defer env.deinit();
+    try env.put("HOME", home);
+    try env.put("FX_DISABLE_KEYCHAIN", "1");
+    io_mod.setEnvironMap(&env);
+    defer io_mod.resetEnvironForTest();
+    var fx_dir = try io_mod.openOrCreateVerifiedPrivateDirFromDir(tmp.dir, ".fx");
+    defer fx_dir.close();
+    try fx_dir.dir.symLink(io_mod.getIo(), "/nowhere/fxsentinel-f5001-gemini", profile_paths.gemini_api_key_file_name, .{});
+
+    const status = StatusSnapshot{ .failure = .{ .source = .gemini_api_key, .reason = .invalid_storage } };
+    const help = (try status.missingHelpFor(alloc, .cli, null)).?;
+    defer alloc.free(help);
+    try std.testing.expectEqualStrings("fx could not read the saved Gemini API key: ~/.fx/gemini-api-key is not a plain file, so fx does not read it. Replace it with the real file, then try again.", help);
 }
 
 test "performApiKeySave maps StoredKeyUnsupportedForKeychain for gateway and google and wipes the key" {

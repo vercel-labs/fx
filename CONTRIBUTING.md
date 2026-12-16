@@ -110,7 +110,7 @@ fx prints into your terminal's scrollback instead of taking over the screen, so 
    ./zig-out/bin/fx replay /tmp/bug.fxtape --golden /tmp/bug.txt
    ```
 
-   `--golden` writes the final screen to a file that you can check in as the expected result.
+   `--golden` writes the final screen to a file that you can check in as the expected result. `--cells` prints the final screen as JSON, with each row's styled runs, the cursor, and the terminal modes.
 
 When a tmux test or a tape exposes a bug, reproduce it as a Zig unit test before you fix it, so the fix lands with its regression test.
 
@@ -255,7 +255,7 @@ When the detector can't read the change, the `macOS arm64` check fails instead o
 The `TLA+ MCP engine models and driver`, `TLA+ MCP host SignIn model`, `TLA+ MCP host other models` and `TLA+ MCP host drivers` jobs run in parallel, take 7 to 28 minutes, and run their checks when the change touches:
 
 - `src/mcp/`, `src/core/mcp_host/`, `src/core/mcp/`, or `src/core/tool_bridge/`
-- The models in `tests/tla/mcp/` or `tests/tla/mcp_host/`, or their drivers in `tests/tla/drivers/mcp/`, `tests/tla/drivers/mcp_host/`, or `tests/tla/drivers/lib/`
+- The models in `tests/tla/mcp/` or `tests/tla/mcp_host/`, their drivers in `tests/tla/drivers/mcp/`, `tests/tla/drivers/mcp_host/`, or `tests/tla/drivers/lib/`, or the state graph reader `tests/tla/drivers/graph.mjs`
 - The shared TLC code in `tests/tla/lib/`, which the MCP driver's bridge runs
 - The `tests/e2e/fixtures/mcp-*` servers, or the helpers those drivers load: `tests/e2e/tmux-helpers.ts` and the `tests/e2e/fixtures/held-replies.ts` it imports, `tests/evals/eval-helpers.ts`, `tests/e2e/render-lab/tape.ts`, `tests/e2e/mcp-rules-paths.ts` and the `tests/e2e/fx-spawn.ts` it imports, and `tests/e2e/conditional-guidance-oracle.ts`
 - `src/core/app/app_mcp_runtime.zig`, `src/builtins/mcp.zig`, `src/core/hosts/native_keychain.zig`, or `src/core/shared/net_connect.zig`, which the host models check
@@ -269,8 +269,8 @@ The `TLA+ transcript window model` job takes about 4 minutes and runs its checks
 
 The `TLA+ subagent deep models`, `TLA+ subagent, turn cancel, and session models`, and `TLA+ subagent and session-write drivers` jobs run in parallel, take 10 to 14 minutes, and run their checks when the change touches:
 
-- `src/core/subagent/`, `src/core/session/`, `src/core/agent/worker_runtime.zig`, `src/core/agent/runtime/parallel_execution.zig`, `src/core/app/app_session_runtime.zig`, `src/core/session_manager/log.zig`, or `src/core/session_manager/storage.zig`
-- The models in `tests/tla/subagent/` and `tests/tla/turn_cancel/`, the session-write, live sessions, and accepted-input models in `tests/tla/session/`, or their drivers in `tests/tla/drivers/subagent/`, `tests/tla/drivers/turn_cancel/`, `tests/tla/drivers/session/write.test.ts`, `tests/tla/drivers/session/live.test.ts`, and `tests/tla/drivers/session/accepted-input.test.ts`
+- `src/core/subagent/`, `src/core/session/`, `src/core/agent/worker_runtime.zig`, `src/core/agent/runtime/parallel_execution.zig`, `src/core/app/app_session_runtime.zig`, `src/core/app/input_submit_runtime.zig`, `src/core/app/app_agents_runtime.zig`, `src/core/session_manager/log.zig`, `src/core/session_manager/storage.zig`, or `src/core/session_manager/session.zig`
+- The models in `tests/tla/subagent/`, `tests/tla/turn_cancel/`, and `tests/tla/submit_gate/`, the session-write, live sessions, and accepted-input models in `tests/tla/session/`, or their drivers in `tests/tla/drivers/subagent/`, `tests/tla/drivers/turn_cancel/`, `tests/tla/drivers/session/write.test.ts`, `tests/tla/drivers/session/live.test.ts`, and `tests/tla/drivers/session/accepted-input.test.ts`
 - The shared code in `tests/tla/lib/` and `tests/tla/drivers/lib/`, or the helpers those drivers load: `tests/e2e/tmux-helpers.ts` and the `tests/e2e/fixtures/held-replies.ts` it imports, `tests/e2e/saved-sessions.ts`, `tests/evals/eval-helpers.ts`, `tests/e2e/fixtures/mcp-modern-http.ts`, and `tests/e2e/fixtures/shared-helpers.ts`
 
 The `TLA+ shell quiet notice model` job takes about 2 minutes and runs its checks when the change touches:
@@ -303,6 +303,7 @@ Other runs start only on request:
 | Linux PGSO qualification | `gh workflow run pgso-linux-arm64.yml --ref your-branch` or `pgso-linux-x86_64.yml` |
 | Live ACP suite | `gh workflow run ci.yml --ref your-branch -f acp_live=true` |
 | Long-turn memory benchmark | `gh workflow run bench.yml --ref your-branch -f long_turn_memory=true` |
+| Agent capacity benchmark | `gh workflow run bench.yml --ref your-branch -f agent_capacity=true` |
 | libfx runtime benchmark | `gh workflow run bench.yml --ref your-branch -f libfx_runtime=true` |
 | Fuzzing of one target | `gh workflow run fuzz.yml --ref your-branch -f target=<target>` |
 | Unit tests with ThreadSanitizer | `gh workflow run tsan.yml --ref your-branch` |

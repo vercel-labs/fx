@@ -4448,9 +4448,12 @@ test "ACP session/new wakes on the Token Pass answer with the real clock" {
 
     const releaser = try std.Thread.spawn(.{}, HeldCredits.releaseOnceWaiting, .{ &fixture.credits, fixture.lookupSleepers(), 2 * token_pass_check.first_prompt_wait_ms });
     const started_ms = io_mod.awakeMilliTimestamp();
-    try awaitTokenPassForNewSession(state);
+    const waited = awaitTokenPassForNewSession(state);
     const waited_ms = io_mod.awakeMilliTimestamp() - started_ms;
+    // Joined before the wait's error returns, since the thread reads the
+    // fixture, which the deinit frees.
     releaser.join();
+    try waited;
 
     // The reply goes out once the new session waits on the lookup, which
     // then wakes it long before the 2 s limit.

@@ -986,6 +986,7 @@ pub const Grid = struct {
     /// record as it was.
     fn oscColor(spec: []const u8) ?u24 {
         if (spec.len != 7 or spec[0] != '#') return null;
+        for (spec[1..]) |digit| if (!std.ascii.isHex(digit)) return null;
         return std.fmt.parseInt(u24, spec[1..], 16) catch null;
     }
 
@@ -3991,6 +3992,10 @@ test "with styles off, an OSC 8 that the terminal reads as no link passes as any
         .{ .in = "a\x1b]8;\x07b", .none = "a\x1b]8;\x07b" },
         .{ .in = "a\x1b]8;;https://a.example\x07b\x1b]8;;\x07c", .none = "abc" },
         .{ .in = "a\x1b]8;id=1;https://a.example/b;c\x1b\\b\x1b]8;;\x1b\\c", .none = "abc" },
+        // From #6516's deep review (FXC-4757): a whole OSC 8 that opens no
+        // link must not stop the links after it from being taken out.
+        .{ .in = "a\x1b]8;id=1\x07b\x1b]8;;https://a.example\x07c\x1b]8;;\x07d", .none = "a\x1b]8;id=1\x07bcd" },
+        .{ .in = "a\x1b]8;id=1\x1b\\b\x1b]8;;https://a.example\x1b\\c\x1b]8;;\x1b\\d", .none = "a\x1b]8;id=1\x1b\\bcd" },
     };
     for (cases) |case| {
         for ([_]RawStyles{ .none, .no_colors }) |styles| {
@@ -6695,6 +6700,9 @@ test "OSC 10 sets the default text color the grid records, OSC 110 clears it, an
     try testing.expectEqual(@as(?u24, 0xc80df5), grid.default_foreground);
     // A query or a color form fx never writes keeps the record.
     try grid.feed("\x1b]10;?\x1b\\\x1b]10;rgb:ff/ff/ff\x07\x1b]10;#zzzzzz\x07");
+    // `std.fmt.parseInt` reads a sign and underscores; a color holds six hex
+    // digits and nothing else (deep review of #6470: F1).
+    try grid.feed("\x1b]10;#+12345\x07\x1b]10;#12_345\x07");
     try testing.expectEqual(@as(?u24, 0xc80df5), grid.default_foreground);
     var copy = try Grid.init(testing.allocator, 10, 2);
     defer copy.deinit();

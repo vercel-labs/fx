@@ -24,26 +24,71 @@ from scripts.pgso.pipeline import (
 from scripts.pgso.toolchain import Toolchain
 
 
-def _zig_function_exists(symbol: str) -> bool:
+def _zig_function_exists(symbol: str, src: pathlib.Path | None = None) -> bool:
     """Whether `symbol`, such as `ui.full_transcript_screen.CommandByteReader.peekRun`,
     names a function in a Zig file under `src/`: the longest dotted prefix that
     is a file, then the containers in it, then the function.
     """
-    src = pathlib.Path(__file__).resolve().parents[3] / "src"
+    src = src or pathlib.Path(__file__).resolve().parents[3] / "src"
     parts = symbol.split(".")
     for end in range(len(parts) - 1, 0, -1):
         path = src.joinpath(*parts[:end]).with_suffix(".zig")
         if path.is_file():
             text = zig_text.read(path)
             *containers, fn = parts[end:]
+            indent = ""
             for name in containers:
-                start = re.search(rf"^( *)(?:pub )?const {re.escape(name)} = struct \{{$", text, re.M)
+                start = re.search(rf"^{indent}(?:pub )?const {re.escape(name)} = struct \{{$", text, re.M)
                 if start is None:
                     return False
-                close = text.find(f"\n{start.group(1)}}};", start.end())
+                close = text.find(f"\n{indent}}};", start.end())
                 text = text[start.end() : close if close != -1 else len(text)]
-            return re.search(rf"^ *(?:pub )?fn {re.escape(fn)}\(", text, re.M) is not None
+                indent += "    "
+            return re.search(rf"^{indent}(?:pub )?(?:noinline |inline )?fn {re.escape(fn)}\(", text, re.M) is not None
     return False
+
+
+class ZigFunctionExistsTests(unittest.TestCase):
+    def test_finds_a_function_only_at_the_scope_its_name_gives(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            src = pathlib.Path(tmp)
+            (src / "ui").mkdir()
+            (src / "ui" / "screen.zig").write_text(
+                "const Reader = struct {\n"
+                "    pub fn peekRun(self: *Reader) void {}\n"
+                "    noinline fn openInto(out: *Reader) void {}\n"
+                "    const Inner = struct {\n"
+                "        fn deep() void {}\n"
+                "    };\n"
+                "};\n"
+                "\n"
+                "pub inline fn top() void {}\n",
+                encoding="utf-8",
+            )
+            found = {
+                symbol: _zig_function_exists(symbol, src)
+                for symbol in [
+                    "ui.screen.Reader.peekRun",
+                    "ui.screen.peekRun",
+                    "ui.screen.Reader.openInto",
+                    "ui.screen.top",
+                    "ui.screen.Reader.deep",
+                    "ui.screen.Reader.Inner.deep",
+                    "ui.screen.Inner.deep",
+                ]
+            }
+        self.assertEqual(
+            found,
+            {
+                "ui.screen.Reader.peekRun": True,
+                "ui.screen.peekRun": False,
+                "ui.screen.Reader.openInto": True,
+                "ui.screen.top": True,
+                "ui.screen.Reader.deep": False,
+                "ui.screen.Reader.Inner.deep": True,
+                "ui.screen.Inner.deep": False,
+            },
+        )
 
 
 def _find_llvm_tools() -> tuple[pathlib.Path, pathlib.Path, pathlib.Path, pathlib.Path] | None:
@@ -183,6 +228,36 @@ class ColdPreMinsizeUnitTests(unittest.TestCase):
         cold_mark = set(callees) - cone
         self.assertEqual({"large_cold", "cold_leaf_too_big", "tiny_cold_only", "unrelated_cold"}, cold_mark)
         self.assertTrue(cone.isdisjoint(cold_mark))
+
+    def test_profile_hot_function_names_uses_cold_cutoff_and_ignores_synthetic_pads(self) -> None:
+        from scripts.pgso import ir_cold_pre_minsize as mod
+
+        proftext = (
+            "# IR level Instrumentation Flag\n"
+            ":ir\n"
+            ":temporal_prof_traces\n"
+            "1\n"
+            "100\n"
+            "fx;hot_a\n\n"
+            "fx;__fx_profile_summary.1.99\n"
+            "# Func Hash:\n10\n# Num Counters:\n1\n# Counter Values:\n400\n\n"
+            "ui-activity-progress-bench;hot_a\n"
+            "# Func Hash:\n11\n# Num Counters:\n2\n# Counter Values:\n300\n5\n\n"
+            "path/file.zig:hot_b\n"
+            "# Func Hash:\n12\n# Num Counters:\n1\n# Counter Values:\n250\n\n"
+            "fx;cold_c\n"
+            "# Func Hash:\n13\n# Num Counters:\n1\n# Counter Values:\n50\n\n"
+            "__pgso_cold_pad_1\n"
+            "# Func Hash:\n14\n# Num Counters:\n1\n# Counter Values:\n0\n\n"
+        )
+        # Total = 400 + 300 + 5 + 250 + 50 = 1005. 60% target = ceil(603) = 603.
+        # Sorted counters: 400 (acc=400), 300 (acc=700 >= 603) -> cutoff = 300.
+        self.assertEqual({"hot_a"}, mod.profile_hot_function_names(proftext))
+        # At 90% target = ceil(904.5) = 905: 400 + 300 + 250 = 950 -> cutoff = 250.
+        self.assertEqual({"hot_a", "hot_b"}, mod.profile_hot_function_names(proftext, cutoff=900_000))
+        # Zero-count profile returns empty set.
+        zero_text = ":ir\n\nfx;zero_fn\n# Func Hash:\n1\n# Num Counters:\n1\n# Counter Values:\n0\n\n"
+        self.assertEqual(set(), mod.profile_hot_function_names(zero_text))
 
     def test_check_profile_summary_aborts_on_any_field_change(self) -> None:
         from scripts.pgso import ir_cold_pre_minsize as mod
@@ -790,6 +865,261 @@ elif cmd == "rename-profile":
         self.assertEqual(["hot_a"], summary["hot_functions"])
         self.assertEqual(["start_a"], summary["optsize_functions"])
         self.assertEqual(0, summary["hash_warnings"])
+
+    def test_hot_o2_functions_stay_marked_nooutline_on_fallback_and_when_disabled(self) -> None:
+        actions = self.root / "fallback-noout.log"
+        tc = self._fake_toolchain(mutate_summary=True, actions=actions)
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            apply_profile(tc, self.paths, sha256_file(self.paths.bitcode))
+        summary = json.loads((self.paths.logs / "cold-pre-minsize.json").read_text())
+        self.assertTrue(summary["fallback"])
+        noout_lines = [line for line in actions.read_text().splitlines() if " no-outline " in line]
+        self.assertEqual(1, len(noout_lines))
+
+        disabled_paths = PipelinePaths.create(self.root / "disabled-run", selector="ui_activity")
+        disabled_paths.bitcode.write_bytes(b"BC\xc0\xde" + b"seed")
+        disabled_paths.merged_profile.parent.mkdir(parents=True, exist_ok=True)
+        disabled_paths.merged_profile.write_bytes(b"prof")
+        disabled_actions = self.root / "disabled-noout.log"
+        disabled_tc = self._fake_toolchain(actions=disabled_actions)
+        apply_profile(
+            disabled_tc,
+            disabled_paths,
+            sha256_file(disabled_paths.bitcode),
+            production_flags=True,
+            enable_cold_pre_minsize=False,
+        )
+        disabled_noout = [
+            line for line in disabled_actions.read_text().splitlines() if " no-outline " in line
+        ]
+        self.assertEqual(1, len(disabled_noout))
+
+    def test_early_fallback_and_failed_hot_inspection_try_fallback_and_warn(self) -> None:
+        # E2: if cold pre-minsize fails before base_info completes, apply_profile still
+        # recovers hot_no_outline through _inspect_hot_functions.
+        early_paths = PipelinePaths.create(self.root / "early-fb", selector="ui_activity")
+        early_paths.bitcode.write_bytes(b"BC\xc0\xde" + b"seed")
+        early_paths.merged_profile.parent.mkdir(parents=True, exist_ok=True)
+        early_paths.merged_profile.write_bytes(b"prof")
+        early_actions = self.root / "early-fb.log"
+        early_tc = self._fake_toolchain(actions=early_actions)
+        orig_inspect = pipeline._inspect_bitcode_functions
+        calls = [0]
+
+        def fail_first_inspect(*args, **kwargs):
+            calls[0] += 1
+            if calls[0] == 1:
+                raise PgsoError("transient base inspect failure")
+            return orig_inspect(*args, **kwargs)
+
+        buf = io.StringIO()
+        with (
+            contextlib.redirect_stdout(buf),
+            mock.patch.object(pipeline, "_inspect_bitcode_functions", side_effect=fail_first_inspect),
+        ):
+            apply_profile(
+                early_tc,
+                early_paths,
+                sha256_file(early_paths.bitcode),
+                production_flags=True,
+            )
+        self.assertEqual(2, calls[0])
+        early_noout = [line for line in early_actions.read_text().splitlines() if " no-outline " in line]
+        self.assertEqual(1, len(early_noout))
+        self.assertIn("cold pre-minsize fallback (ui_activity): transient base inspect failure", buf.getvalue())
+
+        # E3: when _inspect_hot_functions fails on the disabled path, it emits a warning instead of staying silent.
+        warn_paths = PipelinePaths.create(self.root / "warn-fb", selector="ui_activity")
+        warn_paths.bitcode.write_bytes(b"BC\xc0\xde" + b"seed")
+        warn_paths.merged_profile.parent.mkdir(parents=True, exist_ok=True)
+        warn_paths.merged_profile.write_bytes(b"prof")
+        warn_tc = self._fake_toolchain()
+        warn_buf = io.StringIO()
+        with (
+            contextlib.redirect_stdout(warn_buf),
+            mock.patch.object(
+                pipeline,
+                "_inspect_bitcode_functions",
+                side_effect=PgsoError("inspect tool missing"),
+            ),
+        ):
+            apply_profile(
+                warn_tc,
+                warn_paths,
+                sha256_file(warn_paths.bitcode),
+                production_flags=True,
+                enable_cold_pre_minsize=False,
+            )
+        self.assertIn(
+            "warning: hot no-outline inspection failed (ui_activity): inspect tool missing",
+            warn_buf.getvalue(),
+        )
+
+    def test_profile_hot_inlined_callee_is_excluded_from_initial_cold_mark(self) -> None:
+        from scripts.pgso import platforms
+
+        state_file = self.root / "profhot-state.json"
+        opt = self._write_exec(
+            "fake-opt-profhot",
+            """import pathlib, sys
+out = pathlib.Path(sys.argv[sys.argv.index("-o") + 1])
+out.write_bytes(b"BC\\xc0\\xde" + out.name.encode())
+""",
+        )
+        profdata = self._write_exec(
+            "fake-profdata-profhot",
+            """import pathlib, sys
+if sys.argv[1] == "merge" and "--text" in sys.argv:
+    out = pathlib.Path(sys.argv[sys.argv.index("-o") + 1])
+    out.write_text(
+        "# IR level Instrumentation Flag\\n:ir\\n\\n"
+        "ui-activity-progress-bench;hot_caller\\n# Func Hash:\\n1\\n# Num Counters:\\n1\\n# Counter Values:\\n300000\\n\\n"
+        "ui-activity-progress-bench;hot_leaf\\n# Func Hash:\\n2\\n# Num Counters:\\n1\\n# Counter Values:\\n260000\\n\\n"
+        "ui-activity-progress-bench;cold_entry\\n# Func Hash:\\n3\\n# Num Counters:\\n1\\n# Counter Values:\\n10\\n\\n"
+        "ui-activity-progress-bench;__fx_profile_summary.1.99\\n# Func Hash:\\n4\\n# Num Counters:\\n1\\n# Counter Values:\\n100000\\n\\n"
+    )
+elif sys.argv[1] == "merge" and "--binary" in sys.argv:
+    pathlib.Path(sys.argv[sys.argv.index("-o") + 1]).write_bytes(b"prof-renamed")
+elif sys.argv[1] == "show":
+    print("Total functions: 4\\nTotal count: 660010")
+""",
+        )
+        nm = self._write_exec("fake-nm-profhot", "print('_main T ---------------- 0')\n")
+        ir_size = self._write_exec(
+            "fake-ir-size-profhot",
+            """import json, pathlib, sys
+cmd = None
+for token in ("no-outline", "expand-constant-exprs", "swap-compares", "widen-constants", "dropped-outputs", "check-outlined", "sparse-constants", "overlay-constants", "zero-fill-globals", "compact-error-names"):
+    if token in sys.argv:
+        cmd = token
+        break
+if cmd in ("dropped-outputs", "check-outlined"):
+    print(json.dumps({"pass": cmd, "outlined_functions": 0, "instances": [], "callers": []}))
+else:
+    pathlib.Path(sys.argv[-1]).write_bytes(b"BC\\xc0\\xde" + (cmd or "ok").encode())
+    print(json.dumps({"pass": cmd or "ok"}))
+""",
+        )
+        ir_merge = self._write_exec(
+            "fake-ir-merge-profhot",
+            """import json, pathlib, sys
+pathlib.Path(sys.argv[-1]).write_bytes(b"BC\\xc0\\xde" + b"merged")
+print(json.dumps({"pass": "merge-similar-cold"}))
+""",
+        )
+        ir_cold = self._write_exec(
+            "fake-ir-cold-profhot",
+            f"""import json, pathlib, sys
+state_path = pathlib.Path({str(state_file)!r})
+cmd = None
+for token in ("inspect", "mark-cold", "rename-profile"):
+    if token in sys.argv:
+        cmd = token
+        break
+if cmd == "mark-cold":
+    fn_file = pathlib.Path(sys.argv[sys.argv.index("--functions") + 1])
+    marked = [l.strip() for l in fn_file.read_text().splitlines() if l.strip()]
+    history = json.loads(state_path.read_text()) if state_path.exists() else []
+    history.append(marked)
+    state_path.write_text(json.dumps(history))
+    pathlib.Path(sys.argv[-1]).write_bytes(b"BC\\xc0\\xde" + b"marked")
+    print(json.dumps({{"marked": len(marked)}}))
+elif cmd == "rename-profile":
+    pathlib.Path(sys.argv[-1]).write_text(":ir\\n")
+    print(json.dumps({{"kept": 1, "renamed": 1}}))
+elif cmd == "inspect":
+    src = sys.argv[-1]
+    if "after-prep.bc" in src:
+        payload = {{
+            "hot": ["hot_caller", "large_helper", "hot_leaf", "cold_entry"],
+            "optsize": [],
+            "minsize": [],
+            "cold": [],
+            "all_defined": ["hot_caller", "large_helper", "hot_leaf", "cold_entry"],
+            "callees": {{
+                "cold_entry": ["hot_caller"],
+                "hot_caller": ["large_helper"],
+                "large_helper": ["hot_leaf"],
+                "hot_leaf": [],
+            }},
+            "insns": {{"cold_entry": 40, "hot_caller": 550, "large_helper": 290, "hot_leaf": 35}},
+        }}
+    elif "candidate.bc" in src:
+        history = json.loads(state_path.read_text()) if state_path.exists() else []
+        last_marked = set(history[-1]) if history else set()
+        # If large_helper is marked cold and hot_leaf is NOT, hot_leaf survives out-of-line as hot.
+        if "large_helper" in last_marked and "hot_leaf" not in last_marked:
+            payload = {{
+                "hot": ["hot_caller", "hot_leaf"],
+                "optsize": [],
+                "minsize": ["cold_entry", "large_helper"],
+                "cold": ["cold_entry", "large_helper"],
+                "all_defined": ["hot_caller", "hot_leaf", "cold_entry", "large_helper"],
+                "callees": {{"cold_entry": ["hot_caller"], "hot_caller": ["large_helper"], "large_helper": ["hot_leaf"], "hot_leaf": []}},
+                "insns": {{"cold_entry": 40, "hot_caller": 400, "large_helper": 290, "hot_leaf": 35}},
+            }}
+        elif "large_helper" in last_marked and "hot_leaf" in last_marked:
+            # The bug: both large_helper and hot_leaf silently end up minsize!
+            payload = {{
+                "hot": ["hot_caller"],
+                "optsize": [],
+                "minsize": ["cold_entry", "large_helper", "hot_leaf"],
+                "cold": ["cold_entry", "large_helper", "hot_leaf"],
+                "all_defined": ["hot_caller", "cold_entry", "large_helper", "hot_leaf"],
+                "callees": {{"cold_entry": ["hot_caller"], "hot_caller": ["large_helper"], "large_helper": ["hot_leaf"], "hot_leaf": []}},
+                "insns": {{"cold_entry": 40, "hot_caller": 400, "large_helper": 290, "hot_leaf": 35}},
+            }}
+        else:
+            # Converged: large_helper unmarked -> both large_helper and hot_leaf inline into hot_caller!
+            payload = {{
+                "hot": ["hot_caller"],
+                "optsize": [],
+                "minsize": ["cold_entry"],
+                "cold": ["cold_entry"],
+                "all_defined": ["hot_caller", "cold_entry"],
+                "callees": {{"cold_entry": ["hot_caller"], "hot_caller": []}},
+                "insns": {{"cold_entry": 40, "hot_caller": 700}},
+            }}
+    else:
+        payload = {{
+            "hot": ["hot_caller"],
+            "optsize": [],
+            "minsize": ["cold_entry"],
+            "cold": ["cold_entry"],
+            "all_defined": ["hot_caller", "cold_entry"],
+            "callees": {{"cold_entry": ["hot_caller"], "hot_caller": []}},
+            "insns": {{"cold_entry": 40, "hot_caller": 700}},
+        }}
+    out_json = pathlib.Path(sys.argv[sys.argv.index("--output") + 1])
+    out_json.write_text(json.dumps(payload), encoding="utf-8")
+    print(json.dumps({{"defined": len(payload["all_defined"]), "hot": len(payload["hot"])}}))
+""",
+        )
+        dummy = self._write_exec("dummy-profhot", "import sys; sys.exit(0)\n")
+        tc = Toolchain(
+            zig=dummy, llvm_bin=self.root, opt=opt, llc=dummy, llvm_profdata=profdata,
+            llvm_ar=dummy, llvm_nm=nm, llvm_link=dummy, llvm_split=dummy, clang=dummy,
+            libllvm=self.root / "libLLVM.so", ir_size=ir_size,
+            platform=platforms.for_target("aarch64-macos"), tools=None,
+            profile_runtime=self.root / "libclang_rt.profile_osx.a",
+            zig_version="0.17.1", llvm_version="22.1.8", target="aarch64-macos",
+            host_arch="arm64", ir_merge_similar=ir_merge, ir_cold_pre_minsize=ir_cold,
+        )
+        bench_paths = PipelinePaths.create(self.root / "profhot-bench", selector="ui_activity")
+        bench_paths.bitcode.write_bytes(b"BC\xc0\xde" + b"seed")
+        bench_paths.merged_profile.parent.mkdir(parents=True, exist_ok=True)
+        bench_paths.merged_profile.write_bytes(b"prof")
+        apply_profile(tc, bench_paths, sha256_file(bench_paths.bitcode), production_flags=True)
+        history = json.loads(state_file.read_text())
+        # hot_leaf (count 260000 >= 60% cutoff 260000) must NEVER be marked cold,
+        # and convergence must unmark large_helper in round 2.
+        self.assertNotIn("hot_leaf", history[0])
+        self.assertGreaterEqual(len(history), 2)
+        self.assertNotIn("large_helper", history[-1])
+        summary = json.loads((bench_paths.logs / "cold-pre-minsize.json").read_text())
+        self.assertTrue(summary["applied"])
+        self.assertFalse(summary["fallback"])
 
     def test_non_utf8_no_merge_or_no_outline_list_raises_pgso_error(self) -> None:
         bad_list = self.root / "bad-utf8.txt"

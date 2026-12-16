@@ -4,6 +4,7 @@
 //! and width always give the same layout.
 const std = @import("std");
 const display_width = @import("../../core/shared/display_width.zig");
+const build_checkpoint = @import("build_checkpoint.zig");
 const line_break = @import("../../core/agent/presentation/payload.zig").table_cell_line_break;
 
 /// A word up to this many cells is never split: no column's kept word is
@@ -46,11 +47,18 @@ pub const Column = struct {
     body_words: usize = 0,
     long_words: usize = 0,
 
-    /// `cell` starts a new line at each `line_break`.
-    pub fn addCell(column: *Column, cell: []const u8, is_body: bool) void {
-        const words = cellWords(cell);
+    /// `cell` starts a new line at each `line_break`. The bytes each step of
+    /// its passes over the cell reads, and each line, count as work for
+    /// `checkpoint`, so a pending key stops a huge cell (R2.1).
+    pub fn addCell(column: *Column, cell: []const u8, is_body: bool, checkpoint: ?*build_checkpoint.BuildCheckpoint) !void {
+        const words = try countedCellWords(cell, checkpoint);
         var lines = std.mem.splitScalar(u8, cell, line_break);
-        while (lines.next()) |line| column.natural = @max(column.natural, display_width.visibleWidthIgnoringAnsi(line));
+        while (lines.next()) |line| {
+            // A line counts also when it is empty, so a cell of many line
+            // breaks counts each of them.
+            try build_checkpoint.tick(checkpoint);
+            column.natural = @max(column.natural, try countedVisibleWidth(line, checkpoint));
+        }
         column.word = @max(column.word, words.longest);
         column.piece = @max(column.piece, words.longest_piece);
         if (is_body) {
@@ -292,8 +300,25 @@ const CellWords = struct {
     }
 };
 
+/// `display_width.visibleWidthIgnoringAnsi` that counts the bytes each step
+/// reads as work for `checkpoint`.
+pub fn countedVisibleWidth(text: []const u8, checkpoint: ?*build_checkpoint.BuildCheckpoint) !usize {
+    var scan: display_width.VisibleWidthScan = .{ .text = text };
+    while (scan.next()) |read| try build_checkpoint.consume(checkpoint, read);
+    return scan.width;
+}
+
 /// Measures every word of `text` in one pass, ignoring escapes.
 fn cellWords(text: []const u8) CellWords {
+    return countedCellWords(text, null) catch |err| switch (err) {
+        // With no checkpoint it polls for no input.
+        error.InputPending => unreachable,
+    };
+}
+
+/// `cellWords` that counts the bytes each step reads as work for
+/// `checkpoint`.
+fn countedCellWords(text: []const u8, checkpoint: ?*build_checkpoint.BuildCheckpoint) error{InputPending}!CellWords {
     var words: CellWords = .{};
     var word: usize = 0;
     var piece: usize = 0;
@@ -302,7 +327,9 @@ fn cellWords(text: []const u8) CellWords {
     // is not closing punctuation follows it.
     var piece_at_mark: ?usize = null;
     var index: usize = 0;
-    while (index < text.len) {
+    var step_start: usize = 0;
+    while (index < text.len) : (try build_checkpoint.consume(checkpoint, index - step_start)) {
+        step_start = index;
         if (text[index] == 0x1b) {
             index = @max(display_width.ansiSequenceEnd(text, index), index + 1);
             continue;
@@ -524,4 +551,28 @@ test "leftover cells go to the open prose column, not to a settled token-heavy c
     var widths: [3]usize = undefined;
     try std.testing.expectEqual(Layout.boxed, choose(&columns, 39, &widths));
     try std.testing.expectEqualSlices(usize, &.{ 16, 10, 3 }, &widths);
+}
+
+// From #6652's deep review (FXC-4926): the pass for a cell's widest line
+// counted nothing for an empty line, so a huge cell of line breaks ran that
+// pass between two polls (R2.1).
+test "a column counts each line of a cell as it measures the cell's widest line" {
+    const Probe = struct {
+        polls: usize = 0,
+
+        fn inputPending(context: *anyopaque) bool {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            self.polls += 1;
+            return false;
+        }
+    };
+    const quota = build_checkpoint.work_quota;
+    const cell: [16 * quota]u8 = @splat(line_break);
+    var probe = Probe{};
+    var checkpoint = build_checkpoint.BuildCheckpoint.init(&probe, Probe.inputPending);
+    var column: Column = .{};
+    try column.addCell(&cell, true, &checkpoint);
+    // The pass for the cell's words reads each line break too, and counts it.
+    const passes = 2;
+    try std.testing.expect(probe.polls >= passes * cell.len / quota);
 }

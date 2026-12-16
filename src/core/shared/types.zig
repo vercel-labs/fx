@@ -26,7 +26,9 @@ pub const Metrics = struct {
     ansi_bytes: usize = 0,
     full_redraws: usize = 0,
     debounced_resizes: usize = 0,
+    /// Footer rows the screen wrote: every footer row of a full repaint, and each one a frame changed.
     footer_line_updates: usize = 0,
+    /// Pieces of replies the screen got in this process: text, tables, code blocks, and rules.
     stream_chunks: usize = 0,
 };
 
@@ -73,15 +75,17 @@ pub const SemanticNotice = struct {
 };
 
 /// Status glyph leading every semantic notice, keyed by tone. Tool activity owns "●",
-/// so notices use other marks; "⚠" matches the status line's warning sign, and "*" avoids the footer's middot.
+/// so notices use other marks. A neutral notice leads with "»", a quiet mark
+/// that no other part of the screen uses, and a warning with "!". The renderer
+/// draws every glyph bold.
 pub fn noticeGlyph(tone: NoticeTone) []const u8 {
     return switch (tone) {
         .information => "i",
         .success => "✓",
-        .warning => "⚠",
+        .warning => "!",
         .@"error" => "✗",
         .cancelled => "⊘",
-        .neutral => "*",
+        .neutral => "»",
     };
 }
 
@@ -416,6 +420,8 @@ pub const ToolLifecycleEvent = union(enum) {
         /// title a call when it starts. Borrowed for this push only; copies
         /// omit it.
         resolved_display_target: ?[]const u8 = null,
+        toolbox_entry: ?ToolboxEntryKind = null,
+        mcp_server_hint: []const u8 = "",
         /// As `provisional.mcp_tool`.
         mcp_tool: ?McpToolName = null,
         /// Where an admitted shell command runs, when admission placed it.
@@ -479,6 +485,7 @@ pub const StreamState = struct {
     active: bool = false,
     phase: TurnPhase = .working,
     phase_step_id: u64 = 0,
+    /// The pieces this reply streamed to the screen: text, tables, code blocks, rules, and tool activities.
     chunks: usize = 0,
     read_count: usize = 0,
     list_count: usize = 0,
@@ -551,6 +558,11 @@ pub const ModelRecoveryAction = enum {
     delivering_response,
 };
 
+/// The most of a provider's own failure text fx keeps, cut by
+/// `text_utils.cutOutsideLinks`. It holds a whole provider message, such as
+/// OpenAI's `cyber_policy` refusal with its link, so the person reads all of it.
+pub const provider_failure_detail_max_bytes: usize = 600;
+
 pub const ModelFailureDiagnostic = struct {
     pub const max_bytes: usize = 256;
 
@@ -573,17 +585,9 @@ pub const ModelFailureDiagnostic = struct {
 
     pub fn init(text: []const u8) ModelFailureDiagnostic {
         var diagnostic: ModelFailureDiagnostic = .{};
-        if (text.len <= max_bytes) {
-            @memcpy(diagnostic.bytes[0..text.len], text);
-            diagnostic.len = @intCast(text.len);
-            return diagnostic;
-        }
-
-        const marker = "...";
-        const prefix = text_utils.utf8PrefixByBytes(text, max_bytes - marker.len);
-        @memcpy(diagnostic.bytes[0..prefix.len], prefix);
-        @memcpy(diagnostic.bytes[prefix.len .. prefix.len + marker.len], marker);
-        diagnostic.len = @intCast(prefix.len + marker.len);
+        const kept = text_utils.cutOutsideLinks(&diagnostic.bytes, text);
+        if (kept.ptr != @as([*]const u8, &diagnostic.bytes)) @memcpy(diagnostic.bytes[0..kept.len], kept);
+        diagnostic.len = @intCast(kept.len);
         return diagnostic;
     }
 
@@ -1396,6 +1400,8 @@ pub const ToolboxLookup = struct {
     target: []const u8,
 };
 
+pub const ToolboxEntryKind = enum { skill, mcp_server, tool };
+
 pub const ToolCall = struct {
     id: []const u8,
     name: []const u8,
@@ -1422,6 +1428,10 @@ pub const ToolCall = struct {
     /// decide it as the tool it replaced. Borrowed only for this action.
     /// Copies and durable/provider encodings omit it.
     toolbox_lookup: ?ToolboxLookup = null,
+    /// Display only. A replay infers this from the result, not the current menu.
+    toolbox_entry: ?ToolboxEntryKind = null,
+    /// Borrowed display hint only, never a tool identity or an authority.
+    mcp_server_hint: []const u8 = "",
     /// Where an admitted shell command runs, when admission placed it.
     /// Action-scoped only; copies and durable/provider encodings omit it (R3.5).
     command_placement: ?CommandPlacement = null,
@@ -2308,6 +2318,73 @@ pub const SavedToolboxMenu = struct {
     entries_hash: u64,
 };
 
+/// One rule file as the model holds it (`src/core/agent/runtime/sent_rules.zig`).
+pub const SavedRuleCopy = struct {
+    path: []u8,
+    stamp: u64,
+    /// Null when fx knew only the file's stamp.
+    text: ?[]u8 = null,
+    /// The copy came from the gather that the instructions hold, and no turn
+    /// has checked it yet.
+    seeded: bool = false,
+};
+
+/// The project rules a conversation's instructions hold and the copy of each
+/// rule file the model holds, as a turn left them. A resumed conversation in
+/// the same workspace sends these instructions again and notes what changed
+/// since (D93, `tests/tla/prompt_context/PromptCache.tla` closed_edit).
+pub const SavedSentRules = struct {
+    workspace_root: []u8,
+    /// The project-rules text of the instructions, empty when they held none.
+    instructions: []u8,
+    copies: []SavedRuleCopy = &.{},
+    /// The conversation's compactions before the turn gathered them: a
+    /// compaction gathers the rules again (D93), so only rules saved since
+    /// the newest one are restored.
+    compaction_count: usize = 0,
+};
+
+/// A copy of the rules with these parts. Caller owns the result; free it with
+/// `freeSavedSentRules`.
+pub fn dupeSavedSentRules(
+    alloc: std.mem.Allocator,
+    workspace_root_source: []const u8,
+    instructions_source: []const u8,
+    copies_source: []const SavedRuleCopy,
+    compaction_count: usize,
+) std.mem.Allocator.Error!SavedSentRules {
+    const workspace_root = try alloc.dupe(u8, workspace_root_source);
+    errdefer alloc.free(workspace_root);
+    const instructions = try alloc.dupe(u8, instructions_source);
+    errdefer alloc.free(instructions);
+    const copies = try alloc.alloc(SavedRuleCopy, copies_source.len);
+    var initialized: usize = 0;
+    errdefer {
+        for (copies[0..initialized]) |copy| freeSavedRuleCopy(alloc, copy);
+        alloc.free(copies);
+    }
+    for (copies_source, copies) |source, *copy| {
+        const path = try alloc.dupe(u8, source.path);
+        errdefer alloc.free(path);
+        const text: ?[]u8 = if (source.text) |value| try alloc.dupe(u8, value) else null;
+        copy.* = .{ .path = path, .stamp = source.stamp, .text = text, .seeded = source.seeded };
+        initialized += 1;
+    }
+    return .{ .workspace_root = workspace_root, .instructions = instructions, .copies = copies, .compaction_count = compaction_count };
+}
+
+pub fn freeSavedSentRules(alloc: std.mem.Allocator, saved: SavedSentRules) void {
+    for (saved.copies) |copy| freeSavedRuleCopy(alloc, copy);
+    alloc.free(saved.copies);
+    alloc.free(saved.instructions);
+    alloc.free(saved.workspace_root);
+}
+
+fn freeSavedRuleCopy(alloc: std.mem.Allocator, copy: SavedRuleCopy) void {
+    alloc.free(copy.path);
+    if (copy.text) |text| alloc.free(text);
+}
+
 /// What a toolbox change note told the conversation the toolbox holds (D103).
 pub const ToolboxNoted = struct {
     /// `toolbox.entriesHash` of what the toolbox held.
@@ -2345,6 +2422,11 @@ pub const ExecutionMemory = struct {
     /// way, so the turn's bytes never change (D106). Set only with
     /// `turn_effort`.
     effort_update: ?ReasoningEffort = null,
+    /// The project rules this turn gathered for the conversation's
+    /// instructions and the copy of each rule file the model held then.
+    /// Every save of that turn carries them, and a resumed conversation
+    /// sends the newest ones saved since the last compaction (D93).
+    sent_rules: ?SavedSentRules = null,
     turn_summary: ?TurnSummary = null,
     /// The turn's settled model calls, in order, for Ctrl+O. Display data:
     /// never part of what the model is sent.
@@ -2711,6 +2793,9 @@ pub const ChatMessage = struct {
     /// rebuilt (`tests/tla/session/TurnStream.tla` StampIsBirth).
     tool_result_created_at_ms: ?i64 = null,
     permission_feedback: bool = false,
+    /// A person's opening prompt, not a report or a resume note. Only for
+    /// request presentation, never permission authority or saved data.
+    human_prompt: bool = false,
     /// Checkpoint steering text has already had its envelope removed.
     restored_steering: bool = false,
     /// A message fx sent the model on its own, as plain user text: a prompt
@@ -3219,6 +3304,8 @@ pub const ModelCompletion = struct {
     delivery_ambiguous: bool = false,
     provider_result_identity_failure: ?ProviderResultIdentityFailure = null,
     provider_failure_cause: ?ProviderFailureCause = null,
+    /// The provider's own words for the failure, at most
+    /// `provider_failure_detail_max_bytes`.
     provider_failure_detail: ?[]const u8 = null,
     /// Provider-owned opaque response items for the next stateless request in this turn.
     provider_state_json: ?[]const u8 = null,
@@ -3226,6 +3313,9 @@ pub const ModelCompletion = struct {
     /// The provider's own reason for `finish_reason`, for notices and traces.
     finish_reason_raw: ProviderFinishRaw = .{},
     usage: Usage = .{},
+    /// What the reply says the request cost. Only AI Gateway's stream
+    /// decoder sets it (`src/gateway/gateway_charge.zig`).
+    price: session_usage.Price = .unavailable,
 };
 
 pub fn validGatewayGenerationId(id: []const u8) bool {
@@ -3845,6 +3935,9 @@ pub const InterruptedHistoryTurn = struct {
     cancelled_wait: ?CancelledWaitPresentation = null,
     terminal_reason: InterruptedTerminalReason = .cancelled,
     cancellation_origin: CancellationOrigin = .turn,
+    /// Steering stopped the request, not the task. An in-flight compaction
+    /// can still have been cancelled, so this is independent of its origin.
+    steering_handoff: bool = false,
     /// What the turn's "Cancelled" line asked, live and in a replay. A v2
     /// session saves `none` as a `cancel_question` item right before the
     /// turn's interruption piece; a turn without one asks.
@@ -4359,6 +4452,7 @@ pub fn dupeHistoryTurn(alloc: std.mem.Allocator, turn: HistoryTurn) !HistoryTurn
                 .cancelled_wait = cancelled_wait,
                 .terminal_reason = entry.terminal_reason,
                 .cancellation_origin = entry.cancellation_origin,
+                .steering_handoff = entry.steering_handoff,
                 .cancel_question = entry.cancel_question,
                 .stopped_by_exit = entry.stopped_by_exit,
                 .yielded = entry.yielded,
@@ -4467,6 +4561,8 @@ pub fn dupeExecutionMemory(alloc: std.mem.Allocator, memory: ExecutionMemory) !E
     else
         null;
     errdefer if (toolbox_menu) |menu| alloc.free(menu.text);
+    const sent_rules = if (memory.sent_rules) |saved| try dupeSavedSentRules(alloc, saved.workspace_root, saved.instructions, saved.copies, saved.compaction_count) else null;
+    errdefer if (sent_rules) |saved| freeSavedSentRules(alloc, saved);
     const model_calls = try dupeModelCallRecords(alloc, memory.model_calls);
     errdefer freeModelCallRecords(alloc, model_calls);
     const bridge_calls = try dupeBridgeCallRecords(alloc, memory.bridge_calls);
@@ -4480,6 +4576,7 @@ pub fn dupeExecutionMemory(alloc: std.mem.Allocator, memory: ExecutionMemory) !E
         .toolbox_noted = memory.toolbox_noted,
         .turn_effort = memory.turn_effort,
         .effort_update = memory.effort_update,
+        .sent_rules = sent_rules,
         .turn_summary = memory.turn_summary,
         .model_calls = model_calls,
         .bridge_calls = bridge_calls,
@@ -4495,6 +4592,7 @@ pub fn freeExecutionMemory(alloc: std.mem.Allocator, memory: ExecutionMemory) vo
     freePersistedContextNotes(alloc, memory.context_notes);
     if (memory.runtime_context) |texts| freeRuntimeContext(alloc, texts);
     if (memory.toolbox_menu) |menu| alloc.free(menu.text);
+    if (memory.sent_rules) |saved| freeSavedSentRules(alloc, saved);
 }
 
 /// Caller owns the result; free it with `freeRuntimeContext`.

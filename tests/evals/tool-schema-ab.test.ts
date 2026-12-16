@@ -2,6 +2,8 @@ import { describe, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { FAKE_GATEWAY_MODEL, fakeGatewaySerializedToolCall, fakeGatewaySse, startFakeGateway } from "../e2e/tmux-helpers";
+import { FX_BIN, parseStreamToolCalls } from "./eval-helpers";
 import {
   applyVariant,
   armKey,
@@ -9,6 +11,7 @@ import {
   callFailure,
   extractToolCalls,
   isRemoteCommand,
+  modelInput,
   MONITOR_PROBES,
   numberIn,
   parseStreamUsage,
@@ -16,9 +19,13 @@ import {
   reusableRun,
   rootRequest,
   runOne,
+  runToolCalls,
   startProxy,
   summarize,
+  table,
   transformStream,
+  usageOf,
+  usageTotals,
   type RecordedRequest,
   type RunResult,
   type Task,
@@ -112,6 +119,54 @@ describe("tool schema A/B helpers", () => {
     expect(parseStreamUsage('data: {"type":"text-delta"}')).toBeNull();
   });
 
+  test("a count the finish part leaves out is unknown, not a measured zero", () => {
+    expect(parseStreamUsage('data: {"type":"finish","finishReason":{"unified":"stop"}}')).toBeNull();
+    expect(parseStreamUsage('data: {"type":"finish","usage":{"inputTokens":{"total":200}}}')).toEqual({
+      input: 200,
+      cacheRead: null,
+      cacheWrite: null,
+      output: null,
+    });
+    expect(parseStreamUsage('data: {"type":"finish","usage":{"inputTokens":{"total":200,"cacheRead":0,"cacheWrite":0},"outputTokens":{"total":3}}}')).toEqual({
+      input: 200,
+      cacheRead: 0,
+      cacheWrite: 0,
+      output: 3,
+    });
+    expect(usageOf({ inputTokens: { total: 9 }, outputTokens: 2 })).toEqual({ input: 9, cacheRead: null, cacheWrite: null, output: 2 });
+    expect(usageOf(undefined)).toBeNull();
+  });
+
+  test("a run's token total is unknown when an agent request did not report its part", () => {
+    const request = (usage: RecordedRequest["usage"]): RecordedRequest => ({
+      seq: 1,
+      agent: true,
+      toolsHash: null,
+      toolsBytes: 0,
+      toolProps: {},
+      prompt: [],
+      usage,
+      providerSearch: false,
+      status: 200,
+    });
+    const noUsage = parseStreamUsage('data: {"type":"finish","finishReason":{"unified":"stop"}}');
+    expect(usageTotals([request(noUsage), request(noUsage)])).toEqual({
+      inputTokens: null,
+      cacheReadTokens: null,
+      cacheWriteTokens: null,
+      outputTokens: null,
+      usageMissing: 2,
+    });
+    const full = { input: 50, cacheRead: 40, cacheWrite: 5, output: 7 };
+    expect(usageTotals([request(full), request({ ...full, cacheRead: null })])).toEqual({
+      inputTokens: 100,
+      cacheReadTokens: null,
+      cacheWriteTokens: 10,
+      outputTokens: 14,
+      usageMissing: 0,
+    });
+  });
+
   test("tool calls pair with their results and error outputs count as errors", () => {
     const calls = extractToolCalls([
       user("go"),
@@ -160,6 +215,10 @@ describe("tool schema A/B helpers", () => {
     const rows = summarize([run("A", true, 1, 100), run("A", false, 0, 300), run("B", true, 2, 50)], (r) => r.arm);
     expect(rows.A).toMatchObject({ runs: 2, pass: 1, allErrors: 1, missedTarget: 1, meanInputTokens: 200, meanCacheReadTokens: 100, meanCacheWriteTokens: 50, meanRequests: 2 });
     expect(rows.B).toMatchObject({ runs: 1, pass: 1, missedTarget: 0, meanInputTokens: 50 });
+    const unknownRead = { ...run("C", true, 1, 300), cacheReadTokens: null } as RunResult;
+    const withUnknown = summarize([run("C", true, 1, 100), unknownRead], (r) => r.arm);
+    expect(withUnknown.C).toMatchObject({ meanInputTokens: 200, meanCacheReadTokens: null, meanCacheWriteTokens: 50 });
+    expect(table(withUnknown)).toContain("| 200 | unknown | 50 |");
   });
 
   test("a number matches only as a whole number", () => {
@@ -534,6 +593,239 @@ describe("tool schema A/B helpers", () => {
       expect(open).toBe(false);
     }
     expect(readdirSync("/tmp").filter((name) => name.startsWith(prefix) && !before.has(name))).toEqual([]);
+  });
+});
+
+describe("tool call counts of a run", () => {
+  test("a response's tool calls keep the model's arguments, also when only input parts carried them", () => {
+    const stream = [
+      'data: {"type":"tool-input-start","id":"a","toolName":"read_file"}',
+      'data: {"type":"tool-input-delta","id":"a","delta":"{\\"path\\":"}',
+      'data: {"type":"tool-input-delta","id":"a","delta":"\\"x\\"}"}',
+      'data: {"type":"tool-call","toolCallId":"a","toolName":"read_file","input":"{\\"path\\":\\"x\\"}"}',
+      'data: {"type":"tool-input-start","id":"b","toolName":"shell"}',
+      'data: {"type":"tool-input-delta","id":"b","delta":"{\\"command\\":\\"ls\\"}"}',
+      'data: {"type":"tool-call","toolCallId":"c","toolName":"web_search","input":{"query":"q"},"providerExecuted":true}',
+      "data: [DONE]",
+    ].join("\n");
+    expect(parseStreamToolCalls(stream)).toEqual([
+      { id: "a", name: "read_file", inputRaw: '{"path":"x"}', providerExecuted: false },
+      { id: "b", name: "shell", inputRaw: '{"command":"ls"}', providerExecuted: false },
+      { id: "c", name: "web_search", inputRaw: '{"query":"q"}', providerExecuted: true },
+    ]);
+  });
+
+  test("a final call fx never reported counts as unanswered, and off-schema fields come from the model's arguments", () => {
+    const request = (prompt: Array<Record<string, unknown>>, responseCalls: RecordedRequest["responseCalls"]): RecordedRequest =>
+      ({ seq: 1, agent: true, toolsHash: null, toolsBytes: 0, toolProps: {}, prompt, usage: null, providerSearch: false, status: 200, responseCalls });
+    const first = request([user("task")], [{ id: "w", name: "shell", inputRaw: '{"request":{"command":"ls"}}', providerExecuted: false }]);
+    const root = request(
+      [
+        user("task"),
+        { role: "assistant", content: [{ type: "tool-call", toolCallId: "w", toolName: "shell", input: { action: "run", command: "ls" } }] },
+        { role: "tool", content: [{ type: "tool-result", toolCallId: "w", output: { type: "text", value: "README.md" } }] },
+      ],
+      [
+        { id: "k", name: "read_file", inputRaw: '{"path":"a"}', providerExecuted: false },
+        { id: "cut", name: "read_file", inputRaw: '{"path":', providerExecuted: false },
+      ],
+    );
+    // fx reports the cut-off call with null arguments; it ran nothing, so nothing was repaired.
+    const calls = runToolCalls([first, root], "task", [{ name: "read_file", status: "error", callId: "cut", resultText: "Tool arguments ended before the JSON was complete" }]);
+    expect(calls.map((c) => [c.id, c.error, c.resultType, c.repaired])).toEqual([
+      ["w", false, "text", true],
+      ["k", false, null, false],
+      ["cut", true, "error-text", false],
+    ]);
+    expect(modelInput(calls[0])).toEqual({ request: { command: "ls" } });
+    expect(calls[1].input).toEqual({ path: "a" });
+  });
+
+  // The deep review of #6623, BLOCKING 4 and 5: fx takes a call's tool and
+  // arguments from its input parts when the tool-call part leaves them out,
+  // and joins input parts under a provisional id to the call with the same
+  // tool and arguments (`src/gateway/client.zig`).
+  test("a call keeps its streamed tool and arguments when the tool-call part leaves them out, and a provisional input id counts once", () => {
+    const stream = [
+      'data: {"type":"tool-input-start","id":"sf","toolName":"read_file"}',
+      'data: {"type":"tool-input-delta","id":"sf","delta":"{\\"path\\":\\"notes.txt\\",\\"line_count\\":\\"1\\"}"}',
+      'data: {"type":"tool-input-end","id":"sf"}',
+      'data: {"type":"tool-call","toolCallId":"sf"}',
+      'data: {"type":"tool-input-start","id":"prov_1","toolName":"shell"}',
+      'data: {"type":"tool-input-delta","id":"prov_1","delta":"{\\"command\\": \\"exit 3\\", \\"action\\": \\"run\\"}"}',
+      'data: {"type":"tool-input-end","id":"prov_1"}',
+      'data: {"type":"tool-call","toolCallId":"final_1","toolName":"shell","input":"{\\"action\\":\\"run\\",\\"command\\":\\"exit 3\\"}"}',
+      "data: [DONE]",
+    ].join("\n");
+    expect(parseStreamToolCalls(stream)).toEqual([
+      { id: "sf", name: "read_file", inputRaw: '{"path":"notes.txt","line_count":"1"}', providerExecuted: false },
+      { id: "final_1", name: "shell", inputRaw: '{"action":"run","command":"exit 3"}', providerExecuted: false },
+    ]);
+  });
+
+  const agentRequest = (prompt: Array<Record<string, unknown>>, responseCalls: RecordedRequest["responseCalls"] = []): RecordedRequest =>
+    ({ seq: 1, agent: true, toolsHash: null, toolsBytes: 0, toolProps: {}, prompt, usage: null, providerSearch: false, status: 200, responseCalls });
+  const streamedCall = (id: string, name: string, inputRaw: string) => ({ id, name, inputRaw, providerExecuted: false });
+
+  // The deep review of #6623, BLOCKING 2.
+  test("a call that sends an earlier id again still counts, with the outcome fx reported last", () => {
+    const failing = '{"action":"run","command":"exit 3"}';
+    const call = { role: "assistant", content: [{ type: "tool-call", toolCallId: "same_id", toolName: "shell", input: failing }] };
+    const outcome = (n: number) => `{"state":"completed","exit_code":3,"try":${n}}`;
+    const result = (n: number) => ({ role: "tool", content: [{ type: "tool-result", toolCallId: "same_id", output: { type: "error-text", value: outcome(n) } }] });
+    const shell = [streamedCall("same_id", "shell", failing)];
+    const requests = [
+      agentRequest([user("task")], shell),
+      agentRequest([user("task"), call, result(1)], shell),
+      agentRequest([user("task"), call, result(1), call, result(2)], shell),
+    ];
+    const fx = [1, 2, 3].map((n) => ({ name: "shell", status: "error", callId: "same_id", arguments: JSON.parse(failing), resultText: outcome(n) }));
+    const calls = runToolCalls(requests, "task", fx);
+    expect(calls.map((c) => [c.id, c.error, callFailure(c), c.repaired])).toEqual(Array(3).fill(["same_id", true, "exited", false]));
+    expect(calls.map((c) => JSON.parse(c.resultText).try)).toEqual([1, 2, 3]);
+  });
+
+  // The deep review of #6623, BLOCKING 3.
+  test("a subagent call with the root call's id leaves the root call's streamed arguments alone", () => {
+    const delegate = '{"agent":"reader","message":"read notes"}';
+    const requests = [
+      agentRequest([user("task")], [streamedCall("call_0", "subagent", delegate)]),
+      agentRequest([user("read notes")], [streamedCall("call_0", "read_file", '{"path":"notes.txt"}')]),
+      agentRequest([
+        user("task"),
+        { role: "assistant", content: [{ type: "tool-call", toolCallId: "call_0", toolName: "subagent", input: delegate }] },
+        { role: "tool", content: [{ type: "tool-result", toolCallId: "call_0", output: { type: "text", value: "done" } }] },
+      ]),
+    ];
+    const calls = runToolCalls(requests, "task", []);
+    expect(calls.map((c) => [c.id, c.name, c.modelInputRaw, c.repaired])).toEqual([["call_0", "subagent", delegate, false]]);
+    expect(modelInput(calls[0])).toEqual(JSON.parse(delegate));
+  });
+
+  // The deep review of #6623, BLOCKING 1: fx shows a call's arguments and
+  // result masked and cut, a toolbox run as the tool it ran, and arguments it
+  // could not read as null (`src/core/cli/ask_tool_call_json.zig`).
+  test("a call that ended the turn keeps the model's arguments, and a shell command fx reports a result for counts as started", () => {
+    const secret = JSON.stringify({ action: "run", command: "echo token=abc && exit 3" });
+    const long = JSON.stringify({ path: "a.txt", content: "x".repeat(4500) });
+    const box = JSON.stringify({ run: "mcp__tracker__create_ticket", arguments: { title: "Bug", priority: "high" } });
+    const deep = `{"path":"a.txt","x":${'{"a":'.repeat(70)}1${"}".repeat(70)}}`;
+    const streamed = [streamedCall("secret", "shell", secret), streamedCall("long", "write_file", long), streamedCall("box", "toolbox", box), streamedCall("deep", "read_file", deep)];
+    const fx = [
+      { name: "shell", status: "error", callId: "secret", arguments: { action: "run", command: "…[cut before a secret-named field; 24 more bytes]" }, resultText: "…[cut before a secret-named field; 80 more bytes]", commandStarted: true },
+      { name: "write_file", status: "success", callId: "long", arguments: { path: "a.txt", content: `${"x".repeat(4096)}…[404 more bytes]` }, resultText: "wrote a.txt" },
+      { name: "mcp__tracker__create_ticket", status: "success", callId: "box", arguments: { title: "Bug", priority: "high" }, resultText: "created" },
+      { name: "read_file", status: "error", callId: "deep", arguments: null, resultText: "arguments nest too deep" },
+    ];
+    const calls = runToolCalls([agentRequest([user("task")], streamed)], "task", fx);
+    expect(calls.map((c) => [c.id, c.name, c.inputRaw, c.modelInputRaw, c.repaired, callFailure(c)])).toEqual([
+      ["secret", "shell", secret, secret, false, "exited"],
+      ["long", "write_file", long, long, false, null],
+      ["box", "toolbox", box, box, false, null],
+      ["deep", "read_file", deep, deep, false, "rejected"],
+    ]);
+    expect(calls[2].input).toEqual(JSON.parse(box));
+  });
+
+  // A call whose turn ended right after it never reaches a later request, and
+  // the requests show the arguments fx repaired, not the ones the model sent.
+  test("runOne counts the call that ended the turn and marks the call fx repaired", async () => {
+    const failing = '{"action":"run","command":"exit 3"}';
+    const upstream = startFakeGateway([
+      fakeGatewaySerializedToolCall("read", "read_file", '{"path":"notes.txt","line_count":"1"}'),
+      fakeGatewaySerializedToolCall("fail-1", "shell", failing),
+      fakeGatewaySerializedToolCall("fail-2", "shell", failing),
+      // The third identical failure ends the turn (max_unchanged_shell_failure_steps).
+      fakeGatewaySerializedToolCall("fail-3", "shell", failing),
+    ]);
+    const task: Task = {
+      id: "count-last-call",
+      tool: "shell",
+      setup: (repo) => writeFileSync(join(repo, "notes.txt"), "one\ntwo\n"),
+      prompt: () => "Read notes.txt, then run the failing command.",
+      check: () => ({ pass: true, reason: "ok" }),
+    };
+    const savedKey = process.env.AI_GATEWAY_API_KEY;
+    process.env.AI_GATEWAY_API_KEY = "fake-key";
+    try {
+      const arm = { name: "a", bin: FX_BIN, variant: {}, variantPath: "none" };
+      const result = await runOne(arm, FAKE_GATEWAY_MODEL, task, 1, "fake-key", true, upstream.baseUrl);
+      expect(result.calls.map((c) => [c.id, c.name, c.error])).toEqual([
+        ["read", "read_file", false],
+        ["fail-1", "shell", true],
+        ["fail-2", "shell", true],
+        ["fail-3", "shell", true],
+      ]);
+      expect([result.allErrors, result.exitedCalls, result.targetErrors, result.rejectedCalls]).toEqual([3, 3, 3, 0]);
+      const [read, ...shells] = result.calls;
+      expect(read.input).toEqual({ path: "notes.txt", line_count: 1 });
+      expect(read.modelInputRaw).toBe('{"path":"notes.txt","line_count":"1"}');
+      expect(read.repaired).toBe(true);
+      expect(shells.map((c) => [c.modelInputRaw, c.repaired])).toEqual(Array(3).fill([failing, false]));
+      expect(result.repairedCalls).toBe(1);
+    } finally {
+      if (savedKey === undefined) delete process.env.AI_GATEWAY_API_KEY;
+      else process.env.AI_GATEWAY_API_KEY = savedKey;
+      upstream.stop();
+    }
+  }, 120_000);
+
+  // The deep review of #6623, BLOCKING 1, 2, and 4, through the real fx: a
+  // call whose tool-call part leaves out its tool and arguments, then three
+  // failing commands that name a secret word and send the same id each time.
+  test("runOne counts a reused id's last call as an exited command, not a repair, and sees a repair of input-part arguments", async () => {
+    const failing = '{"action":"run","command":"echo token=abc && exit 3"}';
+    const upstream = startFakeGateway([
+      fakeGatewaySse([
+        { type: "tool-input-start", id: "sf", toolName: "read_file" },
+        { type: "tool-input-delta", id: "sf", delta: '{"path":"notes.txt","line_count":"1"}' },
+        { type: "tool-input-end", id: "sf" },
+        { type: "tool-call", toolCallId: "sf" },
+        { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+      ]),
+      fakeGatewaySerializedToolCall("same_id", "shell", failing),
+      fakeGatewaySerializedToolCall("same_id", "shell", failing),
+      fakeGatewaySerializedToolCall("same_id", "shell", failing),
+    ]);
+    const task: Task = {
+      id: "count-reused-id",
+      tool: "shell",
+      setup: (repo) => writeFileSync(join(repo, "notes.txt"), "one\ntwo\n"),
+      prompt: () => "Read notes.txt, then run the failing command.",
+      check: () => ({ pass: true, reason: "ok" }),
+    };
+    const savedKey = process.env.AI_GATEWAY_API_KEY;
+    process.env.AI_GATEWAY_API_KEY = "fake-key";
+    try {
+      const arm = { name: "a", bin: FX_BIN, variant: {}, variantPath: "none" };
+      const result = await runOne(arm, FAKE_GATEWAY_MODEL, task, 1, "fake-key", true, upstream.baseUrl);
+      expect(result.fxToolCalls.length).toBe(4);
+      expect(result.calls.map((c) => [c.id, c.name, c.error, c.repaired])).toEqual([
+        ["sf", "read_file", false, true],
+        ["same_id", "shell", true, false],
+        ["same_id", "shell", true, false],
+        ["same_id", "shell", true, false],
+      ]);
+      expect(result.calls[0].modelInputRaw).toBe('{"path":"notes.txt","line_count":"1"}');
+      expect([result.exitedCalls, result.rejectedCalls, result.repairedCalls]).toEqual([3, 0, 1]);
+    } finally {
+      if (savedKey === undefined) delete process.env.AI_GATEWAY_API_KEY;
+      else process.env.AI_GATEWAY_API_KEY = savedKey;
+      upstream.stop();
+    }
+  }, 120_000);
+
+  // The deep review of #6623, FOLLOW-UP 2.
+  test("a summary adds up repaired calls, with none for a run stored before they were counted, and the table shows them", () => {
+    const run = (arm: string, repairedCalls?: number) =>
+      ({ arm, pass: true, targetCalls: 1, targetErrors: 0, allErrors: 0, rejectedCalls: 0, exitedCalls: 0, repairedCalls, offSchemaFields: [], inputTokens: 10, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 1, agentRequests: 1, toolsBytes: 100 }) as unknown as RunResult;
+    const rows = summarize([run("A", 2), run("A", 1), run("B")], (r) => r.arm);
+    expect([rows.A.repairedCalls, rows.B.repairedCalls]).toEqual([3, 0]);
+    const [header, rule, rowA] = table(rows).split("\n");
+    const cells = (line: string) => line.split("|").slice(1, -1).map((cell) => cell.trim());
+    expect(cells(rule).length).toBe(cells(header).length);
+    expect(cells(rowA).length).toBe(cells(header).length);
+    expect(cells(rowA)[cells(header).indexOf("repaired")]).toBe("3");
   });
 });
 

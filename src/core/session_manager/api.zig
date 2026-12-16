@@ -546,6 +546,15 @@ pub const Manager = struct {
         return m.catalog().list(gpa, filter, cursor, @max(limit, 1));
     }
 
+    /// The first page of `list(filter, null, limit)`, without `skip_id`,
+    /// plus every later session with the last one's time, read from the
+    /// recent file and the index lines appended since, or null when that
+    /// file cannot say and the caller must `list` (D124).
+    pub fn recentPage(m: *Manager, gpa: std.mem.Allocator, filter: Filter, limit: usize, skip_id: ?[]const u8) ListError!?ListPage {
+        if (!try readyToRead(m)) return .{ .arena = .init(gpa), .items = &.{}, .next = null };
+        return m.catalog().recentPage(gpa, filter, @max(limit, 1), skip_id);
+    }
+
     /// Deletes a session and the children it owns. Busy if any is open.
     /// Order per session (`tests/tla/session_manager/Catalog.tla`): children first, then the
     /// rename to `.trash`, the index tombstone, and the purge. fx removes
@@ -968,6 +977,7 @@ test {
     _ = @import("fold.zig");
     _ = @import("session.zig");
     _ = @import("catalog.zig");
+    _ = @import("recent.zig");
     _ = @import("lock_wait.zig");
     _ = @import("testing_corpus.zig");
     // Fault injection and traces exist only with -Dhooks=true.
@@ -3294,25 +3304,29 @@ const api_tests = struct {
         defer f.deinit();
         const m = f.manager;
         const s = try m.openNew(.{ .workspace = "/w", .host = .app });
+        defer s.release();
         _ = try s.append(&.{ .turn_started, piece, .turn_committed });
         const Writer = struct {
             fn run(session: api.Session) void {
                 for (0..200) |_| _ = session.append(&.{ .turn_started, piece, .turn_committed }) catch return;
             }
         };
-        const writer = try std.Thread.spawn(.{}, Writer.run, .{s});
-        for (0..200) |_| {
-            var page = try s.read(gpa, .end, .backward, 20);
-            defer page.deinit();
-            // Newest first, one line after another, never a torn line.
-            for (page.entries[1..], page.entries[0 .. page.entries.len - 1]) |older, newer| {
-                try testing.expectEqual(newer.seq - 1, older.seq);
+        {
+            // Joins the writer before the session it appends to is released,
+            // also when a read or a check below fails.
+            const writer = try std.Thread.spawn(.{}, Writer.run, .{s});
+            defer writer.join();
+            for (0..200) |_| {
+                var page = try s.read(gpa, .end, .backward, 20);
+                defer page.deinit();
+                // Newest first, one line after another, never a torn line.
+                for (page.entries[1..], page.entries[0 .. page.entries.len - 1]) |older, newer| {
+                    try testing.expectEqual(newer.seq - 1, older.seq);
+                }
             }
         }
-        writer.join();
         try s.close();
         try testing.expectError(error.SessionClosed, s.read(gpa, .end, .backward, 10));
-        s.release();
     }
 
     test "the index entry reads the workspace from its own state copy while another thread moves it" {

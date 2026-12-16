@@ -137,6 +137,9 @@ pub const Input = struct {
     /// sets it: a rule file's deletion is news only where its path's rules
     /// allow a read. A tool call keeps failing on a missing path.
     judge_missing_path: bool = false,
+    /// The chat whose call is admitted, for its review's trace record
+    /// (`diagnostics.openChat`).
+    trace_chat: u64 = 0,
 };
 
 fn registeredTool(input: Input, name: []const u8) ?*const tool_dispatch.Tool {
@@ -582,6 +585,7 @@ fn targetFailureText(alloc: Allocator, failure: file_mutation_contract.FileTarge
     return switch (failure) {
         .hooks_trust_file => try alloc.dupe(u8, "the hooks trust file changes only through fx hook trust"),
         .control_dir => try alloc.dupe(u8, "the control dir takes only commands its controller signs; no file tool writes it"),
+        .control_dir_unchecked => try alloc.dupe(u8, "fx cannot check where the control dir is, so no file tool writes until it can; make the folders on its path readable again"),
         else => try fmt_rt.allocPrint(alloc, "file mutation target resolution failed: {s}", .{@tagName(failure)}),
     };
 }
@@ -678,7 +682,7 @@ fn preflightPreparedFileMutation(
     // or rule stands in for it (`control_file_targets.zig`). A settings change needs the person only when it changes
     // an authority key, which only the prepared change can tell.
     const control = targets.control_file;
-    const whole_control_file = control == .person_only or control == .agents_unchecked;
+    const whole_control_file = control == .person_only or control == .unchecked;
 
     const policy_result = if (request.permission_mode == .yolo)
         try permissions.authorizePreparedFileMutationTargets(arena, &targets)
@@ -719,7 +723,12 @@ fn preflightPreparedFileMutation(
     // settings change whose read needs a prompt waits for a person, as any such change does.
     if (control != .none and !request.person_can_answer and !request.prepare_permission_identity) {
         if (whole_control_file) {
-            return .{ .tool_failure = try control_file_targets.noPersonRefusal(arena, policy_targets.canonical_target_path) };
+            return .{ .tool_failure = try control_file_targets.noPersonRefusal(
+                arena,
+                request.workspace_root,
+                control,
+                policy_targets.canonical_target_path,
+            ) };
         }
         if (read_requires_prompt) {
             input_owned = false;
@@ -773,7 +782,7 @@ fn preflightPreparedFileMutation(
     };
     const control_file = switch (control) {
         .none => false,
-        .person_only, .agents_unchecked => true,
+        .person_only, .unchecked => true,
         .settings => try control_file_targets.settingsChangeNeedsPerson(
             arena,
             switch (authorization.prepared.?.preimage) {
@@ -783,7 +792,7 @@ fn preflightPreparedFileMutation(
             authorization.prepared.?.after_content,
         ),
     };
-    authorization.control_file = control_file;
+    authorization.control_file = if (control_file) control else .none;
     if (request.session_permission_state) |state| {
         // As for any other call, a key lost to out of memory, which a failed
         // write into memory also is, would skip a saved deny.
@@ -1319,6 +1328,7 @@ fn reviewedActionText(action: permission_auto_classifier.Action) []const u8 {
 /// Records a review for `/trace`. With no reviewed action, as when no review
 /// could start, the call's own arguments stand in for it.
 fn recordAutoReview(
+    chat: u64,
     call: ToolCall,
     review_turn: ?permission_auto_classifier.ReviewTurnContext,
     action: ?permission_auto_classifier.Action,
@@ -1330,6 +1340,7 @@ fn recordAutoReview(
         .outcome = trace.outcome,
         .risk = trace.risk,
         .origin = traceOrigin(review_turn),
+        .chat = chat,
         .elapsed_ms = @intCast(std.math.clamp(ended_ms - started_ms, 0, std.math.maxInt(u32))),
         .call_id = call.id,
         .tool_name = call.name,
@@ -1349,6 +1360,7 @@ pub fn recordReusedReviewHold(
     call: ToolCall,
     hold: command_admission.PermissionOutcome,
     from_subagent: bool,
+    chat: u64,
 ) void {
     const evidence_incomplete = hold.denial_reason == .review_evidence_incomplete;
     const caution = hold.auto_review_result;
@@ -1357,6 +1369,7 @@ pub fn recordReusedReviewHold(
         .risk = if (caution) |result| traceRisk(result.risk) else .none,
         .origin = if (from_subagent) .subagent else .root,
         .reused = true,
+        .chat = chat,
         .call_id = call.id,
         .tool_name = call.name,
         .action = call.arguments_json,
@@ -1387,7 +1400,7 @@ fn reviewerUnavailableOutcome(
 ) !command_admission.PermissionOutcome {
     traceReviewerUnavailable(call, failure);
     const now_ms = io_mod.milliTimestamp();
-    recordAutoReview(call, input.permission_review_turn, null, .{ .outcome = .unavailable, .reason = @tagName(failure) }, now_ms, now_ms);
+    recordAutoReview(input.trace_chat, call, input.permission_review_turn, null, .{ .outcome = .unavailable, .reason = @tagName(failure) }, now_ms, now_ms);
     return .{
         .decision = .deny,
         .denial_reason = .review_unavailable,
@@ -1623,13 +1636,13 @@ fn runAutomaticReview(
             "event=auto_review_result tool_name={s} decision=cancelled_or_error fallback_reason={s} elapsed_ms={d} execution_started=false call_id={s}",
             .{ call.name, @errorName(err), io_mod.milliTimestamp() - started_ms, call.id },
         );
-        recordAutoReview(call, request.review_turn, request.action, .{ .outcome = .@"error", .reason = @errorName(err), .attempts = traceAttempts(arena, request), .attempts_omitted = traceAttemptsOmitted(request) }, started_ms, io_mod.milliTimestamp());
+        recordAutoReview(input.trace_chat, call, request.review_turn, request.action, .{ .outcome = .@"error", .reason = @errorName(err), .attempts = traceAttempts(arena, request), .attempts_omitted = traceAttemptsOmitted(request) }, started_ms, io_mod.milliTimestamp());
         return err;
     };
     var trace = reviewTraceOf(review);
     trace.attempts = traceAttempts(arena, request);
     trace.attempts_omitted = traceAttemptsOmitted(request);
-    recordAutoReview(call, request.review_turn, request.action, trace, started_ms, io_mod.milliTimestamp());
+    recordAutoReview(input.trace_chat, call, request.review_turn, request.action, trace, started_ms, io_mod.milliTimestamp());
     switch (review) {
         .valid => |result| debug_trace.logf(
             "permission",
@@ -1805,10 +1818,12 @@ fn resolveFileMutationPreflightAdmission(
             // Only a person changes a control file: no hook, bypass, or review answers for them. A subagent's prompt
             // goes to its parent, whose own check of the call comes here again, only in a tree a person answers.
             // Where no one can ask a person, the change does not run.
-            if (authorization.control_file) {
+            if (authorization.control_file != .none) {
                 if (personCanAnswer(input) and authorization.prepared != null) break :blk .{ .prompt = .{ .authorization = authorization } };
                 break :blk .{ .resolved = .{ .tool_failure = try control_file_targets.noPersonRefusal(
                     arena,
+                    input.workspace_root,
+                    authorization.control_file,
                     authorization.policy_targets.canonical_target_path,
                 ) } };
             }
@@ -2893,20 +2908,22 @@ fn requestFileMutationPermissionOutcomeFromAdmission(
             };
             const prompter = input.permission_prompter orelse break :blk unavailable;
             var authorization = pending.authorization;
+            // A change that stopped before fx read its file, as a control-file change does where no person answers,
+            // has nothing to show a prompt, so it waits as it would with no prompter.
+            const review = if (authorization.prepared) |*prepared|
+                &prepared.review
+            else
+                break :blk unavailable;
             var request_view = try fileMutationPermissionRequest(
                 "file_mutation",
                 authorization,
             );
             if (pending.unavailable_review) |hold| request_view.explanation = hold.review_explanation;
-            const review = if (authorization.prepared) |*prepared|
-                &prepared.review
-            else
-                return error.RequestProjectionTooLarge;
             const shell_epoch = shell_snapshot.processOwner().approvalEpoch();
             const read_disclosure_only = authorization.read_disclosure_required and
                 authorization.approval_intent == .equality_disclosure;
             // A user's PermissionRequest hook answers in place of a person when it can, but not for a control file.
-            const hook_verdict = if (authorization.control_file)
+            const hook_verdict = if (authorization.control_file != .none)
                 null
             else
                 permissionRequestVerdictOf(input, arena, call, request_view.label);
@@ -2966,7 +2983,7 @@ fn requestFileMutationPermissionOutcomeFromAdmission(
             };
             defer response.deinit();
             // A person's Always for a control file allows this change only: no grant stands in for their next answer.
-            if (authorization.control_file and response.decision == .always) response.decision = .once;
+            if (authorization.control_file != .none and response.decision == .always) response.decision = .once;
             if (response.decision == .once) {
                 authorization.approved_once_grants = try exactFileMutationGrants(
                     arena,
@@ -8523,6 +8540,49 @@ test "an instruction file outside the workspace whose folder became a file gets 
     }
 }
 
+test "an instruction file below a symlink to a file in a denied folder gets the denied folder's answer" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
+    try tmp.dir.createDirPath(io_mod.getIo(), "secret");
+    try tmp.dir.createDirPath(io_mod.getIo(), "front");
+    var plain = try tmp.dir.createFile(io_mod.getIo(), "secret/plain", .{ .truncate = true });
+    plain.close(io_mod.getIo());
+    try tmp.dir.symLink(io_mod.getIo(), "../secret/plain", "front/to_file", .{});
+    try tmp.dir.symLink(io_mod.getIo(), "../secret/plain/inner", "front/through_file", .{});
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace);
+    const front = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "front");
+    defer alloc.free(front);
+    const secret = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "secret");
+    defer alloc.free(secret);
+    const secret_pattern = try alloc.print("{s}/**", .{secret});
+    defer alloc.free(secret_pattern);
+
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var worker: WorkerRuntime = .{};
+    defer worker.deinit(alloc);
+    var input = testInputWithClassifier(&worker, permission_auto_classifier.Classifier.disabled());
+    input.workspace_root = workspace;
+    input.tool_registry = .{ .tools = &.{test_builtin_tools.read_file} };
+    var rules = [_]types.PermissionRule{.{
+        .permission = @constCast("read"),
+        .pattern = secret_pattern,
+        .action = .deny,
+    }};
+
+    for ([_][]const u8{ "to_file/AGENTS.md", "to_file/sub/AGENTS.md", "through_file/AGENTS.md" }) |below| {
+        const rules_path = try std.Io.Dir.path.join(arena, &.{ front, below });
+        input.permission_rules = .{};
+        try std.testing.expect(try instructionReadAllowed(input, arena, rules_path, .ask, &.{}));
+        input.permission_rules = .{ .rules = &rules };
+        try std.testing.expect(!try instructionReadAllowed(input, arena, rules_path, .ask, &.{}));
+    }
+}
+
 test "an instruction file is never readable without a built-in read_file, whatever the rules say" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -12044,6 +12104,58 @@ test "/189: a subagent in a tree no person answers stops a control-file edit bef
         try std.testing.expect(std.mem.find(u8, failure.*, "~/.fx/mcp.json is one of fx's control files") != null);
     }
     try std.testing.expectEqualStrings(failures[0], failures[1]);
+    try std.testing.expectEqual(@as(usize, 0), parent.calls);
+    try std.testing.expectEqual(@as(usize, 0), fake.calls);
+}
+
+test "FXC-4782: a subagent in a tree no person answers gets a plain permission refusal for a settings change it may not read" {
+    const alloc = std.testing.allocator;
+    var fx: ControlFileFixture = undefined;
+    try fx.init(alloc);
+    defer fx.deinit(alloc);
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var worker: WorkerRuntime = .{};
+    defer worker.deinit(alloc);
+    var fake = FakeAutoClassifier{};
+    var parent = RecordingPrompter{ .decision = .once };
+    var input = testInputWithClassifier(
+        &worker,
+        permission_auto_classifier.Classifier.withOverride(@ptrCast(&fake), FakeAutoClassifier.classify),
+    );
+    input.workspace_root = fx.workspace;
+    // A subagent under `fx ask`: its parent checks its calls, and no person answers the parent.
+    input.permission_prompter = parent.parentPrompter();
+    const path = try std.Io.Dir.path.join(arena, &.{ fx.home, ".fx", "settings.json" });
+
+    const Change = struct { tool: []const u8, field: []const u8, value: []const u8 };
+    const changes = [_]Change{
+        .{ .tool = "edit_file", .field = "old_string", .value = "\"permission_mode\":\"auto\"" },
+        .{ .tool = "edit_file", .field = "old_string", .value = "not-in-the-file" },
+        .{ .tool = "write_file", .field = "content", .value = "{\"theme\":\"light\",\"permission_mode\":\"auto\"}" },
+    };
+    for ([_]types.PermissionAction{ .deny, .ask }) |read_action| {
+        var rules = [_]types.PermissionRule{.{ .permission = @constCast("read"), .pattern = @constCast("*"), .action = read_action }};
+        input.permission_rules = .{ .rules = &rules };
+        for ([_]PermissionMode{ .auto, .ask }) |mode| {
+            for (changes) |change| {
+                var out: std.Io.Writer.Allocating = .init(arena);
+                try out.writer.writeAll("{\"path\":");
+                try std.json.Stringify.value(path, .{}, &out.writer);
+                try out.writer.print(",\"{s}\":", .{change.field});
+                try std.json.Stringify.value(change.value, .{}, &out.writer);
+                if (std.mem.eql(u8, change.tool, "edit_file")) try out.writer.writeAll(",\"new_string\":\"x\"");
+                try out.writer.writeAll("}");
+                const call: ToolCall = .{ .id = "cf-child-settings", .name = change.tool, .arguments_json = out.written() };
+                const outcome = try requestPermissionOutcome(input, arena, call, mode, &.{});
+                // The same answer whether the guess matches or not: no failure text that quotes or counts the file.
+                try std.testing.expect(outcome.execution_authority == null);
+                try std.testing.expect(outcome.tool_failure == null);
+                try std.testing.expectEqual(ToolPermissionDecision.permission_required, outcome.decision);
+            }
+        }
+    }
     try std.testing.expectEqual(@as(usize, 0), parent.calls);
     try std.testing.expectEqual(@as(usize, 0), fake.calls);
 }

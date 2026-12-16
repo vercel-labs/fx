@@ -171,6 +171,42 @@ pub fn effortUpdates(model: []const u8) bool {
 
 const first_gpt_effort_updates: ModelVersion = .{ .major = 6, .minor = 0 };
 
+/// Whether `model` sends the notes it writes for the person between tool
+/// calls as progress-update thinking blocks, which Anthropic leaves empty
+/// unless a request asks `thinking.display: "updates"`. Under that display a
+/// reasoning block with text is such a note, so it is reply text.
+pub fn writesProgressUpdates(model: []const u8) bool {
+    const prefix = "anthropic/claude-";
+    if (!std.mem.startsWith(u8, model, prefix)) return false;
+    const rest = model[prefix.len..];
+    const dash = std.mem.findScalar(u8, rest, '-') orelse return false;
+    const family = rest[0..dash];
+    const version = leadingVersion(rest[dash + 1 ..]) orelse return false;
+    for (first_progress_update_versions) |first| {
+        if (std.mem.eql(u8, family, first.family)) return version.atLeast(first.version);
+    }
+    return false;
+}
+
+/// The first version of each Claude family that writes progress updates.
+const first_progress_update_versions = [_]struct { family: []const u8, version: ModelVersion }{
+    .{ .family = "opus", .version = .{ .major = 5, .minor = 5 } },
+    .{ .family = "sonnet", .version = .{ .major = 5, .minor = 5 } },
+    .{ .family = "fable", .version = .{ .major = 5, .minor = 0 } },
+    .{ .family = "mythos", .version = .{ .major = 5, .minor = 1 } },
+};
+
+test "Claude Opus and Sonnet 5.5, Fable 5, and Mythos 5.1 and later write progress updates" {
+    for ([_][]const u8{ "anthropic/claude-opus-5.5", "anthropic/claude-sonnet-5.5", "anthropic/claude-opus-6", "anthropic/claude-fable-5", "anthropic/claude-fable-5.1", "anthropic/claude-mythos-5.1", "anthropic/claude-opus-5.5-fast" }) |model| {
+        errdefer std.debug.print("failed case: {s}\n", .{model});
+        try std.testing.expect(writesProgressUpdates(model));
+    }
+    for ([_][]const u8{ "anthropic/claude-opus-5", "anthropic/claude-opus-4.8", "anthropic/claude-sonnet-5", "anthropic/claude-mythos-5", "anthropic/claude-haiku-5.5", "anthropic/claude-", "anthropic/claude-opus", "openai/gpt-6.1-sol", "claude-opus-5.5", "bedrock/anthropic.claude-opus-5.5" }) |model| {
+        errdefer std.debug.print("failed case: {s}\n", .{model});
+        try std.testing.expect(!writesProgressUpdates(model));
+    }
+}
+
 const ModelVersion = struct {
     major: u32,
     minor: u32,

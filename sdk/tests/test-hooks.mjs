@@ -919,6 +919,31 @@ for (const propagateCorrelation of [false, true]) {
   }
 }
 
+// An observer is read once, so the functions that were checked are the ones
+// called: an accessor can answer one way when checked and another way after.
+{
+  const events = [];
+  const reads = {};
+  const once = (name, first, later) => ({
+    enumerable: true,
+    get() { reads[name] = (reads[name] ?? 0) + 1; return reads[name] === 1 ? first : later; },
+  });
+  const observe = Object.defineProperties({}, {
+    onEvent: once("onEvent", (event) => events.push(event), undefined),
+    onError: once("onError", () => {}, true),
+    captureContent: once("captureContent", undefined, "yes"),
+  });
+  const mock = gateway([answer("observed once")]);
+  const engine = await createFxEngine({ ...base, fetch: mock.fetch, observe });
+  try {
+    assert.deepEqual(reads, { onEvent: 1, onError: 1, captureContent: 1 });
+    assert.equal((await drain(engine.prompt("observe me once"))).result.stopReason, "end_turn");
+    assert.ok(events.some((event) => event.type === "turn.start"), "the onEvent that was checked gets the events");
+  } finally {
+    await engine.close();
+  }
+}
+
 for (const hooks of [
   null,
   {},

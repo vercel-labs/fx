@@ -5,8 +5,9 @@
 //! it over `last-crash.jsonl`, so a failed write keeps the last saved record. The
 //! lines are the `fx_trace` header and a `fatal_error` record. Its error is
 //! `panic` for a panic and `signal` for a segfault. `trace_report.zig` reads that
-//! file. The message is masked for secrets first, by
-//! `text_utils.maskSecretsInto`. The handler then calls `std.debug.defaultPanic` or
+//! file. The message is masked for secrets first, whole or ended by a cut
+//! marker, by `text_utils.maskSecretsCutShortInto`, which reads past the kept
+//! bytes for a cut marker that ends a secret they hold. The handler then calls `std.debug.defaultPanic` or
 //! `std.debug.defaultHandleSegfault`, so stderr and the abort stay as they were.
 //!
 //! The handler can run on any thread and in any state, so it does not allocate
@@ -580,7 +581,7 @@ fn writeLines(w: *std.Io.Writer, fx_version: []const u8, git_commit: []const u8,
     try writeJsonStr(error_name, w);
     try w.writeAll(",\"message\":");
     var masked_buf: [masked_buf_bytes]u8 = undefined;
-    try writeJsonStr(keptMessage(text_utils.maskSecretsInto(&masked_buf, msg)), w);
+    try writeJsonStr(keptMessage(text_utils.maskSecretsCutShortInto(masked_buf_bytes, &masked_buf, msg)), w);
     if (pc_offset) |offset| try w.print(",\"pc_offset\":\"0x{x}\"", .{offset});
     if (utc) |text| try writeTime(w, "at", text, now_ms);
     try w.writeAll("}\n");
@@ -1064,6 +1065,14 @@ test "crash panic record masks each secret shape in the written record" {
     try std.testing.expect(std.mem.find(u8, record, "[redacted]") != null);
 }
 
+test "crash panic record masks a key that a cut marker ends" {
+    var buf: [record_buf_bytes]u8 = undefined;
+    const record = formatRecord(&buf, "0.0.17", "abc1234", 1_700_000_000_123, "panic", "label Running ghp_SplitValue123456... and \x1b(0sk-proj-abc\u{2026}");
+    try std.testing.expect(std.mem.find(u8, record, "SplitValue") == null);
+    try std.testing.expect(std.mem.find(u8, record, "sk-proj") == null);
+    try std.testing.expect(std.mem.find(u8, record, "Running [redacted]...") != null);
+}
+
 test "crash panic record leaves no secret byte when a secret crosses the 512-byte cut" {
     var buf: [record_buf_bytes]u8 = undefined;
     const Shape = struct { token: []const u8, body: []const u8 };
@@ -1084,6 +1093,54 @@ test "crash panic record leaves no secret byte when a secret crosses the 512-byt
                     std.debug.print("\nLEAK offset={d} token={s}\n", .{ offset, shape.token[0..4] });
                     return error.SecretLeaked;
                 }
+            }
+        }
+    }
+}
+
+test "crash panic record leaves no secret byte when a key that a cut marker ends crosses the 512-byte cut" {
+    var buf: [record_buf_bytes]u8 = undefined;
+    const body = "SplitValue123456";
+    for ([_][]const u8{ "...", "\u{2026}" }) |marker| {
+        var msg: [640]u8 = undefined;
+        for (490..513) |offset| {
+            @memset(&msg, 'a');
+            msg[offset - 1] = ' ';
+            const cut_key = "ghp_" ++ body;
+            @memcpy(msg[offset..][0..cut_key.len], cut_key);
+            @memcpy(msg[offset + cut_key.len ..][0..marker.len], marker);
+            msg[offset + cut_key.len + marker.len] = ' ';
+            const record = formatRecord(&buf, "0.0.17", "abc1234", 1_700_000_000_123, "panic", &msg);
+            var window: usize = 0;
+            while (window + 6 <= body.len) : (window += 1) {
+                if (std.mem.find(u8, record, body[window..][0..6]) != null) {
+                    std.debug.print("\nLEAK offset={d} marker={s}\n", .{ offset, marker });
+                    return error.SecretLeaked;
+                }
+            }
+        }
+    }
+}
+
+test "crash panic record leaves no secret byte when keys that cut markers end shorten the message before a split one" {
+    var buf: [record_buf_bytes]u8 = undefined;
+    const body = "SplitValue0123456789ABCDEFGHIJKL";
+    const cut_key = "ghp_" ++ body ++ "... ";
+    for (0..cut_key.len) |lead| {
+        var msg: [2048]u8 = undefined;
+        @memset(msg[0..lead], 'a');
+        if (lead > 0) msg[lead - 1] = ' ';
+        var end = lead;
+        while (end + cut_key.len <= msg.len) : (end += cut_key.len) {
+            @memcpy(msg[end..][0..cut_key.len], cut_key);
+        }
+        const record = formatRecord(&buf, "0.0.17", "abc1234", 1_700_000_000_123, "panic", msg[0..end]);
+        try std.testing.expect(std.mem.find(u8, record, "[redacted]...") != null);
+        var window: usize = 0;
+        while (window + 6 <= body.len) : (window += 1) {
+            if (std.mem.find(u8, record, body[window..][0..6]) != null) {
+                std.debug.print("\nLEAK lead={d}\n", .{lead});
+                return error.SecretLeaked;
             }
         }
     }

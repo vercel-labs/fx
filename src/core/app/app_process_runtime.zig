@@ -1,5 +1,4 @@
 const std = @import("std");
-const agents = @import("../agents/agents.zig");
 const app_worker_runtime = @import("app_worker_runtime.zig");
 const image_attachments = @import("../images/image_attachments.zig");
 const tool_result_errors = @import("../tooling/tool_result_errors.zig");
@@ -17,6 +16,15 @@ const credentials = @import("../auth/credentials.zig");
 /// line. `CrashLoop` is the crash-loop guard's notice (`recovery.crash_loop_notice`).
 fn isNoticeOnlyError(err: anyerror) bool {
     return err == error.RouteRecoveryStopped or err == error.CrashLoop;
+}
+
+/// Whether the work that just ended showed the text that ends its turn on an
+/// error, such as a provider's refusal, as its closing line. Clears the mark
+/// for the next work.
+fn takeTurnFailureTold(agent: anytype) bool {
+    if (comptime !@hasField(@TypeOf(agent.*), "turn_failure_told")) return false;
+    defer agent.turn_failure_told = false;
+    return agent.turn_failure_told;
 }
 
 fn compactionErrorHandled(work: worker_runtime.WorkItem, provenance: ?compaction_activity.ErrorProvenance, err: anyerror) bool {
@@ -76,9 +84,29 @@ pub fn cooperativeHost(comptime App: type) bool {
 pub fn Runtime(comptime App: type) type {
     return struct {
         const AppAgent = if (@hasField(App, "main_agent")) @FieldType(App, "main_agent") else struct {};
-        pub fn startWorkerThread(app: *App, agent: *AppAgent) !void {
-            enableCommitGate(agent);
-            agent.worker_thread = try std.Thread.spawn(.{}, workerThreadMain, .{app});
+
+        /// Starts `agent`'s worker thread for the work the caller is about
+        /// to queue, unless it has one. Every admission on the main loop
+        /// calls this first, so a chat that nobody gave work holds no
+        /// thread, and queued work always has one: a start that fails fails
+        /// the admission before it queues (`tests/tla/agents/WorkerStart.tla`
+        /// IdleHoldsNoThread, NoStrandedWork). A worker asked to stop refuses
+        /// the work, and a thread started for it would outlive its close's
+        /// join (JoinedWhenClosed). A subagent's thread starts when its run
+        /// is admitted, before its work is queued (`ensureChild`). A
+        /// cooperative host runs the work on its own loop.
+        pub fn startWorkerForWork(app: *App, agent: *AppAgent) !void {
+            if (comptime cooperativeHost(App)) return;
+            if (comptime @hasField(AppAgent, "role")) {
+                if (agent.role != .instance) return;
+            }
+            if (agent.worker_thread != null or agent.worker.stopRequested()) return;
+            try startAgentWorkerThread(app, agent);
+            debug_trace.eventf("host", "worker_started", .{}, "screen={d}", .{agentScreenId(agent)});
+        }
+
+        fn agentScreenId(agent: *const AppAgent) u64 {
+            return if (comptime @hasField(AppAgent, "screen_id")) agent.screen_id else 0;
         }
 
         /// The main loop commits each finished turn of a threaded agent
@@ -97,7 +125,7 @@ pub fn Runtime(comptime App: type) type {
         /// Starts `agent`'s own worker thread, which runs main's worker loop
         /// for that agent's conversation. A cooperative host runs no agent
         /// threads, so it hosts only its first agent.
-        pub fn startAgentWorkerThread(app: *App, agent: *agents.Agent) !void {
+        pub fn startAgentWorkerThread(app: *App, agent: *AppAgent) !void {
             if (comptime cooperativeHost(App)) return error.AgentThreadsUnavailable;
             enableCommitGate(agent);
             agent.worker_thread = try std.Thread.spawn(.{}, agentWorkerThreadMain, .{ app, agent });
@@ -145,13 +173,14 @@ pub fn Runtime(comptime App: type) type {
             try flush_frame(app);
 
             var failure_provenance: ?compaction_activity.ErrorProvenance = null;
+            _ = takeTurnFailureTold(agent);
             app.processQueuedWork(agent, work, &failure_provenance) catch |err| {
                 settleCompactionWorkFailure(&agent.worker, work, err);
                 if (compactionErrorHandled(work, failure_provenance, err)) {
                     compactor.traceLog(true, "interactive error retained err={s}", .{@errorName(err)});
                 } else if (err == error.TurnYielded) {
                     try agent.worker.pushEvent(std.heap.c_allocator, .{ .error_text = turnLeftNotice(agent) });
-                } else if (!isNoticeOnlyError(err)) {
+                } else if (!isNoticeOnlyError(err) and !takeTurnFailureTold(agent)) {
                     const body = try formatErrorBody(std.heap.c_allocator, "Request failed", err);
                     defer std.heap.c_allocator.free(body);
                     try agent.worker.pushEvent(std.heap.c_allocator, .{ .error_text = &.{
@@ -235,12 +264,7 @@ pub fn Runtime(comptime App: type) type {
             return alloc.print("{s}: {s}", .{ context, types.plainErrorText(@errorName(err), &words) });
         }
 
-        fn workerThreadMain(app: *App) void {
-            // This thread runs main's turns.
-            runWorkerLoop(app, &app.main_agent);
-        }
-
-        fn agentWorkerThreadMain(app: *App, agent: *agents.Agent) void {
+        fn agentWorkerThreadMain(app: *App, agent: *AppAgent) void {
             runWorkerLoop(app, agent);
         }
 
@@ -270,13 +294,14 @@ pub fn Runtime(comptime App: type) type {
                 defer worker_runtime.freeWorkItem(std.heap.c_allocator, work);
                 defer agent.worker.finishProcessing();
                 var failure_provenance: ?compaction_activity.ErrorProvenance = null;
+                _ = takeTurnFailureTold(agent);
                 app.processQueuedWork(agent, work, &failure_provenance) catch |err| {
                     settleCompactionWorkFailure(&agent.worker, work, err);
                     if (compactionErrorHandled(work, failure_provenance, err)) {
                         compactor.traceLog(true, "interactive error retained err={s}", .{@errorName(err)});
                     } else if (err == error.TurnYielded) {
                         try agent.worker.pushEvent(std.heap.c_allocator, .{ .error_text = turnLeftNotice(agent) });
-                    } else if (!isNoticeOnlyError(err)) {
+                    } else if (!isNoticeOnlyError(err) and !takeTurnFailureTold(agent)) {
                         const body = try formatErrorBody(std.heap.c_allocator, "Request failed", err);
                         defer std.heap.c_allocator.free(body);
                         try agent.worker.pushEvent(std.heap.c_allocator, .{ .error_text = &.{
@@ -463,8 +488,12 @@ const TestWorkerApp = struct {
     main_agent: struct {
         worker: worker_runtime.WorkerRuntime = .{},
         worker_thread: ?std.Thread = null,
+        turn_failure_told: bool = false,
     } = .{},
     first_process_error: ?anyerror = null,
+    /// The first work shows the text that ends its turn, as a refusal does.
+    first_process_tells_failure: bool = false,
+    every_process_error: ?anyerror = null,
     shutdown_after_count: usize = 1,
     processed_count: usize = 0,
     successful_count: usize = 0,
@@ -483,8 +512,10 @@ const TestWorkerApp = struct {
         self.processed_count += 1;
         if (self.processed_count >= self.shutdown_after_count) self.agent().worker.requestShutdown();
         if (self.processed_count == 1) {
+            if (self.first_process_tells_failure) self.agent().turn_failure_told = true;
             if (self.first_process_error) |err| return err;
         }
+        if (self.every_process_error) |err| return err;
         self.successful_count += 1;
         self.saw_recovery_prompt = switch (work) {
             .prompt => |job| std.mem.eql(u8, job.prompt, "recovery"),
@@ -516,11 +547,12 @@ fn queuePrompt(app: *TestWorkerApp, text: []const u8) !void {
     try app.agent().worker.enqueuePrompt(std.heap.c_allocator, prompt);
 }
 
-test "startWorkerThread processes queued prompt and exits on shutdown" {
+test "an agent's first work starts its worker thread, which runs the work and exits on shutdown" {
     var app = TestWorkerApp{};
     defer app.deinit();
 
-    try Runtime(TestWorkerApp).startWorkerThread(&app, (&app).agent());
+    try std.testing.expect(app.agent().worker_thread == null);
+    try Runtime(TestWorkerApp).startWorkerForWork(&app, (&app).agent());
     try queuePrompt(&app, "hello");
 
     const thread = app.agent().worker_thread.?;
@@ -534,11 +566,40 @@ test "startWorkerThread processes queued prompt and exits on shutdown" {
     try std.testing.expectEqual(@as(usize, 0), snapshot.queued_count);
 }
 
+test "a later admission keeps the agent's one worker thread" {
+    var app = TestWorkerApp{ .shutdown_after_count = 2 };
+    defer app.deinit();
+
+    try Runtime(TestWorkerApp).startWorkerForWork(&app, (&app).agent());
+    const first = app.agent().worker_thread.?;
+    try queuePrompt(&app, "first");
+    try Runtime(TestWorkerApp).startWorkerForWork(&app, (&app).agent());
+    try std.testing.expectEqual(first.getHandle(), app.agent().worker_thread.?.getHandle());
+    try queuePrompt(&app, "second");
+
+    first.join();
+    app.agent().worker_thread = null;
+    try std.testing.expectEqual(@as(usize, 2), app.processed_count);
+}
+
+test "a worker asked to stop gets no thread for the work it refuses" {
+    // A closed chat can stay listed until its slot thread lets go; a thread
+    // started for it then would outlive its close's join
+    // (`tests/tla/agents/WorkerStart.tla` JoinedWhenClosed).
+    var app = TestWorkerApp{};
+    defer app.deinit();
+
+    app.agent().worker.requestShutdown();
+    try Runtime(TestWorkerApp).startWorkerForWork(&app, (&app).agent());
+    try std.testing.expect(app.agent().worker_thread == null);
+    try std.testing.expectError(error.WorkerStopped, queuePrompt(&app, "refused"));
+}
+
 test "worker thread reports queued prompt failures as worker events" {
     var app = TestWorkerApp{ .first_process_error = error.SyntaxError };
     defer app.deinit();
 
-    try Runtime(TestWorkerApp).startWorkerThread(&app, (&app).agent());
+    try Runtime(TestWorkerApp).startWorkerForWork(&app, (&app).agent());
     try queuePrompt(&app, "bad json");
 
     const thread = app.agent().worker_thread.?;
@@ -568,6 +629,37 @@ test "worker thread reports queued prompt failures as worker events" {
     try std.testing.expect(saw_error);
 }
 
+test "a turn that showed why it failed gets no Request failed line, and the next turn does" {
+    var app = TestWorkerApp{
+        .first_process_tells_failure = true,
+        .every_process_error = error.ModelError,
+        .shutdown_after_count = 2,
+    };
+    defer app.deinit();
+
+    try Runtime(TestWorkerApp).startWorkerForWork(&app, (&app).agent());
+    try queuePrompt(&app, "refused");
+    try queuePrompt(&app, "failed without words");
+    const thread = app.agent().worker_thread.?;
+    thread.join();
+    app.agent().worker_thread = null;
+
+    var events = app.agent().worker.takeEvents();
+    defer events.deinit(std.heap.c_allocator);
+    defer for (events.items) |event| worker_runtime.freeWorkerEvent(std.heap.c_allocator, event);
+    var lines: usize = 0;
+    for (events.items) |event| switch (event) {
+        .error_text => |notice| {
+            lines += 1;
+            try std.testing.expectEqualStrings("Request failed: model error", notice.body);
+        },
+        else => {},
+    };
+    try std.testing.expectEqual(@as(usize, 2), app.processed_count);
+    try std.testing.expectEqual(@as(usize, 1), lines);
+    try std.testing.expect(!app.agent().turn_failure_told);
+}
+
 test "worker continues after project context selector failures" {
     const errors = [_]anyerror{
         error.OutOfMemory,
@@ -582,9 +674,9 @@ test "worker continues after project context selector failures" {
         };
         defer app.deinit();
 
+        try Runtime(TestWorkerApp).startWorkerForWork(&app, (&app).agent());
         try queuePrompt(&app, "selector failure");
         try queuePrompt(&app, "recovery");
-        try Runtime(TestWorkerApp).startWorkerThread(&app, (&app).agent());
 
         const thread = app.agent().worker_thread.?;
         thread.join();

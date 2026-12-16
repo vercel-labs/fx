@@ -132,11 +132,10 @@ pub fn isSupersededResume(history: []const HistoryTurn, index: usize) bool {
     };
 }
 
-/// Whether fx later resumed the request this interrupted turn left
-/// unfinished. Such a turn reads as the resume request read it: with no
-/// abort note, since the request went on.
-fn isResumedLater(history: []const HistoryTurn, index: usize) bool {
+/// A handoff or a later resume continues the task without an abort note.
+fn continuesInterruptedTurn(history: []const HistoryTurn, index: usize) bool {
     if (history[index] != .interrupted) return false;
+    if (history[index].interrupted.steering_handoff) return true;
     var next = index + 1;
     while (next < history.len and isSupersededResume(history, next)) next += 1;
     return next < history.len and isResumeTurn(history[next]);
@@ -2454,6 +2453,44 @@ test "the turns a provider block kept send the block model's reasoning from anot
     }
 }
 
+test "the kept turns an open loaded past its cut note send another model's reasoning as text, and the turns after them keep theirs" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const claude: core_types.ProviderReplay = .{ .source = .{ .provider = .gateway, .model = "anthropic/claude-fable-5.2" }, .parts_json = "[{\"type\":\"reasoning\",\"text\":\"c\"}]" };
+    const block_summary = "fx-compactor-v1\n{\"earlier\":\"e\",\"provider\":{\"provider\":\"gateway\",\"model\":\"openai/gpt-6.1-sol\",\"parts_json\":\"[]\",\"kept_turns\":3}}";
+    const cut_note: HistoryTurn = .{ .compacted_summary = .{ .summary = @constCast("Older turns of this conversation were not loaded."), .removed_turn_count = 0, .compaction_count = 0 } };
+    const kept: HistoryTurn = .{ .assistant = .{ .user = .{ .text = @constCast("kept") }, .assistant = @constCast("a"), .provider_replay = claude } };
+    const after: HistoryTurn = .{ .assistant = .{ .user = .{ .text = @constCast("after") }, .assistant = @constCast("c"), .provider_replay = claude } };
+    // GPT's block kept three of Claude's turns. An open that cut among them
+    // loaded the newest one, counts it on the block, and puts its note
+    // between them (`session_adapter.restoreFrom`).
+    const loaded_one: HistoryTurn = .{ .compacted_summary = .{ .summary = @constCast(block_summary), .removed_turn_count = 1, .compaction_count = 1, .kept_turns = 1 } };
+    // A cut after the block's line loaded none of them.
+    const loaded_none: HistoryTurn = .{ .compacted_summary = .{ .summary = @constCast(block_summary), .removed_turn_count = 1, .compaction_count = 1 } };
+    const Case = struct { history: []const HistoryTurn, reply: []const u8, keeps: bool };
+    const cases = [_]Case{
+        .{ .history = &.{ loaded_one, cut_note, kept }, .reply = "a", .keeps = false },
+        .{ .history = &.{ loaded_one, cut_note, kept, after }, .reply = "a", .keeps = false },
+        .{ .history = &.{ loaded_one, cut_note, kept, after }, .reply = "c", .keeps = true },
+        .{ .history = &.{ loaded_none, cut_note, after }, .reply = "c", .keeps = true },
+    };
+    const Projection = enum { whole, steering };
+    for ([_]Projection{ .whole, .steering }) |projection| {
+        for (cases) |case| {
+            var messages: std.ArrayList(core_types.ChatMessage) = .empty;
+            switch (projection) {
+                .whole => try appendHistoryChatMessages(arena, &messages, case.history),
+                .steering => try appendSteeringActiveContextHistoryChatMessages(arena, &messages, case.history, 0),
+            }
+            const sent = for (messages.items) |item| {
+                if (item.role == .assistant and item.content != null and std.mem.eql(u8, item.content.?, case.reply)) break item;
+            } else return error.TestExpectedReply;
+            try std.testing.expectEqual(case.keeps, sent.provider_replay != null);
+        }
+    }
+}
+
 test "active context rejects corrupt retained-tail accounting" {
     const history = [_]HistoryTurn{
         .{ .assistant = .{
@@ -2529,6 +2566,10 @@ fn appendHistoryMessagesImpl(
                     .images = entry.user.images,
                 });
                 try appendExecutionMemoryMessages(alloc, messages, entry.execution);
+                if (entry.steering_handoff) {
+                    if (entry.assistant) |text| try messages.append(alloc, message.Message.assistantBorrowed(text, &.{}));
+                    continue;
+                }
                 if (entry.tool_call) |tool_call| {
                     const assistant_content = try formatInterruptedAssistantToolContent(alloc, entry);
                     var owns_assistant_content = assistant_content != null;
@@ -3043,7 +3084,7 @@ fn appendHistoryRangeChatMessages(
         const first_message = messages.items.len;
         defer if (strip_for) |writer| keepOnlyReplayOf(messages.items[first_message..], writer);
         if (isSupersededResume(history, index)) continue;
-        const interrupted_projection: InterruptedChatProjection = if (isResumedLater(history, index))
+        const interrupted_projection: InterruptedChatProjection = if (continuesInterruptedTurn(history, index))
             .steering_continuation
         else
             trailing_projection;
@@ -3052,16 +3093,35 @@ fn appendHistoryRangeChatMessages(
         else
             null;
         switch (turn) {
-            .compacted_summary => |entry| kept = try appendCompactedSummaryChatMessage(alloc, messages, entry.summary),
+            .compacted_summary => |entry| {
+                const block_kept = try appendCompactedSummaryChatMessage(alloc, messages, entry.summary);
+                // A note beside the summary, as an open that cut a cycle
+                // adds, leaves the block's kept turns after it.
+                kept = if (compactor.replacesPriorContext(entry.summary)) block_kept else try keptBefore(scratch.allocator(), history, index + 1);
+            },
             .assistant => |entry| {
-                try messages.append(alloc, .{ .role = .user, .content = resume_note orelse entry.user.text, .images = entry.user.images, .context_origin = .user_turn, .effort_update = entry.execution.effort_update });
+                try messages.append(alloc, .{
+                    .role = .user,
+                    .content = resume_note orelse entry.user.text,
+                    .human_prompt = resume_note == null and entry.user.author == .user,
+                    .images = entry.user.images,
+                    .context_origin = .user_turn,
+                    .effort_update = entry.execution.effort_update,
+                });
                 try appendExecutionMemoryChatMessages(alloc, messages, entry.execution);
                 if (entry.assistant.len > 0 or entry.provider_replay != null) {
                     try messages.append(alloc, .{ .role = .assistant, .content = entry.assistant, .provider_replay = entry.provider_replay });
                 }
             },
             .interrupted => |entry| {
-                try messages.append(alloc, .{ .role = .user, .content = resume_note orelse entry.user.text, .images = entry.user.images, .context_origin = .user_turn, .effort_update = entry.execution.effort_update });
+                try messages.append(alloc, .{
+                    .role = .user,
+                    .content = resume_note orelse entry.user.text,
+                    .human_prompt = resume_note == null and entry.user.author == .user,
+                    .images = entry.user.images,
+                    .context_origin = .user_turn,
+                    .effort_update = entry.execution.effort_update,
+                });
                 try appendExecutionMemoryChatMessages(alloc, messages, entry.execution);
                 if (entry.tool_call) |tool_call| {
                     const assistant_content = try formatInterruptedAssistantToolContent(alloc, entry);
@@ -3132,9 +3192,13 @@ const KeptAfterBlock = struct {
 };
 
 /// What the newest provider block before `start` still keeps from `start` on.
+/// A note beside it, as an open that cut among its kept turns adds, is no
+/// kept turn, and only the kept turns the open loaded follow it: the block's
+/// entry counts them (`session_adapter.restoreFrom`).
 fn keptBefore(arena: Allocator, history: []const HistoryTurn, start: usize) !?KeptAfterBlock {
     var index = start;
     var raw: usize = 0;
+    var cut = false;
     while (index > 0) {
         index -= 1;
         const entry = switch (history[index]) {
@@ -3144,10 +3208,15 @@ fn keptBefore(arena: Allocator, history: []const HistoryTurn, start: usize) !?Ke
                 continue;
             },
         };
+        if (!compactor.replacesPriorContext(entry.summary)) {
+            cut = true;
+            continue;
+        }
         const block = (try compactor.providerBlock(arena, entry.summary)) orelse return null;
         // A block whose provider fx cannot name went as text, so it keeps nothing.
         const provider = model_provider.parse(block.provider) orelse return null;
-        return .{ .writer = .{ .provider = provider, .model = block.model }, .left = block.kept_turns -| raw };
+        const kept_turns = if (cut) @min(block.kept_turns, entry.kept_turns) else block.kept_turns;
+        return .{ .writer = .{ .provider = provider, .model = block.model }, .left = kept_turns -| raw };
     }
     return null;
 }
@@ -3950,6 +4019,29 @@ test "no-output interrupted history projects synthetic assistant before marker" 
     try std.testing.expectEqual(core_types.ChatRole.user, chat_messages.items[2].role);
     try std.testing.expect(std.mem.find(u8, chat_messages.items[2].content.?, "<turn_aborted>") != null);
     try std.testing.expect(std.mem.find(u8, chat_messages.items[2].content.?, "user interrupted") == null);
+}
+
+test "a steering handoff preserves partial text but only a real cancel closes the task" {
+    const alloc = std.testing.allocator;
+    const history = [_]HistoryTurn{
+        .{ .interrupted = .{ .user = .{ .text = @constCast("start") }, .steering_handoff = true } },
+        .{ .interrupted = .{ .user = .{ .text = @constCast("redirect") }, .assistant = @constCast("partial"), .steering_handoff = true } },
+        .{ .interrupted = .{ .user = .{ .text = @constCast("stop") } } },
+    };
+    var messages: std.ArrayList(message.Message) = .empty;
+    defer deinitMessages(alloc, &messages);
+    try appendHistoryMessages(alloc, &messages, &history);
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    var chat: std.ArrayList(core_types.ChatMessage) = .empty;
+    try appendHistoryChatMessages(arena.allocator(), &chat, &history);
+    const expected = [_][]const u8{ "start", "redirect", "partial", "stop", interrupted_before_completion_output, interrupted_turn_context };
+    try std.testing.expectEqual(expected.len, messages.items.len);
+    try std.testing.expectEqual(expected.len, chat.items.len);
+    for (expected, messages.items, chat.items) |text, item, sent| {
+        try std.testing.expectEqualStrings(text, item.content.?.asText());
+        try std.testing.expectEqualStrings(text, sent.content.?);
+    }
 }
 
 test "steering continuation omits only the trailing interrupted closure" {

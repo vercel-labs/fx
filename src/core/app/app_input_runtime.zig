@@ -1,5 +1,5 @@
 const std = @import("std");
-const input_loop_guard = @import("../shared/input_loop_guard.zig");
+const builtin = @import("builtin");
 const agents = @import("../agents/agents.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const ctrl_c_byte: u8 = 3;
@@ -344,17 +344,20 @@ pub fn Runtime(comptime App: type) type {
         const installPromptHistory = history_rt.installPromptHistory;
         pub const loadAndInstallPromptHistory = history_rt.loadAndInstallPromptHistory;
 
-        fn readClipboardText(app: *App) !?[]u8 {
-            // Test apps supply a fake reader so tests never read the real clipboard.
-            if (comptime @hasDecl(App, "readClipboardText")) return app.readClipboardText(app.alloc);
-            if (comptime @hasDecl(App, "clipboard")) {
-                const clipboard = app.clipboard();
-                const known = if (clipboard.starts_child) input_loop_guard.beginKnownWait(.paste_clipboard_read, &.{.process_spawn}) else null;
-                defer if (known) |scope| scope.end();
-                return clipboard.readText(app.alloc);
-            }
+        /// Reads the clipboard text in place. Only a build with no threads,
+        /// whose host starts no child (fx-term.wasm), reads here: every other
+        /// read runs in the clipboard read's task (`startClipboardText`).
+        fn readClipboardTextHere(app: *App) !?[]u8 {
+            if (comptime builtin.single_threaded and @hasDecl(App, "clipboard")) return app.clipboard().readText(app.alloc);
             return null;
         }
+
+        /// What a clipboard text read gave.
+        const ClipboardText = union(enum) {
+            text: []const u8,
+            none,
+            failed: anyerror,
+        };
 
         /// The notice for a clipboard read that failed. A failed read is not an empty clipboard.
         fn clipboardReadFailureBody(err: anyerror) []const u8 {
@@ -381,16 +384,52 @@ pub fn Runtime(comptime App: type) type {
             }
         };
 
-        /// Ctrl+V found no image: paste the clipboard text, or say why it could not.
-        fn pasteClipboardTextOrNotice(app: *App, agent: *AppAgent, max_input_len: usize) !void {
-            return pasteClipboardTextOr(app, agent, max_input_len, .no_image_or_text);
-        }
-
-        fn pasteClipboardTextOr(app: *App, agent: *AppAgent, max_input_len: usize, miss: ClipboardTextMiss) !void {
+        /// Ctrl+V's clipboard text read alone, for `target`: the composer
+        /// where fx reads no clipboard images, or the search of the menu
+        /// that holds it. It runs off the input loop, in the clipboard
+        /// read's task (`ClipboardRead.tla` LoopNeverWaits), and the tick
+        /// pastes its text at the place marked now
+        /// (`collectClipboardImageFacts`). The press already checked that no
+        /// secret entry holds the composer (`refuseCtrlVOverKeyEntry`), and
+        /// the task checks that none opened since, right before it reads. A
+        /// build with no threads reads in place.
+        fn startClipboardText(app: *App, agent: *AppAgent, max_input_len: usize, target: clipboard_read.Target) !void {
+            if (try refuseCtrlVOverKeyEntry(app)) return;
+            const miss = clipboardTextMiss(target);
+            if (comptime @hasField(App, "clipboard_read") and @hasDecl(App, "clipboard")) {
+                // The read learns that a secret entry opened only after it began.
+                app.clipboard_read.noteKeyEntriesOpened(provider_picker_runtime.Runtime(App).keyEntriesOpened(app));
+                const started = app.clipboard_read.startText(app.alloc, agent, target, app.clipboard(), secretGuard(app)) catch |err| {
+                    debug_trace.logf("input", "ctrl+v clipboard read could not start err={s}", .{@errorName(err)});
+                    _ = try landClipboardText(app, agent, max_input_len, miss, .{ .failed = err }, null);
+                    return;
+                };
+                switch (started) {
+                    .started => {
+                        app.input_runtime.edit_state.markPasteAnchor(app.clipboard_read.current_read);
+                        return;
+                    },
+                    .busy => {
+                        try status_note.showOn(app, .{ .topic = "images", .tone = .neutral, .body = "already reading clipboard" });
+                        return;
+                    },
+                    .unsupported => {},
+                }
+            }
             const revision = app.input_runtime.edit_state.text_revision;
             if (!try pasteClipboardText(app, agent, max_input_len, miss)) return;
             syncCatalogMenusIfTextChanged(app, agent, revision);
             settleModelPickerDraft(app);
+        }
+
+        /// What Ctrl+V's text read checks in its task right before it reads:
+        /// the count of secret entries opened, and its value now. The loop
+        /// calls this at the press, or once it found that none opened since
+        /// the press, so now stands for the press.
+        fn secretGuard(app: *App) clipboard_read.SecretGuard {
+            if (comptime !@hasField(App, "auth") or !@hasDecl(@TypeOf(app.auth), "secretEntriesCounter")) return .none;
+            const opened = app.auth.secretEntriesCounter();
+            return .{ .opened = opened, .at_press = opened.load(.monotonic) };
         }
 
         /// Ctrl+V reads the clipboard, which may hold the key a key entry
@@ -409,31 +448,87 @@ pub fn Runtime(comptime App: type) type {
             return true;
         }
 
-        /// Reads the clipboard text and pastes it into the composer, or shows
-        /// why it could not. Returns whether it reached the paste. The text
-        /// may be a key, so its buffer is zeroed before it is freed, whether
-        /// the paste took a copy or dropped it.
+        /// Reads the clipboard text in place and pastes it into the composer,
+        /// or shows why it could not. Returns whether it reached the paste.
+        /// The text may be a key, so its buffer is zeroed before it is freed,
+        /// whether the paste took a copy or dropped it.
         fn pasteClipboardText(app: *App, agent: *AppAgent, max_input_len: usize, miss: ClipboardTextMiss) !bool {
-            if (try refuseCtrlVOverKeyEntry(app)) return false;
-            const maybe_text = readClipboardText(app) catch |err| {
-                debug_trace.logf("input", "ctrl+v clipboard read failed err={s}", .{@errorName(err)});
-                try status_note.showOn(app, .{
-                    .topic = "images",
-                    .tone = .@"error",
-                    .body = clipboardReadFailureBody(err),
-                });
-                return false;
+            const maybe_text = readClipboardTextHere(app) catch |err| {
+                return landClipboardText(app, agent, max_input_len, miss, .{ .failed = err }, null);
             };
             defer if (maybe_text) |owned| auth_secret.zeroAndFree(app.alloc, owned);
             const text: []const u8 = maybe_text orelse "";
-            if (text.len == 0) {
-                debug_trace.logf("input", "ctrl+v clipboard empty miss={t}", .{miss});
-                try status_note.showOn(app, miss.notice());
-                return false;
+            return landClipboardText(app, agent, max_input_len, miss, if (text.len == 0) .none else .{ .text = text }, null);
+        }
+
+        /// The name of the last clipboard read started, which names the
+        /// paste mark too (`clipboard_read.Runtime.current_read`).
+        fn clipboardReadsStarted(app: *App) u64 {
+            if (comptime !@hasField(App, "clipboard_read")) return 0;
+            return app.clipboard_read.current_read;
+        }
+
+        /// Pastes what a clipboard text read gave into the composer, at the
+        /// place marked for clipboard read `read` when there is one, or
+        /// shows why it could not. Returns whether it reached the paste.
+        fn landClipboardText(app: *App, agent: *AppAgent, max_input_len: usize, miss: ClipboardTextMiss, result: ClipboardText, read: ?u64) !bool {
+            switch (result) {
+                .failed => |err| {
+                    if (read) |id| _ = app.input_runtime.edit_state.takePasteAnchor(id);
+                    debug_trace.logf("input", "ctrl+v clipboard read failed err={s}", .{@errorName(err)});
+                    try status_note.showOn(app, .{
+                        .topic = "images",
+                        .tone = .@"error",
+                        .body = clipboardReadFailureBody(err),
+                    });
+                    return false;
+                },
+                .none => {
+                    if (read) |id| _ = app.input_runtime.edit_state.takePasteAnchor(id);
+                    debug_trace.logf("input", "ctrl+v clipboard empty miss={t}", .{miss});
+                    try status_note.showOn(app, miss.notice());
+                    return false;
+                },
+                .text => |text| {
+                    debug_trace.logf("input", "ctrl+v clipboard text bytes={d}", .{text.len});
+                    const paste: TextPaste = .{ .app = app, .agent = agent, .text = text, .max_input_len = max_input_len };
+                    if (read) |id| try atPasteMark(app, id, paste) else try paste.insert();
+                    return true;
+                },
             }
-            debug_trace.logf("input", "ctrl+v clipboard text bytes={d}", .{text.len});
-            try paste_rt.insertClipboardText(app, agent, text, max_input_len);
-            return true;
+        }
+
+        const TextPaste = struct {
+            app: *App,
+            agent: *AppAgent,
+            text: []const u8,
+            max_input_len: usize,
+
+            fn insert(self: TextPaste) !void {
+                try paste_rt.insertClipboardText(self.app, self.agent, self.text, self.max_input_len);
+            }
+        };
+
+        /// Runs `paste.insert()` with the cursor where the person pressed
+        /// Ctrl+V for clipboard read `read`, however they edited since, so
+        /// text they typed after the key stays after the paste, as if the
+        /// clipboard had answered at once. When nothing changed since the
+        /// key, the paste replaces the selection the key saw, as before. A
+        /// change of the whole text, such as a sent or a recalled prompt,
+        /// loses the mark, and the paste lands at the cursor.
+        fn atPasteMark(app: *App, read: u64, paste: anytype) !void {
+            const edit = &app.input_runtime.edit_state;
+            const mark = edit.takePasteAnchor(read) orelse return paste.insert();
+            if (mark.unchanged(edit)) return paste.insert();
+            const cursor = edit.cursor;
+            const len = edit.input.items.len;
+            debug_trace.logf("input", "event=paste_at_mark offset={d} cursor={d}", .{ mark.offset, cursor });
+            _ = edit.setCursor(mark.offset);
+            errdefer _ = edit.setCursor(cursor);
+            try paste.insert();
+            const added = edit.input.items.len -| len;
+            _ = edit.setCursor(if (cursor >= mark.offset) cursor + added else cursor);
+            app.shell.render_requests.request(.footer);
         }
 
         fn insertComposerSliceBounded(
@@ -807,7 +902,7 @@ pub fn Runtime(comptime App: type) type {
         /// (`settleLatePasteAtDeliveryEnd`), and a new paste ends it at once,
         /// and then starts as usual. A lone Esc is told apart from the start
         /// of an end marker by the decoder's escape timeout: it comes here
-        /// from `flushQuietTerminalAction` as `.escape`, a key. Returns
+        /// from `routeQuietTerminalAction` as `.escape`, a key. Returns
         /// whether the event in `ingress` was dropped or was a marker. In
         /// the paste's next block, Esc and Ctrl+C are pasted bytes, which
         /// its markers frame, so they are dropped too
@@ -824,6 +919,11 @@ pub fn Runtime(comptime App: type) type {
                         return true;
                     },
                     .paste_start => {
+                        // Inside the paste's next block, it is pasted text.
+                        if (late.inNextBlock()) {
+                            late.dropEvent();
+                            return true;
+                        }
                         late.keepEvent();
                         if (!late.noteStartMarker()) return true;
                         try endLatePaste(app, .new_paste);
@@ -882,11 +982,14 @@ pub fn Runtime(comptime App: type) type {
         /// paste, and only a later delivery holds the person's key
         /// (`paste_framing.LateRest`, vercel-labs/fx/164). A sequence the
         /// delivery cut short may be the start marker of the paste's next
-        /// block, so the drop waits until it finishes or its escape timeout
-        /// ends it (`flushQuietTerminalAction`).
+        /// block, so the drop waits until it finishes or its timeout ends it
+        /// and its event routes (`routeQuietTerminalAction`). It waits as
+        /// well for the bytes the theme monitor or the cursor probe hold as
+        /// a possible terminal reply, such as a lone Esc, which come back
+        /// to the decoder later.
         pub fn settleLatePasteAtDeliveryEnd(app: *App) !void {
             if (!app.input_runtime.late_paste.endsAtDelivery()) return;
-            if (app.terminal_input_runtime.hasPendingTerminalAction()) return;
+            if (app.terminal_input_runtime.hasPendingTerminalInput()) return;
             try endLatePaste(app, .late_end_marker);
         }
 
@@ -967,12 +1070,20 @@ pub fn Runtime(comptime App: type) type {
             app.input_runtime.paste.resetWithTrace(.stalled);
             // Its sender may only have paused: what it still sends is dropped.
             app.input_runtime.late_paste.begin(owner, now);
+            // A menu that borrows the composer for its search acts on Enter,
+            // as `/settings` sets the permission mode: the paste's rest holds
+            // every key until its end marker, as a decision's does
+            // (vercel-labs/fx#6281 review B3).
+            const holds_to_end = owner == .composer and paste_rt.composerBorrowedAsQuery(app);
+            if (holds_to_end) app.input_runtime.late_paste.holdToEndMarker();
             app.terminal_input_runtime.resetEscapeDecoder();
             shell_runtime.resumeResizeCursorProbeAfterPaste(&app.terminal_input_runtime.terminal_cursor_probe, now);
             app.shell.render_requests.request(.footer);
             try status_note.showOn(app, .{
                 .topic = "input",
                 .tone = if (takes_text) .warning else .neutral,
+                // A menu that borrows the composer holds to the end marker too
+                // (`holdToEndMarker`), so it says what a decision's hold says.
                 .body = if (app.input_runtime.late_paste.holdsDecisionPaste())
                     input_paste_runtime.decision_paste_open_notice
                 else if (takes_text)
@@ -1160,37 +1271,59 @@ pub fn Runtime(comptime App: type) type {
         }
 
         /// Ends an escape sequence that has had no bytes for its timeout, such
-        /// as a lone Esc. Bytes that wait unread mean fx was slow to read, not
-        /// that the sequence stopped, so it waits and the next read may finish
-        /// it: an arrow key's tail then stays an arrow key, not Esc and text.
-        pub fn flushQuietTerminalAction(app: *App, now: i64, timeout_ms: i64) !input_action.TerminalInputIngress {
-            if (!app.terminal_input_runtime.terminalActionFlushDue(now, timeout_ms)) return .{};
-            if (terminalInputWaiting(app)) return .{};
+        /// as a lone Esc, and routes its event. Bytes that wait unread mean
+        /// fx was slow to read, not that the sequence stopped, so it waits and
+        /// the next read may finish it: an arrow key's tail then stays an
+        /// arrow key, not Esc and text. A late drop that waited for the
+        /// sequence at its delivery's end ends only after its event routes,
+        /// so a decision's hold still covers an Esc in that delivery
+        /// (vercel-labs/fx/181).
+        pub fn routeQuietTerminalAction(
+            app: *App,
+            now: i64,
+            escape_timeout_ms: i64,
+            input_limits: paste_framing.InputLimits,
+            max_prompt_history: usize,
+        ) !void {
+            const timeout_ms = app.input_runtime.late_paste.sequenceTimeoutMs(
+                app.terminal_input_runtime.pendingTerminalActionMayStartPaste(),
+                escape_timeout_ms,
+            );
+            if (!app.terminal_input_runtime.terminalActionFlushDue(now, timeout_ms)) return;
+            if (terminalInputWaiting(app)) return;
             const ingress = app.terminal_input_runtime.flushTerminalAction(now, timeout_ms, terminalPasteActive(app));
-            noteDiscardedLatePasteBytes(app, ingress);
-            // The late drop that waited for this sequence at its delivery's end.
+            try routeTerminalIngress(app, ingress, input_limits, max_prompt_history);
             try settleLatePasteAtDeliveryEnd(app);
-            return ingress;
         }
 
+        /// The input loop's tick for a sequence its timeout may end, as the
+        /// native and browser terminal loops run it.
         fn flushPendingEscape(app: *App, agent: *AppAgent, input_escape_timeout_ms: i64) !void {
+            const max_prompt_history = 100;
             const now = io_mod.milliTimestamp();
             try expireTerminalInputGestures(app, agent, now);
-            const ingress = try flushQuietTerminalAction(app, now, input_escape_timeout_ms);
-            if (ingress.event) |event| {
-                app_upgrade_runtime.Runtime(App).noteUserInput(app, now);
-                switch (event) {
-                    .action => |decoded| {
-                        std.debug.assert(decoded.action == .escape);
-                        // A lone Esc is a key even while a stalled paste's
-                        // late bytes are dropped.
-                        app.input_runtime.late_paste.keepEvent();
-                        disarmCtrlCExit(app, "semantic_action");
-                        defer settleModelPickerDraft(app);
-                        try resolveEscape(app, agent, decoded.cancel_pending, now);
-                    },
-                    .paste_byte, .raw => unreachable,
-                }
+            try routeQuietTerminalAction(app, now, input_escape_timeout_ms, inputLimitsForApp(App), max_prompt_history);
+        }
+
+        /// Routes `first`, and each byte its routing replays as an event of
+        /// its own.
+        fn routeTerminalIngress(
+            app: *App,
+            first: input_action.TerminalInputIngress,
+            input_limits: paste_framing.InputLimits,
+            max_prompt_history: usize,
+        ) !void {
+            var ingress = first;
+            while (true) {
+                noteDiscardedLatePasteBytes(app, ingress);
+                const replay = try handleTerminalInputIngressWithLimits(
+                    app,
+                    ingress,
+                    input_limits,
+                    max_prompt_history,
+                ) orelse return;
+                const context = try prepareTerminalDecode(app, agents.screenAgentOf(app)) orelse return;
+                ingress = app.terminal_input_runtime.decodeReplayedTerminalByte(replay, context);
             }
         }
 
@@ -1260,24 +1393,11 @@ pub fn Runtime(comptime App: type) type {
             input_limits: paste_framing.InputLimits,
             max_prompt_history: usize,
         ) !void {
+            const context = try prepareTerminalDecode(app, agents.screenAgentOf(app)) orelse return;
+            // Only a byte that admission let in is the late rest's.
             if (app.input_runtime.late_paste.active()) app.input_runtime.late_paste.noteByte(io_mod.milliTimestamp());
-            var context = try prepareTerminalDecode(app, agents.screenAgentOf(app)) orelse return;
-            var ingress = app.terminal_input_runtime.decodeTerminalByte(
-                byte,
-                context,
-            );
-            while (true) {
-                noteDiscardedLatePasteBytes(app, ingress);
-                const replay_byte = try handleTerminalInputIngressWithLimits(
-                    app,
-                    ingress,
-                    input_limits,
-                    max_prompt_history,
-                );
-                const replay = replay_byte orelse return;
-                context = try prepareTerminalDecode(app, agents.screenAgentOf(app)) orelse return;
-                ingress = app.terminal_input_runtime.decodeReplayedTerminalByte(replay, context);
-            }
+            const ingress = app.terminal_input_runtime.decodeTerminalByte(byte, context);
+            try routeTerminalIngress(app, ingress, input_limits, max_prompt_history);
         }
 
         pub fn terminalPasteActive(app: *const App) bool {
@@ -1349,13 +1469,14 @@ pub fn Runtime(comptime App: type) type {
         /// saw, so a cut deletes only the selection it copied. A cut closes
         /// the menus a composer edit closes here, at the key, as typing
         /// does, and keeps what still covers the composer then: its landing
-        /// closes nothing, and deletes nothing under a picker, prompt, or
-        /// menu that opened since.
+        /// closes nothing, and deletes nothing under a picker, prompt, menu,
+        /// or screen that opened since, or into a paste that started since.
+        /// A press while a copy runs waits for it (`composer_clipboard.State`).
         fn startComposerCopy(app: *App, agent: *AppAgent, kind: composer_clipboard.Kind) !void {
             if (comptime !@hasDecl(App, "clipboard") or !@hasField(App, "composer_clipboard")) return;
             const edit = &app.input_runtime.edit_state;
             const selection = edit.selectionRange() orelse return;
-            if (app.composer_clipboard.running()) return showComposerCopyNotStarted(app, kind, error.JobBusy);
+            if (app.composer_clipboard.full()) return showComposerCopyNotStarted(app, kind, error.JobBusy);
             var copy = try composer_clipboard.Copy.init(app.alloc, app.clipboard(), edit.input.items[selection.start..selection.end], .{
                 .kind = kind,
                 .requester = agent,
@@ -1364,7 +1485,7 @@ pub fn Runtime(comptime App: type) type {
             });
             if (kind == .cut) dismissActiveMenusThenRedraw(app, agent);
             copy.press.covers = composerCovers(app, agent);
-            app.composer_clipboard.job.begin(app.alloc, copy) catch |err| {
+            app.composer_clipboard.begin(app.alloc, copy) catch |err| {
                 copy.deinit();
                 return showComposerCopyNotStarted(app, kind, err);
             };
@@ -1385,6 +1506,10 @@ pub fn Runtime(comptime App: type) type {
             const key_rules = provider_picker_runtime.Runtime(App);
             return .{
                 .surfaces = composer_menus.openSurfaces(app, agent),
+                .composer_hidden = composerCover(app) != null,
+                .prompt_shows = modalPromptShows(app, agent),
+                .picker_row_asks = pickerRowAsks(agent),
+                .paste_arriving = app.input_runtime.paste.owner != .none,
                 .model_picker_holds_draft = app.input_runtime.modelPickerHoldingDraft() != null,
                 .key_entry_holds = key_rules.keyEntryHoldsComposer(app),
                 .key_entries_opened = key_rules.keyEntriesOpened(app),
@@ -1398,10 +1523,17 @@ pub fn Runtime(comptime App: type) type {
         /// and nothing opened over it since (`composer_clipboard.cutLanding`);
         /// otherwise the text stays, and the status line says the clipboard
         /// has the copy. The landing closes no menu: the key closed them.
+        /// The press that waited for this copy starts, so it lands next.
         pub fn collectComposerClipboardFacts(app: *App) !void {
             if (comptime !@hasField(App, "composer_clipboard")) return;
             var copy = app.composer_clipboard.job.take() orelse return;
             defer copy.deinit();
+            const not_started = app.composer_clipboard.startWaiting(app.alloc);
+            try applyLandedComposerCopy(app, &copy);
+            if (not_started) |failed| try showComposerCopyNotStarted(app, failed.kind, failed.err);
+        }
+
+        fn applyLandedComposerCopy(app: *App, copy: *const composer_clipboard.Copy) !void {
             const agent = agents.screenAgentOf(app);
             const edit = &app.input_runtime.edit_state;
             const now: composer_clipboard.Now = .{
@@ -1417,7 +1549,10 @@ pub fn Runtime(comptime App: type) type {
             debug_trace.logf("input", "composer selection {t} landed {t}", .{ copy.press.kind, landing });
             switch (landing) {
                 .delete => {
-                    if (!app.input_runtime.selectionState().delete(app.alloc, &agent.pending_images)) return;
+                    if (!app.input_runtime.selectionState().delete(app.alloc, &agent.pending_images)) {
+                        debug_trace.logf("input", "composer selection cut delete skipped reason=delete_failed", .{});
+                        return;
+                    }
                     syncCatalogMenus(app, agent);
                     app.shell.render_requests.request(.footer);
                 },
@@ -1436,7 +1571,7 @@ pub fn Runtime(comptime App: type) type {
 
         /// Takes a finished clipboard read and attaches its image to the
         /// agent that asked, on screen or hidden, or for Ctrl+V with no
-        /// image pastes the clipboard text there. While a menu or the model
+        /// image goes on with its text read, whose text it pastes there. While a menu or the model
         /// picker holds the composer the read waits, and lands once it
         /// closes (`tests/tla/clipboard_read/ClipboardRead.tla`
         /// PickerComposerUntouched). It also waits for a bracketed paste
@@ -1459,27 +1594,89 @@ pub fn Runtime(comptime App: type) type {
             if (app.shell.sessionScrollbackHandoffPending()) return;
             const key_entry_holds = key_rules.keyEntryHoldsComposer(app);
             if (!key_entry_holds) {
-                if (paste_rt.composerBorrowedAsQuery(app)) return;
+                // A search's text goes into the search that holds the
+                // composer; anything else waits for the search to close.
+                const for_search = app.clipboard_read.target == .search;
+                if (!for_search and paste_rt.composerBorrowedAsQuery(app)) return;
                 if (app.input_runtime.paste.owner != .none) return;
             }
             var finished = app.clipboard_read.take() orelse return;
             defer finished.outcome.deinit(app.alloc);
             const images = image_commands.Commands(App);
-            const requester = finished.requester orelse return images.dropClipboard(app, &finished.outcome);
-            if (finished.outcome == .image or pastesClipboardText(&finished)) {
+            if (finished.requester == null and finished.target == .composer) return images.dropClipboard(app, &finished.outcome);
+            if (writesComposer(&finished)) {
                 const late = key_rules.lateComposerWrite(app, finished.key_field_opened);
+                // The task saw a secret entry open, so the loop's count has
+                // changed too; the notice says so even if this rule missed it.
+                if (finished.outcome == .text_refused) return dropClipboardOverKeyField(app, &finished, if (late == .lands) .entry_opened_since else late);
                 if (late != .lands) return dropClipboardOverKeyField(app, &finished, late);
             } else if (key_entry_holds) {
                 // Only a notice, which no key field stops.
-                return images.finishClipboard(app, &finished.outcome);
+                _ = try landClipboardRead(app, agents.screenAgentOf(app), &finished, clipboardTextMiss(finished.target));
+                return;
             }
+            if (finished.target == .search) return finishClipboardInSearch(app, &finished);
+            const requester = finished.requester orelse return images.dropClipboard(app, &finished.outcome);
+            if (pastesClipboardText(&finished)) return continueWithClipboardText(app, requester, &finished);
             if (!try app_agents_runtime.Runtime(App).withAgentDraft(app, requester, &finished, finishClipboardIn)) {
                 try images.dropClipboard(app, &finished.outcome);
             }
         }
 
+        /// Whether a read would write the composer, or read the clipboard
+        /// text that would, so the rule for late composer writes decides: an
+        /// image, Ctrl+V's text, Ctrl+V's text read the task refused, and
+        /// Ctrl+V's image read that found no image, whose text read the loop
+        /// would start next.
+        fn writesComposer(finished: *const clipboard_read.Finished) bool {
+            return switch (finished.outcome) {
+                .image, .text, .text_refused => true,
+                .no_image => finished.on_no_image == .paste_text,
+                .timed_out, .failed, .no_text, .text_failed => false,
+            };
+        }
+
+        /// Ctrl+V's image read found no image, so the clipboard text goes in.
+        fn pastesClipboardText(finished: *const clipboard_read.Finished) bool {
+            return finished.outcome == .no_image and finished.on_no_image == .paste_text;
+        }
+
+        fn clipboardTextMiss(target: clipboard_read.Target) ClipboardTextMiss {
+            return switch (target) {
+                .composer => .no_image_or_text,
+                .search => .search_takes_text,
+            };
+        }
+
+        /// Ctrl+V's image read found no image, and no secret entry holds the
+        /// composer or opened since the press, so its text read goes on in a
+        /// new task, under the read's name: the text lands at the same paste
+        /// mark, in the draft of the agent that asked. The task checks again,
+        /// right before it reads, that no secret entry opened since
+        /// (`clipboard_read.SecretGuard`): one can open between this check
+        /// and its read (`ClipboardRead.tla` NoTextReadAfterSecretEntryOpened).
+        fn continueWithClipboardText(app: *App, requester: *const anyopaque, finished: *clipboard_read.Finished) !void {
+            if (comptime @hasDecl(App, "clipboard")) {
+                const started = app.clipboard_read.continueWithText(app.alloc, requester, app.clipboard(), secretGuard(app)) catch |err| {
+                    debug_trace.logf("input", "ctrl+v clipboard text read could not start err={s}", .{@errorName(err)});
+                    _ = app.input_runtime.edit_state.takePasteAnchor(finished.read);
+                    try status_note.showOn(app, .{ .topic = "images", .tone = .@"error", .body = clipboardReadFailureBody(err) });
+                    return;
+                };
+                switch (started) {
+                    .started => return,
+                    // Only a build with no threads reads no clipboard image,
+                    // and the read was just taken, so neither comes here.
+                    .busy, .unsupported => debug_trace.logf("input", "ctrl+v clipboard text read not started reason={t}", .{started}),
+                }
+            }
+            _ = app.input_runtime.edit_state.takePasteAnchor(finished.read);
+            try image_commands.Commands(App).finishClipboard(app, &finished.outcome);
+        }
+
         fn dropClipboardOverKeyField(app: *App, finished: *const clipboard_read.Finished, late: provider_picker_runtime.LateComposerWrite) !void {
             debug_trace.logf("images", "event=clipboard_read_dropped reason={t} outcome={s}", .{ late, @tagName(finished.outcome) });
+            _ = app.input_runtime.edit_state.takePasteAnchor(finished.read);
             try status_note.showOn(app, .{
                 .topic = "images",
                 .tone = .neutral,
@@ -1489,8 +1686,14 @@ pub fn Runtime(comptime App: type) type {
 
         fn finishClipboardIn(finished: *clipboard_read.Finished, app: *App, draft: ?*composer_stash.State) anyerror!void {
             const hidden = draft orelse {
-                if (pastesClipboardText(finished)) return pasteClipboardTextOrNotice(app, agents.screenAgentOf(app), composerByteLimit());
-                return image_commands.Commands(App).finishClipboard(app, &finished.outcome);
+                const agent = agents.screenAgentOf(app);
+                const revision = app.input_runtime.edit_state.text_revision;
+                if (!try landClipboardRead(app, agent, finished, .no_image_or_text)) return;
+                if (finished.outcome.isText()) {
+                    syncCatalogMenusIfTextChanged(app, agent, revision);
+                    settleModelPickerDraft(app);
+                }
+                return;
             };
             try editHiddenDraft(app, hidden, finished, finishClipboardInHiddenDraft);
         }
@@ -1499,16 +1702,63 @@ pub fn Runtime(comptime App: type) type {
         /// composer's place. The menus on screen belong to the agent on
         /// screen, so the text paste leaves them alone.
         fn finishClipboardInHiddenDraft(finished: *clipboard_read.Finished, app: *App) anyerror!void {
-            if (pastesClipboardText(finished)) {
-                _ = try pasteClipboardText(app, agents.screenAgentOf(app), composerByteLimit(), .no_image_or_text);
-                return;
-            }
-            try image_commands.Commands(App).finishClipboard(app, &finished.outcome);
+            _ = try landClipboardRead(app, agents.screenAgentOf(app), finished, .no_image_or_text);
         }
 
-        /// Ctrl+V's read found no image, so the clipboard text goes in.
-        fn pastesClipboardText(finished: *const clipboard_read.Finished) bool {
-            return finished.outcome == .no_image and finished.on_no_image == .paste_text;
+        /// Puts what a read found into the composer: Ctrl+V's clipboard
+        /// text, or an image, at the place marked when the person pressed
+        /// Ctrl+V (`atPasteMark`), or says why there is none. Returns
+        /// whether its text reached the paste.
+        fn landClipboardRead(app: *App, agent: *AppAgent, finished: *clipboard_read.Finished, miss: ClipboardTextMiss) !bool {
+            const result: ClipboardText = switch (finished.outcome) {
+                .text => |text| .{ .text = text },
+                .no_text => .none,
+                .text_failed => |err| .{ .failed = err },
+                // The rule for late composer writes drops it first
+                // (`collectClipboardImageFacts`).
+                .text_refused => return false,
+                .image => {
+                    try atPasteMark(app, finished.read, ImagePaste{ .app = app, .outcome = &finished.outcome });
+                    return false;
+                },
+                .no_image, .timed_out, .failed => {
+                    _ = app.input_runtime.edit_state.takePasteAnchor(finished.read);
+                    try image_commands.Commands(App).finishClipboard(app, &finished.outcome);
+                    return false;
+                },
+            };
+            return landClipboardText(app, agent, composerByteLimit(), miss, result, finished.read);
+        }
+
+        const ImagePaste = struct {
+            app: *App,
+            outcome: *clipboard_read.Outcome,
+
+            fn insert(self: ImagePaste) !void {
+                try image_commands.Commands(App).finishClipboard(self.app, self.outcome);
+            }
+        };
+
+        /// A search's clipboard text goes into the search that holds the
+        /// composer for the agent that asked, on screen. Once that search has
+        /// closed, or the agent's screen is not shown, it has nowhere to go:
+        /// put in the draft, it would land where the person did not paste
+        /// (`tests/tla/clipboard_read/ClipboardRead.tla`
+        /// SearchTextStaysInSearch).
+        fn finishClipboardInSearch(app: *App, finished: *clipboard_read.Finished) !void {
+            const agent = agents.screenAgentOf(app);
+            const asked: ?*const anyopaque = agent;
+            if (finished.requester != asked or !paste_rt.composerBorrowedAsQuery(app)) {
+                debug_trace.logf("input", "event=clipboard_text_dropped reason=search_closed outcome={s}", .{@tagName(finished.outcome)});
+                if (finished.outcome == .text) {
+                    try status_note.showOn(app, .{ .topic = "input", .tone = .neutral, .body = "the search closed before the clipboard text came, so it was not pasted" });
+                }
+                return;
+            }
+            const revision = app.input_runtime.edit_state.text_revision;
+            if (!try landClipboardRead(app, agent, finished, .search_takes_text)) return;
+            syncCatalogMenusIfTextChanged(app, agent, revision);
+            settleModelPickerDraft(app);
         }
 
         fn composerByteLimit() usize {
@@ -1521,9 +1771,11 @@ pub fn Runtime(comptime App: type) type {
         }
 
         /// The input state besides the draft that a composer edit resets:
-        /// `openPasteCapture` clears the gestures, the input limit notice,
-        /// a character half typed, and the terminal's escape decoder, and
-        /// a pasted `$name` opens the skills menu. All of it belongs to the
+        /// `openPasteCapture` clears the gestures and the input limit
+        /// notice, for text the terminal sent also a character half typed
+        /// and the terminal's escape decoder (`TerminalInput.restart`, not
+        /// Ctrl+V's clipboard text), and a pasted `$name` opens the skills
+        /// menu. All of it belongs to the
         /// agent on screen, so an edit of a hidden agent's draft runs on
         /// this scratch state instead (`editHiddenDraft`). The draft's own
         /// lists go into the scratch picker for the edit.
@@ -2456,15 +2708,18 @@ pub fn Runtime(comptime App: type) type {
                     // terminal paste does there; an image would outlive it.
                     if (paste_rt.composerBorrowedAsQuery(app)) {
                         debug_trace.logf("input", "image attach skipped reason=menu_borrows_composer", .{});
-                        return pasteClipboardTextOr(app, agent, max_input_len, .search_takes_text);
+                        return startClipboardText(app, agent, max_input_len, .search);
                     }
-                    // The image request never waits here: the terminal answers later, or
-                    // fx's own read runs off the loop and pastes the text when it finds no
-                    // image (`collectClipboardImageFacts`). Where neither can give an
-                    // image, the text is pasted now.
+                    // Nothing here waits: the terminal answers later, or fx's own
+                    // read runs off the loop, for the image and then the text, or
+                    // the text alone where fx reads no clipboard images. Either way
+                    // the paste goes where the cursor is now (`collectClipboardImageFacts`).
+                    const reads_before = clipboardReadsStarted(app);
                     switch (try image_commands.Commands(App).attachClipboardImage(app)) {
-                        .handled => {},
-                        .no_image => try pasteClipboardTextOrNotice(app, agent, max_input_len),
+                        .handled => if (clipboardReadsStarted(app) != reads_before) {
+                            app.input_runtime.edit_state.markPasteAnchor(clipboardReadsStarted(app));
+                        },
+                        .no_image => try startClipboardText(app, agent, max_input_len, .composer),
                     }
                 },
                 24 => {
@@ -5266,6 +5521,13 @@ const routing_test_slash_specs = [_]command_specs.SlashSpec{
 };
 const routing_test_slash_registry = command_specs.SlashRegistry.fromSpecs(routing_test_slash_specs[0..]);
 
+/// A bare Esc that the escape timeout ended while a turn may be cancelled,
+/// at the key's own handling: this small fake lacks the input loop's other
+/// routes.
+fn pressFakeApprovalEscape(app: *FakeApprovalCancelApp) !void {
+    try Runtime(FakeApprovalCancelApp).resolveEscape(app, app.agent(), true, io_mod.milliTimestamp());
+}
+
 const FakeApprovalCancelApp = struct {
     alloc: std.mem.Allocator,
     approval_screen: interaction_state.ApprovalScreenState = .{},
@@ -5809,7 +6071,7 @@ const RoutingFakeApp = struct {
     image_snapshot_dir: ?[]const u8 = null,
     clipboard_text: ?[]const u8 = null,
     clipboard_text_reads: usize = 0,
-    clipboard_text_error: ?anyerror = null,
+    clipboard_text_error: ?host.ClipboardError = null,
     /// The buffer the last clipboard text read handed out, which its
     /// reader frees (`ClipboardFreeCheck`).
     clipboard_text_handed_out: ?[*]const u8 = null,
@@ -5835,13 +6097,21 @@ const RoutingFakeApp = struct {
         return .{ .open_fn = routingOpenUrl };
     }
 
-    /// A clipboard whose copies go to `composer_copy`, so no test writes the
-    /// real clipboard. Its text reads still go through `readClipboardText`.
+    /// A clipboard that serves `clipboard_text` to the clipboard read's
+    /// task and sends the composer's copies to `composer_copy`, so no test
+    /// reads or writes the real clipboard. The test sets the text before the
+    /// read starts and reads the count once it ended.
     pub fn clipboard(self: *RoutingFakeApp) host.Clipboard {
-        return .{ .context = &self.composer_copy, .copy_fn = ComposerCopyFake.copy };
+        return .{ .context = self, .copy_fn = routingCopy, .read_text_fn = routingReadClipboardText };
     }
 
-    pub fn readClipboardText(self: *RoutingFakeApp, alloc: std.mem.Allocator) !?[]u8 {
+    fn routingCopy(context: ?*anyopaque, text: []const u8) host.ClipboardError!bool {
+        const self: *RoutingFakeApp = @ptrCast(@alignCast(context.?));
+        return ComposerCopyFake.copy(&self.composer_copy, text);
+    }
+
+    fn routingReadClipboardText(context: ?*anyopaque, alloc: std.mem.Allocator) host.ClipboardError!?[]u8 {
+        const self: *RoutingFakeApp = @ptrCast(@alignCast(context.?));
         self.clipboard_text_reads += 1;
         if (self.clipboard_text_error) |err| return err;
         const text = self.clipboard_text orelse return null;
@@ -9425,6 +9695,7 @@ test "app_input_runtime Ctrl+V pastes clipboard text into the model catalog sear
     app.clipboard_text = "two";
 
     try Runtime(RoutingFakeApp).handleByte(&app, 0x16, RoutingFakeApp.input_byte_limit, 100);
+    try collectRoutingClipboardRead(&app);
 
     try std.testing.expect(app.model_cache.menu.active);
     try std.testing.expectEqualStrings("two", app.input_runtime.edit_state.input.items);
@@ -9443,11 +9714,13 @@ fn openRoutingUsageDetail(app: *RoutingFakeApp) void {
 test "app_input_runtime Ctrl+V clipboard text that the paste drops keeps /usage's selected model and detail view" {
     const alloc = std.testing.allocator;
     const Case = struct { text: []const u8, max_input_len: usize };
+    // The text lands after the press, under the composer's own limit.
+    const over_limit: [RoutingFakeApp.input_byte_limit + 1]u8 = @splat('x');
     const cases = [_]Case{
         // Only control bytes, which the paste filters out.
         .{ .text = "\x01\x02", .max_input_len = RoutingFakeApp.input_byte_limit },
         // More text than the composer takes.
-        .{ .text = "over the limit", .max_input_len = 4 },
+        .{ .text = &over_limit, .max_input_len = RoutingFakeApp.input_byte_limit },
     };
     for (cases) |case| {
         errdefer std.debug.print("text={any}\n", .{case.text});
@@ -9458,6 +9731,7 @@ test "app_input_runtime Ctrl+V clipboard text that the paste drops keeps /usage'
         const revision = app.input_runtime.edit_state.text_revision;
 
         try Runtime(RoutingFakeApp).handleByte(&app, 0x16, case.max_input_len, 100);
+        try collectRoutingClipboardRead(&app);
 
         try std.testing.expectEqual(@as(usize, 1), app.clipboard_text_reads);
         try std.testing.expectEqual(revision, app.input_runtime.edit_state.text_revision);
@@ -9476,6 +9750,7 @@ test "app_input_runtime Ctrl+V clipboard text that lands in /usage's search filt
     app.clipboard_text = "rop";
 
     try Runtime(RoutingFakeApp).handleByte(&app, 0x16, RoutingFakeApp.input_byte_limit, 100);
+    try collectRoutingClipboardRead(&app);
 
     try std.testing.expectEqualStrings("rop", app.input_runtime.edit_state.input.items);
     try std.testing.expect(app.input_runtime.usage_menu.active);
@@ -9510,6 +9785,7 @@ test "app_input_runtime ctrl+v in a menu search with no clipboard text says the 
         const notices_before = app.notice_write_count;
 
         try Runtime(RoutingFakeApp).handleByte(&app, 0x16, RoutingFakeApp.input_byte_limit, 100);
+        try collectRoutingClipboardRead(&app);
 
         try std.testing.expect(app.model_cache.menu.active);
         try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
@@ -13746,7 +14022,7 @@ test "Cmd+X keeps the text and its selection, and says so, when its copy fails" 
     try std.testing.expectEqualStrings(composer_clipboard.cut_failed_note, app.notice_body.items);
 }
 
-test "a second Cmd+C or Cmd+X while a copy runs is refused with a note, and only the first copy lands" {
+test "a Cmd+X while a Cmd+C copy runs waits for it, then copies and cuts, and a press past it is refused with a note" {
     const alloc = std.testing.allocator;
     const io = std.testing.io;
     var app = try RoutingFakeApp.init(alloc);
@@ -13757,17 +14033,27 @@ test "a second Cmd+C or Cmd+X while a copy runs is refused with a note, and only
     // task waiting for app.deinit to cancel it.
     defer hold.set(io);
     app.composer_copy.hold = &hold;
+    const notices_before = app.notice_write_count;
 
     try pressComposerShortcut(&app, .copy_selection);
     app.composer_copy.entered.waitUncancelable(io);
     try pressComposerShortcut(&app, .cut_selection);
-    try std.testing.expectEqualStrings("already copying to clipboard", app.notice_body.items);
+    try std.testing.expectEqual(notices_before, app.notice_write_count);
     try std.testing.expectEqualStrings("alpha beta", app.input_runtime.edit_state.input.items);
+    try pressComposerShortcut(&app, .copy_selection);
+    try std.testing.expectEqual(notices_before + 1, app.notice_write_count);
+    try std.testing.expectEqualStrings("already copying to clipboard", app.notice_body.items);
 
     hold.set(io);
+    // The copy lands, and the cut that waited for it starts.
+    while (app.composer_clipboard.job.poll() == null) std.atomic.spinLoopHint();
+    try Runtime(RoutingFakeApp).collectComposerClipboardFacts(&app);
+    try std.testing.expect(app.composer_clipboard.running());
     try landComposerCopy(&app);
-    try std.testing.expectEqual(@as(u32, 1), app.composer_copy.copies.load(.acquire));
-    try std.testing.expectEqualStrings("alpha beta", app.input_runtime.edit_state.input.items);
+    try std.testing.expectEqual(@as(u32, 2), app.composer_copy.copies.load(.acquire));
+    try std.testing.expectEqualStrings("alpha", app.composer_copy.lastText());
+    try std.testing.expectEqualStrings(" beta", app.input_runtime.edit_state.input.items);
+    try std.testing.expectEqual(notices_before + 1, app.notice_write_count);
 }
 
 test "a sign-in picker that opens during Cmd+X's copy stays open with its prompt retry, and the cut keeps the text" {
@@ -13825,6 +14111,90 @@ test "Cmd+X over a shown sign-in picker closes it at the key, as an edit does, a
 
     try std.testing.expectEqualStrings(" beta", app.input_runtime.edit_state.input.items);
     try std.testing.expectEqualStrings("alpha", app.composer_copy.lastText());
+}
+
+test "Cmd+X keeps the text when a screen, a prompt, a picker row, or a paste took the composer during its copy" {
+    const SessionPickerOpen = @import("../session/session_persistence.zig").SessionPickerOpen;
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    const Cover = enum { full_transcript, compact_menu, approval, question, wait_card, folder_question, paste };
+    for (std.enums.values(Cover)) |cover| {
+        errdefer std.debug.print("cover: {t}\n", .{cover});
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        const persistence = &app.agent().session_persistence;
+        const open = &persistence.session_picker_open;
+        defer open.cancel("test_done");
+        if (cover == .folder_question) {
+            // The picker is open at the key, so only its question opens
+            // during the copy.
+            persistence.session_picker.active = true;
+            persistence.session_picker.load_state = .ready;
+        }
+        try selectRoutingText(&app, "alpha beta", 0, "alpha".len);
+        var hold: std.Io.Event = .unset;
+        // Released on every exit, so a failed check never leaves the copy's
+        // task waiting for app.deinit to cancel it.
+        defer hold.set(io);
+        app.composer_copy.hold = &hold;
+
+        try pressComposerShortcut(&app, .cut_selection);
+        app.composer_copy.entered.waitUncancelable(io);
+        switch (cover) {
+            .full_transcript => activateFullTranscriptForRoutingTest(&app),
+            .compact_menu => app.input_runtime.statusline_menu.active = true,
+            .approval => try activateRoutingDecision(&app, .approval),
+            .question => try activateRoutingDecision(&app, .question),
+            .wait_card => app.agent().wait_card_prompt.active = true,
+            // The open owns its request and folder, which it frees with the
+            // C allocator.
+            .folder_question => open.question = .{
+                .request = try SessionPickerOpen.Request.init("1786460757753-asking", "/w"),
+                .folder = try std.heap.c_allocator.dupe(u8, "/elsewhere"),
+            },
+            // A bracketed paste that has not ended yet.
+            .paste => try feedRoutingBytes(&app, "\x1b[200~pasted"),
+        }
+        hold.set(io);
+        try landComposerCopy(&app);
+
+        try std.testing.expectEqualStrings("alpha beta", app.input_runtime.edit_state.input.items);
+        try std.testing.expectEqualStrings("alpha", app.composer_copy.lastText());
+        try std.testing.expectEqualStrings(composer_clipboard.changed_note, app.notice_body.items);
+    }
+}
+
+test "Cmd+X traces a landed delete that removed nothing" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tmp_path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(tmp_path);
+    const trace_path = try std.Io.Dir.path.join(alloc, &.{ tmp_path, "trace.log" });
+    defer alloc.free(trace_path);
+    try debug_trace.configureForTestWithScopes(alloc, trace_path, "input");
+    defer debug_trace.resetForTest();
+
+    var app = try RoutingFakeApp.init(alloc);
+    defer app.deinit();
+    try selectRoutingText(&app, "alpha beta", 0, "alpha".len);
+    var hold: std.Io.Event = .unset;
+    // Released on every exit, so a failed check never leaves the copy's
+    // task waiting for app.deinit to cancel it.
+    defer hold.set(io_mod.getIo());
+    app.composer_copy.hold = &hold;
+
+    try pressComposerShortcut(&app, .cut_selection);
+    app.composer_copy.entered.waitUncancelable(io_mod.getIo());
+    // The selection's delete refuses a range past the text's end, so the
+    // landing finds the same revision and selection but deletes nothing.
+    app.input_runtime.edit_state.input.shrinkRetainingCapacity(2);
+    hold.set(io_mod.getIo());
+    try landComposerCopy(&app);
+
+    const trace = try readTraceFileForTest(alloc, trace_path);
+    defer alloc.free(trace);
+    try std.testing.expect(std.mem.find(u8, trace, "composer selection cut delete skipped reason=delete_failed") != null);
 }
 
 fn primeComposerHistoryForTest(comptime App: type, app: *App, draft: []const u8) !void {
@@ -15813,6 +16183,7 @@ test "app_input_runtime image attach is skipped while the model catalog borrows 
     try std.testing.expect(app.model_cache.menu.active);
 
     try Runtime(RoutingFakeApp).handleByte(&app, ctrl_v_byte, RoutingFakeApp.input_byte_limit, 100);
+    try collectRoutingClipboardRead(&app);
 
     try std.testing.expectEqual(@as(usize, 0), app.agent().pending_images.items.len);
     try std.testing.expect(app.model_cache.menu.active);
@@ -15835,6 +16206,27 @@ fn countClipboardReads(app: *RoutingFakeApp) void {
     app.clipboard_read.loader = .{ .ctx = &app.clipboard_image_reads, .load = countClipboardRead };
 }
 
+/// Ctrl+V's read runs in the clipboard read's task: waits for a read that
+/// started, then takes it, as the tick does.
+/// Takes each read Ctrl+V starts: its image read, then the text read the
+/// loop goes on with when it found no image. Stops at a read the loop
+/// leaves waiting.
+fn collectRoutingClipboardRead(app: *RoutingFakeApp) !void {
+    var rounds: usize = 0;
+    while (clipboardReadStarted(&app.clipboard_read)) : (rounds += 1) {
+        if (rounds == 2) return error.TestClipboardReadsNeverEnded;
+        try waitClipboardReadDone(&app.clipboard_read);
+        try Runtime(RoutingFakeApp).collectClipboardImageFacts(app);
+        if (app.clipboard_read.task != null and clipboardReadDone(&app.clipboard_read)) return;
+    }
+}
+
+fn clipboardReadDone(read: *clipboard_read.Runtime) bool {
+    read.mutex.lockUncancelable(std.testing.io);
+    defer read.mutex.unlock(std.testing.io);
+    return read.phase == .done;
+}
+
 fn waitClipboardReadDone(read: *clipboard_read.Runtime) !void {
     var waited_ms: usize = 0;
     while (true) : (waited_ms += 1) {
@@ -15853,6 +16245,42 @@ fn clipboardReadStarted(read: *clipboard_read.Runtime) bool {
     read.mutex.lockUncancelable(std.testing.io);
     defer read.mutex.unlock(std.testing.io);
     return read.phase != .idle;
+}
+
+test "a Ctrl+V text read that lands while a paste's start marker is half read leaves the marker whole, so the paste never answers an approval" {
+    const alloc = std.testing.allocator;
+    var app = try RoutingFakeApp.init(alloc);
+    defer app.deinit();
+    app.clipboard_text = "clip";
+    try Runtime(RoutingFakeApp).handleByte(&app, 0x16, RoutingFakeApp.input_byte_limit, 100);
+    // The approval shows after the key, while the read runs.
+    try activateRoutingDecision(&app, .approval);
+    // A terminal paste begins, and the read lands between the two parts of
+    // its start marker.
+    for ("\x1b[20") |byte| try Runtime(RoutingFakeApp).handleByte(&app, byte, RoutingFakeApp.input_byte_limit, 100);
+    try collectRoutingClipboardRead(&app);
+    try std.testing.expectEqualStrings("clip", app.input_runtime.edit_state.input.items);
+
+    // Typed, `1` then Enter would allow the tool. Pasted, they are text.
+    try feedRoutingBytes(&app, "0~1\r\x1b[201~");
+    try std.testing.expect(app.agent().worker.submitted_permission == null);
+    try std.testing.expect(app.agent().approval_prompt.isActive());
+    try std.testing.expect(!app.input_runtime.paste.active());
+    try std.testing.expectEqualStrings("clip", app.input_runtime.edit_state.input.items);
+}
+
+test "a Ctrl+V text read that lands while a character is half typed keeps the character whole" {
+    const alloc = std.testing.allocator;
+    var app = try RoutingFakeApp.init(alloc);
+    defer app.deinit();
+    app.clipboard_text = "clip";
+    try Runtime(RoutingFakeApp).handleByte(&app, 0x16, RoutingFakeApp.input_byte_limit, 100);
+    // The first byte of "é" comes before the read lands, and the second
+    // after it.
+    try Runtime(RoutingFakeApp).handleByte(&app, 0xc3, RoutingFakeApp.input_byte_limit, 100);
+    try collectRoutingClipboardRead(&app);
+    try feedRoutingBytes(&app, "\xa9");
+    try std.testing.expectEqualStrings("clip\u{e9}", app.input_runtime.edit_state.input.items);
 }
 
 test "a clipboard read that finishes while the model catalog borrows the composer waits until it closes" {
@@ -16113,8 +16541,8 @@ test "a bracketed paste that starts while a /provider key saves closes no menu" 
 
 test "Ctrl+V's clipboard text read, where fx reads no image first, is refused while a /provider key saves" {
     const alloc = std.testing.allocator;
-    // After the image read found none, and into a menu's search.
-    for (std.enums.values(Runtime(RoutingFakeApp).ClipboardTextMiss)) |miss| {
+    // Where fx reads no clipboard images, and into a menu's search.
+    for (std.enums.values(clipboard_read.Target)) |target| {
         var app = try RoutingFakeApp.init(alloc);
         defer app.deinit();
         defer app.auth.closePicker(alloc);
@@ -16122,12 +16550,36 @@ test "Ctrl+V's clipboard text read, where fx reads no image first, is refused wh
         try app.input_runtime.textReplacementState().replace(alloc, "/provider vercel api-key ");
         try startRoutingKeySave(&app);
 
-        try Runtime(RoutingFakeApp).pasteClipboardTextOr(&app, app.agent(), RoutingFakeApp.input_byte_limit, miss);
+        try Runtime(RoutingFakeApp).startClipboardText(&app, app.agent(), RoutingFakeApp.input_byte_limit, target);
 
+        try std.testing.expect(!clipboardReadStarted(&app.clipboard_read));
         try std.testing.expectEqual(@as(usize, 0), app.clipboard_text_reads);
         try std.testing.expectEqualStrings("/provider vercel api-key ", app.input_runtime.edit_state.input.items);
         try std.testing.expectEqualStrings(input_paste_runtime.key_field_paste_notice, app.notice_body.items);
     }
+}
+
+test "Ctrl+V's text read that its image read went on with is dropped when a /provider key save began after the press" {
+    const alloc = std.testing.allocator;
+    var app = try RoutingFakeApp.init(alloc);
+    defer app.deinit();
+    defer app.auth.closePicker(alloc);
+    var held: HeldClipboardRead = .{};
+    app.clipboard_read.loader = held.loader();
+    app.clipboard_text = "sk-copied-key";
+
+    try Runtime(RoutingFakeApp).handleByte(&app, 22, RoutingFakeApp.input_byte_limit, 100);
+    try std.testing.expect(clipboardReadStarted(&app.clipboard_read));
+    try app.input_runtime.textReplacementState().replace(alloc, "/provider vercel api-key ");
+    try startRoutingKeySave(&app);
+    held.release.set(std.testing.io);
+    try waitClipboardReadDone(&app.clipboard_read);
+    try Runtime(RoutingFakeApp).collectClipboardImageFacts(&app);
+
+    // The image read found no image, and the loop started no text read.
+    try std.testing.expect(!clipboardReadStarted(&app.clipboard_read));
+    try std.testing.expectEqual(@as(usize, 0), app.clipboard_text_reads);
+    try std.testing.expectEqualStrings("/provider vercel api-key ", app.input_runtime.edit_state.input.items);
 }
 
 /// Passes every call to `backing`, and records whether the buffer the fake
@@ -16171,24 +16623,68 @@ const ClipboardFreeCheck = struct {
 
 test "Ctrl+V zeroes the clipboard text it read before freeing it, whether the composer took a copy or the text was dropped" {
     const alloc = std.testing.allocator;
-    // A bracketed paste still arriving drops the text (`pasteArriving`).
-    for ([_]bool{ false, true }) |paste_arriving| {
+    // A key field that opens before the loop takes the read drops the text.
+    for ([_]bool{ false, true }) |dropped| {
         var app = try RoutingFakeApp.init(alloc);
         defer app.deinit();
+        defer app.auth.closePicker(alloc);
         app.clipboard_text = "sk-copied-key";
-        if (paste_arriving) app.input_runtime.paste.begin(.composer, RoutingFakeApp.input_byte_limit);
         var check: ClipboardFreeCheck = .{ .backing = alloc, .app = &app };
+        // The read's task allocates the text, and the loop frees it.
         app.alloc = check.allocator();
-        const pasted = Runtime(RoutingFakeApp).pasteClipboardTextOrNotice(&app, app.agent(), RoutingFakeApp.input_byte_limit);
-        app.alloc = alloc;
-        try pasted;
-        if (paste_arriving) app.input_runtime.paste.resetWithTrace(.session_reset);
+        defer app.alloc = alloc;
+        try Runtime(RoutingFakeApp).startClipboardText(&app, app.agent(), RoutingFakeApp.input_byte_limit, .composer);
+        try waitClipboardReadDone(&app.clipboard_read);
+        if (dropped) TestKeyEntry.staged_field.open(&app);
+        try Runtime(RoutingFakeApp).collectClipboardImageFacts(&app);
 
         try std.testing.expectEqual(@as(usize, 1), app.clipboard_text_reads);
         try std.testing.expectEqual(@as(usize, 1), check.freed);
         try std.testing.expectEqual(@as(usize, 0), check.freed_unzeroed);
-        const want: []const u8 = if (paste_arriving) "" else "sk-copied-key";
+        const want: []const u8 = if (dropped) "" else "sk-copied-key";
         try std.testing.expectEqualStrings(want, app.input_runtime.edit_state.input.items);
+    }
+}
+
+test "a secret entry that opens after the loop's check and before the task reads stops Ctrl+V's text read" {
+    const alloc = std.testing.allocator;
+    const Entry = enum { inline_field, staged_field, sign_in_code };
+    for (std.enums.values(Entry)) |entry| {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        defer app.auth.closePicker(alloc);
+        app.clipboard_read.loader = .{ .load = noClipboardImage };
+        app.clipboard_text = "sk-copied-key";
+        try app.input_runtime.textReplacementState().replace(alloc, "draft ");
+        var hold: clipboard_read.Runtime.TestHold = .{};
+        app.clipboard_read.test_hold_before_text = &hold;
+
+        try Runtime(RoutingFakeApp).handleByte(&app, 22, RoutingFakeApp.input_byte_limit, 100);
+        try waitClipboardReadDone(&app.clipboard_read);
+        // No image: the loop checks that no secret entry holds the composer
+        // or opened since the press, and starts the text read.
+        try Runtime(RoutingFakeApp).collectClipboardImageFacts(&app);
+        hold.reached.waitTimeout(std.testing.io, .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(10) } }) catch return error.TextReadNeverReachedItsCheck;
+
+        // Between that check and the read, a secret entry opens, and
+        // closes again before the loop looks.
+        switch (entry) {
+            .inline_field => TestKeyEntry.inline_field.open(&app),
+            .staged_field => TestKeyEntry.staged_field.open(&app),
+            .sign_in_code => {
+                try enterPendingTestSignIn(&app, alloc, true);
+                try std.testing.expect(app.auth.toggleSignInCodeEntry());
+            },
+        }
+        app.auth.closePicker(alloc);
+        hold.release.set(std.testing.io);
+        try waitClipboardReadDone(&app.clipboard_read);
+        try Runtime(RoutingFakeApp).collectClipboardImageFacts(&app);
+
+        try std.testing.expect(app.clipboard_read.phase == .idle);
+        try std.testing.expectEqual(@as(usize, 0), app.clipboard_text_reads);
+        try std.testing.expectEqualStrings("draft ", app.input_runtime.edit_state.input.items);
+        try std.testing.expectEqualStrings(input_paste_runtime.key_field_opened_paste_notice, app.notice_body.items);
     }
 }
 
@@ -16246,8 +16742,7 @@ test "a Ctrl+V under a turn that hides the sign-in code entry pastes into the co
         // The turn ends, and the sign-in picker shows its code entry again.
         if (shows_at_end) app.agent().stream.active = false;
         held.release.set(std.testing.io);
-        try waitClipboardReadDone(&app.clipboard_read);
-        try Runtime(RoutingFakeApp).collectClipboardImageFacts(&app);
+        try collectRoutingClipboardRead(&app);
 
         try std.testing.expect(app.clipboard_read.phase == .idle);
         try std.testing.expect(app.auth.signInCodeEntryActive());
@@ -16431,8 +16926,7 @@ test "a Ctrl+V the person presses while a turn hides the sign-in picker's staged
         try Runtime(RoutingFakeApp).collectClipboardImageFacts(&app);
 
         try Runtime(RoutingFakeApp).handleByte(&app, ctrl_v_byte, RoutingFakeApp.input_byte_limit, 100);
-        try waitClipboardReadDone(&app.clipboard_read);
-        try Runtime(RoutingFakeApp).collectClipboardImageFacts(&app);
+        try collectRoutingClipboardRead(&app);
 
         try std.testing.expect(app.clipboard_read.phase == .idle);
         try std.testing.expectEqual(@as(usize, 1), app.clipboard_text_reads);
@@ -16452,8 +16946,7 @@ test "a Ctrl+V the person presses in the same read of input as a hidden staged k
     try HiddenStagedKeyField.vercel.open(&app);
 
     try Runtime(RoutingFakeApp).handleByte(&app, ctrl_v_byte, RoutingFakeApp.input_byte_limit, 100);
-    try waitClipboardReadDone(&app.clipboard_read);
-    try Runtime(RoutingFakeApp).collectClipboardImageFacts(&app);
+    try collectRoutingClipboardRead(&app);
 
     try std.testing.expectEqualStrings("clip text", app.input_runtime.edit_state.input.items);
 }
@@ -16591,12 +17084,14 @@ test "app_input_runtime ctrl+v whose agent is hidden pastes the clipboard text i
     try stash.edit.input.appendSlice(alloc, "hidden draft");
     stash.edit.cursor = "hidden ".len;
 
-    var finished: clipboard_read.Finished = .{ .requester = (&app).agent(), .on_no_image = .paste_text, .outcome = .no_image };
+    // The read's task read the text: the outcome carries it.
+    var finished: clipboard_read.Finished = .{ .requester = (&app).agent(), .on_no_image = .paste_text, .outcome = .{ .text = try alloc.dupe(u8, app.clipboard_text.?) } };
+    defer finished.outcome.deinit(alloc);
     try Runtime(RoutingFakeApp).finishClipboardIn(&finished, &app, &stash);
 
     try std.testing.expectEqualStrings("hidden words $review draft", stash.edit.input.items);
     try std.testing.expectEqual(@as(usize, "hidden words $review ".len), stash.edit.cursor);
-    try std.testing.expectEqual(@as(usize, 1), app.clipboard_text_reads);
+    try std.testing.expectEqual(@as(usize, 0), app.clipboard_text_reads);
     // The composer belongs to the agent on screen and is untouched.
     try std.testing.expectEqualStrings("visible draft", app.input_runtime.edit_state.input.items);
     try std.testing.expectEqual(@as(usize, "visible".len), app.input_runtime.edit_state.cursor);
@@ -16632,7 +17127,9 @@ test "app_input_runtime ctrl+v text pasted into a hidden agent's draft leaves th
         defer stash.deinit(alloc);
         try stash.edit.input.appendSlice(alloc, "hidden draft ");
         stash.edit.cursor = "hidden draft ".len;
-        var finished: clipboard_read.Finished = .{ .requester = (&app).agent(), .on_no_image = .paste_text, .outcome = .no_image };
+        // The read's task read the text: the outcome carries it.
+        var finished: clipboard_read.Finished = .{ .requester = (&app).agent(), .on_no_image = .paste_text, .outcome = .{ .text = try alloc.dupe(u8, app.clipboard_text.?) } };
+        defer finished.outcome.deinit(alloc);
         try Runtime(RoutingFakeApp).finishClipboardIn(&finished, &app, &stash);
 
         try std.testing.expectEqualStrings("hidden draft $beta", stash.edit.input.items);
@@ -16668,7 +17165,9 @@ test "app_input_runtime ctrl+v text pasted into a hidden agent's draft moves its
 
             var stash: composer_stash.State = .{};
             defer stash.deinit(alloc);
-            var finished: clipboard_read.Finished = .{ .requester = (&app).agent(), .on_no_image = .paste_text, .outcome = .no_image };
+            // The read's task read the text: the outcome carries it.
+            var finished: clipboard_read.Finished = .{ .requester = (&app).agent(), .on_no_image = .paste_text, .outcome = .{ .text = try alloc.dupe(u8, app.clipboard_text.?) } };
+            defer finished.outcome.deinit(alloc);
             if (hidden) {
                 // The draft leaves the screen, as an agent switch moves it.
                 stash = composer_stash.State.capture(app.input_runtime.composerStashView());
@@ -16704,7 +17203,9 @@ test "app_input_runtime ctrl+v text pasted into a hidden agent's draft leaves th
 
     var stash: composer_stash.State = .{};
     defer stash.deinit(alloc);
-    var finished: clipboard_read.Finished = .{ .requester = (&app).agent(), .on_no_image = .paste_text, .outcome = .no_image };
+    // The read's task read the text: the outcome carries it.
+    var finished: clipboard_read.Finished = .{ .requester = (&app).agent(), .on_no_image = .paste_text, .outcome = .{ .text = try alloc.dupe(u8, app.clipboard_text.?) } };
+    defer finished.outcome.deinit(alloc);
     try Runtime(RoutingFakeApp).finishClipboardIn(&finished, &app, &stash);
 
     try std.testing.expectEqualStrings("pasted", stash.edit.input.items);
@@ -16726,6 +17227,7 @@ test "app_input_runtime ctrl+v attaches no image while ctrl+p inline stages borr
     const notices_before = app.notice_write_count;
 
     try Runtime(RoutingFakeApp).handleByte(&app, ctrl_v_byte, RoutingFakeApp.input_byte_limit, 100);
+    try collectRoutingClipboardRead(&app);
 
     // Only the clipboard text is read, and a clipboard with no text says
     // so without claiming it holds no image (R3.8).
@@ -19087,6 +19589,7 @@ test "app_input_runtime ctrl+v paste of only control bytes traces the dropped by
     const notices_before = app.notice_write_count;
 
     try Runtime(RoutingFakeApp).handleByte(&app, ctrl_v_byte, RoutingFakeApp.input_byte_limit, 100);
+    try collectRoutingClipboardRead(&app);
 
     try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
     try std.testing.expectEqual(notices_before + 1, app.notice_write_count);
@@ -19361,8 +19864,7 @@ test "app_input_runtime ctrl+v pastes clipboard text when the clipboard has no i
     try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
     try std.testing.expectEqual(@as(usize, 0), app.clipboard_text_reads);
 
-    try waitClipboardReadDone(&app.clipboard_read);
-    try Runtime(RoutingFakeApp).collectClipboardImageFacts(&app);
+    try collectRoutingClipboardRead(&app);
 
     try std.testing.expectEqualStrings("hello", app.input_runtime.edit_state.input.items);
     try std.testing.expectEqual(@as(usize, 1), app.clipboard_image_reads);
@@ -19371,7 +19873,7 @@ test "app_input_runtime ctrl+v pastes clipboard text when the clipboard has no i
     try std.testing.expect(app.clipboard_read.phase == .idle);
 }
 
-test "app_input_runtime ctrl+v pastes clipboard text at once where clipboard images are unsupported" {
+test "app_input_runtime ctrl+v pastes clipboard text where clipboard images are unsupported" {
     const alloc = std.testing.allocator;
     var app = try RoutingFakeApp.init(alloc);
     defer app.deinit();
@@ -19379,11 +19881,84 @@ test "app_input_runtime ctrl+v pastes clipboard text at once where clipboard ima
     const notices_before = app.notice_write_count;
 
     try Runtime(RoutingFakeApp).handleByte(&app, ctrl_v_byte, RoutingFakeApp.input_byte_limit, 100);
+    try collectRoutingClipboardRead(&app);
 
     try std.testing.expectEqualStrings("hello", app.input_runtime.edit_state.input.items);
     try std.testing.expectEqual(@as(usize, 1), app.clipboard_text_reads);
     try std.testing.expectEqual(notices_before, app.notice_write_count);
     try std.testing.expect(app.clipboard_read.phase == .idle);
+}
+
+test "app_input_runtime ctrl+v text lands where the cursor was at the key, before what was typed while the read ran" {
+    const alloc = std.testing.allocator;
+    var app = try RoutingFakeApp.init(alloc);
+    defer app.deinit();
+    try feedRoutingBytes(&app, "ab");
+    app.clipboard_text = "XY";
+
+    try Runtime(RoutingFakeApp).handleByte(&app, 22, RoutingFakeApp.input_byte_limit, 100);
+    // The read runs off the loop, so the next keys show at once.
+    try feedRoutingBytes(&app, "cd");
+    try std.testing.expectEqualStrings("abcd", app.input_runtime.edit_state.input.items);
+    try collectRoutingClipboardRead(&app);
+
+    // As if the clipboard had answered at once: the paste, then the keys
+    // typed after it, with the cursor after them.
+    try std.testing.expectEqualStrings("abXYcd", app.input_runtime.edit_state.input.items);
+    try std.testing.expectEqual(@as(usize, "abXYcd".len), app.input_runtime.edit_state.cursor);
+}
+
+test "app_input_runtime ctrl+v image lands where the cursor was at the key, spaced from what was typed while the read ran" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const snapshot_dir = try realTmpPath(alloc, &tmp, ".");
+    defer alloc.free(snapshot_dir);
+
+    var app = try RoutingFakeApp.init(alloc);
+    defer app.deinit();
+    defer freeRoutingPendingImages(&app);
+    app.image_snapshot_dir = snapshot_dir;
+    app.clipboard_read.loader = .{ .ctx = &app.clipboard_image_reads, .load = loadClipboardPng };
+    try feedRoutingBytes(&app, "see ");
+
+    try Runtime(RoutingFakeApp).handleByte(&app, 22, RoutingFakeApp.input_byte_limit, 100);
+    try feedRoutingBytes(&app, "typed");
+    try std.testing.expectEqualStrings("see typed", app.input_runtime.edit_state.input.items);
+    try waitClipboardReadDone(&app.clipboard_read);
+    try Runtime(RoutingFakeApp).collectClipboardImageFacts(&app);
+
+    // The placeholder keeps its space from the text after it, as an image
+    // pasted before text does.
+    try std.testing.expectEqualStrings("see [Image #1] typed", app.input_runtime.edit_state.input.items);
+    try std.testing.expectEqual(@as(usize, "see [Image #1] typed".len), app.input_runtime.edit_state.cursor);
+    try std.testing.expectEqual(@as(usize, 1), app.agent().pending_images.items.len);
+}
+
+test "app_input_runtime ctrl+v text follows its place through edits before it, and replaces the selection only when nothing changed" {
+    const alloc = std.testing.allocator;
+    var app = try RoutingFakeApp.init(alloc);
+    defer app.deinit();
+    try feedRoutingBytes(&app, "one two");
+    app.clipboard_text = "X";
+
+    // An edit before the place moves it with its text.
+    _ = app.input_runtime.edit_state.setCursor("one ".len);
+    try Runtime(RoutingFakeApp).handleByte(&app, 22, RoutingFakeApp.input_byte_limit, 100);
+    _ = app.input_runtime.edit_state.setCursor(0);
+    try feedRoutingBytes(&app, ">");
+    try collectRoutingClipboardRead(&app);
+    try std.testing.expectEqualStrings(">one Xtwo", app.input_runtime.edit_state.input.items);
+    // The person's cursor stays after what they typed, before the paste.
+    try std.testing.expectEqual(@as(usize, 1), app.input_runtime.edit_state.cursor);
+
+    // Nothing changed since the key: the paste replaces the selection.
+    try std.testing.expect(app.input_runtime.edit_state.beginSelection(1));
+    try std.testing.expect(app.input_runtime.edit_state.extendSelection(4));
+    app.clipboard_text = "1";
+    try Runtime(RoutingFakeApp).handleByte(&app, 22, RoutingFakeApp.input_byte_limit, 100);
+    try collectRoutingClipboardRead(&app);
+    try std.testing.expectEqualStrings(">1 Xtwo", app.input_runtime.edit_state.input.items);
 }
 
 test "app_input_runtime ctrl+v pastes long clipboard text as a pasted block" {
@@ -19396,6 +19971,7 @@ test "app_input_runtime ctrl+v pastes long clipboard text as a pasted block" {
     app.clipboard_text = long_text;
 
     try Runtime(RoutingFakeApp).handleByte(&app, ctrl_v_byte, RoutingFakeApp.input_byte_limit, 100);
+    try collectRoutingClipboardRead(&app);
 
     const blocks = app.input_runtime.entities.pasted_blocks.items;
     try std.testing.expectEqual(@as(usize, 1), blocks.len);
@@ -19412,6 +19988,7 @@ test "app_input_runtime ctrl+v with an empty clipboard shows one notice" {
     const notices_before = app.notice_write_count;
 
     try Runtime(RoutingFakeApp).handleByte(&app, ctrl_v_byte, RoutingFakeApp.input_byte_limit, 100);
+    try collectRoutingClipboardRead(&app);
 
     try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
     try std.testing.expectEqual(@as(usize, 1), app.clipboard_text_reads);
@@ -19426,6 +20003,7 @@ test "app_input_runtime ctrl+v filters control bytes like a bracketed paste" {
     const notices_before = app.notice_write_count;
 
     try Runtime(RoutingFakeApp).handleByte(&app, ctrl_v_byte, RoutingFakeApp.input_byte_limit, 100);
+    try collectRoutingClipboardRead(&app);
 
     try std.testing.expectEqualStrings("a[31mb", app.input_runtime.edit_state.input.items);
     try std.testing.expectEqual(notices_before, app.notice_write_count);
@@ -19439,6 +20017,7 @@ test "app_input_runtime ctrl+v rejects clipboard text with invalid utf-8" {
     const notices_before = app.notice_write_count;
 
     try Runtime(RoutingFakeApp).handleByte(&app, ctrl_v_byte, RoutingFakeApp.input_byte_limit, 100);
+    try collectRoutingClipboardRead(&app);
 
     try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
     try std.testing.expectEqual(notices_before + 1, app.notice_write_count);
@@ -19457,6 +20036,7 @@ test "app_input_runtime ctrl+v reads only the clipboard text while the model pic
     try enterRoutingShortcutEffortStage(&app, "draft", "draft".len);
 
     try Runtime(RoutingFakeApp).handleByte(&app, ctrl_v_byte, RoutingFakeApp.input_byte_limit, 100);
+    try collectRoutingClipboardRead(&app);
 
     try std.testing.expectEqual(@as(usize, 0), app.clipboard_image_reads);
     try std.testing.expectEqual(@as(usize, 1), app.clipboard_text_reads);
@@ -19469,7 +20049,7 @@ test "app_input_runtime ctrl+v reports a failed clipboard read, not an empty cli
     const alloc = std.testing.allocator;
     var app = try RoutingFakeApp.init(alloc);
     defer app.deinit();
-    const cases = [_]struct { err: anyerror, body: []const u8 }{
+    const cases = [_]struct { err: host.ClipboardError, body: []const u8 }{
         .{ .err = error.ReadTimedOut, .body = "couldn't read the clipboard: it took too long" },
         .{ .err = error.ReadTooLarge, .body = "clipboard text is larger than fx can paste" },
         .{ .err = error.ReadFailed, .body = "couldn't read the clipboard text" },
@@ -19479,6 +20059,7 @@ test "app_input_runtime ctrl+v reports a failed clipboard read, not an empty cli
         const notices_before = app.notice_write_count;
 
         try Runtime(RoutingFakeApp).handleByte(&app, ctrl_v_byte, RoutingFakeApp.input_byte_limit, 100);
+        try collectRoutingClipboardRead(&app);
 
         try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
         try std.testing.expectEqual(notices_before + 1, app.notice_write_count);
@@ -21169,20 +21750,14 @@ test "escape on a freeform draft arms then clears before cancelling the batch" {
     try std.testing.expect(app.agent().question_prompt.isFreeformSelected());
     _ = try app.agent().question_prompt.apply(alloc, .{ .insert_ascii = 'k' });
 
-    app.terminal_input_runtime.terminal_action_decoder.stage = 1;
-    app.terminal_input_runtime.terminal_action_decoder.cancel_pending = true;
-    app.terminal_input_runtime.terminal_action_decoder.started_ms = 0;
-    try Runtime(FakeApprovalCancelApp).flushPendingEscape(&app, (&app).agent(), 0);
+    try pressFakeApprovalEscape(&app);
 
     try std.testing.expect(app.input_runtime.gestures.escapeClearArmed());
     try std.testing.expectEqual(@as(usize, 1), app.agent().question_prompt.freeformDraftLen());
     try std.testing.expect(app.agent().question_prompt.isActive());
     try std.testing.expect(!app.agent().worker.cancel_requested);
 
-    app.terminal_input_runtime.terminal_action_decoder.stage = 1;
-    app.terminal_input_runtime.terminal_action_decoder.cancel_pending = true;
-    app.terminal_input_runtime.terminal_action_decoder.started_ms = 0;
-    try Runtime(FakeApprovalCancelApp).flushPendingEscape(&app, (&app).agent(), 0);
+    try pressFakeApprovalEscape(&app);
 
     try std.testing.expectEqual(@as(usize, 0), app.agent().question_prompt.freeformDraftLen());
     try std.testing.expect(app.agent().question_prompt.isFreeformSelected());
@@ -21190,10 +21765,7 @@ test "escape on a freeform draft arms then clears before cancelling the batch" {
     try std.testing.expect(!app.input_runtime.gestures.escapeClearArmed());
     try std.testing.expect(!app.agent().worker.cancel_requested);
 
-    app.terminal_input_runtime.terminal_action_decoder.stage = 1;
-    app.terminal_input_runtime.terminal_action_decoder.cancel_pending = true;
-    app.terminal_input_runtime.terminal_action_decoder.started_ms = 0;
-    try Runtime(FakeApprovalCancelApp).flushPendingEscape(&app, (&app).agent(), 0);
+    try pressFakeApprovalEscape(&app);
 
     try std.testing.expect(!app.agent().question_prompt.isActive());
 }
@@ -21206,11 +21778,7 @@ test "bare escape during approval uses worker-owned cancellation" {
         alloc,
         .{ .label = "shell.run npm test" },
     ));
-    app.terminal_input_runtime.terminal_action_decoder.stage = 1;
-    app.terminal_input_runtime.terminal_action_decoder.cancel_pending = true;
-    app.terminal_input_runtime.terminal_action_decoder.started_ms = 0;
-
-    try Runtime(FakeApprovalCancelApp).flushPendingEscape(&app, (&app).agent(), 0);
+    try pressFakeApprovalEscape(&app);
 
     try std.testing.expect(app.agent().worker.cancel_requested);
     try std.testing.expectEqual(ApprovalCancelEvent.request_cancel, app.agent().worker.order[0]);
@@ -21885,6 +22453,29 @@ test "the late rest of a stalled paste never answers an approval, and keys after
     }
 }
 
+test "a part of an escape at the end of the late end marker's delivery never joins the next key" {
+    const alloc = std.testing.allocator;
+    var app = try RoutingFakeApp.init(alloc);
+    defer app.deinit();
+    try std.testing.expect(try app.agent().approval_prompt.syncRequest(alloc, .{ .label = "shell.run rm -rf build" }));
+    try feedRoutingBytes(&app, "\x1b[200~part1");
+    _ = try stallRoutingPasteAt(&app, io_mod.milliTimestamp());
+    // One delivery: the paste's late end marker, then the start of an
+    // escape, which may be the start marker of the paste's next block, so
+    // the drop waits for it (vercel-labs/fx#6281 review F4).
+    try feedRoutingBytes(&app, "\x1b[201~\x1b[1");
+    try std.testing.expect(app.input_runtime.late_paste.active());
+    try std.testing.expect(app.agent().worker.submitted_permission == null);
+    // The next delivery never joins that escape into a key that acts.
+    try feedRoutingBytes(&app, "\x1b[C");
+    try std.testing.expectEqual(@as(u8, 0), app.agent().approval_prompt.decision.choice_index);
+    try std.testing.expect(app.agent().worker.submitted_permission == null);
+    // Then the drop is over, and the person's key acts.
+    try std.testing.expect(!app.input_runtime.late_paste.active());
+    try feedRoutingBytes(&app, "\x1b[C");
+    try std.testing.expectEqual(@as(u8, 1), app.agent().approval_prompt.decision.choice_index);
+}
+
 test "the late rest of a stalled paste never sends an approval's amendment, and typed keys edit it only after its end marker" {
     const alloc = std.testing.allocator;
     for (late_paste_tails) |tail| {
@@ -22124,16 +22715,25 @@ const RoutingLatePasteTarget = enum { composer, key_field };
 
 test "the next block of a stalled multi-block paste never lands, in one delivery or cut across two" {
     const alloc = std.testing.allocator;
-    const deliveries = [_][]const []const u8{
+    // Each item is one delivery; null lets the escape timeout pass, which is
+    // shorter than a stall.
+    const deliveries = [_][]const ?[]const u8{
         &.{"tail1\x1b[201~\x1b[200~BLOCK2_SECOND_HALF\x1b[201~"},
         // A read cut the next block's start marker.
         &.{ "tail1\x1b[201~\x1b[20", "0~BLOCK2_SECOND_HALF\x1b[201~" },
         // A read cut the next block after its start marker.
         &.{ "tail1\x1b[201~\x1b[200~BLOCK2_", "SECOND_HALF\x1b[201~" },
+        // A read cut the next block's start marker, at each of its bytes,
+        // and its rest came after the escape timeout.
+        &.{ "tail1\x1b[201~\x1b", null, "[200~BLOCK2_SECOND_HALF\x1b[201~" },
+        &.{ "tail1\x1b[201~\x1b[", null, "200~BLOCK2_SECOND_HALF\x1b[201~" },
+        &.{ "tail1\x1b[201~\x1b[2", null, "00~BLOCK2_SECOND_HALF\x1b[201~" },
+        &.{ "tail1\x1b[201~\x1b[20", null, "0~BLOCK2_SECOND_HALF\x1b[201~" },
+        &.{ "tail1\x1b[201~\x1b[200", null, "~BLOCK2_SECOND_HALF\x1b[201~" },
     };
     for (std.enums.values(RoutingLatePasteTarget)) |target| {
         for (deliveries) |parts| {
-            errdefer std.log.err("target={t} parts={d} first={f}", .{ target, parts.len, std.ascii.hexEscape(parts[0], .lower) });
+            errdefer std.log.err("target={t} parts={d} first={f}", .{ target, parts.len, std.ascii.hexEscape(parts[0].?, .lower) });
             var app = try RoutingFakeApp.init(alloc);
             defer app.deinit();
             switch (target) {
@@ -22146,7 +22746,13 @@ test "the next block of a stalled multi-block paste never lands, in one delivery
 
             try feedRoutingBytes(&app, "\x1b[200~BLOCK1_HALF");
             _ = try stallRoutingPasteAt(&app, io_mod.milliTimestamp());
-            for (parts) |part| try feedRoutingBytes(&app, part);
+            for (parts) |part| {
+                if (part) |bytes| {
+                    try feedRoutingBytes(&app, bytes);
+                } else {
+                    try Runtime(RoutingFakeApp).flushPendingEscape(&app, app.agent(), 0);
+                }
+            }
 
             try std.testing.expect(!app.input_runtime.late_paste.active());
             try std.testing.expect(!app.input_runtime.paste.active());
@@ -22318,8 +22924,8 @@ fn pauseRoutingLatePaste(app: *RoutingFakeApp) !void {
     try Runtime(RoutingFakeApp).expireTerminalInputGestures(app, app.agent(), io_mod.milliTimestamp());
 }
 
-/// The input loop's tick, which ends a decision's hold when its decision
-/// closed or its turn ended.
+/// The input loop's tick, which makes a composer paste's next block a
+/// decision's hold once a decision shows, and ends no decision's hold.
 fn tickRoutingInput(app: *RoutingFakeApp) !void {
     try Runtime(RoutingFakeApp).expireTerminalInputGestures(app, app.agent(), io_mod.milliTimestamp());
 }
@@ -22611,6 +23217,288 @@ test "a decision's hold outlives its decision, closed from elsewhere or by a can
         try feedRoutingBytes(&app, "1");
         try std.testing.expect(app.agent().worker.submitted_permission != null);
     }
+}
+
+/// The escape decoder's wait for the rest of a sequence passes, however
+/// long it is, with no byte in it. The routing tests read the real clock,
+/// so the sequence's start and the late rest's last byte move back instead
+/// of waiting.
+fn passRoutingSequenceWait(app: *RoutingFakeApp) !void {
+    app.terminal_input_runtime.terminal_action_decoder.started_ms -= 60_000;
+    app.input_runtime.late_paste.last_byte_ms -= 60_000;
+    try Runtime(RoutingFakeApp).flushPendingEscape(app, app.agent(), 30);
+}
+
+/// The decoder's 30 ms escape timeout passes for the unfinished sequence,
+/// and a stall's time does not.
+fn passRoutingEscapeTimeout(app: *RoutingFakeApp) !void {
+    app.terminal_input_runtime.terminal_action_decoder.started_ms -= 200;
+    try Runtime(RoutingFakeApp).flushPendingEscape(app, app.agent(), 30);
+}
+
+/// Configures the input trace at a file under `root` for one test.
+fn configureRoutingInputTrace(alloc: std.mem.Allocator, root: []const u8) ![]u8 {
+    const trace_path = try std.Io.Dir.path.join(alloc, &.{ root, "late-input.log" });
+    errdefer alloc.free(trace_path);
+    debug_trace.resetForTest();
+    try debug_trace.configureForTestWithScopes(alloc, trace_path, "input");
+    return trace_path;
+}
+
+/// How often `needle` is in the input trace at `trace_path`, read after the
+/// trace ends.
+fn countRoutingTrace(alloc: std.mem.Allocator, trace_path: []const u8, needle: []const u8) !usize {
+    debug_trace.shutdown();
+    const trace = try readTraceFileForTest(alloc, trace_path);
+    defer alloc.free(trace);
+    return std.mem.count(u8, trace, needle);
+}
+
+test "an Esc right after the late end marker of a paste that stalled over /fork's question only closes the question, once its escape timeout ends it" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const trace_path = try configureRoutingInputTrace(alloc, root);
+    defer alloc.free(trace_path);
+    defer debug_trace.resetForTest();
+
+    // The decoder holds the Esc, or first the theme monitor, which holds a
+    // lone Esc as the start of a terminal reply and gives it back later.
+    for ([_]bool{ false, true }) |theme_monitor_holds| {
+        errdefer std.log.err("theme_monitor_holds={}", .{theme_monitor_holds});
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        try askRoutingForkQuestion(&app);
+        try feedRoutingBytes(&app, "\x1b[200~part1");
+        _ = try stallRoutingPasteAt(&app, io_mod.milliTimestamp());
+        if (theme_monitor_holds) {
+            const monitor = &app.terminal_input_runtime.terminal_theme_monitor;
+            monitor.enabled = true;
+            for ("tail1\x1b[201~") |byte| try Runtime(RoutingFakeApp).handleByte(&app, byte, RoutingFakeApp.input_byte_limit, 100);
+            try std.testing.expect(monitor.feed(0x1b, io_mod.milliTimestamp()) == .pending);
+            try Runtime(RoutingFakeApp).settleTerminalPasteDeliveryEpochWithLimits(&app, app.agent(), inputLimitsForApp(RoutingFakeApp));
+            // The drop waits for the Esc, which came in its end marker's delivery.
+            try std.testing.expect(app.input_runtime.late_paste.holdsDecisionPaste());
+            monitor.poll(io_mod.milliTimestamp() + 60_000);
+            const esc = monitor.takeDeferredByte().?;
+            try std.testing.expect(monitor.consumeDeferredInputDispatch());
+            try feedRoutingBytes(&app, &.{esc});
+        } else {
+            try feedRoutingBytes(&app, "tail1\x1b[201~\x1b");
+        }
+        // The drop waits for the Esc, which came in its end marker's delivery.
+        try std.testing.expect(app.input_runtime.late_paste.holdsDecisionPaste());
+        try std.testing.expect(app.agent().session_persistence.fork_menu.asking());
+
+        // The Esc reaches the question while the hold still covers it, so it
+        // closes the question and forks nothing (vercel-labs/fx/181).
+        try passRoutingSequenceWait(&app);
+        try std.testing.expect(!app.input_runtime.late_paste.active());
+        try std.testing.expect(!app.agent().session_persistence.fork_menu.active());
+    }
+    try std.testing.expectEqual(@as(usize, 2), try countRoutingTrace(alloc, trace_path, "fork question closed reason=decision_paste_open"));
+}
+
+test "the cut start of a next block after a stalled paste's late end marker waits a stall's time, then the drop ends and the next key is the person's" {
+    const alloc = std.testing.allocator;
+    // Each is one delivery: the rest, its end marker, and the cut start.
+    const deliveries = [_][]const u8{
+        "tail1\x1b[201~\x1b",
+        "tail1\x1b[201~\x1b[",
+        "tail1\x1b[201~\x1b[2",
+        "tail1\x1b[201~\x1b[20",
+        "tail1\x1b[201~\x1b[200",
+    };
+    for (deliveries) |delivery| {
+        errdefer std.log.err("delivery={f}", .{std.ascii.hexEscape(delivery, .lower)});
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        try feedRoutingBytes(&app, "keep");
+        try feedRoutingBytes(&app, "\x1b[200~BLOCK1_HALF");
+        _ = try stallRoutingPasteAt(&app, io_mod.milliTimestamp());
+        try feedRoutingBytes(&app, delivery);
+        try std.testing.expect(app.input_runtime.late_paste.active());
+
+        try passRoutingSequenceWait(&app);
+        try std.testing.expect(!app.input_runtime.late_paste.active());
+        try std.testing.expectEqualStrings(input_paste_runtime.suffix_dropped_notice, app.notice_body.items);
+        try feedRoutingBytes(&app, "x");
+        try std.testing.expectEqualStrings("keepx", app.input_runtime.edit_state.input.items);
+        try std.testing.expectEqual(@as(usize, 0), app.submitted_prompt_count);
+    }
+}
+
+test "a stalled composer paste's drop ends at its late end marker's delivery after the cut sequence in it, which drops none of its kept Esc" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const trace_path = try configureRoutingInputTrace(alloc, root);
+    defer alloc.free(trace_path);
+    defer debug_trace.resetForTest();
+
+    // Each is one delivery, then silence for longer than a stall.
+    const Case = struct { delivery: []const u8, dropped_bytes: usize, esc_acts: bool };
+    const cases = [_]Case{
+        .{ .delivery = "\x1b[201~\x1b", .dropped_bytes = 0, .esc_acts = true },
+        .{ .delivery = "tail1\x1b[201~\x1b", .dropped_bytes = 5, .esc_acts = true },
+        .{ .delivery = "tail1\x1b[201~\x1b[20", .dropped_bytes = 9, .esc_acts = false },
+    };
+    for (cases) |case| {
+        errdefer std.log.err("delivery={f}", .{std.ascii.hexEscape(case.delivery, .lower)});
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        try feedRoutingBytes(&app, "keep");
+        try feedRoutingBytes(&app, "\x1b[200~part1");
+        _ = try stallRoutingPasteAt(&app, io_mod.milliTimestamp());
+        try feedRoutingBytes(&app, case.delivery);
+        try std.testing.expect(app.input_runtime.late_paste.active());
+        app.notice_body.clearRetainingCapacity();
+
+        try passRoutingSequenceWait(&app);
+        try std.testing.expect(!app.input_runtime.late_paste.active());
+        try std.testing.expectEqual(case.esc_acts, app.input_runtime.gestures.escapeClearArmed());
+        try std.testing.expectEqualStrings(
+            if (case.dropped_bytes == 0) "" else input_paste_runtime.suffix_dropped_notice,
+            app.notice_body.items,
+        );
+    }
+    debug_trace.shutdown();
+    const trace = try readTraceFileForTest(alloc, trace_path);
+    defer alloc.free(trace);
+    try std.testing.expectEqual(@as(usize, cases.len), std.mem.count(u8, trace, "composer paste late input dropped"));
+    for (cases) |case| {
+        var needle_buf: [96]u8 = undefined;
+        const needle = try std.mem.print(&needle_buf, "composer paste late input dropped bytes={d} reason=late_end_marker", .{case.dropped_bytes});
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, trace, needle));
+    }
+}
+
+test "the cut start of a next block right after a stalled paste's late end marker and an Esc waits a stall's time, so the block approves and types nothing" {
+    const alloc = std.testing.allocator;
+    // The delivery with the late end marker ends in the cut start marker of
+    // the next block, with or without an Esc right before it, which makes it
+    // meta-prefixed. The next delivery has the rest of the block.
+    for ([_][]const u8{ "tail1\x1b[201~\x1b[20", "tail1\x1b[201~\x1b\x1b[20" }) |delivery| {
+        errdefer std.log.err("delivery={f}", .{std.ascii.hexEscape(delivery, .lower)});
+        {
+            var app = try RoutingFakeApp.init(alloc);
+            defer app.deinit();
+            app.agent().stream.active = true;
+            try openRoutingLateHoldDecision(&app, .approval);
+            try feedRoutingBytes(&app, "\x1b[200~part1");
+            _ = try stallRoutingPasteAt(&app, io_mod.milliTimestamp());
+            try feedRoutingBytes(&app, delivery);
+            try passRoutingEscapeTimeout(&app);
+            try std.testing.expect(app.input_runtime.late_paste.holdsDecisionPaste());
+
+            try feedRoutingBytes(&app, "0~1\r\x1b[201~");
+            try std.testing.expect(!app.input_runtime.late_paste.active());
+            try expectRoutingLateHoldDecisionOpen(&app, .approval);
+        }
+        {
+            var app = try RoutingFakeApp.init(alloc);
+            defer app.deinit();
+            try feedRoutingBytes(&app, "keep");
+            try feedRoutingBytes(&app, "\x1b[200~part1");
+            _ = try stallRoutingPasteAt(&app, io_mod.milliTimestamp());
+            try feedRoutingBytes(&app, delivery);
+            try passRoutingEscapeTimeout(&app);
+            try std.testing.expect(app.input_runtime.late_paste.active());
+
+            try feedRoutingBytes(&app, "0~SECRET\r\x1b[201~");
+            try std.testing.expect(!app.input_runtime.late_paste.active());
+            try std.testing.expectEqualStrings("keep", app.input_runtime.edit_state.input.items);
+            try std.testing.expectEqual(@as(usize, 0), app.submitted_prompt_count);
+        }
+    }
+}
+
+test "after a quiet gap in a stalled paste's next block, a cancel key right behind other bytes is pasted, so one cancel acts at most" {
+    const alloc = std.testing.allocator;
+    // Each read comes after the quiet gap. A Kitty Ctrl+C right behind an
+    // unfinished sequence, which a new Esc restarted, is pasted. A bare Esc
+    // acts, and the Ctrl+C right behind it, which the decoder replays, is
+    // pasted.
+    const Read = struct { bytes: []const u8, control: ?[]const u8 };
+    const reads = [_]Read{
+        .{ .bytes = "\x1b[12\x1b[99;5u", .control = null },
+        .{ .bytes = "\x1b\x03", .control = "\x1b[27u" },
+    };
+    for (reads) |read| {
+        errdefer std.log.err("read={f}", .{std.ascii.hexEscape(read.bytes, .lower)});
+        var expected: RoutingCancelOutcome = .{ .approval_open = true, .permission = null, .exit_armed = false };
+        if (read.control) |key| {
+            var control = try RoutingFakeApp.init(alloc);
+            defer control.deinit();
+            control.agent().stream.active = true;
+            try openRoutingLateHoldDecision(&control, .approval);
+            try feedRoutingBytes(&control, key);
+            expected = routingCancelOutcome(&control);
+        }
+
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        app.agent().stream.active = true;
+        try openRoutingLateHoldDecision(&app, .approval);
+        try stallRoutingPasteIntoNextBlock(&app);
+        try pauseRoutingLatePaste(&app);
+        try feedRoutingBytes(&app, read.bytes);
+        try std.testing.expectEqualDeep(expected, routingCancelOutcome(&app));
+        try std.testing.expect(!app.should_exit);
+        try std.testing.expect(app.input_runtime.late_paste.active());
+    }
+}
+
+test "a start marker inside a stalled paste's next block is counted with the bytes the drop took" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const trace_path = try configureRoutingInputTrace(alloc, root);
+    defer alloc.free(trace_path);
+    defer debug_trace.resetForTest();
+
+    var app = try RoutingFakeApp.init(alloc);
+    defer app.deinit();
+    try feedRoutingBytes(&app, "\x1b[200~part1");
+    _ = try stallRoutingPasteAt(&app, io_mod.milliTimestamp());
+    // `tail1`, `X`, the inner start marker, and `Y`: 13 bytes. The markers
+    // that frame the paste and its next block are not counted.
+    try feedRoutingBytes(&app, "tail1\x1b[201~\x1b[200~X\x1b[200~Y\x1b[201~");
+    try std.testing.expect(!app.input_runtime.late_paste.active());
+    try std.testing.expectEqual(@as(usize, 1), try countRoutingTrace(alloc, trace_path, "composer paste late input dropped bytes=13 reason=late_end_marker"));
+}
+
+test "a byte that admission refuses is not counted in a stalled paste's late drop, and moves none of its clock" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const trace_path = try configureRoutingInputTrace(alloc, root);
+    defer alloc.free(trace_path);
+    defer debug_trace.resetForTest();
+
+    var app = try RoutingFakeApp.init(alloc);
+    defer app.deinit();
+    try feedRoutingBytes(&app, "\x1b[200~part1");
+    _ = try stallRoutingPasteAt(&app, io_mod.milliTimestamp());
+    const last_byte_ms = app.input_runtime.late_paste.last_byte_ms;
+
+    app.agent().worker.admission_snapshot = .stopped;
+    try feedRoutingBytes(&app, "ab");
+    try std.testing.expectEqual(@as(usize, 0), app.input_runtime.late_paste.undecided_bytes);
+    try std.testing.expectEqual(last_byte_ms, app.input_runtime.late_paste.last_byte_ms);
+
+    app.agent().worker.admission_snapshot = .open;
+    try feedRoutingBytes(&app, "x\x1b[201~");
+    try std.testing.expect(!app.input_runtime.late_paste.active());
+    try std.testing.expectEqual(@as(usize, 1), try countRoutingTrace(alloc, trace_path, "composer paste late input dropped bytes=1 reason=late_end_marker"));
 }
 test "an empty or multi-block bracketed paste over a compact command menu reads no clipboard and says so once with every byte counted" {
     const alloc = std.testing.allocator;
@@ -22971,11 +23859,7 @@ test "bare escape trace captures approval interrupt context" {
         alloc,
         .{ .label = "shell.run npm test" },
     ));
-    app.terminal_input_runtime.terminal_action_decoder.stage = 1;
-    app.terminal_input_runtime.terminal_action_decoder.cancel_pending = true;
-    app.terminal_input_runtime.terminal_action_decoder.started_ms = 0;
-
-    try Runtime(FakeApprovalCancelApp).flushPendingEscape(&app, (&app).agent(), 0);
+    try pressFakeApprovalEscape(&app);
     debug_trace.shutdown();
 
     const trace = try readTraceFileForTest(alloc, trace_path);
@@ -28278,4 +29162,102 @@ test "a control answer grants a command approval no frame showed, and a file app
         try std.testing.expect(app.agent().worker.submitted_permission == null);
         try std.testing.expect(app.agent().approval_prompt.isActive());
     }
+}
+
+/// What the composer and the approval hold after a landing outside the byte
+/// stream that came while a bracketed paste's start marker was half read.
+fn expectHalfMarkerPasteAnswersNothing(app: *RoutingFakeApp) !void {
+    // The rest of the marker, and a body that answers the approval if it is
+    // read as keys: `1` grants it once, and Enter submits.
+    try feedRoutingBytes(app, "0~1\r\x1b[201~");
+    try std.testing.expectEqual(@as(?ToolPermissionDecision, null), app.agent().worker.submitted_permission);
+    try std.testing.expect(app.agent().approval_prompt.isActive());
+}
+
+test "a paste event's text that lands while a bracketed paste's start marker is half read keeps the marker, so the paste answers no approval" {
+    const alloc = std.testing.allocator;
+    var app = try RoutingFakeApp.init(alloc);
+    defer app.deinit();
+    var write_buf: [1024]u8 = undefined;
+    var write_sink: std.Io.Writer = .fixed(&write_buf);
+    app.terminal.test_write_sink = &write_sink;
+    // The terminal's paste event, and fx's request for its text, while the composer has the keys.
+    try deliverRoutingClipboardRead(&app, ":pw=c2VjcmV0MTIz", "Lg==", "text/plain");
+    try terminal_clipboard_runtime.Runtime(RoutingFakeApp).collectFacts(&app);
+    try std.testing.expect(app.terminal_input_runtime.terminal_clipboard_reader.pending());
+    try installRoutingCommandApproval(&app);
+    showRoutingApproval(&app);
+
+    // One read holds the text and the start of a bracketed paste's marker;
+    // the tick lands the text after the read.
+    try deliverRoutingClipboardRead(&app, "", "dGV4dC9wbGFpbg==", "cliptext");
+    for ("\x1b[20") |byte| try Runtime(RoutingFakeApp).handleByte(&app, byte, RoutingFakeApp.input_byte_limit, 100);
+    try std.testing.expect(app.terminal_input_runtime.hasPendingTerminalAction());
+    try terminal_clipboard_runtime.Runtime(RoutingFakeApp).collectFacts(&app);
+    try std.testing.expectEqualStrings("cliptext", app.input_runtime.edit_state.input.items);
+
+    try expectHalfMarkerPasteAnswersNothing(&app);
+}
+
+test "a Ctrl+V clipboard read that finds no image while a bracketed paste's start marker is half read keeps the marker, so the paste answers no approval" {
+    const alloc = std.testing.allocator;
+    var app = try RoutingFakeApp.init(alloc);
+    defer app.deinit();
+    var held: HeldClipboardRead = .{};
+    app.clipboard_read.loader = held.loader();
+    app.clipboard_text = "cliptext";
+    // Ctrl+V while the composer has the keys: fx's image read runs off the loop.
+    try Runtime(RoutingFakeApp).handleByte(&app, ctrl_v_byte, RoutingFakeApp.input_byte_limit, 100);
+    try std.testing.expect(clipboardReadStarted(&app.clipboard_read));
+    try installRoutingCommandApproval(&app);
+    showRoutingApproval(&app);
+
+    // The start of a bracketed paste's marker, then the read finds no image
+    // and the tick pastes the clipboard text.
+    for ("\x1b[20") |byte| try Runtime(RoutingFakeApp).handleByte(&app, byte, RoutingFakeApp.input_byte_limit, 100);
+    try std.testing.expect(app.terminal_input_runtime.hasPendingTerminalAction());
+    held.release.set(std.testing.io);
+    try collectRoutingClipboardRead(&app);
+    try std.testing.expectEqualStrings("cliptext", app.input_runtime.edit_state.input.items);
+
+    try expectHalfMarkerPasteAnswersNothing(&app);
+}
+
+test "a bracketed paste whose start marker is split across two reads, with no landing between them, answers no approval" {
+    const alloc = std.testing.allocator;
+    var app = try RoutingFakeApp.init(alloc);
+    defer app.deinit();
+    try installRoutingCommandApproval(&app);
+    showRoutingApproval(&app);
+
+    for ("\x1b[20") |byte| try Runtime(RoutingFakeApp).handleByte(&app, byte, RoutingFakeApp.input_byte_limit, 100);
+    try std.testing.expect(app.terminal_input_runtime.hasPendingTerminalAction());
+
+    try expectHalfMarkerPasteAnswersNothing(&app);
+}
+
+test "a lone Esc that waits in the terminal's input when a paste event's text lands is still the person's Esc" {
+    const alloc = std.testing.allocator;
+    var app = try RoutingFakeApp.init(alloc);
+    defer app.deinit();
+    var write_buf: [1024]u8 = undefined;
+    var write_sink: std.Io.Writer = .fixed(&write_buf);
+    app.terminal.test_write_sink = &write_sink;
+    try deliverRoutingClipboardRead(&app, ":pw=c2VjcmV0MTIz", "Lg==", "text/plain");
+    try terminal_clipboard_runtime.Runtime(RoutingFakeApp).collectFacts(&app);
+    try std.testing.expect(app.terminal_input_runtime.terminal_clipboard_reader.pending());
+
+    // The person presses Esc; only the escape timeout tells it from the
+    // start of a sequence, and the text lands before it.
+    try deliverRoutingClipboardRead(&app, "", "dGV4dC9wbGFpbg==", "cliptext");
+    try Runtime(RoutingFakeApp).handleByte(&app, 0x1b, RoutingFakeApp.input_byte_limit, 100);
+    try terminal_clipboard_runtime.Runtime(RoutingFakeApp).collectFacts(&app);
+    try std.testing.expectEqualStrings("cliptext", app.input_runtime.edit_state.input.items);
+    try std.testing.expect(app.terminal_input_runtime.hasPendingTerminalAction());
+    try Runtime(RoutingFakeApp).flushPendingEscape(&app, (&app).agent(), 0);
+
+    // That Esc arms the draft's clear, so a second one clears it.
+    try Runtime(RoutingFakeApp).handleByte(&app, 0x1b, RoutingFakeApp.input_byte_limit, 100);
+    try Runtime(RoutingFakeApp).flushPendingEscape(&app, (&app).agent(), 0);
+    try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
 }

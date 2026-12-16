@@ -24,11 +24,15 @@ jobs:
     # measures and runs them.
     name: ${{ matrix.os == 'macos' && 'ReleaseSafe build' || 'ReleaseSafe delta' }} (${{ matrix.os }}-${{ matrix.arch }})
     runs-on: ${{ matrix.os == 'linux' && matrix.arch == 'aarch64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
-    timeout-minutes: 45
-    # The PGSO size estimate reads the nightly release dry run's evidence.
+    # Long enough for the head and base builds and the size attribution's two
+    # unstripped builds; one aarch64 ReleaseSafe build takes about 11 minutes.
+    timeout-minutes: 60
+    # The PGSO size estimate reads the nightly release dry run's evidence,
+    # and the growth label check reads the pull request's labels.
     permissions:
       actions: read
       contents: read
+      pull-requests: read
     strategy:
       fail-fast: false
       matrix:
@@ -38,9 +42,7 @@ jobs:
         os: ${{ fromJSON(github.event_name == 'push' && '["linux", "macos"]' || '["linux"]') }}
         arch: [x86_64, aarch64]
     env:
-      # A pull request compares to its base commit; a push to main compares
-      # the new main commit to the main commit before it.
-      BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+      # BASE_SHA is set by the "Name the base commit" step.
       HEAD_SHA: ${{ github.sha }}
       TARGET: ${{ matrix.arch }}-${{ matrix.os }}
       # Only the Linux targets are measured in this job.
@@ -52,6 +54,25 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+
+      # A pull request measures its merge commit against the merge commit's
+      # first parent, main as the merge has it (scripts/ci-diff-base.sh). The
+      # base the pull request recorded lags behind once main moves, and a
+      # delta from it would include main's own changes. A push to main
+      # compares the new main commit with the main commit before it.
+      - name: Name the base commit
+        shell: bash
+        env:
+          PUSH_BEFORE: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
+            base="$(scripts/ci-diff-base.sh)"
+          else
+            base="$PUSH_BEFORE"
+          fi
+          [[ "$base" =~ ^[0-9a-f]{40}$ ]]
+          echo "BASE_SHA=$base" >> "$GITHUB_ENV"
 
       # Each commit builds with the Zig version it pins, so the base differs
       # from the head when a change moves the toolchain.
@@ -75,6 +96,14 @@ jobs:
         with:
           version: ${{ steps.zig-versions.outputs.head }}
           use-cache: false
+
+      # The size attribution builds the head with this Zig, whichever Zig
+      # the base setup below puts first on PATH.
+      - name: Locate head Zig
+        id: head-zig
+        run: |
+          set -euo pipefail
+          echo "path=$(command -v zig)" >> "$GITHUB_OUTPUT"
 
       - name: Test size reporter
         if: github.event_name == 'pull_request'
@@ -119,12 +148,22 @@ jobs:
           path: ${{ runner.temp }}/fx-binary-size-base-bin
           key: binary-size-base-v1-${{ env.TARGET }}-zig-${{ steps.zig-versions.outputs.base }}-${{ env.BASE_SHA }}
 
+      # The base build below needs the base Zig, and so does the size
+      # attribution when the base pins another Zig than the head.
       - name: Setup base Zig
-        if: steps.base-cache.outputs.cache-hit != 'true'
+        if: steps.base-cache.outputs.cache-hit != 'true' || steps.zig-versions.outputs.head != steps.zig-versions.outputs.base
         uses: mlugg/setup-zig@v2
         with:
           version: ${{ steps.zig-versions.outputs.base }}
           use-cache: false
+
+      # The first Zig on PATH is now the base's: the one the step above set
+      # up, or the head's when both pin the same version.
+      - name: Locate base Zig
+        id: base-zig
+        run: |
+          set -euo pipefail
+          echo "path=$(command -v zig)" >> "$GITHUB_OUTPUT"
 
       # A base that does not build, such as a broken main, gives no delta. It
       # warns instead of failing, because the head is not at fault.
@@ -166,7 +205,25 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          git diff --name-status -z "$BASE_SHA" "$HEAD_SHA" > "$RUNNER_TEMP/fx-binary-size-evidence/changed-files.txt"
+          base="$(scripts/ci-diff-base.sh)"
+          git diff --name-status -z "$base" HEAD > "$RUNNER_TEMP/fx-binary-size-evidence/changed-files.txt"
+
+      # Read the labels now: a re-run of the job keeps the old event payload,
+      # so a label added after a failed run would not count.
+      - name: Read the size growth label
+        id: growth-label
+        if: matrix.os == 'linux' && github.event_name == 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+          labels="$(gh api "repos/$GITHUB_REPOSITORY/issues/$PR_NUMBER/labels" --jq '.[].name')"
+          if grep -qxF ci:size-growth <<< "$labels"; then
+            echo "present=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "present=false" >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Report Linux binary size
         id: linux-report
@@ -175,7 +232,7 @@ jobs:
         with:
           has-base: ${{ steps.base-binary.outcome == 'success' }}
           event-name: ${{ github.event_name }}
-          growth-label: ${{ github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'ci:size-growth') }}
+          growth-label: ${{ steps.growth-label.outputs.present == 'true' }}
           changed-files: ${{ runner.temp }}/fx-binary-size-evidence/changed-files.txt
           ceilings: scripts/binary-size-ceilings.json
 
@@ -196,23 +253,28 @@ jobs:
           --release-safe-binary "$RUNNER_TEMP/fx-binary-size-evidence/head-fx"
           --output-json "$RUNNER_TEMP/fx-binary-size-evidence/pgso-estimate.json"
 
-      # On growth warnings or ceiling breaches, rebuild base and head with
-      # unstripped ELF .symtab symbols to print top 10 growing namespaces and
-      # top 15 growing functions in the step summary. Best-effort only.
+      # On growth warnings or ceiling breaches, build base and head once each
+      # with -Dstrip=false, each with its own Zig, to print the top 10 growing
+      # namespaces and top 15 growing functions in the step summary
+      # (scripts/binary_size_attribution.py). Best-effort only.
       - name: Attribute Linux size growth
         if: ${{ !cancelled() && matrix.os == 'linux' && steps.linux-report.outputs.needs_attribution == 'true' }}
         continue-on-error: true
-        timeout-minutes: 20
+        timeout-minutes: 30
         env:
           DELTA_BYTES: ${{ steps.linux-report.outputs.delta_bytes }}
+          HEAD_ZIG: ${{ steps.head-zig.outputs.path }}
+          BASE_ZIG: ${{ steps.base-zig.outputs.path }}
         run: |
           set -euo pipefail
           evidence_dir="$RUNNER_TEMP/fx-binary-size-evidence"
-          python3 -m scripts.binary_size attribute \
+          python3 -m scripts.binary_size_attribution \
             --target "$TARGET" \
             --total-delta-bytes "$DELTA_BYTES" \
             --repo-root "$PWD" \
             --base-sha "$BASE_SHA" \
+            --head-zig "$HEAD_ZIG" \
+            --base-zig "$BASE_ZIG" \
             --head-cache-dir "$RUNNER_TEMP/fx-head-cache" \
             --base-cache-dir "$RUNNER_TEMP/fx-base-cache" \
             --global-cache-dir "$RUNNER_TEMP/fx-global-cache" \

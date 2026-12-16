@@ -54,6 +54,8 @@ const io_mod = @import("../shared/io.zig");
 const testing_tmpfs = @import("../shared/testing_tmpfs.zig");
 const close_latch = @import("../shared/close_latch.zig");
 const types = @import("../shared/types.zig");
+const tool_result_errors = @import("../tooling/tool_result_errors.zig");
+const tool_presentation = @import("../tooling/tool_presentation.zig");
 const session_usage = @import("../session_usage/session_usage.zig");
 const experiments = @import("../config/experiments.zig");
 const recovery_rules = @import("../recovery/recovery.zig");
@@ -166,6 +168,38 @@ const max_workspace_capture_bytes = max_inline_piece_bytes;
 var capture_turns: std.atomic.Value(u64) = .init(1);
 /// Lines per page when replaying history.
 const replay_page_lines: usize = 256;
+
+/// The most log an open reads of one compaction cycle. A real session's
+/// cycles stay far below it (the largest seen held 17 MB), so only a cycle
+/// whose compaction failed passes it; an open of such a session reads its
+/// newest turns within the bound, so its memory and time stay bounded
+/// (Release QA S4.9 and S4.11).
+const max_open_cycle_bytes_default: u64 = 20 * 1024 * 1024;
+
+/// What the model reads in place of the turns an open left out of a cycle
+/// that failed to compact (`Source.openCycleCut`). It is plain text, so
+/// it stands beside a compaction summary before it, never for the turns
+/// before it, and the log keeps the turns it stands for.
+pub const open_cut_model_note = "Older turns of this conversation were not loaded because they are too large. Ask the person if you need them.";
+
+/// What the screen shows where the turns of a cut cycle start.
+pub const open_cut_notice = std.fmt.comptimePrint("This session is too large to load whole: fx shows the newest {d} MB of turns. Older turns stay saved.", .{max_open_cycle_bytes_default / (1024 * 1024)});
+
+/// Tells a `visitHistorySinceCompaction` visitor, when it asks, that the
+/// turns it gets next start at a cycle's cut.
+fn tellCycleCut(visitor: anytype) !void {
+    const Visitor = @typeInfo(@TypeOf(visitor)).pointer.child;
+    if (comptime @hasDecl(Visitor, "cycleCut")) try visitor.cycleCut();
+}
+
+/// Tests set a small bound to cut a small log. Set it before an open starts,
+/// and reset it once the open ended, since the open may run on another thread.
+pub var test_max_open_cycle_bytes: ?u64 = null;
+
+fn maxOpenCycleBytes() u64 {
+    if (builtin.is_test) if (test_max_open_cycle_bytes) |bytes| return bytes;
+    return max_open_cycle_bytes_default;
+}
 
 pub const Host = sm.Host;
 pub const ChildOutcome = sm.Outcome;
@@ -4687,6 +4721,9 @@ pub const Session = struct {
             if (try encodeCancelledWait(a, event)) |data| {
                 try batch.append(a, .{ .item = try self.itemAs(a, cancelled_wait_type, data) });
             }
+            if (event == .interrupted and event.interrupted.steering_handoff) {
+                try batch.append(a, .{ .item = .{ .type = steering_handoff_type, .data = "{}" } });
+            }
             if (cancelAskedNothing(event)) {
                 try batch.append(a, .{ .item = try self.itemAs(a, cancel_question_type, try a.dupe(u8, cancel_asked_nothing_data)) });
             }
@@ -5686,41 +5723,72 @@ pub const Session = struct {
     /// the blocks that finished after that compaction. Ctrl+O reads the older
     /// cycles from the log. Without a compaction it visits every turn. When no
     /// turn finished after the newest compaction, it visits the cycle before
-    /// it instead and returns true: the window holds that cycle until the next
-    /// turn ends, as it does live.
-    pub fn visitHistorySinceCompaction(self: *Session, alloc: Allocator, visitor: anytype) !bool {
+    /// it instead and says so: the window holds that cycle until the next
+    /// turn ends, as it does live. A cycle that failed to compact is visited
+    /// from its cut only (`Source.openCycleCut`).
+    pub fn visitHistorySinceCompaction(self: *Session, alloc: Allocator, visitor: anytype) !CycleVisit {
         var scratch = std.heap.ArenaAllocator.init(alloc);
         defer scratch.deinit();
         const state = try self.handle.state(scratch.allocator());
+        const src = self.source();
         var sink: VisitorSink(@TypeOf(visitor), .skip) = .{ .alloc = alloc, .visitor = visitor };
         const offset = state.compaction_offset orelse {
-            try replay(self.source(), alloc, .start, null, ReplaySink.init(&sink));
-            return false;
+            const cut = try src.openCycleCut(0);
+            if (cut != null) try tellCycleCut(visitor);
+            try replay(src, alloc, if (cut) |at| .{ .at = at.cursor } else .start, null, ReplaySink.init(&sink));
+            return .{ .cut = cut != null };
         };
         const compaction: sm.Cursor = .{ .offset = offset, .seq = state.last_compaction_seq orelse return error.InvalidSessionFormat };
         // A damaged line can hide where a turn the compaction splits starts:
         // the window shows the turns after that turn.
-        const newest = try self.source().cycleStart(compaction);
-        if (newest.at) |at| try replay(self.source(), alloc, .{ .at = at }, offset, ReplaySink.init(&sink));
-        if (sink.turns > 0) return false;
+        const newest = try src.cycleStart(compaction);
+        if (newest.at) |at| {
+            if (try src.openCycleCut(at.offset)) |cut| {
+                try tellCycleCut(visitor);
+                try replay(src, alloc, .{ .at = cut.cursor }, null, ReplaySink.init(&sink));
+                return .{ .cut = true };
+            }
+            try replay(src, alloc, .{ .at = at }, offset, ReplaySink.init(&sink));
+        }
+        if (sink.turns > 0) return .{};
         // The newest cycle has no turn yet: the cycle before it, read across
         // the newest compaction line, whose summary this sink ignores. A
         // damaged line hides where it starts, so the window holds none, and
         // Ctrl+O says the older cycles are damaged.
         const found = try self.previousCompactionCursor(compaction);
-        if (found.damaged) return false;
+        if (found.damaged) return .{};
         const previous = found.cursor;
         const from: sm.From = if (previous) |cursor| blk: {
-            const start = self.source().cycleStart(cursor) catch |err| switch (err) {
-                error.InvalidSessionFormat => return false,
+            const start = src.cycleStart(cursor) catch |err| switch (err) {
+                error.InvalidSessionFormat => return .{},
                 else => |other| return other,
             };
-            if (start.hidden) return false;
+            if (start.hidden) return .{};
             break :blk .{ .at = start.at.? };
         } else .start;
-        try replay(self.source(), alloc, from, if (previous) |cursor| cursor.offset else null, ReplaySink.init(&sink));
-        return sink.turns > 0;
+        const previous_start: u64 = switch (from) {
+            .at => |cursor| cursor.offset,
+            else => 0,
+        };
+        if (try src.openCycleCut(previous_start)) |cut| {
+            try tellCycleCut(visitor);
+            try replay(src, alloc, .{ .at = cut.cursor }, null, ReplaySink.init(&sink));
+            return .{ .holds_previous_cycle = sink.turns > 0, .cut = true };
+        }
+        try replay(src, alloc, from, if (previous) |cursor| cursor.offset else null, ReplaySink.init(&sink));
+        return .{ .holds_previous_cycle = sink.turns > 0 };
     }
+
+    /// What `visitHistorySinceCompaction` handed on.
+    pub const CycleVisit = struct {
+        /// The turns are the cycle before the newest compaction, which has
+        /// no turn yet.
+        holds_previous_cycle: bool = false,
+        /// The cycle failed to compact, so the visit handed on only its
+        /// newest turns (`Source.openCycleCut`): the screen starts
+        /// there, and Ctrl+O reads nothing older.
+        cut: bool = false,
+    };
 
     /// What `previousCompactionCursor` found before a compaction line.
     pub const PreviousCompaction = struct {
@@ -6394,6 +6462,94 @@ const Source = struct {
         return src.store.manager.read(sa, src.id, from, direction, limit);
     }
 
+    /// Where an open reads the cycle whose first line is at byte
+    /// `cycle_start`: null to read it whole, or, when more than
+    /// `maxOpenCycleBytes` of log follow that line, the oldest turn start
+    /// within that many bytes of the cycle's end. A cycle that size is one
+    /// whose compaction failed, and an open that read it whole would hold
+    /// all of it. When even the newest turn starts before that bound, the
+    /// open reads from the newest turn. A damaged line before the bound
+    /// refuses the open, as a replay that read the cycle whole refuses it
+    /// (D39).
+    fn openCycleCut(src: Source, cycle_start: u64) !?Session.PageTurn {
+        const cut = try src.oversizedCycleCut(cycle_start, null) orelse return null;
+        if (cut.damaged) return error.InvalidSessionFormat;
+        return cut.from;
+    }
+
+    /// Where a read of an oversized cycle starts (`oversizedCycleCut`).
+    const CycleCut = struct {
+        /// The turn start to read from; null only when `damaged` and no
+        /// turn starts after the damaged line.
+        from: ?Session.PageTurn,
+        /// The backward read stopped at a damaged line before the bound, so
+        /// turns before `from` that the bound would show are missing.
+        damaged: bool = false,
+    };
+
+    /// Where a read of the cycle whose first line is at byte `cycle_start`
+    /// and that ends at the compaction line `cycle_end`, or at the log's end
+    /// when null, starts: null to read it whole, or `openCycleCut`'s turn,
+    /// measured from the cycle's end. A turn `cycle_end` splits belongs to
+    /// the next cycle (`cycleStart`), so this cycle ends where it starts. It
+    /// reads back once, at most about `maxOpenCycleBytes` past that start, a
+    /// page at a time in the store's allocator.
+    fn oversizedCycleCut(src: Source, cycle_start: u64, cycle_end: ?sm.Cursor) !?CycleCut {
+        const end_line = if (cycle_end) |cursor| cursor.offset else blk: {
+            var last = try src.readTo(src.store.manager.gpa, .end, .backward, 1);
+            defer last.deinit();
+            if (last.damaged or last.entries.len == 0) return null;
+            break :blk last.entries[0].offset;
+        };
+        const bound = maxOpenCycleBytes();
+        if (end_line -| cycle_start <= bound) return null;
+        const turns_end: ?sm.Cursor = if (cycle_end) |cursor| try src.cycleTurnsEnd(cursor) else null;
+        const end = if (turns_end) |cursor| cursor.offset else end_line;
+        if (end -| cycle_start <= bound) return null;
+        const floor = end - bound;
+        // One backward pass with `historyPageStart`'s rule: a turn start
+        // qualifies once the line before it ends a turn.
+        var candidate: ?Session.PageTurn = null;
+        var newest: ?Session.PageTurn = null;
+        var oldest_inside: ?Session.PageTurn = null;
+        var damaged = false;
+        var from: sm.From = if (turns_end) |cursor| .{ .at = cursor } else .end;
+        scan: while (true) {
+            var page = try src.readTo(src.store.manager.gpa, from, .backward, replay_page_lines);
+            defer page.deinit();
+            for (page.entries) |entry| {
+                if (entry.offset <= cycle_start) break :scan;
+                switch (classifyForPageStart(entry)) {
+                    .turn_start => |turn| candidate = .{ .cursor = .{ .offset = entry.offset, .seq = entry.seq }, .turn = turn },
+                    .turn_end => if (candidate) |found| {
+                        candidate = null;
+                        if (newest == null) newest = found;
+                        if (found.cursor.offset < floor) break :scan;
+                        oldest_inside = found;
+                    },
+                    .carries => candidate = null,
+                    .neutral => {},
+                }
+            }
+            if (page.damaged) {
+                damaged = true;
+                break;
+            }
+            from = .{ .at = page.next orelse break };
+        }
+        const cut = oldest_inside orelse newest;
+        if (cut == null and !damaged) return null;
+        debug_trace.logf("session", "event=sessions_v2_open_cycle_cut session={s} cycle_start={d} cut={?d} end={d} turn={?d} damaged={}", .{
+            src.id,
+            cycle_start,
+            if (cut) |found| found.cursor.offset else null,
+            end,
+            if (cut) |found| found.turn else null,
+            damaged,
+        });
+        return .{ .from = cut, .damaged = damaged };
+    }
+
     /// Where a replay of the display cycle opened by a compaction line
     /// starts (`Source.cycleStart`).
     const CycleStart = struct {
@@ -6428,6 +6584,16 @@ const Source = struct {
             else => |other| return other,
         };
         return .{ .at = start };
+    }
+
+    /// Where the turns of the cycle that the compaction line `compaction`
+    /// ends stop: the start of the turn it splits, which the next cycle
+    /// shows whole, or the line itself. When a damaged line hides that
+    /// start, the line itself, and the read back stops at the damage.
+    fn cycleTurnsEnd(src: Source, compaction: sm.Cursor) !sm.Cursor {
+        const next = try src.cycleStart(compaction);
+        if (next.hidden) return compaction;
+        return next.at orelse compaction;
     }
 
     /// The line after the compaction line `compaction` where the split turn
@@ -6646,13 +6812,25 @@ pub const CycleReader = struct {
     }
 
     /// `visitHistory` over one compaction cycle: the turns after the
-    /// compaction line at `start`, or from the log's start when null, up to
-    /// the next compaction line. A turn the next compaction splits is not
-    /// visited; the next cycle shows it whole (`cycleStart`). Returns true
-    /// when reading stopped at a damaged line, so turns are missing.
-    pub fn visitHistoryCycle(self: *const CycleReader, alloc: Allocator, start: ?sm.Cursor, visitor: anytype) !bool {
-        return visitCycle(self.source(), alloc, start, visitor);
+    /// compaction line at `cycle.start`, or from the log's start when null,
+    /// up to the next compaction line. A turn the next compaction splits is
+    /// not visited; the next cycle shows it whole (`cycleStart`). A cycle
+    /// that failed to compact is visited from its newest turns, as an open
+    /// visits one (`Source.oversizedCycleCut`), and the visitor hears of the
+    /// cut first when it asks (`cycleCut`). Returns true when reading stopped
+    /// at a damaged line, so turns are missing.
+    pub fn visitHistoryCycle(self: *const CycleReader, alloc: Allocator, cycle: Cycle, visitor: anytype) !bool {
+        return visitCycle(self.source(), alloc, cycle, visitor);
     }
+
+    /// Where a compaction cycle is in the log.
+    pub const Cycle = struct {
+        /// The compaction line it opens at, or null at the log's start.
+        start: ?sm.Cursor,
+        /// The compaction line that ends it, or null when it runs to the
+        /// log's end. Bounds the read of a cycle that failed to compact.
+        end: ?sm.Cursor,
+    };
 };
 
 /// A session's log as a background thread scans it for pending accepted
@@ -6733,18 +6911,30 @@ pub fn formatPendingRestoreFailedNotice(alloc: Allocator, err: anyerror) Allocat
 
 /// The turns of one compaction cycle from `src`, each handed to
 /// `visitor.append` and freed after it returns (`CycleReader.visitHistoryCycle`).
-fn visitCycle(src: Source, alloc: Allocator, start: ?sm.Cursor, visitor: anytype) !bool {
+fn visitCycle(src: Source, alloc: Allocator, cycle: CycleReader.Cycle, visitor: anytype) !bool {
     var sink: Session.VisitorSink(@TypeOf(visitor), .end_cycle) = .{ .alloc = alloc, .visitor = visitor };
     var damaged = false;
     var from: sm.From = .start;
-    if (start) |cursor| {
+    if (cycle.start) |cursor| {
         // A damaged line can hide where the turn the compaction splits
         // starts: the cycle shows the turns after it, and says so.
-        const cycle = try src.cycleStart(cursor);
-        damaged = cycle.hidden;
-        from = .{ .at = cycle.at orelse return damaged };
+        const start = try src.cycleStart(cursor);
+        damaged = start.hidden;
+        from = .{ .at = start.at orelse return damaged };
     }
-    const skip_offset: ?u64 = if (start) |cursor| cursor.offset else null;
+    const first_offset: u64 = switch (from) {
+        .at => |cursor| cursor.offset,
+        else => 0,
+    };
+    if (try src.oversizedCycleCut(first_offset, cycle.end)) |cut| {
+        // A damaged line among the turns the bound would show leaves them
+        // out, as a whole read stops at it; the turns after it show.
+        damaged = damaged or cut.damaged;
+        const at = cut.from orelse return damaged;
+        try tellCycleCut(visitor);
+        from = .{ .at = at.cursor };
+    }
+    const skip_offset: ?u64 = if (cycle.start) |cursor| cursor.offset else null;
     var replay_sink = ReplaySink.init(&sink);
     replay_sink.damaged = &damaged;
     replay(src, alloc, from, skip_offset, replay_sink) catch |err| switch (err) {
@@ -7954,6 +8144,38 @@ fn restoreFrom(src: Source, alloc: Allocator, sa: Allocator, state: sm.State, nu
             from = .{ .at = try src.findTurnStart(cursor, start.keep_from_turn.?) };
         };
     }
+    const cycle_start: u64 = switch (from) {
+        .at => |cursor| cursor.offset,
+        else => 0,
+    };
+    if (try src.openCycleCut(cycle_start)) |cut| {
+        // The turns of the cycle before the cut stay in the log; the note
+        // tells the model so, and the compaction's kept turns and cut steps
+        // are among them.
+        try history.ensureUnusedCapacity(alloc, 1);
+        if (numbers) |n| try n.list.append(n.alloc, null);
+        history.appendAssumeCapacity(.{ .compacted_summary = .{
+            .summary = try alloc.dupe(u8, open_cut_model_note),
+            .removed_turn_count = if (skip_offset == null) std.math.cast(usize, cut.turn -| 1) orelse 0 else 0,
+            .compaction_count = 0,
+            .root_user_messages_complete = false,
+            .permission_feedback_complete = false,
+        } });
+        from = .{ .at = cut.cursor };
+        // The cut starts after the turn the compaction split, so no loaded
+        // step is one it covered. A cut before the compaction's line falls
+        // among the turns it kept: the replay still skips that line, and
+        // counts the loaded turns before it as the kept ones.
+        if (skip_offset) |offset| {
+            if (cut.cursor.offset < offset) {
+                keep_from_turn = cut.turn;
+            } else {
+                skip_offset = null;
+                keep_from_turn = null;
+            }
+        }
+        covered = .{};
+    }
     var sink: RestoreSink = .{ .alloc = alloc, .history = &history, .numbers = numbers };
     var replay_sink = ReplaySink.init(&sink);
     var kept: KeptTurns = .{ .keep_from_turn = keep_from_turn, .keep_tool_steps = covered.tool_steps };
@@ -8504,6 +8726,11 @@ fn mergeContinued(alloc: Allocator, earlier: types.HistoryTurn, later: types.His
         if (toolbox_menu == null) toolbox_menu = menu else alloc.free(menu.text);
     }
     const toolbox_noted = tail.toolbox_noted orelse head.execution.toolbox_noted;
+    // The rules the later turn left win: it changed them last (D93).
+    var sent_rules = tail.sent_rules;
+    if (head.execution.sent_rules) |saved| {
+        if (sent_rules == null) sent_rules = saved else types.freeSavedSentRules(alloc, saved);
+    }
     const turn_summary = tail.turn_summary orelse head.execution.turn_summary;
     const execution: types.ExecutionMemory = .{
         .tool_steps = tool_steps,
@@ -8516,6 +8743,7 @@ fn mergeContinued(alloc: Allocator, earlier: types.HistoryTurn, later: types.His
         // The effort and update of the turn that started the chain, as its first request sent them.
         .turn_effort = head.execution.turn_effort orelse tail.turn_effort,
         .effort_update = if (head.execution.turn_effort != null) head.execution.effort_update else tail.effort_update,
+        .sent_rules = sent_rules,
         .turn_summary = turn_summary,
         .model_calls = model_calls,
         .bridge_calls = bridge_calls,
@@ -8561,6 +8789,7 @@ fn mergeContinued(alloc: Allocator, earlier: types.HistoryTurn, later: types.His
                 .terminal_reason = value.terminal_reason,
                 .cancellation_origin = value.cancellation_origin,
                 .cancel_question = value.cancel_question,
+                .steering_handoff = value.steering_handoff,
                 .stopped_by_exit = value.stopped_by_exit,
                 .yielded = value.yielded,
             } };
@@ -8618,6 +8847,7 @@ noinline fn replay(
     var builder = session_log.ConversationTurnBuilder.init(alloc);
     defer builder.deinit();
     var interrupted_item = false;
+    var steering_handoff = false;
     var superseded = false;
     // The open turn's newest item is the yield marker, and the open turn
     // started with the marker that it continues a held turn.
@@ -8655,9 +8885,9 @@ noinline fn replay(
     defer turn_arena.deinit();
     var running: std.ArrayList(session_event.ConversationToolCall) = .empty;
     var represented: std.ArrayList([]const u8) = .empty;
-    // The text of the message whose calls are running, until a finished
-    // step's own assistant piece supersedes it (D51).
-    var running_text: ?[]const u8 = null;
+    // Each streamed prefix starts a new batch of calls. A finished step's
+    // own assistant piece supersedes those prefixes (D51).
+    var prefixes: std.ArrayList(RunningPrefix) = .empty;
     var from = start;
     reading: while (true) {
         var page = try src.read(src.store.manager.gpa, from, replay_page_lines);
@@ -8670,7 +8900,7 @@ noinline fn replay(
                 // A held turn ended before this line, so it stays kept; the
                 // open one counts when it saved a step the compaction kept.
                 passed_skip = true;
-                const running_step = running_text != null or hasUnfinishedRunning(running.items, represented.items);
+                const running_step = prefixes.items.len != 0 or hasUnfinishedRunning(running.items, represented.items);
                 open_kept = if (sink.kept) |counted| counted.openKept(&builder, open_turn, running_step) else false;
                 continue;
             };
@@ -8682,6 +8912,7 @@ noinline fn replay(
                     open_kept = false;
                     copy_prompt = false;
                     interrupted_item = false;
+                    steering_handoff = false;
                     superseded = false;
                     yield_item = false;
                     continues = false;
@@ -8689,7 +8920,7 @@ noinline fn replay(
                     _ = turn_arena.reset(.retain_capacity);
                     running = .empty;
                     represented = .empty;
-                    running_text = null;
+                    prefixes = .empty;
                 },
                 .item => |piece| {
                     if (std.mem.eql(u8, piece.type, yielded_type)) {
@@ -8749,7 +8980,7 @@ noinline fn replay(
                     }
                     if (std.mem.eql(u8, piece.type, running_assistant_type)) {
                         const value = try decodePiece(ta, .assistant, try src.pieceData(ta, piece), .alloc_always);
-                        running_text = value.assistant.text;
+                        try prefixes.append(ta, .{ .first = running.items.len, .text = value.assistant.text });
                         continue;
                     }
                     if (std.mem.eql(u8, piece.type, file_review_type)) {
@@ -8766,6 +8997,10 @@ noinline fn replay(
                     }
                     if (std.mem.eql(u8, piece.type, cancelled_wait_type)) {
                         try noteCancelledWait(src, pa, &builder, piece);
+                        continue;
+                    }
+                    if (std.mem.eql(u8, piece.type, steering_handoff_type)) {
+                        steering_handoff = !builder.isIdle() and std.mem.eql(u8, piece.data, "{}");
                         continue;
                     }
                     if (std.mem.eql(u8, piece.type, cancel_question_type)) {
@@ -8851,7 +9086,7 @@ noinline fn replay(
                         // Read above, leaving out one that fails its checks.
                         .model_call => unreachable,
                         .assistant => |value| {
-                            running_text = null;
+                            prefixes.clearRetainingCapacity();
                             try builder.appendAssistant(value);
                             if (copy_prompt and value.provider_replay != null) {
                                 const digest = KeptCopy.replyDigest(value.provider_replay.?);
@@ -8873,6 +9108,7 @@ noinline fn replay(
                         .turn_effort => |value| try builder.setTurnEffort(value.effort, value.update),
                         .toolbox_menu => |value| try builder.setToolboxMenu(value.text, value.entries_hash),
                         .toolbox_noted => |value| try builder.setToolboxNoted(value),
+                        .sent_rules => |value| try builder.setSentRules(value),
                         .turn_completed => |value| {
                             dropReplaced(alloc, &replaced);
                             const finished = try presentStoredResults(src, alloc, try builder.finishAssistant(value));
@@ -8883,7 +9119,16 @@ noinline fn replay(
                         .interrupted => |value| {
                             interrupted_item = true;
                             dropReplaced(alloc, &replaced);
-                            const finished = try presentStoredResults(src, alloc, try builder.finishInterrupted(value));
+                            var interruption = value;
+                            interruption.steering_handoff = steering_handoff;
+                            var turn = try builder.finishInterrupted(interruption);
+                            if (interruption.reason == .cancelled) {
+                                _ = answerRunning(alloc, &turn.interrupted, running.items, represented.items, prefixes.items, .recorded_only) catch |err| {
+                                    types.freeHistoryTurn(alloc, turn);
+                                    return err;
+                                };
+                            }
+                            const finished = try presentStoredResults(src, alloc, turn);
                             forgetKeptCopy(&kept_copy, &copy_prompt, &copy_arena);
                             // Numbered as its chain's first turn when it continues one (RULES R1.8).
                             try endStayingTurn(alloc, sink, &held, &waiting, &continues_held, finished, lastStarted(entry), !passed_skip or open_kept, .final);
@@ -8922,7 +9167,7 @@ noinline fn replay(
                         .crash, .closed => true,
                         .cancel, .failed => false,
                     };
-                    const answered = answerRunning(alloc, &turn.interrupted, running.items, represented.items, running_text) catch |err| {
+                    const answered = answerRunning(alloc, &turn.interrupted, running.items, represented.items, prefixes.items, .all) catch |err| {
                         types.freeHistoryTurn(alloc, turn);
                         return err;
                     };
@@ -9113,41 +9358,74 @@ fn withoutCreatedAt(a: Allocator, bytes: []const u8) ![]u8 {
     return jsonValue(a, value);
 }
 
-/// Gives each call that was saved as running but that `represented` does not
-/// name a failed result saying it may have partly run (D28), as one more
-/// step of `turn`, so every call keeps its result. That step keeps `text`,
-/// the text of the message that issued them (D51). Returns how many.
+const RunningPrefix = struct { first: usize, text: []const u8 };
+
+/// The open log needs an answer for every pending call (D28). A turn
+/// explicitly cancelled already accounts for local tools, but not for
+/// searches the provider finished before returning the reply.
 fn answerRunning(
     alloc: Allocator,
     turn: *types.InterruptedHistoryTurn,
     running: []const session_event.ConversationToolCall,
     represented: []const []const u8,
-    text: ?[]const u8,
+    prefixes: []const RunningPrefix,
+    mode: enum { all, recorded_only },
 ) !usize {
+    if (running.len == 0) return 0;
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
     const a = arena.allocator();
-    var calls: std.ArrayList(types.ToolCall) = .empty;
-    var results: std.ArrayList(types.PersistedToolResult) = .empty;
-    for (running) |call| {
+    const calls = try a.alloc(types.ToolCall, running.len);
+    const results = try a.alloc(types.PersistedToolResult, running.len);
+    var batches: std.ArrayList(types.ToolExecutionStep) = .empty;
+    var count: usize = 0;
+    var first: usize = 0;
+    var text: ?[]const u8 = null;
+    var previous: []const u8 = "";
+    var remaining = prefixes;
+    for (running, 0..) |call, i| {
+        while (remaining.len > 0 and remaining[0].first == i) {
+            if (count > first) {
+                try batches.append(a, .{ .assistant = @constCast(text), .tool_calls = calls[first..count], .tool_results = results[first..count] });
+                first = count;
+            }
+            // The stream saves its text so far. Only the new bytes belong
+            // between the previous search results and this batch.
+            const prefix = remaining[0].text;
+            text = if (std.mem.startsWith(u8, prefix, previous)) prefix[previous.len..] else prefix;
+            previous = prefix;
+            remaining = remaining[1..];
+        }
         if (containsId(represented, call.call_id)) continue;
-        try calls.append(a, historyToolCall(call));
-        try results.append(a, session_codec.answeredResult(call.call_id, call.tool_name, null));
+        const recorded: ?session_codec.RecordedResult = if ((turn.stopped_by_exit or mode == .recorded_only) and
+            call.provenance == .provider_executed and tool_presentation.isProviderSearchAlias(call.tool_name) and call.provider_result != null)
+            .{ .output = call.provider_result.?, .failed = tool_result_errors.isToolOutputError(call.provider_result.?) }
+        else
+            null;
+        if (mode == .recorded_only and recorded == null) continue;
+        calls[count] = historyToolCall(call);
+        results[count] = session_codec.answeredResult(call.call_id, call.tool_name, recorded);
+        count += 1;
     }
-    if (calls.items.len == 0) return 0;
-    const owned_calls = try types.dupeToolCallSlice(alloc, calls.items);
-    errdefer types.freeToolCallSlice(alloc, owned_calls);
-    const owned_results = try types.dupePersistedToolResults(alloc, results.items);
-    errdefer types.freePersistedToolResults(alloc, owned_results);
-    const owned_text = if (text) |value| try alloc.dupe(u8, value) else null;
-    errdefer if (owned_text) |value| alloc.free(value);
+    if (count == 0) return 0;
+    if (count > first) try batches.append(a, .{ .assistant = @constCast(text), .tool_calls = calls[first..count], .tool_results = results[first..count] });
     const old = turn.execution.tool_steps;
-    const steps = try alloc.alloc(types.ToolExecutionStep, old.len + 1);
+    const steps = try alloc.alloc(types.ToolExecutionStep, old.len + batches.items.len);
+    errdefer alloc.free(steps);
+    const owned = try types.dupeToolExecutionSteps(alloc, batches.items);
+    errdefer types.freeToolExecutionSteps(alloc, owned);
+    if (mode == .recorded_only and previous.len > 0) if (turn.assistant) |partial| {
+        if (std.mem.startsWith(u8, partial, previous)) {
+            turn.assistant = if (partial.len == previous.len) null else try alloc.dupe(u8, partial[previous.len..]);
+            alloc.free(partial);
+        }
+    };
     @memcpy(steps[0..old.len], old);
-    steps[old.len] = .{ .assistant = owned_text, .tool_calls = owned_calls, .tool_results = owned_results };
+    @memcpy(steps[old.len..], owned);
+    alloc.free(owned);
     if (old.len > 0) alloc.free(old);
     turn.execution.tool_steps = steps;
-    return calls.items.len;
+    return count;
 }
 
 fn containsId(ids: []const []const u8, id: []const u8) bool {
@@ -9318,6 +9596,9 @@ fn resumeError(err: sm.OpenError, target: Target) ResumeError {
 /// Item type of a turn closed because its streamed pieces did not match
 /// the final turn; resume drops that turn.
 const superseded_type = "superseded";
+/// A marker before the interruption, not a new reason in the strict wire
+/// format. Older releases skip unknown items and can still open the log.
+const steering_handoff_type = "steering_handoff";
 /// The last item of a turn that stopped between steps for an upgrade's
 /// restart: the next launch continues it as the same turn
 /// (`tests/tla/recovery/Resume.tla` Relaunch).
@@ -10447,6 +10728,7 @@ fn itemType(kind: PieceKind) ?[]const u8 {
         .toolbox_menu => "toolbox_menu",
         .toolbox_noted => "toolbox_noted",
         .turn_effort => "turn_effort",
+        .sent_rules => "sent_rules",
         .model_call => "model_call",
     };
 }
@@ -13229,7 +13511,7 @@ test "a damaged line before the start of the turn a compaction splits starts the
     // damaged, instead of failing every retry.
     var shown: TurnLines = .{};
     defer shown.deinit();
-    try testing.expect(try visitCycle(src, testing.allocator, at, &shown));
+    try testing.expect(try visitCycle(src, testing.allocator, .{ .start = at, .end = null }, &shown));
 }
 
 test "a split turn whose start a damaged line hides drops out of its cycle, and the turns after it show" {
@@ -13289,7 +13571,7 @@ test "a split turn whose start a damaged line hides drops out of its cycle, and 
     const src: Source = .{ .store = &t.store, .id = id };
     var cycle: TurnLines = .{};
     defer cycle.deinit();
-    try testing.expect(try visitCycle(src, testing.allocator, at, &cycle));
+    try testing.expect(try visitCycle(src, testing.allocator, .{ .start = at, .end = null }, &cycle));
     try testing.expectEqual(@as(usize, 2), cycle.lines.items.len);
     try testing.expect(std.mem.find(u8, cycle.lines.items[0], "user=after") != null);
     // Resume: the window holds the same turns.
@@ -13297,7 +13579,7 @@ test "a split turn whose start a damaged line hides drops out of its cycle, and 
     defer r.close();
     var shown: TurnLines = .{};
     defer shown.deinit();
-    try testing.expect(!try r.visitHistorySinceCompaction(testing.allocator, &shown));
+    try testing.expect(!(try r.visitHistorySinceCompaction(testing.allocator, &shown)).holds_previous_cycle);
     try testing.expectEqual(@as(usize, 2), shown.lines.items.len);
     try testing.expect(std.mem.find(u8, shown.lines.items[0], "user=after") != null);
 }
@@ -13351,7 +13633,7 @@ test "a split turn whose start a damaged line hides leaves nothing of its cycle 
         // does not fail.
         var shown: TurnLines = .{};
         defer shown.deinit();
-        try testing.expect(try visitCycle(src, testing.allocator, at, &shown));
+        try testing.expect(try visitCycle(src, testing.allocator, .{ .start = at, .end = null }, &shown));
         try testing.expectEqual(@as(usize, 0), shown.lines.items.len);
     }
 }
@@ -13475,7 +13757,7 @@ test "a damaged line right before a compaction that splits no turn leaves the cy
     defer r.close();
     var shown: TurnLines = .{};
     defer shown.deinit();
-    try testing.expect(try r.visitHistorySinceCompaction(testing.allocator, &shown));
+    try testing.expect((try r.visitHistorySinceCompaction(testing.allocator, &shown)).holds_previous_cycle);
     try testing.expectEqual(@as(usize, 1), shown.lines.items.len);
     try testing.expect(std.mem.find(u8, shown.lines.items[0], "user=second") != null);
     // Ctrl+O shows the same cycle whole, with no damaged line in it.
@@ -13483,7 +13765,8 @@ test "a damaged line right before a compaction that splits no turn leaves the cy
     defer cycles.deinit();
     var cycle: TurnLines = .{};
     defer cycle.deinit();
-    try testing.expect(!try cycles.visitHistoryCycle(testing.allocator, first, &cycle));
+    const second = (try r.previousCompactionCursor(null)).cursor.?;
+    try testing.expect(!try cycles.visitHistoryCycle(testing.allocator, .{ .start = first, .end = second }, &cycle));
     try testing.expectEqual(@as(usize, 1), cycle.lines.items.len);
 }
 
@@ -13507,7 +13790,7 @@ test "a damaged line before the newest compaction shows no earlier cycle in its 
     var shown: TurnLines = .{};
     defer shown.deinit();
     // Not the session's first cycle in place of the hidden one.
-    try testing.expect(!try r.visitHistorySinceCompaction(testing.allocator, &shown));
+    try testing.expect(!(try r.visitHistorySinceCompaction(testing.allocator, &shown)).holds_previous_cycle);
     try testing.expectEqual(@as(usize, 0), shown.lines.items.len);
 }
 
@@ -19992,6 +20275,288 @@ test "a finished turn keeps no trace of its running calls" {
     try testing.expectEqual(@as(usize, 0), restored.history[0].assistant.execution.tool_steps.len);
 }
 
+/// Saves `count` turns, `prompt 0` to `prompt <count-1>`, in `s`.
+fn commitNumberedTurns(s: *Session, first: usize, count: usize) !void {
+    var prompt_buf: [32]u8 = undefined;
+    for (first..first + count) |index| {
+        const prompt = try std.mem.print(&prompt_buf, "prompt {d}", .{index});
+        try s.commitTurn(assistantTurn(prompt, "answer"), types.ConversationLanguage.default());
+    }
+}
+
+/// The prompts a `visitHistorySinceCompaction` visitor got, and how many
+/// times it heard of a cut.
+const CutVisitor = struct {
+    prompts: std.ArrayList([]u8) = .empty,
+    cuts: usize = 0,
+
+    pub fn append(self: *@This(), turn: types.HistoryTurn) !void {
+        try self.prompts.append(testing.allocator, try testing.allocator.dupe(u8, turn.assistant.user.text));
+    }
+
+    pub fn cycleCut(self: *@This()) !void {
+        // A notice goes before any turn of the cut cycle.
+        try testing.expectEqual(@as(usize, 0), self.prompts.items.len);
+        self.cuts += 1;
+    }
+
+    fn deinit(self: *@This()) void {
+        for (self.prompts.items) |prompt| testing.allocator.free(prompt);
+        self.prompts.deinit(testing.allocator);
+    }
+};
+
+test "an open reads only the newest turns of a cycle that failed to compact" {
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    var model = "m".*;
+    const id = blk: {
+        const s = try Session.create(testing.allocator, &t.store, "/w", .ask, testSeed(&model));
+        defer s.close();
+        try commitNumberedTurns(s, 0, 40);
+        break :blk try testing.allocator.dupe(u8, s.id());
+    };
+    defer testing.allocator.free(id);
+    test_max_open_cycle_bytes = 4096;
+    defer test_max_open_cycle_bytes = null;
+    const r = try Session.resumeSession(testing.allocator, &t.store, .{ .id = id }, "/w", .ask);
+    defer r.close();
+
+    // The model reads the note, then the newest turns, never all 40.
+    var restored = try r.restore(testing.allocator);
+    defer restored.deinit(testing.allocator);
+    try testing.expectEqualStrings(open_cut_model_note, restored.history[0].compacted_summary.summary);
+    try testing.expect(restored.history.len > 2 and restored.history.len < 40);
+    try testing.expectEqualStrings("prompt 39", restored.history[restored.history.len - 1].assistant.user.text);
+
+    // The screen gets the same turns, after the notice, and Ctrl+O nothing older.
+    var visitor: CutVisitor = .{};
+    defer visitor.deinit();
+    const visit = try r.visitHistorySinceCompaction(testing.allocator, &visitor);
+    try testing.expect(visit.cut);
+    try testing.expect(!visit.holds_previous_cycle);
+    try testing.expectEqual(@as(usize, 1), visitor.cuts);
+    try testing.expectEqual(restored.history.len - 1, visitor.prompts.items.len);
+    try testing.expectEqualStrings(restored.history[1].assistant.user.text, visitor.prompts.items[0]);
+
+    // Under the bound, the same session opens whole.
+    test_max_open_cycle_bytes = null;
+    var whole = try r.restore(testing.allocator);
+    defer whole.deinit(testing.allocator);
+    try testing.expectEqual(@as(usize, 40), whole.history.len);
+}
+
+test "a cut after a compaction keeps its summary and adds the note" {
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    var model = "m".*;
+    const id = blk: {
+        const s = try Session.create(testing.allocator, &t.store, "/w", .ask, testSeed(&model));
+        defer s.close();
+        try commitNumberedTurns(s, 0, 2);
+        var summary = "turns zero and one".*;
+        try s.commitCompaction(.{ .summary = &summary, .removed_turn_count = 2, .compaction_count = 1 }, false, null);
+        try commitNumberedTurns(s, 2, 40);
+        break :blk try testing.allocator.dupe(u8, s.id());
+    };
+    defer testing.allocator.free(id);
+    test_max_open_cycle_bytes = 4096;
+    defer test_max_open_cycle_bytes = null;
+    const r = try Session.resumeSession(testing.allocator, &t.store, .{ .id = id }, "/w", .ask);
+    defer r.close();
+
+    var restored = try r.restore(testing.allocator);
+    defer restored.deinit(testing.allocator);
+    try testing.expectEqualStrings("turns zero and one", restored.history[0].compacted_summary.summary);
+    try testing.expectEqualStrings(open_cut_model_note, restored.history[1].compacted_summary.summary);
+    try testing.expect(restored.history.len < 42);
+    try testing.expectEqualStrings("prompt 41", restored.history[restored.history.len - 1].assistant.user.text);
+
+    var visitor: CutVisitor = .{};
+    defer visitor.deinit();
+    const visit = try r.visitHistorySinceCompaction(testing.allocator, &visitor);
+    try testing.expect(visit.cut);
+    try testing.expectEqual(restored.history.len - 2, visitor.prompts.items.len);
+}
+
+test "a cut among the turns a compaction kept counts the kept turns it loaded" {
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    var model = "m".*;
+    const id = blk: {
+        const s = try Session.create(testing.allocator, &t.store, "/w", .ask, testSeed(&model));
+        defer s.close();
+        try commitNumberedTurns(s, 0, 40);
+        // The compaction keeps turns 2 to 39 raw, more than the bound.
+        var summary = "turns zero and one".*;
+        try s.commitCompaction(.{ .summary = &summary, .removed_turn_count = 2, .compaction_count = 1 }, false, .{ .turns = 2 });
+        try commitNumberedTurns(s, 40, 1);
+        break :blk try testing.allocator.dupe(u8, s.id());
+    };
+    defer testing.allocator.free(id);
+    test_max_open_cycle_bytes = 4096;
+    defer test_max_open_cycle_bytes = null;
+    const r = try Session.resumeSession(testing.allocator, &t.store, .{ .id = id }, "/w", .ask);
+    defer r.close();
+
+    var restored = try r.restore(testing.allocator);
+    defer restored.deinit(testing.allocator);
+    try testing.expectEqualStrings("turns zero and one", restored.history[0].compacted_summary.summary);
+    try testing.expectEqualStrings(open_cut_model_note, restored.history[1].compacted_summary.summary);
+    try testing.expectEqualStrings("prompt 40", restored.history[restored.history.len - 1].assistant.user.text);
+    // The cut falls among the kept turns: the loaded ones before the
+    // compaction's line are its kept turns, and the turn after it is not.
+    const loaded_kept = restored.history.len - 3;
+    try testing.expect(loaded_kept > 0 and loaded_kept < 38);
+    try testing.expectEqual(loaded_kept, restored.history[0].compacted_summary.kept_turns);
+}
+
+test "an open that cuts a cycle refuses a damaged line among the turns it reads, as a whole open does (D39)" {
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    var model = "m".*;
+    const id = blk: {
+        const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
+        try commitNumberedTurns(s, 0, 600);
+        try commitPlainTurn(s, "DAMAGE_ME");
+        // A turn longer than `snapshot_every_bytes` writes a snapshot after
+        // the damaged line, so the open folds past it (D37).
+        const long = try testing.allocator.alloc(u8, (64 << 10) + 1024);
+        defer testing.allocator.free(long);
+        @memset(long, 'x');
+        try commitPlainTurn(s, long);
+        try commitNumberedTurns(s, 600, 3);
+        break :blk try closeForId(s);
+    };
+    defer testing.allocator.free(id);
+    try damageLineWith(&t, id, "DAMAGE_ME");
+    // The damaged line is well inside the newest 100 KiB.
+    test_max_open_cycle_bytes = 100 << 10;
+    defer test_max_open_cycle_bytes = null;
+    const r = try Session.resumeSession(testing.allocator, &t.store, .{ .id = id }, "/w", .app);
+    defer r.close();
+
+    try testing.expectError(error.InvalidSessionFormat, r.restore(testing.allocator));
+    var visitor: CutVisitor = .{};
+    defer visitor.deinit();
+    try testing.expectError(error.InvalidSessionFormat, r.visitHistorySinceCompaction(testing.allocator, &visitor));
+}
+
+test "an open of a cycle whose newest turn alone passes the bound reads that turn, and a cycle of one turn whole" {
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    var model = "m".*;
+    const big = try testing.allocator.alloc(u8, 8 << 10);
+    defer testing.allocator.free(big);
+    @memset(big, 'x');
+    const many_id = blk: {
+        const s = try Session.create(testing.allocator, &t.store, "/w", .ask, testSeed(&model));
+        try commitNumberedTurns(s, 0, 3);
+        try commitPlainTurn(s, big);
+        break :blk try closeForId(s);
+    };
+    defer testing.allocator.free(many_id);
+    const one_id = blk: {
+        const s = try Session.create(testing.allocator, &t.store, "/w", .ask, testSeed(&model));
+        try commitPlainTurn(s, big);
+        break :blk try closeForId(s);
+    };
+    defer testing.allocator.free(one_id);
+    test_max_open_cycle_bytes = 4096;
+    defer test_max_open_cycle_bytes = null;
+
+    const many = try Session.resumeSession(testing.allocator, &t.store, .{ .id = many_id }, "/w", .ask);
+    defer many.close();
+    var restored = try many.restore(testing.allocator);
+    defer restored.deinit(testing.allocator);
+    try testing.expectEqual(@as(usize, 2), restored.history.len);
+    try testing.expectEqualStrings(open_cut_model_note, restored.history[0].compacted_summary.summary);
+    try testing.expectEqualStrings(big, restored.history[1].assistant.user.text);
+    var visitor: CutVisitor = .{};
+    defer visitor.deinit();
+    try testing.expect((try many.visitHistorySinceCompaction(testing.allocator, &visitor)).cut);
+    try testing.expectEqual(@as(usize, 1), visitor.cuts);
+    try testing.expectEqual(@as(usize, 1), visitor.prompts.items.len);
+
+    // Its only turn is the whole cycle: nothing is left out.
+    const one = try Session.resumeSession(testing.allocator, &t.store, .{ .id = one_id }, "/w", .ask);
+    defer one.close();
+    var whole = try one.restore(testing.allocator);
+    defer whole.deinit(testing.allocator);
+    try testing.expectEqual(@as(usize, 1), whole.history.len);
+    try testing.expectEqualStrings(big, whole.history[0].assistant.user.text);
+    var one_visitor: CutVisitor = .{};
+    defer one_visitor.deinit();
+    try testing.expect(!(try one.visitHistorySinceCompaction(testing.allocator, &one_visitor)).cut);
+    try testing.expectEqual(@as(usize, 1), one_visitor.prompts.items.len);
+}
+
+test "a resume right after a compaction shows only the newest turns of the cycle before it when that cycle is too large" {
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    var model = "m".*;
+    const id = blk: {
+        const s = try Session.create(testing.allocator, &t.store, "/w", .ask, testSeed(&model));
+        defer s.close();
+        try commitNumberedTurns(s, 0, 40);
+        var summary = "turns zero to thirty-nine".*;
+        try s.commitCompaction(.{ .summary = &summary, .removed_turn_count = 40, .compaction_count = 1 }, false, null);
+        break :blk try testing.allocator.dupe(u8, s.id());
+    };
+    defer testing.allocator.free(id);
+    test_max_open_cycle_bytes = 4096;
+    defer test_max_open_cycle_bytes = null;
+    const r = try Session.resumeSession(testing.allocator, &t.store, .{ .id = id }, "/w", .ask);
+    defer r.close();
+
+    var visitor: CutVisitor = .{};
+    defer visitor.deinit();
+    const visit = try r.visitHistorySinceCompaction(testing.allocator, &visitor);
+    try testing.expect(visit.holds_previous_cycle);
+    try testing.expect(visit.cut);
+    try testing.expectEqual(@as(usize, 1), visitor.cuts);
+    try testing.expect(visitor.prompts.items.len > 0 and visitor.prompts.items.len < 40);
+    try testing.expectEqualStrings("prompt 39", visitor.prompts.items[visitor.prompts.items.len - 1]);
+}
+
+test "Ctrl+O reads only the newest turns of an older cycle that failed to compact, and says so" {
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    var model = "m".*;
+    const s = try Session.create(testing.allocator, &t.store, "/w", .ask, testSeed(&model));
+    defer s.close();
+    try commitNumberedTurns(s, 0, 40);
+    var summary = "turns zero to thirty-nine".*;
+    try s.commitCompaction(.{ .summary = &summary, .removed_turn_count = 40, .compaction_count = 1 }, false, null);
+    try commitNumberedTurns(s, 40, 2);
+    const newest = (try s.previousCompactionCursor(null)).cursor.?;
+    var cycles = try s.cycleReader(testing.allocator);
+    defer cycles.deinit();
+    test_max_open_cycle_bytes = 4096;
+    defer test_max_open_cycle_bytes = null;
+
+    var visitor: CutVisitor = .{};
+    defer visitor.deinit();
+    try testing.expect(!try cycles.visitHistoryCycle(testing.allocator, .{ .start = null, .end = newest }, &visitor));
+    try testing.expectEqual(@as(usize, 1), visitor.cuts);
+    try testing.expect(visitor.prompts.items.len > 0 and visitor.prompts.items.len < 40);
+    try testing.expectEqualStrings("prompt 39", visitor.prompts.items[visitor.prompts.items.len - 1]);
+
+    // The newest cycle is small: it reads whole, with no notice.
+    var newest_visitor: CutVisitor = .{};
+    defer newest_visitor.deinit();
+    try testing.expect(!try cycles.visitHistoryCycle(testing.allocator, .{ .start = newest, .end = null }, &newest_visitor));
+    try testing.expectEqual(@as(usize, 0), newest_visitor.cuts);
+    try testing.expectEqual(@as(usize, 2), newest_visitor.prompts.items.len);
+}
+
 test "the history splits into compaction cycles that Ctrl+O reads one at a time" {
     var t: TestHome = undefined;
     try t.init();
@@ -20036,13 +20601,13 @@ test "the history splits into compaction cycles that Ctrl+O reads one at a time"
     var cycles = try s.cycleReader(testing.allocator);
     defer cycles.deinit();
     var visitor: Visitor = .{};
-    try testing.expect(!try cycles.visitHistoryCycle(testing.allocator, null, &visitor));
+    try testing.expect(!try cycles.visitHistoryCycle(testing.allocator, .{ .start = null, .end = older }, &visitor));
     try visitor.expectPrompts(&.{ "one", "two" });
-    try testing.expect(!try cycles.visitHistoryCycle(testing.allocator, older, &visitor));
+    try testing.expect(!try cycles.visitHistoryCycle(testing.allocator, .{ .start = older, .end = newest }, &visitor));
     try visitor.expectPrompts(&.{"three"});
-    try testing.expect(!try cycles.visitHistoryCycle(testing.allocator, newest, &visitor));
+    try testing.expect(!try cycles.visitHistoryCycle(testing.allocator, .{ .start = newest, .end = null }, &visitor));
     try visitor.expectPrompts(&.{"four"});
-    try testing.expect(!try s.visitHistorySinceCompaction(testing.allocator, &visitor));
+    try testing.expect(!(try s.visitHistorySinceCompaction(testing.allocator, &visitor)).holds_previous_cycle);
     try visitor.expectPrompts(&.{"four"});
 }
 
@@ -20080,8 +20645,8 @@ test "a cycle reader reads a compaction cycle on another thread, and after its s
         }
     };
     const Read = struct {
-        fn run(reader: *const CycleReader, visitor: *Visitor, damaged: *bool, failure: *?anyerror) void {
-            damaged.* = reader.visitHistoryCycle(testing.allocator, null, visitor) catch |err| {
+        fn run(reader: *const CycleReader, end: sm.Cursor, visitor: *Visitor, damaged: *bool, failure: *?anyerror) void {
+            damaged.* = reader.visitHistoryCycle(testing.allocator, .{ .start = null, .end = end }, visitor) catch |err| {
                 failure.* = err;
                 return;
             };
@@ -20094,7 +20659,7 @@ test "a cycle reader reads a compaction cycle on another thread, and after its s
     var visitor: Visitor = .{};
     var damaged = true;
     var failure: ?anyerror = null;
-    const thread = try std.Thread.spawn(.{}, Read.run, .{ &reader, &visitor, &damaged, &failure });
+    const thread = try std.Thread.spawn(.{}, Read.run, .{ &reader, newest, &visitor, &damaged, &failure });
     thread.join();
     try testing.expectEqual(@as(?anyerror, null), failure);
     try testing.expect(!damaged);
@@ -20103,7 +20668,7 @@ test "a cycle reader reads a compaction cycle on another thread, and after its s
     // The session closes under the reader, which reads on through the manager.
     s.close();
     open = false;
-    try testing.expect(!try reader.visitHistoryCycle(testing.allocator, newest, &visitor));
+    try testing.expect(!try reader.visitHistoryCycle(testing.allocator, .{ .start = newest, .end = null }, &visitor));
     try visitor.expectPrompts(&.{"three"});
 }
 
@@ -20165,11 +20730,11 @@ test "a damaged line in a compaction cycle shows that cycle's turns before it an
     var visitor: Visitor = .{};
     // Forward, cycle 1 shows its turn before the damage and says the read
     // stopped there; the other cycles read whole.
-    try testing.expect(try cycles.visitHistoryCycle(testing.allocator, opens_one, &visitor));
+    try testing.expect(try cycles.visitHistoryCycle(testing.allocator, .{ .start = opens_one, .end = opens_two }, &visitor));
     try visitor.expectPrompts(&.{"one-a"});
-    try testing.expect(!try cycles.visitHistoryCycle(testing.allocator, opens_two, &visitor));
+    try testing.expect(!try cycles.visitHistoryCycle(testing.allocator, .{ .start = opens_two, .end = opens_three }, &visitor));
     try visitor.expectPrompts(&.{"two"});
-    try testing.expect(!try cycles.visitHistoryCycle(testing.allocator, null, &visitor));
+    try testing.expect(!try cycles.visitHistoryCycle(testing.allocator, .{ .start = null, .end = opens_one }, &visitor));
     try visitor.expectPrompts(&.{"zero"});
     // Backward, the search across cycle 2 still finds the line opening it,
     // and the search across cycle 1 stops at the damage and says so instead
@@ -20209,16 +20774,16 @@ test "a resume right after a compaction shows the cycle before it" {
     var first = "turns one and two".*;
     try s.commitCompaction(.{ .summary = &first, .removed_turn_count = 2, .compaction_count = 1 }, false, null);
     // Nothing since the compaction: the cycle before it comes back.
-    try testing.expect(try s.visitHistorySinceCompaction(testing.allocator, &visitor));
+    try testing.expect((try s.visitHistorySinceCompaction(testing.allocator, &visitor)).holds_previous_cycle);
     try visitor.expectPrompts(&.{ "one", "two" });
     try s.commitTurn(assistantTurn("three", "3"), language);
-    try testing.expect(!try s.visitHistorySinceCompaction(testing.allocator, &visitor));
+    try testing.expect(!(try s.visitHistorySinceCompaction(testing.allocator, &visitor)).holds_previous_cycle);
     try visitor.expectPrompts(&.{"three"});
     // A second compaction with nothing after it brings back only the cycle
     // between the two.
     var second = "turn three".*;
     try s.commitCompaction(.{ .summary = &second, .removed_turn_count = 1, .compaction_count = 2 }, false, null);
-    try testing.expect(try s.visitHistorySinceCompaction(testing.allocator, &visitor));
+    try testing.expect((try s.visitHistorySinceCompaction(testing.allocator, &visitor)).holds_previous_cycle);
     try visitor.expectPrompts(&.{"three"});
 }
 
@@ -20284,17 +20849,131 @@ test "a compaction inside an open turn starts its display cycle at that turn's p
     };
     var visitor: Visitor = .{};
     // Resume holds the split turn whole, from its prompt.
-    try testing.expect(!try r.visitHistorySinceCompaction(testing.allocator, &visitor));
+    try testing.expect(!(try r.visitHistorySinceCompaction(testing.allocator, &visitor)).holds_previous_cycle);
     try visitor.expectPrompts(&.{ "split", "after" });
     // Ctrl+O: the cycle before leaves the split turn out, and the one the
     // compaction opens shows it whole.
     const compaction = (try r.previousCompactionCursor(null)).cursor.?;
     var cycles = try r.cycleReader(testing.allocator);
     defer cycles.deinit();
-    try testing.expect(!try cycles.visitHistoryCycle(testing.allocator, null, &visitor));
+    try testing.expect(!try cycles.visitHistoryCycle(testing.allocator, .{ .start = null, .end = compaction }, &visitor));
     try visitor.expectPrompts(&.{"first"});
-    try testing.expect(!try cycles.visitHistoryCycle(testing.allocator, compaction, &visitor));
+    try testing.expect(!try cycles.visitHistoryCycle(testing.allocator, .{ .start = compaction, .end = null }, &visitor));
     try visitor.expectPrompts(&.{ "split", "after" });
+}
+
+test "Ctrl+O reads a small cycle whole when the compaction that ends it splits a turn too large for the bound" {
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const turn_end: sm.Event = .{ .item = .{ .type = "turn_end", .data = try encodePiece(a, .{ .turn_completed = .{} }) } };
+    const Turn = struct {
+        fn user(alloc: Allocator, text: []const u8) !sm.Event {
+            return .{ .item = .{ .type = "user", .data = try encodePiece(alloc, .{ .user = .{ .text = text } }) } };
+        }
+        fn answer(alloc: Allocator, text: []const u8) !sm.Event {
+            return .{ .item = .{ .type = "assistant", .data = try encodePiece(alloc, .{ .assistant = .{ .text = text } }) } };
+        }
+        fn compacted(alloc: Allocator, count: u64) !sm.Event {
+            return .{ .compacted = try jsonValue(alloc, CompactedData{ .summary = .{ .text = "earlier" }, .removed_turn_count = 1, .compaction_count = count }) };
+        }
+    };
+    const big = try a.alloc(u8, 8 << 10);
+    @memset(big, 'x');
+    const first = [_]sm.Event{
+        .turn_started,
+        try Turn.user(a, "first"),
+        try Turn.answer(a, "first answer"),
+        turn_end,
+        .turn_committed,
+    };
+    const split_rest = [_]sm.Event{
+        try Turn.answer(a, "split answer"),
+        turn_end,
+        .turn_committed,
+    };
+    // An overflow compaction inside a turn longer than the bound.
+    const split_id = "1786460757753-split-large";
+    const split = try t.store.manager.openImport(.{ .id = split_id, .workspace = "/w", .host = .ask, .created_ms = 1000 });
+    _ = try split.appendAt(&(first ++ [_]sm.Event{ .turn_started, try Turn.user(a, big), try Turn.compacted(a, 1) } ++ split_rest), 2000);
+    try split.publishImport();
+    split.release();
+    // The same, after a compaction between the turns: the cycle it opens
+    // holds no turn, so Ctrl+O skips it and reads the cycle before it up to
+    // the compaction that splits the turn.
+    const skipped_id = "1786460757753-split-after-empty";
+    const skipped = try t.store.manager.openImport(.{ .id = skipped_id, .workspace = "/w", .host = .ask, .created_ms = 1000 });
+    _ = try skipped.appendAt(&(first ++ [_]sm.Event{ try Turn.compacted(a, 1), .turn_started, try Turn.user(a, big), try Turn.compacted(a, 2) } ++ split_rest), 2000);
+    try skipped.publishImport();
+    skipped.release();
+    test_max_open_cycle_bytes = 4096;
+    defer test_max_open_cycle_bytes = null;
+
+    for ([_][]const u8{ split_id, skipped_id }) |id| {
+        const r = try Session.resumeSession(testing.allocator, &t.store, .{ .id = id }, "/w", .ask);
+        defer r.close();
+        const newest = (try r.previousCompactionCursor(null)).cursor.?;
+        var cycles = try r.cycleReader(testing.allocator);
+        defer cycles.deinit();
+        var visitor: CutVisitor = .{};
+        defer visitor.deinit();
+        try testing.expect(!try cycles.visitHistoryCycle(testing.allocator, .{ .start = null, .end = newest }, &visitor));
+        try testing.expectEqual(@as(usize, 0), visitor.cuts);
+        try testing.expectEqual(@as(usize, 1), visitor.prompts.items.len);
+        try testing.expectEqualStrings("first", visitor.prompts.items[0]);
+    }
+}
+
+test "Ctrl+O cuts a cycle too large for the bound among its own turns, not at the turn the next compaction splits" {
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const turn_end: sm.Event = .{ .item = .{ .type = "turn_end", .data = try encodePiece(a, .{ .turn_completed = .{} }) } };
+    var events: std.ArrayList(sm.Event) = .empty;
+    for (0..40) |number| {
+        try events.appendSlice(a, &.{
+            .turn_started,
+            .{ .item = .{ .type = "user", .data = try encodePiece(a, .{ .user = .{ .text = try a.print("prompt {d}", .{number}) } }) } },
+            .{ .item = .{ .type = "assistant", .data = try encodePiece(a, .{ .assistant = .{ .text = "answer" } }) } },
+            turn_end,
+            .turn_committed,
+        });
+    }
+    // The turn the compaction splits is longer than the bound.
+    const big = try a.alloc(u8, 8 << 10);
+    @memset(big, 'x');
+    try events.appendSlice(a, &.{
+        .turn_started,
+        .{ .item = .{ .type = "user", .data = try encodePiece(a, .{ .user = .{ .text = big } }) } },
+        .{ .compacted = try jsonValue(a, CompactedData{ .summary = .{ .text = "earlier" }, .removed_turn_count = 40, .compaction_count = 1 }) },
+        turn_end,
+        .turn_committed,
+    });
+    const id = "1786460757753-split-after-many";
+    const imported = try t.store.manager.openImport(.{ .id = id, .workspace = "/w", .host = .ask, .created_ms = 1000 });
+    _ = try imported.appendAt(events.items, 2000);
+    try imported.publishImport();
+    imported.release();
+    test_max_open_cycle_bytes = 4096;
+    defer test_max_open_cycle_bytes = null;
+
+    const r = try Session.resumeSession(testing.allocator, &t.store, .{ .id = id }, "/w", .ask);
+    defer r.close();
+    const compaction = (try r.previousCompactionCursor(null)).cursor.?;
+    var cycles = try r.cycleReader(testing.allocator);
+    defer cycles.deinit();
+    var visitor: CutVisitor = .{};
+    defer visitor.deinit();
+    try testing.expect(!try cycles.visitHistoryCycle(testing.allocator, .{ .start = null, .end = compaction }, &visitor));
+    try testing.expectEqual(@as(usize, 1), visitor.cuts);
+    try testing.expect(visitor.prompts.items.len > 0 and visitor.prompts.items.len < 40);
+    try testing.expectEqualStrings("prompt 39", visitor.prompts.items[visitor.prompts.items.len - 1]);
 }
 
 /// Collects one line per turn a history visit hands on, enough to tell any
@@ -21689,6 +22368,69 @@ test "a turn's effort and update come back on resume, saved once right after its
     // A turn on a model without effort updates saves none.
     try testing.expect(restored.history[2].assistant.execution.turn_effort == null);
 }
+
+test "the rules a turn gathered come back on resume, saved once right after its toolbox menu and ahead of its runtime context (D93)" {
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    var model = "m".*;
+    const s = try Session.create(testing.allocator, &t.store, "/w", .ask, testSeed(&model));
+    var fixture: NoteTestSteps = .{};
+    fixture.init();
+    var captured = [_][]u8{@constCast("Runtime context: permission mode is ask.")};
+    const menu: types.SavedToolboxMenu = .{ .text = @constCast("TOOLBOX_MENU_BYTES"), .entries_hash = 3 };
+    var copies = [_]types.SavedRuleCopy{
+        .{ .path = @constCast("/w/AGENTS.md"), .stamp = 7, .seeded = true },
+        .{ .path = @constCast("/w/sub/AGENTS.md"), .stamp = 9, .text = @constCast("SUB_RULES_TEXT") },
+    };
+    const rules: types.SavedSentRules = .{
+        .workspace_root = @constCast("/w"),
+        .instructions = @constCast("SENT_RULES_INSTRUCTIONS"),
+        .copies = &copies,
+        .compaction_count = 1,
+    };
+    const user: types.UserTurn = .{ .text = @constCast("two steps") };
+    try s.appendProgress(user, .{ .toolbox_menu = menu, .sent_rules = rules }, .{});
+    try s.appendProgress(user, .{ .tool_steps = fixture.steps[0..1], .runtime_context = &captured, .toolbox_menu = menu, .sent_rules = rules }, .{});
+    try s.commitTurn(.{ .assistant = .{
+        .user = user,
+        .assistant = @constCast("done"),
+        .execution = .{ .tool_steps = fixture.steps[0..2], .runtime_context = &captured, .toolbox_menu = menu, .sent_rules = rules },
+    } }, types.ConversationLanguage.default());
+    try s.commitTurn(assistantTurn("plain", "turn"), types.ConversationLanguage.default());
+    const id = try testing.allocator.dupe(u8, s.id());
+    defer testing.allocator.free(id);
+    s.close();
+
+    const io = io_mod.getIo();
+    const log_path = try std.Io.Dir.path.join(testing.allocator, &.{ ".fx", "sessions", "v2", id, "log.jsonl" });
+    defer testing.allocator.free(log_path);
+    const bytes = try t.tmp.dir.readFileAlloc(io, log_path, testing.allocator, .limited(1 << 20));
+    defer testing.allocator.free(bytes);
+    try testing.expect(std.mem.find(u8, bytes, superseded_type) == null);
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, bytes, "\"type\":\"sent_rules\""));
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, bytes, "SENT_RULES_INSTRUCTIONS"));
+    const menu_at = std.mem.find(u8, bytes, "\"type\":\"toolbox_menu\"").?;
+    const rules_at = std.mem.find(u8, bytes, "\"type\":\"sent_rules\"").?;
+    const runtime_at = std.mem.find(u8, bytes, "permission mode is ask").?;
+    try testing.expect(menu_at < rules_at and rules_at < runtime_at);
+
+    const r = try Session.resumeSession(testing.allocator, &t.store, .{ .id = id }, "/w", .ask);
+    defer r.close();
+    var restored = try r.restore(testing.allocator);
+    defer restored.deinit(testing.allocator);
+    try testing.expectEqual(@as(usize, 2), restored.history.len);
+    const kept = restored.history[0].assistant.execution.sent_rules.?;
+    try testing.expectEqualStrings("/w", kept.workspace_root);
+    try testing.expectEqualStrings("SENT_RULES_INSTRUCTIONS", kept.instructions);
+    try testing.expectEqual(@as(usize, 1), kept.compaction_count);
+    try testing.expectEqual(@as(usize, 2), kept.copies.len);
+    try testing.expect(kept.copies[0].seeded and kept.copies[0].text == null);
+    try testing.expectEqual(@as(u64, 9), kept.copies[1].stamp);
+    try testing.expectEqualStrings("SUB_RULES_TEXT", kept.copies[1].text.?);
+    try testing.expect(restored.history[1].assistant.execution.sent_rules == null);
+}
+
 test "a turn stopped right after fx's summary cut it comes back with its runtime context, and the summary with the copy it saved (D94)" {
     var t: TestHome = undefined;
     try t.init();
@@ -22118,6 +22860,30 @@ test "a wait cancelled while it waited keeps its row and names on resume and in 
     try testing.expectEqualStrings("lander", forked.history[0].interrupted.cancelled_wait.?.waited_for.?);
     try testing.expect(forked.history[1].interrupted.cancelled_wait.?.waited_for == null);
     try testing.expect(forked.history[2].interrupted.cancelled_wait == null);
+}
+
+test "a fork keeps a steering handoff separate from the next turn's real cancel" {
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    var model = "m".*;
+    const s = try Session.create(testing.allocator, &t.store, "/w", .ask, testSeed(&model));
+    defer s.close();
+    const lang = types.ConversationLanguage.default();
+    try s.commitTurn(.{ .interrupted = .{ .user = .{ .text = @constCast("start") }, .steering_handoff = true, .cancellation_origin = .compaction } }, lang);
+    try s.commitTurn(.{ .interrupted = .{ .user = .{ .text = @constCast("redirect") } } }, lang);
+    try s.commitTurn(assistantTurn("later", "answer"), lang);
+    const points = try s.forkPoints(testing.allocator);
+    defer Session.freeForkPoints(testing.allocator, points);
+    try testing.expectEqual(@as(usize, 3), points.len);
+    const copy = try s.fork(testing.allocator, .{ .at = .{ .before_turn = points[2].turn }, .workspace = "/w", .host = .app });
+    defer copy.close();
+    var forked = try copy.restore(testing.allocator);
+    defer forked.deinit(testing.allocator);
+    try testing.expectEqual(@as(usize, 2), forked.history.len);
+    try testing.expect(forked.history[0].interrupted.steering_handoff);
+    try testing.expectEqual(types.CancellationOrigin.compaction, forked.history[0].interrupted.cancellation_origin);
+    try testing.expect(!forked.history[1].interrupted.steering_handoff);
 }
 
 test "a cancel's line keeps on resume and in a fork whether it asked, in an item older fx skips" {

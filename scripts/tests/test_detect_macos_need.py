@@ -9,7 +9,8 @@ import unittest
 
 from scripts.tests import workflow_text
 from scripts.tests.job_files import files_job_runs
-from scripts.tests.workflow_text import TRIGGER_HEADER_LINE, top_level_block, workflow_files, workflow_jobs
+from scripts.tests.test_pgso_concurrency import concurrency
+from scripts.tests.workflow_text import TRIGGER_HEADER_LINE, space_indent, top_level_block, workflow_files, workflow_jobs
 
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
@@ -70,6 +71,8 @@ def _types_value(rest: str, following: list[str]) -> set[str]:
     for line in following:
         if not line.strip() or line.lstrip().startswith("#"):
             continue
+        # A tab in the indent raises instead of ending the list early.
+        space_indent(line)
         item = re.match(r"^( {4,})-(?:[ \t]+(.*))?$", line)
         if item is None:
             break
@@ -95,6 +98,7 @@ def _workflow_triggers(text: str) -> dict[str, set[str]]:
     # The first line under a trigger header sets the indent of its settings,
     # and `types:` is read only at 4 spaces, so any other indent raises.
     first_setting = False
+    holds_none = False
     for index, line in enumerate(lines):
         if not line.strip() or line.lstrip().startswith("#"):
             continue
@@ -107,10 +111,14 @@ def _workflow_triggers(text: str) -> dict[str, set[str]]:
                 raise AssertionError(f"on: trigger must be a block or {{}}: {line!r}")
             current = trigger.group(1)
             triggers[current] = set()
-            first_setting = trigger.group(2) is None
+            holds_none = trigger.group(2) is not None
+            first_setting = True
             continue
         if current is None:
             raise AssertionError(f"on: triggers must sit at 2-space indent: {line!r}")
+        if holds_none:
+            # YAML refuses a block under a one-line value.
+            raise AssertionError(f"on: has a setting under '{current}: {{}}': {line!r}")
         if indent < 4 or (first_setting and indent != 4):
             raise AssertionError(f"on: {current} settings must sit at 4-space indent: {line!r}")
         if indent == 4 and not re.match(r"    (?:[A-Za-z_][A-Za-z0-9_-]*:|-)(?:[ \t]|$)", line):
@@ -153,6 +161,10 @@ def _job_if(body: str, job: str) -> str | None:
                 continue
             indent = len(line) - len(line.lstrip(" "))
             if indent <= 4:
+                # A tab in the indent raises instead of ending the block
+                # early; a tab past the block's indent is part of its value.
+                if not line.lstrip().startswith("#"):
+                    space_indent(line)
                 break
             if content_indent is None:
                 content_indent = indent
@@ -164,9 +176,13 @@ def _job_if(body: str, job: str) -> str | None:
     for line in lines[index + 1 :]:
         if not line.strip():
             continue
+        comment = line.lstrip().startswith("#")
         if not line.startswith("     "):
+            if not comment:
+                # A tab in the indent raises instead of ending the value early.
+                space_indent(line)
             break
-        if line.lstrip().startswith("#"):
+        if comment:
             raise AssertionError(f"{job} if: has a comment line inside its value: {line!r}")
         continued.append(re.sub(r"\s+#.*$", "", line).strip())
     if value[:1] in ("'", '"'):
@@ -406,6 +422,21 @@ class DetectMacosNeedTests(unittest.TestCase):
             "tests/e2e/ci-shards.ts",
             "tests/e2e/e2e-part.ts",
             "tests/e2e/macos-shard-weights.json",
+        ):
+            with self.subTest(path=path):
+                self.write(path, f"# {path}\n")
+                self.commit(path)
+                self.assertIn(path, self.assert_needed())
+                self.base = self.git("rev-parse", "HEAD")
+
+    def test_size_report_files_the_build_job_tests_need_macos(self) -> None:
+        # The build job runs CompareStepShellTests with macOS bash 3.2. They
+        # run the action's script, which job_files.py does not find, since the
+        # test reads it as data rather than importing it.
+        for path in (
+            ".github/actions/binary-size-report/action.yml",
+            "scripts/tests/test_binary_size.py",
+            "scripts/binary_size.py",
         ):
             with self.subTest(path=path):
                 self.write(path, f"# {path}\n")
@@ -1411,13 +1442,24 @@ class MacosWorkflowConcurrencyTests(unittest.TestCase):
                 return line[len(prefix) :].strip()
         return None
 
+    @staticmethod
+    def _concurrency_lines(workflow: str) -> list[str]:
+        """The lines of the workflow's top-level `concurrency:` block that are
+        not blank or a comment, read with top_level_block, so a header with a
+        comment after it is read as one."""
+        block = top_level_block(workflow, "concurrency")
+        return [line for line in block.splitlines() if line.strip() and not line.lstrip().startswith("#")]
+
+    def test_a_concurrency_reader_reads_a_header_with_a_comment(self) -> None:
+        # The deep review of #6524: `code.index("concurrency:")` failed on a
+        # header with a comment after it, which GitHub reads well.
+        workflow = "on:\n  pull_request:\nconcurrency: # one\n  # group: decoy\n  group: g # why\n  cancel-in-progress: true\njobs:\n"
+        self.assertEqual(["  group: g # why", "  cancel-in-progress: true"], self._concurrency_lines(workflow))
+        self.assertEqual(("g", "true"), concurrency(workflow))
+
     def test_a_concurrency_group_isolates_dispatch_from_pull_request_runs(self) -> None:
-        lines = self._workflow_lines()
-        code = [line for line in lines if line.strip() and not line.lstrip().startswith("#")]
-        start = code.index("concurrency:")
-        group_line = code[start + 1]
-        self.assertTrue(group_line.startswith("  group:"), group_line)
-        group_expr = group_line.split(":", 1)[1].strip()
+        workflow = (REPO_ROOT / MACOS_WORKFLOW).read_text(encoding="utf-8")
+        group_expr, _ = concurrency(workflow)
 
         pr_groups: set[object] = set()
         dispatch_groups: set[object] = set()
@@ -1435,11 +1477,10 @@ class MacosWorkflowConcurrencyTests(unittest.TestCase):
         self.assertTrue(pr_groups.isdisjoint(dispatch_groups))
 
     def test_b_cancel_in_progress_unchanged(self) -> None:
-        lines = self._workflow_lines()
-        code = [line for line in lines if line.strip() and not line.lstrip().startswith("#")]
-        start = code.index("concurrency:")
-        self.assertEqual("  cancel-in-progress: true", code[start + 2])
-        self.assertFalse(code[start + 3].startswith(" "))
+        workflow = (REPO_ROOT / MACOS_WORKFLOW).read_text(encoding="utf-8")
+        self.assertEqual("true", concurrency(workflow)[1])
+        # The block holds only its group and cancel-in-progress.
+        self.assertEqual(2, len(self._concurrency_lines(workflow)))
 
     def test_c_detect_job_runs_for_every_macos_workflow_event(self) -> None:
         lines = self._workflow_lines()
@@ -1713,6 +1754,35 @@ class MacosWorkflowConcurrencyTests(unittest.TestCase):
         ):
             with self.subTest(bad=bad), self.assertRaises(AssertionError):
                 _workflow_triggers(bad)
+
+    def test_f2_label_guard_refuses_a_setting_under_an_empty_trigger(self) -> None:
+        # The deep review of #6524: YAML refuses a block under `{}`, but the
+        # guard read its settings as the trigger's.
+        for bad in (
+            "on:\n  pull_request: {}\n    types: [labeled]\n",
+            "on:\n  workflow_dispatch: {} # none\n      inputs: x\n",
+        ):
+            with self.subTest(bad=bad), self.assertRaisesRegex(AssertionError, "under"):
+                _workflow_triggers(bad)
+        self.assertEqual({"workflow_dispatch": set()}, _workflow_triggers("on:\n  workflow_dispatch: {}\n    # inputs:\n"))
+
+    def test_f2_label_guard_refuses_a_tab_in_an_indent(self) -> None:
+        # The deep review of #6524: a tab-indented line ended a types list or
+        # an if: value, so its later lines dropped out of the check unseen.
+        with self.assertRaisesRegex(AssertionError, "a tab in the indent"):
+            _types_value("", ["      - opened", "      \t- labeled"])
+        for bad in (
+            "    if: >-\n      a ||\n\t      b\n    runs-on: x\n",
+            "    if: a\n\t      || b\n    runs-on: x\n",
+            "    if: a\n    \t  || b\n    runs-on: x\n",
+        ):
+            with self.subTest(bad=bad), self.assertRaisesRegex(AssertionError, "a tab in the indent"):
+                _job_if(bad, "j")
+        # A tab past a block's indent is part of its value, and a tab-indented
+        # comment ends a plain one, as in YAML.
+        self.assertEqual("a || b", _job_if("    if: >-\n      a ||\n      \tb\n    runs-on: x\n", "j"))
+        self.assertEqual("a", _job_if("    if: a\n\t# note\n    runs-on: x\n", "j"))
+        self.assertEqual("a", _job_if("    if: >-\n      a\n\t# note\n    runs-on: x\n", "j"))
 
     def test_f2_label_guard_folds_a_plain_multiline_if(self) -> None:
         # Blocking item 4: a plain scalar goes on over its deeper lines.
