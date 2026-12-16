@@ -1399,7 +1399,7 @@ fn searchToolboxBuiltins(raw: *anyopaque, arena: Allocator, query: *const lexica
     var documents: std.ArrayList(capability_retrieval.Document) = .empty;
     for (state.runtime.toolbox_behind) |name| {
         const spec = state.runtime.tool_registry.lookup(name) orelse continue;
-        try listed.append(arena, .{ .name = name, .description = toolbox.shortLine(spec.description, 100).text });
+        try listed.append(arena, .{ .name = name, .description = toolbox.shortLine(spec.description, (toolbox.Limits{}).line_bytes).text });
         try documents.append(arena, .{
             .identities = .{ name, "" },
             .stable_key = name,
@@ -4887,6 +4887,29 @@ test "context-off dispatch hints shell for unknown bash and reports unknown foo 
     });
     try std.testing.expectEqual(tool_contracts.ToolExecutionStatus.success, behind_result.status);
     try std.testing.expectEqualStrings("registry-owned install_skill", behind_result.model_output);
+}
+
+test "a built-in's toolbox search line is the line the toolbox menu lists for it" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var install_tool = test_builtin_tools.install_skill;
+    install_tool.description = "Install a skill into the skill storage of this profile from a local folder or a repository that the user names " ++
+        "when the user asks for it";
+    const tools = [_]tool_dispatch.Tool{install_tool};
+    var rt = TestRuntime{ .tool_registry = .{ .tools = &tools } };
+    defer rt.deinit(std.testing.allocator);
+    var state = ToolboxRunState{ .runtime = rt.context() };
+    state.runtime.toolbox_behind = &.{"install_skill"};
+
+    const query = try lexical_relevance.prepare("install_skill");
+    const matches = try state.capability().searchBuiltins(arena, &query);
+    try std.testing.expectEqual(@as(usize, 1), matches.len);
+
+    const menu = try toolbox.render(arena, &.{.{ .kind = .tool, .name = "install_skill", .description = install_tool.description }}, .{});
+    const listed = try arena.print("- install_skill: {s}…\n", .{matches[0].description});
+    try std.testing.expect(std.mem.find(u8, menu, listed) != null);
 }
 
 fn registryOwnedWebFetchCall(
