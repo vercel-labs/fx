@@ -22245,6 +22245,44 @@ describe("acp: model-independent", () => {
   );
 
   test(
+    "ACP /compact between turns makes the next turn gather the edited rules into its instructions (D93)",
+    async () => {
+      const root = createIsolatedRoot("fx-acp-compact-gathers-rules-");
+      const rulesPath = join(root.workspace, "AGENTS.md");
+      writeFileSync(rulesPath, "Policy: ACP_COMPACT_RULES_V1\n");
+      const agentBodies: string[] = [];
+      const gateway = startDynamicFakeGateway((body) => {
+        if (isSummaryRequest(body)) return estimatedReply("Turn 1\nIn between: none.");
+        agentBodies.push(body);
+        return estimatedReply(lastUserOf(body).includes("First turn") ? LARGE_STEP_TEXT : "TURN_DONE");
+      }, { models: [{ id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"], context_window: 128_000 }] });
+      try {
+        client = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
+        await startAutoSession(client);
+        expect((await runPrompt(client, "First turn.", TIMEOUT)).promptResult.result.stopReason).toBe("end_turn");
+        expect((await runPrompt(client, "Short turn.", TIMEOUT)).promptResult.result.stopReason).toBe("end_turn");
+        writeFileSync(rulesPath, "Policy: ACP_COMPACT_RULES_V2\n");
+        const compact = await runPrompt(client, "/compact", TIMEOUT);
+        expect(compact.promptResult.error).toBeUndefined();
+        expect(compact.promptResult.result.stopReason).toBe("end_turn");
+        expect((await runPrompt(client, "Second turn.", TIMEOUT)).promptResult.result.stopReason).toBe("end_turn");
+
+        const second = agentBodies.at(-1)!;
+        expect(second).toContain("compacted_conversation");
+        expect(instructionsOf(second)).toContain("ACP_COMPACT_RULES_V2");
+        expect(second).not.toContain("ACP_COMPACT_RULES_V1");
+        expect(second.split("ACP_COMPACT_RULES_V2")).toHaveLength(2);
+        expect(client.stderr).toBe("");
+      } finally {
+        await client?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT * 2,
+  );
+
+  test(
     "an edited folder rule file reaches the next ACP turn whole, so the summary before its first request leaves every rule (D93)",
     async () => {
       const root = createIsolatedRoot("fx-acp-folder-edit-summary-");

@@ -4597,6 +4597,7 @@ test "each summary in a long turn keeps the edited project rules (D93)" {
     try std.testing.expectEqual(@as(usize, 1), countInstructionContaining(t3_sys.items, "ROOT_RULE_V2_MANDATORY_POLICY"));
     try std.testing.expectEqual(@as(usize, 0), countInstructionContaining(t3_sys.items, "ROOT_RULE_V3_AFTER_SECOND_SUMMARY"));
     try expectRulesOnTurnMessage(alloc, t3_body, "ROOT_RULE_V3_AFTER_SECOND_SUMMARY");
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, t3_body, "ROOT_RULE_V2_MANDATORY_POLICY"));
     try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, t3_body, "ROOT_RULE_V1_STALE"));
 }
 
