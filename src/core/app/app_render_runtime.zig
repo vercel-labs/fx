@@ -2361,7 +2361,7 @@ pub fn Runtime(comptime App: type) type {
             if (result.is_committed() and render_reconciliation.alternate_screen_owns_rendering) {
                 app.terminal.alternate_frame_layout =
                     render_engine.frame_layout.CommittedLayoutSnapshot.fromLayout(committed_layout);
-                // The full transcript and a menu on the alternate screen commit here, not in `commitSurfaceFooterFrame`.
+                // The full transcript commits here, not in `commitSurfaceFooterFrame`.
                 if (footer_measurement) |*measurement| surface_frame.noteShownSurface(presentation_shell, measurement.shown_surface);
             }
             if (result.is_committed()) {
