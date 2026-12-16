@@ -409,6 +409,8 @@ describe("toolbox", () => {
       fakeGatewayToolCall("search_all", "toolbox", { search: "review" }),
       fakeGatewayToolCall("search_server", "toolbox", { search: "echo", server: "fixture" }),
       fakeGatewayToolCall("list_server", "toolbox", { search: "", server: "fixture" }),
+      fakeGatewayToolCall("open_server", "toolbox", { open: "fixture" }),
+      fakeGatewayToolCall("open_builtin", "toolbox", { open: "monitor" }),
       fakeGatewayToolCall("open_skill", "toolbox", { open: "demo-review" }),
       fakeGatewayToolCall("open_skill_file", "toolbox", { open: "demo-review", resource: "SKILL.md" }),
       fakeGatewayFinalText("TOOLBOX_WORDS_DONE"),
@@ -423,9 +425,11 @@ describe("toolbox", () => {
     expect(rows).toEqual([
       "Searching skills and tools for review",
       "Searching fixture's tools for echo",
-      "Listing fixture's tools",
-      "Opening demo-review",
-      "Opening demo-review",
+      "Listing Fixture tools",
+      "Listing Fixture tools",
+      "Loading monitor tool",
+      "Loading skill demo-review",
+      "Loading skill demo-review",
     ]);
     expect(result.stderr.toLowerCase()).not.toContain("toolbox");
   }, 40_000);
@@ -448,7 +452,7 @@ describe("toolbox", () => {
     });
     expect(result.code).toBe(0);
     const rows = result.stderr.split("\n").filter((line) => line.trim().length > 0);
-    expect(rows).toEqual(["Opening Fixture to echo", "Using Fixture to echo", "Using Fixture to echo"]);
+    expect(rows).toEqual(["Loading Fixture echo tool", "Using Fixture to echo", "Using Fixture to echo"]);
     expect(result.stderr).not.toContain("mcp_");
 
     active.stop();
