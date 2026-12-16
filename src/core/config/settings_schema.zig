@@ -202,6 +202,8 @@ fn writeKey(jw: *std.json.Stringify, key: settings_keys.Key) !void {
 }
 
 fn writeGatewaySources(jw: *std.json.Stringify) !void {
+    try jw.objectField("maxProperties");
+    try jw.write(@as(usize, 2));
     try jw.objectField("oneOf");
     try jw.beginArray();
     try jw.write(.{ .required = &[_][]const u8{"key_file"}, .properties = .{ .base_url = .{ .pattern = gateway_endpoint.loopback_pattern } } });
@@ -399,6 +401,9 @@ test "the schema lists gateway_endpoint's members, their bounds and the required
     const required = object.get("required").?.array.items;
     try std.testing.expectEqual(@as(usize, 1), required.len);
     try std.testing.expectEqualStrings("base_url", required[0].string);
+    // A public URL rules out the loopback branch, even when both sources are present.
+    try std.testing.expect(object.contains("maxProperties"));
+    try std.testing.expectEqual(@as(i64, 2), object.get("maxProperties").?.integer);
     const sources = object.get("oneOf").?.array.items;
     try std.testing.expectEqual(@as(usize, 2), sources.len);
     try std.testing.expectEqualStrings("key_file", sources[0].object.get("required").?.array.items[0].string);
