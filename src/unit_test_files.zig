@@ -190,6 +190,7 @@ test {
     _ = @import("core/auth/session_presence.zig");
     _ = @import("core/auth/sign_in_trace.zig");
     _ = @import("core/auth/startup_credential_read.zig");
+    _ = @import("core/auth/store.zig");
     _ = @import("core/auth/subscription_logout.zig");
     _ = @import("core/auth/subscription_session.zig");
     _ = @import("core/child_env/child_env.zig");
@@ -585,6 +586,7 @@ test {
     _ = @import("core/shared/local_address.zig");
     _ = @import("core/shared/local_time.zig");
     _ = @import("core/shared/loop_job.zig");
+    _ = @import("core/shared/loop_trace.zig");
     _ = @import("core/shared/mem_utils.zig");
     _ = @import("core/shared/message.zig");
     _ = @import("core/shared/mod_program.zig");
@@ -661,6 +663,7 @@ test {
     _ = @import("core/subagent/usage_ledger.zig");
     _ = @import("core/talker/reply.zig");
     _ = @import("core/talker/request.zig");
+    _ = @import("core/talker/route.zig");
     _ = @import("core/talker/talker.zig");
     _ = @import("core/task_snapshot/task_snapshot.zig");
     _ = @import("core/team_readiness/team_readiness.zig");
@@ -784,6 +787,7 @@ test {
     _ = @import("gateway/request_deadlines.zig");
     _ = @import("gateway/responses_permission_reviewer.zig");
     _ = @import("gateway/responses_protocol.zig");
+    _ = @import("gateway/responses_test_server.zig");
     _ = @import("gateway/sse.zig");
     _ = @import("gateway/tool_call_ids.zig");
     _ = @import("gateway/vercel_failure_diagnostics.zig");

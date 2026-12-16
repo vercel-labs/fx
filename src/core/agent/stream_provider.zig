@@ -1029,8 +1029,9 @@ pub const Provider = struct {
     /// `provider_compaction_fn` answers true for every model whose
     /// compaction blocks it writes; unset, `bindsReasoning` reads that policy.
     binds_reasoning_fn: ?*const fn (model: []const u8) bool = null,
-    /// A reply's provider replay parts hold one compaction block.
-    holds_compaction_block_fn: ?*const fn (alloc: Allocator, parts_json: []const u8) bool = null,
+    /// A reply's provider replay parts, with its text, hold one whole
+    /// compaction block of the `expected` provider.
+    holds_compaction_block_fn: ?*const fn (alloc: Allocator, expected: model_capabilities.ProviderCompaction, parts_json: []const u8, text: []const u8) bool = null,
     /// `model` takes a change of reasoning effort as a message in the
     /// conversation through this provider (D106).
     effort_updates_fn: ?*const fn (model: []const u8) bool = null,
@@ -1061,9 +1062,9 @@ pub const Provider = struct {
         return self.providerCompaction(model) != null;
     }
 
-    pub fn holdsCompactionBlock(self: Provider, alloc: Allocator, parts_json: []const u8) bool {
+    pub fn holdsCompactionBlock(self: Provider, alloc: Allocator, expected: model_capabilities.ProviderCompaction, parts_json: []const u8, text: []const u8) bool {
         const holds = self.holds_compaction_block_fn orelse return false;
-        return holds(alloc, parts_json);
+        return holds(alloc, expected, parts_json, text);
     }
     /// Borrows unchanged payloads; projected payloads live in the caller's arena.
     pub fn projectReplay(self: Provider, arena: Allocator, replay: ?types.ProviderReplay, calls: []const types.ToolCall, text: bool, reasoning: bool) !?types.ProviderReplay {
