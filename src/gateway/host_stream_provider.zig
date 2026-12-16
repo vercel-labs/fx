@@ -1431,11 +1431,12 @@ test "a key quoted in a gateway error never reaches the failure detail" {
             .credential = .{ .direct = .{ .secret_bytes = key } },
             .expected = "rejected *****************",
         },
-        // A host-managed request carries no key here; the host masks its own.
+        // A host-managed request carries no key here, so only tokens of a
+        // known shape are masked, a bearer token among them.
         .{
             .body = "{\"detail\":\"bad credential Bearer " ++ key ++ "\"}",
             .credential = .host_managed,
-            .expected = "{\"detail\":\"bad credential Bearer " ++ key ++ "\"}",
+            .expected = "{\"detail\":\"bad credential [redacted]\"}",
         },
     };
     for (cases) |case| {
