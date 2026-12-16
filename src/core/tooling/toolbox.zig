@@ -232,6 +232,84 @@ pub fn carriedCall(arena: Allocator, name: []const u8, arguments_json: []const u
     return .{ .name = target.string, .arguments_json = arguments.written(), .arguments_from_text = from_text };
 }
 
+/// The name of the tool a call of `name` runs. A model can write spaces
+/// around a run's name, and `carriedCall` keeps them, so a host showing the
+/// carried call hands in such a name; the tool it runs is the same.
+pub fn runName(name: []const u8) []const u8 {
+    return std.mem.trim(u8, name, " \t\r\n");
+}
+
+/// Whether `name` names `tool`, with spaces around it or not (`runName`).
+pub fn namesTool(name: []const u8, tool: []const u8) bool {
+    return std.mem.eql(u8, runName(name), tool);
+}
+
+/// `isCall` for a name with spaces around it or not (`runName`).
+pub fn namesToolbox(name: []const u8) bool {
+    return isCall(runName(name));
+}
+
+/// The tool a toolbox call names as its run whose arguments can hold a URL
+/// that web_fetch reads: web_fetch itself, or toolbox, whose own run can
+/// carry a fetch.
+pub const FetchRun = enum { web_fetch, toolbox };
+
+/// What a call's arguments hold of a URL that web_fetch reads, the one rule
+/// for every place that shows or keeps them (R1.8): ACP, `fx ask`, Ctrl+O,
+/// and `/trace`.
+pub const FetchUrlHold = union(enum) {
+    /// None: a call of another tool, a toolbox open or search, or a toolbox
+    /// run that names another tool.
+    none,
+    /// A web_fetch call's own arguments.
+    fetch,
+    /// A toolbox run of a `FetchRun`, carried or refused: what shows does
+    /// not depend on whether toolbox runs it, since a refused run still
+    /// holds the URL the model wrote.
+    run: FetchRun,
+    /// May hold one where no reader can tell it: arguments that do not
+    /// parse, that are not an object, or that are too deep to walk
+    /// (`json_depth.stringify_max_depth`) and name no run that cannot fetch.
+    unread,
+};
+
+/// The `FetchUrlHold` of a call of `name` whose arguments parse as
+/// `value`, or do not parse when it is null. `too_deep` says whether they
+/// nest past `json_depth.stringify_max_depth`.
+pub fn fetchUrlHold(name: []const u8, value: ?std.json.Value, too_deep: bool) FetchUrlHold {
+    if (namesTool(name, "web_fetch")) {
+        const parsed = value orelse return .unread;
+        return if (too_deep or parsed != .object) .unread else .fetch;
+    }
+    if (!namesToolbox(name)) return .none;
+    const parsed = value orelse return .unread;
+    if (parsed != .object) return .unread;
+    const run = parsed.object.get("run") orelse return if (too_deep) .unread else .none;
+    if (run != .string) return if (too_deep) .unread else .none;
+    const fetch_run: FetchRun = if (namesTool(run.string, "web_fetch"))
+        .web_fetch
+    else if (namesToolbox(run.string))
+        .toolbox
+    else
+        return .none;
+    return if (too_deep) .unread else .{ .run = fetch_run };
+}
+
+/// Whether a call's arguments may hold a URL that web_fetch reads
+/// (`fetchUrlHold`). Only a toolbox call's arguments are parsed, and the
+/// parse needs no recursion, so arguments of any depth are safe here.
+pub fn mayHoldFetchUrl(alloc: Allocator, name: []const u8, arguments_json: []const u8) Allocator.Error!bool {
+    if (namesTool(name, "web_fetch")) return true;
+    if (!namesToolbox(name)) return false;
+    var parsed = std.json.parseFromSlice(std.json.Value, alloc, arguments_json, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return true,
+    };
+    defer parsed.deinit();
+    const too_deep = json_depth.exceedsDepth(arguments_json, json_depth.stringify_max_depth);
+    return fetchUrlHold(name, parsed.value, too_deep) != .none;
+}
+
 /// The alias of the MCP tool a call runs: its own name for a direct call,
 /// and the one a `toolbox {run}` carries. Null for any other call, an open
 /// or a search of an MCP tool included. Borrows `name` or `arena`.

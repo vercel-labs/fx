@@ -26,7 +26,10 @@ pub fn acpToolName(tool_name: []const u8) []const u8 {
     return if (tool_presentation.isProviderSearchAlias(tool_name)) "web_search" else tool_name;
 }
 
-pub fn mapToolKind(tool_name: []const u8) acp_types.ToolCallKind {
+/// The kind of a call of `name`, a carried toolbox run's with the spaces
+/// around its name too (`toolbox.runName`).
+pub fn mapToolKind(name: []const u8) acp_types.ToolCallKind {
+    const tool_name = toolbox.runName(name);
     if (tool_presentation.isProviderSearchAlias(tool_name)) return .search;
     if (std.mem.eql(u8, tool_name, "glob_files")) return .read;
     if (std.mem.eql(u8, tool_name, "grep_files")) return .search;
@@ -269,6 +272,25 @@ test "an editor's card of a toolbox run of web_fetch hides the URL's credentials
         errdefer std.debug.print("{s} shows {s}\n", .{ arguments, masked });
         try std.testing.expect(std.mem.find(u8, masked, "hunter2") == null);
         try std.testing.expect(std.mem.find(u8, masked, "example.com") != null);
+    }
+}
+
+test "an editor's card of a carried run whose name has spaces around it has the run's kind" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const Case = struct { run: []const u8, kind: acp_types.ToolCallKind };
+    const cases = [_]Case{
+        .{ .run = " web_fetch ", .kind = .fetch },
+        .{ .run = "\tread_file\n", .kind = .read },
+        .{ .run = " shell", .kind = .execute },
+    };
+    for (cases) |case| {
+        const arguments = try arena.print("{{\"run\":{f},\"arguments\":{{}}}}", .{std.json.fmt(case.run, .{})});
+        // `toolbox.carriedCall` keeps the spaces, so the card gets this name.
+        const shown = try shownCall(arena, .{ .id = "run", .name = "toolbox", .arguments_json = arguments });
+        try std.testing.expectEqualStrings(case.run, shown.name);
+        try std.testing.expectEqual(case.kind, mapToolKind(acpToolName(shown.name)));
     }
 }
 
