@@ -1475,7 +1475,7 @@ describe("fx ask with a deep updatedInput", () => {
 
   // read_file has no field "a", so its refusal of the hook's deep "a" shows
   // that the hook's input, and not the model's, reached the tool.
-  const HOOK_INPUT_REFUSED = "read_file has no field \"a\"; its fields are path, start_line, line_count";
+  const HOOK_INPUT_REFUSED = "read_file has no field \"a\"; its fields are path, start_line, line_count, for_edit";
 
   test("a toolbox run whose hook input nests 255 levels reaches read_file with the hook's input", async () => {
     const root = rootWithNoteAndOther(FITS_CARRIED);
