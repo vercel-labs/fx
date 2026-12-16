@@ -133,7 +133,8 @@ pub const RequestRecovery = struct {
     /// Set while the request waits to be sent again, for time or for the
     /// person, from the step that starts the wait to the one that ends it or
     /// `deinit` (`Config.resend_wait_flag`). It follows the state, not
-    /// `waitForSend`: the out-of-credits and daily-limit cards wait without it.
+    /// `waitForSend`, since the out-of-credits and daily-limit cards wait
+    /// without it.
     resend_wait_flag: ?*std.atomic.Value(bool) = null,
     /// Set by fx while the request waits for a sign-in. Asked about once a
     /// second; a new login answers the wait as the user's continue does.
@@ -449,7 +450,6 @@ pub const RequestRecovery = struct {
             self.record = record_before;
             self.record_own_resend = own_resend_before;
             self.record_written = written_before;
-            self.publishResendWaitLocked();
             debug_trace.eventf("recovery", "yield_close_failed", self.trace_ctx, "reason=clean_record_not_saved", .{});
             return false;
         }
@@ -480,7 +480,6 @@ pub const RequestRecovery = struct {
         self.record_own_resend = before.record_own_resend;
         self.record_written = false;
         self.closed = false;
-        self.publishResendWaitLocked();
         self.writeRecordLocked();
         if (!self.record_written) {
             self.closed = true;
@@ -509,7 +508,6 @@ pub const RequestRecovery = struct {
         self.record = before.record;
         self.record_written = false;
         self.closed = false;
-        self.publishResendWaitLocked();
         debug_trace.eventf("recovery", "reopened", self.trace_ctx, "reason=restart_cancelled_rebuild", .{});
     }
 
@@ -528,7 +526,6 @@ pub const RequestRecovery = struct {
         self.state = before.state;
         self.record = before.record;
         self.closed = false;
-        self.publishResendWaitLocked();
     }
 
     /// Whether this request's record is in the session log, so a turn
@@ -1022,7 +1019,11 @@ pub const RequestRecovery = struct {
         if (self.closed) return null;
         const now_ms = self.nowMs();
         const plan = recovery.step(&self.state, value, now_ms);
-        self.publishResendWaitLocked();
+        // Only a step changes the phase (a yield's restore puts back the phase
+        // it closed with), so the worker hears of every wait here. An exit
+        // during one then leaves the turn's start capture running until the
+        // turn saves it (D98, `WorkerRuntime.requestShutdown`, `leavesForExit`).
+        if (self.resend_wait_flag) |flag| flag.store(recovery.waitsToResend(&self.state), .seq_cst);
         // A failure, an answer or a cancel ends the latest send, and with it
         // a resend of fx's own that no send of the turn loop took.
         switch (value) {
@@ -1097,14 +1098,6 @@ pub const RequestRecovery = struct {
             },
         };
         return plan.send;
-    }
-
-    /// Tells the worker whether the request now waits to be sent again, so an
-    /// exit in that wait leaves the turn's start capture running until the
-    /// turn saves it (D98, `WorkerRuntime.requestShutdown`, `leavesForExit`).
-    fn publishResendWaitLocked(self: *RequestRecovery) void {
-        const flag = self.resend_wait_flag orelse return;
-        flag.store(recovery.waitsToResend(&self.state), .seq_cst);
     }
 
     /// Writes the newest save if the turn is on disk; otherwise it waits for
