@@ -182,6 +182,7 @@ const mcp_category_index = 8;
 const Summary = struct {
     total: usize = 0,
     categories: [category_labels.len]usize = @splat(0),
+    pending: usize = 0,
     failed: usize = 0,
     timed_out: usize = 0,
     denied: usize = 0,
@@ -189,6 +190,14 @@ const Summary = struct {
     completion_unreported: usize = 0,
     not_executed: usize = 0,
 };
+
+/// Whether a tool detail represents a pending local tool request whose
+/// execution has not started yet. Provider-executed tools (such as provider
+/// web search) run at the provider during the stream and carry
+/// `provider_executed = true`, so they are active rather than locally pending.
+fn isPendingRequest(record: *const ToolDetailRecord) bool {
+    return record.streaming and record.outcome == null and !record.provider_executed;
+}
 
 const PresentationGroup = struct {
     anchor_index: usize,
@@ -382,6 +391,10 @@ fn observeTool(summary: *Summary, detail: ?*const ToolDetailRecord) void {
             .completion_unreported => summary.completion_unreported += 1,
             .not_executed => summary.not_executed += 1,
         }
+        return;
+    }
+    if (isPendingRequest(record)) {
+        summary.pending += 1;
         return;
     }
     const process_failed = commandProcessFailed(record);
@@ -709,8 +722,9 @@ fn statusFilePath(record: *const ToolDetailRecord, phrase: []const u8) ?[]const 
         if (outcome != .completed) return null;
     } else if (storyHasArgs(record)) return null;
     const named = std.mem.trimEnd(u8, if (diffStatsSuffixStart(phrase)) |at| phrase[0..at] else phrase, " ");
-    const space = findByte(named, ' ') orelse return null;
-    const path = named[space + 1 ..];
+    const start: usize = if (std.mem.startsWith(u8, named, "Pending ")) "Pending ".len else 0;
+    const rel_space = findByte(named[start..], ' ') orelse return null;
+    const path = named[start + rel_space + 1 ..];
     if (std.Io.Dir.path.basename(path).len == 0) return null;
     return path;
 }
@@ -1069,6 +1083,7 @@ fn formatGroupSummary(alloc: std.mem.Allocator, summary: Summary) ![]u8 {
     try appendSegment(&out.writer, summary.failed, "failed");
     try appendSegment(&out.writer, summary.denied, "denied");
     try appendSegment(&out.writer, summary.cancelled, "cancelled");
+    try appendSegment(&out.writer, summary.pending, "pending");
     return out.toOwnedSlice();
 }
 
@@ -1722,6 +1737,8 @@ const StoryTally = struct {
     /// Calls that core counts as commands but that ran no shell command, such
     /// as a call to a tool fx no longer has.
     other_calls: usize = 0,
+    /// Pending local tool requests whose execution has not started yet.
+    pending: usize = 0,
 
     fn addDistinct(list: *std.ArrayList([]const u8), scratch: std.mem.Allocator, value: []const u8) !void {
         for (list.items) |existing| if (std.mem.eql(u8, existing, value)) return;
@@ -1746,6 +1763,10 @@ const StoryTally = struct {
     ) !void {
         const record = detail orelse return;
         if (record.fallback_disposition != null) return;
+        if (isPendingRequest(record)) {
+            self.pending += 1;
+            return;
+        }
         // A denied, cancelled, or deferred call did not run, so the story
         // does not count it as work.
         if (record.outcome) |outcome| switch (outcome) {
@@ -2034,6 +2055,7 @@ const SubagentRowTally = struct {
 
     fn note(self: *SubagentRowTally, scratch: std.mem.Allocator, rows: []const StoryRow) !void {
         for (rows) |*row| {
+            if (row.detail) |record| if (isPendingRequest(record)) continue;
             const deed = try subagentRowDeed(scratch, row) orelse continue;
             const running = row.detail.?.outcome == null;
             switch (deed) {
@@ -3017,6 +3039,7 @@ fn formatStoryHeader(scratch: std.mem.Allocator, tally: StoryTally, summary: Sum
     try lead.writer.writeAll("● ");
     var parts: std.ArrayList([]const u8) = .empty;
     var lead_says_failed = false;
+    var lead_says_pending = false;
     // The mark says how the commands ended, so it shows only beside them:
     // not when ", and more" folds them in.
     var mark_shown = true;
@@ -3040,6 +3063,9 @@ fn formatStoryHeader(scratch: std.mem.Allocator, tally: StoryTally, summary: Sum
         lead_says_failed = true;
     } else if (tally.deferred > 0) {
         try lead.writer.writeAll(std.mem.trimEnd(u8, types.context_deferred_tool_status_label, ":"));
+    } else if (tally.pending > 0) {
+        try writeCount(&lead.writer, "", tally.pending, pluralWord(tally.pending, " pending tool call", " pending tool calls"));
+        lead_says_pending = true;
     } else {
         return null;
     }
@@ -3059,8 +3085,9 @@ fn formatStoryHeader(scratch: std.mem.Allocator, tally: StoryTally, summary: Sum
     const last_failed: usize = if (tally.last_command_row_failed) 1 else 0;
     // A count that shows counts the last command's failure too, so it
     // matches the failed rows; a last failure alone shows only as the mark.
-    const states = try formatHeaderStates(scratch, if (failed > 0) failed + last_failed else 0, summary);
-    const states_without_mark = try formatHeaderStates(scratch, failed + last_failed, summary);
+    const pending_state = if (lead_says_pending) 0 else tally.pending;
+    const states = try formatHeaderStates(scratch, if (failed > 0) failed + last_failed else 0, pending_state, summary);
+    const states_without_mark = try formatHeaderStates(scratch, failed + last_failed, pending_state, summary);
     return .{
         .lead = lead.written(),
         .parts = parts.items,
@@ -3072,7 +3099,7 @@ fn formatStoryHeader(scratch: std.mem.Allocator, tally: StoryTally, summary: Sum
 }
 
 /// " · 1 failed · 2 denied" and the other states a header ends with.
-fn formatHeaderStates(scratch: std.mem.Allocator, failed: usize, summary: Summary) ![]const u8 {
+fn formatHeaderStates(scratch: std.mem.Allocator, failed: usize, pending: usize, summary: Summary) ![]const u8 {
     var out: std.Io.Writer.Allocating = .init(scratch);
     try appendSegment(&out.writer, failed, "failed");
     try appendSegment(&out.writer, summary.completion_unreported, "unreported");
@@ -3080,6 +3107,7 @@ fn formatHeaderStates(scratch: std.mem.Allocator, failed: usize, summary: Summar
     try appendSegment(&out.writer, summary.timed_out, "timed out");
     try appendSegment(&out.writer, summary.denied, "denied");
     try appendSegment(&out.writer, summary.cancelled, "cancelled");
+    try appendSegment(&out.writer, pending, "pending");
     return out.written();
 }
 
@@ -3445,22 +3473,12 @@ fn joinsByArgument(record: *const ToolDetailRecord) bool {
     return false;
 }
 
-/// Whether a streaming call's row would say nothing yet: its arguments
-/// still stream in, and its status is a bare verb, such as "Reading" or
-/// "Searching", with no target after it. A call that has started keeps its
-/// row, whatever its status says.
-fn saysNothingYet(scratch: std.mem.Allocator, entry: TranscriptEntry, record: *const ToolDetailRecord) !bool {
-    if (!record.streaming or record.outcome != null or storyHasArgs(record)) return false;
-    const phrase = std.mem.trim(u8, try entryStatus(scratch, entry) orelse return false, " ");
-    return phrase.len > 0 and std.mem.findScalar(u8, phrase, ' ') == null;
-}
-
 /// Whether a started call has not said what it does yet: its status is still
 /// the bare tool name, such as "edit_file" or "shell", that the transcript
 /// writes when a call starts (lifecycleStartLine in
 /// src/ui/transcript/runtime.zig), until core's first status line arrives.
 fn awaitsStatus(scratch: std.mem.Allocator, entry: TranscriptEntry, record: *const ToolDetailRecord) !bool {
-    if (record.outcome != null) return false;
+    if (record.outcome != null or isPendingRequest(record)) return false;
     const phrase = try entryStatus(scratch, entry) orelse return false;
     return std.mem.eql(u8, phrase, record.tool_name);
 }
@@ -3815,6 +3833,13 @@ fn subagentRowPhrase(scratch: std.mem.Allocator, phrase: []const u8, record: *co
 /// print, stays plain; only this row adds color.
 fn subagentRowPhraseParts(scratch: std.mem.Allocator, phrase: []const u8, record: *const ToolDetailRecord, started: bool) !?SubagentRowParts {
     if (!std.mem.eql(u8, record.tool_name, "subagent")) return null;
+    if (isPendingRequest(record)) {
+        const prefix = "Pending subagent ";
+        if (std.mem.startsWith(u8, phrase, prefix) and phrase.len > prefix.len) {
+            return .{ .before = prefix, .names = phrase[prefix.len..] };
+        }
+        return .{ .before = if (std.mem.eql(u8, phrase, record.tool_name)) "Pending subagent" else phrase };
+    }
     const lead = if (std.mem.find(u8, phrase, " · ")) |at| phrase[0..at] else phrase;
     if (lead.len == 0) return null;
     const action = storyArgString(scratch, record, "action");
@@ -4135,7 +4160,7 @@ fn savedOutputIdentity(
     if (!std.mem.eql(u8, record.tool_name, "read_tool_result")) return inner;
     const arguments_json = record.arguments_json orelse return inner;
     const shared = try sharedSavedOutputIdentity(scratch, try entryStatus(scratch, entry) orelse "", arguments_json, details, output_sources) orelse return inner;
-    if (cancelled) return .{ .key = try savedOutputRowTarget(scratch, shared) };
+    if (cancelled or isPendingRequest(record)) return .{ .key = try savedOutputRowTarget(scratch, shared) };
     return shared;
 }
 
@@ -4225,12 +4250,12 @@ const SavedReadWords = struct { verb: []const u8, target: []const u8 };
 /// words, and for arguments that name no request.
 fn savedReadWords(scratch: std.mem.Allocator, record: *const ToolDetailRecord) !?SavedReadWords {
     if (!std.mem.eql(u8, record.tool_name, "read_tool_result") or storyCallFailed(record)) return null;
-    const State = enum { running, done, cancelled };
+    const State = enum { pending, running, done, cancelled };
     const state: State = if (record.outcome) |outcome| switch (outcome) {
         .completed => .done,
         .cancelled => .cancelled,
         else => return null,
-    } else .running;
+    } else if (isPendingRequest(record)) .pending else .running;
     const parsed = std.json.parseFromSliceLeaky(std.json.Value, scratch, record.arguments_json orelse return null, .{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return null,
@@ -4238,6 +4263,12 @@ fn savedReadWords(scratch: std.mem.Allocator, record: *const ToolDetailRecord) !
     if (parsed != .object) return null;
     const words = read_tool_result_presentation.presentation(parsed.object) orelse return null;
     const verb = switch (state) {
+        .pending => if (std.mem.eql(u8, words.action_label, "Searching"))
+            "Pending search of"
+        else if (std.mem.eql(u8, words.action_label, "Reopening"))
+            "Pending reopen of"
+        else
+            "Pending read of",
         .running => words.action_label,
         .done => words.completed_action_label,
         .cancelled => cancelled_label,
@@ -4278,7 +4309,9 @@ fn savedOutputRowTarget(scratch: std.mem.Allocator, identity: StoryIdentity) ![]
 /// (`reopenedRowPhrase`). Null for any other row.
 fn savedReadRowPhrase(scratch: std.mem.Allocator, row: *const StoryRow) !?[]const u8 {
     const record = row.detail orelse return null;
-    if (try reopenedRowPhrase(scratch, row)) |phrase| return phrase;
+    if (!isPendingRequest(record)) {
+        if (try reopenedRowPhrase(scratch, row)) |phrase| return phrase;
+    }
     const words = try savedReadWords(scratch, record) orelse return null;
     const target = switch (row.identity.kind) {
         .more_output, .output_search => try savedOutputRowTarget(scratch, row.identity),
@@ -4972,24 +5005,41 @@ test "a search of a long command's saved output names the command by the short f
     }
 }
 
-test "a look into saved output has its finished row's words and name from the moment its arguments arrive" {
+test "a look into saved output shows pending rows while streaming and merges once running" {
     const alloc = std.testing.allocator;
-    // While the model streams the three calls in, core's rows name the
-    // handle, the first text in each call's arguments.
-    const streaming = [_]TranscriptEntry{
-        .{ .raw_bytes = .{ .id = 1, .bytes = "● Reading result-14acc.txt\n", .class = .tool_status } },
-        .{ .raw_bytes = .{ .id = 2, .bytes = "● Reading result-14acc.txt\n", .class = .tool_status } },
-        .{ .raw_bytes = .{ .id = 3, .bytes = "● Reading result-14acc.txt\n", .class = .tool_status } },
+    // While the model streams the three calls in, they stay distinct pending
+    // rows without claiming execution yet.
+    const pending = [_]TranscriptEntry{
+        .{ .raw_bytes = .{ .id = 1, .bytes = "● Pending output read result-14acc.txt\n", .class = .tool_status } },
+        .{ .raw_bytes = .{ .id = 2, .bytes = "● Pending output read result-14acc.txt\n", .class = .tool_status } },
+        .{ .raw_bytes = .{ .id = 3, .bytes = "● Pending output read result-14acc.txt\n", .class = .tool_status } },
     };
-    const details = [_]ToolDetailRecord{
+    const pending_details = [_]ToolDetailRecord{
         saved_page_for_test,
         savedSearchForTest(1, "npx", null),
         savedSearchForTest(2, " fx", null),
         savedSearchForTest(3, "terminal", null),
     };
-    const text = try groupTextForTest(alloc, &streaming, &details);
+    const pending_text = try groupTextForTest(alloc, &pending, &pending_details);
+    defer alloc.free(pending_text);
+    errdefer std.debug.print("pending:\n{s}\n", .{pending_text});
+    try std.testing.expectEqualStrings(
+        "● 3 pending tool calls\n├ Pending search of github.com output for \"npx\"\n├ Pending search of github.com output for \" fx\"\n└ Pending search of github.com output for \"terminal\"",
+        std.mem.trim(u8, pending_text, "\n"),
+    );
+
+    // Once execution starts (`streaming = false`), core's rows share one
+    // running row naming the source and each query.
+    const running = [_]TranscriptEntry{
+        .{ .raw_bytes = .{ .id = 1, .bytes = "● Reading result-14acc.txt\n", .class = .tool_status } },
+        .{ .raw_bytes = .{ .id = 2, .bytes = "● Reading result-14acc.txt\n", .class = .tool_status } },
+        .{ .raw_bytes = .{ .id = 3, .bytes = "● Reading result-14acc.txt\n", .class = .tool_status } },
+    };
+    var running_details = pending_details;
+    for (running_details[1..]) |*detail| detail.streaming = false;
+    const text = try groupTextForTest(alloc, &running, &running_details);
     defer alloc.free(text);
-    errdefer std.debug.print("streaming:\n{s}\n", .{text});
+    errdefer std.debug.print("running:\n{s}\n", .{text});
     try std.testing.expectEqualStrings("● Searching github.com output for \"npx\", \" fx\", \"terminal\"", std.mem.trim(u8, text, "\n"));
 
     // A command's output that no call in view saved, and a saved record.
@@ -5008,7 +5058,7 @@ test "a look into saved output has its finished row's words and name from the mo
         const entries = [_]TranscriptEntry{.{ .raw_bytes = .{ .id = 1, .bytes = case.phrase, .class = .tool_status } }};
         const case_details = [_]ToolDetailRecord{
             saved_page_for_test,
-            .{ .entry_id = 1, .tool_name = @constCast("read_tool_result"), .activity_kind = .read, .arguments_json = @constCast(case.arguments), .outcome = case.outcome, .streaming = case.outcome == null },
+            .{ .entry_id = 1, .tool_name = @constCast("read_tool_result"), .activity_kind = .read, .arguments_json = @constCast(case.arguments), .outcome = case.outcome, .streaming = false },
         };
         const row = try groupTextForTest(alloc, &entries, &case_details);
         defer alloc.free(row);
@@ -5362,9 +5412,11 @@ const fetch_host_separator = " · ";
 /// The verb a row's phrase opens with, such as "Fetched" or "Failed". Null
 /// for a phrase with nothing after its verb, or `fx ask`'s "Failed: …".
 fn phraseVerb(phrase: []const u8) ?[]const u8 {
-    const space = findByte(phrase, ' ') orelse return null;
-    if (space == 0 or space + 1 == phrase.len) return null;
-    for (phrase[0..space]) |byte| if (!std.ascii.isAlphabetic(byte)) return null;
+    const start: usize = if (std.mem.startsWith(u8, phrase, "Pending ")) "Pending ".len else 0;
+    const rel_space = findByte(phrase[start..], ' ') orelse return null;
+    const space = start + rel_space;
+    if (space == start or space + 1 == phrase.len) return null;
+    for (phrase[start..space]) |byte| if (!std.ascii.isAlphabetic(byte)) return null;
     return phrase[0..space];
 }
 
@@ -5647,9 +5699,9 @@ test "fetches from one host share a row that names each page once, and another h
             .rows = "● Fetching prompt-turn, slash-commands · agentclientprotocol.com",
         },
         .{
-            .entries = &.{ fetchEntryForTest(1, liveFetchStatusForTest(prompt_turn)), fetchEntryForTest(2, "● Fetching " ++ slash ++ "\n") },
+            .entries = &.{ fetchEntryForTest(1, liveFetchStatusForTest(prompt_turn)), fetchEntryForTest(2, "● Pending fetch " ++ slash ++ "\n") },
             .details = &.{ fetchDetailForTest(1, prompt_turn, .completed), streaming },
-            .rows = "● Fetching prompt-turn, slash-commands · agentclientprotocol.com",
+            .rows = "● Read a web page · 1 pending\n├ Fetched prompt-turn · agentclientprotocol.com\n└ Pending fetch slash-commands · agentclientprotocol.com",
         },
     };
     for (cases) |case| {
@@ -5834,7 +5886,9 @@ fn phrasePath(phrase: []const u8, path: []const u8, shown: []const u8) ?PhrasePa
 /// so the name has no link.
 fn pendingPathPhrase(scratch: std.mem.Allocator, phrase: []const u8, record: *const ToolDetailRecord) !?[]const u8 {
     if (record.outcome != null or storyHasArgs(record)) return null;
-    const space = findByte(phrase, ' ') orelse return null;
+    const start: usize = if (std.mem.startsWith(u8, phrase, "Pending ")) "Pending ".len else 0;
+    const rel_space = findByte(phrase[start..], ' ') orelse return null;
+    const space = start + rel_space;
     const path = phrase[space + 1 ..];
     if (findByte(path, '/') == null or std.Io.Dir.path.basename(path).len == 0) return null;
     var out: std.Io.Writer.Allocating = .init(scratch);
@@ -6391,6 +6445,7 @@ fn rowMcpAlias(scratch: std.mem.Allocator, row: *const StoryRow) ?[]const u8 {
 const mcp_row_verbs = [_][]const u8{
     tooling_presentation.mcp_used_label,
     tooling_presentation.mcp_using_label,
+    "Pending use",
     tooling_presentation.mcp_failed_label,
     tooling_presentation.mcp_cancelled_label,
 };
@@ -6933,33 +6988,32 @@ fn collectStoryRows(
         const shown = if (detail) |record| record.compact_row_shown else false;
         if (!shown) if (detail) |record| if (record.outcome == .deferred) continue;
         // A call that has not said what it does yet has no row, and the row
-        // it joins keeps its latest status until it does.
+        // it joins keeps its latest status until it does. Pending local tool
+        // requests always keep their own distinct row immediately.
         if (detail) |record| if (try awaitsStatus(scratch, entry, record)) {
             try unshown.put(scratch, entry_id, {});
             continue :calls;
         };
-        const identity = try reopenedRecordIdentity(scratch, detail, try savedOutputIdentity(scratch, entry, detail, details, output_sources, try streamingSubagentIdentity(scratch, entry, detail, try streamingToolboxIdentity(scratch, entry, detail, details, try statusFileIdentity(scratch, entry, detail, try fetchIdentity(scratch, entry, detail, try storyIdentity(scratch, detail)))))));
-        if (!shown) if (detail) |record| if (waitsForTarget(rows.items, record, identity)) {
+        const pending_request = if (detail) |record| isPendingRequest(record) else false;
+        const identity = if (pending_request)
+            try savedOutputIdentity(scratch, entry, detail, details, output_sources, .{})
+        else
+            try reopenedRecordIdentity(scratch, detail, try savedOutputIdentity(scratch, entry, detail, details, output_sources, try streamingSubagentIdentity(scratch, entry, detail, try streamingToolboxIdentity(scratch, entry, detail, details, try statusFileIdentity(scratch, entry, detail, try fetchIdentity(scratch, entry, detail, try storyIdentity(scratch, detail)))))));
+        if (!pending_request and !shown) if (detail) |record| if (waitsForTarget(rows.items, record, identity)) {
             try unshown.put(scratch, entry_id, {});
             continue;
         };
-        // A call whose arguments have not arrived yet waits in the row it
-        // will most likely join, and shows once they arrive.
-        if (!shown and identity.kind == .single) if (detail) |record| if (record.outcome == null and (!storyHasArgs(record) or joinsByArgument(record))) {
+        // A running call whose arguments have not arrived yet waits in the row
+        // it will most likely join. Pending requests keep distinct rows and
+        // never wait for arguments before showing.
+        if (!pending_request and !shown and identity.kind == .single) if (detail) |record| if (record.outcome == null and (!storyHasArgs(record) or joinsByArgument(record))) {
             if (try pendingCallRow(scratch, rows.items, entry, record) != null) continue :calls;
-            // With no row to wait in, a call that names nothing yet, a bare
-            // verb such as "Reading", has nothing to show: its row shows once
-            // its target or the call itself arrives.
-            if (try saysNothingYet(scratch, entry, record)) {
-                try unshown.put(scratch, entry_id, {});
-                continue :calls;
-            }
         };
 
         // A repeated command and a reopened record join only the row right
         // before them; the other kinds join the first row they share,
-        // wherever it is.
-        const candidates: []StoryRow = if (shown) &.{} else switch (identity.kind) {
+        // wherever it is. Pending requests stay separate until they execute.
+        const candidates: []StoryRow = if (shown or pending_request) &.{} else switch (identity.kind) {
             .single, .commands => rows.items[0..0],
             .command, .reopened => rows.items[rows.items.len -| 1..],
             else => rows.items,
@@ -6975,7 +7029,7 @@ fn collectStoryRows(
             // A run's record keeps its output but not the session it started,
             // so a session's first input or stop joins the run in the group
             // that still goes on, which is the one that started it.
-            if (!shown and identity.kind == .session) if (sessionRunRow(rows.items, detail.?)) |run_row| {
+            if (!pending_request and !shown and identity.kind == .session) if (sessionRunRow(rows.items, detail.?)) |run_row| {
                 // A row of several commands keeps naming their steps.
                 if (run_row.identity.kind == .commands) {
                     run_row.session = identity.key;
@@ -6986,7 +7040,7 @@ fn collectStoryRows(
             };
             // A different command right after one with the same label joins
             // its row as one more step.
-            if (!shown and identity.kind == .command and rows.items.len > 0) {
+            if (!pending_request and !shown and identity.kind == .command and rows.items.len > 0) {
                 const last = &rows.items[rows.items.len - 1];
                 if (try joinsCommandRow(scratch, last, entry, detail)) {
                     if (last.identity.kind == .command) {
@@ -7098,6 +7152,7 @@ const repeat_key_cols = std.math.maxInt(u16);
 /// keeps its own, including failures, retries and background sessions.
 fn repeatKey(scratch: std.mem.Allocator, row: *const StoryRow) !?[]const u8 {
     const record = row.detail orelse return null;
+    if (isPendingRequest(record)) return null;
     if (record.activity_kind == .subagent and (!isSubagentMessage(scratch, record) or subagentStatusContinuation(row.entry, record) != null)) return null;
     switch (row.identity.kind) {
         // Reopened records share a row only when one comes right after the
@@ -7312,10 +7367,22 @@ fn storyRowText(scratch: std.mem.Allocator, row: *const StoryRow, style: Summary
         return .{ .display = try std.mem.concat(scratch, u8, &.{ display, note }), .body = display, .suffix = note };
     }
     const merged_read = row.identity.kind == .read and row.count > 1;
-    const status_phrase = if (merged_read)
+    const raw_status_phrase = if (merged_read)
         try std.mem.concat(scratch, u8, &.{ "Read ", try terminalSafeText(scratch, row.identity.key) })
     else
         try entryStatus(scratch, row.entry) orelse if (row.detail) |record| record.tool_name else "tool activity";
+    const status_phrase = if (row.detail) |record|
+        if (isPendingRequest(record) and std.mem.eql(u8, raw_status_phrase, record.tool_name))
+            tooling_presentation.pendingActionLabel(
+                record.tool_name,
+                record.activity_kind,
+                record.provider_executed,
+                null,
+            )
+        else
+            raw_status_phrase
+    else
+        raw_status_phrase;
     // A shell call that never ran says so by its command's steps, like any
     // call the model got wrong, and leaves why to Ctrl+O, unless the turn
     // ended on it, as for any failure a turn ends on.
@@ -8263,9 +8330,10 @@ fn writeGroupBlock(
     }
     try tally.subagent_rows.note(scratch, rows.items);
     try countWaitMessages(scratch, entries, rows.items, wait_messages, counted_messages);
-    for (rows.items) |*row| {
+    const last_status_index = if (status_indices.len > 0) std.mem.max(usize, status_indices) else 0;
+    for (rows.items, 0..) |*row, row_index| {
         if (!storyCallFailed(row.detail)) continue;
-        row.ends_turn = callEndsTurn(entries, row.status_index);
+        row.ends_turn = row_index + 1 == rows.items.len and callEndsTurn(entries, last_status_index);
         if (row.ends_turn and (!isShellCommandCall(scratch, row.detail.?) or shellCallNeverRan(scratch, row.detail.?))) tally.turn_ending_failures += 1;
     }
     var last_command_row: ?usize = null;
@@ -10048,6 +10116,7 @@ fn fewerStepPhrases(scratch: std.mem.Allocator, shown: []const u8, full_phrase: 
 /// recorded. Mirrors the terminal-outcome labels composed in
 /// tool_admission.permissionDeniedStatusLabel and the lifecycle rows.
 const known_multiword_labels = [_][]const u8{
+    "Pending command",
     "Denied by auto agent",
     "Review evidence incomplete",
     "Permission required",
@@ -10561,12 +10630,35 @@ fn groupedCallRightBefore(entries: []const TranscriptEntry, details: []const Too
     return null;
 }
 
-fn statusIndexLessThan(
+const StatusSortContext = struct {
     entries: []const TranscriptEntry,
+    details: []const ToolDetailRecord,
+    detail_indices: *const std.AutoHashMapUnmanaged(u32, usize),
+    by_entry_id: bool,
+};
+
+fn compareStepOrder(context: StatusSortContext, lhs_id: u32, rhs_id: u32) ?bool {
+    const lhs_detail = detailForEntry(context.details, context.detail_indices, lhs_id, null) orelse return null;
+    const rhs_detail = detailForEntry(context.details, context.detail_indices, rhs_id, null) orelse return null;
+    const lhs_lifecycle = lhs_detail.lifecycle_id orelse return null;
+    const rhs_lifecycle = rhs_detail.lifecycle_id orelse return null;
+    if (lhs_lifecycle.turn_id != rhs_lifecycle.turn_id) return null;
+    const lhs_order = lhs_detail.step_order orelse return null;
+    const rhs_order = rhs_detail.step_order orelse return null;
+    if (lhs_order.step_id != rhs_order.step_id) return lhs_order.step_id < rhs_order.step_id;
+    if (lhs_order.ordinal != rhs_order.ordinal) return lhs_order.ordinal < rhs_order.ordinal;
+    return null;
+}
+
+fn statusIndexLessThan(
+    context: StatusSortContext,
     lhs: usize,
     rhs: usize,
 ) bool {
-    return toolStatusEntryId(entries[lhs]).? < toolStatusEntryId(entries[rhs]).?;
+    const lhs_id = toolStatusEntryId(context.entries[lhs]).?;
+    const rhs_id = toolStatusEntryId(context.entries[rhs]).?;
+    if (compareStepOrder(context, lhs_id, rhs_id)) |ordered| return ordered;
+    return if (context.by_entry_id) lhs_id < rhs_id else lhs < rhs;
 }
 
 fn hideAttachedRows(
@@ -11103,12 +11195,24 @@ fn fillProjection(
         observeTool(&group.summary, detail);
         presentation_group_indices[entry_index] = group_index;
     }
+    const group_sort_ctx = StatusSortContext{
+        .entries = entries,
+        .details = details,
+        .detail_indices = detail_indices,
+        .by_entry_id = true,
+    };
+    const adjacent_sort_ctx = StatusSortContext{
+        .entries = entries,
+        .details = details,
+        .detail_indices = detail_indices,
+        .by_entry_id = false,
+    };
     for (presentation_groups.items) |*group| {
         try build_checkpoint.tick(checkpoint);
         sort_utils.sort(
             usize,
             group.status_indices.items,
-            entries,
+            group_sort_ctx,
             statusIndexLessThan,
         );
     }
@@ -11158,6 +11262,12 @@ fn fillProjection(
                 if (!isAttachedEntry(entries[expanded_index]) and
                     !isTransparentCompactEntry(entries[expanded_index])) break;
             }
+            sort_utils.sort(
+                usize,
+                status_indices.items,
+                adjacent_sort_ctx,
+                statusIndexLessThan,
+            );
             try installExpandedGroup(
                 alloc,
                 projection,
@@ -11285,6 +11395,12 @@ fn fillProjection(
         var wait_messages: std.ArrayList(usize) = .empty;
         defer wait_messages.deinit(alloc);
         try joinWaitChain(alloc, projection, entries, details, detail_indices, presentation_group_indices, presentation_groups.items, &status_indices, &summary, &wait_messages);
+        sort_utils.sort(
+            usize,
+            status_indices.items,
+            adjacent_sort_ctx,
+            statusIndexLessThan,
+        );
         const counted_messages = try alloc.alloc(bool, wait_messages.items.len);
         defer alloc.free(counted_messages);
         @memset(counted_messages, false);
@@ -15135,13 +15251,13 @@ test "input to a running session and its stop are not new commands" {
     try std.testing.expect(std.mem.endsWith(u8, follow_bytes, " · 2 calls ✓") or std.mem.endsWith(u8, follow_bytes, " · 2 calls"));
 }
 
-test "compact tool rows wait for a repeat's target before drawing a separate row" {
+test "compact tool rows show pending repeats immediately as distinct pending rows" {
     const alloc = std.testing.allocator;
-    const Case = struct { tool: []const u8, kind: types.ToolActivityKind, args: []const u8, done: []const u8, pending: []const u8 };
+    const Case = struct { tool: []const u8, kind: types.ToolActivityKind, args: []const u8, done: []const u8, pending: []const u8, want_pending_row: []const u8 };
     for ([_]Case{
-        .{ .tool = "toolbox", .kind = .mcp, .args = "{\"run\":\"mcp_fixture_echo\"}", .done = "● Used Fixture to echo", .pending = "● Using an MCP tool" },
-        .{ .tool = "read_tool_result", .kind = .read, .args = "{\"handle\":\"T1\"}", .done = "● Reopened an earlier tool call", .pending = "● Reopening an earlier tool call" },
-        .{ .tool = "toolbox", .kind = .open, .args = "{\"open\":\"monitor\"}", .done = "● Opened monitor", .pending = "● Opening monitor" },
+        .{ .tool = "toolbox", .kind = .mcp, .args = "{\"run\":\"mcp_fixture_echo\"}", .done = "● Used Fixture to echo", .pending = "● Pending use an MCP tool", .want_pending_row = "└ Pending use an MCP tool" },
+        .{ .tool = "read_tool_result", .kind = .read, .args = "{\"handle\":\"T1\"}", .done = "● Reopened an earlier tool call", .pending = "● Pending output read", .want_pending_row = "└ Pending output read" },
+        .{ .tool = "toolbox", .kind = .open, .args = "{\"open\":\"monitor\"}", .done = "● Opened monitor", .pending = "● Pending open monitor", .want_pending_row = "└ Pending open monitor" },
     }) |case| {
         const entries = [_]TranscriptEntry{
             .{ .raw_bytes = .{ .id = 1, .class = .tool_status, .bytes = case.done } },
@@ -15151,11 +15267,10 @@ test "compact tool rows wait for a repeat's target before drawing a separate row
             .{ .entry_id = 1, .tool_name = @constCast(case.tool), .activity_kind = case.kind, .arguments_json = @constCast(case.args), .outcome = .completed },
             .{ .entry_id = 2, .tool_name = @constCast(case.tool), .activity_kind = case.kind, .streaming = true },
         };
-        const before = try groupTextForTest(alloc, entries[0..1], details[0..1]);
-        defer alloc.free(before);
         const pending = try groupTextForTest(alloc, &entries, &details);
         defer alloc.free(pending);
-        try std.testing.expectEqualStrings(before, pending);
+        try std.testing.expect(std.mem.find(u8, pending, "· 1 pending") != null);
+        try std.testing.expect(std.mem.find(u8, pending, case.want_pending_row) != null);
     }
 }
 
@@ -15585,13 +15700,21 @@ test "a repeat after a read updates the first command row while running and afte
     details[2].command_display = @constCast("sh check.sh");
     details[2].command_process_presentation = null;
     details[2].outcome = null;
-    for ([_]bool{ true, false }) |streaming| {
-        details[2].streaming = streaming;
-        const live = try groupTextForTest(alloc, &entries, &details);
-        defer alloc.free(live);
-        try std.testing.expectEqualStrings("├ Running sh check.sh · 2 calls\n└ Read a.txt", childLinesForTest(live));
-        try std.testing.expect(std.mem.find(u8, live, "✓") == null);
-    }
+    // While pending (streaming), the repeat keeps its own pending row.
+    entries[2].raw_bytes.bytes = "● Pending command sh check.sh\n";
+    details[2].streaming = true;
+    const pending = try groupTextForTest(alloc, &entries, &details);
+    defer alloc.free(pending);
+    try std.testing.expectEqualStrings("├ Ran sh check.sh\n├ Read a.txt\n└ Pending command sh check.sh", childLinesForTest(pending));
+    try std.testing.expect(std.mem.find(u8, pending, "· 1 pending") != null);
+
+    // Once running (streaming = false), it updates the earlier command row in place.
+    entries[2].raw_bytes.bytes = "● Running sh check.sh\n";
+    details[2].streaming = false;
+    const live = try groupTextForTest(alloc, &entries, &details);
+    defer alloc.free(live);
+    try std.testing.expectEqualStrings("├ Running sh check.sh · 2 calls\n└ Read a.txt", childLinesForTest(live));
+    try std.testing.expect(std.mem.find(u8, live, "✓") == null);
     entries[2].raw_bytes.bytes = "● Ran sh check.sh\n";
     details[2].outcome = .completed;
     details[2].command_process_presentation = .{ .exit_code = 0 };
@@ -17776,29 +17899,24 @@ test "a running search or edit without the argument its row needs waits in its t
     }
 }
 
-test "a running call that names nothing yet shows no row until it does" {
+test "a pending call shows immediately before its target arrives and updates in place" {
     const alloc = std.testing.allocator;
-    // A streaming call's record has no arguments yet, only its status. A
-    // lone read that names no file yet shows nothing, not a bare verb.
+    // A lone pending read before its target arrives shows immediately.
     {
         const entries = [_]TranscriptEntry{
-            .{ .raw_bytes = .{ .id = 1, .bytes = "● Reading\n", .class = .tool_status } },
+            .{ .raw_bytes = .{ .id = 1, .bytes = "● Pending read\n", .class = .tool_status } },
         };
         const details = [_]ToolDetailRecord{
             .{ .entry_id = 1, .tool_name = @constCast("read_file"), .activity_kind = .read, .streaming = true },
         };
-        var projection = try build(alloc, &entries, &details, 120);
-        defer projection.deinit(alloc);
-        errdefer switch (projection.entry_actions.items[0]) {
-            .override => |override| std.debug.print("lone read override: {s}\n", .{override.bytes}),
-            else => |action| std.debug.print("lone read action: {s}\n", .{@tagName(action)}),
-        };
-        try std.testing.expect(projection.entry_actions.items[0] == .hide);
+        const text = try groupTextForTest(alloc, &entries, &details);
+        defer alloc.free(text);
+        try std.testing.expectEqualStrings("● Pending read", std.mem.trim(u8, text, "\n"));
     }
-    // Once its status names the file, its row shows.
+    // Once its status names the file, its row updates in place.
     {
         const entries = [_]TranscriptEntry{
-            .{ .raw_bytes = .{ .id = 1, .bytes = "● Reading a.md\n", .class = .tool_status } },
+            .{ .raw_bytes = .{ .id = 1, .bytes = "● Pending read a.md\n", .class = .tool_status } },
         };
         const details = [_]ToolDetailRecord{
             .{ .entry_id = 1, .tool_name = @constCast("read_file"), .activity_kind = .read, .streaming = true },
@@ -17806,7 +17924,7 @@ test "a running call that names nothing yet shows no row until it does" {
         const text = try groupTextForTest(alloc, &entries, &details);
         defer alloc.free(text);
         errdefer std.debug.print("named:\n{s}\n", .{text});
-        try std.testing.expect(std.mem.find(u8, text, "Reading a.md") != null);
+        try std.testing.expect(std.mem.find(u8, text, "Pending read a.md") != null);
     }
     // A call that has started keeps its row, even with a bare status.
     {
@@ -17821,13 +17939,13 @@ test "a running call that names nothing yet shows no row until it does" {
         errdefer std.debug.print("started:\n{s}\n", .{text});
         try std.testing.expect(std.mem.find(u8, text, "Writing") != null);
     }
-    // After a read, a search and a command that name nothing yet add no row
-    // and nothing to the header.
+    // After a read, pending search and command calls show distinct pending rows
+    // and count as pending in the header without claiming they ran.
     {
         const entries = [_]TranscriptEntry{
             .{ .raw_bytes = .{ .id = 1, .bytes = "● Read /w/a.zig\n", .class = .tool_status } },
-            .{ .raw_bytes = .{ .id = 2, .bytes = "● Searching\n", .class = .tool_status } },
-            .{ .raw_bytes = .{ .id = 3, .bytes = "● Running\n", .class = .tool_status } },
+            .{ .raw_bytes = .{ .id = 2, .bytes = "● Pending search\n", .class = .tool_status } },
+            .{ .raw_bytes = .{ .id = 3, .bytes = "● Pending command\n", .class = .tool_status } },
         };
         const details = [_]ToolDetailRecord{
             .{ .entry_id = 1, .tool_name = @constCast("read_file"), .activity_kind = .read, .arguments_json = @constCast("{\"path\":\"/w/a.zig\"}"), .outcome = .completed },
@@ -17837,12 +17955,10 @@ test "a running call that names nothing yet shows no row until it does" {
         const text = try groupTextForTest(alloc, &entries, &details);
         defer alloc.free(text);
         errdefer std.debug.print("after a read:\n{s}\n", .{text});
-        try std.testing.expect(std.mem.find(u8, text, "Searching") == null);
-        try std.testing.expect(std.mem.find(u8, text, "Running") == null);
-        try std.testing.expect(std.mem.find(u8, text, "earch") == null);
-        try std.testing.expect(std.mem.find(u8, text, "command") == null);
-        try std.testing.expect(std.mem.find(u8, text, "Read a.zig") != null);
-        try std.testing.expect(std.mem.findScalar(u8, std.mem.trim(u8, text, "\n"), '\n') == null);
+        try std.testing.expectEqualStrings(
+            "● Read a file · 2 pending\n├ Read a.zig\n├ Pending search\n└ Pending command",
+            std.mem.trim(u8, text, "\n"),
+        );
     }
 }
 
@@ -18009,20 +18125,36 @@ test "a subagent call whose arguments are still coming waits in the latest subag
         try std.testing.expect(std.mem.find(u8, text, "Managing") == null);
         try std.testing.expect(std.mem.findScalar(u8, std.mem.trim(u8, text, "\n"), '\n') == null);
     }
-    // Once its arguments end, the call joins the status row while core still
-    // says "Managing", until the call runs; the row says what it does.
-    for ([_]bool{ true, false }) |streaming| {
+    // While pending (streaming), a second status check shows its own pending
+    // row without claiming it started running.
+    {
+        const entries = [_]TranscriptEntry{
+            .{ .raw_bytes = .{ .id = 1, .bytes = "● checked subagents\n", .class = .tool_status } },
+            .{ .raw_bytes = .{ .id = 2, .bytes = "● Pending subagent\n", .class = .tool_status } },
+        };
+        const details = [_]ToolDetailRecord{
+            .{ .entry_id = 1, .tool_name = @constCast("subagent"), .activity_kind = .subagent, .arguments_json = @constCast("{\"action\":\"status\"}"), .outcome = .completed },
+            .{ .entry_id = 2, .tool_name = @constCast("subagent"), .activity_kind = .subagent, .arguments_json = @constCast("{\"action\":\"status\"}"), .streaming = true },
+        };
+        const text = try groupTextForTest(alloc, &entries, &details);
+        defer alloc.free(text);
+        try std.testing.expect(std.mem.find(u8, text, "· 1 pending") != null);
+        try std.testing.expect(std.mem.find(u8, text, "└ Pending subagent") != null);
+        try std.testing.expect(std.mem.find(u8, text, "Checking subagents") == null);
+    }
+    // Once running (`streaming = false`), the call joins the status row while
+    // core still says "Managing" and reads "Checking subagents".
+    {
         const entries = [_]TranscriptEntry{
             .{ .raw_bytes = .{ .id = 1, .bytes = "● checked subagents\n", .class = .tool_status } },
             .{ .raw_bytes = .{ .id = 2, .bytes = "● Managing\n", .class = .tool_status } },
         };
         const details = [_]ToolDetailRecord{
             .{ .entry_id = 1, .tool_name = @constCast("subagent"), .activity_kind = .subagent, .arguments_json = @constCast("{\"action\":\"status\"}"), .outcome = .completed },
-            .{ .entry_id = 2, .tool_name = @constCast("subagent"), .activity_kind = .subagent, .arguments_json = @constCast("{\"action\":\"status\"}"), .streaming = streaming },
+            .{ .entry_id = 2, .tool_name = @constCast("subagent"), .activity_kind = .subagent, .arguments_json = @constCast("{\"action\":\"status\"}"), .streaming = false },
         };
         const text = try groupTextForTest(alloc, &entries, &details);
         defer alloc.free(text);
-        errdefer std.debug.print("arguments ended (streaming {}):\n{s}\n", .{ streaming, text });
         try std.testing.expect(std.mem.find(u8, text, "Managing") == null);
         try std.testing.expect(std.mem.find(u8, text, "● Checking subagents") != null);
     }
@@ -19182,4 +19314,159 @@ test "a pending key stops the expanded overrides while they wrap a long row or m
         try std.testing.expectError(error.InputPending, stopped);
         try std.testing.expectEqual(@as(usize, 1), probe.polls);
     }
+}
+
+test "pending tool requests show distinct pending rows immediately without claiming execution or completion" {
+    const alloc = std.testing.allocator;
+    // A lone pending read before arguments arrive shows immediately.
+    {
+        const entries = [_]TranscriptEntry{
+            .{ .raw_bytes = .{ .id = 1, .bytes = "● Pending read\n", .class = .tool_status } },
+        };
+        const details = [_]ToolDetailRecord{
+            .{ .entry_id = 1, .tool_name = @constCast("read_file"), .activity_kind = .read, .streaming = true },
+        };
+        const text = try groupTextForTest(alloc, &entries, &details);
+        defer alloc.free(text);
+        try std.testing.expectEqualStrings("● Pending read", std.mem.trim(u8, text, "\n"));
+    }
+    // A bare provisional tool_name before its progress line arrives still shows a safe pending row.
+    {
+        const entries = [_]TranscriptEntry{
+            .{ .raw_bytes = .{ .id = 1, .bytes = "● write_file\x1b[0m\n", .class = .tool_status } },
+        };
+        const details = [_]ToolDetailRecord{
+            .{ .entry_id = 1, .tool_name = @constCast("write_file"), .activity_kind = .write, .streaming = true },
+        };
+        const text = try groupTextForTest(alloc, &entries, &details);
+        defer alloc.free(text);
+        try std.testing.expectEqualStrings("● Pending write", std.mem.trim(u8, text, "\n"));
+    }
+    // Two pending calls of the same tool stay distinct and never claim completion.
+    {
+        const entries = [_]TranscriptEntry{
+            .{ .raw_bytes = .{ .id = 1, .bytes = "● Pending read /w/a.md\n", .class = .tool_status } },
+            .{ .raw_bytes = .{ .id = 2, .bytes = "● Pending read /w/b.md\n", .class = .tool_status } },
+        };
+        const details = [_]ToolDetailRecord{
+            .{ .entry_id = 1, .tool_name = @constCast("read_file"), .activity_kind = .read, .arguments_json = @constCast("{\"path\":\"/w/a.md\"}"), .streaming = true },
+            .{ .entry_id = 2, .tool_name = @constCast("read_file"), .activity_kind = .read, .arguments_json = @constCast("{\"path\":\"/w/b.md\"}"), .streaming = true },
+        };
+        const text = try groupTextForTest(alloc, &entries, &details);
+        defer alloc.free(text);
+        errdefer std.debug.print("two pending reads:\n{s}\n", .{text});
+        try std.testing.expectEqualStrings(
+            "● 2 pending tool calls\n├ Pending read a.md\n└ Pending read b.md",
+            std.mem.trim(u8, text, "\n"),
+        );
+    }
+    // Three distinct pending calls (write, read, search) show pending header and rows without execution claims.
+    {
+        const entries = [_]TranscriptEntry{
+            .{ .raw_bytes = .{ .id = 1, .bytes = "● Pending write /w/out.txt\n", .class = .tool_status } },
+            .{ .raw_bytes = .{ .id = 2, .bytes = "● Pending read /w/README.md\n", .class = .tool_status } },
+            .{ .raw_bytes = .{ .id = 3, .bytes = "● Pending search\n", .class = .tool_status } },
+        };
+        const details = [_]ToolDetailRecord{
+            .{ .entry_id = 1, .tool_name = @constCast("write_file"), .activity_kind = .write, .streaming = true },
+            .{ .entry_id = 2, .tool_name = @constCast("read_file"), .activity_kind = .read, .streaming = true },
+            .{ .entry_id = 3, .tool_name = @constCast("grep_files"), .activity_kind = .read, .streaming = true },
+        };
+        const text = try groupTextForTest(alloc, &entries, &details);
+        defer alloc.free(text);
+        errdefer std.debug.print("three pending:\n{s}\n", .{text});
+        try std.testing.expectEqualStrings(
+            "● 3 pending tool calls\n├ Pending write out.txt\n├ Pending read README.md\n└ Pending search",
+            std.mem.trim(u8, text, "\n"),
+        );
+    }
+    // A completed read followed by pending search and pending command preserves completed work and shows pending rows.
+    {
+        const entries = [_]TranscriptEntry{
+            .{ .raw_bytes = .{ .id = 1, .bytes = "● Read /w/a.zig\n", .class = .tool_status } },
+            .{ .raw_bytes = .{ .id = 2, .bytes = "● Pending search\n", .class = .tool_status } },
+            .{ .raw_bytes = .{ .id = 3, .bytes = "● Pending command\n", .class = .tool_status } },
+        };
+        const details = [_]ToolDetailRecord{
+            .{ .entry_id = 1, .tool_name = @constCast("read_file"), .activity_kind = .read, .arguments_json = @constCast("{\"path\":\"/w/a.zig\"}"), .outcome = .completed },
+            .{ .entry_id = 2, .tool_name = @constCast("grep_files"), .activity_kind = .read, .streaming = true },
+            .{ .entry_id = 3, .tool_name = @constCast("shell"), .activity_kind = .command, .streaming = true },
+        };
+        const text = try groupTextForTest(alloc, &entries, &details);
+        defer alloc.free(text);
+        errdefer std.debug.print("mixed:\n{s}\n", .{text});
+        try std.testing.expectEqualStrings(
+            "● Read a file · 2 pending\n├ Read a.zig\n├ Pending search\n└ Pending command",
+            std.mem.trim(u8, text, "\n"),
+        );
+    }
+}
+
+test "pending request classification checks provider_executed rather than tool name alone" {
+    const alloc = std.testing.allocator;
+    // A local/unexecuted web_search (provider_executed = false) stays pending.
+    {
+        const entries = [_]TranscriptEntry{
+            .{ .raw_bytes = .{ .id = 1, .bytes = "● web_search\x1b[0m\n", .class = .tool_status } },
+        };
+        const details = [_]ToolDetailRecord{
+            .{ .entry_id = 1, .tool_name = @constCast("web_search"), .activity_kind = .read, .streaming = true, .provider_executed = false },
+        };
+        const text = try groupTextForTest(alloc, &entries, &details);
+        defer alloc.free(text);
+        try std.testing.expectEqualStrings("● Pending web search", std.mem.trim(u8, text, "\n"));
+    }
+    // A provider-executed web_search (provider_executed = true) is active rather than locally pending.
+    {
+        const entries = [_]TranscriptEntry{
+            .{ .raw_bytes = .{ .id = 1, .bytes = "● Searching zig 0.17\x1b[0m\n", .class = .tool_status } },
+        };
+        const details = [_]ToolDetailRecord{
+            .{ .entry_id = 1, .tool_name = @constCast("web_search"), .activity_kind = .read, .arguments_json = @constCast("{\"query\":\"zig 0.17\"}"), .streaming = true, .provider_executed = true },
+        };
+        const text = try groupTextForTest(alloc, &entries, &details);
+        defer alloc.free(text);
+        try std.testing.expectEqualStrings("● Searching the web for zig 0.17", std.mem.trim(u8, text, "\n"));
+    }
+}
+
+test "reserved step_order keeps an earlier non-provisional call ahead of a later provisional call" {
+    const alloc = std.testing.allocator;
+    // Call 1 (shell) created a provisional entry_id=1 before finish; Call 0
+    // (unknown tool) created entry_id=2 after finish. Their step_order (0 < 1)
+    // restores model call order in the compact group without marking Call 0 as
+    // ending the turn.
+    const entries = [_]TranscriptEntry{
+        .{ .raw_bytes = .{ .id = 1, .bytes = "● Ran printf ok\n", .class = .tool_status } },
+        .{ .raw_bytes = .{ .id = 2, .bytes = "● Failed mcp__missing__probe\n", .class = .tool_status } },
+        .{ .raw_bytes = .{ .id = 3, .bytes = "  1s\n", .class = .turn_summary } },
+    };
+    const details = [_]ToolDetailRecord{
+        .{
+            .entry_id = 1,
+            .tool_name = @constCast("shell"),
+            .activity_kind = .command,
+            .arguments_json = @constCast("{\"action\":\"run\",\"command\":\"printf ok\"}"),
+            .outcome = .completed,
+            .lifecycle_id = .{ .turn_id = 1, .call_id = @constCast("shell_1") },
+            .step_order = .{ .step_id = 1, .ordinal = 1 },
+        },
+        .{
+            .entry_id = 2,
+            .tool_name = @constCast("mcp__missing__probe"),
+            .activity_kind = .mcp,
+            .arguments_json = @constCast("{}"),
+            .outcome = .failed,
+            .failure_reason = @constCast("fx can't find an MCP tool"),
+            .lifecycle_id = .{ .turn_id = 1, .call_id = @constCast("unknown_0") },
+            .step_order = .{ .step_id = 1, .ordinal = 0 },
+        },
+    };
+    const text = try groupTextForTest(alloc, &entries, &details);
+    defer alloc.free(text);
+    try std.testing.expect(std.mem.startsWith(
+        u8,
+        std.mem.trim(u8, text, "\n"),
+        "● Ran a command ✓\n├ Couldn't run mcp__missing__probe\n└ Ran printf ok",
+    ));
 }

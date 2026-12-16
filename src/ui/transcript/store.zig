@@ -2255,6 +2255,8 @@ pub fn cloneToolDetailForSnapshot(alloc: Allocator, source: ToolDetailRecord) !T
         .command_process_presentation = source.command_process_presentation,
         .outcome = source.outcome,
         .streaming = source.streaming,
+        .provider_executed = source.provider_executed,
+        .step_order = source.step_order,
         .compact_row_shown = source.compact_row_shown,
         .fallback_disposition = source.fallback_disposition,
         .origin = source.origin,

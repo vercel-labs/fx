@@ -374,6 +374,14 @@ pub const CommandPlacement = enum {
     }
 };
 
+/// Position of a tool call within one model step so provisional rows for later
+/// known calls keep exact model order when an earlier unknown call creates its
+/// transcript entry only at authoritative start. In-memory only (R3.5).
+pub const ToolStepOrder = struct {
+    step_id: u64,
+    ordinal: u32,
+};
+
 pub const ToolLifecycleEvent = union(enum) {
     provisional: struct {
         id: ToolLifecycleId,
@@ -389,6 +397,13 @@ pub const ToolLifecycleEvent = union(enum) {
         /// null for any other call, or one neither knows. Borrowed for this
         /// push only. Only the transcript's compact rows read it.
         mcp_tool: ?McpToolName = null,
+        /// True when the provider runs this call itself as it streams (e.g.
+        /// provider web search), never when fx executes the tool locally.
+        /// Only the transcript's compact rows read it.
+        provider_executed: bool = false,
+        /// Reserved step ordinal so later known provisional rows keep exact
+        /// model order beside earlier non-provisional calls.
+        step_order: ?ToolStepOrder = null,
         /// As `authoritative_started.cancelled_summary`, for a call that a
         /// cancel stops before it starts (`finishTrackedCancelled`).
         cancelled_summary: ?[]const u8 = null,
@@ -423,6 +438,8 @@ pub const ToolLifecycleEvent = union(enum) {
         /// Where an admitted shell command runs, when admission placed it.
         /// Live memory only; saved sessions never write it (R3.5).
         command_placement: ?CommandPlacement = null,
+        /// As `provisional.step_order`.
+        step_order: ?ToolStepOrder = null,
         /// The words the call's row reads if a cancel stops it, such as
         /// `Cancelled ./hold.sh`: the summary its cancelled end carries
         /// (`finishCancelledToolStatus`). The cancel key shows them at
@@ -1424,6 +1441,9 @@ pub const ToolCall = struct {
     /// Where an admitted shell command runs, when admission placed it.
     /// Action-scoped only; copies and durable/provider encodings omit it (R3.5).
     command_placement: ?CommandPlacement = null,
+    /// Model call position within its step, for live transcript ordering.
+    /// Action-scoped only; copies and durable/provider encodings omit it (R3.5).
+    step_order: ?ToolStepOrder = null,
     /// The server and tool's own name of the MCP tool this call runs or a
     /// toolbox open opens, when a host knows them, so its lines name it in
     /// words (`src/core/mcp/tool_words.zig`). Borrowed only for this action.

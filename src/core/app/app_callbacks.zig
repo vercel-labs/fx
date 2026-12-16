@@ -547,6 +547,7 @@ pub fn Bindings(comptime App: type) type {
                 .push_event = agentPushEvent,
                 .push_text = agentPushText,
                 .push_tool_lifecycle = agentPushToolLifecycle,
+                .pending_tool_headers = true,
                 .push_diff_block = agentPushDiffBlock,
                 .push_system_notice = agentPushSystemNotice,
                 .push_turn_failure_notice = agentPushTurnFailureNotice,

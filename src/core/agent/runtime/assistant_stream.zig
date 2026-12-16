@@ -77,26 +77,35 @@ pub const StreamedToolStarts = struct {
 
     starts: [capacity]Start = undefined,
     kept: usize = 0,
+    next_ordinal: u32 = 0,
 
     fn hash(id: []const u8) u64 {
         return std.hash.Wyhash.hash(0, id);
     }
 
     pub fn record(self: *StreamedToolStarts, id: []const u8, name: []const u8) void {
+        _ = self.recordOrdinal(id, name);
+    }
+
+    pub fn recordOrdinal(self: *StreamedToolStarts, id: []const u8, name: []const u8) u32 {
         const id_hash = hash(id);
-        for (self.starts[0..self.kept]) |start| {
-            if (start.id_hash == id_hash) return;
+        for (self.starts[0..self.kept], 0..) |start, idx| {
+            if (start.id_hash == id_hash) return @intCast(idx);
         }
-        if (self.kept == capacity) return;
+        const ordinal = self.next_ordinal;
+        self.next_ordinal +|= 1;
+        if (self.kept == capacity) return ordinal;
         const kept_name = text_utils.utf8PrefixByBytes(name, max_name_bytes);
         var start: Start = .{ .id_hash = id_hash, .name_len = @intCast(kept_name.len), .name = undefined };
         @memcpy(start.name[0..kept_name.len], kept_name);
         self.starts[self.kept] = start;
         self.kept += 1;
+        return ordinal;
     }
 
     pub fn clear(self: *StreamedToolStarts) void {
         self.kept = 0;
+        self.next_ordinal = 0;
     }
 
     pub const Unfinished = struct {
@@ -543,8 +552,12 @@ fn startAnswerAfterTool(stream_ctx: *StreamChunkContext) void {
 pub fn onStreamToolStart(ctx: *anyopaque, tool_id: []const u8, tool_name: []const u8, label_value: ?[]const u8, arguments_json: ?[]const u8) void {
     const stream_ctx: *StreamChunkContext = @ptrCast(@alignCast(ctx));
     const first_tool_in_step = !stream_ctx.saw_tool_start;
-    recordStreamToolStart(ctx, tool_id, tool_name);
-    const preflight = runtime_tool_presentation.ProvisionalToolStatuses.preflight(stream_ctx.hooks.tool_registry, tool_name) orelse {
+    const ordinal = recordStreamToolStartOrdinal(ctx, tool_id, tool_name);
+    const preflight = runtime_tool_presentation.ProvisionalToolStatuses.preflight(
+        stream_ctx.hooks.tool_registry,
+        tool_name,
+        stream_ctx.hooks.pending_tool_headers,
+    ) orelse {
         if (stream_ctx.raw_text.items.len > 0) stream_ctx.answer_after_tool_pending = true;
         publishTurnPhase(stream_ctx, .running);
         return;
@@ -570,29 +583,40 @@ pub fn onStreamToolStart(ctx: *anyopaque, tool_id: []const u8, tool_name: []cons
         };
     }
     publishTurnPhase(stream_ctx, .running);
-    switch (preflight) {
-        // Published last: the flush above can push the response's trailing
-        // newline, and any text landing after the notice reopens the response
-        // row.
-        .ineligible => {},
-        .eligible => |metadata| stream_ctx.provisional_statuses.publish(
+    // Published last: the flush above can push the response's trailing
+    // newline, and any text landing after the notice reopens the response
+    // row. Each call carries its reserved step ordinal so known calls after an
+    // unknown tool still show immediately while preserving final model order.
+    if (preflight.emit_provisional) {
+        const step_order: ?types.ToolStepOrder = if (stream_ctx.step_id != 0)
+            .{ .step_id = stream_ctx.step_id, .ordinal = ordinal }
+        else
+            null;
+        stream_ctx.provisional_statuses.publishWithOrder(
             stream_ctx.hooks,
             stream_ctx.alloc,
             stream_ctx.turn_id,
             tool_id,
             tool_name,
-            metadata.activity_kind,
-            metadata.action_label,
+            preflight.activity_kind,
+            preflight.action_label,
             label_value,
             arguments_json,
-        ) catch {},
+            step_order,
+        ) catch |err| {
+            debug_trace.logf("agent", "dropped provisional tool status publish: {s}", .{@errorName(err)});
+        };
     }
 }
 
 pub fn recordStreamToolStart(ctx: *anyopaque, tool_id: []const u8, tool_name: []const u8) void {
+    _ = recordStreamToolStartOrdinal(ctx, tool_id, tool_name);
+}
+
+fn recordStreamToolStartOrdinal(ctx: *anyopaque, tool_id: []const u8, tool_name: []const u8) u32 {
     const stream_ctx: *StreamChunkContext = @ptrCast(@alignCast(ctx));
     stream_ctx.saw_tool_start = true;
-    stream_ctx.tool_starts.record(tool_id, tool_name);
+    const ordinal = stream_ctx.tool_starts.recordOrdinal(tool_id, tool_name);
     if (runtime_tool_presentation.streamStartMayHaveExecutedAtProvider(
         stream_ctx.hooks.tool_registry,
         tool_name,
@@ -602,6 +626,7 @@ pub fn recordStreamToolStart(ctx: *anyopaque, tool_id: []const u8, tool_name: []
             stream_ctx.saw_unrepeatable_provider_tool_start = true;
         }
     }
+    return ordinal;
 }
 
 /// How many line breaks a run of `\r` and `\n` bytes holds, with `\r\n` as one.
@@ -1340,6 +1365,7 @@ const StreamCapture = struct {
             .push_event = captureEvent,
             .push_text = captureText,
             .push_tool_lifecycle = captureToolLifecycle,
+            .pending_tool_headers = true,
             .push_diff_block = noopPushDiff,
             .push_system_notice = noopSystemNotice,
             .push_command_output_complete = noopCommandOutputComplete,
@@ -1630,7 +1656,7 @@ fn assert_frozen_ansi_span_fixture() !void {
     try std.testing.expect(std.mem.find(u8, capture.text_spans.items[3], "\x1b]8;") == null);
 }
 
-test "streamed tool starts emit lifecycle only for identified read-only tools" {
+test "streamed tool starts emit pending lifecycle for identified tools and ignore unknown or missing ids" {
     const alloc = std.testing.allocator;
     var capture = StreamCapture{};
     defer capture.deinit(alloc);
@@ -1642,29 +1668,36 @@ test "streamed tool starts emit lifecycle only for identified read-only tools" {
     };
     defer stream_ctx.deinit();
 
-    onStreamToolStart(&stream_ctx, "write_1", "write_file", "file1.txt", null);
-    onStreamToolStart(&stream_ctx, "edit_1", "edit_file", "file2.txt", null);
-    onStreamToolStart(&stream_ctx, "ask_1", "request_user_input", null, null);
     onStreamToolStart(&stream_ctx, "", "read_file", "src/main.zig", null);
 
     try std.testing.expect(stream_ctx.first_model_output_at_ms != null);
     try std.testing.expectEqual(@as(usize, 0), capture.lifecycle_events.items.len);
 
+    onStreamToolStart(&stream_ctx, "write_1", "write_file", "file1.txt", null);
+    onStreamToolStart(&stream_ctx, "edit_1", "edit_file", "file2.txt", null);
     onStreamToolStart(&stream_ctx, "read_1", "read_file", "src/main.zig", null);
 
-    try std.testing.expectEqual(@as(usize, 2), capture.lifecycle_events.items.len);
-    try std.testing.expectEqualStrings(
-        "read_1",
-        capture.lifecycle_events.items[0].provisional.id.call_id,
-    );
-    try std.testing.expectEqualStrings(
-        "read_file",
-        capture.lifecycle_events.items[0].provisional.tool_name.?,
-    );
-    try std.testing.expectEqualStrings(
-        "read_1",
-        capture.lifecycle_events.items[1].progress.id.call_id,
-    );
+    try std.testing.expectEqual(@as(usize, 6), capture.lifecycle_events.items.len);
+    try std.testing.expectEqualStrings("write_1", capture.lifecycle_events.items[0].provisional.id.call_id);
+    try std.testing.expectEqualStrings("write_file", capture.lifecycle_events.items[0].provisional.tool_name.?);
+    try std.testing.expectEqualStrings("edit_1", capture.lifecycle_events.items[2].provisional.id.call_id);
+    try std.testing.expectEqualStrings("edit_file", capture.lifecycle_events.items[2].provisional.tool_name.?);
+    try std.testing.expectEqualStrings("read_1", capture.lifecycle_events.items[4].provisional.id.call_id);
+    try std.testing.expectEqualStrings("read_file", capture.lifecycle_events.items[4].provisional.tool_name.?);
+    try std.testing.expectEqualStrings("read_1", capture.lifecycle_events.items[5].progress.id.call_id);
+
+    // An unknown tool emits no provisional row, while a later known tool in
+    // the same step still emits immediately with its reserved step ordinal.
+    stream_ctx.step_id = 3;
+    onStreamToolStart(&stream_ctx, "ask_1", "request_user_input", null, null);
+    try std.testing.expectEqual(@as(usize, 6), capture.lifecycle_events.items.len);
+    onStreamToolStart(&stream_ctx, "shell_after_unknown", "shell", null, "{\"action\":\"run\",\"command\":\"printf ok\"}");
+    try std.testing.expectEqual(@as(usize, 8), capture.lifecycle_events.items.len);
+    try std.testing.expectEqualStrings("shell_after_unknown", capture.lifecycle_events.items[6].provisional.id.call_id);
+    const order = capture.lifecycle_events.items[6].provisional.step_order orelse return error.TestExpectedEqual;
+    try std.testing.expectEqual(@as(u64, 3), order.step_id);
+    // ask_1 reserved ordinal 4, so shell_after_unknown gets ordinal 5 (strictly after ask_1).
+    try std.testing.expect(order.ordinal > 4);
 }
 
 test "streamed unknown tool start preserves the buffered stream boundary" {
@@ -2073,10 +2106,10 @@ test "streamed tool start flushes presentation before separator and lifecycle" {
         emits_lifecycle: bool,
     }{
         .{ .id = "read_1", .name = "read_file", .emits_lifecycle = true },
-        .{ .id = "command_1", .name = "run_command", .emits_lifecycle = false },
-        .{ .id = "write_1", .name = "write_file", .emits_lifecycle = false },
-        .{ .id = "edit_1", .name = "edit_file", .emits_lifecycle = false },
-        .{ .id = "ask_1", .name = "ask_user_question", .emits_lifecycle = false },
+        .{ .id = "command_1", .name = "run_command", .emits_lifecycle = true },
+        .{ .id = "write_1", .name = "write_file", .emits_lifecycle = true },
+        .{ .id = "edit_1", .name = "edit_file", .emits_lifecycle = true },
+        .{ .id = "ask_1", .name = "ask_user_question", .emits_lifecycle = true },
     };
 
     for (cases) |case| {

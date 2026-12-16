@@ -2475,10 +2475,23 @@ test.skipIf(!tmuxAvailable())(
       }
       return rows;
     };
+    const nonPendingFirstGroupRows = (frame: string[]) =>
+      firstGroupRows(frame).filter((row) => !row.includes("Pending"));
     for (let i = 1; i < frames.length; i += 1) {
-      expect(firstGroupRows(frames[i]).length).toBeGreaterThanOrEqual(firstGroupRows(frames[i - 1]).length);
+      expect(nonPendingFirstGroupRows(frames[i]).length).toBeGreaterThanOrEqual(
+        nonPendingFirstGroupRows(frames[i - 1]).length,
+      );
     }
-    expect(frames.every((frame) => frame.filter((row) => /^(├|└) .*reviewer/.test(row)).length <= 1)).toBe(true);
+    expect(frames.some((frame) => frame.some((row) => row === "└ Pending subagent reviewer"))).toBe(true);
+    expect(
+      frames.every(
+        (frame) => frame.filter((row) => /^(├|└) .*reviewer/.test(row) && !row.includes("Pending")).length <= 1,
+      ),
+    ).toBe(true);
+    expect(
+      frames.every((frame) => frame.filter((row) => /^(├|└) Pending.*reviewer/.test(row)).length <= 1),
+    ).toBe(true);
+    expect(frames[frames.length - 1].some((row) => row.includes("Pending"))).toBe(false);
   },
   TIMEOUT * 2,
 );
@@ -2691,10 +2704,14 @@ test.skipIf(!tmuxAvailable())(
     openFirstReply();
     await session.waitForReplyAndTurnEnd("REPORT_READ_1", TIMEOUT);
     const startRows = started.flat().filter((line) => line.includes("scout"));
-    expect(new Set(startRows)).toEqual(new Set(["● Starting scout", "● Started scout"]));
+    expect(startRows).toContain("● Pending subagent scout");
+    expect(startRows).toContain("● Started scout");
+    for (const row of startRows) {
+      expect(["● Pending subagent scout", "● Starting scout", "● Started scout"]).toContain(row);
+    }
     expect(started.at(-1)).toContain("● Started scout");
 
-    // A message to the subagent that exists: "Messaging scout", then
+    // A message to the subagent that exists: pending while streaming, then
     // "Messaged scout", never back, under a header that says the same.
     await session.sendText("AGAIN_SCOUT");
     await again.streaming;
@@ -2712,7 +2729,7 @@ test.skipIf(!tmuxAvailable())(
     again.release();
     await track((pane) => pane.includes("AGAIN_DONE"));
     const lines = messaged.flat();
-    expect(lines.some((line) => line === "└ Messaging scout")).toBe(true);
+    expect(lines.some((line) => line === "└ Pending subagent scout")).toBe(true);
     for (const line of lines) {
       expect(line).not.toContain("Managing");
       expect(line).not.toContain("scout working");
@@ -2799,7 +2816,7 @@ test.skipIf(!tmuxAvailable())(
     await rowFrames(session, (pane) => pane.includes("REOPEN_DONE"), reopenFrames);
     await session.waitForComposer(TIMEOUT);
     const alphaRows = reopenFrames.flat().filter((line) => line.includes("alpha"));
-    expect(alphaRows).toContain("● Starting alpha");
+    expect(alphaRows).toContain("● Pending subagent alpha");
     expect(alphaRows.filter((line) => line.includes("● Messaging alpha"))).toEqual([]);
     expect(reopenFrames.at(-1)).toContain("● Started alpha");
   },
@@ -3715,6 +3732,474 @@ test.skipIf(!tmuxAvailable())(
     expectHidden(lines.join("\n"));
     await resumed.sendKeys("C-o");
     expectFull(await resumed.waitForText("esc close", TIMEOUT));
+  },
+  TIMEOUT * 2,
+);
+
+for (const mode of ["streamed-start", "complete-call-only"] as const) {
+  test.skipIf(!tmuxAvailable())(
+    `held ${mode} tool calls show 1, 2, then 3 pending headers before finish without early execution or blank reply`,
+    async () => {
+      const encoder = new TextEncoder();
+      const finalText = mode === "streamed-start" ? "THREE_PENDING_STREAMED_DONE" : "THREE_PENDING_COMPLETE_ONLY_DONE";
+      let timer: ReturnType<typeof setInterval> | undefined;
+      let sendEvent: ((event: object) => void) | undefined;
+      let closeStream: (() => void) | undefined;
+      let opened = () => {};
+      const streamReady = new Promise<void>((resolve) => (opened = resolve));
+
+      const root = createStoryRoot();
+      roots.push(root);
+      const outPath = join(root.workspace, "out.txt");
+      writeFileSync(join(root.workspace, "README.md"), "alpha marker\n");
+
+      const gateway = startFakeGateway([
+        () =>
+          new Response(
+            new ReadableStream<Uint8Array>({
+              start(controller) {
+                const send = (event: object) =>
+                  controller.enqueue(encoder.encode(`data: ${JSON.stringify(event)}\n\n`));
+                sendEvent = send;
+                closeStream = () => {
+                  clearInterval(timer);
+                  controller.enqueue(encoder.encode("data: [DONE]\n\n"));
+                  controller.close();
+                };
+                send({ type: "text-delta", id: "intro", delta: "Checking files now.\n" });
+                send({ type: "text-end", id: "intro" });
+                if (mode === "streamed-start") {
+                  send({ type: "tool-input-start", id: "w1", toolName: "write_file" });
+                } else {
+                  send({
+                    type: "tool-call",
+                    toolCallId: "w1",
+                    toolName: "write_file",
+                    input: { content: "hello\n", path: "out.txt" },
+                  });
+                }
+                timer = setInterval(() => controller.enqueue(encoder.encode(": hold\n\n")), 50);
+                opened();
+              },
+              cancel() {
+                clearInterval(timer);
+              },
+            }),
+            { headers: { "content-type": "text/event-stream" } },
+          ),
+        fakeGatewayFinalText(finalText),
+      ]);
+      gateways.push(gateway);
+
+      const session = await TmuxSession.create({
+        cwd: root.workspace,
+        env: { ...storyEnv(root, gateway), FX_PERMISSION_MODE: "full-access" },
+        width: 120,
+        height: 40,
+      });
+      sessions.push(session);
+      await session.waitForComposer(TIMEOUT);
+      await session.sendText("Write, read, and search.");
+      await streamReady;
+
+      // 1st header: pending write before finish, never claiming execution or writing early.
+      if (mode === "streamed-start") {
+        const oneBare = await session.waitForText("● Pending write", TIMEOUT);
+        expect(oneBare).toContain("Checking files now.");
+        expect(oneBare).not.toContain("Writing");
+        expect(oneBare).not.toContain("Wrote");
+        expect(existsSync(outPath)).toBe(false);
+
+        sendEvent!({ type: "tool-input-delta", id: "w1", delta: '{"content":"hello\\n","path":"out.txt"}' });
+        sendEvent!({ type: "tool-input-end", id: "w1" });
+        sendEvent!({
+          type: "tool-call",
+          toolCallId: "w1",
+          toolName: "write_file",
+          input: { content: "hello\n", path: "out.txt" },
+        });
+      }
+      const oneNamed = await session.waitForText("● Pending write out.txt", TIMEOUT);
+      expect(oneNamed).toContain("Checking files now.");
+      expect(oneNamed).not.toContain("Writing out.txt");
+      expect(oneNamed).not.toContain("Wrote out.txt");
+      expect(oneNamed).not.toContain("hello");
+      expect(existsSync(outPath)).toBe(false);
+
+      // 2nd header: pending read arrives while finish is still held.
+      if (mode === "streamed-start") {
+        sendEvent!({ type: "tool-input-start", id: "r1", toolName: "read_file" });
+        const twoHeld = await session.waitForPane(
+          (pane) =>
+            pane.includes("● 2 pending tool calls") &&
+            pane.includes("├ Pending write out.txt") &&
+            pane.includes("└ Pending read"),
+          TIMEOUT,
+        );
+        expect(twoHeld).toContain("Checking files now.");
+        expect(twoHeld).not.toContain("Read a file");
+        sendEvent!({ type: "tool-input-delta", id: "r1", delta: '{"path":"README.md"}' });
+        sendEvent!({ type: "tool-input-end", id: "r1" });
+      }
+      sendEvent!({ type: "tool-call", toolCallId: "r1", toolName: "read_file", input: { path: "README.md" } });
+      const twoNamed = await session.waitForPane(
+        (pane) =>
+          pane.includes("● 2 pending tool calls") &&
+          pane.includes("├ Pending write out.txt") &&
+          pane.includes("└ Pending read README.md"),
+        TIMEOUT,
+      );
+      expect(twoNamed).toContain("Checking files now.");
+      expect(existsSync(outPath)).toBe(false);
+
+      // 3rd header: pending search arrives while finish is still held.
+      if (mode === "streamed-start") {
+        sendEvent!({ type: "tool-input-start", id: "g1", toolName: "grep_files" });
+        const threeHeld = await session.waitForPane(
+          (pane) =>
+            pane.includes("● 3 pending tool calls") &&
+            pane.includes("├ Pending write out.txt") &&
+            pane.includes("├ Pending read README.md") &&
+            pane.includes("└ Pending search"),
+          TIMEOUT,
+        );
+        expect(threeHeld).toContain("Checking files now.");
+        expect(threeHeld).not.toContain("Searched");
+        sendEvent!({ type: "tool-input-delta", id: "g1", delta: '{"pattern":"alpha"}' });
+        sendEvent!({ type: "tool-input-end", id: "g1" });
+      }
+      sendEvent!({ type: "tool-call", toolCallId: "g1", toolName: "grep_files", input: { pattern: "alpha" } });
+      const threeNamed = await session.waitForPane(
+        (pane) =>
+          pane.includes("● 3 pending tool calls") &&
+          pane.includes("├ Pending write out.txt") &&
+          pane.includes("├ Pending read README.md") &&
+          pane.includes("└ Pending search alpha"),
+        TIMEOUT,
+      );
+      expect(threeNamed).toContain("Checking files now.");
+      expect(existsSync(outPath)).toBe(false);
+
+      // Release finish: all three execute and update their rows in place without dropping the intro or final reply.
+      sendEvent!({ type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } });
+      closeStream!();
+      const doneRaw = await session.waitForReplyAndTurnEnd(finalText, TIMEOUT);
+      expect(doneRaw).toContain("Checking files now.");
+      expect(doneRaw).toContain(finalText);
+      const donePane = paneLines(doneRaw);
+      const toolRows = donePane.filter((line) => /^[●├└] /.test(line));
+      expect(toolRows.some((line) => line.startsWith("├ Wrote out.txt +1"))).toBe(true);
+      expect(toolRows.some((line) => line === "├ Read README.md")).toBe(true);
+      expect(toolRows.some((line) => line === "└ Searched alpha")).toBe(true);
+      expect(toolRows.some((line) => line.includes("Pending"))).toBe(false);
+      expect(toolRows).toHaveLength(4);
+      expect(existsSync(outPath)).toBe(true);
+
+      await session.kill();
+      sessions.splice(sessions.indexOf(session), 1);
+      const { lines: resumedLines } = await resumeStory(root, gateway, finalText, undefined, {
+        ready: new RegExp(finalText),
+        width: 120,
+      });
+      const resumedRows = resumedLines.filter((line) => /^[●├└] /.test(line));
+      expect(resumedRows.some((line) => line.startsWith("├ Wrote out.txt +1"))).toBe(true);
+      expect(resumedRows.some((line) => line === "├ Read README.md")).toBe(true);
+      expect(resumedRows.some((line) => line === "└ Searched alpha")).toBe(true);
+    },
+    TIMEOUT * 2,
+  );
+}
+
+test.skipIf(!tmuxAvailable())(
+  "same tool with distinct ids stays separate while duplicate id updates in place with sanitized targets",
+  async () => {
+    const encoder = new TextEncoder();
+    const finalText = "SAME_TOOL_PENDING_DONE";
+    let timer: ReturnType<typeof setInterval> | undefined;
+    let sendEvent: ((event: object) => void) | undefined;
+    let closeStream: (() => void) | undefined;
+    let opened = () => {};
+    const streamReady = new Promise<void>((resolve) => (opened = resolve));
+
+    const root = createStoryRoot();
+    roots.push(root);
+    writeFileSync(join(root.workspace, "a.md"), "a\n");
+    writeFileSync(join(root.workspace, "b.md"), "b\n");
+    const tape = join(root.root, "sanitized-pending.fxtape");
+
+    const gateway = startFakeGateway([
+      () =>
+        new Response(
+          new ReadableStream<Uint8Array>({
+            start(controller) {
+              const send = (event: object) =>
+                controller.enqueue(encoder.encode(`data: ${JSON.stringify(event)}\n\n`));
+              sendEvent = send;
+              closeStream = () => {
+                clearInterval(timer);
+                controller.enqueue(encoder.encode("data: [DONE]\n\n"));
+                controller.close();
+              };
+              send({ type: "tool-input-start", id: "read_1", toolName: "read_file" });
+              send({ type: "tool-input-start", id: "read_2", toolName: "read_file" });
+              timer = setInterval(() => controller.enqueue(encoder.encode(": hold\n\n")), 50);
+              opened();
+            },
+            cancel() {
+              clearInterval(timer);
+            },
+          }),
+          { headers: { "content-type": "text/event-stream" } },
+        ),
+      fakeGatewayFinalText(finalText),
+    ]);
+    gateways.push(gateway);
+
+    const session = await TmuxSession.create({
+      cwd: root.workspace,
+      env: { ...storyEnv(root, gateway), FX_PERMISSION_MODE: "full-access", FX_RECORD: tape },
+      width: 120,
+      height: 40,
+    });
+    sessions.push(session);
+    await session.waitForComposer(TIMEOUT);
+    await session.sendText("Read both files and search.");
+    await streamReady;
+
+    // Two distinct pending read rows appear before arguments arrive.
+    const twoBare = await session.waitForPane(
+      (pane) => pane.includes("● 2 pending tool calls") && pane.includes("├ Pending read") && pane.includes("└ Pending read"),
+      TIMEOUT,
+    );
+    expect(paneLines(twoBare).filter((line) => /^[├└] Pending read$/.test(line))).toHaveLength(2);
+
+    // A repeated start for read_1 updates in place without adding a duplicate row,
+    // and a streamed search target carrying a C1 control byte is rendered as escaped text.
+    sendEvent!({ type: "tool-input-delta", id: "read_1", delta: '{"path":"a.md"}' });
+    sendEvent!({ type: "tool-input-start", id: "read_1", toolName: "read_file" });
+    sendEvent!({ type: "tool-input-delta", id: "read_2", delta: '{"path":"b.md"}' });
+    sendEvent!({ type: "tool-call", toolCallId: "read_1", toolName: "read_file", input: { path: "a.md" } });
+    sendEvent!({ type: "tool-call", toolCallId: "read_2", toolName: "read_file", input: { path: "b.md" } });
+    sendEvent!({ type: "tool-input-start", id: "grep_ctrl", toolName: "grep_files" });
+    sendEvent!({ type: "tool-input-delta", id: "grep_ctrl", delta: JSON.stringify({ pattern: CONTROL_QUERY }) });
+    sendEvent!({ type: "tool-input-end", id: "grep_ctrl" });
+    sendEvent!({ type: "tool-call", toolCallId: "grep_ctrl", toolName: "grep_files", input: { pattern: CONTROL_QUERY } });
+    const threeNamed = await session.waitForPane(
+      (pane) =>
+        pane.includes("● 3 pending tool calls") &&
+        pane.includes("├ Pending read a.md") &&
+        pane.includes("├ Pending read b.md") &&
+        pane.includes(`└ Pending search ${CONTROL_QUERY_SHOWN}`),
+      TIMEOUT,
+    );
+    expect(paneLines(threeNamed).filter((line) => /^[├└] /.test(line))).toHaveLength(3);
+
+    sendEvent!({ type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } });
+    closeStream!();
+    const finalPane = paneLines(await session.waitForReplyAndTurnEnd(finalText, TIMEOUT));
+    expect(finalPane.filter((line) => line.includes("a.md") || line.includes("b.md"))).toEqual([
+      "├ Read a.md, b.md",
+    ]);
+    expect(finalPane).toContain(`└ Searched ${CONTROL_QUERY_SHOWN}`);
+    expect(finalPane.some((line) => line.includes("Pending"))).toBe(false);
+    const recorded = await recordedText(tape, "sanitized pending and completed search row", (text) =>
+      text.includes(CONTROL_QUERY_TAIL),
+    );
+    expect(writesRawC1(recorded)).toBe(false);
+  },
+  TIMEOUT * 2,
+);
+
+test.skipIf(!tmuxAvailable())(
+  "denied edit, failed read, and cancelled pending command, question, and toolbox preserve outcomes without phantom success",
+  async () => {
+    const encoder = new TextEncoder();
+    const afterOutcome = "PENDING_OUTCOMES_DONE";
+    let holdTimer: ReturnType<typeof setInterval> | undefined;
+    let openedCancel = () => {};
+    const cancelReady = new Promise<void>((resolve) => (openedCancel = resolve));
+
+    const root = createStoryRoot();
+    roots.push(root);
+    writeFileSync(join(root.workspace, "locked.txt"), "before\n");
+    writeFileSync(
+      join(root.home, ".fx", "settings.json"),
+      JSON.stringify({ permission: { edit_file: { "*": "deny" } } }),
+    );
+
+    const gateway = startFakeGateway([
+      // Turn 1: denied edit + failed read, both streamed with starts.
+      fakeGatewaySse([
+        { type: "tool-input-start", id: "edit_denied", toolName: "edit_file" },
+        { type: "tool-input-delta", id: "edit_denied", delta: '{"path":"locked.txt","old_string":"before","new_string":"after"}' },
+        { type: "tool-input-end", id: "edit_denied" },
+        { type: "tool-call", toolCallId: "edit_denied", toolName: "edit_file", input: { path: "locked.txt", old_string: "before", new_string: "after" } },
+        { type: "tool-input-start", id: "read_missing", toolName: "read_file" },
+        { type: "tool-input-delta", id: "read_missing", delta: '{"path":"does-not-exist.txt"}' },
+        { type: "tool-input-end", id: "read_missing" },
+        { type: "tool-call", toolCallId: "read_missing", toolName: "read_file", input: { path: "does-not-exist.txt" } },
+        { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+      ]),
+      fakeGatewayFinalText(afterOutcome),
+      // Turn 2: held pending command, toolbox, and question cancelled via Esc before finish.
+      () =>
+        new Response(
+          new ReadableStream<Uint8Array>({
+            start(controller) {
+              const send = (event: object) =>
+                controller.enqueue(encoder.encode(`data: ${JSON.stringify(event)}\n\n`));
+              send({ type: "text-delta", id: "p2", delta: "Preparing actions.\n" });
+              send({ type: "text-end", id: "p2" });
+              send({ type: "tool-input-start", id: "cmd_1", toolName: "shell" });
+              send({ type: "tool-input-start", id: "tb_1", toolName: "toolbox" });
+              send({ type: "tool-input-start", id: "ask_1", toolName: "ask_user_question" });
+              holdTimer = setInterval(() => controller.enqueue(encoder.encode(": hold\n\n")), 50);
+              openedCancel();
+            },
+            cancel() {
+              clearInterval(holdTimer);
+            },
+          }),
+          { headers: { "content-type": "text/event-stream" } },
+        ),
+    ]);
+    gateways.push(gateway);
+
+    const session = await TmuxSession.create({
+      cwd: root.workspace,
+      env: { ...storyEnv(root, gateway), FX_PERMISSION_MODE: "auto" },
+      width: 120,
+      height: 45,
+    });
+    sessions.push(session);
+    await session.waitForComposer(TIMEOUT);
+
+    // Turn 1: denial and failure preserve accurate status and never report success.
+    await session.sendText("Edit locked and read missing.");
+    const t1 = paneLines(await session.waitForReplyAndTurnEnd(afterOutcome, TIMEOUT));
+    expect(t1.some((line) => /Denied.*locked\.txt/.test(line))).toBe(true);
+    expect(t1.some((line) => /Couldn't read does-not-exist\.txt/.test(line))).toBe(true);
+    expect(t1.some((line) => /Edited locked\.txt/.test(line))).toBe(false);
+    expect(t1.some((line) => /Read does-not-exist\.txt/.test(line))).toBe(false);
+
+    // Turn 2: pending command, toolbox, and question appear before finish, then cancel cleanly on Esc.
+    await session.sendText("Prepare command, toolbox, and question.");
+    await cancelReady;
+    const held = await session.waitForPane(
+      (pane) =>
+        pane.includes("Pending command") &&
+        pane.includes("Pending toolbox") &&
+        pane.includes("Pending question"),
+      TIMEOUT,
+    );
+    expect(held).toContain("Preparing actions.");
+    expect(held).not.toContain("Ran ");
+
+    await session.sendInterruptEscapePair(TIMEOUT);
+    await session.waitForStableComposer(TIMEOUT);
+    const cancelledPane = await session.captureFullScrollback();
+    expect(cancelledPane).toContain("Preparing actions.");
+    expect(cancelledPane).toContain("Cancelled");
+    expect(cancelledPane).not.toContain("Ran ");
+    expect(cancelledPane).not.toContain("Tool was not executed");
+  },
+  TIMEOUT * 2,
+);
+
+test.skipIf(!tmuxAvailable())(
+  "held unknown tool call does not delay later known pending headers and preserves final call order",
+  async () => {
+    const encoder = new TextEncoder();
+    const unknownToolName = "mcp__missing__probe";
+    const finalText = "MIXED_UNKNOWN_KNOWN_DONE";
+    let timer: ReturnType<typeof setInterval> | undefined;
+    let sendEvent: ((event: object) => void) | undefined;
+    let closeStream: (() => void) | undefined;
+    let opened = () => {};
+    const streamReady = new Promise<void>((resolve) => (opened = resolve));
+
+    const root = createStoryRoot();
+    roots.push(root);
+    writeFileSync(join(root.workspace, "a.md"), "alpha\n");
+
+    const gateway = startFakeGateway([
+      () =>
+        new Response(
+          new ReadableStream<Uint8Array>({
+            start(controller) {
+              const send = (event: object) =>
+                controller.enqueue(encoder.encode(`data: ${JSON.stringify(event)}\n\n`));
+              sendEvent = send;
+              closeStream = () => {
+                clearInterval(timer);
+                controller.enqueue(encoder.encode("data: [DONE]\n\n"));
+                controller.close();
+              };
+              send({
+                type: "tool-call",
+                toolCallId: "unknown_0",
+                toolName: unknownToolName,
+                input: { path: "secret.txt" },
+              });
+              send({
+                type: "tool-call",
+                toolCallId: "read_1",
+                toolName: "read_file",
+                input: { path: "a.md" },
+              });
+              send({
+                type: "tool-call",
+                toolCallId: "shell_2",
+                toolName: "shell",
+                input: { action: "run", command: "printf MIXED_OK" },
+              });
+              timer = setInterval(() => controller.enqueue(encoder.encode(": hold\n\n")), 50);
+              opened();
+            },
+            cancel() {
+              clearInterval(timer);
+            },
+          }),
+          { headers: { "content-type": "text/event-stream" } },
+        ),
+      fakeGatewayFinalText(finalText),
+    ]);
+    gateways.push(gateway);
+
+    const session = await TmuxSession.create({
+      cwd: root.workspace,
+      env: { ...storyEnv(root, gateway), FX_PERMISSION_MODE: "full-access" },
+      width: 120,
+      height: 40,
+    });
+    sessions.push(session);
+    await session.waitForComposer(TIMEOUT);
+    await session.sendText("Run the unknown tool, then read and run a command.");
+    await streamReady;
+
+    // Known calls after an unknown tool show their pending rows immediately before finish,
+    // without leaking the raw unknown tool name or claiming execution early.
+    const held = await session.waitForPane(
+      (pane) =>
+        pane.includes("● 2 pending tool calls") &&
+        pane.includes("├ Pending read a.md") &&
+        pane.includes("└ Pending command printf MIXED_OK"),
+      TIMEOUT,
+    );
+    expect(held).not.toContain(unknownToolName);
+    expect(held).not.toContain("Read a.md");
+    expect(held).not.toContain("Ran printf MIXED_OK");
+
+    sendEvent!({ type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } });
+    closeStream!();
+    const donePane = paneLines(await session.waitForReplyAndTurnEnd(finalText, TIMEOUT));
+    const childRows = donePane.filter((line) => /^[├└] /.test(line));
+    expect(childRows).toEqual([
+      `├ Couldn't run ${unknownToolName}`,
+      "├ Read a.md",
+      "└ Ran printf MIXED_OK",
+    ]);
+    expect(donePane.some((line) => line.includes("Pending"))).toBe(false);
   },
   TIMEOUT * 2,
 );

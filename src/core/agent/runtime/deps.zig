@@ -411,6 +411,11 @@ pub const AgentRuntimeDeps = struct {
     describe_tool_action_completed: *const fn (ctx: *anyopaque, arena: Allocator, call: ToolCall, display_target: ?[]const u8, advertised_dynamic_tool_names: []const []const u8) anyerror![]const u8,
     describe_tool_action_denied: *const fn (ctx: *anyopaque, arena: Allocator, call: ToolCall, display_target: ?[]const u8, label: []const u8, advertised_dynamic_tool_names: []const []const u8) anyerror![]const u8,
     subagent_status_renderer: ?types.SubagentStatusRenderer = null,
+    /// Interactive TUI hosts enable immediate `Pending ...` provisional rows
+    /// for every known tool call before arguments finish streaming. Non-TUI
+    /// hosts (`fx ask`, ACP, libfx) leave this false to keep their existing
+    /// output and event contracts.
+    pending_tool_headers: bool = false,
     permission_target_for_call: *const fn (ctx: *anyopaque, arena: Allocator, call: ToolCall, advertised_dynamic_tool_names: []const []const u8) anyerror![]const u8,
     /// The names of the MCP tool `call` runs, directly or through a toolbox
     /// run, for the hooks that match it (`tool_admission.mcpPermissionForCall`);

@@ -5913,6 +5913,8 @@ const PendingToolDetailStart = struct {
     /// Set for a provisional start, whose arguments still stream in. Every
     /// other start clears it.
     streaming: bool = false,
+    provider_executed: bool = false,
+    step_order: ?types.ToolStepOrder = null,
     command_placement: ?types.CommandPlacement = null,
 
     fn deinit(self: *PendingToolDetailStart, alloc: Allocator) void {
@@ -7299,6 +7301,8 @@ pub const TranscriptRuntime = struct {
                 provisional.activity_kind,
                 provisional.arguments_json,
                 provisional.mcp_tool,
+                provisional.provider_executed,
+                provisional.step_order,
             ),
             .authoritative_started => |started| self.applyAuthoritativeLifecycle(
                 alloc,
@@ -7314,6 +7318,7 @@ pub const TranscriptRuntime = struct {
                 started.place_after_current_transcript,
                 started.command_placement,
                 started.mcp_tool,
+                started.step_order,
             ),
             .progress => |progress| self.applyProgressLifecycle(
                 alloc,
@@ -7799,6 +7804,8 @@ pub const TranscriptRuntime = struct {
         activity_kind: types.ToolActivityKind,
         arguments_json: ?[]const u8,
         mcp_tool: ?types.McpToolName,
+        provider_executed: bool,
+        step_order: ?types.ToolStepOrder,
     ) !?types.ToolActivityKind {
         if (!admitLifecycleStart(&self.notebook.lifecycle_state, id)) return null;
         if (self.notebook.lifecycle_state.recordPtr(id)) |record| {
@@ -7817,6 +7824,8 @@ pub const TranscriptRuntime = struct {
             );
             defer detail_start.deinit(alloc);
             detail_start.streaming = true;
+            detail_start.provider_executed = provider_executed;
+            detail_start.step_order = step_order;
             const owned_name = try alloc.dupe(u8, name);
             errdefer alloc.free(owned_name);
             const line = try self.nextLifecycleStartLine(alloc, record.*, name, mcp_tool);
@@ -7848,6 +7857,8 @@ pub const TranscriptRuntime = struct {
         );
         defer detail_start.deinit(alloc);
         detail_start.streaming = true;
+        detail_start.provider_executed = provider_executed;
+        detail_start.step_order = step_order;
         const entry_id = try self.createToolActivity(
             alloc,
             id,
@@ -7873,6 +7884,7 @@ pub const TranscriptRuntime = struct {
         place_after_current_transcript: bool,
         command_placement: ?types.CommandPlacement,
         mcp_tool: ?types.McpToolName,
+        step_order: ?types.ToolStepOrder,
     ) !?types.ToolActivityKind {
         if (!admitLifecycleStart(&self.notebook.lifecycle_state, id)) return null;
 
@@ -7913,6 +7925,7 @@ pub const TranscriptRuntime = struct {
                 );
                 defer detail_start.deinit(alloc);
                 detail_start.command_placement = command_placement;
+                detail_start.step_order = step_order;
                 const keeps_row = alias_record.cancellation_presentation == .tool_status;
                 if (keeps_row) try self.keepShownToolDetail(alloc, alias_record.entry_id, &detail_start);
                 try self.notebook.lifecycle_state.ensureRecordCapacity(alloc);
@@ -7966,6 +7979,7 @@ pub const TranscriptRuntime = struct {
             );
             defer detail_start.deinit(alloc);
             detail_start.command_placement = command_placement;
+            detail_start.step_order = step_order;
             const owned_tool_name = try alloc.dupe(u8, tool_name);
             errdefer alloc.free(owned_tool_name);
             const line = try self.nextLifecycleStartLine(alloc, record.*, tool_name, mcp_tool);
@@ -8005,6 +8019,7 @@ pub const TranscriptRuntime = struct {
         );
         defer detail_start.deinit(alloc);
         detail_start.command_placement = command_placement;
+        detail_start.step_order = step_order;
         const entry_id = try self.createToolActivity(
             alloc,
             id,
@@ -9070,7 +9085,9 @@ pub const TranscriptRuntime = struct {
             if (pending.captured_command) |value| detail.captured_command = value;
             if (pending.activity_kind) |kind| detail.activity_kind = kind;
             if (pending.command_placement) |placement| detail.command_placement = placement;
+            if (pending.step_order) |order| detail.step_order = order;
             detail.streaming = pending.streaming;
+            detail.provider_executed = pending.provider_executed;
             if (pending.arguments_json) |arguments_json| {
                 if (detail.arguments_json) |old| alloc.free(old);
                 detail.arguments_json = arguments_json;
@@ -9093,6 +9110,8 @@ pub const TranscriptRuntime = struct {
             .arguments_json = pending.arguments_json,
             .lifecycle_id = pending.lifecycle_id,
             .streaming = pending.streaming,
+            .provider_executed = pending.provider_executed,
+            .step_order = pending.step_order,
             .command_placement = pending.command_placement,
         };
         derived.noteEntryId(&self.notebook, entry_id);
@@ -14737,7 +14756,10 @@ pub const TranscriptRuntime = struct {
         for (rows) |row| {
             if (row.source != .entry or row.source.entry.projection_part != .group_child) continue;
             const detail = self.toolDetailPtr(row.source.entry.entry_id) orelse continue;
-            if (detail.origin != .live or detail.compact_row_shown) continue;
+            // A pending local tool request (`streaming` before execution) stays
+            // separate only while pending; do not pin `compact_row_shown` until
+            // execution starts so completed calls keep final compact grouping.
+            if (detail.origin != .live or detail.compact_row_shown or (detail.streaming and detail.outcome == null and !detail.provider_executed)) continue;
             detail.compact_row_shown = true;
             derived.noteEntryId(&self.notebook, detail.entry_id);
         }
