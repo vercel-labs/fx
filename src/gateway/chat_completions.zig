@@ -870,6 +870,13 @@ test "a custom connection whose binding changed in settings.json, or was removed
     defer removed.deinit(alloc);
     try std.testing.expectEqual(talker_module.Outcome{ .failed = .unavailable }, removed.outcome);
     try std.testing.expectEqual(@as(usize, 1), custom.harness.server.received().len);
+    // A settings file caught mid-edit, which does not parse, proves no
+    // binding either.
+    try custom.writeSettings("{\"local\":");
+    var unreadable = try custom.ask(6, "{}");
+    defer unreadable.deinit(alloc);
+    try std.testing.expectEqual(talker_module.Outcome{ .failed = .unavailable }, unreadable.outcome);
+    try std.testing.expectEqual(@as(usize, 1), custom.harness.server.received().len);
 
     // Back to the binding fx launched with: the next steer goes out.
     try custom.rebind(custom.base_url);
