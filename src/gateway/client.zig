@@ -6265,16 +6265,39 @@ fn consumeSseStreamTraced(
                 }
                 if (final_name_compatible and
                     !record.label_sent and
-                    acc.argument_integrity == .valid)
+                    record.name.items.len > 0 and
+                    acc.argument_integrity == .valid and
+                    acc.arguments.items.len > 0)
                 {
                     if (on_tool_start) |cb| {
                         record.label_sent = true;
                         cb(callback_ctx, record.id.items, record.name.items, extractFirstJsonStringValue(acc.arguments.items), acc.arguments.items);
                     }
                 }
+                try scope.call_ids.?.restoreCallSentAgain(alloc, &acc);
+            } else {
+                // Standalone calls already hold their final name and arguments, so
+                // restoring an earlier call's id first avoids emitting a provisional
+                // alias that would collide with an earlier step's terminal row in the
+                // same turn. Pass null for `label` so presentation extracts only the
+                // tool's safe target field from `arguments_json`, never arbitrary
+                // first-string content or command arguments.
+                try scope.call_ids.?.restoreCallSentAgain(alloc, &acc);
+                if (acc.final_identity == .valid and
+                    acc.id.items.len > 0 and
+                    acc.name.items.len > 0 and
+                    !duplicate_final_id)
+                {
+                    if (on_tool_start) |cb| {
+                        const has_valid_args = final_input_state == .valid and
+                            acc.argument_integrity == .valid and
+                            acc.arguments.items.len > 0;
+                        const arguments_json = if (has_valid_args) acc.arguments.items else null;
+                        cb(callback_ctx, acc.id.items, acc.name.items, null, arguments_json);
+                    }
+                }
             }
 
-            try scope.call_ids.?.restoreCallSentAgain(alloc, &acc);
             try scope.tool_accumulators.append(alloc, acc);
             acc_owned = false;
             if (stream_index) |index| {
@@ -9920,8 +9943,197 @@ test "consumeSseStream gives calls with missing, empty, blank, or oversized ids 
     defer alloc.free(ids);
     try std.testing.expectEqualStrings("fx_call_1;fx_call_2;fx_call_3;fx_call_4;fx_call_5;", ids);
     try std.testing.expectEqualStrings("{\"path\":\"streamed\"}", completion.tool_calls[4].arguments_json);
-    try std.testing.expectEqualStrings("fx_call_5;", capture.started.items);
+    try std.testing.expectEqualStrings("fx_call_1;fx_call_2;fx_call_3;fx_call_4;fx_call_5;", capture.started.items);
     try std.testing.expectEqual(types.AuthoritativeToolAdmission.admitted, types.authoritativeToolAdmission(completion));
+}
+
+const TestToolStartCapture = struct {
+    const Event = struct {
+        id: []u8,
+        name: []u8,
+        label: ?[]u8,
+        arguments_json: ?[]u8,
+
+        fn deinit(self: *@This(), a: std.mem.Allocator) void {
+            a.free(self.id);
+            a.free(self.name);
+            if (self.label) |value| a.free(value);
+            if (self.arguments_json) |value| a.free(value);
+        }
+    };
+
+    alloc: std.mem.Allocator,
+    events: std.ArrayList(Event) = .empty,
+
+    fn deinit(self: *@This()) void {
+        for (self.events.items) |*ev| ev.deinit(self.alloc);
+        self.events.deinit(self.alloc);
+    }
+
+    fn onContent(_: *anyopaque, _: []const u8) void {}
+
+    fn onToolStart(ctx: *anyopaque, id: []const u8, name: []const u8, label: ?[]const u8, arguments_json: ?[]const u8) void {
+        const self: *@This() = @ptrCast(@alignCast(ctx));
+        self.events.append(self.alloc, .{
+            .id = self.alloc.dupe(u8, id) catch @panic("test oom"),
+            .name = self.alloc.dupe(u8, name) catch @panic("test oom"),
+            .label = if (label) |value| (self.alloc.dupe(u8, value) catch @panic("test oom")) else null,
+            .arguments_json = if (arguments_json) |value| (self.alloc.dupe(u8, value) catch @panic("test oom")) else null,
+        }) catch @panic("test oom");
+    }
+};
+
+test "consumeSseStream reports each standalone tool-call once in order before finish" {
+    const alloc = std.testing.allocator;
+
+    // Three standalone tool-call events with no tool-input-start and no finish event,
+    // plus unidentifiable (missing name / wrong-type id), duplicate provider-executed id,
+    // and malformed input cases.
+    const payload =
+        "data: {\"type\":\"tool-call\",\"toolCallId\":\"c1\",\"toolName\":\"write_file\",\"input\":{\"path\":\"a.txt\",\"content\":\"hi\"}}\n\n" ++
+        "data: {\"type\":\"tool-call\",\"toolCallId\":\"c2\",\"toolName\":\"read_file\",\"input\":{\"path\":\"b.txt\"}}\n\n" ++
+        "data: {\"type\":\"tool-call\",\"toolCallId\":\"c3\",\"toolName\":\"grep_files\",\"input\":{\"pattern\":\"needle\"}}\n\n" ++
+        "data: {\"type\":\"tool-call\",\"toolCallId\":\"no_name\",\"input\":{\"path\":\"ignored.txt\"}}\n\n" ++
+        "data: {\"type\":\"tool-call\",\"toolCallId\":\"\",\"toolName\":\"\",\"input\":{\"path\":\"empty_name.txt\"}}\n\n" ++
+        "data: {\"type\":\"tool-call\",\"toolCallId\":123,\"toolName\":\"read_file\",\"input\":{\"path\":\"bad_id.txt\"}}\n\n" ++
+        "data: {\"type\":\"tool-call\",\"toolCallId\":\"ws_1\",\"toolName\":\"exa_search\",\"providerExecuted\":true,\"input\":{\"query\":\"zig\"}}\n\n" ++
+        "data: {\"type\":\"tool-call\",\"toolCallId\":\"ws_1\",\"toolName\":\"exa_search\",\"providerExecuted\":true,\"input\":{\"query\":\"zig\"}}\n\n" ++
+        "data: {\"type\":\"tool-call\",\"toolCallId\":\"bad_args\",\"toolName\":\"read_file\",\"input\":\"{FX_MALFORMED_STANDALONE_SENTINEL\"}\n\n";
+
+    var capture: TestToolStartCapture = .{ .alloc = alloc };
+    defer capture.deinit();
+    var reader = std.Io.Reader.fixed(payload);
+    var cancel_flag = std.atomic.Value(bool).init(false);
+    var completion = try consumeSseStream(alloc, &reader, &capture, TestToolStartCapture.onContent, TestToolStartCapture.onToolStart, &cancel_flag);
+    defer deinitGatewayCompletion(alloc, &completion);
+
+    try std.testing.expect(completion.finish_reason == null);
+    try std.testing.expectEqual(@as(usize, 5), capture.events.items.len);
+
+    try std.testing.expectEqualStrings("c1", capture.events.items[0].id);
+    try std.testing.expectEqualStrings("write_file", capture.events.items[0].name);
+    try std.testing.expect(capture.events.items[0].label == null);
+    try std.testing.expectEqualStrings("{\"path\":\"a.txt\",\"content\":\"hi\"}", capture.events.items[0].arguments_json.?);
+
+    try std.testing.expectEqualStrings("c2", capture.events.items[1].id);
+    try std.testing.expectEqualStrings("read_file", capture.events.items[1].name);
+    try std.testing.expect(capture.events.items[1].label == null);
+    try std.testing.expectEqualStrings("{\"path\":\"b.txt\"}", capture.events.items[1].arguments_json.?);
+
+    try std.testing.expectEqualStrings("c3", capture.events.items[2].id);
+    try std.testing.expectEqualStrings("grep_files", capture.events.items[2].name);
+    try std.testing.expect(capture.events.items[2].label == null);
+    try std.testing.expectEqualStrings("{\"pattern\":\"needle\"}", capture.events.items[2].arguments_json.?);
+
+    // Duplicate provider-executed toolCallId reported only once.
+    try std.testing.expectEqualStrings("ws_1", capture.events.items[3].id);
+    try std.testing.expectEqualStrings("exa_search", capture.events.items[3].name);
+    try std.testing.expect(capture.events.items[3].label == null);
+    try std.testing.expectEqualStrings("{\"query\":\"zig\"}", capture.events.items[3].arguments_json.?);
+
+    // Malformed standalone call reports identity and name once without leaking malformed input.
+    try std.testing.expectEqualStrings("bad_args", capture.events.items[4].id);
+    try std.testing.expectEqualStrings("read_file", capture.events.items[4].name);
+    try std.testing.expect(capture.events.items[4].label == null);
+    try std.testing.expect(capture.events.items[4].arguments_json == null);
+
+    // Standalone call repeating an earlier reply's call emits its restored canonical id
+    // while keeping its provisional id for replay matching.
+    const earlier = [_]types.ToolCall{.{ .id = "dup", .name = "read_file", .arguments_json = "{\"path\":\"same.txt\"}" }};
+    const messages = [_]types.ChatMessage{
+        .{ .role = .assistant, .tool_calls = &earlier },
+        .{ .role = .tool, .tool_call_id = "dup", .content = "ok" },
+    };
+    const repeat_payload =
+        "data: {\"type\":\"tool-call\",\"toolCallId\":\"dup\",\"toolName\":\"read_file\",\"input\":{\"path\":\"same.txt\"}}\n\n" ++
+        test_tool_calls_finish;
+    var repeat_capture: TestToolStartCapture = .{ .alloc = alloc };
+    defer repeat_capture.deinit();
+    var repeat_reader = std.Io.Reader.fixed(repeat_payload);
+    var repeat_completion = try consumeSseStreamTraced(
+        alloc,
+        &repeat_reader,
+        &repeat_capture,
+        TestToolStartCapture.onContent,
+        TestToolStartCapture.onToolStart,
+        null,
+        null,
+        null,
+        null,
+        null,
+        &cancel_flag,
+        null,
+        null,
+        null,
+        null,
+        .{ .messages = &messages },
+        null,
+        null,
+    );
+    defer deinitGatewayCompletion(alloc, &repeat_completion);
+    try std.testing.expectEqual(@as(usize, 1), repeat_capture.events.items.len);
+    try std.testing.expectEqualStrings("dup", repeat_capture.events.items[0].id);
+    try std.testing.expectEqualStrings("dup", repeat_completion.tool_calls[0].id);
+    try std.testing.expectEqualStrings("fx_call_1", repeat_completion.tool_calls[0].provisional_id.?);
+}
+
+test "consumeSseStream final-only calls pass no raw first-string label and empty-name starts remain rejected" {
+    const alloc = std.testing.allocator;
+    var cancel_flag = std.atomic.Value(bool).init(false);
+
+    // 1. Valid standalone calls whose first JSON string is file content or command action
+    //    must pass null label and full arguments_json so UI presentation extracts only safe keys.
+    {
+        const payload =
+            "data: {\"type\":\"tool-call\",\"toolCallId\":\"w1\",\"toolName\":\"write_file\",\"input\":{\"content\":\"SECRET_FILE_BODY\",\"path\":\"a.txt\"}}\n\n" ++
+            "data: {\"type\":\"tool-call\",\"toolCallId\":\"s1\",\"toolName\":\"shell\",\"input\":{\"request\":{\"action\":\"run\",\"command\":\"SECRET_CMD\"}}}\n\n" ++
+            test_tool_calls_finish;
+        var capture: TestToolStartCapture = .{ .alloc = alloc };
+        defer capture.deinit();
+        var reader = std.Io.Reader.fixed(payload);
+        var completion = try consumeSseStream(alloc, &reader, &capture, TestToolStartCapture.onContent, TestToolStartCapture.onToolStart, &cancel_flag);
+        defer deinitGatewayCompletion(alloc, &completion);
+
+        try std.testing.expectEqual(types.AuthoritativeToolAdmission.admitted, types.authoritativeToolAdmission(completion));
+        try std.testing.expectEqual(@as(usize, 2), capture.events.items.len);
+
+        try std.testing.expectEqualStrings("w1", capture.events.items[0].id);
+        try std.testing.expectEqualStrings("write_file", capture.events.items[0].name);
+        try std.testing.expect(capture.events.items[0].label == null);
+        try std.testing.expectEqualStrings("{\"content\":\"SECRET_FILE_BODY\",\"path\":\"a.txt\"}", capture.events.items[0].arguments_json.?);
+
+        try std.testing.expectEqualStrings("s1", capture.events.items[1].id);
+        try std.testing.expectEqualStrings("shell", capture.events.items[1].name);
+        try std.testing.expect(capture.events.items[1].label == null);
+        try std.testing.expectEqualStrings("{\"request\":{\"action\":\"run\",\"command\":\"SECRET_CMD\"}}", capture.events.items[1].arguments_json.?);
+    }
+
+    // 2. Missing or empty toolName on tool-input-start followed by a non-empty final tool-call
+    //    keeps its original conflicting_tool_name rejection and emits no speculative start.
+    const invalid_starts = [_][]const u8{
+        "data: {\"type\":\"tool-input-start\",\"id\":\"m1\"}\n\n" ++
+            "data: {\"type\":\"tool-input-delta\",\"id\":\"m1\",\"delta\":\"{\\\"path\\\":\\\"m.txt\\\"}\"}\n\n" ++
+            "data: {\"type\":\"tool-input-end\",\"id\":\"m1\"}\n\n" ++
+            "data: {\"type\":\"tool-call\",\"toolCallId\":\"m1\",\"toolName\":\"read_file\"}\n\n" ++
+            test_tool_calls_finish,
+        "data: {\"type\":\"tool-input-start\",\"id\":\"e1\",\"toolName\":\"\"}\n\n" ++
+            "data: {\"type\":\"tool-input-end\",\"id\":\"e1\"}\n\n" ++
+            "data: {\"type\":\"tool-call\",\"toolCallId\":\"e1\",\"toolName\":\"read_file\",\"input\":{\"path\":\"e.txt\"}}\n\n" ++
+            test_tool_calls_finish,
+    };
+    for (invalid_starts) |payload| {
+        var capture: TestToolStartCapture = .{ .alloc = alloc };
+        defer capture.deinit();
+        var reader = std.Io.Reader.fixed(payload);
+        var completion = try consumeSseStream(alloc, &reader, &capture, TestToolStartCapture.onContent, TestToolStartCapture.onToolStart, &cancel_flag);
+        defer deinitGatewayCompletion(alloc, &completion);
+
+        try std.testing.expectEqual(
+            types.AuthoritativeToolAdmission{ .reject_malformed_provider_result = .conflicting_tool_name },
+            types.authoritativeToolAdmission(completion),
+        );
+        try std.testing.expectEqual(@as(usize, 0), capture.events.items.len);
+    }
 }
 
 test "an AI Gateway call id an earlier step, this turn, or the wire already uses gets an fx id" {

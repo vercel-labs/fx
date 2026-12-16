@@ -188,12 +188,14 @@ pub const ProvisionalToolStatuses = struct {
         var observed_label = if (is_toolbox) null else label_value;
         var observed_kind = activity_kind;
         var shown_tool_name = tool_name;
+        var shown_arguments_json = arguments_json;
         const argument_label: ?[]const u8 = if (is_toolbox) resource: {
             const json = arguments_json orelse break :resource null;
             if (try toolboxBuiltinRunRow(scratch.allocator(), hooks.tool_registry, json, &buf)) |row| {
                 observed_label = row.label_value;
                 observed_kind = row.activity_kind;
                 shown_tool_name = row.tool_name;
+                shown_arguments_json = row.arguments_json;
                 break :resource row.label;
             }
             // While the arguments stream in they do not parse yet, but the
@@ -223,13 +225,19 @@ pub const ProvisionalToolStatuses = struct {
         // Any other builtin call's row names its target, such as the file a
         // read opens, once that value streams in.
         const builtin = hooks.tool_registry.lookup(tool_name);
-        const streamed_value = if (builtin) |spec| if (!is_toolbox and !is_subagent and observed_label == null)
-            if (tooling_presentation.streamedLabelValue(spec.label_arg_kind, arguments_json orelse "")) |value|
-                try tooling_presentation.shownLabelValue(scratch.allocator(), spec.label_arg_kind, value)
+        const streamed_value = if (!is_toolbox and !is_subagent and observed_label == null) blk: {
+            const label_kind: ?tool_dispatch.LabelArgKind = if (builtin) |spec|
+                spec.label_arg_kind
+            else if (tooling_presentation.isProviderSearchAlias(tool_name))
+                .query
             else
-                null
-        else
-            null else null;
+                null;
+            const kind = label_kind orelse break :blk null;
+            break :blk if (tooling_presentation.streamedLabelValue(kind, arguments_json orelse "")) |value|
+                try tooling_presentation.shownLabelValue(scratch.allocator(), kind, value)
+            else
+                null;
+        } else null;
         if (streamed_value) |value| observed_label = value;
         // Every target is cut to fit the row's label, such as the whole query
         // of a provider's own search, which no builtin spec names.
@@ -258,13 +266,17 @@ pub const ProvisionalToolStatuses = struct {
         }
         self.tracked.items[index].shown = true;
         const tracked = self.tracked.items[index];
+        const provisional_arguments: ?[]const u8 = if (try wholeArguments(scratch.allocator(), shown_arguments_json)) |whole|
+            try execution_memory.redactToolArgumentsJson(scratch.allocator(), shown_tool_name, whole)
+        else
+            null;
         hooks.push_tool_lifecycle(hooks.ctx, .{
             .provisional = .{
                 .id = .{ .turn_id = turn_id, .call_id = tool_id },
                 .presentation_group_id = self.presentation_group_id,
                 .tool_name = shown_tool_name,
                 .activity_kind = observed_kind,
-                .arguments_json = try wholeArguments(scratch.allocator(), arguments_json),
+                .arguments_json = provisional_arguments,
                 .cancelled_summary = try trackedCancelledSummary(scratch.allocator(), hooks.tool_registry, tracked),
             },
         }) catch |err| {
@@ -979,6 +991,8 @@ const BuiltinRunRow = struct {
     /// What the row names, so it is not named again as more arguments
     /// arrive. Null while the row waits for the tool's target.
     label_value: ?[]const u8,
+    /// Unwrapped arguments for `tool_name` once the toolbox call is whole.
+    arguments_json: ?[]const u8 = null,
 };
 
 /// The row of a streaming toolbox call whose arguments so far, whole or
@@ -1034,6 +1048,7 @@ fn toolboxBuiltinRunRow(
         .activity_kind = activity_kind,
         .label = try formatProvisionalProgressLabel(buf, action_label, encoded.bytes),
         .label_value = value,
+        .arguments_json = if (whole) shown.arguments_json else null,
     };
 }
 
@@ -4957,4 +4972,24 @@ test "failure status detail terminal-encodes the actionable edit failure reason"
     const detail = (try failureStatusDetail(arena, call, result, failure_output, &.{})).?;
     try std.testing.expect(std.mem.findScalar(u8, detail, 0x1b) == null);
     try std.testing.expect(std.mem.find(u8, detail, "\\x1b") != null);
+}
+
+test "provisional publish extracts safe query for provider search and ignores content before path" {
+    const alloc = std.testing.allocator;
+    var capture = ProvisionalStatusTestCapture{
+        .alloc = alloc,
+        .tool_registry = test_builtin_tools.advertisement_set.registry,
+    };
+    defer capture.deinit();
+    const hooks = capture.hooks();
+    var statuses: ProvisionalToolStatuses = .{};
+    defer statuses.deinit(alloc);
+
+    try statuses.publish(&hooks, alloc, 1, "ws_1", "exa_search", .read, "Searching", null, "{\"query\":\"zig 0.17\"}");
+    try statuses.publish(&hooks, alloc, 1, "r_1", "read_file", .read, "Reading", null, "{\"content\":\"SECRET_FILE_BODY\",\"path\":\"safe.txt\"}");
+
+    try std.testing.expectEqual(@as(usize, 4), capture.events.items.len);
+    try std.testing.expect(std.mem.find(u8, capture.events.items[1].progress.text, "zig 0.17") != null);
+    try std.testing.expect(std.mem.find(u8, capture.events.items[3].progress.text, "safe.txt") != null);
+    try std.testing.expect(std.mem.find(u8, capture.events.items[3].progress.text, "SECRET_FILE_BODY") == null);
 }

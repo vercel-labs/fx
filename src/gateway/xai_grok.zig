@@ -397,15 +397,18 @@ pub fn completeFromStream(
 ) !stream_provider.Result {
     var events = request.events;
     var key_slot: [1][]const u8 = undefined;
-    var completion = try consumeSse(
+    var completion = try consumeSseCallbacks(
         alloc,
         reader,
-        &events,
-        stream_provider.EventSink.onContentChunk,
-        stream_provider.EventSink.onToolStart,
-        stream_provider.EventSink.onReasoningChunk,
-        stream_provider.EventSink.onReasoningStart,
-        stream_provider.EventSink.onToolInputChunk,
+        .{
+            .context = &events,
+            .on_content = stream_provider.EventSink.onContentChunk,
+            .on_tool_start = stream_provider.EventSink.onToolStart,
+            .on_reasoning = stream_provider.EventSink.onReasoningChunk,
+            .on_reasoning_start = stream_provider.EventSink.onReasoningStart,
+            .on_tool_input = stream_provider.EventSink.onToolInputChunk,
+            .on_tool_input_progress = stream_provider.EventSink.onToolInputProgress,
+        },
         request.cancel_flag,
         request.content_capture_limit,
         progress,
@@ -443,19 +446,41 @@ fn consumeSse(
     /// The token the request sent, which the failure detail masks.
     secrets: []const []const u8,
 ) !types.ModelCompletion {
+    return consumeSseCallbacks(
+        alloc,
+        reader,
+        .{
+            .context = callback_ctx,
+            .on_content = on_content_chunk,
+            .on_tool_start = on_tool_start,
+            .on_reasoning = on_reasoning_chunk,
+            .on_reasoning_start = on_reasoning_start,
+            .on_tool_input = on_tool_input_chunk,
+        },
+        cancel_flag,
+        content_capture_limit,
+        progress,
+        conversation,
+        secrets,
+    );
+}
+
+fn consumeSseCallbacks(
+    alloc: Allocator,
+    reader: *std.Io.Reader,
+    callbacks: responses_protocol.StreamCallbacks,
+    cancel_flag: *std.atomic.Value(bool),
+    content_capture_limit: ?usize,
+    progress: ?sse_stream.Progress,
+    conversation: tool_call_ids.Conversation,
+    /// The token the request sent, which the failure detail masks.
+    secrets: []const []const u8,
+) !types.ModelCompletion {
     var reducer = try responses_protocol.Reducer.init(alloc, conversation);
     defer reducer.deinit(alloc);
     reducer.secrets = secrets;
     var sse: sse_stream.Reader = .{ .max_event_bytes = max_sse_line_bytes, .max_total_bytes = max_sse_aggregate_bytes, .progress = progress };
     defer sse.deinit(alloc);
-    const callbacks = responses_protocol.StreamCallbacks{
-        .context = callback_ctx,
-        .on_content = on_content_chunk,
-        .on_tool_start = on_tool_start,
-        .on_reasoning = on_reasoning_chunk,
-        .on_reasoning_start = on_reasoning_start,
-        .on_tool_input = on_tool_input_chunk,
-    };
     const stream_limits = responses_protocol.StreamLimits{
         .aggregate_bytes = max_sse_aggregate_bytes,
         .count_json_bytes = false,
