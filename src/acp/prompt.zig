@@ -6159,6 +6159,7 @@ fn pushToolLifecycle(raw_ctx: *anyopaque, event: types.ToolLifecycleEvent) !void
                 .argument_integrity = started.argument_integrity,
                 .resolved_display_target = started.resolved_display_target,
                 .toolbox_entry = started.toolbox_entry,
+                .mcp_server_hint = started.mcp_server_hint,
             });
         },
         .terminal => |terminal| {

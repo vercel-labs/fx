@@ -2390,7 +2390,15 @@ fn formatToolAction(
 
     const action = try tool_presentation.shownAction(arena, ctx.tool_registry, spec, args, call);
     const value = display_target orelse call.resolved_display_target orelse action.value orelse action.presentation.label_arg_default;
-    return formatToolActionValue(arena, presentationLabel(action.presentation, state, denied_label), value);
+    const label = presentationLabel(action.presentation, state, denied_label);
+    if (toolbox.isCall(call.name) and std.mem.eql(u8, label, "Cancelled")) {
+        const active = action.presentation.action_label;
+        if (active.len != 0) {
+            const cancelled = try arena.print("Cancelled {c}{s}", .{ std.ascii.toLower(active[0]), active[1..] });
+            return formatToolActionValue(arena, cancelled, value);
+        }
+    }
+    return formatToolActionValue(arena, label, value);
 }
 
 /// The line of a call of an MCP tool, made directly or through a toolbox
@@ -3780,7 +3788,8 @@ test "a toolbox run of a built-in tool reads as a direct call of it in every sta
     try std.testing.expectEqualStrings("● Using\x1b[0m " ++ shared_theme.fx_dark.tool_stdout_style ++ "Fixture to echo\x1b[0m", try app.describeToolAction(app.agent(), arena, mcp));
     try std.testing.expectEqualStrings("● Used\x1b[0m " ++ shared_theme.fx_dark.tool_stdout_style ++ "Fixture to echo\x1b[0m", try app.describeToolActionCompleted(app.agent(), arena, mcp));
     try std.testing.expectEqualStrings("● Couldn't use\x1b[0m " ++ shared_theme.fx_dark.tool_stdout_style ++ "Fixture to echo\x1b[0m", try app.describeToolActionDenied(app.agent(), arena, mcp, "Failed"));
-    // An open of an MCP tool names it the same way.
+    const list: ToolCall = .{ .id = "list", .name = "toolbox", .arguments_json = "{\"search\":\"\",\"server\":\"slack\"}" };
+    try std.testing.expectEqualStrings("● Cancelled listing\x1b[0m " ++ shared_theme.fx_dark.tool_stdout_style ++ "Slack tools\x1b[0m", try app.describeToolActionDenied(app.agent(), arena, list, "Cancelled"));
     const open: ToolCall = .{ .id = "open", .name = "toolbox", .arguments_json = "{\"open\":\"mcp_fixture_echo\"}" };
     try std.testing.expectEqualStrings("● Loaded\x1b[0m " ++ shared_theme.fx_dark.tool_stdout_style ++ "Fixture echo tool\x1b[0m", try app.describeToolActionCompleted(app.agent(), arena, open));
     const unknown: ToolCall = .{ .id = "unknown", .name = "toolbox", .arguments_json = "{\"run\":\"no_such_tool\",\"arguments\":{}}" };

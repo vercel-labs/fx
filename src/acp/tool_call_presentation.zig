@@ -66,8 +66,11 @@ pub fn describeToolTitle(registry: tool_dispatch.Registry, arena: Allocator, cal
     // does not know is only what the model sent: it reads in words when its
     // alias does, and as typed otherwise, since it may be no tool fx has.
     if (types.isMcpToolName(call.name)) {
-        if (call.carried_by != null) return mcp_tool_words.words(arena, call.name, call.mcp_tool, "");
-        if (try mcp_tool_words.guess(arena, call.name, "")) |words| return words;
+        const words = if (call.carried_by != null)
+            try mcp_tool_words.words(arena, call.name, call.mcp_tool, call.mcp_server_hint)
+        else
+            try mcp_tool_words.guess(arena, call.name, call.mcp_server_hint);
+        if (words) |shown| return mcpTitle(arena, try mcp_tool_words.action(arena, shown), shown);
     }
     return arena.print("{s}", .{call.name});
 }
@@ -100,9 +103,14 @@ pub fn mcpTarget(registry: tool_dispatch.Registry, arena: Allocator, shown: Tool
     return toolbox.mcpToolTarget(arena, shown.name, shown.arguments_json);
 }
 
+fn mcpTitle(arena: Allocator, known: ?mcp_tool_words.Action, fallback: []const u8) Allocator.Error![]const u8 {
+    const action = known orelse return fallback;
+    return arena.print("{s} {s}", .{ action.verb.active, action.target });
+}
+
 /// Title and host metadata for one tool call. `mcp_identity`, resolved from
 /// the session's MCP catalog for `mcpTarget`, gives MCP calls the server's
-/// display title or the tool's own name, and a toolbox open the tool it
+/// display title or a description of the action, and a toolbox open the tool it
 /// opens in words. Out of memory reaches the caller; other title failures
 /// show the generic "Tool call".
 pub fn describeToolCall(
@@ -120,8 +128,9 @@ pub fn describeToolCall(
         };
     }
     if (mcp_identity) |identity| {
+        const name: types.McpToolName = .{ .server = identity.server, .tool = identity.tool };
         return .{
-            .title = identity.title orelse identity.tool,
+            .title = identity.title orelse try mcpTitle(arena, try mcp_tool_words.namedAction(arena, name), identity.tool),
             .meta = .{ .mcp = .{ .server = identity.server, .tool = identity.tool } },
         };
     }
@@ -300,6 +309,12 @@ test "describeToolCall flags internal discovery and names MCP identity" {
     try std.testing.expect(!read.meta.internal);
     try std.testing.expect(read.meta.mcp == null);
 
+    var service = "slack".*;
+    var search_name = "slack_search_messages".*;
+    const messages = try describeToolCall(registry, arena, .{ .id = "messages", .name = "mcp_slack_slack_search_messages", .arguments_json = "{}" }, .{ .server = &service, .tool = &search_name });
+    try std.testing.expectEqualStrings("Searching Slack messages", messages.title);
+    try std.testing.expectEqualStrings("slack_search_messages", messages.meta.mcp.?.tool);
+
     var server_name = "mini".*;
     var tool_name = "browser_eval".*;
     const untitled = try describeToolCall(registry, arena, .{ .id = "d", .name = "mcp_mini_browser_eval", .arguments_json = "{}" }, .{
@@ -347,7 +362,7 @@ test "FXC-2322_U1: describeToolCall passes OutOfMemory up instead of the generic
     const unregistered: ToolCall = .{ .id = "unregistered", .name = "mcp_fake_echo", .arguments_json = "{}" };
     try std.testing.expectError(error.OutOfMemory, describeToolCall(builtin_tools.registry, failing_unregistered.allocator(), unregistered, null));
 
-    // With an MCP identity, the title comes from the identity and nothing allocates.
+    // A tool without an action verb borrows its name from the identity.
     var failing_identified = std.testing.FailingAllocator.init(testing_allocator.no_resize, .{ .fail_index = 0 });
     var server_name = "fake".*;
     var tool_name = "echo".*;

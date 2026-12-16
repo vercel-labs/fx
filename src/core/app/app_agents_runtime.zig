@@ -5252,6 +5252,8 @@ pub fn Runtime(comptime App: type) type {
                         .name = started.tool_name,
                         .arguments_json = started.arguments_json orelse "{}",
                         .mcp_tool = started.mcp_tool,
+                        .toolbox_entry = started.toolbox_entry,
+                        .mcp_server_hint = started.mcp_server_hint,
                     };
                     // The plain label, as fx ask names the call; the screen's
                     // own rows are styled.

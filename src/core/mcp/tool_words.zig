@@ -116,6 +116,35 @@ pub fn action(scratch: Allocator, text: []const u8) Allocator.Error!?Action {
     return null;
 }
 
+/// Editors can borrow a tool's own name when it has no action verb.
+pub fn namedAction(scratch: Allocator, name: types.McpToolName) Allocator.Error!?Action {
+    const tool = withoutServerName(name.tool, name.server);
+    for (verbs) |verb| {
+        if (!std.ascii.startsWithIgnoreCase(tool, verb.base)) continue;
+        return action(scratch, try named(scratch, name) orelse return null);
+    }
+    return null;
+}
+
+/// Before the catalog arrives, only a unique configured prefix can split an alias.
+pub fn serverHint(alias: []const u8, servers: []const []const u8) []const u8 {
+    if (!types.isMcpToolName(alias) or tool_names.isHashedAlias(alias)) return "";
+    var match: ?[]const u8 = null;
+    for (servers) |server| {
+        if (!tool_names.matchesServer(alias, server)) continue;
+        if (match != null) return "";
+        match = server;
+    }
+    return match orelse "";
+}
+
+test "server hints leave ambiguous tool aliases unnamed" {
+    const alias = "mcp_team_notes_search";
+    try std.testing.expectEqualStrings("team_notes", serverHint(alias, &.{"team_notes"}));
+    try std.testing.expectEqualStrings("", serverHint(alias, &.{ "team", "team_notes" }));
+    try std.testing.expectEqualStrings("", serverHint(alias, &.{"other"}));
+}
+
 const AliasParts = struct {
     server: []const u8,
     tool: []const u8,

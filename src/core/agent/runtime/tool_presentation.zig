@@ -1321,6 +1321,7 @@ pub noinline fn startToolVisibleLifecycle(
         .place_after_current_transcript = false,
         .resolved_display_target = call.resolved_display_target,
         .toolbox_entry = toolbox.entryKind(call),
+        .mcp_server_hint = call.mcp_server_hint,
         .command_placement = call.command_placement,
         .cancelled_summary = cancelled_summary,
     } });

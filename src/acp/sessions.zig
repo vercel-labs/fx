@@ -35,6 +35,7 @@ const agent_execution_memory = @import("../core/agent/execution_memory.zig");
 const tool_dispatch = @import("../core/tooling/tool_dispatch.zig");
 const tool_call_presentation = @import("tool_call_presentation.zig");
 const toolbox = @import("../core/tooling/toolbox.zig");
+const mcp_tool_words = @import("../core/mcp/tool_words.zig");
 const runtime_tool_presentation = @import("../core/agent/runtime/tool_presentation.zig");
 const read_result_presentation = @import("../core/tooling/read_tool_result_presentation.zig");
 const history_pages = @import("history_pages.zig");
@@ -2234,16 +2235,21 @@ pub fn planToolCallFrame(
         saved,
     );
     // A toolbox run replays as the tool it ran, as it was shown live.
-    const shown = try tool_call_presentation.shownCall(arena, call);
+    var shown = try tool_call_presentation.shownCall(arena, call);
     const name = tool_call_presentation.acpToolName(shown.name);
     // MCP identity comes from the live catalog, or from the identity recorded
     // when the session made the call; it is never guessed from the exposed
     // name.
-    const mcp_identity = if (try tool_call_presentation.mcpTarget(registry, arena, shown)) |target|
+    const mcp_target = try tool_call_presentation.mcpTarget(registry, arena, shown);
+    const mcp_identity = if (mcp_target) |target|
         (if (session_host) |h| try h.catalog.toolIdentity(arena, target) else null) orelse
             if (identities) |record| try record.lookup(arena, target) else null
     else
         null;
+    // Older sessions may have no recorded identity. A display hint must not populate MCP metadata.
+    if (mcp_identity == null) if (mcp_target) |target| if (session_host) |h| {
+        if (types.isMcpToolName(target)) shown.mcp_server_hint = mcp_tool_words.serverHint(target, try h.catalog.serverNames(arena));
+    };
     const presentation = try tool_call_presentation.describeToolCall(registry, arena, shown, mcp_identity);
     const masked_arguments = try agent_execution_memory.redactToolArgumentsJson(arena, shown.name, shown.arguments_json);
     // Parsed with the arena and returned in the frame; no deinit, the caller's

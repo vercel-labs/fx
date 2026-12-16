@@ -3235,7 +3235,8 @@ describe("fx ask presentation", () => {
       await session.waitForText("__FX_EXIT_0__", MCP_TIMEOUT);
       // Each row without its marker, which says where it sits in its group.
       const rows = askRows(await session.captureFullScrollback()).map((line) => line.slice(2));
-      expect(rows).toContain("Used Fixture to get item");
+      expect(rows).toContain("Loading Fixture get item tool");
+      expect(rows).toContain("Got Fixture item");
       expect(rows).toContain("Used My_srv to echo");
       expect(rows.filter((line) => line.includes("get item 2") || line.includes("an MCP tool") || line.includes("mcp_"))).toEqual([]);
     },

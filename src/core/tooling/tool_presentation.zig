@@ -2082,7 +2082,7 @@ pub fn shownAction(arena: Allocator, registry: tool_dispatch.Registry, spec: *co
     const value = if (kind == .skill)
         try arena.print("skill {s}", .{target})
     else if (types.isMcpToolName(target))
-        try mcp_tool_words.definition(arena, try mcp_tool_words.words(arena, target, call.mcp_tool, ""))
+        try mcp_tool_words.definition(arena, try mcp_tool_words.words(arena, target, call.mcp_tool, call.mcp_server_hint))
     else if (kind == .tool)
         try arena.print("{s} tool", .{target})
     else
