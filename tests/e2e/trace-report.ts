@@ -118,7 +118,7 @@ export type TraceSession = {
  * (`src/core/output/status_note.zig`). The transcript line that names a saved trace's path, "Trace saved at <path>.",
  * stays, and is not one of them.
  */
-const TRACE_END_NOTICES = ["Tracecopiedtoclipboard.", "Tracesaved.Review", "Couldnotcreatetrace.", "Failedtobuildtrace."];
+const TRACE_END_NOTICES = ["Tracecopiedtoclipboard.", "Tracesaved.Review", "Couldnotcreatetrace:", "Couldnotcreatetrace(", "Failedtobuildtrace."];
 
 /** How long a note that ends a `/trace` can show, with a margin: a failure shows longest (`status_note.error_show_ms`). */
 const TRACE_END_NOTE_GONE_MS = 12_000;

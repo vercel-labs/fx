@@ -3626,6 +3626,83 @@ test.skipIf(!tmuxAvailable())(
   TEST_TIMEOUT,
 );
 
+// A `$skill` prompt typed while a reply streams after a provider-run search cannot join the turn, so it runs next. The
+// finished reply's turn ends completed, and the user's Stop hook still judges that reply: the end of the search's tools
+// phase asked the turn to stop for the prompt, and that cancel must not stop the hook (FXC-4793).
+test.skipIf(!tmuxAvailable())(
+  "a `$skill` prompt typed while a reply streams after a provider-run search runs next, and the reply's Stop hook still runs",
+  async () => {
+    const fixture = makeFixture();
+    const skillDir = join(fixture.home, ".fx", "skills", STEER_SKILL);
+    mkdirSync(skillDir, { recursive: true });
+    writeFileSync(join(skillDir, "SKILL.md"), `---\nname: ${STEER_SKILL}\ndescription: Steer skill fixture\n---\n${SKILL_BODY}\n`);
+    const stopLog = join(fixture.root, "stop-hook.log");
+    const tracePath = join(fixture.root, "trace.log");
+    writeProjectHooks(fixture, {
+      hooks: { Stop: [{ hooks: [{ type: "command", id: "stop-log", command: 'cat >> "$REV_LOG"', timeout: 60 }] }] },
+    });
+    await trust(fixture, "stop-log");
+    let release!: () => void;
+    const released = new Promise<void>((resolve) => { release = resolve; });
+    const encoder = new TextEncoder();
+    const frame = (event: object) => encoder.encode(`data: ${JSON.stringify(event)}\n\n`);
+    const turnBodies: string[] = [];
+    const gateway = startDynamicFakeGateway((raw) => {
+      if (raw.includes("Generate a short title")) return fakeGatewayFinalText("Skill after search title");
+      turnBodies.push(raw);
+      if (turnBodies.length > 1) return fakeGatewayFinalText("SKILL_AFTER_SEARCH_DONE");
+      return new Response(new ReadableStream({
+        async start(controller) {
+          const id = "provider_search", input = { query: "SKILL_SEARCH_QUERY" };
+          controller.enqueue(frame({ type: "tool-input-start", id, toolName: "exa_search" }));
+          controller.enqueue(frame({ type: "tool-input-delta", id, delta: JSON.stringify(input) }));
+          controller.enqueue(frame({ type: "tool-input-end", id }));
+          controller.enqueue(frame({ type: "tool-call", toolCallId: id, toolName: "exa_search", input, providerExecuted: true }));
+          controller.enqueue(frame({ type: "tool-result", toolCallId: id, toolName: "exa_search", result: { results: [{ title: "result", url: "https://example.com/r" }] } }));
+          controller.enqueue(frame({ type: "text-delta", id: "answer", delta: "HELD_AFTER_SEARCH " }));
+          await released;
+          controller.enqueue(frame({ type: "text-delta", id: "answer", delta: "SEARCH_REPLY_DONE" }));
+          controller.enqueue(frame({ type: "finish", finishReason: { unified: "stop", raw: "stop" }, usage: { inputTokens: { total: 3 }, outputTokens: { total: 5 } } }));
+          controller.enqueue(encoder.encode("data: [DONE]\n\n"));
+          controller.close();
+        },
+      }), { headers: { "content-type": "text/event-stream" } });
+    }, { models: () => catalog });
+    const { session } = await launchGateway(fixture, gateway, { REV_LOG: stopLog, FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "worker" });
+    try {
+      await session.sendText("Search the web.");
+      await session.waitForText("HELD_AFTER_SEARCH", TIMEOUT);
+      // Typing `$` opens the skill list: Enter takes the highlighted skill, and the rest of the text follows it.
+      await session.sendLiteralText(`$${STEER_SKILL}`);
+      await session.waitForPane((pane) => pane.includes(STEER_SKILL) && pane.includes("enter use"), TIMEOUT);
+      await session.sendKeys("Enter");
+      await session.sendLiteralText(` ${SKILL_STEER_TEXT}`);
+      await session.sendKeys("Enter");
+      const admitted = () => existsSync(tracePath) && readFileSync(tracePath, "utf8").includes("event=steering_admission");
+      expect(await waitForCondition(admitted, TIMEOUT)).toBe(true);
+      expect(turnBodies).toHaveLength(1);
+    } finally {
+      release();
+    }
+    await session.waitForReplyAndTurnEnd("SKILL_AFTER_SEARCH_DONE", TIMEOUT);
+    await session.waitForComposer(TIMEOUT);
+    // The skill prompt ran as a turn of its own, after the reply's turn.
+    expect(turnBodies).toHaveLength(2);
+    expect(turnBodies[1]).toContain("SEARCH_REPLY_DONE");
+    expect(turnBodies[1]).toContain(SKILL_BODY);
+    expect(turnBodies[1]).toContain(SKILL_STEER_TEXT);
+    // The user's Stop hook judged both replies, the searched one first.
+    const inputs = readFileSync(stopLog, "utf8");
+    expect(inputs).toContain('"last_assistant_message":"HELD_AFTER_SEARCH SEARCH_REPLY_DONE"');
+    expect(inputs.indexOf("SEARCH_REPLY_DONE")).toBeLessThan(inputs.indexOf('"last_assistant_message":"SKILL_AFTER_SEARCH_DONE"'));
+    const scrollback = await session.captureFullScrollback();
+    expect(scrollback).not.toContain("Cancelled");
+    expect(scrollback).not.toMatch(/failed:\s+was\s+cancelled/);
+    expect(readFileSync(join(fixture.root, "stderr.log"), "utf8")).toBe("");
+  },
+  TEST_TIMEOUT,
+);
+
 // Two plain steers, each sent while the hook waits, both join one turn: neither cancels the compaction, so the turn ends
 // with its reply and no interruption. The hook runs three times: a wait for each steer, then a run that returns at once.
 test.skipIf(!tmuxAvailable())(
