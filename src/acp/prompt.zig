@@ -2525,6 +2525,10 @@ fn handleManualCompact(
 
     const refold = try agent_runtime.keptReasoningToRefold(arena, deps.agent_stream_provider, history);
     const toolbox_menu = try session.session_rt.agent.compactionToolboxMenu(alloc, arena, history);
+    // Restores the conversation's calibration, which tells the size of the
+    // last request its model took.
+    const size = try agent_runtime.manualCompactionSize(arena, &session.session_rt.agent, history, capabilities, session.turn_settings.auto_compact_percent, session.provider, session.model);
+    summary_model.last_taken_bytes = session.session_rt.agent.lastTakenRequestBytes(session.provider.label(), session.model);
     // The summary works in `c_allocator` under the arena, which frees as the
     // summary goes (`compactor.compact`).
     var result = agent_runtime.compactContext(arena, std.heap.c_allocator, &deps, .{
@@ -2534,7 +2538,7 @@ fn handleManualCompact(
         .compactor = .{
             .history = history,
             .append_messages = session_runtime.appendHistoryChatMessages,
-            .size = try agent_runtime.manualCompactionSize(arena, &session.session_rt.agent, history, capabilities, session.turn_settings.auto_compact_percent, session.provider, session.model),
+            .size = size,
             .caller = summary_model.caller(),
             .records = if (sessionChildCapability(session)) |capability| result_store.compactorStore(capability) else null,
             .cancel_flag = &session.cancel_flag,
@@ -6243,7 +6247,8 @@ fn pushToolLifecycle(raw_ctx: *anyopaque, event: types.ToolLifecycleEvent) !void
             if (ctx.state.cfg.minimalKernel()) server.noteSteeringTool(ctx.state, terminal.id.call_id, false);
             try ctx.sendProviderTerminal(terminal.id.call_id, terminal.outcome, terminal.result);
         },
-        .progress, .turn_finished => {},
+        // ACP sends a command's status from its own sink (`onCommandStatus`).
+        .progress, .command_status, .turn_finished => {},
     }
 }
 
@@ -10681,6 +10686,8 @@ test "ACP registry callbacks preserve snapshot bytes before transient context" {
     try std.testing.expectEqualStrings("", ctx.modelVisibleProjectContext());
     try std.testing.expect(!(try ctx.toolContext(arena)).context_enabled);
     try std.testing.expect(!agentRuntimeDeps(&ctx).context_enabled);
+    try std.testing.expect(!agentRuntimeDeps(&ctx).early_tool_request_notices);
+    try std.testing.expect(!agentRuntimeDeps(&ctx).pending_tool_headers);
 }
 
 fn turnBytesOfToolCallbacks(ctx: *AcpContext, call: ToolCall, instructions: []const u8) !usize {

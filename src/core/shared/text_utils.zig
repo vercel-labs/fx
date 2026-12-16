@@ -3534,10 +3534,11 @@ fn coverSecrets(span_seg: Segment, from: UnitContext, span: SecretSpan) SecretSp
             var at = unit.at;
             while (at < unit_end) : (at += 1) {
                 const found = findKnownSecretSpan(text, at) orelse continue;
+                if (!payForFound(seg, &covered, at, found)) return covered;
                 if (own_close) |close| {
                     if (close.readAsOwn(at, found)) continue;
                 }
-                if (!growCover(seg, &covered, at, found)) return covered;
+                extendCover(&covered, found);
             }
             if (unit.startsWord(seg)) {
                 if (matchesPasswordOrCookie(unit.ruleAt(seg))) |found| {
@@ -3562,23 +3563,35 @@ fn coverSecrets(span_seg: Segment, from: UnitContext, span: SecretSpan) SecretSp
     return covered;
 }
 
-/// Grows `covered` to the end of `found`, a secret that starts at `at`
-/// inside it, and pays `found`'s length from the read budget. False when the
-/// budget runs out: `covered` then runs to its segment's end, `inexact`, so
-/// it fails closed.
+/// Pays for `found`, a secret that starts at `at` inside `covered`
+/// (`payForFound`), and grows `covered` to its end. False when the budget
+/// runs out.
 fn growCover(seg: Segment, covered: *SecretSpan, at: usize, found: SecretSpan) bool {
+    if (!payForFound(seg, covered, at, found)) return false;
+    extendCover(covered, found);
+    return true;
+}
+
+/// Pays the length of `found`, a secret that starts at `at`, from the read
+/// budget, also when the cover then leaves it out (`OwnClose.readAsOwn`):
+/// finding it read that far. False when the budget runs out: `covered` then
+/// runs to its segment's end, `inexact`, so it fails closed.
+fn payForFound(seg: Segment, covered: *SecretSpan, at: usize, found: SecretSpan) bool {
     const inner_end = found.prefix_end + found.value_len;
-    if (!seg.takeWork(inner_end -| at)) {
-        covered.value_len = seg.end - covered.prefix_end;
-        covered.inexact = true;
-        return false;
-    }
+    if (seg.takeWork(inner_end -| at)) return true;
+    covered.value_len = seg.end - covered.prefix_end;
+    covered.inexact = true;
+    return false;
+}
+
+/// Grows `covered` to the end of `found`, a secret inside it.
+fn extendCover(covered: *SecretSpan, found: SecretSpan) void {
+    const inner_end = found.prefix_end + found.value_len;
     if (inner_end > covered.prefix_end + covered.value_len) {
         covered.value_len = inner_end - covered.prefix_end;
         covered.quote = found.quote;
         covered.inexact = true;
     }
-    return true;
 }
 
 /// The shell word right after the quote that closes `span`'s own value, when
@@ -8222,6 +8235,26 @@ test "a cover that grows a value across an inner field's quote makes the collect
     var kept: SecretValues = .{};
     try kept.collect(arena, "MY_TOKEN='opaque secret+value' done");
     try std.testing.expect(!kept.inexact);
+}
+
+test "a cover pays for each key inside the value that reads the closing quote as its own" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // Each `TOKEN=` reads the run after it up to the value's closing quote,
+    // which it takes as its own. Each read pays, so a long run spends the
+    // budget and the cover masks to its segment's end instead of reading the
+    // run again for each name.
+    const names = try arena.alloc(u8, 6 * 100_000);
+    for (0..100_000) |i| @memcpy(names[6 * i ..][0..6], "TOKEN=");
+    const text = try std.mem.concat(arena, u8, &.{ "MY_TOKEN='", names, "' after" });
+    const span = findSecretSpan(text, 0).?;
+    try std.testing.expect(span.inexact);
+    try std.testing.expectEqual(text.len, span.prefix_end + span.value_len);
+    for ([_][]const u8{ try maskSecrets(arena, text), try maskSecretsCutShort(arena, text) }) |masked| {
+        try std.testing.expectEqualStrings("MY_TOKEN='[redacted]", masked);
+    }
 }
 
 test "a cover's reads pay for each run of backslashes they step over" {

@@ -2,11 +2,84 @@ const std = @import("std");
 const fmt_rt = @import("../shared/fmt_rt.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const io_mod = @import("../shared/io.zig");
+const model_context_encoding = @import("../shared/model_context_encoding.zig");
 const types = @import("../shared/types.zig");
 const context_limits = @import("../config/context_limits.zig");
+const pathing = @import("pathing.zig");
 const workspace_access = @import("workspace_access.zig");
 
 const Allocator = std.mem.Allocator;
+
+pub const ContentSha256 = [std.crypto.hash.sha2.Sha256.digest_length]u8;
+
+pub const RootReference = union(enum) {
+    none,
+    active: ContentSha256,
+    unverified,
+    stale,
+};
+
+pub const ActiveRootRule = struct {
+    path: []const u8,
+    content_sha256: ContentSha256,
+    stamp: u64 = 0,
+};
+
+pub const OwnedActiveRootRule = struct {
+    path: []u8,
+    content_sha256: ContentSha256,
+    stamp: u64 = 0,
+
+    pub fn view(self: OwnedActiveRootRule) ActiveRootRule {
+        return .{
+            .path = self.path,
+            .content_sha256 = self.content_sha256,
+            .stamp = self.stamp,
+        };
+    }
+
+    pub fn dupe(self: OwnedActiveRootRule, alloc: Allocator) Allocator.Error!OwnedActiveRootRule {
+        const path = try alloc.dupe(u8, self.path);
+        return .{
+            .path = path,
+            .content_sha256 = self.content_sha256,
+            .stamp = self.stamp,
+        };
+    }
+
+    pub fn deinit(self: *OwnedActiveRootRule, alloc: Allocator) void {
+        alloc.free(self.path);
+        self.* = undefined;
+    }
+};
+
+const reused_root_marker = "\" same-as=\"AGENTS.md\">";
+
+pub fn writeReusedRootHeader(
+    writer: *std.Io.Writer,
+    workspace_root: []const u8,
+    source: []const u8,
+    scope: []const u8,
+) std.Io.Writer.Error!void {
+    try writer.writeAll("<" ++ model_context_encoding.scoped_rules_tag ++ " from=\"");
+    try model_context_encoding.writeScalar(writer, pathing.workspaceRelative(workspace_root, source));
+    try writer.writeAll("\" scope=\"");
+    try model_context_encoding.writeScalar(writer, pathing.workspaceRelative(workspace_root, scope));
+    try writer.writeAll(reused_root_marker);
+}
+
+pub fn noteReusedRootForSource(
+    arena: Allocator,
+    workspace_root: []const u8,
+    note_text: []const u8,
+    source: []const u8,
+) Allocator.Error!bool {
+    if (std.mem.find(u8, note_text, reused_root_marker) == null) return false;
+    const scope = std.Io.Dir.path.dirname(source) orelse return false;
+    var expected: std.Io.Writer.Allocating = .init(arena);
+    writeReusedRootHeader(&expected.writer, workspace_root, source, scope) catch return error.OutOfMemory;
+    return std.mem.find(u8, note_text, expected.written()) != null;
+}
 
 pub const Limits = struct {
     pub const scoped_rules: usize = 32;
@@ -320,6 +393,12 @@ pub const LaterContextInput = struct {
     instruction_filter: ?InstructionFilter = null,
     /// Asked before each instruction file outside the workspace loads.
     outside_read_policy: ?InstructionReadPolicy = null,
+    /// Active workspace root `<project-rules>` file currently in context when
+    /// unambiguously active and permitted. Null falls back to full delivery.
+    active_root: ?ActiveRootRule = null,
+    /// Sources being replaced after an earlier saved note went stale; they
+    /// send their full body instead of referencing the active root.
+    replaced_sources: []const []const u8 = &.{},
 };
 
 /// The stamp (`InstructionFiles.sourceStamp`) of a rule file a selection
@@ -337,8 +416,10 @@ pub const HeldRule = struct {
     path: []const u8,
     /// The file's stamp when fx read the copy, or 0 when the file did not exist.
     stamp: u64,
-    /// The text fx sent, or null when fx knows only the stamp.
+    /// The text fx sent, or null when fx knows only the stamp or root reference.
     text: ?[]const u8,
+    content_sha256: ?ContentSha256 = null,
+    root_ref: RootReference = .none,
     /// Whether a change may go as its changed lines, or must go whole.
     may_diff: bool = true,
 };
@@ -347,6 +428,7 @@ pub const HeldRule = struct {
 pub const RuleUpdateInput = struct {
     workspace_root: []const u8,
     held: []const HeldRule,
+    active_root_digest: ?ContentSha256 = null,
     context_limits: context_limits.Values = .{},
     /// Assigned by `Registry` from its composition when routed through it.
     instruction_files: InstructionFiles = .filesystem,
@@ -360,7 +442,9 @@ pub const RuleUpdateInput = struct {
 pub const RuleCopy = struct {
     path: []u8,
     stamp: u64,
-    text: []u8,
+    text: ?[]u8 = null,
+    content_sha256: ?ContentSha256 = null,
+    root_ref: RootReference = .none,
 };
 
 /// What a turn tells the model about changed rule files. The caller must call
@@ -402,6 +486,9 @@ pub const ProviderContext = struct {
     /// rules from `LaterContextInput.remind_sources` again.
     reminders: ?[]u8 = null,
     reminded_sources: [][]u8 = &.{},
+    /// Active workspace root `<project-rules>` file delivered by an initial
+    /// gather when its full file was validated and rendered in context.
+    active_root: ?OwnedActiveRootRule = null,
 
     pub fn deinit(self: *ProviderContext, alloc: Allocator) void {
         if (self.content) |content| {
@@ -416,6 +503,7 @@ pub const ProviderContext = struct {
         freeOwnedStrings(alloc, self.evaluated_endpoints);
         freeOwnedStrings(alloc, self.notices);
         freeOwnedStrings(alloc, self.reminded_sources);
+        if (self.active_root) |*root| root.deinit(alloc);
         self.* = .{};
     }
 
@@ -433,6 +521,7 @@ pub const GatheredContextSnapshot = struct {
     delivered_sources: [][]u8 = &.{},
     evaluated_endpoints: [][]u8 = &.{},
     notices: [][]u8 = &.{},
+    active_root: ?OwnedActiveRootRule = null,
 
     pub fn deinit(self: *GatheredContextSnapshot, alloc: Allocator) void {
         if (self.contribution) |contribution| {
@@ -443,6 +532,7 @@ pub const GatheredContextSnapshot = struct {
         freeOwnedStrings(alloc, self.delivered_sources);
         freeOwnedStrings(alloc, self.evaluated_endpoints);
         freeOwnedStrings(alloc, self.notices);
+        if (self.active_root) |*root| root.deinit(alloc);
         self.* = .{};
     }
 
@@ -456,6 +546,9 @@ pub const GatheredContextSnapshot = struct {
         result.delivered_sources = try dupeOwnedStrings(alloc, self.delivered_sources);
         result.evaluated_endpoints = try dupeOwnedStrings(alloc, self.evaluated_endpoints);
         result.notices = try dupeOwnedStrings(alloc, self.notices);
+        if (self.active_root) |root| {
+            result.active_root = try root.dupe(alloc);
+        }
         return result;
     }
 
@@ -603,11 +696,13 @@ pub const Registry = struct {
             .delivered_sources = gathered.delivered_sources,
             .evaluated_endpoints = gathered.evaluated_endpoints,
             .notices = gathered.notices,
+            .active_root = gathered.active_root,
         };
         gathered.rule_stamps = &.{};
         gathered.delivered_sources = &.{};
         gathered.evaluated_endpoints = &.{};
         gathered.notices = &.{};
+        gathered.active_root = null;
         errdefer snapshot.deinit(alloc);
 
         if (gathered.content) |content| {
@@ -655,7 +750,7 @@ fn freeOwnedStrings(alloc: Allocator, strings: [][]u8) void {
 fn freeRuleCopies(alloc: Allocator, copies: []RuleCopy) void {
     for (copies) |copy| {
         alloc.free(copy.path);
-        alloc.free(copy.text);
+        if (copy.text) |text| alloc.free(text);
     }
     if (copies.len > 0) alloc.free(copies);
 }

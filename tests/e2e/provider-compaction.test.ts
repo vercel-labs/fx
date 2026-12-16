@@ -386,7 +386,7 @@ describe("provider compaction", () => {
           send({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: 1, clientCapabilities: {} } });
           await answerTo(1);
           send({ jsonrpc: "2.0", id: 2, method: "session/load", params: { sessionId, cwd, mcpServers: [] } });
-          await answerTo(2);
+          expect((await answerTo(2)).error).toBeUndefined();
           // Turn 7 compacts with the provider's block, which keeps turns 4
           // to 6, and its request after the block is refused.
           refuseTurn7 = true;
@@ -1385,7 +1385,7 @@ describe("provider compaction", () => {
         send({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: 1, clientCapabilities: { session: { notices: {} } } } });
         await answerTo(1);
         send({ jsonrpc: "2.0", id: 2, method: "session/load", params: { sessionId, cwd, mcpServers: [] } });
-        await answerTo(2);
+        expect((await answerTo(2)).error).toBeUndefined();
         const mark = messages.length, from = observed.length;
         send({ jsonrpc: "2.0", id: 3, method: "session/prompt", params: { sessionId, prompt: [{ type: "text", text: "TURN 9 Continue." }] } });
         const answer = await answerTo(3);

@@ -137,6 +137,7 @@ test {
     _ = @import("core/app/app_upgrade_runtime.zig");
     _ = @import("core/app/app_worker_runtime.zig");
     _ = @import("core/app/app_workspace_runtime.zig");
+    _ = @import("core/app/authoritative_start_test_controls.zig");
     _ = @import("core/app/composer_clipboard.zig");
     _ = @import("core/app/composer_menu.zig");
     _ = @import("core/app/copy_targets.zig");
@@ -703,12 +704,14 @@ test {
     _ = @import("core/tooling/command_policy.zig");
     _ = @import("core/tooling/command_result_mapping.zig");
     _ = @import("core/tooling/control_names.zig");
+    _ = @import("core/tooling/edit_range.zig");
     _ = @import("core/tooling/file_mutation.zig");
     _ = @import("core/tooling/file_mutation_contract.zig");
     _ = @import("core/tooling/file_mutation_execution.zig");
     _ = @import("core/tooling/host_tool_runtime.zig");
     _ = @import("core/tooling/model_request_budget.zig");
     _ = @import("core/tooling/model_tool_schema.zig");
+    _ = @import("core/tooling/read_file_suggestions.zig");
     _ = @import("core/tooling/read_tool_result_presentation.zig");
     _ = @import("core/tooling/shell_result_notice.zig");
     _ = @import("core/tooling/tool_admission.zig");
@@ -747,6 +750,7 @@ test {
     _ = @import("core/workspace/file_index.zig");
     _ = @import("core/workspace/glob_pattern.zig");
     _ = @import("core/workspace/grep_search.zig");
+    _ = @import("core/workspace/inflight_metrics.zig");
     _ = @import("core/workspace/model_catalog_metrics.zig");
     _ = @import("core/workspace/network_metrics.zig");
     _ = @import("core/workspace/output_limit_metrics.zig");
