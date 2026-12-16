@@ -12,10 +12,13 @@ export function parseStatus(pane: string): Line | null {
   const tail = pane.split("\n").filter((l) => l.trim()).slice(-4).join("\n");
   let m: RegExpExecArray | null;
   if ((m = /Signing in to (\S+) · \/mcp/.exec(tail))) return { k: "signing", who: m[1]!, why: "", r: 0, e: 0 };
-  if ((m = /(\S+) is waiting for approval · \/mcp/.exec(tail))) return { k: "attn", who: m[1]!, why: "waiting", r: 0, e: 0 };
-  if ((m = /(\S+) needs login · \/mcp/.exec(tail))) return { k: "attn", who: m[1]!, why: "login", r: 0, e: 0 };
-  if ((m = /(\S+) failed · \/mcp/.exec(tail))) return { k: "attn", who: m[1]!, why: "failed", r: 0, e: 0 };
+  if ((m = /(\S+) waiting for approval · \/mcp/.exec(tail))) return { k: "attn", who: m[1]!, why: "waiting", r: 0, e: 0 };
+  if ((m = /(\S+) needs login(?: · [^·\n]+)? · \/mcp/.exec(tail))) return { k: "attn", who: m[1]!, why: "login", r: 0, e: 0 };
+  // The model folds a server that keeps failing (it backs off, and no attempt made it ready) into failed.
+  if ((m = /(\S+) (?:failed|keeps failing) · \/mcp/.exec(tail))) return { k: "attn", who: m[1]!, why: "failed", r: 0, e: 0 };
   if ((m = /(\d+) MCP need attention · \/mcp/.exec(tail))) return { k: "many", who: "", why: "", r: Number(m[1]), e: 0 };
+  // fx no longer counts the servers it connects; a status line that does is read, and the model refuses it.
+  if ((m = /MCP: connecting (\d+)/.exec(tail))) return { k: "conn", who: "", why: "", r: Number(m[1]), e: 0 };
   return null;
 }
 
@@ -24,12 +27,15 @@ export class Shell {
   panes: { at: number; label: string; pane: string }[] = [];
   gateway: { stop(): void; baseUrl: string; chatUrl: string } | null = null;
   tui: any = null;
-  constructor(readonly f: Fixture) {}
+  /** `script` is what the fake gateway answers the model's requests with, in order: tool calls and a final text. */
+  constructor(readonly f: Fixture, readonly script: unknown[] = []) {}
 
   /** `width` wide enough keeps a printed sign-in address on one line. */
   async start(extra: Record<string, string> = {}, width = 160) {
-    const { TmuxSession, startFakeGateway } = await targetHelpers();
-    this.gateway = startFakeGateway([], { models: [{ id: "openai/gpt-5", type: "language", tags: ["tool-use"] }] });
+    const { TmuxSession, startFakeGateway, fakeGatewayFinalText } = await targetHelpers();
+    // With no script of its own, the gateway answers the first prompt (`prompt`).
+    const script = this.script.length ? this.script : [fakeGatewayFinalText("First prompt answered.")];
+    this.gateway = startFakeGateway(script as never, { models: [{ id: "openai/gpt-5", type: "language", tags: ["tool-use"] }] });
     this.tui = await TmuxSession.create({
       cmd: shellQuote(binary), cwd: this.f.workspace, isolated: true, width, height: 40, remainOnExit: true,
       stderrPath: join(this.f.base, "stderr.txt"),
@@ -63,6 +69,12 @@ export class Shell {
     return line;
   }
 
+  /** Sends the session's first prompt, which starts every server whose tool names fx kept none of. */
+  async prompt(text = "Say hello.") {
+    this.records.push({ event: "prompt", at: Date.now() });
+    await this.tui.sendText(text);
+  }
+
   async type(text: string, record?: TraceRecord) {
     if (record) this.records.push({ ...record, at: Date.now() });
     await this.tui.sendText(text);
@@ -80,6 +92,10 @@ export class Shell {
   }
 
   async stop() {
+    // The empty catch: stop runs at the end of every test, also one that
+    // failed, and the TUI's pane can be gone by then (quit ended fx, or tmux
+    // already closed it); a failed capture or kill must not hide the test's
+    // own result, and the files below are still saved.
     try { if (this.tui) { save(join(this.f.base, "final-pane.txt"), await this.tui.capturePane().catch(() => "")); await this.tui.kill(); } } catch {}
     this.gateway?.stop();
     save(join(this.f.base, "panes.json"), this.panes);

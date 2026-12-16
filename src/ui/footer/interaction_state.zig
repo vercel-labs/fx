@@ -24,20 +24,35 @@ pub const approval_hint_minimal = "enter confirm    esc cancel";
 pub const approval_hint_variants = [_][]const u8{ approval_hint, approval_hint_compact, approval_hint_minimal };
 pub const approval_amendment_hint_variants = [_][]const u8{ approval_amendment_hint, approval_hint_compact, approval_hint_minimal };
 
+/// What a committed frame showed of an approval. A yes needs one that showed
+/// the request's identity and the whole label of the selected choice
+/// (`approval_readiness.screenCommitSupportsAffirmative`).
 pub const ApprovalScreenCommit = struct {
     request_id: u64,
     rows: u16,
     cols: u16,
-    file_identity_visible: bool,
+    /// The file's path, or the first row of the command itself.
+    identity_visible: bool,
     all_decision_controls_visible: bool,
     changed_or_notice_visible: bool,
     document_scrollable: bool,
+    /// The choice the frame showed as selected.
+    choice_index: u8,
+    /// Each choice whose whole label the frame showed.
+    choice_labels_whole: [3]bool,
 };
 
 pub const ApprovalScreenState = struct {
     document_scroll_rows: usize = 0,
     screen_commit: ?ApprovalScreenCommit = null,
+    /// The request the facts seen earlier belong to; a commit for another
+    /// request starts them again.
+    observed_request_id: ?u64 = null,
     changed_or_notice_observed: bool = false,
+    /// The size at which a frame showed this request's identity: a long
+    /// command scrolled past its first row at that size still shows the
+    /// person what they grant. A new size must show it again.
+    identity_observed_at: ?[2]u16 = null,
     file_document_hydrated: bool = false,
 
     pub fn clear(self: *ApprovalScreenState) void {
@@ -71,9 +86,19 @@ pub const ApprovalScreenState = struct {
         commit: ApprovalScreenCommit,
     ) void {
         if (request_id != commit.request_id) return;
+        if (self.observed_request_id != commit.request_id) {
+            self.observed_request_id = commit.request_id;
+            self.changed_or_notice_observed = false;
+            self.identity_observed_at = null;
+        }
         self.screen_commit = commit;
         self.changed_or_notice_observed = self.changed_or_notice_observed or
             commit.changed_or_notice_visible;
+        if (commit.identity_visible) {
+            self.identity_observed_at = .{ commit.rows, commit.cols };
+        } else if (self.identity_observed_at) |size| {
+            if (size[0] != commit.rows or size[1] != commit.cols) self.identity_observed_at = null;
+        }
     }
 };
 
@@ -111,10 +136,12 @@ test "command approval retains its committed screen state across review sync" {
         .request_id = request.id,
         .rows = 14,
         .cols = 80,
-        .file_identity_visible = false,
+        .identity_visible = false,
         .all_decision_controls_visible = true,
         .changed_or_notice_visible = false,
         .document_scrollable = true,
+        .choice_index = 0,
+        .choice_labels_whole = @splat(true),
     });
 
     try std.testing.expect(!prompt.adoptReview(alloc, null, null, null));
@@ -149,7 +176,7 @@ test "approval prompt enters amendment with tab and submits selected decision" {
     const event = try applyApprovalByteForTest(
         &prompt,
         std.testing.allocator,
-        '\n',
+        '\r',
         null,
     );
     switch (event) {

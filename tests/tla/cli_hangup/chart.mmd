@@ -4,7 +4,7 @@ stateDiagram-v2
     Running --> OpenError: Open-terminal or file I/O error
     Running --> FinishedOk: Command completes normally (exit 0)
 
-    TerminalGone --> Propagated: Boundary maps via ui_terminal.terminalGone -> TerminalHungUp
+    TerminalGone --> Propagated: Boundary maps via terminal_hangup.terminalGone -> TerminalHungUp
     Propagated --> QuietExit129: Subcommand catches rethrow TerminalHungUp -> commandFailure exits 129 (stderr empty)
 
     OpenError --> ReportedExit1: Error preserved -> commandFailure reports message and exits 1

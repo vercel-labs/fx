@@ -19,10 +19,10 @@
 // SO_ERROR, Linux may report it from connect itself, and the model allows
 // the kernel's answer at any point after start.
 //
-// FX_BIN is the binary under test. FX_BIN_RELEASE, when set, is a ReleaseSafe
+// FX_TLA_BIN is the binary under test. FX_TLA_BIN_RELEASE, when set, is a ReleaseSafe
 // binary that runs the same checks.
 import { expect, test } from "bun:test";
-import { mkdirSync, readFileSync, existsSync, writeFileSync, realpathSync, mkdtempSync } from "node:fs";
+import { mkdirSync, readFileSync, existsSync, writeFileSync, realpathSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { artifacts, binary, targetHelpers, targetModule, testEnvironment } from "../lib/context";
@@ -73,8 +73,17 @@ function eventsOf(trace: string): TraceRecord[][] {
   return sockets;
 }
 
+/** One run in a folder of its own, which it removes when the run ends, also when the run fails. */
 async function runOnce(bin: string, servers: number, deadPorts = 0): Promise<Seen> {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-connect-")));
+  try {
+    return await runIn(root, bin, servers, deadPorts);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+}
+
+async function runIn(root: string, bin: string, servers: number, deadPorts: number): Promise<Seen> {
   const home = join(root, "home"), workspace = join(root, "workspace"), traceLog = join(root, "trace.log");
   mkdirSync(join(home, ".fx"), { recursive: true });
   mkdirSync(workspace, { recursive: true });
@@ -125,7 +134,7 @@ async function runOnce(bin: string, servers: number, deadPorts = 0): Promise<See
 }
 
 const binaries: Array<[string, string]> = [["", binary]];
-if (process.env.FX_BIN_RELEASE) binaries.push([" (release build)", process.env.FX_BIN_RELEASE]);
+if (process.env.FX_TLA_BIN_RELEASE) binaries.push([" (release build)", process.env.FX_TLA_BIN_RELEASE]);
 
 for (const [suffix, bin] of binaries) {
   for (const servers of [10, 25, 50]) {
@@ -204,17 +213,21 @@ test("the trace reader: a second start on a socket that has not finished is a re
 for (const args of [["help"], ["--version"]]) {
   test(`fx ${args.join(" ")} writes no net connect trace line`, async () => {
     const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-connect-startup-")));
-    const home = join(root, "home"), traceLog = join(root, "trace.log");
-    mkdirSync(join(home, ".fx"), { recursive: true });
-    writeFileSync(join(home, ".fx", "settings.json"), "{}");
-    const proc = Bun.spawn([binary, ...args], {
-      cwd: root, stdout: "pipe", stderr: "pipe",
-      env: testEnvironment({ HOME: home, FX_TRACE_LOG: traceLog, FX_TRACE_SCOPES: "net" }),
-    });
-    const [out, , code] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited]);
-    expect(code).toBe(0);
-    expect(out.length).toBeGreaterThan(0);
-    const trace = existsSync(traceLog) ? readFileSync(traceLog, "utf8") : "";
-    expect(trace).not.toContain("connect fd=");
+    try {
+      const home = join(root, "home"), traceLog = join(root, "trace.log");
+      mkdirSync(join(home, ".fx"), { recursive: true });
+      writeFileSync(join(home, ".fx", "settings.json"), "{}");
+      const proc = Bun.spawn([binary, ...args], {
+        cwd: root, stdout: "pipe", stderr: "pipe",
+        env: testEnvironment({ HOME: home, FX_TRACE_LOG: traceLog, FX_TRACE_SCOPES: "net" }),
+      });
+      const [out, , code] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited]);
+      expect(code).toBe(0);
+      expect(out.length).toBeGreaterThan(0);
+      const trace = existsSync(traceLog) ? readFileSync(traceLog, "utf8") : "";
+      expect(trace).not.toContain("connect fd=");
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
   }, 60_000);
 }

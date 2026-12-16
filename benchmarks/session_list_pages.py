@@ -166,6 +166,10 @@ def fx_env(home: Path) -> dict[str, str]:
     return env
 
 
+# How long `fx sessions convert` may take for the largest profile (RULES.md R2.3).
+CONVERT_TIMEOUT_SECONDS = 600
+
+
 def build_profile(first_binary: str, work: Path, home: Path, env: dict[str, str],
                   v1_count: int, v2_count: int) -> None:
     sessions_root = home / ".fx" / "sessions"
@@ -175,7 +179,7 @@ def build_profile(first_binary: str, work: Path, home: Path, env: dict[str, str]
     for index in range(v2_count):
         write_session(sessions_root, index)
     subprocess.run([first_binary, "sessions", "convert", "--json"], cwd=work, env=env,
-                   capture_output=True, check=True)
+                   capture_output=True, check=True, timeout=CONVERT_TIMEOUT_SECONDS)
     for index in range(v2_count, v2_count + v1_count):
         write_session(sessions_root, index)
     counts = count_profile(sessions_root)
@@ -323,6 +327,10 @@ def write_json(path: str, args: argparse.Namespace, binaries: list[str], samples
 
 
 def failure_text(error: Exception) -> str:
+    if isinstance(error, subprocess.TimeoutExpired):
+        # subprocess.run has ended the command already.
+        command = " ".join(str(part) for part in error.cmd)
+        return f"{command} did not end within {error.timeout:g} s"
     if isinstance(error, subprocess.CalledProcessError):
         detail = (error.stderr or b"").decode(errors="replace").strip()
         command = " ".join(str(part) for part in error.cmd)
@@ -341,7 +349,7 @@ def main() -> None:
     print(f"work dir: {work}", file=sys.stderr)
     try:
         samples = run_benchmark(args, binaries, work)
-    except (BenchmarkError, OSError, subprocess.CalledProcessError) as error:
+    except (BenchmarkError, OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired) as error:
         print(f"error: {failure_text(error)}", file=sys.stderr)
         print(f"work dir kept for inspection: {work}", file=sys.stderr)
         sys.exit(1)

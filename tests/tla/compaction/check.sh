@@ -14,16 +14,100 @@
 #   mutation-whole-forgets-task    the whole-turn compaction drops its message   TaskKept
 #   mutation-keeps-foreign-reasoning  another model's steps keep their reasoning
 #                                  after a block                                 NoDroppedReasoning
+#   mutation-kept-redecide         a commit decides the kept turns' updates
+#                                  again                                         FinishedUpdatesStay
+#   mutation-ignores-block         a turn decides as if a block kept the effort
+#                                  its turns set                                 RunsAsAsked
 #   mutation-summary-keeps-bound   fx's summary on a model with no bound reasoning
 #                                  keeps another model's bound turns raw          NoDroppedReasoning
+#   mutation-resend-drops-more     a compaction request sent again without its
+#                                  updates also drops an earlier message           NoDroppedReasoning
+#
+# provider-compaction-effort.cfg is the design with effort changes between
+# turns (D106): each turn saves the update it decided, and a turn whose first
+# request compacts with none of its steps kept decides again. Update messages
+# bind no reasoning (measured live, round 12), so a compaction request that a
+# fallback refuses for its updates goes once more without them.
+# provider-compaction-effort-switch.cfg checks it across model switches.
 #
 # provider-compaction-unbound.cfg adds such a model, u1, to the design: its
 # summaries keep the newest turns only when none holds m1's reasoning. It
 # must pass.
 #
+# provider-compaction-refold.cfg resumes sessions an older fx saved with m1's
+# turns kept raw after its own summary, the steps of the turn running then
+# among them: the next turn summarizes them again before its first request.
+# It must pass; mutation-refold-keeps-bound, a repair that leaves them raw,
+# mutation-refold-misses-open-turn, a resume that does not count the running
+# turn's kept steps, and mutation-blocked-refold-sends, a turn that sends its
+# step after a PreCompact hook blocked the repair, must violate SentAfterRead.
+#
+# provider-compaction-refold-effort.cfg runs the same with two efforts: the
+# repair drops the summarized turns' updates and the turn decides again, so
+# it must pass RunsAsAsked and FinishedUpdatesStay too.
+#
+# compaction-cancel.cfg is a turn whose first request compacts while the
+# person cancels it or fx crashes (CompactionCancel.tla), on the Gateway or
+# on a provider whose build does not look at the cancel: the turn is saved
+# as it starts, a finished summary is kept, each attempt looks at the
+# cancel before it builds, a build that sees it goes back to that check,
+# and every cancel ends the turn as interrupted and its request as
+# cancelled, never failed. It must pass.
+#
+#   compaction-cancel-today                     fx before it                  FinishedKept
+#   compaction-cancel-mutation-saves-at-request the turn is first saved at
+#                                               its request                   PromptKept
+#   compaction-cancel-mutation-drops-finished   a cancel drops finished notes FinishedKept
+#   compaction-cancel-mutation-build-checks-only
+#                                               only the build looks at the
+#                                               cancel                        NothingSentAfterCancel
+#
+# compaction-cancel-save-fault.cfg adds a summary save that fails with an
+# I/O fault, which may have left the line in the log: a turn with nothing
+# else to save ends with no other write, and every turn tells the person to
+# reopen the session. It must pass.
+#
+#   compaction-cancel-save-fault-today          fx before it: try /compact
+#                                               again                         FaultSaysReopen
+#   compaction-cancel-mutation-fault-writes     a turn with nothing else to
+#                                               save still saves itself       NoWriteAfterFault
+#   compaction-cancel-mutation-fault-retry      no write, but try /compact
+#                                               again                         FaultSaysReopen
+#   compaction-cancel-mutation-fault-again-retry
+#                                               another compaction after the
+#                                               fault says try again          FaultSaysReopen
+#
+# OpenTurnParts.tla is one long turn that fx compacts many times before it
+# ends, and what each compaction saves on disk, through crashes, continued
+# turns in both formats, an older fx that opens or forks the session, and a
+# session a development build raised. open-turn-parts-design-a and
+# open-turn-parts-design-a-raised-start (chained part records and every line
+# of the first version, as built) must pass every rule.
+#
+#   open-turn-parts-current-bounded   fx before it: each line holds the turn
+#                                     so far                         BoundedLine
+#   open-turn-parts-current-holds     fx before it keeps the turn exact     -
+#   open-turn-parts-design-b          the dropped design: the turn read back
+#                                     from the log turn the newest line
+#                                     names                          NewerSavedExact
+#   open-turn-parts-sticky-raise      fx from the first raise to its fix:
+#                                     a sticky version raise          OlderReads
+#   mutation-a-reuse-name             a part numbered from the line  NoNameReuse
+#   mutation-a-line-first             the line before its part       PartsCited
+#   mutation-a-chain-restart          parts chained per log turn     NewerSavedExact
+#   mutation-a-copy-trimmed-again     a copy's cut counted from the
+#                                     turn's start                   NewerSavedExact
+#   mutation-a-prewrite-names-none    a compaction before a
+#                                     continuation is on disk names
+#                                     no log turn                    NewerSavedExact
+#   mutation-resume-keeps-raise       a resume writes with the raised
+#                                     tail's version                 OlderReads
+#   open-turn-parts-older-fork-marker an older fork, as built               -
+#   older-fork-no-marker              no marker in new-form lines    SavedTurnExactOrLabeled
+#
 # Usage: ./check.sh [config ...]
 set -eu
-cd "$(dirname "$0")"
+CDPATH='' cd -- "$(dirname -- "$0")/."
 # shellcheck source=../lib/tlc.sh
 . ../lib/tlc.sh
 tlc_verdicts "$@" <<'VERDICTS'
@@ -34,6 +118,40 @@ ProviderCompaction provider-compaction-mutation-fallback-keeps NoDroppedReasonin
 ProviderCompaction provider-compaction-mutation-switch-sends-block Readable -deadlock
 ProviderCompaction provider-compaction-mutation-whole-forgets-task TaskKept -deadlock
 ProviderCompaction provider-compaction-mutation-keeps-foreign-reasoning NoDroppedReasoning -deadlock
+ProviderCompaction provider-compaction-effort - -deadlock
+ProviderCompaction provider-compaction-effort-switch - -deadlock
+ProviderCompaction provider-compaction-mutation-kept-redecide FinishedUpdatesStay -deadlock
+ProviderCompaction provider-compaction-mutation-ignores-block RunsAsAsked -deadlock
 ProviderCompaction provider-compaction-unbound - -deadlock
 ProviderCompaction provider-compaction-mutation-summary-keeps-bound NoDroppedReasoning -deadlock
+ProviderCompaction provider-compaction-mutation-resend-drops-more NoDroppedReasoning -deadlock
+ProviderCompaction provider-compaction-refold - -deadlock
+ProviderCompaction provider-compaction-mutation-refold-keeps-bound SentAfterRead -deadlock
+ProviderCompaction provider-compaction-mutation-refold-misses-open-turn SentAfterRead -deadlock
+ProviderCompaction provider-compaction-mutation-blocked-refold-sends SentAfterRead -deadlock
+ProviderCompaction provider-compaction-refold-effort - -deadlock
+CompactionCancel compaction-cancel - -deadlock
+CompactionCancel compaction-cancel-today FinishedKept -deadlock
+CompactionCancel compaction-cancel-mutation-saves-at-request PromptKept -deadlock
+CompactionCancel compaction-cancel-mutation-drops-finished FinishedKept -deadlock
+CompactionCancel compaction-cancel-mutation-build-checks-only NothingSentAfterCancel -deadlock
+CompactionCancel compaction-cancel-save-fault - -deadlock
+CompactionCancel compaction-cancel-save-fault-today FaultSaysReopen -deadlock
+CompactionCancel compaction-cancel-mutation-fault-writes NoWriteAfterFault -deadlock
+CompactionCancel compaction-cancel-mutation-fault-retry FaultSaysReopen -deadlock
+CompactionCancel compaction-cancel-mutation-fault-again-retry FaultSaysReopen -deadlock
+OpenTurnParts open-turn-parts-current-bounded BoundedLine -deadlock
+OpenTurnParts open-turn-parts-current-holds - -deadlock
+OpenTurnParts open-turn-parts-design-a - -deadlock
+OpenTurnParts open-turn-parts-design-a-raised-start - -deadlock
+OpenTurnParts open-turn-parts-design-b NewerSavedExact -deadlock
+OpenTurnParts open-turn-parts-sticky-raise OlderReads -deadlock
+OpenTurnParts open-turn-parts-mutation-a-reuse-name NoNameReuse -deadlock
+OpenTurnParts open-turn-parts-mutation-a-line-first PartsCited -deadlock
+OpenTurnParts open-turn-parts-mutation-a-chain-restart NewerSavedExact -deadlock
+OpenTurnParts open-turn-parts-mutation-a-copy-trimmed-again NewerSavedExact -deadlock
+OpenTurnParts open-turn-parts-mutation-a-prewrite-names-none NewerSavedExact -deadlock
+OpenTurnParts open-turn-parts-mutation-resume-keeps-raise OlderReads -deadlock
+OpenTurnParts open-turn-parts-older-fork-marker - -deadlock
+OpenTurnParts open-turn-parts-older-fork-no-marker SavedTurnExactOrLabeled -deadlock
 VERDICTS

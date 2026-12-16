@@ -44,7 +44,7 @@ export type Verdict = "ACCEPTED" | "REJECTED" | "TOOL_ERROR";
 export async function validate(observations: Observation[], dir: string, profile: string) {
   mkdirSync(dir, { recursive: true });
   if (observations.length === 0) return { verdict: "TOOL_ERROR" as Verdict, reason: "empty trace", matched: 0, firstDivergence: null };
-  const values = ["auto", "ask", "full-access", ...observations.filter((o) => o.op === "set" || o.op === "legacy").map((o) => o.arg)];
+  const values = ["auto", "ask", "full-access", ...observations.filter((o) => ["set", "legacy", "midset", "midlegacy"].includes(o.op)).map((o) => o.arg)];
   const obs = obsModule(observations, profile, values);
   writeFileSync(join(dir, "AcpPermissionModesObs.tla"), obs);
   writeFileSync(join(dir, "AcpPermissionModesTrace.cfg"), TRACE_CFG);

@@ -1,5 +1,8 @@
 const std = @import("std");
 const shell_snapshot = @import("../terminal/shell_snapshot.zig");
+const text_utils = @import("../shared/text_utils.zig");
+const testing_allocator = @import("../shared/testing_allocator.zig");
+const tool_dispatch = @import("tool_dispatch.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -9,7 +12,7 @@ const Allocator = std.mem.Allocator;
 /// The caller owns the text. Null when the result has no such line, or is not
 /// a JSON object with a string `notice`.
 pub fn visibleNotice(alloc: Allocator, result_json: []const u8) Allocator.Error!?[]u8 {
-    var parsed = std.json.parseFromSlice(std.json.Value, alloc, result_json, .{}) catch |err| return switch (err) {
+    var parsed = std.json.parseFromSlice(std.json.Value, tool_dispatch.presentation_scratch_allocator, result_json, .{}) catch |err| return switch (err) {
         error.OutOfMemory => error.OutOfMemory,
         else => null,
     };
@@ -77,4 +80,13 @@ test "visibleNotice gives nothing for a malformed result, and never fails on one
     for (malformed) |json| {
         try std.testing.expect((try visibleNotice(arena.allocator(), json)) == null);
     }
+}
+
+test "visibleNotice parses its result in the scratch allocator and leaves only its text in the turn" {
+    const json = "{\"pad\":[" ++ text_utils.repeat("1,", 16 * 1024) ++ "0],\"state\":\"completed\",\"notice\":\"fx: ran on local because of your rule for uname -s*\"}";
+    var turn: testing_allocator.TurnArena = .init();
+    defer turn.deinit();
+    const text = (try visibleNotice(turn.allocator(), json)).?;
+    try std.testing.expectEqualStrings("fx: ran on local because of your rule for uname -s*", text);
+    try std.testing.expect(turn.requested_bytes < 4096);
 }

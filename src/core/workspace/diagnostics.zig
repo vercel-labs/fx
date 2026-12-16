@@ -4,6 +4,7 @@
 //! low-level event log, while diagnostics are small in-memory summaries that
 //! make the user-initiated trace report useful without requiring tracing.
 
+const builtin = @import("builtin");
 const network_metrics = @import("network_metrics.zig");
 const tool_call_metrics = @import("tool_call_metrics.zig");
 const subagent_turn_metrics = @import("subagent_turn_metrics.zig");
@@ -12,6 +13,7 @@ const auto_review_metrics = @import("auto_review_metrics.zig");
 const compactor = @import("../compactor/compactor.zig");
 const model_catalog_metrics = @import("model_catalog_metrics.zig");
 const output_limit_metrics = @import("output_limit_metrics.zig");
+const inflight_metrics = @import("inflight_metrics.zig");
 const sign_in_trace = @import("../auth/sign_in_trace.zig");
 const io_mod = @import("../shared/io.zig");
 const os_errors = @import("../shared/os_errors.zig");
@@ -29,8 +31,12 @@ pub const network_ring_capacity = network_metrics.ring_capacity;
 pub const tool_call_ring_capacity = tool_call_metrics.ring_capacity;
 pub const FailedToolCall = tool_call_metrics.FailedToolCall;
 pub const KeptText = tool_call_metrics.KeptText;
+pub const KeptCallId = tool_call_metrics.KeptCallId;
 pub const failed_tool_call_capacity = tool_call_metrics.failure_ring_capacity;
+/// Whether a tool's calls keep no arguments or result in the trace.
+pub const omitsToolPayloads = tool_call_metrics.omitsPayloads;
 pub const RenderEvent = render_metrics.Event;
+pub const RenderEventKind = render_metrics.Kind;
 pub const render_ring_capacity = render_metrics.ring_capacity;
 pub const SubagentTurn = subagent_turn_metrics.Turn;
 pub const SubagentTurnStart = subagent_turn_metrics.Start;
@@ -56,6 +62,35 @@ pub const OutputLimitStop = output_limit_metrics.Stop;
 pub const OutputLimitRecord = output_limit_metrics.Record;
 pub const OutputLimitAction = output_limit_metrics.Action;
 pub const output_limit_stop_capacity = output_limit_metrics.ring_capacity;
+pub const InFlightCall = inflight_metrics.Call;
+pub const InFlightTicket = inflight_metrics.Ticket;
+pub const in_flight_capacity = inflight_metrics.capacity;
+
+/// Starts listing a model request or tool call in `/trace` while it runs.
+/// Null when the table is full; end it with `endInFlight` either way.
+pub fn beginInFlight(call: inflight_metrics.Begin) ?InFlightTicket {
+    return inflight_metrics.begin(call);
+}
+
+/// Notes that a request in flight streamed something; `output` says it was
+/// the reply's own output.
+pub fn inFlightProgress(ticket: ?InFlightTicket, at_ms: i64, output: bool) void {
+    inflight_metrics.progress(ticket, at_ms, output);
+}
+
+pub fn endInFlight(ticket: ?InFlightTicket) void {
+    inflight_metrics.end(ticket);
+}
+
+/// Copies the calls in flight, oldest first.
+pub fn snapshotInFlight(out: []InFlightCall) usize {
+    return inflight_metrics.snapshot(out);
+}
+
+/// Calls that ran while the in-flight table was full, since fx started.
+pub fn inFlightUntrackedCount() u64 {
+    return inflight_metrics.untrackedCount();
+}
 
 /// Records a reply cut off at its output limit, and what fx did next, so
 /// `/trace` lists it as a problem without FX_TRACE.
@@ -242,6 +277,69 @@ pub fn subagentTurnTotal() u64 {
     return subagent_turn_metrics.totalTurns();
 }
 
+/// The next chat number; numbers are never reused, so a record of a closed
+/// chat never counts as a later chat's. Threaded builds reach it only
+/// atomically; a single-threaded build may lack 64-bit atomics.
+var next_chat: u64 = 1;
+
+fn takeChatNumber() u64 {
+    if (comptime builtin.single_threaded) {
+        defer next_chat += 1;
+        return next_chat;
+    }
+    return @atomicRmw(u64, &next_chat, .Add, 1, .monotonic);
+}
+
+/// Opens a chat: one instance's conversation, with its subagents, until it
+/// switches to another session or closes. Returns the chat's number, which
+/// the chat's records carry so that its `/trace` lists and counts only its
+/// own work. Process-wide records, such as sign-ins and the model catalog,
+/// belong to no chat.
+pub fn openChat() u64 {
+    const chat = takeChatNumber();
+    network_metrics.openChat(chat);
+    tool_call_metrics.openChat(chat);
+    subagent_turn_metrics.openChat(chat);
+    auto_review_metrics.openChat(chat);
+    compactor.openTraceChat(chat);
+    return chat;
+}
+
+/// Closes `chat`: its totals go, and its records stay until newer ones
+/// replace them. Another chat's records and totals are left as they are.
+pub fn closeChat(chat: u64) void {
+    network_metrics.closeChat(chat);
+    tool_call_metrics.closeChat(chat);
+    subagent_turn_metrics.closeChat(chat);
+    auto_review_metrics.closeChat(chat);
+    compactor.closeTraceChat(chat);
+}
+
+/// `chat`'s network totals since it opened, or null when it keeps none.
+pub fn chatNetworkLifetimeStats(chat: u64) ?NetworkLifetimeStats {
+    return network_metrics.chatLifetimeStats(chat);
+}
+
+/// `chat`'s tool call totals since it opened, or null when it keeps none.
+pub fn chatToolCallLifetimeStats(chat: u64) ?ToolCallLifetimeStats {
+    return tool_call_metrics.chatLifetimeStats(chat);
+}
+
+/// Subagent turns `chat` started since it opened, or null when it keeps none.
+pub fn chatSubagentTurnTotal(chat: u64) ?u64 {
+    return subagent_turn_metrics.chatTotalTurns(chat);
+}
+
+/// `chat`'s review counts since it opened, or null when it keeps none.
+pub fn chatAutoReviewCounts(chat: u64) ?AutoReviewCounts {
+    return auto_review_metrics.chatTotals(chat);
+}
+
+/// `chat`'s failed compaction events since it opened, or null when it keeps none.
+pub fn chatCompactionFailureCount(chat: u64) ?u64 {
+    return compactor.traceChatFailureCount(chat);
+}
+
 pub fn resetSession() void {
     network_metrics.reset();
     tool_call_metrics.reset();
@@ -253,6 +351,7 @@ pub fn resetSession() void {
     auto_review_metrics.reset();
     os_errors.reset(io_mod.getIo());
     output_limit_metrics.reset();
+    inflight_metrics.reset();
 }
 
 pub fn resetForTest() void {

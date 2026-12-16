@@ -5,14 +5,20 @@
 //! imports only `vercel.zig`.
 
 const std = @import("std");
+const cold_blob = @import("../../shared/cold_blob.zig");
+const fmt_rt = @import("../../shared/fmt_rt.zig");
+const api = @import("api.zig");
 const config_write = @import("../config_write.zig");
 const display_width = @import("../../shared/display_width.zig");
 const exec = @import("exec.zig");
 const io_mod = @import("../../shared/io.zig");
+const collections = @import("../../shared/collections.zig");
 const credentials = @import("credentials.zig");
 const journal = @import("journal.zig");
 const sandbox = @import("sandbox.zig");
 const debug_trace = @import("../../shared/debug_trace.zig");
+const error_words = @import("../../shared/error_words.zig");
+const testing_fifo = @import("../../shared/testing_fifo.zig");
 const stream = @import("stream.zig");
 const sync = @import("sync.zig");
 const transport = @import("transport.zig");
@@ -20,7 +26,35 @@ const transport = @import("transport.zig");
 const Allocator = std.mem.Allocator;
 const flate = std.compress.flate;
 const Sha256 = std.crypto.hash.sha2.Sha256;
-const BaselineMap = std.array_hash_map.String(sandbox.BringBackFile);
+const BaselineMap = collections.StringArrayMap(sandbox.BringBackFile);
+
+const StampBaseline = struct {
+    stamp: []const u8,
+    files: BaselineMap,
+};
+
+const Baselines = struct {
+    items: std.ArrayList(StampBaseline) = .empty,
+
+    const empty: Baselines = .{};
+
+    fn put(self: *Baselines, arena: Allocator, stamp: []const u8, files: BaselineMap) Allocator.Error!void {
+        for (self.items.items) |*entry| {
+            if (std.mem.eql(u8, entry.stamp, stamp)) {
+                entry.files = files;
+                return;
+            }
+        }
+        try self.items.append(arena, .{ .stamp = stamp, .files = files });
+    }
+
+    fn getPtr(self: *Baselines, stamp: []const u8) ?*BaselineMap {
+        for (self.items.items) |*entry| {
+            if (std.mem.eql(u8, entry.stamp, stamp)) return &entry.files;
+        }
+        return null;
+    }
+};
 
 /// The most files one run writes. The script applies the same limit before it streams (V9).
 pub const max_files_per_run: usize = sandbox.max_back_files;
@@ -54,206 +88,49 @@ const word_gone = "gone ";
 /// fit, and every file after it, is printed on stderr as `deferred <escaped path>`, where a backslash
 /// is written twice, a line feed as backslash n and a carriage return as backslash r. Other stderr
 /// notes are `root <stamp>`, `missing <stamp>` and `covered <stamp>` for each pending stamp,
-/// `skipped <size> <mtime>` for each file over the size limit, and `dropped <n>` for the ignored
-/// files that were not pushed, and `linked <n>` for the pending names whose folder in the sandbox is
+/// `skipped <size> <mtime>` for each file over the size limit that would otherwise come back, and
+/// `dropped <n>` for the ignored files that were not pushed, whatever their size, and `linked <n>` for the pending names whose folder in the sandbox is
 /// a link, which count as not regular files (N8).
-pub const script = fillLimits(script_source);
+var script_state: std.atomic.Value(u8) = .init(0);
+var script_mutex: std.Io.Mutex = .init;
+var script_buf: [8192]u8 = undefined;
+var script_len: usize = 0;
 
-fn fillLimits(comptime text: []const u8) []const u8 {
-    comptime {
-        var out = replaceAll(text, "@@MAX_FILES@@", std.fmt.comptimePrint("{d}", .{sandbox.max_back_files}));
-        out = replaceAll(out, "@@MAX_BYTES@@", std.fmt.comptimePrint("{d}", .{sandbox.max_back_bytes}));
-        out = replaceAll(out, "@@MAX_FILE_BYTES@@", std.fmt.comptimePrint("{d}", .{sandbox.max_back_file_bytes}));
-        return out;
-    }
+pub fn script() []const u8 {
+    if (script_state.load(.acquire) == 2) return script_buf[0..script_len];
+    return initScriptOnce();
 }
 
-fn replaceAll(comptime text: []const u8, comptime needle: []const u8, comptime with: []const u8) []const u8 {
-    comptime {
-        @setEvalBranchQuota(1_000_000);
-        var out: []const u8 = "";
-        var rest: []const u8 = text;
-        while (std.mem.find(u8, rest, needle)) |at| {
-            out = out ++ rest[0..at] ++ with;
-            rest = rest[at + needle.len ..];
+noinline fn initScriptOnce() []const u8 {
+    script_mutex.lockUncancelable(io_mod.getIo());
+    defer script_mutex.unlock(io_mod.getIo());
+    if (script_state.load(.acquire) == 2) return script_buf[0..script_len];
+
+    const template = cold_blob.bring_back.get();
+    var out = std.Io.Writer.fixed(&script_buf);
+    var rest = template;
+    while (std.mem.find(u8, rest, "@@MAX_")) |at| {
+        out.writeAll(rest[0..at]) catch @panic("bring_back script overflow");
+        rest = rest[at..];
+        if (std.mem.startsWith(u8, rest, "@@MAX_FILES@@")) {
+            fmt_rt.print(&out, "{d}", .{sandbox.max_back_files}) catch @panic("bring_back script overflow");
+            rest = rest["@@MAX_FILES@@".len..];
+        } else if (std.mem.startsWith(u8, rest, "@@MAX_BYTES@@")) {
+            fmt_rt.print(&out, "{d}", .{sandbox.max_back_bytes}) catch @panic("bring_back script overflow");
+            rest = rest["@@MAX_BYTES@@".len..];
+        } else if (std.mem.startsWith(u8, rest, "@@MAX_FILE_BYTES@@")) {
+            fmt_rt.print(&out, "{d}", .{sandbox.max_back_file_bytes}) catch @panic("bring_back script overflow");
+            rest = rest["@@MAX_FILE_BYTES@@".len..];
+        } else {
+            out.writeAll("@@MAX_") catch @panic("bring_back script overflow");
+            rest = rest["@@MAX_".len..];
         }
-        return out ++ rest;
     }
+    out.writeAll(rest) catch @panic("bring_back script overflow");
+    script_len = out.buffered().len;
+    script_state.store(2, .release);
+    return script_buf[0..script_len];
 }
-
-const script_source =
-    \\set -u
-    \\own=$1
-    \\n=$2
-    \\m=$3
-    \\shift 3
-    \\for ((i = 0; i < m; i++)); do
-    \\  rm -f -- ".git/$1"
-    \\  shift
-    \\done
-    \\work=$(mktemp -d) || exit 1
-    \\trap 'rm -rf "$work"' EXIT
-    \\main=""
-    \\root=""
-    \\: > "$work/covered"
-    \\for ((i = 0; i < n; i++)); do
-    \\  arg=$1
-    \\  shift
-    \\  kind=${arg:0:1}
-    \\  name=${arg:1}
-    \\  if [ -e ".git/$name" ]; then
-    \\    [ -n "$main" ] || main=$name
-    \\    if [ "$kind" = b ] && [ -z "$root" ]; then root=$name; fi
-    \\    printf '%s\0' "$name" >> "$work/covered"
-    \\  else
-    \\    printf 'missing %s\n' "$name" >&2
-    \\  fi
-    \\done
-    \\[ -n "$main" ] || main=$own
-    \\[ -n "$root" ] || root=$own
-    \\printf 'root %s\n' "$root" >&2
-    \\roots=()
-    \\if [ -s .git/fx-bring-back ]; then mapfile -t -d '' roots < .git/fx-bring-back; fi
-    \\under_root() {
-    \\  local r
-    \\  for r in "${roots[@]}"; do
-    \\    case "$1" in "$r"|"$r"/*) return 0 ;; esac
-    \\  done
-    \\  return 1
-    \\}
-    \\declare -A ignored=() pushed=() seen=() sent=()
-    \\sent_file=".git/fx-sent-${own#fx-stamp-}"
-    \\if [ -s "$sent_file" ]; then
-    \\  mapfile -d '' -t sent_list < "$sent_file"
-    \\  for p in "${sent_list[@]}"; do sent[${p#./}]=1; done
-    \\fi
-    \\newer_own=( \( -newer ".git/$own" -o -cnewer ".git/$own" \) )
-    \\newer_main=( \( -newer ".git/$main" -o -cnewer ".git/$main" \) )
-    \\newer_root=( \( -newer ".git/$root" -o -cnewer ".git/$root" \) )
-    \\files=( \( -type f -o -type l \) )
-    \\find . "${newer_own[@]}" "${files[@]}" ! -path '*/.git/*' -printf '%s\t%T@\t%p\0' > "$work/own_main" 2> /dev/null
-    \\find . "${newer_main[@]}" ! "${newer_own[@]}" "${files[@]}" ! -path '*/.git/*' -printf '%s\t%T@\t%p\0' > "$work/range_main" 2> /dev/null
-    \\: > "$work/own_root"
-    \\: > "$work/range_root"
-    \\if [ -s .git/fx-bring-back ]; then
-    \\  xargs -0 -I{} find ./{} "${newer_own[@]}" "${files[@]}" -printf '%s\t%T@\t%p\0' < .git/fx-bring-back > "$work/own_root" 2> /dev/null || true
-    \\  xargs -0 -I{} find ./{} "${newer_root[@]}" ! "${newer_own[@]}" "${files[@]}" -printf '%s\t%T@\t%p\0' < .git/fx-bring-back > "$work/range_root" 2> /dev/null || true
-    \\fi
-    \\: > "$work/args"
-    \\if [ -s .git/fx-pending-back ]; then
-    \\  physroot=$(pwd -P)
-    \\  : > "$work/pkept"
-    \\  xargs -0 -r dirname -z -- < .git/fx-pending-back > "$work/pdirs" 2> /dev/null || true
-    \\  xargs -0 -r realpath -m -z --relative-to="$physroot" -- < "$work/pdirs" > "$work/prel" 2> /dev/null || true
-    \\  if cmp -s "$work/pdirs" "$work/prel"; then
-    \\    cp .git/fx-pending-back "$work/pkept"
-    \\  else
-    \\    mapfile -d '' -t pending < .git/fx-pending-back
-    \\    mapfile -d '' -t pdir_list < "$work/pdirs"
-    \\    mapfile -d '' -t prel_list < "$work/prel"
-    \\    kept=()
-    \\    if [ "${#prel_list[@]}" -eq "${#pdir_list[@]}" ] && [ "${#pdir_list[@]}" -eq "${#pending[@]}" ]; then
-    \\      for i in "${!pending[@]}"; do
-    \\        if [ "${prel_list[$i]}" = "${pdir_list[$i]}" ]; then kept+=("${pending[$i]}"); fi
-    \\      done
-    \\    fi
-    \\    if [ "${#kept[@]}" -gt 0 ]; then printf '%s\0' "${kept[@]}" > "$work/pkept"; fi
-    \\    linked=$(( ${#pending[@]} - ${#kept[@]} ))
-    \\    if [ "$linked" -gt 0 ]; then printf 'linked %s\n' "$linked" >&2; fi
-    \\  fi
-    \\  if [ -s "$work/pkept" ]; then
-    \\    find -files0-from "$work/pkept" -maxdepth 0 "${files[@]}" -printf '%s\t%T@\t%p\0' > "$work/args" 2> /dev/null || true
-    \\  fi
-    \\fi
-    \\check_list=()
-    \\check_group() {
-    \\  local rec rest size mtime path
-    \\  local -a recs
-    \\  mapfile -d '' -t recs < "$2"
-    \\  for rec in "${recs[@]}"; do
-    \\    size=${rec%%$'\t'*}
-    \\    rest=${rec#*$'\t'}
-    \\    mtime=${rest%%$'\t'*}
-    \\    path=${rest#*$'\t'}
-    \\    if [ "$size" -gt @@MAX_FILE_BYTES@@ ]; then continue; fi
-    \\    check_list+=("${path#./}")
-    \\  done
-    \\}
-    \\check_group o "$work/own_main"
-    \\check_group m "$work/range_main"
-    \\check_group a "$work/args"
-    \\: > "$work/check"
-    \\if [ "${#check_list[@]}" -gt 0 ]; then printf '%s\0' "${check_list[@]}" > "$work/check"; fi
-    \\git check-ignore --no-index --stdin -z < "$work/check" > "$work/ignored" 2> /dev/null || true
-    \\mapfile -d '' -t ignored_list < "$work/ignored"
-    \\for p in "${ignored_list[@]}"; do ignored[${p#./}]=1; done
-    \\if [ -s .git/fx-pushed ]; then
-    \\  mapfile -d '' -t pushed_list < .git/fx-pushed
-    \\  for p in "${pushed_list[@]}"; do pushed[$p]=1; done
-    \\fi
-    \\keep=()
-    \\count=0
-    \\bytes=0
-    \\full=0
-    \\dropped=0
-    \\take_group() {
-    \\  local origin=$1 rec rest size mtime path key esc
-    \\  local -a recs
-    \\  mapfile -d '' -t recs < "$2"
-    \\  for rec in "${recs[@]}"; do
-    \\    size=${rec%%$'\t'*}
-    \\    rest=${rec#*$'\t'}
-    \\    mtime=${rest%%$'\t'*}
-    \\    path=${rest#*$'\t'}
-    \\    key=${path#./}
-    \\    if [ "$origin" = o ] || [ "$origin" = m ]; then
-    \\      if [ "${#roots[@]}" -gt 0 ] && under_root "$key"; then continue; fi
-    \\    fi
-    \\    if [ "$origin" = m ] || [ "$origin" = r ] || [ "$origin" = a ]; then
-    \\      if [ -n "${sent[$key]:-}" ]; then continue; fi
-    \\    fi
-    \\    if [ -n "${seen[$key]:-}" ]; then continue; fi
-    \\    seen[$key]=1
-    \\    if [ "$size" -gt @@MAX_FILE_BYTES@@ ]; then printf 'skipped %s %s\n' "$size" "$mtime" >&2; continue; fi
-    \\    if [ -n "${ignored[$key]:-}" ] && [ -z "${pushed[$key]:-}" ] && { [ "${#roots[@]}" -eq 0 ] || ! under_root "$key"; }; then
-    \\      dropped=$((dropped + 1))
-    \\      continue
-    \\    fi
-    \\    if [ "$full" -eq 0 ] && [ $((count + 1)) -le @@MAX_FILES@@ ] && [ $((bytes + size)) -le @@MAX_BYTES@@ ]; then
-    \\      keep+=("$path")
-    \\      count=$((count + 1))
-    \\      bytes=$((bytes + size))
-    \\    else
-    \\      full=1
-    \\      esc=${key//'\'/'\\'}
-    \\      esc=${esc//$'\n'/'\n'}
-    \\      esc=${esc//$'\r'/'\r'}
-    \\      printf 'deferred %s\n' "$esc" >&2
-    \\    fi
-    \\  done
-    \\}
-    \\take_group o "$work/own_main"
-    \\take_group R "$work/own_root"
-    \\take_group m "$work/range_main"
-    \\take_group r "$work/range_root"
-    \\take_group a "$work/args"
-    \\: > "$work/keep"
-    \\if [ "${#keep[@]}" -gt 0 ]; then printf '%s\0' "${keep[@]}" > "$work/keep"; fi
-    \\      for p in "${pushed_list[@]}"; do
-    \\        if [ ! -e "$p" ] && [ ! -L "$p" ]; then
-    \\      esc=${p//'\'/'\\'}
-    \\      esc=${esc//$'\n'/'\n'}
-    \\      esc=${esc//$'\r'/'\r'}
-    \\      printf 'gone %s\n' "$esc" >&2
-    \\        fi
-    \\      done
-    \\printf 'dropped %s\n' "$dropped" >&2
-    \\tar -cz --no-recursion --null -T - < "$work/keep" | base64
-    \\status=$?
-    \\rm -f -- "$sent_file"
-    \\while IFS= read -r -d '' name; do printf 'covered %s\n' "$name" >&2; done < "$work/covered"
-    \\exit $status
-;
 
 /// What the bring-back did with the sandbox's files. Each count feeds one note (N8, N9, N14).
 pub const Counts = struct {
@@ -307,7 +184,7 @@ pub fn run(arena: Allocator, ctx: *sandbox.Context, session_id: []const u8, inpu
     var lock = io_mod.acquireTimedAdvisoryLockCancellableWithOps(ctx.state_dir, sync.lock_name, input.lock_wait_ms, ctx.cancel, input.lock_ops) catch |err| return .{ .failed = switch (err) {
         error.LockBusy => sync.busy_detail,
         error.Cancelled => "the run was cancelled",
-        else => @errorName(err),
+        else => error_words.text(arena, err) catch "fx ran out of memory",
     } };
     defer lock.release();
 
@@ -322,7 +199,7 @@ pub fn run(arena: Allocator, ctx: *sandbox.Context, session_id: []const u8, inpu
     sortOldestFirst(ordered);
     const own_stamp = sandbox.stampName(arena, input.run_id) catch return .{ .failed = "out of memory" };
 
-    var baselines: std.array_hash_map.String(BaselineMap) = .empty;
+    var baselines: Baselines = .empty;
     var args: std.ArrayList([]const u8) = .empty;
     buildArgs(arena, &baselines, &args, own_stamp, input, ordered, manifest.spent_stamps) catch return .{ .failed = "out of memory" };
     const request = encodeRequest(arena, ctx.repo_root, args.items) catch return .{ .failed = "out of memory" };
@@ -412,7 +289,7 @@ fn addSpent(arena: Allocator, names: *std.ArrayList([]const u8), name: []const u
 /// script reports back.
 fn buildArgs(
     arena: Allocator,
-    baselines: *std.array_hash_map.String(BaselineMap),
+    baselines: *Baselines,
     args: *std.ArrayList([]const u8),
     own_stamp: []const u8,
     input: Input,
@@ -424,12 +301,12 @@ fn buildArgs(
         if (entry.baseline) |files| try baselines.put(arena, entry.stamp, try baselineMapOf(arena, files));
     }
     try args.append(arena, own_stamp);
-    try args.append(arena, try arena.print("{d}", .{ordered.len}));
-    try args.append(arena, try arena.print("{d}", .{spent.len}));
+    try args.append(arena, try fmt_rt.allocPrint(arena, "{d}", .{ordered.len}));
+    try args.append(arena, try fmt_rt.allocPrint(arena, "{d}", .{spent.len}));
     for (spent) |name| try args.append(arena, name);
     for (ordered) |entry| {
         const mark: []const u8 = if (entry.baseline != null) "b" else "n";
-        try args.append(arena, try arena.print("{s}{s}", .{ mark, entry.stamp }));
+        try args.append(arena, try fmt_rt.allocPrint(arena, "{s}{s}", .{ mark, entry.stamp }));
     }
 }
 
@@ -463,6 +340,10 @@ const OneChunk = struct {
     }
 };
 
+/// The most bytes of an input that `fuzzBackArchive` reads. A saved input past it
+/// reads as empty.
+const vercel_back_archive_buffer_bytes = 64 * 1024;
+
 /// The script's stdout as fuzzed bytes: base64 of a gzip tar, decoded and applied through the real
 /// write rules into a temporary folder (V9). Each file it writes is one whose name passes the path
 /// rules, and each is recorded once.
@@ -470,7 +351,7 @@ fn fuzzBackArchive(_: void, smith: *std.testing.Smith) !void {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const raw = try arena.alloc(u8, 64 * 1024);
+    const raw = try arena.alloc(u8, vercel_back_archive_buffer_bytes);
     const len = smith.slice(raw);
     var one: OneChunk = .{ .bytes = raw[0..len] };
     var feed: Feed = undefined;
@@ -480,7 +361,7 @@ fn fuzzBackArchive(_: void, smith: *std.testing.Smith) !void {
     var manifest = sandbox.emptyManifest();
     var counts: Counts = .{};
     var overflow: std.ArrayList([]const u8) = .empty;
-    var baselines: std.array_hash_map.String(BaselineMap) = .empty;
+    var baselines: Baselines = .empty;
     var notes: Notes = .{ .alloc = arena };
     var apply = testApply(arena, tmp.dir, &manifest, &counts, &overflow, &baselines, &notes, &.{}, max_files_per_run);
     applyArchive(&feed.reader, &apply) catch |err| {
@@ -508,13 +389,17 @@ fn escapeForTest(arena: Allocator, text: []const u8) Allocator.Error![]const u8 
     return out.items;
 }
 
+/// The most bytes of an input that `fuzzBackText` reads. A saved input past it
+/// reads as empty.
+const vercel_back_text_buffer_bytes = 64 * 1024;
+
 /// The text the script prints on stderr, and a name the path rules accept (V9). A deferred line that
 /// unescapes escapes back to the same text, and an accepted name has no empty, dot, or `.git` part.
 fn fuzzBackText(_: void, smith: *std.testing.Smith) !void {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const raw = try arena.alloc(u8, 64 * 1024);
+    const raw = try arena.alloc(u8, vercel_back_text_buffer_bytes);
     const len = smith.slice(raw);
     const bytes = raw[0..len];
     var lines = std.mem.splitScalar(u8, bytes, '\n');
@@ -548,10 +433,18 @@ test "the bring-back archive decodes and writes only files whose names pass the 
     });
 }
 
+test "every saved input of the vercel_back_archive fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").vercel_back_archive, vercel_back_archive_buffer_bytes);
+}
+
 test "a stderr note and a deferred path parse or are ignored, a deferred path survives its escaping, and an accepted name is clean, on fuzzed bytes" {
     try testing.fuzz({}, fuzzBackText, .{
         .corpus = &@import("fuzz_corpus").vercel_back_text.*,
     });
+}
+
+test "every saved input of the vercel_back_text fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").vercel_back_text, vercel_back_text_buffer_bytes);
 }
 
 test "a deferred path unescapes exactly, and a bad escape is refused (V9)" {
@@ -670,7 +563,7 @@ pub fn notePending(context: *sandbox.Context, run_id: []const u8, started_ms: i6
 /// new. The V9 path and name rules and the caps still apply.
 pub fn runIsolated(arena: Allocator, ctx: *sandbox.Context, session_id: []const u8, input: Input, destination: std.Io.Dir) Result {
     var manifest = sandbox.emptyManifest();
-    var baselines: std.array_hash_map.String(BaselineMap) = .empty;
+    var baselines: Baselines = .empty;
     var args: std.ArrayList([]const u8) = .empty;
     const own_stamp = sandbox.stampName(arena, input.run_id) catch return .{ .failed = "out of memory" };
     buildArgs(arena, &baselines, &args, own_stamp, input, &.{}, &.{}) catch return .{ .failed = "out of memory" };
@@ -703,7 +596,7 @@ pub fn runIsolated(arena: Allocator, ctx: *sandbox.Context, session_id: []const 
 
 /// Sends the script and applies its archive. Null means it finished; otherwise the detail.
 fn fetch(arena: Allocator, ctx: *sandbox.Context, session_id: []const u8, request: []const u8, apply: *Apply, notes: *Notes) ?[]const u8 {
-    const path = sandbox.commandPath(ctx, session_id) catch return "out of memory";
+    const path = sandbox.commandPath(ctx, session_id) catch |err| return api.pathErrorText(err);
     var body: std.Io.Reader = .fixed(request);
     const opened = stream.open(arena, ctx.cancel, ctx.base, ctx.token, ctx.trace, .{
         .step = "bring_back",
@@ -711,7 +604,7 @@ fn fetch(arena: Allocator, ctx: *sandbox.Context, session_id: []const u8, reques
         .path = path,
         .body = .{ .sized = .{ .len = request.len, .source = &body } },
         .limits = stream.bring_back_limits,
-    }) catch |err| return @errorName(err);
+    }) catch |err| return error_words.text(arena, err) catch "fx ran out of memory";
     defer opened.close();
     if (opened.status != 200) return "the sandbox did not accept the bring-back";
 
@@ -720,7 +613,7 @@ fn fetch(arena: Allocator, ctx: *sandbox.Context, session_id: []const u8, reques
     var feed: Feed = undefined;
     const text = source.source();
     feed.init(text);
-    applyArchive(&feed.reader, apply) catch |err| return @errorName(err);
+    applyArchive(&feed.reader, apply) catch |err| return error_words.text(arena, err) catch "fx ran out of memory";
     while (text.next() catch return "the stream from the sandbox broke") |_| {}
     const code = source.exit_code orelse return "the sandbox did not report an exit code";
     if (code != 0) return "the bring-back script failed";
@@ -740,7 +633,7 @@ fn applyArchive(reader: *std.Io.Reader, apply: *Apply) !void {
 /// The request body: the script as one argument, then its arguments (see `script`).
 fn encodeRequest(arena: Allocator, cwd: []const u8, args: []const []const u8) ![]u8 {
     var all: std.ArrayList([]const u8) = .empty;
-    try all.appendSlice(arena, &.{ "-c", script, "fx" });
+    try all.appendSlice(arena, &.{ "-c", script(), "fx" });
     try all.appendSlice(arena, args);
     return sandbox.encodeJsonOmitNulls(arena, sandbox.CommandBody{
         .command = "bash",
@@ -1016,7 +909,7 @@ const Feed = struct {
             }
             self.chunk = next.?;
         }
-        const decoder = &std.base64.standard.Decoder;
+        const decoder = @import("../../shared/base64_decode.zig").standard;
         var count: usize = 0;
         while (self.chunk.len > 0 and count + 3 <= decode_bytes) {
             const byte = self.chunk[0];
@@ -1090,7 +983,7 @@ const Apply = struct {
     ctx: ?*sandbox.Context,
     roots: []const []const u8,
     /// Each stamp's baseline, keyed by the stamp name the script reports as its root.
-    baselines: *std.array_hash_map.String(BaselineMap),
+    baselines: *Baselines,
     notes: *const Notes,
     /// Each name the archive has listed, so a repeated path is dropped (V9).
     seen: std.array_hash_map.String(void) = .empty,
@@ -1211,7 +1104,11 @@ const Apply = struct {
         };
         if (!try hasExactName(parent, base)) return .case;
         if (mac.kind != .file) return .kept;
-        const mac_sha = try hashNamed(parent, base);
+        // A link or FIFO that appears after the kind check is kept too, as the check keeps one.
+        const mac_sha = hashNamed(parent, base) catch |err| switch (err) {
+            error.DurablePathUnsafe => return .kept,
+            else => return err,
+        };
         if (std.mem.eql(u8, &mac_sha, new_sha)) return .same;
         if (tracked) |found| {
             if (!std.mem.eql(u8, &mac_sha, found.sha256)) return .kept;
@@ -1309,7 +1206,8 @@ fn hasExactName(dir: std.Io.Dir, name: []const u8) !bool {
 /// The SHA-256 of a file's content, as lowercase hex, read in steps.
 fn hashNamed(parent: std.Io.Dir, name: []const u8) ![64]u8 {
     const io = io_mod.getIo();
-    var file = try parent.openFile(io, name, .{});
+    // No link is followed, so a hash never reads a file outside the root, and a FIFO is refused without a wait.
+    var file = try io_mod.openExistingReadOnlyRegularFile(parent, name, .no_follow);
     defer file.close(io);
     var buffer: [io_buffer_bytes]u8 = undefined;
     var reader = file.reader(io, &buffer);
@@ -1317,8 +1215,8 @@ fn hashNamed(parent: std.Io.Dir, name: []const u8) ![64]u8 {
     var chunk: [io_buffer_bytes]u8 = undefined;
     while (true) {
         const count = try reader.interface.readSliceShort(&chunk);
-        if (count == 0) break;
         hasher.update(chunk[0..count]);
+        if (count < chunk.len) break;
     }
     var digest: [Sha256.digest_length]u8 = undefined;
     hasher.final(&digest);
@@ -1326,6 +1224,53 @@ fn hashNamed(parent: std.Io.Dir, name: []const u8) ![64]u8 {
 }
 
 const testing = std.testing;
+
+test "FXC-2736: hashNamed hashes a regular file through the regular-file helper" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io_mod.getIo(), .{ .sub_path = "plain", .data = "abc" });
+    const got = try hashNamed(tmp.dir, "plain");
+    const expected = shaHex("abc");
+    try testing.expectEqualStrings(&expected, &got);
+}
+
+test "FXC-2736: hashNamed refuses a FIFO at once, and its open never waits for a writer" {
+    if (comptime @import("builtin").target.os.tag == .windows or @import("builtin").target.os.tag == .wasi) return error.SkipZigTest;
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(arena, tmp.dir, ".");
+    const fifo = try arena.dupeSentinel(u8, try std.Io.Dir.path.join(arena, &.{ root, "fifo" }), 0);
+    try testing_fifo.makeFifo(fifo.ptr);
+
+    var guard: testing_fifo.WriterGuard = .{};
+    try guard.start(fifo.ptr);
+    defer guard.finish();
+    const hashed = hashNamed(tmp.dir, "fifo");
+    if (guard.fired.load(.seq_cst)) return error.FifoOpenBlocked;
+    try testing.expectError(error.DurablePathUnsafe, hashed);
+}
+
+test "FXC-2597: hashNamed hashes a file at each read chunk edge" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const data = try testing.allocator.alloc(u8, io_buffer_bytes + 1);
+    defer testing.allocator.free(data);
+    @memset(data, 'z');
+    const sizes = [_]usize{ 0, io_buffer_bytes - 1, io_buffer_bytes, io_buffer_bytes + 1 };
+    for (sizes) |size| {
+        try tmp.dir.writeFile(io_mod.getIo(), .{ .sub_path = "edge.bin", .data = data[0..size] });
+        var hasher = Sha256.init(.{});
+        hasher.update(data[0..size]);
+        var digest: [Sha256.digest_length]u8 = undefined;
+        hasher.final(&digest);
+        const expected = std.fmt.bytesToHex(digest, .lower);
+        const got = try hashNamed(tmp.dir, "edge.bin");
+        try testing.expectEqualStrings(&expected, &got);
+    }
+}
 
 test "the bring-back script is pinned byte for byte (V9)" {
     try testing.expectEqualStrings(
@@ -1414,15 +1359,12 @@ test "the bring-back script is pinned byte for byte (V9)" {
         \\fi
         \\check_list=()
         \\check_group() {
-        \\  local rec rest size mtime path
+        \\  local rec rest path
         \\  local -a recs
         \\  mapfile -d '' -t recs < "$2"
         \\  for rec in "${recs[@]}"; do
-        \\    size=${rec%%$'\t'*}
         \\    rest=${rec#*$'\t'}
-        \\    mtime=${rest%%$'\t'*}
         \\    path=${rest#*$'\t'}
-        \\    if [ "$size" -gt 67108864 ]; then continue; fi
         \\    check_list+=("${path#./}")
         \\  done
         \\}
@@ -1461,11 +1403,11 @@ test "the bring-back script is pinned byte for byte (V9)" {
         \\    fi
         \\    if [ -n "${seen[$key]:-}" ]; then continue; fi
         \\    seen[$key]=1
-        \\    if [ "$size" -gt 67108864 ]; then printf 'skipped %s %s\n' "$size" "$mtime" >&2; continue; fi
         \\    if [ -n "${ignored[$key]:-}" ] && [ -z "${pushed[$key]:-}" ] && { [ "${#roots[@]}" -eq 0 ] || ! under_root "$key"; }; then
         \\      dropped=$((dropped + 1))
         \\      continue
         \\    fi
+        \\    if [ "$size" -gt 67108864 ]; then printf 'skipped %s %s\n' "$size" "$mtime" >&2; continue; fi
         \\    if [ "$full" -eq 0 ] && [ $((count + 1)) -le 2000 ] && [ $((bytes + size)) -le 67108864 ]; then
         \\      keep+=("$path")
         \\      count=$((count + 1))
@@ -1500,7 +1442,7 @@ test "the bring-back script is pinned byte for byte (V9)" {
         \\rm -f -- "$sent_file"
         \\while IFS= read -r -d '' name; do printf 'covered %s\n' "$name" >&2; done < "$work/covered"
         \\exit $status
-    , script);
+    , script());
 }
 
 test "a path is checked before any byte is written (V9)" {
@@ -1628,7 +1570,7 @@ fn testManifest(arena: Allocator, files: []const struct { path: []const u8, sha:
 }
 
 /// An `Apply` for a test: no roots, no baseline, no manifest on disk.
-fn testApply(arena: Allocator, root: std.Io.Dir, manifest: *sandbox.Manifest, counts: *Counts, overflow: *std.ArrayList([]const u8), baselines: *std.array_hash_map.String(BaselineMap), notes: *const Notes, roots: []const []const u8, max_files: usize) Apply {
+fn testApply(arena: Allocator, root: std.Io.Dir, manifest: *sandbox.Manifest, counts: *Counts, overflow: *std.ArrayList([]const u8), baselines: *Baselines, notes: *const Notes, roots: []const []const u8, max_files: usize) Apply {
     return .{
         .arena = arena,
         .root = root,
@@ -1686,7 +1628,7 @@ test "the write rules write, keep, drop and refuse each file (V9)" {
     });
     var counts: Counts = .{};
     var overflow: std.ArrayList([]const u8) = .empty;
-    var baselines: std.array_hash_map.String(BaselineMap) = .empty;
+    var baselines: Baselines = .empty;
     var notes: Notes = .{ .alloc = arena };
     var apply = testApply(arena, tmp.dir, &manifest, &counts, &overflow, &baselines, &notes, &.{}, max_files_per_run);
     var input: std.Io.Reader = .fixed(archive);
@@ -1719,7 +1661,7 @@ test "fifty files written by one bring-back rewrite the manifest once, at its en
     var manifest = try testManifest(arena, &.{});
     var counts: Counts = .{};
     var overflow: std.ArrayList([]const u8) = .empty;
-    var baselines: std.array_hash_map.String(BaselineMap) = .empty;
+    var baselines: Baselines = .empty;
     var notes: Notes = .{ .alloc = arena };
     var apply = testApply(arena, tmp.dir, &manifest, &counts, &overflow, &baselines, &notes, &.{}, max_files_per_run);
     var input: std.Io.Reader = .fixed(archive);
@@ -1745,7 +1687,7 @@ test "a file written but never journaled counts as changed on this machine when 
     const archive = try buildArchive(arena, &.{.{ .name = "unjournaled.txt", .data = "written" }});
     var counts: Counts = .{};
     var overflow: std.ArrayList([]const u8) = .empty;
-    var baselines: std.array_hash_map.String(BaselineMap) = .empty;
+    var baselines: Baselines = .empty;
     var notes: Notes = .{ .alloc = arena };
     var apply = testApply(arena, tmp.dir, &manifest, &counts, &overflow, &baselines, &notes, &.{}, max_files_per_run);
     var input: std.Io.Reader = .fixed(archive);
@@ -1783,7 +1725,7 @@ test "a journal that cannot be removed after the manifest is written is reported
     manifest.generation = "generation-1";
     var counts: Counts = .{};
     var overflow: std.ArrayList([]const u8) = .empty;
-    var baselines: std.array_hash_map.String(BaselineMap) = .empty;
+    var baselines: Baselines = .empty;
     var notes: Notes = .{ .alloc = arena };
     var apply = testApply(arena, tmp.dir, &manifest, &counts, &overflow, &baselines, &notes, &.{}, max_files_per_run);
     apply.ctx = &context;
@@ -1824,7 +1766,7 @@ test "a failed manifest write keeps every covered pending record for the next ru
     var manifest = try testManifest(arena, &.{});
     var counts: Counts = .{};
     var overflow: std.ArrayList([]const u8) = .empty;
-    var baselines: std.array_hash_map.String(BaselineMap) = .empty;
+    var baselines: Baselines = .empty;
     var notes: Notes = .{ .alloc = arena };
     try notes.covered.append(arena, ordered[0].stamp);
     var apply = testApply(arena, tmp.dir, &manifest, &counts, &overflow, &baselines, &notes, &.{}, max_files_per_run);
@@ -1871,7 +1813,7 @@ test "a path the sandbox no longer has leaves the manifest, so the next push sen
     var manifest = try testManifest(arena, &.{.{ .path = "a.txt", .sha = "sha-a" }});
     var counts: Counts = .{};
     var overflow: std.ArrayList([]const u8) = .empty;
-    var baselines: std.array_hash_map.String(BaselineMap) = .empty;
+    var baselines: Baselines = .empty;
     var notes: Notes = .{ .alloc = arena };
     try notes.gone.append(arena, "a.txt");
     var apply = testApply(arena, tmp.dir, &manifest, &counts, &overflow, &baselines, &notes, &.{}, max_files_per_run);
@@ -1910,7 +1852,7 @@ test "a pending run whose stamp is gone from the sandbox is dropped, and the tra
     var manifest = try testManifest(arena, &.{});
     var counts: Counts = .{};
     var overflow: std.ArrayList([]const u8) = .empty;
-    var baselines: std.array_hash_map.String(BaselineMap) = .empty;
+    var baselines: Baselines = .empty;
     var notes: Notes = .{ .alloc = arena };
     try notes.missing.append(arena, ordered[0].stamp);
     var apply = testApply(arena, tmp.dir, &manifest, &counts, &overflow, &baselines, &notes, &.{}, max_files_per_run);
@@ -1967,7 +1909,7 @@ test "a pending record that outlives a committed bring-back is walked again, and
     var manifest = try testManifest(arena, &.{});
     var counts: Counts = .{};
     var overflow: std.ArrayList([]const u8) = .empty;
-    var baselines: std.array_hash_map.String(BaselineMap) = .empty;
+    var baselines: Baselines = .empty;
     var notes: Notes = .{ .alloc = arena };
     var apply = testApply(arena, tmp.dir, &manifest, &counts, &overflow, &baselines, &notes, &.{}, 1);
     apply.ctx = &context;
@@ -1981,7 +1923,7 @@ test "a pending record that outlives a committed bring-back is walked again, and
     var next_manifest = try sandbox.readManifest(&context);
     var next_counts: Counts = .{};
     var next_overflow: std.ArrayList([]const u8) = .empty;
-    var next_baselines: std.array_hash_map.String(BaselineMap) = .empty;
+    var next_baselines: Baselines = .empty;
     var next_notes: Notes = .{ .alloc = arena };
     var next = testApply(arena, tmp.dir, &next_manifest, &next_counts, &next_overflow, &next_baselines, &next_notes, &.{}, 1);
     next.ctx = &context;
@@ -2025,7 +1967,7 @@ test "a committed bring-back records its own and covered stamps as spent, replac
     manifest.spent_stamps = &.{"fx-stamp-00000000000000aa"};
     var counts: Counts = .{};
     var overflow: std.ArrayList([]const u8) = .empty;
-    var baselines: std.array_hash_map.String(BaselineMap) = .empty;
+    var baselines: Baselines = .empty;
     var notes: Notes = .{ .alloc = arena };
     var apply = testApply(arena, tmp.dir, &manifest, &counts, &overflow, &baselines, &notes, &.{}, max_files_per_run);
     apply.ctx = &context;
@@ -2042,7 +1984,7 @@ test "the bring-back script takes the spent stamps after the entry count, so it 
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var baselines: std.array_hash_map.String(BaselineMap) = .empty;
+    var baselines: Baselines = .empty;
     var args: std.ArrayList([]const u8) = .empty;
     const input: Input = .{ .run_id = "0123456789abcdef", .roots = &.{}, .own_baseline = &.{} };
     const spent = [_][]const u8{"fx-stamp-00000000000000aa"};
@@ -2076,7 +2018,7 @@ test "an untracked file the bring-back wrote is written again only while the Mac
     });
     var counts: Counts = .{};
     var overflow: std.ArrayList([]const u8) = .empty;
-    var baselines: std.array_hash_map.String(BaselineMap) = .empty;
+    var baselines: Baselines = .empty;
     var notes: Notes = .{ .alloc = arena };
     var apply = testApply(arena, tmp.dir, &manifest, &counts, &overflow, &baselines, &notes, &.{}, max_files_per_run);
     var input: std.Io.Reader = .fixed(archive);
@@ -2105,7 +2047,7 @@ test "a root file is written when the Mac file is unchanged since run start, and
         .{ .rel = "out/same", .size = same_stat.size, .mtime_ns = same_mtime },
         .{ .rel = "out/changed", .size = 3, .mtime_ns = 1 },
     };
-    var baselines: std.array_hash_map.String(BaselineMap) = .empty;
+    var baselines: Baselines = .empty;
     try baselines.put(arena, "fx-stamp-0123456789abcdef", try baselineMapOf(arena, &baseline_files));
     var notes: Notes = .{ .alloc = arena, .root = "fx-stamp-0123456789abcdef" };
 
@@ -2142,7 +2084,7 @@ test "the caps leave the rest pending for the next run (V9)" {
     var manifest = try testManifest(arena, &.{});
     var counts: Counts = .{};
     var overflow: std.ArrayList([]const u8) = .empty;
-    var baselines: std.array_hash_map.String(BaselineMap) = .empty;
+    var baselines: Baselines = .empty;
     var notes: Notes = .{ .alloc = arena };
     var apply = testApply(arena, tmp.dir, &manifest, &counts, &overflow, &baselines, &notes, &.{}, 1);
     var input: std.Io.Reader = .fixed(archive);
@@ -2168,7 +2110,7 @@ test "a written file the manifest tracks updates its record and gets no brought 
     const archive = try buildArchive(arena, &.{.{ .name = "tracked.txt", .data = "new" }});
     var counts: Counts = .{};
     var overflow: std.ArrayList([]const u8) = .empty;
-    var baselines: std.array_hash_map.String(BaselineMap) = .empty;
+    var baselines: Baselines = .empty;
     var notes: Notes = .{ .alloc = arena };
     var apply = testApply(arena, tmp.dir, &manifest, &counts, &overflow, &baselines, &notes, &.{}, max_files_per_run);
     var input: std.Io.Reader = .fixed(archive);
@@ -2237,4 +2179,43 @@ test "a lock timeout ends the bring-back with its busy detail, and the pending r
     const pending = try sandbox.readPending(arena, &context);
     try testing.expectEqual(@as(usize, 1), pending.len);
     try testing.expectEqualStrings("out/app", pending[0].baseline.?[0].rel);
+}
+
+test "bring_back raw template inflates byte for byte" {
+    try std.testing.expectEqualStrings(@embedFile("bring_back_script.txt"), cold_blob.bring_back.get());
+}
+
+test "a bring-back request that can't reach the sandbox says why in words" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var state_dir = try io_mod.openOrCreateVerifiedPrivateDirFromDir(tmp.dir, "state");
+    defer state_dir.close();
+    var cancel = std.atomic.Value(bool).init(false);
+    var capture: credentials.CaptureTrace = .{};
+    var buffer: [64]u8 = undefined;
+    // Nothing listens on port 1.
+    var context: sandbox.Context = .{
+        .alloc = arena,
+        .cancel = &cancel,
+        .base = transport.resolveBaseUrl(try std.mem.print(&buffer, "http://127.0.0.1:{d}", .{1})),
+        .token = .{ .value = "fx-test-token" },
+        .trace = capture.trace(),
+        .team_id = "team_1",
+        .project_id = "prj_1",
+        .name = "fx-repo",
+        .repo_root = "/vercel/sandbox/repo",
+        .state_dir = &state_dir,
+    };
+    var manifest = try testManifest(arena, &.{});
+    var counts: Counts = .{};
+    var overflow: std.ArrayList([]const u8) = .empty;
+    var baselines: Baselines = .empty;
+    var notes: Notes = .{ .alloc = arena };
+    var apply = testApply(arena, tmp.dir, &manifest, &counts, &overflow, &baselines, &notes, &.{}, max_files_per_run);
+    apply.ctx = &context;
+    const detail = fetch(arena, &context, "sess_1", "{}", &apply, &notes) orelse return error.TestExpectedFailure;
+    try error_words.expectNoErrorName(detail);
 }

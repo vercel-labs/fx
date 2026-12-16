@@ -8,7 +8,7 @@
 const std = @import("std");
 
 /// What a contender does after a failed try.
-pub const Step = union(enum) {
+const Step = union(enum) {
     /// Sleep this many milliseconds, then try again.
     sleep_ms: u64,
     /// The budget is spent: the lock is busy.

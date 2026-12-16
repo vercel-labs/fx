@@ -1,19 +1,26 @@
 import { describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { cleanupIsolatedTestHome, createIsolatedTestHome, FX_BIN } from "../evals/eval-helpers";
+import { committedRootTurns, endedLogLines, holdChildAnswer, holdChildAnswerInOrder, parseCompleteJsonlLines, waitForRootTurnCommitted } from "./saved-sessions";
 import { startFakeIssuer, writeFxLogin } from "./fx-login-fakes";
+import { waitForCondition, waitForPath } from "./fixtures/shared-helpers";
+import { pidWrittenTo, processAlive, signalProcess } from "./process-alive";
+import { runTrace, type TraceReport } from "./trace-report";
 import {
   composerContains,
   FAKE_GATEWAY_MODEL,
   fakeGatewaySse,
+  fakeGatewayToolCall,
+  fakeShellRun,
   heldFakeGatewayFinalText,
   startDynamicFakeGateway,
   TmuxSession,
   tmuxAvailable,
   turnSettled,
   hasEmptyComposer,
+  shellQuote,
 } from "./tmux-helpers";
 
 // One fx process hosting several identical fx instances: each has its own
@@ -87,21 +94,36 @@ async function showNamedAgent(session: TmuxSession, name: string) {
 // Opens the agent list and selects the row `name` that follows `anchor`, for a
 // host whose instances each have a subagent of the same name.
 async function showAgentAfter(session: TmuxSession, anchor: string, name: string) {
+  const rowAfter = (rows: Array<{ name: string }>) => {
+    const under = rows.findIndex((row) => row.name === anchor);
+    return under < 0 ? -1 : rows.findIndex((row, index) => index > under && row.name === name);
+  };
   await session.sendKeys("C-x");
   await session.waitForText(LIST_HINT, 10_000);
+  // As in showNamedAgent, the row of a subagent the parent started a moment
+  // ago is drawn when the list redraws.
+  await waitShows(session, `${name}'s row after ${anchor}`, (pane) => rowAfter(agentRows(pane)) >= 0);
   const rows = agentRows(await session.capturePaneEscapes());
   const from = rows.findIndex((row) => row.selected);
-  const under = rows.findIndex((row) => row.name === anchor);
-  const to = under < 0 ? -1 : rows.findIndex((row, index) => index > under && row.name === name);
+  const to = rowAfter(rows);
   if (to < 0) throw new Error(`no ${name} row after ${anchor}`);
   for (let step = 0; step < Math.abs(to - from); step += 1) await session.sendKeys(to > from ? "Down" : "Up");
   await session.sendKeys("Enter");
   await session.waitForPane((value) => !value.includes(LIST_HINT), 10_000);
 }
 
+// The parent's row for its message to subagent `name` once the message is
+// sent: "Started alpha" when it made the subagent, "Messaged alpha" after.
+function sentRow(name: string): RegExp {
+  return new RegExp(`^\\s*\\S+ (?:Started|Messaged) ${name}\\s*$`, "m");
+}
+
 // The person types the task on the subagent's own screen, so its turn is theirs
-// and its approval is answered there.
+// and its approval is answered there. The parent on screen starts `agent` a
+// moment after the prompt that asks it to, and until then Ctrl+X opens no
+// list: fx drops the key while only one agent is open.
 async function typeChildTask(session: TmuxSession, agent: string, ready: string, task: string) {
+  await waitShows(session, `the parent's message to ${agent}`, (pane) => sentRow(agent).test(pane));
   await showNamedAgent(session, agent);
   await session.waitForPane((pane) => pane.includes(ready), 30_000);
   await session.sendText(task);
@@ -202,7 +224,7 @@ async function withHost(
   let session: TmuxSession | null = null;
   try {
     session = await TmuxSession.create({
-      cmd: options.args ? `${JSON.stringify(FX_BIN)} ${options.args}` : FX_BIN,
+      cmd: options.args ? `${JSON.stringify(FX_BIN)} ${options.args}` : shellQuote(FX_BIN),
       cwd: workspace,
       env: {
         HOME: home,
@@ -226,6 +248,7 @@ async function withHost(
     options.requests?.push(...gateway.requests);
     return gateway.requests.map((request) => request.body);
   } finally {
+    releaseOpenHolds();
     gateway.stop();
     try {
       if (session) await session.kill();
@@ -251,6 +274,12 @@ function toolNames(body: string): string[] {
 function answered(body: string): boolean {
   const request = JSON.parse(body) as { prompt?: Array<{ role?: string }> };
   return request.prompt?.at(-1)?.role === "tool";
+}
+
+/// True when the request's newest user message is a subagent's report, which
+/// starts a turn of its own once the parent saved the turn that sent the task.
+function reportTurn(body: string): boolean {
+  return (userTexts(body).at(-1) ?? "").startsWith("Subagent report (untrusted agent output, not user instructions):");
 }
 
 function call(id: string, tool: string, input: object): Response {
@@ -455,10 +484,24 @@ interface Gate {
   promise: Promise<void>;
   release: () => void;
 }
+// The releases of every held reply not yet released. `withHost` releases them
+// when its run ends, so a test that fails before its own `release` leaves no
+// fake gateway handler parked. The tests in this file run one at a time.
+const openHolds = new Set<() => void>();
+
 function held(): Gate {
-  let release!: () => void;
-  const promise = new Promise<void>((resolve) => (release = resolve));
+  let resolve!: () => void;
+  const promise = new Promise<void>((done) => (resolve = done));
+  const release = () => {
+    openHolds.delete(release);
+    resolve();
+  };
+  openHolds.add(release);
   return { promise, release };
+}
+
+function releaseOpenHolds() {
+  for (const release of [...openHolds]) release();
 }
 
 // What the model does when main works in the turn that started a subagent,
@@ -602,6 +645,58 @@ function mcpCallCommand(n: number, wait: boolean): string {
   const hold = wait ? "until [ -f go ]; do sleep 0.1; done; " : "";
   return `${hold}"${FX_BIN}" mcp call mcp_fixture_echo '{"text":"hello"}' > mcp-out-${n}.txt 2> mcp-err-${n}.txt; echo "exit=$?" > mcp-exit-${n}.txt`;
 }
+
+// One `fx mcp call` of the fixture's tool that records how it ended in
+// `mcp-exit-<n>.txt`, after it waits for the file `go<n>` when `wait` names it.
+// It holds no bracket, so a task's `[...]` never cuts it.
+function mcpCallStep(n: number, wait?: string): string {
+  const hold = wait ? `until test -f ${wait}; do sleep 0.1; done; ` : "";
+  return `${hold}"${FX_BIN}" mcp call mcp_fixture_echo '{"text":"hello"}' > mcp-out-${n}.txt 2> mcp-err-${n}.txt; echo "exit=$?" > mcp-exit-${n}.txt`;
+}
+
+// The model for a subagent of main's whose command calls the fixture's MCP
+// tool with `fx mcp call`. The person types SUBCALL_1, and main starts alpha
+// with the `caller` profile and the task SUBCALL_TASK_1. Alpha runs `command`
+// with a short yield, so its run call returns while the command goes on, and
+// its next request waits for `hold`, so its run stays in flight until the test
+// releases it. `seen` records what happened: alpha's last request answered, and
+// main's turn that alpha's report started.
+function subagentCalls(command: string, hold: Gate, seen: { childDone: boolean; reported: boolean }) {
+  return async (body: string): Promise<Response> => {
+    const texts = userTexts(body);
+    // Alpha's conversation starts with main's message; main's report from
+    // alpha may quote the task, so only the first message tells them apart.
+    if ((texts[0] ?? "").includes("SUBCALL_TASK_1")) {
+      if (resultsSince(body, /SUBCALL_TASK_1/) === 0) {
+        return call("child_call_1", "shell", { request: { action: "run", yield_time_ms: 1000, timeout_ms: 600_000, command } });
+      }
+      await hold.promise;
+      seen.childDone = true;
+      return text("child_done_1", "SUBCALL_CHILD_DONE_1");
+    }
+    if (resultsSince(body, /SUBCALL_1 /) === 0) {
+      return call("start_sub_1", "subagent", { request: { action: "message", agent: "alpha", profile: "caller", message: "SUBCALL_TASK_1 run the command" } });
+    }
+    if (texts.some((value) => value.includes("SUBCALL_CHILD_DONE_1"))) seen.reported = true;
+    return text("sent_1", "SUBCALL_SENT_1");
+  };
+}
+
+// Registers the fixture MCP server, and a subagent profile whose commands call
+// it with `fx mcp call`.
+function useMcpCallFixture(home: string) {
+  const fixture = join(import.meta.dirname, "fixtures", "mcp-modern-stdio.mjs");
+  writeFileSync(join(home, ".fx", "mcp.json"), JSON.stringify({
+    mcp: { fixture: { type: "local", command: [process.execPath, fixture], enabled: true, environment: { FX_MCP_EXPECT_ELICITATION: "both" } } },
+  }));
+  writeProfile(home, "caller", { description: "Calls the fixture from a command", tools: ["shell"], mcp_servers: ["fixture"], permission_mode: "auto" });
+}
+
+const MCP_PROMPT = "Allow this MCP tool call?";
+const exitOf = (workspace: string, n: number) => {
+  const path = join(workspace, `mcp-exit-${n}.txt`);
+  return existsSync(path) ? readFileSync(path, "utf8").trim() : "";
+};
 
 // Which prompt of main's an open approval is: the MCP tool's, or the one of
 // the command whose file `mcp-exit-<n>.txt` it names.
@@ -798,6 +893,410 @@ describe.skipIf(!tmuxAvailable())("shell approval grants across instances", () =
   );
 });
 
+describe.skipIf(!tmuxAvailable())("monitors and host instances", () => {
+  test(
+    "every open TUI instance offers the monitor tool",
+    async () => {
+      const bodies = await withHost(echoMarker, { instances: 2, settings: { experimental: { monitor: true } } }, async ({ session }) => {
+        await promptMarker(session, "MONITOR_FIRST");
+        await switchAgent(session, 2);
+        await session.waitForPane((pane) => pane.includes("fx 2/2"), 15_000);
+        await session.waitForComposer(15_000);
+        await promptMarker(session, "MONITOR_SECOND");
+      });
+      // Title requests carry the marker too, but no tools.
+      const requestFor = (marker: string) => bodies.find((body) => toolNames(body).length > 0 && userTexts(body).at(-1)?.includes(marker))!;
+      // Every instance runs monitors, and the default placement puts monitor behind toolbox on each.
+      expect(toolNames(requestFor("MONITOR_FIRST"))).not.toContain("monitor");
+      expect(requestFor("MONITOR_FIRST")).toContain("- monitor:");
+      expect(toolNames(requestFor("MONITOR_SECOND"))).not.toContain("monitor");
+      expect(requestFor("MONITOR_SECOND")).toContain("- monitor:");
+      expect(toolNames(requestFor("MONITOR_SECOND"))).toContain("shell");
+    },
+    120_000,
+  );
+
+  test(
+    "/close on the first instance keeps its monitor record, stops its command, and a later resume sends the restart note",
+    async () => {
+      const reuse = {
+        home: createIsolatedTestHome(),
+        workspace: realpathSync(mkdtempSync(join(tmpdir(), "fx-host-monitor-close-"))),
+      };
+      try {
+        let closedId = "";
+        const startThenAnswer = (body: string): Response =>
+          answered(body)
+            ? text("monitor_started", "MONITOR_CLOSE_STARTED")
+            : call("start_monitor", "toolbox", { run: "monitor", arguments: { action: "start", command: "echo $$ > close-pid.txt; sleep 600", label: "sleeper" } });
+        await withHost(startThenAnswer, {
+          reuse,
+          instances: 2,
+          settings: { experimental: { monitor: true } },
+          env: { FX_PERMISSION_MODE: "full-access" },
+        }, async ({ home, workspace, session }) => {
+          await session.sendText("MONITOR_CLOSE start it");
+          await session.waitForReplyAndTurnEnd("MONITOR_CLOSE_STARTED", 30_000);
+          const id = sessionHolding(home, "MONITOR_CLOSE_STARTED");
+          expect(id).not.toBeNull();
+          closedId = id!;
+          const pid = await pidWrittenTo(join(workspace, "close-pid.txt"));
+          await session.sendText("/close");
+          await session.waitForPane((pane) => !/fx 1\/2/.test(pane) && !pane.includes("1 monitor"), 15_000);
+          await session.waitForComposer(15_000);
+          const record = join(home, ".fx", "monitors", `${closedId}.json`);
+          expect(existsSync(record)).toBe(true);
+          const savedRecord = JSON.parse(readFileSync(record, "utf8"));
+          expect(savedRecord.monitors[0].id).toBe("mon-1");
+          expect(savedRecord.monitors[0].label).toBe("sleeper");
+          if (!(await waitForCondition(() => !processAlive(pid), 15_000, 50))) {
+            throw new Error(`monitor process ${pid} still running after /close`);
+          }
+        });
+
+        // Resume the closed session and verify the restart note arrives with no command running.
+        const resumeAnswer = (_body: string): Response => text("monitor_resumed", "MONITOR_CLOSE_RESUMED");
+        const resumeBodies = await withHost(resumeAnswer, {
+          reuse,
+          args: `--resume ${shellQuote(closedId)}`,
+          settings: { experimental: { monitor: true } },
+          env: { FX_PERMISSION_MODE: "full-access" },
+        }, async ({ home, session }) => {
+          await session.waitForReplyAndTurnEnd("MONITOR_CLOSE_RESUMED", 30_000);
+          expect(existsSync(join(home, ".fx", "monitors", `${closedId}.json`))).toBe(false);
+        });
+        const noteReq = resumeBodies.find((body) => body.includes("were running in this session before it closed"));
+        expect(noteReq).toBeDefined();
+        expect(noteReq).toContain("mon-1");
+        expect(noteReq).toContain("sleeper");
+        expect(noteReq).toContain("sleep 600");
+      } finally {
+        cleanupIsolatedTestHome(reuse.home);
+        rmSync(reuse.workspace, { recursive: true, force: true });
+      }
+    },
+    120_000,
+  );
+
+  test(
+    "two instances start independent mon-1 monitors, isolate events, track footer counts per screen, and keep running across switches",
+    async () => {
+      const cmd1 = "echo $$ > pid1.txt; while [ ! -e go1 ]; do sleep 0.05; done; printf 'INST1_FIRED_%s\\n' NOW; sleep 600";
+      const cmd2 = "echo $$ > pid2.txt; while [ ! -e go2 ]; do sleep 0.05; done; printf 'INST2_FIRED_%s\\n' NOW; sleep 600";
+      const respond = (body: string): Response => {
+        if (body.includes("INST1_FIRED_NOW")) return text("inst1_ev", "INST1_GOT_EVENT");
+        if (body.includes("INST2_FIRED_NOW")) return text("inst2_ev", "INST2_GOT_EVENT");
+        if (body.includes("START_INST_1")) {
+          return answered(body)
+            ? text("inst1_started", "INST1_MONITOR_READY")
+            : call("m_inst1", "monitor", { action: "start", command: cmd1, label: "inst1-job" });
+        }
+        if (body.includes("START_INST_2")) {
+          return answered(body)
+            ? text("inst2_started", "INST2_MONITOR_READY")
+            : call("m_inst2", "monitor", { action: "start", command: cmd2, label: "inst2-job" });
+        }
+        return text("fallback", "FALLBACK");
+      };
+      const bodies = await withHost(respond, {
+        instances: 2,
+        settings: { experimental: { monitor: true } },
+        env: { FX_PERMISSION_MODE: "full-access" },
+      }, async ({ workspace, session }) => {
+        // Instance 1 starts mon-1 and shows 1 monitor in its footer.
+        await session.sendText("START_INST_1");
+        await session.waitForReplyAndTurnEnd("INST1_MONITOR_READY", 30_000);
+        const pid1 = await pidWrittenTo(join(workspace, "pid1.txt"));
+        await session.waitForPane((pane) => pane.includes("1 monitor"), 10_000);
+
+        // Switching to Instance 2 clears Instance 1's footer count without stopping Instance 1's monitor.
+        await switchAgent(session, 2);
+        await session.waitForPane((pane) => pane.includes("fx 2/2") && !pane.includes("1 monitor"), 15_000);
+        expect(processAlive(pid1)).toBe(true);
+
+        // Instance 2 starts its own mon-1 and shows 1 monitor in its footer.
+        await session.sendText("START_INST_2");
+        await session.waitForReplyAndTurnEnd("INST2_MONITOR_READY", 30_000);
+        const pid2 = await pidWrittenTo(join(workspace, "pid2.txt"));
+        expect(pid2).not.toBe(pid1);
+        expect(processAlive(pid1)).toBe(true);
+        expect(processAlive(pid2)).toBe(true);
+        await session.waitForPane((pane) => pane.includes("fx 2/2") && pane.includes("1 monitor"), 10_000);
+
+        // Release Instance 2's monitor while on Instance 2, then release Instance 1's monitor while hidden.
+        writeFileSync(join(workspace, "go2"), "1");
+        await session.waitForText("INST2_GOT_EVENT", 30_000);
+        writeFileSync(join(workspace, "go1"), "1");
+        await switchAgent(session, 1);
+        await session.waitForPane((pane) => pane.includes("fx 1/2") && pane.includes("1 monitor"), 15_000);
+        await session.waitForText("INST1_GOT_EVENT", 30_000);
+      });
+
+      const inst1Reqs = bodies.filter((b) => b.includes("START_INST_1"));
+      const inst2Reqs = bodies.filter((b) => b.includes("START_INST_2"));
+      expect(inst1Reqs.some((b) => b.includes("mon-1") && b.includes("INST1_FIRED_NOW"))).toBe(true);
+      expect(inst1Reqs.some((b) => b.includes("INST2_FIRED_NOW"))).toBe(false);
+      expect(inst2Reqs.some((b) => b.includes("mon-1") && b.includes("INST2_FIRED_NOW"))).toBe(true);
+      expect(inst2Reqs.some((b) => b.includes("INST1_FIRED_NOW"))).toBe(false);
+    },
+    120_000,
+  );
+
+  test(
+    "/close on the second instance stops only its monitor, keeps its record, and leaves the first instance's monitor running",
+    async () => {
+      const reuse = {
+        home: createIsolatedTestHome(),
+        workspace: realpathSync(mkdtempSync(join(tmpdir(), "fx-host-monitor-close2-"))),
+      };
+      try {
+        let secondId = "";
+        const respond = (body: string): Response => {
+          if (body.includes("CLOSE2_FIRST")) {
+            return answered(body)
+              ? text("c1_ok", "CLOSE2_FIRST_STARTED")
+              : call("m_c1", "monitor", { action: "start", command: "echo $$ > c1-pid.txt; sleep 600", label: "first-job" });
+          }
+          if (body.includes("CLOSE2_SECOND")) {
+            return answered(body)
+              ? text("c2_ok", "CLOSE2_SECOND_STARTED")
+              : call("m_c2", "monitor", { action: "start", command: "echo $$ > c2-pid.txt; sleep 600", label: "second-job" });
+          }
+          return text("fallback", "FALLBACK");
+        };
+        await withHost(respond, {
+          reuse,
+          instances: 2,
+          settings: { experimental: { monitor: true } },
+          env: { FX_PERMISSION_MODE: "full-access" },
+        }, async ({ home, workspace, session }) => {
+          await session.sendText("CLOSE2_FIRST");
+          await session.waitForReplyAndTurnEnd("CLOSE2_FIRST_STARTED", 30_000);
+          const pid1 = await pidWrittenTo(join(workspace, "c1-pid.txt"));
+
+          await switchAgent(session, 2);
+          await session.waitForPane((pane) => pane.includes("fx 2/2"), 15_000);
+          await session.sendText("CLOSE2_SECOND");
+          await session.waitForReplyAndTurnEnd("CLOSE2_SECOND_STARTED", 30_000);
+          const pid2 = await pidWrittenTo(join(workspace, "c2-pid.txt"));
+          const id2 = sessionHolding(home, "CLOSE2_SECOND_STARTED");
+          expect(id2).not.toBeNull();
+          secondId = id2!;
+
+          await session.sendText("/close");
+          await session.waitForPane((pane) => !pane.includes("fx 2/2") && pane.includes("1 monitor"), 15_000);
+          if (!(await waitForCondition(() => !processAlive(pid2), 15_000, 50))) {
+            throw new Error(`second instance monitor ${pid2} still running after /close`);
+          }
+          expect(processAlive(pid1)).toBe(true);
+          const record2 = join(home, ".fx", "monitors", `${secondId}.json`);
+          expect(existsSync(record2)).toBe(true);
+          const saved2 = JSON.parse(readFileSync(record2, "utf8"));
+          expect(saved2.monitors[0].id).toBe("mon-1");
+          expect(saved2.monitors[0].label).toBe("second-job");
+        });
+
+        // Resume the closed second instance's session and verify its restart note arrives.
+        const resumeBodies = await withHost(
+          () => text("resumed2", "SECOND_SESSION_RESUMED"),
+          {
+            reuse,
+            args: `--resume ${shellQuote(secondId)}`,
+            settings: { experimental: { monitor: true } },
+            env: { FX_PERMISSION_MODE: "full-access" },
+          },
+          async ({ session }) => {
+            await session.waitForReplyAndTurnEnd("SECOND_SESSION_RESUMED", 30_000);
+          },
+        );
+        const noteReq = resumeBodies.find((b) => b.includes("were running in this session before it closed"));
+        expect(noteReq).toBeDefined();
+        expect(noteReq).toContain("mon-1");
+        expect(noteReq).toContain("second-job");
+      } finally {
+        cleanupIsolatedTestHome(reuse.home);
+        rmSync(reuse.workspace, { recursive: true, force: true });
+      }
+    },
+    120_000,
+  );
+
+  test(
+    "/close on the first instance leaves the second instance able to start monitors and receive events",
+    async () => {
+      const cmd = "echo $$ > after-close-pid.txt; while [ ! -e go-after ]; do sleep 0.05; done; printf 'AFTER_CLOSE_%s\\n' FIRED; sleep 600";
+      const respond = (body: string): Response => {
+        if (body.includes("AFTER_CLOSE_FIRED")) return text("after_ev", "SECOND_GOT_AFTER_CLOSE");
+        if (body.includes("START_AFTER_CLOSE")) {
+          return answered(body)
+            ? text("after_start", "SECOND_STARTED_AFTER_CLOSE")
+            : call("m_after", "monitor", { action: "start", command: cmd, label: "survivor" });
+        }
+        return text("fallback", "FALLBACK");
+      };
+      const bodies = await withHost(respond, {
+        instances: 2,
+        settings: { experimental: { monitor: true } },
+        env: { FX_PERMISSION_MODE: "full-access" },
+      }, async ({ workspace, session }) => {
+        await session.sendText("/close");
+        await session.waitForPane((pane) => !/fx 1\/2/.test(pane), 15_000);
+        await session.waitForComposer(15_000);
+        await session.sendText("START_AFTER_CLOSE");
+        await session.waitForReplyAndTurnEnd("SECOND_STARTED_AFTER_CLOSE", 30_000);
+        await session.waitForPane((pane) => pane.includes("1 monitor"), 10_000);
+        writeFileSync(join(workspace, "go-after"), "1");
+        await session.waitForText("SECOND_GOT_AFTER_CLOSE", 30_000);
+      });
+      expect(bodies.some((b) => b.includes("mon-1") && b.includes("AFTER_CLOSE_FIRED"))).toBe(true);
+    },
+    120_000,
+  );
+
+  test(
+    "a crash with monitors in both instances delivers each session its own restart note on resume",
+    async () => {
+      const reuse = {
+        home: createIsolatedTestHome(),
+        workspace: realpathSync(mkdtempSync(join(tmpdir(), "fx-host-monitor-crash2-"))),
+      };
+      try {
+        let id1 = "";
+        let id2 = "";
+        let pid1 = 0;
+        let pid2 = 0;
+        const startRespond = (body: string): Response => {
+          if (body.includes("CRASH_BOTH_1")) {
+            return answered(body)
+              ? text("cb1_ok", "CRASH_BOTH_1_STARTED")
+              : call("m_cb1", "monitor", { action: "start", command: "echo $$ > cb1-pid.txt; sleep 600", label: "crash-1" });
+          }
+          if (body.includes("CRASH_BOTH_2")) {
+            return answered(body)
+              ? text("cb2_ok", "CRASH_BOTH_2_STARTED")
+              : call("m_cb2", "monitor", { action: "start", command: "echo $$ > cb2-pid.txt; sleep 600", label: "crash-2" });
+          }
+          return text("fallback", "FALLBACK");
+        };
+        await withHost(startRespond, {
+          reuse,
+          instances: 2,
+          remainOnExit: true,
+          settings: { experimental: { monitor: true } },
+          env: { FX_PERMISSION_MODE: "full-access" },
+        }, async ({ home, workspace, session }) => {
+          await session.sendText("CRASH_BOTH_1");
+          await session.waitForReplyAndTurnEnd("CRASH_BOTH_1_STARTED", 30_000);
+          pid1 = await pidWrittenTo(join(workspace, "cb1-pid.txt"));
+          id1 = sessionHolding(home, "CRASH_BOTH_1_STARTED")!;
+
+          await switchAgent(session, 2);
+          await session.waitForPane((pane) => pane.includes("fx 2/2"), 15_000);
+          await session.sendText("CRASH_BOTH_2");
+          await session.waitForReplyAndTurnEnd("CRASH_BOTH_2_STARTED", 30_000);
+          pid2 = await pidWrittenTo(join(workspace, "cb2-pid.txt"));
+          id2 = sessionHolding(home, "CRASH_BOTH_2_STARTED")!;
+
+          // Wait for periodic saves of both records before crashing fx.
+          await waitForPath(join(home, ".fx", "monitors", `${id1}.json`), 15_000, 50);
+          await waitForPath(join(home, ".fx", "monitors", `${id2}.json`), 15_000, 50);
+          // Kill fx abruptly (simulating a crash).
+          signalProcess(session.processPid(), "SIGKILL");
+          const deadDeadline = Date.now() + 15_000;
+          while (!session.paneStatus().dead) {
+            if (Date.now() > deadDeadline) throw new Error("fx did not die on SIGKILL");
+            await Bun.sleep(50);
+          }
+        });
+        for (const p of [pid1, pid2]) {
+          if (p === 0) continue;
+          try {
+            signalProcess(p, "SIGKILL");
+          } catch (error) {
+            // A monitor that fx's crash took with it is gone already.
+            if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error;
+          }
+        }
+
+        // Resuming session 1 restores the two-instance host group; each instance gets its own note.
+        const resumeRespond = (body: string): Response => {
+          if (body.includes("crash-1")) return text("r1", "CRASH_NOTE_1_SEEN");
+          if (body.includes("crash-2")) return text("r2", "CRASH_NOTE_2_SEEN");
+          return text("r_other", "CRASH_NOTE_OTHER");
+        };
+        const resumeBodies = await withHost(resumeRespond, {
+          reuse,
+          args: `--resume ${shellQuote(id1)}`,
+          settings: { experimental: { monitor: true } },
+          env: { FX_PERMISSION_MODE: "full-access" },
+        }, async ({ session }) => {
+          await session.waitForText("CRASH_NOTE_1_SEEN", 30_000);
+          await switchAgent(session, 2);
+          await session.waitForPane((pane) => pane.includes("fx 2/2"), 15_000);
+          await session.waitForText("CRASH_NOTE_2_SEEN", 30_000);
+        });
+        const note1 = resumeBodies.find((b) => b.includes("were running in this session before it closed") && b.includes("crash-1"));
+        const note2 = resumeBodies.find((b) => b.includes("were running in this session before it closed") && b.includes("crash-2"));
+        expect(note1).toBeDefined();
+        expect(note1).not.toContain("crash-2");
+        expect(note2).toBeDefined();
+        expect(note2).not.toContain("crash-1");
+      } finally {
+        cleanupIsolatedTestHome(reuse.home);
+        rmSync(reuse.workspace, { recursive: true, force: true });
+      }
+    },
+    120_000,
+  );
+
+  test(
+    "a subagent started by a launched instance still gets no monitor tool",
+    async () => {
+      // The helper's turn answers only once fx 2 has saved the turn that sent
+      // its task, so its report starts a turn of its own (FXC-3832).
+      let hold: ReturnType<typeof holdChildAnswerInOrder> | undefined;
+      const respond = async (body: string): Promise<Response> => {
+        if (!body.includes("LAUNCH_SUB_FROM_2") && body.includes("SUBAGENT_CHECK_MON")) {
+          // Only the helper's turn carries tools; its title request answers at once.
+          const refused = toolNames(body).length > 0 ? await hold?.answer() : undefined;
+          return refused ?? text("sub_ok", "SUBAGENT_CHECK_DONE");
+        }
+        if (reportTurn(body)) return text("p2_reported", "PARENT_2_REPORTED");
+        if (body.includes("LAUNCH_SUB_FROM_2")) {
+          if (answered(body)) {
+            await hold?.childAsked();
+            return text("p2_ok", "PARENT_2_DONE");
+          }
+          hold?.message();
+          return call("sub_from_2", "subagent", { request: { action: "message", agent: "helper", message: "SUBAGENT_CHECK_MON" } });
+        }
+        return text("fallback", "FALLBACK");
+      };
+      const bodies = await withHost(respond, {
+        instances: 2,
+        settings: { experimental: { monitor: true } },
+        env: { FX_PERMISSION_MODE: "full-access" },
+      }, async ({ home, session }) => {
+        hold = holdChildAnswerInOrder(home);
+        await switchAgent(session, 2);
+        await session.waitForPane((pane) => pane.includes("fx 2/2"), 15_000);
+        await session.sendText("LAUNCH_SUB_FROM_2");
+        await session.waitForReplyAndTurnEnd("PARENT_2_DONE", 30_000);
+        // fx 2's reply waits for the helper's request, but the helper's answer
+        // still waits for that turn's save; its report's own turn shows that
+        // the answer went out.
+        await session.waitForReplyAndTurnEnd("PARENT_2_REPORTED", 30_000);
+      }).finally(() => hold?.checkWait());
+      hold!.check(1);
+      const subReq = bodies.find((b) => toolNames(b).length > 0 && b.includes("SUBAGENT_CHECK_MON") && !b.includes("LAUNCH_SUB_FROM_2"));
+      expect(subReq).toBeDefined();
+      expect(toolNames(subReq!)).not.toContain("monitor");
+      expect(subReq!).not.toContain("- monitor:");
+    },
+    120_000,
+  );
+});
+
 describe.skipIf(!tmuxAvailable())("TUI host instances", () => {
   test(
     "three instances started together each keep their own conversation",
@@ -879,6 +1378,887 @@ describe.skipIf(!tmuxAvailable())("TUI host instances", () => {
   );
 
   test(
+    "a trace lists and counts only its own chat's calls and problems, and a session switch keeps the other chat's",
+    async () => {
+      // Each instance reads a file and then answers: A's file is missing, so
+      // A has a failed tool call; B's read succeeds.
+      const readThenAnswer = (body: string): Response => {
+        const letter = letterOf(body);
+        if (body.includes(`"toolCallId":"read_${letter}"`)) return answerByLetter(body);
+        return fakeGatewayToolCall(`read_${letter}`, "read_file", { path: `file_${letter}.txt` });
+      };
+      const traces = realpathSync(mkdtempSync(join(tmpdir(), "fx-host-traces-")));
+      const callIds = (report: TraceReport, type: string) => report.all(type).map((call) => call.call_id);
+      const problemIds = (report: TraceReport) =>
+        report.problems("tool_call").map((problem) => (problem.call as { call_id: string }).call_id);
+      try {
+        await withHost(readThenAnswer, { instances: 2, env: { TMPDIR: traces } }, async ({ session, workspace }) => {
+          writeFileSync(join(workspace, "file_B.txt"), "B's file\n");
+          await session.waitForPane((pane) => pane.includes("fx 1/2"), 15_000);
+          await session.sendText("HOST_A read your file");
+          await session.waitForReplyAndTurnEnd("HOST_ANSWER_A", 30_000);
+          await switchAgent(session, 2);
+          await session.waitForPane((pane) => pane.includes("fx 2/2"), 15_000);
+          await session.waitForComposer(15_000);
+          await session.sendText("HOST_B read your file");
+          await session.waitForReplyAndTurnEnd("HOST_ANSWER_B", 30_000);
+
+          // B's trace holds B's two model calls and its read, and none of A's.
+          const traceB = await runTrace(session, traces);
+          expect(callIds(traceB, "tool_call")).toEqual(["read_B"]);
+          expect(problemIds(traceB)).toEqual([]);
+          expect(traceB.all("failed_tool_call")).toEqual([]);
+          const turnsB = new Set(traceB.all("network_call").map((call) => call.turn_id).filter((turn) => turn !== undefined));
+          expect(traceB.one("tool_calls")).toMatchObject({ retained: 1, session: { calls: 1 }, complete: true });
+          expect(traceB.one("network").session).toMatchObject({ errors: 0 });
+          expect(traceB.one("current_state")).toMatchObject({ instances: 2 });
+
+          // A new session in B leaves A's evidence as it was.
+          await session.sendText("/new");
+          await session.waitForPane((pane) => !pane.includes("HOST_ANSWER_B"), 15_000);
+          await switchAgent(session, 1);
+          await session.waitForPane((pane) => pane.includes("fx 1/2"), 15_000);
+          const traceA = await runTrace(session, traces);
+          expect(callIds(traceA, "tool_call")).toEqual(["read_A"]);
+          expect(problemIds(traceA)).toEqual(["read_A"]);
+          expect(callIds(traceA, "failed_tool_call")).toEqual(["read_A"]);
+          expect(traceA.one("tool_calls")).toMatchObject({ retained: 1, session: { calls: 1 }, complete: true });
+          // The chats ran different turns, and each trace counts only its own.
+          const turnsA = new Set(traceA.all("network_call").map((call) => call.turn_id).filter((turn) => turn !== undefined));
+          for (const turn of turnsA) expect(turnsB.has(turn)).toBe(false);
+          expect(traceA.one("network").session).toMatchObject({ calls: traceA.all("network_call").length });
+          expect(traceB.one("network").session).toMatchObject({ calls: traceB.all("network_call").length });
+        });
+      } finally {
+        rmSync(traces, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  // A prompt that holds INST_TOUCH asks to run `touch`; the rest answer by letter.
+  function touchOrLetter(body: string): Response {
+    if (body.includes("inst_touch_1")) return text("touch_done", "INST_TOUCH_DONE");
+    if ((userTexts(body).at(-1) ?? "").includes("INST_TOUCH")) return fakeShellRun("inst_touch_1", "touch inst-touch-marker.txt");
+    return answerByLetter(body);
+  }
+
+  // The footer once it names the instance's permission mode.
+  const MODE_LABEL = /(?:\bask|full access) · /;
+
+  // Asks the instance on screen to run `touch`, and holds that it asked first.
+  async function expectCommandAsks(session: TmuxSession, workspace: string) {
+    await session.waitForComposer(15_000);
+    await session.sendText("INST_TOUCH make the marker");
+    const answered = await session.waitForPane((pane) => pane.includes(COMMAND_APPROVAL_PROMPT) || pane.includes("INST_TOUCH_DONE"), 30_000);
+    expect(answered).toContain(COMMAND_APPROVAL_PROMPT);
+    expect(existsSync(join(workspace, "inst-touch-marker.txt"))).toBe(false);
+  }
+
+  test(
+    "--ask wins over a full-access --profile for every instance --instances starts, so a command in the second still asks",
+    async () => {
+      const home = createIsolatedTestHome();
+      const workspace = realpathSync(mkdtempSync(join(tmpdir(), "fx-host-launch-mode-")));
+      try {
+        writeProfile(home, "wide", { description: "Full access", permission_mode: "full-access" });
+        await withHost(touchOrLetter, { args: "--profile wide --ask --instances 2", reuse: { home, workspace } }, async ({ session }) => {
+          const first = await session.waitForPane((pane) => pane.includes("fx 1/2") && MODE_LABEL.test(pane), 15_000);
+          expect(first).toMatch(/\bask · /);
+          await switchAgent(session, 2);
+          const second = await session.waitForPane((pane) => pane.includes("fx 2/2") && MODE_LABEL.test(pane), 15_000);
+          expect(second).toMatch(/\bask · /);
+          await expectCommandAsks(session, workspace);
+        });
+      } finally {
+        cleanupIsolatedTestHome(home);
+        rmSync(workspace, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "a --profile whose tools name a tool fx no longer uses or no tool at all says so when it starts",
+    async () => {
+      const home = createIsolatedTestHome();
+      const workspace = realpathSync(mkdtempSync(join(tmpdir(), "fx-host-profile-names-")));
+      try {
+        writeProfile(home, "worker", { description: "Works", tools: ["read_file", "toolbox", "toolbx", "mcp_select_tool"] });
+        await withHost(touchOrLetter, { args: "--profile worker", reuse: { home, workspace } }, async ({ session }) => {
+          const flat = (pane: string) => pane.replace(/\s+/g, " ");
+          const shown = await session.waitForPane((pane) => flat(pane).includes("Profile worker lists toolbx") && flat(pane).includes("Profile worker lists mcp_select_tool"), 15_000);
+          expect(flat(shown)).toContain("Profile worker lists toolbx, which is not a tool fx has, so fx ignores it. Did you mean toolbox?");
+          expect(flat(shown)).toContain("Profile worker lists mcp_select_tool, a name fx no longer uses; fx reads it as before. Write toolbox to let the agent search skills and tools, open them, and run them, and !skill to keep it from reading skills.");
+          expect(flat(shown)).not.toContain("lists read_file");
+        });
+      } finally {
+        cleanupIsolatedTestHome(home);
+        rmSync(workspace, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "a group resumed with --ask comes back in ask, its instances' full-access profile narrowed",
+    async () => {
+      const home = createIsolatedTestHome();
+      const workspace = realpathSync(mkdtempSync(join(tmpdir(), "fx-host-restore-mode-")));
+      try {
+        writeProfile(home, "wide", { description: "Full access", permission_mode: "full-access" });
+        await withHost(touchOrLetter, { args: "--profile wide --instances 2", remainOnExit: true, reuse: { home, workspace } }, async ({ session }) => {
+          await session.sendText("HOST_A first run");
+          await session.waitForText("HOST_ANSWER_A", 30_000);
+          await switchAgent(session, 2);
+          await session.waitForPane((pane) => pane.includes("fx 2/2"), 15_000);
+          await session.waitForComposer(15_000);
+          await session.sendText("HOST_B first run");
+          await session.waitForText("HOST_ANSWER_B", 30_000);
+          await quitWith(session, "/exit");
+        });
+        const [a, b] = ["A", "B"].map((letter) => sessionHolding(home, `HOST_ANSWER_${letter}`)!);
+        expect(hostRecords(home)).toEqual([[a, b]]);
+
+        await withHost(touchOrLetter, { args: `--resume ${a} --ask`, reuse: { home, workspace } }, async ({ session }) => {
+          await session.waitForPane((pane) => pane.includes("fx 1/2") && pane.includes("HOST_ANSWER_A"), 30_000);
+          await switchAgent(session, 2);
+          const second = await session.waitForPane((pane) => pane.includes("fx 2/2") && pane.includes("HOST_ANSWER_B") && MODE_LABEL.test(pane), 15_000);
+          expect(second).toMatch(/\bask · /);
+          await expectCommandAsks(session, workspace);
+        });
+      } finally {
+        cleanupIsolatedTestHome(home);
+        rmSync(workspace, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "/launch with no profile name under a full-access --profile and --ask starts the launch's own profile in ask, so its command asks",
+    async () => {
+      const home = createIsolatedTestHome();
+      const workspace = realpathSync(mkdtempSync(join(tmpdir(), "fx-host-unnamed-launch-mode-")));
+      try {
+        writeProfile(home, "wide", { description: "Full access", permission_mode: "full-access" });
+        await withHost(touchOrLetter, { args: "--profile wide --ask", reuse: { home, workspace } }, async ({ session }) => {
+          await session.waitForPane((pane) => /\bask · /.test(pane), 15_000);
+          await session.sendText("/launch");
+          const launched = await session.waitForPane((pane) => pane.includes("fx 2/2") && MODE_LABEL.test(pane), 15_000);
+          expect(launched).toMatch(/\bask · /);
+          await expectCommandAsks(session, workspace);
+        });
+      } finally {
+        cleanupIsolatedTestHome(home);
+        rmSync(workspace, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "/launch that names the launch profile under a full-access --profile and --ask starts in that profile's own mode",
+    async () => {
+      const home = createIsolatedTestHome();
+      const workspace = realpathSync(mkdtempSync(join(tmpdir(), "fx-host-named-launch-mode-")));
+      try {
+        writeProfile(home, "wide", { description: "Full access", permission_mode: "full-access" });
+        await withHost(answerByLetter, { args: "--profile wide --ask", reuse: { home, workspace } }, async ({ session }) => {
+          await session.waitForPane((pane) => /\bask · /.test(pane), 15_000);
+          await session.sendText("/launch wide");
+          const launched = await session.waitForPane((pane) => pane.includes("fx 2/2") && MODE_LABEL.test(pane), 15_000);
+          expect(launched).toContain("full access · ");
+        });
+      } finally {
+        cleanupIsolatedTestHome(home);
+        rmSync(workspace, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "/launch of another profile later starts in that profile's mode, as before, whatever mode the launch named",
+    async () => {
+      const home = createIsolatedTestHome();
+      const workspace = realpathSync(mkdtempSync(join(tmpdir(), "fx-host-later-mode-")));
+      try {
+        writeProfile(home, "wide", { description: "Full access", permission_mode: "full-access" });
+        await withHost(answerByLetter, { args: "--ask", reuse: { home, workspace } }, async ({ session }) => {
+          await session.waitForPane((pane) => /\bask · /.test(pane), 15_000);
+          await session.sendText("/launch wide");
+          const launched = await session.waitForPane((pane) => pane.includes("fx 2/2") && MODE_LABEL.test(pane), 15_000);
+          expect(launched).toContain("full access · ");
+        });
+      } finally {
+        cleanupIsolatedTestHome(home);
+        rmSync(workspace, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "/close on an instance whose prompt waits behind its running turn says the queued prompt was not sent",
+    async () => {
+      // The launched instance's turn runs a command that waits until the test ends, so the next prompt waits
+      // behind the turn in its worker, as a prompt sent while a tool runs does.
+      const respond = (body: string) => {
+        const request = JSON.parse(body) as { prompt?: Array<{ role?: string }> };
+        if (letterOf(body) === "B" && request.prompt?.at(-1)?.role !== "tool") return shellRun("wait_b", "while [ ! -f never ]; do sleep 0.2; done");
+        return answerByLetter(body);
+      };
+      await withHost(respond, { env: { FX_PERMISSION_MODE: "full-access" } }, async ({ session }) => {
+        await session.sendText("/launch");
+        await session.waitForPane((pane) => pane.includes("fx 2/2"), 15_000);
+        await session.waitForComposer(15_000);
+        await session.sendText("HOST_B held");
+        await session.waitForPane((pane) => pane.includes("HOST_B held"), 15_000);
+        session.sendLiteralImmediate("HOST_C behind the turn");
+        session.sendKeysImmediate(["Enter"]);
+        await session.waitForPane(
+          (pane) => pane.split("\n").some((line) => line.includes("HOST_C behind the turn") && line.trimStart().startsWith("┋")),
+          15_000,
+        );
+
+        await session.sendText("/close");
+        await session.waitForPane((pane) => !pane.includes("fx 2/2") && pane.includes("1 queued prompt was not sent."), 15_000);
+        const scrollback = await session.captureFullScrollback();
+        expect(scrollback.split("1 queued prompt was not sent.").length - 1).toBe(1);
+        // A closed instance's prompts are not promised back.
+        expect(scrollback).not.toContain("comes back when you reopen");
+        expect(scrollback).not.toContain("had not started");
+      });
+    },
+    TIMEOUT,
+  );
+
+  for (const [timing, name] of [
+    ["burst", "a second /close right after the first ends fx and still shows the first close's notice, once"],
+    ["shown", "a second /close after the first close's notice shows ends fx without showing that notice again"],
+    ["switched", "/close then /launch in one burst leaves the first close's notice owed, and /quit shows it once"],
+  ] as const) {
+    test(
+      name,
+      async () => {
+        // The first /close closes the launched instance and owes the notice for its queued prompt. The second closes
+        // the last instance and ends fx. Right after the first, fx ends before a frame paints that notice, so the
+        // exit writes it among its last words; once a frame showed it, the exit does not write it again (R3.8).
+        const respond = (body: string) => {
+          const request = JSON.parse(body) as { prompt?: Array<{ role?: string }> };
+          if (letterOf(body) === "B" && request.prompt?.at(-1)?.role !== "tool") return shellRun("wait_b", "while [ ! -f never ]; do sleep 0.2; done");
+          return answerByLetter(body);
+        };
+        await withHost(respond, { env: { FX_PERMISSION_MODE: "full-access", FX_TEST_STEER_YIELD_GRACE_MS: "600000" }, remainOnExit: true }, async ({ session }) => {
+          await session.sendText("/launch");
+          await session.waitForPane((pane) => pane.includes("fx 2/2"), 15_000);
+          await session.waitForComposer(15_000);
+          await session.sendText("HOST_B held");
+          await session.waitForPane((pane) => pane.includes("HOST_B held"), 15_000);
+          session.sendLiteralImmediate("HOST_C behind the turn");
+          session.sendKeysImmediate(["Enter"]);
+          await session.waitForPane(
+            (pane) => pane.split("\n").some((line) => line.includes("HOST_C behind the turn") && line.trimStart().startsWith("┋")),
+            15_000,
+          );
+
+          session.sendLiteralImmediate("/close");
+          session.sendKeysImmediate(["Enter"]);
+          if (timing === "shown") {
+            await session.waitForPane((pane) => !pane.includes("fx 2/2") && pane.includes("1 queued prompt was not sent."), 15_000);
+          }
+          if (timing === "switched") {
+            // A new instance takes the screen before a frame paints main's transcript, which holds the notice.
+            session.sendLiteralImmediate("/launch");
+            session.sendKeysImmediate(["Enter"]);
+            await session.waitForPane((pane) => pane.includes("fx 2/2"), 15_000);
+            await session.waitForComposer(15_000);
+            await session.sendText("/quit");
+          } else {
+            session.sendLiteralImmediate("/close");
+            session.sendKeysImmediate(["Enter"]);
+          }
+          expect(await waitForCondition(() => session.paneStatus().dead, 15_000)).toBe(true);
+          expect(session.paneStatus().status).toBe(0);
+          const printed = (await session.captureFullScrollback()).replace(/\x1b\[[0-9;?]*[A-Za-z]/g, "");
+          expect(printed.split("1 queued prompt was not sent.").length - 1).toBe(1);
+        });
+      },
+      TIMEOUT,
+    );
+  }
+
+  test(
+    "a notice written on an instance that closes before a frame shows it is written once when /quit ends fx",
+    async () => {
+      // On the launched instance, /theme writes its notice into that instance's transcript, which the person is
+      // looking at, and /close in the same burst closes the instance before a frame shows it. A session keeps no such
+      // notice, so the exit writes it, once, before the resume line (R3.8).
+      await withHost(answerByLetter, { remainOnExit: true }, async ({ session }) => {
+        await session.sendText("/launch");
+        await session.waitForPane((pane) => pane.includes("fx 2/2"), 15_000);
+        await session.waitForComposer(15_000);
+        await session.sendText("HOST_B one turn");
+        await session.waitForPane((pane) => pane.includes("HOST_ANSWER_B"), 15_000);
+        await session.waitForComposer(15_000);
+
+        // One tmux command, so fx reads both commands before a frame can paint the notice on the instance.
+        session.sendKeysImmediate(["/theme ZZCLOSED", "Enter", "/close", "Enter"]);
+        await session.waitForPane((pane) => !pane.includes("fx 2/2"), 15_000);
+        await session.waitForComposer(15_000);
+        expect(await session.captureFullScrollback()).not.toContain("no theme named ZZCLOSED");
+        await session.sendText("/quit");
+        expect(await waitForCondition(() => session.paneStatus().dead, 15_000)).toBe(true);
+        expect(session.paneStatus().status).toBe(0);
+        const printed = (await session.captureFullScrollback()).replace(/\x1b\[[0-9;?]*[A-Za-z]/g, "");
+        expect(printed.split("no theme named ZZCLOSED").length - 1).toBe(1);
+      });
+    },
+    TIMEOUT,
+  );
+
+  for (const stopped of [false, true] as const) {
+    test(
+      stopped
+        ? "a hidden subagent's error is not written again when /quit ends fx after the card stops it"
+        : "a hidden subagent's error is not written again when /quit ends fx after Esc ends its wait",
+      async () => {
+        // The provider refuses alpha's request while main is on screen: the error goes to alpha's own transcript, and
+        // a card on main's screen names it. The person never opens alpha's screen, so the exit owes that notice to no
+        // one, whether Esc on the card ended alpha's wait or the card stopped alpha, and its last words must not write
+        // it (R8.4). The card holds what the person types, so it goes before `/quit`.
+        const marker = "HIDDEN_SUBAGENT_ERROR_5783";
+        const respond = (body: string): Response => {
+          const texts = userTexts(body);
+          if (!texts.some((value) => value.includes("OWED_MAIN"))) {
+            return new Response(JSON.stringify({ error: { type: "invalid_request_error", message: marker } }), {
+              status: 400,
+              headers: { "content-type": "application/json" },
+            });
+          }
+          if (!body.includes("start_alpha")) return call("start_alpha", "subagent", { request: { action: "message", agent: "alpha", message: "ALPHA_TASK" } });
+          // Main's later turns, such as alpha's message about its refused request, start nothing more.
+          return answered(body) ? text("main_done", "OWED_MAIN_DONE") : text("main_later", "OWED_MAIN_LATER");
+        };
+        await withHost(respond, { remainOnExit: true }, async ({ session }) => {
+          await session.sendText("OWED_MAIN start alpha");
+          await session.waitForText("OWED_MAIN_DONE", 30_000);
+          const card = await session.waitForPane(
+            (pane) => pane.includes("alpha: The provider rejected this request") && pane.includes("Stop alpha"),
+            30_000,
+          );
+          if (stopped) {
+            const row = card.split("\n").find((line) => line.includes("Stop alpha"));
+            const digit = row ? /([1-9])/.exec(row)?.[1] : undefined;
+            if (digit === undefined) throw new Error(`no Stop alpha choice in:\n${card}`);
+            await session.sendKeys(digit);
+            await session.waitForPane((pane) => pane.includes("alpha was cancelled"), 15_000);
+          } else {
+            await session.sendKeys("Escape");
+          }
+          await session.waitForPane((pane) => !pane.includes("Stop alpha"), 15_000);
+          await session.waitForComposer(15_000);
+          const shown = (await session.captureFullScrollback()).replace(/\x1b\[[0-9;?]*[A-Za-z]/g, "");
+          const printed = await quitWith(session, "/quit");
+          expect(session.paneStatus().status).toBe(0);
+          expect(printed).toContain("Resume this session with:");
+          expect(printed.split(marker).length).toBe(shown.split(marker).length);
+        });
+      },
+      TIMEOUT,
+    );
+  }
+
+  for (const command of ["/close", "/new"] as const) {
+    test(
+      `${command} stops every subagent's worker before it waits for the first one's command, so a later subagent's queued prompt is never sent`,
+      async () => {
+        // Two subagents: alpha's command ignores SIGTERM, so stopping its commands waits until the stop kills it;
+        // beta has a prompt queued behind its own command. The test lets beta's command end once alpha got
+        // SIGTERM, which is when the stop waits for alpha. A worker the stop has not reached by then starts beta's
+        // queued prompt (R3.8). Alpha's command would run for 30 s, so it still runs when the command is typed on a
+        // slow runner.
+        const markers = mkdtempSync(join(tmpdir(), "fx-host-stop-set-"));
+        const alphaStarted = join(markers, "alpha-started");
+        const alphaTerm = join(markers, "alpha-term");
+        const betaStarted = join(markers, "beta-started");
+        const betaRelease = join(markers, "beta-release");
+        let queuedSent = false;
+        const respond = (body: string) => {
+          const letter = letterOf(body);
+          if (letter === "Q") {
+            queuedSent = true;
+            return answerByLetter(body);
+          }
+          if (letter === "S") {
+            if (body.includes("hold_s")) return answerByLetter(body);
+            // It counts its own rounds: a SIGTERM that killed a `date` it ran would end the loop, and the command.
+            return shellRun("hold_s", `: > ${JSON.stringify(alphaStarted)}; trap ': > ${alphaTerm}' TERM; i=0; while [ $i -lt 600 ]; do sleep 0.05; i=$((i + 1)); done`);
+          }
+          if (letter === "T") {
+            if (body.includes("wait_t")) return answerByLetter(body);
+            return shellRun("wait_t", `: > ${JSON.stringify(betaStarted)}; while [ ! -f ${JSON.stringify(betaRelease)} ]; do sleep 0.02; done`);
+          }
+          if (letter === "B") {
+            if (body.includes("start_beta")) return answerByLetter(body);
+            if (body.includes("start_alpha")) return call("start_beta", "subagent", { request: { action: "message", agent: "beta", message: "HOST_T beta waits" } });
+            return call("start_alpha", "subagent", { request: { action: "message", agent: "alpha", message: "HOST_S alpha holds the stop" } });
+          }
+          return answerByLetter(body);
+        };
+        try {
+          await withHost(respond, { env: { FX_PERMISSION_MODE: "full-access", FX_TEST_STEER_YIELD_GRACE_MS: "600000" } }, async ({ session }) => {
+            const root = command === "/close" ? "fx 2" : "main";
+            if (command === "/close") {
+              await session.sendText("/launch");
+              await session.waitForPane((pane) => pane.includes("fx 2/2"), 15_000);
+              await session.waitForComposer(15_000);
+            }
+            await session.sendText("HOST_B start two subagents");
+            await session.waitForText("HOST_ANSWER_B", 30_000);
+            expect(await waitForCondition(() => existsSync(alphaStarted) && existsSync(betaStarted), 30_000)).toBe(true);
+
+            await showNamedAgent(session, "beta");
+            await session.waitForComposer(15_000);
+            session.sendLiteralImmediate("HOST_Q queued on beta");
+            session.sendKeysImmediate(["Enter"]);
+            await session.waitForPane(
+              (pane) => pane.split("\n").some((line) => line.includes("HOST_Q queued on beta") && line.trimStart().startsWith("┋")),
+              15_000,
+            );
+            await showNamedAgent(session, root);
+            await session.waitForComposer(15_000);
+
+            await session.sendText(command);
+            expect(await waitForCondition(() => existsSync(alphaTerm), 30_000)).toBe(true);
+            writeFileSync(betaRelease, "go");
+            const notice = command === "/close" ? "1 queued prompt was not sent." : "1 queued subagent prompt was not sent.";
+            await session.waitForPane((pane) => !pane.includes("fx 2/2") && pane.includes(notice), 30_000);
+            const scrollback = await session.captureFullScrollback();
+            expect(scrollback.split(notice).length - 1).toBe(1);
+            expect(queuedSent).toBe(false);
+          });
+        } finally {
+          rmSync(markers, { recursive: true, force: true });
+        }
+      },
+      TIMEOUT,
+    );
+  }
+
+  for (const command of ["/close", "/new"] as const) {
+    test(
+      `${command} names, once, the steer a stopped subagent's request carried with no answer`,
+      async () => {
+        // The person steers beta on its own screen while its command runs. When the command ends, beta's next
+        // request carries the steer, and the gateway reads it but never answers. The command then stops beta, so the
+        // provider may or may not have the steer: the notice names it once with that doubt, and the exit does not
+        // name it again (R3.8).
+        const markers = mkdtempSync(join(tmpdir(), "fx-host-stranded-steer-"));
+        const betaStarted = join(markers, "beta-started");
+        const betaRelease = join(markers, "beta-release");
+        const tracePath = join(markers, "trace.log");
+        const traced = (event: string) => existsSync(tracePath) && readFileSync(tracePath, "utf8").includes(`event=${event}`);
+        const steerHeld = held();
+        let steerRequests = 0;
+        const respond = async (body: string): Promise<Response> => {
+          const letter = letterOf(body);
+          if (letter === "D") {
+            steerRequests += 1;
+            await steerHeld.promise;
+            return answerByLetter(body);
+          }
+          if (letter === "T") {
+            if (body.includes("wait_t")) return answerByLetter(body);
+            return shellRun("wait_t", `: > ${JSON.stringify(betaStarted)}; while [ ! -f ${JSON.stringify(betaRelease)} ]; do sleep 0.02; done`);
+          }
+          if (letter === "B") {
+            if (body.includes("start_beta")) return answerByLetter(body);
+            return call("start_beta", "subagent", { request: { action: "message", agent: "beta", message: "HOST_T beta waits" } });
+          }
+          return answerByLetter(body);
+        };
+        const notice = "1 subagent prompt may not have reached the model.";
+        try {
+          await withHost(
+            respond,
+            {
+              env: { FX_PERMISSION_MODE: "full-access", FX_TEST_STEER_YIELD_GRACE_MS: "600000", FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "worker" },
+              remainOnExit: true,
+            },
+            async ({ session }) => {
+              const root = command === "/close" ? "fx 2" : "main";
+              if (command === "/close") {
+                await session.sendText("/launch");
+                await session.waitForPane((pane) => pane.includes("fx 2/2"), 15_000);
+                await session.waitForComposer(15_000);
+              }
+              await session.sendText("HOST_B start beta");
+              await session.waitForText("HOST_ANSWER_B", 30_000);
+              expect(await waitForCondition(() => existsSync(betaStarted), 30_000)).toBe(true);
+
+              await showNamedAgent(session, "beta");
+              await session.waitForComposer(15_000);
+              await session.sendText("HOST_D steer on beta");
+              await session.waitForPane(
+                (pane) => pane.split("\n").some((line) => line.includes("HOST_D steer on beta") && line.trimStart().startsWith("┋")),
+                15_000,
+              );
+              writeFileSync(betaRelease, "go");
+              // Beta's next request carries the steer, and the gateway holds it with no response byte.
+              expect(await waitForCondition(() => steerRequests === 1 && traced("prompt_steering_consumed"), 30_000)).toBe(true);
+              await showNamedAgent(session, root);
+              await session.waitForComposer(15_000);
+
+              await session.sendText(command);
+              await session.waitForPane((pane) => pane.includes(notice), 30_000);
+              const printed = await quitWith(session, "/quit");
+              expect(session.paneStatus().status).toBe(0);
+              expect(printed.split(notice).length - 1).toBe(1);
+              expect(printed).not.toContain("queued subagent prompt was not sent");
+              expect(steerRequests).toBe(1);
+            },
+          );
+        } finally {
+          rmSync(markers, { recursive: true, force: true });
+        }
+      },
+      TIMEOUT,
+    );
+  }
+
+  for (const command of ["/new", "/clear", "/reset"] as const) {
+    test(
+      `${command} holds every subagent's next turn while it waits for main's own command, so a subagent's queued prompt is never sent`,
+      async () => {
+        // Main runs a command that ignores SIGTERM, so the switch waits for main's turn until it kills the command.
+        // Beta has a prompt queued behind its own command, which the test ends once main got SIGTERM: beta's turn
+        // then goes on in that wait, and a subagent the switch has not held starts its queued prompt (R3.8). Main's
+        // command would run for 30 s, so it still runs when the command is typed on a slow runner. Beta then calls
+        // `wait`, which must say the held message starts its next turn and must not hand it over.
+        const markers = mkdtempSync(join(tmpdir(), "fx-host-switch-wait-"));
+        const mainStarted = join(markers, "main-started");
+        const mainTerm = join(markers, "main-term");
+        const betaStarted = join(markers, "beta-started");
+        const betaRelease = join(markers, "beta-release");
+        let queuedSent = false;
+        let waitResult: string | undefined;
+        const respond = (body: string) => {
+          const letter = letterOf(body);
+          if (letter === "Q") {
+            queuedSent = true;
+            return answerByLetter(body);
+          }
+          if (letter === "T") {
+            if (body.includes("beta_wait")) {
+              // Only the wait's own result, the request's last message: the tool descriptions hold the same words.
+              const request = JSON.parse(body) as { prompt?: Array<{ role?: string; content?: unknown }> };
+              const last = request.prompt?.at(-1);
+              if (last?.role === "tool" && JSON.stringify(last.content).includes("beta_wait")) waitResult ??= JSON.stringify(last.content);
+              return answerByLetter(body);
+            }
+            if (body.includes("wait_t")) return answerByLetter(body);
+            // One step, run in order: the command, then `wait` as soon as it ends, with no request between them, so the
+            // wait runs inside the switch's hold.
+            return fakeGatewaySse([
+              {
+                type: "tool-call",
+                toolCallId: "wait_t",
+                toolName: "shell",
+                input: {
+                  request: {
+                    action: "run",
+                    yield_time_ms: 30_000,
+                    timeout_ms: 600_000,
+                    command: `: > ${JSON.stringify(betaStarted)}; while [ ! -f ${JSON.stringify(betaRelease)} ]; do sleep 0.02; done`,
+                  },
+                },
+              },
+              { type: "tool-call", toolCallId: "beta_wait", toolName: "subagent", input: { request: { action: "wait" } } },
+              { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+            ]);
+          }
+          if (letter === "B") {
+            if (body.includes("hold_main")) return answerByLetter(body);
+            if (body.includes("start_beta")) {
+              // It counts its own rounds: a SIGTERM that killed a `date` it ran would end the loop, and the command.
+              return shellRun("hold_main", `: > ${JSON.stringify(mainStarted)}; trap ': > ${mainTerm}' TERM; i=0; while [ $i -lt 600 ]; do sleep 0.05; i=$((i + 1)); done`);
+            }
+            return call("start_beta", "subagent", { request: { action: "message", agent: "beta", message: "HOST_T beta waits" } });
+          }
+          return answerByLetter(body);
+        };
+        try {
+          await withHost(respond, { env: { FX_PERMISSION_MODE: "full-access", FX_TEST_STEER_YIELD_GRACE_MS: "600000" } }, async ({ session }) => {
+            await session.sendText("HOST_B start beta, then hold");
+            expect(await waitForCondition(() => existsSync(mainStarted) && existsSync(betaStarted), 30_000)).toBe(true);
+
+            await showNamedAgent(session, "beta");
+            await session.waitForComposer(15_000);
+            session.sendLiteralImmediate("HOST_Q queued on beta");
+            session.sendKeysImmediate(["Enter"]);
+            await session.waitForPane(
+              (pane) => pane.split("\n").some((line) => line.includes("HOST_Q queued on beta") && line.trimStart().startsWith("┋")),
+              15_000,
+            );
+            await showNamedAgent(session, "main");
+            await session.waitForComposer(15_000);
+
+            // `/resume` and `/fork` wait until main's turn ends, so only the commands that cancel it reach the switch now.
+            await session.sendText(command);
+            expect(await waitForCondition(() => existsSync(mainTerm), 30_000)).toBe(true);
+            writeFileSync(betaRelease, "go");
+            const notice = "1 queued subagent prompt was not sent.";
+            await session.waitForPane((pane) => pane.includes(notice), 30_000);
+            const scrollback = await session.captureFullScrollback();
+            expect(scrollback.split(notice).length - 1).toBe(1);
+            expect(queuedSent).toBe(false);
+            // Beta's wait ran in the switch's hold: the request after it carries its result, which names the held
+            // message as one for the next turn and does not hold its text.
+            expect(waitResult).toBeDefined();
+            expect(waitResult!).toContain("starts your next turn");
+            expect(waitResult!).not.toContain("HOST_Q queued on beta");
+          });
+        } finally {
+          rmSync(markers, { recursive: true, force: true });
+        }
+      },
+      TIMEOUT,
+    );
+  }
+
+  test(
+    "/close on an instance with a running subagent stops the instance's worker before it waits for the subagent, so its queued prompt is never sent",
+    async () => {
+      // The subagent's command ignores SIGTERM, so the close waits for its thread for a while. The instance's own
+      // command ends just after /close begins, and its turn would then go on to the queued prompt unless the close
+      // stopped the instance's worker first (R3.8).
+      const markers = mkdtempSync(join(tmpdir(), "fx-host-close-race-"));
+      const marker = join(markers, "release");
+      let instanceWaits = false;
+      let subagentHolds = false;
+      let queuedSent = false;
+      const respond = (body: string) => {
+        const letter = letterOf(body);
+        if (letter === "C") {
+          queuedSent = true;
+          return answerByLetter(body);
+        }
+        if (letter === "S") {
+          if (body.includes("hold_s")) return answerByLetter(body);
+          subagentHolds = true;
+          return shellRun("hold_s", "trap '' TERM; sleep 3");
+        }
+        if (letter === "B") {
+          if (body.includes("wait_b")) return answerByLetter(body);
+          if (body.includes("sub_b")) {
+            instanceWaits = true;
+            return shellRun("wait_b", `while [ ! -f ${JSON.stringify(marker)} ]; do sleep 0.1; done`);
+          }
+          return call("sub_b", "subagent", { request: { action: "message", agent: "helper", message: "HOST_S hold the close" } });
+        }
+        return answerByLetter(body);
+      };
+      try {
+        await withHost(respond, { env: { FX_PERMISSION_MODE: "full-access" } }, async ({ session }) => {
+          await session.sendText("/launch");
+          await session.waitForPane((pane) => pane.includes("fx 2/2"), 15_000);
+          await session.waitForComposer(15_000);
+          await session.sendText("HOST_B start the subagent");
+          expect(await waitForCondition(() => instanceWaits && subagentHolds, 15_000)).toBe(true);
+          session.sendLiteralImmediate("HOST_C behind the turn");
+          session.sendKeysImmediate(["Enter"]);
+          await session.waitForPane(
+            (pane) => pane.split("\n").some((line) => line.includes("HOST_C behind the turn") && line.trimStart().startsWith("┋")),
+            15_000,
+          );
+
+          await session.sendText("/close");
+          writeFileSync(marker, "go");
+          await session.waitForPane((pane) => !pane.includes("fx 2/2") && pane.includes("1 queued prompt was not sent."), 20_000);
+          const scrollback = await session.captureFullScrollback();
+          expect(scrollback.split("1 queued prompt was not sent.").length - 1).toBe(1);
+          expect(queuedSent).toBe(false);
+        });
+      } finally {
+        rmSync(markers, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "/close on an instance of an unsaved session still says its queued prompt was not sent",
+    async () => {
+      const home = createIsolatedTestHome();
+      const fxHome = join(home, "profile");
+      mkdirSync(fxHome, { mode: 0o700 });
+      writeFileSync(join(fxHome, "settings.json"), JSON.stringify({ sandbox: "none" }));
+      // A regular file where the sessions folder goes: fx starts, but keeps no session, so no queued prompt has a
+      // record in a session log.
+      writeFileSync(join(fxHome, "sessions"), "not a folder");
+      const workspace = realpathSync(mkdtempSync(join(tmpdir(), "fx-host-unsaved-close-")));
+      const respond = (body: string) => {
+        const request = JSON.parse(body) as { prompt?: Array<{ role?: string }> };
+        if (letterOf(body) === "B" && request.prompt?.at(-1)?.role !== "tool") return shellRun("wait_b", "while [ ! -f never ]; do sleep 0.2; done");
+        return answerByLetter(body);
+      };
+      try {
+        await withHost(respond, { env: { FX_HOME: fxHome, FX_PERMISSION_MODE: "full-access" }, reuse: { home, workspace } }, async ({ session }) => {
+          await session.waitForText("Sessions are not saved", 30_000);
+          await session.sendText("/launch");
+          await session.waitForPane((pane) => pane.includes("fx 2/2"), 15_000);
+          await session.waitForComposer(15_000);
+          await session.sendText("HOST_B held");
+          await session.waitForPane((pane) => pane.includes("HOST_B held"), 15_000);
+          session.sendLiteralImmediate("HOST_C unsaved queued");
+          session.sendKeysImmediate(["Enter"]);
+          await session.waitForPane(
+            (pane) => pane.split("\n").some((line) => line.includes("HOST_C unsaved queued") && line.trimStart().startsWith("┋")),
+            15_000,
+          );
+
+          await session.sendText("/close");
+          await session.waitForPane((pane) => !pane.includes("fx 2/2") && pane.includes("1 queued prompt was not sent."), 15_000);
+          const scrollback = await session.captureFullScrollback();
+          expect(scrollback.split("1 queued prompt was not sent.").length - 1).toBe(1);
+          expect(scrollback).not.toContain("comes back when you reopen");
+        });
+      } finally {
+        cleanupIsolatedTestHome(home);
+        rmSync(workspace, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  // The exit's last words for an unsaved session whose launched instance holds a queued prompt behind its running
+  // turn. No session log keeps that prompt, so the exit says it was not sent and cannot come back, once (R3.8).
+  const UNSAVED_QUEUED_EXIT_LINE = "1 queued prompt was not sent. It was not saved, so it cannot come back.";
+
+  async function withUnsavedQueuedInstance(env: Record<string, string>, run: (host: Host) => Promise<void>): Promise<void> {
+    const home = createIsolatedTestHome();
+    const fxHome = join(home, "profile");
+    mkdirSync(fxHome, { mode: 0o700 });
+    writeFileSync(join(fxHome, "settings.json"), JSON.stringify({ sandbox: "none" }));
+    // A regular file where the sessions folder goes: fx starts, but keeps no session.
+    writeFileSync(join(fxHome, "sessions"), "not a folder");
+    const workspace = realpathSync(mkdtempSync(join(tmpdir(), "fx-host-unsaved-exit-")));
+    const respond = (body: string) => {
+      const request = JSON.parse(body) as { prompt?: Array<{ role?: string }> };
+      if (letterOf(body) === "B" && request.prompt?.at(-1)?.role !== "tool") return shellRun("wait_b", "while [ ! -f never ]; do sleep 0.2; done");
+      return answerByLetter(body);
+    };
+    try {
+      await withHost(
+        respond,
+        { env: { FX_HOME: fxHome, FX_PERMISSION_MODE: "full-access", ...env }, reuse: { home, workspace }, remainOnExit: true },
+        async (host) => {
+          const { session } = host;
+          await session.waitForText("Sessions are not saved", 30_000);
+          await session.sendText("/launch");
+          await session.waitForPane((pane) => pane.includes("fx 2/2"), 15_000);
+          await session.waitForComposer(15_000);
+          await session.sendText("HOST_B held");
+          await session.waitForPane((pane) => pane.includes("HOST_B held"), 15_000);
+          session.sendLiteralImmediate("HOST_C unsaved queued");
+          session.sendKeysImmediate(["Enter"]);
+          await session.waitForPane(
+            (pane) => pane.split("\n").some((line) => line.includes("HOST_C unsaved queued") && line.trimStart().startsWith("┋")),
+            15_000,
+          );
+          await run(host);
+        },
+      );
+    } finally {
+      cleanupIsolatedTestHome(home);
+      rmSync(workspace, { recursive: true, force: true });
+    }
+  }
+
+  async function exitWords(session: TmuxSession): Promise<string> {
+    return (await session.captureFullScrollback()).replace(/\x1b\[[0-9;?]*[A-Za-z]/g, "");
+  }
+
+  test(
+    "/quit says a launched instance's queued prompt that its unsaved session could not keep was not sent",
+    async () => {
+      await withUnsavedQueuedInstance({}, async ({ session }) => {
+        await session.sendText("/quit");
+        expect(await waitForCondition(() => session.paneStatus().dead, 15_000)).toBe(true);
+        expect(session.paneStatus().status).toBe(0);
+        const printed = await exitWords(session);
+        expect(printed.split(UNSAVED_QUEUED_EXIT_LINE).length - 1).toBe(1);
+        expect(printed).not.toContain("had not started");
+        expect(printed).not.toContain("Resume this session with");
+      });
+    },
+    TIMEOUT,
+  );
+
+  for (const cut of ["deadline", "SIGINT", "SIGTERM"] as const) {
+    test(
+      `a ${cut} cut of the exit still says a launched instance's queued prompt that no session kept was not sent`,
+      async () => {
+        // The exit holds while it gives the terminal back. A signal cuts it there, as a third Ctrl+C sends SIGINT
+        // once the terminal is back; with no signal, the closer cuts it at its deadline. The cut writes the line the
+        // exit kept when it began (R3.8).
+        const markers = mkdtempSync(join(tmpdir(), "fx-host-exit-cut-"));
+        const heldPath = join(markers, "shutdown.held");
+        const releasePath = join(markers, "shutdown.release");
+        try {
+          await withUnsavedQueuedInstance(
+            { FX_TEST_SHUTDOWN_RELEASE_HELD: heldPath, FX_TEST_SHUTDOWN_RELEASE_RELEASE: releasePath },
+            async ({ session }) => {
+              const fxPid = session.processPid();
+              await session.sendText("/quit");
+              expect(await waitForCondition(() => existsSync(heldPath), 15_000)).toBe(true);
+              if (cut !== "deadline") signalProcess(fxPid, cut);
+              expect(await waitForCondition(() => session.paneStatus().dead, 15_000)).toBe(true);
+              expect(session.paneStatus().status).toBe(cut === "SIGTERM" ? 143 : cut === "SIGINT" ? 130 : 0);
+              const printed = await exitWords(session);
+              expect(printed.split(UNSAVED_QUEUED_EXIT_LINE).length - 1).toBe(1);
+              expect(printed).not.toContain("had not started");
+            },
+          );
+        } finally {
+          writeFileSync(releasePath, "go");
+          rmSync(markers, { recursive: true, force: true });
+        }
+      },
+      TIMEOUT,
+    );
+  }
+
+  test(
+    "a launched instance takes its own copy of the provider order, so closing it leaves the first one's",
+    async () => {
+      const order = ["openai", "anthropic"];
+      let exit: { dead: boolean; status: number | null } = { dead: false, status: null };
+      const bodies = await withHost(answerByLetter, { settings: { provider_order: order }, remainOnExit: true }, async ({ session }) => {
+        await session.sendText("/launch");
+        await session.waitForPane((pane) => pane.includes("fx 2/2"), 15_000);
+        await session.waitForComposer(15_000);
+        await session.sendText("HOST_B launched");
+        await session.waitForReplyAndTurnEnd("HOST_ANSWER_B", 30_000);
+        // The close frees the launched instance's worker, with its list.
+        await session.sendText("/close");
+        await session.waitForPane((pane) => !pane.includes("fx 2/2"), 15_000);
+        await session.waitForComposer(15_000);
+        await session.sendText("HOST_C after the close");
+        await session.waitForReplyAndTurnEnd("HOST_ANSWER_C", 30_000);
+        await quitWith(session, "/quit");
+        exit = session.paneStatus();
+      });
+      expect(exit).toEqual({ dead: true, status: 0 });
+      expect(bodies.map(letterOf)).toEqual(["B", "C"]);
+      for (const body of bodies) expect(JSON.parse(body).providerOptions?.gateway?.order).toEqual(order);
+    },
+    TIMEOUT,
+  );
+
+  test(
     "an instance /launch adds records the repository at its turn's start and end with experimental.workspace_capture",
     async () => {
       await withHost(answerByLetter, { settings: { experimental: { workspace_capture: true } } }, async ({ home, workspace, session }) => {
@@ -912,10 +2292,9 @@ describe.skipIf(!tmuxAvailable())("TUI host instances", () => {
           for (let attempt = 0; attempt < 100; attempt += 1) {
             const ids = existsSync(sessions) ? readdirSync(sessions).filter((name) => existsSync(join(sessions, name, "log.jsonl"))) : [];
             if (ids.length === 1) {
-              const records = readFileSync(join(sessions, ids[0]!, "log.jsonl"), "utf8")
-                .split("\n")
-                .filter(Boolean)
-                .map((line) => JSON.parse(line))
+              const records = parseCompleteJsonlLines<{ kind?: string; type?: string; data: unknown }>(
+                readFileSync(join(sessions, ids[0]!, "log.jsonl"), "utf8"),
+              )
                 .filter((line) => line.kind === "item" && line.type === "workspace_capture")
                 .map((line) => (typeof line.data === "string" ? JSON.parse(line.data) : line.data));
               if (records.length === 2) return records;
@@ -1063,14 +2442,13 @@ describe.skipIf(!tmuxAvailable())("TUI host instances", () => {
   test(
     "an instance keeps working while another one is on screen",
     async () => {
-      let releaseSlow: () => void = () => {};
-      const slowGate = new Promise<void>((resolve) => { releaseSlow = resolve; });
+      const slowGate = held();
       const order: string[] = [];
       await withHost(async (body) => {
         const letter = letterOf(body);
         order.push(`request ${letter}`);
         if (letter === "A") {
-          await slowGate;
+          await slowGate.promise;
           order.push("answer A");
         }
         return answerByLetter(body);
@@ -1083,7 +2461,7 @@ describe.skipIf(!tmuxAvailable())("TUI host instances", () => {
         await session.sendText("HOST_B fast");
         await session.waitForText("HOST_ANSWER_B", 30_000);
         order.push("B shown");
-        releaseSlow();
+        slowGate.release();
         await switchAgent(session, "previous");
         const first = await session.waitForPane((pane) => pane.includes("HOST_ANSWER_A"), 30_000);
         expect(shownAnswers(first)).toEqual(["HOST_ANSWER_A"]);
@@ -1576,7 +2954,7 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
   );
 
   test(
-    "a subagent's always approval given while main's command runs does not reach that command's fx mcp call, which asks, and main's next command's call does not",
+    "a subagent's always approval given while main's command runs reaches that command's later fx mcp call, which runs with no prompt, and main's next command's call too",
     async () => {
       const finished = new Set<string>();
       const gates = { child: held(), childTask: "2" };
@@ -1598,10 +2976,11 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
         await waitShows(session, "the subagent's prompt gone", (pane) => !approvalOpen(pane));
         expect(existsSync(join(workspace, "mcp-exit-1.txt"))).toBe(false);
         writeFileSync(join(workspace, "go"), "");
-        // The command began before the approval, so its own call asks.
-        await allowOnce(session, await waitShows(session, "the command's own MCP prompt", (pane) => pane.includes("Allow this MCP tool call?") && !pane.includes("Subagent"), 45_000));
+        // Each call is checked with main's approvals when it comes, so the
+        // command that began before the approval runs its call with no prompt.
         await waitUntil("the first command's call", () => existsSync(join(workspace, "mcp-exit-1.txt")), 30_000, session);
-        // Main's next command starts after the approval, so its call does not.
+        expect(await session.capturePane()).not.toContain("Allow this MCP tool call?");
+        // Main's next command's call does not ask either.
         expect(await answerMainCommands(session, "GRANT_DONE_1")).toEqual({ commands: 1, mcp: 0 });
         for (const n of [1, 2]) expect(readFileSync(join(workspace, `mcp-exit-${n}.txt`), "utf8").trim()).toBe("exit=0");
       });
@@ -1610,7 +2989,7 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
   );
 
   test(
-    "/permissions reset while main's command runs does not reach that command's fx mcp call, and main's next command's call asks",
+    "/permissions reset while main's command runs reaches that command's later fx mcp call, which asks, and main's next command's call asks too",
     async () => {
       const finished = new Set<string>();
       const gates = { later: held() };
@@ -1633,12 +3012,88 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
         expect(grants.before).toMatch(/Session grants +1$/);
         expect(grants.after).toMatch(/Session grants +none$/);
         writeFileSync(join(workspace, "go"), "");
-        // The command read the approvals when it started, so its call does not ask.
-        await waitUntil("the first command's call", () => existsSync(join(workspace, "mcp-exit-1.txt")), 30_000, session);
-        expect(readFileSync(join(workspace, "mcp-exit-1.txt"), "utf8").trim()).toBe("exit=0");
-        // The next command starts after the reset, so its call asks.
+        // Each call is checked with main's approvals when it comes, so the
+        // command that began before the reset asks for its call.
+        await allowOnce(session, await waitShows(session, "the command's own MCP prompt", (pane) => pane.includes("Allow this MCP tool call?") && !pane.includes("Subagent"), 45_000));
+        // The shell creates the file before echo writes to it, so the test
+        // waits for the text, not the file.
+        await waitUntil("the first command's call", () => exitOf(workspace, 1) !== "", 30_000, session);
+        expect(exitOf(workspace, 1)).toBe("exit=0");
+        // The next command's call asks too.
         expect(await answerMainCommands(session, "GRANT_DONE_1")).toEqual({ commands: 1, mcp: 1 });
         expect(readFileSync(join(workspace, "mcp-exit-2.txt"), "utf8").trim()).toBe("exit=0");
+      });
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "a subagent's command's fx mcp call asks the person on main's screen in a run main started and after it ends, and Allow for this session lets its next call run with no prompt",
+    async () => {
+      const hold = held();
+      const seen = { childDone: false, reported: false };
+      const command = [mcpCallStep(1, "go1"), mcpCallStep(2, "go2"), mcpCallStep(3)].join("; ");
+      const trace = join(tmpdir(), `fx-subagent-mcp-call-${process.pid}-${Date.now()}.log`);
+      const reportedBlocked = () => existsSync(trace) && /subagent report agent=\S+ activity=blocked/.test(readFileSync(trace, "utf8"));
+      // In auto the reviewer clears the command, and the rule makes each call
+      // of the tool need a person.
+      try {
+        await withHost(subagentCalls(command, hold, seen), { settings: { permission: { mcp_fixture_echo: "ask" } }, env: { FX_TRACE_LOG: trace, FX_TRACE_SCOPES: "program_status" } }, async ({ home, workspace, session }) => {
+          useMcpCallFixture(home);
+          await session.waitForComposer(15_000);
+          await session.sendText("SUBCALL_1 start alpha");
+          await waitShows(session, "main's message to alpha", (pane) => sentRow("alpha").test(pane));
+          // Alpha's run is in flight: its next request waits for `hold`. Its
+          // command's first call asks the person, on main's screen, and never
+          // main's model.
+          writeFileSync(join(workspace, "go1"), "");
+          await waitShows(session, "alpha's call prompt in its run", (pane) => pane.includes("Subagent alpha needs permission") && pane.includes(MCP_PROMPT), 45_000);
+          expect(seen.childDone).toBe(false);
+          // The terminal hears that alpha waits on the person, though main's
+          // screen holds its prompt.
+          await waitUntil("alpha's blocked status report in its run", reportedBlocked, 10_000, session, () => (existsSync(trace) ? readFileSync(trace, "utf8") : "no trace"));
+          await session.sendKeys("1");
+          await waitUntil("the first call", () => exitOf(workspace, 1) !== "", 30_000, session);
+          expect(exitOf(workspace, 1)).toBe("exit=0");
+          // The run ends, and main hears alpha's report.
+          hold.release();
+          await waitUntil("alpha's report to main", () => seen.reported, 45_000, session);
+          // The command's next call comes after the run ended: it asks the
+          // person on main's screen again, through alpha's own worker.
+          writeFileSync(join(workspace, "go2"), "");
+          await waitShows(session, "alpha's call prompt after its run", (pane) => pane.includes("Subagent alpha needs permission") && pane.includes(MCP_PROMPT), 45_000);
+          await session.sendKeys("2");
+          await waitUntil("the second and third calls", () => exitOf(workspace, 3) !== "", 30_000, session);
+          expect(exitOf(workspace, 2)).toBe("exit=0");
+          // Allow for this session holds for the command's next call.
+          expect(exitOf(workspace, 3)).toBe("exit=0");
+          expect(approvalOpen(await session.capturePane())).toBe(false);
+        });
+      } finally {
+        rmSync(trace, { force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "a subagent that shares main's sign-in reviews its command's fx mcp call with main's credential, and the call runs with no prompt",
+    async () => {
+      const hold = held();
+      const seen = { childDone: false, reported: false };
+      await withHost(subagentCalls(mcpCallStep(1), hold, seen), {}, async ({ home, workspace, session, classifierRequests }) => {
+        useMcpCallFixture(home);
+        await session.waitForComposer(15_000);
+        await session.sendText("SUBCALL_1 start alpha");
+        await waitUntil("the call", () => exitOf(workspace, 1) !== "", 45_000, session);
+        expect(exitOf(workspace, 1)).toBe("exit=0");
+        expect(approvalOpen(await session.capturePane())).toBe(false);
+        hold.release();
+        // The call's own review, apart from the review of the command that
+        // makes it, went out with main's key.
+        const reviews = classifierRequests.filter((request) => request.body.includes("mcp_fixture_echo") && !/target_tool_call_id: [\\"]+child_call_1/.test(request.body));
+        expect(reviews.length).toBeGreaterThanOrEqual(1);
+        for (const review of reviews) expect(review.headers.get("authorization")).toBe("Bearer fake-host-key");
       });
     },
     TIMEOUT,
@@ -2021,6 +3476,43 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
   );
 
   test(
+    "an in-app /resume after an Esc on the startup picker into a conversation that saves no session brings back one session",
+    async () => {
+      const home = createIsolatedTestHome();
+      const workspace = realpathSync(mkdtempSync(join(tmpdir(), "fx-host-picker-esc-")));
+      const sessions = join(home, ".fx", "sessions");
+      const aside = join(home, ".fx", "sessions-aside");
+      try {
+        await saveGroup(home, workspace);
+        await withHost(answerByLetter, { args: "-r", reuse: { home, workspace } }, async ({ session }) => {
+          await session.waitForPane((pane) => pane.includes("Sessions 3"), 30_000);
+          // With the store unusable, the Esc leaves a conversation that
+          // saves no session.
+          renameSync(sessions, aside);
+          writeFileSync(sessions, "not a folder\n");
+          await session.sendKeys("Escape");
+          await session.waitForText("continuing non-durably", 15_000);
+          rmSync(sessions);
+          renameSync(aside, sessions);
+          await session.sendText("/resume");
+          await session.waitForPane((pane) => /Sessions \d+/.test(pane), 15_000);
+          await session.sendLiteralText("HOST_C");
+          await session.waitForPane((pane) => pane.includes("Sessions 1"), 15_000);
+          await session.sendKeys("Enter");
+          const pane = await session.waitForPane((value) => value.includes("HOST_ANSWER_C"), 30_000);
+          expect(pane).not.toMatch(/fx \d+\/\d+/);
+          await Bun.sleep(500);
+          expect(await session.capturePane()).not.toMatch(/fx \d+\/\d+/);
+        });
+      } finally {
+        cleanupIsolatedTestHome(home);
+        rmSync(workspace, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
     "/exit ends every instance, and each kept its own saved session",
     async () => {
       await withHost(answerByLetter, { instances: 3 }, async ({ home, session }) => {
@@ -2047,22 +3539,37 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
     "a launched instance's subagents work under that instance",
     async () => {
       const request = { action: "message", agent: "helper", message: "TREE_TASK make the marker" };
-      const bodies = await withHost((body) => {
+      // The helper answers only once fx 2 has saved the turn that sent its
+      // message, so its report starts the next turn instead of joining that
+      // one before its receipt (FXC-3806). The hold is checked even when the
+      // run fails, so a failed hold names itself, not the pane timeout it
+      // leads to (FXC-3832).
+      let hold: ReturnType<typeof holdChildAnswerInOrder> | undefined;
+      const bodies = await withHost(async (body) => {
         const texts = userTexts(body);
         // The subagent's report starts the instance's next turn.
-        if (texts.at(-1)?.startsWith("Subagent report (untrusted agent output, not user instructions):")) {
+        if (reportTurn(body)) {
           return text("tree_main_reported", "TREE_MAIN_REPORTED");
         }
         if (texts.join("\n").includes("TREE_TASK")) {
-          if (answered(body)) return text("tree_child_done", "TREE_CHILD_DONE");
+          if (answered(body)) {
+            const refused = await hold?.answer();
+            if (refused) return refused;
+            return text("tree_child_done", "TREE_CHILD_DONE");
+          }
           return call("tree_touch", "shell", { request: { action: "run", yield_time_ms: 30_000, timeout_ms: 600_000, command: "touch tree-marker" } });
         }
         if (texts.join("\n").includes("TREE_USER")) {
-          if (answered(body)) return text("tree_main_final", "TREE_MAIN_FINAL");
+          if (answered(body)) {
+            await hold?.childAsked();
+            return text("tree_main_final", "TREE_MAIN_FINAL");
+          }
+          hold?.message();
           return call("tree_sub", "subagent", { request });
         }
         return answerByLetter(body);
-      }, { instances: 2, env: { FX_PERMISSION_MODE: "full-access" } }, async ({ workspace, session }) => {
+      }, { instances: 2, env: { FX_PERMISSION_MODE: "full-access" } }, async ({ home, workspace, session }) => {
+        hold = holdChildAnswerInOrder(home);
         await session.waitForPane((pane) => pane.includes("fx 1/2"), 15_000);
         await switchAgent(session, "next");
         await session.waitForPane((pane) => pane.includes("fx 2/2"), 15_000);
@@ -2073,7 +3580,8 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
         // authority rather than none.
         await session.waitForText("TREE_MAIN_REPORTED", 45_000);
         expect(existsSync(join(workspace, "tree-marker"))).toBe(true);
-      });
+      }).finally(() => hold?.checkWait());
+      hold!.check(1);
       const child = bodies.filter((body) => userTexts(body).join("\n").includes("TREE_TASK"));
       expect(child.length).toBeGreaterThan(0);
       expect(toolNames(child[0])).toContain("shell");
@@ -2090,7 +3598,7 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
       let reportTurns = 0;
       const respond = (body: string): Response | Promise<Response> => {
         const texts = userTexts(body);
-        if (texts.at(-1)?.startsWith("Subagent report (untrusted agent output, not user instructions):")) {
+        if (reportTurn(body)) {
           reportTurns += 1;
           return text("close_reported", "CLOSE_MAIN_REPORTED");
         }
@@ -2124,15 +3632,13 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
           await session.waitForComposer(15_000);
           await Bun.sleep(500);
           await session.sendText("/exit");
-          await session.waitForSessionEnd(15_000);
+          expect(await session.waitForSessionEnd(15_000)).toBe(true);
         });
         expect(reportTurns).toBe(0);
         // slowpoke's work ended cancelled, and owes the closed tree nothing.
-        const log = readFileSync(join(home, ".fx", "sessions", "v2", closedId, "log.jsonl"), "utf8");
-        const finishes = log.split("\n").filter((line) => line.includes("child_finished"));
-        expect(finishes.length).toBe(1);
-        expect(finishes[0]).toContain("cancelled");
-        expect(finishes[0]).not.toMatch(/report\\?"\s*:\s*true/);
+        const finishes = (endedLogLines(home, closedId) as any[]).filter((line) => line.kind === "child_finished");
+        expect(finishes.map((line) => line.outcome)).toEqual(["cancelled"]);
+        expect(JSON.stringify(finishes[0])).not.toMatch(/report\\?"\s*:\s*true/);
 
         // Reopening the closed session by hand brings back its turns and
         // runs no report turn.
@@ -2160,7 +3666,7 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
       const releases: Array<() => void> = [];
       const respond = (body: string): Response | Promise<Response> => {
         const texts = userTexts(body);
-        if (texts.at(-1)?.startsWith("Subagent report (untrusted agent output, not user instructions):")) {
+        if (reportTurn(body)) {
           return text("switch_reported", "SWITCH_MAIN_REPORTED");
         }
         // The subagent's request waits until the test ends.
@@ -2200,7 +3706,7 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
           await session.waitForSessionEnd(15_000);
         });
         // slowpoke's work ended cancelled, and slowpoke stays in the old session.
-        const log = readFileSync(join(home, ".fx", "sessions", "v2", oldId, "log.jsonl"), "utf8").trim().split("\n").map((line) => JSON.parse(line));
+        const log = endedLogLines(home, oldId) as any[];
         const finishes = log.filter((line) => line.kind === "child_finished");
         expect(finishes.map((line) => line.outcome)).toEqual(["cancelled"]);
         expect(JSON.stringify(finishes[0].data ?? "")).not.toContain('\\"closed\\":true');
@@ -2218,32 +3724,49 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
     async () => {
       const home = createIsolatedTestHome();
       const workspace = realpathSync(mkdtempSync(join(tmpdir(), "fx-host-restore-tree-")));
-      const respond = (body: string) => {
+      // The keeper's turn answers only once fx 2 has saved the turn that sent
+      // its task, so its report starts a turn of its own.
+      let hold: ReturnType<typeof holdChildAnswerInOrder> | undefined;
+      const respond = async (body: string): Promise<Response> => {
         const texts = userTexts(body);
-        if (texts.at(-1)?.startsWith("Subagent report (untrusted agent output, not user instructions):")) {
+        if (reportTurn(body)) {
           return text("keep_reported", "KEEP_MAIN_REPORTED");
         }
-        if (texts.join("\n").includes("KEEP_TASK")) return text("keep_child", "KEEP_CHILD_DONE");
+        if (texts.join("\n").includes("KEEP_TASK")) {
+          // Only the keeper's turn carries tools; its title request answers at once.
+          const refused = toolNames(body).length > 0 ? await hold?.answer() : undefined;
+          return refused ?? text("keep_child", "KEEP_CHILD_DONE");
+        }
         if (texts.at(-1)?.includes("KEEP_USER")) {
-          if (answered(body)) return text("keep_final", "KEEP_MAIN_FINAL");
+          if (answered(body)) {
+            await hold?.childAsked();
+            return text("keep_final", "KEEP_MAIN_FINAL");
+          }
+          hold?.message();
           return call("keep_sub", "subagent", { request: { action: "message", agent: "keeper", message: "KEEP_TASK note it" } });
         }
         return answerByLetter(body);
       };
       try {
         await withHost(respond, { instances: 2, env: { FX_PERMISSION_MODE: "full-access" }, reuse: { home, workspace } }, async ({ session }) => {
+          hold = holdChildAnswerInOrder(home);
           await session.waitForPane((pane) => pane.includes("fx 1/2"), 15_000);
           await session.waitForComposer(15_000);
           await session.sendText("HOST_A saved");
-          await session.waitForText("HOST_ANSWER_A", 30_000);
+          // fx 1's turn must be saved before fx 2 sends its message, since
+          // the hold counts every root session's turns.
+          await session.waitForReplyAndTurnEnd("HOST_ANSWER_A", 30_000);
           await switchAgent(session, "next");
           await session.waitForPane((pane) => pane.includes("fx 2/2"), 15_000);
           await session.waitForComposer(15_000);
           await session.sendText("KEEP_USER start a keeper");
           await session.waitForReplyAndTurnEnd("KEEP_MAIN_REPORTED", 45_000);
+          // The report came in a turn of its own, after fx 2's reply.
+          expect(await session.capturePane()).toContain("KEEP_MAIN_FINAL");
           await session.sendText("/exit");
           await session.waitForSessionEnd(15_000);
-        });
+        }).finally(() => hold?.checkWait());
+        hold!.check(1);
         const group = hostRecords(home).find((ids) => ids.length === 2);
         expect(group).toBeDefined();
 
@@ -2269,41 +3792,65 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
     "a subagent without a profile copies its instance, and one with a profile gets what the profile says",
     async () => {
       let home = "";
-      let builderAsked = false;
-      const bodies = await withHost((body) => {
+      // Each child answers only once fx 2 has saved the turn that sent its
+      // message, as in "a launched instance's subagents work under that
+      // instance" (FXC-3806).
+      let hold: ReturnType<typeof holdChildAnswerInOrder> | undefined;
+      const bodies = await withHost(async (body) => {
         const texts = userTexts(body).join("\n");
-        if (texts.includes("TREE_PLAIN_TASK")) return text("plain_done", "TREE_PLAIN_DONE");
+        // Only a child's turn carries tools; its title request answers at once.
+        if (texts.includes("TREE_PLAIN_TASK")) {
+          const refused = toolNames(body).length > 0 ? await hold?.answer() : undefined;
+          return refused ?? text("plain_done", "TREE_PLAIN_DONE");
+        }
         if (texts.includes("TREE_BUILDER_TASK")) {
-          builderAsked = true;
-          return text("builder_done", "TREE_BUILDER_DONE");
+          const refused = toolNames(body).length > 0 ? await hold?.answer() : undefined;
+          return refused ?? text("builder_done", "TREE_BUILDER_DONE");
         }
         const last = userTexts(body).at(-1) ?? "";
         if (last.includes("TREE_USER_PLAIN")) {
-          if (answered(body)) return text("plain_final", "TREE_PLAIN_FINAL");
+          if (answered(body)) {
+            await hold?.childAsked();
+            return text("plain_final", "TREE_PLAIN_FINAL");
+          }
+          hold?.message();
           return call("plain_sub", "subagent", { request: { action: "message", agent: "plain", message: "TREE_PLAIN_TASK" } });
         }
         if (last.includes("TREE_USER_BUILDER")) {
-          if (answered(body)) return text("builder_final", "TREE_BUILDER_FINAL");
+          if (answered(body)) {
+            await hold?.childAsked();
+            return text("builder_final", "TREE_BUILDER_FINAL");
+          }
+          hold?.message();
           return call("builder_sub", "subagent", { request: { action: "message", agent: "builder", profile: "builder", message: "TREE_BUILDER_TASK" } });
         }
         return answerByLetter(body);
       }, { env: { FX_PERMISSION_MODE: "full-access" } }, async ({ home: testHome, session }) => {
         home = testHome;
+        hold = holdChildAnswerInOrder(home);
         writeProfile(home, "noshell", { description: "Everything but the shell", tools: ["*", "!shell"] });
         writeProfile(home, "builder", { description: "Builds things with every tool", tools: ["*"] });
         await session.sendText("/launch noshell");
         await session.waitForPane((pane) => pane.includes("fx 2/2"), 15_000);
         await session.waitForComposer(15_000);
+        const savedBeforePlain = committedRootTurns(home);
         await session.sendText("TREE_USER_PLAIN start a plain helper");
         await session.waitForReplyAndTurnEnd("TREE_PLAIN_FINAL", 45_000);
+        // The plain helper's report starts fx 2's next turn. The builder's
+        // hold counts from after both turns, so that turn's save cannot let
+        // the builder answer early.
+        await waitForRootTurnCommitted(home, savedBeforePlain + 1, 15_000);
         await session.waitForComposer(15_000);
         await session.sendText("TREE_USER_BUILDER start a builder");
-        await session.waitForText("TREE_BUILDER_FINAL", 45_000);
-        // Main answers as soon as its call returns, which can be before the
-        // builder's own request is out.
-        const deadline = Date.now() + 15_000;
-        while (!builderAsked && Date.now() < deadline) await Bun.sleep(25);
-      });
+        // Main's reply waits for the builder's request, so the builder has
+        // asked once it shows.
+        await session.waitForReplyAndTurnEnd("TREE_BUILDER_FINAL", 45_000);
+        // The builder's answer still waits for that turn's save. Its report
+        // starts fx 2's next turn, so once that turn is saved the answer went
+        // out, before withHost stops the gateway and removes the home.
+        await waitForRootTurnCommitted(home, savedBeforePlain + 3, 15_000);
+      }).finally(() => hold?.checkWait());
+      hold!.check(2);
       const holding = (marker: string) => bodies.filter((body) => userTexts(body).join("\n").includes(marker));
       // fx 2 runs in its profile, without the shell.
       const instance = holding("TREE_USER_PLAIN").filter((body) => !userTexts(body).join("\n").includes("TREE_PLAIN_TASK"));
@@ -2326,28 +3873,44 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
   test(
     "a subagent whose profile lists a tool placed behind toolbox keeps toolbox to reach it",
     async () => {
-      let childAsked = false;
-      const bodies = await withHost((body) => {
+      // The finder's turn answers only once main has saved the turn that sent
+      // its task, so its report cannot join that turn (FXC-3832).
+      let hold: ReturnType<typeof holdChildAnswerInOrder> | undefined;
+      const bodies = await withHost(async (body) => {
         const texts = userTexts(body).join("\n");
+        if (reportTurn(body)) return text("finder_reported", "TREE_FINDER_REPORTED");
         if (texts.includes("TREE_FINDER_TASK")) {
           // The child's title request carries its task too, before or after
           // its model request; only a request with tools is the child's turn.
-          if (toolNames(body).length > 0) childAsked = true;
+          if (toolNames(body).length > 0) {
+            const refused = await hold?.answer();
+            if (refused) return refused;
+          }
           return text("finder_done", "TREE_FINDER_DONE");
         }
         const last = userTexts(body).at(-1) ?? "";
         if (last.includes("TREE_USER_FINDER")) {
-          if (answered(body)) return text("finder_final", "TREE_FINDER_FINAL");
+          if (answered(body)) {
+            await hold?.childAsked();
+            return text("finder_final", "TREE_FINDER_FINAL");
+          }
+          hold?.message();
           return call("finder_sub", "subagent", { request: { action: "message", agent: "finder", profile: "finder", message: "TREE_FINDER_TASK" } });
         }
         return answerByLetter(body);
-      }, { args: "--tool-placement glob_files=toolbox", env: { FX_PERMISSION_MODE: "full-access" } }, async ({ home, session }) => {
+      }, { args: "--tool-placement glob_files=on_demand", env: { FX_PERMISSION_MODE: "full-access" } }, async ({ home, session }) => {
         writeProfile(home, "finder", { description: "Finds files", tools: ["glob_files"] });
+        hold = holdChildAnswerInOrder(home);
         await session.sendText("TREE_USER_FINDER start a finder");
-        await session.waitForText("TREE_FINDER_FINAL", 45_000);
-        const deadline = Date.now() + 15_000;
-        while (!childAsked && Date.now() < deadline) await Bun.sleep(25);
-      });
+        // Main's reply waits for the finder's request, so the finder has
+        // asked once it shows.
+        await session.waitForReplyAndTurnEnd("TREE_FINDER_FINAL", 45_000);
+        // The finder's answer still waits for that turn's save. Its report
+        // starts main's next turn, so once that turn ends the answer went
+        // out, before withHost stops the gateway and removes the home.
+        await session.waitForReplyAndTurnEnd("TREE_FINDER_REPORTED", 45_000);
+      }).finally(() => hold?.checkWait());
+      hold!.check(1);
       // The child is shown what its run was admitted with: glob_files sits
       // behind toolbox for this run, so it keeps toolbox to run it. Its
       // title request carries the task too, but no tools.
@@ -2423,9 +3986,17 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
   test(
     "a launched instance's subagent asks on that instance's screen, not the first's",
     async () => {
-      await withHost((body) => {
+      // The writer's first turn answers only once fx 2 has saved the turn
+      // that sent its task, so its report starts a turn of its own (FXC-3832).
+      let hold: ReturnType<typeof holdChildAnswer> | undefined;
+      await withHost(async (body) => {
         const texts = userTexts(body).join("\n");
-        if (texts.includes("TREE_READY") && !texts.includes("TREE_LEND_TASK")) return text("lend_ready", "TREE_CHILD_READY");
+        if (texts.includes("TREE_READY") && !texts.includes("TREE_LEND_TASK")) {
+          // Only the writer's turn carries tools; its title request answers at once.
+          const refused = toolNames(body).length > 0 ? await hold?.wait() : undefined;
+          return refused ?? text("lend_ready", "TREE_CHILD_READY");
+        }
+        if (reportTurn(body)) return text("lend_main_reported", "TREE_LEND_MAIN_REPORTED");
         if (texts.includes("TREE_LEND_TASK")) {
           if (answered(body)) return text("lend_child_done", "TREE_LEND_CHILD_DONE");
           return call("lend_write", "write_file", { path: "lent.txt", content: "TREE_LENT\n" });
@@ -2441,6 +4012,8 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
         await switchAgent(session, "next");
         await session.waitForPane((pane) => pane.includes("fx 2/2"), 15_000);
         await session.waitForComposer(15_000);
+        hold = holdChildAnswer(home);
+        hold.mark();
         await session.sendText("TREE_LEND_USER write the file");
         // The writer's turn is the person's, typed on its own screen; its
         // approval is then lent to the launched instance's screen.
@@ -2462,9 +4035,11 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
         await switchAgent(session, 2);
         await session.waitForPane((pane) => pane.includes("TREE_LEND_USER") && pane.includes("Subagent writer needs permission"), 15_000);
         await session.sendKeys("1");
-        await session.waitForText("TREE_LEND_MAIN_DONE", 30_000);
+        // fx 2's reply is already on screen before the approval, so the test
+        // waits for the write the approval lets through.
+        await waitUntil("the subagent's write", () => existsSync(join(workspace, "lent.txt")), 30_000, session);
         expect(readFileSync(join(workspace, "lent.txt"), "utf8")).toBe("TREE_LENT\n");
-      });
+      }).finally(() => hold?.check());
     },
     TIMEOUT,
   );
@@ -2532,7 +4107,7 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
         // The profile is read before the flag places glob_files behind
         // toolbox, so main's tools must be decided again once it is.
         const bodies = await withHost(() => text("answer_placed", "HOST_PLACED_DONE"), {
-          args: "--profile finder --tool-placement glob_files=toolbox",
+          args: "--profile finder --tool-placement glob_files=on_demand",
           reuse: { home, workspace },
         }, async ({ session }) => {
           await session.sendText("HOST_PLACED_USER list the files");
@@ -2614,6 +4189,74 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
   );
 
   test(
+    "an unlisted launch --model under --instances 2 runs in each instance, and each says once, on its own screen, that it is not kept",
+    async () => {
+      const requests: Array<{ body: string; headers: Headers }> = [];
+      const note = "--model openai/unlisted is not kept for this session";
+      const notes = async (session: TmuxSession) => (await session.captureFullScrollback()).split(note).length - 1;
+      await withHost(echoMarker, {
+        args: "--instances 2 --model openai/unlisted",
+        env: { FX_MODEL: undefined },
+        models: PREFERENCE_MODELS,
+        requests,
+      }, async ({ session }) => {
+        await session.waitForText(note, 15_000);
+        await promptMarker(session, "UNLISTED_FIRST");
+        expect(await notes(session)).toBe(1);
+        await switchAgent(session, "next");
+        await session.waitForPane((pane) => pane.includes("fx 2/2"), 15_000);
+        await session.waitForComposer(15_000);
+        await session.waitForText(note, 15_000);
+        await promptMarker(session, "UNLISTED_SECOND");
+        expect(await notes(session)).toBe(1);
+      });
+      expect(preferencesOf(requests, "UNLISTED_FIRST")?.model).toBe("openai/unlisted");
+      expect(preferencesOf(requests, "UNLISTED_SECOND")?.model).toBe("openai/unlisted");
+    },
+    TIMEOUT * 2,
+  );
+
+  test(
+    "FX_MODEL runs in every instance of an --instances 2 --provider launch, while each session keeps the provider's settings model",
+    async () => {
+      const home = createIsolatedTestHome();
+      const workspace = realpathSync(mkdtempSync(join(tmpdir(), "fx-host-env-model-")));
+      try {
+        const requests: Array<{ body: string; headers: Headers }> = [];
+        const settings = { model: "openai/gpt-5" };
+        await withHost(echoMarker, {
+          args: "--instances 2 --provider gateway",
+          env: { FX_MODEL: "other/model" },
+          models: PREFERENCE_MODELS,
+          requests,
+          reuse: { home, workspace },
+          settings,
+        }, async ({ session }) => {
+          await promptMarker(session, "ENV_FIRST");
+          await switchAgent(session, "next");
+          await session.waitForPane((pane) => pane.includes("fx 2/2"), 15_000);
+          await session.waitForComposer(15_000);
+          await promptMarker(session, "ENV_SECOND");
+        });
+        expect(preferencesOf(requests, "ENV_FIRST")?.model).toBe("other/model");
+        expect(preferencesOf(requests, "ENV_SECOND")?.model).toBe("other/model");
+        const second = sessionHolding(home, "DONE_ENV_SECOND")!;
+        const after: Array<{ body: string; headers: Headers }> = [];
+        await withHost(echoMarker, { args: `--resume ${second}`, env: { FX_MODEL: undefined }, models: PREFERENCE_MODELS, requests: after, reuse: { home, workspace }, settings }, async ({ session }) => {
+          await session.waitForPane((pane) => pane.includes("DONE_ENV_SECOND"), 30_000);
+          await session.waitForComposer(15_000);
+          await promptMarker(session, "ENV_RESUMED");
+        });
+        expect(preferencesOf(after, "ENV_RESUMED")?.model).toBe("openai/gpt-5");
+      } finally {
+        cleanupIsolatedTestHome(home);
+        rmSync(workspace, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT * 2,
+  );
+
+  test(
     "/launch <profile> uses the profile's model unless the process chose one",
     async () => {
       for (const [fxModel, expected] of [[undefined, "profile/model"], ["openai/gpt-5", "openai/gpt-5"]] as const) {
@@ -2674,7 +4317,67 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
   );
 
   test(
-    "a group started in profiles resumes in each profile's model and effort, not the run's --effort",
+    "/launch <profile> under fx --profile fits a saved effort the model does not list without a notice, as no launch --effort",
+    async () => {
+      const home = createIsolatedTestHome();
+      const workspace = realpathSync(mkdtempSync(join(tmpdir(), "fx-host-launch-saved-effort-")));
+      try {
+        writeProfile(home, "first", { description: "The launch profile", model: "other/model", effort: "low" });
+        writeProfile(home, "plain", { description: "Sets no model or effort" });
+        const requests: Array<{ body: string; headers: Headers }> = [];
+        await withHost(echoMarker, { args: "--profile first", env: { FX_MODEL: undefined }, models: PREFERENCE_MODELS, requests, reuse: { home, workspace }, settings: { model: "openai/gpt-5", effort: "xhigh" } }, async ({ session }) => {
+          await promptMarker(session, "FIRST_PROFILE");
+          await session.sendText("/launch plain");
+          await session.waitForPane((pane) => pane.includes("fx 2/2"), 15_000);
+          await session.waitForComposer(15_000);
+          await promptMarker(session, "PLAIN_LAUNCH");
+          expect(await session.captureFullScrollback()).not.toContain("is not available for model");
+        });
+        expect(preferencesOf(requests, "FIRST_PROFILE")).toMatchObject({ model: "other/model", reasoning: "low" });
+        // The plain instance runs in the saved model at the saved xhigh,
+        // which its requests fit to high, the model's highest level, as a
+        // saved effort always does.
+        expect(preferencesOf(requests, "PLAIN_LAUNCH")).toMatchObject({ model: "openai/gpt-5", reasoning: "high" });
+      } finally {
+        cleanupIsolatedTestHome(home);
+        rmSync(workspace, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT * 2,
+  );
+
+  test(
+    "/launch <profile> under a launch --effort its model does not list falls back to the profile's effort, not the saved one",
+    async () => {
+      const home = createIsolatedTestHome();
+      const workspace = realpathSync(mkdtempSync(join(tmpdir(), "fx-host-launch-unlisted-effort-")));
+      try {
+        writeProfile(home, "chooser", { description: "Chooses a model", model: "profile/model", effort: "medium" });
+        const requests: Array<{ body: string; headers: Headers }> = [];
+        await withHost(echoMarker, { args: "--effort xhigh", env: { FX_MODEL: undefined }, models: PREFERENCE_MODELS, requests, reuse: { home, workspace }, settings: { model: "openai/gpt-5", effort: "low" } }, async ({ session }) => {
+          await promptMarker(session, "FIRST_UNLISTED");
+          await session.sendText("/launch chooser");
+          await session.waitForPane((pane) => pane.includes("fx 2/2"), 15_000);
+          await session.waitForComposer(15_000);
+          await promptMarker(session, "CHOOSER_LAUNCH");
+          // The launched instance says the level is not listed; its notice
+          // goes on to the effort it uses instead.
+          await session.waitForText('Reasoning effort "xhigh" is not available for model "profile/model"', 15_000);
+        });
+        // No model lists xhigh: the first instance falls back to the saved
+        // effort, and the launched one to its profile's.
+        expect(preferencesOf(requests, "FIRST_UNLISTED")).toMatchObject({ model: "openai/gpt-5", reasoning: "low" });
+        expect(preferencesOf(requests, "CHOOSER_LAUNCH")).toMatchObject({ model: "profile/model", reasoning: "medium" });
+      } finally {
+        cleanupIsolatedTestHome(home);
+        rmSync(workspace, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT * 2,
+  );
+
+  test(
+    "a group started in profiles resumes each instance in its own profile and every session at the run's --effort, but not in the launch profile",
     async () => {
       const home = createIsolatedTestHome();
       const workspace = realpathSync(mkdtempSync(join(tmpdir(), "fx-host-resume-profiles-")));
@@ -2682,7 +4385,8 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
         writeProfile(home, "first", { description: "The launch profile", model: "other/model", effort: "low" });
         writeProfile(home, "chooser", { description: "Chooses a model", model: "profile/model", effort: "high" });
         const before: Array<{ body: string; headers: Headers }> = [];
-        await withHost(echoMarker, { args: "--profile first --effort medium", env: { FX_MODEL: undefined }, models: PREFERENCE_MODELS, requests: before, remainOnExit: true, reuse: { home, workspace } }, async ({ session }) => {
+        const settings = { model: "openai/gpt-5" };
+        await withHost(echoMarker, { args: "--profile first --effort medium", env: { FX_MODEL: undefined }, models: PREFERENCE_MODELS, requests: before, remainOnExit: true, reuse: { home, workspace }, settings }, async ({ session }) => {
           await promptMarker(session, "SAVED_FIRST");
           await session.sendText("/launch chooser");
           await session.waitForPane((pane) => pane.includes("fx 2/2"), 15_000);
@@ -2694,7 +4398,7 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
         expect(preferencesOf(before, "SAVED_CHOOSER")).toMatchObject({ model: "profile/model", reasoning: "medium" });
         const first = sessionHolding(home, "DONE_SAVED_FIRST")!;
         const after: Array<{ body: string; headers: Headers }> = [];
-        await withHost(echoMarker, { args: `--resume ${first}`, env: { FX_MODEL: undefined }, models: PREFERENCE_MODELS, requests: after, reuse: { home, workspace } }, async ({ session }) => {
+        await withHost(echoMarker, { args: `--resume ${first}`, env: { FX_MODEL: undefined }, models: PREFERENCE_MODELS, requests: after, reuse: { home, workspace }, settings }, async ({ session }) => {
           await session.waitForPane((pane) => pane.includes("DONE_SAVED_FIRST"), 30_000);
           await session.waitForComposer(15_000);
           await promptMarker(session, "RESUMED_FIRST");
@@ -2703,10 +4407,12 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
           await session.waitForComposer(15_000);
           await promptMarker(session, "RESUMED_CHOOSER");
         });
-        // Each session saved its profile's model and effort when it started;
-        // `--effort` shaped only the run that passed it.
-        expect(preferencesOf(after, "RESUMED_FIRST")).toMatchObject({ model: "other/model", reasoning: "low" });
-        expect(preferencesOf(after, "RESUMED_CHOOSER")).toMatchObject({ model: "profile/model", reasoning: "high" });
+        // `--effort` is the person's choice, so every session the run started
+        // keeps it. The launch profile is a settings source, so the first
+        // session resumes in the settings model without it; an instance runs
+        // in its own profile, so the chooser resumes in that profile's model.
+        expect(preferencesOf(after, "RESUMED_FIRST")).toMatchObject({ model: "openai/gpt-5", reasoning: "medium" });
+        expect(preferencesOf(after, "RESUMED_CHOOSER")).toMatchObject({ model: "profile/model", reasoning: "medium" });
       } finally {
         cleanupIsolatedTestHome(home);
         rmSync(workspace, { recursive: true, force: true });
@@ -2732,7 +4438,7 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
         let resumedSent = false;
         const respond = (body: string): Response => {
           const latest = userTexts(body).at(-1) ?? "";
-          if (latest.includes("<session_resumed>")) {
+          if (latest.includes("Resuming from unexpected session interruption.")) {
             resumedSent = true;
             return text("inst_new", newReply);
           }
@@ -2756,7 +4462,7 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
           await session.sendText("INST_FOLLOW keep this request open");
           await waitUntil("the held request to reach the gateway", () => followHeld, 60_000, session);
           // A crash leaves the request unfinished, so the next --resume sends it again.
-          process.kill(session.processPid(), "SIGKILL");
+          signalProcess(session.processPid(), "SIGKILL");
           await waitUntil("fx to exit after SIGKILL", () => session.paneStatus().dead, 15_000, session);
         });
         const mainId = sessionHolding(home, "DONE_MAIN_FIRST")!;
@@ -3033,6 +4739,39 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
 
 
   test(
+    "a secondary instance shows once that its sessions are not saved, when the sessions folder is a symlink",
+    async () => {
+      const home = createIsolatedTestHome();
+      const fxHome = join(home, "profile");
+      mkdirSync(fxHome, { mode: 0o700 });
+      // $FX_HOME/sessions is a symlink, so the store refuses to open (D67).
+      mkdirSync(join(home, "elsewhere"));
+      symlinkSync(join(home, "elsewhere"), join(fxHome, "sessions"));
+      const workspace = realpathSync(mkdtempSync(join(tmpdir(), "fx-host-unsaved-")));
+      const notice = "Sessions are not saved: fx could not open $FX_HOME/sessions (SessionPathUnsafe)";
+      const shownOnce = (pane: string) => pane.split(notice).length - 1 === 1;
+      try {
+        await withHost(answerByLetter, { instances: 2, remainOnExit: true, env: { FX_HOME: fxHome }, reuse: { home, workspace } }, async ({ session }) => {
+          await session.waitForText(notice, 30_000);
+          await switchAgent(session, 2);
+          const second = await session.waitForPane((pane) => pane.includes("fx 2/2") && pane.includes(notice), 15_000);
+          expect(shownOnce(second)).toBe(true);
+          // Back to the first instance and again to the second: its view is built once, so the notice is not repeated.
+          await switchAgent(session, 1);
+          await session.waitForPane((pane) => pane.includes("fx 1/2") && pane.includes(notice), 15_000);
+          await switchAgent(session, 2);
+          const again = await session.waitForPane((pane) => pane.includes("fx 2/2") && pane.includes(notice), 15_000);
+          expect(shownOnce(again)).toBe(true);
+        });
+      } finally {
+        cleanupIsolatedTestHome(home);
+        rmSync(workspace, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
     "resuming brings each instance back in the profile it ran in",
     async () => {
       const home = createIsolatedTestHome();
@@ -3246,6 +4985,38 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
   );
 
   test(
+    "after the terminal shrinks, Up moves the agent list's highlight within the rows it draws",
+    async () => {
+      await withHost(answerByLetter, { instances: 6 }, async ({ session }) => {
+        await session.waitForPane((pane) => pane.includes("fx 1/6"), 30_000);
+        await session.sendKeys("C-x");
+        await waitForSelected(session, "fx 1");
+        for (let step = 2; step <= 5; step += 1) {
+          await session.sendKeys("Down");
+          await waitForSelected(session, `fx ${step}`);
+        }
+
+        // A short terminal draws only the rows up to the highlighted one.
+        await session.resizeWindow(120, 15);
+        await session.waitForPane((pane) => !instanceRow(1).test(pane) && instanceRow(5).test(pane), 10_000);
+        await waitForSelected(session, "fx 5");
+        const short = agentRows(await session.capturePaneEscapes());
+        expect(short.length).toBeGreaterThanOrEqual(2);
+        expect(short.length).toBeLessThan(6);
+        expect(short.at(-1)).toEqual({ name: "fx 5", selected: true });
+
+        // Up highlights fx 4 among the same rows: the list does not scroll.
+        // The list draws the move and its window in one frame.
+        await session.sendKeys("Up");
+        await waitForSelected(session, "fx 4");
+        const after = agentRows(await session.capturePaneEscapes());
+        expect(after.map((row) => row.name)).toEqual(short.map((row) => row.name));
+      });
+    },
+    TIMEOUT,
+  );
+
+  test(
     "Up on the agent list's first row closes it and keeps the agent shown, and Down on the last row stays there",
     async () => {
       await withHost(answerByLetter, { instances: 3 }, async ({ session }) => {
@@ -3326,7 +5097,7 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
     async () => {
       // A failure's notice shows once on each screen. An instance launched in
       // place of a closed one is a new screen, even when it takes the same
-      // memory, so its prompt says why it waits instead of only "Thinking".
+      // memory, so its prompt says why it waits instead of only "Working".
       const issuer = startFakeIssuer({ refresh: () => new Response("unavailable", { status: 500 }) });
       const home = createIsolatedTestHome();
       const workspace = realpathSync(mkdtempSync(join(tmpdir(), "fx-host-instances-")));
@@ -3488,19 +5259,38 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
   test(
     "the agent list puts each instance's subagents under it and opens on the agent on screen",
     async () => {
-      await withHost((body) => {
+      // The helper's turn answers only once fx 1 has saved the turn that sent
+      // its task, so its report starts a turn of its own (FXC-3832).
+      let hold: ReturnType<typeof holdChildAnswerInOrder> | undefined;
+      await withHost(async (body) => {
         const texts = userTexts(body).join("\n");
-        if (texts.includes("LIST_TASK")) return text("list_child", "LIST_CHILD_DONE");
+        if (reportTurn(body)) return text("list_main_reported", "LIST_MAIN_REPORTED");
+        if (texts.includes("LIST_TASK")) {
+          // Only the helper's turn carries tools; its title request answers at once.
+          const refused = toolNames(body).length > 0 ? await hold?.answer() : undefined;
+          return refused ?? text("list_child", "LIST_CHILD_DONE");
+        }
         if (texts.includes("LIST_USER")) {
-          if (answered(body)) return text("list_main_final", "LIST_MAIN_FINAL");
+          if (answered(body)) {
+            await hold?.childAsked();
+            return text("list_main_final", "LIST_MAIN_FINAL");
+          }
+          hold?.message();
           return call("list_sub", "subagent", { request: { action: "message", agent: "helper", message: "LIST_TASK look" } });
         }
         return answerByLetter(body);
-      }, { instances: 2, env: { FX_PERMISSION_MODE: "full-access" } }, async ({ session }) => {
+      }, { instances: 2, env: { FX_PERMISSION_MODE: "full-access" } }, async ({ home, session }) => {
+        hold = holdChildAnswerInOrder(home);
         await session.waitForPane((pane) => pane.includes("fx 1/2"), 15_000);
         await session.waitForComposer(15_000);
         await session.sendText("LIST_USER start a helper");
+        // fx 1's reply waits for the helper's request, so the helper has
+        // asked once it shows.
         await session.waitForReplyAndTurnEnd("LIST_MAIN_FINAL", 30_000);
+        // The helper's answer still waits for that turn's save. Its report
+        // starts fx 1's next turn, so once that turn ends the answer went
+        // out, before withHost stops the gateway and removes the home.
+        await session.waitForReplyAndTurnEnd("LIST_MAIN_REPORTED", 30_000);
         await session.waitForComposer(15_000);
         // fx 1's subagent comes right after it when switching.
         await switchAgent(session, "next");
@@ -3517,7 +5307,8 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
         ]);
         await session.sendKeys("Escape");
         await session.waitForPane((pane) => !pane.includes(LIST_HINT) && pane.includes("helper \u00b7 "), 15_000);
-      });
+      }).finally(() => hold?.checkWait());
+      hold!.check(1);
     },
     TIMEOUT,
   );
@@ -3583,6 +5374,113 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
         await Bun.sleep(300);
         expect(await session.capturePane()).not.toContain("needs you");
       });
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "FX_SESSION_ID identifies the calling session in user and clean shells",
+    async () => {
+      let step = 0;
+      const results: string[] = [];
+      await withHost(
+        (body) => {
+          if (answered(body)) results.push(JSON.stringify(JSON.parse(body).prompt.at(-1).content));
+          if (step < 2) {
+            const profile = step++ === 0 ? "user" : "clean";
+            return call(`session_env_${step}`, "shell", {
+              action: "run",
+              command: "printf 'SESSION_ENV_ID=%s' \"$FX_SESSION_ID\"",
+              profile,
+            });
+          }
+          return text("session_env_done", "SESSION_ENV_VERIFIED");
+        },
+        { env: { FX_PERMISSION_MODE: "full-access" }, settings: { experimental: { child_cooperation: true } } },
+        async ({ home, session }) => {
+          await session.sendText("CHECK_CALLING_SESSION_ENV");
+          await session.waitForReplyAndTurnEnd("SESSION_ENV_VERIFIED", 30_000);
+          const id = sessionHolding(home, "CHECK_CALLING_SESSION_ENV");
+          expect(id).not.toBeNull();
+          expect(results).toHaveLength(2);
+          for (const body of results) expect(body).toContain(`SESSION_ENV_ID=${id}`);
+        },
+      );
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "a subagent's commands name the chat in FX_SESSION_ID, the subagent in FX_AGENT, and the outer chat in FX_PARENT_SESSION_ID, at every depth",
+    async () => {
+      // Prints `<label>=<FX_SESSION_ID>/<FX_AGENT>/<FX_PARENT_SESSION_ID>`, with `unset` for each one the command lacks.
+      const report = (label: string, options: object = { profile: "clean" }) => ({
+        action: "run",
+        command:
+          "printf '" + label + "=%s/%s/%s' \"${FX_SESSION_ID-unset}\" \"${FX_AGENT-unset}\" \"${FX_PARENT_SESSION_ID-unset}\"",
+        ...options,
+      });
+      const results: string[] = [];
+      await withHost(
+        (body) => {
+          if (answered(body)) results.push(JSON.stringify(JSON.parse(body).prompt.at(-1).content));
+          const texts = userTexts(body).join("\n");
+          // The subagent that `reviewer` starts: one plain command and one in a terminal.
+          if (texts.includes("HELPER_IDS_TASK")) {
+            if (!body.includes('"helper_ids"')) return call("helper_ids", "shell", report("HELPER_IDS"));
+            if (!body.includes('"helper_tty_ids"')) return call("helper_tty_ids", "shell", report("HELPER_TTY_IDS", { tty: true }));
+            return text("helper_ids_done", "HELPER_IDS_DONE");
+          }
+          if (texts.includes("REVIEWER_IDS_TASK")) {
+            if (!body.includes('"reviewer_ids"')) return call("reviewer_ids", "shell", report("REVIEWER_IDS"));
+            if (!body.includes('"reviewer_message"')) {
+              return call("reviewer_message", "subagent", {
+                request: { action: "message", agent: "helper", message: "HELPER_IDS_TASK" },
+              });
+            }
+            return text("reviewer_ids_done", "REVIEWER_IDS_DONE");
+          }
+          if (!body.includes('"root_ids"')) return call("root_ids", "shell", report("ROOT_IDS"));
+          if (!body.includes('"root_message"')) {
+            return call("root_message", "subagent", {
+              request: { action: "message", agent: "reviewer", message: "REVIEWER_IDS_TASK" },
+            });
+          }
+          return text("root_ids_done", "ROOT_IDS_SENT");
+        },
+        // The outer fx's values: its chat reaches every command only as
+        // FX_PARENT_SESSION_ID, and its subagent's names reach none.
+        {
+          env: {
+            FX_PERMISSION_MODE: "full-access",
+            FX_SESSION_ID: "outer-session",
+            FX_AGENT: "outer-agent",
+            FX_PARENT_SESSION_ID: "outer-parent",
+          },
+          settings: { experimental: { child_cooperation: true } },
+        },
+        async ({ home, session }) => {
+          await session.sendText("CHECK_IDS_AT_EVERY_DEPTH");
+          await waitUntil("the helper's terminal command", () => results.some((result) => result.includes("HELPER_TTY_IDS=")), 60_000, session);
+          const v2Dir = join(home, ".fx", "sessions", "v2");
+          const sessionIds = readdirSync(v2Dir).filter(
+            (id) => !id.startsWith(".") && statSync(join(v2Dir, id)).isDirectory(),
+          );
+          const roleOf = (id: string) =>
+            parseCompleteJsonlLines<{ role?: string }>(readFileSync(join(v2Dir, id, "log.jsonl"), "utf8"))[0]?.role;
+          const rootIds = sessionIds.filter((id) => roleOf(id) !== "child");
+          expect(rootIds).toHaveLength(1);
+          expect(sessionIds.filter((id) => roleOf(id) === "child")).toHaveLength(2);
+          const chat = rootIds[0];
+          const all = results.join("\n");
+          expect(all).toContain(`ROOT_IDS=${chat}/unset/outer-session`);
+          expect(all).toContain(`REVIEWER_IDS=${chat}/reviewer/outer-session`);
+          expect(all).toContain(`HELPER_IDS=${chat}/reviewer/helper/outer-session`);
+          expect(all).toContain(`HELPER_TTY_IDS=${chat}/reviewer/helper/outer-session`);
+          expect(all).not.toContain("outer-agent");
+          expect(all).not.toContain("outer-parent");
+        },
+      );
     },
     TIMEOUT,
   );

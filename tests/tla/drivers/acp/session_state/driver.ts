@@ -200,7 +200,7 @@ function git(...args: string[]): string {
 }
 
 async function main() {
-  if (!existsSync(binary)) throw new Error(`missing ${binary}; run zig build first or set FX_BIN`);
+  if (!existsSync(binary)) throw new Error(`missing ${binary}; run zig build first or set FX_TLA_BIN`);
   const model = argValue("--model") ?? "today";
   if (model !== "today" && model !== "rules") throw new Error(`--model must be today or rules, not ${model}`);
   const rules = model === "rules";

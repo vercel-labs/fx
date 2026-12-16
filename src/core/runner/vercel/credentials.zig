@@ -4,7 +4,10 @@
 //! pass fakes. Only `disk` touches the disk.
 
 const std = @import("std");
+const fmt_rt = @import("../../shared/fmt_rt.zig");
 const io_mod = @import("../../shared/io.zig");
+const secret = @import("../../auth/secret.zig");
+const testing_fifo = @import("../../shared/testing_fifo.zig");
 
 /// The largest auth.json read (R3.7). The Vercel CLI writes a few hundred bytes.
 pub const max_auth_file_bytes: usize = 64 * 1024;
@@ -29,6 +32,12 @@ pub const Token = struct {
 
     pub fn bytes(self: Token) []const u8 {
         return self.value;
+    }
+
+    /// Wipes and frees a token that `load` copied onto `arena`. The arena gives its
+    /// blocks back as they are, so its owner wipes the token first (R4.8).
+    pub fn wipe(self: Token, arena: std.mem.Allocator) void {
+        secret.zeroAndFree(arena, @constCast(self.value));
     }
 
     pub fn format(self: Token, writer: *std.Io.Writer) std.Io.Writer.Error!void {
@@ -66,6 +75,8 @@ pub const Files = struct {
 };
 
 /// Where one trace line goes. A line names the step and the outcome only (U12).
+/// `line` may be called from more than one thread at once, as a stop's kill
+/// and the run it stops are (`exec.sendKill`), so a sink takes its own lock.
 pub const Trace = struct {
     context: ?*anyopaque,
     line: *const fn (context: ?*anyopaque, text: []const u8) void,
@@ -90,12 +101,13 @@ fn readDisk(context: ?*anyopaque, arena: std.mem.Allocator, path: []const u8) st
     _ = context;
     if (!std.Io.Dir.path.isAbsolute(path)) return .unreadable;
     const io = io_mod.getIo();
-    var file = std.Io.Dir.openFileAbsolute(io, path, .{}) catch |err| switch (err) {
+    // A FIFO or other non-regular file is refused without a wait, and reads as unreadable (R3.1).
+    var file = io_mod.openExistingReadOnlyRegularFile(std.Io.Dir.cwd(), path, .follow) catch |err| switch (err) {
         error.FileNotFound => return .absent,
         else => return .unreadable,
     };
     defer file.close(io);
-    const bytes = io_mod.readFileToEnd(arena, &file, max_auth_file_bytes) catch |err| switch (err) {
+    const bytes = io_mod.readFileToEnd(arena, &file, max_auth_file_bytes + 1) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return .unreadable,
     };
@@ -107,10 +119,17 @@ fn readDisk(context: ?*anyopaque, arena: std.mem.Allocator, path: []const u8) st
 /// empty or not visible ASCII, and an `expiresAt` that is neither absent,
 /// null, nor a JSON integer all give `missing`. An absent or null `expiresAt`
 /// skips the expiry check. A token expires when `expiresAt` is not later than
-/// `now_unix_s + expiry_margin_s`. The token's bytes are owned by `arena`.
+/// `now_unix_s + expiry_margin_s`. The token is a copy on `arena`, which the
+/// caller frees with `Token.wipe`.
 pub fn parseAuthJson(arena: std.mem.Allocator, bytes: []const u8, now_unix_s: i64) std.mem.Allocator.Error!AuthResult {
     if (bytes.len > max_auth_file_bytes) return .missing;
-    const root = std.json.parseFromSliceLeaky(std.json.Value, arena, bytes, .{}) catch |err| switch (err) {
+    // The parse decodes the token, even one the file only escapes, and `arena`
+    // gives its blocks back unwiped, so the parse runs on a scratch arena that is
+    // wiped before its blocks go back (R4.8).
+    var wiping: secret.Wiping = .init(arena);
+    var scratch: std.heap.ArenaAllocator = .init(wiping.allocator());
+    defer scratch.deinit();
+    const root = std.json.parseFromSliceLeaky(std.json.Value, scratch.allocator(), bytes, .{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return .missing,
     };
@@ -131,7 +150,7 @@ pub fn parseAuthJson(arena: std.mem.Allocator, bytes: []const u8, now_unix_s: i6
     if (expires_at) |value| {
         if (value <= now_unix_s +| expiry_margin_s) return .expired;
     }
-    return .{ .token = .{ .value = token } };
+    return .{ .token = .{ .value = try arena.dupe(u8, token) } };
 }
 
 /// A token that can go into an HTTP header: non-empty, short, and visible
@@ -147,7 +166,8 @@ fn usableToken(token: []const u8) bool {
 /// The login order of R2. A set, non-empty `VERCEL_TOKEN` wins with no expiry
 /// check. Otherwise the first auth.json that exists decides, and a file that
 /// exists but is broken does not fall through to the next path. The macOS path
-/// is tried only on macOS.
+/// is tried only on macOS. The token is a copy on `arena`, from either source,
+/// and the caller frees it with `Token.wipe`.
 pub fn load(
     arena: std.mem.Allocator,
     env: Env,
@@ -158,13 +178,16 @@ pub fn load(
 ) std.mem.Allocator.Error!AuthResult {
     if (env.vercel_token) |value| {
         if (value.len != 0) {
-            const result: AuthResult = if (usableToken(value)) .{ .token = .{ .value = value } } else .missing;
+            const result: AuthResult = if (usableToken(value)) .{ .token = .{ .value = try arena.dupe(u8, value) } } else .missing;
             traceOutcome(trace, "env", result);
             return result;
         }
     }
 
-    const chosen = try chooseAuthFile(arena, env, os, files);
+    var wiping: secret.Wiping = .init(arena);
+    var scratch: std.heap.ArenaAllocator = .init(wiping.allocator());
+    defer scratch.deinit();
+    const chosen = try chooseAuthFile(arena, scratch.allocator(), env, os, files);
     switch (chosen.read) {
         .absent => {
             traceOutcome(trace, "none", .missing);
@@ -190,10 +213,12 @@ const ChosenAuth = struct {
     read: FileRead,
 };
 
-fn chooseAuthFile(arena: std.mem.Allocator, env: Env, os: std.Target.Os.Tag, files: Files) std.mem.Allocator.Error!ChosenAuth {
+/// The folder is on `arena`. The file's bytes hold the token, so they are read
+/// onto `wiped`, an arena that is wiped before it gives its blocks back (R4.8).
+fn chooseAuthFile(arena: std.mem.Allocator, wiped: std.mem.Allocator, env: Env, os: std.Target.Os.Tag, files: Files) std.mem.Allocator.Error!ChosenAuth {
     for (try authFolders(arena, env, os)) |folder| {
         const path = try std.Io.Dir.path.join(arena, &.{ folder, auth_file });
-        switch (try files.read(files.context, arena, path)) {
+        switch (try files.read(files.context, wiped, path)) {
             .absent => continue,
             .unreadable => return .{ .folder = folder, .read = .unreadable },
             .bytes => |bytes| return .{ .folder = folder, .read = .{ .bytes = bytes } },
@@ -230,10 +255,16 @@ pub fn loadCliTeamId(arena: std.mem.Allocator, env: Env, os: std.Target.Os.Tag, 
     if (env.vercel_token) |value| {
         if (value.len != 0) return null;
     }
-    const chosen = try chooseAuthFile(arena, env, os, files);
-    if (chosen.read == .absent) return null;
+    const folder = folder: {
+        var wiping: secret.Wiping = .init(arena);
+        var scratch: std.heap.ArenaAllocator = .init(wiping.allocator());
+        defer scratch.deinit();
+        const chosen = try chooseAuthFile(arena, scratch.allocator(), env, os, files);
+        if (chosen.read == .absent) return null;
+        break :folder chosen.folder;
+    };
 
-    const path = try std.Io.Dir.path.join(arena, &.{ chosen.folder, config_file });
+    const path = try std.Io.Dir.path.join(arena, &.{ folder, config_file });
     const bytes = switch (try files.read(files.context, arena, path)) {
         .absent => return null,
         .unreadable => {
@@ -295,14 +326,14 @@ fn parseCliConfig(arena: std.mem.Allocator, bytes: []const u8) std.mem.Allocator
 /// reason, never the file's value or path (R4.8).
 fn traceTeamRejection(trace: Trace, reason: TeamRejection) void {
     var buffer: [128]u8 = undefined;
-    const text = std.mem.print(&buffer, "vercel cli team: config.json rejected, reason {s}", .{@tagName(reason)}) catch return;
+    const text = fmt_rt.bufPrint(&buffer, "vercel cli team: config.json rejected, reason {s}", .{@tagName(reason)}) catch return;
     trace.write(text);
 }
 
 /// One trace line: the source and the outcome. Never the token or a path.
 fn traceOutcome(trace: Trace, source: []const u8, result: AuthResult) void {
     var buffer: [128]u8 = undefined;
-    const text = std.mem.print(&buffer, "vercel login: source {s}, result {s}", .{ source, @tagName(result) }) catch return;
+    const text = fmt_rt.bufPrint(&buffer, "vercel login: source {s}, result {s}", .{ source, @tagName(result) }) catch return;
     trace.write(text);
 }
 
@@ -330,13 +361,19 @@ const FakeFiles = struct {
 };
 
 /// A trace sink that keeps every line, for tests that check what was written.
+/// Its writers may run on more than one thread (`Trace`); a test reads
+/// `captured` once they have ended.
 pub const CaptureTrace = struct {
     buffer: [2048]u8 = undefined,
     len: usize = 0,
     overflow: bool = false,
+    mutex: std.Io.Mutex = .init,
 
     fn record(context: ?*anyopaque, text: []const u8) void {
         const self: *CaptureTrace = @ptrCast(@alignCast(context.?));
+        const io = io_mod.getIo();
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
         if (self.len + text.len + 1 > self.buffer.len) {
             self.overflow = true;
             return;
@@ -510,6 +547,129 @@ test "disk reads an absolute auth file and refuses a relative path" {
     const read = try disk.read(null, arena, path);
     try std.testing.expectEqualStrings("{\"token\":\"vca_disk\"}", read.bytes);
     try std.testing.expect((try disk.read(null, arena, "relative/auth.json")) == .unreadable);
+}
+
+test "FXC-2736: disk reads a regular auth file through the regular-file helper" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try tmp.dir.writeFile(io_mod.getIo(), .{ .sub_path = "auth.json", .data = "{\"token\":\"vca_regular\"}" });
+    const dir_path = try io_mod.dirRealpathAlloc(arena, tmp.dir, ".");
+    const path = try std.Io.Dir.path.join(arena, &.{ dir_path, "auth.json" });
+    const read = try disk.read(null, arena, path);
+    try std.testing.expect(read == .bytes);
+    try std.testing.expectEqualStrings("{\"token\":\"vca_regular\"}", read.bytes);
+}
+
+test "FXC-2736: disk refuses a FIFO auth file at once, as an unreadable file, and never waits for a writer" {
+    if (comptime @import("builtin").target.os.tag == .windows or @import("builtin").target.os.tag == .wasi) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const dir_path = try io_mod.dirRealpathAlloc(arena, tmp.dir, ".");
+    const path = try std.Io.Dir.path.join(arena, &.{ dir_path, "auth.json" });
+    const path_z = try arena.dupeSentinel(u8, path, 0);
+    try testing_fifo.makeFifo(path_z.ptr);
+
+    var guard: testing_fifo.WriterGuard = .{};
+    try guard.start(path_z.ptr);
+    defer guard.finish();
+    const read = try disk.read(null, arena, path);
+    if (guard.fired.load(.seq_cst)) return error.FifoOpenBlocked;
+    try std.testing.expect(read == .unreadable);
+}
+
+const wipe_probe = "vca_fake_wipe_probe_3485";
+// The same token with its first letter JSON-escaped: the file's bytes never hold it, only
+// the parse that decodes it and the copy that `load` returns.
+const wipe_probe_escaped = "\\u0076" ++ wipe_probe[1..];
+
+/// Makes `data` the auth.json under `~/.local/share` of `dir`.
+fn writeAuthJsonIn(dir: std.Io.Dir, data: []const u8) !void {
+    try dir.createDirPath(io_mod.getIo(), ".local/share/com.vercel.cli");
+    try dir.writeFile(io_mod.getIo(), .{ .sub_path = ".local/share/com.vercel.cli/auth.json", .data = data });
+}
+
+test "load reads the token and its expiry from an auth.json on disk, plain and escaped" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const env: Env = .{ .home = try io_mod.dirRealpathAlloc(arena, tmp.dir, ".") };
+    const cases = [_]struct { data: []const u8, expired: bool }{
+        .{ .data = "{\"token\":\"" ++ wipe_probe ++ "\",\"expiresAt\":1800000061}", .expired = false },
+        .{ .data = "{\"token\":\"" ++ wipe_probe_escaped ++ "\",\"expiresAt\":1800000061}", .expired = false },
+        .{ .data = "{\"token\":\"" ++ wipe_probe_escaped ++ "\"}", .expired = false },
+        .{ .data = "{\"token\":\"" ++ wipe_probe_escaped ++ "\",\"expiresAt\":1800000060}", .expired = true },
+    };
+    for (cases) |case| {
+        try writeAuthJsonIn(tmp.dir, case.data);
+        const result = try load(arena, env, .linux, disk, discard_trace, test_now);
+        if (case.expired) {
+            try std.testing.expect(result == .expired);
+        } else {
+            try std.testing.expectEqualStrings(wipe_probe, result.token.bytes());
+        }
+    }
+}
+
+// This runs in ReleaseFast too, where a free does not overwrite a block, so a copy of the
+// token that the arena gives back unwiped stays in the scanned block (R4.8).
+test "load of an auth.json that fails its check, and loadCliTeamId, leave no copy of its token in the arena" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cases = [_][]const u8{
+        "{\"token\":\"" ++ wipe_probe ++ "\",\"expiresAt\":1}",
+        "{\"token\":\"" ++ wipe_probe_escaped ++ "\",\"expiresAt\":1}",
+        "{\"token\":\"" ++ wipe_probe_escaped ++ "\",\"expiresAt\":true}",
+        "{\"token\":\"" ++ wipe_probe_escaped ++ "\"",
+    };
+    for (cases) |data| {
+        try writeAuthJsonIn(tmp.dir, data);
+        var scan: @import("../../shared/testing_allocator.zig").ReleaseScan = .{ .needle = wipe_probe };
+        var arena_state = std.heap.ArenaAllocator.init(scan.allocator());
+        const arena = arena_state.allocator();
+        const env: Env = .{ .home = try io_mod.dirRealpathAlloc(arena, tmp.dir, ".") };
+        const result = try load(arena, env, .linux, disk, discard_trace, test_now);
+        const team = try loadCliTeamId(arena, env, .linux, disk, discard_trace);
+        const refused = result != .token and team == null;
+        arena_state.deinit();
+
+        try std.testing.expect(refused);
+        try scan.expectWiped();
+    }
+}
+
+test "the token load returns is its own copy: its wipe leaves no copy in the arena, and VERCEL_TOKEN's value whole" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    inline for (.{ wipe_probe, wipe_probe_escaped }) |written| {
+        try writeAuthJsonIn(tmp.dir, "{\"token\":\"" ++ written ++ "\",\"expiresAt\":1900000000}");
+        var scan: @import("../../shared/testing_allocator.zig").ReleaseScan = .{ .needle = wipe_probe };
+        var arena_state = std.heap.ArenaAllocator.init(scan.allocator());
+        const arena = arena_state.allocator();
+        const env: Env = .{ .home = try io_mod.dirRealpathAlloc(arena, tmp.dir, ".") };
+        const result = try load(arena, env, .linux, disk, discard_trace, test_now);
+        const read = result == .token and std.mem.eql(u8, wipe_probe, result.token.bytes());
+        if (result == .token) result.token.wipe(arena);
+        arena_state.deinit();
+
+        try std.testing.expect(read);
+        try scan.expectWiped();
+    }
+
+    var env_token: [wipe_probe.len]u8 = wipe_probe.*;
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const from_env = try load(arena_state.allocator(), .{ .vercel_token = &env_token, .home = test_home }, .linux, disk, discard_trace, test_now);
+    try std.testing.expectEqualStrings(wipe_probe, from_env.token.bytes());
+    from_env.token.wipe(arena_state.allocator());
+    try std.testing.expectEqualStrings(wipe_probe, &env_token);
 }
 
 const probe_team = "team_fake_probe_7Q2";
@@ -717,18 +877,24 @@ fn fuzzAuthJson(_: void, smith: *std.testing.Smith) !void {
 }
 
 test "auth.json parses to one of three results, and a token equals its JSON string, on fuzzed bytes" {
-    try std.testing.fuzz({}, fuzzAuthJson, .{
-        .corpus = &(@import("fuzz_seed").slices(.{
-            "{\"token\":\"vca_fake_example_token\",\"expiresAt\":1900000000}",
-            "{\"token\":\"vca_fake_example_token\"}",
-            "{\"token\":\"\"}",
-            "{\"token\":1}",
-            "{\"token\":\"vca_fake\",\"expiresAt\":\"1900000000\"}",
-            "{\"token\":\"\\u0061bc\",\"expiresAt\":1900000000}",
-            "[]",
-            "",
-        }) ++ @import("fuzz_corpus").vercel_auth_json.*),
-    });
+    // Each body read at 0, at the second the 1900000000 expiry is inside the margin, and a second before.
+    const tails: []const []const @import("fuzz_seed").Read = &.{ &.{}, &.{comptime @import("fuzz_seed").value(i64, 1_900_000_000 - expiry_margin_s)}, &.{comptime @import("fuzz_seed").value(i64, 1_900_000_000 - expiry_margin_s - 1)} };
+    const seeds = @import("fuzz_seed").slicesThen(.{
+        "{\"token\":\"vca_fake_example_token\",\"expiresAt\":1900000000}",
+        "{\"token\":\"vca_fake_example_token\"}",
+        "{\"token\":\"\"}",
+        "{\"token\":1}",
+        "{\"token\":\"vca_fake\",\"expiresAt\":\"1900000000\"}",
+        "{\"token\":\"\\u0061bc\",\"expiresAt\":1900000000}",
+        "[]",
+        "",
+    }, tails);
+    try @import("fuzz_seed").expectSeedsReadWhole({}, fuzzAuthJson, &seeds);
+    try std.testing.fuzz({}, fuzzAuthJson, .{ .corpus = &(seeds ++ @import("fuzz_corpus").vercel_auth_json.*) });
+}
+
+test "every saved input of the vercel_auth_json fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").vercel_auth_json, max_auth_file_bytes);
 }
 
 /// The fuzz oracle for config.json: the same rules, written again from the standard parser.
@@ -778,4 +944,27 @@ test "config.json gives a team id or none, and a team id is non-empty, bounded, 
             "",
         }) ++ @import("fuzz_corpus").vercel_cli_config.*),
     });
+}
+
+test "every saved input of the vercel_cli_config fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").vercel_cli_config, max_cli_config_bytes);
+}
+
+test "disk reads an auth file of exactly max_auth_file_bytes" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const head = "{\"token\":\"vca_full\"}";
+    const full = try arena.alloc(u8, max_auth_file_bytes);
+    @memcpy(full[0..head.len], head);
+    @memset(full[head.len..], ' ');
+    try tmp.dir.writeFile(io_mod.getIo(), .{ .sub_path = "auth.json", .data = full });
+    const dir_path = try io_mod.dirRealpathAlloc(arena, tmp.dir, ".");
+    const path = try std.Io.Dir.path.join(arena, &.{ dir_path, "auth.json" });
+    const read = try disk.read(null, arena, path);
+    try std.testing.expect(read == .bytes);
+    try std.testing.expectEqual(max_auth_file_bytes, read.bytes.len);
+    try std.testing.expect((try parseAuthJson(arena, read.bytes, test_now)) != .missing);
 }

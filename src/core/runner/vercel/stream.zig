@@ -209,8 +209,9 @@ pub const Stream = struct {
         self.watch.stop();
         alloc.destroy(self.watch);
         self.opened.deinit();
-        alloc.free(self.line_buffer);
-        alloc.free(self.transfer);
+        // Both hold the answer's last bytes, and an answer can quote the token the request sent.
+        secret.zeroAndFree(alloc, self.line_buffer);
+        secret.zeroAndFree(alloc, self.transfer);
         alloc.destroy(self);
     }
 
@@ -318,7 +319,7 @@ fn openCall(
     const url = transport.requestUrl(alloc, base, call.path) catch |err| return mapTransport(err);
     defer alloc.free(url);
     const uri = std.Uri.parse(url) catch return error.InvalidPath;
-    const authorization = try alloc.print("Bearer {s}", .{transport.bearerToken(base, real)});
+    const authorization = try secret.allocPrint(alloc, "Bearer {s}", .{transport.bearerToken(base, real)});
     defer secret.zeroAndFree(alloc, authorization);
 
     var connect: Connect = .{
@@ -328,10 +329,9 @@ fn openCall(
         .authorization = authorization,
         .call = call,
     };
-    const connect_deadline = std.Io.Clock.Timestamp.fromNow(io_mod.getIo(), .{
-        .clock = .awake,
-        .raw = .fromMilliseconds(call.limits.connect_ms),
-    });
+    // One total deadline, taken at the call's start, bounds the connect and the stream after it (V11).
+    const total_deadline = totalDeadline(call.limits.total_ms);
+    const connect_deadline = connectDeadline(call.limits.connect_ms, total_deadline);
     var connected = gateway_client.runBoundedHttpOperation(Connected, alloc, cancel, connect_deadline, &connect) catch |err| {
         return mapConnect(err);
     };
@@ -368,7 +368,7 @@ fn openCall(
     stream.* = .{
         .alloc = alloc,
         .cancel = cancel,
-        .total_deadline = totalDeadline(call.limits.total_ms),
+        .total_deadline = total_deadline,
         .opened = connected.opened,
         .watch = watch,
         .line_buffer = line_buffer,
@@ -392,22 +392,33 @@ pub fn callBuffered(
 ) StreamError!transport.Response {
     const stream = try open(alloc, cancel, base, real, trace, call);
     defer stream.close();
+    // A refusal can quote the token the request sent, so every block the body's growth gives back is wiped.
+    var wiping: secret.Wiping = .init(alloc);
+    const wiped = wiping.allocator();
     var body: std.ArrayList(u8) = .empty;
-    errdefer body.deinit(alloc);
+    errdefer body.deinit(wiped);
     var chunk: [read_chunk_bytes]u8 = undefined;
+    defer std.crypto.secureZero(u8, &chunk);
     while (true) {
         const count = try stream.read(&chunk);
         if (count == 0) break;
         if (body.items.len + count > transport.max_response_bytes) return error.BodyTooLarge;
-        try body.appendSlice(alloc, chunk[0..count]);
+        try body.appendSlice(wiped, chunk[0..count]);
     }
     try stream.finish();
-    return .{ .status = stream.status, .body = try body.toOwnedSlice(alloc) };
+    return .{ .status = stream.status, .body = try body.toOwnedSlice(wiped) };
 }
 
 fn totalDeadline(total_ms: i64) ?std.Io.Clock.Timestamp {
     if (total_ms == no_limit_ms) return null;
     return std.Io.Clock.Timestamp.fromNow(io_mod.getIo(), .{ .clock = .awake, .raw = .fromMilliseconds(total_ms) });
+}
+
+/// The connect's own limit from now, or the call's total deadline when that comes first (V11).
+fn connectDeadline(connect_ms: i64, total_deadline: ?std.Io.Clock.Timestamp) std.Io.Clock.Timestamp {
+    const own = std.Io.Clock.Timestamp.fromNow(io_mod.getIo(), .{ .clock = .awake, .raw = .fromMilliseconds(connect_ms) });
+    const total = total_deadline orelse return own;
+    return if (std.Io.Clock.Timestamp.compare(total, .lt, own)) total else own;
 }
 
 const Connected = struct {
@@ -425,6 +436,19 @@ const ConnectHook = if (builtin.is_test) struct {
     var opener: ?*const fn (*Connect) anyerror!Connected = null;
 } else struct {};
 
+/// Tests only: from `begin` to `end`, every connect waits until its connect limit ends it, as a peer
+/// that never answers does, so a test in another file can bound a call by its connect limit (V11).
+/// Product builds have neither.
+pub const connect_hold = if (builtin.is_test) struct {
+    pub fn begin() void {
+        ConnectHook.opener = &holdUntilLimit;
+    }
+
+    pub fn end() void {
+        ConnectHook.opener = null;
+    }
+} else struct {};
+
 /// Connects under the connect limit. The connection opens on an open job
 /// (`openRequestOnJob`): the job owns its client, and when this operation is
 /// cancelled at the limit, the job walks away on its own. Nothing of this
@@ -440,6 +464,10 @@ const Connect = struct {
         if (comptime builtin.is_test) {
             if (ConnectHook.opener) |opener| return opener(self);
         }
+        return self.openRequest();
+    }
+
+    fn openRequest(self: *Connect) anyerror!Connected {
         const opened = try gateway_client.openRequestOnJob(self.method, self.uri, .{
             .headers = .{
                 .accept_encoding = .omit,
@@ -642,6 +670,12 @@ fn boundTask(ns: u64) void {
 fn boundedFiller(io: std.Io, address: *const std.Io.net.IpAddress) !?std.Io.net.Stream {
     var buffer: [2]FillerEvent = undefined;
     var select: std.Io.Select(FillerEvent) = .init(io, &buffer);
+    // The tasks borrow `address` and this stack: a start that fails after the
+    // first one leaves nothing running against them.
+    errdefer while (select.cancel()) |item| switch (item) {
+        .connected => |late| if (late) |s| s.close(io) else |_| {},
+        .bound => {},
+    };
     try select.concurrent(.connected, connectTask, .{ io, address });
     try select.concurrent(.bound, boundTask, .{filler_bound_ns});
     const first = try select.await();
@@ -1224,6 +1258,70 @@ test "a buffered call past its total limit ends as Timeout, and its trace names 
     try std.testing.expect(std.mem.find(u8, capture.captured(), token_text) == null);
 }
 
+/// How long `connectLate` holds a connect before it connects for real (V11).
+const late_connect_ms: i64 = 800;
+/// How far past its total limit a call in the two tests below may end (V11). Less than `late_connect_ms`, so
+/// a total limit that starts only after the connect fails the bound, and less than the time from the total
+/// limit to a held connect's own limit, so a connect that the total limit does not end fails it too.
+const total_limit_slack_ms: i64 = 500;
+
+/// Fails unless a call that took `elapsed` ms ended at its `total_ms` limit, within the slack (V11).
+fn expectEndedAtTotal(elapsed: i64, total_ms: i64) !void {
+    if (elapsed >= total_ms and elapsed < total_ms + total_limit_slack_ms) return;
+    std.debug.print("the call ended after {d} ms, not within {d} ms of its {d} ms total limit\n", .{ elapsed, total_limit_slack_ms, total_ms });
+    return error.TestUnexpectedResult;
+}
+
+/// Connects for real `late_connect_ms` after the call began, as a slow network does (V11). The delay is the
+/// fault under test, so this fake sleeps on purpose: no event comes from a network that is only slow.
+fn connectLate(connect: *Connect) anyerror!Connected {
+    io_mod.sleep(@intCast(late_connect_ms * std.time.ns_per_ms));
+    return connect.openRequest();
+}
+
+test "a call's total limit counts its connect: a late connect and a held head end at total_ms (V11)" {
+    ConnectHook.opener = &connectLate;
+    defer ConnectHook.opener = null;
+    var server: test_server.Server = .{ .replies = &.{.{ .mode = .hold }} };
+    try server.listen();
+    try server.start();
+    defer server.close();
+    var buffer: [64]u8 = undefined;
+    const base = try loopbackBase(&buffer, server.port());
+    var cancel = std.atomic.Value(bool).init(false);
+    var capture: credentials.CaptureTrace = .{};
+    const total_ms: i64 = 1_200;
+    const started = io_mod.milliTimestamp();
+    try std.testing.expectError(error.Timeout, open(std.testing.allocator, &cancel, base, .{ .value = token_text }, capture.trace(), .{
+        .step = "late",
+        .method = .GET,
+        .path = "/v2/user",
+        .limits = .{ .connect_ms = 2 * total_ms, .total_ms = total_ms },
+    }));
+    try expectEndedAtTotal(io_mod.milliTimestamp() - started, total_ms);
+    try std.testing.expect(std.mem.find(u8, capture.captured(), "step late, failed Timeout") != null);
+}
+
+test "a call's total limit ends a connect that would outlast it, before the connect's own limit (V11)" {
+    ConnectHook.opener = &holdUntilLimit;
+    defer ConnectHook.opener = null;
+    var buffer: [64]u8 = undefined;
+    const base = try loopbackBase(&buffer, 9);
+    var cancel = std.atomic.Value(bool).init(false);
+    var capture: credentials.CaptureTrace = .{};
+    const total_ms: i64 = 1_200;
+    const started = io_mod.milliTimestamp();
+    // Only a deadline ends this connect, and its own limit comes at twice the total limit.
+    try std.testing.expectError(error.ConnectTimeout, open(std.testing.allocator, &cancel, base, .{ .value = token_text }, capture.trace(), .{
+        .step = "slow",
+        .method = .GET,
+        .path = "/v2/user",
+        .limits = .{ .connect_ms = 2 * total_ms, .total_ms = total_ms },
+    }));
+    try expectEndedAtTotal(io_mod.milliTimestamp() - started, total_ms);
+    try std.testing.expect(std.mem.find(u8, capture.captured(), "step slow, failed ConnectTimeout") != null);
+}
+
 test "a buffered call returns its status and body, and the wire carries the test token, never the real one (AC-30)" {
     var server: test_server.Server = .{ .replies = &.{.{ .body = "{\"ok\":true}" }} };
     try server.listen();
@@ -1248,4 +1346,60 @@ test "a buffered call returns its status and body, and the wire carries the test
     try std.testing.expect(std.mem.find(u8, wire, token_text) == null);
     try std.testing.expect(std.mem.find(u8, capture.captured(), "vercel request: step user, status 200") != null);
     try std.testing.expect(std.mem.find(u8, capture.captured(), token_text) == null);
+}
+
+const testing_allocator = @import("../../shared/testing_allocator.zig");
+
+test "a buffered call's Authorization value gives back no block that holds the token" {
+    // The value grows as it is built, and each block the growth gives back
+    // by realloc shows in every build mode.
+    var server: test_server.Server = .{ .replies = &.{.{ .body = "{}" }} };
+    try server.listen();
+    defer server.close();
+    try server.start();
+    var buffer: [64]u8 = undefined;
+    const base = try loopbackBase(&buffer, server.port());
+    var cancel = std.atomic.Value(bool).init(false);
+    var capture: credentials.CaptureTrace = .{};
+    // While the override is honored, the call carries the test token.
+    var scan: testing_allocator.ReleaseScan = .{ .needle = transport.test_token };
+    const response = try callBuffered(scan.allocator(), &cancel, base, .{ .value = token_text }, capture.trace(), .{
+        .step = "user",
+        .method = .GET,
+        .path = "/v2/user",
+    });
+    response.deinit(scan.allocator());
+
+    server.close();
+    try std.testing.expect(std.mem.find(u8, server.head(0), "Bearer " ++ transport.test_token) != null);
+    try scan.expectWiped();
+}
+
+test "a buffered refusal that quotes the token is read and freed wiped" {
+    // The body's growth gives back blocks by realloc, which shows in every
+    // build mode. Safe build modes overwrite every block `free` gives back, so
+    // the wipe of the stream's read buffer shows only in ReleaseFast and
+    // ReleaseSmall builds.
+    const filler: [10_000]u8 = @splat('x');
+    const refusal = "{\"error\":{\"code\":\"forbidden\",\"message\":\"invalid token " ++ transport.test_token ++ "\",\"detail\":\"" ++ filler[0..] ++ "\"}}";
+    var server: test_server.Server = .{ .replies = &.{.{ .status = "403 Forbidden", .body = refusal }} };
+    try server.listen();
+    defer server.close();
+    try server.start();
+    var buffer: [64]u8 = undefined;
+    const base = try loopbackBase(&buffer, server.port());
+    var cancel = std.atomic.Value(bool).init(false);
+    var capture: credentials.CaptureTrace = .{};
+    var scan: testing_allocator.ReleaseScan = .{ .needle = transport.test_token };
+    const response = try callBuffered(scan.allocator(), &cancel, base, .{ .value = token_text }, capture.trace(), .{
+        .step = "user",
+        .method = .GET,
+        .path = "/v2/user",
+    });
+    const read_whole = std.mem.eql(u8, refusal, response.body);
+    response.deinit(scan.allocator());
+
+    try std.testing.expectEqual(@as(u16, 403), response.status);
+    try std.testing.expect(read_whole);
+    try scan.expectWiped();
 }

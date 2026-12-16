@@ -45,7 +45,9 @@ pub const Event = union(enum) {
         usage: ?types.ToolUsage = null,
     },
     /// Accepted into the engine's conversation, not a durable-write receipt.
-    tool_result: struct { call: types.ToolCall, output: []const u8, status: types.PersistedToolStatus },
+    /// `output` is what the model reads; `hook_replaced` says a PostToolUse
+    /// hook replaced the tool's own output with it.
+    tool_result: struct { call: types.ToolCall, output: []const u8, status: types.PersistedToolStatus, hook_replaced: bool },
     /// The whole permission evaluation, not necessarily a human wait.
     permission_start: types.ToolCall,
     permission_end: struct { call: types.ToolCall, decision: ?types.ToolPermissionDecision = null, error_name: ?[]const u8 = null },

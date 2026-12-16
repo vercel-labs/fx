@@ -15,7 +15,7 @@
 //   bun tests/tla/drivers/agents_menu/row-order.ts [--seed 1] [--runs 3] [--subs alpha,beta,gamma]
 //       [--watch-ms 2500] [--quiet-ms 600]
 //
-// FX_BIN picks the binary. The seed of every run is printed; `--seed S --runs 1`
+// FX_TLA_BIN picks the binary. The seed of every run is printed; `--seed S --runs 1`
 // replays one. TLC's log, TraceRowData.tla, and each run's frame log stay in
 // the printed folder.
 import { appendFileSync, mkdirSync, writeFileSync } from "node:fs";

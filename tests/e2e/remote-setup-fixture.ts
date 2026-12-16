@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { runTeardownSync } from "../evals/eval-helpers";
 import { type FakeVercelApi, type FakeVercelUser, startFakeVercelApi } from "./fixtures/fake-vercel-api";
 
 // The built-in runner's login and in-chat setup, for the sandbox tests.
@@ -111,34 +112,49 @@ export function startRemoteSetupFixture(
   const teams = options.teams ?? [fakeTeam];
   const user = options.user ?? fakeUser;
   const privateRoot = mkdtempSync(join(tmpdir(), "fx-remote-setup-"));
-  const api = startFakeVercelApi({
-    users: { [fakeApiToken]: user },
-    teams: teams.map(({ id, slug, name }) => ({ id, slug, name })),
-    projects: Object.fromEntries(teams.map((team) => [team.id, team.projects])),
-    privateRoot,
-    macRoots: options.macRoots,
-    padding: options.padding,
-    testToken: fakeApiToken,
-  });
-  const remoteFor = (team: SetupTeam, project: SetupProject, userId = user.id) => ({
-    backend: "vercel",
-    team_id: team.id,
-    team_slug: team.slug,
-    project_id: project.id,
-    project_name: project.name,
-    user_id: userId,
-    confirmed_at: "2026-11-22T10:00:00Z",
-  });
-  return {
-    api,
-    env: { VERCEL_TOKEN: fakeLoginToken, FX_TEST_VERCEL_API_URL: api.url },
-    remoteFor,
-    remote: remoteFor(teams[0]!, teams[0]!.projects[0]!),
-    stop() {
-      api.stop();
-      rmSync(privateRoot, { recursive: true, force: true });
-    },
-  };
+  let api: FakeVercelApi | undefined;
+  try {
+    const activeApi = startFakeVercelApi({
+      users: { [fakeApiToken]: user },
+      teams: teams.map(({ id, slug, name }) => ({ id, slug, name })),
+      projects: Object.fromEntries(teams.map((team) => [team.id, team.projects])),
+      privateRoot,
+      macRoots: options.macRoots,
+      padding: options.padding,
+      testToken: fakeApiToken,
+    });
+    api = activeApi;
+    const remoteFor = (team: SetupTeam, project: SetupProject, userId = user.id) => ({
+      backend: "vercel",
+      team_id: team.id,
+      team_slug: team.slug,
+      project_id: project.id,
+      project_name: project.name,
+      user_id: userId,
+      confirmed_at: "2026-11-22T10:00:00Z",
+    });
+    return {
+      api: activeApi,
+      env: { VERCEL_TOKEN: fakeLoginToken, FX_TEST_VERCEL_API_URL: activeApi.url },
+      remoteFor,
+      remote: remoteFor(teams[0]!, teams[0]!.projects[0]!),
+      stop() {
+        runTeardownSync([
+          ["api.stop", () => activeApi.stop()],
+          ["rmSync(privateRoot)", () => rmSync(privateRoot, { recursive: true, force: true })],
+        ]);
+      },
+    };
+  } catch (err) {
+    runTeardownSync(
+      [
+        ["api.stop", () => api?.stop()],
+        ["rmSync(privateRoot)", () => rmSync(privateRoot, { recursive: true, force: true })],
+      ],
+      true,
+    );
+    throw err;
+  }
 }
 
 /**
@@ -146,11 +162,16 @@ export function startRemoteSetupFixture(
  * headers, so the proof is by status: the user check was answered, every
  * answer was a success (the fake signs in only the test token, so each
  * success carried it), no request was refused, and the login never appears.
+ * A planted setup fault answers after the fake's sign-in check, so a user
+ * check the test failed on purpose was signed in too.
  */
 export function expectRemoteLoginNeverSent(api: FakeVercelApi): void {
   const userChecks = api.log.filter((entry) => entry.route === "user");
   expect(userChecks.length).toBeGreaterThan(0);
-  expect(userChecks.map((entry) => entry.status)).toEqual(userChecks.map(() => 200));
+  const planted = (entry: (typeof userChecks)[number]) => entry.notes.some((note) => note.startsWith("fault: "));
+  expect(userChecks.filter((entry) => !planted(entry)).map((entry) => entry.status)).toEqual(
+    userChecks.filter((entry) => !planted(entry)).map(() => 200),
+  );
   expect(api.log.filter((entry) => entry.status === 401 || entry.status === 403)).toEqual([]);
   expect(JSON.stringify(api.log)).not.toContain(fakeLoginToken);
 }

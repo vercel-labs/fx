@@ -455,8 +455,9 @@ pub const Server = struct {
     pub fn deinit(r: *Server) void {
         if (r.instructions) |text| r.gpa.free(text);
         if (r.stdio) r.proc.deinit() else {
-            r.client.deinit();
+            // Its arenas free through the client's allocator.
             r.auth.deinit();
+            r.client.deinit();
         }
         for (r.outbox.items) |*k| k.arena.deinit();
         r.outbox.deinit(r.gpa);
@@ -473,6 +474,12 @@ pub const Server = struct {
 
     pub fn toolList(r: *const Server) *const tools.List {
         return &r.store.current;
+    }
+
+    /// fx accepted a tool list of this server at least once: `toolList` is one the server sent, kept across an idle
+    /// stop and a restart until the next one.
+    pub fn hasToolList(r: *const Server) bool {
+        return r.catalog.cache != .none;
     }
 
     /// How many tools of the list `toolList` returns fx left out, by reason; empty for a list that kept every tool and
@@ -565,6 +572,12 @@ pub const Server = struct {
         return if (r.stdio) r.proc.spawn_error else null;
     }
 
+    /// Why the last HTTP request never went out because its trusted roots
+    /// did not load, if it did not. The engine shows it in the server's status.
+    pub fn rootsError(r: *Server) ?anyerror {
+        return if (r.stdio) null else r.client.rootsError();
+    }
+
     /// Drops the link and everything on it: the process stops, or the
     /// session ends with a DELETE nobody waits for and detection starts over.
     /// The tool list stays until the next one; a sign-in stays too.
@@ -612,6 +625,16 @@ pub const Server = struct {
     pub fn revocationAnswer(r: *const Server) ?u16 {
         if (r.stdio) return null;
         return r.auth.revocationAnswer();
+    }
+
+    /// Why the login was lost, in the words an `auth_required` gives: the
+    /// refresh the token endpoint refused, else the 401 that refused the
+    /// token. Nothing for a stdio server, or a login dropped for no refusal,
+    /// as by a sign-out.
+    pub fn lostLogin(r: *const Server) @FieldType(Event, "auth_required") {
+        if (r.stdio) return .{ .step_up = false };
+        const refused = r.auth.lastRefusal();
+        return .{ .step_up = false, .refused = refused, .rejected = if (refused != null) null else r.auth.rejection() };
     }
 
     /// Writes the sign-in credential for the host to keep securely,
@@ -2086,6 +2109,7 @@ pub const Server = struct {
             errdefer arena.deinit();
             const a = arena.allocator();
             const copies = try a.alloc(std.http.Header, headers.len + 1);
+            // check_alloc_literals: `a` is `arena.allocator()`, the `std.heap.ArenaAllocator` declared above.
             for (headers, copies[0..headers.len]) |h, *c| c.* = .{ .name = try a.dupe(u8, h.name), .value = try a.dupe(u8, h.value) };
             try r.outbox.append(r.gpa, .{ .key = key, .method = method, .body = if (body) |b| try a.dupe(u8, b) else null, .headers = copies, .arena = arena });
         }

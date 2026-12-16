@@ -1,11 +1,9 @@
 const std = @import("std");
-const agents = @import("../../core/agents/agents.zig");
 const agent_runtime = @import("../../core/agent/agent_runtime.zig");
 const hooks = @import("../../core/hooks/hooks.zig");
 const notification_contract = @import("../../core/notifications/notification_contract.zig");
 const notification_sound = @import("../../core/notifications/sound.zig");
 const debug_trace = @import("../../core/shared/debug_trace.zig");
-const app_session_runtime = @import("../../core/app/app_session_runtime.zig");
 
 const Preferences = notification_contract.Preferences;
 const Kind = notification_contract.Kind;
@@ -158,14 +156,29 @@ fn Runtime(comptime App: type) type {
         }
 
         /// A run of turns, and the subagents they started, ends with one cue
-        /// once the work on screen is done.
+        /// once the whole run on screen is done, whichever of its agents the
+        /// person looks at.
         fn turnEndHeld(app: *App) bool {
             if (app.pacer.hasPending()) return true;
-            if (comptime !@hasDecl(App, "screenWorkGoing")) return false;
-            return app.screenWorkGoing();
+            if (comptime !@hasDecl(App, "runWorkGoing")) return false;
+            return app.runWorkGoing();
+        }
+
+        /// While any monitor still runs, fx goes on with the run when its
+        /// next event comes, so a turn that answered only monitors' events
+        /// ends without a cue. Once the last monitor has stopped, the turn of
+        /// its last event plays one.
+        fn monitorKeepsRunGoing(app: *App, notification: Notification) bool {
+            if (notification.kind != .turn_end or !notification.monitor_events_only) return false;
+            if (comptime !@hasDecl(App, "monitorsRunning")) return false;
+            return app.monitorsRunning();
         }
 
         pub fn queue(app: *App, notification: Notification) void {
+            if (monitorKeepsRunGoing(app, notification)) {
+                debug_trace.logf("notifications", "turn-end cue dropped reason=monitor_running", .{});
+                return;
+            }
             if (app.notifications.queue(notification, turnEndHeld(app))) {
                 app.shell.render_requests.request(.notification);
             }
@@ -251,7 +264,7 @@ fn Runtime(comptime App: type) type {
                 // Cancellation already plays the press cue; stay silent here.
                 .interrupted, .paused => return,
             };
-            enqueue(app, .{ .kind = .turn_end, .cue = cue });
+            enqueue(app, .{ .kind = .turn_end, .cue = cue, .monitor_events_only = input.monitor_events_only });
         }
 
         fn attentionRequiredHandler(
@@ -269,7 +282,8 @@ fn Runtime(comptime App: type) type {
         /// Queues a cue on the first slot's worker queue. Only interactive
         /// scopes, which are main's turns, are enabled, and the turn-end hook
         /// runs on the worker of the turn that ended. The main loop
-        /// still drains that queue after the first instance closes.
+        /// still drains that queue after the first instance closes
+        /// (`app_agents_runtime.zig` `handOnClosedFirstCues`).
         fn enqueue(app: *App, notification: Notification) void {
             app.main_agent.worker.pushEvent(std.heap.c_allocator, .{ .notification = notification }) catch |err| {
                 debug_trace.logf(

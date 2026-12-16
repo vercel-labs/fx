@@ -1,6 +1,7 @@
 const std = @import("std");
 
-const work_quota: usize = 4096;
+/// The units of work between two polls for input.
+pub const work_quota: usize = 4096;
 
 pub const BuildCheckpoint = struct {
     context: *anyopaque,
@@ -36,6 +37,20 @@ pub const BuildCheckpoint = struct {
         if (self.input_pending(self.context)) return error.InputPending;
     }
 };
+
+/// Hands the bytes a shared scan reads, such as
+/// `display_width.countedPrefixByWidthIgnoringAnsi`, to `checkpoint` as work.
+pub const Work = struct {
+    checkpoint: ?*BuildCheckpoint,
+
+    pub fn consume(self: Work, units: usize) error{InputPending}!void {
+        if (self.checkpoint) |active| try active.consume(units);
+    }
+};
+
+pub fn work(checkpoint: ?*BuildCheckpoint) Work {
+    return .{ .checkpoint = checkpoint };
+}
 
 pub fn tick(checkpoint: ?*BuildCheckpoint) !void {
     if (checkpoint) |active| try active.tick();

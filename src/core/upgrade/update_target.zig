@@ -1,9 +1,12 @@
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const text_utils = @import("../shared/text_utils.zig");
 
 const Allocator = std.mem.Allocator;
 
 pub const max_manifest_bytes: usize = 4096;
+/// The most bytes fx reads from a stable `latest.txt`.
+pub const max_latest_version_bytes: usize = 128;
 pub const max_version_bytes: usize = 32;
 pub const max_revision_bytes: usize = 64;
 pub const display_revision_bytes: usize = 7;
@@ -34,11 +37,11 @@ pub const CurrentBuild = struct {
     build: u32 = 0,
 
     pub fn writeVersionLabel(self: CurrentBuild, out: []u8) ![]const u8 {
-        if (self.channel != .dev) return std.mem.print(out, "{s}", .{self.version});
+        if (self.channel != .dev) return fmt_rt.bufPrint(out, "{s}", .{self.version});
         if (displayRevision(self.revision)) |rev| {
-            return std.mem.print(out, "{s}-{s} (dev)", .{ self.version, rev });
+            return fmt_rt.bufPrint(out, "{s}-{s} (dev)", .{ self.version, rev });
         }
-        return std.mem.print(out, "{s} (dev)", .{self.version});
+        return fmt_rt.bufPrint(out, "{s} (dev)", .{self.version});
     }
 };
 
@@ -99,7 +102,7 @@ pub const Target = union(Channel) {
         errdefer alloc.free(owned_version);
         const owned_revision = try alloc.dupe(u8, manifest_revision);
         errdefer alloc.free(owned_revision);
-        const artifact_ref = try alloc.print("dev/{s}", .{manifest_revision});
+        const artifact_ref = try fmt_rt.allocPrint(alloc, "dev/{s}", .{manifest_revision});
         return .{ .dev = .{
             .build = manifestBuildNumber(parsed.value.object.get("build")),
             .version = owned_version,
@@ -173,8 +176,8 @@ pub const Target = union(Channel) {
 
     pub fn writeDisplayLabel(self: Target, out: []u8) ![]const u8 {
         return switch (self) {
-            .stable => |stable| std.mem.print(out, "{s}", .{stable.version}),
-            .dev => |dev| std.mem.print(out, "dev {s}", .{shortRevision(dev.revision)}),
+            .stable => |stable| fmt_rt.bufPrint(out, "{s}", .{stable.version}),
+            .dev => |dev| fmt_rt.bufPrint(out, "dev {s}", .{shortRevision(dev.revision)}),
         };
     }
 };
@@ -414,9 +417,13 @@ test "a dev manifest keeps the largest u32 build number and ignores one past i64
     try std.testing.expectEqual(@as(u32, 0), past_i64.build());
 }
 
+/// The most bytes of an input that `fuzzDevManifest` reads. A saved input past it
+/// reads as empty.
+const dev_manifest_buffer_bytes = max_manifest_bytes + 64;
+
 fn fuzzDevManifest(_: void, smith: *std.testing.Smith) anyerror!void {
     const alloc = std.testing.allocator;
-    var buffer: [max_manifest_bytes + 64]u8 = undefined;
+    var buffer: [dev_manifest_buffer_bytes]u8 = undefined;
     const bytes = buffer[0..@intCast(smith.slice(&buffer))];
     var target = Target.parseDevManifest(alloc, bytes) catch |err| switch (err) {
         error.ManifestTooLarge => return std.testing.expect(bytes.len > max_manifest_bytes),
@@ -435,8 +442,7 @@ fn fuzzDevManifest(_: void, smith: *std.testing.Smith) anyerror!void {
 
 fn fuzzStableTarget(_: void, smith: *std.testing.Smith) anyerror!void {
     const alloc = std.testing.allocator;
-    // `latest.txt` is read with a 128-byte bound (`upgrade_helpers.zig`).
-    var buffer: [128]u8 = undefined;
+    var buffer: [max_latest_version_bytes]u8 = undefined;
     const bytes = buffer[0..@intCast(smith.slice(&buffer))];
     var target = Target.initStable(alloc, bytes) catch |err| switch (err) {
         error.InvalidVersion => return,
@@ -478,6 +484,10 @@ test "a stable latest.txt parses into a safe target or is refused on fuzzed byte
     });
 }
 
+test "every saved input of the stable_target fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").stable_target, max_latest_version_bytes);
+}
+
 test "a dev manifest parses into a safe target or is refused on fuzzed bytes" {
     try std.testing.fuzz({}, fuzzDevManifest, .{
         .corpus = &(@import("fuzz_seed").slices(.{
@@ -490,4 +500,8 @@ test "a dev manifest parses into a safe target or is refused on fuzzed bytes" {
             "\xff\x00{",
         }) ++ @import("fuzz_corpus").dev_manifest.*),
     });
+}
+
+test "every saved input of the dev_manifest fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").dev_manifest, dev_manifest_buffer_bytes);
 }

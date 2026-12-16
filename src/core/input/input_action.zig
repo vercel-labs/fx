@@ -69,8 +69,6 @@ pub const ShortcutAction = union(enum) {
 
 /// Typed result of UI-owned terminal escape decoding.
 pub const Action = union(enum) {
-    history_up,
-    history_down,
     cursor_up,
     cursor_down,
     cursor_left,
@@ -152,6 +150,19 @@ pub const TerminalInputIngress = struct {
     chord: ?shortcut_rules.Chord = null,
     interrupts_pending_text: bool = false,
     replay_byte_after_routing: ?u8 = null,
+    /// Bytes the decoder dropped with no event, such as an escape sequence
+    /// that its timeout cut short. A caller that counts dropped input counts
+    /// them too (R3.8).
+    discarded: Discarded = .none,
+
+    pub const Discarded = enum {
+        none,
+        /// Every byte since the last event.
+        all,
+        /// Every byte since the last event but the one just decoded, which
+        /// starts a new sequence.
+        before_byte,
+    };
 
     pub fn setEvent(self: *TerminalInputIngress, event: TerminalInputEvent) void {
         std.debug.assert(self.event == null);

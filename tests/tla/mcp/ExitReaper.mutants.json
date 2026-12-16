@@ -34,5 +34,11 @@
   "old": "    /\\ Running /\\ st[i] = \"zombie\" /\\ told[i]",
   "new": "    /\\ Running /\\ st[i] = \"zombie\"",
   "invariant": "NoStrayKill"
+ },
+ {
+  "description": "An interrupted exit wait counts a live server as reaped, so the helper drops it and a crash leaves it running",
+  "old": "Reap(i) ==\n    /\\ Running /\\ st[i] = \"zombie\" /\\ told[i]\n    /\\ st' = [st EXCEPT ![i] = \"reaped\"]",
+  "new": "Reap(i) ==\n    /\\ Running /\\ st[i] \\in {\"zombie\", \"alive\"} /\\ told[i]\n    /\\ st' = [st EXCEPT ![i] = IF st[i] = \"zombie\" THEN \"reaped\" ELSE \"alive\"]",
+  "property": "NoSurvivor"
  }
 ]
