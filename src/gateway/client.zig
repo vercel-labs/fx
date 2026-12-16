@@ -286,7 +286,7 @@ const max_sse_event_line_bytes: usize = 32 * 1024 * 1024;
 const e2e_gateway_chat_url_env = "FX_TEST_GATEWAY_CHAT_URL";
 const e2e_gateway_models_url_env = "FX_TEST_GATEWAY_MODELS_URL";
 const e2e_gateway_credits_url_env = "FX_TEST_GATEWAY_CREDITS_URL";
-const default_gateway_base_url = "https://ai-gateway.vercel.sh";
+const default_gateway_base_url = gateway_endpoint.public_origin;
 pub const vercel_ai_gateway_team_header = "x-vercel-ai-gateway-team";
 pub const vercel_gateway_extended_time_header = "x-vercel-gateway-extended-time";
 pub const vercel_gateway_extended_time_value = "true";
@@ -4002,14 +4002,15 @@ test "production response head wait accepts slow headers and still expires" {
 }
 
 fn resolveE2eGatewayUrl(env_name: []const u8, default_url: []const u8) ![]const u8 {
-    return selectE2eGatewayUrl(io_mod.getenv(env_name), default_url);
+    const selected = try selectE2eGatewayUrl(io_mod.getenv(env_name), default_url);
+    if (gateway_endpoint.requestFile() != null and !std.mem.eql(u8, selected, default_url)) return error.GatewayEndpointAddressConflict;
+    return selected;
 }
 
-/// Chat URL exactly as the request path resolves it, including the E2E
-/// loopback override. Invalid overrides fall back to the default so launch
-/// warming never fails on configuration.
-pub fn resolveChatUrlForWarmup(default_url: []const u8) []const u8 {
-    return resolveE2eGatewayUrl(e2e_gateway_chat_url_env, default_url) catch default_url;
+/// A refused endpoint must not start a connection to the default Gateway.
+pub fn resolveChatUrlForWarmup(default_url: []const u8) ?[]const u8 {
+    if (gateway_endpoint.current().* == .unusable) return null;
+    return resolveE2eGatewayUrl(e2e_gateway_chat_url_env, default_url) catch null;
 }
 
 fn selectE2eGatewayUrl(override_url: ?[]const u8, default_url: []const u8) ![]const u8 {
