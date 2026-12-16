@@ -2099,6 +2099,88 @@ test("a prompt and a steer read each block once, toJSON included, so the log hol
   }
 });
 
+test("a prompt and a steer call each block's toJSON() once, as JSON.stringify does, and refuse image data JSON would drop", async () => {
+  const { agent } = recordingAgent(await durabilityFor());
+  try {
+    const session = agent.session();
+    const entries = async () => (await (await agent[Symbol.for("libfx.durableInternals")].openLog(session.id)).read()).map(({ entry }) => entry);
+    const inputOf = async (id) => (await entries()).find((entry) => entry.k === "input" && entry.messageId === id)?.input;
+    const named = { type: "image", mimeType: "image/png", data: { sha256: pngName } };
+    const sends = {
+      prompt: (input, messageId) => session.prompt(input, { messageId }).result,
+      steer: (input, messageId) => session.steer(input, { messageId }),
+    };
+    for (const [kind, send] of Object.entries(sends)) {
+      const refusal = (error) => error instanceof TypeError && error.message === `a durable ${kind} carries image data as a base64 string`;
+      const refuses = async (input) => assert.rejects(async () => send(input), refusal);
+
+      // A toJSON() that returns its own block is called once; JSON leaves
+      // the function out of what it writes.
+      let selfCalls = 0;
+      const self = { ...image, toJSON() { selfCalls += 1; return selfCalls === 1 ? this : { type: "text", text: "second call" }; } };
+      await send([self], `${kind}-self`);
+      assert.equal(selfCalls, 1, "a toJSON() returning its block is called once");
+      assert.deepEqual(await inputOf(`${kind}-self`), [named]);
+
+      // The object a toJSON() returns is written as JSON writes it, so its
+      // own toJSON() is never called.
+      const nested = { type: "text", text: "t", toJSON: () => ({ type: "text", text: "outer", toJSON: () => image }) };
+      await send([nested], `${kind}-nested`);
+      assert.deepEqual(await inputOf(`${kind}-nested`), JSON.parse(JSON.stringify([nested])));
+      assert.deepEqual(await inputOf(`${kind}-nested`), [{ type: "text", text: "outer" }]);
+
+      // A toJSON getter is read once: a function a later read returns is
+      // never called.
+      let toJSONReads = 0;
+      const shifting = { type: "text", text: "t", get toJSON() { toJSONReads += 1; return toJSONReads === 1 ? undefined : () => image; } };
+      await send([shifting], `${kind}-to-json-getter`);
+      assert.equal(toJSONReads, 1, "a toJSON getter is read once");
+      assert.deepEqual(await inputOf(`${kind}-to-json-getter`), [{ type: "text", text: "t" }]);
+
+      // A function block's toJSON() is called, as JSON calls it, and the
+      // image it returns is checked.
+      await refuses([Object.assign(() => {}, { toJSON: () => ({ type: "image", mimeType: "image/png", data: () => {} }) })]);
+      // A type that JSON writes as "image" makes an image block, and data
+      // that JSON would drop is refused, not left out.
+      await refuses([{ type: { toJSON: () => "image" }, mimeType: "image/png", data: () => {} }]);
+      await refuses([{ type: "image", mimeType: "image/png", data: Symbol("bytes") }]);
+      await refuses([{ type: "image", mimeType: "image/png", data: { toJSON: () => undefined } }]);
+    }
+  } finally {
+    await agent.close();
+  }
+});
+
+test("a steer reads its input's length once, so the log holds the blocks that were checked", async () => {
+  const { agent } = recordingAgent(await durabilityFor());
+  try {
+    const session = agent.session();
+    // An array whose length reads `first`, then `later` on every read after.
+    const shifting = (first, later) => {
+      const reads = { count: 0 };
+      const input = new Proxy([{ type: "text", text: "s" }], {
+        get(target, key, receiver) {
+          if (key !== "length") return Reflect.get(target, key, receiver);
+          reads.count += 1;
+          return reads.count === 1 ? first : later;
+        },
+      });
+      return { reads, input };
+    };
+    const shrinking = shifting(1, 0);
+    await session.steer(shrinking.input, { messageId: "s-shrinking" });
+    assert.equal(shrinking.reads.count, 1, "the steer's length is read once");
+    const entries = await (await agent[Symbol.for("libfx.durableInternals")].openLog(session.id)).read();
+    const inputOf = (id) => entries.find(({ entry }) => entry.k === "input" && entry.messageId === id)?.entry.input;
+    assert.deepEqual(inputOf("s-shrinking"), [{ type: "text", text: "s" }], "the log holds the block that was checked, not an empty steer");
+    const growing = shifting(0, 1);
+    await assert.rejects(session.steer(growing.input), /^TypeError: steer input must be a non-empty string or array of content blocks$/);
+    assert.equal(growing.reads.count, 1);
+  } finally {
+    await agent.close();
+  }
+});
+
 // The durability with a faulty image store: with `fault.lose`, every image
 // reads back as missing; with `fault.corrupt`, every image reads back with
 // its last byte changed; `fault.failWrites` fails that many image writes;

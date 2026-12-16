@@ -158,23 +158,25 @@ export function normalizeModelChoice(options) {
 
 // Checks the observer given as `observe`, or as `hooks` (its deprecated name), and returns it
 // normalized, or undefined when neither is given. Error texts name the option the caller used.
+// Each property is read once, so an accessor can't show the checks one value and fx another.
 function normalizeObserve(options) {
-  if (options.observe !== undefined && options.hooks !== undefined) {
+  const { observe, hooks } = options;
+  if (observe !== undefined && hooks !== undefined) {
     throw new TypeError("pass observe or hooks, not both; hooks is the old name of observe");
   }
-  const name = options.observe === undefined ? "hooks" : "observe";
-  const observer = options.observe === undefined ? options.hooks : options.observe;
+  const name = observe === undefined ? "hooks" : "observe";
+  const observer = observe === undefined ? hooks : observe;
   if (observer === undefined) return undefined;
-  if (!observer || typeof observer !== "object" || Array.isArray(observer) || typeof observer.onEvent !== "function") {
-    throw new TypeError(`${name} must be an object with onEvent()`);
-  }
-  if (observer.onError !== undefined && typeof observer.onError !== "function") throw new TypeError(`${name}.onError must be a function`);
-  if (observer.captureContent !== undefined && typeof observer.captureContent !== "boolean") throw new TypeError(`${name}.captureContent must be a boolean`);
+  if (!observer || typeof observer !== "object" || Array.isArray(observer)) throw new TypeError(`${name} must be an object with onEvent()`);
+  const { onEvent, onError, captureContent, parent } = observer;
+  if (typeof onEvent !== "function") throw new TypeError(`${name} must be an object with onEvent()`);
+  if (onError !== undefined && typeof onError !== "function") throw new TypeError(`${name}.onError must be a function`);
+  if (captureContent !== undefined && typeof captureContent !== "boolean") throw new TypeError(`${name}.captureContent must be a boolean`);
   const normalized = {
-    captureContent: observer.captureContent === true,
-    onEvent: observer.onEvent.bind(observer),
-    ...(observer.onError === undefined ? {} : { onError: observer.onError.bind(observer) }),
-    ...(observer.parent === undefined ? {} : { parent: { ...observer.parent } }),
+    captureContent: captureContent === true,
+    onEvent: onEvent.bind(observer),
+    ...(onError === undefined ? {} : { onError: onError.bind(observer) }),
+    ...(parent === undefined ? {} : { parent: { ...parent } }),
   };
   if (normalized.parent !== undefined) {
     for (const field of ["rootSessionId", "sessionId", "turnId", "callId"]) {
@@ -243,8 +245,12 @@ export function normalizeAgentOptions(value) {
   if (options.sessionId !== undefined && options.sessionId !== null && !validSessionId(options.sessionId)) {
     throw new TypeError(`sessionId must be ${sessionIdRule}`);
   }
-  // A separate key, so normalizing these options again reads the caller's value.
-  if (options.modelCatalog !== undefined) options.modelCatalogBody = modelCatalogBody(options.modelCatalog);
+  // The checked catalog replaces the caller's, so normalizing these options
+  // again (node.js does before the engine does) reads no caller object.
+  if (options.modelCatalog !== undefined) {
+    options.modelCatalogBody = modelCatalogBody(options.modelCatalog);
+    options.modelCatalog = JSON.parse(options.modelCatalogBody);
+  }
   if (options.persistence !== undefined) {
     const persistence = options.persistence;
     if (!persistence || typeof persistence !== "object" ||
@@ -814,7 +820,7 @@ function normalizePromptInput(input, { deferImageLimits = false } = {}) {
   if (!Array.isArray(input)) throw new TypeError("prompt input must be a string or an array of prompt blocks");
   let imageCount = 0;
   let imageBytes = 0;
-  let prompt = input.map((block, index) => {
+  const normalizeBlock = (block, index) => {
     if (!block || typeof block !== "object") throw new TypeError(`prompt block ${index} must be an object`);
     // Each property is read once, as in normalizePromptImage.
     const type = block.type;
@@ -845,7 +851,12 @@ function normalizePromptInput(input, { deferImageLimits = false } = {}) {
       return { type: "resource", resource: { uri, ...(text === undefined ? {} : { text }) } };
     }
     throw new TypeError(`unsupported prompt block type: ${String(type)}`);
-  });
+  };
+  // By index, as an Array subclass can make its own map() return anything,
+  // and a hole is read as the undefined it holds.
+  let prompt = [];
+  const length = input.length;
+  for (let index = 0; index < length; index += 1) prompt.push(normalizeBlock(input[index], index));
   if (!deferImageLimits) {
     if (imageBytes > maxPromptImagesBytes) {
       prompt = omitReferencedImageData(prompt);
@@ -946,14 +957,16 @@ function preparePromptImages(blocks) {
   });
 }
 
+// Each property is read once, so an accessor can't show the checks one value
+// and the prompt another.
 function resizedPromptImage(value, index) {
   const bytes = byteView(value?.bytes);
-  if (!bytes || bytes.byteLength === 0 || typeof value.mimeType !== "string" ||
-    value.mimeType.length === 0 || value.mimeType.length > 128) {
+  const mimeType = value?.mimeType;
+  if (!bytes || bytes.byteLength === 0 || typeof mimeType !== "string" || mimeType.length === 0 || mimeType.length > 128) {
     throw new TypeError(`resizeImage must return non-empty bytes and a mimeType for image prompt block ${index}`);
   }
   // Copied because a hook may reuse its output buffer for the next image.
-  return { bytes: bytes.slice(), mimeType: value.mimeType };
+  return { bytes: bytes.slice(), mimeType };
 }
 
 // Reads Blob images and applies resizeImage, then checks the final byte and
@@ -1095,23 +1108,27 @@ function normalizeHostTools(value) {
 
 // The model catalog a host supplies, as the response body the core would
 // otherwise fetch: `{ data }` as AI Gateway returns it, or the entries alone.
+// The entries are read once, by JSON.stringify, and checked on what it wrote,
+// so an accessor can't show the checks one id and the core another.
 function modelCatalogBody(value) {
   const entries = Array.isArray(value) ? value : value?.data;
   if (!Array.isArray(entries)) throw new TypeError("modelCatalog must be an array of catalog entries or { data: [...] }");
-  if (entries.length > maxModelCatalogEntries) {
-    throw new RangeError(`modelCatalog exceeds the ${maxModelCatalogEntries} entry libfx limit`);
-  }
-  for (const entry of entries) {
-    if (!entry || typeof entry !== "object" || typeof entry.id !== "string" || entry.id === "") {
-      throw new TypeError("each modelCatalog entry needs a string id");
-    }
-  }
   let body;
   try { body = JSON.stringify({ object: "list", data: entries }); } catch {
     throw new TypeError("modelCatalog must be JSON-serializable");
   }
   if (encoder.encode(body).length > maxModelCatalogBytes) {
     throw new RangeError(`modelCatalog exceeds the ${maxModelCatalogBytes} byte libfx limit`);
+  }
+  const written = JSON.parse(body).data;
+  if (!Array.isArray(written)) throw new TypeError("modelCatalog must be an array of catalog entries or { data: [...] }");
+  if (written.length > maxModelCatalogEntries) {
+    throw new RangeError(`modelCatalog exceeds the ${maxModelCatalogEntries} entry libfx limit`);
+  }
+  for (const entry of written) {
+    if (!entry || typeof entry !== "object" || typeof entry.id !== "string" || entry.id === "") {
+      throw new TypeError("each modelCatalog entry needs a string id");
+    }
   }
   return body;
 }
@@ -1120,8 +1137,11 @@ export function normalizeInstructions(value) {
   let instructions;
   if (value === undefined) instructions = "";
   else if (typeof value === "string") instructions = value;
-  if (Array.isArray(value) && value.every((entry) => typeof entry === "string")) {
-    instructions = value.filter(Boolean).join("\n\n");
+  else if (Array.isArray(value)) {
+    // Read once, by index, as an Array subclass can make its own every() or
+    // filter() answer anything.
+    const entries = Array.from({ length: value.length }, (_, index) => value[index]);
+    if (entries.every((entry) => typeof entry === "string")) instructions = entries.filter(Boolean).join("\n\n");
   }
   if (instructions === undefined) {
     throw new TypeError("instructions must be a string or an array of strings");
@@ -1135,41 +1155,51 @@ export function normalizeInstructions(value) {
 // `stored` maps an image's base64 data to its name in the image store, for
 // the images stored before the result goes to the core: their blocks carry
 // the name, so the core names them too.
+//
+// A typed result is read once, each image by index, so an accessor can't show
+// the checks one value and the core another, and an Array subclass can't make
+// its own map() return anything.
 function hostToolContent(value, stored = null) {
   if (value?.type === "libfx.tool-result") {
-    if (typeof value.text !== "string" || !Array.isArray(value.images) || value.images.length > 8) {
-      throw new TypeError("invalid typed tool result");
-    }
-    let images = value.images.map((image) => {
-      if (image?.type !== "image") throw new TypeError("invalid tool image");
-      const sourceRef = normalizeImageSourceRef(image.sourceRef, "tool image");
-      const referenceOnly = image.data === undefined && sourceRef !== undefined;
-      if ((!referenceOnly && typeof image.data !== "string") || typeof image.mimeType !== "string" || image.mimeType.length === 0 || image.mimeType.length > 128 || (image.data?.length > maxPromptImageDataBytes && sourceRef === undefined)) {
-        throw new TypeError("invalid tool image");
-      }
-      const data = !referenceOnly && image.data.length <= maxPromptImageDataBytes ? image.data : undefined;
-      return {
-        type: "image",
-        ...(data === undefined ? {} : { data }),
-        mimeType: image.mimeType,
-        ...(sourceRef === undefined ? {} : { sourceRef }),
-        ...(data !== undefined && stored?.has(data) ? { stored: stored.get(data) } : {}),
-      };
-    });
+    const { text, images: givenImages, isError } = value;
+    if (typeof text !== "string" || !Array.isArray(givenImages)) throw new TypeError("invalid typed tool result");
+    const imageCount = givenImages.length;
+    if (imageCount > 8) throw new TypeError("invalid typed tool result");
+    let images = [];
+    for (let index = 0; index < imageCount; index += 1) images.push(hostToolImage(givenImages[index], stored));
     if (promptImageDataBytes(images) > maxPromptImagesDataBytes) images = omitReferencedImageData(images);
     if (promptImageDataBytes(images) > maxPromptImagesDataBytes) throw new RangeError("tool images exceed the result limit");
-    let content = JSON.stringify({ text: value.text, images });
+    let content = JSON.stringify({ text, images });
     if (encoder.encode(content).length > maxPromptImagesDataBytes) {
       images = omitReferencedImageData(images);
-      content = JSON.stringify({ text: value.text, images });
+      content = JSON.stringify({ text, images });
     }
     if (encoder.encode(content).length > maxPromptImagesDataBytes) throw new RangeError("typed tool result exceeds the result limit");
-    return { content, rich: true, isError: value.isError === true, images };
+    return { content, rich: true, isError: isError === true, images };
   }
   if (typeof value === "string") return { content: value, rich: false };
   if (value === undefined) return { content: "null", rich: false };
   const encoded = JSON.stringify(value);
   return { content: encoded === undefined ? "null" : encoded, rich: false };
+}
+
+// One image of a typed tool result, each property read once.
+function hostToolImage(image, stored) {
+  const { type, sourceRef: givenSourceRef, data: givenData, mimeType } = image ?? {};
+  if (type !== "image") throw new TypeError("invalid tool image");
+  const sourceRef = normalizeImageSourceRef(givenSourceRef, "tool image");
+  const referenceOnly = givenData === undefined && sourceRef !== undefined;
+  if ((!referenceOnly && typeof givenData !== "string") || typeof mimeType !== "string" || mimeType.length === 0 || mimeType.length > 128 || (givenData?.length > maxPromptImageDataBytes && sourceRef === undefined)) {
+    throw new TypeError("invalid tool image");
+  }
+  const data = !referenceOnly && givenData.length <= maxPromptImageDataBytes ? givenData : undefined;
+  return {
+    type: "image",
+    ...(data === undefined ? {} : { data }),
+    mimeType,
+    ...(sourceRef === undefined ? {} : { sourceRef }),
+    ...(data !== undefined && stored?.has(data) ? { stored: stored.get(data) } : {}),
+  };
 }
 
 function checkpointBytes(value) {
