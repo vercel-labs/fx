@@ -174,10 +174,44 @@ fn localModelCapabilities(_: *anyopaque, _: Allocator, model: []const u8) !model
     return model_capabilities.capabilitiesForModel(model);
 }
 
+/// What makes two requests pay from the same place: the provider, the
+/// credential's kind, the account, and the team. Borrowed for the call.
+pub const BillingFacts = struct {
+    provider: []const u8,
+    credential_source: []const u8,
+    account: []const u8 = "",
+    team: []const u8 = "",
+    /// For a key with no account, such as an AI Gateway API key: the first
+    /// bytes of its SHA-256 in hex, so two keys never share a signal. Never
+    /// the key itself. Empty for a sign-in, whose token rotates.
+    credential_digest: [16]u8 = @splat(0),
+
+    /// The account the billing key names: the account, or else the digest.
+    pub fn accountText(self: *const BillingFacts) []const u8 {
+        if (self.account.len > 0 or self.credential_digest[0] == 0) return self.account;
+        return &self.credential_digest;
+    }
+};
+
+/// What the out-of-credits picker asks about.
+pub const OutOfCreditsAsk = struct {
+    /// fx sends the request again by itself in this many milliseconds, so
+    /// the picker wakes then (`OutOfCreditsChoice.woke`).
+    heals_in_ms: ?u64 = null,
+    /// The request's billing key, so the picker counts the requests that
+    /// wait on it in every fx window, and wakes when one of them works
+    /// (`OutOfCreditsChoice.signal`). Null: the host keeps no signal.
+    billing: ?BillingFacts = null,
+};
+
 /// The user's answer when the account is out of credits.
 pub const OutOfCreditsChoice = enum {
     /// "I added credits, retry": resend the request.
     retry,
+    /// "Retry all affected (N)": resend this request; the picker already
+    /// raised the signal, so every other request that waits on this billing
+    /// key, in every fx window, sends again once.
+    retry_all,
     /// "Switch to another model": end the turn with the prompt back in the
     /// composer and the model picker open.
     switch_model,
@@ -186,6 +220,14 @@ pub const OutOfCreditsChoice = enum {
     switch_provider,
     /// "Cancel this turn", or Esc.
     cancel,
+    /// Nobody answered, and the wait's poll came: the picker closed, and fx
+    /// sends the request again (`tests/tla/billing_wait/BillingWait.tla`
+    /// TimerFires).
+    woke,
+    /// A request on the same billing key worked, here or in another fx
+    /// window: the picker closed, and fx sends the request again now
+    /// (`BillingWait.tla` SignalSeen).
+    signal,
 };
 
 /// The user's answer when a provider's daily limit is reached.
@@ -235,6 +277,9 @@ pub const BudgetChoice = union(enum) {
     /// the request again (`BudgetAsk.heals_in_ms`;
     /// `tests/tla/billing_wait/BillingWait.tla` TimerFires).
     woke,
+    /// A request on the same billing key worked, here or in another fx
+    /// window: fx sends the request again now (`BillingWait.tla` SignalSeen).
+    signal,
 };
 
 /// What the picker of a used-up AI Gateway budget asks about.
@@ -248,6 +293,8 @@ pub const BudgetAsk = struct {
     poll_ms: u64,
     /// The request's credential, so only a Vercel sign-in offers its teams.
     credential_source: ?types.CredentialSource = null,
+    /// The request's billing key (`OutOfCreditsAsk.billing`).
+    billing: ?BillingFacts = null,
 };
 
 pub const CredentialRefreshMode = auth_runtime.CredentialRefreshMode;
@@ -593,7 +640,11 @@ pub const AgentRuntimeDeps = struct {
     refresh_gateway_credential: ?*const fn (ctx: *anyopaque, alloc: Allocator, source: types.CredentialSource, mode: CredentialRefreshMode, expected_account_id: ?[]const u8, rejected_token: ?[]const u8) anyerror!?RefreshedGatewayCredential = null,
     /// Asks the user what to do when the account is out of credits, and
     /// blocks until they answer. Only the TUI sets it.
-    ask_out_of_credits: ?*const fn (ctx: *anyopaque) anyerror!OutOfCreditsChoice = null,
+    ask_out_of_credits: ?*const fn (ctx: *anyopaque, ask: OutOfCreditsAsk) anyerror!OutOfCreditsChoice = null,
+    /// A request on this billing key worked. The host raises the key's
+    /// signal when requests wait on it, in any fx window, so each sends
+    /// again once. Null: the host keeps no signal.
+    billing_request_worked: ?*const fn (ctx: *anyopaque, billing: BillingFacts) void = null,
     /// Asks the user what to do when a provider's daily limit is reached, and
     /// blocks until they answer, or until a limit that heals resets
     /// (`DailyLimitChoice.woke`). Only the TUI sets it.

@@ -37,6 +37,7 @@ pub fn step(state: *State, event: Event, now_ms: u64) Plan {
         .user_continue => onUserContinue(state, now_ms),
         .model_picked => onModelPicked(state, now_ms),
         .sign_in_closed => onSignInClosed(state, now_ms),
+        .billing_signal => onBillingSignal(state, now_ms),
         .user_cancel => onUserCancel(state),
         .closing => onClosing(state, now_ms),
     };
@@ -64,6 +65,11 @@ pub const Event = union(enum) {
     /// for example because its code expired. The saved login may still
     /// work, so a request that waits for a sign-in tries it once now.
     sign_in_closed,
+    /// A request on the same login, account, team, and billing source
+    /// worked, in this fx window or another, so credits or a budget work
+    /// again: a wait for them that heals sends now, once for each signal
+    /// (`tests/tla/billing_wait/BillingWait.tla` SignalSeen, OncePerSignal).
+    billing_signal,
     /// Esc, or quitting fx.
     user_cancel,
     /// SIGHUP or SIGTERM: fx is exiting, and the request resumes next launch.
@@ -623,6 +629,11 @@ pub fn waitsToResend(state: *const State) bool {
 /// goes on from the try that was cut off.
 pub fn currentTry(state: *const State) u16 {
     return state.attempt;
+}
+
+fn onBillingSignal(state: *State, now_ms: u64) Plan {
+    if (state.phase != .need_user or state.need != .quota or !state.heals) return .{};
+    return sendAfterReset(state, now_ms);
 }
 
 fn onSignInClosed(state: *State, now_ms: u64) Plan {
@@ -2112,6 +2123,25 @@ test "a used-up budget names the budget and sends again by itself after the bill
     try testing.expectEqualStrings("Out of credits", out.status.?.text.slice());
     try testing.expectEqual(@as(?u64, null), healsInMs(&credits, 1_000));
     try testing.expect(step(&credits, .tick, 1_000_000).send == null);
+}
+
+test "a billing signal sends a healing credits or budget wait at once, and nothing else" {
+    var state: State = .{};
+    _ = startNew(&state, 0, false);
+    _ = step(&state, .{ .failed = .{ .kind = .quota, .heals = true } }, 1_000);
+    try testing.expect(step(&state, .billing_signal, 1_500).send != null);
+    // The resend is on the wire: a second signal sends nothing more.
+    try testing.expect(step(&state, .billing_signal, 1_600).send == null);
+    // A plan limit's wait waits for its reset, and a credits wait that does
+    // not heal waits for the person.
+    var limit: State = .{};
+    _ = startNew(&limit, 0, false);
+    _ = step(&limit, .{ .failed = .{ .kind = .daily_limit, .retry_after_ms = 60_000, .heals = true } }, 1_000);
+    try testing.expect(step(&limit, .billing_signal, 1_500).send == null);
+    var plain: State = .{};
+    _ = startNew(&plain, 0, false);
+    _ = step(&plain, .{ .failed = .{ .kind = .quota } }, 1_000);
+    try testing.expect(step(&plain, .billing_signal, 1_500).send == null);
 }
 
 test "a daily limit that does not heal never sends on its own" {

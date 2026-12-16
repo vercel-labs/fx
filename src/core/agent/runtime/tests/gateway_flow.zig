@@ -14299,6 +14299,50 @@ test "processQueuedPrompt hands the prompt back when a provider switch ends a st
     try expectPromptRestored(&hooks, job);
 }
 
+test "a billing signal at the out-of-credits picker sends the request again at once, and its success says credits work again" {
+    const alloc = std.testing.allocator;
+    const completions = [_]FakeCompletion{
+        .{ .status = .forbidden, .err_body = out_of_credits_body },
+        .{ .content = "AFTER_SIGNAL" },
+    };
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    hooks.enable_interactive_notices = true;
+    const choices = [_]runtime_deps.OutOfCreditsChoice{.signal};
+    hooks.out_of_credits_choices = &choices;
+    var fixture = PromptFixture{};
+    var continue_flag: std.atomic.Value(bool) = .init(false);
+    var config = fixture.config();
+    config.recovery_continue_flag = &continue_flag;
+
+    try runFakePrompt(&gateway, &hooks, config, fixture.job());
+
+    try std.testing.expectEqual(@as(usize, 2), gateway.request_models.items.len);
+    try std.testing.expect(logIndex(&hooks, "interactive_notice:system:Credits work again \u{b7} fx sent the request again") != null);
+}
+
+test "a request that works names its billing key: a digest of its API key, never the key, or a sign-in's team" {
+    const alloc = std.testing.allocator;
+    const completions = [_]FakeCompletion{ .{ .content = "WITH_KEY" }, .{ .content = "WITH_LOGIN" } };
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    var fixture = PromptFixture{};
+
+    try runFakePrompt(&gateway, &hooks, fixture.config(), fixture.job());
+    // The first 8 bytes of SHA-256("key"), the fixture's API key.
+    try std.testing.expect(logIndex(&hooks, "billing_request_worked:gateway:ai_gateway_api_key:2c70e12b7a0646f9:") != null);
+
+    var login = fixture.job();
+    login.credential_source = .fx_login;
+    login.gateway_team = @constCast("team_example");
+    try runFakePrompt(&gateway, &hooks, fixture.config(), login);
+    try std.testing.expect(logIndex(&hooks, "billing_request_worked:gateway:fx_login::team_example") != null);
+}
+
 test "a provider switch that finishes as the person picks retry ends the wait instead of resending" {
     const alloc = std.testing.allocator;
     const completions = [_]FakeCompletion{

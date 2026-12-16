@@ -611,6 +611,16 @@ pub const RequestRecovery = struct {
         return self.deliverAnswer(.user_continue, "host");
     }
 
+    /// A request on the same billing key worked, in this fx window or
+    /// another: a wait for credits or a budget sends now (`recovery`
+    /// `billing_signal`). Returns the module's send.
+    pub fn billingSignal(self: *RequestRecovery) !?Send {
+        const io = io_mod.getIo();
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        return self.stepLocked(.billing_signal);
+    }
+
     /// Whether the request waits for the user rather than for time
     /// (`recovery.waitsForUser`).
     pub fn waitsForUser(self: *RequestRecovery) bool {

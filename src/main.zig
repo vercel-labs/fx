@@ -8644,6 +8644,7 @@ test {
     _ = @import("core/quiesce/quiesce.zig");
     _ = @import("core/continuation/continuation.zig");
     _ = @import("core/team_readiness/team_readiness.zig");
+    _ = @import("core/billing_signal/billing_signal.zig");
     _ = @import("napi_fetch_state.zig");
     _ = @import("core/config/model_provider.zig");
     _ = @import("core/config/configured_provider.zig");

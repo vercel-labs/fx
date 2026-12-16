@@ -5529,11 +5529,22 @@ pub const WorkerRuntime = struct {
     }
 
     pub fn requestRouteRecoveryAnswerBlocking(self: *WorkerRuntime, alloc: std.mem.Allocator, entries: []const types.QuestionBatchEntry) !?[][]u8 {
-        return switch (try self.requestQuestionBatchAnswerUntil(alloc, entries, .route_recovery, null)) {
+        return switch (try self.requestQuestionBatchAnswerUntil(alloc, entries, .route_recovery, null, null)) {
             .answered => |labels| labels,
             .cancelled, .woke => null,
         };
     }
+
+    /// Something a route-recovery picker's wait checks once a second, such
+    /// as another fx window's signal that the request's billing works again.
+    /// The check runs outside the worker's lock and may read files.
+    pub const WakeCheck = struct {
+        ctx: *anyopaque,
+        fired: *const fn (ctx: *anyopaque) bool,
+    };
+
+    /// How often a picker's wait runs its `WakeCheck`.
+    const wake_check_interval_ms: i64 = 1_000;
 
     /// What a route-recovery picker that may wake by itself got.
     pub const RouteRecoveryAnswer = union(enum) {
@@ -5548,14 +5559,16 @@ pub const WorkerRuntime = struct {
     };
 
     /// As `requestRouteRecoveryAnswerBlocking`, but a wait for a limit that
-    /// resets by itself wakes after `wake_after_ms`; null waits for an answer.
+    /// resets by itself wakes after `wake_after_ms`, or once `wake_check`
+    /// fires; with neither, it waits for an answer.
     pub fn requestRouteRecoveryAnswerUntil(
         self: *WorkerRuntime,
         alloc: std.mem.Allocator,
         entries: []const types.QuestionBatchEntry,
         wake_after_ms: ?u64,
+        wake_check: ?WakeCheck,
     ) !RouteRecoveryAnswer {
-        return self.requestQuestionBatchAnswerUntil(alloc, entries, .route_recovery, wake_after_ms);
+        return self.requestQuestionBatchAnswerUntil(alloc, entries, .route_recovery, wake_after_ms, wake_check);
     }
 
     pub fn requestMcpElicitationAnswerBlocking(self: *WorkerRuntime, alloc: std.mem.Allocator, entries: []const types.QuestionBatchEntry) !?[][]u8 {
@@ -5568,7 +5581,7 @@ pub const WorkerRuntime = struct {
         entries: []const types.QuestionBatchEntry,
         source: QuestionPromptSource,
     ) !?[][]u8 {
-        return switch (try self.requestQuestionBatchAnswerUntil(alloc, entries, source, null)) {
+        return switch (try self.requestQuestionBatchAnswerUntil(alloc, entries, source, null, null)) {
             .answered => |labels| labels,
             .cancelled, .woke => null,
         };
@@ -5580,6 +5593,7 @@ pub const WorkerRuntime = struct {
         entries: []const types.QuestionBatchEntry,
         source: QuestionPromptSource,
         wake_after_ms: ?u64,
+        wake_check: ?WakeCheck,
     ) !RouteRecoveryAnswer {
         const owned = try dupeOwnedQuestionBatch(alloc, entries, source);
         var owns_pending_question = true;
@@ -5611,15 +5625,25 @@ pub const WorkerRuntime = struct {
             null;
         var woke = false;
         while (self.pending_question_response == .pending and !self.worker_stop_requested) {
-            const at = wake_at_ms orelse {
+            if (wake_check) |check| {
+                self.worker_mutex.unlock(io_mod.getIo());
+                const fired = check.fired(check.ctx);
+                self.worker_mutex.lockUncancelable(io_mod.getIo());
+                if (fired and self.pending_question_response == .pending) {
+                    woke = true;
+                    break;
+                }
+            }
+            const now = io_mod.milliTimestamp();
+            var at = wake_at_ms orelse if (wake_check != null) now +| wake_check_interval_ms else {
                 self.waitForChange() catch break;
                 continue;
             };
-            const now = io_mod.milliTimestamp();
             if (now >= at) {
                 woke = true;
                 break;
             }
+            if (wake_check != null) at = @min(at, now +| wake_check_interval_ms);
             self.waitForChangeTimeout(.{ .duration = .{ .raw = .fromMilliseconds(at - now), .clock = .awake } }) catch |err| switch (err) {
                 error.Timeout => {},
                 else => break,

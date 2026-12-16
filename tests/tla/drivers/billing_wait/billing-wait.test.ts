@@ -1,15 +1,24 @@
-// Runs the built fx along tests/tla/billing_wait/BillingWait.tla for a plan
-// limit that resets by itself (a Codex usage limit): the request is refused
-// once, fx waits with its picker open, and at the reset it sends again on its
-// own.
+// Runs the built fx along tests/tla/billing_wait/BillingWait.tla.
 //
-// fx runs in tmux against a local Codex fake. The driver reads fx's pane and
-// the fake's requests and checks each against the rule the model states for
-// it: BoundedRate (one request before the reset, never a retry loop), Heals
-// (nobody answers, and the request goes out again at the reset), SameAccount
-// (the try sends the wait's own login), and NoCancelledResend (Esc ends the
-// wait, and its reset sends nothing). The model has no trace spec, so the
-// rules are asserted here by name rather than replayed through TLC.
+// A plan limit that resets by itself (a Codex usage limit): the request is
+// refused once, fx waits with its picker open, and at the reset it sends
+// again on its own. fx runs in tmux against a local Codex fake.
+//
+// Out of credits on AI Gateway: several fx windows of one person wait on one
+// API key and one window on another key, against one local gateway fake. A
+// request that works in one window sends every other wait of its key again
+// (Reply, SignalSeen), and "Retry all affected (N)" does it on purpose
+// (PersonRetryAll).
+//
+// The driver reads fx's panes and the fakes' requests and checks each against
+// the rule the model states for it: BoundedRate (one request before the
+// reset, never a retry loop), Heals (nobody answers, and the request goes out
+// again), SameAccount (each try sends the wait's own login or key),
+// NoCancelledResend (Esc ends the wait, and nothing sends it again),
+// OnlyMatching (a signal moves only the waits of its own key), and
+// OncePerSignal (one signal sends a wait again once). The model has no trace
+// spec, so the rules are asserted here by name rather than replayed through
+// TLC.
 //
 //   bun test ./tests/tla/drivers/billing_wait/billing-wait.test.ts
 //   FX_TLA_BIN=<binary>   drives another build (a build before the plan
@@ -221,3 +230,175 @@ test("BillingWait: Esc ends a plan limit's wait, and its reset sends nothing", a
   }
   await window.stop();
 }, TIMEOUT * 2);
+
+const KEY = "bw-gateway-key";
+const OTHER_KEY = "bw-other-gateway-key";
+const creditsQuestion = "Out of credits. What should fx do?";
+
+/** AI Gateway's refusal of a request on an account out of credits. */
+function creditsRefusal(): Response {
+  return Response.json({ error: { code: "credit_card_required", message: "Buy credits to use AI Gateway." } }, { status: 402 });
+}
+
+/** fx windows of one person on AI Gateway with an API key: one home, so one
+ * billing signal per key, and one gateway fake whose account has no credits
+ * until `funded`. Then it answers each task with its marker and `_DONE`. */
+class GatewayWindows {
+  home = "";
+  workspace = "";
+  funded = false;
+  windows: Array<Awaited<ReturnType<Helpers["TmuxSession"]["create"]>>> = [];
+  gateway: ReturnType<Helpers["startDynamicFakeGateway"]> | null = null;
+
+  constructor(readonly helpers: Helpers, readonly markers: string[]) {}
+
+  async start() {
+    const evals = await import(join(worktree, "tests", "evals", "eval-helpers.ts"));
+    this.gateway = this.helpers.startDynamicFakeGateway((body: string) => {
+      if (!this.funded) return creditsRefusal();
+      const marker = this.markers.find((word) => body.includes(word)) ?? "BW";
+      return this.helpers.fakeGatewaySse([
+        { type: "text-delta", id: "done", delta: `${marker}_DONE` },
+        { type: "finish", finishReason: { unified: "stop", raw: "stop" } },
+      ]);
+    }, { models: [{ id: this.helpers.FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"] }] });
+    this.home = evals.createIsolatedTestHome();
+    this.workspace = realpathSync(mkdtempSync(join(tmpdir(), "fx-tla-billing-ws-")));
+  }
+
+  async open(key: string) {
+    const gateway = this.gateway!;
+    const window = await this.helpers.TmuxSession.create({
+      cmd: binary,
+      cwd: this.workspace,
+      env: {
+        HOME: this.home,
+        AI_GATEWAY_API_KEY: key,
+        VERCEL_OIDC_TOKEN: undefined,
+        FX_DISABLE_KEYCHAIN: "1",
+        FX_TEST_SKIP_ONBOARDING: "1",
+        FX_GATEWAY_BASE_URL: gateway.baseUrl,
+        FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+        FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+        FX_MODEL: this.helpers.FAKE_GATEWAY_MODEL,
+        // No poll comes during a run: only signals send a wait again.
+        FX_TEST_BILLING_POLL_MS: "600000",
+        FX_AUTO_UPGRADE: "0",
+        FX_NO_OPEN_BROWSER: "1",
+        FX_SOUND: "0",
+      },
+      width: 120,
+      height: 40,
+    });
+    this.windows.push(window);
+    await window.waitForComposer(30_000);
+    return window;
+  }
+
+  async stop(bodyFailed = false) {
+    const { windows, gateway, home, workspace } = this;
+    await runTeardown(
+      [
+        ...windows.map((window, index) => [`window ${index}.kill`, () => window.kill()] as [string, () => unknown]),
+        ["gateway.stop", () => gateway?.stop()],
+        [
+          "cleanupIsolatedTestHome",
+          async () => {
+            if (!home) return;
+            const evals = await import(join(worktree, "tests", "evals", "eval-helpers.ts"));
+            evals.cleanupIsolatedTestHome(home);
+          },
+        ],
+        ["rmSync(workspace)", () => { if (workspace) rmSync(workspace, { recursive: true, force: true }); }],
+      ],
+      bodyFailed,
+    );
+  }
+
+  async pane(window: GatewayWindows["windows"][number], predicate: (pane: string) => boolean, what: string): Promise<string> {
+    try {
+      return await window.waitForPane(predicate, TIMEOUT);
+    } catch (err) {
+      console.log(`\n===== ${what} =====\n${await window.capturePane().catch(() => "")}\n===== end =====\n`);
+      throw new Error(`${what}: ${(err as Error).message}`, { cause: err });
+    }
+  }
+
+  /** The completion requests that carried `marker`, with their keys. */
+  prompts(marker: string): Array<{ body: string; authorization: string | null }> {
+    return this.gateway!.requests
+      .filter((request: { body: string }) => request.body.includes(marker))
+      .map((request: { body: string; headers: Headers }) => ({ body: request.body, authorization: request.headers.get("authorization") }));
+  }
+}
+
+test("BillingWait: a request that works sends each other wait on its key again once, and no wait on another key or a cancelled one", async () => {
+  const helpers = await targetHelpers();
+  const bench = new GatewayWindows(helpers, ["BW_SIG_A", "BW_SIG_B", "BW_SIG_C", "BW_SIG_D"]);
+  try {
+    await bench.start();
+    const [a, b, c, d] = await Promise.all([bench.open(KEY), bench.open(KEY), bench.open(OTHER_KEY), bench.open(KEY)]);
+    await b.sendText("BW_SIG_B fix the failing test");
+    await bench.pane(b, (pane) => pane.includes(creditsQuestion), "window B waits for credits");
+    await c.sendText("BW_SIG_C fix the failing test");
+    await bench.pane(c, (pane) => pane.includes(creditsQuestion), "window C, on another key, waits for credits");
+    await d.sendText("BW_SIG_D fix the failing test");
+    await bench.pane(d, (pane) => pane.includes(creditsQuestion), "window D waits for credits");
+    await d.sendKeys("Escape");
+    await d.waitForComposer(TIMEOUT);
+    await a.sendText("BW_SIG_A fix the failing test");
+    const asked = await bench.pane(a, (pane) => pane.includes("Retry all affected (2)"),
+      "OnlyMatching, NoCancelledResend: window A counts the live waits of its key only, its own and B's");
+    bench.funded = true;
+    const digit = /(\d)\)\s+I added credits, retry/.exec(asked)?.[1];
+    expect(digit).toBeDefined();
+    await a.sendKeys(digit!);
+    await bench.pane(a, (pane) => pane.includes("BW_SIG_A_DONE"), "window A's own retry works");
+    await bench.pane(b, (pane) => pane.includes("BW_SIG_B_DONE") && joined(pane).includes("Credits work again · fx sent the request again"),
+      "SignalSeen: window B sends again by itself and says why");
+    rule("OncePerSignal: B's request went out twice, the refusal and one try", () => expect(bench.prompts("BW_SIG_B")).toHaveLength(2));
+    const paneC = await c.capturePane();
+    rule("OnlyMatching: C, on another key, still waits with nothing sent again", () => {
+      expect(paneC).toContain(creditsQuestion);
+      expect(bench.prompts("BW_SIG_C")).toHaveLength(1);
+    });
+    rule("NoCancelledResend: D's cancelled request went out once", () => expect(bench.prompts("BW_SIG_D")).toHaveLength(1));
+    rule("SameAccount: each try sent its own window's key", () => {
+      for (const marker of ["BW_SIG_A", "BW_SIG_B", "BW_SIG_D"]) {
+        for (const request of bench.prompts(marker)) expect(request.authorization).toBe(`Bearer ${KEY}`);
+      }
+      for (const request of bench.prompts("BW_SIG_C")) expect(request.authorization).toBe(`Bearer ${OTHER_KEY}`);
+    });
+  } catch (err) {
+    await bench.stop(true);
+    throw err;
+  }
+  await bench.stop();
+}, TIMEOUT * 3);
+
+test("BillingWait: Retry all affected (2) sends each wait on its key again once, in every fx window", async () => {
+  const helpers = await targetHelpers();
+  const bench = new GatewayWindows(helpers, ["BW_ALL_A", "BW_ALL_B"]);
+  try {
+    await bench.start();
+    const [a, b] = await Promise.all([bench.open(KEY), bench.open(KEY)]);
+    await b.sendText("BW_ALL_B fix the failing test");
+    await bench.pane(b, (pane) => pane.includes(creditsQuestion), "window B waits for credits");
+    await a.sendText("BW_ALL_A fix the failing test");
+    const asked = await bench.pane(a, (pane) => pane.includes("Retry all affected (2)"), "window A offers Retry all affected (2)");
+    bench.funded = true;
+    const digit = /(\d)\)\s+Retry all affected \(2\)/.exec(asked)?.[1];
+    expect(digit).toBeDefined();
+    await a.sendKeys(digit!);
+    await bench.pane(a, (pane) => pane.includes("BW_ALL_A_DONE"), "PersonRetryAll: window A's request goes out again");
+    await bench.pane(b, (pane) => pane.includes("BW_ALL_B_DONE"), "PersonRetryAll: window B's request goes out again");
+    rule("OncePerSignal: each request went out twice, the refusal and one try", () => {
+      expect(bench.prompts("BW_ALL_A")).toHaveLength(2);
+      expect(bench.prompts("BW_ALL_B")).toHaveLength(2);
+    });
+  } catch (err) {
+    await bench.stop(true);
+    throw err;
+  }
+  await bench.stop();
+}, TIMEOUT * 3);

@@ -1252,6 +1252,7 @@ pub const FakeAgentRuntimeDeps = struct {
             .push_http_error = httpError,
             .refresh_gateway_credential = refreshGatewayCredential,
             .ask_out_of_credits = askOutOfCredits,
+            .billing_request_worked = billingRequestWorked,
             .continue_selection = if (self.continue_model != null) continueSelection else null,
             .ask_daily_limit = askDailyLimit,
             .save_recovery_record = if (self.enable_recovery_record) saveRecoveryRecord else null,
@@ -1637,7 +1638,7 @@ pub const FakeAgentRuntimeDeps = struct {
         return .{ .provider = .gateway, .model = try alloc.dupe(u8, model) };
     }
 
-    fn askOutOfCredits(raw: *anyopaque) !runtime_deps.OutOfCreditsChoice {
+    fn askOutOfCredits(raw: *anyopaque, _: runtime_deps.OutOfCreditsAsk) !runtime_deps.OutOfCreditsChoice {
         const self: *FakeAgentRuntimeDeps = @ptrCast(@alignCast(raw));
         self.out_of_credits_count += 1;
         if (self.close_window_at_out_of_credits) _ = runtime_request_recovery.RequestRecovery.closeActive();
@@ -1647,6 +1648,12 @@ pub const FakeAgentRuntimeDeps = struct {
             return choice;
         }
         return .cancel;
+    }
+
+    fn billingRequestWorked(raw: *anyopaque, billing: runtime_deps.BillingFacts) void {
+        const self: *FakeAgentRuntimeDeps = @ptrCast(@alignCast(raw));
+        // A record that fails leaves the line out, and the test that looks for it fails.
+        self.record("billing_request_worked:{s}:{s}:{s}:{s}", .{ billing.provider, billing.credential_source, billing.accountText(), billing.team }) catch {};
     }
 
     fn askDailyLimit(raw: *anyopaque, ask: runtime_deps.DailyLimitAsk) !runtime_deps.DailyLimitChoice {

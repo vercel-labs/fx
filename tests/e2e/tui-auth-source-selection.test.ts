@@ -18040,3 +18040,127 @@ tmuxTest("Switch team on a used-up budget opens the team list, and a pick gives 
   await session.waitForPane((pane) => pane.split("\n").some((line) => line.includes("┃ BUDGET_TEAM_TASK")), TIMEOUT);
   expect(readFileSync(stderrPath, "utf8")).toBe("");
 }, 60_000);
+
+/** AI Gateway's refusal of a request on an account out of credits. */
+function creditsRefusal(): Response {
+  return new Response(JSON.stringify({
+    error: { code: "credit_card_required", message: "Buy credits to use AI Gateway." },
+  }), { status: 402, headers: { "content-type": "application/json" } });
+}
+
+/** A fake gateway that refuses for credits until `funded`, then answers each
+ * window's task with its own word. */
+function startCreditsGateway(state: { funded: boolean; bodies: string[] }) {
+  return startDynamicFakeGateway(async (body) => {
+    state.bodies.push(body);
+    if (!state.funded) return creditsRefusal();
+    const word = body.includes("CREDITS_WINDOW_B") ? "B_DONE" : body.includes("CREDITS_WINDOW_C") ? "C_DONE" : "A_DONE";
+    return fakeGatewaySse([
+      { type: "text-delta", id: "done", delta: word },
+      { type: "finish", finishReason: { unified: "stop", raw: "stop" } },
+    ]);
+  }, { models: [{ id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"] }] });
+}
+
+const creditsQuestion = "Out of credits. What should fx do?";
+
+// tests/tla/billing_wait/BillingWait.tla SignalSeen, OncePerSignal,
+// OnlyMatching: two fx windows wait on one API key's credits and a third on
+// another key. A request that works in the first window sends the second
+// window's request again by itself, once, and the third waits on.
+tmuxTest("a request that works in one fx window sends another window's out-of-credits request again by itself", async () => {
+  home = mkdtempSync(join(tmpdir(), "fx-credits-signal-"));
+  stderrPath = join(home, "stderr.log");
+  writeFileSync(stderrPath, "");
+  const stderrB = join(home, "stderr-b.log");
+  const stderrC = join(home, "stderr-c.log");
+  writeFileSync(stderrB, "");
+  writeFileSync(stderrC, "");
+  const state = { funded: false, bodies: [] as string[] };
+  gateway = startCreditsGateway(state);
+  const poll = { FX_TEST_BILLING_POLL_MS: "60000" };
+  session = await startFx(home, stderrPath, gateway, undefined, undefined, poll);
+  const windowB = await startFx(home, stderrB, gateway, undefined, undefined, poll);
+  const windowC = await startFx(home, stderrC, gateway, undefined, undefined, { ...poll, AI_GATEWAY_API_KEY: "other-team-key" });
+  try {
+    await Promise.all([session.waitForComposer(TIMEOUT), windowB.waitForComposer(TIMEOUT), windowC.waitForComposer(TIMEOUT)]);
+    await windowB.sendText("CREDITS_WINDOW_B");
+    await windowB.waitForPane((pane) => pane.includes(creditsQuestion), TIMEOUT);
+    await windowC.sendText("CREDITS_WINDOW_C");
+    await windowC.waitForPane((pane) => pane.includes(creditsQuestion), TIMEOUT);
+    await session.sendText("CREDITS_WINDOW_A");
+    // The other key's wait is not counted.
+    const asked = await session.waitForPane((pane) => pane.includes("Retry all affected (2)"), TIMEOUT);
+    state.funded = true;
+    const digit = /(\d)\)\s+I added credits, retry/.exec(asked)?.[1];
+    expect(digit).toBeDefined();
+    await session.sendKeys(digit!);
+    await session.waitForText("A_DONE", TIMEOUT);
+    // SignalSeen: the second window sends again by itself and says why.
+    await windowB.waitForText("B_DONE", TIMEOUT);
+    await windowB.waitForText("Credits work again · fx sent the request again", TIMEOUT);
+    const sent = (word: string) => state.bodies.filter((body) => body.includes(word)).length;
+    expect(sent("CREDITS_WINDOW_B")).toBe(2);
+    // OnlyMatching: the other key's window still waits, with nothing sent.
+    expect(await windowC.capturePane()).toContain(creditsQuestion);
+    expect(sent("CREDITS_WINDOW_C")).toBe(1);
+    expect(readFileSync(stderrB, "utf8")).toBe("");
+  } finally {
+    await windowB.kill();
+    await windowC.kill();
+  }
+}, 90_000);
+
+// "Retry all affected (2)" sends every request that waits on the key again,
+// once each, the other window's too.
+tmuxTest("Retry all affected sends each waiting request on the key again once, in every fx window", async () => {
+  home = mkdtempSync(join(tmpdir(), "fx-credits-retry-all-"));
+  stderrPath = join(home, "stderr.log");
+  writeFileSync(stderrPath, "");
+  const stderrB = join(home, "stderr-b.log");
+  writeFileSync(stderrB, "");
+  const state = { funded: false, bodies: [] as string[] };
+  gateway = startCreditsGateway(state);
+  const poll = { FX_TEST_BILLING_POLL_MS: "60000" };
+  session = await startFx(home, stderrPath, gateway, undefined, undefined, poll);
+  const windowB = await startFx(home, stderrB, gateway, undefined, undefined, poll);
+  try {
+    await Promise.all([session.waitForComposer(TIMEOUT), windowB.waitForComposer(TIMEOUT)]);
+    await windowB.sendText("CREDITS_WINDOW_B");
+    await windowB.waitForPane((pane) => pane.includes(creditsQuestion), TIMEOUT);
+    await session.sendText("CREDITS_WINDOW_A");
+    const asked = await session.waitForPane((pane) => pane.includes("Retry all affected (2)"), TIMEOUT);
+    expect(joined(asked)).toContain("I added credits. Send the 2 requests that wait on this login and team again, one time each.");
+    state.funded = true;
+    const digit = /(\d)\)\s+Retry all affected \(2\)/.exec(asked)?.[1];
+    expect(digit).toBeDefined();
+    await session.sendKeys(digit!);
+    await session.waitForText("A_DONE", TIMEOUT);
+    await windowB.waitForText("B_DONE", TIMEOUT);
+    const sent = (word: string) => state.bodies.filter((body) => body.includes(word)).length;
+    expect(sent("CREDITS_WINDOW_A")).toBe(2);
+    expect(sent("CREDITS_WINDOW_B")).toBe(2);
+    expect(readFileSync(stderrPath, "utf8")).toBe("");
+  } finally {
+    await windowB.kill();
+  }
+}, 90_000);
+
+// tests/tla/billing_wait/BillingWait.tla TimerFires: nobody answers, and an
+// out-of-credits wait sends again by itself on its poll.
+tmuxTest("an out-of-credits wait sends again by itself on its poll once credits work", async () => {
+  home = mkdtempSync(join(tmpdir(), "fx-credits-poll-"));
+  stderrPath = join(home, "stderr.log");
+  writeFileSync(stderrPath, "");
+  const state = { funded: false, bodies: [] as string[] };
+  gateway = startCreditsGateway(state);
+  session = await startFx(home, stderrPath, gateway, undefined, undefined, { FX_TEST_BILLING_POLL_MS: "2000" });
+  await session.waitForComposer(TIMEOUT);
+  await session.sendText("CREDITS_WINDOW_A");
+  const asked = await session.waitForPane((pane) => pane.includes(creditsQuestion), TIMEOUT);
+  expect(asked).not.toContain("Retry all affected");
+  state.funded = true;
+  await session.waitForText("A_DONE", TIMEOUT);
+  await session.waitForText("Credits work again · fx sent the request again", TIMEOUT);
+  expect(readFileSync(stderrPath, "utf8")).toBe("");
+}, 60_000);

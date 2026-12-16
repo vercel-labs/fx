@@ -144,11 +144,26 @@ async function loadGraph(out: string): Promise<Graph> {
 // refused fx login. A block is a content filter's failure, and
 // fx ending a request nobody can answer drops the module's state, since
 // that host keeps no record. Trouble only the user can fix is a plan limit
-// when the model's next state says so: a Codex or Grok usage limit or a
-// used-up AI Gateway budget, which heal by themselves, or a Gemini daily
-// limit, which does not. Its resend at
-// the reset comes after five minutes, since it names none, and the person
-// answers it by picking another model, since a plain continue does not.
+// when the model's next state says so: a Codex or Grok usage limit, a
+// used-up AI Gateway budget, or out of credits, which heal by themselves,
+// or a Gemini daily limit, which does not. Its resend at the reset comes
+// after five minutes, since it names none, or, out of credits, when a
+// request on the same key works. The person answers it by picking another
+// model, since a plain continue does not.
+// A wait keeps its attempt until it sends, so its kind is the same at the
+// failure and at its own resend.
+function healingWait(attempt: number): "budget" | "plan_limit" | "credits" {
+  return (["budget", "plan_limit", "credits"] as const)[attempt % 3]!;
+}
+
+function healingFailure(attempt: number): Op {
+  switch (healingWait(attempt)) {
+    case "budget": return { op: "failed", kind: "quota", heals: true, budget: true };
+    case "plan_limit": return { op: "failed", kind: "daily_limit", heals: true };
+    case "credits": return { op: "failed", kind: "quota", heals: true };
+  }
+}
+
 function opsFor(label: string, s: Model, t: Model): Op[] {
   switch (label) {
     // A minute of silence on the wire first, as on a slow link: a resend's
@@ -157,13 +172,9 @@ function opsFor(label: string, s: Model, t: Model): Op[] {
     case "Responding": return [{ op: "silent" }, { op: "event", name: "responding" }];
     case "Respond":
       if (s.net === "down") return [{ op: "failed", kind: "offline" }];
-      // A wait that heals is a plan limit or a used-up AI Gateway budget,
-      // by the attempt's parity, so both are walked.
-      if (s.needUser && t.planLimit === "heals") {
-        return s.attempt % 2 === 0
-          ? [{ op: "failed", kind: "quota", heals: true, budget: true }]
-          : [{ op: "failed", kind: "daily_limit", heals: true }];
-      }
+      // A wait that heals is a used-up AI Gateway budget, a plan limit, or
+      // out of credits, by the attempt, so all three are walked.
+      if (s.needUser && t.planLimit === "heals") return [healingFailure(s.attempt)];
       if (s.needUser && t.planLimit === "waits") return [{ op: "failed", kind: "daily_limit" }];
       if (s.needUser) return [{ op: "failed", kind: "sign_in" }];
       if (s.gateway === "broken" && s.capped) return [{ op: "failed", kind: "server", capped: true }];
@@ -171,7 +182,14 @@ function opsFor(label: string, s: Model, t: Model): Op[] {
       return [{ op: "event", name: "succeeded" }];
     case "SignInPoll":
       return s.attempt % 2 === 0 ? [{ op: "event", name: "sign_in_closed" }] : [{ op: "poll" }];
-    case "HealPoll": return [{ op: "poll" }];
+    // Out of credits heals when a request on the same key works in any fx
+    // window, and the second signal finds the resend on the wire
+    // (BillingWait.tla SignalSeen, OncePerSignal). A plan limit's wait
+    // takes no signal and sends at its reset.
+    case "HealPoll":
+      if (healingWait(s.attempt) === "credits") return [{ op: "event", name: "billing_signal" }, { op: "event", name: "billing_signal" }];
+      if (healingWait(s.attempt) === "plan_limit") return [{ op: "event", name: "billing_signal" }, { op: "poll" }];
+      return [{ op: "poll" }];
     case "Blocked": return [{ op: "failed", kind: "content_filter" }];
     case "Refused": return [{ op: "failed", kind: "rejected", updates_refused: true }];
     case "HostEnds": return [{ op: "abandon" }];
@@ -348,6 +366,12 @@ function check(walks: Walk[], graph: Graph, results: string[], tamper: boolean, 
       // and only then (DropsUpdatesOnce).
       const send = own.find((result) => result.plan?.send)?.plan?.send;
       if (send) expect("send without effort updates", t.dropped, send.no_effort_updates);
+      // A billing signal sends a wait for credits once and a plan limit's
+      // wait never (BillingWait.tla OncePerSignal, OnlyMatching).
+      if (step.label === "HealPoll" && healingWait(s.attempt) !== "budget") {
+        const second = healingWait(s.attempt) === "credits" ? own[1] : own[0];
+        expect("billing signal sends nothing more", null, second?.plan?.send ?? null);
+      }
 
       // A minute of silence before the first byte never clears a resend's
       // retry status (RetryStaysUntilAnswer).
@@ -538,6 +562,16 @@ if (options.selfCheck) {
       name: "keeps a plan limit's own resend after the request was sent",
       target: "    state.heals = false;\n    state.budget = false;\n    state.attempt +|= 1;",
       planted: "    state.budget = false;\n    state.attempt +|= 1;",
+    },
+    {
+      name: "never sends a wait for credits again when a request on its key works",
+      target: "    if (state.phase != .need_user or state.need != .quota or !state.heals) return .{};\n    return sendAfterReset(state, now_ms);",
+      planted: "    if (state.phase == state.phase) return .{};\n    return sendAfterReset(state, now_ms);",
+    },
+    {
+      name: "sends a plan limit's wait on a billing signal",
+      target: "    if (state.phase != .need_user or state.need != .quota or !state.heals) return .{};\n    return sendAfterReset(state, now_ms);",
+      planted: "    if (state.phase != .need_user or !state.heals) return .{};\n    return sendAfterReset(state, now_ms);",
     },
     {
       name: "keeps the cause of a send fx could not make on a later question, as fx did",

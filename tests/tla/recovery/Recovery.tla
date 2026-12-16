@@ -1023,11 +1023,13 @@ HostEnds ==
     /\ LimitKept
 
 \* A wait for a plan limit that resets by itself, such as a Codex or Grok
-\* usage limit, or for a used-up AI Gateway budget, sends again on its own
-\* at the reset or the poll while the person's picker waits (recovery.zig
-\* sendAfterReset; tests/tla/billing_wait/BillingWait.tla TimerFires says
-\* when and how often). The limit may still be there, and a refusal the
-\* same way waits again: TroubleClears is the reset.
+\* usage limit, for a used-up AI Gateway budget, or for credits, sends again
+\* on its own at the reset or the poll while the person's picker waits
+\* (recovery.zig sendAfterReset; tests/tla/billing_wait/BillingWait.tla
+\* TimerFires says when and how often). A wait for credits or a budget also
+\* sends when a request on the same key works (recovery.zig billing_signal;
+\* BillingWait.tla SignalSeen). The limit may still be there, and a refusal
+\* the same way waits again: TroubleClears is the reset.
 HealPoll ==
     /\ alive /\ ~unattended /\ phase = "need_user"
     /\ (planLimit = "heals" \/ (Bug = "heal_after_relaunch" /\ planLimit # "none"))

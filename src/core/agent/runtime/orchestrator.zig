@@ -7991,7 +7991,8 @@ fn pushRefusedTeamHint(deps: *const AgentRuntimeDeps, arena: Allocator, job: Que
 
 const UserAnswer = enum {
     resend,
-    /// A used-up budget's wait sent again on its poll, with nobody's answer.
+    /// A credits or budget wait sent again with nobody's answer: on its
+    /// poll, or when another request on its billing key worked.
     resend_on_poll,
     cancelled,
     switch_model,
@@ -8038,6 +8039,44 @@ fn continueOnPickedModel(request_recovery: *runtime_request_recovery.RequestReco
 /// Reports a failure that needs the user and waits for their answer.
 /// The line a used-up budget's own resend writes once it works.
 const budget_works_again = "The AI Gateway budget works again \u{b7} fx sent the request again";
+/// The line an out-of-credits wait's own resend writes once it works.
+const credits_work_again = "Credits work again \u{b7} fx sent the request again";
+
+/// The request goes out again with nobody's answer: on the wait's poll, or
+/// at once when another request on its billing key worked (`signal`).
+fn resendOnItsOwn(request_recovery: *runtime_request_recovery.RequestRecovery, signal: bool) !UserAnswer {
+    // The signal's send is the module's plan now; no tick brings another.
+    if (signal) if (try request_recovery.billingSignal() != null) return .resend_on_poll;
+    const answer = try waitForAnswer(request_recovery);
+    return if (answer == .resend) .resend_on_poll else answer;
+}
+
+/// What makes this request pay from the same place as another: its
+/// provider, credential kind, account, and team (`BillingFacts`).
+fn billingFacts(job: QueuedPrompt) runtime_deps.BillingFacts {
+    var facts: runtime_deps.BillingFacts = .{
+        .provider = @tagName(job.provider),
+        .credential_source = if (job.credential_source) |source| @tagName(source) else "",
+        .account = job.account_id orelse "",
+        .team = job.gateway_team orelse "",
+    };
+    if (job.account_id == null and !signInSource(job.credential_source) and job.api_key.len > 0) {
+        var digest: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(job.api_key, &digest, .{});
+        facts.credential_digest = std.fmt.bytesToHex(digest[0..8], .lower);
+    }
+    return facts;
+}
+
+/// Whether the source is a sign-in, whose token rotates while its account
+/// and team stay.
+fn signInSource(credential_source: ?types.CredentialSource) bool {
+    const source = credential_source orelse return false;
+    return switch (source) {
+        .fx_login, .chatgpt_subscription, .grok_subscription, .google_subscription => true,
+        .vercel_oidc_token, .ai_gateway_api_key, .stored_key, .gemini_api_key, .host_managed, .configured => false,
+    };
+}
 
 fn waitForUser(
     request_recovery: *runtime_request_recovery.RequestRecovery,
@@ -8050,9 +8089,11 @@ fn waitForUser(
     var send = try request_recovery.failed(.{
         .kind = kind,
         .retry_after_ms = if (kind == .daily_limit) retryAfterMs(failure.retry_after_seconds) else null,
-        // A used-up budget names no reset, so it sends again on the module's
-        // poll (`tests/tla/billing_wait/BillingWait.tla` TimerFires).
-        .heals = (kind == .daily_limit and failure.heals) or budget != null,
+        // Credits and a used-up budget name no reset, so they send again on
+        // the module's poll, or when another request on their billing key
+        // works (`tests/tla/billing_wait/BillingWait.tla` TimerFires,
+        // SignalSeen).
+        .heals = kind == .quota or (kind == .daily_limit and failure.heals),
         .budget = budget != null,
     });
     // fx compacts a request that is too long before it reports one, so the
@@ -8069,6 +8110,7 @@ fn waitForUser(
             .heals_in_ms = request_recovery.healsInMs(),
             .poll_ms = request_recovery.billingPollMs(),
             .credential_source = job.credential_source,
+            .billing = billingFacts(job),
         });
         debug_trace.logf("recovery", "budget choice={s}", .{@tagName(choice)});
         return switch (choice) {
@@ -8083,21 +8125,26 @@ fn waitForUser(
                 return waitForAnswer(request_recovery);
             },
             .cancel => .cancelled,
-            .woke => {
-                const answer = try waitForAnswer(request_recovery);
-                return if (answer == .resend) .resend_on_poll else answer;
-            },
+            .woke => resendOnItsOwn(request_recovery, false),
+            .signal => resendOnItsOwn(request_recovery, true),
         };
     }
     if (kind == .quota) if (deps.ask_out_of_credits) |ask| {
-        const choice = try ask(deps.ctx);
+        const choice = try ask(deps.ctx, .{
+            .heals_in_ms = request_recovery.healsInMs(),
+            .billing = billingFacts(job),
+        });
         debug_trace.logf("recovery", "out of credits choice={s}", .{@tagName(choice)});
         return switch (choice) {
             // A switch that finished as the person chose retry wins: the
-            // resend would go to the provider they left.
-            .retry => if (request_recovery.takeEndForSwitch())
+            // resend would go to the provider they left. "Retry all
+            // affected" resends this one the same way; the picker already
+            // told the other waits.
+            .retry, .retry_all => if (request_recovery.takeEndForSwitch())
                 .provider_switched
             else if (try request_recovery.userContinue() != null) .resend else .cancelled,
+            .woke => resendOnItsOwn(request_recovery, false),
+            .signal => resendOnItsOwn(request_recovery, true),
             .switch_model => .switch_model,
             // The request keeps waiting while the provider picker is open:
             // a switch ends it, and closing the picker leaves Enter and Esc.
@@ -12820,9 +12867,9 @@ fn processQueuedPromptLoop(
         // The gateway's reason for refusing this request's login is on
         // screen; its resends do not repeat it.
         var auth_reason_shown = false;
-        // The send on the wire is a used-up budget's own resend on its poll:
-        // if it works, fx says the budget works again.
-        var budget_heal_pending = false;
+        // The send on the wire is a credits or budget wait's own resend: if
+        // it works, fx writes this line.
+        var heal_line: ?[]const u8 = null;
         var assistant_prefill_recovery_used = false;
         // Malformed tool calls this step has answered with feedback.
         var malformed_tool_call_feedbacks: usize = 0;
@@ -14555,11 +14602,11 @@ fn processQueuedPromptLoop(
                     }
                     defer request_recovery.sign_in_renewed = null;
                     const budget = if (kind == .quota) gateway_error_format.usedUpBudget(arena, failure.detail orelse "") else null;
-                    budget_heal_pending = false;
+                    heal_line = null;
                     const answer = try waitForUser(&request_recovery, deps, kind, failure, job, budget);
                     switch (answer) {
                         .resend, .resend_on_poll => {
-                            budget_heal_pending = answer == .resend_on_poll;
+                            if (answer == .resend_on_poll) heal_line = if (budget != null) budget_works_again else credits_work_again;
                             stream_result.deinit(arena);
                             stream_result_set = false;
                             http_failure_notice_shown = false;
@@ -15058,14 +15105,17 @@ fn processQueuedPromptLoop(
                 (settled_disposition == .completed or settled_disposition == .length_limited))
             {
                 try request_recovery.succeeded();
-                if (budget_heal_pending) {
-                    budget_heal_pending = false;
+                if (heal_line) |line| {
+                    heal_line = null;
                     if (deps.push_interactive_notice) |push| try push(deps.ctx, .{
                         .topic = "system",
                         .tone = .information,
-                        .body = budget_works_again,
+                        .body = line,
                     });
                 }
+                // Requests that wait on this billing key, here or in another
+                // fx window, send again once (`BillingWait.tla` Reply).
+                if (deps.billing_request_worked) |worked| worked(deps.ctx, billingFacts(job));
             }
             if (streamSucceeded(stream_result)) {
                 agent.image_refusals.noteRefused(images_refused_in_step);
