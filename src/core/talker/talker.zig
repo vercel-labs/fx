@@ -39,6 +39,22 @@
 //! what fx keeps of a reply there, and it sends `minimal` as `low`. Grok
 //! sends `max_output_tokens`.
 //!
+//! On the Google route (`src/gateway/google_gemini.zig`) the request goes to
+//! the Interactions endpoint of the active sign-in: a Gemini API key's, with
+//! the key in `x-goog-api-key`, or the Google AI Ultra plan's
+//! (`createPerUserQuota`), with its token, `store` off and no earlier
+//! interaction. Google's adapter fixes in code which thinking levels each
+//! model takes, so the route knows them before any catalog answers
+//! (`stream_provider.Provider.fixedEfforts`): with no `effort`, the lowest
+//! level the model takes, such as low on Hydrogen and minimal on Flash-Lite,
+//! and none on a model outside Google's table; with `effort: "auto"`, no
+//! level, so Google picks the model's own. A named level the model does not
+//! take gives way to the first with a warning, so no steer fails on it. The
+//! adapter sends nothing for a model the plan does not serve, or while the
+//! plan's monthly allowance is paused, and the attempt fails as
+//! `unavailable`; it writes no output cap, as for the main requests
+//! (`tests/tla/talker/TalkerGoogle.tla`).
+//!
 //! What a reply may be (`reply.zig`): a status or redirect object, or one
 //! `ask_user_question` call, which asks the person (`clarify`).
 //!
