@@ -515,7 +515,7 @@ fn parse_definition(owned: Allocator, id: []const u8, value: std.json.Value, at:
     enter(at, "base_url");
     const url = try required(value, "base_url");
     if (url != .string) return error.InvalidBaseUrl;
-    const normalized = try validate_url(url.string);
+    const normalized = try baseUrl(url.string);
     leave(at);
     enter(at, "auth");
     const auth = try parse_auth(owned, try required(value, "auth"), at, if (mod_source) |src| src.dir else null);
@@ -882,9 +882,13 @@ pub fn validate_model_id(id: []const u8) error{ LimitExceeded, InvalidModelId }!
     }
 }
 
-/// Returns a borrow, removing only one optional trailing slash. No decoding,
-/// case folding, default-port removal, or path-prefix rewriting is performed.
-fn validate_url(url: []const u8) ParseError![]const u8 {
+/// The URL a connection's `base_url` may hold, without one optional trailing
+/// slash: an http or https address with no user, query, or fragment, and plain
+/// http only to a loopback host. No decoding, case folding, default-port
+/// removal, or path rewriting is performed. Every way in that names a
+/// connection from outside a settings file (`env_connection`) is held to the
+/// same rule. Borrows from `url`.
+pub fn baseUrl(url: []const u8) error{ LimitExceeded, InvalidBaseUrl, InsecureBaseUrl }![]const u8 {
     if (url.len > max_url_bytes) return error.LimitExceeded;
     for (url) |byte| {
         if (byte <= 0x20 or byte >= 0x7f or byte == '\\') return error.InvalidBaseUrl;
@@ -1008,7 +1012,7 @@ test "configured provider URL policy and prefix normalization" {
         .{ "HTTPS://Example.com/API/V1", "HTTPS://Example.com/API/V1" },
         .{ "https://[2001:db8::1]/v1", "https://[2001:db8::1]/v1" },
     };
-    for (valid) |pair| try std.testing.expectEqualStrings(pair[1], try validate_url(pair[0]));
+    for (valid) |pair| try std.testing.expectEqualStrings(pair[1], try baseUrl(pair[0]));
     const invalid = [_][]const u8{
         "",                          "https:/example.com",      "https://",                  "https://user:secret@example.com", "https://@example.com",      "https://example.com?",  "https://example.com#",
         "https://example.com/\r\nx", "https://example.com/a b", "https://example.com\\evil", "https://example.com/%0a",         "https://example.com/%7f",   "https://example.com/%", "https://example.com/%zz",
@@ -1016,9 +1020,9 @@ test "configured provider URL policy and prefix normalization" {
         "https://[::1]extra",        "https://[::1]extra:80",   "https://[not-ip]:80",       "https://::1",                     "https://%6cocalhost",       "https://bad..host",     "https://-bad.host",
         "https://bad_host",
     };
-    for (invalid) |url| try std.testing.expectError(error.InvalidBaseUrl, validate_url(url));
+    for (invalid) |url| try std.testing.expectError(error.InvalidBaseUrl, baseUrl(url));
     const insecure = [_][]const u8{ "http://example.com", "ftp://example.com", "http://127.0.0.2", "http://127.1", "http://2130706433", "http://localhost.evil", "http://[::ffff:127.0.0.1]", "http://[0:0:0:0:0:0:0:1]" };
-    for (insecure) |url| try std.testing.expectError(error.InsecureBaseUrl, validate_url(url));
+    for (insecure) |url| try std.testing.expectError(error.InsecureBaseUrl, baseUrl(url));
 }
 
 test "configured provider binding identity separates name endpoint and auth slot" {
@@ -1039,7 +1043,7 @@ test "configured provider binding identity separates name endpoint and auth slot
     changed.auth = .none;
     try std.testing.expect(!std.mem.eql(u8, &identity, &changed.binding_identity()));
     changed = original;
-    changed.base_url = try validate_url("https://openrouter.ai/api/v1/");
+    changed.base_url = try baseUrl("https://openrouter.ai/api/v1/");
     try std.testing.expectEqual(identity, changed.binding_identity());
 }
 
@@ -1271,8 +1275,8 @@ test "configured provider scalar bounds and minimum input budget" {
     try std.testing.expectError(error.LimitExceeded, validate_model_id(text_utils.repeat("m", max_model_bytes + 1)));
     try std.testing.expectError(error.InvalidModelId, validate_model_id("bad\xff"));
     const prefix = "https://example.com/";
-    _ = try validate_url(prefix ++ text_utils.repeat("a", max_url_bytes - prefix.len));
-    try std.testing.expectError(error.LimitExceeded, validate_url(prefix ++ text_utils.repeat("a", max_url_bytes - prefix.len + 1)));
+    _ = try baseUrl(prefix ++ text_utils.repeat("a", max_url_bytes - prefix.len));
+    try std.testing.expectError(error.LimitExceeded, baseUrl(prefix ++ text_utils.repeat("a", max_url_bytes - prefix.len + 1)));
 
     const alloc = std.testing.allocator;
     for ([_]usize{ max_env_bytes, max_env_bytes + 1 }) |length| {

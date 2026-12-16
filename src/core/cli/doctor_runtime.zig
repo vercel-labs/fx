@@ -29,6 +29,7 @@ const types = @import("../shared/types.zig");
 const control_names = @import("../tooling/control_names.zig");
 const tool_dispatch = @import("../tooling/tool_dispatch.zig");
 const configured_provider = @import("../config/configured_provider.zig");
+const env_connection = @import("../config/env_connection.zig");
 const model_provider = @import("../config/model_provider.zig");
 const safe_git = @import("../shell_command/safe_git.zig");
 const command_lex = @import("../shell_command/command_lex.zig");
@@ -498,6 +499,7 @@ pub fn loginCommand(provider: model_provider.ProviderId) []const u8 {
 /// provides it, else settings.json. Caller owns the text.
 fn connectionAuthFix(alloc: Allocator, definition: *const configured_provider.Definition) ![]u8 {
     if (definition.mod_name) |mod| return fmt_rt.allocPrint(alloc, "check the connection's auth in mod {s}", .{mod});
+    if (std.mem.eql(u8, definition.id, env_connection.id)) return fmt_rt.allocPrint(alloc, "set {s} to the server's key", .{env_connection.api_key_env});
     return alloc.dupe(u8, profile_paths.displayText("check the connection's auth in ~/.fx/settings.json"));
 }
 

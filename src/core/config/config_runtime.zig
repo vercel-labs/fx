@@ -28,6 +28,7 @@ const model_provider = @import("model_provider.zig");
 const google_gemini_models = @import("../../gateway/google_gemini_models.zig");
 const model_preferences = @import("model_preferences.zig");
 const configured_provider = @import("configured_provider.zig");
+const env_connection = @import("env_connection.zig");
 const update_target = @import("../upgrade/update_target.zig");
 pub const context_limits = @import("context_limits.zig");
 const fast_talker = @import("fast_talker.zig");
@@ -539,8 +540,10 @@ pub const DetailedSettings = struct {
     sources: ConfigSources = .{},
     /// How the loader used each settings layer.
     layer_uses: LayerUses = .{},
-    /// The provider the settings files name, bound to its connection, before
-    /// `FX_PROVIDER`; null when they name none or one that does not bind.
+    /// The provider a new session starts on, bound to its connection, before
+    /// `FX_PROVIDER`: the connection `FX_BASE_URL` names when it is set, else
+    /// the one the settings files name; null when there is neither, or it does
+    /// not bind.
     profile_provider: ?model_provider.ProviderId = null,
     /// Process-only override; null leaves the profile preference in effect.
     ultrafast_mode_env_override: ?bool = null,
@@ -669,6 +672,10 @@ pub fn unknownProviderMessage(alloc: Allocator, name: []const u8) ![]u8 {
 pub fn connectionAuthHome(alloc: Allocator, definition: ?*const configured_provider.Definition) Allocator.Error![]u8 {
     const found = definition orelse return alloc.dupe(u8, profile_paths.displayText("~/.fx/settings.json or its mod"));
     if (found.mod_name) |mod| return alloc.print("mod {s}", .{mod});
+    // The connection FX_BASE_URL names keeps its key in the environment.
+    if (comptime !build_options.libfx) {
+        if (std.mem.eql(u8, found.id, env_connection.id)) return alloc.dupe(u8, env_connection.api_key_env);
+    }
     return alloc.dupe(u8, profile_paths.displayText("~/.fx/settings.json"));
 }
 
@@ -697,6 +704,12 @@ fn resolve_provider_selection(settings: *Settings, default_provider: DefaultProv
     }
     if (providerEnvOverride()) |raw| {
         settings.provider = model_provider.parse(raw) orelse return error.InvalidProviderValue;
+    } else if (comptime !build_options.libfx) {
+        // FX_BASE_URL names the endpoint this run uses, over the settings'
+        // provider, so setting it points a run at that server. `--provider`
+        // still wins: a flag beats the environment (AGENTS.md, Configuration
+        // and State).
+        if (env_connection.requested()) settings.provider = env_connection.providerId();
     }
     if (settings.provider) |provider| settings.provider = try provider.bind(settings.providers orelse .{});
 }
@@ -727,7 +740,13 @@ pub fn loadConfiguredProviders(alloc: Allocator) !configured_provider.Registry {
     if (comptime build_options.libfx) return settings_reg orelse .{};
     const mods_root = try modsDirFromPaths(alloc, paths);
     defer if (mods_root) |path| alloc.free(path);
-    return (try mergeProfileAndModProviders(alloc, settings_reg, mods_root, null)) orelse .{};
+    var merged = try mergeProfileAndModProviders(alloc, settings_reg, mods_root, null);
+    settings_reg = null;
+    errdefer if (merged) |*reg| reg.deinit(alloc);
+    // FX_BASE_URL names a connection with no file behind it; every reader of
+    // the connections sees it, so credentials and messages agree with the
+    // settings that selected it.
+    return (try env_connection.withConnection(alloc, merged)) orelse .{};
 }
 
 fn modsDirFromPaths(alloc: Allocator, paths: Paths) !?[]u8 {
@@ -949,6 +968,8 @@ pub fn switchConnectionNotice(err: anyerror) ?[]const u8 {
 /// settings again, so call it only on a failure. Caller owns the message.
 pub fn configuredProviderMessage(alloc: Allocator, err: anyerror) Allocator.Error!?[]u8 {
     if (sessionConnectionNotice(err)) |notice| return try alloc.dupe(u8, notice);
+    // A variable that names a connection has no file to name in the message.
+    if (env_connection.failureText(err)) |text| return try alloc.dupe(u8, text);
     if (configured_provider.failure_advice(err)) |advice| {
         var at: configured_provider.FailurePath = .{};
         const refusal = (try refusedProviderSetting(alloc, &at)) orelse return null;
@@ -1408,9 +1429,25 @@ pub fn loadMergedSettingsDetailedFor(
         const mods_root = if (home_dir) |home| try profile_paths.modsDir(alloc, home) else null;
         defer if (mods_root) |path| alloc.free(path);
         settings.providers = try mergeProfileAndModProviders(alloc, settings.providers, mods_root, &diagnostics);
+        // The connection FX_BASE_URL names, first among the settings' own, so
+        // its name wins over a settings connection of the same name.
+        settings.providers = try env_connection.withConnection(alloc, settings.providers);
     }
 
-    const profile_provider = if (settings.provider) |named| named.bind(settings.providers orelse .{}) catch null else null;
+    const profile_provider = blk: {
+        // The provider a new session starts on. FX_BASE_URL's connection is a
+        // connection like the settings' own, and it wins over the settings'
+        // provider, so a session created while the variable is set starts on
+        // it, never on AI Gateway (R4.7).
+        const named: ?model_provider.ProviderId = if (comptime build_options.libfx)
+            settings.provider
+        else if (env_connection.requested())
+            env_connection.providerId()
+        else
+            settings.provider;
+        const provider = named orelse break :blk null;
+        break :blk provider.bind(settings.providers orelse .{}) catch null;
+    };
     try resolve_provider_selection(&settings, default_provider);
     if (default_provider == .resolve and providerEnvOverride() != null) sources.provider = .process_override;
     if (modelEnvOverride() != null) {
@@ -7765,4 +7802,100 @@ test "a mods folder fx can't read says why in words, not by its error's name" {
     defer if (registry) |*reg| reg.deinit(std.testing.allocator);
     try std.testing.expectEqual(@as(usize, 1), diagnostics.items.len);
     try std.testing.expectEqualStrings("mods folder could not be read: a part of the path is not a folder.", diagnostics.items[0].message.?);
+}
+
+/// The environment a test with a settings file reads: `HOME` points at the
+/// profile, and `pairs` sets what the test needs beyond it.
+fn installTestEnvironment(alloc: Allocator, map: *std.process.Environ.Map, home: []const u8, pairs: []const [2][]const u8) !void {
+    map.* = std.process.Environ.Map.init(alloc);
+    try map.put("HOME", home);
+    for (pairs) |pair| try map.put(pair[0], pair[1]);
+    io_mod.setEnvironMap(map);
+}
+
+test "FX_BASE_URL names the connection a run uses, over the settings' provider" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), ".fx");
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    try writeFixtureFile(tmp.dir, ".fx/settings.json",
+        \\{"provider":"local","providers":{"local":{"protocol":"openai-chat-completions","base_url":"http://127.0.0.1:11434/v1","auth":{"type":"none"}}}}
+    );
+
+    var map: std.process.Environ.Map = undefined;
+    try installTestEnvironment(alloc, &map, root, &.{
+        .{ env_connection.base_url_env, "http://127.0.0.1:4010/v1/messages" },
+        .{ env_connection.api_key_env, "sk-test" },
+    });
+    defer {
+        io_mod.resetEnvironForTest();
+        map.deinit();
+    }
+
+    var detailed = try loadMergedSettingsDetailedFromHome(alloc, root, root);
+    defer detailed.deinit(alloc);
+    const settings = &detailed.settings;
+    // The variable names the endpoint this run sends to, so it beats the
+    // settings' provider; the settings' own connections stay available.
+    try std.testing.expectEqualStrings(env_connection.id, settings.provider.?.label());
+    const registry = settings.providers.?;
+    const definition = registry.get(env_connection.id).?;
+    try std.testing.expectEqualStrings("http://127.0.0.1:4010/v1", definition.base_url);
+    try std.testing.expectEqual(configured_provider.Protocol.@"anthropic-messages", definition.protocol);
+    try std.testing.expectEqual(configured_provider.Auth{ .bearer = env_connection.api_key_env }, definition.auth);
+    try std.testing.expect(registry.get("local") != null);
+}
+
+test "FX_PROVIDER picks the provider over the connection FX_BASE_URL names" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), ".fx");
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    try writeFixtureFile(tmp.dir, ".fx/settings.json", "{}");
+
+    var map: std.process.Environ.Map = undefined;
+    try installTestEnvironment(alloc, &map, root, &.{
+        .{ env_connection.base_url_env, "http://127.0.0.1:4010/v1" },
+        .{ "FX_PROVIDER", "gateway" },
+    });
+    defer {
+        io_mod.resetEnvironForTest();
+        map.deinit();
+    }
+
+    var detailed = try loadMergedSettingsDetailedFromHome(alloc, root, root);
+    defer detailed.deinit(alloc);
+    try std.testing.expectEqualStrings("gateway", detailed.settings.provider.?.label());
+    // The variable still names a connection a session may switch to.
+    try std.testing.expect(detailed.settings.providers.?.get(env_connection.id) != null);
+}
+
+test "a refused FX_BASE_URL fails the load with words that name the variable" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), ".fx");
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    try writeFixtureFile(tmp.dir, ".fx/settings.json", "{}");
+
+    var map: std.process.Environ.Map = undefined;
+    try installTestEnvironment(alloc, &map, root, &.{
+        .{ env_connection.base_url_env, "ftp://example.com/v1" },
+    });
+    defer {
+        io_mod.resetEnvironForTest();
+        map.deinit();
+    }
+
+    // A run whose endpoint cannot be used fails rather than sending prompts to
+    // the settings' provider (RULES.md R4.7).
+    try std.testing.expectError(error.EnvConnectionUrl, loadMergedSettingsDetailedFromHome(alloc, root, root));
+    const message = (try configuredProviderMessage(alloc, error.EnvConnectionUrl)).?;
+    defer alloc.free(message);
+    try std.testing.expect(std.mem.startsWith(u8, message, "FX_BASE_URL is not an http or https URL"));
 }

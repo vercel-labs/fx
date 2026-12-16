@@ -111,6 +111,75 @@ describe("configured providers", () => {
     } finally { server.stop(true); f.close(); }
   }, 25000);
 
+  test("FX_BASE_URL points fx ask at a server that no settings entry names", async () => {
+    const f = fixture(body => completion(body.model, "answered from the variable"));
+    try {
+      const base = f.settings.providers.local.base_url;
+      delete (f.settings as any).provider;
+      delete (f.settings as any).providers;
+      delete (f.settings as any).models;
+      f.save();
+      const result = await runFx(["ask", "--json", "--no-save", "hello"], {
+        cwd: f.workspace,
+        env: { ...f.env, FX_BASE_URL: base, FX_MODEL: "local-model" },
+        timeoutMs: 20000,
+      });
+      if (result.code !== 0) throw new Error(result.stdout + result.stderr);
+      expect(JSON.parse(result.stdout).output).toBe("answered from the variable");
+      expect(f.requests).toHaveLength(1);
+      expect(f.requests[0].path).toBe("/v1/chat/completions");
+      // No FX_API_KEY, so the request carries no credential.
+      expect(f.requests[0].authorization).toBeNull();
+      expect(f.requests[0].body.tools.length).toBeGreaterThan(0);
+    } finally { f.close(); }
+  }, 25000);
+
+  test("FX_BASE_URL's endpoint path picks the protocol, and FX_API_KEY is the bearer token", async () => {
+    const f = fixture(body => completion(body.model, "answered with a key"));
+    try {
+      const base = f.settings.providers.local.base_url;
+      delete (f.settings as any).provider;
+      delete (f.settings as any).providers;
+      delete (f.settings as any).models;
+      f.save();
+      const result = await runFx(["ask", "--json", "--no-save", "hello"], {
+        cwd: f.workspace,
+        // The endpoint a server's docs show, rather than the API prefix.
+        env: { ...f.env, FX_BASE_URL: `${base}/chat/completions`, FX_API_KEY: "env-key", FX_MODEL: "local-model" },
+        timeoutMs: 20000,
+      });
+      if (result.code !== 0) throw new Error(result.stdout + result.stderr);
+      expect(JSON.parse(result.stdout).output).toBe("answered with a key");
+      expect(f.requests).toHaveLength(1);
+      expect(f.requests[0].path).toBe("/v1/chat/completions");
+      expect(f.requests[0].authorization).toBe("Bearer env-key");
+    } finally { f.close(); }
+  }, 25000);
+
+  test("a session that ran on FX_BASE_URL's connection refuses to resume without the variable", async () => {
+    const f = fixture(body => completion(body.model, "first answer"));
+    try {
+      const base = f.settings.providers.local.base_url;
+      delete (f.settings as any).provider;
+      delete (f.settings as any).providers;
+      delete (f.settings as any).models;
+      f.save();
+      const first = await runFx(["ask", "--json", "hello"], {
+        cwd: f.workspace,
+        env: { ...f.env, FX_BASE_URL: base, FX_MODEL: "local-model" },
+        timeoutMs: 20000,
+      });
+      if (first.code !== 0) throw new Error(first.stdout + first.stderr);
+      const sessionId = JSON.parse(first.stdout).session_id;
+      // The session keeps its history with that connection: without the
+      // variable nothing is sent anywhere else (RULES.md R4.7).
+      const resumed = await runFx(["ask", "--resume", sessionId, "again"], { cwd: f.workspace, env: f.env, timeoutMs: 20000 });
+      expect(resumed.code).not.toBe(0);
+      expect(resumed.stderr).toContain("custom connection is no longer");
+      expect(f.requests).toHaveLength(1);
+    } finally { f.close(); }
+  }, 25000);
+
   test("reasoning-only completion after silent tools reaches the continuation request", async () => {
     let calls = 0;
     const f = fixture(body => {
