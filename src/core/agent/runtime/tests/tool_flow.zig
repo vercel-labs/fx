@@ -2957,6 +2957,7 @@ fn lifecycleCallId(event: types.ToolLifecycleEvent) ?[]const u8 {
         .provisional => |value| value.id.call_id,
         .authoritative_started => |value| value.id.call_id,
         .progress => |value| value.id.call_id,
+        .command_status => |value| value.id.call_id,
         .terminal => |value| value.id.call_id,
         .turn_finished => null,
     };
@@ -4739,7 +4740,7 @@ test "same-batch retarget defers stale scoped call before permission and reloads
                 );
             },
             .authoritative_started => stale_authoritative += 1,
-            .turn_finished => unreachable,
+            .command_status, .turn_finished => unreachable,
         }
     }
     try std.testing.expectEqual(@as(usize, 1), stale_provisional);

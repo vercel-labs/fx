@@ -12499,6 +12499,73 @@ test "a nameless late streamed start on a cancelled row is traced as ignored" {
     try std.testing.expect(std.mem.find(u8, trace, "late lifecycle event ignored turn_id=1 kind=provisional") != null);
 }
 
+test "a command's status shows after its row's own line, dim and cut to the width, and an empty one, a new line of the row's own, and the call's end each take it away" {
+    const alloc = std.testing.allocator;
+    var runtime = lifecycleTestRuntime();
+    defer runtime.deinit(alloc);
+    const call = lifecycleId(1, "shell-1");
+    _ = try runtime.applyToolLifecycle(alloc, .{ .authoritative_started = .{
+        .id = call,
+        .reconciles_provisional_call_id = null,
+        .tool_name = "shell",
+        .activity_kind = .command,
+        .arguments_json = "{\"action\":\"run\",\"command\":\"make release\"}",
+    } });
+    _ = try runtime.applyToolLifecycle(alloc, .{ .progress = .{ .id = call, .text = "● Running make release" } });
+    const entry_id = runtime.toolActivityRecord(call).?.entry_id;
+    const own = try alloc.dupe(u8, rawEntryBytesForTest(&runtime, entry_id));
+    defer alloc.free(own);
+    const own_line = std.mem.trimEnd(u8, own, "\n");
+    const with = struct {
+        fn status(a: Allocator, line: []const u8, text: []const u8) ![]u8 {
+            return std.mem.concat(a, u8, &.{ line, ui_render.dim_style, " \u{00b7} ", text, ui_render.reset_style, "\n" });
+        }
+    };
+
+    _ = try runtime.applyToolLifecycle(alloc, .{ .command_status = .{ .id = call, .text = "linking 3/7" } });
+    const first = try with.status(alloc, own_line, "linking 3/7");
+    defer alloc.free(first);
+    try std.testing.expectEqualStrings(first, rawEntryBytesForTest(&runtime, entry_id));
+    // The newest wins, after the row's own line, not after the last status.
+    _ = try runtime.applyToolLifecycle(alloc, .{ .command_status = .{ .id = call, .text = "linking 4/7" } });
+    const newer = try with.status(alloc, own_line, "linking 4/7");
+    defer alloc.free(newer);
+    try std.testing.expectEqualStrings(newer, rawEntryBytesForTest(&runtime, entry_id));
+    // A long one is cut so the line fits the transcript's width.
+    _ = try runtime.applyToolLifecycle(alloc, .{ .command_status = .{ .id = call, .text = text_utils.repeat("x", 200) } });
+    const cut = rawEntryBytesForTest(&runtime, entry_id);
+    try std.testing.expect(std.mem.endsWith(u8, cut, "...\x1b[0m\n"));
+    try std.testing.expect(display_width.visibleWidthIgnoringAnsi(std.mem.trimEnd(u8, cut, "\n")) <= runtime.transcriptWrapCols());
+    // Empty shows the row's own line alone again.
+    _ = try runtime.applyToolLifecycle(alloc, .{ .command_status = .{ .id = call, .text = "" } });
+    try std.testing.expectEqualStrings(own, rawEntryBytesForTest(&runtime, entry_id));
+
+    // A new line of the row's own replaces the status, and the next one shows after it.
+    _ = try runtime.applyToolLifecycle(alloc, .{ .command_status = .{ .id = call, .text = "linking 5/7" } });
+    _ = try runtime.applyToolLifecycle(alloc, .{ .progress = .{ .id = call, .text = "● Running make release again" } });
+    const again = try alloc.dupe(u8, rawEntryBytesForTest(&runtime, entry_id));
+    defer alloc.free(again);
+    try std.testing.expect(std.mem.find(u8, again, "linking") == null);
+    _ = try runtime.applyToolLifecycle(alloc, .{ .command_status = .{ .id = call, .text = "linking 6/7" } });
+    const after_again = try with.status(alloc, std.mem.trimEnd(u8, again, "\n"), "linking 6/7");
+    defer alloc.free(after_again);
+    try std.testing.expectEqualStrings(after_again, rawEntryBytesForTest(&runtime, entry_id));
+
+    // The call's end shows its end, and a late status changes nothing.
+    _ = try runtime.applyToolLifecycle(alloc, .{ .terminal = .{
+        .id = call,
+        .outcome = .{ .kind = .completed, .summary = "Ran make release" },
+        .result = "built",
+    } });
+    const ended = try alloc.dupe(u8, rawEntryBytesForTest(&runtime, entry_id));
+    defer alloc.free(ended);
+    try std.testing.expect(std.mem.find(u8, ended, "linking") == null);
+    _ = try runtime.applyToolLifecycle(alloc, .{ .command_status = .{ .id = call, .text = "late" } });
+    try std.testing.expectEqualStrings(ended, rawEntryBytesForTest(&runtime, entry_id));
+    // A status for a call with no row shows nothing and fails nothing.
+    _ = try runtime.applyToolLifecycle(alloc, .{ .command_status = .{ .id = lifecycleId(1, "no-such-call"), .text = "lost" } });
+}
+
 test "late starts and progress leave a row the cancel key showed cancelled as it is" {
     const alloc = std.testing.allocator;
     for ([_]bool{ false, true }) |streaming_at_cancel| {

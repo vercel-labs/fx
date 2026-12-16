@@ -612,6 +612,7 @@ pub fn Runtime(comptime App: type) type {
                 .tracker = &agent.change_tracker,
                 .mcp_progress_ctx = @ptrCast(agent),
                 .on_mcp_progress = app_callbacks.Bindings(App).onMcpProgress,
+                .command_status = .{ .context = @ptrCast(agent), .show_fn = app_callbacks.Bindings(App).onCommandStatus },
                 .tool_progress_ctx = @ptrCast(agent),
                 .on_tool_progress = app_callbacks.Bindings(App).onToolProgress,
                 .nested_tool_lifecycle = .{

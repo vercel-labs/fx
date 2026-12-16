@@ -1229,6 +1229,7 @@ fn formatTurnSummaryLine(buf: []u8, summary: types.TurnSummary) []const u8 {
 fn lifecycleEventTurnId(event: types.ToolLifecycleEvent) u64 {
     return switch (event) {
         .provisional => |payload| payload.id.turn_id,
+        .command_status => |payload| payload.id.turn_id,
         .authoritative_started => |payload| payload.id.turn_id,
         .progress => |payload| payload.id.turn_id,
         .terminal => |payload| payload.id.turn_id,
@@ -1361,6 +1362,20 @@ test "a direct MCP call's start names its tool by the names its event carries, a
         try std.testing.expect(std.mem.startsWith(u8, line, case.line));
         if (case.mcp_tool != null) try std.testing.expect(std.mem.find(u8, line, case.tool) == null);
     }
+}
+
+/// `base`, a row's own line, with `status` after it, dim:
+/// `● Running make release · linking 3/7`. The status is cut so the line
+/// fits in `cols` columns, and a row whose own line leaves no room for it, or
+/// an empty status, shows `base` alone. Caller owns the line.
+fn commandStatusLine(alloc: Allocator, base: []const u8, status: []const u8, cols: u16) ![]u8 {
+    const separator = " \u{00b7} ";
+    const used = display_width.visibleWidthIgnoringAnsi(base) + display_width.visibleWidth(separator);
+    // Room for at least one character and "...".
+    if (status.len == 0 or used + 4 > cols) return lifecycleLine(alloc, base);
+    var clipped_buf: [256]u8 = undefined;
+    const clipped = text_utils.clippedLabel(&clipped_buf, status, cols - used);
+    return alloc.print("{s}{s}{s}{s}{s}\n", .{ base, ui_render.dim_style, separator, clipped, ui_render.reset_style });
 }
 
 fn lifecycleLine(alloc: Allocator, text: []const u8) ![]u8 {
@@ -7124,6 +7139,11 @@ pub const TranscriptRuntime = struct {
                 progress.id,
                 progress.text,
             ),
+            .command_status => |status| self.applyCommandStatusLifecycle(
+                alloc,
+                status.id,
+                status.text,
+            ),
             .terminal => |terminal| self.applyTerminalLifecycle(
                 alloc,
                 terminal.id,
@@ -7845,6 +7865,50 @@ pub const TranscriptRuntime = struct {
             return null;
         }
         const line = try lifecycleProgressLine(alloc, text);
+        defer alloc.free(line);
+        if (!try self.replacePinnedLifecycleStatus(
+            alloc,
+            record.entry_id,
+            line,
+            false,
+        )) return error.MissingLifecycleTranscriptEntry;
+        // The row's own new line: a later status shows after this one.
+        if (record.command_status_base) |base| {
+            alloc.free(base);
+            record.command_status_base = null;
+        }
+        return null;
+    }
+
+    /// Shows the status of the command a call runs or follows after the
+    /// row's own line, dim and cut to the transcript's width; an empty one
+    /// shows the line alone again (`commandStatusLine`). A status is
+    /// transient, so one for a call with no row, or whose row shows its end,
+    /// is traced and shows nothing, never an error.
+    fn applyCommandStatusLifecycle(
+        self: *TranscriptRuntime,
+        alloc: Allocator,
+        id: types.ToolLifecycleId,
+        text: []const u8,
+    ) !?types.ToolActivityKind {
+        const record = self.notebook.lifecycle_state.recordPtr(id) orelse {
+            traceLateLifecycleEvent(id, "command_status");
+            return null;
+        };
+        if (record.showsEnd()) {
+            traceLateLifecycleEvent(id, "command_status");
+            return null;
+        }
+        const base = record.command_status_base orelse base: {
+            const index = entryIndex(self, record.entry_id) orelse {
+                debug_trace.logf("ui_activity", "command status shows nothing: no row turn_id={d} dropped=status bytes={d}", .{ id.turn_id, text.len });
+                return null;
+            };
+            const owned = try alloc.dupe(u8, std.mem.trimEnd(u8, self.notebook.entries.items[index].raw_bytes.bytes, "\n"));
+            record.command_status_base = owned;
+            break :base owned;
+        };
+        const line = try commandStatusLine(alloc, base, text, self.transcriptWrapCols());
         defer alloc.free(line);
         if (!try self.replacePinnedLifecycleStatus(
             alloc,

@@ -462,7 +462,7 @@ fn batchContainsTerminalClosure(
             .turn_finished => |finished| {
                 if (finished.turn_id == id.turn_id) return true;
             },
-            .provisional, .authoritative_started, .progress => {},
+            .provisional, .authoritative_started, .progress, .command_status => {},
         }
     }
     return false;
@@ -558,6 +558,7 @@ fn scanSegmentEvent(state: HeadSegmentScan, event: WorkerEvent) HeadSegmentScan 
             .provisional => |value| .{ .turn = value.id.turn_id },
             .authoritative_started => |value| .{ .turn = value.id.turn_id },
             .progress => |value| .{ .turn = value.id.turn_id },
+            .command_status => |value| .{ .turn = value.id.turn_id },
             .terminal => |value| .{ .turn = value.id.turn_id },
         },
         else => state,
@@ -732,7 +733,7 @@ pub fn Runtime(comptime App: type) type {
                 .tool_lifecycle => |lifecycle| switch (lifecycle.*) {
                     .provisional => |started| cancelledToolStartAdmission(presenter, started.id, batch_events),
                     .authoritative_started => |started| cancelledToolStartAdmission(presenter, started.id, batch_events),
-                    .progress => .drop,
+                    .progress, .command_status => .drop,
                     .terminal => |terminal| if (presenter.record(terminal.id) == null)
                         .drop
                     else
@@ -2152,7 +2153,7 @@ pub fn Runtime(comptime App: type) type {
                                     break :events;
                                 }
                             },
-                            .progress, .terminal, .turn_finished => {},
+                            .progress, .command_status, .terminal, .turn_finished => {},
                         }
                         if (comptime agents.hasAgentField(App, "child_run")) {
                             app_agents_runtime.Runtime(App).noteChildToolLifecycle(app, agent, lifecycle.*);
@@ -2363,7 +2364,7 @@ pub fn Runtime(comptime App: type) type {
             lifecycle: types.ToolLifecycleEvent,
         ) !void {
             const tool_work_active = switch (lifecycle) {
-                .provisional, .authoritative_started, .progress => true,
+                .provisional, .authoritative_started, .progress, .command_status => true,
                 .terminal, .turn_finished => false,
             };
             const transition = try presenter.apply(
@@ -2395,7 +2396,8 @@ pub fn Runtime(comptime App: type) type {
                             );
                         }
                     },
-                    .provisional, .authoritative_started, .progress, .turn_finished => {},
+                    // A status is transient: the session keeps none.
+                    .provisional, .authoritative_started, .progress, .command_status, .turn_finished => {},
                 }
             }
 
@@ -3006,7 +3008,7 @@ const FakeShell = struct {
                     self.fail_next_update = false;
                     return error.InjectedTranscriptUpdateFailure;
                 },
-                .provisional, .authoritative_started => {},
+                .provisional, .authoritative_started, .command_status => {},
             }
         }
         return self.lifecycle.applyToolLifecycle(alloc, event);
@@ -3536,7 +3538,7 @@ const NoopBridge = struct {
             .applied_activity_kind = applied_activity_kind,
             .terminal_record = switch (event) {
                 .terminal => |terminal| app.shell.toolActivityRecord(terminal.id),
-                .provisional, .authoritative_started, .progress, .turn_finished => null,
+                .provisional, .authoritative_started, .progress, .command_status, .turn_finished => null,
             },
         };
     }
