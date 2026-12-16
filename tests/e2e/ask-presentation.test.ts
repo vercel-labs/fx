@@ -3033,7 +3033,7 @@ describe("fx ask presentation", () => {
   );
 
   test.skipIf(!tmuxAvailable())(
-    "a shorter window while the Working row shows keeps every row once and leaves no Working row",
+    "a shorter window after a call, while the next reply waits, keeps every row once and leaves no Working row",
     async () => {
       let releaseFinal: (() => void) | undefined;
       const finalGate = new Promise<void>((resolve) => {
@@ -3048,7 +3048,6 @@ describe("fx ask presentation", () => {
       ]);
       try {
         await session.waitForText("● Reading resize-fixture.txt", TIMEOUT);
-        await session.waitForText("Working", TIMEOUT);
         await session.resizeWindow(100, 12);
         releaseFinal!();
         await session.waitForText("__FX_EXIT_0__", TIMEOUT);
@@ -3063,6 +3062,24 @@ describe("fx ask presentation", () => {
         ...rowTags("B", 25),
         "__FX_EXIT_0__",
       ]);
+      expect(scrollback).not.toContain("Working");
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+    },
+    TIMEOUT * 2,
+  );
+
+  test.skipIf(!tmuxAvailable())(
+    "a shorter window while the Working row shows keeps every row once and leaves no Working row",
+    async () => {
+      const held = heldFakeGatewayFinalText();
+      const { session, stderrPath } = await startResizeAsk(100, 24, [() => held.response]);
+      await session.waitForText("Working", TIMEOUT);
+      await session.resizeWindow(100, 12);
+      held.release(resizeRows("B", 25));
+      await session.waitForText("__FX_EXIT_0__", TIMEOUT);
+      const scrollback = await session.captureFullScrollback();
+      expectEachOnceInOrder(scrollback, [...shellTags, ...rowTags("B", 25), "__FX_EXIT_0__"]);
+      expect(scrollback.split(FAKE_GATEWAY_MODEL)).toHaveLength(2);
       expect(scrollback).not.toContain("Working");
       expect(readFileSync(stderrPath, "utf8")).toBe("");
     },
