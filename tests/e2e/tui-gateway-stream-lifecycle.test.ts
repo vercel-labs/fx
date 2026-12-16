@@ -4237,6 +4237,53 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
     TIMEOUT * 2,
   );
 
+  test("progress is visible before the first tool and between tools when the plan changes", async () => {
+    const opening = "I will check where the release notes live.";
+    const update = "The index points to the archive. I will check it there.";
+    const first: HoldState = { started: false, cancelled: false };
+    const second: HoldState = { started: false, cancelled: false };
+    const beforeRead = (hold: HoldState, text: string, path: string) => () => heldGatewayResponse(
+      hold,
+      [{ type: "text-delta", id: "progress", delta: `${text}\n\n` }],
+      [
+        { type: "tool-call", toolCallId: path, toolName: "read_file", input: { path } },
+        { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+      ],
+    );
+    const { queuedGateway, stderrPath } = await launchRouteRecoveryTui("fx-progress-", [
+      beforeRead(first, opening, "index.txt"),
+      beforeRead(second, update, "archive.txt"),
+      fakeGatewayFinalText("The release shipped on Monday."),
+    ], { settings: { session_titles: false }, width: 100 });
+    writeFileSync(join(root!, "workspace", "index.txt"), "See archive.txt");
+    writeFileSync(join(root!, "workspace", "archive.txt"), "Shipped on Monday");
+    try {
+      await session!.sendText("When did the release ship?");
+      await session!.waitForText(opening, TIMEOUT);
+      expect(queuedGateway.requests).toHaveLength(1);
+      const base = parseGatewayRequest(queuedGateway.requests[0]!.body).prompt![0]!;
+      expect(contentText(base.content)).toContain("Before the first tool call, always send one short update");
+      expect(contentText(base.content)).toContain("When a finding changes the plan");
+      first.release!();
+      await session!.waitForText(update, TIMEOUT);
+      expect(queuedGateway.requests).toHaveLength(2);
+      expect(queuedGateway.requests[1]!.body).toContain("See archive.txt");
+      second.release!();
+      await session!.waitForReplyAndTurnEnd("The release shipped on Monday.", TIMEOUT);
+      expect(queuedGateway.requests).toHaveLength(3);
+      expect(queuedGateway.requests[2]!.body).toContain("Shipped on Monday");
+      const text = await session!.captureFullScrollback();
+      expect(text).toContain(opening);
+      expect(text).toContain(update);
+      expect(text.indexOf(opening)).toBeLessThan(text.indexOf(update));
+      expect(text.indexOf(update)).toBeLessThan(text.indexOf("The release shipped on Monday."));
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+    } finally {
+      first.release?.();
+      second.release?.();
+    }
+  }, TIMEOUT * 2);
+
   test(
     "assistant publishes a complete markdown block before the following tool",
     async () => {
