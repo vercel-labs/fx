@@ -78,6 +78,8 @@ def check_file(state: str, *checks: dict) -> str:
     return json.dumps({"ticket": "FXC-7", "state": state, "checks": list(checks)})
 
 
+# Both targets measured, and neither grew: the size rule passes them.
+UNCHANGED_SIZES = [size_report.TargetSize(target, 0, 5, 5, "") for target in size_report.TARGETS]
 PASSING = {"name": "true", "argv": ["true"], "passes": True}
 FAILING = {"name": "false", "argv": ["false"], "passes": False}
 
@@ -183,54 +185,6 @@ class KindTests(RepoTestCase):
         self.repo.write("build.zig", 'const root = b.path("src/host/main.zig");\n')
         self.repo.write("scripts/detect-ci-need.sh", "  src/host/serve/*|src/host/) need=1 ;;\n")
         self.assertEqual([], pr_rules.kind_problems("move", self.changes(base)))
-
-    def test_a_path_added_to_a_case_arm_passes_in_a_move(self) -> None:
-        # scripts/arch-move.py adds a moved file to the case arm whose glob
-        # took it, so CI starts the same jobs for it.
-        text = 'case "$path" in\n  src/acp/*)\n    acp=true ;;\n  src/core/session/* | \\\n    build.zig)\n    s=true ;;\nesac\n'
-        self.repo.write("scripts/detect-ci-need.sh", text)
-        base = self.repo.commit()
-        self.repo.write(
-            "scripts/detect-ci-need.sh",
-            text.replace("src/acp/*)", "src/acp/* | src/host/x.zig)").replace("build.zig)", "build.zig | src/journal/s.zig)"),
-        )
-        self.assertEqual([], pr_rules.kind_problems("move", self.changes(base)))
-
-    def test_a_unit_test_group_renamed_in_its_weights_passes_in_a_move(self) -> None:
-        # scripts/arch-move.py renames a group whose tested files all move to
-        # one new group. A group is a path from src/ with no file extension.
-        self.repo.write("scripts/unit_test_weights.json", UNIT_TEST_WEIGHTS)
-        base = self.repo.commit()
-        renamed = UNIT_TEST_WEIGHTS.replace('"acp/history_pages"', '"protocol/acp"').replace('"main"', '"host/main"')
-        self.repo.write("scripts/unit_test_weights.json", renamed)
-        self.assertEqual([], pr_rules.kind_problems("move", self.changes(base)))
-
-    def test_planted_move_that_changes_a_group_seconds_or_another_key_fails(self) -> None:
-        self.repo.write("scripts/unit_test_weights.json", UNIT_TEST_WEIGHTS)
-        self.repo.write("scripts/other.json", UNIT_TEST_WEIGHTS)
-        base = self.repo.commit()
-        for path, old, new in (
-            ("scripts/unit_test_weights.json", '"core/flight_recorder": 5.1', '"core/recorder": 5.2'),
-            ("scripts/unit_test_weights.json", '"core/flight_recorder"', '"core/flight recorder"'),
-            ("scripts/unit_test_weights.json", '"run_seconds"', '"run_time"'),
-            ("scripts/other.json", '"acp/history_pages"', '"protocol/acp"'),
-        ):
-            with self.subTest(new):
-                self.repo.write(path, UNIT_TEST_WEIGHTS.replace(old, new))
-                self.assertEqual([f"{path}: a move PR changes only path lines"], pr_rules.kind_problems("move", self.changes(base)))
-                self.repo.write(path, UNIT_TEST_WEIGHTS)
-
-    def test_planted_move_that_adds_a_word_or_a_pipe_stage_fails(self) -> None:
-        text = '  src/acp/*)\n    acp=true ;;\nout=$(cat src/a.txt)\n'
-        self.repo.write("scripts/detect-ci-need.sh", text)
-        base = self.repo.commit()
-        for old, new in (("src/acp/*)", "src/acp/* | other)"), ("src/acp/*)", "src/acp/* | src/b/*) x=1"), ("src/a.txt)", "src/a.txt | scripts/f.sh)")):
-            with self.subTest(new):
-                self.repo.write("scripts/detect-ci-need.sh", text.replace(old, new))
-                self.assertEqual(
-                    ["scripts/detect-ci-need.sh: a move PR changes only path lines"],
-                    pr_rules.kind_problems("move", self.changes(base)),
-                )
 
     def test_planted_move_that_reorders_lines_fails(self) -> None:
         text = "const a = 1;\nconst b = 2;\nconst c = 3;\n"
@@ -413,6 +367,172 @@ class KindTests(RepoTestCase):
                 "tests/tla/x/X.tla: an existing E2E test or TLA+ model was changed",
             ],
             pr_rules.frozen_problems(self.changes(base)),
+        )
+
+
+ARMS = 'case "$path" in\n  src/acp/*)\n    acp=true ;;\n  src/core/session/* | \\\n    build.zig)\n    s=true ;;\n  src/*)\n    src=true ;;\nesac\nout=$(cat src/a.txt)\n'
+
+
+def arm_with(*patterns: str) -> pr_rules.CaseArm:
+    return pr_rules.CaseArm(0, 1, patterns)
+
+
+class ArchMoveLineTests(RepoTestCase):
+    """The two kinds of lines that scripts/arch-move.py writes besides path
+    rewrites, which a move PR keeps (FXC-4702), and every other change to
+    such a line, which it refuses."""
+
+    def base_with(self, files: dict[str, str], moved: tuple[str, ...]) -> str:
+        for n, path in enumerate(moved):
+            self.repo.write(path, f"const id = {n};\n" * 5)
+        for path, text in files.items():
+            self.repo.write(path, text)
+        return self.repo.commit()
+
+    def move_and_check(self, base: str, moves: dict[str, str], writes: dict[str, str]) -> list[str]:
+        for old, new in moves.items():
+            self.repo.move(old, new)
+        for path, text in writes.items():
+            self.repo.write(path, text)
+        changes = pr_rules.diff_changes(self.repo.root, base, self.repo.commit())
+        self.assertEqual(set(moves.items()), {(c.old_path, c.new_path) for c in changes if c.status == "R"})
+        return pr_rules.kind_problems("move", changes)
+
+    def test_a_moved_file_added_to_a_case_arm_passes(self) -> None:
+        # scripts/arch-move.py adds a moved file to the case arm whose glob
+        # took it, so CI starts the same jobs for it, in each detector.
+        moved = ("src/acp/x.zig", "src/acp/y.zig", "src/core/session/s.zig")
+        for detector in pr_rules.ARM_FILES:
+            with self.subTest(detector), tempfile.TemporaryDirectory() as folder:
+                self.repo = GitRepo(pathlib.Path(folder))
+                base = self.base_with({detector: ARMS}, moved)
+                text = ARMS.replace("src/acp/*)", "src/acp/* | src/host/x.zig | src/host/y.zig)").replace("build.zig)", "build.zig | src/journal/s.zig)")
+                moves = {"src/acp/x.zig": "src/host/x.zig", "src/acp/y.zig": "src/host/y.zig", "src/core/session/s.zig": "src/journal/s.zig"}
+                self.assertEqual([], self.move_and_check(base, moves, {detector: text}))
+
+    def test_planted_case_arm_change_that_arch_move_does_not_write_fails(self) -> None:
+        detector = "scripts/detect-ci-need.sh"
+        for old, new in (
+            ("src/acp/*)", "src/acp/* | other)"),
+            ("src/acp/*)", "src/acp/* | src/b/*)"),
+            ("src/acp/*)", "src/acp/* | src/acp/x.zig)"),
+            # An edited file is no moved file, though the PR changes it.
+            ("src/acp/*)", f"src/acp/* | {detector})"),
+            ("src/acp/*)", "src/host/x.zig | src/acp/*)"),
+            ("src/acp/*)", "src/acp/* | src/host/x.zig) x=1"),
+            ("src/acp/*)", "src/acp/* | src/host/x.zig | other)"),
+            ("src/acp/*)", "src/acp/* | src/host/x.zig | src/host/x.zig)"),
+            # The move script adds a new path only to the first arm that took
+            # the old one in its `case` block.
+            ("build.zig)", "build.zig | src/host/x.zig)"),
+            ("src/*)", "src/* | src/host/x.zig)"),
+            ("src/acp/*)", "src/acp/*|src/host/x.zig)"),
+            ("src/a.txt)", "src/a.txt | src/host/x.zig)"),
+        ):
+            with self.subTest(new), tempfile.TemporaryDirectory() as folder:
+                self.repo = GitRepo(pathlib.Path(folder))
+                base = self.base_with({detector: ARMS}, ("src/acp/x.zig",))
+                self.assertEqual(
+                    [f"{detector}: a move PR changes only path lines"],
+                    self.move_and_check(base, {"src/acp/x.zig": "src/host/x.zig"}, {detector: ARMS.replace(old, new)}),
+                )
+
+    def test_planted_case_arm_path_that_the_arm_takes_already_fails(self) -> None:
+        # The move script adds a new path only when the arm misses it: the
+        # glob takes src/acp/sub/x.zig, and the rewritten literal takes
+        # src/b/y.zig.
+        detector = "scripts/detect-ci-need.sh"
+        text = ARMS.replace("src/acp/*)", "src/acp/* | src/a/y.zig)")
+        for moves, new in (
+            ({"src/acp/x.zig": "src/acp/sub/x.zig"}, text.replace("src/acp/* | src/a/y.zig)", "src/acp/* | src/a/y.zig | src/acp/sub/x.zig)")),
+            ({"src/a/y.zig": "src/b/y.zig"}, text.replace("src/acp/* | src/a/y.zig)", "src/acp/* | src/b/y.zig | src/b/y.zig)")),
+        ):
+            with self.subTest(new), tempfile.TemporaryDirectory() as folder:
+                self.repo = GitRepo(pathlib.Path(folder))
+                base = self.base_with({detector: text}, tuple(moves))
+                self.assertEqual([f"{detector}: a move PR changes only path lines"], self.move_and_check(base, moves, {detector: new}))
+
+    def test_many_added_alternatives_are_judged_in_linear_time(self) -> None:
+        paths = [f"src/host/f{n}.zig" for n in range(3000)]
+        arm = arm_with("src/acp/*", *paths)
+        addition = pr_rules.ArmAddition(frozenset(paths), arm)
+        started = time.monotonic()
+        self.assertTrue(pr_rules.same_but_arm_paths("  src/acp/*)", "  src/acp/* | " + " | ".join(paths) + ")", addition))
+        self.assertLess(time.monotonic() - started, 1.0)
+
+    def test_planted_case_arm_that_gets_an_edited_file_fails(self) -> None:
+        # src/acp/main.zig changes only its import path, and the arm takes
+        # it, but it does not move, so the move script never adds it.
+        detector = "scripts/detect-ci-need.sh"
+        base = self.base_with({detector: ARMS, "src/acp/main.zig": 'const x = @import("x.zig");\n'}, ("src/acp/x.zig",))
+        writes = {"src/acp/main.zig": 'const x = @import("../host/x.zig");\n', detector: ARMS.replace("src/acp/*)", "src/acp/* | src/acp/main.zig)")}
+        self.assertEqual(
+            [f"{detector}: a move PR changes only path lines"],
+            self.move_and_check(base, {"src/acp/x.zig": "src/host/x.zig"}, writes),
+        )
+
+    def test_planted_case_arm_that_loses_a_pattern_fails(self) -> None:
+        detector = "scripts/detect-macos-need.sh"
+        text = ARMS.replace("src/acp/*)", "src/acp/* | src/ui/*)")
+        base = self.base_with({detector: text}, ("src/acp/x.zig",))
+        self.assertEqual(
+            [f"{detector}: a move PR changes only path lines"],
+            self.move_and_check(base, {"src/acp/x.zig": "src/host/x.zig"}, {detector: ARMS}),
+        )
+
+    def test_planted_case_arm_added_outside_the_detectors_fails(self) -> None:
+        base = self.base_with({"scripts/check-x.sh": ARMS}, ("src/acp/x.zig",))
+        self.assertEqual(
+            ["scripts/check-x.sh: a move PR changes only path lines"],
+            self.move_and_check(base, {"src/acp/x.zig": "src/host/x.zig"}, {"scripts/check-x.sh": ARMS.replace("src/acp/*)", "src/acp/* | src/host/x.zig)")}),
+        )
+
+    def test_a_moved_group_renamed_in_its_weights_passes(self) -> None:
+        # scripts/arch-move.py renames a group whose tested files all move to
+        # one new group. A group is a path from src/ with no file extension,
+        # two parts deep, or three under core/ for a deeper file.
+        moved = ("src/acp/history_pages.zig", "src/main.zig", "src/core/flight_recorder/b.zig")
+        base = self.base_with({"scripts/unit_test_weights.json": UNIT_TEST_WEIGHTS}, moved)
+        renamed = (
+            UNIT_TEST_WEIGHTS.replace('"acp/history_pages"', '"protocol/acp"')
+            .replace('"main"', '"host/main"')
+            .replace('"core/flight_recorder"', '"core/recorder"')
+        )
+        moves = {
+            "src/acp/history_pages.zig": "src/protocol/acp/history_pages.zig",
+            "src/main.zig": "src/host/main.zig",
+            "src/core/flight_recorder/b.zig": "src/core/recorder/b.zig",
+        }
+        self.assertEqual([], self.move_and_check(base, moves, {"scripts/unit_test_weights.json": renamed}))
+
+    def test_planted_weights_change_that_arch_move_does_not_write_fails(self) -> None:
+        moves = {"src/acp/history_pages.zig": "src/protocol/acp/history_pages.zig"}
+        for path, old, new in (
+            ("scripts/unit_test_weights.json", '"acp/history_pages"', '"protocol/other"'),
+            ("scripts/unit_test_weights.json", '"core/flight_recorder"', '"protocol/acp"'),
+            ("scripts/unit_test_weights.json", '"acp/history_pages": 8.4', '"protocol/acp": 8.5'),
+            ("scripts/unit_test_weights.json", '    "acp/history_pages"', '  "protocol/acp"'),
+            ("scripts/unit_test_weights.json", '"acp/history_pages"', '"protocol/acp x"'),
+            ("scripts/unit_test_weights.json", '"run_seconds"', '"run_time"'),
+            ("scripts/other.json", '"acp/history_pages"', '"protocol/acp"'),
+        ):
+            with self.subTest(new), tempfile.TemporaryDirectory() as folder:
+                self.repo = GitRepo(pathlib.Path(folder))
+                base = self.base_with({path: UNIT_TEST_WEIGHTS}, tuple(moves))
+                self.assertEqual(
+                    [f"{path}: a move PR changes only path lines"],
+                    self.move_and_check(base, moves, {path: UNIT_TEST_WEIGHTS.replace(old, new)}),
+                )
+
+    def test_planted_group_rename_with_no_moved_file_fails(self) -> None:
+        base = self.base_with({"scripts/unit_test_weights.json": UNIT_TEST_WEIGHTS}, ("src/a/x.zig",))
+        self.assertEqual(
+            ["scripts/unit_test_weights.json: a move PR changes only path lines"],
+            self.move_and_check(
+                base,
+                {"src/a/x.zig": "src/b/x.zig"},
+                {"scripts/unit_test_weights.json": UNIT_TEST_WEIGHTS.replace('"acp/history_pages"', '"protocol/acp"')},
+            ),
         )
 
 
@@ -699,8 +819,9 @@ class SizeTests(unittest.TestCase):
         self.assertEqual("binary-size-evidence-linux-aarch64-42", size_report.artifact_name("aarch64-linux", 42))
 
 
-class CiTests(RepoTestCase):
-    """run.py ci, end to end: the event file, the label, and the step summary."""
+class CiCase(RepoTestCase):
+    """A fixture repository with one change, for running run.py ci on it. It
+    has no tests of its own, so other test files can build on it."""
 
     def setUp(self) -> None:
         super().setUp()
@@ -740,6 +861,10 @@ class CiTests(RepoTestCase):
         for shown in (self.stdout, self.summary.read_text(encoding="utf-8")):
             self.assertIn(f"\n{expected_line}\n", shown)
             self.assertFalse(any(char in shown for char in "\x1b\u202e\r"), shown)
+
+
+class CiTests(CiCase):
+    """run.py ci, end to end: the event file, the label, and the step summary."""
 
     def test_an_unlabeled_pull_request_runs_the_check_files_and_the_lane_check(self) -> None:
         with mock.patch.object(size_report, "fetch") as fetch:
@@ -803,7 +928,7 @@ class CiTests(RepoTestCase):
         self.repo.write("src/host/x.zig", "const x = 1;\n")
         self.head = self.repo.commit()
         body = "Ticket: FXC-7\nKind: new code\nSize: 0 bytes\n"
-        with mock.patch.object(size_report, "fetch", return_value=[]):
+        with mock.patch.object(size_report, "fetch", return_value=UNCHANGED_SIZES):
             self.assertEqual(0, self.ci(["architecture"], body))
         self.assertNotIn("lane check", self.summary.read_text(encoding="utf-8"))
 
@@ -815,9 +940,8 @@ class CiTests(RepoTestCase):
         self.assertIn("- lane check: scripts/architecture_move_map.txt is missing", self.summary.read_text(encoding="utf-8"))
 
     def test_an_architecture_pull_request_shows_its_size(self) -> None:
-        size = size_report.TargetSize("x86_64-linux", 0, 5, 5, "")
         body = "Ticket: FXC-7\nKind: docs\nSize: 0 bytes\n"
-        with mock.patch.object(size_report, "fetch", return_value=[size]) as fetch:
+        with mock.patch.object(size_report, "fetch", return_value=UNCHANGED_SIZES) as fetch:
             self.assertEqual(0, self.ci(["architecture"], body))
         self.assertEqual(("o/r", self.head, 7), fetch.call_args.args[:3])
         self.assertEqual(run.DEFAULT_SIZE_WAIT_SECONDS, fetch.call_args.args[4])

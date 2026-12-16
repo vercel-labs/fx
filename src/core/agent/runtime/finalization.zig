@@ -68,6 +68,10 @@ pub const TurnFinalizationGuard = struct {
     /// the turn carries them, from the first (D106).
     turn_effort: ?types.ReasoningEffort = null,
     effort_update: ?types.ReasoningEffort = null,
+    /// The rules this turn gathered for the conversation's instructions, if
+    /// it did. Every save of the turn carries them (D93). Borrowed from the
+    /// turn's arena.
+    saved_sent_rules: ?types.SavedSentRules = null,
     lease_allocator: Allocator = std.heap.c_allocator,
     agent_terminal_leases: std.ArrayList([]u8) = .empty,
     /// The turn's settled model calls, in the order they settled, for
@@ -173,6 +177,7 @@ pub const TurnFinalizationGuard = struct {
         with_records.toolbox_noted = self.toolbox_noted;
         with_records.turn_effort = self.turn_effort;
         with_records.effort_update = self.effort_update;
+        with_records.sent_rules = self.saved_sent_rules;
         return with_records;
     }
 

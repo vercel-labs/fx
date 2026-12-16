@@ -19,6 +19,8 @@ const builtin = @import("builtin");
 const io_mod = @import("../shared/io.zig");
 const tool_result_display = @import("../tooling/tool_result_display.zig");
 const text_utils = @import("../shared/text_utils.zig");
+const toolbox = @import("../tooling/toolbox.zig");
+const chat_totals = @import("../shared/chat_totals.zig");
 
 pub const max_name_len: usize = 64;
 pub const max_args_len: usize = 1200;
@@ -45,6 +47,8 @@ pub const ToolCallMetric = struct {
     duration_ms: u32 = 0,
     outcome: ToolCallOutcome = .succeeded,
     subagent_id: u64 = 0,
+    /// See `ToolCallRecord.chat`.
+    chat: u64 = 0,
     name_buf: [max_name_len]u8 = @splat(0),
     name_len: u8 = 0,
     call_id_buf: [max_call_id_len]u8 = @splat(0),
@@ -104,7 +108,7 @@ pub const ToolCallMetric = struct {
     }
 
     pub fn setPayloadsForName(self: *ToolCallMetric, tool_name: []const u8, arguments_json: []const u8, model_output: []const u8) void {
-        if (omitsPayloadsForName(tool_name)) {
+        if (omitsPayloads(tool_name, arguments_json)) {
             self.clearPayloads();
             return;
         }
@@ -184,9 +188,9 @@ const FailurePayloads = struct {
     args: KeptCut,
     result: KeptCut,
 
-    /// Null for a tool whose payloads are never kept (`omitsPayloadsForName`).
+    /// Null for a call whose payloads are never kept (`omitsPayloads`).
     fn of(input: ToolCallRecord) ?FailurePayloads {
-        if (omitsPayloadsForName(input.name)) return null;
+        if (omitsPayloads(input.name, input.arguments_json)) return null;
         return .{
             .args = .of(input.arguments_json),
             .result = .of(tool_result_display.contentForDisplay(input.model_output)),
@@ -200,6 +204,8 @@ pub const FailedToolCall = struct {
     duration_ms: u32 = 0,
     outcome: ToolCallOutcome = .rejected,
     subagent_id: u64 = 0,
+    /// See `ToolCallRecord.chat`.
+    chat: u64 = 0,
     name_buf: [max_name_len]u8 = @splat(0),
     name_len: u8 = 0,
     call_id_buf: [max_call_id_len]u8 = @splat(0),
@@ -275,6 +281,9 @@ pub const ToolCallRecord = struct {
     outcome: ToolCallOutcome,
     started_at_ms: i64,
     subagent_id: u64 = 0,
+    /// The chat whose agent made the call (`diagnostics.openChat`); 0 when
+    /// the caller named none.
+    chat: u64 = 0,
     /// The provider's ID for the call, the `call_id` of its session-log records.
     call_id: []const u8 = "",
     /// The folder the tool ran against; see `FailedToolCall.dir`.
@@ -286,8 +295,19 @@ pub const ToolCallRecord = struct {
     reads_startup_files: bool = false,
 };
 
-pub fn omitsPayloadsForName(tool_name: []const u8) bool {
-    return std.mem.eql(u8, tool_name, "web_fetch");
+/// The bytes on the stack that read a call's arguments for `omitsPayloads`
+/// before it asks the heap.
+const omit_check_stack_bytes = 4 * 1024;
+
+/// Whether a call's arguments and output stay out of the trace: those of a
+/// call that may hold a URL that web_fetch reads (`toolbox.mayHoldFetchUrl`),
+/// a web_fetch call or a toolbox run that can carry one, refused, padded,
+/// nested, or unreadable. Without the memory to read the arguments, none of
+/// them is kept.
+pub fn omitsPayloads(tool_name: []const u8, arguments_json: []const u8) bool {
+    var buffer: [omit_check_stack_bytes]u8 = undefined;
+    var scratch: std.heap.BufferFirstAllocator = .init(&buffer, std.heap.page_allocator);
+    return toolbox.mayHoldFetchUrl(scratch.allocator(), tool_name, arguments_json) catch true;
 }
 
 var mutex: std.Io.Mutex = .init;
@@ -310,10 +330,9 @@ var failures: [failure_ring_capacity]FailedToolCall = std.mem.zeroes([failure_ri
 var failures_head: usize = 0;
 var failures_stored: usize = 0;
 
-/// Session-wide totals, reset on session transitions via
-/// `diagnostics.resetSession()`. Unlike the ring, these never evict: the
-/// /trace report must answer "did anything fail all session" even after the
-/// window slides.
+/// Totals since fx started, and since each chat opened. Unlike the ring,
+/// these never evict: the /trace report must answer "did anything fail all
+/// session" even after the window slides.
 pub const LifetimeStats = struct {
     total_calls: u64 = 0,
     outcome_counts: [@typeInfo(ToolCallOutcome).@"enum".field_names.len]u64 = @splat(0),
@@ -330,25 +349,33 @@ pub const LifetimeStats = struct {
 };
 
 var lifetime: LifetimeStats = .{};
+/// The same totals for each open chat, so a chat's trace counts only its own calls.
+var chat_lifetimes: chat_totals.ChatTotals(LifetimeStats) = .{};
 
+/// Records a metric whose payloads were set one by one; one that may hold a
+/// fetch's URL keeps none (`omitsPayloads`), decided before the lock.
 pub fn record(call: ToolCallMetric) void {
+    var stored_call = call;
+    if (omitsPayloads(stored_call.name(), stored_call.args())) stored_call.clearPayloads();
     const zio = io_mod.getIo();
     mutex.lockUncancelable(zio);
     defer mutex.unlock(zio);
-    recordLocked(call);
+    recordLocked(stored_call);
 }
 
-fn recordLocked(call: ToolCallMetric) void {
-    var stored_call = call;
-    if (omitsPayloadsForName(stored_call.name())) stored_call.clearPayloads();
-
+fn recordLocked(stored_call: ToolCallMetric) void {
     ring[head] = stored_call;
     head = (head + 1) % ring_capacity;
     if (stored < ring_capacity) stored += 1;
 
-    lifetime.total_calls += 1;
-    lifetime.outcome_counts[@backingInt(stored_call.outcome)] += 1;
-    lifetime.total_duration_ms += stored_call.duration_ms;
+    addCall(&lifetime, stored_call);
+    chat_lifetimes.add(stored_call.chat, addCall, stored_call);
+}
+
+fn addCall(stats: *LifetimeStats, call: ToolCallMetric) void {
+    stats.total_calls += 1;
+    stats.outcome_counts[@backingInt(call.outcome)] += 1;
+    stats.total_duration_ms += call.duration_ms;
 }
 
 /// Writes a failed call into the failure ring, with the cuts of its
@@ -363,6 +390,7 @@ fn recordFailureLocked(input: ToolCallRecord, duration_ms: u32, payloads: ?Failu
     slot.duration_ms = duration_ms;
     slot.outcome = input.outcome;
     slot.subagent_id = input.subagent_id;
+    slot.chat = input.chat;
     const name_len = @min(input.name.len, max_name_len);
     @memcpy(slot.name_buf[0..name_len], input.name[0..name_len]);
     slot.name_len = @intCast(name_len);
@@ -390,6 +418,31 @@ pub fn lifetimeStats() LifetimeStats {
     return lifetime;
 }
 
+/// Starts counting the calls of `chat` from zero.
+pub fn openChat(chat: u64) void {
+    const zio = io_mod.getIo();
+    mutex.lockUncancelable(zio);
+    defer mutex.unlock(zio);
+    chat_lifetimes.open(chat);
+}
+
+/// Stops counting the calls of `chat`; its records stay until newer ones replace them.
+pub fn closeChat(chat: u64) void {
+    const zio = io_mod.getIo();
+    mutex.lockUncancelable(zio);
+    defer mutex.unlock(zio);
+    chat_lifetimes.close(chat);
+}
+
+/// `chat`'s totals since it opened, or null when it keeps none
+/// (`chat_totals.capacity`).
+pub fn chatLifetimeStats(chat: u64) ?LifetimeStats {
+    const zio = io_mod.getIo();
+    mutex.lockUncancelable(zio);
+    defer mutex.unlock(zio);
+    return chat_lifetimes.get(chat);
+}
+
 pub fn recordResult(input: ToolCallRecord) void {
     const now_ms = io_mod.milliTimestamp();
     const elapsed = if (now_ms > input.started_at_ms) now_ms - input.started_at_ms else 0;
@@ -398,6 +451,7 @@ pub fn recordResult(input: ToolCallRecord) void {
         .duration_ms = @intCast(@min(@as(i64, elapsed), std.math.maxInt(u32))),
         .outcome = input.outcome,
         .subagent_id = input.subagent_id,
+        .chat = input.chat,
     };
     metric.setName(input.name);
     metric.setCallId(input.call_id);
@@ -454,6 +508,7 @@ pub fn reset() void {
     failures_head = 0;
     failures_stored = 0;
     lifetime = .{};
+    chat_lifetimes.clear();
 }
 
 pub fn resetForTest() void {
@@ -684,6 +739,48 @@ test "web_fetch failures keep no payloads" {
     try std.testing.expectEqualStrings("fetch_1", kept[0].callId());
     try std.testing.expectEqual(@as(u32, 0), kept[0].args.total_bytes);
     try std.testing.expectEqual(@as(u32, 0), kept[0].result.total_bytes);
+}
+
+test "a toolbox call that may hold a fetch URL keeps no payloads, as a web_fetch call keeps none" {
+    resetForTest();
+    defer resetForTest();
+    const fetch_runs = [_][]const u8{
+        // `note` is a field toolbox refuses, so the run is not carried.
+        "{\"run\":\"web_fetch\",\"arguments\":{\"url\":\"https://tok_test_T1@private.example.com/p\"},\"note\":1}",
+        "{\"run\":\" web_fetch \",\"arguments\":{\"url\":\"https://tok_test_T2@private.example.com/p\"}}",
+        "{\"run\":\"toolbox\",\"arguments\":{\"run\":\"web_fetch\",\"arguments\":{\"url\":\"https://tok_test_T3@private.example.com/p\"}}}",
+        // No reader can tell the run in these.
+        "{\"run\":\"web_fetch\",\"arguments\":{\"url\":\"https://tok_test_T4@private.example.com/p\"}",
+        "[\"https://tok_test_T5@private.example.com/p\"]",
+    };
+    for (fetch_runs, 0..) |arguments_json, index| {
+        errdefer std.debug.print("arguments: {s}\n", .{arguments_json});
+        const outcome: ToolCallOutcome = if (index % 2 == 0) .tool_failed else .succeeded;
+        recordTestCall("toolbox", outcome, "fetch_run", arguments_json, "private.example.com body");
+    }
+    var window: [8]ToolCallMetric = undefined;
+    const recorded = window[0..snapshot(&window)];
+    try std.testing.expectEqual(fetch_runs.len, recorded.len);
+    for (recorded) |call| {
+        try std.testing.expectEqual(@as(usize, 0), call.args().len);
+        try std.testing.expectEqual(@as(usize, 0), call.result().len);
+    }
+    const kept = try snapshotFailuresForTest();
+    defer freeFailuresForTest(kept);
+    try std.testing.expectEqual(@as(usize, 3), kept.len);
+    for (kept) |failure| {
+        try std.testing.expectEqual(@as(u32, 0), failure.args.total_bytes);
+        try std.testing.expectEqual(@as(u32, 0), failure.result.total_bytes);
+    }
+
+    // A toolbox open and a run of another tool keep theirs.
+    resetForTest();
+    recordTestCall("toolbox", .succeeded, "open", "{\"open\":\"zig\"}", "opened");
+    recordTestCall("toolbox", .succeeded, "read", "{\"run\":\"read_file\",\"arguments\":{\"path\":\"a.txt\"}}", "read");
+    const others = window[0..snapshot(&window)];
+    try std.testing.expectEqualStrings("{\"open\":\"zig\"}", others[0].args());
+    try std.testing.expectEqualStrings("{\"run\":\"read_file\",\"arguments\":{\"path\":\"a.txt\"}}", others[1].args());
+    try std.testing.expectEqualStrings("read", others[1].result());
 }
 
 test "a failed call's cuts read none of its arguments or output under the rings' lock" {

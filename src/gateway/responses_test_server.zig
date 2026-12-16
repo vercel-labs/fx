@@ -64,13 +64,13 @@ pub const Server = struct {
         std.debug.assert(replies.len <= max_requests);
         const address: std.Io.net.IpAddress = .{ .ip4 = std.Io.net.Ip4Address.loopback(0) };
         var listener = try std.Io.net.IpAddress.listen(&address, io, .{ .reuse_address = true });
-        errdefer listener.deinit(io);
-        const self = try alloc.create(Server);
-        self.* = .{ .alloc = alloc, .io = io, .listener = listener, .replies = replies };
-        for (replies) |_| self.group.concurrent(io, serveOne, .{self}) catch |err| {
-            self.stop();
+        const self = alloc.create(Server) catch |err| {
+            listener.deinit(io);
             return err;
         };
+        self.* = .{ .alloc = alloc, .io = io, .listener = listener, .replies = replies };
+        errdefer self.stop();
+        for (replies) |_| try self.group.concurrent(io, serveOne, .{self});
         return self;
     }
 
@@ -203,4 +203,33 @@ pub fn jsonString(comptime text: []const u8) []const u8 {
 test "a server that no request reaches stops at once" {
     const server = try Server.start(std.testing.allocator, std.testing.io, &.{ .silent, .{ .events = "" } });
     server.stop();
+}
+
+/// An `Io` that counts socket closes and passes only the first one on, so a
+/// second close of the same descriptor fails the test instead of the process.
+const CloseCounter = struct {
+    var base: std.Io = undefined;
+    var vtable: std.Io.VTable = undefined;
+    var closes: usize = 0;
+
+    fn io(real: std.Io) std.Io {
+        base = real;
+        closes = 0;
+        vtable = real.vtable.*;
+        vtable.netClose = netClose;
+        return .{ .userdata = real.userdata, .vtable = &vtable };
+    }
+
+    fn netClose(userdata: ?*anyopaque, sockets: []const std.Io.net.Socket) void {
+        closes += 1;
+        if (closes == 1) base.vtable.netClose(userdata, sockets);
+    }
+};
+
+test "a server whose tasks cannot start closes its listener once" {
+    var threaded: std.Io.Threaded = .init(std.testing.allocator, .{ .concurrent_limit = .nothing });
+    defer threaded.deinit();
+    const io = CloseCounter.io(threaded.io());
+    try std.testing.expectError(error.ConcurrencyUnavailable, Server.start(std.testing.allocator, io, &.{.silent}));
+    try std.testing.expectEqual(1, CloseCounter.closes);
 }
