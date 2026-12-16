@@ -443,7 +443,9 @@ reused as ideas; no v1 code is shared.
     the prompt and the input lines it carries are durable before the model
     can have them, and a hard stop after the send loses nothing
     (`RULES.md` R3.4). `input_accepted` itself stays unsynced on the input
-    path.
+    path;
+  - right before a step's tools run, after the batch that saves its calls
+    as `tool_running` (D124).
 
   A blob is durable before `put_blob` returns: its file, then its folder
   entry. That is required because one log `fsync` makes every line already
@@ -1803,10 +1805,15 @@ rewriting a cached prompt prefix):
     keeps its deletion quiet too, and the files that saved notes name get
     the same checks when a turn reads them back. A file it cannot stat keeps
     its copy, and only a missing or empty file counts as deleted; a file
-    under a path part that is no longer a folder is missing too. The newest
-    saved note on a file decides what a resumed turn counts: a note that said
-    the file is gone ends the delivery an older note gave, even when fx
-    cannot stat the file now. A file the total limit left out of the
+    under a path part that is no longer a folder is missing too, and the
+    policy judges it by its path with every symlink on the way resolved,
+    also a symlink to a file, so a link cannot hide a refused folder. The
+    newest saved note on a file decides what a resumed turn counts: a note
+    that said the file is gone ends the delivery an older note gave, and the
+    reminder that its rules still apply, even when fx cannot stat the file
+    now. The notes of the interrupted turn being recovered count as the
+    turn's own, so a file one of them delivered gets no reminder either. A
+    file the total limit left out of the
     instructions or of a later selection holds no copy, does not count as
     delivered, and gets no notice that it was cut, and updates that do not
     fit in `project_instructions_total_bytes` wait for a later turn.
@@ -3335,6 +3342,22 @@ about 280 ms of CPU at 60,000 sessions and 1 s at 200,000):
   `accepted-current-failed-write`). **Alternative:** settle a prompt by
   its id in the item line itself, which also covers a crash inside the
   write but changes the item format that every released fx reads.
+
+- **D124 Decision (amends D28):** the batch that saves a step's calls as
+  `tool_running` is synced before any of them runs, with the same sync as
+  the one before each request (`syncWritten`). A sync that fails fails the
+  turn before any tool runs, as a write of that batch that fails already
+  does. **Why:** D28's record survived a kill of fx, whose written bytes
+  stay in the kernel, but not a machine crash or a power cut before the
+  next request's sync, which keeps only synced bytes (D3). The tool's
+  effect stayed, the next launch read no running call, resumed the request,
+  and the model ran the tool again with no word that it had run (FXC-4222).
+  **Cost:** one more sync per tool step, not per tool: 0.085 ms median on
+  the test machine. **Alternative:** sync only before a tool that can change
+  something, which needs a second rule of which tools change things at the
+  sync, for a cost no measure showed; or keep D3's limit for tool calls.
+  No TLA+ change: the specs model a kill, which keeps written bytes, and
+  `SessionLog.tla` already models what a sync makes durable.
 
 ## Design Risks And Failure Behavior
 

@@ -622,10 +622,11 @@ pub const Store = struct {
         return self.children.changed.waitTimeout(io_mod.getIo(), &self.children.lock, deadline);
     }
 
-    /// Sets child `child_id`'s report rule, as `V2Children.setReportRule`
-    /// does. Hold the lock, as for a load and its save.
-    pub fn setReportRule(self: Store, child_id: []const u8, rule: reports.Rule) !void {
-        return self.children.setReportRule(child_id, rule);
+    /// Sets the report rule of child `child_id` while its work runs, as
+    /// `V2Children.setRunningReportRule` does. Hold the lock, as for a load
+    /// and its save.
+    pub fn setRunningReportRule(self: Store, child_id: []const u8, rule: reports.Rule) !bool {
+        return self.children.setRunningReportRule(child_id, rule);
     }
 
     /// Closes idle child `child_id` for good under work id `work_id`, as
@@ -769,18 +770,24 @@ pub const V2Children = struct {
         self.changed.broadcast(io_mod.getIo());
     }
 
-    /// Sets child `child_id`'s report rule in this copy and writes no line:
-    /// the end of its running work writes the rule it ended under, and its
-    /// next spawn writes it too (`planLines`). It allocates nothing, so a
-    /// caller that has already let in the message that names the rule cannot
-    /// fail here once the registry is loaded. Hold the lock, as for a load
-    /// and its save.
-    fn setReportRule(self: *V2Children, child_id: []const u8, rule: reports.Rule) !void {
+    /// Sets the report rule of child `child_id` in this copy while its work
+    /// runs, and writes no line: that work's end writes the rule it ended
+    /// under, and its next spawn writes it too (`planLines`). Returns false
+    /// and changes nothing when the child has no running work, as no line
+    /// would then carry the rule to a later fx
+    /// (`tests/tla/subagent/SteerQueue.tla` IdleRuleLogged). It allocates
+    /// nothing, so a caller that has already let in the message that names
+    /// the rule cannot fail here once the registry is loaded. Hold the lock,
+    /// as for a load and its save.
+    fn setRunningReportRule(self: *V2Children, child_id: []const u8, rule: reports.Rule) !bool {
         self.state.lockUncancelable(io_mod.getIo());
         defer self.state.unlock(io_mod.getIo());
         const current = try self.currentLocked();
+        const child = current.findById(child_id) orelse return error.InvalidState;
+        if (child.active == null) return false;
         try current.setReportRule(child_id, rule);
         self.changed.broadcast(io_mod.getIo());
+        return true;
     }
 
     /// Closes idle child `child_id` for good: appends `closeLines` under
@@ -1467,7 +1474,7 @@ pub fn finishFailure(data: ?[]const u8) ?types.ModelFailureDiagnostic {
 /// Pure: the report rule a `child_finished` line's `data` says its work
 /// ended under, or null for none, a name this fx does not know, or data it
 /// can't read; the spawn's rule holds then.
-pub fn finishRule(data: ?[]const u8) ?reports.Rule {
+fn finishRule(data: ?[]const u8) ?reports.Rule {
     const bytes = data orelse return null;
     var buf: ChildDataBuffer = undefined;
     const Wire = struct { rule: ?[]const u8 = null };
@@ -1488,8 +1495,9 @@ pub fn copyableAtFork(entry: session_adapter.Child) bool {
 /// open at the fork point reads as cancelled, as the copy's log ends it.
 /// The data says the copy owes no report, so the fork never wakes for work
 /// its source ran, even for an interrupted work, which a finish without fx
-/// data would owe (`reports.PendingFold`). It keeps the report rule the
-/// source's finish names, which is newer than the spawn's. Borrows `entry`;
+/// data would owe (`reports.PendingFold`). For work that finished, it keeps
+/// the report rule the source's finish names, which is newer than the
+/// spawn's; open work keeps its spawn's. Borrows `entry`;
 /// the finish data is in `arena`.
 pub fn forkCopy(arena: Allocator, entry: session_adapter.Child) !session_adapter.Session.ChildCopy {
     const outcome: session_adapter.ChildOutcome = if (entry.open) .cancelled else entry.outcome orelse .cancelled;
@@ -1498,8 +1506,11 @@ pub fn forkCopy(arena: Allocator, entry: session_adapter.Child) !session_adapter
     const read: ?types.ModelFailureDiagnostic = if (outcome == .failed) finishFailure(entry.finish_data) else null;
     const failure: ?[]const u8 = if (read) |*diagnostic| try arena.dupe(u8, diagnostic.view()) else null;
     var data: std.Io.Writer.Allocating = .init(arena);
+    // Open work's finish data is the finish of the work before it, which
+    // fold keeps, so its rule is older than the open work's spawn.
+    const finished_rule: ?reports.Rule = if (entry.open) null else finishRule(entry.finish_data);
+    const rule: ?json_decode.Text = if (finished_rule) |value| .{ .text = @tagName(value) } else null;
     // An allocating writer fails only when it cannot grow.
-    const rule: ?json_decode.Text = if (finishRule(entry.finish_data)) |value| .{ .text = @tagName(value) } else null;
     std.json.Stringify.value(FinishData{ .failure = failure, .report = false, .rule = rule }, .{ .emit_null_optional_fields = false }, &data.writer) catch return error.OutOfMemory;
     return .{
         .id = entry.id,
@@ -1658,6 +1669,8 @@ fn fuzzChildBytes(arena: Allocator, smith: *std.testing.Smith) !void {
     if (closed) try std.testing.expect(!copyableAtFork(entry)) else _ = copyableAtFork(entry);
     const copy = try forkCopy(arena, entry);
     try std.testing.expectEqual(@as(?bool, false), finishOwesFlag(copy.finish_data));
+    // An open work's finish data is the work before's, so its rule is stale.
+    try std.testing.expectEqual(if (open) null else finishRule(entry.finish_data), finishRule(copy.finish_data));
     const copied: session_adapter.Child = .{
         .id = @constCast(copy.id),
         .work_id = @constCast(copy.work_id),
@@ -1723,12 +1736,16 @@ fn fuzzChildFacts(arena: Allocator, smith: *std.testing.Smith) !void {
     const outcome: ?session_adapter.ChildOutcome = if (outcome_index < outcomes.len) outcomes[outcome_index] else null;
     // fx saves a failure only for a work that failed.
     const failure: ?[]const u8 = if (outcome == .failed and failure_bytes.len > 0) failure_bytes else null;
+    // The rule a message set while the work ran, which its finish names. On
+    // open work it is the finish of the work before, which fold keeps.
+    const finish_rule_index = smith.index(rules.len + 1);
+    const finish_rule: ?reports.Rule = if (finish_rule_index < rules.len) rules[finish_rule_index] else null;
 
     // The child's spawn and finish, as fx writes them.
     const fingerprint: [64]u8 = @splat('0');
     const work: ActiveWork = .{ .id = @constCast("w"), .message = @constCast(""), .created_at_ms = 0, .replaces = replaces };
     const spawn = try spawnData(arena, name, &fingerprint, null, rule, started_by, null, null, work);
-    const finish = if (outcome) |ended| try finishLineData(arena, ended, failure, owed, end, null) else try finishData(arena, failure, owed, end, null);
+    const finish = if (outcome) |ended| try finishLineData(arena, ended, failure, owed, end, finish_rule) else try finishData(arena, failure, owed, end, finish_rule);
     const entry: session_adapter.Child = .{
         .id = @constCast("c"),
         .work_id = @constCast("w"),
@@ -1746,6 +1763,7 @@ fn fuzzChildFacts(arena: Allocator, smith: *std.testing.Smith) !void {
     try std.testing.expectEqual(@as(?bool, if (finish == null) null else owed), finishOwesFlag(entry.finish_data));
     try std.testing.expectEqual(if (owed) end else EndFacts{}, finishEndFacts(entry.finish_data));
     try expectSameFailure(failure, finishFailure(entry.finish_data));
+    try std.testing.expectEqual(finish_rule, finishRule(entry.finish_data));
     try std.testing.expect(!foldedClosed(entry));
     try std.testing.expect((try foldedClosedName(arena, entry)) == null);
     try std.testing.expectEqual(open or outcome != .lost, copyableAtFork(entry));
@@ -1753,6 +1771,8 @@ fn fuzzChildFacts(arena: Allocator, smith: *std.testing.Smith) !void {
     const copy_outcome: session_adapter.ChildOutcome = if (open) .cancelled else outcome orelse .cancelled;
     try std.testing.expectEqual(copy_outcome, copy.outcome);
     try expectSameFailure(if (copy_outcome == .failed) failure else null, finishFailure(copy.finish_data));
+    // Open work runs under its spawn's rule, so its copy names none.
+    try std.testing.expectEqual(if (open) null else finish_rule, finishRule(copy.finish_data));
     if (childFromFolded(std.testing.allocator, entry)) |loaded| {
         var child = loaded;
         defer child.deinit(std.testing.allocator);
@@ -1760,7 +1780,7 @@ fn fuzzChildFacts(arena: Allocator, smith: *std.testing.Smith) !void {
         try std.testing.expectEqual(owed, child.last_report_owed);
         try std.testing.expectEqual(if (owed) end else EndFacts{}, child.last_end);
         try expectSameFailure(failure, child.last_failure);
-        try std.testing.expectEqual(rule orelse .final, child.report_rule);
+        try std.testing.expectEqual(finish_rule orelse rule orelse .final, child.report_rule);
         try expectSameName(name, child.agentName());
     } else |err| switch (err) {
         error.OutOfMemory => return err,
@@ -4045,7 +4065,7 @@ test "FXC-4564: a work's finish names the report rule a message changed while it
         try state_store.save(alloc, registry);
 
         // A message changes the reviewer's rule while its work runs.
-        try state_store.setReportRule(reviewer, .never);
+        try std.testing.expect(try state_store.setRunningReportRule(reviewer, .never));
         var working = try state_store.load(alloc);
         defer working.deinit(alloc);
         try std.testing.expectEqual(reports.Rule.never, working.findPersistent("reviewer").?.report_rule);
@@ -4087,6 +4107,84 @@ test "FXC-4564: a work's finish names the report rule a message changed while it
         defer copy.deinit(alloc);
         try std.testing.expectEqual(if (changed) reports.Rule.never else reports.Rule.every_turn, copy.report_rule);
     }
+}
+
+test "FXC-4961: a fork's copy of open work keeps the rule its spawn names, not the rule the work before it ended under" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    var store = try session_adapter.Store.open(alloc, home);
+    defer store.deinit(alloc);
+    var model = "test-model".*;
+    const seed: session_adapter.Seed = .{
+        .preferences = .{ .model = &model, .effort = .auto, .fast_mode = false },
+        .language = types.ConversationLanguage.default(),
+        .permission_state = .{},
+    };
+    const parent = try session_adapter.Session.create(alloc, &store, "/w", .ask, seed);
+    defer parent.close();
+    try parent.commitTurn(.{ .assistant = .{ .user = .{ .text = @constCast("delegate") }, .assistant = @constCast("ok") } }, types.ConversationLanguage.default());
+    const reviewer = "1786460757753-rev";
+    var children = V2Children.init(alloc, parent, "/w");
+    defer children.deinit();
+    const state_store = Store{ .children = &children, .parent_id = parent.id() };
+    var lock = state_store.acquireLock();
+    defer lock.release();
+    {
+        var registry = try state_store.load(alloc);
+        defer registry.deinit(alloc);
+        var first = try testWork(alloc, "work-1", 0x11);
+        defer first.deinit(alloc);
+        try registry.appendPersistent(alloc, reviewer, "reviewer", "", first);
+        try state_store.save(alloc, registry);
+    }
+    // A message turns the first work's reports off while it runs, so its
+    // finish names never.
+    try std.testing.expect(try state_store.setRunningReportRule(reviewer, .never));
+    {
+        var registry = try state_store.load(alloc);
+        defer registry.deinit(alloc);
+        try registry.finish(alloc, reviewer, "work-1", .completed, null);
+        try state_store.save(alloc, registry);
+    }
+    // Between works no line would carry a rule, so none is set.
+    try std.testing.expect(!try state_store.setRunningReportRule(reviewer, .every_turn));
+    {
+        var registry = try state_store.load(alloc);
+        defer registry.deinit(alloc);
+        try std.testing.expectEqual(reports.Rule.never, registry.findById(reviewer).?.report_rule);
+    }
+    // The next work starts under final, and is still open at the fork.
+    {
+        var registry = try state_store.load(alloc);
+        defer registry.deinit(alloc);
+        var second = try testWork(alloc, "work-2", 0x22);
+        defer second.deinit(alloc);
+        try registry.setReportRule(reviewer, .final);
+        _ = try registry.startPersistentWork(alloc, "reviewer", null, second);
+        try state_store.save(alloc, registry);
+    }
+
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const folded = try parent.children(alloc);
+    defer session_adapter.freeChildren(alloc, folded);
+    try std.testing.expectEqual(@as(usize, 1), folded.len);
+    const entry = folded[0];
+    try std.testing.expect(entry.open);
+    const copy = try forkCopy(arena, entry);
+    try std.testing.expectEqual(@as(?reports.Rule, null), finishRule(copy.finish_data));
+    // The fork reopens the copy under the rule the open work's spawn names.
+    var copied = entry;
+    copied.open = false;
+    copied.outcome = copy.outcome;
+    copied.finish_data = @constCast(copy.finish_data.?);
+    var child = try childFromFolded(alloc, copied);
+    defer child.deinit(alloc);
+    try std.testing.expectEqual(reports.Rule.final, child.report_rule);
 }
 
 test "a spawn line's digest, names, tags and ids read only from JSON strings, and the user's words from strings or bytes" {

@@ -239,7 +239,7 @@ pub fn run(alloc: Allocator, ask: Ask, cancel_flag: *std.atomic.Value(bool), tim
         report.outcome = if (cancel_flag.load(.seq_cst) or err == error.Cancelled or err == error.Canceled)
             .cancelled
         else
-            .{ .failed = if (err == error.Timeout) .timeout else .unavailable };
+            .{ .failed = if (err == error.Timeout or err == error.TimedOut) .timeout else .unavailable };
         trace(report, @errorName(err));
         return report;
     };
@@ -746,6 +746,7 @@ test "every failure kind reports once, counts a reply's usage, and sends nothing
         .{ .answer = fixtures.answers.other_tool, .outcome = .malformed, .usage = true },
         .{ .answer = fixtures.answers.unavailable, .outcome = .unavailable, .usage = false },
         .{ .answer = .{ .send_error = error.ConnectionResetByPeer }, .outcome = .unavailable, .usage = false },
+        .{ .answer = .{ .send_error = error.TimedOut }, .outcome = .timeout, .usage = false },
     };
     for (cases, 1..) |case, input| {
         transport.answer(input, case.answer);
@@ -761,6 +762,26 @@ test "every failure kind reports once, counts a reply's usage, and sends nothing
     const immediate = (try attempts.start(fallback)).?;
     try testing.expectEqual(Outcome{ .failed = .unavailable }, immediate.outcome);
     try testing.expectEqual(@as(usize, cases.len), transport.requests().len);
+}
+
+test "a deadline that passes while the provider writes the request reports a timeout" {
+    const alloc = testing.allocator;
+    var transport = fixtures.FakeTransport.init(alloc, testing.io);
+    defer transport.deinit();
+    // The AI Gateway's own serializer checks the deadline as it writes.
+    transport.build_fn = @import("../../builtins/gateway.zig").agent_stream_provider.build_request_fn.?;
+    var collector: Collector = .{ .io = testing.io };
+    defer collector.deinit(alloc);
+    const connection = testConnection(&transport, &.{}, false);
+    const attempts = try Attempts.create(alloc, testing.io, collector.sink());
+    defer attempts.destroy();
+    attempts.timeout_ms = 0;
+
+    try expectStarted(try attempts.start(testAsk(connection, 1, "talker/model", null)));
+    const reports = collector.waitFor(1);
+    try testing.expectEqual(Outcome{ .failed = .timeout }, reports[0].outcome);
+    try testing.expectEqual(live_steering.Reason.timeout, reports[0].event(0).?.payload.failed.reason);
+    try testing.expectEqual(@as(usize, 0), transport.requests().len);
 }
 
 test "a cancelled attempt holds its slot until its transport returns, then reports only that it was cancelled" {

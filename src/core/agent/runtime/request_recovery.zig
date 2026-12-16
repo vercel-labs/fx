@@ -138,8 +138,11 @@ pub const RequestRecovery = struct {
     /// Set once fx exits (`Config.exit_flag`): a cancel then leaves a waiting
     /// request for the next launch (`cancel`).
     exit_flag: ?*const std.atomic.Value(bool) = null,
-    /// Set while `waitForSend` waits for a request to be sent again
-    /// (`Config.resend_wait_flag`).
+    /// Set while the request waits to be sent again, for time or for the
+    /// person, from the step that starts the wait to the one that ends it or
+    /// `deinit` (`Config.resend_wait_flag`). It follows the state, not
+    /// `waitForSend`, since the out-of-credits and daily-limit cards wait
+    /// without it.
     resend_wait_flag: ?*std.atomic.Value(bool) = null,
     /// Set by fx while the request waits for a sign-in. Asked about once a
     /// second; a new login answers the wait as the user's continue does.
@@ -247,6 +250,7 @@ pub const RequestRecovery = struct {
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
         self.clearShownLocked();
+        if (self.resend_wait_flag) |flag| flag.store(false, .seq_cst);
     }
 
     pub const Resume = types.RecoveryResume;
@@ -672,8 +676,6 @@ pub const RequestRecovery = struct {
     /// provider while it waited for them; the caller checks
     /// `budgetExhausted` and `endedForSwitch` before running its cancel path.
     pub fn waitForSend(self: *RequestRecovery) !?Send {
-        if (self.resend_wait_flag) |flag| flag.store(self.waitsToResend(), .seq_cst);
-        defer if (self.resend_wait_flag) |flag| flag.store(false, .seq_cst);
         var next_tick_ms = self.nowMs() +| wait_tick_ms;
         var next_sign_in_check_ms = self.nowMs() +| sign_in_check_ms;
         while (true) {
@@ -1036,6 +1038,11 @@ pub const RequestRecovery = struct {
         if (self.closed) return null;
         const now_ms = self.nowMs();
         const plan = recovery.step(&self.state, value, now_ms);
+        // Only a step changes the phase (a yield's restore puts back the phase
+        // it closed with), so the worker hears of every wait here. An exit
+        // during one then leaves the turn's start capture running until the
+        // turn saves it (D98, `WorkerRuntime.requestShutdown`, `leavesForExit`).
+        if (self.resend_wait_flag) |flag| flag.store(recovery.waitsToResend(&self.state), .seq_cst);
         // A failure, an answer or a cancel ends the latest send, and with it
         // a resend of fx's own that no send of the turn loop took.
         switch (value) {
@@ -2323,6 +2330,51 @@ test "an exit leaves a waiting request for the next launch, but not one whose tu
             try std.testing.expect(request.isClosed());
         }
     }
+}
+
+test "a request says it waits to be sent again from its failure on, before any wait starts (D98)" {
+    // The out-of-credits and daily-limit cards wait for the person without
+    // `waitForSend`, and an exit can come before any wait starts: either way
+    // the exit must leave the turn's start capture running.
+    for ([_]Failure.Kind{ .quota, .daily_limit, .not_sent, .server }) |kind| {
+        var fake = recordingFake();
+        defer fake.deinit();
+        var deps = fake.deps();
+        var cancel_flag = std.atomic.Value(bool).init(false);
+        var waits = std.atomic.Value(bool).init(false);
+        var request = RequestRecovery.init(&deps, &cancel_flag, .{});
+        defer request.deinit();
+        request.resend_wait_flag = &waits;
+        _ = (try request.start(false, null)).?;
+        try std.testing.expect(!waits.load(.seq_cst));
+        _ = request.sendRecord();
+        try std.testing.expectEqual(@as(?Send, null), try request.failed(.{ .kind = kind }));
+        try std.testing.expect(waits.load(.seq_cst));
+        try request.cancel();
+        try std.testing.expect(!waits.load(.seq_cst));
+    }
+}
+
+test "a request's wait to be sent again ends with its resend and with the request" {
+    var fake = recordingFake();
+    defer fake.deinit();
+    var deps = fake.deps();
+    var cancel_flag = std.atomic.Value(bool).init(false);
+    var waits = std.atomic.Value(bool).init(false);
+    {
+        var request = RequestRecovery.init(&deps, &cancel_flag, .{});
+        defer request.deinit();
+        request.resend_wait_flag = &waits;
+        _ = (try request.start(false, null)).?;
+        _ = request.sendRecord();
+        _ = try request.failed(.{ .kind = .not_sent });
+        try std.testing.expect(waits.load(.seq_cst));
+        try std.testing.expect(try request.userContinue() != null);
+        try std.testing.expect(!waits.load(.seq_cst));
+        _ = try request.failed(.{ .kind = .not_sent });
+        try std.testing.expect(waits.load(.seq_cst));
+    }
+    try std.testing.expect(!waits.load(.seq_cst));
 }
 
 test "a yield saves a clean record that resumes without a death" {

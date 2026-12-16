@@ -479,23 +479,28 @@ pub const Owner = struct {
         // it sees the rule of every message the turn took, and a refused
         // message changes no rule (`tests/tla/subagent/SteerQueue.tla`
         // RefusalChangesNothing and AcceptedSetsRule).
-        if (rule) |value| self.setReportRule(child_id, value);
+        if (rule) |value| if (!self.setRunningReportRule(child_id, value)) {
+            debug_trace.logf("subagent", "report rule not set child_id={s} rule={s}: no running work", .{ child_id, @tagName(value) });
+        };
         debug_trace.eventf("subagent", "feedback_queued", .{}, "child_id={s} work_id={s} operation={s}", .{ child_id, work_id, operation_id });
         return .{ .receipt = .queued };
     }
 
-    /// Sets child `child_id`'s report rule for a message that it took, into
-    /// its running turn or to wait for its next one. It takes the registry's
-    /// lock, which comes after the owner's, as at a work's end. The admission
-    /// that let the message in loaded the registry and found the child, and
-    /// a working child is not closed, so the set does not fail; if it did,
-    /// the message stands and the child keeps the rule it had, which the
-    /// trace says.
-    pub fn setReportRule(self: *Owner, child_id: []const u8, rule: reports.Rule) void {
+    /// Sets child `child_id`'s report rule for a message that it took while
+    /// its work runs, into its running turn or to wait for its next one; the
+    /// work's end writes the rule (`child_state.Store.setRunningReportRule`).
+    /// Returns false when the registry shows no running work, so the caller
+    /// keeps the rule for the work the message starts. It takes the
+    /// registry's lock, which comes after the owner's, as at a work's end.
+    /// The admission that let the message in loaded the registry and found
+    /// the child, and a working child is not closed, so the set does not
+    /// fail; if it did, it returns false, which the trace says.
+    pub fn setRunningReportRule(self: *Owner, child_id: []const u8, rule: reports.Rule) bool {
         var lock = self.state_store.acquireLock();
         defer lock.release();
-        self.state_store.setReportRule(child_id, rule) catch |err| {
+        return self.state_store.setRunningReportRule(child_id, rule) catch |err| {
             debug_trace.logf("subagent", "report rule not set child_id={s} rule={s} err={s}", .{ child_id, @tagName(rule), @errorName(err) });
+            return false;
         };
     }
 
