@@ -18,6 +18,7 @@ import {
   FAKE_GATEWAY_MODEL,
   fakeGatewayFinalText,
   fakeGatewayToolCall,
+  startDynamicFakeGateway,
   startFakeGateway,
   terminalFixtureShell,
   TmuxSession,
@@ -1642,3 +1643,174 @@ test("FX_SESSION_ID is exported in interactive terminals and cleared for unsaved
     "UNSAVED_USER=unset/outer-inherited-session",
   );
 }, TIMEOUT);
+
+/// A workspace script that sends `fx session status` twice, each after the
+/// test creates a go file, then ends after the last one. The script builds
+/// the mark, so the row's own line, which shows the command the model
+/// wrote, never holds it.
+function writeStatusScript(workspace: string): void {
+  writeFileSync(
+    join(workspace, "status.sh"),
+    [
+      "mark=STATUS",
+      '"$FX_BIN" session status "$mark-MARK one" || exit 9',
+      "while [ ! -f go1 ]; do sleep 0.05; done",
+      '"$FX_BIN" session status "$mark-MARK two" || exit 9',
+      "while [ ! -f go2 ]; do sleep 0.05; done",
+      "printf 'status script done\\n'",
+    ].join("\n") + "\n",
+    { mode: 0o755 },
+  );
+}
+
+test.skipIf(!tmuxAvailable())(
+  "a command's fx session status shows dim after its running row's own line, a newer one takes its place, and the row's end takes it away",
+  async () => {
+    const fixture = createFixture("fx-shell-status-row-");
+    enableChildCooperation(fixture.home);
+    writeStatusScript(fixture.workspace);
+    const gateway = startFakeGateway([
+      fakeGatewayToolCall("shell_status", "shell", {
+        request: { action: "run", command: "./status.sh", profile: "clean", yield_time_ms: 60_000 },
+      }),
+      fakeGatewayFinalText("STATUS_ROW_DONE"),
+    ]);
+    gateways.push(gateway);
+    const active = await launch(fixture, gateway);
+    await active.sendText("Run the status script.");
+    await active.sendKeys("Enter");
+
+    const first = await active.waitForPane((pane) => pane.includes("STATUS-MARK one"), TIMEOUT);
+    const firstRow = first.split("\n").filter((line) => line.includes("STATUS-MARK"));
+    expect(firstRow).toHaveLength(1);
+    expect(firstRow[0]!.trimEnd()).toMatch(/Running .*status\.sh \u00b7 STATUS-MARK one$/);
+    // The status is dim, as the row's verb is.
+    const escapes = await active.capturePaneEscapes();
+    const styleBefore = (marker: string) =>
+      [...escapes.slice(0, escapes.indexOf(marker)).matchAll(/\x1b\[[0-9;]*m/g)].at(-1)?.[0];
+    expect(styleBefore("Running ")).toBeDefined();
+    expect(styleBefore(" \u00b7 STATUS-MARK one")).toBe(styleBefore("Running "));
+
+    writeFileSync(join(fixture.workspace, "go1"), "");
+    const second = await active.waitForPane((pane) => pane.includes("STATUS-MARK two"), TIMEOUT);
+    expect(second).not.toContain("STATUS-MARK one");
+    expect(second.split("\n").filter((line) => line.includes("STATUS-MARK"))).toHaveLength(1);
+
+    writeFileSync(join(fixture.workspace, "go2"), "");
+    await active.waitForReplyAndTurnEnd("STATUS_ROW_DONE", TIMEOUT);
+    const scrollback = await active.captureFullScrollback();
+    expect(scrollback).not.toContain("STATUS-MARK");
+    expect(scrollback).toMatch(/Ran .*status\.sh/);
+    // The model reads the command's output, never its status.
+    expect(toolResultEnvelope(gateway.requests[1]!.body, "shell_status")).toContain("status script done");
+    for (const request of gateway.requests) expect(request.body).not.toContain("STATUS-MARK");
+    expect(readFileSync(fixture.stderrPath, "utf8")).toBe("");
+  },
+  TIMEOUT * 2,
+);
+
+test.skipIf(!tmuxAvailable())(
+  "fx ask in a terminal shows a command's fx session status after its running row, as the TUI does, and the row's end takes it away",
+  async () => {
+    const fixture = createFixture("fx-shell-status-ask-");
+    enableChildCooperation(fixture.home);
+    writeStatusScript(fixture.workspace);
+    const gateway = startFakeGateway([
+      fakeGatewayToolCall("ask_status", "shell", {
+        request: { action: "run", command: "./status.sh", profile: "clean", yield_time_ms: 60_000 },
+      }),
+      fakeGatewayFinalText("ASK_STATUS_DONE"),
+    ]);
+    gateways.push(gateway);
+    const ask = [FX_BIN, "ask", "Run the status script."].map(shellQuote).join(" ");
+    const session = await TmuxSession.create({
+      isolated: true,
+      cmd: `/bin/sh -c ${shellQuote(`${ask}; printf '\\n__FX_EXIT_%s__\\n' "$?"`)}`,
+      cwd: fixture.workspace,
+      env: askEnv(fixture, gateway),
+      width: 120,
+      height: 32,
+      remainOnExit: true,
+    });
+    sessions.push(session);
+
+    const first = await session.waitForPane((pane) => pane.includes("STATUS-MARK one"), TIMEOUT);
+    const firstRow = first.split("\n").filter((line) => line.includes("STATUS-MARK"));
+    expect(firstRow).toHaveLength(1);
+    expect(firstRow[0]!.trimEnd()).toMatch(/Running .*status\.sh \u00b7 STATUS-MARK one$/);
+
+    writeFileSync(join(fixture.workspace, "go1"), "");
+    const second = await session.waitForPane((pane) => pane.includes("STATUS-MARK two"), TIMEOUT);
+    expect(second).not.toContain("STATUS-MARK one");
+
+    writeFileSync(join(fixture.workspace, "go2"), "");
+    await session.waitForText("__FX_EXIT_0__", TIMEOUT);
+    const scrollback = await session.captureFullScrollback();
+    expect(scrollback).not.toContain("STATUS-MARK");
+    // fx ask's row keeps its verb when its call ends, with no status after it.
+    const rows = scrollback.split("\n").map((line) => line.trimEnd()).filter((line) => /^[●├└] /.test(line));
+    expect(rows).toEqual(["● Running ./status.sh"]);
+    expect(scrollback).toContain("ASK_STATUS_DONE");
+    for (const request of gateway.requests) expect(request.body).not.toContain("STATUS-MARK");
+  },
+  TIMEOUT * 2,
+);
+
+test.skipIf(!tmuxAvailable())(
+  "a subagent's command's fx session status shows on that command's own row on the subagent's screen, and goes when the command ends",
+  async () => {
+    const fixture = createFixture("fx-shell-status-child-");
+    enableChildCooperation(fixture.home);
+    writeStatusScript(fixture.workspace);
+    const childBodies: string[] = [];
+    const gateway = startDynamicFakeGateway((body) => {
+      if (!body.includes("MAIN_STATUS_PROMPT")) {
+        childBodies.push(body);
+        if (body.includes('"child_status"')) return fakeGatewayFinalText("CHILD_STATUS_DONE");
+        return fakeGatewayToolCall("child_status", "shell", {
+          request: { action: "run", command: "./status.sh", profile: "clean", yield_time_ms: 60_000 },
+        });
+      }
+      if (body.includes("Subagent report")) return fakeGatewayFinalText("REPORT_NOTED");
+      if (body.includes('"main_child"')) return fakeGatewayFinalText("DISPATCHED");
+      return fakeGatewayToolCall("main_child", "subagent", {
+        request: { action: "message", agent: "builder", message: "CHILD_STATUS_TASK run the script" },
+      });
+    });
+    gateways.push(gateway);
+    const active = await launch(fixture, gateway);
+    await active.sendText("MAIN_STATUS_PROMPT");
+    await active.sendKeys("Enter");
+    await active.waitForReplyAndTurnEnd("DISPATCHED", TIMEOUT);
+    await waitForCondition(() => childBodies.length > 0, TIMEOUT);
+
+    // The subagent's screen, opened from the agent list: Down opens it on
+    // main's row, the next Down selects the subagent, and Enter switches.
+    await active.sendKeys("Down");
+    await active.waitForPane((pane) => pane.includes("esc back") && /[├└] builder /.test(pane), TIMEOUT);
+    await active.sendKeys("Down");
+    await active.waitForText("enter switch", TIMEOUT);
+    await active.sendKeys("Enter");
+    const first = await active.waitForPane(
+      (pane) => pane.includes("STATUS-MARK one") && !pane.includes("esc back"),
+      TIMEOUT,
+    );
+    const firstRow = first.split("\n").filter((line) => line.includes("STATUS-MARK"));
+    expect(firstRow).toHaveLength(1);
+    expect(firstRow[0]!.trimEnd()).toMatch(/Running .*status\.sh \u00b7 STATUS-MARK one$/);
+
+    writeFileSync(join(fixture.workspace, "go1"), "");
+    const second = await active.waitForPane((pane) => pane.includes("STATUS-MARK two"), TIMEOUT);
+    expect(second).not.toContain("STATUS-MARK one");
+
+    writeFileSync(join(fixture.workspace, "go2"), "");
+    const ended = await active.waitForPane((pane) => pane.includes("CHILD_STATUS_DONE"), TIMEOUT);
+    expect(ended).not.toContain("STATUS-MARK");
+    expect(ended).toMatch(/Ran .*status\.sh/);
+    // The child's model reads the command's output, never its status.
+    for (const body of childBodies) expect(body).not.toContain("STATUS-MARK");
+    expect(childBodies.some((body) => body.includes("status script done"))).toBe(true);
+    expect(readFileSync(fixture.stderrPath, "utf8")).toBe("");
+  },
+  TIMEOUT * 2,
+);

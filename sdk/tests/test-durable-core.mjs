@@ -1963,6 +1963,73 @@ if (durabilityKind === "memory") {
     assert.equal(signal, null, "the process exited on its own once its work was done");
     assert.equal(code, 0);
   });
+
+  // A delayed send held a timer for its whole delay before the delivery
+  // found nobody to deliver to and dropped the message.
+  test("a delayed message sent once the last agent closed keeps no timer", async () => {
+    const script = `
+      import { createDurableAgentFactory, memory } from ${JSON.stringify(new URL("../durable.js", import.meta.url).href)};
+      const harness = () => ({ open: async () => ({ prompt() { throw new Error("no turns"); }, resume() { throw new Error("no turns"); }, openTurn: null, settled: async () => {}, saveCheckpoint: async () => {}, exportCheckpoint: async () => new Uint8Array(), close: async () => {} }) });
+      const durability = memory();
+      const agent = createDurableAgentFactory({ harness: () => harness(), defaultDurability: async () => memory() })({ durability });
+      await agent.newSessionId();
+      await agent.close();
+      await durability.create().queue.send({ type: "cancel", messageId: "late-delayed", sessionId: "closed", agent: "default" }, { delaySeconds: 60 });
+    `;
+    // Node kills a child still running after `timeout`, well before the delay ends.
+    const child = spawn(process.execPath, ["--input-type=module", "-e", script], { stdio: "ignore", timeout: 10_000, killSignal: "SIGKILL" });
+    const [code, signal] = await new Promise((resolve) => child.on("exit", (...exit) => resolve(exit)));
+    assert.equal(signal, null, "the process exited on its own, without waiting for the delay");
+    assert.equal(code, 0);
+  });
+}
+
+test("a prompt's own signal still cancels its turn after its agent closed, though the session's cancel is refused", async () => {
+  const agent = createAgent({ durability: await durabilityFor() });
+  const session = agent.session();
+  const held = holdStep("upsilon-1");
+  const controller = new AbortController();
+  const running = session.prompt("upsilon", { messageId: "turn-upsilon", signal: controller.signal });
+  await held.holding;
+  // close() waits for the running turn, so it settles only after the abort.
+  const closing = agent.close();
+  try {
+    await assert.rejects(session.cancel(), /agent is closed/);
+    controller.abort();
+    // The held step ends only on a cancel: a lost one holds the turn until
+    // the runner's time limit fails the test.
+    assert.equal((await running.result).stopReason, "cancelled", "the prompt's signal cancelled its turn after the close");
+  } finally {
+    held.release();
+    await closing;
+  }
+});
+
+test("a closed agent's wake handler rejects, and its handOff() and close() resolve", async () => {
+  const agent = createAgent({ durability: await durabilityFor() });
+  await textOf(agent.session().prompt("alpha"));
+  const handler = agent.wakeHandler();
+  await agent.close();
+  await assert.rejects(handler(new Request("http://localhost/wake", { method: "POST", body: "{}" })), /agent is closed/);
+  await assert.rejects(agent.wakeHandler()(new Request("http://localhost/wake", { method: "POST", body: "{}" })), /agent is closed/);
+  await agent.handOff();
+  await agent.close();
+});
+
+if (durabilityKind === "memory") {
+  test("the docs of a closed agent name the message it throws, its wake handler, and its handOff()", async () => {
+    const readme = await readFile(new URL("../README.md", import.meta.url), "utf8");
+    const types = await readFile(new URL("../types/libfx.d.cts", import.meta.url), "utf8");
+    const [rule] = /^- \*\*A closed agent takes no more calls\.\*\*.*$/m.exec(readme) ?? [""];
+    const agentInterface = types.slice(types.indexOf("export interface FxAgent {"));
+    const [, closeDoc] = /\/\*\*((?:(?!\*\/)[^])*)\*\/\s*close\(\): Promise<void>;/.exec(agentInterface) ?? [];
+    for (const [name, doc] of [["README.md", rule], ["types/libfx.d.cts FxAgent.close()", closeDoc ?? ""]]) {
+      const prose = doc.replace(/\n\s*\*?\s*/g, " ");
+      assert.match(prose, /fx agent is closed/, `${name} names createFxAgent()'s own message`);
+      assert.match(prose, /wakeHandler/, `${name} says what a closed agent's wake handler does`);
+      assert.match(prose, /handOff/, `${name} says what a closed agent's handOff() does`);
+    }
+  });
 }
 
 test("a prompt withdrawn while it waits keeps the prompts behind it waiting for the ones before it", async () => {
@@ -3018,30 +3085,60 @@ if (durabilityKind === "memory") {
     return { agent: createAgent({ durability }), sent };
   }
 
-  test("a prompt whose send failed sends no cancel when its signal aborts later, though its removeEventListener throws, and its retry runs", async () => {
-    const { agent, sent } = queueRecordingAgent((index) => index === 0);
-    const session = agent.session(await agent.newSessionId());
-    const broken = brokenSignal();
-    await assert.rejects(session.prompt("omicron", { messageId: "turn-o", signal: broken.signal }).accepted, /the queue is down/);
-    await broken.removing;
-    broken.abort();
-    assert.equal((await session.prompt("omicron", { messageId: "turn-o" }).result).stopReason, "end_turn");
-    assert.deepEqual(sent, ["prompt", "prompt"]);
-    await agent.close();
-  });
+  // The signals a prompt may take, each as `{ signal, abort }`.
+  const abortables = [
+    ["a plain signal", () => {
+      const controller = new AbortController();
+      return { signal: controller.signal, abort: () => controller.abort() };
+    }],
+    ["a signal whose removeEventListener throws", brokenSignal],
+  ];
 
-  test("a finished prompt sends no cancel when its signal aborts later, though its removeEventListener throws", async () => {
-    const { agent, sent } = queueRecordingAgent();
-    const session = agent.session();
-    const broken = brokenSignal();
-    assert.equal((await session.prompt("pi", { signal: broken.signal }).result).stopReason, "end_turn");
-    await broken.removing;
-    broken.abort();
-    // A cancel the abort sent would reach the queue before this prompt does.
-    assert.equal((await session.prompt("rho").result).stopReason, "end_turn");
-    assert.deepEqual(sent, ["prompt", "prompt"]);
-    await agent.close();
-  });
+  for (const [name, abortable] of abortables) {
+    // Each signal aborts in the caller's first step after the prompt is done,
+    // as a `catch` or `finally` that cleans up does.
+    test(`a prompt whose send failed sends no cancel when ${name} aborts at once after, and its retry runs`, async () => {
+      const { agent, sent } = queueRecordingAgent((index) => index === 0);
+      const session = agent.session(await agent.newSessionId());
+      const { signal, abort } = abortable();
+      try {
+        await session.prompt("omicron", { messageId: "turn-o", signal }).accepted;
+        assert.fail("the prompt was accepted");
+      } catch (error) {
+        abort();
+        assert.match(error.message, /the queue is down/);
+      }
+      assert.equal((await session.prompt("omicron", { messageId: "turn-o" }).result).stopReason, "end_turn");
+      assert.deepEqual(sent, ["prompt", "prompt"]);
+      await agent.close();
+    });
+
+    test(`a finished prompt sends no cancel when ${name} aborts at once after`, async () => {
+      const { agent, sent } = queueRecordingAgent();
+      const session = agent.session();
+      const { signal, abort } = abortable();
+      const result = await session.prompt("pi", { signal }).result;
+      abort();
+      assert.equal(result.stopReason, "end_turn");
+      // A cancel the abort sent would reach the queue before this prompt does.
+      assert.equal((await session.prompt("rho").result).stopReason, "end_turn");
+      assert.deepEqual(sent, ["prompt", "prompt"]);
+      await agent.close();
+    });
+
+    test(`a prompt whose events were all read sends no cancel when ${name} aborts at once after`, async () => {
+      const { agent, sent } = queueRecordingAgent();
+      const session = agent.session();
+      const { signal, abort } = abortable();
+      const events = [];
+      for await (const event of session.prompt("sigma", { signal })) events.push(event.type);
+      abort();
+      assert.notEqual(events.length, 0, "the turn's events were read");
+      assert.equal((await session.prompt("tau").result).stopReason, "end_turn");
+      assert.deepEqual(sent, ["prompt", "prompt"]);
+      await agent.close();
+    });
+  }
 
   test("a turn whose end line fails to reach the stream still lets its prompt's signal go", async () => {
     const { durability } = changedMemory((log) => ({

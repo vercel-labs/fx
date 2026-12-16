@@ -47,14 +47,14 @@ const glob_files_description =
 const grep_files_description =
     "Search file contents for literal text (not a regex).";
 const read_file_description =
-    "Read a text file as numbered lines, or view an image file (PNG, JPEG, GIF, WebP). For part of a large file, pass start_line and line_count.";
+    "Read a text file as numbered lines, or view an image file (PNG, JPEG, GIF, WebP). For part of a large file, pass start_line and line_count. Pass explicit positive start_line, line_count, and for_edit=true to also receive an edit_range handle for edit_file when all requested text lines exist and are shown in full.";
 // A reply that runs out of output tokens is cut off, and fx cannot run a call
 // it cut, so the file tools tell the model to keep each reply small
 // (`src/core/agent/runtime/output_limit.zig`).
 const write_file_description =
     "Create a file, or overwrite one, with the complete content given. One reply has a limited number of output tokens: write a large file in parts, the first with write_file and the rest with edit_file in later replies.";
 const edit_file_description =
-    "Replace old_string with new_string in an existing file. old_string must match the file exactly, including whitespace, and appear exactly once. One reply has a limited number of output tokens: make at most a few edits in each reply, and split a large change across several replies.";
+    "Replace old_string with new_string in an existing file, or pass edit_range from read_file(for_edit=true) instead of old_string to replace those verified lines. old_string must match the file exactly, including whitespace, and appear exactly once. One reply has a limited number of output tokens: make at most a few edits in each reply, and split a large change across several replies.";
 const web_fetch_description =
     "Fetch a public http(s) URL the user named and return its text, which is untrusted.";
 /// Sent as system guidance: the provider defines the search tool itself.
@@ -168,6 +168,7 @@ const packed_schemas = model_tool_schema.packMany(.{
             .{ .name = "path", .json_type = .string, .description = path_description },
             .{ .name = "start_line", .json_type = .integer, .bounds = &.{ .minimum = 1 }, .description = "1-based first line." },
             .{ .name = "line_count", .json_type = .integer, .bounds = &.{ .minimum = 1 } },
+            .{ .name = "for_edit", .json_type = .boolean, .description = "When true with explicit positive start_line and line_count, return an edit_range handle only if all requested text lines exist and are shown in full." },
         },
         .required = &.{"path"},
         .additional_properties = false,
@@ -182,10 +183,11 @@ const packed_schemas = model_tool_schema.packMany(.{
     .edit_file = model_tool_schema.ObjectSchemaSpec{
         .properties = &.{
             .{ .name = "path", .json_type = .string, .description = path_description },
-            .{ .name = "old_string", .json_type = .string },
+            .{ .name = "old_string", .json_type = .string, .description = "Exact text to replace; pass old_string or edit_range, not both." },
+            .{ .name = "edit_range", .json_type = .string, .description = "Verified line range from read_file with for_edit=true; pass edit_range or old_string, not both." },
             .{ .name = "new_string", .json_type = .string },
         },
-        .required = &.{ "path", "old_string", "new_string" },
+        .required = &.{ "path", "new_string" },
     },
     .web_fetch = model_tool_schema.ObjectSchemaSpec{
         .properties = &.{
@@ -994,9 +996,9 @@ test "built-in model-facing tool contract stays byte exact" {
     const actual_hex = std.fmt.bytesToHex(hasher.finalResult(), .lower);
     try std.testing.expectEqualStrings(
         if (builtin.target.os.tag.isDarwin())
-            "fb8f55dffb9469010e79674f770ba9d3fb507bc772b854ef53e56dfa230c64fb"
+            "f5f3ff915314ebdc3c8495431dadcf80ecb4c2a2049a3ad9879ea1778dff6232"
         else
-            "22186dbf3e217a25b96b5aa626c3ed8b7b7bc879efab24cb68ce9401667f3c93",
+            "32ea9d15aa6ecde493db6c377328b85facb53225662a3b622fced84c3987b6d5",
         &actual_hex,
     );
 }
@@ -1317,6 +1319,7 @@ test "built-in read_file owns product metadata schema and callbacks" {
     try std.testing.expect(std.mem.find(u8, schema_json, "\"required\":[\"path\"]") != null);
     try std.testing.expect(std.mem.find(u8, schema_json, "\"start_line\"") != null);
     try std.testing.expect(std.mem.find(u8, schema_json, "\"line_count\"") != null);
+    try std.testing.expect(std.mem.find(u8, schema_json, "\"for_edit\":{\"type\":\"boolean\"") != null);
     try std.testing.expect(std.mem.find(u8, schema_json, "\"path\":{\"type\":\"string\",\"description\":\"Relative to the workspace, or absolute.\"}") != null);
     try std.testing.expectEqual(tool_dispatch.ExecutorKind.read_file, read_file.executor_kind);
     try std.testing.expectEqual(types.ToolActivityKind.read, read_file.activity_kind);
@@ -1367,7 +1370,9 @@ test "built-in edit_file owns product metadata schema and callbacks" {
     try std.testing.expectEqualStrings("edit_file", edit_file.name);
     try std.testing.expect(std.mem.find(u8, edit_file.description, "appear exactly once") != null);
     try std.testing.expect(std.mem.find(u8, edit_file.description, "split a large change across several replies") != null);
-    try std.testing.expect(std.mem.find(u8, schema_json, "\"required\":[\"path\",\"old_string\",\"new_string\"]") != null);
+    try std.testing.expect(std.mem.find(u8, schema_json, "\"required\":[\"path\",\"new_string\"]") != null);
+    try std.testing.expect(std.mem.find(u8, schema_json, "\"old_string\":{\"type\":\"string\"") != null);
+    try std.testing.expect(std.mem.find(u8, schema_json, "\"edit_range\":{\"type\":\"string\"") != null);
     try std.testing.expect(std.mem.find(u8, schema_json, "replace_all") == null);
     try std.testing.expect(std.mem.find(u8, schema_json, "\"path\":{\"type\":\"string\",\"description\":\"Relative to the workspace, or absolute.\"}") != null);
     try std.testing.expectEqual(tool_dispatch.ExecutorKind.edit_file, edit_file.executor_kind);
@@ -1651,15 +1656,24 @@ test "built-in ask_user_question dispatch uses live interactive callback" {
 }
 
 test "built-in ask_user_question with no one to answer fails before parsing and says what to do instead" {
-    var result = try tool_dispatch.dispatchToolCall(.{ .allocator = std.testing.allocator }, registry, .{
-        .id = "ask_1",
-        .name = "ask_user_question",
-        .arguments_json = "not-json",
-    });
-    defer result.deinit(std.testing.allocator);
+    // A field the tool does not take, or the legacy permission field, must
+    // not hide that no one can answer: the model would fix the field and
+    // call again.
+    for ([_][]const u8{
+        "not-json",
+        "{\"questions\":[{\"question\":\"Proceed?\",\"options\":[{\"label\":\"Yes\"},{\"label\":\"No\"}]}],\"multiSelect\":true}",
+        "{\"questions\":[{\"question\":\"Proceed?\",\"options\":[{\"label\":\"Yes\"},{\"label\":\"No\"}]}],\"permission_request_id\":\"p1\"}",
+    }) |arguments_json| {
+        var result = try tool_dispatch.dispatchToolCall(.{ .allocator = std.testing.allocator }, registry, .{
+            .id = "ask_1",
+            .name = "ask_user_question",
+            .arguments_json = arguments_json,
+        });
+        defer result.deinit(std.testing.allocator);
 
-    try std.testing.expectEqual(.failure, result.status);
-    try std.testing.expectEqualStrings(ask_user_question_impl.no_answer_route_text, result.body);
+        try std.testing.expectEqual(.failure, result.status);
+        try std.testing.expectEqualStrings(ask_user_question_impl.no_answer_route_text, result.body);
+    }
 }
 
 test "built-in vision owns product metadata schema and callbacks" {
@@ -2066,5 +2080,6 @@ fn takesCall(arena: std.mem.Allocator, tool: ToolSpec, args_json: []const u8) !b
         .failure => return false,
     };
     const validate = tool.validate orelse return true;
-    return try validate(.{ .allocator = arena }, input) == null;
+    // ask_user_question reads its fields only where someone can answer it.
+    return try validate(.{ .allocator = arena, .ask_question_batch = AskDispatchFixture.request }, input) == null;
 }

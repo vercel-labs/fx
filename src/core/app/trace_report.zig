@@ -210,7 +210,11 @@
 //!   cancelled. Web search calls have none of the three.
 //!   A reply that came back with status 200 but did not answer its request
 //!   has `outcome`: `interrupted` (it stopped before its finish),
-//!   `provider_failure`, or `invalid_completion`; it is a failed call. Each
+//!   `provider_failure`, or `invalid_completion`; it is a failed call. A call
+//!   that steering cancelled, when the turn went on with the steering, has
+//!   `outcome` `replaced_by_steering` and keeps its `error` (`Cancelled`); it
+//!   is not a failed call, and the `network` record and its `session` count
+//!   it in `replaced`, not in `ok` or `errors`. Each
 //!   send of a turn's request has `try`, its number among the sends of that
 //!   request, and a failed one has `recovered_on_try` when a later try of the
 //!   same request answered and the ring holds it.
@@ -347,6 +351,7 @@
 //!   `attempts` (each send to the reviewer: `result`, `elapsed_ms`, `error`,
 //!   `http_status`, and `gateway_reason`, AI Gateway's masked reason for a
 //!   refused send, at most 160 bytes), `attempts_omitted`, `call_id`,
+//!   `call_id_bytes` and `call_id_sha256` as a `tool_call` has them,
 //!   `action_kind` (`command`, `shell_input`, `file_mutation`, or `tool`;
 //!   left out when no review started and the call's arguments stand in for
 //!   the action), `action` (masked; the first 240 bytes of the
@@ -1937,8 +1942,8 @@ fn writeLastShutdown(r: *Records, contents: ?[]const u8) !void {
     try r.end();
 }
 
-/// The most bytes of the saved crash report that `readLastCrashReport` reads.
-/// A longer file reads as `too_large`.
+/// The most bytes of the saved crash report that `readLastCrashReport` reads,
+/// and that `writeCrashReport` writes. A longer file reads as `too_large`.
 const last_crash_max_bytes = 16 * 1024 * 1024;
 
 /// The crash report that `writeCrashReport` saved under `home`, read for the
@@ -1953,7 +1958,12 @@ fn readLastCrashReportIn(alloc: std.mem.Allocator, home_dir: ?[]const u8) io_mod
 
 /// Reads the crash report at `path`, as `readLastCrashReport` does.
 fn readLastCrashReportAt(alloc: std.mem.Allocator, path: []const u8) io_mod.FileRead {
-    return io_mod.readRegularFile(alloc, path, last_crash_max_bytes);
+    return readCrashReportWithin(alloc, path, last_crash_max_bytes);
+}
+
+/// Reads the crash report at `path`, of at most `max_bytes`.
+fn readCrashReportWithin(alloc: std.mem.Allocator, path: []const u8, max_bytes: usize) io_mod.FileRead {
+    return io_mod.readRegularFile(alloc, path, max_bytes + 1);
 }
 
 /// Writes the last-crash section for a read of the saved report. A report that
@@ -2501,7 +2511,7 @@ noinline fn writeNetworkCallFields(r: *Records, call: *const diagnostics.Network
         .source = sourceId(call.subagent_id),
         .@"error" = optText(call.errorName()),
         .status = nzU64(call.status),
-        .outcome = maybeText(if (call.unanswered()) |disposition| @tagName(disposition) else null),
+        .outcome = maybeText(if (call.replaced_by_steering) "replaced_by_steering" else if (call.unanswered()) |disposition| @tagName(disposition) else null),
         .@"try" = nzU64(call.try_number),
         .recovered_on_try = nzU64(recoveredOnTry(call, window) orelse 0),
         .duration_ms = call.duration_ms,
@@ -2550,11 +2560,18 @@ noinline fn writeNetwork(r: *Records, chat: u64, restored_history: bool) !void {
     const kept_count = kept.len;
     var ok_count: u64 = 0;
     var error_count: u64 = 0;
+    var replaced_count: u64 = 0;
     var total_ms: u64 = 0;
     var max_ms: u32 = 0;
     var min_ms: u32 = std.math.maxInt(u32);
     for (calls) |*call| {
-        if (call.isError()) error_count += 1 else ok_count += 1;
+        if (call.replaced_by_steering) {
+            replaced_count += 1;
+        } else if (call.isError()) {
+            error_count += 1;
+        } else {
+            ok_count += 1;
+        }
         total_ms += call.duration_ms;
         max_ms = @max(max_ms, call.duration_ms);
         min_ms = @min(min_ms, call.duration_ms);
@@ -2572,6 +2589,7 @@ noinline fn writeNetwork(r: *Records, chat: u64, restored_history: bool) !void {
         .retained = count,
         .ok = ok_count,
         .errors = error_count,
+        .replaced = nzU64(replaced_count),
         .avg_ms = optU64(if (count > 0) total_ms / count else null),
         .min_ms = optU64(if (count > 0) @as(u64, min_ms) else null),
         .max_ms = optU64(if (count > 0) @as(u64, max_ms) else null),
@@ -2581,6 +2599,7 @@ noinline fn writeNetwork(r: *Records, chat: u64, restored_history: bool) !void {
             .calls = totals.total_calls,
             .ok = totals.ok_calls,
             .errors = totals.error_calls,
+            .replaced = nzU64(totals.replaced_calls),
             .total_ms = totals.total_duration_ms,
         });
     } else {
@@ -2846,10 +2865,6 @@ noinline fn writeCallFields(r: *Records, call: CallSummary) !void {
         try mcp_tool_result.invalidParamsCause(r.arena, call.result)
     else
         null;
-    // The provider's ID, the `call_id` of the call's session-log records. A cut
-    // one says how long it was and keeps a key of the whole ID.
-    const cut = call.call_id.isCut();
-    const key = std.fmt.bytesToHex(call.call_id.key, .lower);
     try r.writeFields(.{
         .at = timeMs(call.started_at_ms),
         .name = traceToolDisplayName(call.name),
@@ -2860,8 +2875,18 @@ noinline fn writeCallFields(r: *Records, call: CallSummary) !void {
         .step_id = nzU64(call.step_id),
         .cause = cause,
         .call_id = optText(call.call_id.prefix()),
-        .call_id_bytes = optU64(if (cut) call.call_id.total_bytes else null),
-        .call_id_sha256 = optText(if (cut) &key else ""),
+    });
+    try writeCutCallIdFields(r, call.call_id);
+}
+
+/// The provider's ID is the `call_id` of the call's session-log records. A cut
+/// one says how long it was and keeps a key of the whole ID.
+fn writeCutCallIdFields(r: *Records, call_id: *const diagnostics.KeptCallId) !void {
+    if (!call_id.isCut()) return;
+    const key = std.fmt.bytesToHex(call_id.key, .lower);
+    try r.writeFields(.{
+        .call_id_bytes = call_id.total_bytes,
+        .call_id_sha256 = @as([]const u8, &key),
     });
 }
 
@@ -3345,8 +3370,9 @@ noinline fn writeAutoReviewFields(r: *Records, review: *const diagnostics.AutoRe
     try r.writeFields(.{
         .attempts_omitted = nzU64(review.attempts_omitted),
         .call_id = review.callId(),
-        .action_kind = optText(review.actionKind()),
     });
+    try writeCutCallIdFields(r, &review.call_id);
+    try r.writeFields(.{ .action_kind = optText(review.actionKind()) });
     try writeToolPayload(r, "action", review.action(), review.action_len, review.action_total_bytes);
     try writeToolPayload(r, "rationale", review.rationale(), review.rationale_len, review.rationale_total_bytes);
 }
@@ -4623,8 +4649,7 @@ const CrashCut = struct {
     }
 
     fn fits(self: *const CrashCut) bool {
-        // The reader rejects a file of exactly `max_bytes`, so the report must be shorter.
-        return self.size() < self.max_bytes;
+        return self.size() <= self.max_bytes;
     }
 
     fn drop(self: *CrashCut, index: usize) void {
@@ -4649,13 +4674,13 @@ fn crashTruncatedRecord(buf: []u8, limit_bytes: usize, original_bytes: usize, dr
     return std.mem.print(buf, "{{\"type\":\"crash_report_truncated\",\"limit_bytes\":{d},\"original_bytes\":{d},\"dropped_transcript_records\":{d},\"dropped_other_records\":{d}}}\n", .{ limit_bytes, original_bytes, dropped_transcript, dropped_other }) catch unreachable;
 }
 
-/// `report` cut to fit in `max_bytes`, which the caller frees. A report that is
-/// already shorter than `max_bytes` is returned as it is. The cut drops the
+/// `report` cut to fit in `max_bytes`, which the caller frees. A report that
+/// already fits is returned as it is. The cut drops the
 /// oldest transcript records first, then the trace log, then the other records,
 /// oldest first, and writes a `crash_report_truncated` record in their place. If
 /// even that is too long, only the head records that fit are kept.
 fn capCrashReportBytes(alloc: std.mem.Allocator, report: []const u8, max_bytes: usize) ![]u8 {
-    if (report.len < max_bytes) return alloc.dupe(u8, report);
+    if (report.len <= max_bytes) return alloc.dupe(u8, report);
 
     var parts = try splitCrashReport(alloc, report);
     defer parts.deinit(alloc);
@@ -4693,7 +4718,7 @@ fn writeCutCrashReport(alloc: std.mem.Allocator, parts: *const CrashParts, cut: 
     var buf: [crash_truncated_record_max_bytes]u8 = undefined;
     try out.writer.writeAll(cut.notice(&buf));
     if (parts.end) |line| try writeCrashLine(&out.writer, line);
-    std.debug.assert(out.written().len < cut.max_bytes);
+    std.debug.assert(out.written().len <= cut.max_bytes);
     return out.toOwnedSlice();
 }
 
@@ -4704,7 +4729,7 @@ fn headOnlyCrashReport(alloc: std.mem.Allocator, parts: *const CrashParts, max_b
     defer out.deinit();
     var used: usize = 0;
     for (parts.head.items) |line| {
-        if (used + line.len + 1 >= max_bytes) break;
+        if (used + line.len + 1 > max_bytes) break;
         try writeCrashLine(&out.writer, line);
         used += line.len + 1;
     }
@@ -5390,6 +5415,22 @@ fn testCrashReport(arena: std.mem.Allocator, entries: usize, entry_bytes: usize,
     return report.items;
 }
 
+test "trace last crash read takes a file of exactly the cap, the most a crash report holds" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const dir = try io_mod.dirRealpathAlloc(a, tmp.dir, ".");
+    const full = try a.alloc(u8, last_crash_max_bytes);
+    @memset(full, 'x');
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "full-crash.jsonl", .data = full });
+    switch (readLastCrashReportAt(a, try std.Io.Dir.path.join(a, &.{ dir, "full-crash.jsonl" }))) {
+        .bytes => |bytes| try std.testing.expectEqual(last_crash_max_bytes, bytes.len),
+        else => return error.TestExpectedBytes,
+    }
+}
+
 test "crash report cap returns a report under the limit unchanged" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -5400,11 +5441,14 @@ test "crash report cap returns a report under the limit unchanged" {
     try std.testing.expect(std.mem.find(u8, capped, "crash_report_truncated") == null);
 }
 
-test "crash report cap treats a report of exactly the limit as too long" {
+test "crash report cap returns a report of exactly the limit unchanged, and cuts one byte more" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const report = try testCrashReport(arena.allocator(), 3, 100, "");
-    const capped = try capCrashReportBytes(std.testing.allocator, report, report.len);
+    const kept = try capCrashReportBytes(std.testing.allocator, report, report.len);
+    defer std.testing.allocator.free(kept);
+    try std.testing.expectEqualStrings(report, kept);
+    const capped = try capCrashReportBytes(std.testing.allocator, report, report.len - 1);
     defer std.testing.allocator.free(capped);
     try std.testing.expect(capped.len < report.len);
     try std.testing.expect(std.mem.find(u8, capped, "crash_report_truncated") != null);
@@ -5484,11 +5528,11 @@ test "crash report cap keeps a crash that /trace reads back, where the full repo
     const full_path = try std.Io.Dir.path.join(a, &.{ dir, "full-crash.jsonl" });
     const capped_path = try std.Io.Dir.path.join(a, &.{ dir, "capped-crash.jsonl" });
     // The uncut report is over the limit, so `/trace` reads it as too_large.
-    try std.testing.expectEqual(std.meta.Tag(io_mod.FileRead).too_large, std.meta.activeTag(io_mod.readRegularFile(a, full_path, limit)));
+    try std.testing.expectEqual(std.meta.Tag(io_mod.FileRead).too_large, std.meta.activeTag(readCrashReportWithin(a, full_path, limit)));
 
     const w = try TestWriter.create();
     defer w.destroy();
-    try writeLastCrashRead(&w.records, io_mod.readRegularFile(a, capped_path, limit), crash_test_now_ms);
+    try writeLastCrashRead(&w.records, readCrashReportWithin(a, capped_path, limit), crash_test_now_ms);
     var trace = try w.trace();
     defer trace.deinit();
     const crash = try trace.one("last_crash");
@@ -5513,7 +5557,7 @@ test "crash report cap keeps only the header when the limit is too small for the
     const report = try testCrashReport(arena.allocator(), 3, 100, "");
     const capped = try capCrashReportBytes(std.testing.allocator, report, 256);
     defer std.testing.allocator.free(capped);
-    try std.testing.expect(capped.len < 256);
+    try std.testing.expect(capped.len <= 256);
 
     var trace = try TestTrace.parse(capped);
     defer trace.deinit();
@@ -5530,7 +5574,7 @@ test "crash report cap holds the limit and valid JSONL at every limit" {
     while (limit <= report.len + 1) : (limit += 1) {
         const capped = try capCrashReportBytes(std.testing.allocator, report, limit);
         defer std.testing.allocator.free(capped);
-        try std.testing.expect(capped.len < limit);
+        try std.testing.expect(capped.len <= limit);
         var trace = try TestTrace.parse(capped);
         defer trace.deinit();
     }
@@ -8342,6 +8386,36 @@ test "a trace of one chat lists and counts only that chat's records and those th
     try std.testing.expectEqualStrings("other_read", try testString(try testObject(try their_trace.one("problem"), "call"), "call_id"));
 }
 
+test "a request that steering replaced is not a failed call, and the network record counts it as replaced" {
+    diagnostics.resetForTest();
+    defer diagnostics.resetForTest();
+    var steered: diagnostics.NetworkCall = .{ .started_at_ms = 1_000, .turn_id = 3, .step_id = 1, .try_number = 1 };
+    steered.setError("Cancelled");
+    diagnostics.recordNetworkCall(steered);
+    diagnostics.markNetworkCallReplacedBySteering(3, 1, 0);
+    diagnostics.recordNetworkCall(.{ .started_at_ms = 2_000, .status = 200, .turn_id = 3, .step_id = 2, .try_number = 1, .disposition = .completed });
+
+    const w = try TestWriter.create();
+    defer w.destroy();
+    try writeNetwork(&w.records, 0, false);
+    try writeNetworkProblems(&w.records, 0);
+    var trace = try w.trace();
+    defer trace.deinit();
+    const summary = try trace.one("network");
+    try std.testing.expectEqual(@as(i64, 1), try testInt(summary, "ok"));
+    try std.testing.expectEqual(@as(i64, 0), try testInt(summary, "errors"));
+    try std.testing.expectEqual(@as(i64, 1), try testInt(summary, "replaced"));
+    try std.testing.expectEqual(@as(i64, 1), try testInt(try testObject(summary, "session"), "replaced"));
+    try std.testing.expectEqual(@as(i64, 0), try testInt(try testObject(summary, "session"), "errors"));
+    try std.testing.expectEqual(@as(i64, 0), try testInt(summary, "kept_failures"));
+    const replaced = try trace.nth("network_call", 0);
+    try std.testing.expectEqualStrings("replaced_by_steering", try testString(replaced, "outcome"));
+    try std.testing.expectEqualStrings("Cancelled", try testString(replaced, "error"));
+    try std.testing.expect(replaced.get("recovered_on_try") == null);
+    try std.testing.expectEqual(@as(usize, 0), trace.count("failed_network_call"));
+    try std.testing.expectEqual(@as(usize, 0), trace.count("problem"));
+}
+
 test "a reply cut off with status 200 is a failed try, and names the later try that answered" {
     diagnostics.resetForTest();
     defer diagnostics.resetForTest();
@@ -9303,8 +9377,7 @@ test "trace lists how MCP sign-ins ended and names the newest reason for a serve
 
 fn testAutoReview(outcome: diagnostics.AutoReviewOutcome, call_id: []const u8, action: []const u8, rationale: []const u8) diagnostics.AutoReview {
     var review: diagnostics.AutoReview = .{ .at_ms = 1000, .elapsed_ms = 42, .outcome = outcome, .risk = if (outcome == .caution) .high else .none };
-    @memcpy(review.call_id_buf[0..call_id.len], call_id);
-    review.call_id_len = @intCast(call_id.len);
+    review.call_id = .of(call_id);
     @memcpy(review.tool_name_buf[0.."shell".len], "shell");
     review.tool_name_len = "shell".len;
     const kept_action = action[0..@min(action.len, review.action_buf.len)];
@@ -9415,6 +9488,59 @@ test "trace auto reviews keep holds and recent reviews with their action and rat
     // A recent review that did not clear carries its detail too.
     try std.testing.expectEqualStrings("call_held", try testString(try trace.nth("auto_review", 1), "call_id"));
     try std.testing.expectEqual(@as(i64, 300), try testInt(try trace.nth("auto_review", 1), "action_bytes"));
+}
+
+test "trace auto reviews mark a cut call ID as its tool call row does" {
+    diagnostics.resetForTest();
+    defer diagnostics.resetForTest();
+    // Two IDs that share their first 128 bytes, and a short one kept whole.
+    const id_a = "call_" ++ text_utils.repeat("x", 123) ++ "A1";
+    const id_b = "call_" ++ text_utils.repeat("x", 123) ++ "B2";
+    const ids = [_][]const u8{ id_a, id_b, "call_short" };
+    for (ids) |id| {
+        diagnostics.recordToolCallResult(.{
+            .name = "shell",
+            .arguments_json = "{}",
+            .model_output = "held",
+            .outcome = .rejected,
+            .started_at_ms = 1_700_000_000_000,
+            .call_id = id,
+        });
+        diagnostics.recordAutoReview(.{
+            .outcome = .caution,
+            .call_id = id,
+            .tool_name = "shell",
+            .at_ms = 1_700_000_000_000,
+        });
+    }
+    const w = try TestWriter.create();
+    defer w.destroy();
+    try writeToolCalls(&w.records, &.{}, null, 0, false);
+    try writeAutoReviews(&w.records, 0);
+    var trace = try w.trace();
+    defer trace.deinit();
+
+    for (ids, 0..) |id, index| {
+        const call = try trace.nth("tool_call", index);
+        for ([_][]const u8{ "held_auto_review", "auto_review" }) |kind| {
+            const review = try trace.nth(kind, index);
+            try std.testing.expectEqualStrings(try testString(call, "call_id"), try testString(review, "call_id"));
+            if (index == 2) {
+                try std.testing.expectEqualStrings(id, try testString(review, "call_id"));
+                try expectAbsent(review, "call_id_bytes");
+                try expectAbsent(review, "call_id_sha256");
+                continue;
+            }
+            try std.testing.expectEqualStrings(id_a[0..128], try testString(review, "call_id"));
+            try std.testing.expectEqual(@as(i64, 130), try testInt(review, "call_id_bytes"));
+            try std.testing.expectEqualStrings(try testString(call, "call_id_sha256"), try testString(review, "call_id_sha256"));
+        }
+    }
+    try std.testing.expect(!std.mem.eql(
+        u8,
+        try testString(try trace.nth("auto_review", 0), "call_id_sha256"),
+        try testString(try trace.nth("auto_review", 1), "call_id_sha256"),
+    ));
 }
 
 test "a review record masks a secret in AI Gateway's reason" {
@@ -10797,8 +10923,7 @@ test "golden byte-exact JSONL for trace_report record emitters" {
     ar.tool_name_len = "shell".len;
     @memcpy(ar.reason_buf[0.."rm command".len], "rm command");
     ar.reason_len = "rm command".len;
-    @memcpy(ar.call_id_buf[0.."call_99".len], "call_99");
-    ar.call_id_len = "call_99".len;
+    ar.call_id = .of("call_99");
     @memcpy(ar.action_kind_buf[0.."shell".len], "shell");
     ar.action_kind_len = "shell".len;
     @memcpy(ar.action_buf[0.."rm -rf /tmp/x".len], "rm -rf /tmp/x");

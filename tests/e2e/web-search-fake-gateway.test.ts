@@ -485,6 +485,25 @@ async function readAcpResponse(client: AcpClient, id: number) {
 }
 
 describe("web_search Gateway fixture", () => {
+  test("a bearer token file authorizes search and its follow-up on the same Gateway", async () => {
+    const gateway = startFakeGateway();
+    const root = createIsolatedRoot(null, {
+      gateway_endpoint: { base_url: gateway.baseUrl, auth: { type: "bearer", file: "search.key" } },
+    });
+    try {
+      writeFileSync(join(root.home, ".fx", "search.key"), "search-file-token", { mode: 0o600 });
+      const result = await runFx(["ask", "--auto", "--json", "--no-save", "Search the web for the latest Zig release."], {
+        cwd: root.workspace, env: fakeGatewayEnv(root, gateway), timeoutMs: TIMEOUT,
+      });
+      expect(parseFxJson(result).output).toContain(SOURCE_URL);
+      expect(gateway.requests[0].body).toContain("gateway.exa_search");
+      expect(gateway.requests.map(r => r.headers.get("authorization"))).toEqual(["Bearer search-file-token", "Bearer search-file-token"]);
+      expect(result.stdout + result.stderr).not.toContain("search-file-token");
+    } finally {
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  }, TIMEOUT);
   test(
     "unadvertised native web_search cannot start a worker",
     async () => {

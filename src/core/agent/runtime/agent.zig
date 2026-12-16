@@ -2,6 +2,7 @@ const std = @import("std");
 const testing_allocator = @import("../../shared/testing_allocator.zig");
 const durable_model = @import("../../shared/durable_model.zig");
 const model_provider = @import("../../config/model_provider.zig");
+const agent_stream_provider = @import("../stream_provider.zig");
 const types = @import("../../shared/types.zig");
 const checkpoint_codec = @import("checkpoint.zig");
 const session_codec = @import("../../session/session_codec.zig");
@@ -111,6 +112,12 @@ pub const Agent = struct {
     /// requests to the same provider and model (`model_provider.routeKey`)
     /// in this conversation. Plain value state.
     request_byte_limit: ?RequestByteLimitState = null,
+    /// The context window learned for a model the catalog gives none for: the
+    /// estimated tokens of a request its provider refused, once the
+    /// conversation fit again after compaction (`model_provider.routeKey`).
+    /// It describes the model, not the turns, so compaction and a replaced
+    /// history keep it. Plain value state.
+    learned_context_window: ?LearnedContextWindowState = null,
     /// The images this conversation's model took and the ones a provider
     /// refused, which later requests leave out. Kept through a compaction,
     /// since a refused image can stay in the turns it keeps. Plain value
@@ -386,6 +393,72 @@ pub const Agent = struct {
         self.request_byte_limit = state;
     }
 
+    /// The size of the last request the provider labeled `provider_label`
+    /// took for its `model`, from its calibration, if known.
+    pub fn lastTakenRequestBytes(self: *const Agent, provider_label: []const u8, model: []const u8) ?usize {
+        const calibration = self.request_token_calibration orelse return null;
+        if (!model_provider.routeKeyMatches(calibration.routeSlice(), provider_label, model)) return null;
+        return calibration.cost.request.serialized_bytes;
+    }
+
+    /// The context window learned for the provider labeled `provider_label`
+    /// and its `model`, if any.
+    pub fn learnedContextWindow(self: *const Agent, provider_label: []const u8, model: []const u8) ?usize {
+        const state = self.learned_context_window orelse return null;
+        if (!model_provider.routeKeyMatches(state.routeSlice(), provider_label, model)) return null;
+        return state.tokens;
+    }
+
+    /// Learns that `route` refused a request of `tokens`. A smaller window
+    /// learned for it stays, one learned for another route is replaced, and
+    /// an unmatchable route is ignored.
+    pub fn learnContextWindow(self: *Agent, route: []const u8, tokens: usize) void {
+        if (route.len == 0 or route.len > model_provider.max_route_key_bytes) {
+            debug_trace.logf("agent", "context window not learned: unmatchable route len={d}", .{route.len});
+            return;
+        }
+        var state = LearnedContextWindowState{ .route_len = route.len, .tokens = tokens };
+        @memcpy(state.route[0..route.len], route);
+        if (self.learned_context_window) |current| {
+            if (std.mem.eql(u8, current.routeSlice(), route)) state.tokens = @min(current.tokens, tokens);
+        }
+        self.learned_context_window = state;
+    }
+
+    /// `route` took a request of `tokens`, so its window is larger: a window
+    /// learned for it that is no larger was wrong, and goes.
+    pub fn noteTakenRequest(self: *Agent, route: []const u8, tokens: usize) void {
+        const current = self.learned_context_window orelse return;
+        if (!std.mem.eql(u8, current.routeSlice(), route) or current.tokens > tokens) return;
+        debug_trace.logf("agent", "learned context window dropped tokens={d}: the model took a request of tokens={d}", .{ current.tokens, tokens });
+        self.learned_context_window = null;
+    }
+
+    /// Learns the window of `route` from a request of `refused_tokens` its
+    /// provider refused, once a request of `taken_tokens` after compaction
+    /// was taken. Only a smaller request taken shows the length was the cause.
+    pub fn learnFromRefusal(self: *Agent, route: []const u8, refused_tokens: usize, taken_tokens: usize) void {
+        if (taken_tokens < refused_tokens) self.learnContextWindow(route, refused_tokens);
+        self.noteTakenRequest(route, taken_tokens);
+    }
+
+    /// Restores the context window the conversation learned for `route`
+    /// when this process holds none for it, as after a resume. The saved
+    /// calls, oldest to newest, show what the live path learned from: a turn
+    /// request to `route` refused as a size can be, a compaction that
+    /// completed, then a turn request to `route` that completed.
+    pub fn restoreLearnedContextWindow(self: *Agent, history: []const types.HistoryTurn, route: []const u8) void {
+        if (self.learned_context_window) |current| {
+            if (std.mem.eql(u8, current.routeSlice(), route)) return;
+        }
+        var walk: LearnedWindowWalk = .{};
+        for (history) |turn| switch (turn) {
+            .compacted_summary => {},
+            .assistant => |entry| walk.read(self, entry.execution.model_calls, route),
+            .interrupted => |entry| walk.read(self, entry.execution.model_calls, route),
+        };
+    }
+
     /// Records the fixed part of the last request to `route`
     /// (`model_provider.routeKey`), or forgets it when the request measured
     /// none. An empty or oversized route forgets it too.
@@ -604,6 +677,163 @@ const RequestByteLimitState = struct {
         return self.route[0..self.route_len];
     }
 };
+
+const LearnedContextWindowState = struct {
+    route: [model_provider.max_route_key_bytes]u8 = undefined,
+    route_len: usize = 0,
+    tokens: usize = 0,
+
+    fn routeSlice(self: *const LearnedContextWindowState) []const u8 {
+        return self.route[0..self.route_len];
+    }
+};
+
+/// Where `Agent.restoreLearnedContextWindow` stands in the saved calls.
+const LearnedWindowWalk = struct {
+    /// The estimate of the last turn request to the route refused as a size
+    /// can be, since the last one that completed.
+    refused_tokens: ?usize = null,
+    /// A compaction completed after that refusal.
+    compacted: bool = false,
+
+    fn read(self: *LearnedWindowWalk, agent: *Agent, calls: []const types.ModelCallRecord, route: []const u8) void {
+        for (calls) |call| switch (call.purpose) {
+            .compaction => if (call.outcome == .completed and self.refused_tokens != null) {
+                self.compacted = true;
+            },
+            .turn => {
+                if (!model_provider.routeKeyMatches(route, call.provider, call.model)) continue;
+                switch (call.outcome) {
+                    .failed => if (refusedAsSizeCanBe(call)) |tokens| {
+                        self.* = .{ .refused_tokens = tokens };
+                    },
+                    .completed => {
+                        if (call.request_estimate) |estimate| if (std.math.cast(usize, estimate.estimated_input_tokens)) |taken| {
+                            if (self.compacted) {
+                                agent.learnFromRefusal(route, self.refused_tokens.?, taken);
+                            } else {
+                                agent.noteTakenRequest(route, taken);
+                            }
+                        };
+                        self.* = .{};
+                    },
+                    .cancelled => {},
+                }
+            },
+        };
+    }
+
+    /// The estimate of a refused turn request whose failure a size can
+    /// explain, as the live path takes one.
+    fn refusedAsSizeCanBe(call: types.ModelCallRecord) ?usize {
+        const failure = call.failure orelse return null;
+        const kind = std.meta.stringToEnum(agent_stream_provider.FailureKind, failure) orelse return null;
+        if (kind != .invalid_request and kind != .request_too_large) return null;
+        const estimate = call.request_estimate orelse return null;
+        return std.math.cast(usize, estimate.estimated_input_tokens);
+    }
+};
+
+test "a resumed Agent learns the context window its saved calls show a compaction fixed" {
+    const alloc = std.testing.allocator;
+    const route = "gateway\x00private/model";
+    const refused = runtime_prompt_context.estimateOf(.{ .serialized_bytes = 600_000, .text_tokens = 150_000, .estimated_input_tokens = 150_000 });
+    const smaller = runtime_prompt_context.estimateOf(.{ .serialized_bytes = 520_000, .text_tokens = 130_000, .estimated_input_tokens = 130_000 });
+    const compacted = runtime_prompt_context.estimateOf(.{ .serialized_bytes = 160_000, .text_tokens = 40_000, .estimated_input_tokens = 40_000 });
+    const larger = runtime_prompt_context.estimateOf(.{ .serialized_bytes = 640_000, .text_tokens = 160_000, .estimated_input_tokens = 160_000 });
+    const fixed = [_]types.ModelCallRecord{
+        .{ .at_ms = 1, .provider = "gateway", .model = "private/model", .outcome = .failed, .failure = "invalid_request", .request_estimate = refused },
+        .{ .at_ms = 2, .provider = "gateway", .model = "private/model", .purpose = .compaction },
+        .{ .at_ms = 3, .provider = "gateway", .model = "private/model", .finish = "stop", .input_tokens = 40_000, .request_estimate = compacted },
+    };
+    const larger_taken: types.ModelCallRecord = .{ .at_ms = 5, .provider = "gateway", .model = "private/model", .finish = "stop", .input_tokens = 160_000, .request_estimate = larger };
+    const Case = struct { name: []const u8, calls: []const types.ModelCallRecord, learned: ?usize };
+    const cases = [_]Case{
+        .{ .name = "refused, compacted, then taken", .calls = &fixed, .learned = 150_000 },
+        .{ .name = "refused, then taken with no compaction", .calls = &.{ fixed[0], fixed[2] }, .learned = null },
+        .{ .name = "refused, compacted, not taken yet", .calls = fixed[0..2], .learned = null },
+        .{ .name = "a cause a size cannot explain", .calls = &.{
+            .{ .at_ms = 1, .provider = "gateway", .model = "private/model", .outcome = .failed, .failure = "rate_limited", .request_estimate = refused },
+            fixed[1],
+            fixed[2],
+        }, .learned = null },
+        .{ .name = "another model's refusal", .calls = &.{
+            .{ .at_ms = 1, .provider = "gateway", .model = "other/model", .outcome = .failed, .failure = "invalid_request", .request_estimate = refused },
+            fixed[1],
+            fixed[2],
+        }, .learned = null },
+        .{ .name = "two refusals keep the smaller", .calls = &.{
+            fixed[0],                                                                                                                                          fixed[1], fixed[2],
+            .{ .at_ms = 4, .provider = "gateway", .model = "private/model", .outcome = .failed, .failure = "request_too_large", .request_estimate = smaller }, fixed[1], fixed[2],
+        }, .learned = 130_000 },
+        .{ .name = "the request taken after compaction was no smaller", .calls = &.{ fixed[0], fixed[1], larger_taken }, .learned = null },
+        .{ .name = "a larger request taken later shows the window was wrong", .calls = &.{ fixed[0], fixed[1], fixed[2], larger_taken }, .learned = null },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("case: {s}\n", .{case.name});
+        const history = [_]types.HistoryTurn{.{ .assistant = .{
+            .user = .{ .text = @constCast("question") },
+            .assistant = @constCast("answer"),
+            .execution = .{ .model_calls = @constCast(case.calls) },
+        } }};
+        var agent: Agent = .{};
+        defer agent.deinit(alloc);
+        agent.restoreLearnedContextWindow(&history, route);
+        try std.testing.expectEqual(case.learned, agent.learnedContextWindow("gateway", "private/model"));
+    }
+
+    // A window this process learned stays.
+    var live: Agent = .{};
+    defer live.deinit(alloc);
+    live.learnContextWindow(route, 90_000);
+    const history = [_]types.HistoryTurn{.{ .assistant = .{
+        .user = .{ .text = @constCast("question") },
+        .assistant = @constCast("answer"),
+        .execution = .{ .model_calls = @constCast(&fixed) },
+    } }};
+    live.restoreLearnedContextWindow(&history, route);
+    try std.testing.expectEqual(@as(?usize, 90_000), live.learnedContextWindow("gateway", "private/model"));
+}
+
+test "a learned context window keeps the smallest refusal for its model and outlives the turns" {
+    const alloc = std.testing.allocator;
+    var agent: Agent = .{};
+    defer agent.deinit(alloc);
+    const route = try model_provider.routeKey(alloc, .gateway, "private/model");
+    defer alloc.free(route);
+    try std.testing.expectEqual(@as(?usize, null), agent.learnedContextWindow("gateway", "private/model"));
+
+    agent.learnContextWindow(route, 131_000);
+    agent.learnContextWindow(route, 140_000);
+    try std.testing.expectEqual(@as(?usize, 131_000), agent.learnedContextWindow("gateway", "private/model"));
+    try std.testing.expectEqual(@as(?usize, null), agent.learnedContextWindow("gateway", "other/model"));
+
+    // Compaction and a replaced history change the turns, not the model.
+    agent.dropHistory(alloc);
+    try agent.restoreHistory(alloc, &.{});
+    agent.clearHistory(alloc);
+    try std.testing.expectEqual(@as(?usize, 131_000), agent.learnedContextWindow("gateway", "private/model"));
+
+    // A request no larger than the refusal, taken after compaction, keeps it;
+    // one as large as the window shows the window was wrong.
+    agent.learnFromRefusal(route, 150_000, 40_000);
+    try std.testing.expectEqual(@as(?usize, 131_000), agent.learnedContextWindow("gateway", "private/model"));
+    agent.noteTakenRequest(route, 130_999);
+    try std.testing.expectEqual(@as(?usize, 131_000), agent.learnedContextWindow("gateway", "private/model"));
+    agent.noteTakenRequest(route, 131_000);
+    try std.testing.expectEqual(@as(?usize, null), agent.learnedContextWindow("gateway", "private/model"));
+    agent.learnFromRefusal(route, 120_000, 125_000);
+    try std.testing.expectEqual(@as(?usize, null), agent.learnedContextWindow("gateway", "private/model"));
+    agent.learnContextWindow(route, 131_000);
+
+    // Another model's refusal replaces it, and an unmatchable route changes nothing.
+    const other = try model_provider.routeKey(alloc, .gateway, "other/model");
+    defer alloc.free(other);
+    agent.learnContextWindow(other, 200_000);
+    agent.learnContextWindow("", 1);
+    try std.testing.expectEqual(@as(?usize, null), agent.learnedContextWindow("gateway", "private/model"));
+    try std.testing.expectEqual(@as(?usize, 200_000), agent.learnedContextWindow("gateway", "other/model"));
+}
 
 const max_requested_compaction_model_bytes: usize = durable_model.max_bytes;
 
