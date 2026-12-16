@@ -155,6 +155,7 @@ pub const agent_stream_provider = agent_stream_provider_contract.Provider{
     .stream_fn = streamAgentCompletion,
     .build_request_fn = buildAgentRequestForProvider,
     .project_replay_fn = vercel_protocol.selectReplayParts,
+    .split_terminal_replay_fn = vercel_protocol.splitTerminalReplay,
     .provider_compaction_fn = vercel_model_policy.providerCompaction,
     .binds_reasoning_fn = vercel_model_policy.bindsReasoningAnyForm,
     .from_openai_or_anthropic_fn = vercel_model_policy.fromOpenAIOrAnthropic,
@@ -1941,8 +1942,8 @@ fn normalizeGatewayCompletion(
         .content = try content.toOwnedSlice(alloc),
         .stop_reason = stop_reason,
         .usage = .{
-            .input_tokens = completion.usage.input_tokens orelse 0,
-            .output_tokens = completion.usage.output_tokens orelse 0,
+            .input_tokens = completion.usage.input_tokens,
+            .output_tokens = completion.usage.output_tokens,
             .web_search_requests = search_requests,
         },
     };
@@ -2341,6 +2342,29 @@ test "gateway worker returns one bounded error for malformed provider result ide
         try std.testing.expectEqualStrings(expected, response.content[0].error_text);
         try std.testing.expectEqual(@as(u32, 0), response.usage.?.web_search_requests);
     }
+}
+
+test "a web search reply keeps only the token counts its provider reported" {
+    const alloc = std.testing.allocator;
+    var cancel_flag = std.atomic.Value(bool).init(false);
+    const request = Request{
+        .backend = perplexity_search_backend_id,
+        .query = "latest Zig release",
+        .cancel_flag = &cancel_flag,
+    };
+
+    var unreported = try normalizeGatewayCompletion(alloc, request, .{ .finish_reason = .stop }, null, null);
+    defer unreported.deinit(alloc);
+    try std.testing.expectEqual(@as(?u64, null), unreported.usage.?.input_tokens);
+    try std.testing.expectEqual(@as(?u64, null), unreported.usage.?.output_tokens);
+
+    var reported = try normalizeGatewayCompletion(alloc, request, .{
+        .finish_reason = .stop,
+        .usage = .{ .input_tokens = 2, .output_tokens = 3 },
+    }, null, null);
+    defer reported.deinit(alloc);
+    try std.testing.expectEqual(@as(?u64, 2), reported.usage.?.input_tokens);
+    try std.testing.expectEqual(@as(?u64, 3), reported.usage.?.output_tokens);
 }
 
 test "gateway worker rejects unstorable provider identities without returning search results" {
