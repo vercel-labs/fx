@@ -51,7 +51,7 @@
 (* 1218, :1270-1274), `ReturnLend` is returnApproval and keepLentApproval  *)
 (* (app_agents_runtime.zig:1278-1307), and `PersonAnswerMain` is           *)
 (* submitPermissionChoice on a lent copy, whose prompt clears in the same  *)
-(* step (input_approval_runtime.zig:257-269). `PersonAnswerChild` is the   *)
+(* step (input_approval_runtime.zig:294-306). `PersonAnswerChild` is the   *)
 (* same call on the child's own screen. `ScreenFails` is failApprovalScreen *)
 (* (app_render_runtime.zig): the screen could not open, so fx denies the   *)
 (* request, and the deny goes to the worker that owns it, which is the     *)
@@ -79,7 +79,8 @@ ASSUME Design \in {"trial", "a", "a2", "b", "c"}
 ASSUME FailedNote \in {"refuse", "person"}
 ASSUME RegistryFull \in BOOLEAN
 ASSUME Mutant \in {"none", "lend_routed", "no_withdraw", "note_typed",
-                   "free_anyway", "b_note_keeps_prompt", "screen_worker"}
+                   "free_anyway", "b_note_keeps_prompt", "screen_worker",
+                   "flag_left_behind"}
 
 VARIABLES
   kid,        \* each: "working", "waiting", "ran", "refused", "stopped", "cancelled"
@@ -90,7 +91,10 @@ VARIABLES
   freed,      \* whether the tool call freed the review memory its prompt borrowed
   queued,     \* design b: main's answer waiting in the loop: "none", "allow", "deny"
   policy,     \* main's own check for each call: "allow" or "refuse"
-  typed,      \* kids whose turn the person typed on their own screen
+  typed,      \* kids whose request stays with the person: a turn the person
+              \* typed on their own screen, or a command's `fx mcp call`, which
+              \* asks on the kid's own worker even in a run the parent started
+              \* (app_agent_runtime.zig mcpCallPrompter, ApprovalPrompt.any_time)
   mail,       \* notes posted and not yet taken by main
   posted,     \* notes posted whose request is not yet marked noted
   seen,       \* notes main's turns took
@@ -118,8 +122,9 @@ WaitingOnWorker(k) == kid[k] = "waiting" /\ decision[k] = "none"
 ShownFromWorker(k) ==
   IF WaitingOnWorker(k) /\ lent # k THEN "prompt" ELSE "none"
 
-\* Whether a child registers its request: a parent-started run does, a turn the
-\* person typed does not. `note_typed` plants the defect of registering one.
+\* Whether a child registers its request: a parent-started run's tool call does;
+\* a turn the person typed, and a command's `fx mcp call` in any run, do not.
+\* `note_typed` plants the defect of registering one.
 RegistersChild(k) == k \notin typed \/ Mutant = "note_typed"
 
 \* Whether a person's answer takes the binding away. Design b does it in the
@@ -128,9 +133,23 @@ RegistersChild(k) == k \notin typed \/ Mutant = "note_typed"
 Withdraws == Design \in {"a", "a2", "b", "c"} /\ Mutant # "no_withdraw"
 
 \* Whether a waiting request may be lent to an instance's screen. The trial lent
-\* any waiting request; a, a2 and b lend only a turn the person typed, and
-\* `lend_routed` plants the defect of lending a parent-routed one.
+\* any waiting request; a, a2 and b lend only one that stays with the person (a
+\* typed turn's, or a command's `fx mcp call`: app_agents_runtime.zig
+\* parentRoutedApproval), and `lend_routed` plants the defect of lending a
+\* parent-routed one.
 Lendable(k) == Design = "trial" \/ Mutant = "lend_routed" \/ k \in typed
+
+\* Whether the app reads k's request as one that stays with the person
+\* (app_agents_runtime.zig parentRoutedApproval). A command's `fx mcp call`
+\* is marked on its prompt (ApprovalPrompt.any_time), and a lend moves the
+\* prompt, so the app reads the mark where the prompt is now
+\* (subagentApproval). `flag_left_behind` plants the defect of reading it
+\* from the kid's own prompt, which a lend empties.
+StaysWithPerson(k) == k \in typed /\ (lent # k \/ Mutant # "flag_left_behind")
+
+\* What `reportSubagentStatus` says of k: blocked on the person while a screen
+\* shows its request and the request stays with the person.
+ReportsBlocked(k) == (shown[k] = "prompt" \/ lent = k) /\ StaysWithPerson(k)
 
 \* Whether the worker may free the review memory before the loop has synced the
 \* prompt. The trial and a free it as soon as the call goes on; a2 and b wait
@@ -405,7 +424,7 @@ Withdraw(k) ==
 
 \* `submitPermissionChoice` on the child's own screen: the loop clears that
 \* prompt and the answer reaches the child's worker in one step, as
-\* input_approval_runtime.zig:259-274 does. Design b also takes the binding
+\* input_approval_runtime.zig:296-311 does. Design b also takes the binding
 \* away here; a and a2 do it in `Withdraw`, a step later.
 PersonAnswerChild(k, d) ==
   /\ lent = "none"
@@ -426,7 +445,7 @@ PersonAnswerChild(k, d) ==
 
 \* The person answers the copy lent to main's screen: the loop clears the copy
 \* and the child's prompt and submits in one step, which is why this path never
-\* left a stale copy behind (input_approval_runtime.zig:257-274).
+\* left a stale copy behind (input_approval_runtime.zig:294-311).
 PersonAnswerMain(k, d) ==
   /\ lent = k
   /\ WaitingOnWorker(k)
@@ -589,6 +608,12 @@ NoLostApprove == lost = {}
 \* turn the person typed may be lent. The trial lent any waiting request.
 NoPersonPromptForParentRouted ==
   Design = "trial" \/ (\A k \in Kids : lent = k => k \in typed)
+
+\* While a screen shows a request, its own or main's lent copy, the subagent's
+\* status says it is blocked on the person exactly when the request stays with
+\* the person: one main answers never is, and a lent one still is.
+BlockedWhileShown ==
+  \A k \in Kids : (shown[k] = "prompt" \/ lent = k) => (ReportsBlocked(k) <=> k \in typed)
 
 \* A screen that cannot open denies its request on the worker that owns it. The
 \* screen's own worker may hold a different request, or none, so an answer

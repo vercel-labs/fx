@@ -3,7 +3,7 @@
 // they borrow from tests/e2e/.
 //
 //   FX_WORKTREE    checkout under test (default: this one)
-//   FX_BIN         binary under test (default: <checkout>/zig-out/bin/fx)
+//   FX_TLA_BIN     binary under test (default: <checkout>/zig-out/bin/fx)
 //   FX_TLA_OUT     output root (default: a folder under the system temp dir)
 //   FX_TLA_REPEAT  how many times a repeatable check runs (default: 1)
 import { createHash } from "node:crypto";
@@ -13,7 +13,7 @@ import { pathToFileURL } from "node:url";
 import { REPO_ROOT, outDir } from "./tlc";
 
 export const worktree = resolve(process.env.FX_WORKTREE ?? REPO_ROOT);
-export const binary = process.env.FX_BIN ?? join(worktree, "zig-out", "bin", "fx");
+export const binary = process.env.FX_TLA_BIN ?? join(worktree, "zig-out", "bin", "fx");
 export const artifacts = outDir(process.env.FX_TLA_CASE ?? "driver");
 export const repetitions = Number(process.env.FX_TLA_REPEAT ?? "1");
 

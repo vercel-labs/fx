@@ -145,4 +145,6 @@ test "finished days are read once per UTC day" {
     try testing.expect(!codex_plan.finished and !codex_plan.budget);
     const grok_plan = plan(.grok, null, now);
     try testing.expect(!grok_plan.finished and !grok_plan.budget);
+    const google_plan = plan(.google, null, now);
+    try testing.expect(!google_plan.finished and !google_plan.budget);
 }

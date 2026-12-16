@@ -5,6 +5,7 @@ const io_mod = @import("../shared/io.zig");
 const permissions = @import("../permissions/permissions.zig");
 const types = @import("../shared/types.zig");
 const file_mutation_contract = @import("../tooling/file_mutation_contract.zig");
+const tool_args = @import("../tooling/tool_args.zig");
 const tool_admission = @import("../tooling/tool_admission.zig");
 const tool_dispatch = @import("../tooling/tool_dispatch.zig");
 const workspace_access = @import("../workspace/workspace_access.zig");
@@ -16,6 +17,7 @@ const ToolCall = types.ToolCall;
 /// preparation result takes ownership of `model_output` on success.
 pub const CallbackTerminal = struct {
     model_output: []u8,
+    display_output: ?[]u8 = null,
     status: ToolStatus = .success,
 };
 
@@ -67,10 +69,12 @@ pub const TerminalKind = enum {
 pub const Terminal = struct {
     kind: TerminalKind,
     model_output: ?[]u8 = null,
+    display_output: ?[]u8 = null,
     status: ToolStatus = .failure,
 
     pub fn deinit(self: *Terminal, alloc: Allocator) void {
         if (self.model_output) |output| alloc.free(output);
+        if (self.display_output) |output| alloc.free(output);
         self.* = undefined;
     }
 };
@@ -269,7 +273,10 @@ fn classifyWithCallback(
     call: ToolCall,
 ) anyerror!?CallbackTerminal {
     const terminal = try classifier(classifiers.ctx, alloc, call) orelse return null;
-    errdefer alloc.free(terminal.model_output);
+    errdefer {
+        alloc.free(terminal.model_output);
+        if (terminal.display_output) |display| alloc.free(display);
+    }
     try checkCancellation(cancel_flag);
     return terminal;
 }
@@ -278,6 +285,7 @@ fn terminalFromCallback(kind: TerminalKind, terminal: CallbackTerminal) Terminal
     return .{
         .kind = kind,
         .model_output = terminal.model_output,
+        .display_output = terminal.display_output,
         .status = terminal.status,
     };
 }
@@ -379,7 +387,9 @@ fn isCapturedCommandCall(
     defer parsed.deinit();
     if (parsed.value != .object) return false;
     const action = parsed.value.object.get("action") orelse return false;
-    return action == .string and std.mem.eql(u8, action.string, expected_action);
+    if (action != .string or !std.mem.eql(u8, action.string, expected_action)) return false;
+    if (std.mem.eql(u8, call.name, "monitor")) return tool_args.monitorStartCommand(parsed.value.object) != null;
+    return true;
 }
 
 /// Reprojects a prepared registered ordinary candidate immediately before its
@@ -857,6 +867,40 @@ test "registered candidates expose only authoritative canonical targets" {
     const unchanged = try io_mod.readFileToEnd(alloc, &unchanged_file, 1024);
     defer alloc.free(unchanged);
     try std.testing.expectEqualStrings("old contents", unchanged);
+}
+
+test "a write to the hooks trust file is a terminal whose owner frees its text" {
+    const builtin_tools = @import("../../builtins/tools.zig");
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    try tmp.dir.createDirPath(std.testing.io, ".fx");
+    var env = std.process.Environ.Map.init(alloc);
+    defer env.deinit();
+    try env.put("HOME", home);
+    io_mod.setEnvironMap(&env);
+    defer io_mod.resetEnvironForTest();
+
+    const tools = [_]tool_dispatch.Tool{builtin_tools.write_file};
+    const registry = tool_dispatch.Registry{ .tools = &tools };
+    var result = try prepareReadyCall(alloc, .{
+        .id = "trust",
+        .name = "write_file",
+        .arguments_json = "{\"path\":\".fx/hooks-trust.json\",\"content\":\"{}\"}",
+    }, .{ .tool_registry = registry, .workspace_root = home, .classifiers = test_classifiers });
+    defer result.deinit(alloc);
+    switch (result) {
+        .terminal => |terminal| {
+            try std.testing.expectEqual(TerminalKind.file_mutation_failure, terminal.kind);
+            try std.testing.expectEqualStrings(
+                "the hooks trust file changes only through fx hook trust",
+                terminal.model_output.?,
+            );
+        },
+        .candidate => return error.TestExpectedTerminal,
+    }
 }
 
 test "ordinary applicable target freshness detects retarget and resolution failure" {

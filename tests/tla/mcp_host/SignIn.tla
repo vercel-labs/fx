@@ -9,7 +9,8 @@
 \*     client.zig Auth.signIn), awaitBrowser (the first
 \*     `GET /callback`, or for a bridged server the first form posted from
 \*     the bridge's origin, carrying the state `.authorize` gave the
-\*     listener, is posted as finish_login; the task then ends),
+\*     listener, closes the listener and is posted as finish_login; the task
+\*     then ends),
 \*     finishLogin (`fx mcp login NAME --no-browser`: a pasted address,
 \*     past the listener), `.finish_login` (engine.finishSignIn: the engine's
 \*     flow checks the state),
@@ -32,12 +33,16 @@
 \*     sees first, `checkFailed` takes it as a refusal too (refuse_unrenewed). A `.credential`
 \*     meanwhile is held. PickUp is pickUpLogin in another fx process.
 \*   - src/core/mcp_host/runtime.zig, the read again for an unreadable store (PR #1793):
-\*     `store_unread` (restoreCredentials, adoptSaved) is StoreUnreadable; pickUpLogin
-\*     (takeSaved clears it on a read that works) is Reread, and skips a server with a
-\*     login under way; the `.auth_required` handler answers a sign-in's check request
-\*     (concludeSignIn) before its `store_unread` branch (UnreadFirst FALSE).
+\*     the server's `Flags.unread` (restoreCredentials, adoptSaved) is StoreUnreadable;
+\*     pickUpLogin (takeSaved clears it on a read of that server's login that works) is
+\*     Reread, and skips a server with a login under way; the `.auth_required` handler
+\*     answers a sign-in's check request (concludeSignIn) before its unread branch
+\*     (UnreadFirst FALSE). The model has one server, so a marker per server is the
+\*     host's one marker here.
 \*   - src/core/mcp_host/login.zig: Listener.accept, takeReturn, takeForm
-\*     (any other return gets a 404 and the wait goes on).
+\*     (any other return gets a 404 and the wait goes on; the return it takes
+\*     closes the listener, so a fixed `callback_port` is free for the next
+\*     sign-in while this one redeems its code and checks its token: Took).
 \*   - src/core/app/app_mcp_runtime.zig HostSink: `.authorize` sets the
 \*     shell's "Signing in to NAME" (sign_in), `.signed_in` and
 \*     `.sign_in_failed` clear it; it lives in the shell's State, not in the
@@ -127,6 +132,10 @@ RefreshFailAsUncheckedYes == TRUE
 \* keep the login with a note, as fx did before: a planted bug sets it to TRUE.
 DeadlineKeepsRefused == FALSE
 DeadlineKeepsRefusedYes == TRUE
+\* Whether the listener closes once it takes its sign-in's return. fx closes it there
+\* (Listener.accept). Without it, as fx did before, the port listened until the login
+\* ended: a planted bug sets it to FALSE.
+CloseOnReturn == TRUE
 
 VARIABLES
     cur, alive, retired, leases,
@@ -143,15 +152,17 @@ VARIABLES
                 \* request with that login's token; notified: `.signed_in` was sent;
                 \* asked: that request got its answer; taken: another fx took the saved login
     next,       \* the next login's number
-    unread,     \* the host's `store_unread`: the store of saved logins couldn't be read, at the start or
-                \* for a server a reload added; a read that works clears it
+    unread,     \* the server's `Flags.unread`: its saved login couldn't be read, at the start or
+                \* when a reload added it; a read of it that works clears it
     swapped,    \* ghost: the host took a saved login in place of the one a sign-in holds
     gone,       \* the logins a logout cut off while they waited for their check request
     badRedeem,      \* ghost: a code was redeemed for a state not the live flow's
     foreignTaken,   \* ghost: a listener took what its kind of sign-in must refuse
-    events          \* ghost: [Logins -> EventLists], the events the sign-in log holds for each login
+    events,         \* ghost: [Logins -> EventLists], the events the sign-in log holds for each login
+    taken           \* [Logins -> BOOLEAN]: its listener took the browser's return (Took), until
+                    \* the login ends (KeepTaken)
 
-vars == <<cur, alive, retired, leases, phase, hostOf, got, live, flow, shownUrl, indicator, saved, ck, next, badRedeem, foreignTaken, unread, swapped, gone, events>>
+vars == <<cur, alive, retired, leases, phase, hostOf, got, live, flow, shownUrl, indicator, saved, ck, next, badRedeem, foreignTaken, unread, swapped, gone, events, taken>>
 
 \* The log with the end event of login k added.
 Recorded(ev, k) == [ev EXCEPT ![k] = Append(@, "end")]
@@ -162,6 +173,10 @@ Open(k) == phase[k] \in {"open", "consumed", "redeeming"}
 \* A login under way, its check request included: the host keeps it, and the
 \* shell its "Signing in", until the server answers.
 Pending(k) == Open(k) \/ phase[k] = "confirming"
+\* Its loopback port takes connections: from StartLogin until the login ends, or
+\* until the listener takes the browser's return. After a pasted address the
+\* listener still waits, until the login ends.
+Listening(k) == Pending(k) /\ ~(CloseOnReturn /\ taken[k])
 
 TypeOK ==
     /\ cur \in Hosts /\ alive \in [Hosts -> BOOLEAN] /\ retired \in [Hosts -> BOOLEAN]
@@ -178,6 +193,7 @@ TypeOK ==
     /\ badRedeem \in BOOLEAN /\ foreignTaken \in BOOLEAN
     /\ unread \in BOOLEAN /\ swapped \in BOOLEAN /\ gone \subseteq Logins
     /\ events \in [Logins -> EventLists]
+    /\ taken \in [Logins -> BOOLEAN]
 
 Init ==
     /\ cur = 1 /\ alive = [h \in Hosts |-> h = 1] /\ retired = [h \in Hosts |-> FALSE]
@@ -193,6 +209,7 @@ Init ==
     /\ next = 1
     /\ badRedeem = FALSE /\ foreignTaken = FALSE
     /\ unread = FALSE /\ swapped = FALSE /\ gone = {} /\ events = [k \in Logins |-> <<>>]
+    /\ taken = [k \in Logins |-> FALSE]
 
 \* endLogin(k): cancel its task, close its listener, forget it. No notice.
 Ended(k) == [phase EXCEPT ![k] = "closed"]
@@ -247,6 +264,16 @@ Arrive(k, s, kind) ==
             /\ foreignTaken' = (foreignTaken \/ kind \in {"form_foreign", "other"} \/ s # k)
        ELSE UNCHANGED <<phase, got, foreignTaken, unread, swapped, gone, events>>
     /\ UNCHANGED <<cur, alive, retired, leases, hostOf, live, flow, shownUrl, indicator, saved, ck, next, badRedeem, unread, swapped, gone, events>>
+
+\* Arrive, with what the listener did: the return it took (phase consumed) ends
+\* its wait, and the listener closes.
+Took(k, s, kind) ==
+    /\ Arrive(k, s, kind)
+    /\ taken' = [taken EXCEPT ![k] = @ \/ phase'[k] = "consumed"]
+
+\* Every other step keeps `taken`, but for a login it ends: its listener is
+\* closed either way, so the model need not tell the two apart.
+KeepTaken == taken' = [j \in Logins |-> taken[j] /\ phase'[j] # "closed"]
 
 \* finishLogin: the address the browser ended on, pasted. It goes to the engine
 \* as it is, past the listener, so a wrong one fails the sign-in there.
@@ -346,8 +373,8 @@ PickUp(k) ==
     /\ ck' = [ck EXCEPT ![k].taken = TRUE]
     /\ UNCHANGED <<cur, alive, retired, leases, phase, hostOf, got, live, flow, shownUrl, indicator, saved, next, badRedeem, foreignTaken, unread, swapped, gone, events>>
 
-\* The host's read of the store of saved logins failed (restoreCredentials at the
-\* start, adoptSaved for a server a reload added): `store_unread`.
+\* The host's read of the server's saved login failed (restoreCredentials at the
+\* start, adoptSaved for a server a reload added): `Flags.unread`.
 StoreUnreadable ==
     /\ alive[cur] /\ ~unread
     /\ unread' = TRUE
@@ -458,26 +485,28 @@ Replace ==
     /\ UNCHANGED <<leases, hostOf, got, shownUrl, saved, ck, next, badRedeem, foreignTaken, unread, swapped, gone>>
 
 Next ==
-    \/ StartLogin
-    \/ AgainLogin
-    \/ \E k \in Logins : Authorize(k) \/ Handle(k) \/ Expire(k) \/ LateFailure(k) \/ Redeemed(k, TRUE) \/ Redeemed(k, FALSE) \/ Confirm(k) \/ ExpireCheck(k) \/ PickUp(k)
-    \/ StoreUnreadable
-    \/ Reread
-    \/ Logout
-    \/ \E k \in Logins, s \in States, kind \in Kinds : Arrive(k, s, kind)
-    \/ \E k \in Logins, s \in States : Paste(k, s)
-    \/ Lease
-    \/ \E h \in Hosts : Release(h)
-    \/ ReloadKeeps
-    \/ ReloadDrops
-    \/ Replace
+    \/ /\ \/ StartLogin
+          \/ AgainLogin
+          \/ \E k \in Logins : Authorize(k) \/ Handle(k) \/ Expire(k) \/ LateFailure(k) \/ Redeemed(k, TRUE) \/ Redeemed(k, FALSE) \/ Confirm(k) \/ ExpireCheck(k) \/ PickUp(k)
+          \/ StoreUnreadable
+          \/ Reread
+          \/ Logout
+          \/ \E k \in Logins, s \in States : Paste(k, s)
+          \/ Lease
+          \/ \E h \in Hosts : Release(h)
+          \/ ReloadKeeps
+          \/ ReloadDrops
+          \/ Replace
+       /\ KeepTaken
+    \/ \E k \in Logins, s \in States, kind \in Kinds : Took(k, s, kind)
     \* Nothing more to do is not a deadlock: Next allows stuttering.
     \/ UNCHANGED vars
 
+\* These steps keep `taken` as in Next.
 Fairness ==
-    /\ \A k \in Logins : WF_vars(Authorize(k)) /\ WF_vars(Handle(k)) /\ WF_vars(Expire(k))
-                         /\ WF_vars(Redeemed(k, TRUE) \/ Redeemed(k, FALSE)) /\ WF_vars(Confirm(k))
-    /\ \A h \in Hosts : WF_vars(Release(h))
+    /\ \A k \in Logins : WF_vars(Authorize(k) /\ KeepTaken) /\ WF_vars(Handle(k) /\ KeepTaken) /\ WF_vars(Expire(k) /\ KeepTaken)
+                         /\ WF_vars((Redeemed(k, TRUE) \/ Redeemed(k, FALSE)) /\ KeepTaken) /\ WF_vars(Confirm(k) /\ KeepTaken)
+    /\ \A h \in Hosts : WF_vars(Release(h) /\ KeepTaken)
 
 Spec == Init /\ [][Next]_vars /\ Fairness
 
@@ -507,9 +536,19 @@ IndicatorImpliesListener == indicator => \E k \in Logins : Pending(k) /\ alive[h
 \* One sign-in per server, whatever hosts are alive.
 OneSignInPerServer == Cardinality({k \in Logins : Pending(k)}) <= 1
 
-\* The engine's live flow is the host's login, with its listener open: the
-\* browser can come back to the sign-in the engine waits on.
+\* The engine's live flow is the host's login, still under way: the browser can
+\* come back to the sign-in the engine waits on (WaitingHasListener), and a return
+\* the listener took is still handled.
 FlowHasListener == \A h \in Hosts : flow[h] # 0 => live[h] = flow[h] /\ Open(flow[h])
+
+\* While a login waits for the browser, its listener listens: a stray request
+\* never closes it.
+WaitingHasListener == \A k \in Logins : phase[k] = "open" => Listening(k)
+
+\* Once its listener took the browser's return, the port no longer listens, while
+\* the login redeems its code and checks its token: a fixed `callback_port` is free
+\* for the next sign-in (Listener.accept).
+NoListenerAfterReturn == \A k \in Logins : taken[k] => ~Listening(k)
 
 \* A reload that leaves the server as it was leaves its sign-in going.
 KeptSignInGoesOn == [][ReloadKeeps => \A k \in Logins : Open(k) => Open(k)']_vars

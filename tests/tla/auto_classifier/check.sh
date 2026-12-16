@@ -23,6 +23,28 @@
 # ReviewPacketTrace.tla checks runs of the built fx binary against the model;
 # tests/tla/drivers/auto_classifier/driver.ts runs it.
 #
+# ReviewWait.tla models what fx does when a review cannot reach its reviewer
+# (auto_classifier.zig Reviewer.decide, review_retry.zig, and
+# tool_admission.zig promptUnavailableReview). review-wait.cfg is the design
+# and must pass. review-wait-hold-child.cfg is fx before it, which held a
+# subagent's action silently (NoSilentHold), and review-wait-today.cfg is fx
+# before both, which held it silently with a person present (NoSilentHold).
+# fx before both also gave a held action no second review; that config leaves
+# out ReviewsAgain, so it breaks one rule and its verdict does not depend on
+# which TLC worker finds a violation first. review-wait.cfg and
+# review-wait-mutation-no-review-again.cfg check ReviewsAgain.
+# Each review-wait-mutation-*.cfg plants one defect:
+#
+#   retry-permanent    a 401, 400, or content filter is sent again       NoRetryAfterPermanent
+#   asks-model         fx ask's no one is asked to approve               OnlyPersonOrParentAsked
+#   parent-word        the parent's approval runs without its own check  RunsOnlyApproved
+#   unbounded          temporary failures retry past the budget          RetriesBounded
+#   runs-unavailable   a held action runs without a clear or a person    RunsOnlyApproved
+#   no-review-again    the same held action gets no new review           ReviewsAgain
+#
+# ReviewWaitTrace.tla checks runs of the built fx against it;
+# tests/tla/drivers/auto_classifier/review-wait.ts runs them.
+#
 # Needs Java 11+ and tla2tools.jar, as ../README.md describes.
 #
 # Usage:
@@ -30,7 +52,7 @@
 #   ./check.sh review-packet review-packet-today-reject
 set -eu
 
-cd "$(dirname "$0")"
+CDPATH='' cd -- "$(dirname -- "$0")/."
 # shellcheck source=../lib/tlc.sh
 . ../lib/tlc.sh
 
@@ -42,4 +64,32 @@ ReviewPacket review-packet-placeholder-if-empty-counts -
 ReviewPacket review-packet-mutation-placeholder NoReasoningToReviewer
 ReviewPacket review-packet-mutation-replay NoReasoningToReviewer
 ReviewPacket review-packet-mutation-core-text-only SharedPacketsUnchanged
+ReviewWait review-wait -
+ReviewWait review-wait-hold-child NoSilentHold
+ReviewWait review-wait-today NoSilentHold
+ReviewWait review-wait-mutation-retry-permanent NoRetryAfterPermanent
+ReviewWait review-wait-mutation-asks-model OnlyPersonOrParentAsked
+ReviewWait review-wait-mutation-parent-word RunsOnlyApproved
+ReviewWait review-wait-mutation-unbounded RetriesBounded
+ReviewWait review-wait-mutation-runs-unavailable RunsOnlyApproved
+ReviewWait review-wait-mutation-no-review-again ReviewsAgain
+TrustedContext trusted-context-b -
+TrustedContext trusted-context-a -
+TrustedContext trusted-context-today TrustOnlyUser
+TrustedContext trusted-context-today-3382 TrustOnlyUser
+TrustedContext trusted-context-a-refresh-blind TrustOnlyUser
+TrustedContext trusted-context-b-skip-rule TrustOnlyUser
+TrustedContext trusted-context-b-queued-report TrustOnlyUser
+TrustedContext trusted-context-b-continued-report TrustOnlyUser
+TrustedContext trusted-context-b-trust-none OwnRequestTrusted
+TrustedContext trusted-context-b-simulate simulate -simulate num=20000 -depth 30 -seed 1
+ResultViewsTrust result-views-trust-current-main NoUnreadTrustedClear
+ResultViewsTrust result-views-trust-current-64k NoUnreadTrustedClear
+ResultViewsTrust result-views-trust-design -
+ResultViewsTrust result-views-trust-mutant-partial-read NoUnreadTrustedClear
+ResultViewsTrust result-views-trust-mutant-query-counts NoUnreadTrustedClear
+ResultViewsTrust result-views-trust-mutant-model-coupling NoUnreadTrustedClear
+ResultViewsTrust result-views-trust-mutant-oversize-clear NoUnreadTrustedClear
+ResultViewsTrust result-views-trust-simulate-ideal simulate -simulate num=20000 -depth 20 -seed 1
+ResultViewsTrust result-views-trust-simulate-nonideal simulate -simulate num=20000 -depth 20 -seed 1
 VERDICTS

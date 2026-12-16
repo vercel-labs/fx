@@ -4,6 +4,7 @@
 //! transport failure.
 const std = @import("std");
 const model_catalog = @import("../core/gateway/model_catalog.zig");
+const http_decompress = @import("../core/shared/http_decompress.zig");
 
 /// An answer cut off before its end. A retry can get the whole answer.
 const cut_off_answer_errors = [_]anyerror{
@@ -36,10 +37,10 @@ const decoder_errors_not_broken = [_][]const u8{
     "InputBufferUndersize",
 };
 
-/// The error sets of the std gzip, deflate, and zstd decoders.
+/// The error sets of the gzip, deflate, and zstd decoders.
 const decoder_error_sets = .{
     std.compress.flate.Decompress.Error,
-    std.compress.zstd.Decompress.Error,
+    http_decompress.ZstdError,
 };
 
 pub fn classify(err: anyerror) model_catalog.Failure {
@@ -47,6 +48,20 @@ pub fn classify(err: anyerror) model_catalog.Failure {
     if (isCutOff(err)) return .{ .category = .malformed_response, .retryable = true };
     if (isBroken(err)) return .{ .category = .malformed_response };
     return .{ .category = .transport, .retryable = true };
+}
+
+/// The wait before the one retry of a cut-off answer.
+const cut_off_retry_wait_ns: u64 = 250 * std.time.ns_per_ms;
+
+/// The wait before the next try, or null when the call must not try again.
+/// `tries_made` counts the tries already made, starting at 1. A cut-off answer
+/// gets one retry; a broken answer, a refused connection, and every later try
+/// get none. The caller handles cancellation.
+pub fn retryWaitNs(err: anyerror, tries_made: u32) ?u64 {
+    if (tries_made != 1) return null;
+    const failure = classify(err);
+    if (failure.category != .malformed_response or !failure.retryable) return null;
+    return cut_off_retry_wait_ns;
 }
 
 fn isCutOff(err: anyerror) bool {
@@ -117,4 +132,20 @@ test "catalog fetch failures split unreadable answers from connection failures" 
     try expectClassified(error.ConnectionRefused, .transport, true);
     try expectClassified(error.ReadFailed, .transport, true);
     try expectClassified(error.Cancelled, .cancellation, false);
+}
+
+test "a cut-off first try gets one retry after the cut-off wait" {
+    try std.testing.expectEqual(@as(?u64, 250 * std.time.ns_per_ms), retryWaitNs(error.HttpBodyCutOff, 1));
+}
+
+test "a cut-off second try gets no retry" {
+    try std.testing.expectEqual(@as(?u64, null), retryWaitNs(error.HttpBodyCutOff, 2));
+}
+
+test "a broken first try gets no retry" {
+    try std.testing.expectEqual(@as(?u64, null), retryWaitNs(error.BadGzipHeader, 1));
+}
+
+test "a refused first try gets no retry" {
+    try std.testing.expectEqual(@as(?u64, null), retryWaitNs(error.ConnectionRefused, 1));
 }

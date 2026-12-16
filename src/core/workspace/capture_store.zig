@@ -64,8 +64,12 @@
 //! taken as it is; its worktree key includes the work tree, so two folders
 //! that point at it never share a capture index or a ref.
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
+const collections = @import("../shared/collections.zig");
+const text_utils = @import("../shared/text_utils.zig");
 const builtin = @import("builtin");
 const io_mod = @import("../shared/io.zig");
+const testing_fifo = @import("../shared/testing_fifo.zig");
 const safe_git = @import("../shell_command/safe_git.zig");
 const indexer = @import("../indexer/indexer.zig");
 const policy = @import("workspace_capture.zig");
@@ -173,12 +177,16 @@ pub const Outcome = struct {
 /// later ones keep the caller's deadline.
 const first_capture_budget_ms: i64 = 10_000;
 
+fn effectiveFirstCaptureBudgetMs() i64 {
+    return if (builtin.is_test) test_hooks.first_capture_budget_ms_override orelse first_capture_budget_ms else first_capture_budget_ms;
+}
+
 /// The deadline a capture runs on from its setup on: for a first capture
 /// (`first`), `first_capture_budget_ms` after `started` unless the caller's
 /// `deadline` is later; otherwise `deadline`.
 fn setupDeadline(started: std.Io.Clock.Timestamp, deadline: std.Io.Clock.Timestamp, first: bool) std.Io.Clock.Timestamp {
     if (!first) return deadline;
-    const budget_end = started.addDuration(.{ .raw = .fromMilliseconds(first_capture_budget_ms), .clock = deadline.clock });
+    const budget_end = started.addDuration(.{ .raw = .fromMilliseconds(effectiveFirstCaptureBudgetMs()), .clock = deadline.clock });
     return if (budget_end.compare(.gt, deadline)) budget_end else deadline;
 }
 
@@ -383,8 +391,8 @@ const Run = struct {
     /// removed; a newer one is reported.
     fn clearStaleLocks(self: *Run) Allocator.Error!?Outcome {
         const locks = [_][]const u8{
-            try self.arena.print("{s}.lock", .{self.store.index_file}),
-            try self.arena.print("{s}/{s}.lock", .{ self.store.git_dir, self.ref }),
+            try fmt_rt.allocPrint(self.arena, "{s}.lock", .{self.store.index_file}),
+            try fmt_rt.allocPrint(self.arena, "{s}/{s}.lock", .{ self.store.git_dir, self.ref }),
         };
         for (locks) |path| if (try self.clearStaleLock(path)) |done| return done;
         return null;
@@ -396,7 +404,7 @@ const Run = struct {
             error.Canceled => return self.ioFail("lock_stat", path, err),
             else => return self.fail(.unavailable, .capture_locked),
         };
-        const age_ms = std.Io.Timestamp.now(self.io, .real).toMilliseconds() - stat.mtime.toMilliseconds();
+        const age_ms = io_mod.fileAgeMs(std.Io.Timestamp.now(self.io, .real).toMilliseconds(), stat.mtime);
         if (age_ms < stale_lock_ms) return self.fail(.unavailable, .capture_locked);
         std.Io.Dir.deleteFileAbsolute(self.io, path) catch |err| switch (err) {
             error.FileNotFound => {},
@@ -426,6 +434,9 @@ const Run = struct {
         const store_missing = !(isPresent(io, store_head) catch |err| return self.ioFail("store_check", store_head, err));
         const index_missing = !(isPresent(io, self.store.index_file) catch |err| return self.ioFail("index_check", self.store.index_file, err));
         const started: std.Io.Clock.Timestamp = .now(io, clock);
+        if (builtin.is_test and test_hooks.expire_run_deadline_at_setup) {
+            self.deadline = started;
+        }
         const setup_deadline = setupDeadline(started, self.deadline, store_missing or index_missing);
         // An existing store is only checked. Its lock, which a prune or a
         // pack also holds, is waited for only briefly, so a turn never waits
@@ -480,7 +491,7 @@ const Run = struct {
             // tree copied, after setup.
             self.deadline = first_deadline;
             const took = started.durationTo(.now(io, clock));
-            debug_trace.logf("workspace", "event=workspace_capture_setup store_created={} index={s} captures={d} ms={d} budget_ms={d}", .{ store_missing, @tagName(self.outcome.index.?), self.copy_base.len, took.raw.toMilliseconds(), first_capture_budget_ms });
+            debug_trace.logf("workspace", "event=workspace_capture_setup store_created={} index={s} captures={d} ms={d} budget_ms={d}", .{ store_missing, @tagName(self.outcome.index.?), self.copy_base.len, took.raw.toMilliseconds(), effectiveFirstCaptureBudgetMs() });
         }
         return null;
     }
@@ -806,7 +817,7 @@ const Run = struct {
             .failed => |failure| return self.gitFail(failure),
         };
         const parent: ?[]const u8 = if (parent_out.len == 0) null else parent_out;
-        const message = try arena.print("fx capture {s} {s}\n", .{ self.request.session_id, @tagName(self.request.phase) });
+        const message = try fmt_rt.allocPrint(arena, "fx capture {s} {s}\n", .{ self.request.session_id, @tagName(self.request.phase) });
         const commit_oid = switch (try storeOutput(arena, self.store_ready, self.store, .{ .commit_tree = .{ .tree = tree, .parent = parent, .message = message, .unix_seconds = self.request.unix_seconds } }, self.limits())) {
             .ok => |stdout| std.mem.trimEnd(u8, stdout, "\n"),
             .failed => |failure| return self.gitFail(failure),
@@ -898,7 +909,7 @@ fn worktreeIdentity(arena: Allocator, repo: Repository) Allocator.Error![]const 
     const own_dot_git = std.mem.eql(u8, std.Io.Dir.path.basename(repo.git_dir), ".git") and
         std.mem.eql(u8, std.Io.Dir.path.dirname(repo.git_dir) orelse "", repo.work_tree);
     if (own_dot_git) return repo.git_dir;
-    return arena.print("{s}\x00{s}", .{ repo.git_dir, repo.work_tree });
+    return fmt_rt.allocPrint(arena, "{s}\x00{s}", .{ repo.git_dir, repo.work_tree });
 }
 
 /// The contents of `path` when it is a regular file of at most `max_bytes`,
@@ -927,7 +938,7 @@ fn readSmallRegularFile(arena: Allocator, io: std.Io, path: []const u8, max_byte
 /// than `max_index_bytes`. Anything else is rebuilt from HEAD, which is
 /// always correct.
 fn copyableIndex(io: std.Io, path: []const u8) bool {
-    const stat = std.Io.Dir.cwd().statFile(io, path, .{ .follow_symlinks = false }) catch |err| {
+    const stat = io_mod.statFileWithIo(io, std.Io.Dir.cwd(), path, .{ .follow_symlinks = false }) catch |err| {
         keepCancel(io, err);
         if (err != error.FileNotFound) logIoError("index_stat", path, err);
         return false;
@@ -992,7 +1003,7 @@ fn resolvedPath(arena: Allocator, path: []const u8) Allocator.Error!?[]const u8 
 /// `worktree`. Both parts are hashes, so any id fx accepts fits git's ref
 /// rules and `safe_git`'s two-segment ref check.
 fn sessionRefName(arena: Allocator, session_id: []const u8, worktree: []const u8) Allocator.Error![]const u8 {
-    return arena.print("refs/fx/sessions/{s}/{s}", .{ try sessionKey(arena, session_id), try pathKey(arena, worktree) });
+    return fmt_rt.allocPrint(arena, "refs/fx/sessions/{s}/{s}", .{ try sessionKey(arena, session_id), try pathKey(arena, worktree) });
 }
 
 /// The ref segment that names `session_id`: the first 16 bytes of its
@@ -1103,6 +1114,11 @@ const CatchUp = struct {
 /// Seams for tests. Production code reads and writes them only under
 /// `builtin.is_test`, so a release build has none.
 const test_hooks = struct {
+    /// Replaces `first_capture_budget_ms`.
+    var first_capture_budget_ms_override: ?i64 = null;
+    /// Expires the per-run deadline right as `Run.setUp` starts, to prove the
+    /// one-time setup budget outlives an exhausted per-run deadline without sleeping.
+    var expire_run_deadline_at_setup: bool = false;
     /// Replaces `copy_batch_objects`.
     var copy_batch_objects: ?usize = null;
     /// The packs a copy writes before it stops as if its deadline passed.
@@ -1178,7 +1194,7 @@ fn copyObjects(
         }
         // A loose object in the store is one it wrote itself. One that
         // cannot be checked is copied.
-        const loose_path = try arena.print("{s}/objects/{s}/{s}", .{ store.git_dir, line[0..2], line[2..] });
+        const loose_path = try fmt_rt.allocPrint(arena, "{s}/objects/{s}/{s}", .{ store.git_dir, line[0..2], line[2..] });
         if (isPresent(io, loose_path) catch |err| switch (err) {
             error.Canceled => {
                 io.recancel();
@@ -1254,7 +1270,7 @@ const OwnPacks = struct {
                 continue;
             }
             if (!std.mem.startsWith(u8, entry.name, "pack-") or !std.mem.endsWith(u8, entry.name, ".idx")) continue;
-            const pack_name = try arena.print("{s}.pack", .{entry.name[0 .. entry.name.len - ".idx".len]});
+            const pack_name = try fmt_rt.allocPrint(arena, "{s}.pack", .{entry.name[0 .. entry.name.len - ".idx".len]});
             if (PackIndex.open(io, dir, entry.name, pack_name, format)) |index| {
                 try indexes.append(arena, index);
             } else |err| switch (err) {
@@ -1305,7 +1321,7 @@ fn removeStaleTemporaryPack(io: std.Io, dir: std.Io.Dir, pack_dir: []const u8, n
         return;
     };
     if (stat.kind != .file) return;
-    const age_ms = now_ms - stat.mtime.toMilliseconds();
+    const age_ms = io_mod.fileAgeMs(now_ms, stat.mtime);
     if (age_ms < stale_lock_ms) return;
     if (dir.deleteFile(io, name)) {
         debug_trace.logf("workspace", "event=workspace_capture_temp_pack_removed dir={s} name={s} age_ms={d}", .{ pack_dir, name, age_ms });
@@ -1526,7 +1542,7 @@ pub fn encodeRecord(alloc: Allocator, phase: Phase, outcome: Outcome) EncodeErro
         try sample.append(arena, if (utf8)
             .{ .path = entry.path, .reason = entry.reason }
         else
-            .{ .path_hex = try arena.print("{x}", .{entry.path}), .reason = entry.reason });
+            .{ .path_hex = try fmt_rt.allocPrint(arena, "{x}", .{entry.path}), .reason = entry.reason });
     }
     const record: RecordJson = .{
         .phase = phase,
@@ -1550,7 +1566,7 @@ pub fn encodeRecord(alloc: Allocator, phase: Phase, outcome: Outcome) EncodeErro
     };
     var writer: std.Io.Writer.Allocating = .init(alloc);
     defer writer.deinit();
-    std.json.Stringify.value(record, .{}, &writer.writer) catch return error.OutOfMemory;
+    text_utils.writeJsonCompact(record, &writer.writer) catch return error.OutOfMemory;
     return writer.toOwnedSlice();
 }
 
@@ -1784,7 +1800,7 @@ fn ensureStore(
         error.Canceled => .cancelled,
     };
     defer init_lock.close(io);
-    const alternates_line = try arena.print("{s}\n", .{try std.Io.Dir.path.join(arena, &.{ common_dir, "objects" })});
+    const alternates_line = try fmt_rt.allocPrint(arena, "{s}\n", .{try std.Io.Dir.path.join(arena, &.{ common_dir, "objects" })});
     // Only a HEAD the system reports missing means no store: a check that
     // fails otherwise, such as on a permission error or a cancel, must never
     // set a complete store aside to be deleted.
@@ -1867,11 +1883,11 @@ fn removeTemporaryStores(io: std.Io, store_dir: []const u8) void {
 /// Copies `from` to `to` through a temporary file and gives the copy the
 /// original's modification time.
 fn copyPreservingTime(arena: Allocator, io: std.Io, from: []const u8, to: []const u8) !void {
-    var source = try std.Io.Dir.openFileAbsolute(io, from, .{});
+    var source = try io_mod.openExistingReadOnlyRegularFile(std.Io.Dir.cwd(), from, .follow);
     defer source.close(io);
     const stat = try source.stat(io);
     const bytes = try io_mod.readFileToEnd(arena, &source, max_index_bytes);
-    const temporary = try arena.print("{s}.tmp", .{to});
+    const temporary = try fmt_rt.allocPrint(arena, "{s}.tmp", .{to});
     {
         var copy = try std.Io.Dir.createFileAbsolute(io, temporary, .{});
         defer copy.close(io);
@@ -2131,7 +2147,7 @@ fn worktreeDir(arena: Allocator, store_dir: []const u8, worktree: []const u8) Al
 fn pathKey(arena: Allocator, path: []const u8) Allocator.Error![]const u8 {
     var digest: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(path, &digest, .{});
-    return arena.print("{x}", .{digest[0..16]});
+    return fmt_rt.allocPrint(arena, "{x}", .{digest[0..16]});
 }
 
 pub const CopyRequest = struct {
@@ -2189,7 +2205,7 @@ pub fn copySessionRefs(arena: Allocator, request: CopyRequest) CopyError!CopyRes
             return result;
         },
     };
-    const from_prefix = try arena.print("refs/fx/sessions/{s}/", .{try sessionKey(arena, request.from_session_id)});
+    const from_prefix = try fmt_rt.allocPrint(arena, "refs/fx/sessions/{s}/", .{try sessionKey(arena, request.from_session_id)});
     const to_key = try sessionKey(arena, request.to_session_id);
     for (stores) |store_dir| {
         if (!try copyStoreRefs(arena, io, ready, store_dir, from_prefix, to_key, request.deadline, &result)) result.failed_stores += 1;
@@ -2220,7 +2236,7 @@ fn copyStoreRefs(
     };
     const Source = struct { worktree: []const u8, oid: []const u8 };
     var sources: std.ArrayList(Source) = .empty;
-    var existing: std.StringHashMapUnmanaged([]const u8) = .empty;
+    var existing: collections.StringArrayMap([]const u8) = .empty;
     var lines = std.mem.splitScalar(u8, listing, '\n');
     while (lines.next()) |line| {
         const parsed = parseRefLine(line) orelse continue;
@@ -2231,7 +2247,7 @@ fn copyStoreRefs(
         }
     }
     for (sources.items) |source| {
-        const target = try arena.print("refs/fx/sessions/{s}/{s}", .{ to_key, source.worktree });
+        const target = try fmt_rt.allocPrint(arena, "refs/fx/sessions/{s}/{s}", .{ to_key, source.worktree });
         if (existing.get(target)) |oid| {
             if (std.mem.eql(u8, oid, source.oid)) result.existing += 1 else result.conflicting += 1;
             continue;
@@ -2306,6 +2322,7 @@ const worktree_progress_name = "index.progress";
 // ---- Tests below this line ----
 
 const testing = std.testing;
+const testing_tmpfs = @import("../shared/testing_tmpfs.zig");
 
 /// Plain git for fixtures and oracles. The capture itself finds its own git.
 const test_git = "/usr/bin/git";
@@ -2959,20 +2976,43 @@ const FifoGuard = struct {
 /// first capture's budget, which a capture beside a pipe index runs on.
 const fifo_guard_ms: i64 = first_capture_budget_ms + 4_000;
 
-/// Captures `repo` with a 2 s deadline while a `FifoGuard` watches `fifo`.
+/// Captures `repo` with `budget_ms` deadline while a `FifoGuard` watches `fifo`.
 /// Returns the outcome and the time it took.
-fn captureBesideFifo(repos: TestRepos, repo: Repository, fifo: []const u8) !struct { Outcome, i64 } {
-    var guard: FifoGuard = .{ .path = try repos.arena.dupeSentinel(u8, fifo, 0), .after_ms = fifo_guard_ms };
+fn captureBesideFifo(repos: TestRepos, repo: Repository, fifo: []const u8, budget_ms: i64, guard_ms: i64) !struct { Outcome, i64 } {
+    var guard: FifoGuard = .{ .path = try repos.arena.dupeSentinel(u8, fifo, 0), .after_ms = guard_ms };
     const thread = try std.Thread.spawn(.{}, FifoGuard.run, .{&guard});
     defer {
         guard.done.store(true, .release);
         thread.join();
     }
     var request = repos.request(repo, "pipe", .{});
-    request.deadline = .fromNow(testing.io, .{ .clock = .awake, .raw = .fromMilliseconds(2000) });
+    request.deadline = .fromNow(testing.io, .{ .clock = .awake, .raw = .fromMilliseconds(budget_ms) });
     const started: std.Io.Clock.Timestamp = .now(testing.io, .awake);
     const outcome = try capture(repos.arena, request);
     return .{ outcome, started.durationTo(.now(testing.io, .awake)).raw.toMilliseconds() };
+}
+
+test "FXC-2533: copyPreservingTime refuses a FIFO index at once instead of waiting for a writer" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const fifo = try std.Io.Dir.path.joinZ(alloc, &.{ root, "index.fifo" });
+    defer alloc.free(fifo);
+    try testing_fifo.makeFifo(fifo.ptr);
+    const to = try std.Io.Dir.path.join(alloc, &.{ root, "index.copy" });
+    defer alloc.free(to);
+
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    var guard: testing_fifo.WriterGuard = .{};
+    try guard.start(fifo.ptr);
+    defer guard.finish();
+
+    const result = copyPreservingTime(arena_state.allocator(), std.testing.io, fifo, to);
+    if (guard.fired.load(.seq_cst)) return error.FifoOpenBlocked;
+    try std.testing.expectError(error.DurablePathUnsafe, result);
 }
 
 test "capture store: dirty worktree matches the user's git, restores byte for byte and leaves the repository untouched" {
@@ -4091,6 +4131,46 @@ test "capture store: a fresh capture index lock is reported, and one older than 
     try testing.expectEqualStrings(third.commit.?, (try repos.storeRef(repo, try repos.sessionRef(repo, "l"))).?);
 }
 
+test "capture store: a capture index lock with a far time is no panic: far future is fresh, far past is removed (R3.1)" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    var home = try testing_tmpfs.TmpfsDir.make(testing.allocator, testing.io, "fx-capture-lock-mtime");
+    defer home.deinit(testing.allocator, testing.io);
+    const repos = try TestRepos.init(arena_state.allocator(), home.dir);
+    defer repos.deinit();
+    try repos.makeShapes("repo");
+    const repo = try repos.repository("repo");
+    _ = try expectStored(try repos.captureRepo(repo, "l"));
+    const worktree_dir = try worktreeDir(repos.arena, try storeDir(repos.arena, repos.profile, repo.common_dir), repo.git_dir);
+    const lock = try std.Io.Dir.path.join(repos.arena, &.{ worktree_dir, "index.lock" });
+    try TestRepos.writeAbsolute(lock, "");
+    const lock_from_home = lock[home.path.len + 1 ..];
+
+    try home.setTimes(testing.io, lock_from_home, testing_tmpfs.far_future_ns);
+    try repos.append("repo/a.txt", "more\n");
+    const locked = try repos.captureRepo(repo, "l");
+    try testing.expectEqual(policy.Reason.capture_locked, locked.reason.?);
+    try testing.expect(try TestRepos.existsAbsolute(lock));
+
+    try home.setTimes(testing.io, lock_from_home, testing_tmpfs.far_past_ns);
+    _ = try expectComplete(try repos.captureRepo(repo, "l"));
+    try testing.expect(!try TestRepos.existsAbsolute(lock));
+}
+
+test "a temporary pack with a far time is no panic: far past is removed, far future is kept (R3.1)" {
+    var home = try testing_tmpfs.TmpfsDir.make(testing.allocator, testing.io, "fx-capture-pack-mtime");
+    defer home.deinit(testing.allocator, testing.io);
+    try home.dir.writeFile(testing.io, .{ .sub_path = "tmp_pack_past", .data = "x" });
+    try home.dir.writeFile(testing.io, .{ .sub_path = "tmp_pack_future", .data = "x" });
+    try home.setTimes(testing.io, "tmp_pack_past", testing_tmpfs.far_past_ns);
+    try home.setTimes(testing.io, "tmp_pack_future", testing_tmpfs.far_future_ns);
+    const now_ms = std.Io.Timestamp.now(testing.io, .real).toMilliseconds();
+    removeStaleTemporaryPack(testing.io, home.dir, home.path, "tmp_pack_past", now_ms);
+    removeStaleTemporaryPack(testing.io, home.dir, home.path, "tmp_pack_future", now_ms);
+    try testing.expectError(error.FileNotFound, home.dir.access(testing.io, "tmp_pack_past", .{}));
+    try home.dir.access(testing.io, "tmp_pack_future", .{});
+}
+
 test "capture store: a fresh session ref lock is reported, and one older than any capture is removed" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
@@ -4866,6 +4946,15 @@ test "capture store: a gitdir file into another checkout's separate git director
 
 test "capture store: a user's index that is a pipe is rebuilt from HEAD, never opened" {
     if (!builtin.link_libc) return error.SkipZigTest;
+    defer {
+        test_hooks.first_capture_budget_ms_override = null;
+        test_hooks.expire_run_deadline_at_setup = false;
+    }
+    const resolve_budget_ms: i64 = 1_500;
+    const pipe_budget_ms: i64 = 1_500;
+    const pipe_guard_ms: i64 = 4_000;
+    test_hooks.first_capture_budget_ms_override = pipe_budget_ms;
+    test_hooks.expire_run_deadline_at_setup = true;
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     var tmp = testing.tmpDir(.{});
@@ -4876,10 +4965,10 @@ test "capture store: a user's index that is a pipe is rebuilt from HEAD, never o
     const repo = try repos.repository("repo");
     const index = try std.Io.Dir.path.join(repos.arena, &.{ repo.git_dir, "index" });
     try replaceWithFifo(repos, index);
-    const outcome, const took_ms = try captureBesideFifo(repos, repo, index);
+    const outcome, const took_ms = try captureBesideFifo(repos, repo, index, resolve_budget_ms, pipe_guard_ms);
     // The user's git blocks on the pipe until the deadline stops it; fx
     // itself never opened it.
-    try testing.expect(took_ms < fifo_guard_ms);
+    try testing.expect(took_ms < pipe_guard_ms);
     try testing.expectEqual(@as(?IndexStart, .rebuilt), outcome.index);
 }
 
@@ -4896,7 +4985,7 @@ test "capture store: a linked worktree's gitdir record that is a pipe is never o
     const linked = try repos.repository("linked");
     const gitdir = try std.Io.Dir.path.join(repos.arena, &.{ linked.git_dir, "gitdir" });
     try replaceWithFifo(repos, gitdir);
-    const outcome, const took_ms = try captureBesideFifo(repos, linked, gitdir);
+    const outcome, const took_ms = try captureBesideFifo(repos, linked, gitdir, 2000, fifo_guard_ms);
     try testing.expect(took_ms < fifo_guard_ms);
     try expectNotStored(outcome);
     try testing.expectEqual(policy.Reason.foreign_git_dir, outcome.reason.?);
@@ -6867,4 +6956,44 @@ test "capture retention: a marker left before the intent costs only a prune, and
     const tmp_left = try TestRepos.existsAbsolute(try repos.arena.print("{s}/usage.tmp-0", .{captures}));
     try testing.expect(old_kept);
     try testing.expect(!tmp_left);
+}
+
+test "copyableIndex logs NotDir when parent or ancestor is a regular file" {
+    const alloc = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "dir");
+    try tmp.dir.writeFile(io, .{ .sub_path = "dir/index", .data = "DIRC" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "blocker", .data = "x" });
+
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const trace_path = try std.Io.Dir.path.join(alloc, &.{ root, "trace.log" });
+    defer alloc.free(trace_path);
+    const present = try std.Io.Dir.path.join(alloc, &.{ root, "dir", "index" });
+    defer alloc.free(present);
+    const missing = try std.Io.Dir.path.join(alloc, &.{ root, "missing", "index" });
+    defer alloc.free(missing);
+    const parent_blocked = try std.Io.Dir.path.join(alloc, &.{ root, "blocker", "index" });
+    defer alloc.free(parent_blocked);
+    const ancestor_blocked = try std.Io.Dir.path.join(alloc, &.{ root, "blocker", "sub", "index" });
+    defer alloc.free(ancestor_blocked);
+
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+    try debug_trace.configureForTest(alloc, trace_path);
+
+    try testing.expect(copyableIndex(io, present));
+    try testing.expect(!copyableIndex(io, missing));
+    try testing.expect(!copyableIndex(io, parent_blocked));
+    try testing.expect(!copyableIndex(io, ancestor_blocked));
+
+    const log_bytes = try tmp.dir.readFileAlloc(io, "trace.log", alloc, .limited(64 * 1024));
+    defer alloc.free(log_bytes);
+    try testing.expect(std.mem.find(u8, log_bytes, missing) == null);
+    try testing.expect(std.mem.find(u8, log_bytes, "step=index_stat") != null);
+    try testing.expect(std.mem.find(u8, log_bytes, parent_blocked) != null);
+    try testing.expect(std.mem.find(u8, log_bytes, ancestor_blocked) != null);
+    try testing.expect(std.mem.find(u8, log_bytes, "err=NotDir") != null);
 }

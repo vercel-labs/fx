@@ -22,6 +22,8 @@ pub const Kind = scan_mod.Kind;
 pub const Entry = scan_mod.Entry;
 pub const ScanResult = scan_mod.Result;
 pub const ScanError = scan_mod.Error;
+pub const ImmediateOptions = scan_mod.ImmediateOptions;
+pub const ImmediateFiles = scan_mod.ImmediateFiles;
 pub const default_skipped_names = scan_mod.default_skipped_names;
 /// The environment variables that locate git config. A saved listing is valid
 /// only under the values it was built with.
@@ -35,6 +37,7 @@ pub const parseConfigBool = git_config.parseBool;
 /// matches and `options.skipped_names`. See `scan.zig` for the rules. `alloc`
 /// must be safe to use from several threads.
 pub const scan = scan_mod.scan;
+pub const listImmediateFiles = scan_mod.listImmediateFiles;
 
 pub const Tree = tree_mod.Tree;
 pub const FolderStamp = tree_mod.FolderStamp;
@@ -133,8 +136,10 @@ pub fn repoFilters(alloc: Allocator, workspace_root: []const u8) RepoFiltersErro
     const context = try git_config.Context.fromEnvironment(arena, found);
     const loaded = try git_config.loadRepositoryEveryInclude(arena, &context);
     if (loaded.unavailable.len > 0) {
-        for (loaded.unavailable) |source| {
-            debug_trace.logf("indexer", "filter names unavailable reason={s} path={s}", .{ source.reason, source.path });
+        if (debug_trace.isScopeEnabled("indexer")) {
+            for (loaded.unavailable) |source| {
+                debug_trace.logf("indexer", "filter names unavailable reason={s} path={s}", .{ source.reason, source.path });
+            }
         }
         return error.RepoConfigUnavailable;
     }

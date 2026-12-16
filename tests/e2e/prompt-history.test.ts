@@ -15,6 +15,7 @@ import {
   FAKE_GATEWAY_MODEL,
   hasEmptyComposer,
   isComposerLine,
+  lastComposerLine,
   startDynamicFakeGateway,
   TmuxSession,
   tmuxAvailable,
@@ -43,7 +44,7 @@ function rejectedGatewayEnv(
 }
 
 function currentComposerLine(pane: string): string {
-  return pane.split("\n").filter(isComposerLine).at(-1) ?? "";
+  return lastComposerLine(pane) ?? "";
 }
 
 function slashMenuRows(pane: string): string[] {
@@ -117,7 +118,7 @@ describe.skipIf(!tmuxAvailable())("prompt history", () => {
         await session.sendText("PLAN10_PROMPT_HISTORY_SENTINEL");
         await session.waitForText("HTTP 401", TIMEOUT);
         await session.sendText("/help");
-        await session.waitForText("Commands 41", TIMEOUT);
+        await session.waitForText("Commands 44", TIMEOUT);
         await session.sendKeys("Escape");
         await session.waitForPane((pane) => !pane.includes("enter open"), TIMEOUT);
         await session.sendText("/quit");

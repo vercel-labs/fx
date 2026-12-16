@@ -20,6 +20,7 @@ fn reviewGrok(
     request: permission_auto_classifier.ReviewRequest,
 ) anyerror!permission_auto_classifier.ParseOutcome {
     return responses_reviewer.review(alloc, input, request, .{
+        .provider = .grok,
         .source = .grok_subscription,
         .model = reviewer_model,
         .require_account = true,

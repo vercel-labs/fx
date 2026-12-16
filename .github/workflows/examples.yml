@@ -17,6 +17,7 @@ permissions:
 jobs:
   examples:
     runs-on: ubuntu-24.04
+    timeout-minutes: 15
     strategy:
       matrix:
         example: [node-chat, browser-agent, nextjs-agent, nuxt-agent]
@@ -32,10 +33,12 @@ jobs:
           cache-dependency-path: examples/${{ matrix.example }}/package-lock.json
       - run: npm ci
       - if: matrix.example == 'node-chat'
-        run: node --test ../shared/*.test.mjs
+        run: node --experimental-vm-modules --test ../shared/*.test.mjs page.test.mjs
       - if: matrix.example == 'browser-agent'
         run: node --experimental-vm-modules --test main.test.mjs
+      - if: matrix.example == 'nextjs-agent'
+        run: node --experimental-vm-modules --test page.test.mjs route.test.mjs
       - if: matrix.example == 'nuxt-agent'
-        run: node --test dev.test.mjs
+        run: node --experimental-vm-modules --test dev.test.mjs app.test.mjs chat.test.mjs
       - if: matrix.example != 'node-chat'
         run: npm run build

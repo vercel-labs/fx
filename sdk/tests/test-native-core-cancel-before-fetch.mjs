@@ -62,8 +62,10 @@ try {
   addon.destroyCore(core);
 }
 
-// Delay native publication until after the first abort and ACP cancellation
-// until after publication, making the cancelled-turn race deterministic.
+// Delay native publication until after the turn's cancel is sent, and ACP
+// cancellation until after publication, making the cancelled-turn race
+// deterministic. `turn.cancel()` leaves the core's side of a request to the
+// core, so the prompt goes on when the cancel is sent.
 let delayedPrompt;
 let delayedCancel;
 let lateCore;
@@ -78,16 +80,13 @@ const delayedAddon = {
   writeCore(handle, bytes) {
     const message = JSON.parse(bytes.toString());
     if (delayPublication && message.method === "session/prompt") delayedPrompt = bytes;
-    else if (delayPublication && message.method === "session/cancel") delayedCancel = bytes;
-    else addon.writeCore(handle, bytes);
-  },
-  abortCoreFetch(handle) {
-    const result = addon.abortCoreFetch(handle);
-    if (delayedPrompt) {
-      addon.writeCore(handle, delayedPrompt);
-      delayedPrompt = null;
-    }
-    return result;
+    else if (delayPublication && message.method === "session/cancel") {
+      delayedCancel = bytes;
+      if (delayedPrompt) {
+        addon.writeCore(handle, delayedPrompt);
+        delayedPrompt = null;
+      }
+    } else addon.writeCore(handle, bytes);
   },
   takeCoreFetch(handle) {
     const request = addon.takeCoreFetch(handle);

@@ -55,6 +55,7 @@ pub const State = struct {
                 return .{ .frozen = try messagesFrom(arena, captured), .captured = captured, .known_update = known_update };
             }
         }
+        const context_start = compactor.contextStart(history);
         var index = history.len;
         while (index > 0) {
             index -= 1;
@@ -62,8 +63,10 @@ pub const State = struct {
                 // A provider's compaction block keeps the copy the turns after
                 // it were sent with, so nothing before them changes; fx's own
                 // summary keeps the new copy the turn that wrote it started,
-                // or none, and then the next turn starts one.
+                // or none, and then the next turn starts one. A note beside
+                // the summary where the context starts changes nothing.
                 .compacted_summary => |entry| {
+                    if (index != context_start) continue;
                     const saved = try compactor.savedRuntimeContext(arena, entry.summary);
                     if (saved.len == 0) break;
                     return .{ .frozen = try messagesFrom(arena, saved), .known_update = known_update };
@@ -131,6 +134,7 @@ pub const State = struct {
         current: []const ChatMessage,
     ) Allocator.Error!?Restart {
         if (self.captured != null) return null;
+        if (history.len == 0) return null;
         const summary = switch (history[0]) {
             .compacted_summary => |entry| entry.summary,
             .assistant, .interrupted => return null,
@@ -408,6 +412,18 @@ test "a later turn sends the runtime context fx's own summary saved" {
     try std.testing.expect(state.captured == null);
 }
 
+test "a note beside fx's own summary, as an open that cut a cycle adds, keeps the runtime context the summary saved" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const claude = systemMessages(&.{"<fx-turn-context>\nmodel: anthropic/claude-fable-5.2\n</fx-turn-context>"});
+    const note = "Older turns of this conversation were not loaded because they are too large. Ask the person if you need them.";
+    const history = [_]types.HistoryTurn{ summaryTurn(claude_summary), summaryTurn(note), assistantTurn(.{}) };
+
+    var state = try State.init(arena, &history, null);
+    try std.testing.expectEqualStrings(claude[0].content.?, state.messages()[0].content.?);
+}
+
 test "fx's own summary in a turn that sent an earlier turn's copy sends the copy it saved and forgets the update it cut" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
@@ -528,4 +544,21 @@ test "an update the running turn kept after fx's own summary is not noted again"
     try std.testing.expect(restart.update == null);
     try std.testing.expectEqualStrings(note, state.known_update.?);
     try std.testing.expect(try state.refresh(arena, arena, &auto) == null);
+}
+
+test "an empty history after fx's own summary gives no restart and leaves the turn's state as it was" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var saved = [_][]u8{@constCast("Runtime context: permission mode is ask.")};
+    const auto = systemMessages(&.{"Runtime context: permission mode is auto."});
+    var state = try State.init(arena, &.{assistantTurn(.{ .runtime_context = &saved })}, null);
+    const note = (try state.refresh(arena, arena, &auto)).?;
+    const before = state;
+
+    try std.testing.expect(try state.restartAfterSummary(arena, arena, &.{}, &.{}, &auto) == null);
+    try std.testing.expectEqual(before.frozen.?.ptr, state.frozen.?.ptr);
+    try std.testing.expect(state.captured == null);
+    try std.testing.expectEqualStrings(note, state.known_update.?);
+    try std.testing.expectEqualStrings(saved[0], state.messages()[0].content.?);
 }

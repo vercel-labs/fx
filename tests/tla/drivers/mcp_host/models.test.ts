@@ -24,10 +24,10 @@ test("TLC: every model's smoke and stress pass, every planted bug is caught, sta
   expect(results.filter((r) => r.verdict === "FAIL").map((r) => r.label)).toEqual([]);
   const count = (kind: string, verdict: string) => results.filter((r) => r.kind === kind && r.verdict === verdict).length;
   // SharedLogins, SubagentAccess, UrlRetry, MixedBuilds, StoreLockBudget,
-  // RefreshLease, ErrorData, ConfigEdit, McpRules, Connect and SharedServers
-  // joined the four.
-  expect(count("smoke", "PASS")).toBe(expected(15, SIGNIN.smoke));
-  expect(count("stress", "PASS")).toBe(expected(15, SIGNIN.stress));
+  // RefreshLease, ErrorData, ConfigEdit, McpRules, Connect, SharedServers, OwnerWake,
+  // HostSwap and MenuSelection joined the four.
+  expect(count("smoke", "PASS")).toBe(expected(18, SIGNIN.smoke));
+  expect(count("stress", "PASS")).toBe(expected(18, SIGNIN.stress));
   expect(count("mutant", "CAUGHT")).toBe(results.filter((r) => r.kind === "mutant").length);
   // Credentials' two findings and its repair witness became the code.
   // HostLifecycle's OneProcessPerServer did too: it
@@ -51,9 +51,15 @@ test("TLC: every model's smoke and stress pass, every planted bug is caught, sta
   // ConfigEdit's four are the code before the reader check (a save the reader
   // skips, a profile rewritten under a misspelled key) and the two designs fx
   // does not use for the check: its bounded load scan gives up on a big file,
-  // and a dry run outside the lock does not see a change another fx makes.
-  expect(count("finding", "FINDING")).toBe(expected(17, SIGNIN.findings));
-  expect(count("repair", "PASS")).toBe(expected(2, SIGNIN.repairs));
+  // and a dry run outside the lock does not see a change another fx makes. OwnerWake's one is the code before the
+  // fix: the owner's nap read the count of retired runtimes again after drain held a start for it.
+  // SharedServers' repair witness is two builds on one profile, each with its own owner.
+  // MenuSelection's two are the /mcp menu before the fix (a tool filter that keeps no tool,
+  // or tools that load after it, leave a choice selected) and the design fx does not use
+  // (one index kept past the choices, which a login that adds a choice moves onto it).
+  expect(count("finding", "FINDING")).toBe(expected(20, SIGNIN.findings));
+  // ConfigEdit's is the running terminal app's reload of a changed config (ConfigEdit.reload.cfg).
+  expect(count("repair", "PASS")).toBe(expected(4, SIGNIN.repairs));
 }, 1_800_000);
 
 const controls: { name: string; module: string; constants: Record<string, never> | Record<string, unknown>; good: TraceRecord[]; bad: TraceRecord[]; badAt: number }[] = [
@@ -75,8 +81,9 @@ const controls: { name: string; module: string; constants: Record<string, never>
   },
   {
     name: "host lifecycle", module: "HostLifecycle",
-    constants: { ObsServers: ["a", "p"], ObsProject: ["p"], ObsReachable: ["a", "p"], ObsNeedsAuth: [], ObsMaxReloads: 1, ObsMaxLeases: 1 },
+    constants: { ObsServers: ["a", "p"], ObsProject: ["p"], ObsReachable: ["a", "p"], ObsNeedsAuth: [], ObsListed: [], ObsMaxReloads: 1, ObsMaxLeases: 1 },
     good: [
+      { event: "prompt" },
       { event: "spawn", data: { server: "a" } },
       { event: "ready", data: { server: "a" } },
       { event: "status", data: { k: "attn", who: "p", why: "waiting", r: 0, e: 0 } },
@@ -244,6 +251,20 @@ const controls: { name: string; module: string; constants: Record<string, never>
       { event: "bridge", data: { scope: ["b"], mode: "full", server: "a", n: 1, answer: "ran" } },
     ],
     badAt: 2,
+  },
+  {
+    name: "host swap", module: "HostSwap",
+    constants: { ObsOps: [1], ObsMaxSwaps: 4 },
+    good: [
+      { event: "swap", data: { to: "host" } }, { event: "start" }, { event: "acquire", data: { op: 1 } }, { event: "swap", data: { to: "none" } },
+      { event: "release", data: { op: 1 } }, { event: "exit" },
+    ],
+    // The old host's server exits while a call still holds the host it leased: no stop is owed until the release.
+    bad: [
+      { event: "swap", data: { to: "host" } }, { event: "start" }, { event: "acquire", data: { op: 1 } }, { event: "swap", data: { to: "none" } },
+      { event: "exit" },
+    ],
+    badAt: 4,
   },
 ];
 

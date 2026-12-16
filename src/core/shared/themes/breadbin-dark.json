@@ -1,0 +1,83 @@
+{
+  "type": "dark",
+  "colors": {
+    "link": "#92C7D5",
+    "inline_code": "#ACACAC",
+    "dim": "#A5A5A5",
+    "hint": "#D8D7E6",
+    "statusline": "#ACACAC",
+    "divider": "#828296",
+    "tag": {
+      "fg": "#EDEDFC",
+      "bold": true
+    },
+    "subtitle": {
+      "fg": "#D8D7E6",
+      "bold": true
+    },
+    "selected_completion": {
+      "fg": "#B9B8FE",
+      "bold": true
+    },
+    "approval_button_inactive": {
+      "fg": "#EDEDFC",
+      "bg": "#4D4D71"
+    },
+    "system_notice_label": {
+      "fg": "#B9B8FE",
+      "bold": true
+    },
+    "system_notice_text": "#D8D7E6",
+    "warning": "#E8CC6A",
+    "green": "#8DF695",
+    "red": "#FC9288",
+    "diff_added": "#8DF695",
+    "diff_removed": "#FC9288",
+    "diff_added_marker": "#8DF695",
+    "diff_removed_marker": "#FC9288",
+    "diff_added_word": {
+      "bg": "#325D35"
+    },
+    "diff_removed_word": {
+      "bg": "#5C2622"
+    },
+    "permission_auto": "#B9B8FE",
+    "user_card_marker": "#B9B8FE",
+    "user_card_accent": "#D8D7E6",
+    "task_completed": "#8DF695",
+    "tool_stdout": "#D8D7E6",
+    "tool_stderr": "#E8CC6A",
+    "accent": "#B9B8FE",
+    "heading": {
+      "fg": "#D8D7E6",
+      "bold": true
+    },
+    "quote": "#828296",
+    "list_marker": "#A5A5A5",
+    "rule": "#828296",
+    "agent_1": "#92C7D5",
+    "agent_2": "#B9B8FE",
+    "agent_3": "#4CD698",
+    "agent_4": "#D4BF36",
+    "agent_5": "#FDC495",
+    "agent_6": "#FFBBCF"
+  },
+  "syntax": {
+    "keyword": {
+      "fg": "#B9B8FE",
+      "bold": true
+    },
+    "string": "#8DF695",
+    "number": "#E8CC6A",
+    "comment": {
+      "fg": "#A5A5A5",
+      "italic": true
+    },
+    "function": "#92C7D5",
+    "variable": "#D8D7E6",
+    "operator": "#D8D7E6",
+    "type": "#FFBBCF",
+    "constant": "#E8CC6A",
+    "punctuation": "#ACACAC"
+  }
+}

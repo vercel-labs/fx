@@ -1,4 +1,5 @@
 const std = @import("std");
+const collections = @import("../shared/collections.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const definitions = @import("definitions.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
@@ -42,10 +43,10 @@ const RegisteredAttentionRequiredHandler = RegisteredSideEffectHandler(definitio
 
 pub const Runtime = struct {
     alloc: Allocator,
-    pre_tool_use_handlers: std.ArrayList(RegisteredPreToolUseHandler) = .empty,
-    stop_handlers: std.ArrayList(RegisteredStopHandler) = .empty,
-    post_turn_end_handlers: std.ArrayList(RegisteredPostTurnEndHandler) = .empty,
-    attention_required_handlers: std.ArrayList(RegisteredAttentionRequiredHandler) = .empty,
+    pre_tool_use_handlers: collections.List(RegisteredPreToolUseHandler) = .empty,
+    stop_handlers: collections.List(RegisteredStopHandler) = .empty,
+    post_turn_end_handlers: collections.List(RegisteredPostTurnEndHandler) = .empty,
+    attention_required_handlers: collections.List(RegisteredAttentionRequiredHandler) = .empty,
     frozen: bool = false,
 
     pub fn init(alloc: Allocator) Runtime {
@@ -590,9 +591,22 @@ const HandlerTrace = struct {
     }
 
     fn durationMs(self: HandlerTrace) i64 {
-        return @max(io_mod.milliTimestamp() - self.started_ms, 0);
+        return elapsedSince(self.started_ms, io_mod.milliTimestamp());
     }
 };
+
+/// Milliseconds from `started_ms` to `now_ms`: never negative, and saturated
+/// rather than overflow on a clock at the ends of i64.
+fn elapsedSince(started_ms: i64, now_ms: i64) i64 {
+    if (now_ms <= started_ms) return 0;
+    return std.math.sub(i64, now_ms, started_ms) catch std.math.maxInt(i64);
+}
+
+test "a hook's duration never overflows on clocks at the ends of i64" {
+    try std.testing.expectEqual(@as(i64, std.math.maxInt(i64)), elapsedSince(std.math.minInt(i64), std.math.maxInt(i64)));
+    try std.testing.expectEqual(@as(i64, 0), elapsedSince(std.math.maxInt(i64), std.math.minInt(i64)));
+    try std.testing.expectEqual(@as(i64, 5), elapsedSince(10, 15));
+}
 
 fn traceContext(invocation: definitions.Invocation) debug_trace.TraceContext {
     return .{
@@ -1242,10 +1256,14 @@ test "a frozen view is safe to copy across concurrent invocations" {
     const view = runtime.freeze();
     var failed = std.atomic.Value(bool).init(false);
 
-    const first = try std.Thread.spawn(.{}, ConcurrentRun.run, .{ConcurrentRun{ .view = view, .failed = &failed }});
-    const second = try std.Thread.spawn(.{}, ConcurrentRun.run, .{ConcurrentRun{ .view = view, .failed = &failed }});
-    first.join();
-    second.join();
+    // Both runs join once when this block ends, so a failing assertion below
+    // cannot join one twice.
+    {
+        const first = try std.Thread.spawn(.{}, ConcurrentRun.run, .{ConcurrentRun{ .view = view, .failed = &failed }});
+        defer first.join();
+        const second = try std.Thread.spawn(.{}, ConcurrentRun.run, .{ConcurrentRun{ .view = view, .failed = &failed }});
+        defer second.join();
+    }
 
     try std.testing.expect(!failed.load(.seq_cst));
     try std.testing.expectEqual(@as(usize, 2), handler.calls.load(.seq_cst));

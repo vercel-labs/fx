@@ -8,14 +8,16 @@ import {
   readdirSync,
   realpathSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { EVAL_MODEL, HAS_API_KEY, runFx } from "../evals/eval-helpers";
-import { pngPixelSize, solidPng } from "./fixtures/image-encoding";
+import { gifFrameCount, pngPixelSize, solidGif, solidPng } from "./fixtures/image-encoding";
 import { sessionDir } from "./saved-sessions";
 import { confirmationReplay, fakeGatewayHeldDecision, fakeGatewayTitleDefault, TITLE_GENERATION_MARKER } from "./tmux-helpers";
+import { withoutCallDetails } from "./ask-tool-calls";
 
 const TIMEOUT = 20_000;
 const MODEL = "openai/gpt-5";
@@ -129,6 +131,32 @@ function toolResultReason(body: string, callId: string): string {
   expect(output.type).toBe("execution-denied");
   expect(typeof output.reason).toBe("string");
   return output.reason as string;
+}
+
+// The images a request carries in its user messages, as fx sends a tool
+// result's images.
+function requestFiles(body: string): Array<{ mediaType: string; data: string }> {
+  return (JSON.parse(body).prompt as Array<{ role?: string; content?: unknown }>)
+    .filter((message) => message.role === "user" && Array.isArray(message.content))
+    .flatMap((message) => message.content as Array<Record<string, unknown>>)
+    .filter((entry) => entry.type === "file")
+    .map((entry) => ({ mediaType: String(entry.mediaType), data: String((entry.data as Record<string, unknown>).data) }));
+}
+
+function providerRefusal(message: string) {
+  return new Response(JSON.stringify({ error: { message, type: "invalid_request_error" } }), {
+    status: 400,
+    headers: { "content-type": "application/json" },
+  });
+}
+
+// A provider that refuses every request carrying an animated GIF, in the
+// words one behind AI Gateway used.
+function refusesAnimatedGifs(next: (body: string) => Response) {
+  return (body: string) =>
+    requestFiles(body).some((file) => file.mediaType === "image/gif" && (gifFrameCount(Buffer.from(file.data, "base64")) ?? 0) > 1)
+      ? providerRefusal("An image has more than one frame: animated images are not accepted. Send a single still image.")
+      : next(body);
 }
 
 function occurrenceCount(text: string, needle: string) {
@@ -304,7 +332,7 @@ async function runFirstCallToolScenario(args: {
     expect(gateway.requests[0].body).not.toContain(args.id);
     expect(gateway.requests[0].body).not.toContain("target outside workspace");
     expect(gateway.remainingResponseCount()).toBe(0);
-    expect(json.tool_calls).toEqual([{ name: args.name, status: "success" }]);
+    expect(withoutCallDetails(json.tool_calls)).toEqual([{ name: args.name, status: "success" }]);
     const progressLines = result.stderr.split("\n").filter((line) =>
       line.length > 0 && !line.startsWith("[notice]")
     );
@@ -316,10 +344,11 @@ async function runFirstCallToolScenario(args: {
 }
 
 /// Runs one `fx ask` turn whose model calls each tool in `calls` in order,
-/// one per step, and returns each tool result's text.
+/// one per step, and returns each tool result's text. Each call must end
+/// with its `status`, success unless it says otherwise.
 async function runToolSequence(
   root: ReturnType<typeof createIsolatedRoot>,
-  calls: Array<{ name: string; input: object }>,
+  calls: Array<{ name: string; input: object; status?: "success" | "error" }>,
 ): Promise<string[]> {
   const outputs: string[] = [];
   const responses: GatewayResponse[] = calls.map((call, index) => (body: string) => {
@@ -339,7 +368,7 @@ async function runToolSequence(
     const json = parseFxJson(result);
     expect(gateway.requests).toHaveLength(calls.length + 1);
     expect(gateway.remainingResponseCount()).toBe(0);
-    expect(json.tool_calls).toEqual(calls.map((call) => ({ name: call.name, status: "success" })));
+    expect(withoutCallDetails(json.tool_calls)).toEqual(calls.map((call) => ({ name: call.name, status: call.status ?? "success" })));
     return outputs;
   } finally {
     gateway.stop();
@@ -383,7 +412,7 @@ async function runTerminalToolScenario(args: {
     for (const expected of args.expectedResultRequest) {
       expect(gateway.requests[1].body).toContain(expected);
     }
-    expect(json.tool_calls).toEqual([{ name: args.name, status: "error" }]);
+    expect(withoutCallDetails(json.tool_calls)).toEqual([{ name: args.name, status: "error" }]);
   } finally {
     gateway.stop();
   }
@@ -397,7 +426,7 @@ describe("filesystem path handling", () => {
       inline: true,
     },
     {
-      // The catalog lists the default model, spacexai/grok-4.7, with vision
+      // The catalog lists some models, such as spacexai/grok-4.7, with vision
       // and without file-input, which covers documents rather than images.
       name: "read_file attaches a workspace image inline for a vision model without file input",
       modelTags: ["reasoning", "tool-use", "implicit-caching", "vision", "structured-output"],
@@ -437,7 +466,7 @@ describe("filesystem path handling", () => {
             },
           );
           const json = parseFxJson(result);
-          expect(json.tool_calls).toEqual([{ name: "read_file", status: "success" }]);
+          expect(withoutCallDetails(json.tool_calls)).toEqual([{ name: "read_file", status: "success" }]);
           expect(gateway.requests).toHaveLength(2);
           const request = JSON.parse(gateway.requests[1].body) as {
             prompt: Array<{ content?: unknown }>;
@@ -496,6 +525,158 @@ describe("filesystem path handling", () => {
   }
 
   test(
+    "read_file sends only the first frame of an animated gif, so a provider that refuses animation accepts it",
+    async () => {
+      const root = createIsolatedRoot();
+      const gateway = startFakeGateway(
+        [
+          toolCall("read_gif", "read_file", { path: "bug528.gif" }),
+          refusesAnimatedGifs((body) => {
+            expect(toolResultOutput(body, "read_gif")).toContain("the first frame only, since the image is animated");
+            const files = requestFiles(body);
+            expect(files).toHaveLength(1);
+            expect(files[0]!.mediaType).toBe("image/gif");
+            expect(gifFrameCount(Buffer.from(files[0]!.data, "base64"))).toBe(1);
+            return finalText("gif inspected");
+          }),
+        ],
+        { modelTags: ["tool-use", "vision", "file-input"] },
+      );
+      try {
+        writeFileSync(join(root.workspace, "bug528.gif"), solidGif(64, 48, [0, 1, 2, 3]));
+        const result = await runFx(
+          ["ask", "--auto", "--json", "--no-save", "Read bug528.gif once, then stop."],
+          { cwd: root.workspace, env: gatewayEnv(root, gateway, root.home), timeoutMs: TIMEOUT },
+        );
+        const json = parseFxJson(result);
+        expect(json.output).toContain("gif inspected");
+        expect(withoutCallDetails(json.tool_calls)).toEqual([{ name: "read_file", status: "success" }]);
+        expect(gateway.requests).toHaveLength(2);
+      } finally {
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "a request a provider refuses for a new image goes again once without it, and later requests leave it out",
+    async () => {
+      const root = createIsolatedRoot();
+      const pngBase64 =
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+      // A provider that takes no GIF at all refuses every request that carries one.
+      const refusesGifs = (next: (body: string) => Response) => (body: string) =>
+        requestFiles(body).some((file) => file.mediaType === "image/gif")
+          ? providerRefusal("Unsupported image type: image/gif")
+          : next(body);
+      const gateway = startFakeGateway(
+        [
+          toolCall("read_gif", "read_file", { path: "still.gif" }),
+          refusesGifs(() => {
+            throw new Error("the request with the GIF should be refused");
+          }),
+          refusesGifs((body) => {
+            expect(requestFiles(body)).toEqual([]);
+            expect(toolResultOutput(body, "read_gif")).toContain(
+              "[1 image from this result not sent: the provider refused a request that carried it.]",
+            );
+            return toolCall("read_png", "read_file", { path: "pixel.png" });
+          }),
+          refusesGifs((body) => {
+            // The refused image stays out, and a new image goes.
+            expect(requestFiles(body).map((file) => file.mediaType)).toEqual(["image/png"]);
+            return finalText("images inspected");
+          }),
+        ],
+        { modelTags: ["tool-use", "vision", "file-input"] },
+      );
+      try {
+        writeFileSync(join(root.workspace, "still.gif"), solidGif(16, 16, [1]));
+        writeFileSync(join(root.workspace, "pixel.png"), Buffer.from(pngBase64, "base64"));
+        const result = await runFx(
+          ["ask", "--auto", "--json", "--no-save", "Read still.gif, then pixel.png, then stop."],
+          { cwd: root.workspace, env: gatewayEnv(root, gateway, root.home), timeoutMs: TIMEOUT },
+        );
+        const json = parseFxJson(result);
+        expect(json.output).toContain("images inspected");
+        expect(gateway.requests).toHaveLength(4);
+        expect(gateway.remainingResponseCount()).toBe(0);
+      } finally {
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "an out-of-credits refusal of a request with a new image is not sent again without it",
+    async () => {
+      const root = createIsolatedRoot();
+      const pngBase64 =
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+      const outOfCredits = new Response(
+        JSON.stringify({ error: { message: "Add a credit card to keep using this model.", code: "credit_card_required", type: "invalid_request_error" } }),
+        { status: 400, headers: { "content-type": "application/json" } },
+      );
+      const gateway = startFakeGateway(
+        [toolCall("read_png", "read_file", { path: "pixel.png" }), outOfCredits],
+        { modelTags: ["tool-use", "vision", "file-input"] },
+      );
+      try {
+        writeFileSync(join(root.workspace, "pixel.png"), Buffer.from(pngBase64, "base64"));
+        const result = await runFx(
+          ["ask", "--auto", "--json", "--no-save", "Read pixel.png, then stop."],
+          { cwd: root.workspace, env: gatewayEnv(root, gateway, root.home), timeoutMs: TIMEOUT },
+        );
+        expect(result.code).not.toBe(0);
+        expect(result.stdout + result.stderr).not.toContain("sent it again without");
+        expect(gateway.requests).toHaveLength(2);
+        expect(requestFiles(gateway.requests[1]!.body).map((file) => file.mediaType)).toEqual(["image/png"]);
+      } finally {
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "a request refused again without its new images is not sent a third time",
+    async () => {
+      const root = createIsolatedRoot();
+      const refusal = "The request is not valid.";
+      const gateway = startFakeGateway(
+        [
+          toolCall("read_gif", "read_file", { path: "still.gif" }),
+          providerRefusal(refusal),
+          (body) => {
+            expect(requestFiles(body)).toEqual([]);
+            return providerRefusal(refusal);
+          },
+        ],
+        { modelTags: ["tool-use", "vision", "file-input"] },
+      );
+      try {
+        writeFileSync(join(root.workspace, "still.gif"), solidGif(16, 16, [1]));
+        const result = await runFx(
+          ["ask", "--auto", "--json", "--no-save", "Read still.gif, then stop."],
+          { cwd: root.workspace, env: gatewayEnv(root, gateway, root.home), timeoutMs: TIMEOUT },
+        );
+        expect(result.code).not.toBe(0);
+        expect(result.stdout + result.stderr).toContain(refusal);
+        expect(gateway.requests).toHaveLength(3);
+      } finally {
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
     "parallel read_file image calls keep their pixels through batch assembly",
     async () => {
       const root = createIsolatedRoot();
@@ -536,7 +717,7 @@ describe("filesystem path handling", () => {
         );
         expect(result.code, result.stderr).toBe(0);
         const json = parseFxJson(result);
-        expect(json.tool_calls).toEqual([
+        expect(withoutCallDetails(json.tool_calls)).toEqual([
           { name: "read_file", status: "success" },
           { name: "read_file", status: "success" },
         ]);
@@ -653,7 +834,7 @@ describe("filesystem path handling", () => {
           },
         );
         const json = parseFxJson(result);
-        expect(json.tool_calls).toEqual([
+        expect(withoutCallDetails(json.tool_calls)).toEqual([
           { name: "read_file", status: "success" },
           { name: "read_file", status: "success" },
           { name: "read_file", status: "success" },
@@ -707,7 +888,7 @@ describe("filesystem path handling", () => {
         );
         const json = parseFxJson(result);
         expect(json.tool_calls).toHaveLength(21);
-        expect(json.tool_calls).toEqual(
+        expect(withoutCallDetails(json.tool_calls)).toEqual(
           Array.from({ length: 21 }, () => ({ name: "read_file", status: "success" })),
         );
         expect(gateway.requests).toHaveLength(2);
@@ -1276,7 +1457,7 @@ describe("filesystem path handling", () => {
               expect(reviewBody).toContain("deletions: 1");
               expect(reviewBody).toContain("CLASSIFIED_CONTENT");
             }
-            expect(classifiedJson.tool_calls).toEqual([
+            expect(withoutCallDetails(classifiedJson.tool_calls)).toEqual([
               { name: "write_file", status: "success" },
             ]);
             expect(classified.stderr.match(/^Writing /gm)).toHaveLength(1);
@@ -1372,7 +1553,7 @@ describe("filesystem path handling", () => {
           Buffer.byteLength(gateway.classifierRequests[0]!.body),
         ).toBeGreaterThan(16 * 1024);
         expect(gateway.remainingResponseCount()).toBe(0);
-        expect(json.tool_calls).toEqual([
+        expect(withoutCallDetails(json.tool_calls)).toEqual([
           { name: "write_file", status: "error" },
         ]);
         expect(json.output).toContain("large reviewed write blocked");
@@ -1438,11 +1619,11 @@ describe("filesystem path handling", () => {
           "external_file_mutation",
         );
         expect(result.stdout).toContain("write safely skipped");
-        expect(json.tool_calls).toEqual([
+        expect(withoutCallDetails(json.tool_calls)).toEqual([
           { name: "write_file", status: "error" },
         ]);
         expect(result.stdout).not.toContain("NonInteractivePermissionRequired");
-        expect(result.stderr).not.toContain("permission required");
+        expect(result.stderr).not.toContain("fx ask can't ask you");
         expect(readFileSync(target, "utf8")).toBe("before");
       } finally {
         gateway.stop();
@@ -1505,7 +1686,7 @@ describe("filesystem path handling", () => {
           expect(gateway.requests[2]!.body).not.toContain(
             "unexpected typed file callback",
           );
-          expect(json.tool_calls).toEqual(
+          expect(withoutCallDetails(json.tool_calls)).toEqual(
             expect.arrayContaining([
               { name: "write_file", status: "success" },
               { name: "edit_file", status: "success" },
@@ -1582,7 +1763,7 @@ describe("filesystem path handling", () => {
           const json = parseFxJson(result);
 
           expect(gateway.requests).toHaveLength(3);
-          expect(json.tool_calls).toEqual([
+          expect(withoutCallDetails(json.tool_calls)).toEqual([
             { name: "edit_file", status: "error" },
             { name: "edit_file", status: "error" },
           ]);
@@ -1730,6 +1911,165 @@ describe("filesystem path handling", () => {
   );
 
   test(
+    "read_file and grep_files never answer a misspelled or unknown count with the default page",
+    async () => {
+      const root = createIsolatedRoot();
+      try {
+        const rows = Array.from({ length: 300 }, (_, index) => `row-${String(index + 1).padStart(3, "0")}`);
+        writeFileSync(join(root.workspace, "rows.txt"), `${rows.join("\n")}\n`);
+        const read = { path: "rows.txt" };
+        const grep = { pattern: "row-", path: "rows.txt" };
+        const outputs = await runToolSequence(root, [
+          { name: "read_file", input: { ...read, limit: 1 } },
+          { name: "read_file", input: { ...read, line_cout: 1 }, status: "error" },
+          { name: "read_file", input: { ...read, line_count: 2, limit: 1 }, status: "error" },
+          { name: "read_file", input: { ...read, offset: 5 }, status: "error" },
+          { name: "read_file", input: { ...read, start_line: "3", line_count: "2" } },
+          { name: "read_file", input: { ...read, start_line: 0, line_count: 0 } },
+          { name: "grep_files", input: { ...grep, limit: 1 } },
+          { name: "grep_files", input: { ...grep, head_limt: 1 }, status: "error" },
+          { name: "grep_files", input: { ...grep, head_limit: 2, limit: 1 }, status: "error" },
+          { name: "grep_files", input: { ...grep, head_limit: "2", offset: "2" } },
+          { name: "grep_files", input: { ...grep, head_limit: 0 }, status: "error" },
+        ]);
+        const [
+          readAlias,
+          readTypo,
+          readConflict,
+          readOffset,
+          readQuoted,
+          readZero,
+          grepAlias,
+          grepTypo,
+          grepConflict,
+          grepQuoted,
+          grepZero,
+        ] = outputs;
+
+        // `limit` is the one count alias, read as line_count or head_limit.
+        expect(readAlias).toContain("row-001");
+        expect(readAlias).not.toContain("row-002");
+        expect(grepAlias).toContain("row-001");
+        expect(grepAlias).not.toContain("row-002");
+
+        // A typo, an alias beside its field, and an offset of unknown base
+        // are refused before anything is read, naming the field to send.
+        for (const [output, field, correct] of [
+          [readTypo, "line_cout", "line_count"],
+          [readConflict, "limit", "line_count"],
+          [readOffset, "offset", "start_line"],
+          [grepTypo, "head_limt", "head_limit"],
+          [grepConflict, "limit", "head_limit"],
+        ] as const) {
+          expect(output).toContain(`"${field}"`);
+          expect(output).toContain(correct);
+          expect(output).not.toContain("row-");
+        }
+
+        // Quoted integers, valid paging, and read's zero-as-absent stay.
+        expect(readQuoted).toContain("row-003");
+        expect(readQuoted).toContain("row-004");
+        expect(readQuoted).not.toContain("row-002");
+        expect(readQuoted).not.toContain("row-005");
+        expect(readZero).toContain("row-001");
+        expect(readZero).toContain("row-300");
+        expect(grepQuoted).toContain("row-003");
+        expect(grepQuoted).toContain("row-004");
+        expect(grepQuoted).not.toContain("row-002");
+        expect(grepQuoted).not.toContain("row-005");
+        // grep's head_limit has no zero-as-absent.
+        expect(grepZero).toContain("head_limit");
+        expect(grepZero).not.toContain("row-");
+      } finally {
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "glob_files, edit_file, and write_file refuse a field they do not take before they act",
+    async () => {
+      const root = createIsolatedRoot();
+      try {
+        writeFileSync(join(root.workspace, "notes.txt"), "old old\n");
+        for (const name of ["a.py", "b.py", "c.py"]) writeFileSync(join(root.workspace, name), "\n");
+        const outputs = await runToolSequence(root, [
+          { name: "glob_files", input: { pattern: "*.py", head_limit: 1 }, status: "error" },
+          { name: "edit_file", input: { path: "notes.txt", old_string: "old", new_string: "new", replace_all: true }, status: "error" },
+          { name: "write_file", input: { path: "made.txt", content: "x", mode: "append" }, status: "error" },
+          { name: "glob_files", input: { pattern: "*.py", mode: null } },
+        ]);
+        expect(outputs.slice(0, 3)).toEqual([
+          'glob_files has no field "head_limit"; its fields are pattern, path, mode',
+          'edit_file has no field "replace_all"; its fields are path, old_string, new_string',
+          'write_file has no field "mode"; its fields are path, content',
+        ]);
+        // Nothing ran: the file keeps both words and no file was made.
+        expect(readFileSync(join(root.workspace, "notes.txt"), "utf8")).toBe("old old\n");
+        expect(existsSync(join(root.workspace, "made.txt"))).toBe(false);
+        // A null asks for nothing, so the search still runs.
+        expect(outputs[3]).toContain("a.py");
+      } finally {
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "edit_file names every wrong field in one refusal, so one corrected call can pass",
+    async () => {
+      const root = createIsolatedRoot();
+      try {
+        writeFileSync(join(root.workspace, "notes.txt"), "alpha\n");
+        const outputs = await runToolSequence(root, [
+          { name: "edit_file", input: { path: "notes.txt", old_text: "alpha", new_text: "beta" }, status: "error" },
+          { name: "edit_file", input: { path: "notes.txt", old_string: "alpha", new_string: "beta" } },
+        ]);
+        expect(outputs[0]).toBe(
+          'edit_file has no fields "old_text", "new_text"; requires string fields "old_string", "new_string"; its fields are path, old_string, new_string',
+        );
+        expect(readFileSync(join(root.workspace, "notes.txt"), "utf8")).toBe("beta\n");
+      } finally {
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "read, search, monitor, and web tools name every wrong field in one refusal, so one corrected call can pass",
+    async () => {
+      const root = createIsolatedRoot();
+      try {
+        writeFileSync(join(root.workspace, "notes.txt"), "alpha\n");
+        const outputs = await runToolSequence(root, [
+          { name: "read_file", input: { file: "notes.txt" }, status: "error" },
+          { name: "glob_files", input: { glob: "*.txt" }, status: "error" },
+          { name: "grep_files", input: { query: "alpha", glob: "*.txt" }, status: "error" },
+          { name: "monitor", input: { mode: "list" }, status: "error" },
+          { name: "web_fetch", input: { link: "https://example.com", format: "md" }, status: "error" },
+          { name: "web_search", input: { q: "zig", site: "ziglang.org" }, status: "error" },
+          { name: "read_file", input: { path: "notes.txt" } },
+        ]);
+        expect(outputs.slice(0, 6)).toEqual([
+          'read_file has no field "file"; requires string field "path"; its fields are path, start_line, line_count',
+          'glob_files has no field "glob"; requires string field "pattern"; its fields are pattern, path, mode',
+          'grep_files has no fields "query", "glob"; requires string field "pattern"; its fields are pattern, path, include, case_insensitive, mode, context_lines, head_limit, offset',
+          'monitor has no field "mode"; requires string field "action"; its fields are action, command, every, prompt, until, label, id',
+          'web_fetch fields "link", "format" are not allowed; field "url" is required',
+          'web_search fields "q", "site" are not supported; field "query" is required',
+        ]);
+        expect(outputs[6]).toContain("alpha");
+      } finally {
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
     "glob pattern cannot escape the separately approved search root",
     async () => {
       const root = createIsolatedRoot();
@@ -1812,7 +2152,7 @@ describe("filesystem path handling", () => {
           expect(editGateway.requests).toHaveLength(3);
           expect(editGateway.classifierRequests).toHaveLength(0);
           expect(editGateway.remainingResponseCount()).toBe(0);
-          expect(json.tool_calls).toEqual([
+          expect(withoutCallDetails(json.tool_calls)).toEqual([
             { name: "read_file", status: "success" },
             { name: "edit_file", status: "success" },
           ]);
@@ -1953,7 +2293,7 @@ describe("filesystem path handling", () => {
         expect(gateway.requests).toHaveLength(2);
         expect(gateway.classifierRequests).toHaveLength(1);
         expect(gateway.remainingResponseCount()).toBe(0);
-        expect(json.tool_calls).toEqual([
+        expect(withoutCallDetails(json.tool_calls)).toEqual([
           expect.objectContaining({ name: "shell", status: "success" }),
         ]);
       } finally {
@@ -2011,6 +2351,165 @@ describe("filesystem path handling", () => {
         expect(json.tool_calls.map(({ name, status }) => ({ name, status }))).toEqual([
           { name: "shell", status: "success" },
           { name: "read_file", status: "success" },
+        ]);
+      } finally {
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "read_file suggests permitted siblings",
+    async () => {
+      const root = createIsolatedRoot();
+      mkdirSync(join(root.workspace, "src", "sub"), { recursive: true });
+      mkdirSync(join(root.workspace, "src", "esc"), { recursive: true });
+      mkdirSync(join(root.workspace, "restricted"), { recursive: true });
+      mkdirSync(join(root.workspace, "nolist"), { recursive: true });
+
+      writeFileSync(join(root.workspace, ".gitignore"), "ignored_store.rs\n");
+      writeFileSync(join(root.workspace, "src", "branch_store.rs"), "BRANCH_STORE_SENTINEL_CONTENT\n");
+      writeFileSync(join(root.workspace, "src", "memory_store.rs"), "MEMORY_STORE_SENTINEL_CONTENT\n");
+      writeFileSync(join(root.workspace, "src", "denied_store.rs"), "DENIED_STORE_SENTINEL\n");
+      writeFileSync(join(root.workspace, "src", "ask_store.rs"), "ASK_STORE_SENTINEL\n");
+      writeFileSync(join(root.workspace, "src", "ignored_store.rs"), "IGNORED_STORE_SENTINEL\n");
+      writeFileSync(join(root.workspace, "src", ".hidden_store.rs"), "HIDDEN_STORE_SENTINEL\n");
+      writeFileSync(join(root.workspace, "src", "unrelated.rs"), "UNRELATED_CONTENT\n");
+      writeFileSync(join(root.workspace, "src", "ok.rs"), "OK_BATCH_CONTENT\n");
+      writeFileSync(join(root.workspace, "src", "sub", "deep_store.rs"), "DEEP_STORE_SENTINEL\n");
+      writeFileSync(join(root.workspace, "src", "esc", "branch\"store<1>.rs"), "ESC_QUOTE_CONTENT\n");
+      writeFileSync(join(root.workspace, "src", "esc", "branch\x1bstore.rs"), "ESC_ANSI_CONTENT\n");
+      writeFileSync(join(root.workspace, "restricted", "secret_store.rs"), "RESTRICTED_SENTINEL\n");
+      writeFileSync(join(root.workspace, "nolist", "branch_store.rs"), "NOLIST_SENTINEL\n");
+      writeFileSync(join(root.external, "branch_store.rs"), "EXTERNAL_SENTINEL\n");
+      symlinkSync(
+        join(root.workspace, "src", "branch_store.rs"),
+        join(root.workspace, "src", "link_store.rs"),
+      );
+      symlinkSync(
+        join(root.workspace, "src"),
+        join(root.workspace, "link_parent"),
+      );
+
+      writeFileSync(
+        join(root.home, ".fx", "settings.json"),
+        JSON.stringify({
+          permission: {
+            read: {
+              "src/denied_store.rs": "deny",
+              "src/ask_store.rs": "ask",
+              "restricted/**": "deny",
+            },
+            glob: {
+              nolist: "deny",
+            },
+          },
+        }),
+      );
+
+      const externalMissing = join(root.external, "store.rs");
+      const gateway = startFakeGateway([
+        // Step 1: single read_file ENOENT beside permitted and disallowed siblings.
+        toolCall("single_miss", "read_file", { path: "src/store.rs" }),
+        // Step 2: parallel batch of read_file calls (hit, typo miss, denials, outside, symlink, escapes).
+        (body) => {
+          const singleOutput = toolResultOutput(body, "single_miss");
+          expect(singleOutput.startsWith("Path not found: src/store.rs")).toBe(true);
+          expect(singleOutput).toContain("src/branch_store.rs");
+          expect(singleOutput).toContain("src/memory_store.rs");
+          expect(singleOutput).not.toContain("BRANCH_STORE_SENTINEL_CONTENT");
+          expect(singleOutput).not.toContain("MEMORY_STORE_SENTINEL_CONTENT");
+          expect(singleOutput).not.toContain("denied_store.rs");
+          expect(singleOutput).not.toContain("ask_store.rs");
+          expect(singleOutput).not.toContain("ignored_store.rs");
+          expect(singleOutput).not.toContain(".hidden_store.rs");
+          expect(singleOutput).not.toContain("link_store.rs");
+          expect(singleOutput).not.toContain("deep_store.rs");
+          expect(singleOutput).not.toContain("unrelated.rs");
+          return sse([
+            { type: "tool-call", toolCallId: "batch_ok", toolName: "read_file", input: { path: "src/ok.rs" } },
+            { type: "tool-call", toolCallId: "batch_typo", toolName: "read_file", input: { path: "src/brach_store.rs" } },
+            { type: "tool-call", toolCallId: "batch_denied_parent", toolName: "read_file", input: { path: "restricted/store.rs" } },
+            { type: "tool-call", toolCallId: "batch_nolist_parent", toolName: "read_file", input: { path: "nolist/store.rs" } },
+            { type: "tool-call", toolCallId: "batch_outside_rel", toolName: "read_file", input: { path: "../external/store.rs" } },
+            { type: "tool-call", toolCallId: "batch_outside_abs", toolName: "read_file", input: { path: externalMissing } },
+            { type: "tool-call", toolCallId: "batch_symlink_parent", toolName: "read_file", input: { path: "link_parent/store.rs" } },
+            { type: "tool-call", toolCallId: "batch_escaped", toolName: "read_file", input: { path: "src/esc/store.rs" } },
+            { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+          ]);
+        },
+        // Step 3: other file tools remain unchanged on missing paths.
+        (body) => {
+          expect(toolResultOutput(body, "batch_ok")).toContain("OK_BATCH_CONTENT");
+
+          const typoOut = toolResultOutput(body, "batch_typo");
+          expect(typoOut.startsWith("Path not found: src/brach_store.rs")).toBe(true);
+          expect(typoOut).toContain("src/branch_store.rs");
+          expect(typoOut).not.toContain("denied_store.rs");
+          expect(typoOut).not.toContain("ask_store.rs");
+          expect(typoOut).not.toContain("ignored_store.rs");
+          expect(typoOut).not.toContain(".hidden_store.rs");
+          expect(typoOut).not.toContain("link_store.rs");
+
+          expect(toolResultOutput(body, "batch_denied_parent")).toBe("Path not found: restricted/store.rs");
+          expect(toolResultOutput(body, "batch_nolist_parent")).toBe("Path not found: nolist/store.rs");
+          expect(toolResultOutput(body, "batch_outside_rel")).toBe("Path not found: ../external/store.rs");
+          expect(toolResultOutput(body, "batch_outside_abs")).toBe(`Path not found: ${externalMissing}`);
+          expect(toolResultOutput(body, "batch_symlink_parent")).toBe("Path not found: link_parent/store.rs");
+
+          const escapedOut = toolResultOutput(body, "batch_escaped");
+          expect(escapedOut.startsWith("Path not found: src/esc/store.rs")).toBe(true);
+          expect(escapedOut).toContain("src/esc/branch&quot;store&lt;1&gt;.rs");
+          expect(escapedOut).toContain("src/esc/branch&#x1b;store.rs");
+          expect(escapedOut).not.toContain("\x1b");
+
+          return sse([
+            { type: "tool-call", toolCallId: "other_grep", toolName: "grep_files", input: { pattern: "x", path: "src/store.rs" } },
+            { type: "tool-call", toolCallId: "other_glob", toolName: "glob_files", input: { pattern: "*.rs", path: "src/store.rs" } },
+            { type: "tool-call", toolCallId: "other_edit", toolName: "edit_file", input: { path: "src/store.rs", old_string: "a", new_string: "b" } },
+            { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+          ]);
+        },
+        (body) => {
+          expect(toolResultOutput(body, "other_grep")).toBe("Path not found: src/store.rs");
+          expect(toolResultOutput(body, "other_glob")).toBe("Path not found: src/store.rs");
+          const editOut = toolResultOutput(body, "other_edit");
+          expect(editOut).not.toContain("branch_store.rs");
+          expect(editOut).not.toContain("Similar files");
+          return finalText("sibling suggestions verified");
+        },
+      ]);
+
+      try {
+        const result = await runFx(
+          ["ask", "--auto", "--json", "--no-save", "Check read_file sibling suggestions."],
+          {
+            cwd: root.workspace,
+            env: gatewayEnv(root, gateway, root.home),
+            timeoutMs: TIMEOUT,
+          },
+        );
+        const json = parseFxJson(result);
+        expect(gateway.requests).toHaveLength(4);
+        expect(gateway.classifierRequests).toHaveLength(0);
+        expect(gateway.remainingResponseCount()).toBe(0);
+        expect(result.stderr).not.toContain("\x1b");
+        expect(json.output).toContain("sibling suggestions verified");
+        expect(json.tool_calls.map(({ name, status }) => ({ name, status }))).toEqual([
+          { name: "read_file", status: "error" },
+          { name: "read_file", status: "success" },
+          { name: "read_file", status: "error" },
+          { name: "read_file", status: "error" },
+          { name: "read_file", status: "error" },
+          { name: "read_file", status: "error" },
+          { name: "read_file", status: "error" },
+          { name: "read_file", status: "error" },
+          { name: "read_file", status: "error" },
+          { name: "grep_files", status: "error" },
+          { name: "glob_files", status: "error" },
+          { name: "edit_file", status: "error" },
         ]);
       } finally {
         gateway.stop();

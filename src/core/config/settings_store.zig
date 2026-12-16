@@ -1,7 +1,11 @@
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
+const text_utils = @import("../shared/text_utils.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const io_mod = @import("../shared/io.zig");
+const host_target = @import("../hosts/target.zig");
 const mem_utils = @import("../shared/mem_utils.zig");
+const provider_order = @import("../shared/provider_order.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
 const types = @import("../shared/types.zig");
 const tool_result_limits = @import("../tooling/tool_result_limits.zig");
@@ -16,7 +20,7 @@ const tool_placement = @import("tool_placement.zig");
 const shortcut_rules = @import("../shortcuts/shortcuts.zig");
 const durable_model = @import("../shared/durable_model.zig");
 const settings_keys = @import("settings_keys.zig");
-const theme_mod = @import("../shared/theme.zig");
+const themes = @import("../themes/themes.zig");
 
 const Allocator = std.mem.Allocator;
 const max_settings_bytes: usize = 64 * 1024;
@@ -97,10 +101,6 @@ pub const ProjectMcpMutation = struct {
     action: project_config.ProjectMcpAction,
 };
 
-const WorkspaceTrustMutation = struct {
-    workspace_root: []const u8,
-};
-
 pub const UserSettingsPatch = struct {
     model_preference: ?ModelPreferencePatch = null,
     provider: ?model_provider.ProviderId = null,
@@ -122,20 +122,42 @@ pub const UserSettingsPatch = struct {
     notification_turn_end: ?bool = null,
     notification_attention_required: ?bool = null,
     notification_max: ?bool = null,
+    experimental_hooks: ?bool = null,
     /// `light`, `dark`, or a theme file name under ~/.fx/themes.
     theme: ?[]const u8 = null,
     /// `sandbox_team` and `sandbox_project`, Vercel names the remote runner copies to.
     sandbox_team: ?[]const u8 = null,
     sandbox_project: ?[]const u8 = null,
     auto_upgrade: ?bool = null,
+    rex_resume_rule: ?bool = null,
     max_agent_steps: ?u32 = null,
     max_tool_result_bytes: ?u32 = null,
     auto_compact_percent: ?u8 = null,
     provider_strict: ?bool = null,
     context: ?bool = null,
     cache_warming: ?bool = null,
+    rex_session_rename: ?bool = null,
+    message_background: ?bool = null,
     /// `experimental.sandbox_execution`, the profile-only switch for sandboxed shell runs.
     experimental_sandbox_execution: ?bool = null,
+    /// `experimental.monitor`, the profile-only switch for the monitor tool.
+    experimental_monitor: ?bool = null,
+    /// `experimental.intercom`, the profile-only switch for Intercom.
+    experimental_intercom: ?bool = null,
+    /// `experimental.respond_style_short`, the profile-only switch that asks for shorter replies.
+    experimental_respond_style_short: ?bool = null,
+    /// `experimental.mods`, the secret switch in `experiments.zig`.
+    experimental_mods: ?bool = null,
+    /// `experimental.inline_tool_images`, the secret switch in `experiments.zig`.
+    experimental_inline_tool_images: ?bool = null,
+    /// `experimental.child_cooperation`, the secret switch in `experiments.zig`.
+    experimental_child_cooperation: ?bool = null,
+    /// `experimental.remove_env_secrets`, the secret switch in `experiments.zig`.
+    experimental_remove_env_secrets: ?bool = null,
+    /// `experimental.provider_usage`, the secret switch in `experiments.zig`.
+    experimental_provider_usage: ?bool = null,
+    /// `experimental.live_steering`, the secret switch in `experiments.zig`.
+    experimental_live_steering: ?bool = null,
     /// One `tool_placement.<tool>` entry.
     tool_placement: ?ToolPlacementPatch = null,
     /// One `shortcuts.<key>` entry: added, or removed when `action_json` is null.
@@ -144,6 +166,11 @@ pub const UserSettingsPatch = struct {
     /// so it falls back to its default. Distinct from the fields above, where
     /// null means "leave unchanged".
     remove: ?[]const u8 = null,
+    /// Set by `fx config set` and `unset`, which change a preference for
+    /// every workspace: the save also removes the `sound` copies in workspace
+    /// entries, which `/sound` keeps (`configWrittenPaths`). Not a change by
+    /// itself.
+    from_fx_config: bool = false,
 
     fn isEmpty(self: UserSettingsPatch) bool {
         return self.model_preference == null and
@@ -164,17 +191,30 @@ pub const UserSettingsPatch = struct {
             self.notification_turn_end == null and
             self.notification_attention_required == null and
             self.notification_max == null and
+            self.experimental_hooks == null and
             self.theme == null and
             self.sandbox_team == null and
             self.sandbox_project == null and
             self.auto_upgrade == null and
+            self.rex_resume_rule == null and
             self.max_agent_steps == null and
             self.max_tool_result_bytes == null and
             self.auto_compact_percent == null and
             self.provider_strict == null and
             self.context == null and
             self.cache_warming == null and
+            self.rex_session_rename == null and
+            self.message_background == null and
             self.experimental_sandbox_execution == null and
+            self.experimental_monitor == null and
+            self.experimental_intercom == null and
+            self.experimental_respond_style_short == null and
+            self.experimental_mods == null and
+            self.experimental_inline_tool_images == null and
+            self.experimental_child_cooperation == null and
+            self.experimental_remove_env_secrets == null and
+            self.experimental_provider_usage == null and
+            self.experimental_live_steering == null and
             self.tool_placement == null and
             self.shortcut == null and
             self.remove == null;
@@ -340,7 +380,6 @@ const SettingsMutation = union(enum) {
     workspace_directory: WorkspaceDirectoryMutation,
     permission: PermissionMutation,
     project_mcp: ProjectMcpMutation,
-    workspace_trust: WorkspaceTrustMutation,
 
     fn operation(self: SettingsMutation) []const u8 {
         return switch (self) {
@@ -348,7 +387,6 @@ const SettingsMutation = union(enum) {
             .workspace_directory => "workspace_directory_patch",
             .permission => "permission_patch",
             .project_mcp => "project_mcp_patch",
-            .workspace_trust => "workspace_trust_patch",
         };
     }
 
@@ -361,7 +399,6 @@ const SettingsMutation = union(enum) {
                 .local => .local,
             },
             .project_mcp => .local,
-            .workspace_trust => .local,
         };
     }
 
@@ -374,7 +411,6 @@ const SettingsMutation = union(enum) {
             .workspace_directory => "commit_first",
             .permission => "commit_first",
             .project_mcp => "commit_first",
-            .workspace_trust => "commit_first",
         };
     }
 
@@ -384,7 +420,6 @@ const SettingsMutation = union(enum) {
             .workspace_directory => false,
             .permission => false,
             .project_mcp => false,
-            .workspace_trust => false,
         };
     }
 };
@@ -400,6 +435,10 @@ pub const Tightened = struct {
     }
 };
 
+/// The path a failed save could not use: fx's folder, the lock that keeps two saves apart, or the settings file. A
+/// failure to write the temporary file that replaces the settings file counts as the settings file.
+pub const SavePath = enum { folder, lock, file };
+
 pub const Store = struct {
     durable_home: ?io_mod.VerifiedDir,
     display_root: []u8,
@@ -414,6 +453,8 @@ pub const Store = struct {
     fail_parent_sync_after_rename: bool = false,
     fail_migration_snapshot: bool = false,
     last_failure_cleanup: LegacyCleanup = .{},
+    /// The path the last failed mutation could not use. A failed open is always the folder's, so the caller names it.
+    last_failed_path: SavePath = .file,
 
     fn initReadOnlyAbsent(alloc: Allocator, home_path: []const u8) !Store {
         return .{
@@ -561,14 +602,6 @@ pub const Store = struct {
         return self.applyMutation(alloc, .{ .project_mcp = mutation });
     }
 
-    pub fn applyWorkspaceTrustMutation(
-        self: *Store,
-        alloc: Allocator,
-        mutation: WorkspaceTrustMutation,
-    ) !CommitOutcome {
-        return self.applyMutation(alloc, .{ .workspace_trust = mutation });
-    }
-
     fn applyMutation(
         self: *Store,
         alloc: Allocator,
@@ -576,6 +609,7 @@ pub const Store = struct {
     ) !CommitOutcome {
         self.last_failure_cleanup.deinit(alloc);
         self.last_failure_cleanup = .{};
+        self.last_failed_path = .file;
         const operation = mutation.operation();
         const mutation_mode = mutation.mutationMode();
         return self.applyMutationImpl(alloc, mutation, operation, mutation_mode) catch |err| {
@@ -606,10 +640,13 @@ pub const Store = struct {
             return .unchanged;
         }
 
-        var lock = io_mod.acquireTimedAdvisoryLock(&self.durable_home.?, "settings.lock", lock_deadline_ms) catch |err| switch (err) {
-            error.LockBusy => return error.SettingsLockBusy,
-            error.LockUnsupported => return error.SettingsLockUnsupported,
-            else => return err,
+        var lock = io_mod.acquireTimedAdvisoryLock(&self.durable_home.?, profile_paths.settings_lock_file_name, lock_deadline_ms) catch |err| {
+            self.last_failed_path = .lock;
+            return switch (err) {
+                error.LockBusy => error.SettingsLockBusy,
+                error.LockUnsupported => error.SettingsLockUnsupported,
+                else => err,
+            };
         };
         defer lock.release();
 
@@ -660,7 +697,10 @@ pub const Store = struct {
                 alloc,
                 application.migration_fields,
                 existing,
-            ) catch return error.SettingsMigrationSnapshotFailed;
+            ) catch {
+                self.last_failed_path = .folder;
+                return error.SettingsMigrationSnapshotFailed;
+            };
             var recovery_paths_owned = recovery_paths.len > 0;
             defer if (recovery_paths_owned) freeRecoveryPaths(alloc, recovery_paths);
 
@@ -741,6 +781,10 @@ pub const Store = struct {
             } };
         }
         return error.SettingsConcurrentModification;
+    }
+
+    pub fn failedPath(self: *const Store) SavePath {
+        return self.last_failed_path;
     }
 
     pub fn takeFailureCleanup(self: *Store) LegacyCleanup {
@@ -870,7 +914,7 @@ pub const Store = struct {
             return error.PrivateStatePermissionsUnsupported;
         }
         if (verified_stat.size > max_settings_bytes) return .oversized;
-        return .{ .bytes = try io_mod.readFileToEnd(alloc, &file, max_settings_bytes + 1) };
+        return .{ .bytes = try io_mod.readFileToEndPassingCancel(alloc, &file, max_settings_bytes + 1) };
     }
 
     fn createBackupBestEffort(self: *Store, alloc: Allocator, bytes: []const u8) void {
@@ -900,7 +944,8 @@ pub const Store = struct {
         var random_bytes: [16]u8 = undefined;
         io_mod.getIo().random(&random_bytes);
         const random_hex = std.fmt.bytesToHex(random_bytes, .lower);
-        const name = try alloc.print(
+        const name = try fmt_rt.allocPrint(
+            alloc,
             "settings.json.{s}.{d}-{x:0>16}-{s}",
             .{ kind, io_mod.milliTimestamp(), sequence, random_hex },
         );
@@ -1006,37 +1051,19 @@ fn validateMutation(mutation: SettingsMutation) !void {
                         return error.InvalidDurableField;
                     }
                 },
-                .approve_all, .reset => {},
+                .approve_all, .revoke_all, .reset => {},
             }
         },
-        .workspace_trust => |trust| try validateWorkspaceRoot(trust.workspace_root),
     }
 }
 
 pub const validateModel = durable_model.validate;
 
-/// Bounds on the gateway provider routing list (`provider_order`). Slugs are
-/// the gateway's provider identifiers (for example `anthropic`, `bedrock`,
-/// `vertexAnthropic`; case matters).
-pub const max_provider_order_entries: usize = 8;
-pub const max_provider_slug_bytes: usize = 64;
-
-pub fn validateProviderSlug(slug: []const u8) bool {
-    if (slug.len == 0 or slug.len > max_provider_slug_bytes) return false;
-    if (!std.ascii.isAlphanumeric(slug[0])) return false;
-    for (slug) |byte| {
-        if (!std.ascii.isAlphanumeric(byte) and byte != '-') return false;
-    }
-    return true;
-}
-
 fn validateUserPatch(patch: UserSettingsPatch) !void {
     if (patch.model_preference) |preference| try validateModel(preference.model);
     if (patch.theme) |theme| {
-        if (theme_mod.classifyValue(theme)) |choice| switch (choice) {
-            .pin_light, .pin_dark => {},
-            .custom => |name| if (!theme_mod.validThemeName(name)) return error.InvalidSettingsFormat,
-        } else return error.InvalidSettingsFormat;
+        const value = themes.parseValue(theme) orelse return error.InvalidSettingsFormat;
+        if (value == .named and !themes.validThemeName(value.named)) return error.InvalidSettingsFormat;
     }
     if (patch.sandbox_team) |team| {
         if (!settings_keys.fitsText(.resource_name, team)) return error.InvalidSettingsFormat;
@@ -1065,26 +1092,61 @@ fn validateUserPatch(patch: UserSettingsPatch) !void {
 }
 
 /// A plain setting `remove` may clear: a listed key that isn't a map, or one
-/// fixed child such as `status_line.context`.
-fn removablePath(path: []const u8) bool {
+/// fixed child such as `status_line.context`, under either name.
+fn removablePath(any_path: []const u8) bool {
+    const path = settings_keys.currentPath(any_path);
     if (settings_keys.unknownPart(path) != null) return false;
     const dot = std.mem.findScalar(u8, path, '.');
     const key = settings_keys.find(path[0 .. dot orelse path.len]) orelse return false;
     // A map's entries are free-form; only a tool's placement is one fx sets.
     if (key.map) return tool_placement.toolOfKey(path) != null;
-    return dot == null or key.children.len > 0;
+    return dot == null or key.children().len > 0;
 }
 
-/// Removes `path` and reports whether it was set. A parent object left empty
-/// goes too, and clearing `fast_mode` drops the fx-managed
-/// `fast_mode_model_bound` that belongs to it.
-fn removePath(object: *std.json.ObjectMap, path: []const u8) bool {
+/// Removes `path`, under its current name, and reports whether it was set. A
+/// parent object left empty goes too, and clearing `fast_mode` drops the
+/// fx-managed `fast_mode_model_bound` that belongs to it.
+fn removePath(object: *std.json.ObjectMap, any_path: []const u8) bool {
+    const path = settings_keys.currentPath(any_path);
     const dot = std.mem.findScalar(u8, path, '.') orelse {
         const removed = object.orderedRemove(path);
         if (removed and std.mem.eql(u8, path, "fast_mode")) _ = object.orderedRemove("fast_mode_model_bound");
         return removed;
     };
     return removeChild(object, path[0..dot], path[dot + 1 ..]);
+}
+
+/// Removes the setting at `path` saved under its older name, such as
+/// `statusLine.context` for `status_line.context`, at the top level and in
+/// each workspace entry, and reports whether one was set. It runs before the
+/// rename, which drops a bad older switch that the removal must still clear
+/// and count. A workspace entry left empty goes too.
+fn removeOlderSpelling(root: *std.json.ObjectMap, any_path: []const u8) bool {
+    const path = settings_keys.currentPath(any_path);
+    const dot = std.mem.findScalar(u8, path, '.');
+    const older = settings_keys.olderName(path[0 .. dot orelse path.len]) orelse return false;
+    const child: ?[]const u8 = if (dot) |at| path[at + 1 ..] else null;
+    var removed = removeOlderIn(root, older, child);
+    const workspaces = root.getPtr("workspaces") orelse return removed;
+    if (workspaces.* != .object) return removed;
+    var index: usize = 0;
+    while (index < workspaces.object.count()) {
+        const entry = &workspaces.object.values()[index];
+        if (entry.* == .object and removeOlderIn(&entry.object, older, child)) {
+            removed = true;
+            if (entry.object.count() == 0) {
+                workspaces.object.orderedRemoveAt(index);
+                continue;
+            }
+        }
+        index += 1;
+    }
+    return removed;
+}
+
+fn removeOlderIn(object: *std.json.ObjectMap, older: []const u8, child: ?[]const u8) bool {
+    const name = child orelse return object.orderedRemove(older);
+    return removeChild(object, older, name);
 }
 
 fn removeChild(object: *std.json.ObjectMap, parent_key: []const u8, child: []const u8) bool {
@@ -1205,6 +1267,7 @@ test "plain preference patches write their keys and report no change when equal"
     const patch: UserSettingsPatch = .{
         .theme = "dark",
         .auto_upgrade = false,
+        .rex_resume_rule = false,
         .max_agent_steps = 40,
         .max_tool_result_bytes = 4096,
         .auto_compact_percent = 70,
@@ -1216,6 +1279,7 @@ test "plain preference patches write their keys and report no change when equal"
     try std.testing.expect(first.changed);
     try std.testing.expect(!root.object.get("cache_warming").?.bool);
     try std.testing.expectEqual(false, root.object.get("auto_upgrade").?.bool);
+    try std.testing.expectEqual(false, root.object.get("rex_resume_rule").?.bool);
     try std.testing.expectEqual(@as(i64, 40), root.object.get("max_agent_steps").?.integer);
     try std.testing.expectEqual(@as(i64, 4096), root.object.get("max_tool_result_bytes").?.integer);
     try std.testing.expectEqual(@as(i64, 70), root.object.get("auto_compact_percent").?.integer);
@@ -1312,6 +1376,22 @@ test "collapse tool calls user patch writes the profile preference" {
     try std.testing.expect(root.object.get("collapse_tool_calls").?.bool);
 }
 
+test "message background user patch writes the profile preference" {
+    const alloc = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    var parsed = try std.json.parseFromSlice(std.json.Value, arena.allocator(), "{}", .{});
+    defer parsed.deinit();
+    var root = parsed.value;
+
+    const on = try applyUserPatchToRoot(arena.allocator(), &root, .{ .message_background = true });
+    try std.testing.expect(on.changed);
+    try std.testing.expect(root.object.get("message_background").?.bool);
+    const off = try applyUserPatchToRoot(arena.allocator(), &root, .{ .message_background = false });
+    try std.testing.expect(off.changed);
+    try std.testing.expect(!root.object.get("message_background").?.bool);
+}
+
 test "provider patch writes one bounded provider model collection" {
     const alloc = std.testing.allocator;
     var arena = std.heap.ArenaAllocator.init(alloc);
@@ -1365,6 +1445,13 @@ fn applyMutationToRoot(
     root: *std.json.Value,
     mutation: SettingsMutation,
 ) !PatchApplication {
+    const older_removed = switch (mutation) {
+        .user => |patch| if (patch.remove) |path| removeOlderSpelling(&root.object, path) else false,
+        else => false,
+    };
+    // Renamed first, so the mutation sees each value where fx reads it. The
+    // rename alone is not a change: a save that changes nothing writes nothing.
+    try renameOlderSettings(arena, &root.object);
     const retired_settings_removed = removeRetiredPresentationSettings(&root.object);
     var application = try switch (mutation) {
         .user => |patch| applyUserPatchToRoot(arena, root, patch),
@@ -1375,9 +1462,8 @@ fn applyMutationToRoot(
         ),
         .permission => |permission| applyPermissionMutationToRoot(arena, root, permission),
         .project_mcp => |project_mcp| applyProjectMcpMutationToRoot(arena, root, project_mcp),
-        .workspace_trust => |trust| applyWorkspaceTrustMutationToRoot(arena, root, trust),
     };
-    application.changed = application.changed or retired_settings_removed;
+    application.changed = application.changed or retired_settings_removed or older_removed;
     return application;
 }
 
@@ -1423,6 +1509,17 @@ fn applyUserPatchToRoot(
         application.changed = try putBool(arena, &prompt_history.object, "enabled", enabled) or application.changed;
     }
 
+    if (patch.experimental_hooks) |enabled| {
+        var experimental = if (root.object.getPtr("experimental")) |value| blk: {
+            if (value.* != .object) return error.InvalidSettingsFormat;
+            break :blk value;
+        } else blk: {
+            try root.object.put(arena, "experimental", .{ .object = .empty });
+            break :blk root.object.getPtr("experimental").?;
+        };
+        application.changed = try putBool(arena, &experimental.object, "hooks", enabled) or application.changed;
+    }
+
     if (patch.experimental_sandbox_execution) |enabled| {
         var experimental = if (root.object.getPtr("experimental")) |value| blk: {
             if (value.* != .object) return error.InvalidSettingsFormat;
@@ -1432,6 +1529,41 @@ fn applyUserPatchToRoot(
             break :blk root.object.getPtr("experimental").?;
         };
         application.changed = try putBool(arena, &experimental.object, "sandbox_execution", enabled) or application.changed;
+    }
+
+    for ([_]struct { name: []const u8, enabled: ?bool }{
+        .{ .name = "intercom", .enabled = patch.experimental_intercom },
+        .{ .name = "respond_style_short", .enabled = patch.experimental_respond_style_short },
+        .{ .name = "mods", .enabled = patch.experimental_mods },
+        .{ .name = "inline_tool_images", .enabled = patch.experimental_inline_tool_images },
+        .{ .name = "child_cooperation", .enabled = patch.experimental_child_cooperation },
+        .{ .name = "remove_env_secrets", .enabled = patch.experimental_remove_env_secrets },
+        .{ .name = "provider_usage", .enabled = patch.experimental_provider_usage },
+        .{ .name = "live_steering", .enabled = patch.experimental_live_steering },
+    }) |experiment| {
+        const enabled = experiment.enabled orelse continue;
+        var experimental = if (root.object.getPtr("experimental")) |value| blk: {
+            if (value.* != .object) return error.InvalidSettingsFormat;
+            break :blk value;
+        } else blk: {
+            try root.object.put(arena, "experimental", .{ .object = .empty });
+            break :blk root.object.getPtr("experimental").?;
+        };
+        application.changed = try putBool(arena, &experimental.object, experiment.name, enabled) or application.changed;
+    }
+
+    // The browser build has no monitor tool, so it writes no such setting.
+    if (comptime !host_target.is_wasm) {
+        if (patch.experimental_monitor) |enabled| {
+            var experimental = if (root.object.getPtr("experimental")) |value| blk: {
+                if (value.* != .object) return error.InvalidSettingsFormat;
+                break :blk value;
+            } else blk: {
+                try root.object.put(arena, "experimental", .{ .object = .empty });
+                break :blk root.object.getPtr("experimental").?;
+            };
+            application.changed = try putBool(arena, &experimental.object, "monitor", enabled) or application.changed;
+        }
     }
 
     if (patch.statusline_item) |item_patch| {
@@ -1458,12 +1590,15 @@ fn applyUserPatchToRoot(
     if (patch.sandbox_team) |value| application.changed = try putString(arena, &root.object, "sandbox_team", value) or application.changed;
     if (patch.sandbox_project) |value| application.changed = try putString(arena, &root.object, "sandbox_project", value) or application.changed;
     if (patch.auto_upgrade) |value| application.changed = try putBool(arena, &root.object, "auto_upgrade", value) or application.changed;
+    if (patch.rex_resume_rule) |value| application.changed = try putBool(arena, &root.object, "rex_resume_rule", value) or application.changed;
     if (patch.max_agent_steps) |value| application.changed = try putInteger(arena, &root.object, "max_agent_steps", value) or application.changed;
     if (patch.max_tool_result_bytes) |value| application.changed = try putInteger(arena, &root.object, "max_tool_result_bytes", value) or application.changed;
     if (patch.auto_compact_percent) |value| application.changed = try putInteger(arena, &root.object, "auto_compact_percent", value) or application.changed;
     if (patch.provider_strict) |value| application.changed = try putBool(arena, &root.object, "provider_strict", value) or application.changed;
     if (patch.context) |value| application.changed = try putBool(arena, &root.object, "context", value) or application.changed;
     if (patch.cache_warming) |value| application.changed = try putBool(arena, &root.object, "cache_warming", value) or application.changed;
+    if (patch.rex_session_rename) |value| application.changed = try putBool(arena, &root.object, "rex_session_rename", value) or application.changed;
+    if (patch.message_background) |value| application.changed = try putBool(arena, &root.object, "message_background", value) or application.changed;
     if (patch.tool_placement) |entry| {
         const placements = if (root.object.getPtr("tool_placement")) |value| blk: {
             if (value.* != .object) return error.InvalidSettingsFormat;
@@ -1478,6 +1613,64 @@ fn applyUserPatchToRoot(
     if (patch.remove) |path| application.changed = removePath(&root.object, path) or application.changed;
     try cleanupLegacyWorkspacePreferences(arena, root, patch, &application);
     return application;
+}
+
+/// Moves each setting saved under an older name, such as `statusLine`, to its
+/// current name, at the top level and in each workspace entry, so the file
+/// ends up as fx read it: a value the current group sets wins, and the older
+/// group fills the rest, except a bad switch, which fx ignored and drops here
+/// (`mergeOlderGroup`). A current value that isn't an object was ignored, so
+/// an older group replaces it.
+fn renameOlderSettings(arena: Allocator, root: *std.json.ObjectMap) !void {
+    try renameOlderSettingsIn(arena, root);
+    const workspaces = root.getPtr("workspaces") orelse return;
+    if (workspaces.* != .object) return;
+    for (workspaces.object.values()) |*entry| {
+        if (entry.* == .object) try renameOlderSettingsIn(arena, &entry.object);
+    }
+}
+
+fn renameOlderSettingsIn(arena: Allocator, object: *std.json.ObjectMap) !void {
+    for (settings_keys.keys) |key| {
+        const current = key.renamedTo() orelse continue;
+        const older = (object.fetchOrderedRemove(key.name) orelse continue).value;
+        const kept = object.getPtr(current);
+        if (older != .object) {
+            if (kept == null) try object.put(arena, current, older);
+            continue;
+        }
+        if (kept) |value| {
+            if (value.* == .object) {
+                try mergeOlderGroup(arena, key, older.object, &value.object);
+                continue;
+            }
+        }
+        var group: std.json.ObjectMap = .empty;
+        try mergeOlderGroup(arena, key, older.object, &group);
+        // A group left with nothing is not written.
+        if (group.count() == 0) continue;
+        if (kept) |value| {
+            value.* = .{ .object = group };
+        } else {
+            try object.put(arena, current, .{ .object = group });
+        }
+    }
+}
+
+/// Copies each child of the older group that `group` lacks into `group`. A bad
+/// switch (`settings_keys.badOlderSwitch`) is left out: fx ignored it under
+/// the older name, and under the current name it would make fx refuse the
+/// whole file. The backup the save writes keeps it.
+fn mergeOlderGroup(arena: Allocator, key: settings_keys.Key, older: std.json.ObjectMap, group: *std.json.ObjectMap) !void {
+    var children = older.iterator();
+    while (children.next()) |child| {
+        if (group.contains(child.key_ptr.*)) continue;
+        if (settings_keys.badOlderSwitch(key, child.key_ptr.*, child.value_ptr.*)) {
+            debug_trace.logf("config", "dropping {s}.{s} while renaming {s}: not true or false", .{ key.name, child.key_ptr.*, key.name });
+            continue;
+        }
+        try group.put(arena, child.key_ptr.*, child.value_ptr.*);
+    }
 }
 
 fn removeRetiredPresentationSettings(root: *std.json.ObjectMap) bool {
@@ -1638,20 +1831,28 @@ fn cleanupLegacyWorkspacePreferences(
     }
 }
 
-/// The settings paths a patch from `fx config set` or `unset` writes that the
-/// `/settings` cleanup above doesn't already cover.
-fn configWrittenPaths(patch: UserSettingsPatch) [11]?[]const u8 {
+/// The settings paths a patch writes whose workspace copies go too, beyond the
+/// `/settings` cleanup above. `sound` copies go only for `fx config`: `/sound`
+/// keeps a workspace's sound, and its notice says that value wins there.
+fn configWrittenPaths(patch: UserSettingsPatch) [17]?[]const u8 {
+    const fx_config = patch.from_fx_config;
     return .{
+        if (fx_config and patch.notification_turn_end != null) "sound.turn_end" else null,
+        if (fx_config and patch.notification_attention_required != null) "sound.attention_required" else null,
+        if (fx_config and patch.notification_max != null) "sound.max" else null,
         if (patch.theme != null) "theme" else null,
         if (patch.sandbox_team != null) "sandbox_team" else null,
         if (patch.sandbox_project != null) "sandbox_project" else null,
         if (patch.auto_upgrade != null) "auto_upgrade" else null,
+        if (patch.rex_resume_rule != null) "rex_resume_rule" else null,
         if (patch.max_agent_steps != null) "max_agent_steps" else null,
         if (patch.max_tool_result_bytes != null) "max_tool_result_bytes" else null,
         if (patch.auto_compact_percent != null) "auto_compact_percent" else null,
         if (patch.provider_strict != null) "provider_strict" else null,
         if (patch.context != null) "context" else null,
         if (patch.cache_warming != null) "cache_warming" else null,
+        if (patch.rex_session_rename != null) "rex_session_rename" else null,
+        if (patch.message_background != null) "message_background" else null,
         patch.remove,
     };
 }
@@ -1952,16 +2153,6 @@ fn applyProjectMcpMutationToRoot(
     };
 }
 
-fn applyWorkspaceTrustMutationToRoot(
-    arena: Allocator,
-    root: *std.json.Value,
-    mutation: WorkspaceTrustMutation,
-) !PatchApplication {
-    const workspace = try workspaceObject(arena, root, mutation.workspace_root);
-    const changed = try putBool(arena, workspace, settings_keys.workspace_trusted_key, true);
-    return .{ .changed = changed };
-}
-
 fn workspaceObject(
     arena: Allocator,
     root: *std.json.Value,
@@ -2079,7 +2270,7 @@ test "configured model preference keys survive their producer frame" {
     Producer.overwrite_stack();
     var output: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer output.deinit();
-    try std.json.Stringify.value(std.json.Value{ .object = root }, .{}, &output.writer);
+    try text_utils.writeJsonCompact(std.json.Value{ .object = root }, &output.writer);
     try std.testing.expectEqualStrings("{\"models\":{\"workspace-only-connection\":\"opaque-model\"}}", output.written());
 }
 
@@ -2236,7 +2427,7 @@ fn writeJsonValue(writer: anytype, value: std.json.Value) !void {
         .bool => |boolean| try writer.writeAll(if (boolean) "true" else "false"),
         .integer => |integer| try writer.print("{d}", .{integer}),
         .float => |float| try writer.print("{d}", .{float}),
-        .string => |string| try std.json.Stringify.value(string, .{}, writer),
+        .string => |string| try text_utils.writeJsonCompact(string, writer),
         .array => |array| {
             try writer.writeByte('[');
             for (array.items, 0..) |item, index| {
@@ -2252,7 +2443,7 @@ fn writeJsonValue(writer: anytype, value: std.json.Value) !void {
             while (it.next()) |entry| {
                 if (!first) try writer.writeByte(',');
                 first = false;
-                try std.json.Stringify.value(entry.key_ptr.*, .{}, writer);
+                try text_utils.writeJsonCompact(entry.key_ptr.*, writer);
                 try writer.writeByte(':');
                 try writeJsonValue(writer, entry.value_ptr.*);
             }
@@ -2260,6 +2451,16 @@ fn writeJsonValue(writer: anytype, value: std.json.Value) !void {
         },
         .number_string => |number| try writer.writeAll(number),
     }
+}
+
+test "the settings writer keeps an explicit zero step limit, a result cap, and a tool choice" {
+    const alloc = std.testing.allocator;
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, "{\"max_agent_steps\":0,\"max_tool_result_bytes\":131072,\"first_call_tool_choice\":\"none\"}", .{});
+    defer parsed.deinit();
+
+    const json = try serializeJson(alloc, parsed.value);
+    defer alloc.free(json);
+    try std.testing.expectEqualStrings("{\"max_agent_steps\":0,\"max_tool_result_bytes\":131072,\"first_call_tool_choice\":\"none\"}\n", json);
 }
 
 fn validateCandidate(
@@ -2281,11 +2482,15 @@ fn validateCandidate(
             .local => permission.workspace_root.?,
         },
         .project_mcp => |project_mcp| project_mcp.workspace_root,
-        .workspace_trust => |trust| trust.workspace_root,
     };
     const workspace_may_be_absent = switch (mutation) {
         .workspace_directory => |workspace| workspace.patch != .add,
-        .project_mcp => |project_mcp| project_mcp.action == .reset,
+        // An action that only takes choices away can leave the workspace entry empty, and an empty entry is removed
+        // (removeWorkspaceIfEmpty), so its absence is the valid result.
+        .project_mcp => |project_mcp| switch (project_mcp.action) {
+            .reset, .revoke_all => true,
+            .approve, .reject, .approve_all => false,
+        },
         else => false,
     };
     const workspaces = parsed.value.object.get("workspaces") orelse {
@@ -2379,20 +2584,9 @@ fn validateKnownSettingsObject(
         _ = context_limits.parseJsonObject(value) catch return error.InvalidSettingsFormat;
     }
     if (object.get("provider_order")) |value| {
-        // An empty array explicitly clears an inherited routing list.
-        if (value != .array or value.array.items.len > max_provider_order_entries) {
-            return error.InvalidSettingsFormat;
-        }
-        for (value.array.items, 0..) |item, index| {
-            if (item != .string or !validateProviderSlug(item.string)) return error.InvalidSettingsFormat;
-            for (value.array.items[0..index]) |previous| {
-                if (previous == .string and std.mem.eql(u8, item.string, previous.string)) {
-                    return error.InvalidSettingsFormat;
-                }
-            }
-        }
+        if (!provider_order.checkJson(value)) return error.InvalidSettingsFormat;
     }
-    inline for (&.{ "context", "fast_mode", "ultrafast_mode", "auto_upgrade", "slash_menu_categories", "yolo_acknowledged", "provider_strict" }) |key| {
+    inline for (&.{ "context", "fast_mode", "ultrafast_mode", "auto_upgrade", "rex_resume_rule", "slash_menu_categories", "yolo_acknowledged", "provider_strict" }) |key| {
         if (object.get(key)) |value| {
             if (value != .bool) return error.InvalidSettingsFormat;
         }
@@ -2634,6 +2828,7 @@ test "user patch writes user preferences at top level" {
         .statusline_item = .{ .item = .context, .enabled = true },
         .notification_turn_end = true,
         .notification_attention_required = false,
+        .experimental_hooks = true,
     });
     defer outcome.deinit(alloc);
 
@@ -2654,6 +2849,7 @@ test "user patch writes user preferences at top level" {
     try std.testing.expect(std.mem.find(u8, bytes, "\"prompt_history\":{\"enabled\":false}") != null);
     try std.testing.expect(std.mem.find(u8, bytes, "\"status_line\":{\"context\":true}") != null);
     try std.testing.expect(std.mem.find(u8, bytes, "\"sound\":{\"turn_end\":true,\"attention_required\":false}") != null);
+    try std.testing.expect(std.mem.find(u8, bytes, "\"experimental\":{\"hooks\":true}") != null);
     try std.testing.expect(std.mem.find(u8, bytes, "statusLine") == null);
     try std.testing.expect(std.mem.find(u8, bytes, "notifications") == null);
     try std.testing.expect(std.mem.find(u8, bytes, "\"future\":{\"nested\":7}") != null);
@@ -2731,7 +2927,7 @@ test "workspace statusline patch writes globally and preserves nested leaf" {
     try std.testing.expectEqual(@as(i64, 8), nested_statusline.get("future").?.integer);
 }
 
-test "saving replaces a stray status_line value and leaves an old notifications group alone" {
+test "saving a renamed group replaces a stray value fx ignored under its current name" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -2753,10 +2949,200 @@ test "saving replaces a stray status_line value and leaves an old notifications 
     var parsed = try std.json.parseFromSlice(std.json.Value, alloc, bytes, .{});
     defer parsed.deinit();
     const sound = parsed.value.object.get("sound").?.object;
-    try std.testing.expect(sound.get("max") == null);
+    try std.testing.expect(sound.get("max").?.bool);
     try std.testing.expect(!sound.get("turn_end").?.bool);
     try std.testing.expect(parsed.value.object.get("status_line").?.object.get("context").?.bool);
-    try std.testing.expect(parsed.value.object.get("notifications") != null);
+    try std.testing.expect(parsed.value.object.get("notifications") == null);
+}
+
+test "a save drops an older group's bad switch, so the renamed file still loads" {
+    const alloc = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    var root = try std.json.parseFromSliceLeaky(
+        std.json.Value,
+        arena.allocator(),
+        "{\"statusLine\":{\"context\":\"yes\",\"session\":true,\"future\":1},\"notifications\":{\"max\":1}," ++
+            "\"workspaces\":{\"/w\":{\"status_line\":{\"session\":false},\"statusLine\":{\"session\":7,\"context\":[]}}}}",
+        .{},
+    );
+    const application = try applyMutationToRoot(arena.allocator(), &root, .{ .user = .{ .fast_mode = true } });
+    try std.testing.expect(application.changed);
+    try std.testing.expect(!root.object.contains("statusLine") and !root.object.contains("notifications"));
+    // The bad switch is dropped; a good one and a child fx doesn't know stay.
+    const status = root.object.get("status_line").?.object;
+    try std.testing.expect(!status.contains("context"));
+    try std.testing.expect(status.get("session").?.bool);
+    try std.testing.expectEqual(@as(i64, 1), status.get("future").?.integer);
+    // A group left with nothing is not written.
+    try std.testing.expect(!root.object.contains("sound"));
+    // In a workspace entry, the current value wins and the bad one is dropped.
+    const workspace = root.object.get("workspaces").?.object.get("/w").?.object;
+    try std.testing.expect(!workspace.contains("statusLine"));
+    try std.testing.expectEqual(@as(usize, 1), workspace.get("status_line").?.object.count());
+    try std.testing.expect(!workspace.get("status_line").?.object.get("session").?.bool);
+}
+
+test "every save writes renamed settings under their current names, and the current value wins" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx");
+    const original =
+        "{\"statusLine\":{\"context\":false,\"session\":true,\"future\":1},\"status_line\":{\"context\":true}," ++
+        "\"notifications\":{\"max\":true},\"workspaces\":{\"/w\":{\"notifications\":{\"turn_end\":true},\"sound\":{\"max\":false}}}}\n";
+    try writeStoreFixture(tmp.dir, "home/.fx/settings.json", original);
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home);
+    var store = try Store.initFromHome(alloc, home, .writable);
+    defer store.deinit(alloc);
+
+    // A save that changes nothing else writes nothing, so reading never
+    // rewrites the file.
+    var unchanged = try store.applyUserPatch(alloc, .{ .remove = "theme" });
+    defer unchanged.deinit(alloc);
+    try std.testing.expect(unchanged == .unchanged);
+    const untouched = try store.readPrimaryForTest(alloc);
+    defer alloc.free(untouched);
+    try std.testing.expectEqualStrings(original, untouched);
+
+    // A save that touches neither group still renames both.
+    var outcome = try store.applyUserPatch(alloc, .{ .fast_mode = true });
+    defer outcome.deinit(alloc);
+    try std.testing.expect(outcome == .committed);
+    const bytes = try store.readPrimaryForTest(alloc);
+    defer alloc.free(bytes);
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, bytes, .{});
+    defer parsed.deinit();
+    const root = parsed.value.object;
+    try std.testing.expect(root.get("statusLine") == null and root.get("notifications") == null);
+    const status = root.get("status_line").?.object;
+    try std.testing.expect(status.get("context").?.bool);
+    try std.testing.expect(status.get("session").?.bool);
+    try std.testing.expectEqual(@as(i64, 1), status.get("future").?.integer);
+    try std.testing.expect(root.get("sound").?.object.get("max").?.bool);
+    const workspace = root.get("workspaces").?.object.get("/w").?.object;
+    try std.testing.expect(workspace.get("notifications") == null);
+    try std.testing.expect(workspace.get("sound").?.object.get("turn_end").?.bool);
+    try std.testing.expect(!workspace.get("sound").?.object.get("max").?.bool);
+
+    // The backup holds the file as it was, old names and all.
+    const backup_path = (try store.newestValidBackupPath(alloc)).?;
+    defer alloc.free(backup_path);
+    var backup_file = try std.Io.Dir.openFileAbsolute(io_mod.getIo(), backup_path, .{});
+    defer backup_file.close(io_mod.getIo());
+    const backup = try io_mod.readFileToEnd(alloc, &backup_file, 1 << 20);
+    defer alloc.free(backup);
+    try std.testing.expectEqualStrings(original, backup);
+}
+
+test "removing a renamed setting's value also clears it from the older group" {
+    const alloc = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    var root = try std.json.parseFromSliceLeaky(
+        std.json.Value,
+        arena.allocator(),
+        "{\"statusLine\":{\"context\":true,\"session\":true},\"notifications\":7}",
+        .{},
+    );
+    const application = try applyMutationToRoot(arena.allocator(), &root, .{ .user = .{ .remove = "status_line.context" } });
+    try std.testing.expect(application.changed);
+    try std.testing.expect(!root.object.contains("statusLine") and !root.object.contains("notifications"));
+    const status = root.object.get("status_line").?.object;
+    try std.testing.expect(!status.contains("context") and status.get("session").?.bool);
+    // A stray older value that fx ignored keeps being ignored under the
+    // current name.
+    try std.testing.expectEqual(@as(i64, 7), root.object.get("sound").?.integer);
+}
+
+test "removing a setting saved only as a bad older switch clears it and is a change" {
+    const alloc = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    var root = try std.json.parseFromSliceLeaky(
+        std.json.Value,
+        arena.allocator(),
+        "{\"statusLine\":{\"context\":\"yes\"},\"workspaces\":{\"/w\":{\"statusLine\":{\"context\":1},\"fast_mode\":true}}}",
+        .{},
+    );
+    const child = try applyMutationToRoot(arena.allocator(), &root, .{ .user = .{ .remove = "status_line.context" } });
+    try std.testing.expect(child.changed);
+    try std.testing.expect(!root.object.contains("statusLine") and !root.object.contains("status_line"));
+    const workspace = root.object.get("workspaces").?.object.get("/w").?.object;
+    try std.testing.expectEqual(@as(usize, 1), workspace.count());
+    try std.testing.expect(workspace.get("fast_mode").?.bool);
+
+    var only_workspace = try std.json.parseFromSliceLeaky(
+        std.json.Value,
+        arena.allocator(),
+        "{\"workspaces\":{\"/v\":{\"notifications\":{\"max\":\"on\"}}}}",
+        .{},
+    );
+    const group = try applyMutationToRoot(arena.allocator(), &only_workspace, .{ .user = .{ .remove = "sound" } });
+    try std.testing.expect(group.changed);
+    try std.testing.expect(only_workspace.object.get("workspaces").?.object.get("/v") == null);
+}
+
+test "a /sound save keeps a workspace's sound, which still wins there" {
+    const alloc = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    var root = try std.json.parseFromSliceLeaky(
+        std.json.Value,
+        arena.allocator(),
+        "{\"workspaces\":{\"/w\":{\"sound\":{\"max\":true,\"turn_end\":true}},\"/v\":{\"notifications\":{\"max\":true}}}}",
+        .{},
+    );
+    // The patch `/sound off` saves (`app_commands.applySoundLevelNow`).
+    const application = try applyMutationToRoot(arena.allocator(), &root, .{ .user = .{
+        .notification_turn_end = false,
+        .notification_attention_required = false,
+        .notification_max = false,
+    } });
+    try std.testing.expect(application.changed);
+    const workspaces = root.object.get("workspaces").?.object;
+    const kept = workspaces.get("/w").?.object.get("sound").?.object;
+    try std.testing.expect(kept.get("max").?.bool and kept.get("turn_end").?.bool);
+    try std.testing.expect(workspaces.get("/v").?.object.get("sound").?.object.get("max").?.bool);
+}
+
+test "an fx config save removes the workspace copies of the sound switch it writes" {
+    const alloc = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    var root = try std.json.parseFromSliceLeaky(
+        std.json.Value,
+        arena.allocator(),
+        "{\"workspaces\":{\"/w\":{\"sound\":{\"max\":true,\"turn_end\":true}},\"/v\":{\"notifications\":{\"max\":true}}}}",
+        .{},
+    );
+    const application = try applyMutationToRoot(arena.allocator(), &root, .{ .user = .{ .notification_max = false, .from_fx_config = true } });
+    try std.testing.expect(application.changed);
+    try std.testing.expect(!root.object.get("sound").?.object.get("max").?.bool);
+    const workspaces = root.object.get("workspaces").?.object;
+    const kept = workspaces.get("/w").?.object.get("sound").?.object;
+    try std.testing.expect(!kept.contains("max") and kept.get("turn_end").?.bool);
+    try std.testing.expect(workspaces.get("/v") == null);
+}
+
+test "the store removes a setting named by its older path" {
+    const alloc = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const patch: UserSettingsPatch = .{ .remove = "statusLine.context" };
+    try validateUserPatch(patch);
+    var root = try std.json.parseFromSliceLeaky(
+        std.json.Value,
+        arena.allocator(),
+        "{\"statusLine\":{\"context\":true,\"session\":true},\"workspaces\":{\"/w\":{\"status_line\":{\"context\":false}}}}",
+        .{},
+    );
+    const application = try applyMutationToRoot(arena.allocator(), &root, .{ .user = patch });
+    try std.testing.expect(application.changed);
+    const status = root.object.get("status_line").?.object;
+    try std.testing.expect(!status.contains("context") and status.get("session").?.bool);
+    try std.testing.expect(root.object.get("workspaces").?.object.get("/w") == null);
 }
 
 test "durable validation rejects malformed workspace statusline" {
@@ -2822,6 +3208,145 @@ test "notification user patch preserves sibling fields and valid workspace overr
     try std.testing.expectEqual(false, workspace_sound.get("turn_end").?.bool);
     try std.testing.expectEqual(false, workspace_sound.get("attention_required").?.bool);
     try std.testing.expectEqual(@as(i64, 8), workspace_sound.get("future").?.integer);
+}
+
+test "experimental user patch writes the switch and removes it on unset" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx");
+    try writeStoreFixture(tmp.dir, "home/.fx/settings.json", "{\"experimental\":{\"future\":1}}\n");
+
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home);
+    var store = try Store.initFromHome(alloc, home, .writable);
+    defer store.deinit(alloc);
+
+    var outcome = try store.applyUserPatch(alloc, .{ .experimental_hooks = true });
+    defer outcome.deinit(alloc);
+    try std.testing.expect(outcome == .committed);
+    try std.testing.expectEqual(@as(usize, 0), outcome.committed.cleanup.fields_removed);
+
+    const bytes = try store.readPrimaryForTest(alloc);
+    defer alloc.free(bytes);
+    const parsed = try std.json.parseFromSlice(std.json.Value, alloc, bytes, .{});
+    defer parsed.deinit();
+    const experimental = parsed.value.object.get("experimental").?.object;
+    try std.testing.expectEqual(true, experimental.get("hooks").?.bool);
+    try std.testing.expectEqual(@as(i64, 1), experimental.get("future").?.integer);
+
+    var removed = try store.applyUserPatch(alloc, .{ .remove = "experimental.hooks" });
+    defer removed.deinit(alloc);
+    try std.testing.expect(removed == .committed);
+
+    const after = try store.readPrimaryForTest(alloc);
+    defer alloc.free(after);
+    const after_parsed = try std.json.parseFromSlice(std.json.Value, alloc, after, .{});
+    defer after_parsed.deinit();
+    const after_experimental = after_parsed.value.object.get("experimental").?.object;
+    try std.testing.expect(after_experimental.get("hooks") == null);
+    try std.testing.expectEqual(@as(i64, 1), after_experimental.get("future").?.integer);
+}
+
+test "experimental.respond_style_short user patch writes the boolean and removes it on unset" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx");
+    try writeStoreFixture(tmp.dir, "home/.fx/settings.json", "{\"experimental\":{\"future\":1}}\n");
+
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home);
+    var store = try Store.initFromHome(alloc, home, .writable);
+    defer store.deinit(alloc);
+
+    var outcome = try store.applyUserPatch(alloc, .{ .experimental_respond_style_short = true });
+    defer outcome.deinit(alloc);
+    try std.testing.expect(outcome == .committed);
+
+    const bytes = try store.readPrimaryForTest(alloc);
+    defer alloc.free(bytes);
+    const parsed = try std.json.parseFromSlice(std.json.Value, alloc, bytes, .{});
+    defer parsed.deinit();
+    const experimental = parsed.value.object.get("experimental").?.object;
+    try std.testing.expectEqual(true, experimental.get("respond_style_short").?.bool);
+    try std.testing.expectEqual(@as(i64, 1), experimental.get("future").?.integer);
+
+    var removed = try store.applyUserPatch(alloc, .{ .remove = "experimental.respond_style_short" });
+    defer removed.deinit(alloc);
+    try std.testing.expect(removed == .committed);
+
+    const after = try store.readPrimaryForTest(alloc);
+    defer alloc.free(after);
+    const after_parsed = try std.json.parseFromSlice(std.json.Value, alloc, after, .{});
+    defer after_parsed.deinit();
+    const after_experimental = after_parsed.value.object.get("experimental").?.object;
+    try std.testing.expect(after_experimental.get("respond_style_short") == null);
+    try std.testing.expectEqual(@as(i64, 1), after_experimental.get("future").?.integer);
+}
+
+test "experimental.intercom is saved as a JSON boolean and keeps every other setting" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx");
+    try writeStoreFixture(tmp.dir, "home/.fx/settings.json", "{\"theme\":\"light\",\"experimental\":{\"monitor\":true}}\n");
+
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home);
+    var store = try Store.initFromHome(alloc, home, .writable);
+    defer store.deinit(alloc);
+
+    for ([_]bool{ true, false }) |enabled| {
+        var outcome = try store.applyUserPatch(alloc, .{ .experimental_intercom = enabled });
+        defer outcome.deinit(alloc);
+        try std.testing.expect(outcome == .committed);
+
+        const bytes = try store.readPrimaryForTest(alloc);
+        defer alloc.free(bytes);
+        const parsed = try std.json.parseFromSlice(std.json.Value, alloc, bytes, .{});
+        defer parsed.deinit();
+        try std.testing.expectEqualStrings("light", parsed.value.object.get("theme").?.string);
+        const experimental = parsed.value.object.get("experimental").?.object;
+        try std.testing.expectEqual(enabled, experimental.get("intercom").?.bool);
+        try std.testing.expectEqual(true, experimental.get("monitor").?.bool);
+    }
+}
+
+test "the secret experiment switches are written and unset in the experimental group" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx");
+    try writeStoreFixture(tmp.dir, "home/.fx/settings.json", "{\"experimental\":{\"hooks\":true}}\n");
+
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home);
+    var store = try Store.initFromHome(alloc, home, .writable);
+    defer store.deinit(alloc);
+
+    var outcome = try store.applyUserPatch(alloc, .{ .experimental_mods = true });
+    defer outcome.deinit(alloc);
+    try std.testing.expect(outcome == .committed);
+
+    const bytes = try store.readPrimaryForTest(alloc);
+    defer alloc.free(bytes);
+    const parsed = try std.json.parseFromSlice(std.json.Value, alloc, bytes, .{});
+    defer parsed.deinit();
+    const experimental = parsed.value.object.get("experimental").?.object;
+    try std.testing.expectEqual(true, experimental.get("mods").?.bool);
+    try std.testing.expectEqual(true, experimental.get("hooks").?.bool);
+
+    var removed = try store.applyUserPatch(alloc, .{ .remove = "experimental.mods" });
+    defer removed.deinit(alloc);
+    try std.testing.expect(removed == .committed);
+
+    const after = try store.readPrimaryForTest(alloc);
+    defer alloc.free(after);
+    const after_parsed = try std.json.parseFromSlice(std.json.Value, alloc, after, .{});
+    defer after_parsed.deinit();
+    const after_experimental = after_parsed.value.object.get("experimental").?.object;
+    try std.testing.expect(after_experimental.get("mods") == null);
 }
 
 test "user patch snapshots and removes legacy workspace copies" {
@@ -4096,43 +4621,6 @@ test "workspace directory mutations compose against the latest settings state" {
     try std.testing.expect(std.mem.find(u8, empty_cleared, "\"/other\":{\"sandbox\":\"none\"}") != null);
 }
 
-test "a workspace trust grant marks only that folder and keeps the rest" {
-    const alloc = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    try tmp.dir.createDirPath(std.testing.io, "home/.fx");
-    try writeStoreFixture(
-        tmp.dir,
-        "home/.fx/settings.json",
-        "{\"model\":\"user/model\",\"workspaces\":{\"/a\":{\"additional_directories\":[\"/x\"]}}}\n",
-    );
-
-    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
-    defer alloc.free(home);
-    var store = try Store.initFromHome(alloc, home, .writable);
-    defer store.deinit(alloc);
-
-    var granted = try store.applyWorkspaceTrustMutation(alloc, .{ .workspace_root = "/b" });
-    defer granted.deinit(alloc);
-    try std.testing.expect(granted == .committed);
-    const composed = try store.readPrimaryForTest(alloc);
-    defer alloc.free(composed);
-    try std.testing.expect(std.mem.find(u8, composed, "\"/b\":{\"trusted\":true}") != null);
-    try std.testing.expect(std.mem.find(u8, composed, "\"/a\":{\"additional_directories\":[\"/x\"]}") != null);
-    try std.testing.expect(std.mem.find(u8, composed, "\"model\":\"user/model\"") != null);
-
-    var again = try store.applyWorkspaceTrustMutation(alloc, .{ .workspace_root = "/b" });
-    defer again.deinit(alloc);
-    try std.testing.expect(again == .unchanged);
-
-    var both = try store.applyWorkspaceTrustMutation(alloc, .{ .workspace_root = "/a" });
-    defer both.deinit(alloc);
-    try std.testing.expect(both == .committed);
-    const after = try store.readPrimaryForTest(alloc);
-    defer alloc.free(after);
-    try std.testing.expect(std.mem.find(u8, after, "\"/a\":{\"additional_directories\":[\"/x\"],\"trusted\":true}") != null);
-}
-
 test "workspace directory clear removes the final empty workspace" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -4624,11 +5112,11 @@ test "workspace directory capacity compaction uses observed source identities" {
     var fixture: std.Io.Writer.Allocating = .init(alloc);
     defer fixture.deinit();
     try fixture.writer.writeAll("{\"workspaces\":{");
-    try std.json.Stringify.value(primary, .{}, &fixture.writer);
+    try text_utils.writeJsonCompact(primary, &fixture.writer);
     try fixture.writer.writeAll(":{\"additional_directories\":[");
     for (aliases, 0..) |alias, index| {
         if (index > 0) try fixture.writer.writeByte(',');
-        try std.json.Stringify.value(alias, .{}, &fixture.writer);
+        try text_utils.writeJsonCompact(alias, &fixture.writer);
     }
     try fixture.writer.writeAll("]}}}\n");
     try writeStoreFixture(tmp.dir, "home/.fx/settings.json", fixture.written());
@@ -4696,11 +5184,11 @@ test "workspace directory add compacts saved aliases before applying effective c
     var fixture: std.Io.Writer.Allocating = .init(alloc);
     defer fixture.deinit();
     try fixture.writer.writeAll("{\"workspaces\":{");
-    try std.json.Stringify.value(primary, .{}, &fixture.writer);
+    try text_utils.writeJsonCompact(primary, &fixture.writer);
     try fixture.writer.writeAll(":{\"additional_directories\":[");
     for (aliases, 0..) |alias, index| {
         if (index > 0) try fixture.writer.writeByte(',');
-        try std.json.Stringify.value(alias, .{}, &fixture.writer);
+        try text_utils.writeJsonCompact(alias, &fixture.writer);
     }
     try fixture.writer.writeAll("]}}}\n");
     try writeStoreFixture(tmp.dir, "home/.fx/settings.json", fixture.written());

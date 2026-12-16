@@ -30,14 +30,15 @@ pub fn setupPrompt(alloc: std.mem.Allocator, ctx: SetupPromptContext) std.mem.Al
     defer alloc.free(bin);
     const team_value = text_utils.terminalSafe(ctx.sandbox_team orelse "not set");
     const project_value = text_utils.terminalSafe(ctx.sandbox_project orelse "not set");
-    var last_buf: [512]u8 = undefined;
-    const last_text: []const u8 = if (ctx.last_destination) |dest|
-        std.mem.print(&last_buf, "{f} / {f}", .{
+    const owned_last_text: ?[]u8 = if (ctx.last_destination) |dest|
+        try alloc.print("{f} / {f}", .{
             text_utils.terminalSafe(dest.team_slug),
             text_utils.terminalSafe(dest.project_name),
-        }) catch "none yet"
+        })
     else
-        "none yet";
+        null;
+    defer if (owned_last_text) |owned| alloc.free(owned);
+    const last_text: []const u8 = owned_last_text orelse "none yet";
 
     return alloc.print(
         \\Help me choose where fx runs remote shell commands: the Vercel team and project of fx's remote runner.
@@ -165,4 +166,19 @@ test "setupPrompt quotes an fx path that a shell would split" {
     defer alloc.free(prompt);
     try std.testing.expect(std.mem.find(u8, prompt, "`'/Users/example/My Tools/fx' config set sandbox_team <slug>`") != null);
     try std.testing.expect(std.mem.find(u8, prompt, "`'/Users/example/My Tools/fx' config unset sandbox_project`") != null);
+}
+
+test "setupPrompt keeps 256-byte team_slug and 256-byte project_name in last destination" {
+    const alloc = std.testing.allocator;
+    const team_slug = @as([256]u8, @splat('t'));
+    const project_name = @as([256]u8, @splat('p'));
+    const prompt = try setupPrompt(alloc, .{
+        .fx_bin = "/opt/fx/bin/fx",
+        .last_destination = .{ .team_slug = &team_slug, .project_name = &project_name },
+    });
+    defer alloc.free(prompt);
+    const expected = try alloc.print("Last destination used: {s} / {s}", .{ &team_slug, &project_name });
+    defer alloc.free(expected);
+    try std.testing.expect(std.mem.find(u8, prompt, expected) != null);
+    try std.testing.expect(std.mem.find(u8, prompt, "Last destination used: none yet") == null);
 }

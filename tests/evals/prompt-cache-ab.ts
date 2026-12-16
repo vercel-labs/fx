@@ -10,6 +10,9 @@
  *
  * - prefix breaks: agent requests that do not repeat the previous one byte for
  *   byte before adding to it, so the provider cannot reuse its cache;
+ * - tool and setting changes: agent requests whose tool definitions or other
+ *   request fields, such as reasoning, differ from the previous one's, a risk
+ *   to reuse that is counted apart from the breaks;
  * - new tokens (uncached input plus cache writes) and cache reads;
  * - whether the answers are right for the scenario.
  *
@@ -22,9 +25,18 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { requireAbsoluteExecutableBinary } from "./agent-quality-ab";
-import { fxChildEnv } from "./eval-helpers";
+import {
+  awaitBoundedPending,
+  DEFAULT_PROXY_FLUSH_TIMEOUT_MS,
+  fxChildEnv,
+  parseStreamToolCalls,
+  plainEnv,
+  tapTextStream,
+  type ResponseToolCall,
+} from "./eval-helpers";
 
 export const DEFAULT_UPSTREAM = "https://ai-gateway.vercel.sh";
+export const DEFAULT_FLUSH_TIMEOUT_MS = DEFAULT_PROXY_FLUSH_TIMEOUT_MS;
 
 export interface RecordedRequest {
   seq: number;
@@ -32,12 +44,46 @@ export interface RecordedRequest {
   /** The parsed JSON body of a POST, or null. */
   body: unknown;
   usage: StreamUsage | null;
+  /** The tool calls of the response, as the model streamed them. */
+  responseCalls?: ResponseToolCall[];
 }
 
+/**
+ * The input token counts a stream's `finish` part reported. A count it left
+ * out is null, never 0, so a missing counter never reads as a cache miss.
+ */
 export interface StreamUsage {
-  noCache: number;
-  cacheRead: number;
-  cacheWrite: number;
+  total: number | null;
+  noCache: number | null;
+  cacheRead: number | null;
+  cacheWrite: number | null;
+}
+
+/** A token count as fx's own Gateway parser takes one: a non-negative integer. Anything else is unknown. */
+export function reportedCount(value: unknown): number | null {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : null;
+}
+
+/** The sum of `counts`, or null when one of them is unknown. */
+export function sumOrUnknown(counts: Array<number | null>): number | null {
+  let sum = 0;
+  for (const count of counts) {
+    if (count === null) return null;
+    sum += count;
+  }
+  return sum;
+}
+
+/** Uncached input plus cache writes, or the total less cache reads; null when the counts cannot tell. */
+export function newTokensOf(usage: StreamUsage): number | null {
+  if (usage.noCache !== null && usage.cacheWrite !== null) return usage.noCache + usage.cacheWrite;
+  if (usage.total !== null && usage.cacheRead !== null) return usage.total - usage.cacheRead;
+  return null;
+}
+
+/** All input tokens: the reported total, or the sum of its parts. */
+export function inputTotalOf(usage: StreamUsage): number | null {
+  return usage.total ?? sumOrUnknown([usage.noCache, usage.cacheRead, usage.cacheWrite]);
 }
 
 interface PromptMessage {
@@ -45,11 +91,26 @@ interface PromptMessage {
   content: unknown;
 }
 
+/**
+ * The tools of auto mode's safety reviewer. Each review request offers one of
+ * them alone (src/core/permissions/auto_classifier.zig `ToolOffer`).
+ */
+const REVIEWER_TOOLS = new Set(["permission_decision", "read_prior_result"]);
+
+/** Whether a request's `tools` are the safety reviewer's. */
+export function offersReviewerTool(tools: unknown[]): boolean {
+  return tools.some((tool) => {
+    const name = (tool as { name?: unknown } | null)?.name;
+    return typeof name === "string" && REVIEWER_TOOLS.has(name);
+  });
+}
+
 /** An agent request: one with tools and a prompt, not a title or reviewer request. */
 export function agentPrompt(body: unknown): PromptMessage[] | null {
   if (!body || typeof body !== "object") return null;
   const { prompt, tools } = body as { prompt?: unknown; tools?: unknown };
   if (!Array.isArray(prompt) || !Array.isArray(tools) || tools.length === 0) return null;
+  if (offersReviewerTool(tools)) return null;
   return prompt as PromptMessage[];
 }
 
@@ -72,7 +133,65 @@ export function prefixBreaks(prompts: PromptMessage[][]): Array<{ from: number; 
   return breaks;
 }
 
-/** The usage the stream's `finish` part reports, or null. */
+export interface RequestChange {
+  from: number;
+  to: number;
+  why: string;
+}
+
+type RequestBody = Record<string, unknown>;
+
+function differs(a: unknown, b: unknown): boolean {
+  return JSON.stringify(a) !== JSON.stringify(b);
+}
+
+function toolsByName(tools: unknown): Map<string, string> {
+  const byName = new Map<string, string>();
+  (Array.isArray(tools) ? tools : []).forEach((tool, index) => byName.set(String(tool?.name ?? index), JSON.stringify(tool)));
+  return byName;
+}
+
+/**
+ * Pairs of consecutive agent requests whose tool definitions differ. A
+ * provider can cache the tools ahead of the messages, so this is a risk to
+ * reuse even when the messages extend the previous request; it is not a
+ * measured miss.
+ */
+export function toolChanges(bodies: RequestBody[]): RequestChange[] {
+  const changes: RequestChange[] = [];
+  for (let i = 1; i < bodies.length; i++) {
+    if (!differs(bodies[i - 1].tools, bodies[i].tools)) continue;
+    const prev = toolsByName(bodies[i - 1].tools);
+    const next = toolsByName(bodies[i].tools);
+    const parts: string[] = [];
+    for (const [name, tool] of next) {
+      if (!prev.has(name)) parts.push(`${name} added`);
+      else if (prev.get(name) !== tool) parts.push(`${name} differs`);
+    }
+    for (const name of prev.keys()) if (!next.has(name)) parts.push(`${name} removed`);
+    changes.push({ from: i - 1, to: i, why: parts.length > 0 ? parts.join(", ") : "order differs" });
+  }
+  return changes;
+}
+
+/**
+ * Pairs of consecutive agent requests whose other fields differ, such as
+ * `reasoning` or `providerOptions`: also a risk to reuse, not a measured miss.
+ */
+export function settingChanges(bodies: RequestBody[]): RequestChange[] {
+  const changes: RequestChange[] = [];
+  for (let i = 1; i < bodies.length; i++) {
+    const { prompt: _prevPrompt, tools: _prevTools, ...prev } = bodies[i - 1];
+    const { prompt: _nextPrompt, tools: _nextTools, ...next } = bodies[i];
+    if (!differs(prev, next)) continue;
+    const fields = [...new Set([...Object.keys(prev), ...Object.keys(next)])].filter((key) => differs(prev[key], next[key]));
+    const why = fields.length === 0 ? "field order differs" : `${fields.join(", ")} ${fields.length === 1 ? "differs" : "differ"}`;
+    changes.push({ from: i - 1, to: i, why });
+  }
+  return changes;
+}
+
+/** The usage the stream's last `finish` part reports, or null when it reports no input count. */
 export function parseStreamUsage(stream: string): StreamUsage | null {
   let usage: StreamUsage | null = null;
   for (const line of stream.split("\n")) {
@@ -80,25 +199,38 @@ export function parseStreamUsage(stream: string): StreamUsage | null {
     try {
       const part = JSON.parse(line.slice(6));
       if (part.type !== "finish") continue;
-      const input = part.usage?.inputTokens ?? {};
-      const cacheRead = Number(input.cacheRead ?? 0);
-      const cacheWrite = Number(input.cacheWrite ?? 0);
-      const noCache = Number(input.noCache ?? Math.max(0, Number(input.total ?? 0) - cacheRead - cacheWrite));
-      usage = { noCache, cacheRead, cacheWrite };
+      usage = inputUsage(part.usage?.inputTokens);
     } catch {}
   }
   return usage;
 }
 
+function inputUsage(input: unknown): StreamUsage | null {
+  if (!input || typeof input !== "object") return null;
+  const counts = input as Record<string, unknown>;
+  const usage: StreamUsage = {
+    total: reportedCount(counts.total),
+    noCache: reportedCount(counts.noCache),
+    cacheRead: reportedCount(counts.cacheRead),
+    cacheWrite: reportedCount(counts.cacheWrite),
+  };
+  return Object.values(usage).every((count) => count === null) ? null : usage;
+}
+
 export interface RecordingProxy {
   url: string;
   requests: RecordedRequest[];
+  /** Resolves once every started response stream has finished recording usage, or after `timeoutMs`. */
+  flush(timeoutMs?: number): Promise<void>;
   stop(): void;
 }
 
 /** A reverse proxy on localhost that forwards to `upstream` and records. */
 export function startRecordingProxy(upstream = DEFAULT_UPSTREAM): RecordingProxy {
   const requests: RecordedRequest[] = [];
+  const pending: Promise<void>[] = [];
+  const upstreamAbort = new AbortController();
+  let openStreams = 0;
   const server = Bun.serve({
     hostname: "127.0.0.1",
     port: 0,
@@ -115,18 +247,43 @@ export function startRecordingProxy(upstream = DEFAULT_UPSTREAM): RecordingProxy
         } catch {}
       }
       requests.push(record);
-      const response = await fetch(upstream + url.pathname + url.search, { method: req.method, headers, body: raw });
+      const response = await fetch(upstream + url.pathname + url.search, {
+        method: req.method,
+        headers,
+        body: raw,
+        signal: upstreamAbort.signal,
+      });
       const outHeaders = new Headers(response.headers);
       for (const name of ["content-encoding", "content-length"]) outHeaders.delete(name);
       if (!response.body) return new Response(null, { status: response.status, headers: outHeaders });
-      const [toClient, toRecord] = response.body.tee();
-      void new Response(toRecord).text().then((text) => {
+      openStreams += 1;
+      const { stream: toClient, done } = tapTextStream(response.body, (text) => {
         record.usage = parseStreamUsage(text);
+        record.responseCalls = parseStreamToolCalls(text);
       });
+      pending.push(
+        done.finally(() => {
+          openStreams -= 1;
+        }),
+      );
       return new Response(toClient, { status: response.status, headers: outHeaders });
     },
   });
-  return { url: `http://127.0.0.1:${server.port}`, requests, stop: () => server.stop(true) };
+  return {
+    url: `http://127.0.0.1:${server.port}`,
+    requests,
+    async flush(timeoutMs = DEFAULT_FLUSH_TIMEOUT_MS) {
+      await awaitBoundedPending(pending, timeoutMs, () => {
+        if (openStreams > 0) {
+          console.error(`recording proxy: ${openStreams} response streams still open after ${timeoutMs} ms`);
+        }
+      });
+    },
+    stop: () => {
+      upstreamAbort.abort();
+      server.stop(true);
+    },
+  };
 }
 
 export const TURN1 =
@@ -174,7 +331,11 @@ function endsWithWord(text: string, word: string): boolean {
 
 const PINEAPPLE_RULES = "# Sub rules\n\nEvery reply about a file in this folder must end with the word PINEAPPLE.\n";
 
-/** Session ids of shells started before the last turn that the last turn uses again. */
+/**
+ * Session ids of shells started before the last turn that the last turn uses
+ * again: in its requests, and in its last response, whose calls ended the turn
+ * and reach no later request.
+ */
 export function staleShellReuses(run: ScenarioRun): number {
   const agent = run.requests.map((r) => agentPrompt(r.body));
   const lastStart = run.turns.at(-2)?.requestsEnd ?? 0;
@@ -185,20 +346,20 @@ export function staleShellReuses(run: ScenarioRun): number {
       for (const match of JSON.stringify(message.content).matchAll(/session_id\\?"\s*:\s*\\?"(shell-[A-Za-z0-9_-]+)/g)) ids.add(match[1]);
     }
   }
-  const lastTurn = agent.slice(lastStart).filter((p): p is PromptMessage[] => p !== null);
-  const first = lastTurn[0];
+  const lastTurn = run.requests.slice(lastStart).filter((r) => agentPrompt(r.body) !== null);
+  const first = agentPrompt(lastTurn[0]?.body);
   const last = lastTurn.at(-1);
-  if (!first || !last) return 0;
-  let reused = 0;
-  for (const message of last.slice(first.length - 1)) {
+  const lastPrompt = agentPrompt(last?.body);
+  if (!first || !last || !lastPrompt) return 0;
+  const inputs: string[] = [];
+  for (const message of lastPrompt.slice(first.length - 1)) {
     if (message.role !== "assistant" || !Array.isArray(message.content)) continue;
     for (const part of message.content as Array<{ type?: string; input?: unknown }>) {
-      if (part.type !== "tool-call") continue;
-      const input = JSON.stringify(part.input ?? "");
-      if ([...ids].some((id) => input.includes(id))) reused++;
+      if (part.type === "tool-call") inputs.push(JSON.stringify(part.input ?? ""));
     }
   }
-  return reused;
+  for (const call of last.responseCalls ?? []) inputs.push(call.inputRaw);
+  return inputs.filter((input) => [...ids].some((id) => input.includes(id))).length;
 }
 
 export const SCENARIOS: Scenario[] = [
@@ -299,7 +460,7 @@ function runAsk(
   opts: { cwd: string; env: Record<string, string | undefined>; timeoutMs: number },
 ): Promise<{ code: number | null; stdout: string }> {
   return new Promise((resolve) => {
-    const child = spawn(binary, args, { cwd: opts.cwd, env: opts.env, stdio: ["ignore", "pipe", "pipe"] });
+    const child = spawn(binary, args, { cwd: opts.cwd, env: plainEnv(opts.env), stdio: ["ignore", "pipe", "pipe"] });
     let stdout = "";
     child.stdout.on("data", (chunk: Buffer) => (stdout += chunk.toString()));
     child.stderr.resume();
@@ -347,8 +508,7 @@ export async function runScenario(
   const turn = async (prompt: string, resume: boolean, fullAccess: boolean) => {
     const args = ["ask", ...(fullAccess ? ["--full-access"] : []), "--json", ...(resume ? ["--resume", "last"] : []), "--", prompt];
     const result = await runAsk(opts.binary, args, { cwd: repo, env, timeoutMs: opts.timeoutMs });
-    // Let the proxy finish reading the last stream.
-    await Bun.sleep(500);
+    await proxy.flush();
     run.turns.push({ prompt, exit: result.code, output: finalOutput(result.stdout), requestsEnd: proxy.requests.length });
   };
   try {
@@ -372,14 +532,21 @@ export interface RunSummary {
   exitedCleanly: boolean;
   agentRequests: number;
   prefixBreaks: number;
-  newTokens: number;
-  cacheRead: number;
+  toolChanges: number;
+  settingChanges: number;
+  /** Uncached input plus cache writes; null when an agent request did not report its part. */
+  newTokens: number | null;
+  /** Cache reads; null when an agent request did not report its reads. */
+  cacheRead: number | null;
+  /** Agent requests whose stream reported no usage. */
   usageMissing: number;
   answersRight: boolean | null;
 }
 
 export function summarize(run: ScenarioRun, scenario: Scenario): RunSummary {
   const agent = run.requests.filter((r) => agentPrompt(r.body) !== null);
+  const bodies = agent.map((r) => r.body as RequestBody);
+  const usages = agent.map((r) => r.usage);
   return {
     scenario: run.scenario,
     side: run.side,
@@ -387,11 +554,46 @@ export function summarize(run: ScenarioRun, scenario: Scenario): RunSummary {
     exitedCleanly: run.turns.every((t) => t.exit === 0),
     agentRequests: agent.length,
     prefixBreaks: prefixBreaks(agent.map((r) => agentPrompt(r.body)!)).length,
-    newTokens: agent.reduce((sum, r) => sum + (r.usage ? r.usage.noCache + r.usage.cacheWrite : 0), 0),
-    cacheRead: agent.reduce((sum, r) => sum + (r.usage?.cacheRead ?? 0), 0),
-    usageMissing: agent.filter((r) => r.usage === null).length,
+    toolChanges: toolChanges(bodies).length,
+    settingChanges: settingChanges(bodies).length,
+    newTokens: sumOrUnknown(usages.map((usage) => (usage ? newTokensOf(usage) : null))),
+    cacheRead: sumOrUnknown(usages.map((usage) => usage?.cacheRead ?? null)),
+    usageMissing: usages.filter((usage) => usage === null).length,
     answersRight: scenario.check ? scenario.check(run) : null,
   };
+}
+
+/**
+ * Why the comparison of `summaries` cannot stand; empty when it can. A run
+ * on either side that did not exit cleanly, answered wrong, sent no agent
+ * request, or left a usage count unknown voids the comparison, so nothing is
+ * compared. Otherwise the candidate may not break the message prefix, change
+ * its tools, or change its request settings more often than the baseline.
+ */
+export function comparisonProblems(summaries: RunSummary[]): string[] {
+  const problems: string[] = [];
+  for (const s of summaries) {
+    const run = `${s.model} ${s.scenario} ${s.side}`;
+    if (!s.exitedCleanly) problems.push(`${run}: a turn did not exit cleanly`);
+    if (s.answersRight === false) problems.push(`${run}: the answers are wrong`);
+    if (s.agentRequests === 0) problems.push(`${run}: no agent request`);
+    if (s.usageMissing > 0) problems.push(`${run}: ${s.usageMissing} agent requests reported no usage`);
+    else if (s.cacheRead === null) problems.push(`${run}: an agent request did not report its cache reads`);
+    else if (s.newTokens === null) problems.push(`${run}: an agent request did not report its new tokens`);
+  }
+  if (problems.length > 0) return problems;
+  const counts = [
+    ["prefixBreaks", "breaks the message prefix"],
+    ["toolChanges", "changes its tools"],
+    ["settingChanges", "changes its request settings"],
+  ] as const;
+  for (const [count, what] of counts) {
+    const total = (side: string) => summaries.filter((s) => s.side === side).reduce((n, s) => n + s[count], 0);
+    if (total("candidate") > total("baseline")) {
+      problems.push(`the candidate ${what} ${total("candidate")} times, the baseline ${total("baseline")}`);
+    }
+  }
+  return problems;
 }
 
 export interface CacheAbConfig {

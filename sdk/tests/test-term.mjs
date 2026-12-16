@@ -68,10 +68,10 @@ const events = [];
 const encoded = new TextEncoder();
 let requestedModel;
 let streamStartedAt;
-let streamFinishedAt;
-let releaseFirstStream;
-const firstStreamRelease = new Promise((resolve) => {
-  releaseFirstStream = resolve;
+let firstStreamCancelledAt;
+let cancelFirstStream;
+const firstStreamCancelled = new Promise((resolve) => {
+  cancelFirstStream = resolve;
 });
 let secondRequestAt;
 let secondRequestBody;
@@ -91,6 +91,10 @@ const mockFetch = async (_url, init) => {
       },
     }), { status: 200, headers: { "content-type": "text/event-stream" } });
   }
+  // The first response never ends on its own, and this fetch ignores the
+  // abort signal: only the host's cancel of the body, once fx cut the
+  // response off for the steer and closed its stream, stops it
+  // (`sdk/wasm-runtime.js` `streamClose`).
   return new Response(new ReadableStream({
     async start(controller) {
       controller.enqueue(encoded.encode('data: {"type":"text-delta","delta":"hello"}\n\n'));
@@ -98,13 +102,12 @@ const mockFetch = async (_url, init) => {
       const interval = setInterval(() => {
         controller.enqueue(encoded.encode('data: {"type":"text-delta","delta":"."}\n\n'));
       }, 20);
-      await firstStreamRelease;
+      await firstStreamCancelled;
       clearInterval(interval);
-      controller.enqueue(encoded.encode('data: {"type":"text-delta","delta":" world"}\n\n'));
-      controller.enqueue(encoded.encode('data: {"type":"finish","finishReason":{"unified":"stop"},"usage":{"inputTokens":{"total":1},"outputTokens":{"total":2}}}\n\n'));
-      controller.enqueue(encoded.encode("data: [DONE]\n\n"));
-      controller.close();
-      streamFinishedAt = performance.now();
+    },
+    cancel() {
+      firstStreamCancelledAt = performance.now();
+      cancelFirstStream();
     },
   }), { status: 200, headers: { "content-type": "text/event-stream" } });
 };
@@ -145,7 +148,7 @@ while (streamStartedAt === undefined) {
 observeZeroTimeouts = true;
 runtime.write(liveDraft);
 while (draftVisibleAt === undefined) {
-  if (streamFinishedAt !== undefined) throw new Error("terminal did not render follow-up input while the response was active");
+  if (firstStreamCancelledAt !== undefined) throw new Error("terminal did not render follow-up input while the response was active");
   if (performance.now() >= deadline) throw new Error("timed out waiting for live follow-up input");
   await new Promise((resolve) => setTimeout(resolve, 10));
 }
@@ -160,11 +163,10 @@ while (
   if (performance.now() >= steeringDeadline) throw new Error("timed out waiting for steered fx-term response");
   await new Promise((resolve) => setTimeout(resolve, 10));
 }
-releaseFirstStream();
-while (streamFinishedAt === undefined) {
-  if (performance.now() >= steeringDeadline) throw new Error("timed out releasing held fx-term response");
-  await new Promise((resolve) => setTimeout(resolve, 10));
-}
+await Promise.race([
+  firstStreamCancelled,
+  new Promise((_, reject) => setTimeout(() => reject(new Error("terminal kept the cut-off response's body open")), 5000)),
+]);
 runtime.write("/exit\r");
 const exitCode = await Promise.race([
   runtime.exited,
@@ -180,10 +182,10 @@ if (requestedModel !== "sdk/term-model") throw new Error(`terminal prompt did no
 if (!(streamStartedAt < secondRequestAt)) throw new Error("terminal started steering before the active response");
 if (!(draftVisibleAt < steeringSubmittedAt)) throw new Error("terminal did not render the steering draft before submission");
 if (!(steeringSubmittedAt <= secondRequestAt)) throw new Error("terminal started steering before submission");
-if (!(secondRequestAt < streamFinishedAt)) throw new Error("terminal waited for the active response before steering");
+if (!(steeringSubmittedAt <= firstStreamCancelledAt)) throw new Error("terminal cut off the active response before the steer");
 if (postSubmitText.includes(`┋ ${liveDraft}`)) throw new Error("terminal exposed tool-only pending UI during immediate steering");
 if (!postSubmitText.includes(liveDraft)) throw new Error("terminal did not commit the steering user row after cutoff");
-if (!postSubmitText.includes("Thinking")) throw new Error("terminal hid activity during immediate steering");
+if (!postSubmitText.includes("Working")) throw new Error("terminal hid activity during immediate steering");
 const steeringUser = secondRequestBody.prompt?.filter((message) => message.role === "user").at(-1);
 const steeringText = steeringUser?.content?.filter((part) => part.type === "text").map((part) => part.text);
 const steeringRequest = JSON.stringify(secondRequestBody.prompt);

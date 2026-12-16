@@ -1,8 +1,8 @@
 [
   {
     "description": "The owner serves without taking the lock, so two copies of the server run (OneOwner)",
-    "old": "    /\\ owners >= 1 /\\ lock = None\n",
-    "new": "    /\\ owners >= 1\n",
+    "old": "    /\\ owners[b] >= 1 /\\ lock[b] = None\n",
+    "new": "    /\\ owners[b] >= 1\n",
     "invariant": "OneOwner"
   },
   {
@@ -13,8 +13,8 @@
   },
   {
     "description": "The idle timer counts only the session whose quiet armed it, so another session's call is cut",
-    "old": "    /\\ IF phase = \"ready\" /\\ Quiet\n",
-    "new": "    /\\ IF phase = \"ready\" /\\ QuietFor(armed)\n",
+    "old": "    /\\ IF phase[b] = \"ready\" /\\ QuietOn(b)\n",
+    "new": "    /\\ IF phase[b] = \"ready\" /\\ QuietFor(armed[b])\n",
     "invariant": "IdleEndsNothing"
   },
   {
@@ -28,5 +28,36 @@
     "old": "WaitEof(x) ==\n    /\\ alive[x] /\\ wait[x] = \"eof\"\n",
     "new": "WaitEof(x) ==\n    /\\ alive[x] /\\ wait[x] = \"eof\" /\\ FALSE\n",
     "property": "WaitEnds"
+  },
+  {
+    "description": "current-old-owner: the socket's name carries only the wire version, as before the build id, so a session joins an owner of another build (OwnerMatchesBuild)",
+    "old": "OwnerFor(x) == {Build(x)}\n",
+    "new": "OwnerFor(x) == Builds\n",
+    "invariant": "OwnerMatchesBuild",
+    "config": "SharedServers.builds.cfg"
+  },
+  {
+    "description": "current-join-stale: a session that joins or registers again hears nothing until the server's phase changes, so it shows a stale state (ViewFollowsOwner)",
+    "old": "JoinView(x, p) == [view EXCEPT ![x] = p]\n",
+    "new": "JoinView(x, p) == view\n",
+    "invariant": "ViewFollowsOwner"
+  },
+  {
+    "description": "current-crash-keeps-ready: a session that takes in its owner's loss keeps showing the server ready (NoReadyAfterLoss)",
+    "old": "    /\\ alive[x] /\\ lost[x]\n    /\\ view' = [view EXCEPT ![x] = \"idle\"]\n",
+    "new": "    /\\ alive[x] /\\ lost[x]\n    /\\ UNCHANGED view\n",
+    "invariant": "NoReadyAfterLoss"
+  },
+  {
+    "description": "no-heal: a session joins an owner only for a call, so one that lost its owner stays away until the next call (HealsWithoutCall)",
+    "old": "Wants(x) == heal[x] \\/ ",
+    "new": "Wants(x) == ",
+    "property": "HealsWithoutCall"
+  },
+  {
+    "description": "current-heal-outlives-relist: a session that drops the server it was to list again keeps its heal, so it joins and starts owners for servers it no longer has (HealOnlyForRelist)",
+    "old": "    \\* No server is left to list again, so no heal waits.\n    /\\ heal' = [heal EXCEPT ![x] = FALSE]\n",
+    "new": "    /\\ UNCHANGED heal\n",
+    "invariant": "HealOnlyForRelist"
   }
 ]

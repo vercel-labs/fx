@@ -152,7 +152,10 @@ function plan(states: State[]): Plan | { skip: string } {
   return { agents, compactions, turns, first: states[0]!.model as string };
 }
 
-function simulate(dir: string, traces: number, depth: number, seed: number): string[] {
+/// Simulates into a folder of its own, so it reads only the behaviors this
+/// run wrote, whatever else shares `artifacts`.
+function simulate(out: string, traces: number, depth: number, seed: number): string[] {
+  const dir = mkdtempSync(join(out, "traces-"));
   const { java, jar } = tlcToolchain();
   const run = Bun.spawnSync([
     java, "-XX:+UseParallelGC", `-Djava.io.tmpdir=${dir}`, "-cp", jar, "tlc2.TLC",
@@ -340,11 +343,9 @@ async function replay(file: string, out: string): Promise<{ status: "pass" | "fa
 describe("provider compaction along ProviderCompaction.tla", () => {
   test("every simulated behavior runs on fx, and TLC accepts every request fx sent", async () => {
     const out = artifacts;
-    const traces = join(out, "traces");
-    mkdirSync(traces, { recursive: true });
     const given = process.env.FX_TLA_FILES?.split(",").filter(Boolean);
     const seed = Number(process.env.FX_TLA_SEED ?? "1");
-    const files = given ?? simulate(traces, Number(process.env.FX_TLA_TRACES ?? "12"), Number(process.env.FX_TLA_DEPTH ?? "40"), seed);
+    const files = given ?? simulate(out, Number(process.env.FX_TLA_TRACES ?? "12"), Number(process.env.FX_TLA_DEPTH ?? "40"), seed);
     const results: Array<{ trace: string; status: string; reasons: string[] }> = [];
     for (const file of files) {
       const result = await replay(file, out);
