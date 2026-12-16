@@ -544,6 +544,39 @@ class ShellCommandOverheadCleanupTests(unittest.TestCase):
             self.assertEqual(set(threading.enumerate()) - threads, set())
             self.assertEqual(open_fd_count(), before)
 
+    def test_an_interrupt_kills_and_reaps_fx_and_stops_the_fixture(self) -> None:
+        # The deep review of #6802: fx runs in its own session, so Ctrl+C
+        # reaches only the benchmark, and fx was left running.
+        import signal
+        import threading
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as folder:
+            binary = fake_fx(pathlib.Path(folder), FX_THAT_WAITS)
+            spawned: list[subprocess.Popen] = []
+            before, threads = open_fd_count(), set(threading.enumerate())
+            real_wait = subprocess.Popen.wait
+
+            def interrupt_the_first_timed_wait(proc, timeout=None):
+                if timeout is None:
+                    return real_wait(proc)
+                spawned.append(proc)
+                raise KeyboardInterrupt()
+
+            try:
+                with mock.patch.object(subprocess.Popen, "wait", interrupt_the_first_timed_wait):
+                    with self.assertRaises(KeyboardInterrupt):
+                        run_main("--binary", str(binary), "--output", f"{folder}/out", "--calls", "1", "--rc-delay", "0")
+                self.assertEqual(len(spawned), 1)
+                self.assertEqual(spawned[0].returncode, -signal.SIGKILL)
+                self.assertEqual(set(threading.enumerate()) - threads, set())
+                self.assertEqual(open_fd_count(), before)
+            finally:
+                for proc in spawned:
+                    if proc.returncode is None:
+                        proc.kill()
+                        real_wait(proc)
+
     def test_a_timeout_survives_an_fx_group_that_is_already_gone(self) -> None:
         from unittest import mock
 
