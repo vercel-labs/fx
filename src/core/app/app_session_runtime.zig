@@ -1093,6 +1093,25 @@ pub fn Runtime(comptime App: type) type {
             v2.setPreferences(saved.withRunChoices(.{ .pair = pair })) catch |err| warnPreferenceSaveFailed(app, agent, err);
         }
 
+        /// Makes the Token Pass start model the model of `agent`'s open
+        /// session and saves it there, never in the settings: a resume runs
+        /// the saved model and never the start model, so it goes on with the
+        /// model the session ran, as `fx acp` saves it (`session_pair.savedModel`).
+        pub fn saveStartModel(app: *App, agent: *AppAgent, model: []const u8) void {
+            if (comptime !agents.hasAgentField(App, "session_persistence")) return;
+            const preferences = if (agent.session_persistence.session_preferences) |*value| value else return;
+            const owned = app.alloc.dupe(u8, model) catch |err| return warnPreferenceSaveFailed(app, agent, err);
+            app.alloc.free(preferences.model);
+            preferences.model = owned;
+            commitJsHostSnapshot(app, agent, "preferences", .keep);
+            agent.session_persistence.write_mutex.lockUncancelable(io_mod.getIo());
+            defer agent.session_persistence.write_mutex.unlock(io_mod.getIo());
+            const v2 = agent.session_persistence.v2 orelse return;
+            var saved = v2.currentPreferences(app.alloc) catch |err| return warnPreferenceSaveFailed(app, agent, err);
+            defer saved.deinit(app.alloc);
+            v2.setPreferences(saved.withRunChoices(.{ .pair = .{ .provider = preferences.provider, .model = model } })) catch |err| warnPreferenceSaveFailed(app, agent, err);
+        }
+
         /// Saves `preferences` into `agent`'s open session.
         fn savePreferences(app: *App, agent: *AppAgent, preferences: session_codec.DurableSessionPreferences) void {
             agent.session_persistence.write_mutex.lockUncancelable(io_mod.getIo());

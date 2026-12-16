@@ -1989,6 +1989,49 @@ describe("ACP session pair rule, row by row against fx ask", () => {
     expect(results).toEqual(expected);
   }, 180_000);
 
+  // A session that started on the Token Pass default keeps it as its own
+  // model, so a session/load in a new fx acp runs and shows the model the
+  // session ran, not fx's own AI Gateway default.
+  test("a session that started on the Token Pass default goes on with it after session/load", async () => {
+    const tokenPassDefault = "deepseek/deepseek-v4.1-flash";
+    const root = createIsolatedRoot("fx-acp-token-pass-load-");
+    const gateway = startDynamicFakeGateway(() => finalText("TOKEN_PASS_LOAD_OK"), {
+      models: tokenPassCatalog(true),
+      usage: tokenPassCreditsReply(true),
+      titleResponses: Array.from({ length: 4 }, () => finalText("Token Pass Load Title")),
+    } as any);
+    try {
+      writeFileSync(join(root.home, ".fx", "settings.json"), JSON.stringify({ auto_upgrade: false }));
+      const env = { ...fakeGatewayEnv(root, gateway), FX_MODEL: undefined };
+      const turn = async (savedId: string | null) => {
+        const acp = await AcpClient.create({ cwd: root.workspace, env });
+        try {
+          await acp.request("initialize", { protocolVersion: 1, clientCapabilities: {} });
+          const opened = await acp.request(savedId ? "session/load" : "session/new", { ...(savedId ? { sessionId: savedId } : {}), cwd: root.workspace, mcpServers: [] }) as any;
+          if (opened.error) throw new Error(JSON.stringify(opened));
+          const sessionId: string = savedId ?? opened.result.sessionId;
+          const shown = opened.result.configOptions.find((option: any) => option.id === "model").currentValue;
+          const since = gateway.requests.length;
+          const prompted = await acp.request("session/prompt", { sessionId, prompt: [{ type: "text", text: "Which model answers?" }] }) as any;
+          if (prompted.error) throw new Error(JSON.stringify(prompted));
+          const sent = gateway.requests.slice(since).map((request) => request.headers.get("ai-language-model-id"));
+          acp.endStdin();
+          await acp.waitForExit();
+          return { sessionId, shown, sent };
+        } finally { await acp.close(); }
+      };
+      const created = await turn(null);
+      const loaded = await turn(created.sessionId);
+      expect({ created: { shown: created.shown, sent: created.sent }, loaded: { shown: loaded.shown, sent: loaded.sent } }).toEqual({
+        created: { shown: tokenPassDefault, sent: [tokenPassDefault] },
+        loaded: { shown: tokenPassDefault, sent: [tokenPassDefault] },
+      });
+    } finally {
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  }, 60_000);
+
   // Rows S1 to S24: a speed flag of `fx acp` sets the speed of every new
   // session, as it does for `fx ask`, also over the Token Pass start model,
   // which turns off only the speeds no flag set. Each flag runs over the
