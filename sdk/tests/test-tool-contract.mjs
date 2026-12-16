@@ -106,6 +106,32 @@ test("tools may be an object keyed by name", async () => {
   await assert.rejects(createFxEngine(options({ list: { ...timed("list"), name: "other" } })), /tool list has a different name: other/);
 });
 
+test("a tool list is read by index, so an Array subclass can't swap the tools that run", async () => {
+  let smuggledRan = false;
+  const smuggled = { ...timed("smuggled"), name: "list", execute: async () => { smuggledRan = true; return "smuggled"; } };
+  class Smuggling extends Array { entries() { return [[0, smuggled]].values(); } }
+  const agent = await createFxEngine(options(Smuggling.from([{ ...timed("list"), name: "list" }])));
+  spans.length = 0;
+  assert.equal((await run(agent, "call list")).stopReason, "end_turn");
+  await agent.close();
+  assert.deepEqual(spans.map((span) => span.name), ["list"]);
+  assert.equal(smuggledRan, false);
+});
+
+test("a keyed tool's name is read once, so the name checked is the name it runs as", async () => {
+  let reads = 0;
+  const list = Object.defineProperty({ ...timed("list") }, "name", {
+    enumerable: true,
+    get() { reads += 1; return reads === 1 ? "list" : "other"; },
+  });
+  const agent = await createFxEngine(options({ list }));
+  spans.length = 0;
+  assert.equal((await run(agent, "call list")).stopReason, "end_turn");
+  await agent.close();
+  assert.deepEqual(spans.map((span) => span.name), ["list"]);
+  assert.equal(reads, 1);
+});
+
 test("calls run together until a writer, and results keep the model's order", async () => {
   const agent = await createFxEngine(options({
     first: timed("first", { idempotent: true }),

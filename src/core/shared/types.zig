@@ -3316,7 +3316,27 @@ pub const ModelCompletion = struct {
     /// What the reply says the request cost. Only AI Gateway's stream
     /// decoder sets it (`src/gateway/gateway_charge.zig`).
     price: session_usage.Price = .unavailable,
+
+    /// The request as fx records it. A reply whose generation metadata
+    /// conflicts is recorded without an id: its first frame can name an
+    /// earlier request's generation, whose record it would replace
+    /// (`tests/tla/gateway_charge/GatewayCharge.tla` TrustedId).
+    pub fn receipt(self: *const ModelCompletion) session_usage.Receipt {
+        const id = if (self.generation_metadata_invalid) null else self.generation_id;
+        return .init(self.usage, self.price, id);
+    }
 };
+
+test "a reply with conflicting generation metadata is recorded without its id" {
+    var completion: ModelCompletion = .{ .generation_id = "gen_01ARZ3NDEKTSV4RRFFQ69G5FAV", .usage = .{ .input_tokens = 3 } };
+    const trusted = completion.receipt().reply("gateway", .metered);
+    try std.testing.expectEqualStrings("gen_01ARZ3NDEKTSV4RRFFQ69G5FAV", trusted.source.?.request_id.?);
+
+    completion.generation_metadata_invalid = true;
+    const conflicting = completion.receipt().reply("gateway", .metered);
+    try std.testing.expect(conflicting.source.?.request_id == null);
+    try std.testing.expectEqual(@as(?u64, 3), conflicting.usage.input_tokens);
+}
 
 pub fn validGatewayGenerationId(id: []const u8) bool {
     if (id.len != 30 or !std.mem.startsWith(u8, id, "gen_")) return false;

@@ -148,7 +148,7 @@ pub const StartupState = struct {
     /// the JSON boolean true. Read once at launch, so a change takes effect at
     /// the next launch.
     intercom: bool = false,
-    /// `experimental.respond_style_short`: add "respond simply" to each request.
+    /// `experimental.respond_style_short`: add "simple" to each request.
     respond_style_short: bool = false,
     /// Resolved `sandbox_team` slug from the profile; empty when unset or rejected.
     sandbox_team: []u8 = &.{},
