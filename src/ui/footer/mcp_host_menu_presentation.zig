@@ -2626,7 +2626,8 @@ test "every row of the list and of a server's screen fits a narrow panel, its te
     try testing.expect(std.mem.find(u8, narrow_list, "\n  project…\n") != null);
     const narrow_screen = try renderIn(screen, 6, 40);
     defer testing.allocator.free(narrow_screen);
-    for ([_][]const u8{ "\n  Log…\n", "\n  Rem…\n", "\n  cre…\n" }) |row| try testing.expect(std.mem.find(u8, narrow_screen, row) != null);
+    // A tool's name loses its middle, as on a wide row (`toolRow`).
+    for ([_][]const u8{ "\n  Log…\n", "\n  Rem…\n", "\n  cr…e\n" }) |row| try testing.expect(std.mem.find(u8, narrow_screen, row) != null);
     // Too narrow for the question, the answers are cut at the row's edge.
     const narrow_question = try renderIn(removing, 8, 40);
     defer testing.allocator.free(narrow_question);
