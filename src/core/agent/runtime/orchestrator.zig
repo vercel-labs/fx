@@ -13963,7 +13963,7 @@ fn processQueuedPromptLoop(
                     }
                 }
                 agent.observeUsage(completion.usage);
-                recordReply(deps, &job, &.init(completion.usage, completion.price, completion.generation_id));
+                recordReply(deps, &job, &completion.receipt());
                 armCacheWarming(deps, .{
                     .candidate = .{
                         .gateway_with_direct_credential = job.provider == .gateway and
