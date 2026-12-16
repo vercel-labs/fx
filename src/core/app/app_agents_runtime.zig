@@ -656,9 +656,10 @@ test "a subagent's footer name says how its last turn ended once no turn is goin
 
 test "wait card: the note reason names the kind and never the item" {
     // Only the sources main cannot answer are noted; a plain agent question is
-    // not, because it is the subagent's own business (rule R3.8).
+    // not, because it is the subagent's own business (rule R3.8). A failed
+    // request's picker is noted once, by its wait, with the wait's reason.
     try std.testing.expect(questionNoteReason(.agent_question, false) == null);
-    try std.testing.expectEqualStrings("Out of credits", questionNoteReason(.route_recovery, false).?);
+    try std.testing.expect(questionNoteReason(.route_recovery, false) == null);
     try std.testing.expectEqualStrings("an MCP server asks for input", questionNoteReason(.mcp_elicitation, false).?);
     try std.testing.expectEqualStrings("an MCP server asks to sign in", questionNoteReason(.mcp_elicitation, true).?);
     // Each reason is a fixed sentence: no URL, field name or value can ride it.
@@ -1144,13 +1145,15 @@ fn matchesSearchText(name: []const u8, title: []const u8, purpose: []const u8, s
         ascii_case.containsIgnoreCase(purpose, search);
 }
 
-/// The fixed reason a subagent's question prompt gives its parent, or null for
-/// a plain agent question, which main must not hear of. The reason names the
-/// kind only: never the question, a field value or a URL (`R4.8`).
+/// The fixed reason a subagent's question prompt gives its parent, or null
+/// when the prompt needs no note of its own: a plain agent question, which
+/// main must not hear of, and a failed request's picker, such as out of
+/// credits or a daily limit, whose wait already told main with its own reason
+/// (`noteChildWaiting`). The reason names the kind only: never the question, a
+/// field value or a URL (`R4.8`).
 pub fn questionNoteReason(source: worker_runtime.QuestionPromptSource, sign_in: bool) ?[]const u8 {
     return switch (source) {
-        .agent_question => null,
-        .route_recovery => "Out of credits",
+        .agent_question, .route_recovery => null,
         .mcp_elicitation => if (sign_in) "an MCP server asks to sign in" else "an MCP server asks for input",
     };
 }
@@ -2401,6 +2404,13 @@ pub fn Runtime(comptime App: type) type {
                 most = moreUrgent(most, stateOf(app, child));
             }
             return busyAs(most) orelse .idle;
+        }
+
+        /// Whether instance `target`, null for the first, is working or waits
+        /// for the person, as the agent list says; false when it is idle or
+        /// its turn finished. Main loop only.
+        pub fn instanceBusy(app: *App, target: ?*ChildAgent) bool {
+            return busyAs(stateOf(app, target)) != null;
         }
 
         /// Whether a turn of any agent `busiest` reads began or went on since
@@ -5255,6 +5265,8 @@ pub fn Runtime(comptime App: type) type {
                         .name = started.tool_name,
                         .arguments_json = started.arguments_json orelse "{}",
                         .mcp_tool = started.mcp_tool,
+                        .toolbox_entry = started.toolbox_entry,
+                        .mcp_server_hint = started.mcp_server_hint,
                     };
                     // The plain label, as fx ask names the call; the screen's
                     // own rows are styled.

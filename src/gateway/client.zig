@@ -7540,6 +7540,36 @@ test "a refusal's error event keeps the provider's whole message with its link" 
     try std.testing.expectEqualStrings("cyber_policy: " ++ filler ++ " see...", long.provider_failure_detail.?);
 }
 
+test "a provider failure detail keeps no start of a key fx does not hold that its cut splits" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    // None of these is the key fx sent, so only the shown text's mask can find
+    // them: whole, by the `...` or `…` the provider cut one short with, or by
+    // the `Bearer ` before it.
+    const cut = provider_failure_detail_max_bytes - "...".len;
+    for ([_][]const u8{
+        "vck_LeakWhole0123456789abcdefgh",
+        "vck_LeakCut...",
+        "vck_LeakCut\u{2026}",
+        "ghp_Leak" ++ text_utils.repeat("A", 32),
+        "Bearer tokenLeak0123456789abcdef",
+    }) |key| {
+        for (1..key.len + 1) |before_cut| {
+            const lead = try arena.alloc(u8, cut - before_cut - 1);
+            @memset(lead, 'x');
+            const text = try std.mem.concat(arena, u8, &.{ lead, " ", key, " and more of the provider's text" });
+            var detail: FailureDetail = .{};
+            try replaceProviderFailureDetail(alloc, &detail, text);
+            defer alloc.free(detail.text.?);
+            const shown = try text_utils.maskSecretsCutShort(arena, detail.text.?);
+            try std.testing.expect(std.mem.find(u8, shown, "Leak") == null);
+            try std.testing.expect(std.mem.startsWith(u8, detail.text.?, lead));
+        }
+    }
+}
+
 const test_filter_message = "Output blocked by content filtering policy";
 const test_filter_detail = "invalid_request_error: " ++ test_filter_message;
 const test_filter_type_event = "data: {\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"message\":\"" ++ test_filter_message ++ "\"}}\n\n";
