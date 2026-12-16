@@ -460,34 +460,45 @@ pub fn foldDelta(arena: std.mem.Allocator, scope: Scope, delta: []const u8) erro
 /// scope: the fold keeps only each id's last record, and a tombstone is
 /// final, so that record alone says where the id ends up.
 const Changes = struct {
-    /// Each id's last record, in the order the ids first appear.
-    last: std.array_hash_map.String(catalog.Record),
-    /// The root sessions among them that are put, in that order.
+    /// Each id the lines name, with where its last put is among the puts
+    /// decoded, or `deleted`.
+    last: std.array_hash_map.String(usize),
+    /// The root sessions put last and not deleted, in the order their ids
+    /// first appear.
     puts: []const Summary,
+
+    const deleted = std.math.maxInt(usize);
 
     /// Pure: the changes of `delta`, whose damaged lines are skipped.
     /// Allocates in `arena`; the result borrows `delta`.
     fn of(arena: std.mem.Allocator, delta: []const u8) error{OutOfMemory}!Changes {
-        var last: std.array_hash_map.String(catalog.Record) = .empty;
+        var last: std.array_hash_map.String(usize) = .empty;
+        var put_lines: std.ArrayList(Summary) = .empty;
         var at: usize = 0;
         while (std.mem.findScalarPos(u8, delta, at, '\n')) |nl| : (at = nl + 1) {
             const record = (try catalog.decodeRecord(arena, delta[at .. nl + 1])) orelse continue;
-            const id = switch (record) {
-                .put => |put| put.id,
-                .del => |del| del.id,
+            switch (record) {
+                .put => |put| {
+                    const slot = try last.getOrPut(arena, put.id);
+                    if (!slot.found_existing) {
+                        slot.value_ptr.* = put_lines.items.len;
+                        try put_lines.append(arena, put);
+                    } else if (slot.value_ptr.* != deleted) {
+                        put_lines.items[slot.value_ptr.*] = put;
+                    }
+                    // Otherwise the id was deleted, and a tombstone is final,
+                    // as in the index's fold.
+                },
+                .del => |del| (try last.getOrPut(arena, del.id)).value_ptr.* = deleted,
                 // Open times are not part of a row a listing shows.
-                .opened => continue,
-            };
-            const slot = try last.getOrPut(arena, id);
-            // A tombstone is final, as in the index's fold.
-            if (slot.found_existing and slot.value_ptr.* == .del) continue;
-            slot.value_ptr.* = record;
+                .opened => {},
+            }
         }
         var puts: std.ArrayList(Summary) = .empty;
-        for (last.values()) |record| switch (record) {
-            .put => |put| if (put.role == .root) try puts.append(arena, put),
-            else => {},
-        };
+        for (put_lines.items, 0..) |put, i| {
+            const known = last.getIndex(put.id) orelse continue;
+            if (put.role == .root and last.values()[known] == i) try puts.append(arena, put);
+        }
         return .{ .last = last, .puts = puts.items };
     }
 
@@ -496,9 +507,9 @@ const Changes = struct {
     /// it. Allocates in `arena`.
     fn applied(changes: Changes, arena: std.mem.Allocator, scope: Scope, puts: []const Summary) error{OutOfMemory}!Scope {
         var rows: std.ArrayList(Summary) = .empty;
-        try rows.ensureTotalCapacityPrecise(arena, scope.rows.len + puts.len);
+        try rows.ensureTotalCapacity(arena, scope.rows.len + puts.len);
         for (scope.rows) |row| {
-            if (!changes.last.contains(row.id)) rows.appendAssumeCapacity(row);
+            if (changes.last.getIndex(row.id) == null) rows.appendAssumeCapacity(row);
         }
         for (puts) |put| {
             if (scopeHolds(scope.workspace, &put) and scope.places(Key.of(&put))) try insertNewestFirst(arena, &rows, 0, put);
@@ -516,14 +527,10 @@ const Changes = struct {
 /// and `delta`.
 pub fn refresh(arena: std.mem.Allocator, built: Built, delta: []const u8, limit: usize) error{OutOfMemory}!Built {
     const changes = try Changes.of(arena, delta);
-    // Each workspace's puts, so a scope looks only at its own.
-    var puts_by_workspace: std.array_hash_map.String(std.ArrayList(Summary)) = .empty;
-    for (changes.puts) |put| {
-        const slot = try puts_by_workspace.getOrPut(arena, put.workspace);
-        if (!slot.found_existing) slot.value_ptr.* = .empty;
-        try slot.value_ptr.append(arena, put);
-    }
-    const has_scope = try arena.alloc(bool, puts_by_workspace.count());
+    // The workspaces the puts name: only their scopes look at the puts.
+    var put_workspaces: std.array_hash_map.String(usize) = .empty;
+    for (changes.puts) |put| _ = try put_workspaces.getOrPut(arena, put.workspace);
+    const has_scope = try arena.alloc(bool, put_workspaces.count());
     @memset(has_scope, false);
 
     var every: std.ArrayList(Scope) = .empty;
@@ -533,27 +540,24 @@ pub fn refresh(arena: std.mem.Allocator, built: Built, delta: []const u8, limit:
             try every.append(arena, trimmed(try changes.applied(arena, scope, changes.puts), limit));
             continue;
         };
-        const own = puts_by_workspace.getIndex(workspace);
-        if (own) |at| has_scope[at] = true;
-        const puts = if (own) |at| puts_by_workspace.values()[at].items else &.{};
+        const named = put_workspaces.getIndex(workspace);
+        if (named) |at| has_scope[at] = true;
+        const puts = if (named != null) changes.puts else &.{};
         try keepWorkspace(arena, &workspaces, try changes.applied(arena, scope, puts), limit);
     }
     if (built.every_workspace) {
-        for (puts_by_workspace.keys(), puts_by_workspace.values(), has_scope) |workspace, puts, known| {
+        for (put_workspaces.keys(), has_scope) |workspace, known| {
             if (known) continue;
             const fresh: Scope = .{ .workspace = workspace, .boundary = null, .rows = &.{} };
-            try keepWorkspace(arena, &workspaces, try changes.applied(arena, fresh, puts.items), limit);
+            try keepWorkspace(arena, &workspaces, try changes.applied(arena, fresh, changes.puts), limit);
         }
     }
 
-    // A reader takes at most `max_scopes + 1` scopes (`decodeHeader`).
+    // A reader takes at most `max_scopes + 1` scopes (`decodeHeader`). Few
+    // are past it, as only workspaces this delta names first are new.
     const room = (max_scopes + 1) -| every.items.len;
-    var every_workspace = built.every_workspace;
-    if (workspaces.items.len > room) {
-        std.mem.sort(Scope, workspaces.items, {}, usedLater);
-        workspaces.shrinkRetainingCapacity(room);
-        every_workspace = false;
-    }
+    const every_workspace = built.every_workspace and workspaces.items.len <= room;
+    while (workspaces.items.len > room) _ = workspaces.orderedRemove(usedFirst(workspaces.items));
     try every.appendSlice(arena, workspaces.items);
     return .{ .scopes = every.items, .every_workspace = every_workspace };
 }
@@ -566,10 +570,14 @@ fn keepWorkspace(arena: std.mem.Allocator, kept: *std.ArrayList(Scope), scope: S
     try kept.append(arena, trimmed(scope, limit));
 }
 
-/// Whether workspace scope `a` was used more recently than `b`: by its
+/// Where in `scopes`, workspace scopes, is the one used longest ago: by its
 /// newest row, or where every row left, by its boundary.
-fn usedLater(_: void, a: Scope, b: Scope) bool {
-    return Key.before(newestKey(a), newestKey(b));
+fn usedFirst(scopes: []const Scope) usize {
+    var oldest: usize = 0;
+    for (scopes, 0..) |scope, at| {
+        if (Key.before(newestKey(scopes[oldest]), newestKey(scope))) oldest = at;
+    }
+    return oldest;
 }
 
 fn newestKey(scope: Scope) Key {
