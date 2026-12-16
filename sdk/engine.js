@@ -45,6 +45,9 @@ const maxPromptImageDataBytes = 5 * 1024 * 1024;
 const maxPromptImagesDataBytes = 8 * 1024 * 1024;
 const maxPromptImageBytes = (maxPromptImageDataBytes / 4) * 3;
 const maxPromptImagesBytes = (maxPromptImagesDataBytes / 4) * 3;
+// Matches max_tool_images in src/core/images/image_data.zig.
+const maxToolResultImages = 8;
+const maxImageMimeTypeLength = 128;
 // Matches the native attachment table: one prompt's images or one checkpoint.
 const maxPendingAttachments = 8;
 const maxPendingAttachmentBytes = 8 * 1024 * 1024;
@@ -201,10 +204,12 @@ export function normalizeAgentOptions(value) {
   if (Object.hasOwn(options, "env")) {
     throw new TypeError("createFxEngine() does not accept env; pass apiKey and model directly");
   }
-  // Derived from the caller's provider every time, so normalizing again agrees.
+  // The definition replaces the caller's provider, so normalizing again
+  // (node.js does before the engine does) reads the provider once.
   const custom = options.provider !== null && typeof options.provider === "object"
     ? customProviderDefinition(options.provider)
     : undefined;
+  if (custom) options.provider = custom;
   if (!custom && options.provider !== undefined && options.provider !== "gateway" && !subscriptionProviders.has(options.provider) && !apiKeyProviders.has(options.provider)) {
     throw new TypeError("provider must be \"gateway\", \"google\", \"codex\", \"grok\" or a custom provider { name, baseUrl }");
   }
@@ -758,8 +763,12 @@ function canonicalBase64ByteLength(value) {
   return groups * 3;
 }
 
+function validImageMimeType(mimeType) {
+  return typeof mimeType === "string" && mimeType.length > 0 && mimeType.length <= maxImageMimeTypeLength;
+}
+
 function requireImageMimeType(mimeType, index) {
-  if (typeof mimeType !== "string" || mimeType.length === 0 || mimeType.length > 128) {
+  if (!validImageMimeType(mimeType)) {
     throw new TypeError(`image prompt block ${index} requires a mimeType`);
   }
 }
@@ -962,7 +971,7 @@ function preparePromptImages(blocks) {
 function resizedPromptImage(value, index) {
   const bytes = byteView(value?.bytes);
   const mimeType = value?.mimeType;
-  if (!bytes || bytes.byteLength === 0 || typeof mimeType !== "string" || mimeType.length === 0 || mimeType.length > 128) {
+  if (!bytes || bytes.byteLength === 0 || !validImageMimeType(mimeType)) {
     throw new TypeError(`resizeImage must return non-empty bytes and a mimeType for image prompt block ${index}`);
   }
   // Copied because a hook may reuse its output buffer for the next image.
@@ -1048,14 +1057,17 @@ function toolSchemaHash(descriptors) {
 // `tests/tla/durable/ParallelBatch.tla`.
 function normalizeHostTools(value) {
   if (value === undefined) return { descriptors: [], executors: new Map() };
+  // A list is read by index, as an Array subclass can make its own methods
+  // return anything, and a keyed tool's fields once.
   let entries;
   if (Array.isArray(value)) {
-    entries = value;
+    entries = Array.from({ length: value.length }, (_, index) => value[index]);
   } else if (value && typeof value === "object") {
     entries = Object.entries(value).map(([key, tool]) => {
       if (!tool || typeof tool !== "object") throw new TypeError(`tool ${key} must be an object`);
-      if (tool.name !== undefined && tool.name !== key) throw new TypeError(`tool ${key} has a different name: ${tool.name}`);
-      return { ...tool, name: key };
+      const fields = hostToolFields(tool);
+      if (fields.name !== undefined && fields.name !== key) throw new TypeError(`tool ${key} has a different name: ${fields.name}`);
+      return { ...fields, name: key };
     });
   } else {
     throw new TypeError("tools must be an array or an object");
@@ -1106,6 +1118,12 @@ function normalizeHostTools(value) {
   return { descriptors, executors };
 }
 
+// What libfx reads of a host tool, each field read once.
+export function hostToolFields(tool) {
+  const { name, description, inputSchema, execute, providerExecuted, writes, idempotent } = tool;
+  return { name, description, inputSchema, execute, providerExecuted, writes, idempotent };
+}
+
 // The model catalog a host supplies, as the response body the core would
 // otherwise fetch: `{ data }` as AI Gateway returns it, or the entries alone.
 // The entries are read once, by JSON.stringify, and checked on what it wrote,
@@ -1152,30 +1170,19 @@ export function normalizeInstructions(value) {
   return instructions;
 }
 
-// `stored` maps an image's base64 data to its name in the image store, for
-// the images stored before the result goes to the core: their blocks carry
-// the name, so the core names them too.
-//
 // A typed result is read once, each image by index, so an accessor can't show
 // the checks one value and the core another, and an Array subclass can't make
-// its own map() return anything.
-function hostToolContent(value, stored = null) {
+// its own map() return anything. `typed` is what was read.
+function hostToolContent(value) {
   if (value?.type === "libfx.tool-result") {
     const { text, images: givenImages, isError } = value;
     if (typeof text !== "string" || !Array.isArray(givenImages)) throw new TypeError("invalid typed tool result");
     const imageCount = givenImages.length;
-    if (imageCount > 8) throw new TypeError("invalid typed tool result");
-    let images = [];
-    for (let index = 0; index < imageCount; index += 1) images.push(hostToolImage(givenImages[index], stored));
-    if (promptImageDataBytes(images) > maxPromptImagesDataBytes) images = omitReferencedImageData(images);
-    if (promptImageDataBytes(images) > maxPromptImagesDataBytes) throw new RangeError("tool images exceed the result limit");
-    let content = JSON.stringify({ text, images });
-    if (encoder.encode(content).length > maxPromptImagesDataBytes) {
-      images = omitReferencedImageData(images);
-      content = JSON.stringify({ text, images });
-    }
-    if (encoder.encode(content).length > maxPromptImagesDataBytes) throw new RangeError("typed tool result exceeds the result limit");
-    return { content, rich: true, isError: isError === true, images };
+    if (imageCount > maxToolResultImages) throw new TypeError("invalid typed tool result");
+    const images = [];
+    for (let index = 0; index < imageCount; index += 1) images.push(hostToolImage(givenImages[index]));
+    const typed = { text, images, isError: isError === true };
+    return { ...typedToolContent(typed), typed };
   }
   if (typeof value === "string") return { content: value, rich: false };
   if (value === undefined) return { content: "null", rich: false };
@@ -1183,13 +1190,26 @@ function hostToolContent(value, stored = null) {
   return { content: encoded === undefined ? "null" : encoded, rich: false };
 }
 
+function typedToolContent({ text, images: given, isError }) {
+  let images = given;
+  if (promptImageDataBytes(images) > maxPromptImagesDataBytes) images = omitReferencedImageData(images);
+  if (promptImageDataBytes(images) > maxPromptImagesDataBytes) throw new RangeError("tool images exceed the result limit");
+  let content = JSON.stringify({ text, images });
+  if (encoder.encode(content).length > maxPromptImagesDataBytes) {
+    images = omitReferencedImageData(images);
+    content = JSON.stringify({ text, images });
+  }
+  if (encoder.encode(content).length > maxPromptImagesDataBytes) throw new RangeError("typed tool result exceeds the result limit");
+  return { content, rich: true, isError, images };
+}
+
 // One image of a typed tool result, each property read once.
-function hostToolImage(image, stored) {
+function hostToolImage(image) {
   const { type, sourceRef: givenSourceRef, data: givenData, mimeType } = image ?? {};
   if (type !== "image") throw new TypeError("invalid tool image");
   const sourceRef = normalizeImageSourceRef(givenSourceRef, "tool image");
   const referenceOnly = givenData === undefined && sourceRef !== undefined;
-  if ((!referenceOnly && typeof givenData !== "string") || typeof mimeType !== "string" || mimeType.length === 0 || mimeType.length > 128 || (givenData?.length > maxPromptImageDataBytes && sourceRef === undefined)) {
+  if ((!referenceOnly && typeof givenData !== "string") || !validImageMimeType(mimeType) || (givenData?.length > maxPromptImageDataBytes && sourceRef === undefined)) {
     throw new TypeError("invalid tool image");
   }
   const data = !referenceOnly && givenData.length <= maxPromptImageDataBytes ? givenData : undefined;
@@ -1198,7 +1218,6 @@ function hostToolImage(image, stored) {
     ...(data === undefined ? {} : { data }),
     mimeType,
     ...(sourceRef === undefined ? {} : { sourceRef }),
-    ...(data !== undefined && stored?.has(data) ? { stored: stored.get(data) } : {}),
   };
 }
 
@@ -1357,8 +1376,8 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
     return normalizeTurn(startTurn(null, { ...promptOptions, [resumeTurn]: true, [rerunCallIds]: rerun }), answered);
   };
   // Follow-ups waiting for the turn ahead of them, oldest first. Once
-  // `close()` begins, none is queued or starts: the turn it cancels still
-  // ends before `closing` is set.
+  // `close()` begins, none is queued or starts, and no prompt or resume
+  // either: the turn it cancels still ends before `closing` is set.
   const followUps = [];
   let closeBegun = false;
   // A follow-up this agent queued starts when the turn ahead of it ends, ahead
@@ -1650,7 +1669,11 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
         // inline.
       }
     }
-    return stored.size ? hostToolContent(value, stored) : normalized;
+    if (!stored.size) return normalized;
+    // Stored images carry their names, so the core names them too.
+    const { typed } = normalized;
+    const images = typed.images.map((image) => (image.data !== undefined && stored.has(image.data) ? { ...image, stored: stored.get(image.data) } : image));
+    return typedToolContent({ ...typed, images });
   };
   const executeHostTool = async (name, input, requestedSessionId, toolCallId) => {
     const execute = hostTools.executors.get(name);
@@ -2048,7 +2071,7 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
      * without running it again.
      */
     prompt(input, promptOptions = {}) {
-      if (closing) throw new Error("fx agent is closed");
+      if (closing || closeBegun) throw new Error("fx agent is closed");
       if (journalFailure) throw reportJournalFailure();
       if (handedOff) throw handedOffError();
       if (activeTurn) throw new Error("a prompt is already in progress for this session");
@@ -2075,7 +2098,7 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
      * unless `onAmbiguous(call)` returns "rerun" for them.
      */
     resume(promptOptions = {}) {
-      if (closing) throw new Error("fx agent is closed");
+      if (closing || closeBegun) throw new Error("fx agent is closed");
       if (journalFailure) throw reportJournalFailure();
       if (handedOff) throw handedOffError();
       if (activeTurn) throw new Error("a prompt is already in progress for this session");

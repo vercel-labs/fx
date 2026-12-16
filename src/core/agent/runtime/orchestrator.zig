@@ -1117,6 +1117,9 @@ const StepCancel = struct {
     fn joinSteering(self: *const StepCancel, partial_assistant: []const u8) !bool {
         if (!try joinSteeringAfter(self.deps, self.arena, self.within_turn_suffix, self.finalization, self.turn_id, partial_assistant)) return false;
         self.resend.drop();
+        // The cancel that ended this step's request was the steering's, and the turn goes on with it, so the trace
+        // reads the request as replaced, not failed.
+        if (self.deps.note_steering_replaced_request) |note| note(self.deps.ctx, self.step_ctx.turn_id, self.step_ctx.step_id, self.step_ctx.subagent_id);
         return true;
     }
 
@@ -4777,6 +4780,8 @@ fn lateTargetResolution(
     deps: *const AgentRuntimeDeps,
     config: Config,
     context_delivery_state: *const context_contract.DeliveryState,
+    active_root: ?context_contract.ActiveRootRule,
+    replaced_sources: []const []const u8,
     step_ctx: TraceContext,
     tool_call: ToolCall,
     maybe_preparation: ?tool_preparation.Result,
@@ -4810,6 +4815,8 @@ fn lateTargetResolution(
         context_registry,
         config,
         context_delivery_state,
+        active_root,
+        replaced_sources,
         resolved_candidate,
         instructions,
         read_check,
@@ -4916,7 +4923,7 @@ fn commitContextNote(
     }
     // What the note sends becomes the model's copy of each file, which a
     // later turn checks for changes (`queueRuleUpdates`).
-    for (selected.delivered_rules) |copy| try rules.put(owner, copy.path, copy.stamp, copy.text);
+    for (selected.delivered_rules) |copy| try rules.putCopy(owner, copy);
     if (selected.content != null) {
         try commitRulesNote(arena, pending_notes, context_delivery_state, instruction_files, selected, replaced_sources);
     } else {
@@ -4989,6 +4996,7 @@ fn queueAttachedFolderRules(
     images: []const types.ImageAttachment,
     attached: context_contract.AttachedFiles,
     context_delivery_state: *context_contract.DeliveryState,
+    active_root: ?context_contract.ActiveRootRule,
     replaced_sources: []const []const u8,
     remind_sources: *std.ArrayList([]const u8),
     pending_notes: *std.ArrayList(ChatMessage),
@@ -5012,6 +5020,8 @@ fn queueAttachedFolderRules(
         .context_limits = config.context_limits,
         .instruction_filter = instructions.filter(),
         .outside_read_policy = read_check.policy(),
+        .active_root = active_root,
+        .replaced_sources = replaced_sources,
     });
     defer selected.deinit(arena);
     for (selected.notices) |notice| try deps.pushContextNotice(notice);
@@ -5042,20 +5052,66 @@ fn queueRuleUpdates(
     agent: *runtime_agent.Agent,
     session_start_stamps: []const context_contract.RuleStamp,
     note_stamps: []const types.ContextNoteSource,
+    reused_note_sources: []const []const u8,
     context_delivery_state: *context_contract.DeliveryState,
     replaced_sources: *std.ArrayList([]const u8),
     pending_notes: *std.ArrayList(ChatMessage),
     instructions: *runtime_user_hooks.InstructionFilterState,
     read_check: *InstructionReadCheck,
-) !void {
-    const check = try checkRuleFiles(owner, arena, deps, registry, config, agent, session_start_stamps, note_stamps, context_delivery_state, replaced_sources, pending_notes, instructions, read_check);
+) !?[]const u8 {
+    const check = try checkRuleFiles(owner, arena, deps, registry, config, agent, session_start_stamps, note_stamps, reused_note_sources, context_delivery_state, replaced_sources, pending_notes, instructions, read_check);
     debug_trace.logf("context", "rule updates checked files={d} notes={d}", .{ check.files, check.notes });
+    return check.covered_update;
 }
 
 const RuleCheck = struct {
     files: usize = 0,
     notes: usize = 0,
+    covered_update: ?[]const u8 = null,
 };
+
+// A note may combine project and folder rules. Only the entire note can
+// be redundant. Host snapshots carry text instead of filesystem stamps.
+fn snapshotCoversUpdate(snapshot: []const context_contract.RuleStamp, updates: context_contract.RuleUpdates) bool {
+    if (updates.note_sources.len == 0) return false;
+    for (updates.note_sources) |source| {
+        if (source.stamp == 0) return false;
+        const entry = for (snapshot) |rule| {
+            if (std.mem.eql(u8, rule.path, source.path)) break rule;
+        } else return false;
+        if (entry.text) |text| {
+            const current = for (updates.copies) |copy| {
+                if (std.mem.eql(u8, copy.path, entry.path)) break copy.text;
+            } else return false;
+            if (!std.mem.eql(u8, text, current orelse return false)) return false;
+        } else if (entry.stamp != source.stamp) return false;
+    }
+    return true;
+}
+
+test "a host snapshot covers an update only when it has the same rule text (D93)" {
+    const path = @constCast("/w/AGENTS.md");
+    const text = @constCast("current rules");
+    const snapshot = [_]context_contract.RuleStamp{.{ .path = path, .stamp = 0, .text = text }};
+    var sources = [_]context_contract.RuleStamp{.{ .path = path, .stamp = 1 }};
+    var copies = [_]context_contract.RuleCopy{.{ .path = path, .stamp = 1, .root_ref = .unverified }};
+    const updates: context_contract.RuleUpdates = .{ .note_sources = &sources, .copies = &copies };
+    try std.testing.expect(!snapshotCoversUpdate(&snapshot, updates));
+    copies[0].root_ref = .none;
+    copies[0].text = text;
+    try std.testing.expect(snapshotCoversUpdate(&snapshot, updates));
+}
+
+// Only the note queued for this turn can be redundant at preflight. Match
+// its allocation, not the text of an earlier note or a tool result.
+fn removeCoveredUpdate(messages: *std.ArrayList(ChatMessage), cut: usize, update: []const u8) void {
+    for (messages.items[cut..], cut..) |message, index| {
+        if (!message.context_note or message.content == null or message.content.?.ptr != update.ptr) continue;
+        _ = messages.orderedRemove(index);
+        debug_trace.logf("context", "rule update omitted: fresh instructions cover all sources bytes={d}", .{update.len});
+        return;
+    }
+}
 
 fn checkRuleFiles(
     owner: Allocator,
@@ -5066,6 +5122,7 @@ fn checkRuleFiles(
     agent: *runtime_agent.Agent,
     session_start_stamps: []const context_contract.RuleStamp,
     note_stamps: []const types.ContextNoteSource,
+    reused_note_sources: []const []const u8,
     context_delivery_state: *context_contract.DeliveryState,
     replaced_sources: *std.ArrayList([]const u8),
     pending_notes: *std.ArrayList(ChatMessage),
@@ -5074,29 +5131,42 @@ fn checkRuleFiles(
 ) !RuleCheck {
     const rules = &agent.sent_rules;
     if (rules.instructions == null) return .{};
+    const active_root_digest: ?context_contract.ContentSha256 = if (rules.activeRoot()) |root| root.content_sha256 else null;
     var held: std.ArrayList(context_contract.HeldRule) = .empty;
     for (try rules.held(arena)) |copy| {
         const stale_note_stamp: ?u64 = if (containsString(replaced_sources.items, copy.path)) noteStamp(note_stamps, copy.path) else null;
-        try held.append(arena, heldForCheck(copy, rules.isSeed(copy.path), stale_note_stamp));
+        var entry = heldForCheck(copy, rules.isSeed(copy.path), stale_note_stamp);
+        // A restored note has a path and stamp but no in-memory root reference.
+        if (entry.root_ref == .none and entry.text == null and containsString(reused_note_sources, entry.path)) {
+            entry.root_ref = if (stale_note_stamp != null) .stale else .unverified;
+        }
+        try held.append(arena, entry);
     }
     for (session_start_stamps) |entry| {
         if (!rules.holds(entry.path)) try held.append(arena, .{ .path = entry.path, .stamp = 0, .text = null });
     }
     for (note_stamps) |entry| {
-        if (!rules.holds(entry.path) and !heldContains(held.items, entry.path)) try held.append(arena, .{ .path = entry.path, .stamp = entry.stamp, .text = null });
+        if (!rules.holds(entry.path) and !heldContains(held.items, entry.path)) {
+            const root_ref: context_contract.RootReference = if (containsString(reused_note_sources, entry.path))
+                (if (active_root_digest == null or containsString(replaced_sources.items, entry.path)) .stale else .unverified)
+            else
+                .none;
+            try held.append(arena, .{ .path = entry.path, .stamp = entry.stamp, .text = null, .root_ref = root_ref });
+        }
     }
     if (held.items.len == 0) return .{};
 
     var updates = try registry.selectDefaultRuleUpdates(arena, .{
         .workspace_root = config.workspace_root,
         .held = held.items,
+        .active_root_digest = active_root_digest,
         .context_limits = config.context_limits,
         .instruction_filter = instructions.filter(),
         .outside_read_policy = read_check.policy(),
     });
     defer updates.deinit(arena);
     for (updates.notices) |notice| try deps.pushContextNotice(notice);
-    for (updates.copies) |copy| try rules.put(owner, copy.path, copy.stamp, copy.text);
+    for (updates.copies) |copy| try rules.putCopy(owner, copy);
     for (updates.removed) |path| rules.remove(owner, path);
     const content = updates.content orelse return .{ .files = held.items.len };
 
@@ -5116,7 +5186,11 @@ fn checkRuleFiles(
         .context_note_sources = sources,
     });
     debug_trace.logf("context", "rule updates queued files={d} bytes={d}", .{ sources.len, content.len });
-    return .{ .files = held.items.len, .notes = sources.len };
+    return .{
+        .files = held.items.len,
+        .notes = sources.len,
+        .covered_update = if (snapshotCoversUpdate(session_start_stamps, updates)) pending_notes.items[pending_notes.items.len - 1].content else null,
+    };
 }
 
 /// The copy a turn checks a file against. `stale_note_stamp` is the stamp of
@@ -5188,7 +5262,7 @@ test "a saved note's file that the read policy refuses is not read, and one that
     var replaced: std.ArrayList([]const u8) = .empty;
     var remindable: std.ArrayList([]const u8) = .empty;
     var note_stamps: std.ArrayList(types.ContextNoteSource) = .empty;
-    try seedNoteSources(arena, &state, &replaced, &remindable, .recovered, &note_stamps, SeedHost.files, guard, &notes);
+    try seedNoteSources(arena, &state, &replaced, &remindable, .recovered, &note_stamps, null, SeedHost.files, guard, &notes);
 
     // Only the file inside the workspace was read, and its failed read did
     // not make it look gone.
@@ -5220,13 +5294,117 @@ test "a saved deletion note ends what an older note delivered, also when the fil
     var replaced: std.ArrayList([]const u8) = .empty;
     var remindable: std.ArrayList([]const u8) = .empty;
     var note_stamps: std.ArrayList(types.ContextNoteSource) = .empty;
-    try seedNoteSources(arena, &state, &replaced, &remindable, .earlier, &note_stamps, SeedHost.files, .{ .workspace_root = "/workspace" }, &notes);
+    try seedNoteSources(arena, &state, &replaced, &remindable, .earlier, &note_stamps, null, SeedHost.files, .{ .workspace_root = "/workspace" }, &notes);
 
     // The model last read that both files are gone, so neither counts as
     // delivered and no reminder says their rules still apply.
     try std.testing.expectEqual(@as(usize, 0), state.delivered_sources.items.len);
     try std.testing.expectEqual(@as(usize, 0), remindable.items.len);
     try std.testing.expectEqual(@as(usize, 2), replaced.items.len);
+}
+
+test "saved root-reuse note marks missing root stale without re-reading child file" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(std.testing.io, "work/tmp/wt-1");
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "work/AGENTS.md", .data = "ROOT_RULES_V1\n" });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "work/tmp/wt-1/AGENTS.md", .data = "ROOT_RULES_V1\n" });
+
+    const workspace = try io_mod.dirRealpathAlloc(arena, tmp.dir, "work");
+    const root_path = try std.Io.Dir.path.join(arena, &.{ workspace, "AGENTS.md" });
+    const wt_path = try std.Io.Dir.path.join(arena, &.{ workspace, "tmp", "wt-1", "AGENTS.md" });
+    const fs_files = context_contract.InstructionFiles{ .filesystem = {} };
+    const wt_stamp = fs_files.sourceStamp(arena, wt_path);
+    var root_digest: context_contract.ContentSha256 = undefined;
+    std.crypto.hash.sha2.Sha256.hash("ROOT_RULES_V1\n", &root_digest, .{});
+
+    var note_buf: std.Io.Writer.Allocating = .init(arena);
+    try context_contract.writeReusedRootHeader(&note_buf.writer, workspace, wt_path, std.Io.Dir.path.dirname(wt_path).?);
+    try note_buf.writer.writeAll("\nSame rules.\n</scoped-rules>");
+    var sources = [_]types.ContextNoteSource{.{ .path = wt_path, .stamp = wt_stamp }};
+    var notes = [_]types.PersistedContextNote{.{ .text = note_buf.written(), .after_tool_step_count = 0, .sources = &sources }};
+
+    {
+        var state: context_contract.DeliveryState = .{};
+        var replaced: std.ArrayList([]const u8) = .empty;
+        var remindable: std.ArrayList([]const u8) = .empty;
+        var note_stamps: std.ArrayList(types.ContextNoteSource) = .empty;
+        var reused: std.ArrayList([]const u8) = .empty;
+        try seedNoteSources(arena, &state, &replaced, &remindable, .earlier, &note_stamps, &reused, fs_files, .{
+            .workspace_root = workspace,
+            .active_root = .{ .path = root_path, .content_sha256 = root_digest, .stamp = fs_files.sourceStamp(arena, root_path) },
+        }, &notes);
+        try std.testing.expectEqual(@as(usize, 1), state.delivered_sources.items.len);
+        try std.testing.expectEqualStrings(wt_path, state.delivered_sources.items[0]);
+        try std.testing.expectEqual(@as(usize, 0), replaced.items.len);
+        try std.testing.expectEqual(@as(usize, 1), reused.items.len);
+    }
+
+    {
+        var state: context_contract.DeliveryState = .{};
+        var replaced: std.ArrayList([]const u8) = .empty;
+        var remindable: std.ArrayList([]const u8) = .empty;
+        var note_stamps: std.ArrayList(types.ContextNoteSource) = .empty;
+        var reused: std.ArrayList([]const u8) = .empty;
+        try seedNoteSources(arena, &state, &replaced, &remindable, .earlier, &note_stamps, &reused, fs_files, .{
+            .workspace_root = workspace,
+            .active_root = null,
+        }, &notes);
+        try std.testing.expectEqual(@as(usize, 0), state.delivered_sources.items.len);
+        try std.testing.expectEqual(@as(usize, 1), replaced.items.len);
+        try std.testing.expectEqual(@as(usize, 1), reused.items.len);
+    }
+
+    // After a summary, a surviving reference alone cannot stand in for the rules.
+    {
+        var state: context_contract.DeliveryState = .{};
+        var replaced: std.ArrayList([]const u8) = .empty;
+        var remindable: std.ArrayList([]const u8) = .empty;
+        var suffix = [_]ChatMessage{.{ .role = .system, .context_note = true, .content = notes[0].text, .context_note_sources = &sources }};
+        const guard: NoteSourceGuard = .{ .workspace_root = workspace };
+        try rebuildRuleDelivery(arena, &state, &replaced, &remindable, fs_files, guard, .{}, &.{}, &suffix);
+        try std.testing.expectEqual(@as(usize, 0), state.delivered_sources.items.len);
+        try std.testing.expect(containsString(replaced.items, wt_path));
+
+        suffix[0].content = "ROOT_RULES_V1\n";
+        try rebuildRuleDelivery(arena, &state, &replaced, &remindable, fs_files, guard, .{}, &.{}, &suffix);
+        try std.testing.expect(containsString(state.delivered_sources.items, wt_path));
+        try std.testing.expectEqual(@as(usize, 0), replaced.items.len);
+    }
+}
+
+test "activeRootForSelection falls back to null on compaction, checkpoint, or conflicting root notes" {
+    const alloc = std.testing.allocator;
+    var agent: runtime_agent.Agent = .{};
+    defer agent.deinit(alloc);
+    var path = "/w/AGENTS.md".*;
+    const digest: context_contract.ContentSha256 = @splat(0x42);
+    try agent.sent_rules.take(
+        alloc,
+        "<project-rules from=\"AGENTS.md\">rules</project-rules>",
+        &.{.{ .path = &path, .stamp = 11 }},
+        .{ .path = &path, .content_sha256 = digest, .stamp = 11 },
+    );
+    const noopStatic = struct {
+        fn append(_: *anyopaque, _: Allocator, _: *std.ArrayList(ChatMessage)) anyerror!void {}
+    }.append;
+    var deps: AgentRuntimeDeps = undefined;
+    deps.context_enabled = true;
+    deps.append_static_context = noopStatic;
+
+    try std.testing.expect(activeRootForSelection(&deps, &agent, false, false, &.{}, &.{}) != null);
+    try std.testing.expect(activeRootForSelection(&deps, &agent, true, false, &.{}, &.{}) == null);
+    try std.testing.expect(activeRootForSelection(&deps, &agent, false, true, &.{}, &.{}) == null);
+    try std.testing.expect(activeRootForSelection(&deps, &agent, false, false, &.{"/w/AGENTS.md"}, &.{}) == null);
+    try std.testing.expect(activeRootForSelection(&deps, &agent, false, false, &.{}, &.{.{ .path = "/w/AGENTS.md", .stamp = 0 }}) == null);
+    try std.testing.expect(activeRootForSelection(&deps, &agent, false, false, &.{}, &.{.{ .path = "/w/AGENTS.md", .stamp = 99 }}) == null);
+    const compacted = [_]types.HistoryTurn{.{ .compacted_summary = .{ .summary = @constCast("s"), .removed_turn_count = 1, .compaction_count = 1 } }};
+    try std.testing.expect(historyHasCompaction(&compacted));
+    try std.testing.expect(activeRootForSelection(&deps, &agent, false, historyHasCompaction(&compacted), &.{}, &.{}) == null);
 }
 
 test "a recovered turn's own notes end the reminders an earlier turn's notes left" {
@@ -5257,7 +5435,8 @@ test "a recovered turn's own notes end the reminders an earlier turn's notes lef
     var replaced: std.ArrayList([]const u8) = .empty;
     var remindable: std.ArrayList([]const u8) = .empty;
     var note_stamps: std.ArrayList(types.ContextNoteSource) = .empty;
-    try seedNoteDeliveredSources(arena, &state, &replaced, &remindable, &note_stamps, SeedHost.files, .{ .workspace_root = "/workspace" }, &history, .{ .context_notes = &recovered_notes });
+    var reused: std.ArrayList([]const u8) = .empty;
+    try seedNoteDeliveredSources(arena, &state, &replaced, &remindable, &note_stamps, &reused, SeedHost.files, .{ .workspace_root = "/workspace" }, &history, .{ .context_notes = &recovered_notes });
 
     // The recovered turn last said two files are gone and sent the third in
     // this very turn, so no reminder may say the earlier rules still apply.
@@ -5296,6 +5475,7 @@ fn seedNoteDeliveredSources(
     replaced: *std.ArrayList([]const u8),
     remindable: *std.ArrayList([]const u8),
     note_stamps: *std.ArrayList(types.ContextNoteSource),
+    reused_note_sources: ?*std.ArrayList([]const u8),
     instruction_files: context_contract.InstructionFiles,
     guard: NoteSourceGuard,
     history: []const types.HistoryTurn,
@@ -5307,9 +5487,9 @@ fn seedNoteDeliveredSources(
             .interrupted => |entry| entry.execution,
             .compacted_summary => continue,
         };
-        try seedNoteSources(arena, state, replaced, remindable, .earlier, note_stamps, instruction_files, guard, execution.context_notes);
+        try seedNoteSources(arena, state, replaced, remindable, .earlier, note_stamps, reused_note_sources, instruction_files, guard, execution.context_notes);
     }
-    if (recovery) |execution| try seedNoteSources(arena, state, replaced, remindable, .recovered, note_stamps, instruction_files, guard, execution.context_notes);
+    if (recovery) |execution| try seedNoteSources(arena, state, replaced, remindable, .recovered, note_stamps, reused_note_sources, instruction_files, guard, execution.context_notes);
 }
 
 /// Which turn saved the notes being seeded. A reminder repeats rules an
@@ -5323,6 +5503,11 @@ const NoteSourceGuard = struct {
     /// The files the instructions carry; a note on one is checked like the
     /// instructions are, whatever the read policy says.
     session_start: []const context_contract.RuleStamp = &.{},
+    /// Active root `<project-rules>` file in context, used to verify saved
+    /// root-reference notes after a restart.
+    active_root: ?context_contract.ActiveRootRule = null,
+    /// Live in-memory sent rules for this process, when available.
+    in_memory_rules: ?*const sent_rules.SentRules = null,
 
     /// Whether fx may stamp `path`, as a rule update would: not when a
     /// symlink replaced a folder on its path, nor outside the workspace
@@ -5345,12 +5530,39 @@ fn seedNoteSources(
     remindable: *std.ArrayList([]const u8),
     turn: NoteTurn,
     note_stamps: *std.ArrayList(types.ContextNoteSource),
+    reused_note_sources: ?*std.ArrayList([]const u8),
     instruction_files: context_contract.InstructionFiles,
     guard: NoteSourceGuard,
     notes: []const types.PersistedContextNote,
 ) Allocator.Error!void {
-    for (notes) |note| for (note.sources) |source| {
+    for (notes) |note| try seedRuleSources(arena, state, replaced, remindable, turn, note_stamps, reused_note_sources, instruction_files, guard, note.text, note.sources);
+}
+
+fn seedRuleSources(
+    arena: Allocator,
+    state: *context_contract.DeliveryState,
+    replaced: *std.ArrayList([]const u8),
+    remindable: *std.ArrayList([]const u8),
+    turn: NoteTurn,
+    note_stamps: *std.ArrayList(types.ContextNoteSource),
+    reused_note_sources: ?*std.ArrayList([]const u8),
+    instruction_files: context_contract.InstructionFiles,
+    guard: NoteSourceGuard,
+    note_text: []const u8,
+    sources: []const types.ContextNoteSource,
+) Allocator.Error!void {
+    for (sources) |source| {
         try putNoteStamp(arena, note_stamps, source);
+        const reused_root = try context_contract.noteReusedRootForSource(arena, guard.workspace_root, note_text, source.path);
+        if (reused_note_sources) |reused_list| {
+            if (reused_root) {
+                if (!containsString(reused_list.items, source.path)) {
+                    try reused_list.append(arena, try arena.dupe(u8, source.path));
+                }
+            } else {
+                removeString(reused_list, source.path);
+            }
+        }
         if (!try guard.mayStamp(arena, instruction_files, source.path)) {
             debug_trace.logf("context", "context note source not checked: fx may not read it path={s}", .{source.path});
             continue;
@@ -5363,9 +5575,14 @@ fn seedNoteSources(
         // Notes come oldest first, so the newest note on a file decides: one
         // that said the file is gone, or that a change made stale, ends what
         // an older note delivered.
-        if (source.stamp == 0 or source.stamp != current) {
+        var root_ref_stale = false;
+        if (reused_root and source.stamp != 0 and source.stamp == current) {
+            const held_in_memory = if (guard.in_memory_rules) |rules| rules.holds(source.path) else false;
+            if (!held_in_memory and guard.active_root == null) root_ref_stale = true;
+        }
+        if (source.stamp == 0 or source.stamp != current or root_ref_stale) {
             debug_trace.logf("context", "context note source not counted as delivered reason={s} path={s}", .{
-                if (source.stamp == 0) "deleted" else if (current == 0) "missing" else "changed",
+                if (source.stamp == 0) "deleted" else if (current == 0) "missing" else if (root_ref_stale) "root_missing" else "changed",
                 source.path,
             });
             if (!containsString(replaced.items, source.path)) try replaced.append(arena, try arena.dupe(u8, source.path));
@@ -5382,7 +5599,33 @@ fn seedNoteSources(
             .earlier => if (!containsString(remindable.items, source.path)) try remindable.append(arena, try arena.dupe(u8, source.path)),
             .recovered => removeString(remindable, source.path),
         }
-    };
+    }
+}
+
+/// After a cut only the notes still in the request count as delivered (D93).
+/// In particular a reminder cannot take the place of a rule that was cut.
+fn rebuildRuleDelivery(
+    arena: Allocator,
+    state: *context_contract.DeliveryState,
+    replaced: *std.ArrayList([]const u8),
+    remindable: *std.ArrayList([]const u8),
+    files: context_contract.InstructionFiles,
+    guard: NoteSourceGuard,
+    snapshot: context_contract.GatheredContextSnapshot,
+    history: []const types.HistoryTurn,
+    suffix: []const ChatMessage,
+) Allocator.Error!void {
+    state.deinit(arena);
+    state.* = try context_contract.DeliveryState.initFromSnapshot(arena, snapshot);
+    replaced.clearRetainingCapacity();
+    remindable.clearRetainingCapacity();
+    var stamps: std.ArrayList(types.ContextNoteSource) = .empty;
+    try seedNoteDeliveredSources(arena, state, replaced, remindable, &stamps, null, files, guard, history, null);
+    for (suffix) |message| {
+        if (message.role != .system or !message.context_note) continue;
+        try seedRuleSources(arena, state, replaced, remindable, .recovered, &stamps, null, files, guard, message.content orelse "", message.context_note_sources);
+    }
+    debug_trace.logf("context", "rebuilt rule delivery after compaction delivered={d} reminders={d}", .{ state.delivered_sources.items.len, remindable.items.len });
 }
 
 /// Keeps the newest saved note's stamp for each file; notes come oldest first.
@@ -5395,11 +5638,41 @@ fn putNoteStamp(arena: Allocator, note_stamps: *std.ArrayList(types.ContextNoteS
     try note_stamps.append(arena, .{ .path = try arena.dupe(u8, source.path), .stamp = source.stamp });
 }
 
+fn historyHasCompaction(history: []const types.HistoryTurn) bool {
+    for (history) |turn| {
+        if (turn == .compacted_summary) return true;
+    }
+    return false;
+}
+
+fn activeRootForSelection(
+    deps: *const AgentRuntimeDeps,
+    agent: *const runtime_agent.Agent,
+    has_resumed_checkpoint: bool,
+    has_compaction: bool,
+    replaced_sources: []const []const u8,
+    note_stamps: []const types.ContextNoteSource,
+) ?context_contract.ActiveRootRule {
+    if (!deps.context_enabled or deps.append_static_context == null) return null;
+    if (has_resumed_checkpoint or has_compaction) return null;
+    if (agent.sent_rules.instructions == null) return null;
+    const root = agent.sent_rules.activeRoot() orelse return null;
+    if (containsString(replaced_sources, root.path)) return null;
+    for (note_stamps) |entry| {
+        if (std.mem.eql(u8, entry.path, root.path)) {
+            if (entry.stamp == 0 or (root.stamp != 0 and entry.stamp != root.stamp)) return null;
+        }
+    }
+    return root;
+}
+
 fn candidateHasApplicableContextDelta(
     arena: Allocator,
     context_registry: context_contract.Registry,
     config: Config,
     context_delivery_state: *const context_contract.DeliveryState,
+    active_root: ?context_contract.ActiveRootRule,
+    replaced_sources: []const []const u8,
     candidate: tool_preparation.Candidate,
     instructions: *runtime_user_hooks.InstructionFilterState,
     read_check: *InstructionReadCheck,
@@ -5418,6 +5691,8 @@ fn candidateHasApplicableContextDelta(
         .context_limits = config.context_limits,
         .instruction_filter = instructions.filter(),
         .outside_read_policy = read_check.policy(),
+        .active_root = active_root,
+        .replaced_sources = replaced_sources,
     });
     defer selected.deinit(arena);
     return selected.content != null;
@@ -8104,6 +8379,9 @@ const ContextOverflowRecovery = struct {
     /// The step has not compacted for an overflow yet.
     recovery_available: bool = true,
     cancelled: bool = false,
+    /// A refusal that names no cause most likely refused the request's
+    /// length (`agent_stream_provider.refusedForLength`).
+    refused_for_length: bool = false,
 };
 
 fn shouldRecoverContextOverflow(failure: agent_stream_provider.Failure, recovery: ContextOverflowRecovery) bool {
@@ -8111,7 +8389,22 @@ fn shouldRecoverContextOverflow(failure: agent_stream_provider.Failure, recovery
         recovery.recovery_available and
         recovery.has_compactable_context and
         recovery.replay_safe and
-        agent_stream_provider.isContextOverflow(failure);
+        (agent_stream_provider.isContextOverflow(failure) or recovery.refused_for_length);
+}
+
+/// A request a step compacted for after its provider refused it as too long,
+/// on a model whose context window fx does not know.
+const UnknownWindowRefusal = struct {
+    /// `model_provider.routeKey`, in the turn's arena.
+    route: []const u8,
+    estimated_tokens: usize,
+};
+
+test "a bare refusal judged too long compacts on the same terms as a named overflow" {
+    const bare: agent_stream_provider.Failure = .{ .kind = .invalid_request, .detail = @constCast("AI_APICallError: Bad Request") };
+    try std.testing.expect(shouldRecoverContextOverflow(bare, .{ .has_compactable_context = true, .refused_for_length = true }));
+    try std.testing.expect(!shouldRecoverContextOverflow(bare, .{ .has_compactable_context = true }));
+    try std.testing.expect(!shouldRecoverContextOverflow(bare, .{ .has_compactable_context = true, .refused_for_length = true, .recovery_available = false }));
 }
 
 /// What decides whether a refused request heals the compaction block it
@@ -8951,10 +9244,13 @@ fn onProviderEvent(raw: *anyopaque, event: agent_stream_provider.Event) void {
         .reasoning_delta => |chunk| runtime_assistant_stream.onStreamReasoningChunk(ctx.stream, chunk),
         .tool_input_delta => |chunk| runtime_assistant_stream.onStreamToolInputChunk(ctx.stream, chunk),
         .tool_input_progress => |progress| runtime_assistant_stream.onStreamToolInputProgress(ctx.stream, progress.id, progress.arguments),
-        .tool_started => |tool| if (ctx.required_vision)
-            onRequiredVisionStreamToolStart(ctx.stream, tool.id, tool.name, tool.label, tool.arguments_json)
-        else
-            runtime_assistant_stream.onStreamToolStart(ctx.stream, tool.id, tool.name, tool.label, tool.arguments_json),
+        .tool_started => |tool| {
+            if (tool.early_request and !ctx.stream.hooks.early_tool_request_notices) return;
+            if (ctx.required_vision)
+                onRequiredVisionStreamToolStart(ctx.stream, tool.id, tool.name, tool.label, tool.arguments_json)
+            else
+                runtime_assistant_stream.onStreamToolStart(ctx.stream, tool.id, tool.name, tool.label, tool.arguments_json);
+        },
         .provider_tool_result => |call| finishStreamedProviderCall(ctx, call),
         .reasoning_started => runtime_assistant_stream.onStreamReasoningStart(ctx.stream),
     }
@@ -10615,20 +10911,24 @@ fn processQueuedPromptInner(
             debug_trace.logf("skills", "explicit skill note queued index={d} bytes={d}", .{ explicit_note_index.?, section.text.len });
         }
     }
-    agent.restoreRequestTokenCalibration(job.history, try model_provider.routeKey(arena, job.provider, job.model));
+    const job_route = try model_provider.routeKey(arena, job.provider, job.model);
+    agent.restoreRequestTokenCalibration(job.history, job_route);
+    agent.restoreLearnedContextWindow(job.history, job_route);
     const toolbox_menu = try toolboxMenu(lifecycle.outcome_allocator, arena, deps, config, agent, job, finalization, if (skill_section) |*section| section else null, request_capabilities.context_window, &within_turn_suffix);
     // A resumed conversation sends the rules its instructions held (D93).
     const rules_attempt = if (job.resumed.checkpoint) |checkpoint| checkpoint.execution else null;
+    const restoring_rules = agent.sent_rules.instructions == null;
     try agent.restoreSentRules(lifecycle.outcome_allocator, job.history, rules_attempt, config.workspace_root);
-    try appendStablePromptContext(lifecycle.outcome_allocator, arena, deps, config, agent, job.context_snapshot.rule_stamps, toolbox_menu orelse if (skill_section) |section| section.text else null, &stable_prefix);
-    try keepSentRules(arena, agent, rules_attempt, config.workspace_root, runtime_agent.compactionCount(job.history), finalization);
-    // The session's start context, from SessionStart or SubagentStart, is the same in every request of the
-    // session, so each turn of the session puts it in its stable instructions.
-    if (turn_hooks.sessionContext(arena)) |session_context| {
-        const start = stable_prefix.items.len;
-        try stable_prefix.append(arena, .{ .role = .system, .content = session_context });
-        markCacheBreakpoint(stable_prefix.items[start..]);
+    if (restoring_rules and agent.sent_rules.instructions != null) {
+        if (job.context_snapshot.active_root) |root| try agent.sent_rules.matchRestoredRoot(lifecycle.outcome_allocator, root.view());
     }
+    const stable_inputs: StableInputs = .{
+        .catalog = toolbox_menu orelse if (skill_section) |section| section.text else null,
+        .session_context = turn_hooks.sessionContext(arena),
+        .active_root = if (job.context_snapshot.active_root) |root| root.view() else null,
+    };
+    try appendStablePromptContext(lifecycle.outcome_allocator, arena, deps, config, agent, job.context_snapshot.rule_stamps, stable_inputs, &stable_prefix);
+    try keepSentRules(arena, agent, rules_attempt, config.workspace_root, runtime_agent.compactionCount(job.history), finalization);
     const active_history = job.history;
     const history_trace = try HistoryProjectionTrace.begin(arena, finish_trace.ctx, active_history, stable_prefix.items.len);
     // A resumed request continues the turn fx stopped, so the stopped turn is
@@ -10750,6 +11050,7 @@ fn processQueuedPromptInner(
         arena,
         turn_id,
         stable_prefix.items,
+        stable_inputs,
         &history_messages,
         &within_turn_suffix,
         &overlay_arena_state,
@@ -11303,6 +11604,13 @@ fn commitContextCompaction(
     return deps.propagate_history_turn(deps.ctx, .{ .compacted_summary = summary });
 }
 
+// Keep the original menu and hook result when a summary starts a new prefix.
+const StableInputs = struct {
+    active_root: ?context_contract.ActiveRootRule,
+    catalog: ?[]const u8,
+    session_context: ?[]const u8,
+};
+
 fn appendStablePromptContext(
     owner: Allocator,
     alloc: Allocator,
@@ -11310,7 +11618,7 @@ fn appendStablePromptContext(
     config: Config,
     agent: *runtime_agent.Agent,
     rule_stamps: []const context_contract.RuleStamp,
-    skill_catalog_text: ?[]const u8,
+    inputs: StableInputs,
     messages: *std.ArrayList(ChatMessage),
 ) !void {
     const start = messages.items.len;
@@ -11321,7 +11629,7 @@ fn appendStablePromptContext(
     // a session in another worktree or repository can read them from the
     // cache (tests/tla/prompt_context/PromptCache.tla CrossRepoReuse).
     markCacheBreakpoint(messages.items[start..]);
-    for ([_][]const u8{ skill_catalog_text orelse "", config.host_instructions }) |content| {
+    for ([_][]const u8{ inputs.catalog orelse "", config.host_instructions }) |content| {
         if (content.len > 0) try messages.append(alloc, .{ .role = .system, .content = content });
     }
     if (config.model_prompt_overlay) |overlay| {
@@ -11329,12 +11637,15 @@ fn appendStablePromptContext(
     }
     // The session-start project rules; rules a tool call reaches later ride
     // on its tool result instead (D93).
-    try appendProjectRules(owner, alloc, deps, agent, rule_stamps, messages);
+    try appendProjectRules(owner, alloc, deps, agent, rule_stamps, inputs.active_root, messages);
     // The skill catalog and project rules name workspace paths. A breakpoint
     // at the end of the stable instructions keeps them cached when only the
     // per-step turn context after them changes (PromptCache.tla
     // SameWorktreeReuse and ContextChangeKeepsStable).
     markCacheBreakpoint(messages.items[start..]);
+    if (inputs.session_context) |text| {
+        try messages.append(alloc, .{ .role = .system, .content = text, .cache_breakpoint = true });
+    }
 }
 
 /// The rules every save of the turn carries (D93): what its first attempt
@@ -11371,6 +11682,7 @@ fn appendProjectRules(
     deps: *const AgentRuntimeDeps,
     agent: *runtime_agent.Agent,
     rule_stamps: []const context_contract.RuleStamp,
+    active_root: ?context_contract.ActiveRootRule,
     messages: *std.ArrayList(ChatMessage),
 ) !void {
     const append = deps.append_static_context orelse return;
@@ -11383,7 +11695,7 @@ fn appendProjectRules(
             return messages.appendSlice(arena, fresh.items);
         }
         const text = if (fresh.items.len == 1) fresh.items[0].content orelse "" else "";
-        try agent.sent_rules.take(owner, text, rule_stamps);
+        try agent.sent_rules.take(owner, text, rule_stamps, active_root);
         debug_trace.logf("context", "project rules kept bytes={d} files={d}", .{ text.len, rule_stamps.len });
     }
     const text = agent.sent_rules.instructions.?;
@@ -11461,11 +11773,13 @@ test "a /compact resolves capabilities that name no context window, and keeps th
 }
 
 /// The sizes a `/compact` works with. It runs outside a turn, so first it
-/// takes the calibration `history` saved for `provider`'s `model`, as a
-/// turn's first request does: after a resume, or once the conversation came
-/// back to them from another provider or model.
+/// takes the calibration and the learned context window `history` saved for
+/// `provider`'s `model`, as a turn's first request does: after a resume, or
+/// once the conversation came back to them from another provider or model.
 pub fn manualCompactionSize(arena: Allocator, agent: *runtime_agent.Agent, history: []const types.HistoryTurn, capabilities: model_capabilities.Capabilities, percent: u8, provider: model_provider.ProviderId, model: []const u8) Allocator.Error!compactor.Size {
-    agent.restoreRequestTokenCalibration(history, try model_provider.routeKey(arena, provider, model));
+    const route = try model_provider.routeKey(arena, provider, model);
+    agent.restoreRequestTokenCalibration(history, route);
+    agent.restoreLearnedContextWindow(history, route);
     return compactionSize(agent, capabilities, percent, provider, model);
 }
 
@@ -11497,11 +11811,35 @@ test "a /compact takes the calibration its history saved for its own provider an
     try std.testing.expect(elsewhere.correction == null);
 }
 
+test "compaction stays below a learned context window only where the catalog gives none" {
+    var agent: runtime_agent.Agent = .{};
+    defer agent.deinit(std.testing.allocator);
+    try std.testing.expectEqual(@as(?usize, null), compactionSize(&agent, .{}, 80, .gateway, "private/model").compact_at_tokens);
+
+    agent.learnContextWindow("gateway\x00private/model", 100_000);
+    const learned = compactionSize(&agent, .{}, 80, .gateway, "private/model");
+    try std.testing.expectEqual(@as(?usize, 80_000), learned.compact_at_tokens);
+    // It sets when to compact, never a size that stops a send.
+    try std.testing.expectEqual(@as(?usize, null), learned.usable_tokens);
+    // The catalog's window wins, and another model learned nothing.
+    try std.testing.expectEqual(@as(?usize, 400_000), compactionSize(&agent, .{ .context_window = 500_000 }, 80, .gateway, "private/model").compact_at_tokens);
+    try std.testing.expectEqual(@as(?usize, null), compactionSize(&agent, .{}, 80, .gateway, "other/model").compact_at_tokens);
+}
+
 /// The sizes compaction works with for `provider`'s `model`, including what
-/// `agent` measured of its recent requests to them: their fixed part, and how
-/// far fx's token estimate ran from the provider's count.
+/// `agent` measured of its recent requests to them: their fixed part, how
+/// far fx's token estimate ran from the provider's count, and the context
+/// window it learned when the catalog gives none.
 fn compactionSize(agent: *const runtime_agent.Agent, capabilities: model_capabilities.Capabilities, percent: u8, provider: model_provider.ProviderId, model: []const u8) compactor.Size {
     var size = compactor.Size.of(capabilities, percent);
+    // A learned window only says when to compact. It never stops a send:
+    // only a request the model takes can show it was wrong
+    // (`runtime_agent.Agent.noteTakenRequest`).
+    if (capabilities.context_window == null) if (agent.learnedContextWindow(provider.label(), model)) |tokens| {
+        var learned = capabilities;
+        learned.context_window = std.math.cast(u32, tokens) orelse std.math.maxInt(u32);
+        size.compact_at_tokens = compactor.Size.of(learned, percent).compact_at_tokens;
+    };
     size.fixed_tokens = agent.requestFixedTokens(provider.label(), model);
     if (agent.request_token_calibration) |*calibration| {
         const cost = calibration.cost;
@@ -12378,7 +12716,8 @@ fn processQueuedPromptLoop(
     finalization: *TurnFinalizationGuard,
     arena: Allocator,
     turn_id: u64,
-    stable_prefix: []const ChatMessage,
+    initial_prefix: []const ChatMessage,
+    stable_inputs: StableInputs,
     history_messages_ptr: *std.ArrayList(ChatMessage),
     within_turn_suffix_ptr: *std.ArrayList(ChatMessage),
     overlay_arena_state: *std.heap.ArenaAllocator,
@@ -12417,6 +12756,8 @@ fn processQueuedPromptLoop(
     // The provider's count of the first request after a compaction is traced,
     // so its size can be checked against the room compaction had.
     var trace_count_after_compaction = false;
+    var stable_prefix = initial_prefix;
+    var refresh_rules = deps.context_enabled and deps.context_registry != null and agent.sent_rules.instructions != null;
     var compaction_history = job.history;
     // A session saved with raw turns after fx's own summary whose reasoning
     // the route binds compacts them all before its first request
@@ -12458,6 +12799,8 @@ fn processQueuedPromptLoop(
     var remind_sources: std.ArrayList([]const u8) = .empty;
     // The newest saved note's stamp for each file a note delivered.
     var note_stamps: std.ArrayList(types.ContextNoteSource) = .empty;
+    var reused_note_sources: std.ArrayList([]const u8) = .empty;
+    const history_has_compaction = historyHasCompaction(job.history);
     // The permission policy decides each rule file outside the workspace that a selection would load.
     var instruction_read_check: InstructionReadCheck = .{
         .deps = deps,
@@ -12473,11 +12816,14 @@ fn processQueuedPromptLoop(
         &replaced_note_sources,
         &remind_sources,
         &note_stamps,
+        &reused_note_sources,
         registry.instruction_files,
         .{
             .workspace_root = config.workspace_root,
             .read_policy = instruction_read_check.policy(),
             .session_start = job.context_snapshot.rule_stamps,
+            .active_root = agent.sent_rules.activeRoot(),
+            .in_memory_rules = &agent.sent_rules,
         },
         job.history,
         if (job.resumed.checkpoint) |checkpoint| checkpoint.execution else null,
@@ -12499,6 +12845,7 @@ fn processQueuedPromptLoop(
         if (deps.image_folder_rules) job.images else &.{},
         job.attached_files,
         &context_delivery_state,
+        activeRootForSelection(deps, agent, job.resumed.checkpoint != null, history_has_compaction or active_compaction_handoff != null, replaced_note_sources.items, note_stamps.items),
         replaced_note_sources.items,
         &remind_sources,
         &pending_context_notes,
@@ -12507,21 +12854,25 @@ fn processQueuedPromptLoop(
     );
     // Rule files edited since the model got its copy join the turn's own
     // message after the attachments' rules.
-    if (deps.context_enabled) if (deps.context_registry) |registry| try queueRuleUpdates(
-        lifecycle.outcome_allocator,
-        arena,
-        deps,
-        registry,
-        config,
-        agent,
-        job.context_snapshot.rule_stamps,
-        note_stamps.items,
-        &context_delivery_state,
-        &replaced_note_sources,
-        &pending_context_notes,
-        &instruction_filter_state,
-        &instruction_read_check,
-    );
+    var covered_update: ?[]const u8 = null;
+    if (deps.context_enabled) if (deps.context_registry) |registry| {
+        covered_update = try queueRuleUpdates(
+            lifecycle.outcome_allocator,
+            arena,
+            deps,
+            registry,
+            config,
+            agent,
+            job.context_snapshot.rule_stamps,
+            note_stamps.items,
+            reused_note_sources.items,
+            &context_delivery_state,
+            &replaced_note_sources,
+            &pending_context_notes,
+            &instruction_filter_state,
+            &instruction_read_check,
+        );
+    };
     const root_user_intent_context = try turnRootUserContext(arena, config, job);
     var active_api_key: []const u8 = job.api_key;
     var owned_refreshed_api_key: ?[]u8 = null;
@@ -12898,6 +13249,9 @@ fn processQueuedPromptLoop(
         // A provider refused the step's request for the compaction block it
         // carried; fx's own summary takes the block's place once.
         var refused_block_recovery: ContextOverflowRecoveryState = .ready;
+        // Its size becomes the model's learned context window once a request
+        // after the compaction is accepted, which proves the length was the cause.
+        var unknown_window_refusal: ?UnknownWindowRefusal = null;
         var request_size_retries: usize = 0;
         // The route and images of the last request refused for its size.
         var request_images_last_refused: ?SizeRefusal = null;
@@ -13475,6 +13829,7 @@ fn processQueuedPromptLoop(
                     var summary_model: runtime_text_completion.CompactorCaller = .{
                         .observer = deps.observer,
                         .model_calls = turn_model_calls.sink(&job.provider),
+                        .last_taken_bytes = agent.lastTakenRequestBytes(job.provider.label(), gateway_model),
                         .stream_provider = deps.agent_stream_provider,
                         .cooperative_transport_pulse = deps.cooperative_transport_pulse,
                         .provider = job.provider,
@@ -13638,6 +13993,28 @@ fn processQueuedPromptLoop(
                             }
                             debug_trace.logf("context", "runtime context from summary step={d} messages={d} update={}", .{ current_step_index, runtime_context.messages().len, restart.update != null });
                         }
+                        // A provider block keeps its original prefix. After fx's own
+                        // summary the update may be gone, so use the rules already
+                        // gathered for this turn. They stay fixed through later cuts.
+                        if (refresh_rules and try compactor.providerBlock(overlay_arena, outcome.checkpoint.summary) == null) {
+                            var fresh: std.ArrayList(ChatMessage) = .empty;
+                            agent.sent_rules.clear(lifecycle.outcome_allocator);
+                            try appendStablePromptContext(lifecycle.outcome_allocator, arena, deps, config, agent, job.context_snapshot.rule_stamps, stable_inputs, &fresh);
+                            stable_prefix = fresh.items;
+                            agent.request_fixed_tokens = null;
+                            refresh_rules = false;
+                            const instructions: []const u8 = agent.sent_rules.instructions orelse "";
+                            if (current_step_index == 1 and next_history.len == 1 and instructions.len > 0) {
+                                if (covered_update) |update| removeCoveredUpdate(&within_turn_suffix, compacted_suffix_len, update);
+                            }
+                        }
+                        if (deps.context_enabled) if (deps.context_registry) |registry| {
+                            try rebuildRuleDelivery(arena, &context_delivery_state, &replaced_note_sources, &remind_sources, registry.instruction_files, .{
+                                .workspace_root = config.workspace_root,
+                                .read_policy = instruction_read_check.policy(),
+                                .session_start = job.context_snapshot.rule_stamps,
+                            }, job.context_snapshot, next_history, within_turn_suffix.items[compacted_suffix_len..]);
+                        };
                         finalization.compacted_execution = .{
                             .tool_steps = finalization.compacted_execution.tool_steps + active_cut.tool_steps,
                             .steering = finalization.compacted_execution.steering + active_cut.steering,
@@ -14206,7 +14583,7 @@ fn processQueuedPromptLoop(
                     }
                 }
                 agent.observeUsage(completion.usage);
-                recordReply(deps, &job, &.init(completion.usage, completion.price, completion.generation_id));
+                recordReply(deps, &job, &completion.receipt());
                 armCacheWarming(deps, .{
                     .candidate = .{
                         .gateway_with_direct_credential = job.provider == .gateway and
@@ -14338,22 +14715,36 @@ fn processQueuedPromptLoop(
                     reset_stream_for_next_attempt = true;
                     continue;
                 };
+                const window_unknown = request_capabilities.context_window == null;
+                const refused_for_length = if (request_cost_for_attempt) |cost| agent_stream_provider.refusedForLength(failure, .{
+                    .names_no_cause = gateway_error_format.namesNoCause(overlay_arena, failure.detail orelse ""),
+                    .window_unknown = window_unknown,
+                    .request_bytes = cost.serialized_bytes,
+                    .last_taken_bytes = agent.lastTakenRequestBytes(job.provider.label(), gateway_model),
+                    .untried_images = (try agent.image_refusals.untried(overlay_arena, attempt_route, try request_image_budget.imageKeys(overlay_arena, request_data.messages))).len,
+                    .out_of_credits = gateway_error_format.namesOutOfCredits(overlay_arena, failure.detail orelse ""),
+                }) else false;
                 if (shouldRecoverContextOverflow(failure, .{
                     .has_compactable_context = has_compactable_context,
                     .replay_safe = attemptReplaySafe(&stream_ctx),
                     .recovery_available = context_overflow_recovery == .ready,
                     .cancelled = config.cancel_flag.load(.seq_cst),
+                    .refused_for_length = refused_for_length,
                 })) {
                     compactor.traceEvent(
                         step_ctx,
                         .provider_overflow_recovery,
-                        "model={s} request_bytes={d} estimated_tokens={d}",
+                        "model={s} request_bytes={d} estimated_tokens={d} cause={s}",
                         .{
                             gateway_model,
                             if (request_cost_for_attempt) |cost| cost.serialized_bytes else 0,
                             if (request_cost_for_attempt) |cost| cost.estimated_input_tokens else 0,
+                            if (agent_stream_provider.isContextOverflow(failure)) "named" else "outgrew_last_taken",
                         },
                     );
+                    if (window_unknown) if (request_cost_for_attempt) |cost| {
+                        unknown_window_refusal = .{ .route = attempt_route, .estimated_tokens = cost.estimated_input_tokens };
+                    };
                     _ = summary_accumulator.finishTokenRequestWithoutUsage(false);
                     stream_result.deinit(arena);
                     stream_result_set = false;
@@ -15164,6 +15555,24 @@ fn processQueuedPromptLoop(
             if (streamSucceeded(stream_result)) {
                 agent.image_refusals.noteRefused(images_refused_in_step);
                 agent.image_refusals.noteAccepted(attempt_route, try request_image_budget.imageKeys(overlay_arena, request_data.messages));
+                if (request_cost_for_attempt) |taken| {
+                    const refused_here: ?usize = if (unknown_window_refusal) |refusal|
+                        (if (std.mem.eql(u8, refusal.route, attempt_route)) refusal.estimated_tokens else null)
+                    else
+                        null;
+                    if (refused_here) |refused_tokens| {
+                        agent.learnFromRefusal(attempt_route, refused_tokens, taken.estimated_input_tokens);
+                        compactor.traceLog(false, "context window learned model={s} refused_tokens={d} taken_tokens={d} learned={any}", .{
+                            gateway_model,
+                            refused_tokens,
+                            taken.estimated_input_tokens,
+                            agent.learnedContextWindow(job.provider.label(), gateway_model),
+                        });
+                    } else {
+                        agent.noteTakenRequest(attempt_route, taken.estimated_input_tokens);
+                    }
+                }
+                unknown_window_refusal = null;
             }
             successful_gateway_model = gateway_model;
             successful_request_cost = request_cost_for_attempt;
@@ -16316,6 +16725,7 @@ fn processQueuedPromptLoop(
         if (deps.context_enabled and preparation_batch.applicable_targets.items.len > 0) {
             const context_registry = deps.context_registry orelse
                 return error.ContextRegistryUnavailable;
+            const active_root = activeRootForSelection(deps, agent, job.resumed.checkpoint != null, history_has_compaction or active_compaction_handoff != null, replaced_note_sources.items, note_stamps.items);
             var selected = context_registry.selectDefaultApplicableContext(arena, .{
                 .workspace_root = config.workspace_root,
                 .access_scope = config.access_scope,
@@ -16326,6 +16736,8 @@ fn processQueuedPromptLoop(
                 .context_limits = config.context_limits,
                 .instruction_filter = instruction_filter_state.filter(),
                 .outside_read_policy = instruction_read_check.policy(),
+                .active_root = active_root,
+                .replaced_sources = replaced_note_sources.items,
             }) catch |err| {
                 return settleFailedContextGate(
                     deps,
@@ -16367,6 +16779,8 @@ fn processQueuedPromptLoop(
                             context_registry,
                             config,
                             &context_delivery_state,
+                            active_root,
+                            replaced_note_sources.items,
                             candidate,
                             &instruction_filter_state,
                             &instruction_read_check,
@@ -16463,7 +16877,19 @@ fn processQueuedPromptLoop(
         const step_has_content = !terminal_provider_completion and completion.content != null and completion.content.?.len > 0;
         empty_reply_nudged = false;
         if (step_has_content) {
-            try endReply(deps);
+            // `onStreamToolStart` already closed pre-tool prose with "\n" and
+            // `.answer_break` before showing the early pending tool row. Do not
+            // emit another "\n" after that tool row when no text followed it,
+            // or the transcript opens an empty reply before command output.
+            if (deps.pending_tool_headers and
+                stream_ctx.provisional_statuses.hasAnyShown() and
+                stream_ctx.saw_visible_text and
+                !stream_ctx.saw_visible_text_after_tool_start)
+            {
+                try deps.push_text(deps.ctx, .answer_break);
+            } else {
+                try endReply(deps);
+            }
             silent_tool_steps = 0;
         } else {
             silent_tool_steps += 1;
@@ -16483,6 +16909,11 @@ fn processQueuedPromptLoop(
         for (effective_tool_calls) |tool_call| {
             malformed_arguments_retry.observe(tool_call);
         }
+        for (effective_tool_calls, 0..) |*call, call_index| {
+            const order: types.ToolStepOrder = .{ .step_id = step_ctx.step_id, .ordinal = @intCast(call_index) };
+            call.step_order = order;
+            if (toolbox_subjects[call_index]) |*subject| subject.step_order = order;
+        }
         var settled_vision_ids: std.ArrayList(usize) = .empty;
         step_scope.settled_vision_ids = &settled_vision_ids;
         var parallel_skip_until: usize = 0;
@@ -16493,6 +16924,7 @@ fn processQueuedPromptLoop(
             const identity_call = prepared_tool_call.call();
             var tool_call = toolbox_subjects[tool_call_index] orelse identity_call;
             tool_call.resolved_display_target = effective_tool_calls[tool_call_index].resolved_display_target;
+            tool_call.step_order = effective_tool_calls[tool_call_index].step_order;
             const root_live_permission_mode = snapshotRootPermissionMode(deps);
             const root_action_permission_mode = permissionModeForAction(
                 job.permission_mode,
@@ -17572,6 +18004,8 @@ fn processQueuedPromptLoop(
                     deps,
                     config,
                     &context_delivery_state,
+                    activeRootForSelection(deps, agent, job.resumed.checkpoint != null, history_has_compaction or active_compaction_handoff != null, replaced_note_sources.items, note_stamps.items),
+                    replaced_note_sources.items,
                     step_ctx,
                     tool_call,
                     preparation_batch.preparations[tool_call_index],
@@ -18567,19 +19001,36 @@ fn processQueuedPromptLoop(
                 tool_call,
                 execution,
             );
-            try runtime_tool_presentation.finishExecutedToolStatus(
-                deps,
-                call_allocator,
-                turn_id,
-                execution_call,
-                status_started,
-                tool_display_target,
-                execution,
-                safe_tool_output,
-                prepared.memory,
-                execution.diff_entry,
-                advertised_dynamic_tool_names,
-            );
+            if (status_started) {
+                try runtime_tool_presentation.finishExecutedToolStatus(
+                    deps,
+                    call_allocator,
+                    turn_id,
+                    execution_call,
+                    status_started,
+                    tool_display_target,
+                    execution,
+                    safe_tool_output,
+                    prepared.memory,
+                    execution.diff_entry,
+                    advertised_dynamic_tool_names,
+                );
+            } else if (stream_ctx.provisional_statuses.visibleId(execution_call) != null) {
+                _ = try stream_ctx.provisional_statuses.finishExecutedCall(
+                    deps,
+                    stream_ctx.alloc,
+                    call_allocator,
+                    turn_id,
+                    execution_call,
+                    status_started,
+                    tool_display_target,
+                    execution,
+                    safe_tool_output,
+                    prepared.memory,
+                    execution.diff_entry,
+                    advertised_dynamic_tool_names,
+                );
+            }
             if (status_started) tool_scope.command_replay_capture = null;
             if (execution_is_command) {
                 try deps.push_command_output_complete(deps.ctx, execution_lifecycle_id);

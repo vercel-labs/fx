@@ -704,6 +704,7 @@ pub const StreamCallbacks = struct {
     on_reasoning: ?stream_provider.StreamCallback = null,
     on_reasoning_start: ?stream_provider.ReasoningStartCallback = null,
     on_tool_input: ?stream_provider.StreamCallback = null,
+    on_tool_input_progress: ?stream_provider.ToolInputProgressCallback = null,
 };
 
 const ToolAccumulator = struct {
@@ -769,6 +770,9 @@ const ToolAccumulator = struct {
             self.arguments.appendSliceAssumeCapacity(arguments);
         }
         self.arguments_finalized = true;
+        if (self.arguments.items.len > 0) if (callbacks.on_tool_input_progress) |callback| {
+            callback(callbacks.context, self.id, self.arguments.items);
+        };
     }
 };
 
@@ -982,8 +986,16 @@ pub const Reducer = struct {
                         if (value != .string) return error.InvalidEvent;
                         try appendToolArguments(alloc, &tool.arguments, value.string, limits.tool_arguments_bytes);
                     }
+                    const has_valid_args = tool.arguments.items.len > 0 and
+                        !json_depth.exceeds(tool.arguments.items) and
+                        (try types.ToolArgumentIntegrity.classifyFunctionInput(alloc, tool.arguments.items)) == .valid;
                     if (callbacks.on_tool_start) |callback| {
-                        callback(callbacks.context, tool.id, name, null, null);
+                        callback(callbacks.context, tool.id, name, null, if (has_valid_args) tool.arguments.items else null);
+                    }
+                    if (!has_valid_args and tool.arguments.items.len > 0) {
+                        if (callbacks.on_tool_input_progress) |callback| {
+                            callback(callbacks.context, tool.id, tool.arguments.items);
+                        }
                     }
                 } else {
                     const index = findTool(self.tools.items, output_index).?;
@@ -1040,6 +1052,9 @@ pub const Reducer = struct {
             if (self.tools.items[index].arguments_finalized and delta.len > 0) return error.ResponsesToolCallConflict;
             try appendToolArguments(alloc, &self.tools.items[index].arguments, delta, limits.tool_arguments_bytes);
             if (callbacks.on_tool_input) |callback| callback(callbacks.context, delta);
+            if (delta.len > 0) if (callbacks.on_tool_input_progress) |callback| {
+                callback(callbacks.context, self.tools.items[index].id, self.tools.items[index].arguments.items);
+            };
         } else if (std.mem.eql(u8, event_type, "response.function_call_arguments.done")) {
             const output_index = try optional_index(parsed.value.object, "output_index") orelse return false;
             try self.check_output_kind(output_index, .function_call);
@@ -2920,4 +2935,62 @@ test "a Responses event that is not JSON is malformed, and valid JSON fx refuses
     var duplicate = ToolRecordTest.init(std.testing.allocator);
     defer duplicate.deinit();
     try std.testing.expectError(error.InvalidEvent, duplicate.apply("{\"type\":\"response.created\",\"type\":\"response.completed\"}"));
+}
+
+test "Responses reports complete added calls once per request with arguments before completion" {
+    const alloc = std.testing.allocator;
+    const Capture = struct {
+        alloc: std.mem.Allocator,
+        started: std.ArrayList(u8) = .empty,
+        progress: std.ArrayList(u8) = .empty,
+
+        fn deinit(self: *@This()) void {
+            self.started.deinit(self.alloc);
+            self.progress.deinit(self.alloc);
+        }
+
+        fn onContent(_: *anyopaque, _: []const u8) void {}
+
+        fn onToolStart(ctx: *anyopaque, id: []const u8, name: []const u8, _: ?[]const u8, arguments_json: ?[]const u8) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.started.print(self.alloc, "{s}:{s}:{s};", .{ id, name, arguments_json orelse "" }) catch @panic("test oom");
+        }
+
+        fn onToolProgress(ctx: *anyopaque, id: []const u8, arguments: []const u8) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.progress.print(self.alloc, "{s}={s};", .{ id, arguments }) catch @panic("test oom");
+        }
+    };
+
+    var capture: Capture = .{ .alloc = alloc };
+    defer capture.deinit();
+    var reducer = try Reducer.init(alloc, .{});
+    defer reducer.deinit(alloc);
+    var cancelled = std.atomic.Value(bool).init(false);
+    const callbacks: StreamCallbacks = .{
+        .context = &capture,
+        .on_content = Capture.onContent,
+        .on_tool_start = Capture.onToolStart,
+        .on_tool_input_progress = Capture.onToolProgress,
+    };
+
+    // Call 0: complete call in output_item.added, followed by duplicate output_item.added and output_item.done.
+    _ = try reducer.applyJson(alloc, "{\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"function_call\",\"id\":\"fc_1\",\"call_id\":\"c1\",\"name\":\"write_file\",\"arguments\":\"{\\\"path\\\":\\\"a.txt\\\"}\"}}", callbacks, &cancelled, null, ToolRecordTest.limits);
+    _ = try reducer.applyJson(alloc, "{\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"function_call\",\"id\":\"fc_1\",\"call_id\":\"c1\",\"name\":\"write_file\",\"arguments\":\"{\\\"path\\\":\\\"a.txt\\\"}\"}}", callbacks, &cancelled, null, ToolRecordTest.limits);
+    _ = try reducer.applyJson(alloc, "{\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"function_call\",\"id\":\"fc_1\",\"call_id\":\"c1\",\"name\":\"write_file\",\"arguments\":\"{\\\"path\\\":\\\"a.txt\\\"}\"}}", callbacks, &cancelled, null, ToolRecordTest.limits);
+    // Call 1: empty start then argument delta.
+    _ = try reducer.applyJson(alloc, "{\"type\":\"response.output_item.added\",\"output_index\":1,\"item\":{\"type\":\"function_call\",\"id\":\"fc_2\",\"call_id\":\"c2\",\"name\":\"read_file\",\"arguments\":\"\"}}", callbacks, &cancelled, null, ToolRecordTest.limits);
+    _ = try reducer.applyJson(alloc, "{\"type\":\"response.function_call_arguments.delta\",\"output_index\":1,\"item_id\":\"fc_2\",\"delta\":\"{\\\"path\\\":\\\"b.txt\\\"}\"}", callbacks, &cancelled, null, ToolRecordTest.limits);
+    // Call 2: repeated call_id gets distinct fx id.
+    _ = try reducer.applyJson(alloc, "{\"type\":\"response.output_item.added\",\"output_index\":2,\"item\":{\"type\":\"function_call\",\"id\":\"fc_3\",\"call_id\":\"c1\",\"name\":\"grep_files\",\"arguments\":\"{\\\"pattern\\\":\\\"x\\\"}\"}}", callbacks, &cancelled, null, ToolRecordTest.limits);
+
+    // Observed before response.completed arrives.
+    try std.testing.expectEqualStrings(
+        "c1:write_file:{\"path\":\"a.txt\"};c2:read_file:;fx_call_1:grep_files:{\"pattern\":\"x\"};",
+        capture.started.items,
+    );
+    try std.testing.expectEqualStrings(
+        "c1={\"path\":\"a.txt\"};c2={\"path\":\"b.txt\"};",
+        capture.progress.items,
+    );
 }

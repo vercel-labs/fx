@@ -301,8 +301,8 @@ fn firstWaitLeftMs(started_ms: ?i64, now_ms: i64) i64 {
 
 /// Forgets the Token Pass answer saved for a credential that was signed out
 /// or deleted, by the name `name` gives it, and no other credential's. An fx
-/// login carries no account id yet, so it has no saved answer and its
-/// sign-out forgets nothing.
+/// login that names no account, such as one moved from the old record, has
+/// no saved answer, so its sign-out forgets nothing.
 pub fn forgetSignedOut(
     alloc: Allocator,
     home: []const u8,
@@ -637,7 +637,7 @@ test "token pass check: the transcript says Token Pass is active only once it is
     try std.testing.expect(!state.shouldNoteDefault(false, true, true));
 }
 
-test "a sign-out forgets only the signed-out credential's saved Token Pass answer, and an fx login has none yet" {
+test "a sign-out forgets only the signed-out credential's saved Token Pass answer, and an fx login with no account has none" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -648,7 +648,7 @@ test "a sign-out forgets only the signed-out credential's saved Token Pass answe
     token_pass_memory.save(alloc, home, &stored, .has_pass) catch return error.TestUnexpectedResult;
     token_pass_memory.save(alloc, home, &env_key, .no_pass) catch return error.TestUnexpectedResult;
 
-    // An fx login carries no account id, so nothing is saved under its name.
+    // An fx login that names no account has nothing saved under its name.
     try std.testing.expect(name(alloc, .fx_login, null, null, "team_example").?.saved_as == null);
     forgetSignedOut(alloc, home, .fx_login, null, null, "team_example");
     try std.testing.expectEqual(token_pass.Answer.has_pass, token_pass_memory.load(alloc, home, &stored).?);
