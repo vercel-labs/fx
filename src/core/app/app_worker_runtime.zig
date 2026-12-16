@@ -196,7 +196,7 @@ fn discardCodeBlock(_: *anyopaque, block: assistant_presentation.CodeBlockPayloa
 
 fn discardThematicRule(_: *anyopaque) !void {}
 fn discardPicker(_: *anyopaque) !void {}
-fn discardProviderSwitch(_: *anyopaque, _: model_provider.ProviderId) !void {}
+fn discardProviderSwitch(_: *anyopaque, _: std.meta.Tag(model_provider.ProviderId)) !void {}
 fn discardAssistantTail(_: *anyopaque, events: []assistant_presentation.Event, _: i128) !void {
     assistant_presentation.freeEventSlice(std.heap.c_allocator, events);
 }
@@ -246,7 +246,7 @@ pub const WorkerEventHandlers = struct {
     /// A used-up budget's "Switch team": the Vercel sign-in's team list.
     open_team_switch: *const fn (*anyopaque) anyerror!void = discardPicker,
     /// A used-up budget's "Switch to <kind>": the switch to that provider.
-    switch_provider_for_wait: *const fn (*anyopaque, model_provider.ProviderId) anyerror!void = discardProviderSwitch,
+    switch_provider_for_wait: *const fn (*anyopaque, std.meta.Tag(model_provider.ProviderId)) anyerror!void = discardProviderSwitch,
     semantic_notice: *const fn (*anyopaque, types.SemanticNotice) anyerror!void,
     credential_refreshed: *const fn (*anyopaque, credentials.Credential) anyerror!CredentialEvent = discardCredentialRefresh,
     command_output: *const fn (*anyopaque, ?types.ToolLifecycleId, command_output_content.Stream, []const u8) anyerror!void,

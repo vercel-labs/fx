@@ -8089,7 +8089,7 @@ fn waitForUser(
                 return waitForAnswer(request_recovery);
             },
             .switch_to => |provider| {
-                try deps.push_event(deps.ctx, .{ .switch_provider_for_wait = provider });
+                try deps.push_event(deps.ctx, .{ .switch_provider_for_wait = std.meta.activeTag(provider) });
                 return waitForAnswer(request_recovery);
             },
             .cancel => .cancelled,
