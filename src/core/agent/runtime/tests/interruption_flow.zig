@@ -1612,6 +1612,41 @@ test "FXC-4596: steering the pulse learns of after a step that ran a provider to
     try std.testing.expectEqualStrings("STEERED_DONE", hooks.finish_assistant_text.?);
 }
 
+test "a cancel the pulse learns of after a reply split around its search saves the text before the search once" {
+    const alloc = std.testing.allocator;
+    const provider_calls = [_]ToolCall{.{
+        .id = "call_search",
+        .name = "exa_search",
+        .arguments_json = "{}",
+        .provider_result = "{\"results\":[]}",
+        .provenance = .provider_executed,
+    }};
+    // The replay puts "Checking. " before the search and "Found it." after
+    // it, so the search's step keeps the first and the reply the second.
+    const state = "[{\"type\":\"text\",\"offset\":0,\"length\":10},{\"type\":\"tool-call\",\"toolCallId\":\"call_search\"},{\"type\":\"text\",\"offset\":10,\"length\":9}]";
+    const completions = [_]FakeCompletion{
+        .{ .chunks = &.{"Checking. Found it."}, .content = "Checking. Found it.", .tool_calls = &provider_calls, .finish_reason = .stop, .provider_state_json = state },
+        .{ .content = "UNEXPECTED_REQUEST_AFTER_CANCEL" },
+    };
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    var fixture = PromptFixture{};
+    var pulse: SteerAfterLifecyclePulse = .{ .cancel_flag = &fixture.cancel_flag, .hooks = &hooks };
+    hooks.cooperative_transport_pulse = .{ .ctx = &pulse, .run = SteerAfterLifecyclePulse.run };
+
+    try runFakePrompt(&gateway, &hooks, fixture.config(), fixture.job());
+
+    try std.testing.expect(pulse.fired);
+    try std.testing.expectEqual(@as(usize, 1), gateway.request_bodies.items.len);
+    try std.testing.expectEqual(@as(usize, 1), hooks.interrupted_history_count);
+    const turn = hooks.history_turns.items[hooks.history_turns.items.len - 1].interrupted;
+    try std.testing.expectEqual(@as(usize, 1), turn.execution.tool_steps.len);
+    try std.testing.expectEqualStrings("Checking. ", turn.execution.tool_steps[0].assistant.?);
+    try std.testing.expectEqualStrings("Found it.", turn.assistant.?);
+}
+
 test "FXC-4690: steering the pulse learns of after a clean or file-editing step ends the shell failure streak before it" {
     const alloc = std.testing.allocator;
     const failing = [_]ToolCall{toolCall("shell_failing", "shell", "{\"command\":\"false\"}")};

@@ -1689,6 +1689,61 @@ test "required Vision rejects non-Vision before effects and stays required until
     try std.testing.expectEqualStrings("Final after ordinary read", hooks.finish_assistant_text.?);
 }
 
+test "required Vision neither saves nor shows a provider search the step then rejects" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const image_path = try writeTestImagePath(alloc, &tmp);
+    defer alloc.free(image_path);
+    const image = try testCapturedImage(alloc, &tmp, image_path, 1);
+    defer types.freeImageAttachment(alloc, image);
+    var images = [_]types.ImageAttachment{image};
+
+    const search_calls = [_]ToolCall{.{
+        .id = "call_search_while_vision_required",
+        .name = "exa_search",
+        .arguments_json = "{\"query\":\"release\"}",
+        .provider_result = "{\"results\":[]}",
+        .provenance = .provider_executed,
+    }};
+    const vision_calls = [_]ToolCall{toolCall("call_required_vision", "vision", "{\"image_ids\":[1],\"focus\":\"inspect\"}")};
+    const completions = [_]FakeCompletion{
+        .{ .streamed_provider_results = &search_calls, .tool_calls = &search_calls },
+        .{ .tool_calls = &vision_calls },
+        .{ .content = "{\"images\":[{\"image_id\":1,\"status\":\"ok\",\"summary\":\"required evidence\",\"visible_text\":[],\"details\":[]}]}" },
+        .{ .content = "Final after Vision" },
+    };
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    hooks.tool_registry = .{ .tools = vision_read_and_terminal_tools[0..] };
+    hooks.enable_session_log = true;
+    defer hooks.deinit();
+    var vision_runtime = VisionAgentToolRuntime{ .alloc = alloc, .session_id = "session-vision-123" };
+    defer vision_runtime.deinit();
+    var executor = VisionAndReadExecutor{ .vision = vision_runtime.delegate() };
+    hooks.execute_delegate = executor.delegate();
+    var fixture = PromptFixture{};
+    var job = fixture.job();
+    job.model = @constCast("zai/glm-5.2");
+    job.images = &images;
+    job.authorized_image_catalog = &images;
+
+    try runFakePrompt(&gateway, &hooks, fixture.config(), job);
+
+    try expectBodyContains(&gateway, 1, "Only Vision can be called while attached images are pending.");
+    try std.testing.expectEqualStrings("exa_search", hooks.rejected_names.items[0]);
+    try expectNoLifecycleForCall(hooks.lifecycle_events.items, "call_search_while_vision_required");
+    // Only the step's end saves it, as it saves each call of its step
+    // before it settles them; the stream saves nothing for it.
+    var saved_as_running: usize = 0;
+    for (hooks.session_log_running_ids.items) |id| {
+        if (std.mem.eql(u8, id, "call_search_while_vision_required")) saved_as_running += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 1), saved_as_running);
+    try std.testing.expectEqualStrings("Final after Vision", hooks.finish_assistant_text.?);
+}
+
 test "required Vision mixed response executes Vision and rejects non-Vision sibling" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});

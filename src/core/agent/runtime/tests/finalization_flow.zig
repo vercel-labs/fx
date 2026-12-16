@@ -1659,6 +1659,53 @@ test "a user Stop hook makes the turn continue once" {
     try std.testing.expect(test_support.answerBreakBetweenTexts(&deps));
 }
 
+test "a user Stop hook that continues a reply with no text after its search sends no empty assistant message" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var user_fixture = try UserStopFixture.init(alloc);
+    defer user_fixture.deinit(alloc);
+    const script_path = try std.Io.Dir.path.join(arena, &.{ user_fixture.workspace, "stop.sh" });
+    try io_mod.writeFileAtomic(alloc, script_path, stop_continue_once_script);
+    const hooks_json = try arena.print(
+        "{{\"hooks\":{{\"Stop\":[{{\"hooks\":[{{\"type\":\"command\",\"command\":\"sh '{s}'\"}}]}}]}}}}",
+        .{script_path},
+    );
+    var runtime = try user_fixture.startRuntime(alloc, hooks_json);
+    defer runtime.deinit();
+
+    const search_calls = [_]ToolCall{.{
+        .id = "call_search",
+        .name = "exa_search",
+        .arguments_json = "{}",
+        .provider_result = "{\"results\":[]}",
+        .provenance = .provider_executed,
+    }};
+    // All of the reply's text comes before its search, so the search's step
+    // keeps it and the reply after the search has none.
+    const state = "[{\"type\":\"text\",\"offset\":0,\"length\":9},{\"type\":\"tool-call\",\"toolCallId\":\"call_search\"}]";
+    var gateway = FakeGateway.init(alloc, &.{
+        .{ .chunks = &.{"Checking."}, .content = "Checking.", .tool_calls = &search_calls, .finish_reason = .stop, .provider_state_json = state },
+        .{ .chunks = &.{"second reply"}, .content = "second reply" },
+    });
+    defer gateway.deinit();
+    var deps = FakeAgentRuntimeDeps.init(alloc);
+    defer deps.deinit();
+    var fixture = PromptFixture{};
+    var lifecycle = testLifecycleContext(lifecycle_hooks.RuntimeView.empty(), alloc, user_fixture.workspace);
+    lifecycle.user_hooks = &runtime;
+
+    try runFakePromptWithLifecycle(&gateway, &deps, fixture.config(), fixture.job(), lifecycle);
+
+    try std.testing.expectEqual(@as(usize, 2), gateway.request_bodies.items.len);
+    try expectBodyContains(&gateway, 1, "check the tests");
+    try expectBodyNotContains(&gateway, 1, "\"content\":[]");
+    try std.testing.expectEqualStrings("second reply", deps.history_turns.items[0].assistant.assistant);
+    try std.testing.expectEqual(@as(usize, 1), countInSavedAssistant(deps.history_turns.items[0].assistant, "Checking."));
+}
+
 test "a user Stop hook continues at most three times per turn" {
     const alloc = std.testing.allocator;
     var user_fixture = try UserStopFixture.init(alloc);

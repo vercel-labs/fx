@@ -919,6 +919,34 @@ describe("fx ask with hooks", () => {
     expect(askJson(result.stdout).output).toContain("first answer\n\nsecond answer");
   });
 
+  test("a Stop hook that continues a reply with no text after its search sends no empty assistant message", async () => {
+    const root = createRoot({ experimental: { hooks: true } });
+    const countFile = join(root.workspace, "stop-count");
+    writeProjectHooks(root, stopOnceHooks(countFile));
+
+    const { result, bodies } = await ask(root, "Check the release.", [
+      fakeGatewaySse([
+        { type: "text-start", id: "before" },
+        { type: "text-delta", id: "before", delta: "Checking." },
+        { type: "text-end", id: "before" },
+        { type: "tool-call", toolCallId: "s1", toolName: "exa_search", input: { query: "release" }, providerExecuted: true },
+        { type: "tool-result", toolCallId: "s1", result: { results: [{ url: "https://example.com/release" }] } },
+        { type: "finish", finishReason: { unified: "stop", raw: "stop" } },
+      ]),
+      fakeGatewayFinalText("second answer"),
+    ]);
+
+    expect(result.code, result.stderr).toBe(0);
+    expect(bodies).toHaveLength(2);
+    expect(bodies[1]).toContain(STOP_REASON);
+    const prompt = JSON.parse(bodies[1]).prompt as Array<{ role: string; content: unknown }>;
+    const assistants = prompt.filter((message) => message.role === "assistant");
+    for (const message of assistants) expect(message.content).not.toEqual([]);
+    const texts = assistants.flatMap((message) => message.content as Array<{ type: string; text?: string }>)
+      .filter((part) => part.type === "text").map((part) => part.text);
+    expect(texts).toEqual(["Checking."]);
+  });
+
   test("a PostToolUse hook adds context after a tool", async () => {
     const root = createRoot({ experimental: { hooks: true } });
     writeProjectHooks(root, postToolContextHooks());
