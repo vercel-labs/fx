@@ -545,15 +545,9 @@ fn startAnswerAfterTool(stream_ctx: *StreamChunkContext) void {
     };
 }
 
-pub fn onStreamToolStart(ctx: *anyopaque, tool_id: []const u8, tool_name: []const u8, label_value: ?[]const u8, arguments_json: ?[]const u8) void {
-    const stream_ctx: *StreamChunkContext = @ptrCast(@alignCast(ctx));
-    const first_tool_in_step = !stream_ctx.saw_tool_start;
-    recordStreamToolStart(ctx, tool_id, tool_name);
-    const preflight = runtime_tool_presentation.ProvisionalToolStatuses.preflight(stream_ctx.hooks.tool_registry, tool_name) orelse {
-        if (stream_ctx.raw_text.items.len > 0) stream_ctx.answer_after_tool_pending = true;
-        publishTurnPhase(stream_ctx, .running);
-        return;
-    };
+/// Commit the text before a tool row, whether the stream announced the
+/// tool's input or delivered a complete search result directly.
+pub fn beforeToolRow(stream_ctx: *StreamChunkContext, first_tool_in_step: bool) void {
     stream_ctx.markModelOutput();
     flushAssistantStream(stream_ctx) catch {};
     if (stream_ctx.saw_visible_text and !stream_ctx.last_byte_was_newline) {
@@ -572,6 +566,18 @@ pub fn onStreamToolStart(ctx: *anyopaque, tool_id: []const u8, tool_name: []cons
         };
     }
     publishTurnPhase(stream_ctx, .running);
+}
+
+pub fn onStreamToolStart(ctx: *anyopaque, tool_id: []const u8, tool_name: []const u8, label_value: ?[]const u8, arguments_json: ?[]const u8) void {
+    const stream_ctx: *StreamChunkContext = @ptrCast(@alignCast(ctx));
+    const first_tool_in_step = !stream_ctx.saw_tool_start;
+    recordStreamToolStart(ctx, tool_id, tool_name);
+    const preflight = runtime_tool_presentation.ProvisionalToolStatuses.preflight(stream_ctx.hooks.tool_registry, tool_name) orelse {
+        if (stream_ctx.raw_text.items.len > 0) stream_ctx.answer_after_tool_pending = true;
+        publishTurnPhase(stream_ctx, .running);
+        return;
+    };
+    beforeToolRow(stream_ctx, first_tool_in_step);
     switch (preflight) {
         // Published last: the flush above can push the response's trailing
         // newline, and any text landing after the notice reopens the response

@@ -204,8 +204,9 @@ pub const ProvisionalToolStatuses = struct {
                 break :streamed tool_args.parseToolArgsObject(scratch.allocator(), action orelse break :resource null) catch break :resource null;
             };
             const spec = hooks.tool_registry.lookup(tool_name) orelse break :resource null;
-            const presentation = tool_dispatch.presentationForArgs(spec.*, args);
-            const value = try tooling_presentation.shownStatusLabelValue(scratch.allocator(), presentation, args, null) orelse break :resource null;
+            const shown = try tooling_presentation.shownAction(scratch.allocator(), hooks.tool_registry, spec, args, .{ .id = "", .name = tool_name, .arguments_json = json });
+            const presentation = shown.presentation;
+            const value = shown.value orelse break :resource null;
             const encoded = text_utils.encodeTerminalSafe(scratch.allocator(), value, buf.len) catch break :resource null;
             if (encoded.truncated) break :resource null;
             const formatted = formatProvisionalProgressLabel(&buf, presentation.action_label, encoded.bytes) catch break :resource null;
@@ -283,7 +284,7 @@ pub const ProvisionalToolStatuses = struct {
     /// it is for, while the rest of the call streams in: the subagent a
     /// `subagent` call is for once its whole name is in, so the row reads
     /// `Managing reviewer`, and what a `toolbox` call searches or opens
-    /// once that whole value is in, so the row reads `Opening fixture`. A
+    /// once that whole value is in, so the row reads `Loading fixture`. A
     /// toolbox run of a builtin tool waits, hidden, until that tool's own
     /// target is in too, so the row reads `Matching *.md` as a direct
     /// glob_files call does. A row already named stays as it is.
@@ -1249,7 +1250,7 @@ test "read_tool_result rows name the earlier call whose output they read" {
         // The model may drop the `.txt` that `validate` restores.
         .{ .arguments_json = "{\"request\":{\"handle\":\"result-read_file-1\"}}", .expected = "more output from src/main.zig" },
         .{ .arguments_json = "{\"request\":{\"handle\":\"fx-command-replay-ffff.bin\"}}", .expected = null },
-        .{ .arguments_json = "{\"request\":{\"handle\":\"T5\"}}", .expected = "earlier tool call" },
+        .{ .arguments_json = "{\"request\":{\"handle\":\"T5\"}}", .expected = "earlier tool output" },
     };
     for (cases) |case| {
         const call: ToolCall = .{ .id = "page", .name = "read_tool_result", .arguments_json = case.arguments_json };
@@ -1319,6 +1320,8 @@ pub noinline fn startToolVisibleLifecycle(
         .own_arguments_json = if (std.mem.eql(u8, redacted_arguments, call.arguments_json)) null else call.arguments_json,
         .place_after_current_transcript = false,
         .resolved_display_target = call.resolved_display_target,
+        .toolbox_entry = toolbox.entryKind(call),
+        .mcp_server_hint = call.mcp_server_hint,
         .command_placement = call.command_placement,
         .cancelled_summary = cancelled_summary,
     } });
@@ -2320,7 +2323,7 @@ fn failureStatusDetail(
             if (actionable.len > 0 and
                 std.mem.findScalar(u8, actionable, '\r') == null)
             {
-                const masked = try text_utils.maskSecretsCutShort(arena, actionable);
+                const masked = try url_reader.maskForDisplay(arena, actionable);
                 const encoded = try text_utils.encodeTerminalSafeInline(arena, masked, 256);
                 return if (encoded.bytes.len == 0) detail else encoded.bytes;
             }
@@ -2369,7 +2372,7 @@ pub fn mcpFailureCause(arena: Allocator, safe_result: []const u8) !?[]const u8 {
     // The line shows what the server said, and no error's data, which only the model gets.
     const detail = try mcp_tool_result.invalidParamsCause(arena, server_text) orelse
         try mcp_tool_result.protocolErrorWithoutData(server_text);
-    const masked_detail = try text_utils.maskSecretsCutShort(arena, detail);
+    const masked_detail = try url_reader.maskForDisplay(arena, detail);
     const encoded = try text_utils.encodeTerminalSafeInline(arena, masked_detail, 256);
     return if (encoded.bytes.len == 0) null else encoded.bytes;
 }
@@ -3053,17 +3056,17 @@ test "provisional toolbox labels read as what the call opens, runs, or searches"
         // until its whole call is in.
         .{ .arguments_json = "{\"search\":\"list files\"", .label = "Searching", .hidden = true },
         .{ .arguments_json = "{\"server\":\"fixture\",\"search\":\"echo\"", .label = "Searching", .hidden = true },
-        .{ .arguments_json = "{\"search\":\"\",\"server\":\"fixture\"}", .label = "Listing", .value = "fixture's tools" },
-        .{ .arguments_json = "{\"open\":\"fixture\",\"res", .label = "Opening", .value = "fixture" },
+        .{ .arguments_json = "{\"search\":\"\",\"server\":\"fixture\"}", .label = "Listing", .value = "Fixture tools" },
+        .{ .arguments_json = "{\"open\":\"fixture\",\"res", .label = "Loading", .value = "fixture" },
         // A streamed skill location reads as the skill's name, never the
         // opaque location.
-        .{ .arguments_json = "{\"open\":\"skill:0123456789abcdef:6/ste-english\",\"res", .label = "Opening", .value = "ste-english" },
+        .{ .arguments_json = "{\"open\":\"skill:0123456789abcdef:6/ste-english\",\"res", .label = "Loading", .value = "skill ste-english" },
         .{ .arguments_json = "{\"run\":\"glob_files\",\"arguments\":{\"pattern\":\"*.md\"}}", .label = "Matching", .value = "*.md", .tool_name = "glob_files" },
         .{ .arguments_json = "{\"run\":\"read_file\",\"arguments\":\"{\\\"path\\\":\\\"notes.txt\\\"}\"}", .label = "Reading", .value = "notes.txt", .tool_name = "read_file" },
         .{ .arguments_json = "{\"run\":\"mcp_fixture_echo\",\"arguments\":{}}", .label = tooling_presentation.mcp_using_label, .value = "Fixture to echo" },
         .{ .arguments_json = "{\"search\":\"list files\"}", .label = "Searching", .value = "skills and tools for list files" },
         .{ .arguments_json = "{\"search\":\"echo\",\"server\":\"fixture\"}", .label = "Searching", .value = "fixture's tools for echo" },
-        .{ .arguments_json = "{\"open\":\"fixture\"}", .label = "Opening", .value = "fixture" },
+        .{ .arguments_json = "{\"open\":\"fixture\"}", .label = "Loading", .value = "fixture" },
         // A skill's file reads as that file.
         .{ .arguments_json = "{\"open\":\"skill:opaque/location\",\"resource\":\"references/types.md\"}", .label = "Reading skill resource", .value = "references/types.md" },
     };
@@ -3109,7 +3112,7 @@ test "a streaming toolbox run or open of a unicode server's tool never shows its
     const cases = [_]struct { arguments_json: []const u8, label: []const u8 }{
         .{ .arguments_json = "{\"run\":\"mcp___n___echo\",\"arguments\":{\"te", .label = tooling_presentation.mcp_using_label },
         .{ .arguments_json = "{\"run\":\"mcp___n___echo\",\"arguments\":{}}", .label = tooling_presentation.mcp_using_label },
-        .{ .arguments_json = "{\"open\":\"mcp___n___echo\"}", .label = "Opening" },
+        .{ .arguments_json = "{\"open\":\"mcp___n___echo\"}", .label = "Loading" },
     };
     for (cases) |case| {
         errdefer std.debug.print("arguments: {s}\n", .{case.arguments_json});
@@ -4233,6 +4236,28 @@ test "MCP failure text masks a key the server cut short" {
     const cause = (try mcpFailureCause(arena_state.allocator(), failure)) orelse return error.TestExpectedCause;
     try std.testing.expect(std.mem.find(u8, cause, "ghp_Sp") == null);
     try std.testing.expect(std.mem.find(u8, cause, "[redacted]") != null);
+}
+
+test "MCP failure text shows a URL whose host holds a key as a redacted URL" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const failure =
+        \\{"server":"plain","tool":"mcp_plain_login","result":{"resultType":"complete","isError":true,"content":[{"type":"text","text":"upstream refused https://api.sk-proj-abc.../v1 and https://ya29.a0AfBfakeAccessToken0123456789.example.com/v1 here"}]}}
+    ;
+    const cause = (try mcpFailureCause(arena_state.allocator(), failure)) orelse return error.TestExpectedCause;
+    try std.testing.expectEqualStrings("upstream refused [redacted URL] and [redacted URL] here", cause);
+}
+
+test "MCP failure text masks a JSON password whole when a key-host URL comes before an escaped quote in it" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const failure =
+        \\{"server":"plain","tool":"mcp_plain_login","result":{"resultType":"complete","isError":true,"content":[{"type":"text","text":"bad config: {\"password\":\"https://AKIAIOSFODNN7EXAMPLE.example.com/x\\\"opaqueSuffix9876\"}"}]}}
+    ;
+    const cause = (try mcpFailureCause(arena_state.allocator(), failure)) orelse return error.TestExpectedCause;
+    try std.testing.expect(std.mem.find(u8, cause, "opaqueSuffix") == null);
+    try std.testing.expect(std.mem.find(u8, cause, "IOSFODNN7") == null);
+    try std.testing.expect(std.mem.startsWith(u8, cause, "bad config: "));
 }
 
 test "dynamic MCP failure flattens a pretty-printed JSON error body" {

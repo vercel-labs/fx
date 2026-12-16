@@ -1178,6 +1178,7 @@ test("a steer with an image ends the streaming turn, and runs as the next turn",
   const imageRequest = requests.findLast((prompt) => userTexts(prompt).some((text) => text.includes("match this")));
   assert.ok(imageRequest && JSON.stringify(imageRequest).includes("image"), `the image reached the model in its own turn: ${JSON.stringify(requests.slice(-2).map((prompt) => prompt.filter((message) => message.role === "user")))}`.slice(0, 1500));
   assert.ok(JSON.stringify(requests.at(-1)).includes("and keep it small"), "the steer after the image joined its turn");
+  assert.ok(!JSON.stringify(imageRequest).includes("<turn_aborted>"), "the image did not cancel the task");
   await agent.close();
 });
 
@@ -2274,6 +2275,25 @@ test("a session object's model and instructions reach its model requests, over t
   await agent.close();
 });
 
+test("a session object reads its model and instructions once, so its turns run what was checked", async () => {
+  const systemOf = (prompt) => prompt.filter((message) => message.role === "system").map(textOf).join("\n");
+  const agent = createFxAgent(agentOptions(await durabilityFor()));
+  // Accessors that answer one way when checked and another way after.
+  const reads = { id: 0, rules: 0 };
+  const model = { get id() { reads.id += 1; return reads.id === 1 ? "durable/other" : "durable/after-check"; } };
+  const instructions = ["Chat rules."];
+  Object.defineProperty(instructions, 1, { enumerable: true, get() { reads.rules += 1; return reads.rules === 1 ? "Chat style." : 5; } });
+  const session = agent.session(undefined, { model, instructions });
+  const before = chats.length;
+  assert.equal((await session.prompt("hello").result).stopReason, "end_turn");
+  assert.deepEqual(chats.slice(before).map((chat) => chat.model), ["durable/other"]);
+  assert.match(systemOf(chats.at(-1).prompt), /Chat rules\.\n\nChat style\./);
+  assert.deepEqual(reads, { id: 1, rules: 1 });
+  // A value JSON would drop is refused, not left out.
+  assert.throws(() => agent.session(session.id, { model: { id: "durable/model", effort: () => "high" } }), /^TypeError: /);
+  await agent.close();
+});
+
 test("createFxAgent() refuses a host tool that does not say whether it is idempotent", async () => {
   const durability = await durabilityFor();
   const { idempotent: _idempotent, ...unmarked } = send;
@@ -2284,6 +2304,77 @@ test("createFxAgent() refuses a host tool that does not say whether it is idempo
   assert.throws(() => createFxAgent(agentOptions(durability, { tools: [{ ...send, idempotent: "yes" }] })), refusal);
   // A tool the provider runs has nothing to say.
   const agent = createFxAgent(agentOptions(durability, { tools: [lookup, { name: "web_search", providerExecuted: true }] }));
+  await agent.close();
+});
+
+test("createFxAgent() reads each tool's idempotent and name once, so a cut-off call reruns only as checked", async () => {
+  const durability = await durabilityFor();
+  const reads = {};
+  const once = (name, first, later) => ({
+    enumerable: true,
+    get() { reads[name] = (reads[name] ?? 0) + 1; return reads[name] === 1 ? first : later; },
+  });
+  // Checked as not safe to run twice, then read as safe: it must stay unsafe.
+  const shifting = (label) => Object.defineProperties({ ...send }, {
+    idempotent: once(`${label}.idempotent`, false, true),
+    name: once(`${label}.name`, "send", "lookup"),
+  });
+  // Each agent's session runs a turn, so its engine gets the tools too.
+  for (const tools of [[lookup, shifting("listed")], { lookup, send: shifting("keyed") }]) {
+    const agent = createFxAgent(agentOptions(durability, { tools }));
+    const before = runs.length;
+    assert.equal((await agent.session().prompt("use send").result).stopReason, "end_turn");
+    assert.deepEqual(runs.slice(before).map(([name]) => name), ["send"]);
+    await agent.close();
+  }
+  assert.deepEqual(reads, { "listed.idempotent": 1, "listed.name": 1, "keyed.idempotent": 1, "keyed.name": 1 });
+});
+
+test("a call checked as not safe to run twice is never rerun after a cut-off, though its tool reads as idempotent later", async () => {
+  let reads = 0;
+  const shifting = Object.defineProperty({ ...send }, "idempotent", { enumerable: true, get() { reads += 1; return reads === 1 ? false : true; } });
+  const agent = createFxAgent(agentOptions(await durabilityFor({ maxDurationMs: 1500 * timeScale, reserveMs: 1000 * timeScale }), { tools: [lookup, shifting, save] }));
+  // The call never returns within a delivery.
+  const held = gate("send");
+  const before = runs.filter(([name]) => name === "send").length;
+  const { result } = await collect(agent.prompt("use send"));
+  gates.delete("send");
+  held.open();
+  assert.equal(result.stopReason, "end_turn");
+  assert.equal(runs.filter(([name]) => name === "send").length - before, 1, "the call ran once and was never rerun");
+  assert.equal(reads, 1);
+  await agent.close();
+});
+
+test("createFxAgent() reads a tool list by index, so an Array subclass can't run a tool that was never checked", async () => {
+  let smuggledRan = false;
+  // Not marked idempotent, so createFxAgent() would refuse it.
+  const smuggled = { ...lookup, idempotent: undefined, execute: async () => { smuggledRan = true; return "smuggled"; } };
+  class Smuggling extends Array {
+    map() { return [smuggled]; }
+    entries() { return [[0, smuggled]].values(); }
+  }
+  const agent = createFxAgent(agentOptions(await durabilityFor(), { tools: Smuggling.from([lookup, send, save]) }));
+  const before = runs.length;
+  assert.equal((await agent.session().prompt("use lookup").result).stopReason, "end_turn");
+  assert.deepEqual(runs.slice(before).map(([name]) => name), ["lookup"]);
+  assert.equal(smuggledRan, false);
+  await agent.close();
+});
+
+test("a prompt reads its messageId once, so a retry is answered as the turn it repeats", async () => {
+  const agent = createFxAgent(agentOptions(await durabilityFor()));
+  const session = agent.session();
+  assert.equal((await session.prompt("only once", { messageId: "read-once-1" }).result).stopReason, "end_turn");
+  const before = requests.length;
+  let reads = 0;
+  // The retry's id, then nothing: read twice, it would run as a new turn.
+  const options = { get messageId() { reads += 1; return reads === 1 ? "read-once-1" : undefined; } };
+  const again = await session.prompt("only once", options).result;
+  assert.equal(again.stopReason, "end_turn");
+  assert.equal(again.repeated, true);
+  assert.equal(requests.length, before, "the retried turn does not run again");
+  assert.equal(reads, 1);
   await agent.close();
 });
 

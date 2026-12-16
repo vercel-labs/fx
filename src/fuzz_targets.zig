@@ -58,6 +58,7 @@ test {
     _ = @import("core/app/trace_report.zig");
     _ = @import("core/compactor/compactor.zig");
     _ = @import("core/app/host_record.zig");
+    _ = @import("core/intercom/contact.zig");
     _ = @import("core/app/app_control_runtime.zig");
     _ = @import("core/config/tool_placement.zig");
     _ = @import("core/gateway/token_pass_memory.zig");
@@ -162,6 +163,7 @@ test {
     _ = @import("ui/terminal/theme_monitor.zig");
     _ = @import("ui/terminal/owed_replies.zig");
     _ = @import("ui/terminal/paste_marks.zig");
+    _ = @import("ui/terminal/cooked_typeahead.zig");
     _ = @import("core/cli/decision_exit_fuzz.zig");
     _ = @import("ui/terminal/theme_detection.zig");
     _ = @import("ui/transcript/frozen_prefix_tests.zig");

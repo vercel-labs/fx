@@ -141,6 +141,11 @@ await rejectsWith(finishSignIn(signIn, callback, { fetch: openai({ tokenStatus: 
     completeDeviceSignIn({ ...device, intervalMs: 1000 }, { fetch: pending.fetch, signal: AbortSignal.timeout(50) }),
     (error) => error.name === "TimeoutError" || error.name === "AbortError",
   );
+  // A signal whose removeEventListener throws still lets each wait end.
+  const broken = Object.assign(new EventTarget(), { aborted: false });
+  broken.removeEventListener = () => { throw new Error("the signal broke"); };
+  const answering = openai({ pollAnswers: [403, 200] });
+  assert.equal((await completeDeviceSignIn(device, { fetch: answering.fetch, signal: broken })).accountId, accountId);
 }
 
 // An expired device code explains how to turn device code sign-in on.
