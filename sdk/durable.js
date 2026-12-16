@@ -203,11 +203,16 @@ function jsonCopy(value, key) {
   if (typeof result === "function") return undefined;
   if (result === null || typeof result !== "object") return result;
   if (Array.isArray(result)) return Array.from({ length: result.length }, (_, index) => result[index]);
+  if (result !== value || !Object.hasOwn(value, "toJSON")) {
+    const copy = { ...result };
+    if (typeof copy.toJSON === "function") delete copy.toJSON;
+    return copy;
+  }
+  // The block's own toJSON was read above, so it is copied from that read.
   const fields = [];
-  for (const name of Object.keys(result)) {
-    const field = name === "toJSON" && result === value ? toJSON : result[name];
-    if (name === "toJSON" && typeof field === "function") continue;
-    fields.push([name, field]);
+  for (const name of Object.keys(value)) {
+    const field = name === "toJSON" ? toJSON : value[name];
+    if (name !== "toJSON" || typeof field !== "function") fields.push([name, field]);
   }
   return Object.fromEntries(fields);
 }
