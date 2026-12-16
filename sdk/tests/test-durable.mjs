@@ -2319,9 +2319,47 @@ test("createFxAgent() reads each tool's idempotent and name once, so a cut-off c
     idempotent: once(`${label}.idempotent`, false, true),
     name: once(`${label}.name`, "send", "lookup"),
   });
-  await createFxAgent(agentOptions(durability, { tools: [lookup, shifting("listed")] })).close();
-  await createFxAgent(agentOptions(durability, { tools: { lookup, send: shifting("keyed") } })).close();
+  // Each agent's session runs a turn, so its engine gets the tools too.
+  for (const tools of [[lookup, shifting("listed")], { lookup, send: shifting("keyed") }]) {
+    const agent = createFxAgent(agentOptions(durability, { tools }));
+    const before = runs.length;
+    assert.equal((await agent.session().prompt("use send").result).stopReason, "end_turn");
+    assert.deepEqual(runs.slice(before).map(([name]) => name), ["send"]);
+    await agent.close();
+  }
   assert.deepEqual(reads, { "listed.idempotent": 1, "listed.name": 1, "keyed.idempotent": 1, "keyed.name": 1 });
+});
+
+test("createFxAgent() reads a tool list by index, so an Array subclass can't run a tool that was never checked", async () => {
+  let smuggledRan = false;
+  // Not marked idempotent, so createFxAgent() would refuse it.
+  const smuggled = { ...lookup, idempotent: undefined, execute: async () => { smuggledRan = true; return "smuggled"; } };
+  class Smuggling extends Array {
+    map() { return [smuggled]; }
+    entries() { return [[0, smuggled]].values(); }
+  }
+  const agent = createFxAgent(agentOptions(await durabilityFor(), { tools: Smuggling.from([lookup, send, save]) }));
+  const before = runs.length;
+  assert.equal((await agent.session().prompt("use lookup").result).stopReason, "end_turn");
+  assert.deepEqual(runs.slice(before).map(([name]) => name), ["lookup"]);
+  assert.equal(smuggledRan, false);
+  await agent.close();
+});
+
+test("a prompt reads its messageId once, so a retry is answered as the turn it repeats", async () => {
+  const agent = createFxAgent(agentOptions(await durabilityFor()));
+  const session = agent.session();
+  assert.equal((await session.prompt("only once", { messageId: "read-once-1" }).result).stopReason, "end_turn");
+  const before = requests.length;
+  let reads = 0;
+  // The retry's id, then nothing: read twice, it would run as a new turn.
+  const options = { get messageId() { reads += 1; return reads === 1 ? "read-once-1" : undefined; } };
+  const again = await session.prompt("only once", options).result;
+  assert.equal(again.stopReason, "end_turn");
+  assert.equal(again.repeated, true);
+  assert.equal(requests.length, before, "the retried turn does not run again");
+  assert.equal(reads, 1);
+  await agent.close();
 });
 
 test("a tool that stops being idempotent changes the tools a checkpoint names", async () => {

@@ -3493,13 +3493,15 @@ export function createDurableAgentFactory({ harness, defaultDurability, defaultS
          */
         prompt(input, promptOptions = {}) {
           if (closed) throw new Error(`${label} is closed`);
-          const messageId = promptOptions.messageId ?? newId("msg");
+          // Read once, so the id the turn runs under is the one that says
+          // whether this call retries an earlier one.
+          const { messageId: givenMessageId, signal } = promptOptions;
+          const retried = givenMessageId !== undefined;
+          const messageId = givenMessageId ?? newId("msg");
           if (!validId(messageId)) throw new TypeError(`messageId must be ${idRule}`);
           if (typeof input !== "string" && !Array.isArray(input)) throw new TypeError("prompt input must be a string or an array of content blocks");
-          const signal = promptOptions.signal;
           if (signal !== undefined && (typeof signal?.addEventListener !== "function" || typeof signal?.removeEventListener !== "function")) throw new TypeError("prompt signal must be an AbortSignal");
           const aborted = signal?.aborted === true;
-          const retried = promptOptions.messageId !== undefined;
           // The input travels through the queue and the log as JSON. Its
           // images go to the session's image store first and the log names
           // them; a prompt aborted before the call stores nothing, so it

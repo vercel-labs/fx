@@ -423,6 +423,18 @@ await assert.rejects(createFxEngine({ ...base, provider: { ...provider, models: 
 await assert.rejects(createFxEngine({ ...base, provider: { ...provider, models: { "local-model": { reasoningEfforts: { high: "high" } } } } }), /reasoningEfforts must map each effort level/);
 await assert.rejects(createFxEngine({ ...base, provider: { ...provider, models: { "local-model": { outputLimitField: "limit" } } } }), /outputLimitField must be/);
 await assert.rejects(createFxEngine({ ...base, provider: { ...provider, titleModel: "" } }), /provider.titleModel must be a model id/);
+// The provider is read once, though node.js and the engine both check the
+// options, and a model's limits once, so what is checked is what the engine
+// gets.
+{
+  const reads = {};
+  const counted = (name, value) => ({ enumerable: true, get() { reads[name] = (reads[name] ?? 0) + 1; return value; } });
+  const model = Object.defineProperties({}, { contextWindow: counted("contextWindow", 32768), maxOutputTokens: counted("maxOutputTokens", 4096) });
+  const counting = Object.defineProperties({}, { name: counted("name", "local"), baseUrl: counted("baseUrl", baseUrl), models: counted("models", { "local-model": model }) });
+  const engine = await createFxEngine({ ...base, provider: counting, fetch: server().fetch });
+  await engine.close();
+  assert.deepEqual(reads, { name: 1, baseUrl: 1, models: 1, contextWindow: 1, maxOutputTokens: 1 });
+}
 // The engine applies the CLI's complete rules to what passes the quick checks.
 await assert.rejects(createFxEngine({ ...base, provider: { ...provider, baseUrl: "https://models_example.test/v1" } }));
 // A field fx writes itself cannot be replaced.

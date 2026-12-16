@@ -45,6 +45,11 @@ const maxPromptImageDataBytes = 5 * 1024 * 1024;
 const maxPromptImagesDataBytes = 8 * 1024 * 1024;
 const maxPromptImageBytes = (maxPromptImageDataBytes / 4) * 3;
 const maxPromptImagesBytes = (maxPromptImagesDataBytes / 4) * 3;
+// A typed tool result's images: `max_tool_images` in
+// src/core/images/image_data.zig must match it.
+const maxToolResultImages = 8;
+// An image's media type, prompt or tool result, in UTF-16 code units.
+const maxImageMimeTypeLength = 128;
 // Matches the native attachment table: one prompt's images or one checkpoint.
 const maxPendingAttachments = 8;
 const maxPendingAttachmentBytes = 8 * 1024 * 1024;
@@ -201,10 +206,16 @@ export function normalizeAgentOptions(value) {
   if (Object.hasOwn(options, "env")) {
     throw new TypeError("createFxEngine() does not accept env; pass apiKey and model directly");
   }
-  // Derived from the caller's provider every time, so normalizing again agrees.
+  // Derived from the caller's provider, never taken from the options. The
+  // definition is kept beside the provider it came from under a key only this
+  // module holds, so normalizing again (node.js does before the engine does)
+  // reads the provider once.
+  const checked = options[checkedCustomProvider];
   const custom = options.provider !== null && typeof options.provider === "object"
-    ? customProviderDefinition(options.provider)
+    ? (checked?.provider === options.provider ? checked.custom : customProviderDefinition(options.provider))
     : undefined;
+  if (custom === undefined) delete options[checkedCustomProvider];
+  else options[checkedCustomProvider] = { provider: options.provider, custom };
   if (!custom && options.provider !== undefined && options.provider !== "gateway" && !subscriptionProviders.has(options.provider) && !apiKeyProviders.has(options.provider)) {
     throw new TypeError("provider must be \"gateway\", \"google\", \"codex\", \"grok\" or a custom provider { name, baseUrl }");
   }
@@ -280,6 +291,9 @@ export const journalMarksWanted = Symbol.for("libfx.journalMarks");
 // checkpoints only name it. Durable sessions give one to the engines they
 // run; without it, images stay inline.
 export const persistenceImages = Symbol.for("libfx.persistenceImages");
+// Not `Symbol.for`, so no caller can hand normalizeAgentOptions() a
+// definition it did not check.
+const checkedCustomProvider = Symbol("libfx.checkedCustomProvider");
 // `{ images, bytes }`: a smaller image window than the core's, the newest
 // images a session with an image store keeps, so tests can reach its edge.
 const imageWindowLimits = Symbol.for("libfx.imageWindow");
@@ -758,8 +772,12 @@ function canonicalBase64ByteLength(value) {
   return groups * 3;
 }
 
+function validImageMimeType(mimeType) {
+  return typeof mimeType === "string" && mimeType.length > 0 && mimeType.length <= maxImageMimeTypeLength;
+}
+
 function requireImageMimeType(mimeType, index) {
-  if (typeof mimeType !== "string" || mimeType.length === 0 || mimeType.length > 128) {
+  if (!validImageMimeType(mimeType)) {
     throw new TypeError(`image prompt block ${index} requires a mimeType`);
   }
 }
@@ -962,7 +980,7 @@ function preparePromptImages(blocks) {
 function resizedPromptImage(value, index) {
   const bytes = byteView(value?.bytes);
   const mimeType = value?.mimeType;
-  if (!bytes || bytes.byteLength === 0 || typeof mimeType !== "string" || mimeType.length === 0 || mimeType.length > 128) {
+  if (!bytes || bytes.byteLength === 0 || !validImageMimeType(mimeType)) {
     throw new TypeError(`resizeImage must return non-empty bytes and a mimeType for image prompt block ${index}`);
   }
   // Copied because a hook may reuse its output buffer for the next image.
@@ -1048,22 +1066,12 @@ function toolSchemaHash(descriptors) {
 // `tests/tla/durable/ParallelBatch.tla`.
 function normalizeHostTools(value) {
   if (value === undefined) return { descriptors: [], executors: new Map() };
-  let entries;
-  if (Array.isArray(value)) {
-    entries = value;
-  } else if (value && typeof value === "object") {
-    entries = Object.entries(value).map(([key, tool]) => {
-      if (!tool || typeof tool !== "object") throw new TypeError(`tool ${key} must be an object`);
-      if (tool.name !== undefined && tool.name !== key) throw new TypeError(`tool ${key} has a different name: ${tool.name}`);
-      return { ...tool, name: key };
-    });
-  } else {
-    throw new TypeError("tools must be an array or an object");
-  }
+  const entries = hostToolEntries(value);
   const descriptors = [];
   const executors = new Map();
   const names = new Set();
-  for (const [index, tool] of entries.entries()) {
+  for (let index = 0; index < entries.length; index += 1) {
+    const tool = entries[index];
     if (!tool || typeof tool !== "object") throw new TypeError(`tool ${index} must be an object`);
     const { name, description, inputSchema, execute, providerExecuted, writes, idempotent } = tool;
     if (typeof name !== "string" || !/^[A-Za-z0-9_-]{1,64}$/.test(name)) {
@@ -1104,6 +1112,33 @@ function normalizeHostTools(value) {
     executors.set(name, execute);
   }
   return { descriptors, executors };
+}
+
+// The tools as a plain array of `hostToolFields` copies, a keyed tool named by
+// its key. A list is read by index, as an Array subclass can make its own
+// methods return anything. Anything that is not a tool stays as it is, for
+// the caller to refuse.
+function hostToolEntries(value) {
+  if (Array.isArray(value)) {
+    return Array.from({ length: value.length }, (_, index) => {
+      const tool = value[index];
+      return tool && typeof tool === "object" ? hostToolFields(tool) : tool;
+    });
+  }
+  if (!value || typeof value !== "object") throw new TypeError("tools must be an array or an object");
+  return Object.entries(value).map(([key, tool]) => {
+    if (!tool || typeof tool !== "object") throw new TypeError(`tool ${key} must be an object`);
+    const fields = hostToolFields(tool);
+    if (fields.name !== undefined && fields.name !== key) throw new TypeError(`tool ${key} has a different name: ${fields.name}`);
+    return { ...fields, name: key };
+  });
+}
+
+// What libfx reads of a host tool, each field read once, so an accessor can't
+// show a check one value and a later read another.
+export function hostToolFields(tool) {
+  const { name, description, inputSchema, execute, providerExecuted, writes, idempotent } = tool;
+  return { name, description, inputSchema, execute, providerExecuted, writes, idempotent };
 }
 
 // The model catalog a host supplies, as the response body the core would
@@ -1152,30 +1187,21 @@ export function normalizeInstructions(value) {
   return instructions;
 }
 
-// `stored` maps an image's base64 data to its name in the image store, for
-// the images stored before the result goes to the core: their blocks carry
-// the name, so the core names them too.
-//
-// A typed result is read once, each image by index, so an accessor can't show
-// the checks one value and the core another, and an Array subclass can't make
-// its own map() return anything.
-function hostToolContent(value, stored = null) {
+// A host tool's result as the core takes it. A typed result is read once,
+// each image by index, so an accessor can't show the checks one value and the
+// core another, and an Array subclass can't make its own map() return
+// anything. `typed` holds what was read, so the result can be encoded again
+// without reading the tool's object again.
+function hostToolContent(value) {
   if (value?.type === "libfx.tool-result") {
     const { text, images: givenImages, isError } = value;
     if (typeof text !== "string" || !Array.isArray(givenImages)) throw new TypeError("invalid typed tool result");
     const imageCount = givenImages.length;
-    if (imageCount > 8) throw new TypeError("invalid typed tool result");
-    let images = [];
-    for (let index = 0; index < imageCount; index += 1) images.push(hostToolImage(givenImages[index], stored));
-    if (promptImageDataBytes(images) > maxPromptImagesDataBytes) images = omitReferencedImageData(images);
-    if (promptImageDataBytes(images) > maxPromptImagesDataBytes) throw new RangeError("tool images exceed the result limit");
-    let content = JSON.stringify({ text, images });
-    if (encoder.encode(content).length > maxPromptImagesDataBytes) {
-      images = omitReferencedImageData(images);
-      content = JSON.stringify({ text, images });
-    }
-    if (encoder.encode(content).length > maxPromptImagesDataBytes) throw new RangeError("typed tool result exceeds the result limit");
-    return { content, rich: true, isError: isError === true, images };
+    if (imageCount > maxToolResultImages) throw new TypeError("invalid typed tool result");
+    const images = [];
+    for (let index = 0; index < imageCount; index += 1) images.push(hostToolImage(givenImages[index]));
+    const typed = { text, images, isError: isError === true };
+    return { ...typedToolContent(typed), typed };
   }
   if (typeof value === "string") return { content: value, rich: false };
   if (value === undefined) return { content: "null", rich: false };
@@ -1183,13 +1209,28 @@ function hostToolContent(value, stored = null) {
   return { content: encoded === undefined ? "null" : encoded, rich: false };
 }
 
+// A typed result's text and images as the content the core takes, within the
+// result limit: referenced images give up their data first.
+function typedToolContent({ text, images: given, isError }) {
+  let images = given;
+  if (promptImageDataBytes(images) > maxPromptImagesDataBytes) images = omitReferencedImageData(images);
+  if (promptImageDataBytes(images) > maxPromptImagesDataBytes) throw new RangeError("tool images exceed the result limit");
+  let content = JSON.stringify({ text, images });
+  if (encoder.encode(content).length > maxPromptImagesDataBytes) {
+    images = omitReferencedImageData(images);
+    content = JSON.stringify({ text, images });
+  }
+  if (encoder.encode(content).length > maxPromptImagesDataBytes) throw new RangeError("typed tool result exceeds the result limit");
+  return { content, rich: true, isError, images };
+}
+
 // One image of a typed tool result, each property read once.
-function hostToolImage(image, stored) {
+function hostToolImage(image) {
   const { type, sourceRef: givenSourceRef, data: givenData, mimeType } = image ?? {};
   if (type !== "image") throw new TypeError("invalid tool image");
   const sourceRef = normalizeImageSourceRef(givenSourceRef, "tool image");
   const referenceOnly = givenData === undefined && sourceRef !== undefined;
-  if ((!referenceOnly && typeof givenData !== "string") || typeof mimeType !== "string" || mimeType.length === 0 || mimeType.length > 128 || (givenData?.length > maxPromptImageDataBytes && sourceRef === undefined)) {
+  if ((!referenceOnly && typeof givenData !== "string") || !validImageMimeType(mimeType) || (givenData?.length > maxPromptImageDataBytes && sourceRef === undefined)) {
     throw new TypeError("invalid tool image");
   }
   const data = !referenceOnly && givenData.length <= maxPromptImageDataBytes ? givenData : undefined;
@@ -1198,7 +1239,6 @@ function hostToolImage(image, stored) {
     ...(data === undefined ? {} : { data }),
     mimeType,
     ...(sourceRef === undefined ? {} : { sourceRef }),
-    ...(data !== undefined && stored?.has(data) ? { stored: stored.get(data) } : {}),
   };
 }
 
@@ -1650,7 +1690,11 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
         // inline.
       }
     }
-    return stored.size ? hostToolContent(value, stored) : normalized;
+    if (!stored.size) return normalized;
+    // The stored images' blocks carry their names, so the core names them too.
+    const { typed } = normalized;
+    const images = typed.images.map((image) => (image.data !== undefined && stored.has(image.data) ? { ...image, stored: stored.get(image.data) } : image));
+    return typedToolContent({ ...typed, images });
   };
   const executeHostTool = async (name, input, requestedSessionId, toolCallId) => {
     const execute = hostTools.executors.get(name);

@@ -79,7 +79,10 @@ function modelEntry(model, where) {
     }
     entry[name] = value;
   }
-  if (model.contextWindow !== undefined && model.maxOutputTokens !== undefined && model.maxOutputTokens >= model.contextWindow) {
+  // Checked on the copy, as each field is read once.
+  const contextWindow = entry[modelFields.contextWindow];
+  const maxOutputTokens = entry[modelFields.maxOutputTokens];
+  if (contextWindow !== undefined && maxOutputTokens !== undefined && maxOutputTokens >= contextWindow) {
     throw new RangeError(`${where}.maxOutputTokens must be less than contextWindow`);
   }
   return entry;
