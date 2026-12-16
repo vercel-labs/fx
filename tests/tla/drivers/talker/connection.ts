@@ -100,7 +100,7 @@ const defects: { name: string; rule: string; graph: string; patches: Patch[] }[]
   },
   {
     name: "timeout-unavailable", rule: "TimeoutReported", graph: "model",
-    patches: [{ file: join(talkerDir, "talker.zig"), target: ".{ .failed = if (err == error.Timeout) .timeout else .unavailable }", planted: ".{ .failed = .unavailable }" }],
+    patches: [{ file: join(talkerDir, "talker.zig"), target: ".{ .failed = if (err == error.Timeout or err == error.TimedOut) .timeout else .unavailable }", planted: ".{ .failed = .unavailable }" }],
   },
   {
     name: "cancel-reports", rule: "CancelledSilent", graph: "model",
