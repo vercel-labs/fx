@@ -7096,12 +7096,13 @@ fn collectStoryRows(
         if (!shown) if (detail) |record| if (record.outcome == .deferred) continue;
         // A call that has not said what it does yet has no row, and the row
         // it joins keeps its latest status until it does. Pending local tool
-        // requests always keep their own distinct row immediately.
+        // requests show immediately. A repeated search can use a pending count.
         if (detail) |record| if (try awaitsStatus(scratch, entry, record)) {
             try unshown.put(scratch, entry_id, {});
             continue :calls;
         };
         const pending_request = if (detail) |record| isPendingRequest(record) else false;
+        if (pending_request and !shown and pendingRepeatsCompletedSearch(rows.items, detail.?)) continue :calls;
         const identity = if (pending_request)
             try savedOutputIdentity(scratch, entry, detail, details, output_sources, .{})
         else
@@ -7214,6 +7215,20 @@ fn collectStoryRows(
         };
     }
     return rows;
+}
+
+/// An exact repeat will fold back into the completed search. Announce it
+/// in the pending count without scrolling another row into history first.
+fn pendingRepeatsCompletedSearch(rows: []const StoryRow, record: *const ToolDetailRecord) bool {
+    if (!std.mem.eql(u8, record.tool_name, "grep_files") and !std.mem.eql(u8, record.tool_name, "glob_files")) return false;
+    const arguments = record.arguments_json orelse return false;
+    for (rows) |*row| {
+        if (row.identity.kind != .search) continue;
+        const existing = row.detail orelse continue;
+        if (existing.outcome != .completed or !std.mem.eql(u8, existing.tool_name, record.tool_name)) continue;
+        if (std.mem.eql(u8, arguments, existing.arguments_json orelse continue)) return true;
+    }
+    return false;
 }
 
 /// A repeat updates its row in place. Two rows already on screen stay
@@ -8503,7 +8518,11 @@ fn writeGroupBlock(
             }
         }
         const base_mark = if (succeeded_command) " ✓" else if (unnamed_failure) try std.mem.concat(scratch, u8, &.{ " ", try inFailureStyle(scratch, "✗", style) }) else "";
-        const mark = if (runner_note.len > 0) try std.mem.concat(scratch, u8, &.{ runner_note, base_mark }) else base_mark;
+        const pending_note = if (tally.pending > 0 and (row.detail == null or !isPendingRequest(row.detail.?)))
+            try scratch.print(" · {d} pending", .{tally.pending})
+        else
+            "";
+        const mark = if (runner_note.len > 0 or pending_note.len > 0) try std.mem.concat(scratch, u8, &.{ runner_note, base_mark, pending_note }) else base_mark;
         break :blk try applySummaryStyle(scratch, try clipStoryRow(scratch, "● ", row, &single_text_value, mark, cols, style), style);
     } else if (try formatStoryHeader(scratch, tally, summary, style, collapse_tool_calls)) |story|
         try applySummaryStyle(scratch, try clipStoryHeader(scratch, story, cols), style)
@@ -19907,5 +19926,82 @@ test "ask_user_question pending header stays visible while pending and hides onc
         var projection = try build(alloc, &entries, &details, 120);
         defer projection.deinit(alloc);
         try std.testing.expect(projection.entry_actions.items[0] == .hide);
+    }
+}
+
+test "pending retry of an already-completed search keeps row height stable without hiding distinct pending targets" {
+    const alloc = std.testing.allocator;
+    const needle_args = "{\"pattern\":\"needle\",\"path\":\"notes\"}";
+    const other_args = "{\"pattern\":\"other\",\"path\":\"notes\"}";
+
+    // 1. After a completed search, a pending repeat of the exact same search stays 1 row with a pending note.
+    {
+        const entries = [_]TranscriptEntry{
+            .{ .raw_bytes = .{ .id = 1, .bytes = "● Searched needle\n", .class = .tool_status } },
+            .{ .raw_bytes = .{ .id = 2, .bytes = "● Pending search\x1b[0m needle\x1b[0m\n", .class = .tool_status } },
+        };
+        const details = [_]ToolDetailRecord{
+            .{ .entry_id = 1, .tool_name = @constCast("grep_files"), .activity_kind = .read, .arguments_json = @constCast(needle_args), .outcome = .completed },
+            .{ .entry_id = 2, .tool_name = @constCast("grep_files"), .activity_kind = .read, .arguments_json = @constCast(needle_args), .streaming = true },
+        };
+        const text = try groupTextForTest(alloc, &entries, &details);
+        defer alloc.free(text);
+        try std.testing.expectEqualStrings("● Searched needle · 1 pending", std.mem.trim(u8, text, "\n"));
+    }
+
+    // 2. After completed searches + a shown failure, a pending retry stays 3 rows (never grows to 4 and shrinks).
+    {
+        const entries = [_]TranscriptEntry{
+            .{ .raw_bytes = .{ .id = 1, .bytes = "● Searched needle\n", .class = .tool_status } },
+            .{ .raw_bytes = .{ .id = 2, .bytes = "● Searched needle\n", .class = .tool_status } },
+            .{ .raw_bytes = .{ .id = 3, .bytes = "● Couldn't search needle\n", .class = .tool_status } },
+            .{ .raw_bytes = .{ .id = 4, .bytes = "● Pending search\x1b[0m needle\x1b[0m\n", .class = .tool_status } },
+        };
+        const details = [_]ToolDetailRecord{
+            .{ .entry_id = 1, .tool_name = @constCast("grep_files"), .activity_kind = .read, .arguments_json = @constCast(needle_args), .outcome = .completed, .compact_row_shown = true },
+            .{ .entry_id = 2, .tool_name = @constCast("grep_files"), .activity_kind = .read, .arguments_json = @constCast(needle_args), .outcome = .completed },
+            .{ .entry_id = 3, .tool_name = @constCast("grep_files"), .activity_kind = .read, .arguments_json = @constCast(needle_args), .outcome = .failed, .compact_row_shown = true },
+            .{ .entry_id = 4, .tool_name = @constCast("grep_files"), .activity_kind = .read, .arguments_json = @constCast(needle_args), .streaming = true },
+        };
+        const text = try groupTextForTest(alloc, &entries, &details);
+        defer alloc.free(text);
+        try std.testing.expectEqualStrings(
+            "● Searched · 1 pending\n├ Searched needle ×2\n└ Couldn't search needle",
+            std.mem.trim(u8, text, "\n"),
+        );
+    }
+
+    // 3. A pending search for a different pattern still gets its own distinct pending row.
+    {
+        const entries = [_]TranscriptEntry{
+            .{ .raw_bytes = .{ .id = 1, .bytes = "● Searched needle\n", .class = .tool_status } },
+            .{ .raw_bytes = .{ .id = 2, .bytes = "● Pending search\x1b[0m other\x1b[0m\n", .class = .tool_status } },
+        };
+        const details = [_]ToolDetailRecord{
+            .{ .entry_id = 1, .tool_name = @constCast("grep_files"), .activity_kind = .read, .arguments_json = @constCast(needle_args), .outcome = .completed },
+            .{ .entry_id = 2, .tool_name = @constCast("grep_files"), .activity_kind = .read, .arguments_json = @constCast(other_args), .streaming = true },
+        };
+        const text = try groupTextForTest(alloc, &entries, &details);
+        defer alloc.free(text);
+        try std.testing.expectEqualStrings(
+            "● Searched · 1 pending\n├ Searched needle\n└ Pending search other",
+            std.mem.trim(u8, text, "\n"),
+        );
+    }
+
+    // A different folder is a distinct target even when the pattern is the same.
+    {
+        const existing = ToolDetailRecord{ .entry_id = 1, .tool_name = @constCast("grep_files"), .activity_kind = .read, .arguments_json = @constCast(needle_args), .outcome = .completed };
+        const entries = [_]TranscriptEntry{
+            .{ .raw_bytes = .{ .id = 1, .bytes = "● Searched needle\n", .class = .tool_status } },
+            .{ .raw_bytes = .{ .id = 2, .bytes = "● Pending search needle\n", .class = .tool_status } },
+        };
+        const details = [_]ToolDetailRecord{
+            existing,
+            .{ .entry_id = 2, .tool_name = @constCast("grep_files"), .activity_kind = .read, .arguments_json = @constCast("{\"pattern\":\"needle\",\"path\":\"src\"}"), .streaming = true },
+        };
+        const text = try groupTextForTest(alloc, &entries, &details);
+        defer alloc.free(text);
+        try std.testing.expect(std.mem.find(u8, text, "└ Pending search needle") != null);
     }
 }
