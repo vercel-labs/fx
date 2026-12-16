@@ -12,6 +12,8 @@ import {
 } from "node:fs";
 import { dirname, join } from "node:path";
 import { FX_BIN, REPO_ROOT } from "../../evals/eval-helpers";
+import { execFxSync } from "../fx-spawn";
+import { shellQuote } from "../tmux-helpers";
 import { analyzeRun, PROMPT_TEXT } from "./analyzer";
 import {
   attachFrameEvidence,
@@ -19,6 +21,7 @@ import {
   waitForStableProbe,
   writeRuntimeEvidence,
 } from "./evidence";
+import { freshFxExitPath, fxExitWritten } from "./fx-exit";
 import { writeReport } from "./report";
 import type {
   RenderLabFailure,
@@ -58,7 +61,13 @@ type NativeContext = {
   fixture: Fixture;
   manifest: RenderLabManifest;
   binarySha256: string;
+  /// Where the shell writes the exit status of the fx it launched last,
+  /// until a wait sees it (`waitForFxExit`).
+  fxExitPath: string | null;
 };
+
+// How long fx may take to exit after `/quit`.
+const FX_EXIT_TIMEOUT_MS = 20_000;
 
 type NativeController = {
   start(): Promise<void>;
@@ -199,7 +208,7 @@ export async function runNativeRenderLab(
     markers: {
       shell: shellMarkers,
       clearedShell: scenario.commandK ? [shellMarkers[0]!] : [],
-      submitted: scenario.commandK ? ["permission_mode", "* version:"] : ["permission_mode", "* version:", "/help"],
+      submitted: scenario.commandK ? ["permission_mode", "» version:"] : ["permission_mode", "» version:", "/help"],
     },
     native: {
       adapter: scenario.adapter,
@@ -216,7 +225,7 @@ export async function runNativeRenderLab(
   writeReproScript(manifest, scenario);
 
   const fixture = createFixture(runId);
-  const context = { fixture, manifest, binarySha256 };
+  const context: NativeContext = { fixture, manifest, binarySha256, fxExitPath: null };
   let controller: NativeController | null = null;
   try {
     controller = createController(scenario, fixture, manifest, 120, 40);
@@ -230,6 +239,9 @@ export async function runNativeRenderLab(
       await runNativeRelaunchScenario(context, controller);
     }
 
+    // The replay and the analysis read the tape and the trace, which are
+    // whole only once fx has exited.
+    await waitForFxExit(context);
     await controller.sendText("exit");
     await sleep(500);
     await controller.close();
@@ -281,13 +293,13 @@ async function runNativeRelaunchScenario(
   await runShellCommand(
     context,
     controller,
-    `printf '%s\\n' ${shQuote(longLine(context.manifest.runId, "first"))}`,
+    `printf '%s\\n' ${shellQuote(longLine(context.manifest.runId, "first"))}`,
     "first-11",
     "native-shell-long-line-before-first",
   );
 
   await launchFx(context, controller, "native-first");
-  await submitSlashCommand(context, controller, "/allowlist", "* allowlist: effective", "native-first-notice-visible");
+  await submitSlashCommand(context, controller, "/allowlist", "» allowlist: effective", "native-first-notice-visible");
   await quitFx(context, controller, "native-first");
 
   await runShellCommand(
@@ -299,7 +311,7 @@ async function runNativeRelaunchScenario(
   );
 
   await launchFx(context, controller, "native-second");
-  await submitSlashCommand(context, controller, "/version", "* version:", "native-second-version-visible");
+  await submitSlashCommand(context, controller, "/version", "» version:", "native-second-version-visible");
   await resize(context, controller, 96, 32, "native-second-resize-medium");
   await resize(context, controller, 132, 42, "native-second-resize-wide");
   await resize(context, controller, 120, 40, "native-second-resize-restored");
@@ -333,7 +345,7 @@ async function runCommandKScenario(context: NativeContext, controller: NativeCon
     context,
     controller,
     "/allowlist",
-    "* allowlist: effective",
+    "» allowlist: effective",
     "native-command-k-notice-visible",
   );
   await quitFx(context, controller, "native-command-k-before-clear");
@@ -350,7 +362,7 @@ async function runCommandKScenario(context: NativeContext, controller: NativeCon
     "native-command-k-after-clear-marker",
   );
   await launchFx(context, controller, "native-command-k-after-clear");
-  await submitSlashCommand(context, controller, "/version", "* version:", "native-command-k-version-visible");
+  await submitSlashCommand(context, controller, "/version", "» version:", "native-command-k-version-visible");
   const finalFrame = await capture(context, controller, "native-command-k-final-state");
   context.manifest.finalFrameIndex = finalFrame.index;
   await quitFx(context, controller, "native-command-k-cleanup");
@@ -361,12 +373,23 @@ async function launchFx(
   controller: NativeController,
   label: string,
 ): Promise<void> {
-  await controller.sendText(
-    `FX_RECORD=${shQuote(context.manifest.tapePath)} FX_RECORD_INPUT=1 ${shQuote(FX_BIN)}`,
-  );
+  await controller.sendText(nativeFxLaunchLine(context, label));
   await capture(context, controller, `${label}-fx-launch-requested`);
   await waitForText(controller, "Run /help for commands", 30_000);
   await capture(context, controller, `${label}-fx-prompt-visible`);
+}
+
+/// The line `launchFx` types to start fx under `label` in a native terminal,
+/// after which the shell writes fx's exit status to the file `waitForFxExit`
+/// reads. It deletes the status an earlier launch under the same label left
+/// there first (`freshFxExitPath`).
+export function nativeFxLaunchLine(
+  context: { manifest: Pick<RenderLabManifest, "artifactDir" | "tapePath">; fxExitPath: string | null },
+  label: string,
+): string {
+  const exitPath = freshFxExitPath(context.manifest.artifactDir, label);
+  context.fxExitPath = exitPath;
+  return `FX_RECORD=${shellQuote(context.manifest.tapePath)} FX_RECORD_INPUT=1 ${shellQuote(FX_BIN)}; echo "$?" > ${shellQuote(exitPath)}`;
 }
 
 async function submitSlashCommand(
@@ -384,8 +407,27 @@ async function submitSlashCommand(
 async function quitFx(context: NativeContext, controller: NativeController, label: string): Promise<void> {
   await controller.sendText("/quit");
   await capture(context, controller, `${label}-fx-quit-requested`);
+  await waitForFxExit(context);
   await waitForText(controller, PROMPT_TEXT, 20_000);
   await capture(context, controller, `${label}-post-quit-shell-prompt`);
+}
+
+/// Waits until the shell has written the exit status of the fx it launched
+/// last, which it does only once fx has exited. The shell's prompt is no
+/// sign of that: the line that launched fx already shows it.
+async function waitForFxExit(context: NativeContext): Promise<void> {
+  const exitPath = context.fxExitPath;
+  if (exitPath === null) return;
+  const deadline = Date.now() + FX_EXIT_TIMEOUT_MS;
+  while (!fxExitWritten(exitPath)) {
+    if (Date.now() >= deadline) {
+      throw new Error(
+        `fx did not exit within ${FX_EXIT_TIMEOUT_MS} ms: the shell never wrote its exit status to ${exitPath}, so its tape and trace may be cut short`,
+      );
+    }
+    await sleep(100);
+  }
+  context.fxExitPath = null;
 }
 
 async function runShellCommand(
@@ -727,13 +769,13 @@ function startShellCommand(
 ): string {
   const markerEnv = scenario.commandK
     ? [
-        `SHELL_B_BEFORE_CLEAR=${shQuote(manifest.markers.shell[0]!)}`,
-        `SHELL_B_AFTER_CLEAR=${shQuote(manifest.markers.shell[1]!)}`,
+        `SHELL_B_BEFORE_CLEAR=${shellQuote(manifest.markers.shell[0]!)}`,
+        `SHELL_B_AFTER_CLEAR=${shellQuote(manifest.markers.shell[1]!)}`,
       ]
     : [
-        `SHELL_B_BEFORE_FIRST=${shQuote(manifest.markers.shell[0]!)}`,
-        `SHELL_B_BETWEEN_LAUNCHES=${shQuote(manifest.markers.shell[1]!)}`,
-        `SHELL_B_BEFORE_THIRD=${shQuote(manifest.markers.shell[2]!)}`,
+        `SHELL_B_BEFORE_FIRST=${shellQuote(manifest.markers.shell[0]!)}`,
+        `SHELL_B_BETWEEN_LAUNCHES=${shellQuote(manifest.markers.shell[1]!)}`,
+        `SHELL_B_BEFORE_THIRD=${shellQuote(manifest.markers.shell[2]!)}`,
       ];
   const env = [
     "-u",
@@ -742,18 +784,18 @@ function startShellCommand(
     "VERCEL_OIDC_TOKEN",
     "-u",
     "VERCEL_TOKEN",
-    `HOME=${shQuote(fixture.home)}`,
-    `ZDOTDIR=${shQuote(fixture.zdotdir)}`,
-    `HISTFILE=${shQuote(fixture.histfile)}`,
-    `SHELL=${shQuote(zshPath())}`,
-    `TERM_PROGRAM=${shQuote(scenario.termProgram)}`,
-    `FX_TRACE_LOG=${shQuote(manifest.traceLogPath)}`,
-    `FX_TRACE_SCOPES=${shQuote(TRACE_SCOPES)}`,
+    `HOME=${shellQuote(fixture.home)}`,
+    `ZDOTDIR=${shellQuote(fixture.zdotdir)}`,
+    `HISTFILE=${shellQuote(fixture.histfile)}`,
+    `SHELL=${shellQuote(zshPath())}`,
+    `TERM_PROGRAM=${shellQuote(scenario.termProgram)}`,
+    `FX_TRACE_LOG=${shellQuote(manifest.traceLogPath)}`,
+    `FX_TRACE_SCOPES=${shellQuote(TRACE_SCOPES)}`,
     ...markerEnv,
-    shQuote(zshPath()),
+    shellQuote(zshPath()),
     "-i",
   ].join(" ");
-  return `cd ${shQuote(fixture.work)} && exec env ${env}`;
+  return `cd ${shellQuote(fixture.work)} && exec env ${env}`;
 }
 
 function createFixture(runId: string): Fixture {
@@ -797,8 +839,7 @@ function writeFrame(manifest: RenderLabManifest, frame: RenderLabFrame): void {
 
 async function writeReplaySummary(manifest: RenderLabManifest): Promise<void> {
   try {
-    const output = execFileSync(
-      FX_BIN,
+    const output = execFxSync(
       ["replay", manifest.tapePath, "--json", "--golden", manifest.finalGridPath],
       { cwd: REPO_ROOT, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] },
     );
@@ -850,8 +891,8 @@ function writeReproScript(manifest: RenderLabManifest, scenario: NativeScenario)
   const script = [
     "#!/usr/bin/env bash",
     "set -euo pipefail",
-    `cd ${shQuote(join(REPO_ROOT, "tests", "e2e"))}`,
-    `${gates.join(" ")} ${shQuote(bunPath())} run render-lab -- --scenario ${manifest.scenario} --runs 1 --out ${shQuote(dirname(manifest.artifactDir))}`,
+    `cd ${shellQuote(join(REPO_ROOT, "tests", "e2e"))}`,
+    `${gates.join(" ")} ${shellQuote(bunPath())} run render-lab -- --scenario ${manifest.scenario} --runs 1 --out ${shellQuote(dirname(manifest.artifactDir))}`,
     "",
   ].join("\n");
   writeFileSync(join(manifest.artifactDir, "repro.sh"), script, { mode: 0o755 });
@@ -972,10 +1013,6 @@ function writeClipboard(value: string): void {
 
 function osaQuote(value: string): string {
   return `"${value.replaceAll("\\", "\\\\").replaceAll('"', '\\"')}"`;
-}
-
-function shQuote(value: string): string {
-  return `'${value.replace(/'/g, "'\\''")}'`;
 }
 
 function sleep(ms: number): Promise<void> {

@@ -4,6 +4,7 @@
 //! cancel flag and a deadline, and its response body is bounded.
 
 const std = @import("std");
+const fmt_rt = @import("../../shared/fmt_rt.zig");
 const io_mod = @import("../../shared/io.zig");
 const secret = @import("../../auth/secret.zig");
 const gateway_client = @import("../../../gateway/client.zig");
@@ -83,10 +84,11 @@ pub const Call = struct {
 
 pub const Response = struct {
     status: u16,
+    /// A refusal's body can quote the token the request sent, so it is freed wiped.
     body: []u8,
 
     pub fn deinit(self: Response, alloc: std.mem.Allocator) void {
-        alloc.free(self.body);
+        secret.zeroAndFree(alloc, self.body);
     }
 };
 
@@ -102,7 +104,7 @@ pub const RequestError = std.mem.Allocator.Error || error{
 /// with `error.Timeout` after `request_deadline_ms`, and with `error.BodyTooLarge`
 /// past `call.max_bytes`. A redirect is not followed, so the token never
 /// goes to another host. The caller owns the response and frees it with `deinit`.
-pub fn request(
+fn request(
     alloc: std.mem.Allocator,
     cancel_flag: *std.atomic.Value(bool),
     base: BaseUrl,
@@ -113,7 +115,8 @@ pub fn request(
     return requestWithin(alloc, cancel_flag, base, real, trace, call, request_deadline_ms);
 }
 
-fn requestWithin(
+/// `request` with its own deadline, for a send that gets only what is left of a budget.
+pub fn requestWithin(
     alloc: std.mem.Allocator,
     cancel_flag: *std.atomic.Value(bool),
     base: BaseUrl,
@@ -164,7 +167,7 @@ pub fn requestUrl(alloc: std.mem.Allocator, base: BaseUrl, path: []const u8) Req
     for (path) |byte| {
         if (byte <= 0x20 or byte == 0x7f) return error.InvalidPath;
     }
-    return alloc.print("{s}{s}", .{ base.origin, path });
+    return fmt_rt.allocPrint(alloc, "{s}{s}", .{ base.origin, path });
 }
 
 /// The work one bounded request does on its own thread. The connection opens on
@@ -180,7 +183,7 @@ const Operation = struct {
 
     pub fn run(self: *@This()) anyerror!Response {
         const uri = try std.Uri.parse(self.url);
-        const authorization = try self.alloc.print("Bearer {s}", .{self.bearer});
+        const authorization = try secret.allocPrint(self.alloc, "Bearer {s}", .{self.bearer});
         defer secret.zeroAndFree(self.alloc, authorization);
         const accept = [_]std.http.Header{.{ .name = "Accept", .value = "application/json" }};
         var opened = try gateway_client.openRequestOnJob(self.method, uri, .{
@@ -209,9 +212,11 @@ const Operation = struct {
 
         var response = try req.receiveHead(&.{});
         const status: u16 = @backingInt(response.head.status);
+        // It holds the answer's bytes, and an answer can quote the token the request sent.
         var transfer_buffer: [16 * 1024]u8 = undefined;
+        defer std.crypto.secureZero(u8, &transfer_buffer);
         const reader = response.reader(&transfer_buffer);
-        const body = reader.allocRemaining(self.alloc, .limited(self.max_bytes)) catch |err| switch (err) {
+        const body = secret.allocRemaining(self.alloc, reader, .limited(self.max_bytes)) catch |err| switch (err) {
             error.StreamTooLong => return error.BodyTooLarge,
             else => return err,
         };
@@ -232,26 +237,27 @@ fn mapError(err: anyerror) RequestError {
 
 pub fn traceStatus(trace: credentials.Trace, step: []const u8, status: u16) void {
     var buffer: [256]u8 = undefined;
-    const text = std.mem.print(&buffer, "vercel request: step {s}, status {d}", .{ step, status }) catch return;
+    const text = fmt_rt.bufPrint(&buffer, "vercel request: step {s}, status {d}", .{ step, status }) catch return;
     trace.write(text);
 }
 
 pub fn traceFailure(trace: credentials.Trace, step: []const u8, err: anyerror) void {
     var buffer: [256]u8 = undefined;
-    const text = std.mem.print(&buffer, "vercel request: step {s}, failed {s}", .{ step, @errorName(err) }) catch return;
+    const text = fmt_rt.bufPrint(&buffer, "vercel request: step {s}, failed {s}", .{ step, @errorName(err) }) catch return;
     trace.write(text);
 }
 
 // --- Tests ---------------------------------------------------------------
 
 const test_server = @import("test_server.zig");
+const testing_allocator = @import("../../shared/testing_allocator.zig");
 
 const probe_token = "fx-leak-probe-7Q2";
 const real_token_text = "vca_real_fake";
 const test_now: i64 = 1_800_000_000;
 
 fn loopbackOrigin(buffer: []u8, port_number: u16) ![]const u8 {
-    return std.mem.print(buffer, "http://127.0.0.1:{d}", .{port_number});
+    return fmt_rt.bufPrint(buffer, "http://127.0.0.1:{d}", .{port_number});
 }
 
 test "FX_TEST_VERCEL_API_URL is honored only for the loopback forms (spec 3.10)" {
@@ -403,6 +409,62 @@ test "a 404 is returned as its status" {
     defer response.deinit(std.testing.allocator);
     try std.testing.expectEqual(@as(u16, 404), response.status);
     try std.testing.expect(std.mem.find(u8, capture.captured(), "vercel request: step project, status 404") != null);
+}
+
+test "a refusal body that quotes the key is read and freed wiped" {
+    // The read's growth gives back blocks by realloc, which shows in every
+    // build mode. Safe build modes overwrite every block `free` gives back, so
+    // the wipe in `deinit` shows only in ReleaseFast and ReleaseSmall builds.
+    const canary = "vercel-canary-3276";
+    const filler: [3000]u8 = @splat('x');
+    const refusal = "{\"error\":{\"code\":\"forbidden\",\"message\":\"invalid token " ++ canary ++ "\",\"detail\":\"" ++ filler[0..] ++ "\"}}";
+    var server: test_server.Server = .{ .replies = &.{.{ .status = "403 Forbidden", .body = refusal }} };
+    try server.listen();
+    defer server.close();
+    try server.start();
+
+    var origin_buffer: [64]u8 = undefined;
+    const base = resolveBaseUrl(try loopbackOrigin(&origin_buffer, server.port()));
+    var capture: credentials.CaptureTrace = .{};
+    var cancel = std.atomic.Value(bool).init(false);
+    var scan: testing_allocator.ReleaseScan = .{ .needle = canary };
+    const response = try request(scan.allocator(), &cancel, base, .{ .value = real_token_text }, capture.trace(), .{
+        .step = "user",
+        .method = .GET,
+        .path = "/v2/user",
+    });
+    const read_whole = std.mem.eql(u8, refusal, response.body);
+    response.deinit(scan.allocator());
+
+    try std.testing.expectEqual(@as(u16, 403), response.status);
+    try std.testing.expect(read_whole);
+    try scan.expectWiped();
+}
+
+test "a request's Authorization value gives back no block that holds the token" {
+    // The value grows as it is built, and each block the growth gives back
+    // by realloc shows in every build mode.
+    var server: test_server.Server = .{ .replies = &.{.{ .body = "{}" }} };
+    try server.listen();
+    defer server.close();
+    try server.start();
+
+    var origin_buffer: [64]u8 = undefined;
+    const base = resolveBaseUrl(try loopbackOrigin(&origin_buffer, server.port()));
+    var capture: credentials.CaptureTrace = .{};
+    var cancel = std.atomic.Value(bool).init(false);
+    // While the override is honored, the request carries the test token.
+    var scan: testing_allocator.ReleaseScan = .{ .needle = test_token };
+    const response = try request(scan.allocator(), &cancel, base, .{ .value = real_token_text }, capture.trace(), .{
+        .step = "user",
+        .method = .GET,
+        .path = "/v2/user",
+    });
+    response.deinit(scan.allocator());
+
+    server.close();
+    try std.testing.expect(std.mem.find(u8, server.head(0), "Bearer " ++ test_token) != null);
+    try scan.expectWiped();
 }
 
 test "a response over the body cap fails with BodyTooLarge" {

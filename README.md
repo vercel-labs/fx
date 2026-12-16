@@ -27,11 +27,11 @@ fx is meant to be embedded and extended. Scripts call it with `fx ask`, editors 
 
 - **Small and fast**: CI fails a pull request if any benchmarked command, such as `fx help` or `fx status --json`, takes longer than 2 ms on Linux ([benchmarks](benchmarks/)). Stable releases for Apple silicon must also fit under a fixed size limit.
 - **Built-in tools**: fx finds, reads, and edits files, runs shell commands, searches the web and reads URLs, and delegates work to subagents. A development server or file watcher can keep running while it works ([tools](https://fx.sh/docs/capabilities/tools)).
-- **Model choice**: sign in to Vercel AI Gateway, use a ChatGPT or Grok subscription, or connect an OpenAI-compatible Chat Completions endpoint such as Ollama or OpenRouter ([custom model connections](https://fx.sh/docs/configure-fx/custom-model-connections)).
+- **Model choice**: sign in to Vercel AI Gateway, use a Google AI Ultra plan or a Gemini API key, use a ChatGPT or Grok subscription, or connect an OpenAI-compatible Chat Completions endpoint such as Ollama or OpenRouter ([custom model connections](https://fx.sh/docs/configure-fx/custom-model-connections)).
 - **Inline output**: you can scroll, search, and copy the conversation like any other command's output, and tmux bindings and copy mode keep working. Terminals that support the [Program Status Protocol](https://www.superlogical.com/rex/docs/build/program-status) can also show when fx is busy or waiting for you.
 - **Your own shell**: commands run in your login shell, with your aliases, functions, and `PATH`. fx runs your startup files once and reuses the result until one of them changes, so a slow `.zshrc` doesn't slow down every command. Commands also receive `AI_AGENT=fx` in their environment, so development tools can detect fx.
 - **Permissions**: the default `auto` mode runs routine work, such as editing project files and running tests, without asking. Anything else goes first to a model that checks the exact action for prompt injection or malicious behavior, and fx holds the action if the check finds a problem. Switch to `ask` to approve each action yourself, or to `full-access` to turn the checks off ([permissions](https://fx.sh/docs/configure-fx/permissions)).
-- **Sessions**: fx saves your conversations under `~/.fx/sessions/`, and `fx -c` picks up where you left off in a project. When a conversation fills the model's context, fx compacts older turns but keeps their full text on disk, where the agent can look it up ([sessions](https://fx.sh/docs/using-fx/sessions)).
+- **Sessions**: fx saves your conversations under `~/.fx/sessions/`, and `fx -c` picks up where you left off in a project. Text you typed in the input box and did not send is saved a moment after you stop typing, so it comes back after a crash, a restart, or a closed window. When a conversation fills the model's context, fx compacts older turns but keeps their full text on disk, where the agent can look it up ([sessions](https://fx.sh/docs/using-fx/sessions)).
 
 ## Install
 
@@ -46,10 +46,13 @@ fx runs on macOS and Linux, on x86_64 and arm64. The installer puts it in `~/.lo
 Sign in with one of these:
 
 ```bash
-fx login                    # Vercel AI Gateway
+fx login                    # choose a provider
+fx login vercel             # Vercel AI Gateway
+fx login vercel --api-key   # AI Gateway API key
+fx login google             # Google AI Ultra plan
+fx login google --api-key   # Gemini API key
 fx login codex              # ChatGPT subscription
 fx login grok               # Grok subscription
-fx login vercel --api-key   # AI Gateway API key
 ```
 
 Then open a project and start fx:
@@ -59,7 +62,7 @@ cd your-project
 fx
 ```
 
-Type what you want done and press Enter. `/help` lists the slash commands. If something doesn't work, run `fx doctor` to check your setup.
+Type what you want done and press Enter. `/help` lists the slash commands. If something doesn't work, run `fx doctor --all` to check your setup, or name one part, such as `fx doctor mcp`.
 
 To send one request without the interactive shell, use `fx ask`. Add `--json` when a script needs to read the result:
 
@@ -80,7 +83,7 @@ The [libfx README](sdk/README.md) and the [libfx docs](https://fx.sh/docs/lib) c
 
 The CLI also picks up these extensions:
 
-- **Skills**: fx loads skills from `.fx/skills` and `~/.fx/skills`, and from the folders other agents use, such as `.claude/skills` and `.agents/skills`. The model sees each skill's name and description and reads the full instructions only when it needs them, so installed skills take little room in the context ([skills](https://fx.sh/docs/capabilities/skills)).
+- **Skills**: fx loads skills from `.fx/skills` and `~/.fx/skills`, and from `.agents/skills` and `~/.agents/skills`, the shared folders of the [Agent Skills](https://agentskills.io) standard. fx does not read other tools' folders, such as `.claude/skills`. The model sees each skill's name and description and reads the full instructions only when it needs them, so installed skills take little room in the context ([skills](https://fx.sh/docs/capabilities/skills)).
 - **MCP servers**: `/mcp add slack` sets up Slack, and `fx mcp` manages servers from your terminal. A server's tool schemas load when the model looks for them ([MCP](https://fx.sh/docs/capabilities/mcp)).
 - **Project instructions**: fx follows the `AGENTS.md` in your project, nested `AGENTS.md` files for the directories they cover, and `~/.fx/AGENTS.md` for your own instructions across projects ([project instructions](https://fx.sh/docs/configure-fx/project-instructions)).
 
@@ -103,7 +106,7 @@ To learn fx, read the manual as Markdown. [fx.sh/llms.txt](https://fx.sh/llms.tx
 
 To run fx from your own tools, use `fx ask`. It takes the prompt as arguments or on stdin, writes its result to stdout and progress and diagnostics to stderr, and exits with a nonzero status when the request fails. With `--json`, the final answer is in `final_output`.
 
-To inspect a user's setup, run `fx status --json` for configuration and runtime information, or `fx doctor --json` for health checks. Neither changes the setup.
+To inspect a user's setup, run `fx status --json` for configuration and runtime information, or `fx doctor --all --json` for health checks. Neither changes the setup.
 
 `fx ask` uses the user's saved permission mode, which is `auto` unless they changed it. Pass `--full-access` only when the user asks for it, because it turns off fx's permission checks.
 
@@ -125,6 +128,8 @@ zig build
 ```
 
 Test your changes with the freshly built `./zig-out/bin/fx`, because a bare `fx` may be an older copy on your `PATH`.
+
+Google AI Ultra plan sign-in uses fx's own Google OAuth client. Forks and redistributions of fx must register their own Google OAuth client and must not reuse fx's. Google gives a new client plan sign-in only after it approves that client. A Gemini API key works with any build. [CONTRIBUTING.md](CONTRIBUTING.md#set-up-a-checkout) shows where the client goes.
 
 `zig build test` runs the unit tests, which sit next to the code they cover. The end-to-end tests in [`tests/e2e/`](tests/e2e) drive the built binary through tmux and need [Bun](https://bun.sh).
 

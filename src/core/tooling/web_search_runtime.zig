@@ -3,6 +3,7 @@ const js_host_auth = @import("../auth/js_host_auth.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const diagnostics = @import("../workspace/diagnostics.zig");
 const io_mod = @import("../shared/io.zig");
+const durable_model = @import("../shared/durable_model.zig");
 const types = @import("../shared/types.zig");
 const tool_dispatch = @import("tool_dispatch.zig");
 const tool_result_errors = @import("tool_result_errors.zig");
@@ -10,6 +11,7 @@ const model_request_budget = @import("model_request_budget.zig");
 const web_search_contract = @import("web_search_contract.zig");
 const web_search_policy = @import("web_search_policy.zig");
 const web_search_provider = @import("web_search_provider.zig");
+const model_capabilities = @import("../config/model_capabilities.zig");
 const test_builtin_tools = if (@import("builtin").is_test)
     @import("../../builtins/tools.zig")
 else
@@ -54,7 +56,7 @@ pub const Inputs = web_search_provider.Inputs;
 pub const Caps = struct {
     pub const api_key = js_host_auth.max_session_bytes;
     pub const gateway_team: usize = 128;
-    pub const worker_model: usize = 128;
+    pub const worker_model: usize = durable_model.max_bytes;
     pub const gateway_chat_url: usize = 512;
 };
 const max_api_key_bytes = Caps.api_key;
@@ -215,7 +217,7 @@ pub const Runtime = struct {
         request: web_search_contract.Request,
         cancel_flag: *std.atomic.Value(bool),
     ) !ExecutionOutput {
-        return self.executeWithProgress(alloc, request, cancel_flag, null, null);
+        return self.executeWithProgress(alloc, request, cancel_flag, .{}, null, null, 0);
     }
 
     pub fn executeWithProgress(
@@ -223,8 +225,11 @@ pub const Runtime = struct {
         alloc: Allocator,
         input: web_search_contract.Request,
         cancel_flag: *std.atomic.Value(bool),
+        gateway_routing: model_capabilities.GatewayRouting,
         on_progress: ?web_search_contract.ProgressFn,
         progress_ctx: ?*anyopaque,
+        /// The chat the search belongs to, for its trace record (`diagnostics.openChat`).
+        trace_chat: u64,
     ) !ExecutionOutput {
         const started_at_ms = self.clock.now();
         var inputs = try self.inputsSnapshot(alloc);
@@ -261,12 +266,13 @@ pub const Runtime = struct {
             .max_output_chars = self.policy.max_output_chars,
             .timeout_ms = self.policy.timeout_ms,
             .cancel_flag = cancel_flag,
+            .gateway_routing = gateway_routing,
         };
 
         const transport_started_at_ms = self.clock.now();
         var response = self.executeProvider(alloc, inputs.borrowed(), request, on_progress, progress_ctx) catch |err| {
             if (shouldRecordFailedNetworkCall(err)) {
-                recordNetworkCall(inputs.worker_model, transport_started_at_ms, self.clock.now(), 0, null, null, @errorName(err));
+                recordNetworkCall(trace_chat, inputs.worker_model, transport_started_at_ms, self.clock.now(), 0, null, null, @errorName(err));
             }
             return err;
         };
@@ -275,7 +281,7 @@ pub const Runtime = struct {
         const transport_finished_at_ms = self.clock.now();
         const usage = response.usage;
         const web_search_requests = if (usage) |value| value.web_search_requests else 0;
-        recordNetworkCall(inputs.worker_model, transport_started_at_ms, transport_finished_at_ms, @backingInt(std.http.Status.ok), usage, response.stop_reason, "");
+        recordNetworkCall(trace_chat, inputs.worker_model, transport_started_at_ms, transport_finished_at_ms, @backingInt(std.http.Status.ok), usage, response.stop_reason, "");
         const results = response.takeContent();
         const duration_ms = elapsedMs(started_at_ms, self.clock.now());
         debug_trace.logf("web_search", "complete backend={s} model={s} duration_ms={d} requests={d} stop_reason={s}", .{
@@ -293,7 +299,7 @@ pub const Runtime = struct {
                 .duration_ms = duration_ms,
                 .web_search_requests = web_search_requests,
             },
-            .inner_usage = usage,
+            .inner_usage = if (usage) |value| value.toolUsage() else null,
         };
     }
 
@@ -344,8 +350,7 @@ const ProgressForwarder = struct {
 
     fn onProgress(raw_ctx: *anyopaque, progress: web_search_contract.Progress) void {
         const self: *@This() = @ptrCast(@alignCast(raw_ctx));
-        const callback = self.dispatch.on_web_search_progress orelse return;
-        const callback_ctx = self.dispatch.web_search_progress_ctx orelse return;
+        const sink = self.dispatch.web_search_progress orelse return;
         const update: types.WebSearchProgress = switch (progress) {
             .query_update => |query| .{ .query_started = query },
             .results_received => |entry| .{ .results_received = .{
@@ -353,7 +358,7 @@ const ProgressForwarder = struct {
                 .result_count = entry.result_count,
             } },
         };
-        callback(callback_ctx, self.dispatch.tool_call_id, update);
+        sink.on_progress(sink.context, self.dispatch.tool_call_id, update);
     }
 };
 
@@ -368,8 +373,10 @@ fn executeForDispatch(
         ctx.allocator,
         request,
         ctx.cancel_flag orelse &self.fallback_cancel_flag,
-        if (ctx.on_web_search_progress != null) ProgressForwarder.onProgress else null,
-        if (ctx.on_web_search_progress != null) @ptrCast(&progress_forwarder) else null,
+        ctx.gateway_routing,
+        if (ctx.web_search_progress != null) ProgressForwarder.onProgress else null,
+        if (ctx.web_search_progress != null) @ptrCast(&progress_forwarder) else null,
+        ctx.trace_chat,
     );
 }
 
@@ -383,23 +390,26 @@ fn elapsedMs(started_at_ms: i64, finished_at_ms: i64) u64 {
 }
 
 fn recordNetworkCall(
+    chat: u64,
     model: []const u8,
     started_at_ms: i64,
     finished_at_ms: i64,
     status: u16,
-    usage: ?types.ToolUsage,
+    usage: ?web_search_contract.ProviderUsage,
     stop_reason: ?[]const u8,
     error_name: []const u8,
 ) void {
+    const reported: web_search_contract.ProviderUsage = usage orelse .{};
     var call: diagnostics.NetworkCall = .{
         .kind = .web_search,
+        .chat = chat,
         .started_at_ms = started_at_ms,
         .duration_ms = clampU64ToU32(elapsedMs(started_at_ms, finished_at_ms)),
         .status = status,
-        .input_tokens = if (usage) |value| clampU64ToU32(value.input_tokens) else 0,
-        .output_tokens = if (usage) |value| clampU64ToU32(value.output_tokens) else 0,
+        .input_tokens = if (reported.input_tokens) |tokens| clampU64ToU32(tokens) else null,
+        .output_tokens = if (reported.output_tokens) |tokens| clampU64ToU32(tokens) else null,
         .is_web_search = true,
-        .web_search_requests = if (usage) |value| value.web_search_requests else 0,
+        .web_search_requests = reported.web_search_requests,
     };
     call.setModel(model);
     if (stop_reason) |reason| call.setTerminalStopReason(reason);
@@ -778,6 +788,36 @@ test "runtime normalizes source usage and terminal incomplete state" {
     try std.testing.expectEqualStrings("max_tokens", incomplete.output.results[1].terminal_incomplete.stop_reason);
 }
 
+test "a web search reply without token counts leaves them out of its trace call" {
+    const alloc = std.testing.allocator;
+    diagnostics.resetForTest();
+    defer diagnostics.resetForTest();
+    var cancel_flag = std.atomic.Value(bool).init(false);
+    const input = web_search_contract.Request{ .query = "latest Zig release" };
+
+    var unreported_fake = FakeProvider{ .response_kind = .incomplete };
+    var unreported_runtime = fakeRuntime(&unreported_fake);
+    var unreported = try unreported_runtime.execute(alloc, input, &cancel_flag);
+    defer unreported.deinit(alloc);
+
+    var reported_fake = FakeProvider{ .response_kind = .source };
+    var reported_runtime = fakeRuntime(&reported_fake);
+    var reported = try reported_runtime.execute(alloc, input, &cancel_flag);
+    defer reported.deinit(alloc);
+
+    var calls: [diagnostics.network_ring_capacity]diagnostics.NetworkCall = undefined;
+    try std.testing.expectEqual(@as(usize, 2), diagnostics.snapshotNetworkCalls(&calls));
+    try std.testing.expectEqual(@as(?u32, null), calls[0].input_tokens);
+    try std.testing.expectEqual(@as(?u32, null), calls[0].output_tokens);
+    try std.testing.expectEqual(@as(u32, 1), calls[0].web_search_requests);
+    try std.testing.expectEqual(@as(?u32, 12), calls[1].input_tokens);
+    try std.testing.expectEqual(@as(?u32, 34), calls[1].output_tokens);
+
+    // The tool's usage report, which libfx hooks show, still counts them as zero.
+    try std.testing.expectEqual(@as(u64, 0), unreported.inner_usage.?.input_tokens);
+    try std.testing.expectEqual(@as(u32, 1), unreported.inner_usage.?.web_search_requests);
+}
+
 test "runtime preserves ordered commentary search errors sources and terminal incomplete state" {
     const alloc = std.testing.allocator;
     var fake = FakeProvider{ .response_kind = .interleaved_incomplete };
@@ -1100,6 +1140,42 @@ test "a value exactly at the cap is kept, for the key and the model" {
     try std.testing.expectEqual(model_at_cap[0], live.worker_model[0]);
 }
 
+test "web search keeps a worker model of 300 and 1024 bytes" {
+    const alloc = std.testing.allocator;
+    inline for (.{ 300, 1024 }) |len| {
+        var runtime = Runtime.init(.{});
+        defer runtime.deinit();
+        const model = try alloc.alloc(u8, len);
+        defer alloc.free(model);
+        @memset(model, 'm');
+        runtime.configure(.{
+            .api_key = "key",
+            .worker_model = model,
+            .gateway_retry_count = 3,
+            .gateway_chat_url = "https://gateway.test/chat",
+        });
+        var live = try runtime.inputsSnapshot(alloc);
+        defer live.deinit(alloc);
+        try std.testing.expectEqual(@as(usize, len), live.worker_model.len);
+    }
+}
+
+test "web search refuses a worker model of 1025 bytes" {
+    const alloc = std.testing.allocator;
+    var runtime = Runtime.init(.{});
+    defer runtime.deinit();
+    const model = try alloc.alloc(u8, 1025);
+    defer alloc.free(model);
+    @memset(model, 'm');
+    runtime.configure(.{
+        .api_key = "key",
+        .worker_model = model,
+        .gateway_retry_count = 3,
+        .gateway_chat_url = "https://gateway.test/chat",
+    });
+    try std.testing.expectError(error.WebSearchModelTooLong, runtime.inputsSnapshot(alloc));
+}
+
 test "a team and a chat URL exactly at their caps are kept" {
     const alloc = std.testing.allocator;
     var runtime = Runtime.init(.{});
@@ -1256,12 +1332,14 @@ test "a configure and a snapshot share the runtime's own copy" {
     var configures = std.atomic.Value(usize).init(0);
     var intact = std.atomic.Value(usize).init(0);
     var failures = std.atomic.Value(usize).init(0);
-    const configurer = try std.Thread.spawn(.{}, Threads.configure, .{ &runtime, alloc, &configures });
-    // A failed second spawn must not free the runtime the configurer writes.
-    errdefer configurer.join();
-    const snapshotter = try std.Thread.spawn(.{}, Threads.snapshot, .{ &runtime, alloc, &intact, &failures });
-    configurer.join();
-    snapshotter.join();
+    // Both threads join once when this block ends, so a failing assertion
+    // below cannot join one twice.
+    {
+        const configurer = try std.Thread.spawn(.{}, Threads.configure, .{ &runtime, alloc, &configures });
+        defer configurer.join();
+        const snapshotter = try std.Thread.spawn(.{}, Threads.snapshot, .{ &runtime, alloc, &intact, &failures });
+        defer snapshotter.join();
+    }
 
     try std.testing.expectEqual(Threads.rounds, configures.load(.monotonic));
     try std.testing.expectEqual(Threads.rounds, intact.load(.monotonic));

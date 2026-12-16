@@ -10,6 +10,8 @@
 //
 // TLA+ model: `tests/tla/sdk/ProviderAuth.tla`.
 
+import { redirectStatus } from "./oauth.js";
+
 const refreshSkewMs = 5 * 60 * 1000;
 const maxRememberedCredentials = 256;
 const maxTokenBytes = 64 * 1024;
@@ -68,14 +70,18 @@ export function normalizeCredentials(value, { label, accountClaim }) {
 }
 
 /**
- * A failed response whose body cannot repeat the credentials its request
+ * A refused response whose body cannot repeat the credentials its request
  * carried. Some servers quote the bearer token back in an error, and the
  * engine shows and saves error details, so this edge, the only code that knows
  * the token, masks it the way fx masks error details from its own providers.
  * JSON is normalized first, so an escaped copy cannot survive.
  */
 async function withoutCredentials(response, credentials) {
-  if (response.status < 400) return response;
+  // The engine takes every status but 200 as a refusal and shows its body,
+  // a redirect too (`opened.status != .ok` in `src/gateway/host_*.zig`). A
+  // response with no body, such as a 204, has nothing to mask; a host's own
+  // Response-like object can leave that body undefined.
+  if (response.status === 200 || response.body == null) return response;
   const raw = await boundedText(response, maxErrorBodyBytes);
   let body = raw ?? "Provider error details exceeded the local limit";
   if (raw !== null && /^\s*[[{"]/.test(raw)) {
@@ -225,10 +231,14 @@ export function createSubscriptionAuthorizer(specs, { credentials, onCredentials
     return { supplied, used };
   };
 
+  // A request with credentials never follows a redirect: Fetch would send a
+  // provider's own key header, such as x-goog-api-key, on to another origin.
+  // The engine takes the redirect as a refusal instead. A browser gives an
+  // opaque redirect, status 0, which the engine takes as a failed request.
   const withCredentials = (spec, endpoint, init, used) => {
     const headers = new Headers(init.headers);
     spec.authorize(headers, endpoint, used);
-    return { ...init, headers };
+    return { ...init, headers, redirect: "manual" };
   };
 
   return {
@@ -239,6 +249,10 @@ export function createSubscriptionAuthorizer(specs, { credentials, onCredentials
       const sessionId = spec.sessionId(new Headers(init.headers)) || undefined;
       const { used } = await current(spec, sessionId, init.signal);
       const response = await hostFetch(input, withCredentials(spec, endpoint, init, used));
+      // An answer the host's fetch reached by a redirect is not the
+      // provider's, so it goes back as it is, for the engine to fail. It never
+      // spends a refresh token or sends new credentials through that fetch.
+      if (redirectStatus(response) === 0) return response;
       if (response.status !== 401 || used.refreshToken === undefined) return withoutCredentials(response, used);
       await response.body?.cancel().catch(() => {});
       // Another request may have replaced these credentials while this one was
@@ -247,7 +261,9 @@ export function createSubscriptionAuthorizer(specs, { credentials, onCredentials
       const next = latest.used.accessToken !== used.accessToken
         ? latest.used
         : await refresh(spec, latest.supplied, used, sessionId, init.signal);
-      return withoutCredentials(await hostFetch(input, withCredentials(spec, endpoint, init, next)), next);
+      const resent = await hostFetch(input, withCredentials(spec, endpoint, init, next));
+      if (redirectStatus(resent) === 0) return resent;
+      return withoutCredentials(resent, next);
     },
   };
 }

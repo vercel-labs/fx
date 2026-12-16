@@ -10,6 +10,7 @@ const std = @import("std");
 const io_mod = @import("../shared/io.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const types = @import("../shared/types.zig");
+const chat_totals = @import("../shared/chat_totals.zig");
 
 pub const max_model_len: usize = 64;
 pub const max_error_len: usize = 48;
@@ -24,6 +25,9 @@ pub const max_generation_id_len: usize = types.model_call_text_max_bytes;
 pub const max_served_by_len: usize = types.model_call_text_max_bytes;
 /// The reasoning effort the request sent, cut to the name limit.
 pub const max_effort_len: usize = types.ReasoningEffort.max_name_bytes;
+/// Fits a custom connection's id (`configured_provider.max_id_bytes`, checked
+/// where the agent runtime records a call).
+pub const max_provider_len: usize = 64;
 pub const ring_capacity: usize = 32;
 /// Failed calls kept apart from the window, so later successful calls never
 /// push them out.
@@ -41,13 +45,35 @@ pub const NetworkCall = struct {
     duration_ms: u32 = 0,
     status: u16 = 0,
     response_bytes: u32 = 0,
-    input_tokens: u32 = 0,
-    output_tokens: u32 = 0,
+    /// The input and output tokens the reply reported; null when it reported
+    /// none, so a reply without usage is not read as one that used no tokens.
+    input_tokens: ?u32 = null,
+    output_tokens: ?u32 = null,
+    /// Input tokens the provider read from its prompt cache and wrote to it;
+    /// null when the reply reported none.
+    cache_read_tokens: ?u32 = null,
+    cache_write_tokens: ?u32 = null,
+    /// Milliseconds from the call's start to its first streamed output; null
+    /// when none arrived.
+    first_output_ms: ?u32 = null,
     is_web_search: bool = false,
     web_search_requests: u32 = 0,
     turn_id: u64 = 0,
     step_id: u64 = 0,
     subagent_id: u64 = 0,
+    /// The chat whose work sent the call (`diagnostics.openChat`); 0 when
+    /// the sender named none.
+    chat: u64 = 0,
+    /// Which send of a turn's request the call was (`TraceContext.try_number`),
+    /// or 0 for any other call.
+    try_number: u16 = 0,
+    /// How a reply that came back whole classifies
+    /// (`types.classifyProviderCompletion`); null for a call that returned
+    /// no reply, which `status` and `error` describe.
+    disposition: ?types.ProviderCompletionDisposition = null,
+    /// Steering cancelled the call and the turn went on with it
+    /// (`markReplacedBySteering`): the call was replaced, not failed.
+    replaced_by_steering: bool = false,
     model_buf: [max_model_len]u8 = @splat(0),
     model_len: u8 = 0,
     error_buf: [max_error_len]u8 = @splat(0),
@@ -70,6 +96,10 @@ pub const NetworkCall = struct {
     served_by_len: u16 = 0,
     effort_buf: [max_effort_len]u8 = @splat(0),
     effort_len: u8 = 0,
+    /// The provider a model call went to, such as `google`. Web search and
+    /// fetch calls have none.
+    provider_buf: [max_provider_len]u8 = @splat(0),
+    provider_len: u8 = 0,
 
     pub fn model(self: *const NetworkCall) []const u8 {
         return self.model_buf[0..self.model_len];
@@ -147,6 +177,14 @@ pub const NetworkCall = struct {
         self.effort_len = @intCast(keepPrefix(&self.effort_buf, name));
     }
 
+    pub fn providerName(self: *const NetworkCall) []const u8 {
+        return self.provider_buf[0..self.provider_len];
+    }
+
+    pub fn setProvider(self: *NetworkCall, name: []const u8) void {
+        self.provider_len = @intCast(keepPrefix(&self.provider_buf, name));
+    }
+
     /// Keeps `message` as one line the trace can quote: control bytes and
     /// double quotes become spaces and single quotes, and a cut never splits
     /// a UTF-8 sequence. Bytes that are not UTF-8 become `?`. The cut also
@@ -185,9 +223,23 @@ pub const NetworkCall = struct {
     }
 
     /// Failure predicate shared by the /trace renderer and the lifetime
-    /// counters so the window and the session totals never disagree.
+    /// counters so the window and the session totals never disagree. A reply
+    /// that did not answer its request failed, though its status was 200.
     pub fn isError(self: *const NetworkCall) bool {
-        return self.error_len > 0 or (self.status != 0 and self.status >= 400);
+        if (self.replaced_by_steering) return false;
+        return self.error_len > 0 or (self.status != 0 and self.status >= 400) or self.unanswered() != null;
+    }
+
+    /// How a reply that did not answer its request failed, or null for an
+    /// answer, even one cut at its length limit, and for a call with no reply.
+    pub fn unanswered(self: *const NetworkCall) ?types.ProviderCompletionDisposition {
+        const disposition = self.disposition orelse return null;
+        return switch (disposition) {
+            .completed, .length_limited => null,
+            .interrupted, .provider_failure, .invalid_completion => disposition,
+            // Only a turn's finish takes these; a reply never does.
+            .step_limited, .kept_failure => null,
+        };
     }
 };
 
@@ -208,14 +260,15 @@ var failures: [failure_ring_capacity]NetworkCall = std.mem.zeroes([failure_ring_
 var failures_head: usize = 0;
 var failures_stored: usize = 0;
 
-/// Session-wide totals, reset on session transitions via
-/// `diagnostics.resetSession()`. Unlike the ring, these never evict: the
-/// /trace report must answer "did anything fail all session" even after the
-/// window slides.
+/// Totals since fx started, and since each chat opened. Unlike the ring,
+/// these never evict: the /trace report must answer "did anything fail all
+/// session" even after the window slides.
 pub const LifetimeStats = struct {
     total_calls: u64 = 0,
     ok_calls: u64 = 0,
     error_calls: u64 = 0,
+    /// Calls that steering cancelled and replaced; neither ok nor errors.
+    replaced_calls: u64 = 0,
     total_duration_ms: u64 = 0,
     /// Turn buckets dropped to make room for newer ones. Zero means the
     /// rendered turns list covers every tagged turn in the session.
@@ -228,6 +281,8 @@ pub const turn_rollup_capacity: usize = 16;
 
 pub const TurnRollup = struct {
     turn_id: u64 = 0,
+    /// The chat of the turn's first call.
+    chat: u64 = 0,
     calls: u32 = 0,
     error_calls: u32 = 0,
     subagent_calls: u32 = 0,
@@ -236,6 +291,8 @@ pub const TurnRollup = struct {
 };
 
 var lifetime: LifetimeStats = .{};
+/// The same totals for each open chat, so a chat's trace counts only its own calls.
+var chat_lifetimes: chat_totals.ChatTotals(LifetimeStats) = .{};
 var turn_rollups: [turn_rollup_capacity]TurnRollup = @splat(.{});
 var turn_rollup_count: usize = 0;
 
@@ -257,11 +314,10 @@ pub fn record(call: NetworkCall) void {
 }
 
 fn recordLifetime(call: NetworkCall) void {
-    lifetime.total_calls += 1;
-    if (call.isError()) lifetime.error_calls += 1 else lifetime.ok_calls += 1;
-    lifetime.total_duration_ms += call.duration_ms;
+    addCall(&lifetime, call);
+    chat_lifetimes.add(call.chat, addCall, call);
     if (call.turn_id == 0) return;
-    const rollup = turnRollupFor(call.turn_id);
+    const rollup = turnRollupFor(call.turn_id, call.chat);
     rollup.calls += 1;
     if (call.isError()) rollup.error_calls += 1;
     if (call.subagent_id != 0) rollup.subagent_calls += 1;
@@ -273,7 +329,74 @@ fn recordLifetime(call: NetworkCall) void {
     }
 }
 
-fn turnRollupFor(turn_id: u64) *TurnRollup {
+fn addCall(stats: *LifetimeStats, call: NetworkCall) void {
+    stats.total_calls += 1;
+    if (call.replaced_by_steering) {
+        stats.replaced_calls += 1;
+    } else if (call.isError()) {
+        stats.error_calls += 1;
+    } else {
+        stats.ok_calls += 1;
+    }
+    stats.total_duration_ms += call.duration_ms;
+}
+
+/// Moves a counted failure to the replaced calls.
+fn moveErrorToReplaced(stats: *LifetimeStats, _: void) void {
+    stats.error_calls -|= 1;
+    stats.replaced_calls += 1;
+}
+
+/// Marks the newest call of step `step_id` in turn `turn_id`, from `subagent_id`'s agent, that a cancel ended as
+/// replaced by steering: steering cancelled it, and the turn went on with the steering. It leaves the failures,
+/// in the window, the kept failures, and the totals, since nothing failed. A call the window no longer holds, or
+/// one that ended any other way, stays as it is.
+pub fn markReplacedBySteering(turn_id: u64, step_id: u64, subagent_id: u64) void {
+    if (turn_id == 0) return;
+    const zio = io_mod.getIo();
+    mutex.lockUncancelable(zio);
+    defer mutex.unlock(zio);
+    var offset: usize = 0;
+    const slot = while (offset < stored) : (offset += 1) {
+        const index = (head + ring_capacity - 1 - offset) % ring_capacity;
+        const call = &ring[index];
+        if (call.turn_id == turn_id and call.step_id == step_id and call.subagent_id == subagent_id) break call;
+    } else return;
+    if (slot.replaced_by_steering or !std.mem.eql(u8, slot.errorName(), "Cancelled")) return;
+    const counted_as_error = slot.isError();
+    slot.replaced_by_steering = true;
+    if (!counted_as_error) return;
+    moveErrorToReplaced(&lifetime, {});
+    chat_lifetimes.add(slot.chat, moveErrorToReplaced, {});
+    for (turn_rollups[0..turn_rollup_count]) |*rollup| {
+        if (rollup.turn_id == turn_id) rollup.error_calls -|= 1;
+    }
+    dropKeptFailure(slot);
+}
+
+/// Removes `call`'s copy from the kept failures, keeping the others in order. It shifts the newer ones back in
+/// place: a copy of the ring would hold 32 calls, more than the WebAssembly core's memory limit leaves room for.
+fn dropKeptFailure(call: *const NetworkCall) void {
+    const oldest = (failures_head + failure_ring_capacity - failures_stored) % failure_ring_capacity;
+    var offset: usize = 0;
+    const found = while (offset < failures_stored) : (offset += 1) {
+        const entry = &failures[(oldest + offset) % failure_ring_capacity];
+        if (entry.started_at_ms == call.started_at_ms and entry.turn_id == call.turn_id and
+            entry.step_id == call.step_id and entry.subagent_id == call.subagent_id) break offset;
+    } else return;
+    var index = found;
+    while (index + 1 < failures_stored) : (index += 1) {
+        failures[(oldest + index) % failure_ring_capacity] = failures[(oldest + index + 1) % failure_ring_capacity];
+    }
+    failures_stored -= 1;
+    failures_head = (failures_head + failure_ring_capacity - 1) % failure_ring_capacity;
+}
+
+fn addEvictedTurn(stats: *LifetimeStats, _: void) void {
+    stats.evicted_turns += 1;
+}
+
+fn turnRollupFor(turn_id: u64, chat: u64) *TurnRollup {
     var oldest: usize = 0;
     var i: usize = 0;
     while (i < turn_rollup_count) : (i += 1) {
@@ -282,11 +405,12 @@ fn turnRollupFor(turn_id: u64) *TurnRollup {
     }
     if (turn_rollup_count < turn_rollup_capacity) {
         defer turn_rollup_count += 1;
-        turn_rollups[turn_rollup_count] = .{ .turn_id = turn_id };
+        turn_rollups[turn_rollup_count] = .{ .turn_id = turn_id, .chat = chat };
         return &turn_rollups[turn_rollup_count];
     }
     lifetime.evicted_turns += 1;
-    turn_rollups[oldest] = .{ .turn_id = turn_id };
+    chat_lifetimes.add(turn_rollups[oldest].chat, addEvictedTurn, {});
+    turn_rollups[oldest] = .{ .turn_id = turn_id, .chat = chat };
     return &turn_rollups[oldest];
 }
 
@@ -295,6 +419,31 @@ pub fn lifetimeStats() LifetimeStats {
     mutex.lockUncancelable(zio);
     defer mutex.unlock(zio);
     return lifetime;
+}
+
+/// Starts counting the calls of `chat` from zero.
+pub fn openChat(chat: u64) void {
+    const zio = io_mod.getIo();
+    mutex.lockUncancelable(zio);
+    defer mutex.unlock(zio);
+    chat_lifetimes.open(chat);
+}
+
+/// Stops counting the calls of `chat`; its records stay until newer ones replace them.
+pub fn closeChat(chat: u64) void {
+    const zio = io_mod.getIo();
+    mutex.lockUncancelable(zio);
+    defer mutex.unlock(zio);
+    chat_lifetimes.close(chat);
+}
+
+/// `chat`'s totals since it opened, or null when it keeps none
+/// (`chat_totals.capacity`).
+pub fn chatLifetimeStats(chat: u64) ?LifetimeStats {
+    const zio = io_mod.getIo();
+    mutex.lockUncancelable(zio);
+    defer mutex.unlock(zio);
+    return chat_lifetimes.get(chat);
 }
 
 /// Copies up to `out.len` most recent turn rollups, ascending by turn id.
@@ -355,6 +504,7 @@ pub fn reset() void {
     failures_head = 0;
     failures_stored = 0;
     lifetime = .{};
+    chat_lifetimes.clear();
     turn_rollups = @as([turn_rollup_capacity]TurnRollup, @splat(.{}));
     turn_rollup_count = 0;
 }
@@ -405,6 +555,49 @@ test "lifetime stats cover evicted calls and reset clears them" {
     const cleared = lifetimeStats();
     try std.testing.expectEqual(@as(u64, 0), cleared.total_calls);
     try std.testing.expectEqual(@as(u64, 0), cleared.total_duration_ms);
+}
+
+test "a call that steering replaced leaves the failures, the totals' errors, and its turn's errors" {
+    resetForTest();
+    defer resetForTest();
+    openChat(4);
+    defer closeChat(4);
+    var cancelled: NetworkCall = .{ .started_at_ms = 1_000, .turn_id = 3, .step_id = 1, .chat = 4 };
+    cancelled.setError("Cancelled");
+    var failed: NetworkCall = .{ .started_at_ms = 1_500, .status = 503, .turn_id = 3, .step_id = 1, .subagent_id = 9, .chat = 4 };
+    failed.setError("HttpError");
+    record(cancelled);
+    record(failed);
+    record(.{ .started_at_ms = 2_000, .status = 200, .turn_id = 3, .step_id = 2, .chat = 4 });
+    try std.testing.expectEqual(@as(u64, 2), lifetimeStats().error_calls);
+
+    // The subagent's failure in the same step stays a failure; the main agent's cancelled call is replaced.
+    markReplacedBySteering(3, 1, 0);
+    var calls: [ring_capacity]NetworkCall = undefined;
+    try std.testing.expectEqual(@as(usize, 3), snapshot(&calls));
+    try std.testing.expect(calls[0].replaced_by_steering);
+    try std.testing.expect(!calls[0].isError());
+    try std.testing.expect(!calls[1].replaced_by_steering);
+    var kept: [failure_ring_capacity]NetworkCall = undefined;
+    try std.testing.expectEqual(@as(usize, 1), snapshotFailures(&kept));
+    try std.testing.expectEqualStrings("HttpError", kept[0].errorName());
+    inline for (.{ lifetimeStats(), chatLifetimeStats(4).? }) |totals| {
+        try std.testing.expectEqual(@as(u64, 3), totals.total_calls);
+        try std.testing.expectEqual(@as(u64, 1), totals.ok_calls);
+        try std.testing.expectEqual(@as(u64, 1), totals.error_calls);
+        try std.testing.expectEqual(@as(u64, 1), totals.replaced_calls);
+    }
+    var rollups: [turn_rollup_capacity]TurnRollup = undefined;
+    try std.testing.expectEqual(@as(usize, 1), snapshotTurnRollups(&rollups));
+    try std.testing.expectEqual(@as(u32, 1), rollups[0].error_calls);
+
+    // A second mark, and a mark of a step whose newest call did not end in a cancel, change nothing.
+    markReplacedBySteering(3, 1, 0);
+    markReplacedBySteering(3, 2, 0);
+    markReplacedBySteering(3, 1, 9);
+    try std.testing.expectEqual(@as(u64, 1), lifetimeStats().error_calls);
+    try std.testing.expectEqual(@as(u64, 1), lifetimeStats().replaced_calls);
+    try std.testing.expectEqual(@as(usize, 1), snapshotFailures(&kept));
 }
 
 test "turn rollups aggregate per turn and evict the coldest turn" {
@@ -500,8 +693,12 @@ test "gateway diagnostics default empty truncate and survive snapshot" {
     try std.testing.expectEqual(@as(u8, 'r'), buf[0].gatewayRequestShape()[0]);
 }
 
+/// The most bytes of an input that `fuzzGatewayErrorMessage` reads. A saved input past it
+/// reads as empty.
+const network_error_message_buffer_bytes = 4096;
+
 fn fuzzGatewayErrorMessage(_: void, smith: *std.testing.Smith) !void {
-    var buffer: [4096]u8 = undefined;
+    var buffer: [network_error_message_buffer_bytes]u8 = undefined;
     const len = smith.slice(&buffer);
     var call: NetworkCall = .{};
     call.setGatewayErrorMessage(buffer[0..len]);
@@ -524,6 +721,10 @@ test "fuzzed gateway error messages stay one bounded line of UTF-8" {
     });
 }
 
+test "every saved input of the network_error_message fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").network_error_message, network_error_message_buffer_bytes);
+}
+
 const TextField = struct {
     set: *const fn (*NetworkCall, []const u8) void,
     get: *const fn (*const NetworkCall) []const u8,
@@ -541,6 +742,7 @@ const text_fields = [_]TextField{
     .{ .set = NetworkCall.setGenerationId, .get = NetworkCall.generationId, .limit = max_generation_id_len },
     .{ .set = NetworkCall.setServedBy, .get = NetworkCall.servedBy, .limit = max_served_by_len },
     .{ .set = NetworkCall.setEffort, .get = NetworkCall.effort, .limit = max_effort_len },
+    .{ .set = NetworkCall.setProvider, .get = NetworkCall.providerName, .limit = max_provider_len },
 };
 
 test "network call text cuts end on a UTF-8 boundary" {
@@ -565,8 +767,12 @@ test "network call text cuts end on a UTF-8 boundary" {
     }
 }
 
+/// The most bytes of an input that `fuzzNetworkCallText` reads. A saved input past it
+/// reads as empty.
+const network_call_text_buffer_bytes = max_gateway_request_shape_len + 64;
+
 fn fuzzNetworkCallText(_: void, smith: *std.testing.Smith) !void {
-    var buffer: [max_gateway_request_shape_len + 64]u8 = undefined;
+    var buffer: [network_call_text_buffer_bytes]u8 = undefined;
     const len = smith.slice(&buffer);
     const value = buffer[0..len];
     const valid = std.unicode.utf8ValidateSlice(value);
@@ -606,6 +812,10 @@ test "fuzzed network call text stays a bounded prefix that keeps UTF-8 whole" {
             "\x80\x80\xff\xc3",
         }) ++ @import("fuzz_corpus").network_call_text.*),
     });
+}
+
+test "every saved input of the network_call_text fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").network_call_text, network_call_text_buffer_bytes);
 }
 
 /// Records one call whose `subagent_id` and `step_id` name it in tests.
@@ -728,47 +938,96 @@ test "records from many threads keep both network rings bounded and in order" {
     defer resetForTest();
 
     const thread_count = 8;
+    // 33,336 failed calls fill the failure ring over 1,000 times, and
+    // 100,000 calls fill the window 3,125 times.
     const per_thread = 12_500;
     const Worker = struct {
-        fn run(thread_index: usize) void {
+        fn run(thread_index: usize, recorded: *std.atomic.Value(u32)) void {
             var seq: u64 = 0;
             while (seq < per_thread) : (seq += 1) {
-                // A third fail; `subagent_id` names the thread and `step_id` its order.
-                recordTestCall(if (seq % 3 == 0) 500 else 200, "", thread_index + 1, seq);
+                record(stressCall(thread_index + 1, seq));
+                _ = recorded.fetchAdd(1, .release);
             }
         }
     };
+    // One reader for each ring. A reader takes its next snapshot once a call
+    // lands after its last one, so its snapshots overlap writes, and one
+    // taken without the lock overlaps them unguarded. A reader that took the
+    // lock again at once would starve the writers under ThreadSanitizer,
+    // where its copy of a ring is slow: the test took minutes.
     const Reader = struct {
-        fn run(done: *std.atomic.Value(bool), errors: *std.atomic.Value(u32)) void {
-            var window: [ring_capacity]NetworkCall = undefined;
-            var kept: [failure_ring_capacity]NetworkCall = undefined;
+        fn run(
+            takeSnapshot: *const fn ([]NetworkCall) usize,
+            capacity: usize,
+            failures_only: bool,
+            done: *std.atomic.Value(bool),
+            recorded: *std.atomic.Value(u32),
+            errors: *std.atomic.Value(u32),
+        ) void {
+            // One slot past the ring, so a ring that held more than its
+            // capacity shows it.
+            var buf: [@max(ring_capacity, failure_ring_capacity) + 1]NetworkCall = undefined;
+            var seen: u32 = 0;
             while (!done.load(.acquire)) {
-                const window_n = snapshot(&window);
-                if (!stepsAscendPerThread(window[0..window_n])) _ = errors.fetchAdd(1, .monotonic);
-                const kept_n = snapshotFailures(&kept);
-                if (!stepsAscendPerThread(kept[0..kept_n])) _ = errors.fetchAdd(1, .monotonic);
-                for (kept[0..kept_n]) |call| {
-                    if (!call.isError()) _ = errors.fetchAdd(1, .monotonic);
+                const now = recorded.load(.acquire);
+                if (now == seen) {
+                    std.atomic.spinLoopHint();
+                    continue;
+                }
+                seen = now;
+                const n = takeSnapshot(&buf);
+                if (n > capacity) _ = errors.fetchAdd(1, .monotonic);
+                const calls = buf[0..@min(n, capacity)];
+                if (!stepsAscendPerThread(calls)) _ = errors.fetchAdd(1, .monotonic);
+                for (calls) |*call| {
+                    if (!isWholeStressCall(call)) _ = errors.fetchAdd(1, .monotonic);
+                    if (failures_only and !call.isError()) _ = errors.fetchAdd(1, .monotonic);
                 }
             }
         }
     };
 
     var done = std.atomic.Value(bool).init(false);
+    var recorded = std.atomic.Value(u32).init(0);
     var errors = std.atomic.Value(u32).init(0);
-    const reader = try std.Thread.spawn(.{}, Reader.run, .{ &done, &errors });
     var threads: [thread_count]std.Thread = undefined;
-    for (&threads, 0..) |*thread, index| thread.* = try std.Thread.spawn(.{}, Worker.run, .{index});
-    for (threads) |thread| thread.join();
-    done.store(true, .release);
-    reader.join();
+    // Every thread joins once when this block ends, so a failing assertion
+    // below cannot join one twice. The readers' defers run after the workers'
+    // because they are registered first, and each sets `done` before it joins.
+    {
+        const window_reader = try std.Thread.spawn(.{}, Reader.run, .{ &snapshot, ring_capacity, false, &done, &recorded, &errors });
+        defer {
+            done.store(true, .release);
+            window_reader.join();
+        }
+        const failure_reader = try std.Thread.spawn(.{}, Reader.run, .{ &snapshotFailures, failure_ring_capacity, true, &done, &recorded, &errors });
+        defer {
+            done.store(true, .release);
+            failure_reader.join();
+        }
+        var started: usize = 0;
+        defer for (threads[0..started]) |thread| thread.join();
+        for (&threads, 0..) |*thread, index| {
+            thread.* = try std.Thread.spawn(.{}, Worker.run, .{ index, &recorded });
+            started += 1;
+        }
+    }
 
     try std.testing.expectEqual(@as(u32, 0), errors.load(.monotonic));
     const stats = lifetimeStats();
     try std.testing.expectEqual(@as(u64, thread_count * per_thread), stats.total_calls);
     try std.testing.expectEqual(@as(u64, thread_count * ((per_thread + 2) / 3)), stats.error_calls);
-    var kept: [failure_ring_capacity]NetworkCall = undefined;
-    try std.testing.expectEqual(failure_ring_capacity, snapshotFailures(&kept));
+    // One slot past each ring, as the readers' buffer.
+    var window_buf: [ring_capacity + 1]NetworkCall = undefined;
+    try std.testing.expectEqual(ring_capacity, snapshot(&window_buf));
+    const window = window_buf[0..ring_capacity];
+    try std.testing.expect(stepsAscendPerThread(window));
+    for (window) |*call| try std.testing.expect(isWholeStressCall(call));
+    var kept_buf: [failure_ring_capacity + 1]NetworkCall = undefined;
+    try std.testing.expectEqual(failure_ring_capacity, snapshotFailures(&kept_buf));
+    const kept = kept_buf[0..failure_ring_capacity];
+    try std.testing.expect(stepsAscendPerThread(kept));
+    for (kept) |*call| try std.testing.expect(call.isError() and isWholeStressCall(call));
 }
 
 /// Whether each thread's calls appear in the order it made them.
@@ -780,6 +1039,101 @@ fn stepsAscendPerThread(calls: []const NetworkCall) bool {
         last[call.subagent_id] = call.step_id;
     }
     return true;
+}
+
+/// The length of the word that each call of the many-threads test repeats.
+const stress_word_len = 15;
+
+/// The most bytes that a text field keeps.
+const stress_text_len = most: {
+    var most: usize = 0;
+    for (text_fields) |field| most = @max(most, field.limit);
+    break :most most;
+};
+
+/// One call of the many-threads test: `subagent_id` names its thread, from
+/// 1 to 8, and `step_id` its order. A third fail, and every text field but
+/// the error name holds the call's own words (`stressText`).
+fn stressCall(subagent_id: u64, step_id: u64) NetworkCall {
+    var call: NetworkCall = .{
+        .status = if (step_id % 3 == 0) 500 else 200,
+        .subagent_id = subagent_id,
+        .step_id = step_id,
+        .duration_ms = 1,
+    };
+    var text: [stress_text_len]u8 = undefined;
+    if (!stressText(subagent_id, step_id, &text)) unreachable;
+    for (text_fields) |field| {
+        if (field.set != &NetworkCall.setError) field.set(&call, &text);
+    }
+    call.setGatewayErrorMessage(&text);
+    return call;
+}
+
+/// Fills `text` with the word of the many-threads test's call from thread
+/// `subagent_id` with `step_id`, each copy followed by a space: the thread's
+/// letter, the step in five digits, and the letter again to 15 bytes, such
+/// as `c00017ccccccccc` for thread 3's step 17. Letters, digits, and spaces
+/// only, so every cut keeps it whole. False for a thread outside 1 to 8 or a
+/// step past 99,999.
+fn stressText(subagent_id: u64, step_id: u64, text: []u8) bool {
+    if (subagent_id < 1 or subagent_id > 8 or step_id > 99_999) return false;
+    var word: [stress_word_len]u8 = undefined;
+    @memset(&word, 'a' + @as(u8, @intCast(subagent_id - 1)));
+    _ = std.mem.print(word[1..6], "{d:0>5}", .{step_id}) catch unreachable;
+    for (text, 0..) |*byte, index| {
+        const at = index % (word.len + 1);
+        byte.* = if (at == word.len) ' ' else word[at];
+    }
+    return true;
+}
+
+/// Whether every field of `call` belongs to the many-threads test's call that
+/// its `subagent_id` and `step_id` name: its status, no error name, each text
+/// field whole, and the gateway error message a part of the call's own words
+/// from their start (its setter cuts them at its own limit). So no slot
+/// mixes two calls, also two calls of one thread, and none keeps a call's ids
+/// without its text.
+fn isWholeStressCall(call: *const NetworkCall) bool {
+    var text: [stress_text_len]u8 = undefined;
+    if (!stressText(call.subagent_id, call.step_id, &text)) return false;
+    const status: u16 = if (call.step_id % 3 == 0) 500 else 200;
+    if (call.status != status or call.duration_ms != 1 or call.errorName().len != 0) return false;
+    for (text_fields) |field| {
+        if (field.set == &NetworkCall.setError) continue;
+        if (!std.mem.eql(u8, field.get(call), text[0..@min(text.len, field.limit)])) return false;
+    }
+    const message = call.gatewayErrorMessage();
+    return message.len > 0 and std.mem.startsWith(u8, &text, message);
+}
+
+test "a many-threads slot must hold its own call's text, not another call's of the same thread" {
+    const call = stressCall(3, 17);
+    try std.testing.expect(isWholeStressCall(&call));
+    try std.testing.expectEqualStrings("c00017ccccccccc c00017ccccccccc c00017ccccccccc c00017ccccccccc ", call.model());
+    // Thread 3's step 16 under step 17's ids: the same letter, another call.
+    var other = stressCall(3, 16);
+    other.step_id = 17;
+    other.status = call.status;
+    try std.testing.expect(!isWholeStressCall(&other));
+    // The ids land before the text.
+    var bare: NetworkCall = .{ .status = call.status, .subagent_id = 3, .step_id = 17, .duration_ms = 1 };
+    try std.testing.expect(!isWholeStressCall(&bare));
+    // Ids that name no thread of the test.
+    var torn = call;
+    torn.subagent_id = 0;
+    try std.testing.expect(!isWholeStressCall(&torn));
+    // One field of another call.
+    var mixed = call;
+    mixed.setProvider(stressCall(3, 18).providerName());
+    try std.testing.expect(!isWholeStressCall(&mixed));
+    // The gateway error message of another call, or none.
+    var other_message = call;
+    other_message.setGatewayErrorMessage(stressCall(3, 18).gatewayErrorMessage());
+    try std.testing.expect(!isWholeStressCall(&other_message));
+    var no_message = call;
+    no_message.setGatewayErrorMessage("");
+    try std.testing.expect(!isWholeStressCall(&no_message));
 }
 
 test "a gateway error message keeps its words on one line and cuts at a character" {

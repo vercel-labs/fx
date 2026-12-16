@@ -55,10 +55,12 @@ agent.session(sessionId).prompt("Start with the schema.");
 
 - **One turn at a time.** A prompt sent while a turn runs waits behind it, even when it reaches a different server.
 - **Turns finish on their own.** A turn runs to the end whether or not anyone reads its events, and a turn nobody reads holds no connection open: its view starts reading only once you use its events, `readable` or `result`. Stop it with `session.cancel()`, or with the `signal` you passed to `prompt()`.
-- **Steering.** `session.steer(input)` steers the running turn the way the fx CLI does. While the model streams a reply, the steer cuts it short and the turn continues with it. While a tool runs, the steer waits for the tool. A steer sent while a turn waits to start joins that turn, and when no turn runs or waits, the steer becomes the next turn. A steer with images can't join a turn, so the running turn ends at its next safe point and the steer runs next. Its images are saved once with the session before the steer is sent, as a prompt's are, and a steer whose image can't be saved throws the store's error.
-- **Retries are safe.** Give a prompt or a steer a `messageId`, and a repeated request with the same id runs nothing new. A repeated prompt follows the original turn, and its result has `repeated: true`. One id names one input, so a steer that reuses a prompt's id is rejected with `FX_MESSAGE_ID_IN_USE`. A steer's `user_message` event carries its id as `id` where it joined a turn.
+- **A cancel stops only the running turn.** `session.cancel()` ends the turn that runs when the cancel is stored. A prompt that waits behind that turn is a turn of its own, so it still runs next, once. To stop one prompt whether it runs or waits, abort the `signal` you passed to its `prompt()`.
+- **Steering.** `session.steer(input)` steers the running turn the way the fx CLI does. While the model streams a reply, the steer cuts it short and the turn continues with it. While a tool runs, the steer waits for the tool. A steer sent while a turn waits to start joins that turn, and when no turn runs or waits, the steer becomes the next turn. A steer with images can't join a turn, so the running turn ends at its next safe point and the steer runs next. Its images are saved once with the session before the steer is sent, as a prompt's are, and a steer whose image can't be saved throws the store's error. A steer is guidance for the model, whatever it says: a steer such as "stop it" doesn't cancel the turn, and the turn ends however the model ends it. Use `session.cancel()` or a prompt's `signal` to cancel.
+- **Retries are safe.** Give a prompt or a steer a `messageId`, and a repeated request with the same id runs nothing new. A repeated prompt follows the original turn. Once that turn has started, the repeat's `result` and the `turn_end` line of its `readable` have `repeated: true`. A repeat sent while the turn still waits to start, behind another turn or before its start is stored, follows the same turn without `repeated`: until the turn starts, libfx can't tell an earlier send that queued the prompt from one that failed after storing it. One id names one input, so a steer that reuses a prompt's id is rejected with `FX_MESSAGE_ID_IN_USE`. A steer's `user_message` event carries its id as `id` where it joined a turn.
 - **Inputs have a size limit.** A prompt or steer whose input, with the session's `context` and settings, comes to more than 8 MiB of JSON is rejected with `FX_INPUT_TOO_LARGE` before anything is stored. The model can't take a larger one.
-- **A refused prompt is never stored.** `prompt()` checks a prompt as the engine's `prompt()` does and throws a `TypeError` or `RangeError` for one libfx would refuse, such as an empty prompt, base64 that isn't canonical, an image whose bytes aren't its type, or more than 8 images. A prompt whose `signal` aborts before the prompt is stored isn't stored either, and its turn ends `cancelled`.
+- **A closed agent takes no more calls.** Once `agent.close()` is called, its sessions throw or reject with "agent is closed", so an old session object can't start a turn, steer or cancel one, or read the session, even when another agent now runs it.
+- **A refused prompt is never stored.** `prompt()` checks a prompt as the engine's `prompt()` does and throws a `TypeError` or `RangeError` for one libfx would refuse, such as an empty prompt, base64 that isn't canonical, an image whose bytes aren't its type, or more than 8 images. A prompt whose `signal` aborts before libfx sends it isn't stored either, and its turn ends `cancelled`.
 
 Each conversation can bring its own settings, which apply to the turns that session object starts:
 
@@ -76,7 +78,7 @@ A turn's result says how it ended:
 const { stopReason, usage, error } = await turn.result;
 ```
 
-`stopReason` is `end_turn`, `max_output_tokens`, `max_model_turns`, `refused` or `cancelled`. It's `error` when the turn failed, with the reason in `error`, and `unknown` when the process running it stopped before recording how it ended.
+`stopReason` is `end_turn`, `max_output_tokens`, `max_model_turns`, `refused` or `cancelled`. It's `error` when the turn failed, with the reason in `error`, and `unknown` when the process running it stopped before recording how it ended. A turn that stops at its step limit ends with `max_model_turns`. Earlier versions of libfx reported it as `refused`, so code that checks for `refused` to catch a step limit should check for `max_model_turns` too.
 
 ### Streaming to a browser
 
@@ -106,7 +108,7 @@ Each line is one JSON object with a `type`: the model's events, such as `text_de
 
 ## Durability
 
-libfx stores a prompt before `turn.accepted` resolves, and stores each step of a turn while the turn runs. If the process running a turn dies, the next process that gets work for the session continues the turn from its last stored step. The model is told the turn was interrupted, so it can check what happened before going on.
+libfx stores a prompt before `turn.accepted` resolves, and stores each step of a turn while the turn runs. The one exception is a prompt whose `signal` aborts before libfx sends it, also while it waits for an earlier prompt's images: libfx never stores it, its `accepted` still resolves with its ids, and its `result` resolves with `stopReason: "cancelled"`. A later prompt with the same `messageId` runs as a new turn. If the process running a turn dies, the next process that gets work for the session continues the turn from its last stored step. The model is told the turn was interrupted, so it can check what happened before going on.
 
 A process that is about to stop can hand its turns off instead: `await agent.handOff()` stops each turn the process runs at its next safe point, the moment before a model request after the turn's first, sends new work to other processes, and resolves once the process has let go of its sessions. The next process continues each turn without telling the model, because nothing was interrupted. With `{ within }`, a turn that reaches no safe point in that many milliseconds is cut off as at a function's time limit; when several calls give a bound, the earliest cut-off holds. On `local()`, whose queue lives in its process, a handed-off turn continues at the session's next prompt or `resume()`. On Node.js, `createFxAgent()` hands off on `SIGTERM` by itself, as [On Vercel](#on-vercel) describes.
 
@@ -127,6 +129,8 @@ import { local } from "libfx/durable-local";
 createFxAgent({ durability: local({ dir: ".fx/sessions" }) });
 createFxAgent({ durability: memory() }); // nothing outlives the process
 ```
+
+`local()` keeps each line of a session's stream in a file of its own. An open `session.stream()` reader checks all of them every 100 ms, and each prompt reads them once, so a session with tens of thousands of lines costs CPU while it sits idle and takes longer to accept a prompt. For long sessions, such as one session per chat in a chat app, keep sessions in a database-backed World with `world()`, as [Your own store](#your-own-store) describes.
 
 On `local()`, `vercel()` and `world()`, a session id is a Workflow run id, `wrun_` followed by letters and digits. Take it from `turn.accepted` or `await agent.newSessionId()` instead of making one up. On `memory()`, any 1 to 128 letters, digits, `.`, `_` or `-` work.
 
@@ -311,9 +315,11 @@ Every MCP tool comes with `idempotent: false`, since a server's hints can't be t
 createFxAgent({ model: { id: "anthropic/claude-opus-5.5", effort: "high", fast: true } });
 ```
 
+libfx reads a model id the way the fx CLI reads `FX_MODEL`: it trims the spaces around it, so `" anthropic/claude-opus-5.5 "` is that model, and an id of only spaces, such as `" "`, names no model, so AI Gateway uses fx's built-in one and a provider that needs a model refuses it. An empty string is refused. Earlier versions of libfx sent such an id as written.
+
 `effort` and `fast` mean the same as the fx CLI's `--effort` and `--fast` flags. `ultrafast: true` asks for the faster, more expensive service tier on models that offer it. A setting the model doesn't support fails with an error whose `code` names it, such as `LIBFX_MODEL_UNSUPPORTED_EFFORT`.
 
-`listModels({ apiKey })` returns the ids of AI Gateway's language models. Behind a proxy that forwards only chat requests, pass the catalog yourself as `modelCatalog`, and the agent won't fetch it.
+`listModels({ apiKey })` returns the ids of AI Gateway's chat models: its language models, its routers, such as `vercel/auto`, and your team's virtual models, such as `vmc/<name>`. Behind a proxy that forwards only chat requests, pass the catalog yourself as `modelCatalog`, and the agent won't fetch it.
 
 ## Providers
 
@@ -376,17 +382,36 @@ const credentials = await completeDeviceSignIn(device);
 
 ### Google Gemini
 
-`provider: "google"` runs on Google's Gemini API with a Gemini API key:
+`provider: "google"` runs on Google's Gemini API with a Gemini API key by default:
 
 ```js
 const agent = createFxAgent({
   provider: "google",
-  model: "gemini-4-hydrogen",
+  model: "gemini-4-neon",
   credentials: async ({ provider, sessionId }) => ({ apiKey: await keys.load(provider, sessionId) }),
 });
 ```
 
-Name a Gemini model such as `gemini-4-hydrogen`, `gemini-4-neon`, `gemini-4-carbon`, or `gemini-3.5-flash-lite`, here or in `agent.session(id, { model })`. Requests go to `/v1beta/interactions` with `x-goog-api-key`. Keys aren't refreshed, so `onCredentials` and `refreshLock` don't apply. In libfx, only the Gemini API key route is supported; the Google AI Pro or Ultra plan sign-in is available in the fx CLI and TUI.
+Name a Gemini model such as `gemini-4-neon`, `gemini-4-carbon`, `gemini-4-hydrogen`, or `gemini-3.5-flash-lite`, here or in `agent.session(id, { model })`. Requests go to `/v1beta/interactions` with `x-goog-api-key`. Keys aren't refreshed, so `onCredentials` and `refreshLock` don't apply.
+
+For a local app with an approved Google desktop OAuth client, pass `googlePlan: true` to run on a user's Google AI Ultra plan instead:
+
+```js
+const agent = createFxAgent({
+  provider: "google",
+  googlePlan: true,
+  model: "gemini-4-neon",
+  credentials: async ({ provider, sessionId }) => ({ accessToken: await tokens.load(provider, sessionId) }),
+});
+```
+
+Requests go to `/v1beta/interactions:createPerUserQuota` with `Authorization: Bearer` (never `x-goog-api-key` or `DPoP`). `credentials()` must return only `{ accessToken }`, never a refresh token or API key.
+
+The Google plan route is scoped to local apps only:
+
+- Your app owns user consent, account selection, token renewal, and sign-out. libfx does not run Google OAuth sign-in, does not read fx's saved login, and never switches automatically between plan and API key billing.
+- A rejected token ends the turn with Google's plan error so your app can renew the token or sign the user in again. `onCredentials` and `refreshLock` don't apply.
+- Do not ship Google's desktop OAuth client secret to a browser.
 
 ### Several servers, one account
 
@@ -422,7 +447,7 @@ Saved sessions follow the agent's provider: point an agent at another base URL a
 
 ### Where credentials go
 
-libfx adds ChatGPT, Grok, Google and custom-provider credentials to each request in JavaScript, just before it's sent, and sends them only to that provider. They never reach the engine. No credential is written to a saved session or passed to `onEvent`, and if a server quotes a key or token back in an error, libfx masks it before the error reaches the turn.
+libfx adds Google, ChatGPT, Grok and custom-provider credentials to each request in JavaScript, just before it's sent, and sends them only to that provider. They never reach the engine. A request with credentials, AI Gateway's key or token included, doesn't follow a redirect, so the turn ends on it as an error; a `fetch` you pass must keep the request's `redirect: "manual"`. No credential is written to a saved session or passed to `onEvent`, and if a server quotes a key or token back in an error, libfx masks it before the error reaches the turn.
 
 ## Images
 
@@ -439,16 +464,16 @@ A session stores each prompt as JSON before it runs, so a session prompt takes i
 
 `onEvent` receives diagnostics apart from the model's output: request timing and retries, and session events such as `session.deadline` when a turn stops for a function's time limit, and `session.handoff` when `handOff()` cuts one off at its bound. The `FxAgentEvent` type lists them all.
 
-## Instrumentation hooks
+## Observe semantic execution
 
-Pass `hooks` to `createFxAgent()` or `createFxEngine()` to observe semantic execution on both native and Wasm backends. Your host owns span topology, naming, redaction, and export. libfx doesn't load a tracing library.
+Pass `observe` to `createFxAgent()` or `createFxEngine()` to observe semantic execution on both native and Wasm backends. `hooks` is the old name of this option and still works; it is deprecated. Your host owns span topology, naming, redaction, and export. libfx doesn't load a tracing library.
 
 ```ts
 import { createFxAgent, type FxHookEvent } from "libfx";
 
 const observed: FxHookEvent[] = [];
 const agent = createFxAgent({
-  hooks: {
+  observe: {
     captureContent: true,
     onEvent(event) { observed.push(event); },
     onError(error) { console.error("Instrumentation callback failed", error); },
@@ -462,19 +487,19 @@ const agent = createFxAgent({
 
 `wait.start` and `wait.end` describe actual input requests separately from permission evaluation. Their `kind` is `approval`, `question`, `mcp_form`, or `mcp_url`; request IDs pair outcomes, including denial, cancellation, and failure. Native delegation events carry the child session and durable work ID. fx emits them for work the subagent tool starts, and a session made by `createFxAgent()` or `createFxEngine()` is not offered that tool, so it emits none. They occur on `fx acp` sessions where the client sets `_meta.fx.hooks` on `session/new`, `session/load`, or `session/resume`. On those sessions, child events retain that work ID, their own session/turn/execution identity, and the root and parent session IDs, so the host can join them even if delivery interleaves.
 
-MCP events include the configured server, original remote tool name, and owning fx call ID. `mcp.request.data.requestIdKind` distinguishes a native JSON-RPC ID, an MCP engine handle, and an explicitly propagated host correlation token. Hooks don't change remote MCP requests by default: the host adapter emits `mcp.start` and `mcp.end` without adding metadata or emitting a request ID. Opt in with `createMcpAdapter(client, { propagateCorrelation: true })` to send an opaque UUID as `_meta["libfx/correlationId"]` and record it in `mcp.request`. It contains no internal execution/call IDs and doesn't request progress notifications. Give the adapter a `serverName` for a stable local identity; otherwise it uses the client's reported server name when available. Native resource/prompt operations also report their server and action.
+MCP events include the configured server, original remote tool name, and owning fx call ID. `mcp.request.data.requestIdKind` distinguishes a native JSON-RPC ID, an MCP engine handle, and an explicitly propagated host correlation token. Observation doesn't change remote MCP requests by default: the host adapter emits `mcp.start` and `mcp.end` without adding metadata or emitting a request ID. Opt in with `createMcpAdapter(client, { propagateCorrelation: true })` to send an opaque UUID as `_meta["libfx/correlationId"]` and record it in `mcp.request`. It contains no internal execution/call IDs and doesn't request progress notifications. Give the adapter a `serverName` for a stable local identity; otherwise it uses the client's reported server name when available. Native resource/prompt operations also report their server and action.
 
-`mcp.end.status` uses `success`, `failure`, `cancelled`, `input_required`, `unavailable`, or `unknown`. Native tool/protocol failures map to `failure`; `unavailable` means no operation result was available, and `unknown` means observation couldn't classify a returned host result.
+`mcp.end.status` uses `success`, `failure`, `cancelled`, `input_required`, `unavailable`, or `unknown`. `input_required` is deprecated: fx no longer sends it, because its engine answers an `input_required` round itself, and the value stays in the type only so that existing checks still compile. Native tool/protocol failures map to `failure`; `unavailable` means no operation result was available, and `unknown` means observation couldn't classify a returned host result.
 
-Host tools receive `context.observation` when hooks are enabled. Wrap host-owned approvals or questions with `observation.wait(request, effect)`; the effect still owns the decision, response, cancellation, and error. For a host-created child engine, pass `hooks: context.observation.childHooks()` to retain the parent tool relationship. These helpers are optional, and neither requires a tracing library. Native review, vision, title, and compaction calls use the model event family with an explicit purpose; tool-owned model calls include `parentCallId`.
+Host tools receive `context.observation` when observe is enabled. Wrap host-owned approvals or questions with `observation.wait(request, effect)`; the effect still owns the decision, response, cancellation, and error. For a host-created child engine, pass `observe: context.observation.childObserve()` to retain the parent tool relationship. These helpers are optional, and neither requires a tracing library. Native review, vision, title, and compaction calls use the model event family with an explicit purpose; tool-owned model calls include `parentCallId`.
 
-Always call the host effect when `context.observation` is absent too. Disabling hooks must not skip an approval or question; the observer doesn't make permission decisions.
+Always call the host effect when `context.observation` is absent too. Turning observe off must not skip an approval or question; the observer doesn't make permission decisions.
 
-JavaScript host-tool callbacks apply to the engine's own root session, not native descendant sessions. Descendant hook metadata doesn't authorize a cross-session host-tool request. A host-created child engine has its own root session and can install `childHooks()` for lineage.
+JavaScript host-tool callbacks apply to the engine's own root session, not native descendant sessions. Descendant observation metadata doesn't authorize a cross-session host-tool request. A host-created child engine has its own root session and can pass `childObserve()` as its `observe` option for lineage.
 
 Content capture defaults to off. Enabling it includes bounded messages, instructions, tool arguments/results, input prompts/answers, and schemas, which can contain sensitive application content. Each event has a shared 64 KiB text budget. For model requests, the newest messages are kept first from the last 128 messages, followed by instructions, tool descriptions, and schemas. Collections keep at most 128 entries, and tool `inputSchemaJson` fields keep at most 8 KiB each. `contentTruncated` marks omissions. JSON text fields can be prefixes after truncation; `inputSchemaJson` is complete JSON or null. Credentials, request headers, raw image bytes, and opaque provider replay state aren't fields in this protocol. Apply your own redaction before export.
 
-Callbacks run in delivery order, but libfx doesn't await their promises. Callback throws and rejections go to `hooks.onError` and don't fail or retry agent work. A slow synchronous callback still delays delivery, so enqueue events and let the host own buffering and flushing. Hooks are best-effort observations, not a durable trace outbox or exactly-once delivery contract. Existing `onEvent` diagnostics and turn UI streams remain separate.
+Callbacks run in delivery order, but libfx doesn't await their promises. Callback throws and rejections go to `observe.onError` and don't fail or retry agent work. A slow synchronous callback still delays delivery, so enqueue events and let the host own buffering and flushing. Observations are best-effort, not a durable trace outbox or exactly-once delivery contract. Existing `onEvent` diagnostics and turn UI streams remain separate.
 
 Auxiliary title-model calls can outlive `turn.end` and report model events with the same turn/execution IDs afterward. Their model-call IDs and `purpose: "title"` distinguish them from the finished agent loop.
 
@@ -502,7 +527,7 @@ An engine differs from a session:
 
 - On AI Gateway, it needs an `apiKey`.
 - One prompt runs at a time, and breaking out of a turn's events cancels the turn.
-- The turn itself has `cancel()` and `steer()`. Like a session's steer, it cuts a streaming reply short and waits for a running tool, and it takes text only.
+- The turn itself has `cancel()` and `steer()`. Like a session's steer, it cuts a streaming reply short and waits for a running tool, and it takes text only. `steer()` resolves `{ id }` once the turn takes the steer, and with `persistence` once its acceptance is stored too. When the turn ends first, as a cancel or an abort ends it, the model never saw the steer, and `steer()` rejects with "the turn ended before it took the steer". An `id` names one steer of the turn: a steer with the `id` of an earlier steer in the turn, open, taken, or withdrawn, rejects at once with "Invalid or repeated input id", as a saved session's journal takes each id once per turn. One the turn refused before accepting it, such as when its queue is full, holds no `id`, and `withdraw()` finds nothing to take back. The next turn takes the `id` again. A steer sent while a tool runs is taken after that tool, so await it outside the tool; code that awaited `steer()` inside a tool before the tool could finish now waits forever.
 
 To have the engine record the conversation as it runs, pass a `persistence` store instead of a checkpoint. A new engine on the same store can then `resume()` a turn the last process left open. A store needs two methods and can add a third, and the bytes are opaque, so it never has to understand them:
 
@@ -530,7 +555,11 @@ The engine sends one `append()` at a time, and everything that happens while one
 
 `prompt()` and `resume()` take `yieldAt`, a time in milliseconds since the epoch: the turn stops before its next model request after that time, with the stop reason `yielded`, and the next `resume()` continues it without telling the model it was interrupted. `turn.yield()` stops a running turn the same way at any time: at its next safe point, before a model request after the turn's first, with the stop reason `yielded`. It needs `persistence`.
 
-A journal or `checkpoint` from a newer libfx fails with `FxJournalVersionError`. `createMemoryPersistence()` is a reference store for tests.
+When a turn has crashed the engine three times, `resume()` does not continue it: fx sends no model request and runs no tool again, the stream sends fx's notice as text, the stream and `result` reject with an error whose `code` is `"crash_loop"`, and a later `resume()` returns `null`. In a durable session, the turn ends with a `turn_end` whose `stopReason` is `"error"` and whose `error.code` is `"crash_loop"`. Each resume counts the crash it resumes from. A yield, a durable hand-off, and a deadline cut-off are not crashes, but a process that dies during the turn, such as on an unhandled SIGTERM, is.
+
+A turn's `cancel()` goes into the journal ahead of the turn's end: on the native backend as soon as it is called, and on WebAssembly when the turn next sees it, such as when the tool call it waits for comes back. The turn's `result` says `cancelled` only once the turn's records are stored. A cancel that comes after the turn yielded ends the turn first; when fx cannot end it then, as when the core stops, the result says `yielded`, and the turn stays open as any yielded turn does. If the process stops after the cancel is stored and before the turn's end is, `resume()`, or `prompt()` with that turn's `turnId`, ends the turn as `cancelled`: it sends no model request, runs no tool call again, and asks `onAmbiguous` about none. A new `prompt()` ends that turn as cancelled too. In a durable session, a worker that finds a cancel of the open turn in the session's log ends the turn the same way.
+
+A journal or `checkpoint` from a newer libfx fails with `FxJournalVersionError`. So does a journal that holds a cancel, when an older libfx loads it. `createMemoryPersistence()` is a reference store for tests.
 
 ## Runtimes
 
@@ -565,6 +594,8 @@ await terminal.interactive;
 ```
 
 This is the fx CLI's interface compiled to WebAssembly. Your page supplies storage for its sessions, settings and sign-in, and can give it a workspace that runs commands. See [Terminal](https://fx.sh/docs/lib/terminal).
+
+The terminal's sign-in, model and usage requests carry a credential or a sign-in code, so none follows a redirect: fx takes a redirect as a refused or failed request. A `fetch` you pass must keep each request's `redirect: "manual"`.
 
 ## Entry points
 

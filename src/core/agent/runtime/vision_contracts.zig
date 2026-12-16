@@ -1,4 +1,5 @@
 const std = @import("std");
+const fmt_rt = @import("../../shared/fmt_rt.zig");
 const testing_allocator = @import("../../shared/testing_allocator.zig");
 const stream_provider = @import("../stream_provider.zig");
 const model_provider = @import("../../config/model_provider.zig");
@@ -158,7 +159,7 @@ pub const VisionResult = struct {
 pub fn build_provider_response_schema(
     alloc: Allocator,
     image_count: usize,
-) ![]u8 {
+) (Allocator.Error || error{InvalidVisionResponseImageCount})![]u8 {
     if (image_count == 0 or image_count > max_provider_images_per_batch) {
         return error.InvalidVisionResponseImageCount;
     }
@@ -210,7 +211,9 @@ pub fn build_provider_response_schema(
 
     var out: std.Io.Writer.Allocating = .init(alloc);
     defer out.deinit();
-    try std.json.Stringify.value(schema, .{}, &out.writer);
+    text_utils.writeJsonCompact(schema, &out.writer) catch |err| switch (err) {
+        error.WriteFailed => return error.OutOfMemory,
+    };
     return out.toOwnedSlice();
 }
 
@@ -218,7 +221,17 @@ pub fn parse_vision_request(
     alloc: Allocator,
     json: []const u8,
 ) (Allocator.Error || VisionRequestError)!VisionRequest {
-    var parsed = std.json.parseFromSlice(std.json.Value, alloc, json, .{}) catch |err| switch (err) {
+    return parse_vision_request_with_scratch(alloc, alloc, json);
+}
+
+/// Parses `json` into a request whose slices `alloc` owns. The JSON parse tree
+/// lives in `scratch` and is freed before this returns.
+pub fn parse_vision_request_with_scratch(
+    alloc: Allocator,
+    scratch: Allocator,
+    json: []const u8,
+) (Allocator.Error || VisionRequestError)!VisionRequest {
+    var parsed = std.json.parseFromSlice(std.json.Value, scratch, json, .{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return error.InvalidVisionJson,
     };
@@ -232,6 +245,11 @@ pub fn parse_vision_request(
     if (object.count() - unused_sources != 2 or (image_ids_value == null) == (paths_value == null)) {
         return error.InvalidVisionRequest;
     }
+
+    const focus_value = object.get("focus") orelse return error.InvalidVisionRequest;
+    if (focus_value != .string) return error.InvalidVisionRequest;
+    if (std.mem.trim(u8, focus_value.string, " \t\r\n").len == 0) return error.EmptyFocus;
+    if (focus_value.string.len > max_focus_bytes) return error.FocusTooLong;
 
     const source: VisionSource = if (image_ids_value) |value| blk: {
         if (value != .array) return error.InvalidVisionRequest;
@@ -270,11 +288,6 @@ pub fn parse_vision_request(
     };
     errdefer source.deinit(alloc);
 
-    const focus_value = object.get("focus") orelse return error.InvalidVisionRequest;
-    if (focus_value != .string) return error.InvalidVisionRequest;
-    if (std.mem.trim(u8, focus_value.string, " \t\r\n").len == 0) return error.EmptyFocus;
-    if (focus_value.string.len > max_focus_bytes) return error.FocusTooLong;
-
     return .{
         .source = source,
         .focus = try alloc.dupe(u8, focus_value.string),
@@ -312,9 +325,20 @@ pub fn parse_vision_provider_result(
     json: []const u8,
     max_result_bytes: usize,
 ) (Allocator.Error || VisionResultError)!VisionResult {
+    return parse_vision_provider_result_with_scratch(alloc, alloc, json, max_result_bytes);
+}
+
+/// Parses `json` into a result whose slices `alloc` owns. The JSON parse tree
+/// lives in `scratch` and is freed before this returns.
+pub fn parse_vision_provider_result_with_scratch(
+    alloc: Allocator,
+    scratch: Allocator,
+    json: []const u8,
+    max_result_bytes: usize,
+) (Allocator.Error || VisionResultError)!VisionResult {
     if (json.len > max_result_bytes) return error.ProviderResultTooLarge;
     const payload = single_json_fence_payload(json) orelse json;
-    var parsed = std.json.parseFromSlice(std.json.Value, alloc, payload, .{}) catch |err| switch (err) {
+    var parsed = std.json.parseFromSlice(std.json.Value, scratch, payload, .{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return error.InvalidVisionJson,
     };
@@ -393,33 +417,42 @@ pub fn merge_vision_results(
 pub fn stringify_vision_result(
     alloc: Allocator,
     result: VisionResult,
-) (Allocator.Error || VisionResultError || std.Io.Writer.Error)![]u8 {
+) (Allocator.Error || VisionResultError)![]u8 {
     try validate_vision_result(result);
 
     var out: std.Io.Writer.Allocating = .init(alloc);
     defer out.deinit();
-    try out.writer.writeAll("{\"images\":[");
+    write_vision_result_json(&out.writer, result) catch |err| switch (err) {
+        error.WriteFailed => return error.OutOfMemory,
+    };
+    return out.toOwnedSlice();
+}
+
+fn write_vision_result_json(
+    writer: *std.Io.Writer,
+    result: VisionResult,
+) std.Io.Writer.Error!void {
+    try writer.writeAll("{\"images\":[");
     for (result.images, 0..) |image, index| {
-        if (index > 0) try out.writer.writeByte(',');
-        try out.writer.print("{{\"image_id\":{d},", .{image.image_id});
+        if (index > 0) try writer.writeByte(',');
+        try fmt_rt.print(writer, "{{\"image_id\":{d},", .{image.image_id});
         switch (image.outcome) {
             .ok => |evidence| {
-                try out.writer.writeAll("\"status\":\"ok\",\"summary\":");
-                try std.json.Stringify.value(evidence.summary, .{}, &out.writer);
-                try out.writer.writeAll(",\"visible_text\":");
-                try std.json.Stringify.value(evidence.visible_text, .{}, &out.writer);
-                try out.writer.writeAll(",\"details\":");
-                try std.json.Stringify.value(evidence.details, .{}, &out.writer);
+                try writer.writeAll("\"status\":\"ok\",\"summary\":");
+                try text_utils.writeJsonCompact(evidence.summary, writer);
+                try writer.writeAll(",\"visible_text\":");
+                try text_utils.writeJsonCompact(evidence.visible_text, writer);
+                try writer.writeAll(",\"details\":");
+                try text_utils.writeJsonCompact(evidence.details, writer);
             },
             .failed => |failure| {
-                try out.writer.writeAll("\"status\":\"failed\",\"error\":");
-                try write_failure_diagnostic(&out.writer, failure);
+                try writer.writeAll("\"status\":\"failed\",\"error\":");
+                try write_failure_diagnostic(writer, failure);
             },
         }
-        try out.writer.writeByte('}');
+        try writer.writeByte('}');
     }
-    try out.writer.writeAll("]}");
-    return try out.toOwnedSlice();
+    try writer.writeAll("]}");
 }
 
 fn write_failure_diagnostic(
@@ -427,38 +460,35 @@ fn write_failure_diagnostic(
     failure: VisionFailure,
 ) std.Io.Writer.Error!void {
     try writer.writeAll("{\"code\":");
-    try std.json.Stringify.value(@tagName(failure.code()), .{}, writer);
+    try text_utils.writeJsonCompact(@tagName(failure.code()), writer);
     try writer.writeAll(",\"message\":");
     switch (failure) {
-        .image_unavailable => try std.json.Stringify.value(
+        .image_unavailable => try text_utils.writeJsonCompact(
             "Vision could not safely load or verify this image.",
-            .{},
             writer,
         ),
-        .provider_response_invalid => try std.json.Stringify.value(
+        .provider_response_invalid => try text_utils.writeJsonCompact(
             "Vision received an invalid provider response after one retry.",
-            .{},
             writer,
         ),
-        .output_limit_exceeded => |limit| try writer.print(
+        .output_limit_exceeded => |limit| try fmt_rt.print(
+            writer,
             "\"Vision produced {d} bytes; the configured budget is {d} bytes.\"",
             .{ limit.observed_bytes, limit.configured_bytes },
         ),
-        .vision_unavailable => try std.json.Stringify.value(
+        .vision_unavailable => try text_utils.writeJsonCompact(
             "Vision could not obtain a usable provider response.",
-            .{},
             writer,
         ),
-        .missing_provider_record => try std.json.Stringify.value(
+        .missing_provider_record => try text_utils.writeJsonCompact(
             "Vision returned no record for this image.",
-            .{},
             writer,
         ),
     }
     try writer.writeAll(",\"retryable\":");
     try writer.writeAll(if (failure.retryable()) "true" else "false");
     try writer.writeAll(",\"suggestion\":");
-    try std.json.Stringify.value(failure.suggestion(), .{}, writer);
+    try text_utils.writeJsonCompact(failure.suggestion(), writer);
     try writer.writeByte('}');
 }
 
@@ -466,22 +496,33 @@ fn write_failure_diagnostic(
 pub fn project_image_references(
     alloc: Allocator,
     catalog: []const types.ImageAttachment,
-) (Allocator.Error || error{ InvalidImageId, InvalidImageCatalog } || std.Io.Writer.Error)![]u8 {
+) (Allocator.Error || error{ InvalidImageId, InvalidImageCatalog })![]u8 {
     if (!image_attachments.imageAttachmentsSortedById(catalog)) {
         return error.InvalidImageCatalog;
+    }
+    for (catalog) |attachment| {
+        if (attachment.id == 0) return error.InvalidImageId;
     }
 
     var out: std.Io.Writer.Allocating = .init(alloc);
     defer out.deinit();
-    try out.writer.writeAll("<available_images>");
+    write_image_references(&out.writer, catalog) catch |err| switch (err) {
+        error.WriteFailed => return error.OutOfMemory,
+    };
+    return out.toOwnedSlice();
+}
+
+fn write_image_references(
+    writer: *std.Io.Writer,
+    catalog: []const types.ImageAttachment,
+) std.Io.Writer.Error!void {
+    try writer.writeAll("<available_images>");
     for (catalog) |attachment| {
-        if (attachment.id == 0) return error.InvalidImageId;
-        try out.writer.writeByte('\n');
-        try image_attachments.writeImagePlaceholder(&out.writer, attachment.id);
+        try writer.writeByte('\n');
+        try image_attachments.writeImagePlaceholder(writer, attachment.id);
     }
-    if (catalog.len > 0) try out.writer.writeByte('\n');
-    try out.writer.writeAll("</available_images>");
-    return try out.toOwnedSlice();
+    if (catalog.len > 0) try writer.writeByte('\n');
+    try writer.writeAll("</available_images>");
 }
 
 /// Whether `message` is the user's own message that starts a turn, as a saved
@@ -528,7 +569,7 @@ fn withSortedReferences(
     const references = try project_image_references(alloc, entries[0..unique]);
     defer alloc.free(references);
     if (content.len == 0) return try alloc.dupe(u8, references);
-    return try alloc.print("{s}\n\n{s}", .{ content, references });
+    return try fmt_rt.allocPrint(alloc, "{s}\n\n{s}", .{ content, references });
 }
 
 /// Projects an eligible text-only request without carrying filesystem-backed
@@ -1095,8 +1136,12 @@ fn test_ok_result(image_id: usize) VisionImageResult {
 
 const max_fuzz_input_bytes: usize = 20 * 1024;
 
+/// The most bytes of an input that `fuzz_vision_json` reads: one past the
+/// parser's limit. A saved input past it reads as empty.
+const vision_json_buffer_bytes = max_fuzz_input_bytes + 1;
+
 fn fuzz_vision_json(_: void, smith: *std.testing.Smith) !void {
-    var buffer: [max_fuzz_input_bytes + 1]u8 = undefined;
+    var buffer: [vision_json_buffer_bytes]u8 = undefined;
     const len = smith.slice(&buffer);
     const bytes = buffer[0..len];
 
@@ -1120,6 +1165,10 @@ test "Vision JSON parsers tolerate arbitrary bounded bytes" {
             "{",
         }) ++ @import("fuzz_corpus").vision_json.*),
     });
+}
+
+test "every saved input of the vision_json fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").vision_json, vision_json_buffer_bytes);
 }
 
 test "Vision request parsing preserves ordered ids and bounded focus" {
@@ -1182,6 +1231,49 @@ test "Vision request parsing enforces nonempty ids and focus bounds" {
             "{\"image_ids\":[1],\"focus\":\"" ++ text_utils.repeat("x", max_focus_bytes + 1) ++ "\"}",
         ),
     );
+}
+
+test "Vision request with scratch keeps its slices after the parse tree is freed" {
+    var scratch_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    const request = try parse_vision_request_with_scratch(
+        std.testing.allocator,
+        scratch_state.allocator(),
+        "{\"paths\":[\"~/Desktop/test.png\"],\"focus\":\"Read the error\"}",
+    );
+    scratch_state.deinit();
+    defer request.deinit(std.testing.allocator);
+    try std.testing.expectEqualStrings("~/Desktop/test.png", request.paths().?[0]);
+    try std.testing.expectEqualStrings("Read the error", request.focus);
+}
+
+test "Vision request refuses a bad focus before it copies the paths" {
+    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+    try out.writer.writeAll("{\"paths\":[");
+    for (0..2000) |index| {
+        if (index != 0) try out.writer.writeByte(',');
+        try out.writer.print("\"p{d}.png\"", .{index});
+    }
+    try out.writer.writeAll("],\"focus\":\"\"}");
+
+    var turn: testing_allocator.TurnArena = .init();
+    defer turn.deinit();
+    try std.testing.expectError(
+        error.EmptyFocus,
+        parse_vision_request_with_scratch(turn.allocator(), std.testing.allocator, out.written()),
+    );
+    try std.testing.expectEqual(@as(usize, 0), turn.requested_bytes);
+}
+
+test "Vision provider result with scratch keeps the parse tree out of the turn arena" {
+    const padded = "{\"images\":[{\"image_id\":1,\"status\":\"ok\",\"summary\":\"s\",\"visible_text\":[],\"details\":[],\"pad\":[" ++ text_utils.repeat("1,", 16 * 1024) ++ "0]}]}";
+    var turn: testing_allocator.TurnArena = .init();
+    defer turn.deinit();
+    try std.testing.expectError(
+        error.InvalidVisionResult,
+        parse_vision_provider_result_with_scratch(turn.allocator(), std.testing.allocator, padded, padded.len),
+    );
+    try std.testing.expect(turn.requested_bytes < 4096);
 }
 
 test "Vision request parsing requires exactly one nonempty source" {
@@ -2203,4 +2295,60 @@ test "Vision provider response schema matches the strict parser contract" {
         error.InvalidVisionResponseImageCount,
         build_provider_response_schema(std.testing.allocator, max_provider_images_per_batch + 1),
     );
+}
+
+test "FXC-2231: build_provider_response_schema allocation sweep returns OutOfMemory and never WriteFailed" {
+    const SchemaSweep = struct {
+        fn run(alloc: Allocator) !void {
+            const schema = try build_provider_response_schema(alloc, 2);
+            defer alloc.free(schema);
+            try std.testing.expect(schema.len > 0);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, SchemaSweep.run, .{});
+}
+
+test "FXC-2231: stringify_vision_result allocation sweep returns OutOfMemory and never WriteFailed" {
+    const StringifySweep = struct {
+        fn run(alloc: Allocator) !void {
+            var visible_text = [_][]u8{@constCast("line one")};
+            var details = [_][]u8{@constCast("detail one")};
+            var images = [_]VisionImageResult{
+                .{
+                    .image_id = 1,
+                    .outcome = .{
+                        .ok = .{
+                            .summary = @constCast("A summary"),
+                            .visible_text = &visible_text,
+                            .details = &details,
+                        },
+                    },
+                },
+                .{
+                    .image_id = 2,
+                    .outcome = .{ .failed = .missing_provider_record },
+                },
+            };
+            const out = try stringify_vision_result(alloc, .{ .images = &images });
+            defer alloc.free(out);
+            try std.testing.expect(std.mem.find(u8, out, "\"status\":\"ok\"") != null);
+            try std.testing.expect(std.mem.find(u8, out, "\"status\":\"failed\"") != null);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, StringifySweep.run, .{});
+}
+
+test "FXC-2231: project_image_references allocation sweep returns OutOfMemory and never WriteFailed" {
+    const ReferencesSweep = struct {
+        fn run(alloc: Allocator) !void {
+            const catalog = [_]types.ImageAttachment{
+                .{ .id = 1, .path = @constCast("/Users/example/a.png"), .media_type = @constCast("image/png") },
+                .{ .id = 2, .path = @constCast("/Users/example/b.png"), .media_type = @constCast("image/png") },
+            };
+            const out = try project_image_references(alloc, &catalog);
+            defer alloc.free(out);
+            try std.testing.expect(std.mem.find(u8, out, "<available_images>") != null);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, ReferencesSweep.run, .{});
 }

@@ -121,10 +121,14 @@ test "racing threads leave exactly one owner of every open" {
     var walk_aways: usize = 0;
     for (0..2_000) |_| {
         var race: Race = .{};
-        const job = try std.Thread.spawn(.{}, Race.runJob, .{&race});
-        const worker = try std.Thread.spawn(.{}, Race.runWorker, .{&race});
-        job.join();
-        worker.join();
+        // Both threads join once when this block ends, so a failing assertion
+        // below cannot join one twice.
+        {
+            const job = try std.Thread.spawn(.{}, Race.runJob, .{&race});
+            defer job.join();
+            const worker = try std.Thread.spawn(.{}, Race.runWorker, .{&race});
+            defer worker.join();
+        }
         // Exactly one side closes the connection: the request when it was
         // handed over, the job when the request walked away first.
         switch (race.job) {

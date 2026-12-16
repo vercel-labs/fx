@@ -36,7 +36,7 @@ pub fn requireWritableProfileFile(file_name: []const u8, lock_name: []const u8) 
 
 /// Storage-origin errors must not be interpreted as OAuth AccessDenied.
 pub fn storageError(file_name: []const u8, err: anyerror) error{ OutOfMemory, Cancelled, LockBusy, CredentialStorageUnavailable } {
-    debug_trace.logf("auth", "credential storage operation failed file={s} err={s}", .{ file_name, @errorName(err) });
+    debug_trace.logf("auth", "credential storage operation failed file={s} err={t}", .{ file_name, err });
     return switch (err) {
         error.OutOfMemory => error.OutOfMemory,
         error.Cancelled => error.Cancelled,

@@ -94,20 +94,20 @@ fn writeKey(jw: *std.json.Stringify, key: settings_keys.Key) !void {
         .boolean => try field(jw, "type", "boolean"),
         .integer => {
             try field(jw, "type", "integer");
-            if (key.minimum) |minimum| {
+            if (key.minimum()) |minimum| {
                 try jw.objectField("minimum");
                 try jw.write(minimum);
             }
-            if (key.maximum) |maximum| {
+            if (key.maximum()) |maximum| {
                 try jw.objectField("maximum");
                 try jw.write(maximum);
             }
         },
         .string => {
             try field(jw, "type", "string");
-            if (key.values.len > 0) {
+            if (key.values().len > 0) {
                 try jw.objectField("enum");
-                try jw.write(key.values);
+                try jw.write(key.values());
             }
             if (key.text == .resource_name) {
                 try jw.objectField("minLength");
@@ -127,7 +127,7 @@ fn writeKey(jw: *std.json.Stringify, key: settings_keys.Key) !void {
             try jw.beginObject();
             try field(jw, "type", "string");
             try jw.endObject();
-            if (key.max_items) |max_items| {
+            if (key.maxItems()) |max_items| {
                 try jw.objectField("maxItems");
                 try jw.write(max_items);
             }
@@ -137,9 +137,9 @@ fn writeKey(jw: *std.json.Stringify, key: settings_keys.Key) !void {
             try jw.objectField("additionalProperties");
             try jw.beginObject();
             try field(jw, "type", "string");
-            if (key.values.len > 0) {
+            if (key.values().len > 0) {
                 try jw.objectField("enum");
-                try jw.write(key.values);
+                try jw.write(key.values());
             }
             try jw.endObject();
         },
@@ -147,7 +147,7 @@ fn writeKey(jw: *std.json.Stringify, key: settings_keys.Key) !void {
             try field(jw, "type", "object");
             try jw.objectField("properties");
             try jw.beginObject();
-            for (key.children, key.child_descriptions) |child, description| {
+            for (key.children(), key.childDescriptions()) |child, description| {
                 try jw.objectField(child);
                 try jw.beginObject();
                 try field(jw, "description", description);
@@ -158,7 +158,10 @@ fn writeKey(jw: *std.json.Stringify, key: settings_keys.Key) !void {
             try jw.objectField("additionalProperties");
             try jw.write(false);
         },
-        .object => try field(jw, "type", "object"),
+        .object => {
+            try field(jw, "type", "object");
+            if (key.fields().len > 0) try writeFields(jw, key.fields());
+        },
         .shortcuts => {
             // Chord names are not listed here: the key grammar decides which are valid,
             // and fx checks each name when it loads the profile.
@@ -194,6 +197,30 @@ fn writeKey(jw: *std.json.Stringify, key: settings_keys.Key) !void {
         },
     }
     try jw.endObject();
+}
+
+/// An object of fixed string members: `properties`, `required`, and no
+/// other members.
+fn writeFields(jw: *std.json.Stringify, fields: []const settings_keys.Field) !void {
+    try jw.objectField("properties");
+    try jw.beginObject();
+    for (fields) |member| {
+        try jw.objectField(member.name);
+        try jw.beginObject();
+        try field(jw, "description", member.description);
+        try field(jw, "type", "string");
+        try jw.objectField("maxLength");
+        try jw.write(member.max_length);
+        try field(jw, "pattern", member.pattern);
+        try jw.endObject();
+    }
+    try jw.endObject();
+    try jw.objectField("required");
+    try jw.beginArray();
+    for (fields) |member| if (member.required) try jw.write(member.name);
+    try jw.endArray();
+    try jw.objectField("additionalProperties");
+    try jw.write(false);
 }
 
 fn field(jw: *std.json.Stringify, name: []const u8, value: []const u8) !void {
@@ -285,7 +312,7 @@ test "the settings.json schema lists every key fx reads there and nothing else" 
     const status_line = properties.get("status_line").?.object;
     try std.testing.expectEqualStrings("boolean", status_line.get("properties").?.object.get("context").?.object.get("type").?.string);
     try std.testing.expect(!status_line.contains("deprecated"));
-    try std.testing.expect(properties.get("statusLine") == null);
+    try std.testing.expect(properties.get("statusLine").?.object.get("deprecated").?.bool);
     try std.testing.expect(properties.get("model").?.object.get("deprecated").?.bool);
     try std.testing.expect(properties.get("skill_match_fuzzy").?.object.contains("not"));
 }
@@ -336,4 +363,23 @@ test "the .fx.json schema lists only the project-safe keys" {
     }
     try std.testing.expect(properties.contains("$schema"));
     try std.testing.expectEqual(@as(i64, 1024), properties.get("max_tool_result_bytes").?.object.get("minimum").?.integer);
+}
+
+test "the schema lists gateway_endpoint's members, their bounds and the required ones" {
+    const parsed = try parseSchema(std.testing.allocator, .profile);
+    defer parsed.deinit();
+    const object = parsed.value.object.get("properties").?.object.get("gateway_endpoint").?.object;
+    try std.testing.expectEqualStrings("object", object.get("type").?.string);
+    try std.testing.expect(!object.get("additionalProperties").?.bool);
+    const members = object.get("properties").?.object;
+    try std.testing.expectEqual(@as(i64, 23), members.get("base_url").?.object.get("maxLength").?.integer);
+    try std.testing.expectEqual(@as(i64, 64), members.get("key_file").?.object.get("maxLength").?.integer);
+    try std.testing.expectEqual(@as(usize, 2), members.count());
+    const required = object.get("required").?.array.items;
+    try std.testing.expectEqual(@as(usize, 2), required.len);
+    try std.testing.expectEqualStrings("base_url", required[0].string);
+    try std.testing.expectEqualStrings("key_file", required[1].string);
+    // Only the top level of the profile names it.
+    const workspace = parsed.value.object.get("$defs").?.object.get("workspace").?.object.get("properties").?.object;
+    try std.testing.expect(!workspace.contains("gateway_endpoint"));
 }

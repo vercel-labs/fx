@@ -69,8 +69,6 @@ const max_values = 16;
 /// `written` with every note and entry that fails a check marked. `earlier`
 /// are the entries of previous compactions. `arena` owns the result.
 pub fn check(arena: Allocator, written: ledger.Written, earlier: []const checkpoint.Entry, sources: Sources, counts: *Counts) Allocator.Error!ledger.Written {
-    var users: std.ArrayList([]const u8) = .empty;
-    for (sources.users) |user| try users.append(arena, try normalized(arena, user));
     // A value found anywhere in this compaction, or in what stays after it,
     // is taken as true, even when the note names another turn or tool call
     // for it.
@@ -121,7 +119,7 @@ pub fn check(arena: Allocator, written: ledger.Written, earlier: []const checkpo
         // An entry about one tool call states its result, like a note on it.
         if (entry.id[0] != 'R') if (onlyTool(cited)) |number| try checkFailedCall(arena, &problems, entry.text, number, sources.tools, counts);
         if (entry.id[0] == 'R') {
-            try checkQuote(arena, &problems, entry.text, users.items, counts);
+            try checkQuote(arena, &problems, entry.text, sources.users, counts);
         } else if (namesThisCompaction(cited, sources)) {
             // An entry only about earlier compactions' turns cannot be
             // checked against this one's.
@@ -449,8 +447,38 @@ fn numericPart(arena: Allocator, value: []const u8) Allocator.Error!?[]const u8 
     return std.mem.trimEnd(u8, out.items, ".");
 }
 
-const success_words = [_][]const u8{ "pass", "passed", "passes", "passing", "succeeded", "success", "successful", "successfully", "works", "worked", "green" };
-const failure_words = [_][]const u8{ "fail", "failed", "fails", "failing", "failure", "error", "errors", "broke", "broken", "crash", "crashed", "not", "no", "timeout", "rejected", "denied", "missing", "exit", "nonzero" };
+fn packedWordsLen(comptime words: anytype) usize {
+    comptime var total: usize = 0;
+    inline for (words) |w| total += 1 + w.len;
+    return total;
+}
+
+fn packWords(comptime words: anytype) [packedWordsLen(words)]u8 {
+    var buf: [packedWordsLen(words)]u8 = undefined;
+    comptime var offset: usize = 0;
+    inline for (words) |w| {
+        buf[offset] = w.len;
+        offset += 1;
+        @memcpy(buf[offset..][0..w.len], w);
+        offset += w.len;
+    }
+    return buf;
+}
+
+fn containsPackedIgnoreCase(packed_bytes: []const u8, target: []const u8) bool {
+    var offset: usize = 0;
+    while (offset < packed_bytes.len) {
+        const len = packed_bytes[offset];
+        offset += 1;
+        const word = packed_bytes[offset..][0..len];
+        offset += len;
+        if (std.ascii.eqlIgnoreCase(target, word)) return true;
+    }
+    return false;
+}
+
+const success_words = packWords(.{ "pass", "passed", "passes", "passing", "succeeded", "success", "successful", "successfully", "works", "worked", "green" });
+const failure_words = packWords(.{ "fail", "failed", "fails", "failing", "failure", "error", "errors", "broke", "broken", "crash", "crashed", "not", "no", "timeout", "rejected", "denied", "missing", "exit", "nonzero" });
 
 /// Marks `text` about tool call `number` when the call failed and the text
 /// calls it a success.
@@ -477,10 +505,8 @@ fn callsSuccess(note: []const u8) bool {
     var saw_success = false;
     var words = std.mem.tokenizeAny(u8, note, " \t\r\n.,;:!?()[]\"'`-");
     while (words.next()) |word| {
-        for (failure_words) |failure| if (std.ascii.eqlIgnoreCase(word, failure)) return false;
-        for (success_words) |success| if (std.ascii.eqlIgnoreCase(word, success)) {
-            saw_success = true;
-        };
+        if (containsPackedIgnoreCase(&failure_words, word)) return false;
+        if (containsPackedIgnoreCase(&success_words, word)) saw_success = true;
     }
     return saw_success;
 }
@@ -497,7 +523,7 @@ fn checkQuote(arena: Allocator, problems: *Problems, rule: []const u8, users: []
         if (phrase.len == 0) continue;
         quotes += 1;
         const present = for (users) |user| {
-            if (std.mem.find(u8, user, phrase) != null) break true;
+            if (hasNormalized(user, phrase)) break true;
         } else false;
         if (!present) {
             counts.unquoted += 1;
@@ -530,15 +556,48 @@ fn quote(text: []const u8, from: usize) ?Quote {
 
 /// `text` in lowercase with every run of whitespace as one space, trimmed.
 fn normalized(arena: Allocator, text: []const u8) Allocator.Error![]const u8 {
-    var out: std.ArrayList(u8) = .empty;
+    const out = try arena.alloc(u8, text.len);
+    var len: usize = 0;
     for (text) |byte| {
         if (std.ascii.isWhitespace(byte)) {
-            if (out.items.len > 0 and out.items[out.items.len - 1] != ' ') try out.append(arena, ' ');
+            if (len > 0 and out[len - 1] != ' ') {
+                out[len] = ' ';
+                len += 1;
+            }
         } else {
-            try out.append(arena, std.ascii.toLower(byte));
+            out[len] = std.ascii.toLower(byte);
+            len += 1;
         }
     }
-    return std.mem.trimEnd(u8, out.items, " ");
+    return std.mem.trimEnd(u8, out[0..len], " ");
+}
+
+/// `phrase`, which `normalized` made, appears in `text` once `text` is
+/// normalized too. Reads `text` where it is, so a long message costs no
+/// copy: a run of whitespace in `text` matches a space in `phrase`.
+fn hasNormalized(text: []const u8, phrase: []const u8) bool {
+    std.debug.assert(phrase.len > 0 and phrase[0] != ' ');
+    const first_word = phrase[0 .. std.mem.findScalar(u8, phrase, ' ') orelse phrase.len];
+    var from: usize = 0;
+    while (std.ascii.findIgnoreCasePos(text, from, first_word)) |start| : (from = start + 1) {
+        if (matchesAt(text, start, phrase)) return true;
+    }
+    return false;
+}
+
+fn matchesAt(text: []const u8, start: usize, phrase: []const u8) bool {
+    var at = start;
+    for (phrase) |want| {
+        if (at >= text.len) return false;
+        if (want == ' ') {
+            if (!std.ascii.isWhitespace(text[at])) return false;
+            while (at < text.len and std.ascii.isWhitespace(text[at])) at += 1;
+        } else {
+            if (std.ascii.toLower(text[at]) != want) return false;
+            at += 1;
+        }
+    }
+    return true;
 }
 
 const testing = std.testing;
@@ -759,6 +818,71 @@ test "punctuation inside closing quote marks is not part of the quoted words" {
     // Quote marks around a paraphrase still claim exact words.
     const paraphrase = try values(arena, "the \u{201c}build immediately\u{201d} instruction");
     try testing.expect(!try foundIn(arena, paraphrase[0], &texts));
+}
+
+test "checking a rule's quote copies no user message, however much the user wrote" {
+    const message_bytes = 1 << 20;
+    var users: [4][]u8 = undefined;
+    var made: usize = 0;
+    defer for (users[0..made]) |user| testing.allocator.free(user);
+    const words = "the user pasted a long log here\n";
+    for (&users) |*user| {
+        user.* = try testing.allocator.alloc(u8, message_bytes);
+        made += 1;
+        for (user.*, 0..) |*byte, index| byte.* = words[index % words.len];
+    }
+    // The quoted words end the last message, in other case and over lines.
+    const said = "\n  Never   PUSH\n\tto main.";
+    @memcpy(users[3][message_bytes - said.len ..], said);
+
+    // Far less memory than the users wrote, so no copy of them fits.
+    var buffer: [64 * 1024]u8 = undefined;
+    var fixed = std.heap.FixedBufferAllocator.init(&buffer);
+    var arena_state = std.heap.ArenaAllocator.init(fixed.allocator());
+    defer arena_state.deinit();
+    var sources = test_sources;
+    sources.users = &.{ users[0], users[1], users[2], users[3] };
+    const entries = [_]checkpoint.Entry{
+        .{ .id = "R1", .text = "R1 (M4): \"never push to main\"" },
+        .{ .id = "R2", .text = "R2 (M4): \"never force push\"" },
+    };
+    var counts: Counts = .{};
+    const result = try check(arena_state.allocator(), .{ .entries = &entries }, &.{}, sources, &counts);
+    try testing.expectEqualStrings(entries[0].text, result.entries[0].text);
+    try testing.expectEqualStrings("R2 (M4): \"never force push\" [check: not the user's exact words]", result.entries[1].text);
+    try testing.expectEqual(@as(usize, 1), counts.unquoted);
+}
+
+test "a quote is found in a message as it is exactly when it is found in the message normalized" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var prng = std.Random.DefaultPrng.init(0x1892);
+    const random = prng.random();
+    // Letters in both cases, every kind of whitespace, punctuation and the
+    // bytes of a non-ASCII letter.
+    const alphabet = "aAbB \t\n\r\x0b\x0c.\xc3\xa9";
+    var found: usize = 0;
+    for (0..20_000) |_| {
+        const text = try arena.alloc(u8, random.uintLessThan(usize, 24));
+        for (text) |*byte| byte.* = alphabet[random.uintLessThan(usize, alphabet.len)];
+        const whole = try normalized(arena, text);
+        const candidate = if (whole.len > 0 and random.boolean()) from_text: {
+            const start = random.uintLessThan(usize, whole.len);
+            break :from_text whole[start..][0 .. random.uintLessThan(usize, whole.len - start) + 1];
+        } else made_up: {
+            const made = try arena.alloc(u8, random.uintLessThan(usize, 6) + 1);
+            for (made) |*byte| byte.* = alphabet[random.uintLessThan(usize, alphabet.len)];
+            break :made_up made;
+        };
+        const phrase = try normalized(arena, candidate);
+        if (phrase.len == 0) continue;
+        const expected = std.mem.find(u8, whole, phrase) != null;
+        try testing.expectEqual(expected, hasNormalized(text, phrase));
+        if (expected) found += 1;
+    }
+    // Both answers come up often.
+    try testing.expect(found > 5_000 and found < 15_000);
 }
 
 test "citations read single IDs and runs" {

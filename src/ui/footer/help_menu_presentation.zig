@@ -17,7 +17,7 @@ pub const max_inline_rows: u16 = roomy_header_rows + max_visible_items;
 const BodyRow = union(enum) {
     none,
     item: struct {
-        spec: *const command_specs.SlashSpec,
+        spec: *const command_specs.PackedSlashSpec,
         selected: bool,
     },
 };
@@ -63,12 +63,14 @@ pub fn composeHelpMenuRow(
     const description_col = descriptionColumn(projection, width);
     return switch (bodyRowAt(projection, layout, row_index - layout.body_start_row)) {
         .none => empty,
-        .item => |item| composeCommandRow(alloc, item.spec.*, item.selected, width, description_col),
+        .item => |item| composeCommandRow(alloc, projection.registry, item.spec.*, item.selected, width, description_col),
     };
 }
 
 fn buildLayout(projection: HelpMenuProjection, width: u16, max_rows: u16) Layout {
-    if (max_rows == 0) return .{};
+    // A menu with no columns draws nothing (`composeHelpMenuRow`), so it
+    // needs no rows.
+    if (max_rows == 0 or width == 0) return .{};
     const match_count = projection.filteredItemCount();
     const selected = if (match_count == 0) 0 else projection.selected_index % match_count;
     const show_header = max_rows > 2;
@@ -223,7 +225,8 @@ fn appendCategoryTab(
 
 fn composeCommandRow(
     alloc: Allocator,
-    spec: command_specs.SlashSpec,
+    registry: command_specs.SlashRegistry,
+    spec: command_specs.PackedSlashSpec,
     selected: bool,
     width: u16,
     description_col: usize,
@@ -238,7 +241,7 @@ fn composeCommandRow(
     if (indent > 0) try row.appendSlice(alloc, "  ");
 
     try row.appendSlice(alloc, if (selected) ui_render.selected_completion_style else ui_render.dim_style);
-    try row_text.appendSingleLineEllipsized(alloc, &row, spec.command, description_col -| indent -| gutter);
+    try row_text.appendSingleLineEllipsized(alloc, &row, registry.commandText(spec), description_col -| indent -| gutter);
     try row.appendSlice(alloc, ui_render.reset_style);
     try row_text.appendSpacesToColumn(alloc, &row, description_col);
 
@@ -246,7 +249,7 @@ fn composeCommandRow(
     try row_text.appendSingleLineEllipsized(
         alloc,
         &row,
-        spec.completion_description.?,
+        registry.completionDescription(spec).?,
         @as(usize, width) -| description_col,
     );
     try row.appendSlice(alloc, ui_render.reset_style);
@@ -260,7 +263,7 @@ fn descriptionColumn(projection: HelpMenuProjection, width: u16) usize {
     while (projection.itemAt(display_index)) |spec| : (display_index += 1) {
         widest_command_width = @max(
             widest_command_width,
-            display_width.visibleWidth(spec.command),
+            display_width.visibleWidth(projection.registry.commandText(spec.*)),
         );
     }
     return @min(indent + widest_command_width + picker_presentation.inline_picker_column_gap_width, width);
@@ -279,6 +282,8 @@ fn cloneClippedRow(alloc: Allocator, text: []const u8, width: u16) !std.ArrayLis
     var row: std.ArrayList(u8) = .empty;
     errdefer row.deinit(alloc);
     try row_text.appendClipped(alloc, &row, text, width);
+    // A cut can leave a tab's style open; the next row must not draw in it.
+    try row.appendSlice(alloc, ui_render.reset_style);
     return row;
 }
 
@@ -287,7 +292,7 @@ const help_menu_test_specs = [_]command_specs.SlashSpec{
     .{ .kind = .status, .command = "/status", .help_entry = "/status", .completion_description = "show runtime configuration", .presentation_category = .general },
     .{ .kind = .paste, .command = "/paste", .help_entry = "/paste", .completion_description = "attach an image from the clipboard when supported", .presentation_category = .media },
 };
-const help_menu_test_registry = command_specs.SlashRegistry{ .commands = help_menu_test_specs[0..] };
+const help_menu_test_registry = command_specs.SlashRegistry.fromSpecs(help_menu_test_specs[0..]);
 
 test "help menu places descriptions after the widest matching command" {
     const alloc = std.testing.allocator;
@@ -336,7 +341,7 @@ test "help menu keeps a four column gutter after command names" {
     };
     const projection: render_input.HelpMenuProjection = .{
         .active = true,
-        .registry = .{ .commands = long_specs[0..] },
+        .registry = command_specs.SlashRegistry.fromSpecs(long_specs[0..]),
     };
     const rows = menuRowCount(projection, 160, 12);
     var item = try composeHelpMenuRow(alloc, projection, 2, 160, rows);
@@ -410,18 +415,21 @@ test "help menu renders category tabs and flat commands through the VT" {
 test "help menu packs more filters while preserving a far active filter in the VT" {
     const alloc = std.testing.allocator;
     const width: u16 = 100;
-    var specs: [37]command_specs.SlashSpec = undefined;
-    for (&specs) |*spec| {
-        spec.* = .{
-            .kind = .help,
-            .command = "/help",
-            .help_entry = "/help",
-            .completion_description = "show available slash commands",
-            .presentation_category = .general,
-        };
-    }
-    specs[specs.len - 1].presentation_category = .product;
-    const registry = command_specs.SlashRegistry{ .commands = &specs };
+    const specs = comptime blk: {
+        var list: [37]command_specs.SlashSpec = undefined;
+        for (&list) |*spec| {
+            spec.* = .{
+                .kind = .help,
+                .command = "/help",
+                .help_entry = "/help",
+                .completion_description = "show available slash commands",
+                .presentation_category = .general,
+            };
+        }
+        list[list.len - 1].presentation_category = .product;
+        break :blk list;
+    };
+    const registry = command_specs.SlashRegistry.fromSpecs(&specs);
 
     const all_projection: render_input.HelpMenuProjection = .{
         .active = true,
@@ -456,4 +464,33 @@ test "help menu packs more filters while preserving a far active filter in the V
     try std.testing.expect(std.mem.find(u8, text.items, "General") != null);
     try std.testing.expect(std.mem.find(u8, text.items, "…") != null);
     try std.testing.expect(std.mem.find(u8, text.items, "[Product]") != null);
+}
+
+test "a help menu with no columns needs no rows" {
+    // From #4683's review: the menu measured and reserved its rows at 0
+    // columns, though it draws none.
+    const projection: render_input.HelpMenuProjection = .{ .active = true, .registry = help_menu_test_registry, .selected_index = 0 };
+    try std.testing.expect(menuRowCount(projection, 40, 20) > 0);
+    try std.testing.expectEqual(@as(u16, 0), menuRowCount(projection, 0, 20));
+    try std.testing.expectEqual(@as(u16, 1), visibleNavigationItemsForBudget(projection, 0, 20));
+}
+
+test "a help menu header cut at the row's edge leaves no style open" {
+    // From #4803's review: the header was cut inside a tab's style with no
+    // reset after it, so on a narrow row the next row drew in that style.
+    const alloc = std.testing.allocator;
+    const categories = [_]?command_specs.SlashPresentationCategory{ null, .general, .session };
+    for (categories) |category| {
+        const projection: render_input.HelpMenuProjection = .{ .active = true, .registry = help_menu_test_registry, .category = category };
+        var width: u16 = 1;
+        while (width <= 60) : (width += 1) {
+            errdefer std.debug.print("category {?} at {d} columns\n", .{ category, width });
+            var row = try composeHelpMenuRow(alloc, projection, 0, width, menuRowCount(projection, width, 8));
+            defer row.deinit(alloc);
+            var grid = try vt_emulator.Grid.init(alloc, width, 1);
+            defer grid.deinit();
+            try grid.feed(row.items);
+            try std.testing.expect(grid.current_style.eql(.{}));
+        }
+    }
 }

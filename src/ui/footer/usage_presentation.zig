@@ -80,6 +80,9 @@ const Line = union(enum) {
     grok_no_products,
     grok_plan_header,
     grok_plan_row,
+    google_balance,
+    google_model_header,
+    google_model_row: usize,
 };
 
 const max_lines = 40;
@@ -114,6 +117,7 @@ fn messageOnly(p: Projection) bool {
     if (s.status == .unavailable) return true;
     if (s.scope == .codex) return s.codex_usage == null;
     if (s.scope == .grok) return s.grok_usage == null;
+    if (s.scope == .google) return s.google_usage == null;
     for (s.views) |v| if (!v.empty()) return false;
     return s.status != .ready;
 }
@@ -130,16 +134,23 @@ pub fn isGrok(p: Projection) bool {
     return s.scope == .grok;
 }
 
-/// A provider's plan (Codex, Grok) rather than AI Gateway spend: nothing to
-/// select or open.
+/// A Google AI Ultra plan: its monthly allowance and model shares.
+pub fn isGoogle(p: Projection) bool {
+    const s = p.snapshot orelse return false;
+    return s.scope == .google;
+}
+
+/// A provider's plan (Codex, Grok, Google) rather than AI Gateway spend:
+/// nothing to select or open.
 pub fn isPlan(p: Projection) bool {
-    return isCodex(p) or isGrok(p);
+    return isCodex(p) or isGrok(p) or isGoogle(p);
 }
 
 /// The service the numbers come from, for messages.
 fn serviceName(p: Projection) []const u8 {
     if (isCodex(p)) return "ChatGPT";
     if (isGrok(p)) return "Grok";
+    if (isGoogle(p)) return "Google";
     return "AI Gateway";
 }
 
@@ -161,6 +172,7 @@ pub fn desiredRowCount(p: Projection) usize {
     if (messageOnly(p)) return 3;
     if (isCodex(p)) return codexRows(p, codexSections(p, max_lines));
     if (isGrok(p)) return grokRows(grokSections(p, max_lines));
+    if (isGoogle(p)) return googleRows(googleSections(p, max_lines));
     if (p.detail) return detail_rows;
     const models = listedModelCount(p);
     if (models == 0) return tableRows(p) + 1;
@@ -254,6 +266,16 @@ fn layout(p: Projection, visible_rows: usize, buf: *[max_lines]Line) []const Lin
         push(buf, &n, .grok_plan_row);
         return buf[0..n];
     }
+    if (isGoogle(p)) {
+        const sections = googleSections(p, visible_rows);
+        push(buf, &n, .google_balance);
+        if (sections.models > 0) {
+            push(buf, &n, .blank);
+            push(buf, &n, .google_model_header);
+            for (0..sections.models) |i| push(buf, &n, .{ .google_model_row = i });
+        }
+        return buf[0..n];
+    }
     if (p.detail) {
         push(buf, &n, .detail_period_header);
         for (Period.all) |period| push(buf, &n, .{ .detail_period_row = period });
@@ -344,6 +366,9 @@ pub fn composeRow(alloc: Allocator, p: Projection, row_index: u16, visible_rows:
         .grok_no_products => row_text.composeTextRow(alloc, no_matching_products_text, width, ui_render.dim_style, 2),
         .grok_plan_header => composeGrokPlanHeader(alloc, p, limit),
         .grok_plan_row => composeGrokPlanRow(alloc, p, limit),
+        .google_balance => composeGoogleBalance(alloc, p, limit),
+        .google_model_header => composeGoogleModelHeader(alloc, limit),
+        .google_model_row => |index| composeGoogleModelRow(alloc, p, index, limit),
     };
 }
 
@@ -422,11 +447,12 @@ fn safeText(buf: []u8, text: []const u8) []const u8 {
 fn headingShowsCatalogTabs(p: Projection) bool {
     if (messageOnly(p) or p.detail) return false;
     if (isCodex(p)) return codexHasPeriods(p);
-    return !isGrok(p);
+    return !isGrok(p) and !isGoogle(p);
 }
 
 fn headingListCount(p: Projection) ?usize {
     if (messageOnly(p) or p.detail) return null;
+    if (isGoogle(p)) return null;
     if (isCodex(p)) {
         if (!codexHasPeriods(p)) return null;
         return usage_menu.codexModelCount(p.snapshot.?, p.period, p.query);
@@ -612,7 +638,8 @@ fn headingLeft(buf: []u8, p: Projection) []const u8 {
         .no_gateway_sign_in => "not signed in to AI Gateway",
         .no_team => "fx login has no team",
         .unsupported_provider => "this provider's usage isn't shown yet",
-        .refresh_needed => "the sign-in needs a refresh",
+        .refresh_needed, .google_refresh_needed => "the sign-in needs a refresh",
+        .google_api_key => "Gemini API key has no plan allowance",
     };
     if (p.detail) {
         const models = rawModels(p);
@@ -678,7 +705,8 @@ fn composeMessage(alloc: Allocator, p: Projection, limit: usize) !std.ArrayList(
                 .no_gateway_sign_in => "(use /login, or set AI_GATEWAY_API_KEY)",
                 .no_team => "(use /login to pick a team)",
                 .unsupported_provider => "(use /provider and pick AI Gateway to see AI Gateway usage)",
-                .refresh_needed => "(send a message to renew it, then reopen /usage)",
+                .refresh_needed, .google_refresh_needed => "(send a message to renew it, then reopen /usage)",
+                .google_api_key => "(use /provider google plan to see plan usage)",
             },
             .fetching => std.mem.print(&fetching_buf, "fetching usage from {s}", .{serviceName(p)}) catch "fetching usage",
             .failed => "(press ctrl+r to retry)",
@@ -1361,6 +1389,92 @@ fn composeGrokPlanRow(alloc: Allocator, p: Projection, limit: usize) !std.ArrayL
     return composeCells(alloc, &cells, .data, "", limit);
 }
 
+// ----------------------------------------------------------------- google
+
+fn googleUsage(p: Projection) ?usage.google.Usage {
+    const s = p.snapshot orelse return null;
+    return s.google_usage;
+}
+
+const GoogleSections = struct {
+    models: usize = 0,
+};
+
+fn googleRows(sections: GoogleSections) usize {
+    var rows: usize = 2 + 1; // heading, blank, balance
+    if (sections.models > 0) rows += 2 + sections.models; // blank, header, models
+    return rows;
+}
+
+/// Shows the monthly balance and, when rows permit, per-model shares below it.
+fn googleSections(p: Projection, visible_rows: usize) GoogleSections {
+    const u = googleUsage(p) orelse return .{};
+    if (u.models.len == 0 or visible_rows < 6) return .{};
+    const fit = @min(u.models.len, visible_rows - 5);
+    return .{ .models = @min(fit, max_lines - 5) };
+}
+
+fn composeGoogleBalance(alloc: Allocator, p: Projection, limit: usize) !std.ArrayList(u8) {
+    const u = googleUsage(p).?;
+    var used_buf: [16]u8 = undefined;
+    var left_buf: [16]u8 = undefined;
+    var base_buf: [64]u8 = undefined;
+    const base = std.mem.print(&base_buf, "{s} used, {s} left this month", .{
+        usage.google.formatPercent(&used_buf, u.used_percent),
+        usage.google.formatPercent(&left_buf, u.remaining_percent),
+    }) catch "usage available";
+    var full_buf: [96]u8 = undefined;
+    const text: []const u8 = if (u.resetsAtMs()) |at| blk: {
+        var resets_buf: [24]u8 = undefined;
+        const full = std.mem.print(&full_buf, "{s} · resets {s}", .{ base, resetsIn(&resets_buf, at - p.snapshot.?.now_ms) }) catch break :blk base;
+        break :blk if (display_width.visibleWidth(full) + 2 <= limit) full else base;
+    } else base;
+    return row_text.composeTextRow(alloc, text, @intCast(@min(limit, std.math.maxInt(u16))), ui_render.bold_style, 2);
+}
+
+fn composeGoogleModelHeader(alloc: Allocator, limit: usize) !std.ArrayList(u8) {
+    return row_text.composeTextRow(alloc, "Share of usage by model", @intCast(@min(limit, std.math.maxInt(u16))), ui_render.dim_style, 2);
+}
+
+const google_share_width: usize = 6;
+
+fn googleModelNameRoom(u: usage.google.Usage, limit: usize) usize {
+    const fixed: usize = 2 + 2 + google_share_width; // 2-space indent, 2-space gap, share column
+    const max_room = limit -| fixed;
+    if (max_room == 0) return 0;
+    var widest: usize = 0;
+    for (u.models) |model| {
+        var safe_buf: [usage.google.max_model_id_bytes]u8 = undefined;
+        const safe = safeText(&safe_buf, model.model_id);
+        widest = @max(widest, display_width.visibleWidth(safe));
+    }
+    return @min(@max(widest, 1), max_room);
+}
+
+fn composeGoogleModelRow(alloc: Allocator, p: Projection, index: usize, limit: usize) !std.ArrayList(u8) {
+    const u = googleUsage(p).?;
+    if (index >= u.models.len) return .empty;
+    const model = u.models[index];
+    var safe_buf: [usage.google.max_model_id_bytes]u8 = undefined;
+    var pct_buf: [16]u8 = undefined;
+    const name = safeText(&safe_buf, model.model_id);
+    const pct = usage.google.formatPercent(&pct_buf, model.used_percent);
+    const name_room = googleModelNameRoom(u, limit);
+    if (name_room == 0) return row_text.composeTextRow(alloc, pct, @intCast(@min(limit, std.math.maxInt(u16))), "", 2);
+
+    var row: std.ArrayList(u8) = .empty;
+    errdefer row.deinit(alloc);
+    try row.appendNTimes(alloc, ' ', 2);
+    const name_start = row.items.len;
+    try row_text.appendSingleLineEllipsized(alloc, &row, name, name_room);
+    const drawn = display_width.visibleWidth(row.items[name_start..]);
+    try row.appendNTimes(alloc, ' ', (name_room -| drawn) + 2);
+    const pct_width = display_width.visibleWidth(pct);
+    try row.appendNTimes(alloc, ' ', google_share_width -| pct_width);
+    try row.appendSlice(alloc, pct);
+    return row;
+}
+
 // Codex activity: tokens by period, usage by model and by surface, and the
 // account's records and habits.
 
@@ -1887,7 +2001,8 @@ const month_models = [_]ModelRow{
     testRow("anthropic/claude-opus-5.5", 6551.12, 43312, 14_500_000_000),
     testRow("openai/gpt-5.6-luna", 14.10, 5396, 41_000_000),
     testRow("openai/gpt-6.1-sol", 11.02, 640, 29_000_000),
-    testRow("google/gemini-3.1-flash-lite-image-preview", 9.80, 212, 3_900_000),
+    // A test name, as long as a real long id, for the width checks.
+    testRow("google/test-model-with-a-long-id-for-width", 9.80, 212, 3_900_000),
     testRow("anthropic/claude-haiku-4.5", 6.12, 363, 9_100_000),
 };
 
@@ -2030,7 +2145,7 @@ test "the df view lines its numbers up under the headers at every width" {
         try testing.expect(std.mem.startsWith(u8, screen.row(header + 1), "  anthropi"));
         try testing.expect(std.mem.startsWith(u8, screen.row(header + 2), "  openai/g"));
         // Names stay whole once the longest fits beside spent and requests.
-        try testing.expectEqual(width >= gutter + 42 + modelColumnsWidth(.small), screen.find("google/gemini-3.1-flash-lite-image-preview") != null);
+        try testing.expectEqual(width >= gutter + 42 + modelColumnsWidth(.small), screen.find("google/test-model-with-a-long-id-for-width") != null);
         const model_spent = endColumn(screen.row(header), "spent").?;
         try testing.expectEqual(model_spent, endColumn(screen.row(header + 1), "$6,551.12").?);
         try testing.expectEqual(model_spent, endColumn(screen.row(header + 2), "$14.10").?);
@@ -2061,16 +2176,16 @@ test "the df view stays content-sized on wide terminals and drops columns on nar
     defer at_80.deinit();
     const h80 = at_80.row(at_80.find("  model").?);
     try testing.expect(std.mem.find(u8, h80, "share") == null and std.mem.find(u8, h80, "tokens") != null);
-    try testing.expect(at_80.find("google/gemini-3.1-flash-lite-image-preview") != null);
+    try testing.expect(at_80.find("google/test-model-with-a-long-id-for-width") != null);
     var at_72 = try draw(p, 72, 40);
     defer at_72.deinit();
     const h72 = at_72.row(at_72.find("  model").?);
     try testing.expect(std.mem.find(u8, h72, "tokens") == null and std.mem.find(u8, h72, "requests") != null);
-    try testing.expect(at_72.find("google/gemini-3.1-flash-lite-image-preview") != null);
+    try testing.expect(at_72.find("google/test-model-with-a-long-id-for-width") != null);
     // 40 columns: the long name is clipped in the middle, never wrapped.
     var at_40 = try draw(p, 40, 40);
     defer at_40.deinit();
-    try testing.expect(at_40.find("google/gemini-3.1-flash-lite-image-preview") == null);
+    try testing.expect(at_40.find("google/test-model-with-a-long-id-for-width") == null);
     try testing.expect(at_40.find("google") != null);
     try testing.expect(at_40.widest() <= 40);
 }
@@ -2148,6 +2263,13 @@ test "states without numbers say so in one line" {
     defer other_screen.deinit();
     try testing.expectEqualStrings("Usage: this provider's usage isn't shown yet", other_screen.row(0));
     try testing.expectEqualStrings("  (use /provider and pick AI Gateway to see AI Gateway usage)", other_screen.row(2));
+
+    var google_key = try testSnapshot(.{ .unavailable = .google_api_key }, false, &.{});
+    defer google_key.deinit();
+    var google_key_screen = try draw(.{ .active = true, .snapshot = &google_key }, 80, 40);
+    defer google_key_screen.deinit();
+    try testing.expectEqualStrings("Usage: Gemini API key has no plan allowance", google_key_screen.row(0));
+    try testing.expectEqualStrings("  (use /provider google plan to see plan usage)", google_key_screen.row(2));
 
     var fetching = try testSnapshot(.fetching, false, &.{});
     defer fetching.deinit();
@@ -2700,6 +2822,83 @@ test "Grok states name Grok" {
     var refused_screen = try draw(.{ .active = true, .snapshot = &refused }, 120, 40);
     defer refused_screen.deinit();
     try testing.expect(std.mem.find(u8, refused_screen.row(0), "usage isn't available for this plan") != null);
+}
+
+fn googleSnapshot(status: usage.Status, value: ?usage.google.Usage) !usage.Snapshot {
+    var snapshot = try testSnapshot(status, false, &.{});
+    snapshot.label = "Google AI Ultra plan";
+    snapshot.scope = .google;
+    snapshot.google_usage = value;
+    snapshot.google_at_ms = if (value != null) test_now - 2 * std.time.ms_per_min else null;
+    return snapshot;
+}
+
+const test_google: usage.google.Usage = .{
+    .remaining_percent = 94.9,
+    .used_percent = 5.1,
+    .reset_time = "2026-10-15T04:00:00Z",
+    .models = &.{
+        .{ .model_id = "gemini-4-neon", .used_percent = 70.0 },
+        .{ .model_id = "gemini-4-hydrogen", .used_percent = 30.0 },
+    },
+};
+
+test "a Google plan shows monthly balance and per-model shares across wide and narrow terminals" {
+    var snapshot = try googleSnapshot(.ready, test_google);
+    defer snapshot.deinit();
+    const p: Projection = .{ .active = true, .snapshot = &snapshot };
+    try testing.expect(showsTables(p) and isGoogle(p) and isPlan(p) and !isCodex(p) and !isGrok(p));
+    try testing.expectEqual(@as(usize, 7), desiredRowCount(p));
+
+    for (test_widths) |width| {
+        var screen = try draw(p, width, 40);
+        defer screen.deinit();
+        try testing.expectEqual(@as(usize, 7), screen.count);
+        try testing.expect(std.mem.startsWith(u8, screen.row(0), if (width >= 48) "Usage: Google AI Ultra plan" else "Usage: Google AI"));
+        try testing.expect(std.mem.endsWith(u8, screen.row(0), "updated 2m ago"));
+        try testing.expect(std.mem.find(u8, screen.row(2), "5.1% used, 94.9% left this month") != null);
+        if (width >= 56) {
+            try testing.expect(std.mem.find(u8, screen.row(2), "resets in") != null);
+        }
+        try testing.expectEqualStrings("  Share of usage by model", screen.row(4));
+        try testing.expect(std.mem.find(u8, screen.row(5), "gemini-4-neon") != null);
+        try testing.expect(std.mem.endsWith(u8, screen.row(5), "70%"));
+        try testing.expect(std.mem.find(u8, screen.row(6), "gemini-4-hydrogen") != null);
+        try testing.expect(std.mem.endsWith(u8, screen.row(6), "30%"));
+        try testing.expect(screen.widest() <= width);
+    }
+
+    // A short terminal drops per-model rows and keeps the monthly balance.
+    var short = try draw(p, 80, 5);
+    defer short.deinit();
+    try testing.expect(short.find("Share of usage by model") == null);
+    try testing.expect(short.find("gemini-4-neon") == null);
+    try testing.expect(std.mem.find(u8, short.row(2), "5.1% used, 94.9% left this month") != null);
+}
+
+test "Google states name Google and sanitize model IDs" {
+    var fetching = try googleSnapshot(.fetching, null);
+    defer fetching.deinit();
+    var first = try draw(.{ .active = true, .snapshot = &fetching }, 80, 40);
+    defer first.deinit();
+    try testing.expectEqualStrings("  fetching usage from Google", first.row(2));
+
+    var offline = try googleSnapshot(.{ .failed = .network }, test_google);
+    defer offline.deinit();
+    var offline_screen = try draw(.{ .active = true, .snapshot = &offline }, 100, 40);
+    defer offline_screen.deinit();
+    try testing.expect(std.mem.endsWith(u8, offline_screen.row(0), "couldn't reach Google, last updated 2m ago"));
+
+    var evil = try googleSnapshot(.ready, .{
+        .remaining_percent = 75.0,
+        .used_percent = 25.0,
+        .models = &.{.{ .model_id = "gemini-\x1b[2Jneon", .used_percent = 100.0 }},
+    });
+    defer evil.deinit();
+    var row = try composeRow(testing.allocator, .{ .active = true, .snapshot = &evil }, 5, 40, 80);
+    defer row.deinit(testing.allocator);
+    try testing.expect(std.mem.find(u8, row.items, "\x1b[2J") == null);
+    try testing.expect(std.mem.find(u8, row.items, "100%") != null);
 }
 
 test "Codex states name ChatGPT, not AI Gateway" {

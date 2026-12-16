@@ -60,6 +60,10 @@ pub const TranscriptFlowPreview = struct {
     replaceable_active: bool = false,
     split_prefix_lines: usize = 0,
     split_suffix_start_line: usize = 0,
+    /// Set by `frame_fixed_point.solve` when it shortens the body to the
+    /// prepared projection and rows of the source lie above that projection,
+    /// in scrollback.
+    rows_above_projection: bool = false,
 };
 
 pub const ActivityState = union(enum) {
@@ -251,6 +255,24 @@ pub const PaintPlanOptions = struct {
     reset_terminal: bool = false,
 };
 
+pub fn replyAreaCapacity(
+    terminal: Layout,
+    footer: FooterMeasurement,
+    activity: ActivityState,
+) u16 {
+    if (terminal.rows == 0) return 0;
+    const footer_height = solveFooterHeight(footer, terminal.rows);
+    const reservation = solveActivityReservation(.{
+        .terminal = terminal,
+        .owned_top = 1,
+        .footer = footer,
+        .transcript = .{ .natural_visual_rows = 1 },
+        .activity = activity,
+    }, footer_height, terminal.rows);
+    const reserved_activity_rows = reservation.boundary_gap +| reservation.activity_rows +| reservation.footer_gap;
+    return terminal.rows -| footer_height -| reserved_activity_rows;
+}
+
 pub fn solve(input: SolveInput) FrameLayout {
     const terminal_rows = input.terminal.rows;
     const owned_top = clampOwnedTop(input.owned_top, terminal_rows);
@@ -266,24 +288,28 @@ pub fn solve(input: SolveInput) FrameLayout {
     const transcript_height = @min(natural_body_rows, body_capacity);
     const natural_content_rows = transcript_height +| reserved_activity_rows +| footer_height;
     const transition_rows = solvePromptTurnReservation(input, footer_height, available_rows);
-    const solved_frame_height = @min(available_rows, @max(natural_content_rows, transition_rows));
+    const solved_frame_height = if (keepsBottomRow(input, owned_top, footer_height))
+        available_rows
+    else
+        @min(available_rows, @max(natural_content_rows, transition_rows));
     const neutral_rows = solved_frame_height -| natural_content_rows;
     const owned_band = rectFromTopHeight(owned_top, solved_frame_height);
     const transcript_area = rectFromTopHeight(owned_top, transcript_height);
     const blank_top = if (transcript_area.isEmpty()) owned_top else transcript_area.bottom + 1;
     const blank_area = rectFromTopHeight(blank_top, reservation.boundary_gap +| neutral_rows);
+    const activity_top = blank_top + reservation.boundary_gap + neutral_rows;
     const activity_row: ?u16 = if (reservation.activity_rows > 0)
         if (reservation.tool_before_activity)
-            blank_top + reservation.boundary_gap + 2
+            activity_top + 2
         else
-            blank_top + reservation.boundary_gap
+            activity_top
     else
         null;
     const tool_activity_row: ?u16 = if (reservation.tool_before_activity)
-        blank_top + reservation.boundary_gap
+        activity_top
     else
         null;
-    const footer_gap_top = if (activity_row) |row| row + reservation.primary_rows else blank_top + reservation.boundary_gap;
+    const footer_gap_top = if (activity_row) |row| row + reservation.primary_rows else activity_top;
     const footer_gap_area = rectFromTopHeight(footer_gap_top, reservation.footer_gap);
     const footer_top = if (footer_height > 0 and !owned_band.isEmpty())
         owned_band.bottom - footer_height + 1
@@ -339,6 +365,28 @@ pub fn solveWithPreservedRowRelease(input: SolveInput, release_floor_rows: u16) 
         .layout = final,
         .released_rows = initial.owned_top -| final.owned_top,
     };
+}
+
+/// A frame that reached the terminal's bottom row keeps it while the terminal
+/// keeps its size and the footer keeps its height, when the body is shorter
+/// only because the rows above it are in scrollback. Those rows cannot come
+/// back, so a shorter body, such as a code block whose closing fence ends a
+/// row it showed, leaves a blank row above the activity row and the footer,
+/// and the footer stays where it was
+/// (`tests/e2e/tui-gateway-stream-lifecycle.test.ts` "the status line and
+/// composer keep their rows while a long reply streams"). A shorter footer
+/// leaves the frame to the footer close reset, which repaints the rows above
+/// it (`src/ui/resize_tests.zig` "a footer surface closed after transcript
+/// growth leaves the composer on the bottom row").
+fn keepsBottomRow(input: SolveInput, owned_top: u16, footer_height: u16) bool {
+    const prior = input.prior;
+    return input.transcript.rows_above_projection and
+        !prior.owned_band.isEmpty() and
+        prior.owned_band.bottom == input.terminal.rows and
+        prior.owned_top == owned_top and
+        prior.terminal_rows == input.terminal.rows and
+        prior.terminal_cols == input.terminal.cols and
+        footer_height >= prior.footer_area.height();
 }
 
 fn solvePromptTurnReservation(input: SolveInput, footer_height: u16, available_rows: u16) u16 {
@@ -851,6 +899,43 @@ test "thinking activity can reserve the future summary footer gap" {
     try std.testing.expectEqual(@as(?u16, 7), layout.activity_row);
     try std.testing.expectEqual(FrameRect{ .top = 8, .bottom = 8 }, layout.footer_gap_area);
     try std.testing.expectEqual(FrameRect{ .top = 9, .bottom = 12 }, layout.footer_area);
+}
+
+fn streamingFrameInput(transcript_rows: u16, footer_rows: u16, prior: CommittedLayoutSnapshot) SolveInput {
+    return .{
+        .terminal = testLayout(24, 80),
+        .owned_top = 1,
+        .footer = testFooter(footer_rows),
+        .transcript = .{ .natural_visual_rows = transcript_rows, .rows_above_projection = true },
+        .activity = .{ .thinking = .{ .gap_above_activity = 1, .footer_gap_after_activity = 1 } },
+        .prior = prior,
+    };
+}
+
+test "a frame that reached the bottom row keeps the activity row and footer when its body gets shorter" {
+    const full = solve(streamingFrameInput(40, 3, .{}));
+    try std.testing.expectEqual(@as(u16, 24), full.owned_band.bottom);
+    try std.testing.expectEqual(FrameRect{ .top = 1, .bottom = 18 }, full.transcript_area);
+
+    const shorter = solve(streamingFrameInput(17, 3, CommittedLayoutSnapshot.fromLayout(full)));
+    try std.testing.expectEqual(FrameRect{ .top = 1, .bottom = 17 }, shorter.transcript_area);
+    try std.testing.expectEqual(FrameRect{ .top = 18, .bottom = 19 }, shorter.blank_area);
+    try std.testing.expectEqual(@as(?u16, 20), shorter.activity_row);
+    try std.testing.expectEqual(full.activity_row, shorter.activity_row);
+    try std.testing.expectEqual(full.footer_gap_area, shorter.footer_gap_area);
+    try std.testing.expectEqual(full.footer_area, shorter.footer_area);
+    try std.testing.expectEqual(@as(u16, 24), shorter.solved_frame_height);
+}
+
+test "a frame that reached the bottom row compacts after a resize, a shorter footer, or with no rows above its body" {
+    const full = solve(streamingFrameInput(40, 5, .{}));
+    var resized = CommittedLayoutSnapshot.fromLayout(full);
+    resized.terminal_rows = 30;
+    try std.testing.expectEqual(@as(u16, 18), solve(streamingFrameInput(10, 5, resized)).owned_band.bottom);
+    try std.testing.expectEqual(@as(u16, 16), solve(streamingFrameInput(10, 3, CommittedLayoutSnapshot.fromLayout(full))).owned_band.bottom);
+    var whole_source = streamingFrameInput(10, 5, CommittedLayoutSnapshot.fromLayout(full));
+    whole_source.transcript.rows_above_projection = false;
+    try std.testing.expectEqual(@as(u16, 18), solve(whole_source).owned_band.bottom);
 }
 
 test "tool plus thinking falls back to the pinned tool row when space is short" {

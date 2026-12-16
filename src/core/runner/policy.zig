@@ -4,17 +4,19 @@
 //! command. This file does I/O, so it is native only: a WASM build must not
 //! reference it.
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const command_environment = @import("../execution/command_environment.zig");
 const builtin = @import("builtin");
 const config = @import("config.zig");
 const consent = @import("consent.zig");
 const decide = @import("decide.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
-const host_target = @import("../hosts/target.zig");
+const error_words = @import("../shared/error_words.zig");
 const io_mod = @import("../shared/io.zig");
 const launch = @import("launch.zig");
 const remote_slot = @import("remote_slot.zig");
 const runner_main = @import("runner_main.zig");
+const no_follow = @import("no_follow.zig");
 const self_exe = @import("../shared/self_exe.zig");
 const sha256 = @import("sha256.zig");
 const setup_host = @import("setup_host.zig");
@@ -48,7 +50,7 @@ pub const PlaceError = error{
 pub const Refusal = struct {
     /// The workspace folder (E16), or the keyed state folder (E17).
     path: []const u8 = "",
-    /// The operating-system error, by name.
+    /// The operating-system error, in words (`error_words`).
     detail: []const u8 = "",
     /// Why the provider cannot be used, when the provider itself gives none.
     reason: []const u8 = "",
@@ -237,7 +239,7 @@ pub const Policy = struct {
         refusal: ?*Refusal,
     ) PlaceError!BuiltinRun {
         const destination = (try self.remote.currentDestination(arena)) orelse return .no_destination;
-        const root = io_mod.realpathAlloc(arena, workspace_root) catch |err| return workspaceRefusal(refusal, workspace_root, err);
+        const root = io_mod.realpathAlloc(arena, workspace_root) catch |err| return workspaceRefusal(arena, refusal, workspace_root, err);
         const key = try repoKey(arena, destination.user_id, root);
         try ensureStateDir(arena, state_root, key, refusal);
         // The digest of the login that the user check passed for this destination (R5, V1). The login
@@ -299,12 +301,12 @@ pub const Policy = struct {
         defer self.provider.mutex.unlock(io);
         if (self.provider.state != .not_prepared) return;
         var home_dir = io_mod.openDirAbsoluteNoFollow(self.fx_home, .{ .iterate = true }) catch |err| {
-            return notReady(self.provider, "could not open {s}: {s}", .{ self.fx_home, @errorName(err) });
+            return notReady(self.provider, "could not open {s}: {f}", .{ self.fx_home, no_follow.words(self.fx_home, self.fx_home, err) });
         };
         defer home_dir.close(io);
         var home_root: io_mod.VerifiedDir = .{ .dir = home_dir };
         var sandbox = (io_mod.openRealDirIfPresent(&home_root, "sandbox") catch |err| {
-            return notReady(self.provider, "could not open {s}/sandbox: {s}", .{ self.fx_home, @errorName(err) });
+            return notReady(self.provider, "could not open {s}/sandbox: {f}", .{ self.fx_home, error_words.of(err) });
         }) orelse return notReady(self.provider, "the sandbox folder is missing", .{});
         defer sandbox.close();
         try prepare(self.provider, self.fx_home, &sandbox, self.path_env, .{});
@@ -344,12 +346,13 @@ pub fn load(alloc: Allocator, fx_home: []const u8, home: []const u8, path_env: ?
 
 /// The remote setup host of `self`: its slot, the fx home and the config
 /// fingerprint that this load read, and the login sources this process has. The
-/// strings it keeps live in the policy's arena. It holds no token: the token is
-/// read from the environment for each check.
+/// strings it keeps live in the policy's arena. It holds no token: its
+/// `env.vercel_token` stays null, so each check reads VERCEL_TOKEN then.
 fn hostFor(self: *Policy, home: []const u8) Allocator.Error!setup_host.Host {
     const owned = self.arena.allocator();
     const home_copy = try owned.dupe(u8, home);
     const base = vercel.resolveBaseUrl(io_mod.getenv(vercel.override_env));
+    // check_alloc_literals: `owned` is `self.arena.allocator()`, the policy's `std.heap.ArenaAllocator`.
     return .{
         .alloc = self.gpa,
         .slot = self.remote,
@@ -358,7 +361,6 @@ fn hostFor(self: *Policy, home: []const u8) Allocator.Error!setup_host.Host {
         .loaded = self.config_fingerprint,
         .base = .{ .kind = base.kind, .origin = try owned.dupe(u8, base.origin) },
         .env = .{
-            .vercel_token = try ownedEnv(owned, "VERCEL_TOKEN"),
             .home = home_copy,
             .xdg_data_home = try ownedEnv(owned, "XDG_DATA_HOME"),
         },
@@ -413,24 +415,24 @@ fn read(self: *Policy, fx_home: []const u8, home: []const u8, path_env: ?[]const
     const zio = io_mod.getIo();
     var home_dir = io_mod.openDirAbsoluteNoFollow(fx_home, .{ .iterate = true }) catch |err| {
         if (err == error.FileNotFound) return;
-        return invalid(self, arena, "could not open {s}: {s}", .{ fx_home, @errorName(err) });
+        return invalid(self, arena, "could not open {s}: {f}", .{ fx_home, no_follow.words(fx_home, fx_home, err) });
     };
     defer home_dir.close(zio);
     var home_root: io_mod.VerifiedDir = .{ .dir = home_dir };
     var sandbox = (io_mod.openRealDirIfPresent(&home_root, "sandbox") catch |err| {
-        return invalid(self, arena, "could not open {s}/sandbox: {s}", .{ fx_home, @errorName(err) });
+        return invalid(self, arena, "could not open {s}/sandbox: {f}", .{ fx_home, error_words.of(err) });
     }) orelse return;
     defer sandbox.close();
 
     const config_path = try std.Io.Dir.path.join(arena, &.{ fx_home, "sandbox", "config.json" });
     var file = io_mod.openExistingReadOnlyRegularFile(sandbox.dir, "config.json", .follow) catch |err| {
         if (err == error.FileNotFound) return;
-        return invalid(self, arena, "could not open {s}: {s}", .{ config_path, @errorName(err) });
+        return invalid(self, arena, "could not open {s}: {f}", .{ config_path, error_words.of(err) });
     };
     defer file.close(zio);
-    const text = io_mod.readFileToEnd(arena, &file, max_config_bytes) catch |err| {
+    const text = io_mod.readFileToEnd(arena, &file, max_config_bytes + 1) catch |err| {
         if (err == error.OutOfMemory) return error.OutOfMemory;
-        return invalid(self, arena, "could not read {s} (at most 256 KiB): {s}", .{ config_path, @errorName(err) });
+        return invalid(self, arena, "could not read {s} (at most 256 KiB): {f}", .{ config_path, error_words.of(err) });
     };
 
     var diagnostic: config.Diagnostic = .{};
@@ -471,13 +473,13 @@ fn prepare(
     provider.state_dir = state_dir;
 
     var state = io_mod.openOrCreateVerifiedPrivateDir(sandbox, "state") catch |err| {
-        return notReady(provider, "could not create {s}: {s}", .{ state_dir, @errorName(err) });
+        return notReady(provider, "could not create {s}: {f}", .{ state_dir, error_words.of(err) });
     };
     state.close();
 
     const argv = providerArgv(arena, cfg.provider) catch |err| {
         if (err == error.OutOfMemory) return error.OutOfMemory;
-        return notReady(provider, "could not find the fx program: {s}", .{@errorName(err)});
+        return notReady(provider, "could not find the fx program: {f}", .{error_words.of(err)});
     };
     provider.argv = argv;
     if (try programProblem(arena, path_env, argv[0])) |problem| {
@@ -506,28 +508,29 @@ fn providerArgv(arena: Allocator, configured: ?[]const []const u8) ![]const []co
 /// run unavailable.
 fn ensureStateDir(arena: Allocator, state_root: []const u8, key: []const u8, refusal: ?*Refusal) PlaceError!void {
     const io = io_mod.getIo();
+    const path = try std.Io.Dir.path.join(arena, &.{ state_root, key });
     var parent = io_mod.openDirAbsoluteNoFollow(state_root, .{ .iterate = true }) catch |err| {
-        return stateRefusal(arena, state_root, key, refusal, err);
+        return stateRefusal(arena, refusal, path, state_root, err);
     };
     defer parent.close(io);
     var keyed = io_mod.openOrCreateVerifiedPrivateDirFromDir(parent, key) catch |err| {
-        return stateRefusal(arena, state_root, key, refusal, err);
+        return stateRefusal(arena, refusal, path, path, err);
     };
     keyed.close();
 }
 
 /// Records E16 for a workspace folder that cannot be resolved, and returns its error.
-fn workspaceRefusal(refusal: ?*Refusal, workspace_root: []const u8, err: anyerror) PlaceError {
+fn workspaceRefusal(arena: Allocator, refusal: ?*Refusal, workspace_root: []const u8, err: anyerror) PlaceError {
     if (err == error.OutOfMemory) return error.OutOfMemory;
-    setRefusal(refusal, .{ .path = workspace_root, .detail = @errorName(err) });
+    setRefusal(refusal, .{ .path = workspace_root, .detail = try error_words.text(arena, err) });
     return error.SandboxWorkspaceUnresolved;
 }
 
-/// Records E17 for a keyed state folder that cannot be opened or created, and returns its error.
-fn stateRefusal(arena: Allocator, state_root: []const u8, key: []const u8, refusal: ?*Refusal, err: anyerror) PlaceError {
+/// Records E17 for the keyed state folder `path`, whose open of `opened`
+/// failed, and returns its error.
+fn stateRefusal(arena: Allocator, refusal: ?*Refusal, path: []const u8, opened: []const u8, err: anyerror) PlaceError {
     if (err == error.OutOfMemory) return error.OutOfMemory;
-    const path = try std.Io.Dir.path.join(arena, &.{ state_root, key });
-    setRefusal(refusal, .{ .path = path, .detail = @errorName(err) });
+    setRefusal(refusal, .{ .path = path, .detail = try arena.print("{f}", .{no_follow.words(path, opened, err)}) });
     return error.SandboxStateUnavailable;
 }
 
@@ -561,7 +564,7 @@ pub fn readLastRemote(alloc: Allocator, fx_home: []const u8, home: []const u8) A
 
     var file = io_mod.openExistingReadOnlyRegularFile(sandbox.dir, "config.json", .follow) catch return null;
     defer file.close(zio);
-    const text = io_mod.readFileToEnd(arena, &file, max_config_bytes) catch |err| switch (err) {
+    const text = io_mod.readFileToEnd(arena, &file, max_config_bytes + 1) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return null,
     };
@@ -589,7 +592,7 @@ pub fn repoKey(arena: Allocator, user_id: []const u8, root: []const u8) Allocato
 fn programProblem(arena: Allocator, path_env: ?[]const u8, program: []const u8) Allocator.Error!?[]const u8 {
     if (std.Io.Dir.path.isAbsolute(program)) {
         if (isExecutableFile(program)) return null;
-        return try arena.print("the provider {s} is not an executable file", .{program});
+        return try fmt_rt.allocPrint(arena, "the provider {s} is not an executable file", .{program});
     }
     var dirs = std.mem.splitScalar(u8, path_env orelse "", ':');
     while (dirs.next()) |dir| {
@@ -597,11 +600,11 @@ fn programProblem(arena: Allocator, path_env: ?[]const u8, program: []const u8) 
         const candidate = try std.Io.Dir.path.join(arena, &.{ dir, program });
         if (isExecutableFile(candidate)) return null;
     }
-    return try arena.print("the provider {s} is not on PATH", .{program});
+    return try fmt_rt.allocPrint(arena, "the provider {s} is not on PATH", .{program});
 }
 
 fn isExecutableFile(path: []const u8) bool {
-    const stat = std.Io.Dir.cwd().statFile(io_mod.getIo(), path, .{}) catch return false;
+    const stat = io_mod.statFile(std.Io.Dir.cwd(), path, .{}) catch return false;
     return stat.kind == .file and stat.permissions.toMode() & 0o111 != 0;
 }
 
@@ -615,6 +618,7 @@ fn notReady(provider: *Provider, comptime format: []const u8, args: anytype) All
 }
 
 const testing = std.testing;
+const testing_allocator = @import("../shared/testing_allocator.zig");
 
 /// Creates `fxhome` under `dir` and returns its absolute path.
 fn makeFxHome(alloc: Allocator, dir: std.Io.Dir) ![]u8 {
@@ -834,6 +838,22 @@ test "a bare provider name is looked up on the path" {
     defer missing.destroy();
     try testing.expectEqual(Provider.State.unavailable, missing.provider.state);
     try testing.expect(std.mem.find(u8, missing.message(), "is not on PATH") != null);
+}
+
+test "a provider whose name, or its link's target, is longer than the file system takes is a problem" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const long_name: [300]u8 = @splat('x');
+    try tmp.dir.symLink(testing.io, &long_name, "long-link", .{ .is_directory = false });
+    const dir = try io_mod.dirRealpathAlloc(arena, tmp.dir, ".");
+
+    try testing.expect(try programProblem(arena, dir, &long_name) != null);
+    try testing.expect(try programProblem(arena, dir, "long-link") != null);
+    try testing.expect(try programProblem(arena, null, try std.Io.Dir.path.join(arena, &.{ dir, &long_name })) != null);
+    try testing.expect(try programProblem(arena, null, try std.Io.Dir.path.join(arena, &.{ dir, "long-link" })) != null);
 }
 
 test "a placed command's launch carries the root, state folder, env, profile arguments, and grace" {
@@ -1119,7 +1139,7 @@ test "a built-in run in a workspace folder that does not exist refuses with E16,
         policy.place(arena, "/Users/example/missing", "zig build test", .remote, &refusal),
     );
     try testing.expectEqualStrings("/Users/example/missing", refusal.path);
-    try testing.expectEqualStrings("FileNotFound", refusal.detail);
+    try testing.expectEqualStrings("the file was not found", refusal.detail);
 }
 
 test "a built-in run whose keyed state folder cannot be created refuses with E17, naming the folder and the error" {
@@ -1158,7 +1178,7 @@ test "a built-in run whose keyed state folder cannot be created refuses with E17
         policy.place(arena, repo, "zig build test", .remote, &refusal),
     );
     try testing.expectEqualStrings(blocker, refusal.path);
-    try testing.expect(refusal.detail.len > 0);
+    try error_words.expectNoErrorName(refusal.detail);
 }
 
 test "an isolated run on the built-in runner needs remote setup too, and a third-party provider never does" {
@@ -1270,7 +1290,7 @@ test "ensureRemote refuses headless without consent, and accepts isolated once r
     var cancel = std.atomic.Value(bool).init(false);
     const without_consent = try policy.ensureRemote(setup_host.callFor(arena, repo, .{}, true, "session-a", 5, null, &cancel));
     try testing.expectEqual(std.meta.Tag(setup_host.Result).refused, std.meta.activeTag(without_consent));
-    try testing.expectEqualStrings(setup_host.e7_text, without_consent.refused);
+    try testing.expectEqualStrings(setup_host.e7_text, without_consent.refused.model);
 
     const key = try repoKey(arena, "usr_1", repo);
     try consent.write(arena, fx_home, key, "team_1", "prj_1", 1_800_000_000);
@@ -1279,4 +1299,202 @@ test "ensureRemote refuses headless without consent, and accepts isolated once r
     const isolated = try policy.place(arena, repo, "zig build test", null, null);
     try testing.expectEqual(command_environment.Placement.isolated, isolated.placement);
     try testing.expect(isolated.launch != null);
+}
+
+test "the policy keeps no copy of VERCEL_TOKEN: a check reads it, and no block the policy or the call gives back holds it" {
+    const probe = "vca_policy_scan_probe_3550";
+    var environ = std.process.Environ.Map.init(testing.allocator);
+    defer environ.deinit();
+    try environ.put("VERCEL_TOKEN", probe);
+    io_mod.setEnvironMap(&environ);
+    defer io_mod.resetEnvironForTest();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const fx_home = try makeFxHome(testing.allocator, tmp.dir);
+    defer testing.allocator.free(fx_home);
+    try writeConfigFile(tmp.dir, "{\"remote\":{\"backend\":\"vercel\",\"team_id\":\"team_1\",\"team_slug\":\"acme\",\"project_id\":\"prj_1\",\"project_name\":\"fx-sandbox\",\"user_id\":\"usr_1\",\"confirmed_at\":\"2026-11-21T10:00:00Z\"}}");
+    const repo = try makeRepo(testing.allocator, tmp.dir);
+    defer testing.allocator.free(repo);
+
+    var scan: testing_allocator.ReleaseScan = .{ .needle = probe };
+    const policy = try load(scan.allocator(), fx_home, "/Users/example", null);
+    var policy_live = true;
+    defer if (policy_live) policy.destroy();
+    try policy.remote.setDestination(.{
+        .team_id = "team_1",
+        .team_slug = "acme",
+        .project_id = "prj_1",
+        .project_name = "fx-sandbox",
+        .user_id = "usr_1",
+    });
+    // The user check passed for this login before, so the check makes no request.
+    var digest: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(probe, &digest, .{});
+    try policy.remote_host.user_check.storeWithTeam(testing.allocator, digest, "usr_1", "team_1");
+
+    // Without consent, a check that found the login refuses with E7; one that found none refuses with E5.
+    var cancel = std.atomic.Value(bool).init(false);
+    var call_arena = std.heap.ArenaAllocator.init(scan.allocator());
+    const result = try policy.ensureRemote(setup_host.callFor(call_arena.allocator(), repo, .{}, true, "session-a", 5, null, &cancel));
+    const found_login = result == .refused and std.mem.eql(u8, setup_host.e7_text, result.refused.model);
+    call_arena.deinit();
+    policy_live = false;
+    policy.destroy();
+
+    try testing.expect(found_login);
+    try scan.expectWiped();
+}
+
+test "a sandbox config fx can't read says why in words, not by its error's name" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const alloc = testing.allocator;
+    const fx_home = try makeFxHome(alloc, tmp.dir);
+    defer alloc.free(fx_home);
+
+    // Past the 256 KiB a config may hold.
+    const large = try alloc.alloc(u8, max_config_bytes + 1);
+    defer alloc.free(large);
+    @memset(large, ' ');
+    try writeConfigFile(tmp.dir, large);
+    {
+        const policy = try load(alloc, fx_home, "/Users/example", "/usr/bin:/bin");
+        defer policy.destroy();
+        const expected = try alloc.print("could not read {s}/sandbox/config.json (at most 256 KiB): the file is too large", .{fx_home});
+        defer alloc.free(expected);
+        try testing.expectEqualStrings(expected, policy.message());
+    }
+
+    // A folder where the config file goes.
+    try tmp.dir.deleteFile(testing.io, "fxhome/sandbox/config.json");
+    try tmp.dir.createDirPath(testing.io, "fxhome/sandbox/config.json");
+    {
+        const policy = try load(alloc, fx_home, "/Users/example", "/usr/bin:/bin");
+        defer policy.destroy();
+        const expected = try alloc.print("could not open {s}/sandbox/config.json: it is a link, or not the kind of file or folder fx expects", .{fx_home});
+        defer alloc.free(expected);
+        try testing.expectEqualStrings(expected, policy.message());
+    }
+}
+
+test "an fx home that is not a folder says why in words, when the config loads and when setup prepares it" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const alloc = testing.allocator;
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const fx_home = try std.Io.Dir.path.join(alloc, &.{ root, "fxhome" });
+    defer alloc.free(fx_home);
+    const expected = try alloc.print("could not open {s}: a part of the path is not a folder", .{fx_home});
+    defer alloc.free(expected);
+
+    // No fx home when the policy loads, so setup prepares it later; by then
+    // a file stands where it belongs.
+    const later = try load(alloc, fx_home, "/Users/example", "/usr/bin:/bin");
+    defer later.destroy();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "fxhome", .data = "not a folder" });
+    try later.provisionBuiltin();
+    try testing.expectEqualStrings(expected, later.message());
+
+    const policy = try load(alloc, fx_home, "/Users/example", "/usr/bin:/bin");
+    defer policy.destroy();
+    try testing.expectEqualStrings(expected, policy.message());
+}
+
+test "an fx home that turns into a link after the policy loads says so in words" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const alloc = testing.allocator;
+    try tmp.dir.createDirPath(testing.io, "elsewhere");
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const fx_home = try std.Io.Dir.path.join(alloc, &.{ root, "fxhome" });
+    defer alloc.free(fx_home);
+    // No fx home when the policy loads; by setup, a link to a folder stands
+    // where it belongs, and fx does not follow it.
+    const policy = try load(alloc, fx_home, "/Users/example", "/usr/bin:/bin");
+    defer policy.destroy();
+    try tmp.dir.symLink(testing.io, "elsewhere", "fxhome", .{ .is_directory = true });
+    try policy.provisionBuiltin();
+    const expected = try alloc.print("could not open {s}: it is a link, which fx does not follow", .{fx_home});
+    defer alloc.free(expected);
+    try testing.expectEqualStrings(expected, policy.message());
+}
+
+test "a link that appears in the state path during a session is named in E17, at the fx home, sandbox, or state folder" {
+    try self_exe.requireInstalledForTest();
+    // Each part is moved aside and a link to it put in its place, after the
+    // provider is ready, so the run stops at placement (E17).
+    for ([_][]const u8{ "fxhome", "fxhome/sandbox", "fxhome/sandbox/state" }) |part| {
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const alloc = testing.allocator;
+        var arena_state = std.heap.ArenaAllocator.init(alloc);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        const fx_home = try makeFxHome(arena, tmp.dir);
+        const repo = try makeRepo(arena, tmp.dir);
+        try writeConfigFile(tmp.dir, remote_config_text);
+        try tmp.dir.createDirPath(testing.io, "fxhome/sandbox/state");
+        const policy = try load(alloc, fx_home, "/Users/example", "/usr/bin:/bin");
+        defer policy.destroy();
+        try policy.provisionBuiltin();
+        try policy.remote.setDestination(.{
+            .team_id = "team_1",
+            .team_slug = "acme",
+            .project_id = "prj_1",
+            .project_name = "repo",
+            .user_id = "usr_1",
+        });
+
+        const aside = try arena.print("{s}-real", .{part});
+        try tmp.dir.rename(part, tmp.dir, aside, testing.io);
+        try tmp.dir.symLink(testing.io, std.Io.Dir.path.basename(aside), part, .{ .is_directory = true });
+
+        var refusal: Refusal = .{};
+        try testing.expectError(
+            error.SandboxStateUnavailable,
+            policy.place(arena, repo, "zig build test", .remote, &refusal),
+        );
+        const root = try io_mod.realpathAlloc(arena, repo);
+        const key = try repoKey(arena, "usr_1", root);
+        try testing.expectEqualStrings(try std.Io.Dir.path.join(arena, &.{ fx_home, "sandbox", "state", key }), refusal.path);
+        const link = try std.Io.Dir.path.join(arena, &.{ std.Io.Dir.path.dirname(fx_home).?, part });
+        try testing.expectEqualStrings(try arena.print("{s} is a link, which fx does not follow", .{link}), refusal.detail);
+    }
+}
+
+test "a sandbox state folder fx can't create says why in words" {
+    try self_exe.requireInstalledForTest();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const alloc = testing.allocator;
+    const fx_home = try makeFxHome(alloc, tmp.dir);
+    defer alloc.free(fx_home);
+    try writeConfigFile(tmp.dir, remote_config_text);
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "fxhome/sandbox/state", .data = "not a folder" });
+    const policy = try load(alloc, fx_home, "/Users/example", "/usr/bin:/bin");
+    defer policy.destroy();
+    const expected = try alloc.print("could not create {s}/sandbox/state: it is a link, or not the kind of file or folder fx expects", .{fx_home});
+    defer alloc.free(expected);
+    try testing.expectEqualStrings(expected, policy.message());
+}
+
+test "a sandbox config of exactly the 256 KiB a config may hold loads" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const alloc = testing.allocator;
+    const fx_home = try makeFxHome(alloc, tmp.dir);
+    defer alloc.free(fx_home);
+    const head = "{\"grace_ms\":2000}";
+    const text = try alloc.alloc(u8, max_config_bytes);
+    defer alloc.free(text);
+    @memcpy(text[0..head.len], head);
+    @memset(text[head.len..], ' ');
+    try writeConfigFile(tmp.dir, text);
+
+    const policy = try load(alloc, fx_home, "/Users/example", "/usr/bin:/bin");
+    defer policy.destroy();
+    try testing.expectEqualStrings("", policy.message());
 }

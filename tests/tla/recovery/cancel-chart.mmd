@@ -1,0 +1,36 @@
+%% A cancelled turn from the cancel to its end, as HeadlessClose.tla and
+%% Resume.tla model it (CancelKept, CloseKeepsCancel, NoCleanAfterCancel).
+%% The commit point is the fsync of the cancel mark. Before it, fx has not
+%% told the person "cancelled", and a kill or a power loss loses the cancel.
+%% After it, no later launch continues the turn, whatever ends fx.
+%% Left out: the parts of a turn before the cancel (Resume.tla).
+stateDiagram-v2
+    [*] --> Running
+    Running: The turn runs, and the record holds no cancel
+    Asked: The cancel flag is set in memory only
+    Written: The cancel mark is in the file but not on the disk
+    Marked: The cancel mark is on the disk, and fx says cancelled
+    Ended: The turn thread wrote turn_interrupted with reason cancel
+    Continued: The next launch continues the turn
+    Closed: The next launch ends the turn as cancelled and sends nothing
+
+    Running --> Asked: you cancel (Esc, session/cancel, Ctrl+C in fx ask)
+    Asked --> Written: the cancel marker thread writes the mark (the input thread only wakes it)
+    Written --> Marked: fsync of the mark
+    Marked --> Ended: the turn thread writes its cancel end
+    Ended --> [*]
+
+    Asked --> Continued: kill -9, a crash, or a power loss
+    Written --> Continued: a power loss (the mark was not synced)
+    Written --> Closed: kill -9 or a crash (the mark is in the file)
+    Marked --> Closed: kill -9, a crash, a power loss, or a close
+    Asked --> Marked: a signal, end of input, or exit: the close writes and syncs the mark in the shared wait
+    Closed --> [*]
+    Continued --> [*]
+
+    %% Rule broken by fx today (headless-close-cancel-today.cfg and
+    %% resume-cancel-today.cfg, CloseKeepsCancel): the close ignores the
+    %% cancel, marks the request clean, writes turn_closing, and the next
+    %% launch continues a turn you cancelled.
+    Reopened: The next launch continues a cancelled turn (fx today)
+    Asked --> Reopened: a close writes turn_closing (planted no_cancel_mark, close_ignores_cancel)
