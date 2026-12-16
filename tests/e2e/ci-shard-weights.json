@@ -21,7 +21,7 @@
   { "file": "gateway-endpoint.test.ts", "weight": 6 },
   { "file": "gateway-stream-lifecycle.test.ts", "weight": 389 },
   { "file": "google-provider.test.ts", "weight": 20 },
-  { "file": "google-sign-in.test.ts", "weight": 45 },
+  { "file": "google-sign-in.test.ts", "weight": 49 },
   { "file": "host-managed-auth.test.ts", "weight": 1 },
   { "file": "mcp-auth.test.ts", "weight": 459 },
   { "file": "mcp-http.test.ts", "weight": 13 },

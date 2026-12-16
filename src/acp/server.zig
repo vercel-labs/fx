@@ -672,12 +672,12 @@ fn credentialMatchesProvider(
     return model_provider.authorizesCredential(provider, source);
 }
 
-pub fn missingCredentialMessage(provider: model_provider.ProviderId) []const u8 {
+pub fn missingCredentialMessage(alloc: Allocator, provider: model_provider.ProviderId) []const u8 {
     return switch (provider) {
         .gateway => credentials.missing_credential_message,
         .codex => credentials.missing_chatgpt_credential_message,
         .grok => credentials.missing_grok_credential_message,
-        .google => credentials.missing_google_credential_message,
+        .google => credentials.missingGoogleCredentialMessage(alloc),
         .configured => "Configured provider authentication is unavailable",
     };
 }
@@ -1613,7 +1613,7 @@ fn serve(
 /// The error reply to a request whose handler failed with `err`.
 fn answerDispatchFailure(state: *ServerState, alloc: Allocator, id: ?jsonrpc.RequestId, err: anyerror) !void {
     // A launch read that found no usable sign-in, as when there was none.
-    if (signInRequiredError(err, state.provider)) |answer| return state.writer.writeError(alloc, id, answer);
+    if (signInRequiredError(alloc, err, state.provider)) |answer| return state.writer.writeError(alloc, id, answer);
     const auth_notice = auth_runtime.preparationFailureNotice(err);
     try state.writer.writeError(alloc, id, if (err == error.Cancelled) .{
         .code = ErrorCode.request_cancelled,
@@ -4754,7 +4754,7 @@ fn handleInitialize(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message
         settleStartupCredential(state) catch |err| {
             // A read that found no usable sign-in leaves this launch signed
             // out, so the reply offers the login.
-            if (signInRequiredError(err, state.provider) == null) return err;
+            if (signInRequiredError(alloc, err, state.provider) == null) return err;
             dropStartupCredential(state);
         };
     }
@@ -4863,16 +4863,18 @@ fn handleInitialize(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message
 /// ACP's `auth_required` error for a route with no sign-in, with the text
 /// that names the login to run. Every request that needs a sign-in answers
 /// a missing one with it, so the client can offer the login there.
-pub fn missingSignInError(provider: model_provider.ProviderId) jsonrpc.RpcError {
-    return .{ .code = ErrorCode.authentication_required, .message = missingCredentialMessage(provider) };
+pub fn missingSignInError(alloc: Allocator, provider: model_provider.ProviderId) jsonrpc.RpcError {
+    return .{ .code = ErrorCode.authentication_required, .message = missingCredentialMessage(alloc, provider) };
 }
 
 /// `missingSignInError`, or a Google sign-in that must be made again, when
 /// `err` says the route has no usable sign-in; null for any other error.
-pub fn signInRequiredError(err: anyerror, provider: model_provider.ProviderId) ?jsonrpc.RpcError {
+pub fn signInRequiredError(alloc: Allocator, err: anyerror, provider: model_provider.ProviderId) ?jsonrpc.RpcError {
     const message = switch (err) {
-        error.ProviderCredentialUnavailable, error.StartupCredentialMissing => return missingSignInError(provider),
+        error.ProviderCredentialUnavailable, error.StartupCredentialMissing => return missingSignInError(alloc, provider),
         error.GoogleSignInRequired => credentials.google_sign_in_required_message,
+        // The account signed out with no account active: choosing one is a sign-in.
+        error.GoogleNoActiveAccount => credentials.no_active_google_account_message,
         error.GoogleSessionDamaged => credentials.google_session_damaged_message,
         else => return null,
     };
@@ -4921,7 +4923,7 @@ fn handleAuthenticate(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Messa
     // The sign-in runs in another process, so the launch's read is stale.
     supersedeStartupCredential(state);
     const prepared = prepareCredentialForProvider(state, state.provider) catch |err|
-        return state.writer.writeError(alloc, msg.id, signInRequiredError(err, state.provider) orelse return err);
+        return state.writer.writeError(alloc, msg.id, signInRequiredError(alloc, err, state.provider) orelse return err);
     // A live credential already fits the route; nothing else to take.
     if (prepared == null) return state.writer.writeResponse(alloc, msg.id, "{}");
     var credential = prepared.?;
@@ -5998,8 +6000,8 @@ fn handleSetConfigOption(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Me
                     }
                 }
                 const selected = selectCredentialForProvider(state, session.provider) catch |err|
-                    return state.writer.writeError(alloc, msg.id, signInRequiredError(err, session.provider) orelse return err);
-                if (!selected) return state.writer.writeError(alloc, msg.id, missingSignInError(session.provider));
+                    return state.writer.writeError(alloc, msg.id, signInRequiredError(alloc, err, session.provider) orelse return err);
+                if (!selected) return state.writer.writeError(alloc, msg.id, missingSignInError(alloc, session.provider));
             }
         }
         // A model change that a PreModelSwitch hook refuses leaves the session on its current model.
@@ -6075,9 +6077,9 @@ fn handleSetConfigOption(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Me
                     target,
                     if (target == .gateway) state.gateway_source_preference else null,
                 ) catch |err|
-                    return state.writer.writeError(alloc, msg.id, signInRequiredError(err, target) orelse return err);
+                    return state.writer.writeError(alloc, msg.id, signInRequiredError(alloc, err, target) orelse return err);
                 break :credential prepared orelse
-                    return state.writer.writeError(alloc, msg.id, missingSignInError(target));
+                    return state.writer.writeError(alloc, msg.id, missingSignInError(alloc, target));
             };
             defer if (staged_credential) |*credential| credential.deinit(alloc);
             if (staged_credential) |credential| if (!model_provider.authorizesCredential(target, credential.source)) {
@@ -8571,12 +8573,12 @@ test "ACP initialize with no saved credential offers the terminal login, and a s
 
     // A session needs the sign-in its first prompt would send.
     try fixture.request(new_session_line_2);
-    try fixture.expectErrorReply(2, ErrorCode.authentication_required, missingCredentialMessage(.gateway));
+    try fixture.expectErrorReply(2, ErrorCode.authentication_required, missingCredentialMessage(std.testing.allocator, .gateway));
 
     // So does `authenticate` for the method, until a sign-in exists; a method
     // fx never advertised is a bad request.
     try fixture.request(authenticate_line_3);
-    try fixture.expectErrorReply(3, ErrorCode.authentication_required, missingCredentialMessage(.gateway));
+    try fixture.expectErrorReply(3, ErrorCode.authentication_required, missingCredentialMessage(std.testing.allocator, .gateway));
     try fixture.request(unknown_authenticate_line_4);
     try fixture.expectErrorReply(4, ErrorCode.invalid_params, "Unknown authentication method");
 }
@@ -8633,9 +8635,9 @@ test "ACP local Google without OAuth client advertises key-only method and authe
     }
 
     try fixture.request(new_session_line_2);
-    try fixture.expectErrorReply(2, ErrorCode.authentication_required, missingCredentialMessage(.google));
+    try fixture.expectErrorReply(2, ErrorCode.authentication_required, missingCredentialMessage(std.testing.allocator, .google));
     try fixture.request("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"authenticate\",\"params\":{\"methodId\":\"google-api-key\"}}");
-    try fixture.expectErrorReply(3, ErrorCode.authentication_required, missingCredentialMessage(.google));
+    try fixture.expectErrorReply(3, ErrorCode.authentication_required, missingCredentialMessage(std.testing.allocator, .google));
     try fixture.request("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"authenticate\",\"params\":{\"methodId\":\"google\"}}");
     try fixture.expectErrorReply(4, ErrorCode.invalid_params, "Unknown authentication method");
     try fixture.request("{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"authenticate\",\"params\":{\"methodId\":\"terminal-login\"}}");
@@ -8662,7 +8664,7 @@ test "a launch Keychain read that finds no fx login answers the prompt with auth
     fixture.keychain.forgetAll();
     fixture.keychain.release();
     try fixture.sessionRequest(3, "session/prompt", session_id, prompt_params);
-    try fixture.expectErrorReply(3, ErrorCode.authentication_required, missingCredentialMessage(.gateway));
+    try fixture.expectErrorReply(3, ErrorCode.authentication_required, missingCredentialMessage(std.testing.allocator, .gateway));
 }
 
 test "an fx login that initialize reads from the Keychain for --fast starts the Token Pass check" {
@@ -8701,7 +8703,7 @@ test "a Keychain fx login that initialize reads for --fast and finds unusable st
     const methods = parsed.value.object.get("result").?.object.get("authMethods").?.array.items;
     try std.testing.expectEqual(@as(usize, 1), methods.len);
     try fixture.request(new_session_line_2);
-    try fixture.expectErrorReply(2, ErrorCode.authentication_required, missingCredentialMessage(.gateway));
+    try fixture.expectErrorReply(2, ErrorCode.authentication_required, missingCredentialMessage(std.testing.allocator, .gateway));
 }
 
 test "authenticate while the launch Keychain read still runs takes the login and starts the Token Pass check" {
@@ -10554,11 +10556,11 @@ test "ACP setConfigOption model on a provider with its own catalog answers cance
 }
 
 test "ACP missingCredentialMessage returns provider-specific guidance for every provider" {
-    try std.testing.expectEqualStrings(credentials.missing_credential_message, missingCredentialMessage(.gateway));
-    try std.testing.expectEqualStrings(credentials.missing_chatgpt_credential_message, missingCredentialMessage(.codex));
-    try std.testing.expectEqualStrings(credentials.missing_grok_credential_message, missingCredentialMessage(.grok));
-    try std.testing.expectEqualStrings(credentials.missing_google_credential_message, missingCredentialMessage(.google));
-    try std.testing.expectEqualStrings("Configured provider authentication is unavailable", missingCredentialMessage(.{ .configured = .{ .len = 0 } }));
+    try std.testing.expectEqualStrings(credentials.missing_credential_message, missingCredentialMessage(std.testing.allocator, .gateway));
+    try std.testing.expectEqualStrings(credentials.missing_chatgpt_credential_message, missingCredentialMessage(std.testing.allocator, .codex));
+    try std.testing.expectEqualStrings(credentials.missing_grok_credential_message, missingCredentialMessage(std.testing.allocator, .grok));
+    try std.testing.expectEqualStrings(credentials.missing_google_credential_message, missingCredentialMessage(std.testing.allocator, .google));
+    try std.testing.expectEqualStrings("Configured provider authentication is unavailable", missingCredentialMessage(std.testing.allocator, .{ .configured = .{ .len = 0 } }));
 }
 
 test "ACP answers every missing or expired sign-in with auth_required, and no other error" {
@@ -10567,12 +10569,13 @@ test "ACP answers every missing or expired sign-in with auth_required, and no ot
         .{ .err = error.StartupCredentialMissing, .message = credentials.missing_chatgpt_credential_message },
         .{ .err = error.GoogleSignInRequired, .message = credentials.google_sign_in_required_message },
         .{ .err = error.GoogleSessionDamaged, .message = credentials.google_session_damaged_message },
+        .{ .err = error.GoogleNoActiveAccount, .message = credentials.no_active_google_account_message },
     };
     for (cases) |case| {
-        const answer = signInRequiredError(case.err, .codex).?;
+        const answer = signInRequiredError(std.testing.allocator, case.err, .codex).?;
         try std.testing.expectEqual(ErrorCode.authentication_required, answer.code);
         try std.testing.expectEqualStrings(case.message, answer.message);
     }
-    try std.testing.expect(signInRequiredError(error.CredentialStorageUnavailable, .gateway) == null);
-    try std.testing.expect(signInRequiredError(error.OutOfMemory, .gateway) == null);
+    try std.testing.expect(signInRequiredError(std.testing.allocator, error.CredentialStorageUnavailable, .gateway) == null);
+    try std.testing.expect(signInRequiredError(std.testing.allocator, error.OutOfMemory, .gateway) == null);
 }
