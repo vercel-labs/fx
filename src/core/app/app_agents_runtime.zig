@@ -44,6 +44,8 @@ const subagent_reports = @import("../subagent/reports.zig");
 const subagent_delivery_test_controls = @import("../subagent/delivery_test_controls.zig");
 const subagent_child_state = @import("../subagent/child_state.zig");
 const worker_runtime = @import("../agent/worker_runtime.zig");
+const agent_mentions = @import("../agent_mentions/agent_mentions.zig");
+const mention_picker = @import("../input/mention_picker.zig");
 const permission_request = @import("../permissions/permission_request.zig");
 const io_mod = @import("../shared/io.zig");
 const cond_wait = @import("../shared/cond_wait.zig");
@@ -4340,6 +4342,82 @@ pub fn Runtime(comptime App: type) type {
                 if (receiverOf(app, entry.host, entry.from_owner) == agent) return true;
             }
             return false;
+        }
+
+        /// The agents a mention in `screen`'s composer can name, in switch
+        /// order: its own subagents, the other subagents of the agent that
+        /// started it, and that agent, which the existing `parent` route
+        /// reaches. Never `screen` itself and never another instance's
+        /// agents. Main loop only; the rows borrow the agents' strings until
+        /// the loop changes them.
+        pub fn mentionRows(app: *App, screen: *AppAgent, out: *std.ArrayList(mention_picker.AgentRow)) !void {
+            out.clearRetainingCapacity();
+            const own_host = app_session_runtime.Runtime(App).ownSubagentHost(screen);
+            const screen_child = hostedOf(app, screen);
+            const parent_host: ?*subagent_tool_host.Runtime = if (screen_child) |child| hostOf(app, child) else null;
+            var order: std.ArrayList(?*ChildAgent) = .empty;
+            defer order.deinit(app.alloc);
+            try fullSwitchList(app, &order);
+            for (order.items) |target| {
+                const child = target orelse continue;
+                if (child.agent.role != .subagent or &child.agent == screen) continue;
+                const host = hostOf(app, child);
+                const relation: agent_mentions.Relation = if (own_host != null and host == own_host)
+                    .child
+                else if (parent_host != null and host == parent_host)
+                    .sibling
+                else
+                    continue;
+                try out.append(app.alloc, .{
+                    .child_id = child.id,
+                    .mention = child.displayName(),
+                    .relation = relation,
+                    .state = stateOf(app, child).label(),
+                    .purpose = purposeOf(child),
+                });
+            }
+            const host = parent_host orelse return;
+            const owner = ownerOf(app, host) orelse return;
+            try out.append(app.alloc, .{
+                .child_id = host.root_id,
+                .mention = agent_mentions.parent_mention_name,
+                .relation = .parent,
+                .state = stateOf(app, hostedOf(app, owner)).label(),
+            });
+        }
+
+        /// Writes whether each mentioned agent in `refs` is still open for
+        /// `agent`'s prompt, matched by id in the host its relation names:
+        /// `agent`'s own host for a child, the host that started `agent` for
+        /// a sibling, and that host's owner for the parent. Runs on `agent`'s
+        /// worker thread with no lock held. It takes `authority_mutex` only to
+        /// find the hosts, releases it, and then asks each host, which takes
+        /// its own locks, the way `handoffMailWaiting` does, so no lock is held
+        /// while another is taken. The worker is mid-turn, and a tree closes
+        /// its subagents before the agents that started them, so both hosts
+        /// outlive the call.
+        pub fn resolveAgentMentions(
+            app: *App,
+            agent: *AppAgent,
+            refs: []const agent_mentions.AgentRef,
+            statuses: []agent_mentions.Status,
+        ) void {
+            const own_host = app_session_runtime.Runtime(App).ownSubagentHost(agent);
+            const parent_host: ?*subagent_tool_host.Runtime = blk: {
+                app.permission_state.authority_mutex.lockUncancelable(io_mod.getIo());
+                defer app.permission_state.authority_mutex.unlock(io_mod.getIo());
+                const child = hostedOf(app, agent) orelse break :blk null;
+                const host = hostOf(app, child) orelse break :blk null;
+                break :blk if (ownerOf(app, host) != null) host else null;
+            };
+            for (refs, statuses) |ref, *status| {
+                const open = switch (ref.relation) {
+                    .child => if (own_host) |host| host.childOpen(ref.child_id) else false,
+                    .sibling => if (parent_host) |host| host.childOpen(ref.child_id) else false,
+                    .parent => if (parent_host) |host| std.mem.eql(u8, host.root_id, ref.child_id) else false,
+                };
+                status.* = if (open) .available else .unavailable;
+            }
         }
 
         /// Whether the hand-off holds mail for the agent that owns `host`

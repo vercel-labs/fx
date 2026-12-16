@@ -8,6 +8,7 @@ const types = @import("../shared/types.zig");
 const model_capabilities = @import("../config/model_capabilities.zig");
 const model_provider = @import("../config/model_provider.zig");
 const picker_columns = @import("picker_columns.zig");
+const mention_picker = @import("mention_picker.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -221,6 +222,14 @@ pub const DraftLists = struct {
     /// The files the open `@` picker lists first, taken when it opened. Held
     /// behind a pointer so this state's default value stays small. Owned.
     recent_files: ?*recent_files.RecentFiles = null,
+    /// Which kinds the open `@` list shows; Tab cycles it. It lasts until
+    /// the list closes (`mention_at`).
+    mention_filter: mention_picker.Filter = .all,
+    /// Whether the `@` list's highlight is on an agent row, and which agent.
+    mention_highlight: mention_picker.Highlight = .top,
+    /// Where the `@` of the open list is, so a new `@` starts with both
+    /// kinds again.
+    mention_at: ?usize = null,
 
     pub fn initInto(self: *DraftLists) void {
         const lists_info = @typeInfo(DraftLists).@"struct";
@@ -267,6 +276,13 @@ pub const State = struct {
     team_list_provider: ?model_provider.ProviderId = null,
     file_picker_episode_seen: bool = false,
     file_listing_wait: FileListingWait = .{},
+    /// Backs the agent rows the `@` list showed last, rebuilt as each frame
+    /// is prepared. The rows borrow their agents' strings. Owned.
+    agent_rows: std.ArrayList(mention_picker.AgentRow) = .empty,
+    /// Backs the order of `agent_rows`. Owned.
+    agent_order: std.ArrayList(usize) = .empty,
+    /// Backs the agent rows the footer draws, in the order it draws them. Owned.
+    agent_rows_shown: std.ArrayList(mention_picker.AgentRow) = .empty,
 
     pub fn initInto(self: *State) void {
         const state_info = @typeInfo(State).@"struct";
@@ -282,6 +298,9 @@ pub const State = struct {
         self.copy_completion_storage.deinit(alloc);
         self.copy_completion_all_labels.deinit(alloc);
         self.copy_completion_labels.deinit(alloc);
+        self.agent_rows.deinit(alloc);
+        self.agent_order.deinit(alloc);
+        self.agent_rows_shown.deinit(alloc);
         const state_info = @typeInfo(State).@"struct";
         inline for (state_info.field_names, state_info.field_types, state_info.field_attrs) |field_name, field_type, field_attrs| {
             // The child's owner already restored its defaults.
@@ -374,6 +393,15 @@ pub const State = struct {
     pub fn recentFilePaths(self: *const State, out: *[recent_files.max_recent_files][]const u8) []const []const u8 {
         const storage = self.draft.recent_files orelse return &.{};
         return storage.paths(out);
+    }
+
+    /// Keeps the `@` list's filter and agent highlight while the same `@`
+    /// stays open, and starts them again for a new one or a closed list.
+    pub fn reconcileMentionList(self: *State, at_offset: ?usize) void {
+        if (self.draft.mention_at != null and self.draft.mention_at == at_offset) return;
+        self.draft.mention_filter = .all;
+        self.draft.mention_highlight = .top;
+        self.draft.mention_at = at_offset;
     }
 
     pub fn resetFilePickerIndex(self: *State) void {

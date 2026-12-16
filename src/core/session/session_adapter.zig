@@ -53,6 +53,7 @@ pub const TurnMarks = turn_marks.TurnMarks;
 const io_mod = @import("../shared/io.zig");
 const testing_tmpfs = @import("../shared/testing_tmpfs.zig");
 const close_latch = @import("../shared/close_latch.zig");
+const agent_mentions = @import("../agent_mentions/agent_mentions.zig");
 const types = @import("../shared/types.zig");
 const tool_result_errors = @import("../tooling/tool_result_errors.zig");
 const tool_presentation = @import("../tooling/tool_presentation.zig");
@@ -4190,9 +4191,14 @@ pub const Session = struct {
         ids: []u64,
         texts: [][]u8,
         images: [][]PendingAcceptedImage,
+        /// The subagent mentions of each prompt, parallel to `texts`, or
+        /// empty from a reader that keeps none. Owned.
+        mentions: []const []const agent_mentions.AgentRef = &.{},
         unreadable_ids: []u64 = &.{},
 
         pub fn deinit(self: *PendingAcceptedInputs, alloc: Allocator) void {
+            for (self.mentions) |refs| agent_mentions.freeRefs(alloc, refs);
+            if (self.mentions.len > 0) alloc.free(self.mentions);
             for (self.texts) |t| alloc.free(t);
             alloc.free(self.texts);
             for (self.images) |list| {
@@ -4221,6 +4227,17 @@ pub const Session = struct {
         text: []const u8,
         images: []const types.ImageAttachment,
     ) !u64 {
+        return self.recordInputAcceptedWithMentions(text, images, &.{});
+    }
+
+    /// As `recordInputAcceptedWithImages`, also keeping the subagent mentions
+    /// the person picked in `text`, so a restore binds the same text again.
+    pub fn recordInputAcceptedWithMentions(
+        self: *Session,
+        text: []const u8,
+        images: []const types.ImageAttachment,
+        mentions: []const agent_mentions.AgentRef,
+    ) !u64 {
         if (comptime !durable_sessions_enabled) return 0;
         self.mutex.lockUncancelable(io_mod.getIo());
         defer self.mutex.unlock(io_mod.getIo());
@@ -4236,6 +4253,7 @@ pub const Session = struct {
         defer arena.deinit();
         const a = arena.allocator();
         const image_refs = try buildAcceptedImageRefs(a, images);
+        const mention_refs = try buildAcceptedMentionRefs(a, text, mentions);
 
         if (text.len > max_inline_piece_bytes) {
             if (!std.unicode.utf8ValidateSlice(text)) return error.InvalidArgument;
@@ -4246,6 +4264,7 @@ pub const Session = struct {
                     .text = try blobRefData(a, &hash),
                     .blobs = &refs,
                     .images = image_refs,
+                    .mentions = mention_refs,
                 } }});
                 self.next_input_id = input_id +| 1;
                 return input_id;
@@ -4259,9 +4278,25 @@ pub const Session = struct {
             .id = input_id,
             .text = text,
             .images = image_refs,
+            .mentions = mention_refs,
         } }});
         self.next_input_id = input_id +| 1;
         return input_id;
+    }
+
+    /// The mentions of `text` as its `input_accepted` line keeps them; one
+    /// whose text no longer reads `@name` there is left out. In `a`.
+    fn buildAcceptedMentionRefs(
+        a: Allocator,
+        text: []const u8,
+        mentions: []const agent_mentions.AgentRef,
+    ) ![]const sm.Body.InputAcceptedMention {
+        var kept: std.ArrayList(sm.Body.InputAcceptedMention) = .empty;
+        for (mentions) |mention| {
+            if (!agent_mentions.savedRefFits(mention, text)) continue;
+            try kept.append(a, .{ .id = mention.child_id, .name = mention.name, .relation = @tagName(mention.relation), .at = mention.at });
+        }
+        return kept.items;
     }
 
     fn buildAcceptedImageRefs(
@@ -4407,6 +4442,7 @@ pub const Session = struct {
         id: u64,
         text: ?[]u8 = null,
         images: []PendingAcceptedImage = &.{},
+        mentions: []const agent_mentions.AgentRef = &.{},
         unreadable_err: ?anyerror = null,
     };
 
@@ -4415,17 +4451,43 @@ pub const Session = struct {
             if (item_entry.text) |t| alloc.free(t);
             for (item_entry.images) |img| img.deinit(alloc);
             alloc.free(item_entry.images);
+            agent_mentions.freeRefs(alloc, item_entry.mentions);
         }
         accepted.deinit(alloc);
+    }
+
+    /// The mentions a saved prompt kept that still fit its text, owned by
+    /// `alloc`. One fx could not have written, such as a name that its text
+    /// no longer reads, binds nothing.
+    fn readAcceptedMentions(alloc: Allocator, text: []const u8, kept: []const sm.Body.InputAcceptedMention) Allocator.Error![]const agent_mentions.AgentRef {
+        var refs: [agent_mentions.max_refs_per_prompt]agent_mentions.AgentRef = undefined;
+        var count: usize = 0;
+        for (kept) |mention| {
+            if (count == refs.len) break;
+            const relation = std.meta.stringToEnum(agent_mentions.Relation, mention.relation) orelse continue;
+            const at = std.math.cast(usize, mention.at) orelse continue;
+            const ref: agent_mentions.AgentRef = .{ .child_id = mention.id, .name = mention.name, .relation = relation, .at = at };
+            if (!agent_mentions.savedRefFits(ref, text)) continue;
+            refs[count] = ref;
+            count += 1;
+        }
+        return agent_mentions.dupeRefs(alloc, refs[0..count]);
     }
 
     fn appendAcceptedItem(src: Source, alloc: Allocator, accepted: *std.ArrayList(AcceptedItem), a: sm.Body.InputAccepted) !void {
         if (acceptedInputText(src, alloc, a)) |copy| {
             if (dupePendingAcceptedImages(alloc, a.images)) |imgs| {
-                accepted.append(alloc, .{ .id = a.id, .text = copy, .images = imgs }) catch |append_err| {
+                const mentions = readAcceptedMentions(alloc, copy, a.mentions) catch |err| {
                     alloc.free(copy);
                     for (imgs) |img| img.deinit(alloc);
                     alloc.free(imgs);
+                    return err;
+                };
+                accepted.append(alloc, .{ .id = a.id, .text = copy, .images = imgs, .mentions = mentions }) catch |append_err| {
+                    alloc.free(copy);
+                    for (imgs) |img| img.deinit(alloc);
+                    alloc.free(imgs);
+                    agent_mentions.freeRefs(alloc, mentions);
                     return append_err;
                 };
             } else |err| {
@@ -4460,6 +4522,8 @@ pub const Session = struct {
         errdefer alloc.free(texts);
         const images_out = try alloc.alloc([]PendingAcceptedImage, pending_count);
         errdefer alloc.free(images_out);
+        const mentions_out = try alloc.alloc([]const agent_mentions.AgentRef, pending_count);
+        errdefer alloc.free(mentions_out);
         const unreadable_ids = try alloc.alloc(u64, unreadable_count);
 
         var out: usize = 0;
@@ -4470,8 +4534,10 @@ pub const Session = struct {
                 ids[out] = item_entry.id;
                 texts[out] = t;
                 images_out[out] = item_entry.images;
+                mentions_out[out] = item_entry.mentions;
                 item_entry.text = null;
                 item_entry.images = &.{};
+                item_entry.mentions = &.{};
                 out += 1;
             } else {
                 const err = item_entry.unreadable_err orelse error.InvalidSessionFormat;
@@ -4484,6 +4550,7 @@ pub const Session = struct {
             .ids = ids,
             .texts = texts,
             .images = images_out,
+            .mentions = mentions_out,
             .unreadable_ids = unreadable_ids,
         };
     }
@@ -28554,6 +28621,43 @@ test "accepted input ids continue after session reopen" {
     var pending = try reopened.pendingAcceptedInputs(testing.allocator);
     defer pending.deinit(testing.allocator);
     try testing.expectEqualSlices(u64, &.{ id2, id3 }, pending.ids);
+}
+
+test "subagent mention accepted input keeps its mentions across a reopen, and an older line reads as plain" {
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    var model = "m".*;
+    const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
+    const sid = try testing.allocator.dupe(u8, s.id());
+    defer testing.allocator.free(sid);
+
+    const mentions = [_]agent_mentions.AgentRef{
+        .{ .child_id = "child-1", .name = "reviewer", .relation = .child, .at = 4 },
+        // Its text does not read `@scout` there, so it is never kept.
+        .{ .child_id = "child-2", .name = "scout", .relation = .sibling, .at = 0 },
+    };
+    const first = try s.recordInputAccepted("first");
+    try s.commitTurn(.{ .assistant = .{
+        .user = .{ .text = @constCast("first"), .input_id = first },
+        .assistant = @constCast("ok"),
+    } }, types.ConversationLanguage.default());
+    _ = try s.recordInputAccepted("plain @reviewer");
+    _ = try s.recordInputAcceptedWithMentions("ask @reviewer now", &.{}, &mentions);
+    s.close();
+
+    const reopened = try Session.resumeSession(testing.allocator, &t.store, .{ .id = sid }, "/w", .app);
+    defer reopened.close();
+    var pending = try reopened.pendingAcceptedInputs(testing.allocator);
+    defer pending.deinit(testing.allocator);
+    try testing.expectEqual(@as(usize, 2), pending.texts.len);
+    try testing.expectEqual(@as(usize, 2), pending.mentions.len);
+    try testing.expectEqual(@as(usize, 0), pending.mentions[0].len);
+    try testing.expectEqual(@as(usize, 1), pending.mentions[1].len);
+    const kept = pending.mentions[1][0];
+    try testing.expectEqualStrings("child-1", kept.child_id);
+    try testing.expectEqual(agent_mentions.Relation.child, kept.relation);
+    try testing.expectEqual(@as(usize, 4), kept.at);
 }
 
 test "input records held before turn 1 publish with turn 1" {

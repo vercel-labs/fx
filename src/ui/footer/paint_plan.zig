@@ -5,6 +5,7 @@ const doctor_areas = @import("../../core/cli/doctor_areas.zig");
 const permission_request = @import("../../core/permissions/permission_request.zig");
 const approval_prompt = @import("../../core/permissions/approval_prompt.zig");
 const file_index = @import("../../core/workspace/file_index.zig");
+const mention_picker = @import("../../core/input/mention_picker.zig");
 const types = @import("../../core/shared/types.zig");
 const activity_runtime = @import("../../core/output/activity_runtime.zig");
 const core_input_runtime = @import("../../core/input/runtime.zig");
@@ -964,26 +965,8 @@ pub fn composeFooterFrame(
                     }
                 }
             }
-        } else if (input.picker_kind == .file and input.file_picker_items.len > 0) {
-            const selected = input.picker_selection_index % input.file_picker_items.len;
-            var row = rows.picker_start;
-            const visible_rows = picker_presentation.filePickerItemRows(input.picker_rows, ctx.file_completion_status != null);
-            const window_start = picker_presentation.updateEdgeScrollPickerWindowStart(input.picker_window_start, input.file_picker_items.len, selected, visible_rows);
-            const window = picker_presentation.edgeScrollPickerWindowFromStart(input.file_picker_items.len, window_start, visible_rows);
-            const items = input.file_picker_items[window.start..window.end];
-            const status_rows = input.picker_rows - visible_rows;
-            const shown_status = if (status_rows > 0) ctx.file_completion_status else null;
-            const start_col = picker_presentation.filePickerStartColumn(input.picker_start_col, items, shown_status, shell.layout.cols);
-            if (shown_status) |status| {
-                var status_row = try picker_presentation.composePickerOptionRow(alloc, .file, start_col, status, false, shell.layout.cols);
-                try pushFooterBandRow(alloc, &frame, plan, row, &status_row);
-                row += 1;
-            }
-            for (items, window.start..) |item, i| {
-                var picker_row = try picker_presentation.composeFilePickerOptionRow(alloc, start_col, item, ctx.file_completion_has_selection and i == selected, shell.layout.cols);
-                try pushFooterBandRow(alloc, &frame, plan, row, &picker_row);
-                row += 1;
-            }
+        } else if (input.picker_kind == .file and (input.file_picker_items.len > 0 or ctx.mention.headerRows(input.picker_rows) > 0 or ctx.mention.agentCount() > 0)) {
+            try paintMentionList(alloc, &frame, plan, ctx, input, rows.picker_start, shell.layout.cols);
         } else if (input.picker_items.len > 0) {
             const selected = input.picker_selection_index % input.picker_items.len;
             const window_start = picker_presentation.updateEdgeScrollPickerWindowStart(input.picker_window_start, input.picker_items.len, selected, input.picker_rows);
@@ -1231,6 +1214,111 @@ fn composeAndPushUsageMenuRows(
     }
 }
 
+/// Paints the `@` list: its tabs, a blank row, then two cells in, agent rows
+/// above the file rows, the file rows with their status line, and agent rows
+/// below them. Every agent row shares one set of columns. The file rows get
+/// what the rest leaves (`mentionFileRows`), which keyboard navigation
+/// scrolls too.
+fn paintMentionList(
+    alloc: Allocator,
+    frame: *footer_viewport.ComposedFooterFrame,
+    plan: PaintPlan,
+    ctx: anytype,
+    input: anytype,
+    picker_start: u16,
+    cols: u16,
+) !void {
+    const mention = ctx.mention;
+    const picker_end = picker_start + input.picker_rows;
+    const header_rows = mention.headerRows(input.picker_rows);
+    const columns = picker_presentation.agentColumns(&.{ mention.agents_before, mention.agents_after });
+    const shows_files = mention.filter.showsFiles();
+    const status = ctx.file_completion_status;
+    const items = input.file_picker_items;
+
+    // The file rows' window, the status or notice row shown, and so the
+    // column the whole list starts in, which moves left only as far as its
+    // widest visible row needs (`mentionStartColumn`).
+    const file_rows = picker_presentation.mentionFileRows(input.picker_rows, status != null, mention);
+    const selected_file = if (items.len > 0) input.picker_selection_index % items.len else 0;
+    const file_window = picker_presentation.edgeScrollPickerWindowFromStart(
+        items.len,
+        picker_presentation.updateEdgeScrollPickerWindowStart(input.picker_window_start, items.len, selected_file, file_rows),
+        file_rows,
+    );
+    const visible_files: []const file_index.SearchResult = if (shows_files) items[file_window.start..file_window.end] else &.{};
+    const status_row: ?[]const u8 = if (!shows_files)
+        mention.agents_notice
+    else if (items.len == 0)
+        status orelse picker_presentation.filePickerStatusLabel(input.picker_loading, input.picker_failed)
+    else if (picker_presentation.mentionShowsStatus(input.picker_rows - header_rows, status != null))
+        status
+    else
+        null;
+    const start_col = picker_presentation.mentionStartColumn(input.picker_start_col, visible_files, status_row, picker_presentation.agentRowCells(columns), header_rows > 0, cols);
+    // Results sit two cells right of the tabs, unless the row is too narrow
+    // or the list has no room for its tabs.
+    const content_col = if (header_rows > 0) picker_presentation.mentionContentCol(start_col, cols) else start_col;
+
+    var row = picker_start;
+    if (header_rows > 0) {
+        var tabs_row = try picker_presentation.composeMentionTabsRow(alloc, start_col, mention.filter, cols);
+        try pushFooterBandRow(alloc, frame, plan, row, &tabs_row);
+        row += 1;
+    }
+    if (header_rows > 1) {
+        // One blank row under the tabs, as the sessions menu leaves under
+        // its header; `mentionFileRows` counts it.
+        var blank_row: std.ArrayList(u8) = .empty;
+        try pushFooterBandRow(alloc, frame, plan, row, &blank_row);
+        row += 1;
+    }
+    if (!shows_files) {
+        if (mention.agents_notice) |notice| {
+            if (row < picker_end) {
+                var notice_row = try picker_presentation.composePickerOptionRow(alloc, .file, content_col, notice, false, cols);
+                try pushFooterBandRow(alloc, frame, plan, row, &notice_row);
+            }
+            return;
+        }
+        const visible: usize = picker_end - row;
+        const selected = mention.agent_selected orelse 0;
+        const window_start = picker_presentation.updateEdgeScrollPickerWindowStart(0, mention.agents_before.len, selected, @intCast(visible));
+        const window = picker_presentation.edgeScrollPickerWindowFromStart(mention.agents_before.len, window_start, @intCast(visible));
+        for (mention.agents_before[window.start..window.end], window.start..) |agent, place| {
+            var agent_row = try picker_presentation.composeAgentPickerOptionRow(alloc, content_col, agent, columns, mention.agent_selected == place, cols);
+            try pushFooterBandRow(alloc, frame, plan, row, &agent_row);
+            row += 1;
+        }
+        return;
+    }
+    for (mention.agents_before, 0..) |agent, place| {
+        if (row >= picker_end) return;
+        var agent_row = try picker_presentation.composeAgentPickerOptionRow(alloc, content_col, agent, columns, mention.agent_selected == place, cols);
+        try pushFooterBandRow(alloc, frame, plan, row, &agent_row);
+        row += 1;
+    }
+    if (status_row) |text| {
+        if (row < picker_end) {
+            var shown_status = try picker_presentation.composePickerOptionRow(alloc, .file, content_col, text, false, cols);
+            try pushFooterBandRow(alloc, frame, plan, row, &shown_status);
+            row += 1;
+        }
+    }
+    for (visible_files, file_window.start..) |item, i| {
+        if (row >= picker_end) break;
+        var picker_row = try picker_presentation.composeFilePickerOptionRow(alloc, content_col, item, ctx.file_completion_has_selection and i == selected_file, cols);
+        try pushFooterBandRow(alloc, frame, plan, row, &picker_row);
+        row += 1;
+    }
+    for (mention.agents_after, mention.agents_before.len..) |agent, place| {
+        if (row >= picker_end) return;
+        var agent_row = try picker_presentation.composeAgentPickerOptionRow(alloc, content_col, agent, columns, mention.agent_selected == place, cols);
+        try pushFooterBandRow(alloc, frame, plan, row, &agent_row);
+        row += 1;
+    }
+}
+
 fn pushFooterBandRow(
     alloc: Allocator,
     frame: *footer_viewport.ComposedFooterFrame,
@@ -1404,6 +1492,370 @@ fn expectFrameCellPlain(frame: *const footer_viewport.ComposedFooterFrame, row_n
         }
     }
     return error.TestUnexpectedResult;
+}
+
+/// The `@` list painted at `cols` columns with `mention` beside two file
+/// rows, every picker row fed into one VT grid as the terminal draws it.
+const MentionListPaint = struct {
+    grid: vt_emulator.Grid,
+    rows: u16,
+
+    fn deinit(self: *MentionListPaint) void {
+        self.grid.deinit();
+    }
+
+    fn text(self: MentionListPaint, row: u16, out: *std.ArrayList(u8)) !void {
+        out.clearRetainingCapacity();
+        try self.grid.rowTextTrimmed(row, out);
+    }
+
+    fn cell(self: MentionListPaint, row: u16, col: u16) !vt_emulator.Cell {
+        return self.grid.cellAt(row, col) orelse error.TestUnexpectedResult;
+    }
+
+    /// The first column of `needle`'s first codepoint on `row`, 1-based.
+    fn colOf(self: MentionListPaint, row: u16, needle: u21) ?u16 {
+        var col: u16 = 1;
+        while (col <= self.grid.cols) : (col += 1) {
+            const at = self.grid.cellAt(row, col) orelse return null;
+            if (at.codepoint == needle) return col;
+        }
+        return null;
+    }
+};
+
+fn paintMentionListForTest(
+    cols: u16,
+    mention: picker_presentation.MentionRows,
+    file_selected: bool,
+) !MentionListPaint {
+    return paintMentionListSized(cols, 8, mention, file_selected, true);
+}
+
+/// As `paintMentionListForTest`, in a list of `picker_rows` rows, with or
+/// without its file rows.
+fn paintMentionListSized(
+    cols: u16,
+    picker_rows: u16,
+    mention: picker_presentation.MentionRows,
+    file_selected: bool,
+    with_files: bool,
+) !MentionListPaint {
+    return paintMentionListAt(cols, 3, picker_rows, mention, file_selected, with_files);
+}
+
+/// As `paintMentionListSized`, under an `@` at `anchor_col`.
+fn paintMentionListAt(
+    cols: u16,
+    anchor_col: u16,
+    picker_rows: u16,
+    mention: picker_presentation.MentionRows,
+    file_selected: bool,
+    with_files: bool,
+) !MentionListPaint {
+    const alloc = std.testing.allocator;
+    var input = InputRuntime{};
+    defer input.deinit(alloc);
+    var shell = armedMenuShell(cols);
+    defer shell.deinit(alloc);
+    const file_items = [_]file_index.SearchResult{
+        .{ .path = "notes.md", .kind = .file, .matched_spans = &.{} },
+        .{ .path = "src/main.zig", .kind = .file, .matched_spans = &.{} },
+    };
+    var ctx = testContext(&input);
+    ctx.mention = mention;
+    ctx.file_completion_has_selection = file_selected;
+    const planner_input: FooterPlannerInput = .{
+        .active_label = null,
+        .ctx = ctx,
+        .place_mid_line_active = false,
+        .input_extra = 0,
+        .input_visible = true,
+        .picker_rows = picker_rows,
+        .banner_active = false,
+        .show_picker = true,
+        .picker_kind = .file,
+        .picker_start_col = anchor_col,
+        .file_picker_items = if (with_files) &file_items else &.{},
+        .picker_selection_index = 0,
+    };
+    const frame_plan = planFooterPaint(&shell, planner_input);
+    try frame_plan.paint.validate();
+    var frame = try composeFooterFrame(alloc, &shell, planner_input, frame_plan.paint);
+    defer frame.deinit(alloc);
+
+    var grid = try vt_emulator.Grid.init(alloc, cols, picker_rows);
+    errdefer grid.deinit();
+    const first = frame_plan.paint.footer.picker_start;
+    for (frame.rows.items) |row| {
+        if (row.row < first or row.row >= first + picker_rows) continue;
+        var move_buf: [16]u8 = undefined;
+        try grid.feed(try std.mem.print(&move_buf, "\x1b[{d};1H", .{row.row - first + 1}));
+        try grid.feed(row.text.items);
+    }
+    return .{ .grid = grid, .rows = picker_rows };
+}
+
+const mention_test_agents = [_]mention_picker.AgentRow{
+    .{ .child_id = "c1", .mention = "reviewer", .relation = .child, .state = "working", .purpose = "Review the parser" },
+    .{ .child_id = "c2", .mention = "評価", .relation = .child, .state = "needs approval", .purpose = "Check 漢字" },
+    .{ .child_id = "c3", .mention = "e\u{301}cole", .relation = .sibling, .state = "idle" },
+};
+
+const dim_fg: vt_emulator.Color = .{ .indexed = 245 };
+const bright_fg: vt_emulator.Color = .{ .indexed = 255 };
+
+fn expectSelectedCell(at: vt_emulator.Cell) !void {
+    try std.testing.expect(at.style.flags.bold);
+    try std.testing.expect(at.style.fg.eql(bright_fg));
+    try std.testing.expect(at.style.bg.eql(.default));
+}
+
+fn expectDimCell(at: vt_emulator.Cell, bold: bool) !void {
+    try std.testing.expectEqual(bold, at.style.flags.bold);
+    try std.testing.expect(at.style.fg.eql(dim_fg));
+    try std.testing.expect(at.style.bg.eql(.default));
+}
+
+test "subagent mention list: one blank row under the tabs, then every result two cells in, as the sessions menu draws its rows" {
+    const alloc = std.testing.allocator;
+    var line: std.ArrayList(u8) = .empty;
+    defer line.deinit(alloc);
+    {
+        var paint = try paintMentionListSized(60, 8, .{ .agents_before = mention_test_agents[0..1], .agent_selected = 0 }, false, true);
+        defer paint.deinit();
+        try paint.text(1, &line);
+        try std.testing.expectEqualStrings("  [All]  Agents  Files", line.items);
+        try paint.text(2, &line);
+        try std.testing.expectEqualStrings("", line.items);
+        try paint.text(3, &line);
+        try std.testing.expectEqualStrings("    ∴ reviewer  agent  working  Review the parser", line.items);
+        try std.testing.expectEqual(@as(?u16, 5), paint.colOf(3, 0x2234));
+        try paint.text(4, &line);
+        try std.testing.expectEqualStrings("    notes.md", line.items);
+        try paint.text(5, &line);
+        try std.testing.expectEqualStrings("    src/main.zig", line.items);
+    }
+    {
+        // The Agents tab's notice and the file list's loading line sit in
+        // the same place as results.
+        var paint = try paintMentionListSized(60, 8, .{ .filter = .agents, .agents_notice = "No subagents in this conversation" }, false, true);
+        defer paint.deinit();
+        try paint.text(2, &line);
+        try std.testing.expectEqualStrings("", line.items);
+        try paint.text(3, &line);
+        try std.testing.expectEqualStrings("    No subagents in this conversation", line.items);
+    }
+    {
+        var paint = try paintMentionListSized(60, 8, .{ .agents_before = mention_test_agents[0..1] }, false, false);
+        defer paint.deinit();
+        try paint.text(3, &line);
+        try std.testing.expectEqualStrings("    ∴ reviewer  agent  working  Review the parser", line.items);
+        try paint.text(4, &line);
+        try std.testing.expect(std.mem.startsWith(u8, line.items, "    ") and line.items.len > 4);
+    }
+}
+
+test "subagent mention list: a short list drops the blank row before a result, and the file window counts both" {
+    const alloc = std.testing.allocator;
+    var line: std.ArrayList(u8) = .empty;
+    defer line.deinit(alloc);
+    const mention: picker_presentation.MentionRows = .{};
+    // Tabs, the blank row, and the rest for results; under three rows the
+    // blank row would leave no result, so it goes first, then the tabs.
+    try std.testing.expectEqual(@as(u16, 2), mention.headerRows(8));
+    try std.testing.expectEqual(@as(u16, 2), mention.headerRows(3));
+    try std.testing.expectEqual(@as(u16, 1), mention.headerRows(2));
+    try std.testing.expectEqual(@as(u16, 0), mention.headerRows(1));
+    try std.testing.expectEqual(@as(u16, 6), picker_presentation.mentionFileRows(8, false, mention));
+    try std.testing.expectEqual(@as(u16, 1), picker_presentation.mentionFileRows(3, false, mention));
+    try std.testing.expectEqual(@as(u16, 1), picker_presentation.mentionFileRows(2, false, mention));
+    {
+        var paint = try paintMentionListSized(60, 3, .{}, true, true);
+        defer paint.deinit();
+        try paint.text(1, &line);
+        try std.testing.expectEqualStrings("  [All]  Agents  Files", line.items);
+        try paint.text(2, &line);
+        try std.testing.expectEqualStrings("", line.items);
+        try paint.text(3, &line);
+        try std.testing.expectEqualStrings("    notes.md", line.items);
+    }
+    {
+        var paint = try paintMentionListSized(60, 2, .{}, true, true);
+        defer paint.deinit();
+        try paint.text(1, &line);
+        try std.testing.expectEqualStrings("  [All]  Agents  Files", line.items);
+        try paint.text(2, &line);
+        try std.testing.expectEqualStrings("    notes.md", line.items);
+    }
+}
+
+test "subagent mention list: under an @ near the right edge the whole list moves left as far as its widest row needs, and no further" {
+    const alloc = std.testing.allocator;
+    var line: std.ArrayList(u8) = .empty;
+    defer line.deinit(alloc);
+    {
+        // `∴ reviewer  agent  working` takes 26 cells: from an `@` at
+        // column 28 of 40 it would be cut, so the list starts at column 15.
+        var paint = try paintMentionListAt(40, 28, 8, .{ .agents_before = mention_test_agents[0..1] }, false, true);
+        defer paint.deinit();
+        try std.testing.expectEqual(@as(?u16, 15), paint.colOf(1, '['));
+        try std.testing.expectEqual(@as(?u16, 15), paint.colOf(3, 0x2234));
+        try std.testing.expectEqual(@as(u21, 'n'), (try paint.cell(4, 15)).codepoint);
+    }
+    {
+        // Everything fits under the `@`: the list stays there.
+        var paint = try paintMentionListAt(80, 10, 8, .{ .agents_before = mention_test_agents[0..1] }, false, true);
+        defer paint.deinit();
+        try std.testing.expectEqual(@as(?u16, 10), paint.colOf(1, '['));
+        try std.testing.expectEqual(@as(?u16, 12), paint.colOf(3, 0x2234));
+    }
+}
+
+test "subagent mention list: a very narrow list keeps results under the tabs instead of indenting them off the edge" {
+    const alloc = std.testing.allocator;
+    var line: std.ArrayList(u8) = .empty;
+    defer line.deinit(alloc);
+    // Eight cells: the list moves to the left edge, as file rows do when
+    // they would be cut, and keeps no indent.
+    var paint = try paintMentionListSized(8, 4, .{ .agents_before = mention_test_agents[0..1] }, false, true);
+    defer paint.deinit();
+    try paint.text(1, &line);
+    try std.testing.expectEqualStrings("[All]  A", line.items);
+    try paint.text(3, &line);
+    try std.testing.expectEqualStrings("∴ review", line.items);
+    try paint.text(4, &line);
+    try std.testing.expectEqualStrings("notes.md", line.items);
+}
+
+test "subagent mention list: tabs across the top name All, Agents, and Files, the active one bold in brackets" {
+    const alloc = std.testing.allocator;
+    var line: std.ArrayList(u8) = .empty;
+    defer line.deinit(alloc);
+    const cases = [_]struct { filter: mention_picker.Filter, text: []const u8, active_col: u16, inactive_col: u16 }{
+        .{ .filter = .all, .text = "  [All]  Agents  Files", .active_col = 4, .inactive_col = 10 },
+        .{ .filter = .agents, .text = "  All  [Agents]  Files", .active_col = 8, .inactive_col = 3 },
+        .{ .filter = .files, .text = "  All  Agents  [Files]", .active_col = 17, .inactive_col = 8 },
+        // Back to All, as Shift+Tab from Agents or Tab from Files leaves it.
+        .{ .filter = .all, .text = "  [All]  Agents  Files", .active_col = 4, .inactive_col = 18 },
+    };
+    for (cases) |case| {
+        var paint = try paintMentionListForTest(60, .{ .agents_before = mention_test_agents[0..1], .filter = case.filter }, true);
+        defer paint.deinit();
+        try paint.text(1, &line);
+        try std.testing.expectEqualStrings(case.text, line.items);
+        try expectSelectedCell(try paint.cell(1, case.active_col));
+        try expectDimCell(try paint.cell(1, case.inactive_col), false);
+    }
+}
+
+test "subagent mention list: a selected agent or file is bold in the highlight color with no fill, and the rest stay dim" {
+    const alloc = std.testing.allocator;
+    var line: std.ArrayList(u8) = .empty;
+    defer line.deinit(alloc);
+    {
+        var paint = try paintMentionListForTest(60, .{ .agents_before = mention_test_agents[0..2], .agent_selected = 0 }, false);
+        defer paint.deinit();
+        // Row 1 is the tabs and row 2 blank; rows 3 and 4 the agents, then
+        // the files, all from column 5.
+        var col: u16 = 5;
+        while (col <= 42) : (col += 1) {
+            const at = try paint.cell(3, col);
+            if (at.codepoint == ' ') {
+                try std.testing.expect(at.style.bg.eql(.default));
+                continue;
+            }
+            try expectSelectedCell(at);
+        }
+        // An unselected agent: a bold, gray icon and a dim row.
+        try std.testing.expectEqual(@as(u21, 0x2234), (try paint.cell(4, 5)).codepoint);
+        try expectDimCell(try paint.cell(4, 5), true);
+        try expectDimCell(try paint.cell(4, 7), false);
+        try paint.text(5, &line);
+        try std.testing.expectEqualStrings("    notes.md", line.items);
+        try expectDimCell(try paint.cell(5, 5), false);
+    }
+    {
+        var paint = try paintMentionListForTest(60, .{ .agents_before = mention_test_agents[0..1] }, true);
+        defer paint.deinit();
+        try expectDimCell(try paint.cell(3, 7), false);
+        try expectSelectedCell(try paint.cell(4, 5));
+        try expectSelectedCell(try paint.cell(4, 12));
+        try expectDimCell(try paint.cell(5, 5), false);
+    }
+}
+
+test "subagent mention list: agent rows line up their name, kind, state, and detail in display columns" {
+    const alloc = std.testing.allocator;
+    var line: std.ArrayList(u8) = .empty;
+    defer line.deinit(alloc);
+    var paint = try paintMentionListForTest(60, .{ .agents_before = &mention_test_agents }, false);
+    defer paint.deinit();
+    const expected = [_][]const u8{
+        "    ∴ reviewer  agent  working         Review the parser",
+        "    ∴ 評価      agent  needs approval  Check 漢字",
+        "    ∴ e\u{301}cole     agent  idle",
+    };
+    for (expected, 3..) |want, row| {
+        try paint.text(@intCast(row), &line);
+        try std.testing.expectEqualStrings(want, line.items);
+        // The same cells hold the icon, the kind, and the state on each row.
+        try std.testing.expectEqual(@as(?u16, 5), paint.colOf(@intCast(row), 0x2234));
+        try std.testing.expectEqual(@as(u21, 'a'), (try paint.cell(@intCast(row), 17)).codepoint);
+        try std.testing.expectEqual(@as(u21, 'g'), (try paint.cell(@intCast(row), 18)).codepoint);
+    }
+    try std.testing.expectEqual(@as(u21, 'w'), (try paint.cell(3, 24)).codepoint);
+    try std.testing.expectEqual(@as(u21, 'n'), (try paint.cell(4, 24)).codepoint);
+    try std.testing.expectEqual(@as(u21, 'i'), (try paint.cell(5, 24)).codepoint);
+    try std.testing.expectEqual(@as(u21, 'R'), (try paint.cell(3, 40)).codepoint);
+    try std.testing.expectEqual(@as(u21, 'C'), (try paint.cell(4, 40)).codepoint);
+}
+
+test "subagent mention list: agent rows name the agent without the @ that picking it inserts, the parent row too" {
+    const alloc = std.testing.allocator;
+    var line: std.ArrayList(u8) = .empty;
+    defer line.deinit(alloc);
+    const rows = [_]mention_picker.AgentRow{
+        .{ .child_id = "c1", .mention = "reviewer", .relation = .sibling, .state = "idle" },
+        .{ .child_id = "root", .mention = "parent", .relation = .parent, .state = "working" },
+    };
+    var paint = try paintMentionListForTest(60, .{ .agents_before = &rows }, false);
+    defer paint.deinit();
+    try paint.text(3, &line);
+    try std.testing.expectEqualStrings("    ∴ reviewer  agent  idle", line.items);
+    try paint.text(4, &line);
+    try std.testing.expectEqualStrings("    ∴ parent    agent  working", line.items);
+    try std.testing.expect(paint.colOf(3, '@') == null and paint.colOf(4, '@') == null);
+}
+
+test "subagent mention list: a narrow list cuts agent rows at the edge, never half a wide character, and leaks no style" {
+    const alloc = std.testing.allocator;
+    var line: std.ArrayList(u8) = .empty;
+    defer line.deinit(alloc);
+    {
+        // Too narrow to indent, and the agent row up to its state would be
+        // cut under the `@`: the list moves left until it fits, tabs and
+        // results together, one blank row below the tabs.
+        var paint = try paintMentionListForTest(26, .{ .agents_before = mention_test_agents[0..1], .agent_selected = 0 }, false);
+        defer paint.deinit();
+        try paint.text(1, &line);
+        try std.testing.expectEqualStrings("[All]  Agents  Files", line.items);
+        try paint.text(2, &line);
+        try std.testing.expectEqualStrings("", line.items);
+        try paint.text(3, &line);
+        try std.testing.expectEqualStrings("∴ reviewer  agent  working", line.items);
+        // Nothing wrapped onto the next row, which is the first file.
+        try paint.text(4, &line);
+        try std.testing.expectEqualStrings("notes.md", line.items);
+        try expectDimCell(try paint.cell(4, 1), false);
+    }
+    {
+        // "Check " ends at column 39, and 漢 would need 40 and 41.
+        var paint = try paintMentionListForTest(40, .{ .agents_before = mention_test_agents[1..2] }, false);
+        defer paint.deinit();
+        try paint.text(3, &line);
+        try std.testing.expectEqualStrings("  ∴ 評価  agent  needs approval  Check", line.items);
+    }
 }
 
 test "transcript viewer footer is its keys alone on one row" {
@@ -1999,8 +2451,10 @@ fn expectGenericPickerSelectionAtRow(
     defer frame.deinit(alloc);
 
     const selected_row = frame_plan.paint.footer.picker_start + relative_row;
+    // The `@` list marks its selection bright and bold with no fill, as the
+    // model list does.
     const selected_style = switch (kind) {
-        .model_stage => ui_render.selected_completion_style,
+        .model_stage, .file => ui_render.selected_completion_style,
         else => ui_render.approval_button_inactive_style,
     };
     var saw_selected_bottom = false;
@@ -2024,7 +2478,9 @@ test "footer generic picker selection reaches bottom before scrolling" {
 
 test "footer generic picker selection moves up before reverse scrolling" {
     try expectGenericPickerSelectionAtRow(.model_stage, 5, 1, 4);
-    try expectGenericPickerSelectionAtRow(.file, 5, 1, 4);
+    // The `@` list's tabs and the blank row under them take its first two
+    // rows, so four file rows show 1 to 4 and file 3 sits on the third.
+    try expectGenericPickerSelectionAtRow(.file, 3, 1, 4);
 }
 
 /// The screen for a menu footer test at `cols` columns.

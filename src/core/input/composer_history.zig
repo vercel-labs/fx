@@ -26,6 +26,8 @@ pub const EntryView = struct {
     images: []const types.ImageAttachment,
     image_tokens: []const entity_spans.ImageTokenSpan,
     skill_tokens: []const registered_entities.SkillTokenSpan,
+    /// The subagent mentions picked in `text`.
+    agent_tokens: []const registered_entities.AgentTokenSpan = &.{},
 };
 
 pub const ActiveComposer = struct {
@@ -67,6 +69,8 @@ const Snapshot = struct {
     images: std.ArrayList(types.ImageAttachment) = .empty,
     image_tokens: std.ArrayList(entity_spans.ImageTokenSpan) = .empty,
     skill_tokens: std.ArrayList(registered_entities.SkillTokenSpan) = .empty,
+    /// The agent mentions the prompt held, at their places in `text`. Owned.
+    agent_tokens: std.ArrayList(registered_entities.AgentTokenSpan) = .empty,
     owns_image_snapshots: bool = false,
 
     fn view(self: *const Snapshot) EntryView {
@@ -76,6 +80,7 @@ const Snapshot = struct {
             .images = self.images.items,
             .image_tokens = self.image_tokens.items,
             .skill_tokens = self.skill_tokens.items,
+            .agent_tokens = self.agent_tokens.items,
         };
     }
 
@@ -139,6 +144,7 @@ const Snapshot = struct {
             alloc.free(token.path);
         }
         self.skill_tokens.deinit(alloc);
+        registered_entities.freeAgentTokenList(alloc, &self.agent_tokens);
         self.* = .{};
     }
 
@@ -195,7 +201,7 @@ const Snapshot = struct {
         first_image_id: usize,
     ) !Snapshot {
         if (self.images.items.len == 0) {
-            return initCopy(
+            var copy = try initCopy(
                 alloc,
                 self.text.items,
                 self.pasted_blocks.items,
@@ -203,6 +209,9 @@ const Snapshot = struct {
                 self.image_tokens.items,
                 self.skill_tokens.items,
             );
+            errdefer copy.deinit(alloc);
+            copy.agent_tokens = try registered_entities.dupeAgentTokens(alloc, self.agent_tokens.items);
+            return copy;
         }
         if (self.images.items.len != self.image_tokens.items.len) {
             return error.InvalidPromptHistorySnapshot;
@@ -321,6 +330,26 @@ const Snapshot = struct {
                 .owns_trailing_separator = token.owns_trailing_separator,
             });
         }
+
+        // Recalled images get new placeholders, which move the text after
+        // them; each agent mention moves with its text.
+        var moved_agents = try registered_entities.dupeAgentTokens(alloc, self.agent_tokens.items);
+        errdefer registered_entities.freeAgentTokenList(alloc, &moved_agents);
+        for (moved_agents.items) |*token| {
+            token.raw_start = image_attachments.projectOffsetThroughPlaceholderRewrite(
+                self.image_tokens.items,
+                prepared.image_tokens.items,
+                self.text.items.len,
+                token.raw_start,
+            ) orelse return error.InvalidPromptHistorySnapshot;
+            token.raw_end = image_attachments.projectOffsetThroughPlaceholderRewrite(
+                self.image_tokens.items,
+                prepared.image_tokens.items,
+                self.text.items.len,
+                token.raw_end,
+            ) orelse return error.InvalidPromptHistorySnapshot;
+        }
+        prepared.agent_tokens = moved_agents;
         return prepared;
     }
 
@@ -407,6 +436,18 @@ pub const State = struct {
             var oldest = self.entries.orderedRemove(0);
             oldest.deinit(alloc);
         }
+    }
+
+    /// Gives the newest entry the agent mentions of the prompt it records,
+    /// whose places in its text are `tokens`' own. Changes nothing on error.
+    pub fn attachAgentTokensToNewest(self: *State, alloc: Allocator, text: []const u8, tokens: []const registered_entities.AgentTokenSpan) Allocator.Error!void {
+        if (tokens.len == 0 or self.entries.items.len == 0) return;
+        const newest = &self.entries.items[self.entries.items.len - 1];
+        if (!std.mem.eql(u8, newest.text.items, text)) return;
+        var copies = try registered_entities.dupeAgentTokens(alloc, tokens);
+        registered_entities.freeAgentTokenList(alloc, &newest.agent_tokens);
+        newest.agent_tokens = copies;
+        copies = .empty;
     }
 
     /// Transfers ownership of the image snapshot files to the newest entry
@@ -566,7 +607,7 @@ pub const State = struct {
             ),
             .draft => blk: {
                 const draft = self.draft orelse return error.InvalidComposerHistoryState;
-                break :blk try Snapshot.initCopy(
+                var copy = try Snapshot.initCopy(
                     alloc,
                     draft.text.items,
                     draft.pasted_blocks.items,
@@ -574,6 +615,9 @@ pub const State = struct {
                     draft.image_tokens.items,
                     draft.skill_tokens.items,
                 );
+                errdefer copy.deinit(alloc);
+                copy.agent_tokens = try registered_entities.dupeAgentTokens(alloc, draft.agent_tokens.items);
+                break :blk copy;
             },
         };
         defer prepared.deinit(alloc);
@@ -611,6 +655,7 @@ pub const State = struct {
                 active.entities.image_tokens.items,
                 active.entities.skill_tokens.items,
             );
+            captured_draft.?.agent_tokens = try registered_entities.dupeAgentTokens(alloc, active.entities.agent_tokens.items);
         }
 
         replaceActiveComposer(alloc, active, &prepared);
@@ -680,6 +725,7 @@ fn replaceActiveComposer(
         &prepared.image_tokens,
         &prepared.skill_tokens,
     );
+    active.entities.adoptAgentTokens(alloc, &prepared.agent_tokens);
     previous_text.deinit(alloc);
 
     active.picker.resetFilePickerIndex();

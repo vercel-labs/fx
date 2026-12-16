@@ -40,6 +40,23 @@ pub const State = struct {
         self.insertion.picker.resetActiveCompletionIndex();
         self.insertion.input_limit_rejection.* = input_limit_rejection.clear();
     }
+
+    /// Binds a picked `@` agent row as one `@name` unit, with the same
+    /// transient cleanup as a skill token.
+    pub fn bindAgentToken(
+        self: State,
+        alloc: Allocator,
+        replace_start: usize,
+        replace_end: usize,
+        pick: registered_entities.AgentPick,
+    ) registered_entities.BindError!void {
+        try self.insertion.entities.bindAgentToken(alloc, self.insertion.edit, replace_start, replace_end, pick);
+        self.insertion.history.reset(alloc);
+        self.insertion.vertical_navigation.reset();
+        self.insertion.picker.reconcileInlinePickerAfterEdit(self.insertion.edit);
+        self.insertion.picker.resetActiveCompletionIndex();
+        self.insertion.input_limit_rejection.* = input_limit_rejection.clear();
+    }
 };
 
 const Fixture = struct {

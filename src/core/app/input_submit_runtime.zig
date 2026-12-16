@@ -4,6 +4,7 @@ const runtime_profile = @import("../hosts/runtime_profile.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const paste_blocks = @import("../input/pasted_blocks.zig");
 const registered_entities = @import("../input/registered_entities.zig");
+const agent_mentions = @import("../agent_mentions/agent_mentions.zig");
 const image_attachments = @import("../images/image_attachments.zig");
 const command_specs = @import("../slash_commands/command_specs.zig");
 const io_mod = @import("../shared/io.zig");
@@ -887,7 +888,10 @@ pub fn SubmitRuntime(comptime App: type) type {
         fn recordDraftAccepted(agent: *AppAgent, draft: *PendingPromptDraft) void {
             if (comptime !agents.hasAgentField(App, "worker")) return;
             if (comptime !@hasDecl(@TypeOf(agent.worker), "acceptUserInput")) return;
-            draft.input_id = agent.worker.acceptUserInput(draft.turn_id, draft.prompt, draft.images);
+            draft.input_id = if (comptime @hasDecl(@TypeOf(agent.worker), "acceptMentionedUserInput"))
+                agent.worker.acceptMentionedUserInput(draft.turn_id, draft.prompt, draft.images, draft.agent_refs)
+            else
+                agent.worker.acceptUserInput(draft.turn_id, draft.prompt, draft.images);
         }
 
         /// The draft leaves before the worker took it, so its record leaves the session log too, and no resume
@@ -1246,6 +1250,27 @@ pub fn SubmitRuntime(comptime App: type) type {
                 image_occurrences.items,
             );
             defer if (display_skill_tokens.len > 0) app.alloc.free(display_skill_tokens);
+            // Each picked mention whose text is still whole goes with the
+            // prompt, at its place in the text sent; typed or pasted `@name`
+            // text is plain (R4.4).
+            var raw_ref_storage: [agent_mentions.max_refs_per_prompt]agent_mentions.AgentRef = undefined;
+            const raw_refs = app.input_runtime.entities.agentRefsFor(
+                app.input_runtime.edit_state.input.items,
+                completion_rt.mentionOrigin(agents.screenAgentOf(app)),
+                &raw_ref_storage,
+            );
+            var agent_ref_storage: [agent_mentions.max_refs_per_prompt]agent_mentions.AgentRef = undefined;
+            const agent_refs = projectAgentRefsForSubmit(
+                app.input_runtime.edit_state.input.items,
+                expanded.text,
+                effective_text,
+                visual_text.text,
+                app.input_runtime.entities.pasted_blocks.items,
+                raw_refs,
+                extracted.edits,
+                image_occurrences.items,
+                &agent_ref_storage,
+            );
             var history_projection: ?ComposerHistoryProjection = if (composerHistoryEnabled(app))
                 try prepareComposerHistoryProjection(
                     app,
@@ -1269,14 +1294,16 @@ pub fn SubmitRuntime(comptime App: type) type {
                     agents.screenAgentOf(app),
                     visual_text.text,
                     display_skill_tokens,
+                    agent_refs,
                     images,
                 )
             else
-                try enqueuePromptForSubmit(
+                try enqueueMentionedPromptForSubmit(
                     app,
                     agents.screenAgentOf(app),
                     visual_text.text,
                     display_skill_tokens,
+                    agent_refs,
                 );
             if (try composerKeepsPrompt(app, admission)) return;
             if (own_turn) app.openSubagentTurnWork(admittedTurnId(agents.screenAgentOf(app), admission));
@@ -1290,6 +1317,7 @@ pub fn SubmitRuntime(comptime App: type) type {
                         max_prompt_history,
                         projection,
                     );
+                    recordAgentMentionsInHistory(app, agents.screenAgentOf(app), projection.input, visual_text.text, agent_refs);
                 }
             }
             if (admission == .enqueued and !has_images_for_submit and visual_text.text.len > 0) {
@@ -1693,11 +1721,49 @@ pub fn SubmitRuntime(comptime App: type) type {
             return command_specs.resolveSlashSubmission(app.slashRegistry(), text, completion_rt.slashCompletionIndex(app, agent));
         }
 
+        /// Recall brings back the agent mentions of the prompt just recorded,
+        /// at their places in the text the history keeps: the composer's own
+        /// when it keeps pasted blocks folded, or the text sent, where
+        /// `sent_refs` are.
+        fn recordAgentMentionsInHistory(
+            app: *App,
+            agent: *AppAgent,
+            recorded_text: []const u8,
+            sent_text: []const u8,
+            sent_refs: []const agent_mentions.AgentRef,
+        ) void {
+            const entities = &app.input_runtime.entities;
+            if (std.mem.eql(u8, recorded_text, app.input_runtime.edit_state.input.items)) {
+                if (entities.agent_tokens.items.len == 0) return;
+                app.input_runtime.composer_history.attachAgentTokensToNewest(app.alloc, recorded_text, entities.agent_tokens.items) catch |err| {
+                    debug_trace.logf("input", "agent mentions left out of history count={d} err={s}", .{ entities.agent_tokens.items.len, @errorName(err) });
+                };
+                return;
+            }
+            if (sent_refs.len == 0 or !std.mem.eql(u8, recorded_text, sent_text)) return;
+            var tokens: [agent_mentions.max_refs_per_prompt]registered_entities.AgentTokenSpan = undefined;
+            const origin = completion_rt.mentionOrigin(agent);
+            for (sent_refs, tokens[0..sent_refs.len]) |ref, *token| token.* = registered_entities.AgentTokenSpan.at(ref, origin);
+            app.input_runtime.composer_history.attachAgentTokensToNewest(app.alloc, recorded_text, tokens[0..sent_refs.len]) catch |err| {
+                debug_trace.logf("input", "agent mentions left out of history count={d} err={s}", .{ sent_refs.len, @errorName(err) });
+            };
+        }
+
         fn enqueuePromptForSubmit(
             app: *App,
             agent: *AppAgent,
             prompt: []const u8,
             skill_tokens: []const registered_entities.SkillTokenSpan,
+        ) !PromptAdmission {
+            return enqueueMentionedPromptForSubmit(app, agent, prompt, skill_tokens, &.{});
+        }
+
+        fn enqueueMentionedPromptForSubmit(
+            app: *App,
+            agent: *AppAgent,
+            prompt: []const u8,
+            skill_tokens: []const registered_entities.SkillTokenSpan,
+            agent_refs: []const agent_mentions.AgentRef,
         ) !PromptAdmission {
             // Sending a prompt starts a reload of an MCP config changed
             // outside this session, then clears the MCP notices the user has
@@ -1710,14 +1776,16 @@ pub fn SubmitRuntime(comptime App: type) type {
             // The first prompt starts the MCP servers whose tool names fx
             // holds none of; a launch starts none.
             if (comptime @hasField(App, "mcp") and @hasDecl(@FieldType(App, "mcp"), "noteFirstUse")) app.mcp.noteFirstUse();
-            switch (try installPendingSubmission(app, agent, prompt, skill_tokens)) {
+            switch (try installMentionedPendingSubmission(app, agent, prompt, skill_tokens, agent_refs)) {
                 .installed => return .pending,
                 .held => return .held,
                 .held_list_full => return .held_list_full,
                 .unavailable => {},
             }
             if (!try preflightQueuedPrompt(app, agent)) return .rejected;
-            const accepted = if (comptime @hasDecl(App, "enqueuePromptWithSkillBindings"))
+            const accepted = if (comptime @hasDecl(App, "enqueuePromptWithMentions"))
+                try App.enqueuePromptWithMentions(app, agent, prompt, skill_tokens, agent_refs)
+            else if (comptime @hasDecl(App, "enqueuePromptWithSkillBindings"))
                 try App.enqueuePromptWithSkillBindings(app, agent, prompt, skill_tokens)
             else
                 try App.enqueuePrompt(app, prompt);
@@ -1731,6 +1799,16 @@ pub fn SubmitRuntime(comptime App: type) type {
             prompt: []const u8,
             skill_tokens: []const registered_entities.SkillTokenSpan,
         ) !PendingInstall {
+            return installMentionedPendingSubmission(app, agent, prompt, skill_tokens, &.{});
+        }
+
+        fn installMentionedPendingSubmission(
+            app: *App,
+            agent: *AppAgent,
+            prompt: []const u8,
+            skill_tokens: []const registered_entities.SkillTokenSpan,
+            agent_refs: []const agent_mentions.AgentRef,
+        ) !PendingInstall {
             if (comptime !agents.hasAgentField(App, "submission") or
                 !agents.hasAgentField(App, "worker") or
                 !@hasDecl(@TypeOf(agent.worker), "tryHoldTurnStart") or
@@ -1742,7 +1820,7 @@ pub fn SubmitRuntime(comptime App: type) type {
             if (agent.submission.pending) |waiting| {
                 // A queued prompt is the worker's, so a new one queues behind it.
                 if (waiting.phase == .queued) return .unavailable;
-                return holdBehindPending(app, agent, waiting, prompt, skill_tokens);
+                return holdBehindPending(app, agent, waiting, prompt, skill_tokens, agent_refs);
             }
             if (comptime agents.hasAgentField(App, "stream")) {
                 if (agent.stream.active) return .unavailable;
@@ -1767,6 +1845,8 @@ pub fn SubmitRuntime(comptime App: type) type {
                 agent.pending_images.items,
                 skill_tokens,
             );
+            errdefer draft.deinit(app.alloc);
+            draft.agent_refs = try agent_mentions.dupeRefs(app.alloc, agent_refs);
             recordDraftAccepted(agent, &draft);
             agent.submission.pending = PendingSubmission.init(draft);
             // Taken here, before the composer empties, which forgets the draft refresh.
@@ -1799,6 +1879,7 @@ pub fn SubmitRuntime(comptime App: type) type {
             waiting: PendingSubmission,
             prompt: []const u8,
             skill_tokens: []const registered_entities.SkillTokenSpan,
+            agent_refs: []const agent_mentions.AgentRef,
         ) !PendingInstall {
             const held = &agent.submission.held;
             if (held.items.len >= submission_state.held_prompt_cap) {
@@ -1813,6 +1894,8 @@ pub fn SubmitRuntime(comptime App: type) type {
                 agent.pending_images.items,
                 skill_tokens,
             );
+            errdefer draft.deinit(app.alloc);
+            draft.agent_refs = try agent_mentions.dupeRefs(app.alloc, agent_refs);
             recordDraftAccepted(agent, &draft);
             held.appendAssumeCapacity(draft);
             app.shell.render_requests.request(.transcript);
@@ -1858,6 +1941,7 @@ pub fn SubmitRuntime(comptime App: type) type {
             agent: *AppAgent,
             prompt: []const u8,
             skill_tokens: []const registered_entities.SkillTokenSpan,
+            agent_refs: []const agent_mentions.AgentRef,
             staged_images: *std.ArrayList(types.ImageAttachment),
         ) !PromptAdmission {
             const original_images = agent.pending_images;
@@ -1868,11 +1952,12 @@ pub fn SubmitRuntime(comptime App: type) type {
                 agent.pending_images = original_images;
             }
 
-            const admission = try enqueuePromptForSubmit(
+            const admission = try enqueueMentionedPromptForSubmit(
                 app,
                 agent,
                 prompt,
                 skill_tokens,
+                agent_refs,
             );
             if (admission.refused()) {
                 staged_images.* = agent.pending_images;
@@ -2560,6 +2645,37 @@ pub fn SubmitRuntime(comptime App: type) type {
                 return &.{};
             }
             return try projected.toOwnedSlice(alloc);
+        }
+
+        /// `refs`, at their places in the composer's text, moved to their
+        /// places in the text sent: through pasted blocks expanded, inline
+        /// images taken out, and image placeholders renumbered. A mention
+        /// whose text does not survive as `@name` is left out. Writes into
+        /// `out`; the refs borrow the composer's storage.
+        fn projectAgentRefsForSubmit(
+            raw_input: []const u8,
+            expanded_text: []const u8,
+            effective_text: []const u8,
+            final_text: []const u8,
+            pasted_blocks: []const paste_blocks.PastedBlock,
+            refs: []const agent_mentions.AgentRef,
+            edits: []const image_attachments.InlineImageEdit,
+            image_occurrences: []const ImageOccurrence,
+            out: *[agent_mentions.max_refs_per_prompt]agent_mentions.AgentRef,
+        ) []const agent_mentions.AgentRef {
+            var count: usize = 0;
+            for (refs) |ref| {
+                const span: Span = .{ .start = ref.at, .end = ref.at + 1 + ref.name.len };
+                const expanded = projectSpanThroughPasteExpansion(raw_input, pasted_blocks, span) orelse continue;
+                const inline_span = project_inline_span(expanded_text.len, expanded, edits) orelse continue;
+                const final_span = projectSpanThroughSubmittedImages(effective_text, image_occurrences, inline_span) orelse continue;
+                var moved = ref;
+                moved.at = final_span.start;
+                if (final_span.end != final_span.start + 1 + ref.name.len or !moved.readsIn(final_text)) continue;
+                out[count] = moved;
+                count += 1;
+            }
+            return out[0..count];
         }
 
         fn projectSpanThroughPasteExpansion(

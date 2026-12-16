@@ -4,6 +4,7 @@ const agents = @import("../agents/agents.zig");
 const session_sink = @import("../session/session_sink.zig");
 const session_callbacks = @import("../agent/runtime/session_callbacks.zig");
 const app_agents_runtime = @import("app_agents_runtime.zig");
+const agent_mentions = @import("../agent_mentions/agent_mentions.zig");
 const composer_menu = @import("composer_menu.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const config_runtime = @import("../config/config_runtime.zig");
@@ -460,6 +461,7 @@ pub fn Bindings(comptime App: type) type {
                     null,
                 .finalize_turn = agentFinalizeTurn,
                 .take_steering_boundary = if (comptime @hasDecl(@TypeOf(agent.worker), "takeSteeringBoundary")) agentTakeSteeringBoundary else null,
+                .resolve_agent_mentions = if (comptime @hasField(App, "child_agents") and @hasField(App, "permission_state")) agentResolveAgentMentions else null,
                 .admit_model_request = if (comptime @hasDecl(@TypeOf(agent.worker), "admitModelRequest")) agentAdmitModelRequest else null,
                 .deliver_model_request = if (comptime @hasDecl(@TypeOf(agent.worker), "deliverModelRequest")) agentDeliverModelRequest else null,
                 .withdraw_model_request = if (comptime @hasDecl(@TypeOf(agent.worker), "withdrawModelRequest")) agentWithdrawModelRequest else null,
@@ -1045,6 +1047,11 @@ pub fn Bindings(comptime App: type) type {
             });
         }
 
+        fn agentResolveAgentMentions(ctx: *anyopaque, refs: []const agent_mentions.AgentRef, statuses: []agent_mentions.Status) void {
+            const agent: *AppAgent = @ptrCast(@alignCast(ctx));
+            app_agents_runtime.Runtime(App).resolveAgentMentions(appOf(agent), agent, refs, statuses);
+        }
+
         /// While the hand-off holds a report or message for this agent, waits on
         /// the worker's condition until the main loop has given it to the
         /// worker, at most `bound_ms` in all. Holds no lock between the peek
@@ -1116,7 +1123,12 @@ pub fn Bindings(comptime App: type) type {
             if (owned.len == 0) return &.{};
             defer worker_runtime.freeSteeringMessages(std.heap.c_allocator, owned);
             const result = try arena.alloc(worker_runtime.SteeringMessage, owned.len);
-            for (owned, result) |message, *dest| dest.* = .{ .text = try arena.dupe(u8, message.text), .author = message.author, .input_id = message.input_id };
+            for (owned, result) |message, *dest| dest.* = .{
+                .text = try arena.dupe(u8, message.text),
+                .author = message.author,
+                .input_id = message.input_id,
+                .agent_refs = try agent_mentions.dupeRefs(arena, message.agent_refs),
+            };
             return result;
         }
 

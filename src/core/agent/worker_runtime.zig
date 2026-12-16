@@ -24,6 +24,7 @@ const session_codec = @import("../session/session_codec.zig");
 const TurnMarks = @import("../session/turn_marks.zig").TurnMarks;
 const continuation = @import("../continuation/continuation.zig");
 const skill_contract = @import("../skills/skill_contract.zig");
+const agent_mentions = @import("../agent_mentions/agent_mentions.zig");
 const tool_result_limits = @import("../tooling/tool_result_limits.zig");
 const compactor = @import("../compactor/compactor.zig");
 const command_output_content = @import("../tooling/command_output_content.zig");
@@ -350,6 +351,13 @@ pub const SteeringMessage = struct {
     text: []u8,
     author: MessageAuthor = .user,
     input_id: ?u64 = null,
+    /// The subagents the steer mentions, which the turn resolves by id after
+    /// the take, outside `worker_mutex`. In the result allocator.
+    agent_refs: []const agent_mentions.AgentRef = &.{},
+    /// The note that says whether each of `agent_refs` is still open, which
+    /// the turn builds after the take and adds before the steer. Null until
+    /// then, and for a steer without mentions. In the turn's arena.
+    mention_note: ?[]const u8 = null,
 };
 
 /// Host persistence callbacks for crash-safe accepted user inputs.
@@ -359,6 +367,10 @@ pub const AcceptedInputHooks = struct {
     ctx: *anyopaque,
     record_accepted: *const fn (ctx: *anyopaque, text: []const u8, images: []const types.ImageAttachment) ?u64,
     record_withdrawn: *const fn (ctx: *anyopaque, input_id: u64) void,
+    /// As `record_accepted`, also keeping the prompt's subagent mentions, so a
+    /// restore binds the same text again. Without it, a prompt with mentions
+    /// is kept as its text alone.
+    record_accepted_with_mentions: ?*const fn (ctx: *anyopaque, text: []const u8, images: []const types.ImageAttachment, mentions: []const agent_mentions.AgentRef) ?u64 = null,
 };
 
 /// Frees boundary messages and the slice, all from `alloc`.
@@ -367,7 +379,10 @@ fn typedLineDropped(turn_id: u64, text: []const u8) void {
 }
 
 pub fn freeSteeringMessages(alloc: std.mem.Allocator, messages: []SteeringMessage) void {
-    for (messages) |message| alloc.free(message.text);
+    for (messages) |message| {
+        alloc.free(message.text);
+        agent_mentions.freeRefs(alloc, message.agent_refs);
+    }
     alloc.free(messages);
 }
 
@@ -484,6 +499,12 @@ pub const QueuedPrompt = struct {
     grants: []types.PermissionGrant,
     skill_bindings: []SkillBinding = &.{},
     skill_display_spans: []SkillDisplaySpan = &.{},
+    /// The subagents the prompt mentions, picked in the composer. Unlike a
+    /// skill binding, they leave steering eligibility alone, so a mentioned
+    /// prompt joins a running turn as a plain one does
+    /// (`tests/tla/subagent_mention/SubagentMention.tla` MentionKeepsSteering).
+    /// Owned.
+    agent_refs: []const agent_mentions.AgentRef = &.{},
     context_snapshot: context_contract.GatheredContextSnapshot = .{},
     /// The files this turn's attachments name by workspace path, and the
     /// sources that were no files. The runtime delivers their folders' rules
@@ -2692,7 +2713,7 @@ pub const WorkerRuntime = struct {
             queued.resumed.checkpoint == null and
             queued.resumed.request == null)
         {
-            recorded_here = recordAcceptedUserInput(accepted_hooks, queued.turn_id, queued.prompt, queued.images);
+            recorded_here = recordAcceptedUserInput(accepted_hooks, queued.turn_id, queued.prompt, queued.images, queued.agent_refs);
             queued.input_id = recorded_here;
         }
 
@@ -2792,13 +2813,18 @@ pub const WorkerRuntime = struct {
         turn_id: u64,
         text: []const u8,
         images: []const types.ImageAttachment,
+        mentions: []const agent_mentions.AgentRef,
     ) ?u64 {
         if (comptime !runtime_profile.host.durable_sessions) return null;
         const hooks = accepted_hooks orelse {
             debug_trace.eventf("worker", "accepted_input_unrecorded", .{ .turn_id = turn_id }, "kind=user bytes={d} reason=no_hook", .{text.len});
             return null;
         };
-        return hooks.record_accepted(hooks.ctx, text, images) orelse {
+        const recorded = if (mentions.len > 0 and hooks.record_accepted_with_mentions != null)
+            hooks.record_accepted_with_mentions.?(hooks.ctx, text, images, mentions)
+        else
+            hooks.record_accepted(hooks.ctx, text, images);
+        return recorded orelse {
             debug_trace.eventf("worker", "accepted_input_unrecorded", .{ .turn_id = turn_id }, "kind=user bytes={d} reason=record_failed", .{text.len});
             return null;
         };
@@ -2809,11 +2835,22 @@ pub const WorkerRuntime = struct {
     /// it (R3.4). The caller keeps the id with the prompt, hands it on in `QueuedPrompt.input_id` so the prompt
     /// gets no second record, and withdraws it if the prompt leaves first (`withdrawAcceptedInput`).
     pub fn acceptUserInput(self: *WorkerRuntime, turn_id: u64, text: []const u8, images: []const types.ImageAttachment) ?u64 {
+        return self.acceptMentionedUserInput(turn_id, text, images, &.{});
+    }
+
+    /// As `acceptUserInput`, also keeping the prompt's subagent mentions.
+    pub fn acceptMentionedUserInput(
+        self: *WorkerRuntime,
+        turn_id: u64,
+        text: []const u8,
+        images: []const types.ImageAttachment,
+        mentions: []const agent_mentions.AgentRef,
+    ) ?u64 {
         if (comptime !runtime_profile.host.durable_sessions) return null;
         self.worker_mutex.lockUncancelable(io_mod.getIo());
         const hooks = self.accepted_input_hooks;
         self.worker_mutex.unlock(io_mod.getIo());
-        return recordAcceptedUserInput(hooks, turn_id, text, images);
+        return recordAcceptedUserInput(hooks, turn_id, text, images, mentions);
     }
 
     /// Withdraws a record `acceptUserInput` wrote, for a prompt that left before this worker took it.
@@ -3175,7 +3212,10 @@ pub const WorkerRuntime = struct {
         const messages = try result_alloc.alloc(SteeringMessage, steering_count);
         var copied: usize = 0;
         errdefer {
-            for (messages[0..copied]) |message| result_alloc.free(message.text);
+            for (messages[0..copied]) |message| {
+                result_alloc.free(message.text);
+                agent_mentions.freeRefs(result_alloc, message.agent_refs);
+            }
             result_alloc.free(messages);
         }
         const events = try alloc.alloc(WorkerEvent, steering_count);
@@ -3186,7 +3226,9 @@ pub const WorkerRuntime = struct {
         }
         for (self.queued_prompts.items) |prompt| {
             if (prompt.delivery.activeTurnId() != turn_id) continue;
-            messages[copied] = .{ .text = try result_alloc.dupe(u8, prompt.prompt), .author = prompt.author, .input_id = prompt.input_id };
+            const steer_text = try result_alloc.dupe(u8, prompt.prompt);
+            errdefer result_alloc.free(steer_text);
+            messages[copied] = .{ .text = steer_text, .author = prompt.author, .input_id = prompt.input_id, .agent_refs = try agent_mentions.dupeRefs(result_alloc, prompt.agent_refs) };
             copied += 1;
             // Every steer the turn takes gets its card, a parent's too, so the screen shows what the model read.
             const text = try alloc.dupe(u8, prompt.prompt);
@@ -4523,8 +4565,9 @@ pub const WorkerRuntime = struct {
     }
 
     /// Whether every queued item comes back after an upgrade's restart: a
-    /// user prompt the session log keeps (`input_id`), with no image or skill
-    /// binding, which the exit's cleanup and the restore do not carry. A queued
+    /// user prompt the session log keeps (`input_id`), with no image, skill
+    /// binding, or agent mention, which the exit's cleanup and the restore do
+    /// not carry. A queued
     /// compaction or another agent's message does not come back.
     pub fn queuedWorkSurvivesRestart(self: *WorkerRuntime) bool {
         self.worker_mutex.lockUncancelable(io_mod.getIo());
@@ -4533,7 +4576,7 @@ pub const WorkerRuntime = struct {
         for (self.queued_prompts.items) |queued| {
             if (comptime !runtime_profile.host.durable_sessions) return false;
             if (queued.author != .user or queued.input_id == null) return false;
-            if (queued.images.len > 0 or queued.skill_bindings.len > 0) return false;
+            if (queued.images.len > 0 or queued.skill_bindings.len > 0 or queued.agent_refs.len > 0) return false;
         }
         return true;
     }
@@ -6179,6 +6222,7 @@ pub fn freeQueuedPrompt(alloc: std.mem.Allocator, prompt: QueuedPrompt) void {
     types.freePermissionGrantSlice(alloc, prompt.grants);
     freeSkillBindings(alloc, prompt.skill_bindings);
     freeSkillDisplaySpans(alloc, prompt.skill_display_spans);
+    agent_mentions.freeRefs(alloc, prompt.agent_refs);
     var context_snapshot = prompt.context_snapshot;
     context_snapshot.deinit(alloc);
     for (prompt.snapshot_file_ownerships) |ownership| ownership.release();
@@ -16449,4 +16493,41 @@ test "a later turn began after an earlier turn, and after no turn never" {
     // (`tests/tla/turn_cancel/TurnCancel.tla` HeldNoticesSettle).
     try std.testing.expect(!worker.laterTurnBegan(0));
     worker.finishProcessing();
+}
+
+fn mentionRefs(alloc: std.mem.Allocator) ![]const agent_mentions.AgentRef {
+    return agent_mentions.dupeRefs(alloc, &.{.{ .child_id = "c1", .name = "reviewer", .relation = .child }});
+}
+
+test "subagent mention prompt sent mid-turn joins the turn with its reference" {
+    const alloc = std.testing.allocator;
+    var runtime = WorkerRuntime{};
+    defer runtime.deinit(alloc);
+    try std.testing.expect(runtime.beginDirectProcessing(41));
+    var prompt = try makePrompt(alloc, "compare with @reviewer", "model");
+    prompt.agent_refs = try mentionRefs(alloc);
+    try runtime.admitInteractivePrompt(alloc, prompt);
+    try std.testing.expectEqual(@as(u64, 0), runtime.handed_off_turn_id);
+    var output = std.heap.ArenaAllocator.init(alloc);
+    defer output.deinit();
+    const boundary = try runtime.takeSteeringBoundaryInto(alloc, output.allocator(), 41, .model);
+    try std.testing.expect(boundary == .continue_turn);
+    const taken = boundary.continue_turn[0];
+    try std.testing.expectEqualStrings("compare with @reviewer", taken.text);
+    try std.testing.expectEqual(@as(usize, 1), taken.agent_refs.len);
+    try std.testing.expectEqualStrings("c1", taken.agent_refs[0].child_id);
+    try std.testing.expectEqual(agent_mentions.Relation.child, taken.agent_refs[0].relation);
+    try std.testing.expectEqual(@as(usize, 0), runtime.queuedPromptCount());
+    runtime.finishProcessing();
+}
+
+test "subagent mention prompt queued for restart does not survive it, like a skill binding" {
+    const alloc = std.testing.allocator;
+    var runtime = WorkerRuntime{};
+    defer runtime.deinit(alloc);
+    var prompt = try makePrompt(alloc, "ask @reviewer", "model");
+    prompt.input_id = 7;
+    prompt.agent_refs = try mentionRefs(alloc);
+    try runtime.enqueuePrompt(alloc, prompt);
+    try std.testing.expect(!runtime.queuedWorkSurvivesRestart());
 }

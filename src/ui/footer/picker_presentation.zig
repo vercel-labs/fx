@@ -3,6 +3,7 @@ const auth_runtime = @import("../../core/auth/auth_runtime.zig");
 const credentials = @import("../../core/auth/credentials.zig");
 const login_flow = @import("../../core/auth/login_flow.zig");
 const picker_state = @import("../../core/input/picker_state.zig");
+const mention_picker = @import("../../core/input/mention_picker.zig");
 const command_specs = @import("../../core/slash_commands/command_specs.zig");
 const display_width = @import("../../core/shared/display_width.zig");
 const testing_allocator = @import("../../core/shared/testing_allocator.zig");
@@ -746,8 +747,9 @@ pub fn activeListPickerReservedRows(terminal_rows: u16, input_extra: u16, banner
 }
 
 /// The @ file picker grows past the list picker's six rows when the terminal
-/// has room, because the file a user wants is often just below row 6.
-const max_file_picker_rows: u16 = 10;
+/// has room, because the file a user wants is often just below row 6: to
+/// ten result rows under its tabs and the blank row below them.
+const max_file_picker_rows: u16 = 12;
 
 /// The @ file picker keeps the list picker's height, and grows up to
 /// `max_file_picker_rows` while at least five transcript rows stay visible
@@ -763,6 +765,205 @@ pub fn filePickerReservedRows(terminal_rows: u16, input_extra: u16, banner_rows:
 /// shown, takes the first row.
 pub fn filePickerItemRows(picker_rows: u16, has_status: bool) u16 {
     return picker_rows -| @intFromBool(has_status and picker_rows > 1);
+}
+
+/// What the `@` list draws beside its file rows: its tabs on top, and agent
+/// rows above and below the files.
+pub const MentionRows = struct {
+    agents_before: []const mention_picker.AgentRow = &.{},
+    agents_after: []const mention_picker.AgentRow = &.{},
+    /// The highlighted agent row's place across both, or null.
+    agent_selected: ?usize = null,
+    filter: mention_picker.Filter = .all,
+    /// What the agents filter says when it lists no rows.
+    agents_notice: ?[]const u8 = null,
+
+    /// The rows above the results: the tabs, when the list has a row for
+    /// them and one for a result, and under them one blank row, as the
+    /// sessions menu leaves under its header, when a result still fits.
+    pub fn headerRows(self: MentionRows, picker_rows: u16) u16 {
+        _ = self;
+        const tabs: u16 = @intFromBool(picker_rows > 1);
+        const gap: u16 = @intFromBool(picker_rows > 2);
+        return tabs + gap;
+    }
+
+    pub fn agentCount(self: MentionRows) usize {
+        return self.agents_before.len + self.agents_after.len;
+    }
+};
+
+/// File rows in an `@` list of `picker_rows` rows once its tabs, its status
+/// line, and its agent rows take theirs. The footer draws this many, and
+/// keyboard navigation scrolls the same window.
+pub fn mentionFileRows(picker_rows: u16, has_status: bool, mention: MentionRows) u16 {
+    const agent_rows: u16 = @intCast(@min(mention.agentCount(), picker_rows));
+    const content_rows = picker_rows -| mention.headerRows(picker_rows);
+    return content_rows -| @intFromBool(mentionShowsStatus(content_rows, has_status)) -| agent_rows;
+}
+
+/// Whether the `@` list shows its status line above its results: only when
+/// a result row is left beside it, so a list with room for one row keeps the
+/// result under `@` and hides the status.
+pub fn mentionShowsStatus(content_rows: u16, has_status: bool) bool {
+    return has_status and content_rows > 1;
+}
+
+/// Cells the `@` list's results sit in from its tabs, as the sessions menu
+/// indents its rows under its header.
+const mention_content_indent: u16 = 2;
+
+/// The fewest cells a result keeps once it is indented. Under this the
+/// indent goes first, so a narrow list keeps the room that tells long paths
+/// with one prefix apart (`keeps shared-prefix paths distinguishable at
+/// narrow widths` in `tests/e2e/tui-file-picker.test.ts`).
+const mention_indented_min_cells: u16 = 40;
+
+/// The column the `@` list's results start in: two cells right of the tabs
+/// at `start_col`, unless that leaves a result fewer than
+/// `mention_indented_min_cells` of a `width` column row, where they stay
+/// under the tabs.
+pub fn mentionContentCol(start_col: u16, width: u16) u16 {
+    if (start_col == 0 or start_col > width) return start_col;
+    const available = width - start_col + 1;
+    return if (available >= mention_content_indent + mention_indented_min_cells) start_col + mention_content_indent else start_col;
+}
+
+test "subagent mention list: results indent two cells only while each keeps forty" {
+    try std.testing.expectEqual(@as(u16, 5), mentionContentCol(3, 60));
+    try std.testing.expectEqual(@as(u16, 5), mentionContentCol(3, 44));
+    try std.testing.expectEqual(@as(u16, 3), mentionContentCol(3, 43));
+    try std.testing.expectEqual(@as(u16, 3), mentionContentCol(3, 8));
+    try std.testing.expectEqual(@as(u16, 9), mentionContentCol(9, 8));
+}
+
+/// Cells the `@` list's tabs take: `All  Agents  Files` with the active one
+/// in brackets.
+const mention_tabs_cells: usize = "All  Agents  Files".len + 2;
+
+/// The column the `@` list's tabs start in. Under `anchor`, the `@`, while
+/// every visible row fits; otherwise moved left so the widest fits, as
+/// `filePickerStartColumn` moves file rows, never past column 1. The
+/// widest counts the visible file rows in `items`, the `status` or notice
+/// row shown, and `agent_cells`, an agent row up to its state
+/// (`agentRowCells`); an agent's description is cut instead. The results'
+/// indent counts while they keep it (`mentionContentCol`).
+pub fn mentionStartColumn(anchor: u16, items: []const file_index.SearchResult, status: ?[]const u8, agent_cells: usize, has_tabs: bool, width: u16) u16 {
+    var widest: usize = agent_cells;
+    if (status) |text| widest = @max(widest, row_text.terminalSafeSingleLineWidth(text));
+    for (items) |item| widest = @max(widest, filePickerLabelWidth(item));
+    // Without its tabs, a list of one row draws its result under `@`, as
+    // `filePickerStartColumn` places file rows.
+    if (!has_tabs) return fitStartColumn(anchor, widest, width);
+    const indented = fitStartColumn(anchor, @max(mention_tabs_cells, widest + mention_content_indent), width);
+    if (mentionContentCol(indented, width) != indented) return indented;
+    return fitStartColumn(anchor, @max(mention_tabs_cells, widest), width);
+}
+
+fn fitStartColumn(anchor: u16, widest: usize, width: u16) u16 {
+    if (widest >= width) return 1;
+    return @intCast(@min(anchor, width - widest + 1));
+}
+
+/// The `@` list's tabs, as `/help` and `/settings` draw theirs: the active
+/// one bright and bold in brackets, the others dim, two spaces apart. Tab
+/// and Shift+Tab move between them.
+pub fn composeMentionTabsRow(alloc: Allocator, start_col: u16, filter: mention_picker.Filter, width: u16) !std.ArrayList(u8) {
+    var row: std.ArrayList(u8) = .empty;
+    errdefer row.deinit(alloc);
+    if (width == 0 or start_col == 0 or start_col > width) return row;
+    if (start_col > 1) try row_text.appendAbsoluteColumn(alloc, &row, start_col);
+    var tabs: std.ArrayList(u8) = .empty;
+    defer tabs.deinit(alloc);
+    for ([_]mention_picker.Filter{ .all, .agents, .files }, 0..) |tab, index| {
+        if (index > 0) try tabs.appendSlice(alloc, "  ");
+        const active = tab == filter;
+        try tabs.appendSlice(alloc, if (active) ui_render.selected_completion_style else ui_render.dim_style);
+        if (active) try tabs.append(alloc, '[');
+        try tabs.appendSlice(alloc, tab.label());
+        if (active) try tabs.append(alloc, ']');
+        try tabs.appendSlice(alloc, ui_render.reset_style);
+    }
+    try row_text.appendClipped(alloc, &row, tabs.items, width - (start_col - 1));
+    // A cut can leave a tab's style open; the next row must not draw in it.
+    try row.appendSlice(alloc, ui_render.reset_style);
+    return row;
+}
+
+/// The agent list's mark for an agent, drawn before each agent row of the
+/// `@` list. The agent list (Activity) draws the same mark.
+pub const agent_icon = "∴ ";
+const agent_kind_label = "agent";
+const agent_column_gap = 2;
+/// The widest the name column grows; a longer name ends in an ellipsis.
+const max_agent_name_cells = 32;
+
+/// Display cells of the `@` list's agent columns, shared by every agent row
+/// so the kind, state, and detail start in the same cells on each row.
+pub const AgentColumns = struct {
+    /// The agent's name, drawn without the `@` that picking it inserts.
+    name: usize = 0,
+    state: usize = 0,
+};
+
+/// The columns that fit every row in `groups`, measured as drawn: made
+/// terminal-safe, in display cells, wide and combining characters included.
+pub fn agentColumns(groups: []const []const mention_picker.AgentRow) AgentColumns {
+    var columns: AgentColumns = .{};
+    for (groups) |rows| for (rows) |agent| {
+        columns.name = @max(columns.name, @min(row_text.terminalSafeSingleLineWidth(agent.mention), max_agent_name_cells));
+        columns.state = @max(columns.state, row_text.terminalSafeSingleLineWidth(agent.state));
+    };
+    return columns;
+}
+
+/// One agent row of the `@` list: the agent mark, its name (`∴ reviewer`;
+/// picking the row still inserts `@reviewer`), the word
+/// `agent`, the agent list's word for its state, and what it is for, each
+/// made terminal-safe (R4.6), in `columns`, and cut at the edge. A selected
+/// row is bright and bold with no fill, as a selected file row is; an
+/// unselected row is dim, with its mark bold.
+pub fn composeAgentPickerOptionRow(alloc: Allocator, start_col: u16, agent: mention_picker.AgentRow, columns: AgentColumns, selected: bool, width: u16) !std.ArrayList(u8) {
+    var row: std.ArrayList(u8) = .empty;
+    errdefer row.deinit(alloc);
+    if (width == 0 or start_col == 0 or start_col > width) return row;
+    if (start_col > 1) try row_text.appendAbsoluteColumn(alloc, &row, start_col);
+    const style = if (selected) ui_render.selected_completion_style else ui_render.dim_style;
+
+    var line: std.ArrayList(u8) = .empty;
+    defer line.deinit(alloc);
+    try line.appendSlice(alloc, style);
+    try line.appendSlice(alloc, ui_render.bold_style);
+    try line.appendSlice(alloc, agent_icon);
+    try line.appendSlice(alloc, ui_render.reset_style);
+    const name_start = display_width.visibleWidth(agent_icon);
+    try line.appendSlice(alloc, style);
+    try row_text.appendTerminalSafeSingleLine(alloc, &line, agent.mention, columns.name);
+    try line.appendSlice(alloc, ui_render.reset_style);
+    const kind_start = name_start + columns.name + agent_column_gap;
+    try appendAgentCell(alloc, &line, kind_start, agent_kind_label, style);
+    const state_start = kind_start + agent_kind_label.len + agent_column_gap;
+    try appendAgentCell(alloc, &line, state_start, agent.state, style);
+    if (agent.purpose.len > 0) {
+        try appendAgentCell(alloc, &line, state_start + columns.state + agent_column_gap, agent.purpose, style);
+    }
+    try row_text.appendClipped(alloc, &row, line.items, width - (start_col - 1));
+    try row.appendSlice(alloc, ui_render.reset_style);
+    return row;
+}
+
+/// Cells an agent row in `columns` takes up to its state, the part the
+/// `@` list moves left to keep whole; none without agent rows.
+pub fn agentRowCells(columns: AgentColumns) usize {
+    if (columns.name == 0 and columns.state == 0) return 0;
+    return display_width.visibleWidth(agent_icon) + columns.name + agent_column_gap + agent_kind_label.len + agent_column_gap + columns.state;
+}
+
+fn appendAgentCell(alloc: Allocator, line: *std.ArrayList(u8), start: usize, text: []const u8, style: []const u8) !void {
+    try row_text.appendSpacesToColumn(alloc, line, start);
+    try line.appendSlice(alloc, style);
+    try row_text.appendTerminalSafeSingleLine(alloc, line, text, row_text.terminalSafeSingleLineWidth(text));
+    try line.appendSlice(alloc, ui_render.reset_style);
 }
 
 pub fn authPickerReservedRows(view: auth_runtime.PickerView, terminal_rows: u16, input_extra: u16, banner_rows: u16) u16 {
@@ -1042,7 +1243,9 @@ pub fn composeFilePickerOptionRow(
     if (width_usize == 0 or start_col == 0 or start_col > width) return row;
 
     if (start_col > 1) try row_text.appendAbsoluteColumn(alloc, &row, start_col);
-    const base_style = if (selected) ui_render.approval_button_inactive_style else ui_render.dim_style;
+    // The `@` list marks its selected row bright and bold with no fill, as
+    // its agent rows and the `/help` and `/settings` lists do.
+    const base_style = if (selected) ui_render.selected_completion_style else ui_render.dim_style;
     try row.appendSlice(alloc, base_style);
     try appendFilePickerLabel(
         alloc,
@@ -1673,9 +1876,9 @@ test "slash menu layout reserves a more row under its header" {
     try std.testing.expectEqual(@as(usize, 7), scrolled.window.end);
 }
 
-test "file picker grows to ten rows while five transcript rows stay visible" {
-    try std.testing.expectEqual(@as(u16, 10), filePickerReservedRows(40, 0, 0));
-    try std.testing.expectEqual(@as(u16, 10), filePickerReservedRows(24, 0, 0));
+test "file picker grows to ten result rows under its tabs while five transcript rows stay visible" {
+    try std.testing.expectEqual(@as(u16, 12), filePickerReservedRows(40, 0, 0));
+    try std.testing.expectEqual(@as(u16, 12), filePickerReservedRows(24, 0, 0));
     try std.testing.expectEqual(@as(u16, 8), filePickerReservedRows(18, 0, 0));
     // Short terminals keep the list picker's height.
     try std.testing.expectEqual(@as(u16, 6), filePickerReservedRows(16, 0, 0));
@@ -2142,7 +2345,10 @@ test "typed file picker rows render directory slash and restore base styles arou
 
     var selected = try composeFilePickerOptionRow(alloc, 1, item, true, 40);
     defer selected.deinit(alloc);
-    try expectOrderedSubstrings(selected.items, &.{ ui_render.bold_style, "m", ui_render.reset_style, ui_render.approval_button_inactive_style });
+    // A selected row is bright and bold with no fill, and its style comes
+    // back after each match.
+    try expectOrderedSubstrings(selected.items, &.{ ui_render.bold_style, "m", ui_render.reset_style, ui_render.selected_completion_style });
+    try std.testing.expect(std.mem.find(u8, selected.items, ui_render.approval_button_inactive_style) == null);
     try std.testing.expectEqual(display_width.visibleWidth(item.path) + 1, display_width.visibleWidthIgnoringAnsi(selected.items));
 }
 

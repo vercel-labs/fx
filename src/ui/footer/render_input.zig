@@ -9,6 +9,7 @@ const model_cache_runtime = @import("../../core/app/model_cache_runtime.zig");
 const mcp_host_menu_presentation = @import("mcp_host_menu_presentation.zig");
 const monitor_menu_presentation = @import("monitor_menu_presentation.zig");
 const picker_state = @import("../../core/input/picker_state.zig");
+const picker_presentation = @import("picker_presentation.zig");
 const session_adapter = @import("../../core/session/session_adapter.zig");
 const session_catalog = @import("../../core/session/session_catalog.zig");
 const session_store = @import("../../core/session/session_store.zig");
@@ -541,6 +542,8 @@ pub const RenderContext = struct {
     file_completion_anchor: usize = 0,
     file_completions_loading: bool = false,
     file_completions_failed: bool = false,
+    /// The agent rows and filter of the `@` list, beside its file rows.
+    mention: picker_presentation.MentionRows = .{},
     inline_completion_suffix: []const u8 = "",
     /// A request waits for the sign-in fx opened for it, or for the person's
     /// answer, so the auth picker shows while the turn is active.

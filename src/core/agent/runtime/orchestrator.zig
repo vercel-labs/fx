@@ -22,6 +22,7 @@ const session_usage = @import("../../session_usage/session_usage.zig");
 const experiments = @import("../../config/experiments.zig");
 const history_range = @import("../../shared/history_range.zig");
 const worker_runtime = @import("../worker_runtime.zig");
+const agent_mentions = @import("../../agent_mentions/agent_mentions.zig");
 const agent_stream_provider = @import("../stream_provider.zig");
 const session_runtime = @import("../../session/session.zig");
 const session_codec = @import("../../session/session_codec.zig");
@@ -609,8 +610,52 @@ fn take_steering_boundary(
     const take = deps.take_steering_boundary orelse
         return if (kind == .cancelled) .interrupt else .none;
     const boundary = try take(deps.ctx, arena, turn_id, kind);
-    if (boundary == .continue_turn) finalization.noteJoined(boundary.continue_turn);
+    if (boundary == .continue_turn) {
+        finalization.noteJoined(boundary.continue_turn);
+        // Resolved after the take, outside `worker_mutex`, so the status is
+        // the one when the steer enters model context
+        // (`tests/tla/subagent_mention/SubagentMention.tla` HonestStatus).
+        for (boundary.continue_turn) |*message| {
+            message.mention_note = try agentMentionNote(deps, arena, message.agent_refs);
+        }
+    }
     return boundary;
+}
+
+/// The note that tells the receiving agent whether each mentioned subagent
+/// is still open, resolved by id now; null without mentions. In `arena`.
+fn agentMentionNote(deps: *const AgentRuntimeDeps, arena: Allocator, refs: []const agent_mentions.AgentRef) Allocator.Error!?[]u8 {
+    if (refs.len == 0) return null;
+    const statuses = try arena.alloc(agent_mentions.Status, refs.len);
+    if (deps.resolve_agent_mentions) |resolve| {
+        resolve(deps.ctx, refs, statuses);
+    } else {
+        @memset(statuses, .unavailable);
+    }
+    var available: usize = 0;
+    for (statuses) |status| available += @intFromBool(status == .available);
+    debug_trace.logf("agent", "agent mentions resolved count={d} available={d}", .{ refs.len, available });
+    return agent_mentions.noteText(arena, refs, statuses);
+}
+
+/// Puts the note for the turn's own mentions at its first boundary, after
+/// any note already there, as a named skill's note goes (D95). A turn
+/// recovered from its checkpoint already holds the note it sent and keeps
+/// it, so the prompt is resolved and sent once.
+fn carryAgentMentions(
+    deps: *const AgentRuntimeDeps,
+    arena: Allocator,
+    within_turn_suffix: *std.ArrayList(ChatMessage),
+    refs: []const agent_mentions.AgentRef,
+) Allocator.Error!void {
+    var boundary: usize = 0;
+    while (boundary < within_turn_suffix.items.len and within_turn_suffix.items[boundary].role == .system and
+        within_turn_suffix.items[boundary].context_note) : (boundary += 1)
+    {
+        if (std.mem.startsWith(u8, within_turn_suffix.items[boundary].content orelse "", agent_mentions.note_heading)) return;
+    }
+    const note = try agentMentionNote(deps, arena, refs) orelse return;
+    try within_turn_suffix.insert(arena, boundary, .{ .role = .system, .content = note, .context_note = true });
 }
 
 /// A handoff ends the turn so the queued prompt can run as its own turn.
@@ -696,6 +741,14 @@ fn append_steering_guidance(
         });
         if (message.author == .child) subagent_reports.traceTaken(arena, .{}, message.text);
     }
+    // A steer's mention note joins at its boundary, before the steering, as
+    // the saved turn restores a boundary's notes (D93).
+    var notes: std.ArrayList(ChatMessage) = .empty;
+    for (guidance) |message| {
+        const note = message.mention_note orelse continue;
+        try notes.append(arena, .{ .role = .system, .content = note, .context_note = true });
+    }
+    try insertBoundaryNotes(arena, within_turn_suffix, 0, notes.items);
 }
 
 /// Adds the notes that join the turn at a step boundary: the notes the last
@@ -10850,6 +10903,7 @@ fn processQueuedPromptInner(
             debug_trace.logf("skills", "explicit skill note queued index={d} bytes={d}", .{ explicit_note_index.?, section.text.len });
         }
     }
+    try carryAgentMentions(deps, arena, &within_turn_suffix, job.agent_refs);
     const job_route = try model_provider.routeKey(arena, job.provider, job.model);
     agent.restoreRequestTokenCalibration(job.history, job_route);
     agent.restoreLearnedContextWindow(job.history, job_route);

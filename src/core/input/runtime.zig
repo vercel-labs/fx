@@ -344,6 +344,7 @@ pub const Runtime = struct {
             return .{ .set_aside = .{ .menu = @intCast(menu), .composer = .{
                 .edit = &draft.edit,
                 .pasted = draft.entities.pasted_blocks.items,
+                .agent_tokens = draft.entities.agent_tokens.items,
                 .browsing = if (draft.history_nav.index != null) .{
                     .set_aside = draft.history_nav.draftView(),
                     .recall_edited = draft.history_nav.recallEdited(draft.edit.text_revision),
@@ -354,6 +355,7 @@ pub const Runtime = struct {
         return .{ .box = .{
             .edit = &self.edit_state,
             .pasted = self.entities.pasted_blocks.items,
+            .agent_tokens = self.entities.agent_tokens.items,
             .browsing = if (self.composer_history.activeIndex() != null) .{
                 .set_aside = self.composer_history.draftView(),
                 .recall_edited = self.composer_history.recallEdited(self.edit_state.text_revision),
@@ -692,6 +694,41 @@ test "the person's own draft is the box, or the draft a menu set aside, never th
     runtime.inputResetState().clearCurrent(alloc);
     runtime.setDraftAsideForQueryMenu();
     try std.testing.expect(runtime.ownDraft(true) == .empty);
+}
+
+test "subagent mention in the draft a menu or history browsing set aside reaches the own draft with its binding" {
+    const alloc = std.testing.allocator;
+    const agent_mentions = @import("../agent_mentions/agent_mentions.zig");
+    var runtime: Runtime = .{};
+    defer runtime.deinit(alloc);
+    try runtime.edit_state.setText(alloc, "ask @reviewer");
+    try runtime.entities.restoreAgentToken(alloc, runtime.edit_state.input.items, .{ .child_id = "child-1", .name = "reviewer", .relation = .child, .at = 4 }, "session-1");
+    var storage: [agent_mentions.max_refs_per_prompt]agent_mentions.AgentRef = undefined;
+
+    // A menu borrows the box: its set-aside draft keeps the mention.
+    runtime.setDraftAsideForQueryMenu();
+    try runtime.edit_state.setText(alloc, "settings query");
+    const held = runtime.ownDraft(true);
+    try std.testing.expect(held == .set_aside);
+    const found = own_draft.mentions(held, "ask @reviewer", "session-1", &storage);
+    try std.testing.expectEqual(@as(usize, 1), found.len);
+    try std.testing.expectEqualStrings("child-1", found[0].child_id);
+    try std.testing.expectEqual(@as(usize, 4), found[0].at);
+    try std.testing.expect(runtime.giveBackQueryMenuDraft(alloc));
+
+    // History browsing set the typed draft aside, with its mention.
+    try runtime.composer_history.installTextEntries(alloc, &.{"old prompt"});
+    runtime.composer_history.index = 0;
+    runtime.composer_history.draft = .{};
+    try runtime.composer_history.draft.?.text.appendSlice(alloc, "typed @reviewer");
+    var copies = try registered_entities.dupeAgentTokens(alloc, &.{.{ .raw_start = 6, .raw_end = 15, .child_id = "child-1", .name = "reviewer", .relation = .child, .origin = "session-1" }});
+    runtime.composer_history.draft.?.agent_tokens = copies;
+    copies = .empty;
+    try runtime.edit_state.setText(alloc, "old prompt");
+    const browsing = runtime.ownDraft(false);
+    const browsed = own_draft.mentions(browsing, "typed @reviewer", "session-1", &storage);
+    try std.testing.expectEqual(@as(usize, 1), browsed.len);
+    try std.testing.expectEqual(@as(usize, 6), browsed[0].at);
 }
 
 test "deleting a pasted image takes the space fx added after it, from either side and from after it" {

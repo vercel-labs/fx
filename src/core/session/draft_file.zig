@@ -12,6 +12,7 @@
 const std = @import("std");
 const io_mod = @import("../shared/io.zig");
 const json_decode = @import("../shared/json_decode.zig");
+const agent_mentions = @import("../agent_mentions/agent_mentions.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -23,6 +24,42 @@ const Wire = struct {
     v: u32,
     saved_at_ms: i64,
     text: []const u8,
+    /// Optional, added for subagent mentions. An older fx ignores it and
+    /// shows the text as plain, as before (R3.5). Read on its own, so a value
+    /// fx cannot read costs only the mentions.
+    mentions: ?std.json.Value = null,
+};
+
+const WireOut = struct {
+    v: u32,
+    saved_at_ms: i64,
+    text: []const u8,
+    mentions: ?[]const WireMention = null,
+};
+
+const WireMention = struct {
+    id: []const u8,
+    name: []const u8,
+    relation: []const u8,
+    at: u64,
+};
+
+/// The box's unsent text and the subagent mentions picked in it, each at
+/// its place in `text`. Borrowed.
+pub const Draft = struct {
+    text: []const u8,
+    mentions: []const agent_mentions.AgentRef = &.{},
+};
+
+/// A draft read back. Caller owns both; free with `deinit`.
+pub const OwnedDraft = struct {
+    text: []u8,
+    mentions: []const agent_mentions.AgentRef = &.{},
+
+    pub fn deinit(self: OwnedDraft, alloc: Allocator) void {
+        alloc.free(self.text);
+        agent_mentions.freeRefs(alloc, self.mentions);
+    }
 };
 
 /// Replaces the draft in `dir` with `text`, or removes it when `text` is
@@ -31,10 +68,15 @@ const Wire = struct {
 /// leaves the old draft or the new one, never a part. `dir` must be a folder
 /// only its owner can enter.
 pub fn store(alloc: Allocator, io: std.Io, dir: *io_mod.VerifiedDir, text: []const u8, max_bytes: usize, now_ms: i64) !void {
+    return storeDraft(alloc, io, dir, .{ .text = text }, max_bytes, now_ms);
+}
+
+/// As `store`, also keeping the subagent mentions picked in the text.
+pub fn storeDraft(alloc: Allocator, io: std.Io, dir: *io_mod.VerifiedDir, draft: Draft, max_bytes: usize, now_ms: i64) !void {
     try io_mod.verifyPrivateDirectory(dir.dir);
-    if (text.len == 0) return remove(io, dir.dir);
-    if (text.len > max_bytes) return error.DraftTooLarge;
-    const bytes = try encode(alloc, text, now_ms);
+    if (draft.text.len == 0) return remove(io, dir.dir);
+    if (draft.text.len > max_bytes) return error.DraftTooLarge;
+    const bytes = try encode(alloc, draft, now_ms);
     defer alloc.free(bytes);
     try io_mod.durableReplaceVerified(alloc, dir, file_name, bytes);
 }
@@ -60,10 +102,32 @@ pub const Loaded = union(enum) {
     refused,
 };
 
+/// As `Loaded`, with the mentions kept with the text.
+pub const LoadedDraft = union(enum) {
+    none,
+    /// Caller owns it.
+    draft: OwnedDraft,
+    expired,
+    refused,
+};
+
 /// The draft in `dir`. A folder others can enter, or a file that is not the
 /// owner's alone, is not a regular file, or does not read as one fx wrote, is
 /// refused and never shown.
 pub fn load(alloc: Allocator, io: std.Io, dir: *io_mod.VerifiedDir, max_bytes: usize, now_ms: i64) !Loaded {
+    return switch (try loadDraft(alloc, io, dir, max_bytes, now_ms)) {
+        .none => .none,
+        .expired => .expired,
+        .refused => .refused,
+        .draft => |draft| blk: {
+            agent_mentions.freeRefs(alloc, draft.mentions);
+            break :blk .{ .text = draft.text };
+        },
+    };
+}
+
+/// As `load`, with the mentions kept with the text.
+pub fn loadDraft(alloc: Allocator, io: std.Io, dir: *io_mod.VerifiedDir, max_bytes: usize, now_ms: i64) !LoadedDraft {
     io_mod.verifyPrivateDirectory(dir.dir) catch return .refused;
     var file = dir.dir.openFile(io, file_name, .{ .mode = .read_only, .allow_directory = false, .follow_symlinks = false, .resolve_beneath = true }) catch |err| switch (err) {
         error.FileNotFound => return .none,
@@ -79,7 +143,7 @@ pub fn load(alloc: Allocator, io: std.Io, dir: *io_mod.VerifiedDir, max_bytes: u
     var reader = file.reader(io, &.{});
     const bytes = reader.interface.allocRemaining(alloc, .limited(limit)) catch return .refused;
     defer alloc.free(bytes);
-    const decoded = decode(alloc, bytes, max_bytes, now_ms) catch return .refused;
+    const decoded = decodeDraft(alloc, bytes, max_bytes, now_ms) catch return .refused;
     switch (decoded) {
         .expired => remove(io, dir.dir),
         else => {},
@@ -91,6 +155,20 @@ pub const DecodeError = error{BadDraft} || Allocator.Error;
 
 /// Reads a draft's bytes. Pure, so it is fuzzed on its own.
 pub fn decode(alloc: Allocator, bytes: []const u8, max_bytes: usize, now_ms: i64) DecodeError!Loaded {
+    return switch (try decodeDraft(alloc, bytes, max_bytes, now_ms)) {
+        .none => .none,
+        .expired => .expired,
+        .refused => .refused,
+        .draft => |draft| blk: {
+            agent_mentions.freeRefs(alloc, draft.mentions);
+            break :blk .{ .text = draft.text };
+        },
+    };
+}
+
+/// As `decode`, with the mentions that still fit the text. A mention fx
+/// could not have written binds nothing; it never costs the text.
+pub fn decodeDraft(alloc: Allocator, bytes: []const u8, max_bytes: usize, now_ms: i64) DecodeError!LoadedDraft {
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
     const wire = json_decode.parseFromSliceLeaky(Wire, arena.allocator(), bytes, .{ .ignore_unknown_fields = true }) catch return error.BadDraft;
@@ -107,13 +185,40 @@ pub fn decode(alloc: Allocator, bytes: []const u8, max_bytes: usize, now_ms: i64
         else => {},
     };
     if (now_ms -| wire.saved_at_ms > max_age_ms) return .expired;
-    return .{ .text = try alloc.dupe(u8, wire.text) };
+    var refs: [agent_mentions.max_refs_per_prompt]agent_mentions.AgentRef = undefined;
+    var count: usize = 0;
+    const saved: []const WireMention = if (wire.mentions) |value|
+        std.json.parseFromValueLeaky([]const WireMention, arena.allocator(), value, .{ .ignore_unknown_fields = true }) catch &.{}
+    else
+        &.{};
+    for (saved) |mention| {
+        if (count == refs.len) break;
+        const relation = std.meta.stringToEnum(agent_mentions.Relation, mention.relation) orelse continue;
+        const at = std.math.cast(usize, mention.at) orelse continue;
+        const ref: agent_mentions.AgentRef = .{ .child_id = mention.id, .name = mention.name, .relation = relation, .at = at };
+        if (!agent_mentions.savedRefFits(ref, wire.text)) continue;
+        refs[count] = ref;
+        count += 1;
+    }
+    const text = try alloc.dupe(u8, wire.text);
+    errdefer alloc.free(text);
+    return .{ .draft = .{ .text = text, .mentions = try agent_mentions.dupeRefs(alloc, refs[0..count]) } };
 }
 
-fn encode(alloc: Allocator, text: []const u8, now_ms: i64) Allocator.Error![]u8 {
+fn encode(alloc: Allocator, draft: Draft, now_ms: i64) Allocator.Error![]u8 {
     var out: std.Io.Writer.Allocating = .init(alloc);
     errdefer out.deinit();
-    std.json.Stringify.value(Wire{ .v = format_version, .saved_at_ms = now_ms, .text = text }, .{}, &out.writer) catch return error.OutOfMemory;
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    var mentions: ?[]WireMention = null;
+    if (draft.mentions.len > 0) {
+        const list = try arena.allocator().alloc(WireMention, draft.mentions.len);
+        for (draft.mentions, list) |mention, *wire| {
+            wire.* = .{ .id = mention.child_id, .name = mention.name, .relation = @tagName(mention.relation), .at = mention.at };
+        }
+        mentions = list;
+    }
+    std.json.Stringify.value(WireOut{ .v = format_version, .saved_at_ms = now_ms, .text = draft.text, .mentions = mentions }, .{ .emit_null_optional_fields = false }, &out.writer) catch return error.OutOfMemory;
     return out.toOwnedSlice();
 }
 
@@ -249,5 +354,45 @@ fn fuzzDecode(_: void, smith: *testing.Smith) !void {
             while (codepoints.nextCodepoint()) |codepoint| try testing.expect(codepoint == '\n' or codepoint == '\t' or (codepoint >= 32 and !(codepoint >= 127 and codepoint <= 159)));
         },
         .none, .expired, .refused => {},
+    }
+}
+
+test "subagent mention draft keeps its mentions, and an older draft reads as plain text" {
+    const alloc = testing.allocator;
+    const now: i64 = 1_000;
+    const refs = [_]agent_mentions.AgentRef{.{ .child_id = "child-1", .name = "reviewer", .relation = .child, .at = 4 }};
+    const bytes = try encode(alloc, .{ .text = "ask @reviewer", .mentions = &refs }, now);
+    defer alloc.free(bytes);
+    const loaded = try decodeDraft(alloc, bytes, test_max_bytes, now);
+    defer loaded.draft.deinit(alloc);
+    try testing.expectEqualStrings("ask @reviewer", loaded.draft.text);
+    try testing.expectEqual(@as(usize, 1), loaded.draft.mentions.len);
+    try testing.expectEqualStrings("child-1", loaded.draft.mentions[0].child_id);
+    try testing.expectEqual(@as(usize, 4), loaded.draft.mentions[0].at);
+
+    // A draft an older fx wrote has no mentions; a text-only reader, as an
+    // older fx is, reads a new draft's text.
+    const old = "{\"v\":1,\"saved_at_ms\":1000,\"text\":\"ask @reviewer\"}";
+    const plain = try decodeDraft(alloc, old, test_max_bytes, now);
+    defer plain.draft.deinit(alloc);
+    try testing.expectEqual(@as(usize, 0), plain.draft.mentions.len);
+    const text_only = try decode(alloc, bytes, test_max_bytes, now);
+    defer alloc.free(text_only.text);
+    try testing.expectEqualStrings("ask @reviewer", text_only.text);
+}
+
+test "subagent mention draft with a mention fx could not have written keeps its text" {
+    const alloc = testing.allocator;
+    const cases = [_][]const u8{
+        "{\"v\":1,\"saved_at_ms\":1000,\"text\":\"ask @reviewer\",\"mentions\":7}",
+        "{\"v\":1,\"saved_at_ms\":1000,\"text\":\"ask @reviewer\",\"mentions\":[{\"id\":\"c\",\"name\":\"other\",\"relation\":\"child\",\"at\":4}]}",
+        "{\"v\":1,\"saved_at_ms\":1000,\"text\":\"ask @reviewer\",\"mentions\":[{\"id\":\"c\",\"name\":\"reviewer\",\"relation\":\"boss\",\"at\":4}]}",
+        "{\"v\":1,\"saved_at_ms\":1000,\"text\":\"ask @reviewer\",\"mentions\":[{\"id\":\"c\",\"name\":\"reviewer\",\"relation\":\"child\",\"at\":99}]}",
+    };
+    for (cases) |bytes| {
+        const loaded = try decodeDraft(alloc, bytes, test_max_bytes, 1_000);
+        defer loaded.draft.deinit(alloc);
+        try testing.expectEqualStrings("ask @reviewer", loaded.draft.text);
+        try testing.expectEqual(@as(usize, 0), loaded.draft.mentions.len);
     }
 }
