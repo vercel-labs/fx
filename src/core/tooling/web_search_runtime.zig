@@ -299,7 +299,7 @@ pub const Runtime = struct {
                 .duration_ms = duration_ms,
                 .web_search_requests = web_search_requests,
             },
-            .inner_usage = usage,
+            .inner_usage = if (usage) |value| value.toolUsage() else null,
         };
     }
 
@@ -396,20 +396,21 @@ fn recordNetworkCall(
     started_at_ms: i64,
     finished_at_ms: i64,
     status: u16,
-    usage: ?types.ToolUsage,
+    usage: ?web_search_contract.ProviderUsage,
     stop_reason: ?[]const u8,
     error_name: []const u8,
 ) void {
+    const reported: web_search_contract.ProviderUsage = usage orelse .{};
     var call: diagnostics.NetworkCall = .{
         .kind = .web_search,
         .chat = chat,
         .started_at_ms = started_at_ms,
         .duration_ms = clampU64ToU32(elapsedMs(started_at_ms, finished_at_ms)),
         .status = status,
-        .input_tokens = if (usage) |value| clampU64ToU32(value.input_tokens) else null,
-        .output_tokens = if (usage) |value| clampU64ToU32(value.output_tokens) else null,
+        .input_tokens = if (reported.input_tokens) |tokens| clampU64ToU32(tokens) else null,
+        .output_tokens = if (reported.output_tokens) |tokens| clampU64ToU32(tokens) else null,
         .is_web_search = true,
-        .web_search_requests = if (usage) |value| value.web_search_requests else 0,
+        .web_search_requests = reported.web_search_requests,
     };
     call.setModel(model);
     if (stop_reason) |reason| call.setTerminalStopReason(reason);
@@ -786,6 +787,36 @@ test "runtime normalizes source usage and terminal incomplete state" {
     defer incomplete.deinit(alloc);
     try std.testing.expect(incomplete.output.incomplete);
     try std.testing.expectEqualStrings("max_tokens", incomplete.output.results[1].terminal_incomplete.stop_reason);
+}
+
+test "a web search reply without token counts leaves them out of its trace call" {
+    const alloc = std.testing.allocator;
+    diagnostics.resetForTest();
+    defer diagnostics.resetForTest();
+    var cancel_flag = std.atomic.Value(bool).init(false);
+    const input = web_search_contract.Request{ .query = "latest Zig release" };
+
+    var unreported_fake = FakeProvider{ .response_kind = .incomplete };
+    var unreported_runtime = fakeRuntime(&unreported_fake);
+    var unreported = try unreported_runtime.execute(alloc, input, &cancel_flag);
+    defer unreported.deinit(alloc);
+
+    var reported_fake = FakeProvider{ .response_kind = .source };
+    var reported_runtime = fakeRuntime(&reported_fake);
+    var reported = try reported_runtime.execute(alloc, input, &cancel_flag);
+    defer reported.deinit(alloc);
+
+    var calls: [diagnostics.network_ring_capacity]diagnostics.NetworkCall = undefined;
+    try std.testing.expectEqual(@as(usize, 2), diagnostics.snapshotNetworkCalls(&calls));
+    try std.testing.expectEqual(@as(?u32, null), calls[0].input_tokens);
+    try std.testing.expectEqual(@as(?u32, null), calls[0].output_tokens);
+    try std.testing.expectEqual(@as(u32, 1), calls[0].web_search_requests);
+    try std.testing.expectEqual(@as(?u32, 12), calls[1].input_tokens);
+    try std.testing.expectEqual(@as(?u32, 34), calls[1].output_tokens);
+
+    // The tool's usage report, which libfx hooks show, still counts them as zero.
+    try std.testing.expectEqual(@as(u64, 0), unreported.inner_usage.?.input_tokens);
+    try std.testing.expectEqual(@as(u32, 1), unreported.inner_usage.?.web_search_requests);
 }
 
 test "runtime preserves ordered commentary search errors sources and terminal incomplete state" {

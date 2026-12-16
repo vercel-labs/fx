@@ -42,9 +42,7 @@ jobs:
         os: ${{ fromJSON(github.event_name == 'push' && '["linux", "macos"]' || '["linux"]') }}
         arch: [x86_64, aarch64]
     env:
-      # A pull request compares to its base commit; a push to main compares
-      # the new main commit to the main commit before it.
-      BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+      # BASE_SHA is set by the "Name the base commit" step.
       HEAD_SHA: ${{ github.sha }}
       TARGET: ${{ matrix.arch }}-${{ matrix.os }}
       # Only the Linux targets are measured in this job.
@@ -56,6 +54,25 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+
+      # A pull request measures its merge commit against the merge commit's
+      # first parent, main as the merge has it (scripts/ci-diff-base.sh). The
+      # base the pull request recorded lags behind once main moves, and a
+      # delta from it would include main's own changes. A push to main
+      # compares the new main commit with the main commit before it.
+      - name: Name the base commit
+        shell: bash
+        env:
+          PUSH_BEFORE: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
+            base="$(scripts/ci-diff-base.sh)"
+          else
+            base="$PUSH_BEFORE"
+          fi
+          [[ "$base" =~ ^[0-9a-f]{40}$ ]]
+          echo "BASE_SHA=$base" >> "$GITHUB_ENV"
 
       # Each commit builds with the Zig version it pins, so the base differs
       # from the head when a change moves the toolchain.

@@ -5201,8 +5201,9 @@ test "a saved note's file that the read policy refuses is not read, and one that
     var notes = [_]types.PersistedContextNote{.{ .text = @constCast("note"), .after_tool_step_count = 0, .sources = &sources }};
     var state: context_contract.DeliveryState = .{};
     var replaced: std.ArrayList([]const u8) = .empty;
+    var remindable: std.ArrayList([]const u8) = .empty;
     var note_stamps: std.ArrayList(types.ContextNoteSource) = .empty;
-    try seedNoteSources(arena, &state, &replaced, null, &note_stamps, null, SeedHost.files, guard, &notes);
+    try seedNoteSources(arena, &state, &replaced, &remindable, .recovered, &note_stamps, null, SeedHost.files, guard, &notes);
 
     // Only the file inside the workspace was read, and its failed read did
     // not make it look gone.
@@ -5234,7 +5235,7 @@ test "a saved deletion note ends what an older note delivered, also when the fil
     var replaced: std.ArrayList([]const u8) = .empty;
     var remindable: std.ArrayList([]const u8) = .empty;
     var note_stamps: std.ArrayList(types.ContextNoteSource) = .empty;
-    try seedNoteSources(arena, &state, &replaced, &remindable, &note_stamps, null, SeedHost.files, .{ .workspace_root = "/workspace" }, &notes);
+    try seedNoteSources(arena, &state, &replaced, &remindable, .earlier, &note_stamps, null, SeedHost.files, .{ .workspace_root = "/workspace" }, &notes);
 
     // The model last read that both files are gone, so neither counts as
     // delivered and no reminder says their rules still apply.
@@ -5274,7 +5275,7 @@ test "saved root-reuse note marks missing root stale without re-reading child fi
         var remindable: std.ArrayList([]const u8) = .empty;
         var note_stamps: std.ArrayList(types.ContextNoteSource) = .empty;
         var reused: std.ArrayList([]const u8) = .empty;
-        try seedNoteSources(arena, &state, &replaced, &remindable, &note_stamps, &reused, fs_files, .{
+        try seedNoteSources(arena, &state, &replaced, &remindable, .earlier, &note_stamps, &reused, fs_files, .{
             .workspace_root = workspace,
             .active_root = .{ .path = root_path, .content_sha256 = root_digest, .stamp = fs_files.sourceStamp(arena, root_path) },
         }, &notes);
@@ -5290,7 +5291,7 @@ test "saved root-reuse note marks missing root stale without re-reading child fi
         var remindable: std.ArrayList([]const u8) = .empty;
         var note_stamps: std.ArrayList(types.ContextNoteSource) = .empty;
         var reused: std.ArrayList([]const u8) = .empty;
-        try seedNoteSources(arena, &state, &replaced, &remindable, &note_stamps, &reused, fs_files, .{
+        try seedNoteSources(arena, &state, &replaced, &remindable, .earlier, &note_stamps, &reused, fs_files, .{
             .workspace_root = workspace,
             .active_root = null,
         }, &notes);
@@ -5330,6 +5331,45 @@ test "activeRootForSelection falls back to null on compaction, checkpoint, or co
     try std.testing.expect(activeRootForSelection(&deps, &agent, false, historyHasCompaction(&compacted), &.{}, &.{}) == null);
 }
 
+test "a recovered turn's own notes end the reminders an earlier turn's notes left" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const deleted_path = "/workspace/sub/AGENTS.md";
+    const sent_again = "/workspace/again/AGENTS.md";
+    const current_stamp = SeedHost.files.sourceStamp(arena, deleted_path);
+    var earlier_sources = [_]types.ContextNoteSource{
+        .{ .path = deleted_path, .stamp = current_stamp },
+        .{ .path = sent_again, .stamp = current_stamp },
+        .{ .path = SeedHost.broken, .stamp = 9 },
+    };
+    var recovered_sources = [_]types.ContextNoteSource{
+        .{ .path = deleted_path, .stamp = 0 },
+        .{ .path = sent_again, .stamp = current_stamp },
+        .{ .path = SeedHost.broken, .stamp = 0 },
+    };
+    var earlier_notes = [_]types.PersistedContextNote{.{ .text = @constCast("rules"), .after_tool_step_count = 0, .sources = &earlier_sources }};
+    var recovered_notes = [_]types.PersistedContextNote{.{ .text = @constCast("update"), .after_tool_step_count = 1, .sources = &recovered_sources }};
+    const history = [_]types.HistoryTurn{.{ .assistant = .{
+        .user = .{ .text = @constCast("question") },
+        .assistant = @constCast("answer"),
+        .execution = .{ .context_notes = &earlier_notes },
+    } }};
+    var state: context_contract.DeliveryState = .{};
+    var replaced: std.ArrayList([]const u8) = .empty;
+    var remindable: std.ArrayList([]const u8) = .empty;
+    var note_stamps: std.ArrayList(types.ContextNoteSource) = .empty;
+    var reused: std.ArrayList([]const u8) = .empty;
+    try seedNoteDeliveredSources(arena, &state, &replaced, &remindable, &note_stamps, &reused, SeedHost.files, .{ .workspace_root = "/workspace" }, &history, .{ .context_notes = &recovered_notes });
+
+    // The recovered turn last said two files are gone and sent the third in
+    // this very turn, so no reminder may say the earlier rules still apply.
+    try std.testing.expectEqual(@as(usize, 0), remindable.items.len);
+    try std.testing.expectEqual(@as(usize, 1), state.delivered_sources.items.len);
+    try std.testing.expectEqualStrings(sent_again, state.delivered_sources.items[0]);
+    try std.testing.expectEqual(@as(usize, 2), replaced.items.len);
+}
+
 fn noteStamp(note_stamps: []const types.ContextNoteSource, path: []const u8) u64 {
     for (note_stamps) |entry| {
         if (std.mem.eql(u8, entry.path, path)) return entry.stamp;
@@ -5351,7 +5391,8 @@ fn heldContains(held: []const context_contract.HeldRule, path: []const u8) bool 
 /// counting as delivered, and the next tool call that reaches it delivers its
 /// current rules in a new note. A note a compaction dropped is not counted
 /// either. Files an earlier turn's note delivered also go to `remindable`;
-/// the recovered turn's own notes do not.
+/// the recovered turn's own notes take files out of it, as this turn's
+/// notes do.
 fn seedNoteDeliveredSources(
     arena: Allocator,
     state: *context_contract.DeliveryState,
@@ -5370,10 +5411,14 @@ fn seedNoteDeliveredSources(
             .interrupted => |entry| entry.execution,
             .compacted_summary => continue,
         };
-        try seedNoteSources(arena, state, replaced, remindable, note_stamps, reused_note_sources, instruction_files, guard, execution.context_notes);
+        try seedNoteSources(arena, state, replaced, remindable, .earlier, note_stamps, reused_note_sources, instruction_files, guard, execution.context_notes);
     }
-    if (recovery) |execution| try seedNoteSources(arena, state, replaced, null, note_stamps, reused_note_sources, instruction_files, guard, execution.context_notes);
+    if (recovery) |execution| try seedNoteSources(arena, state, replaced, remindable, .recovered, note_stamps, reused_note_sources, instruction_files, guard, execution.context_notes);
 }
+
+/// Which turn saved the notes being seeded. A reminder repeats rules an
+/// earlier turn sent; a file the recovered turn sent is already in it.
+const NoteTurn = enum { earlier, recovered };
 
 /// What a turn may learn about a file that a saved note names (D93).
 const NoteSourceGuard = struct {
@@ -5406,7 +5451,8 @@ fn seedNoteSources(
     arena: Allocator,
     state: *context_contract.DeliveryState,
     replaced: *std.ArrayList([]const u8),
-    remindable: ?*std.ArrayList([]const u8),
+    remindable: *std.ArrayList([]const u8),
+    turn: NoteTurn,
     note_stamps: *std.ArrayList(types.ContextNoteSource),
     reused_note_sources: ?*std.ArrayList([]const u8),
     instruction_files: context_contract.InstructionFiles,
@@ -5449,7 +5495,7 @@ fn seedNoteSources(
             });
             if (!containsString(replaced.items, source.path)) try replaced.append(arena, try arena.dupe(u8, source.path));
             removeString(&state.delivered_sources, source.path);
-            if (remindable) |list| removeString(list, source.path);
+            removeString(remindable, source.path);
             continue;
         }
         // A later note delivered this file again after it changed.
@@ -5457,8 +5503,10 @@ fn seedNoteSources(
         if (!containsString(state.delivered_sources.items, source.path)) {
             try state.delivered_sources.append(arena, try arena.dupe(u8, source.path));
         }
-        const list = remindable orelse continue;
-        if (!containsString(list.items, source.path)) try list.append(arena, try arena.dupe(u8, source.path));
+        switch (turn) {
+            .earlier => if (!containsString(remindable.items, source.path)) try remindable.append(arena, try arena.dupe(u8, source.path)),
+            .recovered => removeString(remindable, source.path),
+        }
     };
 }
 
