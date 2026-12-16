@@ -65,7 +65,7 @@ export function createConfiguredProviderFixture(respond?: (body: any) => Reply, 
       return respond ? respond(body) : completion((body as any).model);
     };
     const activeServer = Bun.serve({
-      hostname: "127.0.0.1", port: 0,
+      hostname: "127.0.0.1", port: 0, idleTimeout: 0,
       fetch: (request) => untilStopped(pending, handle(request), "fixture closed"),
     });
     server = activeServer;

@@ -1717,12 +1717,40 @@ fn resolveResizeHistoryTarget(
             committed_offset,
         },
     );
-    return preserveWelcomeReplayBoundary(
+    const target = preserveWelcomeReplayBoundary(
         measured_target,
         row_delta,
         source.welcome_boundary,
         prepared.sourceVisualRows(),
     );
+    // Provisional assistant tail rows never enter terminal history
+    // (`tests/tla/assistant_stream/BlockHandoff.tla` HistoryExactlyOnce), so
+    // a shrink-measured delta from a taller pre-shrink preview cannot push the
+    // viewport past the tail start and leave the screen blank.
+    if (source.finality.assistant_tail_start) |tail_start| {
+        const tail_visual_offset = visualRowsBeforeFlowOffset(prepared, tail_start);
+        return @min(target, tail_visual_offset);
+    }
+    return target;
+}
+
+fn visualRowsBeforeFlowOffset(
+    prepared: *const PreparedTranscriptSurfacePaint,
+    flow_offset: usize,
+) u32 {
+    if (flow_offset == 0) return 0;
+    if (flow_offset >= prepared.bytes.len) return prepared.sourceTotalVisualRows();
+    const lines = prepared.sourceVisibleLines();
+    const visual_rows = prepared.sourceVisualRows();
+    var rows: u32 = 0;
+    for (lines, 0..) |line, index| {
+        switch (line) {
+            .transcript => |t| if (t.ref.ref.start >= flow_offset) return rows,
+            .folded_line => {},
+        }
+        if (index < visual_rows.len) rows += visual_rows[index];
+    }
+    return rows;
 }
 
 fn prepareTranscriptSurfacePaintInternal(
