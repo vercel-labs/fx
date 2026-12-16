@@ -2817,6 +2817,27 @@ pub fn markTrailingTextOperational(self: anytype) OperationalMark {
 
 /// Hides the entry with `entry_id` from the inline transcript. Returns
 /// whether the notebook holds it.
+/// Drops the first `len` bytes of assistant entry `entry_id`'s text, which
+/// rows the terminal already holds show. Returns false, changing nothing,
+/// when no assistant entry has that id.
+pub fn dropAssistantTextStart(self: anytype, entry_id: u32, len: usize) bool {
+    var index = self.notebook.entries.items.len;
+    while (index > 0) {
+        index -= 1;
+        if (self.notebook.entries.items[index].id() != entry_id) continue;
+        switch (self.notebook.entries.items[index]) {
+            .assistant_turn => |*turn| {
+                const text = &turn.segments.text;
+                text.replaceRangeAssumeCapacity(0, @min(len, text.items.len), &.{});
+                derived.noteMoved(&self.notebook, index);
+                return true;
+            },
+            else => return false,
+        }
+    }
+    return false;
+}
+
 pub fn hideEntryInline(self: anytype, entry_id: u32) bool {
     var index = self.notebook.entries.items.len;
     while (index > 0) {

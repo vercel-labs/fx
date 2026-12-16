@@ -6418,6 +6418,15 @@ pub const TranscriptSlot = blk: {
 
 pub const max_staged_assistant_tails: usize = 4096;
 
+/// Where the part of a transcript that still changes starts: at entry
+/// `entry_id`, after the first `text_offset` bytes of its text when it is an
+/// assistant entry. Every entry before it is finished
+/// (`TranscriptRuntime.takeTranscriptFrom`).
+pub const KeptTranscript = struct {
+    entry_id: u32 = 0,
+    text_offset: usize = 0,
+};
+
 const StagedTailPrefixState = struct {
     active: bool = false,
     capped_traced: bool = false,
@@ -10192,6 +10201,44 @@ pub const TranscriptRuntime = struct {
 
     pub fn hideEntryInline(self: *TranscriptRuntime, entry_id: u32) bool {
         return transcript_store.hideEntryInline(self, entry_id);
+    }
+
+    /// The entry of the first call that has not ended, the earliest row a
+    /// later tool event can still change; null when every call ended.
+    pub fn firstRunningToolEntryId(self: *const TranscriptRuntime) ?u32 {
+        var first: ?u32 = null;
+        for (self.notebook.tool_details.items) |detail| {
+            if (detail.origin == .recorded or detail.outcome != null) continue;
+            first = if (first) |id| @min(id, detail.entry_id) else detail.entry_id;
+        }
+        return first;
+    }
+
+    /// Takes the transcript of `from`, a runtime on another part of the
+    /// screen, into this new one, which has drawn nothing yet. Only what
+    /// starts at `kept` stays on show here: the rows of everything before it
+    /// stay on the terminal as they are. `from` is left with this runtime's
+    /// empty transcript, for its owner to free.
+    pub fn takeTranscriptFrom(self: *TranscriptRuntime, alloc: Allocator, from: *TranscriptRuntime, kept: KeptTranscript) !void {
+        std.debug.assert(!self.has_painted_transcript);
+        std.mem.swap(TranscriptNotebook, &self.notebook, &from.notebook);
+        std.mem.swap(@TypeOf(self.assistant_tail), &self.assistant_tail, &from.assistant_tail);
+        std.mem.swap(@TypeOf(self.staged_assistant_tails), &self.staged_assistant_tails, &from.staged_assistant_tails);
+        std.mem.swap(?Allocator, &self.staged_assistant_tails_alloc, &from.staged_assistant_tails_alloc);
+        std.mem.swap(u64, &self.staged_assistant_tail_id, &from.staged_assistant_tail_id);
+        std.mem.swap(StagedTailPrefixState, &self.staged_tail_prefix, &from.staged_tail_prefix);
+        std.mem.swap(@TypeOf(self.tail_block_previews), &self.tail_block_previews, &from.tail_block_previews);
+        var hidden: usize = 0;
+        for (0..self.notebook.entries.items.len) |index| {
+            const id = self.notebook.entries.items[index].id();
+            if (id >= kept.entry_id) break;
+            if (transcript_store.hideEntryInline(self, id)) hidden += 1;
+        }
+        const dropped = kept.text_offset > 0 and transcript_store.dropAssistantTextStart(self, kept.entry_id, kept.text_offset);
+        try self.rebuildTranscriptCacheAfterStructuredRewrite(alloc, "transcript taken below a split");
+        self.recomputeCursorFromTranscript();
+        self.markTranscriptStructureDirty();
+        debug_trace.logf("transcript", "taken below a split kept_entry={d} hidden={d} dropped_bytes={d}", .{ kept.entry_id, hidden, if (dropped) kept.text_offset else 0 });
     }
 
     /// Removes what the current answer attempt added, so a restarted answer
