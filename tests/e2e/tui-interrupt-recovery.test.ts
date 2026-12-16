@@ -970,7 +970,8 @@ while :; do sleep 1; done
       const workspace = join(root, "workspace");
       const stderrPath = join(root, "stderr.log");
       const tracePath = join(root, "trace.log");
-      const releasePath = join(root, "grep-release");
+      const grepReleasePath = join(root, "grep-release");
+      const startReleasePath = join(root, "authoritative-start-release");
       const pattern = "LATE_START_NEEDLE";
       const callId = "late_start_grep";
       const input = { pattern, head_limit: 5 };
@@ -978,9 +979,8 @@ while :; do sleep 1; done
       mkdirSync(workspace, { recursive: true });
       writeFileSync(join(home, ".fx", "settings.json"), "{}");
 
-      // The call's streamed row comes after the first text. Its start waits
-      // until the screen has taken the many small pieces of text after it,
-      // which takes about two seconds, so the cancel comes between the two.
+      // The call's provisional row renders while its authoritative start stays
+      // held in the worker queue until after the cancel.
       gateway = startFakeGateway([
         fakeGatewaySse([
           { type: "text-delta", id: "lead", delta: "Searching the workspace.\n\n" },
@@ -988,7 +988,6 @@ while :; do sleep 1; done
           { type: "tool-input-delta", id: callId, delta: JSON.stringify(input) },
           { type: "tool-input-end", id: callId },
           { type: "tool-call", toolCallId: callId, toolName: "grep_files", input },
-          ...Array.from({ length: 600 }, () => ({ type: "text-delta", id: "tail", delta: "go on. " })),
           { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
         ]),
       ]);
@@ -1008,8 +1007,10 @@ while :; do sleep 1; done
           FX_MODEL: FAKE_GATEWAY_MODEL,
           FX_TRACE_SCOPES: `${TRACE_SCOPES},tool,ui_activity,worker`,
           FX_TRACE_LOG: tracePath,
-          // The search holds its result until this file exists.
-          FX_TEST_GREP_RELEASE: releasePath,
+          // The search holds its result and the UI holds authoritative_started
+          // until their release files exist.
+          FX_TEST_GREP_RELEASE: grepReleasePath,
+          FX_TEST_AUTHORITATIVE_START_RELEASE: startReleasePath,
         },
       });
       await session.waitForComposer(TIMEOUT);
@@ -1017,12 +1018,10 @@ while :; do sleep 1; done
       await session.sendText("Search for the needle.");
       await waitForTrace(tracePath, "lifecycle_reduced kind=provisional turn_id=1", TIMEOUT);
       await waitForTrace(tracePath, `event=execution_start turn_id=1 step_id=1 call_id=${callId}`, TIMEOUT);
+      await waitForTrace(tracePath, "retained detached worker events reason=test_authoritative_start_held", TIMEOUT);
       expect(readTrace(tracePath)).not.toContain("lifecycle_reduced kind=authoritative_started");
 
       await session.sendKeys("C-c");
-      // The long text can push the row above the pane. The turn's line names
-      // the call too, and can show before the call's own row, so the wait
-      // names both rows.
       const scrollback = () => session!.captureFullScrollback();
       const cancelDeadline = Date.now() + TIMEOUT;
       const cancelledRows = ["What can fx do differently?", `● Cancelled ${pattern}`];
@@ -1034,13 +1033,24 @@ while :; do sleep 1; done
       }
       const shownRows = rowsNaming(cancelled, pattern);
       expect(shownRows.join("\n")).toContain(`Cancelled ${pattern}`);
-      writeFileSync(releasePath, "");
-      // The call's start reaches the transcript after the cancel.
+      expect(readTrace(tracePath)).not.toContain("lifecycle_reduced kind=authoritative_started");
+
+      // Release the running search first, then release the held authoritative start
+      // so it reaches the transcript after the cancel.
+      writeFileSync(grepReleasePath, "");
+      await waitForTrace(tracePath, `event=after_tool_execution`, TIMEOUT);
+      expect(readTrace(tracePath)).not.toContain("lifecycle_reduced kind=authoritative_started");
+      writeFileSync(startReleasePath, "");
       await waitForTrace(tracePath, "lifecycle_reduced kind=authoritative_started turn_id=1", TIMEOUT);
       await waitForTrace(tracePath, "finish processing queued=0", TIMEOUT);
       await expectRowsUnchanged(session, pattern, shownRows, scrollback);
       expect(await scrollback()).not.toContain("● grep_files");
-      expect(readTrace(tracePath)).toContain("late lifecycle event ignored turn_id=1 kind=authoritative_started");
+      const finalTrace = readTrace(tracePath);
+      expect(finalTrace).toContain("late lifecycle event ignored turn_id=1 kind=authoritative_started");
+      const heldTraceLines = finalTrace
+        .split("\n")
+        .filter((line) => line.includes("retained detached worker events reason=test_authoritative_start_held"));
+      expect(heldTraceLines.length).toBe(1);
       expect(readFileSync(stderrPath, "utf8")).toBe("");
       expect(session.isPaneAlive()).toBe(true);
     },
@@ -1364,6 +1374,90 @@ while :; do sleep 1; done
     TIMEOUT * 3,
   );
 
+  // Deep review of the unsent-text change: a draft that came back is kept on
+  // disk from the moment it shows, so a hard stop right after a reopen
+  // keeps it.
+  test("a draft that came back survives a hard stop right after the reopen", async () => {
+    const lab = startDraftLab("fx-draft-reopen-", []);
+    session = await TmuxSession.create({ cwd: lab.workspace, isolated: true, remainOnExit: true, width: 110, height: 30, env: lab.env });
+    await session.waitForStableComposer(TIMEOUT);
+    await session.sendLiteral("REOPEN_DRAFT_6410");
+    await waitForCondition(() => lab.newDraft().includes("REOPEN_DRAFT_6410"), "the saved draft");
+    await killPane(session);
+
+    session = await TmuxSession.create({ cwd: lab.workspace, isolated: true, remainOnExit: true, width: 110, height: 30, env: lab.env });
+    await session.waitForText("REOPEN_DRAFT_6410", TIMEOUT);
+    await waitForTrace(lab.tracePath, "event=restored", TIMEOUT);
+    await killPane(session);
+    expect(lab.newDraft()).toContain("REOPEN_DRAFT_6410");
+    expect(readTrace(lab.tracePath)).not.toContain("event=save_started bytes=0");
+  }, TIMEOUT * 3);
+
+  // A menu that borrows the box as its search keeps the person's draft
+  // aside: its query is never the draft, and opening it removes nothing.
+  test("a menu opened over a draft neither removes the draft nor keeps its query", async () => {
+    const lab = startDraftLab("fx-draft-menu-", []);
+    writeFileSync(join(lab.home, ".fx", "settings.json"), JSON.stringify({ shortcuts: { F8: "/help" } }));
+    session = await TmuxSession.create({ cwd: lab.workspace, isolated: true, width: 110, height: 30, env: lab.env });
+    await session.waitForStableComposer(TIMEOUT);
+    await session.sendLiteral("MENU_DRAFT_6410");
+    await waitForCondition(() => lab.newDraft().includes("MENU_DRAFT_6410"), "the saved draft");
+    await session.sendKeys("F8");
+    await session.sendLiteral("HELPQUERY");
+    await session.waitForText("HELPQUERY", TIMEOUT);
+    await session.sendKeys("Escape");
+    await session.waitForText("MENU_DRAFT_6410", TIMEOUT);
+    await session.sendLiteral("X");
+    await waitForCondition(() => lab.newDraft().includes("MENU_DRAFT_6410X"), "the draft after the menu");
+    const writes = [...readTrace(lab.tracePath).matchAll(/event=save_started bytes=(\d+)/g)].map((match) => Number(match[1]));
+    expect(writes).toEqual(["MENU_DRAFT_6410".length, "MENU_DRAFT_6410X".length]);
+  }, TIMEOUT * 2);
+
+  // `/new` sends its own text: the next new session in the workspace starts
+  // with an empty box, not with the command or the old draft.
+  test("/new in a new session leaves no draft for the next one", async () => {
+    const lab = startDraftLab("fx-draft-new-", []);
+    session = await TmuxSession.create({ cwd: lab.workspace, isolated: true, width: 110, height: 30, env: lab.env });
+    await session.waitForStableComposer(TIMEOUT);
+    await session.sendLiteral("/new");
+    await waitForCondition(() => lab.newDraft().includes("/new"), "the typed command saved as a draft");
+    await session.sendKeys("Enter");
+    await waitForCondition(() => lab.newDraft() === "", "the draft's removal");
+    await session.sendLiteral("AFTER_NEW_6410");
+    await waitForCondition(() => lab.newDraft().includes("AFTER_NEW_6410"), "the next session's draft");
+    expect(JSON.parse(lab.newDraft()).text).toBe("AFTER_NEW_6410");
+  }, TIMEOUT * 2);
+
+  // An unsent prompt pulled back with Up and edited is a prompt being
+  // written, so it survives a hard stop.
+  test("an edited recalled prompt survives a hard stop", async () => {
+    const lab = startDraftLab("fx-draft-recall-", [fakeGatewayFinalText("RECALL_REPLY_6410")]);
+    session = await TmuxSession.create({ cwd: lab.workspace, isolated: true, remainOnExit: true, width: 110, height: 30, env: lab.env });
+    await session.waitForStableComposer(TIMEOUT);
+    await session.sendText("FIRST_PROMPT_6410");
+    await session.waitForReplyAndTurnEnd("RECALL_REPLY_6410", TIMEOUT);
+    const id = onlySessionId(lab.home);
+    const draftPath = join(sessionDir(lab.home, id), "draft.json");
+    await session.sendKeys("Up");
+    await session.waitForText("FIRST_PROMPT_6410", TIMEOUT);
+    await session.sendLiteral(" EDITED");
+    await waitForCondition(() => existsSync(draftPath) && readFileSync(draftPath, "utf8").includes("FIRST_PROMPT_6410 EDITED"), "the edited prompt saved");
+    await killPane(session);
+
+    session = await TmuxSession.create({ cmd: `${shellQuote(FX_BIN)} --resume ${shellQuote(id)}`, cwd: lab.workspace, isolated: true, width: 110, height: 30, env: lab.env });
+    await session.waitForText("FIRST_PROMPT_6410 EDITED", TIMEOUT);
+  }, TIMEOUT * 3);
+
+  // A profile with no ~/.fx yet keeps a new session's draft as any other.
+  test("a fresh profile keeps a new session's draft", async () => {
+    const lab = startDraftLab("fx-draft-fresh-", [], { profile: false });
+    session = await TmuxSession.create({ cwd: lab.workspace, isolated: true, width: 110, height: 30, env: lab.env });
+    await session.waitForStableComposer(TIMEOUT);
+    await session.sendLiteral("FRESH_PROFILE_6410");
+    await waitForCondition(() => lab.newDraft().includes("FRESH_PROFILE_6410"), "the saved draft");
+    expect(statSync(join(lab.home, ".fx")).mode & 0o777).toBe(0o700);
+  }, TIMEOUT * 2);
+
   // Release QA: the request left fx before the prompt reached the session log,
   // so a hard stop in that gap lost a prompt the model already had. The fake
   // gateway kills fx the moment the request arrives.
@@ -1612,6 +1706,47 @@ function heldUntilReleasedResponse(state: HoldState, text = "ACTIVE_RESPONSE_HEL
     }),
     { headers: { "content-type": "text/event-stream" } },
   );
+}
+
+type DraftLab = {
+  home: string;
+  workspace: string;
+  tracePath: string;
+  env: Record<string, string | undefined>;
+  /** The text of the one new-session draft file, or "" when there is none. */
+  newDraft: () => string;
+};
+
+/** A home, a workspace, and a fake gateway for the unsent-text tests, with the draft trace on. */
+function startDraftLab(prefix: string, replies: Parameters<typeof startFakeGateway>[0], options = { profile: true }): DraftLab {
+  root = realpathSync(mkdtempSync(join(tmpdir(), prefix)));
+  const home = join(root, "home"), workspace = join(root, "workspace");
+  mkdirSync(options.profile ? join(home, ".fx") : home, { recursive: true });
+  mkdirSync(workspace);
+  gateway = startFakeGateway(replies);
+  const tracePath = join(root, "trace.log");
+  const draftsRoot = join(home, ".fx", "drafts");
+  const newDraft = () => {
+    if (!existsSync(draftsRoot)) return "";
+    for (const name of readdirSync(draftsRoot)) {
+      const path = join(draftsRoot, name, "draft.json");
+      if (existsSync(path)) return readFileSync(path, "utf8");
+    }
+    return "";
+  };
+  const env = {
+    HOME: home, AI_GATEWAY_API_KEY: "fake-draft", VERCEL_OIDC_TOKEN: undefined, FX_AUTO_UPGRADE: "0",
+    FX_MODEL: FAKE_GATEWAY_MODEL, FX_GATEWAY_BASE_URL: gateway.baseUrl, FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+    FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl, FX_TRACE_SCOPES: "draft", FX_TRACE_LOG: tracePath,
+  };
+  return { home, workspace, tracePath, env, newDraft };
+}
+
+/** Ends fx with SIGKILL, as a crash does, and closes its pane. */
+async function killPane(pane: TmuxSession): Promise<void> {
+  process.kill(pane.processPid(), "SIGKILL");
+  await pane.waitForPane(() => pane.paneStatus().dead, TIMEOUT);
+  await pane.kill();
 }
 
 async function waitForTrace(path: string, needle: string, timeoutMs: number): Promise<string> {

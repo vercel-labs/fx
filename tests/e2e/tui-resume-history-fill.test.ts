@@ -11,8 +11,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { FX_BIN } from "../evals/eval-helpers";
 import { owesTerminal, refusalAfterStop, refusalOfStoppedTerminal, requireTerminalScope, stopBusyReader } from "./busy-terminal";
-import { DONE, FRAME_BYTES, PROMPT_ROW, TIMEOUT, TRANSCRIPT_VIEW_HINT, endedFrames, exitStatus, frameFacts, measureResizes, outputEvents, owedFrameTails, paintedRead, progressSent, resumeWithLiveTurn, type OutputEvent } from "./resume-fill-harness";
-import { tmuxAvailable, turnSettled } from "./tmux-helpers";
+import { DONE, FRAME_BYTES, PROMPT_ROW, TIMEOUT, TRANSCRIPT_VIEW_HINT, endedFrames, exitStatus, frameFacts, historyWritten, measureResizes, outputEvents, owedFrameTails, paintedRead, progressSent, resumeWithLiveTurn, type OutputEvent } from "./resume-fill-harness";
+import { composerContains, tmuxAvailable, turnSettled } from "./tmux-helpers";
 
 /// The stress cases run only with `FX_RESUME_FILL_STRESS=1`. They take
 /// minutes, and the resize one reports numbers rather than checking them.
@@ -504,6 +504,29 @@ describe.skipIf(!tmuxAvailable())("tui: a resumed history fills scrollback while
 
   test("a prompt typed while the history is written: the turn shows after every frame", async () => {
     expectFacts(await resumeWithLiveTurn({ lines: 3000, send: "typed", sliceBytes: 16 * 1024 }), 3000);
+  }, TIMEOUT * 6);
+
+  test("a key typed while the history is owed: the frame that shows it writes no history row, and the fill goes on", async () => {
+    // A small budget keeps the fill going for many frames, so the key comes
+    // while rows are owed (`tests/tla/flow_ledger/FlowLedger.tla` KeyBeforeSlices).
+    const key = "Q";
+    const result = await resumeWithLiveTurn({
+      lines: 3000,
+      send: "launch",
+      sliceBytes: 4096,
+      typedKey: key,
+      duringFill: async (terminal, trace) => {
+        await terminal.waitForComposer(TIMEOUT);
+        if (historyWritten(trace())) throw new Error("The history was written before the key could land in it.");
+        await terminal.sendLiteral(key);
+        await terminal.waitForPane((pane) => composerContains(pane, key), TIMEOUT);
+        await terminal.sendKeys("BSpace");
+        await terminal.waitForComposer(TIMEOUT);
+      },
+    });
+    expectFacts(result, 3000);
+    expect(result.key_frame).toMatchObject({ key_read: true, key_frame_shows_key: true, key_frame_catch_up_rows: 0 });
+    expect(result.key_frame!.catch_up_rows_after).toBeGreaterThan(0);
   }, TIMEOUT * 6);
 
   test("a session opened from the picker: every frame stays within the budget while it fills", async () => {

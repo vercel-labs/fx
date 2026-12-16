@@ -808,9 +808,10 @@ fn nameByte(byte: u8) u8 {
 }
 
 /// The optimal string alignment distance between `a` and `b`, read with
-/// `nameByte`, or null when it is more than `limit`. Both are at most
-/// `max_suggested_name_bytes` long.
-fn editDistanceWithin(a: []const u8, b: []const u8, limit: usize) ?usize {
+/// `nameByte`, or null when either exceeds `max_suggested_name_bytes` or the
+/// distance is more than `limit`.
+pub fn editDistanceWithin(a: []const u8, b: []const u8, limit: usize) ?usize {
+    if (a.len > max_suggested_name_bytes or b.len > max_suggested_name_bytes) return null;
     if (@max(a.len, b.len) - @min(a.len, b.len) > limit) return null;
     // Row i of the table is rows[i % 3]; a swap reads row i - 2.
     var rows: [3][max_suggested_name_bytes + 1]usize = undefined;

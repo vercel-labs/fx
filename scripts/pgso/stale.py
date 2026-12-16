@@ -84,6 +84,7 @@ from scripts.pgso.pipeline import (
     instrumentation_argv,
     link_candidate,
     profile_use_argv,
+    run_with_outliner_suffix_fallback,
     verify_candidate,
     zeroext_i16_evidence,
 )
@@ -623,10 +624,15 @@ def run_candidate(arguments: argparse.Namespace) -> pathlib.Path:
         cold_rodata_exclude_functions=paths.logs / "cold-rodata-exclude.txt",
         stderr_check=stale_profile_use_stderr,
     )
-    link_candidate(toolchain, paths)
-    candidate = verify_candidate(toolchain, paths, control_identity)
-    if not candidate.artifact.preferred_headroom_met:
-        raise PgsoError("candidate meets the hard size ceiling but lacks 0.250 MiB preferred adoption headroom")
+
+    def link_and_verify(enable_outliner_suffix: bool):
+        link_candidate(toolchain, paths, enable_outliner_suffix=enable_outliner_suffix)
+        verified = verify_candidate(toolchain, paths, control_identity)
+        if not verified.artifact.preferred_headroom_met:
+            raise PgsoError("candidate meets the hard size ceiling but lacks 0.250 MiB preferred adoption headroom")
+        return verified
+
+    candidate = run_with_outliner_suffix_fallback(paths, link_and_verify)
 
     payload = {
         "schema_version": 1,

@@ -4,12 +4,13 @@
 // output replayed through its VT engine, and tmux's scrollback), what fx left
 // on the terminal, and the session it saved.
 import { expect } from "bun:test";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { fakeGatewayFinalText, fakeShellRun, heldFakeGatewayFinalText } from "../../tmux-helpers";
-import { owesTerminal, stopBusyReader } from "../../busy-terminal";
+import { owesTerminal } from "../../busy-terminal";
 import type { Case } from "../lib/case";
 import { Ask } from "../lib/ask";
+import { processState } from "../lib/proc";
 import { texts } from "../lib/screen";
 import { assistantTexts, rootSession, saved, userTexts } from "../lib/state";
 import { until } from "../lib/tui";
@@ -43,11 +44,8 @@ function rowsShown(text: string): number[] {
 
 /// Whether `pid` ended: gone, or a zombie its parent has yet to reap.
 function processEnded(pid: number): boolean {
-  try {
-    return readFileSync(`/proc/${pid}/stat`, "utf8").split(" ")[2] === "Z";
-  } catch {
-    return true;
-  }
+  const state = processState(pid);
+  return state === null || state === "Z";
 }
 
 const upTo = (n: number) => Array.from({ length: n }, (_, index) => index + 1);
@@ -149,8 +147,7 @@ const c18: Case = {
       ask.go();
       held.send(rows(1, 20));
       await until(() => /\[frame_commit\] wire_frame /.test(ask.trace()), "fx ask's first frame");
-      await stopBusyReader(ask.serverPid, () => ask.trace(), "terminal,frame_commit,ask");
-      (ask as unknown as { stopped: boolean }).stopped = true;
+      await ask.stopBusyTerminal("terminal,frame_commit,ask");
       for (let first = 21; first <= ROWS; first += 20) held.send(rows(first, Math.min(first + 19, ROWS)));
       held.release("");
       // The stopped terminal refused a write: fx owes it bytes.

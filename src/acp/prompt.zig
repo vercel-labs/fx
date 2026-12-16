@@ -1497,9 +1497,7 @@ fn callHostToolWithSchemaTypes(
         // learns of a user cancel when the call comes back cancelled: the
         // cancel's journal mark goes now, before the turn's end.
         if (result) |_| {} else |err| {
-            if (err == error.Cancelled and js_host_steering.state() == .closed) {
-                if (state.active_session) |*session| server.markCancelling(session);
-            }
+            if (err == error.Cancelled and js_host_steering.state() == .closed) hearHostUserCancel(state);
         }
         return result;
     }
@@ -2527,6 +2525,10 @@ fn handleManualCompact(
 
     const refold = try agent_runtime.keptReasoningToRefold(arena, deps.agent_stream_provider, history);
     const toolbox_menu = try session.session_rt.agent.compactionToolboxMenu(alloc, arena, history);
+    // Restores the conversation's calibration, which tells the size of the
+    // last request its model took.
+    const size = try agent_runtime.manualCompactionSize(arena, &session.session_rt.agent, history, capabilities, session.turn_settings.auto_compact_percent, session.provider, session.model);
+    summary_model.last_taken_bytes = session.session_rt.agent.lastTakenRequestBytes(session.provider.label(), session.model);
     // The summary works in `c_allocator` under the arena, which frees as the
     // summary goes (`compactor.compact`).
     var result = agent_runtime.compactContext(arena, std.heap.c_allocator, &deps, .{
@@ -2536,7 +2538,7 @@ fn handleManualCompact(
         .compactor = .{
             .history = history,
             .append_messages = session_runtime.appendHistoryChatMessages,
-            .size = try agent_runtime.manualCompactionSize(arena, &session.session_rt.agent, history, capabilities, session.turn_settings.auto_compact_percent, session.provider, session.model),
+            .size = size,
             .caller = summary_model.caller(),
             .records = if (sessionChildCapability(session)) |capability| result_store.compactorStore(capability) else null,
             .cancel_flag = &session.cancel_flag,
@@ -4335,7 +4337,7 @@ fn takeSteeringBoundary(
         // learns here or at a pulse: the cancel's journal mark goes before
         // the turn's end, as the native reader writes it.
         if (kind == .cancelled and host_steering == .closed and !ctx.closed_host_steering) {
-            if (ctx.state.active_session) |*session| server.markCancelling(session);
+            hearHostUserCancel(ctx.state);
         }
         const steered = kind == .cancelled and host_steering != .closed and
             server.takeSteeringInterrupt(ctx.state) != null;
@@ -4403,12 +4405,25 @@ fn takeSteeringBoundary(
 fn cancelOnHostSteeringClosed(ctx: *AcpContext) void {
     if (!ctx.saw_host_steering_open or ctx.closed_host_steering) return;
     const session = if (ctx.state.active_session) |*active| active else return;
-    // The cancel's journal mark goes first, so the turn's end comes after it,
-    // as the native reader writes it (`server.markCancelling`).
+    const already_cancelled = session.cancel_flag.load(.seq_cst);
+    hearHostUserCancel(ctx.state);
+    if (already_cancelled) return;
+    debug_trace.eventf("interrupt", "cancel_requested", .{}, "source=host_steering_closed", .{});
+}
+
+/// The web core reads no ACP message while a prompt runs, so it hears the
+/// user's cancel as closed host steering and does what the native reader's
+/// `server.handleCancel` does. The cancel's journal mark goes first, so the
+/// turn's end comes after it (`server.markCancelling`). The turn's steering
+/// learns that the user cancelled, so a handoff it noted earlier does not
+/// save the turn as a handoff (`sdk/tests/test-core-steering-tools.mjs`
+/// handoffThenCancel).
+fn hearHostUserCancel(state: *server.ServerState) void {
+    const session = if (state.active_session) |*active| active else return;
     server.markCancelling(session);
     session.turn_cancel.store(true, .seq_cst);
-    if (session.cancel_flag.swap(true, .seq_cst)) return;
-    debug_trace.eventf("interrupt", "cancel_requested", .{}, "source=host_steering_closed", .{});
+    session.cancel_flag.store(true, .seq_cst);
+    if (state.cfg.minimalKernel()) session.steering.cancelForUser(&session.cancel_flag);
 }
 
 /// The turn's model stream: on the web core, `WebModelStream` over `inner`.

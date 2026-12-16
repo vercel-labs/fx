@@ -27,7 +27,7 @@ pub const Owner = enum {
 /// (`State.stalled`): one that kept waiting would take every later key, Esc
 /// and Ctrl+C included, as paste bytes. What it still sends is dropped
 /// (`LateRest`) until its late end marker or as long again with no bytes.
-const paste_stall_ms: i64 = 1000;
+pub const paste_stall_ms: i64 = 1000;
 
 /// Whether `owner` holds a secret, which the paste wipes when it ends.
 fn holdsSecret(owner: Owner) bool {
