@@ -12,7 +12,9 @@
 # one session see of each other's prompts, approvals, cancels, and presence,
 # likewise not landed. AcpSubagents: child sessions in the shape of ACP's
 # Subagent Sessions, likewise not landed. Their Today configs show fx now, and each
-# must fail on the rule it names. The other configs must pass.
+# must fail on the rule it names. The other configs must pass, and so must
+# AcpPromptDeliveryAnswers, which checks that fx's answers carry no next_turn
+# today.
 #
 # AcpHistoryPages: paging a long chat's history back from its newest page
 # while fx appends to the log or rewrites it. Its planted bugs must each fail
@@ -105,6 +107,7 @@ MCAcpPromptDelivery AcpPromptDeliveryToday-lost NothingLost
 MCAcpPromptDelivery AcpPromptDeliveryToday-dropped DeliveryValues
 MCAcpPromptDelivery AcpPromptDeliveryToday-late LateRunTogether
 MCAcpPromptDelivery AcpPromptDeliveryToday-withdraw PendingRefused
+MCAcpPromptDelivery AcpPromptDeliveryAnswers -
 MCAcpFollow MCAcpFollow -
 MCAcpFollow AcpFollowToday-busy JoinWorks
 MCAcpFollow AcpFollowToday-ids StableIds
