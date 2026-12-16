@@ -30,6 +30,7 @@ pub const network_ring_capacity = network_metrics.ring_capacity;
 pub const tool_call_ring_capacity = tool_call_metrics.ring_capacity;
 pub const FailedToolCall = tool_call_metrics.FailedToolCall;
 pub const KeptText = tool_call_metrics.KeptText;
+pub const KeptCallId = tool_call_metrics.KeptCallId;
 pub const failed_tool_call_capacity = tool_call_metrics.failure_ring_capacity;
 /// Whether a tool's calls keep no arguments or result in the trace.
 pub const omitsToolPayloads = tool_call_metrics.omitsPayloads;

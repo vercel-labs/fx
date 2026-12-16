@@ -20,6 +20,7 @@ const debug_trace = @import("../shared/debug_trace.zig");
 const pasted_blocks = @import("pasted_blocks.zig");
 const composer_history = @import("composer_history.zig");
 const composer_stash = @import("composer_stash.zig");
+const own_draft = @import("own_draft.zig");
 const edit_history = @import("edit_history.zig");
 const editor_state = @import("editor_state.zig");
 const gesture_state = @import("gesture_state.zig");
@@ -325,6 +326,39 @@ pub const Runtime = struct {
             if (draft.holdsInput()) return true;
         }
         return false;
+    }
+
+    /// Where the person's own unsent text is now (`own_draft.zig`): the
+    /// draft a menu set aside while it borrows the box, nothing when
+    /// `menu_holds_box` and no draft waits aside, or else the box.
+    pub fn ownDraft(self: *const Runtime, menu_holds_box: bool) own_draft.Holder {
+        const set_aside = [_]?*const composer_stash.State{
+            if (self.model_picker_draft) |*picker| &picker.draft else null,
+            if (self.usage_draft) |*draft| draft else null,
+            if (self.effort_menu_draft) |*draft| draft else null,
+            if (self.help_menu_draft) |*draft| draft else null,
+            if (self.query_menu_draft) |*draft| draft else null,
+        };
+        for (set_aside, 0..) |maybe_draft, menu| {
+            const draft = maybe_draft orelse continue;
+            return .{ .set_aside = .{ .menu = @intCast(menu), .composer = .{
+                .edit = &draft.edit,
+                .pasted = draft.entities.pasted_blocks.items,
+                .browsing = if (draft.history_nav.index != null) .{
+                    .set_aside = draft.history_nav.draftView(),
+                    .recall_edited = draft.history_nav.recallEdited(draft.edit.text_revision),
+                } else null,
+            } } };
+        }
+        if (menu_holds_box) return .empty;
+        return .{ .box = .{
+            .edit = &self.edit_state,
+            .pasted = self.entities.pasted_blocks.items,
+            .browsing = if (self.composer_history.activeIndex() != null) .{
+                .set_aside = self.composer_history.draftView(),
+                .recall_edited = self.composer_history.recallEdited(self.edit_state.text_revision),
+            } else null,
+        } };
     }
 
     /// True when the composer holds something the person typed or attached,
@@ -637,6 +671,27 @@ test "an insert that fails to allocate leaves the image's separator its own" {
 
     try std.testing.expectEqualStrings("[Image #1] ", runtime.edit_state.input.items);
     try std.testing.expect(runtime.entities.image_tokens.items[0].owns_trailing_separator);
+}
+
+test "the person's own draft is the box, or the draft a menu set aside, never the menu's query" {
+    const alloc = std.testing.allocator;
+    var runtime: Runtime = .{};
+    defer runtime.deinit(alloc);
+    try runtime.edit_state.setText(alloc, "my draft");
+    try std.testing.expect(runtime.ownDraft(false) == .box);
+
+    runtime.setDraftAsideForQueryMenu();
+    try runtime.edit_state.setText(alloc, "settings query");
+    const held = runtime.ownDraft(true);
+    try std.testing.expect(held == .set_aside);
+    try std.testing.expectEqualStrings("my draft", held.set_aside.composer.edit.input.items);
+
+    try std.testing.expect(runtime.giveBackQueryMenuDraft(alloc));
+    try std.testing.expectEqualStrings("my draft", runtime.ownDraft(false).box.edit.input.items);
+    // A menu over an empty box holds no draft of the person's.
+    runtime.inputResetState().clearCurrent(alloc);
+    runtime.setDraftAsideForQueryMenu();
+    try std.testing.expect(runtime.ownDraft(true) == .empty);
 }
 
 test "deleting a pasted image takes the space fx added after it, from either side and from after it" {
