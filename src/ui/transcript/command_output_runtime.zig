@@ -1353,6 +1353,36 @@ pub fn flushCommandOutputSummaryDetached(
     if (was_displayed) shell.notebook.command_output_display.open_command_block = null;
     try sealCommandOutputBlock(shell, alloc, block_index);
     if (was_displayed) shell.notebook.command_output_display = .{};
+    // The block's entries wait for the resume's finish step to sync them.
+    markCommandEntriesUnsynced(shell);
+}
+
+/// Notes that some block's entries no longer show what it renders, so the
+/// next sync syncs every block.
+fn markCommandEntriesUnsynced(shell: anytype) void {
+    if (comptime hasNotebookField(@TypeOf(shell.*), "command_entries_sync_key")) shell.notebook.command_entries_sync_key = null;
+}
+
+/// What every block's entries were last rendered for: the columns and the
+/// styles. A change to either changes every block's render.
+fn commandEntriesSyncKey(shell: anytype) u64 {
+    var hasher = std.hash.Wyhash.init(0);
+    const cols: u16 = if (shell.layout.cols > 0) shell.layout.cols else 80;
+    std.hash.autoHash(&hasher, cols);
+    std.hash.autoHashStrat(&hasher, shell.command_output_render, .Deep);
+    return hasher.final();
+}
+
+fn noteCommandEntriesSynced(shell: anytype) void {
+    if (comptime hasNotebookField(@TypeOf(shell.*), "command_entries_sync_key")) shell.notebook.command_entries_sync_key = commandEntriesSyncKey(shell);
+}
+
+/// Whether every block's entries show what it renders now, so a write that
+/// changed one block needs to sync only that block.
+fn commandEntriesSynced(shell: anytype) bool {
+    if (comptime !hasNotebookField(@TypeOf(shell.*), "command_entries_sync_key")) return false;
+    const key = shell.notebook.command_entries_sync_key orelse return false;
+    return key == commandEntriesSyncKey(shell);
 }
 
 fn finishCommandOutputBlock(
@@ -3111,20 +3141,27 @@ pub fn trimFinishedCommandOutputBlock(shell: anytype, alloc: Allocator, index: u
 }
 
 pub fn syncCommandOutputBlockEntries(shell: anytype, alloc: Allocator) !bool {
-    if (shell.notebook.command_output_blocks.items.len == 0) return false;
+    if (shell.notebook.command_output_blocks.items.len == 0) {
+        noteCommandEntriesSynced(shell);
+        return false;
+    }
     var entry_index = try EntryIndex.init(alloc, shell.notebook.entries.items, 0, null);
     defer entry_index.deinit(alloc);
     var changed = false;
     for (shell.notebook.command_output_blocks.items) |block| {
         changed = try syncBlockEntries(shell, alloc, block, &entry_index) or changed;
     }
+    noteCommandEntriesSynced(shell);
     return changed;
 }
 
 /// `syncCommandOutputBlockEntries` for the one block at `index`, after a
 /// write that changed only that block: every other block's entries already
-/// show what it renders. Test builds check that with a full sync.
+/// show what it renders, unless the columns or styles changed since the
+/// last full sync or a write noted otherwise (`markCommandEntriesUnsynced`),
+/// and then it syncs every block. Test builds check that with a full sync.
 pub fn syncCommandOutputBlockEntriesAt(shell: anytype, alloc: Allocator, index: usize) !bool {
+    if (!commandEntriesSynced(shell)) return syncCommandOutputBlockEntries(shell, alloc);
     if (index >= shell.notebook.command_output_blocks.items.len) return false;
     var entry_index = try EntryIndex.init(alloc, shell.notebook.entries.items, 0, null);
     defer entry_index.deinit(alloc);
