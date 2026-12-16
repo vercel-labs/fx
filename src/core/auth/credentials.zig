@@ -131,6 +131,7 @@ pub const CatalogAccess = union(enum) {
     }
 
     pub fn publicFallbackAfterRejection(self: CatalogAccess) ?CatalogAccess {
+        if (gateway_endpoint.requestFile() != null) return null;
         return switch (self) {
             .public_only => null,
             .authenticated => |access| if (access.authority == .explicit or
@@ -481,6 +482,7 @@ pub fn resolveForProvider(
         return switch (definition.auth) {
             .none => .{ .credential = .{ .token = try alloc.dupe(u8, ""), .source = .configured } },
             .bearer => |env| .{ .credential = try loadEnvCredential(alloc, env, .configured) },
+            .bearer_file => |name| .{ .credential = .{ .token = try gateway_endpoint.loadKeyFile(alloc, name), .source = .configured } },
             // Startup never runs the helper (RULES.md R2.2); the transport asks
             // `command_auth` at request time.
             .command => .{ .credential = .{ .token = try alloc.dupe(u8, ""), .source = .configured } },
@@ -1169,7 +1171,7 @@ fn refreshFxLoginCredentialSteps(
 ) !?Credential {
     try requireSourceStorage(.fx_login);
     step.* = .lock;
-    var mutation = (try oauth_session.beginExistingMutation()) orelse {
+    var mutation = (try oauth_session.beginExistingMutation(alloc)) orelse {
         sign_in_trace.record(.refresh, true, "mode={t} outcome=no_saved_login step=lock", .{mode});
         return null;
     };
@@ -1293,6 +1295,8 @@ fn refreshFxSessionSteps(
         .token_type = refreshed.token_type,
         .team_slug = session.team_slug,
         .team_id = session.team_id,
+        // The account the login was saved under; a renewal never moves it.
+        .account_id = session.account_id,
     };
     mutation.save(alloc, replacement) catch |err| {
         debug_trace.logf("auth", "fx login refresh save failed err={s}", .{@errorName(err)});
@@ -1413,9 +1417,14 @@ fn takeCredentialFromSession(session: *oauth_session.Session, refreshed_at_ms: ?
     session.team_id = null;
     const team_slug = session.team_slug;
     session.team_slug = null;
+    // The Vercel account the login was saved under, when the sign-in named
+    // one: a login of another account is another authority.
+    const account_id = session.account_id;
+    session.account_id = null;
     return .{
         .token = token,
         .source = .fx_login,
+        .account_id = account_id,
         .team_id = team_id,
         .team_slug = team_slug,
         .refresh_after_ms = credentialRefreshAfterMs(session.expires_at_ms, refreshed_at_ms),
@@ -1472,7 +1481,7 @@ pub fn gatewayEndpointRefuses(source: ?Source) bool {
 /// source it can refresh, and the gateway endpoint's key, which the gateway's
 /// owner can replace in the key file at any time.
 pub fn sourceRenewsAfterRejection(source: Source) bool {
-    return sourceRefreshable(source) or (source == gateway_endpoint_source and gateway_endpoint.isSet());
+    return sourceRefreshable(source) or (source == gateway_endpoint_source and gateway_endpoint.isSet() and gateway_endpoint.requestFile() == null);
 }
 
 test "stored key label discloses the backend that answered" {
@@ -2123,7 +2132,9 @@ const SavedLoginFixture = struct {
         errdefer tmp.cleanup();
         const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "");
         errdefer alloc.free(home);
-        try tmp.dir.createDirPath(io_mod.getIo(), ".fx");
+        const relative_path = try std.Io.Dir.path.join(alloc, &.{ ".fx", file_name });
+        defer alloc.free(relative_path);
+        try tmp.dir.createDirPath(io_mod.getIo(), std.Io.Dir.path.dirname(relative_path).?);
         const auth_path = try std.Io.Dir.path.join(alloc, &.{ home, ".fx", file_name });
         errdefer alloc.free(auth_path);
 
@@ -2141,6 +2152,16 @@ const SavedLoginFixture = struct {
         return .{ .alloc = alloc, .tmp = tmp, .env = env, .home = home, .auth_path = auth_path };
     }
 
+    /// Writes `text` at `relative_path` under the profile, making its folder.
+    fn writeProfileFile(self: *const SavedLoginFixture, relative_path: []const u8, text: []const u8) !void {
+        const path = try std.Io.Dir.path.join(self.alloc, &.{ self.home, ".fx", relative_path });
+        defer self.alloc.free(path);
+        try std.Io.Dir.cwd().createDirPath(io_mod.getIo(), std.Io.Dir.path.dirname(path).?);
+        var file = try std.Io.Dir.createFileAbsolute(io_mod.getIo(), path, .{ .truncate = true, .permissions = std.Io.File.Permissions.fromMode(0o600) });
+        defer file.close(io_mod.getIo());
+        try file.writeStreamingAll(io_mod.getIo(), text);
+    }
+
     fn readSaved(self: *const SavedLoginFixture) ![]u8 {
         var file = try std.Io.Dir.openFileAbsolute(io_mod.getIo(), self.auth_path, .{});
         defer file.close(io_mod.getIo());
@@ -2155,10 +2176,12 @@ const SavedLoginFixture = struct {
     }
 };
 
-/// An fx login whose saved tokens and expiry the test chooses.
+/// An fx login whose saved tokens and expiry the test chooses, in the login
+/// store as the last key: the entry `team-id` names the credential
+/// `cfixture`, and `auth_path` is that credential, which holds the tokens.
 fn savedFxLogin(alloc: std.mem.Allocator, access_token: []const u8, refresh_token: []const u8, expires_at_ms: i64) !SavedLoginFixture {
-    return SavedLoginFixture.install(alloc, profile_paths.auth_file_name, .{
-        .version = 1,
+    var fixture = try SavedLoginFixture.install(alloc, "credentials/cfixture.json", .{
+        .version = 2,
         .issuer = "https://vercel.com",
         .client_id = "client",
         .access_token = access_token,
@@ -2166,9 +2189,11 @@ fn savedFxLogin(alloc: std.mem.Allocator, access_token: []const u8, refresh_toke
         .expires_at_ms = expires_at_ms,
         .scope = "openid offline_access",
         .token_type = "Bearer",
-        .team_slug = "team-slug",
-        .team_id = "team-id",
     });
+    errdefer fixture.deinit();
+    try fixture.writeProfileFile("logins/team-id.json", "{\"version\":2,\"team_id\":\"team-id\",\"team_slug\":\"team-slug\",\"credential\":\"cfixture\"}\n");
+    try fixture.writeProfileFile("logins.json", "{\"version\":2,\"last\":\"team-id\",\"keys\":[\"team-id\"]}\n");
+    return fixture;
 }
 
 const rotated_fx_login_body = "{\"access_token\":\"rotated-access\",\"refresh_token\":\"rotated-refresh\",\"expires_in\":3600,\"scope\":\"openid offline_access\",\"token_type\":\"Bearer\"}";

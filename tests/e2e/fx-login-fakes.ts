@@ -5,6 +5,7 @@
 // the issuer's URL to fx as FX_TEST_OAUTH_ISSUER_URL.
 import { chmodSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { renewKeyedFxLogin, signInKeyedFxLogin, storedKeyedFxLogin } from "./fx-login-store";
 
 export const FX_LOGIN_TEAM_ID = "team_fixture";
 
@@ -36,8 +37,13 @@ export function writeFxLogin(
 }
 
 /// Saves a new access token into the login another fx process shares, as its
-/// own refresh would. The file is replaced in one rename.
+/// own refresh would: into the login store once a new fx moved the login
+/// there, else into the old record. Each file is replaced in one rename.
 export function rotateFxLogin(home: string, accessToken: string, refreshToken = `${accessToken}-refresh`): void {
+  if (storedKeyedFxLogin(home)) {
+    renewKeyedFxLogin(home, { access_token: accessToken, refresh_token: refreshToken, expires_at_ms: Date.now() + 60 * 60 * 1000 });
+    return;
+  }
   const login = JSON.parse(readFileSync(fxLoginPath(home), "utf8"));
   login.access_token = accessToken;
   login.refresh_token = refreshToken;
@@ -45,8 +51,22 @@ export function rotateFxLogin(home: string, accessToken: string, refreshToken = 
   writeLoginFile(home, login);
 }
 
-/// Saves a login for another team, as `fx login` in another fx process would.
+/// Saves a login for another team, as `fx login` in another fx process would:
+/// beside the first team's in the login store once a new fx moved the login
+/// there, else in place of it in the old record.
 export function signInFxLoginToTeam(home: string, accessToken: string, teamId: string): void {
+  const current = storedKeyedFxLogin(home);
+  if (current) {
+    signInKeyedFxLogin(home, {
+      ...current,
+      access_token: accessToken,
+      refresh_token: `${accessToken}-refresh`,
+      expires_at_ms: Date.now() + 60 * 60 * 1000,
+      team_id: teamId,
+      team_slug: `${teamId}-slug`,
+    });
+    return;
+  }
   const login = JSON.parse(readFileSync(fxLoginPath(home), "utf8"));
   login.access_token = accessToken;
   login.refresh_token = `${accessToken}-refresh`;
@@ -56,8 +76,11 @@ export function signInFxLoginToTeam(home: string, accessToken: string, teamId: s
   writeLoginFile(home, login);
 }
 
-/// The access token the login file holds now.
+/// The access token of the login fx reads now: the login store's last key,
+/// else the old record.
 export function storedFxLoginToken(home: string): string {
+  const keyed = storedKeyedFxLogin(home);
+  if (keyed) return keyed.access_token;
   return JSON.parse(readFileSync(fxLoginPath(home), "utf8")).access_token;
 }
 
