@@ -2287,13 +2287,17 @@ for await (const line of createInterface({ input: process.stdin })) {
     );
     writeFileSync(root.profilePath, JSON.stringify({ mcpServers: { gated: { command: process.execPath, args: [script], startup_timeout_ms: 60_000 } } }));
     gateway = startFakeGateway([], { models: [{ id: "openai/gpt-5", type: "language", tags: ["tool-use"] }] });
+    // A server's share key holds the TERM it inherits, so `fx mcp list` and
+    // the session run with one TERM, as two commands in one terminal do.
+    const term = { TERM: "xterm-256color" };
+    const list = (...args: string[]) => runFx(["mcp", "list", ...args], { cwd: root.workspace, env: { ...root.env, ...term }, timeoutMs: 20_000 });
     try {
       tui = await TmuxSession.create({
         isolated: true,
         cwd: root.workspace,
         width: 100,
         height: 36,
-        env: { ...root.env, FX_GATEWAY_BASE_URL: gateway.baseUrl, FX_GATEWAY_CHAT_URL: gateway.chatUrl, FX_MODEL: "openai/gpt-5" },
+        env: { ...root.env, ...term, FX_GATEWAY_BASE_URL: gateway.baseUrl, FX_GATEWAY_CHAT_URL: gateway.chatUrl, FX_MODEL: "openai/gpt-5" },
       });
       await tui.waitForComposer(15_000);
       await tui.sendText("/mcp");
@@ -2308,9 +2312,19 @@ for await (const line of createInterface({ input: process.stdin })) {
       await markerBlinks(tui, "ready");
       expect(lineWith(await tui.capturePane(), "gated")).not.toContain("tools");
 
+      // `fx mcp list` in another terminal asks the shared owner, which has
+      // no list of this server yet either: it says no count, not 0 tools.
+      const listed = await list();
+      expect(listed.code).toBe(0);
+      expect(lineWith(listed.stdout, "gated")).toMatch(/ +ready$/);
+      const listedJson = await list("--json");
+      expect(listedJson.code).toBe(0);
+      expect(JSON.parse(listedJson.stdout).servers).toEqual([expect.objectContaining({ name: "gated", status: "ready", tools: null })]);
+
       writeFileSync(toolsListGate, "go");
       await tui.waitForText(/^ {2}gated +ready · 1 tool/m, 15_000);
       expect(lineWith(await tui.capturePane(), "gated")).not.toContain("•");
+      expect(JSON.parse((await list("--json")).stdout).servers).toEqual([expect.objectContaining({ name: "gated", status: "ready", tools: 1 })]);
     } finally {
       // The server waits on its gates; open them so it can end with fx.
       writeFileSync(initializeGate, "go");
