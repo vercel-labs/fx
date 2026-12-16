@@ -1064,8 +1064,6 @@ fn executeRegisteredTool(
     var mcp_progress_bridge = McpProgressBridge{ .ctx = ctx };
     var mcp_execution_error: ?anyerror = null;
     var dispatch_metadata: DispatchMetadata = .{};
-    var bridge_images = BridgeImages{};
-    defer bridge_images.deinit();
     var bridge_usage: BridgeUsage = .{};
     var subagent_provider = SubagentProviderState{
         .runtime = ctx,
@@ -1101,7 +1099,7 @@ fn executeRegisteredTool(
     if (has_mcp_tools or bash_program) {
         mcp_call_bridge.file_ops = bash_program;
         mcp_call_bridge.usage = &bridge_usage;
-        if (bash_program) dispatch_ctx.mcp_call_images = bridge_images.imageSink();
+        if (bash_program) dispatch_ctx.mcp_call_image_factory = bridge_image_factory;
         dispatch_ctx.mcp_call_capability = mcp_call_bridge.capability();
     }
     // A command reaches the bridge when the session has MCP tools, and with
@@ -1114,6 +1112,15 @@ fn executeRegisteredTool(
             .{ .shell_call = id, .group = ctx.output_chunk_presentation_group_id }
         else
             null;
+    }
+    // A shell call that follows a bash program holds its registration while it runs, so the images
+    // the program views during this call stay for this call's result (`attachViewedImages`).
+    var followed_program: ?*tool_bridge.bridge.Registration = null;
+    defer if (followed_program) |registration| tool_bridge.bridge.unfollow(registration);
+    if (comptime tool_bridge.supported) {
+        if (bash_program) if (dispatch_ctx.bash_session) |session| if (session.bridgeCommand()) |command| {
+            if (dispatch_ctx.mcp_call_agent) |agent| followed_program = tool_bridge.bridge.follow(command, agent.id, dispatch_ctx.mcp_call_row);
+        };
     }
     if (builtin_tools_built) dispatch_ctx.toolbox_run = toolbox_run.capability();
     const runtime_provider = if (registry.lookup(call.name)) |tool|
@@ -1179,10 +1186,13 @@ fn executeRegisteredTool(
             execution.cancelled = true;
         }
     }
-    // The bash call has returned, so its bridge calls are finished and no handler writes the
-    // images now. A canceled call keeps them in bridge_images, which its defer frees (R3.9).
+    // The bash call has returned. The images its program's `fx tool view` requests added since
+    // the last shell call are its result's; a program that is still running keeps the rest in its
+    // registration for the next shell call.
     if (comptime tool_bridge.supported) {
-        if (bash_program) try attachBridgeImages(arena, &execution, &bridge_images);
+        if (bash_program) if (dispatch_ctx.bash_session) |session| {
+            if (session.bridgeCommand()) |command| try attachViewedImages(arena, &execution, command);
+        };
     }
     return execution;
 }
@@ -1265,19 +1275,76 @@ const BridgeImages = struct {
     }
 };
 
-/// Attaches the images a bash call's `fx tool view` requests read to the call's result,
-/// once the call has returned. A canceled call's images are dropped, and the drop is
-/// logged (R3.8). The images stay in `images` until its deinit frees them (R3.9).
-fn attachBridgeImages(alloc: Allocator, execution: *ToolExecutionResult, images: *BridgeImages) !void {
-    const count = images.images.items.items.len;
-    if (count == 0) return;
+/// Attaches the images a bash program's `fx tool view` requests added to the shell call's result,
+/// once the call has returned. A canceled call takes none: they stay in the program's registration
+/// for the next shell call, or are dropped when it ends (R3.8).
+fn attachViewedImages(alloc: Allocator, execution: *ToolExecutionResult, command: u64) !void {
     if (execution.cancelled) {
-        debug_trace.logf("mcp-call", "dropped {d} viewed images of a canceled bash call: they are not attached", .{count});
+        if (execution.tool_result_memory) |*memory| if (memory.tool_images.len > 0) {
+            debug_trace.logf("mcp-call", "dropped {d} viewed images of a canceled bash call", .{memory.tool_images.len});
+            types.freeToolImages(alloc, memory.tool_images);
+            memory.tool_images = &.{};
+        };
+        debug_trace.logf("mcp-call", "a canceled bash call leaves its viewed images in its program's registration", .{});
         return;
     }
+    // The program's bash call handed its images over as it returned (bash.zig `handOffViewedImages`).
+    if (execution.tool_result_memory) |memory| if (memory.tool_images.len > 0) return;
+    try attachTakenImages(execution, try tool_bridge.bridge.takeImages(command, alloc));
+}
+
+/// Attaches `images` to the result. An empty list attaches nothing.
+fn attachTakenImages(execution: *ToolExecutionResult, images: []types.ToolImage) !void {
+    if (images.len == 0) return;
     var memory = execution.tool_result_memory orelse types.ToolResultMemory{};
-    memory.tool_images = try images.take(alloc);
+    memory.tool_images = images;
     execution.tool_result_memory = memory;
+}
+
+/// Makes the image owner of a bash program when it registers. The owner lives on the heap,
+/// since it outlives the bash call that starts the program.
+const bridge_image_factory: mcp_call_capability.ImageOwnerFactory = .{
+    .context = @ptrCast(&bridge_image_owner_marker),
+    .create_fn = createBridgeImageOwner,
+};
+var bridge_image_owner_marker: u8 = 0;
+
+fn createBridgeImageOwner(_: *anyopaque) anyerror!mcp_call_capability.ImageOwner {
+    const store = try std.heap.page_allocator.create(BridgeImages);
+    store.* = .{};
+    errdefer std.heap.page_allocator.destroy(store);
+    return .{
+        .context = store,
+        .sink = .{ .context = store, .add_fn = BridgeImages.addThroughSink },
+        .take_fn = takeOwnedImages,
+        .pending_fn = pendingOwnedImages,
+        .destroy_fn = destroyOwnedImages,
+    };
+}
+
+fn takeOwnedImages(context: *anyopaque, alloc: Allocator) anyerror![]types.ToolImage {
+    const store: *BridgeImages = @ptrCast(@alignCast(context));
+    const io = io_mod.getIo();
+    store.lock.lockUncancelable(io);
+    defer store.lock.unlock(io);
+    const copied = try types.dupeToolImages(alloc, store.images.items.items);
+    store.images.deinit();
+    store.images = .{ .alloc = std.heap.page_allocator };
+    return copied;
+}
+
+fn pendingOwnedImages(context: *anyopaque) usize {
+    const store: *BridgeImages = @ptrCast(@alignCast(context));
+    const io = io_mod.getIo();
+    store.lock.lockUncancelable(io);
+    defer store.lock.unlock(io);
+    return store.images.items.items.len;
+}
+
+fn destroyOwnedImages(context: *anyopaque) void {
+    const store: *BridgeImages = @ptrCast(@alignCast(context));
+    store.deinit();
+    std.heap.page_allocator.destroy(store);
 }
 
 fn bashToolAvailabilityRefusal(ctx: Context, operation: mcp_call_capability.BashToolRequest) ?[]const u8 {
@@ -2117,6 +2184,11 @@ fn runBridgeBashToolCall(
 ) anyerror!mcp_call_capability.CallOutcome {
     const info = try bashToolRowInfo(arena, ctx.nested_tool_registry orelse ctx.tool_registry, operation);
     const row = BridgeCallRow.startAction(ctx, arena, request_id, info.tool, tool_call.arguments_json, info.action);
+    var web_progress: BridgeWebProgress = undefined;
+    const run_ctx = withBridgeWebProgress(ctx, if (row) |value| blk: {
+        web_progress = .{ .row = value };
+        break :blk &web_progress;
+    } else null);
     if (cancel.load(.acquire)) {
         if (row) |value| value.finishAction(arena, .cancelled);
         debug_trace.logf("mcp-call", "request={s} dropped {s} before it started: canceled", .{ request_id, @tagName(operation) });
@@ -2127,7 +2199,7 @@ fn runBridgeBashToolCall(
         debug_trace.logf("mcp-call", "request={s} refused {s} before its permission check", .{ request_id, @tagName(operation) });
         return .{ .status = .tool_error, .bytes = text };
     }
-    const outcome = executeBridgeBashToolOperation(ctx, arena, operation, tool_call, usage, images, execution_authority, cancel) catch |err| {
+    const outcome = executeBridgeBashToolOperation(run_ctx, arena, operation, tool_call, usage, images, execution_authority, cancel) catch |err| {
         if (row) |value| value.finishAction(arena, if (err == error.Cancelled or cancel.load(.acquire)) .cancelled else .failed);
         if (err == error.Cancelled) {
             debug_trace.logf("mcp-call", "request={s} dropped {s} while it ran: canceled", .{ request_id, @tagName(operation) });
@@ -2150,7 +2222,54 @@ fn runBridgeBashToolCall(
     return outcome;
 }
 
-/// A bridged tool call's row: the tool's own running and done labels, from its
+/// `ctx` whose web search and fetch progress goes to `relay`'s row, and nowhere
+/// when the request shows no row, such as while no shell call follows its
+/// command. The host's own progress callbacks name the call in the turn that
+/// runs when the progress comes, but a request can outlive its turn, and one
+/// with no row names a call the transcript never opened; either is an unknown
+/// lifecycle (`applyProgressLifecycle`).
+fn withBridgeWebProgress(ctx: Context, relay: ?*BridgeWebProgress) Context {
+    var routed = ctx;
+    routed.web_search_progress_ctx = if (relay) |value| @ptrCast(value) else null;
+    routed.on_web_search_progress = if (relay != null) BridgeWebProgress.onSearch else null;
+    routed.web_fetch_progress_ctx = if (relay) |value| @ptrCast(value) else null;
+    routed.on_web_fetch_progress = if (relay != null) BridgeWebProgress.onFetch else null;
+    return routed;
+}
+
+/// Shows a bridged web request's progress on its own row, by the row's id.
+const BridgeWebProgress = struct {
+    row: BridgeCallRow,
+
+    /// Holds one progress line: its query or address is clipped to fewer bytes.
+    const line_bytes = 1024;
+
+    fn onSearch(raw: *anyopaque, _: []const u8, progress: types.WebSearchProgress) void {
+        const self: *BridgeWebProgress = @ptrCast(@alignCast(raw));
+        var buffer: [line_bytes]u8 = undefined;
+        var fixed: std.heap.FixedBufferAllocator = .init(&buffer);
+        self.show(tool_presentation.formatWebSearchProgressPlain(fixed.allocator(), progress));
+    }
+
+    fn onFetch(raw: *anyopaque, _: []const u8, progress: types.WebFetchProgress) void {
+        const self: *BridgeWebProgress = @ptrCast(@alignCast(raw));
+        var buffer: [line_bytes]u8 = undefined;
+        var fixed: std.heap.FixedBufferAllocator = .init(&buffer);
+        self.show(tool_presentation.formatWebFetchProgressPlain(fixed.allocator(), progress));
+    }
+
+    fn show(self: BridgeWebProgress, line: Allocator.Error![]u8) void {
+        const text = line catch |err| {
+            debug_trace.logf("mcp-call", "request={s} progress not shown err={s}", .{ self.row.id.call_id, @errorName(err) });
+            return;
+        };
+        self.row.publisher.push(.{ .progress = .{ .id = self.row.id, .text = text } }) catch |err| {
+            debug_trace.logf("mcp-call", "request={s} progress not shown err={s}", .{ self.row.id.call_id, @errorName(err) });
+        };
+    }
+};
+
+/// A bridged web call's row: the web tool's own running and done labels, from its
 /// registered spec, so it reads as a direct call's row does. Its failed label is
 /// the one every non-subagent failed call uses, so the transcript writes the verb
 /// once, as "Couldn't fetch <target>".
@@ -4592,7 +4711,7 @@ test "images taken from a bridged view stay valid after its BridgeImages is dein
     try std.testing.expectEqualStrings("image/png", taken[0].mime_type);
 }
 
-test "a finished bash call attaches the images its views read, and a canceled one drops them with a trace line" {
+test "a finished bash call attaches the images its views read, and a canceled one leaves them with a trace line" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -4611,7 +4730,7 @@ test "a finished bash call attaches the images its views read, and a canceled on
     defer kept.deinit();
     try kept.add(png, "image/png");
     var finished = ToolExecutionResult{ .status = .success, .model_output = "" };
-    try attachBridgeImages(alloc, &finished, &kept);
+    try attachTakenImages(&finished, try kept.take(alloc));
     const attached = finished.tool_result_memory orelse return error.TestExpectedAttachedImages;
     defer types.freeToolImages(alloc, attached.tool_images);
     try std.testing.expectEqual(@as(usize, 1), attached.tool_images.len);
@@ -4620,7 +4739,7 @@ test "a finished bash call attaches the images its views read, and a canceled on
     defer dropped.deinit();
     try dropped.add(png, "image/png");
     var canceled = ToolExecutionResult{ .status = .success, .model_output = "", .cancelled = true };
-    try attachBridgeImages(alloc, &canceled, &dropped);
+    try attachViewedImages(alloc, &canceled, 0);
     try std.testing.expect(canceled.tool_result_memory == null);
 
     debug_trace.shutdown();
@@ -4628,7 +4747,7 @@ test "a finished bash call attaches the images its views read, and a canceled on
     defer trace_file.close(io_mod.getIo());
     const trace = try io_mod.readFileToEnd(alloc, &trace_file, 8192);
     defer alloc.free(trace);
-    try std.testing.expect(std.mem.find(u8, trace, "dropped 1 viewed images of a canceled bash call") != null);
+    try std.testing.expect(std.mem.find(u8, trace, "a canceled bash call leaves its viewed images in its program's registration") != null);
 }
 
 /// Waits, with a deadline, until the worker shows a question. A test thread answers or cancels it then.
@@ -6534,6 +6653,82 @@ test "bridged web_search under a deny rule is refused when the bash session's re
         .needs_turn => return error.TestExpectedDeny,
     }
     try std.testing.expectEqual(@as(usize, 0), backend.calls);
+}
+
+test "a bridged search sends its progress only under its own row" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const Rows = struct {
+        started: usize = 0,
+        progress: usize = 0,
+        /// Each progress line names the row's own id, the turn included.
+        foreign_ids: usize = 0,
+        last_buf: [128]u8 = undefined,
+        last_len: usize = 0,
+
+        fn push(raw: *anyopaque, event: types.ToolLifecycleEvent) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            switch (event) {
+                .authoritative_started => self.started += 1,
+                .progress => |line| {
+                    self.progress += 1;
+                    if (line.id.turn_id != 6 or !std.mem.eql(u8, line.id.call_id, "fx-mcp-call-91")) self.foreign_ids += 1;
+                    self.last_len = @min(line.text.len, self.last_buf.len);
+                    @memcpy(self.last_buf[0..self.last_len], line.text[0..self.last_len]);
+                },
+                else => {},
+            }
+        }
+
+        fn save(_: *anyopaque, _: types.BridgeCallRecord) anyerror!void {}
+    };
+    var backend = WebSearchBackendFixture{};
+    var cancel: std.atomic.Value(bool) = .init(false);
+    for ([_]bool{ false, true }) |with_row| {
+        var progress = WebSearchProgressCapture{};
+        var rows = Rows{};
+        var rt = TestRuntime{
+            .workspace_root = "/unused",
+            .permission_mode = .yolo,
+            .nested_tool_registry = test_builtin_tools.registry,
+            .web_search_runtime_ready = true,
+            .web_search_backend = .{ .ctx = @ptrCast(&backend), .execute_fn = WebSearchBackendFixture.search },
+            .web_search_progress_ctx = @ptrCast(&progress),
+            .on_web_search_progress = WebSearchProgressCapture.onProgress,
+        };
+        defer rt.deinit(alloc);
+        var ctx = rt.context();
+        ctx.nested_tool_lifecycle = .{ .context = @ptrCast(&rows), .push_fn = Rows.push, .save_bridge_call_fn = Rows.save };
+        // A request shows a row only while a shell call follows its command,
+        // such as after the program's call yielded and before a wait follows it.
+        ctx.output_chunk_lifecycle_id = if (with_row) .{ .turn_id = 6, .call_id = "shell-call" } else null;
+        var state = McpCallBridgeState{ .runtime = ctx, .file_ops = true };
+        const request_id = if (with_row) "fx-mcp-call-91" else "fx-mcp-call-90";
+        const allowed = switch (try authorizeBridgeBashTool(@ptrCast(&state), arena, request_id, .{ .web_search = .{ .query = "zig release notes" } })) {
+            .allow => |value| value,
+            .deny, .needs_turn => return error.TestExpectedAllow,
+        };
+        const outcome = try runBridgeCall(@ptrCast(&state), arena, request_id, "web_search", "", allowed, &cancel);
+        try std.testing.expectEqual(mcp_call_capability.CallStatus.ok, outcome.status);
+        // The host's own callbacks name the call in whatever turn runs when the
+        // progress comes, so a bridged request never uses them.
+        try std.testing.expectEqual(@as(usize, 0), progress.searching_count);
+        try std.testing.expectEqual(@as(usize, 0), progress.found_count);
+        if (with_row) {
+            try std.testing.expectEqual(@as(usize, 1), rows.started);
+            // The row's running line, then the search's two progress lines.
+            try std.testing.expectEqual(@as(usize, 3), rows.progress);
+            try std.testing.expectEqual(@as(usize, 0), rows.foreign_ids);
+            try std.testing.expectEqualStrings("Found 3 results for zig release notes", rows.last_buf[0..rows.last_len]);
+        } else {
+            // With no row, progress would name a call the transcript never opened.
+            try std.testing.expectEqual(@as(usize, 0), rows.started);
+            try std.testing.expectEqual(@as(usize, 0), rows.progress);
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 2), backend.calls);
 }
 
 test "a nested call of a tool with no permission contract is refused with its name, not allowed" {

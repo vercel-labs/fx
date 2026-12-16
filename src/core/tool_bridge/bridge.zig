@@ -28,6 +28,7 @@ const io_mod = @import("../shared/io.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const poll_once = @import("../shared/poll_once.zig");
 const text_utils = @import("../shared/text_utils.zig");
+const types = @import("../shared/types.zig");
 const command_runner = @import("../execution/command_runner.zig");
 const capability_mod = @import("capability.zig");
 const edit_blocks = @import("edit_blocks.zig");
@@ -123,8 +124,9 @@ pub const Facts = struct {
     /// Whether the command is a bash tool program, which may change files through
     /// `fx tool`. Only such a program's requests get the file handler.
     file_ops: bool = false,
-    /// Where a bash tool program's `fx tool view` images go, set with `file_ops`.
-    images: ?capability_mod.ImageSink = null,
+    /// The owner of a bash tool program's `fx tool view` images, set with `file_ops`. The
+    /// registration takes it over: it is destroyed when the registration ends.
+    images: ?capability_mod.ImageOwner = null,
 };
 
 /// One running command, registered as an owner. It ends when the command
@@ -267,6 +269,8 @@ var bridge_state: mcp_call.State = .{ .capacity = 0, .entry_limit = 0 };
 /// returns, and `commandEnded` must follow the command's end
 /// (`managed_execution` `EndNotice`).
 pub fn register(agent: capability_mod.AgentCapability, row: ?capability_mod.RowTarget, root_user_intent_context: []const u8, facts: Facts) !*Registration {
+    // Until the registration takes the image owner, a failed registration destroys it.
+    errdefer if (facts.images) |owner| owner.destroy_fn(owner.context);
     const io = io_mod.getIo();
     bridge.mutex.lockUncancelable(io);
     defer bridge.mutex.unlock(io);
@@ -291,6 +295,7 @@ pub fn register(agent: capability_mod.AgentCapability, row: ?capability_mod.RowT
         .token_hex = wire.tokenHex(token),
         .facts = owned,
     };
+    registration.facts.images = facts.images;
     registration.variables = .{
         .{ .name = wire.socket_env, .value = bridge.socket_path.? },
         .{ .name = wire.token_env, .value = &registration.token_hex },
@@ -303,6 +308,7 @@ pub fn register(agent: capability_mod.AgentCapability, row: ?capability_mod.RowT
 
 fn ownFacts(facts: Facts) !Facts {
     var owned = facts;
+    owned.images = null;
     owned.chat = null;
     owned.agent = null;
     owned.workspace_root = null;
@@ -637,6 +643,17 @@ fn stopLocked(io: std.Io) void {
     beginStopLocked(io);
 }
 
+/// Takes the images the command `id` names added since its last take, for the shell call that
+/// follows the command, copied into `alloc`. Empty when no registration names `id`.
+pub fn takeImages(id: u64, alloc: std.mem.Allocator) ![]types.ToolImage {
+    const io = io_mod.getIo();
+    bridge.mutex.lockUncancelable(io);
+    defer bridge.mutex.unlock(io);
+    const registration = findLocked(id) orelse return &.{};
+    const owner = registration.facts.images orelse return &.{};
+    return owner.take_fn(owner.context, alloc);
+}
+
 /// Takes `registration` out of the bridge and frees it. Returns whether it
 /// was the last one. Called with `bridge.mutex` held.
 fn removeLocked(registration: *Registration) bool {
@@ -647,6 +664,11 @@ fn removeLocked(registration: *Registration) bool {
         }
     }
     gpa.free(registration.root_user_intent_context);
+    if (registration.facts.images) |owner| {
+        const pending = owner.pending_fn(owner.context);
+        if (pending > 0) debug_trace.logf("mcp-call", "dropped {d} viewed images of command owner={d}: no shell call followed the command to take them", .{ pending, @backingInt(registration.owner) });
+        owner.destroy_fn(owner.context);
+    }
     freeFacts(registration.facts);
     registration.* = undefined;
     gpa.destroy(registration);
@@ -1555,7 +1577,7 @@ const Check = struct {
             .root_user_intent_context = registration.root_user_intent_context,
             .cancel = cancel,
             .file_ops = registration.facts.file_ops,
-            .images = registration.facts.images,
+            .images = if (registration.facts.images) |owner| owner.sink else null,
             .usage = &registration.usage,
         }) catch |err| return .{
             .capability = null,

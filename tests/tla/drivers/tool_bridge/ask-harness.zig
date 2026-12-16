@@ -277,11 +277,6 @@ fn firstMain(self: *Harness, run: *Run) void {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    var rules = [_]types.PermissionRule{.{
-        .permission = @constCast("ask_user_question"),
-        .pattern = @constCast("**"),
-        .action = .ask,
-    }};
     const ctx = tool_runtime.Context{
         .workspace_root = self.root,
         .ignored_list_entries = &.{},
@@ -299,7 +294,7 @@ fn firstMain(self: *Harness, run: *Run) void {
         .nested_tool_registry = builtin_tools.registry,
         .permission_mode = .ask,
         .permission_grants = &.{},
-        .permission_rules = .{ .rules = &rules },
+        .permission_rules = .{ .rules = &self.ask_rules },
         .worker = self.worker,
         .permission_prompter = self.prompter(),
         .cancel_flag = &run.cancel,
@@ -472,6 +467,13 @@ const Harness = struct {
     notes: std.ArrayList([]const u8) = .empty,
     agent: tool_bridge.capability.AgentCapability = undefined,
     bridge_ctx: ?tool_runtime.Context = null,
+    // bridge_ctx points here, and it serves requests after the program's
+    // first call returns, so the rules live as long as the harness.
+    ask_rules: [1]types.PermissionRule = .{.{
+        .permission = @constCast("ask_user_question"),
+        .pattern = @constCast("**"),
+        .action = .ask,
+    }},
 
     fn create(alloc: Allocator, root: []const u8, ui: bool) !*Harness {
         const managed_runtime = try alloc.create(managed.Runtime);

@@ -19,6 +19,7 @@ import { findActiveFileApprovalBlock } from "./tui-render-assertions";
 import {
   FAKE_GATEWAY_MODEL,
   fakeGatewayFinalText,
+  fakeGatewaySse,
   fakeGatewayToolCall,
   startDynamicFakeGateway,
   startFakeGateway,
@@ -2677,7 +2678,11 @@ describe("TUI bash ask", () => {
       await active.waitForText("CHILD_TUI_DONE", TIMEOUT);
       await active.waitForComposer(TIMEOUT);
 
-      const childRequest = gateway.requests.find((request) => request.body.includes('"toolCallId":"child_ask"'));
+      // The parent's answer can end before the child's bash call returns, so
+      // wait for the child's next model request, the one that carries the answer.
+      const childAsked = (request: { body: string }) => request.body.includes('"toolCallId":"child_ask"');
+      expect(await waitForCondition(() => gateway.requests.some(childAsked), TIMEOUT)).toBe(true);
+      const childRequest = gateway.requests.find(childAsked);
       expect(childRequest).toBeDefined();
       const output = toolResultText(childRequest!.body, "child_ask");
       expect(output).toContain("exit=0");
@@ -3159,6 +3164,136 @@ describe("TUI bash tty in ask mode", () => {
     120_000,
   );
 });
+
+test.skipIf(!tmuxAvailable())(
+  "TUI bash search and web after a yield, during wait_more or with no call following, keep fx running",
+  async () => {
+    const searchReply = () =>
+      fakeGatewaySse([
+        { type: "tool-call", toolCallId: "search_worker_1", toolName: "exa_search", input: { query: "zig release notes" }, providerExecuted: true },
+        { type: "tool-result", toolCallId: "search_worker_1", result: { results: [{ title: "Zig downloads", url: "https://ziglang.org/download/" }] } },
+        { type: "finish", finishReason: { unified: "stop", raw: "stop" }, usage: { inputTokens: { total: 5 }, outputTokens: { total: 7 } } },
+      ]);
+    const runs = [
+      { op: "search", follow: "wait_more" },
+      { op: "search", follow: "none" },
+      { op: "web", follow: "wait_more" },
+      { op: "web", follow: "none" },
+    ] as const;
+    for (const run of runs) {
+      const fixture = createFixture(`fx-tui-bash-${run.op}-${run.follow}-after-yield-`, { experimental: { bash_tool: true } });
+      // The web request's lookup waits at this hold, after its progress, and the
+      // release is never written, so no query leaves the test.
+      const dnsReady = join(fixture.root, "dns.ready");
+      const dnsRelease = join(fixture.root, "dns.release");
+      const go = join(fixture.workspace, "go");
+      const searchExit = join(fixture.workspace, "search_exit.txt");
+      const reached = run.op === "search" ? searchExit : dnsReady;
+      const command = [
+        "while [ ! -e go ]; do sleep 0.05; done",
+        run.op === "search"
+          ? 'search "zig release notes" > search_out.txt; echo "search=$?" > search_exit.txt'
+          : 'web "https://example.invalid/after-yield" > web_out.txt; echo "web=$?" > web_exit.txt',
+      ].join("\n");
+      const done = `AFTER_YIELD_${run.op.toUpperCase()}_${run.follow === "none" ? "ALONE" : "WAITED"}_DONE`;
+      let waitServed = false;
+      const gateway = startDynamicFakeGateway(async (body) => {
+        if (body.includes("gateway.exa_search")) return searchReply();
+        if (toolResultText(body, "b_run") === "") return fakeGatewayToolCall("b_run", "bash", { command });
+        if (run.follow === "wait_more" && toolResultText(body, "b_wait") === "") {
+          waitServed = true;
+          return fakeGatewayToolCall("b_wait", "bash", { command: "wait_more" });
+        }
+        if (run.follow === "none") {
+          // The turn stays open, with no call following the program, until its request ran.
+          writeFileSync(go, "");
+          await waitForCondition(() => existsSync(reached), TIMEOUT);
+        }
+        return fakeGatewayFinalText(done);
+      });
+      gateways.push(gateway);
+      const active = await launch(fixture, gateway, FX_BIN, {
+        FX_TEST_WEB_FETCH_DNS_READY: dnsReady,
+        FX_TEST_WEB_FETCH_DNS_RELEASE: dnsRelease,
+      });
+
+      await active.sendText(`Run the ${run.op} program.`);
+      await active.waitForText("Running", TIMEOUT);
+      // Steering makes the running call return, with the program still running.
+      await active.sendText("Keep going.");
+      if (run.follow === "wait_more") {
+        await waitForCondition(() => waitServed, TIMEOUT);
+        await active.waitForText("Running wait_more", TIMEOUT);
+        writeFileSync(go, "");
+      }
+      await waitForCondition(() => existsSync(reached) || !active.isAlive(), TIMEOUT);
+      if (!active.isAlive()) throw new Error(`fx ended after the ${run.op} request: ${readFileSync(fixture.stderrPath, "utf8")}`);
+      if (run.op === "web" && run.follow === "wait_more") {
+        // The request waits at its lookup, so the turn ends with Esc, and the
+        // request stays where it is.
+        await active.sendKeys("Escape");
+        await active.waitForComposer(TIMEOUT);
+      } else {
+        await active.waitForText(done, TIMEOUT);
+      }
+      expect(active.isAlive()).toBe(true);
+      expect(readFileSync(fixture.stderrPath, "utf8")).toBe("");
+      expect(existsSync(reached)).toBe(true);
+      if (run.op === "search") expect(readFileSync(searchExit, "utf8")).toBe("search=0\n");
+      await active.kill();
+    }
+  },
+  180_000,
+);
+
+test.skipIf(!tmuxAvailable())(
+  "TUI bash search under its row whose reply comes after its turn ended keeps fx running",
+  async () => {
+    const fixture = createFixture("fx-tui-bash-search-next-turn-", { experimental: { bash_tool: true } });
+    const searchExit = join(fixture.workspace, "search_exit.txt");
+    let searchAsked = false;
+    let releaseSearch = false;
+    const gateway = startDynamicFakeGateway(async (body) => {
+      if (body.includes("gateway.exa_search")) {
+        // The search's progress comes with its reply, held until the next turn runs.
+        searchAsked = true;
+        await waitForCondition(() => releaseSearch, TIMEOUT);
+        return fakeGatewaySse([
+          { type: "tool-call", toolCallId: "search_worker_1", toolName: "exa_search", input: { query: "zig release notes" }, providerExecuted: true },
+          { type: "tool-result", toolCallId: "search_worker_1", result: { results: [{ title: "Zig downloads", url: "https://ziglang.org/download/" }] } },
+          { type: "finish", finishReason: { unified: "stop", raw: "stop" }, usage: { inputTokens: { total: 5 }, outputTokens: { total: 7 } } },
+        ]);
+      }
+      if (body.includes("NEXT_TURN_PROMPT")) {
+        releaseSearch = true;
+        await waitForCondition(() => existsSync(searchExit), TIMEOUT);
+        return fakeGatewayFinalText("SEARCH_NEXT_TURN_DONE");
+      }
+      if (toolResultText(body, "b_search") === "") {
+        return fakeGatewayToolCall("b_search", "bash", { command: 'search "zig release notes" > search_out.txt; echo "search=$?" > search_exit.txt' });
+      }
+      return fakeGatewayFinalText("SEARCH_FIRST_TURN_DONE");
+    });
+    gateways.push(gateway);
+    const active = await launch(fixture, gateway);
+
+    // The search starts while its bash call follows the program, so it shows a
+    // row in that call's turn.
+    await active.sendText("Search for zig release notes.");
+    await waitForCondition(() => searchAsked, TIMEOUT);
+    // Steering makes the call return, and the turn ends with the search still running.
+    await active.sendText("Keep going.");
+    await active.waitForText("SEARCH_FIRST_TURN_DONE", TIMEOUT);
+    await active.sendText("NEXT_TURN_PROMPT go on.");
+    await waitForCondition(() => existsSync(searchExit) || !active.isAlive(), TIMEOUT);
+    if (!active.isAlive()) throw new Error(`fx ended after the search's reply: ${readFileSync(fixture.stderrPath, "utf8")}`);
+    await active.waitForText("SEARCH_NEXT_TURN_DONE", TIMEOUT);
+    expect(active.isAlive()).toBe(true);
+    expect(readFileSync(fixture.stderrPath, "utf8")).toBe("");
+    expect(readFileSync(searchExit, "utf8")).toBe("search=0\n");
+  },
+  60_000,
+);
 
 test.skipIf(!tmuxAvailable())(
   "TUI bash attack 9 (profile): profile leaving out subagent and skill refuses bridged agent and skill ops in yolo and ask mode",
