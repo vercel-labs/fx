@@ -5905,7 +5905,7 @@ pub const history_bytes_per_frame: usize = 128 * 1024;
 /// (`TranscriptRuntime.screenProofWire`): enough for any view a frame kept a
 /// state near, far less than a long resumed part, whose feed would start
 /// again in each frame a key stopped.
-const proof_feed_bytes: usize = 1024 * 1024;
+pub const proof_feed_bytes: usize = 1024 * 1024;
 /// The same, for a frame that shows input.
 const proof_feed_bytes_with_input: usize = 16 * 1024;
 /// The smallest per-frame history budget `FX_TEST_HISTORY_SLICE_BYTES` may set.
@@ -13742,6 +13742,9 @@ pub const TranscriptRuntime = struct {
         /// terminal holds every final row.
         bytes: []u8,
         first_row: u32,
+        /// The rows end with the text of the reply, which its next text
+        /// continues (`RawEntryClass.resumed_reply`).
+        ends_in_reply: bool = false,
     };
 
     /// The rows the terminal lacks (`LackedRows`). A provisional assistant
@@ -13761,7 +13764,24 @@ pub const TranscriptRuntime = struct {
         var at_start = try transcript_painter.controlBoundaryAt(alloc, flow, self.layout.cols, start, null);
         defer at_start.deinit(alloc);
         const bytes = try std.mem.concat(alloc, u8, &.{ at_start.resume_bytes, flow[start..end] });
-        return .{ .bytes = bytes, .first_row = first_row };
+        return .{ .bytes = bytes, .first_row = first_row, .ends_in_reply = self.lastShownEntryIsReply() };
+    }
+
+    /// Whether the last entry the transcript shows is the reply's text, or
+    /// rows of it that an earlier resume wrote again.
+    fn lastShownEntryIsReply(self: *const TranscriptRuntime) bool {
+        var index = self.notebook.entries.items.len;
+        while (index > 0) {
+            index -= 1;
+            const entry = self.notebook.entries.items[index];
+            if (!transcript_blocks.isEntryVisibleInCompactPresentation(entry)) continue;
+            return switch (entry) {
+                .assistant_turn => |turn| turn.segments.text.items.len > 0,
+                .raw_bytes => |raw| raw.class == .resumed_reply,
+                else => false,
+            };
+        }
+        return false;
     }
 
     /// The first visual row of the flow `prepared` lays out that the
@@ -13775,25 +13795,40 @@ pub const TranscriptRuntime = struct {
         alloc: Allocator,
         prepared: *const transcript_painter.PreparedTranscriptSurfacePaint,
     ) !u32 {
-        const view: struct { first: u32, written: u32 } = switch (self.transcript_commit_state) {
+        // An area that drew no row of the flow yet, such as the empty view a
+        // restart starts (`startEmptyCommittedView`), leaves the terminal
+        // lacking every row.
+        if (self.committed_frame_layout.transcript_area.isEmpty()) return 0;
+        // The kept states let the proof start near the view, not at the
+        // flow's first byte, which a reply longer than `proof_feed_bytes`
+        // never reaches.
+        const view: struct { first: u32, written: u32, kept: ProofKeptStates } = switch (self.transcript_commit_state) {
             .invalid => return 0,
-            .stable => |anchor| view: {
-                const first = committedProjectionVisualOffset(anchor);
+            .stable => |*anchor| view: {
+                const first = committedProjectionVisualOffset(anchor.*);
                 const owed_behind = anchor.history_catchup_pending and anchor.history_visual_offset < first;
-                break :view .{ .first = first, .written = if (owed_behind) anchor.history_visual_offset else std.math.maxInt(u32) };
+                break :view .{
+                    .first = first,
+                    .written = if (owed_behind) anchor.history_visual_offset else std.math.maxInt(u32),
+                    .kept = anchorKeptStates(anchor),
+                };
             },
-            .recovering => |receipt| .{
+            .recovering => |*receipt| .{
                 .first = receipt.accepted_visual_offset,
-                .written = if (recoveryOwesRows(receipt, receipt.accepted_history_visual_offset, receipt.accepted_visual_offset))
+                .written = if (recoveryOwesRows(receipt.*, receipt.accepted_history_visual_offset, receipt.accepted_visual_offset))
                     receipt.accepted_history_visual_offset
                 else
                     std.math.maxInt(u32),
+                .kept = receiptKeptStates(receipt),
             },
         };
         const held = self.terminal_owed.heldScreen();
+        // The owed frame can have scrolled rows above its view that the
+        // terminal never took, and with no held screen nothing says how
+        // many: every row goes again, so none is lost (R3.8).
         if (held == null and self.terminal_owed.hasOwedFrame()) {
-            debug_trace.logf("terminal", "first row the terminal lacks unknown: no held screen for the owed frame; replaying from the view row={d}", .{view.first});
-            return @min(view.first, view.written);
+            debug_trace.logf("terminal", "first row the terminal lacks unknown: no held screen for the owed frame; replaying from the first row view={d}", .{view.first});
+            return 0;
         }
         const screen = if (held) |value| &value.grid else self.shadow_vt orelse return 0;
         const behind: u32 = if (held) |value| value.rest_scrolls else 0;
@@ -13805,7 +13840,7 @@ pub const TranscriptRuntime = struct {
         const cursor_row_kept = screen.cursor_col > lastCharacterCol(screen, screen.cursor_row);
         const rows_to_cursor = (screen.cursor_row + @intFromBool(cursor_row_kept)) -| start.screen_row;
         if (rows_to_cursor == 0) return @min(start.flow_row, view.written);
-        var wire = (try self.screenProofWire(alloc, prepared, prepared.bytes, prepared.sourceTotalVisualRows(), start.flow_row, start.screen_row, rows_to_cursor, null, null, self.frame_checkpoint)) orelse
+        var wire = (try self.screenProofWire(alloc, prepared, prepared.bytes, prepared.sourceTotalVisualRows(), start.flow_row, start.screen_row, rows_to_cursor, view.kept, null, self.frame_checkpoint)) orelse
             return @min(start.flow_row, view.written);
         defer wire.deinit(alloc);
         const run = try screen_proof.run(alloc, screen, wire.expected(self.frame_presentation), start.screen_row, stale_from);
@@ -15753,7 +15788,7 @@ pub const TranscriptRuntime = struct {
         const self: *TranscriptRuntime = @ptrCast(@alignCast(ctx));
         const alloc = self.shadow_vt_alloc orelse return;
         // Without it fx cannot tell which rows the terminal holds, and a
-        // restart replays the rows the frame's view shows (`firstRowTerminalLacks`).
+        // restart replays every row (`firstRowTerminalLacks`).
         const held = render_engine.terminal_diff.heldScreen(alloc, before, cols, rows, wire, taken) catch |err| {
             debug_trace.logf("terminal", "held screen not kept err={s}", .{@errorName(err)});
             return;

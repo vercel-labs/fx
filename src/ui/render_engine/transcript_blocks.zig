@@ -201,6 +201,10 @@ pub const RawEntryClass = enum {
     turn_cancellation,
     subagent_status,
     unknown_raw,
+    /// Rows of a reply that fx ask writes again after a resume, while the
+    /// reply's text goes on: they draw as its text does, and the reply's
+    /// next text continues under them as in one entry (FXC-3850).
+    resumed_reply,
 };
 
 pub const TranscriptBlockKind = enum {
@@ -273,6 +277,7 @@ pub fn blockKindForRawClass(class: RawEntryClass) TranscriptBlockKind {
         .turn_cancellation => .cancel_notice,
         .subagent_status => .subagent_status,
         .unknown_raw => .unknown_raw,
+        .resumed_reply => .assistant_turn,
     };
 }
 
@@ -334,6 +339,7 @@ pub fn entryClassForEntry(entry: TranscriptEntry) TranscriptEntryClass {
             .turn_cancellation => .cancel_notice,
             .subagent_status => .subagent_status,
             .unknown_raw => .unknown_raw,
+            .resumed_reply => .assistant_turn,
         },
     };
 }
@@ -4338,6 +4344,9 @@ fn renderedVisualRows(bytes: []const u8, cols: u16) usize {
 const BlockSequenceState = struct {
     previous_kind: ?TranscriptBlockKind = null,
     previous_ends_with_newline: bool = false,
+    /// The previous block is a `resumed_reply`, whose text the next
+    /// assistant text block continues.
+    previous_resumed_reply: bool = false,
     emitted_any: bool = false,
     final_tail_newlines: usize = 0,
 
@@ -4373,6 +4382,7 @@ const BlockSequenceState = struct {
     ) void {
         self.previous_kind = kind;
         self.previous_ends_with_newline = ends_with_newline;
+        self.previous_resumed_reply = false;
         self.final_tail_newlines = tail_newlines;
         self.emitted_any = true;
     }
@@ -4683,6 +4693,7 @@ const RenderEntriesBuilder = struct {
             if (byte == '\n') self.line_index += 1;
         }
         self.sequence.observe(block.kind, false, block.stored_tail_newlines);
+        self.sequence.previous_resumed_reply = entry == .raw_bytes and entry.raw_bytes.class == .resumed_reply;
     }
 
     fn finish(self: *RenderEntriesBuilder, alloc: Allocator) !RenderedEntries {
@@ -4764,7 +4775,11 @@ fn renderEntriesInterruptible(
         defer block.deinit(alloc);
         if (!renderedBlockHasContent(block)) continue;
 
-        try builder.appendBlock(alloc, entry, block, options, &.{}, checkpoint);
+        if (block.kind == .assistant_turn and builder.sequence.previous_resumed_reply) {
+            try builder.appendContinuedBlock(alloc, entry, block, options, &.{}, checkpoint);
+        } else {
+            try builder.appendBlock(alloc, entry, block, options, &.{}, checkpoint);
+        }
     }
     if (options.capture_at == entries.len) try builder.capture(alloc, options, entries.len);
     try appendTailEntries(&builder, alloc, options.tail, cols, styles, options, checkpoint);
