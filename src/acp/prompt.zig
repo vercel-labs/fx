@@ -4271,6 +4271,7 @@ fn agentRuntimeDeps(ctx: *AcpContext) agent_runtime.AgentRuntimeDeps {
         .push_turn_failure_notice = pushTurnFailureNotice,
         .push_hook_notice = pushHookNotice,
         .push_context_notice = pushContextNotice,
+        .skill_description_notices = .trace,
         // The same path: once per session, as a notice where the client shows them.
         .push_session_notice = pushSessionNotice,
         .push_command_output_complete = pushCommandOutputComplete,
