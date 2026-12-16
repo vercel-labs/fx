@@ -56,7 +56,7 @@ pub fn wrap(inner: std.Io) std.Io {
     } else {
         wrapped_vtable = inner.vtable.*;
         wrapped_vtable.netConnectIp = netConnectIp;
-        if (builtin.target.os.tag == .linux) wrapped_vtable.netLookup = netLookup;
+        if (termux.supported) wrapped_vtable.netLookup = netLookup;
         wrapped_inner = inner.vtable;
     }
     return .{ .userdata = inner.userdata, .vtable = &wrapped_vtable };

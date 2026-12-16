@@ -4,6 +4,8 @@ const io_mod = @import("io.zig");
 const HostName = std.Io.net.HostName;
 const IpAddress = std.Io.net.IpAddress;
 
+// libfx sends network requests through its host, not the CLI's resolver.
+pub const supported = builtin.target.os.tag == .linux and !@import("build_options").libfx_kernel;
 pub const prefix = "/data/data/com.termux/files/usr";
 
 const Queue = std.Io.Queue(HostName.LookupResult);
@@ -11,7 +13,7 @@ const resolver_path = "/dev/socket/dnsproxyd";
 const lookup_timeout: std.Io.Timeout = .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(5) } };
 
 pub fn active() bool {
-    return builtin.target.os.tag == .linux and isPrefix(io_mod.getenv("PREFIX"));
+    return supported and isPrefix(io_mod.getenv("PREFIX"));
 }
 
 fn isPrefix(value: ?[]const u8) bool {
