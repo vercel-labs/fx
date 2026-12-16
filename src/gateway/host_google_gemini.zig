@@ -32,7 +32,7 @@ pub fn provider(context: *Context) stream_provider.Provider {
         .project_replay_fn = gemini_interactions_protocol.project_replay,
         .binds_reasoning_fn = vercel_model_policy.bindsReasoningAnyForm,
         .from_openai_or_anthropic_fn = vercel_model_policy.fromOpenAIOrAnthropic,
-        .fixed_efforts_fn = google_gemini_models.fixedEfforts,
+        .fixed_efforts_fn = google_gemini.fixedEfforts,
     };
 }
 
@@ -186,7 +186,7 @@ test "host Google fixes the same thinking levels as native Google, with no catal
         const native = google_gemini.agent_stream_provider.fixedEfforts(model).?;
         const host = adapter.fixedEfforts(model) orelse return error.TestHostGoogleLevelsUnfixed;
         try std.testing.expectEqual(native.len, host.len);
-        for (native, host) |want, got| try std.testing.expectEqualStrings(want.label(), got.label());
+        for (native.slice(), host.slice()) |want, got| try std.testing.expectEqualStrings(want.label(), got.label());
     }
 }
 
