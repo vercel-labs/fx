@@ -64,6 +64,9 @@ pub const Seen = struct {
     }
 };
 
+/// A browser host has no home and no other processes: it keeps no store.
+const keeps_store = !(builtin.target.os.tag == .wasi or builtin.target.os.tag == .freestanding);
+
 /// The longest `generation` file read; a longer one reads as no signal.
 const max_generation_bytes = 32;
 
@@ -75,7 +78,7 @@ pub const Store = struct {
     dir_path: []u8,
 
     pub fn open(alloc: Allocator, key: Key) !?Store {
-        if (comptime builtin.target.os.tag == .wasi or builtin.target.os.tag == .freestanding) return null;
+        if (comptime !keeps_store) return null;
         const home = io_mod.homeDir() orelse return null;
         const dir_path = try profile_paths.rootPath(alloc, home, &.{ "billing", key.slice() });
         return .{ .alloc = alloc, .dir_path = dir_path };
@@ -179,8 +182,9 @@ pub const Registration = struct {
     name: []u8,
 };
 
-/// Numbers this process's wait files, so two waits never share one.
-var next_registration_id = std.atomic.Value(u64).init(1);
+/// Numbers this process's wait files, so two waits never share one. 32 bits,
+/// since a browser build has no 64-bit atomics.
+var next_registration_id = std.atomic.Value(u32).init(1);
 
 /// One waiting request's view of its key: registered while it waits, so
 /// every fx window counts it, and fired once when a new signal comes. A
@@ -267,12 +271,14 @@ fn waitPid(name: []const u8) ?std.posix.pid_t {
 }
 
 fn currentPid() std.posix.pid_t {
+    if (comptime !keeps_store) return 0;
     return std.c.getpid();
 }
 
 /// Whether a process with this id runs. A zombie counts as gone, and a
 /// check that fails counts as running, so a live wait is never removed.
 fn processAlive(alloc: Allocator, pid: std.posix.pid_t) bool {
+    if (comptime !keeps_store) return true;
     if (pid <= 0) return false;
     return process_tree.processIsAlive(alloc, pid) catch true;
 }
