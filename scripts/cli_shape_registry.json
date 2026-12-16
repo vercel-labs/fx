@@ -183,6 +183,10 @@
       "job": "test",
       "stability": "internal"
     },
+    "FX_TEST_BILLING_POLL_MS": {
+      "job": "test",
+      "stability": "internal"
+    },
     "FX_TEST_CACHE_WARMING_TTL_MS": {
       "job": "test",
       "stability": "internal"
