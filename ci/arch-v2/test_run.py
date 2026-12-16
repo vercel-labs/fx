@@ -954,6 +954,16 @@ class CiTests(CiCase):
         self.assertIn("\\x0a", failures[0])
         self.assertFalse(any(char in failures[0] for char in "\u202e\n"), failures)
 
+    def test_planted_architecture_pull_request_on_a_base_that_is_no_commit_is_one_escaped_line(self) -> None:
+        body = "Ticket: FXC-7\nKind: docs\nSize: 0 bytes\n"
+        kind, lines, failures = run.architecture_report(self.repo.root, "dedede\u202e", self.head, body)
+        self.assertEqual("docs", kind)
+        self.assertEqual(["kind: docs, diff cannot be read"], lines)
+        self.assertEqual(1, len(failures))
+        self.assertTrue(failures[0].startswith("diff: cannot read the change: "), failures)
+        self.assertNotIn("\u202e", failures[0])
+        self.assertNotIn("\n", failures[0])
+
     def test_planted_architecture_pull_request_with_a_hostile_name_shows_it_escaped(self) -> None:
         self.repo.stage(f"docs/{HOSTILE_NAME}.txt", "x\n")
         self.head = self.repo.commit_index()

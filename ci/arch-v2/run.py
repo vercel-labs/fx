@@ -92,7 +92,11 @@ def check_file_report(repo: pathlib.Path, base: str) -> tuple[list[str], list[st
 def architecture_report(repo: pathlib.Path, base: str, head: str, body: str) -> tuple[str | None, list[str], list[str]]:
     """The kind the PR text names, or None, and the lines and failures."""
     kind, failures = pr_rules.text_problems(body)
-    changes = pr_rules.diff_changes(repo, base, head)
+    try:
+        changes = pr_rules.diff_changes(repo, base, head)
+    except subprocess.CalledProcessError as error:
+        reason = display(error.stderr.decode("utf-8", "surrogateescape").strip())
+        return kind, [f"kind: {kind or 'unknown'}, diff cannot be read"], [display(failure) for failure in failures] + [f"diff: cannot read the change: {reason}"]
     failures += pr_rules.frozen_problems(changes)
     if kind is not None:
         failures += pr_rules.kind_problems(kind, changes)
