@@ -18024,6 +18024,166 @@ tmuxTest("a subagent at a Codex usage limit goes on by itself at the reset", asy
   expect(readFileSync(stderrPath, "utf8")).toBe("");
 }, 60_000);
 
+/** AI Gateway's refusal of a request past a used-up budget (HTTP 402). */
+function budgetRefusal(): Response {
+  return Response.json({
+    error: {
+      code: "quota_for_entity_exceeded",
+      message: "User budget exceeded. Current spend: $50.00, limit: $50.00. Team owners can edit this budget in AI Gateway Budgets & Spend.",
+    },
+  }, { status: 402 });
+}
+
+const budgetQuestion = "Your AI Gateway user budget is used up. fx tries again by itself every 2 seconds. What should fx do now?";
+
+// tests/tla/billing_wait/BillingWait.tla Heals, BoundedRate: a used-up
+// budget waits with the switches that change who pays, and fx sends the
+// request again by itself on its poll until the budget works.
+tmuxTest("a used-up AI Gateway budget offers its switches and sends again by itself once the budget works", async () => {
+  home = mkdtempSync(join(tmpdir(), "fx-budget-heals-"));
+  stderrPath = join(home, "stderr.log");
+  writeFileSync(stderrPath, "");
+  let calls = 0;
+  gateway = startDynamicFakeGateway(async (body) => {
+    if (body.includes(TITLE_GENERATION_MARKER)) return fakeResponsesTitleDefault();
+    calls += 1;
+    if (calls === 1) return budgetRefusal();
+    return fakeGatewaySse([
+      { type: "text-delta", id: "healed", delta: "BUDGET_HEALED" },
+      { type: "finish", finishReason: { unified: "stop", raw: "stop" } },
+    ]);
+  }, { models: [{ id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"] }] });
+  oauth = startFakeOAuth(ACQUIRED_LOGIN_TOKEN, undefined, 3600, Infinity, {
+    teams: [
+      { id: "team_123", slug: "vercel-labs", name: "Vercel Labs" },
+      { id: "team_456", slug: "other-team", name: "Other Team" },
+    ],
+  });
+  chatgptOauth = startFakeChatGptOAuth({ responsesHandler: async () => codexTextReply("UNUSED") });
+  writeSeededFxLogin(home, Date.now() + 60 * 60 * 1000, oauth.issuerUrl, "team_123");
+  writeSeededChatGptLogin(home, chatgptOauth.accessToken);
+  session = await startFx(home, stderrPath, gateway, oauth.issuerUrl, undefined, {
+    ...chatgptOauth.env, AI_GATEWAY_API_KEY: undefined, FX_TEST_BILLING_POLL_MS: "2000",
+  });
+  await session.waitForComposer(TIMEOUT);
+  await session.sendText("Fix the failing test.");
+  const asked = await session.waitForPane((pane) => joined(pane).includes(budgetQuestion), TIMEOUT);
+  // BoundedRate: one request, then the picker; Vercel's message shows as is.
+  expect(calls).toBe(1);
+  expect(joined(asked)).toContain("User budget exceeded. Current spend: $50.00, limit: $50.00.");
+  expect(asked).toContain("Switch team");
+  expect(asked).toContain("Switch to Codex");
+  expect(asked).toContain("Cancel this turn");
+  expect(asked).not.toContain("rejected this request");
+  // Heals: nobody answers, and the next poll sends the request again.
+  await session.waitForText("BUDGET_HEALED", TIMEOUT);
+  await session.waitForText("The AI Gateway budget works again · fx sent the request again", TIMEOUT);
+  expect(calls).toBe(2);
+  expect(readFileSync(stderrPath, "utf8")).toBe("");
+}, 60_000);
+
+// Only the switches the person has: one team and no other connected kind
+// leave Cancel alone. Esc ends the wait, and its poll sends nothing.
+tmuxTest("a used-up budget with no other team or kind offers only Cancel, and Esc ends its wait", async () => {
+  home = mkdtempSync(join(tmpdir(), "fx-budget-bare-"));
+  stderrPath = join(home, "stderr.log");
+  writeFileSync(stderrPath, "");
+  const bodies: string[] = [];
+  gateway = startDynamicFakeGateway(async (body) => {
+    if (body.includes(TITLE_GENERATION_MARKER)) return fakeResponsesTitleDefault();
+    bodies.push(body);
+    if (body.includes("BUDGET_NEXT")) {
+      return fakeGatewaySse([
+        { type: "text-delta", id: "next", delta: "BUDGET_NEXT_DONE" },
+        { type: "finish", finishReason: { unified: "stop", raw: "stop" } },
+      ]);
+    }
+    return budgetRefusal();
+  }, { models: [{ id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"] }] });
+  oauth = startFakeOAuth(ACQUIRED_LOGIN_TOKEN, undefined, 3600, Infinity, {
+    teams: [{ id: "team_123", slug: "vercel-labs", name: "Vercel Labs" }],
+  });
+  writeSeededFxLogin(home, Date.now() + 60 * 60 * 1000, oauth.issuerUrl, "team_123");
+  session = await startFx(home, stderrPath, gateway, oauth.issuerUrl, undefined, {
+    AI_GATEWAY_API_KEY: undefined, FX_TEST_BILLING_POLL_MS: "2000",
+  });
+  await session.waitForComposer(TIMEOUT);
+  await session.sendText("Fix the failing test.");
+  const asked = await session.waitForPane((pane) => joined(pane).includes(budgetQuestion), TIMEOUT);
+  expect(asked).not.toContain("Switch team");
+  expect(asked).not.toContain("Switch to");
+  expect(asked).toContain("Cancel this turn");
+  await session.sendKeys("Escape");
+  await session.waitForComposer(TIMEOUT);
+  // NoCancelledResend: past two polls nothing went out for the ended wait.
+  await session.sendText("BUDGET_NEXT");
+  await session.waitForText("BUDGET_NEXT_DONE", TIMEOUT);
+  expect(bodies.filter((body) => !body.includes("BUDGET_NEXT"))).toHaveLength(1);
+  expect(readFileSync(stderrPath, "utf8")).toBe("");
+}, 60_000);
+
+// "Switch to Codex" changes who pays: the chat switches to Codex, and the
+// message comes back in the composer, as any switch during a wait gives it.
+tmuxTest("Switch to Codex on a used-up budget switches the chat and gives the message back", async () => {
+  home = mkdtempSync(join(tmpdir(), "fx-budget-codex-"));
+  stderrPath = join(home, "stderr.log");
+  writeFileSync(stderrPath, "");
+  gateway = startDynamicFakeGateway(async (body) => {
+    if (body.includes(TITLE_GENERATION_MARKER)) return fakeResponsesTitleDefault();
+    return budgetRefusal();
+  }, { models: [{ id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"] }] });
+  oauth = startFakeOAuth(ACQUIRED_LOGIN_TOKEN, undefined, 3600, Infinity, {
+    teams: [{ id: "team_123", slug: "vercel-labs", name: "Vercel Labs" }],
+  });
+  chatgptOauth = startFakeChatGptOAuth({ responsesHandler: async () => codexTextReply("CODEX_PAYS") });
+  writeSeededFxLogin(home, Date.now() + 60 * 60 * 1000, oauth.issuerUrl, "team_123");
+  writeSeededChatGptLogin(home, chatgptOauth.accessToken);
+  session = await startFx(home, stderrPath, gateway, oauth.issuerUrl, undefined, {
+    ...chatgptOauth.env, AI_GATEWAY_API_KEY: undefined, FX_TEST_BILLING_POLL_MS: "60000",
+  });
+  await session.waitForComposer(TIMEOUT);
+  await session.sendText("BUDGET_SWITCH_TASK");
+  const asked = await session.waitForPane((pane) => joined(pane).includes("Your AI Gateway user budget is used up."), TIMEOUT);
+  const digit = /(\d)\)\s+Switch to Codex/.exec(asked)?.[1];
+  expect(digit).toBeDefined();
+  await session.sendKeys(digit!);
+  await session.waitForPane((pane) => pane.includes("Codex") && pane.split("\n").some((line) => line.includes("┃ BUDGET_SWITCH_TASK")), TIMEOUT);
+  expect(readFileSync(stderrPath, "utf8")).toBe("");
+}, 60_000);
+
+// "Switch team" opens the Vercel sign-in's team list; another team pays from
+// then on, and the message comes back in the composer.
+tmuxTest("Switch team on a used-up budget opens the team list, and a pick gives the message back", async () => {
+  home = mkdtempSync(join(tmpdir(), "fx-budget-team-"));
+  stderrPath = join(home, "stderr.log");
+  writeFileSync(stderrPath, "");
+  gateway = startDynamicFakeGateway(async (body) => {
+    if (body.includes(TITLE_GENERATION_MARKER)) return fakeResponsesTitleDefault();
+    return budgetRefusal();
+  }, { models: [{ id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"] }] });
+  oauth = startFakeOAuth(ACQUIRED_LOGIN_TOKEN, undefined, 3600, Infinity, {
+    teams: [
+      { id: "team_123", slug: "vercel-labs", name: "Vercel Labs" },
+      { id: "team_456", slug: "other-team", name: "Other Team" },
+    ],
+  });
+  writeSeededFxLogin(home, Date.now() + 60 * 60 * 1000, oauth.issuerUrl, "team_123");
+  session = await startFx(home, stderrPath, gateway, oauth.issuerUrl, undefined, {
+    AI_GATEWAY_API_KEY: undefined, FX_TEST_BILLING_POLL_MS: "60000",
+  });
+  await session.waitForComposer(TIMEOUT);
+  await session.sendText("BUDGET_TEAM_TASK");
+  const asked = await session.waitForPane((pane) => joined(pane).includes("Your AI Gateway user budget is used up."), TIMEOUT);
+  const digit = /(\d)\)\s+Switch team/.exec(asked)?.[1];
+  expect(digit).toBeDefined();
+  await session.sendKeys(digit!);
+  await session.waitForPane((pane) => pane.includes("other-team") && pane.includes("vercel-labs"), TIMEOUT);
+  await session.sendLiteral("other");
+  await session.sendKeys("Enter");
+  await session.waitForPane((pane) => pane.split("\n").some((line) => line.includes("┃ BUDGET_TEAM_TASK")), TIMEOUT);
+  expect(readFileSync(stderrPath, "utf8")).toBe("");
+}, 60_000);
+
 // tests/tla/billing_wait/BillingWait.tla ParentToldOnce: fx's own resends of
 // a subagent's wait that are refused the same way are the same wait, so main
 // hears of it once and runs no turn for each resend.

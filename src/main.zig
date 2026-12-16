@@ -2044,6 +2044,10 @@ const App = struct {
         try AuthAppRuntime.runProviderCommand(self, agent);
     }
 
+    pub fn switchProviderForWait(self: *App, agent: *agents.Agent, target: model_provider.ProviderId) !void {
+        try AuthAppRuntime.switchProviderForWait(self, agent, target);
+    }
+
     pub fn requestPromptRetryAfterAuth(_: *App, agent: *agents.Agent) void {
         InputSubmitRuntime.requestPromptRetryAfterAuth(agent);
     }

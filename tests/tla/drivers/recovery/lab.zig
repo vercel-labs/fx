@@ -36,6 +36,8 @@ const Op = struct {
     capped: bool = false,
     /// A plan limit that resets by itself (`Recovery.tla` planLimit "heals").
     heals: bool = false,
+    /// With `quota`: a used-up AI Gateway budget.
+    budget: bool = false,
 };
 
 /// The provider's waits a capped failure carries: the Google AI Ultra plan's
@@ -235,6 +237,7 @@ fn run(lab: *Lab, op: Op, result: *Result) void {
             .updates_refused = op.updates_refused,
             .resend_waits_ms = if (op.capped) &lab_resend_waits_ms else null,
             .heals = op.heals,
+            .budget = op.budget,
         } }));
     } else if (is(op.op, "wait")) {
         result.plan = planOut(lab.wait());

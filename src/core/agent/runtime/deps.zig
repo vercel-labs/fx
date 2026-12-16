@@ -220,6 +220,37 @@ pub const DailyLimitAsk = struct {
     reset_named: bool = false,
 };
 
+/// The person's answer to the picker of a used-up AI Gateway budget. Each
+/// switch changes who pays, so only the person makes it; nobody needs to
+/// answer, since fx sends the request again by itself (`woke`).
+pub const BudgetChoice = union(enum) {
+    /// "Switch team": open the team list of the Vercel sign-in. Picking
+    /// another team ends the turn with the prompt back in the composer.
+    switch_team,
+    /// "Switch to Codex" and the like: switch the chat to that connected
+    /// provider. The switch ends the turn with the prompt back in the composer.
+    switch_to: model_provider.ProviderId,
+    /// "Cancel this turn", or Esc.
+    cancel,
+    /// Nobody answered, and the poll came: the picker closed, and fx sends
+    /// the request again (`BudgetAsk.heals_in_ms`;
+    /// `tests/tla/billing_wait/BillingWait.tla` TimerFires).
+    woke,
+};
+
+/// What the picker of a used-up AI Gateway budget asks about.
+pub const BudgetAsk = struct {
+    /// The budget the refusal names, such as "user budget".
+    budget_words: []const u8 = "budget",
+    /// fx sends the request again in this many milliseconds, so the picker
+    /// wakes then (`BudgetChoice.woke`).
+    heals_in_ms: ?u64 = null,
+    /// How often the wait sends again, as the question says.
+    poll_ms: u64,
+    /// The request's credential, so only a Vercel sign-in offers its teams.
+    credential_source: ?types.CredentialSource = null,
+};
+
 pub const CredentialRefreshMode = auth_runtime.CredentialRefreshMode;
 
 /// Ordered text emitted by the agent runtime. Payloads are borrowed for the
@@ -575,6 +606,11 @@ pub const AgentRuntimeDeps = struct {
     /// blocks until they answer, or until a limit that heals resets
     /// (`DailyLimitChoice.woke`). Only the TUI sets it.
     ask_daily_limit: ?*const fn (ctx: *anyopaque, ask: DailyLimitAsk) anyerror!DailyLimitChoice = null,
+    /// Asks the person what to do when the AI Gateway budget is used up, and
+    /// blocks until they answer or the wait's poll comes
+    /// (`BudgetChoice.woke`). It offers only the switches the person has.
+    /// Only the TUI sets it.
+    ask_budget: ?*const fn (ctx: *anyopaque, ask: BudgetAsk) anyerror!BudgetChoice = null,
     /// The provider and model a waiting request continues with, taken once
     /// from the worker's own copy so the worker thread never touches the
     /// view's strings. Null: the request keeps the job's model.

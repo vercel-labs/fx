@@ -150,8 +150,9 @@ VARIABLES
     refuses,        \* world: a fallback that refuses effort updates answers the request
     localFault,     \* world: fx itself fails a send before it leaves
     notSent,        \* the module waits for the person because fx could not send (`not_sent`)
-    planLimit,      \* the wait is for a plan limit: "heals" while fx sends again on its
-                    \* own at the reset, "waits" when it does not, else "none"
+    planLimit,      \* the wait is for a plan limit or a used-up budget: "heals" while fx
+                    \* sends again on its own at the reset or poll, "waits" when it
+                    \* does not, else "none"
     picked          \* a model the person picked waits for the sign-in resend on the wire
 
 \* Every variable but `picked`, which only PickDuringPoll and PickKept change.
@@ -310,9 +311,10 @@ SendNow(waited) ==
 \* as an ordinary one. Planted defect pick_dropped: the pick changes
 \* nothing, so the request waits for the sign-in again, as fx did.
 OnFail(kind) ==
-    \* A failure that needs the person may be a plan limit, which resets by
-    \* itself (a Codex or Grok usage limit) or does not (a Gemini daily
-    \* limit). A sign-in wait's own resend keeps the sign-in's need.
+    \* A failure that needs the person may be a plan limit or budget, which
+    \* heals by itself (a Codex or Grok usage limit, a used-up AI Gateway
+    \* budget) or does not (a Gemini daily limit). A sign-in wait's own
+    \* resend keeps the sign-in's need.
     /\ planLimit' \in IF kind = "need_user" /\ ~polling THEN {"none", "heals", "waits"} ELSE {"none"}
     /\ polling' = FALSE
     /\ notSent' = FALSE
@@ -1021,11 +1023,11 @@ HostEnds ==
     /\ LimitKept
 
 \* A wait for a plan limit that resets by itself, such as a Codex or Grok
-\* usage limit, sends again on its own at the reset while the person's
-\* picker waits (recovery.zig sendAfterReset; tests/tla/billing_wait/
-\* BillingWait.tla TimerFires says when and how often). The limit may still
-\* be there, and a refusal the same way waits again: TroubleClears is the
-\* reset.
+\* usage limit, or for a used-up AI Gateway budget, sends again on its own
+\* at the reset or the poll while the person's picker waits (recovery.zig
+\* sendAfterReset; tests/tla/billing_wait/BillingWait.tla TimerFires says
+\* when and how often). The limit may still be there, and a refusal the
+\* same way waits again: TroubleClears is the reset.
 HealPoll ==
     /\ alive /\ ~unattended /\ phase = "need_user"
     /\ (planLimit = "heals" \/ (Bug = "heal_after_relaunch" /\ planLimit # "none"))

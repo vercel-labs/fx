@@ -122,8 +122,13 @@ pub const Failure = struct {
     /// the reset (`retry_after_ms`), or after `Start.billing_poll_ms` when
     /// none is named, while the person's picker waits. A person's plain
     /// continue still does not answer it (`tests/tla/billing_wait/
-    /// BillingWait.tla` Heals, BoundedRate).
+    /// BillingWait.tla` Heals, BoundedRate). With `quota`: the wait sends
+    /// again after `Start.billing_poll_ms`, as for a used-up AI Gateway
+    /// budget, which names no reset.
     heals: bool = false,
+    /// With `quota`: the account's AI Gateway budget is used up, rather than
+    /// its credits, so the status line says so.
+    budget: bool = false,
 
     pub const Kind = enum(u8) {
         /// No path to the gateway; nothing was sent.
@@ -286,6 +291,9 @@ pub const State = struct {
     /// module sends again at `wait_until_ms` (`Failure.heals`). A new process
     /// asks again without it, as for any other question.
     heals: bool = false,
+    /// The wait for the person is for a used-up budget (`Failure.budget`).
+    /// Not saved: a new process names it as out of credits.
+    budget: bool = false,
     /// `Start.billing_poll_ms`, or `billing_poll_ms`.
     billing_poll_ms: u64 = billing_poll_ms,
 };
@@ -507,7 +515,7 @@ fn onFailed(state: *State, failure: Failure, now_ms: u64) Plan {
             waitForSignInAgain(state, now_ms)
         else
             askSignIn(state, now_ms),
-        .quota => askUser(state, .quota, now_ms),
+        .quota => askQuota(state, failure.heals, failure.budget, now_ms),
         .daily_limit => askDailyLimit(state, failure.retry_after_ms, failure.heals, now_ms),
         .content_filter => resendAfterContentFilter(state, now_ms),
         .not_sent => if (polled and !signed_in)
@@ -690,6 +698,7 @@ fn sendNow(state: *State, now_ms: u64, extra: Send) Plan {
     // A send ends the wait, so a later question never sends on its own at
     // this one's reset (`tests/tla/recovery/Recovery.tla` AskingHostWaits).
     state.heals = false;
+    state.budget = false;
     state.attempt +|= 1;
     const send: Send = .{
         .compact_first = extra.compact_first,
@@ -828,6 +837,28 @@ fn askUser(state: *State, need: Status.Need, now_ms: u64) Plan {
         .status = show(state, needStatus(need)),
     };
 }
+
+/// Waits for the person after credits or a budget ran out. A wait that heals
+/// sends again by itself after `billing_poll_ms`, as a used-up budget's
+/// does, since Vercel names no reset (`tests/tla/billing_wait/BillingWait.tla`
+/// TimerFires).
+fn askQuota(state: *State, heals: bool, budget: bool, now_ms: u64) Plan {
+    noteCause(state, .quota, null);
+    state.phase = .need_user;
+    state.need = .quota;
+    state.flowing = false;
+    state.heals = heals;
+    state.budget = budget;
+    if (heals) state.wait_until_ms = now_ms +| healWaitMs(state, null);
+    const status = if (budget) needOf(.quota, budget_status_text, "") else needStatus(.quota);
+    return .{
+        .save = encode(state, now_ms),
+        .status = show(state, status),
+    };
+}
+
+/// The status line of a wait for a used-up AI Gateway budget.
+const budget_status_text = "AI Gateway budget used up";
 
 /// Waits for the person after fx itself failed to send the request. It asks
 /// as a rejected request does, so every host that answers a rejected
@@ -2075,6 +2106,25 @@ test "a send ends a healing wait, so a later question never sends on its own" {
     try testing.expectEqual(false, state.heals);
     _ = step(&state, .{ .failed = .{ .kind = .rejected } }, 3_000);
     try testing.expect(step(&state, .tick, 1_000_000).send == null);
+}
+
+test "a used-up budget names the budget and sends again by itself after the billing poll" {
+    var state: State = .{};
+    _ = step(&state, .{ .start = .{ .billing_poll_ms = 4_000 } }, 0);
+    const asked = step(&state, .{ .failed = .{ .kind = .quota, .heals = true, .budget = true } }, 1_000);
+    try testing.expectEqual(Status.Need.quota, asked.status.?.need.?);
+    try testing.expectEqualStrings("AI Gateway budget used up", asked.status.?.text.slice());
+    try testing.expectEqual(@as(?u64, 4_000), healsInMs(&state, 1_000));
+    try testing.expect(step(&state, .tick, 4_999).send == null);
+    try testing.expect(step(&state, .tick, 5_000).send != null);
+    try testing.expectEqual(false, state.budget);
+    // Out of credits keeps its words and waits for the person.
+    var credits: State = .{};
+    _ = startNew(&credits, 0, false);
+    const out = step(&credits, .{ .failed = .{ .kind = .quota } }, 1_000);
+    try testing.expectEqualStrings("Out of credits", out.status.?.text.slice());
+    try testing.expectEqual(@as(?u64, null), healsInMs(&credits, 1_000));
+    try testing.expect(step(&credits, .tick, 1_000_000).send == null);
 }
 
 test "a daily limit that does not heal never sends on its own" {

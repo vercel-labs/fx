@@ -892,6 +892,14 @@ pub const WorkerEvent = union(enum) {
     /// The out-of-credits picker's "Switch provider": `/provider` opens while
     /// the request waits.
     open_provider_picker,
+    /// A used-up budget's "Switch team": the Vercel sign-in's team list opens
+    /// while the request waits; picking another team ends the wait.
+    open_team_switch,
+    /// A used-up budget's "Switch to Codex" and the like: the chat switches
+    /// to this built-in provider while the request waits, and the switch
+    /// ends the wait. Only its kind travels, so every queued event stays
+    /// small: a configured provider's id is larger than any other payload.
+    switch_provider_for_wait: std.meta.Tag(model_provider.ProviderId),
     semantic_notice: *const types.SemanticNotice,
     /// A turn checked the launch `--effort` against the model's levels: the
     /// screen shows the effort it runs at as the session's, and the launch
@@ -7970,6 +7978,8 @@ pub fn dupeWorkerEvent(alloc: std.mem.Allocator, event: WorkerEvent) !WorkerEven
         .open_model_picker => .open_model_picker,
         .open_google_api_key_picker => .open_google_api_key_picker,
         .open_provider_picker => .open_provider_picker,
+        .open_team_switch => .open_team_switch,
+        .switch_provider_for_wait => |provider| .{ .switch_provider_for_wait = provider },
         .semantic_notice => |notice| .{ .semantic_notice = try boxOrFree(alloc, try types.dupeSemanticNotice(alloc, notice.*), types.freeSemanticNotice) },
         .launch_effort_settled => |settled| .{ .launch_effort_settled = try boxOrFree(alloc, settled.*, freeNothing(model_capabilities.SettledLaunchEffort)) },
         .model_call => |record| .{ .model_call = try boxOrFree(alloc, try types.dupeModelCallRecord(alloc, record.*), types.freeModelCallRecordStrings) },
@@ -8010,7 +8020,7 @@ pub fn freeWorkerEvent(alloc: std.mem.Allocator, event: WorkerEvent) void {
             owned.deinit(alloc);
         },
         .notification => {},
-        .open_model_picker, .open_google_api_key_picker, .open_provider_picker => {},
+        .open_model_picker, .open_google_api_key_picker, .open_provider_picker, .open_team_switch, .switch_provider_for_wait => {},
         .semantic_notice => |notice| freeBox(alloc, notice, types.freeSemanticNotice),
         .launch_effort_settled => |settled| alloc.destroy(settled),
         .model_call => |record| freeBox(alloc, record, types.freeModelCallRecordStrings),

@@ -2085,6 +2085,14 @@ pub fn Runtime(comptime App: type) type {
             try startProviderSwitch(app, agent, target, allow_login, intent, null, null);
         }
 
+        /// A used-up budget's "Switch to Codex" and the like: switches
+        /// `agent`'s chat to `target`, a provider whose login is saved, as
+        /// `/provider` does. The switch ends the request that waits, with its
+        /// prompt back in the composer (`endWaitForSwitch`).
+        pub fn switchProviderForWait(app: *App, agent: *AppAgent, target: model_provider.ProviderId) !void {
+            try startProviderSwitch(app, agent, target, false, .manual, null, null);
+        }
+
         fn switchProviderWithPreferredSource(
             app: *App,
             agent: *AppAgent,

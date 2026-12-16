@@ -8078,6 +8078,9 @@ fn needsUserFailureKind(
 ) ?runtime_request_recovery.Failure.Kind {
     if (failure.needs_account_change) return null;
     if (failure.daily_limit) return .daily_limit;
+    // A used-up AI Gateway budget waits as a used-up quota does, whatever
+    // its status: a new sign-in or a quick resend cannot help.
+    if (gateway_error_format.usedUpBudget(alloc, failure.detail orelse "") != null) return .quota;
     if (failure.kind == .quota_exhausted or
         gateway_error_format.namesOutOfCredits(alloc, failure.detail orelse ""))
     {
@@ -8268,7 +8271,15 @@ fn pushRefusedTeamHint(deps: *const AgentRuntimeDeps, arena: Allocator, job: Que
     try deps.pushWarningNotice(message);
 }
 
-const UserAnswer = enum { resend, cancelled, switch_model, use_gemini_api_key, provider_switched };
+const UserAnswer = enum {
+    resend,
+    /// A used-up budget's wait sent again on its poll, with nobody's answer.
+    resend_on_poll,
+    cancelled,
+    switch_model,
+    use_gemini_api_key,
+    provider_switched,
+};
 
 /// The person's answer to a wait the status line holds: Enter resends, a
 /// provider switch ends the wait, and Esc cancels.
@@ -8306,6 +8317,9 @@ fn continueOnPickedModel(request_recovery: *runtime_request_recovery.RequestReco
     return try request_recovery.waitForSend() != null;
 }
 
+/// The line a used-up budget's own resend writes once it works.
+const budget_works_again = "The AI Gateway budget works again \u{b7} fx sent the request again";
+
 /// Reports a failure that needs the user and waits for their answer.
 fn waitForUser(
     request_recovery: *runtime_request_recovery.RequestRecovery,
@@ -8313,11 +8327,15 @@ fn waitForUser(
     kind: runtime_request_recovery.Failure.Kind,
     failure: agent_stream_provider.Failure,
     job: QueuedPrompt,
+    budget: ?gateway_error_format.UsedUpBudget,
 ) !UserAnswer {
     var send = try request_recovery.failed(.{
         .kind = kind,
         .retry_after_ms = if (kind == .daily_limit) retryAfterMs(failure.retry_after_seconds) else null,
-        .heals = kind == .daily_limit and failure.heals,
+        // A used-up budget names no reset, so it sends again on the module's
+        // poll (`tests/tla/billing_wait/BillingWait.tla` TimerFires).
+        .heals = (kind == .daily_limit and failure.heals) or budget != null,
+        .budget = budget != null,
     });
     // fx compacts a request that is too long before it reports one, so the
     // module's compacted send would repeat the same request. That send fails
@@ -8326,6 +8344,33 @@ fn waitForUser(
         send = try request_recovery.failed(.{ .kind = .too_long });
     };
     if (send != null) return .resend;
+    if (budget) |used_up| {
+        const ask = deps.ask_budget orelse return waitForAnswer(request_recovery);
+        const choice = try ask(deps.ctx, .{
+            .budget_words = used_up.words(),
+            .heals_in_ms = request_recovery.healsInMs(),
+            .poll_ms = request_recovery.billingPollMs(),
+            .credential_source = job.credential_source,
+        });
+        debug_trace.logf("recovery", "budget choice={s}", .{@tagName(choice)});
+        return switch (choice) {
+            // Each switch changes who pays; the request waits until it
+            // ends the wait with the prompt back, as a provider switch does.
+            .switch_team => {
+                try deps.push_event(deps.ctx, .open_team_switch);
+                return waitForAnswer(request_recovery);
+            },
+            .switch_to => |provider| {
+                try deps.push_event(deps.ctx, .{ .switch_provider_for_wait = std.meta.activeTag(provider) });
+                return waitForAnswer(request_recovery);
+            },
+            .cancel => .cancelled,
+            .woke => {
+                const answer = try waitForAnswer(request_recovery);
+                return if (answer == .resend) .resend_on_poll else answer;
+            },
+        };
+    }
     if (kind == .quota) if (deps.ask_out_of_credits) |ask| {
         const choice = try ask(deps.ctx);
         debug_trace.logf("recovery", "out of credits choice={s}", .{@tagName(choice)});
@@ -13138,6 +13183,9 @@ fn processQueuedPromptLoop(
         // The gateway's reason for refusing this request's login is on
         // screen; its resends do not repeat it.
         var auth_reason_shown = false;
+        // The send on the wire is a used-up budget's own resend on its poll:
+        // if it works, fx says the budget works again.
+        var budget_heal_pending = false;
         var assistant_prefill_recovery_used = false;
         // Malformed tool calls this step has answered with feedback.
         var malformed_tool_call_feedbacks: usize = 0;
@@ -14898,8 +14946,12 @@ fn processQueuedPromptLoop(
                         request_recovery.sign_in_renewed = .{ .ctx = &stored_sign_in, .check = StoredSignInWatch.renewed };
                     }
                     defer request_recovery.sign_in_renewed = null;
-                    switch (try waitForUser(&request_recovery, deps, kind, failure, job)) {
-                        .resend => {
+                    const budget = if (kind == .quota) gateway_error_format.usedUpBudget(arena, failure.detail orelse "") else null;
+                    budget_heal_pending = false;
+                    const answer = try waitForUser(&request_recovery, deps, kind, failure, job, budget);
+                    switch (answer) {
+                        .resend, .resend_on_poll => {
+                            budget_heal_pending = answer == .resend_on_poll;
                             stream_result.deinit(arena);
                             stream_result_set = false;
                             http_failure_notice_shown = false;
@@ -15398,6 +15450,14 @@ fn processQueuedPromptLoop(
                 (settled_disposition == .completed or settled_disposition == .length_limited))
             {
                 try request_recovery.succeeded();
+                if (budget_heal_pending) {
+                    budget_heal_pending = false;
+                    if (deps.push_interactive_notice) |push| try push(deps.ctx, .{
+                        .topic = "system",
+                        .tone = .information,
+                        .body = budget_works_again,
+                    });
+                }
             }
             if (streamSucceeded(stream_result)) {
                 agent.image_refusals.noteRefused(images_refused_in_step);
