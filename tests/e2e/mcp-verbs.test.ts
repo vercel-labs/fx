@@ -13,6 +13,7 @@ import { catalogMenuItemCount, catalogMenuShown } from "./tui-render-assertions"
 // `fx mcp`. Sign-in is covered in mcp-auth.test.ts.
 
 const MODERN_FIXTURE = join(import.meta.dirname, "fixtures", "mcp-modern-stdio.mjs");
+const LISTED_FIXTURE = join(import.meta.dirname, "fixtures", "mcp-listed-tools-stdio.mjs");
 
 const cleanupRoots: string[] = [];
 let gateway: ReturnType<typeof startFakeGateway> | ReturnType<typeof startDynamicFakeGateway> | null = null;
@@ -1844,6 +1845,67 @@ describe("/mcp in the shell", () => {
     await tui.waitForText("  add one with /mcp add NAME URL or /mcp add NAME -- COMMAND.", 10_000);
   }, 60_000);
 
+  test.skipIf(!tmuxAvailable())("/mcp: a tool filter keeps Enter in search while the tools load, once they come, and when none match", async () => {
+    const root = createRoot();
+    const toolsFile = join(root.workspace, "tools.json");
+    const release = join(root.workspace, "release");
+    writeFileSync(toolsFile, JSON.stringify(["echo", "export_csv"]));
+    writeFileSync(root.profilePath, JSON.stringify({
+      mcpServers: {
+        slow: {
+          command: process.execPath,
+          args: [LISTED_FIXTURE],
+          env: { FX_MCP_TOOLS_FILE: toolsFile, FX_MCP_CALL_LOG: join(root.workspace, "calls.log"), FX_MCP_LIST_RELEASE_PATH: release },
+        },
+      },
+    }));
+    gateway = startFakeGateway([], { models: [{ id: "openai/gpt-5", type: "language", tags: ["tool-use"] }] });
+    tui = await TmuxSession.create({
+      isolated: true,
+      cwd: root.workspace,
+      width: 100,
+      height: 36,
+      env: { ...root.env, FX_GATEWAY_BASE_URL: gateway.baseUrl, FX_GATEWAY_CHAT_URL: gateway.chatUrl, FX_MODEL: "openai/gpt-5" },
+    });
+    await tui.waitForComposer(15_000);
+    await tui.sendText("/mcp");
+    await tui.waitForPane((pane) => catalogMenuItemCount(pane.split("\n"), "MCP servers") === 1, 10_000);
+    await tui.sendKeys("Enter");
+    // Remove is the server's only choice, and its tools are held.
+    await tui.waitForText("  Remove        /mcp remove --global slow", 10_000);
+    await tui.waitForText("loading tools…", 5_000);
+    const question = "Remove slow from ~/.fx/mcp.json?";
+    // Enter, then a key whose echo shows the menu took Enter first.
+    const enterThenErase = async (left: string) => {
+      await tui!.sendKeys("Enter");
+      await tui!.sendKeys("BSpace");
+      await tui!.waitForText(new RegExp(`┃ ${left}\\s*\\n`), 5_000);
+      expect(await tui!.capturePane()).not.toContain(question);
+    };
+
+    // Typed while the tools load: nothing is selected, and Enter stays in search.
+    await tui.sendLiteral("exportx");
+    await tui.waitForText("┃ exportx", 5_000);
+    await tui.waitForText("↑↓ navigate     esc back", 5_000);
+    await enterThenErase("export");
+    // The tools come: the filter's first tool is selected, not Remove.
+    writeFileSync(release, "");
+    await tui.waitForText(/export_csv +The export_csv tool/, 15_000);
+    await tui.waitForText("↑↓ navigate     esc back", 5_000);
+    await enterThenErase("expor");
+    // A filter that keeps no tool: nothing is selected.
+    await tui.sendLiteral("zzz");
+    await tui.waitForText("no matching tools.", 5_000);
+    await tui.waitForText("↑↓ navigate     esc back", 5_000);
+    await enterThenErase("exporzz");
+    // Up is the person choosing Remove, and then Enter asks.
+    await tui.sendKeys("Up");
+    await tui.waitForText("↑↓ navigate     enter run     esc back", 5_000);
+    await tui.sendKeys("Enter");
+    await tui.waitForText(`  ${question}   yes  no`, 5_000);
+    expect(JSON.parse(readFileSync(root.profilePath, "utf8")).mcpServers.slow).toBeDefined();
+  }, 90_000);
+
   test.skipIf(!tmuxAvailable())("a broken ~/.fx/mcp.json starts the shell without MCP, says why once, answers a prompt, and loads the servers once the file is fixed", async () => {
     const broken = '{"mcpServers": {"fixture": ';
     const root = createRoot(broken);
@@ -2114,6 +2176,37 @@ describe("/mcp in the shell", () => {
     } finally {
       many.stop();
     }
+  }, 60_000);
+
+  test.skipIf(!tmuxAvailable())("/mcp: long tool names show whole where the row has room, and lose their middle where it doesn't", async () => {
+    const listed = join(import.meta.dirname, "fixtures", "mcp-listed-tools-stdio.mjs");
+    const root = createRoot();
+    const toolsFile = join(root.workspace, "tools.json");
+    writeFileSync(toolsFile, JSON.stringify(["export_quarterly_report_pdf", "export_quarterly_report_csv", "echo"]));
+    writeFileSync(
+      root.profilePath,
+      JSON.stringify({ mcpServers: { reports: { command: process.execPath, args: [listed], env: { FX_MCP_TOOLS_FILE: toolsFile, FX_MCP_CALL_LOG: join(root.workspace, "calls.log") } } } }),
+    );
+    gateway = startFakeGateway([], { models: [{ id: "openai/gpt-5", type: "language", tags: ["tool-use"] }] });
+    tui = await TmuxSession.create({
+      isolated: true,
+      cwd: root.workspace,
+      width: 160,
+      height: 36,
+      env: { ...root.env, FX_GATEWAY_BASE_URL: gateway.baseUrl, FX_GATEWAY_CHAT_URL: gateway.chatUrl, FX_MODEL: "openai/gpt-5" },
+    });
+    await tui.waitForComposer(15_000);
+    await tui.sendText("/mcp");
+    await tui.waitForPane((pane) => catalogMenuItemCount(pane.split("\n"), "MCP servers") === 1, 10_000);
+    await tui.sendKeys("Enter");
+    // The name column is as wide as the widest name, so the two exports stay apart.
+    await tui.waitForText("  export_quarterly_report_pdf  The export_quarterly_report_pdf tool of the listed-tools fixture", 15_000);
+    await tui.waitForText("  export_quarterly_report_csv  The export_quarterly_report_csv tool of the listed-tools fixture", 5_000);
+    await tui.waitForText("  echo                         The echo tool of the listed-tools fixture", 5_000);
+    // At 50 columns the column takes half the row and the names keep both ends.
+    await tui.resizeWindow(50, 36);
+    await tui.waitForText("  export_quart…_report_pdf  The export_quarterly_…", 5_000);
+    await tui.waitForText("  export_quart…_report_csv  The export_quarterly_…", 5_000);
   }, 60_000);
 
   test.skipIf(!tmuxAvailable())("/mcp blinks fx's working marker on the row of a server that connects or lists its first tools, and drops it once its tools are in", async () => {
