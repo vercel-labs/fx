@@ -3543,14 +3543,16 @@ pub fn hostHoldsKey(host: []const u8) bool {
 /// path's `//` authority. The rules for keys read none right after a `.`,
 /// and a host's labels hold one there. The authority runs over the bytes a
 /// host, its port, and its user info can hold, a cut marker's `…` among
-/// them, and the host starts after its last `@`.
+/// them, and the host starts after its last `@`. The span is the whole
+/// authority, its user info too: masking goes on after a span, so user info
+/// left out of it, such as a token used as a user name, would never be read.
 fn matchesKeyHost(text: []const u8, start: usize) ?SecretSpan {
     var end = start;
     while (end < text.len and isAuthorityByte(text[end])) end += 1;
     const authority = text[start..end];
     const host_start = if (std.mem.findScalarLast(u8, authority, '@')) |at| start + at + 1 else start;
     if (host_start == end or !hostHoldsKey(text[host_start..end])) return null;
-    return .{ .prefix_end = host_start, .value_len = end - host_start, .kind = "url_host" };
+    return .{ .prefix_end = start, .value_len = end - start, .kind = "url_host" };
 }
 
 fn isAuthorityByte(c: u8) bool {
@@ -5914,11 +5916,16 @@ test "the text mask hides a URL host that holds a key in any label, after any //
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const text = "upstream refused https://api.sk-proj-abc.../v1 and https://AKIAIOSFODNN7EXAMPLE.example.com/v1 and https://user@ya29.a0AfBfakeAccessToken0123456789.example.com:443/v1 and https://example.com//api.ghp_SplitValue123456\u{2026}/x";
-    const want = "upstream refused https://[redacted]/v1 and https://[redacted]/v1 and https://user@[redacted]/v1 and https://example.com//[redacted]/x";
+    const want = "upstream refused https://[redacted]/v1 and https://[redacted]/v1 and https://[redacted]/v1 and https://example.com//[redacted]/x";
     try std.testing.expectEqualStrings(want, try maskSecrets(arena, text));
     try std.testing.expectEqualStrings(want, try maskSecretsCutShort(arena, text));
     var buf: [512]u8 = undefined;
     try std.testing.expectEqualStrings(want, maskSecretsCutShortInto(buf.len, &buf, text));
+    // User info before such a host hides with it, a token used as a user name too.
+    const user_token = "clone https://ghp_" ++ repeat("A", 36) ++ "@sk-production-server.example.com/r.git now";
+    for ([_][]const u8{ try maskSecrets(arena, user_token), try maskSecretsCutShort(arena, user_token) }) |masked| {
+        try std.testing.expectEqualStrings("clone https://[redacted]/r.git now", masked);
+    }
     // A host that only starts like a key, and a `//` that starts no host, stay.
     for ([_][]const u8{"see https://sk-docs.example.com/v1 and a // comment and //docs.example.com"}) |plain| {
         try std.testing.expectEqualStrings(plain, try maskSecretsCutShort(arena, plain));
