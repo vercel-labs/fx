@@ -11526,7 +11526,7 @@ test "automatic compaction interruption persists transport cancellation and pres
             try request.admission.admit();
             request.delivery.markPossiblySent();
             if (self.summary_error) |err| return err;
-            return .{ .completed = .{ .completion = .{ .content = "Preserve the earlier request and follow the latest request.", .finish_reason = .stop } } };
+            return .{ .completed = .{ .completion = .{ .content = @import("tests/support.zig").compactionNotes("Preserve the earlier request and follow the latest request."), .finish_reason = .stop } } };
         }
     };
     const alloc = std.testing.allocator;
@@ -11698,7 +11698,7 @@ test "compaction activity transaction settles only after publication and preserv
             request.delivery.markPossiblySent();
             self.provider_returned = true;
             if (self.cancel_after_reply) self.cancel.store(true, .seq_cst);
-            return .{ .completed = .{ .completion = .{ .content = "The user requested the recorded change.", .finish_reason = .stop } } };
+            return .{ .completed = .{ .completion = .{ .content = @import("tests/support.zig").compactionNotes("The user requested the recorded change."), .finish_reason = .stop } } };
         }
     };
     const alloc = std.testing.allocator;

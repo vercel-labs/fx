@@ -78,7 +78,9 @@ function thinkingNotes(text: string): number {
 }
 
 type Trigger = "manual" | "auto" | "overflow" | "ordinary";
-type Outcome = "success" | "cancel" | "empty" | "provider-error";
+type Outcome = "success" | "cancel" | "empty" | "provider-error" | "refusal";
+const REFUSAL = "I cannot provide these notes.";
+const CORRECTION = "Your last reply to this request held none of the parts these notes must have:";
 
 /// A session log's conversation: what a close or a reopen leaves as it was,
 /// since the store adds only its own `closed` and `snapshot` lines then.
@@ -144,6 +146,7 @@ async function fixture(trigger: Trigger, outcome: Outcome = "success", longResum
       if (phase === "attempt" && outcome === "provider-error") {
         return Response.json({ error: { message: "Synthetic summary rejection for Bearer abcdef0123456789xyz" } }, { status: 400 });
       }
+      if (phase === "attempt" && outcome === "refusal" && summaries === 1) return fakeGatewayFinalText(REFUSAL);
       if (phase === "attempt" && summaries === heldSummary) return summaryHold.response;
       // Each chunk/retry needs a fresh Response, not a consumed held body.
       return fakeGatewayFinalText(phase === "attempt" && outcome === "empty" ? "" : HANDOFF);
@@ -567,6 +570,30 @@ describe.skipIf(!tmuxAvailable())("tui: compaction activity", () => {
       } finally { await f.cleanup(passed); }
     }, 120_000);
   }
+
+  // A summary reply with none of the parts notes have is asked once more,
+  // and the screen shows nothing of it but the one compacted line (FXC-2040).
+  test("auto: a refused summary is asked once more, never saved, and shows only the compacted line", async () => {
+    const f = await fixture("auto", "refusal");
+    let passed = false;
+    try {
+      const terminal = await f.launch();
+      await terminal.sendText("Continue the current turn.");
+      await until(() => f.counts().ordinary === f.seedTurns + 1, "ordinary request after compaction");
+      expect(f.durable()).toBe(1);
+      expect(f.requestsContaining(CORRECTION)).toHaveLength(1);
+      expect(f.counts().summaries).toBeGreaterThanOrEqual(2);
+      expect(f.lastRequest()).toContain("INTERNAL_HANDOFF_4e12");
+      expect(f.lastRequest()).not.toContain(REFUSAL);
+      expect(f.savedEvents()).not.toContain(REFUSAL);
+      f.ordinaryHold.release("CURRENT_TURN_OK_f713");
+      await f.waitForResumeHandoff();
+      await terminal.waitForPane((pane) => pane.includes("CURRENT_TURN_OK_f713") && hasEmptyComposer(pane) && turnSettled(pane), 10_000);
+      await assertCompactionQuiet(terminal, f.root, "refused", 1);
+      await f.close();
+      passed = true;
+    } finally { await f.cleanup(passed); }
+  }, 120_000);
 
   test("auto: Esc during the summary's follow-up saves the summary, keeps the prompt, and the message sent meanwhile does not compact again", async () => {
     const f = await fixture("auto", "success", false, 0, 2);
@@ -1050,7 +1077,7 @@ describe.skipIf(!tmuxAvailable())("tui: compaction activity", () => {
       const request = JSON.parse(raw);
       if (request.toolChoice?.type === "none" && request.tools?.length === 0) {
         summaryBodies.push(raw);
-        return fakeGatewayFinalText("STEER_SUMMARY_8d4: the probe files are being read.");
+        return fakeGatewayFinalText("Status:\nS1: STEER_SUMMARY_8d4: the probe files are being read.");
       }
       ordinaryBodies.push(raw);
       const n = ordinaryBodies.length;

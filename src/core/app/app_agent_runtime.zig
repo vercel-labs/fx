@@ -4134,7 +4134,7 @@ test "manual compaction worker call commits a checkpoint without a continuation"
                 request.tool_choice == .none;
             try request.admission.admit();
             request.delivery.markPossiblySent();
-            const response = "Continue after manual compaction with the user's constraints intact.";
+            const response = @import("../agent/runtime/tests/support.zig").compactionNotes("Continue after manual compaction with the user's constraints intact.");
             request.events.emit(.{ .content_delta = response });
             return .{ .completed = .{ .completion = .{
                 .content = response,

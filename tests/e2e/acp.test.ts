@@ -1,4 +1,5 @@
 import { textReply as geminiText } from "./gemini-review-fake";
+import { compactionNotes } from "./fixtures/compaction-notes";
 import { createHash, generateKeyPairSync } from "node:crypto";
 import { writeFile } from "node:fs/promises";
 import { EventEmitter } from "node:events";
@@ -6085,7 +6086,7 @@ describe("acp: model-independent", () => {
         kinds.push(summary ? "summary" : "turn");
         if (summary && valid === "launch-token") valid = "refreshed-token";
         if (sent !== valid) return unauthorized();
-        if (summary) return finalText("Retain the notes the turn read.");
+        if (summary) return finalText(compactionNotes("Retain the notes the turn read."));
         turnRequests += 1;
         if (turnRequests === 1) return fakeGatewayToolCall("notes_1", "read_file", { path: "notes.md" });
         if (turnRequests === 2) {
@@ -7037,7 +7038,7 @@ describe("acp: model-independent", () => {
         fakeGatewayToolCall("compact_read_ok", "read_file", { path: "notes.txt" }),
         reply("Read notes.txt."),
         reply("Second reply."),
-        reply("Condensed notes from reading notes.txt.", { inputTokens: 120, outputTokens: 35 }),
+        reply(compactionNotes("Condensed notes from reading notes.txt."), { inputTokens: 120, outputTokens: 35 }),
         reply("ACP_AFTER_MANUAL_COMPACT"),
       ], {
         models: [{ id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"], context_window: 128_000 }],
@@ -7129,7 +7130,7 @@ describe("acp: model-independent", () => {
         fakeGatewayToolCall("damaged_read_ok", "read_file", { path: "notes.txt" }),
         reply("Read notes.txt."),
         reply("Second reply."),
-        reply("Condensed notes from reading notes.txt."),
+        reply(compactionNotes("Condensed notes from reading notes.txt.")),
         reply("ACP_AFTER_COMPACT_REPLY"),
         reply("ACP_AFTER_DAMAGED_LOAD"),
       ], {
@@ -7262,7 +7263,7 @@ describe("acp: model-independent", () => {
         fakeGatewayToolCall("compact_trace_read", "read_file", { path: "notes.txt" }),
         finalText("Read notes.txt."),
         finalText("Second reply."),
-        finalText("Condensed notes from reading notes.txt."),
+        finalText(compactionNotes("Condensed notes from reading notes.txt.")),
       ], {
         models: [{ id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"], context_window: 128_000 }],
       });
@@ -7353,7 +7354,7 @@ describe("acp: model-independent", () => {
           fakeGatewayToolCall("compact_note_read", "read_file", { path: "notes.txt" }),
           finalText("Read notes.txt."),
           finalText("Second reply."),
-          finalText("Condensed notes from reading notes.txt."),
+          finalText(compactionNotes("Condensed notes from reading notes.txt.")),
           finalText("ACP_AFTER_COMPACT_NOTE"),
         ], {
           models: [{ id: model, type: "language", tags: ["tool-use"], context_window: 128_000 }],
@@ -7717,7 +7718,7 @@ describe("acp: model-independent", () => {
         fakeGatewayToolCall("compact_post_read", "read_file", { path: "big.txt" }),
         finalText("Read big.txt."),
         finalText("Second reply."),
-        finalText("Condensed notes from reading big.txt."),
+        finalText(compactionNotes("Condensed notes from reading big.txt.")),
         finalText("ACP_AFTER_POST_COMPACT"),
       ], {
         models: [{ id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"], context_window: 128_000 }],
@@ -8550,7 +8551,7 @@ describe("acp: model-independent", () => {
         let stoppedRequests = 0;
         const gateway = startDynamicFakeGateway(async (raw) => {
           if (raw.includes(TITLE_GENERATION_MARKER)) return finalText("Compacted continuation");
-          if (JSON.parse(raw).toolChoice?.type === "none") return finalText("ACP_COMPACTED_SUMMARY");
+          if (JSON.parse(raw).toolChoice?.type === "none") return finalText(compactionNotes("ACP_COMPACTED_SUMMARY"));
           if (raw.includes("ACP follow-up")) return finalText("ACP_FOLLOW_UP_OK");
           if (raw.includes(notice)) {
             continued += 1;
@@ -8624,7 +8625,7 @@ describe("acp: model-independent", () => {
       let requests = 0;
       const gateway = startDynamicFakeGateway(async (raw) => {
         if (raw.includes(TITLE_GENERATION_MARKER)) return finalText("Crashed twice");
-        if (JSON.parse(raw).toolChoice?.type === "none") return finalText("ACP_COMPACTED_SUMMARY");
+        if (JSON.parse(raw).toolChoice?.type === "none") return finalText(compactionNotes("ACP_COMPACTED_SUMMARY"));
         if (raw.includes("ACP follow-up")) return finalText("ACP_FOLLOW_UP_OK");
         if (!raw.includes(prompt)) return finalText("ACP_FIRST_OK");
         requests += 1;
@@ -8681,7 +8682,7 @@ describe("acp: model-independent", () => {
       let continued = 0;
       const gateway = startDynamicFakeGateway(async (raw) => {
         if (raw.includes(TITLE_GENERATION_MARKER)) return finalText("Cut before");
-        if (JSON.parse(raw).toolChoice?.type === "none") return finalText("ACP_COMPACTED_SUMMARY");
+        if (JSON.parse(raw).toolChoice?.type === "none") return finalText(compactionNotes("ACP_COMPACTED_SUMMARY"));
         if (raw.includes("ACP follow-up")) return finalText("ACP_FOLLOW_UP_OK");
         const overflow = () => Response.json({ error: { message: "AI_APICallError: Your input exceeds the context window of this model." } }, { status: 400 });
         if (raw.includes(notice)) {
@@ -8783,7 +8784,7 @@ describe("acp: model-independent", () => {
       let stoppedRequests = 0;
       const gateway = startDynamicFakeGateway(async (raw) => {
         if (raw.includes(TITLE_GENERATION_MARKER)) return finalText("Compacted and finished");
-        if (JSON.parse(raw).toolChoice?.type === "none") return finalText("ACP_COMPACTED_SUMMARY");
+        if (JSON.parse(raw).toolChoice?.type === "none") return finalText(compactionNotes("ACP_COMPACTED_SUMMARY"));
         if (raw.includes(notice)) {
           continued += 1;
           if (continued === 1) {
@@ -23712,7 +23713,7 @@ describe("acp: model-independent", () => {
           fakeGatewayToolCall("compact_routing_read", "read_file", { path: "notes.txt" }),
           finalText("Read notes.txt."),
           finalText("Second reply."),
-          finalText("Condensed notes from reading notes.txt."),
+          finalText(compactionNotes("Condensed notes from reading notes.txt.")),
         ], {
           models: [{ id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"], context_window: 128_000 }],
         });
@@ -28444,7 +28445,7 @@ test.skipIf(!tmuxAvailable())(
       finalText("ACP_EARLIER_VISIBLE_RESPONSE"),
       finalText("ACP_MIDDLE_VISIBLE_RESPONSE"),
       finalText("ACP_LATEST_VISIBLE_RESPONSE"),
-      finalText("ACP_INTERNAL_HANDOFF: continue the task."),
+      finalText(compactionNotes("ACP_INTERNAL_HANDOFF: continue the task.")),
     ]);
     let tui: TmuxSession | null = null;
     let localClient: AcpClient | null = null;

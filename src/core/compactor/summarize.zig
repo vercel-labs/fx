@@ -591,6 +591,10 @@ fn compactPart(alloc: Allocator, kept: Allocator, lists: Allocator, request: Req
             },
         };
         var read = first.asked.written;
+        if (read.formless) {
+            trace.log(true, "compaction notes held none of the asked parts reply_bytes={d}; asking once more", .{first.asked.bytes});
+            read = try askAgain(scratch, scratch, plan, model, first, known) orelse break :notes;
+        }
         // A reply that skips turns with work, or the summary of the folded
         // compaction, is asked once more for just those. The follow-up
         // writes out only them, with the turns around each one and the
@@ -691,9 +695,9 @@ fn compactPart(alloc: Allocator, kept: Allocator, lists: Allocator, request: Req
 
 const Asked = struct { written: ledger.Written, bytes: usize };
 
-/// The first notes request's reply, and whether it was asked after the
-/// conversation itself.
-const First = struct { asked: Asked, after_conversation: bool };
+/// The first notes request's reply, the request that got it, and whether it
+/// was asked after the conversation itself.
+const First = struct { asked: Asked, prompt: Prompt, after_conversation: bool };
 
 /// Asks for the first notes: right after the conversation itself when the
 /// model can be asked that way and the request fits, so the provider can
@@ -722,7 +726,7 @@ fn askFirstNotes(alloc: Allocator, out: Allocator, scratch: Allocator, plan: Pla
                 break :conversation;
             },
         };
-        return .{ .asked = asked, .after_conversation = true };
+        return .{ .asked = asked, .prompt = prompt, .after_conversation = true };
     }
     // A provider can count more tokens than `tokens` estimates, and refuse a
     // request this thought fits. The turns are written out again within three
@@ -746,8 +750,33 @@ fn askFirstNotes(alloc: Allocator, out: Allocator, scratch: Allocator, plan: Pla
             },
             else => |other| return other,
         };
-        return .{ .asked = asked, .after_conversation = false };
+        return .{ .asked = asked, .prompt = prompt, .after_conversation = false };
     }
+}
+
+/// Asks the first notes request once more, after a reply that held none of
+/// the asked parts, such as a refusal: the same request, then what the reply
+/// lacked (FXC-2040). Returns null when this reply has no notes either, or
+/// fails, so the turns stay exact without notes; only a cancel ends the
+/// compaction, as it does during the first request. `out` owns the notes.
+fn askAgain(out: Allocator, scratch: Allocator, plan: Plan, model: Model, first: First, known: ledger.Known) error{ Cancelled, OutOfMemory }!?ledger.Written {
+    var text: std.ArrayList(u8) = .empty;
+    try text.appendSlice(scratch, first.prompt.user);
+    try ledger.writeCorrection(scratch, &text, try firstAsked(scratch, plan, first.after_conversation));
+    var prompt = first.prompt;
+    prompt.user = text.items;
+    const again = askNotes(out, model, prompt, known, plan.earlier.entries, checkpoint.highestIds(plan.earlier)) catch |err| switch (err) {
+        error.Cancelled, error.OutOfMemory => |fatal| return fatal,
+        else => {
+            trace.log(true, "compaction notes asked again failed err={s}; the turns stay exact without notes", .{@errorName(err)});
+            return null;
+        },
+    };
+    if (again.written.formless) {
+        trace.log(true, "compaction notes asked again held none of the asked parts reply_bytes={d}; the turns stay exact without notes", .{again.bytes});
+        return null;
+    }
+    return again.written;
 }
 
 /// How many smaller requests follow one the provider refused as too long.
@@ -1669,15 +1698,21 @@ fn writeLeftOut(alloc: Allocator, text: *std.ArrayList(u8), count: usize) Alloca
 /// The one request: notes for the new turns, and new entries. After the
 /// conversation itself it lists every turn, findable.
 fn writeRequest(alloc: Allocator, text: *std.ArrayList(u8), plan: Plan, after_conversation: bool) Allocator.Error!void {
-    try ledger.writeRequest(alloc, text, .{
+    try ledger.writeRequest(alloc, text, try firstAsked(alloc, plan, after_conversation));
+    try ledger.writeCandidates(alloc, text, plan.candidates, plan.saved);
+}
+
+/// What the first notes request asks for, which a correction of its reply
+/// names again.
+fn firstAsked(alloc: Allocator, plan: Plan, after_conversation: bool) Allocator.Error!ledger.Asked {
+    return .{
         .turns = try plan.headings(alloc, .{ .every_turn = after_conversation, .findable = after_conversation }),
         .open = try plan.openHeading(alloc, after_conversation),
         .highest = checkpoint.highestIds(plan.earlier),
         .saved = plan.saved,
         .after_conversation = after_conversation,
         .fold = if (plan.fold) |folded| folded.ledger else 0,
-    });
-    try ledger.writeCandidates(alloc, text, plan.candidates, plan.saved);
+    };
 }
 
 // Tests
@@ -1702,6 +1737,8 @@ const FakeModel = struct {
     /// Cancels this call and every one after it, as a cancel while the
     /// request waits does.
     cancel_from_call: ?usize = null,
+    /// Fails this call and every one after it.
+    fail_from_call: ?usize = null,
     /// Fails only the requests sent after the conversation.
     fail_after_conversation: bool = false,
     /// Refuses as too long every request over this many estimated tokens.
@@ -1719,9 +1756,12 @@ const FakeModel = struct {
     /// An owned copy of the system text of the last request, for a test that reads it after the call.
     seen_system_text: std.ArrayList(u8) = .empty,
     seen_user: std.ArrayList(u8) = .empty,
+    /// An owned copy of the user text of the first request.
+    first_user: std.ArrayList(u8) = .empty,
 
     fn deinit(self: *FakeModel) void {
         self.seen_user.deinit(testing.allocator);
+        self.first_user.deinit(testing.allocator);
         self.seen_system_text.deinit(testing.allocator);
         self.sizes.deinit(testing.allocator);
     }
@@ -1741,8 +1781,10 @@ const FakeModel = struct {
         try self.seen_system_text.appendSlice(testing.allocator, prompt.system);
         self.seen_user.clearRetainingCapacity();
         try self.seen_user.appendSlice(testing.allocator, prompt.user);
+        if (self.calls == 1) try self.first_user.appendSlice(testing.allocator, prompt.user);
         if (self.fail) |err| return err;
         if (self.cancel_from_call) |first| if (self.calls >= first) return error.Cancelled;
+        if (self.fail_from_call) |first| if (self.calls >= first) return error.ModelFailed;
         if (self.too_long_over) |limit| if (tokens(&.{ prompt.system, prompt.user }) > limit) return error.SummaryTooLong;
         if (prompt.after_conversation) {
             self.after_conversation_calls += 1;
@@ -1866,25 +1908,118 @@ test "a reply that skips turns with work is asked once more for just those" {
         "Then any new entries from those turns under the same sections, each starting with its ID and the turn or tool call it comes from. The highest IDs so far: F1. Number new entries after them. Write only these notes."));
     try testing.expectEqualStrings("Ran make again.", only_facts.compacted.turns[1].work);
     try testing.expectEqualStrings("F1", only_facts.compacted.entries[0].id);
+}
 
-    // A reply in another form entirely stays the newest turn's notes, and
-    // the turns with work it did not note are asked once more.
-    var prose = FakeModel{ .reply = "The builds ran." };
-    defer prose.deinit();
-    var other = try compact(testing.allocator, .{ .model = "m", .turns = &turns }, prose.model(), null);
-    defer other.deinit();
-    try testing.expectEqual(@as(usize, 2), prose.calls);
-    try testing.expectEqualStrings("The builds ran.", other.compacted.turns[3].work);
-    try testing.expectEqualStrings("The builds ran.", other.compacted.turns[2].work);
+const refusal = "I cannot provide these notes.";
 
-    // When that newest turn is the only one with work, it is noted already.
+/// The text a request asked again after a formless reply adds after the
+/// first request's text.
+fn correctionOf(model: *const FakeModel) ![]const u8 {
+    try testing.expect(std.mem.startsWith(u8, model.seen_user.items, model.first_user.items));
+    return model.seen_user.items[model.first_user.items.len..];
+}
+
+const turns_correction = "\n\nYour last reply to this request held none of the parts these notes must have: the headings listed above, each followed by its notes, and the sections above, each with its new entries or \"none\". Write the notes now in that form. Write only these notes.";
+
+test "a reply with none of the parts notes have is asked again once, saying what it lacked" {
+    const turns = [_]Turn{ workedTurn("first", "call-1", "one"), workedTurn("second", "call-2", "two") };
+    var model = FakeModel{ .replies = &.{ refusal, "Turn 1\nIn between: Ran make.\nT1: first build\n\nTurn 2\nIn between: Ran make again.\nT2: second build\n\nFacts:\nF1 (T2): the second build printed two" } };
+    defer model.deinit();
+    var result = try compact(testing.allocator, .{ .model = "m", .turns = &turns }, model.model(), null);
+    defer result.deinit();
+    // The refusal is never a turn's notes (FXC-2040): the same request goes
+    // once more, then what the reply lacked.
+    try testing.expectEqual(@as(usize, 2), model.calls);
+    try testing.expectEqualStrings(turns_correction, try correctionOf(&model));
+    try testing.expectEqualStrings("Ran make.", result.compacted.turns[0].work);
+    try testing.expectEqualStrings("Ran make again.", result.compacted.turns[1].work);
+    try testing.expectEqualStrings("second build", result.compacted.turns[1].tools[0].why);
+    try testing.expectEqualStrings("F1", result.compacted.entries[0].id);
+    try testing.expect(std.mem.find(u8, result.text, refusal) == null);
+
+    // One turn, asked after the conversation: the request goes once more
+    // after the conversation too, so the provider can reuse what it cached.
     const single = [_]Turn{workedTurn("first", "call-1", "one")};
-    var once = FakeModel{ .reply = "The build ran." };
-    defer once.deinit();
-    var kept = try compact(testing.allocator, .{ .model = "m", .turns = &single }, once.model(), null);
-    defer kept.deinit();
-    try testing.expectEqual(@as(usize, 1), once.calls);
-    try testing.expectEqualStrings("The build ran.", kept.compacted.turns[0].work);
+    var cached = FakeModel{ .replies = &.{ refusal, "Turn 1\nIn between: Ran make.\nT1: first build" } };
+    defer cached.deinit();
+    var after = try compact(testing.allocator, .{ .model = "m", .turns = &single, .conversation_room = 100_000 }, cached.model(), null);
+    defer after.deinit();
+    try testing.expectEqual(@as(usize, 2), cached.calls);
+    try testing.expectEqual(@as(usize, 2), cached.after_conversation_calls);
+    try testing.expectEqualStrings(turns_correction, try correctionOf(&cached));
+    try testing.expectEqualStrings("Ran make.", after.compacted.turns[0].work);
+}
+
+test "a reply asked again that has no notes either, or fails, leaves the turns exact without notes" {
+    const turns = [_]Turn{ workedTurn("first", "call-1", "one"), workedTurn("second", "call-2", "two") };
+    var refusing = FakeModel{ .reply = refusal };
+    defer refusing.deinit();
+    var failing = FakeModel{ .reply = refusal, .fail_from_call = 2 };
+    defer failing.deinit();
+    for ([_]*FakeModel{ &refusing, &failing }) |model| {
+        var result = try compact(testing.allocator, .{ .model = "m", .turns = &turns }, model.model(), null);
+        defer result.deinit();
+        // No third request: the user's messages, the final replies and a
+        // line for each tool call stand without notes.
+        try testing.expectEqual(@as(usize, 2), model.calls);
+        for (result.compacted.turns, [_][]const u8{ "first", "second" }) |turn, user| {
+            try testing.expectEqualStrings(user, turn.users[0]);
+            try testing.expectEqualStrings("Done.", turn.final);
+            try testing.expectEqualStrings("", turn.work);
+            try testing.expectEqualStrings("", turn.tools[0].why);
+        }
+        try testing.expectEqual(@as(usize, 0), result.compacted.entries.len);
+        try testing.expect(std.mem.find(u8, result.text, refusal) == null);
+        try testing.expect(std.mem.find(u8, result.text, "T1 shell make (3 bytes)") != null);
+    }
+
+    // A cancel while it is asked again ends the compaction, as during the
+    // first request.
+    var cancelled = FakeModel{ .reply = refusal, .cancel_from_call = 2 };
+    defer cancelled.deinit();
+    try testing.expectError(error.Cancelled, compact(testing.allocator, .{ .model = "m", .turns = &turns }, cancelled.model(), null));
+    try testing.expectEqual(@as(usize, 2), cancelled.calls);
+}
+
+test "a turn in progress and a folded compaction's summary are asked again after a formless reply too" {
+    var store = MemoryStore{ .alloc = testing.allocator };
+    defer store.deinit();
+    const running = [_]Turn{.{ .user = "migrate the db", .items = &.{
+        .{ .tool_call = .{ .id = "c1", .name = "shell", .arguments = "{\"command\":\"migrate --dry-run\"}" } },
+        .{ .tool_result = .{ .call_id = "c1", .name = "shell", .output = "3 tables to change" } },
+    } }};
+    var first_model = FakeModel{ .replies = &.{ refusal, "Turn in progress\nIn between: Ran a dry run.\nT1: dry run; 3 tables to change" } };
+    defer first_model.deinit();
+    var first = try compact(testing.allocator, .{ .model = "m", .turns = &running, .last_turn_open = true }, first_model.model(), store.store());
+    defer first.deinit();
+    try testing.expectEqual(@as(usize, 2), first_model.calls);
+    try testing.expectEqualStrings(turns_correction, try correctionOf(&first_model));
+    try testing.expectEqualStrings("Ran a dry run.", first.compacted.open.?.work);
+
+    // A turn of only messages after a compaction asks only for the summary
+    // of the compaction it folds. Formless again, the summary before it
+    // stands in, as when the request fails: the first compaction had none.
+    const chat = [_]Turn{.{ .user = "great", .items = &.{.{ .assistant = "Glad it works." }} }};
+    const fold_correction = "\n\nYour last reply to this request held none of the parts these notes must have: the sections above, each with its new entries or \"none\", and the summary of the earlier compacted conversation, saved whole as L1, under its heading. Write the notes now in that form. Write only these notes.";
+    const Case = struct { replies: []const []const u8, earlier: []const u8 };
+    for ([_]Case{
+        .{ .replies = &.{ refusal, "Earlier:\nThe build on main was fixed." }, .earlier = "The build on main was fixed." },
+        .{ .replies = &.{refusal}, .earlier = "" },
+    }) |case| {
+        var fold_store = MemoryStore{ .alloc = testing.allocator };
+        defer fold_store.deinit();
+        var seed_model = FakeModel{};
+        defer seed_model.deinit();
+        var seed = try compact(testing.allocator, .{ .model = "m", .turns = &sample }, seed_model.model(), fold_store.store());
+        defer seed.deinit();
+        var summarizer = FakeModel{ .replies = case.replies };
+        defer summarizer.deinit();
+        var second = try compact(testing.allocator, .{ .model = "m", .earlier = seed.compacted, .turns = &chat }, summarizer.model(), fold_store.store());
+        defer second.deinit();
+        try testing.expectEqual(@as(usize, 2), summarizer.calls);
+        try testing.expectEqualStrings(fold_correction, try correctionOf(&summarizer));
+        try testing.expectEqualStrings(case.earlier, second.compacted.earlier);
+    }
 }
 
 test "summary instructions reach the summary request" {

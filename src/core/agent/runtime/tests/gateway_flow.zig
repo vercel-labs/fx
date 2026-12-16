@@ -3421,7 +3421,7 @@ test "a turn whose compaction cuts out the only text in another script does not 
             .capabilities = .{ .context_window = if (compacts) 32_000 else 1_000_000, .max_output_tokens = 16_000 },
         }};
         const completions = [_]FakeCompletion{
-            .{ .content = "The earlier assistant work is summarized." },
+            .{ .content = test_support.compactionNotes("The earlier assistant work is summarized.") },
             .{ .content = "Done" },
         };
         var gateway = FakeGateway.init(alloc, if (compacts) &completions else completions[1..]);
@@ -3494,7 +3494,7 @@ test "processQueuedPrompt compacts with the selected working model" {
             .capabilities = .{ .context_window = 32_000, .max_output_tokens = 16_000 },
         }};
         const completions = [_]FakeCompletion{
-            .{ .content = "The earlier assistant work is summarized." },
+            .{ .content = test_support.compactionNotes("The earlier assistant work is summarized.") },
             .{ .content = "Done" },
         };
         var gateway = FakeGateway.init(alloc, &completions);
@@ -4299,7 +4299,7 @@ test "a GPT-6 turn whose first request compacts decides its effort again against
     };
     const overrides = [_]ModelCapabilityOverride{.{ .model = model, .capabilities = .{ .context_window = 32_000, .max_output_tokens = 16_000, .reasoning_efforts = .fromSlice(&gpt6_efforts) } }};
     const completions = [_]FakeCompletion{
-        .{ .content = "The earlier assistant work is summarized." },
+        .{ .content = test_support.compactionNotes("The earlier assistant work is summarized.") },
         .{ .content = "Done" },
     };
     var gateway = FakeGateway.init(alloc, &completions);
@@ -4349,7 +4349,7 @@ test "compaction writes the summary with the least reasoning each model accepts"
     // The conversation's model fails the summary, so the fallback writes it.
     const completions = [_]FakeCompletion{
         .{ .status = .bad_request, .err_body = "{\"error\":{\"message\":\"summary rejected\"}}" },
-        .{ .content = "The earlier assistant work is summarized." },
+        .{ .content = test_support.compactionNotes("The earlier assistant work is summarized.") },
         .{ .content = "Done" },
     };
     var gateway = FakeGateway.init(alloc, &completions);
@@ -4552,7 +4552,7 @@ test "processQueuedPrompt delivers steering queued during in-turn compaction wit
         "{\"path\":\"first.txt\"}",
     )};
     const completions = [_]FakeCompletion{
-        .{ .content = "Finish after the verified read and return the result." },
+        .{ .content = test_support.compactionNotes("Finish after the verified read and return the result.") },
         .{ .tool_calls = &first_calls },
         .{ .content = "Steered answer after compaction." },
     };
@@ -4713,7 +4713,7 @@ test "compaction remeasures its rebuilt continuation after calibrated preflight"
         initialized += 1;
         completions[index] = .{ .tool_calls = &calls[index], .provider_state_json = states[index], .usage = .{ .input_tokens = inputs[index] } };
     }
-    completions[4] = .{ .content = "The fixture reads completed successfully." };
+    completions[4] = .{ .content = test_support.compactionNotes("The fixture reads completed successfully.") };
     completions[5] = .{ .content = "Calibrated continuation completed." };
     var gateway = FakeGateway.init(alloc, &completions);
     defer gateway.deinit();
@@ -4748,7 +4748,7 @@ test "compaction can summarize the newest exchange when fixed context prevents r
         const calls = [_]ToolCall{toolCall("completed-large-write", "write_file", "{\"path\":\"large.txt\",\"content\":\"" ++ text_utils.repeat("x", 68_000) ++ "\"}")};
         var gateway = FakeGateway.init(alloc, &.{
             .{ .tool_calls = &calls },
-            .{ .content = "The large write completed. Do not repeat it." },
+            .{ .content = test_support.compactionNotes("The large write completed. Do not repeat it.") },
             .{ .content = "Continued with the completed write preserved." },
         });
         defer gateway.deinit();
@@ -4793,7 +4793,7 @@ test "processQueuedPrompt compacts and retries one context overflow" {
     for (overflow_bodies) |overflow_body| {
         const completions = [_]FakeCompletion{
             .{ .status = .bad_request, .err_body = overflow_body },
-            .{ .content = "Retain the completed prior turn and continue from it." },
+            .{ .content = test_support.compactionNotes("Retain the completed prior turn and continue from it.") },
             .{ .content = "CONTEXT_OVERFLOW_RECOVERED" },
         };
         var gateway = FakeGateway.init(alloc, &completions);
@@ -4865,7 +4865,7 @@ test "a turn's compaction renews a rejected login once and the turn sends the re
         const completions = [_]FakeCompletion{
             .{ .status = .bad_request, .err_body = overflow_body },
             .{ .status = .unauthorized, .err_body = "{\"error\":{\"message\":\"token expired\"}}" },
-            .{ .content = "Retain the completed prior turn and continue from it." },
+            .{ .content = test_support.compactionNotes("Retain the completed prior turn and continue from it.") },
             .{ .content = "COMPACTION_LOGIN_RENEWED" },
         };
         var gateway = FakeGateway.init(alloc, &completions);
@@ -4925,7 +4925,7 @@ test "processQueuedPrompt stops after one context overflow recovery" {
     ;
     const completions = [_]FakeCompletion{
         .{ .status = .bad_request, .err_body = overflow_body },
-        .{ .content = "Compact the prior turn once." },
+        .{ .content = test_support.compactionNotes("Compact the prior turn once.") },
         .{ .status = .bad_request, .err_body = overflow_body },
         .{ .content = "MUST_NOT_RUN" },
     };
@@ -4984,7 +4984,7 @@ test "image context overflow keeps one recovery and preserves the current image"
     for ([_]bool{ false, true }) |repeated| {
         const completions = [_]FakeCompletion{
             overflow,
-            .{ .content = "Retain the previous answer." },
+            .{ .content = test_support.compactionNotes("Retain the previous answer.") },
             if (repeated) overflow else .{ .content = "IMAGE_OVERFLOW_RECOVERED" },
             .{ .content = "MUST_NOT_RUN" },
         };
@@ -5176,7 +5176,7 @@ test "cancelled automatic compaction is retried by the next prompt" {
     follow_up_job.model = @constCast(model);
     follow_up_job.history = &follow_up_history;
     const follow_up_completions = [_]FakeCompletion{
-        .{ .content = "Preserve the prior work and continue from the follow-up." },
+        .{ .content = test_support.compactionNotes("Preserve the prior work and continue from the follow-up.") },
         .{ .content = "AUTOMATIC_COMPACTION_FOLLOW_UP_OK" },
     };
     var follow_up_gateway = FakeGateway.init(alloc, &follow_up_completions);
@@ -7176,7 +7176,7 @@ test "retained context compaction preserves recovered historical replay" {
     const recent_tokens = estimateTextTokens(recent_result);
     const capabilities = [_]ModelCapabilityOverride{.{ .model = model, .capabilities = .{ .context_window = @intCast((old_tokens + recent_tokens / 2) * 5 / 4) } }};
     var gateway = FakeGateway.init(alloc, &.{
-        .{ .content = "Earlier work established the project facts." },
+        .{ .content = test_support.compactionNotes("Earlier work established the project facts.") },
         .{ .content = "The saved read result remains available." },
     });
     defer gateway.deinit();
@@ -7303,7 +7303,7 @@ test "automatic compaction summarizes a newest exchange larger than the input wi
     const arguments = "{\"path\":\"large.txt\",\"content\":\"" ++ text_utils.repeat("x", 40_000) ++ "\"}";
     var gateway = FakeGateway.init(alloc, &.{
         .{ .tool_calls = &.{toolCall("oversized-newest", "write_file", arguments)} },
-        .{ .content = "The large file was written successfully. Do not repeat the write." },
+        .{ .content = test_support.compactionNotes("The large file was written successfully. Do not repeat the write.") },
         .{ .content = "Continued after the large write." },
     });
     defer gateway.deinit();
@@ -7339,7 +7339,7 @@ test "interruption after automatic compaction retains the recent and new executi
     const later_calls = [_]ToolCall{toolCall("after-checkpoint", "read_file", "{\"path\":\"later.txt\"}")};
     var gateway = FakeGateway.init(alloc, &.{
         .{ .tool_calls = &first_calls },
-        .{ .content = "The first read completed." },
+        .{ .content = test_support.compactionNotes("The first read completed.") },
         .{ .tool_calls = &later_calls },
         .{ .chunks = &.{"partial after checkpoint"}, .cancel_after_chunks = true },
     });
@@ -7392,10 +7392,10 @@ test "context overflow after automatic compaction retries with new execution" {
     const later_calls = [_]ToolCall{toolCall("after-checkpoint", "read_file", "{\"path\":\"later.txt\"}")};
     var gateway = FakeGateway.init(alloc, &.{
         .{ .tool_calls = &first_calls },
-        .{ .content = "The first read completed." },
+        .{ .content = test_support.compactionNotes("The first read completed.") },
         .{ .tool_calls = &later_calls },
         .{ .status = .bad_request, .err_body = "{\"error\":{\"message\":\"input exceeds the context window\"}}" },
-        .{ .content = "The prior reads both completed." },
+        .{ .content = test_support.compactionNotes("The prior reads both completed.") },
         .{ .content = "Recovered after a second compaction." },
     });
     defer gateway.deinit();
@@ -7451,7 +7451,7 @@ test "compaction summarizes a truncated result that has no saved copy" {
     )};
     const completions = [_]FakeCompletion{
         .{ .tool_calls = &calls },
-        .{ .content = "The read returned a truncated result that starts with ineligible result." },
+        .{ .content = test_support.compactionNotes("The read returned a truncated result that starts with ineligible result.") },
         .{ .content = "Done after compaction." },
     };
     var gateway = FakeGateway.init(alloc, &completions);
@@ -14249,7 +14249,7 @@ test "processQueuedPrompt hands the prompt back when a provider switch ends a st
     ;
     const completions = [_]FakeCompletion{
         .{ .status = .bad_request, .err_body = overflow_body },
-        .{ .content = "Compact the prior turn once." },
+        .{ .content = test_support.compactionNotes("Compact the prior turn once.") },
         .{ .status = .bad_request, .err_body = overflow_body },
         .{ .content = "MUST_NOT_RUN" },
     };
@@ -16016,7 +16016,7 @@ test "processQueuedPrompt waits for the user when a request is still too long af
     ;
     const completions = [_]FakeCompletion{
         .{ .status = .bad_request, .err_body = overflow_body },
-        .{ .content = "Compact the prior turn once." },
+        .{ .content = test_support.compactionNotes("Compact the prior turn once.") },
         .{ .status = .bad_request, .err_body = overflow_body },
         .{ .content = "MUST_NOT_RUN" },
     };

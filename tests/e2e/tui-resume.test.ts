@@ -1,4 +1,5 @@
 import { describe, expect, test } from "./e2e-part";
+import { compactionNotes } from "./fixtures/compaction-notes";
 import { processAlive } from "./process-alive";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -20026,7 +20027,7 @@ test.skipIf(!tmuxAvailable())(
       if (parsed.toolChoice?.type === "none" && Array.isArray(parsed.tools) && parsed.tools.length === 0) {
         summaryHeld = true;
         return new Promise<Response>((resolve) => {
-          releaseSummary = () => resolve(fakeGatewayFinalText("COMPACT_SUMMARY_4479"));
+          releaseSummary = () => resolve(fakeGatewayFinalText(compactionNotes("COMPACT_SUMMARY_4479")));
         });
       }
       if (body.includes(queued)) {

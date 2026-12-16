@@ -240,6 +240,20 @@ pub const FakeCompletion = struct {
 
 /// Fails a model request whose prompt ends on an assistant message, and one the
 /// runtime had to continue unless the test expects that repair.
+/// A fake model's compaction notes in the form fx asks for: `text` as the
+/// in-between notes of every turn a request can list, and of the turn in
+/// progress. fx keeps the notes of only the turns it asked for, so one reply
+/// fits any compaction and leaves no turn to ask about again. fx does not
+/// save a reply in another form, such as a refusal, as notes (FXC-2040).
+pub fn compactionNotes(comptime text: []const u8) []const u8 {
+    return comptime blk: {
+        @setEvalBranchQuota(20_000);
+        var notes: []const u8 = "";
+        for (1..41) |turn| notes = notes ++ std.fmt.comptimePrint("Turn {d}\nIn between: {s}\n\n", .{ turn, text });
+        break :blk notes ++ "Turn in progress\nIn between: " ++ text;
+    };
+}
+
 pub fn expectReplyablePromptTail(alloc: Allocator, payload: []const u8, allow_continuation: bool) !void {
     var parsed = std.json.parseFromSlice(std.json.Value, alloc, payload, .{}) catch return;
     defer parsed.deinit();
