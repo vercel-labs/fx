@@ -4165,7 +4165,7 @@ pub const WorkerRuntime = struct {
                 else
                     .none,
                 .turn_finished => |finished| if (finished.turn_id == self.active_turn_id) .clear else .none,
-                .provisional, .progress => .none,
+                .provisional, .progress, .command_status => .none,
             },
             else => .none,
         };
@@ -8057,6 +8057,15 @@ pub fn dupeToolLifecycleEvent(
                 .text = text,
             } };
         },
+        .command_status => |status| blk: {
+            const call_id = try alloc.dupe(u8, status.id.call_id);
+            errdefer alloc.free(call_id);
+            const text = try alloc.dupe(u8, status.text);
+            break :blk .{ .command_status = .{
+                .id = .{ .turn_id = status.id.turn_id, .call_id = call_id },
+                .text = text,
+            } };
+        },
         .terminal => |terminal| blk: {
             const call_id = try alloc.dupe(u8, terminal.id.call_id);
             errdefer alloc.free(call_id);
@@ -8122,6 +8131,10 @@ pub fn freeToolLifecycleEvent(
         .progress => |progress| {
             alloc.free(@constCast(progress.id.call_id));
             alloc.free(@constCast(progress.text));
+        },
+        .command_status => |status| {
+            alloc.free(@constCast(status.id.call_id));
+            alloc.free(@constCast(status.text));
         },
         .terminal => |terminal| {
             alloc.free(@constCast(terminal.id.call_id));

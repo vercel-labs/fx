@@ -438,6 +438,14 @@ pub const ToolLifecycleEvent = union(enum) {
         id: ToolLifecycleId,
         text: []const u8,
     },
+    /// The status line of the command a shell call runs or follows (`fx
+    /// session status`): the row shows `text` after its own line until the
+    /// next one or the call's end, and empty clears it. The bridge cleaned
+    /// the text. Transient: nothing saves it, and the model never reads it.
+    command_status: struct {
+        id: ToolLifecycleId,
+        text: []const u8,
+    },
     terminal: struct {
         id: ToolLifecycleId,
         outcome: ToolOutcome,

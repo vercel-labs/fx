@@ -853,7 +853,7 @@ pub fn Bindings(comptime App: type) type {
                 .applied_activity_kind = applied_activity_kind,
                 .terminal_record = switch (event) {
                     .terminal => |terminal| app.shell.toolActivityRecord(terminal.id),
-                    .provisional, .authoritative_started, .progress, .turn_finished => null,
+                    .provisional, .authoritative_started, .progress, .command_status, .turn_finished => null,
                 },
             };
         }
@@ -891,6 +891,19 @@ pub fn Bindings(comptime App: type) type {
                 return;
             };
             debug_trace.logf("mcp", "queued MCP tool progress turn_id={d}", .{lifecycle_id.turn_id});
+        }
+
+        /// A command's status line (`fx session status`), from a bridge
+        /// task: the row of its shell call shows it after its own line.
+        pub fn onCommandStatus(ctx: *anyopaque, lifecycle_id: types.ToolLifecycleId, text: []const u8) void {
+            const agent: *AppAgent = @ptrCast(@alignCast(ctx));
+            const app = appOf(agent);
+            app_worker_runtime.Runtime(App).pushToolLifecycle(app, agent, .{ .command_status = .{
+                .id = lifecycle_id,
+                .text = text,
+            } }) catch |err| {
+                debug_trace.logf("mcp-call", "command status not queued err={s} dropped=status bytes={d}", .{ @errorName(err), text.len });
+            };
         }
 
         pub fn onToolProgress(ctx: *anyopaque, lifecycle_id: types.ToolLifecycleId, text: []const u8) void {
