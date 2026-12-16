@@ -44,7 +44,7 @@ pub const ConversationProgress = struct {
             const standalone = switch (event) {
                 .assistant, .context_checkpoint, .interrupted => true,
                 // A note counts no step, as steering does (D93, D94).
-                .steering, .context_note, .runtime_context, .toolbox_menu, .toolbox_noted, .turn_effort, .model_call => assistant.has_replay,
+                .steering, .context_note, .runtime_context, .toolbox_menu, .toolbox_noted, .turn_effort, .sent_rules, .model_call => assistant.has_replay,
                 else => false,
             };
             if (standalone) {
@@ -163,7 +163,7 @@ const ReplayState = struct {
             .interrupted => self.clearPendingToolCalls(),
             .user, .assistant, .steering, .turn_completed => {},
             // Only a v2 session saves a context note or runtime context (D93, D94).
-            .context_note, .runtime_context, .toolbox_menu, .toolbox_noted, .turn_effort, .model_call => return error.InvalidConversationFrame,
+            .context_note, .runtime_context, .toolbox_menu, .toolbox_noted, .turn_effort, .sent_rules, .model_call => return error.InvalidConversationFrame,
         }
         self.last_seq = seq;
         self.turn_open = turn_open;
@@ -178,7 +178,7 @@ fn nextConversationTurnOpen(open: bool, event: session_event.ConversationEvent) 
         .context_checkpoint => open,
         // v1 logs never hold a context note or runtime context; only a v2
         // session saves them (D93, D94). Every v1 reader below refuses both.
-        .context_note, .runtime_context, .toolbox_menu, .toolbox_noted, .turn_effort, .model_call => error.InvalidConversationFrame,
+        .context_note, .runtime_context, .toolbox_menu, .toolbox_noted, .turn_effort, .sent_rules, .model_call => error.InvalidConversationFrame,
     };
 }
 
@@ -899,7 +899,7 @@ fn replayConversationHistory(
             .tool_call => |value| try turn.appendToolCall(value),
             .tool_result => |value| try turn.appendToolResult(value),
             .steering => |value| try turn.appendSteering(value.text),
-            .context_note, .runtime_context, .toolbox_menu, .toolbox_noted, .turn_effort, .model_call => return error.InvalidConversationFrame,
+            .context_note, .runtime_context, .toolbox_menu, .toolbox_noted, .turn_effort, .sent_rules, .model_call => return error.InvalidConversationFrame,
             .turn_completed => |value| {
                 const completed = try turn.finishAssistant(value);
                 checkpoint_turn_open = false;
@@ -991,7 +991,7 @@ const ConversationHistoryReader = struct {
                     try self.builder.appendSteering(value.text);
                     break :blk null;
                 },
-                .context_note, .runtime_context, .toolbox_menu, .toolbox_noted, .turn_effort, .model_call => return error.InvalidConversationFrame,
+                .context_note, .runtime_context, .toolbox_menu, .toolbox_noted, .turn_effort, .sent_rules, .model_call => return error.InvalidConversationFrame,
                 .turn_completed => |value| try self.builder.finishAssistant(value),
                 .interrupted => |value| try self.builder.finishInterrupted(value),
                 .context_checkpoint => blk: {
@@ -1096,7 +1096,7 @@ fn load_conversation_archive_from_source(
                 try builder.appendSteering(value.text);
                 break :blk null;
             },
-            .context_note, .runtime_context, .toolbox_menu, .toolbox_noted, .turn_effort, .model_call => return error.InvalidConversationFrame,
+            .context_note, .runtime_context, .toolbox_menu, .toolbox_noted, .turn_effort, .sent_rules, .model_call => return error.InvalidConversationFrame,
             .turn_completed => |value| try builder.finishAssistant(value),
             .interrupted => |value| try builder.finishInterrupted(value),
             .context_checkpoint => |value| blk: {
@@ -1171,7 +1171,7 @@ const ConversationReplayScan = struct {
                     .coverage = checkpoint.covers_through_seq,
                 };
             },
-            .context_note, .runtime_context, .toolbox_menu, .toolbox_noted, .turn_effort, .model_call => return error.InvalidConversationFrame,
+            .context_note, .runtime_context, .toolbox_menu, .toolbox_noted, .turn_effort, .sent_rules, .model_call => return error.InvalidConversationFrame,
             else => {},
         }
     }
@@ -1240,6 +1240,7 @@ pub const ConversationTurnBuilder = struct {
     toolbox_noted: ?types.ToolboxNoted = null,
     turn_effort: ?types.ReasoningEffort = null,
     effort_update: ?types.ReasoningEffort = null,
+    sent_rules: ?types.SavedSentRules = null,
     model_calls: std.ArrayList(types.ModelCallRecord) = .empty,
     bridge_calls: std.ArrayList(types.BridgeCallRecord) = .empty,
     /// The call a `cancelled_command` item names: the turn's command that
@@ -1291,6 +1292,7 @@ pub const ConversationTurnBuilder = struct {
         self.context_notes.deinit(self.alloc);
         if (self.runtime_context) |texts| types.freeRuntimeContext(self.alloc, texts);
         if (self.toolbox_menu) |menu| self.alloc.free(menu.text);
+        if (self.sent_rules) |saved| types.freeSavedSentRules(self.alloc, saved);
         for (self.model_calls.items) |record| types.freeModelCallRecordStrings(self.alloc, record);
         self.model_calls.deinit(self.alloc);
         for (self.bridge_calls.items) |record| types.freeBridgeCallRecordStrings(self.alloc, record);
@@ -1407,7 +1409,8 @@ pub const ConversationTurnBuilder = struct {
             self.runtime_context == null and
             self.toolbox_menu == null and
             self.toolbox_noted == null and
-            self.turn_effort == null;
+            self.turn_effort == null and
+            self.sent_rules == null;
     }
 
     pub fn begin(
@@ -1621,7 +1624,7 @@ pub const ConversationTurnBuilder = struct {
     /// ahead of its toolbox records and its runtime context (D106).
     pub fn setTurnEffort(self: *ConversationTurnBuilder, effort: types.ReasoningEffort, update: ?types.ReasoningEffort) !void {
         if (!self.holdsOnlyTurnStart() or self.turn_effort != null or self.runtime_context != null or
-            self.toolbox_menu != null or self.toolbox_noted != null)
+            self.toolbox_menu != null or self.toolbox_noted != null or self.sent_rules != null)
         {
             return error.InvalidConversationFrame;
         }
@@ -1642,6 +1645,14 @@ pub const ConversationTurnBuilder = struct {
     pub fn setToolboxMenu(self: *ConversationTurnBuilder, text: []const u8, entries_hash: u64) !void {
         if (!self.holdsOnlyTurnStart() or self.toolbox_menu != null) return error.InvalidConversationFrame;
         self.toolbox_menu = .{ .text = try self.alloc.dupe(u8, text), .entries_hash = entries_hash };
+    }
+
+    /// The rules a turn gathered for the instructions come right after its
+    /// user message, once, after its toolbox records and before its runtime
+    /// context (D93).
+    pub fn setSentRules(self: *ConversationTurnBuilder, value: session_event.ConversationSentRules) !void {
+        if (!self.holdsOnlyTurnStart() or self.sent_rules != null or self.runtime_context != null) return error.InvalidConversationFrame;
+        self.sent_rules = try types.dupeSavedSentRules(self.alloc, value.workspace_root, value.instructions, value.copies, value.compaction_count);
     }
 
     /// What the turn's toolbox change note told comes right after its user
@@ -1824,6 +1835,8 @@ pub const ConversationTurnBuilder = struct {
         self.turn_effort = null;
         const effort_update = self.effort_update;
         self.effort_update = null;
+        const sent_rules = self.sent_rules;
+        self.sent_rules = null;
         return .{
             .tool_steps = steps,
             .files = files,
@@ -1834,6 +1847,7 @@ pub const ConversationTurnBuilder = struct {
             .toolbox_noted = toolbox_noted,
             .turn_effort = turn_effort,
             .effort_update = effort_update,
+            .sent_rules = sent_rules,
             .turn_summary = turn_summary,
             .model_calls = model_calls,
             .bridge_calls = bridge_calls,

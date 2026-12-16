@@ -18,6 +18,7 @@ const builtin = @import("builtin");
 const debug_trace = @import("../../core/shared/debug_trace.zig");
 const display_width = @import("../../core/shared/display_width.zig");
 const testing_allocator = @import("../../core/shared/testing_allocator.zig");
+const sort_utils = @import("../../core/shared/sort_utils.zig");
 const io_mod = @import("../../core/shared/io.zig");
 const types = @import("../../core/shared/types.zig");
 const command_output_content = @import("../../core/tooling/command_output_content.zig");
@@ -1451,9 +1452,79 @@ fn discardEmptyProvisionalRecord(
     }
 }
 
+/// The ids a trim takes out of a block's two id lists: one use of each id
+/// for each dropped line, sorted, with a flag for each use and list.
+const IdRemovals = struct {
+    ids: []u32,
+    taken: [2][]bool,
+
+    fn init(alloc: Allocator, dropped: []const ?u32) !IdRemovals {
+        var count: usize = 0;
+        for (dropped) |id| count += @intFromBool(id != null);
+        const ids = try alloc.alloc(u32, count);
+        errdefer alloc.free(ids);
+        const live_taken = try alloc.alloc(bool, count);
+        errdefer alloc.free(live_taken);
+        const source_taken = try alloc.alloc(bool, count);
+        var filled: usize = 0;
+        for (dropped) |maybe_id| if (maybe_id) |id| {
+            ids[filled] = id;
+            filled += 1;
+        };
+        sort_utils.sort(u32, ids, {}, std.sort.asc(u32));
+        @memset(live_taken, false);
+        @memset(source_taken, false);
+        return .{ .ids = ids, .taken = .{ live_taken, source_taken } };
+    }
+
+    fn deinit(self: *IdRemovals, alloc: Allocator) void {
+        alloc.free(self.ids);
+        for (self.taken) |taken| alloc.free(taken);
+    }
+
+    /// Takes one use of `id` for list `which`, when one is left.
+    fn take(self: *IdRemovals, id: u32, which: usize) bool {
+        var low: usize = 0;
+        var high = self.ids.len;
+        while (low < high) {
+            const middle = low + (high - low) / 2;
+            if (self.ids[middle] < id) low = middle + 1 else high = middle;
+        }
+        while (low < self.ids.len and self.ids[low] == id) : (low += 1) {
+            if (self.taken[which][low]) continue;
+            self.taken[which][low] = true;
+            return true;
+        }
+        return false;
+    }
+};
+
+/// Removes from `ids`, in one pass, the first uses of each id that
+/// `removals` holds for list `which`: what calling `removeEntryId` once for
+/// each use does, without a scan and a shift for each call. It allocates
+/// nothing.
+fn removeEachIdsFirstUses(ids: *std.ArrayList(u32), removals: *IdRemovals, which: usize) void {
+    if (removals.ids.len == 0) return;
+    var kept: usize = 0;
+    for (ids.items) |id| {
+        if (builtin.is_test) id_list_steps_for_test += 1;
+        if (removals.take(id, which)) continue;
+        ids.items[kept] = id;
+        kept += 1;
+    }
+    ids.shrinkRetainingCapacity(kept);
+}
+
+/// Id list elements read or moved by `removeEachIdsFirstUses` and
+/// `removeEntryId`, in tests.
+threadlocal var id_list_steps_for_test: usize = 0;
+
 fn removeEntryId(ids: *std.ArrayList(u32), entry_id: u32) void {
     for (ids.items, 0..) |candidate, index| {
+        if (builtin.is_test) id_list_steps_for_test += 1;
         if (candidate != entry_id) continue;
+        // The removal shifts every id after it.
+        if (builtin.is_test) id_list_steps_for_test += ids.items.len - index - 1;
         _ = ids.orderedRemove(index);
         return;
     }
@@ -2983,19 +3054,17 @@ pub fn trimFinishedCommandOutputBlock(shell: anytype, alloc: Allocator, index: u
     }
     if (keep_end == 0 or keep_end >= block.lines.items.len) return false;
 
-    var entry_indices: std.AutoHashMapUnmanaged(u32, usize) = .empty;
-    defer entry_indices.deinit(alloc);
-    for (shell.notebook.entries.items, 0..) |entry, entry_idx| {
-        if (entry != .raw_bytes) continue;
-        const res = try entry_indices.getOrPut(alloc, entry.raw_bytes.id);
-        if (!res.found_existing) res.value_ptr.* = entry_idx;
-    }
+    var entry_index = try EntryIndex.init(alloc, shell.notebook.entries.items, 0, null);
+    defer entry_index.deinit(alloc);
 
     const tail_entry_ids = try alloc.alloc(?u32, block.lines.items.len - keep_end);
     defer alloc.free(tail_entry_ids);
     for (keep_end..block.lines.items.len, 0..) |line_index, offset| {
         tail_entry_ids[offset] = commandOutputLineEntryId(block.*, line_index);
     }
+    // Every allocation comes before the block changes.
+    var removals = try IdRemovals.init(alloc, tail_entry_ids);
+    defer removals.deinit(alloc);
 
     noteBlock(shell, index);
     for (block.lines.items[keep_end..], tail_entry_ids) |line, entry_id| {
@@ -3003,19 +3072,21 @@ pub fn trimFinishedCommandOutputBlock(shell: anytype, alloc: Allocator, index: u
         block.retained_text_bytes -= line.text.len;
         alloc.free(line.text);
         if (entry_id) |id| {
-            if (entry_indices.get(id)) |entry_idx| {
-                var raw = &shell.notebook.entries.items[entry_idx].raw_bytes;
-                raw.tail_trimmed = true;
-                raw.trimmed_rows +|= 1;
-                if (raw.bytes.len > 0) {
-                    alloc.free(raw.bytes);
-                    raw.bytes = &.{};
+            if (entry_index.get(id)) |entry_idx| {
+                if (shell.notebook.entries.items[entry_idx] == .raw_bytes) {
+                    var raw = &shell.notebook.entries.items[entry_idx].raw_bytes;
+                    raw.tail_trimmed = true;
+                    raw.trimmed_rows +|= 1;
+                    if (raw.bytes.len > 0) {
+                        alloc.free(raw.bytes);
+                        raw.bytes = &.{};
+                    }
                 }
             }
-            removeEntryId(&block.live_entry_ids, id);
-            removeEntryId(&block.source_entry_ids, id);
         }
     }
+    removeEachIdsFirstUses(&block.live_entry_ids, &removals, 0);
+    removeEachIdsFirstUses(&block.source_entry_ids, &removals, 1);
     for (&block.open_line_indices) |*open_index| {
         if (open_index.*) |open| {
             if (open >= keep_end) open_index.* = null;
@@ -3712,4 +3783,58 @@ test "a command's end syncs only its own block's entries" {
     block_syncs_for_test = 0;
     _ = try trimFinishedCommandOutputBlock(&runtime, alloc, runtime.notebook.command_output_blocks.items.len - 1);
     try std.testing.expect(block_syncs_for_test <= 1);
+}
+
+test "a finished command's trim takes its dropped lines' ids out in one pass" {
+    const alloc = testing_allocator.no_resize;
+    var runtime: FloorTestRuntime = .{ .layout = .{ .rows = 24, .cols = 72, .content_bottom = 20, .divider_top_row = 21, .input_row = 22, .divider_bottom_row = 23, .hint_row = 24 } };
+    defer runtime.deinit(alloc);
+    const line_count = 2_000;
+    var text: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer text.deinit();
+    for (0..line_count) |index| try text.writer.print("line-{d}\n", .{index});
+    try finishOutput(&runtime, alloc, text.written());
+
+    // What removing each dropped line's id one call at a time leaves.
+    const block = &runtime.notebook.command_output_blocks.items[0];
+    var expected_live: std.ArrayList(u32) = .empty;
+    defer expected_live.deinit(std.testing.allocator);
+    try expected_live.appendSlice(std.testing.allocator, block.live_entry_ids.items);
+    var expected_source: std.ArrayList(u32) = .empty;
+    defer expected_source.deinit(std.testing.allocator);
+    try expected_source.appendSlice(std.testing.allocator, block.source_entry_ids.items);
+    for (compact_output_row_limit..block.lines.items.len) |line_index| {
+        const id = commandOutputLineEntryId(block.*, line_index) orelse continue;
+        removeEntryId(&expected_live, id);
+        removeEntryId(&expected_source, id);
+    }
+
+    id_list_steps_for_test = 0;
+    try std.testing.expect(try trimFinishedCommandOutputBlock(&runtime, alloc, 0));
+    const trimmed = runtime.notebook.command_output_blocks.items[0];
+    try std.testing.expectEqual(@as(usize, compact_output_row_limit), trimmed.lines.items.len);
+    try std.testing.expectEqualSlices(u32, expected_live.items, trimmed.live_entry_ids.items);
+    try std.testing.expectEqualSlices(u32, expected_source.items, trimmed.source_entry_ids.items);
+    // Each list is read once, not shifted once for each dropped line.
+    try std.testing.expect(id_list_steps_for_test <= 2 * (line_count + compact_output_row_limit));
+}
+
+test "removing ids in one pass matches removing them one at a time" {
+    const alloc = std.testing.allocator;
+    const start = [_]u32{ 4, 7, 7, 9, 4, 12, 7, 15 };
+    var removals = try IdRemovals.init(alloc, &.{ 7, 99, 4, 7 });
+    defer removals.deinit(alloc);
+
+    var one_pass: std.ArrayList(u32) = .empty;
+    defer one_pass.deinit(alloc);
+    try one_pass.appendSlice(alloc, &start);
+    removeEachIdsFirstUses(&one_pass, &removals, 0);
+
+    var one_at_a_time: std.ArrayList(u32) = .empty;
+    defer one_at_a_time.deinit(alloc);
+    try one_at_a_time.appendSlice(alloc, &start);
+    for ([_]u32{ 7, 7, 4, 99 }) |id| removeEntryId(&one_at_a_time, id);
+
+    try std.testing.expectEqualSlices(u32, one_at_a_time.items, one_pass.items);
+    try std.testing.expectEqualSlices(u32, &.{ 9, 4, 12, 7, 15 }, one_pass.items);
 }
