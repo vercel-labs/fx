@@ -74,15 +74,25 @@ pub fn isLinkClose(sequence: []const u8) bool {
 /// cell, as `display_width.visibleWidthIgnoringAnsi` counts them. `end` when
 /// the row draws no cell.
 pub fn rowFirstCell(text: []const u8, start: usize, end: usize) usize {
+    return countedRowFirstCell(text, start, end, display_width.no_work) catch |err| switch (err) {};
+}
+
+/// `rowFirstCell` that hands the bytes of each escape sequence and display
+/// unit it reads past to `work.consume(bytes)`, which can end the scan with an
+/// error, so a caller can stop a long run of them (R2.1).
+pub fn countedRowFirstCell(text: []const u8, start: usize, end: usize, work: anytype) !usize {
     var index = start;
     while (index < end) {
+        const step_start = index;
         if (text[index] == 0x1b) {
             index = @min(@max(display_width.ansiSequenceEnd(text, index), index + 1), end);
+            try work.consume(index - step_start);
             continue;
         }
         const unit = display_width.displayUnitAt(text, index);
         if (unit.byte_len == 0 or unit.cell_width > 0) return index;
         index += unit.byte_len;
+        try work.consume(unit.byte_len);
     }
     return end;
 }
@@ -135,8 +145,14 @@ pub fn writeRowText(writer: *std.Io.Writer, bytes: []const u8, held: *?[]const u
 /// open.
 pub fn rowTextLeavesOut(bytes: []const u8) bool {
     if (std.mem.find(u8, bytes, osc8_prefix) == null) return false;
+    return rowTextLeavesOutBefore(bytes, rowCellsEnd(bytes));
+}
+
+/// `rowTextLeavesOut` for a row whose last cell ends at `cells_end`, as
+/// `RowCellsScan` read it.
+pub fn rowTextLeavesOutBefore(bytes: []const u8, cells_end: usize) bool {
     var held: ?[]const u8 = null;
-    return nextLeftOut(bytes, 0, rowCellsEnd(bytes), &held) != null;
+    return nextLeftOut(bytes, 0, cells_end, &held) != null;
 }
 
 /// A `cells_end` for bytes that are not all of a row: no opener in them is
