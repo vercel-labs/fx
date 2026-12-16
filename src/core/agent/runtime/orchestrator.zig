@@ -16775,6 +16775,7 @@ fn processQueuedPromptLoop(
                         .skill_locations = if (skills.catalog) |catalog| &catalog.locations else null,
                         .hooks = deps,
                         .turn_id = turn_id,
+                        .step_id = step_ctx.step_id,
                         .root_user_intent_context = parallel_execution_root_user_context,
                         .current_turn_messages = within_turn_suffix.items,
                         .session_grants = local_grants.items,
@@ -16846,6 +16847,7 @@ fn processQueuedPromptLoop(
                             prepared.model_output,
                             prepared.memory.display_output,
                             null,
+                            step_ctx,
                         ),
                         .none, .denied => try runtime_tool_admission.recordRejectedToolCall(
                             deps,
@@ -16854,6 +16856,7 @@ fn processQueuedPromptLoop(
                             prepared.model_output,
                             prepared.memory.display_output,
                             null,
+                            step_ctx,
                         ),
                     }
                 }
@@ -17007,6 +17010,7 @@ fn processQueuedPromptLoop(
                         prepared.model_output,
                         null,
                         null,
+                        step_ctx,
                     );
                     debug_trace.eventf(
                         "tool",
@@ -17169,6 +17173,7 @@ fn processQueuedPromptLoop(
                                     safe_output,
                                     prepared_terminal.memory.display_output,
                                     null,
+                                    step_ctx,
                                 );
                                 try runtime_tool_batch.appendToolResultContent(
                                     arena,
@@ -17227,6 +17232,7 @@ fn processQueuedPromptLoop(
                                     safe_output,
                                     prepared_terminal.memory.display_output,
                                     null,
+                                    step_ctx,
                                 );
                             },
                             .unsupported => {
@@ -17256,6 +17262,7 @@ fn processQueuedPromptLoop(
                                     safe_output,
                                     prepared_terminal.memory.display_output,
                                     null,
+                                    step_ctx,
                                 );
                                 try runtime_tool_batch.appendToolResultContent(
                                     arena,
@@ -17343,6 +17350,7 @@ fn processQueuedPromptLoop(
                         safe_tool_output,
                         prepared.memory.display_output,
                         null,
+                        step_ctx,
                     );
                     debug_trace.eventf("tool", "execution_result", step_ctx, "call_id={s} name={s} result_kind=validation_failure model_output_bytes={d}", .{ tool_call.id, tool_call.name, safe_tool_output.len });
                     try runtime_tool_batch.appendToolResultContent(
@@ -17381,6 +17389,7 @@ fn processQueuedPromptLoop(
                         safe_tool_output,
                         prepared.memory.display_output,
                         null,
+                        step_ctx,
                     );
                     debug_trace.eventf("tool", "execution_result", step_ctx, "call_id={s} name={s} result_kind=availability_failure model_output_bytes={d}", .{ tool_call.id, tool_call.name, safe_tool_output.len });
                     try runtime_tool_batch.appendToolResultContent(
@@ -17891,6 +17900,7 @@ fn processQueuedPromptLoop(
                     prepared_failure.model_output,
                     prepared_failure.memory.display_output,
                     null,
+                    step_ctx,
                 );
                 debug_trace.eventf(
                     "tool",
@@ -17991,6 +18001,7 @@ fn processQueuedPromptLoop(
                     prepared_denial.model_output,
                     prepared_denial.memory.display_output,
                     null,
+                    step_ctx,
                 );
                 if (deps.tool_activity_recorder) |recorder| {
                     recorder.record(tool_call.id, tool_call.name, .denied) catch |err| {
@@ -18206,6 +18217,8 @@ fn processQueuedPromptLoop(
                     false,
                 .lifecycle_id = execution_lifecycle_id,
                 .presentation_group_id = stream_ctx.provisional_statuses.presentation_group_id,
+                .trace_turn_id = step_ctx.turn_id,
+                .trace_step_id = step_ctx.step_id,
             }) catch |err| blk: {
                 if (err == error.OutOfMemory) return error.OutOfMemory;
                 if (err == error.TerminalHungUp) return error.TerminalHungUp;

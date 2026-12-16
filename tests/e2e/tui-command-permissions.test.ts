@@ -6,6 +6,7 @@ import {
   spawnSync,
   type ChildProcess,
 } from "node:child_process";
+import { createHash } from "node:crypto";
 import {
   chmodSync,
   existsSync,
@@ -2497,6 +2498,74 @@ describe("effect-aware command permissions", () => {
       activeSession = null;
     },
     180_000,
+  );
+
+  test.skipIf(!tmuxAvailable())(
+    "TUI trace links each tool call to the step that asked for it and keeps cut call IDs apart",
+    async () => {
+      const root = createIsolatedRoot();
+      writeFileSync(join(root.workspace, "notes.txt"), "hello\n");
+      // Two IDs that share the 128 bytes a trace row keeps. The first runs and
+      // fails; the second fails the edit's own check before it runs.
+      const idRead = `call_${"x".repeat(123)}A1`;
+      const idEdit = `call_${"x".repeat(123)}B2`;
+      const rootPrompt = "Run the long call ID fixture.";
+      const gateway = startDynamicFakeGateway(async (body) => {
+        if (!body.includes(rootPrompt)) return finalText("unexpected request");
+        // fx sends a long ID under a short alias, so the calls so far are counted.
+        const seen = (body.match(/"toolCallId":"[^"]*"/g) ?? []).length;
+        if (seen === 0) return gatewayToolCall("read_file", { path: "missing.txt" }, idRead);
+        if (seen === 2) return gatewayToolCall("edit_file", { path: "notes.txt", old_string: "absent", new_string: "x" }, idEdit);
+        return finalText("long ids done");
+      });
+
+      activeSession = await TmuxSession.create({
+        cmd: shellQuote(FX_BIN),
+        cwd: root.workspace,
+        env: gatewayEnv(root, gateway, { TMPDIR: root.root, FX_PERMISSION_MODE: "yolo" }),
+        width: 120,
+        height: 40,
+      });
+      await activeSession.waitForComposer(TIMEOUT);
+      await activeSession.sendText(rootPrompt);
+      await activeSession.waitForReplyAndTurnEnd("long ids done", TIMEOUT);
+      const report = await runTrace(activeSession, root.root, TIMEOUT);
+
+      const steps = report.all("network_call").filter((call) => call.kind === "gateway" && call.turn_id !== undefined);
+      expect(steps).toHaveLength(3);
+      const key = (id: string) => createHash("sha256").update(id).digest("hex").slice(0, 40);
+      const expected = [
+        { name: "read_file", step: steps[0]!, id: idRead },
+        { name: "edit_file", step: steps[1]!, id: idEdit },
+      ];
+      for (const kind of ["tool_call", "failed_tool_call"]) {
+        const rows = report.all(kind);
+        expect(rows).toHaveLength(2);
+        rows.forEach((row, index) => {
+          const want = expected[index]!;
+          expect(row).toMatchObject({
+            name: want.name,
+            turn_id: want.step.turn_id,
+            step_id: want.step.step_id,
+            call_id: idRead.slice(0, 128),
+            call_id_bytes: 130,
+            call_id_sha256: key(want.id),
+          });
+        });
+      }
+
+      // The key finds each call's whole ID in the session log.
+      const log = readFileSync(join(storeRoot(root.home), onlySessionId(root.home), "log.jsonl"), "utf8");
+      const records = parseCompleteJsonlLines<{ type?: string; data?: { call_id?: string } }>(log);
+      const savedIds = new Set(records.filter((record) => record.type === "tool_call").map((record) => record.data?.call_id));
+      expect([...savedIds].filter((id) => id !== undefined).map((id) => key(id!)).sort()).toEqual([key(idRead), key(idEdit)].sort());
+
+      await activeSession.sendText("/quit");
+      expect(await activeSession.waitForSessionEnd()).toBe(true);
+      await activeSession.kill();
+      activeSession = null;
+    },
+    TIMEOUT * 2,
   );
 
   test.skipIf(!tmuxAvailable())(
