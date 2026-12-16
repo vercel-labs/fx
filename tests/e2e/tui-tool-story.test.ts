@@ -31,6 +31,8 @@ import {
   shellQuote,
 } from "./tmux-helpers";
 import { replayGrids } from "./info-panel";
+import { createHeldSseStream, gatewayStreamedCall, sseData } from "./fixtures/tool-stream-parity";
+import { findFooterBlocks } from "./tui-render-assertions";
 import { writtenBytesHolding, writtenBytesThroughEcho } from "./tape-writes";
 
 const TIMEOUT = 90_000;
@@ -456,6 +458,20 @@ function storyEnv(root: StoryRoot, gateway: { baseUrl: string; chatUrl: string }
   };
 }
 
+async function finishVisibleBatch(session: TmuxSession, batch: ReturnType<typeof createHeldSseStream>, count: number) {
+  try {
+    await session.waitForPane((pane) => {
+      const lines = paneLines(pane);
+      // Subagent reports can add a second group below the batch.
+      const header = lines.find((line) => line.startsWith("● "));
+      return header !== undefined && treeRows(group(lines, header)).length === count;
+    }, TIMEOUT);
+    batch.sendRaw(sseData(TOOL_CALLS_FINISH) + sseData("[DONE]"));
+  } finally {
+    batch.close();
+  }
+}
+
 async function runStory(
   steps: StoryStep[],
   options: {
@@ -467,11 +483,23 @@ async function runStory(
     childReply?: (task: string) => string | Promise<string>;
     /** Record the bytes fx writes to the returned `tape`. */
     record?: boolean;
+    /** Hold a batch until the specified child rows reach the screen. */
+    showBatch?: { step: number; rows: number };
   },
 ) {
   const root = createStoryRoot(options.settings);
   roots.push(root);
-  const gateway = startStoryGateway(steps, options.childReply);
+  const held = options.showBatch;
+  const batch = held ? createHeldSseStream() : null;
+  const script = steps.map((step, index) => {
+    if (!batch || index !== held?.step) return step;
+    if (step.text) batch.sendRaw(sseData({ type: "text-delta", id: "intro", delta: step.text }));
+    for (const [ordinal, call] of step.calls!.entries()) {
+      batch.sendRaw(sseData({ type: "tool-call", toolCallId: `batch_${ordinal}`, toolName: call.name, input: call.input }));
+    }
+    return { at: step.at, response: () => batch.response };
+  });
+  const gateway = startStoryGateway(script, options.childReply);
   gateways.push(gateway);
   const tape = options.record ? join(root.root, "live.fxtape") : undefined;
   const session = await TmuxSession.create({
@@ -483,6 +511,7 @@ async function runStory(
   sessions.push(session);
   await session.waitForComposer();
   await session.sendText(options.prompt);
+  if (batch && held) await finishVisibleBatch(session, batch, held.rows);
   // The reply's last words show before its turn ends, and the turn-end rows
   // and the saved turn come after them.
   await session.waitForReplyAndTurnEnd(options.finalText, TIMEOUT);
@@ -529,18 +558,15 @@ test.skipIf(!tmuxAvailable())(
   async () => {
     const { root, gateway, session } = await runStory(FAILING_BUILD, {
       prompt: "the desktop build is broken, can you fix it?",
+      showBatch: { step: 0, rows: 3 },
       finalText: "Fixed the build.",
     });
     // The turn's recap shows just after its last words.
     const lines = paneLines(await session.waitForText(/^ {2}1 file changed \+1 -1 · ran 4 commands · /m, TIMEOUT));
 
     const checks = group(lines, "● Ran commands ✗");
-    // The two passing checks share a row by their step, which counts them;
-    // the failure keeps its own, with the error's line after it.
-    expect(treeRows(checks)).toEqual([
-      "├ Ran sh check.sh · 2 calls",
-      expect.stringMatching(/^└ .*sh build\.sh · Expected 1 arguments, but got 3\.$/),
-    ]);
+    const failedBuild = expect.stringMatching(/^└ .*sh build\.sh · Expected 1 arguments, but got 3\.$/);
+    expect(treeRows(checks)).toEqual(["├ Ran sh check.sh status", "├ Ran sh check.sh remote", failedBuild]);
     expect(checks.some((line) => line.includes("✗ exit"))).toBe(false);
 
     // Edits come first; the other kinds tie, and the fourth is "more".
@@ -569,7 +595,7 @@ test.skipIf(!tmuxAvailable())(
     sessions.push(resumed);
     await resumed.waitForText("Fixed the build.", TIMEOUT);
     const resumedLines = paneLines(await resumed.waitForComposer(TIMEOUT));
-    expect(group(resumedLines, "● Ran commands ✗")).toEqual(checks);
+    expect(treeRows(group(resumedLines, "● Ran commands ✗"))).toEqual(["├ Ran sh check.sh · 2 calls", failedBuild]);
     expect(group(resumedLines, "● Edited a file, ran a command, read a file, and more ✓")).toEqual(fix);
   },
   TIMEOUT * 3,
@@ -2403,7 +2429,7 @@ test.skipIf(!tmuxAvailable())(
 );
 
 test.skipIf(!tmuxAvailable())(
-  "a second message to an agent joins its row while the message streams",
+  "a second message to an agent keeps its visible row when the message finishes",
   async () => {
     const encoder = new TextEncoder();
     let timer: ReturnType<typeof setInterval> | undefined;
@@ -2450,9 +2476,8 @@ test.skipIf(!tmuxAvailable())(
     await session.sendText("ask the reviewer twice");
     const rowsOf = (pane: string) => paneLines(pane).filter((line) => /^(●|├|└) /.test(line));
     await session.waitForText("Read main.ts", TIMEOUT);
-    // While the second message streams, it joins the reviewer's row at once
-    // instead of showing a row of its own that folds into it later, so the
-    // group's rows never go down.
+    // The second message has its own visible row before it finishes.
+    await session.waitForText("└ Pending subagent reviewer", TIMEOUT);
     const frames: string[][] = [];
     for (let i = 0; i < 15; i += 1) {
       frames.push(rowsOf(await session.capturePane()));
@@ -2475,22 +2500,15 @@ test.skipIf(!tmuxAvailable())(
       }
       return rows;
     };
-    const nonPendingFirstGroupRows = (frame: string[]) =>
-      firstGroupRows(frame).filter((row) => !row.includes("Pending"));
-    for (let i = 1; i < frames.length; i += 1) {
-      expect(nonPendingFirstGroupRows(frames[i]).length).toBeGreaterThanOrEqual(
-        nonPendingFirstGroupRows(frames[i - 1]).length,
-      );
+    for (const frame of frames) {
+      const group = firstGroupRows(frame);
+      expect(group).toHaveLength(3);
+      expect(group[0]).toContain("reviewer");
+      expect(group[1]).toContain("Read main.ts");
+      expect(group[2]).toContain("reviewer");
+      expect(group.filter((row) => row.includes("Pending")).length).toBeLessThanOrEqual(1);
     }
-    expect(frames.some((frame) => frame.some((row) => row === "└ Pending subagent reviewer"))).toBe(true);
-    expect(
-      frames.every(
-        (frame) => frame.filter((row) => /^(├|└) .*reviewer/.test(row) && !row.includes("Pending")).length <= 1,
-      ),
-    ).toBe(true);
-    expect(
-      frames.every((frame) => frame.filter((row) => /^(├|└) Pending.*reviewer/.test(row)).length <= 1),
-    ).toBe(true);
+    expect(firstGroupRows(frames[0])[2]).toBe("└ Pending subagent reviewer");
     expect(frames[frames.length - 1].some((row) => row.includes("Pending"))).toBe(false);
   },
   TIMEOUT * 2,
@@ -3231,32 +3249,23 @@ test.skipIf(!tmuxAvailable())(
 );
 
 test.skipIf(!tmuxAvailable())(
-  "a row said again later in its group joins the first and counts its calls, also after resume",
+  "a repeated label keeps its painted row after a read and counts both calls on resume",
   async () => {
     const { root, gateway, session, pane } = await runStory(SAID_AGAIN, {
+      showBatch: { step: 2, rows: 3 },
       prompt: "what do the files export?",
       finalText: "Both files export their functions.",
     });
-    const expectJoined = (lines: string[]) => {
-      expect(treeRows(group(lines, /^● Ran commands, read a file/))).toEqual([
-        "├ Ran sed, grep · 2 calls",
-        "└ Read main.ts",
-      ]);
-    };
-    expectJoined(paneLines(pane));
-
+    const header = /^● Ran commands, read a file/;
+    expect(treeRows(group(paneLines(pane), header))).toEqual([
+      "├ Ran sed, grep",
+      "├ Read main.ts",
+      "└ Ran sed, grep",
+    ]);
     await session.kill();
     sessions.splice(sessions.indexOf(session), 1);
-    const resumed = await TmuxSession.create({
-      cmd: `${shellQuote(FX_BIN)} --resume last`,
-      cwd: root.workspace,
-      env: storyEnv(root, gateway),
-      width: 110,
-      height: 60,
-    });
-    sessions.push(resumed);
-    await resumed.waitForText("Both files export their functions.", TIMEOUT);
-    expectJoined(paneLines(await resumed.waitForComposer(TIMEOUT)));
+    const saved = await resumeStory(root, gateway, "Both files export their functions.", undefined, { ready: /Ran sed, grep/ });
+    expect(treeRows(group(saved.lines, header))).toEqual(["├ Ran sed, grep · 2 calls", "└ Read main.ts"]);
   },
   TIMEOUT * 3,
 );
@@ -3303,41 +3312,50 @@ test.skipIf(!tmuxAvailable())(
 );
 
 test.skipIf(!tmuxAvailable())(
-  "one pattern searched in two folders shares a row that names them",
+  "one pattern searched in two folders keeps its rows live and names both folders on resume",
   async () => {
-    const { session, pane } = await runStory(SEARCHES, {
+    const { root, gateway, session, pane } = await runStory(SEARCHES, {
+      showBatch: { step: 0, rows: 3 },
       prompt: "who calls createWindow?",
       finalText: "Two files use createWindow.",
     });
     const lines = paneLines(pane);
-    // The row names both folders the pattern was searched in.
     expect(treeRows(group(lines, "● Searched"))).toEqual([
-      "├ Searched createWindow in src, desktop",
+      "├ Searched createWindow",
+      "├ Searched createWindow",
       "└ Matched *.ts",
     ]);
 
     await session.sendKeys("C-o");
     const full = await session.waitForText("esc close", TIMEOUT);
     expect(full.split("Searched createWindow").length - 1).toBeGreaterThanOrEqual(2);
+    await session.kill();
+    sessions.splice(sessions.indexOf(session), 1);
+    const saved = await resumeStory(root, gateway, "Two files use createWindow.", undefined, { ready: /Matched/ });
+    expect(treeRows(group(saved.lines, "● Searched"))).toEqual([
+      "├ Searched createWindow in src, desktop",
+      "└ Matched *.ts",
+    ]);
   },
   TIMEOUT * 2,
 );
 
 test.skipIf(!tmuxAvailable())(
-  "reads and searches share a row each, and the header says what the group did",
+  "reads and searches keep their painted rows and compact on resume",
   async () => {
-    const { session, pane } = await runStory(EXPLORE, {
+    const { root, gateway, session, pane } = await runStory(EXPLORE, {
+      showBatch: { step: 0, rows: 6 },
       prompt: "how is the main window made?",
       finalText: "createWindow builds the main window.",
     });
     const lines = paneLines(pane);
-    // Each file and pattern shows once, though other calls came between
-    // them, where it was last read or searched, so window.ts, read again
-    // after main.ts, comes last. The header names the kinds of work with no
-    // counts.
-    expect(treeRows(group(lines, "● Read files, searched, ran a command ✓"))).toEqual([
-      "├ Read main.ts, window.ts",
-      "├ Searched createWindow, BrowserWindow",
+    const header = "● Read files, searched, ran a command ✓";
+    expect(treeRows(group(lines, header))).toEqual([
+      "├ Read window.ts L1-5",
+      "├ Searched createWindow",
+      "├ Read main.ts",
+      "├ Read window.ts L6-10",
+      "├ Searched BrowserWindow",
       "└ Ran sh check.sh status",
     ]);
 
@@ -3345,29 +3363,41 @@ test.skipIf(!tmuxAvailable())(
     await session.sendKeys("C-o");
     const full = await session.waitForText("esc close", TIMEOUT);
     expect(full.split("desktop/src/window.ts").length - 1).toBeGreaterThanOrEqual(2);
+
+    await session.kill();
+    sessions.splice(sessions.indexOf(session), 1);
+    const saved = await resumeStory(root, gateway, "createWindow builds the main window.", undefined, { ready: /Ran sh check.sh status/ });
+    expect(treeRows(group(saved.lines, header))).toEqual([
+      "├ Read main.ts, window.ts",
+      "├ Searched createWindow, BrowserWindow",
+      "└ Ran sh check.sh status",
+    ]);
   },
   TIMEOUT * 2,
 );
 
 test.skipIf(!tmuxAvailable())(
-  "subagent calls do not repeat",
+  "subagent waits keep their visible rows and share one row on resume",
   async () => {
-    const { pane } = await runStory(SUBAGENTS, {
+    const finalText = "Both subagents finished.";
+    const { root, gateway, session, pane } = await runStory(SUBAGENTS, {
+      showBatch: { step: 2, rows: 4 },
       prompt: "review the createWindow change with two subagents",
-      finalText: "Both subagents finished.",
+      finalText,
       childReply: (task) => task.includes("Review") ? "No bugs found." : "24 tests passed.",
     });
-    const lines = paneLines(pane);
-    // The two waits share one row; the status keeps its own.
-    const rows = treeRows(group(lines, "● Started subagents"));
-    expect(rows).toHaveLength(4);
-    // Each row names the action and the subagent, with no message; Ctrl+O
-    // shows the message.
-    expect(rows[0]).toBe("├ Started reviewer");
-    expect(rows[1]).toBe("├ Started tester");
-    expect(lines.join("\n")).not.toContain("Review the createWindow change");
-    expect(rows.filter((row) => row.includes("Waited for"))).toHaveLength(1);
-    expect(rows[3]).toContain("Checked");
+    const wait = expect.stringMatching(/^├ Waited for /);
+    const starts = ["├ Started reviewer", "├ Started tester"];
+    const status = expect.stringMatching(/^└ Checked /);
+    const rows = (lines: string[]) => treeRows(group(lines, "● Started subagents"));
+    expect(rows(paneLines(pane))).toEqual([...starts, wait, wait, status]);
+    expect(pane).not.toContain("Review the createWindow change");
+
+    await session.sendText("/quit");
+    await session.waitForSessionEnd(TIMEOUT);
+    const saved = await resumeStory(root, gateway, finalText, undefined, { ready: /└ Checked / });
+    expect(rows(saved.lines)).toEqual([...starts, wait, status]);
+    expect(saved.lines.join("\n")).not.toContain("Review the createWindow change");
   },
   TIMEOUT * 2,
 );
@@ -3430,12 +3460,17 @@ for (const [label, replies, ids] of CALL_ID_CASES) {
       roots.push(root);
       writeFileSync(join(root.workspace, "g.tse"), G_TSE);
       const finalText = "Joined three blocks of g.tse.";
+      const batch = replies.length === 1 ? createHeldSseStream() : null;
       const gateway = startFakeGateway([
-        ...replies.map((calls, index) => fakeGatewaySse([
-          ...(index === 0 ? [{ type: "text-delta", id: "text_edit", delta: "Joining three blocks." }] : []),
-          ...calls,
-          TOOL_CALLS_FINISH,
-        ])),
+        ...replies.map((calls, index) => {
+          const events = [
+            ...(index === 0 ? [{ type: "text-delta", id: "text_edit", delta: "Joining three blocks." }] : []),
+            ...calls,
+          ];
+          if (!batch) return fakeGatewaySse([...events, TOOL_CALLS_FINISH]);
+          for (const event of events) batch.sendRaw(sseData(event));
+          return batch.response;
+        }),
         fakeGatewayFinalText(finalText),
       ]);
       gateways.push(gateway);
@@ -3443,13 +3478,20 @@ for (const [label, replies, ids] of CALL_ID_CASES) {
       sessions.push(session);
       await session.waitForComposer();
       await session.sendText("Join three blocks of g.tse.");
+      if (batch) await finishVisibleBatch(session, batch, 3);
       await session.waitForText(finalText, TIMEOUT);
       await session.waitForComposer(TIMEOUT);
       const live = paneLines(await session.waitForText(/^ {2}1 file changed /m, TIMEOUT));
 
       expect(readFileSync(join(root.workspace, "g.tse"), "utf8").match(/g joined/g)).toHaveLength(3);
       expect(live.join("\n")).not.toContain("malformed");
-      expect(live).toContain("● Edited g.tse +3/-21 · 3 edits");
+      if (batch) {
+        expect(treeRows(group(live, "● Edited a file"))).toEqual([
+          "├ Edited g.tse +1/-7", "├ Edited g.tse +1/-7", "└ Edited g.tse +1/-7",
+        ]);
+      } else {
+        expect(live).toContain("● Edited g.tse +3/-21 · 3 edits");
+      }
       expect(live.find((line) => line.startsWith("  1 file changed"))).toStartWith("  1 file changed +3 -21");
       // The model gets each call back under the id fx keeps, with its result.
       expect(promptCallIds(gateway.requests.at(-1)!.body)).toEqual({ calls: ids, results: ids });
@@ -3911,6 +3953,66 @@ for (const mode of ["streamed-start", "complete-call-only"] as const) {
 }
 
 test.skipIf(!tmuxAvailable())(
+  "a third pending child keeps its row and the composer steady while tools finish",
+  async () => {
+    const root = createStoryRoot();
+    roots.push(root);
+    for (const name of ["one.md", "two.md"]) writeFileSync(join(root.workspace, name), "needle\n");
+    const tape = join(root.root, "tool-rows.fxtape");
+    const stream = createHeldSseStream();
+    const reply = heldFakeGatewayFinalText();
+    const executed = Promise.withResolvers<void>();
+    const gateway = startFakeGateway([() => stream.response, () => {
+      executed.resolve();
+      return reply.response;
+    }]);
+    gateways.push(gateway);
+    const session = await TmuxSession.create({
+      cwd: root.workspace,
+      env: { ...storyEnv(root, gateway), FX_RECORD: tape },
+      width: 80,
+      height: 24,
+    });
+    sessions.push(session);
+    const children = (grid: string[]) => grid.filter((row) => /^[├└] /.test(row)).map((row) => row.trimEnd());
+    try {
+      await session.waitForComposer(TIMEOUT);
+      await session.sendText("Check both files and search.");
+      stream.sendRaw(gatewayStreamedCall({ id: "one", name: "read_file", args: { path: "one.md" } }));
+      stream.sendRaw(gatewayStreamedCall({ id: "search", name: "grep_files", args: { pattern: "needle" } }));
+      stream.sendRaw(gatewayStreamedCall({ id: "two", name: "read_file", args: { path: "two.md" } }));
+      await session.waitForText("└ Pending read two.md", TIMEOUT);
+      const before = await session.capturePaneGrid();
+      const composer = findFooterBlocks(before).at(-1)!.input;
+      expect(children(before)).toHaveLength(3);
+      stream.sendRaw(sseData(TOOL_CALLS_FINISH) + sseData("[DONE]"));
+      stream.close();
+      await executed.promise;
+      await session.sendLiteral("still-typing");
+      await session.waitForText("still-typing", TIMEOUT);
+      const after = await session.capturePaneGrid();
+      expect(children(after)).toEqual(["├ Read one.md", "├ Searched needle", "└ Read two.md"]);
+      expect(findFooterBlocks(after).at(-1)!.input).toBe(composer);
+      const grids = [...replayGrids(FX_BIN, tape, join(root.root, "replay")).values()];
+      const first = grids.findIndex((grid) => children(grid).includes("└ Pending read two.md"));
+      expect(first).toBeGreaterThanOrEqual(0);
+      for (const grid of grids.slice(first)) {
+        expect(children(grid)).toHaveLength(3);
+        expect(findFooterBlocks(grid).at(-1)?.input).toBe(composer);
+      }
+      await session.sendKeys("C-u");
+      reply.release("Both files checked.");
+      const finished = await session.waitForReplyAndTurnEnd("Both files checked.", TIMEOUT);
+      expect(children(paneLines(finished))).toEqual(children(after));
+    } finally {
+      stream.close();
+      reply.dispose();
+    }
+  },
+  TIMEOUT,
+);
+
+test.skipIf(!tmuxAvailable())(
   "same tool with distinct ids stays separate while duplicate id updates in place with sanitized targets",
   async () => {
     const encoder = new TextEncoder();
@@ -3998,7 +4100,8 @@ test.skipIf(!tmuxAvailable())(
     closeStream!();
     const finalPane = paneLines(await session.waitForReplyAndTurnEnd(finalText, TIMEOUT));
     expect(finalPane.filter((line) => line.includes("a.md") || line.includes("b.md"))).toEqual([
-      "├ Read a.md, b.md",
+      "├ Read a.md",
+      "├ Read b.md",
     ]);
     expect(finalPane).toContain(`└ Searched ${CONTROL_QUERY_SHOWN}`);
     expect(finalPane.some((line) => line.includes("Pending"))).toBe(false);

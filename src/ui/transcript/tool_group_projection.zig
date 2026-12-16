@@ -7100,13 +7100,24 @@ fn collectStoryRows(
         if (!shown) if (detail) |record| if (record.outcome == .deferred) continue;
         // A call that has not said what it does yet has no row, and the row
         // it joins keeps its latest status until it does. Pending local tool
-        // requests show immediately. A repeated search can use a pending count.
-        if (detail) |record| if (try awaitsStatus(scratch, entry, record)) {
+        // requests show immediately. Continuations can use a pending count.
+        if (!shown) if (detail) |record| if (try awaitsStatus(scratch, entry, record)) {
             try unshown.put(scratch, entry_id, {});
             continue :calls;
         };
         const pending_request = if (detail) |record| isPendingRequest(record) else false;
-        if (pending_request and !shown and pendingRepeatsCompletedSearch(rows.items, detail.?)) continue :calls;
+        if (!shown) if (detail) |record| {
+            // Promotion keeps the pending command text until the first status.
+            // It still belongs to the previous row during that frame.
+            const carried_command = !pending_request and record.activity_kind == .command and record.outcome == null and
+                std.mem.startsWith(u8, try entryStatus(scratch, entry) orelse "", "Pending command");
+            if (pending_request or carried_command) if (pendingContinuedRow(scratch, rows.items, record)) |continued| {
+                // A recheck of an ended command stays quiet so the completed
+                // row keeps its final "Ran ... ✓" text across every frame.
+                if (rechecksEndedCommand(scratch, continued.detail, record)) try unshown.put(scratch, entry_id, {});
+                continue :calls;
+            };
+        };
         const identity = if (pending_request)
             try savedOutputIdentity(scratch, entry, detail, details, output_sources, .{})
         else
@@ -7124,7 +7135,7 @@ fn collectStoryRows(
 
         // A repeated command and a reopened record join only the row right
         // before them; the other kinds join the first row they share,
-        // wherever it is. Pending requests stay separate until they execute.
+        // wherever it is. A pending request keeps its row after the first paint.
         const candidates: []StoryRow = if (shown or pending_request) &.{} else switch (identity.kind) {
             .single, .commands => rows.items[0..0],
             .command, .reopened => rows.items[rows.items.len -| 1..],
@@ -7221,18 +7232,50 @@ fn collectStoryRows(
     return rows;
 }
 
-/// An exact repeat will fold back into the completed search. Announce it
-/// in the pending count without scrolling another row into history first.
-fn pendingRepeatsCompletedSearch(rows: []const StoryRow, record: *const ToolDetailRecord) bool {
-    if (!std.mem.eql(u8, record.tool_name, "grep_files") and !std.mem.eql(u8, record.tool_name, "glob_files")) return false;
-    const arguments = record.arguments_json orelse return false;
+/// Announce a continuation in the pending count before its first paint.
+/// After paint the call owns its row, even if the target matches another.
+fn pendingContinuedRow(scratch: std.mem.Allocator, rows: []const StoryRow, record: *const ToolDetailRecord) ?*const StoryRow {
+    if (rows.len == 0) return null;
+    if (record.activity_kind == .command) {
+        if (isSessionFollowUp(scratch, record)) {
+            if (shellArgString(scratch, record, "session_id")) |id| {
+                for (rows) |*row| {
+                    if ((row.identity.kind == .session and std.mem.eql(u8, row.identity.key, id)) or
+                        std.mem.eql(u8, row.session, id)) return row;
+                }
+                return if (sessionRunRowIndex(rows, record)) |index| &rows[index] else null;
+            }
+            return null;
+        }
+        const last = &rows[rows.len - 1];
+        const previous = last.detail orelse return null;
+        if (previous.outcome == null) return null;
+        if (last.identity.kind != .command and last.identity.kind != .commands) return null;
+        const command = storyCommandArg(scratch, record) orelse return null;
+        if (last.identity.kind == .command and std.mem.eql(u8, last.identity.key, command)) return last;
+        return if (previous.outcome == .completed and !storyCallFailed(previous)) last else null;
+    }
+    if (std.mem.eql(u8, record.tool_name, "read_file") or file_mutation_contract.isToolName(record.tool_name)) {
+        const path = storyArgString(scratch, record, "path") orelse return null;
+        for (rows) |*row| {
+            const previous = row.detail orelse continue;
+            if (previous.outcome != .completed or !std.mem.eql(u8, previous.tool_name, record.tool_name)) continue;
+            if (row.identity.kind == .edit and namedFileBefore(row, path)) return row;
+            if (row.identity.kind == .read) for (row.names.items) |name| {
+                if (std.mem.eql(u8, path, name)) return row;
+            };
+        }
+        return null;
+    }
+    if (!std.mem.eql(u8, record.tool_name, "grep_files") and !std.mem.eql(u8, record.tool_name, "glob_files")) return null;
+    const arguments = record.arguments_json orelse return null;
     for (rows) |*row| {
         if (row.identity.kind != .search) continue;
         const existing = row.detail orelse continue;
         if (existing.outcome != .completed or !std.mem.eql(u8, existing.tool_name, record.tool_name)) continue;
-        if (std.mem.eql(u8, arguments, existing.arguments_json orelse continue)) return true;
+        if (std.mem.eql(u8, arguments, existing.arguments_json orelse continue)) return row;
     }
-    return false;
+    return null;
 }
 
 /// A repeat updates its row in place. Two rows already on screen stay
@@ -7406,11 +7449,11 @@ test "a session's row shortens the command its run sent, not the display folded 
     try std.testing.expectEqualStrings("● Waiting for python3", std.mem.trim(u8, alone, "\n"));
 }
 
-/// The latest row with a run that returned while its command went on, for a
-/// session's first follow-up to join, though later calls may have joined
-/// that row too. When both calls show the command, it must be the same one,
-/// so input to one session never joins another's run.
-fn sessionRunRow(rows: []StoryRow, follow_up: *const ToolDetailRecord) ?*StoryRow {
+/// The index of the latest row with a run that returned while its command went
+/// on, for a session's first follow-up to join, though later calls may have
+/// joined that row too. When both calls show the command, it must be the same
+/// one, so input to one session never joins another's run.
+fn sessionRunRowIndex(rows: []const StoryRow, follow_up: *const ToolDetailRecord) ?usize {
     var index = rows.len;
     while (index > 0) {
         index -= 1;
@@ -7421,9 +7464,13 @@ fn sessionRunRow(rows: []StoryRow, follow_up: *const ToolDetailRecord) ?*StoryRo
         if (follow_up.command_display) |shown| if (run.command_display) |run_shown| {
             if (!std.mem.eql(u8, shown, run_shown)) continue;
         };
-        return row;
+        return index;
     }
     return null;
+}
+
+fn sessionRunRow(rows: []StoryRow, follow_up: *const ToolDetailRecord) ?*StoryRow {
+    return if (sessionRunRowIndex(rows, follow_up)) |index| &rows[index] else null;
 }
 
 /// Whether a call with `identity` joins the row of an earlier call with
@@ -7499,7 +7546,7 @@ fn storyRowText(scratch: std.mem.Allocator, row: *const StoryRow, style: Summary
     else
         try entryStatus(scratch, row.entry) orelse if (row.detail) |record| record.tool_name else "tool activity";
     const status_phrase = if (row.detail) |record|
-        if (isPendingRequest(record) and std.mem.eql(u8, raw_status_phrase, record.tool_name))
+        if ((isPendingRequest(record) or (row.shown and record.outcome == null)) and std.mem.eql(u8, raw_status_phrase, record.tool_name))
             tooling_presentation.pendingActionLabel(
                 record.tool_name,
                 record.activity_kind,
@@ -20063,6 +20110,136 @@ test "ask_user_question pending header stays visible while pending and hides onc
         var projection = try build(alloc, &entries, &details, 120);
         defer projection.deinit(alloc);
         try std.testing.expect(projection.entry_actions.items[0] == .hide);
+    }
+}
+
+test "a later part of a completed read uses the pending count until execution" {
+    const alloc = std.testing.allocator;
+    const entries = [_]TranscriptEntry{
+        .{ .raw_bytes = .{ .id = 1, .bytes = "● Read a.md\n", .class = .tool_status } },
+        .{ .raw_bytes = .{ .id = 2, .bytes = "● Pending read a.md\n", .class = .tool_status } },
+    };
+    var details = [_]ToolDetailRecord{
+        .{ .entry_id = 1, .tool_name = @constCast("read_file"), .activity_kind = .read, .arguments_json = @constCast("{\"path\":\"a.md\",\"line_count\":5}"), .outcome = .completed },
+        .{ .entry_id = 2, .tool_name = @constCast("read_file"), .activity_kind = .read, .arguments_json = @constCast("{\"path\":\"a.md\",\"start_line\":6}"), .streaming = true },
+    };
+    const joined = try groupTextForTest(alloc, &entries, &details);
+    defer alloc.free(joined);
+    try std.testing.expectEqualStrings("● Read a.md L1-5 · 1 pending", std.mem.trim(u8, joined, "\n"));
+    details[1].compact_row_shown = true;
+    const separate = try groupTextForTest(alloc, &entries, &details);
+    defer alloc.free(separate);
+    try std.testing.expect(std.mem.find(u8, separate, "└ Pending read a.md") != null);
+}
+
+test "a pending command continues a completed command row but never takes back a painted child" {
+    const alloc = std.testing.allocator;
+    const entries = [_]TranscriptEntry{
+        .{ .raw_bytes = .{ .id = 1, .bytes = "● Ran ls\n", .class = .tool_status } },
+        .{ .raw_bytes = .{ .id = 2, .bytes = "● Pending command\n", .class = .tool_status } },
+    };
+    var details = [_]ToolDetailRecord{
+        storyCommandDetail(1, "{\"action\":\"run\",\"command\":\"ls\"}", 0, null),
+        .{ .entry_id = 2, .tool_name = @constCast("shell"), .activity_kind = .command, .arguments_json = @constCast("{\"action\":\"run\",\"command\":\"pwd\"}"), .streaming = true },
+    };
+    const joined = try groupTextForTest(alloc, &entries, &details);
+    defer alloc.free(joined);
+    try std.testing.expectEqualStrings("● Ran ls ✓ · 1 pending", std.mem.trim(u8, joined, "\n"));
+    // Promotion keeps the streamed phrase until the running label arrives.
+    details[1].streaming = false;
+    const promoted = try groupTextForTest(alloc, &entries, &details);
+    defer alloc.free(promoted);
+    try std.testing.expectEqualStrings("● Ran ls ✓", std.mem.trim(u8, promoted, "\n"));
+    details[1].streaming = true;
+    details[1].compact_row_shown = true;
+    const separate = try groupTextForTest(alloc, &entries, &details);
+    defer alloc.free(separate);
+    try std.testing.expect(std.mem.find(u8, separate, "└ Pending command pwd") != null);
+
+    // Repeating a failed command counts every attempt on the same row.
+    details[0].command_process_presentation = .{ .exit_code = 1 };
+    details[1].compact_row_shown = false;
+    details[1].arguments_json = details[0].arguments_json;
+    const retry = try groupTextForTest(alloc, &entries, &details);
+    defer alloc.free(retry);
+    try std.testing.expect(std.mem.find(u8, retry, "└ Pending command") == null);
+    try std.testing.expect(std.mem.find(u8, retry, "1 pending") != null);
+}
+
+test "pending session polls and stops stay in the session row without transient children" {
+    const alloc = std.testing.allocator;
+    const command = "sleep 1; printf done";
+
+    {
+        var run = storyCommandDetail(1, "{\"action\":\"run\",\"command\":\"sleep 1; printf done\"}", 0, null);
+        run.command_process_presentation = null;
+        run.command_display = @constCast(command);
+        run.command_session_id = @constCast("shell-1");
+        var ended = storyCommandDetail(2, "{\"request\":{\"action\":\"interact\",\"session_id\":\"shell-1\",\"yield_time_ms\":10000}}", 0, null);
+        ended.command_display = @constCast(command);
+        ended.command_session_id = @constCast("shell-1");
+        ended.check_found_command_ended = true;
+        const pending_recheck = ToolDetailRecord{
+            .entry_id = 3,
+            .tool_name = @constCast("shell"),
+            .activity_kind = .command,
+            .arguments_json = @constCast("{\"request\":{\"action\":\"interact\",\"session_id\":\"shell-1\",\"yield_time_ms\":1000}}"),
+            .streaming = true,
+        };
+        const entries = [_]TranscriptEntry{
+            .{ .raw_bytes = .{ .id = 1, .bytes = "● Still running sleep 1; printf done\n", .class = .tool_status } },
+            .{ .raw_bytes = .{ .id = 2, .bytes = "● Ran sleep 1; printf done\n", .class = .tool_status } },
+            .{ .raw_bytes = .{ .id = 3, .bytes = "● Pending command\n", .class = .tool_status } },
+        };
+        var details = [_]ToolDetailRecord{ run, ended, pending_recheck };
+        const pending_text = try groupTextForTest(alloc, &entries, &details);
+        defer alloc.free(pending_text);
+        try std.testing.expectEqualStrings("● Ran sleep, printf · 2 calls ✓", std.mem.trim(u8, pending_text, "\n"));
+
+        // Promotion before the running label arrives stays quiet too.
+        details[2].streaming = false;
+        const promoted_text = try groupTextForTest(alloc, &entries, &details);
+        defer alloc.free(promoted_text);
+        try std.testing.expectEqualStrings("● Ran sleep, printf · 2 calls ✓", std.mem.trim(u8, promoted_text, "\n"));
+
+        // Once painted as a child, it never collapses retroactively.
+        details[2].streaming = true;
+        details[2].compact_row_shown = true;
+        const painted_text = try groupTextForTest(alloc, &entries, &details);
+        defer alloc.free(painted_text);
+        try std.testing.expect(std.mem.find(u8, painted_text, "└ Pending command") != null);
+    }
+
+    // An intervening read must not hide the session from a pending stop.
+    {
+        var run = storyCommandDetail(1, "{\"action\":\"run\",\"command\":\"sleep 30\"}", 0, null);
+        run.command_process_presentation = null;
+        run.command_display = @constCast("sleep 30");
+        run.command_session_id = @constCast("shell-1");
+        const read_fail = ToolDetailRecord{
+            .entry_id = 2,
+            .tool_name = @constCast("read_file"),
+            .activity_kind = .read,
+            .arguments_json = @constCast("{\"path\":\"main.ts\"}"),
+            .outcome = .failed,
+        };
+        const pending_stop = ToolDetailRecord{
+            .entry_id = 3,
+            .tool_name = @constCast("shell"),
+            .activity_kind = .command,
+            .arguments_json = @constCast("{\"action\":\"stop\",\"session_id\":\"shell-1\",\"command\":\"null\"}"),
+            .streaming = true,
+        };
+        const entries = [_]TranscriptEntry{
+            .{ .raw_bytes = .{ .id = 1, .bytes = "● Still running sleep 30\n", .class = .tool_status } },
+            .{ .raw_bytes = .{ .id = 2, .bytes = "● Couldn't read main.ts\n", .class = .tool_status } },
+            .{ .raw_bytes = .{ .id = 3, .bytes = "● Pending command\n", .class = .tool_status } },
+        };
+        const details = [_]ToolDetailRecord{ run, read_fail, pending_stop };
+        const text = try groupTextForTest(alloc, &entries, &details);
+        defer alloc.free(text);
+        try std.testing.expect(std.mem.find(u8, text, "Pending command") == null);
+        try std.testing.expect(std.mem.find(u8, text, "1 pending") != null);
     }
 }
 
