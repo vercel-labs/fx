@@ -970,6 +970,7 @@ fn pinnedLineAppendReason(class: RawEntryClass) []const u8 {
         .turn_cancellation => "atomic_pinned_turn_cancellation_append",
         .subagent_status => "atomic_pinned_subagent_status_append",
         .unknown_raw => "atomic_pinned_line_append",
+        .resumed_reply => "atomic_pinned_resumed_reply_append",
     };
 }
 
@@ -3491,7 +3492,7 @@ fn finalizedPublicationEntry(self: anytype, next: anytype, entry: TranscriptEntr
     return switch (entry) {
         .raw_bytes => |raw| !raw.inline_hidden and !raw.lifecycle_pinned and switch (raw.class) {
             .tool_status, .command_output, .subagent_status, .welcome => false,
-            .turn_summary, .diff_block, .question_resolution, .turn_cancellation, .unknown_raw => true,
+            .turn_summary, .diff_block, .question_resolution, .turn_cancellation, .unknown_raw, .resumed_reply => true,
         },
         .semantic_notice => |notice| !notice.inline_hidden and !notice.pending_replacement,
         .assistant_turn => |assistant| !assistant.inline_hidden and
@@ -3738,7 +3739,7 @@ fn themeOwnsRawEntry(class: RawEntryClass) bool {
         .turn_cancellation,
         .subagent_status,
         => true,
-        .command_output, .unknown_raw => false,
+        .command_output, .unknown_raw, .resumed_reply => false,
     };
 }
 

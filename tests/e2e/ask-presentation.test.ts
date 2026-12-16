@@ -4196,6 +4196,11 @@ describe.skipIf(!tmuxAvailable())("fx ask on a terminal that stops reading", () 
   /// Like `NONBLOCKING_TTY`, for stdout only: it opens the terminal again, so
   /// stdin, which an outside prompt reads, keeps reads that wait.
   const NONBLOCKING_OWN_STDOUT = "use Fcntl; open(STDOUT, '>', '/dev/tty') or die; my $f = fcntl(STDOUT, F_GETFL, 0) or die; fcntl(STDOUT, F_SETFL, $f | O_NONBLOCK) or die; exec @ARGV or die";
+  /// Like `NONBLOCKING_OWN_STDOUT`, for stderr too, where fx ask keeps
+  /// bracketed paste mode on: the suspend turns it off with a write that
+  /// would wait for a stopped terminal, while a person's Ctrl+Z comes from
+  /// a terminal that reads.
+  const NONBLOCKING_OWN_STDOUT_STDERR = "use Fcntl; open(STDOUT, '>', '/dev/tty') or die; open(STDERR, '>', '/dev/tty') or die; for my $h (\\*STDOUT, \\*STDERR) { my $f = fcntl($h, F_GETFL, 0) or die; fcntl($h, F_SETFL, $f | O_NONBLOCK) or die; } exec @ARGV or die";
 
   /// After fx ask exits, reads what waits in the terminal's input, as the
   /// shell's next read would get it, and shows it as hex between
@@ -4222,6 +4227,8 @@ describe.skipIf(!tmuxAvailable())("fx ask on a terminal that stops reading", () 
       /// With `prompt`, stdout is an open of the terminal of its own whose
       /// writes do not wait, while stdin's reads still wait.
       ownStdout?: boolean;
+      /// With `ownStdout`, stderr is such an open of the terminal too.
+      ownStderr?: boolean;
     } = {},
   ) {
     const { root, home, workspace } = createShortRoot();
@@ -4254,7 +4261,7 @@ describe.skipIf(!tmuxAvailable())("fx ask on a terminal that stops reading", () 
     // the terminal keeps its blocking reads, and its writes too unless
     // `ownStdout` gives stdout an open of its own that does not wait.
     const wrapper = options.prompt
-      ? options.ownStdout ? `/usr/bin/perl -e ${shellQuote(NONBLOCKING_OWN_STDOUT)} ` : ""
+      ? options.ownStdout ? `/usr/bin/perl -e ${shellQuote(options.ownStderr ? NONBLOCKING_OWN_STDOUT_STDERR : NONBLOCKING_OWN_STDOUT)} ` : ""
       : `/usr/bin/perl -e ${shellQuote(NONBLOCKING_TTY)} `;
     const ask = `${wrapper}${shellQuote(FX_BIN)} ask --no-save "say many lines"`;
     // `exec` keeps the pid that the shell writes: perl and then fx run in it.
@@ -4538,12 +4545,27 @@ describe.skipIf(!tmuxAvailable())("fx ask on a terminal that stops reading", () 
     execFileSync("/usr/bin/perl", ["-e", fill, tty], { timeout: 10_000 });
   }
 
+  /// The lines between the first and the last reply row that `scrollback`
+  /// shows after the shell's `fg` line, that are not reply rows: rows that
+  /// fx ask wrote after a resume must follow each other with no blank line.
+  function linesBetweenRowsAfterFg(scrollback: string): string[] {
+    const lines = scrollback.split("\n");
+    const fg = lines.findLastIndex((line) => line.includes("fg; echo"));
+    const after = lines.slice(fg + 1);
+    const first = after.findIndex((line) => ROW.test(line));
+    const last = after.findLastIndex((line) => ROW.test(line));
+    if (first === -1) return [];
+    return after.slice(first, last + 1).filter((line) => !ROW.test(line));
+  }
+
   /// Ctrl+Z stops fx ask while its stopped terminal took only the reply's
   /// first `before` rows, and `fg` continues it once the terminal reads
   /// again: every row of the reply must show once, in order, and fx ask
   /// exits 0 (FXC-3850). With `fill`, the terminal takes no byte after
-  /// those rows.
-  async function ctrlZWhileOwed(options: { rows: number; height: number; before: number; fill: boolean }) {
+  /// those rows. The reply's last `afterStop` rows come while fx ask is
+  /// stopped, so it reads them only after the resume.
+  async function ctrlZWhileOwed(options: { rows: number; height: number; before: number; fill: boolean; afterStop?: number }) {
+    const owedTo = options.rows - (options.afterStop ?? 0);
     const ask = await startBusyAsk({ jobControl: true, held: true, rows: options.rows, height: options.height });
     const reply = ask.held!;
     let stopped = false;
@@ -4557,18 +4579,21 @@ describe.skipIf(!tmuxAvailable())("fx ask on a terminal that stops reading", () 
       await stopBusyReader(ask.serverPid, ask.trace, SCOPES);
       stopped = true;
       if (options.fill) fillStoppedTerminal(tty);
-      reply.send(rowChunks(options.before + 1, options.rows).join(""));
+      reply.send(rowChunks(options.before + 1, owedTo).join(""));
       expect(await waitForCondition(() => owesTerminal(ask.trace()), TIMEOUT)).toBe(true);
       const pid = await ask.fxPid();
       process.kill(pid, "SIGTSTP");
       expect(await waitForCondition(() => processState(pid).startsWith("T"), 5_000)).toBe(true);
+      if (owedTo < options.rows) reply.send(rowChunks(owedTo + 1, options.rows).join(""));
       process.kill(ask.serverPid, "SIGCONT");
       stopped = false;
       reply.end();
       await ask.session.sendText(`fg; echo "__FX_EXIT_$?__"`);
       await ask.session.waitForText("__FX_EXIT_0__", TIMEOUT * 2);
       expect(readFileSync(ask.files.stderr, "utf8")).toBe("");
-      expect(rowsShown(await ask.session.captureFullScrollback())).toEqual(Array.from({ length: options.rows }, (_, i) => i + 1));
+      const scrollback = await ask.session.captureFullScrollback();
+      expect(rowsShown(scrollback)).toEqual(Array.from({ length: options.rows }, (_, i) => i + 1));
+      expect(linesBetweenRowsAfterFg(scrollback)).toEqual([]);
     } finally {
       if (stopped) process.kill(ask.serverPid, "SIGCONT");
     }
@@ -4583,6 +4608,45 @@ describe.skipIf(!tmuxAvailable())("fx ask on a terminal that stops reading", () 
     // screen after `fg` starts at the first of them, not at the reply's
     // last 30 rows, which would show rows 31 to 36 twice.
     await ctrlZWhileOwed({ rows: 60, height: 30, before: 36, fill: true });
+  }, TIMEOUT * 4);
+
+  test("rows of a reply that come while fx ask is stopped follow the rows it replays after fg with no blank row", async () => {
+    await ctrlZWhileOwed({ rows: 80, height: 20, before: 20, fill: true, afterStop: 20 });
+  }, TIMEOUT * 4);
+
+  test("Ctrl+Z before a stopped terminal took any row of the reply after an answered approval prompt: fg shows every row once", async () => {
+    const ask = await startBusyAsk({ jobControl: true, prompt: true, rows: 60, held: true, ownStdout: true, ownStderr: true });
+    const reply = ask.held!;
+    let stopped = false;
+    try {
+      const tty = ask.session.run(["display-message", "-p", "#{pane_tty}"], { encoding: "utf8" }).trim();
+      writeFileSync(ask.files.go, "");
+      await ask.session.waitForText("Approve? [y/N]", TIMEOUT);
+      await ask.session.sendText("y");
+      expect(await waitForCondition(() => /presentation restarts .*outside prompt/.test(ask.trace()), TIMEOUT)).toBe(true);
+      stoppedServers.push(ask.serverPid);
+      const { stoppedAt } = await stopBusyReader(ask.serverPid, ask.trace, SCOPES);
+      stopped = true;
+      // The terminal takes no byte, so no frame of the new area goes out
+      // before the stop.
+      fillStoppedTerminal(tty);
+      reply.send(rowChunks(1, 60).join(""));
+      expect(await waitForCondition(() => owesTerminal(ask.trace()), TIMEOUT)).toBe(true);
+      expect(ask.trace().slice(stoppedAt)).not.toContain("[frame_commit] wire_frame ");
+      const pid = await ask.fxPid();
+      process.kill(pid, "SIGTSTP");
+      expect(await waitForCondition(() => processState(pid).startsWith("T"), 5_000)).toBe(true);
+      process.kill(ask.serverPid, "SIGCONT");
+      stopped = false;
+      reply.end();
+      await ask.session.sendText(`fg; echo "__FX_EXIT_$?__"`);
+      await ask.session.waitForText("__FX_EXIT_0__", TIMEOUT * 2);
+      const scrollback = await ask.session.captureFullScrollback();
+      expect(scrollback).toContain("Approve? [y/N] y");
+      expect(rowsShown(scrollback)).toEqual(Array.from({ length: 60 }, (_, i) => i + 1));
+    } finally {
+      if (stopped) process.kill(ask.serverPid, "SIGCONT");
+    }
   }, TIMEOUT * 4);
 
   test("a long reply that comes in one piece to a stopped terminal after an answered approval prompt shows every row once", async () => {

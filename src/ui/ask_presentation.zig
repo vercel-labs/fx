@@ -612,7 +612,7 @@ pub const Runtime = struct {
         cursor: shell_runtime.CursorPosition,
         sync_updates_enabled: bool,
     ) !Runtime {
-        var self = try initBare(alloc, no_color, stdout_file, layout, cursor, sync_updates_enabled, .{});
+        var self = try initBare(alloc, no_color, stdout_file, layout, cursor, sync_updates_enabled, .{}, false);
         errdefer self.deinit();
         self.activity_row = .working;
         // `self` moves when it returns, so no task may hold its address yet:
@@ -642,7 +642,10 @@ pub const Runtime = struct {
     }
 
     /// A presentation whose live area starts at `cursor`, with no transcript
-    /// yet, on a terminal that holds `held`.
+    /// yet, on a terminal that holds `held`. With `cut_open`, CAN first ends
+    /// the sequence that dropped owed bytes would have ended, so the terminal
+    /// reads the reset of the colors and the link whole: an open OSC or DCS
+    /// would swallow it.
     fn initBare(
         alloc: Allocator,
         no_color: bool,
@@ -651,6 +654,7 @@ pub const Runtime = struct {
         cursor: shell_runtime.CursorPosition,
         sync_updates_enabled: bool,
         held: HeldColors,
+        cut_open: bool,
     ) !Runtime {
         var self = Runtime{
             .alloc = alloc,
@@ -684,6 +688,7 @@ pub const Runtime = struct {
         self.shell.cursor_col = start.col;
 
         self.terminal_prepared = true;
+        if (cut_open) try self.writeTerminalBytes(&.{cancel_sequence});
         try self.writeTerminalBytes(prepare_terminal_sequence);
         if (self.shell.stdout_file.handle == std.posix.STDOUT_FILENO) {
             giveback.prepared.store(true, .release);
@@ -920,14 +925,7 @@ pub const Runtime = struct {
     /// reply shows once (FXC-3850).
     fn restartAfterResume(self: *Runtime) void {
         if (self.finished or !self.terminal_prepared) return;
-        if (giveback.stopForecast()) |reason| job_stop.trace("ask", reason);
-        // The suspend gave the terminal its own colors back, wherever the
-        // live area is (`tests/tla/theme/TerminalColors.tla` ForgetOnSuspend).
-        if (self.shell.shadow_vt) |shadow| {
-            shadow.default_foreground = null;
-            shadow.default_background = null;
-        }
-        self.publishColors(false);
+        self.forgetColorsAfterSuspend();
         // A request prompt's end finds the cursor and starts the area anyway;
         // after a Ctrl+C nothing asks the terminal.
         if (self.live_place != .known) return;
@@ -947,9 +945,21 @@ pub const Runtime = struct {
         debug_trace.logf("ask", "presentation restarts at the screen's top after a suspend cursor={d},{d} first_row_lacked={d} bytes={d}", .{ cursor.row, cursor.col, lacked.first_row, seed.len });
         self.restartAtTop(layout, cursor, .{}, cut_open) catch |err| return self.rememberFailure(err);
         if (seed.len == 0) return;
-        _ = self.shell.appendRawBytesEntryClassifiedAt(self.alloc, seed, .unknown_raw, io_mod.milliTimestamp()) catch |err| return self.rememberFailure(err);
+        const class: transcript_runtime.RawEntryClass = if (lacked.ends_in_reply) .resumed_reply else .unknown_raw;
+        _ = self.shell.appendRawBytesEntryClassifiedAt(self.alloc, seed, class, io_mod.milliTimestamp()) catch |err| return self.rememberFailure(err);
         seed = &.{};
         self.shell.render_requests.request(.transcript);
+    }
+
+    /// The suspend gave the terminal its own colors back, wherever the live
+    /// area is (`tests/tla/theme/TerminalColors.tla` ForgetOnSuspend).
+    fn forgetColorsAfterSuspend(self: *Runtime) void {
+        if (giveback.stopForecast()) |reason| job_stop.trace("ask", reason);
+        if (self.shell.shadow_vt) |shadow| {
+            shadow.default_foreground = null;
+            shadow.default_background = null;
+        }
+        self.publishColors(false);
     }
 
     /// The default text color and background the shadow says the terminal
@@ -1421,6 +1431,11 @@ pub const Runtime = struct {
     pub fn endOutsidePrompt(self: *Runtime) void {
         defer self.releaseTerminal();
         if (self.finished or !self.terminal_prepared) return;
+        // A Ctrl+Z while the prompt waited for its line: the new area below
+        // starts on a terminal with its own colors, and no later push
+        // restarts it again.
+        waitOutSuspend();
+        if (giveback.resumed.swap(false, .acq_rel)) self.forgetColorsAfterSuspend();
         if (giveback.stop_waiting.load(.acquire)) {
             self.live_place = .unknown_after_cancel;
             return;
@@ -1464,7 +1479,7 @@ pub const Runtime = struct {
         if (self.shell.shadow_vt.?.cursor_col > 1) self.writeTerminalBytes("\r\n") catch |err| return self.failWith(err);
         const layout = self.shell.layout;
         const cursor: shell_runtime.CursorPosition = .{ .row = self.shell.shadow_vt.?.cursor_row, .col = 1 };
-        self.restartBelow(layout, cursor, self.heldColors()) catch |err| return self.failWith(err);
+        self.restartBelow(layout, cursor, self.heldColors(), false) catch |err| return self.failWith(err);
         // After the new area's own prepare, which turns autowrap off.
         self.writeTerminalBytes(outside_prompt_terminal_sequence) catch |err| return self.failWith(err);
         // The prompt prints right after them, so a busy terminal takes the
@@ -1492,7 +1507,7 @@ pub const Runtime = struct {
         var terminal = shell_runtime.TerminalState{};
         const cursor = probeTerminal(&terminal, layout, self.no_color, .after_outside_prompt, null);
         debug_trace.logf("ask", "presentation starts at the screen's top after a request prompt cursor={d},{d} layout={d}x{d}", .{ cursor.row, cursor.col, layout.rows, layout.cols });
-        const top = self.scrollCursorRowToTop(layout, cursor, false) catch |err| return self.rememberFailure(err);
+        const top = self.scrollCursorRowToTop(layout, cursor) catch |err| return self.rememberFailure(err);
         self.anchorAt(layout, top) catch |err| return self.rememberFailure(err);
         self.shell.startEmptyCommittedView(self.alloc, &self.metrics, top.row) catch |err| return self.rememberFailure(err);
         self.renderPending() catch |err| self.rememberFailure(err);
@@ -1502,16 +1517,14 @@ pub const Runtime = struct {
     /// terminal shows above the cursor goes to its scrollback and nothing is
     /// erased, then clears the rows from there down, which hold nothing
     /// written since fx stopped or the prompt read its line. A row the cursor
-    /// stands inside goes up too. With `cut_open`, CAN first ends a sequence
-    /// that dropped owed bytes would have ended. Returns the cursor, at row 1.
-    /// A live area that starts there writes its rows top down, and the rows
-    /// it holds above its screen in order (FXC-3850).
-    fn scrollCursorRowToTop(self: *Runtime, layout: types.Layout, cursor: shell_runtime.CursorPosition, cut_open: bool) !shell_runtime.CursorPosition {
-        const start = shell_runtime.normalizeStartCursor(layout, cursor);
-        const scrolls: usize = start.row - 1 + @intFromBool(start.col > 1);
+    /// stands inside goes up too, also on the screen's last row. Returns the
+    /// cursor, at row 1. A live area that starts there writes its rows top
+    /// down, and the rows it holds above its screen in order (FXC-3850).
+    fn scrollCursorRowToTop(self: *Runtime, layout: types.Layout, cursor: shell_runtime.CursorPosition) !shell_runtime.CursorPosition {
+        const row = std.math.clamp(cursor.row, 1, @max(layout.rows, 1));
+        const scrolls: usize = row - 1 + @intFromBool(cursor.col > 1);
         var bytes: std.ArrayList(u8) = .empty;
         defer bytes.deinit(self.alloc);
-        if (cut_open) try bytes.append(self.alloc, cancel_sequence);
         try bytes.print(self.alloc, "\x1b[{d};1H", .{layout.rows});
         try bytes.appendNTimes(self.alloc, '\n', scrolls);
         try bytes.appendSlice(self.alloc, "\x1b[1;1H\x1b[J");
@@ -1520,10 +1533,11 @@ pub const Runtime = struct {
     }
 
     /// Replaces the live area with an empty one at the screen's top
-    /// (`scrollCursorRowToTop`), on a terminal that holds `held`.
+    /// (`scrollCursorRowToTop`), on a terminal that holds `held`; `cut_open`
+    /// as for `restartBelow`.
     fn restartAtTop(self: *Runtime, layout: types.Layout, cursor: shell_runtime.CursorPosition, held: HeldColors, cut_open: bool) !void {
-        try self.restartBelow(layout, .{ .row = 1, .col = 1 }, held);
-        _ = try self.scrollCursorRowToTop(layout, cursor, cut_open);
+        try self.restartBelow(layout, .{ .row = 1, .col = 1 }, held, cut_open);
+        _ = try self.scrollCursorRowToTop(layout, cursor);
         try self.shell.startEmptyCommittedView(self.alloc, &self.metrics, 1);
     }
 
@@ -1542,9 +1556,10 @@ pub const Runtime = struct {
     /// terminal that holds `held`. The old transcript is dropped, not
     /// repainted: its rows are already on screen above. Only the live area
     /// changes. The lock, the pending error and the shared flags stay as they
-    /// are, so the caller's lock still covers the new area.
-    fn restartBelow(self: *Runtime, layout: types.Layout, cursor: shell_runtime.CursorPosition, held: HeldColors) !void {
-        const next = try initBare(self.alloc, self.no_color, self.shell.stdout_file, layout, cursor, self.shell.sync_updates_enabled, held);
+    /// are, so the caller's lock still covers the new area. With `cut_open`,
+    /// dropped owed bytes left the terminal inside a sequence (`initBare`).
+    fn restartBelow(self: *Runtime, layout: types.Layout, cursor: shell_runtime.CursorPosition, held: HeldColors, cut_open: bool) !void {
+        const next = try initBare(self.alloc, self.no_color, self.shell.stdout_file, layout, cursor, self.shell.sync_updates_enabled, held, cut_open);
         self.shell.deinit(self.alloc);
         self.shell = next.shell;
         self.metrics = next.metrics;
@@ -2041,7 +2056,7 @@ test "fx ask sets a theme's background and gives the terminal its own back at th
             .none => try runtime.finish(),
             .outside => {
                 try runtime.beginOutsidePrompt();
-                try runtime.restartBelow(runtime.shell.layout, .{ .row = 4, .col = 1 }, runtime.heldColors());
+                try runtime.restartBelow(runtime.shell.layout, .{ .row = 4, .col = 1 }, runtime.heldColors(), false);
                 runtime.releaseTerminalKeepingTasksOff();
                 try runtime.restoreTerminal();
             },
@@ -2088,7 +2103,7 @@ test "fx ask gives the terminal its own text color back after an outside prompt"
     try std.testing.expectEqual(@as(?u24, 0xc80df5), runtime.shell.shadow_vt.?.default_foreground);
     // The prompt's rows stay, and a new live area starts below them. fx ask
     // can end before it draws there.
-    try runtime.restartBelow(runtime.shell.layout, .{ .row = 4, .col = 1 }, runtime.heldColors());
+    try runtime.restartBelow(runtime.shell.layout, .{ .row = 4, .col = 1 }, runtime.heldColors(), false);
     runtime.releaseTerminalKeepingTasksOff();
     try runtime.restoreTerminal();
 
@@ -2621,7 +2636,7 @@ test "ask presentation restarts below an outside prompt without repainting earli
     try runtime.beginOutsidePrompt();
     try runtime.writeTerminalBytes("\nEnter a value: local-value\r\n");
     const after_prompt: usize = @intCast(try output.length(io_mod.getIo()));
-    try runtime.restartBelow(layout, .{ .row = runtime.shell.shadow_vt.?.cursor_row, .col = 1 }, runtime.heldColors());
+    try runtime.restartBelow(layout, .{ .row = runtime.shell.shadow_vt.?.cursor_row, .col = 1 }, runtime.heldColors(), false);
     runtime.releaseTerminalKeepingTasksOff();
     try runtime.pushText("gamma line\n");
     try runtime.finish();
@@ -2940,6 +2955,225 @@ test "a Ctrl+Z and fg while a request prompt is open set the theme's colors agai
     try std.testing.expect(std.mem.find(u8, below, "gamma line") != null);
     try std.testing.expect(std.mem.find(u8, below, "\x1b]10;#c80df5\x1b\\") != null);
     try std.testing.expect(std.mem.find(u8, below, "\x1b]11;#0b3d0b\x1b\\") != null);
+}
+
+/// What `output` holds from byte `from` on. The caller owns it.
+fn writtenSince(alloc: Allocator, output: std.Io.File, from: usize) ![]u8 {
+    const end: usize = @intCast(try output.length(io_mod.getIo()));
+    const bytes = try alloc.alloc(u8, end - from);
+    errdefer alloc.free(bytes);
+    _ = try output.readPositionalAll(io_mod.getIo(), bytes, from);
+    return bytes;
+}
+
+test "a restart at the screen's top scrolls the cursor's row away when the cursor stands inside it, also on the last row" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var output = try tmp.dir.createFile(std.testing.io, "ask-scroll-to-top.log", .{ .read = true });
+    defer output.close(io_mod.getIo());
+    const layout = askTestLayout(10, 80);
+    var runtime = try Runtime.initConfigured(alloc, .{ .model = "openai/gpt-5" }, false, output, layout, .{ .row = 1, .col = 1 }, true);
+    defer runtime.deinit();
+
+    const Case = struct { cursor: shell_runtime.CursorPosition, scrolls: usize };
+    for ([_]Case{
+        .{ .cursor = .{ .row = 5, .col = 1 }, .scrolls = 4 },
+        .{ .cursor = .{ .row = 5, .col = 15 }, .scrolls = 5 },
+        .{ .cursor = .{ .row = 10, .col = 1 }, .scrolls = 9 },
+        // The last row holds text left of the cursor: it goes up too, or
+        // the clear from row 1 erases it.
+        .{ .cursor = .{ .row = 10, .col = 15 }, .scrolls = 10 },
+    }) |case| {
+        const from: usize = @intCast(try output.length(io_mod.getIo()));
+        const top = try runtime.scrollCursorRowToTop(layout, case.cursor);
+        try std.testing.expectEqual(shell_runtime.CursorPosition{ .row = 1, .col = 1 }, top);
+        const written = try writtenSince(alloc, output, from);
+        defer alloc.free(written);
+        try std.testing.expectEqual(case.scrolls, std.mem.count(u8, written, "\n"));
+    }
+}
+
+test "a restart after a suspend cut a sequence open ends it before the new area writes a byte" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var output = try tmp.dir.createFile(std.testing.io, "ask-restart-cut-open.log", .{ .read = true });
+    defer output.close(io_mod.getIo());
+    const layout = roomTestLayout();
+    var runtime = try Runtime.initConfigured(alloc, .{ .model = "openai/gpt-5" }, false, output, layout, .{ .row = 1, .col = 1 }, true);
+    defer runtime.deinit();
+    try runtime.pushText("alpha line\n");
+
+    const from: usize = @intCast(try output.length(io_mod.getIo()));
+    try runtime.restartAtTop(layout, .{ .row = 3, .col = 1 }, .{}, true);
+    const written = try writtenSince(alloc, output, from);
+    defer alloc.free(written);
+    // An open OSC or DCS would swallow the reset of the colors and the link.
+    try std.testing.expectEqual(@as(?usize, 0), std.mem.findScalar(u8, written, cancel_sequence));
+    try std.testing.expect(std.mem.find(u8, written, prepare_terminal_sequence) != null);
+}
+
+test "a suspend before the first frame after an outside prompt replays the reply from its first row" {
+    const alloc = std.testing.allocator;
+    defer giveback.resumed.store(false, .release);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var output = try tmp.dir.createFile(std.testing.io, "ask-suspend-before-first-frame.log", .{ .read = true });
+    defer output.close(io_mod.getIo());
+    var runtime = try Runtime.initConfigured(alloc, .{ .model = "openai/gpt-5" }, false, output, roomTestLayout(), .{ .row = 1, .col = 1 }, true);
+    defer runtime.deinit();
+    try runtime.pushText("alpha line\n");
+    try runtime.beginOutsidePrompt();
+    runtime.endOutsidePrompt();
+
+    // The reply comes while the terminal takes nothing, so no frame of the
+    // new area goes out; then a Ctrl+Z stops fx ask and fg resumes it.
+    _ = try runtime.shell.streamAssistantChunk(alloc, &runtime.metrics, "reply row 1\nreply row 2\n");
+    const lacked = try runtime.shell.lackedRows(alloc, &runtime.metrics);
+    defer if (lacked.bytes.len > 0) alloc.free(lacked.bytes);
+    try std.testing.expectEqual(@as(u32, 0), lacked.first_row);
+
+    const from: usize = @intCast(try output.length(io_mod.getIo()));
+    giveback.resumed.store(true, .release);
+    try runtime.pushText("reply row 3\n");
+    try runtime.finish();
+    const written = try writtenSince(alloc, output, from);
+    defer alloc.free(written);
+    try std.testing.expect(std.mem.find(u8, written, "reply row 1") != null);
+    try std.testing.expect(std.mem.find(u8, written, "reply row 2") != null);
+    try std.testing.expect(std.mem.find(u8, written, "reply row 3") != null);
+}
+
+test "a resume while a frame's tail is owed with no held screen replays the reply from its first row" {
+    if (builtin.single_threaded) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var output = try tmp.dir.createFile(std.testing.io, "ask-owed-tail-no-held-screen.log", .{ .read = true });
+    defer output.close(io_mod.getIo());
+    var runtime = try Runtime.initConfigured(alloc, .{ .model = "openai/gpt-5" }, false, output, roomTestLayout(), .{ .row = 1, .col = 1 }, true);
+    // `deinit` stops the task.
+    defer runtime.deinit();
+    var tty = transcript_io.TestTty{ .file = output, .budget = 20 };
+    runtime.shell.test_tty = &tty;
+    var reply: std.ArrayList(u8) = .empty;
+    defer reply.deinit(alloc);
+    for (1..31) |n| try reply.print(alloc, "reply row {d:0>3}\n", .{n});
+    try runtime.pushText(reply.items);
+
+    runtime.takeOverTerminal();
+    defer runtime.releaseTerminal();
+    try std.testing.expect(runtime.shell.hasOwedFrameBytes());
+    // As when `holdScreenSink` could not allocate it: fx cannot tell which
+    // rows the cut frame scrolled away before the terminal took them.
+    if (runtime.shell.terminal_owed.held) |*held| held.deinit();
+    runtime.shell.terminal_owed.held = null;
+    const lacked = try runtime.shell.lackedRows(alloc, &runtime.metrics);
+    defer if (lacked.bytes.len > 0) alloc.free(lacked.bytes);
+    try std.testing.expectEqual(@as(u32, 0), lacked.first_row);
+    try std.testing.expect(std.mem.find(u8, lacked.bytes, "reply row 001") != null);
+}
+
+test "a reply longer than one proof feed that the terminal took whole leaves no row to replay" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var output = try tmp.dir.createFile(std.testing.io, "ask-long-reply-lacks-nothing.log", .{ .read = true });
+    defer output.close(io_mod.getIo());
+    var runtime = try Runtime.initConfigured(alloc, .{ .model = "openai/gpt-5" }, false, output, roomTestLayout(), .{ .row = 1, .col = 1 }, true);
+    defer runtime.deinit();
+
+    const row_bytes = "long reply row 000000 xxxxxxxxxxxxxxxxx\n".len;
+    const rows = transcript_runtime.proof_feed_bytes / row_bytes + 200;
+    var reply: std.ArrayList(u8) = .empty;
+    defer reply.deinit(alloc);
+    for (0..rows) |n| try reply.print(alloc, "long reply row {d:0>6} xxxxxxxxxxxxxxxxx\n", .{n});
+    try runtime.pushText(reply.items);
+    // The reply streams on: this frame keeps the state where its rows
+    // start, just above the screen's top row, so the proof feeds a few rows.
+    reply.clearRetainingCapacity();
+    for (rows..rows + roomTestLayout().rows + 8) |n| try reply.print(alloc, "long reply row {d:0>6} xxxxxxxxxxxxxxxxx\n", .{n});
+    try runtime.pushText(reply.items);
+    // Each frame writes at most a screen of new rows; the next ones the rest.
+    const most_frames = 8;
+    for (0..most_frames) |_| {
+        if (!runtime.shell.render_requests.hasPending()) break;
+        try runtime.renderPending();
+    }
+    try std.testing.expect(!runtime.shell.render_requests.hasPending());
+
+    const lacked = try runtime.shell.lackedRows(alloc, &runtime.metrics);
+    defer if (lacked.bytes.len > 0) alloc.free(lacked.bytes);
+    try std.testing.expectEqual(@as(usize, 0), lacked.bytes.len);
+}
+
+test "text of a reply that comes after a resume follows the rows the resume replays with no blank row" {
+    const alloc = std.testing.allocator;
+    defer giveback.resumed.store(false, .release);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var output = try tmp.dir.createFile(std.testing.io, "ask-resume-continues-reply.log", .{ .read = true });
+    defer output.close(io_mod.getIo());
+    var runtime = try Runtime.initConfigured(alloc, .{ .model = "openai/gpt-5" }, false, output, roomTestLayout(), .{ .row = 1, .col = 1 }, true);
+    defer runtime.deinit();
+    try runtime.pushText("alpha line\n");
+    try runtime.beginOutsidePrompt();
+    runtime.endOutsidePrompt();
+    // The terminal took no row of these, so the resume replays them.
+    _ = try runtime.shell.streamAssistantChunk(alloc, &runtime.metrics, "- item 1\n- item 2\n");
+    giveback.resumed.store(true, .release);
+    try runtime.pushText("- item 3\n");
+    try runtime.finish();
+
+    const screen = runtime.shell.shadow_vt.?;
+    var row_text: std.ArrayList(u8) = .empty;
+    defer row_text.deinit(screen.alloc);
+    var item_2_row: ?u16 = null;
+    var row: u16 = 1;
+    while (row <= screen.rows) : (row += 1) {
+        row_text.clearRetainingCapacity();
+        try screen.rowTextTrimmed(row, &row_text);
+        if (std.mem.find(u8, row_text.items, "item 2") != null) item_2_row = row;
+    }
+    row_text.clearRetainingCapacity();
+    try screen.rowTextTrimmed((item_2_row orelse return error.TestExpectedItem2) + 1, &row_text);
+    try std.testing.expect(std.mem.find(u8, row_text.items, "item 3") != null);
+}
+
+test "a Ctrl+Z and fg while an outside prompt waits give the new area the terminal's own colors, and the area restarts once" {
+    const alloc = std.testing.allocator;
+    const saved = shared_theme.current();
+    defer ui_render.applyTheme(saved, null);
+    var themed = saved;
+    themed.foreground = .{ .r = 0xc8, .g = 0x0d, .b = 0xf5 };
+    ui_render.applyTheme(themed, null);
+    defer giveback.resumed.store(false, .release);
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var output = try tmp.dir.createFile(std.testing.io, "ask-outside-prompt-resume.log", .{ .read = true });
+    defer output.close(io_mod.getIo());
+    var runtime = try Runtime.initConfigured(alloc, .{ .model = "openai/gpt-5" }, false, output, roomTestLayout(), .{ .row = 1, .col = 1 }, true);
+    defer runtime.deinit();
+    try runtime.pushText("answer\n");
+    try runtime.beginOutsidePrompt();
+    try std.testing.expectEqual(@as(?u24, 0xc80df5), runtime.shell.shadow_vt.?.default_foreground);
+    // The suspend gave the terminal its own colors back, and fg resumed fx
+    // ask while the prompt waited for its line (`giveback.suspendHandler`).
+    giveback.resumed.store(true, .release);
+    runtime.endOutsidePrompt();
+    try std.testing.expect(!giveback.resumed.load(.acquire));
+    try std.testing.expectEqual(@as(?u24, null), runtime.shell.shadow_vt.?.default_foreground);
+
+    const from: usize = @intCast(try output.length(io_mod.getIo()));
+    try runtime.pushText("later\n");
+    const written = try writtenSince(alloc, output, from);
+    defer alloc.free(written);
+    // The push draws in the area the prompt's end started; no second
+    // restart scrolls the screen and clears it again.
+    try std.testing.expect(std.mem.find(u8, written, "\x1b[1;1H\x1b[J") == null);
+    try std.testing.expect(std.mem.find(u8, written, "later") != null);
 }
 
 test "after a Ctrl+C, a prompt's end asks the terminal nothing and draws nothing, and finish drops what waited" {
