@@ -1344,7 +1344,7 @@ pub fn Runtime(comptime App: type) type {
                     _ = app.auth.toggleSignInCodeEntry();
                 } else if (app.auth.signInCodeEntryActive()) {
                     switch (byte) {
-                        3, 4 => cancelAndPopPickerStage(app, agent),
+                        3, 4 => _ = cancelAndPopPickerStage(app, agent),
                         // Only Enter (0x0d) submits; Ctrl+J (0x0a) is
                         // a control byte the entry drops.
                         '\r' => {
@@ -1384,7 +1384,7 @@ pub fn Runtime(comptime App: type) type {
                     }
                 } else {
                     switch (byte) {
-                        3, 4 => cancelAndPopPickerStage(app, agent),
+                        3, 4 => _ = cancelAndPopPickerStage(app, agent),
                         '\r' => try openSignInBrowser(app),
                         else => {},
                     }
@@ -1404,7 +1404,7 @@ pub fn Runtime(comptime App: type) type {
             }
             if (!app.auth.apiKeyEntryActive()) return false;
             switch (byte) {
-                3, 4 => cancelAndPopPickerStage(app, agent),
+                3, 4 => _ = cancelAndPopPickerStage(app, agent),
                 '\r' => try submitApiKeyEntry(app, agent),
                 8, 127 => _ = app.auth.deleteApiKeyByte(),
                 else => _ = try app.auth.appendApiKeyByte(app.alloc, byte),
@@ -1432,9 +1432,22 @@ pub fn Runtime(comptime App: type) type {
             if (app.auth.toggleSignInCodeEntry()) app.shell.render_requests.request(.footer);
         }
 
-        fn cancelAndPopPickerStage(app: *App, agent: *AppAgent) void {
-            cancelPromptRetryAfterAuth(app, agent);
-            _ = app.auth.popPickerStage(app.alloc);
+        /// Leaves the sign-in stage at the sign-in's end while it is still
+        /// on screen: after a cancel too late for the save, another screen
+        /// may have replaced it, and that screen stays.
+        fn leaveEndedSignInStage(app: *App) void {
+            if (app.auth.signInEntryActive()) _ = app.auth.popPickerStage(app.alloc);
+        }
+
+        /// Pops the auth picker's stage, as Esc, Ctrl+C, and Ctrl+D do, and
+        /// cancels the prompt that waits for a sign-in. A sign-in stage that
+        /// stays shows a save the cancel came too late for, and the prompt
+        /// waits for that save's end.
+        pub fn cancelAndPopPickerStage(app: *App, agent: *AppAgent) bool {
+            const on_sign_in = app.auth.signInEntryActive();
+            const handled = app.auth.popPickerStage(app.alloc);
+            if (!(on_sign_in and app.auth.signInEntryActive())) cancelPromptRetryAfterAuth(app, agent);
+            return handled;
         }
 
         pub fn collectSignInFacts(app: *App, agent: *AppAgent) !void {
@@ -1474,7 +1487,7 @@ pub fn Runtime(comptime App: type) type {
                         defer request.deinit(app.alloc);
                         sign_in_trace.record(.team_sso, true, "outcome=failed err={s}", .{@errorName(err)});
                     }
-                    _ = app.auth.popPickerStage(app.alloc);
+                    leaveEndedSignInStage(app);
                     // Requests wait for this sign-in, on screen or hidden, and
                     // their saved login may still work: each tries that login
                     // once now, and one notice says how to try again.
@@ -1498,7 +1511,7 @@ pub fn Runtime(comptime App: type) type {
                                 return;
                             }
                             if (selection.teams.items.len == 0) {
-                                _ = app.auth.popPickerStage(app.alloc);
+                                leaveEndedSignInStage(app);
                                 try writeAuthNotice(app, .{
                                     .topic = "auth",
                                     .tone = .@"error",
@@ -1571,7 +1584,7 @@ pub fn Runtime(comptime App: type) type {
                 .activate_source => |source| {
                     if (!try selectCredentialSource(app, source)) {
                         cancelPromptRetryAfterAuth(app, agent);
-                        _ = app.auth.popPickerStage(app.alloc);
+                        leaveEndedSignInStage(app);
                         try writeAuthNotice(app, .{
                             .topic = "auth",
                             .tone = .@"error",
@@ -1621,7 +1634,7 @@ pub fn Runtime(comptime App: type) type {
                 .activate_source => |source| {
                     if (!try selectCredentialSource(app, source)) {
                         cancelPromptRetryAfterAuth(app, agent);
-                        _ = app.auth.popPickerStage(app.alloc);
+                        leaveEndedSignInStage(app);
                         try writeAuthNotice(app, .{
                             .topic = "auth",
                             .tone = .@"error",
@@ -2997,7 +3010,7 @@ pub fn Runtime(comptime App: type) type {
             } else null;
             const target_now = if (target_index) |index| new_teams[index] else null;
             const plan = team_readiness.afterTeamSignIn(if (target_now) |team| team.state else null);
-            _ = app.auth.popPickerStage(app.alloc);
+            leaveEndedSignInStage(app);
             if (!team_readiness.savesNewLogin(plan) or selection.session == null) {
                 cancelPromptRetryAfterAuth(app, agent);
                 const body = try teamSignInKeptText(app.alloc, request.target, target_now);
@@ -6604,6 +6617,23 @@ test "successful API key save remembers the newly active stored key" {
     try std.testing.expectEqual(credentials.Source.stored_key, app.last_preference_source.?);
     try std.testing.expectEqual(@as(usize, 1), app.model_cache.reset_count);
     try std.testing.expectEqual(@as(usize, 1), app.model_cache_warmup_count);
+}
+
+test "a sign-in that ends after another screen replaced it leaves that screen's stage alone" {
+    // A cancel came too late for the save, and the person opened another
+    // stage meanwhile: the sign-in's end does not pop that stage.
+    for ([_]login_flow.SignInTransition{
+        .{ .failed = error.CredentialPersistenceFailed },
+        .{ .succeeded = .{ .vercel = .{} } },
+    }) |transition| {
+        var app: TestApp = .{};
+        defer app.deinit();
+        app.auth.sign_in_entry_active = false;
+        app.auth.sign_in_transition = transition;
+
+        try Runtime(TestApp).collectSignInFacts(&app, (&app).agent());
+        try std.testing.expectEqual(@as(usize, 0), app.auth.picker_pop_count);
+    }
 }
 
 test "cancelled login and rejected API key do not persist a source" {

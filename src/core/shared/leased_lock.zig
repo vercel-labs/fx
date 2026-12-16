@@ -20,6 +20,25 @@ pub const slack_ms: i64 = 2_000;
 
 pub const Taken = struct { lock: io_mod.TimedAdvisoryLock, stamp_ms: i64 };
 
+/// Lock ops whose wait ends with `error.Cancelled` once `cancel_flag` is set,
+/// so a cancelled sign-in does not wait out another fx's hold
+/// (`tests/tla/gemini_auth/GoogleSignInCancel.tla` CancelStopsLockWait).
+/// `cancel_flag` must outlive the wait.
+pub fn unlessCancelled(cancel_flag: *const std.atomic.Value(bool)) io_mod.LockOps {
+    return .{ .ctx = @constCast(cancel_flag), .try_lock = tryLockUnlessCancelledOp };
+}
+
+/// One try of a lock wait that `cancel_flag` ends with `error.Cancelled`.
+pub fn tryLockUnlessCancelled(cancel_flag: *const std.atomic.Value(bool), file: std.Io.File) !bool {
+    if (cancel_flag.load(.seq_cst)) return error.Cancelled;
+    return file.tryLock(io_mod.getIo(), .exclusive);
+}
+
+fn tryLockUnlessCancelledOp(ctx: ?*anyopaque, file: std.Io.File) anyerror!bool {
+    const cancel_flag: *const std.atomic.Value(bool) = @ptrCast(@alignCast(ctx.?));
+    return tryLockUnlessCancelled(cancel_flag, file);
+}
+
 /// Lock file `name` in `dir`, stamped, for a waiter that started at
 /// `started`, or `error.LockBusy` once its holder's stamp is `wait_ms` old.
 /// `ops` tries the lock; `label` names it in `scope`'s traces.

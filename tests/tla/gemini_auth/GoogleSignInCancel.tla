@@ -14,7 +14,7 @@
 \* in "saving" it is too late: it records nothing, leaves the attempt to
 \* publish what the save did, and returns FALSE. The CLI exits 130 when cancel
 \* returned TRUE, else waits for the save's end (SignInRuntime.awaitSave) and
-\* reports it (google_oauth.endOnInterrupt). After the write, the worker
+\* reports it (login_flow.endOnInterrupt). After the write, the worker
 \* publishes the end under the mutex, then tells deps.finish (tellFinish), and
 \* only then returns (Attempt.done). pollTransition reports the current
 \* attempt's end only once its worker returned, and a retired attempt's at
@@ -203,7 +203,7 @@ SaveFailed(stoppedByCancel) ==
        /\ worker' = "done"
        /\ mutex' = None
 
-\* The lock wait sees the recorded cancel and ends (tryLockUnlessCancelled).
+\* The lock wait sees the recorded cancel and ends (leased_lock.tryLockUnlessCancelled).
 LockWaitStops ==
     /\ Alive /\ CancellableLockWait /\ worker = "waitlock" /\ cancelRequested
     /\ SaveFailed(TRUE)

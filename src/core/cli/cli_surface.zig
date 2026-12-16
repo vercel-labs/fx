@@ -332,6 +332,8 @@ pub const RunResult = union(enum) {
 
 /// Result for a command line fx can't accept; see `output_contracts.usage_exit_code`.
 const usage_failure: RunResult = .{ .handled_exit = output_contracts.usage_exit_code };
+/// A sign-in that Ctrl+C ended, as a shell reports a command SIGINT stopped.
+const interrupted_exit: RunResult = .{ .handled_exit = 130 };
 
 const version_usage = "usage: fx --version\n";
 
@@ -2158,7 +2160,8 @@ fn activateProviderSelectionFallible(
         try failIfLoginTerminalHungUp();
         try retryKeptSignOuts(alloc, cfg, deps, &hangup_watch, target);
         runProviderLogin(alloc, cfg, target, &hangup_watch) catch |err| {
-            if (isTerminalOrOutputGone(err)) return err;
+            // Ctrl+C ended the sign-in; the command exits 130 (`interrupted_exit`).
+            if (isTerminalOrOutputGone(err) or err == error.Interrupted) return err;
             try writeProviderLoginFailure(alloc, deps, target, caller, err);
             return false;
         };
@@ -2849,6 +2852,7 @@ fn runNonInteractiveWithDeps(
             configureCommandTrace(alloc);
             const activated = activateProviderSelection(alloc, cfg, deps, target, .provider_command, null, null, null) catch |err| switch (err) {
                 error.UnknownConfiguredProvider => return usage_failure,
+                error.Interrupted => return interrupted_exit,
                 else => return err,
             };
             return if (activated) .handled_success else .handled_failure;
@@ -3814,6 +3818,7 @@ fn runLoginCommand(alloc: Allocator, cfg: Config, deps: RunDeps, rest: []const [
     // Preserve the original `fx login` behavior for scripts and users.
     runProviderLoginWatched(alloc, cfg, login_provider) catch |err| {
         if (isTerminalOrOutputGone(err)) return err;
+        if (err == error.Interrupted) return interrupted_exit;
         try writeProviderLoginFailure(alloc, deps, login_provider, .provider_login, err);
         return .handled_failure;
     };
@@ -3924,7 +3929,7 @@ fn runGoogleLoginAttempt(alloc: Allocator, cfg: Config, _: RunDeps, force_consen
 fn handleGoogleLoginError(alloc: Allocator, deps: RunDeps, err: anyerror) !RunResult {
     if (isTerminalOrOutputGone(err)) return err;
     switch (err) {
-        error.Interrupted => return .{ .handled_exit = 130 },
+        error.Interrupted => return interrupted_exit,
         error.GoogleAccessDenied => {
             try writeStderr(deps, "Sign-in was canceled.\n");
             return .handled_failure;

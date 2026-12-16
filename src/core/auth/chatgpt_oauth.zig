@@ -371,7 +371,14 @@ pub fn runLogin(
         _ = url_opener.open(alloc, authorization_url) catch false;
     }
 
+    var sigint = login_flow.CliInterrupt.install();
+    defer sigint.deinit();
     while (true) {
+        if (sigint.requested()) {
+            var saved = try login_flow.endOnInterrupt(&runtime, alloc);
+            saved.deinit(alloc);
+            return;
+        }
         switch (runtime.pollTransition(alloc)) {
             .none => {
                 try login_flow.failIfTerminalHungUp(std.posix.STDIN_FILENO, std.posix.STDOUT_FILENO);
@@ -383,7 +390,7 @@ pub fn runLogin(
                 return;
             },
             .failed => |err| return err,
-            .cancelled => return error.Cancelled,
+            .cancelled => return if (sigint.requested()) error.Interrupted else error.Cancelled,
         }
     }
 }

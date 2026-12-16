@@ -4,7 +4,6 @@ const build_options = @import("build_options");
 const browser_callback = @import("browser_callback.zig");
 const credentials = @import("credentials.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
-const signal_disposition = @import("../shared/signal_disposition.zig");
 const dpop = @import("dpop.zig");
 const google_refresh = @import("google_refresh.zig");
 const google_session = @import("google_session.zig");
@@ -533,59 +532,6 @@ fn finishSignIn(raw: ?*anyopaque, alloc: Allocator, saved: bool) void {
     context.finishCallback(alloc, saved);
 }
 
-const supports_cli_interrupt = !builtin.is_test and switch (builtin.target.os.tag) {
-    .windows, .wasi, .freestanding => false,
-    else => true,
-};
-
-const LoginInterrupt = if (supports_cli_interrupt) struct {
-    var interrupted = std.atomic.Value(bool).init(false);
-
-    fn handle(_: std.posix.SIG) callconv(.c) void {
-        interrupted.store(true, .seq_cst);
-    }
-
-    const Scope = struct {
-        /// Null when SIGINT started ignored, as in a shell's background job,
-        /// and the install left it so (`signal_disposition.zig`).
-        old_sigint: ?std.posix.Sigaction = null,
-        installed: bool = false,
-
-        fn install() Scope {
-            interrupted.store(false, .seq_cst);
-            const action: std.posix.Sigaction = .{
-                .handler = .{ .handler = handle },
-                .mask = std.posix.sigemptyset(),
-                .flags = 0,
-            };
-            var scope = Scope{};
-            scope.old_sigint = signal_disposition.installUnlessIgnored(std.posix.SIG.INT, &action);
-            scope.installed = true;
-            return scope;
-        }
-
-        fn deinit(self: *Scope) void {
-            if (!self.installed) return;
-            if (self.old_sigint) |old| std.posix.sigaction(std.posix.SIG.INT, &old, null);
-            self.installed = false;
-        }
-
-        fn requested(self: *const Scope) bool {
-            return self.installed and interrupted.load(.seq_cst);
-        }
-    };
-} else struct {
-    const Scope = struct {
-        fn install() Scope {
-            return .{};
-        }
-        fn deinit(_: *Scope) void {}
-        fn requested(_: *const Scope) bool {
-            return false;
-        }
-    };
-};
-
 /// Runs the CLI plan sign-in with `options` and returns the connected email (owned by caller).
 pub fn runLoginWithOptions(
     alloc: Allocator,
@@ -617,12 +563,12 @@ pub fn runLoginWithOptions(
         _ = url_opener.open(alloc, authorization_url) catch false;
     }
 
-    var sigint = LoginInterrupt.Scope.install();
+    var sigint = login_flow.CliInterrupt.install();
     defer sigint.deinit();
     var stdin_url: StdinManualUrlReader = .{};
     defer stdin_url.deinit();
     while (true) {
-        if (sigint.requested()) return endOnInterrupt(&runtime, alloc);
+        if (sigint.requested()) return connectedEmail(alloc, try login_flow.endOnInterrupt(&runtime, alloc));
         if (try stdin_url.poll()) |pasted| {
             defer stdin_url.clear();
             _ = runtime.submitManualCode(alloc, pasted) catch |err| switch (err) {
@@ -649,22 +595,6 @@ pub fn runLoginWithOptions(
             .cancelled => return if (sigint.requested()) error.Interrupted else error.GoogleAccessDenied,
         }
     }
-}
-
-/// Ends a CLI sign-in on Ctrl+C. A cancel that comes after the login was
-/// saved is too late, so the sign-in's own end stands, and an interrupted
-/// sign-in never leaves a saved login (`tests/tla/gemini_auth/GoogleSignInCancel.tla`
-/// ToldMatchesSaved). Returns the connected email, owned by the caller.
-fn endOnInterrupt(runtime: *login_flow.SignInRuntime, alloc: Allocator) ![]u8 {
-    if (runtime.cancel(alloc)) return error.Interrupted;
-    // The cancel did not wait: a save that passed its gate still ends on its
-    // own, and its end is what fx reports.
-    runtime.awaitSave(null);
-    return switch (runtime.pollTransition(alloc)) {
-        .succeeded => |completion| connectedEmail(alloc, completion),
-        .failed => |err| err,
-        .none, .cancelled => error.Interrupted,
-    };
 }
 
 /// The email of a sign-in's completion, owned by the caller. Frees `completion`.
@@ -2208,7 +2138,7 @@ test "a Ctrl+C after the Google login was saved reports the saved login" {
     // The save landed and the worker returned before the Ctrl+C.
     try runtime.awaitEndForTest(5_000);
 
-    const email = try endOnInterrupt(&runtime, alloc);
+    const email = try connectedEmail(alloc, try login_flow.endOnInterrupt(&runtime, alloc));
     defer alloc.free(email);
     try testing.expectEqualStrings("save-wait@example.com", email);
     var saved = (try google_session.loadActiveAccount(alloc)) orelse return error.TestExpectedSavedLogin;

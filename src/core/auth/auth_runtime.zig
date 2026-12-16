@@ -3977,6 +3977,8 @@ pub const Runtime = struct {
         self.exitApiKeyStage(alloc, .screen_replacement);
         self.clearTeamSelection(alloc);
         self.team_selection = selection.take();
+        // A sign-in's end opens it also after the picker closed during its save.
+        self.activatePicker();
         self.picker_include_skip = false;
         self.picker_stage = .change_team;
         self.picker_selection = self.defaultTeamChoice() orelse self.pickerView().choiceAt(0);
@@ -4503,7 +4505,8 @@ pub const Runtime = struct {
     /// Changes whenever a provider preparation, a sign-in, or its team
     /// choice starts or ends. A model change keeps it.
     pub fn routingStamp(self: *const Self) u64 {
-        const sign_in_runs = self.sign_in_flow.snapshot().state == .polling;
+        const sign_in_state = self.sign_in_flow.snapshot().state;
+        const sign_in_runs = sign_in_state == .polling or sign_in_state == .saving;
         const flags = [_]u8{
             @intFromBool(self.provider_preparation != null),
             @intFromBool(sign_in_runs),
@@ -4531,8 +4534,10 @@ pub const Runtime = struct {
         }
 
         if (stage == .sign_in) {
+            // A cancel too late for the save leaves the stage on "Saving
+            // sign-in…" until the save's end (`collectSignInFacts`).
+            if (!self.endSignInOnStage(alloc)) return true;
             const returns_to_root = self.sign_in_returns_to_root;
-            self.dropTeamSignIn(alloc, self.cancelSignIn(alloc));
             self.clearSignInCodeInput(alloc, .cancel);
             self.sign_in_returns_to_root = false;
             if (!returns_to_root) {
@@ -4719,9 +4724,20 @@ pub const Runtime = struct {
         }
     }
 
+    /// Cancels the sign-in on the sign-in stage and ends its team sign-in.
+    /// Returns false when the cancel came too late for the save: the
+    /// sign-in still ends on its own, and its team request stays for that
+    /// end (`collectSignInFacts`).
+    fn endSignInOnStage(self: *Self, alloc: Allocator) bool {
+        const cancelled = self.cancelSignIn(alloc);
+        if (!cancelled and self.sign_in_flow.endComing()) return false;
+        self.dropTeamSignIn(alloc, cancelled);
+        return true;
+    }
+
     fn exitSignInStage(self: *Self, alloc: Allocator) void {
         if (self.picker_stage != .sign_in) return;
-        self.dropTeamSignIn(alloc, self.cancelSignIn(alloc));
+        _ = self.endSignInOnStage(alloc);
         self.clearSignInCodeInput(alloc, .screen_replacement);
         self.sign_in_returns_to_root = false;
     }
@@ -8270,6 +8286,111 @@ test "manual code visibility preserves a draft across Tab toggles and clears it 
     try std.testing.expect(runtime.popPickerStage(alloc));
     try std.testing.expect(!runtime.pickerView().sign_in_code_visible);
     try std.testing.expectEqual(@as(usize, 0), runtime.pickerView().sign_in_code_mask_count);
+}
+
+/// Starts a sign-in whose save passed its gate and writes until
+/// `held.release`, on the sign-in stage, and returns once it is `.saving`.
+fn enterSavingTestSignIn(runtime: *Runtime, alloc: Allocator, held: *login_flow.LockWaitSave, returns_to_root: bool) !void {
+    try held.start(&runtime.sign_in_flow, alloc);
+    runtime.activatePicker();
+    runtime.picker_stage = .sign_in;
+    runtime.sign_in_source = .fx_login;
+    runtime.sign_in_returns_to_root = returns_to_root;
+    try std.testing.expect(@import("../shared/testing_event.zig").setInTime(&held.entered));
+    try std.testing.expectEqual(login_flow.SignInState.saving, runtime.pickerView().sign_in.state);
+}
+
+fn testTeamSignInRequest(alloc: Allocator) !TeamSignInRequest {
+    var id = "team_sso".*;
+    var slug = "sso-team".*;
+    var name = "SSO Team".*;
+    return TeamSignInRequest.init(alloc, .{ .id = &id, .slug = &slug, .name = &name }, &.{});
+}
+
+/// Lets the held save write, and takes the sign-in's end, which must be a success.
+fn finishSavingTestSignIn(runtime: *Runtime, alloc: Allocator, held: *login_flow.LockWaitSave) !void {
+    held.release.set(io_mod.getIo());
+    try runtime.sign_in_flow.awaitEndForTest(5_000);
+    switch (runtime.pollSignInTransition(alloc)) {
+        .succeeded => |completion| {
+            var owned = completion;
+            owned.deinit(alloc);
+        },
+        else => return error.TestExpectedSucceededSignIn,
+    }
+}
+
+test "the routing stamp counts a sign-in whose save is in flight as running" {
+    if (builtin.single_threaded) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var runtime: Runtime = .{};
+    defer runtime.deinit(alloc);
+    const idle_stamp = runtime.routingStamp();
+    var held: login_flow.LockWaitSave = .{ .wait_after_gate = true };
+    defer held.release.set(io_mod.getIo());
+    try enterSavingTestSignIn(&runtime, alloc, &held, false);
+
+    try std.testing.expect(runtime.routingStamp() != idle_stamp);
+    try finishSavingTestSignIn(&runtime, alloc, &held);
+    try std.testing.expectEqual(idle_stamp, runtime.routingStamp());
+}
+
+test "Esc while a sign-in's save is in flight keeps the sign-in and its team request until the save ends" {
+    if (builtin.single_threaded) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    for ([_]bool{ false, true }) |returns_to_root| {
+        var runtime: Runtime = .{};
+        defer runtime.deinit(alloc);
+        var held: login_flow.LockWaitSave = .{ .wait_after_gate = true };
+        defer held.release.set(io_mod.getIo());
+        try enterSavingTestSignIn(&runtime, alloc, &held, returns_to_root);
+        runtime.team_sign_in = try testTeamSignInRequest(alloc);
+
+        // The cancel is too late: the stage stays on its save, and Esc is used.
+        try std.testing.expect(runtime.popPickerStage(alloc));
+        try std.testing.expect(runtime.signInEntryActive());
+        try std.testing.expectEqual(returns_to_root, runtime.signInReturnsToRoot());
+        try std.testing.expectEqual(login_flow.SignInState.saving, runtime.pickerView().sign_in.state);
+        try std.testing.expect(runtime.team_sign_in != null);
+
+        // The save's end finds the team request that started it.
+        try finishSavingTestSignIn(&runtime, alloc, &held);
+        var request = runtime.takeTeamSignIn() orelse return error.TestExpectedTeamSignIn;
+        defer request.deinit(alloc);
+        try std.testing.expectEqualStrings("team_sso", request.target.id);
+    }
+}
+
+test "a screen that replaces a sign-in whose save is in flight keeps its team request for the save's end" {
+    if (builtin.single_threaded) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var runtime: Runtime = .{};
+    defer runtime.deinit(alloc);
+    var held: login_flow.LockWaitSave = .{ .wait_after_gate = true };
+    defer held.release.set(io_mod.getIo());
+    try enterSavingTestSignIn(&runtime, alloc, &held, false);
+    runtime.team_sign_in = try testTeamSignInRequest(alloc);
+
+    runtime.closePicker(alloc);
+    try std.testing.expect(!runtime.pickerView().active);
+    try std.testing.expect(runtime.team_sign_in != null);
+
+    try finishSavingTestSignIn(&runtime, alloc, &held);
+    var request = runtime.takeTeamSignIn() orelse return error.TestExpectedTeamSignIn;
+    request.deinit(alloc);
+}
+
+test "a team list that a finished sign-in opens shows the picker, also after the picker closed" {
+    const alloc = std.testing.allocator;
+    var runtime: Runtime = .{};
+    defer runtime.deinit(alloc);
+    var selection: login_flow.TeamSelection = .{};
+    defer selection.deinit(alloc);
+    try appendTestTeam(&selection, alloc, "team_123", "vercel-labs", "Vercel Labs");
+
+    runtime.openTeamPicker(alloc, &selection);
+    try std.testing.expect(runtime.pickerView().active);
+    try std.testing.expect(runtime.teamPickerActive());
 }
 
 test "a dropped sign-in becomes the revocation its sign-in source needs" {

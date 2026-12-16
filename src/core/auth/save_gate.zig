@@ -28,6 +28,23 @@ fn alwaysEnter(_: ?*anyopaque) bool {
 /// The gate of a save that no sign-in can cancel, such as a refresh.
 pub const open: SaveGate = .{ .context = null, .enter_fn = alwaysEnter, .cancel_flag = &never_cancelled };
 
+/// Tests only: a gate with its own cancel flag, which lets the save write
+/// unless that flag is set, and records whether the save reached it.
+pub const TestGate = struct {
+    cancel: std.atomic.Value(bool) = .init(false),
+    entered: std.atomic.Value(bool) = .init(false),
+
+    pub fn gate(self: *TestGate) SaveGate {
+        return .{ .context = self, .enter_fn = enter, .cancel_flag = &self.cancel };
+    }
+
+    fn enter(raw: ?*anyopaque) bool {
+        const self: *TestGate = @ptrCast(@alignCast(raw.?));
+        self.entered.store(true, .seq_cst);
+        return !self.cancel.load(.seq_cst);
+    }
+};
+
 test "the open gate always lets the save write and never reports a cancel" {
     try std.testing.expect(open.enter());
     try std.testing.expect(!open.cancel_flag.load(.seq_cst));
