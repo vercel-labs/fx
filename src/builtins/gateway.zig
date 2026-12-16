@@ -1541,7 +1541,7 @@ fn validateApiKey(
     if (gateway_endpoint.isSet()) return .accepted;
     var result = gateway_client.fetchGatewayGetResult(alloc, api_key, models_path) catch |err| {
         debug_trace.logf("auth", "api key validation failed err={s}", .{@errorName(err)});
-        return .unavailable;
+        return .{ .unavailable = err };
     };
     defer result.deinit(alloc);
     return apiKeyValidationForStatus(result.status);
@@ -1551,7 +1551,7 @@ fn apiKeyValidationForStatus(status: std.http.Status) api_key_validator_contract
     return switch (status) {
         .ok => .accepted,
         .unauthorized, .forbidden => .refused,
-        else => .unavailable,
+        else => .{ .unavailable = null },
     };
 }
 
@@ -1559,7 +1559,7 @@ test "API key validator preserves Gateway status mapping" {
     try std.testing.expectEqual(api_key_validator_contract.Result.accepted, apiKeyValidationForStatus(.ok));
     try std.testing.expectEqual(api_key_validator_contract.Result.refused, apiKeyValidationForStatus(.unauthorized));
     try std.testing.expectEqual(api_key_validator_contract.Result.refused, apiKeyValidationForStatus(.forbidden));
-    try std.testing.expectEqual(api_key_validator_contract.Result.unavailable, apiKeyValidationForStatus(.internal_server_error));
+    try std.testing.expectEqual(api_key_validator_contract.Result{ .unavailable = null }, apiKeyValidationForStatus(.internal_server_error));
 }
 
 pub fn preferredWebSearchBackendsOverride(raw: ?[]const u8) !?[]const web_search_contract.SearchBackendId {

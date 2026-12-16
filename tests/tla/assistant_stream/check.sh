@@ -57,4 +57,10 @@ StagedPreview staged-mutant-drop-skipped-delta AllVisibleLinesKept
 StagedPreview staged-mutant-stale-retry NoStalePrefixAcrossRetry
 StagedPreview staged-mutant-staged-history StagedNeverInHistory
 StagedPreview staged-mutant-reject-commits NoRejectedCommit
+BlockHandoff block-handoff-design -
+BlockHandoff block-handoff-mutant-blank-handoff AtomicHandoffNoBlank
+BlockHandoff block-handoff-mutant-duplicate-history HistoryExactlyOnce
+BlockHandoff block-handoff-mutant-overflow-scrolls PreviewFitsArea
+BlockHandoff block-handoff-mutant-unpause-on-resize PausedStaysPaused
+BlockHandoff block-handoff-mutant-blank-shrink ShrinkKeepsFittingPreview
 EOF
