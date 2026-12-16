@@ -1,4 +1,14 @@
 const std = @import("std");
+const edit_range = @import("edit_range.zig");
+
+const content_close = "</content>";
+const edit_range_open = "\n<edit_range>";
+const edit_range_close = "</edit_range>";
+
+/// Largest tail needed to read `</content>` plus an optional canonical
+/// `\n<edit_range>...</edit_range>` and preceding CRLF/LF.
+pub const max_content_suffix_bytes: usize =
+    "\r\n".len + content_close.len + edit_range_open.len + edit_range.max_token_bytes + edit_range_close.len;
 
 /// Returns the human-readable body from established tool result envelopes.
 /// Malformed or unfamiliar output stays literal so presentation never hides
@@ -11,8 +21,28 @@ pub fn contentForDisplay(body: []const u8) []const u8 {
     }
     if (!std.mem.startsWith(u8, rest, "<content>")) return body;
     rest = std.mem.trimStart(u8, rest["<content>".len..], "\r\n");
-    if (!std.mem.endsWith(u8, rest, "</content>")) return body;
-    return std.mem.trimEnd(u8, rest[0 .. rest.len - "</content>".len], "\r\n");
+    const end = contentEnvelopeSuffixEnd(rest) orelse return body;
+    return rest[0..end];
+}
+
+/// Returns the byte offset inside `suffix` where displayed content ends before
+/// `</content>` (optionally followed by one canonical `\n<edit_range>...</edit_range>`),
+/// or null if `suffix` is not a valid closing envelope.
+pub fn contentEnvelopeSuffixEnd(suffix: []const u8) ?usize {
+    var trimmed = suffix;
+    if (std.mem.endsWith(u8, trimmed, edit_range_close)) {
+        const without_close = trimmed[0 .. trimmed.len - edit_range_close.len];
+        const open_pos = std.mem.findLast(u8, without_close, edit_range_open) orelse return null;
+        const token = without_close[open_pos + edit_range_open.len ..];
+        if (edit_range.parse(token) == null) return null;
+        trimmed = without_close[0..open_pos];
+    }
+    if (!std.mem.endsWith(u8, trimmed, content_close)) return null;
+    var end = trimmed.len - content_close.len;
+    while (end > 0 and (trimmed[end - 1] == '\n' or trimmed[end - 1] == '\r')) {
+        end -= 1;
+    }
+    return end;
 }
 
 /// What a read_file result says between its `<path>` and its `<content>`.
@@ -52,10 +82,17 @@ test "contentForDisplay unwraps path and content result" {
         "1\talpha\n2\tbeta",
         contentForDisplay("<path>README.md</path>\n<content>\n1\talpha\n2\tbeta\n</content>"),
     );
+    const with_range = "<path>README.md</path>\n<content>\n1\talpha\n2\tbeta\n</content>\n<edit_range>v1:1:2:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef</edit_range>";
+    try std.testing.expectEqualStrings("1\talpha\n2\tbeta", contentForDisplay(with_range));
+    try std.testing.expectEqualStrings("README.md", readPathOfResult(with_range).?);
 }
 
 test "contentForDisplay preserves unknown or malformed output" {
     const raw = "<path>README.md</path>\n<content>missing close";
     try std.testing.expectEqualStrings(raw, contentForDisplay(raw));
     try std.testing.expectEqualStrings("plain output", contentForDisplay("plain output"));
+    const bad_range = "<path>README.md</path>\n<content>\n1\talpha\n</content>\n<edit_range>not-a-canonical-token</edit_range>";
+    try std.testing.expectEqualStrings(bad_range, contentForDisplay(bad_range));
+    const non_canonical_range = "<path>README.md</path>\n<content>\n1\talpha\n</content>\n<edit_range>v1:01:1:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef</edit_range>";
+    try std.testing.expectEqualStrings(non_canonical_range, contentForDisplay(non_canonical_range));
 }

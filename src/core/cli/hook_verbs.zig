@@ -588,7 +588,7 @@ fn readRunLogLines(arena: Allocator, path: []const u8, lines: *std.ArrayList([]c
         else => return err,
     };
     defer file.close(io);
-    const text = try io_mod.readFileToEndWithReaderErr(arena, &file, hook_log_max_bytes, cause);
+    const text = try io_mod.readFileToEndWithReaderErr(arena, &file, hook_log_max_bytes + 1, cause);
     var rows = std.mem.splitScalar(u8, text, '\n');
     while (rows.next()) |row| {
         if (row.len == 0) continue;
@@ -966,6 +966,26 @@ test "fx hook test accepts only user events" {
     defer std.testing.allocator.free(names);
     try std.testing.expect(std.mem.find(u8, names, "TurnEnd") == null);
     try std.testing.expect(std.mem.find(u8, names, "PreToolUse") != null);
+}
+
+test "fx hook log reads a run-log file of exactly hook_log_max_bytes, and refuses one byte more" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const text = try arena.alloc(u8, hook_log_max_bytes + 1);
+    @memset(text, '\n');
+    @memcpy(text[0..5], "{}\n{}");
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "full.jsonl", .data = text[0..hook_log_max_bytes] });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "over.jsonl", .data = text });
+    const dir = try io_mod.dirRealpathAlloc(arena, tmp.dir, ".");
+
+    var lines: std.ArrayList([]const u8) = .empty;
+    var cause: ?anyerror = null;
+    try readRunLogLines(arena, try std.Io.Dir.path.join(arena, &.{ dir, "full.jsonl" }), &lines, &cause);
+    try std.testing.expectEqual(@as(usize, 2), lines.items.len);
+    try std.testing.expectError(error.StreamTooLong, readRunLogLines(arena, try std.Io.Dir.path.join(arena, &.{ dir, "over.jsonl" }), &lines, &cause));
 }
 
 test "fx hook log skips a line that is not a run" {

@@ -519,7 +519,7 @@ fn startV2Session(
         null
     else
         server.prepareCredentialForProvider(state, plan.provider) catch |err|
-            return state.writer.writeError(alloc, msg.id, server.signInRequiredError(err, plan.provider) orelse return err);
+            return state.writer.writeError(alloc, msg.id, server.signInRequiredError(alloc, err, plan.provider) orelse return err);
     defer if (staged_credential) |*credential| credential.deinit(alloc);
     try server.settleStartupCredentialForSessionStart(state, plan.waitsForTeam());
     // The new session replaces the active one, so its prompt ends first and
@@ -1029,7 +1029,7 @@ fn handleRestoreSession(
     // The launch credential read, while it runs, is this session's sign-in:
     // the session opens now, and its first prompt waits for the read.
     var staged_credential = if (server.startupCredentialCovers(state, effective_provider)) null else server.prepareCredentialForProvider(state, effective_provider) catch |err|
-        return state.writer.writeError(alloc, msg.id, server.signInRequiredError(err, effective_provider) orelse return err);
+        return state.writer.writeError(alloc, msg.id, server.signInRequiredError(alloc, err, effective_provider) orelse return err);
     defer if (staged_credential) |*credential| credential.deinit(alloc);
     const model_copy = try alloc.dupe(u8, effective_model);
     var model_owned = true;

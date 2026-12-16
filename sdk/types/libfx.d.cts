@@ -1054,7 +1054,9 @@ export interface FxAgent {
   handOff(options?: { within?: number }): Promise<void>;
   /**
    * Waits for the turns this process is running, then lets their sessions go. From the call on, the agent and every
-   * session it opened refuse new calls with "agent is closed".
+   * session it opened refuse new calls with an error whose message contains "agent is closed" (`createFxAgent()`'s
+   * reads "fx agent is closed"), and a handler from `wakeHandler()` rejects the same way when it is called.
+   * `handOff()` and another `close()` resolve, since the agent has nothing left to let go.
    */
   close(): Promise<void>;
 }

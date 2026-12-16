@@ -796,6 +796,9 @@ function createMemoryBackend({ maxDurationMs, reserveMs } = {}) {
     return session;
   };
   const later = (fn, ms) => {
+    // Nobody is left to deliver to: what would run later is a delivery, which
+    // drops the message then anyway, so no timer keeps the process alive.
+    if (handlers.size === 0) return;
     const timer = setTimeout(() => { timers.delete(timer); fn(); }, ms);
     timers.add(timer);
   };

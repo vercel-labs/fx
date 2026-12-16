@@ -562,7 +562,7 @@ fn appendConfiguredAuthCheck(
             const detail = try fmt_rt.allocPrint(alloc, "connection {s} uses auth type none", .{definition.id});
             try appendCheckOwned(checks, alloc, .auth, .ok, detail);
         },
-        .bearer => |env| {
+        .bearer, .bearer_file => |env| {
             if (try auth.missingHelpFor(alloc, .cli, definition)) |help| {
                 errdefer alloc.free(help);
                 const fix = try connectionAuthFix(alloc, definition);

@@ -1376,8 +1376,8 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
     return normalizeTurn(startTurn(null, { ...promptOptions, [resumeTurn]: true, [rerunCallIds]: rerun }), answered);
   };
   // Follow-ups waiting for the turn ahead of them, oldest first. Once
-  // `close()` begins, none is queued or starts: the turn it cancels still
-  // ends before `closing` is set.
+  // `close()` begins, none is queued or starts, and no prompt or resume
+  // either: the turn it cancels still ends before `closing` is set.
   const followUps = [];
   let closeBegun = false;
   // A follow-up this agent queued starts when the turn ahead of it ends, ahead
@@ -2071,7 +2071,7 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
      * without running it again.
      */
     prompt(input, promptOptions = {}) {
-      if (closing) throw new Error("fx agent is closed");
+      if (closing || closeBegun) throw new Error("fx agent is closed");
       if (journalFailure) throw reportJournalFailure();
       if (handedOff) throw handedOffError();
       if (activeTurn) throw new Error("a prompt is already in progress for this session");
@@ -2098,7 +2098,7 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
      * unless `onAmbiguous(call)` returns "rerun" for them.
      */
     resume(promptOptions = {}) {
-      if (closing) throw new Error("fx agent is closed");
+      if (closing || closeBegun) throw new Error("fx agent is closed");
       if (journalFailure) throw reportJournalFailure();
       if (handedOff) throw handedOffError();
       if (activeTurn) throw new Error("a prompt is already in progress for this session");

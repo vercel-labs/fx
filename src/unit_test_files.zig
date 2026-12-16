@@ -180,6 +180,7 @@ test {
     _ = @import("core/auth/js_host_auth.zig");
     _ = @import("core/auth/jwt_claims.zig");
     _ = @import("core/auth/login_flow.zig");
+    _ = @import("core/auth/login_store.zig");
     _ = @import("core/auth/oauth.zig");
     _ = @import("core/auth/oauth_session.zig");
     _ = @import("core/auth/oauth_transport.zig");
@@ -704,6 +705,7 @@ test {
     _ = @import("core/tooling/command_policy.zig");
     _ = @import("core/tooling/command_result_mapping.zig");
     _ = @import("core/tooling/control_names.zig");
+    _ = @import("core/tooling/edit_range.zig");
     _ = @import("core/tooling/file_mutation.zig");
     _ = @import("core/tooling/file_mutation_contract.zig");
     _ = @import("core/tooling/file_mutation_execution.zig");

@@ -207,21 +207,22 @@ pub const Key = struct {
     }
 };
 
-/// One member of an object setting: a string matching `pattern`, at most
-/// `max_length` bytes.
+/// A bounded string or the bearer source object.
 pub const Field = struct {
     name: []const u8,
     description: []const u8,
-    pattern: []const u8,
-    max_length: usize,
+    pattern: []const u8 = "",
+    max_length: usize = 0,
     required: bool,
+    kind: enum { text, bearer_auth } = .text,
 };
 
 const gateway_endpoint_fields = [_]Field{
-    .{ .name = "base_url", .description = "Loopback gateway address", .pattern = gateway_endpoint.base_url_pattern, .max_length = gateway_endpoint.max_base_url_bytes, .required = true },
-    .{ .name = "key_file", .description = "Key filename in fx's folder", .pattern = gateway_endpoint.key_file_pattern, .max_length = gateway_endpoint.max_key_file_name_bytes, .required = true },
+    .{ .name = "base_url", .description = "Public or loopback AI Gateway address", .pattern = gateway_endpoint.base_url_pattern, .max_length = gateway_endpoint.max_base_url_bytes, .required = true },
+    .{ .name = "key_file", .description = "Key filename in fx's folder", .pattern = gateway_endpoint.key_file_pattern, .max_length = gateway_endpoint.max_key_file_name_bytes, .required = false },
+    .{ .name = "auth", .description = "Bearer token file in the active profile", .required = false, .kind = .bearer_auth },
 };
-const gateway_endpoint_field_names = [_][]const u8{ "base_url", "key_file" };
+const gateway_endpoint_field_names = [_][]const u8{ "base_url", "key_file", "auth" };
 
 const sound_children = [_][]const u8{ "attention_required", "max", "turn_end" };
 const sound_child_descriptions = [_][]const u8{
@@ -277,7 +278,7 @@ const all_keys = [_]Key{
     .{ .name = "fast_mode_model_bound", .where = .profile, .kind = .boolean, .description = "Managed by fx alongside fast_mode" },
     .{ .name = "fast_talker", .where = .profile, .kind = .object, .map = true, .top_level_only = true, .description = "The model and effort that answer while fx works, for experimental live steering, by provider or connection, such as {\"codex\": {\"model\": \"<model id>\", \"effort\": \"low\"}}; unset uses the main model at its lowest effort" },
     .{ .name = "first_call_tool_choice", .where = .profile, .kind = .string, .extra = &.{ .values = &.{ "auto", "none" } }, .description = "Tool choice for the first request of a turn" },
-    .{ .name = "gateway_endpoint", .where = .profile, .kind = .object, .top_level_only = true, .extra = &.{ .fields = &gateway_endpoint_fields, .field_names = &gateway_endpoint_field_names }, .description = "Local AI Gateway address and key file" },
+    .{ .name = "gateway_endpoint", .where = .profile, .kind = .object, .top_level_only = true, .extra = &.{ .fields = &gateway_endpoint_fields, .field_names = &gateway_endpoint_field_names }, .description = "AI Gateway address and token file" },
     .{ .name = "grok_model", .where = .profile, .kind = .string, .extra = &.{ .superseded_by = "models.grok" }, .description = "Older form of models.grok" },
     .{ .name = "input_appearance", .where = .retired, .kind = .any, .description = retired_description },
     .{ .name = "max_agent_steps", .where = .project_safe, .kind = .integer, .extra = &.{ .minimum = 0 }, .description = "Most agent steps per turn; 0 means no limit" },
@@ -900,7 +901,10 @@ test "a mistyped gateway_endpoint member is reported like an unknown key" {
     try std.testing.expectEqual(@as(usize, 1), unknown.len);
     try std.testing.expectEqualStrings("keyfile", unknown[0].name);
     try std.testing.expectEqualStrings("gateway_endpoint", unknown[0].parent.?);
-    try std.testing.expectEqual(@as(usize, 2), unknown[0].known.len);
+    try std.testing.expectEqual(@as(usize, 3), unknown[0].known.len);
+    try std.testing.expectEqualStrings("base_url", unknown[0].known[0]);
+    try std.testing.expectEqualStrings("key_file", unknown[0].known[1]);
+    try std.testing.expectEqualStrings("auth", unknown[0].known[2]);
 }
 
 test "the gateway_endpoint members publish the parser's patterns and bounds" {

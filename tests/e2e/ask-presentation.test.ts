@@ -1340,7 +1340,8 @@ describe("fx ask presentation", () => {
       .join("\n");
     expect(firstPrompt).toContain("verify its outcome before repeating it");
     expect(firstPrompt).toContain("Continue work that does not need a user decision");
-    expect(firstPrompt).not.toContain("Before the first tool call");
+    expect(firstPrompt).toContain("Before the first tool call, always send one short update");
+    expect(firstPrompt).toContain("tell the user what changed and what comes next");
     expect(firstPrompt).not.toContain("Retry only with new evidence");
     expect(firstPrompt).not.toContain("Do not write there");
     expect(firstPrompt).not.toContain("Use named skills and clearly matching skills");
