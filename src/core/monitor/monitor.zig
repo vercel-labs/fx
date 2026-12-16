@@ -707,6 +707,8 @@ pub const Item = struct {
     last_exit_code: ?i64 = null,
     /// Whether the latest completed scheduled command run timed out.
     last_timed_out: bool = false,
+    /// Raw suffix of this stream execution only. Only the safe preview is saved.
+    preview_tail: std.ArrayList(u8) = .empty,
     /// Bounded, terminal-safe preview of the latest command output retained in memory (R3.7, R4.6).
     latest_output: ?[]u8 = null,
     /// Whether `mon-N.log` has been written for this monitor in the active session.
@@ -1853,6 +1855,7 @@ pub const Registry = struct {
                 const owned = try self.alloc.dupe(u8, exec_id);
                 self.alloc.free(item.exec_id);
                 item.exec_id = owned;
+                item.preview_tail.clearRetainingCapacity();
                 item.pending.clearRetainingCapacity();
                 item.partial_line.clearRetainingCapacity();
                 item.partial_overflow = false;
@@ -2097,14 +2100,6 @@ pub const Registry = struct {
         due: bool,
         queue_slot_available: bool,
     ) Allocator.Error!IngestResult {
-        // Build the bounded 1 KiB preview outside the registry lock and best-effort
-        // so neither a multi-MiB burst nor preview OOM can block or drop delivery.
-        var preview: ?[]u8 = if (output_delta.len > 0)
-            composeLatestOutputBestEffort(self.alloc, id, output_delta)
-        else
-            null;
-        defer if (preview) |bytes| self.alloc.free(bytes);
-
         const io = io_mod.getIo();
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
@@ -2112,18 +2107,42 @@ pub const Registry = struct {
         const index = self.indexOfLocked(id) orelse return .gone;
         const item = &self.items.items[index];
         if (!isActive(item.*)) return .gone;
-        const running = state == .running;
-
+        const result = try self.evaluateStreamReadLocked(alloc, item, output_delta, state, now_ms, due, queue_slot_available);
+        // Only accepted reads advance the preview. A failed read can be retried.
         if (output_delta.len > 0) {
             item.last_check_ms = now_ms;
-            if (preview) |bytes| {
-                if (item.latest_output) |old| self.alloc.free(old);
-                item.latest_output = bytes;
-                preview = null;
-            }
+            updateStreamPreview(self.alloc, item, output_delta, state == .running and result != .post_final) catch |err|
+                debug_trace.logf("monitor", "event=latest_output_dropped id={f} reason={s}", .{ traceId(id), @errorName(err) });
             self.menu_revision +%= 1;
         }
+        if (result == .post_final) {
+            const reason: StopReason = switch (result.post_final.reason) {
+                .until => .until_matched,
+                .event_limit => .event_limit,
+                .command_ended => .command_ended,
+                .policy_denied => .policy_denied,
+            };
+            var buf: [64]u8 = undefined;
+            const detail = if (reason == .command_ended) formatEndedDetail(&buf, endedOf(state)) else null;
+            const removed = self.items.orderedRemove(index);
+            self.recordEndedLocked(&removed, reason, detail, now_ms);
+            freeItem(self.alloc, removed);
+            self.version += 1;
+        }
+        return result;
+    }
 
+    fn evaluateStreamReadLocked(
+        self: *Registry,
+        alloc: Allocator,
+        item: *Item,
+        output_delta: []const u8,
+        state: managed_execution.SnapshotState,
+        now_ms: i64,
+        due: bool,
+        queue_slot_available: bool,
+    ) Allocator.Error!IngestResult {
+        const running = state == .running;
         // Step 1: `until` runs before the 10-second gap, repeat check, and 100-event tie.
         if (item.until_regex) |*re| {
             if (try self.scanUntilLocked(alloc, item, re, output_delta, !running)) |matched_line| {
@@ -2135,10 +2154,6 @@ pub const Registry = struct {
                 const label = try alloc.dupe(u8, item.label);
                 errdefer alloc.free(label);
                 const stop_exec_id: ?[]u8 = if (running) try alloc.dupe(u8, item.exec_id) else null;
-                const removed = self.items.orderedRemove(index);
-                self.recordEndedLocked(&removed, .until_matched, null, now_ms);
-                freeItem(self.alloc, removed);
-                self.version += 1;
                 return .{ .post_final = .{
                     .label = label,
                     .body = body,
@@ -2188,13 +2203,7 @@ pub const Registry = struct {
             errdefer alloc.free(body);
             const label = try alloc.dupe(u8, item.label);
             errdefer alloc.free(label);
-            var detail_buf: [64]u8 = undefined;
-            const detail = formatEndedDetail(&detail_buf, ended);
             self.maybeQueueUnexpectedStopLocked(item, ended);
-            const removed = self.items.orderedRemove(index);
-            self.recordEndedLocked(&removed, .command_ended, detail, now_ms);
-            freeItem(self.alloc, removed);
-            self.version += 1;
             return .{ .post_final = .{
                 .label = label,
                 .body = body,
@@ -2213,10 +2222,6 @@ pub const Registry = struct {
             const stop_exec_id = try alloc.dupe(u8, item.exec_id);
             errdefer alloc.free(stop_exec_id);
             self.queueNoticeBestEffortLocked(item.id, item.label, .{ .unexpected_stop = .event_limit }, noticeFingerprint(.unexpected_stop, 1));
-            const removed = self.items.orderedRemove(index);
-            self.recordEndedLocked(&removed, .event_limit, null, now_ms);
-            freeItem(self.alloc, removed);
-            self.version += 1;
             return .{ .post_final = .{
                 .label = label,
                 .body = body,
@@ -3958,6 +3963,26 @@ fn noticeFingerprint(prio: NoticePriority, detail: u64) u64 {
     return hasher.final();
 }
 
+fn updateStreamPreview(alloc: Allocator, item: *Item, delta: []const u8, running: bool) Allocator.Error!void {
+    const tail = &item.preview_tail;
+    try tail.ensureTotalCapacityPrecise(alloc, latest_output_scan_bytes);
+    const fresh = delta[delta.len -| latest_output_scan_bytes..];
+    const keep = @min(tail.items.len, latest_output_scan_bytes - fresh.len);
+    if (keep < tail.items.len) {
+        @memmove(tail.items[0..keep], tail.items[tail.items.len - keep ..]);
+        tail.items.len = keep;
+    }
+    tail.appendSliceAssumeCapacity(fresh);
+
+    // Keep incomplete code points in the raw tail for the next read.
+    const raw = tail.items;
+    const start = if (raw.len == latest_output_scan_bytes) utf8StartAtOrAfter(raw, 0) else 0;
+    const end = if (running) raw.len - text_utils.incompleteUtf8Tail(raw) else raw.len;
+    const preview = try composeLatestOutput(alloc, raw[start..end]);
+    if (item.latest_output) |old| alloc.free(old);
+    item.latest_output = preview;
+}
+
 fn composeLatestOutputBestEffort(alloc: Allocator, mon_id: []const u8, output: []const u8) ?[]u8 {
     return composeLatestOutput(alloc, output) catch |err| {
         debug_trace.logf("monitor", "event=latest_output_dropped id={f} reason={s}", .{ traceId(mon_id), @errorName(err) });
@@ -4106,13 +4131,11 @@ fn buildItem(alloc: Allocator, spec: saved.Entry, exec_id: []const u8, every_ms:
 
     if (spec.until) |pattern| {
         if (pattern.len > 0) {
-            if (!spec.paused) {
-                item.until_regex = regex.compile(alloc, pattern) catch |err| switch (err) {
-                    error.OutOfMemory => return error.OutOfMemory,
-                    error.InvalidPattern => return error.InvalidUntil,
-                    error.PatternTooLong => return error.UntilTooLong,
-                };
-            }
+            item.until_regex = regex.compile(alloc, pattern) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.InvalidPattern => return error.InvalidUntil,
+                error.PatternTooLong => return error.UntilTooLong,
+            };
             item.until_pattern = try alloc.dupe(u8, pattern);
         }
     }
@@ -4172,6 +4195,8 @@ fn freeItem(alloc: Allocator, item: Item) void {
     }
     var pending = item.pending;
     pending.deinit(alloc);
+    var tail = item.preview_tail;
+    tail.deinit(alloc);
     var partial = item.partial_line;
     partial.deinit(alloc);
     if (item.stop_error) |err_text| alloc.free(err_text);
@@ -4298,6 +4323,68 @@ test "removeKeeping and restore preserve exec_id, until, pending, and event coun
     const list = try registry.listText(alloc);
     defer alloc.free(list);
     try std.testing.expectEqualStrings("mon-1\tci\tgh pr checks 9 --watch\tuntil: merged (1/100 events)\n", list);
+}
+
+test "monitor preview: every split of a stream has the same terminal-safe preview" {
+    const alloc = std.testing.allocator;
+    const output = "old\n1\n2\n3\n4\ncafé\x1b[31m\r\nNOT DONE\n";
+    const expected = (try composeLatestOutput(alloc, output)).?;
+    defer alloc.free(expected);
+    try std.testing.expect(std.mem.endsWith(u8, expected, "\nNOT DONE"));
+    try std.testing.expect(std.mem.findScalar(u8, expected, 0x1b) == null);
+    for (0..output.len + 1) |split| {
+        var registry: Registry = .{ .alloc = alloc };
+        defer registry.deinit();
+        const id = try registry.add(alloc, "shell-1", "log", "tail -f status.txt", null);
+        defer alloc.free(id);
+        const first = try registry.ingest(alloc, id, output[0..split], .running, 1000, true, true);
+        defer first.deinit(alloc);
+        const second = try registry.ingest(alloc, id, output[split..], .running, 1100, false, true);
+        defer second.deinit(alloc);
+        const snapshot = (try registry.takeChange(alloc)).?;
+        defer snapshot.deinit(alloc);
+        try std.testing.expectEqualStrings(expected, snapshot.entries[0].details.latest_output.?);
+    }
+}
+
+test "monitor preview: a split line keeps its meaning in Active and Recent" {
+    const alloc = std.testing.allocator;
+    var registry: Registry = .{ .alloc = alloc };
+    defer registry.deinit();
+    const id = try registry.add(alloc, "shell-1", "log", "tail -f status.txt", "^DONE$");
+    defer alloc.free(id);
+    for ([_][]const u8{ "NOT ", "DONE\n", "DO", "NE\n" }, 0..) |chunk, i| {
+        const result = try registry.ingest(alloc, id, chunk, .running, @intCast(1000 + i), i == 0, true);
+        defer result.deinit(alloc);
+        try std.testing.expectEqual(i == 3, result == .post_final);
+        if (i == 1) try std.testing.expectEqualStrings("NOT DONE", registry.items.items[0].latest_output.?);
+    }
+    try std.testing.expectEqual(StopReason.until_matched, registry.history.items[0].stop_reason);
+    try std.testing.expectEqualStrings("NOT DONE\nDONE", registry.history.items[0].latest_output.?);
+}
+
+test "monitor preview: rolling past the cap and resuming never splice unrelated bytes" {
+    const alloc = std.testing.allocator;
+    var registry: Registry = .{ .alloc = alloc };
+    defer registry.deinit();
+    const id = try registry.add(alloc, "shell-1", "log", "tail -f status.txt", null);
+    defer alloc.free(id);
+    const item = &registry.items.items[0];
+    try updateStreamPreview(alloc, item, text_utils.repeat("a", latest_output_scan_bytes + 1) ++ "\ncaf\xc3", true);
+    try std.testing.expect(std.mem.endsWith(u8, item.latest_output.?, "\ncaf"));
+    try updateStreamPreview(alloc, item, "\xa9\nNOT ", true);
+    try std.testing.expect(std.mem.endsWith(u8, item.latest_output.?, "\ncafé\nNOT "));
+    try std.testing.expect(item.preview_tail.capacity <= latest_output_scan_bytes);
+    try std.testing.expect(item.latest_output.?.len <= max_latest_output_bytes);
+
+    const paused = try registry.pause(alloc, id);
+    defer paused.deinit(alloc);
+    registry.finishPauseStop(id, "shell-1", null);
+    const req = try registry.requestResume(alloc, id);
+    defer req.deinit(alloc);
+    try std.testing.expect(try registry.completeResume(req.needs_admission, .{ .stream = "shell-2" }, 2000));
+    try updateStreamPreview(alloc, item, "DONE\n", true);
+    try std.testing.expectEqualStrings("DONE", item.latest_output.?);
 }
 
 test "ingest: until matches a line split across two reads and on the first line" {
@@ -4877,6 +4964,43 @@ test "restoreEntry handles active scheduled, active stream pending in_flight, co
     const listed = try registry.listText(alloc);
     defer alloc.free(listed);
     try std.testing.expect(std.mem.find(u8, listed, "[paused: previous command may still be running after crash]") != null);
+}
+
+test "monitor recovery: a paused stream keeps its until rule across an interrupted run" {
+    const alloc = std.testing.allocator;
+    var registry: Registry = .{ .alloc = alloc };
+    defer registry.deinit();
+    try registry.restoreEntry(.{
+        .id = "mon-1",
+        .kind = .stream,
+        .label = "build",
+        .command = "tail -f status.txt",
+        .until = "^DONE$",
+        .in_flight = true,
+    }, null, "interrupted");
+    try std.testing.expectEqual(0, registry.count());
+    const req = try registry.requestResume(alloc, "mon-1");
+    defer req.deinit(alloc);
+    try std.testing.expect(try registry.completeResume(req.needs_admission, .{ .stream = "shell-2" }, 1000));
+    const result = try registry.ingest(alloc, "mon-1", "NOT DONE\nDONE\n", .running, 2000, true, true);
+    defer result.deinit(alloc);
+    try std.testing.expect(result == .post_final);
+    try std.testing.expectEqual(EndReason.until, result.post_final.reason);
+    try std.testing.expectEqualStrings("shell-2", result.post_final.stop_exec_id.?);
+}
+
+test "monitor recovery: an invalid until rule cannot leave a resumable monitor" {
+    var registry: Registry = .{ .alloc = std.testing.allocator };
+    defer registry.deinit();
+    try std.testing.expectError(error.InvalidUntil, registry.restoreEntry(.{
+        .id = "mon-1",
+        .kind = .stream,
+        .label = "build",
+        .command = "tail -f status.txt",
+        .until = "(",
+        .paused = true,
+    }, null, "paused"));
+    try std.testing.expectEqual(0, registry.totalCount());
 }
 
 test "restoreEntry leaves no leaks across allocation failure sweep" {

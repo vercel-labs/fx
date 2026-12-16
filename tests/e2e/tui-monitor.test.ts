@@ -2453,6 +2453,52 @@ scenario("a full session restores all 16 long reminders twice and rejects the 17
   }
 });
 
+scenario("monitor recovery: a schedule reopened while paused stops on its first matching check", async (profile) => {
+  const status = join(profile.workspace, "status.txt");
+  writeFileSync(status, "building\n");
+  profile.script("Watch the build.", [
+    () => fakeGatewayToolCall("watch", "monitor", { action: "start", command: "cat status.txt", every: "5m", until: "^DONE$", label: "Release" }),
+    () => fakeGatewayFinalText("WATCH_READY"),
+    () => fakeGatewayFinalText("CHECK_RECEIVED"),
+  ]);
+  const first = await profile.launch({ env: TRACED });
+  await first.session.sendText("Watch the build.");
+  await first.session.waitForReplyAndTurnEnd("WATCH_READY", 30_000);
+  const id = first.current()!;
+  const file = recordPath(profile, id);
+  await waitFor(() => existsSync(file) && JSON.parse(readFileSync(file, "utf8")).monitors[0]?.first_run_done, "first check to settle");
+  await first.session.sendText("/monitor");
+  await first.session.waitForText("Monitors 1", 10_000);
+  await first.session.sendKeys("Enter");
+  await first.session.waitForText("Pause monitor", 10_000);
+  await first.session.sendKeys("Down");
+  await first.session.sendKeys("Enter");
+  await first.session.waitForText("Resume monitor", 10_000);
+  await first.session.sendKeys("Escape");
+  await first.session.sendKeys("Escape");
+  await first.quit();
+  expect(JSON.parse(readFileSync(file, "utf8")).monitors[0]).toMatchObject({ paused: true, until: "^DONE$" });
+
+  const { session } = await profile.launch({ args: ["-r", id], env: TRACED });
+  await session.waitForText("paused 1 saved monitor", 15_000);
+  await session.sendText("/monitor");
+  await session.waitForText("Monitors 1", 10_000);
+  await session.sendKeys("Enter");
+  await session.waitForText("Resume monitor", 10_000);
+  await session.sendKeys("Enter");
+  await session.waitForText("Monitor mon-1 resumed.", 10_000);
+  writeFileSync(status, "DONE\n");
+  await session.sendKeys("Down");
+  await session.sendKeys("Down");
+  await session.sendKeys("Enter");
+  await session.waitForText("CHECK_RECEIVED", 30_000);
+  expect(monitorRequests(profile).at(-1)).toContain("monitor ended: until matched");
+  expect(monitorTrace(profile, "event=stop id=mon-1 reason=until")).toHaveLength(1);
+  const saved = JSON.parse(readFileSync(file, "utf8"));
+  expect(saved.monitors).toHaveLength(0);
+  expect(saved.recent[0]).toMatchObject({ id: "mon-1", stop_reason: "until_matched" });
+});
+
 scenario("monitor controls: pausing an in-flight scheduled check selects Resume in place", async (profile) => {
   profile.script("Start a slow check.", [
     () => fakeGatewayToolCall("slow", "monitor", { action: "start", every: "5m", command: "echo $$ > slow.pid; sleep 300", label: "slow check" }),
@@ -2787,6 +2833,32 @@ function monitorMenuSection(pane: string, heading: string): string {
 function monitorMenuRow(pane: string, heading: string, id: string): string {
   return monitorMenuSection(pane, heading).split("\n").find((l) => l.includes(id)) ?? "";
 }
+
+scenario("monitor preview keeps the start of a line when a stream writes it in pieces", async (profile) => {
+  const command = `${GATE}; printf 'NOT '; while [ ! -e finish ]; do sleep 0.05; done; printf 'DONE\\nDONE\\n'; sleep 60`;
+  profile.script("Watch the log.", [
+    () => fakeGatewayToolCall("watch", "monitor", { action: "start", command, until: "^DONE$", label: "Release" }),
+    () => fakeGatewayFinalText("LOG_READY"),
+    () => fakeGatewayFinalText("FIRST_PART"),
+    () => fakeGatewayFinalText("LOG_ENDED"),
+  ]);
+  const shell = await profile.launch({ env: TRACED });
+  const t = shell.session;
+  await t.sendText("Watch the log.");
+  await t.waitForReplyAndTurnEnd("LOG_READY", 30_000);
+  await t.sendText("/monitor");
+  await t.waitForText("Monitors 1", 10_000);
+  await t.sendKeys("Enter");
+  await t.waitForText("Pause monitor", 10_000);
+  openGate(profile);
+  await t.waitForPane(pane => /latest output\s+NOT\s*\n/.test(monitorMenuSection(pane, "mon-1 · Release")), 15_000);
+  writeFileSync(join(profile.workspace, "finish"), "");
+  const ended = await t.waitForPane(pane => monitorMenuSection(pane, "mon-1 · Release").includes("until matched"), 15_000);
+  expect(monitorMenuSection(ended, "mon-1 · Release")).toMatch(/latest output\s+NOT DONE\s+DONE/);
+  const file = recordPath(profile, shell.current()!);
+  await waitFor(() => JSON.parse(readFileSync(file, "utf8")).recent?.[0]?.id === "mon-1", "ended preview to persist");
+  expect(JSON.parse(readFileSync(file, "utf8")).recent[0].latest_output).toBe("NOT DONE\nDONE");
+});
 
 scenario("monitor details show live states, timing, countdowns, latest output, retained log path, and 40-column stop usability", async (profile) => {
   const schedCmd = "printf 'check-output-line-1\\ncheck-output-line-2\\n'; exit 0";
