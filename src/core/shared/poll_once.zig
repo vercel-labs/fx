@@ -14,7 +14,8 @@ const signal_storm = @import("testing_signal_storm.zig");
 
 pub const Outcome = enum { ready, timed_out, interrupted };
 
-/// Waits at most `timeout_ms` for an event on `fds`, in one `poll` call. A
+/// Waits at most `timeout_ms` for an event on `fds`, in one `poll` call, and
+/// on macOS one `select` call for a descriptor that poll cannot watch. A
 /// negative timeout waits not at all, never forever. Errors are the ones
 /// `std.posix.poll` returns.
 pub fn pollOnce(fds: []posix.pollfd, timeout_ms: i64) posix.PollError!Outcome {
@@ -22,12 +23,89 @@ pub fn pollOnce(fds: []posix.pollfd, timeout_ms: i64) posix.PollError!Outcome {
     const timeout: i32 = @intCast(std.math.clamp(timeout_ms, 0, std.math.maxInt(i32)));
     const rc = posix.system.poll(fds.ptr, fds_count, timeout);
     return switch (posix.errno(rc)) {
-        .SUCCESS => if (rc == 0) .timed_out else .ready,
+        .SUCCESS => if (rc == 0)
+            .timed_out
+        else if (comptime builtin.target.os.tag.isDarwin())
+            selectUnwatchable(fds, timeout)
+        else
+            .ready,
         .INTR => .interrupted,
         .NOMEM => error.SystemResources,
         else => |err| posix.unexpectedErrno(err),
     };
 }
+
+/// XNU's poll answers POLLNVAL at once for an open descriptor that it cannot
+/// watch, such as a terminal opened through /dev/tty (`fx ask > /dev/tty`),
+/// and select watches it. So such a descriptor is asked of select instead: at
+/// once when another descriptor is ready, else for the whole timeout. A
+/// closed descriptor keeps its POLLNVAL.
+fn selectUnwatchable(fds: []posix.pollfd, timeout_ms: i32) Outcome {
+    var any_unwatchable = false;
+    var other_ready = false;
+    for (fds) |entry| {
+        if (entry.revents == 0) continue;
+        if (isUnwatchable(entry)) any_unwatchable = true else other_ready = true;
+    }
+    if (!any_unwatchable) return .ready;
+
+    var read_set: DarwinFdSet = .{};
+    var write_set: DarwinFdSet = .{};
+    var highest_fd: posix.fd_t = -1;
+    for (fds) |entry| {
+        if (!waitsInSelect(entry)) continue;
+        // select cannot hold this descriptor, so poll's answer stands.
+        if (entry.fd >= darwin_fd_setsize) return .ready;
+        if (entry.events & posix.POLL.IN != 0) read_set.add(entry.fd);
+        if (entry.events & posix.POLL.OUT != 0) write_set.add(entry.fd);
+        highest_fd = @max(highest_fd, entry.fd);
+    }
+    const wait_ms: i32 = if (other_ready) 0 else timeout_ms;
+    var wait: std.c.timeval = .{ .sec = @divTrunc(wait_ms, 1000), .usec = @rem(wait_ms, 1000) * 1000 };
+    const rc = select(highest_fd + 1, &read_set, &write_set, null, &wait);
+    if (rc < 0) {
+        if (!other_ready and posix.errno(rc) == .INTR) return .interrupted;
+        // A failed select leaves poll's answer, which the caller reads as gone.
+        return .ready;
+    }
+    for (fds) |*entry| {
+        if (!waitsInSelect(entry.*)) continue;
+        var revents: @TypeOf(entry.revents) = 0;
+        if (read_set.has(entry.fd)) revents |= posix.POLL.IN;
+        if (write_set.has(entry.fd)) revents |= posix.POLL.OUT;
+        entry.revents = revents;
+    }
+    return if (other_ready or rc > 0) .ready else .timed_out;
+}
+
+fn isUnwatchable(entry: posix.pollfd) bool {
+    return entry.revents == posix.POLL.NVAL and posix.system.fcntl(entry.fd, posix.F.GETFD, @as(usize, 0)) != -1;
+}
+
+/// Whether select waits on `entry`: poll found nothing on it, or could not watch it.
+fn waitsInSelect(entry: posix.pollfd) bool {
+    return entry.fd >= 0 and (entry.revents == 0 or isUnwatchable(entry));
+}
+
+/// Darwin's `FD_SETSIZE`: select takes no descriptor at or above it.
+const darwin_fd_setsize = 1024;
+
+/// Darwin's `fd_set`: one bit for each descriptor below `darwin_fd_setsize`.
+const DarwinFdSet = extern struct {
+    bits: [darwin_fd_setsize / 32]u32 = @splat(0),
+
+    fn add(self: *DarwinFdSet, fd: posix.fd_t) void {
+        const index: usize = @intCast(fd);
+        self.bits[index / 32] |= @as(u32, 1) << @intCast(index % 32);
+    }
+
+    fn has(self: *const DarwinFdSet, fd: posix.fd_t) bool {
+        const index: usize = @intCast(fd);
+        return self.bits[index / 32] & (@as(u32, 1) << @intCast(index % 32)) != 0;
+    }
+};
+
+extern "c" fn select(nfds: c_int, readfds: ?*DarwinFdSet, writefds: ?*DarwinFdSet, errorfds: ?*DarwinFdSet, timeout: ?*std.c.timeval) c_int;
 
 test "pollOnce reports a ready descriptor and a timeout" {
     if (comptime builtin.target.os.tag == .wasi) return;
@@ -62,4 +140,48 @@ test "pollOnce hands a signal back instead of restarting its timeout" {
         std.debug.print("one poll took {d} ms with a signal every {d} ms\n", .{ elapsed_ms, signal_storm.interval_ms });
         return err;
     };
+}
+
+// macOS's poll answers POLLNVAL for an open /dev/null, as for a terminal
+// opened through /dev/tty, so these tests stand in /dev/null for that terminal.
+fn openDevNull() !std.Io.File {
+    return std.Io.Dir.openFileAbsolute(io_mod.getIo(), "/dev/null", .{ .mode = .write_only });
+}
+
+test "pollOnce reports room on an open device that the system poll cannot watch" {
+    if (comptime builtin.target.os.tag == .wasi) return;
+    var sink = try openDevNull();
+    defer sink.close(io_mod.getIo());
+    var fds = [_]posix.pollfd{.{ .fd = sink.handle, .events = posix.POLL.OUT, .revents = 0 }};
+    try std.testing.expectEqual(Outcome.ready, try pollOnce(&fds, 1_000));
+    try std.testing.expectEqual(@as(@TypeOf(fds[0].revents), posix.POLL.OUT), fds[0].revents);
+}
+
+test "pollOnce reports room on an unwatchable open device beside a ready pipe" {
+    if (comptime builtin.target.os.tag == .wasi) return;
+    var ends: [2]posix.fd_t = undefined;
+    if (std.c.pipe(&ends) != 0) return error.PipeFailed;
+    defer for (ends) |fd| {
+        _ = std.c.close(fd);
+    };
+    try std.testing.expectEqual(@as(isize, 1), std.c.write(ends[1], "x", 1));
+    var sink = try openDevNull();
+    defer sink.close(io_mod.getIo());
+    var fds = [_]posix.pollfd{
+        .{ .fd = ends[0], .events = posix.POLL.IN, .revents = 0 },
+        .{ .fd = sink.handle, .events = posix.POLL.OUT, .revents = 0 },
+    };
+    try std.testing.expectEqual(Outcome.ready, try pollOnce(&fds, 1_000));
+    try std.testing.expect(fds[0].revents & posix.POLL.IN != 0);
+    try std.testing.expectEqual(@as(@TypeOf(fds[1].revents), posix.POLL.OUT), fds[1].revents);
+}
+
+test "pollOnce keeps POLLNVAL for a closed descriptor" {
+    if (comptime builtin.target.os.tag == .wasi) return;
+    var sink = try openDevNull();
+    const closed_fd = sink.handle;
+    sink.close(io_mod.getIo());
+    var fds = [_]posix.pollfd{.{ .fd = closed_fd, .events = posix.POLL.OUT, .revents = 0 }};
+    try std.testing.expectEqual(Outcome.ready, try pollOnce(&fds, 1_000));
+    try std.testing.expectEqual(@as(@TypeOf(fds[0].revents), posix.POLL.NVAL), fds[0].revents);
 }
