@@ -25,6 +25,12 @@ pub const ToolboxMenu = struct {
     /// conversation was last told the toolbox holds.
     entries_hash: u64 = 0,
     noted_hash: u64 = 0,
+    /// `toolbox.descriptionNoteHash` of the newest description note the
+    /// conversation holds, or 0 when its skills say what the menu says.
+    described_hash: u64 = 0,
+    /// The compaction count when the conversation was told the two above.
+    /// A later compaction's summary replaced the notes that told it (D103).
+    told_compactions: usize = 0,
 
     pub fn clear(self: *ToolboxMenu, alloc: Allocator) void {
         if (self.bytes) |buf| alloc.free(buf);
@@ -34,6 +40,63 @@ pub const ToolboxMenu = struct {
     pub fn get(self: *const ToolboxMenu) ?[]const u8 {
         return self.bytes;
     }
+
+    /// The notes a turn adds so the conversation knows what the toolbox
+    /// holds now and what its skills say now, given `entries` and
+    /// `compactions` compactions in the history: none for what the
+    /// conversation was told since its newest compaction. Records what the
+    /// notes tell. None for a conversation with no menu yet. Allocated in
+    /// `arena` (`tests/tla/toolbox/Toolbox.tla` Informed, DescribedNow,
+    /// DescNotedOnce).
+    pub fn notes(self: *ToolboxMenu, arena: Allocator, entries: []const toolbox.Entry, compactions: usize) Allocator.Error!Notes {
+        const menu = self.bytes orelse return .{};
+        if (self.told_compactions != compactions) {
+            self.noted_hash = self.entries_hash;
+            self.described_hash = 0;
+            self.told_compactions = compactions;
+        }
+        var result: Notes = .{};
+        const hash = toolbox.entriesHash(entries);
+        if (hash != self.noted_hash) {
+            self.noted_hash = hash;
+            result.change = try toolbox.renderChangeNote(arena, entries);
+        }
+        const changed = try toolbox.describedChanges(arena, menu, entries);
+        if (changed.len > 0 or self.described_hash != 0) {
+            const described = try toolbox.renderDescriptionNote(arena, changed);
+            const described_hash = toolbox.descriptionNoteHash(described);
+            if (described_hash != self.described_hash) {
+                self.described_hash = described_hash;
+                result.described = described;
+            }
+        }
+        return result;
+    }
+
+    /// After a compaction inside a turn, to `compactions` compactions: what
+    /// the notes the compaction kept told stands, and what the others told
+    /// went with the summary, so `notes` tells it again.
+    pub fn compacted(self: *ToolboxMenu, compactions: usize, kept: Kept) void {
+        if (!kept.change) self.noted_hash = self.entries_hash;
+        if (!kept.described) self.described_hash = 0;
+        self.told_compactions = compactions;
+    }
+
+    /// Which of a turn's toolbox notes a compaction kept.
+    pub const Kept = struct { change: bool, described: bool };
+
+    pub const Notes = struct {
+        /// What the toolbox holds now, when it is not what the conversation
+        /// was last told.
+        change: ?[]const u8 = null,
+        /// What the skills say now, when it is not what the conversation was
+        /// last told.
+        described: ?[]const u8 = null,
+
+        pub fn any(self: Notes) bool {
+            return self.change != null or self.described != null;
+        }
+    };
 
     /// Keeps `lead` and then `menu`, which `toolbox.renderBounded` keeps
     /// within the buffer, rendered from entries whose hash is `entries_hash`.
@@ -48,6 +111,7 @@ pub const ToolboxMenu = struct {
         self.bytes = buf;
         self.entries_hash = entries_hash;
         self.noted_hash = entries_hash;
+        self.described_hash = 0;
     }
 
     /// Keeps `text`, a lead and a menu as `get` returned them, listing
@@ -65,15 +129,38 @@ pub const ToolboxMenu = struct {
         self.bytes = buf;
         self.entries_hash = entries_hash;
         self.noted_hash = entries_hash;
+        self.described_hash = 0;
     }
 
     /// Applies what one saved turn recorded, with `compactions` compactions
-    /// in the history before it (D103).
+    /// in the history before it (D103). The turn's newest description note
+    /// is what the conversation was told of the skills: a turn after the
+    /// newest checkpoint holds the notes the compaction kept and none it cut
+    /// (D87), and a turn renders the same text for the same change, so the
+    /// note's own text is all a resume needs.
     fn restoreTurn(self: *ToolboxMenu, alloc: Allocator, execution: types.ExecutionMemory, compactions: usize) Allocator.Error!void {
         if (self.bytes == null) if (execution.toolbox_menu) |menu| try self.keepSaved(alloc, menu.text, menu.entries_hash);
+        if (self.bytes == null) return;
+        var index = execution.context_notes.len;
+        while (index > 0) {
+            index -= 1;
+            const text = execution.context_notes[index].text;
+            if (!toolbox.isDescriptionNote(text)) continue;
+            self.described_hash = toolbox.descriptionNoteHash(text);
+            break;
+        }
         const noted = execution.toolbox_noted orelse return;
-        // A note added before the newest compaction went with its summary.
-        if (self.bytes != null and noted.compaction_count >= compactions) self.noted_hash = noted.entries_hash;
+        // A change note added before the newest compaction went with its
+        // summary, unless the turn still holds one: the compaction kept it,
+        // or the turn added it again after the compaction. Every change note
+        // of a turn tells what `noted` does, since a turn reads the toolbox
+        // once.
+        if (noted.compaction_count >= compactions or holdsChangeNote(execution)) self.noted_hash = noted.entries_hash;
+    }
+
+    fn holdsChangeNote(execution: types.ExecutionMemory) bool {
+        for (execution.context_notes) |note| if (toolbox.isChangeNote(note.text)) return true;
+        return false;
     }
 };
 
@@ -254,10 +341,10 @@ pub const Agent = struct {
         // so the next turn takes the rules as they are now, not as a kept
         // turn saved them (D93).
         self.sent_rules.clear(alloc);
-        // The notes that told the conversation of toolbox changes may have
-        // gone with the turns, so the next request notes any difference
-        // from the menu again (`Toolbox.tla` Informed).
-        self.toolbox_menu.noted_hash = self.toolbox_menu.entries_hash;
+        // The toolbox notes that went with the turns are forgotten by the
+        // compaction count of the checkpoint that replaced them
+        // (`ToolboxMenu.notes`), so a note the compaction kept, or the turn
+        // added after it, stands (`Toolbox.tla` Compact).
     }
 
     /// Restores the rules `history` saved when this conversation holds none,
@@ -345,7 +432,8 @@ pub const Agent = struct {
             .interrupted => |entry| try self.toolbox_menu.restoreTurn(alloc, entry.execution, compactions),
         };
         if (attempt) |execution| try self.toolbox_menu.restoreTurn(alloc, execution, compactions);
-        if (self.toolbox_menu.bytes) |buf| debug_trace.logf("toolbox", "menu restored bytes={d} noted_changed={}", .{ buf.len, self.toolbox_menu.noted_hash != self.toolbox_menu.entries_hash });
+        self.toolbox_menu.told_compactions = compactions;
+        if (self.toolbox_menu.bytes) |buf| debug_trace.logf("toolbox", "menu restored bytes={d} noted_changed={} described={}", .{ buf.len, self.toolbox_menu.noted_hash != self.toolbox_menu.entries_hash, self.toolbox_menu.described_hash != 0 });
     }
 
     /// The menu a compaction of `history` keeps with its summary (D103): this
@@ -897,16 +985,24 @@ test "Agent keeps its toolbox menu when compaction drops the history and loses i
     const alloc = std.testing.allocator;
     var agent: Agent = .{};
     defer agent.deinit(alloc);
-    try agent.toolbox_menu.keep(alloc, "", "- review", 7);
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const entries = [_]toolbox.Entry{.{ .kind = .skill, .name = "review" }};
+    try agent.toolbox_menu.keep(alloc, "", "- review", toolbox.entriesHash(&entries));
     const menu = agent.toolbox_menu.get().?;
 
     agent.toolbox_menu.noted_hash = 11;
+    agent.toolbox_menu.described_hash = 13;
     agent.dropHistory(alloc);
     try std.testing.expectEqualStrings("- review", agent.toolbox_menu.get().?);
     // The slice a request took before the compaction still reads the menu.
     try std.testing.expectEqualStrings("- review", menu);
-    // What the dropped turns noted is forgotten: only the menu is known.
-    try std.testing.expectEqual(@as(u64, 7), agent.toolbox_menu.noted_hash);
+    // What the dropped turns noted is forgotten once the notes are decided
+    // with the new compaction count: only the menu is known, which is what
+    // the toolbox holds, so nothing is noted.
+    try std.testing.expect(!(try agent.toolbox_menu.notes(arena_state.allocator(), &entries, 1)).any());
+    try std.testing.expectEqual(toolbox.entriesHash(&entries), agent.toolbox_menu.noted_hash);
+    try std.testing.expectEqual(@as(u64, 0), agent.toolbox_menu.described_hash);
 
     agent.clearHistory(alloc);
     try std.testing.expectEqual(@as(?[]const u8, null), agent.toolbox_menu.get());
@@ -1155,6 +1251,60 @@ test "after a compaction the menu it saved is sent, and only the notes added aft
     defer kept_only.deinit(alloc);
     try kept_only.restoreToolboxMenu(alloc, arena, history[0..2], null);
     try std.testing.expectEqual(@as(u64, 7), kept_only.toolbox_menu.noted_hash);
+    try std.testing.expectEqual(@as(usize, 1), kept_only.toolbox_menu.told_compactions);
+}
+
+test "a resume counts the newest description note the turns after the newest compaction hold as told" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const older = toolbox.description_note_heading ++ "- release-notes: Write the notes for one release.\n";
+    const newer = toolbox.description_note_heading ++ "- release-notes: Write the notes for one version.\n";
+    var noted = [_]types.PersistedContextNote{
+        .{ .text = @constCast(older), .after_tool_step_count = 0 },
+        .{ .text = @constCast("An unrelated note."), .after_tool_step_count = 0 },
+    };
+    var newest = [_]types.PersistedContextNote{.{ .text = @constCast(newer), .after_tool_step_count = 0 }};
+    var back = [_]types.PersistedContextNote{.{ .text = @constCast(toolbox.description_note_back), .after_tool_step_count = 0 }};
+    const menu_turn = menuTurn(.{ .toolbox_menu = .{ .text = @constCast("- release-notes"), .entries_hash = 7 } });
+    const first_note = menuTurn(.{ .toolbox_noted = .{ .entries_hash = 7, .compaction_count = 0 }, .context_notes = &noted });
+    const second_note = menuTurn(.{ .toolbox_noted = .{ .entries_hash = 7, .compaction_count = 0 }, .context_notes = &newest });
+
+    var agent: Agent = .{};
+    defer agent.deinit(alloc);
+    try agent.restoreToolboxMenu(alloc, arena, &.{ menu_turn, first_note, second_note }, null);
+    try std.testing.expectEqual(toolbox.descriptionNoteHash(newer), agent.toolbox_menu.described_hash);
+
+    // A turn whose note says the words went back counts as the menu's words.
+    var went_back: Agent = .{};
+    defer went_back.deinit(alloc);
+    const back_turn = menuTurn(.{ .toolbox_noted = .{ .entries_hash = 7, .compaction_count = 0 }, .context_notes = &back });
+    try went_back.restoreToolboxMenu(alloc, arena, &.{ menu_turn, first_note, back_turn }, null);
+    try std.testing.expectEqual(@as(u64, 0), went_back.toolbox_menu.described_hash);
+
+    // A note in a turn before the newest compaction went with its summary.
+    const saved = "fx-compactor-v1\n{\"toolbox_menu\":{\"text\":\"- release-notes\",\"entries_hash\":7}}";
+    var compacted: Agent = .{};
+    defer compacted.deinit(alloc);
+    try compacted.restoreToolboxMenu(alloc, arena, &.{ menu_turn, second_note, checkpointTurn(saved, 1) }, null);
+    try std.testing.expectEqual(@as(u64, 0), compacted.toolbox_menu.described_hash);
+    // One in a turn after it, which the compaction kept, stands, though the
+    // turn saved it with the count from before: the compaction left out the
+    // notes it cut.
+    const kept_turn = menuTurn(.{ .toolbox_noted = .{ .entries_hash = 9, .compaction_count = 0 }, .context_notes = &newest });
+    compacted.toolbox_menu.clear(alloc);
+    try compacted.restoreToolboxMenu(alloc, arena, &.{ checkpointTurn(saved, 1), kept_turn }, null);
+    try std.testing.expectEqual(toolbox.descriptionNoteHash(newer), compacted.toolbox_menu.described_hash);
+    // Its change note's hash still counts only when saved after it.
+    try std.testing.expectEqual(@as(u64, 7), compacted.toolbox_menu.noted_hash);
+    // A turn after it that still holds a change note told the toolbox it
+    // saved, whatever count it saved.
+    var change = [_]types.PersistedContextNote{.{ .text = try toolbox.renderChangeNote(arena, &.{.{ .kind = .mcp_server, .name = "linear" }}), .after_tool_step_count = 0 }};
+    const change_turn = menuTurn(.{ .toolbox_noted = .{ .entries_hash = 9, .compaction_count = 0 }, .context_notes = &change });
+    compacted.toolbox_menu.clear(alloc);
+    try compacted.restoreToolboxMenu(alloc, arena, &.{ checkpointTurn(saved, 1), change_turn }, null);
+    try std.testing.expectEqual(@as(u64, 9), compacted.toolbox_menu.noted_hash);
 }
 
 test "a checkpoint that saved no menu leaves the next request to render one (D103)" {

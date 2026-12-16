@@ -13,6 +13,11 @@
 (* run, and resumes in a new process.                                      *)
 (* A search, whose result carries each tool's arguments, is an open here:  *)
 (* what it finds arrives at the end of the conversation too.               *)
+(* fx reads the skill's description when a turn starts, and someone may   *)
+(* have edited it since. The menu keeps the words it showed first, so a    *)
+(* request whose words differ from what the conversation was told ends     *)
+(* with a description note. fx remembers the note, as a resume reads it    *)
+(* back from the saved turn, and a compaction notes it again at once.      *)
 (*                                                                         *)
 (* Each request is recorded as fx sends it, so the rules can say that no   *)
 (* request ever changes what an earlier one sent: the cache never breaks.  *)
@@ -31,6 +36,22 @@
 (*                        conversation, so compaction strands a tool       *)
 (*   "hook_overrides_deny"  a hook's allow is checked before a configured  *)
 (*                        deny, so a call the deny covers runs             *)
+(*   "names_only_hash"    fx compares only names, as before descriptions   *)
+(*                        were noted, so a changed description is never    *)
+(*                        told                                             *)
+(*   "compact_keeps_desc_note"  after a compaction, fx counts the          *)
+(*                        description note the summary replaced as told    *)
+(*   "resume_forgets_desc_note"  a resume forgets the description note a   *)
+(*                        saved turn holds and notes the same words again  *)
+(*   "desc_rewrites_menu" a turn renders the menu with the description it  *)
+(*                        read                                             *)
+(*   "compact_forgets_kept_note"  after a compaction that kept the turn's  *)
+(*                        description note, fx forgets it told it, as fx   *)
+(*                        did before, and the next turn notes it again     *)
+(*   "resume_drops_kept_note"  a resume counts only the notes saved after *)
+(*                        the newest compaction, as it counts change       *)
+(*                        notes, so it drops a description note the        *)
+(*                        compaction kept and notes it again               *)
 (***************************************************************************)
 EXTENDS Naturals, Sequences
 
@@ -49,6 +70,13 @@ BaseTools == <<"builtins", "toolbox">>
 InitMenu == Entries
 Ids == 1..MaxIds
 None == 0
+
+\* The skill's description: the words the menu showed first, or other words.
+MenuDesc == 1
+Descs == {1, 2}
+\* What fx remembers the conversation was told about the description: the
+\* menu's words (NoDescNote), or a description note's.
+NoDescNote == 0
 
 \* The PreToolUse hook's answer for a call: none, allow, ask, or deny.
 HookAnswers == {"none", "allow", "ask", "deny"}
@@ -91,9 +119,14 @@ VARIABLES
     pending,    \* the run id in flight, or None
     pendingTool,
     nextId,
-    actions
+    actions,
+    desc,       \* the skill's description as fx read it when the turn started
+    menuDesc,   \* the description the menu shows
+    toldDesc,   \* what fx remembers it told: NoDescNote, or a note's words
+    turnNoted   \* the newest description note is this turn's own
 
-vars == <<tools, menu, conv, reqs, epoch, avail, executed, admitted, coveredRan, askFull, pending, pendingTool, nextId, actions>>
+vars == <<tools, menu, conv, reqs, epoch, avail, executed, admitted, coveredRan, askFull, pending, pendingTool, nextId, actions, desc, menuDesc, toldDesc, turnNoted>>
+descVars == <<desc, menuDesc, toldDesc, turnNoted>>
 
 TypeOK ==
     /\ epoch \in Nat
@@ -106,6 +139,10 @@ TypeOK ==
     /\ pendingTool \in Runnable \cup {"none"}
     /\ nextId \in 1..(MaxIds + 1)
     /\ actions \in 0..MaxActions
+    /\ desc \in Descs
+    /\ menuDesc \in Descs
+    /\ toldDesc \in Descs \cup {NoDescNote}
+    /\ turnNoted \in BOOLEAN
 
 Init ==
     /\ tools = BaseTools
@@ -122,17 +159,45 @@ Init ==
     /\ pendingTool = "none"
     /\ nextId = 1
     /\ actions = 0
+    /\ desc = MenuDesc
+    /\ menuDesc = MenuDesc
+    /\ toldDesc = NoDescNote
+    /\ turnNoted = FALSE
 
 Step == actions < MaxActions /\ actions' = actions + 1
 Idle == pending = None
 
 OpenedIn(e, c) == \E i \in DOMAIN c : c[i].k = "opened" /\ c[i].e = e
 
+\* The newest description note in c, at an index below `below`, or 0.
+NewestDescBelow(c, below) ==
+    LET notes == {i \in DOMAIN c : i < below /\ c[i].k = "desc"}
+    IN IF notes = {} THEN 0 ELSE CHOOSE i \in notes : \A j \in notes : j <= i
+
+\* What a description note says now: NoDescNote when the skill says what the
+\* menu shows, which a note says in words of its own after a note said other
+\* words; otherwise the words the skill has now.
+DescNow == IF desc = menuDesc THEN NoDescNote ELSE desc
+
+\* What the newest description note in c told, as a resume reads it from
+\* the saved turns after the newest compaction, which hold the notes it
+\* kept and none it cut (D87, D103). A note's `at` is the epoch it was
+\* added in.
+ToldIn(c) ==
+    LET i == NewestDescBelow(c, Len(c) + 1)
+    IN IF \/ i = 0
+          \/ c[i].d = menuDesc
+          \/ Bug = "resume_drops_kept_note" /\ c[i].at # epoch
+       THEN NoDescNote
+       ELSE c[i].d
+
 \* fx sends a request built from what it has now.
 Send ==
     /\ Step /\ Idle
-    /\ reqs' = Append(reqs, [tools |-> tools, menu |-> menu, conv |-> conv, epoch |-> epoch, avail |-> avail])
+    /\ reqs' = Append(reqs, [tools |-> tools, menu |-> menu, menuDesc |-> menuDesc, conv |-> conv,
+                             epoch |-> epoch, avail |-> avail, desc |-> desc])
     /\ UNCHANGED <<tools, menu, conv, epoch, avail, executed, admitted, coveredRan, askFull, pending, pendingTool, nextId>>
+    /\ UNCHANGED descVars
 
 \* toolbox {open: e}: the entry's text, or why it can't be opened, goes at
 \* the end of the conversation.
@@ -143,6 +208,7 @@ Open(e) ==
                          [k |-> IF avail[e] THEN "opened" ELSE "unavailable", e |-> e] >>
     /\ tools' = IF Bug = "append_tool" /\ e = "server" THEN Append(tools, "echo") ELSE tools
     /\ UNCHANGED <<menu, reqs, epoch, avail, executed, admitted, coveredRan, askFull, pending, pendingTool, nextId>>
+    /\ UNCHANGED descVars
 
 \* toolbox {run: t}, or a call of t by its own name: both take this path.
 \* hook is the PreToolUse answer, covered says a configured deny covers the call,
@@ -172,6 +238,7 @@ Run(t, hook, covered, full, src) ==
                                       allowed |-> allowed, avail |-> avail[Owner(t)]] >>
     /\ tools' = IF Bug = "append_tool" THEN Append(tools, t) ELSE tools
     /\ UNCHANGED <<menu, reqs, epoch, avail>>
+    /\ UNCHANGED descVars
 
 \* The real tool answered, and fx saves the result.
 Finish ==
@@ -181,6 +248,14 @@ Finish ==
     /\ pending' = None
     /\ pendingTool' = "none"
     /\ UNCHANGED <<tools, menu, reqs, epoch, avail, executed, admitted, coveredRan, askFull, nextId, actions>>
+    /\ UNCHANGED descVars
+
+\* What a new process knows of the description: the menu it restores, and
+\* the newest description note the saved turns hold (`ToldIn`).
+ResumeDesc(c) ==
+    /\ toldDesc' = IF Bug = "resume_forgets_desc_note" THEN NoDescNote ELSE ToldIn(c)
+    /\ turnNoted' = FALSE
+    /\ UNCHANGED <<desc, menuDesc>>
 
 \* fx dies while the real tool runs; the next process records the call as
 \* interrupted and never runs it again.
@@ -192,13 +267,31 @@ CrashAndResume ==
     /\ menu' = IF Bug = "menu_from_live" THEN {e \in Entries : avail[e]} ELSE menu
     /\ pending' = None
     /\ pendingTool' = "none"
+    /\ ResumeDesc(conv)
     /\ UNCHANGED <<tools, reqs, epoch, avail, admitted, coveredRan, askFull, nextId, actions>>
 
 \* A resume with nothing in flight rebuilds the tools and the menu.
 Resume ==
     /\ Step /\ Idle
     /\ menu' = IF Bug = "menu_from_live" THEN {e \in Entries : avail[e]} ELSE menu
+    /\ ResumeDesc(conv)
     /\ UNCHANGED <<tools, conv, reqs, epoch, avail, executed, admitted, coveredRan, askFull, pending, pendingTool, nextId>>
+
+\* A turn starts: fx reads the skill's description d, which someone may have
+\* edited since the last turn, and when its words differ from what fx last
+\* told, a description note follows the turn's message. Inside the turn fx
+\* goes on with what it read.
+TurnStart(d) ==
+    /\ Step /\ Idle
+    /\ LET shown == IF Bug = "desc_rewrites_menu" THEN d ELSE menuDesc
+           now == IF d = shown THEN NoDescNote ELSE d
+           noted == Bug # "names_only_hash" /\ now # toldDesc
+       IN /\ desc' = d
+          /\ menuDesc' = shown
+          /\ conv' = IF noted THEN conv \o << [k |-> "desc", d |-> d, at |-> epoch] >> ELSE conv
+          /\ toldDesc' = IF noted THEN now ELSE toldDesc
+          /\ turnNoted' = noted
+    /\ UNCHANGED <<tools, menu, reqs, epoch, avail, executed, admitted, coveredRan, askFull, pending, pendingTool, nextId>>
 
 \* A server or custom tool goes down or comes back. fx tells the model in a
 \* note at the end of the conversation.
@@ -210,20 +303,35 @@ CatalogChange(e) ==
                    THEN IF avail[e] THEN menu \ {e} ELSE menu \cup {e}
                    ELSE menu
     /\ UNCHANGED <<tools, reqs, epoch, executed, admitted, coveredRan, askFull, pending, pendingTool, nextId>>
+    /\ UNCHANGED descVars
 
 \* Compaction replaces the conversation with a summary. The conversation
-\* keeps its menu: compaction is not a new conversation. The notes went with
-\* the turns, so when the catalog differs from the menu, the next request
-\* notes what the toolbox holds now.
-Compact ==
+\* keeps its menu: compaction is not a new conversation. Compaction runs
+\* inside a turn: at its first request it keeps the turn's own description
+\* note (keep), and later in the turn it can fold it. The notes it folds
+\* went with the turns, so fx notes again at once what the toolbox holds
+\* now, when it differs from the menu, and what the skill says, when its
+\* words differ from the menu's, before the next request.
+CompactWith(keep) ==
     /\ Step /\ Idle
+    /\ keep => turnNoted
     /\ menu' = IF Bug = "compact_resets_menu" THEN {e \in Entries : avail[e]} ELSE menu
-    /\ conv' = << [k |-> "summary"] >> \o
-                IF Bug = "compact_forgets_notes" \/ \A e \in Entries : avail[e] = (e \in menu')
-                THEN << >>
-                ELSE << [k |-> "state", up |-> avail] >>
+    /\ LET renote == ~keep /\ Bug # "compact_keeps_desc_note" /\ DescNow # NoDescNote
+            kept == IF keep THEN << conv[NewestDescBelow(conv, Len(conv) + 1)] >> ELSE << >>
+        IN /\ conv' = << [k |-> "summary"] >> \o
+                      (IF Bug = "compact_forgets_notes" \/ \A e \in Entries : avail[e] = (e \in menu')
+                       THEN << >>
+                       ELSE << [k |-> "state", up |-> avail] >>) \o
+                      kept \o
+                      (IF renote THEN << [k |-> "desc", d |-> desc, at |-> epoch + 1] >> ELSE << >>)
+           /\ toldDesc' = IF keep
+                          THEN IF Bug = "compact_forgets_kept_note" THEN NoDescNote ELSE toldDesc
+                          ELSE IF Bug = "compact_keeps_desc_note" THEN toldDesc ELSE DescNow
+           /\ turnNoted' = (keep \/ renote)
     /\ epoch' = epoch + 1
-    /\ UNCHANGED <<tools, reqs, avail, executed, admitted, coveredRan, askFull, pending, pendingTool, nextId>>
+    /\ UNCHANGED <<tools, reqs, avail, executed, admitted, coveredRan, askFull, pending, pendingTool, nextId, desc, menuDesc>>
+
+Compact == \E keep \in BOOLEAN : CompactWith(keep)
 
 \* The run's bound is spent and nothing is in flight: the behavior ends.
 Done ==
@@ -239,6 +347,7 @@ Next ==
     \/ CrashAndResume
     \/ Resume
     \/ \E e \in Live : CatalogChange(e)
+    \/ \E d \in Descs : TurnStart(d)
     \/ Compact
     \/ Done
 
@@ -250,8 +359,9 @@ IsPrefix(s, t) == Len(s) <= Len(t) /\ SubSeq(t, 1, Len(s)) = s
 \* Every request sends the same tools: nothing is ever added to them.
 ToolsFixed == \A i \in DOMAIN reqs : reqs[i].tools = BaseTools
 
-\* Every request sends the same menu, whatever the catalog does.
-MenuFixed == \A i \in DOMAIN reqs : reqs[i].menu = InitMenu
+\* Every request sends the same menu, whatever the catalog and the skill's
+\* description do.
+MenuFixed == \A i \in DOMAIN reqs : reqs[i].menu = InitMenu /\ reqs[i].menuDesc = MenuDesc
 
 \* What request r tells the model about entry e: the newest note about it,
 \* else whether the menu lists it.
@@ -274,6 +384,28 @@ PrefixStable ==
             /\ reqs[i + 1].tools = reqs[i].tools
             /\ reqs[i + 1].menu = reqs[i].menu
             /\ IsPrefix(reqs[i].conv, reqs[i + 1].conv)
+
+\* The description request r tells the model: the newest description note's
+\* words, else the menu's.
+BelievedDesc(r) ==
+    LET i == NewestDescBelow(r.conv, Len(r.conv) + 1)
+    IN IF i = 0 THEN r.menuDesc ELSE r.conv[i].d
+
+\* Every request tells the model what the skill's description said when its
+\* turn started, across resumes and compactions too.
+DescribedNow == \A i \in DOMAIN reqs : BelievedDesc(reqs[i]) = reqs[i].desc
+
+\* Every description note says something the conversation did not already
+\* say: each change is noted once, a resume included. The first note after
+\* a summary may say what the summary's turns said: a turn the compaction
+\* kept, which the summary here leaves out, can hold the note it repeats.
+DescNotedOnce ==
+    \A i \in DOMAIN reqs : \A j \in DOMAIN reqs[i].conv :
+        LET c == reqs[i].conv
+            before == NewestDescBelow(c, j)
+        IN c[j].k = "desc" =>
+               IF before = 0 THEN c[1].k = "summary" \/ c[j].d # MenuDesc
+               ELSE c[j].d # c[before].d
 
 \* A run reaches the real tool only after its permission check allowed it.
 RunNeedsAdmission == \A id \in Ids : executed[id] > 0 => id \in admitted

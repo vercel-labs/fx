@@ -780,7 +780,7 @@ pub fn renderBounded(alloc: Allocator, entries: []const Entry, limits: Limits) A
         }
         alloc.free(menu);
         if (current.line_bytes > 0) {
-            current.line_bytes = if (current.line_bytes > 24) current.line_bytes / 2 else 0;
+            current.line_bytes = shorterLineBytes(current.line_bytes);
         } else current.per_kind /= 2;
     }
 }
@@ -845,25 +845,7 @@ fn renderTo(w: *std.Io.Writer, entries: []const Entry, limits: Limits) std.Io.Wr
             if (entry.kind != section.kind) continue;
             if (listed == limits.per_kind) break;
             listed += 1;
-            try w.writeAll("- ");
-            try model_context_encoding.writeScalar(w, entry.name);
-            if (entry.open_as) |key| {
-                try w.writeAll(" (open as ");
-                try model_context_encoding.writeScalar(w, key);
-                try w.writeByte(')');
-            }
-            if (entry.tool_count) |count| {
-                try w.print(" ({d} tool{s})", .{ count, if (count == 1) "" else "s" });
-            }
-            const line = if (entry.description_is_list)
-                cutLine(std.mem.trim(u8, entry.description, &std.ascii.whitespace), limits.line_bytes)
-            else
-                shortLine(entry.description, limits.line_bytes);
-            if (line.text.len > 0) {
-                try w.writeAll(": ");
-                try writeLine(w, line.text);
-                if (line.cut) try w.writeAll("…");
-            }
+            try writeEntryLine(w, entry, limits.line_bytes);
             try w.writeByte('\n');
         }
         if (total > listed) {
@@ -871,6 +853,41 @@ fn renderTo(w: *std.Io.Writer, entries: []const Entry, limits: Limits) std.Io.Wr
         }
     }
     try w.writeAll("</toolbox>\n");
+}
+
+/// Writes the start of `entry`'s menu line: its name, what to open it as,
+/// and its tool count.
+fn writeEntryHead(w: *std.Io.Writer, entry: Entry) std.Io.Writer.Error!void {
+    try w.writeAll("- ");
+    try model_context_encoding.writeScalar(w, entry.name);
+    if (entry.open_as) |key| {
+        try w.writeAll(" (open as ");
+        try model_context_encoding.writeScalar(w, key);
+        try w.writeByte(')');
+    }
+    if (entry.tool_count) |count| {
+        try w.print(" ({d} tool{s})", .{ count, if (count == 1) "" else "s" });
+    }
+}
+
+/// Writes `entry`'s menu line without its line break: its head and its
+/// short line within `line_bytes`.
+fn writeEntryLine(w: *std.Io.Writer, entry: Entry, line_bytes: usize) std.Io.Writer.Error!void {
+    try writeEntryHead(w, entry);
+    const line = if (entry.description_is_list)
+        cutLine(std.mem.trim(u8, entry.description, &std.ascii.whitespace), line_bytes)
+    else
+        shortLine(entry.description, line_bytes);
+    if (line.text.len > 0) {
+        try w.writeAll(": ");
+        try writeLine(w, line.text);
+        if (line.cut) try w.writeAll("…");
+    }
+}
+
+/// The next short line length `renderBounded` tries: half, then none.
+fn shorterLineBytes(line_bytes: usize) usize {
+    return if (line_bytes > 24) line_bytes / 2 else 0;
 }
 
 /// The longest change note, in bytes; past it, names are counted.
@@ -916,12 +933,20 @@ fn scalarBytes(value: []const u8) std.Io.Writer.Error!usize {
     return @intCast(counter.fullCount());
 }
 
+const change_note_empty = "The toolbox is now empty: nothing the toolbox menu above lists can be opened or run.\n";
+const change_note_heading = "The toolbox now holds something other than the toolbox menu above lists. This is what it holds now, by name; open any of them with toolbox:\n";
+
+/// Whether `text` is a change note (`renderChangeNote`).
+pub fn isChangeNote(text: []const u8) bool {
+    return std.mem.startsWith(u8, text, change_note_heading) or std.mem.eql(u8, text, change_note_empty);
+}
+
 fn renderChangeNoteTo(w: *std.Io.Writer, entries: []const Entry) std.Io.Writer.Error!void {
     if (entries.len == 0) {
-        try w.writeAll("The toolbox is now empty: nothing the toolbox menu above lists can be opened or run.\n");
+        try w.writeAll(change_note_empty);
         return;
     }
-    try w.writeAll("The toolbox now holds something other than the toolbox menu above lists. This is what it holds now, by name; open any of them with toolbox:\n");
+    try w.writeAll(change_note_heading);
     // Room for the opening, every section's title, and its count line.
     const budget = max_change_note_bytes - 512;
     var used: usize = 0;
@@ -943,6 +968,133 @@ fn renderChangeNoteTo(w: *std.Io.Writer, entries: []const Entry) std.Io.Writer.E
         if (total > listed) try w.print("{s}and {d} more: find them with toolbox search", .{ if (listed > 0) ", " else "", total - listed });
         try w.writeByte('\n');
     }
+}
+
+/// How the note for skills whose description changed opens
+/// (`renderDescriptionNote`).
+pub const description_note_heading = "These toolbox entries now say something other than the toolbox menu above:\n";
+
+/// The note for when each skill the menu describes says what the menu says
+/// again.
+pub const description_note_back = "Each toolbox entry now says what the toolbox menu above says about it.\n";
+
+/// The skills of `entries` that `menu`, a menu `render` wrote, describes in
+/// other words than it would now: the menu holds a line for the skill, and
+/// at no line length `renderBounded` tries is it the line written for the
+/// skill now. A skill the menu does not list, or lists by name alone, is left
+/// out, since the menu told nothing of what it does. In their order; the
+/// slice is allocated in `arena` and borrows the entries.
+pub fn describedChanges(arena: Allocator, menu: []const u8, entries: []const Entry) Allocator.Error![]const Entry {
+    const lines = skillLines(menu);
+    var changed: std.ArrayList(Entry) = .empty;
+    var line: std.Io.Writer.Allocating = .init(arena);
+    for (entries) |entry| {
+        if (entry.kind != .skill) continue;
+        if (try listsLine(&line, lines, entry)) continue;
+        line.clearRetainingCapacity();
+        writeEntryHead(&line.writer, entry) catch return error.OutOfMemory;
+        if (!holdsHead(lines, line.written())) continue;
+        try changed.append(arena, entry);
+    }
+    return changed.items;
+}
+
+/// The lines under the Skills title of `menu`, each with its line break, or
+/// "" when it lists no skill. A line in a menu never holds a line break of
+/// its own: names are encoded and descriptions keep one line.
+fn skillLines(menu: []const u8) []const u8 {
+    const title = "<toolbox>\nSkills\n";
+    const start = (std.mem.find(u8, menu, title) orelse return "") + title.len;
+    var end = start;
+    while (end < menu.len and std.mem.startsWith(u8, menu[end..], "- ")) {
+        end = if (std.mem.findScalarPos(u8, menu, end, '\n')) |line_end| line_end + 1 else menu.len;
+    }
+    return menu[start..end];
+}
+
+/// Whether `lines` holds the line written for `entry` at one of the line
+/// lengths `renderBounded` tries, names alone included. `scratch` holds the
+/// line.
+fn listsLine(scratch: *std.Io.Writer.Allocating, lines: []const u8, entry: Entry) Allocator.Error!bool {
+    var line_bytes = (Limits{}).line_bytes;
+    while (true) : (line_bytes = shorterLineBytes(line_bytes)) {
+        scratch.clearRetainingCapacity();
+        writeEntryLine(&scratch.writer, entry, line_bytes) catch return error.OutOfMemory;
+        scratch.writer.writeByte('\n') catch return error.OutOfMemory;
+        if (holdsLineStart(lines, scratch.written())) return true;
+        if (line_bytes == 0) return false;
+    }
+}
+
+/// Whether a line of `lines` starts with `start`, which ends in a line
+/// break.
+fn holdsLineStart(lines: []const u8, start: []const u8) bool {
+    var rest = lines;
+    while (rest.len > 0) {
+        if (std.mem.startsWith(u8, rest, start)) return true;
+        const line_end = std.mem.findScalar(u8, rest, '\n') orelse return false;
+        rest = rest[line_end + 1 ..];
+    }
+    return false;
+}
+
+/// Whether a line of `lines` is `head` and a description, or `head` alone.
+fn holdsHead(lines: []const u8, head: []const u8) bool {
+    var rest = lines;
+    while (rest.len > 0) {
+        if (std.mem.startsWith(u8, rest, head)) {
+            const after = rest[head.len..];
+            if (std.mem.startsWith(u8, after, ": ") or std.mem.startsWith(u8, after, "\n")) return true;
+        }
+        const line_end = std.mem.findScalar(u8, rest, '\n') orelse return false;
+        rest = rest[line_end + 1 ..];
+    }
+    return false;
+}
+
+/// The note, at the end of a conversation, for skills whose description
+/// differs from what the conversation's menu shows: the line `render`
+/// writes for each now, within `max_change_note_bytes`, or, when `changed` is
+/// empty, the note that each skill says what the menu says again. The menu
+/// itself stays as it was. The caller owns the result.
+pub fn renderDescriptionNote(alloc: Allocator, changed: []const Entry) Allocator.Error![]u8 {
+    if (changed.len == 0) return alloc.dupe(u8, description_note_back);
+    var out: std.Io.Writer.Allocating = .init(alloc);
+    defer out.deinit();
+    renderDescriptionNoteTo(&out.writer, changed) catch return error.OutOfMemory;
+    return out.toOwnedSlice();
+}
+
+fn renderDescriptionNoteTo(w: *std.Io.Writer, changed: []const Entry) std.Io.Writer.Error!void {
+    try w.writeAll(description_note_heading);
+    // Room for the heading and the line that counts the rest.
+    const budget = max_change_note_bytes - description_note_heading.len - 128;
+    var used: usize = 0;
+    for (changed, 0..) |entry, index| {
+        var counter: std.Io.Writer.Discarding = .init(&.{});
+        try writeEntryLine(&counter.writer, entry, (Limits{}).line_bytes);
+        const line_bytes: usize = @intCast(counter.fullCount() + 1);
+        if (used + line_bytes > budget) {
+            try w.print("- and {d} more: open them with toolbox to read what they say now\n", .{changed.len - index});
+            return;
+        }
+        try writeEntryLine(w, entry, (Limits{}).line_bytes);
+        try w.writeByte('\n');
+        used += line_bytes;
+    }
+}
+
+/// Whether `text` is a description note (`renderDescriptionNote`).
+pub fn isDescriptionNote(text: []const u8) bool {
+    return std.mem.startsWith(u8, text, description_note_heading) or std.mem.eql(u8, text, description_note_back);
+}
+
+/// What description note `note` told, as a hash; 0 for the note that each
+/// skill says what the menu says, which tells what the menu alone does.
+pub fn descriptionNoteHash(note: []const u8) u64 {
+    if (std.mem.eql(u8, note, description_note_back)) return 0;
+    const hash = std.hash.Wyhash.hash(0, note);
+    return if (hash == 0) 1 else hash;
 }
 
 /// Writes `text` with every run of whitespace as one space, encoded for the
@@ -1108,6 +1260,85 @@ test "the change note lists what the toolbox holds now and stays bounded" {
     try std.testing.expect(std.mem.startsWith(u8, empty, "The toolbox is now empty"));
 }
 
+test "a menu describes its own skills as they are, and a skill it describes in other words is found" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const entries = [_]Entry{
+        .{ .kind = .skill, .name = "review", .description = "Review a change against its tests and the project rules." },
+        .{ .kind = .skill, .name = "review-tool", .description = "Review a tool." },
+        .{ .kind = .skill, .name = "deploy", .description = "Deploy a release." },
+        .{ .kind = .mcp_server, .name = "linear", .description = "Issues." },
+    };
+    const menu = try render(arena, &entries, .{});
+    try std.testing.expectEqual(@as(usize, 0), (try describedChanges(arena, menu, &entries)).len);
+
+    // New words for deploy, an MCP server's new line, and a skill the menu
+    // never listed: only deploy is described otherwise.
+    var now = entries;
+    now[2].description = "Ship a release to the public download.";
+    now[3].description = "Issues and projects.";
+    const added = now ++ [_]Entry{.{ .kind = .skill, .name = "added", .description = "Added later." }};
+    const changed = try describedChanges(arena, menu, &added);
+    try std.testing.expectEqual(@as(usize, 1), changed.len);
+    try std.testing.expectEqualStrings("deploy", changed[0].name);
+
+    // A menu that had to cut its lines still describes the skills as they
+    // are, and words past its cut were never shown, so they are no change.
+    const cut = try renderBounded(arena, &entries, .{ .max_bytes = intro.len + mcp_call_hint.len + 150 });
+    try std.testing.expect(cut.shortened);
+    try std.testing.expectEqual(@as(usize, 0), (try describedChanges(arena, cut.menu, &entries)).len);
+    var past_cut = entries;
+    past_cut[0].description = "Review a change against its tests and nothing else.";
+    try std.testing.expectEqual(@as(usize, 0), (try describedChanges(arena, cut.menu, &past_cut)).len);
+    try std.testing.expectEqual(@as(usize, 1), (try describedChanges(arena, cut.menu, &now)).len);
+
+    // A menu that lists names alone told nothing of what a skill does.
+    const names = try render(arena, &entries, .{ .line_bytes = 0 });
+    try std.testing.expectEqual(@as(usize, 0), (try describedChanges(arena, names, &now)).len);
+
+    // A skill that shares its name is matched by what it opens as.
+    const shared = [_]Entry{
+        .{ .kind = .skill, .name = "review", .description = "Workspace review.", .open_as = "skill:13:0/review" },
+        .{ .kind = .skill, .name = "review", .description = "Managed review.", .open_as = "skill:13:1/review" },
+    };
+    const shared_menu = try render(arena, &shared, .{});
+    var shared_now = shared;
+    shared_now[1].description = "Managed review of one pull request.";
+    const shared_changed = try describedChanges(arena, shared_menu, &shared_now);
+    try std.testing.expectEqual(@as(usize, 1), shared_changed.len);
+    try std.testing.expectEqualStrings("skill:13:1/review", shared_changed[0].open_as.?);
+}
+
+test "the description note gives each changed skill's line now, stays bounded, and says when the words went back" {
+    const alloc = std.testing.allocator;
+    const note = try renderDescriptionNote(alloc, &.{.{ .kind = .skill, .name = "release-notes", .description = "Write the notes for one version from the merged pull requests. Then stop." }});
+    defer alloc.free(note);
+    try std.testing.expectEqualStrings(description_note_heading ++ "- release-notes: Write the notes for one version from the merged pull requests.\n", note);
+    try std.testing.expect(isDescriptionNote(note));
+    try std.testing.expect(descriptionNoteHash(note) != 0);
+
+    var many: [3000]Entry = undefined;
+    for (&many) |*entry| entry.* = .{ .kind = .skill, .name = "a-skill-with-a-long-name", .description = "A description that takes most of a short line, more or less." };
+    const long = try renderDescriptionNote(alloc, &many);
+    defer alloc.free(long);
+    try std.testing.expect(long.len <= max_change_note_bytes);
+    try std.testing.expect(std.mem.endsWith(u8, long, "more: open them with toolbox to read what they say now\n"));
+
+    // A name that escapes to six times its bytes still keeps the limit.
+    const name: [600]u8 = @splat(0x01);
+    const escaped = try renderDescriptionNote(alloc, &.{.{ .kind = .skill, .name = &name, .description = "x" }});
+    defer alloc.free(escaped);
+    try std.testing.expect(escaped.len <= max_change_note_bytes);
+
+    const back = try renderDescriptionNote(alloc, &.{});
+    defer alloc.free(back);
+    try std.testing.expectEqualStrings(description_note_back, back);
+    try std.testing.expect(isDescriptionNote(back));
+    try std.testing.expectEqual(@as(u64, 0), descriptionNoteHash(back));
+    try std.testing.expect(!isDescriptionNote("The toolbox now holds something other than the toolbox menu above lists."));
+}
+
 test "a skill that shares its name is listed with what to open it as" {
     const alloc = std.testing.allocator;
     const entries = [_]Entry{
@@ -1248,6 +1479,17 @@ fn fuzzMenu(_: void, smith: *std.testing.Smith) anyerror!void {
     const note = try renderChangeNote(std.testing.allocator, entries[0..count]);
     defer std.testing.allocator.free(note);
     try std.testing.expect(note.len <= max_change_note_bytes);
+    // A menu describes its own skills as they are, when each has a name of
+    // its own that no other skill's line starts with; whatever the entries,
+    // the description note keeps its limit.
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const full = try render(arena, entries[0..count], .{ .per_kind = entries.len });
+    const changes = try describedChanges(arena, full, entries[0..count]);
+    if (namesStandAlone(entries[0..count])) try std.testing.expectEqual(@as(usize, 0), changes.len);
+    const described = try renderDescriptionNote(arena, entries[0..count]);
+    try std.testing.expect(described.len <= max_change_note_bytes);
     if (count == 0) return try std.testing.expectEqual(@as(usize, 0), first.len);
     // One opening and one closing tag, whatever the entries say.
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, first, "<toolbox>"));
@@ -1255,6 +1497,21 @@ fn fuzzMenu(_: void, smith: *std.testing.Smith) anyerror!void {
     // Escaping at most multiplies each input byte by six. The fixed text is
     // the intro and, when the menu lists an MCP server, the `fx mcp call` hint.
     try std.testing.expect(first.len <= intro.len + mcp_call_hint.len + 256 + 8 * input.len);
+}
+
+/// Whether no two skills of `entries` share a name, and no name holds a colon
+/// or starts another skill's name, so a skill's line starts with no head but
+/// its own.
+fn namesStandAlone(entries: []const Entry) bool {
+    for (entries, 0..) |entry, index| {
+        if (entry.kind != .skill) continue;
+        if (std.mem.findScalar(u8, entry.name, ':') != null) return false;
+        for (entries[index + 1 ..]) |other| {
+            if (other.kind != .skill) continue;
+            if (std.mem.startsWith(u8, other.name, entry.name) or std.mem.startsWith(u8, entry.name, other.name)) return false;
+        }
+    }
+    return true;
 }
 
 test "the bounded menu keeps a limit smaller than its own text" {

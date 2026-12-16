@@ -9935,6 +9935,17 @@ const PreparedSkills = struct {
     explicit: ?*const skill_invocation.ExplicitPromptSection = null,
     /// Where the explicit section's note sits in the turn's messages (D95).
     explicit_note_index: ?usize = null,
+    /// What the turn's toolbox read, for a compaction inside the turn; null
+    /// when toolbox isn't advertised.
+    toolbox: ?ToolboxTurn = null,
+};
+
+/// The toolbox menu a turn sends and what the turn read for it: the entries,
+/// so a compaction inside the turn can tell the conversation again what the
+/// toolbox holds and what its skills say (`noteToolboxAfterCompaction`).
+const ToolboxTurn = struct {
+    menu: []const u8,
+    entries: []const toolbox.Entry,
 };
 
 /// Puts a named skill's text on the turn's own message: a context note at the
@@ -10046,12 +10057,12 @@ test "tracing shortened skill descriptions keeps a warning from the same catalog
     }
 }
 
-/// The toolbox menu for this request: the one this conversation sent first,
+/// The toolbox menu for this turn: the one this conversation sent first,
 /// saved with the turn that sent it so a resume sends it too, or, on its
 /// first request, one rendered from the visible skills, the configured MCP
 /// servers, and the built-in tools behind toolbox. Null when toolbox isn't
-/// advertised. The result lives in `agent`; what the turn keeps or notes
-/// goes in `finalization`, so every save of the turn records it (D103).
+/// advertised. The menu lives in `agent`; what the turn keeps or notes goes
+/// in `finalization`, so every save of the turn records it (D103).
 fn toolboxMenu(
     alloc: Allocator,
     arena: Allocator,
@@ -10063,7 +10074,7 @@ fn toolboxMenu(
     skill_section: ?*const skill_runtime.BoundedPromptSection,
     context_window: ?u32,
     turn_notes: *std.ArrayList(ChatMessage),
-) !?[]const u8 {
+) !?ToolboxTurn {
     const attempt = if (job.resumed.checkpoint) |checkpoint| checkpoint.execution else null;
     // A recovered turn keeps what its first attempt saved.
     if (attempt) |execution| {
@@ -10072,13 +10083,14 @@ fn toolboxMenu(
     }
     if (!toolbox.isAdvertised(config.advertised_tool_names)) return null;
     try agent.restoreToolboxMenu(alloc, arena, job.history, attempt);
-    // Once the conversation keeps its menu, each entry's kind and name are
-    // all a request needs: the change hash and the change note read only
-    // those, so the descriptions and the shared-name scan are skipped.
+    // Once the conversation keeps its menu, MCP servers and tools need only
+    // their kind and name, which the change note reads. Skills keep their
+    // lines, which the description note compares with the menu's.
     const kept = agent.toolbox_menu.get() != null;
     var entries: std.ArrayList(toolbox.Entry) = .empty;
-    const descriptions_limited = try appendSkillEntries(arena, &entries, skill_section, config.context_limits, kept);
-    if (descriptions_limited > 0) {
+    const descriptions_limited = try appendSkillEntries(arena, &entries, skill_section, config.context_limits);
+    // A kept menu shortens nothing again.
+    if (!kept and descriptions_limited > 0) {
         var notice: std.Io.Writer.Allocating = .init(arena);
         skill_runtime.writeDescriptionsShortened(&notice.writer, descriptions_limited, config.context_limits) catch return error.OutOfMemory;
         try pushSkillNotice(deps, notice.written(), notice.written().len);
@@ -10090,37 +10102,97 @@ fn toolboxMenu(
     }
     // A skipped skill is told where the skills are listed, as the catalog did.
     const lead = if (kept) "" else (try skill_runtime.discoveryWarningMarker(arena, config.skill_catalog.diagnostics)) orelse "";
+    const compactions = runtime_agent.compactionCount(job.history);
     const decided = try keptToolboxMenu(alloc, arena, &agent.toolbox_menu, entries.items, lead, .{
         .max_bytes = skill_runtime.skillListBudget(config.context_limits, context_window),
-    });
+    }, compactions);
     if (decided.shortened) {
         var notice: std.Io.Writer.Allocating = .init(arena);
         skill_runtime.writeListShortened(&notice.writer, config.context_limits, context_window) catch return error.OutOfMemory;
         try deps.pushContextNotice(notice.written());
     }
     if (!kept) finalization.saved_toolbox_menu = .{ .text = try arena.dupe(u8, decided.menu), .entries_hash = agent.toolbox_menu.entries_hash };
-    if (decided.note) |note| {
-        finalization.toolbox_noted = .{ .entries_hash = agent.toolbox_menu.noted_hash, .compaction_count = runtime_agent.compactionCount(job.history) };
-        // A note in the turn, saved with it, so the model learns of the
-        // change while the menu and everything earlier requests sent stay as
-        // they were (D93).
-        try turn_notes.append(arena, .{ .role = .system, .content = note, .context_note = true });
-        debug_trace.logf("toolbox", "change noted entries={d} bytes={d}", .{ entries.items.len, note.len });
+    // Notes in the turn, saved with it, so the model learns of the change
+    // while the menu and everything earlier requests sent stay as they were
+    // (D93).
+    var notes: [2]ChatMessage = undefined;
+    const count = toolboxNoteMessages(decided.notes, &notes);
+    try turn_notes.appendSlice(arena, notes[0..count]);
+    // Also a turn that adds no note saves what the conversation was told
+    // when it is not what the menu lists, so a resume knows it after a
+    // compaction inside the turn that kept the note or added it again.
+    if (count > 0 or agent.toolbox_menu.noted_hash != agent.toolbox_menu.entries_hash) {
+        recordToolboxNotes(finalization, &agent.toolbox_menu, decided.notes, entries.items.len, compactions);
     }
-    return decided.menu;
+    return .{ .menu = decided.menu, .entries = entries.items };
 }
 
-/// Adds the skills of `skill_section` to `entries` in discovery order, and
-/// returns how many descriptions `limits` cut. A kept menu needs only each
-/// entry's kind and name, so its descriptions and open-as locations are left
-/// out, but it lists the same skills as a new one, or the change hash would
-/// differ between the first request and the rest.
+/// The context notes for `notes`, in `out`: the change note, then the
+/// description note. Returns how many.
+fn toolboxNoteMessages(notes: runtime_agent.ToolboxMenu.Notes, out: *[2]ChatMessage) usize {
+    var count: usize = 0;
+    for ([_]?[]const u8{ notes.change, notes.described }) |note| {
+        const text = note orelse continue;
+        out[count] = .{ .role = .system, .content = text, .context_note = true };
+        count += 1;
+    }
+    return count;
+}
+
+/// Saves with the turn what the conversation was told the toolbox holds,
+/// with the compaction count then, so a resume knows it (D103).
+fn recordToolboxNotes(
+    finalization: *TurnFinalizationGuard,
+    menu: *const runtime_agent.ToolboxMenu,
+    notes: runtime_agent.ToolboxMenu.Notes,
+    entries: usize,
+    compactions: usize,
+) void {
+    finalization.toolbox_noted = .{ .entries_hash = menu.noted_hash, .compaction_count = compactions };
+    if (notes.change) |note| debug_trace.logf("toolbox", "change noted entries={d} bytes={d}", .{ entries, note.len });
+    if (notes.described) |note| debug_trace.logf("toolbox", "descriptions noted bytes={d} back={}", .{ note.len, menu.described_hash == 0 });
+}
+
+/// After a compaction inside the turn to `compactions` compactions, whose
+/// kept turn messages start at `cut`: what the turn's toolbox notes the
+/// compaction kept told stands; the rest went with the summary, so the notes
+/// the conversation needs now go where the kept messages start, before the
+/// next request (`tests/tla/toolbox/Toolbox.tla` Compact). They go after the
+/// turn's other notes, and the turn's saved `toolbox_noted` stays as the turn
+/// first wrote it, so every save of the turn only adds to what it wrote
+/// (D103); a resume reads the description notes the turn holds.
+fn noteToolboxAfterCompaction(
+    arena: Allocator,
+    agent: *runtime_agent.Agent,
+    turn: ToolboxTurn,
+    within_turn_suffix: *std.ArrayList(ChatMessage),
+    cut: usize,
+    compactions: usize,
+) Allocator.Error!void {
+    if (agent.toolbox_menu.get() == null) return;
+    var kept: runtime_agent.ToolboxMenu.Kept = .{ .change = false, .described = false };
+    for (within_turn_suffix.items[@min(cut, within_turn_suffix.items.len)..]) |message| {
+        if (!message.context_note) continue;
+        const content = message.content orelse continue;
+        if (toolbox.isChangeNote(content)) kept.change = true;
+        if (toolbox.isDescriptionNote(content)) kept.described = true;
+    }
+    agent.toolbox_menu.compacted(compactions, kept);
+    const notes = try agent.toolbox_menu.notes(arena, turn.entries, compactions);
+    var messages: [2]ChatMessage = undefined;
+    const count = toolboxNoteMessages(notes, &messages);
+    try insertBoundaryNotes(arena, within_turn_suffix, cut, messages[0..count]);
+    debug_trace.logf("toolbox", "after compaction={d} kept_change={} kept_described={} change={} described={}", .{ compactions, kept.change, kept.described, notes.change != null, notes.described != null });
+}
+
+/// Adds the skills of `skill_section` to `entries` in discovery order, with
+/// their lines as the menu shows them, and returns how many descriptions
+/// `limits` cut.
 fn appendSkillEntries(
     arena: Allocator,
     entries: *std.ArrayList(toolbox.Entry),
     skill_section: ?*const skill_runtime.BoundedPromptSection,
     limits: context_limits.Values,
-    kept: bool,
 ) !usize {
     const skills = if (skill_section) |section| section.locations.skills else &.{};
     var listed: std.ArrayList(skill_runtime.Skill) = .empty;
@@ -10130,10 +10202,6 @@ fn appendSkillEntries(
         // copies still share their name, so that name opens by location.
         if (skill_runtime.listsSameSkill(listed.items, skill)) continue;
         try listed.append(arena, skill);
-        if (kept) {
-            try entries.append(arena, .{ .kind = .skill, .name = skill.name });
-            continue;
-        }
         // A name two skills share opens by location, as the catalog has it.
         const shared = for (skills) |other| {
             if (other.path.ptr != skill.path.ptr and std.mem.eql(u8, other.name, skill.name)) break true;
@@ -10198,10 +10266,12 @@ test "only a new toolbox menu reads MCP tool names, and a kept one lists the sam
     try std.testing.expectEqual(toolbox.entriesHash(first.items), toolbox.entriesHash(kept.items));
 }
 
-/// The menu a request sends, and the note to push when the toolbox holds
-/// something other than the last request knew: the conversation's kept menu
-/// when it has one, so its bytes never change (`Toolbox.tla` MenuFixed),
-/// otherwise a new one rendered from `entries` and kept in `kept`.
+/// The menu a turn sends, and the notes it adds when the toolbox holds
+/// something other than the conversation was last told, or its skills say
+/// something other: the conversation's kept menu when it has one, so its
+/// bytes never change (`Toolbox.tla` MenuFixed), otherwise a new one rendered
+/// from `entries` and kept in `kept`. `compactions` is the history's
+/// compaction count.
 fn keptToolboxMenu(
     alloc: Allocator,
     arena: Allocator,
@@ -10209,18 +10279,15 @@ fn keptToolboxMenu(
     entries: []const toolbox.Entry,
     lead: []const u8,
     limits: toolbox.Limits,
-) !struct { menu: []const u8, note: ?[]const u8, shortened: bool = false } {
-    const hash = toolbox.entriesHash(entries);
-    if (kept.get()) |menu| {
-        if (hash == kept.noted_hash) return .{ .menu = menu, .note = null };
-        kept.noted_hash = hash;
-        return .{ .menu = menu, .note = try toolbox.renderChangeNote(arena, entries) };
-    }
+    compactions: usize,
+) !struct { menu: []const u8, notes: runtime_agent.ToolboxMenu.Notes = .{}, shortened: bool = false } {
+    if (kept.get()) |menu| return .{ .menu = menu, .notes = try kept.notes(arena, entries, compactions) };
     const bounded = try toolbox.renderBounded(arena, entries, limits);
-    try kept.keep(alloc, lead, bounded.menu, hash);
+    try kept.keep(alloc, lead, bounded.menu, toolbox.entriesHash(entries));
+    kept.told_compactions = compactions;
     debug_trace.logf("toolbox", "menu kept bytes={d} entries={d} shortened={}", .{ bounded.menu.len, entries.len, bounded.shortened });
     // Only a new menu is news: a kept one shortens nothing again.
-    return .{ .menu = kept.get().?, .note = null, .shortened = bounded.shortened };
+    return .{ .menu = kept.get().?, .shortened = bounded.shortened };
 }
 
 test "a toolbox change noted before a compaction is noted again after it, and the menu stays" {
@@ -10233,21 +10300,64 @@ test "a toolbox change noted before a compaction is noted again after it, and th
     const first = [_]toolbox.Entry{ .{ .kind = .mcp_server, .name = "fixture" }, .{ .kind = .mcp_server, .name = "outside" } };
     const now = first[0..1];
 
-    const sent = try keptToolboxMenu(alloc, arena, &agent.toolbox_menu, &first, "", .{});
+    const sent = try keptToolboxMenu(alloc, arena, &agent.toolbox_menu, &first, "", .{}, 0);
     const menu = try arena.dupe(u8, sent.menu);
-    try std.testing.expect((try keptToolboxMenu(alloc, arena, &agent.toolbox_menu, now, "", .{})).note != null);
-    try std.testing.expectEqual(@as(?[]const u8, null), (try keptToolboxMenu(alloc, arena, &agent.toolbox_menu, now, "", .{})).note);
+    try std.testing.expect((try keptToolboxMenu(alloc, arena, &agent.toolbox_menu, now, "", .{}, 0)).notes.change != null);
+    try std.testing.expect(!(try keptToolboxMenu(alloc, arena, &agent.toolbox_menu, now, "", .{}, 0)).notes.any());
 
-    // The compaction drops the turn that held the note.
+    // A compaction replaced the turn that held the note.
     agent.dropHistory(alloc);
-    const after = try keptToolboxMenu(alloc, arena, &agent.toolbox_menu, now, "", .{});
+    const after = try keptToolboxMenu(alloc, arena, &agent.toolbox_menu, now, "", .{}, 1);
     try std.testing.expectEqualStrings(menu, after.menu);
-    try std.testing.expect(std.mem.find(u8, after.note.?, "MCP servers: fixture") != null);
-    try std.testing.expectEqual(@as(?[]const u8, null), (try keptToolboxMenu(alloc, arena, &agent.toolbox_menu, now, "", .{})).note);
+    try std.testing.expect(std.mem.find(u8, after.notes.change.?, "MCP servers: fixture") != null);
+    try std.testing.expect(!(try keptToolboxMenu(alloc, arena, &agent.toolbox_menu, now, "", .{}, 1)).notes.any());
 
     // Nothing changed since the menu: a compaction adds no note.
     agent.dropHistory(alloc);
-    try std.testing.expectEqual(@as(?[]const u8, null), (try keptToolboxMenu(alloc, arena, &agent.toolbox_menu, &first, "", .{})).note);
+    try std.testing.expect(!(try keptToolboxMenu(alloc, arena, &agent.toolbox_menu, &first, "", .{}, 2)).notes.any());
+}
+
+test "a skill's new words are noted once, again after a compaction that folds the note, and never after one that keeps it" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var agent: runtime_agent.Agent = .{};
+    defer agent.deinit(alloc);
+    const first = [_]toolbox.Entry{
+        .{ .kind = .skill, .name = "release-notes", .description = "Write the notes for one release from the merged pull requests." },
+        .{ .kind = .mcp_server, .name = "linear" },
+    };
+    var reworded = first;
+    reworded[0].description = "Write the notes for one version from the merged pull requests.";
+
+    const sent = try keptToolboxMenu(alloc, arena, &agent.toolbox_menu, &first, "", .{}, 0);
+    const menu = try arena.dupe(u8, sent.menu);
+    const noted = try keptToolboxMenu(alloc, arena, &agent.toolbox_menu, &reworded, "", .{}, 0);
+    try std.testing.expectEqualStrings(menu, noted.menu);
+    try std.testing.expectEqual(@as(?[]const u8, null), noted.notes.change);
+    try std.testing.expectEqualStrings(
+        toolbox.description_note_heading ++ "- release-notes: Write the notes for one version from the merged pull requests.\n",
+        noted.notes.described.?,
+    );
+    try std.testing.expect(!(try keptToolboxMenu(alloc, arena, &agent.toolbox_menu, &reworded, "", .{}, 0)).notes.any());
+
+    // A compaction that kept the turn's note: what it told stands.
+    agent.toolbox_menu.compacted(1, .{ .change = false, .described = true });
+    try std.testing.expect(!(try agent.toolbox_menu.notes(arena, &reworded, 1)).any());
+
+    // One that folded it: the next notes tell it again, and the menu stays.
+    agent.toolbox_menu.compacted(2, .{ .change = false, .described = false });
+    const again = try keptToolboxMenu(alloc, arena, &agent.toolbox_menu, &reworded, "", .{}, 2);
+    try std.testing.expectEqualStrings(menu, again.menu);
+    try std.testing.expectEqualStrings(noted.notes.described.?, again.notes.described.?);
+
+    // Words that go back to the menu's are noted, once, and a compaction
+    // after that has nothing to tell.
+    const back = try keptToolboxMenu(alloc, arena, &agent.toolbox_menu, &first, "", .{}, 2);
+    try std.testing.expectEqualStrings(toolbox.description_note_back, back.notes.described.?);
+    try std.testing.expect(!(try keptToolboxMenu(alloc, arena, &agent.toolbox_menu, &first, "", .{}, 2)).notes.any());
+    try std.testing.expect(!(try keptToolboxMenu(alloc, arena, &agent.toolbox_menu, &first, "", .{}, 3)).notes.any());
 }
 
 test "the toolbox menu stays as first sent, and each change is noted once" {
@@ -10260,25 +10370,26 @@ test "the toolbox menu stays as first sent, and each change is noted once" {
     const first = [_]toolbox.Entry{.{ .kind = .skill, .name = "review", .description = "Review a change." }};
     const added = first ++ [_]toolbox.Entry{.{ .kind = .mcp_server, .name = "linear" }};
 
-    const sent = try keptToolboxMenu(alloc, arena, &kept, &first, "", .{});
-    try std.testing.expectEqual(@as(?[]const u8, null), sent.note);
+    const sent = try keptToolboxMenu(alloc, arena, &kept, &first, "", .{}, 0);
+    try std.testing.expect(!sent.notes.any());
     try std.testing.expect(std.mem.find(u8, sent.menu, "- review") != null);
     const menu = try arena.dupe(u8, sent.menu);
 
     // A server added later leaves the menu's bytes alone and is noted.
-    const changed = try keptToolboxMenu(alloc, arena, &kept, &added, "", .{});
+    const changed = try keptToolboxMenu(alloc, arena, &kept, &added, "", .{}, 0);
     try std.testing.expectEqualStrings(menu, changed.menu);
-    try std.testing.expect(std.mem.find(u8, changed.note.?, "MCP servers: linear") != null);
+    try std.testing.expect(std.mem.find(u8, changed.notes.change.?, "MCP servers: linear") != null);
+    try std.testing.expectEqual(@as(?[]const u8, null), changed.notes.described);
 
     // The same change isn't noted twice.
-    const again = try keptToolboxMenu(alloc, arena, &kept, &added, "", .{});
+    const again = try keptToolboxMenu(alloc, arena, &kept, &added, "", .{}, 0);
     try std.testing.expectEqualStrings(menu, again.menu);
-    try std.testing.expectEqual(@as(?[]const u8, null), again.note);
+    try std.testing.expect(!again.notes.any());
 
     // Going back is a change too, and the menu still doesn't move.
-    const back = try keptToolboxMenu(alloc, arena, &kept, &first, "", .{});
+    const back = try keptToolboxMenu(alloc, arena, &kept, &first, "", .{}, 0);
     try std.testing.expectEqualStrings(menu, back.menu);
-    try std.testing.expect(back.note != null);
+    try std.testing.expect(back.notes.change != null);
 }
 
 test "the toolbox menu lists a skill copied into two folders once" {
@@ -10296,7 +10407,7 @@ test "the toolbox menu lists a skill copied into two folders once" {
     defer section.deinit(alloc);
 
     var entries: std.ArrayList(toolbox.Entry) = .empty;
-    _ = try appendSkillEntries(arena, &entries, &section, .{}, false);
+    _ = try appendSkillEntries(arena, &entries, &section, .{});
 
     // The identical copy from the lower-precedence folder is left out; the
     // copy with its own description stays.
@@ -10310,12 +10421,8 @@ test "the toolbox menu lists a skill copied into two folders once" {
     // The listed copy still opens by the location the catalog gives it.
     const resolved = try section.locations.resolve(arena, entries.items[0].open_as.?);
     try std.testing.expectEqualStrings("/workspace/.agents/skills/review", resolved);
-
-    // A conversation that keeps its menu lists the same skills, so the change
-    // hash doesn't differ between its first request and the rest.
-    var kept_entries: std.ArrayList(toolbox.Entry) = .empty;
-    _ = try appendSkillEntries(arena, &kept_entries, &section, .{}, true);
-    try std.testing.expectEqual(toolbox.entriesHash(entries.items), toolbox.entriesHash(kept_entries.items));
+    // The menu describes these skills as they are.
+    try std.testing.expectEqual(@as(usize, 0), (try toolbox.describedChanges(arena, menu, entries.items)).len);
 }
 
 test "an unconfigured skill description is cut to the catalog's 200 characters in the menu" {
@@ -10331,7 +10438,7 @@ test "an unconfigured skill description is cut to the catalog's 200 characters i
     defer section.deinit(alloc);
 
     var entries: std.ArrayList(toolbox.Entry) = .empty;
-    const limited = try appendSkillEntries(arena, &entries, &section, .{}, false);
+    const limited = try appendSkillEntries(arena, &entries, &section, .{});
     try std.testing.expectEqual(@as(usize, 1), limited);
     try std.testing.expectEqual(@as(usize, context_limits.catalog_skill_description_characters), entries.items[0].description.len);
     try std.testing.expectEqualStrings("Fits as it is.", entries.items[1].description);
@@ -10345,7 +10452,7 @@ test "an unconfigured skill description is cut to the catalog's 200 characters i
     var configured: context_limits.Values = .{};
     configured.skill_description_bytes = .{ .value = .{ .bytes = 50 }, .source = .user_workspace };
     var configured_entries: std.ArrayList(toolbox.Entry) = .empty;
-    try std.testing.expectEqual(@as(usize, 1), try appendSkillEntries(arena, &configured_entries, &section, configured, false));
+    try std.testing.expectEqual(@as(usize, 1), try appendSkillEntries(arena, &configured_entries, &section, configured));
     try std.testing.expectEqual(@as(usize, 50), configured_entries.items[0].description.len);
 }
 
@@ -10631,12 +10738,12 @@ fn processQueuedPromptInner(
         }
     }
     agent.restoreRequestTokenCalibration(job.history, try model_provider.routeKey(arena, job.provider, job.model));
-    const toolbox_menu = try toolboxMenu(lifecycle.outcome_allocator, arena, deps, config, agent, job, finalization, if (skill_section) |*section| section else null, request_capabilities.context_window, &within_turn_suffix);
+    const toolbox_turn = try toolboxMenu(lifecycle.outcome_allocator, arena, deps, config, agent, job, finalization, if (skill_section) |*section| section else null, request_capabilities.context_window, &within_turn_suffix);
     // A resumed conversation sends the rules its instructions held (D93).
     const rules_attempt = if (job.resumed.checkpoint) |checkpoint| checkpoint.execution else null;
     try agent.restoreSentRules(lifecycle.outcome_allocator, job.history, rules_attempt, config.workspace_root);
     const stable_inputs: StableInputs = .{
-        .catalog = toolbox_menu orelse if (skill_section) |section| section.text else null,
+        .catalog = if (toolbox_turn) |turn| turn.menu else if (skill_section) |section| section.text else null,
         .session_context = turn_hooks.sessionContext(arena),
     };
     try appendStablePromptContext(lifecycle.outcome_allocator, arena, deps, config, agent, job.context_snapshot.rule_stamps, stable_inputs, &stable_prefix);
@@ -10756,6 +10863,7 @@ fn processQueuedPromptInner(
             .catalog = if (skill_section) |*section| section else null,
             .explicit = if (explicit_section) |*section| section else null,
             .explicit_note_index = explicit_note_index,
+            .toolbox = toolbox_turn,
         },
         request_capabilities,
         finalization,
@@ -13622,6 +13730,7 @@ fn processQueuedPromptLoop(
                         const next_history = try arena.alloc(HistoryTurn, outcome.retained_history.len + 1);
                         next_history[0] = .{ .compacted_summary = outcome.checkpoint };
                         @memcpy(next_history[1..], outcome.retained_history);
+                        if (skills.toolbox) |toolbox_turn| try noteToolboxAfterCompaction(arena, agent, toolbox_turn, &within_turn_suffix, compacted_suffix_len, runtime_agent.compactionCount(next_history));
                         // The rest of the turn sends the checkpoint as every
                         // later turn will: a provider's block to the model that
                         // wrote it, fx's text otherwise, then the kept turns.
