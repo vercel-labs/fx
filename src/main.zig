@@ -2047,9 +2047,11 @@ const App = struct {
         try InputSubmitRuntime.resumePromptAfterAuth(self, agent, max_prompt_history);
     }
 
+    /// Opens the sign-in `agent`'s wait needs. Only a sign-in that opened
+    /// is `agent`'s: one that opened none leaves the picker on screen, and
+    /// whose it is, as they were.
     pub fn beginRecoverySignIn(self: *App, agent: *agents.Agent) !void {
-        AgentsAppRuntime.noteSignInTarget(self, agent);
-        try AuthAppRuntime.beginRecoverySignIn(self, agent);
+        if (try AuthAppRuntime.beginRecoverySignIn(self, agent)) AgentsAppRuntime.noteSignInTarget(self, agent);
     }
 
     pub fn closeRecoverySignInForStoredLogin(self: *App, source: credentials.Source) !void {
@@ -2065,7 +2067,7 @@ const App = struct {
     }
 
     pub fn applyAuthPickerChoice(self: *App, agent: *agents.Agent, choice: auth_runtime.Choice) !void {
-        try AuthAppRuntime.applyPickerChoice(self, agent, choice);
+        try AuthAppRuntime.applyPickerChoice(self, self.signInAgentFor(agent), choice);
     }
 
     pub fn selectCredentialSource(self: *App, source: credentials.Source) !bool {
@@ -4716,9 +4718,9 @@ const App = struct {
             RenderAppRuntime.requestActiveSurfaceFrame(self, .footer);
         }
         if (comptime host_profile.native_auth or host_profile.js_host_auth) {
-            try AuthAppRuntime.collectProviderPreparationFacts(self, self.screenAgent());
+            try AuthAppRuntime.collectProviderPreparationFacts(self, self.signInAgentFor(self.screenAgent()));
             try AuthAppRuntime.collectSourceInventoryFacts(self, self.screenAgent());
-            try AuthAppRuntime.collectSignInFacts(self, self.screenAgent());
+            try AuthAppRuntime.collectSignInFacts(self, self.signInAgentFor(self.screenAgent()));
         }
         if (comptime host_profile.native_auth) {
             try AuthAppRuntime.collectApiKeySaveFacts(self, self.screenAgent());
@@ -4926,6 +4928,18 @@ const App = struct {
     /// other than an expired sign-in, hidden or on screen.
     pub fn agentWaitsForAnswer(self: *App, agent: *const agents.Agent) bool {
         return AgentsAppRuntime.agentWaitsForAnswer(self, agent);
+    }
+
+    /// Whether the open sign-in is the one a view opened for a subagent's
+    /// wait, which shows over any turn on screen.
+    pub fn signInShowsForSubagent(self: *const App) bool {
+        return AgentsAppRuntime.viewSignInHoldsItem(self);
+    }
+
+    /// The agent the open sign-in acts for: the subagent a view opened it
+    /// for, or `screen_agent`.
+    pub fn signInAgentFor(self: *App, screen_agent: *agents.Agent) *agents.Agent {
+        return AgentsAppRuntime.signInAgent(self, screen_agent);
     }
 
     /// `agent`'s fast mode, and the setter the model picker uses so a
@@ -22503,6 +22517,156 @@ test "a subagent's card covers a sign-in main opened, and stays back while the s
     try std.testing.expect(app.main_agent.wait_card_prompt.isActive());
 }
 
+test "a card's Sign in that opens no sign-in leaves the card over main's picker, and main's sign-in that opens none keeps the subagent's" {
+    const alloc = std.testing.allocator;
+    var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(io_mod.getIo());
+    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+    defer app.shell.deinit(alloc);
+    defer app.pacer.deinit(alloc);
+    defer app.input_runtime.deinit(alloc);
+    defer App.AgentsAppRuntime.deinitChildren(&app);
+    defer app.instances.agents_menu.deinit(alloc);
+    defer app.auth.closePicker(alloc);
+    const payer = try addTestChildAgent(&app, "payer-id");
+    payer.name = try alloc.dupe(u8, "payer");
+    defer for ([_]*agents.Agent{ &app.main_agent, &payer.agent }) |agent| {
+        agent.approval_prompt.deinit(alloc);
+        agent.question_prompt.deinit(alloc);
+    };
+    // Main's own picker is open, and the card covers it.
+    app.auth.picker_active = true;
+    testLiveWait(&app, payer, testWaitStatus(.rejected, "The provider rejected this request \u{b7} press Esc"));
+    App.AgentsAppRuntime.lendPrompt(&app);
+    try std.testing.expect(app.main_agent.wait_card_prompt.isActive());
+
+    // The login in use takes no sign-in, so the card's Sign in opens none.
+    // The open picker is still main's, and the card comes back over it.
+    try std.testing.expect(try App.AgentsAppRuntime.answerWaitCard(&app, .sign_in));
+    try std.testing.expectEqual(@as(?*agents.Agent, null), app.sign_in_target);
+    App.AgentsAppRuntime.settleLentWaitCard(&app);
+    App.AgentsAppRuntime.lendPrompt(&app);
+    try std.testing.expect(app.main_agent.wait_card_prompt.isActive());
+
+    // The open sign-in is the subagent's, and main's own sign-in opens none:
+    // the open one stays the subagent's, so no card covers it.
+    App.AgentsAppRuntime.noteSignInTarget(&app, &payer.agent);
+    try app.beginRecoverySignIn(&app.main_agent);
+    try std.testing.expectEqual(@as(?*agents.Agent, &payer.agent), app.sign_in_target);
+}
+
+test "the sign-in a view opens for a subagent shows over main's running turn, and Esc closes it and leaves that turn running" {
+    const alloc = std.testing.allocator;
+    var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(io_mod.getIo());
+    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+    defer app.shell.deinit(alloc);
+    defer app.pacer.deinit(alloc);
+    defer app.input_runtime.deinit(alloc);
+    defer app.auth.deinit(alloc);
+    defer App.AgentsAppRuntime.deinitChildren(&app);
+    defer app.instances.agents_menu.deinit(alloc);
+    defer {
+        app.main_agent.approval_prompt.deinit(alloc);
+        app.main_agent.question_prompt.deinit(alloc);
+    }
+    app.rebindAfterInit(&app.main_agent);
+    const signer = try addTestChildAgent(&app, "signer-id");
+    signer.name = try alloc.dupe(u8, "signer");
+    const composer_menu = @import("core/app/composer_menu.zig");
+    const menus = composer_menu.Menus(App);
+
+    // Main's turn runs, as while it waits for the subagent, and the card's
+    // Sign in opened the sign-in for that subagent's wait.
+    app.main_agent.stream.active = true;
+    app.auth.openPicker(alloc);
+    App.AgentsAppRuntime.noteSignInTarget(&app, &signer.agent);
+    try std.testing.expectEqual(composer_menu.SignInPicker.Place.menu_block, menus.signInPlace(&app, &app.main_agent));
+    // Its choices act for the subagent, not for main's turn.
+    try std.testing.expectEqual(&signer.agent, app.signInAgentFor(&app.main_agent));
+
+    // Esc closes that sign-in only: main's turn is not armed to stop.
+    try sendTerminalBytes(&app, "\x1b[27u");
+    try std.testing.expect(!app.auth.pickerView().active);
+    try std.testing.expect(!app.input_runtime.gestures.escapeInterruptArmed());
+    try std.testing.expect(app.main_agent.stream.active);
+
+    // A sign-in main opens for itself still waits unseen under its running
+    // turn, which keeps its credential, and acts for main.
+    App.AgentsAppRuntime.settleSignInTarget(&app);
+    app.auth.openPicker(alloc);
+    try std.testing.expectEqual(composer_menu.SignInPicker.Place.hidden, menus.signInPlace(&app, &app.main_agent));
+    try std.testing.expectEqual(&app.main_agent, app.signInAgentFor(&app.main_agent));
+}
+
+test "on a subagent's own screen, Esc on the sign-in for its wait closes it and ends that wait, as for any turn that waits for a sign-in" {
+    const alloc = std.testing.allocator;
+    var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(io_mod.getIo());
+    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+    defer app.shell.deinit(alloc);
+    defer app.pacer.deinit(alloc);
+    defer app.input_runtime.deinit(alloc);
+    defer app.auth.deinit(alloc);
+    defer App.AgentsAppRuntime.deinitChildren(&app);
+    defer app.instances.agents_menu.deinit(alloc);
+    app.rebindAfterInit(&app.main_agent);
+    const expired = try addTestChildAgent(&app, "expired-id");
+    expired.name = try alloc.dupe(u8, "expired");
+    defer for ([_]*agents.Agent{ &app.main_agent, &expired.agent }) |agent| {
+        agent.approval_prompt.deinit(alloc);
+        agent.question_prompt.deinit(alloc);
+    };
+
+    // The subagent's login expired, it is on screen, and fx opened the
+    // sign-in for its wait.
+    testLiveWait(&app, expired, testWaitStatus(.sign_in, "Sign-in expired \u{b7} press Esc"));
+    try App.AgentsAppRuntime.show(&app, expired);
+    defer App.AgentsAppRuntime.show(&app, null) catch {}; // Test cleanup; the checks already ran.
+    expired.agent.stream.active = true;
+    app.auth.openPicker(alloc);
+    App.AgentsAppRuntime.noteSignInTarget(&app, &expired.agent);
+
+    try sendTerminalBytes(&app, "\x1b[27u");
+
+    try std.testing.expect(!app.auth.pickerView().active);
+    try std.testing.expect(expired.agent.worker.worker_cancel_requested.load(.seq_cst));
+}
+
+test "a subagent that closes while the view's sign-in serves its wait lets go of that sign-in" {
+    const alloc = std.testing.allocator;
+    var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(io_mod.getIo());
+    var app = closingAppForTest(alloc, sink);
+    defer deinitClosingApp(&app);
+    defer app.auth.closePicker(alloc);
+    const signer = try addTestChildAgent(&app, "signer");
+    app.auth.picker_active = true;
+    App.AgentsAppRuntime.noteSignInTarget(&app, &signer.agent);
+
+    // Its parent's `close` leaves its id with the parent's host. Only the
+    // fields that path reads are set.
+    var parent_host: subagent_tool_host.Runtime = undefined;
+    parent_host.alloc = alloc;
+    parent_host.admission_mutex = .init;
+    parent_host.closed_unseen = .empty;
+    parent_host.closed_waiting = .init(false);
+    defer {
+        for (parent_host.closed_unseen.items) |id| alloc.free(id);
+        parent_host.closed_unseen.deinit(alloc);
+    }
+    try parent_host.closed_unseen.append(alloc, try alloc.dupe(u8, signer.id));
+    parent_host.closed_waiting.store(true, .release);
+    app.main_agent.session_persistence.subagent_host = &parent_host;
+    defer app.main_agent.session_persistence.subagent_host = null;
+
+    try std.testing.expect(try App.AgentsAppRuntime.dropClosedSubagents(&app));
+
+    // The sign-in stays open, and it is no longer a subagent's.
+    try std.testing.expect(app.auth.pickerView().active);
+    try std.testing.expectEqual(@as(?*agents.Agent, null), app.sign_in_target);
+}
+
 test "Ctrl+X while a key saves takes the key line out before the agent list sets the draft aside, so Esc on the list or a switch from it keeps no key line" {
     const alloc = std.testing.allocator;
     const Exit = enum { escape, switch_to_reviewer };
@@ -24064,6 +24228,36 @@ test "wait card: the Enter after Change model reaches the /model picker the card
     app.wait_card_enter_guard.arm();
     const without_picker = App.InputAppRuntime.dropEnterAfterCardAnswer(&app, &app.main_agent, '\r');
     try std.testing.expectEqual(true, without_picker);
+}
+
+test "wait card: the Enter after Sign in reaches the sign-in picker or the key field the card opened" {
+    const alloc = std.testing.allocator;
+    const Opened = enum { sign_in_picker, key_field };
+    for (std.enums.values(Opened)) |opened| {
+        errdefer std.debug.print("opened={t}\n", .{opened});
+        var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+        defer sink.close(io_mod.getIo());
+        var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+        defer app.shell.deinit(alloc);
+        defer app.pacer.deinit(alloc);
+        defer app.input_runtime.deinit(alloc);
+        defer app.auth.deinit(alloc);
+        app.rebindAfterInit(&app.main_agent);
+
+        // The card's Sign in opened it: the Enter that answers there, such
+        // as the team pick after the browser sign-in, is its own.
+        switch (opened) {
+            .sign_in_picker => app.auth.openPicker(alloc),
+            .key_field => app.auth.openApiKeyPickerInline(alloc),
+        }
+        app.wait_card_enter_guard.arm();
+        try std.testing.expectEqual(false, App.InputAppRuntime.dropEnterAfterCardAnswer(&app, &app.main_agent, '\r'));
+
+        // With it closed, the same Enter is the draft's, and stays dropped.
+        app.auth.closePicker(alloc);
+        app.wait_card_enter_guard.arm();
+        try std.testing.expectEqual(true, App.InputAppRuntime.dropEnterAfterCardAnswer(&app, &app.main_agent, '\r'));
+    }
 }
 
 test "wait card: a draft survives the Change model picker, through the pick and through a close" {
