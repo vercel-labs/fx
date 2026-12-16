@@ -66,6 +66,25 @@ pub const CommandResult = union(enum) {
     }
 };
 
+/// How an install that runs off the input loop stops: once `cancel` is set,
+/// or at `deadline_ms` on the awake clock. `copy_mutex` lets one install at a
+/// time copy into the skills folder, and an install that was cancelled while
+/// it waited for it copies nothing.
+pub const InstallStop = struct {
+    cancel: ?*const std.atomic.Value(bool) = null,
+    deadline_ms: ?i64 = null,
+    copy_mutex: ?*std.Io.Mutex = null,
+};
+
+/// Runs an install off the input loop. It reads no app state: only the
+/// skills folder and the command's source and filter, which it borrows.
+pub const InstallFn = *const fn (
+    alloc: Allocator,
+    skills_dir: []const u8,
+    install: InstallCommand,
+    stop: InstallStop,
+) anyerror!CommandResult;
+
 pub const ParseCommandFn = *const fn (rest: []const u8) Command;
 pub const ExecuteCommandFn = *const fn (
     alloc: Allocator,
@@ -77,6 +96,9 @@ pub const ExecuteCommandFn = *const fn (
 pub const Provider = struct {
     parse_command_fn: ParseCommandFn,
     execute_command_fn: ExecuteCommandFn,
+    /// The install a `/skills install` job runs. Without it, the command
+    /// runs the install through `execute_command_fn`.
+    install_fn: ?InstallFn = null,
 
     pub fn parseCommand(self: Provider, rest: []const u8) Command {
         return self.parse_command_fn(rest);

@@ -116,15 +116,15 @@ fn check_json_depth(text: []const u8) Error!void {
     if (json_depth.exceeds(text)) return error.JsonTooDeep;
 }
 
-/// Takes ownership of `body` and returns the caller-owned copy with
-/// `credential` masked, as `redact_error_detail` masks it: the detail reaches
-/// the turn, its events, and the saved session, so a server that quotes the
-/// request's own key back must not put it there. With no credential, returns
-/// `body` itself.
+/// Takes ownership of `body`, wipes it, and returns the caller-owned copy
+/// that `redact_error_detail` makes, with `credential` masked when there is
+/// one: the detail reaches the turn, its events, and the saved session, so a
+/// server that quotes a key back must not put it there. A host-managed
+/// request holds no credential, and its body is masked all the same.
 pub fn redactOwnedErrorBody(alloc: Allocator, body: []u8, credential: ?[]const u8) Allocator.Error![]u8 {
-    const secret = credential orelse return body;
     defer secret_wipe.zeroAndFree(alloc, body);
-    return redact_error_detail(alloc, body, &.{secret});
+    var slot: [1][]const u8 = undefined;
+    return redact_error_detail(alloc, body, secretList(&slot, credential));
 }
 
 /// Masks `credential` in the provider failure detail that `completion` owns,
@@ -140,11 +140,6 @@ pub fn redactCompletionFailureDetail(alloc: Allocator, completion: *types.ModelC
 
 test "an owned error body loses the credential it quotes, and stays bounded" {
     const alloc = std.testing.allocator;
-    const raw = try alloc.dupe(u8, "refused secret-token");
-    const kept = try redactOwnedErrorBody(alloc, raw, null);
-    defer alloc.free(kept);
-    try std.testing.expectEqual(raw.ptr, kept.ptr);
-
     const echoed = try alloc.dupe(u8, "{\"error\":{\"message\":\"refused secret-token\"}}");
     const masked = try redactOwnedErrorBody(alloc, echoed, "secret-token");
     defer alloc.free(masked);
@@ -161,6 +156,26 @@ test "an owned error body loses the credential it quotes, and stays bounded" {
     const empty = try redactOwnedErrorBody(alloc, try alloc.dupe(u8, ""), "");
     defer alloc.free(empty);
     try std.testing.expectEqualStrings("", empty);
+}
+
+test "an owned error body with no credential still loses every known token shape, and stays bounded" {
+    // A host-managed request holds no credential, and its refusal can quote
+    // tokens JSON-escaped in any field.
+    const alloc = std.testing.allocator;
+    const quoting = "{\"detail\":\"rejected \\u0076ck_HostCustomLeak01234567890 and 1\\/\\/0gHostCustomRefresh0123456789abcde\"}";
+    const masked = try redactOwnedErrorBody(alloc, try alloc.dupe(u8, quoting), null);
+    defer alloc.free(masked);
+    try std.testing.expectEqualStrings("{\"detail\":\"rejected [redacted] and [redacted]\"}", masked);
+
+    const plain = try redactOwnedErrorBody(alloc, try alloc.dupe(u8, "refused AIzaSyHostCustomLeak0123456789abcdefghij"), null);
+    defer alloc.free(plain);
+    try std.testing.expectEqualStrings("refused [redacted]", plain);
+
+    const huge = try alloc.alloc(u8, 1 << 20);
+    @memset(huge, 'x');
+    const bounded = try redactOwnedErrorBody(alloc, huge, null);
+    defer alloc.free(bounded);
+    try std.testing.expect(bounded.len < 128);
 }
 
 /// The longest provider error detail fx decodes and masks; a longer one
@@ -886,20 +901,39 @@ const ReasoningPart = struct {
     bytes: std.ArrayList(u8) = .empty,
 };
 
+const ToolEvent = union(enum) {
+    started: struct {
+        index: usize,
+        has_valid_args: bool = false,
+    },
+    input_delta: struct {
+        index: usize,
+        start: usize,
+        len: usize,
+    },
+    input_progress: struct {
+        index: usize,
+    },
+};
+
 const Deltas = struct {
     content: ?[]const u8 = null,
     /// This chunk holds the reply's first reasoning text or detail.
     reasoning_started: bool = false,
     reasoning: [2]?[]const u8 = @splat(null),
+    tool_events: []const ToolEvent = &.{},
 };
 
 const Tool = struct {
     id: ?[]u8 = null,
+    /// The id emitted on `tool_started` / `tool_input_progress` before `finish`.
+    live_id: ?[]u8 = null,
     name: std.ArrayList(u8) = .empty,
     arguments: std.ArrayList(u8) = .empty,
 
     fn deinit(self: *Tool, alloc: Allocator) void {
         if (self.id) |id| alloc.free(id);
+        if (self.live_id) |id| alloc.free(id);
         self.name.deinit(alloc);
         self.arguments.deinit(alloc);
     }
@@ -916,7 +950,13 @@ pub const Reducer = struct {
     choice: types.ToolChoice,
     requested_model: []const u8,
     call_ids: tool_call_ids.ReplyIds,
+    /// Tool names advertised on this request (owned by `call_ids.arena`), used
+    /// to avoid emitting a premature `tool_started` for a split or ambiguous
+    /// `function.name` prefix before the full name arrives.
+    advertised_names: []const []const u8 = &.{},
     tools: std.ArrayList(Tool) = .empty,
+    pending_tool_events: std.ArrayList(ToolEvent) = .empty,
+    next_live_id: usize = 1,
     content: std.ArrayList(u8) = .empty,
     generation_id: ?[]u8 = null,
     response_model: ?[]u8 = null,
@@ -943,13 +983,39 @@ pub const Reducer = struct {
         // The reply answers a request `build_request` already let through, so
         // an effort it carries was declared.
         try validate_request(request, true);
-        return .{ .alloc = alloc, .limits = limits, .choice = request.tool_choice, .requested_model = request.model, .call_ids = try tool_call_ids.ReplyIds.init(alloc, .{ .messages = request.messages, .current_turn_messages = request.current_turn_messages }) };
+        var call_ids = try tool_call_ids.ReplyIds.init(alloc, .{ .messages = request.messages, .current_turn_messages = request.current_turn_messages });
+        errdefer call_ids.deinit();
+        const advertised_names = try collect_advertised_names(call_ids.arena.allocator(), request);
+        return .{
+            .alloc = alloc,
+            .limits = limits,
+            .choice = request.tool_choice,
+            .requested_model = request.model,
+            .call_ids = call_ids,
+            .advertised_names = advertised_names,
+        };
+    }
+
+    fn collect_advertised_names(arena: Allocator, request: stream_provider.RequestData) Allocator.Error![]const []const u8 {
+        var names: std.ArrayList([]const u8) = .empty;
+        for (request.tools.advertised_names) |name| try append_unique_name(arena, &names, name);
+        for (request.tools.advertised_functions) |func| try append_unique_name(arena, &names, func.name);
+        for (request.tools.additional_functions) |func| try append_unique_name(arena, &names, func.name);
+        for (request.tools.selected_dynamic) |func| try append_unique_name(arena, &names, func.name);
+        if (request.vision_mode != .unavailable) try append_unique_name(arena, &names, "vision");
+        return names.items;
+    }
+
+    fn append_unique_name(arena: Allocator, names: *std.ArrayList([]const u8), name: []const u8) Allocator.Error!void {
+        if (name.len == 0 or function_tools.contains_name(names.items, name)) return;
+        try names.append(arena, try arena.dupe(u8, name));
     }
 
     pub fn deinit(self: *Reducer) void {
         self.call_ids.deinit();
         for (self.tools.items) |*tool| tool.deinit(self.alloc);
         self.tools.deinit(self.alloc);
+        self.pending_tool_events.deinit(self.alloc);
         self.content.deinit(self.alloc);
         for (&self.reasoning) |*part| part.bytes.deinit(self.alloc);
         self.reasoning_details.bytes.deinit(self.alloc);
@@ -962,6 +1028,7 @@ pub const Reducer = struct {
     /// storage, not parsed JSON, until the next mutation or deinit. JSON-only
     /// callers must also bound framing wire; consume_stream includes comments.
     pub fn accept(self: *Reducer, data: []const u8, cancelled: bool) Error!Deltas {
+        self.pending_tool_events.clearRetainingCapacity();
         errdefer self.phase = .closed;
         if (cancelled) return error.Cancelled;
         if (self.phase == .closed or self.phase == .done) return error.StreamClosed;
@@ -1050,11 +1117,20 @@ pub const Reducer = struct {
             const reason = try string(value);
             self.finish_reason = if (std.mem.eql(u8, reason, "stop")) .stop else if (std.mem.eql(u8, reason, "tool_calls")) .tool_calls else if (std.mem.eql(u8, reason, "length")) .length else if (std.mem.eql(u8, reason, "content_filter")) .content_filter else return error.InvalidFinishReason;
             self.phase = .finished;
+            // No later tool deltas can arrive after finish_reason; flush any
+            // deferred ambiguous or unadvertised tool starts now before [DONE].
+            for (self.tools.items, 0..) |tool, index| {
+                if (tool.live_id != null or tool.name.items.len == 0) continue;
+                if (function_tools.validate_name(tool.name.items)) |_| {
+                    try self.emit_tool_start(index, 0, 0);
+                } else |_| {}
+            }
         }
         return .{
             .content = if (self.content.items.len > content_start) self.content.items[content_start..] else null,
             .reasoning_started = reasoning_started,
             .reasoning = reasoning_delta,
+            .tool_events = self.pending_tool_events.items,
         };
     }
 
@@ -1157,6 +1233,14 @@ pub const Reducer = struct {
 
     /// Gives every call the id it keeps in fx (`tool_call_ids.ReplyIds`).
     fn assign_tool_ids(self: *Reducer) Error!void {
+        // Reserve every synthesized live id that will become a call's
+        // `provisional_id`, so a late wire id on another call cannot take it
+        // as a final id and collide during reconciliation.
+        for (self.tools.items) |tool| {
+            const live = tool.live_id orelse continue;
+            if (tool.id) |source| if (std.mem.eql(u8, source, live)) continue;
+            try self.call_ids.keep(live);
+        }
         for (self.tools.items) |*tool| {
             if (try self.call_ids.sameCallAgain(tool.id, tool.name.items, tool.arguments.items)) continue;
             const id = try self.call_ids.assign(tool.id);
@@ -1164,6 +1248,81 @@ pub const Reducer = struct {
             const owned = try self.alloc.dupe(u8, id);
             if (tool.id) |source| self.alloc.free(source);
             tool.id = owned;
+        }
+    }
+
+    const AdvertisedMatch = enum {
+        none,
+        prefix_only,
+        ambiguous_exact,
+        unambiguous_exact,
+    };
+
+    fn match_advertised_name(self: *const Reducer, name: []const u8) AdvertisedMatch {
+        var exact = false;
+        var has_longer_prefix = false;
+        for (self.advertised_names) |candidate| {
+            if (std.mem.eql(u8, candidate, name)) {
+                exact = true;
+            } else if (candidate.len > name.len and std.mem.startsWith(u8, candidate, name)) {
+                has_longer_prefix = true;
+            }
+        }
+        if (exact) return if (has_longer_prefix) .ambiguous_exact else .unambiguous_exact;
+        return if (has_longer_prefix) .prefix_only else .none;
+    }
+
+    fn live_id_claimed_in_reply(self: *const Reducer, candidate: []const u8, skip_index: ?usize) bool {
+        for (self.tools.items, 0..) |tool, i| {
+            if (skip_index != null and i == skip_index.?) continue;
+            if (tool.live_id) |live| if (std.mem.eql(u8, live, candidate)) return true;
+            if (tool.id) |id| if (std.mem.eql(u8, id, candidate)) return true;
+        }
+        return false;
+    }
+
+    fn live_id_used(self: *const Reducer, candidate: []const u8, skip_index: ?usize) bool {
+        if (self.call_ids.taken.contains(candidate)) return true;
+        return self.live_id_claimed_in_reply(candidate, skip_index);
+    }
+
+    fn assign_live_id(self: *Reducer, tool_index: usize, has_valid_args: bool) Error!void {
+        const tool = &self.tools.items[tool_index];
+        if (tool.id) |source| {
+            const usable_id = types.ConversationIdentity.invalidReason(source) == null and
+                !types.ConversationIdentity.isBlank(source);
+            const can_reuse_source = usable_id and (!self.live_id_used(source, tool_index) or
+                (has_valid_args and
+                    !self.live_id_claimed_in_reply(source, tool_index) and
+                    try self.call_ids.isEarlierCall(self.alloc, source, tool.name.items, tool.arguments.items)));
+            if (can_reuse_source) {
+                tool.live_id = try self.alloc.dupe(u8, source);
+                return;
+            }
+        }
+        var buffer: [64]u8 = undefined;
+        while (true) {
+            const candidate = std.mem.print(&buffer, "fx_stream_{d}", .{self.next_live_id}) catch unreachable;
+            self.next_live_id += 1;
+            if (!self.live_id_used(candidate, null)) {
+                tool.live_id = try self.alloc.dupe(u8, candidate);
+                return;
+            }
+        }
+    }
+
+    fn emit_tool_start(self: *Reducer, index: usize, args_start: usize, args_len: usize) Error!void {
+        const tool = &self.tools.items[index];
+        const has_valid_args = tool.arguments.items.len > 0 and
+            !json_depth.exceeds(tool.arguments.items) and
+            (try types.ToolArgumentIntegrity.classifyFunctionInput(self.alloc, tool.arguments.items)) == .valid;
+        try self.assign_live_id(index, has_valid_args);
+        try self.pending_tool_events.append(self.alloc, .{ .started = .{ .index = index, .has_valid_args = has_valid_args } });
+        if (args_len > 0) {
+            try self.pending_tool_events.append(self.alloc, .{ .input_delta = .{ .index = index, .start = args_start, .len = args_len } });
+        }
+        if (!has_valid_args and tool.arguments.items.len > 0) {
+            try self.pending_tool_events.append(self.alloc, .{ .input_progress = .{ .index = index } });
         }
     }
 
@@ -1182,13 +1341,40 @@ pub const Reducer = struct {
             const tool = &self.tools.items[index];
             if (non_null(delta, "type")) |kind| if (!std.mem.eql(u8, try string(kind), "function")) return error.InvalidChunk;
             try self.accept_tool_id(tool, non_null(delta, "id"));
+            const args_start = tool.arguments.items.len;
+            var name_fragment_len: usize = 0;
             if (non_null(delta, "function")) |function_value| {
                 const function = try object(function_value);
                 if (non_null(function, "name")) |name_value| {
                     const fragment = try string(name_value);
+                    name_fragment_len = fragment.len;
                     try append_bounded(self.alloc, &tool.name, fragment, @min(max_name_bytes, self.limits.identity_bytes), error.IdentityTooLarge);
                 }
                 if (non_null(function, "arguments")) |arguments| try append_bounded(self.alloc, &tool.arguments, try string(arguments), self.limits.arguments_bytes, error.ArgumentsTooLarge);
+            }
+            const args_len = tool.arguments.items.len - args_start;
+            if (tool.live_id == null) {
+                // Only emit mid-stream once `function.name` is an exact advertised tool:
+                // immediately when unambiguous, or on an arguments-only follow-up when
+                // another advertised tool extends it. Incomplete prefixes and unadvertised
+                // names never emit speculatively and flush only at `finish_reason`.
+                const name_stable = switch (self.match_advertised_name(tool.name.items)) {
+                    .unambiguous_exact => true,
+                    .ambiguous_exact => name_fragment_len == 0 and args_len > 0,
+                    .prefix_only, .none => false,
+                };
+                if (tool.name.items.len > 0 and name_stable) {
+                    if (function_tools.validate_name(tool.name.items)) |_| {
+                        try self.emit_tool_start(index, args_start, args_len);
+                        continue;
+                    } else |_| {}
+                }
+                if (args_len > 0) {
+                    try self.pending_tool_events.append(self.alloc, .{ .input_delta = .{ .index = index, .start = args_start, .len = args_len } });
+                }
+            } else if (args_len > 0) {
+                try self.pending_tool_events.append(self.alloc, .{ .input_delta = .{ .index = index, .start = args_start, .len = args_len } });
+                try self.pending_tool_events.append(self.alloc, .{ .input_progress = .{ .index = index } });
             }
         }
     }
@@ -1291,11 +1477,7 @@ pub const Reducer = struct {
         errdefer if (provider_state) |state| self.alloc.free(state);
         var calls: std.ArrayList(types.ToolCall) = .empty;
         errdefer {
-            for (calls.items) |call| {
-                self.alloc.free(call.id);
-                self.alloc.free(call.name);
-                self.alloc.free(call.arguments_json);
-            }
+            for (calls.items) |call| types.freeToolCall(self.alloc, call);
             calls.deinit(self.alloc);
         }
         for (self.tools.items) |*tool| {
@@ -1308,7 +1490,16 @@ pub const Reducer = struct {
             errdefer self.alloc.free(name);
             const arguments = try tool.arguments.toOwnedSlice(self.alloc);
             errdefer self.alloc.free(arguments);
-            try calls.append(self.alloc, .{ .id = id, .name = name, .arguments_json = arguments });
+            const provisional_id: ?[]u8 = if (tool.live_id) |live| blk: {
+                tool.live_id = null;
+                if (std.mem.eql(u8, live, id)) {
+                    self.alloc.free(live);
+                    break :blk null;
+                }
+                break :blk live;
+            } else null;
+            errdefer if (provisional_id) |pid| self.alloc.free(pid);
+            try calls.append(self.alloc, .{ .id = id, .name = name, .arguments_json = arguments, .provisional_id = provisional_id });
         }
         const content = if (self.content.items.len != 0) try self.content.toOwnedSlice(self.alloc) else null;
         errdefer if (content) |text| self.alloc.free(text);
@@ -1432,6 +1623,31 @@ pub fn consume_stream(alloc: Allocator, source: *std.Io.Reader, request: stream_
             if (deltas.content) |text| {
                 if (cancel_flag.load(.seq_cst)) return error.Cancelled;
                 sink.emit(.{ .content_delta = text });
+            }
+            for (deltas.tool_events) |event| {
+                if (cancel_flag.load(.seq_cst)) return error.Cancelled;
+                switch (event) {
+                    .started => |started| {
+                        const tool = &reducer.tools.items[started.index];
+                        sink.emit(.{ .tool_started = .{
+                            .id = tool.live_id.?,
+                            .name = tool.name.items,
+                            .arguments_json = if (started.has_valid_args) tool.arguments.items else null,
+                            .early_request = true,
+                        } });
+                    },
+                    .input_delta => |delta| {
+                        const tool = &reducer.tools.items[delta.index];
+                        sink.emit(.{ .tool_input_delta = tool.arguments.items[delta.start .. delta.start + delta.len] });
+                    },
+                    .input_progress => |progress_event| {
+                        const tool = &reducer.tools.items[progress_event.index];
+                        sink.emit(.{ .tool_input_progress = .{
+                            .id = tool.live_id.?,
+                            .arguments = tool.arguments.items,
+                        } });
+                    },
+                }
             }
         }
         if (reducer.phase == .done) return reducer.finish(cancel_flag.load(.seq_cst));
@@ -3649,4 +3865,201 @@ test "chat completions prose resembling a call stays prose and cancellation afte
     try test_accept(&cancelled, test_stop);
     try test_accept(&cancelled, "[DONE]");
     try std.testing.expectError(error.Cancelled, cancelled.finish(true));
+}
+
+test "chat completions reports each identifiable tool request once before finish" {
+    const alloc = std.testing.allocator;
+    const Sink = struct {
+        alloc: Allocator,
+        started: std.ArrayList(u8) = .empty,
+        progress: std.ArrayList(u8) = .empty,
+        input_bytes: usize = 0,
+
+        fn deinit(self: *@This()) void {
+            self.started.deinit(self.alloc);
+            self.progress.deinit(self.alloc);
+        }
+
+        fn emit(raw: *anyopaque, event: stream_provider.Event) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            switch (event) {
+                .tool_started => |tool| {
+                    std.debug.assert(tool.early_request);
+                    self.started.print(self.alloc, "{s}:{s}:{s};", .{ tool.id, tool.name, tool.arguments_json orelse "" }) catch @panic("test oom");
+                },
+                .tool_input_delta => |delta| self.input_bytes += delta.len,
+                .tool_input_progress => |p| self.progress.print(self.alloc, "{s}={s};", .{ p.id, p.arguments }) catch @panic("test oom"),
+                else => {},
+            }
+        }
+    };
+
+    var request = test_tool_request();
+    request.tools.additional_functions = &.{
+        .{ .name = "write_file", .description = "Write file." },
+        .{ .name = "grep_files", .description = "Grep files." },
+    };
+    const earlier = [_]types.ToolCall{.{ .id = "dup", .name = "read_file", .arguments_json = "{\"path\":\"old.txt\"}" }};
+    request.messages = &.{
+        .{ .role = .user, .content = "hi" },
+        .{ .role = .assistant, .tool_calls = &earlier },
+        .{ .role = .tool, .tool_call_id = "dup", .tool_name = "read_file", .content = "old" },
+    };
+
+    const wire =
+        // Call 0: complete call in one delta.
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"type\":\"function\",\"function\":{\"name\":\"write_file\",\"arguments\":\"{\\\"path\\\":\\\"a.txt\\\"}\"}}]}}]}\n\n" ++
+        // Call 1: start without arguments, then partial argument deltas.
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":1,\"id\":\"c2\",\"type\":\"function\",\"function\":{\"name\":\"read_file\",\"arguments\":\"\"}}]}}]}\n\n" ++
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":1,\"function\":{\"arguments\":\"{\\\"path\\\":\"}}]}}]}\n\n" ++
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":1,\"function\":{\"arguments\":\"\\\"b.txt\\\"}\"}}]}}]}\n\n" ++
+        // Call 2: repeats earlier call id+name+args (sameCallAgain) as a complete call: reuses canonical id without same-turn collision.
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":2,\"id\":\"dup\",\"type\":\"function\",\"function\":{\"name\":\"read_file\",\"arguments\":\"{\\\"path\\\":\\\"old.txt\\\"}\"}}]}}]}\n\n" ++
+        // Call 3: second repeat of `dup` in the same reply gets synthesized live id and reconciles to fx_call_1.
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":3,\"id\":\"dup\",\"type\":\"function\",\"function\":{\"name\":\"read_file\",\"arguments\":\"{\\\"path\\\":\\\"old.txt\\\"}\"}}]}}]}\n\n" ++
+        // Call 4: arrives without name first, then receives name in next chunk.
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":4,\"id\":\"c4\",\"type\":\"function\",\"function\":{\"arguments\":\"{\\\"pattern\\\":\\\"x\\\"}\"}}]}}]}\n\n" ++
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":4,\"function\":{\"name\":\"grep_files\"}}]}}]}\n\n" ++
+        "data: " ++ test_tools_finish ++ "\n\n" ++
+        "data: [DONE]\n\n";
+
+    var sink: Sink = .{ .alloc = alloc };
+    defer sink.deinit();
+    var source = std.Io.Reader.fixed(wire);
+    const cancelled = std.atomic.Value(bool).init(false);
+    var result = try consume_stream(alloc, &source, request, .{}, .{ .context = &sink, .emit_fn = Sink.emit }, &cancelled, null);
+    defer result.deinit(alloc);
+
+    try std.testing.expectEqualStrings(
+        "c1:write_file:{\"path\":\"a.txt\"};c2:read_file:;dup:read_file:{\"path\":\"old.txt\"};fx_stream_1:read_file:{\"path\":\"old.txt\"};c4:grep_files:{\"pattern\":\"x\"};",
+        sink.started.items,
+    );
+    try std.testing.expectEqualStrings(
+        "c2={\"path\":;c2={\"path\":\"b.txt\"};",
+        sink.progress.items,
+    );
+    try std.testing.expect(sink.input_bytes > 0);
+    const calls = result.completed.completion.tool_calls;
+    try std.testing.expectEqual(@as(usize, 5), calls.len);
+    try std.testing.expectEqualStrings("c1", calls[0].id);
+    try std.testing.expect(calls[0].provisional_id == null);
+    try std.testing.expectEqualStrings("c2", calls[1].id);
+    try std.testing.expect(calls[1].provisional_id == null);
+    try std.testing.expectEqualStrings("dup", calls[2].id);
+    try std.testing.expect(calls[2].provisional_id == null);
+    try std.testing.expectEqualStrings("fx_call_1", calls[3].id);
+    try std.testing.expectEqualStrings("fx_stream_1", calls[3].provisional_id.?);
+    try std.testing.expectEqualStrings("c4", calls[4].id);
+    try std.testing.expect(calls[4].provisional_id == null);
+    try std.testing.expectEqual(types.AuthoritativeToolAdmission.admitted, types.authoritativeToolAdmission(result.completed.completion));
+}
+
+test "chat completions waits for unambiguous split tool names and avoids late wire id collisions" {
+    const alloc = std.testing.allocator;
+    var request = test_request();
+    request.tools.additional_functions = &.{
+        .{ .name = "read", .description = "Read." },
+        .{ .name = "read_file", .description = "Read file." },
+        .{ .name = "shell", .description = "Shell." },
+    };
+
+    // 1. Split name fragment `read_` and ambiguous prefix `read` wait before emitting tool_started.
+    {
+        var reducer = try Reducer.init(alloc, request, .{});
+        defer reducer.deinit();
+
+        // Call 0: split `read_` + partial args, followed by an arguments-only delta while
+        // `read_` is still an incomplete non-name prefix, must NOT emit a bogus `read_` start.
+        var deltas = try reducer.accept("{\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"type\":\"function\",\"function\":{\"name\":\"read_\",\"arguments\":\"{\\\"path\\\":\"}}]}}]}", false);
+        try std.testing.expectEqual(@as(usize, 1), deltas.tool_events.len);
+        try std.testing.expect(deltas.tool_events[0] == .input_delta);
+
+        deltas = try reducer.accept("{\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"\\\"a.txt\\\"\"}}]}}]}", false);
+        try std.testing.expectEqual(@as(usize, 1), deltas.tool_events.len);
+        try std.testing.expect(deltas.tool_events[0] == .input_delta);
+
+        // Completing `file` resolves `read_file` unambiguously before finish_reason.
+        deltas = try reducer.accept("{\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"name\":\"file\",\"arguments\":\"}\"}}]}}]}", false);
+        try std.testing.expect(deltas.tool_events.len >= 1);
+        try std.testing.expect(deltas.tool_events[0] == .started);
+        try std.testing.expectEqualStrings("read_file", reducer.tools.items[0].name.items);
+        try std.testing.expect(deltas.tool_events[0].started.has_valid_args);
+
+        // Call 1: ambiguous prefix `read` with `{}` waits while held.
+        deltas = try reducer.accept("{\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":1,\"id\":\"c2\",\"type\":\"function\",\"function\":{\"name\":\"read\",\"arguments\":\"{}\"}}]}}]}", false);
+        for (deltas.tool_events) |ev| try std.testing.expect(ev != .started);
+        // Suffix `_file` resolves to `read_file` once.
+        deltas = try reducer.accept("{\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":1,\"function\":{\"name\":\"_file\"}}]}}]}", false);
+        try std.testing.expectEqual(@as(usize, 1), deltas.tool_events.len);
+        try std.testing.expect(deltas.tool_events[0] == .started);
+        try std.testing.expectEqualStrings("read_file", reducer.tools.items[1].name.items);
+
+        // Call 2: ambiguous prefix `read` resolved by arguments-only follow-up delta.
+        deltas = try reducer.accept("{\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":2,\"id\":\"c3\",\"type\":\"function\",\"function\":{\"name\":\"read\",\"arguments\":\"\"}}]}}]}", false);
+        try std.testing.expectEqual(@as(usize, 0), deltas.tool_events.len);
+        deltas = try reducer.accept("{\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":2,\"function\":{\"arguments\":\"{\\\"path\\\":\\\"b.txt\\\"}\"}}]}}]}", false);
+        try std.testing.expect(deltas.tool_events.len >= 1);
+        try std.testing.expect(deltas.tool_events[0] == .started);
+        try std.testing.expectEqualStrings("read", reducer.tools.items[2].name.items);
+        try std.testing.expect(deltas.tool_events[0].started.has_valid_args);
+
+        // Call 3: empty name start then valid final name.
+        deltas = try reducer.accept("{\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":3,\"id\":\"c4\",\"type\":\"function\",\"function\":{\"name\":\"\",\"arguments\":\"\"}}]}}]}", false);
+        try std.testing.expectEqual(@as(usize, 0), deltas.tool_events.len);
+        deltas = try reducer.accept("{\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":3,\"function\":{\"name\":\"shell\",\"arguments\":\"{}\"}}]}}]}", false);
+        try std.testing.expect(deltas.tool_events.len >= 1);
+        try std.testing.expect(deltas.tool_events[0] == .started);
+        try std.testing.expectEqualStrings("shell", reducer.tools.items[3].name.items);
+
+        // Call 4: ambiguous prefix `read` with `{}` and no later deltas flushes at finish_reason.
+        deltas = try reducer.accept("{\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":4,\"id\":\"c5\",\"type\":\"function\",\"function\":{\"name\":\"read\",\"arguments\":\"{}\"}}]}}]}", false);
+        for (deltas.tool_events) |ev| try std.testing.expect(ev != .started);
+        deltas = try reducer.accept(test_tools_finish, false);
+        try std.testing.expectEqual(@as(usize, 1), deltas.tool_events.len);
+        try std.testing.expect(deltas.tool_events[0] == .started);
+        try std.testing.expectEqualStrings("read", reducer.tools.items[4].name.items);
+
+        try test_accept(&reducer, "[DONE]");
+        var result = try reducer.finish(false);
+        defer result.deinit(alloc);
+        const calls = result.completed.completion.tool_calls;
+        try std.testing.expectEqual(@as(usize, 5), calls.len);
+        try std.testing.expectEqualStrings("read_file", calls[0].name);
+        try std.testing.expectEqualStrings("read_file", calls[1].name);
+        try std.testing.expectEqualStrings("read", calls[2].name);
+        try std.testing.expectEqualStrings("shell", calls[3].name);
+        try std.testing.expectEqualStrings("read", calls[4].name);
+    }
+
+    // 2. Late wire id equal to another call's synthesized live id never collides at finish.
+    {
+        var reducer = try Reducer.init(alloc, request, .{});
+        defer reducer.deinit();
+        try test_accept(&reducer, "{\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"type\":\"function\",\"function\":{\"name\":\"read_file\",\"arguments\":\"{}\"}}]}}]}");
+        try std.testing.expectEqualStrings("fx_stream_1", reducer.tools.items[0].live_id.?);
+        try test_accept(&reducer, "{\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":1,\"id\":\"fx_stream_1\",\"type\":\"function\",\"function\":{\"name\":\"shell\",\"arguments\":\"{}\"}}]}}]}");
+        try std.testing.expectEqualStrings("fx_stream_2", reducer.tools.items[1].live_id.?);
+        var result = try test_finish(&reducer, test_tools_finish);
+        defer result.deinit(alloc);
+        const calls = result.completed.completion.tool_calls;
+        try std.testing.expectEqual(@as(usize, 2), calls.len);
+        try std.testing.expectEqualStrings("fx_stream_1", calls[0].provisional_id.?);
+        try std.testing.expect(!std.mem.eql(u8, calls[1].id, calls[0].provisional_id.?));
+        try std.testing.expect(!std.mem.eql(u8, calls[0].id, calls[1].id));
+        try std.testing.expectEqual(types.AuthoritativeToolAdmission.admitted, types.authoritativeToolAdmission(result.completed.completion));
+    }
+
+    // 3. Same-tool late wire id equal to its own synthesized live id stays clean without provisional_id.
+    {
+        var reducer = try Reducer.init(alloc, request, .{});
+        defer reducer.deinit();
+        try test_accept(&reducer, "{\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"type\":\"function\",\"function\":{\"name\":\"read_file\",\"arguments\":\"\"}}]}}]}");
+        try std.testing.expectEqualStrings("fx_stream_1", reducer.tools.items[0].live_id.?);
+        try test_accept(&reducer, "{\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"fx_stream_1\",\"function\":{\"arguments\":\"{}\"}}]}}]}");
+        var result = try test_finish(&reducer, test_tools_finish);
+        defer result.deinit(alloc);
+        const calls = result.completed.completion.tool_calls;
+        try std.testing.expectEqualStrings("fx_stream_1", calls[0].id);
+        try std.testing.expect(calls[0].provisional_id == null);
+    }
 }
