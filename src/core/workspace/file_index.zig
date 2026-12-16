@@ -4967,3 +4967,29 @@ test "snapshot path lives in FX_HOME when FX_HOME is set" {
     try std.testing.expect(!std.mem.startsWith(u8, moved, "/home/u/.fx/"));
     try std.testing.expectEqualStrings(default_path[default_path.len - 68 ..], moved[moved.len - 68 ..]);
 }
+
+test "a FIFO at a snapshot's path is refused at once, never waited on" {
+    if (comptime @import("builtin").target.os.tag == .windows or @import("builtin").target.os.tag == .wasi) return error.SkipZigTest;
+    const testing_fifo = @import("../shared/testing_fifo.zig");
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = io_mod.getIo();
+    try tmp.dir.createDir(io, "fx", .fromMode(0o700));
+    try tmp.dir.createDir(io, "fx/file-index", .fromMode(0o700));
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    const fifo = try std.Io.Dir.path.joinZ(alloc, &.{ home, "fx", "file-index", "scope.idx" });
+    defer alloc.free(fifo);
+    try testing_fifo.makeFifo(fifo.ptr);
+
+    var guard: testing_fifo.WriterGuard = .{};
+    try guard.start(fifo.ptr);
+    defer guard.finish();
+    var loaded = try indexer.loadSnapshot(alloc, fifo, &.{"/w"});
+    if (guard.fired.load(.seq_cst)) return error.FifoOpenBlocked;
+    if (loaded) |*snapshot| {
+        snapshot.deinit();
+        return error.TestUnexpectedResult;
+    }
+}

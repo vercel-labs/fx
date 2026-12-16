@@ -4559,7 +4559,7 @@ pub fn Runtime(comptime App: type) type {
                 .invalid => try writeExplicitModelUsage(app),
                 .selection => |selection| {
                     const capabilities = model_capabilities.resolveForApp(App, app, selection.model);
-                    const check = try checkExplicitModelSelection(app.alloc, selection, capabilities, modelCatalogRead(app));
+                    const check = try checkExplicitModelSelection(app.alloc, selection, capabilities, modelCatalogRead(app, selection.model));
                     defer check.deinit(app.alloc);
                     switch (check) {
                         .apply => |apply| {
@@ -4589,11 +4589,12 @@ pub fn Runtime(comptime App: type) type {
             return true;
         }
 
-        /// Whether the model list was read, so the levels it names for a
-        /// model are the model's own (`model_capabilities.effortVerdict`).
-        fn modelCatalogRead(app: *App) bool {
+        /// Whether a model list that can answer for `model` was read, so the
+        /// levels it names for it are the model's own
+        /// (`model_capabilities.effortVerdict`).
+        fn modelCatalogRead(app: *App, model: []const u8) bool {
             if (comptime !@hasField(App, "model_cache")) return false;
-            return app.model_cache.isReady();
+            return app.model_cache.catalogAnswersFor(model);
         }
 
         fn writeExplicitModelUsage(app: *App) !void {
@@ -10407,6 +10408,39 @@ test "Enter on a typed /model id and level says why when the read model list doe
     try std.testing.expectEqual(@as(usize, 0), app.preference_commit_count);
     try std.testing.expectEqualStrings("Reasoning effort is unavailable for the active model", app.notice_body.items);
     try std.testing.expectEqualStrings("/model acme/unlisted high", app.input_runtime.edit_state.input.items);
+}
+
+test "Enter on a typed /model id and level the saved catalog copy does not list applies it while this launch's fetch cannot say" {
+    const model_catalog = @import("../gateway/model_catalog.zig");
+    for ([_]bool{ true, false }) |fetch_in_flight| {
+        errdefer std.debug.print("fetch in flight: {}\n", .{fetch_in_flight});
+        const alloc = std.testing.allocator;
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        // The last launch's copy, shown while this launch's fetch is out or
+        // after it failed.
+        try app.model_cache.catalog.append(alloc, .{
+            .id = try alloc.dupe(u8, "acme/saved"),
+            .model_type = try alloc.dupe(u8, "language"),
+        });
+        app.model_cache.state = .ready;
+        app.model_cache.catalog_source = .disk_copy;
+        app.model_cache.fetch_in_flight = fetch_in_flight;
+        try std.testing.expect(model_catalog.findEntry(app.model_cache.catalog.items, "acme/newer") == null);
+
+        try feedRoutingBytes(&app, "/model acme/newer high\r");
+
+        try std.testing.expectEqual(@as(usize, 1), app.preference_commit_count);
+        try std.testing.expectEqualStrings("acme/newer", app.last_preference_model.items);
+        try std.testing.expectEqual(types.ReasoningEffort.literal("high"), app.agent().effort);
+        try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
+
+        // The copy still answers for a model it lists.
+        try feedRoutingBytes(&app, "/model acme/saved high\r");
+
+        try std.testing.expectEqual(@as(usize, 1), app.preference_commit_count);
+        try std.testing.expectEqualStrings("Reasoning effort is unavailable for the active model", app.notice_body.items);
+    }
 }
 
 test "a Space typed inside a /model word stays where it was typed" {

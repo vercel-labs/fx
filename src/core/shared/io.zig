@@ -1848,6 +1848,54 @@ pub fn openOrCreateVerifiedPrivateDir(parent: *VerifiedDir, name: []const u8) !V
     return openOrCreateVerifiedPrivateChild(parent.dir, name);
 }
 
+/// The parts of an absolute `<parent>/<root>/<leaf>` path, as fx names a
+/// folder in its profile folder `<root>`. Each part borrows `path`.
+const ProfileLeafPath = struct {
+    parent: []const u8,
+    root: []const u8,
+    leaf: []const u8,
+
+    fn split(path: []const u8) error{DurablePathUnsafe}!ProfileLeafPath {
+        if (!std.Io.Dir.path.isAbsolute(path)) return error.DurablePathUnsafe;
+        const root_path = std.Io.Dir.path.dirname(path) orelse return error.DurablePathUnsafe;
+        return .{
+            .parent = std.Io.Dir.path.dirname(root_path) orelse return error.DurablePathUnsafe,
+            .root = std.Io.Dir.path.basename(root_path),
+            .leaf = std.Io.Dir.path.basename(path),
+        };
+    }
+};
+
+/// Opens the private folder at the absolute `path`, `<parent>/<root>/<leaf>`,
+/// as fx keeps a folder in its profile folder `<root>`: `<parent>` as named,
+/// and neither `<root>` nor `<leaf>` through a symlink. `<root>` need not be
+/// private (`openRealDirIfPresent`); `<leaf>` must be. Null when any of them
+/// is missing.
+pub fn openVerifiedPrivateProfileLeafIfPresent(path: []const u8) !?VerifiedDir {
+    const parts = try ProfileLeafPath.split(path);
+    var parent: VerifiedDir = .{ .dir = std.Io.Dir.openDirAbsolute(getIo(), parts.parent, .{}) catch |err| switch (err) {
+        error.FileNotFound => return null,
+        else => return err,
+    } };
+    defer parent.close();
+    var root = (try openRealDirIfPresent(&parent, parts.root)) orelse return null;
+    defer root.close();
+    return openVerifiedPrivateDirIfPresent(&root, parts.leaf);
+}
+
+/// Opens the folder `openVerifiedPrivateProfileLeafIfPresent` opens, creating
+/// `<root>` and `<leaf>` when they are missing, and makes both private.
+pub fn openOrCreateVerifiedPrivateProfileLeaf(path: []const u8) !VerifiedDir {
+    const parts = try ProfileLeafPath.split(path);
+    // `.iterate` matters on Linux: without it the descriptor is O_PATH and
+    // the fsync of a folder this creates fails with EBADF.
+    var parent: VerifiedDir = .{ .dir = try std.Io.Dir.openDirAbsolute(getIo(), parts.parent, .{ .iterate = true }) };
+    defer parent.close();
+    var root = try openOrCreateVerifiedPrivateDir(&parent, parts.root);
+    defer root.close();
+    return openOrCreateVerifiedPrivateDir(&root, parts.leaf);
+}
+
 pub fn openOrCreateVerifiedPrivateDirFromDir(parent: std.Io.Dir, name: []const u8) !VerifiedDir {
     return openOrCreateVerifiedPrivateChild(parent, name);
 }
