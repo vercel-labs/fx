@@ -2756,6 +2756,41 @@ describe("fx ask presentation", () => {
   );
 
   test.skipIf(!tmuxAvailable())(
+    "TTY fx ask shows a provider's refusal as an error line, as the TUI does",
+    async () => {
+      const root = createRoot();
+      const gateway = startFakeGateway([
+        fakeGatewaySse([
+          {
+            type: "error",
+            error: { code: "cyber_policy", message: "This content was flagged for possible cybersecurity risk.", statusCode: 400 },
+          },
+          { type: "finish", finishReason: { unified: "error" } },
+        ]),
+      ]);
+      gateways.push(gateway);
+
+      const session = await TmuxSession.create({
+        isolated: true,
+        cmd: terminalCommand(["ask", "--auto", "--no-save", "Review this code."]),
+        cwd: root.workspace,
+        env: { ...gatewayEnv(root.home, gateway), NO_COLOR: undefined },
+        width: 120,
+        height: 40,
+        remainOnExit: true,
+      });
+      sessions.push(session);
+
+      await session.waitForText("__FX_EXIT_1__", TIMEOUT);
+      const scrollback = await session.captureFullScrollback();
+      expect(scrollback).toContain(`✗ The provider refused the request to ${FAKE_GATEWAY_MODEL}.`);
+      expect(scrollback).toContain("cyber_policy: This content was flagged for possible cybersecurity risk.");
+      expect(scrollback).not.toContain("model error");
+    },
+    TIMEOUT,
+  );
+
+  test.skipIf(!tmuxAvailable())(
     "TTY header shows plain white version and resolved CLI model, effort, and fast settings without echoing the prompt",
     async () => {
       const root = createRoot();
@@ -3235,7 +3270,8 @@ describe("fx ask presentation", () => {
       await session.waitForText("__FX_EXIT_0__", MCP_TIMEOUT);
       // Each row without its marker, which says where it sits in its group.
       const rows = askRows(await session.captureFullScrollback()).map((line) => line.slice(2));
-      expect(rows).toContain("Used Fixture to get item");
+      expect(rows).toContain("Loading Fixture get item tool");
+      expect(rows).toContain("Got Fixture item");
       expect(rows).toContain("Used My_srv to echo");
       expect(rows.filter((line) => line.includes("get item 2") || line.includes("an MCP tool") || line.includes("mcp_"))).toEqual([]);
     },
@@ -4124,6 +4160,87 @@ describe("fx ask web_fetch URLs", () => {
       }
     }
   }, TIMEOUT * 2);
+
+  // A toolbox run of toolbox whose arguments text no reader can tell a run in shows none of it, and a URL's
+  // credentials hide whatever the case of its scheme (FXC-4944). Each secret here is one `maskSecrets` alone misses.
+  const unreadRuns = [
+    { id: "run_text_escaped", input: { run: "toolbox", arguments: '{"run":"web_fetch","arguments":{"url":"https:\\/\\/alice:tok_test_U1@example.com\\/a"}' } },
+    { id: "run_text_user", input: { run: "toolbox", arguments: '{"run":"web_fetch","arguments":{"url":"https://tok_test_U2@example.com/a"}' } },
+    { id: "run_text_array", input: { run: "toolbox", arguments: '["https://tok_test_U3@example.com/a"]' } },
+    { id: "run_text_port", input: { run: "toolbox", arguments: '{"run":"web_fetch","arguments":{"url":"https://user:pw@host:tok_test_U4/x"}' } },
+  ];
+  const upperRun = { id: "run_upper", input: { run: "web_fetch", arguments: { url: "http://alice:okpass@example.com/a" }, extra: "HTTP://bob:tok_test_U5@example.com/b" } };
+
+  test("fx ask --json and --stream-events name no credential of a toolbox run no reader can read, or of an uppercase scheme", async () => {
+    for (const mode of ["--json", "--stream-events"]) {
+      const root = fetchRoot();
+      const gateway = startFakeGateway([
+        fakeGatewaySse([
+          ...[...unreadRuns, upperRun].map((call) => ({ type: "tool-call", toolCallId: call.id, toolName: "toolbox", input: call.input })),
+          { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+        ]),
+        fakeGatewayFinalText("FXC4944_ASK_DONE\n"),
+      ]);
+      gateways.push(gateway);
+      const result = await runFx(["ask", mode, "--no-save", "--no-color", "Fetch the page."], {
+        cwd: root.workspace,
+        env: gatewayEnv(root.home, gateway),
+        timeoutMs: TIMEOUT,
+      });
+      expect(result.code, `${mode}: ${result.stderr}`).toBe(0);
+      for (const secret of ["tok_test_", "okpass"]) {
+        expect(result.stdout, mode).not.toContain(secret);
+        expect(result.stderr, mode).not.toContain(secret);
+      }
+      const records = mode === "--json"
+        ? JSON.parse(result.stdout).tool_calls
+        : result.stdout.split("\n").filter((line) => line.length > 0).map((line) => JSON.parse(line)).filter((event) => event.type === "tool_start");
+      for (const call of unreadRuns) {
+        const record = records.find((entry: { call_id: string }) => entry.call_id === call.id);
+        expect(JSON.stringify(record?.arguments), call.id).toContain("[redacted URL]");
+      }
+      const upper = records.find((entry: { call_id: string }) => entry.call_id === upperRun.id);
+      expect(JSON.stringify(upper?.arguments)).toContain("HTTP://[redacted]@example.com/b");
+    }
+  }, TIMEOUT * 2);
+
+  test.skipIf(!tmuxAvailable())(
+    "a trace report keeps no URL of a toolbox run of web_fetch that toolbox refuses, as of a web_fetch call",
+    async () => {
+      const root = createRoot();
+      // `note` is a field toolbox refuses, so the run never reaches the network (FXC-4944).
+      const input = { run: "web_fetch", arguments: { url: "https://TRACE_USERONLY@secret-trace-domain.example.com/private" }, note: 1 };
+      const gateway = startFakeGateway([
+        fakeGatewaySse([
+          { type: "tool-call", toolCallId: "run_refused", toolName: "toolbox", input },
+          { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+        ]),
+        fakeGatewayFinalText("TRACE_FETCH_DONE"),
+      ]);
+      gateways.push(gateway);
+      const session = await TmuxSession.create({
+        cwd: root.workspace,
+        width: 110,
+        height: 34,
+        stderrPath: join(root.root, "stderr.log"),
+        env: { ...gatewayEnv(root.home, gateway), FX_SOUND: "0", FX_AUTO_UPGRADE: "0", TMPDIR: root.root },
+      });
+      try {
+        await session.waitForComposer(TIMEOUT);
+        await session.sendText("Fetch the page.");
+        await session.waitForReplyAndTurnEnd("TRACE_FETCH_DONE", TIMEOUT);
+        await session.sendText("/trace");
+        await session.waitForText("Trace saved at", TIMEOUT);
+      } finally {
+        await session.kill();
+      }
+
+      const report = readTraceReport(latestTraceReportPath(root.root));
+      expect(report.all("tool_call").map((call) => call.name)).toContain("toolbox");
+      for (const secret of ["secret-trace-domain", "TRACE_USERONLY"]) expect(report.text).not.toContain(secret);
+    },
+    TIMEOUT,
+  );
 });
 
 // fx ask on a terminal that stops reading for a while, such as a stopped tmux
@@ -4609,6 +4726,33 @@ describe.skipIf(!tmuxAvailable())("fx ask on a terminal that stops reading", () 
     const scrollback = await ask.session.captureFullScrollback();
     expect(scrollback).toContain("Approve? [y/N] y");
     expect(rowsShown(scrollback)).toEqual(Array.from({ length: 600 }, (_, i) => i + 1));
+  }, TIMEOUT * 4);
+
+  test("a terminal opened through /dev/tty that hangs up while fx ask waits for room ends fx ask at once", async () => {
+    // stdout opens /dev/tty again, which macOS's poll cannot watch.
+    const ask = await startBusyAsk({ prompt: true, rows: 600, held: true, ownStdout: true });
+    const reply = ask.held!;
+    const tty = ask.session.run(["display-message", "-p", "#{pane_tty}"], { encoding: "utf8" }).trim();
+    writeFileSync(ask.files.go, "");
+    await ask.session.waitForText("Approve? [y/N]", TIMEOUT);
+    await ask.session.sendText("y");
+    expect(await waitForCondition(() => /presentation restarts .*outside prompt/.test(ask.trace()), TIMEOUT)).toBe(true);
+    stoppedServers.push(ask.serverPid);
+    await stopBusyReader(ask.serverPid, ask.trace, SCOPES);
+    fillStoppedTerminal(tty);
+    reply.send(rowChunks(1, 600).join(""));
+    reply.end();
+    expect(await waitForCondition(() => owesTerminal(ask.trace()), TIMEOUT)).toBe(true);
+    const pid = await ask.fxPid();
+    expect(await waitForCondition(() => ask.trace().includes("[ask] room wait started"), TIMEOUT)).toBe(true);
+    // fx ask sleeps in the wait until the terminal takes bytes: a wait that
+    // ended at once traces its end first, and a wait that spins never sleeps.
+    const roomWaitEnded = () => ask.trace().includes("[ask] room wait ended");
+    expect(await waitForCondition(() => processState(pid).startsWith("S") && !roomWaitEnded(), TIMEOUT)).toBe(true);
+    expect(roomWaitEnded()).toBe(false);
+    // The terminal's reader dies: its pty goes away, as a closed window's does.
+    process.kill(ask.serverPid, "SIGKILL");
+    expect(await waitForCondition(() => ended(pid), 5_000)).toBe(true);
   }, TIMEOUT * 4);
 });
 

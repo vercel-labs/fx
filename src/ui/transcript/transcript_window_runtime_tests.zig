@@ -1745,7 +1745,7 @@ test "freed tool_details.result with result_handle keeps resize reprint and rare
             .name = "toolbox",
             .kind = .read,
             .args = "{\"open\":\"ste-english\"}",
-            .label = "Opened ste-english",
+            .label = "Loaded skill ste-english",
             .status = .completed,
             .outcome = .completed,
             .result = "<skill_content name=\"ste-english\" resource=\"SKILL.md\">\n---\nname: ste-english\n",
