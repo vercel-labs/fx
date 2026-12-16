@@ -2017,6 +2017,9 @@ pub const StreamRequest = struct {
     admission: ?agent_stream_provider.Admission = null,
     on_reasoning_chunk: ?StreamCallback = null,
     on_reasoning_start: ?ReasoningStartCallback = null,
+    /// Optional separate callback for standalone `tool-call` notices that had
+    /// no prior `tool-input-start`. Falls back to `on_tool_start` when null.
+    on_early_tool_start: ?ToolStartCallback = null,
     on_tool_input_chunk: ?StreamCallback = null,
     on_tool_input_progress: ?ToolInputProgressCallback = null,
     on_provider_tool_result: ?ProviderToolResultCallback = null,
@@ -2583,12 +2586,13 @@ fn streamGatewayCompletionCoreWithOptions(
         defer std.crypto.secureZero(u8, &transfer_buf);
         const body_reader = response.reader(&transfer_buf);
         debug_trace.eventf("gateway", "before_sse_consume", trace_ctx, "attempt={d}", .{attempt + 1});
-        var completion = consumeSseStreamTraced(
+        var completion = consumeSseStreamTracedWithEarly(
             alloc,
             body_reader,
             callback_ctx,
             on_content_chunk,
             on_tool_start,
+            request.on_early_tool_start,
             request.on_reasoning_chunk,
             request.on_reasoning_start,
             request.on_tool_input_chunk,
@@ -5910,6 +5914,51 @@ fn consumeSseStreamTraced(
     key: ?[]const u8,
     requested_model: ?[]const u8,
 ) !types.ModelCompletion {
+    return consumeSseStreamTracedWithEarly(
+        alloc,
+        reader,
+        callback_ctx,
+        on_content_chunk,
+        on_tool_start,
+        null,
+        on_reasoning_chunk,
+        on_reasoning_start,
+        on_tool_input_chunk,
+        on_tool_input_progress,
+        on_provider_tool_result,
+        cancel_flag,
+        resolved_model_trace,
+        expected_provider_tool_name,
+        content_capture_limit,
+        progress_watch,
+        conversation,
+        key,
+        requested_model,
+    );
+}
+
+fn consumeSseStreamTracedWithEarly(
+    alloc: std.mem.Allocator,
+    reader: *std.Io.Reader,
+    callback_ctx: *anyopaque,
+    on_content_chunk: StreamCallback,
+    on_tool_start: ?ToolStartCallback,
+    on_early_tool_start: ?ToolStartCallback,
+    on_reasoning_chunk: ?StreamCallback,
+    on_reasoning_start: ?ReasoningStartCallback,
+    on_tool_input_chunk: ?StreamCallback,
+    on_tool_input_progress: ?ToolInputProgressCallback,
+    on_provider_tool_result: ?ProviderToolResultCallback,
+    cancel_flag: *std.atomic.Value(bool),
+    resolved_model_trace: ?ResolvedModelTrace,
+    expected_provider_tool_name: ?[]const u8,
+    content_capture_limit: ?usize,
+    progress_watch: ?*ConnectedRequestWatch,
+    conversation: tool_call_ids.Conversation,
+    /// The key the request sent, which the failure detail masks.
+    key: ?[]const u8,
+    requested_model: ?[]const u8,
+) !types.ModelCompletion {
     var scope = SseStreamScope{ .alloc = alloc, .wiping = .init(alloc), .provider_failure_detail = .{ .key = key } };
     defer scope.release();
     // Blocks come straight from `alloc`, so the completion may own them.
@@ -6288,7 +6337,7 @@ fn consumeSseStreamTraced(
                     acc.name.items.len > 0 and
                     !duplicate_final_id)
                 {
-                    if (on_tool_start) |cb| {
+                    if (on_early_tool_start orelse on_tool_start) |cb| {
                         const has_valid_args = final_input_state == .valid and
                             acc.argument_integrity == .valid and
                             acc.arguments.items.len > 0;
@@ -10133,6 +10182,55 @@ test "consumeSseStream final-only calls pass no raw first-string label and empty
             types.authoritativeToolAdmission(completion),
         );
         try std.testing.expectEqual(@as(usize, 0), capture.events.items.len);
+    }
+
+    // 3. Separate on_early_tool_start receives only standalone calls while on_tool_start keeps streamed starts.
+    {
+        const SplitCapture = struct {
+            streamed: usize = 0,
+            early: usize = 0,
+            fn onContent(_: *anyopaque, _: []const u8) void {}
+            fn onStreamed(raw: *anyopaque, _: []const u8, _: []const u8, _: ?[]const u8, _: ?[]const u8) void {
+                const self: *@This() = @ptrCast(@alignCast(raw));
+                self.streamed += 1;
+            }
+            fn onEarly(raw: *anyopaque, _: []const u8, _: []const u8, _: ?[]const u8, _: ?[]const u8) void {
+                const self: *@This() = @ptrCast(@alignCast(raw));
+                self.early += 1;
+            }
+        };
+        const split_payload =
+            "data: {\"type\":\"tool-input-start\",\"id\":\"s_1\",\"toolName\":\"read_file\"}\n\n" ++
+            "data: {\"type\":\"tool-input-end\",\"id\":\"s_1\"}\n\n" ++
+            "data: {\"type\":\"tool-call\",\"toolCallId\":\"s_1\",\"toolName\":\"read_file\",\"input\":{\"path\":\"a.txt\"}}\n\n" ++
+            "data: {\"type\":\"tool-call\",\"toolCallId\":\"e_1\",\"toolName\":\"read_file\",\"input\":{\"path\":\"b.txt\"}}\n\n" ++
+            test_tool_calls_finish;
+        var split: SplitCapture = .{};
+        var reader = std.Io.Reader.fixed(split_payload);
+        var completion = try consumeSseStreamTracedWithEarly(
+            alloc,
+            &reader,
+            &split,
+            SplitCapture.onContent,
+            SplitCapture.onStreamed,
+            SplitCapture.onEarly,
+            null,
+            null,
+            null,
+            null,
+            null,
+            &cancel_flag,
+            null,
+            null,
+            null,
+            null,
+            .{},
+            null,
+            null,
+        );
+        defer deinitGatewayCompletion(alloc, &completion);
+        try std.testing.expectEqual(@as(usize, 2), split.streamed);
+        try std.testing.expectEqual(@as(usize, 1), split.early);
     }
 }
 

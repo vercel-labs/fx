@@ -3348,6 +3348,7 @@ fn agentRuntimeDeps(ctx: *AskContext) agent_runtime.AgentRuntimeDeps {
         .agent_stream_provider = ctx.agentStreamProvider(),
         .observer = if (ctx.output_mode.capturesJson()) toolResultObserver(ctx) else null,
         .render_assistant_text = ctx.output_mode.isTerminal(),
+        .early_tool_request_notices = false,
         .tool_registry = ctx.toolRegistry(),
         .context_registry = ctx.deps.context_registry,
         .context_enabled = ctx.context_enabled,
@@ -13624,6 +13625,7 @@ test "CLI nonterminal modes omit TUI-styled provisional tool progress lines and 
             .text = "Reading a.txt",
         } });
         try std.testing.expectEqualStrings("Reading a.txt\n", stderr_capture.bytes.items);
+        try std.testing.expect(!deps.early_tool_request_notices);
     }
 }
 

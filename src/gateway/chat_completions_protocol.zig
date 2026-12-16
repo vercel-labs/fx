@@ -1596,6 +1596,7 @@ pub fn consume_stream(alloc: Allocator, source: *std.Io.Reader, request: stream_
                             .id = tool.live_id.?,
                             .name = tool.name.items,
                             .arguments_json = if (started.has_valid_args) tool.arguments.items else null,
+                            .early_request = true,
                         } });
                     },
                     .input_delta => |delta| {
@@ -3845,7 +3846,10 @@ test "chat completions reports each identifiable tool request once before finish
         fn emit(raw: *anyopaque, event: stream_provider.Event) void {
             const self: *@This() = @ptrCast(@alignCast(raw));
             switch (event) {
-                .tool_started => |tool| self.started.print(self.alloc, "{s}:{s}:{s};", .{ tool.id, tool.name, tool.arguments_json orelse "" }) catch @panic("test oom"),
+                .tool_started => |tool| {
+                    std.debug.assert(tool.early_request);
+                    self.started.print(self.alloc, "{s}:{s}:{s};", .{ tool.id, tool.name, tool.arguments_json orelse "" }) catch @panic("test oom");
+                },
                 .tool_input_delta => |delta| self.input_bytes += delta.len,
                 .tool_input_progress => |p| self.progress.print(self.alloc, "{s}={s};", .{ p.id, p.arguments }) catch @panic("test oom"),
                 else => {},

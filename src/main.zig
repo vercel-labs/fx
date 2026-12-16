@@ -810,6 +810,7 @@ const App = struct {
     /// `tickAgentsInOnePass` runs; outside it each tick has its own budget.
     drain_pass: ?app_worker_runtime.DrainPass = null,
     drain_pass_count: u64 = 0,
+    authoritative_start_hold: app_worker_runtime.AuthoritativeStartHold = .{},
     /// Every agent the app runs besides the first instance: the other
     /// instances, in launch order, and the subagents, in the order they
     /// started, each marked by its role. Owned by

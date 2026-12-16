@@ -20179,9 +20179,7 @@ test.skipIf(!tmuxAvailable())(
       port: 0,
       idleTimeout: 0,
       fetch: (request) =>
-        untilStopped(
-          pending,
-          (async () => {
+        untilStopped(pending, (async () => {
             const url = new URL(request.url);
             if (request.method === "GET" && url.pathname === "/v1beta/models") {
               return Response.json({

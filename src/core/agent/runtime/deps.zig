@@ -312,6 +312,12 @@ pub const AgentRuntimeDeps = struct {
     agent_stream_provider: agent_stream_provider.Provider = agent_stream_provider.unavailable_provider,
     flush_assistant_stream_per_content_chunk: bool = false,
     render_assistant_text: bool = true,
+    /// Whether synthesized early tool-request notices (without a separate wire
+    /// start event) enter the live provisional lifecycle. `fx ask` sets this
+    /// false so its non-interactive stdout, stderr, redaction, and terminal
+    /// prose-break contracts stay on authoritative lifecycle events while
+    /// preserving prior streamed `tool-input-start` receipts.
+    early_tool_request_notices: bool = true,
     cooperative_transport_pulse: ?agent_stream_provider.CooperativePulse = null,
     tool_registry: tool_dispatch.Registry = .{},
     context_registry: ?context_contract.Registry = null,
