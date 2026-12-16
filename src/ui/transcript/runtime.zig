@@ -8281,6 +8281,7 @@ pub const TranscriptRuntime = struct {
             record.entry_id,
             line,
             false,
+            false,
         )) return error.MissingLifecycleTranscriptEntry;
         return null;
     }

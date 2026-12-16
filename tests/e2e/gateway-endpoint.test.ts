@@ -13,6 +13,7 @@ import { createServer, type AddressInfo, type Server } from "node:net";
 import { join } from "node:path";
 import { cleanupIsolatedTestHome, createIsolatedTestHome, FX_BIN, fxChildEnv, plainEnv, runFx } from "../evals/eval-helpers";
 import { writeFxLogin } from "./fx-login-fakes";
+import { storedKeyedFxLogin } from "./fx-login-store";
 import { fakeGatewayFinalText, TITLE_GENERATION_MARKER } from "./tmux-helpers";
 import { ipv6LoopbackAvailable } from "./fixtures/shared-helpers";
 
@@ -500,8 +501,9 @@ describe("gateway endpoint setting", () => {
         expect(teams.stdout).toContain("Selected Vercel team: Team New (team-new).");
         expect(teams.stdout).toContain("A gateway endpoint in ~/.fx/settings.json is in use; this sign-in applies once it is removed.");
         expect(teams.stderr).not.toContain("could not reach AI Gateway");
-        const auth = JSON.parse(readFileSync(join(fixture.home, ".fx", "auth.json"), "utf8"));
-        expect(auth.team_id).toBe("team_new");
+        // The pick is the last chosen login in the login store.
+        expect(storedKeyedFxLogin(fixture.home)?.team_id).toBe("team_new");
+        expect(existsSync(join(fixture.home, ".fx", "auth.json"))).toBe(false);
         const settings = JSON.parse(readFileSync(settingsPath(fixture.home), "utf8"));
         expect(settings.credential_source).toBe("fx_login");
         expect(settings.provider).toBe(provider);

@@ -13,6 +13,7 @@ import { join } from "node:path";
 import { FX_BIN, REPO_ROOT, fxChildEnv } from "../evals/eval-helpers";
 import { endPending, untilStopped } from "./fixtures/held-replies";
 import { spawnFx } from "./fx-spawn";
+import { anyFxLoginStored, renewKeyedFxLogin, signOutKeyedFxLogin, storedKeyedFxLogin } from "./fx-login-store";
 import {
   FAKE_GATEWAY_MODEL,
   TITLE_GENERATION_MARKER,
@@ -74,6 +75,12 @@ export type SharedLoginEvent =
   | { event: "remove"; data: { none: number } }
   | { event: "kill"; data: { p: string } };
 
+/** Whether `provider`'s login is gone from fx's store, in every place it keeps one. */
+export function savedLoginGone(home: string, provider: SharedProvider = "fx"): boolean {
+  if (provider === "fx") return !anyFxLoginStored(home);
+  return !existsSync(authPath(home, provider));
+}
+
 /** Where fx's file store keeps `provider`'s saved login. */
 export function authPath(home: string, provider: SharedProvider = "fx"): string {
   const name = provider === "fx" ? "auth.json" : provider === "codex" ? "chatgpt-auth.json" : "grok-auth.json";
@@ -82,6 +89,9 @@ export function authPath(home: string, provider: SharedProvider = "fx"): string 
 
 /** The generation the saved login holds, or -1 when there is none or it can't be read. */
 export function savedGeneration(home: string, provider: SharedProvider = "fx"): number {
+  // A new fx moves the old record into the login store on its first read.
+  const keyed = provider === "fx" ? storedKeyedFxLogin(home) : null;
+  if (keyed) return generationOf(keyed.access_token);
   try {
     return generationOf(JSON.parse(readFileSync(authPath(home, provider), "utf8")).access_token);
   } catch {
@@ -103,6 +113,16 @@ export function writeSharedLogin(
   provider: SharedProvider = "fx",
   refreshGeneration = generation,
 ): void {
+  // Once a new fx moved the login into the login store, another fx's
+  // refresh saves its credential there.
+  if (provider === "fx" && storedKeyedFxLogin(home)) {
+    renewKeyedFxLogin(home, {
+      access_token: sharedAccess(generation),
+      refresh_token: sharedRefresh(refreshGeneration),
+      expires_at_ms: expiresAtMs,
+    });
+    return;
+  }
   const fxDir = join(home, ".fx");
   mkdirSync(fxDir, { recursive: true, mode: 0o700 });
   chmodSync(fxDir, 0o700);
@@ -356,6 +376,7 @@ export function startSharedLoginWorld(opts: {
     /** Signs the login out from outside: the saved login is gone. */
     removeSaved() {
       rmSync(authPath(home, provider), { force: true });
+      if (provider === "fx") signOutKeyedFxLogin(home);
       events.push({ event: "remove", data: { none: 0 } });
     },
     noteKill(label: string) {
