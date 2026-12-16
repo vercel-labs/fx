@@ -1499,7 +1499,7 @@ fn providerSends(arena: Allocator, def: configured_provider.Definition) ![]const
     var sends: std.ArrayList(output_contracts.ModProviderSend) = .empty;
     switch (def.auth) {
         .bearer => |env| try sends.append(arena, .{ .env = env, .header = "Authorization" }),
-        .none, .command => {},
+        .none, .command, .bearer_file => {},
     }
     for (def.headers) |header| try sends.append(arena, .{ .env = header.env, .header = header.name });
     return sends.items;

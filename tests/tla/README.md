@@ -155,6 +155,8 @@ CI runs MCP in four parallel jobs, on `main` and on pull requests that change MC
 
 ## Custom model connections in CI
 
+`configured_provider/BearerFile.tla` checks that a file token stays on its selected route. After a 401, a safe request can retry once with a different token. Run `bun test ./tests/tla/drivers/configured_provider/bearer-file.test.ts` after building fx to compare real requests with the model. The [state diagram](configured_provider/bearer-file-chart.mmd) shows why a cached token fails the file removal check.
+
 `.github/workflows/tla-configured-provider.yml` runs `configured_provider/check.sh` and its driver with `--self-check` only on request: on pull requests labeled `ci:tla-configured-provider`, or when the workflow is dispatched with `gh workflow run tla-configured-provider.yml --ref <branch>`.
 
 ## Transcript window in CI

@@ -2413,7 +2413,9 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
             pool.init(alloc);
             scope.gateway_pool = pool;
             cfg.provider_set.useGatewayHttpPool(pool);
-            if (startup.provider == .gateway) pool.warmAsync(gateway_client.resolveChatUrlForWarmup(cfg.gateway_chat_url));
+            if (startup.provider == .gateway) {
+                if (gateway_client.resolveChatUrlForWarmup(cfg.gateway_chat_url)) |url| pool.warmAsync(url);
+            }
         } else |_| {}
     }
 
