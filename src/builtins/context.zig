@@ -179,7 +179,7 @@ fn appendRepositoryRulesNote(out: *std.Io.Writer.Allocating) !void {
 /// that the file was cut, as `appendProjectInstructionLimitMarker` does.
 fn appendRepositoryRule(
     out: *std.Io.Writer.Allocating,
-    scratch: *SelectionScratch,
+    arena: Allocator,
     options: SelectionOptions,
     source: []const u8,
     scope: ?[]const u8,
@@ -195,7 +195,7 @@ fn appendRepositoryRule(
         try appendSectionFrom(out, model_context_encoding.project_rules_tag, shown, body);
     }
     const wrote_rules = out.written().len > start;
-    const cut_notice = try appendProjectInstructionLimitMarker(out, scratch, source, shown, observed_bytes, options.context_limits.project_instruction_file_bytes);
+    const cut_notice = try appendProjectInstructionLimitMarker(out, arena, source, shown, observed_bytes, options.context_limits.project_instruction_file_bytes);
     if (wrote_rules) try appendRepositoryRulesNote(out);
     return cut_notice;
 }
@@ -542,25 +542,25 @@ fn selectProjectContext(alloc: Allocator, options: SelectionOptions) context_con
     if (global_rule) |rule| {
         const start = out.written().len;
         try appendSectionFrom(&out, model_context_encoding.global_rules_tag, pathing.workspaceRelative(root, rule.source), rule.body);
-        const cut_notice = try appendProjectInstructionLimitMarker(&out, &scratch, rule.source, pathing.workspaceRelative(root, rule.source), rule.observed_bytes, file_limit);
+        const cut_notice = try appendProjectInstructionLimitMarker(&out, scratch.arena, rule.source, pathing.workspaceRelative(root, rule.source), rule.observed_bytes, file_limit);
         try rendered_rules.append(arena, .{ .source = rule.source, .start = start, .end = out.written().len, .is_global = true, .cut_notice = cut_notice });
     }
     for (selected) |candidate| {
         if (candidate.class == .ancestor) {
             const start = out.written().len;
-            const cut_notice = try appendRepositoryRule(&out, &scratch, options, candidate.source, candidate.scope, candidate.body.?, candidate.observed_bytes);
+            const cut_notice = try appendRepositoryRule(&out, scratch.arena, options, candidate.source, candidate.scope, candidate.body.?, candidate.observed_bytes);
             try rendered_rules.append(arena, .{ .source = candidate.source, .start = start, .end = out.written().len, .cut_notice = cut_notice });
         }
     }
     if (project_rule) |rule| {
         const start = out.written().len;
-        const cut_notice = try appendRepositoryRule(&out, &scratch, options, rule.source, null, rule.body, rule.observed_bytes);
+        const cut_notice = try appendRepositoryRule(&out, scratch.arena, options, rule.source, null, rule.body, rule.observed_bytes);
         try rendered_rules.append(arena, .{ .source = rule.source, .start = start, .end = out.written().len, .cut_notice = cut_notice });
     }
     for (selected) |candidate| {
         if (candidate.class == .target) {
             const start = out.written().len;
-            const cut_notice = try appendRepositoryRule(&out, &scratch, options, candidate.source, candidate.scope, candidate.body.?, candidate.observed_bytes);
+            const cut_notice = try appendRepositoryRule(&out, scratch.arena, options, candidate.source, candidate.scope, candidate.body.?, candidate.observed_bytes);
             try rendered_rules.append(arena, .{ .source = candidate.source, .start = start, .end = out.written().len, .cut_notice = cut_notice });
         }
     }
@@ -875,7 +875,7 @@ fn selectRuleUpdatesWithHome(
             },
         }
         const wrote_rules = block.written().len > 0;
-        const cut_notice = try appendProjectInstructionLimitMarker(&block, &scratch, held.path, shown, body.observed_bytes, limit);
+        const cut_notice = try appendProjectInstructionLimitMarker(&block, scratch.arena, held.path, shown, body.observed_bytes, limit);
         // A grant that a repository file gains mid-session is still repository content.
         if (kind != .profile and wrote_rules) try appendRepositoryRulesNote(&block);
         if (!try batch.add(block.written())) continue;
@@ -1617,11 +1617,10 @@ fn writeOmissionRepair(writer: *std.Io.Writer, reason: context_contract.Omission
 
 /// `model_source` is the path the prompt shows. Returns the user notice that
 /// the file was cut, which names `source`, or null when it was not cut. The
-/// notice is in the scratch arena; the caller adds it only when the file is
-/// sent.
+/// notice is in `arena`; the caller adds it only when the file is sent.
 fn appendProjectInstructionLimitMarker(
     out: *std.Io.Writer.Allocating,
-    scratch: *SelectionScratch,
+    arena: Allocator,
     source: []const u8,
     model_source: []const u8,
     observed_bytes: usize,
@@ -1635,7 +1634,7 @@ fn appendProjectInstructionLimitMarker(
         "\" observed_bytes=\"{d}\" effective_bytes=\"{d}\" source=\"{s}\" override=\"--context-limit project_instruction_file_bytes=BYTES|off\" />",
         .{ observed_bytes, limit.effectiveBytes(), limit.source.label() },
     );
-    var notice: std.Io.Writer.Allocating = .init(scratch.arena);
+    var notice: std.Io.Writer.Allocating = .init(arena);
     defer notice.deinit();
     try notice.writer.writeAll("Project instructions in \"");
     try model_context_encoding.writeScalar(&notice.writer, source);
@@ -1937,15 +1936,12 @@ test "project instruction limit notices encode untrusted source paths" {
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var scratch = SelectionScratch{ .arena = arena };
     var out: std.Io.Writer.Allocating = .init(alloc);
     defer out.deinit();
     const limit = context_limits.Resolved{ .value = .{ .bytes = 4 }, .source = .command_line };
 
-    const notice = (try appendProjectInstructionLimitMarker(&out, &scratch, "bad\"\x1b\nAGENTS.md", "bad\"\x1b\nAGENTS.md", 20, limit)).?;
+    const notice = (try appendProjectInstructionLimitMarker(&out, arena, "bad\"\x1b\nAGENTS.md", "bad\"\x1b\nAGENTS.md", 20, limit)).?;
 
-    // The caller adds the notice only when the file is sent.
-    try std.testing.expectEqual(@as(usize, 0), scratch.notices.items.len);
     try std.testing.expect(std.mem.find(u8, notice, "bad&quot;&#x1b;&#x0a;AGENTS.md") != null);
     try std.testing.expect(std.mem.find(u8, notice, "\x1b") == null);
 }
@@ -4302,10 +4298,9 @@ test "project omission consequences stay bounded across many sources" {
 test "a project instruction file of one byte over its limit reads in the singular" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
-    var scratch = SelectionScratch{ .arena = arena_state.allocator() };
     var out: std.Io.Writer.Allocating = .init(arena_state.allocator());
     const limit: context_limits.Resolved = .{ .value = .{ .bytes = 0 }, .source = .command_line };
-    const notice = try appendProjectInstructionLimitMarker(&out, &scratch, "/work/AGENTS.md", "AGENTS.md", 1, limit);
+    const notice = try appendProjectInstructionLimitMarker(&out, arena_state.allocator(), "/work/AGENTS.md", "AGENTS.md", 1, limit);
     try std.testing.expectEqualStrings(
         "Project instructions in \"/work/AGENTS.md\" were cut: the file is 1 byte, over 0 bytes, the project_instruction_file_bytes limit set on the command line; change it with --context-limit project_instruction_file_bytes=BYTES|off",
         notice.?,
