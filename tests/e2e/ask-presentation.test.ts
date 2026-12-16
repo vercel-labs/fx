@@ -170,11 +170,11 @@ test("short response style keeps earlier prompts stable without changing saved t
   const users = prompts.map(messages => messages.filter((m: { role: string }) => m.role === "user")
     .map((m: { content: { text: string }[] }) => m.content[0]!.text));
   expect(users).toEqual([
-    [`${prompt}\n\nrespond simply`],
-    [`${prompt}\n\nrespond simply`],
-    [`${prompt}\n\nrespond simply`, "Follow up\n\nrespond simply"],
+    [`${prompt}\n\nsimple`],
+    [`${prompt}\n\nsimple`],
+    [`${prompt}\n\nsimple`, "Follow up\n\nsimple"],
     [prompt, "Follow up", "Next question"],
-    ["Summarize\n\nrespond simply"],
+    ["Summarize\n\nsimple"],
     ["Compare"],
   ]);
   const get = await runFx(["config", "get", key], options);
