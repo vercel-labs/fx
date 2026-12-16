@@ -659,11 +659,13 @@ pub fn pruneOrphanedCommandStateAndReport(self: anytype, alloc: Allocator) !bool
     if (pruneOrphanedCommandOutputBlocks(self, alloc, &entry_ids)) changed = true;
     if (coalesceCommandOutputPrunedRanges(self, alloc)) changed = true;
     if (!changed) return false;
-    _ = try command_output_runtime.syncCommandOutputBlockEntries(self, alloc);
+    // A pruned detail takes its process row out of its block's render, so
+    // the sync comes after it.
     if (comptime @hasDecl(@TypeOf(self.*), "pruneToolDetailsForRetainedEntries")) {
         try rebuildEntryIdSet(self, alloc, &entry_ids);
         self.pruneToolDetailsForRetainedEntries(alloc, &entry_ids);
     }
+    _ = try command_output_runtime.syncCommandOutputBlockEntries(self, alloc);
     try self.refreshFoldedCommandSummaryIndices(alloc);
     try rebuildTranscriptCacheAfterStructuredRewrite(self, alloc, "structured retention");
     requestTranscriptPaint(self);
@@ -769,11 +771,13 @@ pub fn dropEntries(self: anytype, alloc: Allocator, ids: []const u32) !bool {
     if (coalesceCommandOutputPrunedRanges(self, alloc)) try rebuildEntryIdSet(self, alloc, &entry_ids);
     _ = pruneOrphanedFoldedCommandBlocks(self, alloc, &entry_ids);
     _ = pruneOrphanedCommandOutputBlocks(self, alloc, &entry_ids);
-    _ = try command_output_runtime.syncCommandOutputBlockEntries(self, alloc);
+    // A pruned detail takes its process row out of its block's render, so
+    // the sync comes after it.
     if (comptime @hasDecl(@TypeOf(self.*), "pruneToolDetailsForRetainedEntries")) {
         try rebuildEntryIdSet(self, alloc, &entry_ids);
         self.pruneToolDetailsForRetainedEntries(alloc, &entry_ids);
     }
+    _ = try command_output_runtime.syncCommandOutputBlockEntries(self, alloc);
     try self.refreshFoldedCommandSummaryIndices(alloc);
     try rebuildTranscriptCacheAfterStructuredRewrite(self, alloc, "transcript window drop");
     requestTranscriptPaint(self);
@@ -2496,6 +2500,7 @@ fn cloneCommandOutputBlocks(
             .pruned_ranges = pruned_ranges,
             .live_entry_ids = live_entry_ids,
             .source_entry_ids = source_entry_ids,
+            .entries_stale = block.entries_stale,
         });
     }
     return result;
