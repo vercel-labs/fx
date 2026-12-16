@@ -20,7 +20,7 @@ import unittest
 
 from scripts import delete_stale_caches as stale
 from scripts.tests.test_delete_stale_caches import FAKE_GH, api_line
-from scripts.tests.workflow_text import WORKFLOWS, has_line, step_index, top_level_block, workflow_job, workflow_jobs
+from scripts.tests.workflow_text import WORKFLOWS, has_line, permissions_entries, step_index, top_level_block, workflow_job, workflow_jobs
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 WORKFLOW = WORKFLOWS / "zig-cache-prune.yml"
@@ -198,8 +198,7 @@ class WorkflowTests(unittest.TestCase):
         self.assertTrue(has_line(self.job, "if: github.ref == 'refs/heads/main'", indent="    "))
 
     def test_only_its_one_job_may_write_actions(self) -> None:
-        self.assertTrue(has_line(top_level_block(self.workflow, "permissions"), "contents: read", indent="  "))
-        self.assertNotIn("actions: write", top_level_block(self.workflow, "permissions"))
+        self.assertEqual({"contents": "read"}, permissions_entries(self.workflow, ""))
         self.assertTrue(has_line(self.job, "actions: write", indent="      "))
         self.assertEqual(1, self.workflow.count("actions: write"))
 

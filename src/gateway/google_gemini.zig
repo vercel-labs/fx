@@ -62,6 +62,7 @@ pub const agent_stream_provider = stream_provider.Provider{
     // GPT's from before a switch, and fx's own summary here keeps none of them.
     .binds_reasoning_fn = vercel_model_policy.bindsReasoningAnyForm,
     .from_openai_or_anthropic_fn = vercel_model_policy.fromOpenAIOrAnthropic,
+    .fixed_efforts_fn = google_gemini_models.fixedEfforts,
 };
 
 test "Gemini replies bind no reasoning, but the kept replies of Claude 4.6 and GPT-6 on do" {
@@ -2301,4 +2302,284 @@ test "traceUnsupportedThinkingLevel skips allocation when gateway scope is disab
     const enabled_trace = try tmp.dir.readFileAlloc(std.testing.io, "trace.log", alloc, .limited(1 << 16));
     defer alloc.free(enabled_trace);
     try std.testing.expect(std.mem.find(u8, enabled_trace, "[gateway] google_gemini_preflight_rejected detail=") != null);
+}
+
+// The Fast Talker of live steering v2 on the Google route: its requests go
+// to the Gemini endpoint of the active API key or plan, with the Talker's
+// own model and the thinking level that model takes
+// (`tests/tla/talker/TalkerGoogle.tla`).
+const talker_route = @import("talker_route_testing.zig");
+const talker_module = @import("../core/talker/talker.zig");
+const responses_test_server = @import("responses_test_server.zig");
+
+/// Gemini Interactions event streams for the Talker's replies.
+const talker_replies = struct {
+    const status = text("{\"intent\":\"status\",\"reply\":\"It's still running.\"}");
+    const bad = text("Sure, I'll switch to Postgres.");
+    const question = call("ask_user_question", talker_module.fixtures.question_args);
+    const other_tool = call("permission_decision", "{\"decision\":\"clear\"}");
+
+    const created = "event: interaction.created\ndata: {\"event_type\":\"interaction.created\",\"interaction\":{\"id\":\"\",\"status\":\"in_progress\",\"object\":\"interaction\"}}\n\n";
+
+    fn text(comptime reply: []const u8) []const u8 {
+        return created ++ "event: step.start\ndata: {\"event_type\":\"step.start\",\"index\":0,\"step\":{\"type\":\"model_output\"}}\n\n" ++
+            "event: step.delta\ndata: {\"event_type\":\"step.delta\",\"index\":0,\"delta\":{\"type\":\"text\",\"text\":" ++ comptime responses_test_server.jsonString(reply) ++ "}}\n\n" ++
+            "event: step.stop\ndata: {\"event_type\":\"step.stop\",\"index\":0}\n\n" ++
+            completed("completed");
+    }
+
+    fn call(comptime name: []const u8, comptime arguments: []const u8) []const u8 {
+        return created ++ "event: step.start\ndata: {\"event_type\":\"step.start\",\"index\":0,\"step\":{\"type\":\"function_call\",\"id\":\"call_1\",\"name\":\"" ++ name ++ "\",\"arguments\":" ++ arguments ++ "}}\n\n" ++
+            "event: step.stop\ndata: {\"event_type\":\"step.stop\",\"index\":0}\n\n" ++
+            completed("requires_action");
+    }
+
+    fn completed(comptime status_name: []const u8) []const u8 {
+        return "event: interaction.completed\ndata: {\"event_type\":\"interaction.completed\",\"interaction\":{\"id\":\"\",\"status\":\"" ++ status_name ++ "\",\"usage\":{\"total_input_tokens\":120,\"total_output_tokens\":18}}}\n\n" ++
+            "event: done\ndata: [DONE]\n\n";
+    }
+};
+
+const talker_google_route: talker_route.Route = .{
+    .provider = agent_stream_provider,
+    .provider_id = .google,
+    .endpoint_env = base_url_env,
+    .endpoint_path = "",
+    // No catalog has answered: Google's levels are known all the same.
+    .catalog = null,
+    .authoritative = bundle_capabilities.authoritative_model_catalog,
+    .main_model = google_gemini_models.default_model,
+};
+
+fn apiKeySignIn(key: []const u8) types.CredentialLease {
+    return .{ .direct = .{ .secret_bytes = key, .source = .gemini_api_key } };
+}
+
+fn planSignIn(token: []const u8) types.CredentialLease {
+    return .{ .direct = .{ .secret_bytes = token, .source = .google_subscription } };
+}
+
+/// The thinking level a Gemini request body names, or null.
+fn sentThinkingLevel(alloc: Allocator, body: []const u8) !?[]u8 {
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, body, .{});
+    defer parsed.deinit();
+    const config = parsed.value.object.get("generation_config") orelse return null;
+    const level = config.object.get("thinking_level") orelse return null;
+    return try alloc.dupe(u8, level.string);
+}
+
+fn expectThinkingLevel(body: []const u8, want: ?[]const u8) !void {
+    const level = try sentThinkingLevel(std.testing.allocator, body);
+    defer if (level) |name| std.testing.allocator.free(name);
+    try std.testing.expectEqualDeep(want, level);
+}
+
+test "a Gemini API key Fast Talker request keeps the key, sends Hydrogen at low before any catalog answers, and never reaches AI Gateway" {
+    const alloc = std.testing.allocator;
+    const harness = try talker_route.Harness.start(alloc, std.testing.io, talker_google_route, &.{.{ .events = talker_replies.status }});
+    defer harness.stop();
+
+    // The main agent's own effort is high; the Talker's entry reads only `google`.
+    try harness.ask(1, "{\"gateway\":{\"model\":\"google/gemini-3.8-flash\",\"effort\":\"high\"}}", apiKeySignIn("gemini-key-1"));
+    var report = harness.report(1);
+    defer report.deinit(alloc);
+    try std.testing.expectEqual(@import("../core/live_steering/live_steering.zig").Intent.status, report.outcome.reply.intent);
+    try std.testing.expectEqual(@as(?u64, 18), report.usage.output_tokens);
+
+    const request = harness.server.waitFor(1)[0];
+    try std.testing.expect(std.mem.startsWith(u8, request.head, "POST /v1beta/interactions "));
+    try std.testing.expectEqualStrings("gemini-key-1", request.header("x-goog-api-key").?);
+    try std.testing.expectEqual(null, request.header("authorization"));
+    const body = request.body;
+    try std.testing.expect(std.mem.find(u8, body, "\"model\":\"gemini-4-hydrogen\"") != null);
+    try expectThinkingLevel(body, "low");
+    // A fresh interaction: nothing stored, no earlier one, one user input.
+    try std.testing.expect(std.mem.find(u8, body, "\"store\":false") != null);
+    try std.testing.expect(std.mem.find(u8, body, "previous_interaction_id") == null);
+    try std.testing.expectEqual(@as(usize, 1), talker_route.count(body, "\"type\":\"user_input\""));
+    try std.testing.expect(std.mem.find(u8, body, "Did the connection test pass?") != null);
+    // ask_user_question alone, and no AI Gateway routing.
+    try std.testing.expectEqual(@as(usize, 1), talker_route.count(body, "\"type\":\"function\""));
+    try std.testing.expect(std.mem.find(u8, body, "\"name\":\"ask_user_question\"") != null);
+    try std.testing.expect(std.mem.find(u8, body, "azure") == null);
+    try harness.expectNoGatewayRequest();
+}
+
+test "a Gemini plan Fast Talker request goes to the plan with its token, at the level the Talker model takes" {
+    const alloc = std.testing.allocator;
+    const status: talker_route.Reply = .{ .events = talker_replies.status };
+    const harness = try talker_route.Harness.start(alloc, std.testing.io, talker_google_route, &.{ status, status, status, status, status });
+    defer harness.stop();
+    const plan = planSignIn("plan-token-1");
+
+    const Case = struct { settings: []const u8, model: []const u8, level: ?[]const u8 };
+    const cases = [_]Case{
+        // Flash-Lite takes minimal, so its default is minimal.
+        .{ .settings = "{\"google\":{\"model\":\"gemini-3.5-flash-lite\"}}", .model = "gemini-3.5-flash-lite", .level = "minimal" },
+        .{ .settings = "{\"google\":{\"effort\":\"high\"}}", .model = "gemini-4-hydrogen", .level = "high" },
+        // A fixed minimal would fail on Hydrogen: it gets its lowest level.
+        .{ .settings = "{\"google\":{\"effort\":\"minimal\"}}", .model = "gemini-4-hydrogen", .level = "low" },
+        .{ .settings = "{\"google\":{\"model\":\"gemini-4-carbon\",\"effort\":\"medium\"}}", .model = "gemini-4-carbon", .level = "medium" },
+        // auto names no level, so Google picks the model's own.
+        .{ .settings = "{\"google\":{\"effort\":\"auto\"}}", .model = "gemini-4-hydrogen", .level = null },
+    };
+    for (cases, 1..) |case, input| {
+        errdefer std.debug.print("failed case: {s}\n", .{case.settings});
+        try harness.ask(input, case.settings, plan);
+        var report = harness.report(input);
+        defer report.deinit(alloc);
+        try std.testing.expect(report.outcome == .reply);
+        const request = harness.server.waitFor(input)[input - 1];
+        try std.testing.expect(std.mem.startsWith(u8, request.head, "POST /v1beta/interactions:createPerUserQuota "));
+        try std.testing.expectEqualStrings("Bearer plan-token-1", request.header("authorization").?);
+        try std.testing.expectEqual(null, request.header("x-goog-api-key"));
+        var model_field: [64]u8 = undefined;
+        try std.testing.expect(std.mem.find(u8, request.body, try std.mem.print(&model_field, "\"model\":\"{s}\"", .{case.model})) != null);
+        try expectThinkingLevel(request.body, case.level);
+    }
+    try harness.expectNoGatewayRequest();
+}
+
+test "a Gemini model that takes no level gets none on an API key, and the plan sends nothing for a model it does not serve" {
+    const alloc = std.testing.allocator;
+    const harness = try talker_route.Harness.start(alloc, std.testing.io, talker_google_route, &.{.{ .events = talker_replies.status }});
+    defer harness.stop();
+    const settings = "{\"google\":{\"model\":\"gemini-3.8-flash\",\"effort\":\"low\"}}";
+
+    try harness.ask(1, settings, apiKeySignIn("gemini-key-1"));
+    var served = harness.report(1);
+    defer served.deinit(alloc);
+    try std.testing.expect(served.outcome == .reply);
+    try expectThinkingLevel(harness.server.waitFor(1)[0].body, null);
+
+    // The plan serves only its table's models: the adapter refuses before
+    // it connects, and live steering gets one failure, so one notice and
+    // one post of the message.
+    try harness.ask(2, settings, planSignIn("plan-token-1"));
+    var refused = harness.report(2);
+    defer refused.deinit(alloc);
+    try std.testing.expectEqual(talker_module.Outcome{ .failed = .unavailable }, refused.outcome);
+    try std.testing.expect(refused.event(0).?.payload == .failed);
+    try std.testing.expectEqual(@as(usize, 1), harness.server.received().len);
+    try harness.expectNoGatewayRequest();
+}
+
+test "a Gemini Fast Talker reply: an ask_user_question call asks the person, and anything else is malformed" {
+    const alloc = std.testing.allocator;
+    const harness = try talker_route.Harness.start(alloc, std.testing.io, talker_google_route, &.{
+        .{ .events = talker_replies.question },
+        .{ .events = talker_replies.bad },
+        .{ .events = talker_replies.other_tool },
+    });
+    defer harness.stop();
+    const key = apiKeySignIn("gemini-key-1");
+
+    try harness.ask(1, "{}", key);
+    var question = harness.report(1);
+    defer question.deinit(alloc);
+    try std.testing.expectEqual(@import("../core/live_steering/live_steering.zig").Intent.clarify, question.outcome.reply.intent);
+    try std.testing.expect(std.mem.find(u8, question.outcome.reply.text, "Switch to Postgres") != null);
+
+    for ([_]u64{ 2, 3 }) |input| {
+        try harness.ask(input, "{}", key);
+        var malformed = harness.report(input);
+        defer malformed.deinit(alloc);
+        try std.testing.expectEqual(talker_module.Outcome{ .failed = .malformed }, malformed.outcome);
+        // The provider billed it, so its usage still counts.
+        try std.testing.expectEqual(@as(?u64, 18), malformed.usage.output_tokens);
+    }
+    try harness.expectNoGatewayRequest();
+}
+
+test "a Gemini Fast Talker failure falls back once: no resend, no sign-in change, and the next steer carries the host's sign-in" {
+    const alloc = std.testing.allocator;
+    google_plan_pause.clear();
+    defer google_plan_pause.clear();
+    const harness = try talker_route.Harness.start(alloc, std.testing.io, talker_google_route, &.{
+        .{ .refused = .{ .status = "503 Service Unavailable", .body = "{\"error\":{\"code\":503,\"message\":\"The model is overloaded.\",\"status\":\"UNAVAILABLE\"}}" } },
+        .{ .refused = .{ .status = "401 Unauthorized", .body = "{\"error\":{\"code\":401,\"message\":\"Request had invalid authentication credentials.\",\"status\":\"UNAUTHENTICATED\"}}" } },
+        .{ .held = talker_replies.status },
+        .{ .events = talker_replies.status },
+        .{ .refused = .{ .status = "429 Too Many Requests", .body = monthly_allowance_body } },
+    });
+    defer harness.stop();
+
+    // A 503 on the plan, whose own main requests Google asks fx to resend
+    // twice: the Talker sends it once and fails.
+    try harness.ask(1, "{}", planSignIn("plan-token-1"));
+    var overloaded = harness.report(1);
+    defer overloaded.deinit(alloc);
+    try std.testing.expectEqual(talker_module.Outcome{ .failed = .unavailable }, overloaded.outcome);
+    try std.testing.expectEqual(@as(usize, 1), harness.server.waitFor(1).len);
+
+    // A refused token fails the steer; the Talker signs nothing in again.
+    const expired = planSignIn("plan-token-1");
+    try harness.ask(2, "{}", expired);
+    var refused = harness.report(2);
+    defer refused.deinit(alloc);
+    try std.testing.expectEqual(talker_module.Outcome{ .failed = .unavailable }, refused.outcome);
+    try std.testing.expectEqualStrings("plan-token-1", expired.direct.secret_bytes);
+
+    // The host's refreshed token reaches the next steer, while one in
+    // flight keeps the token it started with.
+    try harness.ask(3, "{}", planSignIn("plan-token-1"));
+    _ = harness.server.waitFor(3);
+    try harness.ask(4, "{}", planSignIn("plan-token-2"));
+    var refreshed = harness.report(4);
+    defer refreshed.deinit(alloc);
+    harness.server.release(2);
+    var in_flight = harness.report(3);
+    defer in_flight.deinit(alloc);
+    try std.testing.expect(in_flight.outcome == .reply and refreshed.outcome == .reply);
+    const requests = harness.server.waitFor(4);
+    for (requests[0..3]) |request| try std.testing.expectEqualStrings("Bearer plan-token-1", request.header("authorization").?);
+    try std.testing.expectEqualStrings("Bearer plan-token-2", requests[3].header("authorization").?);
+
+    // The plan's monthly allowance runs out on a Talker request: it pauses
+    // for every request, and the next plan steer sends nothing.
+    try harness.ask(5, "{}", planSignIn("plan-token-2"));
+    var used_up = harness.report(5);
+    defer used_up.deinit(alloc);
+    try std.testing.expectEqual(talker_module.Outcome{ .failed = .unavailable }, used_up.outcome);
+    try std.testing.expect(google_plan_pause.current().paused);
+    try harness.ask(6, "{}", planSignIn("plan-token-2"));
+    var paused = harness.report(6);
+    defer paused.deinit(alloc);
+    try std.testing.expectEqual(talker_module.Outcome{ .failed = .unavailable }, paused.outcome);
+    try std.testing.expectEqual(@as(usize, 5), harness.server.received().len);
+    try harness.expectNoGatewayRequest();
+}
+
+test "a Gemini Fast Talker timeout, a broken stream, and a cancel each end the attempt once" {
+    const alloc = std.testing.allocator;
+    const harness = try talker_route.Harness.start(alloc, std.testing.io, talker_google_route, &.{
+        .silent,
+        .{ .events = talker_replies.created ++ "event: step.start\ndata: {not json}\n\n" },
+        .silent,
+    });
+    defer harness.stop();
+    const key = apiKeySignIn("gemini-key-1");
+
+    harness.attempts.timeout_ms = 300;
+    try harness.ask(1, "{}", key);
+    var timed_out = harness.report(1);
+    defer timed_out.deinit(alloc);
+    try std.testing.expectEqual(talker_module.Outcome{ .failed = .timeout }, timed_out.outcome);
+
+    harness.attempts.timeout_ms = talker_module.attempt_timeout_ms;
+    try harness.ask(2, "{}", key);
+    var broken = harness.report(2);
+    defer broken.deinit(alloc);
+    try std.testing.expectEqual(talker_module.Outcome{ .failed = .unavailable }, broken.outcome);
+
+    try harness.ask(3, "{}", key);
+    _ = harness.server.waitFor(3);
+    harness.attempts.cancel(3);
+    var cancelled = harness.report(3);
+    defer cancelled.deinit(alloc);
+    try std.testing.expectEqual(talker_module.Outcome.cancelled, cancelled.outcome);
+    try std.testing.expectEqual(null, cancelled.event(0));
+    // One request each: nothing was sent again.
+    try std.testing.expectEqual(@as(usize, 3), harness.server.received().len);
+    try harness.expectNoGatewayRequest();
 }
