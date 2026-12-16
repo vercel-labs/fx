@@ -295,9 +295,9 @@ def _link_transformed(
             log_path=paths.logs / "unit-tests-ir.json", require_empty_stderr=True,
         )
         emit_candidate_object(
-            toolchain, dataclasses.replace(paths, selector="fx"),
+            toolchain, paths,
             production_flags=True, enable_outliner_suffix=True,
-            extra_llc_flags=("-relocation-model=pic",), log_stem="unit-tests-object",
+            obj_argv=object_argv(toolchain, paths), log_stem="unit-tests-object",
         )
     else:
         run_checked(
