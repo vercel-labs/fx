@@ -1,4 +1,5 @@
 const std = @import("std");
+const fmt_rt = @import("../../core/shared/fmt_rt.zig");
 const permission_gate = @import("../../core/permissions/permission_gate.zig");
 const search_args = @import("search_args.zig");
 const text_utils = @import("../../core/shared/text_utils.zig");
@@ -66,7 +67,7 @@ fn configuredValueMessage(alloc: Allocator, err: anyerror) !?[]u8 {
         error.WebSearchChatUrlTooLong => .{ .what = "gateway chat URL", .cap = web_search_runtime.Caps.gateway_chat_url },
         else => return null,
     };
-    return try alloc.print("web_search cannot run: its {s} is longer than {d} bytes", .{ refused.what, refused.cap });
+    return try fmt_rt.allocPrint(alloc, "web_search cannot run: its {s} is longer than {d} bytes", .{ refused.what, refused.cap });
 }
 
 pub fn formatOutput(alloc: Allocator, output: Output) ![]u8 {

@@ -44,15 +44,21 @@ export function toolCompletion(model: string, name: string, args: unknown, callI
 
 // Not backed by a capture: the recorded server's models do not think. The
 // `thinking` block and its two delta types follow the public API reference.
-export function reasoningCompletion(model: string, reasoning: string, text: string) {
-  const thinking = { start: { type: "thinking", thinking: "" }, deltas: [{ type: "thinking_delta", thinking: reasoning }, { type: "signature_delta", signature: "signature-local" }] };
-  return stream(model, [thinking, textBlock(text)], "end_turn");
+export function reasoningCompletion(model: string, reasoning: string, text: string, signature = "signature-local", usage?: Usage) {
+  const thinking = { start: { type: "thinking", thinking: "" }, deltas: [{ type: "thinking_delta", thinking: reasoning }, { type: "signature_delta", signature }] };
+  return stream(model, [thinking, textBlock(text)], "end_turn", usage);
 }
 
 // Not backed by a capture: no reply was recorded with the limit reached. The
 // `max_tokens` stop reason follows the public API reference.
 export function lengthCut(model: string) {
   return stream(model, [], "max_tokens");
+}
+
+// Not backed by a capture. The `refusal` stop reason follows the public API
+// reference: the model declines and sends no content.
+export function refusal(model: string) {
+  return stream(model, [], "refusal");
 }
 
 // Only 404 was recorded. The other names follow the public API reference.

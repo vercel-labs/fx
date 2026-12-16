@@ -7,6 +7,7 @@ const gateway_provider = @import("gateway_provider.zig");
 const web_search_provider = @import("../tooling/web_search_provider.zig");
 const auto_classifier = @import("../permissions/auto_classifier.zig");
 const model_catalog = @import("model_catalog.zig");
+const http_pool = @import("../shared/http_pool.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -26,9 +27,10 @@ pub const Bundle = struct {
         /// Whether a request carries fx's output limit. ChatGPT's Codex
         /// endpoint chooses its own and rejects the parameter.
         sends_output_limit: bool = true,
-        /// Whether the provider's catalog declares each model's effort levels
-        /// so unsupported `--effort` should emit a session notice when known.
-        declares_effort_levels: bool = false,
+        /// Whether the provider's model catalog lists every model it accepts.
+        /// Only then is a subagent model override checked against the catalog
+        /// before the child starts; otherwise the override passes through.
+        authoritative_model_catalog: bool = false,
     };
 
     capabilities: Capabilities = .{},
@@ -70,19 +72,36 @@ pub const Set = struct {
 
     pub fn select(self: Set, provider: model_provider.ProviderId) Bundle {
         return switch (provider) {
-            .gateway => self.gateway,
-            .codex => self.codex,
-            .grok => self.grok,
-            .google => self.google,
+            // Built-in labels have static storage.
+            .gateway => named(self.gateway, provider.label()),
+            .codex => named(self.codex, provider.label()),
+            .grok => named(self.grok, provider.label()),
+            .google => named(self.google, provider.label()),
             .configured => blk: {
                 const factory = self.configured_fn orelse break :blk .{};
                 const registry = @import("../config/configured_provider.zig").Registry{ .definitions = self.definitions };
                 const bound = provider.bind(registry) catch break :blk .{};
-                break :blk factory(self.configured_context, registry.get(bound.label()).?);
+                const definition = registry.get(bound.label()).?;
+                // The id is borrowed from `definitions`, which outlive the bundle.
+                break :blk named(factory(self.configured_context, definition), definition.id);
             },
         };
     }
+
+    /// Sends the gateway's chat stream through `pool`, a process-long pool of
+    /// keep-alive connections, which the stream reads back from its context
+    /// (`src/builtins/gateway.zig` streamAgentCompletion). The pool must
+    /// outlive every request made with this set.
+    pub fn useGatewayHttpPool(self: *Set, pool: *http_pool.HttpPool) void {
+        if (self.gateway.agent_stream) |*stream| stream.context = pool;
+    }
 };
+
+fn named(bundle: Bundle, trace_name: []const u8) Bundle {
+    var out = bundle;
+    if (out.agent_stream) |*stream| stream.trace_name = trace_name;
+    return out;
+}
 
 pub fn gateway_only(gateway: Bundle) Set {
     return .{
@@ -190,8 +209,53 @@ test "provider set selects each provider's complete route" {
     try std.testing.expect(providers.select(.codex).model_catalog == null);
     try std.testing.expect(providers.select(.gateway).model_catalog != null);
 
+    try std.testing.expectEqualStrings("gateway", providers.select(.gateway).agent_stream.?.trace_name);
+    try std.testing.expectEqualStrings("codex", providers.select(.codex).agent_stream.?.trace_name);
+    try std.testing.expectEqualStrings("grok", providers.select(.grok).agent_stream.?.trace_name);
+    try std.testing.expectEqualStrings("google", providers.select(.google).agent_stream.?.trace_name);
+
     const only = gateway_only(gateway);
     try std.testing.expect(only.select(.google).agent_stream == null);
     try std.testing.expect(only.select(.google).model_catalog == null);
     try std.testing.expect(only.select(.google).agent_stream_or_unavailable().stream_fn == stream_provider.unavailable_provider.stream_fn);
+}
+
+test "the gateway HTTP pool goes only to the gateway chat stream" {
+    var pool: http_pool.HttpPool = undefined;
+    pool.init(std.testing.allocator);
+    defer _ = pool.deinit();
+    var codex_tag: u8 = 0;
+    var providers = gateway_only(.{ .agent_stream = stream_provider.unavailable_provider });
+    providers.codex = .{ .agent_stream = .{ .context = &codex_tag, .stream_fn = stream_provider.unavailable_provider.stream_fn } };
+
+    providers.useGatewayHttpPool(&pool);
+    try std.testing.expect(providers.select(.gateway).agent_stream.?.context.? == @as(*anyopaque, @ptrCast(&pool)));
+    try std.testing.expect(providers.select(.codex).agent_stream.?.context.? == @as(*anyopaque, @ptrCast(&codex_tag)));
+
+    var streamless = gateway_only(.{});
+    streamless.useGatewayHttpPool(&pool);
+    try std.testing.expect(streamless.gateway.agent_stream == null);
+}
+
+test "a custom connection's stream carries its id for the trace" {
+    const configured_provider = @import("../config/configured_provider.zig");
+    const Fake = struct {
+        fn bundle(_: ?*anyopaque, _: *const configured_provider.Definition) Bundle {
+            return .{ .agent_stream = stream_provider.unavailable_provider };
+        }
+    };
+    const definitions = [_]configured_provider.Definition{.{
+        .id = "local-llama",
+        .protocol = .@"openai-chat-completions",
+        .base_url = "http://127.0.0.1:1",
+        .auth = .none,
+    }};
+    var providers = gateway_only(.{});
+    providers.definitions = &definitions;
+    providers.configured_fn = Fake.bundle;
+
+    const selected = providers.select(model_provider.parse("local-llama").?);
+    try std.testing.expectEqualStrings("local-llama", selected.agent_stream.?.trace_name);
+    // The name borrows the definition, not the caller's provider value.
+    try std.testing.expect(selected.agent_stream.?.trace_name.ptr == definitions[0].id.ptr);
 }

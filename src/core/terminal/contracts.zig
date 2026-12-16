@@ -1,7 +1,8 @@
 const std = @import("std");
+const child_env = @import("../child_env/child_env.zig");
+const text_utils = @import("../shared/text_utils.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const session_layout = @import("../session/session_layout.zig");
-const types = @import("../shared/types.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -295,12 +296,33 @@ pub const StartRequest = struct {
     timeout_ms: ?u64 = null,
     dimensions: ?Dimensions = null,
     persistence: ?StartPersistence = null,
+    /// What the terminal's shell gets (`child_env`): the chat and the agent
+    /// below it that starts the terminal.
+    identity: child_env.Identity = .{},
+    /// More variables the terminal's shell gets, set after `identity`'s, such
+    /// as the ones that let its command reach the `fx mcp call` bridge.
+    environment: []const EnvironmentVariable = &.{},
     /// A caller that indexes the terminal itself sets this. The registry
     /// then keeps the id hidden from the other calls of the process after
     /// `start` returns, and the caller ends that with `Runtime.endStart`
     /// once it has indexed the terminal. A start that fails leaves nothing
     /// to end.
     retain_in_flight: bool = false,
+};
+
+/// One variable a terminal's shell gets. `name` is a shell variable name that
+/// fx itself chose; the bootstrap writes it as it is and quotes `value`.
+pub const EnvironmentVariable = struct {
+    name: []const u8,
+    value: []const u8,
+};
+
+/// Tells the caller once that a terminal has ended, so what the caller holds
+/// for its command can end with it. `notify` runs without a lock of the
+/// terminal held and must not call into the terminal runtime.
+pub const EndNotice = struct {
+    id: u64,
+    notify: *const fn (id: u64) void,
 };
 
 pub const StartPersistence = struct {
@@ -696,6 +718,9 @@ fn clone_start_request(alloc: Allocator, request: StartRequest) Allocator.Error!
         }
     else
         null;
+    errdefer if (persistence) |value| deinit_authority_grant(alloc, value.grant);
+    const environment = try clone_environment(alloc, request.environment);
+    errdefer deinit_environment(alloc, environment);
     return .{
         .cwd = cwd,
         .command = command,
@@ -706,8 +731,41 @@ fn clone_start_request(alloc: Allocator, request: StartRequest) Allocator.Error!
         .timeout_ms = request.timeout_ms,
         .dimensions = request.dimensions,
         .persistence = persistence,
+        .identity = try request.identity.dupe(alloc),
+        .environment = environment,
         .retain_in_flight = request.retain_in_flight,
     };
+}
+
+/// A copy of `variables` that `alloc` owns; `deinit_environment` frees it.
+fn clone_environment(
+    alloc: Allocator,
+    variables: []const EnvironmentVariable,
+) Allocator.Error![]const EnvironmentVariable {
+    const copy = try alloc.alloc(EnvironmentVariable, variables.len);
+    var filled: usize = 0;
+    errdefer {
+        for (copy[0..filled]) |variable| {
+            alloc.free(variable.name);
+            alloc.free(variable.value);
+        }
+        alloc.free(copy);
+    }
+    for (variables, copy) |variable, *target| {
+        const name = try alloc.dupe(u8, variable.name);
+        errdefer alloc.free(name);
+        target.* = .{ .name = name, .value = try alloc.dupe(u8, variable.value) };
+        filled += 1;
+    }
+    return copy;
+}
+
+fn deinit_environment(alloc: Allocator, variables: []const EnvironmentVariable) void {
+    for (variables) |variable| {
+        alloc.free(variable.name);
+        alloc.free(variable.value);
+    }
+    alloc.free(variables);
 }
 
 fn clone_authority_grant(
@@ -944,6 +1002,8 @@ fn deinit_action_request(alloc: Allocator, request: *ActionRequest) void {
             if (value.persistence) |persistence| {
                 deinit_authority_grant(alloc, persistence.grant);
             }
+            value.identity.free(alloc);
+            deinit_environment(alloc, value.environment);
         },
         .read => |value| {
             alloc.free(value.session_id);
@@ -1120,6 +1180,25 @@ pub const RenderCell = struct {
 
 pub const max_render_cells: usize =
     max_render_snapshot_bytes / @sizeOf(RenderCell);
+
+/// The most rows or columns a terminal grid holds, so the most the TUI draws
+/// and `fx replay` replays. Code that walks a grid counts one past its last
+/// row or column in a `u16`, so neither side may be `maxInt(u16)`.
+pub const max_grid_side: u16 = std.math.maxInt(u16) - 1;
+
+/// Whether a grid of `cols` by `rows` is within the engine's limits: at most
+/// `max_grid_side` rows and columns, and at most `max_render_cells` cells.
+pub fn gridSizeFits(cols: u16, rows: u16) bool {
+    if (cols > max_grid_side or rows > max_grid_side) return false;
+    return @as(usize, cols) * rows <= max_render_cells;
+}
+
+/// The limits `gridSizeFits` keeps, in the words of a message that refuses a
+/// size.
+pub const grid_limits_text = std.fmt.comptimePrint(
+    "at most {d} cells, rows times columns, and at most {d} rows or columns",
+    .{ max_render_cells, max_grid_side },
+);
 
 /// Immutable row-major cell-grid projection. The producer retains ownership
 /// of `cells` and each cell's UTF-8 `text`.
@@ -2549,9 +2628,20 @@ fn check_owned_action_request_allocation_failures(alloc: Allocator) !void {
             },
             .proof = .{ .bytes = @splat(7) },
         },
+        .identity = .{ .session_id = "chat-1", .agent = "reviewer/helper", .parent_session_id = "outer-chat", .executable = "/opt/fx/bin/fx" },
+        .environment = &.{
+            .{ .name = "FX_MCP_CALL_SOCKET", .value = "/tmp/fx-mcp-call/sock" },
+            .{ .name = "FX_MCP_CALL_TOKEN", .value = "00ff" },
+        },
     } });
     defer request.deinit(alloc);
     try request.value.validate();
+    try std.testing.expectEqualStrings("reviewer/helper", request.value.start.identity.agent.?);
+    try std.testing.expectEqualStrings("outer-chat", request.value.start.identity.parent_session_id.?);
+    try std.testing.expectEqualStrings("/opt/fx/bin/fx", request.value.start.identity.executable.?);
+    try std.testing.expectEqual(@as(usize, 2), request.value.start.environment.len);
+    try std.testing.expectEqualStrings("FX_MCP_CALL_TOKEN", request.value.start.environment[1].name);
+    try std.testing.expectEqualStrings("/tmp/fx-mcp-call/sock", request.value.start.environment[0].value);
 }
 
 test "owned action request cleans every allocation failure" {
@@ -3098,7 +3188,7 @@ test "authority wire encoding excludes host-authenticated process ownership" {
     };
     var output: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer output.deinit();
-    try std.json.Stringify.value(claim, .{}, &output.writer);
+    try text_utils.writeJsonCompact(claim, &output.writer);
     try std.testing.expect(std.mem.find(
         u8,
         output.written(),

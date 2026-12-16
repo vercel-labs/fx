@@ -11,7 +11,7 @@ import { BUN, checkAnswers, cliLogin, fixture, fxEnv, probe, redemptions, save, 
 import { Shell } from "./shell";
 import { checkTrace, type TraceRecord } from "./trace";
 
-const { stdoutFrames } = await targetModule("render-lab/tape.ts");
+const { readWholeStdoutFrames } = await targetModule("render-lab/tape.ts");
 
 /** Whether the credential store holds a login for `web`: the model's `saved`. */
 function storeHoldsLogin(f: Fixture): boolean {
@@ -33,7 +33,7 @@ function confirmRecords(f: Fixture, fake: { entries: () => import("./driver").Fa
 
 const storeRecord = (f: Fixture, ended: number, login = 1): TraceRecord => ({ event: "store", data: { login, saved: storeHoldsLogin(f) }, at: ended });
 
-async function signInScenario(name: string, tamper: boolean, opts: { gate?: Record<string, unknown>; web?: Record<string, unknown>; server?: Record<string, unknown>; unrenewed?: boolean } = {}) {
+async function signInScenario(name: string, tamper: boolean, opts: { gate?: Record<string, unknown>; web?: Record<string, unknown>; server?: Record<string, unknown>; unrenewed?: boolean; probeWhileChecking?: boolean } = {}) {
   const f = fixture(artifacts, name);
   const fake = await startFake(f, opts.server ?? {}, opts.gate ?? {});
   writeProfile(f, { web: { type: "http", url: fake.url, ...(opts.web ?? {}) } });
@@ -74,6 +74,13 @@ async function signInScenario(name: string, tamper: boolean, opts: { gate?: Reco
     records.push({ event: "callback", data: { login: 1, state: 1, kind: "get" }, at: at() });
     const back = await fetch(location.toString());
     save(join(f.base, "callback.json"), { location: location.toString(), status: back.status, body: (await back.text()).slice(0, 400) });
+    let whileChecking: string | undefined;
+    if (opts.probeWhileChecking) {
+      // The check request reached the server, which holds it: the login has redeemed its code and waits.
+      await waitFor("the check request", () => fake.entries().find((e) => e.dir === "gate" && e.token), 30_000);
+      whileChecking = (await probe(port)).result;
+      records.push({ event: "probe", data: { login: 1, result: whileChecking }, at: at() });
+    }
     const code = await login.done();
     const ended = at();
     const tokens = redemptions(fake.entries());
@@ -88,7 +95,7 @@ async function signInScenario(name: string, tamper: boolean, opts: { gate?: Reco
     records.sort((a, b) => (a.at ?? 0) - (b.at ?? 0));
     const verdict = await checkTrace({ module: "SignIn", records, dir: join(f.base, "trace"), constants: { ObsMaxLogins: 1, ObsMaxHosts: 1, ObsMaxLeases: 0, ObsBridge: false, ObsCheckFirst: true } });
     save(join(f.base, "verdict.json"), verdict);
-    return { f, code, tokens, verdict, after, stray, out: login.out(), err: login.err(), checks: checkAnswers(fake.entries()), saved: storeHoldsLogin(f) };
+    return { f, code, tokens, verdict, after, stray, whileChecking, out: login.out(), err: login.err(), checks: checkAnswers(fake.entries()), saved: storeHoldsLogin(f) };
   } finally { fake.stop(); }
 }
 
@@ -183,14 +190,19 @@ test("contract: a login asked for again while one waits is that login: the same 
   const records: TraceRecord[] = [];
   const tapePath = join(f.base, "shell.fxtape");
   // Once the transcript has linked a sign-in page n + 1 times, the addresses
-  // those links open, each once: a repaint writes a link again.
+  // those links open, each once: a repaint writes a link again. fx is still
+  // writing the tape, so it is read whole. fx writes each frame to the tape
+  // after the terminal, so the tape is read again until it holds a link for
+  // each one shown.
   const addresses = async (n: number) => {
     const deadline = Date.now() + 20_000;
     for (;;) {
       const shown = (await shell.tui.captureFullScrollback()).match(/Didn't open\? Open the sign-in page\./g)?.length ?? 0;
       if (shown > n) {
-        const written = Buffer.concat(stdoutFrames(tapePath).map((frame: { payload: Uint8Array }) => frame.payload)).toString("utf8");
-        return [...new Set([...written.matchAll(/\x1b\]8;id=fx-mcp-sign-in;([^\x1b]+)\x1b\\/g)].map((m) => m[1]!))];
+        const frames = await readWholeStdoutFrames(tapePath, Math.max(0, deadline - Date.now()));
+        const written = Buffer.concat(frames.map((frame: { payload: Uint8Array }) => frame.payload)).toString("utf8");
+        const links = [...written.matchAll(/\x1b\]8;id=fx-mcp-sign-in;([^\x1b]+)\x1b\\/g)].map((m) => m[1]!);
+        if (links.length >= shown) return [...new Set(links)];
       }
       if (Date.now() > deadline) throw new Error(`timed out waiting for sign-in link ${n + 1}`);
       await Bun.sleep(100);
@@ -371,6 +383,17 @@ test("contract: a check request that gets no answer ends at the server's timeout
   expect(r.out).toContain("Signed in to web, but fx couldn't check the login with it.");
   expect(r.code).toBe(0);
   expect(r.saved).toBe(true);
+  expect(r.verdict.verdict).toBe("ACCEPTED");
+}, 120_000);
+
+// Fixed. Before, the listener kept its port until the login ended, so a fixed
+// `callback_port` stayed taken while the code was redeemed and the token checked.
+test("contract: the listener stops listening once the browser comes back, before the code is redeemed and the token checked (trace ACCEPTED)", async () => {
+  const r = await signInScenario("signin-closed-while-checking", false, { gate: { tokenFault: "hang" }, web: { startup_timeout_ms: 3000, operation_timeout_ms: 3000 }, probeWhileChecking: true });
+  expect(r.whileChecking).toBe("closed");
+  expect(r.code).toBe(0);
+  expect(r.out).toContain("Signed in to web, but fx couldn't check the login with it.");
+  expect(r.after.result).toBe("closed");
   expect(r.verdict.verdict).toBe("ACCEPTED");
 }, 120_000);
 

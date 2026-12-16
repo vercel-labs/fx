@@ -5,6 +5,7 @@
 //! checks.
 
 const std = @import("std");
+const elicitation_url = @import("../protocol/elicitation_url.zig");
 const wire = @import("../protocol/wire.zig");
 
 const Allocator = std.mem.Allocator;
@@ -125,8 +126,11 @@ pub const Url = struct {
     rest: []const u8,
 };
 
-/// Splits an absolute http or https URL. Null for anything else.
+/// Splits an absolute http or https URL. Null for anything else, and for one
+/// with a space or control character in it, which a server's metadata may
+/// hold and a request line must not.
 pub fn parseUrl(url: []const u8) ?Url {
+    if (elicitation_url.hasSpaceOrControl(url)) return null;
     const sep = std.mem.find(u8, url, "://") orelse return null;
     const scheme = url[0..sep];
     const default_port: u16 = if (std.ascii.eqlIgnoreCase(scheme, "https"))
@@ -147,10 +151,12 @@ pub fn parseUrl(url: []const u8) ?Url {
         const tail = authority[close + 1 ..];
         if (tail.len > 0) {
             if (tail[0] != ':') return null;
+            if (!elicitation_url.portDigits(tail[1..])) return null;
             port = std.fmt.parseInt(u16, tail[1..], 10) catch return null;
         }
     } else if (std.mem.findScalarLast(u8, authority, ':')) |colon| {
         host = authority[0..colon];
+        if (!elicitation_url.portDigits(authority[colon + 1 ..])) return null;
         port = std.fmt.parseInt(u16, authority[colon + 1 ..], 10) catch return null;
     }
     if (host.len == 0) return null;
@@ -547,7 +553,49 @@ test "reads and checks both metadata documents" {
     try testing.expectError(error.IssuerMismatch, parseServerMetadata(a, ok, "https://auth.x.com/", "https://mcp.x.com/mcp"));
     try testing.expectError(error.NoPkce, parseServerMetadata(a, "{\"issuer\":\"https://a\",\"authorization_endpoint\":\"https://a/x\",\"token_endpoint\":\"https://a/t\"}", "https://a", "https://mcp.x.com/mcp"));
     try testing.expectError(error.NoPkce, parseServerMetadata(a, "{\"issuer\":\"https://a\",\"authorization_endpoint\":\"https://a/x\",\"token_endpoint\":\"https://a/t\",\"code_challenge_methods_supported\":[\"plain\"]}", "https://a", "https://mcp.x.com/mcp"));
+    // S256 written with escapes is listed; a broken escape is a document that is not valid; a spelling of another method lists nothing.
+    const pkce = [_]struct { []const u8, ?anyerror }{
+        .{ "[\"S\\u0032\\u0035\\u0036\"]", null },
+        .{ "[\"plain\",\"\\u0053256\"]", null },
+        .{ "[\"S\\u0032\\u0035\"]", error.NoPkce },
+        .{ "[\"pl\\u0061in\"]", error.NoPkce },
+        .{ "[\"S\\u00zz56\"]", error.Malformed },
+        .{ "[\"S\\ud800256\"]", error.Malformed },
+    };
+    for (pkce) |case| {
+        const doc = try a.print("{{\"issuer\":\"https://a\",\"authorization_endpoint\":\"https://a/x\",\"token_endpoint\":\"https://a/t\",\"code_challenge_methods_supported\":{s}}}", .{case[0]});
+        if (case[1]) |want| {
+            try testing.expectError(want, parseServerMetadata(a, doc, "https://a", "https://mcp.x.com/mcp"));
+        } else {
+            _ = try parseServerMetadata(a, doc, "https://a", "https://mcp.x.com/mcp");
+        }
+    }
     try testing.expectError(error.InsecureEndpoint, parseServerMetadata(a, "{\"issuer\":\"https://a\",\"authorization_endpoint\":\"http://a/x\",\"token_endpoint\":\"https://a/t\",\"code_challenge_methods_supported\":[\"S256\"]}", "https://a", "https://mcp.x.com/mcp"));
+}
+
+test "a URL with a space or control character is no URL, so discovery never fetches or uses one a server's metadata names" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const remote = "https://mcp.x.com/mcp";
+    var bytes: [0x22]u8 = undefined;
+    for (bytes[0..0x21], 0..) |*byte, b| byte.* = @intCast(b);
+    bytes[0x21] = 0x7f;
+    for (bytes) |byte| {
+        const url = try a.print("https://auth.x.com/token{c}X-Injected:1", .{byte});
+        try testing.expect(parseUrl(url) == null);
+        try testing.expectEqual(@as(?Refusal, .insecure), refusal(url, remote));
+        try testing.expect(!secureOrLoopback(url));
+    }
+    try testing.expect(parseUrl("https://auth.x.com/token~X-Injected:1") != null);
+    // A token endpoint, an issuer and a challenge's metadata URL, each with a CR LF from the server and no space.
+    const doc = "{\"issuer\":\"https://auth.x.com\",\"authorization_endpoint\":\"https://auth.x.com/a\",\"token_endpoint\":\"https://auth.x.com/t\\r\\nX-Injected:1\",\"code_challenge_methods_supported\":[\"S256\"]}";
+    try testing.expectError(error.InsecureEndpoint, parseServerMetadata(a, doc, "https://auth.x.com", remote));
+    try testing.expectError(error.Malformed, parseResourceMetadata(a, "{\"resource\":\"https://mcp.x.com/mcp\",\"authorization_servers\":[\"https://auth.x.com/\\r\\nX-Injected:1\"]}", remote));
+    const urls = try resourceMetadataUrls(a, remote, "https://mcp.x.com/prm\r\nX-Injected:1");
+    try testing.expectEqual(@as(usize, 2), urls.len);
+    for (urls) |u| try testing.expect(std.mem.findScalar(u8, u, '\n') == null);
+    try testing.expectError(error.InvalidUrl, serverMetadataUrls(a, "https://auth.x.com/\r\nX-Injected:1"));
 }
 
 test "the endpoints fx contacts follow the fetch rule; the browser's needs only HTTPS" {

@@ -93,6 +93,11 @@ export function leadingSystem(prompt: Message[]): number {
   return index;
 }
 
+/** A system message that carries only a GPT-6 effort update. */
+export function isEffortUpdate(message: Message): boolean {
+  return message.role === "system" && (message.providerOptions as any)?.openai?.reasoningEffortUpdate !== undefined;
+}
+
 export function isCompactionRequest(body: Body): boolean {
   return body.providerOptions?.anthropic?.compaction !== undefined || body.providerOptions?.openai?.compactionTrigger === true;
 }
@@ -136,10 +141,40 @@ function signedReasoning(family: Family | null, label: string, text: string): ob
 }
 
 /** A reply: a shell call that echoes, or the turn's final answer. `hold`
- * never answers; `overflow` refuses the request for its size. */
-export type StepReply = { kind: "tool"; text?: string } | { kind: "final"; text: string } | { kind: "hold" } | { kind: "overflow" };
+ * never answers; `overflow` refuses the request for its size; `refused`
+ * refuses it with a 400 that fx does not send again; `length` spends its
+ * output limit reasoning, with nothing to run or show, and reports
+ * `inputTokens` as the request's size. */
+export type StepReply = { kind: "tool"; text?: string } | { kind: "read"; path: string } | { kind: "final"; text: string } | { kind: "hold" } | { kind: "overflow" } | { kind: "refused" } | { kind: "refuses_updates" } | { kind: "length"; inputTokens: number };
+
+/** The 400 the AI Gateway returns when the model's own provider fails and
+ * a fallback that takes no effort update messages refuses the request. */
+function updateRefusal(model: string): Response {
+  const message = "Configuration updates are only supported by GPT-6 and later models";
+  const type = "AI_UnsupportedFunctionalityError";
+  return Response.json({
+    error: { message, type, param: { error: message, statusCode: 400, name: type, message, functionality: "Message-level reasoningEffortUpdate", type } },
+    providerMetadata: { gateway: { routing: { originalModelId: model, resolvedProvider: "openai", fallbacksAvailable: ["bedrock"] } } },
+  }, { status: 400 });
+}
+
+/** The 400 AI Gateway returned live for an OpenAI compaction request whose
+ * output limit was 8,192 tokens. */
+function openaiCompactionOutputRefusal(model: string): Response {
+  const message = "'compaction_trigger' requires 'max_output_tokens' to be at least 20000 when specified.";
+  const type = "AI_APICallError";
+  return Response.json({
+    error: { message, type, param: { error: message, statusCode: 400, name: type, message, isRetryable: false, type } },
+    providerMetadata: { gateway: { routing: { originalModelId: model, resolvedProvider: "openai", fallbacksAvailable: ["bedrock"] } } },
+  }, { status: 400 });
+}
 
 /** How the provider answers a compaction request. `hold` never answers. */
+/** The 400 a provider returns for a request longer than its context window. */
+function contextOverflow(): Response {
+  return Response.json({ error: { type: "invalid_request_error", code: "context_length_exceeded", message: "The request exceeds the context window." } }, { status: 400 });
+}
+
 export type CompactionReply =
   | { kind: "block" }
   | { kind: "status"; status: number }
@@ -148,6 +183,18 @@ export type CompactionReply =
   | { kind: "empty" }
   | { kind: "cut" }
   | { kind: "oversized" }
+  /** The 400 the AI Gateway returns when a fallback that takes no effort
+   * update messages answers in place of the model's own provider. */
+  | { kind: "refuses_updates" }
+  /** The provider refuses the compaction request as longer than its context window. */
+  | { kind: "overflow" }
+  /** A whole block the other family writes, which this model cannot read. */
+  | { kind: "other_family" }
+  /** An OpenAI block with its item ID and no sealed content, or empty content. */
+  | { kind: "no_sealed_content" }
+  | { kind: "empty_sealed_content" }
+  /** An Anthropic block whose signed text is only blanks. */
+  | { kind: "blank_text" }
   | { kind: "hold" };
 
 export type Observed = {
@@ -169,6 +216,10 @@ export type ProviderGatewayOptions = {
   compaction: (request: Observed) => CompactionReply;
   /** Called when a held compaction or step request arrives. */
   onHold?: (request: Observed) => void;
+  /** Whether this request's signatures and blocks are checked; always when
+   * unset. A test that makes a log as an older fx saved it turns the checks
+   * off while it does: replies are still signed and recorded. */
+  checksSignatures?: () => boolean;
 };
 
 export function startProviderGateway(options: ProviderGatewayOptions) {
@@ -179,9 +230,14 @@ export function startProviderGateway(options: ProviderGatewayOptions) {
   const counts = { provider: 0, fx: 0, blocks: 0 };
   let gateway: ReturnType<typeof startDynamicFakeGateway>;
 
+  // What a reply's reasoning is bound to: the prompt before it, with each
+  // block read as what it covers. An effort update message binds nothing:
+  // GPT-6 kept an earlier turn's reasoning usable with the update before it
+  // removed (measured live, round 12, seq 294-299). Every other message binds.
   const canonical = (family: Family, prompt: Message[]): unknown[] => {
     const out: unknown[] = [];
     for (const message of prompt) {
+      if (isEffortUpdate(message)) continue;
       const key = blockKeyOf(message);
       if (key !== null && blocks.get(key)?.family === family.name) out.push(...blocks.get(key)!.covers);
       else out.push(withoutCacheMarkers(message));
@@ -199,7 +255,7 @@ export function startProviderGateway(options: ProviderGatewayOptions) {
     const kind: Observed["kind"] = isCompactionRequest(body) ? "compaction" : isFxSummaryRequest(body) ? "fx_summary" : "agent";
     const request: Observed = { index: observed.length, model, kind, body, signatures: [] };
     observed.push(request);
-    for (const [index, message] of binds ? body.prompt.entries() : []) {
+    for (const [index, message] of binds && (options.checksSignatures?.() ?? true) ? body.prompt.entries() : []) {
       const key = blockKeyOf(message);
       if (key !== null && blocks.get(key)?.family !== family.name) {
         edits.push(`request ${request.index}: block ${key} sent to ${model} at prompt.${index}`);
@@ -221,6 +277,13 @@ export function startProviderGateway(options: ProviderGatewayOptions) {
     }
     if (kind === "compaction") {
       counts.provider += 1;
+      // OpenAI refuses an on-demand compaction whose output limit is below
+      // 20,000 tokens (recorded live through AI Gateway, December 2026).
+      const outputLimit = (body as { maxOutputTokens?: number }).maxOutputTokens;
+      if (family.name === "openai" && outputLimit !== undefined && outputLimit < 20_000) {
+        edits.push(`request ${request.index}: compaction with maxOutputTokens ${outputLimit}`);
+        return openaiCompactionOutputRefusal(model);
+      }
       const answer = options.compaction(request);
       switch (answer.kind) {
         case "block": {
@@ -234,6 +297,10 @@ export function startProviderGateway(options: ProviderGatewayOptions) {
         }
         case "status":
           return new Response(JSON.stringify({ error: { type: "overloaded_error", message: "Overloaded" } }), { status: answer.status, headers: { "content-type": "application/json" } });
+        case "refuses_updates":
+          return updateRefusal(model);
+        case "overflow":
+          return contextOverflow();
         case "no_block":
           return fakeGatewaySse([{ type: "text-delta", id: "t", delta: "I cannot summarize this." }, { type: "finish", finishReason: { unified: "stop", raw: "end_turn" }, usage: usage(raw) }]);
         case "answer":
@@ -258,6 +325,25 @@ export function startProviderGateway(options: ProviderGatewayOptions) {
             { type: "finish", finishReason: family.name === "anthropic" ? { unified: "other", raw: "compaction" } : { unified: "stop" }, usage: usage(raw) },
           ]);
         }
+        // The malformed blocks below are never registered: a later request
+        // that sends one is refused, as a provider refuses a block it cannot read.
+        case "other_family": {
+          const other = family.name === "anthropic" ? FAMILIES.openai : FAMILIES.anthropic;
+          return new Response(other.compactionReply(`BLK_${other.name}_for_${family.name}`), { headers: { "content-type": "text/event-stream" } });
+        }
+        case "no_sealed_content":
+        case "empty_sealed_content":
+          return fakeGatewaySse([
+            { type: "custom", kind: "openai.compaction", providerMetadata: { openai: { type: "compaction", itemId: "BLK_unsealed", ...(answer.kind === "empty_sealed_content" ? { encryptedContent: "" } : {}) } } },
+            { type: "finish", finishReason: { unified: "stop" }, usage: usage(raw) },
+          ]);
+        case "blank_text":
+          return fakeGatewaySse([
+            { type: "text-start", id: "0", providerMetadata: { anthropic: { type: "compaction", signature: "BLK_blank" } } },
+            { type: "text-delta", id: "0", delta: "   " },
+            { type: "text-end", id: "0" },
+            { type: "finish", finishReason: { unified: "other", raw: "compaction" }, usage: usage(raw) },
+          ]);
         case "hold":
           options.onHold?.(request);
           return new Promise<Response>(() => {});
@@ -272,17 +358,29 @@ export function startProviderGateway(options: ProviderGatewayOptions) {
       options.onHold?.(request);
       return new Promise<Response>(() => {});
     }
-    if (answer.kind === "overflow") {
-      return Response.json({ error: { type: "invalid_request_error", code: "context_length_exceeded", message: "The request exceeds the context window." } }, { status: 400 });
+    if (answer.kind === "refuses_updates") return updateRefusal(model);
+    if (answer.kind === "refused") return reject("The request was refused.");
+    if (answer.kind === "overflow") return contextOverflow();
+    if (answer.kind === "length") {
+      return fakeGatewaySse([
+        ...signedReasoning(null, `cut${request.index}`, "Still thinking."),
+        { type: "finish", finishReason: { unified: "length", raw: "max_output_tokens" }, usage: { inputTokens: { total: answer.inputTokens }, outputTokens: { total: 8192 } } },
+      ]);
     }
     const label = `s${request.index}`;
     if (binds) request.signatures.push(`SIG_${label}`);
-    const reasoning = signedReasoning(binds ? family : null, label, answer.kind === "tool" ? "Run the command." : "Answer now.");
+    const reasoning = signedReasoning(binds ? family : null, label, answer.kind === "final" ? "Answer now." : "Run the command.");
     const frames = answer.kind === "tool"
       ? [
           ...reasoning,
           ...(answer.text ? [{ type: "text-delta", id: `text_${label}`, delta: answer.text }] : []),
           { type: "tool-call", toolCallId: `call_${label}`, toolName: "shell", input: JSON.stringify({ request: { action: "run", command: "echo ok", yield_time_ms: 2000 } }) },
+          { type: "finish", finishReason: { unified: "tool-calls", raw: "tool_use" }, usage: usage(raw) },
+        ]
+      : answer.kind === "read"
+      ? [
+          ...reasoning,
+          { type: "tool-call", toolCallId: `call_${label}`, toolName: "read_file", input: JSON.stringify({ path: answer.path }) },
           { type: "finish", finishReason: { unified: "tool-calls", raw: "tool_use" }, usage: usage(raw) },
         ]
       : [

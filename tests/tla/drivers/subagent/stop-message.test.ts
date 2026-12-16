@@ -23,12 +23,14 @@
 //   FX_TLA_STOP_STRESS=40                       adds walks that stop and message 40 subagents in one step, that message 40 starting ones,
 //                                               and that start one more beside 40 idle ones
 //   FX_TLA_REPEAT=3                             runs each walk 3 times
-//   FX_BIN=<binary>                             drives another build
+//   FX_TLA_BIN=<binary>                         drives another build
 import { expect, test } from "bun:test";
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { artifacts, binary, repetitions, targetHelpers, testEnvironment } from "../lib/context";
+import { artifacts, binary, repetitions, targetHelpers, targetModule, testEnvironment } from "../lib/context";
 import { TLA_ROOT, tlcToolchain, writeJson } from "../lib/tlc";
+
+const { parseCompleteJsonlLines } = await targetModule("saved-sessions.ts");
 
 const MAIN_MARK = "SMW_MAIN";
 const TOKEN = /SMW-(s\d+)-(\d+)/g;
@@ -383,13 +385,7 @@ async function runWalk(walk: Walk, dir: string): Promise<Result> {
     if (!existsSync(v2)) return [];
     return readdirSync(v2).map((id) => join(v2, id, "log.jsonl")).filter(existsSync).map((log) => readFileSync(log, "utf8"));
   };
-  const records = () => logs().flatMap((text) => text.split("\n").filter(Boolean).map((line) => {
-    try {
-      return JSON.parse(line);
-    } catch {
-      return {};
-    }
-  }));
+  const records = () => logs().flatMap((text) => parseCompleteJsonlLines(text));
   const childIds = (sub: string) => new Set(records().filter((r) => r.kind === "child_spawned" && r.data?.agent === sub).map((r) => r.child as string));
   const finishedCount = (sub: string) => {
     const ids = childIds(sub);

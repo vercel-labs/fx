@@ -14,6 +14,7 @@ import {
   fakeGatewayFinalText,
   fakeGatewayToolCall,
   fxChildEnv,
+  plainEnv,
   startFakeGateway,
 } from "../tmux-helpers";
 
@@ -152,7 +153,7 @@ const fxEnv = fxChildEnv({
 async function runFx(args: string[], extraEnv: Record<string, string> = {}) {
   const child = Bun.spawn([fxBin, ...args], {
     cwd: workspace,
-    env: { ...fxEnv, ...extraEnv },
+    env: plainEnv({ ...fxEnv, ...extraEnv }),
     stdout: "pipe",
     stderr: "pipe",
   });
@@ -198,7 +199,7 @@ async function askOverAcp() {
   const gateway = startFakeGateway(gatewaySteps());
   const child = Bun.spawn([fxBin, "acp"], {
     cwd: workspace,
-    env: { ...fxEnv, FX_GATEWAY_BASE_URL: gateway.baseUrl, FX_GATEWAY_CHAT_URL: gateway.chatUrl },
+    env: plainEnv({ ...fxEnv, FX_GATEWAY_BASE_URL: gateway.baseUrl, FX_GATEWAY_CHAT_URL: gateway.chatUrl }),
     stdin: "pipe",
     stdout: "pipe",
     stderr: "inherit",

@@ -211,7 +211,7 @@ pub fn Adapter(comptime Host: type) type {
             const len: usize = @intCast(result);
             if (len > buffer.len) return error.InvalidContract;
 
-            const parsed = json_decode.parseFromSlice(JsonInfo, alloc, buffer[0..len], .{}) catch |err| switch (err) {
+            const parsed = json_decode.text_only.parseFromSlice(JsonInfo, alloc, buffer[0..len], .{}) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 else => return error.InvalidContract,
             };
@@ -422,8 +422,9 @@ fn rangesOverlap(a_offset: u32, a_len: u32, b_offset: u32, b_len: u32) bool {
     return @as(u64, a_offset) < b_end and @as(u64, b_offset) < a_end;
 }
 
+/// Never negative; the widest gap between two i64 clocks still fits u64.
 fn elapsedMs(started_ms: i64, ended_ms: i64) u64 {
-    return @intCast(@max(ended_ms - started_ms, 0));
+    return @intCast(@max(@as(i128, ended_ms) - started_ms, 0));
 }
 
 fn copyPath(storage: *[max_info_bytes]u8, offset: *usize, path: []const u8) ?PathSpan {
@@ -481,6 +482,12 @@ const FakeInfoHost = struct {
     }
 };
 
+test "workspace elapsed time never overflows on clocks at the ends of i64" {
+    try std.testing.expectEqual(@as(u64, std.math.maxInt(u64)), elapsedMs(std.math.minInt(i64), std.math.maxInt(i64)));
+    try std.testing.expectEqual(@as(u64, 0), elapsedMs(std.math.maxInt(i64), std.math.minInt(i64)));
+    try std.testing.expectEqual(@as(u64, 5), elapsedMs(10, 15));
+}
+
 test "workspace info is unavailable when the host adapter is absent" {
     FakeInfoHost.available_result = 0;
     defer FakeInfoHost.available_result = 1;
@@ -528,6 +535,10 @@ test "workspace info rejects invalid host contracts and stable error codes" {
         "{\"version\":1,\"root\":\"/workspace\",\"cwd\":\"/workspace\",\"home\":\"/home/visitor\",\"git\":true,\"ephemeral\":true,\"permission\":\"prompt\"}",
         "{\"version\":1,\"root\":\"/workspace\",\"cwd\":\"/workspace\",\"home\":\"/home/visitor\",\"git\":false,\"ephemeral\":false,\"permission\":\"prompt\"}",
         "{\"version\":1,\"root\":\"/workspace\",\"cwd\":\"/workspace\",\"home\":\"/home/visitor\",\"git\":false,\"ephemeral\":true,\"permission\":\"allow\"}",
+        // Text as arrays of numbers, which a JSON host never sends: "/w" and
+        // "prompt" as bytes.
+        "{\"version\":1,\"root\":[47,119],\"cwd\":[47,119],\"home\":\"/home/visitor\",\"git\":false,\"ephemeral\":true,\"permission\":\"prompt\"}",
+        "{\"version\":1,\"root\":\"/workspace\",\"cwd\":\"/workspace\",\"home\":\"/home/visitor\",\"git\":false,\"ephemeral\":true,\"permission\":[112,114,111,109,112,116]}",
     };
     for (invalid) |payload| {
         FakeInfoHost.info_json = payload;

@@ -30,15 +30,40 @@
 # reads the stable instructions after it, which openai-current-context.cfg
 # shows fx did not before.
 #
+# p6-openai-effort.cfg adds a turn that asks for another reasoning effort on
+# GPT-6: the request keeps the session's first effort and an update block rides
+# right before that turn's message (D106). p6-mutant-effort-follows-current.cfg
+# lets the request's own effort follow the turn, as fx did, which
+# MidSessionKeepsHistory catches.
 # p6-summary.cfg and p6-openai-summary.cfg add fx's own summary inside a turn: a
 # turn that sent an earlier turn's turn context captures the current one there,
 # so the next turn sends the same bytes. p6-mutant-summary-stale.cfg keeps the
 # earlier copy and saves none, as fx did, which MidSessionKeepsHistory catches.
+# p6-openai-effort-summary.cfg turns on both: fx's summary restarts the request's
+# effort at the running turn's (D106), and only the request right after a
+# summary that changed it may miss the stable prefix. The two mutants above run
+# again with both events on (p6-mutant-effort-follows-current-summary.cfg,
+# p6-mutant-summary-stale-effort.cfg), and p6-mutant-anchor-restarts-at-effort.cfg
+# restarts the effort at an effort turn too, which that exception must not hide.
 #
 # p6-attach.cfg and p6-openai-attach.cfg add a user turn that attaches a file from a
 # folder with its own AGENTS.md, as an ACP client does: its rules ride on that turn's
 # own message. p6-mutant-attach-in-instructions.cfg puts them in the instructions for
 # that turn, as fx did, which MidSessionKeepsHistory catches.
+#
+# p6-edit.cfg and p6-openai-edit.cfg add a user turn after the person edited a rule
+# file the instructions hold: the change rides on that turn's own message.
+# p6-mutant-edit-in-instructions.cfg gathers the rules into the instructions again,
+# as fx did, which MidSessionKeepsHistory catches.
+#
+# p6-closed-edit.cfg and p6-openai-closed-edit.cfg add the first turn after fx
+# restarted when such a file changed while fx was closed: the session saved the
+# rules it sent, so the change rides on that turn's message too. Both also check
+# EditReachesModel, as p6-edit.cfg and p6-openai-edit.cfg do.
+# p6-current-closed-edit.cfg gathers the rules again in the new process, as fx
+# did, which MidSessionKeepsHistory catches, and
+# p6-mutant-closed-edit-not-noted.cfg keeps the instructions but not the copies,
+# so the edit never reaches the model, which EditReachesModel catches.
 #
 # The openai-*.cfg configs check the same designs under OpenAI GPT-5.6 and later
 # rules (Family = "openai"). openai-mutant-explicit-only.cfg is the agent request
@@ -50,7 +75,7 @@
 # Needs Java 11+ and tla2tools.jar, as ../README.md describes.
 set -eu
 
-cd "$(dirname "$0")"
+CDPATH='' cd -- "$(dirname -- "$0")/."
 # shellcheck source=../lib/tlc.sh
 . ../lib/tlc.sh
 
@@ -97,12 +122,25 @@ MCPromptCache p6-mutant-stale-in-instructions MidSessionKeepsHistory -deadlock
 MCPromptCache p6-attach - -deadlock
 MCPromptCache p6-openai-attach - -deadlock
 MCPromptCache p6-mutant-attach-in-instructions MidSessionKeepsHistory -deadlock
+MCPromptCache p6-edit - -deadlock
+MCPromptCache p6-openai-edit - -deadlock
+MCPromptCache p6-mutant-edit-in-instructions MidSessionKeepsHistory -deadlock
+MCPromptCache p6-closed-edit - -deadlock
+MCPromptCache p6-openai-closed-edit - -deadlock
+MCPromptCache p6-current-closed-edit MidSessionKeepsHistory -deadlock
+MCPromptCache p6-mutant-closed-edit-not-noted EditReachesModel -deadlock
 MCPromptCache p6-overlay - -deadlock
 MCPromptCache p6-openai-overlay - -deadlock
 MCPromptCache p6-mutant-overlay-rebuilt MidSessionKeepsHistory -deadlock
 MCPromptCache p6-mutant-overlay-not-saved MidSessionKeepsHistory -deadlock
 MCPromptCache p6-mutant-skill-swapped MidSessionKeepsHistory -deadlock
+MCPromptCache p6-openai-effort - -deadlock
+MCPromptCache p6-mutant-effort-follows-current MidSessionKeepsHistory -deadlock
 MCPromptCache p6-summary - -deadlock
 MCPromptCache p6-openai-summary - -deadlock
 MCPromptCache p6-mutant-summary-stale MidSessionKeepsHistory -deadlock
+MCPromptCache p6-openai-effort-summary - -deadlock
+MCPromptCache p6-mutant-effort-follows-current-summary MidSessionKeepsHistory -deadlock
+MCPromptCache p6-mutant-summary-stale-effort MidSessionKeepsHistory -deadlock
+MCPromptCache p6-mutant-anchor-restarts-at-effort MidSessionKeepsHistory -deadlock
 EOT

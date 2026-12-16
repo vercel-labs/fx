@@ -133,8 +133,10 @@ pub fn repoFilters(alloc: Allocator, workspace_root: []const u8) RepoFiltersErro
     const context = try git_config.Context.fromEnvironment(arena, found);
     const loaded = try git_config.loadRepositoryEveryInclude(arena, &context);
     if (loaded.unavailable.len > 0) {
-        for (loaded.unavailable) |source| {
-            debug_trace.logf("indexer", "filter names unavailable reason={s} path={s}", .{ source.reason, source.path });
+        if (debug_trace.isScopeEnabled("indexer")) {
+            for (loaded.unavailable) |source| {
+                debug_trace.logf("indexer", "filter names unavailable reason={s} path={s}", .{ source.reason, source.path });
+            }
         }
         return error.RepoConfigUnavailable;
     }

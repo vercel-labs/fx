@@ -12,11 +12,6 @@ const Allocator = std.mem.Allocator;
 
 pub const InsertResult = editor_state.InsertResult;
 
-pub const PickerPolicy = enum {
-    preserve,
-    clear,
-};
-
 /// Borrows the state changed by one layout-independent composer insertion.
 /// The containing runtime retains ownership of every pointer and allocation.
 pub const State = struct {
@@ -69,9 +64,8 @@ pub const State = struct {
         self: State,
         alloc: Allocator,
         byte: u8,
-        picker_policy: PickerPolicy,
     ) Allocator.Error!void {
-        try self.insertSlice(alloc, &.{byte}, picker_policy);
+        try self.insertSlice(alloc, &.{byte});
     }
 
     pub fn insertByteBounded(
@@ -79,20 +73,48 @@ pub const State = struct {
         alloc: Allocator,
         byte: u8,
         max_len: usize,
-        picker_policy: PickerPolicy,
     ) Allocator.Error!InsertResult {
-        return self.insertSliceBounded(alloc, &.{byte}, max_len, picker_policy);
+        return self.insertSliceBounded(alloc, &.{byte}, max_len);
     }
 
+    /// Inserts typed `bytes`: a typed space that an auto separator already
+    /// stands for at the cursor is absorbed instead of added.
     pub fn insertSlice(
         self: State,
         alloc: Allocator,
         bytes: []const u8,
-        picker_policy: PickerPolicy,
+    ) Allocator.Error!void {
+        // A claim that misses clears a stale pending separator; the insert
+        // discards it anyway once it lands, so a failed insert puts it back.
+        const pending_auto_separator = self.entities.pending_auto_separator;
+        if (isTypedSpace(bytes) and self.claimAutoSeparator(' ')) return;
+        self.insertLiteralSlice(alloc, bytes) catch |err| {
+            self.entities.pending_auto_separator = pending_auto_separator;
+            return err;
+        };
+    }
+
+    /// Gives the image's separator that ends at the cursor to the person,
+    /// for a paste of only that space, with every effect of a typed space
+    /// that the separator absorbs. False when no image's own separator ends
+    /// at the cursor.
+    pub fn claimImageSeparator(self: State) bool {
+        if (!self.entities.claimImageSeparator(self.edit.input.items, self.edit.cursor)) return false;
+        self.entities.discardPendingAutoSeparator();
+        self.vertical_navigation.reset();
+        self.reconcilePickerAfterEdit();
+        return true;
+    }
+
+    /// Inserts `bytes` exactly as they are, for a paste: a paste never
+    /// counts as a typed space. Every allocation comes before the first
+    /// change, so an insert that cannot allocate changes nothing.
+    fn insertLiteralSlice(
+        self: State,
+        alloc: Allocator,
+        bytes: []const u8,
     ) Allocator.Error!void {
         if (bytes.len == 0) return;
-        if (bytes.len == 1 and self.claimPendingAutoSeparator(bytes[0], picker_policy)) return;
-
         const insert_start = self.edit.cursor;
         var prepared = if (self.entities.entityContaining(
             self.edit.input.items,
@@ -109,11 +131,11 @@ pub const State = struct {
                 insert_start + bytes.len,
             );
         defer prepared.deinit(alloc);
+        try self.edit.input.ensureUnusedCapacity(alloc, bytes.len);
         self.entities.discardPendingAutoSeparator();
         self.vertical_navigation.reset();
-        self.applyPickerPolicy(picker_policy);
         self.entities.convertSkillTokenContaining(alloc, insert_start);
-        try self.edit.insertSlice(alloc, bytes);
+        self.edit.insertSliceAssumeCapacity(bytes);
         self.entities.shiftForInsert(alloc, insert_start, bytes.len);
         self.reconcilePickerAfterEdit();
         self.history.commit(alloc, &prepared);
@@ -124,12 +146,11 @@ pub const State = struct {
         alloc: Allocator,
         bytes: []const u8,
         max_len: usize,
-        picker_policy: PickerPolicy,
     ) Allocator.Error!InsertResult {
         if (!self.canInsert(bytes.len, max_len)) {
-            if (bytes.len == 1) {
+            if (isTypedSpace(bytes)) {
                 const pending_auto_separator = self.entities.pending_auto_separator;
-                if (self.claimPendingAutoSeparator(bytes[0], picker_policy)) {
+                if (self.claimAutoSeparator(' ')) {
                     self.input_limit_rejection.* = input_limit_rejection.clear();
                     return .inserted;
                 }
@@ -138,7 +159,20 @@ pub const State = struct {
             return .limit_exceeded;
         }
 
-        try self.insertSlice(alloc, bytes, picker_policy);
+        try self.insertSlice(alloc, bytes);
+        self.input_limit_rejection.* = input_limit_rejection.clear();
+        return .inserted;
+    }
+
+    /// `insertLiteralSlice` within `max_len`, for a paste.
+    pub fn insertLiteralSliceBounded(
+        self: State,
+        alloc: Allocator,
+        bytes: []const u8,
+        max_len: usize,
+    ) Allocator.Error!InsertResult {
+        if (!self.canInsert(bytes.len, max_len)) return .limit_exceeded;
+        try self.insertLiteralSlice(alloc, bytes);
         self.input_limit_rejection.* = input_limit_rejection.clear();
         return .inserted;
     }
@@ -158,28 +192,23 @@ pub const State = struct {
         self.reconcilePickerAfterEdit();
     }
 
-    fn claimPendingAutoSeparator(
+    fn isTypedSpace(bytes: []const u8) bool {
+        return bytes.len == 1 and bytes[0] == ' ';
+    }
+
+    fn claimAutoSeparator(
         self: State,
         byte: u8,
-        picker_policy: PickerPolicy,
     ) bool {
-        if (!self.entities.claimPendingAutoSeparator(
+        if (!self.entities.claimAutoSeparator(
             self.edit.input.items,
             self.edit.cursor,
             byte,
         )) return false;
 
         self.vertical_navigation.reset();
-        self.applyPickerPolicy(picker_policy);
         self.reconcilePickerAfterEdit();
         return true;
-    }
-
-    fn applyPickerPolicy(self: State, picker_policy: PickerPolicy) void {
-        switch (picker_policy) {
-            .preserve => {},
-            .clear => self.picker.clearModelPickerFlow(),
-        }
     }
 
     fn reconcilePickerAfterEdit(self: State) void {
@@ -198,9 +227,10 @@ test "bounded insertion rejects before applying the successful transition" {
 
     var picker: picker_state.State = .{};
     defer picker.deinit(alloc);
-    try picker.beginModelPickerFlow(alloc, "openai/gpt-5", 2, false, false, .effort);
-    picker.file_completion_index = 3;
-    picker.file_completion_window_start = 1;
+    picker.draft.effort_highlight = .auto;
+    picker.draft.speed_highlight = "fast";
+    picker.draft.file_completion_index = 3;
+    picker.draft.file_completion_window_start = 1;
 
     var entities: registered_entities.State = .{};
     defer entities.deinit(alloc);
@@ -226,25 +256,25 @@ test "bounded insertion rejects before applying the successful transition" {
 
     try std.testing.expectEqual(
         editor_state.InsertResult.limit_exceeded,
-        try insertion.insertSliceBounded(alloc, "!", "expanded".len, .clear),
+        try insertion.insertSliceBounded(alloc, "!", "expanded".len),
     );
     try std.testing.expectEqualStrings(placeholder, edit.input.items);
     try std.testing.expectEqual(@as(?usize, 7), vertical.preferredColumn());
     try std.testing.expectEqual(text_scalar.Owner.composer, rejection.owner.?);
-    try std.testing.expectEqual(picker_state.ModelPickerStage.effort, picker.model_picker_stage);
-    try std.testing.expectEqual(@as(usize, 3), picker.file_completion_index);
-    try std.testing.expectEqual(@as(usize, 1), picker.file_completion_window_start);
+    try std.testing.expect(picker.draft.effort_highlight != null);
+    try std.testing.expectEqual(@as(usize, 3), picker.draft.file_completion_index);
+    try std.testing.expectEqual(@as(usize, 1), picker.draft.file_completion_window_start);
 
     try std.testing.expectEqual(
         editor_state.InsertResult.inserted,
-        try insertion.insertSliceBounded(alloc, "!", "expanded!".len, .clear),
+        try insertion.insertSliceBounded(alloc, "!", "expanded!".len),
     );
     try std.testing.expectEqualStrings(placeholder ++ "!", edit.input.items);
     try std.testing.expectEqual(@as(?usize, null), vertical.preferredColumn());
     try std.testing.expect(rejection.owner == null);
-    try std.testing.expectEqual(picker_state.ModelPickerStage.model, picker.model_picker_stage);
-    try std.testing.expectEqual(@as(usize, 3), picker.file_completion_index);
-    try std.testing.expectEqual(@as(usize, 1), picker.file_completion_window_start);
+    try std.testing.expect(picker.draft.effort_highlight == null);
+    try std.testing.expectEqual(@as(usize, 3), picker.draft.file_completion_index);
+    try std.testing.expectEqual(@as(usize, 1), picker.draft.file_completion_window_start);
     try std.testing.expectEqual(@as(?usize, "expanded!".len), pasted_blocks.expandedLen(
         edit.input.items,
         entities.pasted_blocks.items,
@@ -282,11 +312,11 @@ test "bounded rejection preserves a pending auto separator" {
 
     try std.testing.expectEqual(
         InsertResult.limit_exceeded,
-        try insertion.insertByteBounded(alloc, 'x', edit.input.items.len, .clear),
+        try insertion.insertByteBounded(alloc, 'x', edit.input.items.len),
     );
     try std.testing.expectEqual(
         InsertResult.inserted,
-        try insertion.insertByteBounded(alloc, ' ', edit.input.items.len, .clear),
+        try insertion.insertByteBounded(alloc, ' ', edit.input.items.len),
     );
     try std.testing.expectEqualStrings("@AGENTS.md ", edit.input.items);
 }

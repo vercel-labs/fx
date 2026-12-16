@@ -18,7 +18,7 @@
 #   ./check.sh rex-rename rex-rename-mutation-end-without-lock
 set -eu
 
-cd "$(dirname "$0")"
+CDPATH='' cd -- "$(dirname -- "$0")/."
 # shellcheck source=../lib/tlc.sh
 . ../lib/tlc.sh
 

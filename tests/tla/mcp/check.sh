@@ -29,7 +29,7 @@
 # Needs Java 11+, python3, and tla2tools.jar, as ../README.md describes.
 set -eu
 
-cd "$(dirname "$0")"
+CDPATH='' cd -- "$(dirname -- "$0")/."
 python3 run.py check "$@"
 python3 run.py mutate "$@"
 

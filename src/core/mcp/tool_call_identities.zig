@@ -8,6 +8,8 @@
 //! the client system prompt; an unreadable record is dropped.
 
 const std = @import("std");
+const collections = @import("../shared/collections.zig");
+const text_utils = @import("../shared/text_utils.zig");
 const io_mod = @import("../shared/io.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const catalog_state = @import("catalog_state.zig");
@@ -33,7 +35,7 @@ pub const Target = union(enum) {
 
 pub const Record = struct {
     mutex: std.Io.Mutex = .init,
-    entries: std.array_hash_map.String(Identity) = .empty,
+    entries: collections.StringArrayMap(Identity) = .empty,
 
     pub fn deinit(self: *Record, alloc: Allocator) void {
         for (self.entries.keys(), self.entries.values()) |name, identity| {
@@ -117,7 +119,7 @@ pub const Record = struct {
     }
 
     fn writeEntry(w: *std.Io.Writer, name: []const u8, identity: Identity) error{OutOfMemory}!void {
-        std.json.Stringify.value(name, .{}, w) catch return error.OutOfMemory;
+        text_utils.writeJsonCompact(name, w) catch return error.OutOfMemory;
         w.writeByte(':') catch return error.OutOfMemory;
         std.json.Stringify.value(.{
             .server = identity.server,

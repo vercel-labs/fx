@@ -5,6 +5,7 @@
 //! honors a one-shot file latch used by the tmux scenario runner.
 
 const std = @import("std");
+const text_utils = @import("../../core/shared/text_utils.zig");
 const io_mod = @import("../../core/shared/io.zig");
 const debug_trace = @import("../../core/shared/debug_trace.zig");
 const record_tape = @import("../../core/workspace/record_tape.zig");
@@ -242,13 +243,12 @@ pub const UiObserver = struct {
         while (try rows.next()) |observed| {
             if (observed.row > 1) try out.writer.writeByte(',');
             try out.writer.print("{{\"row\":{d},\"owner\":", .{observed.row});
-            try std.json.Stringify.value(
+            try text_utils.writeJsonCompact(
                 @tagName(observed.owner),
-                .{},
                 &out.writer,
             );
             try out.writer.writeAll(",\"text\":");
-            try std.json.Stringify.value(observed.text, .{}, &out.writer);
+            try text_utils.writeJsonCompact(observed.text, &out.writer);
             try out.writer.writeAll(",\"provenance\":");
             try writeProvenanceJson(&out.writer, observed.provenance);
             try out.writer.writeByte('}');
@@ -404,14 +404,14 @@ pub const UiObserver = struct {
             "{{\"scenario\":",
             .{},
         );
-        try std.json.Stringify.value(arm.scenario, .{}, &checkpoint.writer);
+        try text_utils.writeJsonCompact(arm.scenario, &checkpoint.writer);
         try checkpoint.writer.writeAll(",\"checkpoint\":");
-        try std.json.Stringify.value(arm.checkpoint, .{}, &checkpoint.writer);
+        try text_utils.writeJsonCompact(arm.checkpoint, &checkpoint.writer);
         try checkpoint.writer.print(
             ",\"sequence\":{d},\"kind\":",
             .{sequence},
         );
-        try std.json.Stringify.value(@tagName(arm.kind), .{}, &checkpoint.writer);
+        try text_utils.writeJsonCompact(@tagName(arm.kind), &checkpoint.writer);
         try checkpoint.writer.writeAll("}\n");
         try self.writeArtifact(alloc, "checkpoint.json", checkpoint.written());
 
@@ -659,7 +659,7 @@ fn writeActivityJson(
         .none => try writer.writeAll("{\"kind\":\"none\"}"),
         .turn_thinking => |thinking| {
             try writer.writeAll("{\"kind\":\"turn_thinking\",\"label\":");
-            try std.json.Stringify.value(thinking.label, .{}, writer);
+            try text_utils.writeJsonCompact(thinking.label, writer);
             try writer.writeByte('}');
         },
         .tool_slot => |tool| {
@@ -667,12 +667,12 @@ fn writeActivityJson(
                 tool.entry_id,
                 if (tool.active) "true" else "false",
             });
-            try std.json.Stringify.value(@tagName(tool.kind), .{}, writer);
+            try text_utils.writeJsonCompact(@tagName(tool.kind), writer);
             try writer.writeAll(",\"fallback_label\":");
-            try std.json.Stringify.value(tool.fallback_label, .{}, writer);
+            try text_utils.writeJsonCompact(tool.fallback_label, writer);
             try writer.writeAll(",\"thinking_label\":");
             if (tool.thinking_label) |label| {
-                try std.json.Stringify.value(label, .{}, writer);
+                try text_utils.writeJsonCompact(label, writer);
             } else {
                 try writer.writeAll("null");
             }
@@ -692,7 +692,7 @@ fn writeProvenanceJson(
     switch (source) {
         .entry => |entry| {
             try writer.print("{{\"kind\":\"entry\",\"entry_id\":{d},\"entry_class\":", .{entry.entry_id});
-            try std.json.Stringify.value(@tagName(entry.entry_class), .{}, writer);
+            try text_utils.writeJsonCompact(@tagName(entry.entry_class), writer);
             try writer.writeAll("}");
         },
         .block_separator,
@@ -702,7 +702,7 @@ fn writeProvenanceJson(
         .empty_transcript,
         => {
             try writer.writeAll("{\"kind\":");
-            try std.json.Stringify.value(@tagName(source), .{}, writer);
+            try text_utils.writeJsonCompact(@tagName(source), writer);
             try writer.writeAll("}");
         },
         .folded_command_output => |output| {
@@ -713,7 +713,7 @@ fn writeProvenanceJson(
                 try writer.writeAll("null");
             }
             try writer.writeAll(",\"stream\":");
-            try std.json.Stringify.value(@tagName(output.stream), .{}, writer);
+            try text_utils.writeJsonCompact(@tagName(output.stream), writer);
             try writer.writeAll("}");
         },
     }

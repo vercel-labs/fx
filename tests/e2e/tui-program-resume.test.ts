@@ -6,6 +6,7 @@ import { basename, join } from "node:path";
 import { FX_BIN } from "../evals/eval-helpers";
 import { readTapeFrames, stdoutFrames, type TapeFrame } from "./render-lab/tape";
 import { rootSessionIds, waitForRootTurnCommitted } from "./saved-sessions";
+import { tapeHoldsText } from "./tape-writes";
 import {
   FAKE_GATEWAY_MODEL,
   fakeGatewayFinalText,
@@ -261,7 +262,7 @@ test.skipIf(!tmuxAvailable())(
       expect(start.argv!.split(",").map(decodeBase64)).toEqual([
         realpathSync(FX_BIN),
         "--resume",
-        sessionIds[0],
+        realpathSync(join(fixture.home, ".fx", "sessions", "v2", sessionIds[0]!)),
       ]);
       expect(decodeBase64(start.cwd!)).toBe(fixture.workspace);
 
@@ -317,8 +318,11 @@ test.skipIf(!tmuxAvailable())(
       for (const file of [fixture.trace, fixture.tape, fixture.stderr]) {
         expect(existsSync(file)).toBe(true);
       }
-      const searched = [...filesUnder(fixture.home), fixture.trace, fixture.tape, fixture.stderr];
+      const searched = [...filesUnder(fixture.home), fixture.trace, fixture.stderr];
       const leaks = searched.filter((file) => readFileSync(file).includes(Buffer.from(TOKEN)));
+      // The tape has a frame header between two writes, so it is searched in
+      // fx's writes joined too (FXC-4196).
+      if (tapeHoldsText(fixture.tape, TOKEN)) leaks.push(fixture.tape);
       expect(leaks).toEqual([]);
     } finally {
       await session?.kill();

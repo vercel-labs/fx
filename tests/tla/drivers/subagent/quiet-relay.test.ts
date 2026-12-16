@@ -12,7 +12,7 @@
 //   bun test ./tests/tla/drivers/subagent/quiet-relay.test.ts
 //   FX_TLA_QUIET_RACE=8     adds 8 walks where main closes a subagent at a random moment around its crossing
 //   FX_TLA_QUIET_STRESS=20  adds a walk where 20 subagents cross at once
-//   FX_BIN=<binary>         drives another build
+//   FX_TLA_BIN=<binary>     drives another build
 import { expect, test } from "bun:test";
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";

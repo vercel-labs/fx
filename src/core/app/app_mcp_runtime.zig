@@ -1,27 +1,39 @@
 const std = @import("std");
-const testing_allocator = @import("../shared/testing_allocator.zig");
+const input_loop_guard = @import("../shared/input_loop_guard.zig");
+const build_options = @import("build_options");
 const builtin = @import("builtin");
 const io_mod = @import("../shared/io.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
-const host = @import("../hosts/host.zig");
+const toolbox = @import("../tooling/toolbox.zig");
+const types = @import("../shared/types.zig");
+const mods_mod = if (build_options.libfx) struct {} else @import("../mods/mods.zig");
 const mcp_access = @import("../mcp/access_policy.zig");
 const mcp_contract = @import("../mcp/mcp_contract.zig");
 const elicitation = @import("../mcp/elicitation.zig");
 const workspace_config = @import("../mcp/workspace_config.zig");
 const mcp_host = @import("../mcp_host/host.zig");
+const mcp_reload_job = @import("app_mcp_reload_job.zig");
+const mcp_sign_in_job = @import("app_mcp_sign_in_job.zig");
+const builtin_mcp = @import("../../builtins/mcp.zig");
+const mcp_config = @import("../mcp_host/config.zig");
 const catalog_state = @import("../mcp/catalog_state.zig");
 const mcp_verbs = @import("../mcp_host/verbs.zig");
+const mcp_status_words = @import("../mcp_host/status_words.zig");
 const mcp_menu = @import("../mcp_host/menu.zig");
+const HostState = @import("../mcp_host/runtime.zig").State;
 const login_words = @import("../mcp_host/login_words.zig");
-const config_file = @import("../mcp_host/config_file.zig");
 const config_runtime = @import("../config/config_runtime.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
+const hooks_trust = @import("../hooks_host/trust.zig");
 const editor_state = @import("../input/editor_state.zig");
 const command_lex = @import("../shell_command/command_lex.zig");
 const mod_registry = @import("../mods/registry.zig");
 const tool_dispatch = @import("../tooling/tool_dispatch.zig");
 const tool_runtime = @import("../tooling/tool_runtime.zig");
 const text_utils = @import("../shared/text_utils.zig");
+const local_time = @import("../shared/local_time.zig");
+const vt_emulator = @import("../terminal/engine.zig");
+const testing_pid = @import("../shared/testing_pid.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -38,53 +50,21 @@ fn typedLoginServer(arena: Allocator, args: []const []const u8) Allocator.Error!
     };
 }
 
-/// What decides the servers fx runs in `workspace_root`, hashed: the
-/// profile's `mcp.json`, the project's `.mcp.json`, and the project servers
-/// the user approved or rejected, read the way `loadNativeConfigs` in
-/// `src/builtins/mcp.zig` reads them. A file fx can't read hashes as its
-/// error, so a lasting problem changes the stamp once, not at every check.
-fn configStamp(alloc: Allocator, home: ?[]const u8, workspace_root: []const u8) u64 {
-    var h: std.hash.Wyhash = .init(0);
-    if (home) |dir| stampFile(alloc, &h, readProfileConfig(alloc, dir));
-    stampFile(alloc, &h, workspace_config.readFile(alloc, workspace_root));
-    if (home) |dir| {
-        if (config_runtime.loadProjectMcpChoicesFromHome(alloc, dir, workspace_root)) |loaded| {
-            var load = loaded;
-            defer load.deinit(alloc);
-            h.update(&.{ 1, @intFromBool(load.choices.enable_all) });
-            for ([_][]const []u8{ load.choices.approved, load.choices.rejected }) |names| {
-                h.update(std.mem.asBytes(&names.len));
-                for (names) |name| stampBytes(&h, name);
-            }
-        } else |err| stampError(&h, err);
-    }
-    return h.final();
-}
+/// The stamp of the MCP config files as they are now, read the way the host's
+/// load reads them (`builtins/mcp.zig` `configStamp`).
+const configStamp = builtin_mcp.configStamp;
 
-fn readProfileConfig(alloc: Allocator, home: []const u8) anyerror!?[]u8 {
-    const path = try profile_paths.mcpConfigPath(alloc, home);
-    defer alloc.free(path);
-    return config_file.read(alloc, path);
-}
+/// How often a `/mcp` command that waits for a reload checks that fx is not
+/// closing, between the wakes a landed reload gives it.
+const reload_wait_poll_ms: i64 = 100;
 
-/// A config file read into `h`: its bytes, or that it's absent or unreadable.
-fn stampFile(alloc: Allocator, h: *std.hash.Wyhash, read: anyerror!?[]u8) void {
-    const text = read catch |err| return stampError(h, err);
-    const bytes = text orelse return h.update(&.{0});
-    defer alloc.free(bytes);
-    h.update(&.{1});
-    stampBytes(h, bytes);
-}
-
-fn stampBytes(h: *std.hash.Wyhash, bytes: []const u8) void {
-    h.update(std.mem.asBytes(&bytes.len));
-    h.update(bytes);
-}
-
-fn stampError(h: *std.hash.Wyhash, err: anyerror) void {
-    h.update(&.{2});
-    stampBytes(h, @errorName(err));
-}
+/// What a report reads of the MCP servers: their statuses, owned by the
+/// caller's allocator, and whether the host had read the saved logins when it
+/// copied them (`State.hostStatusesForReport`).
+pub const ReportStatuses = struct {
+    statuses: []mcp_host.Status,
+    saved_logins_read: bool,
+};
 
 /// Owns the native profile MCP runtime. All transport work and retirement happen
 /// after releasing this state lock; the lock protects only pointer publication.
@@ -105,9 +85,30 @@ pub const State = struct {
     host_completion_arena: ?std.heap.ArenaAllocator = null,
     host_completion_at_ms: i64 = 0,
     host_reload_requested: std.atomic.Value(bool) = .init(false),
-    /// The config files as of the last load (`configStamp`), so a change made
-    /// outside this session is noticed the next time it uses MCP.
+    /// The stamp of the config the host was loaded from, as its load read
+    /// it, or of the files as the check that started a reload saw them,
+    /// until the reload lands (`configStamp`). A change made outside this
+    /// session is noticed the next time it uses MCP.
     host_config_stamp: ?u64 = null,
+    /// The reload of a changed config, which runs off the UI thread
+    /// (`app_mcp_reload_job.zig`), and the host it changes, leased until the
+    /// UI thread takes its outcome (`takeReload`).
+    host_reload: mcp_reload_job.State = .{},
+    host_reload_lease: ?HostLease = null,
+    /// The sign-in `signInAfterAdd` started for the server `/mcp add` added, which runs off the UI thread
+    /// (`app_mcp_sign_in_job.zig`), and the host it runs on, leased until the UI thread takes its result.
+    sign_in_job: ?*mcp_sign_in_job.Job = null,
+    sign_in_lease: ?HostLease = null,
+    /// A change came while a reload ran: one more starts when it ends, so no
+    /// change is lost and two never run at once. It changes the host when
+    /// the change asked: at once, or between turns. `takeReload` moves it to
+    /// `host_reload_due`, which the next pass starts.
+    host_reload_again: ?mcp_reload_job.Changes = null,
+    host_reload_due: ?mcp_reload_job.Changes = null,
+    /// The reloads started and those whose outcome the UI thread took, so a
+    /// `/mcp` command waits, on its own thread, for the ones before it.
+    host_reloads_started: u32 = 0,
+    host_reloads_landed: std.atomic.Value(u32) = .init(0),
     /// The `/mcp` menu; what it shows of the servers,
     /// rebuilt on the UI thread while it's open; and the open server's tools.
     host_menu: mcp_menu.State = .{},
@@ -122,9 +123,19 @@ pub const State = struct {
     host_status_buf: [120]u8 = undefined,
     host_status_len: usize = 0,
     host_status_at_ms: i64 = 0,
-    /// When the host loaded or `startHostServers` last started its servers;
-    /// the status line waits for them to finish starting from then.
+    /// When the status line's MCP text last changed to say something, so a status note shown before it gives way
+    /// (`App.statusNoteText`).
+    host_status_said_ms: i64 = 0,
+    /// When `startUnlistedServers` last started servers; the status line
+    /// waits for them to finish starting from then.
     host_started_ms: i64 = 0,
+    /// The person sent a prompt or used `/mcp` in this session: from then on a
+    /// host that a reload changes starts its unlisted servers at once
+    /// (`noteFirstUse`).
+    used: bool = false,
+    /// The first frame asked for the command check (`checkHostCommands`): from then on a host that a reload builds
+    /// checks its commands too.
+    commands_checked: bool = false,
     /// Once the user sends a prompt, the servers that needed attention then:
     /// the status line stops repeating them and names only new ones.
     /// Null until the first prompt.
@@ -145,7 +156,8 @@ pub const State = struct {
     /// Set by process-exit teardown before it joins a pending reload, so the
     /// reload discards its candidate runtime without grace or session DELETEs.
     process_exiting: std.atomic.Value(bool) = .init(false),
-    held_for_trust: bool = false,
+    /// Whether the startup notice for held project MCP servers has been checked.
+    trust_line_checked: bool = false,
 
     /// Loads the host at startup with `load`, which reloads use too. The host's
     /// lifecycle is modeled in `tests/tla/mcp_host/HostLifecycle.tla`.
@@ -165,24 +177,42 @@ pub const State = struct {
             sink.* = .{};
             self.host_sink = sink;
         }
-        // Read before the load, so a change between the two loads again at
-        // the next check instead of going unnoticed.
+        // Read before the load, for a load that stamps nothing, so a change
+        // between the two loads again at the next check.
         self.host_config_stamp = configStamp(alloc, home, workspace_root);
-        self.replaceHost(try load(alloc, workspace_root, registry, .{ .questions = questions, .notify = self.host_sink.?.notify(), .slash_commands = true }));
+        // The stamp of what the load read, also when it then failed on it.
+        var read: ?u64 = null;
+        defer if (read) |stamp| {
+            self.host_config_stamp = stamp;
+        };
+        self.replaceHost(try load(alloc, workspace_root, registry, .{ .questions = questions, .notify = self.host_sink.?.notify(), .slash_commands = true, .read_stamp = &read }));
     }
 
     pub const RefreshCheck = enum {
-        /// Only a change a `/mcp` command made.
+        /// Only a change a `/mcp` command made, or the one more reload a
+        /// change during the last one asked for.
         requested,
         /// Also the config files, for a change made outside this session:
-        /// `fx mcp add` in a shell, an edit, or another fx.
+        /// `fx mcp add` in a shell, an edit, or another fx. A person asked
+        /// for MCP, such as with `/mcp`, so the reload changes the host at
+        /// once, even while a turn runs.
         files,
+        /// The config files, before a prompt while no turn runs. The prompt
+        /// waits for the reload until a limit (`input_submit_runtime`), and
+        /// a reload it started changes the host only while no turn runs
+        /// (`gateReload`), so a prompt that stops waiting goes with the
+        /// servers fx has, and the change comes after its turn.
+        prompt,
     };
 
-    /// On the UI thread: loads the config again when a `/mcp` command changed
-    /// it, or, with `.files`, when the config files changed since the last
-    /// load. True when it loaded. A load that fails keeps the current servers
-    /// and says so once per change, since the stamp it read is kept.
+    /// On the UI thread: starts a reload of the config when a `/mcp` command
+    /// changed it, or, with `.files` and `.prompt`, when the config files
+    /// changed since the last reload started. The reload runs off this
+    /// thread, since reading the config waits on each mod pin another fx
+    /// holds, and `takeReload` takes its outcome on a later pass. A change
+    /// while one runs makes one more run after it. True when a reload started
+    /// or will run once more. A load that fails keeps the current servers and
+    /// says so once per change, since the stamp read for it is kept.
     pub fn refreshHost(
         self: *State,
         alloc: Allocator,
@@ -193,42 +223,192 @@ pub const State = struct {
     ) bool {
         if (self.host_load == null) return false;
         const requested = self.takeHostReload();
-        if (!requested and check == .requested) return false;
-        // Read before the load, as in `loadHost`.
+        const due = self.host_reload_due;
+        self.host_reload_due = null;
+        if (!requested and due == null and check == .requested) return false;
+        const now = requested or check == .files;
+        // A person asked for MCP, so a reload a prompt started may change the host now.
+        if (now) self.host_reload.changeNow();
+        // Read before the reload reads the files, as in `loadHost`.
         const stamp = configStamp(alloc, home, workspace_root);
-        if (!requested) if (self.host_config_stamp) |last| if (last == stamp) return false;
+        if (!requested and due == null) if (self.host_config_stamp) |last| if (last == stamp) return false;
         self.host_config_stamp = stamp;
-        debug_trace.logf("mcp", "MCP config loaded again reason={s}", .{if (requested) "mcp_command" else "config_files_changed"});
-        self.reloadHost(alloc, workspace_root, registry) catch |err| {
-            debug_trace.logf("mcp", "MCP reload failed err={s}", .{@errorName(err)});
-            const sink = self.host_sink orelse return true;
-            sink.push(std.heap.c_allocator.print("The MCP config changed, but fx couldn't load it: {s}. Your current servers are still active.", .{mcp_verbs.describe(err)}) catch return true, true);
-        };
+        const changes: mcp_reload_job.Changes = if (now or due == .now) .now else .between_turns;
+        if (self.host_reload.running()) {
+            // The running reload may have read the files before this change.
+            self.host_reload_again = if (changes == .now or self.host_reload_again == .now) .now else .between_turns;
+            debug_trace.logf("mcp", "MCP config changed while it reloads; it reloads again after", .{});
+            return true;
+        }
+        const reason = if (requested) "mcp_command" else if (due != null) "changed_during_reload" else "config_files_changed";
+        debug_trace.logf("mcp", "MCP config reload started reason={s} changes={s}", .{ reason, @tagName(changes) });
+        self.startReload(alloc, workspace_root, registry, changes);
         return true;
     }
 
-    /// Loads the config again after it changed. The host takes it in place,
-    /// so only a server whose config changed restarts. A new host comes only
-    /// when there was none, or the last server went; calls still using an old
-    /// one finish on it.
-    fn reloadHost(self: *State, alloc: Allocator, workspace_root: []const u8, registry: tool_dispatch.Registry) !void {
-        const load = self.host_load orelse return;
-        const sink = self.host_sink orelse return;
+    /// `wake` wakes the terminal's loop, so a reload that ends lands at its
+    /// next pass, not at its next idle poll. Called on the reload's task.
+    pub fn wakeLoopOnReload(self: *State, wake: *const fn () void) void {
+        self.host_reload.wake = wake;
+    }
+
+    /// On the UI thread, each pass: a reload a prompt started may change
+    /// the host only while no turn of any agent runs.
+    pub fn gateReload(self: *State, no_turn: bool) void {
+        self.host_reload.gate(no_turn);
+    }
+
+    /// Starts the reload task, leasing the current host for it. A reload that
+    /// cannot start, or none once exit began, counts as one that landed at
+    /// once, so no `/mcp` command waits for it.
+    fn startReload(self: *State, alloc: Allocator, workspace_root: []const u8, registry: tool_dispatch.Registry, changes: mcp_reload_job.Changes) void {
+        self.host_reloads_started +%= 1;
+        if (self.host_reload.stopped) return self.noteReloadLanded();
+        const load = self.host_load orelse return self.noteReloadLanded();
+        const sink = self.host_sink orelse return self.noteReloadLanded();
         const lease = self.leaseHost();
-        defer if (lease) |l| l.deinit();
+        self.host_reload.start(alloc, .{
+            .load = load,
+            .workspace_root = workspace_root,
+            .registry = registry,
+            .extras = .{ .questions = self.host_questions, .notify = sink.notify(), .slash_commands = true, .reuse = if (lease) |l| l.host else null },
+            .changes = changes,
+        }) catch |err| {
+            if (lease) |l| l.deinit();
+            debug_trace.logf("mcp", "MCP reload not started err={s}", .{@errorName(err)});
+            self.pushReloadFailure(err);
+            return self.noteReloadLanded();
+        };
+        self.host_reload_lease = lease;
+    }
+
+    /// Counts a reload as landed, and wakes the `/mcp` commands that wait for it.
+    fn noteReloadLanded(self: *State) void {
+        _ = self.host_reloads_landed.fetchAdd(1, .acq_rel);
+        io_mod.getIo().futexWake(u32, &self.host_reloads_landed.raw, std.math.maxInt(u32));
+    }
+
+    /// Whether a reload runs, for the `/mcp` menu.
+    pub fn reloading(self: *const State) bool {
+        return self.host_reload.running();
+    }
+
+    /// Whether a reload runs or one more is due, which a waiting prompt
+    /// waits for. A prompt never starts a second reload: it waits for the
+    /// one that runs, and the one more a change during it asked for.
+    pub fn reloadPending(self: *const State) bool {
+        return self.host_reload.running() or self.host_reload_due != null or self.host_reload_again != null;
+    }
+
+    /// Right before a prompt's turn starts while a reload runs: the reload
+    /// changes the host after the turn, and its read and any change after
+    /// it still load. False while it is changing the host, so the prompt
+    /// waits for that.
+    pub fn holdReloadPastTurn(self: *State) bool {
+        return self.host_reload.closeForTurn();
+    }
+
+    /// On the UI thread, each pass of the loop: takes a reload that ended.
+    /// The reload took the config in place, so only a server whose config
+    /// changed restarts; a new host comes only when there was none, or the
+    /// last server went, and calls still using an old one finish on it. A
+    /// change that came while it ran makes the next check start one more
+    /// (`host_reload_due`). True when one ended.
+    pub fn takeReload(self: *State) bool {
+        const outcome = self.host_reload.finished() orelse return false;
+        // The stamp of what the reload read: a change since it read a file, even one back to the files as the
+        // check saw them, loads at the next check. A cancelled reload changed no host, so it keeps no stamp.
+        if (outcome != .cancelled) if (self.host_reload.readStamp()) |stamp| {
+            self.host_config_stamp = stamp;
+        };
+        const finished_wait = input_loop_guard.beginFinishedWait(self.host_reload.finished() != null);
+        self.host_reload.finish();
+        finished_wait.end();
+        self.applyReload(outcome, .start_servers);
+        self.hostChanged();
+        self.host_reload_due = self.host_reload_again;
+        self.host_reload_again = null;
+        return true;
+    }
+
+    /// The host's servers changed: every view built from them is out of
+    /// date, so the next refresh of each rebuilds it at once, not after the
+    /// wait between its rebuilds. The caller rebuilds them in the same
+    /// pass (`refreshViews`).
+    fn hostChanged(self: *State) void {
+        self.host_status_at_ms = 0;
+        self.host_menu_at_ms = 0;
+        self.host_completion_at_ms = 0;
+    }
+
+    fn applyReload(self: *State, outcome: mcp_reload_job.Outcome, servers: enum { start_servers, at_exit }) void {
+        const lease = self.host_reload_lease;
+        self.host_reload_lease = null;
+        defer {
+            if (lease) |l| l.deinit();
+            self.noteReloadLanded();
+        }
         const current = if (lease) |l| l.host else null;
-        const next = try load(alloc, workspace_root, registry, .{ .questions = self.host_questions, .notify = sink.notify(), .slash_commands = true, .reuse = current });
-        if (next != current) self.replaceHost(next);
-        self.startHostServers();
+        debug_trace.logf("mcp", "MCP config reload applied outcome={s}", .{@tagName(outcome)});
+        switch (outcome) {
+            .loaded => |next| {
+                // At exit a new host is still taken, so the exit stops it with the rest.
+                if (next != current) self.replaceHost(next);
+                // A host reloaded in place checks its new config itself (`Runtime.checkCommands`); a new one starts
+                // unchecked.
+                if (servers == .start_servers and next != current and self.commands_checked) self.checkHostCommands();
+                // Before the first use it starts them (`noteFirstUse`).
+                if (servers == .start_servers and self.used) self.startUnlistedServers();
+            },
+            .failed => |err| {
+                debug_trace.logf("mcp", "MCP reload failed err={s}", .{@errorName(err)});
+                self.pushReloadFailure(err);
+            },
+            .cancelled => {},
+        }
+    }
+
+    fn pushReloadFailure(self: *State, err: anyerror) void {
+        const sink = self.host_sink orelse return;
+        sink.push(std.heap.c_allocator.print("The MCP config changed, but fx couldn't load it: {s}. Your current servers are still active.", .{mcp_verbs.describe(err)}) catch return, true);
+    }
+
+    /// Asks a running reload to stop, without waiting for it: exit calls it
+    /// first, so the reload changes no host from then on. `destroyHost`
+    /// awaits it.
+    pub fn cancelReload(self: *State) void {
+        self.host_reload.cancel();
+    }
+
+    /// Off the UI thread: waits until the reloads started before `started`
+    /// counted them have landed, so a `/mcp` command finds a server that a
+    /// change outside the session added. Exit ends the wait (`host_closing`).
+    fn waitForReloads(self: *State, started: u32) void {
+        const io = io_mod.getIo();
+        while (true) {
+            const landed = self.host_reloads_landed.load(.acquire);
+            if (landed -% started < 1 << 31) return;
+            if (self.host_closing.load(.acquire)) return;
+            io.futexWaitTimeout(u32, &self.host_reloads_landed.raw, landed, .{ .duration = .{ .raw = .fromMilliseconds(reload_wait_poll_ms), .clock = .awake } }) catch return;
+        }
     }
 
     pub fn hostStatusText(self: *const State) []const u8 {
         return self.host_status_buf[0..self.host_status_len];
     }
 
+    /// When the status line's MCP text last changed to say something, in milliseconds.
+    pub fn hostStatusSaidMs(self: *const State) i64 {
+        return self.host_status_said_ms;
+    }
+
     /// Rebuilds the status line's MCP text, at most every 250 ms since
-    /// servers change on their own; true when it changed.
-    pub fn refreshHostStatus(self: *State, now_ms: i64) bool {
+    /// servers change on their own; true when it changed. The text lives in
+    /// the hint row, which is one row whatever it says, so a change never
+    /// moves the footer (`src/ui/resize_tests.zig` "the MCP status line that
+    /// names a server needing attention goes from a full screen and leaves the
+    /// composer on the bottom row").
+    fn refreshHostStatus(self: *State, now_ms: i64) bool {
         if (self.host_status_at_ms != 0 and now_ms - self.host_status_at_ms < 250) return false;
         self.host_status_at_ms = now_ms;
         var next: [120]u8 = undefined;
@@ -236,9 +416,14 @@ pub const State = struct {
         if (std.mem.eql(u8, text, self.hostStatusText())) return false;
         @memcpy(self.host_status_buf[0..text.len], text);
         self.host_status_len = text.len;
+        if (text.len > 0) self.host_status_said_ms = now_ms;
         return true;
     }
 
+    /// The status line's MCP text, from the servers' statuses now: what
+    /// needs the user. A server that only connects needs nothing, so the line
+    /// says nothing of it (`tests/tla/mcp_host/HostLifecycle.tla`
+    /// `RefreshQuietWhileConnecting`).
     fn hostStatusLine(self: *State, buf: []u8, now_ms: i64) []const u8 {
         const sink = self.host_sink orelse return "";
         const lease = self.leaseHost() orelse return "";
@@ -273,39 +458,66 @@ pub const State = struct {
             const fresh = a.alloc(std.meta.Elem(@TypeOf(statuses)), statuses.len) catch return "";
             return mcp_menu.statusLine(buf, mcp_menu.unseen(statuses, seen, fresh), signing_in, news, 0);
         }
-        return mcp_menu.statusLine(buf, statuses, signing_in, news, lease.host.notes.len);
+        return mcp_menu.statusLine(buf, statuses, signing_in, news, lease.host.notesCount());
     }
 
-    /// The user sent a prompt: what needs attention has been seen, so the
-    /// status line clears it and speaks up only about new problems. Servers
-    /// still starting are recorded once they finish.
+    /// The user sent a prompt: what needs attention now has been seen, so the
+    /// status line clears it and speaks up only about new problems. It is
+    /// recorded at once, before the servers this prompt starts can fail
+    /// (`noteFirstUse`), so a server that fails then is a new problem.
+    /// When the statuses can't be read now, the next refresh records them.
     pub fn dismissHostStatus(self: *State) void {
-        self.host_status_dismiss_requested = true;
         // The next refresh shows the change instead of waiting its turn.
         self.host_status_at_ms = 0;
+        const lease = self.leaseHost() orelse return;
+        defer lease.deinit();
+        var arena: std.heap.ArenaAllocator = .init(std.heap.c_allocator);
+        defer arena.deinit();
+        const statuses = lease.host.runtime.statusesNow(arena.allocator()) catch {
+            self.host_status_dismiss_requested = true;
+            return;
+        };
+        var seen: mcp_menu.Seen = .{};
+        seen.record(statuses);
+        self.host_status_seen = seen;
+        self.host_status_dismiss_requested = false;
     }
 
-    pub fn holdForTrust(self: *State) void {
-        self.held_for_trust = true;
+    /// The person's first prompt or `/mcp` command of the session: starts
+    /// every server whose tool names fx holds none of, so the model gets them
+    /// for the next prompt and `/mcp` shows how each stands. A launch starts
+    /// no server, and a server whose names fx kept waits until something
+    /// needs it (`tests/tla/mcp_host/HostLifecycle.tla` `QuietLaunch`,
+    /// `UnlistedStartedAfterUse`).
+    pub fn noteFirstUse(self: *State) void {
+        if (self.used) return;
+        self.used = true;
+        self.startUnlistedServers();
     }
 
-    pub fn releaseTrustHold(self: *State) void {
-        self.held_for_trust = false;
-        self.startHostServers();
-    }
-
-    /// Starts every server in the background, so each is ready before it's
-    /// needed. Nothing waits: the host's own thread connects them, and quitting
-    /// still signals them all at once.
-    pub fn startHostServers(self: *State) void {
-        // Servers wait for the folder access answer (`tests/tla/workspace_trust/WorkspaceTrust.tla` ConsentBeforeSession).
-        if (self.held_for_trust) return;
+    /// Starts, in the background, every server whose tool names fx holds none
+    /// of (`Runtime.prepareUnlisted`). Nothing waits: the host's own thread
+    /// connects them, and quitting still signals them all at once.
+    fn startUnlistedServers(self: *State) void {
         const lease = self.leaseHost() orelse return;
         defer lease.deinit();
         self.host_started_ms = io_mod.milliTimestamp();
-        for (lease.host.runtime.servers()) |s| lease.host.runtime.prepare(s.name) catch |err| {
-            debug_trace.logf("mcp", "MCP servers not started in the background server={s} err={s}", .{ s.name, @errorName(err) });
-            return;
+        lease.host.runtime.prepareUnlisted() catch |err| {
+            debug_trace.logf("mcp", "MCP servers not started in the background err={s}", .{@errorName(err)});
+        };
+    }
+
+    /// After the first frame: the host reads, on its own thread, whether
+    /// each stdio server's command names a program, so the status line names
+    /// one that would fail before a prompt starts it. It reads only the file
+    /// system and starts no process, and nothing here waits for it
+    /// (`Runtime.checkCommands`).
+    pub fn checkHostCommands(self: *State) void {
+        self.commands_checked = true;
+        const lease = self.leaseHost() orelse return;
+        defer lease.deinit();
+        lease.host.runtime.checkCommands() catch |err| {
+            debug_trace.logf("mcp", "MCP commands not checked err={s}", .{@errorName(err)});
         };
     }
 
@@ -328,6 +540,26 @@ pub const State = struct {
         return .{ .state = self, .host = h };
     }
 
+    /// Of `names`, the ones a listed tool has as its permission name and not
+    /// as its alias (`Catalog.permissionOnlyNames`), for the warning
+    /// `/permissions` gives about an exact allow of one. In `alloc`, which
+    /// should be an arena; empty when there is no host.
+    pub fn permissionOnlyNames(self: *State, alloc: Allocator, names: []const []const u8) Allocator.Error![]const []const u8 {
+        const lease = self.leaseHost() orelse return &.{};
+        defer lease.deinit();
+        return lease.host.catalog.permissionOnlyNames(alloc, names);
+    }
+
+    /// The permission names of the tools the catalog has listed, for the
+    /// warnings `/permissions` gives about rules that name an MCP tool the way
+    /// an older fx did. In `alloc`, which should be an arena; empty when there
+    /// is no host.
+    pub fn permissionNames(self: *State, alloc: Allocator) Allocator.Error![]const []const u8 {
+        const lease = self.leaseHost() orelse return &.{};
+        defer lease.deinit();
+        return lease.host.catalog.permissionNames(alloc);
+    }
+
     /// Who serves the MCP tool `name` (`Catalog.toolIdentity`), copied into
     /// `alloc`; null when there is no host or no loaded list has it.
     pub fn toolIdentity(self: *State, alloc: Allocator, name: []const u8) Allocator.Error!?catalog_state.ToolIdentity {
@@ -336,21 +568,27 @@ pub const State = struct {
         return lease.host.catalog.toolIdentity(alloc, name);
     }
 
-    /// Every configured server's status, copied into `alloc`; null when
-    /// there is no host.
-    pub fn hostStatuses(self: *State, alloc: Allocator) Allocator.Error!?[]mcp_host.Status {
-        const lease = self.leaseHost() orelse return null;
-        defer lease.deinit();
-        return try lease.host.runtime.statuses(alloc);
-    }
-
-    /// `hostStatuses` without waiting for saved logins to be read, for
-    /// startup, which must not wait for the Keychain: until they are, every
-    /// server reads as signed out.
+    /// Every configured server's status, copied into `alloc`, without
+    /// waiting for saved logins to be read, for the startup notice, which
+    /// must not wait for the Keychain and shows no login: until they are,
+    /// every server reads as signed out. Null when there is no host.
     pub fn hostStatusesNow(self: *State, alloc: Allocator) Allocator.Error!?[]mcp_host.Status {
         const lease = self.leaseHost() orelse return null;
         defer lease.deinit();
         return try lease.host.runtime.statusesNow(alloc);
+    }
+
+    /// `hostStatusesNow` for `/trace` and the crash report, with whether the
+    /// host had read the saved logins first: until it has, each server reads
+    /// as signed out, which a report must not state as fact. Neither waits
+    /// for the read. Null when there is no host.
+    pub fn hostStatusesForReport(self: *State, alloc: Allocator) Allocator.Error!?ReportStatuses {
+        const lease = self.leaseHost() orelse return null;
+        defer lease.deinit();
+        // Read before the copy, under the same lease: the owner sets it only
+        // after it published the statuses with the saved logins.
+        const saved_logins_read = lease.host.runtime.credentials_restored.isSet();
+        return .{ .statuses = try lease.host.runtime.statusesNow(alloc), .saved_logins_read = saved_logins_read };
     }
 
     fn releaseHost(self: *State, h: *mcp_host.Host) void {
@@ -382,6 +620,11 @@ pub const State = struct {
 
     fn destroyHost(self: *State) void {
         self.host_closing.store(true, .release);
+        // First, so the reload changes no host while the servers stop: the
+        // cancel ends its wait for a busy mod pin, and it leaves none held.
+        if (self.host_reload.cancelAndAwait()) |outcome| self.applyReload(outcome, .at_exit);
+        // The sign-in `/mcp add` started holds a lease on the host: it ends before the host goes.
+        self.cancelSignIn();
         if (self.process_exiting.load(.acquire)) {
             // Nothing is waited for: the servers get
             // SIGTERM, and the host and `/mcp` threads are left to the
@@ -479,9 +722,20 @@ pub const State = struct {
                 },
                 // The status line says so for as long as it's true.
                 .needs_login => {},
+                // A login the shell held dropped: the transcript says so once, with the step to log
+                // in again, and the status line keeps its hint until it's fixed (`mcp_menu.unseen`).
+                .login_dropped => |n| {
+                    const at = if (n.reason.at_ms) |ms| local_time.local(ms) else null;
+                    const words = (login_words.droppedNotice(aa, n.server, n.reason, at) catch return) orelse return;
+                    sink.pushLocked(a.dupe(u8, words) catch return, true);
+                },
                 .not_saved => |n| {
                     const server = safeText(aa, n.server, 160);
                     const text = a.print("Couldn't save {s}'s new login: {s}. It keeps working here, but after a restart {s} needs a login again.", .{ server, safeText(aa, n.reason, 240), server }) catch return;
+                    sink.pushLocked(text, true);
+                },
+                .tool_left_out => |n| {
+                    const text = a.print("fx left out {s}'s tool {s}: the name fx would give it already names another tool, so the model can't use it.", .{ safeText(aa, n.server, 160), safeText(aa, n.tool, 160) }) catch return;
                     sink.pushLocked(text, true);
                 },
             }
@@ -537,6 +791,22 @@ pub const State = struct {
             sink.sign_in = null;
         }
 
+        /// Test only: as `/mcp add` names the server it added to sign in to once loaded.
+        fn signInWhenLoadedForTest(sink: *HostSink, name: []const u8) void {
+            comptime std.debug.assert(@import("builtin").is_test);
+            const copy = std.heap.c_allocator.dupe(u8, name) catch @panic("out of memory");
+            sink.keepSignInWhenLoaded(copy);
+        }
+
+        /// The sign-in after `/mcp add` did not start: the transcript says so, and its outcome is no longer typed.
+        fn signInNotStarted(sink: *HostSink, name: []const u8, err: anyerror) void {
+            debug_trace.logf("mcp", "MCP sign-in after add failed server={s} err={s}", .{ name, @errorName(err) });
+            sink.mutex.lockUncancelable(io_mod.getIo());
+            _ = sink.untype(name);
+            sink.mutex.unlock(io_mod.getIo());
+            sink.push(std.heap.c_allocator.print("Couldn't start signing in to {s}. Try /mcp login {s}.", .{ name, name }) catch return, true);
+        }
+
         /// Puts back the sign-in `State.signInAfterAdd` still waits on,
         /// unless `/mcp add` named another server meanwhile. Takes `name`.
         fn keepSignInWhenLoaded(sink: *HostSink, name: []u8) void {
@@ -564,18 +834,22 @@ pub const State = struct {
             };
         }
 
+        /// The parameters of the typed login's link.
+        const sign_in_link_params = "id=fx-mcp-sign-in";
+
         fn safeText(arena: Allocator, raw: []const u8, max: usize) []const u8 {
             return (text_utils.encodeTerminalSafeInline(arena, raw, max) catch return "?").bytes;
         }
 
         /// What a typed login says once its address comes, owned by `alloc`:
-        /// a link to it, or, when it can't be a link target, the address
-        /// itself made safe, to copy.
+        /// a link to it, or, when it can't be a link target or its link is
+        /// longer than a terminal grid reads (`vt_emulator.linkFits`), the
+        /// address itself made safe, to copy.
         fn signInText(alloc: Allocator, arena: Allocator, server: []const u8, url: []const u8) ![]u8 {
             const name = safeText(arena, server, 160);
-            if (text_utils.isLinkTarget(url))
-                return alloc.print("Sign in to {s} in your browser. Didn't open? \x1b]8;id=fx-mcp-sign-in;{s}\x1b\\" ++ mcp_menu.sign_in_link_label ++ "\x1b]8;;\x1b\\.", .{ name, url });
-            return alloc.print("Sign in to {s} in your browser. If it didn't open, go to:\n  {s}", .{ name, safeText(arena, url, 16 * 1024) });
+            if (text_utils.isLinkTarget(url) and vt_emulator.linkFits(sign_in_link_params, url))
+                return alloc.print("Sign in to {s} in your browser. Didn't open? \x1b]8;" ++ sign_in_link_params ++ ";{s}\x1b\\" ++ mcp_menu.sign_in_link_label ++ "\x1b]8;;\x1b\\.", .{ name, url });
+            return alloc.print("Sign in to {s} in your browser. If it didn't open, go to:\n  {s}", .{ name, safeText(arena, url, mcp_menu.max_sign_in_text_bytes) });
         }
     };
 
@@ -612,20 +886,44 @@ pub const State = struct {
     };
 
     /// On the UI thread: what `/mcp` completes, from the host's current
-    /// status. Rebuilt at most twice a second.
-    pub fn refreshCompletion(self: *State) void {
-        if (self.host_sink == null) return;
-        const now = io_mod.milliTimestamp();
-        if (self.host_completion.len > 0 and now - self.host_completion_at_ms < 500) return;
-        self.host_completion_at_ms = now;
+    /// status. Rebuilt at most twice a second; true when its rows changed.
+    fn refreshCompletion(self: *State, now_ms: i64) bool {
+        if (self.host_sink == null) return false;
+        if (self.host_completion.len > 0 and self.host_completion_at_ms != 0 and now_ms - self.host_completion_at_ms < 500) return false;
+        self.host_completion_at_ms = now_ms;
         var next: std.heap.ArenaAllocator = .init(std.heap.c_allocator);
         const entries = self.buildCompletion(next.allocator()) catch {
             next.deinit();
-            return;
+            return false;
         };
+        const changed = !sameCompletions(self.host_completion, entries);
         if (self.host_completion_arena) |*old| old.deinit();
         self.host_completion_arena = next;
         self.host_completion = entries;
+        return changed;
+    }
+
+    fn sameCompletions(a: []const mod_registry.ArgumentCompletion, b: []const mod_registry.ArgumentCompletion) bool {
+        if (a.len != b.len) return false;
+        for (a, b) |x, y| {
+            if (!std.mem.eql(u8, x.full, y.full) or x.select_description != y.select_description) return false;
+            if ((x.description == null) != (y.description == null)) return false;
+            if (x.description) |d| if (!std.mem.eql(u8, d, y.description.?)) return false;
+        }
+        return true;
+    }
+
+    /// On the UI thread, each pass: rebuilds every view built from the
+    /// host that is due (what `/mcp` completes, the `/mcp` menu, and the
+    /// status line). True when what any of them shows changed, so the
+    /// caller paints the footer once (`App.refreshMcpHostViews`). Every
+    /// view of the host is rebuilt only here, so none changes without a
+    /// paint.
+    pub fn refreshViews(self: *State, filter: []const u8, now_ms: i64) bool {
+        const completion = self.refreshCompletion(now_ms);
+        const menu = self.refreshHostMenu(filter, now_ms);
+        const status = self.refreshHostStatus(now_ms);
+        return completion or menu or status;
     }
 
     fn buildCompletion(self: *State, a: Allocator) ![]const mod_registry.ArgumentCompletion {
@@ -635,13 +933,13 @@ pub const State = struct {
         return completionsFor(a, try lease.host.runtime.statusesNow(a));
     }
 
-    /// The verbs, then each verb's servers, every one described by the words the `/mcp` menu uses for its status.
+    /// The verbs, then each verb's servers, every one described by its status row, as `/mcp` and `fx mcp list` say it.
     fn completionsFor(a: Allocator, statuses: []const mcp_host.Status) ![]const mod_registry.ArgumentCompletion {
         var out: std.ArrayList(mod_registry.ArgumentCompletion) = .empty;
         try out.appendSlice(a, &verb_completions);
         for (statuses) |status| {
             if (!mcp_verbs.isValidServerName(status.name)) continue;
-            const description = try mcp_verbs.runStatusText(a, status);
+            const description = try mcp_status_words.row(a, status);
             const applies = [_]struct { verb: []const u8, ok: bool }{
                 .{ .verb = "show", .ok = true },
                 .{ .verb = "remove", .ok = true },
@@ -661,6 +959,10 @@ pub const State = struct {
     /// Whether a `/mcp` command changed the config since the last call.
     pub fn takeHostReload(self: *State) bool {
         return self.host_reload_requested.swap(false, .acq_rel);
+    }
+
+    pub fn requestHostReload(self: *State) void {
+        self.host_reload_requested.store(true, .release);
     }
 
     /// Runs `/mcp ARGS` off the UI thread, since `show` may wait for a
@@ -699,7 +1001,12 @@ pub const State = struct {
         const a = std.heap.c_allocator;
         const job = try a.create(VerbJob);
         errdefer a.destroy(job);
-        job.* = .{ .state = self, .report = report };
+        job.* = .{
+            .state = self,
+            .report = report,
+            .agent_is_fx = hooks_trust.refusedForAgent(io_mod.getenv("AI_AGENT")),
+            .reloads_before = self.host_reloads_started +% @intFromBool(self.host_reload_again != null or self.host_reload_due != null),
+        };
         errdefer job.free();
         const owned = try a.alloc([]const u8, args.len);
         @memset(owned, "");
@@ -719,6 +1026,12 @@ pub const State = struct {
         args: []const []const u8 = &.{},
         home: []const u8 = "",
         workspace_root: []const u8 = "",
+        /// Whether the job starts inside fx's own agent (`AI_AGENT=fx`). Read on the UI thread when the job starts.
+        agent_is_fx: bool = false,
+        /// The reloads started before the command, or due to start right
+        /// after the one that runs (`host_reload_again`, `host_reload_due`);
+        /// the command waits for them.
+        reloads_before: u32 = 0,
 
         fn free(job: *VerbJob) void {
             const a = std.heap.c_allocator;
@@ -737,6 +1050,10 @@ pub const State = struct {
                 a.destroy(job);
                 _ = self.host_verbs.fetchSub(1, .acq_rel);
             }
+            // A change outside the session loads first, so `/mcp login NAME`
+            // finds a server that `fx mcp add` added in a shell. This thread
+            // waits for it, not the UI thread.
+            self.waitForReloads(job.reloads_before);
             var out: std.Io.Writer.Allocating = .init(a);
             defer out.deinit();
             var err: std.Io.Writer.Allocating = .init(a);
@@ -749,6 +1066,7 @@ pub const State = struct {
                 .home = job.home,
                 .workspace_root = job.workspace_root,
                 .hosts = .{ .context = self, .get = getHost, .release = putHost, .changed = configChanged, .sign_in_when_loaded = signInWhenLoaded },
+                .agent_is_fx = job.agent_is_fx,
                 .cancel = &self.host_closing,
             }, args);
             const sink = self.host_sink orelse return;
@@ -796,9 +1114,16 @@ pub const State = struct {
     /// the server `/mcp add` added and it asks for a login, signs in the way
     /// a typed `/mcp login` does, so the address and the outcome reach the
     /// transcript. A server that loads without asking, is held, or is gone
-    /// ends the wait; one still connecting keeps it.
+    /// ends the wait; one still connecting keeps it. The login starts as a
+    /// task (`app_mcp_sign_in_job.zig`), so this thread never waits for the
+    /// host's owner thread, and a later pass takes its result.
     pub fn signInAfterAdd(self: *State) void {
         const sink = self.host_sink orelse return;
+        // The sign-in under way ends first; a server added meanwhile waits for it.
+        if (self.sign_in_job) |job| {
+            if (!job.finished()) return;
+            self.takeSignInAfterAdd(sink);
+        }
         const name = take: {
             sink.mutex.lockUncancelable(io_mod.getIo());
             defer sink.mutex.unlock(io_mod.getIo());
@@ -808,8 +1133,8 @@ pub const State = struct {
         };
         var keep = false;
         defer if (keep) sink.keepSignInWhenLoaded(name) else std.heap.c_allocator.free(name);
-        // The tick that loads the change hasn't come yet.
-        if (self.host_reload_requested.load(.acquire)) {
+        // The tick that loads the change hasn't come yet, or its reload runs.
+        if (self.host_reload_requested.load(.acquire) or self.host_reload.running() or self.host_reload_due != null) {
             keep = true;
             return;
         }
@@ -828,23 +1153,72 @@ pub const State = struct {
         }
         // Its address and outcome go to the transcript, as a typed login's do.
         sink.markTyped(name);
-        lease.host.runtime.login(name, mcp_verbs.canOpenBrowser()) catch |err| {
-            debug_trace.logf("mcp", "MCP sign-in after add failed server={s} err={s}", .{ name, @errorName(err) });
-            sink.mutex.lockUncancelable(io_mod.getIo());
-            _ = sink.untype(name);
-            sink.mutex.unlock(io_mod.getIo());
-            sink.push(std.heap.c_allocator.print("Couldn't start signing in to {s}. Try /mcp login {s}.", .{ name, name }) catch return, true);
+        // The job keeps a lease of its own until its result is taken.
+        const job_lease = self.leaseHost() orelse return sink.signInNotStarted(name, error.NoHost);
+        const job_alloc = std.heap.c_allocator;
+        const job_name = job_alloc.dupe(u8, name) catch |err| {
+            job_lease.deinit();
+            return sink.signInNotStarted(name, err);
         };
+        self.sign_in_job = mcp_sign_in_job.Job.start(job_alloc, job_lease.host, job_name, mcp_verbs.canOpenBrowser(), self.host_reloads_landed.load(.acquire), self.host_reload.wake) catch |err| {
+            job_alloc.free(job_name);
+            job_lease.deinit();
+            return sink.signInNotStarted(name, err);
+        };
+        self.sign_in_lease = job_lease;
+    }
+
+    /// Takes the finished sign-in's result. A reload that landed since it
+    /// started, such as the one `/mcp remove` starts, makes the result stale,
+    /// and it is dropped.
+    fn takeSignInAfterAdd(self: *State, sink: *HostSink) void {
+        const job = self.sign_in_job orelse return;
+        self.sign_in_job = null;
+        const result = job.result;
+        const stale = self.host_reloads_landed.load(.acquire) != job.landed;
+        const finished_wait = input_loop_guard.beginFinishedWait(job.finished());
+        defer {
+            if (self.sign_in_lease) |lease| lease.deinit();
+            self.sign_in_lease = null;
+            job.finish();
+            finished_wait.end();
+        }
+        result catch |err| {
+            if (stale) {
+                debug_trace.logf("mcp", "MCP sign-in after add dropped server={s} err={s} reason=the MCP config changed since", .{ job.name, @errorName(err) });
+                sink.mutex.lockUncancelable(io_mod.getIo());
+                _ = sink.untype(job.name);
+                sink.mutex.unlock(io_mod.getIo());
+                return;
+            }
+            sink.signInNotStarted(job.name, err);
+        };
+    }
+
+    /// At exit: a sign-in still queued at the owner ends without starting,
+    /// and nothing of it runs after this.
+    fn cancelSignIn(self: *State) void {
+        const job = self.sign_in_job orelse return;
+        self.sign_in_job = null;
+        job.cancelAndFinish();
+        if (self.sign_in_lease) |lease| lease.deinit();
+        self.sign_in_lease = null;
     }
 
     pub fn hostMenuActive(self: *const State) bool {
         return self.host_menu.active;
     }
 
+    /// Whether the open menu shows its server list, where Esc closes it,
+    /// and not a server's screen, where Esc goes back to the list.
+    pub fn hostMenuOnList(self: *const State) bool {
+        return self.host_menu.screen == .list;
+    }
+
     pub fn openHostMenu(self: *State) void {
         self.closeHostMenu();
         mcp_menu.open(&self.host_menu);
-        _ = self.refreshHostMenu("");
+        _ = self.refreshHostMenu("", io_mod.milliTimestamp());
     }
 
     /// Each screen keeps its own filter in the composer: opening a server
@@ -859,11 +1233,16 @@ pub const State = struct {
         }
     }
 
+    /// The lines the menu's server screen draws below its title.
+    pub fn fitHostMenuWindow(self: *State, window: usize) void {
+        self.host_menu.window = window;
+    }
+
     /// The composer changed: on a server's screen, that's its tool filter.
     pub fn hostMenuFilterChanged(self: *State, filter: []const u8) void {
         if (!self.host_menu.active or self.host_menu.screen != .server) return;
         const view = mcp_menu.viewOf(&self.host_menu, self.host_menu_rows, filter, self.host_menu_tools, &.{});
-        mcp_menu.filterChanged(&self.host_menu, view, filter.len > 0);
+        mcp_menu.filterChanged(&self.host_menu, view);
     }
 
     pub fn closeHostMenu(self: *State) void {
@@ -916,7 +1295,7 @@ pub const State = struct {
             .run => |run| {
                 // A confirmed Remove went back to the list already.
                 if (self.host_menu.screen == .list) self.stopMenuTools();
-                try self.startVerbs(home, workspace_root, &.{ run.choice.verb(), run.server }, .warnings_only);
+                try self.startVerbs(home, workspace_root, run.command.words(), .warnings_only);
                 // The status follows sooner than the next refresh would show it.
                 self.host_menu_at_ms = 0;
             },
@@ -927,13 +1306,12 @@ pub const State = struct {
     /// four times a second, and the open server's tools once they load.
     /// Whether anything it shows changed.
     /// `filter` is what the composer holds: the list's, or the open server's tools'.
-    pub fn refreshHostMenu(self: *State, filter: []const u8) bool {
+    fn refreshHostMenu(self: *State, filter: []const u8, now_ms: i64) bool {
         if (!self.host_menu.active) return false;
         var changed = false;
-        const now = io_mod.milliTimestamp();
-        if (now - self.host_menu_at_ms >= 250) {
+        if (self.host_menu_at_ms == 0 or now_ms - self.host_menu_at_ms >= 250) {
             changed = true;
-            self.host_menu_at_ms = now;
+            self.host_menu_at_ms = now_ms;
             var next: std.heap.ArenaAllocator = .init(std.heap.c_allocator);
             if (self.buildMenuRows(next.allocator())) |rows| {
                 if (self.host_menu_arena) |*old| old.deinit();
@@ -971,13 +1349,8 @@ pub const State = struct {
         defer lease.deinit();
         // Right after launch, waiting for saved logins would freeze the
         // shell; the next refresh shows them once they're in.
-        const statuses = try lease.host.runtime.statusesNow(a);
-        const rows = try a.alloc(mcp_menu.Row, statuses.len);
-        for (statuses, lease.host.runtime.servers(), rows) |status, server, *row| row.* = .{
-            .status = status,
-            .target = if (server.url orelse server.command) |target| try a.dupe(u8, target) else null,
-        };
-        self.host_menu_notes = lease.host.notes.len;
+        const rows = try mcp_menu.rowsOf(a, try lease.host.runtime.statusesNow(a));
+        self.host_menu_notes = lease.host.notesCount();
         return rows;
     }
 
@@ -1160,6 +1533,14 @@ pub const State = struct {
         return l.host.catalog.serverNames(alloc);
     }
 
+    /// The tool names the toolbox menu shows for `servers`, in `arena`
+    /// (`Catalog.menuTools`).
+    pub fn menuTools(self: *State, arena: Allocator, servers: []const []const u8, rules: types.PermissionRuleSet) []const toolbox.ServerTools {
+        const l = self.leaseHost() orelse return &.{};
+        defer l.deinit();
+        return l.host.catalog.menuTools(arena, servers, rules);
+    }
+
     /// At exit: once `process_exiting` is set, `destroyHost` signals the
     /// servers and waits for nothing.
     pub fn deinitForProcessExit(self: *State) void {
@@ -1171,9 +1552,484 @@ pub const State = struct {
         self.destroyHost();
         self.* = .{};
     }
+
+    /// Returns the one-time startup notice when the first loaded config holds
+    /// at least one project server for approval in a trustable folder; null on
+    /// every later check or in a special folder.
+    pub fn takeStartupTrustNotice(self: *State, alloc: Allocator, workspace_root: []const u8) Allocator.Error!?[]const u8 {
+        if (self.trust_line_checked) return null;
+        const lease = self.leaseHost() orelse {
+            if (self.host_load != null) self.trust_line_checked = true;
+            return null;
+        };
+        defer lease.deinit();
+        self.trust_line_checked = true;
+        const servers = lease.host.runtime.servers();
+        if (!needsTrustLine(servers)) return null;
+        if (try hooks_trust.resolvedFolderRefusal(alloc, workspace_root) != null) return null;
+        return startup_trust_notice;
+    }
 };
 
-test "the /mcp completions describe an idle server with a saved login as the menu does: not started" {
+pub const startup_trust_notice = "This repo contains .mcp.json – it's ignored until you trust this folder. Run /trust.";
+
+pub const TrustRefusal = enum { special_folder, no_servers };
+
+/// Why `/trust` does nothing for the MCP servers of `workspace_root`: fx does not trust the folder as a whole (the
+/// rule `fx hook trust` keeps too), or its .mcp.json has no servers.
+pub fn trustRefusal(
+    workspace_root: []const u8,
+    home: ?[]const u8,
+    profile_root: ?[]const u8,
+    servers: []const mcp_config.Server,
+) ?TrustRefusal {
+    if (hooks_trust.folderRefusal(workspace_root, home, profile_root) != null) return .special_folder;
+    if (hasWorkspaceServer(servers)) return null;
+    return .no_servers;
+}
+
+fn hasWorkspaceServer(servers: []const mcp_config.Server) bool {
+    for (servers) |s| {
+        if (s.source == .workspace) return true;
+    }
+    return false;
+}
+
+/// Whether the .mcp.json on disk now has servers for `/trust` to trust, read from that file as it is now. The host
+/// loads the change in the background, as for /mcp; nothing waits for that reload, which also pins the mods and can
+/// wait seconds on a pin another fx holds.
+pub fn hasProjectServers(app: anytype) bool {
+    _ = app.refreshMcpHostFromFiles(app.screenAgent());
+    return projectFileHasServers(app.alloc, app.workspace_root);
+}
+
+fn projectFileHasServers(alloc: Allocator, workspace_root: []const u8) bool {
+    var workspace = workspace_config.load(alloc, workspace_root, .workspace, .{}) catch |err| {
+        debug_trace.logf("mcp", "project MCP config not read for /trust err={s}", .{@errorName(err)});
+        return false;
+    };
+    defer workspace.deinit(alloc);
+    return workspace.configs.items.len > 0;
+}
+
+pub fn needsTrustLine(servers: []const mcp_config.Server) bool {
+    for (servers) |s| {
+        if (s.source == .workspace and s.held == .waiting_for_approval) return true;
+    }
+    return false;
+}
+
+/// `/trust` for a folder whose hooks need no trust: trusts the servers of its .mcp.json in one step.
+pub fn trustFolder(app: anytype) !void {
+    if (try hooks_trust.resolvedFolderRefusal(app.alloc, app.workspace_root) != null) {
+        try writeTrustRefusal(app, .special_folder);
+        return;
+    }
+    if (!hasProjectServers(app)) {
+        try writeTrustRefusal(app, .no_servers);
+        return;
+    }
+    try trustProjectServers(app);
+}
+
+/// Trusts every server in the folder's .mcp.json, and says so.
+pub fn trustProjectServers(app: anytype) !void {
+    try trustFolderWithAttempt(app, config_runtime.attemptProjectMcpMutation(app.alloc, app.workspace_root, .approve_all));
+}
+
+pub fn writeTrustRefusal(app: anytype, refusal: TrustRefusal) !void {
+    try app.writeDomainNotice(.{
+        .topic = "mcp",
+        .tone = .neutral,
+        .body = switch (refusal) {
+            .special_folder => "fx doesn't trust this folder as a whole. Approve one server with /mcp approve NAME.",
+            .no_servers => "This folder's .mcp.json has no servers to trust.",
+        },
+    }, true);
+}
+
+pub fn trustFolderWithAttempt(app: anytype, attempt_value: config_runtime.CommitAttempt) !void {
+    var attempt = attempt_value;
+    defer attempt.deinit(app.alloc);
+    switch (attempt) {
+        .failure => |f| {
+            debug_trace.logf("mcp", "MCP trust folder failed reason={s}", .{@errorName(f.err)});
+            const message = try app.alloc.print(
+                "Couldn't trust this folder: {s}. Check that {s} is writable, then run /trust again.",
+                .{ mcp_verbs.describe(f.err), profile_paths.displayText("~/.fx/settings.json") },
+            );
+            defer app.alloc.free(message);
+            try app.writeDomainNotice(.{ .topic = "mcp", .tone = .warning, .body = message }, true);
+            return;
+        },
+        .outcome => {},
+    }
+    // The person just trusted these servers to run: a use of MCP, as a first prompt is, so the reload starts them.
+    app.mcp.noteFirstUse();
+    app.mcp.host_reload_requested.store(true, .release);
+    if (comptime @hasDecl(@TypeOf(app.*), "applyMcpHostReload")) {
+        app.applyMcpHostReload(app.screenAgent());
+    }
+    try app.writeDomainNotice(.{
+        .topic = "mcp",
+        .tone = .neutral,
+        .body = "Trusted this folder. fx starts the servers in its .mcp.json now, and servers added later when fx next starts.",
+    }, true);
+}
+
+const fake_server = @import("../mcp_host/fake_server.zig");
+
+const sh_line = "#!/bin/sh\n";
+
+/// The fake MCP server, which also writes its process id to `<server>.pid` when it starts, so a test can end it, and
+/// leaves `<server>.gone` once its stdin ends: a host stops its servers by closing their stdin.
+const swap_script = blk: {
+    if (!std.mem.startsWith(u8, fake_server.script, sh_line)) @compileError("the fake server script no longer starts with a shell line");
+    break :blk sh_line ++ "printf '%s' \"$$\" > \"$0.pid\"\n" ++ fake_server.script[sh_line.len..] ++ "printf x >> \"$0.gone\"\n";
+};
+
+/// How often a swap test looks again, in milliseconds.
+const swap_poll_ms = 10;
+/// How long a swap test lets a server start and report ready, in milliseconds.
+const swap_ready_limit_ms = 10_000;
+/// How long a swap test watches that a held host's server stays up, in milliseconds. A server that does not leave can
+/// only be seen by waiting; a bounded poll, not a wait for an event.
+const swap_watch_ms = 800;
+/// How long a stop that is already under way may take, in milliseconds: the fake server leaves when its stdin ends,
+/// and a loaded machine is slow. Past it, the test fails.
+const swap_stop_limit_ms = 30_000;
+/// How long the retired hosts may take to end once the test has ended their server itself, in milliseconds.
+const swap_killed_limit_ms = 10_000;
+
+fn swapHostConfigs(f: *const fake_server.Fixture) [1]mcp_contract.McpServerConfig {
+    return .{.{ .name = "fake", .command = f.server }};
+}
+
+/// A host whose server runs, so its stop can be seen.
+fn startedSwapHost(f: *fake_server.Fixture) !*mcp_host.Host {
+    try f.tmp.dir.writeFile(std.testing.io, .{ .sub_path = "server", .data = swap_script, .flags = .{ .permissions = .executable_file } });
+    const configs = swapHostConfigs(f);
+    const h = try mcp_host.Host.create(std.testing.allocator, std.testing.io, &configs, &f.inherited, f.options(), .{});
+    errdefer h.destroy();
+    try h.runtime.prepare("fake");
+    var waited: usize = 0;
+    while (waited < swap_ready_limit_ms) : (waited += swap_poll_ms) {
+        var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+        defer arena.deinit();
+        const statuses = try h.runtime.statuses(arena.allocator());
+        if (statuses.len == 1 and statuses[0].state == .ready) return h;
+        io_mod.sleep(swap_poll_ms * std.time.ns_per_ms);
+    }
+    return error.TestServerNeverReady;
+}
+
+fn swapServerExited(f: *const fake_server.Fixture) bool {
+    const path = std.testing.allocator.print("{s}.gone", .{f.server}) catch return false;
+    defer std.testing.allocator.free(path);
+    var file = std.Io.Dir.openFileAbsolute(std.testing.io, path, .{}) catch return false;
+    file.close(std.testing.io);
+    return true;
+}
+
+/// Whether the server is still up after `swap_watch_ms`.
+fn swapServerStaysUp(f: *const fake_server.Fixture) bool {
+    var waited: usize = 0;
+    while (waited < swap_watch_ms) : (waited += swap_poll_ms) {
+        if (swapServerExited(f)) return false;
+        io_mod.sleep(swap_poll_ms * std.time.ns_per_ms);
+    }
+    return !swapServerExited(f);
+}
+
+/// The process id the fake server wrote when it started.
+fn swapServerPid(f: *const fake_server.Fixture) ?std.posix.pid_t {
+    const text = f.tmp.dir.readFileAlloc(std.testing.io, "server.pid", std.testing.allocator, .limited(32)) catch return null;
+    defer std.testing.allocator.free(text);
+    return onePid(text);
+}
+
+/// The process id in `text` when it names one process (`testing_pid.check`). 0 names the test's own process group,
+/// -1 every process of the user, and 1 the system's first process, so a damaged pid file gives null and nothing is
+/// signalled.
+fn onePid(text: []const u8) ?std.posix.pid_t {
+    const pid = std.fmt.parseInt(std.posix.pid_t, text, 10) catch return null;
+    return testing_pid.check(pid) catch null;
+}
+
+test "a swap test signals only a pid file that names one process" {
+    try std.testing.expectEqual(@as(?std.posix.pid_t, 4242), onePid("4242"));
+    for ([_][]const u8{ "1", "0", "-1", "-4242", "", "pid", "4242\n" }) |text| {
+        try std.testing.expectEqual(@as(?std.posix.pid_t, null), onePid(text));
+    }
+}
+
+/// Ends the fake server by the process id it wrote, for a server that did not leave when its host stopped it. Whether
+/// there was a process to end. A server that already left wrote its marker, and its process id may name another process
+/// by now, so it is not signalled.
+fn killSwapServer(f: *const fake_server.Fixture) bool {
+    if (swapServerExited(f)) return false;
+    const pid = swapServerPid(f) orelse return false;
+    std.posix.kill(pid, .KILL) catch return false;
+    return true;
+}
+
+/// A swap test's two hosts: `old` is the state's host from the start, and `next` is the test's until `swap`.
+const SwapTest = struct {
+    f: fake_server.Fixture,
+    state: State,
+    old: *mcp_host.Host,
+    next: *mcp_host.Host,
+    swapped: bool,
+    /// How long `endHosts` waits for the retired hosts, in milliseconds.
+    stop_limit_ms: u32,
+    /// How long the retired hosts may take to end once `endHosts` has ended their server.
+    kill_limit_ms: u32,
+    /// How many times `endHosts` tried to end the server.
+    kills: u32,
+    /// `expectOldStopped` waited out its limit: the old server is not leaving by itself.
+    stuck: bool,
+
+    fn init(t: *SwapTest) !void {
+        try std.testing.expect(mcp_host.retiredGoneWithin(swap_stop_limit_ms));
+        try t.f.init();
+        errdefer t.f.deinit();
+        t.state = .{};
+        t.old = try startedSwapHost(&t.f);
+        errdefer t.old.destroy();
+        const configs = swapHostConfigs(&t.f);
+        t.next = try mcp_host.Host.create(std.testing.allocator, std.testing.io, &configs, &t.f.inherited, t.f.options(), .{});
+        t.state.host = t.old;
+        t.swapped = false;
+        t.stop_limit_ms = swap_stop_limit_ms;
+        t.kill_limit_ms = swap_killed_limit_ms;
+        t.kills = 0;
+        t.stuck = false;
+    }
+
+    /// Whichever way the test ends: `next` if it was never swapped in, the state's host, and every retired host's
+    /// server. A lease the test held is released before this, because a retired host stops at its last release. A server
+    /// still running at the limit is a failure that panics: after an error log, the test runner would wait forever for
+    /// that host's tasks on the live server's pipes, and a run under `zig build test` would report nothing.
+    fn deinit(t: *SwapTest) void {
+        switch (t.endHosts()) {
+            .gone => {},
+            .server_ended => std.debug.panic("a retired host's server was still up after the test, and the test ended it", .{}),
+            .server_up => std.debug.panic("a retired host's server was still up after the test", .{}),
+        }
+        t.f.deinit();
+    }
+
+    const Ended = enum {
+        /// Every retired host is gone.
+        gone,
+        /// A retired host was not gone in time, and its server was ended by its process id.
+        server_ended,
+        /// A retired host was not gone in time, and no server could be ended.
+        server_up,
+    };
+
+    fn killServer(t: *SwapTest) bool {
+        t.kills += 1;
+        return killSwapServer(&t.f);
+    }
+
+    /// Ends the hosts and waits for the retired ones, once. A server that did not leave is ended by its process id, so
+    /// that no process is left behind, and only once: before the stop when `expectOldStopped` already waited its limit
+    /// out, so the test does not wait for it twice, and after the wait when this one ran out. A second signal to the
+    /// same process id would fail, or reach another process that took the number.
+    fn endHosts(t: *SwapTest) Ended {
+        const killed = t.stuck and t.killServer();
+        if (!t.swapped) t.next.destroy();
+        t.state.replaceHost(null);
+        if (mcp_host.retiredGoneWithin(if (t.stuck) t.kill_limit_ms else t.stop_limit_ms)) return .gone;
+        if (t.stuck) return if (killed) .server_ended else .server_up;
+        return if (t.killServer()) .server_ended else .server_up;
+    }
+
+    /// The shell swaps hosts: from here `next` is the state's.
+    fn swap(t: *SwapTest) void {
+        t.swapped = true;
+        t.state.replaceHost(t.next);
+    }
+
+    /// The stop `replaceHost` or the last release started has finished. Nothing may use `old` from that stop on.
+    fn expectOldStopped(t: *SwapTest) !void {
+        t.stuck = !mcp_host.retiredGoneWithin(t.stop_limit_ms);
+        try std.testing.expect(!t.stuck);
+        try std.testing.expect(swapServerExited(&t.f));
+    }
+};
+
+test "a host swap with a lease held keeps the old host until the last release, and the new host takes new leases" {
+    var t: SwapTest = undefined;
+    try t.init();
+    defer t.deinit();
+    // Each lease is released before `t.deinit` ends the hosts, even when a check fails while it is held.
+    var lease: ?State.HostLease = null;
+    defer if (lease) |l| l.deinit();
+    var fresh: ?State.HostLease = null;
+    defer if (fresh) |l| l.deinit();
+
+    // An operation holds the old host's lease while the shell swaps hosts.
+    lease = t.state.leaseHost();
+    try std.testing.expect(lease.?.host == t.old);
+    t.swap();
+
+    // The old host's server runs on while the lease is held. This is read before anything touches `old`.
+    try std.testing.expect(swapServerStaysUp(&t.f));
+    try std.testing.expectEqual(@as(usize, 1), t.old.leases);
+    try std.testing.expect(t.old.retired);
+
+    // A lease taken now is the new host's, and the old host keeps its own count.
+    fresh = t.state.leaseHost();
+    try std.testing.expect(fresh.?.host == t.next);
+    fresh.?.deinit();
+    fresh = null;
+    try std.testing.expectEqual(@as(usize, 0), t.next.leases);
+    try std.testing.expectEqual(@as(usize, 1), t.old.leases);
+
+    // The last release starts the stop, on a thread of its own: wait for that one.
+    lease.?.deinit();
+    lease = null;
+    try t.expectOldStopped();
+}
+
+test "a host swap with no lease held stops the old host at once" {
+    var t: SwapTest = undefined;
+    try t.init();
+    defer t.deinit();
+    var fresh: ?State.HostLease = null;
+    defer if (fresh) |l| l.deinit();
+
+    t.swap();
+    try t.expectOldStopped();
+    fresh = t.state.leaseHost();
+    try std.testing.expect(fresh.?.host == t.next);
+}
+
+test "a swap test that found its old server stuck ends it by its process id before it stops the hosts" {
+    var t: SwapTest = undefined;
+    try t.init();
+    var hosts_ended = false;
+    errdefer if (!hosts_ended) t.deinit();
+    try std.testing.expect(swapServerPid(&t.f) != null);
+
+    t.stuck = true;
+    const ended = t.endHosts();
+    hosts_ended = true;
+    // Ended before its host closed its stdin, it never wrote the marker a server leaves by itself.
+    const left_by_itself = swapServerExited(&t.f);
+    t.f.deinit();
+    try std.testing.expectEqual(SwapTest.Ended.gone, ended);
+    try std.testing.expect(!left_by_itself);
+}
+
+test "a swap test whose retired host is not gone in time ends its server by its process id and says so" {
+    var t: SwapTest = undefined;
+    try t.init();
+    var hosts_ended = false;
+    errdefer if (!hosts_ended) t.deinit();
+    // A stopped process reads nothing, so its host's stop waits for the engine's own kill, three seconds on: a 1.5 s
+    // grace, then SIGTERM, which a stopped process does not act on, then 1.5 s more and SIGKILL.
+    try std.posix.kill(swapServerPid(&t.f) orelse return error.TestServerWroteNoPid, .STOP);
+    t.stop_limit_ms = 100;
+
+    const ended = t.endHosts();
+    hosts_ended = true;
+    // The server is ended now, so the stop finishes at once instead of three seconds on.
+    const gone = mcp_host.retiredGoneWithin(swap_killed_limit_ms);
+    t.f.deinit();
+    try std.testing.expectEqual(SwapTest.Ended.server_ended, ended);
+    try std.testing.expect(gone);
+}
+
+test "a swap test does not signal the pid file of a server that already left" {
+    var f: fake_server.Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    // A process this test starts, to stand where the server was: it exits with 7 when its stdin ends, and a signal
+    // would end it another way.
+    var child = try std.process.spawn(std.testing.io, .{
+        .argv = &.{ "/bin/sh", "-c", "read line; exit 7" },
+        .stdin = .pipe,
+        .stdout = .ignore,
+        .stderr = .ignore,
+    });
+    defer child.kill(std.testing.io);
+    const pid = child.id orelse return error.TestChildHasNoPid;
+    const text = try std.testing.allocator.print("{d}", .{pid});
+    defer std.testing.allocator.free(text);
+    try f.tmp.dir.writeFile(std.testing.io, .{ .sub_path = "server.pid", .data = text });
+    try f.tmp.dir.writeFile(std.testing.io, .{ .sub_path = "server.gone", .data = "x" });
+    try std.testing.expect(swapServerExited(&f));
+    try std.testing.expectEqual(@as(?std.posix.pid_t, pid), swapServerPid(&f));
+
+    try std.testing.expect(!killSwapServer(&f));
+    child.stdin.?.close(std.testing.io);
+    child.stdin = null;
+    const term = try child.wait(std.testing.io);
+    try std.testing.expectEqual(std.process.Child.Term{ .exited = 7 }, term);
+}
+
+test "a swap test whose stuck server was ended before the stop says so when its retired host is still not gone" {
+    var t: SwapTest = undefined;
+    try t.init();
+    var hosts_ended = false;
+    errdefer if (!hosts_ended) t.deinit();
+    // A lease held on the old host keeps it from stopping, so it is not gone when `endHosts` looks: the case of a host
+    // that does not end after its server was ended.
+    var lease: ?State.HostLease = null;
+    defer if (lease) |l| l.deinit();
+    lease = t.state.leaseHost();
+    t.swap();
+    try std.testing.expect(swapServerPid(&t.f) != null);
+    t.stuck = true;
+    t.kill_limit_ms = 100;
+
+    const ended = t.endHosts();
+    hosts_ended = true;
+    const kills = t.kills;
+    // The lease is released, so the old host stops: its server is ended already.
+    lease.?.deinit();
+    lease = null;
+    const gone = mcp_host.retiredGoneWithin(swap_stop_limit_ms);
+    t.f.deinit();
+    try std.testing.expectEqual(SwapTest.Ended.server_ended, ended);
+    try std.testing.expectEqual(@as(u32, 1), kills);
+    try std.testing.expect(gone);
+}
+
+test "a swap test whose retired host is not gone in time and that has no process id to end says its server is up" {
+    var t: SwapTest = undefined;
+    try t.init();
+    var hosts_ended = false;
+    errdefer if (!hosts_ended) t.deinit();
+    var lease: ?State.HostLease = null;
+    defer if (lease) |l| l.deinit();
+    lease = t.state.leaseHost();
+    t.swap();
+    // A damaged pid file names no process, so nothing is signalled. It holds no number at all, so that even a broken
+    // `onePid` cannot turn it into a signal to the test's process group or to every process of the user.
+    try t.f.tmp.dir.writeFile(std.testing.io, .{ .sub_path = "server.pid", .data = "not a pid" });
+    try std.testing.expectEqual(@as(?std.posix.pid_t, null), swapServerPid(&t.f));
+    t.stop_limit_ms = 100;
+
+    const ended = t.endHosts();
+    hosts_ended = true;
+    const kills = t.kills;
+    // The server was never ended, so releasing the lease lets its host stop it: it leaves when its stdin ends.
+    lease.?.deinit();
+    lease = null;
+    const gone = mcp_host.retiredGoneWithin(swap_stop_limit_ms);
+    const left_by_itself = swapServerExited(&t.f);
+    t.f.deinit();
+    try std.testing.expectEqual(SwapTest.Ended.server_up, ended);
+    try std.testing.expectEqual(@as(u32, 1), kills);
+    try std.testing.expect(gone);
+    try std.testing.expect(left_by_itself);
+}
+
+test "the /mcp completions describe each server by its status row, a saved login and a known tool list included" {
     var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena_state.deinit();
     const a = arena_state.allocator();
@@ -1182,14 +2038,21 @@ test "the /mcp completions describe an idle server with a saved login as the men
         .{ .name = "fresh", .source = .profile, .transport = .http, .state = .idle },
         .{ .name = "up", .source = .profile, .transport = .http, .state = .ready, .tools = 1, .signed_in = true },
         .{ .name = "proj", .source = .workspace, .transport = .stdio, .state = .idle },
+        .{ .name = "kept", .source = .profile, .transport = .stdio, .state = .idle, .tools = 2, .tools_known = true },
     };
     const entries = try State.completionsFor(a, &statuses);
     var described: usize = 0;
     for (entries) |e| {
         const server = if (std.mem.startsWith(u8, e.full, "/mcp show ")) e.full["/mcp show ".len..] else continue;
         described += 1;
-        const want: []const u8 = if (std.mem.eql(u8, server, "up")) "ready, 1 tool" else "not started";
-        try std.testing.expectEqualStrings(want, e.description.?);
+        const rows = [_][2][]const u8{
+            .{ "saved", "idle · saved login" },
+            .{ "fresh", "idle" },
+            .{ "up", "ready · 1 tool" },
+            .{ "proj", "idle · starts on demand" },
+            .{ "kept", "idle · 2 tools · starts on demand" },
+        };
+        for (rows) |r| if (std.mem.eql(u8, server, r[0])) try std.testing.expectEqualStrings(r[1], e.description.?);
     }
     try std.testing.expectEqual(statuses.len, described);
     // Every verb of the saved-login server says the same words about it, and stdio servers take no login verbs.
@@ -1198,7 +2061,7 @@ test "the /mcp completions describe an idle server with a saved login as the men
     for (entries) |e| {
         if (std.mem.endsWith(u8, e.full, " saved")) {
             saved_verbs += 1;
-            try std.testing.expectEqualStrings("not started", e.description.?);
+            try std.testing.expectEqualStrings("idle · saved login", e.description.?);
         }
         if (std.mem.eql(u8, e.full, "/mcp login proj")) proj_login = true;
     }
@@ -1311,6 +2174,28 @@ test "the config stamp follows the MCP config files and project choices, and not
     try writeTestFile(&tmp, "home/.fx/settings.json", unrelated);
     try std.testing.expectEqual(project, configStamp(alloc, home, root));
 
+    if (comptime !build_options.libfx) {
+        try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx/mods");
+        try tmp.dir.createDirPath(io_mod.getIo(), "src-mod");
+        const mods_dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home/.fx/mods");
+        defer alloc.free(mods_dir);
+        const src_dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "src-mod");
+        defer alloc.free(src_dir);
+        try writeTestFile(&tmp, "src-mod/mod.json", "{\"name\":\"alpha\",\"version\":\"1.0.0\"}");
+        try std.testing.expectEqual(mods_mod.Outcome.ok, try mods_mod.add(alloc, mods_dir, "alpha", src_dir));
+        const mod_added = configStamp(alloc, home, root);
+        try std.testing.expect(mod_added != project);
+
+        try writeTestFile(&tmp, "src-mod/mod.json", "{\"name\":\"alpha\",\"version\":\"2.0.0\"}");
+        try std.testing.expectEqual(mods_mod.Outcome.ok, try mods_mod.update(alloc, mods_dir, "alpha", src_dir));
+        const mod_updated = configStamp(alloc, home, root);
+        try std.testing.expect(mod_updated != mod_added);
+
+        try std.testing.expectEqual(mods_mod.Outcome.ok, try mods_mod.setOn(alloc, mods_dir, "alpha", false));
+        const mod_disabled = configStamp(alloc, home, root);
+        try std.testing.expect(mod_disabled != mod_updated);
+    }
+
     const approved = try alloc.print("{{\"workspaces\":{{\"{s}\":{{\"" ++ @import("../mcp/project_config.zig").enabled_servers_key ++ "\":[\"p\"]}}}}}}", .{root});
     defer alloc.free(approved);
     try writeTestFile(&tmp, "home/.fx/settings.json", approved);
@@ -1331,6 +2216,12 @@ const TestLoader = struct {
         return null;
     }
 };
+
+/// Test only: waits for the reload `refreshHost` started, then applies it as the UI thread's next pass does.
+fn landReload(state: *State) !void {
+    state.host_reload.awaitForTest();
+    try std.testing.expect(state.takeReload());
+}
 
 test "the host loads again when its config files change outside the session, once per change" {
     const alloc = std.testing.allocator;
@@ -1359,12 +2250,14 @@ test "the host loads again when its config files change outside the session, onc
     );
     try std.testing.expect(!state.refreshHost(alloc, home, root, registry, .requested));
     try std.testing.expect(state.refreshHost(alloc, home, root, registry, .files));
+    try landReload(&state);
     try std.testing.expectEqual(@as(usize, 2), TestLoader.loads);
     try std.testing.expect(!state.refreshHost(alloc, home, root, registry, .files));
 
     // A `/mcp` command's own change loads even when the files read the same.
     state.host_reload_requested.store(true, .release);
     try std.testing.expect(state.refreshHost(alloc, home, root, registry, .requested));
+    try landReload(&state);
     try std.testing.expectEqual(@as(usize, 3), TestLoader.loads);
 
     // A load that fails warns once for the change, not at every check.
@@ -1373,6 +2266,7 @@ test "the host loads again when its config files change outside the session, onc
         \\{"mcpServers":{"p":{"command":"p-server"}}}
     );
     try std.testing.expect(state.refreshHost(alloc, home, root, registry, .files));
+    try landReload(&state);
     try std.testing.expect(!state.refreshHost(alloc, home, root, registry, .files));
     try std.testing.expectEqual(@as(usize, 4), TestLoader.loads);
     const notices = state.takeHostNotices();
@@ -1383,4 +2277,780 @@ test "the host loads again when its config files change outside the session, onc
     try std.testing.expectEqual(@as(usize, 1), notices.len);
     try std.testing.expect(notices[0].warning);
     try std.testing.expectEqualStrings("The MCP config changed, but fx couldn't load it: ~/.fx/mcp.json isn't valid JSON. Your current servers are still active.", notices[0].text);
+}
+
+test "a reload that lands rebuilds the MCP status line at once, not after its 250 ms wait" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx");
+    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home);
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(root);
+    TestLoader.loads = 0;
+    TestLoader.fail = false;
+    const registry: tool_dispatch.Registry = .{ .tools = &.{} };
+    var state: State = .{};
+    defer state.deinit();
+    try state.loadHost(TestLoader.load, alloc, home, root, registry, .{});
+
+    _ = state.refreshHostStatus(1000);
+    try std.testing.expectEqual(@as(i64, 1000), state.host_status_at_ms);
+    try writeTestFile(&tmp, "home/.fx/mcp.json",
+        \\{"mcp":{"linear":{"url":"https://mcp.linear.app/mcp"}}}
+    );
+    try std.testing.expect(state.refreshHost(alloc, home, root, registry, .files));
+    try landReload(&state);
+    // 10 ms later, well inside the wait: the line is built from the new
+    // servers, so it never names one the reload removed.
+    _ = state.refreshHostStatus(1010);
+    try std.testing.expectEqual(@as(i64, 1010), state.host_status_at_ms);
+}
+
+test "a reload that lands rebuilds the /mcp menu's rows and the /mcp completions at once, not after their waits" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx");
+    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home);
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(root);
+    TestLoader.loads = 0;
+    TestLoader.fail = false;
+    const registry: tool_dispatch.Registry = .{ .tools = &.{} };
+    var state: State = .{};
+    defer state.deinit();
+    try state.loadHost(TestLoader.load, alloc, home, root, registry, .{});
+
+    mcp_menu.open(&state.host_menu);
+    _ = state.refreshHostMenu("", 1000);
+    _ = state.refreshCompletion(1000);
+    try std.testing.expectEqual(@as(i64, 1000), state.host_menu_at_ms);
+    try std.testing.expectEqual(@as(i64, 1000), state.host_completion_at_ms);
+    // Inside their waits, neither rebuilds while the servers stay as they were.
+    _ = state.refreshHostMenu("", 1005);
+    _ = state.refreshCompletion(1005);
+    try std.testing.expectEqual(@as(i64, 1000), state.host_menu_at_ms);
+    try std.testing.expectEqual(@as(i64, 1000), state.host_completion_at_ms);
+
+    try writeTestFile(&tmp, "home/.fx/mcp.json",
+        \\{"mcp":{"linear":{"url":"https://mcp.linear.app/mcp"}}}
+    );
+    try std.testing.expect(state.refreshHost(alloc, home, root, registry, .files));
+    try landReload(&state);
+    // 10 ms later, well inside both waits: the menu no longer says the change
+    // loads, so its rows must be the new servers' already, and so must what
+    // `/mcp` completes.
+    try std.testing.expect(state.refreshHostMenu("", 1010));
+    _ = state.refreshCompletion(1010);
+    try std.testing.expectEqual(@as(i64, 1010), state.host_menu_at_ms);
+    try std.testing.expectEqual(@as(i64, 1010), state.host_completion_at_ms);
+}
+
+/// Loads the host the test made, once.
+const MadeHostLoader = struct {
+    var host: ?*mcp_host.Host = null;
+
+    fn load(_: Allocator, _: []const u8, _: tool_dispatch.Registry, _: mcp_host.Extras) anyerror!?*mcp_host.Host {
+        defer host = null;
+        return host;
+    }
+};
+
+test "a server that becomes ready changes what /mcp completes, and that asks for a paint, with no reload" {
+    try std.testing.expect(mcp_host.retiredGoneWithin(swap_stop_limit_ms));
+    var f: fake_server.Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const configs = swapHostConfigs(&f);
+    MadeHostLoader.host = try mcp_host.Host.create(std.testing.allocator, std.testing.io, &configs, &f.inherited, f.options(), .{});
+    // Its server stops, and its host is freed, before the fixture's folder goes.
+    var state: State = .{};
+    defer state.deinit();
+    try state.loadHost(MadeHostLoader.load, std.testing.allocator, f.home, f.home, .{ .tools = &.{} }, .{});
+    const host = state.host.?;
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    // Saved logins are read, so each status below is the server's own.
+    _ = try host.runtime.statuses(arena.allocator());
+
+    try std.testing.expect(state.refreshViews("", 1000));
+    const status = try arena.allocator().dupe(u8, state.hostStatusText());
+    // Rebuilt after its wait, with the same rows: nothing to paint.
+    try std.testing.expect(!state.refreshViews("", 1600));
+
+    // The server starts and lists its tools, as `startUnlistedServers` has it do after a reload lands: its row changes
+    // from idle to ready while no reload runs.
+    _ = try host.runtime.tools(arena.allocator(), "fake", null);
+    try std.testing.expect(!state.refreshViews("", 1700));
+    try std.testing.expect(state.refreshViews("", 2200));
+    // Only what `/mcp` completes changed, and it now says the server is ready.
+    try std.testing.expectEqualStrings(status, state.hostStatusText());
+    var ready = false;
+    for (state.host_completion) |entry| if (std.mem.eql(u8, entry.full, "/mcp show fake")) {
+        ready = std.mem.find(u8, entry.description orelse "", "ready") != null;
+    };
+    try std.testing.expect(ready);
+}
+
+test "a launch starts no MCP server, and the first prompt starts only the ones whose tool names fx holds none of" {
+    try std.testing.expect(mcp_host.retiredGoneWithin(swap_stop_limit_ms));
+    var f: fake_server.Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const dir = try std.Io.Dir.path.join(std.testing.allocator, &.{ f.home, "mcp-tools" });
+    defer std.testing.allocator.free(dir);
+    var options = f.options();
+    options.tool_names_dir = dir;
+    const configs = [_]mcp_contract.McpServerConfig{
+        .{ .name = "fake", .command = f.server },
+        .{ .name = "other", .command = f.server },
+    };
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    {
+        // An earlier launch listed fake's tools, so fx kept their names.
+        const earlier = try mcp_host.Host.create(std.testing.allocator, std.testing.io, &configs, &f.inherited, options, .{});
+        defer earlier.destroy();
+        _ = try earlier.runtime.tools(a, "fake", null);
+    }
+    MadeHostLoader.host = try mcp_host.Host.create(std.testing.allocator, std.testing.io, &configs, &f.inherited, options, .{});
+    var state: State = .{};
+    defer state.deinit();
+    try state.loadHost(MadeHostLoader.load, std.testing.allocator, f.home, f.home, .{ .tools = &.{} }, .{});
+    const host = state.host.?;
+
+    // The first frame and its views start nothing.
+    _ = state.refreshViews("", io_mod.milliTimestamp());
+    for (try host.runtime.statuses(a)) |status| try std.testing.expectEqual(HostState.idle, status.state);
+
+    state.dismissHostStatus();
+    state.noteFirstUse();
+    // Two requests after the start: the owner took the start first, then the need it queued for each server.
+    _ = try host.runtime.knownTools(a, "fake");
+    _ = try host.runtime.knownTools(a, "fake");
+    const statuses = try host.runtime.statuses(a);
+    try std.testing.expectEqualStrings("fake", statuses[0].name);
+    try std.testing.expectEqual(HostState.idle, statuses[0].state);
+    try std.testing.expect(statuses[1].state != .idle);
+    // A second prompt starts nothing more.
+    state.noteFirstUse();
+    try std.testing.expectEqual(HostState.idle, (try host.runtime.statuses(a))[0].state);
+}
+
+test "a server that fails once the first prompt started it is named on the status line, not taken as seen" {
+    try std.testing.expect(mcp_host.retiredGoneWithin(swap_stop_limit_ms));
+    var f: fake_server.Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const missing = try std.Io.Dir.path.join(std.testing.allocator, &.{ f.home, "no-such-server" });
+    defer std.testing.allocator.free(missing);
+    const configs = [_]mcp_contract.McpServerConfig{.{ .name = "broken", .command = missing }};
+    MadeHostLoader.host = try mcp_host.Host.create(std.testing.allocator, std.testing.io, &configs, &f.inherited, f.options(), .{});
+    var state: State = .{};
+    defer state.deinit();
+    try state.loadHost(MadeHostLoader.load, std.testing.allocator, f.home, f.home, .{ .tools = &.{} }, .{});
+    const host = state.host.?;
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+
+    // As a prompt does: what needs attention now is seen, then the servers start.
+    state.dismissHostStatus();
+    state.noteFirstUse();
+    // Waits for the start to fail.
+    _ = try host.runtime.tools(arena.allocator(), "broken", null);
+    _ = state.refreshViews("", io_mod.milliTimestamp() + mcp_menu.startup_quiet_ms);
+    try std.testing.expect(std.mem.find(u8, state.hostStatusText(), "broken") != null);
+}
+
+test "a host a reload builds after the first frame checks its commands, as the first host did" {
+    try std.testing.expect(mcp_host.retiredGoneWithin(swap_stop_limit_ms));
+    var f: fake_server.Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const missing = try std.Io.Dir.path.join(std.testing.allocator, &.{ f.home, "no-such-server" });
+    defer std.testing.allocator.free(missing);
+    var state: State = .{};
+    defer state.deinit();
+    // fx launched with no server, so no host stood when the first frame asked for the check.
+    MadeHostLoader.host = null;
+    try state.loadHost(MadeHostLoader.load, std.testing.allocator, f.home, f.home, .{ .tools = &.{} }, .{});
+    try std.testing.expect(state.host == null);
+    state.checkHostCommands();
+
+    // A server added since: the reload builds a new host.
+    const configs = [_]mcp_contract.McpServerConfig{.{ .name = "broken", .command = missing }};
+    MadeHostLoader.host = try mcp_host.Host.create(std.testing.allocator, std.testing.io, &configs, &f.inherited, f.options(), .{});
+    state.host_reload_requested.store(true, .release);
+    try std.testing.expect(state.refreshHost(std.testing.allocator, f.home, f.home, .{ .tools = &.{} }, .requested));
+    try landReload(&state);
+    const host = state.host.?;
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    // The owner publishes before it answers a later request.
+    _ = try host.runtime.knownTools(arena.allocator(), "broken");
+    const statuses = try host.runtime.statusesNow(arena.allocator());
+    try std.testing.expectEqual(HostState.idle, statuses[0].state);
+    try std.testing.expect(statuses[0].command_missing);
+}
+
+/// A reload that waits until the test lets it go or the reload is cancelled, as one does on a mod pin another fx holds.
+const HeldReload = struct {
+    var release: std.atomic.Value(u32) = .init(0);
+    var started: std.atomic.Value(u32) = .init(0);
+    var saw_cancel: std.atomic.Value(bool) = .init(false);
+    /// The loads that got past the hook: those that would have changed the host.
+    var changed: std.atomic.Value(u32) = .init(0);
+    /// The home folder the load reads the files of.
+    var home: ?[]const u8 = null;
+    /// The load reads the files before it waits, as `loadNativeConfigs` reads the profile before the mod pins; else
+    /// after, as it reads the project's file.
+    var reads_first = false;
+
+    fn reset(home_dir: []const u8) void {
+        release.store(0, .release);
+        started.store(0, .release);
+        saw_cancel.store(false, .release);
+        changed.store(0, .release);
+        home = home_dir;
+        reads_first = false;
+    }
+
+    fn load(alloc: Allocator, workspace_root: []const u8, _: tool_dispatch.Registry, extras: mcp_host.Extras) anyerror!?*mcp_host.Host {
+        if (reads_first) stampRead(alloc, workspace_root, extras);
+        _ = started.fetchAdd(1, .acq_rel);
+        io_mod.getIo().futexWake(u32, &started.raw, std.math.maxInt(u32));
+        while (release.load(.acquire) == 0) {
+            io_mod.getIo().futexWait(u32, &release.raw, 0) catch |err| switch (err) {
+                // As a pin's wait ends on the task's cancel; the load then reads the flag.
+                error.Canceled => break,
+            };
+        }
+        if (!reads_first) stampRead(alloc, workspace_root, extras);
+        // Then the hook, as `builtins/mcp.zig` `loadHost` calls it before it changes a host.
+        const hook = extras.before_change.?;
+        hook.wait(hook.context) catch |err| {
+            saw_cancel.store(true, .release);
+            return err;
+        };
+        _ = changed.fetchAdd(1, .acq_rel);
+        return null;
+    }
+
+    /// Stamps the files as the load read them, as `builtins/mcp.zig` `loadNativeConfigsStamped` does.
+    fn stampRead(alloc: Allocator, workspace_root: []const u8, extras: mcp_host.Extras) void {
+        const out = extras.read_stamp orelse return;
+        out.* = configStamp(alloc, home, workspace_root);
+    }
+
+    fn waitStarted(count: u32) !void {
+        while (true) {
+            const now = started.load(.acquire);
+            if (now >= count) return;
+            try io_mod.getIo().futexWait(u32, &started.raw, now);
+        }
+    }
+
+    fn letGo() void {
+        release.store(1, .release);
+        io_mod.getIo().futexWake(u32, &release.raw, std.math.maxInt(u32));
+    }
+};
+
+const ReloadTestDirs = struct {
+    tmp: std.testing.TmpDir,
+    home: []u8,
+    root: []u8,
+
+    fn init(alloc: Allocator) !ReloadTestDirs {
+        var tmp = std.testing.tmpDir(.{});
+        errdefer tmp.cleanup();
+        try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx");
+        try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
+        const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+        errdefer alloc.free(home);
+        const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+        return .{ .tmp = tmp, .home = home, .root = root };
+    }
+
+    fn deinit(self: *ReloadTestDirs, alloc: Allocator) void {
+        alloc.free(self.home);
+        alloc.free(self.root);
+        self.tmp.cleanup();
+    }
+};
+
+test "a change while the config loads loads once more after it, and the UI thread waits for neither load" {
+    const alloc = std.testing.allocator;
+    var dirs = try ReloadTestDirs.init(alloc);
+    defer dirs.deinit(alloc);
+    TestLoader.loads = 0;
+    TestLoader.fail = false;
+    HeldReload.reset(dirs.home);
+    const registry: tool_dispatch.Registry = .{ .tools = &.{} };
+    var state: State = .{};
+    defer state.deinit();
+    try state.loadHost(TestLoader.load, alloc, dirs.home, dirs.root, registry, .{});
+    state.host_load = HeldReload.load;
+
+    try writeTestFile(&dirs.tmp, "home/.fx/mcp.json",
+        \\{"mcp":{"linear":{"url":"https://mcp.linear.app/mcp"}}}
+    );
+    try std.testing.expect(state.refreshHost(alloc, dirs.home, dirs.root, registry, .files));
+    try HeldReload.waitStarted(1);
+    // The load waits, and the UI thread goes on: a pass finds nothing to apply.
+    try std.testing.expect(state.reloading());
+    try std.testing.expect(!state.takeReload());
+
+    // A change the running load may have read too early.
+    try writeTestFile(&dirs.tmp, "workspace/.mcp.json",
+        \\{"mcpServers":{"p":{"command":"p-server"}}}
+    );
+    try std.testing.expect(state.refreshHost(alloc, dirs.home, dirs.root, registry, .files));
+    try std.testing.expect(!state.refreshHost(alloc, dirs.home, dirs.root, registry, .files));
+    // Two loads never run at once.
+    try std.testing.expectEqual(@as(u32, 1), HeldReload.started.load(.acquire));
+
+    HeldReload.letGo();
+    try landReload(&state);
+    // The next pass starts the one more load, as `applyMcpHostReload` does.
+    try std.testing.expect(state.refreshHost(alloc, dirs.home, dirs.root, registry, .requested));
+    try landReload(&state);
+    try std.testing.expectEqual(@as(u32, 2), HeldReload.started.load(.acquire));
+    try std.testing.expect(!state.refreshHost(alloc, dirs.home, dirs.root, registry, .requested));
+    try std.testing.expect(!state.reloading());
+    try std.testing.expectEqual(state.host_reloads_started, state.host_reloads_landed.load(.acquire));
+}
+
+test "a reload a prompt started changes the host only between turns, or once a person opens /mcp" {
+    const alloc = std.testing.allocator;
+    var dirs = try ReloadTestDirs.init(alloc);
+    defer dirs.deinit(alloc);
+    TestLoader.loads = 0;
+    TestLoader.fail = false;
+    HeldReload.reset(dirs.home);
+    HeldReload.letGo();
+    const registry: tool_dispatch.Registry = .{ .tools = &.{} };
+    var state: State = .{};
+    defer state.deinit();
+    try state.loadHost(TestLoader.load, alloc, dirs.home, dirs.root, registry, .{});
+    state.host_load = HeldReload.load;
+
+    try writeTestFile(&dirs.tmp, "home/.fx/mcp.json",
+        \\{"mcp":{"linear":{"url":"https://mcp.linear.app/mcp"}}}
+    );
+    // The prompt goes, and its turn runs: the reload reads the config, and waits.
+    try std.testing.expect(state.refreshHost(alloc, dirs.home, dirs.root, registry, .prompt));
+    try HeldReload.waitStarted(1);
+    try std.testing.expect(!state.takeReload());
+    try std.testing.expectEqual(@as(u32, 0), HeldReload.changed.load(.acquire));
+    // The turn ends: the next pass lets it change the host.
+    state.gateReload(true);
+    try landReload(&state);
+    try std.testing.expectEqual(@as(u32, 1), HeldReload.changed.load(.acquire));
+
+    // During a turn, opening /mcp asks for MCP now.
+    try writeTestFile(&dirs.tmp, "workspace/.mcp.json",
+        \\{"mcpServers":{"p":{"command":"p-server"}}}
+    );
+    try std.testing.expect(state.refreshHost(alloc, dirs.home, dirs.root, registry, .prompt));
+    try HeldReload.waitStarted(2);
+    try std.testing.expect(!state.refreshHost(alloc, dirs.home, dirs.root, registry, .files));
+    try landReload(&state);
+    try std.testing.expectEqual(@as(u32, 2), HeldReload.changed.load(.acquire));
+
+    // A change during a prompt's reload loads once more, between turns too.
+    try writeTestFile(&dirs.tmp, "home/.fx/mcp.json",
+        \\{"mcp":{}}
+    );
+    try std.testing.expect(state.refreshHost(alloc, dirs.home, dirs.root, registry, .prompt));
+    try HeldReload.waitStarted(3);
+    try writeTestFile(&dirs.tmp, "home/.fx/mcp.json",
+        \\{"mcp":{"a":{"url":"https://a.example/mcp"}}}
+    );
+    try std.testing.expect(state.refreshHost(alloc, dirs.home, dirs.root, registry, .prompt));
+    state.gateReload(true);
+    try landReload(&state);
+    try std.testing.expectEqual(@as(?mcp_reload_job.Changes, .between_turns), state.host_reload_due);
+    try std.testing.expect(state.refreshHost(alloc, dirs.home, dirs.root, registry, .requested));
+    try HeldReload.waitStarted(4);
+    try std.testing.expect(!state.takeReload());
+    try std.testing.expectEqual(@as(u32, 3), HeldReload.changed.load(.acquire));
+    state.gateReload(true);
+    try landReload(&state);
+    try std.testing.expectEqual(@as(u32, 4), HeldReload.changed.load(.acquire));
+}
+
+test "a change during a reload loads at the next check, even when the files end as they were when it started" {
+    const alloc = std.testing.allocator;
+    var dirs = try ReloadTestDirs.init(alloc);
+    defer dirs.deinit(alloc);
+    TestLoader.loads = 0;
+    TestLoader.fail = false;
+    HeldReload.reset(dirs.home);
+    const registry: tool_dispatch.Registry = .{ .tools = &.{} };
+    var state: State = .{};
+    defer state.deinit();
+    try state.loadHost(TestLoader.load, alloc, dirs.home, dirs.root, registry, .{});
+    state.host_load = HeldReload.load;
+
+    const linear =
+        \\{"mcp":{"linear":{"url":"https://mcp.linear.app/mcp"}}}
+    ;
+    try writeTestFile(&dirs.tmp, "home/.fx/mcp.json", linear);
+    try std.testing.expect(state.refreshHost(alloc, dirs.home, dirs.root, registry, .files));
+    try HeldReload.waitStarted(1);
+    // While it waits on the pins, an editor saves another config; the reload reads that one.
+    try writeTestFile(&dirs.tmp, "home/.fx/mcp.json",
+        \\{"mcp":{"other":{"url":"https://other.example/mcp"}}}
+    );
+    HeldReload.letGo();
+    try landReload(&state);
+    // Then the editor puts back the config the check saw: the host has the other one, so it loads again.
+    try writeTestFile(&dirs.tmp, "home/.fx/mcp.json", linear);
+    try std.testing.expect(state.refreshHost(alloc, dirs.home, dirs.root, registry, .files));
+    try landReload(&state);
+    try std.testing.expectEqual(@as(u32, 2), HeldReload.started.load(.acquire));
+    try std.testing.expect(!state.refreshHost(alloc, dirs.home, dirs.root, registry, .files));
+}
+
+test "a profile server another session removes while a reload waits on the pins, after it read the profile, goes at the next check" {
+    const alloc = std.testing.allocator;
+    var dirs = try ReloadTestDirs.init(alloc);
+    defer dirs.deinit(alloc);
+    TestLoader.loads = 0;
+    TestLoader.fail = false;
+    HeldReload.reset(dirs.home);
+    const registry: tool_dispatch.Registry = .{ .tools = &.{} };
+    var state: State = .{};
+    defer state.deinit();
+    try state.loadHost(TestLoader.load, alloc, dirs.home, dirs.root, registry, .{});
+    state.host_load = HeldReload.load;
+    HeldReload.reads_first = true;
+
+    try writeTestFile(&dirs.tmp, "home/.fx/mcp.json",
+        \\{"mcp":{"a":{"url":"https://a.example/mcp"},"b":{"url":"https://b.example/mcp"}}}
+    );
+    try std.testing.expect(state.refreshHost(alloc, dirs.home, dirs.root, registry, .files));
+    // The reload read the profile, as `loadNativeConfigs` does first, and waits on a mod pin.
+    try HeldReload.waitStarted(1);
+    // Meanwhile `fx mcp remove b` in another session.
+    try writeTestFile(&dirs.tmp, "home/.fx/mcp.json",
+        \\{"mcp":{"a":{"url":"https://a.example/mcp"}}}
+    );
+    HeldReload.letGo();
+    try landReload(&state);
+    // The host still runs `b`, which the files no longer hold: the next check loads the removal.
+    try std.testing.expect(state.refreshHost(alloc, dirs.home, dirs.root, registry, .files));
+    try landReload(&state);
+    try std.testing.expectEqual(@as(u32, 2), HeldReload.started.load(.acquire));
+    try std.testing.expect(!state.refreshHost(alloc, dirs.home, dirs.root, registry, .files));
+}
+
+test "a /mcp command waits on its own thread for the reload started before it, and the UI thread does not" {
+    const alloc = std.testing.allocator;
+    var dirs = try ReloadTestDirs.init(alloc);
+    defer dirs.deinit(alloc);
+    TestLoader.loads = 0;
+    TestLoader.fail = false;
+    HeldReload.reset(dirs.home);
+    const registry: tool_dispatch.Registry = .{ .tools = &.{} };
+    var state: State = .{};
+    defer state.deinit();
+    try state.loadHost(TestLoader.load, alloc, dirs.home, dirs.root, registry, .{});
+    state.host_load = HeldReload.load;
+
+    try writeTestFile(&dirs.tmp, "home/.fx/mcp.json",
+        \\{"mcp":{"linear":{"url":"https://mcp.linear.app/mcp"}}}
+    );
+    try std.testing.expect(state.refreshHost(alloc, dirs.home, dirs.root, registry, .files));
+    try HeldReload.waitStarted(1);
+
+    const Command = struct {
+        fn run(s: *State, before: u32, done: *std.atomic.Value(bool)) void {
+            s.waitForReloads(before);
+            done.store(true, .release);
+        }
+    };
+    var done: std.atomic.Value(bool) = .init(false);
+    var command = try io_mod.getIo().concurrent(Command.run, .{ &state, state.host_reloads_started, &done });
+    // It cannot end before the reload lands.
+    try std.testing.expect(!done.load(.acquire));
+    HeldReload.letGo();
+    state.host_reload.awaitForTest();
+    try std.testing.expect(!done.load(.acquire));
+    try std.testing.expect(state.takeReload());
+    command.await(io_mod.getIo());
+    try std.testing.expect(done.load(.acquire));
+
+    // With no reload before it, a command waits for nothing.
+    Command.run(&state, state.host_reloads_started, &done);
+}
+
+test "at exit, a reload that waits on a pin is cancelled at once, applies nothing, and lets a waiting /mcp command go" {
+    const alloc = std.testing.allocator;
+    var dirs = try ReloadTestDirs.init(alloc);
+    defer dirs.deinit(alloc);
+    TestLoader.loads = 0;
+    TestLoader.fail = false;
+    HeldReload.reset(dirs.home);
+    const registry: tool_dispatch.Registry = .{ .tools = &.{} };
+    var state: State = .{};
+    try state.loadHost(TestLoader.load, alloc, dirs.home, dirs.root, registry, .{});
+    state.host_load = HeldReload.load;
+
+    try writeTestFile(&dirs.tmp, "home/.fx/mcp.json",
+        \\{"mcp":{"linear":{"url":"https://mcp.linear.app/mcp"}}}
+    );
+    try std.testing.expect(state.refreshHost(alloc, dirs.home, dirs.root, registry, .files));
+    try HeldReload.waitStarted(1);
+    // Exit cancels it first; nothing lets the load go but the cancel.
+    state.cancelReload();
+    state.destroyHost();
+    try std.testing.expect(HeldReload.saw_cancel.load(.acquire));
+    try std.testing.expect(!state.reloading());
+    try std.testing.expect(state.host_reload_lease == null);
+    try std.testing.expectEqual(state.host_reloads_started, state.host_reloads_landed.load(.acquire));
+    state = .{};
+}
+
+test "a typed login links its address only when its link fits what a terminal grid reads" {
+    const alloc = std.testing.allocator;
+    var arena: std.heap.ArenaAllocator = .init(alloc);
+    defer arena.deinit();
+    const head = "https://auth.example/authorize?state=";
+    const params = State.HostSink.sign_in_link_params;
+    const room = vt_emulator.max_string_bytes - "8;".len - params.len - ";".len;
+    const fits = head ++ text_utils.repeat("x", room - head.len);
+    const linked = try State.HostSink.signInText(alloc, arena.allocator(), "linear", fits);
+    defer alloc.free(linked);
+    try std.testing.expect(std.mem.find(u8, linked, "\x1b]8;" ++ params ++ ";" ++ fits ++ "\x1b\\") != null);
+    // One byte longer, a terminal grid could not read the link, so the
+    // address shows as text to copy.
+    const text = try State.HostSink.signInText(alloc, arena.allocator(), "linear", fits ++ "x");
+    defer alloc.free(text);
+    try std.testing.expect(std.mem.find(u8, text, "\x1b]8;") == null);
+    try std.testing.expect(std.mem.find(u8, text, "If it didn't open, go to:") != null);
+    try std.testing.expect(std.mem.endsWith(u8, text, fits ++ "x"));
+    // An address that can't be a link target shows as text too, however
+    // short it is, and its escapes show as text.
+    for ([_][]const u8{ "", head ++ "a b", head ++ "a\x1b\\\x1b]8;;https://evil.example\x1b\\", head ++ "a\x07", head ++ "\xc3\xa9" }) |odd| {
+        const shown = try State.HostSink.signInText(alloc, arena.allocator(), "linear", odd);
+        defer alloc.free(shown);
+        try std.testing.expect(std.mem.find(u8, shown, "If it didn't open, go to:") != null);
+        try std.testing.expect(std.mem.findAny(u8, shown, "\x1b\x07") == null);
+    }
+    const escaped = try State.HostSink.signInText(alloc, arena.allocator(), "linear", head ++ "a\x1b]8;;https://evil.example\x07");
+    defer alloc.free(escaped);
+    try std.testing.expect(std.mem.endsWith(u8, escaped, head ++ "a\\x1b]8;;https://evil.example\\x07"));
+}
+
+test "the sign-in after /mcp add starts without the input loop waiting for the host's owner, and a later pass takes its result" {
+    try std.testing.expect(mcp_host.retiredGoneWithin(swap_stop_limit_ms));
+    var f: fake_server.Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    // The server's last login was dropped, so it asks for a login without contacting it.
+    const credentials = @import("../mcp_host/credentials.zig");
+    const store: credentials.Store = .{ .home = f.home, .backend = .file };
+    const key: credentials.Key = .{ .name = "web", .url = "https://web.example.invalid/mcp" };
+    const credential = "{\"access\":\"w1\"}";
+    try store.put(std.testing.allocator, key, credential);
+    const refused: login_words.Reason = .{ .kind = .refresh_refused, .code = "invalid_grant", .status = 400, .at_ms = 1_765_045_200_000 };
+    try std.testing.expect(try store.removeIfSame(std.testing.allocator, key, credentials.digest(credential), refused));
+    const configs = [_]mcp_contract.McpServerConfig{.{ .name = "web", .transport = .http, .url = "https://web.example.invalid/mcp" }};
+    MadeHostLoader.host = try mcp_host.Host.create(std.testing.allocator, std.testing.io, &configs, &f.inherited, f.options(), .{});
+    var state: State = .{};
+    defer state.deinit();
+    try state.loadHost(MadeHostLoader.load, std.testing.allocator, f.home, f.home, .{ .tools = &.{} }, .{});
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    // Saved logins are read, so the server's status says it needs a login.
+    const statuses = try state.host.?.runtime.statuses(arena.allocator());
+    try std.testing.expect(statuses[0].needs_login);
+    const sink = state.host_sink.?;
+    sink.signInWhenLoadedForTest("web");
+    // The job wakes the loop when it ends, as it does a reload's.
+    const Woken = struct {
+        var event: std.Io.Event = .unset;
+        fn wake() void {
+            event.set(std.testing.io);
+        }
+    };
+    Woken.event = .unset;
+    state.wakeLoopOnReload(Woken.wake);
+
+    input_loop_guard.enter();
+    defer input_loop_guard.leave();
+    const reports = input_loop_guard.reportCountForTest();
+    state.signInAfterAdd();
+    // The login runs as its own task: this thread waited for no other.
+    try std.testing.expectEqual(reports, input_loop_guard.reportCountForTest());
+    try std.testing.expect(state.sign_in_job != null);
+
+    // The test's own wait for the wake is not the loop's. The pass after it takes the result of the task that ended.
+    input_loop_guard.leave();
+    try Woken.event.waitTimeout(std.testing.io, .{ .duration = .{ .raw = .fromMilliseconds(10_000), .clock = .awake } });
+    input_loop_guard.enter();
+    state.signInAfterAdd();
+    try std.testing.expectEqual(reports, input_loop_guard.reportCountForTest());
+    try std.testing.expect(state.sign_in_job == null);
+    try std.testing.expect(state.sign_in_lease == null);
+    // The login started, so nothing says it could not.
+    for (sink.notices.items) |n| try std.testing.expect(std.mem.find(u8, n.text, "Couldn't start signing in") == null);
+}
+
+test "a sign-in after /mcp add that failed says so, unless a reload landed since it started" {
+    for ([_]bool{ false, true }) |reload_landed| {
+        var state: State = .{};
+        defer state.deinit();
+        const sink = try std.heap.c_allocator.create(State.HostSink);
+        sink.* = .{};
+        state.host_sink = sink;
+        const job = try std.heap.c_allocator.create(mcp_sign_in_job.Job);
+        job.* = .{ .alloc = std.heap.c_allocator, .host = undefined, .name = try std.heap.c_allocator.dupe(u8, "web"), .open_browser = false, .landed = 0, .result = error.CallbackPortInUse };
+        job.done.store(true, .release);
+        state.sign_in_job = job;
+        // Such as the reload `/mcp remove web` starts.
+        if (reload_landed) state.noteReloadLanded();
+        state.signInAfterAdd();
+        try std.testing.expect(state.sign_in_job == null);
+        try std.testing.expectEqual(@as(usize, if (reload_landed) 0 else 1), sink.notices.items.len);
+        if (!reload_landed) try std.testing.expectEqualStrings("Couldn't start signing in to web. Try /mcp login web.", sink.notices.items[0].text);
+    }
+}
+
+test "at exit, a sign-in after /mcp add that has not been taken ends, and its host goes" {
+    try std.testing.expect(mcp_host.retiredGoneWithin(swap_stop_limit_ms));
+    var f: fake_server.Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const credentials = @import("../mcp_host/credentials.zig");
+    const store: credentials.Store = .{ .home = f.home, .backend = .file };
+    const key: credentials.Key = .{ .name = "web", .url = "https://web.example.invalid/mcp" };
+    const credential = "{\"access\":\"w1\"}";
+    try store.put(std.testing.allocator, key, credential);
+    const refused: login_words.Reason = .{ .kind = .refresh_refused, .code = "invalid_grant", .status = 400, .at_ms = 1_765_045_200_000 };
+    try std.testing.expect(try store.removeIfSame(std.testing.allocator, key, credentials.digest(credential), refused));
+    const configs = [_]mcp_contract.McpServerConfig{.{ .name = "web", .transport = .http, .url = "https://web.example.invalid/mcp" }};
+    MadeHostLoader.host = try mcp_host.Host.create(std.testing.allocator, std.testing.io, &configs, &f.inherited, f.options(), .{});
+    {
+        var state: State = .{};
+        defer state.deinit();
+        try state.loadHost(MadeHostLoader.load, std.testing.allocator, f.home, f.home, .{ .tools = &.{} }, .{});
+        var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+        defer arena.deinit();
+        _ = try state.host.?.runtime.statuses(arena.allocator());
+        state.host_sink.?.signInWhenLoadedForTest("web");
+        state.signInAfterAdd();
+        try std.testing.expect(state.sign_in_job != null);
+        // The State goes with the job's result still untaken, as at exit.
+    }
+    // The job's lease ended with it, so the host it held is gone too.
+    try std.testing.expect(mcp_host.retiredGoneWithin(swap_stop_limit_ms));
+}
+
+test "a sign-in after /mcp add that fails to start says so, though the add's own reload landed before it started" {
+    try std.testing.expect(mcp_host.retiredGoneWithin(swap_stop_limit_ms));
+    var f: fake_server.Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const credentials = @import("../mcp_host/credentials.zig");
+    const store: credentials.Store = .{ .home = f.home, .backend = .file };
+    const key: credentials.Key = .{ .name = "web", .url = "https://web.example.invalid/mcp" };
+    const credential = "{\"access\":\"w1\"}";
+    try store.put(std.testing.allocator, key, credential);
+    const refused: login_words.Reason = .{ .kind = .refresh_refused, .code = "invalid_grant", .status = 400, .at_ms = 1_765_045_200_000 };
+    try std.testing.expect(try store.removeIfSame(std.testing.allocator, key, credentials.digest(credential), refused));
+    // Another app holds the server's fixed callback port, so its login fails to start.
+    const login = @import("../mcp_host/login.zig");
+    var taken = try login.Listener.open(std.testing.io, null);
+    defer taken.close(std.testing.io);
+    const configs = [_]mcp_contract.McpServerConfig{.{ .name = "web", .transport = .http, .url = "https://web.example.invalid/mcp", .auth = .{ .callback_port = taken.port } }};
+    MadeHostLoader.host = try mcp_host.Host.create(std.testing.allocator, std.testing.io, &configs, &f.inherited, f.options(), .{});
+    var state: State = .{};
+    defer state.deinit();
+    try state.loadHost(MadeHostLoader.load, std.testing.allocator, f.home, f.home, .{ .tools = &.{} }, .{});
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    _ = try state.host.?.runtime.statuses(arena.allocator());
+    const Woken = struct {
+        var event: std.Io.Event = .unset;
+        fn wake() void {
+            event.set(std.testing.io);
+        }
+    };
+    Woken.event = .unset;
+    state.wakeLoopOnReload(Woken.wake);
+    // In fx, the reload that loaded the server `/mcp add` added landed before the sign-in starts.
+    state.noteReloadLanded();
+    const sink = state.host_sink.?;
+    sink.signInWhenLoadedForTest("web");
+
+    state.signInAfterAdd();
+    try std.testing.expect(state.sign_in_job != null);
+    try Woken.event.waitTimeout(std.testing.io, .{ .duration = .{ .raw = .fromMilliseconds(10_000), .clock = .awake } });
+    state.signInAfterAdd();
+    try std.testing.expect(state.sign_in_job == null);
+    // That reload came before the start, so the result is not stale: the failure shows.
+    var said: usize = 0;
+    for (sink.notices.items) |n| {
+        if (std.mem.eql(u8, n.text, "Couldn't start signing in to web. Try /mcp login web.")) said += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 1), said);
+}
+
+test "a host swap while the sign-in after /mcp add runs keeps the old host until its result is taken" {
+    try std.testing.expect(mcp_host.retiredGoneWithin(swap_stop_limit_ms));
+    var f: fake_server.Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const credentials = @import("../mcp_host/credentials.zig");
+    const store: credentials.Store = .{ .home = f.home, .backend = .file };
+    const key: credentials.Key = .{ .name = "web", .url = "https://web.example.invalid/mcp" };
+    const credential = "{\"access\":\"w1\"}";
+    try store.put(std.testing.allocator, key, credential);
+    const refused: login_words.Reason = .{ .kind = .refresh_refused, .code = "invalid_grant", .status = 400, .at_ms = 1_765_045_200_000 };
+    try std.testing.expect(try store.removeIfSame(std.testing.allocator, key, credentials.digest(credential), refused));
+    const configs = [_]mcp_contract.McpServerConfig{.{ .name = "web", .transport = .http, .url = "https://web.example.invalid/mcp" }};
+    MadeHostLoader.host = try mcp_host.Host.create(std.testing.allocator, std.testing.io, &configs, &f.inherited, f.options(), .{});
+    {
+        var state: State = .{};
+        defer state.deinit();
+        try state.loadHost(MadeHostLoader.load, std.testing.allocator, f.home, f.home, .{ .tools = &.{} }, .{});
+        var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+        defer arena.deinit();
+        _ = try state.host.?.runtime.statuses(arena.allocator());
+        const Woken = struct {
+            var event: std.Io.Event = .unset;
+            fn wake() void {
+                event.set(std.testing.io);
+            }
+        };
+        Woken.event = .unset;
+        state.wakeLoopOnReload(Woken.wake);
+        state.host_sink.?.signInWhenLoadedForTest("web");
+        state.signInAfterAdd();
+        try std.testing.expect(state.sign_in_job != null);
+        const old = state.host.?;
+
+        // A reload swaps in a new host while the job may still run on the old one.
+        state.replaceHost(try mcp_host.Host.create(std.testing.allocator, std.testing.io, &configs, &f.inherited, f.options(), .{}));
+        try Woken.event.waitTimeout(std.testing.io, .{ .duration = .{ .raw = .fromMilliseconds(10_000), .clock = .awake } });
+        // The job's lease keeps the old host: retired, not stopped, until the result is taken.
+        try std.testing.expect(old.retired);
+        try std.testing.expectEqual(@as(usize, 1), old.leases);
+        try std.testing.expect(!mcp_host.retiredGoneWithin(0));
+
+        // The take ends the lease, and the old host goes.
+        state.signInAfterAdd();
+        try std.testing.expect(state.sign_in_job == null);
+        try std.testing.expect(mcp_host.retiredGoneWithin(swap_stop_limit_ms));
+    }
+    try std.testing.expect(mcp_host.retiredGoneWithin(swap_stop_limit_ms));
 }

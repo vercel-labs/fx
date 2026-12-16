@@ -1,10 +1,10 @@
 const std = @import("std");
 const profile_paths = @import("../shared/profile_paths.zig");
+const doctor_areas = @import("../cli/doctor_areas.zig");
 const agents = @import("../agents/agents.zig");
 const builtin = @import("builtin");
-const app_lifecycle = @import("app_lifecycle.zig");
-const app_process_runtime = @import("app_process_runtime.zig");
 const app_session_runtime = @import("app_session_runtime.zig");
+const app_lifecycle = @import("app_lifecycle.zig");
 const auto_upgrade = @import("../upgrade/auto_upgrade.zig");
 const acp_runner = @import("../cli/acp_runner.zig");
 const cli_surface = @import("../cli/cli_surface.zig");
@@ -19,11 +19,13 @@ const provider_set = @import("../gateway/provider_set.zig");
 const host = @import("../hosts/host.zig");
 const host_target = @import("../hosts/target.zig");
 const io_mod = @import("../shared/io.zig");
+const text_utils = @import("../shared/text_utils.zig");
 const crash_panic = @import("crash_panic.zig");
 const trace_report = @import("trace_report.zig");
 const prompt_policy = @import("../config/prompt_policy.zig");
 const terminal_env = @import("../shared/terminal_env.zig");
 const vt_emulator = @import("../terminal/engine.zig");
+const ui_terminal = @import("../../ui/terminal/terminal.zig");
 const skill_contract = @import("../skills/skill_contract.zig");
 const command_specs = @import("../slash_commands/command_specs.zig");
 const context_contract = @import("../workspace/context_contract.zig");
@@ -34,6 +36,8 @@ const mcp_host = @import("../mcp_host/host.zig");
 const mcp_verbs = @import("../mcp_host/verbs.zig");
 const tool_set_contract = @import("../tooling/tool_set.zig");
 const update_target = @import("../upgrade/update_target.zig");
+const upgrade_helpers = @import("../upgrade/upgrade_helpers.zig");
+const app_control_runtime = @import("app_control_runtime.zig");
 const test_builtin_gateway = if (builtin.is_test)
     @import("../../builtins/gateway.zig")
 else
@@ -44,35 +48,6 @@ else
     struct {};
 
 const Allocator = std.mem.Allocator;
-
-const GracefulExitSigintGuard = if (host_target.is_wasm) struct {
-    fn install(_: bool) @This() {
-        return .{};
-    }
-
-    fn deinit(_: *@This()) void {}
-} else struct {
-    saved_action: ?std.posix.Sigaction = null,
-
-    fn install(enabled: bool) @This() {
-        if (!enabled) return .{};
-
-        const ignore_action: std.posix.Sigaction = .{
-            .handler = .{ .handler = std.posix.SIG.IGN },
-            .mask = std.posix.sigemptyset(),
-            .flags = 0,
-        };
-        var saved_action: std.posix.Sigaction = undefined;
-        std.posix.sigaction(std.posix.SIG.INT, &ignore_action, &saved_action);
-        return .{ .saved_action = saved_action };
-    }
-
-    fn deinit(self: *@This()) void {
-        const saved_action = self.saved_action orelse return;
-        std.posix.sigaction(std.posix.SIG.INT, &saved_action, null);
-        self.saved_action = null;
-    }
-};
 
 pub const Config = struct {
     version: []const u8 = "",
@@ -110,6 +85,8 @@ pub const Config = struct {
     inspect_mcp_local_config: mcp_health.InspectLocalConfigFn =
         mcp_health.inspectLocalConfigUnavailable,
     load_mcp_host: ?mcp_host.LoadFn = null,
+    /// For the warnings `fx permissions` gives about rules that name MCP tools.
+    mcp_server_names: ?mcp_host.ServerNamesFn = null,
     acp_runner: acp_runner.Runner,
 };
 
@@ -128,11 +105,13 @@ const RunIfRequestedFn = *const fn (?*anyopaque, Allocator, []const [:0]const u8
 const GetenvFn = *const fn (?*anyopaque, []const u8) ?[]const u8;
 const WriteFn = *const fn (?*anyopaque, []const u8) anyerror!void;
 const FormatUnexpectedErrorFn = *const fn ([]u8, anyerror) anyerror![]const u8;
-const StartWorkerThreadFn = *const fn (?*anyopaque, *anyopaque) anyerror!void;
+/// The last argument is the one fd the new program inherits, if any: the read
+/// end of the control dir's key pipe.
 const ReplaceProcessFn = *const fn (
     ?*anyopaque,
     std.Io,
     std.process.ReplaceOptions,
+    ?i32,
 ) std.process.ReplaceError;
 const RunDeps = struct {
     cli_ctx: ?*anyopaque = null,
@@ -147,8 +126,6 @@ const RunDeps = struct {
     stdout_ctx: ?*anyopaque = null,
     write_stdout: WriteFn = writeRealStdout,
     format_unexpected_error: FormatUnexpectedErrorFn = formatUnexpectedError,
-    worker_ctx: ?*anyopaque = null,
-    start_worker_thread: ?StartWorkerThreadFn = null,
     replace_ctx: ?*anyopaque = null,
     replace_process: ReplaceProcessFn = replaceProcessDefault,
 };
@@ -254,6 +231,10 @@ fn initFailure(deps: RunDeps, launch: *cli_surface.InteractiveLaunch, alloc: All
             writeStderr(deps, "fx needs at least 5 terminal rows.\n");
             return .returned;
         },
+        error.TerminalTooLarge => {
+            writeStderr(deps, ui_terminal.too_large_message);
+            return .returned;
+        },
         error.RecordingStartFailed,
         error.RecordingDiskFull,
         error.RecordingFileTooBig,
@@ -263,6 +244,22 @@ fn initFailure(deps: RunDeps, launch: *cli_surface.InteractiveLaunch, alloc: All
         => {
             writeStderr(deps, recordingStartMessage(err));
             return .{ .exit = 1 };
+        },
+        error.ControlKeyNotSocket => {
+            writeStderr(deps, "fx: --control-key-fd must name one end of a Unix socket pair; a pipe or a file could expose the key while fx starts\n");
+            return .{ .exit = 2 };
+        },
+        error.ControlKeyUnreadable, error.ControlKeyInvalid => {
+            writeStderr(deps, "fx: --control-key-fd must give 64 hex digits and then end; fx reads it once at startup\n");
+            return .{ .exit = 2 };
+        },
+        error.ControlProtectFailed => {
+            writeStderr(deps, "fx: --control-dir could not stop other processes from reading fx's memory, so control is not started\n");
+            return .{ .exit = 1 };
+        },
+        error.ControlDirUnsafe => {
+            writeStderr(deps, "fx: --control-dir needs a folder path other than /\n");
+            return .{ .exit = 2 };
         },
         error.NoRememberedSession => {
             writeStderr(deps, "fx: no remembered session for this workspace; choose one with fx -r or fx --resume <id>\n");
@@ -279,7 +276,7 @@ fn initFailure(deps: RunDeps, launch: *cli_surface.InteractiveLaunch, alloc: All
         error.NoReadableSessions => {
             // The unreadable sessions can belong to any workspace, so only
             // the absence of a readable one is tied to this workspace.
-            writeStderr(deps, "fx: no readable saved sessions for this workspace, and some saved sessions are unreadable; run `fx doctor` for recovery guidance.\n");
+            writeStderr(deps, "fx: no readable saved sessions for this workspace, and some saved sessions are unreadable; run `" ++ doctor_areas.Area.command(.sessions) ++ "` for recovery guidance.\n");
             return .{ .exit = 1 };
         },
         error.SessionNotFound => {
@@ -297,7 +294,7 @@ fn initFailure(deps: RunDeps, launch: *cli_surface.InteractiveLaunch, alloc: All
         error.SessionAuthorityBoundaryUnavailable,
         error.SessionCommitBoundaryUnavailable,
         => {
-            writeStderr(deps, "fx: a saved session has an unfinished update that could not be recovered; run `fx doctor` to identify the affected session\n");
+            writeStderr(deps, "fx: a saved session has an unfinished update that could not be recovered; run `" ++ doctor_areas.Area.command(.sessions) ++ "` to identify the affected session\n");
             return .{ .exit = 1 };
         },
         error.OneOffSessionNotResumable => {
@@ -309,7 +306,7 @@ fn initFailure(deps: RunDeps, launch: *cli_surface.InteractiveLaunch, alloc: All
                 const message = alloc.print("fx: this session can't be converted (InvalidSessionFormat): {s}\n", .{reason}) catch null;
                 defer if (message) |text| alloc.free(text);
                 writeStderr(deps, message orelse "fx: this session can't be converted (InvalidSessionFormat)\n");
-            } else writeStderr(deps, "fx: saved session is unreadable. Run `fx doctor`; if it is recoverable, use `fx session recover <id>`.\n");
+            } else writeStderr(deps, "fx: saved session is unreadable. Run `" ++ doctor_areas.Area.command(.sessions) ++ "`; if it is recoverable, use `fx session recover <id>`.\n");
             return .{ .exit = 1 };
         },
         error.UnsupportedSessionSchema => {
@@ -333,6 +330,9 @@ fn runInteractiveWithDeps(comptime App: type, comptime cooperative: bool, app: *
     // NO_COLOR keeps the session and removes its colors. Set before
     // the session starts any other thread.
     if (terminal_env.noColor()) vt_emulator.colors_enabled = false;
+    if (comptime @hasDecl(App, "readControlKeyInput")) {
+        App.readControlKeyInput(alloc, &launch.modifiers) catch |err| return initFailure(deps, launch, alloc, err);
+    }
     app.* = App.init(alloc, launch, auth_mode) catch |first_err| fresh: {
         // An update relaunched a session that had no turn, which v2 never
         // saved (D2): the new build opens a fresh session instead (D81).
@@ -355,25 +355,18 @@ fn runInteractiveWithDeps(comptime App: type, comptime cooperative: bool, app: *
         } else {
             var shutdown = app.shutdownForProcessExit();
             defer shutdown.deinit(alloc);
+            if (app_lifecycle.claimExitLines()) writeLastWords(deps, shutdown.dropped_prompts);
             if (shutdown.failure) |err| reportShutdownFailure(deps, err);
         }
     };
     if (comptime !cooperative) {
         if (resume_requested) app.startResumedSessionWarmup();
         if (@hasDecl(App, "configureNotifications")) try app.configureNotifications(&app.main_agent);
-        if (@hasDecl(App, "playStartupSound")) app.playStartupSound();
+        if (@hasDecl(App, "playStartupSound") and launch.upgrade_relaunch == null) app.playStartupSound();
         if (@hasDecl(App, "startAutoUpgrade")) app.startAutoUpgrade();
         if (@hasDecl(App, "startFileIndex")) app.startFileIndex();
-        startWorkerThread(App, app, deps) catch |err| {
-            // Saved before the terminal is released, as the run error path below
-            // does. What the save left to say is printed once the terminal is back.
-            const report: CrashReportOutcome = if (comptime @hasDecl(App, "writeCrashReport")) saveCrashReport(App, app, err) else .skipped;
-            defer report.deinit(app.alloc);
-            app.releaseTerminal();
-            reportUnexpectedInteractiveError(deps, err);
-            reportCrashReport(deps, report);
-            return err;
-        };
+        // No chat's worker thread starts here: each starts with its chat's
+        // first work (`app_process_runtime.startWorkerForWork`).
         if (@hasDecl(App, "launchStartupInstances")) app.launchStartupInstances();
         app.startModelCacheWarmup();
         if (resume_requested and @hasDecl(App, "startPendingResume")) app.startPendingResume(&app.main_agent);
@@ -401,7 +394,7 @@ fn runInteractiveWithDeps(comptime App: type, comptime cooperative: bool, app: *
         // report reads is still the one that failed.
         const report: CrashReportOutcome = if (comptime !cooperative and @hasDecl(App, "writeCrashReport")) saveCrashReport(App, app, err) else .skipped;
         defer report.deinit(app.alloc);
-        app.releaseTerminal();
+        releaseTerminalNamed(App, app);
         if (hung_up) {
             app_needs_deinit = false;
             if (comptime cooperative) {
@@ -420,27 +413,56 @@ fn runInteractiveWithDeps(comptime App: type, comptime cooperative: bool, app: *
         reportCrashReport(deps, report);
         return err;
     };
-    const relaunch_request: ?auto_upgrade.RelaunchRequest = if (comptime cooperative)
+    var relaunch_request: ?auto_upgrade.RelaunchRequest = if (comptime cooperative)
         null
     else if (comptime @hasDecl(App, "takeUpgradeRelaunchRequest"))
         app.takeUpgradeRelaunchRequest()
     else
         null;
-    // A quit the user chose removes the terminal's resume record. An upgrade
-    // relaunch keeps it, since the process and its pid continue. A hang-up or a
-    // signal never reaches this line.
-    if (comptime !cooperative and @hasDecl(App, "clearProgramResume")) {
-        if (relaunch_request == null) app.clearProgramResume();
+    // The control dir crosses the relaunch with the same key, before the
+    // shutdown below closes it. When it cannot, fx quits instead of starting
+    // a new fx that no controller could reach.
+    var control_handoff: ?app_control_runtime.Handoff = null;
+    defer if (control_handoff) |*handoff| handoff.deinit(alloc);
+    if (comptime !cooperative and @hasDecl(App, "takeControlHandoff")) {
+        if (relaunch_request != null) switch (app.takeControlHandoff()) {
+            .off => {},
+            .ready => |handoff| control_handoff = handoff,
+            .failed => |err| {
+                debug_trace.logf("upgrade", "event=relaunch_skipped reason=control_handoff_failed err={s}", .{@errorName(err)});
+                writeStderr(deps, "fx: update installed, but fx could not hand its control dir to the new version, so it quit instead of restarting.\n");
+                relaunch_request = null;
+            },
+        };
     }
-    var graceful_exit_sigint_guard = GracefulExitSigintGuard.install(
-        !cooperative and relaunch_request == null,
-    );
-    defer graceful_exit_sigint_guard.deinit();
+    var folder_relaunch: ?app_session_runtime.FolderRelaunch = if (comptime cooperative)
+        null
+    else if (comptime @hasDecl(App, "takeSessionFolderRelaunch"))
+        app.takeSessionFolderRelaunch()
+    else
+        null;
+    // Frees the restart's launch prompt and flags on every return: a restart
+    // that starts replaces the process and never returns.
+    defer if (folder_relaunch) |*relaunch| relaunch.deinit(alloc);
+    // A quit the user chose removes the terminal's resume record. A relaunch
+    // keeps it, since the process and its pid continue. A hang-up or a signal
+    // never reaches this line.
+    if (!cooperative and relaunch_request == null) {
+        debug_trace.logf("shutdown", "stage_begin name=exit_records_clear", .{});
+        if (comptime @hasDecl(App, "clearProgramResume")) {
+            if (folder_relaunch == null) app.clearProgramResume();
+        }
+    }
     app_needs_deinit = false;
     const shutdown: app_session_runtime.ShutdownOutcome = if (comptime cooperative) blk: {
         app.deinit();
         break :blk .{};
     } else app.shutdownForProcessExit();
+    // The exit's last words appear once: a close signal from here on ends fx
+    // at once, and its handler writes them when this did not take them first
+    // (`app_lifecycle.claimExitLines`).
+    const writes_last_words = cooperative or app_lifecycle.claimExitLines();
+    if (writes_last_words) writeLastWords(deps, shutdown.dropped_prompts);
     const handoff_value = shutdown.handoff;
     if (shutdown.failure) |err| {
         if (handoff_value) |value| {
@@ -448,16 +470,27 @@ fn runInteractiveWithDeps(comptime App: type, comptime cooperative: bool, app: *
             handoff.deinit(alloc);
         }
         reportShutdownFailure(deps, err);
+        if (folder_relaunch) |*relaunch| writeFolderRelaunchSkipped(alloc, deps, relaunch, error.SessionNotSaved);
         return .{ .exit = 1 };
     }
     if (relaunch_request) |request| {
+        // Before the exec, which never returns when it starts the new fx.
+        if (folder_relaunch) |*relaunch| writeFolderRelaunchSkipped(alloc, deps, relaunch, error.UpdateRestartsInstead);
         if (handoff_value) |value| {
             var handoff = value;
             defer handoff.deinit(alloc);
-            var argv: [5][]const u8 = undefined;
+            var argv: [9][]const u8 = undefined;
             var argc: usize = 0;
             argv[argc] = request.executablePath();
             argc += 1;
+            var key_fd_buf: [16]u8 = undefined;
+            if (control_handoff) |control| {
+                const key_fd_text = std.mem.print(&key_fd_buf, "{d}", .{control.read_fd}) catch unreachable;
+                for ([_][]const u8{ "--control-dir", control.root_dir, "--control-key-fd", key_fd_text }) |arg| {
+                    argv[argc] = arg;
+                    argc += 1;
+                }
+            }
             for ([_][]const u8{ "resume", handoff.session_id, cli_surface.upgrade_relaunch_arg }) |arg| {
                 argv[argc] = arg;
                 argc += 1;
@@ -479,14 +512,25 @@ fn runInteractiveWithDeps(comptime App: type, comptime cooperative: bool, app: *
                     .argv = argv_slice,
                     .environ_map = if (relaunch_environ) |*environ| environ else null,
                 },
+                if (control_handoff) |control| control.read_fd else null,
             );
             writeUpgradeRelaunchFailure(deps, replace_err, handoff.session_id);
         } else {
             writeStderr(
                 deps,
-                "fx: update installed, but no validated resume handoff was available. Your conversation remains on disk; run `fx doctor`.\n",
+                "fx: update installed, but no validated resume handoff was available. Your conversation remains on disk; run `" ++ doctor_areas.Area.command(.sessions) ++ "`.\n",
             );
         }
+        return .{ .exit = 1 };
+    }
+    if (folder_relaunch) |*relaunch| {
+        // The restart opens another session, so the resume command for this
+        // one is not shown; it is saved, and the picker lists it.
+        if (handoff_value) |value| {
+            var handoff = value;
+            handoff.deinit(alloc);
+        }
+        relaunchInSessionFolder(App, alloc, deps, relaunch);
         return .{ .exit = 1 };
     }
     if (handoff_value) |value| {
@@ -497,9 +541,42 @@ fn runInteractiveWithDeps(comptime App: type, comptime cooperative: bool, app: *
             App.formatResumeHandoff(&message_buffer, handoff.session_id)
         else
             formatResumeHandoff(&message_buffer, handoff.session_id)) catch return .returned;
-        deps.write_stdout(deps.stdout_ctx, message) catch {};
+        debug_trace.logf("shutdown", "stage_begin name=resume_line_write", .{});
+        if (writes_last_words) deps.write_stdout(deps.stdout_ctx, message) catch {};
     }
+    debug_trace.logf("shutdown", "exit_ready", .{});
     return .returned;
+}
+
+/// The exit's own end of its last words, before the resume line: the notices no frame showed, which the exit kept
+/// as it began (`app_lifecycle.OwedNotices`), then the line for the prompts it dropped.
+fn writeLastWords(deps: RunDeps, prompts: app_lifecycle.ExitPrompts) void {
+    const owed = app_lifecycle.keptOwedNotices();
+    // fx is on its way out and the terminal is already restored, so a failed write has no one left to tell.
+    if (owed.len > 0) deps.write_stdout(deps.stdout_ctx, owed) catch {};
+    writeUnsentPrompts(deps, prompts);
+}
+
+/// Says which prompts the exit dropped, on the resume line's stream and
+/// before it, so none is dropped in silence (R3.8).
+fn writeUnsentPrompts(deps: RunDeps, prompts: app_lifecycle.ExitPrompts) void {
+    var buffer: [app_lifecycle.exit_prompts_line_max_bytes]u8 = undefined;
+    const text = app_lifecycle.unsentPromptsLine(&buffer, prompts) orelse return;
+    // fx is on its way out and the terminal is already restored, so a failed write has no one left to tell.
+    deps.write_stdout(deps.stdout_ctx, text) catch {};
+}
+
+/// Gives the terminal back on an error path, before the shutdown that follows: restoring a terminal can wait, so
+/// the trace names the step first. It keeps the close handlers, as the exit's own release does: the bounded exit
+/// that follows removes them once it took its end, so a close signal until then still cuts it
+/// (`tests/tla/tui_close/TuiClose.tla` KeyExit).
+fn releaseTerminalNamed(comptime App: type, app: *App) void {
+    debug_trace.logf("shutdown", "stage_begin name=terminal_release", .{});
+    if (comptime @hasDecl(App, "releaseTerminalForProcessExit")) {
+        app.releaseTerminalForProcessExit();
+    } else {
+        app.releaseTerminal();
+    }
 }
 
 fn reportShutdownFailure(deps: RunDeps, err: anyerror) void {
@@ -541,9 +618,104 @@ fn replaceProcessDefault(
     _: ?*anyopaque,
     zio: std.Io,
     options: std.process.ReplaceOptions,
+    keep_fd: ?i32,
 ) std.process.ReplaceError {
     markFdsCloseOnExec();
+    if (keep_fd) |fd| try keepAcrossExec(fd);
     return std.process.replace(zio, options);
+}
+
+/// Lets `fd` alone cross the exec: every other fd is close-on-exec by then.
+fn keepAcrossExec(fd: i32) error{SystemResources}!void {
+    if (std.c.fcntl(fd, std.c.F.SETFD, @as(c_int, 0)) != 0) return error.SystemResources;
+}
+
+test "a relaunch keeps only the key pipe's read end across the exec" {
+    var fds: [2]std.c.fd_t = undefined;
+    try std.testing.expectEqual(@as(c_int, 0), std.c.pipe(&fds));
+    defer for (fds) |fd| {
+        _ = std.c.close(fd);
+    };
+    for (fds) |fd| _ = std.c.fcntl(fd, std.c.F.SETFD, @as(c_int, std.c.FD_CLOEXEC));
+    markFdsCloseOnExec();
+    try keepAcrossExec(fds[0]);
+    try std.testing.expectEqual(@as(c_int, 0), std.c.fcntl(fds[0], std.c.F.GETFD, @as(c_int, 0)) & std.c.FD_CLOEXEC);
+    try std.testing.expect(std.c.fcntl(fds[1], std.c.F.GETFD, @as(c_int, 0)) & std.c.FD_CLOEXEC != 0);
+}
+
+/// Starts fx again as `fx <launch flags> --resume <id>` in the session's
+/// folder, which the picker's folder question chose (D112). The launch then
+/// reads that folder's settings, instructions, skills, hooks, and MCP
+/// servers, as any launch there does, but keeps this launch's flags and the
+/// permission mode in use (`FolderRelaunch.restartArgs`). Returns only when
+/// the start failed, after it says how to resume by hand.
+fn relaunchInSessionFolder(comptime App: type, alloc: Allocator, deps: RunDeps, relaunch: *const app_session_runtime.FolderRelaunch) void {
+    // First, so every way the restart can fail prints it too (R3.8).
+    writeUnsentLaunchPrompt(alloc, deps, relaunch);
+    const zio = io_mod.getIo();
+    var exe_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    // As the upgrade relaunch reads it: once an update renamed the new fx over
+    // this one's file, Linux names it "<path> (deleted)", and the restart
+    // starts the fx installed at the path.
+    const exe_path = upgrade_helpers.currentExecutablePath(&exe_buf) catch |err| return writeFolderRelaunchFailure(deps, err, relaunch);
+    // `std.process.replace` keeps the process folder on Linux whatever its
+    // `cwd` says, so the folder changes here.
+    std.process.setCurrentPath(zio, relaunch.folder()) catch |err| return writeFolderRelaunchFailure(deps, err, relaunch);
+    const argv = relaunch.argv(alloc, exe_path) catch |err| return writeFolderRelaunchFailure(deps, err, relaunch);
+    defer alloc.free(argv);
+    var relaunch_environ: ?std.process.Environ.Map = if (comptime @hasDecl(App, "putProgramResumeToken"))
+        relaunchEnvironWithResumeToken(App, alloc)
+    else
+        null;
+    defer if (relaunch_environ) |*environ| environ.deinit();
+    const err = deps.replace_process(deps.replace_ctx, zio, .{
+        .argv = argv,
+        .environ_map = if (relaunch_environ) |*environ| environ else null,
+    }, null);
+    writeFolderRelaunchFailure(deps, err, relaunch);
+}
+
+/// The launch's first prompt was for another session than the one the
+/// restart opens, or for none (D112), so the restart does not send it. It
+/// goes to stderr, which stays in the terminal's scrollback, so it is not
+/// lost (R3.8).
+fn writeUnsentLaunchPrompt(alloc: Allocator, deps: RunDeps, relaunch: *const app_session_runtime.FolderRelaunch) void {
+    const prompt = relaunch.unsent_prompt orelse return;
+    debug_trace.logf("input", "event=launch_prompt_unsent_on_restart named_session={} prompt_bytes={d}", .{ relaunch.unsent_named_session, prompt.len });
+    const reason = relaunch.unsentReason();
+    const message = alloc.print("fx: {s}:\n{f}\n", .{ reason, text_utils.terminalSafe(prompt) }) catch {
+        writeStderr(deps, "fx: ");
+        writeStderr(deps, reason);
+        return writeStderr(deps, ".\n");
+    };
+    defer alloc.free(message);
+    writeStderr(deps, message);
+}
+
+/// The exit does not run the folder restart the question asked for (D112),
+/// for `reason`, so it says what a failed restart says: the launch prompt it
+/// would not have sent, how to resume the session from its folder, and that
+/// the prompt it would have sent was not sent (R3.8).
+fn writeFolderRelaunchSkipped(alloc: Allocator, deps: RunDeps, relaunch: *const app_session_runtime.FolderRelaunch, reason: anyerror) void {
+    writeUnsentLaunchPrompt(alloc, deps, relaunch);
+    writeFolderRelaunchFailure(deps, reason, relaunch);
+}
+
+fn writeFolderRelaunchFailure(deps: RunDeps, err: anyerror, relaunch: *const app_session_runtime.FolderRelaunch) void {
+    debug_trace.logf("session", "event=folder_relaunch_failed err={s}", .{@errorName(err)});
+    var buffer: [std.Io.Dir.max_path_bytes + 512]u8 = undefined;
+    var words: [128]u8 = undefined;
+    const message = std.mem.print(
+        &buffer,
+        "fx: couldn't start again in {f}: {s}\nResume the session from that folder with:\nfx --resume {s}\n{s}",
+        .{
+            text_utils.terminalSafe(relaunch.folder()),
+            types.plainErrorText(@errorName(err), &words),
+            relaunch.sessionId(),
+            if (relaunch.launch_prompt != null) "The launch's first prompt was not sent.\n" else "",
+        },
+    ) catch "fx: couldn't start again in the session's folder; run `fx --resume` there.\n";
+    writeStderr(deps, message);
 }
 
 fn writeUpgradeRelaunchFailure(
@@ -558,7 +730,7 @@ fn writeUpgradeRelaunchFailure(
         &buffer,
         "fx: update installed, but relaunch failed: {s}\nResume this session with:\nfx --resume {s}\n",
         .{ types.plainErrorText(@errorName(err), &words), session_id },
-    ) catch "fx: update installed, but relaunch failed; run `fx doctor`.\n";
+    ) catch "fx: update installed, but relaunch failed; run `" ++ doctor_areas.Area.command(.install) ++ "`.\n";
     writeStderr(deps, message);
 }
 
@@ -623,19 +795,9 @@ fn cliSurfaceConfig(cfg: Config) cli_surface.Config {
         .inspect_mcp_profile_config = cfg.inspect_mcp_profile_config,
         .inspect_mcp_local_config = cfg.inspect_mcp_local_config,
         .load_mcp_host = cfg.load_mcp_host,
+        .mcp_server_names = cfg.mcp_server_names,
         .acp_runner = cfg.acp_runner,
     };
-}
-
-fn startWorkerThread(comptime App: type, app: *App, deps: RunDeps) !void {
-    if (!agents.hasAgentField(App, "worker_thread")) {
-        const start = deps.start_worker_thread orelse return error.MissingWorkerThreadDependency;
-        return start(deps.worker_ctx, @ptrCast(app));
-    }
-    if (deps.start_worker_thread) |start| {
-        return start(deps.worker_ctx, @ptrCast(app));
-    }
-    try app_process_runtime.Runtime(App).startWorkerThread(app, &app.main_agent);
 }
 
 fn runIfRequestedDefault(_: ?*anyopaque, alloc: Allocator, args: []const [:0]const u8, cfg: cli_surface.Config) !cli_surface.RunResult {
@@ -667,10 +829,28 @@ fn formatUnexpectedError(buffer: []u8, err: anyerror) ![]const u8 {
         return std.mem.print(buffer, "fx: {s}\n", .{message});
     }
     var words: [128]u8 = undefined;
-    const message = config_runtime.modelNotSelectedMessage(err) orelse
+    const message = terminalWriteMessage(err) orelse
+        config_runtime.modelNotSelectedMessage(err) orelse
         mcp_verbs.profileConfigNotice(err) orelse
         types.plainErrorText(@errorName(err), &words);
     return std.mem.print(buffer, "fx: {s}\n", .{message});
+}
+
+/// A frame write that ended fx, in one sentence; null for any other error.
+fn terminalWriteMessage(err: anyerror) ?[]const u8 {
+    return switch (err) {
+        // `terminal_diff.recoverPartialFrame`: a busy terminal took only part
+        // of a full redraw, such as a resize's or a theme change's, and fx
+        // could not keep the redraw's unsent tail owed.
+        error.TerminalRedrawCut => "the terminal was too busy to take a full redraw, so fx stopped",
+        // `terminal_diff.recoverPartialFrame`: fx could not follow what a
+        // busy terminal took of a frame.
+        error.TerminalCutShadowLost => "a busy terminal took part of a frame that fx could not follow, so fx stopped",
+        // `frame_surface.FrameSurface.feedAnsiBand`: a row fx drew held bytes
+        // its own terminal engine could not read.
+        error.AnsiBandUnreadable => "a row fx drew held bytes that fx could not read back, so fx stopped",
+        else => null,
+    };
 }
 
 /// A v2 session that cannot be written at startup, in one sentence; null
@@ -810,7 +990,7 @@ const output_reader_gone_exit_code: u8 = 141;
 /// terminal hung up ends quietly with SIGHUP's status (`tests/tla/cli_hangup/CliHangup.tla`).
 fn commandFailure(deps: RunDeps, err: anyerror) BeforeInteractiveResult {
     if (isTerminalHangUp(err)) {
-        debug_trace.logf("core", "command ended after its terminal hung up err={s}", .{@errorName(err)});
+        debug_trace.logf("core", "command ended after its terminal hung up err={t}", .{err});
         return .{ .exit = output_contracts.terminal_hung_up_exit_code };
     }
     if (err == error.OutputReaderGone) {
@@ -824,7 +1004,7 @@ fn commandFailure(deps: RunDeps, err: anyerror) BeforeInteractiveResult {
 /// Reports an error that ended a command, such as `fx ask`, in plain words
 /// (`types.plainErrorText`). The raw name goes only to the trace.
 fn tryWriteErrorMessage(deps: RunDeps, err: anyerror) void {
-    debug_trace.logf("core", "command error err={s}", .{@errorName(err)});
+    debug_trace.logf("core", "command error err={t}", .{err});
     const alloc = std.heap.c_allocator;
     if (config_runtime.configuredProviderMessage(alloc, err) catch null) |message| {
         defer alloc.free(message);
@@ -926,6 +1106,7 @@ fn appendInitEvent(launch: *const cli_surface.InteractiveLaunch) void {
             .last => appendTestEvent("init:last"),
             .remembered => appendTestEvent("init:remembered"),
             .id => |id| appendTestEvent(std.mem.print(&test_init_event_buf, "init:{s}", .{id}) catch "init:<invalid>"),
+            .folder => appendTestEvent("init:folder"),
         }
     } else {
         appendTestEvent("init:none");
@@ -951,7 +1132,6 @@ const TestCapture = struct {
     init_error: ?anyerror = null,
     /// `init_error` fails only the first init.
     init_error_once: bool = false,
-    worker_error: ?anyerror = null,
     run_error: ?anyerror = null,
     stderr_error: ?anyerror = null,
     stdout_error: ?anyerror = null,
@@ -965,18 +1145,29 @@ const TestCapture = struct {
     crash_report_error: ?anyerror = null,
     crash_report_synced: bool = true,
     resume_handoff_id: ?[]const u8 = null,
+    /// The prompts `TestApp`'s shutdown says it dropped.
+    dropped_prompts: app_lifecycle.ExitPrompts = .{},
     shutdown_failure: ?anyerror = null,
     raise_sigint_during_deinit: bool = false,
     upgrade_relaunch_path: ?[]const u8 = null,
     upgrade_previous_revision: ?[]const u8 = null,
+    /// The folder restart `TestApp` hands to the exit; its prompts are owned
+    /// by `std.testing.allocator`, and the exit frees them.
+    folder_relaunch: ?app_session_runtime.FolderRelaunch = null,
     /// Whether `TestApp` reports a program resume token to the relaunch.
     resume_token_kept: bool = true,
     program_resume_clears: usize = 0,
+    startup_sound_calls: usize = 0,
     replace_error: std.process.ReplaceError = error.InvalidExe,
     replace_calls: usize = 0,
     replace_arg_count: usize = 0,
-    replace_arg_bufs: [5][128]u8 = undefined,
-    replace_arg_lens: [5]usize = .{ 0, 0, 0, 0, 0 },
+    replace_arg_bufs: [9][128]u8 = undefined,
+    replace_arg_lens: [9]usize = @splat(0),
+    replace_keep_fd: ?i32 = null,
+    /// The control root `TestApp` hands to the relaunch, or null for no
+    /// control dir.
+    control_handoff_root: ?[]const u8 = null,
+    control_handoff_fails: bool = false,
     replace_has_environ: bool = false,
     replace_token_buf: [128]u8 = undefined,
     /// Null when the replace options carried no OSC7577_TOKEN.
@@ -994,6 +1185,8 @@ const TestCapture = struct {
 
     fn deinit(self: *TestCapture) void {
         active_capture = null;
+        // A folder restart the exit never took, such as when the run failed.
+        if (self.folder_relaunch) |*relaunch| relaunch.deinit(std.testing.allocator);
         self.stderr.deinit();
         self.stdout.deinit();
     }
@@ -1013,8 +1206,6 @@ const TestCapture = struct {
                 failUnexpectedErrorFormatForTest
             else
                 formatUnexpectedError,
-            .worker_ctx = self,
-            .start_worker_thread = startWorkerThreadForTest,
             .replace_ctx = self,
             .replace_process = replaceProcessForTest,
         };
@@ -1064,9 +1255,11 @@ fn replaceProcessForTest(
     ctx: ?*anyopaque,
     _: std.Io,
     options: std.process.ReplaceOptions,
+    keep_fd: ?i32,
 ) std.process.ReplaceError {
     const capture: *TestCapture = @ptrCast(@alignCast(ctx.?));
     capture.replace_calls += 1;
+    capture.replace_keep_fd = keep_fd;
     capture.replace_arg_count = options.argv.len;
     const count = @min(options.argv.len, capture.replace_arg_bufs.len);
     for (options.argv[0..count], 0..) |arg, index| {
@@ -1090,12 +1283,6 @@ fn replaceProcessForTest(
 
 fn failUnexpectedErrorFormatForTest(_: []u8, _: anyerror) ![]const u8 {
     return error.TestUnexpectedErrorFormatFailed;
-}
-
-fn startWorkerThreadForTest(ctx: ?*anyopaque, _: *anyopaque) !void {
-    appendTestEvent("worker-thread");
-    const capture: *TestCapture = @ptrCast(@alignCast(ctx.?));
-    if (capture.worker_error) |err| return err;
 }
 
 const TestApp = struct {
@@ -1138,7 +1325,7 @@ const TestApp = struct {
             _ = std.c.raise(std.posix.SIG.INT);
         }
         self.deinit();
-        return .{ .handoff = handoff, .failure = active_capture.?.shutdown_failure };
+        return .{ .handoff = handoff, .failure = active_capture.?.shutdown_failure, .dropped_prompts = active_capture.?.dropped_prompts };
     }
 
     pub fn takeUpgradeRelaunchRequest(_: *TestApp) ?auto_upgrade.RelaunchRequest {
@@ -1154,8 +1341,27 @@ const TestApp = struct {
         return request;
     }
 
+    pub fn takeSessionFolderRelaunch(_: *TestApp) ?app_session_runtime.FolderRelaunch {
+        const relaunch = active_capture.?.folder_relaunch;
+        active_capture.?.folder_relaunch = null;
+        return relaunch;
+    }
+
     pub fn hasProgramResumeToken() bool {
         return active_capture.?.resume_token_kept;
+    }
+
+    pub fn takeControlHandoff(_: *TestApp) app_control_runtime.HandoffResult {
+        if (active_capture.?.control_handoff_fails) return .{ .failed = error.HandoffTooLarge };
+        const root = active_capture.?.control_handoff_root orelse return .off;
+        var fds: [2]std.c.fd_t = undefined;
+        if (std.c.pipe(&fds) != 0) return .{ .failed = error.HandoffPipeFailed };
+        _ = std.c.close(fds[1]);
+        const root_copy = std.testing.allocator.dupe(u8, root) catch |err| {
+            _ = std.c.close(fds[0]);
+            return .{ .failed = err };
+        };
+        return .{ .ready = .{ .read_fd = fds[0], .root_dir = root_copy } };
     }
 
     pub fn putProgramResumeToken(environ: *std.process.Environ.Map) !bool {
@@ -1188,6 +1394,8 @@ const TestApp = struct {
         if (self.terminal_released) return;
         self.terminal_released = true;
         appendTestEvent("terminal-release");
+        // A test that traces the shutdown reads where in the trace the release ran (`expectReleaseNamedFirst`).
+        debug_trace.logf("shutdown", "{s}", .{test_terminal_released_marker});
     }
 
     fn startResumedSessionWarmup(_: *TestApp) void {
@@ -1196,6 +1404,10 @@ const TestApp = struct {
 
     pub fn startAutoUpgrade(_: *TestApp) void {
         appendTestEvent("auto-upgrade");
+    }
+
+    pub fn playStartupSound(_: *TestApp) void {
+        active_capture.?.startup_sound_calls += 1;
     }
 
     pub fn startFileIndex(_: *TestApp) void {
@@ -1224,7 +1436,7 @@ test "app entry returns after handled CLI success without initializing app" {
     var capture = TestCapture.init(.handled_success);
     defer capture.deinit();
     const skill_roots = [_]skill_contract.RootSpec{
-        .{ .source = .workspace_shared, .path = "skills" },
+        .{ .source = .workspace_fx, .path = "skills" },
     };
     var cfg = testConfig();
     var url_opener_context: u8 = 0;
@@ -1237,7 +1449,8 @@ test "app entry returns after handled CLI success without initializing app" {
     try std.testing.expectEqual(RunOutcome.returned, outcome);
     try std.testing.expectEqual(@as(usize, 1), capture.cli_calls);
     try std.testing.expectEqualStrings("0.2.10", capture.seen_config.?.version);
-    try std.testing.expectEqualStrings("help", capture.seen_config.?.command_catalog.specs[0].token);
+    const seen_catalog = capture.seen_config.?.command_catalog;
+    try std.testing.expectEqualStrings("help", seen_catalog.specs[0].token.slice(seen_catalog.blob));
     try std.testing.expectEqualStrings("test.entry_context", capture.seen_config.?.context_registry.defaultProvider().id);
     try std.testing.expectEqualStrings("entry", capture.seen_config.?.mode_registry.default_mode_id);
     try std.testing.expectEqualStrings("entry_test_tool", capture.seen_config.?.tool_set.order[0]);
@@ -1306,7 +1519,8 @@ test "app entry runs interactive startup callbacks in active order" {
 
     try std.testing.expectEqual(RunOutcome.returned, outcome);
     try std.testing.expectEqual(@as(usize, 0), capture.stdout_calls);
-    try expectEvents(&.{ "init:none", "rebind-after-init", "auto-upgrade", "file-index", "worker-thread", "model-cache", "run", "terminal-release", "deinit" });
+    try expectEvents(&.{ "init:none", "rebind-after-init", "auto-upgrade", "file-index", "model-cache", "run", "terminal-release", "deinit" });
+    try std.testing.expectEqual(@as(usize, 1), capture.startup_sound_calls);
 }
 
 test "a cooperative launch rebinds the app at its final address before running it" {
@@ -1356,7 +1570,6 @@ test "app entry writes exact resume handoff after interactive teardown" {
         "rebind-after-init",
         "auto-upgrade",
         "file-index",
-        "worker-thread",
         "model-cache",
         "run",
         "terminal-release",
@@ -1365,7 +1578,9 @@ test "app entry writes exact resume handoff after interactive teardown" {
     });
 }
 
-test "app entry bounds graceful-exit SIGINT suppression to handoff lifetime" {
+// The exit no longer holds SIGINT ignored: in the app, its close handler cuts the exit, as a third Ctrl+C does
+// (`tests/tla/tui_close/TuiClose.tla` KeyExit).
+test "app entry leaves SIGINT to its handler during the exit, so a Ctrl+C then reaches it" {
     const alloc = std.testing.allocator;
     var original_action: std.posix.Sigaction = undefined;
     const test_action: std.posix.Sigaction = .{
@@ -1389,10 +1604,184 @@ test "app entry bounds graceful-exit SIGINT suppression to handoff lifetime" {
         "Resume this session with:\nfx --resume session-123\n",
         capture.stdout.written(),
     );
-    try std.testing.expectEqual(@as(usize, 0), test_sigint_count.load(.seq_cst));
-
-    _ = std.c.raise(std.posix.SIG.INT);
     try std.testing.expectEqual(@as(usize, 1), test_sigint_count.load(.seq_cst));
+}
+
+test "an upgrade relaunch with a control dir passes the root and the key pipe's fd, and keeps only that fd" {
+    const alloc = std.testing.allocator;
+    var capture = TestCapture.init(.{ .interactive = .{} });
+    defer capture.deinit();
+    capture.resume_handoff_id = "session-123";
+    capture.upgrade_relaunch_path = "/tmp/fx-upgraded";
+    capture.control_handoff_root = "/tmp/example-control";
+
+    const outcome = try runWithDeps(TestApp, alloc, &.{}, testConfig(), capture.deps());
+
+    try std.testing.expectEqual(@as(u8, 1), outcome.exit);
+    try std.testing.expectEqual(@as(usize, 1), capture.replace_calls);
+    try std.testing.expectEqual(@as(usize, 8), capture.replace_arg_count);
+    try std.testing.expectEqualStrings("/tmp/fx-upgraded", capture.replaceArg(0));
+    try std.testing.expectEqualStrings("--control-dir", capture.replaceArg(1));
+    try std.testing.expectEqualStrings("/tmp/example-control", capture.replaceArg(2));
+    try std.testing.expectEqualStrings("--control-key-fd", capture.replaceArg(3));
+    const keep_fd = capture.replace_keep_fd orelse return error.TestExpectedKeptFd;
+    var fd_text: [16]u8 = undefined;
+    try std.testing.expectEqualStrings(try std.mem.print(&fd_text, "{d}", .{keep_fd}), capture.replaceArg(4));
+    try std.testing.expectEqualStrings("resume", capture.replaceArg(5));
+    try std.testing.expectEqualStrings("session-123", capture.replaceArg(6));
+    try std.testing.expectEqualStrings("--upgrade-relaunch", capture.replaceArg(7));
+}
+
+test "an upgrade relaunch whose control dir cannot be handed over quits instead of restarting" {
+    const alloc = std.testing.allocator;
+    var capture = TestCapture.init(.{ .interactive = .{} });
+    defer capture.deinit();
+    capture.resume_handoff_id = "session-123";
+    capture.upgrade_relaunch_path = "/tmp/fx-upgraded";
+    capture.control_handoff_fails = true;
+
+    _ = try runWithDeps(TestApp, alloc, &.{}, testConfig(), capture.deps());
+
+    try std.testing.expectEqual(@as(usize, 0), capture.replace_calls);
+    try std.testing.expect(std.mem.find(u8, capture.stderr.written(), "could not hand its control dir to the new version") != null);
+}
+
+/// Which launch prompt a test's folder restart holds: the one it sends in the
+/// session it opens, or the one it prints because it was for another session.
+const FolderRestartPrompt = enum { sends, prints };
+
+/// A folder restart into `folder-session` in a folder that does not exist,
+/// which holds `prompt` as its launch prompt.
+fn testFolderRelaunch(prompt: []const u8, kind: FolderRestartPrompt) !app_session_runtime.FolderRelaunch {
+    var relaunch = try app_session_runtime.FolderRelaunch.init("/no/such/folder/fx-test", "folder-session");
+    const text = try std.testing.allocator.dupe(u8, prompt);
+    switch (kind) {
+        .sends => relaunch.launch_prompt = text,
+        .prints => relaunch.unsent_prompt = text,
+    }
+    return relaunch;
+}
+
+/// What the exit says, once, about a folder restart it does not run for `reason`.
+fn folderRestartSkippedText(comptime kind: FolderRestartPrompt, comptime reason: []const u8) []const u8 {
+    const unsent = "fx: the first prompt of the launch was for another session, so it was not sent:\nLAUNCH_PROMPT\n";
+    const resume_line = "fx: couldn't start again in /no/such/folder/fx-test: " ++ reason ++ "\nResume the session from that folder with:\nfx --resume folder-session\n";
+    return switch (kind) {
+        .prints => unsent ++ resume_line,
+        .sends => resume_line ++ "The launch's first prompt was not sent.\n",
+    };
+}
+
+test "a save failure that stops the folder restart says what became of the launch prompt, and how to resume (R3.8, D112)" {
+    const alloc = std.testing.allocator;
+    inline for (.{ FolderRestartPrompt.prints, FolderRestartPrompt.sends }) |kind| {
+        var capture = TestCapture.init(.{ .interactive = .{} });
+        defer capture.deinit();
+        capture.shutdown_failure = error.TestSaveFailed;
+        capture.folder_relaunch = try testFolderRelaunch("LAUNCH_PROMPT", kind);
+
+        const outcome = try runWithDeps(TestApp, alloc, &.{}, testConfig(), capture.deps());
+
+        try std.testing.expectEqual(@as(u8, 1), outcome.exit);
+        try std.testing.expectEqual(@as(usize, 0), capture.replace_calls);
+        try std.testing.expectEqualStrings(
+            "fx: couldn't save the session: test save failed\n" ++ comptime folderRestartSkippedText(kind, "session not saved"),
+            capture.stderr.written(),
+        );
+    }
+}
+
+test "an update relaunch that goes ahead of a folder restart says first what became of the launch prompt (R3.8, D112)" {
+    const alloc = std.testing.allocator;
+    inline for (.{ FolderRestartPrompt.prints, FolderRestartPrompt.sends }) |kind| {
+        var capture = TestCapture.init(.{ .interactive = .{} });
+        defer capture.deinit();
+        capture.resume_handoff_id = "session-123";
+        capture.upgrade_relaunch_path = "/tmp/fx-upgraded";
+        capture.folder_relaunch = try testFolderRelaunch("LAUNCH_PROMPT", kind);
+
+        const outcome = try runWithDeps(TestApp, alloc, &.{}, testConfig(), capture.deps());
+
+        try std.testing.expectEqual(@as(u8, 1), outcome.exit);
+        try std.testing.expectEqual(@as(usize, 1), capture.replace_calls);
+        // Said before the exec, so an exec that starts the new fx keeps it in the scrollback too.
+        try std.testing.expectEqualStrings(
+            comptime folderRestartSkippedText(kind, "update restarts instead") ++
+                "fx: update installed, but relaunch failed: invalid exe\nResume this session with:\nfx --resume session-123\n",
+            capture.stderr.written(),
+        );
+    }
+}
+
+test "an update relaunch with no handoff that goes ahead of a folder restart says first what became of the launch prompt (R3.8, D112)" {
+    const alloc = std.testing.allocator;
+    inline for (.{ FolderRestartPrompt.prints, FolderRestartPrompt.sends }) |kind| {
+        var capture = TestCapture.init(.{ .interactive = .{} });
+        defer capture.deinit();
+        // No `resume_handoff_id`, so the shutdown hands over no session.
+        capture.upgrade_relaunch_path = "/tmp/fx-upgraded";
+        capture.folder_relaunch = try testFolderRelaunch("LAUNCH_PROMPT", kind);
+
+        const outcome = try runWithDeps(TestApp, alloc, &.{}, testConfig(), capture.deps());
+
+        try std.testing.expectEqual(@as(u8, 1), outcome.exit);
+        try std.testing.expectEqual(@as(usize, 0), capture.replace_calls);
+        try std.testing.expectEqualStrings(
+            comptime folderRestartSkippedText(kind, "update restarts instead") ++
+                "fx: update installed, but no validated resume handoff was available. Your conversation remains on disk; run `" ++ doctor_areas.Area.command(.sessions) ++ "`.\n",
+            capture.stderr.written(),
+        );
+    }
+}
+
+test "a save failure that stops a bare fx --resume's folder restart prints its launch prompt as for no session (D112)" {
+    const alloc = std.testing.allocator;
+    var capture = TestCapture.init(.{ .interactive = .{} });
+    defer capture.deinit();
+    capture.shutdown_failure = error.TestSaveFailed;
+    var relaunch = try testFolderRelaunch("LAUNCH_PROMPT", .prints);
+    // `fx -r -- <prompt>` named no session.
+    relaunch.unsent_named_session = false;
+    capture.folder_relaunch = relaunch;
+
+    const outcome = try runWithDeps(TestApp, alloc, &.{}, testConfig(), capture.deps());
+
+    try std.testing.expectEqual(@as(u8, 1), outcome.exit);
+    try std.testing.expectEqualStrings(
+        "fx: couldn't save the session: test save failed\n" ++
+            "fx: the launch named no session, so its first prompt was not sent:\nLAUNCH_PROMPT\n" ++
+            "fx: couldn't start again in /no/such/folder/fx-test: session not saved\nResume the session from that folder with:\nfx --resume folder-session\n",
+        capture.stderr.written(),
+    );
+}
+
+test "a folder restart the exit never takes, because the run failed, is freed with the capture" {
+    const alloc = std.testing.allocator;
+    var capture = TestCapture.init(.{ .interactive = .{} });
+    defer capture.deinit();
+    capture.run_error = error.TestRunFailed;
+    capture.folder_relaunch = try testFolderRelaunch("LAUNCH_PROMPT", .prints);
+
+    try std.testing.expectError(error.TestRunFailed, runWithDeps(TestApp, alloc, &.{}, testConfig(), capture.deps()));
+
+    // Still the capture's: `std.testing.allocator` reports it as a leak unless `TestCapture.deinit` frees it.
+    try std.testing.expect(capture.folder_relaunch != null);
+}
+
+test "a folder restart that fails to start prints the launch prompt it would not have sent once (R3.8)" {
+    const alloc = std.testing.allocator;
+    var capture = TestCapture.init(.{ .interactive = .{} });
+    defer capture.deinit();
+    capture.folder_relaunch = try testFolderRelaunch("LAUNCH_PROMPT", .prints);
+
+    const outcome = try runWithDeps(TestApp, alloc, &.{}, testConfig(), capture.deps());
+
+    try std.testing.expectEqual(@as(u8, 1), outcome.exit);
+    // The folder does not exist, so the restart fails before it replaces the process.
+    try std.testing.expectEqual(@as(usize, 0), capture.replace_calls);
+    const written = capture.stderr.written();
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, written, "LAUNCH_PROMPT"));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, written, "fx --resume folder-session\n"));
 }
 
 test "app entry relaunches only after teardown with the validated handoff" {
@@ -1418,6 +1807,8 @@ test "app entry relaunches only after teardown with the validated handoff" {
     try std.testing.expectEqualStrings("resume", capture.replaceArg(1));
     try std.testing.expectEqualStrings("session-123", capture.replaceArg(2));
     try std.testing.expectEqualStrings("--upgrade-relaunch", capture.replaceArg(3));
+    // With no control dir, no fd crosses the exec.
+    try std.testing.expectEqual(@as(?i32, null), capture.replace_keep_fd);
     try std.testing.expect(std.mem.find(
         u8,
         capture.stderr.written(),
@@ -1437,13 +1828,29 @@ test "app entry relaunches only after teardown with the validated handoff" {
         "rebind-after-init",
         "auto-upgrade",
         "file-index",
-        "worker-thread",
         "model-cache",
         "run",
         "terminal-release",
         "deinit",
         "stderr-attempt",
     });
+}
+
+test "a folder restart that fails before it starts still prints the launch prompt it does not send (D112)" {
+    const alloc = std.testing.allocator;
+    var capture = TestCapture.init(.{ .interactive = .{} });
+    defer capture.deinit();
+    // The folder is gone, so the restart fails where it enters it.
+    var relaunch = try app_session_runtime.FolderRelaunch.init("/no/such/folder/fx-test", "session-123");
+    defer relaunch.deinit(alloc);
+    relaunch.unsent_prompt = try alloc.dupe(u8, "UNSENT_PROMPT");
+    relaunch.unsent_named_session = false;
+
+    relaunchInSessionFolder(TestApp, alloc, capture.deps(), &relaunch);
+
+    const written = capture.stderr.written();
+    try std.testing.expect(std.mem.find(u8, written, "fx: the launch named no session, so its first prompt was not sent:\nUNSENT_PROMPT\n") != null);
+    try std.testing.expect(std.mem.find(u8, written, "fx: couldn't start again in /no/such/folder/fx-test") != null);
 }
 
 test "app entry falls back to doctor hint when relaunch failure message overflows" {
@@ -1454,7 +1861,7 @@ test "app entry falls back to doctor hint when relaunch failure message overflow
     writeUpgradeRelaunchFailure(capture.deps(), error.InvalidExe, &long_id);
 
     try std.testing.expectEqualStrings(
-        "fx: update installed, but relaunch failed; run `fx doctor`.\n",
+        "fx: update installed, but relaunch failed; run `fx doctor install`.\n",
         capture.stderr.written(),
     );
 }
@@ -1538,6 +1945,91 @@ test "app entry upgrade relaunch keeps the program resume record" {
     try std.testing.expectEqual(@as(usize, 0), capture.program_resume_clears);
 }
 
+/// A `shutdown` trace written to a file in its own temporary folder.
+const TestShutdownTrace = struct {
+    tmp: std.testing.TmpDir,
+    path: []u8,
+
+    fn start(alloc: Allocator) !TestShutdownTrace {
+        var tmp = std.testing.tmpDir(.{});
+        errdefer tmp.cleanup();
+        const dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+        defer alloc.free(dir);
+        const path = try std.Io.Dir.path.join(alloc, &.{ dir, "shutdown-trace.log" });
+        errdefer alloc.free(path);
+        debug_trace.resetForTest();
+        try debug_trace.configureForTestWithScopes(alloc, path, "shutdown");
+        return .{ .tmp = tmp, .path = path };
+    }
+
+    fn deinit(self: *TestShutdownTrace, alloc: Allocator) void {
+        debug_trace.resetForTest();
+        alloc.free(self.path);
+        self.tmp.cleanup();
+    }
+
+    /// The trace written so far; an empty trace when nothing was written. Caller owns the text.
+    fn read(self: *const TestShutdownTrace, alloc: Allocator) ![]const u8 {
+        return switch (io_mod.readRegularFile(alloc, self.path, 64 * 1024)) {
+            .bytes => |bytes| bytes,
+            .missing => try alloc.dupe(u8, ""),
+            .unreadable, .too_large => error.TestUnexpectedResult,
+        };
+    }
+};
+
+const exit_records_clear_line = "[shutdown] stage_begin name=exit_records_clear";
+
+test "app entry traces the exit records clear on a normal interactive exit" {
+    const alloc = std.testing.allocator;
+    var trace = try TestShutdownTrace.start(alloc);
+    defer trace.deinit(alloc);
+    var capture = TestCapture.init(.{ .interactive = .{} });
+    defer capture.deinit();
+
+    _ = try runWithDeps(TestApp, alloc, &.{}, testConfig(), capture.deps());
+
+    const text = try trace.read(alloc);
+    defer alloc.free(text);
+    try std.testing.expect(std.mem.find(u8, text, exit_records_clear_line) != null);
+    try std.testing.expect(std.mem.find(u8, text, "[shutdown] exit_ready") != null);
+}
+
+test "app entry upgrade relaunch keeps the exit records and traces no clear of them" {
+    const alloc = std.testing.allocator;
+    var trace = try TestShutdownTrace.start(alloc);
+    defer trace.deinit(alloc);
+    var capture = TestCapture.init(.{ .interactive = .{} });
+    defer capture.deinit();
+    capture.resume_handoff_id = "session-123";
+    capture.upgrade_relaunch_path = "/tmp/fx-upgraded";
+
+    _ = try runWithDeps(TestApp, alloc, &.{}, testConfig(), capture.deps());
+
+    try std.testing.expectEqual(@as(usize, 1), capture.replace_calls);
+    const text = try trace.read(alloc);
+    defer alloc.free(text);
+    try std.testing.expect(std.mem.find(u8, text, exit_records_clear_line) == null);
+}
+
+test "a cooperative exit keeps the exit records and traces no clear of them" {
+    const alloc = std.testing.allocator;
+    var trace = try TestShutdownTrace.start(alloc);
+    defer trace.deinit(alloc);
+    var capture = TestCapture.init(.{ .interactive = .{} });
+    defer capture.deinit();
+    var launch: cli_surface.InteractiveLaunch = .{};
+    var app: TestApp = undefined;
+
+    const outcome = try runInteractiveWithDeps(TestApp, true, &app, alloc, &launch, .local, capture.deps());
+
+    try std.testing.expectEqual(RunOutcome.returned, outcome);
+    const text = try trace.read(alloc);
+    defer alloc.free(text);
+    try std.testing.expect(std.mem.find(u8, text, "[shutdown] exit_ready") != null);
+    try std.testing.expect(std.mem.find(u8, text, exit_records_clear_line) == null);
+}
+
 test "app entry never relaunches without a validated handoff" {
     const alloc = std.testing.allocator;
     var capture = TestCapture.init(.{ .interactive = .{} });
@@ -1560,9 +2052,38 @@ test "app entry never relaunches without a validated handoff" {
         "no validated resume handoff",
     ) != null);
     try std.testing.expectEqualStrings(
-        "fx: update installed, but no validated resume handoff was available. Your conversation remains on disk; run `fx doctor`.\n",
+        "fx: update installed, but no validated resume handoff was available. Your conversation remains on disk; run `fx doctor sessions`.\n",
         capture.stderr.written(),
     );
+}
+
+test "app entry says which prompts the exit dropped, before the resume line" {
+    const alloc = std.testing.allocator;
+    const cases = [_]struct { prompts: app_lifecycle.ExitPrompts, handoff: ?[]const u8, stdout: []const u8 }{
+        .{ .prompts = .{ .unsent = 1 }, .handoff = "session-123", .stdout = "1 prompt had not started, so it was not sent.\nResume this session with:\nfx --resume session-123\n" },
+        .{ .prompts = .{ .unsent = 3 }, .handoff = "session-123", .stdout = "3 prompts had not started, so they were not sent.\nResume this session with:\nfx --resume session-123\n" },
+        // A session with no saved turn has no resume line, and the prompt still is not dropped in silence.
+        .{ .prompts = .{ .unsent = 1 }, .handoff = null, .stdout = "1 prompt had not started, so it was not sent.\n" },
+        .{ .prompts = .{}, .handoff = "session-123", .stdout = "Resume this session with:\nfx --resume session-123\n" },
+        // The queued prompts no session keeps, an instance's and a subagent's, are said too, before the resume line.
+        .{
+            .prompts = .{ .unsaved = 1, .subagent = 2 },
+            .handoff = "session-123",
+            .stdout = "1 queued prompt was not sent. It was not saved, so it cannot come back. 2 queued subagent prompts were not sent.\nResume this session with:\nfx --resume session-123\n",
+        },
+    };
+    for (cases) |case| {
+        var capture = TestCapture.init(.{ .interactive = .{} });
+        defer capture.deinit();
+        capture.resume_handoff_id = case.handoff;
+        capture.dropped_prompts = case.prompts;
+
+        const outcome = try runWithDeps(TestApp, alloc, &.{}, testConfig(), capture.deps());
+
+        try std.testing.expectEqual(RunOutcome.returned, outcome);
+        try std.testing.expectEqualStrings(case.stdout, capture.stdout.written());
+        try std.testing.expectEqualStrings("", capture.stderr.written());
+    }
 }
 
 test "app entry ignores resume handoff stdout failures" {
@@ -1651,6 +2172,28 @@ test "app entry reports an error that ends startup in plain words, not its name"
     try std.testing.expectEqualStrings("fx: cannot resolve host\n", capture.stderr.written());
 }
 
+test "a launch in a terminal fx cannot draw says what fits and ends as the too-short one does, with no crash report" {
+    const alloc = std.testing.allocator;
+    const cases = [_]struct { err: anyerror, stderr: []const u8 }{
+        .{ .err = error.TerminalTooSmall, .stderr = "fx needs at least 5 terminal rows.\n" },
+        .{
+            .err = error.TerminalTooLarge,
+            .stderr = "fx needs a smaller terminal: at most 262144 cells, rows times columns, and at most 65534 rows or columns.\n",
+        },
+    };
+    for (cases) |case| {
+        var capture = TestCapture.init(.{ .interactive = .{} });
+        defer capture.deinit();
+        capture.init_error = case.err;
+        // A saved report would add its own line to stderr.
+        capture.crash_report_path = "/tmp/example-crash.jsonl";
+
+        const outcome = try runWithDeps(TestApp, alloc, &.{}, testConfig(), capture.deps());
+        try std.testing.expectEqual(RunOutcome.returned, outcome);
+        try std.testing.expectEqualStrings(case.stderr, capture.stderr.written());
+    }
+}
+
 test "app entry says what's wrong with ~/.fx/mcp.json instead of naming the error" {
     const alloc = std.testing.allocator;
     var capture = TestCapture.init(.{ .interactive = .{} });
@@ -1665,47 +2208,38 @@ test "app entry says what's wrong with ~/.fx/mcp.json instead of naming the erro
     try std.testing.expectEqual(@as(usize, 1), capture.stderr_calls);
 }
 
-test "app entry releases terminal before reporting worker start errors" {
-    const alloc = std.testing.allocator;
-    var capture = TestCapture.init(.{ .interactive = .{} });
-    defer capture.deinit();
-    capture.worker_error = error.TestWorkerStartFailed;
-    capture.record_stderr_event = true;
+const terminal_release_line = "[shutdown] stage_begin name=terminal_release";
+const test_terminal_released_marker = "test_terminal_released";
 
-    try std.testing.expectError(error.TestWorkerStartFailed, runWithDeps(TestApp, alloc, &.{}, testConfig(), capture.deps()));
-    try std.testing.expectEqualStrings("fx: test worker start failed\n", capture.stderr.written());
-    try std.testing.expectEqual(@as(usize, 1), capture.stderr_calls);
-    try expectEvents(&.{ "init:none", "rebind-after-init", "auto-upgrade", "file-index", "worker-thread", "terminal-release", "stderr-attempt", "deinit" });
+/// Checks that `text`, a shutdown trace, names the terminal release once, and before the release ran.
+fn expectReleaseNamedFirst(text: []const u8) !void {
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, text, terminal_release_line));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, text, test_terminal_released_marker));
+    const begin = std.mem.find(u8, text, terminal_release_line).?;
+    const released = std.mem.find(u8, text, test_terminal_released_marker).?;
+    try std.testing.expect(begin < released);
 }
 
-test "app entry saves a crash report when a worker thread fails to start, before it releases the terminal" {
+test "a run error and a hang-up name the terminal release before they give the terminal back" {
     const alloc = std.testing.allocator;
-    var capture = TestCapture.init(.{ .interactive = .{} });
-    defer capture.deinit();
-    capture.worker_error = error.TestWorkerStartFailed;
-    capture.record_stderr_event = true;
-    capture.crash_report_path = "/Users/example/.fx/diagnostics/last-crash.jsonl";
+    for ([_]anyerror{ error.TestRunFailed, error.TerminalInputClosed }) |run_error| {
+        var trace = try TestShutdownTrace.start(alloc);
+        defer trace.deinit(alloc);
+        var capture = TestCapture.init(.{ .interactive = .{} });
+        defer capture.deinit();
+        capture.run_error = run_error;
 
-    try std.testing.expectError(error.TestWorkerStartFailed, runWithDeps(TestApp, alloc, &.{}, testConfig(), capture.deps()));
-    try std.testing.expectEqualStrings(
-        "fx: test worker start failed\nfx: crash report saved to /Users/example/.fx/diagnostics/last-crash.jsonl\n",
-        capture.stderr.written(),
-    );
-    try std.testing.expectEqual(@as(usize, 2), capture.stderr_calls);
-    try expectEvents(&.{ "init:none", "rebind-after-init", "auto-upgrade", "file-index", "worker-thread", "crash-report", "terminal-release", "stderr-attempt", "stderr-attempt", "deinit" });
-}
+        if (run_error == error.TestRunFailed) {
+            try std.testing.expectError(error.TestRunFailed, runWithDeps(TestApp, alloc, &.{}, testConfig(), capture.deps()));
+        } else {
+            // A hang-up ends the run as a normal return.
+            try std.testing.expectEqual(RunOutcome.returned, try runWithDeps(TestApp, alloc, &.{}, testConfig(), capture.deps()));
+        }
 
-test "app entry does not save a crash report when a worker start hits a hang-up" {
-    const alloc = std.testing.allocator;
-    var capture = TestCapture.init(.{ .interactive = .{} });
-    defer capture.deinit();
-    capture.worker_error = error.TerminalInputClosed;
-    capture.record_stderr_event = true;
-    capture.crash_report_path = "/Users/example/.fx/diagnostics/last-crash.jsonl";
-
-    try std.testing.expectError(error.TerminalInputClosed, runWithDeps(TestApp, alloc, &.{}, testConfig(), capture.deps()));
-    try std.testing.expect(std.mem.find(u8, capture.stderr.written(), "crash report") == null);
-    try expectEvents(&.{ "init:none", "rebind-after-init", "auto-upgrade", "file-index", "worker-thread", "terminal-release", "stderr-attempt", "deinit" });
+        const text = try trace.read(alloc);
+        defer alloc.free(text);
+        try expectReleaseNamedFirst(text);
+    }
 }
 
 test "app entry releases terminal before reporting initial context failures exactly" {
@@ -1734,7 +2268,6 @@ test "app entry releases terminal before reporting initial context failures exac
             "rebind-after-init",
             "auto-upgrade",
             "file-index",
-            "worker-thread",
             "model-cache",
             "run",
             "terminal-release",
@@ -1755,7 +2288,7 @@ test "app entry reports run errors before deinit and outer cleanup" {
     try std.testing.expectEqualStrings("fx: test run failed\n", capture.stderr.written());
     try std.testing.expectEqual(@as(usize, 1), capture.stderr_calls);
     try std.testing.expectEqual(@as(usize, 0), capture.stdout_calls);
-    try expectEvents(&.{ "init:none", "rebind-after-init", "auto-upgrade", "file-index", "worker-thread", "model-cache", "run", "terminal-release", "stderr-attempt", "deinit", "outer-defer" });
+    try expectEvents(&.{ "init:none", "rebind-after-init", "auto-upgrade", "file-index", "model-cache", "run", "terminal-release", "stderr-attempt", "deinit", "outer-defer" });
 }
 
 test "app entry saves a crash report before it releases the terminal and says where it is" {
@@ -1773,7 +2306,7 @@ test "app entry saves a crash report before it releases the terminal and says wh
     );
     try std.testing.expectEqual(@as(usize, 2), capture.stderr_calls);
     try std.testing.expectEqual(@as(usize, 0), capture.stdout_calls);
-    try expectEvents(&.{ "init:none", "rebind-after-init", "auto-upgrade", "file-index", "worker-thread", "model-cache", "run", "crash-report", "terminal-release", "stderr-attempt", "stderr-attempt", "deinit", "outer-defer" });
+    try expectEvents(&.{ "init:none", "rebind-after-init", "auto-upgrade", "file-index", "model-cache", "run", "crash-report", "terminal-release", "stderr-attempt", "stderr-attempt", "deinit", "outer-defer" });
 }
 
 test "app entry says a crash report is saved, and not synced, when the disk did not confirm it" {
@@ -1822,21 +2355,7 @@ test "app entry says the crash report was not saved, after the error and the ter
     try std.testing.expectError(error.TestRunFailed, runWithOuterCleanup(TestApp, alloc, &.{}, testConfig(), capture.deps()));
     try std.testing.expectEqualStrings("fx: test run failed\nfx: crash report not saved: permission denied. Check the permissions under ~/.fx/diagnostics, then reproduce the error.\n", capture.stderr.written());
     try std.testing.expectEqual(@as(usize, 2), capture.stderr_calls);
-    try expectEvents(&.{ "init:none", "rebind-after-init", "auto-upgrade", "file-index", "worker-thread", "model-cache", "run", "crash-report", "terminal-release", "stderr-attempt", "stderr-attempt", "deinit", "outer-defer" });
-}
-
-test "app entry says the crash report was not saved when a worker thread fails to start" {
-    const alloc = std.testing.allocator;
-    var capture = TestCapture.init(.{ .interactive = .{} });
-    defer capture.deinit();
-    capture.worker_error = error.TestWorkerStartFailed;
-    capture.record_stderr_event = true;
-    capture.crash_report_error = error.AccessDenied;
-
-    try std.testing.expectError(error.TestWorkerStartFailed, runWithDeps(TestApp, alloc, &.{}, testConfig(), capture.deps()));
-    try std.testing.expectEqualStrings("fx: test worker start failed\nfx: crash report not saved: permission denied. Check the permissions under ~/.fx/diagnostics, then reproduce the error.\n", capture.stderr.written());
-    try std.testing.expectEqual(@as(usize, 2), capture.stderr_calls);
-    try expectEvents(&.{ "init:none", "rebind-after-init", "auto-upgrade", "file-index", "worker-thread", "crash-report", "terminal-release", "stderr-attempt", "stderr-attempt", "deinit" });
+    try expectEvents(&.{ "init:none", "rebind-after-init", "auto-upgrade", "file-index", "model-cache", "run", "crash-report", "terminal-release", "stderr-attempt", "stderr-attempt", "deinit", "outer-defer" });
 }
 
 test "crash report not saved names the folder that failed and never says to remove ~/.fx" {
@@ -1894,7 +2413,6 @@ test "app entry does not save a crash report for a hang-up" {
         "rebind-after-init",
         "auto-upgrade",
         "file-index",
-        "worker-thread",
         "model-cache",
         "run",
         "hangup-close",
@@ -1930,7 +2448,6 @@ test "app entry treats terminal input closure as abnormal cleanup without stderr
         "rebind-after-init",
         "auto-upgrade",
         "file-index",
-        "worker-thread",
         "model-cache",
         "run",
         "hangup-close",
@@ -1952,7 +2469,7 @@ test "app entry closes as a hang-up when a frame write finds the terminal hung u
     try std.testing.expectEqualStrings("", capture.stderr.written());
     try std.testing.expectEqual(@as(usize, 0), capture.stderr_calls);
     try std.testing.expectEqual(@as(usize, 0), capture.stdout_calls);
-    try expectEvents(&.{ "init:none", "rebind-after-init", "auto-upgrade", "file-index", "worker-thread", "model-cache", "run", "hangup-close", "terminal-release", "deinit" });
+    try expectEvents(&.{ "init:none", "rebind-after-init", "auto-upgrade", "file-index", "model-cache", "run", "hangup-close", "terminal-release", "deinit" });
 }
 
 test "app entry still reports a frame write that fails another way" {
@@ -1964,7 +2481,37 @@ test "app entry still reports a frame write that fails another way" {
 
     try std.testing.expectError(error.TerminalSyncRecoveryFailed, runWithDeps(TestApp, alloc, &.{}, testConfig(), capture.deps()));
     try std.testing.expectEqualStrings("fx: terminal sync recovery failed\n", capture.stderr.written());
-    try expectEvents(&.{ "init:none", "rebind-after-init", "auto-upgrade", "file-index", "worker-thread", "model-cache", "run", "terminal-release", "stderr-attempt", "deinit" });
+    try expectEvents(&.{ "init:none", "rebind-after-init", "auto-upgrade", "file-index", "model-cache", "run", "terminal-release", "stderr-attempt", "deinit" });
+}
+
+test "app entry says a busy terminal could not take a full redraw" {
+    const alloc = std.testing.allocator;
+    var capture = TestCapture.init(.{ .interactive = .{} });
+    defer capture.deinit();
+    capture.run_error = error.TerminalRedrawCut;
+
+    try std.testing.expectError(error.TerminalRedrawCut, runWithDeps(TestApp, alloc, &.{}, testConfig(), capture.deps()));
+    try std.testing.expectEqualStrings("fx: the terminal was too busy to take a full redraw, so fx stopped\n", capture.stderr.written());
+}
+
+test "app entry says fx could not follow what a busy terminal took" {
+    const alloc = std.testing.allocator;
+    var capture = TestCapture.init(.{ .interactive = .{} });
+    defer capture.deinit();
+    capture.run_error = error.TerminalCutShadowLost;
+
+    try std.testing.expectError(error.TerminalCutShadowLost, runWithDeps(TestApp, alloc, &.{}, testConfig(), capture.deps()));
+    try std.testing.expectEqualStrings("fx: a busy terminal took part of a frame that fx could not follow, so fx stopped\n", capture.stderr.written());
+}
+
+test "app entry says fx could not read back a row it drew, not that it ran out of memory" {
+    const alloc = std.testing.allocator;
+    var capture = TestCapture.init(.{ .interactive = .{} });
+    defer capture.deinit();
+    capture.run_error = error.AnsiBandUnreadable;
+
+    try std.testing.expectError(error.AnsiBandUnreadable, runWithDeps(TestApp, alloc, &.{}, testConfig(), capture.deps()));
+    try std.testing.expectEqualStrings("fx: a row fx drew held bytes that fx could not read back, so fx stopped\n", capture.stderr.written());
 }
 
 test "app entry preserves run errors when fatal formatting fails" {
@@ -1977,7 +2524,7 @@ test "app entry preserves run errors when fatal formatting fails" {
     try std.testing.expectError(error.TestRunFailed, runWithDeps(TestApp, alloc, &.{}, testConfig(), capture.deps()));
     try std.testing.expectEqualStrings("", capture.stderr.written());
     try std.testing.expectEqual(@as(usize, 0), capture.stderr_calls);
-    try expectEvents(&.{ "init:none", "rebind-after-init", "auto-upgrade", "file-index", "worker-thread", "model-cache", "run", "terminal-release", "deinit" });
+    try expectEvents(&.{ "init:none", "rebind-after-init", "auto-upgrade", "file-index", "model-cache", "run", "terminal-release", "deinit" });
 }
 
 test "app entry preserves run errors when fatal writer fails" {
@@ -1991,7 +2538,7 @@ test "app entry preserves run errors when fatal writer fails" {
     try std.testing.expectError(error.TestRunFailed, runWithDeps(TestApp, alloc, &.{}, testConfig(), capture.deps()));
     try std.testing.expectEqualStrings("", capture.stderr.written());
     try std.testing.expectEqual(@as(usize, 1), capture.stderr_calls);
-    try expectEvents(&.{ "init:none", "rebind-after-init", "auto-upgrade", "file-index", "worker-thread", "model-cache", "run", "terminal-release", "stderr-attempt", "deinit" });
+    try expectEvents(&.{ "init:none", "rebind-after-init", "auto-upgrade", "file-index", "model-cache", "run", "terminal-release", "stderr-attempt", "deinit" });
 }
 
 test "app entry passes requested resume into app init" {
@@ -2002,7 +2549,8 @@ test "app entry passes requested resume into app init" {
     const outcome = try runWithDeps(TestApp, alloc, &.{ @constCast("resume"), @constCast("session-123") }, testConfig(), capture.deps());
 
     try std.testing.expectEqual(RunOutcome.returned, outcome);
-    try expectEvents(&.{ "init:session-123", "rebind-after-init", "resume-reconciliation", "auto-upgrade", "file-index", "worker-thread", "model-cache", "run", "terminal-release", "deinit" });
+    try expectEvents(&.{ "init:session-123", "rebind-after-init", "resume-reconciliation", "auto-upgrade", "file-index", "model-cache", "run", "terminal-release", "deinit" });
+    try std.testing.expectEqual(@as(usize, 1), capture.startup_sound_calls);
 }
 
 test "app entry opens a fresh session when an upgrade relaunch hands over a session that saved nothing (D81)" {
@@ -2017,7 +2565,19 @@ test "app entry opens a fresh session when an upgrade relaunch hands over a sess
     try std.testing.expectEqual(RunOutcome.returned, outcome);
     try std.testing.expectEqualStrings("", capture.stderr.written());
     // The second init has no resume, so no resumed-session warmup runs.
-    try expectEvents(&.{ "init:pristine-123", "init:none", "rebind-after-init", "auto-upgrade", "file-index", "worker-thread", "model-cache", "run", "terminal-release", "deinit" });
+    try expectEvents(&.{ "init:pristine-123", "init:none", "rebind-after-init", "auto-upgrade", "file-index", "model-cache", "run", "terminal-release", "deinit" });
+    try std.testing.expectEqual(@as(usize, 0), capture.startup_sound_calls);
+}
+
+test "app entry upgrade relaunch with a saved session plays no startup sound" {
+    const alloc = std.testing.allocator;
+    const id = try alloc.dupe(u8, "session-123");
+    var capture = TestCapture.init(.{ .interactive = .{ .requested_resume = .{ .id = id }, .upgrade_relaunch = .{} } });
+    defer capture.deinit();
+    const outcome = try runWithDeps(TestApp, alloc, &.{ @constCast("resume"), @constCast("session-123"), @constCast("--upgrade-relaunch") }, testConfig(), capture.deps());
+
+    try std.testing.expectEqual(RunOutcome.returned, outcome);
+    try std.testing.expectEqual(@as(usize, 0), capture.startup_sound_calls);
 }
 
 test "app entry maps noninteractive terminal startup to exit one" {
@@ -2041,7 +2601,7 @@ test "app entry maps missing saved sessions to exit one" {
         .{ .err = error.SessionNotFound, .stderr = "fx: saved session not found.\n" },
         .{
             .err = error.NoReadableSessions,
-            .stderr = "fx: no readable saved sessions for this workspace, and some saved sessions are unreadable; run `fx doctor` for recovery guidance.\n",
+            .stderr = "fx: no readable saved sessions for this workspace, and some saved sessions are unreadable; run `fx doctor sessions` for recovery guidance.\n",
         },
     }) |case| {
         var capture = TestCapture.init(.{ .interactive = .{} });
@@ -2070,11 +2630,11 @@ test "app entry maps unavailable session state to one expected startup failure" 
         },
         .{
             .init_error = error.SessionAuthorityBoundaryUnavailable,
-            .message = "fx: a saved session has an unfinished update that could not be recovered; run `fx doctor` to identify the affected session\n",
+            .message = "fx: a saved session has an unfinished update that could not be recovered; run `fx doctor sessions` to identify the affected session\n",
         },
         .{
             .init_error = error.SessionCommitBoundaryUnavailable,
-            .message = "fx: a saved session has an unfinished update that could not be recovered; run `fx doctor` to identify the affected session\n",
+            .message = "fx: a saved session has an unfinished update that could not be recovered; run `fx doctor sessions` to identify the affected session\n",
         },
         .{
             .init_error = error.OneOffSessionNotResumable,

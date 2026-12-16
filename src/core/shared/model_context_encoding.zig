@@ -1,4 +1,5 @@
 const std = @import("std");
+const text_utils = @import("text_utils.zig");
 
 /// Encodes untrusted dynamic metadata once at its final model-markup boundary; source-owned instruction bodies remain raw within their own limits.
 pub fn writeScalar(writer: *std.Io.Writer, value: []const u8) std.Io.Writer.Error!void {
@@ -116,10 +117,141 @@ pub const Scalar = struct {
     }
 };
 
+/// Names as one `{f}` format argument, each quoted and written as `scalar`
+/// writes it, then how many more there are, such as `"a", "b", and 3 more`.
+/// A message that lists names the model gave uses it. Borrows `values`.
+pub fn scalarList(values: []const []const u8, more: usize) ScalarList {
+    return .{ .values = values, .more = more };
+}
+
+pub const ScalarList = struct {
+    values: []const []const u8,
+    more: usize,
+
+    pub fn format(self: ScalarList, writer: *std.Io.Writer) std.Io.Writer.Error!void {
+        try writeQuotedList(writer, self, writeScalar);
+    }
+};
+
+fn writeQuotedList(
+    writer: *std.Io.Writer,
+    list: ScalarList,
+    comptime writeValue: fn (*std.Io.Writer, []const u8) std.Io.Writer.Error!void,
+) std.Io.Writer.Error!void {
+    for (list.values, 0..) |value, index| {
+        if (index > 0) try writer.writeAll(", ");
+        try writer.writeByte('"');
+        try writeValue(writer, value);
+        try writer.writeByte('"');
+    }
+    if (list.more > 0) try writer.print(", and {d} more", .{list.more});
+}
+
+/// A failure or notice formatted in two forms from the same arguments: the
+/// scalar-encoded text for the model and, when it differs, the plain text for
+/// human display.
+pub const ModelAndDisplay = struct {
+    model: []u8,
+    display: ?[]u8 = null,
+
+    pub fn deinit(self: ModelAndDisplay, alloc: std.mem.Allocator) void {
+        alloc.free(self.model);
+        if (self.display) |value| alloc.free(value);
+    }
+};
+
+/// A `Scalar` argument as the person sees it: quotes stay as written, and
+/// control bytes and invalid UTF-8 become visible escapes, as `terminalSafe`
+/// writes them. ACP and the TUI show this text as it is.
+const PlainScalar = struct {
+    value: []const u8,
+
+    pub fn format(self: PlainScalar, writer: *std.Io.Writer) std.Io.Writer.Error!void {
+        try writer.print("{f}", .{text_utils.terminalSafe(self.value)});
+    }
+};
+
+/// A `ScalarList` argument as the person sees it, each name as `PlainScalar`
+/// writes it.
+const PlainScalarList = struct {
+    list: ScalarList,
+
+    pub fn format(self: PlainScalarList, writer: *std.Io.Writer) std.Io.Writer.Error!void {
+        try writeQuotedList(writer, self.list, writePlain);
+    }
+
+    fn writePlain(writer: *std.Io.Writer, value: []const u8) std.Io.Writer.Error!void {
+        try writer.print("{f}", .{text_utils.terminalSafe(value)});
+    }
+};
+
+fn PlainArgsType(comptime Args: type) type {
+    const info = @typeInfo(Args).@"struct";
+    var field_types: [info.field_types.len]type = undefined;
+    for (info.field_types, 0..) |field_type, i| {
+        field_types[i] = if (field_type == Scalar)
+            PlainScalar
+        else if (field_type == ScalarList)
+            PlainScalarList
+        else
+            field_type;
+    }
+    return @Tuple(&field_types);
+}
+
+fn plainArgs(args: anytype) PlainArgsType(@TypeOf(args)) {
+    const info = @typeInfo(@TypeOf(args)).@"struct";
+    var out: PlainArgsType(@TypeOf(args)) = undefined;
+    inline for (info.field_names, info.field_types, 0..) |name, field_type, i| {
+        const value = @field(args, name);
+        out[i] = if (field_type == Scalar)
+            .{ .value = value.value }
+        else if (field_type == ScalarList)
+            .{ .list = value }
+        else
+            value;
+    }
+    return out;
+}
+
+/// Formats `fmt` once with `Scalar` encoding for the model and once with the
+/// `Scalar` values as `terminalSafe` writes them for human display. `display`
+/// is null when both produce identical bytes. Every outside value must be a
+/// `Scalar` argument: a plain `{s}` argument is written as it is to both texts,
+/// so it may only be fixed text or an error name. Caller owns the allocated
+/// slices.
+pub fn formatModelAndDisplay(
+    alloc: std.mem.Allocator,
+    comptime fmt: []const u8,
+    args: anytype,
+) std.mem.Allocator.Error!ModelAndDisplay {
+    const model = try alloc.print(fmt, args);
+    errdefer alloc.free(model);
+    const display = try alloc.print(fmt, plainArgs(args));
+    if (std.mem.eql(u8, display, model)) {
+        alloc.free(display);
+        return .{ .model = model, .display = null };
+    }
+    return .{ .model = model, .display = display };
+}
+
 test "a scalar format argument writes the name as writeScalar does" {
     var buffer: [64]u8 = undefined;
     const text = try std.mem.print(&buffer, "No tool named {f}.", .{scalar("a\x00b\nc")});
     try std.testing.expectEqualStrings("No tool named a&#x00;b&#x0a;c.", text);
+}
+
+test "a scalar list reaches the model scalar-encoded and the person plain, and counts the names it leaves out" {
+    const names = [_][]const u8{ "bad\"one", "x\x1b" };
+    const pair = try formatModelAndDisplay(std.testing.allocator, "fields {f} are not allowed", .{scalarList(&names, 2)});
+    defer pair.deinit(std.testing.allocator);
+    try std.testing.expectEqualStrings("fields \"bad&quot;one\", \"x&#x1b;\", and 2 more are not allowed", pair.model);
+    try std.testing.expectEqualStrings("fields \"bad\"one\", \"x\\x1b\", and 2 more are not allowed", pair.display.?);
+
+    const plain = try formatModelAndDisplay(std.testing.allocator, "field {f}", .{scalarList(&.{"limit"}, 0)});
+    defer plain.deinit(std.testing.allocator);
+    try std.testing.expectEqualStrings("field \"limit\"", plain.model);
+    try std.testing.expectEqual(@as(?[]u8, null), plain.display);
 }
 
 pub fn scalarAlloc(alloc: std.mem.Allocator, value: []const u8) ![]u8 {
@@ -132,7 +264,7 @@ pub fn scalarAlloc(alloc: std.mem.Allocator, value: []const u8) ![]u8 {
 pub fn writeJsonScalar(alloc: std.mem.Allocator, writer: *std.Io.Writer, value: []const u8) !void {
     const encoded = try scalarAlloc(alloc, value);
     defer alloc.free(encoded);
-    try std.json.Stringify.value(encoded, .{}, writer);
+    try text_utils.writeJsonCompact(encoded, writer);
 }
 
 /// `value` as it was before `writeScalar` encoded it, for text that leaves
@@ -185,6 +317,7 @@ fn decodeEntity(text: []const u8) ?DecodedEntity {
     else if (std.mem.eql(u8, digits, "2029"))
         "\xe2\x80\xa9"
     else if (digits.len == 2) blk: {
+        for (digits) |digit| if (!std.ascii.isHex(digit)) return null;
         const code = std.fmt.parseInt(u8, digits, 16) catch return null;
         if (code > 0x1f and code != 0x7f) return null;
         break :blk control_bytes[code .. code + 1];
@@ -215,13 +348,16 @@ test "decodeScalarAlloc reverses writeScalar" {
         defer alloc.free(encoded);
         const decoded = try decodeScalarAlloc(alloc, encoded);
         defer alloc.free(decoded);
-        try std.testing.expectEqualStrings(input, decoded);
+        // The inputs hold control bytes, which `expectEqualStrings` would print raw (R4.6).
+        try @import("fuzz_seed").expectEqualEscaped(input, decoded);
     }
 }
 
 test "decodeScalarAlloc leaves other ampersands as they are" {
     const alloc = std.testing.allocator;
-    const text = "AT&T &copy; &#x41; &#x; &#xzz; &#x0a &#x2027; &";
+    // `std.fmt.parseInt` reads `+a` as 0x0a; an entity holds hex digits and
+    // nothing else (deep review of #6470: F1).
+    const text = "AT&T &copy; &#x41; &#x; &#xzz; &#x0a &#x2027; &#x+a; &";
     const decoded = try decodeScalarAlloc(alloc, text);
     defer alloc.free(decoded);
     try std.testing.expectEqualStrings(text, decoded);
@@ -229,13 +365,16 @@ test "decodeScalarAlloc leaves other ampersands as they are" {
 
 /// The names of the blocks fx adds to the conversation: the folder rules it
 /// delivers and their reminders (`scoped-rules-reminder`, D93), a changed
-/// runtime context (D94), and the short note an older fx saved for a named
-/// skill's turn (D95). Their writers take the names from here, so every
-/// carried block is escaped.
+/// runtime context (D94), the short note an older fx saved for a named
+/// skill's turn (D95), and a changed rule file's update or whole new copy
+/// (`project-rules-update`, `project-rules`, `global-rules`). Their writers
+/// take the names from here, so every carried block is escaped.
 pub const scoped_rules_tag = "scoped-rules";
 pub const context_update_tag = "fx-context-update";
 pub const skill_used_tag = "fx-skill-used";
-const carried_tags = [_][]const u8{ scoped_rules_tag, context_update_tag, skill_used_tag };
+pub const project_rules_tag = "project-rules";
+pub const global_rules_tag = "global-rules";
+const carried_tags = [_][]const u8{ scoped_rules_tag, context_update_tag, skill_used_tag, project_rules_tag, global_rules_tag };
 /// What a carried tag starts with in text fx escaped.
 const escaped_open = "&lt;";
 
@@ -344,4 +483,28 @@ test "unescapeCarried gives back what escaping changed and nothing else" {
     defer alloc.free(back);
     try std.testing.expectEqualStrings(original, back);
     try std.testing.expect(try unescapeCarried(alloc, "&lt;b> &lt;scoped-rule &lt;/ &lt;") == null);
+}
+
+test "formatModelAndDisplay returns null display when scalar matches plain and preserves literal entities outside Scalar" {
+    const alloc = std.testing.allocator;
+
+    const clean = try formatModelAndDisplay(alloc, "Path not found: {f}", .{scalar("plain/dir")});
+    defer clean.deinit(alloc);
+    try std.testing.expectEqualStrings("Path not found: plain/dir", clean.model);
+    try std.testing.expect(clean.display == null);
+
+    const quoted = try formatModelAndDisplay(alloc, "Path not found: {f} (literal &quot;)", .{scalar("nowhere\"dir")});
+    defer quoted.deinit(alloc);
+    try std.testing.expectEqualStrings("Path not found: nowhere&quot;dir (literal &quot;)", quoted.model);
+    try std.testing.expectEqualStrings("Path not found: nowhere\"dir (literal &quot;)", quoted.display.?);
+}
+
+test "FXC-2596: formatModelAndDisplay display writes control bytes as visible escapes and keeps quotes" {
+    const alloc = std.testing.allocator;
+
+    const texts = try formatModelAndDisplay(alloc, "Path {f}", .{scalar("a\x1b]0;x\x07\n\"b")});
+    defer texts.deinit(alloc);
+    try std.testing.expectEqualStrings("Path a&#x1b;]0;x&#x07;&#x0a;&quot;b", texts.model);
+    try std.testing.expectEqualStrings("Path a\\x1b]0;x\\x07\\x0a\"b", texts.display.?);
+    try std.testing.expect(std.mem.findScalar(u8, texts.display.?, 0x1b) == null);
 }

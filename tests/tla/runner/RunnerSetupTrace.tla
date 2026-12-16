@@ -32,7 +32,7 @@
 (*   ObsLoginBefore  the call whose first result came after the change,   *)
 (*                   or "any"                                              *)
 (*   ObsOutcomes     call -> each result in order: "local", "remote",      *)
-(*                   "isolated" (where it ran) or "refused"                *)
+(*                   "isolated" (where it ran), "refused", or "hung_up" (the terminal hung up at its question)                *)
 (*   ObsPrompts      copy questions opened                                 *)
 (*   ObsWrites       writes of the remote slot                             *)
 (*                                                                         *)
@@ -79,7 +79,9 @@ AnswerIs(a) ==
       [] OTHER -> accepts' = accepts /\ declined' = declined
 
 Ended(c) == st[c] \notin Terminal /\ st'[c] \in Terminal
-OutcomeOf(c) == IF st'[c] = "ran" THEN ran'[c] ELSE "refused"
+OutcomeOf(c) == IF st'[c] = "ran" THEN ran'[c]
+                ELSE IF st'[c] = "hung_up" THEN "hung_up"
+                ELSE "refused"
 
 TraceStep ==
     /\ \/ /\ \E c \in Calls : System(c)
