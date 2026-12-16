@@ -304,14 +304,14 @@ pub fn maskSecretsKeepingShownUrls(arena: std.mem.Allocator, text: []const u8) s
         // `API_KEY=https://...`, is masked with it, as `maskSecrets` masks
         // it. No secret value runs past a line break.
         const line_start = if (std.mem.findLastAny(u8, text[0..start], "\r\n")) |at| at + 1 else 0;
-        if (!host_hidden and text_utils.secretValueCovers(text[line_start..], start - line_start)) continue;
-        try out.appendSlice(arena, try text_utils.maskSecretsCutShort(arena, text[masked_from..start]));
+        if (text_utils.secretValueCovers(text[line_start..], start - line_start)) continue;
+        try out.appendSlice(arena, try maskText(arena, text[masked_from..start]));
         try out.appendSlice(arena, if (host_hidden) try shownHidingKeyHosts(arena, span) else span);
         masked_from = end;
         kept_any = true;
     }
-    if (!kept_any) return text_utils.maskSecretsCutShort(arena, text);
-    try out.appendSlice(arena, try text_utils.maskSecretsCutShort(arena, text[masked_from..]));
+    if (!kept_any) return maskText(arena, text);
+    try out.appendSlice(arena, try maskText(arena, text[masked_from..]));
     return out.items;
 }
 
@@ -338,14 +338,19 @@ pub fn hideUrlsWithKeyHosts(arena: std.mem.Allocator, text: []const u8) std.mem.
     return out.items;
 }
 
-/// `text_utils.maskSecretsCutShort` over `text` after `hideUrlsWithKeyHosts`,
-/// for text that a display shows, in memory that the caller owns and frees
-/// with `alloc`, which need not be an arena.
+/// `maskText` for text that a display shows, in memory that the caller owns
+/// and frees with `alloc`, which need not be an arena.
 pub fn maskForDisplayOwned(alloc: std.mem.Allocator, text: []const u8) std.mem.Allocator.Error![]u8 {
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    return alloc.dupe(u8, try text_utils.maskSecretsCutShort(arena, try hideUrlsWithKeyHosts(arena, text)));
+    return alloc.dupe(u8, try maskText(arena_state.allocator(), text));
+}
+
+/// `text_utils.maskSecretsCutShort` over `text` after `hideUrlsWithKeyHosts`,
+/// so a URL that is an assignment's value hides with it, key host or not.
+/// The result lives in `arena`, or is `text` itself.
+fn maskText(arena: std.mem.Allocator, text: []const u8) std.mem.Allocator.Error![]const u8 {
+    return text_utils.maskSecretsCutShort(arena, try hideUrlsWithKeyHosts(arena, text));
 }
 
 /// Whether a host in the URL `span` holds a key (`text_utils.hostHoldsKey`):
@@ -1562,6 +1567,26 @@ test "a URL whose host holds a key, whole or ended by a cut marker, shows as a r
     // key or end in dots included.
     for ([_][]const u8{ "https://docs.example.com/x", "https://akamai.example.com/x", "https://sk-docs.example.com/x", "https://a.example.com.../x", "https://ya29.docs.example.com/x" }) |url| {
         try std.testing.expectEqualStrings(url, try displayAlloc(arena, url));
+    }
+}
+
+test "a URL that is the value of a sensitive assignment is masked with it, also when it holds a key host" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    for ([_][]const u8{
+        "no such path: API_KEY=https://cred.example.com/abc123/https://api.sk-proj-abc.../x",
+        "no such path: PASSWORD=https://cred.example.com//AKIAIOSFODNN7EXAMPLE.example.com/x",
+        "no such path: API_KEY=https://api.sk-proj-abc.../x",
+    }) |text| {
+        const masked = try maskSecretsKeepingShownUrls(arena, text);
+        for ([_][]const u8{ "cred.example.com", "abc123", "sk-proj", "IOSFODNN7" }) |secret| {
+            if (std.mem.find(u8, masked, secret) != null) {
+                std.debug.print("\nmasked: {s}\n", .{masked});
+                return error.SecretShown;
+            }
+        }
+        try std.testing.expect(std.mem.startsWith(u8, masked, "no such path: "));
     }
 }
 
