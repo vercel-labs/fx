@@ -3938,6 +3938,120 @@ describe("effect-aware command permissions", () => {
     TIMEOUT,
   );
 
+  // A token count the reply did not report is left out of the trace, so a 0
+  // there is always a count the reply reported.
+  test.skipIf(!tmuxAvailable())(
+    "TUI trace leaves out token counts a call did not report and keeps a reported zero",
+    async () => {
+      const NO_USAGE_ID = "gen_01JC7P5XQ2M8VZ000000000011";
+      const ZERO_USAGE_ID = "gen_01JC7P5XQ2M8VZ000000000012";
+      const PARTIAL_USAGE_ID = "gen_01JC7P5XQ2M8VZ000000000013";
+      const answer = (text: string, generationId: string, usage?: object) =>
+        sse([
+          { type: "text-delta", id: "answer_1", delta: text },
+          {
+            type: "finish",
+            finishReason: { unified: "stop", raw: "stop" },
+            ...(usage === undefined ? {} : { usage }),
+            providerMetadata: { gateway: { generationId } },
+          },
+        ]);
+      const turns: Record<string, () => Response> = {
+        "Reply with no usage.": () => answer("NO_USAGE_OK", NO_USAGE_ID),
+        "Reply with zero usage.": () => answer("ZERO_USAGE_OK", ZERO_USAGE_ID, { inputTokens: { total: 0 }, outputTokens: { total: 0 } }),
+        "Reply with input usage only.": () => answer("PARTIAL_USAGE_OK", PARTIAL_USAGE_ID, { inputTokens: { total: 42 } }),
+        "Refuse this request.": () => new Response(
+          JSON.stringify({ error: { message: "Invalid input", type: "invalid_request_error" } }),
+          { status: 400, headers: { "content-type": "application/json" } },
+        ),
+        // The first words, then a reply that never ends.
+        "Start and wait.": () => heldSse(Promise.resolve(), [{ type: "text-delta", id: "answer_1", delta: "FIRST_WORDS_ARRIVED\n" }]),
+      };
+      // Each request carries the whole chat, so the newest prompt in it picks
+      // the reply.
+      const newestPrompt = (body: string) =>
+        Object.keys(turns).reduce((newest, prompt) => (body.lastIndexOf(prompt) > body.lastIndexOf(newest) ? prompt : newest));
+      const root = createIsolatedRoot();
+      const stderrPath = join(root.root, "trace-usage-stderr.log");
+      writeFileSync(stderrPath, "");
+      const gateway = startDynamicFakeGateway(
+        (body) => turns[newestPrompt(body)]!(),
+        { models: [{ id: MODEL, type: "language", tags: ["tool-use"] }] },
+      );
+      gateways.push(gateway);
+      activeSession = await TmuxSession.create({
+        cmd: shellQuote(FX_BIN),
+        cwd: root.workspace,
+        env: gatewayEnv(root, gateway, {
+          TMPDIR: root.root,
+          FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl,
+          FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+        }),
+        stderrPath,
+        width: 120,
+        height: 40,
+      });
+      await activeSession.waitForComposer(TIMEOUT);
+      for (const [prompt, reply] of [
+        ["Reply with no usage.", "NO_USAGE_OK"],
+        ["Reply with zero usage.", "ZERO_USAGE_OK"],
+        ["Reply with input usage only.", "PARTIAL_USAGE_OK"],
+      ]) {
+        await activeSession.sendText(prompt!);
+        await activeSession.waitForReplyAndTurnEnd(reply!, TIMEOUT);
+        await activeSession.waitForComposer(TIMEOUT);
+      }
+      await activeSession.sendText("Refuse this request.");
+      await activeSession.waitForText("The provider rejected this request", TIMEOUT);
+      await activeSession.waitForComposer(TIMEOUT);
+      await activeSession.sendText("Start and wait.");
+      await activeSession.waitForText("FIRST_WORDS_ARRIVED", TIMEOUT);
+      await activeSession.sendKeys("Escape");
+      await activeSession.waitForText("esc again to interrupt", TIMEOUT);
+      await activeSession.sendKeys("Escape");
+      await activeSession.waitForText("Cancelled", TIMEOUT);
+      await activeSession.waitForComposer(TIMEOUT);
+
+      await activeSession.sendText("/trace");
+      const report = await waitForNewTraceReport(root.root);
+
+      const calls = report.all("network_call").filter((call) => call.model === MODEL);
+      const byGeneration = (id: string) => {
+        const matching = calls.filter((call) => call.generation_id === id);
+        expect(matching).toHaveLength(1);
+        return matching[0]!;
+      };
+      const noUsage = byGeneration(NO_USAGE_ID);
+      expect(noUsage).not.toHaveProperty("input_tokens");
+      expect(noUsage).not.toHaveProperty("output_tokens");
+      expect(byGeneration(ZERO_USAGE_ID)).toMatchObject({ input_tokens: 0, output_tokens: 0 });
+      const partial = byGeneration(PARTIAL_USAGE_ID);
+      expect(partial.input_tokens).toBe(42);
+      expect(partial).not.toHaveProperty("output_tokens");
+      const refused = calls.filter((call) => call.status === 400);
+      const cancelled = calls.filter((call) => call.error === "Cancelled");
+      expect(refused).toHaveLength(1);
+      expect(cancelled).toHaveLength(1);
+      const failedRows = report.all("failed_network_call").filter((call) => call.model === MODEL);
+      const problemRows = report.problems("network_call").map((problem) => problem.call as Record<string, unknown>);
+      for (const failed of [refused[0]!, cancelled[0]!]) {
+        const sameCall = (row: Record<string, unknown>) => row.at_ms === failed.at_ms;
+        for (const row of [failed, failedRows.find(sameCall), problemRows.find(sameCall)]) {
+          expect(row).toBeDefined();
+          expect(row).not.toHaveProperty("input_tokens");
+          expect(row).not.toHaveProperty("output_tokens");
+        }
+      }
+
+      await activeSession.sendText("/quit");
+      expect(await activeSession.waitForSessionEnd()).toBe(true);
+      await activeSession.kill();
+      activeSession = null;
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+    },
+    TIMEOUT,
+  );
+
   test.skipIf(!tmuxAvailable())(
     "TUI trace carries the crash report fx saved when it last ended on an error",
     async () => {

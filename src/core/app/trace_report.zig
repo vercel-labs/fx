@@ -7582,6 +7582,38 @@ test "trace provider tool projection keeps the most recent bounded calls" {
     try std.testing.expectEqualStrings("newest", summaries[count - 1].call_id);
 }
 
+test "trace network rows keep only the token counts a call reported" {
+    diagnostics.resetForTest();
+    defer diagnostics.resetForTest();
+    var partial: diagnostics.NetworkCall = .{ .started_at_ms = 1_000, .status = 200, .input_tokens = 42 };
+    partial.setModel("provider/model-a");
+    diagnostics.recordNetworkCall(partial);
+    var cancelled: diagnostics.NetworkCall = .{ .started_at_ms = 2_000, .first_output_ms = 5 };
+    cancelled.setModel("provider/model-a");
+    cancelled.setError("Cancelled");
+    diagnostics.recordNetworkCall(cancelled);
+
+    const w = try TestWriter.create();
+    defer w.destroy();
+    try writeNetwork(&w.records, 0);
+    try writeNetworkProblems(&w.records, 0);
+    var trace = try w.trace();
+    defer trace.deinit();
+
+    const first = try trace.nth("network_call", 0);
+    try std.testing.expectEqual(@as(i64, 42), try testInt(first, "input_tokens"));
+    try expectAbsent(first, "output_tokens");
+    for ([_]std.json.ObjectMap{
+        try trace.nth("network_call", 1),
+        try trace.one("failed_network_call"),
+        try testObject(try trace.one("problem"), "call"),
+    }) |call| {
+        try std.testing.expectEqualStrings("Cancelled", try testString(call, "error"));
+        try expectAbsent(call, "input_tokens");
+        try expectAbsent(call, "output_tokens");
+    }
+}
+
 test "trace network calls keep web search counts, stop reasons, and schema diagnostics" {
     diagnostics.resetForTest();
     defer diagnostics.resetForTest();

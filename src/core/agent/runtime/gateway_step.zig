@@ -325,12 +325,16 @@ test "token counts reach the trace as reported: zero stays zero, unreported stay
         .usage = .{ .input_tokens = 1 << 40, .output_tokens = 7 },
     } } };
     const failed: agent_stream_provider.Result = .{ .failed = .{ .kind = .server_error, .http_status = .internal_server_error } };
-    for ([_]agent_stream_provider.Result{ unreported, zero, huge, failed }) |result| {
+    const partial: agent_stream_provider.Result = .{ .completed = .{ .completion = .{
+        .content = "d",
+        .usage = .{ .input_tokens = 42 },
+    } } };
+    for ([_]agent_stream_provider.Result{ unreported, zero, huge, failed, partial }) |result| {
         recordProviderResultMetric("test/model", "", 0, result, .{}, null, null, null);
     }
 
     var calls: [diagnostics.network_ring_capacity]diagnostics.NetworkCall = undefined;
-    try std.testing.expectEqual(@as(usize, 4), diagnostics.snapshotNetworkCalls(&calls));
+    try std.testing.expectEqual(@as(usize, 5), diagnostics.snapshotNetworkCalls(&calls));
     try std.testing.expectEqual(@as(?u32, null), calls[0].input_tokens);
     try std.testing.expectEqual(@as(?u32, null), calls[0].output_tokens);
     try std.testing.expectEqual(@as(?u32, 0), calls[1].input_tokens);
@@ -339,6 +343,59 @@ test "token counts reach the trace as reported: zero stays zero, unreported stay
     try std.testing.expectEqual(@as(?u32, 7), calls[2].output_tokens);
     try std.testing.expectEqual(@as(?u32, null), calls[3].input_tokens);
     try std.testing.expectEqual(@as(?u32, null), calls[3].output_tokens);
+    try std.testing.expectEqual(@as(?u32, 42), calls[4].input_tokens);
+    try std.testing.expectEqual(@as(?u32, null), calls[4].output_tokens);
+}
+
+test "a model call that ends in an error before its reply leaves token counts out of the trace" {
+    const Fake = struct {
+        err: anyerror,
+
+        fn stream(raw: ?*anyopaque, _: Allocator, request: agent_stream_provider.ModelRequest) !StreamResult {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            try request.admission.admit();
+            return self.err;
+        }
+
+        fn emit(_: *anyopaque, _: agent_stream_provider.Event) void {}
+    };
+    diagnostics.resetForTest();
+    defer diagnostics.resetForTest();
+    var cancel: std.atomic.Value(bool) = .init(false);
+    for ([_]anyerror{ error.ConnectionResetByPeer, error.TimeoutExpired, error.Cancelled }) |err| {
+        var fake: Fake = .{ .err = err };
+        var delivery = DeliveryCertainty.init();
+        var evidence: AttemptEvidence = .{};
+        try std.testing.expectError(err, streamModelCompletion(.{ .context = &fake, .stream_fn = Fake.stream }, std.testing.allocator, .{
+            .credential = .{ .direct = .{ .secret_bytes = "fixture-key", .source = .ai_gateway_api_key } },
+            .model = "fixture-model",
+            .retry_count = 1,
+            .messages = &.{},
+            .tool_choice = .auto,
+            .provider_options = .{},
+            .trace_ctx = .{},
+            .content_capture_limit = null,
+            .delivery = &delivery,
+            .attempt_evidence = &evidence,
+            .events = .{ .context = &fake, .emit_fn = Fake.emit },
+            .cancel_flag = &cancel,
+            .provider_attempt_owner = .agent,
+        }));
+    }
+
+    var calls: [diagnostics.network_ring_capacity]diagnostics.NetworkCall = undefined;
+    const call_count = diagnostics.snapshotNetworkCalls(&calls);
+    var kept: [diagnostics.failed_network_call_capacity]diagnostics.NetworkCall = undefined;
+    const kept_count = diagnostics.snapshotFailedNetworkCalls(&kept);
+    try std.testing.expectEqual(@as(usize, 3), call_count);
+    try std.testing.expectEqual(@as(usize, 3), kept_count);
+    for ([_][]const diagnostics.NetworkCall{ calls[0..call_count], kept[0..kept_count] }) |rows| {
+        for (rows) |call| {
+            try std.testing.expect(call.isError());
+            try std.testing.expectEqual(@as(?u32, null), call.input_tokens);
+            try std.testing.expectEqual(@as(?u32, null), call.output_tokens);
+        }
+    }
 }
 
 test "a reply's generation ID and served-by reach the trace only as valid text" {

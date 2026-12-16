@@ -1941,8 +1941,8 @@ fn normalizeGatewayCompletion(
         .content = try content.toOwnedSlice(alloc),
         .stop_reason = stop_reason,
         .usage = .{
-            .input_tokens = completion.usage.input_tokens orelse 0,
-            .output_tokens = completion.usage.output_tokens orelse 0,
+            .input_tokens = completion.usage.input_tokens,
+            .output_tokens = completion.usage.output_tokens,
             .web_search_requests = search_requests,
         },
     };
@@ -2310,6 +2310,26 @@ test "gateway worker adapter executes private exa backend with bounded payload" 
 
 test "gateway worker adapter executes private parallel backend with bounded payload" {
     try expectGatewayWorkerAdapterExecutes(parallel_search_backend_id);
+}
+
+test "gateway worker passes on only the token counts its reply reported" {
+    const cases = [_]struct { usage: shared_types.Usage, input_tokens: ?u64, output_tokens: ?u64 }{
+        .{ .usage = .{}, .input_tokens = null, .output_tokens = null },
+        .{ .usage = .{ .input_tokens = 0, .output_tokens = 0 }, .input_tokens = 0, .output_tokens = 0 },
+        .{ .usage = .{ .input_tokens = 42 }, .input_tokens = 42, .output_tokens = null },
+    };
+    for (cases) |case| {
+        var cancel_flag = std.atomic.Value(bool).init(false);
+        var response = try normalizeGatewayCompletion(std.testing.allocator, .{
+            .backend = perplexity_search_backend_id,
+            .query = "latest Zig release",
+            .cancel_flag = &cancel_flag,
+        }, .{ .content = "no search", .finish_reason = .stop, .usage = case.usage }, null, null);
+        defer response.deinit(std.testing.allocator);
+
+        try std.testing.expectEqual(case.input_tokens, response.usage.?.input_tokens);
+        try std.testing.expectEqual(case.output_tokens, response.usage.?.output_tokens);
+    }
 }
 
 test "gateway worker returns one bounded error for malformed provider result identity" {

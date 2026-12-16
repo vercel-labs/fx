@@ -111,11 +111,28 @@ pub const ResultItem = union(enum) {
     }
 };
 
+/// The usage a worker's reply reported. A token count the reply left out stays
+/// null, so the trace never shows it as a reported zero.
+pub const ReportedUsage = struct {
+    input_tokens: ?u64 = null,
+    output_tokens: ?u64 = null,
+    web_search_requests: u32 = 0,
+
+    /// The usage the session's totals add, which count a count left out as zero.
+    pub fn toolUsage(self: ReportedUsage) types.ToolUsage {
+        return .{
+            .input_tokens = self.input_tokens orelse 0,
+            .output_tokens = self.output_tokens orelse 0,
+            .web_search_requests = self.web_search_requests,
+        };
+    }
+};
+
 /// Provider output whose content and stop reason are owned by the caller.
 pub const ProviderResponse = struct {
     content: []const ResultItem = &.{},
     stop_reason: ?[]const u8 = null,
-    usage: ?types.ToolUsage = null,
+    usage: ?ReportedUsage = null,
 
     pub fn takeContent(self: *ProviderResponse) []const ResultItem {
         const content = self.content;
