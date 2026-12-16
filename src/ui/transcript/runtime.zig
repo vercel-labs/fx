@@ -1282,7 +1282,8 @@ fn lifecycleStartLine(
         else
             try mcp_tool_words.guess(scratch.allocator(), name, "");
         if (shown) |words| {
-            return alloc.print("● {s} {s}{s}\n", .{ tooling_presentation.mcp_using_label, words, ui_render.reset_style });
+            const line = try tooling_presentation.mcpCallLine(scratch.allocator(), .active, words);
+            return alloc.print("● {s} {s}{s}\n", .{ line.label, line.value, ui_render.reset_style });
         }
     };
     var label_buf: [512]u8 = undefined;
@@ -5914,6 +5915,7 @@ const PendingToolDetailStart = struct {
     /// other start clears it.
     streaming: bool = false,
     command_placement: ?types.CommandPlacement = null,
+    toolbox_entry: ?types.ToolboxEntryKind = null,
 
     fn deinit(self: *PendingToolDetailStart, alloc: Allocator) void {
         const tool_name = self.tool_name;
@@ -7128,6 +7130,7 @@ pub const TranscriptRuntime = struct {
                 started.own_arguments_json orelse started.arguments_json,
                 started.place_after_current_transcript,
                 started.command_placement,
+                started.toolbox_entry,
                 started.mcp_tool,
             ),
             .progress => |progress| self.applyProgressLifecycle(
@@ -7687,6 +7690,7 @@ pub const TranscriptRuntime = struct {
         arguments_json: ?[]const u8,
         place_after_current_transcript: bool,
         command_placement: ?types.CommandPlacement,
+        toolbox_entry: ?types.ToolboxEntryKind,
         mcp_tool: ?types.McpToolName,
     ) !?types.ToolActivityKind {
         if (!admitLifecycleStart(&self.notebook.lifecycle_state, id)) return null;
@@ -7728,6 +7732,7 @@ pub const TranscriptRuntime = struct {
                 );
                 defer detail_start.deinit(alloc);
                 detail_start.command_placement = command_placement;
+                detail_start.toolbox_entry = toolbox_entry;
                 const keeps_row = alias_record.cancellation_presentation == .tool_status;
                 if (keeps_row) try self.keepShownToolDetail(alloc, alias_record.entry_id, &detail_start);
                 try self.notebook.lifecycle_state.ensureRecordCapacity(alloc);
@@ -7781,6 +7786,7 @@ pub const TranscriptRuntime = struct {
             );
             defer detail_start.deinit(alloc);
             detail_start.command_placement = command_placement;
+            detail_start.toolbox_entry = toolbox_entry;
             const owned_tool_name = try alloc.dupe(u8, tool_name);
             errdefer alloc.free(owned_tool_name);
             const line = try self.nextLifecycleStartLine(alloc, record.*, tool_name, mcp_tool);
@@ -7820,6 +7826,7 @@ pub const TranscriptRuntime = struct {
         );
         defer detail_start.deinit(alloc);
         detail_start.command_placement = command_placement;
+        detail_start.toolbox_entry = toolbox_entry;
         const entry_id = try self.createToolActivity(
             alloc,
             id,
@@ -8630,6 +8637,7 @@ pub const TranscriptRuntime = struct {
             defer self.noteToolDetailChange(detail, detail_before);
             detail.created_at_ms = result.created_at_ms;
             detail.origin = .recorded;
+            detail.toolbox_entry = call.toolbox_entry orelse detail.toolbox_entry;
             detail.check_found_command_ended = check_found_command_ended;
             // The saved call keeps the path as the call named it; its result
             // names the file core resolved, as live.
@@ -8886,6 +8894,7 @@ pub const TranscriptRuntime = struct {
             if (pending.activity_kind) |kind| detail.activity_kind = kind;
             if (pending.command_placement) |placement| detail.command_placement = placement;
             detail.streaming = pending.streaming;
+            detail.toolbox_entry = pending.toolbox_entry;
             if (pending.arguments_json) |arguments_json| {
                 if (detail.arguments_json) |old| alloc.free(old);
                 detail.arguments_json = arguments_json;
@@ -8909,6 +8918,7 @@ pub const TranscriptRuntime = struct {
             .lifecycle_id = pending.lifecycle_id,
             .streaming = pending.streaming,
             .command_placement = pending.command_placement,
+            .toolbox_entry = pending.toolbox_entry,
         };
         derived.noteEntryId(&self.notebook, entry_id);
         if (search.index == self.notebook.tool_details.items.len) {

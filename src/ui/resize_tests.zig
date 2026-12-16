@@ -12084,7 +12084,7 @@ test "compact tool rows keep the failed search beside the third and fourth match
 }
 
 test "compact tool rows count parallel lookups before any of them finish" {
-    const lookup = CompactCall{ .tool = "toolbox", .kind = .open, .args = "{\"open\":\"monitor\"}", .progress = "● Opening monitor", .summary = "Opened monitor" };
+    const lookup = CompactCall{ .tool = "toolbox", .kind = .open, .args = "{\"open\":\"monitor\"}", .progress = "● Loading monitor tool", .summary = "Loaded monitor tool" };
     const search = CompactCall{ .tool = "toolbox", .kind = .read, .args = "{\"search\":\"monitor\"}", .progress = "● Searching skills and tools for monitor", .summary = "Searched skills and tools for monitor" };
     const web = CompactCall{ .tool = "exa_search", .kind = .read, .args = "{\"query\":\"help\"}", .progress = "● Searching help", .summary = "Searched help" };
     const history = CompactCall{ .tool = "read_tool_result", .kind = .read, .args = "{\"search\":[\"hello\"]}", .progress = "● Searching earlier conversation", .summary = "Searched earlier conversation" };

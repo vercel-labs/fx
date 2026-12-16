@@ -1402,6 +1402,8 @@ fn noteCallActivity(context: *Context, event: types.ToolLifecycleEvent) void {
                 .name = started.tool_name,
                 .arguments_json = started.arguments_json orelse "{}",
                 .mcp_tool = started.mcp_tool,
+                .toolbox_entry = started.toolbox_entry,
+                .mcp_server_hint = started.mcp_server_hint,
             };
             const target = resolveToolActionDisplayTarget(context, arena.allocator(), call) catch null;
             const label = describeToolAction(context, arena.allocator(), call, target, &.{}) catch started.tool_name;
