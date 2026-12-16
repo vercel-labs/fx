@@ -3652,11 +3652,15 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       held.send(calibration);
       await session.waitForText("Calibration bold line.", TIMEOUT);
       held.send(openRun);
-      // An open bold run waits for its close, so no raw marker or unstyled word shows.
-      // The screen settles once fx has shown all it will of the open run.
-      const plainOpen = await session.waitForStableScrollback((value) => value.includes("Streaming"), 5_000, 300);
+      // An open bold run renders its readable text in bold without exposing raw markers.
+      const plainOpen = await session.waitForStableScrollback((value) => value.includes("Streaming bold"), 5_000, 300);
       expect(plainOpen).not.toContain("**");
-      expect(plainOpen.split("\n").some((row) => row.includes("Streaming bold"))).toBe(false);
+      const escapedOpen = await session.captureFullScrollbackEscapes();
+      const openCalibrationRow =
+        escapedOpen.split("\n").find((row) => row.includes("Calibration")) ?? "";
+      const openStreamedRow =
+        escapedOpen.split("\n").find((row) => row.includes("Streaming")) ?? "";
+      expect(sgrBeforeBold(openStreamedRow)).toBe(sgrBeforeBold(openCalibrationRow));
 
       held.send(closedRun);
       await session.waitForText("Streaming bold words", 5_000);
@@ -3720,6 +3724,257 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       expect(rowsOf(streamed)).toEqual(rowsOf(onePiece));
     },
     TIMEOUT * 2,
+  );
+
+  test(
+    "TUI shows partial words and bold words on an open line without waiting for finish",
+    async () => {
+      const heldEvents = () => {
+        const encoder = new TextEncoder();
+        let controller: ReadableStreamDefaultController<Uint8Array> | undefined;
+        let closed = false;
+        const queued: string[] = [];
+        const enqueue = (frame: string) => {
+          if (closed) return;
+          if (!controller) {
+            queued.push(frame);
+            return;
+          }
+          controller.enqueue(encoder.encode(frame));
+        };
+        const response = new Response(
+          new ReadableStream<Uint8Array>({
+            start(value) {
+              controller = value;
+              for (const frame of queued.splice(0)) controller.enqueue(encoder.encode(frame));
+              if (closed) controller.close();
+            },
+            cancel() {
+              closed = true;
+            },
+          }),
+          { headers: { "content-type": "text/event-stream" } },
+        );
+        return {
+          response,
+          sendDelta(delta: string) {
+            enqueue(`data: ${JSON.stringify({ type: "text-delta", id: "answer_1", delta })}\n\n`);
+          },
+          sendTextEnd() {
+            enqueue(`data: ${JSON.stringify({ type: "text-end", id: "answer_1" })}\n\n`);
+          },
+          finish() {
+            enqueue(
+              `data: ${JSON.stringify({
+                type: "finish",
+                finishReason: { unified: "stop", raw: "stop" },
+                usage: { inputTokens: { total: 3 }, outputTokens: { total: 10 } },
+              })}\n\ndata: [DONE]\n\n`,
+            );
+            if (!closed) {
+              closed = true;
+              controller?.close();
+            }
+          },
+          dispose() {
+            if (!closed) {
+              closed = true;
+              try {
+                controller?.close();
+              } catch {}
+            }
+          },
+        };
+      };
+
+      const prompt = "Show live partial and bold words.";
+      const plainTen = "I will check the project files before running the tests.";
+      const boldTenRaw = "I will check the project files before running **the tests.**";
+      const boldTenPlain = "I will check the project files before running the tests.";
+      const fullReply = `reading\n\n${plainTen}\n\n${boldTenRaw}`;
+      const boldSgr = /\x1b\[(?:[0-9;]*;)?1(?:;[0-9;]*)?m/;
+      const sgrBefore = (row: string, needle: string) => {
+        const at = row.indexOf(needle);
+        return at < 0 ? "" : (row.slice(0, at).match(/(?:\x1b\[[0-9;]*m)+$/)?.[0] ?? "");
+      };
+      const summaryRow = /^\s*\d+(?:h\d+m\d+s|m\d+s|s) \(↑\d+(?:\.\d+)?k? ↓\d+(?:\.\d+)?k?\)\s*$/m;
+      const normalizeRows = (text: string) =>
+        text
+          .replace(/\b\d+(?:h\d+m\d+s|m\d+s|s)\b/g, "Ns")
+          .replace(/↑\d+(?:\.\d+)?k? ↓\d+(?:\.\d+)?k?/g, "↑N ↓N")
+          .split("\n")
+          .map((row) => row.trimEnd());
+      const replyRows = (text: string) =>
+        text
+          .split("\n")
+          .map((row) => row.trimEnd())
+          .filter((row) => !/Generating|Working|Thinking/.test(row));
+
+      root = realpathSync(mkdtempSync(join(tmpdir(), "fx-tui-open-words-")));
+      const workspacePath = join(root, "workspace");
+      mkdirSync(workspacePath, { recursive: true });
+      const workspace = realpathSync(workspacePath);
+
+      const startTurn = async (
+        tag: string,
+        width: number,
+        height: number,
+        replyFactory: () => Response,
+      ) => {
+        const home = join(root, `home-${tag}`);
+        const stderrPath = join(root, `stderr-${tag}.log`);
+        const tape = join(root, `frames-${tag}.fxtape`);
+        mkdirSync(join(home, ".fx"), { recursive: true });
+        writeFileSync(join(home, ".fx", "settings.json"), "{}");
+        const gw = startGateway(replyFactory);
+        gateway = gw;
+        const active = await TmuxSession.create({
+          cwd: workspace,
+          width,
+          height,
+          stderrPath,
+          env: {
+            HOME: home,
+            AI_GATEWAY_API_KEY: "fake-tui-open-words-key",
+            VERCEL_OIDC_TOKEN: undefined,
+            FX_AUTO_UPGRADE: "0",
+            FX_SOUND: "0",
+            FX_RECORD: tape,
+            FX_DEBUG_RECORD_SILENT_BANNER: "1",
+            FX_SYNC_UPDATES: "1",
+            FX_GATEWAY_BASE_URL: gw.baseUrl,
+            FX_GATEWAY_CHAT_URL: gw.chatUrl,
+            FX_TEST_GATEWAY_CHAT_URL: gw.chatUrl,
+            FX_MODEL: MODEL,
+          },
+        });
+        session = active;
+        await active.waitForComposer(TIMEOUT);
+        await active.sendText(prompt);
+        return { active, gw, stderrPath, tape };
+      };
+      const stopTurn = async (active: TmuxSession, gw: { stop(): void }) => {
+        await active.kill();
+        session = null;
+        gw.stop();
+        gateway = null;
+      };
+
+      for (const size of [
+        { label: "wide", width: 155, height: 79, resizeTo: { width: 80, height: 24 } },
+        { label: "narrow", width: 80, height: 24, resizeTo: { width: 155, height: 79 } },
+      ]) {
+        const held = heldEvents();
+        try {
+          const streamed = await startTurn(size.label, size.width, size.height, () => held.response);
+
+          // Partial word appears without waiting for a space, newline, or finish.
+          held.sendDelta("read");
+          const afterRead = await waitForScrollback(
+            streamed.active,
+            (value) => value.split("\n").some((line) => line.trimEnd() === "  read"),
+            `${size.label}: partial word 'read' while held open`,
+            5_000,
+          );
+          expect(afterRead).not.toContain("reading");
+
+          held.sendDelta("ing");
+          await waitForScrollback(
+            streamed.active,
+            (value) => value.split("\n").some((line) => line.trimEnd() === "  reading"),
+            `${size.label}: completed word 'reading' while held open`,
+            5_000,
+          );
+
+          // All ten plain words appear while held open.
+          held.sendDelta(`\n\n${plainTen}`);
+          await waitForScrollback(
+            streamed.active,
+            (value) => value.includes(plainTen),
+            `${size.label}: ten plain words while held open`,
+            5_000,
+          );
+
+          // All ten words with the last two bold appear while held open BEFORE text-end.
+          held.sendDelta(`\n\n${boldTenRaw}`);
+          const beforeTextEnd = await streamed.active.waitForStableScrollback(
+            (value) => value.split(boldTenPlain).length - 1 === 2,
+            5_000,
+            250,
+          );
+          expect(beforeTextEnd).not.toContain("**");
+          const beforeTextEndEscaped = await streamed.active.captureFullScrollbackEscapes();
+          const beforeBoldRows = beforeTextEndEscaped.split("\n").filter((row) => row.includes("the tests."));
+          expect(beforeBoldRows.length).toBe(2);
+          expect(sgrBefore(beforeBoldRows[1]!, "the tests.")).toMatch(boldSgr);
+
+          // The first paint of each paragraph must contain the entire delta.
+          const replay = bunSpawnFxSync(["replay", streamed.tape, "--frames"], { stdout: "pipe", stderr: "pipe" });
+          expect(replay.exitCode).toBe(0);
+          const screens = new TextDecoder().decode(replay.stdout).split(/^--- frame \d+ .*$/m);
+          for (const count of [1, 2]) {
+            const first = screens.find((screen) => screen.split("I will").length - 1 === count);
+            expect(first?.split(plainTen).length).toBe(count + 1);
+          }
+
+          // A separate text-end keeps the content unchanged and adds no extra paragraph.
+          held.sendTextEnd();
+          const afterTextEnd = await streamed.active.waitForStableScrollback(
+            (value) => value.split(boldTenPlain).length - 1 === 2,
+            5_000,
+            250,
+          );
+          expect(afterTextEnd).not.toContain("**");
+          expect(replyRows(afterTextEnd)).toEqual(replyRows(beforeTextEnd));
+          const afterTextEndEscaped = await streamed.active.captureFullScrollbackEscapes();
+          const afterBoldRows = afterTextEndEscaped.split("\n").filter((row) => row.includes("the tests."));
+          expect(afterBoldRows).toEqual(beforeBoldRows);
+
+          held.finish();
+          await waitForScrollback(
+            streamed.active,
+            (value) => summaryRow.test(value),
+            `${size.label}: turn summary after finish`,
+          );
+
+          // Resize after finish and compare text and bold styling against single delivery.
+          await streamed.active.resizeWindow(size.resizeTo.width, size.resizeTo.height);
+          const resizedPlain = await streamed.active.waitForStableScrollback(
+            (value) => value.includes("reading") && summaryRow.test(value),
+            5_000,
+            250,
+          );
+          const resizedEscaped = await streamed.active.captureFullScrollbackEscapes();
+          expect(readFileSync(streamed.stderrPath, "utf8")).toBe("");
+          await stopTurn(streamed.active, streamed.gw);
+
+          const single = await startTurn(
+            `single-${size.label}`,
+            size.resizeTo.width,
+            size.resizeTo.height,
+            () => fakeGatewayFinalText(fullReply),
+          );
+          await waitForScrollback(
+            single.active,
+            (value) => value.includes("reading") && summaryRow.test(value),
+            `${size.label}: single delivery summary`,
+          );
+          const singlePlain = await single.active.captureFullScrollback();
+          const singleEscaped = await single.active.captureFullScrollbackEscapes();
+          expect(normalizeRows(resizedPlain)).toEqual(normalizeRows(singlePlain));
+
+          const resizedBoldRow = resizedEscaped.split("\n").filter((row) => row.includes("the tests.")).at(-1) ?? "";
+          const singleBoldRow = singleEscaped.split("\n").filter((row) => row.includes("the tests.")).at(-1) ?? "";
+          expect(sgrBefore(resizedBoldRow, "the tests.")).toMatch(boldSgr);
+          expect(sgrBefore(resizedBoldRow, "the tests.")).toBe(sgrBefore(singleBoldRow, "the tests."));
+
+          await stopTurn(single.active, single.gw);
+        } finally {
+          held.dispose();
+        }
+      }
+    },
+    TIMEOUT * 3,
   );
 
   // A GFM row holds no newline, so models break a cell's line with `<br>`,

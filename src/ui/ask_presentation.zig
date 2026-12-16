@@ -661,6 +661,7 @@ pub const Runtime = struct {
                 .frame_presentation = if (no_color) .neutral else .styled,
                 .layout = layout,
                 .notebook = .{ .transcript_release = .{ .policy = .append_only } },
+                .tail_last_line = .open,
                 .keeps_held_screen = true,
             },
             .no_color = no_color,
@@ -732,6 +733,7 @@ pub const Runtime = struct {
             .code_block = pushCodeBlock,
             .thematic_rule = pushThematicRule,
             .assistant_tail = pushAssistantTail,
+            .open_line_preview = .decided,
         };
     }
 
@@ -3498,6 +3500,7 @@ test "ask presentation maps closed TestPty EIO to TerminalHungUp and keeps open-
                 .hint_row = 12,
             }),
             .notebook = .{ .transcript_release = .{ .policy = .append_only } },
+            .tail_last_line = .open,
         },
         .no_color = true,
     };

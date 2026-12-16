@@ -1363,6 +1363,7 @@ fn prepareTranscriptSourceInternal(
             .capture_provenance = capture_provenance,
             .entry_actions = entry_actions,
             .tail = self.assistant_tail.items,
+            .tail_last_line = self.tail_last_line,
         };
         var resumable_options = render_options;
         resumable_options.resume_from = plan.resume_from;
