@@ -67,10 +67,13 @@
 //!   `images`: the first 3 as {`media_type`, `path` (masked)}};
 //!   `project_context` {`enabled`, `loaded`, `bytes`}; `fx_trace`, whether
 //!   `FX_TRACE` is on; `trace_log` (masked), the debug log path; `stream`
-//!   {`active`, `chunks`, `reads`, `lists`, `writes`, `edits`, `commands`,
-//!   `subagents`, `last_activity`}; `terminal` {`cols`, `rows`}; `metrics`
-//!   {`ansi_bytes`, `full_redraws`, `debounced_resizes`, `footer_updates`,
-//!   `stream_chunks`}.
+//!   {`active`, `chunks` (the pieces the current reply streamed to the
+//!   screen: text, tables, code blocks, rules, and tool activities), `reads`,
+//!   `lists`, `writes`, `edits`, `commands`, `subagents`, `last_activity`};
+//!   `terminal` {`cols`, `rows`}; `metrics` {`ansi_bytes`, `full_redraws`,
+//!   `debounced_resizes`, `footer_updates` (footer rows the screen wrote: all
+//!   of a full repaint, and each one a frame changed), `stream_chunks` (the
+//!   reply pieces the screen got in this process)}.
 //! - `problems`: `count`, then that many `problem` records, each with a `kind`:
 //!   `active_turn` {`processing`, `stream_active`, `queued`}: the trace was
 //!   taken during a turn, so it may be partial; `interrupted_turn`
@@ -132,7 +135,8 @@
 //! - `interrupted_turn`, only when the last turn was interrupted by the user:
 //!   `in_flight_tool`, `in_flight_args` (masked, the first 1200 bytes),
 //!   `in_flight_args_bytes`, and `completed_tools`, a list of names. A
-//!   `web_fetch` call has no `in_flight_args` or `in_flight_args_bytes`.
+//!   `web_fetch` call, and a toolbox run that may hold its URL, has no
+//!   `in_flight_args` or `in_flight_args_bytes`.
 //! - `session_title`: `setting`, `title` (masked; left out when there is
 //!   none), and `generation` {`status`, `session`, `model`, `reason`,
 //!   `detail`, `elapsed_ms`}.
@@ -296,7 +300,8 @@
 //!   rejected, masked), `args` (masked), `args_bytes`, `args_omitted_bytes`; a call that succeeded has `result_preview` (masked,
 //!   its first useful line, at most 180 bytes) and `result_bytes`, and any
 //!   other call has `result` (masked), `result_bytes`, and
-//!   `result_omitted_bytes`. A `web_fetch` call has no arguments or result.
+//!   `result_omitted_bytes`. A `web_fetch` call, and a toolbox run that may
+//!   hold its URL, has no arguments or result.
 //!   A call has `call_id`, the provider's ID for it, which the call's records
 //!   in the session's `log.jsonl` also carry, when the provider gave one. A
 //!   call that did not succeed has `failure_kept` (true) when the trace also
@@ -317,8 +322,8 @@
 //!   `result_bytes`. Each keeps up to 8 KiB of its value: a longer value keeps
 //!   its first bytes in `args` or `result` and its last bytes in `args_tail`
 //!   or `result_tail` (masked), and counts the bytes between them in
-//!   `args_omitted_bytes` or `result_omitted_bytes`. A `web_fetch` call has no
-//!   arguments or result.
+//!   `args_omitted_bytes` or `result_omitted_bytes`. A `web_fetch` call, and a
+//!   toolbox run that may hold its URL, has no arguments or result.
 //! - `permissions`: `grants`; then a `permission_grant` per grant: `tool`,
 //!   `target` (masked). A report whose authority lock another thread held
 //!   writes `status` (`unavailable`) and `reason` (`lock_busy`) in place of
@@ -426,7 +431,12 @@
 //! - `renderer_events`: `retained`, `capacity`, `overwritten_before`; then a
 //!   `renderer_event` per event: `at`, `sequence`, `kind`, `detail` (masked),
 //!   `truncated`. These are internal rendering decisions, not what the
-//!   terminal showed.
+//!   terminal showed, except `surface` events: each names the surface on top
+//!   of the footer, the one the keys go to, when a frame changed it, as
+//!   `surface=<name> was=<name> cols=<n> rows=<n>`. A name is `composer`,
+//!   `full_transcript`, `file_approval`, `approval`, `question`,
+//!   `wait_card`, `compact_command`, or a picker, such as `models`, `slash`,
+//!   or `file`. They never hold keys or text the person typed.
 //! - `transcript`: `entries` in the transcript and `emitted`; then a
 //!   `transcript_entry` per entry that has text: `at`, `kind` (`raw`, `user`,
 //!   `assistant`, `assistant_table`, `assistant_code_block`,
@@ -2161,7 +2171,7 @@ noinline fn writeCompactionEventFields(r: *Records, event: *const diagnostics.Co
 fn lastInterruptedTurn(items: []const types.HistoryTurn) ?types.InterruptedHistoryTurn {
     if (items.len == 0) return null;
     return switch (items[items.len - 1]) {
-        .interrupted => |entry| entry,
+        .interrupted => |entry| if (entry.steering_handoff) null else entry,
         else => null,
     };
 }
@@ -2171,8 +2181,9 @@ fn writeInterruptedTurn(r: *Records, history: []const types.HistoryTurn) !void {
     try r.begin("interrupted_turn");
     if (entry.tool_call) |call| {
         try r.text("in_flight_tool", traceToolDisplayName(call.name));
-        // A web_fetch call keeps no arguments, as a finished one keeps none.
-        if (call.arguments_json.len > 0 and !diagnostics.omitsToolPayloads(call.name)) {
+        // A call that may hold a fetch's URL keeps no arguments, as a
+        // finished one keeps none.
+        if (call.arguments_json.len > 0 and !diagnostics.omitsToolPayloads(call.name, call.arguments_json)) {
             try r.maskedTool("in_flight_args", call.arguments_json[0..text_utils.secretSafePrefixLen(call.arguments_json, tool_args_max_bytes)]);
             try r.number("in_flight_args_bytes", call.arguments_json.len);
         }
@@ -4186,12 +4197,71 @@ const partial_trace_suffix = ".partial";
 /// writes, so a trace that a closed fx left is removed, and one that runs now is not.
 const stale_partial_trace_age_ms: i64 = 10 * 60 * 1000;
 
-/// Writes `contents` to a new private `fx-trace-<UTC time>-<random>.jsonl.partial` in the temp folder. The caller
-/// publishes it with `publishTrace` or removes it with `discardTrace`.
+/// Writes `contents` to a new private `fx-trace-<UTC time>-<random>.jsonl.partial` in the temp folder, or in fx's own
+/// `traces` folder when fx cannot write the temp folder (`writeTraceFallingBack`). The caller publishes it with
+/// `publishTrace` or removes it with `discardTrace`.
 pub fn writeTrace(alloc: std.mem.Allocator, contents: []const u8) !WrittenTrace {
-    const tmp_dir = io_mod.getenv("TMPDIR") orelse "/tmp";
-    return writeTraceIn(alloc, std.mem.trimEnd(u8, tmp_dir, "/"), contents);
+    const root = profile_paths.activeRoot(alloc, io_mod.getenv("HOME")) catch null;
+    defer if (root) |path| alloc.free(path);
+    return writeTraceFallingBack(alloc, traceFolder(), root, contents);
 }
+
+/// `writeTraceIn` in `folder`. A folder fx cannot write does not stop the trace: fx writes it in its own private
+/// `traces` folder in `fallback_root` (`~/.fx` or `$FX_HOME`) instead, created when missing, and the notice names
+/// where it went. Only when both fail does the error reach the person, as `folder`'s, the folder they can fix.
+fn writeTraceFallingBack(alloc: std.mem.Allocator, folder: []const u8, fallback_root: ?[]const u8, contents: []const u8) !WrittenTrace {
+    return writeTraceIn(alloc, folder, contents) catch |err| {
+        if (err == error.Canceled) return err;
+        const root = fallback_root orelse return err;
+        const fallback = try std.Io.Dir.path.join(alloc, &.{ root, "traces" });
+        defer alloc.free(fallback);
+        if (std.mem.eql(u8, fallback, folder)) return err;
+        openFallbackTraceFolder(root) catch |fallback_err| {
+            debug_trace.logf("core", "trace temp folder failed err={s}; no fallback folder err={s}", .{ @errorName(err), @errorName(fallback_err) });
+            return err;
+        };
+        debug_trace.logf("core", "trace temp folder failed err={s}; writing in fx's traces folder", .{@errorName(err)});
+        return writeTraceIn(alloc, fallback, contents) catch |fallback_err| {
+            if (fallback_err == error.Canceled) return fallback_err;
+            debug_trace.logf("core", "trace fallback folder failed err={s}", .{@errorName(fallback_err)});
+            return err;
+        };
+    };
+}
+
+/// Makes `<root>/traces` a private folder, real and not a symlink, as fx keeps its own folders.
+fn openFallbackTraceFolder(root: []const u8) !void {
+    // Iterable, so the folder's creation can be synced through this handle (`io_mod.syncVerifiedDir`).
+    var root_dir = try std.Io.Dir.openDirAbsolute(io_mod.getIo(), root, .{ .iterate = true });
+    defer root_dir.close(io_mod.getIo());
+    var traces = try io_mod.openOrCreateVerifiedPrivateDirFromDir(root_dir, "traces");
+    traces.close();
+}
+
+/// The folder `writeTrace` writes in: `TMPDIR` without a trailing slash, or `/tmp`.
+pub fn traceFolder() []const u8 {
+    const tmp_dir = io_mod.getenv("TMPDIR") orelse "/tmp";
+    return std.mem.trimEnd(u8, tmp_dir, "/");
+}
+
+/// Why a trace could not be written, as `/trace` names it.
+pub const WriteFailure = enum {
+    missing_folder,
+    not_folder,
+    no_permission,
+    disk_full,
+    other,
+
+    pub fn of(err: anyerror) WriteFailure {
+        return switch (err) {
+            error.FileNotFound => .missing_folder,
+            error.NotDir => .not_folder,
+            error.AccessDenied, error.PermissionDenied, error.ReadOnlyFileSystem => .no_permission,
+            error.NoSpaceLeft, error.DiskQuota => .disk_full,
+            else => .other,
+        };
+    }
+};
 
 /// `writeTrace` in folder `dir`, an absolute path with no trailing slash. It first removes the `.partial` traces in
 /// `dir` that a closed fx left, which fails the write only when shutdown cancelled the job: then it writes nothing.
@@ -7540,6 +7610,43 @@ test "trace web_fetch calls carry no URL or result" {
     }
 }
 
+test "trace toolbox runs of web_fetch carry no URL or result, refused, padded, nested, or unreadable" {
+    diagnostics.resetForTest();
+    defer diagnostics.resetForTest();
+    const runs = [_][]const u8{
+        "{\"run\":\"web_fetch\",\"arguments\":{\"url\":\"https://TRACE_USERONLY@secret-trace-domain.example.com/private\"},\"note\":1}",
+        "{\"run\":\" web_fetch \",\"arguments\":{\"url\":\"https://TRACE_USERONLY@secret-trace-domain.example.com/private\"}}",
+        "{\"run\":\"toolbox\",\"arguments\":{\"run\":\"web_fetch\",\"arguments\":{\"url\":\"https://TRACE_USERONLY@secret-trace-domain.example.com/private\"}}}",
+        "{\"run\":\"web_fetch\",\"arguments\":{\"url\":\"https://TRACE_USERONLY@secret-trace-domain.example.com/private\"}",
+    };
+    for (runs) |arguments_json| {
+        diagnostics.recordToolCallResult(.{
+            .name = "toolbox",
+            .arguments_json = arguments_json,
+            .model_output = "FETCHED_PAGE_SECRET_RAW",
+            .outcome = .tool_failed,
+            .started_at_ms = io_mod.milliTimestamp(),
+        });
+        // A metric recorded whole is held to the same rule.
+        var call: diagnostics.ToolCallMetric = .{ .started_at_ms = 4000, .duration_ms = 3, .outcome = .succeeded };
+        call.setName("toolbox");
+        call.setArgs(arguments_json);
+        call.setResult("FETCHED_PAGE_SECRET_RAW");
+        diagnostics.recordToolCall(call);
+    }
+
+    const w = try TestWriter.create();
+    defer w.destroy();
+    try writeToolCalls(&w.records, &.{}, null, 0);
+    try writeToolProblems(&w.records, 0);
+    var trace = try w.trace();
+    defer trace.deinit();
+    try std.testing.expectEqual(runs.len * 2, trace.count("tool_call"));
+    for ([_][]const u8{ "secret-trace-domain", "TRACE_USERONLY", "FETCHED_PAGE_SECRET_RAW" }) |secret| {
+        try expectNotIn(w.out.written(), secret);
+    }
+}
+
 test "trace web search calls hide provider names and payloads" {
     diagnostics.resetForTest();
     defer diagnostics.resetForTest();
@@ -8761,6 +8868,18 @@ test "trace failed calls and in-flight arguments mask a secret that a line break
     try expectNotIn(w.out.written(), "AAAA");
 }
 
+test "a steering handoff is not an interrupted turn problem in the trace" {
+    const history = [_]types.HistoryTurn{.{ .interrupted = .{
+        .user = .{ .text = @constCast("start") },
+        .steering_handoff = true,
+    } }};
+    const w = try TestWriter.create();
+    defer w.destroy();
+    try writeInterruptedTurn(&w.records, &history);
+    try writeInterruptedTurnProblem(&w.records, &history);
+    try std.testing.expectEqual(@as(usize, 0), w.out.written().len);
+}
+
 test "trace interrupted turn keeps the in-flight tool and masks its arguments" {
     var args_buf: [tool_args_max_bytes + 40]u8 = @splat('x');
     const secret = "{\"command\":\"PASSWORD=abcdefghijklmnop make\",\"pad\":\"";
@@ -8820,6 +8939,43 @@ test "trace interrupted web_fetch call carries no URL, as a finished web_fetch c
         try expectAbsent(record, "in_flight_args");
         try expectAbsent(record, "in_flight_args_bytes");
     }
+}
+
+test "trace interrupted toolbox run of web_fetch carries no URL, as an interrupted web_fetch call carries none" {
+    const runs = [_][]const u8{
+        "{\"run\":\"web_fetch\",\"arguments\":{\"url\":\"https://tok_test_R1@secret-trace-domain.example.com/p\"},\"note\":1}",
+        "{\"run\":\"toolbox\",\"arguments\":\"{\\\"run\\\":\\\"web_fetch\\\",\\\"arguments\\\":{\\\"url\\\":\\\"https://tok_test_R2@secret-trace-domain.example.com/p\\\"}}\"}",
+        "{\"run\":\"web_fetch\",\"arguments\":{\"url\":\"https://tok_test_R3@secret-trace-domain.example.com/p",
+    };
+    for (runs) |arguments_json| {
+        const history = [_]types.HistoryTurn{.{ .interrupted = .{
+            .user = .{ .text = @constCast("go") },
+            .tool_call = .{ .id = "call_1", .name = "toolbox", .arguments_json = arguments_json },
+            .completed_tool_names = &.{},
+        } }};
+        const w = try TestWriter.create();
+        defer w.destroy();
+        try writeInterruptedTurn(&w.records, &history);
+        var trace = try w.trace();
+        defer trace.deinit();
+        try expectNotIn(w.out.written(), "tok_test_");
+        try expectNotIn(w.out.written(), "secret-trace-domain");
+        const record = try trace.one("interrupted_turn");
+        try expectAbsent(record, "in_flight_args");
+        try expectAbsent(record, "in_flight_args_bytes");
+    }
+    // A toolbox open keeps its arguments.
+    const history = [_]types.HistoryTurn{.{ .interrupted = .{
+        .user = .{ .text = @constCast("go") },
+        .tool_call = .{ .id = "call_2", .name = "toolbox", .arguments_json = "{\"open\":\"zig\"}" },
+        .completed_tool_names = &.{},
+    } }};
+    const w = try TestWriter.create();
+    defer w.destroy();
+    try writeInterruptedTurn(&w.records, &history);
+    var trace = try w.trace();
+    defer trace.deinit();
+    try std.testing.expectEqualStrings("{\"open\":\"zig\"}", try testString(try trace.one("interrupted_turn"), "in_flight_args"));
 }
 
 test "a report does not say an MCP server is signed out before fx has read the saved logins" {
@@ -9591,6 +9747,67 @@ test "trace review and setup records stay valid JSON lines for fuzzed text" {
 
 test "every saved input of the trace_review_records fuzz target starts with the length of the bytes it holds, within its buffer" {
     try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").trace_review_records, trace_review_records_buffer_bytes);
+}
+
+test "a trace write names a missing temp folder and a file in its place" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(dir);
+    const missing = try alloc.print("{s}/missing", .{dir});
+    defer alloc.free(missing);
+    (try tmp.dir.createFile(io_mod.getIo(), "a-file", .{})).close(io_mod.getIo());
+    const file = try alloc.print("{s}/a-file", .{dir});
+    defer alloc.free(file);
+
+    const cases = [_]struct { folder: []const u8, reason: WriteFailure }{
+        .{ .folder = missing, .reason = .missing_folder },
+        .{ .folder = file, .reason = .not_folder },
+    };
+    for (cases) |case| {
+        if (writeTraceIn(alloc, case.folder, "{}\n")) |written| {
+            var owned = written;
+            discardTrace(&owned);
+            owned.deinit(alloc);
+            return error.TestUnexpectedResult;
+        } else |err| try std.testing.expectEqual(case.reason, WriteFailure.of(err));
+    }
+    try std.testing.expectEqual(WriteFailure.no_permission, WriteFailure.of(error.AccessDenied));
+    try std.testing.expectEqual(WriteFailure.disk_full, WriteFailure.of(error.NoSpaceLeft));
+    try std.testing.expectEqual(WriteFailure.other, WriteFailure.of(error.InputOutput));
+}
+
+test "a trace that cannot use the temp folder goes to fx's traces folder, and names the temp folder when both fail" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(dir);
+    const missing = try alloc.print("{s}/missing", .{dir});
+    defer alloc.free(missing);
+    try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx");
+    try tmp.dir.createDirPath(io_mod.getIo(), "blocked/.fx");
+    (try tmp.dir.createFile(io_mod.getIo(), "blocked/.fx/traces", .{})).close(io_mod.getIo());
+    const root = try alloc.print("{s}/home/.fx", .{dir});
+    defer alloc.free(root);
+    const blocked_root = try alloc.print("{s}/blocked/.fx", .{dir});
+    defer alloc.free(blocked_root);
+
+    // The temp folder is missing, so the trace goes to a new private traces folder in fx's own folder.
+    var written = try writeTraceFallingBack(alloc, missing, root, "{}\n");
+    defer written.deinit(alloc);
+    const traces = try alloc.print("{s}/traces/", .{root});
+    defer alloc.free(traces);
+    try expectStartsWith(written.final_path, traces);
+    try publishTrace(&written);
+    const stat = try std.Io.Dir.cwd().statFile(io_mod.getIo(), traces, .{});
+    try std.testing.expectEqual(std.Io.File.Kind.directory, stat.kind);
+    if (builtin.target.os.tag != .windows) try std.testing.expectEqual(@as(u32, 0o700), @as(u32, @intCast(stat.permissions.toMode() & 0o777)));
+
+    // With fx's traces folder blocked too, or no folder of fx's own, the error is the temp folder's.
+    try std.testing.expectError(error.FileNotFound, writeTraceFallingBack(alloc, missing, blocked_root, "{}\n"));
+    try std.testing.expectError(error.FileNotFound, writeTraceFallingBack(alloc, missing, null, "{}\n"));
 }
 
 test "trace log tail leaves out a line its read starts inside" {
