@@ -1996,11 +1996,9 @@ test("a prompt's own signal still cancels its turn after its agent closed, thoug
   try {
     await assert.rejects(session.cancel(), /agent is closed/);
     controller.abort();
-    // The held step ends only on a cancel, so a lost cancel shows as no outcome.
-    let timer;
-    const outcome = await Promise.race([running.result, new Promise((resolve) => { timer = setTimeout(() => resolve(null), 5000); })]);
-    clearTimeout(timer);
-    assert.equal(outcome?.stopReason, "cancelled", "the prompt's signal cancelled its turn after the close");
+    // The held step ends only on a cancel: a lost one holds the turn until
+    // the runner's time limit fails the test.
+    assert.equal((await running.result).stopReason, "cancelled", "the prompt's signal cancelled its turn after the close");
   } finally {
     held.release();
     await closing;
