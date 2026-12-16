@@ -260,9 +260,11 @@ pub const Index = struct {
     }
 };
 
-/// Reads an index. Anything but a version 2 object with valid, unique keys,
-/// and a `last` that is one of them, is `error.InvalidLoginIndex`. The caller
-/// owns the result.
+/// Reads an index. An object of a later version is
+/// `error.NewerLoginIndex`, which a newer fx wrote and this one must not
+/// rewrite (R3.5). Anything else but a version 2 object with valid, unique
+/// keys, and a `last` that is one of them, is `error.InvalidLoginIndex`. The
+/// caller owns the result.
 pub fn parseIndex(alloc: Allocator, bytes: []const u8) !Index {
     if (bytes.len > max_index_bytes) return error.InvalidLoginIndex;
     var parsed = std.json.parseFromSlice(std.json.Value, alloc, bytes, .{}) catch |err| switch (err) {
@@ -273,6 +275,7 @@ pub fn parseIndex(alloc: Allocator, bytes: []const u8) !Index {
     if (parsed.value != .object) return error.InvalidLoginIndex;
     const object = parsed.value.object;
     const version = object.get("version") orelse return error.InvalidLoginIndex;
+    if (version == .integer and version.integer > index_version) return error.NewerLoginIndex;
     if (version != .integer or version.integer != index_version) return error.InvalidLoginIndex;
     const keys = object.get("keys") orelse return error.InvalidLoginIndex;
     if (keys != .array or keys.array.items.len > max_index_keys) return error.InvalidLoginIndex;
@@ -379,9 +382,18 @@ test "an index refuses another version, a bad or repeated key, and a last key it
         "{\"version\":2,\"keys\":{}}",
         "[]",
         "not json",
+        "",
     }) |bytes| {
         try std.testing.expectError(error.InvalidLoginIndex, parseIndex(alloc, bytes));
     }
+}
+
+test "an index of a later version is a newer fx's, apart from one that is only bad" {
+    const alloc = std.testing.allocator;
+    try std.testing.expectError(error.NewerLoginIndex, parseIndex(alloc, "{\"version\":3,\"last\":null,\"keys\":[]}"));
+    try std.testing.expectError(error.NewerLoginIndex, parseIndex(alloc, "{\"version\":99,\"keys\":\"any shape\"}"));
+    try std.testing.expectError(error.InvalidLoginIndex, parseIndex(alloc, "{\"version\":\"3\",\"last\":null,\"keys\":[]}"));
+    try std.testing.expectError(error.InvalidLoginIndex, parseIndex(alloc, "{\"version\":2.5,\"last\":null,\"keys\":[]}"));
 }
 
 fn fuzzParseIndex(_: void, smith: *std.testing.Smith) anyerror!void {
@@ -389,7 +401,7 @@ fn fuzzParseIndex(_: void, smith: *std.testing.Smith) anyerror!void {
     var buffer: [4096]u8 = undefined;
     const len: usize = @intCast(smith.slice(&buffer));
     var index = parseIndex(alloc, buffer[0..len]) catch |err| switch (err) {
-        error.InvalidLoginIndex => return,
+        error.InvalidLoginIndex, error.NewerLoginIndex => return,
         else => return err,
     };
     defer index.deinit(alloc);

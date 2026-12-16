@@ -679,6 +679,12 @@ pub fn preparationFailureText(alloc: Allocator, provider: model_provider.Provide
     if (err == error.ConfiguredProviderChanged or err == error.ConfiguredProviderRemoved) return alloc.print("{s}: {s}", .{ label, preparationFailureNotice(err).? });
     const failure = classifyCredentialFailure(provider_catalog.find(provider).login_source, err);
     const normalized = preparationError(failure) orelse return alloc.print("{s} requires a new sign-in.", .{label});
+    // A login index that fx leaves as it is says which file and what to do,
+    // which only a look at the file can tell.
+    if (normalized == error.CredentialStorageUnavailable and failure.source == .fx_login) {
+        var buffer: [store_file.fix_text_bytes]u8 = undefined;
+        if (oauth_session.loginIndexRefusalText(&buffer)) |why| return alloc.print("{s}: {s}", .{ label, why });
+    }
     return alloc.print("{s}: {s}", .{ label, preparationFailureNotice(normalized).? });
 }
 

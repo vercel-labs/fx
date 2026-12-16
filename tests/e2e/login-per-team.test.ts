@@ -411,18 +411,25 @@ type StoredLogin = {
 function storedLogins(world: World): StoredLogin[] {
   const fx = join(world.home, ".fx");
   const logins: StoredLogin[] = [];
-  const read = (file: string) => JSON.parse(readFileSync(join(fx, file), "utf8"));
+  // A file fx cannot parse, such as an empty old record, reads as null.
+  const read = (file: string): any => {
+    try {
+      return JSON.parse(readFileSync(join(fx, file), "utf8"));
+    } catch {
+      return null;
+    }
+  };
   if (existsSync(join(fx, "auth.json"))) logins.push({ file: "auth.json", ...read("auth.json") });
   const index = existsSync(join(fx, "logins.json")) ? read("logins.json") : null;
-  const listed = new Set<string>(index?.keys ?? []);
+  const listed = new Set<string>(Array.isArray(index?.keys) ? index.keys : []);
   if (!existsSync(join(fx, "logins")) || !statSync(join(fx, "logins")).isDirectory()) return logins;
   for (const name of readdirSync(join(fx, "logins")).sort()) {
     if (!name.endsWith(".json") || !listed.has(name.slice(0, -".json".length))) continue;
-    const entry = read(join("logins", name));
+    const entry = read(join("logins", name)) ?? {};
     const credentialFile = typeof entry.credential === "string" && /^[A-Za-z0-9_-]+$/.test(entry.credential)
       ? join("credentials", `${entry.credential}.json`)
       : undefined;
-    const credential = credentialFile && existsSync(join(fx, credentialFile)) ? read(credentialFile) : {};
+    const credential = (credentialFile && existsSync(join(fx, credentialFile)) ? read(credentialFile) : null) ?? {};
     logins.push({
       file: join("logins", name),
       credential: entry.credential,
@@ -1069,3 +1076,119 @@ test(
   },
   TEST_TIMEOUT,
 );
+
+tmuxTest(
+  "an empty old record holds no login: fx login vercel saves the login, removes the empty file, and fx ask and fx logout use the store's login",
+  async () => {
+    const world = startWorld([TEAM_A]);
+    await withReport(world, async () => {
+      world.acceptedLogins.add("n1");
+      const oldRecord = join(world.home, ".fx", "auth.json");
+      writeFileSync(oldRecord, "", { mode: 0o600 });
+      const before = await runFx(["ask", "--no-save", "Q-c1-1 before the sign-in"], { env: fxEnv(world, "ask-before"), timeoutMs: TIMEOUT });
+      expect(before.code).not.toBe(0);
+      expect(sentFor(world, "Q-c1-1")).toEqual([]);
+
+      await signInFromAnotherFx(world, "login", { login: "n1", account: "acct_n" }, null);
+      expect(existsSync(oldRecord)).toBe(false);
+      const after = await runFx(["ask", "--no-save", "Q-c2-1 after the sign-in"], { env: fxEnv(world, "ask-after"), timeoutMs: TIMEOUT });
+      expect(after.code, `stdout: ${after.stdout}\nstderr: ${after.stderr}`).toBe(0);
+      expect(lastSent(world, "Q-c2-1")).toEqual({ token: "tok-n1-1", team: TEAM_A.id });
+      const logout = await runFx(["logout", "vercel"], { env: fxEnv(world, "logout"), timeoutMs: TIMEOUT });
+      expect(logout.code, `stdout: ${logout.stdout}\nstderr: ${logout.stderr}`).toBe(0);
+      expect(anyFxLoginStored(world.home)).toBe(false);
+    });
+  },
+  TEST_TIMEOUT,
+);
+
+/** `fx login vercel` in its own terminal, which must end before it shows a
+ * device code. Returns its exit status, last screen, and stderr. */
+async function signInRefusedBeforeDeviceFlow(world: World, name: string): Promise<{ exit: number | null; pane: string; stderr: string }> {
+  const stderrPath = join(world.home, `${name}-stderr.log`);
+  writeFileSync(stderrPath, "");
+  const login = await TmuxSession.create({
+    cmd: [FX_BIN, "login", "vercel"].map(shellQuote).join(" "),
+    env: fxEnv(world, name),
+    stderrPath,
+    width: 110,
+    height: 32,
+    remainOnExit: true,
+  });
+  world.sessions.push(login);
+  const pane = await login.waitForPane((shown) => /Code: CODE-\d+/.test(shown) || !login.isPaneAlive(), TIMEOUT);
+  return { exit: login.isPaneAlive() ? null : login.recordedExitStatus(), pane, stderr: readFileSync(stderrPath, "utf8") };
+}
+
+// An index fx cannot parse holds no login of its own: every login is in its
+// entry. A sign-in rebuilds the index from the entries, with its own key
+// last, and keeps the bytes it could not parse beside it.
+for (const [label, bytes] of [["garbage", "{not json\n"], ["empty", ""]] as const) {
+  tmuxTest(
+    `a ${label} login index: a chat bound to team B keeps its login, and fx login vercel rebuilds the index from the saved entries`,
+    async () => {
+      const world = startWorld([TEAM_A]);
+      await withReport(world, async () => {
+        seedKeyedLogin(world, world.issuer.seed("b1"), TEAM_B);
+        world.acceptedLogins.add("b1");
+        world.acceptedLogins.add("a1");
+        const chat = await startChat(world, "chat-b");
+        expect(await sendAndWait(chat, "Q-c1-1 answer on team B.")).toBe(true);
+        expect(lastSent(world, "Q-c1-1")).toEqual({ token: "tok-b1-1", team: TEAM_B.id });
+
+        const indexPath = join(world.home, ".fx", "logins.json");
+        writeFileSync(indexPath, bytes, { mode: 0o600 });
+        expect(await sendAndWait(chat, "Q-c1-2 still on team B.")).toBe(true);
+        expect(lastSent(world, "Q-c1-2")).toEqual({ token: "tok-b1-1", team: TEAM_B.id });
+
+        await signInFromAnotherFx(world, "login-a", { login: "a1", account: "acct_a" }, null);
+        const index = JSON.parse(readFileSync(indexPath, "utf8"));
+        expect(index.last).toBe("acct_a.team_a");
+        expect([...index.keys].sort()).toEqual(["acct_a.team_a", "team_b"]);
+        const kept = `${indexPath}.unreadable`;
+        if (bytes.length > 0) expect(readFileSync(kept, "utf8")).toBe(bytes);
+        else expect(existsSync(kept)).toBe(false);
+        expect(readFileSync(join(world.home, "login-a-trace.log"), "utf8")).toMatch(/login index rebuilt from entries file=logins\.json reason=\S+ kept=\S+ keys=1/);
+
+        // The chat stays on team B, and a new fx starts on the new login.
+        expect(await sendAndWait(chat, "Q-c1-3 after the sign-in.")).toBe(true);
+        expect(lastSent(world, "Q-c1-3")).toEqual({ token: "tok-b1-1", team: TEAM_B.id });
+        const ask = await runFx(["ask", "--no-save", "Q-c2-1 answer as a new fx."], { env: fxEnv(world, "ask"), timeoutMs: TIMEOUT });
+        expect(ask.code, `stdout: ${ask.stdout}\nstderr: ${ask.stderr}`).toBe(0);
+        expect(lastSent(world, "Q-c2-1")).toEqual({ token: "tok-a1-1", team: TEAM_A.id });
+      });
+    },
+    TEST_TIMEOUT,
+  );
+}
+
+// An index from a newer fx stays as it is (R3.5), and so does one larger than
+// fx reads: the sign-in is refused before the device sign-in starts, with the
+// file and what to do.
+const OVER_THE_CAP_INDEX = JSON.stringify({ version: 2, last: "team_b", keys: ["team_b"], pad: "x".repeat(30 * 1024) }) + "\n";
+for (const [label, bytes, why] of [
+  ["from a newer fx", JSON.stringify({ version: 99, last: "team_b", keys: ["team_b"] }) + "\n", /was saved by a newer fx/],
+  ["larger than fx reads", OVER_THE_CAP_INDEX, /is larger than fx reads/],
+] as const) {
+  tmuxTest(
+    `a login index ${label}: fx login vercel is refused before the device sign-in, names the file, and leaves it as it is`,
+    async () => {
+      const world = startWorld([TEAM_A]);
+      await withReport(world, async () => {
+        seedKeyedLogin(world, world.issuer.seed("b1"), TEAM_B);
+        const indexPath = join(world.home, ".fx", "logins.json");
+        writeFileSync(indexPath, bytes, { mode: 0o600 });
+
+        const refused = await signInRefusedBeforeDeviceFlow(world, "login-a");
+        expect(refused.pane).not.toMatch(/Code: CODE-\d+/);
+        expect(world.issuer.requests.filter((request) => request.path === "/oauth/device")).toEqual([]);
+        expect(refused.exit, `pane: ${refused.pane}\nstderr: ${refused.stderr}`).toBe(1);
+        expect(refused.stderr).toContain("~/.fx/logins.json");
+        expect(refused.stderr).toMatch(why);
+        expect(readFileSync(indexPath, "utf8")).toBe(bytes);
+        expect(existsSync(`${indexPath}.unreadable`)).toBe(false);
+      });
+    },
+    TEST_TIMEOUT,
+  );
+}

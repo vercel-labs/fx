@@ -17,6 +17,8 @@ const save_gate = @import("save_gate.zig");
 const secret = @import("secret.zig");
 const session_presence = @import("session_presence.zig");
 const sign_in_trace = @import("sign_in_trace.zig");
+const sort_utils = @import("../shared/sort_utils.zig");
+const store_file = @import("store.zig");
 const types = @import("../shared/types.zig");
 const url_authority = @import("../shared/url_authority.zig");
 
@@ -193,7 +195,7 @@ pub fn presence() host_contract.SecretStorePresence {
     if (comptime without_login_store) return .missing;
     // An old record file that fx cannot trust, such as one others can read,
     // stays unavailable: a read refuses it rather than moving it.
-    const old_file = session_presence.profileFile(auth_file_name, max_auth_file_bytes);
+    const old_file = oldRecordFilePresence();
     if (old_file != .missing) return old_file;
     if (oldRecordPresent()) return .present;
     var store = (LoginStore.open(false) catch return .unavailable) orelse return .missing;
@@ -201,10 +203,12 @@ pub fn presence() host_contract.SecretStorePresence {
     var key: login_store.KeyBuffer = .{};
     if (!boundKey(&key)) {
         // The index is bounded (`login_store.max_index_bytes`), and so is
-        // what reading it takes.
+        // what reading it takes. One fx cannot parse names no last key, so
+        // a process that binds none has no login until a sign-in rebuilds
+        // it (`LoginStore.readIndexForChange`).
         var scratch: [login_store.max_index_read_bytes]u8 = undefined;
         var fixed = std.heap.FixedBufferAllocator.init(&scratch);
-        var index = store.readIndex(fixed.allocator()) catch return .unavailable;
+        var index = store.readIndex(fixed.allocator()) catch |err| return if (err == error.InvalidLoginIndex) .missing else .unavailable;
         defer index.deinit(fixed.allocator());
         const last = index.last orelse return .missing;
         key.set(last) catch return .unavailable;
@@ -261,10 +265,21 @@ fn requireWritableLoginStore() error{CredentialStorageUnavailable}!void {
     // The index and the entry are bounded, and so is what reading them takes.
     var index_scratch: [login_store.max_index_read_bytes]u8 = undefined;
     var index_fixed = std.heap.FixedBufferAllocator.init(&index_scratch);
-    var index = store.readIndex(index_fixed.allocator()) catch |err| {
-        // The sign-in's save reads it again and says what is wrong.
-        debug_trace.logf("auth", "sign-in storage check skipped the last login reason=index err={t}", .{err});
-        return;
+    var index = store.readIndex(index_fixed.allocator()) catch |err| switch (err) {
+        // One fx cannot parse names no last login, and the sign-in's save
+        // rebuilds it from the entries (`LoginStore.readIndexForChange`).
+        error.InvalidLoginIndex, error.OutOfMemory => {
+            debug_trace.logf("auth", "sign-in storage check skipped the last login reason=index err={t}", .{err});
+            return;
+        },
+        // A newer fx's index, one larger than fx reads, or one fx may not
+        // read stays as it is, so the save could not list the sign-in:
+        // refused before the device sign-in starts. The refusal names the
+        // file (`loginIndexRefusalText`).
+        else => {
+            debug_trace.logf("auth", "sign-in refused reason=login_index err={t}", .{err});
+            return error.CredentialStorageUnavailable;
+        },
     };
     defer index.deinit(index_fixed.allocator());
     const last = index.last orelse return;
@@ -555,6 +570,8 @@ const logins_dir_name = "logins";
 const credentials_dir_name = "credentials";
 const login_index_file_name = "logins.json";
 const login_index_lock_name = "logins.lock";
+/// Where a rebuild keeps the bytes of an index fx could not parse.
+const login_index_unreadable_name = "logins.json.unreadable";
 const json_suffix = ".json";
 const lock_suffix = ".lock";
 
@@ -780,12 +797,93 @@ const LoginStore = struct {
 
     /// The index; an empty one when there is none. The caller owns it.
     fn readIndex(self: *LoginStore, alloc: Allocator) !login_store.Index {
-        var current = (try session_presence.openCurrent(self.fx_dir.dir, login_index_file_name)) orelse return .{};
-        defer current.file.close(io_mod.getIo());
-        if (current.stat.kind != .file or current.stat.nlink != 1) return error.InsecureAuthFile;
-        const bytes = try io_mod.readFileToEnd(alloc, &current.file, login_store.max_index_bytes);
+        const bytes = (try self.readIndexBytes(alloc)) orelse return .{};
         defer alloc.free(bytes);
         return login_store.parseIndex(alloc, bytes);
+    }
+
+    /// The index's bytes, null when there is none; `error.LoginIndexTooLarge`
+    /// for one larger than fx reads, before it reads any. The caller owns them.
+    fn readIndexBytes(self: *LoginStore, alloc: Allocator) !?[]u8 {
+        var current = (try session_presence.openCurrent(self.fx_dir.dir, login_index_file_name)) orelse return null;
+        defer current.file.close(io_mod.getIo());
+        if (current.stat.kind != .file or current.stat.nlink != 1) return error.InsecureAuthFile;
+        if (current.stat.size > login_store.max_index_bytes) return error.LoginIndexTooLarge;
+        // `readFileToEnd` refuses a file of exactly its limit.
+        return try io_mod.readFileToEnd(alloc, &current.file, login_store.max_index_bytes + 1);
+    }
+
+    /// The index for a change made under its lock (`fileEntry`,
+    /// `unfileLogin`). An index fx cannot parse, such as garbage or an empty
+    /// file, holds no login of its own: every login is in its entry, and
+    /// entries change only under this lock. So it is rebuilt from the entries
+    /// in `logins/`, with no last key, and its bytes are kept beside it in
+    /// `logins.json.unreadable`; the change then writes the rebuilt index.
+    /// A newer fx's index or one larger than fx reads stays as it is and
+    /// fails the change (R3.5). The caller owns the result.
+    fn readIndexForChange(self: *LoginStore, alloc: Allocator) !login_store.Index {
+        const bytes = (try self.readIndexBytes(alloc)) orelse return .{};
+        defer alloc.free(bytes);
+        return login_store.parseIndex(alloc, bytes) catch |err| switch (err) {
+            error.InvalidLoginIndex => return self.rebuildIndex(alloc, bytes),
+            else => return err,
+        };
+    }
+
+    /// The index of every entry in `logins/`, after `unparsed`, the bytes of
+    /// the index it replaces, are kept beside it. The caller holds the index
+    /// lock and owns the result.
+    fn rebuildIndex(self: *LoginStore, alloc: Allocator, unparsed: []const u8) !login_store.Index {
+        // An empty file holds nothing to keep.
+        const keep = unparsed.len > 0;
+        if (keep) try io_mod.durableReplaceVerifiedWithOps(alloc, &self.fx_dir, login_index_unreadable_name, unparsed, self.durable_ops);
+        var keys = try self.entryKeys(alloc);
+        defer {
+            for (keys.items) |key| alloc.free(key);
+            keys.deinit(alloc);
+        }
+        var index: login_store.Index = .{};
+        errdefer index.deinit(alloc);
+        for (keys.items) |key| try index.add(alloc, key, false);
+        debug_trace.logf("auth", "login index rebuilt from entries file={s} reason={s} kept={s} keys={d}", .{
+            login_index_file_name,
+            if (keep) "unparsable" else "empty",
+            if (keep) login_index_unreadable_name else "none",
+            index.keys.items.len,
+        });
+        return index;
+    }
+
+    /// The keys of the entries in `logins/`, sorted: each file whose name is
+    /// a valid key and `.json`. More than an index lists is
+    /// `error.TooManyLogins`. The caller owns them.
+    fn entryKeys(self: *LoginStore, alloc: Allocator) !std.ArrayList([]u8) {
+        var keys: std.ArrayList([]u8) = .empty;
+        errdefer {
+            for (keys.items) |key| alloc.free(key);
+            keys.deinit(alloc);
+        }
+        var it = self.logins_dir.dir.iterate();
+        while (try it.next(io_mod.getIo())) |item| {
+            if (item.kind != .file and item.kind != .unknown) continue;
+            if (!std.mem.endsWith(u8, item.name, json_suffix)) continue;
+            const key = item.name[0 .. item.name.len - json_suffix.len];
+            if (!login_store.validKey(key)) continue;
+            if (keys.items.len >= login_store.max_index_keys) return error.TooManyLogins;
+            const owned = try alloc.dupe(u8, key);
+            errdefer alloc.free(owned);
+            try keys.append(alloc, owned);
+        }
+        sort_utils.sort([]u8, keys.items, {}, sort_utils.lessThanOwnedBytes);
+        return keys;
+    }
+
+    /// Whether `logins/` holds an entry file for exactly `key`.
+    fn entryFilePresent(self: *LoginStore, key: []const u8) bool {
+        if (!login_store.validKey(key)) return false;
+        const name = StoreName.of(key, json_suffix);
+        _ = self.logins_dir.dir.statFile(io_mod.getIo(), name.slice(), .{ .follow_symlinks = false }) catch return false;
+        return true;
     }
 
     fn writeIndex(self: *LoginStore, alloc: Allocator, index: *const login_store.Index) !void {
@@ -928,7 +1026,7 @@ const LoginStore = struct {
     fn fileEntry(self: *LoginStore, alloc: Allocator, key: []const u8, entry: login_store.Entry, make_last: bool, replaced: ?[]const u8) !void {
         var lock = try self.lockIndex();
         defer lock.release();
-        var index = try self.readIndex(alloc);
+        var index = try self.readIndexForChange(alloc);
         defer index.deinit(alloc);
         try self.writeEntry(alloc, key, entry);
         try index.add(alloc, key, make_last);
@@ -947,7 +1045,7 @@ const LoginStore = struct {
     fn unfileLogin(self: *LoginStore, alloc: Allocator, key: []const u8, credential: []const u8) !bool {
         var lock = try self.lockIndex();
         defer lock.release();
-        var index = try self.readIndex(alloc);
+        var index = try self.readIndexForChange(alloc);
         defer index.deinit(alloc);
         var gone: std.ArrayList([]u8) = .empty;
         defer {
@@ -1037,9 +1135,22 @@ const LoginStore = struct {
     /// slug is `key` (an old login saved only its team's slug), or the one
     /// listed entry of that team that names an account. Null when none does.
     fn resolveKey(self: *LoginStore, alloc: Allocator, key: []const u8) !?login_store.KeyBuffer {
-        var index = try self.readIndex(alloc);
-        defer index.deinit(alloc);
         var resolved: login_store.KeyBuffer = .{};
+        var index = self.readIndex(alloc) catch |err| switch (err) {
+            // An index fx cannot use names no key, but the entry filed under
+            // exactly `key` still serves it: a process bound to a key keeps
+            // its login while the index waits for a change to rebuild it
+            // (`readIndexForChange`), or stays a newer fx's (R3.5). An entry
+            // holds no secret and is read-only here.
+            error.InvalidLoginIndex, error.NewerLoginIndex, error.LoginIndexTooLarge => {
+                debug_trace.logf("auth", "login index unusable, key served by its entry err={t}", .{err});
+                if (!self.entryFilePresent(key)) return null;
+                try resolved.set(key);
+                return resolved;
+            },
+            else => return err,
+        };
+        defer index.deinit(alloc);
         if (index.contains(key)) {
             try resolved.set(key);
             return resolved;
@@ -1075,7 +1186,12 @@ const LoginStore = struct {
             if (!std.mem.eql(u8, resolved.slice(), bound.slice())) try bindKey(resolved.slice());
             return resolved;
         }
-        var index = try self.readIndex(alloc);
+        // An index fx cannot parse names no last key: this process has no
+        // login until a sign-in rebuilds it.
+        var index = self.readIndex(alloc) catch |err| switch (err) {
+            error.InvalidLoginIndex => return null,
+            else => return err,
+        };
         defer index.deinit(alloc);
         const last = index.last orelse return null;
         var key: login_store.KeyBuffer = .{};
@@ -1157,10 +1273,83 @@ fn optionalBytesEqual(left: ?[]const u8, right: ?[]const u8) bool {
 /// Whether the old one-login record may hold a login. It reads no secret, so
 /// a read path can ask it about once a second.
 fn oldRecordPresent() bool {
-    if (session_presence.profileFile(auth_file_name, max_auth_file_bytes) != .missing) return true;
+    if (oldRecordFilePresence() != .missing) return true;
     if (storageBackend() != .macos_keychain) return false;
     const present = keychainBackend().presence() catch return false;
     return present == .present;
+}
+
+/// The old record file's presence. A file of no bytes holds no login, so it
+/// is none, as the profile store counts one (`store.presence`); counted as
+/// unavailable, it hid every login of the store from every read. A sign-in
+/// removes it (`dropEmptyOldRecord`).
+fn oldRecordFilePresence() host_contract.SecretStorePresence {
+    const found = session_presence.profileFile(auth_file_name, max_auth_file_bytes);
+    if (found == .unavailable and oldRecordFileEmpty()) return .missing;
+    return found;
+}
+
+/// Whether the old record is a plain file of no bytes. It opens no file.
+fn oldRecordFileEmpty() bool {
+    if (comptime host_target.is_wasm) return false;
+    const home = io_mod.homeDir() orelse return false;
+    var home_dir = std.Io.Dir.openDirAbsolute(io_mod.getIo(), profile_paths.rootParent(home), .{}) catch return false;
+    defer home_dir.close(io_mod.getIo());
+    var fx_dir = home_dir.openDir(io_mod.getIo(), profile_paths.rootName(), .{ .follow_symlinks = false }) catch return false;
+    defer fx_dir.close(io_mod.getIo());
+    return authFileEmptyIn(fx_dir);
+}
+
+fn authFileEmptyIn(fx_dir: std.Io.Dir) bool {
+    const stat = fx_dir.statFile(io_mod.getIo(), auth_file_name, .{ .follow_symlinks = false }) catch return false;
+    return stat.kind == .file and stat.size == 0;
+}
+
+/// Removes an old record that holds nothing once a sign-in's login reads
+/// back from the store: an `auth.json` of no bytes, and on macOS an old
+/// Keychain item whose value is empty. Reads count it as no login already
+/// (`oldRecordFilePresence`), so this only tidies the profile. It runs under
+/// the old record's lock, which old fx takes to write it, so a login that
+/// one saves meanwhile stays; a failure leaves the record in place.
+fn dropEmptyOldRecord(alloc: Allocator) void {
+    if (comptime host_target.is_wasm) return;
+    // Presence reads no value, so a sign-in with no old item asks the
+    // Keychain for none.
+    const keychain_item = storageBackend() == .macos_keychain and
+        (keychainBackend().presence() catch .unavailable) == .present;
+    if (!keychain_item and !oldRecordFileEmpty()) return;
+    var legacy = (beginExistingNativeMutation() catch |err| {
+        debug_trace.logf("auth", "empty old login kept step=lock err={s}", .{@errorName(err)});
+        return;
+    }) orelse return;
+    defer legacy.deinit();
+    legacy.dropEmpty(alloc, keychain_item);
+}
+
+/// Why a sign-in is refused for the login index, with the file's place and
+/// what to do, held in `buffer`, at least `store_file.fix_text_bytes`: a
+/// newer fx's index (R3.5), one larger than fx reads, or one that is not a
+/// plain file of one link. Null when the index reads, is missing, or is one
+/// a sign-in rebuilds (`LoginStore.readIndexForChange`).
+pub fn loginIndexRefusalText(buffer: []u8) ?[]const u8 {
+    if (comptime host_target.is_wasm or without_login_store) return null;
+    const home = io_mod.homeDir() orelse return null;
+    var store = (LoginStore.open(false) catch return null) orelse return null;
+    defer store.close();
+    var scratch: [login_store.max_index_read_bytes]u8 = undefined;
+    var fixed = std.heap.FixedBufferAllocator.init(&scratch);
+    var index = store.readIndex(fixed.allocator()) catch |err| {
+        var place_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        const place = store_file.placeOf(&place_buffer, home, &.{login_index_file_name});
+        return switch (err) {
+            error.NewerLoginIndex => std.mem.print(buffer, "{s} was saved by a newer fx, so this fx does not change it. Sign in with the newer fx, or move the file away, then try again.", .{place}) catch null,
+            error.LoginIndexTooLarge => std.mem.print(buffer, "{s} is larger than fx reads, so fx does not change it. Move the file away, then try again.", .{place}) catch null,
+            error.InsecureAuthFile => store_file.refusalTextIn(buffer, home, login_index_file_name, .record),
+            else => null,
+        };
+    };
+    index.deinit(fixed.allocator());
+    return null;
 }
 
 /// Saves a new login of `session`, as a sign-in or a moved old login does:
@@ -1513,6 +1702,29 @@ const NativeMutation = struct {
         return true;
     }
 
+    /// `dropEmptyOldRecord` under this lock: the file when it is still a
+    /// plain file of no bytes, and the Keychain item, when `keychain_item`,
+    /// only when its value is empty. A record with a login stays.
+    fn dropEmpty(self: *NativeMutation, alloc: Allocator, keychain_item: bool) void {
+        if (authFileEmptyIn(self.fx_dir.dir)) {
+            if (deleteAuthFile(&self.fx_dir.dir, .{})) |outcome| {
+                debug_trace.logf("auth", "empty old login removed place=file outcome={t}", .{outcome});
+            } else |err| debug_trace.logf("auth", "empty old login kept place=file err={s}", .{@errorName(err)});
+        }
+        if (!keychain_item) return;
+        const value = (self.stamped().load(alloc) catch |err| {
+            debug_trace.logf("auth", "empty old login kept place=keychain step=load err={s}", .{@errorName(err)});
+            return;
+        }) orelse return;
+        defer secret.zeroAndFree(alloc, value);
+        if (value.len != 0) return;
+        _ = self.stamped().delete(alloc) catch |err| {
+            debug_trace.logf("auth", "empty old login kept place=keychain step=delete err={s}", .{@errorName(err)});
+            return;
+        };
+        debug_trace.logf("auth", "empty old login removed place=keychain", .{});
+    }
+
     pub fn delete(self: *NativeMutation, alloc: Allocator) !DeleteResult {
         var result: DeleteResult = .{};
         if (self.backend == .macos_keychain) {
@@ -1861,6 +2073,8 @@ fn saveNewLogin(alloc: Allocator, session: Session, gate: save_gate.SaveGate) !v
     defer store.close();
     const key = try fileNewLogin(alloc, &store, session, gate);
     try bindKey(key.slice());
+    // The login read back from the store (`writeCredential`).
+    dropEmptyOldRecord(alloc);
 }
 
 /// The lock of this process's login key, for a renewal, a team pick, or a
@@ -4232,6 +4446,203 @@ test "a sign-in is refused while the last login's credential or the login index 
     defer index_file.close(std.testing.io);
     try index_file.setPermissions(std.testing.io, std.Io.File.Permissions.fromMode(0o400));
     try std.testing.expectError(error.CredentialStorageUnavailable, requireSignInStorage());
+}
+
+fn writeTestIndex(home: *StoreTestHome, bytes: []const u8) !void {
+    try home.tmp.dir.writeFile(std.testing.io, .{ .sub_path = ".fx/" ++ login_index_file_name, .data = bytes, .flags = .{ .permissions = .fromMode(0o600) } });
+}
+
+test "an empty old record holds no login, never hides the store's login, and a sign-in removes it" {
+    const alloc = std.testing.allocator;
+    var home = try StoreTestHome.init(alloc);
+    defer home.deinit(alloc);
+    home.install();
+    try home.tmp.dir.createDirPath(std.testing.io, profile_paths.rootName());
+    var fx_dir = try home.tmp.dir.openDir(std.testing.io, profile_paths.rootName(), .{});
+    defer fx_dir.close(std.testing.io);
+    try writeTestAuthFile(fx_dir, "");
+    try std.testing.expectEqual(host_contract.SecretStorePresence.missing, presence());
+    try std.testing.expect((try load(alloc)) == null);
+    try requireSignInStorage();
+
+    // A login another fx saved beside it serves this process.
+    var team_b = try testLogin(alloc, "token-b", "team_b", null, null);
+    defer team_b.deinit(alloc);
+    try signInAsAnotherFx(alloc, team_b);
+    try std.testing.expectEqual(host_contract.SecretStorePresence.present, presence());
+    try expectLoadedToken(alloc, "token-b");
+    try std.testing.expect(home.exists(".fx/" ++ auth_file_name));
+
+    // This process's sign-in removes it once its login reads back.
+    var team_a = try testLogin(alloc, "token-a", "team_a", null, "acct_n");
+    defer team_a.deinit(alloc);
+    try saveNewSession(alloc, team_a);
+    try std.testing.expect(!home.exists(".fx/" ++ auth_file_name));
+    try expectLoadedToken(alloc, "token-a");
+}
+
+test "a sign-in leaves an old record fx cannot read when it is not empty" {
+    const alloc = std.testing.allocator;
+    var home = try StoreTestHome.init(alloc);
+    defer home.deinit(alloc);
+    home.install();
+    try home.tmp.dir.createDirPath(std.testing.io, profile_paths.rootName());
+    var fx_dir = try home.tmp.dir.openDir(std.testing.io, profile_paths.rootName(), .{});
+    defer fx_dir.close(std.testing.io);
+    try writeTestAuthFile(fx_dir, "{not json");
+    try std.testing.expectEqual(host_contract.SecretStorePresence.present, presence());
+    var team_a = try testLogin(alloc, "token-a", "team_a", null, "acct_n");
+    defer team_a.deinit(alloc);
+    try saveNewSession(alloc, team_a);
+    try std.testing.expect(home.exists(".fx/" ++ auth_file_name));
+    try expectLoadedToken(alloc, "token-a");
+}
+
+test "a sign-in removes an empty old Keychain item once its login reads back, and keeps one that holds bytes" {
+    const alloc = std.testing.allocator;
+    var home = try StoreTestHome.init(alloc);
+    defer home.deinit(alloc);
+    home.install();
+    var keychain: FakeOAuthKeychain = .{ .alloc = alloc, .value = try alloc.dupe(u8, "") };
+    defer keychain.deinit();
+    keychain.install();
+    defer FakeOAuthKeychain.uninstall();
+    var team_a = try testLogin(alloc, "token-a", "team_a", null, "acct_n");
+    defer team_a.deinit(alloc);
+
+    try saveNewSession(alloc, team_a);
+    try std.testing.expect(keychain.value == null);
+    try std.testing.expectEqual(@as(usize, 1), keychain.delete_calls);
+    try expectLoadedToken(alloc, "token-a");
+
+    keychain.value = try alloc.dupe(u8, "{not json");
+    try saveNewSession(alloc, team_a);
+    try std.testing.expectEqualStrings("{not json", keychain.value.?);
+    try std.testing.expectEqual(@as(usize, 1), keychain.delete_calls);
+}
+
+test "a sign-in rebuilds an index fx cannot parse from the entries and keeps its bytes beside it" {
+    const alloc = std.testing.allocator;
+    var home = try StoreTestHome.init(alloc);
+    defer home.deinit(alloc);
+    home.install();
+    var team_a = try testLogin(alloc, "token-a", "team_a", null, null);
+    defer team_a.deinit(alloc);
+    var team_b = try testLogin(alloc, "token-b", "team_b", null, "user_x");
+    defer team_b.deinit(alloc);
+    var team_c = try testLogin(alloc, "token-c", "team_c", null, null);
+    defer team_c.deinit(alloc);
+    try signInAsAnotherFx(alloc, team_a);
+    try signInAsAnotherFx(alloc, team_b);
+
+    // Garbage, an empty file, and an older version.
+    for ([_][]const u8{ "{not json", "", "{\"version\":1,\"last\":null,\"keys\":[]}" }) |unparsed| {
+        try writeTestIndex(&home, unparsed);
+        // The first round has none to delete.
+        home.tmp.dir.deleteFile(std.testing.io, ".fx/" ++ login_index_unreadable_name) catch {};
+        var buffer: [store_file.fix_text_bytes]u8 = undefined;
+        try std.testing.expect(loginIndexRefusalText(&buffer) == null);
+        try requireSignInStorage();
+        try saveNewSession(alloc, team_c);
+
+        var index = try testIndex(alloc);
+        defer index.deinit(alloc);
+        try std.testing.expectEqual(@as(usize, 3), index.keys.items.len);
+        for ([_][]const u8{ "team_a", "user_x.team_b", "team_c" }) |key| try std.testing.expect(index.contains(key));
+        try std.testing.expectEqualStrings("team_c", index.last.?);
+        if (unparsed.len == 0) {
+            try std.testing.expect(!home.exists(".fx/" ++ login_index_unreadable_name));
+        } else {
+            const kept = try home.tmp.dir.readFileAlloc(std.testing.io, ".fx/" ++ login_index_unreadable_name, alloc, .limited(4096));
+            defer alloc.free(kept);
+            try std.testing.expectEqualStrings(unparsed, kept);
+        }
+    }
+}
+
+test "a process bound to a key keeps its login, its renewal, and its sign-out while the index cannot be parsed" {
+    const alloc = std.testing.allocator;
+    var home = try StoreTestHome.init(alloc);
+    defer home.deinit(alloc);
+    home.install();
+    var team_b = try testLogin(alloc, "token-b", "team_b", null, null);
+    defer team_b.deinit(alloc);
+    var team_a = try testLogin(alloc, "token-a", "team_a", null, null);
+    defer team_a.deinit(alloc);
+    var renewed = try testLogin(alloc, "token-a2", "team_a", null, null);
+    defer renewed.deinit(alloc);
+    try signInAsAnotherFx(alloc, team_b);
+    try signInAsAnotherFx(alloc, team_a);
+    try expectLoadedToken(alloc, "token-a");
+
+    try writeTestIndex(&home, "{not json");
+    try expectLoadedToken(alloc, "token-a");
+    try std.testing.expectEqual(host_contract.SecretStorePresence.present, presence());
+    {
+        var mutation = (try beginExistingMutation(alloc)).?;
+        defer mutation.deinit();
+        try mutation.save(alloc, renewed);
+    }
+    try expectLoadedToken(alloc, "token-a2");
+
+    // The sign-out rebuilds the index without this key.
+    {
+        var mutation = (try beginExistingMutation(alloc)).?;
+        defer mutation.deinit();
+        const deleted = try mutation.delete(alloc);
+        try std.testing.expect(deleted.session_deleted);
+    }
+    var index = try testIndex(alloc);
+    defer index.deinit(alloc);
+    try std.testing.expect(!index.contains("team_a"));
+    try std.testing.expect(index.contains("team_b"));
+    try std.testing.expect(home.exists(".fx/" ++ login_index_unreadable_name));
+}
+
+test "a process that binds no key has no login while the index cannot be parsed" {
+    const alloc = std.testing.allocator;
+    var home = try StoreTestHome.init(alloc);
+    defer home.deinit(alloc);
+    home.install();
+    var team_a = try testLogin(alloc, "token-a", "team_a", null, null);
+    defer team_a.deinit(alloc);
+    try signInAsAnotherFx(alloc, team_a);
+    try writeTestIndex(&home, "{not json");
+    try std.testing.expectEqual(host_contract.SecretStorePresence.missing, presence());
+    try std.testing.expect((try load(alloc)) == null);
+    try std.testing.expect((try processKey(alloc)) == null);
+}
+
+test "a newer fx's index and one larger than fx reads refuse a sign-in before it starts, name the file, and stay as they are" {
+    const alloc = std.testing.allocator;
+    var home = try StoreTestHome.init(alloc);
+    defer home.deinit(alloc);
+    home.install();
+    var team_a = try testLogin(alloc, "token-a", "team_a", null, null);
+    defer team_a.deinit(alloc);
+    var team_b = try testLogin(alloc, "token-b", "team_b", null, "user_x");
+    defer team_b.deinit(alloc);
+    try signInAsAnotherFx(alloc, team_a);
+    const too_large = try alloc.alloc(u8, login_store.max_index_bytes + 1);
+    defer alloc.free(too_large);
+    @memset(too_large, ' ');
+    const Case = struct { bytes: []const u8, words: []const u8 };
+    for ([_]Case{
+        .{ .bytes = "{\"version\":3,\"last\":\"team_a\",\"keys\":[\"team_a\"]}", .words = " was saved by a newer fx, so this fx does not change it." },
+        .{ .bytes = too_large, .words = " is larger than fx reads, so fx does not change it." },
+    }) |case| {
+        try writeTestIndex(&home, case.bytes);
+        try std.testing.expectError(error.CredentialStorageUnavailable, requireSignInStorage());
+        var buffer: [store_file.fix_text_bytes]u8 = undefined;
+        const why = loginIndexRefusalText(&buffer) orelse return error.TestExpectedRefusal;
+        try std.testing.expect(std.mem.startsWith(u8, why, "~/.fx/logins.json"));
+        try std.testing.expect(std.mem.find(u8, why, case.words) != null);
+        try std.testing.expectError(error.CredentialStorageUnavailable, saveNewSession(alloc, team_b));
+        const after = try home.tmp.dir.readFileAlloc(std.testing.io, ".fx/" ++ login_index_file_name, alloc, .limited(login_store.max_index_bytes + 16));
+        defer alloc.free(after);
+        try std.testing.expectEqualStrings(case.bytes, after);
+        try std.testing.expect(!home.exists(".fx/" ++ login_index_unreadable_name));
+    }
 }
 
 test "an OAuth auth file of exactly max_auth_file_bytes loads, as its presence says" {
