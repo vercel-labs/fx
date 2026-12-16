@@ -4,6 +4,7 @@ const acp_types = @import("types.zig");
 const server = @import("server.zig");
 const tool_dispatch = @import("../core/tooling/tool_dispatch.zig");
 const tool_presentation = @import("../core/tooling/tool_presentation.zig");
+const read_result_presentation = @import("../core/tooling/read_tool_result_presentation.zig");
 const tool_result_errors = @import("../core/tooling/tool_result_errors.zig");
 const tool_set_contract = @import("../core/tooling/tool_set.zig");
 const file_mutation_contract = @import("../core/tooling/file_mutation_contract.zig");
@@ -93,10 +94,14 @@ pub const Action = mcp_tool_words.Action;
 pub const End = enum { completed, failed, cancelled };
 
 /// Only fx's own action titles change with status. A server's title is its own.
-pub fn progressAction(call: ToolCall, identity: ?catalog_state.ToolIdentity, title: []const u8) ?mcp_tool_words.Action {
-    if (identity) |known| {
+pub fn progressAction(arena: Allocator, call: ToolCall, identity: ?catalog_state.ToolIdentity, title: []const u8) Allocator.Error!?Action {
+    if (std.mem.eql(u8, call.name, "read_tool_result")) {
+        // A later history page may retitle a saved output by its source. Only
+        // conversation records have a final title independent of earlier pages.
+        if (try read_result_presentation.openedRecordId(arena, call.arguments_json) == null) return null;
+    } else if (identity) |known| {
         if (!toolbox.isCall(call.name) and (known.title != null or std.mem.eql(u8, known.tool, title))) return null;
-    } else if (!toolbox.isCall(call.name) and !types.isMcpToolName(call.name) and !std.mem.eql(u8, call.name, "read_tool_result")) return null;
+    } else if (!toolbox.isCall(call.name) and !types.isMcpToolName(call.name)) return null;
     return mcp_tool_words.fromProgress(title);
 }
 
@@ -370,6 +375,11 @@ test "read titles say what they read while other tools keep their verb" {
         .resolved_display_target = "zig build test output for \"error:\"",
     };
     try std.testing.expectEqualStrings("Searching zig build test output for \"error:\"", (try describeToolCall(registry, arena, read, null)).title);
+    try std.testing.expect(try progressAction(arena, read, null, "Searching command output") == null);
+    const earlier: ToolCall = .{ .id = "earlier", .name = "read_tool_result", .arguments_json = "{\"handle\":\"T5\"}", .resolved_display_target = "earlier tool output" };
+    const title = (try describeToolCall(registry, arena, earlier, null)).title;
+    const action = (try progressAction(arena, earlier, null, title)) orelse return error.MissingAction;
+    try std.testing.expectEqualStrings("Read earlier tool output", try finalTitle(arena, action, .completed));
     var unresolved = read;
     unresolved.resolved_display_target = null;
     try std.testing.expectEqualStrings("Searching command output", (try describeToolCall(registry, arena, unresolved, null)).title);

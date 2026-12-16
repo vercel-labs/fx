@@ -959,6 +959,7 @@ const AcpContext = struct {
         defer session_update_out.deinit();
         acp_types.writeSessionUpdate(&session_update_out.writer, self.session_id, tool_update_out.writer.buffered()) catch return error.OutOfMemory;
 
+        var action = try tool_call_presentation.progressAction(arena, shown, mcp_identity, title);
         const card_state: ToolCallCard = if (tool_presentation.isProviderSearchAlias(call.name))
             .awaiting_provider_terminal
         else
@@ -970,7 +971,6 @@ const AcpContext = struct {
             try self.published_tool_calls.ensureUnusedCapacity(self.alloc, 1);
             const id_copy = try self.alloc.dupe(u8, call.id);
             errdefer self.alloc.free(id_copy);
-            var action = tool_call_presentation.progressAction(shown, mcp_identity, title);
             if (action) |*item| item.target = try self.alloc.dupe(u8, item.target);
             self.published_tool_calls.putAssumeCapacity(id_copy, .{ .card = card_state, .state = .announcing, .action = action });
             break :blk id_copy;

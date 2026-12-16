@@ -2253,7 +2253,7 @@ pub fn planToolCallFrame(
     };
     const presentation = try tool_call_presentation.describeToolCall(registry, arena, shown, mcp_identity);
     const final_title = if (result) |saved| blk: {
-        const action = tool_call_presentation.progressAction(shown, mcp_identity, presentation.title) orelse break :blk null;
+        const action = try tool_call_presentation.progressAction(arena, shown, mcp_identity, presentation.title) orelse break :blk null;
         break :blk try tool_call_presentation.finalTitle(arena, action, if (saved.status == .success) .completed else .failed);
     } else null;
     const masked_arguments = try agent_execution_memory.redactToolArgumentsJson(arena, shown.name, shown.arguments_json);
