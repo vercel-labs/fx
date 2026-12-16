@@ -1035,6 +1035,57 @@ describe("Google provider (Gemini API key)", () => {
     expect(readFileSync(stderrPath, "utf8")).toBe("");
   }, TIMEOUT * 3);
 
+  test.skipIf(!tmuxAvailable())("TUI a subagent at its daily limit tells its parent once, and names the daily limit", async () => {
+    const dailyLimit = () => Response.json(
+      { error: { code: "too_many_requests", message: "You've reached today's limit for gemini-4-hydrogen." } },
+      { status: 429 },
+    );
+    const mainBodies: string[] = [];
+    const f = createGeminiFixture((req) => {
+      if (req.rawBody.includes("You are the subagent") && req.rawBody.includes("payer")) return dailyLimit();
+      mainBodies.push(req.rawBody);
+      if (mainBodies.length === 1) {
+        return functionCallReply({
+          model: MODEL,
+          id: "int_main_spawn",
+          callId: "call_payer",
+          name: "subagent",
+          signature: "sig-main-spawn",
+          args: { request: { action: "message", agent: "payer", message: "PAYER_TASK" } },
+        });
+      }
+      return textTurnResponse(`MAIN_DONE_${mainBodies.length}`, { interactionId: `int_main_${mainBodies.length}` });
+    });
+    const stderrPath = join(f.root, "subagent-daily-limit-note-stderr.log");
+    writeFileSync(stderrPath, "");
+    const session = await TmuxSession.create({
+      cmd: shellQuote(FX_BIN),
+      cwd: f.workspace,
+      env: { ...f.env, FX_PROVIDER: "google", FX_MODEL: MODEL, FX_PERMISSION_MODE: "full-access" },
+      stderrPath,
+      width: 120,
+      height: 40,
+    });
+    const tail = "Only the user can continue it";
+    try {
+      await session.waitForComposer(TIMEOUT);
+      await session.sendText("Start the payer.");
+      await session.waitForText("Daily limit reached for gemini-4-hydrogen", TIMEOUT);
+      // Main's first request after the wait reads every note it got for it.
+      await session.waitForPane(() => mainBodies.some((body) => body.includes(tail)), TIMEOUT);
+      const told = mainBodies.find((body) => body.includes(tail))!;
+      expect(told.split(tail).length - 1).toBe(1);
+      expect(told).toContain("Usage limit reached");
+      expect(told).not.toContain("Out of credits");
+    } catch (err) {
+      console.error(await session.captureFullScrollback());
+      throw err;
+    } finally {
+      await session.kill();
+    }
+    expect(readFileSync(stderrPath, "utf8")).toBe("");
+  }, TIMEOUT * 3);
+
   test.skipIf(!tmuxAvailable())("TUI /model <name> typed before the model list loads waits for it off the input loop, then switches", async () => {
     let releaseList!: () => void;
     const listHeld = new Promise<void>((resolve) => (releaseList = resolve));
