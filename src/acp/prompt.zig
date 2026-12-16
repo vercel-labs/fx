@@ -4271,6 +4271,7 @@ fn agentRuntimeDeps(ctx: *AcpContext) agent_runtime.AgentRuntimeDeps {
         .push_turn_failure_notice = pushTurnFailureNotice,
         .push_hook_notice = pushHookNotice,
         .push_context_notice = pushContextNotice,
+        .skill_description_notices = .trace,
         // The same path: once per session, as a notice where the client shows them.
         .push_session_notice = pushSessionNotice,
         .push_command_output_complete = pushCommandOutputComplete,
@@ -4737,12 +4738,16 @@ fn appendStaticContext(raw_ctx: *anyopaque, arena: Allocator, messages: *std.Arr
 
 fn snapshotMcpDefinition(raw_ctx: *anyopaque, arena: Allocator, name: []const u8, known: tool_mcp_runtime.Binding) !tool_mcp_runtime.DefinitionSnapshot {
     const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
-    return tool_runtime.snapshotMcpDefinition(try ctx.toolContext(arena), arena, name, known);
+    var copy = std.heap.ArenaAllocator.init(ctx.alloc);
+    defer copy.deinit();
+    return tool_runtime.snapshotMcpDefinition(try ctx.toolContext(copy.allocator()), arena, name, known);
 }
 
 fn resolveUnselectedMcpTool(raw_ctx: *anyopaque, arena: Allocator, name: []const u8) !?tool_mcp_runtime.SelectedTool {
     const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
-    return tool_runtime.resolveUnselectedMcpTool(try ctx.toolContext(arena), arena, name);
+    var copy = std.heap.ArenaAllocator.init(ctx.alloc);
+    defer copy.deinit();
+    return tool_runtime.resolveUnselectedMcpTool(try ctx.toolContext(copy.allocator()), arena, name);
 }
 
 fn validateToolCallTexts(raw_ctx: *anyopaque, arena: Allocator, call: ToolCall) !agent_runtime.ToolCallValidationTexts {
@@ -4753,12 +4758,16 @@ fn validateToolCallTexts(raw_ctx: *anyopaque, arena: Allocator, call: ToolCall) 
             return .{ .result = .{ .failure = reason } };
         }
     }
-    return tool_runtime.validateToolCallTexts(try ctx.toolContext(arena), arena, call);
+    var copy = std.heap.ArenaAllocator.init(ctx.alloc);
+    defer copy.deinit();
+    return tool_runtime.validateToolCallTexts(try ctx.toolContext(copy.allocator()), arena, call);
 }
 
 fn checkToolAvailability(raw_ctx: *anyopaque, arena: Allocator, call: ToolCall) !?[]const u8 {
     const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
-    return tool_runtime.checkToolAvailability(try ctx.toolContext(arena), arena, call);
+    var copy = std.heap.ArenaAllocator.init(ctx.alloc);
+    defer copy.deinit();
+    return tool_runtime.checkToolAvailability(try ctx.toolContext(copy.allocator()), arena, call);
 }
 
 fn grantsForAdmission(
@@ -4775,9 +4784,12 @@ fn grantsForAdmission(
 
 fn requestPreparedFileMutationPermissionOutcomeForRuntime(raw_ctx: *anyopaque, arena: Allocator, call: ToolCall, prepared: *tool_admission.PreparedFileMutationCall, review_turn: permission_auto_classifier.ReviewTurnContext, permission_mode: PermissionMode, local_grants: []const PermissionGrant, live_authority: ?agent_runtime.LiveToolAuthority, advertised_dynamic_tool_names: []const []const u8) !command_admission.PermissionOutcome {
     const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
-    var tool_ctx = tool_runtime.withAdvertisedDynamicToolNames(try ctx.toolContext(arena), advertised_dynamic_tool_names);
+    // The outcome holds nothing of the sign-in or approvals, so the copies end with the check.
+    var copy = std.heap.ArenaAllocator.init(ctx.alloc);
+    defer copy.deinit();
+    var tool_ctx = tool_runtime.withAdvertisedDynamicToolNames(try ctx.toolContext(copy.allocator()), advertised_dynamic_tool_names);
     tool_ctx.permission_review_turn = review_turn;
-    const merged_grants = try grantsForAdmission(arena, local_grants, tool_ctx.permission_grants, live_authority);
+    const merged_grants = try grantsForAdmission(copy.allocator(), local_grants, tool_ctx.permission_grants, live_authority);
     const admission = tool_ctx.admissionInputWithLiveAuthority(live_authority);
     return tool_admission.requestPreparedFileMutationPermissionOutcome(
         admission,
@@ -4791,8 +4803,11 @@ fn requestPreparedFileMutationPermissionOutcomeForRuntime(raw_ctx: *anyopaque, a
 
 fn requestToolPermissionOutcome(raw_ctx: *anyopaque, arena: Allocator, call: ToolCall, permission_mode: PermissionMode, local_grants: []const PermissionGrant, advertised_dynamic_tool_names: []const []const u8) !command_admission.PermissionOutcome {
     const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
-    const tool_ctx = tool_runtime.withAdvertisedDynamicToolNames(try ctx.toolContext(arena), advertised_dynamic_tool_names);
-    const merged_grants = try tool_admission.appendGrants(arena, local_grants, tool_ctx.permission_grants);
+    // The outcome holds nothing of the sign-in or approvals, so the copies end with the check.
+    var copy = std.heap.ArenaAllocator.init(ctx.alloc);
+    defer copy.deinit();
+    const tool_ctx = tool_runtime.withAdvertisedDynamicToolNames(try ctx.toolContext(copy.allocator()), advertised_dynamic_tool_names);
+    const merged_grants = try tool_admission.appendGrants(copy.allocator(), local_grants, tool_ctx.permission_grants);
     return tool_admission.requestPermissionOutcome(
         tool_ctx.admissionInput(),
         arena,
@@ -4804,10 +4819,13 @@ fn requestToolPermissionOutcome(raw_ctx: *anyopaque, arena: Allocator, call: Too
 
 fn requestToolPermissionOutcomeWithRequest(raw_ctx: *anyopaque, arena: Allocator, call: ToolCall, review_turn: permission_auto_classifier.ReviewTurnContext, permission_mode: PermissionMode, local_grants: []const PermissionGrant, live_authority: ?agent_runtime.LiveToolAuthority, revalidation: ?agent_runtime.LivePermissionRevalidation, advertised_dynamic_tool_names: []const []const u8, mcp_review_schema_json: ?[]const u8) !command_admission.PermissionOutcome {
     const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
-    var tool_ctx = tool_runtime.withAdvertisedDynamicToolNames(try ctx.toolContext(arena), advertised_dynamic_tool_names);
+    // The outcome holds nothing of the sign-in or approvals, so the copies end with the check.
+    var copy = std.heap.ArenaAllocator.init(ctx.alloc);
+    defer copy.deinit();
+    var tool_ctx = tool_runtime.withAdvertisedDynamicToolNames(try ctx.toolContext(copy.allocator()), advertised_dynamic_tool_names);
     tool_ctx.permission_review_turn = review_turn;
     tool_ctx.mcp_review_schema_json = mcp_review_schema_json;
-    const merged_grants = try grantsForAdmission(arena, local_grants, tool_ctx.permission_grants, live_authority);
+    const merged_grants = try grantsForAdmission(copy.allocator(), local_grants, tool_ctx.permission_grants, live_authority);
     const admission = tool_ctx.admissionInputWithLiveAuthority(live_authority);
     return if (revalidation) |request| switch (request) {
         .action => |action| tool_admission.revalidateLiveActionPermissionOutcome(
@@ -4830,8 +4848,10 @@ fn requestToolPermissionOutcomeWithRequest(raw_ctx: *anyopaque, arena: Allocator
 
 fn instructionReadAllowed(raw_ctx: *anyopaque, arena: Allocator, path: []const u8, permission_mode: PermissionMode, local_grants: []const PermissionGrant, live_authority: ?agent_runtime.LiveToolAuthority) !bool {
     const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
-    const tool_ctx = try ctx.toolContext(arena);
-    const merged_grants = try grantsForAdmission(arena, local_grants, tool_ctx.permission_grants, live_authority);
+    var copy = std.heap.ArenaAllocator.init(ctx.alloc);
+    defer copy.deinit();
+    const tool_ctx = try ctx.toolContext(copy.allocator());
+    const merged_grants = try grantsForAdmission(copy.allocator(), local_grants, tool_ctx.permission_grants, live_authority);
     return tool_admission.instructionReadAllowed(tool_ctx.admissionInputWithLiveAuthority(live_authority), arena, path, permission_mode, merged_grants);
 }
 
@@ -5165,8 +5185,10 @@ fn describeToolActionDenied(raw_ctx: *anyopaque, arena: Allocator, call: ToolCal
 
 fn mcpPermissionForCall(raw_ctx: *anyopaque, arena: Allocator, call: ToolCall, advertised_dynamic_tool_names: []const []const u8) !?types.McpPermission {
     const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
+    var copy = std.heap.ArenaAllocator.init(ctx.alloc);
+    defer copy.deinit();
     const tool_ctx = tool_runtime.withAdvertisedDynamicToolNames(
-        try ctx.toolContext(arena),
+        try ctx.toolContext(copy.allocator()),
         advertised_dynamic_tool_names,
     );
     return tool_admission.mcpPermissionForCall(tool_ctx.admissionInput(), arena, call);
@@ -5174,8 +5196,10 @@ fn mcpPermissionForCall(raw_ctx: *anyopaque, arena: Allocator, call: ToolCall, a
 
 fn permissionTargetForCall(raw_ctx: *anyopaque, arena: Allocator, call: ToolCall, advertised_dynamic_tool_names: []const []const u8) ![]const u8 {
     const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
+    var copy = std.heap.ArenaAllocator.init(ctx.alloc);
+    defer copy.deinit();
     const tool_ctx = tool_runtime.withAdvertisedDynamicToolNames(
-        try ctx.toolContext(arena),
+        try ctx.toolContext(copy.allocator()),
         advertised_dynamic_tool_names,
     );
     return tool_admission.permissionTargetForCall(tool_ctx.admissionInput(), arena, call);
@@ -5674,7 +5698,9 @@ const AcpUnansweredApprovalCheck = struct {
 
     fn check(raw: *anyopaque, arena: Allocator, agent: []const u8, call: ToolCall) anyerror!?[]const u8 {
         const self: *AcpUnansweredApprovalCheck = @ptrCast(@alignCast(raw));
-        var tool_ctx = try self.ctx.toolContext(arena);
+        var copy = std.heap.ArenaAllocator.init(self.ctx.alloc);
+        defer copy.deinit();
+        var tool_ctx = try self.ctx.toolContext(copy.allocator());
         tool_ctx.session_grants = tool_ctx.permission_grants;
         tool_ctx.advertised_dynamic_tool_names = self.advertised_dynamic_tool_names;
         tool_ctx.root_user_intent_context = self.root_user_intent_context;
@@ -10642,6 +10668,41 @@ test "ACP registry callbacks preserve snapshot bytes before transient context" {
     try std.testing.expectEqualStrings("", ctx.modelVisibleProjectContext());
     try std.testing.expect(!(try ctx.toolContext(arena)).context_enabled);
     try std.testing.expect(!agentRuntimeDeps(&ctx).context_enabled);
+}
+
+fn turnBytesOfToolCallbacks(ctx: *AcpContext, call: ToolCall, instructions: []const u8) !usize {
+    var turn = testing_allocator.TurnArena.init();
+    defer turn.deinit();
+    const arena = turn.allocator();
+    _ = try validateToolCallTexts(ctx, arena, call);
+    _ = try checkToolAvailability(ctx, arena, call);
+    _ = try mcpPermissionForCall(ctx, arena, call, &.{});
+    _ = try permissionTargetForCall(ctx, arena, call, &.{});
+    _ = try requestToolPermissionOutcome(ctx, arena, call, .yolo, &.{}, &.{});
+    _ = try instructionReadAllowed(ctx, arena, instructions, .yolo, &.{}, null);
+    return turn.requested_bytes;
+}
+
+test "ACP tool callbacks keep results but not permission snapshots in the turn arena" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "AGENTS.md", .data = "rules" });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "a.txt", .data = "a" });
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(workspace);
+    const instructions = try std.Io.Dir.path.join(alloc, &.{ workspace, "AGENTS.md" });
+    defer alloc.free(instructions);
+    var state = try initTestAcpState(alloc, workspace, .yolo);
+    defer state.deinit();
+    var ctx = AcpContext{ .alloc = alloc, .state = &state, .session_id = state.active_session.?.session_id };
+    const call: ToolCall = .{ .id = "read", .name = "read_file", .arguments_json = "{\"path\":\"a.txt\"}" };
+    const plain = try turnBytesOfToolCallbacks(&ctx, call, instructions);
+    for (0..8) |index| {
+        var target: [32]u8 = undefined;
+        try state.active_session.?.retainGrant(alloc, "bash", try std.mem.print(&target, "unrelated command {d}", .{index}), 0);
+    }
+    try std.testing.expectEqual(plain, try turnBytesOfToolCallbacks(&ctx, call, instructions));
 }
 
 test "a prompt's own context follows the session's permission mode, and a captured mode wins" {

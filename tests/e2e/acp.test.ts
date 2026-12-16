@@ -10136,6 +10136,37 @@ describe("acp: model-independent", () => {
     TIMEOUT,
   );
 
+  for (const notices of [false, true]) test(
+    `ACP keeps shortened skill descriptions in the trace only ${notices ? "with" : "without"} client notices`,
+    async () => {
+      const root = createIsolatedRoot("fx-acp-skill-limit-");
+      const trace = join(root.root, "trace.log");
+      const gateway = startFakeGateway([finalText("ACP_SKILL_REPLY")]);
+      try {
+        const dir = join(root.home, ".fx", "skills", "long-summary");
+        mkdirSync(dir, { recursive: true });
+        writeFileSync(join(dir, "SKILL.md"), `---\nname: long-summary\ndescription: Summary ${"word ".repeat(60)}TAIL_SENTINEL\n---\nFull instructions.\n`);
+        client = await AcpClient.create({
+          cwd: root.workspace,
+          env: { ...fakeGatewayEnv(root, gateway), FX_TRACE_LOG: trace, FX_TRACE_SCOPES: "skills" },
+        });
+        await startNoticeSession(client, root.workspace, notices ? { session: { notices: {} } } : {});
+        const turn = await noticeTurn(client, "Say hello.");
+        const menu = acpTaggedBlock(gateway.requests[0]!.body, "toolbox");
+        expect(menu).toContain("Summary word");
+        expect(menu).not.toContain("TAIL_SENTINEL");
+        expect(turn.messages.map((message) => message.text).join("")).toBe("ACP_SKILL_REPLY");
+        expect(turn.notices).toEqual([]);
+        expect(readFileSync(trace, "utf8")).toContain("1 skill description was cut to the skill_description_bytes limit set by default");
+      } finally {
+        await client?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
   test(
     "context limit warnings use ACP session updates and dedupe for the live session",
     async () => {
