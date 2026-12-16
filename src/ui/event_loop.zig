@@ -2,6 +2,7 @@ const std = @import("std");
 const debug_trace = @import("../core/shared/debug_trace.zig");
 const input_loop_guard = @import("../core/shared/input_loop_guard.zig");
 const io_mod = @import("../core/shared/io.zig");
+const loop_trace = @import("../core/shared/loop_trace.zig");
 const record_tape = @import("../core/workspace/record_tape.zig");
 const shell_runtime = @import("shell_runtime.zig");
 
@@ -81,6 +82,12 @@ fn traceReadDropAfterExit(dropped: usize) void {
     if (dropped > 0) debug_trace.logf("input", "event loop input dropped bytes={d} reason=quit", .{dropped});
 }
 
+fn commitFrame(callbacks: EventLoopCallbacks) !void {
+    const commit = loop_trace.span(.commit);
+    defer commit.end();
+    try callbacks.commit_frame(callbacks.ctx);
+}
+
 pub const ExitCause = enum {
     requested_exit,
     input_closed,
@@ -145,10 +152,18 @@ pub fn run(terminal: anytype, should_exit: *bool, poll_timeout_ms: i32, callback
     var buf: [128]u8 = undefined;
 
     while (!should_exit.*) {
+        loop_trace.beginPass();
+        defer loop_trace.endPass();
+
+        const collect = loop_trace.span(.collect);
         try callbacks.collect_facts(callbacks.ctx);
+        collect.end();
         if (should_exit.*) return .requested_exit;
 
         while (callbacks.next_collected_byte(callbacks.ctx)) |byte| {
+            loop_trace.noteKey();
+            const input = loop_trace.span(.input);
+            defer input.end();
             try handleCollectedByte(callbacks, should_exit, byte);
             if (should_exit.*) return .requested_exit;
         }
@@ -157,7 +172,9 @@ pub fn run(terminal: anytype, should_exit: *bool, poll_timeout_ms: i32, callback
             resolve(callbacks.ctx, poll_timeout_ms)
         else
             poll_timeout_ms;
+        const wait = loop_trace.span(.wait);
         var poll_result = try pollLoop(terminal, callbacks, timeout_ms);
+        wait.end();
         var input_reads: usize = 0;
         while (poll_result.readable and input_reads < max_input_reads_per_fact_collection) : (input_reads += 1) {
             const read_len = try terminal.read(&buf);
@@ -168,7 +185,10 @@ pub fn run(terminal: anytype, should_exit: *bool, poll_timeout_ms: i32, callback
 
             const end_settles = try typeaheadEndSettles(terminal);
             record_tape.recordStdin(buf[0..read_len]);
+            const input = loop_trace.span(.input);
+            defer input.end();
             for (buf[0..read_len], 0..) |byte, index| {
+                loop_trace.noteKey();
                 try callbacks.handle_byte(callbacks.ctx, byte);
                 if (should_exit.*) {
                     traceReadDropAfterExit(read_len - index - 1);
@@ -180,7 +200,7 @@ pub fn run(terminal: anytype, should_exit: *bool, poll_timeout_ms: i32, callback
         }
 
         if (poll_result.readable) {
-            try callbacks.commit_frame(callbacks.ctx);
+            try commitFrame(callbacks);
             continue;
         }
         if (poll_result.closed()) {
@@ -188,8 +208,10 @@ pub fn run(terminal: anytype, should_exit: *bool, poll_timeout_ms: i32, callback
             return .input_closed;
         }
 
+        const settle = loop_trace.span(.settle);
         try callbacks.settle_delivery_epoch(callbacks.ctx);
-        try callbacks.commit_frame(callbacks.ctx);
+        settle.end();
+        try commitFrame(callbacks);
     }
     return .requested_exit;
 }
