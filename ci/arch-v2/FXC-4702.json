@@ -1,11 +1,11 @@
 {
   "ticket": "FXC-4702",
-  "state": "pending",
+  "state": "enforced",
   "checks": [
     {
       "name": "a move PR keeps only the case arm and unit test group lines that arch-move.py writes",
       "argv": ["python3", "-m", "unittest", "discover", "-s", "ci/arch-v2", "-p", "test_run.py", "-k", "ArchMoveLineTests"],
-      "passes": false
+      "passes": true
     }
   ]
 }

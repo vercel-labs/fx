@@ -9,6 +9,9 @@ import re
 import subprocess
 import pathlib
 
+from scripts.arch_move_ci import ARM_DETECTORS, DETECTORS
+from scripts.unit_test_shards import group_of
+
 TICKET = re.compile(r"FXC-[0-9]+")
 
 # The fx-architect v2 rules allow one kind for each pull request. A docs
@@ -27,13 +30,20 @@ QUOTED_WORD = re.compile(r"""(["'])([^"'\s]*)\1""")
 BARE_WORD = re.compile(r"[\w.*/-]+")
 FILE_END = re.compile(r"\.[A-Za-z][A-Za-z0-9]*$")
 TOP_FOLDERS = ("src", "sdk", "tests", "scripts", "ci", "docs", "benchmarks", ".github")
+# Besides path rewrites, a move PR keeps the two kinds of lines that
+# scripts/arch-move.py writes, and no other change:
+# - In the CI change detectors, a case arm whose glob took a moved file but
+#   misses its new path gets ` | <new path>` before its `)`, so CI starts the
+#   same jobs for it (scripts/arch_move_ci.py).
+ARM_FILES = (*DETECTORS, *ARM_DETECTORS)
 # One pattern of a shell case arm.
 CASE_WORD = re.compile(r"[^\s|()]+")
-# The files that name each unit test group by its path from src/, with no
-# file extension, such as "core/app": scripts/arch-move.py renames a group
-# whose tested files all move, and its seconds stay as they are.
+ADDED_ALTERNATIVE = re.compile(r"^(.*\S) \| ([^\s|()]+)$")
+# - The unit test weights name each group by its path from src/, with no file
+#   extension, such as "core/app": a group whose tested files all move to one
+#   new group gets that group's name, and its seconds stay as they are.
 GROUP_FILES = ("scripts/unit_test_weights.json",)
-GROUP_LINE = re.compile(r'^(\s*)"\w+(?:/\w+)*"(:\s*[0-9.]+,?)$')
+GROUP_LINE = re.compile(r'^(\s*)"(\w+(?:/\w+)*)"(:\s*[0-9.]+,?)$')
 
 
 @dataclasses.dataclass(frozen=True)
@@ -102,40 +112,81 @@ def is_path(word: str, quoted: bool) -> bool:
 
 def without_paths(line: str) -> str:
     line = QUOTED_WORD.sub(lambda m: '"<path>"' if is_path(m.group(2), True) else m.group(0), line)
-    line = BARE_WORD.sub(lambda m: "<path>" if is_path(m.group(0), False) else m.group(0), line).rstrip()
-    return _without_arm_paths(line)
+    return BARE_WORD.sub(lambda m: "<path>" if is_path(m.group(0), False) else m.group(0), line).rstrip()
 
 
-def _without_arm_paths(line: str) -> str:
-    """A line that ends a shell case arm's patterns, without the paths at its
-    end: scripts/arch-move.py adds a moved file to the arm whose glob took
-    it, so CI starts the same jobs for it. Only a whole line of patterns
+def same_but_paths(removed: str, added: str) -> bool:
+    return without_paths(removed) == without_paths(added)
+
+
+def same_but_arm_paths(removed: str, added: str, new_paths: frozenset[str]) -> bool:
+    """`added` is `removed` with only its paths changed, after taking off the
+    ` | <path>` alternatives at the end of a case arm's patterns that name a
+    moved file's new path, one at a time. Only a whole line of patterns
     counts, so a pipe stage, as in `$(cat a/b.txt | scripts/f.sh)`, never
-    does."""
-    if not line.endswith(")"):
-        return line
-    words = [word.strip() for word in line[:-1].split("|")]
-    if not all(CASE_WORD.fullmatch(word) for word in words):
-        return line
-    while len(words) > 1 and words[-1] == "<path>":
-        words.pop()
-    indent = line[: len(line) - len(line.lstrip())]
-    return f"{indent}{' | '.join(words)})"
+    does. The removed line keeps all its patterns, so a move cannot drop
+    one."""
+    if same_but_paths(removed, added):
+        return True
+    line = added.rstrip()
+    if not line.endswith(")") or not all(CASE_WORD.fullmatch(word.strip()) for word in line[:-1].split("|")):
+        return False
+    patterns = line[:-1]
+    while (match := ADDED_ALTERNATIVE.fullmatch(patterns)) is not None and match.group(2) in new_paths:
+        patterns = match.group(1)
+        if same_but_paths(removed, patterns + ")"):
+            return True
+    return False
 
 
-def only_paths_changed(change: FileChange) -> bool:
+def same_but_group(removed: str, added: str, renames: frozenset[tuple[str, str]]) -> bool:
+    """`added` is `removed` with only its paths changed, or with its unit test
+    group renamed as a moved file's group changed."""
+    if same_but_paths(removed, added):
+        return True
+    old, new = GROUP_LINE.fullmatch(removed), GROUP_LINE.fullmatch(added)
+    return (
+        old is not None
+        and new is not None
+        and (old.group(1), old.group(3)) == (new.group(1), new.group(3))
+        and (old.group(2), new.group(2)) in renames
+    )
+
+
+def group_renames(moved: dict[str, str]) -> frozenset[tuple[str, str]]:
+    """Each (old group, new group) of a moved Zig file in src/, as
+    scripts/unit_test_shards.py names groups."""
+    renames = set()
+    for old, new in moved.items():
+        if all(path.startswith("src/") and path.endswith(".zig") for path in (old, new)):
+            renames.add((group_of(old[len("src/") : -len(".zig")]), group_of(new[len("src/") : -len(".zig")])))
+    return frozenset(renames)
+
+
+def only_paths_changed(change: FileChange, moved: dict[str, str]) -> bool:
     """In each hunk, the removed lines come back as its added lines, in the
-    same order, with only their paths changed. A line that moves elsewhere is
-    a removal in one hunk and an addition in another, so it fails. A binary or
-    mode change has no lines, so it fails too."""
+    same order, with only their paths changed, or as the lines that
+    scripts/arch-move.py writes for `moved`, each renamed file's old path to
+    its new path. A line that moves elsewhere is a removal in one hunk and an
+    addition in another, so it fails. A binary or mode change has no lines,
+    so it fails too."""
     if change.opaque:
         return False
-    names_groups = change.new_path in GROUP_FILES
+    if change.new_path in ARM_FILES:
+        new_paths = frozenset(moved.values())
 
-    def plain(line: str) -> str:
-        return without_paths(GROUP_LINE.sub(r'\1"<group>"\2', line) if names_groups else line)
+        def same(removed: str, added: str) -> bool:
+            return same_but_arm_paths(removed, added, new_paths)
 
-    return all(list(map(plain, removed)) == list(map(plain, added)) for removed, added in change.hunks)
+    elif change.new_path in GROUP_FILES:
+        renames = group_renames(moved)
+
+        def same(removed: str, added: str) -> bool:
+            return same_but_group(removed, added, renames)
+
+    else:
+        same = same_but_paths
+    return all(len(removed) == len(added) and all(map(same, removed, added)) for removed, added in change.hunks)
 
 
 def kind_problems(kind: str, changes: list[FileChange]) -> list[str]:
@@ -162,7 +213,8 @@ def kind_problems(kind: str, changes: list[FileChange]) -> list[str]:
     elif kind == "move":
         refuse(added, "adds no file")
         refuse(deleted, "deletes no file")
-        refuse([c for c in changes if c.status in ("R", "M") and not only_paths_changed(c)], "changes only path lines")
+        moved = {c.old_path: c.new_path for c in renamed}
+        refuse([c for c in changes if c.status in ("R", "M") and not only_paths_changed(c, moved)], "changes only path lines")
     elif kind == "delete":
         refuse(added, "adds no file")
         refuse(renamed, "moves no file")
