@@ -240,11 +240,18 @@ pub const Watch = struct {
         _ = self.seen.take(store.generation());
     }
 
+    /// The wait ended: no window counts it any more. The watch keeps its
+    /// store, so "Retry all affected" can still raise the signal, and
+    /// whether it fired. Ending twice does nothing.
     pub fn end(self: *Watch) void {
-        if (self.store) |*store| {
-            if (self.registration) |*registration| store.release(registration);
-            store.deinit();
-        }
+        const registration = if (self.registration) |*held| held else return;
+        if (self.store) |*store| store.release(registration);
+        self.registration = null;
+    }
+
+    pub fn deinit(self: *Watch) void {
+        self.end();
+        if (self.store) |*store| store.deinit();
         self.* = .{};
     }
 };
@@ -352,20 +359,29 @@ test "a signal fires every other wait of its key once, and never the wait that r
     const first = try testStore(alloc, &tmp);
     defer alloc.free(first.dir_path);
     var mine = Watch.watching(first.store);
-    defer mine.end();
+    defer mine.deinit();
     var other = Watch.watching(try Store.openAt(alloc, first.dir_path));
-    defer other.end();
+    defer other.deinit();
 
     try std.testing.expectEqual(@as(usize, 2), mine.waiting());
     try std.testing.expect(!other.signalled());
     mine.raise();
     try std.testing.expect(!mine.signalled());
     try std.testing.expect(other.signalled());
-    // Fired stays fired until the wait ends; its file goes with it.
-    try std.testing.expect(other.signalled());
+    // The wait that ends leaves the count, and stays fired.
+    other.end();
     other.end();
     try std.testing.expectEqual(@as(usize, 1), mine.waiting());
-    try std.testing.expect(!other.signalled());
+    try std.testing.expect(other.signalled());
+    // A wait that ended can still raise the signal, as "Retry all affected"
+    // does after the person's answer ended it.
+    mine.end();
+    other.raise();
+    try std.testing.expectEqual(@as(u64, 2), generationOf(&other));
+}
+
+fn generationOf(watch: *const Watch) u64 {
+    return if (watch.store) |*store| store.generation() else 0;
 }
 
 test "a request that works raises its key's signal only while a request waits on it" {
@@ -379,7 +395,7 @@ test "a request that works raises its key's signal only while a request waits on
     raiseWhileWaiting(&opened.store);
     try std.testing.expectEqual(@as(u64, 0), opened.store.generation());
     var waiting = Watch.watching(try Store.openAt(alloc, opened.dir_path));
-    defer waiting.end();
+    defer waiting.deinit();
     raiseWhileWaiting(&opened.store);
     try std.testing.expectEqual(@as(u64, 1), opened.store.generation());
     try std.testing.expect(waiting.signalled());

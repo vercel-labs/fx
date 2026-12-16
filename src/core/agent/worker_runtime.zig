@@ -5543,6 +5543,12 @@ pub const WorkerRuntime = struct {
     pub const WakeCheck = struct {
         ctx: *anyopaque,
         fired: *const fn (ctx: *anyopaque) bool,
+        /// Runs once when the wait ends, for any reason, before the question
+        /// goes back, outside the worker's lock. Work done here, such as a
+        /// file write, then never runs while the view holds no question for
+        /// the request, a moment in which it would lend the wait's card
+        /// (`tests/tla/subagent/ViewWaits.tla` CardYieldsToPicker).
+        ended: ?*const fn (ctx: *anyopaque) void = null,
     };
 
     /// How often a picker's wait runs its `WakeCheck`.
@@ -5651,6 +5657,11 @@ pub const WorkerRuntime = struct {
                 else => break,
             };
         }
+        if (wake_check) |check| if (check.ended) |ended| {
+            self.worker_mutex.unlock(io_mod.getIo());
+            ended(check.ctx);
+            self.worker_mutex.lockUncancelable(io_mod.getIo());
+        };
         _ = self.question_waits.fetchSub(1, .release);
 
         // The question goes back in every case; the view discards its copy
@@ -11061,6 +11072,52 @@ test "a blocked wait for a post wakes when another thread nudges or posts" {
     try runtime.postMail(alloc, try makePrompt(alloc, "posted", "model"));
     posted.join();
     try std.testing.expectEqual(WorkerRuntime.PostWake.posted, woke);
+}
+
+test "a picker's wake check ends while the answered question is still the view's" {
+    const alloc = std.testing.allocator;
+    var runtime = WorkerRuntime{};
+    defer runtime.deinit(alloc);
+    const Check = struct {
+        runtime: *WorkerRuntime,
+        held_at_end: ?bool = null,
+
+        fn fired(_: *anyopaque) bool {
+            return false;
+        }
+
+        fn ended(raw: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.held_at_end = self.runtime.pendingQuestionBatchSource() == .route_recovery;
+        }
+    };
+    const Person = struct {
+        fn answer(worker: *WorkerRuntime) void {
+            while (worker.pendingQuestionBatchSource() != .route_recovery) std.Thread.yield() catch {};
+            worker.submitQuestionBatchAnswer(std.testing.allocator, &.{"Switch to another model"}, null) catch |err| {
+                std.debug.panic("answer failed: {s}", .{@errorName(err)});
+            };
+        }
+    };
+    var check = Check{ .runtime = &runtime };
+    var person = try std.Thread.spawn(.{}, Person.answer, .{&runtime});
+    const options = [_]types.QuestionOption{.{ .label = "Switch to another model" }};
+    const entry = types.QuestionBatchEntry{ .question = "Out of credits. What should fx do?", .options = &options };
+    const answer = try runtime.requestRouteRecoveryAnswerUntil(alloc, &.{entry}, null, .{ .ctx = &check, .fired = Check.fired, .ended = Check.ended });
+    person.join();
+    switch (answer) {
+        .answered => |labels| {
+            defer {
+                for (labels) |label| alloc.free(label);
+                alloc.free(labels);
+            }
+            try std.testing.expectEqualStrings("Switch to another model", labels[0]);
+        },
+        else => return error.TestExpectedAnswer,
+    }
+    // The wait's own work ran before the view could see no question.
+    try std.testing.expectEqual(@as(?bool, true), check.held_at_end);
+    try std.testing.expect(runtime.pendingQuestionBatchSource() != .route_recovery);
 }
 
 test "queue placement delivers each message once and in order on fuzzed sequences" {

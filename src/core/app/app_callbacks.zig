@@ -2019,7 +2019,7 @@ pub fn Bindings(comptime App: type) type {
             const agent: *AppAgent = @ptrCast(@alignCast(ctx));
             const subagent = if (comptime agents.hasAgentField(App, "role")) agent.role == .subagent else false;
             var watch = beginBillingWatch(ask.billing);
-            defer watch.end();
+            defer watch.deinit();
             var rows: [out_of_credits_options.len + 1]types.QuestionOption = undefined;
             var retry_all_text: RetryAllText = .{};
             const entry = types.QuestionBatchEntry{
@@ -2054,12 +2054,18 @@ pub fn Bindings(comptime App: type) type {
 
         fn billingWakeCheck(watch: *billing_signal.Watch) ?worker_runtime.WorkerRuntime.WakeCheck {
             if (watch.store == null) return null;
-            return .{ .ctx = @ptrCast(watch), .fired = struct {
+            const Check = struct {
                 fn fired(raw: *anyopaque) bool {
                     const held: *billing_signal.Watch = @ptrCast(@alignCast(raw));
                     return held.signalled();
                 }
-            }.fired };
+
+                fn ended(raw: *anyopaque) void {
+                    const held: *billing_signal.Watch = @ptrCast(@alignCast(raw));
+                    held.end();
+                }
+            };
+            return .{ .ctx = @ptrCast(watch), .fired = Check.fired, .ended = Check.ended };
         }
 
         fn agentBillingRequestWorked(_: *anyopaque, billing: agent_runtime.BillingFacts) void {
@@ -2091,7 +2097,7 @@ pub fn Bindings(comptime App: type) type {
             var options: [budget_kinds.len + 2]types.QuestionOption = undefined;
             const entry = types.QuestionBatchEntry{ .question = question, .options = budgetOptions(&options, switches) };
             var watch = beginBillingWatch(ask.billing);
-            defer watch.end();
+            defer watch.deinit();
             // The wait's poll, or a request on its billing key that works,
             // wakes the picker (`tests/tla/billing_wait/BillingWait.tla`
             // TimerFires, SignalSeen).
