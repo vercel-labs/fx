@@ -789,6 +789,7 @@ fn scrolled(state: menu.State, l: menu.Layout, window: usize) Scrolled {
     const at = l.line(position);
     if (at < top) top = at;
     if (at >= top + shown) top = at + 1 - shown;
+    top = @min(top, l.lines() - shown);
     if (position == 0) top = 0;
     var lines = window;
     if (top + lines < l.lines()) lines -= 1;
@@ -1513,6 +1514,32 @@ test "a tool filter that keeps no tool, or waits for the tools, draws nothing se
         }
         try testing.expectEqual(@as(usize, 1), removes);
         try testing.expectEqualStrings("↑↓ navigate     esc back", hintVariants(p)[0]);
+    }
+}
+
+test "on a short panel, a tool filter that keeps no tool, or waits for the tools, still shows why" {
+    const rows = [_]menu.Row{.{ .status = testStatus("fixture", .ready), .target = "https://h/mcp" }};
+    const tools = [_]menu.Tool{.{ .name = "echo", .description = "Echo text" }};
+    for ([_]menu.Tools{ .{ .ready = &tools }, .loading }) |listed| {
+        for ([_]u16{ 3, 4, 5, 6, 8 }) |budget| {
+            var p: Projection = .{ .rows = &rows, .tools = listed };
+            menu.open(&p.state);
+            _ = menu.press(&p.state, .{ .rows = &rows }, .enter);
+            p.state.window = serverWindow(budget);
+            p.filter = if (listed == .ready) "zzz" else "echo";
+            const l = menu.serverLayout(rows[0], p.tools, p.filter, p.state.window);
+            try testing.expect(l.lines() > l.window);
+            menu.filterChanged(&p.state, .{ .rows = &rows, .open = rows[0], .layout = l });
+            _ = menu.settle(&p.state, .{ .rows = &rows, .open = rows[0], .layout = l });
+            const text = try renderIn(p, 88, budget);
+            defer testing.allocator.free(text);
+            const why = if (listed == .ready) "  no matching tools.\n" else "loading tools…\n";
+            try testing.expect(std.mem.find(u8, text, why) != null);
+            // Only the row kept for what's below stays blank.
+            try testing.expect(!std.mem.endsWith(u8, text, "\n\n\n"));
+            // The panel scrolls the lines as the menu's next key finds them.
+            try testing.expectEqual(p.state.top, scrolled(p.state, l, p.state.window).top);
+        }
     }
 }
 
