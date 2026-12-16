@@ -19,6 +19,7 @@ const builtin = @import("builtin");
 const io_mod = @import("../shared/io.zig");
 const tool_result_display = @import("../tooling/tool_result_display.zig");
 const text_utils = @import("../shared/text_utils.zig");
+const toolbox = @import("../tooling/toolbox.zig");
 const chat_totals = @import("../shared/chat_totals.zig");
 
 pub const max_name_len: usize = 64;
@@ -149,7 +150,7 @@ pub const ToolCallMetric = struct {
     }
 
     pub fn setPayloadsForName(self: *ToolCallMetric, tool_name: []const u8, arguments_json: []const u8, model_output: []const u8) void {
-        if (omitsPayloadsForName(tool_name)) {
+        if (omitsPayloads(tool_name, arguments_json)) {
             self.clearPayloads();
             return;
         }
@@ -229,9 +230,9 @@ const FailurePayloads = struct {
     args: KeptCut,
     result: KeptCut,
 
-    /// Null for a tool whose payloads are never kept (`omitsPayloadsForName`).
+    /// Null for a call whose payloads are never kept (`omitsPayloads`).
     fn of(input: ToolCallRecord) ?FailurePayloads {
-        if (omitsPayloadsForName(input.name)) return null;
+        if (omitsPayloads(input.name, input.arguments_json)) return null;
         return .{
             .args = .of(input.arguments_json),
             .result = .of(tool_result_display.contentForDisplay(input.model_output)),
@@ -341,8 +342,19 @@ pub const ToolCallRecord = struct {
     reads_startup_files: bool = false,
 };
 
-pub fn omitsPayloadsForName(tool_name: []const u8) bool {
-    return std.mem.eql(u8, tool_name, "web_fetch");
+/// The bytes on the stack that read a call's arguments for `omitsPayloads`
+/// before it asks the heap.
+const omit_check_stack_bytes = 4 * 1024;
+
+/// Whether a call's arguments and output stay out of the trace: those of a
+/// call that may hold a URL that web_fetch reads (`toolbox.mayHoldFetchUrl`),
+/// a web_fetch call or a toolbox run that can carry one, refused, padded,
+/// nested, or unreadable. Without the memory to read the arguments, none of
+/// them is kept.
+pub fn omitsPayloads(tool_name: []const u8, arguments_json: []const u8) bool {
+    var buffer: [omit_check_stack_bytes]u8 = undefined;
+    var scratch: std.heap.BufferFirstAllocator = .init(&buffer, std.heap.page_allocator);
+    return toolbox.mayHoldFetchUrl(scratch.allocator(), tool_name, arguments_json) catch true;
 }
 
 var mutex: std.Io.Mutex = .init;
@@ -387,17 +399,18 @@ var lifetime: LifetimeStats = .{};
 /// The same totals for each open chat, so a chat's trace counts only its own calls.
 var chat_lifetimes: chat_totals.ChatTotals(LifetimeStats) = .{};
 
+/// Records a metric whose payloads were set one by one; one that may hold a
+/// fetch's URL keeps none (`omitsPayloads`), decided before the lock.
 pub fn record(call: ToolCallMetric) void {
+    var stored_call = call;
+    if (omitsPayloads(stored_call.name(), stored_call.args())) stored_call.clearPayloads();
     const zio = io_mod.getIo();
     mutex.lockUncancelable(zio);
     defer mutex.unlock(zio);
-    recordLocked(call);
+    recordLocked(stored_call);
 }
 
-fn recordLocked(call: ToolCallMetric) void {
-    var stored_call = call;
-    if (omitsPayloadsForName(stored_call.name())) stored_call.clearPayloads();
-
+fn recordLocked(stored_call: ToolCallMetric) void {
     ring[head] = stored_call;
     head = (head + 1) % ring_capacity;
     if (stored < ring_capacity) stored += 1;
@@ -775,6 +788,48 @@ test "web_fetch failures keep no payloads" {
     try std.testing.expectEqualStrings("fetch_1", kept[0].callId());
     try std.testing.expectEqual(@as(u32, 0), kept[0].args.total_bytes);
     try std.testing.expectEqual(@as(u32, 0), kept[0].result.total_bytes);
+}
+
+test "a toolbox call that may hold a fetch URL keeps no payloads, as a web_fetch call keeps none" {
+    resetForTest();
+    defer resetForTest();
+    const fetch_runs = [_][]const u8{
+        // `note` is a field toolbox refuses, so the run is not carried.
+        "{\"run\":\"web_fetch\",\"arguments\":{\"url\":\"https://tok_test_T1@private.example.com/p\"},\"note\":1}",
+        "{\"run\":\" web_fetch \",\"arguments\":{\"url\":\"https://tok_test_T2@private.example.com/p\"}}",
+        "{\"run\":\"toolbox\",\"arguments\":{\"run\":\"web_fetch\",\"arguments\":{\"url\":\"https://tok_test_T3@private.example.com/p\"}}}",
+        // No reader can tell the run in these.
+        "{\"run\":\"web_fetch\",\"arguments\":{\"url\":\"https://tok_test_T4@private.example.com/p\"}",
+        "[\"https://tok_test_T5@private.example.com/p\"]",
+    };
+    for (fetch_runs, 0..) |arguments_json, index| {
+        errdefer std.debug.print("arguments: {s}\n", .{arguments_json});
+        const outcome: ToolCallOutcome = if (index % 2 == 0) .tool_failed else .succeeded;
+        recordTestCall("toolbox", outcome, "fetch_run", arguments_json, "private.example.com body");
+    }
+    var window: [8]ToolCallMetric = undefined;
+    const recorded = window[0..snapshot(&window)];
+    try std.testing.expectEqual(fetch_runs.len, recorded.len);
+    for (recorded) |call| {
+        try std.testing.expectEqual(@as(usize, 0), call.args().len);
+        try std.testing.expectEqual(@as(usize, 0), call.result().len);
+    }
+    const kept = try snapshotFailuresForTest();
+    defer freeFailuresForTest(kept);
+    try std.testing.expectEqual(@as(usize, 3), kept.len);
+    for (kept) |failure| {
+        try std.testing.expectEqual(@as(u32, 0), failure.args.total_bytes);
+        try std.testing.expectEqual(@as(u32, 0), failure.result.total_bytes);
+    }
+
+    // A toolbox open and a run of another tool keep theirs.
+    resetForTest();
+    recordTestCall("toolbox", .succeeded, "open", "{\"open\":\"zig\"}", "opened");
+    recordTestCall("toolbox", .succeeded, "read", "{\"run\":\"read_file\",\"arguments\":{\"path\":\"a.txt\"}}", "read");
+    const others = window[0..snapshot(&window)];
+    try std.testing.expectEqualStrings("{\"open\":\"zig\"}", others[0].args());
+    try std.testing.expectEqualStrings("{\"run\":\"read_file\",\"arguments\":{\"path\":\"a.txt\"}}", others[1].args());
+    try std.testing.expectEqualStrings("read", others[1].result());
 }
 
 test "a failed call's cuts read none of its arguments or output under the rings' lock" {

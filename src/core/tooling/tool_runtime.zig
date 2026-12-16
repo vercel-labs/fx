@@ -155,6 +155,13 @@ pub const CommandStatusSink = struct {
     show_fn: *const fn (context: *anyopaque, shell_call: types.ToolLifecycleId, text: []const u8) void,
 };
 
+/// A surface's place for a tool call's progress line: `show_fn` shows `text`
+/// on the row of the call `call` names.
+pub const ProgressSink = struct {
+    context: *anyopaque,
+    show_fn: *const fn (context: *anyopaque, call: types.ToolLifecycleId, text: []const u8) void,
+};
+
 pub const Context = struct {
     observer: ?*observation.Observer = null,
     workspace_root: []const u8,
@@ -262,13 +269,13 @@ pub const Context = struct {
     /// What this agent lends a command's `fx mcp call` for the command's
     /// life, or null where commands get no bridge (`AgentBridge`).
     mcp_call_agent: ?mcp_call_capability.AgentCapability = null,
-    mcp_progress_ctx: ?*anyopaque = null,
-    on_mcp_progress: ?*const fn (*anyopaque, types.ToolLifecycleId, []const u8) void = null,
+    /// Where an MCP call's progress shows. Null shows it as the call's output.
+    mcp_progress: ?ProgressSink = null,
     /// Where a command's status line shows (`fx session status`). Null where
     /// the surface shows none.
     command_status: ?CommandStatusSink = null,
-    tool_progress_ctx: ?*anyopaque = null,
-    on_tool_progress: ?*const fn (*anyopaque, types.ToolLifecycleId, []const u8) void = null,
+    /// Where a subagent call's progress shows. Null shows none.
+    tool_progress: ?ProgressSink = null,
     /// Where a tool call shows rows for tool calls it makes itself: the MCP
     /// calls of an `fx mcp call` its command runs. Null shows none.
     nested_tool_lifecycle: ?ToolLifecyclePublisher = null,
@@ -286,10 +293,8 @@ pub const Context = struct {
     web_fetch_artifact_error: ?anyerror = null,
     web_search_runtime_ready: bool = false,
     web_search_backend: ?tool_dispatch.WebSearchBackend = null,
-    web_search_progress_ctx: ?*anyopaque = null,
-    on_web_search_progress: ?tool_dispatch.WebSearchProgressFn = null,
-    web_fetch_progress_ctx: ?*anyopaque = null,
-    on_web_fetch_progress: ?tool_dispatch.WebFetchProgressFn = null,
+    web_search_progress: ?tool_dispatch.WebSearchProgressSink = null,
+    web_fetch_progress: ?tool_dispatch.WebFetchProgressSink = null,
     workspace_executor: ?js_host_workspace.Executor = null,
     host_sandbox_default: tool_admission.HostSandboxDefault = .none,
     /// The sandbox policy for shell commands. Null when sandbox execution is off.
@@ -973,13 +978,9 @@ fn emitMcpProgress(raw_context: *anyopaque, progress: tool_mcp_runtime.Progress)
             "MCP progress {d:.2}",
             .{progress.progress},
         ) catch "MCP progress";
-    if (bridge.ctx.on_mcp_progress) |publish| {
+    if (bridge.ctx.mcp_progress) |sink| {
         if (bridge.ctx.output_chunk_lifecycle_id) |lifecycle_id| {
-            publish(
-                bridge.ctx.mcp_progress_ctx orelse bridge.ctx.output_chunk_ctx,
-                lifecycle_id,
-                text,
-            );
+            sink.show_fn(sink.context, lifecycle_id, text);
             return;
         }
     }
@@ -1130,7 +1131,9 @@ const McpCallBridgeState = struct {
             .authorize_fn = authorizeBridgeCall,
             .call_fn = runBridgeCall,
             .lookup_fn = lookupBridge,
-            .status_fn = if (self.runtime.command_status != null) showBridgeStatus else null,
+            // A status is part of the experiment; with it off the bridge still
+            // answers a command that sends one, and nothing shows it.
+            .status_fn = if (self.runtime.command_status != null and experiments.on(.child_cooperation)) showBridgeStatus else null,
         };
     }
 };
@@ -1557,9 +1560,10 @@ const BridgeCallRow = struct {
             .cancelled_summary = try tool_presentation.bridgeCallRowSummary(arena, self.words, .cancelled),
             .mcp_tool = self.name,
         } });
+        const line = try tool_presentation.mcpCallLine(arena, .active, self.words);
         try self.publisher.push(.{ .progress = .{
             .id = self.id,
-            .text = try tool_presentation.formatToolActionValue(arena, tool_presentation.mcp_using_label, self.words),
+            .text = try tool_presentation.formatToolActionValue(arena, line.label, line.value),
         } });
     }
 
@@ -2586,10 +2590,8 @@ fn typedDispatchContext(ctx: Context, arena: Allocator) tool_dispatch.DispatchCo
         .tool_capabilities = capabilities,
         .web_search_backend = ctx.web_search_backend,
         .gateway_routing = ctx.gatewayRouting(),
-        .web_search_progress_ctx = ctx.web_search_progress_ctx,
-        .on_web_search_progress = ctx.on_web_search_progress,
-        .web_fetch_progress_ctx = ctx.web_fetch_progress_ctx,
-        .on_web_fetch_progress = ctx.on_web_fetch_progress,
+        .web_search_progress = ctx.web_search_progress,
+        .web_fetch_progress = ctx.web_fetch_progress,
         .host_tool_provider = ctx.host_tool_provider,
         .mcp_ctx = ctx.mcp_ctx,
         .mcp_call_tool = ctx.mcp_call_tool,
@@ -3503,8 +3505,7 @@ const SubagentProgressBridge = struct {
     alloc: Allocator,
     call: ToolCall,
     renderer: types.SubagentStatusRenderer,
-    progress_ctx: *anyopaque,
-    progress_fn: *const fn (*anyopaque, types.ToolLifecycleId, []const u8) void,
+    progress: ProgressSink,
     lifecycle_id: types.ToolLifecycleId,
 
     fn init(alloc: Allocator, ctx: Context, call: ToolCall) ?SubagentProgressBridge {
@@ -3512,8 +3513,7 @@ const SubagentProgressBridge = struct {
             .alloc = alloc,
             .call = call,
             .renderer = ctx.subagent_status_renderer orelse return null,
-            .progress_ctx = ctx.tool_progress_ctx orelse return null,
-            .progress_fn = ctx.on_tool_progress orelse return null,
+            .progress = ctx.tool_progress orelse return null,
             .lifecycle_id = ctx.output_chunk_lifecycle_id orelse return null,
         };
     }
@@ -3535,7 +3535,7 @@ const SubagentProgressBridge = struct {
         defer self.alloc.free(first_line);
         const row = self.alloc.print("● {s}\n  {s}", .{ first_line, status_line }) catch return;
         defer self.alloc.free(row);
-        self.progress_fn(self.progress_ctx, self.lifecycle_id, row);
+        self.progress.show_fn(self.progress.context, self.lifecycle_id, row);
     }
 };
 
@@ -3558,8 +3558,7 @@ test "subagent progress publishes a complete two-line lifecycle row" {
         .alloc = std.testing.allocator,
         .call = .{ .id = "child", .name = "subagent", .arguments_json = "{\"action\":\"message\",\"agent\":\"reviewer\",\"message\":\"inspect auth\"}" },
         .renderer = .{ .ctx = &capture, .render_fn = Capture.render },
-        .progress_ctx = &capture,
-        .progress_fn = Capture.publish,
+        .progress = .{ .context = &capture, .show_fn = Capture.publish },
         .lifecycle_id = .{ .turn_id = 4, .call_id = "child" },
     };
     bridge.sink().publish(.{
@@ -4078,13 +4077,11 @@ const TestRuntime = struct {
     auto_classifier: permission_auto_classifier.Classifier = .disabled(),
     web_search_runtime_ready: bool = false,
     web_search_backend: ?tool_dispatch.WebSearchBackend = null,
-    web_search_progress_ctx: ?*anyopaque = null,
-    on_web_search_progress: ?tool_dispatch.WebSearchProgressFn = null,
+    web_search_progress: ?tool_dispatch.WebSearchProgressSink = null,
     web_fetch_runtime: ?*web_fetch_runtime.Runtime = null,
     web_fetch_artifact_store: ?*web_fetch_artifacts.Store = null,
     web_fetch_artifact_error: ?anyerror = null,
-    web_fetch_progress_ctx: ?*anyopaque = null,
-    on_web_fetch_progress: ?tool_dispatch.WebFetchProgressFn = null,
+    web_fetch_progress: ?tool_dispatch.WebFetchProgressSink = null,
     workspace_executor: ?js_host_workspace.Executor = null,
     host_sandbox_default: tool_admission.HostSandboxDefault = .none,
 
@@ -4159,10 +4156,8 @@ const TestRuntime = struct {
             .web_fetch_artifact_error = self.web_fetch_artifact_error,
             .web_search_runtime_ready = self.web_search_runtime_ready,
             .web_search_backend = self.web_search_backend,
-            .web_search_progress_ctx = self.web_search_progress_ctx,
-            .on_web_search_progress = self.on_web_search_progress,
-            .web_fetch_progress_ctx = self.web_fetch_progress_ctx,
-            .on_web_fetch_progress = self.on_web_fetch_progress,
+            .web_search_progress = self.web_search_progress,
+            .web_fetch_progress = self.web_fetch_progress,
             .workspace_executor = self.workspace_executor,
             .host_sandbox_default = self.host_sandbox_default,
             .interactive = self.interactive,
@@ -4548,9 +4543,9 @@ const WebSearchBackendFixture = struct {
     ) anyerror!web_search_contract.ExecutionOutput {
         const self: *@This() = @ptrCast(@alignCast(raw_ctx));
         self.calls += 1;
-        if (ctx.on_web_search_progress) |on_progress| {
-            on_progress(ctx.web_search_progress_ctx.?, ctx.tool_call_id, .{ .query_started = request.query });
-            on_progress(ctx.web_search_progress_ctx.?, ctx.tool_call_id, .{ .results_received = .{
+        if (ctx.web_search_progress) |progress| {
+            progress.on_progress(progress.context, ctx.tool_call_id, .{ .query_started = request.query });
+            progress.on_progress(progress.context, ctx.tool_call_id, .{ .results_received = .{
                 .query = request.query,
                 .result_count = 3,
             } });
@@ -5439,8 +5434,7 @@ test "valid allowed web_search emits searching query status" {
     var rt = TestRuntime{
         .web_search_runtime_ready = true,
         .web_search_backend = .{ .ctx = @ptrCast(&backend), .execute_fn = WebSearchBackendFixture.search },
-        .web_search_progress_ctx = @ptrCast(&progress),
-        .on_web_search_progress = WebSearchProgressCapture.onProgress,
+        .web_search_progress = .{ .context = @ptrCast(&progress), .on_progress = WebSearchProgressCapture.onProgress },
     };
     defer rt.deinit(alloc);
     var arena_state = std.heap.ArenaAllocator.init(alloc);
@@ -5464,8 +5458,7 @@ test "invalid web_search emits no searching status" {
     var rt = TestRuntime{
         .web_search_runtime_ready = true,
         .web_search_backend = .{ .ctx = @ptrCast(&backend), .execute_fn = WebSearchBackendFixture.search },
-        .web_search_progress_ctx = @ptrCast(&progress),
-        .on_web_search_progress = WebSearchProgressCapture.onProgress,
+        .web_search_progress = .{ .context = @ptrCast(&progress), .on_progress = WebSearchProgressCapture.onProgress },
     };
     defer rt.deinit(alloc);
     var arena_state = std.heap.ArenaAllocator.init(alloc);
@@ -5489,8 +5482,7 @@ test "web_search emits found result count status" {
     var rt = TestRuntime{
         .web_search_runtime_ready = true,
         .web_search_backend = .{ .ctx = @ptrCast(&backend), .execute_fn = WebSearchBackendFixture.search },
-        .web_search_progress_ctx = @ptrCast(&progress),
-        .on_web_search_progress = WebSearchProgressCapture.onProgress,
+        .web_search_progress = .{ .context = @ptrCast(&progress), .on_progress = WebSearchProgressCapture.onProgress },
     };
     defer rt.deinit(alloc);
     var arena_state = std.heap.ArenaAllocator.init(alloc);
@@ -10281,6 +10273,39 @@ const TestBridgeAgent = struct {
         return openBridgeRequest(arena, .{ .ctx = ctx }, opening);
     }
 };
+
+const CommandStatusCapture = struct {
+    shown: usize = 0,
+
+    fn show(raw: *anyopaque, shell_call: types.ToolLifecycleId, text: []const u8) void {
+        _ = .{ shell_call, text };
+        const self: *CommandStatusCapture = @ptrCast(@alignCast(raw));
+        self.shown += 1;
+    }
+};
+
+test "a command's status reaches its surface only while the child_cooperation experiment is on" {
+    const alloc = std.testing.allocator;
+    var rt = TestRuntime{};
+    defer rt.deinit(alloc);
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var capture: CommandStatusCapture = .{};
+    var ctx = rt.context();
+    ctx.command_status = .{ .context = @ptrCast(&capture), .show_fn = CommandStatusCapture.show };
+    const opening: mcp_call_capability.Opening = .{ .agent_id = 1, .row = .{ .shell_call = .{ .turn_id = 1, .call_id = "shell-1" } } };
+
+    const on = try openBridgeRequest(arena, .{ .ctx = ctx }, opening);
+    try std.testing.expect(on.status("building"));
+    try std.testing.expectEqual(@as(usize, 1), capture.shown);
+
+    experiments.forceForTest(.child_cooperation, false);
+    defer experiments.forceForTest(.child_cooperation, true);
+    const off = try openBridgeRequest(arena, .{ .ctx = ctx }, opening);
+    try std.testing.expect(!off.status("hidden"));
+    try std.testing.expectEqual(@as(usize, 1), capture.shown);
+}
 
 /// What the bridge answers `tool`, called as a shell command's `fx mcp call` is,
 /// while a shell call runs under `rt` with `start_grants` in its request, and

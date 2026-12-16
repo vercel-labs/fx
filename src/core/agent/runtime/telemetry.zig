@@ -61,6 +61,9 @@ pub const GatewayCallFacts = struct {
     cache_read_tokens: ?u32 = null,
     cache_write_tokens: ?u32 = null,
     first_output_ms: ?u32 = null,
+    /// How the reply classifies (`types.classifyProviderCompletion`), or null
+    /// for a call that returned no reply.
+    disposition: ?types.ProviderCompletionDisposition = null,
 };
 
 pub fn recordGatewayCallMetricWithDiagnostics(
@@ -90,6 +93,8 @@ pub fn recordGatewayCallMetricWithDiagnostics(
         .step_id = ctx.step_id,
         .subagent_id = ctx.subagent_id,
         .chat = ctx.chat,
+        .try_number = ctx.try_number,
+        .disposition = facts.disposition,
     };
     call.setModel(model);
     if (provider.len > 0) call.setProvider(provider);

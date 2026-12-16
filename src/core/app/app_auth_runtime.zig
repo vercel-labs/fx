@@ -1,5 +1,5 @@
 const std = @import("std");
-const input_loop_guard = @import("../shared/input_loop_guard.zig");
+const app_host_calls = @import("app_host_calls.zig");
 const agents = @import("../agents/agents.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const config_runtime = @import("../config/config_runtime.zig");
@@ -2481,9 +2481,22 @@ pub fn Runtime(comptime App: type) type {
                 .intent = .post_oauth,
                 // A request that waits for the person's answer sends nothing
                 // until they answer, and the switch ends that wait.
-                .stream_active = turnBlocksProviderSwitch(app, agent),
+                .stream_active = turnBlocksProviderSwitch(app, agent) and !renewsOwnAnswerWait(app, agent, provider),
                 .queued_prompts = agent.worker.queuedPromptCount(),
             }) == .busy;
+        }
+
+        /// `agent`'s request, a subagent's too, waits for the person's answer
+        /// on `provider`, as after a refusal whose card offers Sign in. A
+        /// sign-in to that provider switches nothing: it renews the login the
+        /// request reads again when the person retries. A subagent's wait
+        /// does not end on a provider switch, so a sign-in to another
+        /// provider still waits for it (`tests/e2e/tui-host-switch.test.ts`
+        /// "S3b: Sign in on a refused request's card opens the sign-in for
+        /// that subagent").
+        fn renewsOwnAnswerWait(app: *App, agent: *AppAgent, provider: model_provider.ProviderId) bool {
+            if (comptime !provider_runtime.supported(App)) return false;
+            return provider_runtime.providerOf(app, agent).eql(provider) and waitsForPersonAnswer(app, agent);
         }
 
         fn signInLabel(provider: model_provider.ProviderId) []const u8 {
@@ -3369,16 +3382,34 @@ pub fn Runtime(comptime App: type) type {
             if (io_mod.getenv("FX_NO_OPEN_BROWSER") == null) try openSignInBrowser(app);
         }
 
+        /// Opens the sign-in page in the browser off the input loop
+        /// (`app_host_calls.zig`). The page stays on screen to copy, so an
+        /// open that fails leaves the person the URL, and the tick only
+        /// traces it (`collectSignInBrowserFacts`). While an open still runs,
+        /// another starts nothing. A test app with no jobs opens in place.
         fn openSignInBrowser(app: *App) !void {
             const url = (try app.auth.signInBrowserUrlAlloc(app.alloc)) orelse return;
             defer app.alloc.free(url);
-            const opener = app.urlOpener();
-            const known = if (opener.starts_child) input_loop_guard.beginKnownWait(.sign_in_browser, &.{.process_run_child}) else null;
-            const opened = opener.open(app.alloc, url);
-            if (known) |scope| scope.end();
-            if (!try opened) {
+            if (comptime @hasField(App, "host_calls")) {
+                var call = try app_host_calls.OpenUrl.init(app.urlOpener(), url);
+                app.host_calls.sign_in_open.begin(app.alloc, call) catch |err| {
+                    call.deinit();
+                    debug_trace.logf("auth", "login browser open not started err={s}", .{@errorName(err)});
+                };
+                return;
+            }
+            if (!try app.urlOpener().open(app.alloc, url)) {
                 debug_trace.logf("auth", "login browser launcher failed", .{});
             }
+        }
+
+        /// The end of a sign-in page open, once it ended: the page shows its
+        /// URL either way, so a failed open is only traced.
+        pub fn collectSignInBrowserFacts(app: *App) void {
+            if (comptime !@hasField(App, "host_calls")) return;
+            var call = app.host_calls.sign_in_open.take() orelse return;
+            defer call.deinit();
+            if (!call.opened) debug_trace.logf("auth", "login browser launcher failed", .{});
         }
 
         pub fn selectCredentialSource(app: *App, source: credentials.Source) !bool {
@@ -3632,11 +3663,19 @@ pub fn Runtime(comptime App: type) type {
         /// (`tests/tla/subagent/ViewWaits.tla` ModelChosen). The provider
         /// picker shows and takes keys during the turn only then.
         pub fn requestWaitsForAnswer(app: *App, agent: *const AppAgent) bool {
-            if (comptime !@hasField(AppAgent, "worker")) return false;
-            if (comptime !@hasDecl(@TypeOf(agent.worker), "requestRecoveryEnd")) return false;
             if (comptime agents.hasAgentField(App, "role")) {
                 if (agent.role == .subagent) return false;
             }
+            return waitsForPersonAnswer(app, agent);
+        }
+
+        /// Whether `agent`'s request, a subagent's too, waits for the
+        /// person's answer after a failure other than an expired sign-in,
+        /// with no answer given yet. Such a request sends nothing until they
+        /// answer.
+        fn waitsForPersonAnswer(app: *App, agent: *const AppAgent) bool {
+            if (comptime !@hasField(AppAgent, "worker")) return false;
+            if (comptime !@hasDecl(@TypeOf(agent.worker), "requestRecoveryEnd")) return false;
             // The status row may still show a wait the person answered.
             if (agent.worker.recoveryAnswerUnread()) return false;
             if (comptime @hasDecl(App, "agentWaitsForAnswer")) return app.agentWaitsForAnswer(agent);
