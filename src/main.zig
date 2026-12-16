@@ -10558,7 +10558,18 @@ fn expectShellSettlementFrame(detail: bool) !void {
     const menu = &app.instances.agents_menu;
     menu.open = true;
     menu.tab = .shells;
-    menu.detail = detail;
+    defer menu.deinit(alloc);
+    const list = app.agentsMenuProjection();
+    try std.testing.expectEqual(1, list.rows.len);
+    try std.testing.expectEqual(false, list.selected_closable);
+    const hints = @import("ui/footer/agents_menu_presentation.zig").hintVariants;
+    for (hints(list)) |hint| try std.testing.expect(std.mem.find(u8, hint, "delete close") == null);
+    if (detail) {
+        try std.testing.expect(try App.AgentsAppRuntime.submitMenu(app));
+        const shown = app.agentsMenuProjection();
+        try std.testing.expect(shown.detail.len > 0);
+        for (hints(shown)) |hint| try std.testing.expect(std.mem.find(u8, hint, "enter stop shell") == null);
+    }
     App.AgentsAppRuntime.noteFinishedTurns(app);
     app.shell.render_requests = .{};
     executions.observeTtyState("shell-1", if (detail) .lost else .{ .stopped = null });

@@ -1374,11 +1374,50 @@ for (const exit of ["external kill in details", "confirmed Delete"] as const) {
   });
 }
 
+scenario("Activity removes a read-only tty shell after its command exits", async (profile) => {
+  const pidFile = join(profile.workspace, "tty.pid");
+  profile.script("Start tty.", [
+    () => fakeGatewayToolCall("tty", "shell", { request: {
+      action: "run", command: `echo $$ > '${pidFile}'; exec sleep 300`, profile: "clean", tty: true, yield_time_ms: 300,
+    } }),
+    () => fakeGatewayFinalText("TTY_RUNNING"),
+  ]);
+  const shell = await profile.launch();
+  const { session } = shell;
+  await session.sendText("Start tty.");
+  await session.waitForReplyAndTurnEnd("TTY_RUNNING", 30_000);
+  const pid = await pidWrittenTo(pidFile);
+  await session.waitForPane((pane) => footerRow(pane).endsWith("1 shell · main ↓"), 10_000);
+  await session.sendText("/shells");
+  const list = await session.waitForText("[Shells]", 10_000);
+  expect(list).toMatch(/^  \$ shell-.*running/m);
+  expect(list).not.toContain("delete close");
+  await session.sendKeys("DC");
+  await session.sendKeys("DC");
+  await session.sendKeys("Enter");
+  const detail = await session.waitForText("↑↓ scroll", 10_000);
+  expect(detail).not.toContain("enter stop shell");
+  expect(processAlive(pid)).toBe(true);
+  await session.sendKeys("Escape");
+  await session.waitForText("[Shells]", 10_000);
+  await session.sendKeys("Escape");
+  await session.waitForText("1 shell · main ↓", 10_000);
+  signalProcess(pid, "SIGKILL");
+  await waitFor(() => !processAlive(pid), "tty shell process to exit", 10_000);
+  await session.waitForPane((pane) => footerRow(pane).endsWith("gpt-5") && !footerRow(pane).includes("1 shell"), 10_000);
+  await session.sendText("/shells");
+  await session.waitForText("No shells are running.", 10_000);
+  await session.sendKeys("Escape");
+  await session.waitForPane((pane) => !pane.includes("[Shells]"), 10_000);
+  await shell.quit();
+});
+
 scenario("Activity opens for a shell alone, filters by command, and stops the selected process", async (profile) => {
   const pidFile = join(profile.workspace, "shell.pid");
+  const command = `echo activityprobe; echo $$ > '${pidFile}'; exec sleep 120`;
   profile.script("Start the job.", [
     () => fakeGatewayToolCall("s1", "shell", {
-      action: "run", command: `echo activityprobe; echo $$ > '${pidFile}'; exec sleep 120`, yield_time_ms: 100,
+      action: "run", command, yield_time_ms: 100,
     }),
     () => fakeGatewayFinalText("JOB_RUNNING"),
   ]);
@@ -1404,7 +1443,7 @@ scenario("Activity opens for a shell alone, filters by command, and stops the se
   await session.waitForText("enter stop shell", 10_000);
   for (let i = 0; i < 6; i++) await session.sendKeys("Down");
   const detail = await session.waitForText("Stop shell", 10_000);
-  expect(detail).toContain("exec sleep 120");
+  expect(detail.replace(/\s+/g, "")).toContain(command.replace(/\s+/g, ""));
   expect(detail).toMatch(/^  output\s+activityprobe *$/m);
   await session.sendKeys("Escape");
   await session.waitForText("[Shells]", 10_000);
@@ -1486,6 +1525,7 @@ scenario("/monitor opens an inline menu with list, 40-column fit, detail, stop a
   expect(detailPane).toContain("^MAIN GREEN$");
   for (let i = 0; i < 5; i++) await shell.session.sendKeys("Down");
   const commandPane = await shell.session.waitForText("Stop monitor", 30_000);
+  expect(commandPane).toContain("Stop monitor");
   expect(commandPane).toContain("--paginate");
   expect(commandPane.replace(/\s+/g, "")).toContain(longCmd.replace(/\s+/g, ""));
 
@@ -1514,6 +1554,7 @@ scenario("/monitor opens an inline menu with list, 40-column fit, detail, stop a
   await shell.session.waitForText("No monitors are running.", 30_000);
   const emptyPane = await shell.session.capturePane();
   expect(emptyPane).toContain("[Monitors]");
+  expect(emptyPane).toContain("No monitors are running.");
   expect(emptyPane.slice(emptyPane.indexOf("Activities 0"))).not.toMatch(/◎ mon-\d+/);
   expect(emptyPane).not.toContain("monitor: No monitors are running.");
   await shell.session.sendKeys("Escape");

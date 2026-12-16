@@ -2195,6 +2195,7 @@ fn callTtyRun(
         .replay_capability = ctx.session_child_capability,
     }) catch |err| return runtimeFailure(ctx, err);
     capacity_reserved = false;
+    if (observed.state == .running) if (ctx.terminal_client) |client| client.noteTtyIndexed();
     session_owned = false;
     endTtyStartMark(ctx, started.session.session_id);
     start_marked = false;

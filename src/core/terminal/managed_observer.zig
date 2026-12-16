@@ -304,6 +304,7 @@ pub fn syncOwned(ctx: Context, requested_session_id: []const u8) !SyncOutcome {
             .replay_capability = ctx.owner,
         });
         defer prepared.deinit(ctx.alloc);
+        if (observed.state == .running) ctx.terminal_client.noteTtyIndexed();
         try ctx.managed_runtime.cancelDelivery(
             prepared.snapshot.execution_id,
             prepared.reservation_id,

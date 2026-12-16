@@ -2761,6 +2761,10 @@ pub fn Runtime(comptime App: type) type {
         /// changes Activity even when no worker event redraws the transcript.
         pub fn noteFinishedTurns(app: *App) void {
             const menu = &app.instances.agents_menu;
+            if (app.terminal_client.takeCommandChanges()) |changes| {
+                if (firstOpen(app)) app.main_agent.managed_executions.reconcileTtyCommands(changes);
+                for (app.child_agents.items) |child| child.agent.managed_executions.reconcileTtyCommands(changes);
+            }
             var changed = menu.shellClockDue(io_mod.milliTimestamp());
             if (firstOpen(app)) {
                 changed = noteFinished(&app.main_agent, app.agent_on_screen == null) or changed;

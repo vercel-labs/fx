@@ -277,6 +277,7 @@ const LauncherControl = struct {
 };
 
 pub const WorkTracker = struct {
+    command_change: ?*std.atomic.Value(bool) = null,
     context: ?*anyopaque,
     update_fn: *const fn (?*anyopaque, bool) void,
 
@@ -663,6 +664,10 @@ const UnsupportedRegistry = struct {
         return true;
     }
 
+    pub fn commandEnded(_: *UnsupportedRegistry, _: []const u8) ?bool {
+        return false;
+    }
+
     pub fn hasLiveSession(_: *UnsupportedRegistry) bool {
         return false;
     }
@@ -841,6 +846,22 @@ const SupportedRegistry = struct {
         self.mutex.lockUncancelable(zio);
         defer self.mutex.unlock(zio);
         return self.exiting;
+    }
+
+    /// Only a cached observation. A busy terminal must not stall the host loop.
+    pub fn commandEnded(self: *SupportedRegistry, session_id: []const u8) ?bool {
+        const zio = io_mod.getIo();
+        if (!self.mutex.tryLock()) return null;
+        defer self.mutex.unlock(zio);
+        for (self.sessions) |candidate| {
+            const session = candidate orelse continue;
+            if (!std.mem.eql(u8, session.id, session_id)) continue;
+            if (!session.mutex.tryLock()) return null;
+            defer session.mutex.unlock(zio);
+            return session.commandEndedLocked();
+        }
+        // A durable catalog entry need not be resident in this process.
+        return false;
     }
 
     pub fn hasLiveSession(self: *SupportedRegistry) bool {
@@ -2210,7 +2231,10 @@ const Session = struct {
         self.mutex.lockUncancelable(zio);
         const ended = self.commandEndedLocked();
         const notice = if (ended) self.end_notice else null;
-        if (ended) self.end_notice = null;
+        if (ended) {
+            self.end_notice = null;
+            if (self.tracker.command_change) |changed| changed.store(true, .release);
+        }
         self.mutex.unlock(zio);
         if (notice) |value| value.notify(value.id);
     }
@@ -5012,6 +5036,38 @@ test "session initialization owns durable resources" {
         checkSessionInitAllocationFailures,
         .{},
     );
+}
+
+test "Activity does not infer a tty exit from an unknown registry id" {
+    const alloc = std.testing.allocator;
+    var fixture = try TestDurableFixture.init(alloc);
+    defer fixture.deinit();
+    var registry = SupportedRegistry.init(alloc, .{ .context = null, .update_fn = ignoreWorkUpdate }, &fixture.profile, "test-host");
+    defer registry.deinit();
+    try std.testing.expectEqual(@as(?bool, false), registry.commandEnded("terminal-from-catalog"));
+}
+
+test "Activity learns that a tty command ended before its output drains" {
+    const alloc = std.testing.allocator;
+    var fixture = try TestDurableFixture.init(alloc);
+    defer fixture.deinit();
+    var changed = std.atomic.Value(bool).init(false);
+    var session = try Session.init(
+        alloc,
+        .{ .context = null, .update_fn = ignoreWorkUpdate, .command_change = &changed },
+        &fixture.profile,
+        "test-host",
+        try alloc.dupe(u8, "terminal-activity"),
+        .{ .cwd = "/workspace", .shell = .{ .executable = .{ .path = "/bin/zsh" } } },
+        testPersistence("/workspace"),
+    );
+    defer session.deinitUnlaunched();
+    session.lifecycle = .running;
+    session.sendEndNoticeNow();
+    try std.testing.expect(!changed.load(.acquire));
+    session.markCommandEnded();
+    try std.testing.expectEqual(contracts.Lifecycle.running, session.lifecycle);
+    try std.testing.expectEqual(true, changed.load(.acquire));
 }
 
 test "terminal state does not release live work before backend cleanup" {

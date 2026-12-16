@@ -441,6 +441,8 @@ const CapturedAuthority = struct {
 };
 
 const TtyAuthority = struct {
+    /// The launcher can report exit before the last output is ready to deliver.
+    command_ended: bool = false,
     session_id: []const u8,
     cursor: TtyCursor,
 };
@@ -730,6 +732,10 @@ const Entry = struct {
             .stopped => |status| .{ .stopped = status },
             .lost => .lost,
         };
+    }
+
+    fn shellRunning(self: *Entry) bool {
+        return !self.isTerminal() and !(self.backend_state == .tty and self.backend_state.tty.command_ended);
     }
 
     fn isTerminal(self: *Entry) bool {
@@ -1711,6 +1717,28 @@ pub const Runtime = struct {
         return self.shell_list_changed.swap(false, .acq_rel);
     }
 
+    /// A command exit removes the live row, but does not settle output or
+    /// advance the cursor. The terminal observer still owns final delivery.
+    pub fn reconcileTtyCommands(self: *Runtime, changes: anytype) void {
+        const zio = io_mod.getIo();
+        if (!self.mutex.tryLock()) return changes.retry();
+        defer self.mutex.unlock(zio);
+        for (self.entries) |candidate| {
+            const entry = candidate orelse continue;
+            if (entry.backend_kind != .tty) continue;
+            if (!entry.mutex.tryLock()) {
+                changes.retry();
+                continue;
+            }
+            defer entry.mutex.unlock(zio);
+            if (entry.backend_state != .tty or !entry.shellRunning()) continue;
+            if (changes.ended(entry.execution_id)) {
+                entry.backend_state.tty.command_ended = true;
+                entry.noteShellChange();
+            }
+        }
+    }
+
     pub fn runningShellCount(self: *Runtime) usize {
         const zio = io_mod.getIo();
         self.mutex.lockUncancelable(zio);
@@ -1721,7 +1749,7 @@ pub const Runtime = struct {
             if (entry.monitor_owned) continue;
             entry.mutex.lockUncancelable(zio);
             defer entry.mutex.unlock(zio);
-            if (!entry.isTerminal()) count += 1;
+            if (entry.shellRunning()) count += 1;
         }
         return count;
     }
@@ -1738,7 +1766,7 @@ pub const Runtime = struct {
             if (entry.monitor_owned) continue;
             entry.mutex.lockUncancelable(zio);
             defer entry.mutex.unlock(zio);
-            if (entry.isTerminal()) continue;
+            if (!entry.shellRunning()) continue;
             try rows.append(arena, .{
                 .execution_id = try arena.dupe(u8, entry.execution_id),
                 .command = try arena.dupe(u8, entry.command),
@@ -4807,6 +4835,45 @@ test "running shell snapshots reflect stop before worker settlement" {
     runtime.entries[0] = monitor;
     try std.testing.expectEqual(0, runtime.runningShellCount());
     try std.testing.expectEqual(0, (try runtime.runningShells(arena.allocator())).len);
+}
+
+test "running shell snapshots drop ended tty commands without consuming final output" {
+    const CommandChanges = struct {
+        busy: bool = false,
+        pub fn retry(self: *@This()) void {
+            self.busy = true;
+        }
+        pub fn ended(_: *@This(), id: []const u8) bool {
+            return std.mem.eql(u8, id, "shell-1");
+        }
+    };
+    const alloc = std.testing.allocator;
+    var runtime = Runtime.init(alloc);
+    defer runtime.deinit();
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    var input: TtyUpdate = .{ .execution_id = "shell-1", .command = "watch", .state = .running, .output = "", .max_output_bytes = 4096, .published_running = true };
+    var started = try runtime.registerTty(alloc, input);
+    defer started.deinit(alloc);
+    try runtime.commitDelivery(input.execution_id, started.reservation_id);
+    try std.testing.expect(runtime.takeShellListChange());
+    var changes: CommandChanges = .{};
+    runtime.mutex.lockUncancelable(std.testing.io);
+    runtime.reconcileTtyCommands(&changes);
+    runtime.mutex.unlock(std.testing.io);
+    try std.testing.expect(changes.busy);
+    try std.testing.expectEqual(1, runtime.runningShellCount());
+    runtime.reconcileTtyCommands(&changes);
+    try std.testing.expect(runtime.takeShellListChange());
+    try std.testing.expectEqual(0, runtime.runningShellCount());
+    try std.testing.expectEqual(0, (try runtime.runningShells(arena.allocator())).len);
+    try std.testing.expect(runtime.stateFor(input.execution_id).? == .running);
+    input.state = .{ .stopped = null };
+    input.output = "last line";
+    var final = try runtime.updateTty(alloc, input);
+    defer final.deinit(alloc);
+    try std.testing.expectEqualStrings("last line", final.snapshot.output_delta);
+    try runtime.commitDelivery(input.execution_id, final.reservation_id);
 }
 
 test "running shell snapshots retain bounded output without consuming delivery" {
