@@ -163,7 +163,8 @@ pub const TeamSelection = struct {
         if (selected_index >= self.teams.items.len) return LoginError.InvalidTeamSelection;
         const selected = self.teams.items[selected_index];
 
-        var mutation = (try oauth_session.beginExistingMutation()) orelse return LoginError.SessionChanged;
+        // The pick changes the login this list came from, by its own key.
+        var mutation = (try oauth_session.beginSessionMutation(alloc, session)) orelse return LoginError.SessionChanged;
         defer mutation.deinit();
         var current = (try mutation.load(alloc)) orelse return LoginError.SessionChanged;
         defer current.deinit(alloc);
@@ -2325,9 +2326,11 @@ fn take_login_session(
         .token_type = token.token_type,
         .team_slug = team_slug,
         .team_id = team_id,
+        .account_id = token.account_id,
     };
     token.access_token = &.{};
     token.refresh_token = null;
+    token.account_id = null;
     token.scope = &.{};
     token.token_type = &.{};
     if (oauth.missingGrantedScope(oauth.default_scope, session.scope)) |missing| {
@@ -2403,7 +2406,7 @@ pub fn loadTeamSelection(
     transport: oauth_transport.Provider,
 ) !TeamSelection {
     var session = blk: {
-        var mutation = (try oauth_session.beginExistingMutation()) orelse return LoginError.NoSession;
+        var mutation = (try oauth_session.beginExistingMutation(alloc)) orelse return LoginError.NoSession;
         defer mutation.deinit();
 
         var loaded = (try mutation.load(alloc)) orelse return LoginError.NoSession;
@@ -2473,7 +2476,7 @@ pub fn logoutLocally(alloc: Allocator) LogoutError!LocalLogout {
     var session_load_failed = false;
     var kept: ?pending_revocation.Lease = null;
     const delete_result = blk: {
-        var mutation = (oauth_session.beginExistingMutation() catch {
+        var mutation = (oauth_session.beginExistingMutation(alloc) catch {
             return LogoutError.SessionDeleteFailed;
         }) orelse return .{};
         defer mutation.deinit();
@@ -2498,8 +2501,10 @@ pub fn logoutLocally(alloc: Allocator) LogoutError!LocalLogout {
         }
         break :blk deleted;
     };
+    // The Token Pass answer is saved under the login's account and its
+    // gateway team, the team id or else the slug.
     if (delete_result.session_deleted) if (session) |gone| if (io_mod.homeDir()) |home| {
-        token_pass_check.forgetSignedOut(alloc, home, .fx_login, null, null, gone.team_id);
+        token_pass_check.forgetSignedOut(alloc, home, .fx_login, null, gone.account_id, gone.team_id orelse gone.team_slug);
     };
     if (kept != null and !delete_result.session_deleted) {
         // The login is still saved, so its tokens must not be revoked later.
@@ -5842,8 +5847,10 @@ test "the Vercel, Codex, and Grok stores pass the sign-in's gate under their loc
 
     const Store = enum { vercel, codex, grok };
     for ([_]Store{ .vercel, .codex, .grok }) |store| {
+        // The Vercel store writes the sign-in's account credential under
+        // that credential's own lock (`oauth_session.fileNewLogin`).
         const files: [2][]const u8 = switch (store) {
-            .vercel => .{ "auth.json", "auth.lock" },
+            .vercel => .{ "credentials/acct_store_gate.json", "credentials/acct_store_gate.lock" },
             .codex => .{ "chatgpt-auth.json", "chatgpt-auth.lock" },
             .grok => .{ "grok-auth.json", "grok-auth.lock" },
         };
@@ -5857,7 +5864,10 @@ test "the Vercel, Codex, and Grok stores pass the sign-in's gate under their loc
                 .vercel => blk: {
                     var token = try testTokenSet(alloc);
                     defer token.deinit(alloc);
-                    var session = try take_login_session(alloc, "https://vercel.test", "client", &token, null, 0);
+                    token.account_id = try alloc.dupe(u8, "acct_store_gate");
+                    // The store reads a saved credential back, which takes
+                    // only the Vercel issuer.
+                    var session = try take_login_session(alloc, oauth_session.issuer, "client", &token, null, 0);
                     defer session.deinit(alloc);
                     break :blk oauth_session.saveNewSessionGated(alloc, session, probe.gate());
                 },
@@ -6696,10 +6706,39 @@ test "a sign-in counts a saved fx login, also one it cannot read, and starts on 
     // With no teams, a saved login still counts.
     try std.testing.expect(savedLogin(alloc, &.{}).present);
 
-    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = ".fx/auth.json", .data = "not json", .flags = .{ .permissions = .fromMode(0o600) } });
+    // A login in the store whose credential fx cannot read still counts,
+    // and starts on no team.
+    const entry_bytes = try tmp.dir.readFileAlloc(std.testing.io, ".fx/logins/team_b.json", alloc, .limited(4096));
+    defer alloc.free(entry_bytes);
+    const entry = try std.json.parseFromSlice(std.json.Value, alloc, entry_bytes, .{});
+    defer entry.deinit();
+    const credential_path = try alloc.print(".fx/credentials/{s}.json", .{entry.value.object.get("credential").?.string});
+    defer alloc.free(credential_path);
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = credential_path, .data = "not json", .flags = .{ .permissions = .fromMode(0o600) } });
     const unreadable = savedLogin(alloc, &teams);
     try std.testing.expect(unreadable.present);
     try std.testing.expect(unreadable.team == null);
+
+    // So does a profile whose only login is an old one-login record fx
+    // cannot read, which stays in place.
+    var old_tmp = std.testing.tmpDir(.{});
+    defer old_tmp.cleanup();
+    const old_home = try io_mod.dirRealpathAlloc(alloc, old_tmp.dir, "");
+    defer alloc.free(old_home);
+    try env.put("HOME", old_home);
+    try old_tmp.dir.createDirPath(std.testing.io, ".fx");
+    var old_fx = try old_tmp.dir.openDir(std.testing.io, ".fx", .{ .iterate = true });
+    defer old_fx.close(std.testing.io);
+    try old_fx.setPermissions(std.testing.io, .fromMode(0o700));
+    try old_fx.writeFile(std.testing.io, .{ .sub_path = "auth.json", .data = "not json", .flags = .{ .permissions = .fromMode(0o600) } });
+    const unreadable_old = savedLogin(alloc, &teams);
+    try std.testing.expect(unreadable_old.present);
+    try std.testing.expect(unreadable_old.team == null);
+    // The same profile with a record fx can read starts on its team.
+    try old_fx.writeFile(std.testing.io, .{ .sub_path = "auth.json", .data = "{\"version\":1,\"issuer\":\"https://vercel.com\",\"client_id\":\"client\"," ++
+        "\"access_token\":\"access\",\"refresh_token\":\"refresh\",\"expires_at_ms\":4102444800000," ++
+        "\"scope\":\"openid offline_access\",\"token_type\":\"Bearer\",\"team_id\":\"team_b\"}", .flags = .{ .permissions = .fromMode(0o600) } });
+    try std.testing.expectEqual(@as(?*const Team, &teams[1]), savedLogin(alloc, &teams).team);
 }
 
 test "a pasted code loses its bracketed paste markers, and other bytes stay" {
