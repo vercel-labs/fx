@@ -244,12 +244,12 @@ fn lineStartBefore(text: []const u8, at: usize) usize {
 /// (`text_utils.hasSecretKeyPart`), or null when no line does. A word is a
 /// run of letters, digits, `_`, `-`, and `.`.
 ///
-/// The text is read each way a reader of it can decode it (`readings`): as
-/// it is, after one to `json_decodes_max` JSON string decodes, or with every
-/// run of backslashes before `uXXXX` read as one escape; each with URL `%XX`
-/// escapes decoded last or not. A decoder writes plain bytes, so a byte that
-/// one decode writes, such as the `\` of `\\` or `\u005c`, the `u` of
-/// `\u0075`, or the `%` of `\u0025`, starts an escape in the next decode.
+/// The text is read each way a reader of it can decode it: as it is, after
+/// one to `json_decodes_max` JSON string decodes, or with every run of
+/// backslashes before `uXXXX` read as one escape (`JsonReading`); each with
+/// URL `%XX` escapes decoded last or not. A decoder writes plain bytes, so a
+/// byte that one decode writes, such as the `\` of `\\` or `\u005c`, the `u`
+/// of `\u0075`, or the `%` of `\u0025`, starts an escape in the next decode.
 /// An escape need not be one: `%4api_key` is a literal key in JSON, and in
 /// `\\u004api_key` the two backslashes are one literal backslash; the reading
 /// that does not decode them sees `api_key`. JSON inside a JSON string doubles
@@ -259,62 +259,64 @@ fn lineStartBefore(text: []const u8, at: usize) usize {
 ///
 /// A line ends at `\n`, `\r`, or the `\n` and `\r` escapes one JSON decode
 /// writes for them (`LineBreaks`), so a command's JSON result cuts at its own
-/// lines. At most twelve linear passes, and one for text with no backslash
-/// or `%`.
+/// lines. At most twelve linear passes: a decode differs from what it reads
+/// only from the first `\` or `%` there, so a reading that shows none before
+/// it ends leaves out the decodes after it.
 fn secretLineStart(text: []const u8) ?usize {
-    // A reading that decodes an encoding differs only where the text holds
-    // that encoding's first byte, and only a JSON reading writes a `%`.
-    const has_json_escape = std.mem.findScalar(u8, text, '\\') != null;
-    const has_url_escape = std.mem.findScalar(u8, text, '%') != null;
     var earliest: ?usize = null;
-    for (readings) |reading| {
-        if (reading.json != .as_is and !has_json_escape) continue;
-        if (reading.url and reading.json == .as_is and !has_url_escape) continue;
-        const start = secretLineStartRead(text, reading) orelse continue;
-        earliest = @min(start, earliest orelse start);
+    var decodes: u3 = 0;
+    while (true) : (decodes += 1) {
+        const read = secretLineStartBothWays(text, .{ .decodes = decodes });
+        earliest = earlierStart(earliest, read.start);
+        if (!read.showed_backslash or decodes == json_decodes_max) break;
+    }
+    if (std.mem.findScalar(u8, text, '\\') != null) {
+        earliest = earlierStart(earliest, secretLineStartBothWays(text, .any_run).start);
     }
     return earliest;
+}
+
+fn earlierStart(a: ?usize, b: ?usize) ?usize {
+    const first = a orelse return b;
+    return @min(first, b orelse first);
 }
 
 /// Most JSON string decodes a reading makes: JSON nested three levels deep
 /// that a command prints, in its shell call's result.
 const json_decodes_max = 4;
 
-/// How one read of `secretLineStart` takes the text's escapes.
-const Reading = struct { json: JsonReading, url: bool };
-
 const JsonReading = union(enum) {
-    as_is,
-    /// This many JSON string decodes, one after another.
+    /// This many JSON string decodes, one after another; none reads the
+    /// text as it is.
     decodes: u3,
     /// Each run of backslashes before `uXXXX` read as one escape, whose
     /// byte joins the word before the run.
     any_run,
 };
 
-/// Each reading `secretLineStart` makes, as its comment says.
-const readings: []const Reading = blk: {
-    var list: []const Reading = &.{};
-    const json_readings = [_]JsonReading{.as_is} ++ decodeReadings() ++ [_]JsonReading{.any_run};
-    for (json_readings) |json| {
-        list = list ++ &[_]Reading{ .{ .json = json, .url = false }, .{ .json = json, .url = true } };
-    }
-    break :blk list;
-};
+/// What one read of the text found, and which bytes that start an escape
+/// it showed before it ended.
+const ReadResult = struct { start: ?usize, showed_backslash: bool, showed_percent: bool };
 
-fn decodeReadings() [json_decodes_max]JsonReading {
-    var list: [json_decodes_max]JsonReading = undefined;
-    for (&list, 1..) |*reading, decodes| reading.* = .{ .decodes = decodes };
-    return list;
+/// `json` read with URL escapes left as they are, and decoded when the
+/// first read showed a `%`.
+fn secretLineStartBothWays(text: []const u8, json: JsonReading) ReadResult {
+    const plain = secretLineStartRead(text, json, false);
+    if (!plain.showed_percent) return plain;
+    const url = secretLineStartRead(text, json, true);
+    return .{ .start = earlierStart(plain.start, url.start), .showed_backslash = plain.showed_backslash, .showed_percent = true };
 }
 
-fn secretLineStartRead(text: []const u8, reading: Reading) ?usize {
-    var reader: Reader = .init(text, reading);
+fn secretLineStartRead(text: []const u8, json: JsonReading, url: bool) ReadResult {
+    var reader: Reader = .init(text, json, url);
     var breaks: LineBreaks = .init(text);
+    var result: ReadResult = .{ .start = null, .showed_backslash = false, .showed_percent = false };
     var window: [text_utils.secret_key_word_max_bytes]u8 = undefined;
     var window_len: usize = 0;
     while (reader.next()) |read| {
         if (breaks.passTo(read.at)) window_len = 0;
+        result.showed_backslash = result.showed_backslash or read.byte == '\\';
+        result.showed_percent = result.showed_percent or read.byte == '%';
         if (!isWordByte(read.byte)) {
             window_len = 0;
             continue;
@@ -325,9 +327,12 @@ fn secretLineStartRead(text: []const u8, reading: Reading) ?usize {
         }
         window[window_len] = read.byte;
         window_len += 1;
-        if (text_utils.endsWithSecretKeyPart(window[0..window_len])) return breaks.line_start;
+        if (text_utils.endsWithSecretKeyPart(window[0..window_len])) {
+            result.start = breaks.line_start;
+            return result;
+        }
     }
-    return null;
+    return result;
 }
 
 /// One byte a reading shows, and where in the text its spelling starts.
@@ -338,22 +343,21 @@ const ReadByte = struct { byte: u8, at: usize };
 const non_ascii_byte: u8 = 0x80;
 
 /// The bytes of one reading of a text, one at a time: the text goes through
-/// each decode in turn, and each decode looks at most `Decoder.ahead_max`
-/// bytes ahead in what the one before it shows.
+/// each decode in turn, and a decode reads ahead in what the one before it
+/// shows only after a `\` or `%`, at most `Decoder.ahead_max` bytes.
 const Reader = struct {
     text: []const u8,
     at: usize = 0,
     decoders: [json_decodes_max + 1]Decoder = undefined,
     decoder_count: usize = 0,
 
-    fn init(text: []const u8, reading: Reading) Reader {
+    fn init(text: []const u8, json: JsonReading, url: bool) Reader {
         var reader: Reader = .{ .text = text };
-        switch (reading.json) {
-            .as_is => {},
+        switch (json) {
             .decodes => |decodes| for (0..decodes) |_| reader.add(.json),
             .any_run => reader.add(.any_run),
         }
-        if (reading.url) reader.add(.url);
+        if (url) reader.add(.url);
         return reader;
     }
 
@@ -375,13 +379,20 @@ const Reader = struct {
         }
         const decoder = &self.decoders[depth - 1];
         while (true) {
-            while (decoder.ahead_len < Decoder.ahead_max) {
-                decoder.ahead[decoder.ahead_len] = self.shown(depth - 1) orelse break;
-                decoder.ahead_len += 1;
-            }
-            if (decoder.ahead_len == 0) return null;
-            if (decoder.decodeNext()) |read| return read;
+            if (!self.readAhead(depth, 1)) return null;
+            if (decoder.decodeNext(self, depth)) |read| return read;
         }
+    }
+
+    /// Reads ahead until decoder `depth` holds `count` bytes; false when the
+    /// text ends first.
+    fn readAhead(self: *Reader, depth: usize, count: usize) bool {
+        const decoder = &self.decoders[depth - 1];
+        while (decoder.ahead_len < count) {
+            decoder.ahead[decoder.ahead_len] = self.shown(depth - 1) orelse return false;
+            decoder.ahead_len += 1;
+        }
+        return true;
     }
 };
 
@@ -394,62 +405,58 @@ const Decoder = struct {
     const Kind = enum { json, any_run, url };
     const ahead_max = "\\u0000".len;
 
-    /// The next byte this decode shows of the bytes ahead, at least one, or
-    /// null when it only passed some.
-    fn decodeNext(self: *Decoder) ?ReadByte {
+    /// The next byte this decode shows, from at least one byte ahead, or
+    /// null when it only passed some. Reads more ahead through `reader`.
+    fn decodeNext(self: *Decoder, reader: *Reader, depth: usize) ?ReadByte {
+        const first = self.ahead[0];
         return switch (self.kind) {
-            .json => self.decodeJson(),
-            .any_run => self.decodeAnyRun(),
-            .url => self.decodeUrl(),
+            .json => if (first.byte == '\\') self.decodeJson(reader, depth) else self.take(1, first.byte),
+            .any_run => if (first.byte == '\\') self.decodeAnyRun(reader, depth) else self.take(1, first.byte),
+            .url => if (first.byte == '%') self.decodeUrl(reader, depth) else self.take(1, first.byte),
         };
     }
 
-    /// As a JSON string decodes it. An escape that is not one stays as its
-    /// bytes, as a lenient parser keeps it.
-    fn decodeJson(self: *Decoder) ReadByte {
-        const first = self.ahead[0];
-        if (first.byte != '\\' or self.ahead_len < 2) return self.take(1, first.byte);
+    /// The escape a JSON string spells from the `\` ahead. An escape that
+    /// is not one stays as its bytes, as a lenient parser keeps it.
+    fn decodeJson(self: *Decoder, reader: *Reader, depth: usize) ReadByte {
+        if (!reader.readAhead(depth, 2)) return self.take(1, '\\');
         if (jsonEscapeByte(self.ahead[1].byte)) |byte| return self.take(2, byte);
-        return self.takeUnicodeEscape(1) orelse self.take(1, first.byte);
+        return self.takeUnicodeEscape(reader, depth) orelse self.take(1, '\\');
     }
 
     /// As `JsonReading.any_run` says: a backslash that another follows is
     /// passed, so the run's last one, with the escape after it, shows the
     /// escape's byte.
-    fn decodeAnyRun(self: *Decoder) ?ReadByte {
-        const first = self.ahead[0];
-        if (first.byte != '\\') return self.take(1, first.byte);
-        if (self.ahead_len > 1 and self.ahead[1].byte == '\\') {
-            _ = self.take(1, first.byte);
+    fn decodeAnyRun(self: *Decoder, reader: *Reader, depth: usize) ?ReadByte {
+        if (reader.readAhead(depth, 2) and self.ahead[1].byte == '\\') {
+            _ = self.take(1, '\\');
             return null;
         }
-        return self.takeUnicodeEscape(1) orelse self.take(1, first.byte);
+        return self.takeUnicodeEscape(reader, depth) orelse self.take(1, '\\');
     }
 
-    fn decodeUrl(self: *Decoder) ReadByte {
-        const first = self.ahead[0];
-        if (first.byte == '%' and self.ahead_len >= 3) {
+    fn decodeUrl(self: *Decoder, reader: *Reader, depth: usize) ReadByte {
+        if (reader.readAhead(depth, 3)) {
             const digits = [_]u8{ self.ahead[1].byte, self.ahead[2].byte };
             if (hexValue(&digits)) |value| return self.take(3, @intCast(value));
         }
-        return self.take(1, first.byte);
+        return self.take(1, '%');
     }
 
-    /// The `\uXXXX` escape whose backslash is the byte before `at` in the
-    /// bytes ahead, taken with the bytes before it, or null when none is
-    /// there.
-    fn takeUnicodeEscape(self: *Decoder, at: usize) ?ReadByte {
-        if (self.ahead_len < at + 5 or self.ahead[at].byte != 'u') return null;
+    /// The `\uXXXX` escape whose backslash and next byte are ahead, taken,
+    /// or null when none is there.
+    fn takeUnicodeEscape(self: *Decoder, reader: *Reader, depth: usize) ?ReadByte {
+        if (self.ahead_len < 2 or self.ahead[1].byte != 'u' or !reader.readAhead(depth, 6)) return null;
         var digits: [4]u8 = undefined;
-        for (&digits, self.ahead[at + 1 .. at + 5]) |*digit, read| digit.* = read.byte;
+        for (&digits, self.ahead[2..6]) |*digit, read| digit.* = read.byte;
         const code = hexValue(&digits) orelse return null;
-        return self.take(at + 5, if (code < 0x80) @intCast(code) else non_ascii_byte);
+        return self.take(6, if (code < 0x80) @intCast(code) else non_ascii_byte);
     }
 
     /// `byte`, spelled by the first `len` bytes ahead, which it drops.
     fn take(self: *Decoder, len: usize, byte: u8) ReadByte {
         const at = self.ahead[0].at;
-        std.mem.copyForwards(ReadByte, self.ahead[0 .. self.ahead_len - len], self.ahead[len..self.ahead_len]);
+        @memmove(self.ahead[0 .. self.ahead_len - len], self.ahead[len..self.ahead_len]);
         self.ahead_len -= len;
         return .{ .byte = byte, .at = at };
     }
@@ -489,9 +496,8 @@ fn isWordByte(byte: u8) bool {
 /// The line breaks of a text, passed in order: `\n` or `\r`, or the `\n` or
 /// `\r` escape that one JSON decode writes for them, after an odd run of
 /// backslashes. An even run is a literal backslash in a JSON string, such as
-/// `C:\\new`, so it ends no line: a nested string's line can start in a
-/// string beside it, and nothing before a secret-named word on its line may
-/// leave.
+/// `C:\\new`, so it ends no line, and a value before it on the line of a
+/// nested secret-named key does not show.
 const LineBreaks = struct {
     text: []const u8,
     /// Where the line after the last break passed starts.
@@ -1241,6 +1247,10 @@ test "fx ask tool call arguments and results stay bounded JSON on fuzzed bytes" 
             "{\"%4a\\u0070i_key\": \"v\"}",
             "{\"o\":\"{\\\"\\\\\\\\u004a\\\\u0070\\u0069_key\\\": \\\"v\\\"}\"}",
             "x: \\\\u004a%70i_key: v\n\\u+04a\\u0070i_key: w",
+            \\{"o":"{\"\\\u00750061pi_key\":\"v\",\"u\":\"a?api\u00255Fkey=w\"}"}
+            ,
+            \\{"v":"x","p":"C:\\new","o":"{\"\u005cu0061pi_key\":\"y\"}"}
+            ,
         }) ++ @import("fuzz_corpus").ask_tool_call_json.*),
     });
 }
