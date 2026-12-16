@@ -395,9 +395,9 @@ function stopListening(signal, listener) {
   try {
     signal.removeEventListener("abort", listener);
   } catch {
-    // The signal keeps the listener. Once its prompt is done, that listener
-    // at most sends a cancel of a turn that is over, which changes nothing,
-    // so the prompt, its worker, and the turn's other prompts go on.
+    // The signal keeps the listener, so each listener does nothing once its
+    // prompt is done, and the prompt, its worker, and the turn's other
+    // prompts go on.
   }
 }
 
@@ -3574,6 +3574,9 @@ export function createDurableAgentFactory({ harness, defaultDurability, defaultS
               stopListening(signal, stop);
             };
             const stop = () => {
+              // A signal that cannot remove this listener still calls it after
+              // the prompt is done; a cancel then would stop a retry of it.
+              if (forgotten) return;
               forget();
               if (progress.sent) void send({ type: "cancel", messageId: newId("cnl"), target: messageId }).catch(() => {});
             };
