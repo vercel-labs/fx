@@ -192,39 +192,39 @@ fn fetchConvertedOutcome(ctx: tool_dispatch.DispatchContext, url: []const u8, tr
     const transport_started_at_ms = io_mod.milliTimestamp();
     var result = http_fetch.fetch(ctx.allocator, target, .{ .cancel_flag = ctx.cancel_flag }, transport) catch |err| {
         if (err == error.OutOfMemory) return error.OutOfMemory;
-        recordTargetHttpDiagnostic(transport_started_at_ms, 0, 0, @errorName(err));
+        recordTargetHttpDiagnostic(ctx.trace_chat, transport_started_at_ms, 0, 0, @errorName(err));
         return .{ .failure = try transportFailureBody(ctx.allocator, err, url) };
     };
     defer result.deinit(ctx.allocator);
 
     return switch (result) {
         .success => |success| blk: {
-            recordTargetHttpDiagnostic(transport_started_at_ms, @backingInt(success.status), success.body.len, "");
+            recordTargetHttpDiagnostic(ctx.trace_chat, transport_started_at_ms, @backingInt(success.status), success.body.len, "");
             const success_display_url = try url_reader.displayAlloc(ctx.allocator, success.final_url);
             defer ctx.allocator.free(success_display_url);
             emitProgress(ctx, .{ .converting = success_display_url });
             break :blk .{ .success = try convertSuccess(ctx.allocator, success) };
         },
         .failure => |failure| blk: {
-            recordTargetHttpDiagnostic(transport_started_at_ms, if (failure.status) |status| @backingInt(status) else 0, failure.body.len, "");
+            recordTargetHttpDiagnostic(ctx.trace_chat, transport_started_at_ms, if (failure.status) |status| @backingInt(status) else 0, failure.body.len, "");
             break :blk .{ .failure = try fetchResultFailure(ctx.allocator, url, failure) };
         },
         .cross_host_redirect => |cross_host_url| blk: {
-            recordTargetHttpDiagnostic(transport_started_at_ms, 0, 0, "");
+            recordTargetHttpDiagnostic(ctx.trace_chat, transport_started_at_ms, 0, 0, "");
             break :blk .{ .failure = try crossHostRedirectFailure(ctx.allocator, url, cross_host_url) };
         },
     };
 }
 
 fn emitProgress(ctx: tool_dispatch.DispatchContext, progress: types.WebFetchProgress) void {
-    const on_progress = ctx.on_web_fetch_progress orelse return;
-    const progress_ctx = ctx.web_fetch_progress_ctx orelse return;
-    on_progress(progress_ctx, ctx.tool_call_id, progress);
+    const sink = ctx.web_fetch_progress orelse return;
+    sink.on_progress(sink.context, ctx.tool_call_id, progress);
 }
 
-fn recordTargetHttpDiagnostic(started_at_ms: i64, status: u16, response_bytes: usize, error_name: []const u8) void {
+fn recordTargetHttpDiagnostic(chat: u64, started_at_ms: i64, status: u16, response_bytes: usize, error_name: []const u8) void {
     var network_call: diagnostics.NetworkCall = .{
         .kind = .web_fetch_target,
+        .chat = chat,
         .started_at_ms = started_at_ms,
         .duration_ms = clampI64MsToU32(io_mod.milliTimestamp() - started_at_ms),
         .status = status,
@@ -1115,8 +1115,7 @@ test "web_fetch progress queue forwards fetching and converting events" {
 
     var result = try callWithRuntimeAndTransport(.{
         .allocator = alloc,
-        .web_fetch_progress_ctx = @ptrCast(&progress),
-        .on_web_fetch_progress = WebFetchProgressCapture.onProgress,
+        .web_fetch_progress = .{ .context = @ptrCast(&progress), .on_progress = WebFetchProgressCapture.onProgress },
     }, stackInput(&input), &runtime, transport.transport());
     defer result.deinit(alloc);
 
@@ -1163,8 +1162,7 @@ test "denied web_fetch emits no progress dns http or cache disclosure" {
         .allocator = alloc,
         .permission_decider = denyWebFetchPermission,
         .web_fetch_runtime = &runtime,
-        .web_fetch_progress_ctx = @ptrCast(&progress),
-        .on_web_fetch_progress = WebFetchProgressCapture.onProgress,
+        .web_fetch_progress = .{ .context = @ptrCast(&progress), .on_progress = WebFetchProgressCapture.onProgress },
     }, .{ .tools = &.{web_fetch_dispatch_tool} }, .{
         .id = "fetch",
         .name = "web_fetch",
@@ -1227,8 +1225,7 @@ test "web_fetch keeps signed urls for transport and redacts presentation metadat
 
     var result = try callWithRuntimeAndTransport(.{
         .allocator = alloc,
-        .web_fetch_progress_ctx = @ptrCast(&progress),
-        .on_web_fetch_progress = WebFetchProgressCapture.onProgress,
+        .web_fetch_progress = .{ .context = @ptrCast(&progress), .on_progress = WebFetchProgressCapture.onProgress },
         .web_fetch_completion_sink = &completion,
     }, stackInput(&input), &runtime, transport.transport());
     defer result.deinit(alloc);

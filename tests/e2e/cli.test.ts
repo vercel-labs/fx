@@ -17092,7 +17092,7 @@ describe("cli: ask stream events", () => {
       const home = createIsolatedTestHome();
       const workspace = join(home, "workspace");
       mkdirSync(workspace, { recursive: true });
-      const opaque = ["opaque-arg-one", "opaque-arg-two", "opaque-json-three", "opaque-yaml-four", "opaque-yaml-five", "opaque-yaml-six", "opaque-yaml-seven", "opaque-multi-a", "opaque-multi-b", "opaque-multi-c", "opaque-multi-d", "opaque-nested-a", "opaque-nested-b", "opaque-comment-a", "opaque-comment-b", "opaque-comment-c", "opaque-comment-d", "opaque-toml-a", "opaque-shell-a", "opaque-shell-b", "opaque-deep-a", "opaque-py-a", "opaque-py-b", "opaque-array-a", "opaque-array-b", "opaque-cut-a", "opaque-cut-b", "opaque-cmd-a", "opaque-esc-a", "opaque-esc-b", "opaque-lit-a", "opaque-lit-b", "opaque-mix-a", "opaque-mix-b", "opaque-xkey-a", "opaque-passwd-a", "opaque-cookie-a", "opaque-combo-a", "opaque-rev-a", "opaque-both-a", "opaque-plus-a", "opaque-under-a", "opaque-outer-a", "opaque-outer-b"];
+      const opaque = ["opaque-arg-one", "opaque-arg-two", "opaque-json-three", "opaque-yaml-four", "opaque-yaml-five", "opaque-yaml-six", "opaque-yaml-seven", "opaque-multi-a", "opaque-multi-b", "opaque-multi-c", "opaque-multi-d", "opaque-nested-a", "opaque-nested-b", "opaque-comment-a", "opaque-comment-b", "opaque-comment-c", "opaque-comment-d", "opaque-toml-a", "opaque-shell-a", "opaque-shell-b", "opaque-deep-a", "opaque-py-a", "opaque-py-b", "opaque-array-a", "opaque-array-b", "opaque-cut-a", "opaque-cut-b", "opaque-cmd-a", "opaque-esc-a", "opaque-esc-b", "opaque-lit-a", "opaque-lit-b", "opaque-mix-a", "opaque-mix-b", "opaque-xkey-a", "opaque-passwd-a", "opaque-cookie-a", "opaque-combo-a", "opaque-rev-a", "opaque-both-a", "opaque-plus-a", "opaque-under-a", "opaque-outer-a", "opaque-outer-b", "opaque-synu-a", "opaque-synbs-a", "opaque-synhex-a", "opaque-synpct-a", "opaque-level3-a", "opaque-winpath-a", "opaque-winpath-b"];
       writeFileSync(join(workspace, "config.json"), `{\n  "api_key":\n    "${opaque[2]}",\n  "name": "demo"\n}\n`, "utf8");
       // A YAML double-quoted value whose whole secret sits on a backslash-continued line.
       writeFileSync(join(workspace, "config.yaml"), `deploy_token:\n  value: ${opaque[3]}\nclient_secret: "\\\n  ${opaque[4]}"\nsecret_path: 'C:\\${opaque[5]}\\'\napi_key: '${opaque[6]}'\nregion: us-east-1\n`, "utf8");
@@ -17139,18 +17139,26 @@ describe("cli: ask stream events", () => {
       const underKey = (value: string) => `{"\\u0_4a\\u0070i_key": "${value}"}`;
       const outerKey = (value: string) => `{"output_delta":"{\\"\\\\\\\\u004a\\\\u0070\\u0069_key\\": \\"${value}\\"}"}`;
       writeFileSync(join(workspace, "outer.json"), `head: ok\n${outerKey(opaque[43])}\n`, "utf8");
+      // An escape that the decode before it writes, as a real JSON or URL decoder reads it; JSON nested three levels deep that a command prints, in its shell call's result; and a value before a doubled backslash on a nested key's line (deep review of #6470).
+      const synUKey = (value: string) => String.raw`{"o":"{\"\\\u00750061pi_key\":\"${value}\"}"}`;
+      const synBsKey = (value: string) => String.raw`{"o":"{\"\u005cu0061pi_key\":\"${value}\"}"}`;
+      const synHexKey = (value: string) => String.raw`{"o":"{\"\\u00\u00361pi_key\":\"${value}\"}"}`;
+      const synPctKey = (value: string) => String.raw`{"u":"https://example.com/?api\u00255Fkey=${value}"}`;
+      const level3Key = (value: string) => String.raw`{"o":"{\"p\":\"{\\\"\\\\\\\\u004a\\\\u0070i_\u006bey\\\": \\\"${value}\\\"}\"}"}`;
+      const winpathKey = (before: string, after: string) => String.raw`{"val":"${before}","p":"C:\\new","o":"{\"\\\\u004a\\u0070\u0069_key\":\"${after}\"}"}`;
+      writeFileSync(join(workspace, "level3.json"), `head: ok\n${level3Key(opaque[48])}\n`, "utf8");
 
       let step = 0;
       const gateway = startDynamicFakeGateway(async () => {
         step += 1;
-        const turn = step % 19;
+        const turn = step % 20;
         if (turn === 1) {
           return fakeGatewaySse([
             {
               type: "tool-call",
               toolCallId: "call_args",
               toolName: "read_file",
-              input: { path: "config.json", api_token: opaque[0], "x-api-key": opaque[34], db_passwd: opaque[35], env: { AWS_SECRET_ACCESS_KEY: opaque[1], REGION: "us-east-1" }, note: nested(opaque[11]), script: commented(opaque[13], opaque[14]), source: python(opaque[22]), paths: paths(opaque[24]), cut: cut(opaque[26]), escaped: escapedKey(opaque[29]), literal: literalKey(opaque[31]), mixed: mixedKey(opaque[33]), reverse: reverseKey(opaque[38]), both: bothKey(opaque[39]), plus: plusKey(opaque[40]), under: underKey(opaque[41]), outer: outerKey(opaque[42]) },
+              input: { path: "config.json", api_token: opaque[0], "x-api-key": opaque[34], db_passwd: opaque[35], env: { AWS_SECRET_ACCESS_KEY: opaque[1], REGION: "us-east-1" }, note: nested(opaque[11]), script: commented(opaque[13], opaque[14]), source: python(opaque[22]), paths: paths(opaque[24]), cut: cut(opaque[26]), escaped: escapedKey(opaque[29]), literal: literalKey(opaque[31]), mixed: mixedKey(opaque[33]), reverse: reverseKey(opaque[38]), both: bothKey(opaque[39]), plus: plusKey(opaque[40]), under: underKey(opaque[41]), outer: outerKey(opaque[42]), synU: synUKey(opaque[44]), synBs: synBsKey(opaque[45]), synHex: synHexKey(opaque[46]), synPct: synPctKey(opaque[47]), winpath: winpathKey(opaque[49], opaque[50]) },
             },
             { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
           ]);
@@ -17257,6 +17265,12 @@ describe("cli: ask stream events", () => {
             { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
           ]);
         }
+        if (turn === 19) {
+          return fakeGatewaySse([
+            { type: "tool-call", toolCallId: "call_level3", toolName: "shell", input: { command: "cat level3.json" } },
+            { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+          ]);
+        }
         return fakeGatewayFinalText("DONE_SECRET_FIELDS");
       });
 
@@ -17288,13 +17302,13 @@ describe("cli: ask stream events", () => {
           expect(byId("call_args").arguments.env.REGION).toBe("us-east-1");
           // Each file and string argument is cut before its first line with a secret-named word.
           expect(byId("call_json").result.text).toContain("<content>\n1\t{\n" + SECRET_CUT_MARKER);
-          for (const id of ["call_yaml", "call_multi", "call_nested", "call_comment", "call_toml", "call_shell", "call_python", "call_paths", "call_cut", "call_cmd", "call_esc", "call_literal", "call_mixed", "call_hostile", "call_outer"]) {
+          for (const id of ["call_yaml", "call_multi", "call_nested", "call_comment", "call_toml", "call_shell", "call_python", "call_paths", "call_cut", "call_cmd", "call_esc", "call_literal", "call_mixed", "call_hostile", "call_outer", "call_level3"]) {
             expect(byId(id).status, id).toBe("success");
             expect(byId(id).result.text, id).toContain(SECRET_CUT_MARKER);
             expect(byId(id).result.truncated, id).toBe(true);
           }
           expect(byId("call_deep").status).toBe("success");
-          for (const name of ["note", "script", "source", "paths", "cut", "escaped", "literal", "mixed", "reverse", "both", "plus", "under", "outer"]) {
+          for (const name of ["note", "script", "source", "paths", "cut", "escaped", "literal", "mixed", "reverse", "both", "plus", "under", "outer", "synU", "synBs", "synHex", "synPct", "winpath"]) {
             expect(byId("call_args").arguments[name].startsWith(SECRET_CUT_MARKER), name).toBe(true);
           }
           // A command that names a secret shows none of itself, in arguments and in command_result.
