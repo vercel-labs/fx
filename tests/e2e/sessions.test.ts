@@ -2310,10 +2310,11 @@ const compactionFaultFile = "fault-notes.txt";
 test("a turn whose compaction after a tool step the disk refuses still ends fx ask and ACP with the reopen advice", async () => {
   const { fixture, gateway, id, faultEnv, log } = await seedCompactionFault("fx-v2-tool-compaction-fault-", true);
   writeFileSync(join(fixture.workspace, compactionFaultFile), "COMPACTION_FAULT_FILE\n" + "Compaction fault file line.\n".repeat(1000));
-  // The session's last request is about 15.6K tokens and the file adds about
-  // 7K, so at 65% of the window the turn's first request stays under the
-  // threshold and its second, after the tool step, compacts (60% to 70% do).
-  const compactEnv = { ...faultEnv, FX_AUTO_COMPACT_PERCENT: "65" };
+  // The session's last request is about 15.5K tokens, about 4.9K of them
+  // instructions and tools, and the file adds about 3.7K, so at 55% of the
+  // room those leave the turn's first request stays under the threshold and
+  // its second, after the tool step, compacts (50% to 60% do).
+  const compactEnv = { ...faultEnv, FX_AUTO_COMPACT_PERCENT: "55" };
   const args = ["--resume", id, compactionFaultToolPrompt];
   const acpHome = join(fixture.root, "acp-home");
   let client: AcpRpc | undefined;
