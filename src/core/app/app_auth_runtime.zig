@@ -3396,7 +3396,7 @@ pub fn Runtime(comptime App: type) type {
         /// A renewal that switched account authority is dropped; the next
         /// prompt's own check then reports the change.
         pub fn adoptRenewedCredential(app: *App, renewed: *const credentials.Credential) !void {
-            if (app.auth.preparedCredentialChange(renewed.*) == .authority) {
+            if (app.auth.storedCredentialChange(renewed.*) == .authority) {
                 debug_trace.logf("auth", "renewed credential dropped reason=authority_changed source={t}", .{renewed.source});
                 return;
             }

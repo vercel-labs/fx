@@ -138,6 +138,7 @@ VERIFICATION_E2E_TESTS = (
     "agent-profile-escalation.test.ts",
     "control-file-permissions.test.ts",
     "tui-slow-terminal.test.ts",
+    "login-per-team.test.ts",
     "gateway-endpoint.test.ts",
     "tui-theme-hold.test.ts",
     "tui-terminal-replies-composer.test.ts",

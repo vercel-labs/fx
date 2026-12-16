@@ -162,7 +162,8 @@ pub const TeamSelection = struct {
         if (selected_index >= self.teams.items.len) return LoginError.InvalidTeamSelection;
         const selected = self.teams.items[selected_index];
 
-        var mutation = (try oauth_session.beginExistingMutation()) orelse return LoginError.SessionChanged;
+        // The pick changes the login this list came from, by its own key.
+        var mutation = (try oauth_session.beginSessionMutation(alloc, session)) orelse return LoginError.SessionChanged;
         defer mutation.deinit();
         var current = (try mutation.load(alloc)) orelse return LoginError.SessionChanged;
         defer current.deinit(alloc);
@@ -2091,9 +2092,11 @@ fn take_login_session(
         .token_type = token.token_type,
         .team_slug = team_slug,
         .team_id = team_id,
+        .account_id = token.account_id,
     };
     token.access_token = &.{};
     token.refresh_token = null;
+    token.account_id = null;
     token.scope = &.{};
     token.token_type = &.{};
     if (oauth.missingGrantedScope(oauth.default_scope, session.scope)) |missing| {
@@ -2169,7 +2172,7 @@ pub fn loadTeamSelection(
     transport: oauth_transport.Provider,
 ) !TeamSelection {
     var session = blk: {
-        var mutation = (try oauth_session.beginExistingMutation()) orelse return LoginError.NoSession;
+        var mutation = (try oauth_session.beginExistingMutation(alloc)) orelse return LoginError.NoSession;
         defer mutation.deinit();
 
         var loaded = (try mutation.load(alloc)) orelse return LoginError.NoSession;
@@ -2239,7 +2242,7 @@ pub fn logoutLocally(alloc: Allocator) LogoutError!LocalLogout {
     var session_load_failed = false;
     var kept: ?pending_revocation.Lease = null;
     const delete_result = blk: {
-        var mutation = (oauth_session.beginExistingMutation() catch {
+        var mutation = (oauth_session.beginExistingMutation(alloc) catch {
             return LogoutError.SessionDeleteFailed;
         }) orelse return .{};
         defer mutation.deinit();
@@ -2264,8 +2267,10 @@ pub fn logoutLocally(alloc: Allocator) LogoutError!LocalLogout {
         }
         break :blk deleted;
     };
+    // The Token Pass answer is saved under the login's account and its
+    // gateway team, the team id or else the slug.
     if (delete_result.session_deleted) if (session) |gone| if (io_mod.homeDir()) |home| {
-        token_pass_check.forgetSignedOut(alloc, home, .fx_login, null, null, gone.team_id);
+        token_pass_check.forgetSignedOut(alloc, home, .fx_login, null, gone.account_id, gone.team_id orelse gone.team_slug);
     };
     if (kept != null and !delete_result.session_deleted) {
         // The login is still saved, so its tokens must not be revoked later.
@@ -5608,8 +5613,10 @@ test "the Vercel, Codex, and Grok stores pass the sign-in's gate under their loc
 
     const Store = enum { vercel, codex, grok };
     for ([_]Store{ .vercel, .codex, .grok }) |store| {
+        // The Vercel store writes the sign-in's account credential under
+        // that credential's own lock (`oauth_session.fileNewLogin`).
         const files: [2][]const u8 = switch (store) {
-            .vercel => .{ "auth.json", "auth.lock" },
+            .vercel => .{ "credentials/acct_store_gate.json", "credentials/acct_store_gate.lock" },
             .codex => .{ "chatgpt-auth.json", "chatgpt-auth.lock" },
             .grok => .{ "grok-auth.json", "grok-auth.lock" },
         };
@@ -5623,7 +5630,10 @@ test "the Vercel, Codex, and Grok stores pass the sign-in's gate under their loc
                 .vercel => blk: {
                     var token = try testTokenSet(alloc);
                     defer token.deinit(alloc);
-                    var session = try take_login_session(alloc, "https://vercel.test", "client", &token, null, 0);
+                    token.account_id = try alloc.dupe(u8, "acct_store_gate");
+                    // The store reads a saved credential back, which takes
+                    // only the Vercel issuer.
+                    var session = try take_login_session(alloc, oauth_session.issuer, "client", &token, null, 0);
                     defer session.deinit(alloc);
                     break :blk oauth_session.saveNewSessionGated(alloc, session, probe.gate());
                 },
