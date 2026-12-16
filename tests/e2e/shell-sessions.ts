@@ -123,11 +123,11 @@ export class Profile {
     return { release: (text: string) => held.release(text) };
   }
 
-  async launch(options: { args?: string[]; width?: number; height?: number; env?: Record<string, string> } = {}): Promise<Shell> {
+  async launch(options: { args?: string[]; width?: number; height?: number; env?: Record<string, string>; cwd?: string } = {}): Promise<Shell> {
     const n = this.shells.length + 1;
     const shell = new Shell(this, n, await TmuxSession.create({
       cmd: [this.bin, ...(options.args ?? [])].map(shellQuote).join(" "),
-      cwd: this.workspace,
+      cwd: options.cwd ?? this.workspace,
       env: { ...this.env(join(this.root, `shell-${n}.fxtape`)), ...options.env },
       stderrPath: join(this.root, `shell-${n}.stderr`),
       width: options.width ?? 120,

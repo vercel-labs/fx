@@ -118,18 +118,33 @@ pub fn validate(
     var arena_state = std.heap.ArenaAllocator.init(ctx.scratch_allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    // A batch that is not an object is left for call to explain.
-    const parsed = std.json.parseFromSliceLeaky(std.json.Value, arena, input.args_json, .{}) catch |err| switch (err) {
+    const refusal = try findFieldRefusal(arena, input.args_json) orelse return null;
+    return switch (refusal) {
+        .legacy_permission_request => try ctx.allocator.dupe(u8, legacy_permission_request_sentinel),
+        .unknown_fields => |*unknown| try unknownFieldsText(ctx.allocator, unknown),
+    };
+}
+
+/// Why `validate` refuses a batch by its fields, before call parses it.
+const FieldRefusal = union(enum) {
+    /// The legacy `permission_request_id` field, which the tool no longer takes.
+    legacy_permission_request,
+    unknown_fields: UnknownFields,
+};
+
+/// The field refusal for `args_json`, or null. A batch that is not an object
+/// is left for call to explain. Scratch memory comes from `arena`, and the
+/// names borrow from it.
+fn findFieldRefusal(arena: Allocator, args_json: []const u8) Allocator.Error!?FieldRefusal {
+    const parsed = std.json.parseFromSliceLeaky(std.json.Value, arena, args_json, .{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return null,
     };
     if (parsed != .object) return null;
-    if (parsed.object.get("permission_request_id") != null) {
-        return try ctx.allocator.dupe(u8, legacy_permission_request_sentinel);
-    }
+    if (parsed.object.get("permission_request_id") != null) return .legacy_permission_request;
     const unknown = try findUnknownFields(arena, parsed.object);
     if (unknown.count == 0) return null;
-    return try unknownFieldsText(ctx.allocator, &unknown);
+    return .{ .unknown_fields = unknown };
 }
 
 /// The most places, the batch, a question, or an option, that one refusal
@@ -515,8 +530,9 @@ test "FXC-4866: validate names every field outside the schema, in every place, i
 }
 
 /// Whether `args_json` is a question batch this tool would ask, by the same
-/// rules. Scratch memory comes from `arena`.
+/// rules as `validate` and call. Scratch memory comes from `arena`.
 pub fn validBatch(arena: Allocator, args_json: []const u8) Allocator.Error!bool {
+    if (try findFieldRefusal(arena, args_json) != null) return false;
     var position: ParsePosition = .{};
     _ = parseQuestionBatch(arena, args_json, &position) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
