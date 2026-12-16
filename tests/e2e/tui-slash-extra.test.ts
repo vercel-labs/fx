@@ -404,6 +404,47 @@ describe.skipIf(!tmuxAvailable())("tui: status notes", () => {
   );
 });
 
+describe.skipIf(!tmuxAvailable())("tui: trace surface events", () => {
+  test(
+    "a trace's renderer events name each footer surface the person saw and closed, with the screen size, and no typed text",
+    async () => {
+      const home = createIsolatedTestHome();
+      const tmpDir = join(home, "tmp");
+      mkdirSync(tmpDir);
+      try {
+        session = await TmuxSession.create({ env: { HOME: home, TMPDIR: tmpDir }, width: 60, height: 20 });
+        await session.waitForComposer(10_000);
+        // A menu opens and closes in a small screen, then the screen grows before /trace.
+        await session.sendText("/help");
+        await session.waitForText("esc close", 5_000);
+        await session.sendKeys("Escape");
+        await session.waitForPane((pane) => !pane.includes("esc close"), 5_000);
+        await session.resizeWindow(104, 28);
+        await session.waitForComposer(10_000);
+        const report = await runTrace(session, tmpDir, 15_000);
+
+        const surfaces = report.all("renderer_event").filter((event) => event.kind === "surface").map((event) => String(event.detail));
+        const helpOpened = surfaces.indexOf("surface=help was=slash cols=60 rows=20");
+        const helpClosed = surfaces.indexOf("surface=composer was=help cols=60 rows=20");
+        const traceMenu = surfaces.indexOf("surface=slash was=composer cols=104 rows=28");
+        expect(surfaces[0]).toBe("surface=slash was=composer cols=60 rows=20");
+        expect(helpOpened).toBeGreaterThan(0);
+        expect(helpClosed).toBeGreaterThan(helpOpened);
+        expect(traceMenu).toBeGreaterThan(helpClosed);
+        // The events name surfaces, never what the person typed.
+        for (const detail of surfaces) expect(detail).not.toMatch(/\/(help|trace)/);
+      } finally {
+        if (session) {
+          await session.kill();
+          session = null;
+        }
+        cleanupIsolatedTestHome(home);
+      }
+    },
+    LONG_TIMEOUT,
+  );
+});
+
 describe.skipIf(!tmuxAvailable() || CLIPBOARD_PROGRAM === null)("tui: clipboard host", () => {
   test(
     "/copy picker lists session targets, filters, completes, and survives resize",

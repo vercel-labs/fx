@@ -391,7 +391,12 @@
 //! - `renderer_events`: `retained`, `capacity`, `overwritten_before`; then a
 //!   `renderer_event` per event: `at`, `sequence`, `kind`, `detail` (masked),
 //!   `truncated`. These are internal rendering decisions, not what the
-//!   terminal showed.
+//!   terminal showed, except `surface` events: each names the surface on top
+//!   of the footer, the one the keys go to, when a frame changed it, as
+//!   `surface=<name> was=<name> cols=<n> rows=<n>`. A name is `composer`,
+//!   `full_transcript`, `file_approval`, `approval`, `question`,
+//!   `wait_card`, `compact_command`, or a picker, such as `models`, `slash`,
+//!   or `file`. They never hold keys or text the person typed.
 //! - `transcript`: `entries` in the transcript and `emitted`; then a
 //!   `transcript_entry` per entry that has text: `at`, `kind` (`raw`, `user`,
 //!   `assistant`, `assistant_table`, `assistant_code_block`,
