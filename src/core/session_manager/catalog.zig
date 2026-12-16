@@ -2337,7 +2337,15 @@ const catalog_model_tests = struct {
         var first = (try m.recentPage(gpa, .all, 3, null)).?;
         defer first.deinit();
         try testing.expectEqual(@as(usize, 2), first.items.len);
-        try testing.expectEqualStrings(second_id, first.items[0].id);
+        // Both sessions, each once. A fast machine publishes both in one
+        // millisecond, and the page breaks that tie by the random id, so the
+        // order is the page's own, not the order of publishing.
+        const second_first = std.mem.eql(u8, second_id, first.items[0].id);
+        const newer = if (second_first) second_id else first_id;
+        const older = if (second_first) first_id else second_id;
+        try testing.expectEqualStrings(newer, first.items[0].id);
+        try testing.expectEqualStrings(older, first.items[1].id);
+        try testing.expect(Key.before(Key.of(&first.items[0]), Key.of(&first.items[1])));
     }
 
     /// Writes `ids` into the index as entries whose stamp names a log that no

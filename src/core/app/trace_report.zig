@@ -60,7 +60,8 @@
 //!   `memory_lines` with the `ps` output when it has another shape; `ps` gets
 //!   2 seconds. A crash report writes `memory` as {`status`: `unavailable`}
 //!   and runs no `ps`}; `worker` {`processing`, `queued`, `cancel_requested`,
-//!   `pending_permission` (masked)}, or {`status`: `unavailable`} while
+//!   `pending_permission` (masked), and `wait` {`name`, `started_at`}, what
+//!   the running turn waits for, when it waits}, or {`status`: `unavailable`} while
 //!   another thread held the worker lock; `pending_questions` {`count`, `questions`: the first 3 as
 //!   {`question` (masked), `options`, a count}}; `pending_images` {`count`,
 //!   `images`: the first 3 as {`media_type`, `path` (masked)}};
@@ -94,6 +95,14 @@
 //!   `detail`}, for the newest 3 failed `sign_in_event` records;
 //!   `worker_unavailable` {`reason`: `lock_busy`}, in place of `active_turn`
 //!   while another thread held the worker lock.
+//! - `in_flight_calls`: `count`, the model requests and tool calls that have
+//!   started and not ended, at most 32, and `untracked`, the calls this
+//!   process could not list because 32 were open. Then an `in_flight` per
+//!   call: `kind` (`model_request` or `tool_call`), `name` (the model or the
+//!   tool), `call_id`, `source`, `turn_id`, `step_id`, `try`, `phase`
+//!   (`waiting_for_output` or `streaming` for a request, `running` for a
+//!   tool), `started_at`, `age_ms`, and when known `first_output_at`,
+//!   `last_progress_at`, and `deadline_at`.
 //! - `last_shutdown`: `status` (`recorded`, `none`, or `unreadable`),
 //!   `total_ms`, `recorded_at`, and `stages`, a list of {`name`, `step_ms`}.
 //! - `last_crash`: `status` (`recorded`, `none`, `too_large`, `unreadable`, `stale`, `future`, or `undated`), the crash
@@ -338,6 +347,7 @@
 //!   `attempts` (each send to the reviewer: `result`, `elapsed_ms`, `error`,
 //!   `http_status`, and `gateway_reason`, AI Gateway's masked reason for a
 //!   refused send, at most 160 bytes), `attempts_omitted`, `call_id`,
+//!   `call_id_bytes` and `call_id_sha256` as a `tool_call` has them,
 //!   `action_kind` (`command`, `shell_input`, `file_mutation`, or `tool`;
 //!   left out when no review started and the call's arguments stand in for
 //!   the action), `action` (masked; the first 240 bytes of the
@@ -1140,6 +1150,7 @@ fn takeSnapshot(alloc: std.mem.Allocator, app: anytype, fatal: ?anyerror) !Snaps
     try writeSummary(r, app, permissions.permissionModeLabel(permission_view.mode));
     holes.addSpan(.process, try writeCurrentState(r, app));
     try writeProblems(r, app, mcp, chat);
+    try writeInFlight(r, chat, now_ms);
     holes.add(.last_shutdown);
     // A crash report never embeds an older crash report, so the file cannot grow on each crash.
     if (fatal == null) holes.add(.last_crash);
@@ -1208,6 +1219,45 @@ fn screenScope(app: anytype, agent: anytype) Scope {
     if (comptime !agents.hasAgentField(@TypeOf(app.*), "trace_chat")) return .{};
     const instance = agents.traceInstanceOf(agent, &app.main_agent);
     return .{ .chat = instance.traceChat(), .restored = instance.trace_restored };
+}
+
+/// The `in_flight_calls` record and an `in_flight` record for each model
+/// request and tool call of `chat` running now, oldest first, with how long
+/// it has run at `now_ms`. Their network and tool records come only when they
+/// settle.
+noinline fn writeInFlight(r: *Records, chat: u64, now_ms: i64) !void {
+    var buf: [diagnostics.in_flight_capacity]diagnostics.InFlightCall = undefined;
+    const calls = ofChat(diagnostics.InFlightCall, buf[0..diagnostics.snapshotInFlight(&buf)], chat);
+    try r.writeRecord("in_flight_calls", .{
+        .count = calls.len,
+        .untracked = diagnostics.inFlightUntrackedCount(),
+    });
+    for (calls) |*call| {
+        try r.writeRecord("in_flight", .{
+            .kind = @tagName(call.kind),
+            .name = if (call.kind == .tool_call) traceToolDisplayName(call.name()) else call.name(),
+            .call_id = optText(call.callId()),
+            .source = sourceId(call.subagent_id),
+            .turn_id = nzU64(call.turn_id),
+            .step_id = nzU64(call.step_id),
+            .@"try" = nzU64(call.try_number),
+            .phase = textVal(inFlightPhase(call)),
+            .started_at = timeMs(call.started_at_ms),
+            .age_ms = @as(u64, @intCast(@max(now_ms - call.started_at_ms, 0))),
+            .first_output_at = optTimeMs(knownTime(call.first_output_at_ms)),
+            .last_progress_at = optTimeMs(knownTime(call.last_progress_at_ms)),
+            .deadline_at = optTimeMs(knownTime(call.deadline_at_ms)),
+        });
+    }
+}
+
+/// What a call in flight is doing: a request waits for its first output,
+/// then streams; a tool call runs.
+fn inFlightPhase(call: *const diagnostics.InFlightCall) []const u8 {
+    return switch (call.kind) {
+        .model_request => if (call.first_output_at_ms == 0) "waiting_for_output" else "streaming",
+        .tool_call => "running",
+    };
 }
 
 /// The `coverage` record: the chat sections hold only this process's work,
@@ -1333,12 +1383,21 @@ fn pendingQuestionsForReport(worker: *worker_runtime.WorkerRuntime, alloc: std.m
 fn writeWorkerState(r: *Records, worker: *worker_runtime.WorkerRuntime) !void {
     if (workerStateForReport(worker, r.arena)) |state| {
         defer state.deinit(r.arena);
-        try r.writeObject("worker", .{
+        try r.beginObject("worker");
+        try r.writeFields(.{
             .processing = state.processing,
             .queued = state.queued_count,
             .cancel_requested = state.cancel_requested,
             .pending_permission = maybeMasked(if (state.pending_permission_request) |req| req.label else null),
         });
+        // What the running turn waits for, beside the calls in flight.
+        if (state.turn_wait) |turn_wait| {
+            try r.writeObject("wait", .{
+                .name = @tagName(turn_wait.name),
+                .started_at = timeMs(turn_wait.started_ms),
+            });
+        }
+        try r.endObject();
     } else {
         try r.writeObject("worker", .{ .status = textVal("unavailable") });
     }
@@ -2788,10 +2847,6 @@ noinline fn writeCallFields(r: *Records, call: CallSummary) !void {
         try mcp_tool_result.invalidParamsCause(r.arena, call.result)
     else
         null;
-    // The provider's ID, the `call_id` of the call's session-log records. A cut
-    // one says how long it was and keeps a key of the whole ID.
-    const cut = call.call_id.isCut();
-    const key = std.fmt.bytesToHex(call.call_id.key, .lower);
     try r.writeFields(.{
         .at = timeMs(call.started_at_ms),
         .name = traceToolDisplayName(call.name),
@@ -2802,8 +2857,18 @@ noinline fn writeCallFields(r: *Records, call: CallSummary) !void {
         .step_id = nzU64(call.step_id),
         .cause = cause,
         .call_id = optText(call.call_id.prefix()),
-        .call_id_bytes = optU64(if (cut) call.call_id.total_bytes else null),
-        .call_id_sha256 = optText(if (cut) &key else ""),
+    });
+    try writeCutCallIdFields(r, call.call_id);
+}
+
+/// The provider's ID is the `call_id` of the call's session-log records. A cut
+/// one says how long it was and keeps a key of the whole ID.
+fn writeCutCallIdFields(r: *Records, call_id: *const diagnostics.KeptCallId) !void {
+    if (!call_id.isCut()) return;
+    const key = std.fmt.bytesToHex(call_id.key, .lower);
+    try r.writeFields(.{
+        .call_id_bytes = call_id.total_bytes,
+        .call_id_sha256 = @as([]const u8, &key),
     });
 }
 
@@ -3287,8 +3352,9 @@ noinline fn writeAutoReviewFields(r: *Records, review: *const diagnostics.AutoRe
     try r.writeFields(.{
         .attempts_omitted = nzU64(review.attempts_omitted),
         .call_id = review.callId(),
-        .action_kind = optText(review.actionKind()),
     });
+    try writeCutCallIdFields(r, &review.call_id);
+    try r.writeFields(.{ .action_kind = optText(review.actionKind()) });
     try writeToolPayload(r, "action", review.action(), review.action_len, review.action_total_bytes);
     try writeToolPayload(r, "rationale", review.rationale(), review.rationale_len, review.rationale_total_bytes);
 }
@@ -8363,6 +8429,50 @@ test "a resumed session's trace says its records begin in this process and never
     try std.testing.expect(!try testBool(try fresh_trace.one("network"), "restored_history"));
 }
 
+test "a trace lists the chat's calls in flight with their owner, phase, age, progress, and deadline" {
+    diagnostics.resetForTest();
+    defer diagnostics.resetForTest();
+    const waiting = diagnostics.beginInFlight(.{ .kind = .model_request, .chat = 5, .turn_id = 2, .step_id = 4, .try_number = 1, .name = "openai/gpt-5", .started_at_ms = 10_000, .deadline_at_ms = 70_000 });
+    defer diagnostics.endInFlight(waiting);
+    const streaming = diagnostics.beginInFlight(.{ .kind = .model_request, .chat = 5, .subagent_id = 3, .name = "openai/gpt-5-mini", .started_at_ms = 11_000 });
+    defer diagnostics.endInFlight(streaming);
+    diagnostics.inFlightProgress(streaming, 11_400, true);
+    diagnostics.inFlightProgress(streaming, 11_900, false);
+    const command = diagnostics.beginInFlight(.{ .kind = .tool_call, .chat = 5, .name = "shell", .call_id = "call_sleep", .started_at_ms = 12_000 });
+    defer diagnostics.endInFlight(command);
+    // Another chat's call is not this chat's.
+    const other = diagnostics.beginInFlight(.{ .kind = .tool_call, .chat = 6, .name = "read_file", .call_id = "theirs", .started_at_ms = 12_500 });
+    defer diagnostics.endInFlight(other);
+
+    const w = try TestWriter.create();
+    defer w.destroy();
+    try writeInFlight(&w.records, 5, 13_000);
+    var trace = try w.trace();
+    defer trace.deinit();
+    const summary = try trace.one("in_flight_calls");
+    try std.testing.expectEqual(@as(i64, 3), try testInt(summary, "count"));
+    try std.testing.expectEqual(@as(i64, 0), try testInt(summary, "untracked"));
+
+    const first = try trace.nth("in_flight", 0);
+    try std.testing.expectEqualStrings("model_request", try testString(first, "kind"));
+    try std.testing.expectEqualStrings("waiting_for_output", try testString(first, "phase"));
+    try std.testing.expectEqualStrings("parent", try testString(first, "source"));
+    try std.testing.expectEqual(@as(i64, 3_000), try testInt(first, "age_ms"));
+    try std.testing.expectEqual(@as(i64, 1), try testInt(first, "try"));
+    try std.testing.expectEqual(@as(i64, 70_000), try testInt(first, "deadline_at_ms"));
+    try std.testing.expect(first.get("last_progress_at_ms") == null);
+    const second = try trace.nth("in_flight", 1);
+    try std.testing.expectEqualStrings("streaming", try testString(second, "phase"));
+    try std.testing.expectEqualStrings("subagent", try testString(second, "source"));
+    try std.testing.expectEqual(@as(i64, 11_400), try testInt(second, "first_output_at_ms"));
+    try std.testing.expectEqual(@as(i64, 11_900), try testInt(second, "last_progress_at_ms"));
+    const third = try trace.nth("in_flight", 2);
+    try std.testing.expectEqualStrings("tool_call", try testString(third, "kind"));
+    try std.testing.expectEqualStrings("running", try testString(third, "phase"));
+    try std.testing.expectEqualStrings("call_sleep", try testString(third, "call_id"));
+    try std.testing.expectEqual(@as(i64, 1_000), try testInt(third, "age_ms"));
+}
+
 test "a chat that keeps no totals says so and never claims complete coverage" {
     diagnostics.resetForTest();
     defer diagnostics.resetForTest();
@@ -9201,8 +9311,7 @@ test "trace lists how MCP sign-ins ended and names the newest reason for a serve
 
 fn testAutoReview(outcome: diagnostics.AutoReviewOutcome, call_id: []const u8, action: []const u8, rationale: []const u8) diagnostics.AutoReview {
     var review: diagnostics.AutoReview = .{ .at_ms = 1000, .elapsed_ms = 42, .outcome = outcome, .risk = if (outcome == .caution) .high else .none };
-    @memcpy(review.call_id_buf[0..call_id.len], call_id);
-    review.call_id_len = @intCast(call_id.len);
+    review.call_id = .of(call_id);
     @memcpy(review.tool_name_buf[0.."shell".len], "shell");
     review.tool_name_len = "shell".len;
     const kept_action = action[0..@min(action.len, review.action_buf.len)];
@@ -9313,6 +9422,59 @@ test "trace auto reviews keep holds and recent reviews with their action and rat
     // A recent review that did not clear carries its detail too.
     try std.testing.expectEqualStrings("call_held", try testString(try trace.nth("auto_review", 1), "call_id"));
     try std.testing.expectEqual(@as(i64, 300), try testInt(try trace.nth("auto_review", 1), "action_bytes"));
+}
+
+test "trace auto reviews mark a cut call ID as its tool call row does" {
+    diagnostics.resetForTest();
+    defer diagnostics.resetForTest();
+    // Two IDs that share their first 128 bytes, and a short one kept whole.
+    const id_a = "call_" ++ text_utils.repeat("x", 123) ++ "A1";
+    const id_b = "call_" ++ text_utils.repeat("x", 123) ++ "B2";
+    const ids = [_][]const u8{ id_a, id_b, "call_short" };
+    for (ids) |id| {
+        diagnostics.recordToolCallResult(.{
+            .name = "shell",
+            .arguments_json = "{}",
+            .model_output = "held",
+            .outcome = .rejected,
+            .started_at_ms = 1_700_000_000_000,
+            .call_id = id,
+        });
+        diagnostics.recordAutoReview(.{
+            .outcome = .caution,
+            .call_id = id,
+            .tool_name = "shell",
+            .at_ms = 1_700_000_000_000,
+        });
+    }
+    const w = try TestWriter.create();
+    defer w.destroy();
+    try writeToolCalls(&w.records, &.{}, null, 0, false);
+    try writeAutoReviews(&w.records, 0);
+    var trace = try w.trace();
+    defer trace.deinit();
+
+    for (ids, 0..) |id, index| {
+        const call = try trace.nth("tool_call", index);
+        for ([_][]const u8{ "held_auto_review", "auto_review" }) |kind| {
+            const review = try trace.nth(kind, index);
+            try std.testing.expectEqualStrings(try testString(call, "call_id"), try testString(review, "call_id"));
+            if (index == 2) {
+                try std.testing.expectEqualStrings(id, try testString(review, "call_id"));
+                try expectAbsent(review, "call_id_bytes");
+                try expectAbsent(review, "call_id_sha256");
+                continue;
+            }
+            try std.testing.expectEqualStrings(id_a[0..128], try testString(review, "call_id"));
+            try std.testing.expectEqual(@as(i64, 130), try testInt(review, "call_id_bytes"));
+            try std.testing.expectEqualStrings(try testString(call, "call_id_sha256"), try testString(review, "call_id_sha256"));
+        }
+    }
+    try std.testing.expect(!std.mem.eql(
+        u8,
+        try testString(try trace.nth("auto_review", 0), "call_id_sha256"),
+        try testString(try trace.nth("auto_review", 1), "call_id_sha256"),
+    ));
 }
 
 test "a review record masks a secret in AI Gateway's reason" {
@@ -10695,8 +10857,7 @@ test "golden byte-exact JSONL for trace_report record emitters" {
     ar.tool_name_len = "shell".len;
     @memcpy(ar.reason_buf[0.."rm command".len], "rm command");
     ar.reason_len = "rm command".len;
-    @memcpy(ar.call_id_buf[0.."call_99".len], "call_99");
-    ar.call_id_len = "call_99".len;
+    ar.call_id = .of("call_99");
     @memcpy(ar.action_kind_buf[0.."shell".len], "shell");
     ar.action_kind_len = "shell".len;
     @memcpy(ar.action_buf[0.."rm -rf /tmp/x".len], "rm -rf /tmp/x");
