@@ -2552,7 +2552,7 @@ pub const Session = struct {
     /// waiting for a write that holds `mutex`.
     unsaved_mutex: std.Io.Mutex = .init,
     /// Changes with each change of `unsaved_inputs` (`unsavedPromptsRevision`).
-    unsaved_revision: std.atomic.Value(u64) = .init(0),
+    unsaved_revision: atomic_value.Value(u64) = .init(0),
     /// Highest log seq known on this session, guarded by `host.write_lock`.
     last_seq: u64 = 0,
     /// Highest log seq present when this resumed session opened, so background
