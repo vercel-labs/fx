@@ -1014,8 +1014,26 @@ async function acpRun(
     };
     stopReasons.push(String(result.stopReason));
   }
-  proc.stdin!.end();
+  await endAcp(proc);
   return { elicitations, stopReasons, permissions, updates, sessionId: created.sessionId };
+}
+
+/// Closes the client's input and waits for `fx acp` to exit. Until it exits it
+/// holds the session's writer lock, and another `fx acp` that opens the session
+/// is told it is busy (R3.6).
+async function endAcp(proc: ChildProcess): Promise<void> {
+  const exited =
+    proc.exitCode !== null || proc.signalCode !== null
+      ? Promise.resolve()
+      : new Promise<void>((resolve, reject) => {
+          const timer = setTimeout(() => reject(new Error("fx acp did not exit after its input closed")), TIMEOUT);
+          proc.once("exit", () => {
+            clearTimeout(timer);
+            resolve();
+          });
+        });
+  proc.stdin!.end();
+  await exited;
 }
 
 describe("a command grant names its placement and project (A1, AC-13)", () => {
@@ -1102,7 +1120,8 @@ async function acpLoadUpdates(fixture: Fixture, sessionId: string): Promise<Arra
   const loaded = responseTo(2);
   send({ id: 2, method: "session/load", params: { sessionId, mcpServers: [] } });
   await loaded;
-  proc.stdin!.end();
+  await endAcp(proc);
+  expect(received.find((message) => message.id === 2)?.error).toBeUndefined();
   return received.filter((message) => message.method === "session/update");
 }
 
