@@ -16791,14 +16791,14 @@ describe("fx login Token Pass status", () => {
   );
 
   test(
-    "fx ask names its version and build channel in turn context for dev-channel doc checks",
+    "fx ask reports its version and channel without prescribing a product or release workflow",
     async () => {
       const home = createIsolatedTestHome();
       const workspace = join(home, "workspace");
       mkdirSync(workspace);
       const gateway = startFakeGateway([fakeGatewayFinalText("ASK_VERSION_OK")]);
       try {
-        const ask = await runFx(["ask", "--json", "--no-save", "Which fx am I running?"], {
+        const ask = await runFx(["ask", "--json", "--no-save", "Explain this project's release process."], {
           cwd: workspace,
           env: {
             AI_GATEWAY_API_KEY: "fake-ask-version-key",
@@ -16821,9 +16821,11 @@ describe("fx login Token Pass status", () => {
           .map((message) => (typeof message.content === "string" ? message.content : JSON.stringify(message.content)))
           .join("\n");
         expect(system).toContain(`<fx-turn-context>\nfx_version: ${expectedBuild().version}\nfx_channel: ${buildChannel}\nworkspace_root: `);
-        expect(system).toContain("For fx help fetch https://fx.sh/llms.txt first.");
-        expect(system).toContain("If fx_channel is stable and fx_version predates a dev-only feature, recommend `fx upgrade --channel dev`");
-        expect(system).toContain("or waiting for release instead of trying it.");
+        expect(system).toContain("Check versions when they matter");
+        expect(system).toContain("For help using fx, consult https://fx.sh/llms.txt when needed.");
+        expect(system).not.toContain("fetch https://fx.sh/llms.txt first");
+        expect(system).not.toContain("fx upgrade --channel dev");
+        expect(system).not.toContain("patch, minor and major");
       } finally {
         gateway.stop();
         cleanupIsolatedTestHome(home);

@@ -7250,7 +7250,7 @@ for (const sent of ["prompt", "/new", "/launch"] as const) {
         await soloAskedModel;
         await active.waitForComposer(TIMEOUT);
         await active.sendHexBytes(["07"]);
-        await active.waitForText("restart pending · ctrl+g cancel", TIMEOUT);
+        await active.waitForText("restart pending · ctrl+g to cancel", TIMEOUT);
 
         if (sent !== "/new") {
           // A prompt sent now goes out at once: the pending restart never holds it.
@@ -7265,7 +7265,7 @@ for (const sent of ["prompt", "/new", "/launch"] as const) {
 
           // The footer shows the pending restart, and the subagent still
           // works, so fx does not restart yet.
-          await active.waitForText("update ready · restarts when idle · ctrl+g cancels", TIMEOUT);
+          await active.waitForText("update ready · restarts when idle · ctrl+g to cancel", TIMEOUT);
           expect(relaunched()).toBe(false);
 
           if (sent === "/launch") {
@@ -7382,7 +7382,7 @@ test.skipIf(!tmuxAvailable())(
       await waitForPath(loopStarted, TIMEOUT, 50);
       await active.waitForText("Waiting for app", TIMEOUT);
       await active.sendHexBytes(["07"]);
-      await active.waitForText("restart pending · ctrl+g cancel", TIMEOUT);
+      await active.waitForText("restart pending · ctrl+g to cancel", TIMEOUT);
 
       // Each prompt goes out at once while the loop still runs.
       for (const [prompt, answer] of [["LOOP_PROMPT_ONE", "ANSWER_ONE"], ["LOOP_PROMPT_TWO", "ANSWER_TWO"]] as const) {
@@ -7391,7 +7391,7 @@ test.skipIf(!tmuxAvailable())(
         expect(heldPromptNotices(pane)).toEqual([]);
         await active.waitForPane((text) => text.includes(answer) && hasEmptyComposer(text) && turnSettled(text), TIMEOUT);
       }
-      await active.waitForText("update ready · restarts when idle · ctrl+g cancels", TIMEOUT);
+      await active.waitForText("update ready · restarts when idle · ctrl+g to cancel", TIMEOUT);
       expect(existsSync(loopDone)).toBe(false);
       expect(relaunched()).toBe(false);
 
@@ -7601,7 +7601,7 @@ for (const closed of ["saved /close", "pristine /close", "saved delete", "three 
         await active.sendKeys("Enter");
         await active.waitForPane((pane) => !pane.includes("enter switch") && !pane.includes("SECOND_INSTANCE_WORK"), TIMEOUT);
         await active.sendHexBytes(["07"]);
-        await active.waitForText("restart pending · ctrl+g cancel", TIMEOUT);
+        await active.waitForText("restart pending · ctrl+g to cancel", TIMEOUT);
 
         if (closed.endsWith("delete")) {
           await active.sendKeys("C-x");
@@ -7617,7 +7617,7 @@ for (const closed of ["saved /close", "pristine /close", "saved delete", "three 
           );
           await active.sendKeys("Escape");
           await active.waitForPane((pane) => !pane.includes("esc back"), TIMEOUT);
-          await active.waitForText("restart pending · ctrl+g cancel", TIMEOUT);
+          await active.waitForText("restart pending · ctrl+g to cancel", TIMEOUT);
         } else {
           await active.sendText("/close");
           await active.waitForText("restarts when idle", TIMEOUT);
@@ -7717,7 +7717,7 @@ test.skipIf(!tmuxAvailable())(
 
       // Ctrl+G on fx 3 waits for fx 2's turn.
       await active.sendHexBytes(["07"]);
-      await active.waitForText("restart pending · ctrl+g cancel", TIMEOUT);
+      await active.waitForText("restart pending · ctrl+g to cancel", TIMEOUT);
 
       // Back on fx 2, /quit skips the update.
       await active.sendKeys("C-x");
@@ -8375,7 +8375,7 @@ test.skipIf(!tmuxAvailable())(
 
       // Ctrl+G while the turn runs: the upgrade waits instead of refusing.
       await active.sendHexBytes(["07"]);
-      await active.waitForText("update ready · restarts when the turn stops", TIMEOUT);
+      await active.waitForText("fx restarts for the update when the turn pauses", TIMEOUT);
       // A draft in the composer holds the restart, so the screen before it
       // can be checked.
       await active.sendLiteralText("HOLD");
@@ -8540,10 +8540,10 @@ test.skipIf(!tmuxAvailable())(
 
       await active.sendHexBytes(["07"]);
       await active.waitForText(
-        "update ready · restarts when the turn stops · ctrl+g cancel · esc esc stop turn · /quit skip",
+        "fx restarts for the update when the turn pauses; Ctrl+G cancels",
         TIMEOUT,
       );
-      await active.waitForText("restart pending · ctrl+g cancel", TIMEOUT);
+      await active.waitForText("restart pending · ctrl+g to cancel", TIMEOUT);
       await active.sendLiteralText("HOLD");
       await active.waitForPane((pane) => composerContains(pane, "HOLD"), TIMEOUT);
       releaseFirst();
@@ -8677,7 +8677,7 @@ test.skipIf(!tmuxAvailable())(
 
       await active.sendHexBytes(["07"]);
       await active.waitForText(
-        "update ready · restarts when the turn stops · ctrl+g cancel · esc esc stop turn · /quit skip",
+        "fx restarts for the update when the turn pauses; Ctrl+G cancels",
         TIMEOUT,
       );
       await active.sendLiteralText("HOLD");
@@ -8842,7 +8842,7 @@ test.skipIf(!tmuxAvailable())(
 
       // Ctrl+G while the turn runs: the upgrade waits instead of refusing.
       await active.sendHexBytes(["07"]);
-      await active.waitForText("update ready · restarts when the turn stops", TIMEOUT);
+      await active.waitForText("fx restarts for the update when the turn pauses", TIMEOUT);
       releaseFirst();
 
       // The tool runs, the turn stops between steps, fx relaunches with the
@@ -9009,7 +9009,7 @@ test.skipIf(!tmuxAvailable())(
 
       // Ctrl+G while request 6 is held: the upgrade waits for the turn to stop.
       await active.sendHexBytes(["07"]);
-      await active.waitForText("update ready · restarts when the turn stops", TIMEOUT);
+      await active.waitForText("fx restarts for the update when the turn pauses", TIMEOUT);
       releaseStep5();
 
       // The step ends, the turn stops between steps, fx relaunches, and the
@@ -9886,8 +9886,8 @@ test.skipIf(!tmuxAvailable())(
       await active.waitForComposer(TIMEOUT);
       await active.sendHexBytes(["07"]);
       // This turn's provider cannot stop between steps, so the restart waits for the subagent's turn to end.
-      await active.waitForText("update ready · restarts when the turn stops", TIMEOUT);
-      await active.waitForText("update ready · restarts when the turn stops · ctrl+g cancel · esc esc stop turn · /quit skip", TIMEOUT);
+      await active.waitForText("fx restarts for the update when the turn pauses", TIMEOUT);
+      await active.waitForText("fx restarts for the update when the turn pauses; Ctrl+G cancels", TIMEOUT);
       expect(relaunched()).toBe(false);
 
       // The subagent's turn ends with its second answer. Then fx restarts on
@@ -9911,7 +9911,7 @@ test.skipIf(!tmuxAvailable())(
       expect(tapesShowed([tapeBefore, tapeAfter], ["solo was cancelled", "What can fx do differently?"], frames)).toEqual([]);
       // The tapes hold the restart's wait in the first process and main's
       // report in the second.
-      expect(tapesShowed([tapeBefore], ["update ready · restarts when the turn stops · ctrl+g cancel · esc esc stop turn · /quit skip"], join(frames, "before"))).toEqual(["update ready · restarts when the turn stops · ctrl+g cancel · esc esc stop turn · /quit skip"]);
+      expect(tapesShowed([tapeBefore], ["fx restarts for the update when the turn pauses; Ctrl+G cancels"], join(frames, "before"))).toEqual(["fx restarts for the update when the turn pauses; Ctrl+G cancels"]);
       expect(tapesShowed([tapeAfter], ["MAIN_SAW_REPORT"], join(frames, "after"))).toEqual(["MAIN_SAW_REPORT"]);
       // Program status: while the restart waits, the root record and solo's
       // own record say working; the first process clears every record as it
@@ -10044,8 +10044,8 @@ test.skipIf(!tmuxAvailable())(
       await active.waitForComposer(TIMEOUT);
       await active.sendHexBytes(["07"]);
       // The subagent has one request left, so the restart waits for that request to answer.
-      await active.waitForText("update ready · restarts when the turn stops", TIMEOUT);
-      await active.waitForText("update ready · restarts when the turn stops · ctrl+g cancel · esc esc stop turn · /quit skip", TIMEOUT);
+      await active.waitForText("fx restarts for the update when the turn pauses", TIMEOUT);
+      await active.waitForText("fx restarts for the update when the turn pauses; Ctrl+G cancels", TIMEOUT);
       expect(relaunched()).toBe(false);
 
       // Its answer ends the subagent turn; then fx restarts on its own, and main
@@ -10154,7 +10154,7 @@ test.skipIf(!tmuxAvailable())(
       await soloAsked.fired;
       await active.waitForComposer(TIMEOUT);
       await active.sendHexBytes(["07"]);
-      await active.waitForText("update ready · restarts when the turn stops", TIMEOUT);
+      await active.waitForText("fx restarts for the update when the turn pauses", TIMEOUT);
 
       // A prompt waits for the restart, but /quit still quits, with no relaunch.
       await active.sendText("/quit");
@@ -10258,7 +10258,7 @@ test.skipIf(!tmuxAvailable())(
       await active.sendKeys("Enter");
       await active.waitForPane((pane) => pane.includes("fx 1/2") && !pane.includes(LIST_HINT), TIMEOUT);
       await active.sendHexBytes(["07"]);
-      const pressed = await active.waitForText("update ready · restarts when idle · ctrl+g cancel · /quit skip", TIMEOUT);
+      const pressed = await active.waitForText("fx restarts for the update when idle; Ctrl+G cancels", TIMEOUT);
       expect(pressed).not.toContain("unavailable");
       expect(relaunched()).toBe(false);
 
@@ -10399,8 +10399,8 @@ test.skipIf(!tmuxAvailable())(
       await show("Down");
       await active.waitForText("SOLO_USER_TURN hold this turn", TIMEOUT);
       await active.sendHexBytes(["07"]);
-      const pressed = await active.waitForText("update ready · restarts when idle · ctrl+g cancel · /quit skip", TIMEOUT);
-      expect(pressed).not.toContain("update ready · restarts when the turn stops");
+      const pressed = await active.waitForText("fx restarts for the update when idle; Ctrl+G cancels", TIMEOUT);
+      expect(pressed).not.toContain("fx restarts for the update when the turn pauses");
       expect(relaunched()).toBe(false);
 
       // The user's turn ends, the waiting message starts the next one, and
@@ -10511,7 +10511,7 @@ test.skipIf(!tmuxAvailable())(
       await mainAsked.fired;
       await soloAsked.fired;
       await active.sendHexBytes(["07"]);
-      await active.waitForText("update ready · restarts when the turn stops", TIMEOUT);
+      await active.waitForText("fx restarts for the update when the turn pauses", TIMEOUT);
 
       // Main reads a file, then stops before its next request. The
       // subagent keeps working, so fx waits for it.
@@ -10622,7 +10622,7 @@ test.skipIf(!tmuxAvailable())(
       await active.sendText("UPGRADE_MAIN start solo");
       await mainAsked.fired;
       await active.sendHexBytes(["07"]);
-      await active.waitForText("update ready · restarts when the turn stops", TIMEOUT);
+      await active.waitForText("fx restarts for the update when the turn pauses", TIMEOUT);
 
       // fx refuses the message, so no subagent opens a worker that the
       // restart did not ask to stop. Main stops between steps, fx restarts,
@@ -10731,7 +10731,7 @@ test.skipIf(!tmuxAvailable())(
       await waitForCondition(() => existsSync(`${startHeld}.1`), "solo's held start");
       await mainAsked.fired;
       await active.sendHexBytes(["07"]);
-      await active.waitForText("update ready · restarts when the turn stops", TIMEOUT);
+      await active.waitForText("fx restarts for the update when the turn pauses", TIMEOUT);
 
       // The restart now waits for the held start, which the restart refuses once it is released.
       writeFileSync(startRelease, "");
@@ -10846,7 +10846,7 @@ test.skipIf(!tmuxAvailable())(
       await waitForCondition(() => existsSync(`${startHeld}.1`), "solo's held start");
       await mainAsked.fired;
       await active.sendHexBytes(["07"]);
-      await active.waitForText("update ready · restarts when the turn stops", TIMEOUT);
+      await active.waitForText("fx restarts for the update when the turn pauses", TIMEOUT);
 
       // Main's turn holds for the restart while solo's start is still held.
       releaseMain();
@@ -10967,7 +10967,7 @@ test.skipIf(!tmuxAvailable())(
       await active.sendHexBytes(["07"]);
       // Main's turn has ended, so only the subagent holds the restart. It
       // stops at its next step boundary; the restart does not wait for it.
-      await active.waitForText("update ready · restarts when the turn stops", TIMEOUT);
+      await active.waitForText("fx restarts for the update when the turn pauses", TIMEOUT);
       releaseSolo();
 
       await active.waitForText(`✓ fx has been updated to ${expectedBuild().upgrade}`, UPGRADE_TIMEOUT);
@@ -11075,7 +11075,7 @@ test.skipIf(!tmuxAvailable())(
       await active.waitForReplyAndTurnEnd("MAIN_STARTED", TIMEOUT);
       await active.waitForComposer(TIMEOUT);
       await active.sendHexBytes(["07"]);
-      await active.waitForText("update ready · restarts when the turn stops", TIMEOUT);
+      await active.waitForText("fx restarts for the update when the turn pauses", TIMEOUT);
       releaseSolo();
 
       // The subagent stops between steps and fx restarts. The new build's
@@ -11172,7 +11172,7 @@ test.skipIf(!tmuxAvailable())(
       await active.waitForReplyAndTurnEnd("MAIN_STARTED", TIMEOUT);
       await active.waitForComposer(TIMEOUT);
       await active.sendHexBytes(["07"]);
-      await active.waitForText("update ready · restarts when the turn stops", TIMEOUT);
+      await active.waitForText("fx restarts for the update when the turn pauses", TIMEOUT);
       // A draft holds the release. With an empty composer, the restart would
       // relaunch as soon as the subagent yields, before Ctrl+G can cancel it.
       await active.sendLiteralText("HOLD");
@@ -11291,7 +11291,7 @@ test.skipIf(!tmuxAvailable())(
       await soloAsked.fired;
       await mainWaitSent.fired;
       await active.sendHexBytes(["07"]);
-      await active.waitForText("update ready · restarts when the turn stops", TIMEOUT);
+      await active.waitForText("fx restarts for the update when the turn pauses", TIMEOUT);
       releaseSolo();
 
       await active.waitForText(`✓ fx has been updated to ${expectedBuild().upgrade}`, UPGRADE_TIMEOUT);
@@ -11397,7 +11397,7 @@ test.skipIf(!tmuxAvailable())(
 
       // Ctrl+G while the turn runs, then the steer is typed while it waits.
       await active.sendHexBytes(["07"]);
-      await active.waitForText("update ready · restarts when the turn stops", TIMEOUT);
+      await active.waitForText("fx restarts for the update when the turn pauses", TIMEOUT);
       await active.sendLiteralText("STEER_HELD_MESSAGE");
       await active.waitForPane((pane) => composerContains(pane, "STEER_HELD_MESSAGE"), TIMEOUT);
       releaseFirst();
@@ -11504,12 +11504,12 @@ test.skipIf(!tmuxAvailable())(
       await soloAskedModel;
       await active.waitForText("Waiting for solo", TIMEOUT);
       await active.sendHexBytes(["07"]);
-      await active.waitForText("restart pending · ctrl+g cancel", TIMEOUT);
+      await active.waitForText("restart pending · ctrl+g to cancel", TIMEOUT);
 
       // The prompt puts the restart off, and main's turn goes on.
       await active.sendText("PUT_OFF_PROMPT");
       await active.waitForPane((pane) => pane.includes("PUT_OFF_ANSWER") && hasEmptyComposer(pane) && turnSettled(pane), TIMEOUT);
-      await active.waitForText("update ready · restarts when idle · ctrl+g cancels", TIMEOUT);
+      await active.waitForText("update ready · restarts when idle · ctrl+g to cancel", TIMEOUT);
       expect(afterWait().length).toBeGreaterThan(0);
       for (const request of afterWait()) {
         expect(request.body).not.toContain("fx is restarting for an upgrade");
@@ -11635,7 +11635,7 @@ test.skipIf(!tmuxAvailable())(
       await active.sendText("UPGRADE_MAIN start anchor and solo");
       await Promise.all([anchorAsked.fired, soloAsked.fired, mainAsked.fired]);
       await active.sendHexBytes(["07"]);
-      await active.waitForText("restart pending · ctrl+g cancel", TIMEOUT);
+      await active.waitForText("restart pending · ctrl+g to cancel", TIMEOUT);
 
       // Main messages solo and solo messages main: both are refused, and
       // both turns then hold at their next step.
@@ -11758,7 +11758,7 @@ test.skipIf(!tmuxAvailable())(
       await active.sendText("UPGRADE_MAIN start solo");
       await Promise.all([mainAsked.fired, soloPosted.fired, waitForPath(`${deliveryHeld}.1`, TIMEOUT, 50)]);
       await active.sendHexBytes(["07"]);
-      await active.waitForText("restart pending · ctrl+g cancel", TIMEOUT);
+      await active.waitForText("restart pending · ctrl+g to cancel", TIMEOUT);
 
       // The message reaches main, which is asked to stop: it is dropped. The
       // release without a number lets solo's later report through too.
@@ -11871,7 +11871,7 @@ test.skipIf(!tmuxAvailable())(
       await active.waitForReplyAndTurnEnd("MAIN_STARTED", TIMEOUT);
       await active.waitForComposer(TIMEOUT);
       await active.sendHexBytes(["07"]);
-      await active.waitForText("update ready · restarts when the turn stops", TIMEOUT);
+      await active.waitForText("fx restarts for the update when the turn pauses", TIMEOUT);
       // A draft holds the release. With an empty composer, the restart would
       // relaunch as soon as the turn holds, so the draft comes first.
       await active.sendLiteralText("draft held");
@@ -12450,7 +12450,7 @@ test.skipIf(!tmuxAvailable())(
         250,
       );
       expect(relaunched()).toBe(false);
-      expect(await active.capturePane()).not.toContain("update ready · restarts when the turn stops");
+      expect(await active.capturePane()).not.toContain("fx restarts for the update when the turn pauses");
 
       releaseTurn();
       await active.waitForText(`✓ fx has been updated to ${expectedBuild().upgrade}`, UPGRADE_TIMEOUT);
@@ -12730,7 +12730,7 @@ test.skipIf(!tmuxAvailable())(
 
       // Ctrl+G never refuses: the image in instance 1 holds the restart until idle.
       await active.sendHexBytes(["07"]);
-      await active.waitForText("update ready · restarts when idle · ctrl+g cancel · /quit skip", TIMEOUT);
+      await active.waitForText("fx restarts for the update when idle; Ctrl+G cancels", TIMEOUT);
       expect(relaunched()).toBe(false);
 
       // Switch back to instance 1 and remove the attached image, then the restart proceeds.
@@ -12811,7 +12811,7 @@ test.skipIf(!tmuxAvailable())(
 
       // Ctrl+G on instance 2 waits for idle instead of dropping instance 1's draft.
       await active.sendHexBytes(["07"]);
-      await active.waitForText("update ready · restarts when idle · ctrl+g cancel · /quit skip", TIMEOUT);
+      await active.waitForText("fx restarts for the update when idle; Ctrl+G cancels", TIMEOUT);
       expect(relaunched()).toBe(false);
 
       // Switch back to instance 1 and confirm the draft text is intact.
@@ -12901,7 +12901,7 @@ test.skipIf(!tmuxAvailable())(
 
       // Ctrl+G never refuses: the browsed-away draft holds the restart until idle.
       await active.sendHexBytes(["07"]);
-      await active.waitForText("update ready · restarts when idle · ctrl+g cancel · /quit skip", TIMEOUT);
+      await active.waitForText("fx restarts for the update when idle; Ctrl+G cancels", TIMEOUT);
       expect(relaunched()).toBe(false);
 
       // Down brings the draft back, and it still holds the restart.

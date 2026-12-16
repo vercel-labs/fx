@@ -214,6 +214,62 @@ test.skipIf(!tmuxAvailable())(
   TIMEOUT * 3,
 );
 
+function hexBytes(text: string): string[] {
+  return [...Buffer.from(text, "latin1")].map((byte) => byte.toString(16).padStart(2, "0"));
+}
+
+// The deep review of #6851 (0a, 5c): the picker installs the session it
+// opened from the loop's tick, with no wait for a paste that is open, and the
+// switch reset the paste. The rest of it then arrived as keys, and its
+// carriage return sent the prompt in the resumed session.
+test.skipIf(!tmuxAvailable())(
+  "a bracketed paste open when the picker installs the session it opened is dropped up to its end marker, so none of it is typed or sent",
+  async () => {
+    const fixture = setup();
+    fixture.env.FX_TRACE_SCOPES = "frame_commit,session,input";
+    let active: TmuxSession | null = null;
+    let passed = false;
+    try {
+      active = await openPicker(fixture);
+      await active.sendKeys("Enter");
+      await waitForPath(`${fixture.held}.1`, TIMEOUT, 10);
+      await active.waitForPane((pane) => rowOf(pane, NEWER).includes(OPENING), TIMEOUT);
+
+      // The paste opens while the session opens, and its rest comes after
+      // the install.
+      await active.sendHexBytes(hexBytes("\x1b[200~hello"));
+      await waitForTrace(fixture.tracePath, "paste begin owner=");
+      writeFileSync(fixture.release, "");
+      await waitForTrace(fixture.tracePath, "event=picker_open_installed");
+      await waitForResumed(active, NEWER);
+      await active.sendHexBytes(hexBytes("world\r\x1b[201~"));
+      // Keys after the end marker are the person's again.
+      await active.sendLiteral("zq9");
+      const typed = await active.waitForPane((pane) => composerContains(pane, "zq9"), TIMEOUT);
+
+      expect(fixture.gateway.requestCount()).toBe(0);
+      expect(stripAnsi(typed)).not.toContain("world");
+      expect(stripAnsi(typed)).not.toContain("hello");
+      // The person is told its rest was dropped (R3.8).
+      expect(stripAnsi(typed)).toContain("Input that arrived right after the paste was ignored.");
+
+      await active.sendKeys("C-u");
+      await active.sendText("/quit");
+      expect(await active.waitForSessionEnd()).toBe(true);
+      await active.kill();
+      active = null;
+      expect(readFileSync(fixture.stderrPath, "utf8")).toBe("");
+      passed = true;
+    } finally {
+      if (active) await active.kill();
+      fixture.gateway.stop();
+      if (passed) rmSync(fixture.root, { recursive: true, force: true });
+      else console.error(`retained resume-open artifacts at ${fixture.root}`);
+    }
+  },
+  TIMEOUT * 3,
+);
+
 test.skipIf(!tmuxAvailable())(
   "Esc while a session opens drops the open and keeps the picker, which then opens it again",
   async () => {

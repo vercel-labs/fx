@@ -37,6 +37,30 @@ import {
 } from "./conditional-guidance-oracle";
 import { expectPermissionModeContext } from "./permission-mode-context";
 import { completion as configuredCompletion, createConfiguredProviderFixture } from "./fixtures/chat-completions";
+import { completion as responsesCompletion, path as responsesPath } from "./fixtures/responses";
+import { completion as anthropicCompletion, path as anthropicPath } from "./fixtures/anthropic-messages";
+import { endPending, untilStopped } from "./fixtures/held-replies";
+import {
+  anthropicCall,
+  anthropicFinishToolCalls,
+  anthropicOpening,
+  chatCompletionsCall,
+  chatCompletionsFinishToolCalls,
+  chatCompletionsSplitNameCallParts,
+  createHeldSseStream,
+  gatewayFinishToolCalls,
+  gatewayStandaloneCall,
+  gatewayStreamedCall,
+  geminiCall,
+  geminiFinalText,
+  geminiFinishToolCalls,
+  geminiOpening,
+  responsesCall,
+  responsesFinishToolCalls,
+  responsesOpening,
+  type HeldToolStream,
+  type ToolSpec,
+} from "./fixtures/tool-stream-parity";
 import { childLines, childWork, compactionRecordPath, copyV1Fixture, holdChildAnswerInOrder, logLines, onlySessionId, parseCompleteJsonlLines, parseEndedJsonlLines, rebuildLog, rootSessionIds, savedSession, savedSessionIds, savedToolCallIds, savedText, savedToolResults, sessionDir, withoutConversionNotice } from "./saved-sessions";
 import { stdoutFrames } from "./render-lab/tape";
 import {
@@ -48,6 +72,7 @@ import {
   heldFakeGatewayFinalText,
   paneExitMatches,
   startDynamicFakeGateway,
+  TITLE_GENERATION_MARKER,
   TmuxSession,
   tmuxAvailable,
   turnSettled,
@@ -4725,6 +4750,197 @@ describe("gateway stream lifecycle", () => {
     } finally {
       gateway.stop();
       rmSync(root.root, { recursive: true, force: true });
+    }
+  });
+
+  test("nested worktree reuses identical project rules", async () => {
+    const root = createFixtureRoot("nested-worktree-rules");
+    const tracePath = join(root.root, "trace.log");
+    const rootSentinel = "NESTED_WORKTREE_ROOT_SENTINEL";
+    const narrowRule = "NESTED_WORKTREE_NARROW_SUB_RULE";
+    const paddingLine = "Follow the repository coding conventions carefully.\n";
+    const padding = paddingLine.repeat(Math.ceil(66_000 / paddingLine.length));
+    const rootBody = `# Root Rules\n${rootSentinel}\n${padding}TAIL_ROOT_ORIGINAL\n`;
+    const diffTailBody = `# Root Rules\n${rootSentinel}\n${padding}TAIL_WORKTREE_DIFFERENT\n`;
+
+    const wt1SubDir = join(root.workspace, "tmp", "wt-1", "sub");
+    const wtDiffDir = join(root.workspace, "tmp", "wt-diff");
+    const wt2Dir = join(root.workspace, "tmp", "wt-2");
+    mkdirSync(wt1SubDir, { recursive: true });
+    mkdirSync(wtDiffDir, { recursive: true });
+    mkdirSync(wt2Dir, { recursive: true });
+
+    writeFileSync(join(root.workspace, "AGENTS.md"), rootBody);
+    writeFileSync(join(root.workspace, "tmp", "wt-1", "AGENTS.md"), rootBody);
+    writeFileSync(join(wt1SubDir, "AGENTS.md"), `${narrowRule}\n`);
+    writeFileSync(join(wt1SubDir, "file.txt"), "hello from worktree\n");
+    writeFileSync(join(wtDiffDir, "AGENTS.md"), diffTailBody);
+    writeFileSync(join(wtDiffDir, "file.txt"), "hello from diff tail\n");
+    writeFileSync(join(wt2Dir, "AGENTS.md"), rootBody);
+
+    const wt2OutPath = join(wt2Dir, "out.txt");
+    const readSubCallId = "wt_read_sub";
+    const readAgentsCallId = "wt_read_agents";
+    const readDiffCallId = "wt_read_diff";
+    const writeFirstCallId = "wt_write_first";
+    const writeSecondCallId = "wt_write_second";
+    const wt2ExistsAtRequest: boolean[] = [];
+    let responseIndex = 0;
+    const gateway = startGateway(() => {
+      wt2ExistsAtRequest.push(existsSync(wt2OutPath));
+      switch (responseIndex++) {
+        case 0:
+          return fakeGatewayToolCall(readSubCallId, "read_file", { path: "tmp/wt-1/sub/file.txt" });
+        case 1:
+          return fakeGatewayToolCall(readAgentsCallId, "read_file", { path: "tmp/wt-1/AGENTS.md", start_line: 1, line_count: 5 });
+        case 2:
+          return fakeGatewayToolCall(readDiffCallId, "read_file", { path: "tmp/wt-diff/file.txt" });
+        case 3:
+          return fakeGatewayToolCall(writeFirstCallId, "write_file", { path: "tmp/wt-2/out.txt", content: "written in wt-2\n" });
+        case 4:
+          return fakeGatewayToolCall(writeSecondCallId, "write_file", { path: "tmp/wt-2/out.txt", content: "written in wt-2\n" });
+        case 5:
+          return fakeGatewayFinalText("nested worktree reuse complete");
+        default:
+          return new Response("unexpected request", { status: 500 });
+      }
+    });
+
+    try {
+      const result = await runFx(
+        ["ask", "--json", "--auto", "--no-save", "Inspect the nested worktrees and write the output file."],
+        { cwd: root.workspace, env: fixtureEnv(root, gateway, tracePath), timeoutMs: 30_000 },
+      );
+
+      expect(result.code).toBe(0);
+      expect(JSON.parse(result.stdout).output).toBe("nested worktree reuse complete");
+      expect(gateway.requests).toHaveLength(6);
+      expect(wt2ExistsAtRequest).toEqual([false, false, false, false, false, true]);
+
+      // Request 0: root rules and its truncation notice appear once.
+      const req0 = gateway.requests[0]!.body;
+      expect(occurrenceCount(req0, rootSentinel)).toBe(1);
+      expect(req0).toContain('source_file=\\"AGENTS.md\\"');
+
+      // Request 1: entering tmp/wt-1/sub reuses root with a short reference,
+      // skips repeating the >64 KiB body and truncation marker, and preserves narrower sub rules.
+      const readSubResult = toolResultOutput(gateway.requests[1]!.body, readSubCallId);
+      expect(readSubResult).toContain("hello from worktree");
+      expect(readSubResult).toContain('<scoped-rules from="tmp/wt-1/AGENTS.md" scope="tmp/wt-1" same-as="AGENTS.md">');
+      expect(readSubResult).not.toContain(rootSentinel);
+      expect(readSubResult).not.toContain('source_file="tmp/wt-1/AGENTS.md"');
+      expect(readSubResult).toContain(`<scoped-rules from="tmp/wt-1/sub/AGENTS.md" scope="tmp/wt-1/sub">\n${narrowRule}\n</scoped-rules>`);
+      expect(occurrenceCount(gateway.requests[1]!.body, rootSentinel)).toBe(1);
+
+      // Request 2: explicit read_file of tmp/wt-1/AGENTS.md remains untouched.
+      const readAgentsResult = toolResultOutput(gateway.requests[2]!.body, readAgentsCallId);
+      expect(readAgentsResult).toContain(rootSentinel);
+
+      // Request 3: same >64 KiB prefix but different tail falls back to normal delivery.
+      const readDiffResult = toolResultOutput(gateway.requests[3]!.body, readDiffCallId);
+      expect(readDiffResult).toContain("hello from diff tail");
+      expect(readDiffResult).toContain('<scoped-rules from="tmp/wt-diff/AGENTS.md" scope="tmp/wt-diff">\n');
+      expect(readDiffResult).not.toContain('same-as="AGENTS.md"');
+      expect(readDiffResult).toContain(rootSentinel);
+      expect(readDiffResult).toContain('<context_limit name="project_instruction_file_bytes" action="truncated" source_file="tmp/wt-diff/AGENTS.md"');
+
+      // Request 4: first write into byte-identical tmp/wt-2 is still deferred with a short reference.
+      const deferredWriteResult = toolResultOutput(gateway.requests[4]!.body, writeFirstCallId);
+      expect(deferredWriteResult.startsWith(
+        "Scoped project instructions were added before execution. Review them and reissue this tool call if it is still appropriate.\n\n",
+      )).toBe(true);
+      expect(deferredWriteResult).toContain('<scoped-rules from="tmp/wt-2/AGENTS.md" scope="tmp/wt-2" same-as="AGENTS.md">');
+      expect(deferredWriteResult).not.toContain(rootSentinel);
+      expect(deferredWriteResult).not.toContain('source_file="tmp/wt-2/AGENTS.md"');
+
+      // Request 5: reissued write executes cleanly.
+      expect(toolResultOutput(gateway.requests[5]!.body, writeSecondCallId)).not.toContain("Not executed");
+      expect(readFileSync(wt2OutPath, "utf8")).toBe("written in wt-2\n");
+      expect(result.stderr).toContain('/workspace/AGENTS.md" were cut:');
+      expect(result.stderr).toContain('/workspace/tmp/wt-diff/AGENTS.md" were cut:');
+      expect(result.stderr).not.toContain('tmp/wt-1/AGENTS.md" were cut:');
+      expect(result.stderr).not.toContain('tmp/wt-2/AGENTS.md" were cut:');
+    } finally {
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  });
+
+  test("nested worktree short reference materializes old rules on resume only after a root edit or deletion", async () => {
+    for (const change of ["edit", "delete", "unchanged"] as const) {
+      const root = createFixtureRoot(`nested-worktree-resume-${change}`);
+      const tracePath = join(root.root, "trace.log");
+      const originalRule = `ORIGINAL_SHARED_WORKTREE_RULE_${change}`;
+      const editedRootRule = `EDITED_ROOT_AFTER_RESTART_RULE_${change}`;
+      const wtDir = join(root.workspace, "tmp", "wt-1");
+      mkdirSync(wtDir, { recursive: true });
+      writeFileSync(join(root.workspace, "AGENTS.md"), `${originalRule}\n`);
+      writeFileSync(join(wtDir, "AGENTS.md"), `${originalRule}\n`);
+      writeFileSync(join(wtDir, "file.txt"), "hello from saved worktree\n");
+
+      const readCallId = `resume_wt_read_${change}`;
+      const responses = [
+        fakeGatewayToolCall(readCallId, "read_file", { path: "tmp/wt-1/file.txt" }),
+        fakeGatewayFinalText("turn 1 done"),
+        fakeGatewayFinalText("turn 2 resumed"),
+      ];
+      const gateway = startGateway(() => responses.shift() ?? new Response("unexpected request", { status: 500 }));
+
+      try {
+        const first = await runFx(
+          ["ask", "--json", "--auto", "Inspect tmp/wt-1/file.txt."],
+          { cwd: root.workspace, env: fixtureEnv(root, gateway, tracePath), timeoutMs: 30_000 },
+        );
+        expect(first.code).toBe(0);
+        const firstJson = parseAskJson(first.stdout);
+        expect(firstJson.output).toBe("turn 1 done");
+        expect(gateway.requests).toHaveLength(2);
+        const firstToolOut = toolResultOutput(gateway.requests[1]!.body, readCallId);
+        expect(firstToolOut).toContain('<scoped-rules from="tmp/wt-1/AGENTS.md" scope="tmp/wt-1" same-as="AGENTS.md">');
+        expect(firstToolOut).not.toContain(originalRule);
+
+        if (change === "edit") {
+          writeFileSync(join(root.workspace, "AGENTS.md"), `${editedRootRule}\n`);
+        } else if (change === "delete") {
+          rmSync(join(root.workspace, "AGENTS.md"));
+        }
+
+        const resumed = await runFx(
+          ["ask", "--json", "--auto", "--resume", firstJson.session_id, "Continue in tmp/wt-1."],
+          { cwd: root.workspace, env: fixtureEnv(root, gateway, tracePath), timeoutMs: 30_000 },
+        );
+        expect(resumed.code).toBe(0);
+        expect(parseAskJson(resumed.stdout).output).toBe("turn 2 resumed");
+        expect(gateway.requests).toHaveLength(3);
+
+        const resumedBody = gateway.requests[2]!.body;
+        const resumedPrompt: Array<{ role: string; content: unknown }> = JSON.parse(resumedBody).prompt;
+        const resumedSystem = resumedPrompt
+          .filter((m) => m.role === "system")
+          .map((m) => contentText(m.content))
+          .join("\n");
+        const resumedUser = contentText(resumedPrompt.filter((m) => m.role === "user").at(-1)!.content);
+
+        // Resume keeps the original instructions. Changes ride on the new turn (D93).
+        expect(resumedSystem).toContain(originalRule);
+        expect(resumedSystem).not.toContain(editedRootRule);
+        if (change === "unchanged") {
+          expect(resumedUser).not.toContain(originalRule);
+          expect(resumedUser).not.toContain('from="tmp/wt-1/AGENTS.md"');
+          continue;
+        }
+        if (change === "edit") {
+          expect(resumedUser).toContain(editedRootRule);
+        } else {
+          expect(resumedUser).toContain("This file was deleted or emptied");
+        }
+        expect(resumedUser).toContain('<scoped-rules from="tmp/wt-1/AGENTS.md" scope="tmp/wt-1">');
+        expect(resumedUser).toContain("The rules below replace the earlier copy from the same file.");
+        expect(resumedUser).toContain(originalRule);
+      } finally {
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
     }
   });
 
@@ -20006,3 +20222,340 @@ describe("confirmed Gateway charges", () => {
     }
   }, 40_000);
 });
+
+async function runHeldThreeToolParity(options: {
+  workspace: string;
+  stderrPath: string;
+  env: Record<string, string | undefined>;
+  prompt: string;
+  needle: string;
+  doneText: string;
+  requestCount: () => number;
+  sendCall2: () => Promise<void> | void;
+  sendCall3: () => void;
+  releaseFinish: () => void;
+}) {
+  const onePath = join(options.workspace, "one.txt");
+  const twoPath = join(options.workspace, "two.txt");
+  writeFileSync(onePath, "PRE_FINISH_ONE\n");
+  writeFileSync(twoPath, "PRE_FINISH_TWO\n");
+  writeFileSync(join(options.workspace, "three.txt"), `found ${options.needle}\n`);
+
+  let tui: TmuxSession | null = null;
+  try {
+    tui = await TmuxSession.create({
+      cmd: shellQuote(FX_BIN),
+      cwd: options.workspace,
+      isolated: true,
+      remainOnExit: true,
+      width: 140,
+      height: 40,
+      stderrPath: options.stderrPath,
+      env: options.env,
+    });
+    await tui.waitForStableComposer(15_000);
+    await tui.sendText(options.prompt);
+
+    await tui.waitForPane((pane) => pane.includes("Reading one.txt"), 15_000);
+    const afterOne = await tui.captureFullScrollback();
+    expect(afterOne).toContain("Reading one.txt");
+    expect(afterOne).not.toContain("two.txt");
+    expect(afterOne).not.toContain(options.needle);
+    expect(afterOne).not.toContain("Read one.txt");
+    expect(options.requestCount()).toBe(1);
+
+    await options.sendCall2();
+    await tui.waitForPane((pane) => pane.includes("two.txt"), 15_000);
+    const afterTwo = await tui.captureFullScrollback();
+    expect(afterTwo.indexOf("one.txt")).toBeGreaterThan(-1);
+    expect(afterTwo.indexOf("two.txt")).toBeGreaterThan(afterTwo.indexOf("one.txt"));
+    expect(afterTwo).not.toContain(options.needle);
+    expect(options.requestCount()).toBe(1);
+
+    options.sendCall3();
+    await tui.waitForPane((pane) => pane.includes(options.needle), 15_000);
+    const afterThree = await tui.captureFullScrollback();
+    const i1 = afterThree.indexOf("one.txt");
+    const i2 = afterThree.indexOf("two.txt");
+    const i3 = afterThree.indexOf(options.needle);
+    expect(i1).toBeGreaterThan(-1);
+    expect(i2).toBeGreaterThan(i1);
+    expect(i3).toBeGreaterThan(i2);
+    expect(options.requestCount()).toBe(1);
+
+    // Overwrite files before releasing finish: any premature execution would observe PRE_FINISH_*.
+    writeFileSync(onePath, "POST_FINISH_ONE\n");
+    writeFileSync(twoPath, "POST_FINISH_TWO\n");
+    options.releaseFinish();
+
+    await tui.waitForReplyAndTurnEnd(options.doneText, 20_000);
+    expect(options.requestCount()).toBe(2);
+    expect(readFileSync(options.stderrPath, "utf8")).toBe("");
+  } finally {
+    await tui?.kill();
+  }
+}
+
+test.skipIf(!tmuxAvailable())(
+  "AI Gateway reports three requested tools separately in order before finish for standalone and streamed sequences",
+  async () => {
+    const needle = "NEEDLE_S3_TOKEN";
+    const calls: ToolSpec[] = [
+      { id: "s3_call_1", name: "read_file", args: { path: "one.txt" } },
+      { id: "s3_call_2", name: "read_file", args: { path: "two.txt" } },
+      { id: "s3_call_3", name: "grep_files", args: { pattern: needle } },
+    ];
+
+    for (const mode of ["standalone", "streamed"] as const) {
+      const root = createFixtureRoot(`s3-gw-${mode}`);
+      const doneText = `S3_GATEWAY_${mode.toUpperCase()}_DONE`;
+      let held: HeldToolStream | null = null;
+      let finishReleased = false;
+      let requestIndex = 0;
+      const gateway = startDynamicFakeGateway((body) => {
+        const index = requestIndex++;
+        if (index === 0) {
+          held = createHeldSseStream();
+          held.sendRaw(mode === "standalone" ? gatewayStandaloneCall(calls[0]!) : gatewayStreamedCall(calls[0]!, true));
+          return held.response;
+        }
+        expect(finishReleased).toBe(true);
+        expect(toolResultOutput(body, "s3_call_1")).toContain("POST_FINISH_ONE");
+        expect(toolResultOutput(body, "s3_call_1")).not.toContain("PRE_FINISH_ONE");
+        expect(toolResultOutput(body, "s3_call_2")).toContain("POST_FINISH_TWO");
+        expect(toolResultOutput(body, "s3_call_2")).not.toContain("PRE_FINISH_TWO");
+        expect(toolResultOutput(body, "s3_call_3")).toContain(needle);
+        return fakeGatewayFinalText(doneText);
+      }, { models: [{ id: MODEL, type: "language", tags: ["tool-use"] }] });
+
+      try {
+        await runHeldThreeToolParity({
+          workspace: root.workspace,
+          stderrPath: join(root.root, "stderr.log"),
+          env: {
+            ...fixtureEnv(root, gateway, join(root.root, "trace.log")),
+            FX_AUTO_UPGRADE: "0",
+            FX_PERMISSION_MODE: "auto",
+          },
+          prompt: `Inspect all three files in ${mode} mode.`,
+          needle,
+          doneText,
+          requestCount: () => gateway.requestCount(),
+          sendCall2: () => held!.sendRaw(mode === "standalone" ? gatewayStandaloneCall(calls[1]!) : gatewayStreamedCall(calls[1]!, true)),
+          sendCall3: () => held!.sendRaw(mode === "standalone" ? gatewayStandaloneCall(calls[2]!) : gatewayStreamedCall(calls[2]!, true)),
+          releaseFinish: () => {
+            finishReleased = true;
+            held!.sendRaw(gatewayFinishToolCalls());
+            held!.close();
+          },
+        });
+      } finally {
+        held?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    }
+  },
+  90_000,
+);
+
+test.skipIf(!tmuxAvailable())(
+  "Chat Completions, Responses, Anthropic Messages, and Gemini Interactions report three tool requests before finish",
+  async () => {
+    const needle = "NEEDLE_ADAPTER_TOKEN";
+    const calls: ToolSpec[] = [
+      { id: "p_call_1", name: "read_file", args: { path: "one.txt" } },
+      { id: "p_call_2", name: "read_file", args: { path: "two.txt" } },
+      { id: "p_call_3", name: "grep_files", args: { pattern: needle } },
+    ];
+
+    type AdapterCase = {
+      label: string;
+      protocol: "openai-chat-completions" | "openai-responses" | "anthropic-messages";
+      routePath?: string;
+      opening: (model: string) => string;
+      call: (model: string, index: number, spec: ToolSpec, split: boolean) => string;
+      finish: (model: string) => string;
+      finalReply: (model: string, text: string) => Response;
+    };
+
+    const configuredAdapters: AdapterCase[] = [
+      {
+        label: "chat-completions",
+        protocol: "openai-chat-completions",
+        opening: () => "",
+        call: (model, index, spec, split) => chatCompletionsCall(model, index, spec, split),
+        finish: (model) => chatCompletionsFinishToolCalls(model),
+        finalReply: (model, text) => configuredCompletion(model, text),
+      },
+      {
+        label: "responses",
+        protocol: "openai-responses",
+        routePath: responsesPath,
+        opening: (model) => responsesOpening(model),
+        call: (_model, index, spec, split) => responsesCall(index, spec, split),
+        finish: (model) => responsesFinishToolCalls(model, calls),
+        finalReply: (model, text) => responsesCompletion(model, text),
+      },
+      {
+        label: "anthropic-messages",
+        protocol: "anthropic-messages",
+        routePath: anthropicPath,
+        opening: (model) => anthropicOpening(model),
+        call: (_model, index, spec, split) => anthropicCall(index, spec, split),
+        finish: () => anthropicFinishToolCalls(),
+        finalReply: (model, text) => anthropicCompletion(model, text),
+      },
+    ];
+
+    for (const adapter of configuredAdapters) {
+      const doneText = `S3_${adapter.label.toUpperCase()}_DONE`;
+      let held: HeldToolStream | null = null;
+      let finishReleased = false;
+      let step = 0;
+      const handleRequest = (body: any) => {
+        step += 1;
+        const model = body.model as string;
+        if (step === 1) {
+          held = createHeldSseStream();
+          const open = adapter.opening(model);
+          if (open.length > 0) held.sendRaw(open);
+          held.sendRaw(adapter.call(model, 0, calls[0]!, false));
+          return held.response;
+        }
+        expect(finishReleased).toBe(true);
+        const serialized = JSON.stringify(body);
+        expect(serialized).toContain("POST_FINISH_ONE");
+        expect(serialized).not.toContain("PRE_FINISH_ONE");
+        expect(serialized).toContain("POST_FINISH_TWO");
+        expect(serialized).not.toContain("PRE_FINISH_TWO");
+        expect(serialized).toContain(needle);
+        return adapter.finalReply(model, doneText);
+      };
+
+      const fixture = createConfiguredProviderFixture(
+        adapter.routePath ? undefined : handleRequest,
+        adapter.routePath ? { [adapter.routePath]: handleRequest } : {},
+      );
+      fixture.settings.providers.local.protocol = adapter.protocol;
+      fixture.settings.permission_mode = "auto";
+      fixture.save();
+
+      try {
+        await runHeldThreeToolParity({
+          workspace: fixture.workspace,
+          stderrPath: join(fixture.home, "stderr.log"),
+          env: { ...fixture.env, FX_PERMISSION_MODE: "auto" },
+          prompt: `Inspect three files via ${adapter.label}.`,
+          needle,
+          doneText,
+          requestCount: () => step,
+          sendCall2: () => {
+            if (adapter.protocol === "openai-chat-completions") {
+              // Exercise split function.name fragments (`read_` + `file`) across chunks before finish.
+              const [part1, part2] = chatCompletionsSplitNameCallParts("local-model", 1, calls[1]!, "read_".length);
+              held!.sendRaw(part1);
+              held!.sendRaw(part2);
+              return;
+            }
+            held!.sendRaw(adapter.call("local-model", 1, calls[1]!, true));
+          },
+          sendCall3: () => held!.sendRaw(adapter.call("local-model", 2, calls[2]!, false)),
+          releaseFinish: () => {
+            finishReleased = true;
+            held!.sendRaw(adapter.finish("local-model"));
+            held!.close();
+          },
+        });
+      } finally {
+        held?.close();
+        fixture.close();
+      }
+    }
+
+    // Google Gemini Interactions adapter parity check.
+    const geminiRoot = createFixtureRoot("s3-gemini");
+    const pending = new Set<() => void>();
+    let gHeld: HeldToolStream | null = null;
+    let gFinishReleased = false;
+    let gStep = 0;
+    const geminiModel = "gemini-4-hydrogen";
+    const geminiServer = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      idleTimeout: 0,
+      fetch: (request) =>
+        untilStopped(pending, (async () => {
+            const url = new URL(request.url);
+            if (request.method === "GET" && url.pathname === "/v1beta/models") {
+              return Response.json({
+                models: [{
+                  name: `models/${geminiModel}`,
+                  supportedGenerationMethods: ["generateContent"],
+                  inputTokenLimit: 1_048_576,
+                  outputTokenLimit: 65_536,
+                }],
+              });
+            }
+            if (request.method === "POST" && url.pathname === "/v1beta/interactions") {
+              const raw = await request.text();
+              if (raw.includes(TITLE_GENERATION_MARKER)) {
+                return geminiFinalText(geminiModel, "Gemini S3 Title");
+              }
+              gStep += 1;
+              if (gStep === 1) {
+                gHeld = createHeldSseStream();
+                gHeld.sendRaw(geminiOpening(geminiModel));
+                gHeld.sendRaw(geminiCall(0, calls[0]!, false));
+                return gHeld.response;
+              }
+              expect(gFinishReleased).toBe(true);
+              expect(raw).toContain("POST_FINISH_ONE");
+              expect(raw).not.toContain("PRE_FINISH_ONE");
+              expect(raw).toContain("POST_FINISH_TWO");
+              expect(raw).not.toContain("PRE_FINISH_TWO");
+              expect(raw).toContain(needle);
+              return geminiFinalText(geminiModel, "S3_GEMINI_DONE");
+            }
+            return new Response("unexpected gemini route", { status: 500 });
+          })(),
+          "gemini fixture closed",
+        ),
+    });
+
+    try {
+      await runHeldThreeToolParity({
+        workspace: geminiRoot.workspace,
+        stderrPath: join(geminiRoot.root, "stderr.log"),
+        env: {
+          HOME: geminiRoot.home,
+          FX_PROVIDER: "google",
+          FX_MODEL: geminiModel,
+          GEMINI_API_KEY: "AIza-fake-gemini-key-for-s3-parity",
+          FX_TEST_GEMINI_BASE_URL: `http://127.0.0.1:${geminiServer.port}`,
+          FX_AUTO_UPGRADE: "0",
+          FX_SOUND: "0",
+          FX_PERMISSION_MODE: "auto",
+          NO_COLOR: "1",
+        },
+        prompt: "Inspect three files via gemini.",
+        needle,
+        doneText: "S3_GEMINI_DONE",
+        requestCount: () => gStep,
+        sendCall2: () => gHeld!.sendRaw(geminiCall(1, calls[1]!, true)),
+        sendCall3: () => gHeld!.sendRaw(geminiCall(2, calls[2]!, false)),
+        releaseFinish: () => {
+          gFinishReleased = true;
+          gHeld!.sendRaw(geminiFinishToolCalls());
+          gHeld!.close();
+        },
+      });
+    } finally {
+      gHeld?.close();
+      geminiServer.stop(true);
+      endPending(pending);
+      rmSync(geminiRoot.root, { recursive: true, force: true });
+    }
+  },
+  150_000,
+);

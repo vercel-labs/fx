@@ -2232,13 +2232,16 @@ pub fn Runtime(comptime App: type) type {
             if (comptime @hasDecl(@TypeOf(app.input_runtime), "dropQueryMenuDraft")) app.input_runtime.dropQueryMenuDraft(app.alloc);
             // The terminal's input belongs to the terminal, not the session:
             // what waits in it, such as the start of a paste's marker, goes
-            // on in the session that follows.
+            // on in the session that follows. An Esc read while the old
+            // session's turn ran was against that turn, which is gone.
+            app.terminal_input_runtime.forgetPendingEscapeCancel();
             app_permission_runtime.Runtime(App).clearSessionGrants(app, agent);
             app.clearPendingImages(agent);
             agent.change_tracker.clear(std.heap.c_allocator);
             // The next session's trace counts only its own work; another
             // instance's records and totals stay.
             closeTraceChat(agent);
+            if (comptime agents.hasAgentField(App, "trace_restored")) agent.trace_restored = null;
             _ = background_policy;
             agent.context_snapshot.deinit(app.alloc);
             // The closed session's close keeps the cancel (`Session.close`),
@@ -4135,6 +4138,11 @@ pub fn Runtime(comptime App: type) type {
         /// (`resumeModel`); the session keeps saving no model.
         fn restoreResumedAgentState(app: *App, agent: *AppAgent, state: session_codec.DurableSessionState, resume_model: ?[]const u8) !void {
             noteConversationChoice(app);
+            // The trace's records begin in this process, so it says what the
+            // session held before them.
+            if (comptime agents.hasAgentField(App, "trace_restored")) {
+                agent.trace_restored = .{ .turns = state.history.len, .saved_at_ms = state.updated_at_ms };
+            }
             if (comptime agents.hasAgentField(App, "next_image_id")) {
                 agent.next_image_id = try nextImageIdForResume(app.alloc, state.history);
             }
@@ -4408,6 +4416,9 @@ pub fn Runtime(comptime App: type) type {
                 );
             } else if (task.failure) |err| {
                 if (picker.load_state != .ready) picker.load_state = .failed;
+                // A Load more that waited on this listing ends with it, so
+                // the person can ask again.
+                picker.loading_more = false;
                 try writeSessionPickerError(app, err);
             } else {
                 const cache = &agent.session_persistence.session_picker_cache;
@@ -4415,19 +4426,25 @@ pub fn Runtime(comptime App: type) type {
                     resumePageLimitForRows(app.shell.layout.rows)
                 else
                     session_store.default_resume_page_limit;
-                applySessionPickerCatalogPage(
+                // A Load more that waited on a first page gets the rows past it.
+                const waited_more = picker.loading_more;
+                const rows = if (waited_more) picker.summaries.items.len + limit else limit;
+                if (applySessionPickerCatalogPage(
                     picker,
                     app.alloc,
                     cache,
                     pickerSource(app, agent).?.workspace_root,
                     app.input_runtime.edit_state.input.items,
                     null,
-                    limit,
+                    rows,
                     false,
-                ) catch |err| {
+                )) |_| {
+                    if (waited_more) try input_completion_runtime.CompletionRuntime(App).syncSessionPickerWindowStart(app, agent);
+                } else |err| {
                     picker.load_state = .failed;
+                    picker.loading_more = false;
                     try writeSessionPickerError(app, err);
-                };
+                }
                 debug_trace.logf("core", "session picker catalog shown sessions={d}", .{cache.catalog.summaries.items.len});
             }
 
@@ -4568,10 +4585,8 @@ pub fn Runtime(comptime App: type) type {
             else
                 session_store.default_resume_page_limit;
 
+            if (cache.holdsPageOnly()) return awaitWholeListing(app, agent, source, active_id);
             picker.loading_more = true;
-            // A first page lists nothing past itself: the whole listing,
-            // already running, shows the next rows when it lands.
-            if (cache.holdsPageOnly()) return;
             applySessionPickerCatalogPage(
                 picker,
                 app.alloc,
@@ -4586,6 +4601,25 @@ pub fn Runtime(comptime App: type) type {
                 return err;
             };
             try input_completion_runtime.CompletionRuntime(App).syncSessionPickerWindowStart(app, agent);
+            if (comptime @hasField(App, "shell")) {
+                app.shell.render_requests.request(.footer);
+            }
+        }
+
+        /// A first page lists nothing past itself: the whole listing shows
+        /// the next rows when it lands (`pollSessionPicker`). With none
+        /// running for the picker, such as after one failed, lists again.
+        fn awaitWholeListing(app: *App, agent: *AppAgent, source: SessionPickerLoad.Source, active_id: ?[]const u8) !void {
+            const picker = &agent.session_persistence.session_picker;
+            const loader = &agent.session_persistence.session_picker_load;
+            const running = if (loader.matchingInitialGeneration(active_id)) |generation| generation == picker.generation else false;
+            if (!running) {
+                const request = try SessionPickerLoad.PageRequest.init(loader.allocateGeneration(), active_id);
+                const generation = request.generation;
+                try loader.schedule(source, request);
+                picker.generation = generation;
+            }
+            picker.loading_more = true;
             if (comptime @hasField(App, "shell")) {
                 app.shell.render_requests.request(.footer);
             }
@@ -16157,6 +16191,194 @@ test "a search typed before the recent file's first page lands waits for the who
     try Runtime(TestApp).pollSessionPicker(&app, (&app).agent());
     try std.testing.expectEqual(.ready, picker.load_state);
     try std.testing.expectEqualStrings("whole-8", picker.selectedId(app.input_runtime.edit_state.input.items) orelse "");
+}
+
+/// Opens the picker on a held listing and shows its recent-file first page:
+/// `whole`'s newest sessions of this folder, and one past the page.
+fn showHeldFirstPage(app: *TestApp, workspace: []const u8, whole: *const session_catalog_cache.ActionableSessionCatalog) !*SessionPickerLoad.Task {
+    const catalog_alloc = std.heap.c_allocator;
+    const limit = resumePageLimitForRows(app.shell.layout.rows);
+    const loader = &app.agent().session_persistence.session_picker_load;
+    const held = try createHeldSessionPickerTask(loader.allocateGeneration(), app.agent().session_persistence.v2.?.id(), app.agent().session_persistence.v2_store.?);
+    loader.task = held;
+    try held.request.withFirstPage(workspace, limit + 1);
+    var page: session_catalog_cache.ActionableSessionCatalog = .{};
+    errdefer page.deinit(catalog_alloc);
+    for (whole.summaries.items) |summary| {
+        if (!std.mem.eql(u8, summary.workspace_root.?, workspace)) continue;
+        if (page.summaries.items.len == limit + 1) break;
+        var copied = try session_summary_codec.cloneSessionSummary(catalog_alloc, summary);
+        page.summaries.append(catalog_alloc, copied) catch |err| {
+            copied.deinit(catalog_alloc);
+            return err;
+        };
+    }
+    held.first_part = page;
+    held.first_part_is_page = true;
+    held.first_part_ready.store(true, .release);
+    held.first_page_tried.store(true, .release);
+
+    try Runtime(TestApp).openSessionPicker(app, app.agent());
+    try Runtime(TestApp).pollSessionPicker(app, app.agent());
+    try std.testing.expect(app.agent().session_persistence.session_picker_cache.holdsPageOnly());
+    return held;
+}
+
+test "Load more on the recent file's first page shows the rows past it once the whole listing lands (D124)" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const paths = try testPaths(alloc, &tmp);
+    defer {
+        alloc.free(paths.home);
+        alloc.free(paths.workspace);
+    }
+    const home = try TestHome.install(alloc, paths.home);
+    defer home.deinit();
+
+    var app = try TestApp.init(alloc, paths.workspace);
+    defer app.deinit();
+    try configureTestPreferences(&app);
+    try Runtime(TestApp).initializePersistence(&app, (&app).agent(), true);
+    try Runtime(TestApp).beginFresh(&app, (&app).agent(), .later, null);
+    const limit = resumePageLimitForRows(app.shell.layout.rows);
+    var whole = try testPickerCatalog(paths.workspace, 6 * limit, "whole");
+    defer whole.deinit(std.heap.c_allocator);
+    const held = try showHeldFirstPage(&app, paths.workspace, &whole);
+    const picker = &app.agent().session_persistence.session_picker;
+    try std.testing.expectEqual(limit, picker.summaries.items.len);
+
+    picker.selected = picker.filteredItemCount(app.input_runtime.edit_state.input.items);
+    try std.testing.expect(try Runtime(TestApp).loadMoreSessionPicker(&app, (&app).agent()));
+    try std.testing.expect(picker.loading_more);
+
+    held.catalog = whole;
+    whole = .{};
+    held.done.store(true, .release);
+    try Runtime(TestApp).pollSessionPicker(&app, (&app).agent());
+    try std.testing.expect(!picker.loading_more);
+    try std.testing.expectEqual(2 * limit, picker.summaries.items.len);
+    try std.testing.expect(picker.has_more);
+    // As a Load more on a whole catalog does, the first new row is selected,
+    // and the list scrolls to show it.
+    try std.testing.expectEqual(limit, picker.selected);
+    try std.testing.expect(picker.window_start > 0);
+}
+
+test "scrolling to the last row of the recent file's first page shows the rows past it once the whole listing lands (D124)" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const paths = try testPaths(alloc, &tmp);
+    defer {
+        alloc.free(paths.home);
+        alloc.free(paths.workspace);
+    }
+    const home = try TestHome.install(alloc, paths.home);
+    defer home.deinit();
+
+    var app = try TestApp.init(alloc, paths.workspace);
+    defer app.deinit();
+    try configureTestPreferences(&app);
+    try Runtime(TestApp).initializePersistence(&app, (&app).agent(), true);
+    try Runtime(TestApp).beginFresh(&app, (&app).agent(), .later, null);
+    const limit = resumePageLimitForRows(app.shell.layout.rows);
+    var whole = try testPickerCatalog(paths.workspace, 6 * limit, "whole");
+    defer whole.deinit(std.heap.c_allocator);
+    const held = try showHeldFirstPage(&app, paths.workspace, &whole);
+    const picker = &app.agent().session_persistence.session_picker;
+    const query = app.input_runtime.edit_state.input.items;
+
+    picker.selected = limit - 2;
+    try std.testing.expect(Runtime(TestApp).moveSessionPicker(&app, (&app).agent(), 1, @intCast(limit + 1)));
+    try std.testing.expect(picker.loading_more);
+    var last_id_buffer: [32]u8 = undefined;
+    const last_id = try std.mem.print(&last_id_buffer, "{s}", .{picker.selectedId(query).?});
+
+    held.catalog = whole;
+    whole = .{};
+    held.done.store(true, .release);
+    try Runtime(TestApp).pollSessionPicker(&app, (&app).agent());
+    try std.testing.expect(!picker.loading_more);
+    try std.testing.expectEqual(2 * limit, picker.summaries.items.len);
+    try std.testing.expectEqualStrings(last_id, picker.selectedId(query) orelse "");
+}
+
+test "a whole listing that fails while Load more waits on the recent file's first page ends Loading more (D124)" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const paths = try testPaths(alloc, &tmp);
+    defer {
+        alloc.free(paths.home);
+        alloc.free(paths.workspace);
+    }
+    const home = try TestHome.install(alloc, paths.home);
+    defer home.deinit();
+
+    var app = try TestApp.init(alloc, paths.workspace);
+    defer app.deinit();
+    try configureTestPreferences(&app);
+    try Runtime(TestApp).initializePersistence(&app, (&app).agent(), true);
+    try Runtime(TestApp).beginFresh(&app, (&app).agent(), .later, null);
+    const limit = resumePageLimitForRows(app.shell.layout.rows);
+    var whole = try testPickerCatalog(paths.workspace, 6 * limit, "whole");
+    defer whole.deinit(std.heap.c_allocator);
+    const held = try showHeldFirstPage(&app, paths.workspace, &whole);
+    const picker = &app.agent().session_persistence.session_picker;
+
+    picker.selected = picker.filteredItemCount(app.input_runtime.edit_state.input.items);
+    try std.testing.expect(try Runtime(TestApp).loadMoreSessionPicker(&app, (&app).agent()));
+    try std.testing.expect(picker.loading_more);
+    const notices_before = app.notices.items.len;
+
+    held.failure = error.InputOutput;
+    held.done.store(true, .release);
+    try Runtime(TestApp).pollSessionPicker(&app, (&app).agent());
+    try std.testing.expect(!picker.loading_more);
+    try std.testing.expectEqual(.ready, picker.load_state);
+    try std.testing.expectEqual(limit, picker.summaries.items.len);
+    try std.testing.expectEqual(notices_before + 1, app.notices.items.len);
+}
+
+test "Load more on the recent file's first page lists again when no whole listing runs (D124)" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const paths = try testPaths(alloc, &tmp);
+    defer {
+        alloc.free(paths.home);
+        alloc.free(paths.workspace);
+    }
+    const home = try TestHome.install(alloc, paths.home);
+    defer home.deinit();
+
+    var app = try TestApp.init(alloc, paths.workspace);
+    defer app.deinit();
+    try configureTestPreferences(&app);
+    try Runtime(TestApp).initializePersistence(&app, (&app).agent(), true);
+    try Runtime(TestApp).beginFresh(&app, (&app).agent(), .later, null);
+    const limit = resumePageLimitForRows(app.shell.layout.rows);
+    var whole = try testPickerCatalog(paths.workspace, 6 * limit, "whole");
+    defer whole.deinit(std.heap.c_allocator);
+    const held = try showHeldFirstPage(&app, paths.workspace, &whole);
+    const picker = &app.agent().session_persistence.session_picker;
+    const loader = &app.agent().session_persistence.session_picker_load;
+
+    held.failure = error.InputOutput;
+    held.done.store(true, .release);
+    try Runtime(TestApp).pollSessionPicker(&app, (&app).agent());
+    try std.testing.expect(loader.task == null);
+
+    picker.selected = picker.filteredItemCount(app.input_runtime.edit_state.input.items);
+    try std.testing.expect(try Runtime(TestApp).loadMoreSessionPicker(&app, (&app).agent()));
+    try std.testing.expect(picker.loading_more);
+    const relisting = loader.task orelse return error.TestExpectedListing;
+    try std.testing.expectEqual(picker.generation, relisting.request.generation);
+    try std.testing.expect(relisting.request.first_page == null);
+    try waitForSessionPickerLoad(&app);
+    try std.testing.expect(!picker.loading_more);
+    try std.testing.expect(!app.agent().session_persistence.session_picker_cache.holdsPageOnly());
 }
 
 test "session picker keeps the visible scope when a stale catalog completes" {

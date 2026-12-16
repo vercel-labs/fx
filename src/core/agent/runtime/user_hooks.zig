@@ -245,7 +245,12 @@ pub const TurnHooks = struct {
     pub fn permissionRequestHook(self: *TurnHooks) ?permission_auto_classifier.PermissionRequestHook {
         if (comptime !file_hooks_included) return null;
         if (!self.active()) return null;
-        return .{ .context = self, .run = runPermissionRequest };
+        return .{ .context = self, .checks_tool = checksTool, .run = runPermissionRequest };
+    }
+
+    fn checksTool(context: *anyopaque, name: []const u8) bool {
+        const self: *TurnHooks = @ptrCast(@alignCast(context));
+        return self.wants(.pre_tool_use, name) or self.wants(.permission_request, name);
     }
 
     /// Runs the PermissionRequest hooks for one prompt. An allow or deny answer
