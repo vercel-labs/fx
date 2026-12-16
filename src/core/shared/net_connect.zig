@@ -631,6 +631,59 @@ test "connect reports a port nobody listens on as refused" {
     try testing.expectError(error.ConnectionRefused, connect(io, &closed, .{ .mode = .stream }));
 }
 
+const unix_path_capacity = @typeInfo(@FieldType(posix.sockaddr.un, "path")).array.len;
+
+/// A socket path under /tmp: a test's tmpDir path can pass the 104-byte limit on macOS.
+fn tempSocketPath(buffer: []u8, tag: []const u8) ![]const u8 {
+    return std.mem.print(buffer, "/tmp/fx-net-connect-{s}-{d}.sock", .{ tag, std.c.getpid() });
+}
+
+test "tryConnectUnix rejects a path that cannot name a socket, and refuses one nobody listens on" {
+    const io = testing.io;
+    try testing.expectError(error.InvalidSocketPath, tryConnectUnix(""));
+    try testing.expectError(error.InvalidSocketPath, tryConnectUnix("/tmp/fx\x00.sock"));
+    var long_path: [unix_path_capacity]u8 = @splat('x');
+    @memcpy(long_path[0.."/tmp/".len], "/tmp/");
+    try testing.expectError(error.InvalidSocketPath, tryConnectUnix(&long_path));
+    try testing.expectError(error.ConnectionRefused, tryConnectUnix(long_path[0 .. long_path.len - 1]));
+
+    var buffer: [128]u8 = undefined;
+    const stale = try tempSocketPath(&buffer, "stale");
+    std.Io.Dir.cwd().deleteFile(io, stale) catch {}; // A file an earlier run left; there need not be one.
+    defer std.Io.Dir.cwd().deleteFile(io, stale) catch {}; // Cleanup only: nothing is asserted on it.
+    // What an exited Herdr leaves: its socket file with no listener.
+    var server = try (try net.UnixAddress.init(stale)).listen(io, .{});
+    server.deinit(io);
+    try testing.expectError(error.ConnectionRefused, tryConnectUnix(stale));
+}
+
+test "tryConnectUnix returns at once when the listener's accept queue is full" {
+    const io = testing.io;
+    var buffer: [128]u8 = undefined;
+    const path = try tempSocketPath(&buffer, "full");
+    std.Io.Dir.cwd().deleteFile(io, path) catch {}; // A file an earlier run left; there need not be one.
+    defer std.Io.Dir.cwd().deleteFile(io, path) catch {}; // Cleanup only: nothing is asserted on it.
+    var server = try (try net.UnixAddress.init(path)).listen(io, .{ .kernel_backlog = 1 });
+    defer server.deinit(io);
+
+    var connected: [64]posix.fd_t = undefined;
+    var count: usize = 0;
+    defer for (connected[0..count]) |fd| Threaded.closeFd(fd);
+    const full_queue_error = while (count < connected.len) {
+        const started_ms = io_mod.awakeMilliTimestamp();
+        const fd = tryConnectUnix(path) catch |err| {
+            try testing.expect(io_mod.awakeMilliTimestamp() - started_ms < 1_000);
+            break err;
+        };
+        connected[count] = fd;
+        count += 1;
+        try testing.expect(try isNonblocking(fd));
+    } else return error.AcceptQueueNeverFilled;
+    try testing.expect(count > 0);
+    // Linux reports a full queue as EAGAIN; macOS can refuse the connect instead.
+    try testing.expect(full_queue_error == error.WouldBlock or full_queue_error == error.ConnectionRefused);
+}
+
 test "a connect errno that std has no name for is kept for os_errors" {
     unexpected_errno = 0;
     try testing.expectEqual(error.Unexpected, connectError(.HOSTDOWN));

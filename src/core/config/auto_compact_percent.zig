@@ -1,10 +1,11 @@
-//! The `auto_compact_percent` setting: how full a request gets before
+//! The `auto_compact_percent` setting: how full the conversation gets before
 //! fx-compactor runs on its own.
 
 const std = @import("std");
 
-/// Automatic compaction starts once a request reaches this share of the
-/// model's usable input window.
+/// Automatic compaction starts once the conversation fills this share of the
+/// model's usable input window that the instructions and tools leave
+/// (`window.Size.due`).
 pub const default_percent: u8 = 80;
 pub const min_percent: u8 = 10;
 pub const max_percent: u8 = 80;

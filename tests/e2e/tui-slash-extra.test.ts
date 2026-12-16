@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
+import { execFileSync, spawnSync } from "node:child_process";
 import {
   chmodSync,
   existsSync,
@@ -16,6 +17,7 @@ import {
   HAS_API_KEY,
   REPO_ROOT,
 } from "../evals/eval-helpers";
+import { waitForCondition } from "./fixtures/shared-helpers";
 import { runTrace, traceEndNoticeCount } from "./trace-report";
 import { catalogMenuItemCount, catalogMenuShown, readTrace } from "./tui-render-assertions";
 import {
@@ -97,7 +99,221 @@ describe.skipIf(!tmuxAvailable())("tui: skills command recovery", () => {
     },
     TIMEOUT,
   );
+
+  test(
+    "/skills install clones off the input loop: typed text shows while the clone waits, Esc twice stops it, and a local clone installs",
+    async () => {
+      const fixture = createLocalGitFixture("fx-skills-install-clone-");
+      try {
+        session = await TmuxSession.create({
+          cwd: fixture.root,
+          stderrPath: fixture.stderrPath,
+          env: { HOME: fixture.home },
+          width: 140,
+          height: 30,
+        });
+        await session.waitForComposer(10_000);
+        const fx = session.processPid();
+
+        // TmuxSession runs fx with the strict input loop guard, so a clone the
+        // input loop waits for ends fx (RULES.md R2.1).
+        await session.sendText(`/skills install ${fixture.heldUrl}`);
+        await session.waitForText(`Installing from ${fixture.heldUrl}...`, 5_000);
+        await session.waitForPane(() => fixture.heldRequests() > 0 && cloneProcesses(fixture.heldUrl).length > 0, 10_000);
+        const heldClone = cloneProcesses(fixture.heldUrl);
+        const typedAt = Date.now();
+        await session.sendLiteralText("typed while cloning");
+        await session.waitForText("typed while cloning", 1_000);
+        expect(Date.now() - typedAt).toBeLessThan(1_000);
+
+        // Esc twice stops the clone and its helpers, as it stops other work,
+        // and keeps the draft.
+        await session.sendInterruptEscapePair();
+        await session.waitForText(`Stopped installing from ${fixture.heldUrl}.`, 5_000);
+        expect(await waitForCondition(() => heldClone.every((pid) => !processRuns(pid)), 5_000)).toBe(true);
+        expect(await session.capturePane()).toContain("typed while cloning");
+        await session.sendKeys("C-u");
+        await session.waitForPane((pane) => !pane.includes("typed while cloning"), 5_000);
+
+        await session.sendText(`/skills install ${fixture.url}`);
+        await session.waitForText("Installed: e2e-clone-skill", 15_000);
+        expect(existsSync(join(fixture.home, ".fx", "skills", "pack", "SKILL.md"))).toBe(true);
+        expect(cloneProcesses(fixture.url)).toEqual([]);
+        expect(processRuns(fx)).toBe(true);
+        expect(readFileSync(fixture.stderrPath, "utf8")).toBe("");
+      } finally {
+        if (session) {
+          await session.kill();
+          session = null;
+        }
+        fixture.stop();
+      }
+    },
+    TIMEOUT * 2,
+  );
+
+  test(
+    "/quit while /skills install waits on a held clone ends fx at once and stops the clone",
+    async () => {
+      const fixture = createLocalGitFixture("fx-skills-install-quit-");
+      try {
+        session = await TmuxSession.create({
+          cwd: fixture.root,
+          stderrPath: fixture.stderrPath,
+          env: { HOME: fixture.home },
+          width: 140,
+          height: 30,
+        });
+        await session.waitForComposer(10_000);
+        const fx = session.processPid();
+        await session.sendText(`/skills install ${fixture.heldUrl}`);
+        await session.waitForPane(() => fixture.heldRequests() > 0 && cloneProcesses(fixture.heldUrl).length > 0, 10_000);
+        const heldClone = cloneProcesses(fixture.heldUrl);
+
+        // The exit stops the clone through the process door and does not wait
+        // for its time limit (RULES.md R2.5).
+        const quitAt = Date.now();
+        await session.sendText("/quit");
+        expect(await waitForCondition(() => !processRuns(fx), TIMEOUT)).toBe(true);
+        expect(Date.now() - quitAt).toBeLessThan(3_000);
+        expect(await waitForCondition(() => heldClone.every((pid) => !processRuns(pid)), 5_000)).toBe(true);
+        expect(await session.waitForSessionEnd()).toBe(true);
+        expect(existsSync(join(fixture.home, ".fx", "skills", "pack"))).toBe(false);
+        expect(readFileSync(fixture.stderrPath, "utf8")).toBe("");
+      } finally {
+        if (session) {
+          await session.kill();
+          session = null;
+        }
+        fixture.stop();
+      }
+    },
+    TIMEOUT * 2,
+  );
 });
+
+type LocalGitFixture = {
+  root: string;
+  home: string;
+  stderrPath: string;
+  /// A repository with one skill, served over git's smart HTTP.
+  url: string;
+  /// A repository URL whose server never answers, as a remote that stalls.
+  heldUrl: string;
+  heldRequests: () => number;
+  stop: () => void;
+};
+
+/// A local git server on 127.0.0.1 with one skill repository, so no test
+/// clones from the network.
+function createLocalGitFixture(prefix: string): LocalGitFixture {
+  const root = mkdtempSync(join(tmpdir(), prefix));
+  const home = join(root, "home");
+  const work = join(root, "work");
+  const repos = join(root, "repos");
+  const stderrPath = join(root, "stderr.log");
+  mkdirSync(home);
+  mkdirSync(work);
+  mkdirSync(repos);
+  writeFileSync(stderrPath, "");
+  writeFileSync(
+    join(work, "SKILL.md"),
+    "---\nname: e2e-clone-skill\ndescription: Installed from a local git server\n---\n\nbody\n",
+  );
+  const gitEnv = { PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: home, GIT_CONFIG_NOSYSTEM: "1" };
+  const git = (cwd: string, ...args: string[]) =>
+    execFileSync("git", args, { cwd, env: gitEnv, stdio: "ignore", timeout: 10_000 });
+  git(work, "init", "-q", "-b", "main");
+  git(work, "add", "SKILL.md");
+  git(work, "-c", "user.name=Example", "-c", "user.email=example@example.com", "commit", "-q", "-m", "Add skill");
+  git(root, "clone", "-q", "--bare", work, join(repos, "pack.git"));
+
+  let held = 0;
+  const server = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    idleTimeout: 0,
+    async fetch(request) {
+      const url = new URL(request.url);
+      if (url.pathname.startsWith("/held/")) {
+        held += 1;
+        return await new Promise<Response>(() => {});
+      }
+      return await gitHttpBackend(request, url, repos, gitEnv.PATH);
+    },
+  });
+  const base = `http://127.0.0.1:${server.port}`;
+  return {
+    root,
+    home,
+    stderrPath,
+    url: `${base}/pack.git`,
+    heldUrl: `${base}/held/pack.git`,
+    heldRequests: () => held,
+    stop: () => {
+      server.stop(true);
+      rmSync(root, { recursive: true, force: true });
+    },
+  };
+}
+
+/// Answers one request with `git http-backend`, as a CGI script.
+async function gitHttpBackend(request: Request, url: URL, projectRoot: string, path: string): Promise<Response> {
+  const body = new Uint8Array(await request.arrayBuffer());
+  const backend = Bun.spawn(["git", "http-backend"], {
+    env: {
+      PATH: path,
+      GIT_PROJECT_ROOT: projectRoot,
+      GIT_HTTP_EXPORT_ALL: "1",
+      GIT_CONFIG_NOSYSTEM: "1",
+      PATH_INFO: url.pathname,
+      QUERY_STRING: url.search.slice(1),
+      REQUEST_METHOD: request.method,
+      CONTENT_TYPE: request.headers.get("content-type") ?? "",
+      CONTENT_LENGTH: String(body.length),
+      HTTP_CONTENT_ENCODING: request.headers.get("content-encoding") ?? "",
+      GIT_PROTOCOL: request.headers.get("git-protocol") ?? "",
+      REMOTE_ADDR: "127.0.0.1",
+    },
+    stdin: body,
+    stdout: "pipe",
+    stderr: "ignore",
+  });
+  const out = Buffer.from(await new Response(backend.stdout).arrayBuffer());
+  await backend.exited;
+  const crlf = out.indexOf("\r\n\r\n");
+  const headerEnd = crlf >= 0 ? crlf : out.indexOf("\n\n");
+  const bodyStart = headerEnd + (crlf >= 0 ? 4 : 2);
+  const headers = new Headers();
+  let status = 200;
+  for (const line of out.subarray(0, headerEnd).toString("utf8").split(/\r?\n/)) {
+    const colon = line.indexOf(":");
+    if (colon < 0) continue;
+    const name = line.slice(0, colon).trim();
+    const value = line.slice(colon + 1).trim();
+    if (name.toLowerCase() === "status") status = Number.parseInt(value, 10);
+    else headers.append(name, value);
+  }
+  return new Response(out.subarray(bodyStart), { status, headers });
+}
+
+/// The processes whose command line names `url`: the clone and its remote helper.
+function cloneProcesses(url: string): number[] {
+  const result = spawnSync("pgrep", ["-f", url], { encoding: "utf8", timeout: 10_000 });
+  // pgrep exits 1 when nothing matches.
+  if (result.status === 1) return [];
+  if (result.status !== 0) throw new Error(`pgrep -f ${url} failed: ${result.stderr}`);
+  return result.stdout.split("\n").filter(Boolean).map(Number);
+}
+
+function processRuns(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
 
 function startFakeCreditsGateway(options: { delayMs?: number } = {}) {
   const requests: Array<{

@@ -1556,14 +1556,14 @@ fn setJournalAside(ctx: *Context) Error!void {
     ctx.journal_set_aside = true;
 }
 
-/// Reads a file of the state folder without following a link. A missing file is null.
+/// Reads a file of the state folder, of at most `max` bytes, without following a link. A missing file is null.
 fn readVerified(alloc: Allocator, dir: *io_mod.VerifiedDir, name: []const u8, max: usize) !?[]u8 {
     var file = io_mod.openExistingReadOnlyRegularFile(dir.dir, name, .no_follow) catch |err| switch (err) {
         error.FileNotFound => return null,
         else => return err,
     };
     defer file.close(io_mod.getIo());
-    return try io_mod.readFileToEnd(alloc, &file, max);
+    return try io_mod.readFileToEnd(alloc, &file, max + 1);
 }
 
 const token_text = "fx-test-token";
@@ -3352,4 +3352,22 @@ test "a failure that is no HTTP answer is refused with its error in words" {
     try testing.expectEqualStrings("the connection was refused", ctx.failure.detail);
     try testing.expectEqual(error.Refused, refuseError(&ctx, "create", error.Canceled));
     try testing.expectEqualStrings("cancelled", ctx.failure.detail);
+}
+
+test "a state folder file of exactly its limit reads, and one byte more is refused" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var state_dir = try io_mod.openOrCreateVerifiedPrivateDirFromDir(tmp.dir, "state");
+    defer state_dir.close();
+    const text = try arena.alloc(u8, max_state_bytes + 1);
+    @memset(text, ' ');
+    try io_mod.durableReplaceVerified(arena, &state_dir, state_file, text[0..max_state_bytes]);
+    const bytes = (try readVerified(arena, &state_dir, state_file, max_state_bytes)).?;
+    try std.testing.expectEqual(max_state_bytes, bytes.len);
+
+    try io_mod.durableReplaceVerified(arena, &state_dir, state_file, text);
+    try std.testing.expectError(error.StreamTooLong, readVerified(arena, &state_dir, state_file, max_state_bytes));
 }
