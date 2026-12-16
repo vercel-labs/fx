@@ -22780,10 +22780,19 @@ test "a decision's hold outlives its decision, closed from elsewhere or by a can
 }
 
 /// The escape decoder's wait for the rest of a sequence passes, however
-/// long it is. The routing tests read the real clock, so the sequence's
-/// start moves back instead of waiting.
+/// long it is, with no byte in it. The routing tests read the real clock,
+/// so the sequence's start and the late rest's last byte move back instead
+/// of waiting.
 fn passRoutingSequenceWait(app: *RoutingFakeApp) !void {
     app.terminal_input_runtime.terminal_action_decoder.started_ms -= 60_000;
+    app.input_runtime.late_paste.last_byte_ms -= 60_000;
+    try Runtime(RoutingFakeApp).flushPendingEscape(app, app.agent(), 30);
+}
+
+/// The decoder's 30 ms escape timeout passes for the unfinished sequence,
+/// and a stall's time does not.
+fn passRoutingEscapeTimeout(app: *RoutingFakeApp) !void {
+    app.terminal_input_runtime.terminal_action_decoder.started_ms -= 200;
     try Runtime(RoutingFakeApp).flushPendingEscape(app, app.agent(), 30);
 }
 
@@ -22878,6 +22887,93 @@ test "the cut start of a next block after a stalled paste's late end marker wait
         try feedRoutingBytes(&app, "x");
         try std.testing.expectEqualStrings("keepx", app.input_runtime.edit_state.input.items);
         try std.testing.expectEqual(@as(usize, 0), app.submitted_prompt_count);
+    }
+}
+
+test "a stalled composer paste's drop ends at its late end marker's delivery after the cut sequence in it, which drops none of its kept Esc" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const trace_path = try configureRoutingInputTrace(alloc, root);
+    defer alloc.free(trace_path);
+    defer debug_trace.resetForTest();
+
+    // Each is one delivery, then silence for longer than a stall.
+    const Case = struct { delivery: []const u8, dropped_bytes: usize, esc_acts: bool };
+    const cases = [_]Case{
+        .{ .delivery = "\x1b[201~\x1b", .dropped_bytes = 0, .esc_acts = true },
+        .{ .delivery = "tail1\x1b[201~\x1b", .dropped_bytes = 5, .esc_acts = true },
+        .{ .delivery = "tail1\x1b[201~\x1b[20", .dropped_bytes = 9, .esc_acts = false },
+    };
+    for (cases) |case| {
+        errdefer std.log.err("delivery={f}", .{std.ascii.hexEscape(case.delivery, .lower)});
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        try feedRoutingBytes(&app, "keep");
+        try feedRoutingBytes(&app, "\x1b[200~part1");
+        _ = try stallRoutingPasteAt(&app, io_mod.milliTimestamp());
+        try feedRoutingBytes(&app, case.delivery);
+        try std.testing.expect(app.input_runtime.late_paste.active());
+        app.notice_body.clearRetainingCapacity();
+
+        try passRoutingSequenceWait(&app);
+        try std.testing.expect(!app.input_runtime.late_paste.active());
+        try std.testing.expectEqual(case.esc_acts, app.input_runtime.gestures.escapeClearArmed());
+        try std.testing.expectEqualStrings(
+            if (case.dropped_bytes == 0) "" else input_paste_runtime.suffix_dropped_notice,
+            app.notice_body.items,
+        );
+    }
+    debug_trace.shutdown();
+    const trace = try readTraceFileForTest(alloc, trace_path);
+    defer alloc.free(trace);
+    try std.testing.expectEqual(@as(usize, cases.len), std.mem.count(u8, trace, "composer paste late input dropped"));
+    for (cases) |case| {
+        var needle_buf: [96]u8 = undefined;
+        const needle = try std.mem.print(&needle_buf, "composer paste late input dropped bytes={d} reason=late_end_marker", .{case.dropped_bytes});
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, trace, needle));
+    }
+}
+
+test "the cut start of a next block right after a stalled paste's late end marker and an Esc waits a stall's time, so the block approves and types nothing" {
+    const alloc = std.testing.allocator;
+    // The delivery with the late end marker ends in the cut start marker of
+    // the next block, with or without an Esc right before it, which makes it
+    // meta-prefixed. The next delivery has the rest of the block.
+    for ([_][]const u8{ "tail1\x1b[201~\x1b[20", "tail1\x1b[201~\x1b\x1b[20" }) |delivery| {
+        errdefer std.log.err("delivery={f}", .{std.ascii.hexEscape(delivery, .lower)});
+        {
+            var app = try RoutingFakeApp.init(alloc);
+            defer app.deinit();
+            app.agent().stream.active = true;
+            try openRoutingLateHoldDecision(&app, .approval);
+            try feedRoutingBytes(&app, "\x1b[200~part1");
+            _ = try stallRoutingPasteAt(&app, io_mod.milliTimestamp());
+            try feedRoutingBytes(&app, delivery);
+            try passRoutingEscapeTimeout(&app);
+            try std.testing.expect(app.input_runtime.late_paste.holdsDecisionPaste());
+
+            try feedRoutingBytes(&app, "0~1\r\x1b[201~");
+            try std.testing.expect(!app.input_runtime.late_paste.active());
+            try expectRoutingLateHoldDecisionOpen(&app, .approval);
+        }
+        {
+            var app = try RoutingFakeApp.init(alloc);
+            defer app.deinit();
+            try feedRoutingBytes(&app, "keep");
+            try feedRoutingBytes(&app, "\x1b[200~part1");
+            _ = try stallRoutingPasteAt(&app, io_mod.milliTimestamp());
+            try feedRoutingBytes(&app, delivery);
+            try passRoutingEscapeTimeout(&app);
+            try std.testing.expect(app.input_runtime.late_paste.active());
+
+            try feedRoutingBytes(&app, "0~SECRET\r\x1b[201~");
+            try std.testing.expect(!app.input_runtime.late_paste.active());
+            try std.testing.expectEqualStrings("keep", app.input_runtime.edit_state.input.items);
+            try std.testing.expectEqual(@as(usize, 0), app.submitted_prompt_count);
+        }
     }
 }
 
