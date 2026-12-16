@@ -27,7 +27,7 @@ import { waitForCondition, waitForFileState, waitForPath } from "./fixtures/shar
 import { spawnFx } from "./fx-spawn";
 import { LineQueue } from "./line-queue";
 import { commandReplays, onlySessionId, parseCompleteJsonlLines, savedSessionIds, savedText, storeRoot } from "./saved-sessions";
-import { latestTraceReportPath, readTraceReport, runFailingTrace, runTrace, traceReportNames, waitForNewTraceReport } from "./trace-report";
+import { latestTraceReportPath, readTraceReport, runFailingTrace, runTrace, traceReportNames, type TraceReport, waitForNewTraceReport } from "./trace-report";
 import {
   canonicalSubagentIdForStore,
   confirmationReplay,
@@ -3574,6 +3574,71 @@ describe("effect-aware command permissions", () => {
       activeSession = null;
     },
     180_000,
+  );
+
+  test.skipIf(!tmuxAvailable())(
+    "TUI trace lists a held request, a streaming request, and a running command while they run",
+    async () => {
+      const root = createIsolatedRoot();
+      installClipboardFixture(root, "#!/bin/sh\nexit 1\n");
+      const held = heldFakeGatewayFinalText();
+      const heldPrompt = "Wait for the held reply.";
+      const commandPrompt = "Run the gated command.";
+      const gate = join(root.root, "inflight-gate");
+      let heldSent = false;
+      const gateway = startDynamicFakeGateway(async (body) => {
+        if (body.includes(commandPrompt)) {
+          if (body.includes('"toolCallId":"inflight_command"')) return finalText("COMMAND_DONE");
+          return toolCall(`while [ ! -f ${shellQuote(gate)} ]; do sleep 0.05; done; echo inflight-gate-open`, {}, "inflight_command");
+        }
+        if (body.includes(heldPrompt)) {
+          heldSent = true;
+          return held.response;
+        }
+        return finalText("title");
+      });
+      gateways.push(gateway);
+      try {
+        activeSession = await TmuxSession.create({
+          cmd: shellQuote(FX_BIN),
+          cwd: root.workspace,
+          env: gatewayEnv(root, gateway, { PATH: hostilePath(root), TMPDIR: root.root, FX_PERMISSION_MODE: "yolo" }),
+          width: 120,
+          height: 40,
+        });
+        await activeSession.waitForComposer(TIMEOUT);
+        await activeSession.sendText(heldPrompt);
+        expect(await waitForCondition(() => heldSent, TIMEOUT)).toBe(true);
+        const waiting = await runTrace(activeSession, root.root);
+        held.send("partial words ");
+        // The screen paces streamed words, so the first one is the signal.
+        await activeSession.waitForText("partial", TIMEOUT);
+        const streaming = await runTrace(activeSession, root.root);
+        held.release("HELD_DONE");
+        await activeSession.waitForReplyAndTurnEnd("HELD_DONE", TIMEOUT);
+        await activeSession.sendText(commandPrompt);
+        // The command's row names the programs it runs.
+        await activeSession.waitForText("sleep, echo", TIMEOUT);
+        const running = await runTrace(activeSession, root.root);
+        writeFileSync(gate, "");
+        await activeSession.waitForReplyAndTurnEnd("COMMAND_DONE", TIMEOUT);
+        const settled = await runTrace(activeSession, root.root);
+
+        const turnRequests = (report: TraceReport) => report.all("in_flight").filter((call) => call.kind === "model_request" && call.try !== undefined);
+        expect(turnRequests(waiting)).toEqual([expect.objectContaining({ phase: "waiting_for_output", source: "parent", try: 1, age_ms: expect.any(Number) })]);
+        expect(turnRequests(waiting)[0]!.first_output_at_ms).toBeUndefined();
+        expect(turnRequests(streaming)).toEqual([expect.objectContaining({ phase: "streaming", first_output_at_ms: expect.any(Number), last_progress_at_ms: expect.any(Number) })]);
+        const commands = running.all("in_flight").filter((call) => call.kind === "tool_call");
+        expect(commands).toEqual([expect.objectContaining({ name: "shell", call_id: "inflight_command", phase: "running", source: "parent" })]);
+        expect(running.one("in_flight_calls").count).toBeGreaterThanOrEqual(1);
+        // Once the turn ends, nothing is in flight.
+        expect(settled.one("in_flight_calls")).toMatchObject({ count: 0 });
+        expect(settled.all("in_flight")).toEqual([]);
+      } finally {
+        held.dispose();
+      }
+    },
+    TIMEOUT * 2,
   );
 
   test.skipIf(!tmuxAvailable())(
