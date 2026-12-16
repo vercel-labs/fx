@@ -340,6 +340,17 @@ pub fn isControlSequenceDiscardStage(stage: u8) bool {
 /// parameter stage, `digit_count` counts the digits that `param` holds. An
 /// Esc right before it makes it meta-prefixed, and `consumeKeyReport` still
 /// decodes it as the start marker, so its start is one too.
+/// Whether the unfinished sequence holds digits of a bracketed paste's start
+/// marker: `ESC [ 2`, `ESC [ 20`, or `ESC [ 200`.
+pub fn holdsPasteStartMarkerDigits(stage: u8, param: u16, digit_count: u16) bool {
+    return baseEscapeStage(stage) == 3 and startsPasteStartMarker(stage, param, digit_count);
+}
+
+/// Whether the unfinished sequence is `ESC [` with nothing after it.
+pub fn isControlSequenceIntroducerStage(stage: u8) bool {
+    return baseEscapeStage(stage) == 2;
+}
+
 pub fn startsPasteStartMarker(stage: u8, param: u16, digit_count: u16) bool {
     return switch (baseEscapeStage(stage)) {
         1, 2 => true,
