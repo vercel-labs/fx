@@ -6011,7 +6011,6 @@ test "a nested call of a tool with no permission contract is refused with its na
     switch (try checkNestedCall(rt.context(), arena, call, null)) {
         .allow, .needs_person => return error.TestExpectedDeny,
         .deny => |why| try std.testing.expect(std.mem.find(u8, why, "made_up_tool") != null),
-        .needs_person => return error.TestExpectedDeny,
     }
 }
 
