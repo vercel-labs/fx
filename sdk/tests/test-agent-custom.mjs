@@ -404,6 +404,37 @@ for (const status of [302, 307]) {
   }
 }
 
+// 13. A refusal that quotes tokens of a known shape, JSON-escaped in a field
+// other than `error.message`, never gets them into the turn, its events, or
+// the saved session, though the engine holds no key of its own to mask.
+{
+  const world = server({
+    answer: () => new Response(
+      `{"detail":"rejected \\u0076ck_HostCustomLeak01234567890 and 1\\/\\/0gHostCustomRefresh0123456789abcde"}`,
+      { status: 400, headers: { "content-type": "application/json" } },
+    ),
+  });
+  const durability = memory();
+  const events = [];
+  const streamed = [];
+  const agent = createFxAgent({ ...backendOptions, durability, provider, model: "local-model", fetch: world.fetch, onEvent: (event) => events.push(event) });
+  let sessionId;
+  try {
+    const turn = agent.session().prompt("say ok");
+    ({ sessionId } = await turn.accepted);
+    for await (const event of turn) streamed.push(event);
+    assert.notEqual((await turn.result).stopReason, "end_turn");
+  } finally {
+    await agent.close();
+  }
+  assert.match(JSON.stringify(streamed), /rejected \[redacted\] and \[redacted\]/, "the refusal reaches the turn with the tokens masked");
+  const stored = await durability.create().session(sessionId);
+  const log = JSON.stringify(await stored.readSince(0), (_, value) => value instanceof Uint8Array ? Buffer.from(value).toString("latin1") : value);
+  for (const [where, text] of [["the stream", JSON.stringify(streamed)], ["the events", JSON.stringify(events)], ["the saved log", log]]) {
+    for (const piece of ["HostCustomLeak", "HostCustomRefresh"]) assert.equal(text.includes(piece), false, `${where} must not repeat ${piece}`);
+  }
+}
+
 // 10. Options are checked before anything starts.
 const base = { ...backendOptions, model: "local-model" };
 for (const name of ["gateway", "google", "codex", "grok", "Google"]) {

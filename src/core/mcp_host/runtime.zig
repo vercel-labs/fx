@@ -1055,8 +1055,10 @@ pub const Runtime = struct {
         /// not at every status snapshot.
         read_here: dropped_tools.Reading = .{},
         dropped_key: ?u64 = null,
-        /// The `fingerprint` of the list whose tool names fx last kept on disk (`keepToolNames`).
-        names_kept: ?u64 = null,
+        /// The `fingerprint` of the list whose tool names need no write (`keepToolNames`): the list fx last kept
+        /// on disk, or the one the server held when its login ended, whose names went with that login
+        /// (`forgetToolNames`). A login changes no list, so `setLoginFlags` keeps it.
+        names_settled: ?u64 = null,
         /// What the attempts since fx loaded the server's config did. A reload keeps it only for a server whose
         /// config did not change, so an added or changed server starts over.
         attempts: Attempts = .{},
@@ -1735,18 +1737,19 @@ pub const Runtime = struct {
         r.shutdown();
     }
 
-    /// Publishes the snapshot, then wakes the requests finished before it.
+    /// Publishes the snapshot, keeps the tool names of new lists, then wakes the requests finished before it.
     fn flush(r: *Runtime) void {
         r.publish() catch |err| debug_trace.logf("mcp", "MCP status not published err={s}", .{@errorName(err)});
+        // Before the wake: a program that exits once it has a list, as `fx mcp show` does, would end the write.
+        r.keepToolNames();
         for (r.finished.items) |req| req.done.set(r.io);
         r.finished.clearRetainingCapacity();
-        r.keepToolNames();
     }
 
     /// Keeps the names of each ready server's tools on disk when its list changed since fx last kept them, so the
     /// next launch's toolbox menu names them before the server runs (`saved_tool_names.zig`). Owner thread only, and
     /// after `publish`, so no reader of the statuses waits on the write. A write that fails is not tried again until
-    /// the list changes.
+    /// the list changes, and a list held when its login ended is not written at all.
     fn keepToolNames(r: *Runtime) void {
         if (comptime host_target.is_wasm) return;
         const dir = r.options.tool_names_dir orelse return;
@@ -1757,8 +1760,8 @@ pub const Runtime = struct {
             if (st.phase != .ready or !st.tools_known or st.tools_pending) continue;
             const list = r.toolListOf(s.name) catch continue;
             const fingerprint = list.fingerprint();
-            if (flags.names_kept == fingerprint) continue;
-            flags.names_kept = fingerprint;
+            if (flags.names_settled == fingerprint) continue;
+            flags.names_settled = fingerprint;
             r.writeToolNames(dir, key, list) catch |err| {
                 debug_trace.logf("mcp", "MCP tool names not kept server={s} err={s}", .{ s.name, @errorName(err) });
             };
@@ -1813,15 +1816,25 @@ pub const Runtime = struct {
         return names != null;
     }
 
-    /// Removes the names fx kept of server `i`'s tools, and writes them again with the next list it accepts.
+    /// Server `i`'s login ended: removes the names fx kept of its tools, so the next login, maybe of another
+    /// account, shows none of them before its own list comes (Vercel Security Review vercel-labs/fx/234). The list
+    /// the engine still holds came for the login that ended, so only another list is kept again.
     fn forgetToolNames(r: *Runtime, i: usize) void {
-        r.flags[i].names_kept = null;
+        r.flags[i].names_settled = r.heldListFingerprint(i);
         if (comptime host_target.is_wasm) return;
         const dir = r.options.tool_names_dir orelse return;
         const key = r.resolved.servers[i].list_key orelse return;
         saved_tool_names.remove(dir, key) catch |err| {
             debug_trace.logf("mcp", "MCP saved tool names not removed server={s} err={s}", .{ r.resolved.servers[i].name, @errorName(err) });
         };
+    }
+
+    /// The `fingerprint` of the list server `i` holds, or null when it holds none.
+    fn heldListFingerprint(r: *Runtime, i: usize) ?u64 {
+        const st = r.statusOf(i) orelse return null;
+        if (!st.tools_known) return null;
+        const list = r.toolListOf(r.resolved.servers[i].name) catch return null;
+        return list.fingerprint();
     }
 
     /// Writes the names of the tools of `list` that the host's reading keeps, as `copyTools` lists them.
@@ -2111,9 +2124,6 @@ pub const Runtime = struct {
                 const i = r.engineServer(name) orelse return r.finish(req, .{ .failed = error.UnknownServer });
                 const s = r.resolved.servers[i];
                 if (s.transport != .http) return r.finish(req, .{ .failed = error.NotHttp });
-                // The names its tools had for this login go with it, so the next login, maybe of another account,
-                // shows none of them before its own list comes.
-                r.forgetToolNames(i);
                 // The saved login is the one every other fx uses, and another fx
                 // may have saved it after this one took its own: it's revoked
                 // too, or it would stay valid at the server
@@ -2149,6 +2159,8 @@ pub const Runtime = struct {
                         req.logout_kept = err;
                     },
                 }
+                // After the store's checks, as the login: a logout that can't read it keeps both.
+                r.forgetToolNames(i);
                 try r.engine.signOut(s.name);
                 // The engine waits for its latest revocation only.
                 var last = &held_token;
@@ -2618,6 +2630,8 @@ pub const Runtime = struct {
                 // Only a step-up keeps the login working for what it had;
                 // otherwise the saved one, if any, doesn't sign anything in.
                 if (!required.step_up) r.flags[i].signed_in = false;
+                // A login that dropped takes the names of its tools with it, as a logout does.
+                if (!required.step_up and seen.kind.dropped()) r.forgetToolNames(i);
                 // A 401 to a request that carried no login says nothing new: the reason this process
                 // saw, or the record of the fx that dropped the login (`sayDropReason`), stays.
                 if (seen.kind != .none or r.flags[i].login.kind == .none) {
@@ -3937,6 +3951,7 @@ pub const Runtime = struct {
             debug_trace.logf("mcp", "MCP login ended server={s} reason=another fx dropped it kind={s}", .{ s.name, @tagName(gone.kind) });
         } else debug_trace.logf("mcp", "MCP login ended server={s} reason=signed out in another fx", .{s.name});
         try r.engine.signOut(s.name);
+        r.forgetToolNames(i);
         const was_working = !r.flags[i].login.kind.dropped();
         r.setLoginFlags(i, flagsAfterLoginGone(record));
         if (record) |gone| r.sayDropReason(i, gone.reason());
@@ -3946,10 +3961,11 @@ pub const Runtime = struct {
 
     /// Gives server `i` the login flags `fresh`. A login changes how the server signs in, not what its
     /// connect attempts since fx loaded its config did, so `attempts` stays: one that keeps failing keeps its
-    /// note.
+    /// note. Nor does it change the list the server holds, so `names_settled` stays.
     fn setLoginFlags(r: *Runtime, i: usize, fresh: Flags) void {
         var flags = fresh;
         flags.attempts = r.flags[i].attempts;
+        flags.names_settled = r.flags[i].names_settled;
         r.flags[i] = flags;
     }
 
@@ -5468,6 +5484,80 @@ test "the command check names each stdio server whose program fx cannot find, an
         try testing.expect(status.state != .idle);
         try testing.expect(!status.command_missing);
     }
+}
+
+/// Whether the status of server `name` in `statuses` says its command is missing.
+fn commandMissingOf(statuses: []const Status, name: []const u8) !bool {
+    for (statuses) |status| if (std.mem.eql(u8, status.name, name)) return status.command_missing;
+    return error.TestUnexpectedResult;
+}
+
+test "a reload checks the commands of the config it takes once the command check ran, and not before" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const before = [_]mcp_contract.McpServerConfig{.{ .name = "fake", .command = f.server }};
+    const after = [_]mcp_contract.McpServerConfig{
+        .{ .name = "fake", .command = f.server },
+        .{ .name = "gone", .command = "/no/such/folder/fx-mcp-server" },
+    };
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    {
+        // Before the first frame asked for the check, a reload reads no command.
+        var r: Runtime = undefined;
+        try r.start(testing.allocator, testing.io, &before, &f.inherited, f.options());
+        defer r.deinit();
+        _ = try r.reload(&after, &f.inherited);
+        try testing.expect(!try commandMissingOf(try r.statusesNow(a), "gone"));
+    }
+    var r: Runtime = undefined;
+    try r.start(testing.allocator, testing.io, &before, &f.inherited, f.options());
+    defer r.deinit();
+    try r.checkCommands();
+    _ = try r.reload(&after, &f.inherited);
+    const statuses = try r.statusesNow(a);
+    try testing.expect(try commandMissingOf(statuses, "gone"));
+    try testing.expect(!try commandMissingOf(statuses, "fake"));
+    for (statuses) |status| try testing.expectEqual(State.idle, status.state);
+}
+
+test "the command check reads a shared server's command from the config it registered with the owner" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const home = try sharedHome("cmdchk");
+    defer freeSharedHome(home);
+    var stop = std.atomic.Value(bool).init(false);
+    const served = try std.Thread.spawn(.{}, serveOwner, .{ testing.io, testing.allocator, home, &stop });
+    defer {
+        stop.store(true, .release);
+        served.join();
+    }
+    try waitForOwner(home);
+
+    const configs = [_]mcp_contract.McpServerConfig{
+        .{ .name = "fake", .command = f.server },
+        .{ .name = "gone", .command = "/no/such/folder/fx-mcp-server" },
+    };
+    var options = f.options();
+    options.share = .{ .fx_home = home, .spawn_owner = false };
+    var r: Runtime = undefined;
+    try r.start(testing.allocator, testing.io, &configs, &f.inherited, options);
+    defer r.deinit();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    try testing.expect(r.shared != null);
+    try r.checkCommands();
+    // The owner publishes before it answers a later request.
+    _ = try r.knownTools(a, "fake");
+    const statuses = try r.statusesNow(a);
+    for (statuses) |status| try testing.expect(status.share_key != null);
+    try testing.expect(try commandMissingOf(statuses, "gone"));
+    try testing.expect(!try commandMissingOf(statuses, "fake"));
 }
 
 // From the review of #6294: the sign-in job passes its cancel so a login
@@ -7026,6 +7116,151 @@ test "a sign-out removes the tool names fx kept for the server, so the next logi
 
     _ = try r.logout("web", .hold, null);
     try testing.expect((try saved_tool_names.read(testing.allocator, dir, key)) == null);
+}
+
+/// Test only: runs the owner's steps until server `i` holds a list it accepted, then publishes.
+fn ownerStepsUntilListed(r: *Runtime, i: usize) !void {
+    const deadline = io_mod.milliTimestamp() + 10_000;
+    while (true) {
+        const st = r.statusOf(i) orelse return error.TestUnexpectedResult;
+        if (st.phase == .ready and st.tools_known and !st.tools_pending) break;
+        if (io_mod.milliTimestamp() > deadline) return error.Timeout;
+        if (try r.engine.next(100)) |e| try r.onEvent(e);
+    }
+    try r.publish();
+}
+
+/// Test only: the saved tool names folder under `home`, owned by `testing.allocator`.
+fn toolNamesDirForTest(home: []const u8) ![]u8 {
+    return std.Io.Dir.path.join(testing.allocator, &.{ home, "mcp-tools" });
+}
+
+fn savedNamesExist(dir: []const u8, key: saved_tool_names.Key) !bool {
+    const names = (try saved_tool_names.read(testing.allocator, dir, key)) orelse return false;
+    saved_tool_names.freeNames(testing.allocator, names);
+    return true;
+}
+
+test "a login that ends keeps the list the server still holds off disk" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const dir = try toolNamesDirForTest(f.home);
+    defer testing.allocator.free(dir);
+    var options = f.options();
+    options.tool_names_dir = dir;
+    const configs = [_]mcp_contract.McpServerConfig{.{ .name = "fake", .command = f.server }};
+    var r: Runtime = undefined;
+    try r.startOwner(testing.allocator, testing.io, &configs, &f.inherited, options, false);
+    defer r.deinit();
+    const key = r.servers()[0].list_key.?;
+    try r.engine.needTools("fake");
+    try ownerStepsUntilListed(&r, 0);
+    r.keepToolNames();
+    try testing.expect(try savedNamesExist(dir, key));
+
+    // What a logout does: the names go, and the login flags start over, while the engine still holds the list it
+    // got for the login that ended.
+    r.forgetToolNames(0);
+    r.setLoginFlags(0, .{});
+    r.keepToolNames();
+    try testing.expect(!try savedNamesExist(dir, key));
+}
+
+test "a login that another fx logged out of takes the tool names fx kept with it" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const dir = try toolNamesDirForTest(f.home);
+    defer testing.allocator.free(dir);
+    var options = f.options();
+    options.tool_names_dir = dir;
+    const configs = [_]mcp_contract.McpServerConfig{.{ .name = "web", .transport = .http, .url = "https://web.example.invalid/mcp" }};
+    var r: Runtime = undefined;
+    try r.startOwner(testing.allocator, testing.io, &configs, &f.inherited, options, false);
+    defer r.deinit();
+    const key = r.servers()[0].list_key.?;
+    try saved_tool_names.write(testing.allocator, dir, key, &.{"search"});
+    r.flags[0] = .{ .signed_in = true, .tried = @splat(7) };
+
+    try r.signOutAfterLoginGone(0);
+    try testing.expect(!try savedNamesExist(dir, key));
+}
+
+test "a login the server drops takes the tool names fx kept with it, and a request for more scopes keeps them" {
+    sign_in_events.reset();
+    defer sign_in_events.reset();
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const dir = try toolNamesDirForTest(f.home);
+    defer testing.allocator.free(dir);
+    var options = f.options();
+    options.tool_names_dir = dir;
+    const configs = [_]mcp_contract.McpServerConfig{.{ .name = "web", .transport = .http, .url = "https://web.example.invalid/mcp" }};
+    var r: Runtime = undefined;
+    try r.startOwner(testing.allocator, testing.io, &configs, &f.inherited, options, false);
+    defer r.deinit();
+    const key = r.servers()[0].list_key.?;
+    try saved_tool_names.write(testing.allocator, dir, key, &.{"search"});
+    r.flags[0] = .{ .signed_in = true };
+
+    try r.onServer(0, "web", .{ .auth_required = .{ .step_up = true } });
+    try testing.expect(try savedNamesExist(dir, key));
+    try r.onServer(0, "web", .{ .auth_required = .{ .step_up = false, .refused = .{ .status = 400, .code = "invalid_grant" } } });
+    try testing.expect(!try savedNamesExist(dir, key));
+}
+
+test "a logout that can't read the saved logins keeps the tool names fx kept, as it keeps the login" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const dir = try toolNamesDirForTest(f.home);
+    defer testing.allocator.free(dir);
+    var options = f.options();
+    options.tool_names_dir = dir;
+    const url = "https://web.example.invalid/mcp";
+    const store: credentials.Store = .{ .home = f.home, .backend = .file };
+    try store.put(testing.allocator, .{ .name = "web", .url = url }, "{\"access\":\"w1\"}");
+    const configs = [_]mcp_contract.McpServerConfig{.{ .name = "web", .transport = .http, .url = url }};
+    var r: Runtime = undefined;
+    try r.start(testing.allocator, testing.io, &configs, &f.inherited, options);
+    defer r.deinit();
+    const key = r.servers()[0].list_key.?;
+    try saved_tool_names.write(testing.allocator, dir, key, &.{"search"});
+    // Others can read the store's file now, so fx refuses to read it.
+    var folder = try f.tmp.dir.openDir(testing.io, ".fx/mcp-credentials", .{ .iterate = true });
+    defer folder.close(testing.io);
+    var files = folder.iterate();
+    while (try files.next(testing.io)) |entry| {
+        if (entry.kind != .file or !std.mem.endsWith(u8, entry.name, ".json")) continue;
+        var file = try folder.openFile(testing.io, entry.name, .{ .mode = .read_write });
+        defer file.close(testing.io);
+        try file.setPermissions(testing.io, .fromMode(0o644));
+    }
+
+    try testing.expectError(error.CredentialStoreUnreadable, r.logout("web", .hold, null));
+    try testing.expect(try savedNamesExist(dir, key));
+}
+
+test "the tool names of a list are on disk when the request that waited for the list returns" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const dir = try toolNamesDirForTest(f.home);
+    defer testing.allocator.free(dir);
+    var options = f.options();
+    options.tool_names_dir = dir;
+    const configs = [_]mcp_contract.McpServerConfig{.{ .name = "fake", .command = f.server }};
+    var r: Runtime = undefined;
+    try r.start(testing.allocator, testing.io, &configs, &f.inherited, options);
+    defer r.deinit();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+
+    // A program that exits once it has the list, as `fx mcp show` does, finds its names kept.
+    _ = (try r.tools(arena.allocator(), "fake", null)).tools;
+    try testing.expect(try savedNamesExist(dir, r.servers()[0].list_key.?));
 }
 
 /// The record of the sign-outs kept under `home` by a file store, or null

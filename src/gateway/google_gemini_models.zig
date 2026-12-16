@@ -164,11 +164,34 @@ pub fn thinkingLevel(model_id: []const u8, effort: types.ReasoningEffort) ?Think
     return level;
 }
 
+/// Each table model's levels as efforts, in the table's order.
+const model_efforts = blk: {
+    var all: [models.len][]const types.ReasoningEffort = undefined;
+    for (models, &all) |model, *efforts| {
+        var named: [model.levels.len]types.ReasoningEffort = undefined;
+        for (model.levels, &named) |level, *effort| effort.* = types.ReasoningEffort.literal(@tagName(level));
+        const fixed = named;
+        efforts.* = &fixed;
+    }
+    break :blk all;
+};
+
+/// The only levels the Google route sends for `model_id`, as efforts: its
+/// table levels, or none for a model outside the table, since
+/// `thinkingLevel` refuses every named level there. No catalog changes them.
+pub fn fixedEfforts(model_id: []const u8) []const types.ReasoningEffort {
+    return model_efforts[modelIndex(model_id) orelse return &.{}];
+}
+
 fn findModel(model_id: []const u8) ?Model {
-    for (models) |model| {
-        if (std.mem.eql(u8, model.id, model_id)) return model;
+    return models[modelIndex(model_id) orelse return null];
+}
+
+fn modelIndex(model_id: []const u8) ?usize {
+    for (models, 0..) |model, index| {
+        if (std.mem.eql(u8, model.id, model_id)) return index;
         if (model.alias) |alias| {
-            if (std.mem.eql(u8, alias, model_id)) return model;
+            if (std.mem.eql(u8, alias, model_id)) return index;
         }
     }
     return null;
@@ -651,6 +674,28 @@ test "auto names no thinking level on any model, so Google uses the model's own 
     for ([_][]const u8{ neon_id, carbon_id, hydrogen_id, flash_lite_id, flash_lite_alias }) |id| {
         try std.testing.expectEqual(@as(?ThinkingLevel, null), thinkingLevel(id, auto));
     }
+}
+
+test "fixedEfforts names exactly the levels thinkingLevel sends, and the catalog lists the same" {
+    var catalog = try catalogEntries(std.testing.allocator);
+    defer model_catalog.freeModelCatalog(std.testing.allocator, &catalog);
+    for ([_][]const u8{ neon_id, carbon_id, hydrogen_id, flash_lite_id, flash_lite_alias, "gemini-3.8-flash", "gemini-unknown" }) |id| {
+        errdefer std.debug.print("failed case: {s}\n", .{id});
+        const fixed = fixedEfforts(id);
+        for (std.meta.tags(ThinkingLevel)) |level| {
+            const effort = types.ReasoningEffort.parse(@tagName(level)).?;
+            var listed = false;
+            for (fixed) |named| listed = listed or std.mem.eql(u8, named.label(), effort.label());
+            try std.testing.expectEqual(thinkingLevel(id, effort) != null, listed);
+        }
+        if (model_catalog.findEntry(catalog.items, id)) |entry| {
+            try std.testing.expectEqual(entry.reasoning_efforts.items.len, fixed.len);
+            for (entry.reasoning_efforts.items, fixed) |listed, named| try std.testing.expectEqualStrings(listed.label(), named.label());
+        }
+    }
+    try std.testing.expectEqualStrings("low", fixedEfforts(hydrogen_id)[0].label());
+    try std.testing.expectEqualStrings("minimal", fixedEfforts(flash_lite_alias)[0].label());
+    try std.testing.expectEqual(@as(usize, 0), fixedEfforts("gemini-3.8-flash").len);
 }
 
 test "thinkingLevel refuses minimal on gemini-4-hydrogen" {
