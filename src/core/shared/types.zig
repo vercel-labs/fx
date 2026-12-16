@@ -3302,6 +3302,9 @@ pub const ModelCompletion = struct {
     /// The provider's own reason for `finish_reason`, for notices and traces.
     finish_reason_raw: ProviderFinishRaw = .{},
     usage: Usage = .{},
+    /// What the reply says the request cost. Only AI Gateway's stream
+    /// decoder sets it (`src/gateway/gateway_charge.zig`).
+    price: session_usage.Price = .unavailable,
 };
 
 pub fn validGatewayGenerationId(id: []const u8) bool {

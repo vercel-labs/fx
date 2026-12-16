@@ -191,7 +191,9 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: agent-capacity-${{ github.sha }}
-          path: ${{ runner.temp }}/agent-capacity/measurements.json
+          path: |
+            ${{ runner.temp }}/agent-capacity/measurements.json
+            ${{ runner.temp }}/agent-capacity/trace.log
           if-no-files-found: warn
 
   shell-command-overhead:

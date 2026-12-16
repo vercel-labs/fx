@@ -17,6 +17,8 @@ const model_provider = @import("../../config/model_provider.zig");
 const served_model = @import("../../config/served_model.zig");
 const model_catalog = @import("../../gateway/model_catalog.zig");
 const types = @import("../../shared/types.zig");
+const session_usage = @import("../../session_usage/session_usage.zig");
+const experiments = @import("../../config/experiments.zig");
 const history_range = @import("../../shared/history_range.zig");
 const worker_runtime = @import("../worker_runtime.zig");
 const agent_stream_provider = @import("../stream_provider.zig");
@@ -7402,6 +7404,25 @@ fn streamCompletion(result: runtime_gateway_step.StreamResult) types.ModelComple
     };
 }
 
+/// Records one request of the turn under the provider and account that
+/// billed it. A failed write is traced and never ends the turn.
+fn recordReply(deps: *const AgentRuntimeDeps, job: *const QueuedPrompt, receipt: *const session_usage.Receipt) void {
+    const record = deps.record_usage orelse return;
+    record(deps.ctx, receipt.reply(job.provider.label(), types.billingOf(job.credential_source))) catch |err| {
+        debug_trace.logf("agent", "event=usage_not_saved err={s}", .{@errorName(err)});
+    };
+}
+
+/// Records a request that a stop ended after its reply confirmed a price
+/// (`tests/tla/gateway_charge/GatewayCharge.tla` StopKeepsConfirmed). Only
+/// the providers record keeps it: with `experimental.provider_usage` off,
+/// fx saves the same totals as before.
+fn recordStoppedReply(deps: *const AgentRuntimeDeps, job: *const QueuedPrompt, evidence: *const runtime_gateway_step.AttemptEvidence) void {
+    const receipt = &(evidence.stopped_receipt orelse return);
+    if (!experiments.on(.provider_usage)) return;
+    recordReply(deps, job, receipt);
+}
+
 fn streamCompletionPtr(result: *runtime_gateway_step.StreamResult) ?*types.ModelCompletion {
     return switch (result.*) {
         .completed => |*completed| &completed.completion,
@@ -13620,6 +13641,7 @@ fn processQueuedPromptLoop(
                     debug_trace.logf("agent", "token progress publication failed source=gateway_error err={s}", .{@errorName(progress_err)});
                 };
                 const cancel_requested = config.cancel_flag.load(.seq_cst);
+                if (cancel_requested) recordStoppedReply(deps, &job, &gateway_attempt_evidence);
                 // A stopped call is noted once its text is out (below).
                 const thrown_at_ms = io_mod.milliTimestamp();
                 if (!cancel_requested) noteSettledCall(deps, finalization, &held_live_call, &call_rows, stream_ctx.raw_text.items.len > 0, call_rows.withTries(model_call_record.ofError(job.provider.label(), gateway_model, .turn, gateway_wait_started_ms, thrown_at_ms, false, err), &request_recovery));
@@ -13906,7 +13928,10 @@ fn processQueuedPromptLoop(
                     model_request.attempt_evidence = &replay_evidence;
                     const replay_wait_started_ms = io_mod.milliTimestamp();
                     request_started_ms = replay_wait_started_ms;
-                    stream_result = try streamMainCompletion(deps, arena, model_request, if (user_hooks.active()) &user_hooks else null);
+                    stream_result = streamMainCompletion(deps, arena, model_request, if (user_hooks.active()) &user_hooks else null) catch |err| {
+                        if (config.cancel_flag.load(.seq_cst)) recordStoppedReply(deps, &job, &replay_evidence);
+                        return err;
+                    };
                     noteSettledCall(deps, finalization, &held_live_call, &call_rows, stream_ctx.raw_text.items.len > 0, call_rows.withTries(settledCallRecord(&job.provider, gateway_model, replay_wait_started_ms, &stream_result, config.cancel_flag, request_cost_for_attempt, compaction_history), &request_recovery));
                     debug_trace.eventf(
                         "auth",
@@ -13926,13 +13951,7 @@ fn processQueuedPromptLoop(
                     }
                 }
                 agent.observeUsage(completion.usage);
-                if (deps.record_usage) |record| record(deps.ctx, .{ .usage = completion.usage, .source = .{
-                    .provider = job.provider.label(),
-                    .billing = types.billingOf(job.credential_source),
-                    .request_id = completion.generation_id,
-                } }) catch |err| {
-                    debug_trace.logf("agent", "event=usage_not_saved err={s}", .{@errorName(err)});
-                };
+                recordReply(deps, &job, &.init(completion.usage, completion.price, completion.generation_id));
                 armCacheWarming(deps, .{
                     .candidate = .{
                         .gateway_with_direct_credential = job.provider == .gateway and
