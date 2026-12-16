@@ -22404,6 +22404,63 @@ describe("acp: model-independent", () => {
     TIMEOUT,
   );
 
+  for (const shape of [
+    // Written as text: `join` would fold `jump/..` away.
+    { name: "through a file", target: "jump/../plain/inner" },
+    { name: "to a missing file", target: "jump/../missing" },
+  ]) {
+    test(
+      `an outside rule file whose folder became a link that climbs out of a linked folder ${shape.name} in a denied folder gets no note`,
+      async () => {
+        const root = createIsolatedRoot("fx-acp-outside-rule-link-climbs-to-denied-");
+        const pkg = join(root.external, "pkg");
+        const secret = join(root.external, "secret");
+        mkdirSync(join(root.external, ".git"), { recursive: true });
+        writeFileSync(join(root.external, ".git", "HEAD"), "ref: refs/heads/main\n");
+        mkdirSync(join(pkg, "sub"), { recursive: true });
+        writeFileSync(join(pkg, "sub", "AGENTS.md"), "PKG_SUB_RULE_SENTINEL\n");
+        writeFileSync(join(pkg, "sub", "app.ts"), "export const app = 1;\n");
+        mkdirSync(join(secret, "sub"), { recursive: true });
+        writeFileSync(join(secret, "plain"), "secret plain file\n");
+        writeFileSync(
+          join(root.home, ".fx", "settings.json"),
+          JSON.stringify({ permission: { read: { [`${secret}/**`]: "deny" } } }),
+        );
+        const gateway = startFakeGateway([
+          fakeGatewayToolCall("outside_read", "read_file", { path: join(pkg, "sub", "app.ts") }),
+          finalText("first turn complete"),
+          finalText("second turn complete"),
+        ]);
+        try {
+          client = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
+          await client.request("initialize", { protocolVersion: 1 }, 1);
+          await client.request("session/new", { mcpServers: [] }, 2);
+          await client.readLine(); // consume session/update notification
+          await client.request("session/set_mode", { modeId: "full-access" }, 3);
+          await runPrompt(client, "Read the app file in the other checkout.", TIMEOUT);
+          expect(gateway.requests[1]!.body).toContain("PKG_SUB_RULE_SENTINEL");
+
+          // `jump` leads into the denied folder, so the system reads `jump/..`
+          // as that folder, though the text names the checkout's own folder.
+          rmSync(pkg, { recursive: true, force: true });
+          symlinkSync(join(secret, "sub"), join(root.external, "jump"));
+          symlinkSync(shape.target, pkg);
+          await client.request("session/set_mode", { modeId: "ask" }, 4);
+          const second = await runPrompt(client, "Run the second probe.", TIMEOUT);
+          expect(second.promptResult.result.stopReason).toBe("end_turn");
+          expect(gateway.requests).toHaveLength(3);
+          expect(gateway.requests[2]!.body).not.toContain("deleted or emptied");
+          expect(client.stderr).toBe("");
+        } finally {
+          await client?.close();
+          gateway.stop();
+          rmSync(root.root, { recursive: true, force: true });
+        }
+      },
+      TIMEOUT,
+    );
+  }
+
   test(
     "a rule file that a stopped turn's note said was deleted gets no reminder in the continued turn",
     async () => {

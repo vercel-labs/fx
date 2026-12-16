@@ -50,7 +50,8 @@ async function withTimeout(promise, label) {
 // An agent whose first model request answers with two whole calls of the
 // `work` tool, and every later one with text. `whileFirstToolRuns` is what
 // the host does while the first call runs; each call still returns normally.
-async function twoToolAgent(whileFirstToolRuns) {
+// `onCoreMessage` sees each message the core sends as the core writes it.
+async function twoToolAgent(whileFirstToolRuns, onCoreMessage = () => {}) {
   const run = { requests: [], calls: [], runtime: null, turn: null };
   async function fetch(_input, init = {}) {
     if ((init.method ?? "GET") === "GET") {
@@ -73,6 +74,7 @@ async function twoToolAgent(whileFirstToolRuns) {
     apiKey: "steering-tools-key",
     model: "steering/model",
     fetch,
+    onEvent: (event) => { if (event.type === "acp.receive") onCoreMessage(event.message, run); },
     runtimeFactory: async (options) => (run.runtime = await wasmRuntimeFactory(wasm)(options)),
     tools: [{
       name: "work",
@@ -153,6 +155,36 @@ const cases = {
       for (const text of ["WORK_DONE_1", "WORK_DONE_2"]) {
         assert.ok(run.requests[1].includes(text), `the next prompt's request holds ${text}`);
       }
+    } finally {
+      await run.close();
+    }
+  },
+
+  // From #6780's deep review (FXC-5049): the web core hears a user cancel
+  // only as closed steering, so a cancel after a handoff the turn had noted
+  // was saved as the handoff, and the next request told the model nothing
+  // was cancelled. The cancel comes as the second tool's result goes out,
+  // with no tool running.
+  async handoffThenCancel() {
+    let cancelled = false;
+    const run = await twoToolAgent(
+      ({ runtime }) => { runtime.handOffSteering(); },
+      (message, { turn }) => {
+        const update = message.params?.update;
+        if (cancelled || update?.sessionUpdate !== "tool_call_update" || update.toolCallId !== "work_2" || update.status !== "completed") return;
+        cancelled = true;
+        turn.cancel();
+      },
+    );
+    try {
+      const { result } = await run.prompt("do the work");
+      assert.ok(cancelled, "the user cancelled after the second tool");
+      assert.deepEqual(run.calls, [1, 2], "both tools ran");
+      assert.equal(result.stopReason, "cancelled");
+      const next = await run.prompt("go on");
+      assert.equal(next.result.stopReason, "end_turn");
+      assert.equal(run.requests.length, 2);
+      assert.ok(run.requests[1].includes("<turn_aborted>"), "the user's cancel reaches the next request");
     } finally {
       await run.close();
     }

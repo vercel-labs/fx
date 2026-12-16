@@ -258,8 +258,13 @@ class View {
     return this.seen().filter((request) => isMain(request.body)).map((request) => request.model);
   }
 
+  /** The trace's lines. The text after the last newline is no line yet, so
+   * a mark never counts it and skips the line it becomes. */
   lines(): string[] {
-    return existsSync(this.tracePath) ? readFileSync(this.tracePath, "utf8").split("\n") : [];
+    if (!existsSync(this.tracePath)) return [];
+    const lines = readFileSync(this.tracePath, "utf8").split("\n");
+    lines.pop();
+    return lines;
   }
 
   /** Lines written since `newMark`, for a check that something must not happen. */
@@ -599,6 +604,228 @@ test("ViewWaits: a subagent's expired login opens the sign-in first, and its car
     await view.dump("OneAtATime: a subagent's expired login");
     throw err;
   } finally {
+    await view.stop();
+    signIn.issuer.stop();
+  }
+}, TIMEOUT);
+
+/** A Vercel sign-in whose device code the test approves, as a person does in
+ * the browser, for a login that lists two teams, so the team pick follows. */
+async function approvableSignIn() {
+  const fakes = await import(join(worktree, "tests", "e2e", "fx-login-fakes.ts"));
+  let approved = false;
+  const server = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    async fetch(request) {
+      const url = new URL(request.url);
+      const issuer = `http://127.0.0.1:${server.port}`;
+      switch (url.pathname) {
+        case "/.well-known/openid-configuration":
+          return Response.json({
+            issuer,
+            device_authorization_endpoint: `${issuer}/oauth/device`,
+            token_endpoint: `${issuer}/oauth/token`,
+            revocation_endpoint: `${issuer}/oauth/revoke`,
+          });
+        case "/oauth/device":
+          return Response.json({
+            device_code: "device-code",
+            user_code: "TEST-CODE",
+            verification_uri: `${issuer}/verify`,
+            verification_uri_complete: `${issuer}/verify?code=TEST-CODE`,
+            expires_in: 300,
+            interval: 1,
+          });
+        case "/oauth/token": {
+          const form = await request.formData();
+          if (form.get("grant_type") === "urn:ietf:params:oauth:grant-type:device_code" && !approved) {
+            return Response.json({ error: "authorization_pending" }, { status: 400 });
+          }
+          return Response.json({
+            access_token: "approved-token",
+            refresh_token: "approved-token-refresh",
+            expires_in: 3600,
+            scope: "openid offline_access use:ai-gateway",
+            token_type: "Bearer",
+          });
+        }
+        case "/v2/teams":
+          return Response.json({
+            teams: [
+              { id: "team_alpha", slug: "alpha-team", name: "Alpha Team" },
+              { id: "team_beta", slug: "beta-team", name: "Beta Team" },
+            ],
+          });
+        case "/oauth/revoke":
+          return Response.json({ revoked: true });
+      }
+      return new Response("not found", { status: 404 });
+    },
+  });
+  const issuerUrl = `http://127.0.0.1:${server.port}`;
+  return {
+    approve() {
+      approved = true;
+    },
+    stop() {
+      server.stop(true);
+    },
+    extra: {
+      setupHome: (home: string) => fakes.writeFxLogin(home, issuerUrl, "seeded-token"),
+      env: { AI_GATEWAY_API_KEY: undefined, FX_DISABLE_KEYCHAIN: "1", FX_NO_OPEN_BROWSER: "1", FX_TEST_OAUTH_ISSUER_URL: issuerUrl },
+    },
+  };
+}
+
+/** Holds main's reply after it starts the subagent, so main's turn runs while
+ * the subagent waits, until `release`. */
+function heldMainReply() {
+  let release!: () => void;
+  const released = new Promise<void>((resolve) => (release = resolve));
+  return { released, release };
+}
+
+test("ViewWaits: Sign in on a card while main's turn runs shows the sign-in over that turn, and Esc closes only the sign-in", async () => {
+  const helpers = await targetHelpers();
+  const signIn = await signInSetup();
+  const mainReply = heldMainReply();
+  const view = new View(helpers, async (body) => {
+    if (roleOf(body) === "signer") return refused();
+    if (!body.includes('"vw_run_signer"')) {
+      return spawnTool(helpers, "vw_run_signer", "signer", "VW_RUN_SIGNER_TASK");
+    }
+    await mainReply.released;
+    return text(helpers, "main_done", "VW_MAIN_DONE");
+  }, 1, signIn.extra);
+  try {
+    await view.start();
+    await view.session!.sendText("VW_MAIN start it");
+    const card = await view.matches(/signer: The provider rejected this request/, "ShownWhenFree: signer's card shows while main's turn runs");
+    view.newMark();
+    await view.keys(cardDigit(card, "Sign in"));
+    // OneAtATime: the sign-in is the view's own prompt, over main's turn too.
+    const own = await view.matches(/TEST-CODE|sign-in is unavailable/, "OneAtATime: the card's Sign in shows its sign-in over main's turn");
+    rule("OneAtATime: the sign-in opens, not a refusal", () => expect(own).not.toContain("sign-in is unavailable"));
+    rule("OneAtATime: no card beside the sign-in", () => expect(own).not.toContain("Open signer's screen"));
+    // Esc closes the sign-in only: main's turn is not armed to stop, and the
+    // card is lent again.
+    await view.keys("Escape");
+    const back = await view.matches(/Open signer's screen/, "ShownWhenFree: the card comes back after the sign-in closes");
+    rule("ShownWhenFree: the code is gone with its sign-in", () => expect(back).not.toContain("TEST-CODE"));
+    rule("ActionReachesOwner: Esc on the sign-in does not arm main's stop", () =>
+      expect(view.sinceMark().filter((line) => line.includes("esc_interrupt_armed")).length).toBe(0));
+    mainReply.release();
+    await view.text("VW_MAIN_DONE", 30_000, "main's turn goes on after the sign-in");
+  } catch (err) {
+    await view.dump("OneAtATime: Sign in on a card while main's turn runs");
+    throw err;
+  } finally {
+    mainReply.release();
+    await view.stop();
+    signIn.issuer.stop();
+  }
+}, TIMEOUT);
+
+for (const mainRuns of [false, true]) {
+  const when = mainRuns ? "while main's turn runs" : "with main idle";
+  test(`ViewWaits: Sign in on a card through the team pick ${when}: the first Enter picks the team, and Retry continues the subagent`, async () => {
+    const helpers = await targetHelpers();
+    const signIn = await approvableSignIn();
+    const mainReply = heldMainReply();
+    if (!mainRuns) mainReply.release();
+    let signerCalls = 0;
+    const view = new View(helpers, async (body) => {
+      if (roleOf(body) === "signer") {
+        signerCalls += 1;
+        return signerCalls === 1 ? refused() : text(helpers, "signer_done", "VW_SIGNER_DONE");
+      }
+      if (!body.includes('"vw_team_signer"')) {
+        return spawnTool(helpers, "vw_team_signer", "signer", "VW_TEAM_SIGNER_TASK");
+      }
+      await mainReply.released;
+      return text(helpers, "main_done", "VW_MAIN_DONE");
+    }, 1, signIn.extra);
+    try {
+      await view.start();
+      await view.session!.sendText("VW_MAIN start it");
+      if (!mainRuns) await view.text("VW_MAIN_DONE");
+      const card = await view.matches(/signer: The provider rejected this request/, "ShownWhenFree: signer's card is shown");
+      view.newMark();
+      await view.keys(cardDigit(card, "Sign in"));
+      await view.matches(/TEST-CODE/, "OneAtATime: the card's Sign in shows its sign-in");
+      // The person approves the code in the browser: the team pick follows.
+      signIn.approve();
+      await view.matches(/Alpha Team/, "OneAtATime: the team pick follows the sign-in");
+      // The first Enter picks the highlighted team; the card's guard spends
+      // no key of the person's.
+      await view.keys("Enter");
+      const back = await view.matches(/Open signer's screen/, "ShownWhenFree: the card comes back once the team is chosen");
+      rule("ActionReachesOwner: the team pick is gone after one Enter", () => expect(back).not.toContain("Beta Team"));
+      rule("ActionReachesOwner: no Enter was dropped", () =>
+        expect(view.sinceMark().filter((line) => line.includes("wait card enter dropped")).length).toBe(0));
+      rule("ActionReachesOwner: the team choice was not refused as busy", () => expect(back).not.toContain("unavailable until active and queued work finishes"));
+      // Retry continues the subagent's request with the renewed login.
+      // Its report joins main's running turn, so the trace, not a note on
+      // the pane, says it ended.
+      await view.keys(cardDigit(back, "Retry"));
+      const ended = await view.watch(["event=child_run_ended"], "ActionReachesOwner: the subagent's request runs again");
+      rule("ActionReachesOwner: the subagent's work completed", () =>
+        expect(ended.some((obs) => obs.line.includes("outcome=completed"))).toBe(true));
+      rule("ActionReachesOwner: the subagent asked twice", () => expect(signerCalls).toBe(2));
+      mainReply.release();
+      if (mainRuns) await view.text("VW_MAIN_DONE", 30_000, "main's turn goes on after the team pick");
+    } catch (err) {
+      await view.dump(`ActionReachesOwner: the team pick after a card's Sign in ${when}`);
+      throw err;
+    } finally {
+      mainReply.release();
+      await view.stop();
+      signIn.stop();
+    }
+  }, TIMEOUT);
+}
+
+test("ViewWaits: a card's Sign in that opens no sign-in leaves the card over main's own sign-in", async () => {
+  const helpers = await targetHelpers();
+  const signIn = await signInSetup();
+  let releaseChild!: () => void;
+  const childReleased = new Promise<void>((resolve) => (releaseChild = resolve));
+  // AI Gateway's key is the credential in use, so a card's Sign in opens no
+  // sign-in, and no fx login is saved, so `/provider vercel oauth` opens
+  // main's own.
+  const view = new View(helpers, async (body) => {
+    if (roleOf(body) === "signer") {
+      await childReleased;
+      return refused();
+    }
+    if (!body.includes('"vw_key_signer"')) {
+      return spawnTool(helpers, "vw_key_signer", "signer", "VW_KEY_SIGNER_TASK");
+    }
+    return text(helpers, "main_done", "VW_MAIN_DONE");
+  }, 1, { env: { FX_DISABLE_KEYCHAIN: "1", FX_NO_OPEN_BROWSER: "1", FX_TEST_OAUTH_ISSUER_URL: signIn.issuer.issuerUrl } });
+  try {
+    await view.start();
+    await view.session!.sendText("VW_MAIN start it");
+    await view.text("VW_MAIN_DONE");
+    await view.session!.sendText("/provider vercel oauth");
+    await view.matches(/TEST-CODE/, "main's own sign-in opens");
+    // The refused card covers main's sign-in, as a card covers any picker
+    // main opened for itself.
+    releaseChild();
+    const card = await view.matches(/Open signer's screen/, "ShownWhenFree: signer's card covers main's sign-in");
+    view.newMark();
+    await view.keys(cardDigit(card, "Sign in"));
+    await view.watch([CARD_ANSWERED], "ActionReachesOwner: the card's Sign in reaches signer");
+    // No sign-in opened for signer, so the open one is still main's, and the
+    // still-waiting card is lent over it again.
+    await view.watch([CARD_LENT], "ShownWhenFree: the card is lent again over main's sign-in");
+    await view.matches(/Open signer's screen/, "ShownWhenFree: the card is drawn over main's sign-in again");
+  } catch (err) {
+    await view.dump("ShownWhenFree: a card's Sign in that opens no sign-in");
+    throw err;
+  } finally {
+    releaseChild();
     await view.stop();
     signIn.issuer.stop();
   }
