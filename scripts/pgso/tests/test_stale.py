@@ -16,7 +16,7 @@ from unittest import mock
 from scripts.pgso import pipeline, stale
 from scripts.pgso.model import PgsoError
 from scripts.tests.imported_helpers import covered, imported_helpers, scripts_run_by
-from scripts.tests.workflow_text import has_line, permissions_entries, trigger_blocks, workflow_jobs
+from scripts.tests.workflow_text import has_line, key_value, permissions_entries, trigger_blocks, workflow_jobs
 
 PGSO = pathlib.Path(__file__).resolve().parents[1]
 
@@ -870,15 +870,16 @@ def caller_job(nightly: str, workflow: str) -> str | None:
 
 def job_name(workflow: str, job: str) -> str:
     """The `name:` of job `job` in `workflow`'s jobs: block, read from the
-    job's own lines. A comment after whitespace is not part of the name, and
-    `name: # shown`, which YAML reads as no name, raises."""
+    job's own lines with key_value. A comment after whitespace is not part of
+    the name, and `name: # shown` or `name: `, which YAML reads as no name,
+    raises."""
     jobs = workflow_jobs(workflow)
     if job not in jobs:
         raise AssertionError(f"the workflow has no {job} job")
-    name = re.search(r"(?m)^    name:[ \t]+([^ \t#].*?)(?:[ \t]+#.*)?[ \t]*$", jobs[job])
-    if name is None:
+    name = key_value(jobs[job], "    ", "name")
+    if not name:
         raise AssertionError(f"the {job} job has no name")
-    return name.group(1)
+    return name
 
 
 class NightlyNameTests(unittest.TestCase):
@@ -913,9 +914,13 @@ class NightlyNameTests(unittest.TestCase):
             job_name("env:\n  aggregate:\n    name: Aggregate\njobs:\n  a:\n    runs-on: x\n", "aggregate")
         # The deep review of #6384: YAML reads `name: # shown` as an empty
         # name, but `# shown` read as the name.
-        for empty in ("    name: # shown\n", "    name:\t#\n", "    name:\n"):
+        # The deep review of #6524: after `name: ` with a space, the next line
+        # read as the name.
+        for empty in ("    name: # shown\n", "    name:\t#\n", "    name:\n", "    name: \n", "    name:   \n"):
             with self.subTest(empty=empty), self.assertRaisesRegex(AssertionError, "the aggregate job has no name"):
                 job_name(f"jobs:\n  aggregate:\n{empty}    needs: [a]\n", "aggregate")
+        with self.assertRaisesRegex(AssertionError, "the aggregate job has no name"):
+            job_name("jobs:\n  aggregate:\n    name:   \n", "aggregate")
         self.assertEqual("Aggregate", job_name("jobs:\n  aggregate:\n    name:   Aggregate\n", "aggregate"))
 
     def test_the_job_name_reader_reads_only_the_jobs_own_lines(self) -> None:

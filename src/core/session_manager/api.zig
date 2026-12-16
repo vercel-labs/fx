@@ -546,6 +546,15 @@ pub const Manager = struct {
         return m.catalog().list(gpa, filter, cursor, @max(limit, 1));
     }
 
+    /// The first page of `list(filter, null, limit)`, without `skip_id`,
+    /// plus every later session with the last one's time, read from the
+    /// recent file and the index lines appended since, or null when that
+    /// file cannot say and the caller must `list` (D124).
+    pub fn recentPage(m: *Manager, gpa: std.mem.Allocator, filter: Filter, limit: usize, skip_id: ?[]const u8) ListError!?ListPage {
+        if (!try readyToRead(m)) return .{ .arena = .init(gpa), .items = &.{}, .next = null };
+        return m.catalog().recentPage(gpa, filter, @max(limit, 1), skip_id);
+    }
+
     /// Deletes a session and the children it owns. Busy if any is open.
     /// Order per session (`tests/tla/session_manager/Catalog.tla`): children first, then the
     /// rename to `.trash`, the index tombstone, and the purge. fx removes
@@ -968,6 +977,7 @@ test {
     _ = @import("fold.zig");
     _ = @import("session.zig");
     _ = @import("catalog.zig");
+    _ = @import("recent.zig");
     _ = @import("lock_wait.zig");
     _ = @import("testing_corpus.zig");
     // Fault injection and traces exist only with -Dhooks=true.

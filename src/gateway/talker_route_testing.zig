@@ -1,4 +1,5 @@
-//! The harness the Fast Talker tests of the Codex and Grok routes share:
+//! The harness the Fast Talker tests of the Codex, Grok, and Google routes
+//! share:
 //! real attempts (`src/core/talker/talker.zig`) sent on the route's real
 //! transport to a loopback `responses_test_server.Server`, with AI Gateway's
 //! chat URL on a trap server that must get no request, and a main agent
@@ -31,7 +32,11 @@ pub const Route = struct {
     provider_id: model_provider.ProviderId,
     /// The variable that points the route at a loopback server.
     endpoint_env: []const u8,
-    catalog: []const model_catalog.ModelCatalogEntry,
+    /// What that variable names on the server: the endpoint itself, or the
+    /// base the adapter adds its own path to.
+    endpoint_path: []const u8 = "/responses",
+    /// The catalog's entries, or null while it has not answered.
+    catalog: ?[]const model_catalog.ModelCatalogEntry,
     authoritative: bool,
     /// The main agent's model.
     main_model: []const u8,
@@ -65,7 +70,7 @@ pub const Harness = struct {
         errdefer server.stop();
         const trap = try test_server.Server.start(alloc, io, &.{.silent});
         errdefer trap.stop();
-        const url = try server.url(alloc, "/responses");
+        const url = try server.url(alloc, route.endpoint_path);
         errdefer alloc.free(url);
         const trap_url = try trap.url(alloc, "/v1/chat/completions");
         errdefer alloc.free(trap_url);
@@ -99,9 +104,9 @@ pub const Harness = struct {
         self.alloc.destroy(self);
     }
 
-    /// The route a steer with `settings` takes on this route.
-    fn routeOf(self: *Harness, settings: *const fast_talker.Settings) fast_talker.Route {
-        return talker.routeFor(settings, self.route.provider_id, self.route.main_model, .{
+    /// The route a steer with `settings` takes on `connection`.
+    fn routeOf(self: *Harness, settings: *const fast_talker.Settings, connection: talker.Connection) fast_talker.Route {
+        return talker.routeFor(settings, connection, self.route.main_model, .{
             .entries = self.route.catalog,
             .authoritative = self.route.authoritative,
         });
@@ -130,22 +135,23 @@ pub const Harness = struct {
         var settings = try parseSettings(self.alloc, settings_json);
         // The route borrows the settings; `start` copies what it keeps.
         defer settings.deinit(self.alloc);
+        const connection: talker.Connection = .{
+            .provider = self.route.provider,
+            .provider_id = self.route.provider_id,
+            .credential = credential,
+            .session_id = session_id,
+            // A strict AI Gateway list, which no other route may send.
+            .provider_order = &.{"azure"},
+            .provider_strict = true,
+        };
         return self.attempts.start(.{
             .turn = 1,
             .input = input,
             .attempt = input,
             .revision = 0,
             .text = "Did the connection test pass?",
-            .connection = .{
-                .provider = self.route.provider,
-                .provider_id = self.route.provider_id,
-                .credential = credential,
-                .session_id = session_id,
-                // A strict AI Gateway list, which no other route may send.
-                .provider_order = &.{"azure"},
-                .provider_strict = true,
-            },
-            .route = self.routeOf(&settings),
+            .connection = connection,
+            .route = self.routeOf(&settings, connection),
         });
     }
 

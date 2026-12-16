@@ -1471,11 +1471,12 @@ pub fn Runtime(comptime App: type) type {
         /// does, and keeps what still covers the composer then: its landing
         /// closes nothing, and deletes nothing under a picker, prompt, menu,
         /// or screen that opened since, or into a paste that started since.
+        /// A press while a copy runs waits for it (`composer_clipboard.State`).
         fn startComposerCopy(app: *App, agent: *AppAgent, kind: composer_clipboard.Kind) !void {
             if (comptime !@hasDecl(App, "clipboard") or !@hasField(App, "composer_clipboard")) return;
             const edit = &app.input_runtime.edit_state;
             const selection = edit.selectionRange() orelse return;
-            if (app.composer_clipboard.running()) return showComposerCopyNotStarted(app, kind, error.JobBusy);
+            if (app.composer_clipboard.full()) return showComposerCopyNotStarted(app, kind, error.JobBusy);
             var copy = try composer_clipboard.Copy.init(app.alloc, app.clipboard(), edit.input.items[selection.start..selection.end], .{
                 .kind = kind,
                 .requester = agent,
@@ -1484,7 +1485,7 @@ pub fn Runtime(comptime App: type) type {
             });
             if (kind == .cut) dismissActiveMenusThenRedraw(app, agent);
             copy.press.covers = composerCovers(app, agent);
-            app.composer_clipboard.job.begin(app.alloc, copy) catch |err| {
+            app.composer_clipboard.begin(app.alloc, copy) catch |err| {
                 copy.deinit();
                 return showComposerCopyNotStarted(app, kind, err);
             };
@@ -1522,10 +1523,17 @@ pub fn Runtime(comptime App: type) type {
         /// and nothing opened over it since (`composer_clipboard.cutLanding`);
         /// otherwise the text stays, and the status line says the clipboard
         /// has the copy. The landing closes no menu: the key closed them.
+        /// The press that waited for this copy starts, so it lands next.
         pub fn collectComposerClipboardFacts(app: *App) !void {
             if (comptime !@hasField(App, "composer_clipboard")) return;
             var copy = app.composer_clipboard.job.take() orelse return;
             defer copy.deinit();
+            const not_started = app.composer_clipboard.startWaiting(app.alloc);
+            try applyLandedComposerCopy(app, &copy);
+            if (not_started) |failed| try showComposerCopyNotStarted(app, failed.kind, failed.err);
+        }
+
+        fn applyLandedComposerCopy(app: *App, copy: *const composer_clipboard.Copy) !void {
             const agent = agents.screenAgentOf(app);
             const edit = &app.input_runtime.edit_state;
             const now: composer_clipboard.Now = .{
@@ -14014,7 +14022,7 @@ test "Cmd+X keeps the text and its selection, and says so, when its copy fails" 
     try std.testing.expectEqualStrings(composer_clipboard.cut_failed_note, app.notice_body.items);
 }
 
-test "a second Cmd+C or Cmd+X while a copy runs is refused with a note, and only the first copy lands" {
+test "a Cmd+X while a Cmd+C copy runs waits for it, then copies and cuts, and a press past it is refused with a note" {
     const alloc = std.testing.allocator;
     const io = std.testing.io;
     var app = try RoutingFakeApp.init(alloc);
@@ -14025,17 +14033,27 @@ test "a second Cmd+C or Cmd+X while a copy runs is refused with a note, and only
     // task waiting for app.deinit to cancel it.
     defer hold.set(io);
     app.composer_copy.hold = &hold;
+    const notices_before = app.notice_write_count;
 
     try pressComposerShortcut(&app, .copy_selection);
     app.composer_copy.entered.waitUncancelable(io);
     try pressComposerShortcut(&app, .cut_selection);
-    try std.testing.expectEqualStrings("already copying to clipboard", app.notice_body.items);
+    try std.testing.expectEqual(notices_before, app.notice_write_count);
     try std.testing.expectEqualStrings("alpha beta", app.input_runtime.edit_state.input.items);
+    try pressComposerShortcut(&app, .copy_selection);
+    try std.testing.expectEqual(notices_before + 1, app.notice_write_count);
+    try std.testing.expectEqualStrings("already copying to clipboard", app.notice_body.items);
 
     hold.set(io);
+    // The copy lands, and the cut that waited for it starts.
+    while (app.composer_clipboard.job.poll() == null) std.atomic.spinLoopHint();
+    try Runtime(RoutingFakeApp).collectComposerClipboardFacts(&app);
+    try std.testing.expect(app.composer_clipboard.running());
     try landComposerCopy(&app);
-    try std.testing.expectEqual(@as(u32, 1), app.composer_copy.copies.load(.acquire));
-    try std.testing.expectEqualStrings("alpha beta", app.input_runtime.edit_state.input.items);
+    try std.testing.expectEqual(@as(u32, 2), app.composer_copy.copies.load(.acquire));
+    try std.testing.expectEqualStrings("alpha", app.composer_copy.lastText());
+    try std.testing.expectEqualStrings(" beta", app.input_runtime.edit_state.input.items);
+    try std.testing.expectEqual(notices_before + 1, app.notice_write_count);
 }
 
 test "a sign-in picker that opens during Cmd+X's copy stays open with its prompt retry, and the cut keeps the text" {

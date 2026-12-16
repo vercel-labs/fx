@@ -22,7 +22,8 @@
 # bridge the host serves), src/core/shared/net_connect.zig (the connect its
 # model Connect.tla checks), those models, their drivers in
 # tests/tla/drivers/mcp/, tests/tla/drivers/mcp_host/, and
-# tests/tla/drivers/lib/, the shared TLC code in tests/tla/lib/ (the MCP
+# tests/tla/drivers/lib/, the state graph reader tests/tla/drivers/graph.mjs
+# (the menu selection driver reads with it), the shared TLC code in tests/tla/lib/ (the MCP
 # driver's bridge runs it), the MCP fixtures in tests/e2e/fixtures/, or the
 # helpers the drivers load: tests/e2e/tmux-helpers.ts,
 # tests/evals/eval-helpers.ts, tests/e2e/render-lab/tape.ts,
@@ -233,6 +234,7 @@ while IFS= read -r -d '' path; do
       require_transcript_window "$path: transcript window driver changed" ;;
     tests/tla/drivers/graph.mjs)
       require_libfx "$path: shared driver code changed"
+      require_mcp "$path: shared driver code changed"
       require_transcript_window "$path: shared driver code changed"
       require_managed_execution "$path: shared driver code changed" ;;
     tests/tla/drivers/*.mjs)

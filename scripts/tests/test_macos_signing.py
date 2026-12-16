@@ -20,7 +20,6 @@ from scripts.tests.workflow_text import (
     step_end,
     step_index,
     step_start,
-    top_level_block,
     trigger_blocks,
     workflow_job,
     workflow_job_span,
@@ -1127,9 +1126,9 @@ class LinuxReleaseWorkflowTests(unittest.TestCase):
                 self.assertIn("evidence-retention-days: 90", caller)
                 assert_pgso_caller_passes_only_google_client_secret(self, caller)
                 workflow = workflow_path.read_text(encoding="utf-8")
-                triggers = top_level_block(workflow, "on")
-                self.assertIn("  workflow_call:\n", triggers)
-                self.assertIn("value: ${{ jobs.aggregate.outputs.artifact-id }}", triggers)
+                triggers = trigger_blocks(workflow)
+                self.assertIn("workflow_call", triggers)
+                self.assertIn("value: ${{ jobs.aggregate.outputs.artifact-id }}", triggers["workflow_call"])
                 self.assertIn("artifact-id: ${{ steps.upload.outputs.artifact-id }}", workflow)
                 self.assertIn(
                     "retention-days: ${{ inputs.evidence-retention-days || 14 }}", workflow

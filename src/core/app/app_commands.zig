@@ -109,7 +109,7 @@ fn write_trace_notice(app: anytype, tone: types.NoticeTone, body: []const u8) !v
 fn traceDisposition(outcome: app_trace_job_runtime.Outcome) ?TraceReportDisposition {
     return switch (outcome) {
         .cancelled, .build_failed => null,
-        .write_failed => .unavailable,
+        .write_failed => |failed| .{ .unavailable = failed },
         .written => |written| if (written.copied)
             .{ .copied_file = written.path }
         else if (@import("builtin").target.os.tag == .macos)
@@ -123,7 +123,7 @@ const TraceReportDisposition = union(enum) {
     copied_file: []const u8,
     copy_failed: []const u8,
     saved: []const u8,
-    unavailable,
+    unavailable: app_trace_job_runtime.WriteFailed,
 };
 
 /// Returns an owned trace notice whose bytes belong to the caller. When the
@@ -141,7 +141,7 @@ fn format_trace_notice(
         // The path is in the transcript (`tracePathLine`): a status line can be too short for it, and it goes.
         .copy_failed => try out.writer.writeAll("Clipboard copy failed. Trace saved. Review and redact it before sharing."),
         .saved => try out.writer.writeAll("Trace saved. Review and redact it before sharing."),
-        .unavailable => try out.writer.writeAll("Could not create trace."),
+        .unavailable => |failed| try writeTraceFailure(&out.writer, failed),
     }
     // A trace that was not written contains no crash report to name.
     if (crash) |included| if (disposition != .unavailable) try writeIncludedCrash(&out.writer, included);
@@ -154,7 +154,43 @@ fn format_trace_notice(
 fn tracePathLine(alloc: std.mem.Allocator, disposition: TraceReportDisposition) !?[]u8 {
     return switch (disposition) {
         .copy_failed, .saved => |path| try alloc.print("Trace saved at {s}.", .{path}),
-        .copied_file, .unavailable => null,
+        .copied_file => null,
+        .unavailable => |failed| try alloc.print(
+            "Could not create trace in {s}: {s}. {s}",
+            .{ trace_report.traceFolder(), failureDetail(failed), failureFix(failed.reason) },
+        ),
+    };
+}
+
+/// The status line's words for a trace that could not be written: the short cause. The transcript line from
+/// `tracePathLine` names the folder and the fix, since the status line is short and goes.
+fn writeTraceFailure(writer: *std.Io.Writer, failed: app_trace_job_runtime.WriteFailed) !void {
+    switch (failed.reason) {
+        .missing_folder => try writer.writeAll("Could not create trace: the temp folder does not exist."),
+        .not_folder => try writer.writeAll("Could not create trace: the temp path is not a folder."),
+        .no_permission => try writer.writeAll("Could not create trace: fx cannot write to the temp folder."),
+        .disk_full => try writer.writeAll("Could not create trace: the disk is full."),
+        .other => try writer.print("Could not create trace (error: {s}).", .{failed.error_name}),
+    }
+}
+
+/// Why the write failed, for the transcript line: the cause in words, or the error's name.
+fn failureDetail(failed: app_trace_job_runtime.WriteFailed) []const u8 {
+    return switch (failed.reason) {
+        .missing_folder => "the folder does not exist",
+        .not_folder => "it is not a folder",
+        .no_permission => "fx cannot write to it",
+        .disk_full => "the disk is full",
+        .other => failed.error_name,
+    };
+}
+
+/// The step that lets the next `/trace` write its file.
+fn failureFix(reason: trace_report.WriteFailure) []const u8 {
+    return switch (reason) {
+        .disk_full => "Free some disk space, then run /trace again.",
+        .other => "Run /trace again. If it fails again, set TMPDIR to another folder.",
+        else => "Set TMPDIR to a folder that you can write to, then run /trace again.",
     };
 }
 
@@ -3463,8 +3499,8 @@ test "trace notice distinguishes file outcomes without a feedback CTA" {
             .expected = "Trace saved. Review and redact it before sharing.",
         },
         .{
-            .disposition = .unavailable,
-            .expected = "Could not create trace.",
+            .disposition = .{ .unavailable = .{ .reason = .missing_folder, .error_name = "FileNotFound" } },
+            .expected = "Could not create trace: the temp folder does not exist.",
         },
     };
 
@@ -3485,7 +3521,33 @@ test "only a saved trace gets a transcript line, which names its whole path" {
         try std.testing.expectEqualStrings("Trace saved at " ++ report_path ++ ".", line);
     }
     try std.testing.expect(try tracePathLine(std.testing.allocator, .{ .copied_file = report_path }) == null);
-    try std.testing.expect(try tracePathLine(std.testing.allocator, .unavailable) == null);
+}
+
+test "a trace that could not be written names its cause in the status line and its folder and fix in the transcript" {
+    const folder = trace_report.traceFolder();
+    const set_tmpdir = "Set TMPDIR to a folder that you can write to, then run /trace again.";
+    const cases = [_]struct {
+        failed: app_trace_job_runtime.WriteFailed,
+        status: []const u8,
+        detail: []const u8,
+        fix: []const u8,
+    }{
+        .{ .failed = .{ .reason = .missing_folder, .error_name = "FileNotFound" }, .status = "Could not create trace: the temp folder does not exist.", .detail = "the folder does not exist", .fix = set_tmpdir },
+        .{ .failed = .{ .reason = .not_folder, .error_name = "NotDir" }, .status = "Could not create trace: the temp path is not a folder.", .detail = "it is not a folder", .fix = set_tmpdir },
+        .{ .failed = .{ .reason = .no_permission, .error_name = "AccessDenied" }, .status = "Could not create trace: fx cannot write to the temp folder.", .detail = "fx cannot write to it", .fix = set_tmpdir },
+        .{ .failed = .{ .reason = .disk_full, .error_name = "NoSpaceLeft" }, .status = "Could not create trace: the disk is full.", .detail = "the disk is full", .fix = "Free some disk space, then run /trace again." },
+        .{ .failed = .{ .reason = .other, .error_name = "InputOutput" }, .status = "Could not create trace (error: InputOutput).", .detail = "InputOutput", .fix = "Run /trace again. If it fails again, set TMPDIR to another folder." },
+    };
+    for (cases) |case| {
+        const body = try format_trace_notice(std.testing.allocator, .{ .unavailable = case.failed }, null);
+        defer std.testing.allocator.free(body);
+        try std.testing.expectEqualStrings(case.status, body);
+        const line = (try tracePathLine(std.testing.allocator, .{ .unavailable = case.failed })).?;
+        defer std.testing.allocator.free(line);
+        const expected = try std.testing.allocator.print("Could not create trace in {s}: {s}. {s}", .{ folder, case.detail, case.fix });
+        defer std.testing.allocator.free(expected);
+        try std.testing.expectEqualStrings(expected, line);
+    }
 }
 
 test "trace notice says when the trace includes a crash report and when it was saved" {
@@ -3498,9 +3560,9 @@ test "trace notice says when the trace includes a crash report and when it was s
         saved,
     );
 
-    const unavailable = try format_trace_notice(std.testing.allocator, .unavailable, timed);
+    const unavailable = try format_trace_notice(std.testing.allocator, .{ .unavailable = .{ .reason = .not_folder, .error_name = "NotDir" } }, timed);
     defer std.testing.allocator.free(unavailable);
-    try std.testing.expectEqualStrings("Could not create trace.", unavailable);
+    try std.testing.expectEqualStrings("Could not create trace: the temp path is not a folder.", unavailable);
 
     const copied = try format_trace_notice(std.testing.allocator, .{ .copied_file = report_path }, timed);
     defer std.testing.allocator.free(copied);
