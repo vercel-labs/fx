@@ -2503,8 +2503,9 @@ fn handleManualCompact(
         } };
     }
 
-    const refold = try agent_runtime.keptReasoningToRefold(arena, deps.agent_stream_provider, history);
-    const toolbox_menu = try session.session_rt.agent.compactionToolboxMenu(alloc, arena, history);
+    const sent_history = try agent_runtime.readableProviderBlocks(arena, deps.agent_stream_provider, session.provider, history);
+    const refold = try agent_runtime.keptReasoningToRefold(arena, deps.agent_stream_provider, sent_history);
+    const toolbox_menu = try session.session_rt.agent.compactionToolboxMenu(alloc, arena, sent_history);
     // The summary works in `c_allocator` under the arena, which frees as the
     // summary goes (`compactor.compact`).
     var result = agent_runtime.compactContext(arena, std.heap.c_allocator, &deps, .{
@@ -2512,9 +2513,9 @@ fn handleManualCompact(
         .before_summary = .{ .context = &start, .run_fn = ManualCompactStart.run },
         .instructions = pre_compact.instructions,
         .compactor = .{
-            .history = history,
+            .history = sent_history,
             .append_messages = session_runtime.appendHistoryChatMessages,
-            .size = try agent_runtime.manualCompactionSize(arena, &session.session_rt.agent, history, capabilities, session.turn_settings.auto_compact_percent, session.provider, session.model),
+            .size = try agent_runtime.manualCompactionSize(arena, &session.session_rt.agent, sent_history, capabilities, session.turn_settings.auto_compact_percent, session.provider, session.model),
             .caller = summary_model.caller(),
             .records = if (sessionChildCapability(session)) |capability| result_store.compactorStore(capability) else null,
             .cancel_flag = &session.cancel_flag,

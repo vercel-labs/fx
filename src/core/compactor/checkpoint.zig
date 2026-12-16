@@ -246,6 +246,20 @@ pub fn providerBlock(arena: Allocator, summary: []const u8) Allocator.Error!?Pro
     return payload.provider;
 }
 
+/// The checkpoint as fx's own summary of the same turns: `summary` without
+/// its provider block, keeping the runtime context the block kept, so every
+/// request after it reads what any other model reads. Null when `summary`
+/// holds no block. Caller owns the result.
+pub fn withoutProviderBlock(alloc: Allocator, summary: []const u8) Allocator.Error!?[]u8 {
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    var payload = try parse(arena_state.allocator(), summary) orelse return null;
+    const block = payload.provider orelse return null;
+    payload.provider = null;
+    payload.runtime_context = block.runtime_context;
+    return try encode(alloc, payload);
+}
+
 /// The runtime context a checkpoint keeps for the requests after it: its
 /// provider block's, or the one fx's own summary saved. Empty when it keeps
 /// none, as in a checkpoint written before either field. `arena` owns the
@@ -801,6 +815,27 @@ test "a provider block keeps the request effort it was written at, and an older 
     const older_saved = try encode(arena, .{ .provider = block });
     try testing.expect((try providerBlock(arena, older_saved)).?.reasoning_anchor == null);
     try testing.expectEqualStrings("ctx", (try providerBlock(arena, older_saved)).?.runtime_context[0]);
+}
+
+test "a checkpoint without its provider block reads as fx's summary of the same turns, with the block's runtime context" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const runtime_context = [_][]const u8{"ctx"};
+    const block: ProviderBlock = .{ .provider = "gateway", .model = "anthropic/claude-opus-5.5", .text = "   ", .parts_json = "[]", .kept_turns = 1, .runtime_context = &runtime_context, .reasoning_anchor = "high" };
+    const with_block = try encode(arena, .{ .earlier = sample_payload.earlier, .turns = sample_payload.turns, .turn_count = 3, .tool_count = 5, .provider = block });
+
+    const without = (try withoutProviderBlock(testing.allocator, with_block)).?;
+    defer testing.allocator.free(without);
+    try testing.expect((try providerBlock(arena, without)) == null);
+    try testing.expect(replacesPriorContext(without));
+    try testing.expectEqualStrings("ctx", (try savedRuntimeContext(arena, without))[0]);
+    // Any other model already reads this text for the checkpoint with its block.
+    const text_with_block = (try modelText(arena, with_block)).?;
+    try testing.expectEqualStrings(text_with_block, (try modelText(arena, without)).?);
+
+    try testing.expect((try withoutProviderBlock(testing.allocator, without)) == null);
+    try testing.expect((try withoutProviderBlock(testing.allocator, "an older checkpoint's plain text")) == null);
 }
 
 test "the turn in progress shows its summary, added messages and tools" {

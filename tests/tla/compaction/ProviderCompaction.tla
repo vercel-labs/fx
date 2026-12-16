@@ -65,7 +65,11 @@
 (* `src/core/compactor/compactor.zig` keptReasoningToRefold). Items        *)
 (* written after the old summary are not kept ones. The summarized turns'  *)
 (* updates go with them, and the turn decides its effort again after the   *)
-(* summary (D106).                                                         *)
+(* summary (D106). It also resumes sessions an older fx saved with a block *)
+(* that its own model cannot read (TodayUnreadableBlock, FXC-4524): every  *)
+(* request reads that block as fx's summary of the same turns, so a turn   *)
+(* on it refolds the bound turns kept after it the same way, and no        *)
+(* request sends the block (SentReadable).                                 *)
 (*                                                                         *)
 (* NoDroppedReasoning: every step the current model reads with its         *)
 (* reasoning sits after exactly what that model read before it when it     *)
@@ -95,6 +99,9 @@ Step(s, m) == Item("step", s, m, <<>>)
 FxSummary(c) == Item("fx", c, "none", <<>>)
 Block(c, m, cov, eff, anchor) == [k |-> "block", n |-> c, m |-> m, covers |-> cov, eff |-> eff, anchor |-> anchor]
 Note == Item("note", 0, "none", <<>>)
+\* A block an older fx saved that model m cannot read back, which kept the
+\* newest kept items raw after it.
+UnreadableBlock(c, m, kept) == Item("unreadable", c, m, << kept >>)
 
 \* A saved reply of a model outside Unbound, with its reasoning or as the
 \* text a block left: the saved turn still holds that reasoning.
@@ -112,6 +119,8 @@ KeptAfterBlock(s, m) ==
 Wire(item, m) ==
   CASE item.k = "block" /\ (item.m = m \/ Bug = "switch_sends_block") -> item
     [] item.k = "block" -> FxSummary(item.n)
+    [] item.k = "unreadable" /\ Bug = "sends_unreadable_block" -> item
+    [] item.k = "unreadable" -> FxSummary(item.n)
     [] item.k = "step" /\ item.m # m -> Item("text", item.n, item.m, <<>>)
     [] OTHER -> item
 
@@ -119,6 +128,7 @@ Wire(item, m) ==
 Read(w, m) ==
   CASE w.k = "block" /\ w.m = m -> w.covers
     [] w.k = "block" -> << [a |-> "unreadable", n |-> w.n] >>
+    [] w.k = "unreadable" -> << [a |-> "unreadable", n |-> w.n] >>
     [] OTHER -> << [a |-> w.k, n |-> w.n] >>
 
 None == [state |-> "none", mode |-> "none", older |-> <<>>, kept |-> <<>>, resent |-> FALSE]
@@ -147,7 +157,7 @@ AnchorAt(s, a) ==
   IF s = <<>> THEN a ELSE
     LET h == Head(s)
         next == CASE h.k = "block" -> h.anchor
-                  [] h.k = "fx" -> 0
+                  [] h.k \in {"fx", "unreadable"} -> 0
                   [] h.k = "user" /\ a = 0 -> effortOf[h.n]
                   [] OTHER -> a
     IN AnchorAt(Tail(s), next)
@@ -161,7 +171,7 @@ RunsAt(s, eff, trustsBlock) ==
   IF s = <<>> THEN eff ELSE
     LET h == Head(s)
         next == CASE h.k = "block" -> IF trustsBlock THEN h.eff ELSE h.anchor
-                  [] h.k = "fx" -> 0
+                  [] h.k \in {"fx", "unreadable"} -> 0
                   [] h.k = "user" /\ (updateOf[h.n] # 0 \/ eff = 0) -> effortOf[h.n]
                   [] OTHER -> eff
     IN RunsAt(Tail(s), next, trustsBlock)
@@ -413,11 +423,35 @@ TodayCommit ==
   /\ last' = "TodayCommit"
   /\ UNCHANGED <<effortOf, model, bound, nextTurn, nextStep, steps>>
 
+\* An fx from before FXC-4524 took a reply that was not a whole block of its
+\* model's provider, such as the other provider's block or Claude's block
+\* over blank text, as the block, and kept the newest items raw after it, as
+\* after any block. The model refused every request that sent it, so the
+\* turn ended. The block records how many items it kept, as a resume counts
+\* them from the log.
+TodayUnreadableBlock ==
+  /\ pending.state = "failed" /\ pending.mode = "keep" /\ Provider /\ model \notin Unbound
+  /\ LET saved == << UnreadableBlock(compactions + 1, model, Len(pending.kept)) >> \o KeptAfterBlock(pending.kept, model)
+     IN /\ ctx' = saved
+        /\ updateOf' = UpdatesAfter(saved, updateOf)
+        /\ stale' = StaleAfter(saved)
+  /\ open' = 0
+  /\ pending' = None
+  /\ compactions' = compactions + 1
+  /\ last' = "TodayUnreadableBlock"
+  /\ UNCHANGED <<effortOf, model, bound, nextTurn, nextStep, steps>>
+
 \* The items the newest summary kept, when it says how many: every commit
 \* replaces the whole prefix, so the summary is the first item. An aborted
-\* turn can leave fewer items than it counted.
+\* turn can leave fewer items than it counted. Requests read a block its
+\* model cannot read as fx's summary (`src/core/agent/runtime/orchestrator.zig`
+\* readableProviderBlocks); planted defect sends_unreadable_block sends it
+\* as it was saved.
+ReadsAsFxSummary(item) ==
+  item.k = "fx" \/ (item.k = "unreadable" /\ Bug # "sends_unreadable_block")
+
 KeptBySummary ==
-  IF Len(ctx) > 0 /\ ctx[1].k = "fx" /\ ctx[1].covers # <<>>
+  IF Len(ctx) > 0 /\ ReadsAsFxSummary(ctx[1]) /\ ctx[1].covers # <<>>
   THEN SubSeq(ctx, 2, IF 1 + ctx[1].covers[1] < Len(ctx) THEN 1 + ctx[1].covers[1] ELSE Len(ctx))
   ELSE <<>>
 
@@ -449,7 +483,7 @@ Refold ==
 RefoldNext ==
   \/ NewTurn \/ (AddStep /\ (~NeedsRefold \/ Bug = "blocked_refold_sends")) \/ EndTurn \/ Abort \/ SwitchModel
   \/ (KeepCompaction \/ WholeCompaction) /\ ~HoldsBound(KeptBySummary)
-  \/ Reply \/ Resend \/ Commit \/ TodayCommit \/ Refold \/ Crash
+  \/ Reply \/ Resend \/ Commit \/ TodayCommit \/ TodayUnreadableBlock \/ Refold \/ Crash
 
 RefoldSpec == Init /\ [][RefoldNext]_vars /\ WF_vars(Reply) /\ WF_vars(Resend) /\ WF_vars(Commit) /\ WF_vars(Refold)
 
@@ -497,6 +531,10 @@ FinishedUpdatesStay ==
 \* exactly what it read before writing it. A session an older fx saved can
 \* break NoDroppedReasoning between requests; only what is sent counts.
 SentAfterRead == [][(last' = "AddStep") => NoDroppedReasoning]_vars
+
+\* No request sends a block that its own model cannot read.
+SentReadable ==
+  [][(last' = "AddStep") => \A i \in 1..Len(ctx) : Wire(ctx[i], model).k # "unreadable"]_vars
 
 \* No request sends a block to a model that did not write it.
 Readable ==

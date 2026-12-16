@@ -7620,6 +7620,37 @@ pub fn keptReasoningToRefold(arena: Allocator, provider: agent_stream_provider.P
     return model;
 }
 
+/// `history` as requests on `route` read it: a saved compaction block of
+/// `route` that the model which wrote it cannot read back goes as fx's own
+/// summary of the same turns, the text any other model reads for it. An fx
+/// from before FXC-4524 saved such blocks, and the provider refused every
+/// request that sent one. As fx's summary the block keeps no turn, so the
+/// turns after it that hold bound reasoning are summarized again first
+/// (`keptReasoningToRefold`, `tests/tla/compaction/ProviderCompaction.tla`
+/// TodayUnreadableBlock). The saved checkpoint stays as it is. Returns
+/// `history` itself when no block changes; the copy lives in `arena`.
+pub fn readableProviderBlocks(arena: Allocator, provider: agent_stream_provider.Provider, route: model_provider.ProviderId, history: []types.HistoryTurn) ![]types.HistoryTurn {
+    var projected: ?[]types.HistoryTurn = null;
+    for (history, 0..) |turn, index| {
+        const entry = switch (turn) {
+            .compacted_summary => |entry| entry,
+            .assistant, .interrupted => continue,
+        };
+        if (std.mem.find(u8, entry.summary, "\"provider\":{") == null) continue;
+        const block = (try compactor.providerBlock(arena, entry.summary)) orelse continue;
+        const writer = model_provider.parse(block.provider) orelse continue;
+        if (!writer.eql(route)) continue;
+        // A route that writes no block for the model cannot judge one.
+        const expected = provider.providerCompaction(block.model) orelse continue;
+        if (provider.holdsCompactionBlock(arena, expected, block.parts_json, block.text)) continue;
+        const summary = (try compactor.withoutProviderBlock(arena, entry.summary)) orelse continue;
+        compactor.traceLog(false, "saved provider block its model cannot read model={f} parts_bytes={d} text_bytes={d}; requests send fx's summary of its turns", .{ text_utils.terminalSafe(block.model), block.parts_json.len, block.text.len });
+        if (projected == null) projected = try arena.dupe(types.HistoryTurn, history);
+        projected.?[index].compacted_summary.summary = summary;
+    }
+    return projected orelse history;
+}
+
 /// Says why a turn ends before its first request: a PreCompact hook stopped
 /// the summary that the session's kept turns need before `model` can
 /// continue. Without it the request sends kept reasoning the model refuses
@@ -10257,6 +10288,9 @@ fn processQueuedPromptInner(
         try arena.dupe(u8, label)
     else
         null;
+    // Every request of the turn, its compactions and its refold check read
+    // the history this way.
+    job.history = try readableProviderBlocks(arena, deps.agent_stream_provider, job.provider, job.history);
 
     var summary_accumulator = runtime_telemetry.TurnSummaryAccumulator.init(
         io_mod.milliTimestamp(),

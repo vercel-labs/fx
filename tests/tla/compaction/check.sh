@@ -41,6 +41,10 @@
 # mutation-refold-misses-open-turn, a resume that does not count the running
 # turn's kept steps, and mutation-blocked-refold-sends, a turn that sends its
 # step after a PreCompact hook blocked the repair, must violate SentAfterRead.
+# It also resumes sessions an older fx saved with a block m1 cannot read
+# (FXC-4524), which requests read as fx's summary, so no request sends it
+# (SentReadable); mutation-sends-unreadable-block, which sends it as saved,
+# must violate SentReadable.
 #
 # provider-compaction-refold-effort.cfg runs the same with two efforts: the
 # repair drops the summarized turns' updates and the turn decides again, so
@@ -129,6 +133,7 @@ ProviderCompaction provider-compaction-refold - -deadlock
 ProviderCompaction provider-compaction-mutation-refold-keeps-bound SentAfterRead -deadlock
 ProviderCompaction provider-compaction-mutation-refold-misses-open-turn SentAfterRead -deadlock
 ProviderCompaction provider-compaction-mutation-blocked-refold-sends SentAfterRead -deadlock
+ProviderCompaction provider-compaction-mutation-sends-unreadable-block SentReadable -deadlock
 ProviderCompaction provider-compaction-refold-effort - -deadlock
 CompactionCancel compaction-cancel - -deadlock
 CompactionCancel compaction-cancel-today FinishedKept -deadlock

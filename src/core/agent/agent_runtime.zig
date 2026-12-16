@@ -48,6 +48,7 @@ pub const CompactionNoteCancel = @import("runtime/compaction_note.zig").CancelHi
 pub const manualCompactionCapabilities = runtime_orchestrator.manualCompactionCapabilities;
 pub const manualCompactionSize = runtime_orchestrator.manualCompactionSize;
 pub const keptReasoningToRefold = runtime_orchestrator.keptReasoningToRefold;
+pub const readableProviderBlocks = runtime_orchestrator.readableProviderBlocks;
 pub const sessionWriteFailure = runtime_orchestrator.sessionWriteFailure;
 pub const CompactorCaller = @import("runtime/text_completion.zig").CompactorCaller;
 pub const persistedStatusForCurrentFxLocalResult = runtime_execution_memory.persistedStatusForCurrentFxLocalResult;
