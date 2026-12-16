@@ -1752,7 +1752,8 @@ fn verifyPrivateRegularFile(file: std.Io.File) !void {
     if (stat.permissions.toMode() & 0o777 != 0o600) return error.PrivateStatePermissionsUnsupported;
 }
 
-fn verifyPrivateDirectory(dir: std.Io.Dir) !void {
+/// Refuses a folder that is not a real folder only its owner can enter (0700).
+pub fn verifyPrivateDirectory(dir: std.Io.Dir) !void {
     const stat = try dir.stat(getIo());
     if (stat.kind != .directory) return error.DurablePathUnsafe;
     if (stat.permissions.toMode() & 0o777 != 0o700) return error.PrivateStatePermissionsUnsupported;

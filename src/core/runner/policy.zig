@@ -604,7 +604,7 @@ fn programProblem(arena: Allocator, path_env: ?[]const u8, program: []const u8) 
 }
 
 fn isExecutableFile(path: []const u8) bool {
-    const stat = std.Io.Dir.cwd().statFile(io_mod.getIo(), path, .{}) catch return false;
+    const stat = io_mod.statFile(std.Io.Dir.cwd(), path, .{}) catch return false;
     return stat.kind == .file and stat.permissions.toMode() & 0o111 != 0;
 }
 
@@ -838,6 +838,22 @@ test "a bare provider name is looked up on the path" {
     defer missing.destroy();
     try testing.expectEqual(Provider.State.unavailable, missing.provider.state);
     try testing.expect(std.mem.find(u8, missing.message(), "is not on PATH") != null);
+}
+
+test "a provider whose name, or its link's target, is longer than the file system takes is a problem" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const long_name: [300]u8 = @splat('x');
+    try tmp.dir.symLink(testing.io, &long_name, "long-link", .{ .is_directory = false });
+    const dir = try io_mod.dirRealpathAlloc(arena, tmp.dir, ".");
+
+    try testing.expect(try programProblem(arena, dir, &long_name) != null);
+    try testing.expect(try programProblem(arena, dir, "long-link") != null);
+    try testing.expect(try programProblem(arena, null, try std.Io.Dir.path.join(arena, &.{ dir, &long_name })) != null);
+    try testing.expect(try programProblem(arena, null, try std.Io.Dir.path.join(arena, &.{ dir, "long-link" })) != null);
 }
 
 test "a placed command's launch carries the root, state folder, env, profile arguments, and grace" {
