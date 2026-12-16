@@ -3498,9 +3498,11 @@ const cover_work_floor = 64 * 1024;
 /// client. A field starts only where a word can (`UnitContext.startsWord`),
 /// so the `cookie:` of `https://cookie:a=b@host` or `KEY=cookie:a=b` is part
 /// of its value, not a header that runs to its line's end. A key or token is
-/// read only within `seg`, and does not take the quote that closes the value
-/// as its own (`OwnClose.readAsOwn`). A span that grows holds a quote of the
-/// field that grew it, so it is `inexact`.
+/// looked for at every byte, as the scan looks, but only within `seg`, and
+/// does not take the quote that closes the value as its own
+/// (`OwnClose.readAsOwn`). A word that a shell joins right after that quote
+/// is part of the value (`joinedWord`). A span that grows holds a quote of
+/// the field that grew it, so it is `inexact`.
 ///
 /// Each secret it finds pays its length from the read budget
 /// (`Segment.takeWork`), which the password rules also read within, so a run
@@ -3520,24 +3522,21 @@ fn coverSecrets(span_seg: Segment, from: UnitContext, span: SecretSpan) SecretSp
     var joined_read = false;
     while (true) {
         while (unit.at < covered.prefix_end + covered.value_len and unit.at < seg.end) {
-            var inner = findKnownSecretSpan(text, unit.at);
-            if (inner) |found| {
+            // Keys and tokens need no context, so they are read at each byte
+            // of the unit, as the scan reads them: a key can start inside a
+            // unit, as `token=` does in the `\t` of a plain `\token=`.
+            const unit_end = unit.at + seg.unitAt(unit.at).len;
+            var at = unit.at;
+            while (at < unit_end) : (at += 1) {
+                const found = findKnownSecretSpan(text, at) orelse continue;
                 if (own_close) |close| {
-                    if (close.readAsOwn(unit.at, found)) inner = null;
+                    if (close.readAsOwn(at, found)) continue;
                 }
+                if (!growCover(seg, &covered, at, found)) return covered;
             }
-            if (inner == null and unit.startsWord(seg)) inner = matchesPasswordOrCookie(unit.ruleAt(seg));
-            if (inner) |found| {
-                const inner_end = found.prefix_end + found.value_len;
-                if (!seg.takeWork(inner_end -| unit.at)) {
-                    covered.value_len = seg.end - covered.prefix_end;
-                    covered.inexact = true;
-                    return covered;
-                }
-                if (inner_end > covered.prefix_end + covered.value_len) {
-                    covered.value_len = inner_end - covered.prefix_end;
-                    covered.quote = found.quote;
-                    covered.inexact = true;
+            if (unit.startsWord(seg)) {
+                if (matchesPasswordOrCookie(unit.ruleAt(seg))) |found| {
+                    if (!growCover(seg, &covered, unit.at, found)) return covered;
                 }
             }
             unit.read(seg);
@@ -3553,6 +3552,25 @@ fn coverSecrets(span_seg: Segment, from: UnitContext, span: SecretSpan) SecretSp
         covered.inexact = true;
     }
     return covered;
+}
+
+/// Grows `covered` to the end of `found`, a secret that starts at `at`
+/// inside it, and pays `found`'s length from the read budget. False when the
+/// budget runs out: `covered` then runs to its segment's end, `inexact`, so
+/// it fails closed.
+fn growCover(seg: Segment, covered: *SecretSpan, at: usize, found: SecretSpan) bool {
+    const inner_end = found.prefix_end + found.value_len;
+    if (!seg.takeWork(inner_end -| at)) {
+        covered.value_len = seg.end - covered.prefix_end;
+        covered.inexact = true;
+        return false;
+    }
+    if (inner_end > covered.prefix_end + covered.value_len) {
+        covered.value_len = inner_end - covered.prefix_end;
+        covered.quote = found.quote;
+        covered.inexact = true;
+    }
+    return true;
 }
 
 /// The shell word right after the quote that closes `span`'s own value, when
@@ -8169,6 +8187,9 @@ test "a cover reads the fields inside a secret's value with the string and line 
         .{ "SECRET_HEADER='Cookie: sid=abc'\\''opaque secret+value' done", " done" },
         .{ "MY_TOKEN='abc'\\''opaque secret+value' done", " done" },
         .{ "MY_TOKEN='abc'\"opaque secret+value\" done", " done" },
+        // A key in the joined part is read at each byte, as the scan reads
+        // one, also the `t` of a `\t` that the cover reads as a tab.
+        .{ "MY_TOKEN='abc'\"x\\token=\"opaque|secret+value\" done", " done" },
         .{ "{\"cmd\":\"env SECRET_HEADER='Cookie: sid=abc'\\\\''opaque secret+value' && echo done\"}", " && echo done\"}" },
     }) |case| {
         const text = case[0];

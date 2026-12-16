@@ -3082,6 +3082,7 @@ test "trace tool text masks the part a shell joins to a quoted cookie value" {
     for ([_][]const u8{
         "SECRET_HEADER='Cookie: sid=abc'\\''N3trcPassw0rd' done",
         "{\"command\":\"env SECRET_HEADER='Cookie: sid=abc'\\\\''N3trcPassw0rd' && echo done\"}",
+        "MY_TOKEN='abc'\"x\\token=\"opaque|N3trcPassw0rd\" done",
     }) |text| {
         const masked = try maskToolText(arena, text);
         try std.testing.expect(std.mem.find(u8, masked, "N3trcPassw0rd") == null);
