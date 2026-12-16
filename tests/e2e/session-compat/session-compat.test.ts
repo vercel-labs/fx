@@ -13,10 +13,10 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { FX_BIN } from "../../evals/eval-helpers";
-import { childWork, endedLogLines, rewriteLogLines, rootSessionIds } from "../saved-sessions";
+import { childWork, endedLogLines, logLines, rewriteLogLines, rootSessionIds } from "../saved-sessions";
 
 process.env.FX_E2E_DISABLE_DOTENV = "1";
-const { fakeGatewayFinalText, fakeGatewayToolCall, startDynamicFakeGateway } = await import("../tmux-helpers");
+const { fakeGatewayFinalText, fakeGatewaySse, fakeGatewayToolCall, startDynamicFakeGateway } = await import("../tmux-helpers");
 const { bunSpawnFx } = await import("../fx-spawn");
 
 const STABLE_BIN = process.env.FX_STABLE_BIN ?? "";
@@ -289,6 +289,33 @@ const scenarios: Scenario[] = [
       w.script = toolTurn(w, "big_read", "big.txt", "PREVIEW_DONE");
       const answer = await w.ask(writer, ["--config", "max_tool_result_bytes=1024", "Read big.txt."]);
       expect(answer.output).toBe("PREVIEW_DONE");
+      return answer.session_id;
+    },
+  },
+  {
+    // With experimental.provider_usage on, this build also saves each
+    // request under its provider in the session's `set usage` value (D121).
+    // The stable release reads that value's totals and passes over the rest.
+    name: "a turn whose requests this build saves under their provider",
+    async write(w, writer) {
+      writeFileSync(join(w.home, ".fx/settings.json"), JSON.stringify({ model: MODEL, auto_upgrade: false, experimental: { provider_usage: true } }), { mode: 0o600 });
+      writeFileSync(join(w.cwd, "notes.txt"), "usage notes\n");
+      const finish = (reason: string, input: number, n: number) => ({
+        type: "finish",
+        finishReason: { unified: reason, raw: reason },
+        usage: { inputTokens: { total: input }, outputTokens: { total: 2 } },
+        providerMetadata: { gateway: { generationId: `gen_01JC7P5XQ2M8VZ${String(n).padStart(12, "0")}` } },
+      });
+      w.script = (_request, raw) => toolResultSeen(raw, "usage_read")
+        ? fakeGatewaySse([{ type: "text-delta", id: "usage_done", delta: "USAGE_DONE" }, finish("stop", 20, 2)])
+        : fakeGatewaySse([{ type: "tool-call", toolCallId: "usage_read", toolName: "read_file", input: { path: "notes.txt" } }, finish("tool-calls", 10, 1)]);
+      const answer = await w.ask(writer, ["Read notes.txt."]);
+      expect(answer.output).toBe("USAGE_DONE");
+      const usage = (logLines(w.home, answer.session_id) as Array<{ kind: string; key?: string; value?: any }>)
+        .filter((line) => line.kind === "set" && line.key === "usage").at(-1)?.value;
+      expect(usage?.input_tokens).toBe(30);
+      if (writer.name === "new") expect(usage?.providers?.open?.length).toBe(2);
+      else expect(usage?.providers).toBeUndefined();
       return answer.session_id;
     },
   },

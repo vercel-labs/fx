@@ -20,7 +20,11 @@ pub const prompt_history_file_name = "history.jsonl";
 pub const backups_dir_name = "backups";
 /// Workspace file index snapshots, one `<sha256>.idx` per listing.
 pub const file_index_dir_name = "file-index";
+/// Copies of model catalogs, one `<sha256>.json` per place and access.
+pub const model_catalog_dir_name = "model-catalog";
 pub const mcp_credentials_dir_name = "mcp-credentials";
+/// The names of each MCP server's tools from its last list, one `<sha256>.json` per launch config.
+pub const mcp_tool_names_dir_name = "mcp-tools";
 pub const mcp_credentials_file_name = "credentials.json";
 
 const settings_file_name = "settings.json";

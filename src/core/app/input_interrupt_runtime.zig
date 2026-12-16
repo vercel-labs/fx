@@ -309,7 +309,7 @@ const ScheduledCompactionApp = struct {
     } = .{},
     shell: struct { render_requests: @import("../../ui/render_request.zig").RenderRequestState = .{} } = .{},
 
-    pub fn agent(self: anytype) @TypeOf(&self.main_agent) {
+    fn agent(self: anytype) @TypeOf(&self.main_agent) {
         return &self.main_agent;
     }
 };
@@ -346,7 +346,7 @@ test "idle compaction feedback dismissal is scoped and never cancels active work
         } = .{},
         shell: struct { render_requests: @import("../../ui/render_request.zig").RenderRequestState = .{} } = .{},
 
-        pub fn agent(self: anytype) @TypeOf(&self.main_agent) {
+        fn agent(self: anytype) @TypeOf(&self.main_agent) {
             return &self.main_agent;
         }
     };
@@ -364,13 +364,13 @@ test "idle compaction feedback dismissal is scoped and never cancels active work
 test "a hook check that finished is not active work while it waits for the tick" {
     // A change whose check is done but not yet taken: it still waits, and Esc can no longer stop it.
     const FinishedGate = struct {
-        pub fn isPending(_: *const @This()) bool {
+        fn isPending(_: *const @This()) bool {
             return true;
         }
-        pub fn cancelable(_: *const @This()) bool {
+        fn cancelable(_: *const @This()) bool {
             return false;
         }
-        pub fn cancel(_: *@This()) bool {
+        fn cancel(_: *@This()) bool {
             return false;
         }
     };
@@ -381,7 +381,7 @@ test "a hook check that finished is not active work while it waits for the tick"
         } = .{},
         hook_gate: FinishedGate = .{},
 
-        pub fn agent(self: anytype) @TypeOf(&self.main_agent) {
+        fn agent(self: anytype) @TypeOf(&self.main_agent) {
             return &self.main_agent;
         }
     };
@@ -397,7 +397,7 @@ test "a steer's interrupt of the model leaves the user's cancel to stop the turn
             worker: worker_runtime.WorkerRuntime = .{},
         } = .{},
 
-        pub fn agent(self: anytype) @TypeOf(&self.main_agent) {
+        fn agent(self: anytype) @TypeOf(&self.main_agent) {
             return &self.main_agent;
         }
     };

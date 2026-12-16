@@ -22,6 +22,7 @@ const render_engine = @import("../render_engine.zig");
 const source_preparation = @import("source_preparation.zig");
 const transcript_release = @import("../../core/output/transcript_release.zig");
 const vt_emulator = @import("../../core/terminal/engine.zig");
+const build_checkpoint = @import("../render_engine/build_checkpoint.zig");
 const text_utils = @import("../../core/shared/text_utils.zig");
 const io_mod = @import("../../core/shared/io.zig");
 
@@ -2610,16 +2611,50 @@ fn prepareControlBoundary(
     cols: u16,
     raw_offset: usize,
 ) !PreparedControlBoundary {
+    return prepareControlBoundaryInterruptible(alloc, bytes, cols, raw_offset, null) catch |err| switch (err) {
+        error.InputPending => unreachable,
+        else => |other| return other,
+    };
+}
+
+fn prepareControlBoundaryInterruptible(
+    alloc: Allocator,
+    bytes: []const u8,
+    cols: u16,
+    raw_offset: usize,
+    checkpoint: ?*build_checkpoint.BuildCheckpoint,
+) !PreparedControlBoundary {
     if (raw_offset > bytes.len) return error.InvalidTranscriptTransition;
 
     var state = try transcriptStateGrid(alloc, cols);
     defer state.deinit();
-    try state.feed(bytes[0..raw_offset]);
+    try feedStateInterruptible(&state, bytes[0..raw_offset], checkpoint);
     if (!state.atControlSequenceBoundary()) {
         return error.InvalidTranscriptTransition;
     }
 
     return captureControlBoundary(alloc, &state);
+}
+
+/// The bytes a state grid reads between two polls for input.
+const state_feed_chunk_bytes: usize = 4096;
+
+/// Feeds `bytes` to a state grid, polling `checkpoint` for input after each
+/// chunk. The grid reads a sequence split between chunks as it reads one
+/// split between two terminal reads.
+fn feedStateInterruptible(
+    state: *vt_emulator.Grid,
+    bytes: []const u8,
+    checkpoint: ?*build_checkpoint.BuildCheckpoint,
+) !void {
+    if (checkpoint == null) return state.feed(bytes);
+    var start: usize = 0;
+    while (start < bytes.len) {
+        const end = @min(bytes.len, start + state_feed_chunk_bytes);
+        try state.feed(bytes[start..end]);
+        try build_checkpoint.consume(checkpoint, end - start);
+        start = end;
+    }
 }
 
 /// The emulator's presentation state after `bytes[0..raw_offset]`. When
@@ -2633,11 +2668,27 @@ pub fn controlBoundaryAt(
     raw_offset: usize,
     known: ?KnownControlBoundary,
 ) !PreparedControlBoundary {
+    return controlBoundaryAtInterruptible(alloc, bytes, cols, raw_offset, known, null) catch |err| switch (err) {
+        error.InputPending => unreachable,
+        else => |other| return other,
+    };
+}
+
+/// `controlBoundaryAt`, polling `checkpoint` for input while it feeds:
+/// `error.InputPending` when input waits.
+pub fn controlBoundaryAtInterruptible(
+    alloc: Allocator,
+    bytes: []const u8,
+    cols: u16,
+    raw_offset: usize,
+    known: ?KnownControlBoundary,
+    checkpoint: ?*build_checkpoint.BuildCheckpoint,
+) !PreparedControlBoundary {
     const from = if (known) |value| if (value.offset <= raw_offset) value else null else null;
     var boundary = if (from) |value|
-        try advanceControlBoundary(alloc, bytes, cols, value, raw_offset)
+        try advanceControlBoundary(alloc, bytes, cols, value, raw_offset, checkpoint)
     else
-        try prepareControlBoundary(alloc, bytes, cols, raw_offset);
+        try prepareControlBoundaryInterruptible(alloc, bytes, cols, raw_offset, checkpoint);
     errdefer boundary.deinit(alloc);
     if (source_preparation.prefix_oracle and from != null) {
         try checkControlBoundaryAgainstFull(bytes, cols, raw_offset, &boundary);
@@ -2653,6 +2704,7 @@ fn advanceControlBoundary(
     cols: u16,
     known: KnownControlBoundary,
     raw_offset: usize,
+    checkpoint: ?*build_checkpoint.BuildCheckpoint,
 ) !PreparedControlBoundary {
     if (known.offset > raw_offset or raw_offset > bytes.len) return error.InvalidTranscriptTransition;
 
@@ -2663,7 +2715,7 @@ fn advanceControlBoundary(
         known.boundary.cursor_col,
         known.boundary.pending_wrap,
     );
-    try state.feed(bytes[known.offset..raw_offset]);
+    try feedStateInterruptible(&state, bytes[known.offset..raw_offset], checkpoint);
     if (!state.atControlSequenceBoundary()) {
         return error.InvalidTranscriptTransition;
     }
@@ -2937,7 +2989,7 @@ fn replacePreparedProjectionResumeBytesForFlowOffset(
                 alloc,
                 prepared.bytes,
                 cols,
-                base.flow_offset,
+                base.offset,
                 offset,
                 false,
                 base.boundary,
@@ -2945,7 +2997,7 @@ fn replacePreparedProjectionResumeBytesForFlowOffset(
             );
             defer advanced.deinit(alloc);
             if (source_preparation.prefix_oracle) {
-                try checkResumeEndpointAgainstFull(prepared.bytes, cols, base.flow_offset, offset, &advanced);
+                try checkResumeEndpointAgainstFull(prepared.bytes, cols, base.offset, offset, &advanced);
             }
             if (prepared.projection_resume_bytes.len > 0) {
                 alloc.free(prepared.projection_resume_bytes);
@@ -2984,11 +3036,11 @@ pub const PresentationBoundary = struct {
 
 /// A known presentation state at or before `flow_offset`: the resolved resume
 /// or the seed, whichever is later.
-fn projectionResumeBase(prepared: *const PreparedTranscriptSurfacePaint, flow_offset: usize) ?ResumeBase {
-    var base: ?ResumeBase = null;
+fn projectionResumeBase(prepared: *const PreparedTranscriptSurfacePaint, flow_offset: usize) ?KnownControlBoundary {
+    var base: ?KnownControlBoundary = null;
     if (prepared.projection_resume_flow_offset) |resolved_offset| {
         if (resolved_offset <= flow_offset) base = .{
-            .flow_offset = resolved_offset,
+            .offset = resolved_offset,
             .boundary = .{
                 .resume_bytes = prepared.projection_resume_bytes,
                 .cursor_col = prepared.projection_resume_cursor_col,
@@ -2997,9 +3049,9 @@ fn projectionResumeBase(prepared: *const PreparedTranscriptSurfacePaint, flow_of
         };
     }
     if (prepared.projection_seed) |seed| {
-        const seed_is_later = if (base) |resolved| seed.flow_offset > resolved.flow_offset else true;
+        const seed_is_later = if (base) |resolved| seed.flow_offset > resolved.offset else true;
         if (seed.flow_offset <= flow_offset and seed_is_later) base = .{
-            .flow_offset = seed.flow_offset,
+            .offset = seed.flow_offset,
             .boundary = .{
                 .resume_bytes = seed.resume_bytes,
                 .cursor_col = seed.cursor_col,
@@ -3009,11 +3061,6 @@ fn projectionResumeBase(prepared: *const PreparedTranscriptSurfacePaint, flow_of
     }
     return base;
 }
-
-const ResumeBase = struct {
-    flow_offset: usize,
-    boundary: PresentationBoundary,
-};
 
 pub fn seedPreparedPresentationBoundary(
     alloc: Allocator,
@@ -3199,6 +3246,35 @@ test "an append resumed from a known boundary equals one from the whole flow" {
         }
     }
     try std.testing.expect(compared > 500);
+}
+
+test "a projection resume advances from the later known state at or before its offset" {
+    const alloc = std.testing.allocator;
+    var prepared = PreparedTranscriptSurfacePaint{
+        .selection = .{ .top_row = 1, .bottom_row = 1, .start_line = 0, .partial_skip_rows = 0, .line_count = 0 },
+    };
+    defer prepared.deinit(alloc);
+    try std.testing.expectEqual(@as(?KnownControlBoundary, null), projectionResumeBase(&prepared, 40));
+
+    prepared.projection_resume_bytes = try alloc.dupe(u8, "\x1b[1m");
+    prepared.projection_resume_flow_offset = 10;
+    prepared.projection_resume_cursor_col = 3;
+    const resolved = projectionResumeBase(&prepared, 40).?;
+    try std.testing.expectEqual(@as(usize, 10), resolved.offset);
+    try std.testing.expectEqualStrings("\x1b[1m", resolved.boundary.resume_bytes);
+    try std.testing.expectEqual(@as(u16, 3), resolved.boundary.cursor_col);
+
+    try seedPreparedPresentationBoundary(alloc, &prepared, 20, .{ .resume_bytes = "\x1b[4m", .pending_wrap = true });
+    const seeded = projectionResumeBase(&prepared, 40).?;
+    try std.testing.expectEqual(@as(usize, 20), seeded.offset);
+    try std.testing.expectEqualStrings("\x1b[4m", seeded.boundary.resume_bytes);
+    try std.testing.expect(seeded.boundary.pending_wrap);
+
+    try std.testing.expectEqual(@as(usize, 10), projectionResumeBase(&prepared, 15).?.offset);
+    try std.testing.expectEqual(@as(?KnownControlBoundary, null), projectionResumeBase(&prepared, 5));
+
+    prepared.projection_resume_flow_offset = 30;
+    try std.testing.expectEqual(@as(usize, 30), projectionResumeBase(&prepared, 40).?.offset);
 }
 
 test "document append preparation emits terminal-ready newlines" {
@@ -5062,4 +5138,40 @@ test "the cursor owes the last row's line end only when that ended row is the ar
         }
     }
     try std.testing.expect(owed_cases > 100);
+}
+
+test "a control boundary feed stops at its next poll when input waits" {
+    const alloc = std.testing.allocator;
+    const Probe = struct {
+        fn pending(_: *anyopaque) bool {
+            return true;
+        }
+        fn idle(_: *anyopaque) bool {
+            return false;
+        }
+    };
+    var flow: std.ArrayList(u8) = .empty;
+    defer flow.deinit(alloc);
+    for (0..1000) |_| try flow.appendSlice(alloc, "\x1b[1mrow text\x1b[0m that wraps past twenty columns\n");
+    try flow.appendSlice(alloc, "\x1b[3mstill italic");
+
+    var context: u8 = 0;
+    var checkpoint = build_checkpoint.BuildCheckpoint.init(&context, Probe.pending);
+    const fed_before = vt_emulator.test_fed_bytes;
+    try std.testing.expectError(
+        error.InputPending,
+        controlBoundaryAtInterruptible(alloc, flow.items, 20, flow.items.len, null, &checkpoint),
+    );
+    try std.testing.expect(vt_emulator.test_fed_bytes - fed_before <= state_feed_chunk_bytes);
+
+    // With no input the feed reads the flow in chunks to the same state a
+    // single read gives.
+    var whole = try controlBoundaryAt(alloc, flow.items, 20, flow.items.len, null);
+    defer whole.deinit(alloc);
+    var quiet = build_checkpoint.BuildCheckpoint.init(&context, Probe.idle);
+    var polled = try controlBoundaryAtInterruptible(alloc, flow.items, 20, flow.items.len, null, &quiet);
+    defer polled.deinit(alloc);
+    try std.testing.expect(whole.resume_bytes.len > 0);
+    try std.testing.expectEqualStrings(whole.resume_bytes, polled.resume_bytes);
+    try std.testing.expectEqual(whole.cursor_col, polled.cursor_col);
 }

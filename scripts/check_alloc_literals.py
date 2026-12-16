@@ -19,20 +19,19 @@ A literal is any `{` whose first item is a field, `.name = ...`, so a
 switch, whose items are `.name => ...`, is not one. A field
 allocates when it holds a `try` call of a name that ends in `dupe...`,
 `alloc...`, `create`, `clone...`, or `realloc`, as `try alloc.dupe(` or
-`try types.dupeUserTurn(` does, unless it copies into an arena, which frees
-all of it at once: the call's object or its first argument says `arena`, or
-is a name that the same function binds, as Zig's parser reads its functions
-and bindings, to an arena's allocator: `x.allocator()` where `x` is an
-`ArenaAllocator` or says `arena`, such as `const owned =
-state.arena.allocator();`, or `var kept_state: std.heap.ArenaAllocator` and
-then `const kept = kept_state.allocator();`, or a name or field path that
-says `arena` or names such an allocator. A value made with an arena, such
-as `const item = try parse(scratch, raw);`, is not one. A literal counts when a
-field that allocates comes before a later field that holds any `try`. A
-literal whose `{` line, or the line above it, has a comment
-`// check_alloc_literals: <reason>` does not count, for an arena this check
-cannot see, such as one a caller passes in. The marker counts only in a
-comment, not in a string.
+`try types.dupeUserTurn(` does, with line breaks around its dots or not,
+unless the call itself says it copies into an arena, which frees all of it
+at once: its object, or its first argument up to the first `(` or `,` in
+it, holds `arena` in any case, as `try arena.dupe(`, `try dupeAll(arena, `,
+or `try dupeAll(self.arena.allocator(), ` does. `try dupeAll(get(arena), `
+counts, since `arena` comes after a `(`. A literal counts when a field that
+allocates comes before a later field that holds any `try`.
+
+The check does not guess which local names are arenas: every other arena,
+such as `const owned = state.arena.allocator();` or one a caller passes in,
+needs a comment `// check_alloc_literals: <reason>` on the literal's `{`
+line or the line above it, which a person can check. The marker counts only
+in a comment, not in a string.
 
 Test code does not count: a test, and each top-level declaration that is not
 `pub` or `export` and that only test code uses, as scripts/check_test_sleeps.py
@@ -59,7 +58,6 @@ import bisect
 import pathlib
 import re
 import sys
-from collections.abc import Callable, Sequence
 
 from scripts import count_baseline, zig_facts, zig_text
 from scripts.check_test_sleeps import parts_in_test_code
@@ -71,11 +69,10 @@ BaselineError = count_baseline.BaselineError
 
 FIRST_FIELD = re.compile(r"\s*\.[A-Za-z_]\w*\s*=(?![=>])")
 FIELD = re.compile(r"\s*\.[A-Za-z_]\w*\s*=(?![=>])(.*)\Z", re.S)
-TRY_CALL = re.compile(r"\btry\s+([A-Za-z_@][\w.]*)\s*\(([^,()]*)")
+TRY_CALL = re.compile(r"\btry\s+([A-Za-z_@]\w*(?:\s*\.\s*[A-Za-z_@]\w*)*)\s*\(([^,()]*)")
+SPACE = re.compile(r"\s+")
 ALLOCATING_NAME = re.compile(r"(?:^|\.)(?:dupe\w*|alloc\w*|create|clone\w*|realloc)$")
 TRY = re.compile(r"\btry\b")
-ALLOCATOR_CALL = re.compile(r"&?([A-Za-z_][\w.]*)\.allocator\(\)\Z")
-PATH = re.compile(r"[A-Za-z_][\w.]*\Z")
 MARK = re.compile(rb"//\s*check_alloc_literals:\s*\S")
 OPENERS, CLOSERS = "([{", ")]}"
 
@@ -117,53 +114,15 @@ def says_arena(text: str) -> bool:
     return "arena" in text.lower()
 
 
-def declaration(code: str, binding: zig_facts.Binding, function_start: int) -> str:
-    """The text of `binding` from its `const` or `var` to the end of its
-    value, so with its type when it has one."""
-    window_start = max(function_start, binding.start - 512)
-    window = code[window_start : binding.end]
-    found = [match.start() for match in re.finditer(rf"\b(?:const|var)\s+{re.escape(binding.name)}\b", window)]
-    return window[found[-1] :] if found else code[binding.start : binding.end]
-
-
-def arena_allocators(code: str, bindings: Sequence[zig_facts.Binding], function_start: int, before: int) -> set[str]:
-    """The names that the function starting at `function_start` binds, before
-    `before`, to an arena's allocator, as Zig's parser reads its bindings: an
-    `ArenaAllocator` itself, `x.allocator()` where `x` is one or says `arena`,
-    and a name or field path that says `arena` or names such an allocator. A
-    value made with an arena's allocator, such as `try parse(scratch, raw)`,
-    is not one."""
-    states: set[str] = set()
-    allocators: set[str] = set()
-    for binding in bindings:
-        if binding.start < function_start:
-            continue
-        if binding.start >= before:
-            break
-        value = code[binding.start : binding.end].strip()
-        if "ArenaAllocator" in declaration(code, binding, function_start):
-            states.add(binding.name)
-            continue
-        call = ALLOCATOR_CALL.match(value)
-        if call is not None:
-            path = call.group(1)
-            if says_arena(path) or path.split(".")[0] in states:
-                allocators.add(binding.name)
-            continue
-        if PATH.match(value) and (says_arena(value) or value in allocators):
-            allocators.add(binding.name)
-    return allocators
-
-
-def allocates(value: str, arenas: Callable[[], set[str]]) -> bool:
-    """Whether `value` holds a `try` call that allocates outside an arena.
-    `arenas` gives the function's arena names, read only when needed."""
+def allocates(value: str) -> bool:
+    """Whether `value` holds a `try` call that allocates outside an arena:
+    a call whose object and first argument do not say `arena`."""
     for call in TRY_CALL.finditer(value):
-        name, first_argument = call.group(1), call.group(2).strip()
+        name, first_argument = SPACE.sub("", call.group(1)), call.group(2).strip()
         if not ALLOCATING_NAME.search(name):
             continue
         owners = [name.rsplit(".", 1)[0] if "." in name else "", first_argument]
-        if not any(owner and (says_arena(owner) or owner in arenas()) for owner in owners):
+        if not any(says_arena(owner) for owner in owners):
             return True
     return False
 
@@ -183,50 +142,22 @@ def marked(source_line: str, code_line: str, strings_line: str) -> bool:
     return False
 
 
-def leaky_literals(
-    code: str,
-    source: str,
-    strings: str,
-    fn_spans: Sequence[zig_facts.FnSpan],
-    bindings: Sequence[zig_facts.Binding],
-) -> list[int]:
+def leaky_literals(code: str, source: str, strings: str) -> list[int]:
     """The line of the `{` of each struct literal in `code`, the code view of
     `source`, where a field that allocates comes before a later field that
     holds a `try`, unless a comment in `source` marks it. `strings` is the
-    strings view of `source`; `fn_spans` and `bindings` are Zig's parser's.
-    The code view blanks comments and strings byte for byte, so its offsets
-    are the parser's byte offsets."""
+    strings view of `source`."""
     lines = []
     source_lines, code_lines, strings_lines = zig_text.lines(source), zig_text.lines(code), zig_text.lines(strings)
-    braces = matching_braces(code)
     newlines = [match.start() for match in re.finditer("\n", code)]
-    spans = sorted((span.start, span.end) for span in fn_spans)
-    starts = [start for start, _ in spans]
-    ordered = sorted(bindings, key=lambda binding: binding.start)
-    for opening, closing in sorted(braces.items()):
+    for opening, closing in sorted(matching_braces(code).items()):
         if not FIRST_FIELD.match(code, opening + 1):
             continue
-        body = code[opening + 1 : closing]
         line = bisect.bisect_left(newlines, opening) + 1
         if any(marked(source_lines[number - 1], code_lines[number - 1], strings_lines[number - 1]) for number in (line - 1, line) if number >= 1):
             continue
-        cache: list[set[str]] = []
-
-        def arenas(opening: int = opening, cache: list[set[str]] = cache) -> set[str]:
-            if not cache:
-                names: set[str] = set()
-                at = bisect.bisect_right(starts, opening) - 1
-                while at >= 0:
-                    start, end = spans[at]
-                    if end > opening:
-                        names = arena_allocators(code, ordered, start, opening)
-                        break
-                    at -= 1
-                cache.append(names)
-            return cache[0]
-
         allocated = False
-        for item in top_level_items(body):
+        for item in top_level_items(code[opening + 1 : closing]):
             field = FIELD.match(item)
             if field is None:
                 continue
@@ -234,7 +165,7 @@ def leaky_literals(
             if allocated and TRY.search(value):
                 lines.append(line)
                 break
-            allocated = allocated or allocates(value, arenas)
+            allocated = allocated or allocates(value)
     return lines
 
 
@@ -251,29 +182,25 @@ def production_lines(facts: zig_facts.Facts, source: str) -> list[int]:
         return at >= 0 and line <= tests[at][1]
 
     strings = facts.strings if facts.strings is not None else facts.code
-    return [line for line in leaky_literals(facts.code, source, strings, facts.fn_spans or (), facts.bindings or ()) if not in_test(line)]
+    return [line for line in leaky_literals(facts.code, source, strings) if not in_test(line)]
 
 
 def leaks(root: pathlib.Path) -> dict[str, list[int]]:
     """Each Zig file under root/src with such literals in its production code,
-    as its path from root and the line of each literal."""
+    as its path from root and the line of each literal. Only a file whose
+    text holds the marker needs the strings view, so only those read it."""
     paths = sorted(path.relative_to(root).as_posix() for path in (root / "src").rglob("*.zig"))
     sources = {path: zig_text.read(root / path) for path in paths}
-    first = zig_facts.read(root, paths, code=True)
-    for path, facts in first.items():
+    marked_paths = [path for path, source in sources.items() if "check_alloc_literals:" in source]
+    unmarked_paths = [path for path, source in sources.items() if "check_alloc_literals:" not in source]
+    facts_by_path = zig_facts.read(root, unmarked_paths, code=True)
+    facts_by_path.update(zig_facts.read(root, marked_paths, code=True, strings=True))
+    found = {}
+    for path in paths:
+        facts = facts_by_path[path]
         if facts.error is not None:
             raise zig_facts.FactsError(f"{display(path)}: {facts.error}")
-    # Without functions and bindings no name is a local arena, and the code
-    # view, given as the source, holds no comment and so no marker: this pass
-    # finds every literal the full read can find, and more. Only those files
-    # need the parser's names, and the marked ones its strings too.
-    candidates = [path for path in paths if first[path].code is not None and production_lines(first[path], first[path].code)]
-    marked = {path for path in candidates if "check_alloc_literals:" in sources[path]}
-    full = zig_facts.read(root, [path for path in candidates if path not in marked], code=True, names=True)
-    full.update(zig_facts.read(root, sorted(marked), code=True, strings=True, names=True))
-    found = {}
-    for path in candidates:
-        lines = production_lines(full[path], sources[path])
+        lines = production_lines(facts, sources[path])
         if lines:
             found[path] = lines
     return dict(sorted(found.items()))

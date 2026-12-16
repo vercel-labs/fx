@@ -268,6 +268,11 @@ pub const Engine = struct {
         return e.slots.items.len;
     }
 
+    /// The config server `index` runs from, in the engine's own copy: valid until the next `reload`.
+    pub fn configOf(e: *const Engine, index: usize) Config {
+        return e.slots.items[index].config;
+    }
+
     pub fn status(e: *const Engine, index: usize) Status {
         const slot = e.slots.items[index];
         return .{
@@ -737,12 +742,15 @@ pub const Engine = struct {
         slot.* = .{ .engine = e, .arena = .init(e.wiping.allocator()), .config = undefined, .gate = .init(gateConfig(e.options.gate, c.transport)) };
         errdefer slot.arena.deinit();
         const a = slot.arena.allocator();
+        // check_alloc_literals: `a` is `slot.arena.allocator()`, the slot's `std.heap.ArenaAllocator`.
         slot.config = .{
             .name = try a.dupe(u8, c.name),
             .transport = switch (c.transport) {
+                // check_alloc_literals: `a` is `slot.arena.allocator()`, the slot's `std.heap.ArenaAllocator`.
                 .stdio => |p| .{ .stdio = .{ .argv = try dupeAll(a, p.argv), .environ_map = if (p.environ_map) |m| try cloneEnv(a, m) else null, .cwd = if (p.cwd) |dir| try a.dupe(u8, dir) else null } },
                 .http => |h| blk: {
                     const headers = try a.alloc(std.http.Header, h.headers.len);
+                    // check_alloc_literals: `a` is `slot.arena.allocator()`, the slot's `std.heap.ArenaAllocator`.
                     for (h.headers, headers) |from, *to| to.* = .{ .name = try a.dupe(u8, from.name), .value = try a.dupe(u8, from.value) };
                     break :blk .{ .http = .{ .url = try a.dupe(u8, h.url), .headers = headers } };
                 },

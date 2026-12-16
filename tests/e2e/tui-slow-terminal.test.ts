@@ -50,8 +50,10 @@ function emptyRowsBelowMarker(scrollback: string): number {
 
 type SlowTerminal = {
   delayMs?: number;
-  // Only the cursor answers are late; keys and pastes reach fx at once.
+  // Only the terminal's answers are late, in order; keys and pastes reach fx at once.
   answersOnly?: boolean;
+  // The terminal never answers the cursor query, but answers every other query.
+  dropCursorAnswers?: boolean;
   // Gets the line "answer" each time the terminal answers a cursor query, and "burst" when `burst` goes.
   log?: string;
   // Bytes, as hex, the terminal sends in one write with its answers to fx's
@@ -66,6 +68,7 @@ function slowLaunch(args: string, terminal: SlowTerminal = {}): string {
   const options = [
     `--delay-ms ${terminal.delayMs ?? ANSWER_DELAY_MS}`,
     ...(terminal.answersOnly ? ["--answers-only"] : []),
+    ...(terminal.dropCursorAnswers ? ["--drop-cursor-answers"] : []),
     ...(terminal.burst ? [`--burst ${terminal.burst}`] : []),
     ...(terminal.typeAfter ? [`--type-after ${terminal.typeAfter[0]} ${terminal.typeAfter[1]}`] : []),
     ...(terminal.log ? [`--log ${shellQuote(terminal.log)}`] : []),
@@ -265,6 +268,50 @@ describe("a terminal that answers fx's launch cursor query late", () => {
         const prompts = promptsSent(gateway);
         expect(prompts[0]!.slice(0, "pre L1\nL2 post".length)).toBe("pre L1\nL2 post");
         expect(prompts).toHaveLength(1);
+        expect(readFileSync(stderrPath, "utf8")).toBe("");
+      } finally {
+        if (session) await session.kill();
+        gateway.stop();
+        rmSync(root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT * 2,
+  );
+
+  // A terminal answers its queries in order, so once it answered the theme probe's device attributes fence, which fx
+  // sends after its cursor query, the cursor answer can no longer come (`tests/tla/flow_ledger/FlowLedger.tla`
+  // WaitEndsAtFence). fx used to wait for it until cursor_reply_deadline_ms, a second on every launch.
+  test.skipIf(!tmuxAvailable())(
+    "a terminal that never answers the cursor query starts fx at the theme probe's fence",
+    async () => {
+      const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-slow-terminal-no-cursor-")));
+      const gateway = startFakeGateway([fakeGatewayFinalText("NO_CURSOR_ANSWER")]);
+      let session: TmuxSession | null = null;
+      try {
+        const home = join(root, "home");
+        const workspace = join(root, "workspace");
+        const stderrPath = join(root, "stderr.log");
+        const tracePath = join(root, "trace.log");
+        mkdirSync(join(home, ".fx"), { recursive: true });
+        mkdirSync(workspace);
+        writeFileSync(stderrPath, "");
+        session = await TmuxSession.create({
+          cmd: slowLaunch("", { delayMs: 0, dropCursorAnswers: true }),
+          cwd: workspace,
+          env: { ...gatewayEnv(home, gateway), FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "render" },
+          stderrPath,
+          width: 100,
+          height: 40,
+          startupWaitMs: 0,
+        });
+        await session.waitForText("Run /help", TIMEOUT);
+        const trace = readFileSync(tracePath, "utf8");
+        expect(trace).toContain("launch_cursor_unknown reason=fence_first");
+        expect(trace).not.toContain("reason=no_answer");
+        await session.sendLiteralText("hello");
+        await session.sendKeys("Enter");
+        await session.waitForText("NO_CURSOR_ANSWER", TIMEOUT);
+        expect(promptsSent(gateway)[0]!.startsWith("hello")).toBe(true);
         expect(readFileSync(stderrPath, "utf8")).toBe("");
       } finally {
         if (session) await session.kill();

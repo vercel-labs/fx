@@ -143,6 +143,13 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # The binary size report runs on macOS after each merge, with this
+      # runner's /bin/bash 3.2.
+      - name: Test the binary size report script with macOS bash
+        run: |
+          /bin/bash --version | head -n 1
+          python3 -m unittest scripts.tests.test_binary_size.CompareStepShellTests -v
+
       # Restores main's newest entry, which macos-zig-cache.yml saves.
       - name: Setup Zig
         uses: ./.github/actions/setup-zig

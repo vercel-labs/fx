@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import ast
 import contextlib
+import itertools
 import json
 import os
 import pathlib
@@ -52,25 +53,50 @@ def starts_a_program(node: ast.AST) -> str | None:
     if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name) and node.value.id == "os":
         if node.attr.startswith(OS_STARTS):
             return f"calls os.{node.attr}"
-    if isinstance(node, ast.ImportFrom) and node.module == "os" and any(alias.name.startswith(OS_STARTS) for alias in node.names):
+    if isinstance(node, ast.ImportFrom) and node.module == "os" and any(alias.name == "*" or alias.name.startswith(OS_STARTS) for alias in node.names):
         return "imports a program start from os"
     if isinstance(node, ast.Attribute) and node.attr in SHELL_CALLS:
         return f"runs a shell with {node.attr}"
-    if isinstance(node, ast.ImportFrom) and node.module in ("subprocess", "asyncio") and any(alias.name in SHELL_CALLS for alias in node.names):
+    if isinstance(node, ast.ImportFrom) and node.module in SHELL_MODULES and any(alias.name == "*" or alias.name in SHELL_CALLS for alias in node.names):
         return "imports a shell call"
     return None
 
 
-# The os functions that start a program, and the calls that run a command
-# line in a shell with no shell= keyword.
+# The os functions that start a program, the calls that run a command line
+# in a shell with no shell= keyword, and the modules that hold those calls.
+# A wildcard import from os or one of those modules brings them in too.
 OS_STARTS = ("system", "popen", "exec", "spawn", "posix_spawn")
 SHELL_CALLS = ("getoutput", "getstatusoutput", "create_subprocess_shell")
+SHELL_MODULES = ("subprocess", "asyncio", "asyncio.subprocess")
 
 
 def sites(name: str, source: str) -> list[str]:
     """Each place in the file `name`, with the text `source`, that can start
     git outside the door, by its line and why."""
     return [f"{name}:{node.lineno}: {why}" for node in ast.walk(ast.parse(source)) if (why := starts_a_program(node))]
+
+
+# The test helpers that stage, clone, and list with run_git, so a personal
+# ignore file, a global config, or GIT_LITERAL_PATHSPECS cannot change what
+# they read (#6347's deep review).
+RUN_GIT_TESTS = (
+    "scripts/tests/test_check_unused_imports.py",
+    "scripts/tests/test_download_verified.py",
+    "scripts/tests/test_publish_libfx.py",
+    "scripts/tests/test_sdk_package_sizes.py",
+    "scripts/tests/test_version_file.py",
+    "scripts/tests/test_zig_imports.py",
+)
+
+
+def argv_sites(name: str, source: str) -> list[str]:
+    """Each line of the Python file `name`, with the text `source`, that
+    holds a command list starting with the git program."""
+    return [
+        f"{name}:{node.lineno}"
+        for node in ast.walk(ast.parse(source))
+        if isinstance(node, ast.List) and node.elts and isinstance(node.elts[0], ast.Constant) and node.elts[0].value == "git"
+    ]
 
 
 def repository(folder: pathlib.Path, files: dict[str, str]) -> str:
@@ -117,13 +143,24 @@ class GitDoorTests(unittest.TestCase):
             "from subprocess import getoutput": "imports a shell call",
             "from subprocess import run, getstatusoutput": "imports a shell call",
             "from asyncio import create_subprocess_shell": "imports a shell call",
+            "from asyncio.subprocess import create_subprocess_shell": "imports a shell call",
+            "from os import *": "imports a program start from os",
+            "from subprocess import *": "imports a shell call",
+            "from asyncio import *": "imports a shell call",
+            "from asyncio.subprocess import *": "imports a shell call",
         }
         for source, why in cases.items():
             with self.subTest(source):
                 self.assertIn(f"x.py:2: {why}", sites("x.py", "import os\n" + source + "\n"))
-        for source in ('raise SystemExit("git ls-files failed")', 'subprocess.run(argv, shell=False)', 'zig_platform_code.git(["show"])', "from os import path", "from subprocess import run", "from asyncio import create_subprocess_exec"):
+        for source in ('raise SystemExit("git ls-files failed")', 'subprocess.run(argv, shell=False)', 'zig_platform_code.git(["show"])', "from os import path", "from subprocess import run", "from asyncio import create_subprocess_exec", "from asyncio.subprocess import create_subprocess_exec", "from pathlib import *"):
             with self.subTest(source):
                 self.assertEqual([], sites("x.py", source))
+
+    def test_the_listed_test_helpers_start_git_through_run_git(self) -> None:
+        self.assertEqual(["x.py:1"], argv_sites("x.py", 'subprocess.run(["git", *args], cwd=root)'))
+        self.assertEqual([], argv_sites("x.py", 'fake = pathlib.Path(tmp) / "git"'))
+        found = [site for name in RUN_GIT_TESTS for site in argv_sites(name, (ROOT / name).read_text(encoding="utf-8"))]
+        self.assertEqual([], found)
 
     def test_a_test_is_known_by_its_folder_s_own_rule(self) -> None:
         for name, test in {
@@ -312,6 +349,63 @@ class CleanGitScriptTests(unittest.TestCase):
         script = f'source "{ROOT / "scripts" / "clean-git.sh"}"; declare -rx GIT_DIR="{self.temp / "other" / ".git"}"; clean_git . rev-parse --absolute-git-dir'
         result = subprocess.run(["bash", "-c", script], cwd=mine, capture_output=True, text=True)
         self.assertEqual((0, str((mine / ".git").resolve())), (result.returncode, result.stdout.strip()), result.stderr)
+
+    def helper(self, script: str, cwd: pathlib.Path, options: str = "-euo pipefail", **variables: str) -> subprocess.CompletedProcess[str]:
+        """`script` run by bash after it sources clean-git.sh, with the shell
+        `options` (the scripts' own by default), in `cwd` with `variables`
+        set."""
+        line = f'set {options}; source "{ROOT / "scripts" / "clean-git.sh"}"; {script}'
+        return subprocess.run(["bash", "-c", line], cwd=cwd, env={**os.environ, **variables}, capture_output=True, text=True)
+
+    @staticmethod
+    def recording_git(folder: pathlib.Path, listing: str) -> tuple[str, pathlib.Path]:
+        """A PATH whose git, in `folder`, runs the shell code `listing` for
+        `rev-parse --local-env-vars` and creates a file for any other
+        command; and that file."""
+        ran = folder / "ran"
+        fake = folder / "git"
+        fake.write_text(f'#!/bin/sh\ncase " $* " in *" --local-env-vars "*) {listing} ;; esac\n: > "{ran}"\n')
+        fake.chmod(0o755)
+        return f"{folder}{os.pathsep}{os.environ['PATH']}", ran
+
+    def test_clean_git_runs_nothing_when_it_cannot_set_its_own_variables(self) -> None:
+        # Also in a shell that goes on after a failed command (set +e).
+        for name, options in itertools.product(("GIT_CONFIG_GLOBAL", "GIT_CONFIG_NOSYSTEM", "LC_ALL"), ("-euo pipefail", "+e")):
+            with self.subTest(name, options=options), tempfile.TemporaryDirectory() as temp:
+                path, ran = self.recording_git(pathlib.Path(temp), "exit 0")
+                result = self.helper(f"declare -rx {name}=C; clean_git . status", self.temp, options, PATH=path)
+                self.assertEqual((1, False), (result.returncode, ran.exists()), result.stderr)
+
+    def test_fetch_git_reads_the_repository_clean_git_reads_below_a_ceiling(self) -> None:
+        # GIT_CEILING_DIRECTORIES at the checkout kept git from looking up
+        # from scripts/, so fetch_git found no repository while clean_git
+        # did (#6347's deep review).
+        mine = self.temp.resolve() / "mine"
+        repository(mine, {"scripts/a.txt": ""})
+        for command in ("clean_git", "fetch_git"):
+            with self.subTest(command):
+                result = self.helper(f"{command} . rev-parse --absolute-git-dir", mine / "scripts", GIT_CEILING_DIRECTORIES=str(mine))
+                self.assertEqual((0, str(mine / ".git")), (result.returncode, result.stdout.strip()), result.stderr)
+
+    def test_fetch_git_runs_nothing_without_git_s_list_of_repository_variables(self) -> None:
+        # bash ignores a failed process substitution, so fetch_git fetched
+        # with GIT_DIR still set when git could not give its list.
+        listings = {"git fails": "exit 128", "git lists nothing": "exit 0"}
+        for (case, listing), options in itertools.product(listings.items(), ("-euo pipefail", "+e")):
+            with self.subTest(case, options=options), tempfile.TemporaryDirectory() as temp:
+                path, ran = self.recording_git(pathlib.Path(temp), listing)
+                result = self.helper("fetch_git . fetch origin", self.temp, options, PATH=path, GIT_DIR=str(self.temp / "other" / ".git"))
+                self.assertEqual((1, False), (result.returncode, ran.exists()), result.stderr)
+                self.assertIn("fetch_git cannot read the variables", result.stderr)
+
+    def test_fetch_git_reads_git_s_list_without_its_trace(self) -> None:
+        # GIT_TRACE=/dev/stdout wrote git's trace into the list, and bash
+        # refused each trace line as a variable name.
+        mine = repository(self.temp / "mine", {"a.txt": "mine"})
+        repository(self.temp / "other", {"a.txt": "other"})
+        result = self.helper("fetch_git . rev-parse HEAD", self.temp / "mine", GIT_TRACE="/dev/stdout", GIT_DIR=str(self.temp / "other" / ".git"))
+        self.assertEqual(0, result.returncode, result.stderr)
+        self.assertIn(mine, result.stdout.splitlines())
 
     def test_green_main_names_a_deleted_working_folder_as_git_s_error(self) -> None:
         # Making "." absolute asked the OS for the working folder, which

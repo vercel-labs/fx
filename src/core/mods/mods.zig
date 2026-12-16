@@ -669,6 +669,7 @@ fn prepareFrom(
         }
     }
 
+    // check_alloc_literals: `owned` is `arena.allocator()`, a `std.heap.ArenaAllocator` made at this function's start.
     return .{ .prepared = .{
         .manifest = decoded,
         .providers = providers_reg,

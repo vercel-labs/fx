@@ -23,6 +23,7 @@ const command_specs = @import("../slash_commands/command_specs.zig");
 const model_cache_runtime = @import("model_cache_runtime.zig");
 const provider_runtime = @import("provider_runtime.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
+const loop_trace = @import("../shared/loop_trace.zig");
 const diff_mod = @import("../output/diff.zig");
 const io_mod = @import("../shared/io.zig");
 const text_utils = @import("../shared/text_utils.zig");
@@ -63,6 +64,7 @@ const transcript_io = @import("../../ui/transcript/io.zig");
 const transcript_runtime = @import("../../ui/transcript/runtime.zig");
 const ui_render = @import("../../ui/render.zig");
 const shared_theme = @import("../shared/theme.zig");
+const session_persistence = @import("../session/session_persistence.zig");
 const themes = @import("../themes/themes.zig");
 const assistant_pacer = @import("../../ui/assistant/pacer.zig");
 const user_message_card = @import("../../ui/assistant/user_message_card.zig");
@@ -91,7 +93,8 @@ const FrameAttemptResult = struct {
     yolo_warning_visible: bool = false,
     pending_prompt_presented: bool = false,
     file_picker_receipt: ?input_completion_runtime.FilePickerReceipt = null,
-    /// What this frame showed of an inline approval, recorded once it commits.
+    /// What this frame showed of an approval, inline or on its own screen,
+    /// recorded once it commits (`noteApprovalOnTerminal`).
     approval_receipt: ?interaction_state.ApprovalScreenCommit = null,
 
     fn is_committed(self: FrameAttemptResult) bool {
@@ -748,9 +751,16 @@ pub fn Runtime(comptime App: type) type {
         /// into them, a named theme or one a failed switch put back, and the
         /// resume line printed after shutdown reads its dim style, so fx's
         /// own theme for the same mode, whose text is static, takes its
-        /// place first.
+        /// place first. A handed-off finalize that the exit left running
+        /// past its handover still reads the theme, so the themes stay for
+        /// the ending process (`tests/tla/session_picker/SessionOpen.tla`
+        /// ReleaseThemes).
         pub fn releaseAppliedThemes(app: *App) void {
             if (comptime !@hasField(App, "applied_themes")) return;
+            if (session_persistence.handedOffHoldsTheme()) {
+                debug_trace.logf("theme", "event=applied_themes_left reason=handed_off_finalize", .{});
+                return;
+            }
             if (app.applied_themes.holds(shared_theme.current())) {
                 ui_render.initTheme(ui_render.is_light, ui_render.activeTerminalBackground());
                 shared_theme.noteSourceShown(false);
@@ -1426,6 +1436,7 @@ pub fn Runtime(comptime App: type) type {
             else
                 shell_runtime.ResizeFrameCommit.none;
             const attempted = attemptRequestedFrame(app, agent, snapshot) catch |err| {
+                noteApprovalOnTerminal(app, null);
                 attempt.restore();
                 if (comptime @hasField(App, "terminal")) {
                     _ = app_lifecycle.closeFullTranscriptIfActive(
@@ -1472,6 +1483,7 @@ pub fn Runtime(comptime App: type) type {
             };
 
             if (!result.is_committed()) {
+                noteApprovalOnTerminal(app, null);
                 input_completion_runtime.CompletionRuntime(App).distrustFilePicker(app);
                 render_requests.resetInputPendingAbortStreak();
                 attempt.restore();
@@ -1507,18 +1519,13 @@ pub fn Runtime(comptime App: type) type {
                     App.startPromptCredentialPrewarm(app);
                 }
             }
-            // MCP servers start once the first frame is on screen, never before.
-            if (comptime @hasDecl(App, "startMcpHostServers")) {
-                if (snapshot.reasons.contains(.first_frame)) App.startMcpHostServers(app);
-            }
             if (comptime @hasDecl(App, "noteFirstFrameForModelCache")) {
                 if (snapshot.reasons.contains(.first_frame)) App.noteFirstFrameForModelCache(app);
             }
-            if (comptime @hasField(App, "approval_screen")) {
-                if (result.approval_receipt) |receipt| {
-                    app.approval_screen.recordScreenCommit(receipt.request_id, receipt);
-                }
+            if (comptime @hasDecl(App, "noteFirstFrameForMcp")) {
+                if (snapshot.reasons.contains(.first_frame)) App.noteFirstFrameForMcp(app);
             }
+            noteApprovalOnTerminal(app, result.approval_receipt);
             if (comptime @hasDecl(App, "notePendingFrameCommitted")) {
                 if (result.pending_prompt_presented) {
                     App.notePendingFrameCommitted(app, agent);
@@ -1548,6 +1555,7 @@ pub fn Runtime(comptime App: type) type {
                     app.shell.resize_history_row_delta = null;
                 }
             }
+            loop_trace.noteFrame();
             debug_trace.logf(
                 "frame_schedule",
                 "attempt_end outcome=committed reasons={s} reason_count={d} invalidations={d} pending_reason_count={d} animation_phase={d} animation_deadline_ms={d}",
@@ -1560,6 +1568,22 @@ pub fn Runtime(comptime App: type) type {
                     render_requests.animation_next_deadline_ms,
                 },
             );
+        }
+
+        /// Records what the terminal now shows of an approval: what a frame
+        /// that reached it showed, or nothing after a frame that drew none,
+        /// such as the agent list over it, or a write that may have reached
+        /// it in part. Only a yes's check reads it
+        /// (`approval_readiness.screenCommitSupportsAffirmative`). A frame
+        /// stopped for input before it wrote leaves the terminal, and this,
+        /// as it was.
+        fn noteApprovalOnTerminal(app: *App, receipt: ?interaction_state.ApprovalScreenCommit) void {
+            if (comptime !@hasField(App, "approval_screen")) return;
+            if (receipt) |shown| {
+                app.approval_screen.recordScreenCommit(shown.request_id, shown);
+            } else {
+                app.approval_screen.invalidateScreenCommit();
+            }
         }
 
         fn attemptRequestedFrame(
@@ -1704,6 +1728,8 @@ pub fn Runtime(comptime App: type) type {
         fn renderFrameAttempt(app: *App, agent: *AppAgent, snapshot: render_request.AttemptSnapshot) !FrameAttemptResult {
             var checkpoint_storage = transcriptBuildCheckpoint(app);
             const checkpoint = if (checkpoint_storage) |*value| value else null;
+            app.shell.frame_checkpoint = checkpoint;
+            defer app.shell.frame_checkpoint = null;
             // Frame-fresh producer fact for the finality floor: the trailing
             // assistant entry stays non-final while the stream is open or
             // the pacer still holds undelivered output.
@@ -1794,10 +1820,6 @@ pub fn Runtime(comptime App: type) type {
                 }
             }
             const visible_approval = shownApproval(app, agent);
-            // An approval counts as shown only once this frame commits it.
-            if (comptime @hasField(App, "approval_screen")) {
-                if (visible_approval != null) app.approval_screen.invalidateScreenCommit();
-            }
             {
                 footer_ctx.transcript_depth = presentation_shell.transcriptPresentationDepth();
                 if (presentation_shell.fullTranscriptActive()) {
@@ -1826,6 +1848,8 @@ pub fn Runtime(comptime App: type) type {
                     .none, .turn_thinking => null,
                 } else null;
                 if (!presentation_shell.fullTranscriptActive()) {
+                    const prepare = loop_trace.span(.prepare);
+                    defer prepare.end();
                     if (omitted_entry_id) |entry_id| {
                         owned_transcript_source = try presentation_shell.prepareTranscriptSourceForFrameInterruptible(
                             app.alloc,
@@ -2287,6 +2311,9 @@ pub fn Runtime(comptime App: type) type {
                     .screen_theme = screen_theme,
                     .keep_terminal_background = keep_terminal_background,
                     .trace_counters = if (frame_diff_trace) &counters else null,
+                    // Only a frame that writes history into scrollback is
+                    // long enough to stop for a key before its write.
+                    .checkpoint = if (document_append.bytes.len > 0) checkpoint else null,
                     .observation = .{
                         .observer = &presentation_shell.ui_observer,
                         .row_provenance = observation_rows,
@@ -2418,7 +2445,6 @@ pub fn Runtime(comptime App: type) type {
                 app.shell.layout,
                 app.approval_screen.screen_commit,
             );
-            app.approval_screen.invalidateScreenCommit();
             app_lifecycle.enterApprovalScreen(
                 &app.terminal,
                 &app.shell,
@@ -2482,17 +2508,6 @@ pub fn Runtime(comptime App: type) type {
             };
             app_lifecycle.feedLifecycleShadow(&app.shell, screen.bytes);
 
-            app.approval_screen.recordScreenCommit(request.id, .{
-                .request_id = request.id,
-                .rows = app.shell.layout.rows,
-                .cols = app.shell.layout.cols,
-                .identity_visible = screen.file_identity_visible or screen.command_identity_visible,
-                .all_decision_controls_visible = screen.all_decision_controls_visible,
-                .changed_or_notice_visible = screen.changed_or_notice_visible,
-                .document_scrollable = screen.document_scrollable,
-                .choice_index = approval.choice_index,
-                .choice_labels_whole = screen.choice_labels_whole,
-            });
             app.shell.ui_observer.observeAlternateScreen(app.alloc, .{
                 .request_id = request.id,
                 .rows = app.shell.layout.rows,
@@ -2508,6 +2523,17 @@ pub fn Runtime(comptime App: type) type {
             return .{
                 .shadow_state = .committed,
                 .animation_visible = false,
+                .approval_receipt = .{
+                    .request_id = request.id,
+                    .rows = app.shell.layout.rows,
+                    .cols = app.shell.layout.cols,
+                    .identity_visible = screen.file_identity_visible or screen.command_identity_visible,
+                    .all_decision_controls_visible = screen.all_decision_controls_visible,
+                    .changed_or_notice_visible = screen.changed_or_notice_visible,
+                    .document_scrollable = screen.document_scrollable,
+                    .choice_index = approval.choice_index,
+                    .choice_labels_whole = screen.choice_labels_whole,
+                },
             };
         }
 
@@ -2707,12 +2733,20 @@ pub fn Runtime(comptime App: type) type {
             activeRenderRequests(app).request(reason);
         }
 
+        /// Handles one byte of terminal input and notes it, so the frame
+        /// that shows it does no catch-up work (`input_awaits_frame`).
+        fn loopHandleInputByte(ctx: *anyopaque, byte: u8) !void {
+            const app: *App = @ptrCast(@alignCast(ctx));
+            activeRenderRequests(app).noteInputRead();
+            return App.loopHandleByte(ctx, byte);
+        }
+
         pub fn eventLoopCallbacks(app: *App) event_loop.EventLoopCallbacks {
             return .{
                 .ctx = @ptrCast(app),
                 .collect_facts = App.loopCollectFacts,
                 .next_collected_byte = App.loopNextCollectedByte,
-                .handle_byte = App.loopHandleByte,
+                .handle_byte = loopHandleInputByte,
                 .settle_delivery_epoch = App.loopSettleInputDeliveryEpoch,
                 .commit_frame = App.loopCommitFrame,
                 .poll_timeout_ms = if (comptime @hasDecl(App, "loopPollTimeoutMs")) App.loopPollTimeoutMs else null,
@@ -2787,6 +2821,7 @@ fn FixedPointTranscriptContext(comptime App: type) type {
                 self.pending_tail_rows,
             );
 
+            const prepare = loop_trace.span(.prepare);
             self.prepared_transcript.* = try self.presentation_shell.prepareTranscriptSurfacePaintFromSourceForFrame(
                 self.app.alloc,
                 &self.app.metrics,
@@ -2801,6 +2836,7 @@ fn FixedPointTranscriptContext(comptime App: type) type {
                 self.footer_reservation_changed,
                 self.replay_displaced_footer_history,
             );
+            prepare.end();
             self.scroll_facts = scroll_facts;
             const occupied_rows = occupiedTranscriptRowsWithPendingTail(
                 canonical_area.top,
@@ -3549,6 +3585,38 @@ test "freeing the kept themes records that the named theme no longer shows" {
 
     Runtime(FakeApp).releaseAppliedThemes(&app);
     try std.testing.expect(!shared_theme.sourceShown());
+}
+
+// From #6064's deep review: past the exit's handover, a closed agent's
+// finalize still ran and read the named theme while the exit freed it.
+test "the kept themes stay while a handed-off finalize still reads them, and go once it ended" {
+    const alloc = std.testing.allocator;
+    const FakeApp = struct {
+        alloc: std.mem.Allocator,
+        applied_themes: shared_theme.AppliedThemes = .{},
+    };
+    var app: FakeApp = .{ .alloc = alloc };
+    defer app.applied_themes.deinit();
+    defer shared_theme.setSource(null, .none);
+    defer ui_render.initTheme(false, null);
+
+    var theme = shared_theme.builtin(false);
+    theme.dim_style = "\x1b[38;5;66m";
+    const kept = try app.applied_themes.keep(alloc, theme);
+    shared_theme.setSource("geist", .none);
+    ui_render.applyTheme(kept, null);
+
+    var hold: session_persistence.ThemeHoldForTest = .{};
+    hold.begin();
+    defer hold.end();
+    Runtime(FakeApp).releaseAppliedThemes(&app);
+    try std.testing.expect(app.applied_themes.holds(shared_theme.current()));
+    try std.testing.expect(shared_theme.current().dim_style.ptr == kept.dim_style.ptr);
+
+    hold.end();
+    Runtime(FakeApp).releaseAppliedThemes(&app);
+    try std.testing.expect(!app.applied_themes.holds(shared_theme.current()));
+    try std.testing.expect(shared_theme.current().dim_style.ptr == shared_theme.builtin(false).dim_style.ptr);
 }
 
 test "freeing the kept themes after a failed switch put one back leaves fx's own static theme" {
@@ -5553,6 +5621,8 @@ const CoordinatorFaultTestApp = struct {
     animation_visible: bool = false,
     notification_flushes: usize = 0,
     file_picker_receipt: ?input_completion_runtime.FilePickerReceipt = null,
+    approval_screen: interaction_state.ApprovalScreenState = .{},
+    approval_receipt: ?interaction_state.ApprovalScreenCommit = null,
     last_snapshot: ?render_request.AttemptSnapshot = null,
 
     pub fn flushNotifications(self: *CoordinatorFaultTestApp) void {
@@ -5579,6 +5649,7 @@ const CoordinatorFaultTestApp = struct {
                     .shadow_state = .committed,
                     .animation_visible = self.animation_visible,
                     .file_picker_receipt = self.file_picker_receipt,
+                    .approval_receipt = self.approval_receipt,
                 };
             },
             .preparation_error => error.TestPreparationFailure,
@@ -5626,6 +5697,42 @@ test "file picker receipt aborts preserve authority and uncertain writes revoke 
         try Runtime(CoordinatorFaultTestApp).flushRequestedFrame(&app, (&app).agent());
         try std.testing.expect(picker.draft.file_completion.prepared == null);
         try std.testing.expectEqualStrings("file.txt", picker.draft.file_completion.selected(0).?.path);
+    }
+}
+
+fn approvalCommitForTest(request_id: u64) interaction_state.ApprovalScreenCommit {
+    return .{
+        .request_id = request_id,
+        .rows = 24,
+        .cols = 80,
+        .identity_visible = true,
+        .all_decision_controls_visible = true,
+        .changed_or_notice_visible = false,
+        .document_scrollable = false,
+        .choice_index = 0,
+        .choice_labels_whole = @splat(true),
+    };
+}
+
+// From #6337's deep review (FXC-4655): the shown approval is what the
+// terminal holds now. A frame that drew no approval, such as the agent
+// list over it, or a write that may have reached the terminal in part,
+// takes it away; a frame stopped for input before it wrote leaves it.
+test "an approval stays shown only until a frame that does not show it reaches the terminal" {
+    for ([_]CoordinatorFault{ .committed, .preparation_error, .input_pending, .terminal_partial_write, .shadow_feed_failed }) |fault| {
+        var app: CoordinatorFaultTestApp = .{};
+        app.approval_receipt = approvalCommitForTest(7);
+        app.shell.render_requests.request(.modal);
+        try Runtime(CoordinatorFaultTestApp).flushRequestedFrame(&app, (&app).agent());
+        try std.testing.expectEqual(@as(u64, 7), app.approval_screen.screen_commit.?.request_id);
+
+        app.approval_receipt = null;
+        app.fault = fault;
+        app.shell.render_requests.request(.footer);
+        if (fault == .preparation_error) {
+            try std.testing.expectError(error.TestPreparationFailure, Runtime(CoordinatorFaultTestApp).flushRequestedFrame(&app, (&app).agent()));
+        } else try Runtime(CoordinatorFaultTestApp).flushRequestedFrame(&app, (&app).agent());
+        try std.testing.expectEqual(fault == .input_pending, app.approval_screen.screen_commit != null);
     }
 }
 
@@ -8045,6 +8152,12 @@ const ResumedHistoryShape = struct {
 };
 const resumed_history_prompt = "SENT_WHILE_PUBLISHING";
 const resumed_history_composer = "COMPOSER_LINE_ONE\nCOMPOSER_LINE_TWO\nCOMPOSER_LINE_THREE";
+const resumed_history_typed = "TYPED_WHILE_OWED";
+/// The bytes every grid fed while the frame that showed `.key_typed` text
+/// was built and written.
+var resumed_history_key_frame_fed: usize = 0;
+/// Whether the frame that showed `.key_typed` text asked for the next frame.
+var resumed_history_key_frame_asks_next: bool = false;
 const resumed_history_notice: types.SemanticNotice = .{
     .topic = "session",
     .tone = .information,
@@ -8064,6 +8177,9 @@ const ResumeGrowth = enum {
     /// A notice in the transcript right after the last history row is
     /// written, as a restored prompt's notice lands.
     notice_after_handoff,
+    /// Text typed into the composer after the first frame, read as terminal
+    /// input is.
+    key_typed,
 };
 
 /// The resumed flow's first frame committed and no history row is owed.
@@ -8133,6 +8249,11 @@ fn publishResumedHistory(
         }
         if (frame_rows.items.len == 1) switch (growth) {
             .none, .notice_after_handoff => {},
+            .key_typed => {
+                try app.input_runtime.edit_state.setText(alloc, resumed_history_typed);
+                app.shell.render_requests.noteInputRead();
+                app.shell.render_requests.request(.footer);
+            },
             .prompt_card => app.agent().submission.pending = .{ .draft = .{
                 .turn_id = 1,
                 .prompt = try alloc.dupe(u8, resumed_history_prompt),
@@ -8146,7 +8267,12 @@ fn publishResumedHistory(
         };
         const rows_before = std.mem.count(u8, scrollback.items, "\n");
         app.shell.render_requests.request(.transcript);
+        const fed_before = vt_emulator.test_fed_bytes;
         try Runtime(CoordinatorTestApp).flushRequestedFrame(&app, (&app).agent());
+        if (growth == .key_typed and frame_rows.items.len == 1) {
+            resumed_history_key_frame_fed = vt_emulator.test_fed_bytes - fed_before;
+            resumed_history_key_frame_asks_next = app.shell.render_requests.pending_reasons.contains(.transcript);
+        }
         const bytes = try readCoordinatorFrameBytes(alloc, file, &offset);
         defer alloc.free(bytes);
         try feedRewritePublicationFrame(alloc, &physical, &scrollback, bytes);
@@ -8177,6 +8303,7 @@ fn publishResumedHistory(
         .prompt_card => resumed_history_prompt,
         .taller_composer => "COMPOSER_LINE_THREE",
         .notice_after_handoff => "RESTORED_NOTICE",
+        .key_typed => resumed_history_typed,
     };
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, text, grown));
     try std.testing.expect(std.mem.find(u8, text, grown).? > last_row_end);
@@ -8214,6 +8341,27 @@ test "core.app_render_runtime a composer of several lines while resumed history 
 
     // No prompt was sent; the footer grew all the same.
     try expectHistoryRightAfterFirstFrame(frame_rows.items);
+}
+
+test "core.app_render_runtime a key read while resumed history is owed shows in a frame that writes no history row" {
+    const alloc = std.testing.allocator;
+    var frame_rows: std.ArrayList(u32) = .empty;
+    defer frame_rows.deinit(alloc);
+    var frame_bytes: std.ArrayList(usize) = .empty;
+    defer frame_bytes.deinit(alloc);
+    errdefer std.debug.print("rows per frame: {any} key frame fed: {d}\n", .{ frame_rows.items, resumed_history_key_frame_fed });
+    // About 37 KiB of history: one byte budget, and more than a frame that
+    // shows input feeds to prove the screen.
+    try publishResumedHistory(alloc, .key_typed, .{ .rows = 600, .filler = 60 }, &frame_rows, &frame_bytes);
+
+    // The first frame shows the view, the key's frame writes no history and
+    // feeds no more than a screen's worth, and the next frame goes on.
+    try std.testing.expectEqual(@as(u32, 0), frame_rows.items[0]);
+    try std.testing.expectEqual(@as(u32, 0), frame_rows.items[1]);
+    try std.testing.expect(frame_rows.items[2] > 0);
+    try std.testing.expect(resumed_history_key_frame_fed < 16 * 1024);
+    // It asks for the next frame itself, so the fill goes on with no key.
+    try std.testing.expect(resumed_history_key_frame_asks_next);
 }
 
 test "core.app_render_runtime a notice right after resumed history is written leaves every history row in scrollback" {
@@ -9208,6 +9356,53 @@ test "core.app_render_runtime restores file review before rendering a generic ap
         @as(usize, 1),
         std.mem.count(u8, terminal_bytes, "\x1b[?1049l"),
     );
+}
+
+// From #6337's deep review (FXC-4655): a frame that stops for a key before
+// it writes leaves the terminal as it was, so the approval it showed stays
+// shown and that key can still answer it.
+test "a frame stopped for input before it writes keeps an inline approval shown" {
+    if (comptime @import("builtin").target.os.tag == .wasi) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var file = try tmp.dir.createFile(std.testing.io, "inline-approval-input-pending.log", .{ .read = true });
+    defer file.close(io_mod.getIo());
+    var app = try CoordinatorTestApp.init(.{
+        .alloc = alloc,
+        .shell = .{
+            .stdout_file = file,
+            .layout = .{
+                .rows = 24,
+                .cols = 96,
+                .content_bottom = 20,
+                .divider_top_row = 21,
+                .input_row = 22,
+                .divider_bottom_row = 23,
+                .hint_row = 24,
+            },
+            .owned_top_row = 1,
+            .viewport_top_row = 1,
+        },
+    });
+    defer app.deinit();
+    try app.selected_model.appendSlice(alloc, "test-model");
+    try app.shell.initBacking(alloc);
+    try app.shell.enableShadowVt(alloc);
+    try std.testing.expect(try app.agent().approval_prompt.syncRequest(alloc, .{
+        .id = 42,
+        .label = "web_search latest Zig release",
+    }));
+    app.shell.render_requests.request(.first_frame);
+    try Runtime(CoordinatorTestApp).flushRequestedFrame(&app, (&app).agent());
+    try std.testing.expectEqual(@as(u64, 42), app.approval_screen.screen_commit.?.request_id);
+
+    const byte = [_]u8{'x'};
+    try std.testing.expectEqual(@as(isize, 1), std.c.write(app.idle_input[1], &byte, 1));
+    app.shell.render_requests.request(.transcript);
+    try Runtime(CoordinatorTestApp).flushRequestedFrame(&app, (&app).agent());
+    try std.testing.expectEqual(@as(usize, 1), app.shell.render_requests.consecutive_input_pending_aborts);
+    try std.testing.expectEqual(@as(u64, 42), app.approval_screen.screen_commit.?.request_id);
 }
 
 test "core.app_render_runtime generic approval exits the full transcript screen before rendering inline" {

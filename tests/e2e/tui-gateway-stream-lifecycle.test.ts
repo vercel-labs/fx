@@ -19,6 +19,7 @@ import { createServer, type AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { waitForFileState, waitForPath, withoutEscapes } from "./fixtures/shared-helpers";
+import { CYBER_POLICY_LINK, CYBER_POLICY_REFUSAL } from "./fixtures/provider-refusals";
 import { traceReportNames, waitForNewTraceReport } from "./trace-report";
 import { paddedPng, solidGif, solidPng } from "./fixtures/image-encoding";
 import { bearer, rotateFxLogin, signInFxLoginToTeam, startFakeIssuer, unauthorized, writeFxLogin } from "./fx-login-fakes";
@@ -1876,12 +1877,15 @@ async function launchRouteRecoveryTui(
     models?: FakeGatewayOptions["models"];
     settings?: Record<string, unknown>;
     cmd?: string;
+    /// Trace scopes fx writes to the returned `tracePath`.
+    traceScopes?: string;
   } = {},
 ) {
   root = realpathSync(mkdtempSync(join(tmpdir(), prefix)));
   const home = join(root, "home");
   const workspacePath = join(root, "workspace");
   const stderrPath = join(root, "stderr.log");
+  const tracePath = join(root, "trace.log");
   mkdirSync(join(home, ".fx"), { recursive: true });
   mkdirSync(workspacePath, { recursive: true });
   writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify(options.settings ?? {}));
@@ -1911,10 +1915,11 @@ async function launchRouteRecoveryTui(
       FX_TEST_GATEWAY_CHAT_URL: queuedGateway.chatUrl,
       FX_TEST_GATEWAY_MODELS_URL: `${queuedGateway.baseUrl}/coding-agent/v1/models`,
       FX_MODEL: model,
+      ...(options.traceScopes ? { FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: options.traceScopes } : {}),
     },
   });
   await session.waitForComposer(TIMEOUT);
-  return { queuedGateway, stderrPath };
+  return { queuedGateway, stderrPath, tracePath };
 }
 
 type HeldRead = { started: boolean; heartbeats: number; release?: () => void };
@@ -2071,6 +2076,58 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
     expect(await session!.waitForSessionEnd(TIMEOUT)).toBe(true);
     expect(readFileSync(stderrPath, "utf8")).toBe("");
   }, TIMEOUT * 2);
+
+  // An attempt that streamed a tool call and failed runs none of its calls, so the turn leaves the tools phase
+  // before it waits to send the request again: a steer during the wait joins the resend in place, and a steer during
+  // the resend's reply cuts that reply short (FXC-4659, FXC-4720).
+  test("a steer during the wait after a failed tool-call attempt joins the resend, and a steer during the resend cuts it short", async () => {
+    const waitSteer = "STEER_DURING_RETRY_WAIT";
+    const replySteer = "STEER_DURING_RESEND_REPLY";
+    let release!: () => void;
+    const released = new Promise<void>((resolve) => { release = resolve; });
+    const encoder = new TextEncoder();
+    const { queuedGateway, stderrPath, tracePath } = await launchRouteRecoveryTui("fx-tui-retry-steer-", [
+      () => new Response(
+        'data: {"type":"tool-input-start","id":"lost-read","toolName":"read_file"}\n\n' +
+        'data: {"type":"tool-input-delta","id":"lost-read","delta":"{\\"path\\":\\"notes"}\n\n',
+        { headers: { "content-type": "text/event-stream" } },
+      ),
+      () => retryAfterUnavailable(4),
+      () => new Response(new ReadableStream({
+        async start(controller) {
+          controller.enqueue(encoder.encode(`data: ${JSON.stringify({ type: "text-delta", id: "resend", delta: "RESEND_STREAMING\n" })}\n\n`));
+          await released;
+          // fx cut this reply short and closed the stream already.
+          try { controller.close(); } catch {}
+        },
+      }), { headers: { "content-type": "text/event-stream" } }),
+      () => fakeGatewayFinalText("RESEND_STEERED_DONE"),
+    ], { traceScopes: "agent,worker" });
+    const traced = (event: string) => existsSync(tracePath) && readFileSync(tracePath, "utf8").includes(`event=${event}`);
+    try {
+      await session!.sendText("Read the notes.");
+      // The wait after the 503, not the one after the cut-off stream.
+      await session!.waitForText(/retrying in \ds \(try 3\)/, TIMEOUT);
+      expect(queuedGateway.requests).toHaveLength(2);
+      await session!.sendText(waitSteer);
+      // The steer joins the request during its wait, and the module keeps the provider's wait.
+      await waitForCondition(() => traced("steering_joined_retry_wait"), "the steer joining the wait");
+      await waitForCondition(() => queuedGateway.requests.length === 3, "the resend with the steer");
+      expect(queuedGateway.requests[2]!.body).toContain("<user_steering>");
+      expect(queuedGateway.requests[2]!.body).toContain(waitSteer);
+
+      await session!.waitForText("RESEND_STREAMING", TIMEOUT);
+      await session!.sendText(replySteer);
+      await session!.waitForReplyAndTurnEnd("RESEND_STEERED_DONE", TIMEOUT);
+    } finally {
+      release();
+    }
+    expect(queuedGateway.requests).toHaveLength(4);
+    expect(queuedGateway.requests[3]!.body).toContain("<user_steering>");
+    expect(queuedGateway.requests[3]!.body).toContain(replySteer);
+    expect(traced("steering_deferred_to_next_turn")).toBe(false);
+    expect(readFileSync(stderrPath, "utf8")).toBe("");
+  }, TIMEOUT * 3);
 
   test("a reply whose limit ran out before a cut-off tool call is asked for again in smaller steps and the turn finishes", async () => {
     const sentinel = "cut-call-ran.txt";
@@ -2669,6 +2726,88 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       { model: picked, pngs: 1 },
       { model: picked, pngs: 0 },
     ]);
+    expect(readFileSync(stderrPath, "utf8")).toBe("");
+    await session.sendText("/quit");
+    expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);
+  }, TIMEOUT * 2);
+
+  test("a model the person picks for a subagent past the content filter's resends answers on that model", async () => {
+    root = realpathSync(mkdtempSync(join(tmpdir(), "fx-tui-filter-switch-")));
+    const home = join(root, "home");
+    const workspacePath = join(root, "workspace");
+    const stderrPath = join(root, "stderr.log");
+    mkdirSync(join(home, ".fx"), { recursive: true });
+    mkdirSync(workspacePath, { recursive: true });
+    writeFileSync(join(home, ".fx", "settings.json"), "{}");
+    const workspace = realpathSync(workspacePath);
+
+    const picked = "openai/gpt-5-mini";
+    // The first model's every reply to the child is blocked, so after three
+    // resends the child waits for the person; the model they pick answers.
+    let filterGateway: ReturnType<typeof startDynamicFakeGateway>;
+    const childModels: Array<string | null> = [];
+    filterGateway = startDynamicFakeGateway(async (body) => {
+      if (body.includes('"main_call_1"')) return fakeGatewayFinalText("FILTER_MAIN_DONE");
+      if (!body.includes("FILTER_CHILD_TASK")) {
+        return fakeGatewaySse([
+          {
+            type: "tool-call",
+            toolCallId: "main_call_1",
+            toolName: "subagent",
+            input: { request: { action: "message", agent: "filtered", message: "FILTER_CHILD_TASK: say hello" } },
+          },
+          { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+        ]);
+      }
+      const model = filterGateway.requests.at(-1)!.headers.get("ai-language-model-id");
+      childModels.push(model);
+      if (model !== picked) return fakeGatewaySse([{ type: "finish", finishReason: { unified: "content-filter", raw: "content_filter" } }]);
+      return fakeGatewayFinalText("FILTER_CHILD_DONE");
+    }, {
+      models: [
+        { id: MODEL, type: "language", tags: ["tool-use"] },
+        { id: picked, type: "language", tags: ["tool-use"] },
+      ],
+    });
+    gateway = filterGateway;
+
+    session = await TmuxSession.create({
+      cwd: workspace,
+      stderrPath,
+      width: 120,
+      height: 40,
+      env: {
+        HOME: home,
+        TMPDIR: root,
+        AI_GATEWAY_API_KEY: "fake-filter-switch-key",
+        VERCEL_OIDC_TOKEN: undefined,
+        FX_AUTO_UPGRADE: "0",
+        FX_SOUND: "0",
+        FX_PERMISSION_MODE: "yolo",
+        FX_GATEWAY_BASE_URL: filterGateway.baseUrl,
+        FX_GATEWAY_CHAT_URL: filterGateway.chatUrl,
+        FX_TEST_GATEWAY_CHAT_URL: filterGateway.chatUrl,
+        FX_TEST_GATEWAY_MODELS_URL: `${filterGateway.baseUrl}/coding-agent/v1/models`,
+        FX_MODEL: MODEL,
+      },
+    });
+    await session.waitForComposer(TIMEOUT);
+    await session.sendText("Ask a subagent to say hello.");
+    const card = await session.waitForPane(
+      (pane) => childModels.length === 4 && pane.includes("filtered: Blocked by the content filter") && pane.includes("Open filtered's screen"),
+      TIMEOUT,
+    );
+    // The card offers no model change for a block, so the person opens the
+    // subagent's screen and types the model there.
+    const option = card.split("\n").map((line) => line.match(/^\s*(?:[▸›>]\s*)?(\d)\.?\s+(.*)$/))
+      .find((match) => match?.[2].includes("Open filtered's screen"));
+    if (!option) throw new Error(`no Open screen option in:\n${card}`);
+    await session.sendKeys(option[1]);
+    await session.waitForPane((pane) => pane.includes("Blocked by the content filter") && !pane.includes("Open filtered's screen"), TIMEOUT);
+    await session.sendText(`/model ${picked}`);
+    await session.waitForPane(() => childModels.length >= 5, TIMEOUT);
+    // The request the filter blocked went out again on the picked model.
+    expect(childModels).toEqual([MODEL, MODEL, MODEL, MODEL, picked]);
     expect(readFileSync(stderrPath, "utf8")).toBe("");
     await session.sendText("/quit");
     expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);
@@ -3836,15 +3975,18 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
         () => queuedGateway.requests.length === 2 && nextStep.started,
         "next model step after tool completion",
       );
+      // The step after the tool keeps Running until its model writes, so the
+      // row does not flip Running, Working, Running between calls.
       const nextStepPane = await waitForScrollback(
         session!,
         (value) =>
-          /• Working \(\d+(?:h\d+m\d+s|m\d+s|s)\) \(↑\d+(?:\.\d)?k? ↓\d+(?:\.\d)?k?\)/.test(
+          /• Running \(\d+(?:h\d+m\d+s|m\d+s|s)\) \(↑\d+(?:\.\d)?k? ↓\d+(?:\.\d)?k?\)/.test(
             value,
           ) && !value.includes(finalSentinel),
-        "working activity during the next admitted model step",
+        "running activity during the next admitted model step",
       );
       expect(nextStepPane).not.toContain(finalSentinel);
+      expect(nextStepPane).not.toMatch(/• Working \(/);
       nextStep.release?.();
       await session!.waitForText(finalSentinel, TIMEOUT);
       expect(queuedGateway.classifierRequests).toHaveLength(0);
@@ -4389,7 +4531,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
 
       await session!.sendText("Trigger restricted provider.");
       // The reason goes to the transcript; the status line says what to do.
-      await session!.waitForText("⚠ Your team has restricted access to this provider.", TIMEOUT);
+      await session!.waitForText("! Your team has restricted access to this provider.", TIMEOUT);
       await session!.waitForText("The provider rejected this request · press Esc", TIMEOUT);
       await session!.sendKeys("Escape");
       await session!.waitForPane(
@@ -4399,7 +4541,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       const scrollback = await session!.captureFullScrollback();
 
       expect(queuedGateway.requests.length).toBe(1);
-      const restrictedNotice = "⚠ Your team has restricted access to this provider. Contact the owner of the account for more details. Providers considered: wafer";
+      const restrictedNotice = "! Your team has restricted access to this provider. Contact the owner of the account for more details. Providers considered: wafer";
       const flatScrollback = scrollback.replace(/\s+/g, " ");
       expect(countOccurrences(flatScrollback, restrictedNotice)).toBe(1);
       expect(scrollback).not.toContain("API access denied");
@@ -4674,6 +4816,38 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       expect(queuedGateway.requests.length).toBe(4);
       expect(scrollback).not.toContain("Try again later");
       expect(scrollback).not.toContain("Request failed");
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "a provider's refusal ends the turn on its whole message and a working link, naming the model",
+    async () => {
+      const { queuedGateway, stderrPath } = await launchRouteRecoveryTui(
+        "fx-tui-provider-refusal-",
+        [() => fakeGatewaySse([
+          { type: "error", error: { code: "cyber_policy", message: CYBER_POLICY_REFUSAL, statusCode: 400 } },
+          { type: "finish", finishReason: { unified: "error", raw: "error" } },
+        ])],
+      );
+
+      await session!.sendText("Review this code.");
+      // The prompt comes back to the composer, so the screen is not empty.
+      await session!.waitForPane((pane) => pane.includes("retrying.") && turnSettled(pane), TIMEOUT);
+      const scrollback = await session!.captureFullScrollback();
+      const escapes = await session!.captureFullScrollbackEscapes();
+
+      expect(queuedGateway.requests).toHaveLength(1);
+      // The refusal is the turn's last line: it names the model, and no
+      // "Request failed" line of fx's own repeats it.
+      expect(scrollback).toContain(`✗ The provider refused the request to ${MODEL}.`);
+      expect(scrollback.replace(/\s+/g, " ")).toContain("└ cyber_policy: This content was flagged for possible cybersecurity risk.");
+      expect(scrollback).toContain("retrying.");
+      expect(scrollback).not.toContain("Request failed");
+      expect(scrollback).not.toContain("...");
+      // The link opens the provider's whole address.
+      expect(escapes).toContain(`\x1b]8;;${CYBER_POLICY_LINK}\x1b\\`);
       expect(readFileSync(stderrPath, "utf8")).toBe("");
     },
     TIMEOUT,
@@ -6294,8 +6468,10 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
         await session.waitForComposer(TIMEOUT);
         await session.sendText(prompt);
         await waitForCondition(() => stream !== null, "held reasoning stream");
-        // The provider took the request, and its model has done nothing yet.
-        const working = await session.waitForText("Working", TIMEOUT);
+        // The provider took the request, and its model has done nothing yet. The running turn's own row carries
+        // its token counts; the starting wait's row, which can still show just after the request left, has none.
+        const working = await session.waitForPane((pane) => /\(\d+s\) \(↑\d+/.test(pane), TIMEOUT);
+        expect(working).toMatch(/Working \(\d+s\) \(↑\d+/);
         expect(working).not.toMatch(/Thinking|Generating/);
 
         // Redacted reasoning: a start with no text.
@@ -10220,14 +10396,13 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       await session.sendInterruptEscapePair(TIMEOUT);
       await session.waitForText(cancelled[1], TIMEOUT);
       await session.waitForStableComposer(TIMEOUT);
-      // Each cancelled search keeps its own row, and its notice names it as
-      // the row does: by the file's name and the search, never the handle.
+      // Each cancelled search keeps its own row, named by the file's name and
+      // the search, never the handle, and the one cancel shows one notice.
       const live = compactRows(await session.captureFullScrollback());
       expect(live.filter((row) => row.includes("Cancelled"))).toEqual([
         `├ ${cancelled[0]}`,
         `└ ${cancelled[1]}`,
-        `▪ ${cancelled[0]} · What can fx do differently?`,
-        `▪ ${cancelled[1]} · What can fx do differently?`,
+        "▪ Cancelled · What can fx do differently?",
       ]);
       expect(live.filter((row) => row.includes("result-") || row.includes("/reference-notes.md"))).toEqual([]);
       expect(readFileSync(stderrPath, "utf8")).toBe("");
@@ -13093,6 +13268,72 @@ test.skipIf(!tmuxAvailable())("an answer streamed after provider-run searches re
   const scrollback = await session.captureFullScrollback();
   expect(scrollback.split("Searched the web · 3 queries").length - 1).toBe(1);
   expect(scrollback.split("PROVIDER_QUERY_0").length - 1).toBe(1);
+}, 60_000);
+
+// A steer typed while a reply streams after a provider-run search waits for the
+// search, then joins the turn as the reply ends: no tool of fx's runs, so the
+// turn takes it there instead of running it as a turn of its own (FXC-4720).
+test.skipIf(!tmuxAvailable())("a steer typed while a reply streams after a provider-run search joins the turn", async () => {
+  root = realpathSync(mkdtempSync(join(tmpdir(), "fx-provider-search-steer-")));
+  const home = join(root, "home"), workspace = join(root, "workspace");
+  const tracePath = join(root, "trace.log"), stderrPath = join(root, "stderr.log");
+  mkdirSync(join(home, ".fx"), { recursive: true });
+  mkdirSync(workspace);
+  const steer = "STEER_DURING_PROVIDER_SEARCH";
+  let release!: () => void;
+  const released = new Promise<void>((resolve) => { release = resolve; });
+  const encoder = new TextEncoder();
+  const frame = (event: object) => encoder.encode(`data: ${JSON.stringify(event)}\n\n`);
+  const turnBodies: string[] = [];
+  const host = startDynamicFakeGateway((raw) => {
+    if (raw.includes("Generate a short title")) return fakeGatewayFinalText("Provider search steer title");
+    turnBodies.push(raw);
+    if (turnBodies.length > 1) return fakeGatewayFinalText("STEERED_AFTER_SEARCH_DONE");
+    return new Response(new ReadableStream({
+      async start(controller) {
+        const id = "provider_search", input = { query: "STEER_SEARCH_QUERY" };
+        controller.enqueue(frame({ type: "tool-input-start", id, toolName: "exa_search" }));
+        controller.enqueue(frame({ type: "tool-input-delta", id, delta: JSON.stringify(input) }));
+        controller.enqueue(frame({ type: "tool-input-end", id }));
+        controller.enqueue(frame({ type: "tool-call", toolCallId: id, toolName: "exa_search", input, providerExecuted: true }));
+        controller.enqueue(frame({ type: "tool-result", toolCallId: id, toolName: "exa_search", result: { results: [{ title: "result", url: "https://example.com/r" }] } }));
+        controller.enqueue(frame({ type: "text-delta", id: "answer", delta: "HELD_AFTER_SEARCH\n" }));
+        await released;
+        controller.enqueue(frame({ type: "text-delta", id: "answer", delta: "SEARCH_ANSWER_DONE\n" }));
+        controller.enqueue(frame({ type: "finish", finishReason: { unified: "stop", raw: "stop" }, usage: { inputTokens: { total: 3 }, outputTokens: { total: 5 } } }));
+        controller.enqueue(encoder.encode("data: [DONE]\n\n"));
+        controller.close();
+      },
+    }), { headers: { "content-type": "text/event-stream" } });
+  });
+  gateway = host;
+  session = await TmuxSession.create({
+    cwd: workspace, width: 100, height: 30, isolated: true, stderrPath,
+    env: {
+      HOME: home, AI_GATEWAY_API_KEY: "fake-provider-search-steer", FX_DISABLE_KEYCHAIN: "1", FX_AUTO_UPGRADE: "0",
+      FX_SOUND: "0", FX_MODEL: MODEL, FX_PERMISSION_MODE: "full-access",
+      FX_GATEWAY_BASE_URL: host.baseUrl, FX_GATEWAY_CHAT_URL: host.chatUrl, FX_TEST_GATEWAY_CHAT_URL: host.chatUrl,
+      FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "worker",
+    },
+  });
+  try {
+    await session.waitForStableComposer(TIMEOUT);
+    await session.sendText("Search for the steer fixture.");
+    await session.waitForText("HELD_AFTER_SEARCH", TIMEOUT);
+    await session.sendText(steer);
+    // The search's start holds the steer: it waits while the reply streams.
+    await session.waitForText(`┋ ${steer}`, TIMEOUT);
+    expect(turnBodies).toHaveLength(1);
+  } finally {
+    release();
+  }
+  await session.waitForReplyAndTurnEnd("STEERED_AFTER_SEARCH_DONE", TIMEOUT);
+  expect(turnBodies).toHaveLength(2);
+  expect(turnBodies[1]).toContain("SEARCH_ANSWER_DONE");
+  expect(turnBodies[1]).toContain("<user_steering>");
+  expect(turnBodies[1]).toContain(steer);
+  expect(readFileSync(tracePath, "utf8")).not.toContain("event=steering_deferred_to_next_turn");
+  expect(readFileSync(stderrPath, "utf8")).toBe("");
 }, 60_000);
 
 // A reply is refused whole when any call in it breaks admission, here a

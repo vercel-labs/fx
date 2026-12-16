@@ -2640,7 +2640,8 @@ describe("MCP login", () => {
       env: { ...v2Env(root), TMPDIR: traceDir, FX_GATEWAY_BASE_URL: gateway.baseUrl, FX_GATEWAY_CHAT_URL: gateway.chatUrl },
     });
     await tui.waitForComposer(15_000);
-    // The shell starts the server on its own; the status line says why it needs a login.
+    // `/mcp show` needs the server, which a launch no longer starts; the status line says why it needs a login.
+    await tui.sendText("/mcp show fixture");
     await tui.waitForText("fixture needs login · login refused · /mcp", 20_000);
     const before = new Set(traceReportNames(traceDir));
     await tui.sendText("/trace");
@@ -2681,6 +2682,8 @@ describe("MCP login", () => {
       },
     });
     await tui.waitForComposer(15_000);
+    // A launch starts no server: `/mcp show` needs it, also when fx kept its tool names from an earlier run.
+    await tui.sendText("/mcp show fixture");
     await drive(tui);
     const before = new Set(traceReportNames(traceDir));
     await tui.sendText("/trace");
@@ -3872,7 +3875,8 @@ describe("MCP login", () => {
       env: { ...v2Env(root), TMPDIR: traceDir, FX_GATEWAY_BASE_URL: gateway.baseUrl, FX_GATEWAY_CHAT_URL: gateway.chatUrl },
     });
     await tui.waitForComposer(15_000);
-    // Started on its own, it wants a login; the status line says so, not the transcript.
+    // Started at the person's first `/mcp` command, it wants a login; the status line says so, not the transcript.
+    await tui.sendText("/mcp show fixture");
     await tui.waitForText("fixture needs login · /mcp", 15_000);
     expect(await tui.captureFullScrollback()).not.toContain("needs login: /mcp login fixture");
     await tui.sendText("/mcp");
@@ -5945,6 +5949,8 @@ describe("MCP login", () => {
       env: { ...v2Env(root), FX_GATEWAY_BASE_URL: gateway.baseUrl, FX_GATEWAY_CHAT_URL: gateway.chatUrl },
     });
     await tui.waitForComposer(15_000);
+    // A launch starts no server; the first /mcp command starts it.
+    await tui.sendText("/mcp show fixture");
     const connectedBy = Date.now() + 9_000;
     while (!auth.requests.some((request) => request.path === "/mcp" && request.authorization === `Bearer ${ACCESS_INITIAL}`) && Date.now() < connectedBy) await Bun.sleep(50);
     expect(auth.requests.some((request) => request.path === "/mcp" && request.authorization === `Bearer ${ACCESS_INITIAL}`)).toBe(true);

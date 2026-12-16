@@ -335,7 +335,13 @@ pub fn missingPathTargetForCallInScope(
         call.name,
         path_arg,
         .create,
-    );
+    ) catch |err| {
+        // A file under a path part that is not a folder is gone as surely as
+        // a deleted one, so it is judged by its own path too.
+        const absolute = std.mem.trim(u8, path_arg, " \t\r\n");
+        if (err != error.NotDir or !allowsExternalPath(call.name) or !std.Io.Dir.path.isAbsolute(absolute)) return err;
+        return pathing.resolveBelowNonFolder(arena, try std.Io.Dir.path.resolveAlloc(arena, &.{absolute}));
+    };
 }
 
 /// Returns a normalized scope-checked identity for an existing-path request
@@ -403,9 +409,10 @@ const FileTargetPolicyDecision = union(enum) {
 };
 
 /// Whether `target`, a canonical path from the resolver, is the hooks trust file of the profile fx uses. The
-/// folder is resolved the way a target is, so a symlinked parent cannot hide the file. A process with no home
-/// folder has no trust file, so nothing is refused. Names compare without case, because on macOS a name that
-/// differs only in case can be the same file.
+/// folder is resolved the way a target is, so a symlinked parent cannot hide the file, and so is the file itself, so a
+/// trust file that is a symlink is the file it points to (`control_file_targets.classify` names the other control
+/// files the same two ways). A process with no home folder has no trust file, so nothing is refused. Names compare
+/// without case, because on macOS a name that differs only in case can be the same file.
 fn namesHooksTrustFile(alloc: std.mem.Allocator, target: []const u8) !bool {
     const home = io_mod.homeDir() orelse return false;
     var arena_state = std.heap.ArenaAllocator.init(alloc);
@@ -424,7 +431,14 @@ fn namesHooksTrustFile(alloc: std.mem.Allocator, target: []const u8) !bool {
         else => folder,
     };
     const resolved = try std.Io.Dir.path.join(arena, &.{ resolved_folder, std.Io.Dir.path.basename(trust_path) });
-    return std.ascii.eqlIgnoreCase(target, resolved);
+    if (std.ascii.eqlIgnoreCase(target, resolved)) return true;
+    // A trust file fx cannot resolve, such as behind a folder it may not search, could be any file:
+    // `control_file_targets.classify` makes every target `unchecked` then, so the change needs the person.
+    const resolved_file = pathing.resolveAbsoluteCreateTargetPath(arena, trust_path, 0) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return false,
+    };
+    return std.ascii.eqlIgnoreCase(target, resolved_file);
 }
 
 /// The control dir's root (`--control-dir`), absolute, or empty when it is
@@ -495,8 +509,11 @@ pub fn prepareFileMutationTargets(
     if (try insideControlRoot(alloc, bounded.canonical_target_path)) {
         return .{ .target_resolution_failure = .control_dir };
     }
-    // Checked here for the same reason: a control file asks the person in every mode (`tool_admission.zig`).
-    const control_file = try control_file_targets.classify(alloc, bounded.canonical_target_path);
+    // Checked here for the same reason: a control file asks the person in every mode (`tool_admission.zig`). The path
+    // as the agent wrote it counts too, before its symlinks resolve, since it resolved once already above.
+    var written_path_scratch: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const written = pathing.fileTargetWrittenPath(workspace_root, input.path(), &written_path_scratch) catch null;
+    const control_file = try control_file_targets.classify(alloc, workspace_root, written, bounded.canonical_target_path);
     const component_count = bounded.relative_components.len;
     const traversal_count = component_count - 1;
     const worst_case_item_count = @max(component_count, 2);
@@ -1182,6 +1199,73 @@ test "the hooks trust file is refused as a file-mutation target, and a file besi
         .prepared => |value| value,
     };
     defer beside.deinit(alloc);
+}
+
+test "a hooks trust file that is a symlink is refused at the file it points to" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx");
+    try tmp.dir.createDirPath(io_mod.getIo(), "home/dotfiles");
+    try tmp.dir.writeFile(io_mod.getIo(), .{ .sub_path = "home/dotfiles/trust-real.json", .data = "{}" });
+    const top = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(top);
+    const real = try std.Io.Dir.path.join(alloc, &.{ top, "home/dotfiles/trust-real.json" });
+    defer alloc.free(real);
+    try tmp.dir.symLink(io_mod.getIo(), real, "home/.fx/hooks-trust.json", .{});
+    const home = try std.Io.Dir.path.join(alloc, &.{ top, "home" });
+    defer alloc.free(home);
+    var env = std.process.Environ.Map.init(alloc);
+    defer env.deinit();
+    try env.put("HOME", home);
+    io_mod.setEnvironMap(&env);
+    defer io_mod.resetEnvironForTest();
+
+    switch (try prepareFileMutationTargets(alloc, top, testWriteMutationInput("home/dotfiles/trust-real.json"))) {
+        .target_resolution_failure => |failure| try std.testing.expectEqual(
+            file_mutation_contract.FileTargetResolutionFailure.hooks_trust_file,
+            failure,
+        ),
+        .prepared => return error.TestExpectedRefusal,
+    }
+    var beside = switch (try prepareFileMutationTargets(alloc, top, testWriteMutationInput("home/dotfiles/notes.json"))) {
+        .target_resolution_failure => return error.TestUnexpectedResult,
+        .prepared => |value| value,
+    };
+    defer beside.deinit(alloc);
+    try std.testing.expectEqual(file_mutation_contract.ControlFile.none, beside.control_file);
+}
+
+test "a dangling relative hooks trust file under a symlinked home is refused at the file the system would make" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = io_mod.getIo();
+    // The home folder is a symlink to `users/me`, so the link's `../..` leads from `users/me/.fx` to `users`.
+    try tmp.dir.createDirPath(io, "users/me/.fx");
+    try tmp.dir.symLink(io, "users/me", "home-link", .{ .is_directory = true });
+    try tmp.dir.symLink(io, "../../trust-real.json", "users/me/.fx/hooks-trust.json", .{});
+    const top = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(top);
+    const home = try std.Io.Dir.path.join(alloc, &.{ top, "home-link" });
+    defer alloc.free(home);
+    var env = std.process.Environ.Map.init(alloc);
+    defer env.deinit();
+    try env.put("HOME", home);
+    io_mod.setEnvironMap(&env);
+    defer io_mod.resetEnvironForTest();
+
+    switch (try prepareFileMutationTargets(alloc, top, testWriteMutationInput("users/trust-real.json"))) {
+        .target_resolution_failure => |failure| try std.testing.expectEqual(
+            file_mutation_contract.FileTargetResolutionFailure.hooks_trust_file,
+            failure,
+        ),
+        .prepared => |value| {
+            var prepared = value;
+            prepared.deinit(alloc);
+            return error.TestExpectedRefusal;
+        },
+    }
 }
 
 test "fx's control files are marked as file-mutation targets, missing or not, and a plain file is not" {

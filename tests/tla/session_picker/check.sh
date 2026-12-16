@@ -66,6 +66,12 @@
 #                           holds                                  NoLockOnHeld
 #   fork-skips-question     the fork of a session of another
 #                           folder opens here without asking       NoMoveBeforeAnswer
+#   handoff-drops-hold      a closed instance hands its running
+#                           finalize off, and the theme hold no
+#                           longer sees it                         NoWorkerReadsAppState
+#   release-under-worker    the exit frees the themes the session
+#                           kept while a finalize it left past the
+#                           handover still reads them              NoWorkerReadsAppState
 #
 # current.cfg, design-a.cfg, and each mutant check only TypeOK and the rule
 # they must break, so the verdict does not depend on which TLC worker finds a
@@ -108,6 +114,8 @@ SessionOpen mutant-ask-while-held AskOnlyWhenFree
 SessionOpen mutant-launch-skips-question LaunchAsksWhenShown
 SessionOpen mutant-fork-takes-source-lock NoLockOnHeld
 SessionOpen mutant-fork-skips-question NoMoveBeforeAnswer
+SessionOpen mutant-handoff-drops-hold NoWorkerReadsAppState
+SessionOpen mutant-release-under-worker NoWorkerReadsAppState
 SessionOpen simulate-ideal simulate $sim
 SessionOpen simulate-nonideal simulate $sim
 EOF2

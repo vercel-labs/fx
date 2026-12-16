@@ -62,18 +62,18 @@ pub const file_picker_completion_cap: usize = file_completion_state.capacity;
 const file_picker_match_span_cap = file_picker_completion_cap * file_index.max_path_len;
 const file_picker_path_storage_cap = file_picker_completion_cap * file_index.max_path_len;
 
-pub const InlineSkillCompletion = struct {
+const InlineSkillCompletion = struct {
     skill: skill_runtime.Skill,
     suffix: []const u8,
     replace_start: usize,
     replace_end: usize,
 };
 
-pub const InlineSlashCompletion = struct {
+const InlineSlashCompletion = struct {
     suffix: []const u8,
 };
 
-pub const InlineCompletion = union(enum) {
+const InlineCompletion = union(enum) {
     skill: InlineSkillCompletion,
     slash: InlineSlashCompletion,
 
@@ -233,7 +233,7 @@ pub fn CompletionRuntime(comptime App: type) type {
 
         /// The `/theme` list the composer shows: its rows, the one it
         /// highlights, and the filter typed after `/theme `.
-        pub const ThemeList = struct {
+        const ThemeList = struct {
             registry: command_specs.SlashRegistry,
             prefix: []const u8,
             count: usize,
@@ -248,7 +248,7 @@ pub fn CompletionRuntime(comptime App: type) type {
             }
 
             /// The row that names `name`, or null.
-            pub fn rowOf(self: ThemeList, name: []const u8) ?usize {
+            fn rowOf(self: ThemeList, name: []const u8) ?usize {
                 if (name.len == 0) return null;
                 for (0..self.count) |row| {
                     if (std.mem.eql(u8, self.nameAt(row) orelse continue, name)) return row;
@@ -1927,7 +1927,7 @@ pub fn CompletionRuntime(comptime App: type) type {
         /// What a pick of `model` in the model menu does next, read and
         /// staged before anything changes, so the menu can stay open with
         /// its query when the pick cannot allocate.
-        pub const ExactModelPick = union(enum) {
+        const ExactModelPick = union(enum) {
             /// The text that opens the model's first option column, not yet
             /// in the composer (`commitModelOptionColumn`).
             option_column: composer_text_replacement.Prepared,
@@ -2376,7 +2376,7 @@ const FilePickerTestApp = struct {
     file_completion_calls: usize = 0,
     file_index_refreshes: usize = 0,
 
-    pub fn prepareDirectoryCompletion(self: *FilePickerTestApp) void {
+    fn prepareDirectoryCompletion(self: *FilePickerTestApp) void {
         var results: [file_picker_completion_cap]file_index.SearchResult = undefined;
         for (self.file_completion_values, 0..) |value, i| results[i] = .{ .path = value.path, .kind = value.kind, .matched_spans = &.{} };
         const state = &self.input_runtime.picker.draft.file_completion;
@@ -2396,7 +2396,7 @@ const FilePickerTestApp = struct {
         return @import("../workspace/path_completion.zig").queryMode(query) == .workspace_index;
     }
 
-    pub fn slashRegistry(_: *const FilePickerTestApp) command_specs.SlashRegistry {
+    fn slashRegistry(_: *const FilePickerTestApp) command_specs.SlashRegistry {
         return .{};
     }
 
@@ -2405,7 +2405,7 @@ const FilePickerTestApp = struct {
         self.agent().pending_images.deinit(self.alloc);
     }
 
-    pub fn fileCompletions(
+    fn fileCompletions(
         self: *FilePickerTestApp,
         _: []const u8,
         out: *[file_picker_completion_cap]file_index.SearchResult,
@@ -2454,11 +2454,11 @@ const FilesystemFilePickerTestApp = struct {
         app_workspace_runtime.Runtime(FilesystemFilePickerTestApp).reconcileDirectoryCompletion(self, eligible);
     }
 
-    pub fn prepareDirectoryCompletion(self: *FilesystemFilePickerTestApp) void {
+    fn prepareDirectoryCompletion(self: *FilesystemFilePickerTestApp) void {
         app_workspace_runtime.Runtime(FilesystemFilePickerTestApp).prepareDirectoryCompletion(self);
     }
 
-    pub fn harvestDirectoryCompletion(self: *FilesystemFilePickerTestApp, eligible: bool) void {
+    fn harvestDirectoryCompletion(self: *FilesystemFilePickerTestApp, eligible: bool) void {
         app_workspace_runtime.Runtime(FilesystemFilePickerTestApp).harvestDirectoryCompletion(self, eligible);
     }
 
@@ -2470,7 +2470,7 @@ const FilesystemFilePickerTestApp = struct {
         self.agent().change_tracker.deinit(self.alloc);
     }
 
-    pub fn fileCompletions(
+    fn fileCompletions(
         self: *FilesystemFilePickerTestApp,
         query: []const u8,
         out: []file_index.SearchResult,
@@ -2547,7 +2547,7 @@ const InlineCompletionTestApp = struct {
         render_requests: render_request.RenderRequestState = .{},
     } = .{},
 
-    pub fn slashRegistry(_: *const InlineCompletionTestApp) command_specs.SlashRegistry {
+    fn slashRegistry(_: *const InlineCompletionTestApp) command_specs.SlashRegistry {
         return inline_completion_test_slash_registry;
     }
 
@@ -3238,7 +3238,7 @@ test "file picker disabled profile never claims literal input or prepares rows" 
         pub const host_profile = runtime_profile.wasm;
         main_agent: struct {} = .{},
         input_runtime: core_input_runtime.Runtime = .{},
-        pub fn agent(self: anytype) @TypeOf(&self.main_agent) {
+        fn agent(self: anytype) @TypeOf(&self.main_agent) {
             return &self.main_agent;
         }
     };
@@ -3801,10 +3801,10 @@ test "FXC-2023 T5: catalogMenuOwnsSurface treats active /mcp menu as owning comp
         } = .{},
 
         pub fn mcpHostMenuKey(_: *@This(), _: anytype) !void {}
-        pub fn slashRegistry(_: *const @This()) command_specs.SlashRegistry {
+        fn slashRegistry(_: *const @This()) command_specs.SlashRegistry {
             return .{};
         }
-        pub fn agent(self: anytype) @TypeOf(&self.main_agent) {
+        fn agent(self: anytype) @TypeOf(&self.main_agent) {
             return &self.main_agent;
         }
     };

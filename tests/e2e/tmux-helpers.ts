@@ -10,7 +10,7 @@ import { execFileSync, execSync, spawnSync, type ExecFileSyncOptions, type Spawn
 import { createHash } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { basename, join, resolve } from "node:path";
 import {
   CREDENTIAL_ENV_KEYS,
   DEFAULT_UNSET_ENV_KEYS,
@@ -393,9 +393,9 @@ export function hasEmptyComposer(pane: string): boolean {
 
 const LIVE_TURN_STATUS_ROW =
   /^(?:•\s+|\s*)(?:Working|Thinking|Generating|Running|Compacting \d+%|Stopping compaction)(?: \(|…|[ \t]*$)/m;
-// The row of a prompt that waits to start, or of a turn that waits for the model list, with its seconds (`Name.words` in src/core/wait/wait.zig).
+// The row of a prompt or a turn that waits to start, with its seconds (`Name.words` in src/core/wait/wait.zig).
 const LIVE_WAIT_ROW =
-  /^(?:•\s+|\s*)(?:Working|Reading saved sign-in|Refreshing sign-in|Switching provider|Switching team|Checking Token Pass|Loading skills|Loading models) \((?:\d+h)?(?:\d+m)?\d+s\)[ \t]*$/m;
+  /^(?:•\s+|\s*)(?:Working|Reading saved sign-in|Refreshing sign-in|Switching provider|Switching team|Checking Token Pass|Loading skills) \((?:\d+h)?(?:\d+m)?\d+s\)[ \t]*$/m;
 // Fixed-prefix recovery statuses from `src/core/recovery/recovery.zig`.
 const LIVE_TURN_RECOVERY_ROWS = [
   /^(?:•\s+|\s*)(?:Conversation too long ·(?:\s+(?:compacting|retrying)|[ \t]*$)|Resuming the interrupted\b|Signed in · retrying\b|Retrying (?:· retrying\b|\(try \d+\))|Retrying without the effort\b|Blocked by the content filter(?:\s+·|[ \t]*$)|(?:Offline|Connection lost|Unreadable reply|Gateway error|Rate limited) · retrying\b|Gateway refused the login ·(?:\s+retrying|[ \t]*$))/m,
@@ -1292,7 +1292,7 @@ export class TmuxSession {
         execFileSync(
           "tmux",
           [...tmuxPrefix, "kill-session", "-t", setupSessionName],
-          { stdio: "pipe", env: processEnv },
+          { ...TMUX_STOP_CALL_OPTIONS, env: processEnv },
         );
       } catch {}
     };
@@ -1393,12 +1393,12 @@ export class TmuxSession {
               "history-limit",
               String(serverHistoryLines!),
             ],
-            { stdio: "pipe", env: processEnv },
+            { ...TMUX_STOP_CALL_OPTIONS, env: processEnv },
           );
         } catch {}
         try {
           execFileSync("tmux", [...tmuxPrefix, "kill-session", "-t", name], {
-            stdio: "pipe",
+            ...TMUX_STOP_CALL_OPTIONS,
             env: processEnv,
           });
         } catch {}
@@ -1784,9 +1784,13 @@ export class TmuxSession {
   /// The process of the command the session runs. The watcher shell that
   /// records the exit status is not always the pane's own process: on Linux,
   /// tmux's bash stays between the pane and the watcher. Every wrapper's command
-  /// line names this session's exit status file and the command's does not, so
-  /// the command is the first child down the chain that does not name it.
+  /// line names this session's exit status file or launch script and the
+  /// command's does not, so the command is the first child down the chain that
+  /// names neither. A wrapper names them quoted once for each shell above it,
+  /// and the temp folder's name can hold a quote, so this looks for their
+  /// names in the folder, which hold no quote at any depth.
   processPid(): number {
+    const wrapperFiles = [this.exitStatusPath, this.launchScriptPath].map((path) => basename(path));
     let parent = this.panePid();
     for (let depth = 0; depth < 4; depth += 1) {
       let children = "";
@@ -1802,9 +1806,6 @@ export class TmuxSession {
       }
       const child = parseSingleChildPid(children, parent);
       const childCmd = processCommandLine(child);
-      // The wrapper shells name these files as the shell quotes them, which is
-      // not the path itself once the temp folder's name holds a single quote.
-      const wrapperFiles = [this.exitStatusPath, this.launchScriptPath].flatMap((path) => [path, shellQuote(path)]);
       if (!wrapperFiles.some((file) => childCmd.includes(file))) return child;
       parent = child;
     }
@@ -2008,6 +2009,24 @@ export class TmuxSession {
   }
 
   /**
+   * As `waitForText`, on the scrollback and the pane: for text that can leave
+   * the pane before a look finds it. After fx ask's prompt the reply starts
+   * at the screen's top (FXC-3850), so the line tmux writes for a dead pane
+   * can scroll a short reply into the scrollback.
+   */
+  async waitForScrollbackText(
+    pattern: string | RegExp,
+    timeoutMs = 15_000,
+  ): Promise<string> {
+    return this.waitForCapture(
+      () => this.captureFullScrollback(),
+      (captured) => typeof pattern === "string" ? captured.includes(pattern) : pattern.test(captured),
+      timeoutMs,
+      "scrollback text",
+    );
+  }
+
+  /**
    * Waits for one capture that shows every text in `texts` and returns it. A
    * wait for one text alone can return a pane drawn before the others, such as
    * the cancel row while it still reads "Cancelling…", so a test that checks
@@ -2110,19 +2129,23 @@ export class TmuxSession {
   }
 
   async kill(): Promise<void> {
-    liveSessions.delete(this);
-    if (this.killed) return;
-    this.killed = true;
+    if (this.killed) {
+      liveSessions.delete(this);
+      return;
+    }
     try {
       this.run(["kill-session", "-t", this.name], TMUX_STOP_CALL_OPTIONS);
     } catch (err) {
-      // A kill-session that hung did not end the session, so the caller
-      // ends it by name (`killLiveTmuxSessions`). Any other failure is a
-      // session that already ended.
+      // A kill-session that hung did not end the session, so it stays live:
+      // a later kill() tries again, and the end-of-run hook ends it
+      // (`killLiveTmuxSessions`, FXC-4602). Any other failure is a session
+      // that already ended.
       if (tmuxCallTimedOut(err)) {
         throw new Error(`tmux kill-session for ${this.name} did not end within ${TMUX_STOP_CALL_LIMIT_MS} ms`, { cause: err });
       }
     }
+    liveSessions.delete(this);
+    this.killed = true;
 
     const deadline = Date.now() + 1_000;
     let missingServerChecks = 0;
@@ -2170,7 +2193,8 @@ export class TmuxSession {
     try {
       this.run(["kill-session", "-t", this.name], TMUX_STOP_CALL_OPTIONS);
     } catch {}
-    // Its launch script goes too, as kill() removes it (FXC-4446).
+    // Its files go too, as kill() removes them (FXC-4446, FXC-4602).
+    rmSync(this.exitStatusPath, { force: true });
     rmSync(this.launchScriptPath, { force: true });
   }
 
@@ -2275,6 +2299,15 @@ async function withinRunEndKillLimit(kill: Promise<void>, name: string): Promise
 
 export function shellQuote(value: string): string {
   return `'${value.replace(/'/g, "'\\''")}'`;
+}
+
+/// `path` as a terminal pastes a dropped file, with a backslash before each
+/// space, quote, and backslash, so fx reads it as one word
+/// (`src/core/input/file_picker_path.zig` `token_end`). A test that pastes or
+/// types a path under the temp folder sends this, since the folder's name can
+/// hold any of them.
+export function droppedPath(path: string): string {
+  return path.replace(/[\\ '"]/g, (char) => `\\${char}`);
 }
 
 function sleep(ms: number): Promise<void> {

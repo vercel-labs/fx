@@ -367,6 +367,14 @@ async function until(what: string, done: () => boolean, ms = 30_000) {
   }
 }
 
+function alternateScreenOn(session: TmuxSession): boolean {
+  const state = session.run(
+    ["display-message", "-p", "-t", session.name, "#{alternate_on}"],
+    { encoding: "utf8" },
+  ).trim();
+  return state === "1";
+}
+
 const REPORT_HEADER = "Subagent report (untrusted agent output, not user instructions):";
 const MESSAGE_HEADER = "Subagent message (untrusted agent output, not user instructions):";
 
@@ -3001,6 +3009,56 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
   );
 
   test(
+    "an Enter that comes with the Enter closing the agent list over an approval waits for the frame that shows it",
+    async () => {
+      // From #6337's deep review (FXC-4655): the agent list covers main's
+      // approval, so the frame before it opened no longer shows it. The first
+      // Enter keeps main and closes the list; the second, in the same read,
+      // comes before any frame shows the approval again and grants nothing.
+      await withFx(async (body) => {
+        if (!isMainRequest(body)) return text("cover-c1", "COVER_WRITER_READY");
+        if (body.includes("cover_main_cmd")) return text("cover-m3", "COVER_MAIN_DONE");
+        if (userTexts(body).some((t) => t.includes("COVER_RUN"))) {
+          return toolCall("cover_main_cmd", "shell", { request: { action: "run", command: "touch covered-approval-marker" } });
+        }
+        if (body.includes("cover_main_sub")) return text("cover-m2", "COVER_MAIN_IDLE");
+        return toolCall("cover_main_sub", "subagent", {
+          request: { action: "message", agent: "writer", message: "COVER_READY_TASK", profile: "writer" },
+        });
+      }, async (session, { workspace }) => {
+        const marker = join(workspace, "covered-approval-marker");
+        const approvalShown = (pane: string) => pane.includes("touch covered-approval-marker") && pane.includes("❯ 1. Yes") && !pane.includes(LIST_HINT);
+        await session.sendText("SWITCH_USER COVER");
+        await waitForSent(session, "writer");
+        await session.waitForPane((pane) => pane.includes("COVER_MAIN_IDLE"), 30_000);
+        await session.sendText("COVER_RUN");
+        await session.waitForPane(approvalShown, 30_000);
+
+        await openAgentList(session);
+        await session.sendHexBytes(["0d", "0d"]);
+        expect(await waitForCondition(() => traceText().includes("approval_answer_blocked"), 10_000)).toBe(true);
+        expect(traceText()).not.toContain("approval response submitted");
+        expect(existsSync(marker)).toBe(false);
+
+        // The frame that shows it again lets Enter grant it.
+        await session.waitForPane(approvalShown, 10_000);
+        await session.sendKeys("Enter");
+        expect(await waitForCondition(() => existsSync(marker), 15_000)).toBe(true);
+      }, (home) => {
+        writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ sandbox: "none", permission_mode: "ask" }));
+        const folder = join(home, ".fx", "agents", "writer");
+        mkdirSync(folder, { recursive: true });
+        writeFileSync(join(folder, "profile.json"), JSON.stringify({
+          description: "Runs one command",
+          tools: ["shell"],
+          permission_mode: "ask",
+        }));
+      }, false, { FX_PERMISSION_MODE: "ask", FX_TRACE_SCOPES: "input,permission,host" });
+    },
+    TIMEOUT * 2,
+  );
+
+  test(
     "main's stop refuses a subagent's approval request, and its command never runs",
     async () => {
       let tracePath = "";
@@ -3289,6 +3347,9 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
         await until("main's first status", () => statuses.length === 1);
         await session.sendKeys("1");
         await until("the write", () => existsSync(join(workspace, "switch-wait.txt")));
+        // Wait for writer's turn to settle before main reads its second status;
+        // the file appears on disk while writer is still finishing its reply.
+        await session.waitForReplyAndTurnEnd("SWITCH_WRITER_DONE", 30_000);
         writeDone.release();
         await until("main's second status", () => statuses.length === 2, 60_000);
       }, writeSpikeWriter);
@@ -3703,7 +3764,7 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
           return text("main_done", "SWITCH_MAIN_DONE");
         }
         return text("main_tail", "SWITCH_MAIN_TAIL");
-      }, async (session) => {
+      }, async (session, { workspace }) => {
         await session.sendText("SWITCH_USER");
         // The ready task's report turn ends first: its note is kept, so the row
         // must be read from a later turn.
@@ -3716,6 +3777,9 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
         promptShows.release();
         await until("the row of the turn the wait began in", () => rows.start !== undefined, 60_000);
         await session.sendKeys("1");
+        // The writer's file shows fx took the answer, so main's status that
+        // follows reads a writer that works, not one that still waits.
+        await until("the writer's approved write", () => existsSync(join(workspace, "switch-row.txt")));
         answered.release();
         await until("main's status", () => rows.later !== undefined, 60_000);
         await session.waitForText("SWITCH_MAIN_SECOND_DONE", 30_000);
@@ -6667,11 +6731,12 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
           () => {
             const seen = traceText().slice(mark);
             return (
-              seen.includes("fork question ignored byte=0x4 reason=not_an_answer") &&
-              seen.includes("fork question ignored byte=0x9 reason=not_an_answer") &&
-              seen.includes("fork question ignored byte=0xb reason=not_an_answer") &&
-              seen.includes("fork question ignored byte=0xa reason=not_an_answer") &&
-              seen.includes("fork question ignored byte=0x7a reason=not_an_answer") &&
+              seen.includes("fork question ignored key=ctrl_d reason=not_an_answer") &&
+              seen.includes("fork question ignored key=tab reason=not_an_answer") &&
+              seen.includes("fork question ignored key=ctrl_k reason=not_an_answer") &&
+              seen.includes("fork question ignored key=ctrl_j reason=not_an_answer") &&
+              seen.includes("fork question ignored key=text reason=not_an_answer") &&
+              !seen.includes("ignored byte=") &&
               seen.includes("fork question ignored shortcut reason=not_an_answer")
             );
           },
@@ -6683,6 +6748,50 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
         await session.sendKeys("Escape");
         await session.waitForPane((pane) => pane.includes("session forked"), 30_000);
         await session.waitForPane((pane) => /^┃ SWITCH_USER fork before this\s*$/m.test(pane), 30_000);
+      });
+    },
+    TIMEOUT,
+  );
+
+  // A paste that stalled over /fork's question can end with an Esc byte in
+  // its end marker's delivery. The paste's hold covers that Esc after the
+  // escape timeout too, so it closes the question and forks nothing
+  // (vercel-labs/fx/181).
+  test(
+    "an Esc right after the late end marker of a paste that stalled over a /fork subagent question closes the question and forks nothing",
+    async () => {
+      await withEndedSubagents(async (session) => {
+        const toHex = (seq: string) => Array.from(Buffer.from(seq), (b) => b.toString(16).padStart(2, "0"));
+        await stopCut(session);
+        await showAgent(session, "main");
+        await session.waitForComposer(15_000);
+        await session.sendText("SWITCH_USER fork before this");
+        await session.waitForPane((pane) => pane.includes("ENDED_MAIN_FORK_POINT") && turnSettled(pane), 30_000);
+        await session.waitForComposer(15_000);
+        await session.sendText("/fork");
+        await session.waitForPane((pane) => pane.includes("enter fork"), 15_000);
+        // Up from the row below the newest prompt to that prompt (D119).
+        await session.sendKeys("Up");
+        await session.sendKeys("Enter");
+        await session.waitForPane((pane) => pane.includes("Bring 3 subagents into the fork?"), 15_000);
+
+        const mark = traceText().length;
+        await session.sendHexBytes(toHex("\x1b[200~part1"));
+        await until("the paste stalls", () => traceText().slice(mark).includes("paste dropped bytes=5 reason=stalled"), 10_000);
+        await session.sendHexBytes(toHex("tail1\x1b[201~\x1b"));
+        await until(
+          "the question closes under the paste's hold",
+          () => traceText().slice(mark).includes("fork question closed reason=decision_paste_open"),
+          10_000,
+        );
+        await until(
+          "the drop ends with its end marker's delivery",
+          () => traceText().slice(mark).includes("paste late input dropped bytes=5 reason=late_end_marker"),
+          10_000,
+        );
+        const pane = await session.waitForPane((pane) => !pane.includes("Bring 3 subagents into the fork?"), 5_000);
+        expect(pane).not.toContain("session forked");
+        expect(session.isAlive()).toBe(true);
       });
     },
     TIMEOUT,
@@ -7471,15 +7580,20 @@ describe.skipIf(!tmuxAvailable())("TUI subagent approvals go to main", () => {
           await session.waitForPane((pane) => pane.includes("SPIKE_E6_READY"), 20_000);
           await showAgent(session, "main");
           arrival.release();
-          await session.waitForText("The approval screen could not open", 30_000);
-          // The hook fails one screen, and the notice appears once.
-          const scrollback = await session.captureFullScrollback();
-          expect(scrollback.split("The approval screen could not open").length - 1).toBe(1);
-          // The subagent reads the reason and asks again. The person answers
-          // that second request with the key, and it is answered normally.
+          // The first approval screen fails, so the subagent reads the reason
+          // and asks again. Answer that second request first so the alternate
+          // screen closes back to main's normal screen before counting notices
+          // in scrollback.
           await session.waitForPane((pane) => pane.includes("spike-e6b.txt"), 30_000);
           await session.sendKeys("1");
           await until("the second write", () => existsSync(join(workspace, "spike-e6b.txt")));
+          // The worker takes the answer before the next frame closes the
+          // approval screen, and that screen has no scrollback to count in.
+          await until("main's normal screen", () => !alternateScreenOn(session));
+          // The hook fails one screen, and the notice appears once.
+          await session.waitForText("The approval screen could not open", 30_000);
+          const scrollback = await session.captureFullScrollback();
+          expect(scrollback.split("The approval screen could not open").length - 1).toBe(1);
           expect(readFileSync(join(workspace, "spike-e6b.txt"), "utf8")).toBe("SPIKE_WROTE\n");
           expect(childSawReason).toBe(true);
           expect(existsSync(join(workspace, "spike-e6.txt"))).toBe(false);

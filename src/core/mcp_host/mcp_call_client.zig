@@ -15,6 +15,13 @@
 //! `fx mcp call list SERVER`, `search QUERY`, and `help TOOL` print plain
 //! text about the tools that agent may use, so a command can find a tool and
 //! learn its arguments the same way.
+//!
+//! `fx session info` asks the same bridge, with the same token, what the
+//! command runs in: the chat and agent it acts for, its folder, this fx's
+//! version, and the operations and limits of its token (`runSessionInfo`).
+//! `fx session status TEXT` sets the command's status line, which the
+//! session shows on the command's row (`runSessionStatus`). Both exit by the
+//! same table (`exit`).
 const std = @import("std");
 const fmt_rt = @import("../shared/fmt_rt.zig");
 const builtin = @import("builtin");
@@ -334,6 +341,125 @@ pub fn run(arena: Allocator, io: std.Io, out: *Writer, err: *Writer, command: Co
         else => return commandEndedOrExited(err, e),
     };
     return printReply(arena, io, out, err, operation, reply);
+}
+
+/// Runs `fx session info`, `--json` when `json`, and returns the exit code.
+/// The bridge answers it at once, without a check or a wait for room
+/// (`src/core/tool_bridge/bridge.zig` `answerContext`).
+pub fn runSessionInfo(arena: Allocator, io: std.Io, out: *Writer, err: *Writer, json: bool) !u8 {
+    switch (try askSession(arena, io, err, .info)) {
+        .exit => |code| return code,
+        .answer => |bytes| {
+            if (json) try writeLine(out, bytes) else try writeInfoText(arena, out, bytes);
+            return exit.ok;
+        },
+    }
+}
+
+/// Runs `fx session status TEXT` and returns the exit code: the bridge shows
+/// `text`, cleaned, as the command's status line, and empty clears it. It
+/// prints nothing on success.
+pub fn runSessionStatus(arena: Allocator, io: std.Io, err: *Writer, text: []const u8) !u8 {
+    return switch (try askSession(arena, io, err, .{ .status = text })) {
+        .exit => |code| code,
+        .answer => exit.ok,
+    };
+}
+
+/// What a question to the live session came to: the bytes of an `ok`
+/// answer, or the exit code after `err` said why.
+const SessionAnswer = union(enum) { answer: []const u8, exit: u8 };
+
+/// Sends `operation`, a context request, as the command's token, for `fx
+/// session <op>`. Allocates in `arena`.
+fn askSession(arena: Allocator, io: std.Io, err: *Writer, operation: wire.Operation) !SessionAnswer {
+    const verb = @tagName(operation);
+    const socket_path = io_mod.getenv(wire.socket_env) orelse return .{ .exit = try sessionUnavailable(err, verb) };
+    const token = wire.parseToken(io_mod.getenv(wire.token_env) orelse "") orelse return .{ .exit = try sessionUnavailable(err, verb) };
+    const reply = call(arena, io, socket_path, token, operation) catch |e| switch (e) {
+        error.OutOfMemory => return e,
+        error.UnsupportedReply => return .{ .exit = try olderSession(err, verb) },
+        error.FxBusy => {
+            try err.print("fx session {s}: fx did not answer within ", .{verb});
+            try capability_mod.formatWait(capability_mod.roomWaitMs(), err);
+            try err.writeAll(": its queue of connections was full, or it stopped answering.\n");
+            return .{ .exit = exit.busy };
+        },
+        error.ConnectionLost, error.MalformedReply => {
+            try err.print("fx session {s}: the connection to fx was lost ({s}).\n", .{ verb, @errorName(e) });
+            return .{ .exit = exit.failed };
+        },
+        else => {
+            try err.print("fx session {s}: cannot reach fx ({s}). The command that asked has ended, or fx has exited.\n", .{ verb, @errorName(e) });
+            return .{ .exit = exit.unavailable };
+        },
+    };
+    switch (reply.header.status) {
+        .ok => return .{ .answer = reply.bytes },
+        .refused => {
+            // A session that does not know the op refuses it as malformed.
+            if (reply.header.reason == .malformed) return .{ .exit = try olderSession(err, verb) };
+            try err.print("fx session {s}: ", .{verb});
+            try writeTerminalSafeLine(arena, err, reply.bytes);
+            return .{ .exit = if (reply.header.reason == .busy) exit.busy else exit.unavailable };
+        },
+        .failed, .denied, .tool_error => {
+            try err.print("fx session {s}: ", .{verb});
+            try writeTerminalSafeLine(arena, err, reply.bytes);
+            return .{ .exit = exit.failed };
+        },
+    }
+}
+
+fn sessionUnavailable(err: *Writer, verb: []const u8) !u8 {
+    try err.print("fx session {s}: no live fx session to ask. It works only in a command that fx's shell tool runs, until that command ends.\n", .{verb});
+    return exit.unavailable;
+}
+
+fn olderSession(err: *Writer, verb: []const u8) !u8 {
+    try err.print("fx session {s}: the running fx session is older and cannot answer {s}. Run the fx that started the session, or restart the session with this one.\n", .{ verb, verb });
+    return exit.unavailable;
+}
+
+/// `info`'s answer as one `key: value` line per field, in the bridge's order:
+/// a list joined by commas, an object as `key=value` pairs, and null as
+/// `none`. Text that is not a JSON object shows as it is, made safe.
+fn writeInfoText(arena: Allocator, out: *Writer, bytes: []const u8) !void {
+    const value = std.json.parseFromSliceLeaky(std.json.Value, arena, bytes, .{}) catch return writeTerminalSafeLine(arena, out, bytes);
+    if (value != .object) return writeTerminalSafeLine(arena, out, bytes);
+    var it = value.object.iterator();
+    while (it.next()) |entry| {
+        try out.print("{f}: ", .{text_utils.terminalSafe(entry.key_ptr.*)});
+        switch (entry.value_ptr.*) {
+            .array => |items| for (items.items, 0..) |item, index| {
+                if (index > 0) try out.writeAll(", ");
+                try writeInfoScalar(out, item);
+            },
+            .object => |fields| {
+                var fields_it = fields.iterator();
+                var first = true;
+                while (fields_it.next()) |field| : (first = false) {
+                    if (!first) try out.writeAll(", ");
+                    try out.print("{f}=", .{text_utils.terminalSafe(field.key_ptr.*)});
+                    try writeInfoScalar(out, field.value_ptr.*);
+                }
+            },
+            else => |scalar| try writeInfoScalar(out, scalar),
+        }
+        try out.writeByte('\n');
+    }
+}
+
+fn writeInfoScalar(out: *Writer, value: std.json.Value) !void {
+    switch (value) {
+        .null => try out.writeAll("none"),
+        .string => |text| try out.print("{f}", .{text_utils.terminalSafe(text)}),
+        .integer => |n| try out.print("{d}", .{n}),
+        .bool => |b| try out.writeAll(if (b) "true" else "false"),
+        .float => |f| try out.print("{d}", .{f}),
+        .number_string => |text| try out.print("{f}", .{text_utils.terminalSafe(text)}),
+        .array, .object => try out.writeAll("..."),
+    }
 }
 
 /// Shows the bridge's reply: the data on `out`, anything else on `err`.

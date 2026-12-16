@@ -230,10 +230,6 @@ pub const Clipboard = struct {
         ?*anyopaque,
         std.mem.Allocator,
     ) ClipboardError!?[]u8 = read_text_unavailable,
-    /// Whether `copy` starts a child and waits for it, as the native
-    /// clipboard does on macOS and Linux. Only such a copy is the input
-    /// loop's listed wait (`input_loop_guard.KnownWait`).
-    starts_child: bool = false,
 
     /// Borrows `text` for this call. The caller retains ownership. Returns
     /// `false` when the host has no clipboard implementation.
@@ -254,7 +250,9 @@ pub const Clipboard = struct {
         return self.copy_file_fn(self.context, alloc, path);
     }
 
-    /// Returns the clipboard text, owned by the caller. Returns null when the host
+    /// Returns the clipboard text, owned by the caller, who frees it with
+    /// `secret.zeroAndFree`: it may be a key the person copied (`RULES.md`
+    /// R4.8). Returns null when the host
     /// has no clipboard reader, or when the read worked and found no text (the
     /// native host maps xclip's "target STRING not available" to this). A failed
     /// read returns an error instead, so it is never taken for an empty clipboard.

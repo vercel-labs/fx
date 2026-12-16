@@ -217,7 +217,7 @@ pub const Runtime = struct {
         request: web_search_contract.Request,
         cancel_flag: *std.atomic.Value(bool),
     ) !ExecutionOutput {
-        return self.executeWithProgress(alloc, request, cancel_flag, .{}, null, null);
+        return self.executeWithProgress(alloc, request, cancel_flag, .{}, null, null, 0);
     }
 
     pub fn executeWithProgress(
@@ -228,6 +228,8 @@ pub const Runtime = struct {
         gateway_routing: model_capabilities.GatewayRouting,
         on_progress: ?web_search_contract.ProgressFn,
         progress_ctx: ?*anyopaque,
+        /// The chat the search belongs to, for its trace record (`diagnostics.openChat`).
+        trace_chat: u64,
     ) !ExecutionOutput {
         const started_at_ms = self.clock.now();
         var inputs = try self.inputsSnapshot(alloc);
@@ -270,7 +272,7 @@ pub const Runtime = struct {
         const transport_started_at_ms = self.clock.now();
         var response = self.executeProvider(alloc, inputs.borrowed(), request, on_progress, progress_ctx) catch |err| {
             if (shouldRecordFailedNetworkCall(err)) {
-                recordNetworkCall(inputs.worker_model, transport_started_at_ms, self.clock.now(), 0, null, null, @errorName(err));
+                recordNetworkCall(trace_chat, inputs.worker_model, transport_started_at_ms, self.clock.now(), 0, null, null, @errorName(err));
             }
             return err;
         };
@@ -279,7 +281,7 @@ pub const Runtime = struct {
         const transport_finished_at_ms = self.clock.now();
         const usage = response.usage;
         const web_search_requests = if (usage) |value| value.web_search_requests else 0;
-        recordNetworkCall(inputs.worker_model, transport_started_at_ms, transport_finished_at_ms, @backingInt(std.http.Status.ok), usage, response.stop_reason, "");
+        recordNetworkCall(trace_chat, inputs.worker_model, transport_started_at_ms, transport_finished_at_ms, @backingInt(std.http.Status.ok), usage, response.stop_reason, "");
         const results = response.takeContent();
         const duration_ms = elapsedMs(started_at_ms, self.clock.now());
         debug_trace.logf("web_search", "complete backend={s} model={s} duration_ms={d} requests={d} stop_reason={s}", .{
@@ -297,7 +299,7 @@ pub const Runtime = struct {
                 .duration_ms = duration_ms,
                 .web_search_requests = web_search_requests,
             },
-            .inner_usage = usage,
+            .inner_usage = if (usage) |value| value.toolUsage() else null,
         };
     }
 
@@ -375,6 +377,7 @@ fn executeForDispatch(
         ctx.gateway_routing,
         if (ctx.on_web_search_progress != null) ProgressForwarder.onProgress else null,
         if (ctx.on_web_search_progress != null) @ptrCast(&progress_forwarder) else null,
+        ctx.trace_chat,
     );
 }
 
@@ -388,23 +391,26 @@ fn elapsedMs(started_at_ms: i64, finished_at_ms: i64) u64 {
 }
 
 fn recordNetworkCall(
+    chat: u64,
     model: []const u8,
     started_at_ms: i64,
     finished_at_ms: i64,
     status: u16,
-    usage: ?types.ToolUsage,
+    usage: ?web_search_contract.ProviderUsage,
     stop_reason: ?[]const u8,
     error_name: []const u8,
 ) void {
+    const reported: web_search_contract.ProviderUsage = usage orelse .{};
     var call: diagnostics.NetworkCall = .{
         .kind = .web_search,
+        .chat = chat,
         .started_at_ms = started_at_ms,
         .duration_ms = clampU64ToU32(elapsedMs(started_at_ms, finished_at_ms)),
         .status = status,
-        .input_tokens = if (usage) |value| clampU64ToU32(value.input_tokens) else 0,
-        .output_tokens = if (usage) |value| clampU64ToU32(value.output_tokens) else 0,
+        .input_tokens = if (reported.input_tokens) |tokens| clampU64ToU32(tokens) else null,
+        .output_tokens = if (reported.output_tokens) |tokens| clampU64ToU32(tokens) else null,
         .is_web_search = true,
-        .web_search_requests = if (usage) |value| value.web_search_requests else 0,
+        .web_search_requests = reported.web_search_requests,
     };
     call.setModel(model);
     if (stop_reason) |reason| call.setTerminalStopReason(reason);
@@ -781,6 +787,36 @@ test "runtime normalizes source usage and terminal incomplete state" {
     defer incomplete.deinit(alloc);
     try std.testing.expect(incomplete.output.incomplete);
     try std.testing.expectEqualStrings("max_tokens", incomplete.output.results[1].terminal_incomplete.stop_reason);
+}
+
+test "a web search reply without token counts leaves them out of its trace call" {
+    const alloc = std.testing.allocator;
+    diagnostics.resetForTest();
+    defer diagnostics.resetForTest();
+    var cancel_flag = std.atomic.Value(bool).init(false);
+    const input = web_search_contract.Request{ .query = "latest Zig release" };
+
+    var unreported_fake = FakeProvider{ .response_kind = .incomplete };
+    var unreported_runtime = fakeRuntime(&unreported_fake);
+    var unreported = try unreported_runtime.execute(alloc, input, &cancel_flag);
+    defer unreported.deinit(alloc);
+
+    var reported_fake = FakeProvider{ .response_kind = .source };
+    var reported_runtime = fakeRuntime(&reported_fake);
+    var reported = try reported_runtime.execute(alloc, input, &cancel_flag);
+    defer reported.deinit(alloc);
+
+    var calls: [diagnostics.network_ring_capacity]diagnostics.NetworkCall = undefined;
+    try std.testing.expectEqual(@as(usize, 2), diagnostics.snapshotNetworkCalls(&calls));
+    try std.testing.expectEqual(@as(?u32, null), calls[0].input_tokens);
+    try std.testing.expectEqual(@as(?u32, null), calls[0].output_tokens);
+    try std.testing.expectEqual(@as(u32, 1), calls[0].web_search_requests);
+    try std.testing.expectEqual(@as(?u32, 12), calls[1].input_tokens);
+    try std.testing.expectEqual(@as(?u32, 34), calls[1].output_tokens);
+
+    // The tool's usage report, which libfx hooks show, still counts them as zero.
+    try std.testing.expectEqual(@as(u64, 0), unreported.inner_usage.?.input_tokens);
+    try std.testing.expectEqual(@as(u32, 1), unreported.inner_usage.?.web_search_requests);
 }
 
 test "runtime preserves ordered commentary search errors sources and terminal incomplete state" {

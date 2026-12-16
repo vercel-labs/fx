@@ -30,6 +30,12 @@
 (* lent over the picker: either closes the picker and drops its open      *)
 (* first, and this hidden instance is never polled, so an open abandoned  *)
 (* there holds the theme only while its finalize runs.                    *)
+(* Closing this instance (the agents list, or /close) drops its open the  *)
+(* same way and hands a task that still runs to the process's handed-off  *)
+(* tasks, which the input loop frees once it ended. A finalize there still *)
+(* holds the theme, and the exit frees the themes the session kept only   *)
+(* while no finalize runs, since past its handover the exit leaves a      *)
+(* running task to the ending process.                                    *)
 (*                                                                         *)
 (* In design-b the worker's read first peeks the folder the session last  *)
 (* worked in, without its lock. When that folder is another one that      *)
@@ -87,7 +93,9 @@ CONSTANTS
     BugAskWhileHeld,        \* the read skips the busy check and asks about a session another fx holds
     BugLaunchSkipsQuestion, \* a launch opens its session here though a listing shows its row
     BugForkTakesSourceLock, \* the fork's read takes the lock of the session it copies
-    BugForkSkipsQuestion    \* the fork of a session of another folder opens here without asking
+    BugForkSkipsQuestion,   \* the fork of a session of another folder opens here without asking
+    BugHandOffDropsHold,    \* a closed instance's handed-off finalize no longer holds the theme
+    BugReleaseUnderWorker   \* the exit frees the kept themes while a finalize still runs
 
 ASSUME Elsewhere \subseteq Rows /\ LaunchAt \subseteq Rows
 
@@ -127,15 +135,18 @@ VARIABLES
                  \* agents, or run `fx --resume <id>` in that folder; None if not
     launch,      \* a launch that names LaunchRow: "none", "waiting" for a listing,
                  \* or the listing's outcome, "shown" or "unshown"
-    fellBack     \* requests a launch opened here because no listing showed its row
+    fellBack,    \* requests a launch opened here because no listing showed its row
+    closed,      \* this instance closed: its running task went to the handed-off tasks
+    themesFreed  \* the exit freed the themes the session kept (`releaseAppliedThemes`)
 
 vars == <<ui, phase, req, reqRow, nextReq, task, pending, owner, locks, cancelled,
           installed, oldOpen, pickerOpen, quitting, exited, sel, failMark,
           workerRace, oldTold, shellFreed, hidden, card,
-          othersBusy, othersHold, moved, here, restart, refused, launch, fellBack>>
+          othersBusy, othersHold, moved, here, restart, refused, launch, fellBack,
+          closed, themesFreed>>
 
 \* Variables only the new actions change, for the old actions' UNCHANGED.
-extra == <<sel, failMark, workerRace, oldTold, shellFreed, hidden, card>>
+extra == <<sel, failMark, workerRace, oldTold, shellFreed, hidden, card, closed, themesFreed>>
 \* Variables of the folder question and the launch, for the actions that leave them alone.
 folder == <<othersBusy, othersHold, moved, here, restart, refused, launch, fellBack>>
 \* The same but the refusal mark, which dropping a question clears.
@@ -180,6 +191,8 @@ TypeOK ==
     /\ refused \in Sessions \cup {None}
     /\ launch \in {"none", "waiting", "shown", "unshown"}
     /\ fellBack \subseteq Reqs
+    /\ closed \in BOOLEAN
+    /\ themesFreed \in BOOLEAN
 
 Init ==
     /\ ui = "free"
@@ -213,6 +226,8 @@ Init ==
     \* Only design-b asks, so only there does a launch open the picker.
     /\ launch \in IF Mode = "design-b" /\ LaunchAt # {} THEN {"none", "waiting"} ELSE {"none"}
     /\ fellBack = {}
+    /\ closed = FALSE
+    /\ themesFreed = FALSE
 
 KeysTaken == ui = "free" /\ ~exited /\ ~quitting /\ ~hidden /\ ~card
 
@@ -252,7 +267,7 @@ Enter ==
                  /\ phase' = "reading"
                  /\ Begin(r)
     /\ UNCHANGED <<owner, locks, cancelled, installed, oldOpen, pickerOpen, quitting, exited>>
-    /\ UNCHANGED <<sel, workerRace, oldTold, shellFreed, hidden, card>>
+    /\ UNCHANGED <<sel, workerRace, oldTold, shellFreed, hidden, card, closed, themesFreed>>
     /\ UNCHANGED folder
 
 (* Today's synchronous open, step by step on the UI thread. *)
@@ -373,7 +388,8 @@ WorkerNotice ==
               /\ oldTold' = (oldTold \/ installed = 0)
          ELSE UNCHANGED <<workerRace, oldTold>>
     /\ UNCHANGED <<ui, phase, req, reqRow, nextReq, pending, owner, locks, cancelled, installed,
-                   oldOpen, pickerOpen, quitting, exited, sel, failMark, shellFreed, hidden, card>>
+                   oldOpen, pickerOpen, quitting, exited, sel, failMark, shellFreed, hidden, card,
+                   closed, themesFreed>>
     /\ UNCHANGED folder
 
 (* design-a's replay on the worker. *)
@@ -478,7 +494,7 @@ PollTask ==
                                ELSE UNCHANGED <<oldOpen, pickerOpen>>
                           /\ UNCHANGED <<pending, installed>>
     /\ UNCHANGED <<ui, reqRow, nextReq, cancelled, quitting, exited>>
-    /\ UNCHANGED <<sel, workerRace, oldTold, shellFreed, hidden, card>>
+    /\ UNCHANGED <<sel, workerRace, oldTold, shellFreed, hidden, card, closed, themesFreed>>
     /\ UNCHANGED folder
 
 (* design-b: the UI replays a slice, and after the last one hands the    *)
@@ -531,7 +547,7 @@ Move ==
          THEN DropOpen
          ELSE UNCHANGED <<phase, req, task, pending, owner, locks, cancelled, refused>>
     /\ UNCHANGED <<ui, reqRow, nextReq, installed, oldOpen, pickerOpen, quitting, exited,
-                   workerRace, oldTold, shellFreed, hidden, card>>
+                   workerRace, oldTold, shellFreed, hidden, card, closed, themesFreed>>
     /\ UNCHANGED kept
 
 (* Esc while a row opens: cancel it, keep the picker. *)
@@ -573,7 +589,7 @@ Fork ==
        /\ Begin(r)
     /\ failMark' = NoMark
     /\ UNCHANGED <<ui, owner, locks, cancelled, installed, oldOpen, pickerOpen, quitting, exited>>
-    /\ UNCHANGED <<sel, workerRace, oldTold, shellFreed, hidden, card>>
+    /\ UNCHANGED <<sel, workerRace, oldTold, shellFreed, hidden, card, closed, themesFreed>>
     /\ UNCHANGED folder
 
 (* The folder question: the session last worked in another folder that  *)
@@ -681,15 +697,17 @@ Quit ==
     /\ UNCHANGED extra
     /\ UNCHANGED kept
 
-(* Teardown frees the screen once the worker ended: `finalizePersistence` *)
-(* joins the picker's open before `App.deinit` frees the shell.           *)
+(* Teardown frees the screen once the worker ended. The persistence's end *)
+(* hands a running open off (`handed_off`), and `App.deinit` awaits the   *)
+(* handed-off tasks (`awaitHandedOffTasks`) before it frees the shell.    *)
 FreeShell ==
     /\ quitting
     /\ ~shellFreed
     /\ (task.stage = "none" \/ task.done \/ BugShellFreedBeforeJoin)
     /\ shellFreed' = TRUE
     /\ UNCHANGED <<ui, phase, req, reqRow, nextReq, task, pending, owner, locks, cancelled,
-                   installed, oldOpen, pickerOpen, quitting, exited, sel, failMark, workerRace, oldTold, hidden, card>>
+                   installed, oldOpen, pickerOpen, quitting, exited, sel, failMark, workerRace, oldTold, hidden, card,
+                   closed, themesFreed>>
     /\ UNCHANGED folder
 
 Exit ==
@@ -705,23 +723,76 @@ Exit ==
     /\ UNCHANGED extra
     /\ UNCHANGED folder
 
-(* The terminal reports a new theme. It waits while the UI replays, or the *)
-(* worker finalizes, a transcript in the current theme                    *)
-(* (`SessionPickerOpen.holdsTheme`). Under BugThemeDuringFinalize it lands *)
-(* at once, as the finalize reads the theme.                              *)
+(* The terminal reports a new theme, or `/theme` or another surface       *)
+(* chooses one. It waits while the UI replays, or the worker finalizes, a *)
+(* transcript in the current theme (`SessionPickerOpen.holdsTheme`);      *)
+(* `/theme` keeps its choice until then. Under BugThemeDuringFinalize it  *)
+(* lands at once, as the finalize reads the theme.                        *)
 ThemeHeld ==
     \/ phase \in {"replaying", "finalizing"}
     \/ /\ task.stage \in {"replay", "finalize"}
        \* An abandoned open never installs: once its worker ended, nothing
        \* reads the theme for it.
        /\ (BugHoldUntilPolled \/ ~(task.abandoned /\ task.done))
+       \* A closed instance's task is with the handed-off tasks, which the
+       \* hold reads too (`handedOffHoldsTheme`).
+       /\ ~(closed /\ BugHandOffDropsHold)
 ThemeChange ==
     /\ ui = "free"
     /\ ~exited
     /\ (~ThemeHeld \/ BugThemeDuringFinalize)
     /\ workerRace' = (workerRace \/ (task.stage = "finalize" /\ ~task.done))
     /\ UNCHANGED <<ui, phase, req, reqRow, nextReq, task, pending, owner, locks, cancelled,
-                   installed, oldOpen, pickerOpen, quitting, exited, sel, failMark, oldTold, shellFreed, hidden, card>>
+                   installed, oldOpen, pickerOpen, quitting, exited, sel, failMark, oldTold, shellFreed, hidden, card,
+                   closed, themesFreed>>
+    /\ UNCHANGED folder
+
+(* The exit's end frees the themes the session kept                      *)
+(* (`releaseAppliedThemes`), which rewrites the theme a finalize reads.   *)
+(* Past the handover the exit leaves a running task to the ending process, *)
+(* so while the hold stands it leaves the themes too. Under               *)
+(* BugReleaseUnderWorker it frees them anyway.                            *)
+ReleaseThemes ==
+    /\ quitting
+    /\ ~exited
+    /\ ~themesFreed
+    /\ (~ThemeHeld \/ BugReleaseUnderWorker)
+    /\ themesFreed' = TRUE
+    /\ workerRace' = (workerRace \/ (task.stage = "finalize" /\ ~task.done))
+    /\ UNCHANGED <<ui, phase, req, reqRow, nextReq, task, pending, owner, locks, cancelled,
+                   installed, oldOpen, pickerOpen, quitting, exited, sel, failMark, oldTold, shellFreed, hidden, card,
+                   closed>>
+    /\ UNCHANGED folder
+
+(* The person closes this instance, from the agents list or with /close, *)
+(* shown or hidden. Its persistence's end drops the open as Esc does and  *)
+(* hands a task that still runs to the handed-off tasks                   *)
+(* (`SessionPickerOpen.deinit`). The instance never shows again.          *)
+CloseInstance ==
+    /\ ui = "free" /\ ~exited /\ ~quitting
+    /\ ~closed
+    /\ closed' = TRUE
+    /\ hidden' = TRUE
+    /\ card' = FALSE
+    /\ pickerOpen' = FALSE
+    /\ IF phase # "idle"
+         THEN DropOpen
+         ELSE UNCHANGED <<cancelled, phase, req, pending, task, owner, locks, refused>>
+    /\ UNCHANGED <<ui, reqRow, nextReq, installed, oldOpen, quitting, exited, sel, failMark, workerRace, oldTold, shellFreed,
+                   themesFreed>>
+    /\ UNCHANGED kept
+
+(* The input loop of the instance that shows frees a handed-off task once *)
+(* it ended (`reapHandedOffTasks`), and the result it still held.         *)
+ReapHandedOff ==
+    /\ closed
+    /\ ~exited
+    /\ task.stage # "none"
+    /\ task.done
+    /\ (IF owner[task.req] = "worker" THEN Free(task.req) ELSE UNCHANGED <<owner, locks>>)
+    /\ task' = NoTask
+    /\ UNCHANGED <<ui, phase, req, reqRow, nextReq, pending, cancelled, installed, oldOpen, pickerOpen, quitting, exited>>
+    /\ UNCHANGED extra
     /\ UNCHANGED folder
 
 (* The person shows another instance, and later this one again. Leaving  *)
@@ -736,7 +807,8 @@ LeaveScreen(keeps) ==
                    THEN DropOpen
                    ELSE UNCHANGED <<cancelled, phase, req, pending, task, owner, locks, refused>>
          ELSE UNCHANGED <<pickerOpen, cancelled, phase, req, pending, task, owner, locks, refused>>
-    /\ UNCHANGED <<ui, reqRow, nextReq, installed, oldOpen, quitting, exited, sel, failMark, workerRace, oldTold, shellFreed>>
+    /\ UNCHANGED <<ui, reqRow, nextReq, installed, oldOpen, quitting, exited, sel, failMark, workerRace, oldTold, shellFreed,
+                   closed, themesFreed>>
     /\ UNCHANGED kept
 
 (* Ctrl+X opens the agents list over whatever shows, the picker too, and *)
@@ -753,7 +825,8 @@ LendCard ==
     /\ ~card
     /\ card' = TRUE
     /\ UNCHANGED <<ui, phase, req, reqRow, nextReq, task, pending, owner, locks, cancelled,
-                   installed, oldOpen, pickerOpen, quitting, exited, sel, failMark, workerRace, oldTold, shellFreed, hidden>>
+                   installed, oldOpen, pickerOpen, quitting, exited, sel, failMark, workerRace, oldTold, shellFreed, hidden,
+                   closed, themesFreed>>
     /\ UNCHANGED folder
 
 (* Retry, Cancel, or Stop on the card: the card goes, the picker stays.  *)
@@ -762,7 +835,8 @@ AnswerCard ==
     /\ card
     /\ card' = FALSE
     /\ UNCHANGED <<ui, phase, req, reqRow, nextReq, task, pending, owner, locks, cancelled,
-                   installed, oldOpen, pickerOpen, quitting, exited, sel, failMark, workerRace, oldTold, shellFreed, hidden>>
+                   installed, oldOpen, pickerOpen, quitting, exited, sel, failMark, workerRace, oldTold, shellFreed, hidden,
+                   closed, themesFreed>>
     /\ UNCHANGED folder
 
 (* "Open <name>'s screen" on the card shows the subagent. *)
@@ -785,15 +859,19 @@ FooterTaken ==
     /\ IF phase # "idle" /\ ~BugFooterKeepsOpen
          THEN DropOpen
          ELSE UNCHANGED <<cancelled, phase, req, pending, task, owner, locks, refused>>
-    /\ UNCHANGED <<ui, reqRow, nextReq, installed, oldOpen, quitting, exited, sel, failMark, workerRace, oldTold, shellFreed, hidden, card>>
+    /\ UNCHANGED <<ui, reqRow, nextReq, installed, oldOpen, quitting, exited, sel, failMark, workerRace, oldTold, shellFreed, hidden, card,
+                   closed, themesFreed>>
     /\ UNCHANGED kept
 
 SwitchBack ==
     /\ ~exited
     /\ hidden
+    \* A closed instance never shows again.
+    /\ ~closed
     /\ hidden' = FALSE
     /\ UNCHANGED <<ui, phase, req, reqRow, nextReq, task, pending, owner, locks, cancelled,
-                   installed, oldOpen, pickerOpen, quitting, exited, sel, failMark, workerRace, oldTold, shellFreed, card>>
+                   installed, oldOpen, pickerOpen, quitting, exited, sel, failMark, workerRace, oldTold, shellFreed, card,
+                   closed, themesFreed>>
     /\ UNCHANGED folder
 
 (* The launch's listing lands: it shows LaunchRow, or it cannot, such as  *)
@@ -835,7 +913,7 @@ LaunchOpensRow ==
     /\ sel' = LaunchRow
     /\ failMark' = NoMark
     /\ UNCHANGED <<ui, owner, locks, cancelled, installed, oldOpen, pickerOpen, quitting, exited, fellBack>>
-    /\ UNCHANGED <<workerRace, oldTold, shellFreed, hidden, card>>
+    /\ UNCHANGED <<workerRace, oldTold, shellFreed, hidden, card, closed, themesFreed>>
     /\ UNCHANGED <<othersBusy, othersHold, moved, here, restart, refused>>
 
 (* No listing can show the row: the launch opens the session here, with  *)
@@ -861,7 +939,8 @@ Next ==
     \/ CancelOpen \/ ClosePicker
     \/ AnswerBack \/ AnswerHere \/ AnswerGo \/ BusyChange \/ OtherFxChange
     \/ ThemeChange
-    \/ Quit \/ FreeShell \/ Exit
+    \/ CloseInstance \/ ReapHandedOff
+    \/ Quit \/ FreeShell \/ ReleaseThemes \/ Exit
 
 Spec == Init /\ [][Next]_vars
 
@@ -875,6 +954,7 @@ FairSpec ==
     /\ WF_vars(CurrentOpen) /\ WF_vars(CurrentInstall)
     /\ WF_vars(WorkerRead) /\ WF_vars(WorkerReplay) /\ WF_vars(WorkerFinalize)
     /\ WF_vars(PollTask) /\ WF_vars(ReplayLast) /\ WF_vars(FreeShell) /\ WF_vars(Exit)
+    /\ WF_vars(ReapHandedOff)
 
 -----------------------------------------------------------------------------
 (* Rules. *)

@@ -5,6 +5,8 @@
     ir_size.py --libllvm <libLLVM.dylib> sparse-constants <in.bc> <out.bc>
     ir_size.py --libllvm <libLLVM.dylib> overlay-constants <in.bc> <out.bc>
     ir_size.py --libllvm <libLLVM.dylib> overlay-pointer-constants <in.bc> <out.bc>
+    ir_size.py --libllvm <libLLVM.dylib> zero-fill-globals <in.bc> <out.bc>
+    ir_size.py --libllvm <libLLVM.dylib> compact-error-names <in.bc> <out.bc>
     ir_size.py --libllvm <libLLVM.dylib> expand-constant-exprs <in.bc> <out.bc>
     ir_size.py --libllvm <libLLVM.dylib> swap-compares <in.bc> <out.bc>
     ir_size.py --libllvm <libLLVM.dylib> widen-constants <in.bc> <out.bc>
@@ -15,9 +17,10 @@
     ir_size.py --libllvm <libLLVM.dylib> opt-size <in.bc> <out.bc> --functions <names.txt>
     ir_size.py --libllvm <libLLVM.dylib> name-functions <in.bc> <out.bc>
     ir_size.py --libllvm <libLLVM.dylib> tail-merge-strings <in.bc> <out.bc>
-    ir_size.py --libllvm <libLLVM.dylib> cold-memops [--min-bytes N] <in.bc> <out.bc>
+    ir_size.py --libllvm <libLLVM.dylib> cold-memops [--min-bytes N] [--fixed-helpers] [--max-helper-bytes N] [--min-helper-uses N] <in.bc> <out.bc>
     ir_size.py --libllvm <libLLVM.dylib> compress-cold-rodata [--exclude-functions <names.txt>] [--max-chunk-bytes N] <in.bc> <out.bc>
     ir_size.py --libllvm <libLLVM.dylib> cold-arm64-scheduling [--exclude-functions <names.txt>] <in.bc> <out.bc>
+    ir_size.py --libllvm <libLLVM.dylib> zeroext-i16 <in.bc> <out.bc>
 
 outline-helpers marks small shared std helpers as noinline: the allocator's
 slice free, remap, and aligned allocation, the writer's write, writeAll,
@@ -495,6 +498,13 @@ class Llvm:
         self.SetFunctionCallConv = f("LLVMSetFunctionCallConv", None, P, C.c_uint)
         self.SetInstructionCallConv = f("LLVMSetInstructionCallConv", None, P, C.c_uint)
         self.BuildRetVoid = f("LLVMBuildRetVoid", P, P)
+
+    def bind_zeroext_i16(self) -> None:
+        # Missing optional-pass symbols must not prevent earlier passes from running.
+        self.TailCallKind = self._fn("LLVMGetTailCallKind", C.c_uint, P)
+        self.NumOperandBundles = self._fn("LLVMGetNumOperandBundles", C.c_uint, P)
+        self.CalledFunctionType = self._fn("LLVMGetCalledFunctionType", P, P)
+        self.InstructionCallConv = self._fn("LLVMGetInstructionCallConv", C.c_uint, P)
 
     def _fn(self, name, res, *args):
         # A library that is not libLLVM, or an LLVM without this function,
@@ -2935,6 +2945,82 @@ def cold_arm64_scheduling(
     }
 
 
+FAST_CALL_CONV = 8
+MUST_TAIL = 2
+RETURN_INDEX = 0
+
+
+def _speed_optimized(llvm: Llvm, fn, size: tuple[int, ...]) -> bool:
+    # As in ir_cold_pre_minsize.inspect: neither size attribute means hot.
+    return not any(llvm.GetEnumAttrAt(fn, FUNCTION_INDEX, attr) for attr in size)
+
+
+def _can_zeroextend_call(
+    llvm: Llvm, fn, call, incompatible: tuple[int, ...], size: tuple[int, ...]
+) -> bool:
+    if not llvm.IsACallInst(call) or llvm.CalledValue(call) != fn:
+        return False
+    if llvm.InstructionCallConv(call) != FAST_CALL_CONV or llvm.CalledFunctionType(call) != llvm.GlobalValueType(fn):
+        return False
+    if llvm.TailCallKind(call) == MUST_TAIL or llvm.NumOperandBundles(call):
+        return False
+    if any(llvm.CallSiteEnumAttr(call, RETURN_INDEX, attr) for attr in incompatible):
+        return False
+    # A direct call can also pass the same function as a pointer argument.
+    if any(llvm.GetOperand(call, i) == fn for i in range(llvm.NumArgOperands(call))):
+        return False
+    caller = llvm.BlockParent(llvm.InstParent(call))
+    return not _speed_optimized(llvm, caller, size)
+
+
+def _zeroext_calls(
+    llvm: Llvm, fn, i16, incompatible: tuple[int, ...], naked: int, size: tuple[int, ...]
+) -> list:
+    if llvm.IsDeclaration(fn) or llvm.GetLinkage(fn) not in (INTERNAL_LINKAGE, PRIVATE_LINKAGE):
+        return []
+    if llvm.FunctionCallConv(fn) != FAST_CALL_CONV or llvm.GetReturnType(llvm.GlobalValueType(fn)) != i16:
+        return []
+    if (
+        _speed_optimized(llvm, fn, size)
+        or llvm.GetEnumAttrAt(fn, FUNCTION_INDEX, naked)
+        or any(llvm.GetEnumAttrAt(fn, RETURN_INDEX, attr) for attr in incompatible)
+    ):
+        return []
+    calls = _users(llvm, fn)
+    if not calls or not all(_can_zeroextend_call(llvm, fn, call, incompatible, size) for call in calls):
+        return []
+    # The caller's return ABI must also match a musttail call it makes.
+    if any(llvm.IsACallInst(inst) and llvm.TailCallKind(inst) == MUST_TAIL for inst in _instructions(llvm, fn)):
+        return []
+    return calls
+
+
+def zeroext_i16(llvm: Llvm, source: pathlib.Path, output: pathlib.Path) -> dict:
+    """Let arm64 callers branch on the register without first masking off high bits."""
+    llvm.bind_zeroext_i16()
+    ctx, mod = llvm.load(source)
+    i16 = llvm.Int16Ty(ctx)
+    incompatible = tuple(llvm.kind(name) for name in ("signext", "noext", "inreg", "zeroext"))
+    naked = llvm.kind("naked")
+    size = tuple(llvm.kind(name) for name in ("minsize", "optsize"))
+    if not all((*incompatible, naked, *size)):
+        raise PassError("LLVM does not recognize the i16 return or function size attributes")
+    attr = llvm.CreateEnumAttr(ctx, llvm.kind("zeroext"), 0)
+    changed_functions = changed_calls = 0
+    fn = llvm.FirstFunction(mod)
+    while fn:
+        calls = _zeroext_calls(llvm, fn, i16, incompatible, naked, size)
+        if calls:
+            llvm.AddAttr(fn, RETURN_INDEX, attr)
+            for call in calls:
+                llvm.AddCallSiteAttr(call, RETURN_INDEX, attr)
+            changed_functions += 1
+            changed_calls += len(calls)
+        fn = llvm.NextFunction(fn)
+    llvm.save(mod, output)
+    return {"pass": "zeroext-i16", "functions": changed_functions, "calls": changed_calls}
+
+
 def cold_memops(
     llvm: Llvm,
     source: pathlib.Path,
@@ -4830,6 +4916,7 @@ def main(argv: list[str] | None = None) -> int:
             "cold-memops",
             "compress-cold-rodata",
             "cold-arm64-scheduling",
+            "zeroext-i16",
         ),
     )
     parser.add_argument("source", type=pathlib.Path)
@@ -4918,6 +5005,7 @@ def main(argv: list[str] | None = None) -> int:
                 "minsize-functions": minsize_functions,
                 "name-functions": name_functions,
                 "tail-merge-strings": tail_merge_strings,
+                "zeroext-i16": zeroext_i16,
             }[args.command]
             summary = run(llvm, args.source, args.output)
     except (OSError, PassError) as error:

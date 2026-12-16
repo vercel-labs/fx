@@ -47,6 +47,9 @@
 \*              but the screen then shows the history at the catch-up point,
 \*              not the live view.
 \*   "main"     the older resume: the whole gap in one frame.
+\*   "keys_wait_one_slice" the design before KeyBeforeSlices: fx reads the
+\*              keys between frames, so a key waits for the frame that ran
+\*              when it came, slice and all.
 \*   "mutant_count_written"       counts every written row as published.
 \*   "mutant_start_below_top"     starts the slice one row below fx's first row.
 \*   "mutant_publish_mutable"     publishes live rows that are not final.
@@ -99,6 +102,8 @@
 \*   "mutant_prepare_all"         every frame prepares the whole flow.
 \*   "mutant_slice_ignores_keys"  while rows are owed, frames run back to back
 \*                                without reading the keys between them.
+\*   "mutant_key_frame_slices"    a frame stops for a key that waits, but the
+\*                                frame that shows the key writes a slice.
 \*   "mutant_rewrite_drops_owed"  a source rewrite while a cut frame's receipt
 \*                                owes rows gives the stable anchor no catch-up
 \*                                for them, so no frame writes them.
@@ -173,10 +178,12 @@
 \*                                row of the receipt but the screen top, whose
 \*                                old row can then pass for the progress's.
 \*
-\* Keys: with Keys = TRUE, the person presses keys; fx reads them between
-\* frames, so a key waits for at most one frame, and a frame writes at most
-\* one slice plus a screen (L8). The other configs keep Keys = FALSE, so their
-\* state spaces do not grow.
+\* Keys: with Keys = TRUE, the person presses keys. A frame stops for a key
+\* that waits, and the frame that shows it writes no slice, so no key waits
+\* behind one (L11). Before this design fx read the keys between frames, so
+\* a key waited for at most one frame, and a frame writes at most one slice
+\* plus a screen (L8). The other configs keep Keys = FALSE, so their state
+\* spaces do not grow.
 \*
 \* Launch: fx asks the terminal where the cursor is, so its first row is the
 \* row below the shell's text (`launch_cursor.zig`, read before the first
@@ -194,6 +201,15 @@
 \*                          nothing.
 \*   "mutant_launch_silent" waits as the design does, but guesses without
 \*                          the trace.
+\* The theme probe's query goes out after the cursor query and ends with a
+\* device attributes fence. Terminals answer in order, so once the fence
+\* comes (`fenced`) an answer that has not come never will, and the design
+\* stops waiting (`WaitEndsAtFence`):
+\*   "launch_before_fence"  the code before it: the fence does not end the
+\*                          wait, which runs on to cursor_reply_deadline_ms.
+\*   "mutant_fence_drops_answer" checks for the fence before it reads the
+\*                          answer that came in the same read, so it guesses
+\*                          though the terminal answered.
 EXTENDS Naturals, Sequences, FiniteSets
 
 CONSTANTS H, S, P, K, MaxLive, MaxVer, MaxGen, MaxChanges, MaxResets, Variant, Keys, Take
@@ -224,6 +240,8 @@ VARIABLES
     phase,      \* "run" or "quit"
     key,        \* a key the person pressed waits to be read
     keyWork,    \* rows frames wrote while that key waited
+    keyOwed,    \* fx read a key, and no frame showed it yet
+    shownSlice, \* slice rows the last frame that showed a key wrote
     recovering, \* the last frame was cut; the next frame recovers from it
     liveSincePartial, \* the live view changed while fx recovers
     behind,     \* the cut frame, or one it recovers from, wrote rows behind the live view
@@ -244,22 +262,26 @@ VARIABLES
     launch,     \* "asking" until fx reads the cursor answer, then "known" or "guessed"
     invented,   \* blank rows above fx's first row that fx counts as the shell's
     answered,   \* the terminal answered within cursor_reply_deadline_ms
-    traced      \* fx traced `launch_cursor_unknown`
+    traced,     \* fx traced `launch_cursor_unknown`
+    fenced      \* the theme probe's fence came
 
 vars == <<screen, sb, pres, preLost, ledger, live, liveFinal, card, prepLive, paced,
           gen, alt, framed, written, prepared, resets, changes, idle, phase, key, keyWork,
-          recovering, liveSincePartial, behind, owed, cut, base, shrunk, screenTop, grown,
-          launch, invented, answered, traced>>
-keyVars == <<key, keyWork>>
+          keyOwed, shownSlice, recovering, liveSincePartial, behind, owed, cut, base, shrunk, screenTop, grown,
+          launch, invented, answered, traced, fenced>>
+keyVars == <<key, keyWork, keyOwed, shownSlice>>
 recoveryVars == <<recovering, liveSincePartial, behind, owed, cut, base, shrunk, screenTop, grown>>
-launchVars == <<launch, invented, answered, traced>>
+launchVars == <<launch, invented, answered, traced, fenced>>
 
 Blank == <<"blank">>
 \* A row a busy terminal took only part of.
 Damaged == <<"x">>
 Min(a, b) == IF a < b THEN a ELSE b
 Max(a, b) == IF a > b THEN a ELSE b
-LaunchModeled == Variant \in {"launch_main", "launch_design", "mutant_launch_silent"}
+LaunchModeled == Variant \in {"launch_main", "launch_design", "mutant_launch_silent",
+                              "launch_before_fence", "mutant_fence_drops_answer"}
+\* The variants where the fence ends the wait.
+FenceEndsWait == Variant \in {"launch_design", "mutant_fence_drops_answer"}
 
 PreRow(i) == <<"p", i>>
 \* The rows fx counts as the shell's: its text, then any blank rows fx
@@ -339,6 +361,8 @@ Init ==
     /\ phase = "run"
     /\ key = FALSE
     /\ keyWork = 0
+    /\ keyOwed = FALSE
+    /\ shownSlice = 0
     /\ recovering = FALSE
     /\ liveSincePartial = FALSE
     /\ behind = FALSE
@@ -352,15 +376,32 @@ Init ==
     /\ invented = 0
     /\ answered = FALSE
     /\ traced = FALSE
+    /\ fenced = FALSE
 
 \* A frame moves the debt: in the design whenever rows are owed. Only a
 \* planted bug clears `paced`: the pacing flag, or a debt the anchor does
 \* not record (`history_catchup_pending` in the code).
 CanMoveDebt == paced
 
+\* The design (KeyBeforeSlices): a frame stops for a key that waits, before
+\* it writes, so no frame runs until fx reads it, and the frame that shows
+\* it writes no slice (`render_request.input_awaits_frame`). The variants
+\* before it read the keys between frames, so a key waits for at most the
+\* one frame that ran when it came: main, keys_wait_one_slice (the code
+\* before the design), and mutant_slice_ignores_keys, whose frames run back
+\* to back without reading the keys.
+KeysYield == Variant \notin {"main", "keys_wait_one_slice", "mutant_slice_ignores_keys"}
+
+\* The rows a frame may publish from the debt, `pub`, while a key fx read
+\* waits for it: none in the design. mutant_key_frame_slices stops for a
+\* key that waits, but the frame that shows it still writes its slice.
+KeyPub(pub) == IF KeysYield /\ keyOwed /\ Variant # "mutant_key_frame_slices" THEN 0 ELSE pub
+
 \* fx reads the keys between frames: a frame never follows one that ran
-\* while a key waited, until the key is read.
-KeysRead == ~(key /\ keyWork > 0) \/ (Variant = "mutant_slice_ignores_keys" /\ Gap > 0)
+\* while a key waited, until the key is read. In the design no frame runs
+\* while a key waits.
+KeysRead == IF KeysYield THEN ~key
+            ELSE ~(key /\ keyWork > 0) \/ (Variant = "mutant_slice_ignores_keys" /\ Gap > 0)
 
 \* mutant_defer_forever: the recovery waits for a view its progress can
 \* reach, which never comes.
@@ -399,6 +440,7 @@ RecoverHolds ==
     /\ screen' = PaintFrom(screen, pres, ViewFlow)
     /\ framed' = TRUE /\ written' = 0 /\ prepared' = PrepareCost(<<>>) /\ prepLive' = Len(live)
     /\ keyWork' = IF key THEN keyWork ELSE 0
+    /\ keyOwed' = FALSE /\ shownSlice' = 0
     /\ idle' = idle + 1
     /\ UNCHANGED <<sb, pres, ledger, preLost, live, liveFinal, card, paced, gen, alt, resets,
                    changes, phase, key>> /\ UNCHANGED recoveryVars
@@ -431,10 +473,10 @@ WholeFrame ==
        \/ /\ Gap > 0 /\ CanMoveDebt
           /\ (Variant \in {"main", "mutant_spin", "mutant_publish_mutable"} \/ Min(K, RelGap) > 0)
     /\ IF Variant = "mutant_recover_holds" /\ recovering /\ liveSincePartial THEN RecoverHolds ELSE
-       LET pub == CASE Variant = "main" -> Gap
-                    [] Variant = "mutant_publish_mutable" -> Min(K, Gap)
-                    [] ~CanMoveDebt -> 0
-                    [] OTHER -> Min(K, RelGap)
+       LET pub == KeyPub(CASE Variant = "main" -> Gap
+                            [] Variant = "mutant_publish_mutable" -> Min(K, Gap)
+                            [] ~CanMoveDebt -> 0
+                            [] OTHER -> Min(K, RelGap))
            slice == SubSeq(ViewFlow, ledger + 1, Min(Len(ViewFlow), ledger + pub + S))
            start == IF Variant = "mutant_start_below_top" THEN Min(S, pres + 2) ELSE pres + 1
            res == Write(screen, sb, start, slice)
@@ -448,6 +490,7 @@ WholeFrame ==
        /\ framed' = TRUE
        /\ written' = Len(slice)
        /\ keyWork' = IF key THEN keyWork + Len(slice) ELSE 0
+       /\ keyOwed' = FALSE /\ shownSlice' = IF keyOwed THEN counted ELSE 0
        /\ prepared' = PrepareCost(slice)
        /\ prepLive' = Len(live)
        /\ idle' = IF counted = 0 THEN idle + 1 ELSE 0
@@ -481,7 +524,7 @@ FramePartial ==
     /\ Take = 0
     /\ phase = "run" /\ KeysRead /\ ~alt /\ FrameMayGo
     /\ (Gap > 0 /\ CanMoveDebt) \/ recovering
-    /\ LET pub == Min(K, RelGap)
+    /\ LET pub == KeyPub(Min(K, RelGap))
            slice == SubSeq(ViewFlow, ledger + 1, Min(Len(ViewFlow), ledger + pub + S))
        \* c = Len(slice): every row reached the terminal, and the cut fell in
        \* the repaint after them.
@@ -506,6 +549,7 @@ FramePartial ==
                /\ framed' = TRUE
                /\ written' = c
                /\ keyWork' = IF key THEN keyWork + c ELSE 0
+               /\ keyOwed' = FALSE /\ shownSlice' = IF keyOwed THEN applied ELSE 0
                /\ prepared' = PrepareCost(slice)
                /\ prepLive' = Len(live)
                /\ idle' = 0
@@ -560,7 +604,7 @@ BusyFrame ==
        \/ /\ Gap > 0 /\ CanMoveDebt /\ Min(K, RelGap) > 0
     \* Each value is bound once (\E over one value): TLC's liveness checks do
     \* not keep LET values, and Write would run again for each use.
-    /\ LET pub == IF CanMoveDebt THEN Min(K, RelGap) ELSE 0
+    /\ LET pub == KeyPub(IF CanMoveDebt THEN Min(K, RelGap) ELSE 0)
            wholeBand == recovering /\ Variant \in {"main_retry", "mutant_band_whole"}
            from == IF recovering /\ Variant \in {"main_retry", "mutant_resume_at_base"}
                    THEN base ELSE ledger
@@ -609,6 +653,7 @@ BusyFrame ==
        /\ framed' = TRUE
        /\ written' = taken
        /\ keyWork' = IF key THEN keyWork + taken ELSE 0
+       /\ keyOwed' = FALSE /\ shownSlice' = IF keyOwed THEN applied ELSE 0
        /\ prepared' = PrepareCost(slice)
        /\ prepLive' = Len(live)
        /\ idle' = IF isCut THEN (IF scr2 = screen /\ part[2] = sb THEN idle + 1 ELSE 0)
@@ -661,6 +706,7 @@ DeferPaint ==
     /\ screen' = PaintFrom(screen, pres, ViewFlow)
     /\ framed' = TRUE /\ written' = 0 /\ prepared' = PrepareCost(<<>>) /\ prepLive' = Len(live)
     /\ keyWork' = IF key THEN keyWork ELSE 0
+    /\ keyOwed' = FALSE /\ shownSlice' = 0
     /\ idle' = idle + 1
     /\ screenTop' = "view"
     /\ UNCHANGED <<sb, pres, ledger, preLost, live, liveFinal, card, paced, gen, alt, resets,
@@ -693,6 +739,7 @@ CutDeferPaint ==
     /\ screen' = [i \in 1..S |-> IF i = pres + 1 THEN Viewport(S - pres)[1] ELSE screen[i]]
     /\ framed' = TRUE /\ written' = 1 /\ prepared' = PrepareCost(<<>>) /\ prepLive' = Len(live)
     /\ keyWork' = IF key THEN keyWork + 1 ELSE 0
+    /\ keyOwed' = FALSE /\ shownSlice' = 0
     /\ idle' = IF screen' = screen THEN idle + 1 ELSE 0
     /\ screenTop' = "cut_view" /\ cut' = TRUE
     /\ UNCHANGED <<sb, pres, ledger, preLost, live, liveFinal, card, paced, gen, alt, resets,
@@ -711,6 +758,7 @@ CutDeferPaintTop ==
     /\ screen' = [i \in 1..S |-> IF i = pres + 1 THEN Damaged ELSE screen[i]]
     /\ framed' = TRUE /\ written' = 1 /\ prepared' = PrepareCost(<<>>) /\ prepLive' = Len(live)
     /\ keyWork' = IF key THEN keyWork + 1 ELSE 0
+    /\ keyOwed' = FALSE /\ shownSlice' = 0
     /\ idle' = IF screen' = screen THEN idle + 1 ELSE 0
     /\ screenTop' = "cut_top" /\ cut' = TRUE
     /\ UNCHANGED <<sb, pres, ledger, preLost, live, liveFinal, card, paced, gen, alt, resets,
@@ -729,6 +777,7 @@ ShadowLostPaint ==
     /\ screen' = PaintFrom(screen, pres, ViewFlow)
     /\ framed' = TRUE /\ written' = 0 /\ prepared' = PrepareCost(<<>>) /\ prepLive' = Len(live)
     /\ keyWork' = IF key THEN keyWork ELSE 0
+    /\ keyOwed' = FALSE /\ shownSlice' = 0
     /\ idle' = idle + 1
     /\ screenTop' = IF Variant = "mutant_shadow_lost_trusted" THEN "lost_as_progress" ELSE "unknown"
     /\ UNCHANGED <<sb, pres, ledger, preLost, live, liveFinal, card, paced, gen, alt, resets,
@@ -744,6 +793,7 @@ ScrollFromProgress ==
     /\ screen' = PaintFrom(screen, pres, ViewFlow)
     /\ framed' = TRUE /\ written' = 1 /\ prepared' = PrepareCost(<<>>) /\ prepLive' = Len(live)
     /\ keyWork' = IF key THEN keyWork + 1 ELSE 0
+    /\ keyOwed' = FALSE /\ shownSlice' = 0
     /\ idle' = 0
     /\ recovering' = FALSE /\ liveSincePartial' = FALSE /\ behind' = FALSE
     /\ shrunk' = FALSE /\ screenTop' = "progress" /\ grown' = FALSE
@@ -755,6 +805,7 @@ DeferFrame ==
     /\ screen' = PaintFrom(screen, pres, ViewFlow)
     /\ framed' = TRUE /\ written' = 0 /\ prepared' = PrepareCost(<<>>) /\ prepLive' = Len(live)
     /\ keyWork' = IF key THEN keyWork ELSE 0
+    /\ keyOwed' = FALSE /\ shownSlice' = 0
     /\ idle' = idle + 1
     /\ UNCHANGED <<sb, pres, ledger, preLost, live, liveFinal, card, paced, gen, alt, resets,
                    changes, phase, key>> /\ UNCHANGED recoveryVars
@@ -922,12 +973,15 @@ SessionSwitch ==
 
 \* The person presses a key, and fx reads it.
 KeyPressed == Keys /\ phase = "run" /\ ~key /\ key' = TRUE /\ keyWork' = 0
+    /\ UNCHANGED <<keyOwed, shownSlice>>
     /\ UNCHANGED <<screen, sb, pres, preLost, ledger, live, liveFinal, card, prepLive, paced,
                    gen, alt, framed, written, prepared, resets, changes, idle, phase>>
     /\ UNCHANGED recoveryVars
-KeyHandled == key /\ key' = FALSE /\ keyWork' = 0
+\* In the design the key changes the composer, which a frame shows.
+KeyHandled == key /\ key' = FALSE /\ keyWork' = 0 /\ keyOwed' = TRUE /\ UNCHANGED shownSlice
+    /\ (IF KeysYield THEN framed' = FALSE /\ idle' = 0 ELSE UNCHANGED <<framed, idle>>)
     /\ UNCHANGED <<screen, sb, pres, preLost, ledger, live, liveFinal, card, prepLive, paced,
-                   gen, alt, framed, written, prepared, resets, changes, idle, phase>>
+                   gen, alt, written, prepared, resets, changes, phase>>
     /\ UNCHANGED recoveryVars
 
 \* Retention drops rows before the progress from the flow while fx recovers.
@@ -966,30 +1020,51 @@ OthersUnchanged == UNCHANGED <<screen, sb, preLost, ledger, live, liveFinal, car
 
 \* The terminal answers at once.
 CursorReply ==
-    /\ launch = "asking"
+    /\ launch = "asking" /\ ~fenced
     /\ launch' = "known" /\ answered' = TRUE
-    /\ UNCHANGED <<pres, invented, traced>> /\ OthersUnchanged
+    /\ UNCHANGED <<pres, invented, traced, fenced>> /\ OthersUnchanged
 
 \* The answer comes after the 100 ms fx used to wait, but within
 \* cursor_reply_deadline_ms of the query. The design still waits for it;
 \* main had stopped waiting and guessed, silently.
 LateCursorReply ==
-    /\ launch = "asking"
+    /\ launch = "asking" /\ ~fenced
     /\ answered' = TRUE
     /\ IF Variant = "launch_main"
        THEN Guess(FALSE)
        ELSE launch' = "known" /\ UNCHANGED <<pres, invented, traced>>
-    /\ OthersUnchanged
+    /\ UNCHANGED fenced /\ OthersUnchanged
 
 \* No answer within cursor_reply_deadline_ms, as from a terminal that
 \* ignores the query: fx guesses, and the design traces it.
 NoCursorReply ==
     /\ launch = "asking"
     /\ answered' = FALSE
-    /\ Guess(Variant = "launch_design")
+    /\ Guess(Variant \in {"launch_design", "launch_before_fence", "mutant_fence_drops_answer"})
+    /\ UNCHANGED fenced /\ OthersUnchanged
+
+\* The terminal ignores the cursor query and answers the theme probe's
+\* later one, up to its fence (`theme_detection.zig`
+\* `readBackgroundReplyUntilDeadline`). The answer can no longer come.
+FenceFirst ==
+    /\ launch = "asking" /\ ~fenced
+    /\ fenced' = TRUE /\ answered' = FALSE
+    /\ IF FenceEndsWait
+       THEN Guess(TRUE)
+       ELSE UNCHANGED <<launch, pres, invented, traced>>
     /\ OthersUnchanged
 
-LaunchStep == CursorReply \/ LateCursorReply \/ NoCursorReply
+\* The answer and the fence come in one read. The theme probe hands the
+\* answer on before it reports the fence, so fx knows its row.
+AnswerThenFence ==
+    /\ launch = "asking" /\ ~fenced
+    /\ fenced' = TRUE /\ answered' = TRUE
+    /\ IF Variant = "mutant_fence_drops_answer"
+       THEN Guess(TRUE)
+       ELSE launch' = "known" /\ UNCHANGED <<pres, invented, traced>>
+    /\ OthersUnchanged
+
+LaunchStep == CursorReply \/ LateCursorReply \/ NoCursorReply \/ FenceFirst \/ AnswerThenFence
 
 \* Every other step waits until fx knows where its rows begin: the first
 \* frame needs it.
@@ -1059,15 +1134,24 @@ OneFrameOwed == owed <= MaxFrameRows
 \* a screen of rows written.
 KeyWaitsForOneSlice == key => keyWork <= K + S
 
+\* L11: no key waits behind a history slice: no frame writes one while a
+\* key waits to be read, and the frame that shows a key fx read writes
+\* none; the next frame goes on with the debt.
+KeyBeforeSlices == (key => keyWork = 0) /\ shownSlice = 0
+
 \* L10: fx never writes a row it did not mean. Blank rows count as the
 \* shell's only when the terminal did not answer within
 \* cursor_reply_deadline_ms, and then fx traced `launch_cursor_unknown`.
 NoInventedRows == invented > 0 => (~answered /\ traced)
 
+\* fx never waits past the theme probe's fence for a cursor answer, which
+\* the terminal would have sent before it.
+WaitEndsAtFence == fenced => launch # "asking"
+
 TypeOK == /\ ledger \in Nat /\ pres \in 0..S /\ Len(screen) = S /\ prepLive \in Nat
           /\ launch \in {"asking", "known", "guessed"} /\ invented \in Nat
-          /\ answered \in BOOLEAN /\ traced \in BOOLEAN
-          /\ key \in BOOLEAN /\ keyWork \in Nat
+          /\ answered \in BOOLEAN /\ traced \in BOOLEAN /\ fenced \in BOOLEAN
+          /\ key \in BOOLEAN /\ keyWork \in Nat /\ keyOwed \in BOOLEAN /\ shownSlice \in Nat
           /\ recovering \in BOOLEAN /\ liveSincePartial \in BOOLEAN /\ behind \in BOOLEAN
           /\ owed \in Nat /\ cut \in BOOLEAN /\ base \in Nat /\ shrunk \in BOOLEAN
           /\ screenTop \in {"progress", "view", "cut_view", "cut_top", "unknown", "lost_as_progress", "stale_as_progress"} /\ grown \in BOOLEAN

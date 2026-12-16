@@ -168,7 +168,7 @@ pub fn afterSetupReply(state: *server.ServerState, alloc: Allocator, sent: []con
     if (!state.capability_resolver.refreshDue(request.provider, request.input.access)) return;
     if (state.catalog_wake.isOpen() and request.provider.reports_connection) {
         state.capability_resolver.startLoad(state.alloc, request.provider, request.input);
-        if (state.capability_resolver.loadRunning()) {
+        if (loadWaitsForReader(state)) {
             remember(state, request.session_id, sent) catch |err| {
                 debug_trace.logf("acp", "event=catalog_update outcome=dropped session={s} reason={s}", .{ request.session_id, @errorName(err) });
             };
@@ -180,6 +180,14 @@ pub fn afterSetupReply(state: *server.ServerState, alloc: Allocator, sent: []con
         return;
     };
     sendIfChanged(state, alloc, sent);
+}
+
+/// Whether the reader must take the resolver's load later: it still runs,
+/// or it ended while subagents work, which `refreshModelCatalogForOptions`
+/// would leave untaken.
+fn loadWaitsForReader(state: *const server.ServerState) bool {
+    const resolver = &state.capability_resolver;
+    return resolver.loadRunning() or (resolver.loadEnded() and !server.mayRefreshCatalog(state));
 }
 
 fn remember(state: *server.ServerState, session_id: []const u8, sent: []const u8) Allocator.Error!void {
@@ -230,19 +238,24 @@ const WaitFacts = struct {
     startup_read: Progress,
     follow_up: bool,
     prompt_runs: bool,
+    /// The launch credential is not the server's yet, so no load starts and
+    /// `sendLanded` keeps the follow-up until a request settles it.
+    startup_credential_pending: bool,
     /// `.none` where `waitPlan` does not read it (`readsLoad`).
     load: Progress,
-    /// `sendLanded` would take an ended load now. When subagents work it
-    /// would not, and the host writes the pipe when they go quiet
-    /// (`tool_host.Runtime.quiet_wake`).
-    may_take_load: bool,
+    /// No subagent works (`server.mayRefreshCatalog`). While one works,
+    /// `sendLanded` keeps the follow-up, and the host writes the pipe when
+    /// the subagents go quiet (`tool_host.Runtime.quiet_wake`).
+    may_refresh_catalog: bool,
 };
 
 /// Pure: whether the reader waits for more than input. A launch credential
 /// read the reader has not taken needs it whether or not a follow-up waits.
 /// While a turn runs only its thread changes the resolver, so the reader
 /// waits for the turn's end (`wakeReader`); a reply it sends meanwhile reads
-/// it under `lockAdoption`.
+/// it under `lockAdoption`. A follow-up whose load ended, or that a turn
+/// already took, waits only for the subagents: `sendLanded` ends it once they
+/// are quiet, so going round at once cannot spin.
 fn waitPlan(facts: WaitFacts) WaitPlan {
     if (!facts.wake_open) return .read_input;
     switch (facts.startup_read) {
@@ -252,15 +265,15 @@ fn waitPlan(facts: WaitFacts) WaitPlan {
     }
     if (!facts.follow_up) return .read_input;
     if (facts.prompt_runs) return .wait_both;
+    if (facts.startup_credential_pending) return .read_input;
     return switch (facts.load) {
         .running => .wait_both,
-        .ended => if (facts.may_take_load) .take_now else .wait_both,
-        .none => .read_input,
+        .ended, .none => if (facts.may_refresh_catalog) .take_now else .wait_both,
     };
 }
 
 test "the reader waits for every read or load it has not taken, and loops at once for one that already ended" {
-    const base: WaitFacts = .{ .wake_open = true, .startup_read = .none, .follow_up = false, .prompt_runs = false, .load = .none, .may_take_load = true };
+    const base: WaitFacts = .{ .wake_open = true, .startup_read = .none, .follow_up = false, .prompt_runs = false, .startup_credential_pending = false, .load = .none, .may_refresh_catalog = true };
     try std.testing.expectEqual(WaitPlan.read_input, waitPlan(base));
     var read = base;
     read.startup_read = .running;
@@ -269,20 +282,35 @@ test "the reader waits for every read or load it has not taken, and loops at onc
     try std.testing.expectEqual(WaitPlan.take_now, waitPlan(read));
     var follow = base;
     follow.follow_up = true;
-    try std.testing.expectEqual(WaitPlan.read_input, waitPlan(follow));
     follow.load = .running;
     try std.testing.expectEqual(WaitPlan.wait_both, waitPlan(follow));
     follow.load = .ended;
     try std.testing.expectEqual(WaitPlan.take_now, waitPlan(follow));
     // `sendLanded` would not take it, so a loop at once would spin; the
     // subagents' quiet wakes the reader instead.
-    follow.may_take_load = false;
+    follow.may_refresh_catalog = false;
     try std.testing.expectEqual(WaitPlan.wait_both, waitPlan(follow));
     follow.prompt_runs = true;
     try std.testing.expectEqual(WaitPlan.wait_both, waitPlan(follow));
+    // A launch read that ended unreadable: no load starts until a request
+    // settles the credential, and only input brings one.
+    var unsettled = base;
+    unsettled.follow_up = true;
+    unsettled.startup_credential_pending = true;
+    try std.testing.expectEqual(WaitPlan.read_input, waitPlan(unsettled));
     var closed = read;
     closed.wake_open = false;
     try std.testing.expectEqual(WaitPlan.read_input, waitPlan(closed));
+}
+
+test "the reader waits for the subagents' quiet when a turn already took the load a follow-up waits for" {
+    const taken: WaitFacts = .{ .wake_open = true, .startup_read = .none, .follow_up = true, .prompt_runs = false, .startup_credential_pending = false, .load = .none, .may_refresh_catalog = false };
+    try std.testing.expectEqual(WaitPlan.wait_both, waitPlan(taken));
+    // The subagents went quiet after `sendLanded` looked: it ends the
+    // follow-up now, so going round cannot spin.
+    var quiet = taken;
+    quiet.may_refresh_catalog = true;
+    try std.testing.expectEqual(WaitPlan.take_now, waitPlan(quiet));
 }
 
 /// Pure: whether `waitPlan` reads the load. Without a follow-up, or while a
@@ -295,16 +323,16 @@ test "the reader's wait is the same with the load left out wherever it does not 
     const progress = [_]Progress{ .none, .running, .ended };
     const bools = [_]bool{ false, true };
     var checked: usize = 0;
-    for (bools) |wake_open| for (progress) |startup_read| for (bools) |follow_up| for (bools) |prompt_runs| for (progress) |load| for (bools) |may_take_load| {
+    for (bools) |wake_open| for (progress) |startup_read| for (bools) |follow_up| for (bools) |prompt_runs| for (bools) |startup_credential_pending| for (progress) |load| for (bools) |may_refresh_catalog| {
         if (readsLoad(follow_up, prompt_runs)) continue;
-        const facts: WaitFacts = .{ .wake_open = wake_open, .startup_read = startup_read, .follow_up = follow_up, .prompt_runs = prompt_runs, .load = load, .may_take_load = may_take_load };
+        const facts: WaitFacts = .{ .wake_open = wake_open, .startup_read = startup_read, .follow_up = follow_up, .prompt_runs = prompt_runs, .startup_credential_pending = startup_credential_pending, .load = load, .may_refresh_catalog = may_refresh_catalog };
         var unread = facts;
         unread.load = .none;
         try std.testing.expectEqual(waitPlan(facts), waitPlan(unread));
         checked += 1;
     };
-    // 2 * 3 * 2 * 2 * 3 * 2 = 144 cases, of which 2 * 3 * 3 * 2 = 36 read the load.
-    try std.testing.expectEqual(@as(usize, 108), checked);
+    // 2 * 3 * 2 * 2 * 2 * 3 * 2 = 288 cases, of which 2 * 3 * 2 * 3 * 2 = 72 read the load.
+    try std.testing.expectEqual(@as(usize, 216), checked);
 }
 
 /// Tests only: how many times the reader read the resolver's load.
@@ -333,8 +361,9 @@ fn waitFacts(state: *const server.ServerState) WaitFacts {
         .startup_read = server.startupReadProgress(state),
         .follow_up = follow_up,
         .prompt_runs = prompt_runs,
+        .startup_credential_pending = server.startupCredentialPending(state),
         .load = if (readsLoad(follow_up, prompt_runs)) loadProgress(&state.capability_resolver) else .none,
-        .may_take_load = server.mayRefreshCatalog(state) and !server.startupCredentialPending(state),
+        .may_refresh_catalog = server.mayRefreshCatalog(state),
     };
 }
 

@@ -718,8 +718,14 @@ pub const TurnHooks = struct {
         if (!self.active()) return;
         if (!self.wants(.stop_failure, null)) return;
 
+        // A provider's error can quote the key it refused, whole or cut short,
+        // and a hook is a program fx does not own (R4.8).
+        const masked_detail = text_utils.maskSecretsCutShort(arena, detail) catch |err| {
+            debug_trace.logf("hooks", "dropped StopFailure hooks: {s}", .{@errorName(err)});
+            return;
+        };
         const fields = [_]hooks_engine.Field{
-            .{ .key = "error", .value = .{ .string = detail } },
+            .{ .key = "error", .value = .{ .string = masked_detail } },
             .{ .key = "status", .value = .{ .integer = status } },
         };
         _ = self.dispatch(arena, .stop_failure, null, &fields) catch |err| {
@@ -3364,6 +3370,47 @@ test "a SubagentStart hook gets the subagent id once, as agent_id" {
         rest = rest[at + "\"agent_id\"".len ..];
     }
     try std.testing.expectEqual(@as(usize, 1), count);
+}
+
+test "a StopFailure hook gets the provider's error with every key masked, and none runs when the mask cannot be made" {
+    const alloc = std.testing.allocator;
+    var fixture = try HookFixtures.init(alloc);
+    defer fixture.deinit(alloc);
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var runtime = try startRuntime(alloc, &fixture);
+    defer runtime.deinit();
+    const payload_path = try std.Io.Dir.path.join(arena, &.{ fixture.workspace, "stop-failure.json" });
+    try writeHookFile(alloc, &fixture, try arena.print(
+        "{{\"hooks\":{{\"StopFailure\":[{{\"hooks\":[{{\"type\":\"command\",\"command\":\"cat > '{s}'\"}}]}}]}}}}",
+        .{payload_path},
+    ));
+    runtime.refresh();
+    var turn = hookTurn(&runtime, fixture.workspace, arena);
+
+    // A raw JSON error body: one key after a spelled line break, one cut short.
+    const detail = "{\"error\":{\"message\":\"Invalid key:\\nvck_LeakWhole1234567890 cut vca_LeakCut1...\"}}";
+    turn.stopFailure(arena, 403, detail);
+    var payload_file = try fixture.tmp.dir.openFile(io_mod.getIo(), "workspace/stop-failure.json", .{});
+    const payload = try io_mod.readFileToEnd(arena, &payload_file, 65536);
+    payload_file.close(io_mod.getIo());
+    const parsed = try std.json.parseFromSliceLeaky(std.json.Value, arena, payload, .{});
+    try std.testing.expectEqualStrings("StopFailure", parsed.object.get("hook_event_name").?.string);
+    try std.testing.expectEqual(@as(i64, 403), parsed.object.get("status").?.integer);
+    try std.testing.expectEqualStrings(
+        "{\"error\":{\"message\":\"Invalid key:\\n[redacted] cut [redacted]...\"}}",
+        parsed.object.get("error").?.string,
+    );
+
+    // The mask's own allocation fails: the hook gets nothing rather than the
+    // unmasked text, though later allocations would succeed (R4.8).
+    try fixture.tmp.dir.deleteFile(io_mod.getIo(), "workspace/stop-failure.json");
+    var one_shot = testing_allocator.OneShotFailure{ .child = arena, .fail_index = 0 };
+    turn.stopFailure(one_shot.allocator(), 403, detail);
+    try std.testing.expect(one_shot.induced);
+    try std.testing.expectError(error.FileNotFound, fixture.tmp.dir.openFile(io_mod.getIo(), "workspace/stop-failure.json", .{}));
 }
 
 test "a PostToolBatch hook's stop request ends the turn after the step" {

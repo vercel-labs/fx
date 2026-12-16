@@ -476,11 +476,14 @@ fn paintCommandApproval(
         );
     }
 
+    // A choice the screen has no row for is not shown, however short its label.
+    var choice_labels_whole = approval_ui.approvalChoiceLabelsWhole(approval, layout.cols);
+    for (choice_labels_whole[screen_layout.choice_count..]) |*whole| whole.* = false;
     return .{
         .bytes = try out.toOwnedSlice(),
         .file_identity_visible = false,
         .command_identity_visible = command_rows.identity_visible,
-        .choice_labels_whole = approval_ui.approvalChoiceLabelsWhole(approval, layout.cols),
+        .choice_labels_whole = choice_labels_whole,
         .all_decision_controls_visible = screen_layout.choice_count == 3,
         .changed_or_notice_visible = false,
         .document_scrollable = max_scroll_rows > 0,
@@ -1871,6 +1874,39 @@ test "command approval screen preserves raw command newlines as rows" {
     row_text.clearRetainingCapacity();
     try grid.rowTextTrimmed(screen_layout.command_start_row + 2, &row_text);
     try std.testing.expectEqualStrings("    EOF", row_text.items);
+}
+
+// From #6337's deep review (FXC-4655): a command that is empty after its
+// environment line shows all there is of it, so a yes needs no wider screen.
+test "a command approval empty after its environment line shows its command" {
+    const alloc = std.testing.allocator;
+    var screen_state = interaction_state.ApprovalScreenState{};
+    var approval = approval_prompt.ApprovalPrompt{};
+    defer approval.deinit(alloc);
+    try std.testing.expect(try approval.syncRequest(alloc, .{
+        .label = "shell.run ",
+        .command = "# shell.run profile=user shell=/bin/bash\n",
+    }));
+
+    var rendered = try paintTest(alloc, approval.projection().?, &screen_state, &.{}, .{}, testLayout(40, 120), true);
+    defer rendered.deinit(alloc);
+    try std.testing.expect(rendered.command_identity_visible);
+    try std.testing.expect(std.mem.find(u8, rendered.bytes, command_hidden_notice) == null);
+}
+
+// From #6337's deep review (FXC-4655): a choice the screen has no row for
+// is not shown, however short its label.
+test "a command approval screen too short for every choice shows only the labels it paints" {
+    const alloc = std.testing.allocator;
+    var screen_state = interaction_state.ApprovalScreenState{};
+    var approval = approval_prompt.ApprovalPrompt{};
+    defer approval.deinit(alloc);
+    try std.testing.expect(try approval.syncRequest(alloc, .{ .label = "shell.run printf done" }));
+
+    var rendered = try paintTest(alloc, approval.projection().?, &screen_state, &.{}, .{}, testLayout(2, 120), true);
+    defer rendered.deinit(alloc);
+    try std.testing.expectEqual([3]bool{ true, true, false }, rendered.choice_labels_whole);
+    try std.testing.expect(!rendered.all_decision_controls_visible);
 }
 
 test "command approval screen includes compact permission header" {

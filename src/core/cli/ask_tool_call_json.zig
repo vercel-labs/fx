@@ -251,10 +251,11 @@ fn lineStartBefore(text: []const u8, at: usize) usize {
 /// and a JSON escape at once; in `\\u004api\u005fkey` the first two
 /// backslashes are a literal backslash, as JSON reads them, while JSON inside
 /// a JSON string writes one escape with two, and each level of nesting doubles
-/// every run. So the text is read once for each choice: URL escapes decoded
-/// or not, and JSON escapes not decoded, decoded as JSON at nesting level 1,
-/// 2, or 3 reads them (`isEscapeRun`), or decoded after any run. The earliest
-/// line wins. A line ends at `\n`, `\r`, or the `\n` and `\r` escapes a JSON
+/// every run, while each level's writer can also add escapes of its own, with
+/// one backslash. So the text is read once for each choice: URL escapes
+/// decoded or not, and JSON escapes not decoded, decoded as JSON at nesting
+/// level 1, 2, or 3 reads them (`readEscapeRun`), or decoded after any run.
+/// The earliest line wins. A line ends at `\n`, `\r`, or the `\n` and `\r` escapes a JSON
 /// string writes for them, so a command's JSON result cuts at its own lines.
 /// At most ten linear passes, and one for text with no backslash or `%`; no
 /// lookahead past an escape.
@@ -280,18 +281,36 @@ fn secretLineStart(text: []const u8) ?usize {
 /// run of backslashes.
 const JsonEscapes = union(enum) { as_is, level: u6, any_run };
 
-/// Whether a run of `run` backslashes before a `u` starts an escape in the
-/// read `json`. JSON nested `level` deep writes each backslash of its own
-/// text as 2^(level - 1) of them, and its own run is an escape when it is
-/// odd, so the whole run must be an odd count of those units.
-fn isEscapeRun(run: usize, json: JsonEscapes) bool {
+/// How a run of backslashes before `uXXXX` reads in one read of the text.
+const EscapeRun = enum {
+    /// Literal backslashes: the `u` starts a word.
+    literal,
+    /// An escape whose byte goes on the word before the run.
+    joins,
+    /// An escape with a literal backslash left before its byte, which
+    /// starts a word.
+    starts_word,
+};
+
+/// How a run of `run` backslashes before a `u` reads in the read `json`.
+/// Each JSON decode turns each pair of backslashes into one, and the last
+/// backslash of an odd run, with the `u` and its digits, into the escape's
+/// byte. So the run decodes at the decode after it was halved once for each
+/// factor of two it holds, when that is within `level` decodes. A backslash
+/// left before the byte then stays, since a byte an escape wrote starts no
+/// escape, so the byte joins the word before only when the run is a power
+/// of two. The test "the scan finds a secret-named word whenever the
+/// oracle's escape readings do" pins this against the fuzz oracle's decoder.
+fn readEscapeRun(run: usize, json: JsonEscapes) EscapeRun {
     return switch (json) {
-        .as_is => false,
-        .any_run => true,
-        .level => |level| blk: {
-            const unit = @as(usize, 1) << @intCast(level - 1);
-            break :blk run % unit == 0 and (run / unit) % 2 == 1;
-        },
+        .as_is => .literal,
+        .any_run => .joins,
+        .level => |level| if (@ctz(run) >= level)
+            .literal
+        else if (std.math.isPowerOfTwo(run))
+            .joins
+        else
+            .starts_word,
     };
 }
 
@@ -316,6 +335,7 @@ fn secretLineStartRead(text: []const u8, escapes: Escapes) ?usize {
             at = pastNonWordByte(text, at, escapes);
             continue;
         };
+        if (decoded.starts_word) window_len = 0;
         if (window_len == window.len) {
             @memmove(window[0 .. window.len - 1], window[1..]);
             window_len -= 1;
@@ -335,12 +355,13 @@ fn secretLineStartRead(text: []const u8, escapes: Escapes) ?usize {
 fn pastNonWordByte(text: []const u8, at: usize, escapes: Escapes) usize {
     if (text[at] != '\\') return at + 1;
     const run_end = backslashRunEnd(text, at);
-    if (escapes.json == .level and !isEscapeRun(run_end - at, escapes.json)) return run_end;
+    if (escapes.json == .level and readEscapeRun(run_end - at, escapes.json) == .literal) return run_end;
     return @max(at + 1, run_end - 1);
 }
 
-/// One byte of a word and how many bytes of the text spell it.
-const WordByte = struct { byte: u8, len: usize };
+/// One byte of a word, how many bytes of the text spell it, and whether it
+/// starts a word rather than going on the one before.
+const WordByte = struct { byte: u8, len: usize, starts_word: bool = false };
 
 /// The word byte at `at`, written as itself or with an escape that
 /// `escapes` decodes, as `secretLineStart` says, or null when none starts
@@ -354,11 +375,12 @@ fn wordByteAt(text: []const u8, at: usize, escapes: Escapes) ?WordByte {
     }
     if (escapes.json != .as_is and byte == '\\') {
         const run_end = backslashRunEnd(text, at);
-        if (!isEscapeRun(run_end - at, escapes.json)) return null;
+        const run = readEscapeRun(run_end - at, escapes.json);
+        if (run == .literal) return null;
         if (run_end + 5 > text.len or text[run_end] != 'u') return null;
         const code = hexValue(text[run_end + 1 .. run_end + 5]) orelse return null;
         if (code >= 0x80 or !isWordByte(@intCast(code))) return null;
-        return .{ .byte = @intCast(code), .len = run_end + 5 - at };
+        return .{ .byte = @intCast(code), .len = run_end + 5 - at, .starts_word = run == .starts_word };
     }
     return null;
 }
@@ -735,6 +757,120 @@ test "free text reads a key whose literal backslashes sit beside a real JSON esc
     }
 }
 
+/// Free text and the same text in a string argument both stop before
+/// `shape`'s line and show none of it.
+fn expectCutBeforeShape(alloc: Allocator, comptime shape: []const u8) !void {
+    const text = "head: ok\n" ++ shape;
+    const preview = try previewResult(alloc, text);
+    defer preview.deinit(alloc);
+    try std.testing.expectStringStartsWith(preview.text, "head: ok\n" ++ secret_cut_marker);
+    try std.testing.expect(std.mem.find(u8, preview.text, "opaque") == null);
+
+    var arguments: std.Io.Writer.Allocating = .init(alloc);
+    defer arguments.deinit();
+    try arguments.writer.writeAll("{\"content\":");
+    try text_utils.writeJsonCompact(text, &arguments.writer);
+    try arguments.writer.writeByte('}');
+    const shown = (try boundArguments(alloc, arguments.written())).?;
+    defer alloc.free(shown);
+    try std.testing.expectStringStartsWith(shown, "{\"content\":\"head: ok\\n" ++ secret_cut_marker);
+    try std.testing.expect(std.mem.find(u8, shown, "opaque") == null);
+}
+
+test "free text reads a key that mixes literal backslashes with JSON escapes, at each nesting level" {
+    const alloc = std.testing.allocator;
+    // Deep review of #6302: B1. JSON reads `{"\\u004a\u0070i_key": 1}` as the
+    // key `\u004api_key`. JSON inside a JSON string doubles each run, and its
+    // own writer can spell a byte with an escape of its own, such as `\u0069`.
+    const shapes = [_][]const u8{
+        "{\"\\\\u004a\\u0070i_key\": \"opaque-same-enc\"}",
+        "{\"output_delta\":\"{\\\"\\\\\\\\u004a\\\\u0070i_key\\\": \\\"opaque-nested-same-enc\\\"}\"}",
+        "{\"output_delta\":\"{\\\"\\\\\\\\u004a\\\\u0070\\u0069_key\\\": \\\"opaque-outer-escape\\\"}\"}",
+        "{\"o\":\"{\\\"p\\\":\\\"{\\\\\\\"\\\\\\\\\\\\\\\\u004a\\\\\\\\u0070i_\\u006bey\\\\\\\": \\\\\\\"opaque-level-3\\\\\\\"}\\\"}\"}",
+    };
+    inline for (shapes) |shape| try expectCutBeforeShape(alloc, shape);
+}
+
+test "the scan finds a secret-named word whenever the oracle's escape readings do, for every run before each escape" {
+    // Each of `a`, `p`, and `i` in `api_key` is written as itself or as an
+    // escape after a run of one to eight backslashes. `a` is spelled
+    // `\u004a`, so a run that leaves it literal shows the `a` that ends
+    // `u004a`, and a run that decodes it shows `J`.
+    const max_run = 8;
+    const letters = [_][]const u8{ "a", "p", "i" };
+    const escapes = [_][]const u8{ "u004a", "u0070", "u0069" };
+    var buf: [128]u8 = undefined;
+    for (0..max_run + 1) |run_a| for (0..max_run + 1) |run_p| for (0..max_run + 1) |run_i| {
+        const runs = [_]usize{ run_a, run_p, run_i };
+        @memcpy(buf[0.."x: ".len], "x: ");
+        var len: usize = "x: ".len;
+        for (runs, letters, escapes) |run, letter, escape| {
+            if (run == 0) {
+                buf[len] = letter[0];
+                len += 1;
+                continue;
+            }
+            @memset(buf[len .. len + run], '\\');
+            len += run;
+            @memcpy(buf[len .. len + escape.len], escape);
+            len += escape.len;
+        }
+        @memcpy(buf[len .. len + "_key".len], "_key");
+        len += "_key".len;
+        const text = buf[0..len];
+        if (!try escapeReadingsHoldSecretWord(std.testing.allocator, text)) continue;
+        std.testing.expect(holdsSecretWord(text)) catch |err| {
+            std.debug.print("missed: {s}\n", .{text});
+            return err;
+        };
+    };
+}
+
+test "free text reads only ASCII hex digits in an escape" {
+    const alloc = std.testing.allocator;
+    // Deep review of #6302: B2. `std.fmt.parseInt` reads `+04a` and `0_4a`
+    // as 0x4a; an escape holds four hex digits and nothing else.
+    try std.testing.expectEqual(@as(?u16, null), hexValue("+04a"));
+    try std.testing.expectEqual(@as(?u16, null), hexValue("0_4a"));
+    try std.testing.expectEqual(@as(?u16, null), hexValue("+4"));
+    try std.testing.expectEqual(@as(?u16, 0x4a), hexValue("004A"));
+    try expectCutBeforeShape(alloc, "{\"\\u+04a\\u0070i_key\": \"opaque-plus\"}");
+    try expectCutBeforeShape(alloc, "{\"\\u0_4a\\u0070i_key\": \"opaque-under\"}");
+}
+
+test "free text reads a key that mixes a URL escape with a JSON escape in either order" {
+    const alloc = std.testing.allocator;
+    // Deep review of #6302: F1.
+    try expectCutBeforeShape(alloc, "x: \\\\u004a%70i_key: opaque-reverse");
+    try expectCutBeforeShape(alloc, "\\u0061pi%5Fkey=opaque-both");
+    try expectCutBeforeShape(alloc, "%4a\\u0070i_key=opaque-forward");
+}
+
+test "the fuzz oracle reads escapes on its own, apart from the scan" {
+    const alloc = std.testing.allocator;
+    const secret = [_][]const u8{
+        "api_key",
+        "\\u0061pi_key",
+        "%4a\\u0070i_key",
+        "\\\\u004a%70i_key",
+        "{\"\\\\u004a\\u0070i_key\": 1}",
+        "\\\\\\\\u004a\\\\u0070\\u0069_key",
+        "\\u0061pi%5Fkey",
+        "\\u+04a\\u0070i_key",
+    };
+    for (secret) |text| try std.testing.expect(try escapeReadingsHoldSecretWord(alloc, text));
+    const plain = [_][]const u8{
+        "name: demo",
+        "\\u004api",
+        "%4api",
+        // A byte an escape wrote never starts another escape: `\u0025` is a
+        // `%`, and `\u005c` a backslash, both taken as they are.
+        "api\\u00255Fkey",
+        "\\u005cu0061pi_key",
+    };
+    for (plain) |text| try std.testing.expect(!try escapeReadingsHoldSecretWord(alloc, text));
+}
+
 test "showCommandResult keeps a working folder whose name holds a secret-named word" {
     const alloc = std.testing.allocator;
     const shown = (try showCommandResult(alloc, "{\"kind\":\"command\",\"command\":\"make\",\"cwd\":\"/Users/example/token-service\",\"exit_code\":0}")).?;
@@ -771,23 +907,123 @@ fn beforeSecretCut(text: []const u8) []const u8 {
 }
 
 /// Shown text holds no name or part of the key rule: on the whole string,
-/// without the line scan, so a word the scan split or skipped still fails,
-/// and in every escape reading the scan makes.
-fn expectNoSecretWordIn(text: []const u8) !void {
+/// without the line scan, so a word the scan split or skipped still fails;
+/// in every escape reading the scan makes; and in every escape reading of
+/// the oracle's own (`escapeReadingsHoldSecretWord`), so a word the scan
+/// misread still fails.
+fn expectNoSecretWordIn(alloc: Allocator, text: []const u8) !void {
     const shown = beforeSecretCut(text);
     try std.testing.expect(!text_utils.hasSecretKeyPart(shown));
     try std.testing.expect(!holdsSecretWord(shown));
+    const holds = escapeReadingsHoldSecretWord(alloc, shown) catch |err| switch (err) {
+        // The fuzz target's fixed buffer ran out: this round checks nothing more.
+        error.OutOfMemory => return,
+    };
+    try std.testing.expect(!holds);
 }
 
 /// Every string in `value` holds no secret-named word before its cut, as
 /// `expectNoSecretWordIn` checks.
-fn expectNoSecretWordShown(value: std.json.Value) !void {
+fn expectNoSecretWordShown(alloc: Allocator, value: std.json.Value) !void {
     switch (value) {
-        .string => |text| try expectNoSecretWordIn(text),
-        .array => |array| for (array.items) |item| try expectNoSecretWordShown(item),
-        .object => |object| for (object.values()) |item| try expectNoSecretWordShown(item),
+        .string => |text| try expectNoSecretWordIn(alloc, text),
+        .array => |array| for (array.items) |item| try expectNoSecretWordShown(alloc, item),
+        .object => |object| for (object.values()) |item| try expectNoSecretWordShown(alloc, item),
         else => {},
     }
+}
+
+/// The JSON decodes the oracle reads, as many as the scan's levels.
+const oracle_json_levels = 3;
+
+/// Whether `text` holds a name or part of the key rule in one of the
+/// readings the scan must cover, written apart from the scan so that the
+/// fuzz target checks it: `text` decoded as JSON zero to three times, each
+/// time as a JSON parser decodes a string, then with URL escapes decoded or
+/// not. A byte that an escape wrote is taken as it is by every later decode,
+/// as the scan takes it: `\u005c` is a backslash that starts no escape.
+fn escapeReadingsHoldSecretWord(alloc: Allocator, text: []const u8) Allocator.Error!bool {
+    const bytes = try alloc.dupe(u8, text);
+    defer alloc.free(bytes);
+    const written = try alloc.alloc(bool, text.len);
+    defer alloc.free(written);
+    @memset(written, false);
+    const url_read = try alloc.alloc(u8, text.len);
+    defer alloc.free(url_read);
+    var len = text.len;
+    var decodes: usize = 0;
+    while (true) : (decodes += 1) {
+        if (text_utils.hasSecretKeyPart(bytes[0..len])) return true;
+        if (text_utils.hasSecretKeyPart(oracleUrlDecode(url_read, bytes[0..len], written[0..len]))) return true;
+        if (decodes == oracle_json_levels) return false;
+        len = oracleJsonDecode(bytes[0..len], written[0..len]);
+    }
+}
+
+/// Decodes the JSON string escapes in `bytes` in place, as a JSON parser
+/// does, and marks each byte an escape wrote in `written`. A pair of
+/// backslashes stays a backslash that a later decode reads, and an escape
+/// that is not one stays as its bytes. Returns the decoded length.
+fn oracleJsonDecode(bytes: []u8, written: []bool) usize {
+    var in: usize = 0;
+    var out: usize = 0;
+    while (in < bytes.len) {
+        var byte = bytes[in];
+        var from_escape = written[in];
+        var len: usize = 1;
+        if (byte == '\\' and !from_escape and in + 1 < bytes.len and !written[in + 1]) {
+            switch (bytes[in + 1]) {
+                '\\' => len = 2,
+                '"', '/' => {
+                    byte = bytes[in + 1];
+                    from_escape = true;
+                    len = 2;
+                },
+                'b', 'f', 'n', 'r', 't' => {
+                    byte = ' ';
+                    from_escape = true;
+                    len = 2;
+                },
+                'u' => if (in + 6 <= bytes.len and std.mem.findScalar(bool, written[in + 2 .. in + 6], true) == null) {
+                    if (oracleHex(bytes[in + 2 .. in + 6])) |code| {
+                        byte = if (code < 0x80) @intCast(code) else ' ';
+                        from_escape = true;
+                        len = 6;
+                    }
+                },
+                else => {},
+            }
+        }
+        bytes[out] = byte;
+        written[out] = from_escape;
+        out += 1;
+        in += len;
+    }
+    return out;
+}
+
+/// `bytes` with each URL `%XX` escape of its own bytes that spells a word
+/// byte decoded, and any other escape read as a space, written to `out`.
+fn oracleUrlDecode(out: []u8, bytes: []const u8, written: []const bool) []const u8 {
+    var in: usize = 0;
+    var len: usize = 0;
+    while (in < bytes.len) : (len += 1) {
+        if (bytes[in] == '%' and in + 3 <= bytes.len and std.mem.findScalar(bool, written[in .. in + 3], true) == null) {
+            if (oracleHex(bytes[in + 1 .. in + 3])) |value| {
+                out[len] = if (isWordByte(@intCast(value))) @intCast(value) else ' ';
+                in += 3;
+                continue;
+            }
+        }
+        out[len] = bytes[in];
+        in += 1;
+    }
+    return out[0..len];
+}
+
+fn oracleHex(digits: []const u8) ?u16 {
+    for (digits) |digit| if (!std.ascii.isHex(digit)) return null;
+    return std.fmt.parseInt(u16, digits, 16) catch null;
 }
 
 /// Fuzzed bytes as a call's arguments and as its result: arguments show as
@@ -807,12 +1043,12 @@ fn fuzzToolCallJson(_: void, smith: *std.testing.Smith) !void {
         };
         try std.testing.expect(parsed == .object);
         try expectStringsWithinCut(parsed);
-        try expectNoSecretWordShown(parsed);
+        try expectNoSecretWordShown(alloc, parsed);
     }
     const preview = previewResult(alloc, input) catch return;
     try std.testing.expect(preview.text.len <= text_max_bytes + cut_marker_max_bytes);
     try std.testing.expect(std.unicode.utf8ValidateSlice(preview.text));
-    try expectNoSecretWordIn(preview.text);
+    try expectNoSecretWordIn(alloc, preview.text);
     try std.testing.expectEqual(input.len, preview.bytes);
 }
 
@@ -845,6 +1081,8 @@ test "fx ask tool call arguments and results stay bounded JSON on fuzzed bytes" 
             "a?api%5Fkey=v&x=\\\\\\\\n",
             "{\"%4api_key\": \"v\"}\n{\"\\u004api_key\": 1}",
             "{\"%4a\\u0070i_key\": \"v\"}",
+            "{\"o\":\"{\\\"\\\\\\\\u004a\\\\u0070\\u0069_key\\\": \\\"v\\\"}\"}",
+            "x: \\\\u004a%70i_key: v\n\\u+04a\\u0070i_key: w",
         }) ++ @import("fuzz_corpus").ask_tool_call_json.*),
     });
 }

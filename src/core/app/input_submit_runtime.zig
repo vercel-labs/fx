@@ -1446,7 +1446,7 @@ pub fn SubmitRuntime(comptime App: type) type {
             return app.slashRegistry().lookup(text[0..command_end]);
         }
 
-        pub const ExternalPromptResult = enum {
+        const ExternalPromptResult = enum {
             applied,
             busy,
             rejected,
@@ -1707,6 +1707,9 @@ pub fn SubmitRuntime(comptime App: type) type {
             if (comptime @hasField(App, "mcp") and @hasDecl(@FieldType(App, "mcp"), "dismissHostStatus")) {
                 if (!mcp_loaded) app.mcp.dismissHostStatus();
             }
+            // The first prompt starts the MCP servers whose tool names fx
+            // holds none of; a launch starts none.
+            if (comptime @hasField(App, "mcp") and @hasDecl(@FieldType(App, "mcp"), "noteFirstUse")) app.mcp.noteFirstUse();
             switch (try installPendingSubmission(app, agent, prompt, skill_tokens)) {
                 .installed => return .pending,
                 .held => return .held,
@@ -2741,11 +2744,11 @@ const CompactionAdmissionFake = struct {
             pub fn settleCompactionActivity(self: *@This(), id: compaction_activity.OperationId, feedback: compaction_activity.Feedback) void {
                 self.activity.settle(id, feedback, 0);
             }
-            pub fn rejectCompactionActivity(self: *@This(), outcome: compaction_activity.Outcome) void {
+            fn rejectCompactionActivity(self: *@This(), outcome: compaction_activity.Outcome) void {
                 const id = self.activity.begin(.manual, null, 0);
                 self.activity.settle(id, .{ .outcome = outcome }, 0);
             }
-            pub fn isProcessing(self: *@This()) bool {
+            fn isProcessing(self: *@This()) bool {
                 return self.busy;
             }
             pub fn queuedPromptCount(self: *@This()) usize {
@@ -2757,7 +2760,7 @@ const CompactionAdmissionFake = struct {
             pub fn releaseTurnStartHold(self: *@This()) void {
                 self.released_holds += 1;
             }
-            pub fn clearQueuedPrompts(self: *@This(), _: std.mem.Allocator, _: []const types.ImageAttachment) void {
+            fn clearQueuedPrompts(self: *@This(), _: std.mem.Allocator, _: []const types.ImageAttachment) void {
                 self.queued = 0;
             }
         } = .{},
@@ -2783,7 +2786,7 @@ const CompactionAdmissionFake = struct {
         SubmitRuntime(CompactionAdmissionFake).clear_context_compaction(self, self.agent(), "test_cleanup");
         self.notices.deinit(self.alloc);
     }
-    pub fn hasContextToCompact(self: *CompactionAdmissionFake, _: anytype) bool {
+    fn hasContextToCompact(self: *CompactionAdmissionFake, _: anytype) bool {
         return self.has_context;
     }
     pub fn collectPendingPromptCredential(self: *CompactionAdmissionFake, _: anytype) !@TypeOf(self.readiness) {
@@ -2804,7 +2807,7 @@ const CompactionAdmissionFake = struct {
         try self.notices.appendSlice(self.alloc, notice.body);
     }
 
-    pub fn agent(self: anytype) @TypeOf(&self.main_agent) {
+    fn agent(self: anytype) @TypeOf(&self.main_agent) {
         return &self.main_agent;
     }
 };
@@ -2923,7 +2926,7 @@ const PendingLifecycleFake = struct {
     prompt_history: struct {
         accepted: std.ArrayList([]u8) = .empty,
 
-        pub fn recordAccepted(self: *@This(), alloc: std.mem.Allocator, _: i64, _: []const u8, text: []const u8) enum { appended, warning } {
+        fn recordAccepted(self: *@This(), alloc: std.mem.Allocator, _: i64, _: []const u8, text: []const u8) enum { appended, warning } {
             const copy = alloc.dupe(u8, text) catch return .warning;
             self.accepted.append(alloc, copy) catch {
                 alloc.free(copy);
@@ -2932,11 +2935,11 @@ const PendingLifecycleFake = struct {
             return .appended;
         }
 
-        pub fn lastAppendError(_: *const @This()) ?anyerror {
+        fn lastAppendError(_: *const @This()) ?anyerror {
             return null;
         }
 
-        pub fn noteAppendWarningShown(_: *@This()) void {}
+        fn noteAppendWarningShown(_: *@This()) void {}
 
         fn deinit(self: *@This(), alloc: std.mem.Allocator) void {
             for (self.accepted.items) |text| alloc.free(text);
@@ -2992,7 +2995,7 @@ const PendingLifecycleFake = struct {
                 self.cancel_count += 1;
             }
 
-            pub fn clearQueuedPrompts(self: *@This(), _: std.mem.Allocator, _: []const types.ImageAttachment) void {
+            fn clearQueuedPrompts(self: *@This(), _: std.mem.Allocator, _: []const types.ImageAttachment) void {
                 self.queued_turn_id = null;
             }
 
@@ -3037,7 +3040,7 @@ const PendingLifecycleFake = struct {
     hook_gate: struct {
         pending: bool = false,
 
-        pub fn isPending(self: *const @This()) bool {
+        fn isPending(self: *const @This()) bool {
             return self.pending;
         }
     } = .{},
@@ -3089,7 +3092,7 @@ const PendingLifecycleFake = struct {
         self.held_admission_count += 1;
     }
 
-    pub fn enqueuePrompt(self: *PendingLifecycleFake, _: []const u8) !bool {
+    fn enqueuePrompt(self: *PendingLifecycleFake, _: []const u8) !bool {
         self.enqueued_prompt_count += 1;
         return true;
     }
@@ -3165,7 +3168,7 @@ const PendingLifecycleFake = struct {
         return self.mcp_reload;
     }
 
-    pub fn holdMcpReloadPastTurn(self: *PendingLifecycleFake) bool {
+    fn holdMcpReloadPastTurn(self: *PendingLifecycleFake) bool {
         if (self.mcp_reload_changing) return false;
         self.mcp_reload_held_past_turn += 1;
         return true;

@@ -1,19 +1,18 @@
+"""Compares a stripped ReleaseSafe fx binary with its base commit's and judges
+it against the size budget: per pull request growth, the checked-in ceilings
+in `scripts/binary-size-ceilings.json`, and the rule that a ceiling changes in
+a pull request of its own. `scripts/binary_size_attribution.py` names the
+symbols behind a growth."""
+
 from __future__ import annotations
 
 import argparse
 import hashlib
 import json
-import math
-import os
 import pathlib
 import re
-import shlex
-import struct
-import sys
-import tempfile
-from collections.abc import Mapping, Sequence
+from collections.abc import Sequence
 
-from scripts import child_process, clean_git, zig_verbose
 from scripts.zig_imports import display
 
 
@@ -23,50 +22,51 @@ CEILINGS_FILE = "scripts/binary-size-ceilings.json"
 GROWTH_LABEL = "ci:size-growth"
 WARN_GROWTH_BYTES = 16 * KIB
 FAIL_GROWTH_BYTES = 32 * KIB
-DEFAULT_WARNING_BYTES = WARN_GROWTH_BYTES
 NEAR_CEILING_HEADROOM_BYTES = 64 * KIB
 # Warn-only for the first week; flip to True in a one-line PR to fail CI.
 ENFORCE_BUDGET = False
-ZIG_BUILD_TIMEOUT_S = 900.0
-GIT_WORKTREE_TIMEOUT_S = 120.0
+CHANGED_FILES_SHOWN = 5
 
 SHA_PATTERN = re.compile(r"[0-9a-f]{40}")
 TARGET_PATTERN = re.compile(r"[A-Za-z0-9_.-]+")
 SEGMENT_PATTERN = re.compile(r"^Segment\s+(\S+):\s+(\d+)")
 SECTION_PATTERN = re.compile(r"^Section\s+(\S+):\s+(\d+)")
 ELF_SECTION_PATTERN = re.compile(r"^(\S+)\s+(\d+)\s+(?:0x)?[0-9A-Fa-f]+$")
-NM_LINE_PATTERN = re.compile(r"^([0-9A-Fa-f]+)\s+([0-9A-Fa-f]+)\s+([A-Za-z])\s+(.+)$")
-
-ELF_MAGIC = b"\x7fELF"
-ELF_CLASS_64 = 2
-ELF_DATA_LSB = 1
-ELF_SHT_SYMTAB = 2
-ELF_STT_FUNC = 2
-TWO_SEGMENT_NAMESPACE_ROOTS = frozenset({"core", "tools", "acp", "ui"})
-UNNAMED_NAMESPACE = "<unnamed>"
-TOP_NAMESPACES = 10
-TOP_FUNCTIONS = 15
+GIT_PATH_ESCAPES = {
+    "a": 0x07, "b": 0x08, "f": 0x0C, "n": 0x0A,
+    "r": 0x0D, "t": 0x09, "v": 0x0B, "\\": 0x5C, '"': 0x22,
+}
 
 
 class BinarySizeError(RuntimeError):
     pass
 
 
-def sha256_file(path: pathlib.Path) -> str:
+def read_outside_text(path: pathlib.Path, label: str) -> str:
+    """The text of a file that a tool outside this script wrote, such as git
+    or nm. Bytes that are not UTF-8 stay as surrogate escapes, which
+    `display` shows as \\xNN; a file that cannot be read is a BinarySizeError."""
+    try:
+        return path.read_text(encoding="utf-8", errors="surrogateescape")
+    except OSError as error:
+        raise BinarySizeError(f"could not read {label} {path}: {error}") from error
+
+
+def _sha256_file(path: pathlib.Path) -> str:
     digest = hashlib.sha256()
     with path.open("rb") as stream:
-        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+        for chunk in iter(lambda: stream.read(MIB), b""):
             digest.update(chunk)
     return digest.hexdigest()
 
 
-def artifact_evidence(path: pathlib.Path, source_sha: str) -> dict[str, object]:
+def _artifact_evidence(path: pathlib.Path, source_sha: str) -> dict[str, object]:
     if not path.is_file() or path.stat().st_size <= 0:
         raise BinarySizeError(f"binary is missing or empty: {path}")
     size_bytes = path.stat().st_size
     return {
         "source_sha": source_sha,
-        "sha256": sha256_file(path),
+        "sha256": _sha256_file(path),
         "size_bytes": size_bytes,
         "size_kib": size_bytes / KIB,
         "size_mib": size_bytes / MIB,
@@ -92,75 +92,81 @@ def load_ceilings(path: pathlib.Path) -> dict[str, int]:
     return ceilings
 
 
-def _unquote_git_path(raw: str) -> str:
-    if len(raw) >= 2 and raw[0] == '"' and raw[-1] == '"':
-        inner = raw[1:-1]
-        out = bytearray()
-        index = 0
-        escapes = {
-            "a": 0x07, "b": 0x08, "f": 0x0C, "n": 0x0A,
-            "r": 0x0D, "t": 0x09, "v": 0x0B, "\\": 0x5C, '"': 0x22,
-        }
-        while index < len(inner):
-            ch = inner[index]
-            if ch == "\\" and index + 1 < len(inner):
-                nxt = inner[index + 1]
-                if nxt in escapes:
-                    out.append(escapes[nxt])
-                    index += 2
-                    continue
-                if "0" <= nxt <= "7":
-                    octal = inner[index + 1 : index + 4]
-                    if len(octal) == 3 and all("0" <= c <= "7" for c in octal):
-                        out.append(int(octal, 8))
-                        index += 4
-                        continue
-            out.extend(ch.encode("utf-8"))
+def _unescape_git_path(inner: str) -> bytes:
+    out = bytearray()
+    index = 0
+    while index < len(inner):
+        ch = inner[index]
+        nxt = inner[index + 1] if index + 1 < len(inner) else ""
+        octal = inner[index + 1 : index + 4]
+        if ch == "\\" and nxt in GIT_PATH_ESCAPES:
+            out.append(GIT_PATH_ESCAPES[nxt])
+            index += 2
+        elif ch == "\\" and len(octal) == 3 and all("0" <= c <= "7" for c in octal):
+            out.append(int(octal, 8))
+            index += 4
+        else:
+            out.extend(ch.encode("utf-8", "surrogateescape"))
             index += 1
-        return out.decode("utf-8", "replace")
-    return raw
+    return bytes(out)
 
 
-def parse_changed_files(text: str) -> tuple[tuple[str, str], ...]:
-    """Parse `git diff --name-status` (normal or `-z` NUL-delimited) into
-    `(status, path)` pairs without stripping spaces from filenames.
+def _unquote_git_path(raw: str) -> str:
+    """A path as `git diff --name-status` wrote it, without git's C quoting."""
+    if len(raw) < 2 or raw[0] != '"' or raw[-1] != '"':
+        return raw
+    return _unescape_git_path(raw[1:-1]).decode("utf-8", "surrogateescape")
 
-    For renames/copies (`R100` / `C100`), records both old and new paths so
-    moving or renaming the ceilings file alongside another change is caught.
-    """
-    if "\x00" in text:
-        tokens = text.split("\x00")
-        if tokens and tokens[-1] == "":
-            tokens.pop()
-        entries: list[tuple[str, str]] = []
-        index = 0
-        while index < len(tokens):
-            status = tokens[index]
-            if not status:
-                raise BinarySizeError("malformed NUL-delimited name-status output")
-            needs_two = status[0] in ("R", "C")
-            needed = 2 if needs_two else 1
-            if index + needed >= len(tokens):
-                raise BinarySizeError(f"truncated NUL-delimited name-status entry: {status!r}")
-            for offset in range(1, needed + 1):
-                entries.append((status, tokens[index + offset]))
-            index += needed + 1
-        return tuple(entries)
 
-    entries = []
+def _parse_nul_name_status(text: str) -> tuple[tuple[str, str], ...]:
+    tokens = text.split("\x00")
+    if tokens and tokens[-1] == "":
+        tokens.pop()
+    entries: list[tuple[str, str]] = []
+    index = 0
+    while index < len(tokens):
+        status = tokens[index]
+        if not status.strip():
+            raise BinarySizeError("malformed NUL-delimited name-status output: empty status")
+        needed = 2 if status[0] in ("R", "C") else 1
+        if index + needed >= len(tokens):
+            raise BinarySizeError(f"truncated NUL-delimited name-status entry: {display(status)!r}")
+        for path in tokens[index + 1 : index + 1 + needed]:
+            if not path:
+                raise BinarySizeError(f"empty path in NUL-delimited name-status entry: {display(status)!r}")
+            entries.append((status, path))
+        index += needed + 1
+    return tuple(entries)
+
+
+def _parse_line_name_status(text: str) -> tuple[tuple[str, str], ...]:
+    entries: list[tuple[str, str]] = []
     for raw_line in text.splitlines():
         line = raw_line.rstrip("\r\n")
         if not line:
             continue
         parts = line.split("\t")
-        if len(parts) < 2:
-            raise BinarySizeError(f"malformed name-status line: {line!r}")
         status = parts[0].strip()
+        if len(parts) < 2 or not status:
+            raise BinarySizeError(f"malformed name-status line: {display(line)!r}")
         for raw_path in parts[1:]:
             if not raw_path:
-                raise BinarySizeError(f"empty path in name-status line: {line!r}")
+                raise BinarySizeError(f"empty path in name-status line: {display(line)!r}")
             entries.append((status, _unquote_git_path(raw_path)))
     return tuple(entries)
+
+
+def parse_changed_files(text: str) -> tuple[tuple[str, str], ...]:
+    """Parse `git diff --name-status` (normal or `-z` NUL-delimited) into
+    `(status, path)` pairs without stripping spaces from filenames. Every
+    entry needs a status and a path.
+
+    For renames/copies (`R100` / `C100`), records both old and new paths so
+    moving or renaming the ceilings file alongside another change is caught.
+    """
+    if "\x00" in text:
+        return _parse_nul_name_status(text)
+    return _parse_line_name_status(text)
 
 
 def parse_macho_sections(path: pathlib.Path) -> tuple[dict[str, int], dict[str, int]]:
@@ -231,7 +237,7 @@ def parse_sections(
     raise BinarySizeError(f"unsupported target: {target}")
 
 
-def deltas(base: dict[str, int], head: dict[str, int]) -> dict[str, int]:
+def _deltas(base: dict[str, int], head: dict[str, int]) -> dict[str, int]:
     return {
         key: head.get(key, 0) - base.get(key, 0)
         for key in sorted(set(base) | set(head))
@@ -249,6 +255,13 @@ def format_mib(value: int, *, signed: bool = False) -> str:
     return f"{format(value / MIB, fmt)} MiB"
 
 
+def _growth_detail(delta_bytes: int) -> str:
+    return (
+        f"{delta_bytes:+,} bytes ({format_kib(delta_bytes, signed=True)}, "
+        f"{format_mib(delta_bytes, signed=True)})"
+    )
+
+
 def _ceiling_change_failure(
     changed_files: Sequence[tuple[str, str]],
 ) -> str | None:
@@ -258,12 +271,64 @@ def _ceiling_change_failure(
     others = sorted({path for _status, path in changed_files if path != CEILINGS_FILE})
     if not ceiling_changed or not others:
         return None
-    shown = ", ".join(others[:5])
-    more = f" and {len(others) - 5} more" if len(others) > 5 else ""
+    shown = ", ".join(display(path) for path in others[:CHANGED_FILES_SHOWN])
+    hidden = len(others) - CHANGED_FILES_SHOWN
+    more = f" and {hidden} more" if hidden > 0 else ""
     return (
         f"{CEILINGS_FILE} changed together with other files ({shown}{more}). "
         "Change a ceiling in a pull request of its own."
     )
+
+
+def _growth_findings(
+    *,
+    target: str,
+    delta_bytes: int,
+    event: str,
+    growth_label: bool,
+    warn_growth_bytes: int,
+    fail_growth_bytes: int,
+) -> tuple[list[str], list[str]]:
+    """The warnings and failures for growth over the base commit."""
+    grew = f"{target} ReleaseSafe grew by {_growth_detail(delta_bytes)}"
+    fail_limit = format_kib(fail_growth_bytes, signed=True)
+    if delta_bytes < warn_growth_bytes:
+        return [], []
+    if delta_bytes < fail_growth_bytes:
+        warn_limit = format_kib(warn_growth_bytes, signed=True)
+        return [f"{grew}, at or above the {warn_limit} warning threshold."], []
+    if event != "pull_request":
+        return [f"{grew} (threshold {fail_limit}; warn-only on {event})."], []
+    if growth_label:
+        return [f"{grew}, allowed by the {GROWTH_LABEL} label."], []
+    return [], [
+        f"{grew}, over the {fail_limit} limit. If this growth is intended, "
+        f"add the {GROWTH_LABEL} label and re-run."
+    ]
+
+
+def _ceiling_findings(
+    *,
+    target: str,
+    head_bytes: int,
+    ceiling_bytes: int,
+    near_ceiling_headroom_bytes: int,
+) -> tuple[list[str], list[str]]:
+    """The warnings and failures for the total size against its ceiling."""
+    headroom_bytes = ceiling_bytes - head_bytes
+    size = f"{target} ReleaseSafe is {head_bytes:,} bytes ({format_mib(head_bytes)})"
+    ceiling = f"{ceiling_bytes:,} bytes ({format_mib(ceiling_bytes)}"
+    if headroom_bytes < 0:
+        over = -headroom_bytes
+        return [], [f"{size}, {over:,} bytes ({format_kib(over)}) over its ceiling of {ceiling})."]
+    if headroom_bytes >= near_ceiling_headroom_bytes:
+        return [], []
+    return [
+        f"{size}, with {format_kib(headroom_bytes)} ({format_mib(headroom_bytes)}) left under "
+        f"its ceiling of {ceiling}; warn below {format_kib(near_ceiling_headroom_bytes)} / "
+        f"{format_mib(near_ceiling_headroom_bytes)}). Raise the ceiling in a pull "
+        "request of its own before it blocks."
+    ], []
 
 
 def judge_budget(
@@ -291,62 +356,32 @@ def judge_budget(
     warnings: list[str] = []
     failures: list[str] = []
     needs_attribution = False
-
     if base_bytes is not None:
         delta_bytes = head_bytes - base_bytes
-        if delta_bytes >= fail_growth_bytes:
-            needs_attribution = True
-            detail = (
-                f"{delta_bytes:+,} bytes ({format_kib(delta_bytes, signed=True)}, "
-                f"{format_mib(delta_bytes, signed=True)})"
-            )
-            if event != "pull_request":
-                warnings.append(
-                    f"{target} ReleaseSafe grew by {detail} (threshold "
-                    f"+{fail_growth_bytes // KIB} KiB; warn-only on {event})."
-                )
-            elif growth_label:
-                warnings.append(
-                    f"{target} ReleaseSafe grew by {detail}, allowed by the "
-                    f"{GROWTH_LABEL} label."
-                )
-            else:
-                failures.append(
-                    f"{target} ReleaseSafe grew by {detail}, over the "
-                    f"+{fail_growth_bytes // KIB} KiB limit. If this growth is intended, "
-                    f"add the {GROWTH_LABEL} label and re-run."
-                )
-        elif delta_bytes >= warn_growth_bytes:
-            needs_attribution = True
-            detail = (
-                f"{delta_bytes:+,} bytes ({format_kib(delta_bytes, signed=True)}, "
-                f"{format_mib(delta_bytes, signed=True)})"
-            )
-            warnings.append(
-                f"{target} ReleaseSafe grew by {detail}, at or above the "
-                f"+{warn_growth_bytes // KIB} KiB warning threshold."
-            )
+        growth_warnings, growth_failures = _growth_findings(
+            target=target,
+            delta_bytes=delta_bytes,
+            event=event,
+            growth_label=growth_label,
+            warn_growth_bytes=warn_growth_bytes,
+            fail_growth_bytes=fail_growth_bytes,
+        )
+        warnings += growth_warnings
+        failures += growth_failures
+        needs_attribution = delta_bytes >= warn_growth_bytes
 
     headroom_bytes: int | None = None
     if ceiling_bytes is not None:
         headroom_bytes = ceiling_bytes - head_bytes
-        if head_bytes > ceiling_bytes:
-            needs_attribution = True
-            over = head_bytes - ceiling_bytes
-            failures.append(
-                f"{target} ReleaseSafe is {head_bytes:,} bytes ({format_mib(head_bytes)}), "
-                f"{over:,} bytes ({format_kib(over)}) over its ceiling of "
-                f"{ceiling_bytes:,} bytes ({format_mib(ceiling_bytes)})."
-            )
-        elif headroom_bytes < near_ceiling_headroom_bytes:
-            warnings.append(
-                f"{target} ReleaseSafe is {head_bytes:,} bytes ({format_mib(head_bytes)}), "
-                f"with {format_kib(headroom_bytes)} ({format_mib(headroom_bytes)}) left under "
-                f"its ceiling of {ceiling_bytes:,} bytes ({format_mib(ceiling_bytes)}; "
-                f"warn below {format_kib(near_ceiling_headroom_bytes)} / "
-                f"{format_mib(near_ceiling_headroom_bytes)}). Raise the ceiling in a pull "
-                "request of its own before it blocks."
-            )
+        ceiling_warnings, ceiling_failures = _ceiling_findings(
+            target=target,
+            head_bytes=head_bytes,
+            ceiling_bytes=ceiling_bytes,
+            near_ceiling_headroom_bytes=near_ceiling_headroom_bytes,
+        )
+        warnings += ceiling_warnings
+        failures += ceiling_failures
+        needs_attribution = needs_attribution or headroom_bytes < 0
 
     if event == "pull_request" and changed_files is not None:
         ceiling_failure = _ceiling_change_failure(changed_files)
@@ -395,8 +430,8 @@ def build_report(
         max(FAIL_GROWTH_BYTES, warning_bytes) if fail_bytes is None else fail_bytes
     )
 
-    base = artifact_evidence(base_binary, base_sha)
-    head = artifact_evidence(head_binary, head_sha)
+    base = _artifact_evidence(base_binary, base_sha)
+    head = _artifact_evidence(head_binary, head_sha)
     base_segments, base_section_values = parse_sections(base_sections, target)
     head_segments, head_section_values = parse_sections(head_sections, target)
     delta_bytes = int(head["size_bytes"]) - int(base["size_bytes"])
@@ -446,13 +481,9 @@ def build_report(
             "percent": (delta_bytes / int(base["size_bytes"])) * 100,
         },
         "budget": budget,
-        "segment_deltas_bytes": deltas(base_segments, head_segments),
-        "section_deltas_bytes": deltas(base_section_values, head_section_values),
+        "segment_deltas_bytes": _deltas(base_segments, head_segments),
+        "section_deltas_bytes": _deltas(base_section_values, head_section_values),
     }
-
-
-def signed_bytes(value: int) -> str:
-    return f"{value:+,} bytes"
 
 
 def append_delta_table(
@@ -473,13 +504,10 @@ def append_delta_table(
     lines.extend(f"| `{name}` | {value:+,} |" for name, value in ranked)
 
 
-def markdown_report(report: dict[str, object]) -> str:
-    base = report["base"]
-    head = report["head"]
+def _signal_line(report: dict[str, object]) -> str:
+    """The one line under the size table that says what the change means."""
     delta = report["delta"]
     budget = report.get("budget")
-    assert isinstance(base, dict)
-    assert isinstance(head, dict)
     assert isinstance(delta, dict)
     status = str(report["status"])
     direction = str(delta["direction"])
@@ -488,27 +516,68 @@ def markdown_report(report: dict[str, object]) -> str:
     fail_bytes = int(report.get("fail_threshold_bytes", FAIL_GROWTH_BYTES))
     budget_failures = budget.get("failures", []) if isinstance(budget, dict) else []
     if status == "fail":
-        signal = (
+        return (
             "Budget failed: see the budget findings below "
-            f"(warn +{warning_bytes // KIB} KiB, limit +{fail_bytes // KIB} KiB)."
+            f"(warn {format_kib(warning_bytes, signed=True)}, "
+            f"limit {format_kib(fail_bytes, signed=True)})."
         )
-    elif status == "warning" and delta_bytes >= warning_bytes:
-        signal = (
+    if status == "warning" and delta_bytes >= warning_bytes:
+        return (
             "Review recommended: the increase meets the warning threshold of "
-            f"{warning_bytes:,} bytes ({warning_bytes / MIB:.6f} MiB, "
-            f"{warning_bytes / KIB:.2f} KiB)."
+            f"{warning_bytes:,} bytes ({format_mib(warning_bytes)}, {format_kib(warning_bytes)})."
         )
-    elif status == "warning" and budget_failures:
-        signal = "Budget warning (warn-only): see the budget failures below."
-    elif status == "warning":
-        signal = "Budget warning: see the budget warnings below."
-    elif direction == "decrease":
-        signal = "The PR binary is smaller than the base binary."
-    elif direction == "unchanged":
-        signal = "The PR and base binaries have the same file size."
-    else:
-        signal = "The increase is within the binary size budget."
+    if status == "warning" and budget_failures:
+        return "Budget warning (warn-only): see the budget failures below."
+    if status == "warning":
+        return "Budget warning: see the budget warnings below."
+    if direction == "decrease":
+        return "The PR binary is smaller than the base binary."
+    if direction == "unchanged":
+        return "The PR and base binaries have the same file size."
+    return "The increase is within the binary size budget."
 
+
+def _budget_lines(budget: dict[str, object]) -> list[str]:
+    """The ceiling line and the budget's failures and warnings."""
+    lines: list[str] = []
+    ceiling_bytes = budget.get("ceiling_bytes")
+    headroom_bytes = budget.get("headroom_bytes")
+    enforced = bool(budget.get("enforced", False))
+    failures = budget.get("failures", [])
+    warnings = budget.get("warnings", [])
+    assert isinstance(failures, list)
+    assert isinstance(warnings, list)
+    if isinstance(ceiling_bytes, int) and isinstance(headroom_bytes, int):
+        side = "under" if headroom_bytes >= 0 else "over"
+        lines.extend(
+            [
+                "",
+                (
+                    f"Ceiling: {ceiling_bytes:,} bytes ({format_mib(ceiling_bytes)}); "
+                    f"{format_kib(abs(headroom_bytes))} ({format_mib(abs(headroom_bytes))}) "
+                    f"{side} ceiling. Enforcement: "
+                    f"`{'enforced' if enforced else 'warn-only'}`."
+                ),
+            ]
+        )
+    if failures:
+        heading = "## Budget failures" if enforced else "## Budget failures (warn-only)"
+        lines.extend(["", heading, ""])
+        lines.extend(f"- {item}" for item in failures)
+    if warnings:
+        lines.extend(["", "## Budget warnings", ""])
+        lines.extend(f"- {item}" for item in warnings)
+    return lines
+
+
+def markdown_report(report: dict[str, object]) -> str:
+    base = report["base"]
+    head = report["head"]
+    delta = report["delta"]
+    budget = report.get("budget")
+    assert isinstance(base, dict)
+    assert isinstance(head, dict)
+    assert isinstance(delta, dict)
     lines: list[str] = [
         "# Binary size",
         "",
@@ -530,42 +599,16 @@ def markdown_report(report: dict[str, object]) -> str:
         ),
         "",
         (
-            f"Change: **{signed_bytes(int(delta['size_bytes']))}** "
+            f"Change: **{int(delta['size_bytes']):+,} bytes** "
             f"({format_kib(int(delta['size_bytes']), signed=True)}, "
             f"{float(delta['size_mib']):+.6f} MiB, "
             f"{float(delta['percent']):+.3f}%)."
         ),
         "",
-        signal,
+        _signal_line(report),
     ]
     if isinstance(budget, dict):
-        ceiling_bytes = budget.get("ceiling_bytes")
-        headroom_bytes = budget.get("headroom_bytes")
-        enforced = bool(budget.get("enforced", False))
-        failures = budget.get("failures", [])
-        warnings = budget.get("warnings", [])
-        assert isinstance(failures, list)
-        assert isinstance(warnings, list)
-        if isinstance(ceiling_bytes, int) and isinstance(headroom_bytes, int):
-            side = "under" if headroom_bytes >= 0 else "over"
-            lines.extend(
-                [
-                    "",
-                    (
-                        f"Ceiling: {ceiling_bytes:,} bytes ({format_mib(ceiling_bytes)}); "
-                        f"{format_kib(abs(headroom_bytes))} ({format_mib(abs(headroom_bytes))}) "
-                        f"{side} ceiling. Enforcement: "
-                        f"`{'enforced' if enforced else 'warn-only'}`."
-                    ),
-                ]
-            )
-        if failures:
-            heading = "## Budget failures" if enforced else "## Budget failures (warn-only)"
-            lines.extend(["", heading, ""])
-            lines.extend(f"- {item}" for item in failures)
-        if warnings:
-            lines.extend(["", "## Budget warnings", ""])
-            lines.extend(f"- {item}" for item in warnings)
+        lines += _budget_lines(budget)
 
     segment_deltas = report["segment_deltas_bytes"]
     section_deltas = report["section_deltas_bytes"]
@@ -581,359 +624,9 @@ def markdown_report(report: dict[str, object]) -> str:
     return "\n".join(lines) + "\n"
 
 
-def _read_c_string(buf: bytes, start: int, end: int, label: str) -> str:
-    if start < 0 or start >= end or end > len(buf):
-        raise BinarySizeError(f"{label} string offset out of bounds")
-    nul = buf.find(b"\x00", start, end)
-    if nul == -1:
-        raise BinarySizeError(f"{label} string is not NUL-terminated")
-    return buf[start:nul].decode("utf-8", "replace")
-
-
-def read_elf64_function_symbols(path: pathlib.Path) -> dict[str, int]:
-    """Read sized `STT_FUNC` symbol totals from an unstripped little-endian ELF64
-    file's `.symtab`, deduplicating aliases that share `(address, size)`."""
-    if not path.is_file():
-        raise BinarySizeError(f"ELF binary does not exist: {path}")
-    buf = path.read_bytes()
-    if len(buf) < 64 or buf[:4] != ELF_MAGIC:
-        raise BinarySizeError(f"not an ELF file: {path}")
-    if buf[4] != ELF_CLASS_64 or buf[5] != ELF_DATA_LSB:
-        raise BinarySizeError(f"expected little-endian ELF64: {path}")
-    e_shoff, _, _, _, e_shentsize, e_shnum, _e_shstrndx = struct.unpack_from(
-        "<QIIHHHH", buf, 40
-    )
-    if e_shoff == 0 or e_shnum == 0 or e_shentsize < 64:
-        raise BinarySizeError(f"ELF file has no section table: {path}")
-    table_end = e_shoff + e_shnum * e_shentsize
-    if table_end > len(buf):
-        raise BinarySizeError(f"ELF section table is truncated: {path}")
-
-    sections: list[tuple[int, int, int, int, int, int, int, int, int, int]] = []
-    for index in range(e_shnum):
-        sections.append(
-            struct.unpack_from("<IIQQQQIIQQ", buf, e_shoff + index * e_shentsize)
-        )
-
-    symtab = next((sec for sec in sections if sec[1] == ELF_SHT_SYMTAB), None)
-    if symtab is None:
-        raise BinarySizeError(f"ELF file has no .symtab section: {path}")
-    sh_off, sh_size, sh_link, sh_entsize = symtab[4], symtab[5], symtab[6], symtab[9]
-    if sh_entsize < 24 or sh_off + sh_size > len(buf) or sh_size % sh_entsize != 0:
-        raise BinarySizeError(f"ELF .symtab section is malformed: {path}")
-    if sh_link >= len(sections):
-        raise BinarySizeError(f"ELF .symtab string table index is out of range: {path}")
-    strtab = sections[sh_link]
-    str_off, str_size = strtab[4], strtab[5]
-    str_end = str_off + str_size
-    if str_end > len(buf):
-        raise BinarySizeError(f"ELF .strtab section is truncated: {path}")
-
-    totals: dict[str, int] = {}
-    seen_address_sizes: set[tuple[int, int]] = set()
-    for offset in range(sh_off, sh_off + sh_size, sh_entsize):
-        st_name, st_info, _, st_shndx, st_value, st_size = struct.unpack_from(
-            "<IBBHQQ", buf, offset
-        )
-        if (st_info & 0xF) != ELF_STT_FUNC or st_size == 0 or st_shndx == 0:
-            continue
-        key = (st_value, st_size)
-        if key in seen_address_sizes:
-            continue
-        seen_address_sizes.add(key)
-        name = _read_c_string(buf, str_off + st_name, str_end, str(path)) or UNNAMED_NAMESPACE
-        totals[name] = totals.get(name, 0) + st_size
-    return totals
-
-
-def parse_nm_symbols(text: str) -> dict[str, int]:
-    """Parse `llvm-nm -S --defined-only` / `nm -S --defined-only` text symbols
-    for code symbols (`T`/`t`/`W`/`w`), deduplicating `(address, size)` aliases."""
-    totals: dict[str, int] = {}
-    seen_address_sizes: set[tuple[int, int]] = set()
-    for raw_line in text.splitlines():
-        line = raw_line.strip()
-        if not line:
-            continue
-        match = NM_LINE_PATTERN.match(line)
-        if match is None:
-            continue
-        sym_type = match.group(3)
-        if sym_type not in ("T", "t", "W", "w"):
-            continue
-        addr = int(match.group(1), 16)
-        size = int(match.group(2), 16)
-        if size <= 0:
-            continue
-        key = (addr, size)
-        if key in seen_address_sizes:
-            continue
-        seen_address_sizes.add(key)
-        name = match.group(4).strip() or UNNAMED_NAMESPACE
-        totals[name] = totals.get(name, 0) + size
-    return totals
-
-
-def _split_segments(name: str) -> list[str]:
-    segments: list[str] = []
-    depth = 0
-    start = 0
-    for index, char in enumerate(name):
-        if char == "(":
-            depth += 1
-        elif char == ")" and depth > 0:
-            depth -= 1
-        elif char == "." and depth == 0:
-            segments.append(name[start:index])
-            start = index + 1
-    segments.append(name[start:])
-    return segments
-
-
-def namespace_of(name: str) -> str:
-    if not name or name == UNNAMED_NAMESPACE:
-        return UNNAMED_NAMESPACE
-    segments = _split_segments(name)
-    if len(segments) >= 2 and segments[0] in TWO_SEGMENT_NAMESPACE_ROOTS:
-        return f"{segments[0]}.{segments[1]}"
-    return segments[0]
-
-
-def diff_symbol_sizes(
-    base_symbols: Mapping[str, int],
-    head_symbols: Mapping[str, int],
-    *,
-    top_namespaces: int = TOP_NAMESPACES,
-    top_functions: int = TOP_FUNCTIONS,
-) -> dict[str, object]:
-    base_ns: dict[str, int] = {}
-    head_ns: dict[str, int] = {}
-    for name, size in base_symbols.items():
-        ns = namespace_of(name)
-        base_ns[ns] = base_ns.get(ns, 0) + size
-    for name, size in head_symbols.items():
-        ns = namespace_of(name)
-        head_ns[ns] = head_ns.get(ns, 0) + size
-
-    ns_rows: list[dict[str, object]] = []
-    for ns in set(base_ns) | set(head_ns):
-        b = base_ns.get(ns, 0)
-        h = head_ns.get(ns, 0)
-        delta = h - b
-        if delta > 0:
-            ns_rows.append(
-                {
-                    "namespace": ns,
-                    "base_bytes": b,
-                    "head_bytes": h,
-                    "delta_bytes": delta,
-                }
-            )
-    ns_rows.sort(key=lambda row: (-int(row["delta_bytes"]), str(row["namespace"])))
-
-    fn_rows: list[dict[str, object]] = []
-    for name in set(base_symbols) | set(head_symbols):
-        b = base_symbols.get(name, 0)
-        h = head_symbols.get(name, 0)
-        delta = h - b
-        if delta > 0:
-            fn_rows.append(
-                {
-                    "name": name,
-                    "namespace": namespace_of(name),
-                    "base_bytes": b,
-                    "head_bytes": h,
-                    "delta_bytes": delta,
-                }
-            )
-    fn_rows.sort(key=lambda row: (-int(row["delta_bytes"]), str(row["name"])))
-
-    return {
-        "base_code_bytes": sum(base_symbols.values()),
-        "head_code_bytes": sum(head_symbols.values()),
-        "total_code_delta_bytes": sum(head_symbols.values()) - sum(base_symbols.values()),
-        "top_namespaces": ns_rows[:top_namespaces],
-        "top_functions": fn_rows[:top_functions],
-    }
-
-
-def format_attribution_markdown(
-    *,
-    target: str,
-    total_delta_bytes: int,
-    diff: Mapping[str, object],
-    pgso_ratio: float | None = None,
-    pgso_nightly_sha: str | None = None,
-) -> str:
-    lines: list[str] = [
-        "",
-        f"## Size growth attribution (`{target}`)",
-        "",
-        (
-            f"- Total ReleaseSafe delta: **{total_delta_bytes:+,} bytes** "
-            f"({format_kib(total_delta_bytes, signed=True)}, "
-            f"{format_mib(total_delta_bytes, signed=True)})"
-        ),
-    ]
-    if type(pgso_ratio) in (int, float) and math.isfinite(pgso_ratio) and pgso_ratio > 0:
-        est_pgso = round(total_delta_bytes * pgso_ratio)
-        nightly_note = (
-            f" (nightly `{pgso_nightly_sha[:10]}`, ratio {pgso_ratio:.4f})"
-            if pgso_nightly_sha
-            else f" (ratio {pgso_ratio:.4f})"
-        )
-        lines.append(
-            f"- Estimated PGSO delta: **{est_pgso:+,} bytes** "
-            f"({format_kib(est_pgso, signed=True)}, "
-            f"{format_mib(est_pgso, signed=True)}){nightly_note}"
-        )
-    else:
-        lines.append("- Estimated PGSO delta: unavailable (no recent nightly ratio)")
-
-    code_delta = int(diff["total_code_delta_bytes"])
-    lines.append(
-        f"- Unstripped `.symtab` function delta: {code_delta:+,} bytes "
-        f"({format_kib(code_delta, signed=True)})"
-    )
-
-    top_ns = diff["top_namespaces"]
-    top_fn = diff["top_functions"]
-    assert isinstance(top_ns, list)
-    assert isinstance(top_fn, list)
-
-    lines.extend(["", f"### Top {TOP_NAMESPACES} growing namespaces", ""])
-    if not top_ns:
-        lines.append("No growing namespaces detected.")
-    else:
-        lines.extend(["| Namespace | Delta (bytes) | Delta (KiB) | Head (KiB) |", "| --- | ---: | ---: | ---: |"])
-        for row in top_ns:
-            ns = display(str(row["namespace"]))
-            d = int(row["delta_bytes"])
-            h = int(row["head_bytes"])
-            lines.append(f"| `{ns}` | {d:+,} | {d / KIB:+,.2f} | {h / KIB:,.2f} |")
-
-    lines.extend(["", f"### Top {TOP_FUNCTIONS} growing functions", ""])
-    if not top_fn:
-        lines.append("No growing functions detected.")
-    else:
-        lines.extend(["| Function | Namespace | Delta (bytes) | Delta (KiB) |", "| --- | --- | ---: | ---: |"])
-        for row in top_fn:
-            fn = display(str(row["name"]))
-            ns = display(str(row["namespace"]))
-            d = int(row["delta_bytes"])
-            lines.append(f"| `{fn}` | `{ns}` | {d:+,} | {d / KIB:+,.2f} |")
-    return "\n".join(lines) + "\n"
-
-
-def _is_fx_build_exe(argv: Sequence[str]) -> bool:
-    if len(argv) < 2 or argv[1] != "build-exe":
-        return False
-    for index, token in enumerate(argv):
-        if token == "--name" and index + 1 < len(argv) and argv[index + 1] == "fx":
-            return True
-        if token == "--name=fx":
-            return True
-    return False
-
-
-def unstripped_build_argv(verbose_output: str, output_binary: pathlib.Path) -> tuple[str, ...]:
-    """Rewrite the `zig build --verbose` `fx` `build-exe` command to keep
-    `.symtab` (`-fno-strip`) and write the unstripped binary to `output_binary`."""
-    candidates: list[list[str]] = []
-    for command in zig_verbose.commands(verbose_output):
-        try:
-            argv = shlex.split(command)
-        except ValueError as error:
-            raise BinarySizeError(f"could not parse zig verbose command: {error}") from error
-        if _is_fx_build_exe(argv):
-            candidates.append(argv)
-    if len(candidates) != 1:
-        raise BinarySizeError(
-            f"expected one zig build-exe command for fx in verbose output, found {len(candidates)}"
-        )
-    argv = candidates[0]
-    if "-fstrip" not in argv:
-        raise BinarySizeError("zig build-exe command did not contain -fstrip")
-    rewritten: list[str] = []
-    for token in argv:
-        if token == "--listen=-" or token == "-fno-emit-bin" or token.startswith("-femit-bin"):
-            continue
-        if token == "-fstrip":
-            rewritten.append("-fno-strip")
-            continue
-        rewritten.append(token)
-    rewritten.append(f"-femit-bin={output_binary}")
-    return tuple(rewritten)
-
-
-def _build_unstripped_binary(
-    *,
-    repo_root: pathlib.Path,
-    target: str,
-    cache_dir: pathlib.Path,
-    global_cache_dir: pathlib.Path,
-    output_binary: pathlib.Path,
-) -> pathlib.Path:
-    env = zig_verbose.without_color({**os.environ, "ZIG_GLOBAL_CACHE_DIR": str(global_cache_dir)})
-    probe = child_process.run(
-        [
-            "zig",
-            "build",
-            f"-Dtarget={target}",
-            "-Doptimize=ReleaseSafe",
-            "--cache-dir",
-            str(cache_dir),
-            "--verbose",
-        ],
-        timeout_s=ZIG_BUILD_TIMEOUT_S,
-        cwd=repo_root,
-        env=env,
-        text=True,
-    )
-    if probe.returncode != 0:
-        raise BinarySizeError(
-            f"zig build --verbose failed in {repo_root} (exit {probe.returncode})"
-        )
-    argv = unstripped_build_argv((probe.stdout or "") + "\n" + (probe.stderr or ""), output_binary)
-    output_binary.parent.mkdir(parents=True, exist_ok=True)
-    built = child_process.run(
-        argv,
-        timeout_s=ZIG_BUILD_TIMEOUT_S,
-        cwd=repo_root,
-        env=env,
-        text=True,
-    )
-    if built.returncode != 0 or not output_binary.is_file():
-        raise BinarySizeError(
-            f"unstripped zig build-exe failed in {repo_root} (exit {built.returncode})"
-        )
-    return output_binary
-
-
-def _read_pgso_ratio(path: pathlib.Path | None, target: str) -> tuple[float | None, str | None]:
-    if path is None or not path.is_file():
-        return None, None
-    try:
-        payload = json.loads(path.read_text(encoding="utf-8"))
-        if not isinstance(payload, dict):
-            return None, None
-        targets = payload.get("targets", {})
-        if not isinstance(targets, dict):
-            return None, None
-        entry = targets.get(target)
-        if not isinstance(entry, dict):
-            return None, None
-        ratio = entry.get("ratio")
-        sha = payload.get("nightly_sha")
-        if type(ratio) in (int, float) and math.isfinite(ratio) and ratio > 0:
-            return float(ratio), str(sha) if isinstance(sha, str) else None
-    except (OSError, ValueError):
-        return None, None
-    return None, None
-
-
-def parse_compare_args(argv: Sequence[str] | None) -> argparse.Namespace:
+def _parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
+        prog="python3 -m scripts.binary_size",
         description="Compare stripped ReleaseSafe fx binaries and judge size budgets",
     )
     parser.add_argument("--base-binary", type=pathlib.Path, required=True)
@@ -958,128 +651,61 @@ def parse_compare_args(argv: Sequence[str] | None) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
-def parse_attribute_args(argv: Sequence[str]) -> argparse.Namespace:
-    parser = argparse.ArgumentParser(
-        prog="python3 -m scripts.binary_size attribute",
-        description="Attribute binary size growth across Zig namespaces and functions",
-    )
-    parser.add_argument("--target", required=True)
-    parser.add_argument("--total-delta-bytes", type=int, required=True)
-    parser.add_argument("--base-elf", type=pathlib.Path, default=None)
-    parser.add_argument("--head-elf", type=pathlib.Path, default=None)
-    parser.add_argument("--base-nm", type=pathlib.Path, default=None)
-    parser.add_argument("--head-nm", type=pathlib.Path, default=None)
-    parser.add_argument("--repo-root", type=pathlib.Path, default=pathlib.Path("."))
-    parser.add_argument("--base-sha", default=None)
-    parser.add_argument("--head-cache-dir", type=pathlib.Path, default=None)
-    parser.add_argument("--base-cache-dir", type=pathlib.Path, default=None)
-    parser.add_argument("--global-cache-dir", type=pathlib.Path, default=None)
-    parser.add_argument("--pgso-estimate-json", type=pathlib.Path, default=None)
-    parser.add_argument("--output-json", type=pathlib.Path, required=True)
-    parser.add_argument("--output-markdown", type=pathlib.Path, required=True)
-    parser.add_argument("--step-summary", type=pathlib.Path, default=None)
-    return parser.parse_args(argv)
+def _ceiling_for(args: argparse.Namespace) -> int | None:
+    if args.ceilings is None:
+        return None
+    ceilings = load_ceilings(args.ceilings)
+    if args.target not in ceilings:
+        raise BinarySizeError(f"{args.ceilings} has no ceiling for {args.target}")
+    return ceilings[args.target]
 
 
-def main_attribute(argv: Sequence[str]) -> int:
-    args = parse_attribute_args(argv)
+def _changed_files(args: argparse.Namespace) -> tuple[tuple[str, str], ...] | None:
+    if args.changed_files is None:
+        return None
+    if not args.changed_files.is_file():
+        raise BinarySizeError(f"changed-files list does not exist: {args.changed_files}")
+    return parse_changed_files(read_outside_text(args.changed_files, "changed-files list"))
+
+
+def _write_outputs(args: argparse.Namespace, report: dict[str, object]) -> None:
+    budget = report["budget"]
+    delta = report["delta"]
+    assert isinstance(budget, dict)
+    assert isinstance(delta, dict)
+    args.output_json.parent.mkdir(parents=True, exist_ok=True)
+    args.output_markdown.parent.mkdir(parents=True, exist_ok=True)
+    args.output_json.write_text(json.dumps(report, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    args.output_markdown.write_text(markdown_report(report), encoding="utf-8")
+    if args.github_output:
+        warning = str(report["status"] in ("warning", "fail")).lower()
+        args.github_output.write_text(
+            f"warning={warning}\n"
+            f"needs_attribution={str(bool(budget['needs_attribution'])).lower()}\n"
+            f"would_fail={str(bool(budget['failures'])).lower()}\n"
+            f"delta_bytes={int(delta['size_bytes'])}\n"
+            f"status={report['status']}\n",
+            encoding="utf-8",
+        )
+
+
+def _print_annotations(budget: dict[str, object], *, enforce: bool) -> None:
+    failures = budget["failures"]
+    warnings = budget["warnings"]
+    assert isinstance(failures, list)
+    assert isinstance(warnings, list)
+    for item in failures:
+        if enforce:
+            print(f"::error title=Binary size budget::{display(str(item))}")
+        else:
+            print(f"::warning title=Binary size budget (warn-only)::{display(str(item))}")
+    for item in warnings:
+        print(f"::warning title=Binary size budget::{display(str(item))}")
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    args = _parse_args(argv)
     try:
-        with tempfile.TemporaryDirectory(prefix="fx-binary-size-attr-") as tmp:
-            work = pathlib.Path(tmp)
-            if args.base_nm is not None or args.head_nm is not None:
-                if args.base_nm is None or args.head_nm is None:
-                    raise BinarySizeError("attribute requires both --base-nm and --head-nm")
-                base_syms = parse_nm_symbols(args.base_nm.read_text(encoding="utf-8"))
-                head_syms = parse_nm_symbols(args.head_nm.read_text(encoding="utf-8"))
-            elif args.base_elf is not None or args.head_elf is not None:
-                if args.base_elf is None or args.head_elf is None:
-                    raise BinarySizeError("attribute requires both --base-elf and --head-elf")
-                base_syms = read_elf64_function_symbols(args.base_elf)
-                head_syms = read_elf64_function_symbols(args.head_elf)
-            else:
-                if not args.base_sha or not SHA_PATTERN.fullmatch(args.base_sha):
-                    raise BinarySizeError(
-                        "attribute requires --base-elf/--head-elf, --base-nm/--head-nm, or a 40-hex --base-sha"
-                    )
-                repo_root = args.repo_root.resolve()
-                global_cache = args.global_cache_dir or (work / "global-cache")
-                head_elf = _build_unstripped_binary(
-                    repo_root=repo_root,
-                    target=args.target,
-                    cache_dir=args.head_cache_dir or (work / "head-cache"),
-                    global_cache_dir=global_cache,
-                    output_binary=work / "head-unstripped",
-                )
-                base_wt = work / "base-wt"
-                git_env = clean_git.clean_git_environment()
-                add_wt = child_process.run(
-                    clean_git.git_command(repo_root, "worktree", "add", "--detach", str(base_wt), args.base_sha),
-                    timeout_s=GIT_WORKTREE_TIMEOUT_S,
-                    env=git_env,
-                    text=True,
-                )
-                if add_wt.returncode != 0:
-                    raise BinarySizeError(f"git worktree add failed for {args.base_sha} (exit {add_wt.returncode})")
-                try:
-                    base_elf = _build_unstripped_binary(
-                        repo_root=base_wt,
-                        target=args.target,
-                        cache_dir=args.base_cache_dir or (work / "base-cache"),
-                        global_cache_dir=global_cache,
-                        output_binary=work / "base-unstripped",
-                    )
-                finally:
-                    child_process.run(
-                        clean_git.git_command(repo_root, "worktree", "remove", "--force", str(base_wt)),
-                        timeout_s=GIT_WORKTREE_TIMEOUT_S,
-                        env=git_env,
-                    )
-                base_syms = read_elf64_function_symbols(base_elf)
-                head_syms = read_elf64_function_symbols(head_elf)
-            diff = diff_symbol_sizes(base_syms, head_syms)
-            pgso_ratio, pgso_sha = _read_pgso_ratio(args.pgso_estimate_json, args.target)
-            md = format_attribution_markdown(
-                target=args.target,
-                total_delta_bytes=args.total_delta_bytes,
-                diff=diff,
-                pgso_ratio=pgso_ratio,
-                pgso_nightly_sha=pgso_sha,
-            )
-            payload = {
-                "schema_version": 1,
-                "target": args.target,
-                "total_delta_bytes": args.total_delta_bytes,
-                "pgso_ratio": pgso_ratio,
-                "pgso_nightly_sha": pgso_sha,
-                **diff,
-            }
-            args.output_json.parent.mkdir(parents=True, exist_ok=True)
-            args.output_markdown.parent.mkdir(parents=True, exist_ok=True)
-            args.output_json.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-            args.output_markdown.write_text(md, encoding="utf-8")
-            print(md)
-            if args.step_summary is not None:
-                with args.step_summary.open("a", encoding="utf-8") as stream:
-                    stream.write(md)
-    except (BinarySizeError, OSError) as error:
-        raise SystemExit(display(str(error))) from error
-    return 0
-
-
-def main_compare(argv: Sequence[str] | None) -> int:
-    args = parse_compare_args(argv)
-    try:
-        ceiling_bytes: int | None = None
-        if args.ceilings is not None:
-            ceilings = load_ceilings(args.ceilings)
-            if args.target not in ceilings:
-                raise BinarySizeError(f"{args.ceilings} has no ceiling for {args.target}")
-            ceiling_bytes = ceilings[args.target]
-        changed_files: tuple[tuple[str, str], ...] | None = None
-        if args.changed_files is not None:
-            if not args.changed_files.is_file():
-                raise BinarySizeError(f"changed-files list does not exist: {args.changed_files}")
-            changed_files = parse_changed_files(args.changed_files.read_text(encoding="utf-8"))
         report = build_report(
             base_binary=args.base_binary,
             head_binary=args.head_binary,
@@ -1090,56 +716,21 @@ def main_compare(argv: Sequence[str] | None) -> int:
             target=args.target,
             warning_bytes=args.warning_bytes,
             fail_bytes=args.fail_bytes,
-            ceiling_bytes=ceiling_bytes,
+            ceiling_bytes=_ceiling_for(args),
             event=args.event,
             growth_label=args.growth_label,
-            changed_files=changed_files,
+            changed_files=_changed_files(args),
             enforce=args.enforce,
         )
-    except BinarySizeError as error:
+        _write_outputs(args, report)
+    except (BinarySizeError, OSError) as error:
         raise SystemExit(display(str(error))) from error
 
-    args.output_json.parent.mkdir(parents=True, exist_ok=True)
-    args.output_markdown.parent.mkdir(parents=True, exist_ok=True)
-    args.output_json.write_text(
-        json.dumps(report, indent=2, sort_keys=True) + "\n",
-        encoding="utf-8",
-    )
-    args.output_markdown.write_text(markdown_report(report), encoding="utf-8")
-
     budget = report["budget"]
-    delta = report["delta"]
     assert isinstance(budget, dict)
-    assert isinstance(delta, dict)
-    failures = budget["failures"]
-    assert isinstance(failures, list)
-    would_fail = bool(failures)
-    needs_attribution = bool(budget["needs_attribution"])
-
-    if args.github_output:
-        warning = str(report["status"] in ("warning", "fail")).lower()
-        args.github_output.write_text(
-            f"warning={warning}\n"
-            f"needs_attribution={str(needs_attribution).lower()}\n"
-            f"would_fail={str(would_fail).lower()}\n"
-            f"delta_bytes={int(delta['size_bytes'])}\n"
-            f"status={report['status']}\n",
-            encoding="utf-8",
-        )
-
-    for item in failures:
-        if args.enforce:
-            print(f"::error title=Binary size budget::{display(str(item))}")
-        else:
-            print(f"::warning title=Binary size budget (warn-only)::{display(str(item))}")
+    _print_annotations(budget, enforce=args.enforce)
+    would_fail = bool(budget["failures"])
     return 1 if (would_fail and args.enforce) else 0
-
-
-def main(argv: Sequence[str] | None = None) -> int:
-    args_list = list(argv) if argv is not None else sys.argv[1:]
-    if args_list and args_list[0] == "attribute":
-        return main_attribute(args_list[1:])
-    return main_compare(args_list)
 
 
 if __name__ == "__main__":

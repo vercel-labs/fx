@@ -2151,7 +2151,7 @@ describe.skipIf(SKIP)("tui: resize", () => {
   );
 
   test(
-    "the MCP servers that connect at launch show nowhere, and the footer stays on the last row of a full screen",
+    "an MCP server that connects after the first /mcp command shows nowhere, and the footer stays on the last row of a full screen",
     async () => {
       const root = realpathSync(mkdtempSync(join("/tmp", "fx-activity-row-goes-")));
       const home = join(root, "home");
@@ -2217,6 +2217,8 @@ describe.skipIf(SKIP)("tui: resize", () => {
       });
       const lastRow = (text: string) => text.replace(/\n$/, "").split("\n").at(-1)!;
       await session.waitForPane((text) => text.includes(markers.at(-1)!) && lastRow(text).trim() !== "", 15_000);
+      // A launch starts no server: the first `/mcp` command starts `slow`.
+      await session.sendText("/mcp list");
       // Every screen until `slow` answers and fx asks for its tools: no MCP words, the footer once, on the last row.
       let wrong = "";
       await session.waitForPane((pane) => {
@@ -2319,6 +2321,82 @@ describe.skipIf(SKIP)("tui: resize", () => {
     },
     TIMEOUT,
   );
+
+  test("compact tool rows never shrink when a search succeeds on retry", async () => {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-search-retry-")));
+    tempDirs.push(root);
+    const workspace = join(root, "workspace");
+    const folder = join(workspace, "notes");
+    const tape = join(root, "search.tape");
+    const stderrPath = join(root, "stderr.log");
+    mkdirSync(workspace);
+    const restore = () => {
+      mkdirSync(folder);
+      writeFileSync(join(folder, "a.txt"), "needle\n");
+    };
+    restore();
+    const search = (id: string) => fakeGatewayToolCall(id, "grep_files", { pattern: "needle", path: "notes" });
+    const retry = Promise.withResolvers<Response>();
+    const held = heldFakeGatewayFinalText();
+    const gateway = startFakeGateway([
+      fakeGatewaySse([
+        { type: "text-delta", id: "intro", delta: Array.from({ length: 12 }, (_, i) => `Note ${i}.\n\n`).join("") },
+        { type: "tool-call", toolCallId: "first", toolName: "grep_files", input: { pattern: "needle", path: "notes" } },
+        { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+      ]),
+      search("second"),
+      () => {
+        rmSync(folder, { recursive: true });
+        return search("missing");
+      },
+      () => retry.promise,
+      () => held.response,
+    ]);
+    gateways.push(gateway);
+    session = await createResizeSession({
+      cwd: workspace, width: 92, height: 15, stderrPath,
+      env: {
+        HOME: join(root, "home"), AI_GATEWAY_API_KEY: "fake-search-retry", FX_MODEL: FAKE_GATEWAY_MODEL,
+        FX_PERMISSION_MODE: "full-access", FX_GATEWAY_BASE_URL: gateway.baseUrl,
+        FX_GATEWAY_CHAT_URL: gateway.chatUrl, FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl, FX_RECORD: tape,
+      },
+    });
+    await session.waitForComposer();
+    await session.sendText("Search the notes again.");
+    try {
+      await session.waitForText("└ Couldn't search needle", TIMEOUT);
+      restore();
+      retry.resolve(search("retry"));
+      const pane = await session.waitForText("Searched needle ×3", TIMEOUT);
+      const lines = pane.split("\n").map(line => line.trim());
+      const last = lines.findLastIndex(line => /^[●├└] /.test(line));
+      expect(last).toBeGreaterThan(0);
+      expect(lines.slice(last + 1).findIndex(Boolean)).toBe(1);
+    } finally {
+      retry.resolve(fakeGatewayFinalText("STOP"));
+      held.release("SEARCH_FINISHED");
+    }
+    await session.waitForReplyAndTurnEnd("SEARCH_FINISHED", TIMEOUT);
+    const frames = execFxSync(["replay", tape, "--frames"], { cwd: workspace, encoding: "utf8" });
+    let height = 0;
+    for (const frame of frames.split(/^--- frame /m)) {
+      const rows = frame.split("\n").filter(line => /^\|[●├└] /.test(line));
+      expect(rows.length).toBeGreaterThanOrEqual(height);
+      height = rows.length;
+    }
+    expect(height).toBe(3);
+    const history = await session.captureFullScrollback();
+    expect(history).toContain("├ Searched needle ×3");
+    expect(history).toContain("└ Couldn't search needle");
+    await session.resizeWindow(92, 40, 250);
+    await session.sendKeys("C-o");
+    const expanded = await session.waitForText("esc close", TIMEOUT);
+    expect((expanded.match(/Searched needle/g) ?? []).length).toBeGreaterThanOrEqual(3);
+    expect(expanded).toContain("Couldn't search needle");
+    await session.sendKeys("C-o");
+    await session.waitForComposer(TIMEOUT);
+    expectEmptyStderr(stderrPath);
+  }, TIMEOUT * 3);
 
   test("a repeated command changes status in place across a file read", async () => {
     const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-running-repeat-")));
@@ -2542,7 +2620,7 @@ describe.skipIf(SKIP)("tui: resize", () => {
       await session.waitForStableComposer(15_000);
       await assertRows(tailCount);
       await session.sendText("/allowlist");
-      await session.waitForText("* allowlist: effective", 10_000);
+      await session.waitForText("» allowlist: effective", 10_000);
       await session.waitForStableComposer(10_000);
       await assertRows(tailCount);
       await session.sendText("/quit");
@@ -2771,7 +2849,7 @@ describe.skipIf(SKIP)("tui: resize", () => {
           });
           check("native history after output", () => expectHistory(afterOutput, true));
           await session.sendText("/allowlist");
-          await session.waitForText("* allowlist: effective", 10_000);
+          await session.waitForText("» allowlist: effective", 10_000);
           await session.waitForStableComposer(10_000);
           const afterNotice = await capture("after-notice");
           check("native history after a local notice", () => expectHistory(afterNotice, true));
@@ -3093,7 +3171,7 @@ describe.skipIf(SKIP)("tui: resize", () => {
         help: countOccurrences(scrollback, "Run /help for commands"),
         recording: countOccurrences(
           scrollback,
-          "⚠ recording: visual terminal capture:",
+          "! recording: visual terminal capture:",
         ),
         seed: countOccurrences(scrollback, seedMarker),
       });

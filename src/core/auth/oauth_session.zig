@@ -11,6 +11,7 @@ const leased_lock = @import("../shared/leased_lock.zig");
 const oauth_transport = @import("oauth_transport.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
 const js_host_auth = @import("js_host_auth.zig");
+const save_gate = @import("save_gate.zig");
 const secret = @import("secret.zig");
 const session_presence = @import("session_presence.zig");
 const sign_in_trace = @import("sign_in_trace.zig");
@@ -139,6 +140,11 @@ pub fn storesInKeychain() bool {
 /// Tests only: the fake Keychain a test of a whole flow puts in place of the
 /// macOS Keychain (`FakeOAuthKeychain.install`).
 var test_keychain: ?KeychainBackend = null;
+
+/// Tests only: the next this many saves to the profile file fail before they
+/// write anything, as on a full disk, and each counts it down.
+pub var test_failing_saves: if (builtin.is_test) usize else void =
+    if (builtin.is_test) 0 else {};
 
 fn storageBackend() StorageBackend {
     // A temporary HOME does not isolate the host account's macOS Keychain.
@@ -505,6 +511,12 @@ const NativeMutation = struct {
     }
 
     fn saveFile(self: *Mutation, alloc: Allocator, session: Session) !void {
+        if (comptime builtin.is_test) {
+            if (test_failing_saves > 0) {
+                test_failing_saves -= 1;
+                return error.NoSpaceLeft;
+            }
+        }
         const text = try stringify(alloc, session);
         defer secret.zeroAndFree(alloc, text);
         try io_mod.durableReplaceVerified(alloc, &self.fx_dir, auth_file_name, text);
@@ -820,14 +832,22 @@ fn parseStoredSession(alloc: Allocator, bytes: []const u8) !Session {
 }
 
 pub fn saveNewSession(alloc: Allocator, session: Session) !void {
+    return saveNewSessionGated(alloc, session, save_gate.open);
+}
+
+/// Saves a sign-in's new login when `gate` lets it, under the fx login lock,
+/// and returns `error.Cancelled` when it does not.
+pub fn saveNewSessionGated(alloc: Allocator, session: Session, gate: save_gate.SaveGate) !void {
     if (comptime host_target.is_wasm) {
         var mutation = HostMutation.init(js_host_auth.oauth_session_store);
         defer mutation.deinit();
         try mutation.captureRevision(alloc);
+        if (!gate.enter()) return error.Cancelled;
         return mutation.save(alloc, session);
     }
     var mutation = try beginMutation();
     defer mutation.deinit();
+    if (!gate.enter()) return error.Cancelled;
     try mutation.save(alloc, session);
 }
 

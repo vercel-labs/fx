@@ -7,10 +7,12 @@ import { committedRootTurns, endedLogLines, holdChildAnswer, holdChildAnswerInOr
 import { startFakeIssuer, writeFxLogin } from "./fx-login-fakes";
 import { waitForCondition, waitForPath } from "./fixtures/shared-helpers";
 import { pidWrittenTo, processAlive, signalProcess } from "./process-alive";
+import { runTrace, type TraceReport } from "./trace-report";
 import {
   composerContains,
   FAKE_GATEWAY_MODEL,
   fakeGatewaySse,
+  fakeGatewayToolCall,
   fakeShellRun,
   heldFakeGatewayFinalText,
   startDynamicFakeGateway,
@@ -1375,6 +1377,65 @@ describe.skipIf(!tmuxAvailable())("TUI host instances", () => {
     TIMEOUT,
   );
 
+  test(
+    "a trace lists and counts only its own chat's calls and problems, and a session switch keeps the other chat's",
+    async () => {
+      // Each instance reads a file and then answers: A's file is missing, so
+      // A has a failed tool call; B's read succeeds.
+      const readThenAnswer = (body: string): Response => {
+        const letter = letterOf(body);
+        if (body.includes(`"toolCallId":"read_${letter}"`)) return answerByLetter(body);
+        return fakeGatewayToolCall(`read_${letter}`, "read_file", { path: `file_${letter}.txt` });
+      };
+      const traces = realpathSync(mkdtempSync(join(tmpdir(), "fx-host-traces-")));
+      const callIds = (report: TraceReport, type: string) => report.all(type).map((call) => call.call_id);
+      const problemIds = (report: TraceReport) =>
+        report.problems("tool_call").map((problem) => (problem.call as { call_id: string }).call_id);
+      try {
+        await withHost(readThenAnswer, { instances: 2, env: { TMPDIR: traces } }, async ({ session, workspace }) => {
+          writeFileSync(join(workspace, "file_B.txt"), "B's file\n");
+          await session.waitForPane((pane) => pane.includes("fx 1/2"), 15_000);
+          await session.sendText("HOST_A read your file");
+          await session.waitForReplyAndTurnEnd("HOST_ANSWER_A", 30_000);
+          await switchAgent(session, 2);
+          await session.waitForPane((pane) => pane.includes("fx 2/2"), 15_000);
+          await session.waitForComposer(15_000);
+          await session.sendText("HOST_B read your file");
+          await session.waitForReplyAndTurnEnd("HOST_ANSWER_B", 30_000);
+
+          // B's trace holds B's two model calls and its read, and none of A's.
+          const traceB = await runTrace(session, traces);
+          expect(callIds(traceB, "tool_call")).toEqual(["read_B"]);
+          expect(problemIds(traceB)).toEqual([]);
+          expect(traceB.all("failed_tool_call")).toEqual([]);
+          const turnsB = new Set(traceB.all("network_call").map((call) => call.turn_id).filter((turn) => turn !== undefined));
+          expect(traceB.one("tool_calls")).toMatchObject({ retained: 1, session: { calls: 1 }, complete: true });
+          expect(traceB.one("network").session).toMatchObject({ errors: 0 });
+          expect(traceB.one("current_state")).toMatchObject({ instances: 2 });
+
+          // A new session in B leaves A's evidence as it was.
+          await session.sendText("/new");
+          await session.waitForPane((pane) => !pane.includes("HOST_ANSWER_B"), 15_000);
+          await switchAgent(session, 1);
+          await session.waitForPane((pane) => pane.includes("fx 1/2"), 15_000);
+          const traceA = await runTrace(session, traces);
+          expect(callIds(traceA, "tool_call")).toEqual(["read_A"]);
+          expect(problemIds(traceA)).toEqual(["read_A"]);
+          expect(callIds(traceA, "failed_tool_call")).toEqual(["read_A"]);
+          expect(traceA.one("tool_calls")).toMatchObject({ retained: 1, session: { calls: 1 }, complete: true });
+          // The chats ran different turns, and each trace counts only its own.
+          const turnsA = new Set(traceA.all("network_call").map((call) => call.turn_id).filter((turn) => turn !== undefined));
+          for (const turn of turnsA) expect(turnsB.has(turn)).toBe(false);
+          expect(traceA.one("network").session).toMatchObject({ calls: traceA.all("network_call").length });
+          expect(traceB.one("network").session).toMatchObject({ calls: traceB.all("network_call").length });
+        });
+      } finally {
+        rmSync(traces, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
   // A prompt that holds INST_TOUCH asks to run `touch`; the rest answer by letter.
   function touchOrLetter(body: string): Response {
     if (body.includes("inst_touch_1")) return text("touch_done", "INST_TOUCH_DONE");
@@ -1778,6 +1839,87 @@ describe.skipIf(!tmuxAvailable())("TUI host instances", () => {
             expect(scrollback.split(notice).length - 1).toBe(1);
             expect(queuedSent).toBe(false);
           });
+        } finally {
+          rmSync(markers, { recursive: true, force: true });
+        }
+      },
+      TIMEOUT,
+    );
+  }
+
+  for (const command of ["/close", "/new"] as const) {
+    test(
+      `${command} names, once, the steer a stopped subagent's request carried with no answer`,
+      async () => {
+        // The person steers beta on its own screen while its command runs. When the command ends, beta's next
+        // request carries the steer, and the gateway reads it but never answers. The command then stops beta, so the
+        // provider may or may not have the steer: the notice names it once with that doubt, and the exit does not
+        // name it again (R3.8).
+        const markers = mkdtempSync(join(tmpdir(), "fx-host-stranded-steer-"));
+        const betaStarted = join(markers, "beta-started");
+        const betaRelease = join(markers, "beta-release");
+        const tracePath = join(markers, "trace.log");
+        const traced = (event: string) => existsSync(tracePath) && readFileSync(tracePath, "utf8").includes(`event=${event}`);
+        const steerHeld = held();
+        let steerRequests = 0;
+        const respond = async (body: string): Promise<Response> => {
+          const letter = letterOf(body);
+          if (letter === "D") {
+            steerRequests += 1;
+            await steerHeld.promise;
+            return answerByLetter(body);
+          }
+          if (letter === "T") {
+            if (body.includes("wait_t")) return answerByLetter(body);
+            return shellRun("wait_t", `: > ${JSON.stringify(betaStarted)}; while [ ! -f ${JSON.stringify(betaRelease)} ]; do sleep 0.02; done`);
+          }
+          if (letter === "B") {
+            if (body.includes("start_beta")) return answerByLetter(body);
+            return call("start_beta", "subagent", { request: { action: "message", agent: "beta", message: "HOST_T beta waits" } });
+          }
+          return answerByLetter(body);
+        };
+        const notice = "1 subagent prompt may not have reached the model.";
+        try {
+          await withHost(
+            respond,
+            {
+              env: { FX_PERMISSION_MODE: "full-access", FX_TEST_STEER_YIELD_GRACE_MS: "600000", FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "worker" },
+              remainOnExit: true,
+            },
+            async ({ session }) => {
+              const root = command === "/close" ? "fx 2" : "main";
+              if (command === "/close") {
+                await session.sendText("/launch");
+                await session.waitForPane((pane) => pane.includes("fx 2/2"), 15_000);
+                await session.waitForComposer(15_000);
+              }
+              await session.sendText("HOST_B start beta");
+              await session.waitForText("HOST_ANSWER_B", 30_000);
+              expect(await waitForCondition(() => existsSync(betaStarted), 30_000)).toBe(true);
+
+              await showNamedAgent(session, "beta");
+              await session.waitForComposer(15_000);
+              await session.sendText("HOST_D steer on beta");
+              await session.waitForPane(
+                (pane) => pane.split("\n").some((line) => line.includes("HOST_D steer on beta") && line.trimStart().startsWith("┋")),
+                15_000,
+              );
+              writeFileSync(betaRelease, "go");
+              // Beta's next request carries the steer, and the gateway holds it with no response byte.
+              expect(await waitForCondition(() => steerRequests === 1 && traced("prompt_steering_consumed"), 30_000)).toBe(true);
+              await showNamedAgent(session, root);
+              await session.waitForComposer(15_000);
+
+              await session.sendText(command);
+              await session.waitForPane((pane) => pane.includes(notice), 30_000);
+              const printed = await quitWith(session, "/quit");
+              expect(session.paneStatus().status).toBe(0);
+              expect(printed.split(notice).length - 1).toBe(1);
+              expect(printed).not.toContain("queued subagent prompt was not sent");
+              expect(steerRequests).toBe(1);
+            },
+          );
         } finally {
           rmSync(markers, { recursive: true, force: true });
         }

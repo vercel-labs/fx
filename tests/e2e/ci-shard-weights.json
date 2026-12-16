@@ -21,7 +21,7 @@
   { "file": "gateway-endpoint.test.ts", "weight": 6 },
   { "file": "gateway-stream-lifecycle.test.ts", "weight": 389 },
   { "file": "google-provider.test.ts", "weight": 20 },
-  { "file": "google-sign-in.test.ts", "weight": 39 },
+  { "file": "google-sign-in.test.ts", "weight": 45 },
   { "file": "host-managed-auth.test.ts", "weight": 1 },
   { "file": "mcp-auth.test.ts", "weight": 459 },
   { "file": "mcp-http.test.ts", "weight": 13 },
@@ -94,6 +94,7 @@
   { "file": "tui-terminal-tool.test.ts", "weight": 60 },
   { "file": "tui-tool-story.test.ts", "weight": 190 },
   { "file": "tui-transcript-window.test.ts", "weight": 79 },
+  { "file": "tui-wait-wakeups.test.ts", "weight": 10 },
   { "file": "ultrafast-fake-gateway.test.ts", "weight": 36 },
   { "file": "vision-route-fake-gateway.test.ts", "weight": 47 },
   { "file": "web-fetch-fake-network.test.ts", "weight": 1 },
@@ -110,5 +111,6 @@
   { "file": "file-wait-helpers.test.ts", "weight": 1 },
   { "file": "trace-report.test.ts", "weight": 1 },
   { "file": "pty-hangup.test.ts", "weight": 2 },
-  { "file": "process-alive.test.ts", "weight": 2 }
+  { "file": "process-alive.test.ts", "weight": 2 },
+  { "file": "tui-intercom.test.ts", "weight": 15 }
 ]

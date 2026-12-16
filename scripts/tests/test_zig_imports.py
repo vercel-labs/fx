@@ -23,7 +23,7 @@ import unittest
 from collections.abc import Callable
 from unittest import mock
 
-from scripts import check_boundaries, zig_facts, zig_imports, zig_text
+from scripts import check_architecture_lane, check_architecture_ratchet, check_boundaries, zig_facts, zig_imports, zig_text
 from scripts.tests.git_env import PlainGitModule, run_git
 from scripts.tests.sigterm import default_sigterm
 
@@ -45,7 +45,7 @@ def tearDownModule() -> None:
 
 
 def git(cwd: pathlib.Path, *args: str) -> None:
-    subprocess.run(["git", *args], cwd=cwd, check=True, capture_output=True)
+    run_git(cwd, *args)
 
 COMMAND_START = r"(?:^|[;&|({!`]|\b(?:then|do|else|if|elif|while|until)\b)\s*"
 ASSIGNMENTS = r"((?:\w+=(?:'[^']*'|\"[^\"]*\"|[^\s;&|`()]*)\s+)*)"
@@ -99,7 +99,7 @@ class ShellScriptTests(unittest.TestCase):
             # Every check that only runs a Python module.
             checks = sorted(path.name for path in (ROOT / "scripts").glob("check-*.sh") if "exec python3 -B -m scripts." in path.read_text(encoding="utf-8"))
             self.assertIn("check-agents-boundary.sh", checks)
-            for name in ("__init__.py", "child_process.py", "clean_git.py", "zig_imports.py", "zig_text.py", "zig_facts.py", "zig_facts.zig", "check_boundaries.py", "tmux_commands.json", "check_unused_imports.py", "check_libfx_boundary.py", *checks):
+            for name in ("__init__.py", "child_process.py", "clean_git.py", "zig_imports.py", "zig_text.py", "zig_facts.py", "zig_facts.zig", "check_boundaries.py", "tmux_commands.json", "check_unused_imports.py", "check_libfx_boundary.py", "count_baseline.py", "check_architecture_ratchet.py", "check_architecture_lane.py", *checks):
                 shutil.copy(ROOT / "scripts" / name, repo / "scripts" / name)
             (repo / "src").mkdir()
             (repo / "src" / "wasm_core_main.zig").write_text('const std = @import("std");\npub const io = std.Io;\n')
@@ -141,7 +141,17 @@ class ShellScriptTests(unittest.TestCase):
                 for rule in rules:
                     if hasattr(rule, "constant"):
                         (repo / rule.module).write_text(f'pub const {rule.constant} = "{rule.value}";\n')
+            # Every folder the architecture ratchet counts in, and its baseline.
+            for rule in check_architecture_ratchet.RULES:
+                for folder in rule.sources + rule.targets:
+                    (repo / folder).mkdir(parents=True, exist_ok=True)
+            (repo / check_architecture_ratchet.BASELINE).write_text("{}\n")
+            # The lane check reads the change from origin/main to HEAD, and
+            # the move map from both.
+            (repo / check_architecture_lane.MOVE_MAP).write_text("src/old/\n")
             git(repo, "add", "-A")
+            git(repo, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.com", "-c", "commit.gpgsign=false", "commit", "-q", "-m", "fixture")
+            git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
             env = {k: v for k, v in os.environ.items() if k != "PYTHONDONTWRITEBYTECODE"}
             for check in checks:
                 with self.subTest(check=check):
@@ -155,7 +165,7 @@ class ShellScriptTests(unittest.TestCase):
         # ./ or ../ goes to the first CDPATH folder that has it, and prints the
         # folder. So each cd runs with CDPATH cleared, captured or not, and
         # with -- so that a folder whose name starts with - is not an option.
-        names = subprocess.run(["git", "ls-files", "-z", "*.sh"], cwd=ROOT, capture_output=True, text=True, check=True).stdout
+        names = run_git(ROOT, "ls-files", "-z", "*.sh")
         for name in filter(None, names.split("\0")):
             for number, line in enumerate((ROOT / name).read_text(encoding="utf-8", errors="replace").splitlines(), 1):
                 for problem in shell_path_problems(line):
@@ -885,6 +895,7 @@ RAW_STDERR = {
         "adds the script's own constant lists and line numbers to parts made with display()",
     ),
     ("scripts/check_alloc_literals.py", "main"): (("print(problem, file=sys.stderr)",), "prints the problems that check() made with display()"),
+    ("scripts/check_architecture_ratchet.py", "main"): (("print(problem, file=sys.stderr)",), "prints the problems that check() made with display()"),
     ("scripts/check_test_sleeps.py", "main"): (("print(problem, file=sys.stderr)",), "prints the problems that check() made with display()"),
     ("scripts/check_unused_imports.py", "main"): (
         ("print(f'  {display(item.path)}:{item.line}: {display(item.name)}', file=sys.stderr)",),
@@ -1522,6 +1533,7 @@ class PythonAssertTests(unittest.TestCase):
             "x is not None and isinstance(y, str) and callable(z)",
             "isinstance(a.b, int)",
             "isinstance(a[0], (int, str))",
+            "isinstance(x, mod.Type)",
             "callable(a.f)",
             "a.b[0].c is not None",
         )
@@ -1551,6 +1563,12 @@ class PythonAssertTests(unittest.TestCase):
             "isinstance(obj=x, classinfo=int)",
             "callable(f())",
             "callable()",
+            # The types are read too, so no type check runs a call that -O drops.
+            "isinstance(x, *t)",
+            "isinstance(x, f())",
+            "isinstance(x, (y := int))",
+            "isinstance(x, (int, f()))",
+            "isinstance(x, (int, *t))",
         )
         for text in narrowing:
             with self.subTest(text):
@@ -1563,12 +1581,13 @@ class PythonAssertTests(unittest.TestCase):
 def narrows_a_type(test: ast.expr) -> bool:
     """Whether an assert's test is only `isinstance(place, types)`,
     `callable(place)`, or `place is not None` for a kept place
-    (`kept_place`), or such tests joined by `and`."""
+    (`kept_place`) and plain types (`plain_types`), or such tests joined by
+    `and`."""
     if isinstance(test, ast.BoolOp) and isinstance(test.op, ast.And):
         return all(narrows_a_type(value) for value in test.values)
     if isinstance(test, ast.Call) and isinstance(test.func, ast.Name) and not test.keywords:
         if test.func.id == "isinstance":
-            return len(test.args) == 2 and kept_place(test.args[0])
+            return len(test.args) == 2 and kept_place(test.args[0]) and plain_types(test.args[1])
         if test.func.id == "callable":
             return len(test.args) == 1 and kept_place(test.args[0])
         return False
@@ -1588,9 +1607,21 @@ def kept_place(node: ast.expr) -> bool:
     if isinstance(node, ast.Attribute):
         return kept_place(node.value)
     if isinstance(node, ast.Subscript):
-        runs = (ast.Call, ast.NamedExpr, ast.Await, ast.Yield, ast.YieldFrom)
-        return kept_place(node.value) and not any(isinstance(inner, runs) for inner in ast.walk(node.slice))
+        return kept_place(node.value) and runs_nothing(node.slice)
     return False
+
+
+def plain_types(node: ast.expr) -> bool:
+    """Whether `node`, isinstance's types, is one value as written: no
+    unpacking, which could make more or fewer arguments, and nothing that
+    runs, which -O would skip."""
+    return runs_nothing(node) and not any(isinstance(inner, ast.Starred) for inner in ast.walk(node))
+
+
+def runs_nothing(node: ast.expr) -> bool:
+    """Whether reading `node` runs no call, `:=`, `await`, or `yield`."""
+    runs = (ast.Call, ast.NamedExpr, ast.Await, ast.Yield, ast.YieldFrom)
+    return not any(isinstance(inner, runs) for inner in ast.walk(node))
 
 
 if __name__ == "__main__":

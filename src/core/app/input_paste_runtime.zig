@@ -32,6 +32,12 @@ pub const PasteCaptureTarget = struct {
     /// How many key fields had opened when the paste began
     /// (`provider_picker_runtime.Runtime.keyEntriesOpened`).
     key_entries_opened: u32,
+    /// A key entry held the composer when this composer paste began
+    /// (`provider_picker_runtime.Runtime.keyEntryHoldsComposer`), such as the
+    /// inline `/provider` key field while its key saves. The paste may be
+    /// that key, so it never lands, even when the entry lets the composer go
+    /// before the paste ends (`RULES.md` R4.8).
+    key_entry_held: bool,
 };
 
 fn normalizeApprovalAmendmentPasteInPlace(bytes: []u8) []u8 {
@@ -155,7 +161,7 @@ pub const paste_arriving_notice = "clipboard paste not added while another paste
 /// The status note for bytes that came after a paste's end marker in the same delivery and were no terminal report.
 pub const suffix_dropped_notice = "Input that arrived right after the paste was ignored.";
 
-pub const no_text_notice = "this prompt doesn't take pasted text";
+const no_text_notice = "this prompt doesn't take pasted text";
 pub const compact_menu_paste_notice = "paste not added while a menu is open; paste again";
 
 /// What fx says when a paste for `owner`, which takes no text, is dropped.
@@ -168,17 +174,19 @@ pub fn droppedPasteNotice(owner: paste_framing.Owner) []const u8 {
     return if (owner == .compact_menu) compact_menu_paste_notice else no_text_notice;
 }
 
-/// The notices for clipboard text or an image that ends after a masked key
-/// field opened: it is dropped, never held, so it can neither mix with the
-/// key nor land in the draft after it, and the person pastes again.
-pub const key_field_paste_notice = "paste not added while the key field is open; paste again";
-pub const key_field_typing_notice = "typing not added while the key field is open";
-pub const key_field_image_notice = "image not attached while the key field is open; paste again";
-/// The notices for clipboard text or an image whose paste a key field
-/// opened during, which lands once the field no longer holds the composer:
+/// The notices for clipboard text or an image that ends after a secret
+/// entry opened, a masked key field or a sign-in code entry: it is dropped,
+/// never held, so it can neither mix with the key nor land in the draft
+/// after it, and the person pastes again. "Sign-in field" names either
+/// entry, and no notice names the secret (`RULES.md` R4.8).
+pub const key_field_paste_notice = "paste not added while a sign-in field is open; paste again";
+pub const key_field_typing_notice = "typing not added while a sign-in field is open";
+const key_field_image_notice = "image not attached while a sign-in field is open; paste again";
+/// The notices for clipboard text or an image whose paste a secret entry
+/// opened during, which lands once the entry no longer holds the composer:
 /// the clipboard may now hold the key.
-pub const key_field_opened_paste_notice = "paste not added because a key field opened during it; paste again";
-pub const key_field_opened_image_notice = "image not attached because a key field opened during it; paste again";
+pub const key_field_opened_paste_notice = "paste not added because a sign-in field opened during it; paste again";
+const key_field_opened_image_notice = "image not attached because a sign-in field opened during it; paste again";
 
 /// The notice for clipboard text that `late` drops.
 pub fn keyFieldPasteNotice(late: LateComposerWrite) []const u8 {
@@ -237,6 +245,34 @@ pub fn PasteEditRuntime(comptime App: type) type {
             };
         }
 
+        /// Whether a screen that shows a decision holds the keys: a key there
+        /// answers, approves, denies, or confirms something, so a paste never
+        /// does (`paste_framing.LateRest`). This is the one list
+        /// (vercel-labs/fx#6281 review B3):
+        /// - an approval prompt, for a command or a file (an amendment is
+        ///   free text);
+        /// - a question prompt on a choice (its free-text answer is text);
+        /// - `/fork`'s question whether the fork takes the subagents;
+        /// - the session picker's folder question and its busy row;
+        /// - a subagent's wait card, unless a sign-in code entry covers it;
+        /// - `/mcp`'s confirmation: approve, remove, or reject a server.
+        pub fn decisionShows(app: *App, agent: *AppAgent) bool {
+            // The open agent list covers the prompts of the agent it shows.
+            const prompt_shows = !composer_menu.Menus(App).isOpen(app, agent, .agents);
+            if (prompt_shows and agent.question_prompt.isActive()) return !agent.question_prompt.isFreeformSelected();
+            if (prompt_shows and agent.approval_prompt.isActive() and !agent.approval_prompt.isAmending()) return true;
+            if (forkMenuAsking(agent) or pickerRowAsks(agent)) return true;
+            const code_entry_covers = composer_menu.Menus(App).signInPlace(app, agent) != .hidden and authCodeEntryActive(app);
+            if (prompt_shows and waitCardActive(agent) and !code_entry_covers) return true;
+            return mcpConfirmationShows(app);
+        }
+
+        fn mcpConfirmationShows(app: *App) bool {
+            if (comptime !@hasField(App, "mcp") or !@hasDecl(@TypeOf(app.mcp), "hostMenuActive")) return false;
+            if (comptime !@hasField(@TypeOf(app.mcp), "host_menu") or !@hasField(@FieldType(@TypeOf(app.mcp), "host_menu"), "screen")) return false;
+            return app.mcp.hostMenuActive() and app.mcp.host_menu.screen == .confirm;
+        }
+
         /// A subagent's wait card holds the keys, so a paste must not reach
         /// the composer it covers, nor an empty one read the clipboard.
         fn waitCardActive(agent: *const AppAgent) bool {
@@ -271,10 +307,12 @@ pub fn PasteEditRuntime(comptime App: type) type {
                 .auth_picker => apiKeyRoom(app),
                 .none, .decision_prompt, .question_freeform, .approval_amendment, .compact_menu => max_input_len,
             };
+            const key_rules = provider_picker_runtime.Runtime(App);
             return .{
                 .owner = owner,
                 .buffer_limit = buffer_limit,
-                .key_entries_opened = provider_picker_runtime.Runtime(App).keyEntriesOpened(app),
+                .key_entries_opened = key_rules.keyEntriesOpened(app),
+                .key_entry_held = owner == .composer and key_rules.keyEntryHoldsComposer(app),
             };
         }
 
@@ -295,9 +333,14 @@ pub fn PasteEditRuntime(comptime App: type) type {
             return captureTargetForOwner(app, agent, .composer, max_input_len);
         }
 
-        /// The capture target for a paste that starts now: whichever prompt or
-        /// the auth code entry owns input, otherwise the composer.
+        /// The capture target for a paste that starts now (`pasteOwner`).
         pub fn pasteCaptureTarget(app: *App, agent: *AppAgent, max_input_len: usize) PasteCaptureTarget {
+            return captureTargetForOwner(app, agent, pasteOwner(app, agent), max_input_len);
+        }
+
+        /// The owner of a paste that starts now: whichever prompt or the
+        /// auth code entry owns input, otherwise the composer.
+        pub fn pasteOwner(app: *App, agent: *AppAgent) paste_framing.Owner {
             // The open agent list covers the prompts of the agent it shows
             // (`composer_menu.Surface.agents`), so they take no paste.
             const prompt_shows = !composer_menu.Menus(App).isOpen(app, agent, .agents);
@@ -305,19 +348,15 @@ pub fn PasteEditRuntime(comptime App: type) type {
             // sign-in hide its picker, and the composer takes the paste
             // (`composer_menu.SignInPicker.place`).
             const sign_in_shows = composer_menu.Menus(App).signInPlace(app, agent) != .hidden;
-            const owner: paste_framing.Owner = if (prompt_shows and agent.question_prompt.isActive())
-                if (agent.question_prompt.isFreeformSelected()) .question_freeform else .decision_prompt
-            else if (prompt_shows and agent.approval_prompt.isAmending())
+            // Free text that a decision screen holds takes the paste as text.
+            return if (prompt_shows and agent.question_prompt.isActive() and agent.question_prompt.isFreeformSelected())
+                .question_freeform
+            else if (prompt_shows and !agent.question_prompt.isActive() and agent.approval_prompt.isAmending())
                 .approval_amendment
-            else if (prompt_shows and agent.approval_prompt.isActive())
-                .decision_prompt
-            else if (forkMenuAsking(agent) or pickerRowAsks(agent))
+            else if (decisionShows(app, agent))
                 .decision_prompt
             else if (sign_in_shows and authCodeEntryActive(app))
                 .auth_code
-                // After the code entry: a subagent's card can be lent while it is open.
-            else if (prompt_shows and waitCardActive(agent))
-                .decision_prompt
             else if (sign_in_shows and authPickerEntryActive(app))
                 .auth_picker
                 // It draws in the composer's place, so the paste reaches
@@ -326,7 +365,6 @@ pub fn PasteEditRuntime(comptime App: type) type {
                 .compact_menu
             else
                 .composer;
-            return captureTargetForOwner(app, agent, owner, max_input_len);
         }
 
         /// What a capture does to the terminal's own input as it opens.
@@ -348,6 +386,7 @@ pub fn PasteEditRuntime(comptime App: type) type {
             );
             app.input_runtime.paste.begin(capture.owner, capture.buffer_limit);
             app.input_runtime.paste.key_entries_opened = capture.key_entries_opened;
+            app.input_runtime.paste.key_entry_held = capture.key_entry_held;
             app.input_runtime.paste.noteStarted(io_mod.milliTimestamp());
             app.input_runtime.input_limit_rejection = input_limit_rejection.clear();
 
@@ -406,7 +445,7 @@ pub fn PasteEditRuntime(comptime App: type) type {
             // Decided before any paste state changes: a paste of the key may
             // still be arriving into the field, and opening a capture would
             // reset it.
-            const late = composerPasteVerdict(app, capture.owner, capture.key_entries_opened);
+            const late = composerPasteVerdict(app, capture.owner, capture.key_entries_opened, capture.key_entry_held);
             if (late != .lands) return dropDecodedPasteOverKeyField(app, text.len, late);
 
             if (pasteArriving(app)) return dropDecodedPasteWhilePasteArrives(app, capture.owner, text.len);
@@ -561,17 +600,21 @@ pub fn PasteEditRuntime(comptime App: type) type {
 
         /// What a composer paste that lands now does, by the rule for late
         /// composer writes (`provider_picker_runtime.Runtime.lateComposerWrite`).
-        /// `key_entries_opened` is the count when the paste began. A paste
-        /// for any other owner lands.
-        fn composerPasteVerdict(app: *App, owner: paste_framing.Owner, key_entries_opened: u32) LateComposerWrite {
+        /// `key_entries_opened` is the count when the paste began, and
+        /// `key_entry_held` whether a key entry held the composer then: such
+        /// a paste never lands, as it would not have at its start
+        /// (`PasteCaptureTarget.key_entry_held`). A paste for any other owner
+        /// lands.
+        fn composerPasteVerdict(app: *App, owner: paste_framing.Owner, key_entries_opened: u32, key_entry_held: bool) LateComposerWrite {
             if (owner != .composer) return .lands;
+            if (key_entry_held) return .entry_holds_composer;
             const key_rules = provider_picker_runtime.Runtime(App);
             return key_rules.lateComposerWrite(app, key_rules.keyFieldOpenedSince(app, key_entries_opened));
         }
 
         pub fn finishPaste(app: *App, agent: *AppAgent, max_input_len: usize) !void {
             const paste = &app.input_runtime.paste;
-            const late = composerPasteVerdict(app, paste.owner, paste.key_entries_opened);
+            const late = composerPasteVerdict(app, paste.owner, paste.key_entries_opened, paste.key_entry_held);
             if (late != .lands) return dropComposerPasteOverKeyField(app, late);
             // A sign-in paste with nowhere to go is dropped with one notice,
             // whatever it holds: too long, unsupported, or control bytes.

@@ -52,6 +52,7 @@ const command_replay_store = @import("../session/command_replay_store.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const error_words = @import("../shared/error_words.zig");
 const model_capabilities = @import("../config/model_capabilities.zig");
+const experiments = @import("../config/experiments.zig");
 const mcp_access_policy = @import("../mcp/access_policy.zig");
 const tool_admission = @import("tool_admission.zig");
 const tool_args = @import("tool_args.zig");
@@ -67,7 +68,6 @@ const mcp_call_capability = @import("../tool_bridge/tool_bridge.zig").capability
 const model_tool_schema = @import("model_tool_schema.zig");
 const auto_classifier_context = @import("../permissions/auto_classifier_context.zig");
 const capability_retrieval = @import("capability_retrieval.zig");
-const sort_utils = @import("../shared/sort_utils.zig");
 const lexical_relevance = @import("../shared/lexical_relevance.zig");
 const mcp_tool_lookup = @import("../mcp/tool_lookup.zig");
 const tool_presentation = @import("tool_presentation.zig");
@@ -144,6 +144,15 @@ pub const ToolLifecyclePublisher = struct {
         const save = self.save_bridge_call_fn orelse return;
         return save(self.context, record);
     }
+};
+
+/// A surface's place for a command's status line: `show_fn` shows `text`,
+/// cleaned and empty to clear it, on the row of the shell call that
+/// `shell_call` names. It runs on a bridge task, so it only queues the
+/// change.
+pub const CommandStatusSink = struct {
+    context: *anyopaque,
+    show_fn: *const fn (context: *anyopaque, shell_call: types.ToolLifecycleId, text: []const u8) void,
 };
 
 pub const Context = struct {
@@ -255,6 +264,9 @@ pub const Context = struct {
     mcp_call_agent: ?mcp_call_capability.AgentCapability = null,
     mcp_progress_ctx: ?*anyopaque = null,
     on_mcp_progress: ?*const fn (*anyopaque, types.ToolLifecycleId, []const u8) void = null,
+    /// Where a command's status line shows (`fx session status`). Null where
+    /// the surface shows none.
+    command_status: ?CommandStatusSink = null,
     tool_progress_ctx: ?*anyopaque = null,
     on_tool_progress: ?*const fn (*anyopaque, types.ToolLifecycleId, []const u8) void = null,
     /// Where a tool call shows rows for tool calls it makes itself: the MCP
@@ -294,11 +306,17 @@ pub const Context = struct {
     /// A subagent's context: its questions go to its parent as its own
     /// message, never to the user (`tests/tla/subagent/QuestionRoute.tla`).
     questions_go_to_parent: bool = false,
+    /// How a host that is not the terminal puts questions to the user, such
+    /// as an ACP client's form. Null when the host has no way.
+    question_asker: ?tool_dispatch.QuestionAsker = null,
     lifecycle_view: hooks.RuntimeView = hooks.RuntimeView.empty(),
     lifecycle_scope: hooks.Scope = .{
         .kind = .interactive,
         .workspace_root = "",
     },
+    /// The chat whose agent runs the tools, for their trace records
+    /// (`diagnostics.openChat`); a subagent's context keeps its instance's.
+    trace_chat: u64 = 0,
     /// What the programs that the tools start get (`child_env`), set for a
     /// subagent: the chat at the top of its tree and its names below it.
     /// Null for an agent whose own session is the chat (`programIdentity`).
@@ -330,6 +348,7 @@ pub const Context = struct {
             .workspace_root = self.workspace_root,
             .access_scope = self.access_scope,
             .permission_review_turn = self.permission_review_turn,
+            .trace_chat = self.trace_chat,
             .permission_grants = self.permission_grants,
             .permission_rules = self.permission_rules,
             .session_permission_state = self.permission_state_override,
@@ -576,6 +595,7 @@ pub fn executeToolCallAuthorized(
             .outcome = classifyToolExecutionError(err),
             .started_at_ms = started_at_ms,
             .subagent_id = execution_ctx.lifecycle_scope.subagent_id orelse 0,
+            .chat = execution_ctx.trace_chat,
             .call_id = request.call.id,
             .dir = call_dir,
             // The tool returned no result, so nothing shows that a command
@@ -593,6 +613,7 @@ pub fn executeToolCallAuthorized(
         .outcome = outcome,
         .started_at_ms = started_at_ms,
         .subagent_id = execution_ctx.lifecycle_scope.subagent_id orelse 0,
+        .chat = execution_ctx.trace_chat,
         .call_id = request.call.id,
         .dir = call_dir,
         // Only a command that ran leaves a command result, which makes the call
@@ -858,13 +879,13 @@ fn executeWorkspaceToolCallInner(
         }
     }
     const spec = registeredToolSpec(ctx, call.name) orelse
-        return semanticFailureTexts(try tool_dispatch.unsupportedToolOutputTexts(arena, ctx.tool_registry, call.name));
+        return semanticFailureTexts(try tool_dispatch.unsupportedToolOutputTexts(arena, ctx.tool_registry, .{ .dynamic = ctx.advertised_dynamic_tool_names }, call.name));
     if (ctx.tool_registry.tools.len != 1 or
         !std.mem.eql(u8, spec.name, "shell") or
         spec.executor_kind != .run_command or
         spec.runtime_provider != .run_command)
     {
-        return semanticFailureTexts(try tool_dispatch.unsupportedToolOutputTexts(arena, ctx.tool_registry, call.name));
+        return semanticFailureTexts(try tool_dispatch.unsupportedToolOutputTexts(arena, ctx.tool_registry, .{ .dynamic = ctx.advertised_dynamic_tool_names }, call.name));
     }
 
     var command_backend = RunCommandBackendState{ .runtime = ctx };
@@ -919,7 +940,7 @@ fn resolveToolDispatchPrelude(
         ) },
         .unsupported => .{ .completed = semanticFailureTexts(
             if (call.carried_by == null)
-                try tool_dispatch.unsupportedToolOutputTexts(arena, ctx.tool_registry, call.name)
+                try tool_dispatch.unsupportedToolOutputTexts(arena, ctx.tool_registry, .{ .dynamic = ctx.advertised_dynamic_tool_names }, call.name)
             else
                 try tool_mcp_registry.unsupportedOutputTexts(arena, call.name, call.carried_by, call.mcp_tool),
         ) },
@@ -1011,8 +1032,12 @@ fn executeRegisteredTool(
         .input_responder = ctx.mcp_input_responder,
         .access = ctx.mcp_access,
     };
-    if (ctx.mcp_ctx != null and ctx.mcp_call_tool != null) {
-        dispatch_ctx.mcp_call_capability = mcp_call_bridge.capability();
+    const has_mcp_tools = ctx.mcp_ctx != null and ctx.mcp_call_tool != null;
+    if (has_mcp_tools) dispatch_ctx.mcp_call_capability = mcp_call_bridge.capability();
+    // A command reaches the bridge when the session has MCP tools, and with
+    // the child_cooperation experiment always, so `fx session info` can ask
+    // about its session; its `fx mcp call` then finds no MCP tool.
+    if (has_mcp_tools or experiments.on(.child_cooperation)) {
         dispatch_ctx.mcp_call_agent = ctx.mcp_call_agent;
         dispatch_ctx.mcp_call_root_user_intent_context = ctx.root_user_intent_context;
         dispatch_ctx.mcp_call_row = if (ctx.output_chunk_lifecycle_id) |id|
@@ -1101,9 +1126,23 @@ const McpCallBridgeState = struct {
             .authorize_fn = authorizeBridgeCall,
             .call_fn = runBridgeCall,
             .lookup_fn = lookupBridge,
+            .status_fn = if (self.runtime.command_status != null) showBridgeStatus else null,
         };
     }
 };
+
+/// Shows a command's status line on the row of the shell call that follows
+/// it, which the opening named (`openBridgeRequest`).
+fn showBridgeStatus(raw: *anyopaque, text: []const u8) void {
+    const state: *McpCallBridgeState = @ptrCast(@alignCast(raw));
+    const ctx = state.runtime;
+    const sink = ctx.command_status orelse return;
+    const shell_call = ctx.output_chunk_lifecycle_id orelse {
+        debug_trace.logf("mcp-call", "status not shown: the request names no shell call dropped=status bytes={d}", .{text.len});
+        return;
+    };
+    sink.show_fn(sink.context, shell_call, text);
+}
 
 /// The tool context one `fx mcp call` request of an agent runs in, which the
 /// surface that owns the agent built for it from the agent's state at that
@@ -1348,30 +1387,30 @@ fn describeToolboxTool(raw: *anyopaque, arena: Allocator, tool: []const u8) anye
 }
 
 /// The built-in tools behind toolbox that match `query`, best first, by
-/// name and description, as the menu lists them.
+/// name and description, as the menu lists them. They match by the rules
+/// skills and MCP tools match by (`capability_retrieval.rankAll`), with
+/// every word of four or more letters as evidence: fx writes these
+/// descriptions without the words an MCP catalog repeats in every tool's,
+/// and a list this short can't show that a word is in every entry because
+/// it is generic.
 fn searchToolboxBuiltins(raw: *anyopaque, arena: Allocator, query: *const lexical_relevance.PreparedQuery) anyerror![]const tool_dispatch.ToolboxMatch {
     const state: *ToolboxRunState = @ptrCast(@alignCast(raw));
-    const Scored = struct {
-        match: tool_dispatch.ToolboxMatch,
-        score: lexical_relevance.Score,
-
-        fn better(_: void, a: @This(), b: @This()) bool {
-            return lexical_relevance.order(a.score, b.score) == .gt;
-        }
-    };
-    var scored: std.ArrayList(Scored) = .empty;
+    var listed: std.ArrayList(tool_dispatch.ToolboxMatch) = .empty;
+    var documents: std.ArrayList(capability_retrieval.Document) = .empty;
     for (state.runtime.toolbox_behind) |name| {
         const spec = state.runtime.tool_registry.lookup(name) orelse continue;
-        const score = lexical_relevance.score(query, &.{name}, &.{name}, &.{spec.description}) orelse continue;
-        try scored.append(arena, .{
-            .match = .{ .name = name, .description = toolbox.shortLine(spec.description, 100).text },
-            .score = score,
+        try listed.append(arena, .{ .name = name, .description = toolbox.shortLine(spec.description, (toolbox.Limits{}).line_bytes).text });
+        try documents.append(arena, .{
+            .identities = .{ name, "" },
+            .stable_key = name,
+            .primary = .{ name, "", "", "" },
+            .secondary = .{ spec.description, "", "" },
         });
     }
-    sort_utils.sort(Scored, scored.items, {}, Scored.better);
-    debug_trace.logf("toolbox", "search builtins behind={d} matches={d}", .{ state.runtime.toolbox_behind.len, scored.items.len });
-    const matches = try arena.alloc(tool_dispatch.ToolboxMatch, scored.items.len);
-    for (scored.items, matches) |item, *match| match.* = item.match;
+    const found = try capability_retrieval.rankAll(arena, query, .compatible, documents.items);
+    debug_trace.logf("toolbox", "search builtins behind={d} matches={d}", .{ state.runtime.toolbox_behind.len, found.len });
+    const matches = try arena.alloc(tool_dispatch.ToolboxMatch, found.len);
+    for (found, matches) |index, *match| match.* = listed.items[index];
     return matches;
 }
 
@@ -2520,6 +2559,7 @@ fn typedDispatchContext(ctx: Context, arena: Allocator) tool_dispatch.DispatchCo
         .monitors = ctx.monitors,
         .command_artifact_dir = ctx.command_artifact_dir,
         .terminal_owner_session_id = ctx.lifecycle_scope.session_id,
+        .trace_chat = ctx.trace_chat,
         .program_identity = ctx.programIdentity(),
         .terminal_transport_role = switch (ctx.lifecycle_scope.kind) {
             .interactive, .subagent => .interactive,
@@ -2533,8 +2573,8 @@ fn typedDispatchContext(ctx: Context, arena: Allocator) tool_dispatch.DispatchCo
         .output_chunk_ctx = ctx.output_chunk_ctx,
         .on_output_chunk = ctx.on_output_chunk,
         .command_timeout_ms = ctx.command_timeout_ms,
-        .ask_question_ctx = if (builtin_tools_built and ctx.interactive) ctx.worker else null,
-        .ask_question_batch = if (builtin_tools_built and ctx.interactive) requestQuestionBatchWithWorker else null,
+        .ask_question_ctx = if (questionAskerFor(ctx)) |asker| asker.ctx else null,
+        .ask_question_batch = if (questionAskerFor(ctx)) |asker| asker.ask else null,
         .questions_go_to_parent = ctx.questions_go_to_parent,
         .web_fetch_runtime = ctx.web_fetch_runtime,
         .web_fetch_artifact_store = ctx.web_fetch_artifact_store,
@@ -2588,6 +2628,13 @@ pub fn release_agent_terminal_lease(ctx: Context, session_id: []const u8) !void 
         terminal_lease_cleanup_dispatch_context(ctx, arena_state.allocator()),
         session_id,
     );
+}
+
+/// Who answers ask_user_question's questions in `ctx`: the person in the
+/// terminal's box, the host's own asker, or no one.
+fn questionAskerFor(ctx: Context) ?tool_dispatch.QuestionAsker {
+    if (builtin_tools_built and ctx.interactive) return .{ .ctx = ctx.worker, .ask = requestQuestionBatchWithWorker };
+    return ctx.question_asker;
 }
 
 fn requestQuestionBatchWithWorker(
@@ -4840,6 +4887,29 @@ test "context-off dispatch hints shell for unknown bash and reports unknown foo 
     });
     try std.testing.expectEqual(tool_contracts.ToolExecutionStatus.success, behind_result.status);
     try std.testing.expectEqualStrings("registry-owned install_skill", behind_result.model_output);
+}
+
+test "a built-in's toolbox search line is the line the toolbox menu lists for it" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var install_tool = test_builtin_tools.install_skill;
+    install_tool.description = "Install a skill into the skill storage of this profile from a local folder or a repository that the user names " ++
+        "when the user asks for it";
+    const tools = [_]tool_dispatch.Tool{install_tool};
+    var rt = TestRuntime{ .tool_registry = .{ .tools = &tools } };
+    defer rt.deinit(std.testing.allocator);
+    var state = ToolboxRunState{ .runtime = rt.context() };
+    state.runtime.toolbox_behind = &.{"install_skill"};
+
+    const query = try lexical_relevance.prepare("install_skill");
+    const matches = try state.capability().searchBuiltins(arena, &query);
+    try std.testing.expectEqual(@as(usize, 1), matches.len);
+
+    const menu = try toolbox.render(arena, &.{.{ .kind = .tool, .name = "install_skill", .description = install_tool.description }}, .{});
+    const listed = try arena.print("- install_skill: {s}…\n", .{matches[0].description});
+    try std.testing.expect(std.mem.find(u8, menu, listed) != null);
 }
 
 fn registryOwnedWebFetchCall(

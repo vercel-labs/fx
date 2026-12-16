@@ -10,6 +10,7 @@ const model_capabilities = @import("../../config/model_capabilities.zig");
 const model_provider = @import("../../config/model_provider.zig");
 const model_catalog = @import("../../gateway/model_catalog.zig");
 const types = @import("../../shared/types.zig");
+const session_usage = @import("../../session_usage/session_usage.zig");
 const worker_runtime = @import("../worker_runtime.zig");
 const file_mutation = @import("../../tooling/file_mutation.zig");
 const tool_admission = @import("../../tooling/tool_admission.zig");
@@ -453,10 +454,11 @@ pub const AgentRuntimeDeps = struct {
     /// goes ahead or is cancelled (`WorkerRuntime.holdForRestart`). Null: the
     /// turn returns `error.TurnYielded` at once.
     hold_for_restart: ?*const fn (ctx: *anyopaque) RestartHoldEnd = null,
-    /// Called once with each main-model completion's provider usage, as soon
-    /// as it arrives, so a saved session keeps the usage of every reply even
-    /// when the turn never ends. A failure is traced and never fails the turn.
-    record_usage: ?*const fn (ctx: *anyopaque, usage: types.Usage) anyerror!void = null,
+    /// Called once with each main-model completion's provider usage, and the
+    /// provider, billing mode, and request id behind it, as soon as it
+    /// arrives, so a saved session keeps the usage of every reply even when
+    /// the turn never ends. A failure is traced and never fails the turn.
+    record_usage: ?*const fn (ctx: *anyopaque, reply: session_usage.Reply) anyerror!void = null,
     /// Keeps the conversation's Claude prompt cache warm between requests.
     /// Owned by the conversation's `SessionRuntime`; null where no one waits
     /// on the conversation, as in `fx ask` and subagents.
@@ -503,6 +505,10 @@ pub const AgentRuntimeDeps = struct {
     /// and this text is then the only reason the turn ended
     /// (`tests/tla/acp/AcpNotices.tla` NoTurnEndingNotice).
     push_turn_failure_notice: ?*const fn (ctx: *anyopaque, text: []const u8) anyerror!void = null,
+    /// Set to true when the turn shows the text that ends it on an error, so
+    /// the host adds no closing line of its own that only repeats it, such as
+    /// "Request failed: model error". The host clears it before each turn.
+    turn_failure_told: ?*bool = null,
     push_interactive_notice: ?*const fn (ctx: *anyopaque, notice: types.SemanticNotice) anyerror!void = null,
     /// Source-limit notices use a session-scoped deduplicating path when the
     /// host provides one; ordinary system notices remain unaffected.
@@ -608,14 +614,14 @@ pub const AgentRuntimeDeps = struct {
     }
 
     pub fn pushTurnFailureNotice(self: *const AgentRuntimeDeps, text: []const u8) !void {
-        if (self.push_turn_failure_notice) |push| return push(self.ctx, text);
-        return self.push_system_notice(self.ctx, text);
+        if (self.push_turn_failure_notice) |push| try push(self.ctx, text) else try self.push_system_notice(self.ctx, text);
+        if (self.turn_failure_told) |told| told.* = true;
     }
 
     /// A turn failure that a host without a turn-failure hook shows as a warning.
     pub fn pushTurnFailureWarning(self: *const AgentRuntimeDeps, text: []const u8) !void {
-        if (self.push_turn_failure_notice) |push| return push(self.ctx, text);
-        return self.pushWarningNotice(text);
+        if (self.push_turn_failure_notice) |push| try push(self.ctx, text) else try self.pushWarningNotice(text);
+        if (self.turn_failure_told) |told| told.* = true;
     }
 
     pub fn executeToolCall(self: *const AgentRuntimeDeps, request: ToolExecutionRequest) !ToolExecutionResult {

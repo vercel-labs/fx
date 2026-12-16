@@ -65,6 +65,7 @@ CatalogUpdate catalog-update-mutant-no-wake temporal
 CatalogUpdate catalog-update-mutant-lost-wake temporal
 CatalogUpdate catalog-update-mutant-no-quiet-wake temporal
 CatalogUpdate catalog-update-mutant-busy-reads-input temporal
+CatalogUpdate catalog-update-mutant-taken-load-reads-input temporal
 CatalogUpdate catalog-update-mutant-adopt-during-prompt CatalogStillDuringPrompt
 CatalogUpdate catalog-update-mutant-cancel-ignored temporal
 CatalogUpdate catalog-update-mutant-no-wake-after-turn temporal

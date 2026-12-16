@@ -1012,7 +1012,10 @@ describe.skipIf(!tmuxAvailable())("tui: compaction activity", () => {
       const terminal = await f.launch();
       await terminal.sendText("Ordinary control request.");
       await until(() => f.counts().ordinary === 2, "ordinary held request");
-      await terminal.waitForText(/Working \(/, 5000);
+      // The running turn's own row carries its token counts; the starting wait's row, which can still show just
+      // after the request left, has none.
+      const working = await terminal.waitForPane((pane) => /\(\d+s\) \(↑\d+/.test(pane), 5000);
+      expect(working).toMatch(/Working \(\d+s\) \(↑\d+/);
       expect(f.counts().summaries).toBe(0);
       expect(f.durable()).toBe(0);
       f.ordinaryHold.release("ORDINARY_CONTROL_OK_727a");
@@ -1444,7 +1447,8 @@ async function readAroundNotice(middle: NoticeMiddle) {
       await live.waitForPane((pane) => pane.includes(NOTICE_REJECTION) && pane.includes("press Esc"), 15_000);
       await live.sendKeys("Enter");
     } else if (middle === "effort") {
-      await live.waitForPane((pane) => pane.includes("● Read a.txt") && /Working \(/.test(pane), 15_000);
+      // The step after the first read keeps the row on Running.
+      await live.waitForPane((pane) => pane.includes("● Read a.txt") && /Running \(/.test(pane), 15_000);
       await until(() => steps === 2, "the second read's request");
       await live.sendText("/effort high");
       await live.waitForText("Next turn will use reasoning effort high", 10_000);
@@ -1516,7 +1520,7 @@ describe.skipIf(!tmuxAvailable())("tui: tool rows around a notice in the middle 
     expect(liveRows).toEqual([
       `┃ ${NOTICE_PROMPT}`,
       "● Read a.txt",
-      `⚠ ${NOTICE_REJECTION}`,
+      `! ${NOTICE_REJECTION}`,
       "● Read b.txt, c.txt",
       `  ${NOTICE_DONE}`,
     ]);
@@ -1532,7 +1536,7 @@ describe.skipIf(!tmuxAvailable())("tui: tool rows around a notice in the middle 
     expect(liveRows).toEqual([
       `┃ ${NOTICE_PROMPT}`,
       "● Read a.txt",
-      `* Next turn will use reasoning effort high for ${FAKE_GATEWAY_MODEL}`,
+      `» Next turn will use reasoning effort high for ${FAKE_GATEWAY_MODEL}`,
       "● Read b.txt, c.txt",
       `  ${NOTICE_DONE}`,
     ]);

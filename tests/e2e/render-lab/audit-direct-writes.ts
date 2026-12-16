@@ -614,18 +614,44 @@ function visibleStdio(scopes: StdioProvenance[]): VisibleStdio {
   };
 }
 
+/**
+ * The last name of `path`, such as `out` in `S.out`, `&out`, or `out.?`: a
+ * pointer to a name, an optional's unwrap, and a pointer's dereference hold
+ * what the name holds.
+ */
+function lastName(path: string): string {
+  return path.replace(/^&/, "").replace(/(?:\.[?*])+$/, "").split(".").at(-1)!;
+}
+
 function callsAcquirer(code: string, visible: VisibleStdio): boolean {
   if (!visible.anyAcquirer) return false;
-  for (const match of code.matchAll(/\b([A-Za-z_][A-Za-z0-9_]*)\s*\(/g)) {
-    if (visible.isAcquirer(match[1]!)) return true;
+  for (const match of code.matchAll(/\b([A-Za-z_][A-Za-z0-9_.?*]*)\s*\(/g)) {
+    if (visible.isAcquirer(lastName(match[1]!))) return true;
   }
   return false;
 }
 
-// Every stdio name comes from one of these, in the file's code.
+// Every stdio name comes from one of these, in the file's code. A pointer to
+// an acquirer or a handle, such as `&std.Io.File.stdout`, holds what it holds.
 const stdioFile = String.raw`std\.Io\.File\.(?:stdout|stderr)`;
-const stdioAcquirer = new RegExp(`^${stdioFile}$`);
-const stdioHandle = new RegExp(String.raw`^${stdioFile}\s*\(\s*\)$`);
+const stdioAcquirer = new RegExp(`^&?${stdioFile}$`);
+const stdioHandle = new RegExp(String.raw`^&?${stdioFile}\s*\(\s*\)$`);
+// A name or a path, such as `out`, `self.stdout_file`, `out.?`, or `&out`,
+// that an assignment reads.
+const handlePath = /^&?[A-Za-z_][A-Za-z0-9_.?*]*$/;
+// A call of a name or a path with no arguments, such as `S.out()`, or a
+// pointer to its result, such as `&S.out()`.
+const pathCall = /^&?([A-Za-z_][A-Za-z0-9_.?*]*)\s*\(\s*\)$/;
+// The last name of a path that only a stdio handle has.
+const stdioOnlyName = String.raw`(?:stdout|stderr)(?:_file)?`;
+const stdioOnlyHandle = new RegExp(`^${stdioOnlyName}$`);
+// An assignment of a path or a pointer to one whose last name, before any
+// `.?` or `.*`, only a stdio handle has, such as `const h = stdout.*;` or
+// `const p = &self.stdout_file;`: it gives a file with no stdio acquisition a
+// stdio name.
+const stdioNameAssignment = new RegExp(
+  String.raw`=\s*&?(?:[A-Za-z_][A-Za-z0-9_.?*]*\.)?${stdioOnlyName}(?:\.[?*])*\s*;`,
+);
 
 /** Records the stdio name that `const target = expression;` makes in `scope`; true when it acquires stdio. */
 function recordAssignment(
@@ -643,19 +669,18 @@ function recordAssignment(
     return true;
   }
 
-  const called = /^([A-Za-z_][A-Za-z0-9_]*)\s*\(\s*\)$/.exec(expression)?.[1];
-  if (called && visible.isAcquirer(called)) {
+  const called = pathCall.exec(expression)?.[1];
+  if (called && visible.isAcquirer(lastName(called))) {
     scope.handles.add(target);
     return true;
   }
 
-  const source = /^([A-Za-z_][A-Za-z0-9_]*)$/.exec(expression)?.[1];
-  if (!source) return false;
-  if (visible.isAcquirer(source)) {
+  if (!handlePath.test(expression)) return false;
+  if (visible.isAcquirer(lastName(expression))) {
     scope.acquirers.add(target);
     return true;
   }
-  if (visible.isHandle(source)) {
+  if (namesStdioHandle(expression, visible)) {
     scope.handles.add(target);
   }
   return false;
@@ -678,9 +703,10 @@ function recordStdioProvenance(
 /**
  * The code that each primitive needs. `detectPrimitives` reads code only
  * through this table, so code that matches none of it holds no primitive but
- * one through a stdio name, and only a file whose code acquires stdio has
- * stdio names. The scan skips such code by `anyPrimitiveText`, so a primitive
- * added here is never skipped.
+ * one through a stdio name, and only a file whose code acquires stdio or
+ * assigns a handle that only stdio has (`stdioNameAssignment`) has stdio
+ * names. The scan skips such code by `anyPrimitiveText`, so a primitive added
+ * here is never skipped.
  */
 const primitiveText = {
   stdioAcquisition: new RegExp(String.raw`${stdioFile}\b`),
@@ -691,7 +717,7 @@ const primitiveText = {
   debugPrint: /std\.debug\.print\(/,
   bufferedWrite: /\bflush_writer\(/,
   bufferedAcquisition: /\.initStreaming\(\s*([A-Za-z_][A-Za-z0-9_.?*]*)/,
-  writerDelegation: /\.(?:stdout|stderr)\s*=\s*&[A-Za-z_][A-Za-z0-9_.]*\.interface/,
+  writerDelegation: /\.(?:stdout|stderr)\s*=\s*&[A-Za-z_][A-Za-z0-9_.?*]*\.interface/,
 };
 
 // With no anchor, lookaround, `\B`, back reference, or flag, a pattern that
@@ -709,14 +735,12 @@ const bufferedAcquisitions = new RegExp(primitiveText.bufferedAcquisition.source
 
 /**
  * Whether `path`, a name or a path such as `self.stdout_file` that a write or
- * a buffered writer takes, is a stdio handle: by its last name, a handle
- * the part can see or a name that only a stdio handle has. An optional's
- * unwrap or a pointer's dereference, such as `out.?` or `out.*`, reads the
- * handle that its name holds.
+ * a buffered writer takes, is a stdio handle: by its last name (`lastName`),
+ * a handle the part can see or a name that only a stdio handle has.
  */
 function namesStdioHandle(path: string, visible: VisibleStdio): boolean {
-  const name = path.replace(/(?:\.[?*])+$/, "").split(".").at(-1);
-  return name !== undefined && (visible.isHandle(name) || /^(?:stdout|stderr|stdout_file|stderr_file)$/.test(name));
+  const name = lastName(path);
+  return visible.isHandle(name) || stdioOnlyHandle.test(name);
 }
 
 /**
@@ -844,7 +868,7 @@ function scanFile(root: string, path: string): Site[] {
   // Each part of a line is a part of its code, so a file whose code matches
   // no primitive's text holds no primitive (`primitiveText`).
   if (!codes.some((code) => anyPrimitiveText.test(code))) return [];
-  const named = codes.some((code) => primitiveText.stdioAcquisition.test(code));
+  const named = codes.some((code) => primitiveText.stdioAcquisition.test(code) || stdioNameAssignment.test(code));
   const seeds = named ? containerStdio(lines, codes) : new Map();
   const sites: Site[] = [];
   walkLines(lines, codes, seeds, scanningSites, (index, code, part) => {

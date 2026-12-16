@@ -10,6 +10,7 @@ const std = @import("std");
 const fmt_rt = @import("../shared/fmt_rt.zig");
 const io_mod = @import("../shared/io.zig");
 const text_utils = @import("../shared/text_utils.zig");
+const chat_totals = @import("../shared/chat_totals.zig");
 
 pub const recent_capacity: usize = 64;
 pub const held_capacity: usize = 32;
@@ -94,6 +95,8 @@ pub const Review = struct {
     origin: Origin = .root,
     /// A hold fx reused from an earlier review in the same turn.
     reused: bool = false,
+    /// See `Record.chat`.
+    chat: u64 = 0,
     call_id_buf: [max_call_id_len]u8 = @splat(0),
     call_id_len: u8 = 0,
     tool_name_buf: [max_tool_name_len]u8 = @splat(0),
@@ -152,6 +155,9 @@ pub const Record = struct {
     risk: Risk = .none,
     origin: Origin = .root,
     reused: bool = false,
+    /// The chat whose action was reviewed (`diagnostics.openChat`); 0 when
+    /// the caller named none.
+    chat: u64 = 0,
     elapsed_ms: u32 = 0,
     call_id: []const u8,
     tool_name: []const u8,
@@ -208,6 +214,8 @@ var mutex: std.Io.Mutex = .init;
 var recent: Ring(recent_capacity) = .{};
 var held: Ring(held_capacity) = .{};
 var counts: Counts = .{};
+/// The same counts for each open chat, so a chat's trace counts only its own reviews.
+var chat_counts: chat_totals.ChatTotals(Counts) = .{};
 
 fn copyInto(buf: []u8, value: []const u8) usize {
     const kept = text_utils.utf8PrefixByBytes(value, buf.len);
@@ -233,6 +241,7 @@ fn fill(slot: *Review, input: Record) void {
         .risk = input.risk,
         .origin = input.origin,
         .reused = input.reused,
+        .chat = input.chat,
         .action_total_bytes = @intCast(@min(input.action.len, std.math.maxInt(u32))),
         .rationale_total_bytes = @intCast(@min(input.rationale.len, std.math.maxInt(u32))),
     };
@@ -256,17 +265,22 @@ pub fn record(input: Record) void {
     defer mutex.unlock(zio);
     fill(recent.next(), input);
     if (input.outcome != .clear) fill(held.next(), input);
+    count(&counts, input);
+    chat_counts.add(input.chat, count, input);
+}
+
+fn count(into: *Counts, input: Record) void {
     if (input.reused) {
-        counts.reused += 1;
+        into.reused += 1;
         return;
     }
-    counts.reviews += 1;
+    into.reviews += 1;
     switch (input.outcome) {
-        .clear => counts.clear += 1,
-        .caution => counts.caution += 1,
-        .unavailable => counts.unavailable += 1,
-        .held => counts.held += 1,
-        .@"error" => counts.@"error" += 1,
+        .clear => into.clear += 1,
+        .caution => into.caution += 1,
+        .unavailable => into.unavailable += 1,
+        .held => into.held += 1,
+        .@"error" => into.@"error" += 1,
     }
 }
 
@@ -293,6 +307,31 @@ pub fn totals() Counts {
     return counts;
 }
 
+/// Starts counting the reviews of `chat` from zero.
+pub fn openChat(chat: u64) void {
+    const zio = io_mod.getIo();
+    mutex.lockUncancelable(zio);
+    defer mutex.unlock(zio);
+    chat_counts.open(chat);
+}
+
+/// Stops counting the reviews of `chat`.
+pub fn closeChat(chat: u64) void {
+    const zio = io_mod.getIo();
+    mutex.lockUncancelable(zio);
+    defer mutex.unlock(zio);
+    chat_counts.close(chat);
+}
+
+/// `chat`'s counts since it opened, or null when it keeps none
+/// (`chat_totals.capacity`).
+pub fn chatTotals(chat: u64) ?Counts {
+    const zio = io_mod.getIo();
+    mutex.lockUncancelable(zio);
+    defer mutex.unlock(zio);
+    return chat_counts.get(chat);
+}
+
 pub fn reset() void {
     const zio = io_mod.getIo();
     mutex.lockUncancelable(zio);
@@ -302,6 +341,7 @@ pub fn reset() void {
     held.head = 0;
     held.stored = 0;
     counts = .{};
+    chat_counts.clear();
 }
 
 const testing = std.testing;

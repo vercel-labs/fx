@@ -6,7 +6,8 @@
 #
 # The check runs for a change to the code that writes and reads sessions
 # (src/core/session/, src/core/session_manager/, src/core/compactor/), to the
-# corpus or the helpers it loads, to the build files, or to the check itself.
+# corpus or the helpers it loads, to the build files, or to the check itself,
+# with the scripts its detect job runs.
 # Set SESSION_COMPAT_REQUESTED to a reason, such as a push to main, to run it
 # for any change.
 #
@@ -44,7 +45,7 @@ else
         tests/e2e/session-compat/* | tests/e2e/saved-sessions.ts | tests/e2e/tmux-helpers.ts | \
         tests/e2e/fixtures/held-replies.ts | tests/e2e/fx-spawn.ts | tests/evals/eval-helpers.ts | \
         build.zig | build.zig.zon | .github/workflows/session-compat.yml | scripts/detect-session-compat-need.sh | \
-        scripts/clean-git.sh)
+        scripts/clean-git.sh | scripts/ci-diff-base.sh)
         needed=true
         reasons+=("$path")
         ;;
@@ -53,7 +54,12 @@ else
 fi
 
 printf 'needed=%s\n' "$needed"
-for reason in "${reasons[@]}"; do printf '  %s\n' "$reason"; done
+# Each need adds its reason, so the list is empty only when nothing is
+# needed; bash 3.2, the macOS /bin/bash, refuses an empty "${reasons[@]}"
+# under set -u.
+if [ "$needed" = true ]; then
+  printf '  %s\n' "${reasons[@]}"
+fi
 
 if [ -n "${GITHUB_OUTPUT:-}" ]; then
   printf 'needed=%s\n' "$needed" >>"$GITHUB_OUTPUT"

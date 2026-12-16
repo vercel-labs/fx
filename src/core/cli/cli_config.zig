@@ -134,7 +134,9 @@ const Writable = enum {
     context,
     effort,
     @"experimental.hooks",
+    @"experimental.intercom",
     @"experimental.monitor",
+    @"experimental.respond_style_short",
     @"experimental.sandbox_execution",
     fast_mode,
     max_agent_steps,
@@ -259,7 +261,9 @@ pub fn change(options: Options, problem: *WriteProblem) error{ RefusedConfigSett
         .collapse_tool_calls => patch.collapse_tool_calls = enabled,
         .context => patch.context = enabled,
         .@"experimental.hooks" => patch.experimental_hooks = enabled,
+        .@"experimental.intercom" => patch.experimental_intercom = enabled,
         .@"experimental.monitor" => patch.experimental_monitor = enabled,
+        .@"experimental.respond_style_short" => patch.experimental_respond_style_short = enabled,
         .@"experimental.sandbox_execution" => patch.experimental_sandbox_execution = enabled,
         .fast_mode => patch.fast_mode = enabled,
         .message_background => patch.message_background = enabled,
@@ -302,6 +306,8 @@ fn secretChange(options: Options, experiment: experiments.Experiment, problem: *
         .inline_tool_images => patch.experimental_inline_tool_images = enabled,
         .child_cooperation => patch.experimental_child_cooperation = enabled,
         .remove_env_secrets => patch.experimental_remove_env_secrets = enabled,
+        .provider_usage => patch.experimental_provider_usage = enabled,
+        .live_steering => patch.experimental_live_steering = enabled,
     }
     return .{ .patch = patch, .value = .{ .bool = enabled } };
 }
@@ -708,18 +714,19 @@ pub const Effective = union(enum) {
 /// The keys `fx config` reads from the resolved state instead of the files.
 /// A test checks that each plain key is here or in `files_only_keys`.
 pub const resolved_keys = [_][]const u8{
-    "auto_compact_percent",           "auto_upgrade",           "cache_warming",
-    "collapse_tool_calls",            "context",                "effort",
-    "experimental.hooks",             "experimental.monitor",   "experimental.sandbox_execution",
-    "experimental.workspace_capture", "fast_mode",              "first_call_tool_choice",
-    "max_agent_steps",                "max_tool_result_bytes",  "message_background",
-    "permission_mode",                "prompt_history.enabled", "provider",
-    "provider_order",                 "provider_strict",        "review_model",
-    "rex_resume_rule",                "rex_session_rename",     "sandbox_project",
-    "sandbox_team",                   "session_titles",         "slash_menu_categories",
-    "sound.attention_required",       "sound.max",              "sound.turn_end",
-    "status_line.context",            "status_line.session",    "status_line.workspace",
-    "theme",                          "ultrafast_mode",         "update_channel",
+    "auto_compact_percent",             "auto_upgrade",                   "cache_warming",
+    "collapse_tool_calls",              "context",                        "effort",
+    "experimental.hooks",               "experimental.intercom",          "experimental.monitor",
+    "experimental.respond_style_short", "experimental.sandbox_execution", "experimental.workspace_capture",
+    "fast_mode",                        "first_call_tool_choice",         "max_agent_steps",
+    "max_tool_result_bytes",            "message_background",             "permission_mode",
+    "prompt_history.enabled",           "provider",                       "provider_order",
+    "provider_strict",                  "review_model",                   "rex_resume_rule",
+    "rex_session_rename",               "sandbox_project",                "sandbox_team",
+    "session_titles",                   "slash_menu_categories",          "sound.attention_required",
+    "sound.max",                        "sound.turn_end",                 "status_line.context",
+    "status_line.session",              "status_line.workspace",          "theme",
+    "ultrafast_mode",                   "update_channel",
 };
 
 /// Keys `fx config` shows as the files set them: objects fx checks with its
@@ -728,10 +735,11 @@ const files_only_keys = [_][]const u8{
     "$schema",                    "additional_directories", "codex_model",
     "context_limits",             "credential_source",      "disabledMcpjsonServers",
     "enableAllProjectMcpServers", "enabledMcpjsonServers",  "env_allow",
-    "fast_mode_model_bound",      "gateway_endpoint",       "grok_model",
-    "model",                      "models",                 "permission",
-    "providers",                  "shortcuts",              "skill_symlink_authorities",
-    "tool_placement",             "workspaces",             "yolo_acknowledged",
+    "fast_mode_model_bound",      "fast_talker",            "gateway_endpoint",
+    "grok_model",                 "model",                  "models",
+    "permission",                 "providers",              "shortcuts",
+    "skill_symlink_authorities",  "tool_placement",         "workspaces",
+    "yolo_acknowledged",
 };
 
 /// The value a run uses for `key`, read from a state that
@@ -749,7 +757,9 @@ pub fn effectiveValue(
     if (eql(u8, key, "collapse_tool_calls")) return boolean(state.collapse_tool_calls);
     if (eql(u8, key, "context")) return boolean(state.context_enabled);
     if (eql(u8, key, "effort")) return string(state.effort.label());
+    if (eql(u8, key, "experimental.intercom")) return boolean(state.intercom);
     if (eql(u8, key, "experimental.monitor")) return boolean(state.monitor);
+    if (eql(u8, key, "experimental.respond_style_short")) return boolean(state.respond_style_short);
     if (eql(u8, key, "experimental.sandbox_execution")) return boolean(state.sandbox_execution);
     if (eql(u8, key, "experimental.workspace_capture")) return boolean(state.workspace_capture);
     if (eql(u8, key, "fast_mode")) return boolean(state.fast_mode);
@@ -1135,6 +1145,28 @@ test "config set turns each value into the patch the save path writes" {
     try std.testing.expect(unset_hook.value == null);
 }
 
+test "config set experimental.intercom saves a boolean for on, off, true, or false and refuses any other word" {
+    var problem: WriteProblem = .none;
+    for ([_]struct { word: [:0]const u8, enabled: bool }{
+        .{ .word = "on", .enabled = true },
+        .{ .word = "true", .enabled = true },
+        .{ .word = "off", .enabled = false },
+        .{ .word = "false", .enabled = false },
+    }) |case| {
+        const set = try changeForTest(&.{ "set", "experimental.intercom", case.word }, &problem);
+        try std.testing.expectEqual(case.enabled, set.patch.experimental_intercom.?);
+        try std.testing.expectEqual(case.enabled, set.value.?.bool);
+    }
+    for ([_][:0]const u8{ "yes", "1", "TRUE", "enabled" }) |word| {
+        problem = .none;
+        try std.testing.expectError(error.InvalidConfigValue, changeForTest(&.{ "set", "experimental.intercom", word }, &problem));
+        try std.testing.expectEqualStrings("true or false", problem.invalid_value);
+    }
+    const unset = try changeForTest(&.{ "unset", "experimental.intercom" }, &problem);
+    try std.testing.expectEqualStrings("experimental.intercom", unset.patch.remove.?);
+    try std.testing.expect(unset.value == null);
+}
+
 test "tool_placement set saves the word it was given, new or older, and get shows the new word" {
     var problem: WriteProblem = .none;
     const on_demand = try changeForTest(&.{ "set", "tool_placement.web_search", "On_Demand" }, &problem);
@@ -1163,6 +1195,23 @@ test "tool_placement set saves the word it was given, new or older, and get show
         .value => |value| try std.testing.expectEqualStrings(case.shown, value.string),
         else => return error.TestUnexpectedResult,
     };
+}
+
+test "experimental.respond_style_short get reads the value in use, off by default" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    var state = startup_state.StartupState{ .agent_step_limit = 25 };
+    const absent = try effectiveValue(arena_state.allocator(), &state, .gateway, "experimental.respond_style_short");
+    switch (absent) {
+        .value => |value| try std.testing.expectEqual(false, value.bool),
+        else => return error.TestUnexpectedResult,
+    }
+    state.respond_style_short = true;
+    const on = try effectiveValue(arena_state.allocator(), &state, .gateway, "experimental.respond_style_short");
+    switch (on) {
+        .value => |value| try std.testing.expectEqual(true, value.bool),
+        else => return error.TestUnexpectedResult,
+    }
 }
 
 test "rex_resume_rule set writes the profile and get reads the value in use" {
@@ -1212,7 +1261,7 @@ test "experimental.sandbox_execution resolves from settings.json as the boolean 
 }
 
 test "a group's hint names every key fx config sets in it" {
-    try std.testing.expectEqualStrings("set experimental.hooks, experimental.monitor, or experimental.sandbox_execution", ownerHint("experimental"));
+    try std.testing.expectEqualStrings("set experimental.hooks, experimental.intercom, experimental.monitor, experimental.respond_style_short, or experimental.sandbox_execution", ownerHint("experimental"));
     try std.testing.expectEqualStrings("set status_line.context, status_line.session, or status_line.workspace", ownerHint("status_line"));
     try std.testing.expectEqualStrings("set sound.attention_required, sound.max, or sound.turn_end", ownerHint("sound"));
     try std.testing.expectEqualStrings("set prompt_history.enabled", ownerHint("prompt_history"));
@@ -1226,7 +1275,7 @@ test "config set explains a bad value or a key it doesn't change" {
         .{ .args = &.{ "set", "fast_mode", "maybe" }, .err = error.InvalidConfigValue, .message = "invalid value for fast_mode: maybe (use true or false)" },
         .{ .args = &.{ "set", "experimental.sandbox_execution", "maybe" }, .err = error.InvalidConfigValue, .message = "invalid value for experimental.sandbox_execution: maybe (use true or false)" },
         .{ .args = &.{ "set", "experimental.workspace_capture", "true" }, .err = error.RefusedConfigSetting, .message = "can't change experimental.workspace_capture with fx config; edit ~/.fx/settings.json" },
-        .{ .args = &.{ "set", "experimental", "true" }, .err = error.RefusedConfigSetting, .message = "can't change experimental with fx config; set experimental.hooks, experimental.monitor, or experimental.sandbox_execution" },
+        .{ .args = &.{ "set", "experimental", "true" }, .err = error.RefusedConfigSetting, .message = "can't change experimental with fx config; set experimental.hooks, experimental.intercom, experimental.monitor, experimental.respond_style_short, or experimental.sandbox_execution" },
         .{ .args = &.{ "set", "max_tool_result_bytes", "12" }, .err = error.InvalidConfigValue, .message = "invalid value for max_tool_result_bytes: 12 (use a whole number of bytes, at least 1024)" },
         .{ .args = &.{ "set", "permission_mode", "full-access" }, .err = error.RefusedConfigSetting, .message = "can't change permission_mode with fx config; use /permissions in a session, or --permission-mode for one run" },
         .{ .args = &.{ "unset", "review_model" }, .err = error.RefusedConfigSetting, .message = "can't change review_model with fx config; edit ~/.fx/settings.json, or set FX_REVIEW_MODEL for one run" },
@@ -1245,6 +1294,37 @@ test "config set explains a bad value or a key it doesn't change" {
         defer alloc.free(message);
         try std.testing.expectEqualStrings(case.message, message);
     }
+}
+
+test "experimental.respond_style_short is a public switch: set true or false, refused for other values" {
+    var problem: WriteProblem = .none;
+    const on = try changeForTest(&.{ "set", "experimental.respond_style_short", "true" }, &problem);
+    try std.testing.expectEqual(true, on.patch.experimental_respond_style_short.?);
+    try std.testing.expect(on.value.?.bool);
+    const off = try changeForTest(&.{ "set", "experimental.respond_style_short", "off" }, &problem);
+    try std.testing.expectEqual(false, off.patch.experimental_respond_style_short.?);
+    try std.testing.expect(!off.value.?.bool);
+    // Only true, false, on, and off are values; anything else is refused and writes nothing.
+    try std.testing.expectError(error.InvalidConfigValue, changeForTest(&.{ "set", "experimental.respond_style_short", "maybe" }, &problem));
+    try std.testing.expectError(error.InvalidConfigValue, changeForTest(&.{ "set", "experimental.respond_style_short", "1" }, &problem));
+    const removed = try changeForTest(&.{ "unset", "experimental.respond_style_short" }, &problem);
+    try std.testing.expect(removed.value == null);
+}
+
+test "--config takes experimental.respond_style_short true or false for one run" {
+    const alloc = std.testing.allocator;
+    var problem: OverrideProblem = .none;
+    const on = try parseOverride("experimental.respond_style_short=true", &problem);
+    try std.testing.expectEqualStrings("experimental.respond_style_short", on.key);
+    try std.testing.expect(on.value.bool);
+    const off = try parseOverride("experimental.respond_style_short=false", &problem);
+    try std.testing.expectEqualStrings("experimental.respond_style_short", off.key);
+    try std.testing.expect(!off.value.bool);
+
+    try std.testing.expectError(error.InvalidConfigOverride, parseOverride("experimental.respond_style_short=maybe", &problem));
+    const message = try formatOverrideProblem(alloc, problem);
+    defer alloc.free(message);
+    try std.testing.expectEqualStrings("invalid value for experimental.respond_style_short: maybe (use true or false)", message);
 }
 
 test "--config takes key=value with the keys and checks of config set" {
@@ -1831,7 +1911,7 @@ test "a run's --config refuses sandbox_team and sandbox_project while keeping ex
 
 test "config set and unset change the secret experiments without naming them anywhere" {
     var problem: WriteProblem = .none;
-    for ([_][:0]const u8{ "experimental.mods", "experimental.inline_tool_images", "experimental.child_cooperation" }) |key| {
+    for ([_][:0]const u8{ "experimental.mods", "experimental.inline_tool_images", "experimental.child_cooperation", "experimental.remove_env_secrets", "experimental.provider_usage", "experimental.live_steering" }) |key| {
         const options = try parseForTest(&.{ "set", key, "true" });
         const set = try change(options, &problem);
         try std.testing.expect(set.value.?.bool);
@@ -1839,8 +1919,14 @@ test "config set and unset change the secret experiments without naming them any
             set.patch.experimental_mods
         else if (std.mem.eql(u8, key, "experimental.inline_tool_images"))
             set.patch.experimental_inline_tool_images
+        else if (std.mem.eql(u8, key, "experimental.child_cooperation"))
+            set.patch.experimental_child_cooperation
+        else if (std.mem.eql(u8, key, "experimental.remove_env_secrets"))
+            set.patch.experimental_remove_env_secrets
+        else if (std.mem.eql(u8, key, "experimental.provider_usage"))
+            set.patch.experimental_provider_usage
         else
-            set.patch.experimental_child_cooperation;
+            set.patch.experimental_live_steering;
         try std.testing.expect(switched.?);
 
         const unset = try change(try parseForTest(&.{ "unset", key }), &problem);

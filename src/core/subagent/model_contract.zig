@@ -517,12 +517,22 @@ pub const Result = struct {
     subagents: ?[]const []const u8 = null,
 };
 
-pub fn feedbackResult(delivery: types.SteeringDelivery) Result {
+/// What an answer says of a subagent whose report rule is never: only a
+/// failure reports back (`reports.reportable`), so no answer promises a
+/// report on success (FXC-4563).
+pub const never_reports = "Its report rule is never, so only a failure reports back";
+
+/// A message's answer once the subagent's running turn has it, under the
+/// subagent's report `rule`.
+pub fn feedbackResult(delivery: types.SteeringDelivery, rule: reports.Rule) Result {
     return .{
         .ok = delivery != .not_applied,
         .delivery = delivery,
         .result = switch (delivery) {
-            .queued => "Sent into the subagent's running turn. Its report arrives on its own when its work ends.",
+            .queued => if (rule == .never)
+                "Sent into the subagent's running turn. " ++ never_reports ++ "."
+            else
+                "Sent into the subagent's running turn. Its report arrives on its own when its work ends.",
             .applied => "The subagent took the message into its running turn. This is not its report.",
             .not_applied => "The message was not taken in before the subagent stopped.",
         },

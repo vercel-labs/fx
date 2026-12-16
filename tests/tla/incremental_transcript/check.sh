@@ -3,10 +3,15 @@
 # store mutation cost and whether the rows shown stay a full render's, and
 # require each config's expected verdict.
 #
-# design-ashadow.cfg is the code now: design a's floor and memo with today's
-# shadow copies and frozen prefix key; command output writes already apply in
+# design-ashadow.cfg is design a's floor and memo with today's shadow copies
+# and frozen prefix key; command output writes already apply in
 # place, as design a's do. It must pass, while limit-ashadow-scan
 # and limit-ashadow-copy show the hashing and the copies it still pays.
+#
+# design-c.cfg is the code now: design ashadow with a row floor beside the
+# group floor, so a command output write rebuilds only its rows. It must pass its
+# correctness and rebuild bounds, and each mutant-c-*.cfg plants one bug in
+# it that its property must catch.
 #
 # design-a.cfg and current-holds.cfg must pass. design-b.cfg must pass its
 # correctness and rebuild bounds; limit-b-scan.cfg shows the scan design b
@@ -32,6 +37,12 @@ IncrementalTranscript mutant-ashadow-missed-bump ShownMatchesFull
 IncrementalTranscript mutant-split-group ShownMatchesFull
 IncrementalTranscript mutant-noop-moves-floor BoundedRebuild
 IncrementalTranscript mutant-shadow-writes-memo ShownMatchesFull
+IncrementalTranscript design-c -
+IncrementalTranscript mutant-c-status-tagged-row ShownMatchesFull
+IncrementalTranscript mutant-c-row-widens-to-group BoundedRebuild
+IncrementalTranscript mutant-c-output-notes-nothing ShownMatchesFull
+IncrementalTranscript mutant-c-skips-closed-group ShownMatchesFull
+IncrementalTranscript mutant-c-tail-notes-nothing ShownMatchesFull
 IncrementalTranscript design-a -
 IncrementalTranscript design-b -
 IncrementalTranscript current-holds -

@@ -37,6 +37,9 @@ afterEach(async () => {
   ptyFx = null;
   traceWatcher?.close();
   traceWatcher = null;
+  // A test's output and trace must not show in the next test's failure.
+  ptyOutput = "";
+  tracePath = "";
   gateway?.stop();
   gateway = null;
   if (root) rmSync(root, { recursive: true, force: true });
@@ -49,16 +52,103 @@ test("visibleText leaves no byte of ESC 7, ESC ( B, or a CSI with an intermediat
   expect(visibleText("pa01\x1b7pa02\x1b(Bpa03\x1b[2 qpa04")).toBe("pa01pa02pa03pa04");
 });
 
-// The test's own timeout bounds every wait.
-async function waitFor(check: () => boolean, label: string): Promise<void> {
-  const exited = ptyFx!.exited.then(() => `fx exited while waiting for ${label}`);
-  while (!check()) {
-    const reason = await Promise.race([
-      new Promise<null>((resolve) => waiters.push(() => resolve(null))),
-      exited,
+// FXC-4600: a trace line with no fx output after it woke no wait on macOS.
+test("waitFor sees a change that no event announces", async () => {
+  let ready = false;
+  const waiting = waitFor(() => ready, "an unannounced change", new Promise<never>(() => {}));
+  ready = true;
+  await waiting;
+}, 5_000);
+
+// FXC-4672: a wait had no deadline of its own, so a missed change hung until
+// the test's timeout and named nothing.
+test("waitFor gives up at its deadline and names what it waited for and the end of fx's output", async () => {
+  ptyOutput = `${"x".repeat(2100)}\x1b[?25lend`;
+  try {
+    const failure = await waitFor(() => false, "a change that never comes", new Promise<never>(() => {}), 50).then(
+      () => null,
+      (error: Error) => error,
+    );
+    const lines = failure?.message.split("\n") ?? [];
+    expect(lines).toEqual([
+      "waited 50 ms for a change that never comes; fx wrote 2109 bytes",
+      `last 2000 bytes of output: ${JSON.stringify(`${"x".repeat(1991)}\x1b[?25lend`)}`,
+      `last 2000 bytes of the trace: ""`,
     ]);
-    if (reason) throw new Error(reason);
+    expect(lines.join("")).not.toMatch(/[\x00-\x1f\x7f]/);
+  } finally {
+    ptyOutput = "";
   }
+}, 5_000);
+
+// FXC-4711: the test above leaves the trace empty, so nothing showed that the
+// failure cuts a long trace to its last 2000 bytes and escapes them.
+test("waitFor's failure shows the last 2000 bytes of a long trace, escaped", async () => {
+  const folder = mkdtempSync(join(tmpdir(), "fx-wait-trace-"));
+  const text = `${"t".repeat(2100)}\nline\x1b[31mred\x1b[0m\n`;
+  tracePath = join(folder, "trace.log");
+  writeFileSync(tracePath, text);
+  try {
+    const failure = await waitFor(() => false, "a trace line that never comes", new Promise<never>(() => {}), 50).then(
+      () => null,
+      (error: Error) => error,
+    );
+    const lines = failure?.message.split("\n") ?? [];
+    expect(lines).toEqual([
+      "waited 50 ms for a trace line that never comes; fx wrote 0 bytes",
+      `last 2000 bytes of output: ""`,
+      `last 2000 bytes of the trace: ${JSON.stringify(text.slice(-2000))}`,
+    ]);
+    expect(lines.join("")).not.toMatch(/[\x00-\x1f\x7f]/);
+  } finally {
+    tracePath = "";
+    rmSync(folder, { recursive: true, force: true });
+  }
+}, 5_000);
+
+// On macOS, Bun watches a directory through FSEvents, which reports a write
+// only when the writer closes the file, and fx keeps its trace open. So a
+// wait also checks again on this interval.
+const RECHECK_MS = 25;
+
+// Half the test's timeout, so a wait that never ends fails with what it
+// waited for while the test can still report it.
+const WAIT_TIMEOUT_MS = TIMEOUT / 2;
+
+async function waitFor(
+  check: () => boolean,
+  label: string,
+  fxExited: Promise<unknown> = ptyFx!.exited,
+  timeoutMs = WAIT_TIMEOUT_MS,
+): Promise<void> {
+  const exited = fxExited.then(() => `fx exited while waiting for ${label}`);
+  let deadline: ReturnType<typeof setTimeout> | undefined;
+  const expired = new Promise<string>((resolve) => {
+    deadline = setTimeout(() => resolve(waitTimeout(label, timeoutMs)), timeoutMs);
+  });
+  const recheck = setInterval(wake, RECHECK_MS);
+  try {
+    while (!check()) {
+      const reason = await Promise.race([
+        new Promise<null>((resolve) => waiters.push(() => resolve(null))),
+        exited,
+        expired,
+      ]);
+      if (reason) throw new Error(reason);
+    }
+  } finally {
+    clearInterval(recheck);
+    clearTimeout(deadline);
+  }
+}
+
+/** Why `waitFor` gave up: what it waited for, and the ends of fx's output and trace, escaped. */
+function waitTimeout(label: string, timeoutMs: number): string {
+  return [
+    `waited ${timeoutMs} ms for ${label}; fx wrote ${ptyOutput.length} bytes`,
+    `last 2000 bytes of output: ${JSON.stringify(ptyOutput.slice(-2000))}`,
+    `last 2000 bytes of the trace: ${JSON.stringify(trace().slice(-2000))}`,
+  ].join("\n");
 }
 
 async function waitForRequests(count: number): Promise<void> {

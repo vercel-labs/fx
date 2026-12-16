@@ -2,6 +2,7 @@
 //! fx profile directory and changed only under an advisory lock.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const text_utils = @import("../shared/text_utils.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const host_target = @import("../hosts/target.zig");
@@ -11,6 +12,7 @@ const leased_lock = @import("../shared/leased_lock.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
 const types = @import("../shared/types.zig");
 const oauth_transport = @import("oauth_transport.zig");
+const save_gate = @import("save_gate.zig");
 const secret = @import("secret.zig");
 const session_presence = @import("session_presence.zig");
 
@@ -93,7 +95,18 @@ pub fn Store(comptime spec: Spec, comptime invalid_session: anytype, comptime un
                 return loadFromDir(alloc, &self.fx_dir.dir);
             }
 
+            /// Tests only: the next this many saves fail before they write
+            /// anything, as on a full disk, and each counts it down.
+            pub var test_failing_saves: if (builtin.is_test) usize else void =
+                if (builtin.is_test) 0 else {};
+
             pub fn save(self: *Mutation, alloc: Allocator, session: Session) !void {
+                if (comptime builtin.is_test) {
+                    if (test_failing_saves > 0) {
+                        test_failing_saves -= 1;
+                        return error.NoSpaceLeft;
+                    }
+                }
                 const text = try stringify(alloc, session);
                 defer secret.zeroAndFree(alloc, text);
                 try io_mod.durableReplaceVerified(alloc, &self.fx_dir, spec.auth_file_name, text);
@@ -169,9 +182,16 @@ pub fn Store(comptime spec: Spec, comptime invalid_session: anytype, comptime un
         }
 
         pub fn saveNewSession(alloc: Allocator, session: Session) !void {
+            return saveNewSessionGated(alloc, session, save_gate.open);
+        }
+
+        /// Saves a sign-in's new login when `gate` lets it, under the
+        /// login's lock, and returns `error.Cancelled` when it does not.
+        pub fn saveNewSessionGated(alloc: Allocator, session: Session, gate: save_gate.SaveGate) !void {
             if (comptime host_target.is_wasm) return unavailable;
             var mutation = try beginMutation();
             defer mutation.deinit();
+            if (!gate.enter()) return error.Cancelled;
             try mutation.save(alloc, session);
         }
 

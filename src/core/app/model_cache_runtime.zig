@@ -8,6 +8,7 @@ const secret = @import("../auth/secret.zig");
 const collections = @import("../shared/collections.zig");
 const model_catalog = @import("../gateway/model_catalog.zig");
 const model_catalog_metadata = @import("../gateway/model_catalog_metadata.zig");
+const model_catalog_cache = @import("../model_catalog_cache/model_catalog_cache.zig");
 const model_capabilities = @import("../config/model_capabilities.zig");
 const model_provider = @import("../config/model_provider.zig");
 const token_pass_mod = @import("../gateway/token_pass.zig");
@@ -75,6 +76,34 @@ const ModelCacheState = enum {
     loading,
     ready,
     failed,
+};
+
+/// Where the catalog readers see came from.
+const CatalogSource = enum {
+    network,
+    /// The copy the last launch saved. It answers until this launch's own
+    /// fetch lands, and stays when that fetch fails.
+    disk_copy,
+};
+
+/// What the list readers see can say of a model (`Runtime.copyAnswerFor`).
+pub const CopyAnswer = enum {
+    /// Readers see a list this launch fetched, or a saved copy that lists the
+    /// model: that list answers.
+    list_answers,
+    /// The saved copy does not list the model, and this launch's fetch is
+    /// out, or landed and waits for `pollLoadTransition`.
+    fetch_pending,
+    /// The saved copy does not list the model, and this launch's fetch
+    /// failed: no list can say.
+    unknown,
+};
+
+/// A load `beginLoad` started.
+const BegunLoad = struct {
+    generation: u64,
+    /// No catalog was loaded before it, so a saved copy may answer first.
+    first_load: bool,
 };
 
 const CatalogOutcome = struct {
@@ -501,6 +530,7 @@ pub fn modelProviderFilterKeeps(item: ModelMenuItem, filter: ModelProviderFilter
 const Fetch = struct {
     /// The runtime's `fetch_generation` when the fetch started.
     generation: u64,
+    first_load: bool,
     cancel: std.atomic.Value(bool) = .init(false),
     /// Set as the task's last step, so the await that frees it finds it done.
     done: std.atomic.Value(bool) = .init(false),
@@ -527,6 +557,11 @@ pub const Runtime = struct {
     /// fetch that started before it.
     fetch_generation: u64 = 0,
     state: ModelCacheState = .idle,
+    catalog_source: CatalogSource = .network,
+    /// The home folder whose fx folder keeps the catalog copies, or null to
+    /// keep none. Set once before the first fetch; borrowed, it outlives the
+    /// runtime, as an environment string does.
+    copy_home: ?[]const u8 = null,
     /// A fetch is running. The first load sets `.loading`. A retry keeps
     /// `.failed`, so a request waits only `catalog_fetch_wait_ms` for
     /// it; `isLoading` reports the retry to the picker. A revalidation of a
@@ -590,6 +625,13 @@ pub const Runtime = struct {
         model_catalog.freeModelCatalog(self.alloc, &self.catalog);
     }
 
+    /// Keeps a copy of each catalog this runtime fetches under `home`'s fx
+    /// folder, and starts a launch's first load from it. `home` must outlive
+    /// the runtime.
+    pub fn keepCopiesUnder(self: *Self, home: []const u8) void {
+        self.copy_home = home;
+    }
+
     pub fn noteFirstFramePainted(self: *Self) ?LoadTrigger {
         self.mutex.lockUncancelable(io_mod.getIo());
         defer self.mutex.unlock(io_mod.getIo());
@@ -633,7 +675,8 @@ pub const Runtime = struct {
         self.from_profile_settings = provider.provider_id == .configured;
         self.shows_display_names = provider.shows_display_names;
         self.catalog_provider = provider.provider_id;
-        const generation = self.beginLoad(access, provider.refresh_interval_ms, trigger) orelse return;
+        const load = self.beginLoad(access, provider.refresh_interval_ms, trigger) orelse return;
+        const generation = load.generation;
 
         const failed_to_copy: model_catalog.FetchResult = .{ .failed = .{
             .access = .init(access),
@@ -641,16 +684,16 @@ pub const Runtime = struct {
             .failure = .{ .category = .resource_exhausted },
         } };
         var owned_access = OwnedCatalogAccess.init(self.alloc, access) catch {
-            self.completeFetch(generation, failed_to_copy);
+            _ = self.completeFetch(generation, failed_to_copy);
             return;
         };
         const owned_sign_in: ?OwnedSignIn = if (shared_sign_in) |value| OwnedSignIn.init(self.alloc, value) catch {
             owned_access.deinit(self.alloc);
-            self.completeFetch(generation, failed_to_copy);
+            _ = self.completeFetch(generation, failed_to_copy);
             return;
         } else null;
 
-        const fetch = self.startFetch(generation, provider, owned_access, owned_sign_in) orelse {
+        const fetch = self.startFetch(load, provider, owned_access, owned_sign_in) orelse {
             var failed_access = owned_access;
             const failure = model_catalog.FailedOutcome{
                 .access = .init(failed_access.access),
@@ -662,7 +705,7 @@ pub const Runtime = struct {
                 var failed_sign_in = value;
                 failed_sign_in.deinit(self.alloc);
             }
-            self.completeFetch(generation, .{ .failed = failure });
+            _ = self.completeFetch(generation, .{ .failed = failure });
             return;
         };
         self.mutex.lockUncancelable(io_mod.getIo());
@@ -674,13 +717,13 @@ pub const Runtime = struct {
     /// start; the copies are still the caller's then.
     fn startFetch(
         self: *Self,
-        generation: u64,
+        load: BegunLoad,
         provider: model_catalog.Provider,
         owned_access: OwnedCatalogAccess,
         owned_sign_in: ?OwnedSignIn,
     ) ?*Fetch {
         const fetch = self.alloc.create(Fetch) catch return null;
-        fetch.* = .{ .generation = generation };
+        fetch.* = .{ .generation = load.generation, .first_load = load.first_load };
         fetch.future = io_mod.getIo().concurrent(fetchTask, .{ self, fetch, provider, owned_access, owned_sign_in }) catch {
             self.alloc.destroy(fetch);
             return null;
@@ -697,10 +740,10 @@ pub const Runtime = struct {
         self.from_profile_settings = provider.provider_id == .configured;
         self.shows_display_names = provider.shows_display_names;
         self.catalog_provider = provider.provider_id;
-        const generation = self.beginLoad(access, provider.refresh_interval_ms, .activity) orelse return;
+        const load = self.beginLoad(access, provider.refresh_interval_ms, .activity) orelse return;
 
         var cancel: std.atomic.Value(bool) = .init(false);
-        self.completeFetch(generation, model_catalog.fetchWithPublicFallback(provider, self.alloc, .{
+        _ = self.completeFetch(load.generation, model_catalog.fetchWithPublicFallback(provider, self.alloc, .{
             .access = access,
             .endpoint = self.models_path,
             .cancel_flag = &cancel,
@@ -708,13 +751,13 @@ pub const Runtime = struct {
         }));
     }
 
-    /// Returns the new fetch's generation, or null when none should start.
+    /// Returns the load that starts, or null when none should start.
     fn beginLoad(
         self: *Self,
         access: credentials.CatalogAccess,
         refresh_interval_ms: ?i64,
         trigger: LoadTrigger,
-    ) ?u64 {
+    ) ?BegunLoad {
         self.reapFetches();
 
         const requested_access = model_catalog.AccessMetadata.init(access);
@@ -786,7 +829,7 @@ pub const Runtime = struct {
             boolLabel(expired),
             failure_streak,
         });
-        return generation;
+        return .{ .generation = generation, .first_load = first_load };
     }
 
     pub fn reset(self: *Self) void {
@@ -804,6 +847,7 @@ pub const Runtime = struct {
             model_catalog.freeModelCatalog(self.alloc, &self.catalog);
             self.catalog = .empty;
             self.outcome = .{};
+            self.catalog_source = .network;
         }
         self.state = .idle;
         self.completion_pending = false;
@@ -855,6 +899,7 @@ pub const Runtime = struct {
         model_catalog.freeModelCatalog(self.alloc, &self.catalog);
         self.catalog = .empty;
         self.outcome = .{};
+        self.catalog_source = .network;
         self.from_profile_settings = false;
         self.shows_display_names = false;
         self.catalog_provider = .gateway;
@@ -879,6 +924,7 @@ pub const Runtime = struct {
         model_catalog.freeModelCatalog(self.alloc, &self.catalog);
         self.catalog = owned_catalog.*;
         owned_catalog.* = .empty;
+        self.catalog_source = .network;
         token_pass_team.publishCatalog(self.catalog.items);
         self.outcome = .{ .loaded = .{
             .access = model_catalog.AccessMetadata.init(access),
@@ -1020,14 +1066,15 @@ pub const Runtime = struct {
         return try model_catalog.projectModelIds(alloc, self.catalog.items);
     }
 
+    /// `model`'s entry as `resolveForRequest` reads it: from the catalog
+    /// readers see or, while that is the saved copy, from the fetched list
+    /// waiting for `pollLoadTransition`.
     pub fn metadataForModel(self: *Self, model: []const u8) ?model_capabilities.GatewayMetadata {
         self.reapFetches();
         self.mutex.lockUncancelable(io_mod.getIo());
         defer self.mutex.unlock(io_mod.getIo());
         if (self.state != .ready) return null;
-
-        const entry = model_catalog.findEntry(self.catalog.items, model) orelse return null;
-        return model_catalog_metadata.fromCatalogEntry(entry.*);
+        return self.newestMetadataLocked(model);
     }
 
     pub const TraceSnapshot = struct {
@@ -1060,10 +1107,12 @@ pub const Runtime = struct {
     }
 
     /// Waits up to `bound_ms`, `launch_effort_catalog_wait_ms` for the app,
-    /// for the catalog, for a turn that checks a launch effort, and says
-    /// whether it is ready. It waits while a load is due or running; a
-    /// failed load that is not fetching again ends the wait at once.
-    pub fn waitForLaunchEffort(self: *Self, cancel_flag: *std.atomic.Value(bool), bound_ms: i64) model_capabilities.ResolveError!bool {
+    /// for the catalog, for a turn that checks a launch effort on `model`,
+    /// and says whether the catalog can name the model's levels. It waits
+    /// while a load is due or running, and while only this launch's fetch
+    /// can say whether the saved copy's list has the model; a failed load
+    /// that is not fetching again ends the wait at once.
+    pub fn waitForLaunchEffort(self: *Self, model: []const u8, cancel_flag: *std.atomic.Value(bool), bound_ms: i64) model_capabilities.ResolveError!bool {
         const started_ms = model_catalog.clockMs();
         var began = false;
         // It polls, as `resolveForRequest` does: the wait also ends on the
@@ -1072,10 +1121,11 @@ pub const Runtime = struct {
             self.reapFetches();
             self.mutex.lockUncancelable(io_mod.getIo());
             const state = self.state;
-            const fetching = self.fetch_in_flight;
+            const waits = self.launchEffortWaitsLocked(model);
+            const unknown = self.copyAnswerLocked(model) == .unknown;
             self.mutex.unlock(io_mod.getIo());
             const waited_ms = model_catalog.clockMs() - started_ms;
-            const settled: ?[]const u8 = if (launchEffortWaitsLocked(state, fetching))
+            const settled: ?[]const u8 = if (waits)
                 null
             else if (state == .ready)
                 "ready"
@@ -1085,7 +1135,7 @@ pub const Runtime = struct {
             const outcome = settled orelse too_slow;
             if (outcome) |name| {
                 debug_trace.logf("catalog", "launch effort catalog wait outcome={s} waited_ms={d}", .{ name, waited_ms });
-                return state == .ready;
+                return !waits and state == .ready and !unknown;
             }
             if (!began) {
                 began = true;
@@ -1096,31 +1146,46 @@ pub const Runtime = struct {
         }
     }
 
-    /// Whether a request's read of the catalog would wait for a fetch now
-    /// (`resolveForRequest`), so the turn can say it waits for the list.
-    pub fn fetchPending(self: *Self) bool {
+    /// A request waits a moment for a fetch in flight, the first load or a
+    /// failed catalog's retry such as the one a submitted prompt starts, so
+    /// a fetch that lands quickly gives it its limits. So does a request for
+    /// a model the saved copy does not list, which may be newer than the
+    /// copy.
+    fn requestWaitsLocked(self: *const Self, model: []const u8) bool {
+        return switch (self.state) {
+            .loading => true,
+            .failed => self.fetch_in_flight,
+            .ready => self.fetch_in_flight and self.copyAnswerLocked(model) == .fetch_pending,
+            .idle => false,
+        };
+    }
+
+    /// Whether `waitForLaunchEffort` waits for the catalog: a load is due or
+    /// running, or only the running fetch can name `model`. A request's read
+    /// does not wait for a load that has not started (`requestWaitsLocked`).
+    fn launchEffortWaitsLocked(self: *const Self, model: []const u8) bool {
+        return self.state == .idle or self.requestWaitsLocked(model);
+    }
+
+    /// What the list readers see can say of `model`. Only a list this
+    /// launch fetched refuses a model: one newer than the saved copy is
+    /// never refused for missing from it.
+    pub fn copyAnswerFor(self: *Self, model: []const u8) CopyAnswer {
         self.reapFetches();
         self.mutex.lockUncancelable(io_mod.getIo());
         defer self.mutex.unlock(io_mod.getIo());
-        return fetchPendingLocked(self.state, self.fetch_in_flight);
+        return self.copyAnswerLocked(model);
     }
 
-    fn fetchPendingLocked(state: ModelCacheState, fetch_in_flight: bool) bool {
-        return state == .loading or (state == .failed and fetch_in_flight);
-    }
-
-    /// Whether `waitForLaunchEffort` would wait for the catalog now: a load
-    /// is due or running. A request's read does not wait for a load that has
-    /// not started (`fetchPending`).
-    pub fn launchEffortWaitPending(self: *Self) bool {
-        self.reapFetches();
-        self.mutex.lockUncancelable(io_mod.getIo());
-        defer self.mutex.unlock(io_mod.getIo());
-        return launchEffortWaitsLocked(self.state, self.fetch_in_flight);
-    }
-
-    fn launchEffortWaitsLocked(state: ModelCacheState, fetch_in_flight: bool) bool {
-        return state == .idle or fetchPendingLocked(state, fetch_in_flight);
+    fn copyAnswerLocked(self: *const Self, model: []const u8) CopyAnswer {
+        if (self.state != .ready or self.catalog_source != .disk_copy) return .list_answers;
+        if (model_catalog.findEntry(self.catalog.items, model) != null) return .list_answers;
+        if (self.fetch_in_flight) return .fetch_pending;
+        const staged = self.staged orelse return .unknown;
+        return switch (staged) {
+            .loaded => .fetch_pending,
+            .failed => .unknown,
+        };
     }
 
     pub fn resolveForRequest(
@@ -1133,29 +1198,12 @@ pub const Runtime = struct {
             self.reapFetches();
             self.mutex.lockUncancelable(io_mod.getIo());
             const state = self.state;
-            if (state == .ready) {
-                const metadata = if (model_catalog.findEntry(self.catalog.items, model)) |entry|
-                    model_catalog_metadata.fromCatalogEntry(entry.*)
-                else
-                    null;
-                self.mutex.unlock(io_mod.getIo());
-                debug_trace.logf(
-                    "gateway",
-                    "interactive model catalog lookup outcome={s} model={s}",
-                    .{ if (metadata != null) "ready_hit" else "missing_entry", model },
-                );
-                if (metadata == null) {
-                    diagnostics.recordModelCatalogEvent(false, .lookup, "outcome=missing_entry model={s}", .{model});
-                }
-                return model_capabilities.resolveCapabilities(model, metadata);
-            }
-            // A request waits a moment for a fetch in flight, the first load
-            // or a failed catalog's retry such as the one a submitted prompt
-            // starts, so a fetch that lands quickly gives this request its
-            // limits. A slow fetch, as on a slow link, never holds it longer.
-            const fetch_pending = fetchPendingLocked(state, self.fetch_in_flight);
+            const metadata = if (state == .ready) self.newestMetadataLocked(model) else null;
+            // A slow fetch, as on a slow link, never holds it longer than
+            // `catalog_fetch_wait_ms`.
+            const waits_for_fetch = self.requestWaitsLocked(model);
             self.mutex.unlock(io_mod.getIo());
-            if (fetch_pending) {
+            if (waits_for_fetch) {
                 if (cancel_flag.load(.seq_cst)) {
                     debug_trace.logf(
                         "gateway",
@@ -1173,6 +1221,17 @@ pub const Runtime = struct {
                     continue;
                 }
             }
+            if (state == .ready) {
+                debug_trace.logf(
+                    "gateway",
+                    "interactive model catalog lookup outcome={s} model={s}",
+                    .{ if (metadata != null) "ready_hit" else "missing_entry", model },
+                );
+                if (metadata == null) {
+                    diagnostics.recordModelCatalogEvent(false, .lookup, "outcome=missing_entry model={s}", .{model});
+                }
+                return model_capabilities.resolveCapabilities(model, metadata);
+            }
             const outcome: []const u8 = switch (state) {
                 .loading => "first_load_too_slow",
                 .failed => "cache_failed",
@@ -1183,6 +1242,20 @@ pub const Runtime = struct {
             diagnostics.recordModelCatalogEvent(true, .lookup, "outcome={s} model={s}", .{ outcome, model });
             return model_capabilities.capabilitiesForModel(model);
         }
+    }
+
+    /// `model`'s entry in the catalog readers see or, while that is the
+    /// saved copy, in the fetched list waiting for `pollLoadTransition`.
+    fn newestMetadataLocked(self: *const Self, model: []const u8) ?model_capabilities.GatewayMetadata {
+        if (model_catalog.findEntry(self.catalog.items, model)) |entry| return model_catalog_metadata.fromCatalogEntry(entry.*);
+        if (self.catalog_source != .disk_copy) return null;
+        const staged = self.staged orelse return null;
+        const loaded = switch (staged) {
+            .loaded => |loaded| loaded,
+            .failed => return null,
+        };
+        const entry = model_catalog.findEntry(loaded.catalog.items, model) orelse return null;
+        return model_catalog_metadata.fromCatalogEntry(entry.*);
     }
 
     pub fn catalogModelCompletion(self: *Self, model: []const u8) ?[]const u8 {
@@ -1248,21 +1321,80 @@ pub const Runtime = struct {
             }
         }
 
-        self.completeFetch(fetch.generation, model_catalog.fetchWithPublicFallback(provider, self.alloc, .{
+        const copy = self.copyFile(provider, access.access);
+        if (fetch.first_load) if (copy) |file| self.adoptCopy(fetch.generation, file, access.access);
+
+        const result = model_catalog.fetchWithPublicFallback(provider, self.alloc, .{
             .access = fetch_access,
             .endpoint = self.models_path,
             .cancel_flag = &fetch.cancel,
             .view = .picker,
             .renew_after_rejection = if (stored) |*active| active.hook() else null,
-        }));
+        });
+        // The bytes are taken before the result lands, which may free its
+        // catalog, and written after, so no request waits on the disk.
+        const copy_bytes = if (copy != null) copyBytes(self.alloc, &result, access.access) else null;
+        defer if (copy_bytes) |bytes| self.alloc.free(bytes);
+        // A fetch a cancel retired read a catalog readers no longer see, so
+        // it saves nothing, and a shutdown does not wait on its disk write.
+        if (!self.completeFetch(fetch.generation, result)) return;
+        if (copy) |file| if (copy_bytes) |bytes| {
+            model_catalog_cache.writeBytes(self.alloc, file.home, &file.name, bytes) catch |err| {
+                debug_trace.logf("catalog", "model catalog copy not saved err={s}", .{@errorName(err)});
+            };
+        };
+    }
+
+    const CopyFile = struct {
+        /// Borrowed from `copy_home`.
+        home: []const u8,
+        name: model_catalog_cache.FileName,
+    };
+
+    /// The file that keeps this provider's catalog for `access`, or null when
+    /// the runtime or the provider keeps no copy.
+    fn copyFile(self: *Self, provider: model_catalog.Provider, access: credentials.CatalogAccess) ?CopyFile {
+        const home = self.copy_home orelse return null;
+        const scope = (provider.copyScope(self.alloc, self.models_path, access) catch return null) orelse return null;
+        defer self.alloc.free(scope);
+        return .{ .home = home, .name = model_catalog_cache.fileName(scope, .init(access)) };
+    }
+
+    /// Shows the saved copy while the first load's fetch is out, so a request
+    /// and the picker never wait on the network for a catalog fx has seen.
+    /// The fetch's own result replaces it as any revalidation does.
+    fn adoptCopy(self: *Self, generation: u64, file: CopyFile, access: credentials.CatalogAccess) void {
+        var copy = (model_catalog_cache.read(self.alloc, file.home, &file.name) catch |err| {
+            debug_trace.logf("catalog", "model catalog copy not read err={s}", .{@errorName(err)});
+            return;
+        }) orelse return;
+        self.mutex.lockUncancelable(io_mod.getIo());
+        defer self.mutex.unlock(io_mod.getIo());
+        // A reset, or a fetch that landed first, makes the copy stale. Until
+        // the state is ready no reader borrows the catalog it replaces.
+        if (generation != self.fetch_generation or self.state != .loading or copy.items.len == 0) {
+            model_catalog.freeModelCatalog(self.alloc, &copy);
+            return;
+        }
+        model_catalog.freeModelCatalog(self.alloc, &self.catalog);
+        self.catalog = copy;
+        self.outcome = .{ .loaded = .{ .access = .init(access) } };
+        self.catalog_source = .disk_copy;
+        self.state = .ready;
+        self.completion_pending = true;
+        // An earlier run's marks name the models but do not answer for the
+        // team over the answer saved for it; this run's fetch does.
+        token_pass_team.publishSavedCatalog(self.catalog.items);
+        debug_trace.logf("catalog", "model catalog copy adopted entries={d}", .{self.catalog.items.len});
     }
 
     /// Publishes a finished fetch and takes ownership of its catalog. A first
     /// load lands at once: readers return nothing until the cache is ready, so
     /// none holds catalog memory. A revalidation waits in `staged` for
     /// `pollLoadTransition`, because UI readers borrow entry ids across calls
-    /// within one frame.
-    fn completeFetch(self: *Self, generation: u64, result: model_catalog.FetchResult) void {
+    /// within one frame. Returns false when a cancel retired the fetch, and
+    /// the result was dropped.
+    fn completeFetch(self: *Self, generation: u64, result: model_catalog.FetchResult) bool {
         self.mutex.lockUncancelable(io_mod.getIo());
         defer self.mutex.unlock(io_mod.getIo());
         if (generation != self.fetch_generation) {
@@ -1277,7 +1409,7 @@ pub const Runtime = struct {
                 },
                 .failed => {},
             }
-            return;
+            return false;
         }
         self.fetch_in_flight = false;
         self.completion_pending = true;
@@ -1303,9 +1435,10 @@ pub const Runtime = struct {
         if (self.state == .ready) {
             std.debug.assert(self.staged == null);
             self.staged = result;
-            return;
+            return true;
         }
         self.applyFetchLocked(result).record();
+        return true;
     }
 
     /// Installs a fetch result, keeping the previous catalog when the new one
@@ -1331,6 +1464,7 @@ pub const Runtime = struct {
                     model_catalog.freeModelCatalog(self.alloc, &self.catalog);
                     self.catalog = catalog;
                     self.outcome = .{ .loaded = loaded.provenance };
+                    self.catalog_source = .network;
                     token_pass_team.publishCatalog(self.catalog.items);
                 }
                 self.state = .ready;
@@ -1421,6 +1555,22 @@ pub const Runtime = struct {
         menu.catalog_state = modelMenuCatalogState(self.outcome, self.from_profile_settings);
     }
 };
+
+/// The copy of a catalog the fetch read for `access` itself, owned by the
+/// caller, or null. A public list that answered for a rejected credential is
+/// not that credential's catalog.
+fn copyBytes(alloc: Allocator, result: *const model_catalog.FetchResult, access: credentials.CatalogAccess) ?[]u8 {
+    const loaded = switch (result.*) {
+        .loaded => |loaded| loaded,
+        .failed => return null,
+    };
+    if (loaded.provenance.anonymous_fallback_used or loaded.catalog.items.len == 0) return null;
+    if (!std.meta.eql(loaded.provenance.access, model_catalog.AccessMetadata.init(access))) return null;
+    return model_catalog_cache.encodeAlloc(alloc, loaded.catalog.items) catch |err| {
+        debug_trace.logf("catalog", "model catalog copy not saved err={s}", .{@errorName(err)});
+        return null;
+    };
+}
 
 fn boolLabel(value: bool) []const u8 {
     return if (value) "true" else "false";
@@ -1678,6 +1828,315 @@ const StaleCatalog = struct {
         return .{ .context = self, .fetch_fn = fetch };
     }
 };
+
+/// A catalog whose fetch can be held until the test releases it, and whose
+/// provider keeps a copy on disk.
+const CopyCatalog = struct {
+    model_id: []const u8 = "network/model",
+    context_window: u32 = 0,
+    reasoning_effort: ?types.ReasoningEffort = null,
+    token_pass: bool = false,
+    fail: bool = false,
+    hold: bool = false,
+    started: std.Io.Event = .unset,
+    release: std.Io.Event = .unset,
+
+    fn fetch(raw: ?*anyopaque, alloc: Allocator, _: model_catalog.FetchInput) Allocator.Error!model_catalog.ProviderResult {
+        const self: *CopyCatalog = @ptrCast(@alignCast(raw.?));
+        self.started.set(io_mod.getIo());
+        // Bounded, so a fetch that is never released fails its test instead of hanging it.
+        if (self.hold) self.release.waitTimeout(io_mod.getIo(), .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(5) } }) catch {};
+        if (self.fail) return .{ .failure = .{ .category = .transport, .retryable = true } };
+        var catalog = try testCatalog(alloc, self.model_id);
+        errdefer model_catalog.freeModelCatalog(alloc, &catalog);
+        catalog.items[0].context_window = self.context_window;
+        catalog.items[0].token_pass = self.token_pass;
+        if (self.reasoning_effort) |effort| {
+            catalog.items[0].has_reasoning = true;
+            try catalog.items[0].reasoning_efforts.append(alloc, effort);
+        }
+        return .{ .catalog = catalog };
+    }
+
+    fn scope(alloc: Allocator, _: []const u8, _: credentials.CatalogAccess) Allocator.Error!?[]u8 {
+        return try alloc.dupe(u8, "test-scope");
+    }
+
+    fn provider(self: *CopyCatalog) model_catalog.Provider {
+        return .{ .context = self, .fetch_fn = fetch, .copy_scope_fn = scope };
+    }
+};
+
+const no_credential_access: credentials.CatalogAccess = .{ .public_only = .no_credential };
+
+/// A home folder under the test's temp folder, holding a saved copy that
+/// lists `model_id` with a context window of `saved_context_window`.
+const SavedCopyHome = struct {
+    tmp: std.testing.TmpDir,
+    home: []u8,
+
+    const saved_context_window: u32 = 777_000;
+
+    fn init(alloc: Allocator, access: credentials.CatalogAccess, model_id: []const u8) !SavedCopyHome {
+        var tmp = std.testing.tmpDir(.{});
+        errdefer tmp.cleanup();
+        const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+        errdefer alloc.free(home);
+        var saved = try testCatalog(alloc, model_id);
+        defer model_catalog.freeModelCatalog(alloc, &saved);
+        saved.items[0].context_window = saved_context_window;
+        const name = model_catalog_cache.fileName("test-scope", .init(access));
+        try model_catalog_cache.write(alloc, home, &name, saved.items);
+        return .{ .tmp = tmp, .home = home };
+    }
+
+    fn copyIds(self: *const SavedCopyHome, alloc: Allocator, access: credentials.CatalogAccess) !?std.ArrayList([]u8) {
+        const name = model_catalog_cache.fileName("test-scope", .init(access));
+        var copy = (try model_catalog_cache.read(alloc, self.home, &name)) orelse return null;
+        defer model_catalog.freeModelCatalog(alloc, &copy);
+        return try model_catalog.projectModelIds(alloc, copy.items);
+    }
+
+    fn deinit(self: *SavedCopyHome, alloc: Allocator) void {
+        alloc.free(self.home);
+        self.tmp.cleanup();
+    }
+};
+
+test "a launch's first request reads the saved catalog copy while its fetch is still out" {
+    const alloc = std.testing.allocator;
+    var saved = try SavedCopyHome.init(alloc, no_credential_access, "saved/model");
+    defer saved.deinit(alloc);
+    var runtime = Runtime.init(alloc, "/v1/models");
+    defer runtime.deinit();
+    runtime.keepCopiesUnder(saved.home);
+    var source = CopyCatalog{ .hold = true };
+    const ended_before = FetchesEnded.count.load(.seq_cst);
+    runtime.startWarmup(source.provider(), no_credential_access, .activity);
+    try source.started.waitTimeout(io_mod.getIo(), .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(5) } });
+
+    // The fetch is held, so only the saved copy can name this window.
+    var cancel: std.atomic.Value(bool) = .init(false);
+    const capabilities = try runtime.resolveForRequest("saved/model", &cancel);
+    try std.testing.expectEqual(@as(?u32, SavedCopyHome.saved_context_window), capabilities.context_window);
+    try std.testing.expect(runtime.isReady());
+
+    source.release.set(io_mod.getIo());
+    try waitForWarmup(&runtime);
+    try std.testing.expectEqualStrings("network/model", runtime.catalog.items[0].id);
+    try std.testing.expectEqual(CatalogSource.network, runtime.catalog_source);
+    // The fetched catalog is the next launch's copy, written once the fetch landed.
+    try FetchesEnded.waitFor(ended_before + 1);
+    var ids = (try saved.copyIds(alloc, no_credential_access)).?;
+    defer collections.freeStringList(alloc, &ids);
+    try std.testing.expectEqualStrings("network/model", ids.items[0]);
+}
+
+test "a model the saved copy does not list waits for the launch's fetch" {
+    const alloc = std.testing.allocator;
+    var saved = try SavedCopyHome.init(alloc, no_credential_access, "saved/model");
+    defer saved.deinit(alloc);
+    var runtime = Runtime.init(alloc, "/v1/models");
+    defer runtime.deinit();
+    runtime.keepCopiesUnder(saved.home);
+    var source = CopyCatalog{ .hold = true, .model_id = "new/model", .context_window = 555_000 };
+    runtime.startWarmup(source.provider(), no_credential_access, .activity);
+    try source.started.waitTimeout(io_mod.getIo(), .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(5) } });
+
+    // A cancelled request in that wait ends at once.
+    var cancelled: std.atomic.Value(bool) = .init(true);
+    try std.testing.expectError(error.Cancelled, runtime.resolveForRequest("new/model", &cancelled));
+
+    // Once the fetch lands, its list answers before the UI adopts it.
+    source.release.set(io_mod.getIo());
+    try waitForFetchToSettle(&runtime);
+    var cancel: std.atomic.Value(bool) = .init(false);
+    const capabilities = try runtime.resolveForRequest("new/model", &cancel);
+    try std.testing.expectEqual(@as(?u32, 555_000), capabilities.context_window);
+    try std.testing.expectEqualStrings("saved/model", runtime.catalog.items[0].id);
+    _ = try runtime.pollLoadTransition("");
+    try std.testing.expectEqualStrings("new/model", runtime.catalog.items[0].id);
+}
+
+/// What a request's read and a launch effort's wait would do now, read under
+/// the lock while a test's fetch runs.
+fn requestWaits(runtime: *Runtime, model: []const u8) bool {
+    runtime.mutex.lockUncancelable(io_mod.getIo());
+    defer runtime.mutex.unlock(io_mod.getIo());
+    return runtime.requestWaitsLocked(model);
+}
+
+fn launchEffortWaits(runtime: *Runtime, model: []const u8) bool {
+    runtime.mutex.lockUncancelable(io_mod.getIo());
+    defer runtime.mutex.unlock(io_mod.getIo());
+    return runtime.launchEffortWaitsLocked(model);
+}
+
+test "a model the saved copy does not list reads the fetched list before the UI adopts it" {
+    const alloc = std.testing.allocator;
+    var saved = try SavedCopyHome.init(alloc, no_credential_access, "saved/model");
+    defer saved.deinit(alloc);
+    var runtime = Runtime.init(alloc, "/v1/models");
+    defer runtime.deinit();
+    runtime.keepCopiesUnder(saved.home);
+    var source = CopyCatalog{ .hold = true, .model_id = "new/model", .context_window = 555_000 };
+    runtime.startWarmup(source.provider(), no_credential_access, .activity);
+    try source.started.waitTimeout(io_mod.getIo(), .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(5) } });
+    source.release.set(io_mod.getIo());
+    try waitForFetchToSettle(&runtime);
+
+    // The UI has not crossed its publication boundary, so the saved copy is
+    // what it shows, but a request's capabilities read the fetched list.
+    try std.testing.expectEqualStrings("saved/model", runtime.catalog.items[0].id);
+    try std.testing.expectEqual(@as(?u32, 555_000), runtime.metadataForModel("new/model").?.context_window);
+}
+
+test "a launch effort, a request, and a launch's model wait for the launch's fetch for a model the saved copy does not list" {
+    const alloc = std.testing.allocator;
+    var saved = try SavedCopyHome.init(alloc, no_credential_access, "saved/model");
+    defer saved.deinit(alloc);
+    var runtime = Runtime.init(alloc, "/v1/models");
+    defer runtime.deinit();
+    runtime.keepCopiesUnder(saved.home);
+    var source = CopyCatalog{ .hold = true, .model_id = "new/model", .reasoning_effort = types.ReasoningEffort.literal("high") };
+    runtime.startWarmup(source.provider(), no_credential_access, .activity);
+    try source.started.waitTimeout(io_mod.getIo(), .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(5) } });
+    try std.testing.expect(runtime.isReady());
+
+    // The saved copy names its own model at once.
+    var cancel: std.atomic.Value(bool) = .init(false);
+    try std.testing.expect(!requestWaits(&runtime, "saved/model"));
+    try std.testing.expect(!launchEffortWaits(&runtime, "saved/model"));
+    try std.testing.expectEqual(CopyAnswer.list_answers, runtime.copyAnswerFor("saved/model"));
+    try std.testing.expect(try runtime.waitForLaunchEffort("saved/model", &cancel, launch_effort_catalog_wait_ms));
+
+    // A model it does not list waits, shows the wait, and cannot be judged:
+    // a wait the fetch does not end in time leaves the launch effort as it is.
+    try std.testing.expect(requestWaits(&runtime, "new/model"));
+    try std.testing.expect(launchEffortWaits(&runtime, "new/model"));
+    try std.testing.expectEqual(CopyAnswer.fetch_pending, runtime.copyAnswerFor("new/model"));
+    try std.testing.expect(!try runtime.waitForLaunchEffort("new/model", &cancel, 0));
+
+    source.release.set(io_mod.getIo());
+    try std.testing.expect(try runtime.waitForLaunchEffort("new/model", &cancel, launch_effort_catalog_wait_ms));
+    const levels = runtime.metadataForModel("new/model").?.reasoning_efforts;
+    try std.testing.expectEqual(@as(usize, 1), levels.len);
+    // The launch's model waits until the fetched list is the one readers see.
+    try std.testing.expectEqual(CopyAnswer.fetch_pending, runtime.copyAnswerFor("new/model"));
+    _ = try runtime.pollLoadTransition("");
+    try std.testing.expectEqual(CopyAnswer.list_answers, runtime.copyAnswerFor("new/model"));
+    try std.testing.expect(!requestWaits(&runtime, "new/model"));
+}
+
+test "a fetch a cancel retired saves no catalog copy" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    var runtime = Runtime.init(alloc, "/v1/models");
+    defer runtime.deinit();
+    runtime.keepCopiesUnder(home);
+    var source = CopyCatalog{ .hold = true, .model_id = "late/model" };
+    const ended_before = FetchesEnded.count.load(.seq_cst);
+    runtime.startWarmup(source.provider(), no_credential_access, .activity);
+    try source.started.waitTimeout(io_mod.getIo(), .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(5) } });
+    runtime.reset();
+    source.release.set(io_mod.getIo());
+    try FetchesEnded.waitFor(ended_before + 1);
+    const name = model_catalog_cache.fileName("test-scope", .init(no_credential_access));
+    try std.testing.expect((try model_catalog_cache.read(alloc, home, &name)) == null);
+}
+
+test "a saved catalog copy's Token Pass marks do not answer for the team before this launch's fetch" {
+    const alloc = std.testing.allocator;
+    defer token_pass_team.clear();
+    var saved = try SavedCopyHome.init(alloc, no_credential_access, "saved/model");
+    defer saved.deinit(alloc);
+    {
+        var marked = try testCatalog(alloc, "pass/model");
+        defer model_catalog.freeModelCatalog(alloc, &marked);
+        marked.items[0].token_pass = true;
+        const name = model_catalog_cache.fileName("test-scope", .init(no_credential_access));
+        try model_catalog_cache.write(alloc, saved.home, &name, marked.items);
+    }
+    var runtime = Runtime.init(alloc, "/v1/models");
+    defer runtime.deinit();
+    runtime.keepCopiesUnder(saved.home);
+    runtime.adoptSavedTokenPass(.no_pass);
+    var source = CopyCatalog{ .hold = true, .model_id = "pass/model", .token_pass = true };
+    runtime.startWarmup(source.provider(), no_credential_access, .activity);
+    try source.started.waitTimeout(io_mod.getIo(), .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(5) } });
+    try std.testing.expect(runtime.isReady());
+    try std.testing.expect(!token_pass_team.catalogAnswers());
+    try std.testing.expect(!token_pass_team.snapshot().has_pass);
+
+    source.release.set(io_mod.getIo());
+    try waitForWarmup(&runtime);
+    try std.testing.expect(token_pass_team.catalogAnswers());
+}
+
+test "a failed fetch keeps the saved catalog copy" {
+    const alloc = std.testing.allocator;
+    var saved = try SavedCopyHome.init(alloc, no_credential_access, "saved/model");
+    defer saved.deinit(alloc);
+    var runtime = Runtime.init(alloc, "/v1/models");
+    defer runtime.deinit();
+    runtime.keepCopiesUnder(saved.home);
+    var source = CopyCatalog{ .fail = true };
+    runtime.startWarmup(source.provider(), no_credential_access, .activity);
+    try waitForWarmup(&runtime);
+    try std.testing.expect(runtime.isReady());
+    try std.testing.expectEqualStrings("saved/model", runtime.catalog.items[0].id);
+    try std.testing.expectEqual(CatalogSource.disk_copy, runtime.catalog_source);
+    // The copy alone cannot refuse a model newer than it, nor name its
+    // levels, so a launch effort for it stands.
+    try std.testing.expectEqual(CopyAnswer.unknown, runtime.copyAnswerFor("new/model"));
+    try std.testing.expectEqual(CopyAnswer.list_answers, runtime.copyAnswerFor("saved/model"));
+    var cancel: std.atomic.Value(bool) = .init(false);
+    try std.testing.expect(!try runtime.waitForLaunchEffort("new/model", &cancel, launch_effort_catalog_wait_ms));
+    try std.testing.expect(try runtime.waitForLaunchEffort("saved/model", &cancel, launch_effort_catalog_wait_ms));
+}
+
+test "a catalog copy saved for another access is not read" {
+    const alloc = std.testing.allocator;
+    const key_access = authenticatedCatalogAccess("key", null);
+    var saved = try SavedCopyHome.init(alloc, key_access, "private/model");
+    defer saved.deinit(alloc);
+    var runtime = Runtime.init(alloc, "/v1/models");
+    defer runtime.deinit();
+    runtime.keepCopiesUnder(saved.home);
+    var source = CopyCatalog{ .hold = true };
+    runtime.startWarmup(source.provider(), no_credential_access, .activity);
+    try source.started.waitTimeout(io_mod.getIo(), .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(5) } });
+    try std.testing.expect(!runtime.isReady());
+    try std.testing.expect(runtime.isLoading());
+    source.release.set(io_mod.getIo());
+    try waitForWarmup(&runtime);
+    try std.testing.expectEqualStrings("network/model", runtime.catalog.items[0].id);
+}
+
+test "a public list that answered for a rejected credential is not saved as its copy" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    var runtime = Runtime.init(alloc, "/v1/models");
+    defer runtime.deinit();
+    runtime.keepCopiesUnder(home);
+    var source = RefreshCatalog{ .first_failure = .{ .category = .authentication, .http_status = .unauthorized }, .fallback_model = "public/model" };
+    var provider = source.provider();
+    provider.copy_scope_fn = CopyCatalog.scope;
+    const key_access = authenticatedCatalogAccess("key", null);
+    const ended_before = FetchesEnded.count.load(.seq_cst);
+    runtime.startWarmup(provider, key_access, .activity);
+    try waitForWarmup(&runtime);
+    try FetchesEnded.waitFor(ended_before + 1);
+    try std.testing.expectEqualStrings("public/model", runtime.catalog.items[0].id);
+    const name = model_catalog_cache.fileName("test-scope", .init(key_access));
+    try std.testing.expect((try model_catalog_cache.read(alloc, home, &name)) == null);
+}
 
 test "a held model query keeps the newest one and goes stale when its catalog resets" {
     var runtime = Runtime.init(std.testing.allocator, "/v1/models");
@@ -2631,6 +3090,46 @@ test "model cache access owns Grok account identity with its credential" {
     try std.testing.expectEqualStrings("acct_grok", owned.access.accountId().?);
 }
 
+/// Fails each allocation a warmup makes from the runtime's allocator, up to
+/// and including its fetch record, and checks that no fetch runs and that
+/// every copy is freed.
+fn expectWarmupCleansEachAllocationFailure(
+    access: credentials.CatalogAccess,
+    shared_sign_in: ?auth_runtime.SharedSignIn,
+) !void {
+    const max_allocations_before_fetch = 8;
+    for (0..max_allocations_before_fetch) |fail_index| {
+        var failing = std.testing.FailingAllocator.init(
+            testing_allocator.no_resize,
+            .{ .fail_index = fail_index },
+        );
+        var catalog = GatedCatalog{};
+        const failure = blk: {
+            var runtime = Runtime.init(failing.allocator(), "/v1/models");
+            defer runtime.deinit();
+            runtime.startWarmupWithSharedSignIn(catalog.provider(), access, .activity, shared_sign_in);
+            break :blk runtime.downFailure();
+        };
+
+        try std.testing.expectEqual(@as(usize, 0), catalog.calls.load(.seq_cst));
+        try std.testing.expect(failing.has_induced_failure);
+        try std.testing.expectEqual(failing.allocated_bytes, failing.freed_bytes);
+        const category = failure orelse return error.TestWarmupDidNotFail;
+        // The fetch record is the last allocation before the task starts.
+        if (category == .runtime) return;
+        try std.testing.expectEqual(model_catalog.FailureCategory.resource_exhausted, category);
+    }
+    return error.TestFetchRecordNeverFailed;
+}
+
+test "model cache warmup that cannot allocate its fetch never fetches and frees its copies" {
+    try expectWarmupCleansEachAllocationFailure(.{ .public_only = .no_credential }, null);
+    try expectWarmupCleansEachAllocationFailure(
+        credentials.catalogAccessForCredentialAndAccount(.grok_subscription, "copied-secret", "team_grok", "acct_grok"),
+        .{ .source = .grok_subscription, .account_id = "acct_grok", .team = "team_grok" },
+    );
+}
+
 fn runRepeatedAuthChangeCycle(iteration: usize) !void {
     var runtime = Runtime.init(std.testing.allocator, "/v1/models");
     defer runtime.deinit();
@@ -3268,46 +3767,52 @@ test "a launch effort's catalog wait ends when the catalog is ready, failed, or 
     var cancel_flag = std.atomic.Value(bool).init(false);
 
     runtime.state = .ready;
-    try std.testing.expect(try runtime.waitForLaunchEffort(&cancel_flag, launch_effort_catalog_wait_ms));
+    try std.testing.expect(try runtime.waitForLaunchEffort("test/model", &cancel_flag, launch_effort_catalog_wait_ms));
     // A failed load that is not fetching again ends the wait at once, and the
     // launch effort stands.
     runtime.state = .failed;
-    try std.testing.expect(!try runtime.waitForLaunchEffort(&cancel_flag, launch_effort_catalog_wait_ms));
+    try std.testing.expect(!try runtime.waitForLaunchEffort("test/model", &cancel_flag, launch_effort_catalog_wait_ms));
     // A failed load that fetches again, a load still running, and one not
     // started yet hold the turn only for the bound.
     runtime.fetch_in_flight = true;
-    try std.testing.expect(!try runtime.waitForLaunchEffort(&cancel_flag, 0));
+    try std.testing.expect(!try runtime.waitForLaunchEffort("test/model", &cancel_flag, 0));
     runtime.fetch_in_flight = false;
     for ([_]ModelCacheState{ .loading, .idle }) |state| {
         runtime.state = state;
-        try std.testing.expect(!try runtime.waitForLaunchEffort(&cancel_flag, 0));
+        try std.testing.expect(!try runtime.waitForLaunchEffort("test/model", &cancel_flag, 0));
     }
     // The turn's cancel ends a wait the bound has not ended.
     runtime.state = .loading;
     cancel_flag.store(true, .seq_cst);
-    try std.testing.expectError(error.Cancelled, runtime.waitForLaunchEffort(&cancel_flag, launch_effort_catalog_wait_ms));
+    try std.testing.expectError(error.Cancelled, runtime.waitForLaunchEffort("test/model", &cancel_flag, launch_effort_catalog_wait_ms));
     runtime.state = .idle;
 }
 
-test "a launch effort's catalog wait shows for every state it waits in, an idle catalog's included, and a request's only for a load that runs" {
+test "a launch effort waits for a catalog whose load is due or runs, and a request's read only for a load that runs" {
     const alloc = std.testing.allocator;
     var runtime = Runtime.init(alloc, "/v1/models");
     defer runtime.deinit();
-    const cases = [_]struct { state: ModelCacheState, fetching: bool, launch_effort: bool, request: bool }{
+    const cases = [_]struct { state: ModelCacheState, fetching: bool, source: CatalogSource = .network, launch_effort: bool, request: bool }{
         .{ .state = .idle, .fetching = false, .launch_effort = true, .request = false },
         .{ .state = .loading, .fetching = true, .launch_effort = true, .request = true },
         .{ .state = .failed, .fetching = true, .launch_effort = true, .request = true },
         .{ .state = .failed, .fetching = false, .launch_effort = false, .request = false },
         .{ .state = .ready, .fetching = false, .launch_effort = false, .request = false },
+        .{ .state = .ready, .fetching = true, .launch_effort = false, .request = false },
+        // A saved copy that does not list the model, while the fetch runs.
+        .{ .state = .ready, .fetching = true, .source = .disk_copy, .launch_effort = true, .request = true },
+        .{ .state = .ready, .fetching = false, .source = .disk_copy, .launch_effort = false, .request = false },
     };
     for (cases) |case| {
         runtime.state = case.state;
         runtime.fetch_in_flight = case.fetching;
-        try std.testing.expectEqual(case.launch_effort, runtime.launchEffortWaitPending());
-        try std.testing.expectEqual(case.request, runtime.fetchPending());
+        runtime.catalog_source = case.source;
+        try std.testing.expectEqual(case.launch_effort, runtime.launchEffortWaitsLocked("test/model"));
+        try std.testing.expectEqual(case.request, runtime.requestWaitsLocked("test/model"));
     }
     runtime.state = .idle;
     runtime.fetch_in_flight = false;
+    runtime.catalog_source = .network;
 }
 
 test "model cache request resolution records lookup misses for the trace report" {

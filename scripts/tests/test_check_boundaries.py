@@ -36,15 +36,18 @@ FRONT_DOORS = {
     "hooks": ("src/hooks", "hooks.zig"),
     "image-fit": ("src/core/images/image_fit", "image_fit.zig"),
     "indexer": ("src/core/indexer", "indexer.zig"),
+    "live-steering": ("src/core/live_steering", "live_steering.zig"),
     "recovery": ("src/core/recovery", "recovery.zig"),
+    "session-usage": ("src/core/session_usage", "session_usage.zig"),
+    "task-snapshot": ("src/core/task_snapshot", "task_snapshot.zig"),
     "team-readiness": ("src/core/team_readiness", "team_readiness.zig"),
     "tool-bridge": ("src/core/tool_bridge", "tool_bridge.zig"),
     "transcript-derived": ("src/ui/transcript/derived", "derived.zig"),
 }
 # The boundaries whose files import only std and their own files, and the
 # boundaries that scan their files for I/O.
-OWN_ONLY = ("child-env", "continuation", "hooks", "indexer", "recovery", "team-readiness")
-ACTING = ("continuation", "hooks", "recovery", "team-readiness")
+OWN_ONLY = ("child-env", "continuation", "hooks", "indexer", "live-steering", "recovery", "session-usage", "task-snapshot", "team-readiness")
+ACTING = ("continuation", "hooks", "live-steering", "recovery", "session-usage", "task-snapshot", "team-readiness")
 # The files that the rules name one by one, which every case's tree holds.
 NAMED_FILES = (
     "src/core/workspace/file_index.zig",
@@ -848,6 +851,26 @@ class ScanTests(unittest.TestCase):
                 result = repo.check(name)
                 self.assertEqual(0, result.returncode, result.stderr)
 
+    def test_the_session_usage_module_takes_an_allocator_but_makes_no_heap_and_does_no_io(self) -> None:
+        repo = Repo(self)
+        taken = 'const std = @import("std");\npub fn decode(arena: std.mem.Allocator) void {\n    _ = arena;\n}\n'
+        formats = 'const std = @import("std");\npub fn format(buffer: []u8) void {\n    var writer: std.Io.Writer = .fixed(buffer);\n    _ = &writer;\n}\n'
+        repo.write({"src/core/session_usage/session_usage.zig": taken, "src/core/session_usage/decimal.zig": formats})
+        result = repo.check("session-usage")
+        self.assertEqual(0, result.returncode, result.stderr)
+        for path, text, line, shown in (
+            ("src/core/session_usage/session_usage.zig", 'const std = @import("std");\nconst heap = std.heap.page_allocator;\n', 2, "const heap = std.heap.page_allocator;"),
+            ("src/core/session_usage/decimal.zig", formats + "fn now() i64 {\n    return std.time.timestamp();\n}\n", 7, "    return std.time.timestamp();"),
+            ("src/core/session_usage/session_usage.zig", 'const std = @import("std");\nfn read(io: std.Io) void {\n    _ = io;\n}\n', 2, "fn read(io: std.Io) void {"),
+            ("src/core/session_usage/decimal.zig", 'const std = @import("std");\nfn open(file: std.Io.File) void {\n    _ = file;\n}\n', 2, "fn open(file: std.Io.File) void {"),
+            ("src/core/session_usage/decimal.zig", 'const std = @import("std");\nconst W = std.Io.Writers;\n', 2, "const W = std.Io.Writers;"),
+        ):
+            with self.subTest(path=path, shown=shown):
+                repo.write({"src/core/session_usage/session_usage.zig": taken, "src/core/session_usage/decimal.zig": formats, path: text})
+                result = repo.check("session-usage")
+                self.assertEqual(1, result.returncode, result.stderr)
+                self.assertIn(f"\n{path}:{line}: {shown}\n".encode(), result.stderr)
+
     def test_the_scan_stops_at_the_first_test_and_skips_comments(self) -> None:
         for name in ACTING:
             folder, _ = FRONT_DOORS[name]
@@ -1404,6 +1427,116 @@ class GatewayRoutingTests(unittest.TestCase):
         for line in (5, 10, 12):
             self.assertNotIn(f"src/core/app/agent.zig:{line}: ".encode(), result.stderr)
         self.assertNotIn(b"model_capabilities.zig:", result.stderr)
+
+
+class LiveSteeringTests(unittest.TestCase):
+    """State.step is the live steering module's only operation."""
+
+    DOOR = "src/core/live_steering/live_steering.zig"
+
+    def check(self, files: dict[str, str]) -> subprocess.CompletedProcess[bytes]:
+        repo = Repo(self)
+        repo.write(files)
+        return repo.check("live-steering")
+
+    def test_the_one_operation_its_types_constants_and_tests_pass(self) -> None:
+        door = (
+            'const std = @import("std");\n'
+            "const delivery = @import(\"delivery.zig\");\n"
+            "pub const max_inputs: usize = 64;\n"
+            "pub const max_effects: usize = max_inputs + 1;\n"
+            "pub const Id = u64;\n"
+            "pub const Event = union(enum) { accept: Id, close };\n"
+            "pub const State = struct {\n"
+            "    count: usize = 0,\n"
+            "    pub fn step(self: *State, event: Event) usize {\n"
+            "        return delivery.decide(self.count, event == .close);\n"
+            "    }\n"
+            "    fn helper() void {}\n"
+            "};\n"
+            "// pub fn second() void {}\n"
+            'const text = "pub fn second() void {}";\n'
+            'test "x" {\n'
+            "    _ = std;\n"
+            "}\n"
+        )
+        inner = "pub fn decide(count: usize, closing: bool) usize {\n    return if (closing) 0 else count;\n}\n"
+        result = self.check({self.DOOR: door, "src/core/live_steering/delivery.zig": inner})
+        self.assertEqual(0, result.returncode, result.stderr)
+
+    def test_a_second_public_function_is_found_at_any_depth(self) -> None:
+        door = (
+            "pub const State = struct {\n"
+            "    pub fn step(self: *State) void {\n"
+            "        _ = self;\n"
+            "    }\n"
+            "    pub fn peek(self: *const State) usize {\n"
+            "        _ = self;\n"
+            "        return 0;\n"
+            "    }\n"
+            "};\n"
+            "pub fn decide() void {}\n"
+            "pub const Decision = struct {\n"
+            "    pub inline fn effects() void {}\n"
+            "};\n"
+        )
+        result = self.check({self.DOOR: door})
+        self.assertEqual(1, result.returncode, result.stderr)
+        self.assertIn(b"State.step is the only operation", result.stderr)
+        for line in (5, 10, 12):
+            self.assertIn(f"{self.DOOR}:{line}: ".encode(), result.stderr)
+        self.assertNotIn(f"{self.DOOR}:2: ".encode(), result.stderr)
+
+    def test_a_re_export_is_a_second_operation(self) -> None:
+        door = (
+            "const delivery = @import(\"delivery.zig\");\n"
+            "pub const State = struct {\n"
+            "    pub fn step(self: *State) void {\n"
+            "        _ = self;\n"
+            "    }\n"
+            "};\n"
+            "pub const decide = State.step;\n"
+            "pub const Queue = delivery.Queue;\n"
+            "pub const inner = @import(\"delivery.zig\");\n"
+            "pub const pointer = &State.step;\n"
+        )
+        result = self.check({self.DOOR: door, "src/core/live_steering/delivery.zig": "pub const Queue = struct {};\n"})
+        self.assertEqual(1, result.returncode, result.stderr)
+        for line in (7, 8, 9, 10):
+            self.assertIn(f"{self.DOOR}:{line}: ".encode(), result.stderr)
+
+    def test_a_method_on_a_type_in_a_private_file_is_found(self) -> None:
+        inner = (
+            "pub fn decide() void {}\n"
+            "pub const Queue = struct {\n"
+            "    pub fn push(queue: *Queue) void {\n"
+            "        _ = queue;\n"
+            "    }\n"
+            "    pub inline fn pop() void {}\n"
+            "};\n"
+        )
+        result = self.check({self.DOOR: "", "src/core/live_steering/delivery.zig": inner})
+        self.assertEqual(1, result.returncode, result.stderr)
+        self.assertIn(b"has no public methods", result.stderr)
+        self.assertIn(b"src/core/live_steering/delivery.zig:3: ", result.stderr)
+        self.assertIn(b"src/core/live_steering/delivery.zig:6: ", result.stderr)
+        self.assertNotIn(b"src/core/live_steering/delivery.zig:1: ", result.stderr)
+
+    def test_an_import_of_a_private_file_from_outside_is_found(self) -> None:
+        result = self.check({
+            self.DOOR: "",
+            "src/core/live_steering/delivery.zig": "",
+            "src/core/app/host.zig": 'const delivery = @import("../live_steering/delivery.zig");\n',
+        })
+        self.assertEqual(1, result.returncode, result.stderr)
+        self.assertIn(b"src/core/app/host.zig:1:@import", result.stderr)
+
+    def test_a_wait_or_a_clock_in_its_code_is_found(self) -> None:
+        door = "fn wait(io: std.Io) void {\n    io.sleep(.fromMilliseconds(5), .awake) catch {};\n}\nconst t = std.time.Instant;\n"
+        result = self.check({self.DOOR: door})
+        self.assertEqual(1, result.returncode, result.stderr)
+        for line in (1, 4):
+            self.assertIn(f"{self.DOOR}:{line}: ".encode(), result.stderr)
 
 
 class SessionStoreTests(unittest.TestCase):

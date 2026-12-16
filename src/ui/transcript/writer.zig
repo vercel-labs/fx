@@ -72,7 +72,6 @@ fn writeTranscriptBytesInternal(
     if (text.len == 0) return;
 
     _ = metrics;
-    self.forgetShimmer();
 
     // `record` gates transcript-buffer and replaceable-state
     // bookkeeping only. Cursor geometry still advances so frame
@@ -93,6 +92,7 @@ fn writeTranscriptBytesInternal(
         }
         replaceable_line.end(&self.notebook);
     }
+    self.forgetShimmer();
 
     // Cursor tracking stays so the pre-paint heuristics in main.zig
     // (e.g. the `cursor_col != 1` leading-newline test) still see

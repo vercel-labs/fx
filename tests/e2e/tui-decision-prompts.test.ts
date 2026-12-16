@@ -27,6 +27,7 @@ import {
   fakeGatewaySerializedToolCall,
   fakeGatewayTitleDefault,
   fakeGatewayToolCall,
+  startDynamicFakeGateway,
   TITLE_GENERATION_MARKER,
   TmuxSession,
   tmuxAvailable,
@@ -1617,6 +1618,91 @@ describe.skipIf(SKIP)("tui: decision prompt input isolation", () => {
   );
 
   test(
+    "a Claude progress update written before a question shows as reply text before, during, and after the box, in Ctrl+O, and after resume",
+    async () => {
+      // Claude Opus 5.5 sends the note it writes before a call as a signed
+      // reasoning block, which it leaves empty unless the request asks for it.
+      const model = "anthropic/claude-opus-5.5";
+      const note = "PROGRESS-NOTE: the build is green and 3 PRs are open.";
+      const done = "Picked the next step.";
+      const noteReply = () => sse([
+        { type: "reasoning-start", id: "0" },
+        { type: "reasoning-delta", id: "0", delta: "", providerMetadata: { anthropic: { signature: "sig-think" } } },
+        { type: "reasoning-end", id: "0" },
+        { type: "reasoning-start", id: "1" },
+        { type: "reasoning-delta", id: "1", delta: `${note}\n\n` },
+        { type: "reasoning-delta", id: "1", delta: "", providerMetadata: { anthropic: { signature: "sig-note" } } },
+        { type: "reasoning-end", id: "1" },
+        { type: "tool-input-start", id: "toolu_note", toolName: "ask_user_question" },
+        { type: "tool-input-delta", id: "toolu_note", delta: VALID_QUESTION_ARGUMENTS },
+        { type: "tool-input-end", id: "toolu_note" },
+        { type: "tool-call", toolCallId: "toolu_note", toolName: "ask_user_question", input: VALID_QUESTION_ARGUMENTS },
+        { type: "finish", finishReason: { unified: "tool-calls", raw: "tool_use" } },
+      ]);
+      const replies = [noteReply, () => fakeGatewayFinalText(done)];
+      const gateway = startDynamicFakeGateway(
+        () => (replies.shift() ?? (() => new Response("unexpected request", { status: 500 })))(),
+        { models: [{ id: model, type: "language", tags: ["tool-use", "reasoning"] }] },
+      );
+      gateways.push(gateway);
+      const root = createIsolatedRoot();
+      const stderrPath = join(root.root, "stderr.log");
+      writeFileSync(stderrPath, "");
+      const env = {
+        HOME: root.home,
+        AI_GATEWAY_API_KEY: "fake-e2e-key",
+        FX_GATEWAY_BASE_URL: gateway.baseUrl,
+        FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+        FX_MODEL: model,
+        FX_AUTO_UPGRADE: "0",
+        NO_COLOR: "1",
+      };
+      const launch = (args: string) => TmuxSession.create({
+        cmd: `env -u VERCEL_OIDC_TOKEN ${shellQuote(FX_BIN)}${args} 2>${stderrPath}`,
+        cwd: root.workspace,
+        env,
+        width: 120,
+        height: 40,
+      });
+      session = await launch("");
+      await session.waitForComposer(TIMEOUT);
+
+      await session.sendText("Check the build, then ask me what to do.");
+      const open = await waitForPaneState(session, "question open", (pane) => pane.includes(QUESTION_PROMPT), TIMEOUT);
+      expect(open).toContain(note);
+      expect(open.indexOf(note)).toBeLessThan(open.indexOf(QUESTION_PROMPT));
+      // The request asked for the note as text.
+      const asked = JSON.parse(gateway.requests[0]!.body);
+      expect(asked.providerOptions.anthropic.thinking).toEqual({ type: "adaptive", display: "updates" });
+
+      await resolveQuestionWithSecondOption(session);
+      const answered = await session.waitForReplyAndTurnEnd(done, TIMEOUT);
+      expect(answered).toContain(note);
+      // The next request sends the note back once, as its signed block.
+      const followup = gateway.requests[1]!.body;
+      expect(followup.split(note).length - 1).toBe(1);
+      expect(followup).toContain("sig-note");
+
+      const full = await fullTranscriptRows(session, done);
+      expect(full.some((row) => row.includes(note))).toBe(true);
+      await session.sendKeys("Escape");
+      await waitForPaneState(session, "full transcript closed", (pane) => !pane.includes("esc close"), TIMEOUT);
+      await session.waitForComposer(TIMEOUT);
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+
+      await session.sendText("/quit");
+      expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);
+      await session.kill();
+      session = await launch(" --resume last");
+      const resumed = await waitForPaneState(session, "resumed transcript", (pane) => pane.includes(done), TIMEOUT);
+      expect(resumed).toContain(note);
+      expect(resumed.indexOf(note)).toBeLessThan(resumed.indexOf(done));
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+    },
+    TIMEOUT * 2,
+  );
+
+  test(
     "malformed ask arguments recover without opening a question prompt",
     async () => {
       const ctx = await launchScenario(
@@ -2846,6 +2932,191 @@ describe.skipIf(SKIP)("tui: decision prompt input isolation", () => {
     TIMEOUT,
   );
 
+  // The bytes after a late end marker in its delivery came with the paste,
+  // such as the rest of a paste that held an end marker of its own. In an
+  // amendment on Yes, an Enter among them would approve and run the command.
+  test(
+    "an Enter after the end marker in the late rest of a paste that stalled in an amendment approves nothing",
+    async () => {
+      const ctx = await openApprovalPrompt("late amendment rest");
+      const accepted = join(ctx.root.workspace, "generic-preview-accepted.txt");
+
+      await ctx.session.sendKeys("Tab");
+      await ctx.session.sendLiteralText("keep");
+      await waitForPaneState(ctx.session, "amendment on Yes", (value) =>
+        hasApprovalSelection(value, 1, "Yes, keep"),
+      );
+      await ctx.session.sendHexBytes(concatHex(PASTE_START, textHex("part1")));
+      await waitForInputTrace(ctx.tracePath, "approval amendment paste dropped bytes=5 reason=stalled");
+      // One delivery: the rest, its end marker, an Enter, and the end marker
+      // of the paste that held one.
+      await ctx.session.sendHexBytes(concatHex(textHex("part2"), PASTE_END, ["0d"], PASTE_END));
+      const trace = await waitForInputTrace(
+        ctx.tracePath,
+        "approval amendment paste late input dropped bytes=6 reason=late_end_marker",
+      );
+      expect(trace).not.toContain("part2");
+      const pane = await ctx.session.waitForText("Input that arrived right after the paste", TIMEOUT);
+      expect(pane).toContain(APPROVAL_PROMPT);
+      expect(hasApprovalSelection(pane, 1, "Yes, keep")).toBe(true);
+      expect(ctx.gateway.requests).toHaveLength(1);
+      expect(existsSync(accepted)).toBe(false);
+
+      // The person's own Enter, in a later delivery, approves.
+      await ctx.session.sendKeys("Enter");
+      await ctx.session.waitForText("late amendment rest handled", TIMEOUT);
+      expect(existsSync(accepted)).toBe(true);
+      expect(requestContainsExactString(ctx.gateway.requests[1]!.body, "keep")).toBe(true);
+      await assertProcessAliveAndClean(ctx);
+    },
+    TIMEOUT,
+  );
+
+  // After a stall, a start marker in the late end marker's delivery opens the
+  // paste's next block. Its markers frame it, so the Ctrl+C bytes inside it
+  // are pasted: they deny nothing.
+  test(
+    "Ctrl+C bytes inside the next block of a paste that stalled over an approval deny nothing",
+    async () => {
+      const ctx = await openApprovalPrompt("late block rest");
+      const accepted = join(ctx.root.workspace, "generic-preview-accepted.txt");
+
+      await ctx.session.sendHexBytes(concatHex(PASTE_START, textHex("part1")));
+      await waitForInputTrace(ctx.tracePath, "decision prompt paste dropped bytes=5 reason=stalled");
+      await ctx.session.sendHexBytes(concatHex(
+        textHex("tail1"),
+        PASTE_END,
+        PASTE_START,
+        textHex("X"),
+        ["03", "03", "03"],
+        textHex("Y"),
+        PASTE_END,
+      ));
+      await waitForInputTrace(
+        ctx.tracePath,
+        "decision prompt paste late input dropped bytes=10 reason=late_end_marker",
+      );
+      const pane = await ctx.session.waitForText("Input that arrived right after the paste", TIMEOUT);
+      expect(pane).toContain(APPROVAL_PROMPT);
+      expect(ctx.gateway.requests).toHaveLength(1);
+      expect(existsSync(accepted)).toBe(false);
+
+      await resolveApprovalWithDeny(ctx.session);
+      await ctx.session.waitForText("late block rest handled", TIMEOUT);
+      expect(ctx.gateway.requests).toHaveLength(2);
+      expect(existsSync(accepted)).toBe(false);
+      await assertProcessAliveAndClean(ctx);
+    },
+    TIMEOUT,
+  );
+
+  // The next block of a decision's paste can pause in transit too. No quiet
+  // gap ends its hold, so a digit or an Enter that comes after the pause
+  // approves nothing (vercel-labs/fx/204).
+  test(
+    "a digit or an Enter after a pause in the next block of a paste that stalled over an approval runs nothing",
+    async () => {
+      const ctx = await openApprovalPrompt("paused block rest");
+      const accepted = join(ctx.root.workspace, "generic-preview-accepted.txt");
+
+      await ctx.session.sendHexBytes(concatHex(PASTE_START, textHex("part1")));
+      await waitForInputTrace(ctx.tracePath, "decision prompt paste dropped bytes=5 reason=stalled");
+      await ctx.session.sendHexBytes(concatHex(textHex("tail1"), PASTE_END, PASTE_START, textHex("X")));
+      // The pause is the input: longer than a stall.
+      await sleep(1500);
+      await ctx.session.sendHexBytes(textHex("1"));
+      await ctx.session.sendHexBytes(["0d"]);
+      await ctx.session.sendHexBytes(PASTE_END);
+      const trace = await waitForInputTrace(
+        ctx.tracePath,
+        "decision prompt paste late input dropped bytes=8 reason=late_end_marker",
+      );
+      expect(trace).not.toContain("late input dropped bytes=6 reason=stalled");
+      expect(await ctx.session.capturePane()).toContain(APPROVAL_PROMPT);
+      expect(ctx.gateway.requests).toHaveLength(1);
+      expect(existsSync(accepted)).toBe(false);
+
+      await resolveApprovalWithDeny(ctx.session);
+      await ctx.session.waitForText("paused block rest handled", TIMEOUT);
+      expect(existsSync(accepted)).toBe(false);
+      await assertProcessAliveAndClean(ctx);
+    },
+    TIMEOUT,
+  );
+
+  // A paste that stalled over the composer, before an approval opened, can
+  // pause again in its next block. That block's markers frame its bytes as
+  // pasted, so with the approval open no quiet gap ends its hold, and a
+  // digit it sends after the pause approves nothing (vercel-labs/fx/224).
+  test(
+    "a digit after a pause in the next block of a composer paste that stalled before an approval opened runs nothing",
+    async () => {
+      const held = controlledGatewayResponse(outerCommandCall());
+      const ctx = await launchScenario([held.next, outerText("composer block rest handled")], "input");
+      const accepted = join(ctx.root.workspace, "generic-preview-accepted.txt");
+
+      await ctx.session.sendText("Run the generic approval fixture.");
+      await held.requested;
+      await ctx.session.sendHexBytes(concatHex(PASTE_START, textHex("part1")));
+      await waitForInputTrace(ctx.tracePath, "composer paste dropped bytes=5 reason=stalled");
+      held.release();
+      await ctx.session.waitForText(APPROVAL_PROMPT, TIMEOUT);
+
+      await ctx.session.sendHexBytes(concatHex(textHex("tail1"), PASTE_END, PASTE_START, textHex("X")));
+      // The pause is the input: longer than a stall.
+      await sleep(1500);
+      await ctx.session.sendHexBytes(textHex("1"));
+      await ctx.session.sendHexBytes(PASTE_END);
+      const trace = await waitForInputTrace(
+        ctx.tracePath,
+        "composer paste late input dropped bytes=7 reason=late_end_marker",
+      );
+      expect(trace).not.toContain("composer paste late input dropped bytes=6 reason=stalled");
+      expect(await ctx.session.capturePane()).toContain(APPROVAL_PROMPT);
+      expect(ctx.gateway.requests).toHaveLength(1);
+      expect(existsSync(accepted)).toBe(false);
+
+      await resolveApprovalWithDeny(ctx.session);
+      await ctx.session.waitForText("composer block rest handled", TIMEOUT);
+      expect(existsSync(accepted)).toBe(false);
+      await assertProcessAliveAndClean(ctx);
+    },
+    TIMEOUT,
+  );
+
+  // After a pause in the next block of a decision's paste, only a cancel
+  // whose own bytes begin after the pause acts. A Kitty Ctrl+C right behind
+  // an unfinished sequence came with it, so it denies nothing.
+  test(
+    "a Kitty Ctrl+C right behind an unfinished sequence after a pause in the next block of a paste over an approval denies nothing",
+    async () => {
+      const ctx = await openApprovalPrompt("paused block cancel");
+      const accepted = join(ctx.root.workspace, "generic-preview-accepted.txt");
+
+      await ctx.session.sendHexBytes(concatHex(PASTE_START, textHex("part1")));
+      await waitForInputTrace(ctx.tracePath, "decision prompt paste dropped bytes=5 reason=stalled");
+      await ctx.session.sendHexBytes(concatHex(textHex("tail1"), PASTE_END, PASTE_START, textHex("X")));
+      // The pause is the input: longer than a stall.
+      await sleep(1500);
+      await ctx.session.sendHexBytes(concatHex(textHex("\x1b[12"), textHex("\x1b[99;5u")));
+      await ctx.session.sendHexBytes(PASTE_END);
+      // `tail1`, `X`, and the 11 bytes after the pause.
+      await waitForInputTrace(
+        ctx.tracePath,
+        "decision prompt paste late input dropped bytes=17 reason=late_end_marker",
+      );
+      expect(await ctx.session.capturePane()).toContain(APPROVAL_PROMPT);
+      expect(ctx.gateway.requests).toHaveLength(1);
+      expect(existsSync(accepted)).toBe(false);
+
+      await resolveApprovalWithDeny(ctx.session);
+      await ctx.session.waitForText("paused block cancel handled", TIMEOUT);
+      expect(existsSync(accepted)).toBe(false);
+      await assertProcessAliveAndClean(ctx);
+    },
+    TIMEOUT,
+  );
+
   // A paste can pause in transit for any length of time, so no timer can
   // tell a paused paste from an ended one. A paste over an approval stays a
   // paste until its end marker, and a digit it sends after a long pause
@@ -2930,8 +3201,9 @@ describe.skipIf(SKIP)("tui: decision prompt input isolation", () => {
       await ctx.session.sendHexBytes(["03"]);
       expect(await waitForCondition(() => ctx.gateway.requests.length >= 2, TIMEOUT)).toBe(true);
       expect(existsSync(accepted)).toBe(false);
-      // The second approval's panel draws after its request.
-      await sleep(500);
+      // The denied approval's panel is gone, so its text shows only once
+      // the second approval draws.
+      await waitForPaneState(ctx.session, "second approval", (value) => value.includes(APPROVAL_PROMPT), TIMEOUT);
       // The paste's rest, in a later delivery.
       await ctx.session.sendHexBytes(concatHex(textHex("1"), PASTE_END));
       await waitForInputTrace(ctx.tracePath, "decision prompt paste late input dropped bytes=1 reason=late_end_marker");
@@ -3051,6 +3323,35 @@ describe.skipIf(SKIP)("tui: decision prompt input isolation", () => {
       TIMEOUT,
     );
   }
+
+  // /settings acts on keys: Left and Right change the highlighted setting,
+  // the permission mode among them. A paste over its search that stalls holds
+  // every key until its end marker, as over a decision, so its late keys
+  // change nothing (vercel-labs/fx#6281 review B3).
+  test(
+    "a paste over /settings that pauses past every timer changes no permission mode",
+    async () => {
+      const ctx = await launchScenario([], "input", {});
+      const settingsPath = join(ctx.root.home, ".fx", "settings.json");
+      const before = readFileSync(settingsPath, "utf8");
+      await ctx.session.sendText("/settings");
+      await ctx.session.waitForText("←→ change", TIMEOUT);
+      await ctx.session.sendLiteralText("permission");
+      await waitForPaneState(ctx.session, "permission row", (value) => value.includes("Permission mode"), TIMEOUT);
+      await ctx.session.sendHexBytes(concatHex(PASTE_START, textHex("x")));
+      await waitForInputTrace(ctx.tracePath, "composer paste dropped bytes=1 reason=stalled");
+      // The pause is the input: longer than a late rest's quiet time.
+      await sleep(2500);
+      // The paste's rest: Right, which would change the mode, and Enter.
+      await ctx.session.sendHexBytes(concatHex(["1b", "5b", "43"], ["0d"]));
+      await ctx.session.sendHexBytes(PASTE_END);
+      await waitForInputTrace(ctx.tracePath, "composer paste late input dropped bytes=4 reason=late_end_marker");
+      expect(readFileSync(settingsPath, "utf8")).toBe(before);
+      await ctx.session.sendKeys("Escape");
+      await assertProcessAliveAndClean(ctx);
+    },
+    TIMEOUT,
+  );
 
   test(
     "false paste starts do not pin ownership under approval or question prompts",
@@ -5687,6 +5988,26 @@ describe.skipIf(SKIP)("an approval answer needs a frame that shows it", () => {
     expect(shown).not.toContain("saved-session permission rule updated");
     await ctx.session.sendKeys("Enter");
     await ctx.session.waitForText("saved-session permission rule updated", TIMEOUT);
+  }, 60_000);
+
+  // From #6337's deep review (FXC-4655): an amended yes paints "1. Yes, " and
+  // the person's draft, scrolled to fit, so a narrow pane that shows that
+  // prefix whole takes its Enter.
+  test("an amended yes in a 36-column pane answers Enter", async () => {
+    const ctx = await openApprovalPrompt("narrow amended approval", { FX_TRACE_SCOPES: "input,permission,resize" });
+    const marker = join(ctx.root.workspace, "generic-preview-accepted.txt");
+    await resizeAndSettle(ctx, 36, 24);
+    await ctx.session.waitForPane((pane) => pane.includes("touch") && pane.includes("❯ 1. Yes"), TIMEOUT);
+    await ctx.session.sendKeys("Tab");
+    await ctx.session.sendLiteralText("ok");
+    await ctx.session.waitForText("❯ 1. Yes, ok", TIMEOUT);
+    await ctx.session.sendKeys("Enter");
+    await waitForTraceLine(ctx.tracePath, "event=permission_decision", "the amended yes");
+    expect(await waitForCondition(() => existsSync(marker), TIMEOUT)).toBe(true);
+    expect(traceLinesWith(ctx.tracePath, "approval_answer_blocked")).toEqual([]);
+    const answers = approvalAnswersIn(ctx.tracePath);
+    expect(answers).toHaveLength(1);
+    expect(answers[0]).toContain("decision=once");
   }, 60_000);
 
   test("a command approval at a normal size answers an Enter at once", async () => {

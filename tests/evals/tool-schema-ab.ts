@@ -20,6 +20,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSy
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { awaitBoundedPending, DEFAULT_PROXY_FLUSH_TIMEOUT_MS, fxChildEnv, plainEnv, runTeardown, tapTextStream } from "./eval-helpers";
+import { reportedCount, sumOrUnknown } from "./prompt-cache-ab";
 
 const UPSTREAM = "https://ai-gateway.vercel.sh";
 
@@ -159,11 +160,12 @@ export function applyVariant(body: Record<string, unknown>, variant: Variant): v
 // ---------------------------------------------------------------------------
 // Recording proxy
 
+/** Token counts a response reported. A count it left out is null, never 0. */
 export interface Usage {
-  input: number;
-  cacheRead: number;
-  cacheWrite: number;
-  output: number;
+  input: number | null;
+  cacheRead: number | null;
+  cacheWrite: number | null;
+  output: number | null;
 }
 
 export interface RecordedRequest {
@@ -178,8 +180,48 @@ export interface RecordedRequest {
   /** The response ran a provider-executed web search. */
   providerSearch: boolean;
   status: number;
+  /** The tool calls of the response, as the model streamed them. */
+  responseCalls?: ResponseToolCall[];
 }
 
+/** One tool call of a response stream, with the arguments the model wrote. */
+export interface ResponseToolCall {
+  id: string;
+  name: string;
+  inputRaw: string;
+  providerExecuted: boolean;
+}
+
+/**
+ * The tool calls of one response stream, in order: each `tool-call` part,
+ * and a call whose `tool-input-*` parts never ended in one, with its streamed
+ * input. These are the arguments before fx repairs them.
+ */
+export function parseStreamToolCalls(stream: string): ResponseToolCall[] {
+  const calls = new Map<string, ResponseToolCall & { final: boolean }>();
+  for (const line of stream.split("\n")) {
+    if (!line.startsWith("data: ") || !line.includes('"tool-')) continue;
+    let part: Record<string, unknown>;
+    try {
+      part = JSON.parse(line.slice(6)) as Record<string, unknown>;
+    } catch {
+      continue;
+    }
+    const providerExecuted = part.providerExecuted === true;
+    if (part.type === "tool-call" && typeof part.toolCallId === "string") {
+      const inputRaw = typeof part.input === "string" ? part.input : JSON.stringify(part.input ?? null);
+      calls.set(part.toolCallId, { id: part.toolCallId, name: String(part.toolName ?? ""), inputRaw, providerExecuted, final: true });
+    } else if (part.type === "tool-input-start" && typeof part.id === "string" && !calls.has(part.id)) {
+      calls.set(part.id, { id: part.id, name: String(part.toolName ?? ""), inputRaw: "", providerExecuted, final: false });
+    } else if (part.type === "tool-input-delta" && typeof part.id === "string" && typeof part.delta === "string") {
+      const call = calls.get(part.id);
+      if (call && !call.final) call.inputRaw += part.delta;
+    }
+  }
+  return [...calls.values()].map(({ final: _, ...call }) => call);
+}
+
+/** The usage the stream's last `finish` part reports, or null when it reports no count. */
 export function parseStreamUsage(stream: string): Usage | null {
   let usage: Usage | null = null;
   for (const line of stream.split("\n")) {
@@ -187,17 +229,40 @@ export function parseStreamUsage(stream: string): Usage | null {
     try {
       const part = JSON.parse(line.slice(6));
       if (part.type !== "finish") continue;
-      const input = part.usage?.inputTokens ?? {};
-      const output = part.usage?.outputTokens ?? {};
-      usage = {
-        input: Number(typeof input === "number" ? input : (input.total ?? 0)),
-        cacheRead: Number(input.cacheRead ?? 0),
-        cacheWrite: Number(input.cacheWrite ?? 0),
-        output: Number(typeof output === "number" ? output : (output.total ?? 0)),
-      };
+      usage = usageOf(part.usage);
     } catch {}
   }
   return usage;
+}
+
+/** The counts of a response's `usage`, in either token shape, or null when it reports none. */
+export function usageOf(usage: unknown): Usage | null {
+  if (!usage || typeof usage !== "object") return null;
+  const { inputTokens, outputTokens } = usage as Record<string, unknown>;
+  const detail = (tokens: unknown, key: string) =>
+    tokens && typeof tokens === "object" ? reportedCount((tokens as Record<string, unknown>)[key]) : null;
+  const total = (tokens: unknown) => (typeof tokens === "number" ? reportedCount(tokens) : detail(tokens, "total"));
+  const counts: Usage = {
+    input: total(inputTokens),
+    cacheRead: detail(inputTokens, "cacheRead"),
+    cacheWrite: detail(inputTokens, "cacheWrite"),
+    output: total(outputTokens),
+  };
+  return Object.values(counts).every((count) => count === null) ? null : counts;
+}
+
+/** A run's token totals; each is null when one of `requests` did not report its part. */
+export function usageTotals(
+  requests: RecordedRequest[],
+): Pick<RunResult, "inputTokens" | "cacheReadTokens" | "cacheWriteTokens" | "outputTokens" | "usageMissing"> {
+  const total = (count: keyof Usage) => sumOrUnknown(requests.map((r) => r.usage?.[count] ?? null));
+  return {
+    inputTokens: total("input"),
+    cacheReadTokens: total("cacheRead"),
+    cacheWriteTokens: total("cacheWrite"),
+    outputTokens: total("output"),
+    usageMissing: requests.filter((r) => r.usage === null).length,
+  };
 }
 
 export function startProxy(
@@ -286,6 +351,7 @@ export function startProxy(
       openStreams += 1;
       const { stream: toClient, done } = tapTextStream(stream, (text) => {
         record.usage = parseStreamUsage(text);
+        record.responseCalls = parseStreamToolCalls(text);
         record.providerSearch = /"toolName":"(exa_search|perplexity_search|parallel_search|web_search)"/.test(text);
       });
       pending.push(
@@ -699,6 +765,102 @@ export interface ToolCallRecord {
   resultType: string | null;
   resultText: string;
   error: boolean;
+  /** The arguments as the model streamed them; `input` is what fx ran. Null when no recorded response had the call. */
+  modelInputRaw?: string | null;
+  /** fx changed the model's arguments before it ran the call. */
+  repaired?: boolean;
+}
+
+/** One entry of the `tool_calls` that `fx ask --json` reports. */
+export interface FxToolCall {
+  name: string;
+  status: string;
+  callId?: string;
+  arguments?: unknown;
+  resultText?: string;
+}
+
+export function fxToolCallsFrom(doc: { tool_calls?: unknown }): FxToolCall[] {
+  if (!Array.isArray(doc.tool_calls)) return [];
+  return doc.tool_calls.map((c: Record<string, unknown>) => ({
+    name: String(c.name),
+    status: String(c.status),
+    ...(typeof c.call_id === "string" ? { callId: c.call_id } : {}),
+    ...(c.arguments !== undefined ? { arguments: c.arguments } : {}),
+    ...(typeof (c.result as { text?: unknown } | undefined)?.text === "string" ? { resultText: (c.result as { text: string }).text } : {}),
+  }));
+}
+
+/** JSON text with every object's keys sorted, or the text itself when it is not JSON. */
+function canonicalJson(raw: string): string {
+  const sorted = (value: unknown): unknown =>
+    Array.isArray(value)
+      ? value.map(sorted)
+      : value && typeof value === "object"
+        ? Object.fromEntries(Object.keys(value).sort().map((key) => [key, sorted((value as Record<string, unknown>)[key])]))
+        : value;
+  try {
+    return JSON.stringify(sorted(JSON.parse(raw)));
+  } catch {
+    return raw.trim();
+  }
+}
+
+/**
+ * Every tool call of the root agent's turn: the calls in the root request,
+ * with their results, and the calls of its response that no later request
+ * carries, because the turn ended after them, with the outcome fx reported.
+ * Each call gets the arguments the model streamed, so a call fx repaired
+ * counts as repaired, not as one the model wrote right.
+ */
+export function runToolCalls(requests: RecordedRequest[], root: RecordedRequest | null, fxCalls: FxToolCall[]): ToolCallRecord[] {
+  const calls = extractToolCalls(root?.prompt ?? []);
+  const known = new Set(calls.map((c) => c.id));
+  for (const streamed of root?.responseCalls ?? []) {
+    if (known.has(streamed.id)) continue;
+    const fx = fxCalls.find((c) => c.callId === streamed.id);
+    const inputRaw = fx?.arguments === undefined ? streamed.inputRaw : JSON.stringify(fx.arguments);
+    let input: Record<string, unknown> | null = null;
+    try {
+      const parsed = JSON.parse(inputRaw);
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) input = parsed;
+    } catch {}
+    const error = fx?.status === "error";
+    calls.push({
+      id: streamed.id,
+      name: streamed.name,
+      input,
+      inputRaw,
+      providerExecuted: streamed.providerExecuted,
+      resultType: fx ? (error ? "error-text" : "text") : null,
+      resultText: (fx?.resultText ?? "").slice(0, 2000),
+      error,
+    });
+  }
+  const streamedById = new Map<string, ResponseToolCall>();
+  for (const request of requests) for (const call of request.agent ? (request.responseCalls ?? []) : []) streamedById.set(call.id, call);
+  for (const call of calls) {
+    const streamed = streamedById.get(call.id);
+    call.modelInputRaw = streamed?.inputRaw ?? null;
+    // fx stores a stand-in for arguments that are not a JSON object and runs
+    // nothing, so only an object it changed counts as repaired.
+    call.repaired = streamed !== undefined && jsonObject(streamed.inputRaw) !== null && canonicalJson(streamed.inputRaw) !== canonicalJson(call.inputRaw);
+  }
+  return calls;
+}
+
+function jsonObject(raw: string): Record<string, unknown> | null {
+  try {
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+/** The arguments the model wrote, when a recorded response had them, or else the ones fx ran. */
+export function modelInput(call: ToolCallRecord): Record<string, unknown> | null {
+  return call.modelInputRaw == null ? call.input : jsonObject(call.modelInputRaw);
 }
 
 function partText(output: unknown): string {
@@ -1285,15 +1447,19 @@ export interface RunResult {
   lateErrors: number;
   rejectedCalls: number;
   exitedCalls: number;
+  /** Calls whose arguments fx changed before it ran them; runs stored before it was added have none. */
+  repairedCalls?: number;
   offSchemaFields: string[];
   agentRequests: number;
-  inputTokens: number;
+  /** Each token total is null when an agent request did not report its part. */
+  inputTokens: number | null;
   /** Input tokens the provider reported reading from or writing to its prompt cache. */
-  cacheReadTokens: number;
-  cacheWriteTokens: number;
-  outputTokens: number;
+  cacheReadTokens: number | null;
+  cacheWriteTokens: number | null;
+  outputTokens: number | null;
   toolsBytes: number;
   toolsHash: string | null;
+  /** Agent requests whose stream reported no usage. */
   usageMissing: number;
   durationMs: number;
   stderrTail: string;
@@ -1308,7 +1474,8 @@ const LATE_CALL_INDEX = 10;
 
 let nextPort = 18700 + Math.floor(Math.random() * 500);
 
-export async function runOne(arm: Arm, model: string, task: Task, trial: number, testKey: string, noSave = false): Promise<RunResult> {
+/** `upstream` replaces AI Gateway, for a test that serves scripted replies. */
+export async function runOne(arm: Arm, model: string, task: Task, trial: number, testKey: string, noSave = false, upstream?: string): Promise<RunResult> {
   // Keep the root under /tmp so the MCP owner socket stays within macOS's 103-byte Unix address limit.
   const root = realpathSync(mkdtempSync(join("/tmp", `fx-schema-ab-${task.id}-`)));
   const port = nextPort++;
@@ -1333,7 +1500,7 @@ export async function runOne(arm: Arm, model: string, task: Task, trial: number,
     const { repo, home, trackerLog } = writeFixture(root);
     task.setup?.(repo);
     setupRan = true;
-    proxy = startProxy(arm.variant, testKey, arm.transform);
+    proxy = startProxy(arm.variant, testKey, arm.transform, { upstream });
     const prompt = task.prompt({ port });
     const timeoutSec = task.timeoutSec ?? 300;
     const started = Date.now();
@@ -1374,14 +1541,15 @@ export async function runOne(arm: Arm, model: string, task: Task, trial: number,
     await stopProxyOnce();
 
     let output = "";
-    let fxToolCalls: Array<{ name: string; status: string }> = [];
+    let fxCalls: FxToolCall[] = [];
     try {
       const doc = JSON.parse(stdout.slice(stdout.indexOf("{")));
       output = String(doc.final_output ?? doc.output ?? "");
-      fxToolCalls = (doc.tool_calls ?? []).map((c: { name?: string; status?: string }) => ({ name: String(c.name), status: String(c.status) }));
+      fxCalls = fxToolCallsFrom(doc);
     } catch {}
+    const fxToolCalls = fxCalls.map(({ name, status }) => ({ name, status }));
     const root_request = rootRequest(proxy.requests, prompt);
-    const calls = extractToolCalls(root_request?.prompt ?? []);
+    const calls = runToolCalls(proxy.requests, root_request, fxCalls);
     let check = { pass: false, reason: "oracle threw" };
     try {
       const webSearched = proxy.requests.some((r) => r.providerSearch);
@@ -1395,8 +1563,9 @@ export async function runOne(arm: Arm, model: string, task: Task, trial: number,
     const props = root_request?.toolProps ?? agent[0]?.toolProps ?? {};
     const offSchema = new Set<string>();
     for (const call of calls) {
-      if (!call.input || call.providerExecuted || !props[call.name]) continue;
-      for (const key of Object.keys(call.input)) if (!props[call.name].includes(key)) offSchema.add(`${call.name}.${key}`);
+      const input = modelInput(call);
+      if (!input || call.providerExecuted || !props[call.name]) continue;
+      for (const key of Object.keys(input)) if (!props[call.name].includes(key)) offSchema.add(`${call.name}.${key}`);
     }
     const targetCalls =
       task.tool === "web_search"
@@ -1426,15 +1595,12 @@ export async function runOne(arm: Arm, model: string, task: Task, trial: number,
       lateErrors: calls.slice(LATE_CALL_INDEX).filter((c) => c.error).length,
       rejectedCalls: calls.filter((c) => callFailure(c) === "rejected").length,
       exitedCalls: calls.filter((c) => callFailure(c) === "exited").length,
+      repairedCalls: calls.filter((c) => c.repaired).length,
       offSchemaFields: [...offSchema],
       agentRequests: agent.length,
-      inputTokens: agent.reduce((sum, r) => sum + (r.usage?.input ?? 0), 0),
-      cacheReadTokens: agent.reduce((sum, r) => sum + (r.usage?.cacheRead ?? 0), 0),
-      cacheWriteTokens: agent.reduce((sum, r) => sum + (r.usage?.cacheWrite ?? 0), 0),
-      outputTokens: agent.reduce((sum, r) => sum + (r.usage?.output ?? 0), 0),
+      ...usageTotals(agent),
       toolsBytes: agent[0]?.toolsBytes ?? 0,
       toolsHash: agent[0]?.toolsHash ?? null,
-      usageMissing: agent.filter((r) => r.usage === null).length,
       durationMs: Date.now() - started,
       stderrTail: stderr.slice(-600),
       transformErrors: proxy.transformErrors,
@@ -1516,12 +1682,14 @@ export interface GroupSummary {
   lateErrors: number;
   rejectedCalls: number;
   exitedCalls: number;
+  repairedCalls: number;
   missedTarget: number;
   offSchema: number;
-  meanInputTokens: number;
-  meanCacheReadTokens: number;
-  meanCacheWriteTokens: number;
-  meanOutputTokens: number;
+  /** Each token mean is null when one of the group's runs left its total unknown. */
+  meanInputTokens: number | null;
+  meanCacheReadTokens: number | null;
+  meanCacheWriteTokens: number | null;
+  meanOutputTokens: number | null;
   meanRequests: number;
   toolsBytes: number;
 }
@@ -1532,7 +1700,11 @@ export function summarize(results: RunResult[], key: (r: RunResult) => string): 
   const out: Record<string, GroupSummary> = {};
   for (const name of Object.keys(groups).sort()) {
     const rs = groups[name];
-    const mean = (f: (r: RunResult) => number) => Math.round(rs.reduce((s, r) => s + f(r), 0) / rs.length);
+    // A run stored before a total was recorded leaves it unknown.
+    const mean = (f: (r: RunResult) => number | null | undefined) => {
+      const total = sumOrUnknown(rs.map((r) => f(r) ?? null));
+      return total === null ? null : Math.round(total / rs.length);
+    };
     out[name] = {
       group: name,
       runs: rs.length,
@@ -1544,11 +1716,12 @@ export function summarize(results: RunResult[], key: (r: RunResult) => string): 
       lateErrors: rs.reduce((s, r) => s + (r.lateErrors ?? 0), 0),
       rejectedCalls: rs.reduce((s, r) => s + (r.rejectedCalls ?? 0), 0),
       exitedCalls: rs.reduce((s, r) => s + (r.exitedCalls ?? 0), 0),
+      repairedCalls: rs.reduce((s, r) => s + (r.repairedCalls ?? 0), 0),
       missedTarget: rs.filter((r) => r.targetCalls === 0).length,
       offSchema: rs.reduce((s, r) => s + r.offSchemaFields.length, 0),
       meanInputTokens: mean((r) => r.inputTokens),
-      meanCacheReadTokens: mean((r) => r.cacheReadTokens ?? 0),
-      meanCacheWriteTokens: mean((r) => r.cacheWriteTokens ?? 0),
+      meanCacheReadTokens: mean((r) => r.cacheReadTokens),
+      meanCacheWriteTokens: mean((r) => r.cacheWriteTokens),
       meanOutputTokens: mean((r) => r.outputTokens),
       meanRequests: Math.round((rs.reduce((s, r) => s + r.agentRequests, 0) / rs.length) * 10) / 10,
       toolsBytes: Math.max(...rs.map((r) => r.toolsBytes)),
@@ -1558,11 +1731,11 @@ export function summarize(results: RunResult[], key: (r: RunResult) => string): 
 }
 
 export function table(rows: Record<string, GroupSummary>): string {
-  const header = "| group | runs | pass | target calls | target errors | all errors | rejected | exited | late calls | late errors | missed target | off-schema | mean input tok | mean cache read tok | mean cache write tok | mean output tok | mean requests | tools bytes |";
-  const rule = "|" + " --- |".repeat(18);
+  const header = "| group | runs | pass | target calls | target errors | all errors | rejected | exited | repaired | late calls | late errors | missed target | off-schema | mean input tok | mean cache read tok | mean cache write tok | mean output tok | mean requests | tools bytes |";
+  const rule = "|" + " --- |".repeat(19);
   const lines = Object.values(rows).map(
     (s) =>
-      `| ${[s.group, s.runs, s.pass, s.targetCalls, s.targetErrors, s.allErrors, s.rejectedCalls, s.exitedCalls, s.lateCalls, s.lateErrors, s.missedTarget, s.offSchema, s.meanInputTokens, s.meanCacheReadTokens, s.meanCacheWriteTokens, s.meanOutputTokens, s.meanRequests, s.toolsBytes].join(" | ")} |`,
+      `| ${[s.group, s.runs, s.pass, s.targetCalls, s.targetErrors, s.allErrors, s.rejectedCalls, s.exitedCalls, s.repairedCalls, s.lateCalls, s.lateErrors, s.missedTarget, s.offSchema, s.meanInputTokens, s.meanCacheReadTokens, s.meanCacheWriteTokens, s.meanOutputTokens, s.meanRequests, s.toolsBytes].map((cell) => cell ?? "unknown").join(" | ")} |`,
   );
   return [header, rule, ...lines].join("\n");
 }
@@ -1750,13 +1923,7 @@ async function probeOnce(body: Record<string, unknown>, model: string, prompt: s
         return { name: String(p.toolName), input };
       });
     const text = content.filter((p) => p.type === "text").map((p) => String(p.text)).join("");
-    const input = json.usage?.inputTokens;
-    const output = json.usage?.outputTokens;
-    return {
-      calls,
-      text,
-      usage: { input: Number(typeof input === "number" ? input : input?.total), cacheRead: 0, cacheWrite: 0, output: Number(typeof output === "number" ? output : output?.total) },
-    };
+    return { calls, text, usage: usageOf(json.usage) };
   }
 }
 
@@ -1851,7 +2018,7 @@ async function main(): Promise<void> {
               writeFileSync(file, JSON.stringify(result, null, 2));
               const calls = result.calls.map((c) => c.name + (c.error ? "!" : "")).join(",");
               console.log(
-                `${result.pass ? "PASS" : "FAIL"} ${arm.name.padEnd(9)} ${model.padEnd(28)} ${task.id.padEnd(18)} t${trial} in=${result.inputTokens} calls=${calls} ${result.pass ? "" : result.reason}`,
+                `${result.pass ? "PASS" : "FAIL"} ${arm.name.padEnd(9)} ${model.padEnd(28)} ${task.id.padEnd(18)} t${trial} in=${result.inputTokens ?? "unknown"} calls=${calls} ${result.pass ? "" : result.reason}`,
               );
               return result;
             });
@@ -1931,15 +2098,18 @@ async function main(): Promise<void> {
             });
     const results = await pool(jobs, Number(arg("concurrency", "8")));
     writeFileSync(join(outDir, "probe-results.json"), JSON.stringify(results, null, 2));
-    const tally: Record<string, { pass: number; runs: number; input: number }> = {};
+    const tally: Record<string, { pass: number; runs: number; inputs: Array<number | null> }> = {};
     for (const r of results as Array<any>) {
       const key = `${r.arm} ${r.model}`;
-      tally[key] ??= { pass: 0, runs: 0, input: 0 };
+      tally[key] ??= { pass: 0, runs: 0, inputs: [] };
       tally[key].runs++;
       if (r.pass) tally[key].pass++;
-      tally[key].input += r.usage?.input ?? 0;
+      tally[key].inputs.push(r.usage?.input ?? null);
     }
-    for (const [key, t] of Object.entries(tally).sort()) console.log(`${key}: ${t.pass}/${t.runs} pass, mean input ${Math.round(t.input / t.runs)}`);
+    for (const [key, t] of Object.entries(tally).sort()) {
+      const input = sumOrUnknown(t.inputs);
+      console.log(`${key}: ${t.pass}/${t.runs} pass, mean input ${input === null ? "unknown" : Math.round(input / t.runs)}`);
+    }
     return;
   }
 

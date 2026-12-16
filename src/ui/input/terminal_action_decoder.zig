@@ -27,6 +27,12 @@ pub const Decoder = struct {
         return self.stage != 0;
     }
 
+    /// Whether the unfinished sequence is the start of a bracketed paste's
+    /// start marker.
+    pub fn pendingMayStartPaste(self: *const Decoder) bool {
+        return escape_parser.startsPasteStartMarker(self.stage, self.param, self.param2);
+    }
+
     /// Decodes one byte the terminal sent. The result carries the chord the
     /// byte names, next to its unchanged event.
     pub fn feed(
@@ -80,15 +86,18 @@ pub const Decoder = struct {
                 .report_end => {
                     debug_trace.logf("input", "discard pending mouse report reason=report_end", .{});
                     self.finishEscape();
+                    ingress.discarded = .all;
                 },
                 .bound => {
                     debug_trace.logf("input", "discard pending mouse report reason=bound", .{});
                     self.finishEscape();
+                    ingress.discarded = .all;
                 },
                 .restart => {
                     debug_trace.logf("input", "discard pending mouse report reason=restart", .{});
                     self.started_ms = context.now_ms;
                     self.cancel_pending = context.cancel_pending;
+                    ingress.discarded = .before_byte;
                 },
             }
             return ingress;
@@ -110,6 +119,7 @@ pub const Decoder = struct {
             if (byte == 0x1b and !escape_parser.isLegacyX10PayloadStage(prior_stage)) {
                 self.started_ms = context.now_ms;
                 self.cancel_pending = context.cancel_pending;
+                ingress.discarded = .before_byte;
                 return ingress;
             }
 
@@ -177,12 +187,14 @@ pub const Decoder = struct {
         if (escape_parser.isControlSequenceDiscardStage(self.stage)) {
             debug_trace.logf("input", "discard pending control sequence reason=quiet_expiry", .{});
             self.reset();
+            ingress.discarded = .all;
             return ingress;
         }
 
         if (escape_parser.isMouseReportDiscardStage(self.stage)) {
             debug_trace.logf("input", "discard pending mouse report reason=quiet_expiry", .{});
             self.reset();
+            ingress.discarded = .all;
             return ingress;
         }
 
@@ -196,6 +208,7 @@ pub const Decoder = struct {
             if (self.stage == 0) {
                 debug_trace.logf("input", "discard pending mouse report reason=bound", .{});
                 self.started_ms = 0;
+                ingress.discarded = .all;
             } else {
                 self.started_ms = now_ms;
             }
@@ -205,6 +218,7 @@ pub const Decoder = struct {
         if (!escape_parser.isBareEscapeStage(self.stage)) {
             debug_trace.logf("input", "discard pending control sequence reason=quiet_expiry", .{});
             self.reset();
+            ingress.discarded = .all;
             return ingress;
         }
 
@@ -397,6 +411,59 @@ test "incomplete CSI expires without producing Escape" {
     const ingress = decoder.flush(31, 30, false);
     try std.testing.expect(ingress.event == null);
     try std.testing.expect(!decoder.hasPending());
+}
+
+test "the decoder says which bytes it dropped with no event, so a caller can count them" {
+    var decoder = Decoder{};
+    const context: input_action.TerminalDecodeContext = .{
+        .now_ms = 1,
+        .paste_active = false,
+        .cancel_pending = false,
+    };
+
+    // A second Esc drops the first and starts a new sequence.
+    try std.testing.expectEqual(input_action.TerminalInputIngress.Discarded.none, decoder.feed(0x1b, context).discarded);
+    const restarted = decoder.feed(0x1b, context);
+    try std.testing.expect(restarted.event == null);
+    try std.testing.expectEqual(input_action.TerminalInputIngress.Discarded.before_byte, restarted.discarded);
+    try std.testing.expect(decoder.hasPending());
+
+    // A sequence its timeout cut short is dropped whole.
+    for ("[12") |byte| try std.testing.expectEqual(input_action.TerminalInputIngress.Discarded.none, decoder.feed(byte, context).discarded);
+    const expired = decoder.flush(31, 30, false);
+    try std.testing.expect(expired.event == null);
+    try std.testing.expectEqual(input_action.TerminalInputIngress.Discarded.all, expired.discarded);
+
+    // An Esc the timeout ends is a key, not a drop.
+    _ = decoder.feed(0x1b, context);
+    const escape = decoder.flush(31, 30, false);
+    try std.testing.expectEqual(input_action.Action.escape, escape.event.?.action.action);
+    try std.testing.expectEqual(input_action.TerminalInputIngress.Discarded.none, escape.discarded);
+}
+
+test "the decoder says when its unfinished sequence is the start of a paste's start marker, and only then" {
+    const context: input_action.TerminalDecodeContext = .{
+        .now_ms = 1,
+        .paste_active = false,
+        .cancel_pending = false,
+    };
+    var decoder = Decoder{};
+    try std.testing.expect(!decoder.pendingMayStartPaste());
+    for ("\x1b[200") |byte| {
+        _ = decoder.feed(byte, context);
+        try std.testing.expect(decoder.pendingMayStartPaste());
+    }
+    try std.testing.expectEqual(input_action.Action.paste_start, decoder.feed('~', context).event.?.action.action);
+    try std.testing.expect(!decoder.pendingMayStartPaste());
+
+    // Other sequences, finished or not, start no start marker.
+    for ([_][]const u8{ "\x1b[201", "\x1b[3", "\x1b[02", "\x1b[2000", "\x1b[20;", "\x1bO", "\x1b[<", "\x1b\x1b", "\x1b\x1b[" }) |bytes| {
+        errdefer std.log.err("bytes={f}", .{std.ascii.hexEscape(bytes, .lower)});
+        decoder.reset();
+        for (bytes) |byte| _ = decoder.feed(byte, context);
+        try std.testing.expect(decoder.hasPending());
+        try std.testing.expect(!decoder.pendingMayStartPaste());
+    }
 }
 
 test "legacy Alt+m is the Alt chord with its unchanged ignored event, and a doubled Escape names none" {

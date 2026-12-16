@@ -39,6 +39,7 @@ import { terminalModeWithoutPendin } from "./terminal-mode";
 import {
   buildObservedCommand,
   buildTmuxLaunchCommand,
+  droppedPath,
   FAKE_GATEWAY_MODEL,
   fakeGatewayFinalText,
   fakeGatewayToolCall,
@@ -103,6 +104,8 @@ const TMUX_DEFAULT_TEST_SWITCHES = new Set<string>([
 ]);
 const UNIT_ONLY_TEST_ENV_KEYS = new Set<string>([
   "FX_TEST_AI_GATEWAY_API_KEY",
+  "FX_TEST_DECISION_RUNS",
+  "FX_TEST_DECISION_SEED",
   "FX_TEST_DOCTOR_BEARER_UNSET",
   "FX_TEST_HDR_MOD_UNSET",
   "FX_TEST_HDR_SETTINGS_UNSET",
@@ -358,6 +361,164 @@ tmuxTest("killLiveTmuxSessions goes on past a tmux kill-session that blocks", as
   }
 }, 30_000);
 
+// A test's own kill() whose kill-session blocks throws past its limit without
+// ending the session, so the session stays live: the same kill() again ends
+// it, and so does the end-of-run hook, each with its launch script (FXC-4602).
+tmuxTest("a direct kill whose tmux kill-session blocks leaves the session to a later kill and the end-of-run hook", async () => {
+  const socketName = `fx-direct-block-${process.pid}-${Date.now().toString(36)}`;
+  let retried: TmuxSession | undefined;
+  let hooked: TmuxSession | undefined;
+  const realRuns = new Map<TmuxSession, TmuxSession["run"]>();
+  const blockFirstKillSession = (session: TmuxSession) => {
+    const run = session["run"].bind(session);
+    realRuns.set(session, run);
+    let blocked = false;
+    session["run"] = ((args: string[], options: ExecFileSyncOptions) => {
+      if (args[0] === "kill-session" && !blocked) {
+        blocked = true;
+        return execFileSync("sleep", ["8"], { ...options, stdio: "pipe" });
+      }
+      return run(args, options);
+    }) as typeof run;
+  };
+  try {
+    retried = await TmuxSession.create({ cmd: "sleep 30", startupWaitMs: 0, socketName });
+    hooked = await TmuxSession.create({ cmd: "sleep 30", startupWaitMs: 0, socketName });
+    for (const session of [retried, hooked]) {
+      blockFirstKillSession(session);
+      const failed = await session.kill().then(() => "resolved", (error: unknown) => String(error));
+      expect(failed).toContain(`tmux kill-session for ${session.name} did not end within`);
+      expect(session.isAlive()).toBe(true);
+      expect(existsSync(session["launchScriptPath"])).toBe(true);
+    }
+
+    await retried.kill();
+    expect(retried.isAlive()).toBe(false);
+    expect(existsSync(retried["launchScriptPath"])).toBe(false);
+
+    await killLiveTmuxSessions();
+    expect(hooked.isAlive()).toBe(false);
+    expect(existsSync(hooked["launchScriptPath"])).toBe(false);
+  } finally {
+    for (const [session, run] of realRuns) session["run"] = run;
+    await stopSessionsAndServer(socketName, retried, hooked);
+  }
+}, 30_000);
+
+// The end-of-run hook's fallback for a kill that failed removes every file the
+// session made, its exit status too, as kill() does (FXC-4602).
+tmuxTest("killLiveTmuxSessions removes the exit status file of a session whose kill failed", async () => {
+  const socketName = `fx-run-end-status-${process.pid}-${Date.now().toString(36)}`;
+  let ended: TmuxSession | undefined;
+  try {
+    ended = await TmuxSession.create({ cmd: "sh -c 'exit 3'", startupWaitMs: 0, socketName });
+    expect(await ended.waitForSessionEnd()).toBe(true);
+    const files = [ended["launchScriptPath"], ended["exitStatusPath"]];
+    expect(files.filter((path) => !existsSync(path))).toEqual([]);
+    ended.killAtRunEnd = async () => {
+      throw new Error("planted run-end kill failure");
+    };
+    const stopped = await killLiveTmuxSessions().then(() => null, (error: unknown) => error);
+    expect(String((stopped as AggregateError).errors)).toContain("planted run-end kill failure");
+    expect(files.filter((path) => existsSync(path))).toEqual([]);
+  } finally {
+    if (ended) Reflect.deleteProperty(ended, "killAtRunEnd");
+    await stopSessionsAndServer(socketName, ended);
+  }
+});
+
+// The end-of-run hook lists each server once, and a list-sessions that blocks
+// is killed past its own limit and says nothing about the server's sessions,
+// so the hook still kills each of them, in about one limit (FXC-4602).
+tmuxTest("killLiveTmuxSessions still kills every session of a server whose list-sessions blocks", async () => {
+  const socketName = `fx-run-end-list-block-${process.pid}-${Date.now().toString(36)}`;
+  let first: TmuxSession | undefined;
+  let second: TmuxSession | undefined;
+  let realRun: TmuxSession["run"] | undefined;
+  try {
+    first = await TmuxSession.create({ cmd: "sleep 30", startupWaitMs: 0, socketName });
+    second = await TmuxSession.create({ cmd: "sleep 30", startupWaitMs: 0, socketName });
+    const scripts = [first["launchScriptPath"], second["launchScriptPath"]];
+    const run = (realRun = first["run"].bind(first));
+    let lists = 0;
+    first["run"] = ((args: string[], options: ExecFileSyncOptions) => {
+      if (args[0] === "list-sessions") {
+        lists += 1;
+        return execFileSync("sleep", ["8"], { ...options, stdio: "pipe" });
+      }
+      return run(args, options);
+    }) as typeof run;
+    const started = Date.now();
+    await killLiveTmuxSessions();
+    const elapsed = Date.now() - started;
+    expect(lists).toBe(1);
+    expect(elapsed).toBeLessThan(6_000);
+    expect(first.isAlive()).toBe(false);
+    expect(second.isAlive()).toBe(false);
+    expect(scripts.filter((path) => existsSync(path))).toEqual([]);
+  } finally {
+    if (first && realRun) first["run"] = realRun;
+    await stopSessionsAndServer(socketName, first, second);
+  }
+}, 30_000);
+
+// When TmuxSession.create fails to start the session, each tmux call of its
+// cleanup, the set-option that restores the server's history limit and both
+// kill-session calls, has the same time limit as a kill's, so a tmux that
+// blocks cannot hang the test process (FXC-4602, FXC-4680). Bun's
+// execFileSync keeps the PATH it started with, so a child Bun process starts
+// with a fake tmux first on its PATH: it fails the session's start, blocks on
+// every other set-option and kill-session, and runs the rest with the real
+// tmux.
+tmuxTest("TmuxSession.create's cleanup goes on past tmux cleanup calls that block", async () => {
+  const realTmux = Bun.which("tmux");
+  expect(realTmux).not.toBeNull();
+  const dir = mkdtempSync(join(tmpdir(), "fx-create-block-"));
+  const socketName = `fx-create-block-${process.pid}-${Date.now().toString(36)}`;
+  try {
+    const fakeTmux = join(dir, "tmux");
+    writeFileSync(
+      fakeTmux,
+      [
+        "#!/bin/sh",
+        'case " $* " in',
+        '  *" new-session "*" -x "*) exit 1 ;;',
+        '  *" set-option "*|*" kill-session "*) exec sleep 30 ;;',
+        "esac",
+        `exec ${shellQuote(realTmux!)} "$@"`,
+        "",
+      ].join("\n"),
+      { mode: 0o755 },
+    );
+    const script = join(dir, "create.ts");
+    writeFileSync(
+      script,
+      [
+        `import { TmuxSession } from ${JSON.stringify(pathToFileURL(join(import.meta.dir, "tmux-helpers.ts")).href)};`,
+        "const started = Date.now();",
+        `const failed = await TmuxSession.create({ cmd: "sleep 30", startupWaitMs: 0, minimumHistoryLines: 100, socketName: ${JSON.stringify(socketName)} }).then(() => false, () => true);`,
+        "console.log(JSON.stringify({ failed, elapsed: Date.now() - started }));",
+        "",
+      ].join("\n"),
+    );
+    const child = spawnSync(process.execPath, [script], {
+      encoding: "utf8",
+      env: { ...process.env, PATH: `${dir}:${process.env.PATH ?? "/usr/bin:/bin"}` },
+      timeout: 20_000,
+      killSignal: "SIGKILL",
+    });
+    expect(child.error, child.stderr).toBeUndefined();
+    const result = JSON.parse(child.stdout.trim().split("\n").at(-1) ?? "null");
+    expect(result.failed).toBe(true);
+    expect(result.elapsed).toBeLessThan(10_000);
+  } finally {
+    try {
+      tmux(["kill-server"], { stdio: "pipe", server: socketName });
+    } catch {}
+    rmSync(dir, { recursive: true, force: true });
+  }
+}, 30_000);
+
 // A tmux error from list-sessions other than "no server" says nothing about the
 // server's sessions, so the end-of-run hook closes each one as kill() does.
 // Bun's execFileSync keeps the PATH it started with, so the fake tmux is the
@@ -417,9 +578,7 @@ tmuxTest("killLiveTmuxSessions only removes the files of sessions whose server i
     expect(files.filter((path) => existsSync(path))).toEqual([]);
   } finally {
     if (session && realRun) session["run"] = realRun;
-    try {
-      tmux(["kill-server"], { stdio: "pipe", server: socketName });
-    } catch {}
+    await stopSessionsAndServer(socketName, session);
   }
 });
 
@@ -457,10 +616,6 @@ tmuxTest("every wait on an ended session names its exit status and the last 2000
   const dir = mkdtempSync(join(tmpdir(), "fx-ended-note-"));
   const stderrPath = join(dir, "stderr.log");
   const payload = join(dir, "payload");
-  // 3000 bytes of three-byte characters and an 11-byte end, so the last 2000
-  // bytes start on a character: 663 of them, then the end. A cut by
-  // characters would keep all 1000 of them.
-  writeFileSync(payload, "€".repeat(1000) + "X_TAIL_END\n");
   const expectedTail = "€".repeat(663) + "X_TAIL_END\n";
   const waits: Record<string, (session: TmuxSession) => Promise<unknown>> = {
     waitForPane: (session) => session.waitForPane(() => false, 200),
@@ -470,6 +625,10 @@ tmuxTest("every wait on an ended session names its exit status and the last 2000
     waitForCursor: (session) => session.waitForCursor(() => false, 200),
   };
   try {
+    // 3000 bytes of three-byte characters and an 11-byte end, so the last 2000
+    // bytes start on a character: 663 of them, then the end. A cut by
+    // characters would keep all 1000 of them.
+    writeFileSync(payload, "€".repeat(1000) + "X_TAIL_END\n");
     for (const [name, wait] of Object.entries(waits)) {
       writeFileSync(stderrPath, "");
       const session = await TmuxSession.create({
@@ -742,36 +901,86 @@ tmuxTest("the launched process PID skips the wrapper shell when the temp folder'
   // the pane's shell runs that wrapper as its child.
   const dir = mkdtempSync(join(tmpdir(), "fx-pane-it's-"));
   const stderrPath = join(dir, "stderr.log");
-  writeFileSync(stderrPath, "");
-  const savedTmpdir = process.env.TMPDIR;
-  process.env.TMPDIR = dir;
   let session: TmuxSession | undefined;
+  // The folder goes on every path after it is made, also when the write or
+  // the create throws.
   try {
-    session = await TmuxSession.create({ cmd: "sleep 30", startupWaitMs: 200, isolated: true, stderrPath });
-  } finally {
-    if (savedTmpdir === undefined) delete process.env.TMPDIR;
-    else process.env.TMPDIR = savedTmpdir;
-  }
-  try {
-    // The watcher starts the command just after the pane starts.
-    let pid = 0;
-    const deadline = Date.now() + 5_000;
-    while (pid === 0) {
-      try {
-        pid = session.processPid();
-      } catch (err) {
-        if (Date.now() > deadline) throw err;
-        await Bun.sleep(25);
-      }
-    }
-    const name = execFileSync("ps", ["-o", "comm=", "-p", String(pid)], { encoding: "utf8", timeout: 10_000 }).trim();
-    expect(name.split("/").at(-1)).toBe("sleep");
-  } finally {
+    writeFileSync(stderrPath, "");
+    const savedTmpdir = process.env.TMPDIR;
+    process.env.TMPDIR = dir;
     try {
-      await session.kill();
+      session = await TmuxSession.create({ cmd: "sleep 30", startupWaitMs: 200, isolated: true, stderrPath });
     } finally {
-      rmSync(dir, { recursive: true, force: true });
+      if (savedTmpdir === undefined) delete process.env.TMPDIR;
+      else process.env.TMPDIR = savedTmpdir;
     }
+    try {
+      // The watcher starts the command just after the pane starts.
+      let pid = 0;
+      const deadline = Date.now() + 5_000;
+      while (pid === 0) {
+        try {
+          pid = session.processPid();
+        } catch (err) {
+          if (Date.now() > deadline) throw err;
+          await Bun.sleep(25);
+        }
+      }
+      const name = execFileSync("ps", ["-o", "comm=", "-p", String(pid)], { encoding: "utf8", timeout: 10_000 }).trim();
+      expect(name.split("/").at(-1)).toBe("sleep");
+    } finally {
+      await session?.kill();
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+tmuxTest("the launched process PID skips a child pane shell when the temp folder's name holds a single quote", async () => {
+  // The child pane shell's own child gets the wrapper as an argument, so it
+  // names the exit status file quoted twice, `'\''` inside `'\''`: neither the
+  // path nor its single quoting (FXC-4622).
+  const dir = mkdtempSync(join(tmpdir(), "fx-pane-it's-"));
+  let session: TmuxSession | undefined;
+  // The folder goes on every path after it is made, also when the write or
+  // the create throws.
+  try {
+    const shell = join(dir, "child-shell");
+    writeFileSync(shell, '#!/bin/sh\n/bin/sh -c "$2"\nexit $?\n', { mode: 0o755 });
+    const savedShell = process.env.SHELL;
+    const savedTmpdir = process.env.TMPDIR;
+    process.env.SHELL = shell;
+    process.env.TMPDIR = dir;
+    try {
+      session = await TmuxSession.create({ cmd: "sleep 30", startupWaitMs: 200, isolated: true });
+    } finally {
+      if (savedShell === undefined) delete process.env.SHELL;
+      else process.env.SHELL = savedShell;
+      if (savedTmpdir === undefined) delete process.env.TMPDIR;
+      else process.env.TMPDIR = savedTmpdir;
+    }
+    try {
+      // The watcher starts the command just after the pane starts.
+      const started = session;
+      let pid = 0;
+      let lastError: unknown;
+      const found = await waitForCondition(() => {
+        try {
+          pid = started.processPid();
+          return true;
+        } catch (err) {
+          lastError = err;
+          return false;
+        }
+      }, 5_000);
+      if (!found) throw lastError;
+      const name = execFileSync("ps", ["-o", "comm=", "-p", String(pid)], { encoding: "utf8", timeout: 10_000 }).trim();
+      expect(name.split("/").at(-1)).toBe("sleep");
+    } finally {
+      await session?.kill();
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
   }
 });
 
@@ -799,21 +1008,21 @@ tmuxTest("a test that times out does not leave its tmux server or pane process a
   const socketName = `fx-timeout-${process.pid}-${Date.now().toString(36)}`;
   const report = join(dir, "report.json");
   const helperUrl = pathToFileURL(join(import.meta.dir, "tmux-helpers.ts")).href;
-  writeFileSync(
-    join(dir, "timed-out.test.ts"),
-    [
-      `import { writeFileSync } from "node:fs";`,
-      `import { test } from "bun:test";`,
-      `import { TmuxSession } from ${JSON.stringify(helperUrl)};`,
-      `test("body keeps waiting after its timeout", async () => {`,
-      `  const session = await TmuxSession.create({ cmd: "sleep 60", startupWaitMs: 300, socketName: ${JSON.stringify(socketName)} });`,
-      `  writeFileSync(${JSON.stringify(report)}, JSON.stringify({ name: session.name, pane: session.processPid() }));`,
-      `  await session.waitForPane(() => false, 30_000);`,
-      `}, 3_000);`,
-      `test("a later test ends the file", () => {});`,
-    ].join("\n"),
-  );
   try {
+    writeFileSync(
+      join(dir, "timed-out.test.ts"),
+      [
+        `import { writeFileSync } from "node:fs";`,
+        `import { test } from "bun:test";`,
+        `import { TmuxSession } from ${JSON.stringify(helperUrl)};`,
+        `test("body keeps waiting after its timeout", async () => {`,
+        `  const session = await TmuxSession.create({ cmd: "sleep 60", startupWaitMs: 300, socketName: ${JSON.stringify(socketName)} });`,
+        `  writeFileSync(${JSON.stringify(report)}, JSON.stringify({ name: session.name, pane: session.processPid() }));`,
+        `  await session.waitForPane(() => false, 30_000);`,
+        `}, 3_000);`,
+        `test("a later test ends the file", () => {});`,
+      ].join("\n"),
+    );
     // The child fails by design: its first test times out. Only its leftovers matter.
     spawnSync(process.execPath, ["test", join(dir, "timed-out.test.ts")], {
       cwd: import.meta.dir,
@@ -909,10 +1118,10 @@ test("observed command restores its requested cwd after inheriting a deleted dir
   const dead = join(root, "dead");
   const live = join(root, "live's cwd");
   const status = join(root, "exit-status");
-  mkdirSync(dead);
-  mkdirSync(live);
 
   try {
+    mkdirSync(dead);
+    mkdirSync(live);
     const observed = buildObservedCommand(
       "/bin/pwd -P",
       undefined,
@@ -1510,11 +1719,11 @@ tmuxFxTest("a shell's FX_SYNC_UPDATES never turns off a test fx's synchronized u
   const home = join(root, "home");
   const workspace = join(root, "workspace");
   const tape = join(root, "fx.fxtape");
-  mkdirSync(join(home, ".fx"), { recursive: true });
-  mkdirSync(workspace);
   const original = process.env.FX_SYNC_UPDATES;
   let session: TmuxSession | undefined;
   try {
+    mkdirSync(join(home, ".fx"), { recursive: true });
+    mkdirSync(workspace);
     process.env.FX_SYNC_UPDATES = "0";
     // TmuxSession starts a server through fxChildEnv, which drops the name,
     // so the test starts its server first, from this shell's environment, as
@@ -1633,16 +1842,16 @@ tmuxTest("waitForReplyAndTurnEnd waits for the turn's end, not only the reply's 
   const root = mkdtempSync(join(tmpdir(), "fx-tmux-reply-turn-end-"));
   const releasePath = join(root, "release");
   const scriptPath = join(root, "pane.sh");
-  writeFileSync(scriptPath, [
-    "printf 'REPLY_TEXT_DONE\\nGenerating (1s)\\n'",
-    `while [ ! -e '${releasePath}' ]; do sleep 0.05; done`,
-    "clear",
-    "printf 'REPLY_TEXT_DONE\\n'",
-    "sleep 60",
-    "",
-  ].join("\n"));
   let session: TmuxSession | undefined;
   try {
+    writeFileSync(scriptPath, [
+      "printf 'REPLY_TEXT_DONE\\nGenerating (1s)\\n'",
+      `while [ ! -e '${releasePath}' ]; do sleep 0.05; done`,
+      "clear",
+      "printf 'REPLY_TEXT_DONE\\n'",
+      "sleep 60",
+      "",
+    ].join("\n"));
     session = await TmuxSession.create({ cmd: `/bin/sh ${scriptPath}`, startupWaitMs: 0 });
     await session.waitForPane(
       (pane) => pane.includes("REPLY_TEXT_DONE") && pane.includes("Generating ("),
@@ -1713,9 +1922,6 @@ tmuxTest("a tmux server the harness starts ignores the developer's tmux config",
   const referenceSocket = `${socketName}-ref`;
   const home = mkdtempSync(join(tmpdir(), "fx-tmux-hostile-home-"));
   const hostileConfig = "set -g base-index 1\nset -g pane-base-index 1\nset -g remain-on-exit-format 'HOSTILE'\n";
-  writeFileSync(join(home, ".tmux.conf"), hostileConfig);
-  mkdirSync(join(home, ".config", "tmux"), { recursive: true });
-  writeFileSync(join(home, ".config", "tmux", "tmux.conf"), hostileConfig);
   const savedHome = process.env.HOME;
   const savedConfigHome = process.env.XDG_CONFIG_HOME;
   const serverState = (socket: string, sessionName: string) => {
@@ -1727,6 +1933,9 @@ tmuxTest("a tmux server the harness starts ignores the developer's tmux config",
   };
   let session: TmuxSession | undefined;
   try {
+    writeFileSync(join(home, ".tmux.conf"), hostileConfig);
+    mkdirSync(join(home, ".config", "tmux"), { recursive: true });
+    writeFileSync(join(home, ".config", "tmux", "tmux.conf"), hostileConfig);
     process.env.HOME = home;
     process.env.XDG_CONFIG_HOME = join(home, ".config");
     try {
@@ -1995,7 +2204,6 @@ test("FXC-1250: turnSettled is false for every live turn row and true once settl
     "• Loading skills (3s)\n\n┃",
     "  Refreshing sign-in (12s)\n\n┃",
     "• Working (1m5s)\n\n┃",
-    "• Loading models (0s)\n\n┃",
   ];
   for (const pane of unsettledPanes) {
     expect({ pane, settled: turnSettled(pane) }).toEqual({ pane, settled: false });
@@ -2673,6 +2881,11 @@ test("shellQuote reaches /bin/sh unchanged for spaces, quotes, and expansions", 
   expect(printed).toBe(hostile);
 });
 
+test("droppedPath puts a backslash before each space, quote, and backslash, and leaves the rest", () => {
+  expect(droppedPath("/Users/example/shot.png")).toBe("/Users/example/shot.png");
+  expect(droppedPath(`/tmp/a\\b c'd"e/shot (1).png`)).toBe(`/tmp/a\\\\b\\ c\\'d\\"e/shot\\ (1).png`);
+});
+
 tmuxTest("TmuxSession.create launches its default cmd exactly as shellQuote(FX_BIN)", async () => {
   const socketName = `fx-default-cmd-${process.pid}-${Date.now().toString(36)}`;
   const home = mkdtempSync(join(tmpdir(), "fx-default-cmd-home-"));
@@ -2973,10 +3186,10 @@ test("each fx-spawn door and runFx refuse a copy of process.env before they star
   const dir = mkdtempSync(join(tmpdir(), "fx-door-copy-"));
   const bin = join(dir, "fx");
   const ran = join(dir, "ran");
-  writeFileSync(bin, `#!/bin/sh\ntouch ${shellQuote(ran)}\n`, { mode: 0o755 });
   const copy = { ...process.env };
   const refused = (door: string) => `${door} env is a copy of process.env: it carries FX_TEST_RUNNER_CANARY.`;
   try {
+    writeFileSync(bin, `#!/bin/sh\ntouch ${shellQuote(ran)}\n`, { mode: 0o755 });
     expect(() => spawnFx(["--version"], { bin, env: copy })).toThrow(refused("spawnFx"));
     expect(() => spawnFxSync(["--version"], { bin, env: copy })).toThrow(refused("spawnFxSync"));
     expect(() => execFxSync(["--version"], { bin, env: copy })).toThrow(refused("execFxSync"));
@@ -3054,22 +3267,21 @@ tmuxTest("TmuxSession.create launches with a 124-variable workflow_dispatch envi
   bigEnv.GITHUB_EVENT_NAME = "workflow_dispatch";
 
   const secret = "large-env-credential-sentinel";
-  writeFileSync(
-    probePath,
-    `await Bun.write(${JSON.stringify(resultPath)}, JSON.stringify({\n` +
-      `  HOME: process.env.HOME ?? null,\n` +
-      `  AI_GATEWAY_API_KEY: process.env.AI_GATEWAY_API_KEY ?? null,\n` +
-      `  RUNNER_VAR_119: process.env.RUNNER_VAR_119 ?? null,\n` +
-      `  GITHUB_EVENT_NAME: process.env.GITHUB_EVENT_NAME ?? null,\n` +
-      `  FX_TEST_GREP_RELEASE: process.env.FX_TEST_GREP_RELEASE ?? null,\n` +
-      `}));\nawait Bun.sleep(5_000);\n`,
-  );
-
   const socketName = `fx-large-env-${process.pid}-${Date.now().toString(36)}`;
   let session: TmuxSession | undefined;
   let launchScriptPath = "";
   let exitStatusPath = "";
   try {
+    writeFileSync(
+      probePath,
+      `await Bun.write(${JSON.stringify(resultPath)}, JSON.stringify({\n` +
+        `  HOME: process.env.HOME ?? null,\n` +
+        `  AI_GATEWAY_API_KEY: process.env.AI_GATEWAY_API_KEY ?? null,\n` +
+        `  RUNNER_VAR_119: process.env.RUNNER_VAR_119 ?? null,\n` +
+        `  GITHUB_EVENT_NAME: process.env.GITHUB_EVENT_NAME ?? null,\n` +
+        `  FX_TEST_GREP_RELEASE: process.env.FX_TEST_GREP_RELEASE ?? null,\n` +
+        `}));\nawait Bun.sleep(5_000);\n`,
+    );
     // A stale hold value in the runner's environment, which the pane must
     // not get: the launch unsets every listed name that the test does not set.
     const previousGrepRelease = process.env.FX_TEST_GREP_RELEASE;
@@ -3790,6 +4002,474 @@ test("no file under tests/ or benchmarks/ runs tmux except through tmux-helpers.
   // It reads every source file under tests/ and benchmarks/, which on a
   // loaded runner can pass Bun's 5 s default (FXC-4159).
 }, 30_000);
+
+// The cleanup rule of this file (R3.9, FXC-4436, FXC-4601, FXC-4675,
+// FXC-4715): once a test makes a folder with mkdtempSync, it writes no file,
+// starts no process, session, or gateway before the try whose finally removes
+// the folder, outside a catch there; and it kills each session it makes in a
+// finally after that line, outside a catch there, with kill() or
+// stopSessionsAndServer, so the session's launch script goes with it, not only
+// its server. The scan reads the source as text, each test from its first line
+// to the line that closes it. It skips a line that starts a comment or a
+// string, such as a line of a test file that a test writes, and checks the
+// statements beside mkdtempSync and inside a try, if, or loop there, not the
+// body of a function the test defines there. A test may be indented, as one
+// in a loop is; it ends at the first closing line at its own indentation. A
+// session made another way, such as one pushed straight onto a list, is left
+// to review.
+const TEST_START = /^\s*(?:tmuxTest|tmuxFxTest|test)[.(]/;
+const TEST_END = /^\s*(?:\}(?:, \w+)?)?\);$/;
+const SETUP_CALL =
+  /\b(?:writeFileSync|appendFileSync|mkdirSync|symlinkSync|copyFileSync|cpSync|renameSync|chmodSync|spawnSync|execFileSync|execSync|TmuxSession\.create|start\w*Gateway|tmux|Bun\.write)\(/;
+// A block whose lines run in line with the code around it, as the body of a
+// function defined there does not.
+const INLINE_BLOCK =
+  /^\s*(?:\}\s*)?(?:try|finally|else|catch(?: \(\w+\))?|(?:(?:else )?if|for(?: await)?|while) \(.*\)) \{$/;
+const CLAUSE = /^\s*\} (?:catch(?: \(\w+\))?|finally) \{$/;
+const CATCH_CLAUSE = /^\s*\} catch(?: \(\w+\))? \{/;
+
+function isCode(line: string): boolean {
+  return !/^\s*(?:\/\/|["'`])/.test(line);
+}
+
+function indentOf(line: string): number {
+  return /^\s*/.exec(line)![0].length;
+}
+
+// The line that closes the block the line at `open` starts: the next line
+// that is no deeper than it.
+function blockEnd(lines: string[], open: number, last: number): number {
+  let index = open + 1;
+  while (index <= last && !(lines[index].trim() && indentOf(lines[index]) <= indentOf(lines[open]))) index++;
+  return index;
+}
+
+// The line after the catch clause at `index`: the line after its block, or
+// the next line when the clause closes on its own line.
+function afterCatch(lines: string[], index: number, last: number): number {
+  const clause = lines[index].trim().slice(1);
+  const opened = clause.split("{").length - clause.split("}").length;
+  return opened > 0 ? blockEnd(lines, index, last) : index + 1;
+}
+
+// Every line inside a finally block from `first` to `last`, nested ones too,
+// but not a catch or what is inside it, which runs only when its try throws.
+function finallyLines(lines: string[], first: number, last: number): string[] {
+  const found: string[] = [];
+  for (let index = first; index <= last; ) {
+    if (CATCH_CLAUSE.test(lines[index])) {
+      index = afterCatch(lines, index, last);
+      continue;
+    }
+    if (lines[index].trim() !== "} finally {") {
+      index++;
+      continue;
+    }
+    const end = blockEnd(lines, index, last);
+    for (let at = index + 1; at < end; ) {
+      if (CATCH_CLAUSE.test(lines[at])) {
+        at = afterCatch(lines, at, last);
+        continue;
+      }
+      if (isCode(lines[at])) found.push(lines[at]);
+      at++;
+    }
+    index = end;
+  }
+  return found;
+}
+
+function removesFolder(lines: string[], tryLine: number, last: number, folder: string): boolean {
+  const removal = new RegExp(`\\brmSync\\(${folder}\\b`);
+  for (let clause = blockEnd(lines, tryLine, last); clause <= last && CLAUSE.test(lines[clause]); ) {
+    const end = blockEnd(lines, clause, last);
+    if (lines[clause].includes("finally") && finallyLines(lines, clause, end).some((line) => removal.test(line))) return true;
+    clause = end;
+  }
+  return false;
+}
+
+// Whether the line at `index` runs as part of the block the folder's line is
+// in: each block between them is a try, if, or loop, not a function body.
+function runsInline(lines: string[], folder: number, index: number): boolean {
+  const base = indentOf(lines[folder]);
+  let depth = indentOf(lines[index]);
+  for (let at = index - 1; depth > base && at > folder; at--) {
+    if (!lines[at].trim() || indentOf(lines[at]) >= depth) continue;
+    if (!INLINE_BLOCK.test(lines[at])) return false;
+    depth = indentOf(lines[at]);
+  }
+  return depth === base;
+}
+
+// The setup lines after the folder's line, before the try at its depth whose
+// finally removes the folder, or to the end of its block when none does.
+function setupBeforeTry(lines: string[], folder: number, last: number): number[] {
+  const indent = indentOf(lines[folder]);
+  const name = /(\w+) = .*mkdtempSync\(/.exec(lines[folder])?.[1];
+  const found: number[] = [];
+  for (let index = folder + 1; index <= last; index++) {
+    const line = lines[index];
+    if (line.trim() && indentOf(line) < indent) break;
+    const isTry = indentOf(line) === indent && line.trim() === "try {";
+    if (isTry && name && removesFolder(lines, index, last, name)) break;
+    if (isCode(line) && SETUP_CALL.test(line) && runsInline(lines, folder, index)) found.push(index);
+  }
+  return found;
+}
+
+// A kill counts only in a finally after the line that makes the session, which
+// runs on every path from there.
+function killsSession(lines: string[], made: number, last: number, session: string): boolean {
+  const cleanup = finallyLines(lines, made, last).join("\n");
+  if (new RegExp(`\\b${session}\\??\\.kill\\(|stopSessionsAndServer\\([^)]*\\b${session}\\b`).test(cleanup)) return true;
+  // A session pushed onto a list that the test stops, as with
+  // stopSessionsAndServer(socketName, ...sessions).
+  const code = lines.slice(made, last + 1).filter(isCode).join("\n");
+  for (const [, list] of code.matchAll(new RegExp(`\\b(\\w+)\\.push\\(${session}\\)`, "g"))) {
+    if (new RegExp(`stopSessionsAndServer\\([^)]*\\.\\.\\.${list}\\b`).test(cleanup)) return true;
+  }
+  return false;
+}
+
+// Each gap as "<line>: <test name>: <what>".
+function cleanupGaps(source: string): string[] {
+  const lines = source.split("\n");
+  const gaps: string[] = [];
+  let first = -1;
+  for (let last = 0; last < lines.length; last++) {
+    // A test on one line makes no folder and no session.
+    const oneLine = lines[last].endsWith(");");
+    if (first < 0) {
+      if (TEST_START.test(lines[last]) && !oneLine) first = last;
+      continue;
+    }
+    // A test that closes in a form TEST_END does not know would hide the
+    // next one inside it.
+    if (TEST_START.test(lines[last])) {
+      gaps.push(`${first + 1}: the scan finds no end of this test`);
+      first = oneLine ? -1 : last;
+      continue;
+    }
+    if (!TEST_END.test(lines[last]) || indentOf(lines[last]) !== indentOf(lines[first])) continue;
+    const name = /(["'`])(.*?)\1/.exec(lines.slice(first, first + 2).join("\n"))?.[2] ?? "";
+    const gap = (index: number, what: string) => gaps.push(`${index + 1}: ${name}: ${what}`);
+    for (let index = first; index <= last; index++) {
+      if (!isCode(lines[index])) continue;
+      if (lines[index].includes("mkdtempSync(")) {
+        for (const setup of setupBeforeTry(lines, index, last)) gap(setup, "setup before the try that removes the folder");
+      }
+      const made = /\b(\w+) = await TmuxSession\.create\(/.exec(lines[index]);
+      if (made && !killsSession(lines, index, last, made[1])) gap(index, `${made[1]} is not killed in a finally`);
+    }
+    first = -1;
+  }
+  if (first >= 0) gaps.push(`${first + 1}: the scan finds no end of this test`);
+  return gaps;
+}
+
+// Each planted line is a string on a line of its own, so the scan of this file
+// skips it.
+const plantedTest = (body: string[]) => ['tmuxTest("plant", async () => {', ...body.map((line) => `  ${line}`), "});"].join("\n");
+const plantedFolder = [
+  'const dir = mkdtempSync(join(tmpdir(), "fx-plant-"));',
+];
+const plantedRemoval = [
+  "try {",
+  "} finally {",
+  "  rmSync(dir, { recursive: true, force: true });",
+  "}",
+];
+
+test("the cleanup scan finds setup before a folder's try and a session its test never kills", () => {
+  for (const setup of [
+    'writeFileSync(join(dir, "a"), "");',
+    'mkdirSync(join(dir, "a"));',
+    'execFileSync("git", ["init", dir]);',
+    'sessions.push(await TmuxSession.create({ cmd: "sleep 30", cwd: dir }));',
+    'gateway = startDynamicFakeGateway(() => "");',
+  ]) {
+    expect(cleanupGaps(plantedTest([...plantedFolder, setup, ...plantedRemoval])), setup).toEqual([
+      "3: plant: setup before the try that removes the folder",
+    ]);
+    expect(cleanupGaps(plantedTest([...plantedFolder, "try {", `  ${setup}`, ...plantedRemoval.slice(1)])), setup).toEqual([]);
+  }
+  // The body of a function defined beside the folder, and a line of a file
+  // the test writes, run only when called inside the try.
+  for (const beside of [
+    [
+      "const write = () => {",
+      '  writeFileSync(join(dir, "a"), "");',
+      "};",
+    ],
+    [
+      "const source = [",
+      '  `writeFileSync("a", "");`,',
+      "];",
+    ],
+  ]) {
+    expect(cleanupGaps(plantedTest([...plantedFolder, ...beside, ...plantedRemoval])), beside.join("\n")).toEqual([]);
+  }
+
+  const made = [
+    "try {",
+    '  session = await TmuxSession.create({ cmd: "sleep 30", startupWaitMs: 0, socketName });',
+    "} finally {",
+  ];
+  expect(cleanupGaps(plantedTest([...made, '  tmux(["kill-server"], { stdio: "pipe", server: socketName });', "}"]))).toEqual([
+    "3: plant: session is not killed in a finally",
+  ]);
+  for (const stop of [
+    "await stopSessionsAndServer(socketName, session);",
+    "await session?.kill();",
+  ]) {
+    expect(cleanupGaps(plantedTest([...made, `  ${stop}`, "}"])), stop).toEqual([]);
+  }
+  const listed = [
+    "try {",
+    "  const defaulted = await TmuxSession.create({ startupWaitMs: 0, socketName });",
+    "  sessions.push(defaulted);",
+    "} finally {",
+    "  await stopSessionsAndServer(socketName, ...sessions);",
+    "}",
+  ];
+  expect(cleanupGaps(plantedTest(listed))).toEqual([]);
+
+  const unclosed = [
+    'test("open", () => {',
+    "}",
+    'test("next", () => {});',
+  ];
+  expect(cleanupGaps(unclosed.join("\n"))).toEqual(["1: the scan finds no end of this test"]);
+  expect(cleanupGaps(unclosed.slice(0, 2).join("\n"))).toEqual(["1: the scan finds no end of this test"]);
+  expect(cleanupGaps(unclosed.slice(2).join("\n"))).toEqual([]);
+});
+
+test("the cleanup scan counts only the try whose finally removes the folder", () => {
+  // A try whose finally does not remove the folder, such as one that only
+  // restores TMPDIR, does not protect the setup inside it or after it.
+  const restoring = [
+    "try {",
+    '  writeFileSync(join(dir, "a"), "");',
+    "} finally {",
+    "  process.env.TMPDIR = savedTmpdir;",
+    "}",
+  ];
+  expect(cleanupGaps(plantedTest([...plantedFolder, ...restoring, ...plantedRemoval]))).toEqual([
+    "4: plant: setup before the try that removes the folder",
+  ]);
+  const restored = [
+    "try {",
+    "} finally {",
+    "  process.env.TMPDIR = savedTmpdir;",
+    "}",
+    'writeFileSync(join(dir, "a"), "");',
+  ];
+  expect(cleanupGaps(plantedTest([...plantedFolder, ...restored, ...plantedRemoval]))).toEqual([
+    "7: plant: setup before the try that removes the folder",
+  ]);
+  // A folder that no try removes leaves every setup line unprotected.
+  expect(cleanupGaps(plantedTest([...plantedFolder, 'writeFileSync(join(dir, "a"), "");']))).toEqual([
+    "3: plant: setup before the try that removes the folder",
+  ]);
+  // The removal may sit in a try nested in the finally, after a kill.
+  const nested = [
+    "try {",
+    "} finally {",
+    "  try {",
+    "    await session?.kill();",
+    "  } finally {",
+    "    rmSync(dir, { recursive: true, force: true });",
+    "  }",
+    "}",
+  ];
+  expect(cleanupGaps(plantedTest([...plantedFolder, ...nested]))).toEqual([]);
+});
+
+for (const setup of [
+  'tmux(["new-session", "-d", "-s", "plant"], { server: socketName });',
+  'await Bun.write(join(dir, "a"), "");',
+]) {
+  test(`the cleanup scan finds ${setup.replace(/^await /, "").split("(")[0]}( before the folder's try`, () => {
+    expect(cleanupGaps(plantedTest([...plantedFolder, setup, ...plantedRemoval]))).toEqual([
+      "3: plant: setup before the try that removes the folder",
+    ]);
+    expect(cleanupGaps(plantedTest([...plantedFolder, "try {", `  ${setup}`, ...plantedRemoval.slice(1)]))).toEqual([]);
+  });
+}
+
+test("the cleanup scan counts a kill only in a finally", () => {
+  // A kill on the happy path only, inside the try, leaves the session alive
+  // when the test fails before it.
+  const happyPathKill = [
+    "try {",
+    '  session = await TmuxSession.create({ cmd: "sleep 30", startupWaitMs: 0, socketName });',
+    "  await session.kill();",
+    "} finally {",
+    '  tmux(["kill-server"], { stdio: "pipe", server: socketName });',
+    "}",
+  ];
+  expect(cleanupGaps(plantedTest(happyPathKill))).toEqual(["3: plant: session is not killed in a finally"]);
+  const happyPathStop = [
+    "try {",
+    "  const defaulted = await TmuxSession.create({ startupWaitMs: 0, socketName });",
+    "  sessions.push(defaulted);",
+    "  await stopSessionsAndServer(socketName, ...sessions);",
+    "} finally {",
+    "}",
+  ];
+  expect(cleanupGaps(plantedTest(happyPathStop))).toEqual(["3: plant: defaulted is not killed in a finally"]);
+});
+
+test("the cleanup scan finds setup inside else if and for await blocks before the folder's try", () => {
+  const branches = [
+    "if (first) {",
+    "} else if (second) {",
+    '  writeFileSync(join(dir, "a"), "");',
+    "}",
+  ];
+  expect(cleanupGaps(plantedTest([...plantedFolder, ...branches, ...plantedRemoval]))).toEqual([
+    "5: plant: setup before the try that removes the folder",
+  ]);
+  const looped = [
+    "for await (const line of lines) {",
+    '  writeFileSync(join(dir, "a"), line);',
+    "}",
+  ];
+  expect(cleanupGaps(plantedTest([...plantedFolder, ...looped, ...plantedRemoval]))).toEqual([
+    "4: plant: setup before the try that removes the folder",
+  ]);
+});
+
+test("the cleanup scan counts only a finally after the session is made, and not its catch blocks", () => {
+  // A session made again after the finally that killed the first one has no
+  // finally of its own.
+  const remade = [
+    "try {",
+    '  session = await TmuxSession.create({ cmd: "sleep 30", startupWaitMs: 0, socketName });',
+    "} finally {",
+    "  await session?.kill();",
+    "}",
+    'session = await TmuxSession.create({ cmd: "sleep 30", startupWaitMs: 0, socketName });',
+  ];
+  expect(cleanupGaps(plantedTest(remade))).toEqual(["7: plant: session is not killed in a finally"]);
+  // A catch inside the finally runs only when its try throws.
+  const killedInCatch = [
+    "try {",
+    '  session = await TmuxSession.create({ cmd: "sleep 30", startupWaitMs: 0, socketName });',
+    "} finally {",
+    "  try {",
+    '    tmux(["kill-server"], { stdio: "pipe", server: socketName });',
+    "  } catch {",
+    "    await session?.kill();",
+    "  }",
+    "}",
+  ];
+  expect(cleanupGaps(plantedTest(killedInCatch))).toEqual(["3: plant: session is not killed in a finally"]);
+  const removedInCatch = [
+    "try {",
+    '  writeFileSync(join(dir, "a"), "");',
+    "} finally {",
+    "  try {",
+    "    await session?.kill();",
+    "  } catch (error) {",
+    "    rmSync(dir, { recursive: true, force: true });",
+    "  }",
+    "}",
+  ];
+  expect(cleanupGaps(plantedTest([...plantedFolder, ...removedInCatch]))).toEqual([
+    "4: plant: setup before the try that removes the folder",
+  ]);
+});
+
+test("the cleanup scan skips a catch on one line and a finally inside a catch", () => {
+  const made = [
+    "try {",
+    '  session = await TmuxSession.create({ cmd: "sleep 30", startupWaitMs: 0, socketName });',
+  ];
+  const wrote = [
+    "try {",
+    '  writeFileSync(join(dir, "a"), "");',
+  ];
+  const kill = "await session?.kill();";
+  const removal = "rmSync(dir, { recursive: true, force: true });";
+  // A finally inside a catch runs only when that catch does.
+  const finallyInCatch = (cleanup: string) => [
+    "} finally {",
+    "  try {",
+    "    process.env.TMPDIR = savedTmpdir;",
+    "  } catch {",
+    "    try {",
+    "    } finally {",
+    `      ${cleanup}`,
+    "    }",
+    "  }",
+    "}",
+  ];
+  const oneLineCatch = (cleanup: string) => [
+    "} finally {",
+    "  try {",
+    "    process.env.TMPDIR = savedTmpdir;",
+    `  } catch (error) { ${cleanup} }`,
+    "}",
+  ];
+  const topLevelCatch = [
+    "} catch {",
+    "  try {",
+    "  } finally {",
+    `    ${kill}`,
+    "  }",
+    "}",
+  ];
+  for (const cleanup of [finallyInCatch(kill), oneLineCatch(kill), topLevelCatch]) {
+    expect(cleanupGaps(plantedTest([...made, ...cleanup])), cleanup.join("\n")).toEqual([
+      "3: plant: session is not killed in a finally",
+    ]);
+  }
+  for (const cleanup of [finallyInCatch(removal), oneLineCatch(removal)]) {
+    expect(cleanupGaps(plantedTest([...plantedFolder, ...wrote, ...cleanup])), cleanup.join("\n")).toEqual([
+      "4: plant: setup before the try that removes the folder",
+    ]);
+  }
+  // A catch on one line ends there, and the cleanup after it still counts.
+  const afterOneLineCatch = [
+    "} finally {",
+    "  try {",
+    "    process.env.TMPDIR = savedTmpdir;",
+    "  } catch {}",
+    `  ${kill}`,
+    "}",
+  ];
+  expect(cleanupGaps(plantedTest([...made, ...afterOneLineCatch]))).toEqual([]);
+  // A finally after a catch in the finally runs on every path.
+  const finallyAfterCatch = [
+    "} finally {",
+    "  try {",
+    "    process.env.TMPDIR = savedTmpdir;",
+    "  } catch {",
+    "  } finally {",
+    `    ${removal}`,
+    "  }",
+    "}",
+  ];
+  expect(cleanupGaps(plantedTest([...plantedFolder, ...wrote, ...finallyAfterCatch]))).toEqual([]);
+});
+
+test("the cleanup scan checks a test indented inside a loop", () => {
+  const looped = [
+    "for (const name of names) {",
+    '  test(`plant ${name}`, () => {',
+    '    const dir = mkdtempSync(join(tmpdir(), "fx-plant-"));',
+    '    writeFileSync(join(dir, "a"), "");',
+    "  });",
+    "}",
+  ];
+  expect(cleanupGaps(looped.join("\n"))).toEqual(["4: plant ${name}: setup before the try that removes the folder"]);
+});
+
+test("every test in this file removes its folder and kills its sessions on every path", () => {
+  expect(cleanupGaps(readFileSync(import.meta.path, "utf8"))).toEqual([]);
+});
 
 test("terminalModeWithoutPendin clears only Darwin PENDIN (0x20000000) and keeps every other bit and field exact", () => {
   const before =

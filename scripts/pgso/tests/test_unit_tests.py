@@ -389,6 +389,9 @@ class TransformedUnitTestsTests(unittest.TestCase):
             f"""import pathlib, sys
 with pathlib.Path({str(actions)!r}).open("a") as stream:
     stream.write("opt " + " ".join(sys.argv[1:]) + "\\n")
+if "-disable-output" in sys.argv:
+    assert "-passes=verify" in sys.argv
+    sys.exit(0)
 pathlib.Path(sys.argv[sys.argv.index("-o") + 1]).write_bytes(b"BC\\xc0\\xdeopt")""",
         )
         llvm_split = self.write_executable(
@@ -427,7 +430,10 @@ elif args[0] == "check-outlined":
     print("{{}}")
 else:
     pathlib.Path(args[-1]).write_bytes(b"BC\\xc0\\xdeir")
-    print(json.dumps({{"pass": args[0]}}))""",
+    summary = {{"pass": args[0]}}
+    if args[0] == "zeroext-i16":
+        summary.update(functions=1, calls=2)
+    print(json.dumps(summary))""",
         )
         llc = self.write_executable(
             "llc",
@@ -481,7 +487,11 @@ print(json.dumps({{"pass": "merge-similar-cold"}}))""",
         self.assertEqual({"pass": "cold-memops"}, passes["cold-memops"])
         self.assertEqual({"pass": "merge-similar-cold"}, passes["merge-similar-cold"])
         self.assertEqual({"pass": "compress-cold-rodata"}, passes["compress-cold-rodata"])
+        self.assertTrue(passes["zeroext-i16"]["applied"])
         lines = actions.read_text().splitlines()
+        staged = next(line.split()[-1] for line in lines if line.startswith("ir_size zeroext-i16 "))
+        self.assertIn(f"opt -passes=verify -disable-output {staged}", lines)
+        self.assertIn(staged, next(line for line in lines if line.startswith("llc ")))
         self.assertTrue(any(line.startswith("ir_size tail-merge-strings ") for line in lines), lines)
         self.assertTrue(any(line.startswith("ir_size cold-memops ") for line in lines), lines)
         self.assertTrue(any(line.startswith("merge-similar-cold ") for line in lines), lines)

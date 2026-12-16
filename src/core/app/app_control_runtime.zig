@@ -66,6 +66,8 @@ const app_session_runtime = @import("app_session_runtime.zig");
 const input_question_runtime = @import("input_question_runtime.zig");
 const input_approval_runtime = @import("input_approval_runtime.zig");
 const input_submit_runtime = @import("input_submit_runtime.zig");
+const app_agents_runtime = @import("app_agents_runtime.zig");
+const agents = @import("../agents/agents.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -497,13 +499,21 @@ pub const State = struct {
     }
 
     pub fn deinit(self: *State, alloc: Allocator) void {
-        self.clearWaitFile();
-        self.closeSession(alloc);
-        if (self.active_wait_id) |id| alloc.free(id);
+        self.leaveSession(alloc);
         if (self.root_dir) |dir| alloc.free(dir);
         self.seen.deinit(alloc);
         std.crypto.secureZero(u8, &self.key);
         self.* = .{};
+    }
+
+    /// Removes the session's wait.json, closes its folders, and forgets its
+    /// wait, so nothing of the session stays on disk or open.
+    fn leaveSession(self: *State, alloc: Allocator) void {
+        self.clearWaitFile();
+        self.closeSession(alloc);
+        if (self.active_wait_id) |id| alloc.free(id);
+        self.active_wait_id = null;
+        self.active_wait_hash = 0;
     }
 
     fn closeSession(self: *State, alloc: Allocator) void {
@@ -1085,10 +1095,18 @@ pub fn Runtime(comptime App: type) type {
         const QuestionRt = input_question_runtime.QuestionRuntime(App);
         const ApprovalRt = input_approval_runtime.ApprovalRuntime(App);
         const SubmitRt = input_submit_runtime.SubmitRuntime(App);
+        const AgentsRt = app_agents_runtime.Runtime(App);
         const AppAgent = @FieldType(App, "main_agent");
 
         pub fn tick(app: *App) void {
             if (!app.control.enabled()) return;
+            // The first instance's close ended main's session for good, and
+            // with it the control session: its wait.json goes, and commands
+            // stay in inbox/ (RULES.md R3.8, R3.9).
+            if (!AgentsRt.firstOpen(app)) {
+                app.control.leaveSession(app.alloc);
+                return;
+            }
             const agent = &app.main_agent;
             const session_id = SessionRt.activeSessionId(agent) orelse return;
             if (!ensureSessionReady(app, session_id)) return;
@@ -1144,14 +1162,20 @@ pub fn Runtime(comptime App: type) type {
         fn ensureSessionReady(app: *App, session_id: []const u8) bool {
             if (app.control.session_id) |current| {
                 if (std.mem.eql(u8, current, session_id) and app.control.dirs != null) return true;
-                app.control.clearWaitFile();
-                app.control.closeSession(app.alloc);
-                if (app.control.active_wait_id) |old_wait| app.alloc.free(old_wait);
-                app.control.active_wait_id = null;
-                app.control.active_wait_hash = 0;
+                app.control.leaveSession(app.alloc);
             }
             const root_dir = app.control.root_dir orelse return false;
+            const now = io_mod.milliTimestamp();
+            if (!AgentsRt.mainReachable(app) and now < app.control.next_poll_ms) return false;
             const dirs = openSessionDirs(root_dir, session_id) catch |err| {
+                // The notice is main's, so the control dir stays on, and a
+                // later tick tries again at the poll's pace, until main's
+                // screen can take it (RULES.md R2.1).
+                if (!AgentsRt.mainReachable(app)) {
+                    debug_trace.logf("control", "init_failed err={s} notice_deferred reason={s}", .{ @errorName(err), mainUnreachableReason(app) });
+                    app.control.next_poll_ms = now + poll_interval_ms;
+                    return false;
+                }
                 debug_trace.logf("control", "init_failed err={s} control=off", .{@errorName(err)});
                 noteSetupFailed(app, root_dir, err);
                 // Off for the rest of the process, so no tick tries again.
@@ -1170,13 +1194,19 @@ pub fn Runtime(comptime App: type) type {
             return true;
         }
 
-        /// Says once that the control dir cannot be used (RULES.md R2.3).
+        /// Says once, on main's own transcript, that the control dir cannot be
+        /// used (RULES.md R1.8, R2.3). Call it only while `mainReachable`.
         fn noteSetupFailed(app: *App, root_dir: []const u8, err: anyerror) void {
             if (comptime !@hasDecl(App, "writeDomainNotice")) return;
             var buffer: [512]u8 = undefined;
             const body = std.mem.print(&buffer, "fx could not use the control dir {f} ({s}), so control through files is off for this session.", .{ text_utils.terminalSafe(root_dir), @errorName(err) }) catch "fx could not use the control dir, so control through files is off for this session.";
-            app.writeDomainNotice(.{ .topic = "control", .tone = .@"error", .body = body }, true) catch |write_err|
+            AgentsRt.writeNoticeForAgent(app, &app.main_agent, .{ .topic = "control", .tone = .@"error", .body = body }, true) catch |write_err|
                 debug_trace.logf("control", "init_failed_notice_failed err={s}", .{@errorName(write_err)});
+        }
+
+        /// Why `mainReachable` is false, for the trace.
+        fn mainUnreachableReason(app: *App) []const u8 {
+            return if (AgentsRt.firstOpen(app)) "scrollback_handoff_pending" else "first_instance_closed";
         }
 
         fn syncWaitFile(app: *App, session_id: []const u8) void {
@@ -1254,6 +1284,12 @@ pub fn Runtime(comptime App: type) type {
             defer arena_state.deinit();
             const names = inboxNames(arena_state.allocator(), dirs.inbox);
             for (names) |name| {
+                // Every command runs on main's screen (`applyCommand`), so
+                // the rest wait in inbox/ for a later poll while it cannot.
+                if (!AgentsRt.mainReachable(app)) {
+                    debug_trace.logf("control", "inbox_poll_deferred reason={s}", .{mainUnreachableReason(app)});
+                    break;
+                }
                 processInboxFile(app, dirs, name);
                 if (app.should_exit) break;
             }
@@ -1497,8 +1533,29 @@ pub fn Runtime(comptime App: type) type {
             exit_now: bool = false,
         };
 
+        /// Applies `cmd` to main with main's own transcript and pacer on the
+        /// screen, even while a subagent's screen is shown, so the lines it
+        /// writes, such as a question's answer or its cancel's "Cancelling…",
+        /// are main's, and settle there (`tui-control-dir.test.ts` "while a
+        /// subagent's screen is shown, main's answer and cancel from the
+        /// inbox go to main's transcript, and main's cancel line settles
+        /// there").
         fn applyCommand(app: *App, cmd: Command) Outcome {
-            const agent = &app.main_agent;
+            const Apply = struct {
+                cmd: Command,
+                outcome: *Outcome,
+
+                fn run(self: @This(), visited: *App, agent: *agents.Agent) anyerror!void {
+                    self.outcome.* = applyOnMain(visited, agent, self.cmd);
+                }
+            };
+            var outcome: Outcome = undefined;
+            // Apply.run returns no error, and only its error can end a visit.
+            AgentsRt.onMainScreen(app, Apply{ .cmd = cmd, .outcome = &outcome }, Apply.run) catch unreachable;
+            return outcome;
+        }
+
+        fn applyOnMain(app: *App, agent: *AppAgent, cmd: Command) Outcome {
             switch (cmd.op) {
                 .answer_question => |q| {
                     if (askMismatch(q.wait_id, q.call_id, .{ .wait_id = app.control.active_wait_id })) |why| {

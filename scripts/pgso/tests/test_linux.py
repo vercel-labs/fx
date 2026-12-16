@@ -519,6 +519,16 @@ class LinuxPlatformTests(unittest.TestCase):
         )
         self.assertEqual([], linux.unnamed_function_sections(link_map.replace("..L", "."), obj))
 
+    def test_removed_sections_unescapes_quoted_section_names_for_order_check(self) -> None:
+        obj = self.paths.profile_use_object
+        sym = '__zig_tag_name_@typeInfo(WorkerEvent).@"union".tag_type.?'
+        escaped_sec = '.text.unlikely.__zig_tag_name_@typeInfo(WorkerEvent).@\\"union\\".tag_type.?'
+        gc_stdout = f"removing unused section {obj}:({escaped_sec})\n"
+        removed = linux.removed_sections(gc_stdout, obj)
+        self.assertIn(f".text.unlikely.{sym}", removed)
+        missing = linux.check_applied_order(["fx.main", sym], {"fx.main": 0x1000}, removed)
+        self.assertEqual([sym], missing)
+
     def test_the_ordered_link_fails_when_a_candidate_function_has_no_symbol(self) -> None:
         self.write_control_link(inputs=(self.root / "start.o",))
         obj = self.paths.profile_use_object

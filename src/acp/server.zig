@@ -1289,6 +1289,8 @@ fn enableSubagentHostV2(state: *ServerState, active: *ActiveSessionState, childr
     };
     // A child whose profile lists a tool kept behind toolbox keeps toolbox.
     state.subagent_host.?.authority_resolver.toolbox_behind = &state.toolbox_behind;
+    // The client's person answers main's prompts, so a child's change that only a person may allow can reach them.
+    state.subagent_host.?.managed.person_at_root = true;
     state.subagent_host.?.report_sink = .{ .context = state, .post_fn = postAcpReport };
     state.subagent_host.?.quiet_wake = catalog_update.subagentsQuietWakeFd(state);
     state.subagent_v2_children = children;
@@ -3602,6 +3604,16 @@ pub fn noteSteeringPhase(state: *ServerState, step: u64, phase: libfx_steering.P
     }
 }
 
+/// Records that the running libfx turn's step `step` no longer works on the
+/// tool calls its model streamed, which decides whether a queued steer
+/// interrupts it.
+pub fn noteSteeringToolsPhaseEnded(state: *ServerState, step: u64) void {
+    const active = if (state.active_session) |*session| session else return;
+    if (active.steering.noteToolsPhaseEnded(step, &active.cancel_flag)) {
+        debug_trace.logf("acp", "queued libfx steer interrupts the step once its tools phase ends step={d}", .{step});
+    }
+}
+
 /// Whether the `queued` steers a web host holds should interrupt the running
 /// libfx turn's streaming reply now; if so the turn's cancel flag is set.
 pub fn claimHostSteeringInterrupt(state: *ServerState, queued: usize) bool {
@@ -3906,7 +3918,7 @@ fn takeTokenPassAnswer(state: *ServerState) void {
 /// session it replaces has ended its prompt. A catalog with Token Pass marks
 /// answers for the team, so the catalog comes first.
 pub fn awaitTokenPassForNewSession(state: *ServerState) !void {
-    return awaitTokenPassForSessionStart(state, launchStartModel(state));
+    return awaitTokenPassForSessionStart(state, launchStartModel(state), null);
 }
 
 /// Whether `initialize` found that nothing chose the model for the launch
@@ -3919,9 +3931,23 @@ fn launchStartModel(state: *const ServerState) bool {
     return state.provider == .gateway and model_source == .compiled_default and !state.process_model_override;
 }
 
+/// Before a new session replaces the active one: settles the launch
+/// credential that `awaitTokenPassForSessionStart` will wait for, so a read
+/// that fails, EOF, or a cancel refuses the request while the active prompt
+/// still runs (R2.4, R3.8). A start model that nothing chose follows the
+/// team's Token Pass check, and a client that reads the models only from the
+/// reply waits for the catalog; both need the credential.
+pub fn settleStartupCredentialForSessionStart(state: *ServerState, start_model: bool) !void {
+    if (state.client_config_option_updates and !start_model) return;
+    try settleStartupCredential(state);
+}
+
 /// `awaitTokenPassForNewSession` for a session whose own pair says whether
 /// nothing chose its model (`PairPlan.waitsForTeam`), in any workspace.
-pub fn awaitTokenPassForSessionStart(state: *ServerState, start_model: bool) !void {
+/// `credential` is the server provider's credential that the session takes
+/// once it starts, when the server holds another provider's, as after
+/// opening that provider's saved chat; null for the server's own.
+pub fn awaitTokenPassForSessionStart(state: *ServerState, start_model: bool, credential: ?*const credentials.Credential) !void {
     if (comptime host_target.is_wasm) return;
     std.debug.assert(state.active_prompt == null);
     // A start model that nothing chose follows the check, which needs the
@@ -3933,7 +3959,7 @@ pub fn awaitTokenPassForSessionStart(state: *ServerState, start_model: bool) !vo
     // A chosen model's session answers with what fx holds, and its options
     // follow the catalog (`catalog_update`).
     if (state.client_config_option_updates and !start_model) return settleTokenPassAnswer(state, .take);
-    try awaitFirstCatalogLoad(state);
+    try awaitFirstCatalogLoad(state, credential);
     settleTokenPassAnswer(state, if (start_model) .wait else .take);
 }
 
@@ -4422,9 +4448,12 @@ test "ACP session/new wakes on the Token Pass answer with the real clock" {
 
     const releaser = try std.Thread.spawn(.{}, HeldCredits.releaseOnceWaiting, .{ &fixture.credits, fixture.lookupSleepers(), 2 * token_pass_check.first_prompt_wait_ms });
     const started_ms = io_mod.awakeMilliTimestamp();
-    try awaitTokenPassForNewSession(state);
+    const waited = awaitTokenPassForNewSession(state);
     const waited_ms = io_mod.awakeMilliTimestamp() - started_ms;
+    // Joined before the wait's error returns, since the thread reads the
+    // fixture, which the deinit frees.
     releaser.join();
+    try waited;
 
     // The reply goes out once the new session waits on the lookup, which
     // then wakes it long before the 2 s limit.
@@ -4992,6 +5021,14 @@ fn takeEndedStartupRead(state: *ServerState) void {
     // A prompt's thread reads the server's credential; a prompt takes the
     // read before its turn starts (`prepareTurn`), so none waits here then.
     if (state.active_prompt != null) return;
+    takeStartupRead(state);
+}
+
+/// Makes what the launch credential read found the server's once the read
+/// ended, or keeps why it found none for the first use to answer with.
+/// `settleStartupCredential` takes it also while a prompt that needs no
+/// sign-in, such as `/rename` with a title, runs.
+fn takeStartupRead(state: *ServerState) void {
     const pending = if (state.startup_credential) |*value| value else return;
     const read = pending.read orelse return;
     if (!read.isFinished()) return;
@@ -5024,7 +5061,7 @@ pub fn settleStartupCredential(state: *ServerState) !void {
     const read = (state.startup_credential orelse return).read;
     if (read) |running| {
         try awaitStartupCredentialRead(state, running);
-        takeEndedStartupRead(state);
+        takeStartupRead(state);
     }
     const pending = if (state.startup_credential) |*value| value else return;
     if (pending.failure) |err| {
@@ -5397,13 +5434,20 @@ fn serverCatalogInput(state: *const ServerState, cancel_flag: ?*std.atomic.Value
 /// did before it stopped waiting. Bounded, and ended by EOF or a cancel, as
 /// `resolveSelectedModelCapabilities` says. Replies that list models wait on
 /// the same load through `refreshModelCatalogForOptions`. A libfx core loads
-/// no catalog at start.
-fn awaitFirstCatalogLoad(state: *ServerState) !void {
+/// no catalog at start. `credential`, when set, asks in place of the
+/// server's (`awaitTokenPassForSessionStart`).
+fn awaitFirstCatalogLoad(state: *ServerState, credential: ?*const credentials.Credential) !void {
     if (!state.initialized or state.cfg.minimalKernel()) return;
     try settleStartupCredential(state);
     const provider = catalogProviderFor(state, state.provider) orelse return;
     var watch = inputWatch(state);
-    const input = serverCatalogInput(state, &watch.cancelled);
+    var input = serverCatalogInput(state, &watch.cancelled);
+    if (credential) |own| input.access = credentials.catalogAccessForCredentialAndAccount(
+        own.source,
+        own.token,
+        own.team_id orelse own.team_slug,
+        own.account_id,
+    );
     // A catalog loaded for another provider or access, such as a saved
     // chat's, does not answer for the server's own.
     if (state.capability_resolver.holdsCatalogFor(provider, input.access)) return;
@@ -8046,6 +8090,151 @@ test "a catalog update that waits for working subagents goes out when they go qu
     }
 }
 
+test "a catalog update that waits for working subagents goes out when they go quiet after a prompt's turn took the load, with no client line" {
+    if (@import("builtin").single_threaded) return error.SkipZigTest;
+    const subagent_test_host = @import("../core/subagent/tool_host.zig");
+    const alloc = std.testing.allocator;
+    const io = io_mod.getIo();
+    const limit: std.Io.Timeout = .{ .duration = .{
+        .raw = .fromMilliseconds(HeldKeychainFixture.oauth_session.FakeOAuthKeychain.hold_limit_ms),
+        .clock = .awake,
+    } };
+    const Quiet = enum { while_the_loop_waits, before_the_loop_waits };
+    for ([_]Quiet{ .while_the_loop_waits, .before_the_loop_waits }) |quiet| {
+        var catalog: ModelsCatalog = .{};
+        var fixture: HeldKeychainFixture = undefined;
+        try fixture.init();
+        defer fixture.deinit();
+        // Runs before `fixture.deinit` joins the load.
+        defer catalog.released.set(io);
+        catalog.use(&fixture.state);
+        fixture.state.cfg.model_override = "test-model";
+        fixture.keychain.hold_loads.store(false, .release);
+        try fixture.request(app_initialize_line);
+        try fixture.request(new_session_line_2);
+        try fixture.expectResultReply(2);
+        fixture.awaitReadEnded();
+        catalog_update.drainWakeForTest(&fixture.state);
+        // The loop takes the read, which starts the load the catalog holds.
+        takeEndedStartupRead(&fixture.state);
+
+        // A subagent works, so the prompt sent now skips the catalog wait.
+        var held: subagent_test_host.HeldWorksForTest = undefined;
+        try held.init(false);
+        defer held.deinit();
+        // In place of the session's own host, which `state.deinit` ends; the
+        // held one ends before the pipe it writes.
+        const session_host = fixture.state.subagent_host;
+        fixture.state.subagent_host = held.runtime;
+        defer fixture.state.subagent_host = session_host;
+        held.runtime.quiet_wake = catalog_update.subagentsQuietWakeFd(&fixture.state);
+        try held.startWork("waiter");
+        catalog_update.drainWakeForTest(&fixture.state);
+
+        // The load ends, and the prompt's turn takes it, as
+        // `resolveModelCapabilities` in prompt.zig does, and ends.
+        catalog.released.set(io);
+        const request = sessionCatalogRequest(&fixture.state, null).?;
+        try fixture.state.capability_resolver.refreshWithin(alloc, request.provider, request.input, gateway_provider.catalog_connect_wait_ms);
+        try std.testing.expect(!fixture.state.capability_resolver.loadRunning() and !fixture.state.capability_resolver.loadEnded());
+        catalog_update.drainWakeForTest(&fixture.state);
+        catalog_update.sendLanded(&fixture.state, alloc);
+        try std.testing.expect(!sentConfigOptionUpdate(fixture.replies.items));
+        try std.testing.expect(fixture.state.catalog_follow_up != null);
+
+        switch (quiet) {
+            .before_the_loop_waits => {
+                // The subagent ends after the loop's send looked, and its
+                // byte is gone, as when an earlier wait read it.
+                held.release();
+                var wake = [_]std.posix.pollfd{.{ .fd = fixture.state.catalog_wake.fds[0], .events = std.posix.POLL.IN, .revents = 0 }};
+                try std.testing.expectEqual(@as(usize, 1), try std.posix.poll(&wake, @intCast(HeldKeychainFixture.oauth_session.FakeOAuthKeychain.hold_limit_ms)));
+                catalog_update.drainWakeForTest(&fixture.state);
+                try loopUntilConfigOptionUpdate(&fixture);
+                // The round at once ended the follow-up: the next wait reads input.
+                try std.testing.expect(fixture.state.catalog_follow_up == null);
+                try std.testing.expect(!catalog_update.waitForInputOrLoad(&fixture.state, &fixture.reader));
+            },
+            .while_the_loop_waits => {
+                var reader: QuietWakeReader = .{ .fixture = &fixture };
+                catalog_update.test_poll_entered = &reader.progressed;
+                defer catalog_update.test_poll_entered = null;
+                var task = try std.Io.concurrent(io, QuietWakeReader.run, .{&reader});
+                // Only once the reader waits does the subagent end, with no line.
+                reader.progressed.waitTimeout(io, limit) catch {};
+                reader.progressed.reset();
+                if (!reader.finished.load(.acquire)) held.release();
+                // A timeout here is the bug under test, not an error: the
+                // reader waits for input. A byte lets it go, so the test
+                // fails on its outcome instead of hanging.
+                reader.progressed.waitTimeout(io, limit) catch {};
+                if (!reader.finished.load(.acquire)) try fixture.sendInput("\n");
+                task.await(io);
+                std.testing.expectEqual(@TypeOf(reader.outcome).sent, reader.outcome) catch |err| {
+                    std.debug.print("the reader ended {t}\n", .{reader.outcome});
+                    return err;
+                };
+            },
+        }
+        try std.testing.expect(std.mem.find(u8, fixture.replies.items, "test/later-model") != null);
+    }
+}
+
+test "a session/load while subagents work keeps the catalog update for a load that already ended, and sends it when they go quiet" {
+    if (@import("builtin").single_threaded) return error.SkipZigTest;
+    const subagent_test_host = @import("../core/subagent/tool_host.zig");
+    const alloc = std.testing.allocator;
+    const io = io_mod.getIo();
+    var catalog: ModelsCatalog = .{};
+    var fixture: HeldKeychainFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    // Runs before `fixture.deinit` joins the load.
+    defer catalog.released.set(io);
+    catalog.use(&fixture.state);
+    fixture.state.cfg.model_override = "test-model";
+    fixture.keychain.hold_loads.store(false, .release);
+    try fixture.request(app_initialize_line);
+    try fixture.request(new_session_line_2);
+    try fixture.expectResultReply(2);
+    const session_id = try fixture.sessionIdOf(2);
+    defer alloc.free(session_id);
+    fixture.awaitReadEnded();
+    catalog_update.drainWakeForTest(&fixture.state);
+    // The loop takes the read, which starts the load the catalog holds.
+    takeEndedStartupRead(&fixture.state);
+
+    var held: subagent_test_host.HeldWorksForTest = undefined;
+    try held.init(false);
+    defer held.deinit();
+    // In place of the session's own host, which `state.deinit` ends; the
+    // held one ends before the pipe it writes.
+    const session_host = fixture.state.subagent_host;
+    fixture.state.subagent_host = held.runtime;
+    defer fixture.state.subagent_host = session_host;
+    held.runtime.quiet_wake = catalog_update.subagentsQuietWakeFd(&fixture.state);
+    try held.startWork("waiter");
+    catalog_update.drainWakeForTest(&fixture.state);
+
+    // The load ends while the subagent works, so nothing takes it.
+    catalog.released.set(io);
+    var wake = [_]std.posix.pollfd{.{ .fd = fixture.state.catalog_wake.fds[0], .events = std.posix.POLL.IN, .revents = 0 }};
+    try std.testing.expectEqual(@as(usize, 1), try std.posix.poll(&wake, @intCast(HeldKeychainFixture.oauth_session.FakeOAuthKeychain.hold_limit_ms)));
+    catalog_update.drainWakeForTest(&fixture.state);
+    try std.testing.expect(fixture.state.capability_resolver.loadEnded());
+
+    // The client reloads the session; its reply lists no catalog yet.
+    try fixture.sessionRequest(3, "session/load", session_id, load_params);
+    try fixture.expectResultReply(3);
+    try std.testing.expect(!sentConfigOptionUpdate(fixture.replies.items));
+    try std.testing.expect(fixture.state.catalog_follow_up != null);
+
+    held.release();
+    try std.testing.expectEqual(@as(usize, 1), try std.posix.poll(&wake, @intCast(HeldKeychainFixture.oauth_session.FakeOAuthKeychain.hold_limit_ms)));
+    try loopUntilConfigOptionUpdate(&fixture);
+    try std.testing.expect(std.mem.find(u8, fixture.replies.items, "test/later-model") != null);
+}
+
 test "session/load and session/resume for a client without configOptionUpdates fail on an unreadable Keychain item before the session opens" {
     if (@import("builtin").single_threaded) return error.SkipZigTest;
     const alloc = std.testing.allocator;
@@ -8069,6 +8258,66 @@ test "session/load and session/resume for a client without configOptionUpdates f
         try std.testing.expect(fixture.state.active_session == null);
         try std.testing.expect(std.mem.find(u8, fixture.replies.items, "session/update") == null);
     }
+}
+
+/// For the app, which applies `config_option_update`: opens a saved chat at
+/// once while the launch Keychain read still runs, then starts a `/rename`
+/// prompt, which needs no sign-in, so the prompt runs with that read
+/// pending. Gives the chat's id, owned by the testing allocator.
+fn renameWhileLaunchReadRuns(fixture: *HeldKeychainFixture) ![]u8 {
+    const saved = try fixture.saveSession();
+    errdefer std.testing.allocator.free(saved);
+    try fixture.request(app_initialize_line);
+    try fixture.keychain.awaitLoadStarted();
+    try fixture.sessionRequest(2, "session/load", saved, load_params);
+    try fixture.expectResultReply(2);
+    try fixture.sessionRequest(3, "session/prompt", saved, rename_prompt_params);
+    try std.testing.expect(fixture.state.active_prompt != null);
+    try std.testing.expect(startupCredentialPending(&fixture.state));
+    return saved;
+}
+
+const new_session_line_4 = "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"session/new\",\"params\":{\"mcpServers\":[]}}";
+
+test "a session/new whose start model the launch Keychain read refuses leaves the running prompt running" {
+    if (@import("builtin").single_threaded) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var fixture: HeldKeychainFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const saved = try renameWhileLaunchReadRuns(&fixture);
+    defer alloc.free(saved);
+
+    // Nothing chose the new session's model, so it waits for the team's
+    // Token Pass check, which needs the login the Keychain refuses.
+    fixture.keychain.fail_load = error.KeychainReadFailed;
+    fixture.keychain.release();
+    try fixture.request(new_session_line_4);
+    try fixture.expectErrorReply(4, ErrorCode.invalid_request, auth_runtime.preparationFailureNotice(error.CredentialStorageUnavailable).?);
+    try std.testing.expect(fixture.state.active_prompt != null);
+    try std.testing.expectEqualStrings(saved, fixture.state.active_session.?.session_id);
+    reapActivePrompt(&fixture.state, true);
+    try fixture.expectStopReason(3, "end_turn");
+}
+
+test "a session/new whose start model waits for the launch Keychain read takes that read once, though a prompt runs" {
+    if (@import("builtin").single_threaded) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var fixture: HeldKeychainFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const saved = try renameWhileLaunchReadRuns(&fixture);
+    defer alloc.free(saved);
+
+    fixture.keychain.release();
+    try fixture.request(new_session_line_4);
+    try fixture.expectResultReply(4);
+    try std.testing.expectEqualStrings("keychain-access", fixture.state.api_key);
+    // One read for the whole start: the request took the read that ended,
+    // and read nothing again. The testing allocator finds a read left
+    // untaken.
+    try std.testing.expectEqual(@as(usize, 1), fixture.keychain.load_calls);
+    try std.testing.expect(!startupCredentialPending(&fixture.state));
 }
 
 test "a cancel of session/load or session/resume that waits for the Keychain read answers cancelled before the session opens, and leaves the read" {

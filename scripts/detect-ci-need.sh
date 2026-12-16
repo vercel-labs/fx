@@ -22,7 +22,8 @@
 # bridge the host serves), src/core/shared/net_connect.zig (the connect its
 # model Connect.tla checks), those models, their drivers in
 # tests/tla/drivers/mcp/, tests/tla/drivers/mcp_host/, and
-# tests/tla/drivers/lib/, the shared TLC code in tests/tla/lib/ (the MCP
+# tests/tla/drivers/lib/, the state graph reader tests/tla/drivers/graph.mjs
+# (the menu selection driver reads with it), the shared TLC code in tests/tla/lib/ (the MCP
 # driver's bridge runs it), the MCP fixtures in tests/e2e/fixtures/, or the
 # helpers the drivers load: tests/e2e/tmux-helpers.ts,
 # tests/evals/eval-helpers.ts, tests/e2e/render-lab/tape.ts,
@@ -55,14 +56,16 @@
 #
 # subagent: the TLA+ subagent deep models, subagent, turn cancel, and
 # session models, and subagent and session-write drivers jobs
-# model-check the design configs of tests/tla/subagent/ and
-# tests/tla/turn_cancel/ and the session-write, live sessions, and
-# accepted-input models in tests/tla/session/, and drive a
+# model-check the design configs of tests/tla/subagent/,
+# tests/tla/turn_cancel/, and tests/tla/submit_gate/ and the session-write,
+# live sessions, and accepted-input models in tests/tla/session/, and drive a
 # built fx along them; they run in parallel and take 10 to 14 minutes. A pull
 # request runs them only when it touches src/core/subagent/, src/core/session/,
 # src/core/agent/worker_runtime.zig,
 # src/core/agent/runtime/parallel_execution.zig,
-# src/core/app/app_session_runtime.zig, those models, their drivers in
+# src/core/app/app_session_runtime.zig, src/core/app/input_submit_runtime.zig,
+# src/core/app/app_agents_runtime.zig (the view's lent cards and the drop
+# notice of a session change or close), those models, their drivers in
 # tests/tla/drivers/subagent/, tests/tla/drivers/session/write.test.ts,
 # tests/tla/drivers/session/live.test.ts, and
 # tests/tla/drivers/session/accepted-input.test.ts, the full-disk cancel
@@ -70,8 +73,9 @@
 # src/core/session_manager/log.zig and storage.zig, the shared code in
 # tests/tla/lib/ and tests/tla/drivers/lib/, or the helpers those drivers load:
 # tests/e2e/tmux-helpers.ts, tests/e2e/saved-sessions.ts,
-# tests/evals/eval-helpers.ts, tests/e2e/fixtures/mcp-modern-http.ts, and
-# tests/e2e/fixtures/shared-helpers.ts.
+# tests/evals/eval-helpers.ts, tests/e2e/fixtures/mcp-modern-http.ts,
+# tests/e2e/fixtures/shared-helpers.ts, tests/e2e/preloaded-libraries.ts, and
+# tests/e2e/fixtures/session-write-fault.c.
 #
 # managed_execution: the TLA+ shell quiet notice model job model-checks the
 # design configs of tests/tla/managed_execution/ and drives quiet_notice.zig
@@ -231,6 +235,7 @@ while IFS= read -r -d '' path; do
       require_transcript_window "$path: transcript window driver changed" ;;
     tests/tla/drivers/graph.mjs)
       require_libfx "$path: shared driver code changed"
+      require_mcp "$path: shared driver code changed"
       require_transcript_window "$path: shared driver code changed"
       require_managed_execution "$path: shared driver code changed" ;;
     tests/tla/drivers/*.mjs)
@@ -269,10 +274,10 @@ while IFS= read -r -d '' path; do
       require_managed_execution "$path: shell quiet notice code changed" ;;
     tests/tla/managed_execution/*)
       require_managed_execution "$path: shell quiet notice model changed" ;;
-    src/core/subagent/* | src/core/session/* | src/core/agent/worker_runtime.zig | src/core/agent/runtime/parallel_execution.zig | src/core/app/app_session_runtime.zig)
-      require_subagent "$path: subagent, session, or accepted-input code changed" ;;
-    tests/tla/subagent/* | tests/tla/turn_cancel/* | tests/tla/session/check.sh | tests/tla/session/SessionWrite* | tests/tla/session/session-write* | tests/tla/session/LiveSessions* | tests/tla/session/live-* | tests/tla/session/AcceptedInput* | tests/tla/session/accepted-*)
-      require_subagent "$path: subagent, session-write, live sessions, or accepted-input model changed" ;;
+    src/core/subagent/* | src/core/session/* | src/core/agent/worker_runtime.zig | src/core/agent/runtime/parallel_execution.zig | src/core/app/app_session_runtime.zig | src/core/app/input_submit_runtime.zig | src/core/app/app_agents_runtime.zig)
+      require_subagent "$path: subagent, session, accepted-input, or submit gate code changed" ;;
+    tests/tla/subagent/* | tests/tla/turn_cancel/* | tests/tla/session/check.sh | tests/tla/session/SessionWrite* | tests/tla/session/session-write* | tests/tla/session/LiveSessions* | tests/tla/session/live-* | tests/tla/session/AcceptedInput* | tests/tla/session/accepted-* | tests/tla/submit_gate/*)
+      require_subagent "$path: subagent, session-write, live sessions, accepted-input, or submit gate model changed" ;;
     tests/tla/acp/*)
       require_acp "$path: ACP model changed" ;;
     tests/tla/lib/*)
@@ -297,6 +302,8 @@ while IFS= read -r -d '' path; do
       require_acp "$path: a file the ACP drivers load changed" ;;
     tests/e2e/fixtures/shared-helpers.ts)
       require_subagent "$path: a file the subagent view waits driver loads changed" ;;
+    tests/e2e/preloaded-libraries.ts | tests/e2e/fixtures/session-write-fault.c)
+      require_subagent "$path: a file the accepted-input driver loads changed" ;;
     tests/e2e/fixtures/mcp-* | tests/e2e/render-lab/tape.ts)
       require_mcp "$path: a file the MCP drivers load changed" ;;
   esac
