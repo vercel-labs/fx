@@ -11,7 +11,7 @@
 (* newest L, or says it cannot.                                            *)
 (*                                                                         *)
 (* Writers: a full listing writes the file from the whole folded index;   *)
-(* an append under index.lock folds its own new lines into it (Refresh);  *)
+(* an append, after index.lock, folds the new lines into it (Refresh);     *)
 (* fx's own rewrite of the index writes it for the new index. An older fx *)
 (* rewrites the index without it. A kill drops a write in flight, and a   *)
 (* file can be damaged. Sessions move in and out of the scope, change     *)
@@ -189,12 +189,14 @@ Kill ==
     /\ writer' = None
     /\ UNCHANGED <<index, gen, dir, file>>
 
-\* An append, under index.lock, folds the lines since the file into it.
+\* An append, once it lets index.lock go, starts writing the file again with
+\* the lines since folded in; the write ends or is killed as a listing's is.
 Refresh ==
+    /\ writer = None
     /\ Usable(file)
     /\ file.covered < Len(index)
-    /\ file' = Refreshed(file)
-    /\ UNCHANGED <<index, gen, dir, writer>>
+    /\ writer' = Refreshed(file)
+    /\ UNCHANGED <<index, gen, dir, file>>
 
 \* fx rewrites the index and then writes the file for the new one; a kill
 \* between them leaves the old file.

@@ -12,7 +12,8 @@
 //! and checksummed as the index writes it.
 //!
 //! Pure core: `buildScopes`, `encode`, `decodeHeader`, `decodeRows`,
-//! `foldDelta` and `refresh`. The shell, `read` and `write`, does the I/O.
+//! `foldDelta` and `refresh`. The shell, `read`, `since`, `refreshFile` and
+//! `write`, does the I/O.
 
 const std = @import("std");
 const catalog = @import("catalog.zig");
@@ -75,8 +76,15 @@ pub const Stamp = struct {
     /// file `inode`: a torn last line is not folded, so not covered.
     pub fn ofIndex(inode: u64, bytes: []const u8) Stamp {
         const covered = if (std.mem.findScalarLast(u8, bytes, '\n')) |nl| nl + 1 else 0;
-        const line_start = if (covered == 0) 0 else if (std.mem.findScalarLast(u8, bytes[0 .. covered - 1], '\n')) |nl| nl + 1 else 0;
-        return atLine(inode, covered, bytes[line_start..covered]);
+        return atLine(inode, 0, "").after(bytes[0..covered]);
+    }
+
+    /// The stamp of the same index once it also folds `lines`, whole lines
+    /// that follow what `stamp` covers.
+    pub fn after(stamp: Stamp, lines: []const u8) Stamp {
+        if (lines.len == 0) return stamp;
+        const line_start = if (std.mem.findScalarLast(u8, lines[0 .. lines.len - 1], '\n')) |nl| nl + 1 else 0;
+        return atLine(stamp.inode, stamp.covered + lines.len, lines[line_start..]);
     }
 
     /// The stamp of an index whose first `covered` bytes end with `last_line`.
@@ -130,19 +138,6 @@ pub fn insertNewestFirst(arena: std.mem.Allocator, rows: *std.ArrayList(Summary)
     var at = from;
     while (at < rows.items.len and Key.before(Key.of(&rows.items[at]), Key.of(&row))) at += 1;
     try rows.insert(arena, at, row);
-}
-
-fn removeId(rows: *std.ArrayList(Summary), id: []const u8) void {
-    for (rows.items, 0..) |row, at| {
-        if (!std.mem.eql(u8, row.id, id)) continue;
-        _ = rows.orderedRemove(at);
-        return;
-    }
-}
-
-fn containsId(ids: []const []const u8, id: []const u8) bool {
-    for (ids) |known| if (std.mem.eql(u8, known, id)) return true;
-    return false;
 }
 
 pub const Built = struct {
@@ -457,66 +452,131 @@ pub fn decodeFirstRows(arena: std.mem.Allocator, bytes: []const u8, entry: Heade
 /// boundary are dropped: the file never knew what lies there. Allocates in
 /// `arena`; the result borrows `delta`.
 pub fn foldDelta(arena: std.mem.Allocator, scope: Scope, delta: []const u8) error{OutOfMemory}!Scope {
-    var rows: std.ArrayList(Summary) = .empty;
-    try rows.appendSlice(arena, scope.rows);
-    var tombstoned: std.ArrayList([]const u8) = .empty;
-    var at: usize = 0;
-    while (std.mem.findScalarPos(u8, delta, at, '\n')) |nl| : (at = nl + 1) {
-        const record = (try catalog.decodeRecord(arena, delta[at .. nl + 1])) orelse continue;
-        switch (record) {
-            .put => |put| {
-                // A tombstone is final, as in the index's fold.
-                if (containsId(tombstoned.items, put.id)) continue;
-                removeId(&rows, put.id);
-                if (scopeHolds(scope.workspace, &put) and scope.places(Key.of(&put))) try insertNewestFirst(arena, &rows, 0, put);
-            },
-            .del => |del| {
-                removeId(&rows, del.id);
-                try tombstoned.append(arena, del.id);
-            },
-            // Open times are not part of a row a listing shows.
-            .opened => {},
-        }
-    }
-    return .{ .workspace = scope.workspace, .boundary = scope.boundary, .rows = rows.items };
+    const changes = try Changes.of(arena, delta);
+    return changes.applied(arena, scope, changes.puts);
 }
+
+/// What index lines change in the rows they follow, decoded once for every
+/// scope: the fold keeps only each id's last record, and a tombstone is
+/// final, so that record alone says where the id ends up.
+const Changes = struct {
+    /// Each id's last record, in the order the ids first appear.
+    last: std.array_hash_map.String(catalog.Record),
+    /// The root sessions among them that are put, in that order.
+    puts: []const Summary,
+
+    /// Pure: the changes of `delta`, whose damaged lines are skipped.
+    /// Allocates in `arena`; the result borrows `delta`.
+    fn of(arena: std.mem.Allocator, delta: []const u8) error{OutOfMemory}!Changes {
+        var last: std.array_hash_map.String(catalog.Record) = .empty;
+        var at: usize = 0;
+        while (std.mem.findScalarPos(u8, delta, at, '\n')) |nl| : (at = nl + 1) {
+            const record = (try catalog.decodeRecord(arena, delta[at .. nl + 1])) orelse continue;
+            const id = switch (record) {
+                .put => |put| put.id,
+                .del => |del| del.id,
+                // Open times are not part of a row a listing shows.
+                .opened => continue,
+            };
+            const slot = try last.getOrPut(arena, id);
+            // A tombstone is final, as in the index's fold.
+            if (slot.found_existing and slot.value_ptr.* == .del) continue;
+            slot.value_ptr.* = record;
+        }
+        var puts: std.ArrayList(Summary) = .empty;
+        for (last.values()) |record| switch (record) {
+            .put => |put| if (put.role == .root) try puts.append(arena, put),
+            else => {},
+        };
+        return .{ .last = last, .puts = puts.items };
+    }
+
+    /// Pure: `scope` with every changed id taken out and each of `puts`, the
+    /// changes' puts that may fall in it, put back where it holds and places
+    /// it. Allocates in `arena`.
+    fn applied(changes: Changes, arena: std.mem.Allocator, scope: Scope, puts: []const Summary) error{OutOfMemory}!Scope {
+        var rows: std.ArrayList(Summary) = .empty;
+        try rows.ensureTotalCapacityPrecise(arena, scope.rows.len + puts.len);
+        for (scope.rows) |row| {
+            if (!changes.last.contains(row.id)) rows.appendAssumeCapacity(row);
+        }
+        for (puts) |put| {
+            if (scopeHolds(scope.workspace, &put) and scope.places(Key.of(&put))) try insertNewestFirst(arena, &rows, 0, put);
+        }
+        return .{ .workspace = scope.workspace, .boundary = scope.boundary, .rows = rows.items };
+    }
+};
 
 /// Pure: every scope of a file after `delta`, so an index append can write
 /// the file again without folding the whole index. A workspace that the
 /// delta names for the first time gets a scope when the file holds every
-/// workspace's. Each scope keeps its newest `limit` rows. Allocates in
-/// `arena`; the result borrows `scopes` and `delta`.
+/// workspace's. Each scope keeps its newest `limit` rows, and past the cap
+/// on scopes the most recently used workspaces stay, as in `buildScopes`.
+/// Decodes `delta` once. Allocates in `arena`; the result borrows `built`
+/// and `delta`.
 pub fn refresh(arena: std.mem.Allocator, built: Built, delta: []const u8, limit: usize) error{OutOfMemory}!Built {
-    var scopes: std.ArrayList(Scope) = .empty;
-    try scopes.appendSlice(arena, built.scopes);
+    const changes = try Changes.of(arena, delta);
+    // Each workspace's puts, so a scope looks only at its own.
+    var puts_by_workspace: std.array_hash_map.String(std.ArrayList(Summary)) = .empty;
+    for (changes.puts) |put| {
+        const slot = try puts_by_workspace.getOrPut(arena, put.workspace);
+        if (!slot.found_existing) slot.value_ptr.* = .empty;
+        try slot.value_ptr.append(arena, put);
+    }
+    const has_scope = try arena.alloc(bool, puts_by_workspace.count());
+    @memset(has_scope, false);
+
+    var every: std.ArrayList(Scope) = .empty;
+    var workspaces: std.ArrayList(Scope) = .empty;
+    for (built.scopes) |scope| {
+        const workspace = scope.workspace orelse {
+            try every.append(arena, trimmed(try changes.applied(arena, scope, changes.puts), limit));
+            continue;
+        };
+        const own = puts_by_workspace.getIndex(workspace);
+        if (own) |at| has_scope[at] = true;
+        const puts = if (own) |at| puts_by_workspace.values()[at].items else &.{};
+        try keepWorkspace(arena, &workspaces, try changes.applied(arena, scope, puts), limit);
+    }
     if (built.every_workspace) {
-        var at: usize = 0;
-        while (std.mem.findScalarPos(u8, delta, at, '\n')) |nl| : (at = nl + 1) {
-            const record = (try catalog.decodeRecord(arena, delta[at .. nl + 1])) orelse continue;
-            const put = switch (record) {
-                .put => |put| put,
-                else => continue,
-            };
-            if (put.role != .root or hasScope(scopes.items, put.workspace)) continue;
-            try scopes.append(arena, .{ .workspace = put.workspace, .boundary = null, .rows = &.{} });
+        for (puts_by_workspace.keys(), puts_by_workspace.values(), has_scope) |workspace, puts, known| {
+            if (known) continue;
+            const fresh: Scope = .{ .workspace = workspace, .boundary = null, .rows = &.{} };
+            try keepWorkspace(arena, &workspaces, try changes.applied(arena, fresh, puts.items), limit);
         }
     }
-    var kept: std.ArrayList(Scope) = .empty;
-    for (scopes.items) |scope| {
-        const folded = try foldDelta(arena, scope, delta);
-        // A workspace whose every row left has no session, unless rows the
-        // file never knew may remain past its boundary.
-        if (folded.rows.len == 0 and folded.boundary == null and folded.workspace != null) continue;
-        try kept.append(arena, trimmed(folded, limit));
+
+    // A reader takes at most `max_scopes + 1` scopes (`decodeHeader`).
+    const room = (max_scopes + 1) -| every.items.len;
+    var every_workspace = built.every_workspace;
+    if (workspaces.items.len > room) {
+        std.mem.sort(Scope, workspaces.items, {}, usedLater);
+        workspaces.shrinkRetainingCapacity(room);
+        every_workspace = false;
     }
-    return .{ .scopes = kept.items, .every_workspace = built.every_workspace };
+    try every.appendSlice(arena, workspaces.items);
+    return .{ .scopes = every.items, .every_workspace = every_workspace };
 }
 
-fn hasScope(scopes: []const Scope, workspace: []const u8) bool {
-    for (scopes) |scope| {
-        if (scope.workspace) |own| if (std.mem.eql(u8, own, workspace)) return true;
-    }
-    return false;
+/// Keeps a workspace's scope after a refresh, unless every row left it and
+/// no row the file never knew may remain past its boundary: then the
+/// workspace has no session.
+fn keepWorkspace(arena: std.mem.Allocator, kept: *std.ArrayList(Scope), scope: Scope, limit: usize) error{OutOfMemory}!void {
+    if (scope.rows.len == 0 and scope.boundary == null) return;
+    try kept.append(arena, trimmed(scope, limit));
+}
+
+/// Whether workspace scope `a` was used more recently than `b`: by its
+/// newest row, or where every row left, by its boundary.
+fn usedLater(_: void, a: Scope, b: Scope) bool {
+    return Key.before(newestKey(a), newestKey(b));
+}
+
+fn newestKey(scope: Scope) Key {
+    if (scope.rows.len > 0) return Key.of(&scope.rows[0]);
+    // `keepWorkspace` keeps a scope with no row only with a boundary; one
+    // with neither would sort last.
+    return scope.boundary orelse .{ .updated_ms = 0, .id = "" };
 }
 
 fn trimmed(scope: Scope, limit: usize) Scope {
@@ -671,28 +731,53 @@ pub fn currentStamp(env: *const session_mod.Env, arena: std.mem.Allocator) error
     return header.stamp;
 }
 
-/// Every scope of the file after the lines appended to `index`, the open
-/// `index.jsonl`, since the file was written, or null when the file cannot
-/// say. Everything lives in `arena`.
-pub fn readRefreshed(env: *const session_mod.Env, arena: std.mem.Allocator, index: storage.File, max_delta: u64) error{OutOfMemory}!?Built {
+pub const Since = struct {
+    /// Whole lines, which follow what the stamp asked about covers.
+    lines: []const u8,
+    /// The stamp of the index once it also folds `lines`.
+    stamp: Stamp,
+};
+
+/// The whole lines appended to `index.jsonl` since `stamp`, read without
+/// `index.lock`: the index only grows or is replaced whole by a rename. Null
+/// when there is no index, it is not the file `stamp` names, or more than
+/// `max_delta` bytes were appended. A stamp that covers no byte holds for
+/// any index file. Allocates in `arena`.
+pub fn since(env: *const session_mod.Env, arena: std.mem.Allocator, stamp: Stamp, max_delta: u64) error{OutOfMemory}!?Since {
     const s = env.s;
-    const file = s.openFile(env.root, file_name, .read_only) catch return null;
-    defer s.closeFile(file);
-    const header = (try readHeader(s, arena, file)) orelse return null;
-    const delta = switch (try readDelta(s, arena, index, header.stamp, max_delta)) {
+    const index = s.openFile(env.root, catalog.index_name, .read_only) catch return null;
+    defer s.closeFile(index);
+    var from = stamp;
+    if (from.covered == 0) from.inode = (s.statFile(index) catch return null).inode;
+    const lines = switch (try readDelta(s, arena, index, from, max_delta)) {
         .lines => |lines| lines,
         .unused => return null,
     };
-    const scopes = try arena.alloc(Scope, header.entries.len);
+    return .{ .lines = lines, .stamp = from.after(lines) };
+}
+
+/// Writes the file again from its own rows and the index lines appended
+/// since it was written, so a writer brings it up to date without folding
+/// the whole index. Best effort, as `write` is: does nothing when the file
+/// cannot say or no line was appended. Takes no lock (D124).
+pub fn refreshFile(env: *const session_mod.Env, max_delta: u64) void {
+    var arena_state = std.heap.ArenaAllocator.init(env.gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const s = env.s;
+    const file = s.openFile(env.root, file_name, .read_only) catch return;
+    defer s.closeFile(file);
+    const header = (readHeader(s, arena, file) catch return) orelse return;
+    const appended = (since(env, arena, header.stamp, max_delta) catch return) orelse return;
+    if (appended.lines.len == 0) return;
+    const scopes = arena.alloc(Scope, header.entries.len) catch return;
     for (header.entries, scopes) |entry, *scope| {
-        const bytes = (try readExact(s, arena, file, entry.rows_offset, entry.rows_len)) orelse return null;
-        const rows = decodeRows(arena, bytes, entry) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            error.BadRecentFile => return null,
-        };
+        const bytes = (readExact(s, arena, file, entry.rows_offset, entry.rows_len) catch return) orelse return;
+        const rows = decodeRows(arena, bytes, entry) catch return;
         scope.* = .{ .workspace = entry.workspace, .boundary = entry.boundary, .rows = rows };
     }
-    return try refresh(arena, .{ .scopes = scopes, .every_workspace = header.every_workspace }, delta, rows_per_scope);
+    const built = refresh(arena, .{ .scopes = scopes, .every_workspace = header.every_workspace }, appended.lines, rows_per_scope) catch return;
+    write(env, appended.stamp, built);
 }
 
 /// Replaces the file with `built`, made from the index `stamp` names. Best
@@ -721,7 +806,7 @@ fn writeFile(env: *const session_mod.Env, stamp: Stamp, built: Built) !void {
     // it is an hour old; the delete is that sweep's work done early.
     errdefer s.deleteFile(tmp, name) catch {};
     {
-        defer s.closeFile(file);
+        defer s.closeDerived(file);
         try s.writeAt(file, bytes, 0);
     }
     try s.rename(tmp, name, env.root, file_name);
@@ -878,6 +963,56 @@ test "a refresh folds every scope, adds a new workspace's scope, and keeps each 
     try testing.expectEqualStrings("d c", try rowIds(a, try decodeRows(a, bytes[all.rows_offset..][0..all.rows_len], all)));
 }
 
+test "a refresh that names one workspace past max_scopes keeps the most recently used ones and says it left one out" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const roots = try a.alloc(Summary, max_scopes);
+    for (roots, 0..) |*root, i| root.* = testRow(try a.print("s{d}", .{i}), try a.print("/w{d}", .{i}), 1_000 + i);
+    const built = try buildScopes(a, roots, rows_per_scope);
+    try testing.expectEqual(max_scopes + 1, built.scopes.len);
+    try testing.expect(built.every_workspace);
+    var delta: std.ArrayList(u8) = .empty;
+    try appendLine(a, &delta, .{ .put = testRow("new", "/new", 1_000_000) });
+    const refreshed = try refresh(a, built, delta.items, rows_per_scope);
+    try testing.expectEqual(max_scopes + 1, refreshed.scopes.len);
+    try testing.expect(!refreshed.every_workspace);
+    const bytes = try encode(a, .{ .inode = 1, .covered = 1, .last_line_len = 0, .last_line_crc = 0 }, refreshed);
+    const header = try decodeHeader(a, bytes, bytes.len);
+    try testing.expect(header.lookup(.{ .workspace = "/new" }) == .found);
+    try testing.expect(header.lookup(.{ .workspace = "/w1" }) == .found);
+    // The workspace used longest ago is left out, and the file cannot say
+    // whether a workspace it does not hold has a session.
+    try testing.expect(header.lookup(.{ .workspace = "/w0" }) == .unknown);
+    try testing.expect(header.lookup(.{ .workspace = "/none" }) == .unknown);
+}
+
+/// The allocations a refresh makes for a file of `scopes` workspaces, one row
+/// each, after `lines` appended puts to the first workspace. Every resize
+/// fails, so a growth counts the same however the arena lies.
+fn refreshAllocations(scopes: usize, lines: usize) !usize {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const roots = try a.alloc(Summary, scopes);
+    for (roots, 0..) |*root, i| root.* = testRow(try a.print("s{d}", .{i}), try a.print("/w{d}", .{i}), 1_000 + i);
+    const built = try buildScopes(a, roots, rows_per_scope);
+    var delta: std.ArrayList(u8) = .empty;
+    for (0..lines) |i| try appendLine(a, &delta, .{ .put = testRow(try a.print("d{d}", .{i}), "/w0", 1_000_000 + i) });
+    var counting = std.testing.FailingAllocator.init(a, .{ .resize_fail_index = 0 });
+    _ = try refresh(counting.allocator(), built, delta.items, rows_per_scope);
+    return counting.allocations;
+}
+
+test "a refresh decodes each appended line once, however many scopes the file holds" {
+    const lines = 64;
+    const one_scope = try refreshAllocations(1, lines) - try refreshAllocations(1, 1);
+    const many_scopes = try refreshAllocations(200, lines) - try refreshAllocations(200, 1);
+    // The lines cost the same with 200 scopes as with one, give or take less
+    // than one allocation for each scope added.
+    try testing.expect(many_scopes < one_scope + 199);
+}
+
 test "a stamp covers whole lines only and names the last one" {
     const bytes = "{\"a\":1}\n{\"b\":22}\n{\"torn";
     const stamp = Stamp.ofIndex(5, bytes);
@@ -999,6 +1134,12 @@ const store_tests = struct {
         manager: *api.Manager,
 
         fn init(store: *Store) !void {
+            try store.initCompactingAt(null);
+        }
+
+        /// A store whose index an append rewrites once it passes
+        /// `index_compact_bytes`, when given, and half its lines are stale.
+        fn initCompactingAt(store: *Store, index_compact_bytes: ?u64) !void {
             store.tmp = testing.tmpDir(.{ .iterate = true });
             errdefer store.tmp.cleanup();
             const base = try store.tmp.dir.realPathFileAlloc(io, ".", gpa);
@@ -1006,7 +1147,9 @@ const store_tests = struct {
             store.root_path = try std.Io.Dir.path.join(gpa, &.{ base, "sessions", "v2" });
             errdefer gpa.free(store.root_path);
             try store.tmp.dir.createDirPath(io, "sessions/v2");
-            store.manager = try api.Manager.init(gpa, io, .{ .root = store.root_path, .lock_wait_ms = 50, .message_types = &message_types });
+            var options: @typeInfo(@TypeOf(api.Manager.init)).@"fn".param_types[2].? = .{ .root = store.root_path, .lock_wait_ms = 50, .message_types = &message_types };
+            if (index_compact_bytes) |bytes| options.index_compact_bytes = bytes;
+            store.manager = try api.Manager.init(gpa, io, options);
         }
 
         fn deinit(store: *Store) void {
@@ -1070,6 +1213,54 @@ const store_tests = struct {
             return try rowFacts(arena, kept.items);
         }
 
+        /// The recent file's stamp, and `index.jsonl` as it is now.
+        fn stampAndIndex(store: *Store) !struct { stamp: Stamp, index: std.Io.File.Stat } {
+            var arena_state = std.heap.ArenaAllocator.init(gpa);
+            defer arena_state.deinit();
+            const stamp = (try currentStamp(&store.manager.env, arena_state.allocator())) orelse return error.NoRecentFile;
+            return .{ .stamp = stamp, .index = try store.tmp.dir.statFile(io, "sessions/v2/index.jsonl", .{}) };
+        }
+
+        /// The recent file names `index.jsonl` as it is now.
+        fn expectFileNamesIndex(store: *Store) !void {
+            const now = try store.stampAndIndex();
+            try testing.expectEqual(@as(u64, now.index.inode), now.stamp.inode);
+            try testing.expect(now.stamp.covered <= now.index.size);
+        }
+
+        /// The recent file names all of `index.jsonl` as it is now, so a
+        /// first page folds no line.
+        fn expectFileCoversIndex(store: *Store) !void {
+            const now = try store.stampAndIndex();
+            try testing.expectEqual(@as(u64, now.index.inode), now.stamp.inode);
+            try testing.expectEqual(now.index.size, now.stamp.covered);
+        }
+
+        /// Appends to the index a put for every session it holds whose log
+        /// stamp names no log, as a lost write leaves it, so the next
+        /// listing repairs each from its log.
+        fn appendStaleEntries(store: *Store) !void {
+            var arena_state = std.heap.ArenaAllocator.init(gpa);
+            defer arena_state.deinit();
+            const a = arena_state.allocator();
+            const index = try store.indexBytes();
+            defer gpa.free(index);
+            var grown: std.ArrayList(u8) = .empty;
+            try grown.appendSlice(a, index);
+            var lines = std.mem.splitScalar(u8, index, '\n');
+            while (lines.next()) |line| {
+                if (line.len == 0) continue;
+                const record = (try catalog.decodeRecord(a, try a.dupe(u8, index[line.ptr - index.ptr ..][0 .. line.len + 1]))) orelse continue;
+                var put = switch (record) {
+                    .put => |put| put,
+                    else => continue,
+                };
+                put.log = .{ .len = 1, .mtime_ms = 1 };
+                try catalog.encodeRecord(a, &grown, .{ .put = put });
+            }
+            try store.writeIndex(grown.items);
+        }
+
         /// Every first page matches the listing's, for each scope and size.
         fn expectFirstPagesMatch(store: *Store, skip_id: ?[]const u8) !void {
             var arena_state = std.heap.ArenaAllocator.init(gpa);
@@ -1109,6 +1300,132 @@ const store_tests = struct {
         page.deinit();
         try store.expectFirstPagesMatch(null);
         try store.expectFirstPagesMatch("s00000000008");
+    }
+
+    test "a first page of the most rows a caller can ask for is the whole listing" {
+        var store: Store = undefined;
+        try store.init();
+        defer store.deinit();
+        try saveMany(&store, 5);
+        var listed = try store.manager.list(gpa, .all, null, std.math.maxInt(usize));
+        defer listed.deinit();
+        var first = (try store.manager.recentPage(gpa, .all, std.math.maxInt(usize), null)).?;
+        defer first.deinit();
+        try testing.expectEqual(@as(usize, 5), first.items.len);
+        for (listed.items, first.items) |want, got| try testing.expectEqualStrings(want.id, got.id);
+    }
+
+    test "a listing whose repairs write a lost index names that index in the recent file" {
+        var store: Store = undefined;
+        try store.init();
+        defer store.deinit();
+        try saveMany(&store, 9);
+        var page = try store.manager.list(gpa, .all, null, 3);
+        page.deinit();
+        try store.tmp.dir.deleteFile(io, "sessions/v2/index.jsonl");
+        // The listing finds every session from its folder and writes each
+        // one's entry into a new index.
+        var repaired = try store.manager.list(gpa, .all, null, 3);
+        repaired.deinit();
+        try store.expectFileCoversIndex();
+        try store.expectFirstPagesMatch(null);
+    }
+
+    test "a listing whose repairs make the index be rewritten names the new index in the recent file" {
+        var store: Store = undefined;
+        try store.initCompactingAt(1);
+        defer store.deinit();
+        try saveMany(&store, 6);
+        var page = try store.manager.list(gpa, .all, null, 3);
+        page.deinit();
+        const index = try store.indexBytes();
+        defer gpa.free(index);
+        for (0..6) |i| {
+            var buffer: [16]u8 = undefined;
+            try store.work(idOf(&buffer, i), if (i % 2 == 0) "/w1" else "/w2");
+        }
+        // Every entry behind its log and in the index twice, so the first
+        // repair the listing appends makes it rewrite the index.
+        const doubled = try std.mem.concat(gpa, u8, &.{ index, index });
+        defer gpa.free(doubled);
+        try store.writeIndex(doubled);
+        const before = try store.tmp.dir.statFile(io, "sessions/v2/index.jsonl", .{});
+        var repaired = try store.manager.list(gpa, .all, null, 3);
+        repaired.deinit();
+        const after = try store.tmp.dir.statFile(io, "sessions/v2/index.jsonl", .{});
+        try testing.expect(before.inode != after.inode);
+        try store.expectFileNamesIndex();
+        try store.expectFirstPagesMatch(null);
+    }
+
+    test "a listing whose repairs refresh the recent file leaves it no older than the index those repairs left" {
+        var store: Store = undefined;
+        try store.init();
+        defer store.deinit();
+        try saveMany(&store, 100);
+        var page = try store.manager.list(gpa, .all, null, 3);
+        page.deinit();
+        try store.appendStaleEntries();
+        var repaired = try store.manager.list(gpa, .all, null, 3);
+        repaired.deinit();
+        try store.expectFileCoversIndex();
+        try store.expectFirstPagesMatch(null);
+    }
+
+    test "two processes that save at once while their appends refresh the recent file leave first pages that match the listing" {
+        var store: Store = undefined;
+        try store.init();
+        defer store.deinit();
+        try saveMany(&store, 4);
+        var page = try store.manager.list(gpa, .all, null, 3);
+        page.deinit();
+        var arena_state = std.heap.ArenaAllocator.init(gpa);
+        defer arena_state.deinit();
+        const before = (try currentStamp(&store.manager.env, arena_state.allocator())).?;
+        // A second manager on the same store holds its own `index.lock`
+        // handle, so the two exclude each other as two processes do.
+        const other = try api.Manager.init(gpa, io, .{ .root = store.root_path, .lock_wait_ms = 2000, .message_types = &message_types });
+        defer other.deinit();
+        const Saver = struct {
+            manager: *api.Manager,
+            workspace: []const u8,
+            first_ms: u64,
+            err: ?anyerror = null,
+
+            fn run(saver: *@This()) void {
+                saver.saveAll() catch |err| {
+                    saver.err = err;
+                };
+            }
+
+            fn saveAll(saver: *@This()) !void {
+                for (0..80) |i| {
+                    var buffer: [24]u8 = undefined;
+                    const id = try std.mem.print(&buffer, "{s}{d:0>10}", .{ saver.workspace[1..], i });
+                    const updated_ms = saver.first_ms + i * 1000;
+                    const s = try saver.manager.openImport(.{ .id = id, .workspace = saver.workspace, .host = .app, .created_ms = updated_ms - 1 });
+                    defer s.release();
+                    _ = try s.appendAt(&.{ .turn_started, message, .turn_committed }, updated_ms);
+                    try s.publishImport();
+                }
+            }
+        };
+        var savers = [_]Saver{
+            .{ .manager = store.manager, .workspace = "/w1", .first_ms = 2_000_000 },
+            .{ .manager = other, .workspace = "/w2", .first_ms = 2_000_500 },
+        };
+        {
+            var group: std.Io.Group = .init;
+            // Waits for every saver that started, also when a later one
+            // cannot start.
+            defer group.cancel(io);
+            for (&savers) |*saver| try group.concurrent(io, Saver.run, .{saver});
+            try group.await(io);
+        }
+        for (savers) |saver| if (saver.err) |err| return err;
+        const after = (try currentStamp(&store.manager.env, arena_state.allocator())).?;
+        try testing.expect(after.covered > before.covered);
+        try store.expectFirstPagesMatch(null);
     }
 
     test "a listing leaves a store with no session as it was" {

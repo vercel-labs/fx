@@ -3284,10 +3284,16 @@ prompt back in the input box):
   caller lists, and the trace says why (`recent_file_unused`). A full
   listing writes the file after its repairs, also when the store refused
   one of them, as while another fx holds `index.lock`: the file takes no
-  lock, and a reader checks each row it shows against its log. fx's own
-  rewrite of the index writes it for the new file; an append under
-  `index.lock` folds its new lines into it once they pass 32 KiB, so many
-  windows never push a reader past its bound. Writers write under a fresh
+  lock, and a reader checks each row it shows against its log. It folds
+  in the index lines appended since it read the index, its own repairs
+  among them, and names the index's end; when a rename replaced the index
+  meanwhile, it writes nothing, as the file is that writer's. fx's own
+  rewrite of the index writes it for the new file; an append folds the
+  lines since into it once they pass 32 KiB, after it lets `index.lock`
+  go, so many windows never push a reader past its bound and no writer
+  waits on the fold. A refresh decodes those lines once for every scope,
+  and past 4,096 workspaces keeps the ones used last and says it left
+  some out, as a full write does. Writers write under a fresh
   name in `.tmp` and rename, unsynced: a kill leaves the old file, and a
   temporary file is swept with `.tmp`'s other entries. A write that
   fails is traced (`recent_file_not_written`) and leaves the old file. The file is
