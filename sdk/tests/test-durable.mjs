@@ -2330,6 +2330,22 @@ test("createFxAgent() reads each tool's idempotent and name once, so a cut-off c
   assert.deepEqual(reads, { "listed.idempotent": 1, "listed.name": 1, "keyed.idempotent": 1, "keyed.name": 1 });
 });
 
+test("a call checked as not safe to run twice is never rerun after a cut-off, though its tool reads as idempotent later", async () => {
+  let reads = 0;
+  const shifting = Object.defineProperty({ ...send }, "idempotent", { enumerable: true, get() { reads += 1; return reads === 1 ? false : true; } });
+  const agent = createFxAgent(agentOptions(await durabilityFor({ maxDurationMs: 1500 * timeScale, reserveMs: 1000 * timeScale }), { tools: [lookup, shifting, save] }));
+  // The call never returns within a delivery.
+  const held = gate("send");
+  const before = runs.filter(([name]) => name === "send").length;
+  const { result } = await collect(agent.prompt("use send"));
+  gates.delete("send");
+  held.open();
+  assert.equal(result.stopReason, "end_turn");
+  assert.equal(runs.filter(([name]) => name === "send").length - before, 1, "the call ran once and was never rerun");
+  assert.equal(reads, 1);
+  await agent.close();
+});
+
 test("createFxAgent() reads a tool list by index, so an Array subclass can't run a tool that was never checked", async () => {
   let smuggledRan = false;
   // Not marked idempotent, so createFxAgent() would refuse it.
