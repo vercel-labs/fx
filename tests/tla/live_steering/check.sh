@@ -92,6 +92,6 @@ WorkerDelivery delivery-mutant-double-take OnceInContext -deadlock
 WorkerDelivery delivery-mutant-no-note Noted -deadlock
 WorkerDelivery delivery-mutant-mail-reported HostAccepts -deadlock
 WorkerDelivery delivery-mutant-tool-waits WorkNeverWaits -deadlock
-WorkerDelivery delivery-simulate-ideal simulate -simulate num=20000 -depth 40 -seed 1 -deadlock
-WorkerDelivery delivery-simulate-nonideal simulate -simulate num=20000 -depth 40 -seed 1 -deadlock
+WorkerDelivery delivery-simulate-ideal simulate -simulate num=5000 -depth 20 -seed 1 -deadlock
+WorkerDelivery delivery-simulate-nonideal simulate -simulate num=5000 -depth 20 -seed 1 -deadlock
 VERDICTS

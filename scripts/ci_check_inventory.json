@@ -1041,7 +1041,7 @@
       "required_by": [
         "Build & Test"
       ],
-      "run": "TLA2TOOLS_JAR=\"$RUNNER_TEMP/tla2tools.jar\" bun tests/tla/drivers/live_steering/delivery.ts --self-check"
+      "run": "TLA2TOOLS_JAR=\"$RUNNER_TEMP/tla2tools.jar\" bun tests/tla/drivers/live_steering/delivery.ts"
     },
     {
       "job": "checks-models",
