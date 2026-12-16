@@ -218,6 +218,29 @@ test "host Codex stream shows no token a refusal quotes, the sent one or another
     try std.testing.expect(std.mem.find(u8, shown, other) == null);
 }
 
+test "host Codex stream with host-managed access shows no token of a known shape a refusal quotes" {
+    const gateway_error_format = @import("../core/shared/gateway_error_format.zig");
+    const alloc = std.testing.allocator;
+    for ([_][]const u8{
+        "{\"detail\":\"rejected vck_HostCodexLeak0123456789 and 1//0gHostCodexRefresh0123456789abcde\"}",
+        "{\"detail\":\"rejected \\u0076ck_HostCodexLeak0123456789 and 1\\/\\/0gHostCodexRefresh0123456789abcde\"}",
+    }) |body| {
+        var fake = FakeTransport{ .responses = &.{.{ .status = 401, .body = body }} };
+        defer fake.deinit();
+        var context = Context{ .transport = fake.transport() };
+        var result = try provider(&context).stream(alloc, fake.request(.host_managed));
+        defer result.deinit(alloc);
+        const detail = result.failed.detail.?;
+        const shown = try gateway_error_format.formatHttpRecoveryDiagnostic(alloc, .unauthorized, detail);
+        defer alloc.free(shown);
+        for ([_][]const u8{ detail, shown }) |text| {
+            try std.testing.expect(std.mem.find(u8, text, "HostCodexLeak") == null);
+            try std.testing.expect(std.mem.find(u8, text, "HostCodexRefresh") == null);
+            try std.testing.expect(std.mem.find(u8, text, "rejected [redacted] and [redacted]") != null);
+        }
+    }
+}
+
 test "host Codex stream wipes every block that held a refusal's body" {
     const testing_allocator = @import("../core/shared/testing_allocator.zig");
     // The marker is not the token: the token's own header sites are not

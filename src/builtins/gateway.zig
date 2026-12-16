@@ -815,6 +815,7 @@ fn streamAgentCompletion(
         .admission = request.admission,
         .on_reasoning_chunk = agent_stream_provider_contract.EventSink.onReasoningChunk,
         .on_reasoning_start = agent_stream_provider_contract.EventSink.onReasoningStart,
+        .on_early_tool_start = agent_stream_provider_contract.EventSink.onEarlyToolStart,
         .on_tool_input_chunk = agent_stream_provider_contract.EventSink.onToolInputChunk,
         .on_tool_input_progress = agent_stream_provider_contract.EventSink.onToolInputProgress,
         .on_provider_tool_result = agent_stream_provider_contract.EventSink.onProviderToolResult,
@@ -857,7 +858,7 @@ fn streamAgentCompletion(
         // from the raw body, on `Wiping`; the detail and every diagnostic are
         // made from the masked body, so no copy of the key outlives the masker.
         const kind = gatewayFailureKind(alloc, result.status, result.err_body);
-        const detail = if (result.err_body) |body| try chat_completions_protocol.redactOwnedErrorBody(alloc, body, request.credential.secret() orelse "") else null;
+        const detail = if (result.err_body) |body| try chat_completions_protocol.redactOwnedErrorBody(alloc, body, request.credential.secret()) else null;
         const diagnostics = vercel_failure_diagnostics.collect(alloc, payload, detail);
         return .{ .failed = .{
             .kind = kind,
@@ -1241,13 +1242,15 @@ fn fetchCreditsWithFetch(
     defer result.deinit(alloc);
 
     if (result.status != .ok) {
-        // The refusal can quote the key the request sent. Only the masked copy
-        // is parsed and formatted; `result.deinit` wipes the raw body.
-        const masked = if (api_key) |key| chat_completions_protocol.redact_error_detail(alloc, result.body, &.{key}) catch {
+        // The refusal can quote the key the request sent, or a token of a
+        // known shape, JSON-escaped. Only the masked copy is parsed and
+        // formatted; `result.deinit` wipes the raw body.
+        var key_slot: [1][]const u8 = undefined;
+        const masked = chat_completions_protocol.redact_error_detail(alloc, result.body, chat_completions_protocol.secretList(&key_slot, api_key)) catch {
             return creditsErrorSnapshot(alloc, "failed to fetch credits from gateway");
-        } else null;
-        defer if (masked) |detail| alloc.free(detail);
-        const message = gateway_error_format.formatHttpErrorMessage(alloc, result.status, masked orelse result.body) catch {
+        };
+        defer alloc.free(masked);
+        const message = gateway_error_format.formatHttpErrorMessage(alloc, result.status, masked) catch {
             return creditsErrorSnapshot(alloc, "failed to fetch credits from gateway");
         };
         return .{ .err_message = message };
@@ -1538,7 +1541,7 @@ fn validateApiKey(
     if (gateway_endpoint.isSet()) return .accepted;
     var result = gateway_client.fetchGatewayGetResult(alloc, api_key, models_path) catch |err| {
         debug_trace.logf("auth", "api key validation failed err={s}", .{@errorName(err)});
-        return .unavailable;
+        return .{ .unavailable = err };
     };
     defer result.deinit(alloc);
     return apiKeyValidationForStatus(result.status);
@@ -1548,7 +1551,7 @@ fn apiKeyValidationForStatus(status: std.http.Status) api_key_validator_contract
     return switch (status) {
         .ok => .accepted,
         .unauthorized, .forbidden => .refused,
-        else => .unavailable,
+        else => .{ .unavailable = null },
     };
 }
 
@@ -1556,7 +1559,7 @@ test "API key validator preserves Gateway status mapping" {
     try std.testing.expectEqual(api_key_validator_contract.Result.accepted, apiKeyValidationForStatus(.ok));
     try std.testing.expectEqual(api_key_validator_contract.Result.refused, apiKeyValidationForStatus(.unauthorized));
     try std.testing.expectEqual(api_key_validator_contract.Result.refused, apiKeyValidationForStatus(.forbidden));
-    try std.testing.expectEqual(api_key_validator_contract.Result.unavailable, apiKeyValidationForStatus(.internal_server_error));
+    try std.testing.expectEqual(api_key_validator_contract.Result{ .unavailable = null }, apiKeyValidationForStatus(.internal_server_error));
 }
 
 pub fn preferredWebSearchBackendsOverride(raw: ?[]const u8) !?[]const web_search_contract.SearchBackendId {
@@ -2971,6 +2974,34 @@ test "a credits refusal that quotes the key leaves it out of the message and wip
     try std.testing.expect(std.mem.find(u8, message, "HTTP 400") != null);
     try std.testing.expect(std.mem.find(u8, message, "Invalid key") != null);
     try scan.expectWiped();
+}
+
+/// Answers 401 with a body that quotes a token of a known shape JSON-escaped,
+/// as a refusal of a request sent with no key in hand can.
+fn stubFetchCreditsRefusalQuotingTokenEscaped(
+    alloc: Allocator,
+    _: ?[]const u8,
+    _: []const u8,
+    _: *std.atomic.Value(bool),
+) anyerror!gateway_client.GetResult {
+    // With no `error.message`, the message shows the body whole, escapes and all.
+    const body = "{\"detail\":\"Invalid token \\u0076ck_CreditsLeak0123456789\"}";
+    return .{ .status = .unauthorized, .body = try alloc.dupe(u8, body) };
+}
+
+test "a credits refusal with no key in hand still leaves out a token of a known shape it quotes" {
+    var snapshot = fetchCreditsWithFetch(
+        std.testing.allocator,
+        null,
+        null,
+        &test_credits_never_cancelled,
+        stubFetchCreditsRefusalQuotingTokenEscaped,
+        stubRecordCreditsWait,
+    );
+    defer snapshot.deinit(std.testing.allocator);
+    const message = snapshot.err_message orelse return error.TestExpectedMessage;
+    try std.testing.expect(std.mem.find(u8, message, "CreditsLeak") == null);
+    try std.testing.expect(std.mem.find(u8, message, "Invalid token [redacted]") != null);
 }
 
 /// Answers 200 with credits that quote the secret escaped, so only the copies

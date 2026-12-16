@@ -11020,15 +11020,44 @@ describe("cli: credits", () => {
     async () => {
       const home = createIsolatedTestHome();
       let hasPass = true;
+      let tracePath = "";
+      const trace = () => (existsSync(tracePath) ? readFileSync(tracePath, "utf8") : "");
+      const creditsAnswer = () => Response.json({ balance: "5.00", token_pass: hasPass ? { remaining: "79.92906" } : null });
+      // While set, the credits check's answer waits for the run's model
+      // request, so the run chooses its model on the saved answer alone.
+      let holdCredits = false;
+      const held: Array<() => void> = [];
+      const releaseHeld = () => {
+        holdCredits = false;
+        for (const send of held.splice(0)) send();
+      };
+      let lookupFinished: Promise<void> = Promise.resolve();
+      // The test's end stops the lookup wait, so it does not poll a removed folder.
+      const stopLookupWait = new AbortController();
       const gateway = startFakeGateway([
         fakeGatewayFinalText("TOKEN_PASS_ASK"),
         fakeGatewayFinalText("CHOSEN_MODEL_ASK"),
-        fakeGatewayFinalText("SAVED_ANSWER_ASK"),
+        async () => {
+          // fx chose the model before the check answered. Send the answer,
+          // and reply once the lookup has it, so the run saves it at its end.
+          releaseHeld();
+          lookupFinished = pollUntil(
+            home,
+            () => trace().includes("[credits] lookup finished"),
+            10_000,
+            "`[credits] lookup finished` in the trace",
+            stopLookupWait.signal,
+          );
+          await lookupFinished.catch(() => {});
+          return fakeGatewayFinalText("SAVED_ANSWER_ASK");
+        },
         fakeGatewayFinalText("NO_PASS_ASK"),
       ], {
-        usage: (url) => url.pathname === "/coding-agent/v1/credits"
-          ? Response.json({ balance: "5.00", token_pass: hasPass ? { remaining: "79.92906" } : null })
-          : null,
+        usage: (url) => {
+          if (url.pathname !== "/coding-agent/v1/credits") return null;
+          if (!holdCredits) return creditsAnswer();
+          return new Promise<Response>((resolve) => held.push(() => resolve(creditsAnswer())));
+        },
       });
       try {
         const env = {
@@ -11041,11 +11070,16 @@ describe("cli: credits", () => {
           FX_GATEWAY_CHAT_URL: gateway.chatUrl,
           FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
           FX_TEST_GATEWAY_CREDITS_URL: `${gateway.baseUrl}/coding-agent/v1/credits`,
+          FX_TRACE_SCOPES: "credits",
         };
         const ask = async (args: string[], answer: string) => {
           // Runs that save their session save the answer too; a --no-save run
           // leaves the profile as it was.
-          const result = await runFx(["ask", "--json", ...args, "Which model answers?"], { env, timeoutMs: TIMEOUT });
+          tracePath = join(home, `${answer}.trace.log`);
+          const result = await runFx(["ask", "--json", ...args, "Which model answers?"], {
+            env: { ...env, FX_TRACE_LOG: tracePath },
+            timeoutMs: TIMEOUT,
+          });
           expect(result.code, result.stderr).toBe(0);
           expect(result.stdout).toContain(answer);
         };
@@ -11064,11 +11098,57 @@ describe("cli: credits", () => {
         // The team loses Token Pass: this run still follows the saved
         // answer, its check saves the new one, and the next run follows it.
         hasPass = false;
+        holdCredits = true;
         await ask([], "SAVED_ANSWER_ASK");
+        await lookupFinished;
         expect(models()[2]).toBe("deepseek/deepseek-v4.1-flash");
         expect(saved()).toEqual(["no_pass"]);
         await ask([], "NO_PASS_ASK");
         expect(models()[3]).toBe("google/gemini-4-neon");
+      } finally {
+        stopLookupWait.abort();
+        releaseHeld();
+        gateway.stop();
+        cleanupIsolatedTestHome(home);
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "fx ask --resume goes on with the Token Pass default its session started on",
+    async () => {
+      const home = createIsolatedTestHome();
+      const gateway = startFakeGateway([fakeGatewayFinalText("TOKEN_PASS_START_ASK"), fakeGatewayFinalText("TOKEN_PASS_RESUMED_ASK")], {
+        usage: (url) => url.pathname === "/coding-agent/v1/credits"
+          ? Response.json({ balance: "5.00", token_pass: { remaining: "79.92906" } })
+          : null,
+      });
+      try {
+        const env = {
+          AI_GATEWAY_API_KEY: "fake-token-pass-resume-ask-key",
+          VERCEL_OIDC_TOKEN: undefined,
+          HOME: home,
+          FX_MODEL: undefined,
+          FX_DISABLE_KEYCHAIN: "1",
+          FX_GATEWAY_BASE_URL: gateway.baseUrl,
+          FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+          FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+          FX_TEST_GATEWAY_CREDITS_URL: `${gateway.baseUrl}/coding-agent/v1/credits`,
+        };
+        const first = await runFx(["ask", "--json", "Which model answers?"], { env, timeoutMs: TIMEOUT });
+        expect(first.code, first.stderr).toBe(0);
+        const sessionId = JSON.parse(first.stdout).session_id;
+        const resumed = await runFx(["ask", "--json", "--resume", sessionId, "Which model answers now?"], { env, timeoutMs: TIMEOUT });
+        expect(resumed.code, resumed.stderr).toBe(0);
+        expect(resumed.stdout).toContain("TOKEN_PASS_RESUMED_ASK");
+        expect({
+          sent: gateway.requests.map((request) => request.headers.get("ai-language-model-id")),
+          reported: JSON.parse(resumed.stdout).model,
+        }).toEqual({
+          sent: ["deepseek/deepseek-v4.1-flash", "deepseek/deepseek-v4.1-flash"],
+          reported: "deepseek/deepseek-v4.1-flash",
+        });
       } finally {
         gateway.stop();
         cleanupIsolatedTestHome(home);
@@ -16713,14 +16793,14 @@ describe("fx login Token Pass status", () => {
   );
 
   test(
-    "fx ask names its version and stable channel in turn context for dev-channel doc checks",
+    "fx ask reports its version and channel without prescribing a product or release workflow",
     async () => {
       const home = createIsolatedTestHome();
       const workspace = join(home, "workspace");
       mkdirSync(workspace);
       const gateway = startFakeGateway([fakeGatewayFinalText("ASK_VERSION_OK")]);
       try {
-        const ask = await runFx(["ask", "--json", "--no-save", "Which fx am I running?"], {
+        const ask = await runFx(["ask", "--json", "--no-save", "Explain this project's release process."], {
           cwd: workspace,
           env: {
             AI_GATEWAY_API_KEY: "fake-ask-version-key",
@@ -16744,9 +16824,11 @@ describe("fx login Token Pass status", () => {
           .join("\n");
         // The E2E binary is a stable build, as the --version test above expects.
         expect(system).toContain(`<fx-turn-context>\nfx_version: ${sourceVersion()}\nfx_channel: stable\nworkspace_root: `);
-        expect(system).toContain("For fx help fetch https://fx.sh/llms.txt first.");
-        expect(system).toContain("If fx_channel is stable and fx_version predates a dev-only feature, recommend `fx upgrade --channel dev`");
-        expect(system).toContain("or waiting for release instead of trying it.");
+        expect(system).toContain("Check versions when they matter");
+        expect(system).toContain("For help using fx, consult https://fx.sh/llms.txt when needed.");
+        expect(system).not.toContain("fetch https://fx.sh/llms.txt first");
+        expect(system).not.toContain("fx upgrade --channel dev");
+        expect(system).not.toContain("patch, minor and major");
       } finally {
         gateway.stop();
         cleanupIsolatedTestHome(home);

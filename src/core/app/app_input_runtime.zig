@@ -1787,10 +1787,10 @@ pub fn Runtime(comptime App: type) type {
 
         /// The input state besides the draft that a composer edit resets:
         /// `openPasteCapture` clears the gestures and the input limit
-        /// notice, for text the terminal sent also a character half typed
-        /// and the terminal's escape decoder (`TerminalInput.restart`, not
-        /// Ctrl+V's clipboard text), and a pasted `$name` opens the skills
-        /// menu. All of it belongs to the
+        /// notice, for a bracketed paste also a character half typed and the
+        /// terminal's escape decoder (`TerminalInput.restart`, not decoded
+        /// text such as a paste event's or Ctrl+V's), and a pasted `$name`
+        /// opens the skills menu. All of it belongs to the
         /// agent on screen, so an edit of a hidden agent's draft runs on
         /// this scratch state instead (`editHiddenDraft`). The draft's own
         /// lists go into the scratch picker for the edit.
@@ -2478,14 +2478,17 @@ pub fn Runtime(comptime App: type) type {
         }
 
         /// Whether an Enter now would be the view's own: no prompt, no agent
-        /// list and no picker holds the keys. Ctrl+C is not this question: an
-        /// existing question prompt and the out-of-credits picker both cancel
-        /// on it (`src/ui/input/runtime.zig:141`), so the card cancels too.
+        /// list and no picker holds the keys. The sign-in picker and its key
+        /// field take Enter where they show, such as the team pick after the
+        /// card's Sign in. Ctrl+C is not this question: an existing question
+        /// prompt and the out-of-credits picker both cancel on it
+        /// (`src/ui/input/runtime.zig:141`), so the card cancels too.
         fn composerOwnsKeys(app: *App, agent: *AppAgent) bool {
             if (agent.approval_prompt.isActive() or agent.question_prompt.isActive()) return false;
             if (comptime agents.hasAgentField(App, "wait_card_prompt")) {
                 if (agent.wait_card_prompt.isActive()) return false;
             }
+            if (composer_menus.signInPlace(app, agent) != .hidden) return false;
             if (provider_picker_runtime.Runtime(App).hasQuery(app)) return false;
             if (inlinePickerTakesEnter(app)) return false;
             return !agentsMenuActive(app);
@@ -3380,6 +3383,12 @@ pub fn Runtime(comptime App: type) type {
             if (comptime @hasDecl(App, "cancelPromptRetryAfterAuth")) {
                 app.cancelPromptRetryAfterAuth(agent);
             }
+        }
+
+        /// The agent the open sign-in acts for (`app_agents_runtime.signInAgent`).
+        fn signInAgent(app: *App, agent: *AppAgent) *AppAgent {
+            if (comptime !@hasDecl(App, "signInAgentFor")) return agent;
+            return app.signInAgentFor(agent);
         }
 
         fn commandSkillsMenuActive(app: *App) bool {
@@ -5173,6 +5182,19 @@ pub fn Runtime(comptime App: type) type {
                 if (!prompt_shows and composer_menus.signInPlace(app, agent) == .composer and popOrCloseAuthPicker(app, agent)) {
                     _ = disarmEscapeClear(app);
                     _ = disarmEscapeInterrupt(app, "key_field");
+                    app.shell.render_requests.request(.footer);
+                    return;
+                }
+                // A sign-in a view opened for a subagent's wait, on another
+                // agent's screen, is not this turn's: Esc closes it, as with
+                // no turn, and the turn goes on. On the subagent's own screen
+                // it is its turn's, which Esc ends with it, below.
+                const sign_in_agent = signInAgent(app, agent);
+                if (!prompt_shows and sign_in_agent != agent and composer_menus.signInOnTop(app, agent) and
+                    popOrCloseAuthPicker(app, sign_in_agent))
+                {
+                    _ = disarmEscapeClear(app);
+                    _ = disarmEscapeInterrupt(app, "subagent_sign_in");
                     app.shell.render_requests.request(.footer);
                     return;
                 }

@@ -35,6 +35,11 @@ WORKFLOWS = ".github/workflows/"
 SCRATCH_GIT_SECONDS = 120
 DETECTOR_SECONDS = 120
 
+# A new path goes into the detectors' case arms, which bash runs while the
+# move is planned, and onto zig's command line, so a moved file's path holds
+# no shell or glob syntax, and no segment that reads as an option. Then each
+# ` | <path>` the move adds to an arm is one literal pattern.
+SAFE_SEGMENT = re.compile(r"[A-Za-z0-9_.][A-Za-z0-9_.-]*")
 CASE_START = re.compile(r'^\s*case\s+"\$path"\s+in\s*$')
 FILTER_KEY = re.compile(r"^(\s*)(paths|paths-ignore):\s*(.*?)\s*$")
 # A flow list on one line, with an optional comment after it.
@@ -44,6 +49,10 @@ FLOW_ITEM = re.compile(r"""'[^']*'|"[^"]*"|[^,\s][^,]*""")
 
 class MoveError(Exception):
     """A move that a check refuses, before the tree changes."""
+
+
+def is_safe_path(path: str) -> bool:
+    return all(SAFE_SEGMENT.fullmatch(part) for part in path.split("/"))
 
 
 def keep_ci_jobs(olds: dict[str, str], now: Callable[[str], str], files: dict[str, str]) -> tuple[dict[str, str], int]:
@@ -194,7 +203,11 @@ class DetectorRunner:
 def first_arms(text: str, path: str) -> tuple[int | None, ...]:
     """For each `case "$path" in` block, the arm, counted from 0 over all
     blocks, that takes `path` first, or None. Bash runs only that arm."""
-    arms = case_arms(text)
+    return first_arms_in(case_arms(text), path)
+
+
+def first_arms_in(arms: list[CaseArm], path: str) -> tuple[int | None, ...]:
+    """first_arms of a detector whose case arms are `arms`."""
     blocks = sorted({arm.block for arm in arms})
     return tuple(next((i for i, arm in enumerate(arms) if arm.block == block and arm_matches(arm, path)), None) for block in blocks)
 

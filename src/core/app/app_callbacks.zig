@@ -595,6 +595,7 @@ pub fn Bindings(comptime App: type) type {
                 .format_tool_execution_error = agentFormatToolExecutionError,
                 .record_tool_call_rejected = agentRecordToolCallRejected,
                 .record_tool_call_failed = agentRecordToolCallFailed,
+                .note_steering_replaced_request = agentNoteSteeringReplacedRequest,
                 .report_usage = agentReportUsage,
                 .report_inner_tool_usage = agentReportInnerToolUsage,
                 .diff_marker_styles = .{
@@ -731,6 +732,7 @@ pub fn Bindings(comptime App: type) type {
                 .code_block = agentPushCodeBlock,
                 .thematic_rule = agentPushThematicRule,
                 .assistant_tail = agentPushAssistantTail,
+                .open_line_preview = .live,
             };
         }
 
@@ -1329,11 +1331,16 @@ pub fn Bindings(comptime App: type) type {
                 .model_output = model_output,
                 .outcome = .rejected,
                 .started_at_ms = io_mod.milliTimestamp(),
+                .subagent_id = trace.subagent_id,
                 .turn_id = trace.turn_id,
                 .step_id = trace.step_id,
                 .chat = traceChatOfContext(ctx),
                 .call_id = call.id,
             });
+        }
+
+        fn agentNoteSteeringReplacedRequest(_: *anyopaque, turn_id: u64, step_id: u64, subagent_id: u64) void {
+            diagnostics.markNetworkCallReplacedBySteering(turn_id, step_id, subagent_id);
         }
 
         fn agentRecordToolCallFailed(
@@ -1351,6 +1358,7 @@ pub fn Bindings(comptime App: type) type {
                 .model_output = model_output,
                 .outcome = .tool_failed,
                 .started_at_ms = io_mod.milliTimestamp(),
+                .subagent_id = trace.subagent_id,
                 .turn_id = trace.turn_id,
                 .step_id = trace.step_id,
                 .chat = traceChatOfContext(ctx),
@@ -1645,11 +1653,11 @@ pub fn Bindings(comptime App: type) type {
             try app_worker_runtime.Runtime(App).pushThematicRule(app, agent);
         }
 
-        fn agentPushAssistantTail(ctx: *anyopaque, alloc: std.mem.Allocator, events: []assistant_presentation.Event) !void {
+        fn agentPushAssistantTail(ctx: *anyopaque, alloc: std.mem.Allocator, update: assistant_presentation.AssistantTailUpdate) !void {
             const agent: *AppAgent = @ptrCast(@alignCast(ctx));
             const app = appOf(agent);
-            try app_worker_runtime.Runtime(App).pushAssistantTail(app, agent, events);
-            assistant_presentation.freeEventSlice(alloc, events);
+            try app_worker_runtime.Runtime(App).pushAssistantTail(app, agent, update);
+            update.deinit(alloc);
         }
 
         fn agentPushToolLifecycle(
@@ -1954,31 +1962,29 @@ pub fn Bindings(comptime App: type) type {
         }
 
         /// The tail goes to the screen's transcript; its id is the pacer's tail.
-        fn workerBridgeAppendAssistantTail(ctx: *anyopaque, events: []assistant_presentation.Event, queued_ns: i128) !void {
+        fn workerBridgeAppendAssistantTail(ctx: *anyopaque, update: assistant_presentation.AssistantTailUpdate, _: i128) !void {
             const agent: *AppAgent = @ptrCast(@alignCast(ctx));
             const app = appOf(agent);
-            if (events.len == 0 and !app.pacer.hasPendingText() and !app.pacer.hasTail()) {
-                assistant_presentation.freeEventSlice(std.heap.c_allocator, events);
+            if (update.mode == .replace and update.events.len == 0 and !app.pacer.hasPendingText()) {
+                update.deinit(std.heap.c_allocator);
+                app.pacer.dropTail();
+                app.shell.discardStagedAssistantTail();
                 app.shell.clearAssistantTail(app.alloc);
-                app.pacer.tailCleared();
                 return;
             }
-            const shape: assistant_pacer.TailShape = .{
-                .words = assistant_presentation.wordCount(events),
-                .bytes = assistant_presentation.textBytes(events),
-            };
-            const id = app.shell.stageAssistantTail(std.heap.c_allocator, events);
-            try app.pacer.setTailAt(app.alloc, id, queued_ns, shape);
+            const id = app.shell.stageAssistantTailUpdate(
+                std.heap.c_allocator,
+                update.mode,
+                update.prefix_delta,
+                update.events,
+            );
+            try app.pacer.setTail(app.alloc, id);
         }
 
         fn workerBridgeDrainAssistantText(ctx: *anyopaque) !app_worker_runtime.AssistantTextDrainResult {
             const agent: *AppAgent = @ptrCast(@alignCast(ctx));
             const app = appOf(agent);
-            const now_ns = io_mod.nanoTimestamp();
-            if (!pacerPausedByPrompt(app, agent) and app.pacer.boundaryWaits(now_ns)) {
-                return .blocked;
-            }
-            try app.pacer.flushPresentationAtBoundary(app.alloc, now_ns, app.pacerCallbacks());
+            try app.pacer.flushPresentationAtBoundary(app.alloc, io_mod.nanoTimestamp(), app.pacerCallbacks());
             return .drained;
         }
 
@@ -2162,7 +2168,7 @@ pub fn Bindings(comptime App: type) type {
             if (app.pacer.deferFinish(presentation)) return .retained;
             if (comptime @hasDecl(App, "finishPromptPresentation")) {
                 switch (app.finishPromptPresentation(presentation)) {
-                    .committed => {},
+                    .committed => app.pacer.noteImmediateFinish(presentation),
                     .presentation_failed => |err| debug_trace.logf(
                         "worker",
                         "immediate finish presentation failed kind=turn_summary size=1 reason={s}",
@@ -2262,7 +2268,7 @@ const FakeWorker = struct {
             switch (event) {
                 .assistant_presentation => |presentation| switch (presentation) {
                     .table, .code_block => return error.TestSemanticPresentationPublicationFailure,
-                    .text, .thematic_rule, .attempt_start, .operational_text_shown, .attempt_restart, .assistant_tail => {},
+                    .text, .thematic_rule, .attempt_start, .operational_text_shown, .attempt_restart, .assistant_tail, .staged_assistant_tail => {},
                 },
                 else => {},
             }
@@ -2343,17 +2349,12 @@ const FakeSession = struct {
 const FakePacer = struct {
     text: std.ArrayList(u8) = .empty,
     defer_history: bool = false,
-    block_drain: bool = false,
     enqueue_count: usize = 0,
     flush_count: usize = 0,
     tail_id: ?u64 = null,
 
     pub fn hasPending(self: *const FakePacer) bool {
-        return self.block_drain;
-    }
-
-    pub fn boundaryWaits(self: *const FakePacer, _: i128) bool {
-        return self.block_drain;
+        return self.text.items.len > 0 or self.tail_id != null;
     }
 
     pub fn hasPendingText(self: *const FakePacer) bool {
@@ -2377,9 +2378,7 @@ const FakePacer = struct {
         self.tail_id = null;
     }
 
-    pub fn tailCleared(_: *FakePacer) void {}
-
-    pub fn setTailAt(self: *FakePacer, alloc: std.mem.Allocator, id: u64, _: i128, _: assistant_pacer.TailShape) !void {
+    pub fn setTail(self: *FakePacer, alloc: std.mem.Allocator, id: u64) !void {
         _ = alloc;
         self.tail_id = id;
     }
@@ -2388,6 +2387,8 @@ const FakePacer = struct {
         _ = presentation;
         return self.defer_history;
     }
+
+    pub fn noteImmediateFinish(_: *FakePacer, _: assistant_pacer.DeferredPresentation) void {}
 
     pub fn takeDeferredSaveFailure(_: *FakePacer) ?anyerror {
         return null;
@@ -2418,7 +2419,20 @@ const FakeShell = struct {
         return 0;
     }
 
+    fn stageAssistantTailUpdate(
+        _: *FakeShell,
+        alloc: std.mem.Allocator,
+        _: assistant_presentation.AssistantTailMode,
+        prefix_delta: []u8,
+        events: []assistant_presentation.Event,
+    ) u64 {
+        if (prefix_delta.len > 0) alloc.free(prefix_delta);
+        assistant_presentation.freeEventSlice(alloc, events);
+        return 0;
+    }
+
     pub fn clearAssistantTail(_: *FakeShell, _: std.mem.Allocator) void {}
+    pub fn discardStagedAssistantTail(_: *FakeShell) void {}
 
     pub fn replaceableEntryId(self: *FakeShell) ?u32 {
         _ = self;
@@ -3302,6 +3316,41 @@ test "agent deps record rejected tool calls in feedback diagnostics" {
     try std.testing.expectEqual(@as(u64, 0), buf[0].subagent_id);
     try std.testing.expectEqual(@as(u64, 7), buf[0].turn_id);
     try std.testing.expectEqual(@as(u64, 12), buf[0].step_id);
+}
+
+test "agent deps record a subagent's rejected and failed tool calls as its own" {
+    var app = FakeApp.init(std.testing.allocator);
+    defer app.deinit();
+    diagnostics.resetForTest();
+    defer diagnostics.resetForTest();
+
+    const deps = Bindings(FakeApp).agentRuntimeDeps(&app, (&app).agent());
+    const rejected = deps.record_tool_call_rejected orelse return error.TestExpectedEqual;
+    const failed = deps.record_tool_call_failed orelse return error.TestExpectedEqual;
+    const trace: debug_trace.TraceContext = .{ .subagent_id = 3, .turn_id = 7, .step_id = 12 };
+    try rejected(deps.ctx, std.testing.allocator, .{
+        .id = "denied",
+        .name = "run_command",
+        .arguments_json = "{\"command\":\"touch /tmp/denied\"}",
+    }, "{\"error\":{\"type\":\"tool_permission_denied\"}}", null, null, trace);
+    try failed(deps.ctx, std.testing.allocator, .{
+        .id = "missing",
+        .name = "edit_file",
+        .arguments_json = "{\"path\":\"a.txt\"}",
+    }, "{\"error\":{\"type\":\"old_string_not_found\"}}", null, null, trace);
+
+    var window: [2]diagnostics.ToolCallMetric = undefined;
+    try std.testing.expectEqual(@as(usize, 2), diagnostics.snapshotToolCalls(&window));
+    var kept: [2]diagnostics.FailedToolCall = undefined;
+    try std.testing.expectEqual(@as(usize, 2), diagnostics.snapshotFailedToolCalls(&kept));
+    try std.testing.expectEqual(diagnostics.ToolCallOutcome.rejected, window[0].outcome);
+    try std.testing.expectEqual(diagnostics.ToolCallOutcome.tool_failed, window[1].outcome);
+    for (window) |row| {
+        try std.testing.expectEqual(@as(u64, 3), row.subagent_id);
+        try std.testing.expectEqual(@as(u64, 7), row.turn_id);
+        try std.testing.expectEqual(@as(u64, 12), row.step_id);
+    }
+    for (kept) |row| try std.testing.expectEqual(@as(u64, 3), row.subagent_id);
 }
 
 test "app semantic presentation sink retains payload ownership only after successful queueing" {
@@ -4220,24 +4269,18 @@ test "pacerPausedByPrompt pauses for a key entry only while it shows" {
     try std.testing.expect(pausedByPrompt(&app, &app.main_agent));
 }
 
-test "workerBridgeDrainAssistantText blocks while pacer has pending output" {
+test "workerBridgeDrainAssistantText flushes pending output immediately without blocking" {
     var app = FakeApp.init(std.testing.allocator);
     defer app.deinit();
-    app.pacer.block_drain = true;
+    try app.pacer.enqueue(std.testing.allocator, "pending reply");
 
     const deps = Bindings(FakeApp).workerEventHandlers((&app).agent());
-    try std.testing.expectEqual(
-        app_worker_runtime.AssistantTextDrainResult.blocked,
-        try deps.drain_assistant_text(deps.ctx),
-    );
-    try std.testing.expectEqual(@as(usize, 0), app.pacer.flush_count);
-
-    app.pacer.block_drain = false;
     try std.testing.expectEqual(
         app_worker_runtime.AssistantTextDrainResult.drained,
         try deps.drain_assistant_text(deps.ctx),
     );
     try std.testing.expectEqual(@as(usize, 1), app.pacer.flush_count);
+    try std.testing.expectEqual(@as(usize, 0), app.pacer.text.items.len);
 }
 
 const CommitSplitTestApp = struct {
@@ -4692,7 +4735,7 @@ test "word steps the worker queued a reveal window ago show at once, so the tool
     try std.testing.expectEqual(@as(usize, 0), agent.worker.worker_events.pending().len);
 }
 
-test "word steps the worker queued within the reveal window keep the tool row after them waiting" {
+test "freshly queued words and tail flush at once before a tool row without waiting" {
     const alloc = std.testing.allocator;
     var app = CommitSplitTestApp{
         .alloc = alloc,
@@ -4710,23 +4753,26 @@ test "word steps the worker queued within the reveal window keep the tool row af
     const worker_alloc = std.heap.c_allocator;
     var tail_text = "open line".*;
     var tail = [_]assistant_presentation.Event{.{ .text = &tail_text }};
-    try agent.worker.pushEvent(worker_alloc, .{ .assistant_presentation = .{ .text = @constCast("word ") } });
-    // Queued a minute ahead, so the step stays inside the window however
-    // slowly the test reaches the drain.
+    try agent.worker.pushEvent(worker_alloc, .{ .assistant_presentation = .{ .text = @constCast("word one two three ") } });
     try agent.worker.pushEvent(worker_alloc, .{ .assistant_presentation = .{ .assistant_tail = .{
         .events = &tail,
         .queued_ns = io_mod.nanoTimestamp() + 60 * std.time.ns_per_s,
     } } });
     try agent.worker.pushEvent(worker_alloc, .{ .tool_lifecycle = &.{ .provisional = .{
-        .id = .{ .turn_id = 2, .call_id = "call_after_words" },
+        .id = .{ .turn_id = 2, .call_id = "call_immediate_boundary" },
         .tool_name = "shell",
         .activity_kind = .command,
     } } });
 
     try app_worker_runtime.Runtime(CommitSplitTestApp).tick(&app, agent, Bindings(CommitSplitTestApp).workerEventHandlers(agent));
 
-    try std.testing.expect(app.pacer.hasPending());
-    try std.testing.expectEqual(@as(usize, 1), agent.worker.worker_events.pending().len);
+    try std.testing.expect(!app.pacer.hasPending());
+    try std.testing.expectEqual(@as(usize, 0), agent.worker.worker_events.pending().len);
+    try std.testing.expectEqual(@as(usize, 2), app.shell.notebook.entries.items.len);
+    try std.testing.expect(app.shell.notebook.entries.items[0] == .assistant_turn);
+    try std.testing.expect(std.mem.find(u8, app.shell.notebook.entries.items[0].assistant_turn.segments.text.items, "word one two three ") != null);
+    try std.testing.expect(app.shell.notebook.entries.items[1] == .raw_bytes);
+    try std.testing.expect(app.shell.notebook.entries.items[1].raw_bytes.class == .tool_status);
 }
 
 test "save failure during pending paced reply defers save-failure notice until reply finishes" {
