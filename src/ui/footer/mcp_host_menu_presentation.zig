@@ -783,16 +783,9 @@ const Scrolled = struct { top: usize, lines: usize, below: usize };
 /// keeps the selection in view for its `State.window`, and a panel that
 /// shrank since the last move moves the view itself until the next one.
 fn scrolled(state: menu.State, l: menu.Layout, window: usize) Scrolled {
-    const shown = @max(window -| 1, 1);
-    var top = @min(state.top, l.lines() - shown);
-    const position = l.position(state.selection);
-    const at = l.line(position);
-    if (at < top) top = at;
-    if (at >= top + shown) top = at + 1 - shown;
-    top = @min(top, l.lines() - shown);
-    if (position == 0) top = 0;
+    const top = l.scrollTop(state.top, state.selection, window);
     var lines = window;
-    if (top + lines < l.lines()) lines -= 1;
+    if (top + lines < l.lines()) lines = l.shownIn(window);
     lines = @min(lines, l.lines() - top);
     return .{ .top = top, .lines = lines, .below = l.lines() - top - lines };
 }
@@ -1518,28 +1511,66 @@ test "a tool filter that keeps no tool, or waits for the tools, draws nothing se
 }
 
 test "on a short panel, a tool filter that keeps no tool, or waits for the tools, still shows why" {
-    const rows = [_]menu.Row{.{ .status = testStatus("fixture", .ready), .target = "https://h/mcp" }};
+    var from_mod = testStatus("modsrv", .ready);
+    from_mod.source = .mod;
+    const servers = [_]struct { row: menu.Row, budgets: []const u16 }{
+        .{ .row = .{ .status = testStatus("fixture", .ready), .target = "https://h/mcp" }, .budgets = &.{ 3, 4, 5, 6, 8 } },
+        // A mod's server offers no choice, so the filter's place is the
+        // first line past its screen.
+        .{ .row = .{ .status = from_mod, .target = "https://h/mcp" }, .budgets = &.{ 3, 4, 5, 6, 7 } },
+    };
     const tools = [_]menu.Tool{.{ .name = "echo", .description = "Echo text" }};
-    for ([_]menu.Tools{ .{ .ready = &tools }, .loading }) |listed| {
-        for ([_]u16{ 3, 4, 5, 6, 8 }) |budget| {
-            var p: Projection = .{ .rows = &rows, .tools = listed };
-            menu.open(&p.state);
-            _ = menu.press(&p.state, .{ .rows = &rows }, .enter);
-            p.state.window = serverWindow(budget);
-            p.filter = if (listed == .ready) "zzz" else "echo";
-            const l = menu.serverLayout(rows[0], p.tools, p.filter, p.state.window);
-            try testing.expect(l.lines() > l.window);
-            menu.filterChanged(&p.state, .{ .rows = &rows, .open = rows[0], .layout = l });
-            _ = menu.settle(&p.state, .{ .rows = &rows, .open = rows[0], .layout = l });
-            const text = try renderIn(p, 88, budget);
-            defer testing.allocator.free(text);
-            const why = if (listed == .ready) "  no matching tools.\n" else "loading tools…\n";
-            try testing.expect(std.mem.find(u8, text, why) != null);
-            // Only the row kept for what's below stays blank.
-            try testing.expect(!std.mem.endsWith(u8, text, "\n\n\n"));
-            // The panel scrolls the lines as the menu's next key finds them.
-            try testing.expectEqual(p.state.top, scrolled(p.state, l, p.state.window).top);
+    const cases = [_]struct { tools: menu.Tools, filter: []const u8, shows: []const u8 }{
+        .{ .tools = .{ .ready = &tools }, .filter = "zzz", .shows = "  no matching tools.\n" },
+        .{ .tools = .loading, .filter = "echo", .shows = "loading tools…\n" },
+        .{ .tools = .{ .ready = &tools }, .filter = "echo", .shows = "  echo " },
+    };
+    for (servers) |server| {
+        const rows = [_]menu.Row{server.row};
+        for (cases) |case| {
+            for (server.budgets) |budget| {
+                var p: Projection = .{ .rows = &rows, .tools = case.tools };
+                menu.open(&p.state);
+                _ = menu.press(&p.state, .{ .rows = &rows }, .enter);
+                p.state.window = serverWindow(budget);
+                p.filter = case.filter;
+                const l = menu.serverLayout(rows[0], p.tools, p.filter, p.state.window);
+                try testing.expect(l.lines() > l.window);
+                menu.filterChanged(&p.state, .{ .rows = &rows, .open = rows[0], .layout = l });
+                _ = menu.settle(&p.state, .{ .rows = &rows, .open = rows[0], .layout = l });
+                const text = try renderIn(p, 88, budget);
+                defer testing.allocator.free(text);
+                try testing.expect(std.mem.find(u8, text, case.shows) != null);
+                // Only the row kept for what's below stays blank.
+                try testing.expect(!std.mem.endsWith(u8, text, "\n\n\n"));
+                // The panel scrolls the lines as the menu's next key finds them.
+                try testing.expectEqual(p.state.top, scrolled(p.state, l, p.state.window).top);
+            }
         }
+    }
+}
+
+test "on a short panel, Remove and the question it asks on its row stay in view" {
+    const rows = [_]menu.Row{.{ .status = testStatus("github", .ready), .target = "https://h/mcp" }};
+    const tools = [_]menu.Tool{ .{ .name = "create_issue", .description = "" }, .{ .name = "search_code", .description = "" } };
+    for ([_]u16{ 3, 4, 5, 6, 7 }) |budget| {
+        var p: Projection = .{ .rows = &rows, .tools = .{ .ready = &tools } };
+        menu.open(&p.state);
+        _ = menu.press(&p.state, .{ .rows = &rows }, .enter);
+        p.state.window = serverWindow(budget);
+        const l = menu.serverLayout(rows[0], p.tools, p.filter, p.state.window);
+        try testing.expect(l.lines() > l.window);
+        const view: menu.View = .{ .rows = &rows, .open = rows[0], .layout = l };
+        _ = menu.press(&p.state, view, .down);
+        _ = menu.press(&p.state, view, .up);
+        const selected = try renderIn(p, 88, budget);
+        defer testing.allocator.free(selected);
+        try testing.expect(std.mem.find(u8, selected, "  Remove ") != null);
+        try testing.expectEqual(menu.Effect.none, menu.press(&p.state, view, .enter));
+        try testing.expectEqual(menu.Screen.confirm, p.state.screen);
+        const asked = try renderIn(p, 88, budget);
+        defer testing.allocator.free(asked);
+        try testing.expect(std.mem.find(u8, asked, "yes  no\n") != null);
     }
 }
 

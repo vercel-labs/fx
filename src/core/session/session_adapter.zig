@@ -2908,7 +2908,7 @@ pub const Session = struct {
         if (self.saved()) return self.folderPath(alloc);
         var name_buf: [16]u8 = undefined;
         const name = std.mem.print(&name_buf, "{x:0>16}", .{std.hash.Wyhash.hash(0, workspace)}) catch unreachable;
-        return profile_paths.rootPath(alloc, self.store.home, &.{ "drafts", name });
+        return profile_paths.rootPath(alloc, self.store.home, &.{ profile_paths.drafts_dir_name, name });
     }
 
     /// Which folder `draftFolder` names: it changes with the session, and
@@ -9000,7 +9000,7 @@ noinline fn replay(
                         continue;
                     }
                     if (std.mem.eql(u8, piece.type, steering_handoff_type)) {
-                        steering_handoff = !builder.isIdle() and std.mem.eql(u8, piece.data, "{}");
+                        steering_handoff = steeringHandoffItem(src, &builder, piece);
                         continue;
                     }
                     if (std.mem.eql(u8, piece.type, cancel_question_type)) {
@@ -9477,6 +9477,37 @@ pub fn listSummaries(
     return listSummariesWith(store, alloc, active_id, cancel, NoFirstListing{});
 }
 
+/// The newest root sessions `list` would show first in `workspace`, or in
+/// every workspace when it is null, at least `limit` of them when there are,
+/// without `active_id`, read from the store's recent file and the index lines
+/// appended since it. Null when that file cannot say, and the caller lists
+/// every session (D121). v1 sessions not converted yet are not in it; they
+/// join with the whole listing. Caller owns the list.
+pub fn listRecentPage(
+    store: *Store,
+    alloc: Allocator,
+    workspace: ?[]const u8,
+    limit: usize,
+    active_id: ?[]const u8,
+) !?std.ArrayList(session_store.SessionSummary) {
+    const filter: sm.Filter = if (workspace) |root| .{ .workspace = root } else .all;
+    var page = (try store.manager.recentPage(alloc, filter, limit, active_id)) orelse return null;
+    defer page.deinit();
+    var scratch = std.heap.ArenaAllocator.init(alloc);
+    defer scratch.deinit();
+    var list: std.ArrayList(session_store.SessionSummary) = .empty;
+    errdefer {
+        for (list.items) |*summary| summary.deinit(alloc);
+        list.deinit(alloc);
+    }
+    try list.ensureTotalCapacity(alloc, page.items.len);
+    for (page.items) |item| list.appendAssumeCapacity(try summaryOf(alloc, scratch.allocator(), item));
+    // The picker breaks equal times by the larger id; the page holds every
+    // session with its last one's time, so this order's first page is in it.
+    session_summary_codec.sortSummariesNewestFirst(list.items);
+    return list;
+}
+
 const NoFirstListing = struct {
     pub fn v2Listed(_: NoFirstListing, _: []const session_store.SessionSummary) void {}
 };
@@ -9599,6 +9630,22 @@ const superseded_type = "superseded";
 /// A marker before the interruption, not a new reason in the strict wire
 /// format. Older releases skip unknown items and can still open the log.
 const steering_handoff_type = "steering_handoff";
+
+/// Whether a `steering_handoff` item marks the open turn's interruption as a
+/// handoff: it is `{}`, inside a turn. Another item is dropped, so the turn
+/// reads as a cancel, and the trace says why without the item's bytes.
+fn steeringHandoffItem(src: Source, builder: *const session_log.ConversationTurnBuilder, piece: sm.Body.Piece) bool {
+    if (builder.isIdle()) {
+        debug_trace.logf("session", "event=sessions_v2_steering_handoff_outside_turn session={s} dropped=steering_handoff", .{src.id});
+        return false;
+    }
+    if (!std.mem.eql(u8, piece.data, "{}")) {
+        debug_trace.logf("session", "event=sessions_v2_steering_handoff_invalid session={s} bytes={d} dropped=steering_handoff", .{ src.id, piece.data.len });
+        return false;
+    }
+    return true;
+}
+
 /// The last item of a turn that stopped between steps for an upgrade's
 /// restart: the next launch continues it as the same turn
 /// (`tests/tla/recovery/Resume.tla` Relaunch).
@@ -22884,6 +22931,99 @@ test "a fork keeps a steering handoff separate from the next turn's real cancel"
     try testing.expect(forked.history[0].interrupted.steering_handoff);
     try testing.expectEqual(types.CancellationOrigin.compaction, forked.history[0].interrupted.cancellation_origin);
     try testing.expect(!forked.history[1].interrupted.steering_handoff);
+}
+
+fn readTraceForTest(path: []const u8) ![]u8 {
+    debug_trace.shutdown();
+    var trace_file = try std.Io.Dir.openFileAbsolute(io_mod.getIo(), path, .{});
+    defer trace_file.close(io_mod.getIo());
+    return io_mod.readFileToEnd(testing.allocator, &trace_file, 64 * 1024);
+}
+
+// From #6780's deep review (FXC-5049): replay dropped a steering handoff item
+// it could not read with no trace of why.
+test "a steering handoff item with other data reads as a cancel, and the trace says it was dropped" {
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    const trace_path = try testing.allocator.print("{s}/trace.log", .{t.home});
+    defer testing.allocator.free(trace_path);
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+    try debug_trace.configureForTestWithScopes(testing.allocator, trace_path, "session");
+
+    var model = "m".*;
+    const s = try Session.create(testing.allocator, &t.store, "/w", .ask, testSeed(&model));
+    try s.commitTurn(.{ .interrupted = .{ .user = .{ .text = @constCast("start") }, .steering_handoff = true } }, types.ConversationLanguage.default());
+    const id = try testing.allocator.dupe(u8, s.id());
+    defer testing.allocator.free(id);
+    s.close();
+
+    const io = io_mod.getIo();
+    const log_path = try std.Io.Dir.path.join(testing.allocator, &.{ ".fx", "sessions", "v2", id, "log.jsonl" });
+    defer testing.allocator.free(log_path);
+    const saved = try t.tmp.dir.readFileAlloc(io, log_path, testing.allocator, .limited(1 << 20));
+    defer testing.allocator.free(saved);
+    {
+        const history = try detailHistory(.{ .store = &t.store, .id = id }, testing.allocator);
+        defer types.freeHistoryTurnSlice(testing.allocator, history);
+        try testing.expect(history[0].interrupted.steering_handoff);
+    }
+
+    // The item's data, with its line's checksum written again.
+    const marker = "\"type\":\"" ++ steering_handoff_type ++ "\",\"data\":{}";
+    var patched: std.ArrayList(u8) = .empty;
+    defer patched.deinit(testing.allocator);
+    var lines = std.mem.splitScalar(u8, saved, '\n');
+    var changed = false;
+    while (lines.next()) |line| {
+        if (line.len == 0) continue;
+        const marker_at = std.mem.find(u8, line, marker) orelse {
+            try patched.appendSlice(testing.allocator, line);
+            try patched.append(testing.allocator, '\n');
+            continue;
+        };
+        const crc_at = std.mem.findLast(u8, line, ",\"crc\":\"") orelse return error.TestExpectedChecksum;
+        const start = patched.items.len;
+        try patched.appendSlice(testing.allocator, line[0 .. marker_at + marker.len - 1]);
+        try patched.appendSlice(testing.allocator, "\"x\":1}");
+        try patched.appendSlice(testing.allocator, line[marker_at + marker.len .. crc_at]);
+        const crc = std.hash.crc.@"CRC-32/ISCSI".hash(patched.items[start..]);
+        try patched.print(testing.allocator, ",\"crc\":\"{x:0>8}\"}}\n", .{crc});
+        changed = true;
+    }
+    try testing.expect(changed);
+    try t.tmp.dir.writeFile(io, .{ .sub_path = log_path, .data = patched.items });
+
+    const history = try detailHistory(.{ .store = &t.store, .id = id }, testing.allocator);
+    defer types.freeHistoryTurnSlice(testing.allocator, history);
+    try testing.expectEqual(@as(usize, 1), history.len);
+    try testing.expect(!history[0].interrupted.steering_handoff);
+    const trace = try readTraceForTest(trace_path);
+    defer testing.allocator.free(trace);
+    try testing.expect(std.mem.find(u8, trace, "event=sessions_v2_steering_handoff_invalid") != null);
+    try testing.expect(std.mem.find(u8, trace, "dropped=steering_handoff") != null);
+    try testing.expect(std.mem.find(u8, trace, "\"x\"") == null);
+}
+
+test "a steering handoff item outside a turn marks nothing, and the trace says it was dropped" {
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    const trace_path = try testing.allocator.print("{s}/trace.log", .{t.home});
+    defer testing.allocator.free(trace_path);
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+    try debug_trace.configureForTestWithScopes(testing.allocator, trace_path, "session");
+
+    var builder = session_log.ConversationTurnBuilder.init(testing.allocator);
+    defer builder.deinit();
+    try testing.expect(builder.isIdle());
+    const src: Source = .{ .store = &t.store, .id = "session-1" };
+    try testing.expect(!steeringHandoffItem(src, &builder, .{ .turn = 1, .type = steering_handoff_type, .data = "{}" }));
+    const trace = try readTraceForTest(trace_path);
+    defer testing.allocator.free(trace);
+    try testing.expect(std.mem.find(u8, trace, "event=sessions_v2_steering_handoff_outside_turn session=session-1 dropped=steering_handoff") != null);
 }
 
 test "a cancel's line keeps on resume and in a fork whether it asked, in an item older fx skips" {

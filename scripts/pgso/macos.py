@@ -998,9 +998,20 @@ def public_api_flags(toolchain: Toolchain, paths: PipelinePaths) -> tuple[str, .
     )
 
 
+def _links_with_apple_ld(paths: PipelinePaths) -> bool:
+    return paths.selector == "fx"
+
+
+def candidate_link_accepts_branch_addends(paths: PipelinePaths) -> bool:
+    """Apple ld accepts a branch to `symbol+offset` (`ARM64_RELOC_ADDEND`
+    before `ARM64_RELOC_BRANCH26`). The `zig cc` link of the measured
+    benchmarks always rejects it (test_outliner_suffix.py pins both)."""
+    return _links_with_apple_ld(paths)
+
+
 def link_candidate_binary(toolchain: Toolchain, paths: PipelinePaths) -> None:
     """Link, strip, and sign the candidate from `paths.profile_use_object`."""
-    if paths.selector == "fx":
+    if _links_with_apple_ld(paths):
         _link_temporal_candidate(toolchain, paths)
     else:
         run_checked(

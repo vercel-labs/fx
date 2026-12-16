@@ -4,6 +4,7 @@
 // and closing it ends the reader's read.)
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { processState } from "./proc";
 import { until } from "./tui";
 
 export class Held {
@@ -27,12 +28,8 @@ export class Held {
   /// Whether the command still runs: its process exists and is no zombie.
   running(): boolean {
     if (!this.started()) return false;
-    const pid = readFileSync(this.pidFile, "utf8").trim();
-    try {
-      return readFileSync(`/proc/${pid}/stat`, "utf8").split(" ")[2] !== "Z";
-    } catch {
-      return false;
-    }
+    const state = processState(readFileSync(this.pidFile, "utf8").trim());
+    return state !== null && state !== "Z";
   }
 
   async waitStarted(): Promise<void> {
