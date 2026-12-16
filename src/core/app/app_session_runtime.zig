@@ -1039,6 +1039,13 @@ pub fn Runtime(comptime App: type) type {
                 })) |known| break :catalog known;
                 if (app.isModelCacheFailed()) break :catalog .failed;
                 if (!app.model_cache.isReady()) break :catalog .loading;
+                // The last launch's saved copy never refuses a model newer
+                // than it: this launch's own list does, or nothing can say.
+                switch (app.model_cache.copyAnswerFor(pair.model)) {
+                    .list_answers => {},
+                    .fetch_pending => break :catalog .loading,
+                    .unknown => break :catalog .failed,
+                }
                 ids = try app.snapshotCachedModelIds(app.alloc);
                 break :catalog if (ids) |list| .{ .ready = list.items } else .none;
             };

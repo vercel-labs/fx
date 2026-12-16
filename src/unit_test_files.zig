@@ -400,6 +400,7 @@ test {
     _ = @import("core/mcp_host/login_words.zig");
     _ = @import("core/mcp_host/mcp_call_client.zig");
     _ = @import("core/mcp_host/menu.zig");
+    _ = @import("core/mcp_host/menu_selection.zig");
     _ = @import("core/mcp_host/model.zig");
     _ = @import("core/mcp_host/owner.zig");
     _ = @import("core/mcp_host/owner_client.zig");

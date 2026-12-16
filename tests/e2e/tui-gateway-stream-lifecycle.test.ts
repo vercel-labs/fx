@@ -13323,6 +13323,7 @@ test.skipIf(!tmuxAvailable())("a steer typed while a reply streams after a provi
     return new Response(new ReadableStream({
       async start(controller) {
         const id = "provider_search", input = { query: "STEER_SEARCH_QUERY" };
+        controller.enqueue(frame({ type: "text-delta", id: "intro", delta: "STEER_SEARCH_INTRO\n" }));
         controller.enqueue(frame({ type: "tool-input-start", id, toolName: "exa_search" }));
         controller.enqueue(frame({ type: "tool-input-delta", id, delta: JSON.stringify(input) }));
         controller.enqueue(frame({ type: "tool-input-end", id }));
@@ -13361,6 +13362,11 @@ test.skipIf(!tmuxAvailable())("a steer typed while a reply streams after a provi
   await session.waitForReplyAndTurnEnd("STEERED_AFTER_SEARCH_DONE", TIMEOUT);
   expect(turnBodies).toHaveLength(2);
   expect(turnBodies[1]).toContain("SEARCH_ANSWER_DONE");
+  const replies = JSON.parse(turnBodies[1]).prompt.filter((message: any) => message.role === "assistant");
+  expect(replies.map((message: any) => message.content.map((part: any) => part.text ?? part.toolCallId))).toEqual([
+    ["STEER_SEARCH_INTRO\n", "provider_search"],
+    ["HELD_AFTER_SEARCH\nSEARCH_ANSWER_DONE\n"],
+  ]);
   expect(turnBodies[1]).toContain("<user_steering>");
   expect(turnBodies[1]).toContain(steer);
   expect(readFileSync(tracePath, "utf8")).not.toContain("event=steering_deferred_to_next_turn");
