@@ -58,16 +58,18 @@ pub fn decide(arena: Allocator, history: []const types.HistoryTurn, listed: []co
     return .{ .anchor = anchor, .update = model_capabilities.effortUpdate(listed, runs_at, asked) };
 }
 
-/// The newest update a turn after the newest checkpoint saved, of those the
-/// model lists: the request writer leaves out any other, and every request
-/// leaves out a resume a later one replaced.
+/// The newest update a turn after the checkpoint where the context starts
+/// (`compactor.contextStart`) saved, of those the model lists: the request
+/// writer leaves out any other, and every request leaves out a resume a
+/// later one replaced.
 fn lastUpdate(history: []const types.HistoryTurn, listed: []const types.ReasoningEffort) ?types.ReasoningEffort {
+    const context_start = compactor.contextStart(history);
     var update: ?types.ReasoningEffort = null;
     for (history, 0..) |turn, index| {
         if (session.isSupersededResume(history, index)) continue;
         const saved = switch (turn) {
             .compacted_summary => {
-                update = null;
+                if (index == context_start) update = null;
                 continue;
             },
             .assistant => |entry| entry.execution.effort_update,
@@ -81,7 +83,8 @@ fn lastUpdate(history: []const types.HistoryTurn, listed: []const types.Reasonin
 }
 
 /// What `history` saved for its requests to send: the anchor, when it names
-/// an effort, and the number of saved updates after the newest checkpoint.
+/// an effort, and the number of saved updates after the checkpoint where the
+/// context starts.
 pub const SavedState = struct {
     anchor: ?types.ReasoningEffort,
     updates: usize,
@@ -92,12 +95,13 @@ pub const SavedState = struct {
 pub fn savedState(arena: Allocator, history: []const types.HistoryTurn) Allocator.Error!?SavedState {
     const anchor = try sessionAnchor(arena, history);
     const named = if (anchor != null and !anchor.?.isDefault()) anchor else null;
+    const context_start = compactor.contextStart(history);
     var updates: usize = 0;
     for (history, 0..) |turn, index| {
         if (session.isSupersededResume(history, index)) continue;
         const saved = switch (turn) {
             .compacted_summary => {
-                updates = 0;
+                if (index == context_start) updates = 0;
                 continue;
             },
             .assistant => |entry| entry.execution.effort_update,
@@ -167,6 +171,18 @@ test "a note beside a provider block, as an open that cut a cycle adds, keeps th
     try expectAnchor("xhigh", &.{ summaryTurn(block_with_anchor), summaryTurn(note), turnAt(effort("low")) });
     // A note with no summary before it starts no anchor of its own.
     try expectAnchor("low", &.{ summaryTurn(note), turnAt(effort("low")), turnAt(effort("high")) });
+}
+
+test "a note beside a provider block, as an open that cut a cycle adds, keeps the updates saved after the block" {
+    const note = "Older turns of this conversation were not loaded because they are too large. Ask the person if you need them.";
+    // The low update after the block was sent, and the note does not start
+    // the context again, so a turn asking low sends none.
+    try expectDecision("high", null, &.{ summaryTurn(block_anchor_high), turnSent(effort("low"), effort("low")), summaryTurn(note) }, effort("low"));
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const state = (try savedState(arena_state.allocator(), &.{ summaryTurn(block_anchor_high), turnSent(.auto, effort("low")), summaryTurn(note), turnSent(.auto, effort("medium")) })).?;
+    try std.testing.expectEqualStrings("high", state.anchor.?.label());
+    try std.testing.expectEqual(@as(usize, 2), state.updates);
 }
 
 test "fx's own summary, or a block without a readable anchor, starts the anchor again" {

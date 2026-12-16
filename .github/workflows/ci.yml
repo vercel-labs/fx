@@ -333,7 +333,7 @@ jobs:
           python3 -m unittest "${modules[@]}"
 
       - name: Test benchmark scripts
-        run: python3 -m unittest benchmarks.shell_command_overhead_test benchmarks.mcp_tools_ready_test benchmarks.first_frame_test benchmarks.check_budgets_test benchmarks.ps_deadline_test benchmarks.session_list_pages_test benchmarks.startup_saved_sessions_test benchmarks.agent_capacity_test
+        run: python3 -m unittest benchmarks.shell_command_overhead_test benchmarks.mcp_tools_ready_test benchmarks.first_frame_test benchmarks.check_budgets_test benchmarks.ps_deadline_test benchmarks.session_list_pages_test benchmarks.startup_saved_sessions_test benchmarks.agent_capacity_test benchmarks.long_turn_memory_test
 
       - name: Test the zig skill's scripts and examples
         run: python3 -m unittest discover -s .fx/skills/zig/scripts
@@ -1593,16 +1593,19 @@ jobs:
           scripts/download-tla2tools.sh "$jar"
           TLA2TOOLS_JAR="$jar" tests/tla/transcript_window/check.sh --ci
 
-  # The subagent steering, stop-then-message, main-mail and wait-nudge models,
-  # the turn cancel model, the session-write, live sessions, and accepted-input
-  # models, and the drivers that run a built fx along them. Only the design
-  # configs and the session witnesses run here; the planted bugs, simulations,
-  # and fx's old defects stay local (each check.sh with no arguments): they
-  # measure the checks, not the code.
+  # The subagent models in tests/tla/subagent/ (steering, stop-then-message,
+  # main-mail, wait-nudge, and the others), the turn cancel model in
+  # tests/tla/turn_cancel/, the session-write, live sessions, and
+  # accepted-input models in tests/tla/session/, the submit gate models in
+  # tests/tla/submit_gate/, and the drivers that run a built fx along them.
+  # Only the design configs and the session witnesses run here; the planted
+  # bugs, simulations, and fx's old defects stay local (each check.sh with no
+  # arguments): they measure the checks, not the code.
   # The check.sh scripts run only TLC and start no fx, so they do not wait for
   # the build job; the drivers job does. The subagent configs are split across
   # two jobs by their run time: the four deep ones take about 14 minutes on
-  # main, the rest with turn cancel and the session models about 10.
+  # main, the rest with turn cancel, the session models, and the submit gate
+  # about 10.
   tla-subagent-deep:
     name: TLA+ subagent deep models
     if: ${{ !inputs.dev_gate }}
