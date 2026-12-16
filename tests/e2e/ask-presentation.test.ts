@@ -671,6 +671,7 @@ describe("fx ask presentation", () => {
       "https://AKIAIOSFODNN7EXAMPLE.example.com/v1",
       "https://aizasydfake0fake1fake2fake3fake4fake56.example.com/v1",
       "https://YA29.a0AfBfakeAccessToken0123456789.example.com/v1",
+      "https://ya29.a0AfBfake....example.com/v1",
     ]) {
       const root = createRoot();
       const gateway = startFakeGateway([fakeGatewayFinalText("Still answering.\n")]);
@@ -686,7 +687,7 @@ describe("fx ask presentation", () => {
       const warnings = result.stderr.split("\n").filter((line) => line.includes("FX_GATEWAY_BASE_URL="));
       expect(warnings, base).toHaveLength(1);
       expect(warnings[0], base).toStartWith("fx ask: warning: FX_GATEWAY_BASE_URL=[redacted URL] is ignored:");
-      for (const secret of ["sk-proj", "SplitSecret", "IOSFODNN7", "fake0fake1", "fakeAccess"]) expect(result.stderr + result.stdout, base).not.toContain(secret);
+      for (const secret of ["sk-proj", "SplitSecret", "IOSFODNN7", "fake0fake1", "fakeAccess", "a0AfBfake"]) expect(result.stderr + result.stdout, base).not.toContain(secret);
       expect(JSON.parse(result.stdout).output).toBe("Still answering.\n");
     }
   }, TIMEOUT * 2);

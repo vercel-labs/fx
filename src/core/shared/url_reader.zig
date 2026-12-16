@@ -1485,6 +1485,7 @@ test "a URL whose host holds a key, whole or ended by a cut marker, shows as a r
         .{ .url = "https://SK-PROJ-ABC.../v1", .secret = "PROJ-ABC" },
         .{ .url = "https://api.akiaiosfod...:443/v1", .secret = "iosfod" },
         .{ .url = "https://api.AIzaSyDfake.../x", .secret = "SyDfake" },
+        .{ .url = "https://YA29.a0AfBfake....example.com/v1", .secret = "a0AfBfake" },
     }) |case| {
         const shown = try displayAlloc(arena, case.url);
         try std.testing.expectEqualStrings(unreadable_text, shown);
@@ -1516,6 +1517,8 @@ test "a URL in a path or after a path's `//` hides a host that holds a key, whol
         .{ .url = "https://example.com//AKIAIOSFODNN7EXAMPLE.invalid/x", .shown = "https://example.com/[redacted]" },
         .{ .url = "https://example.com/p/https://ya29.a0AfBfakeAccessToken0123456789.example.com/x", .shown = "https://example.com/p/[redacted]" },
         .{ .url = "https://example.com//ya29.a0AfBfakeAccessToken0123456789.example.com/x", .shown = "https://example.com/[redacted]" },
+        .{ .url = "https://example.com/p/https://YA29.a0AfBfake....example.com/x", .shown = "https://example.com/p/[redacted]" },
+        .{ .url = "https://example.com//YA29.a0AfBfake....example.com/x?q=1", .shown = "https://example.com/[redacted]" },
     }) |case| {
         const shown = try displayAlloc(arena, case.url);
         try std.testing.expectEqualStrings(case.shown, shown);

@@ -3556,15 +3556,15 @@ fn hostLabelHoldsKey(label: []const u8) bool {
 }
 
 /// The end of the run of `shape`'s body bytes after its prefix at `start` of
-/// `text` when the run is a key in a host, as `hostHoldsKey` reads one: ended
-/// by a cut marker, or as long as the shape needs, with its longest piece as
+/// `text` when the run is a key in a host, as `hostHoldsKey` reads one: cut
+/// short by a marker, or as long as the shape needs, with its longest piece as
 /// long as a dotted shape needs. Null otherwise.
 fn hostKeyEnds(text: []const u8, start: usize, shape: TokenShape) ?usize {
     var end = start + shape.prefix.len;
     while (end < text.len and isTokenBodyChar(shape.body, text[end])) end += 1;
-    // A body that holds dots takes the marker into its run; one that does
-    // not stops right before it.
-    if (std.mem.endsWith(u8, text[start..end], "...") or std.mem.startsWith(u8, text[end..], "...")) return end;
+    // A body that holds dots takes the marker into its run, with the labels
+    // after it; one that does not stops right before it.
+    if (std.mem.find(u8, text[start + shape.prefix.len .. end], "...") != null or std.mem.startsWith(u8, text[end..], "...")) return end;
     var key_end = end;
     while (key_end > start + shape.prefix.len and text[key_end - 1] == '.') key_end -= 1;
     if (key_end - start < shape.min_bytes) return null;
@@ -3576,7 +3576,8 @@ fn hostKeyEnds(text: []const u8, start: usize, shape: TokenShape) ?usize {
 /// the start of `host` or right after one of its dots, as `hostHoldsKey`
 /// reads one. A start inside the run of body bytes that an earlier start
 /// read is not read again: it would hold a shorter body of the same run,
-/// with no more pieces, so it holds no key either, and the work stays linear.
+/// with no more pieces and no marker, so it holds no key either, and the
+/// work stays linear.
 fn hostHoldsDottedKey(host: []const u8) bool {
     var read_to: usize = 0;
     for (0..host.len) |start| {
@@ -5868,6 +5869,8 @@ test "hostHoldsKey finds a key in any label of a host, in any case, and leaves n
         "api.akiaiosfod...:443",
         "AIzaSyD...",
         "api.aizasyd...:443",
+        "ya29.a0AfBfake....example.com",
+        "api.YA29.c.abc...example.com:443",
     }) |host| try std.testing.expect(hostHoldsKey(host));
     for ([_][]const u8{ "ya29.docs.example.com", "xya29.a0AfBfakeAccessToken0123456789", "docs.example.com", "sk-docs.example.com", "akamai.example.com", "a.example.com...", "" }) |host| {
         try std.testing.expect(!hostHoldsKey(host));
