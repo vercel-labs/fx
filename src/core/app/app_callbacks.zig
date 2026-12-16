@@ -38,6 +38,8 @@ const command_output_content = @import("../tooling/command_output_content.zig");
 const tool_admission = @import("../tooling/tool_admission.zig");
 const tool_presentation = @import("../tooling/tool_presentation.zig");
 const gateway_error_format = @import("../shared/gateway_error_format.zig");
+const login_flow = @import("../auth/login_flow.zig");
+const model_provider = @import("../config/model_provider.zig");
 const execution_memory = @import("../agent/execution_memory.zig");
 const io_mod = @import("../shared/io.zig");
 const session_runtime = @import("../session/session.zig");
@@ -163,6 +165,94 @@ fn dailyLimitQuestion(alloc: Allocator, ask: agent_runtime.DailyLimitAsk) ![]u8 
         return alloc.print("Usage limit reached{s}{s} · resets in {s}. fx continues by itself then. What should fx do now?", .{ for_model, ask.model, when });
     }
     return alloc.print("Usage limit reached{s}{s}. fx tries again by itself in {s}. What should fx do now?", .{ for_model, ask.model, when });
+}
+
+/// The switches a used-up budget's picker offers: only those the person
+/// has, since each changes who pays.
+const BudgetSwitches = struct {
+    /// The Vercel sign-in lists another team.
+    other_team: bool = false,
+    /// Connected kinds the chat can switch to, in the picker's order.
+    kinds: [budget_kinds.len]bool = @splat(false),
+};
+
+const budget_switch_team: types.QuestionOption = .{
+    .label = "Switch team",
+    .description = "Use another of your Vercel teams for this chat. That team pays.",
+};
+
+const BudgetKind = struct { provider: model_provider.ProviderId, option: types.QuestionOption };
+
+const budget_kinds = [_]BudgetKind{
+    .{ .provider = .codex, .option = .{ .label = "Switch to Codex", .description = "Your ChatGPT subscription pays for this chat." } },
+    .{ .provider = .grok, .option = .{ .label = "Switch to Grok", .description = "Your Grok subscription pays for this chat." } },
+    .{ .provider = .google, .option = .{ .label = "Switch to Google", .description = "Your Google plan or Gemini API key pays for this chat." } },
+};
+
+/// The picker's rows for `switches`, written into `buf`; Cancel is always last.
+fn budgetOptions(buf: *[budget_kinds.len + 2]types.QuestionOption, switches: BudgetSwitches) []const types.QuestionOption {
+    var count: usize = 0;
+    if (switches.other_team) {
+        buf[count] = budget_switch_team;
+        count += 1;
+    }
+    for (budget_kinds, switches.kinds) |kind, present| {
+        if (!present) continue;
+        buf[count] = kind.option;
+        count += 1;
+    }
+    buf[count] = credits_cancel;
+    count += 1;
+    return buf[0..count];
+}
+
+/// The used-up budget picker's choice for `label`; a label the picker did
+/// not offer, or Esc, cancels.
+fn budgetChoice(label: []const u8) agent_runtime.BudgetChoice {
+    if (std.mem.eql(u8, label, budget_switch_team.label)) return .switch_team;
+    for (budget_kinds) |kind| {
+        if (std.mem.eql(u8, label, kind.option.label)) return .{ .switch_to = kind.provider };
+    }
+    return .cancel;
+}
+
+fn budgetQuestion(alloc: Allocator, ask: agent_runtime.BudgetAsk) ![]u8 {
+    var every_buf: [32]u8 = undefined;
+    return alloc.print("Your AI Gateway {s} is used up. fx tries again by itself every {s}. What should fx do now?", .{ ask.budget_words, pollWords(&every_buf, ask.poll_ms) });
+}
+
+/// `5 minutes`, `1 minute`, or `2 seconds`: how often a used-up budget's
+/// wait sends again.
+fn pollWords(buf: []u8, ms: u64) []const u8 {
+    const minutes = ms / std.time.ms_per_min;
+    if (minutes == 1) return "1 minute";
+    if (minutes > 1) return std.mem.print(buf, "{d} minutes", .{minutes}) catch "few minutes";
+    const seconds = @max(ms / std.time.ms_per_s, 1);
+    if (seconds == 1) return "1 second";
+    return std.mem.print(buf, "{d} seconds", .{seconds}) catch "few seconds";
+}
+
+test "a used-up budget's picker offers only the switches the person has, and says how often fx tries" {
+    var buf: [budget_kinds.len + 2]types.QuestionOption = undefined;
+    const bare = budgetOptions(&buf, .{});
+    try std.testing.expectEqual(@as(usize, 1), bare.len);
+    try std.testing.expectEqualStrings("Cancel this turn", bare[0].label);
+    const full = budgetOptions(&buf, .{ .other_team = true, .kinds = .{ true, false, true } });
+    try std.testing.expectEqual(@as(usize, 4), full.len);
+    try std.testing.expectEqualStrings("Switch team", full[0].label);
+    try std.testing.expectEqualStrings("Switch to Codex", full[1].label);
+    try std.testing.expectEqualStrings("Switch to Google", full[2].label);
+    try std.testing.expectEqualStrings("Cancel this turn", full[3].label);
+    try std.testing.expectEqual(agent_runtime.BudgetChoice.switch_team, budgetChoice("Switch team"));
+    try std.testing.expect(budgetChoice("Switch to Grok").switch_to.eql(.grok));
+    try std.testing.expectEqual(agent_runtime.BudgetChoice.cancel, budgetChoice("Other words"));
+    const alloc = std.testing.allocator;
+    const question = try budgetQuestion(alloc, .{ .budget_words = "user budget", .poll_ms = 5 * std.time.ms_per_min });
+    defer alloc.free(question);
+    try std.testing.expectEqualStrings("Your AI Gateway user budget is used up. fx tries again by itself every 5 minutes. What should fx do now?", question);
+    var words_buf: [32]u8 = undefined;
+    try std.testing.expectEqualStrings("2 seconds", pollWords(&words_buf, 2_000));
+    try std.testing.expectEqualStrings("1 minute", pollWords(&words_buf, 60_000));
 }
 
 /// `2 h`, `2 h 15 min`, `15 min`, or `under a minute`, as the usage limit's
@@ -623,6 +713,10 @@ pub fn Bindings(comptime App: type) type {
                     agentAskDailyLimit
                 else
                     null,
+                .ask_budget = if (comptime @hasDecl(@TypeOf(agent.worker), "requestRouteRecoveryAnswerUntil"))
+                    agentAskBudget
+                else
+                    null,
                 .continue_selection = if (comptime provider_runtime.supported(App)) agentContinueSelection else null,
                 .stored_sign_in_resumed = if (comptime @hasDecl(@TypeOf(agent.worker), "markBeganWork"))
                     agentStoredSignInResumed
@@ -815,6 +909,8 @@ pub fn Bindings(comptime App: type) type {
                 .open_model_picker = workerBridgeOpenModelPicker,
                 .open_google_api_key_picker = workerBridgeOpenGoogleApiKeyPicker,
                 .open_provider_picker = workerBridgeOpenProviderPicker,
+                .open_team_switch = workerBridgeOpenTeamSwitch,
+                .switch_provider_for_wait = workerBridgeSwitchProviderForWait,
                 .semantic_notice = workerBridgeSemanticNotice,
                 .credential_refreshed = workerBridgeCredentialRefreshed,
                 .command_output = workerBridgeCommandOutput,
@@ -1878,6 +1974,66 @@ pub fn Bindings(comptime App: type) type {
         /// Google AI Ultra plan every Gemini model shares one monthly
         /// allowance, so it offers a Gemini API key instead of another model.
         /// Esc on the picker cancels.
+        /// Runs on `agent`'s worker while its request waits, as the other
+        /// pickers' asks do. It reads only what the worker may read: the
+        /// saved logins through the secret store, and the Vercel sign-in's
+        /// teams through the OAuth transport, never the app's own state.
+        fn agentAskBudget(ctx: *anyopaque, ask: agent_runtime.BudgetAsk) !agent_runtime.BudgetChoice {
+            const agent: *AppAgent = @ptrCast(@alignCast(ctx));
+            // A subagent switches nothing for its parent's chat, as its
+            // out-of-credits picker offers no provider switch.
+            const subagent = if (comptime agents.hasAgentField(App, "role")) agent.role == .subagent else false;
+            const switches: BudgetSwitches = if (subagent) .{} else budgetSwitches(appOf(agent), ask);
+            const question = try budgetQuestion(std.heap.c_allocator, ask);
+            defer std.heap.c_allocator.free(question);
+            var options: [budget_kinds.len + 2]types.QuestionOption = undefined;
+            const entry = types.QuestionBatchEntry{ .question = question, .options = budgetOptions(&options, switches) };
+            // The wait's poll wakes the picker (`tests/tla/billing_wait/BillingWait.tla` TimerFires).
+            const answer = try agent.worker.requestRouteRecoveryAnswerUntil(std.heap.c_allocator, &.{entry}, ask.heals_in_ms);
+            const labels: ?[][]u8 = switch (answer) {
+                .answered => |owned| owned,
+                .cancelled => null,
+                .woke => return .woke,
+            };
+            defer if (labels) |owned| {
+                for (owned) |label| std.heap.c_allocator.free(label);
+                std.heap.c_allocator.free(owned);
+            };
+            const label = if (labels) |owned| (if (owned.len > 0) owned[0] else "") else "";
+            return budgetChoice(label);
+        }
+
+        /// The switches the person has: each connected kind with a saved
+        /// login, and another team on the Vercel sign-in. A team list that
+        /// cannot load offers no team switch.
+        fn budgetSwitches(app: *App, ask: agent_runtime.BudgetAsk) BudgetSwitches {
+            var switches: BudgetSwitches = .{};
+            if (comptime !@hasField(App, "auth")) return switches;
+            const store = app.auth.secretStore();
+            const saved = struct {
+                fn present(secrets: anytype, source: credentials.Source) bool {
+                    return credentials.sourcePresence(secrets, source) == .present;
+                }
+            }.present;
+            for (budget_kinds, &switches.kinds) |kind, *present| {
+                present.* = switch (kind.provider) {
+                    .codex => saved(store, .chatgpt_subscription),
+                    .grok => saved(store, .grok_subscription),
+                    .google => saved(store, .google_subscription) or saved(store, .gemini_api_key),
+                    else => false,
+                };
+            }
+            const source = ask.credential_source orelse return switches;
+            if (source != .fx_login) return switches;
+            var selection = login_flow.loadTeamSelection(std.heap.c_allocator, app.auth.oauthTransport()) catch |err| {
+                debug_trace.logf("recovery", "budget picker team list unavailable err={s}", .{@errorName(err)});
+                return switches;
+            };
+            defer selection.deinit(std.heap.c_allocator);
+            switches.other_team = selection.teams.items.len > 1;
+            return switches;
+        }
+
         fn agentAskDailyLimit(ctx: *anyopaque, ask: agent_runtime.DailyLimitAsk) !agent_runtime.DailyLimitChoice {
             const agent: *AppAgent = @ptrCast(@alignCast(ctx));
             const subagent = if (comptime agents.hasAgentField(App, "role")) agent.role == .subagent else false;
@@ -2076,6 +2232,32 @@ pub fn Bindings(comptime App: type) type {
         /// as typing it would. The picker takes the composer as its query,
         /// so a draft there, or one a picker set aside, stays and the notice
         /// says what to run.
+        /// A used-up budget's "Switch team": the Vercel sign-in's team list
+        /// opens in the composer, unless the person's own text is there.
+        fn workerBridgeOpenTeamSwitch(ctx: *anyopaque) !void {
+            const agent: *AppAgent = @ptrCast(@alignCast(ctx));
+            const app = appOf(agent);
+            if (comptime !@hasField(App, "input_runtime")) return;
+            if (workerPickerStaysOut(app, agent) or app.input_runtime.composerHoldsInput()) {
+                debug_trace.logf("provider", "team list not opened reason=composer_occupied", .{});
+                try app.writeDomainNotice(.{
+                    .topic = "provider",
+                    .tone = .neutral,
+                    .body = "Clear the composer and run /provider vercel oauth to switch team.",
+                }, true);
+                return;
+            }
+            try provider_picker_runtime.Runtime(App).openTeamSwitch(app);
+        }
+
+        /// A used-up budget's "Switch to Codex" and the like.
+        fn workerBridgeSwitchProviderForWait(ctx: *anyopaque, provider: model_provider.ProviderId) !void {
+            const agent: *AppAgent = @ptrCast(@alignCast(ctx));
+            const app = appOf(agent);
+            if (comptime !@hasDecl(App, "switchProviderForWait")) return;
+            try app.switchProviderForWait(agent, provider);
+        }
+
         fn workerBridgeOpenProviderPicker(ctx: *anyopaque) !void {
             const agent: *AppAgent = @ptrCast(@alignCast(ctx));
             const app = appOf(agent);
@@ -4130,7 +4312,6 @@ test "eb03: buildWorkerDeps wires withdraw_accepted_input only when v2 session i
     const alloc = std.testing.allocator;
     const session_adapter = @import("../session/session_adapter.zig");
     const session_codec = @import("../session/session_codec.zig");
-    const model_provider = @import("../config/model_provider.zig");
 
     const CallbackSessionApp = struct {
         alloc: Allocator,
@@ -4288,7 +4469,6 @@ test "workerBridgeDrainAssistantText blocks while pacer has pending output" {
 const CommitSplitTestApp = struct {
     const session_adapter = @import("../session/session_adapter.zig");
     const session_codec = @import("../session/session_codec.zig");
-    const model_provider = @import("../config/model_provider.zig");
     const tool_dispatch = @import("../tooling/tool_dispatch.zig");
     const tool_set_contract = @import("../tooling/tool_set.zig");
     const builtin_tools = @import("../../builtins/tools.zig");

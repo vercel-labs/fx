@@ -2,6 +2,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const session_notices = @import("../session/session.zig");
 const agents = @import("../agents/agents.zig");
+const model_provider = @import("../config/model_provider.zig");
 const turn_marks = @import("../session/turn_marks.zig");
 const question_ui = @import("../../ui/footer/question_ui.zig");
 const credentials = @import("../auth/credentials.zig");
@@ -195,6 +196,7 @@ fn discardCodeBlock(_: *anyopaque, block: assistant_presentation.CodeBlockPayloa
 
 fn discardThematicRule(_: *anyopaque) !void {}
 fn discardPicker(_: *anyopaque) !void {}
+fn discardProviderSwitch(_: *anyopaque, _: model_provider.ProviderId) !void {}
 fn discardAssistantTail(_: *anyopaque, events: []assistant_presentation.Event, _: i128) !void {
     assistant_presentation.freeEventSlice(std.heap.c_allocator, events);
 }
@@ -241,6 +243,10 @@ pub const WorkerEventHandlers = struct {
     open_model_picker: *const fn (*anyopaque) anyerror!void,
     open_google_api_key_picker: *const fn (*anyopaque) anyerror!void = discardPicker,
     open_provider_picker: *const fn (*anyopaque) anyerror!void = discardPicker,
+    /// A used-up budget's "Switch team": the Vercel sign-in's team list.
+    open_team_switch: *const fn (*anyopaque) anyerror!void = discardPicker,
+    /// A used-up budget's "Switch to <kind>": the switch to that provider.
+    switch_provider_for_wait: *const fn (*anyopaque, model_provider.ProviderId) anyerror!void = discardProviderSwitch,
     semantic_notice: *const fn (*anyopaque, types.SemanticNotice) anyerror!void,
     credential_refreshed: *const fn (*anyopaque, credentials.Credential) anyerror!CredentialEvent = discardCredentialRefresh,
     command_output: *const fn (*anyopaque, ?types.ToolLifecycleId, command_output_content.Stream, []const u8) anyerror!void,
@@ -773,6 +779,8 @@ pub fn Runtime(comptime App: type) type {
                 .open_model_picker,
                 .open_google_api_key_picker,
                 .open_provider_picker,
+                .open_team_switch,
+                .switch_provider_for_wait,
                 .semantic_notice,
                 .command_output,
                 .turn_token_update,
@@ -2099,6 +2107,24 @@ pub fn Runtime(comptime App: type) type {
                             break :events;
                         }
                         try handlers.open_provider_picker(handlers.ctx);
+                        app.shell.render_requests.request(.modal);
+                    },
+                    .open_team_switch => {
+                        if (!try requireAssistantTextDrain(handlers)) {
+                            try retainClaimedEventAndSuffix(agent, &batch, "assistant_text_drain_blocked");
+                            drain_owns_current = false;
+                            break :events;
+                        }
+                        try handlers.open_team_switch(handlers.ctx);
+                        app.shell.render_requests.request(.modal);
+                    },
+                    .switch_provider_for_wait => |provider| {
+                        if (!try requireAssistantTextDrain(handlers)) {
+                            try retainClaimedEventAndSuffix(agent, &batch, "assistant_text_drain_blocked");
+                            drain_owns_current = false;
+                            break :events;
+                        }
+                        try handlers.switch_provider_for_wait(handlers.ctx, provider);
                         app.shell.render_requests.request(.modal);
                     },
                     .semantic_notice => |notice| {

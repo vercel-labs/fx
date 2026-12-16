@@ -597,6 +597,19 @@ pub fn Runtime(comptime App: type) type {
             }
         }
 
+        /// Opens `/provider vercel oauth` and loads its team list, for a
+        /// used-up budget's "Switch team": the same Enter the person gives
+        /// on `oauth`. A team pick switches the chat's team, which ends the
+        /// request that waits, with its prompt back.
+        pub fn openTeamSwitch(app: *App) !void {
+            if (comptime !supported(App)) return;
+            const provider_slug = provider_catalog.find(.gateway).slug;
+            const method_slug = provider_picker_catalog.methodSlug(.oauth);
+            try setComposerText(app, "{s}{s} {s}", .{ picker_state.provider_prefix, provider_slug, method_slug });
+            app.shell.render_requests.request(.footer);
+            _ = try submit(app);
+        }
+
         /// Opens `/provider google api-key` directly on the masked key field,
         /// for a worker. The line borrows the composer, so the person's draft
         /// waits aside until the prompt closes, saved or not

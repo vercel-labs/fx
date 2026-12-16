@@ -190,6 +190,73 @@ test "namesOutOfCredits reads the credits and quota codes only" {
     try std.testing.expect(!namesOutOfCredits(alloc, ""));
 }
 
+/// AI Gateway's code for a request past a used-up budget (HTTP 402): a user,
+/// team, project, or API key budget its owner set. Neither a new sign-in nor
+/// a fresh request helps until the budget resets or an owner raises it.
+const used_up_budget_code = "quota_for_entity_exceeded";
+
+/// Which budget a used-up budget refusal names, from the start of its
+/// message, such as "User budget exceeded.".
+pub const UsedUpBudget = enum {
+    user,
+    team,
+    project,
+    api_key,
+    other,
+
+    /// The budget as the waiting picker names it.
+    pub fn words(self: UsedUpBudget) []const u8 {
+        return switch (self) {
+            .user => "user budget",
+            .team => "team budget",
+            .project => "project budget",
+            .api_key => "API key budget",
+            .other => "budget",
+        };
+    }
+};
+
+/// The budget an HTTP error body says is used up, or null when the body is
+/// no used-up budget refusal (`error.code` or `error.type`).
+pub fn usedUpBudget(alloc: Allocator, detail: []const u8) ?UsedUpBudget {
+    var parsed = std.json.parseFromSlice(std.json.Value, alloc, detail, .{}) catch return null;
+    defer parsed.deinit();
+    const root = objectValue(parsed.value) orelse return null;
+    const error_object = objectValue(root.get("error") orelse return null) orelse return null;
+    const named = errorCodeAndMessage(error_object);
+    const code = named.code orelse return null;
+    if (!std.mem.eql(u8, code, used_up_budget_code)) return null;
+    const message = named.message orelse return .other;
+    const prefixes = [_]struct { text: []const u8, budget: UsedUpBudget }{
+        .{ .text = "User budget", .budget = .user },
+        .{ .text = "Team budget", .budget = .team },
+        .{ .text = "Project budget", .budget = .project },
+        .{ .text = "API key budget", .budget = .api_key },
+    };
+    for (prefixes) |prefix| {
+        if (std.ascii.startsWithIgnoreCase(message, prefix.text)) return prefix.budget;
+    }
+    return .other;
+}
+
+test "usedUpBudget reads AI Gateway's used-up budget and the budget it names" {
+    const alloc = std.testing.allocator;
+    try std.testing.expectEqual(@as(?UsedUpBudget, .user), usedUpBudget(alloc,
+        \\{"error":{"code":"quota_for_entity_exceeded","message":"User budget exceeded. Current spend: $50.00, limit: $50.00."}}
+    ));
+    try std.testing.expectEqual(@as(?UsedUpBudget, .team), usedUpBudget(alloc,
+        \\{"error":{"type":"quota_for_entity_exceeded","message":"Team budget exceeded."}}
+    ));
+    try std.testing.expectEqual(@as(?UsedUpBudget, .other), usedUpBudget(alloc,
+        \\{"error":{"code":"quota_for_entity_exceeded"}}
+    ));
+    try std.testing.expectEqual(@as(?UsedUpBudget, null), usedUpBudget(alloc,
+        \\{"error":{"code":"insufficient_funds","message":"User budget exceeded."}}
+    ));
+    try std.testing.expectEqual(@as(?UsedUpBudget, null), usedUpBudget(alloc, "quota_for_entity_exceeded"));
+    try std.testing.expectEqual(@as(?UsedUpBudget, null), usedUpBudget(alloc, ""));
+}
+
 /// What the AI Gateway says when it sent a GPT-6 request on to a fallback
 /// provider that takes no effort update messages: the model's own provider
 /// failed, and the fallback refused the updates.

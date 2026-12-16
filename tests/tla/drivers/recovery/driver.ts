@@ -144,8 +144,9 @@ async function loadGraph(out: string): Promise<Graph> {
 // refused fx login. A block is a content filter's failure, and
 // fx ending a request nobody can answer drops the module's state, since
 // that host keeps no record. Trouble only the user can fix is a plan limit
-// when the model's next state says so: a Codex or Grok usage limit that
-// resets by itself, or a Gemini daily limit that does not. Its resend at
+// when the model's next state says so: a Codex or Grok usage limit or a
+// used-up AI Gateway budget, which heal by themselves, or a Gemini daily
+// limit, which does not. Its resend at
 // the reset comes after five minutes, since it names none, and the person
 // answers it by picking another model, since a plain continue does not.
 function opsFor(label: string, s: Model, t: Model): Op[] {
@@ -156,7 +157,13 @@ function opsFor(label: string, s: Model, t: Model): Op[] {
     case "Responding": return [{ op: "silent" }, { op: "event", name: "responding" }];
     case "Respond":
       if (s.net === "down") return [{ op: "failed", kind: "offline" }];
-      if (s.needUser && t.planLimit === "heals") return [{ op: "failed", kind: "daily_limit", heals: true }];
+      // A wait that heals is a plan limit or a used-up AI Gateway budget,
+      // by the attempt's parity, so both are walked.
+      if (s.needUser && t.planLimit === "heals") {
+        return s.attempt % 2 === 0
+          ? [{ op: "failed", kind: "quota", heals: true, budget: true }]
+          : [{ op: "failed", kind: "daily_limit", heals: true }];
+      }
       if (s.needUser && t.planLimit === "waits") return [{ op: "failed", kind: "daily_limit" }];
       if (s.needUser) return [{ op: "failed", kind: "sign_in" }];
       if (s.gateway === "broken" && s.capped) return [{ op: "failed", kind: "server", capped: true }];
@@ -380,7 +387,9 @@ function check(walks: Walk[], graph: Graph, results: string[], tamper: boolean, 
       // Only a wait for a plan limit that resets by itself sends again on its
       // own at the reset, and only in the process that saw it.
       expect("sends again at the reset", t.planLimit === "heals", real.heals);
-      if (t.phase === "need_user") expect("waits on a plan limit", t.planLimit !== "none", real.need === "daily_limit");
+      if (t.phase === "need_user") {
+        expect("waits on a plan limit or a budget", t.planLimit !== "none", real.need === "daily_limit" || real.need === "quota");
+      }
       expect("attempt", t.attempt, Math.min(real.attempt, MaxAttempt));
       expect("flowing", t.flowing, real.flowing);
       expect("effort updates dropped", t.dropped, real.no_effort_updates);
@@ -527,8 +536,8 @@ if (options.selfCheck) {
     },
     {
       name: "keeps a plan limit's own resend after the request was sent",
-      target: "    state.heals = false;\n    state.attempt +|= 1;",
-      planted: "    state.attempt +|= 1;",
+      target: "    state.heals = false;\n    state.budget = false;\n    state.attempt +|= 1;",
+      planted: "    state.budget = false;\n    state.attempt +|= 1;",
     },
     {
       name: "keeps the cause of a send fx could not make on a later question, as fx did",

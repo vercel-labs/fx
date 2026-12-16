@@ -632,6 +632,15 @@ pub const RequestRecovery = struct {
         return recovery.healsInMs(&self.state, self.nowMs());
     }
 
+    /// How long a wait that heals waits when nothing names a reset, as a
+    /// used-up budget's picker says it (`recovery.State.billing_poll_ms`).
+    pub fn billingPollMs(self: *RequestRecovery) u64 {
+        const io = io_mod.getIo();
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        return self.state.billing_poll_ms;
+    }
+
     pub fn waitsToResend(self: *RequestRecovery) bool {
         const io = io_mod.getIo();
         self.mutex.lockUncancelable(io);
