@@ -709,6 +709,10 @@ pub const Runtime = struct {
         self.terminal_action_decoder.reset();
     }
 
+    pub fn forgetPendingEscapeCancel(self: *Runtime) void {
+        self.terminal_action_decoder.forgetPendingCancel();
+    }
+
     pub fn hasPendingTerminalAction(self: *const Runtime) bool {
         return self.terminal_action_decoder.hasPending();
     }

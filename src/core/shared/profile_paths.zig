@@ -18,6 +18,9 @@ pub const session_files_dir_name = "session-files";
 pub const terminal_dir_name = "terminal";
 pub const prompt_history_file_name = "history.jsonl";
 pub const backups_dir_name = "backups";
+/// The input box's unsent text of sessions not yet saved, one folder per
+/// workspace (`src/core/session/draft_saver.zig`).
+pub const drafts_dir_name = "drafts";
 /// Workspace file index snapshots, one `<sha256>.idx` per listing.
 pub const file_index_dir_name = "file-index";
 /// Copies of model catalogs, one `<sha256>.json` per place and access.

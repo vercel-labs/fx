@@ -914,6 +914,36 @@ test "a cut call ID keeps its first bytes, its length, and a key of the whole ID
     try std.testing.expect(window[3].call_id.isCut());
 }
 
+test "a call ID of exactly the kept length, or of no bytes, is whole and has no key" {
+    resetForTest();
+    defer resetForTest();
+    const id_full = "call_" ++ text_utils.repeat("x", max_call_id_len - 5);
+    for ([_][]const u8{ id_full, "" }) |id| {
+        recordResult(.{
+            .name = "read_file",
+            .arguments_json = "{}",
+            .model_output = "missing",
+            .outcome = .tool_failed,
+            .started_at_ms = 0,
+            .call_id = id,
+        });
+    }
+    var window: [2]ToolCallMetric = undefined;
+    var kept: [2]FailedToolCall = undefined;
+    try std.testing.expectEqual(@as(usize, 2), snapshot(&window));
+    try std.testing.expectEqual(@as(usize, 2), snapshotFailures(&kept));
+    const no_key: [call_id_key_len]u8 = @splat(0);
+    for (&window, &kept, [_][]const u8{ id_full, "" }) |*row, *failure, id| {
+        try std.testing.expectEqualStrings(id, row.callId());
+        try std.testing.expectEqual(@as(u32, @intCast(id.len)), row.call_id.total_bytes);
+        try std.testing.expect(!row.call_id.isCut());
+        try std.testing.expectEqualSlices(u8, &no_key, &row.call_id.key);
+        try std.testing.expect(row.call_id.same(&failure.call_id));
+    }
+    try std.testing.expectEqual(max_call_id_len, window[0].callId().len);
+    try std.testing.expect(!window[0].call_id.same(&window[1].call_id));
+}
+
 test "a session reset clears the failure ring" {
     resetForTest();
     defer resetForTest();

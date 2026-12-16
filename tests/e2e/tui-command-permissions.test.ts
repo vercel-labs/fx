@@ -22,12 +22,13 @@ import {
 import { tmpdir, userInfo } from "node:os";
 import { join } from "node:path";
 import { FX_BIN, fxChildEnv, runFx } from "../evals/eval-helpers";
+import { createHeldSseStream, sseData } from "./fixtures/tool-stream-parity";
 import { endPending, untilStopped } from "./fixtures/held-replies";
 import { waitForCondition, waitForFileState, waitForPath } from "./fixtures/shared-helpers";
 import { spawnFx } from "./fx-spawn";
 import { LineQueue } from "./line-queue";
 import { commandReplays, onlySessionId, parseCompleteJsonlLines, savedSessionIds, savedText, storeRoot } from "./saved-sessions";
-import { latestTraceReportPath, readTraceReport, runFailingTrace, runTrace, traceReportNames, waitForNewTraceReport } from "./trace-report";
+import { latestTraceReportPath, readTraceReport, runFailingTrace, runTrace, traceReportNames, type TraceReport, waitForNewTraceReport } from "./trace-report";
 import {
   canonicalSubagentIdForStore,
   confirmationReplay,
@@ -915,11 +916,9 @@ describe("effect-aware command permissions", () => {
       await activeSession.waitForReplyAndTurnEnd("history feedback live complete", TIMEOUT);
 
       const scrollback = await activeSession.captureFullScrollback();
-      // The two commands share one row by their steps, which is the group's
-      // line, and the feedback comes after it.
-      const commandsRow = scrollback.indexOf("● Ran touch, printf");
-      expect(commandsRow).toBeGreaterThanOrEqual(0);
-      expect(scrollback.indexOf(feedback)).toBeGreaterThan(commandsRow);
+      const commands = "● Ran commands ✓\n├ Ran touch, printf\n└ Ran touch, printf";
+      expect(scrollback).toContain(commands);
+      expect(scrollback.indexOf(feedback)).toBeGreaterThan(scrollback.indexOf(commands) + commands.length);
       const rawAnsiScrollback = await activeSession.captureFullScrollbackEscapes();
       expect(rawAnsiScrollback).toContain(feedback);
       expect(existsSync(join(root.workspace, "history-feedback-first.txt"))).toBe(true);
@@ -974,7 +973,7 @@ describe("effect-aware command permissions", () => {
       await activeSession.sendKeys("Enter");
       await activeSession.waitForReplyAndTurnEnd("history feedback cli resume complete", TIMEOUT);
       const pickerScrollback = await activeSession.captureFullScrollback();
-      const pickerCommandsRow = pickerScrollback.indexOf("Ran touch, printf");
+      const pickerCommandsRow = pickerScrollback.indexOf("● Ran touch, printf");
       expect(pickerCommandsRow).toBeGreaterThanOrEqual(0);
       expect(pickerScrollback.indexOf(feedback)).toBeGreaterThan(pickerCommandsRow);
       await activeSession.sendText("Continue through interactive resume.");
@@ -1257,36 +1256,34 @@ describe("effect-aware command permissions", () => {
         { id: "fxc110-stream", command: "./fxc110-stream.sh" },
         { id: "fxc110-failed", command: "./fxc110-failed.sh" },
       ];
-      const gateway = startFakeGateway([
-        sse([
-          ...calls.map((call) => ({
-            type: "tool-input-start",
-            id: call.id,
-            toolName: "shell",
-          })),
-          {
-            type: "text-delta",
-            id: "fxc110-provider-bridge",
-            delta: "FXC110_PROVIDER_BRIDGE",
-          },
-          ...calls.map((call) => ({
-            type: "tool-call",
-            toolCallId: call.id,
-            toolName: "shell",
-            input: {
-              request: {
-                action: "run",
-                yield_time_ms: 30_000,
-                timeout_ms: 600_000,
-                command: call.command,
-              },
+      const batch = createHeldSseStream();
+      batch.sendRaw([
+        ...calls.map((call) => ({
+          type: "tool-input-start",
+          id: call.id,
+          toolName: "shell",
+        })),
+        {
+          type: "text-delta",
+          id: "fxc110-provider-bridge",
+          delta: "FXC110_PROVIDER_BRIDGE",
+        },
+        ...calls.map((call) => ({
+          type: "tool-call",
+          toolCallId: call.id,
+          toolName: "shell",
+          input: {
+            request: {
+              action: "run",
+              yield_time_ms: 30_000,
+              timeout_ms: 600_000,
+              command: call.command,
             },
-          })),
-          {
-            type: "finish",
-            finishReason: { unified: "tool-calls", raw: "tool-calls" },
           },
-        ]),
+        })),
+      ].map(sseData).join(""));
+      const gateway = startFakeGateway([
+        batch.response,
         finalText("FXC110_COMPLETE"),
       ]);
       const outputRows = [
@@ -1313,14 +1310,24 @@ describe("effect-aware command permissions", () => {
       });
       await activeSession.waitForComposer(TIMEOUT);
       await activeSession.sendText("Run the prepared command matrix.");
-      // The running command joins the row of the command that ran before it,
-      // so no row of its own shows first and then folds away.
-      const joinedRow = /Running \S*fxc110-fast\.sh, \S*fxc110-stream\.sh/;
-      await activeSession.waitForText(joinedRow, TIMEOUT);
-      await Bun.sleep(250);
+      try {
+        await activeSession.waitForText("● 3 pending tool calls", TIMEOUT);
+        batch.sendRaw(sseData({
+          type: "finish",
+          finishReason: { unified: "tool-calls", raw: "tool-calls" },
+        }) + sseData("[DONE]"));
+      } finally {
+        batch.close();
+      }
+      const runningRows = [
+        "├ Ran ./fxc110-fast.sh",
+        "├ Running ./fxc110-stream.sh",
+        "└ Pending command ./fxc110-failed.sh",
+      ].join("\n");
+      await activeSession.waitForPane(pane => pane.includes(runningRows), TIMEOUT);
       const running = await activeSession.captureFullScrollback();
-      expect(running).toMatch(joinedRow);
-      expect(running).not.toContain("Running ./fxc110-stream.sh\n");
+      expect(running).toContain(runningRows);
+      expect(running).not.toContain("fxc110-fast.sh, ./fxc110-stream.sh");
       expectNoOutputRows(running);
 
       // The last command failed, so the group ends in ✗, and its row shows
@@ -1329,7 +1336,7 @@ describe("effect-aware command permissions", () => {
       const header = "● Ran commands ✗";
       await activeSession.waitForText(header, TIMEOUT);
       const completed = await activeSession.captureFullScrollback();
-      expect(completed).toMatch(/Exited 7 .* · FXC110_FAILED_STDERR/);
+      expect(completed).toContain("├ Ran ./fxc110-fast.sh\n├ Ran ./fxc110-stream.sh\n└ Exited 7 ./fxc110-failed.sh · FXC110_FAILED_STDERR");
       expect(completed).not.toContain("✗ exit 7");
       for (const script of scripts) expect(completed).toContain(script.name);
       expectNoOutputRows(completed);
@@ -1366,7 +1373,13 @@ describe("effect-aware command permissions", () => {
       });
       await activeSession.waitForComposer(TIMEOUT);
       await activeSession.waitForText(header, TIMEOUT);
-      expectNoOutputRows(await activeSession.captureFullScrollback());
+      const resumedCompact = await activeSession.captureFullScrollback();
+      expect(resumedCompact).toContain([
+        header,
+        "├ Ran ./fxc110-fast.sh, ./fxc110-stream.sh · 2 calls",
+        "└ Exited 7 ./fxc110-failed.sh · FXC110_FAILED_STDERR",
+      ].join("\n"));
+      expectNoOutputRows(resumedCompact);
 
       await activeSession.sendKeys("C-o");
       await activeSession.waitForText("esc close · pgup/pgdn scroll", TIMEOUT);
@@ -3577,6 +3590,122 @@ describe("effect-aware command permissions", () => {
   );
 
   test.skipIf(!tmuxAvailable())(
+    "TUI trace lists a held request, a streaming request, and a running command while they run",
+    async () => {
+      const root = createIsolatedRoot();
+      installClipboardFixture(root, "#!/bin/sh\nexit 1\n");
+      const held = heldFakeGatewayFinalText();
+      const heldPrompt = "Wait for the held reply.";
+      const commandPrompt = "Run the gated command.";
+      const gate = join(root.root, "inflight-gate");
+      let heldSent = false;
+      const gateway = startDynamicFakeGateway(async (body) => {
+        if (body.includes(commandPrompt)) {
+          if (body.includes('"toolCallId":"inflight_command"')) return finalText("COMMAND_DONE");
+          return toolCall(`while [ ! -f ${shellQuote(gate)} ]; do sleep 0.05; done; echo inflight-gate-open`, {}, "inflight_command");
+        }
+        if (body.includes(heldPrompt)) {
+          heldSent = true;
+          return held.response;
+        }
+        return finalText("title");
+      });
+      gateways.push(gateway);
+      try {
+        activeSession = await TmuxSession.create({
+          cmd: shellQuote(FX_BIN),
+          cwd: root.workspace,
+          env: gatewayEnv(root, gateway, { PATH: hostilePath(root), TMPDIR: root.root, FX_PERMISSION_MODE: "yolo" }),
+          width: 120,
+          height: 40,
+        });
+        await activeSession.waitForComposer(TIMEOUT);
+        await activeSession.sendText(heldPrompt);
+        expect(await waitForCondition(() => heldSent, TIMEOUT)).toBe(true);
+        const waiting = await runTrace(activeSession, root.root);
+        held.send("partial words ");
+        // The screen paces streamed words, so the first one is the signal.
+        await activeSession.waitForText("partial", TIMEOUT);
+        const streaming = await runTrace(activeSession, root.root);
+        held.release("HELD_DONE");
+        await activeSession.waitForReplyAndTurnEnd("HELD_DONE", TIMEOUT);
+        await activeSession.sendText(commandPrompt);
+        // The command's row names the programs it runs.
+        await activeSession.waitForText("sleep, echo", TIMEOUT);
+        const running = await runTrace(activeSession, root.root);
+        writeFileSync(gate, "");
+        await activeSession.waitForReplyAndTurnEnd("COMMAND_DONE", TIMEOUT);
+        const settled = await runTrace(activeSession, root.root);
+
+        const turnRequests = (report: TraceReport) => report.all("in_flight").filter((call) => call.kind === "model_request" && call.try !== undefined);
+        expect(turnRequests(waiting)).toEqual([expect.objectContaining({ phase: "waiting_for_output", source: "parent", try: 1, age_ms: expect.any(Number) })]);
+        expect(turnRequests(waiting)[0]!.first_output_at_ms).toBeUndefined();
+        expect(turnRequests(streaming)).toEqual([expect.objectContaining({ phase: "streaming", first_output_at_ms: expect.any(Number), last_progress_at_ms: expect.any(Number) })]);
+        const commands = running.all("in_flight").filter((call) => call.kind === "tool_call");
+        expect(commands).toEqual([expect.objectContaining({ name: "shell", call_id: "inflight_command", phase: "running", source: "parent" })]);
+        expect(running.one("in_flight_calls").count).toBeGreaterThanOrEqual(1);
+        // Once the turn ends, nothing is in flight.
+        expect(settled.one("in_flight_calls")).toMatchObject({ count: 0 });
+        expect(settled.all("in_flight")).toEqual([]);
+      } finally {
+        held.dispose();
+      }
+    },
+    TIMEOUT * 2,
+  );
+
+  test.skipIf(!tmuxAvailable())(
+    "TUI trace of a resumed session says its calls begin in this process, not that the session did no work",
+    async () => {
+      const root = createIsolatedRoot();
+      installClipboardFixture(root, "#!/bin/sh\nexit 1\n");
+      writeFileSync(join(root.workspace, "note.txt"), "note\n");
+      const prompt = "Read the resumed note.";
+      const gateway = startDynamicFakeGateway(async (body) => {
+        if (!body.includes(prompt)) return finalText("title");
+        if (body.includes('"toolCallId":"resume_read"')) return finalText("FIRST_ANSWER");
+        return gatewayToolCall("read_file", { path: "note.txt" }, "resume_read");
+      });
+      gateways.push(gateway);
+      const env = gatewayEnv(root, gateway, { PATH: hostilePath(root), TMPDIR: root.root, FX_PERMISSION_MODE: "yolo" });
+      activeSession = await TmuxSession.create({ cmd: shellQuote(FX_BIN), cwd: root.workspace, env, width: 120, height: 40 });
+      await activeSession.waitForComposer(TIMEOUT);
+      await activeSession.sendText(prompt);
+      await activeSession.waitForReplyAndTurnEnd("FIRST_ANSWER", TIMEOUT);
+      const live = await runTrace(activeSession, root.root);
+      await activeSession.sendText("/quit");
+      expect(await activeSession.waitForSessionEnd(TIMEOUT)).toBe(true);
+      await activeSession.kill();
+
+      activeSession = await TmuxSession.create({ cmd: `${shellQuote(FX_BIN)} -c`, cwd: root.workspace, env, width: 120, height: 40 });
+      await activeSession.waitForComposer(TIMEOUT);
+      await activeSession.waitForText("FIRST_ANSWER", TIMEOUT);
+      const restored = await runTrace(activeSession, root.root);
+
+      // The live trace covered the whole session; the resumed one still names
+      // the same session, holds none of its calls, and says why.
+      expect(live.one("coverage")).toMatchObject({ covers: "this_process", turn_ids: "this_process" });
+      expect(live.one("coverage").restored_turns).toBeUndefined();
+      expect(live.one("network")).toMatchObject({ complete: true, restored_history: false });
+      expect(live.one("tool_calls")).toMatchObject({ retained: 1, complete: true, restored_history: false });
+      expect((restored.one("current_state") as { session_id: string }).session_id)
+        .toBe((live.one("current_state") as { session_id: string }).session_id);
+      expect(restored.one("coverage")).toMatchObject({ covers: "this_process", restored_turns: 1 });
+      expect(restored.one("coverage").restored_saved_at_ms).toEqual(expect.any(Number));
+      expect(restored.one("network")).toMatchObject({ retained: 0, complete: false, restored_history: true });
+      expect(restored.one("tool_calls")).toMatchObject({ retained: 0, complete: false, restored_history: true });
+
+      // A new session started here restores nothing.
+      await activeSession.sendText("/new");
+      await activeSession.waitForPane((pane) => !pane.includes("FIRST_ANSWER"), TIMEOUT);
+      const fresh = await runTrace(activeSession, root.root);
+      expect(fresh.one("coverage").restored_turns).toBeUndefined();
+      expect(fresh.one("network")).toMatchObject({ complete: true, restored_history: false });
+    },
+    TIMEOUT * 2,
+  );
+
+  test.skipIf(!tmuxAvailable())(
     "TUI trace counts a reply cut off with status 200 as a failed try and names the try that answered",
     async () => {
       for (const variant of ["error frame", "no finish"] as const) {
@@ -3623,6 +3752,53 @@ describe("effect-aware command permissions", () => {
         const problems = report.problems("network_call").map((problem) => problem.call);
         expect(problems, variant).toEqual([expect.objectContaining({ try: 1, recovered_on_try: 2 })]);
       }
+    },
+    TIMEOUT * 2,
+  );
+
+  test.skipIf(!tmuxAvailable())(
+    "TUI trace reads a request that steering replaced as replaced, not as a failed call",
+    async () => {
+      const root = createIsolatedRoot();
+      installClipboardFixture(root, "#!/bin/sh\nexit 1\n");
+      const prompt = "Start the long answer.";
+      const steer = "STEER_NOW: answer this instead.";
+      // The first send streams a few words and holds; steering cancels it, and the turn goes on with the steering.
+      const held = heldFinalText();
+      const gateway = startDynamicFakeGateway(async (body) => {
+        if (!body.includes(prompt)) return finalText("title");
+        if (body.includes(steer)) return finalText("STEERED_ANSWER");
+        return held.response;
+      });
+      gateways.push(gateway);
+      activeSession = await TmuxSession.create({
+        cmd: shellQuote(FX_BIN),
+        cwd: root.workspace,
+        env: gatewayEnv(root, gateway, { PATH: hostilePath(root), TMPDIR: root.root, FX_PERMISSION_MODE: "yolo" }),
+        width: 120,
+        height: 40,
+      });
+      await activeSession.waitForComposer(TIMEOUT);
+      await activeSession.sendText(prompt);
+      held.send("partial words ");
+      await activeSession.waitForText("partial", TIMEOUT);
+      await activeSession.sendText(steer);
+      await activeSession.waitForReplyAndTurnEnd("STEERED_ANSWER", TIMEOUT);
+      const report = await runTrace(activeSession, root.root);
+      await activeSession.kill();
+      activeSession = null;
+
+      const turnCalls = report.all("network_call").filter((call) => call.turn_id !== undefined);
+      expect(turnCalls.map((call) => [call.step_id, call.error, call.outcome])).toEqual([
+        [1, "Cancelled", "replaced_by_steering"],
+        [2, undefined, undefined],
+      ]);
+      const network = report.one("network");
+      expect(network).toMatchObject({ errors: 0, replaced: 1, kept_failures: 0 });
+      expect(network.session).toMatchObject({ errors: 0, replaced: 1 });
+      expect(report.all("failed_network_call")).toEqual([]);
+      expect(report.problems("network_call")).toEqual([]);
+      expect(report.all("network_turn").map((turn) => turn.errors)).toEqual([0]);
     },
     TIMEOUT * 2,
   );

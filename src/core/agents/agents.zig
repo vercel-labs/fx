@@ -11,6 +11,7 @@ pub const Agent = @import("agent.zig").Agent;
 pub const McpCallBuild = @import("mcp_call_agent.zig").Build;
 pub const setMcpCallWake = @import("mcp_call_agent.zig").setWake;
 pub const Role = @import("agent.zig").Role;
+pub const TraceRestored = @import("agent.zig").TraceRestored;
 pub const CancelNotice = @import("agent.zig").CancelNotice;
 pub const NoticeTurn = @import("agent.zig").NoticeTurn;
 pub const ClosingCancelNotices = @import("agent.zig").ClosingCancelNotices;
@@ -100,15 +101,19 @@ pub fn assertLoopThread(caller: usize) void {
 
 /// The agent whose transcript `app`'s screen holds, for main-loop screen
 /// code only. A test app that has no screen answers with its own agent.
-/// The chat `agent`'s work belongs to for `/trace`: an instance's own, a
-/// subagent's instance's, or `unbound`'s for a subagent not yet bound to one,
-/// which runs for the first instance.
-pub fn traceChatOf(agent: *Agent, unbound: *Agent) u64 {
-    const instance = switch (agent.role) {
+/// The instance whose chat `agent`'s work belongs to for `/trace`: an
+/// instance itself, a subagent's instance, or `unbound` for a subagent not
+/// yet bound to one, which runs for the first instance.
+pub fn traceInstanceOf(agent: *Agent, unbound: *Agent) *Agent {
+    return switch (agent.role) {
         .instance => agent,
         .subagent => agent.root_instance orelse unbound,
     };
-    return instance.traceChat();
+}
+
+/// The chat `agent`'s work belongs to for `/trace` (`traceInstanceOf`).
+pub fn traceChatOf(agent: *Agent, unbound: *Agent) u64 {
+    return traceInstanceOf(agent, unbound).traceChat();
 }
 
 pub fn screenAgentOf(app: anytype) @TypeOf(&app.main_agent) {

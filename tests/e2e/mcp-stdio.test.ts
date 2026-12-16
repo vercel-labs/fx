@@ -20,6 +20,7 @@ import { dirname, join } from "node:path";
 import { FX_BIN, fxChildEnv, runFx } from "../evals/eval-helpers";
 import { contentText } from "./conditional-guidance-oracle";
 import { LARGE_TOOL, OTHER_TOOL, SMALL_TOOL, runPaths, seen, type PathName, type PathsRun } from "./mcp-rules-paths";
+import { createHeldSseStream, sseData } from "./fixtures/tool-stream-parity";
 import { pngPixelSize, solidPng } from "./fixtures/image-encoding";
 import {
   fakeGatewayFinalText,
@@ -489,7 +490,7 @@ async function waitForTtyAskExit(
 
 describe("modern MCP stdio compatibility", () => {
   test.skipIf(!tmuxAvailable())(
-    "a toolbox run of an MCP tool streams into that tool's row, with no toolbox row of its own",
+    "a toolbox run of an MCP tool updates its pending row in place without a duplicate",
     async () => {
       // The shell can ask, so it says so in every request's capabilities.
       const root = createRoot("tui-streamed-toolbox-run", MODERN_FIXTURE, {
@@ -498,11 +499,19 @@ describe("modern MCP stdio compatibility", () => {
       const stderrPath = join(root.root, "stderr.log");
       const encoder = new TextEncoder();
       let timer: ReturnType<typeof setInterval> | undefined;
+      let sendTarget: (() => void) | undefined;
       let sendRest: (() => void) | undefined;
+      const second = createHeldSseStream();
+      second.sendRaw(sseData({
+        type: "tool-call",
+        toolCallId: "call_2",
+        toolName: "toolbox",
+        input: { run: TOOL_NAME, arguments: { text: "second" } },
+      }));
       const activeGateway = startFakeGateway([
         fakeGatewayToolCall("select_mcp", "toolbox", { open: TOOL_NAME }),
         fakeGatewayToolCall("call_1", "toolbox", { run: TOOL_NAME, arguments: { text: "first" } }),
-        fakeGatewayToolCall("call_2", "toolbox", { run: TOOL_NAME, arguments: { text: "second" } }),
+        second.response,
         () =>
           new Response(
             new ReadableStream<Uint8Array>({
@@ -510,8 +519,10 @@ describe("modern MCP stdio compatibility", () => {
                 const send = (event: object) =>
                   controller.enqueue(encoder.encode(`data: ${JSON.stringify(event)}\n\n`));
                 send({ type: "tool-input-start", id: "call_3", toolName: "toolbox" });
-                send({ type: "tool-input-delta", id: "call_3", delta: `{"run":"${TOOL_NAME}",` });
                 timer = setInterval(() => controller.enqueue(encoder.encode(": hold-toolbox-arguments\n\n")), 50);
+                sendTarget = () => {
+                  send({ type: "tool-input-delta", id: "call_3", delta: `{"run":"${TOOL_NAME}",` });
+                };
                 sendRest = () => {
                   clearInterval(timer);
                   send({ type: "tool-input-delta", id: "call_3", delta: '"arguments":{"text":"third"}}' });
@@ -549,25 +560,65 @@ describe("modern MCP stdio compatibility", () => {
 
       await tui.waitForComposer(15_000);
       await tui.sendText("Call the MCP fixture three times.");
-      // The tool's own row; the open before it names the tool too.
+      try {
+        await tui.waitForText(`├ Used ${TOOL_ROW}\n└ Pending use ${TOOL_ROW}`, 20_000);
+        second.sendRaw(sseData({ type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } }) + sseData("[DONE]"));
+      } finally {
+        second.close();
+      }
+      // The tool's own rows; the load before them names the tool definition.
       const toolRows = (pane: string) => pane.split("\n").filter((line) => /^[●├└] /.test(line) && line.includes(TOOL_ROW));
-      // The held call's arguments name its tool and nothing more: it waits
-      // in that tool's row, which says it runs, and shows no row of its own.
-      await tui.waitForPane((pane) => sendRest !== undefined && pane.includes(`Using ${TOOL_ROW} ×3`), 20_000);
+      const completedRows = [`├ Used ${TOOL_ROW}`, `├ Used ${TOOL_ROW}`];
+      // Before any arguments arrive, the third request shows Pending toolbox
+      // without claiming execution or altering the two completed calls.
+      const beforeTarget = await tui.waitForPane(
+        (pane) => sendTarget !== undefined && pane.includes("Pending toolbox"),
+        20_000,
+      );
+      expect(toolRows(beforeTarget)).toEqual(completedRows);
+      expect(beforeTarget.split("\n").filter((line) => /^[●├└] Using\b/.test(line))).toEqual([]);
+
+      // Once arguments name the MCP tool, that same pending row updates in
+      // place to the resolved MCP label without leaving a separate toolbox row
+      // or claiming execution before finish.
+      sendTarget?.();
+      await tui.waitForPane((pane) => sendRest !== undefined && pane.includes(`Pending use ${TOOL_ROW}`), 20_000);
       for (let sample = 0; sample < 6; sample += 1) {
         const pane = await tui.capturePane();
-        // The only row that says it uses something is the tool's own.
-        expect(pane.split("\n").filter((line) => /^[●├└] Using\b/.test(line))).toEqual([`└ Using ${TOOL_ROW} ×3`]);
-        expect(toolRows(pane)).toHaveLength(1);
+        expect(pane).toContain("· 1 pending");
+        expect(pane.split("\n").filter((line) => /^[●├└] Pending\b/.test(line))).toEqual([`└ Pending use ${TOOL_ROW}`]);
+        expect(pane.split("\n").filter((line) => /^[●├└] Using\b/.test(line))).toEqual([]);
+        expect(toolRows(pane)).toEqual([...completedRows, `└ Pending use ${TOOL_ROW}`]);
+        expect(pane).not.toContain(`MCP ${TOOL_NAME}`);
         await Bun.sleep(100);
       }
 
       sendRest?.();
       const done = await tui.waitForText("MCP_STREAMED_RUN_DONE", 20_000);
-      expect(toolRows(done)).toEqual([expect.stringContaining(`Used ${TOOL_ROW} ×3`)]);
+      expect(toolRows(done)).toEqual([...completedRows, `└ Used ${TOOL_ROW}`]);
       expect(done).not.toContain(`MCP ${TOOL_NAME}`);
+      expect(done).not.toContain("Pending");
       expect(readFileSync(stderrPath, "utf8")).toBe("");
 
+      await tui.sendText("/quit");
+      expect(await tui.waitForSessionEnd(10_000)).toBe(true);
+      tui = null;
+
+      const resumedStderr = join(root.root, "resumed-stderr.log");
+      tui = await TmuxSession.create({
+        cmd: `${shellQuote(FX_BIN)} --resume last`,
+        isolated: true,
+        cwd: root.workspace,
+        width: 140,
+        height: 40,
+        stderrPath: resumedStderr,
+        env: fixtureEnv(root, activeGateway),
+      });
+      await tui.waitForComposer(15_000);
+      const resumed = await tui.waitForText("MCP_STREAMED_RUN_DONE", 20_000);
+      expect(toolRows(resumed)).toEqual([`└ Used ${TOOL_ROW} ×3`]);
+      expect(resumed).not.toContain("Pending");
+      expect(readFileSync(resumedStderr, "utf8")).toBe("");
       await tui.kill();
       tui = null;
       await expectFixtureProcessesExited(readWire(root.wireLogPath));
