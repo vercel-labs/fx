@@ -372,6 +372,11 @@ class DetectCiNeedTests(unittest.TestCase):
             "src/core/session_manager/storage.zig",
         ), libfx=True, mcp=False, subagent=True)
 
+    def test_the_session_batch_cut_back_needs_the_libfx_and_subagent_checks(self) -> None:
+        self.commit_each((
+            "src/core/session_manager/session.zig",
+        ), libfx=True, mcp=False, subagent=True)
+
     def test_the_agent_views_runtime_needs_the_subagent_check(self) -> None:
         # The deep review of #6716: this file holds the view's lent cards
         # (subagent/ViewWaits.tla) and the drop notice of a session change

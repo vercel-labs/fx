@@ -289,10 +289,25 @@ pub fn writeToolCallUpdateWithCommandResult(
     content_text: ?[]const u8,
     command_result_json: ?[]const u8,
 ) !void {
+    try writeTitledToolCallUpdate(w, tool_call_id, status, content_text, command_result_json, null);
+}
+
+pub fn writeTitledToolCallUpdate(
+    w: *std.Io.Writer,
+    tool_call_id: []const u8,
+    status: ToolCallStatus,
+    content_text: ?[]const u8,
+    command_result_json: ?[]const u8,
+    title: ?[]const u8,
+) !void {
     try w.writeAll("{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":");
     try writeJsonStr(tool_call_id, w);
     try w.writeAll(",\"status\":");
     try writeJsonStr(status.jsonString(), w);
+    if (title) |value| {
+        try w.writeAll(",\"title\":");
+        try writeJsonStr(value, w);
+    }
     if (content_text) |text| {
         try w.writeAll(",\"content\":[{\"type\":\"content\",\"content\":{\"type\":\"text\",\"text\":");
         try writeJsonStr(text, w);

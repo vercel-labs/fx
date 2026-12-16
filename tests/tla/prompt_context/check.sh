@@ -55,8 +55,8 @@
 # file the instructions hold: the change rides on that turn's own message.
 # p6-mutant-edit-in-instructions.cfg gathers the rules into the instructions again,
 # as fx did, which MidSessionKeepsHistory catches.
-# p6-edit-summary.cfg and p6-openai-edit-summary.cfg combine edit, deliver, remind
-# and fx's own summary: after summary, an edited project rule refreshes into the
+# p6-edit-summary.cfg and p6-openai-edit-summary.cfg combine edit, closed_edit,
+# deliver, remind and fx's own summary. A summary puts the edited rules in the
 # stable prefix (reading PosProfile there and reusing the new prefix on the next
 # turn), and scoped rules removed by summary reset delivery and reminder state so
 # revisiting delivers them again instead of sending a reminder for removed rules.
@@ -65,6 +65,15 @@
 # catches the late next-turn refresh breaking post-summary cache (MidSessionKeepsHistory),
 # and p6-mutant-summary-keeps-scoped.cfg leaves scoped delivery/reminder state set
 # after summary removes the rules (caught by ScopedRulesConsistent).
+#
+# p6-closed-edit.cfg and p6-openai-closed-edit.cfg add the first turn after fx
+# restarted when such a file changed while fx was closed: the session saved the
+# rules it sent, so the change rides on that turn's message too. Both also check
+# EditReachesModel, as p6-edit.cfg and p6-openai-edit.cfg do.
+# p6-current-closed-edit.cfg gathers the rules again in the new process, as fx
+# did, which MidSessionKeepsHistory catches, and
+# p6-mutant-closed-edit-not-noted.cfg keeps the instructions but not the copies,
+# so the edit never reaches the model, which EditReachesModel catches.
 #
 # The openai-*.cfg configs check the same designs under OpenAI GPT-5.6 and later
 # rules (Family = "openai"). openai-mutant-explicit-only.cfg is the agent request
@@ -126,6 +135,10 @@ MCPromptCache p6-mutant-attach-in-instructions MidSessionKeepsHistory -deadlock
 MCPromptCache p6-edit - -deadlock
 MCPromptCache p6-openai-edit - -deadlock
 MCPromptCache p6-mutant-edit-in-instructions MidSessionKeepsHistory -deadlock
+MCPromptCache p6-closed-edit - -deadlock
+MCPromptCache p6-openai-closed-edit - -deadlock
+MCPromptCache p6-current-closed-edit MidSessionKeepsHistory -deadlock
+MCPromptCache p6-mutant-closed-edit-not-noted EditReachesModel -deadlock
 MCPromptCache p6-overlay - -deadlock
 MCPromptCache p6-openai-overlay - -deadlock
 MCPromptCache p6-mutant-overlay-rebuilt MidSessionKeepsHistory -deadlock

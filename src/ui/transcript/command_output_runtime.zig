@@ -1353,6 +1353,36 @@ pub fn flushCommandOutputSummaryDetached(
     if (was_displayed) shell.notebook.command_output_display.open_command_block = null;
     try sealCommandOutputBlock(shell, alloc, block_index);
     if (was_displayed) shell.notebook.command_output_display = .{};
+    // The block's entries wait for the resume's finish step to sync them.
+    markCommandEntriesUnsynced(shell);
+}
+
+/// Notes that some block's entries no longer show what it renders, so the
+/// next sync syncs every block.
+fn markCommandEntriesUnsynced(shell: anytype) void {
+    if (comptime hasNotebookField(@TypeOf(shell.*), "command_entries_sync_key")) shell.notebook.command_entries_sync_key = null;
+}
+
+/// What every block's entries were last rendered for: the columns and the
+/// styles. A change to either changes every block's render.
+fn commandEntriesSyncKey(shell: anytype) u64 {
+    var hasher = std.hash.Wyhash.init(0);
+    const cols: u16 = if (shell.layout.cols > 0) shell.layout.cols else 80;
+    std.hash.autoHash(&hasher, cols);
+    std.hash.autoHashStrat(&hasher, shell.command_output_render, .Deep);
+    return hasher.final();
+}
+
+fn noteCommandEntriesSynced(shell: anytype) void {
+    if (comptime hasNotebookField(@TypeOf(shell.*), "command_entries_sync_key")) shell.notebook.command_entries_sync_key = commandEntriesSyncKey(shell);
+}
+
+/// Whether every block's entries show what it renders now, so a write that
+/// changed one block needs to sync only that block.
+fn commandEntriesSynced(shell: anytype) bool {
+    if (comptime !hasNotebookField(@TypeOf(shell.*), "command_entries_sync_key")) return false;
+    const key = shell.notebook.command_entries_sync_key orelse return false;
+    return key == commandEntriesSyncKey(shell);
 }
 
 fn finishCommandOutputBlock(
@@ -1989,7 +2019,7 @@ fn consolidateCommandOutputBlock(
 
     try sealCommandOutputBlock(shell, alloc, index);
 
-    _ = try syncCommandOutputBlockEntries(shell, alloc);
+    _ = try syncCommandOutputBlockEntriesAt(shell, alloc, index);
 
     if (comptime @hasDecl(@TypeOf(shell.*), "rebuildTranscriptCacheAfterStructuredRewrite")) {
         try shell.rebuildTranscriptCacheAfterStructuredRewrite(
@@ -3099,7 +3129,7 @@ pub fn trimFinishedCommandOutputBlock(shell: anytype, alloc: Allocator, index: u
     block.lines.shrinkAndFree(alloc, keep_end);
     block.live_entry_ids.shrinkAndFree(alloc, block.live_entry_ids.items.len);
     block.source_entry_ids.shrinkAndFree(alloc, block.source_entry_ids.items.len);
-    _ = try syncCommandOutputBlockEntries(shell, alloc);
+    _ = try syncCommandOutputBlockEntriesAt(shell, alloc, index);
     if (comptime @hasDecl(@TypeOf(shell.*), "rebuildTranscriptCacheAfterStructuredRewrite")) {
         try shell.rebuildTranscriptCacheAfterStructuredRewrite(alloc, "trim finished command output");
     } else {
@@ -3111,44 +3141,61 @@ pub fn trimFinishedCommandOutputBlock(shell: anytype, alloc: Allocator, index: u
 }
 
 pub fn syncCommandOutputBlockEntries(shell: anytype, alloc: Allocator) !bool {
-    if (shell.notebook.command_output_blocks.items.len == 0) return false;
-    var changed = false;
-    const cols: u16 = if (shell.layout.cols > 0) shell.layout.cols else 80;
-    var entry_indices: std.AutoHashMapUnmanaged(u32, usize) = .empty;
-    defer entry_indices.deinit(alloc);
-    for (shell.notebook.entries.items, 0..) |entry, index| {
-        if (entry != .raw_bytes) continue;
-        const result = try entry_indices.getOrPut(alloc, entry.raw_bytes.id);
-        if (!result.found_existing) result.value_ptr.* = index;
+    if (shell.notebook.command_output_blocks.items.len == 0) {
+        noteCommandEntriesSynced(shell);
+        return false;
     }
+    var entry_index = try EntryIndex.init(alloc, shell.notebook.entries.items, 0, null);
+    defer entry_index.deinit(alloc);
+    var changed = false;
     for (shell.notebook.command_output_blocks.items) |block| {
-        var projection = try renderCompactCommandOutputWithProcessPresentation(
-            alloc,
-            block,
-            shell.command_output_render,
-            cols,
-            processPresentationForBlock(shell, block),
-        );
-        defer projection.deinit(alloc);
-        for (block.lines.items, 0..) |_, line_index| {
-            const entry_id = commandOutputLineEntryId(block, line_index) orelse continue;
-            changed = try syncCommandOutputEntry(
-                shell,
-                alloc,
-                projection,
-                entry_id,
-                &entry_indices,
-            ) or changed;
-        }
-        for (block.pruned_ranges.items) |range| {
-            changed = try syncCommandOutputEntry(
-                shell,
-                alloc,
-                projection,
-                range.anchor_entry_id,
-                &entry_indices,
-            ) or changed;
-        }
+        changed = try syncBlockEntries(shell, alloc, block, &entry_index) or changed;
+    }
+    noteCommandEntriesSynced(shell);
+    return changed;
+}
+
+/// `syncCommandOutputBlockEntries` for the one block at `index`, after a
+/// write that changed only that block: every other block's entries already
+/// show what it renders, unless the columns or styles changed since the
+/// last full sync or a write noted otherwise (`markCommandEntriesUnsynced`),
+/// and then it syncs every block. Test builds check that with a full sync.
+pub fn syncCommandOutputBlockEntriesAt(shell: anytype, alloc: Allocator, index: usize) !bool {
+    if (!commandEntriesSynced(shell)) return syncCommandOutputBlockEntries(shell, alloc);
+    if (index >= shell.notebook.command_output_blocks.items.len) return false;
+    var entry_index = try EntryIndex.init(alloc, shell.notebook.entries.items, 0, null);
+    defer entry_index.deinit(alloc);
+    const changed = try syncBlockEntries(shell, alloc, shell.notebook.command_output_blocks.items[index], &entry_index);
+    if (builtin.is_test) {
+        const counted = block_syncs_for_test;
+        defer block_syncs_for_test = counted;
+        if (try syncCommandOutputBlockEntries(shell, alloc)) return error.TestOtherBlockOutOfSync;
+    }
+    return changed;
+}
+
+/// Blocks `syncBlockEntries` rendered, in tests, leaving out the full sync
+/// that checks `syncCommandOutputBlockEntriesAt`.
+threadlocal var block_syncs_for_test: usize = 0;
+
+fn syncBlockEntries(shell: anytype, alloc: Allocator, block: CommandOutputBlock, entry_index: *const EntryIndex) !bool {
+    if (builtin.is_test) block_syncs_for_test += 1;
+    const cols: u16 = if (shell.layout.cols > 0) shell.layout.cols else 80;
+    var projection = try renderCompactCommandOutputWithProcessPresentation(
+        alloc,
+        block,
+        shell.command_output_render,
+        cols,
+        processPresentationForBlock(shell, block),
+    );
+    defer projection.deinit(alloc);
+    var changed = false;
+    for (block.lines.items, 0..) |_, line_index| {
+        const entry_id = commandOutputLineEntryId(block, line_index) orelse continue;
+        changed = try syncCommandOutputEntry(shell, alloc, projection, entry_id, entry_index) or changed;
+    }
+    for (block.pruned_ranges.items) |range| {
+        changed = try syncCommandOutputEntry(shell, alloc, projection, range.anchor_entry_id, entry_index) or changed;
     }
     return changed;
 }
@@ -3158,19 +3205,20 @@ fn syncCommandOutputEntry(
     alloc: Allocator,
     projection: CommandOutputProjection,
     entry_id: u32,
-    entry_indices: *const std.AutoHashMapUnmanaged(u32, usize),
+    entry_index: *const EntryIndex,
 ) !bool {
     const desired = projection.bytesForEntry(entry_id) orelse "";
-    const entry_index = entry_indices.get(entry_id) orelse return false;
-    var raw = &shell.notebook.entries.items[entry_index].raw_bytes;
+    const index = entry_index.get(entry_id) orelse return false;
+    if (shell.notebook.entries.items[index] != .raw_bytes) return false;
+    var raw = &shell.notebook.entries.items[index].raw_bytes;
     const bytes_change = !std.mem.eql(u8, raw.bytes, desired);
     // The copy is the only step that can fail, so it comes before the
     // entry or its notes change.
     const replacement: ?[]u8 = if (bytes_change) try alloc.dupe(u8, desired) else null;
-    if (raw.class != .command_output) derived.noteMoved(&shell.notebook, entry_index);
+    if (raw.class != .command_output) derived.noteMoved(&shell.notebook, index);
     raw.class = .command_output;
     const bytes = replacement orelse return false;
-    derived.noteRowsAt(&shell.notebook, entry_index);
+    derived.noteRowsAt(&shell.notebook, index);
     alloc.free(raw.bytes);
     raw.bytes = bytes;
     return true;
@@ -3344,13 +3392,12 @@ test "a command output entry's sync that fails an allocation leaves its class, i
     defer projection.deinit(alloc);
     try projection.bytes.appendSlice(alloc, "new\n");
     try projection.entries.append(alloc, .{ .entry_id = 1, .byte_start = 0, .byte_end = 4 });
-    var entry_indices: std.AutoHashMapUnmanaged(u32, usize) = .empty;
-    defer entry_indices.deinit(alloc);
-    try entry_indices.put(alloc, 1, 0);
+    var entry_index = try EntryIndex.init(alloc, shell.notebook.entries.items, 0, null);
+    defer entry_index.deinit(alloc);
     shell.notebook.derived.settle();
 
     var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = 0 });
-    try std.testing.expectError(error.OutOfMemory, syncCommandOutputEntry(&shell, failing.allocator(), projection, 1, &entry_indices));
+    try std.testing.expectError(error.OutOfMemory, syncCommandOutputEntry(&shell, failing.allocator(), projection, 1, &entry_index));
     const raw = shell.notebook.entries.items[0].raw_bytes;
     try std.testing.expectEqual(transcript_blocks.RawEntryClass.tool_status, raw.class);
     try std.testing.expectEqualStrings("old\n", raw.bytes);
@@ -3754,6 +3801,25 @@ test "every line with an entry makes the bound exact" {
     for (0..5) |index| try block.lines.append(alloc, .{ .stream = .stderr, .text = &bound_test_empty_text, .entry_id = @intCast(index) });
     block.retained_text_bytes = 17;
     try std.testing.expectEqual(commandOutputBlockRetainedBytes(block), commandOutputBlockRetainedBytesBound(block));
+}
+
+test "a command's end syncs only its own block's entries" {
+    const alloc = testing_allocator.no_resize;
+    var runtime: FloorTestRuntime = .{ .layout = .{ .rows = 24, .cols = 72, .content_bottom = 20, .divider_top_row = 21, .input_row = 22, .divider_bottom_row = 23, .hint_row = 24 } };
+    defer runtime.deinit(alloc);
+    for (0..30) |_| try finishThreeLines(&runtime, alloc);
+    try writeTestOutput(&runtime, alloc, "one\ntwo\nthree\nfour\nfive\nsix\nseven\n");
+    const blocks = runtime.notebook.command_output_blocks.items.len;
+    try std.testing.expect(blocks >= 2);
+
+    block_syncs_for_test = 0;
+    var metrics: Metrics = .{};
+    try runtime.flushCommandOutputSummary(alloc, &metrics, floor_test_styles, true);
+    try std.testing.expectEqual(@as(usize, 1), block_syncs_for_test);
+
+    block_syncs_for_test = 0;
+    _ = try trimFinishedCommandOutputBlock(&runtime, alloc, runtime.notebook.command_output_blocks.items.len - 1);
+    try std.testing.expect(block_syncs_for_test <= 1);
 }
 
 test "a finished command's trim takes its dropped lines' ids out in one pass" {
