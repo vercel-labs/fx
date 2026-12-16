@@ -857,7 +857,7 @@ fn streamAgentCompletion(
         // from the raw body, on `Wiping`; the detail and every diagnostic are
         // made from the masked body, so no copy of the key outlives the masker.
         const kind = gatewayFailureKind(alloc, result.status, result.err_body);
-        const detail = if (result.err_body) |body| try chat_completions_protocol.redactOwnedErrorBody(alloc, body, request.credential.secret() orelse "") else null;
+        const detail = if (result.err_body) |body| try chat_completions_protocol.redactOwnedErrorBody(alloc, body, request.credential.secret()) else null;
         const diagnostics = vercel_failure_diagnostics.collect(alloc, payload, detail);
         return .{ .failed = .{
             .kind = kind,
@@ -1241,13 +1241,15 @@ fn fetchCreditsWithFetch(
     defer result.deinit(alloc);
 
     if (result.status != .ok) {
-        // The refusal can quote the key the request sent. Only the masked copy
-        // is parsed and formatted; `result.deinit` wipes the raw body.
-        const masked = if (api_key) |key| chat_completions_protocol.redact_error_detail(alloc, result.body, &.{key}) catch {
+        // The refusal can quote the key the request sent, or a token of a
+        // known shape, JSON-escaped. Only the masked copy is parsed and
+        // formatted; `result.deinit` wipes the raw body.
+        var key_slot: [1][]const u8 = undefined;
+        const masked = chat_completions_protocol.redact_error_detail(alloc, result.body, chat_completions_protocol.secretList(&key_slot, api_key)) catch {
             return creditsErrorSnapshot(alloc, "failed to fetch credits from gateway");
-        } else null;
-        defer if (masked) |detail| alloc.free(detail);
-        const message = gateway_error_format.formatHttpErrorMessage(alloc, result.status, masked orelse result.body) catch {
+        };
+        defer alloc.free(masked);
+        const message = gateway_error_format.formatHttpErrorMessage(alloc, result.status, masked) catch {
             return creditsErrorSnapshot(alloc, "failed to fetch credits from gateway");
         };
         return .{ .err_message = message };
@@ -2971,6 +2973,34 @@ test "a credits refusal that quotes the key leaves it out of the message and wip
     try std.testing.expect(std.mem.find(u8, message, "HTTP 400") != null);
     try std.testing.expect(std.mem.find(u8, message, "Invalid key") != null);
     try scan.expectWiped();
+}
+
+/// Answers 401 with a body that quotes a token of a known shape JSON-escaped,
+/// as a refusal of a request sent with no key in hand can.
+fn stubFetchCreditsRefusalQuotingTokenEscaped(
+    alloc: Allocator,
+    _: ?[]const u8,
+    _: []const u8,
+    _: *std.atomic.Value(bool),
+) anyerror!gateway_client.GetResult {
+    // With no `error.message`, the message shows the body whole, escapes and all.
+    const body = "{\"detail\":\"Invalid token \\u0076ck_CreditsLeak0123456789\"}";
+    return .{ .status = .unauthorized, .body = try alloc.dupe(u8, body) };
+}
+
+test "a credits refusal with no key in hand still leaves out a token of a known shape it quotes" {
+    var snapshot = fetchCreditsWithFetch(
+        std.testing.allocator,
+        null,
+        null,
+        &test_credits_never_cancelled,
+        stubFetchCreditsRefusalQuotingTokenEscaped,
+        stubRecordCreditsWait,
+    );
+    defer snapshot.deinit(std.testing.allocator);
+    const message = snapshot.err_message orelse return error.TestExpectedMessage;
+    try std.testing.expect(std.mem.find(u8, message, "CreditsLeak") == null);
+    try std.testing.expect(std.mem.find(u8, message, "Invalid token [redacted]") != null);
 }
 
 /// Answers 200 with credits that quote the secret escaped, so only the copies
