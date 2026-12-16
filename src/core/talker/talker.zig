@@ -3,8 +3,9 @@
 //! a copy of the task's facts while the main model and its tools stay busy.
 //!
 //! Live steering decides when a request starts (`live_steering.zig`
-//! `consult`), and the host hands it here as an `Ask` with the route the
-//! person's settings chose (`src/core/config/fast_talker.zig` `resolve`).
+//! `consult`), and the host hands it here as an `Ask` with the connection
+//! active at that moment and the route the person's settings chose on it
+//! (`routeFor`, over `src/core/config/fast_talker.zig` `resolve`).
 //! `Attempts` runs each ask as its own `std.Io` task with its own deadline
 //! and cancel flag, holds at most `max_attempts` at once, and reports each
 //! outcome once through the host's `Sink`; `Report.event` turns it into the
@@ -13,14 +14,30 @@
 //! What a request sends, on any provider:
 //!   - the route's model and effort, or no effort; never the safety
 //!     reviewer's model, its `review_model` override, or a Token Pass model;
-//!   - the session's credential, and its AI Gateway routing for a request
-//!     beside the agent's (`GatewayRouting.apply` `.side`), so a strict
-//!     provider list stays strict;
+//!   - the ask's connection: its provider, its credential and account, its
+//!     session id, and its AI Gateway routing for a request beside the
+//!     agent's (`GatewayRouting.apply` `.side`), so a strict provider list
+//!     stays strict and no other provider gets the list;
 //!   - fixed instructions and one user message with the person's text and
-//!     the facts (`request.zig`), never the session's history;
+//!     the facts (`request.zig`), never the session's history, so the
+//!     request continues no earlier response;
 //!   - `ask_user_question` as its only tool.
 //! The provider owns the wire, so a provider's own rules, such as which
 //! efforts a model takes, stay in its adapter.
+//!
+//! Each ask carries its own connection, and its attempt keeps a copy, so a
+//! sign-in that changes while attempts run, such as a token refresh or
+//! another account, never touches them: the next ask carries the new one
+//! (`tests/tla/talker/TalkerConnection.tla` AccountAtStart,
+//! ChangeKeepsAttempts).
+//!
+//! On the Codex and Grok Responses routes (`src/gateway/openai_codex.zig`,
+//! `src/gateway/xai_grok.zig`) the request goes to that provider's endpoint
+//! with the account's headers and the session id the main requests send,
+//! `store` off and no earlier response. Codex writes no output cap, since
+//! its endpoint refuses one, so only `reply.max_reply_json_bytes` bounds
+//! what fx keeps of a reply there, and it sends `minimal` as `low`. Grok
+//! sends `max_output_tokens`.
 //!
 //! What a reply may be (`reply.zig`): a status or redirect object, or one
 //! `ask_user_question` call, which asks the person (`clarify`).
@@ -50,8 +67,10 @@ const talker_settings = @import("../config/fast_talker.zig");
 const task_snapshot = @import("../task_snapshot/task_snapshot.zig");
 const live_steering = @import("../live_steering/live_steering.zig");
 const tools = @import("../../builtins/tools.zig");
+const secret = @import("../auth/secret.zig");
 const reply = @import("reply.zig");
 const request = @import("request.zig");
+const route = @import("route.zig");
 
 /// Fake transports for Talker tests on every provider.
 pub const fixtures = @import("fixtures.zig");
@@ -63,13 +82,15 @@ pub const Reply = reply.Reply;
 /// Attempts out at once: as many as live steering consults.
 pub const max_attempts = live_steering.max_talker_requests;
 /// How long one attempt may take, from its start to its reply.
-pub const attempt_timeout_ms: u64 = 20_000;
+pub const attempt_timeout_ms: u32 = 20_000;
 /// The reply's length cap, reasoning included where a provider counts it.
 pub const max_output_tokens: u32 = 1024;
 
-/// What every attempt of one conversation sends with. Borrowed: it must
-/// outlive every attempt that uses it.
-pub const Session = struct {
+/// The connection active when the person sent the message, which its
+/// request goes out on. Borrowed for the call that takes it; an attempt
+/// keeps a copy of every field but `provider`, whose context must outlive
+/// the attempts.
+pub const Connection = struct {
     provider: stream_provider.Provider,
     /// The active provider, whose AI Gateway routing a request takes.
     provider_id: model_provider.ProviderId,
@@ -88,8 +109,12 @@ pub const Ask = struct {
     revision: u64,
     text: []const u8,
     snapshot: ?*const task_snapshot.Snapshot = null,
+    connection: Connection,
     route: talker_settings.Route,
 };
+
+pub const Catalog = route.Catalog;
+pub const routeFor = route.forConnection;
 
 pub const Outcome = union(enum) {
     reply: Reply,
@@ -146,10 +171,11 @@ fn failure(ask: Ask, reason: live_steering.Reason) Report {
 
 const ask_tools = [_]@TypeOf(tools.ask_user_question.model_schema){tools.ask_user_question.model_schema};
 
-/// Sends one attempt and waits for its outcome, at most
-/// `attempt_timeout_ms`. The outcome is `cancelled` when `cancel_flag` was
-/// set before it came. The caller owns the report.
-pub fn run(alloc: Allocator, session: Session, ask: Ask, cancel_flag: *std.atomic.Value(bool)) Allocator.Error!Report {
+/// Sends one attempt on its connection and waits for its outcome, at most
+/// `timeout_ms`. The outcome is `cancelled` when `cancel_flag` was set
+/// before it came. The caller owns the report.
+pub fn run(alloc: Allocator, ask: Ask, cancel_flag: *std.atomic.Value(bool), timeout_ms: u32) Allocator.Error!Report {
+    const connection = ask.connection;
     var report = failure(ask, .unavailable);
     const ready = switch (ask.route) {
         .ready => |ready| ready,
@@ -165,16 +191,16 @@ pub fn run(alloc: Allocator, session: Session, ask: Ask, cancel_flag: *std.atomi
     const messages = [_]types.ChatMessage{.{ .role = .user, .content = message }};
     const deadline = std.Io.Clock.Timestamp.fromNow(io_mod.getIo(), .{
         .clock = .awake,
-        .raw = .fromMilliseconds(attempt_timeout_ms),
+        .raw = .fromMilliseconds(timeout_ms),
     });
     var delivery = stream_provider.DeliveryCertainty.init();
     var evidence: stream_provider.AttemptEvidence = .{};
     var events_context: u8 = 0;
-    const routing = model_capabilities.GatewayRouting.on(session.provider_id, session.provider_order, session.provider_strict);
-    var result = gateway_step.streamModelCompletion(session.provider, alloc, .{
+    const routing = model_capabilities.GatewayRouting.on(connection.provider_id, connection.provider_order, connection.provider_strict);
+    var result = gateway_step.streamModelCompletion(connection.provider, alloc, .{
         .purpose = .auxiliary,
-        .credential = session.credential,
-        .session_id = session.session_id,
+        .credential = connection.credential,
+        .session_id = connection.session_id,
         .model = ready.model,
         .retry_count = 1,
         .instructions = &instructions,
@@ -249,8 +275,9 @@ pub const Sink = struct {
 pub const Attempts = struct {
     alloc: Allocator,
     io: std.Io,
-    session: Session,
     sink: Sink,
+    /// How long each attempt may take; tests shorten it.
+    timeout_ms: u32 = attempt_timeout_ms,
     group: std.Io.Group = .init,
     mutex: std.Io.Mutex = .init,
     slots: [max_attempts]Slot = @splat(.{}),
@@ -259,9 +286,9 @@ pub const Attempts = struct {
 
     /// The caller owns the result and frees it with `destroy`. `alloc` must
     /// be safe to use from several threads.
-    pub fn create(alloc: Allocator, io: std.Io, session: Session, sink: Sink) Allocator.Error!*Attempts {
+    pub fn create(alloc: Allocator, io: std.Io, sink: Sink) Allocator.Error!*Attempts {
         const self = try alloc.create(Attempts);
-        self.* = .{ .alloc = alloc, .io = io, .session = session, .sink = sink };
+        self.* = .{ .alloc = alloc, .io = io, .sink = sink };
         return self;
     }
 
@@ -322,7 +349,7 @@ pub const Attempts = struct {
 
     fn runSlot(self: *Attempts, slot: *Slot) void {
         const ask = slot.asked();
-        var report = run(self.alloc, self.session, ask, &slot.cancel_flag) catch failure(ask, .unavailable);
+        var report = run(self.alloc, ask, &slot.cancel_flag, self.timeout_ms) catch failure(ask, .unavailable);
         self.mutex.lockUncancelable(self.io);
         // A cancel after this point finds the slot free: live steering has
         // already forgotten the input, so it refuses the report as stale.
@@ -347,6 +374,7 @@ const Slot = struct {
     model: []u8 = &.{},
     effort: ?types.ReasoningEffort = null,
     snapshot: ?*task_snapshot.Snapshot = null,
+    connection: OwnedConnection = .{},
     cancel_flag: std.atomic.Value(bool) = .init(false),
 
     fn take(self: *Slot, alloc: Allocator, ask: Ask, ready: talker_settings.Ready) Allocator.Error!void {
@@ -354,6 +382,8 @@ const Slot = struct {
         errdefer alloc.free(text);
         const model = try alloc.dupe(u8, ready.model);
         errdefer alloc.free(model);
+        var connection = try OwnedConnection.copy(alloc, ask.connection);
+        errdefer connection.deinit(alloc);
         const snapshot: ?*task_snapshot.Snapshot = if (ask.snapshot) |facts| copy: {
             const owned = try alloc.create(task_snapshot.Snapshot);
             owned.* = facts.*;
@@ -369,6 +399,7 @@ const Slot = struct {
             .model = model,
             .effort = ready.effort,
             .snapshot = snapshot,
+            .connection = connection,
         };
     }
 
@@ -380,6 +411,7 @@ const Slot = struct {
             .revision = self.revision,
             .text = self.text,
             .snapshot = self.snapshot,
+            .connection = self.connection.view(),
             .route = .{ .ready = .{ .model = self.model, .effort = self.effort } },
         };
     }
@@ -388,9 +420,85 @@ const Slot = struct {
         alloc.free(self.text);
         alloc.free(self.model);
         if (self.snapshot) |facts| alloc.destroy(facts);
+        self.connection.deinit(alloc);
         self.* = .{};
     }
 };
+
+/// An attempt's own copy of its ask's connection. The credential's secret
+/// is wiped when it is freed.
+const OwnedConnection = struct {
+    /// Null only in a free slot.
+    provider: ?stream_provider.Provider = null,
+    provider_id: model_provider.ProviderId = .gateway,
+    /// Null for a host-managed credential, which carries no bytes.
+    direct: ?OwnedLease = null,
+    session_id: ?[]u8 = null,
+    provider_order: [][]u8 = &.{},
+    provider_strict: bool = false,
+
+    const OwnedLease = struct {
+        secret_bytes: []u8,
+        source: ?types.CredentialSource,
+        account_id: ?[]u8,
+        tenant_context: ?[]u8,
+    };
+
+    fn copy(alloc: Allocator, connection: Connection) Allocator.Error!OwnedConnection {
+        var owned: OwnedConnection = .{
+            .provider = connection.provider,
+            .provider_id = connection.provider_id,
+            .provider_strict = connection.provider_strict,
+        };
+        errdefer owned.deinit(alloc);
+        switch (connection.credential) {
+            .host_managed => {},
+            .direct => |lease| {
+                owned.direct = .{ .secret_bytes = &.{}, .source = lease.source, .account_id = null, .tenant_context = null };
+                owned.direct.?.secret_bytes = try alloc.dupe(u8, lease.secret_bytes);
+                owned.direct.?.account_id = try dupeOptional(alloc, lease.account_id);
+                owned.direct.?.tenant_context = try dupeOptional(alloc, lease.tenant_context);
+            },
+        }
+        owned.session_id = try dupeOptional(alloc, connection.session_id);
+        owned.provider_order = try alloc.alloc([]u8, connection.provider_order.len);
+        @memset(owned.provider_order, &.{});
+        for (connection.provider_order, owned.provider_order) |name, *kept| kept.* = try alloc.dupe(u8, name);
+        return owned;
+    }
+
+    fn view(self: *const OwnedConnection) Connection {
+        return .{
+            .provider = self.provider.?,
+            .provider_id = self.provider_id,
+            .credential = if (self.direct) |lease| .{ .direct = .{
+                .secret_bytes = lease.secret_bytes,
+                .source = lease.source,
+                .account_id = lease.account_id,
+                .tenant_context = lease.tenant_context,
+            } } else .host_managed,
+            .session_id = self.session_id,
+            .provider_order = self.provider_order,
+            .provider_strict = self.provider_strict,
+        };
+    }
+
+    fn deinit(self: *OwnedConnection, alloc: Allocator) void {
+        if (self.direct) |lease| {
+            secret.zeroAndFree(alloc, lease.secret_bytes);
+            if (lease.account_id) |text| alloc.free(text);
+            if (lease.tenant_context) |text| alloc.free(text);
+        }
+        if (self.session_id) |text| alloc.free(text);
+        for (self.provider_order) |name| alloc.free(name);
+        alloc.free(self.provider_order);
+        self.* = .{};
+    }
+};
+
+fn dupeOptional(alloc: Allocator, text: ?[]const u8) Allocator.Error!?[]u8 {
+    return if (text) |value| try alloc.dupe(u8, value) else null;
+}
 
 const testing = std.testing;
 const effort = types.ReasoningEffort.literal;
@@ -435,18 +543,19 @@ const Collector = struct {
     }
 };
 
-fn testAsk(input: live_steering.Id, model: []const u8, chosen: ?types.ReasoningEffort) Ask {
+fn testAsk(connection: Connection, input: live_steering.Id, model: []const u8, chosen: ?types.ReasoningEffort) Ask {
     return .{
         .turn = 1,
         .input = input,
         .attempt = input,
         .revision = 0,
         .text = "Use Postgres instead.",
+        .connection = connection,
         .route = .{ .ready = .{ .model = model, .effort = chosen } },
     };
 }
 
-fn testSession(transport: *fixtures.FakeTransport, order: []const []const u8, strict: bool) Session {
+fn testConnection(transport: *fixtures.FakeTransport, order: []const []const u8, strict: bool) Connection {
     return .{
         .provider = transport.provider(),
         .provider_id = .gateway,
@@ -477,12 +586,13 @@ test "each ask sends a request of its own with the Talker's model, effort, routi
     var collector: Collector = .{ .io = testing.io };
     defer collector.deinit(alloc);
     const order = [_][]const u8{"azure"};
-    const attempts = try Attempts.create(alloc, testing.io, testSession(&transport, &order, true), collector.sink());
+    const connection = testConnection(&transport, &order, true);
+    const attempts = try Attempts.create(alloc, testing.io, collector.sink());
     defer attempts.destroy();
 
     // A model a Token Pass team could pay for: the request keeps it.
-    try expectStarted(try attempts.start(testAsk(1, "zai/glm-5.3", effort("minimal"))));
-    try expectStarted(try attempts.start(testAsk(2, "zai/glm-5.3", null)));
+    try expectStarted(try attempts.start(testAsk(connection, 1, "zai/glm-5.3", effort("minimal"))));
+    try expectStarted(try attempts.start(testAsk(connection, 2, "zai/glm-5.3", null)));
     const reports = collector.waitFor(2);
 
     const seen = transport.requests();
@@ -532,9 +642,10 @@ test "a request off a strict list sends no list, as every request beside the age
     var collector: Collector = .{ .io = testing.io };
     defer collector.deinit(alloc);
     const order = [_][]const u8{"azure"};
-    const attempts = try Attempts.create(alloc, testing.io, testSession(&transport, &order, false), collector.sink());
+    const connection = testConnection(&transport, &order, false);
+    const attempts = try Attempts.create(alloc, testing.io, collector.sink());
     defer attempts.destroy();
-    try expectStarted(try attempts.start(testAsk(1, "openai/gpt-6-mini", null)));
+    try expectStarted(try attempts.start(testAsk(connection, 1, "openai/gpt-6-mini", null)));
     _ = collector.waitFor(1);
     const seen = transport.requests()[0];
     try testing.expectEqual(@as(usize, 0), seen.provider_order.len);
@@ -547,13 +658,14 @@ test "a held first reply never holds back the next attempt" {
     defer transport.deinit();
     var collector: Collector = .{ .io = testing.io };
     defer collector.deinit(alloc);
-    const attempts = try Attempts.create(alloc, testing.io, testSession(&transport, &.{}, false), collector.sink());
+    const connection = testConnection(&transport, &.{}, false);
+    const attempts = try Attempts.create(alloc, testing.io, collector.sink());
     defer attempts.destroy();
 
-    try expectStarted(try attempts.start(testAsk(1, "talker/model", null)));
+    try expectStarted(try attempts.start(testAsk(connection, 1, "talker/model", null)));
     transport.waitHeld(1);
     transport.answer(2, fixtures.answers.status);
-    try expectStarted(try attempts.start(testAsk(2, "talker/model", null)));
+    try expectStarted(try attempts.start(testAsk(connection, 2, "talker/model", null)));
     // Input 2's reply comes while input 1's request still waits.
     const first = collector.waitFor(1);
     try testing.expectEqual(@as(live_steering.Id, 2), first[0].input);
@@ -570,7 +682,8 @@ test "a failed attempt leads live steering to one notice and one post, and a lat
     defer transport.deinit();
     var collector: Collector = .{ .io = testing.io };
     defer collector.deinit(alloc);
-    const attempts = try Attempts.create(alloc, testing.io, testSession(&transport, &.{}, false), collector.sink());
+    const connection = testConnection(&transport, &.{}, false);
+    const attempts = try Attempts.create(alloc, testing.io, collector.sink());
     defer attempts.destroy();
 
     var state: live_steering.State = .{};
@@ -583,6 +696,7 @@ test "a failed attempt leads live steering to one notice and one post, and a lat
         .attempt = consult.attempt,
         .revision = consult.revision,
         .text = "Use Postgres instead.",
+        .connection = connection,
         .route = .{ .ready = .{ .model = "talker/model", .effort = null } },
     }));
     transport.answer(1, fixtures.answers.timeout);
@@ -607,7 +721,8 @@ test "every failure kind reports once, counts a reply's usage, and sends nothing
     defer transport.deinit();
     var collector: Collector = .{ .io = testing.io };
     defer collector.deinit(alloc);
-    const attempts = try Attempts.create(alloc, testing.io, testSession(&transport, &.{}, false), collector.sink());
+    const connection = testConnection(&transport, &.{}, false);
+    const attempts = try Attempts.create(alloc, testing.io, collector.sink());
     defer attempts.destroy();
 
     const cases = [_]struct { answer: fixtures.Answer, outcome: live_steering.Reason, usage: bool }{
@@ -618,14 +733,14 @@ test "every failure kind reports once, counts a reply's usage, and sends nothing
     };
     for (cases, 1..) |case, input| {
         transport.answer(input, case.answer);
-        try expectStarted(try attempts.start(testAsk(input, "talker/model", null)));
+        try expectStarted(try attempts.start(testAsk(connection, input, "talker/model", null)));
         const reports = collector.waitFor(input);
         const report = reports[input - 1];
         try testing.expectEqual(Outcome{ .failed = case.outcome }, report.outcome);
         try testing.expectEqual(case.usage, (report.usage.output_tokens orelse 0) > 0);
     }
 
-    var fallback = testAsk(9, "unused", null);
+    var fallback = testAsk(connection, 9, "unused", null);
     fallback.route = .fallback;
     const immediate = (try attempts.start(fallback)).?;
     try testing.expectEqual(Outcome{ .failed = .unavailable }, immediate.outcome);
@@ -638,16 +753,17 @@ test "a cancelled attempt holds its slot until its transport returns, then repor
     defer transport.deinit();
     var collector: Collector = .{ .io = testing.io };
     defer collector.deinit(alloc);
-    const attempts = try Attempts.create(alloc, testing.io, testSession(&transport, &.{}, false), collector.sink());
+    const connection = testConnection(&transport, &.{}, false);
+    const attempts = try Attempts.create(alloc, testing.io, collector.sink());
     defer attempts.destroy();
 
     for (1..max_attempts + 1) |input| {
-        try expectStarted(try attempts.start(testAsk(input, "talker/model", null)));
+        try expectStarted(try attempts.start(testAsk(connection, input, "talker/model", null)));
         transport.waitHeld(input);
     }
     attempts.cancel(1);
     // Every slot is still held, the cancelled one included: busy, at once.
-    const busy = (try attempts.start(testAsk(max_attempts + 1, "talker/model", null))).?;
+    const busy = (try attempts.start(testAsk(connection, max_attempts + 1, "talker/model", null))).?;
     try testing.expectEqual(Outcome{ .failed = .busy }, busy.outcome);
 
     // The cancelled attempt's reply never reaches live steering, but the
@@ -663,7 +779,7 @@ test "a cancelled attempt holds its slot until its transport returns, then repor
     }
     // Its slot is free again.
     transport.answer(max_attempts + 2, fixtures.answers.status);
-    try expectStarted(try attempts.start(testAsk(max_attempts + 2, "talker/model", null)));
+    try expectStarted(try attempts.start(testAsk(connection, max_attempts + 2, "talker/model", null)));
     _ = collector.waitFor(max_attempts + 1);
 }
 
@@ -673,11 +789,12 @@ test "a turn's cancel stops its attempts, and destroy waits for every task" {
     defer transport.deinit();
     var collector: Collector = .{ .io = testing.io };
     defer collector.deinit(alloc);
-    const attempts = try Attempts.create(alloc, testing.io, testSession(&transport, &.{}, false), collector.sink());
+    const connection = testConnection(&transport, &.{}, false);
+    const attempts = try Attempts.create(alloc, testing.io, collector.sink());
 
-    var later = testAsk(2, "talker/model", null);
+    var later = testAsk(connection, 2, "talker/model", null);
     later.turn = 2;
-    try expectStarted(try attempts.start(testAsk(1, "talker/model", null)));
+    try expectStarted(try attempts.start(testAsk(connection, 1, "talker/model", null)));
     try expectStarted(try attempts.start(later));
     transport.waitHeld(1);
     transport.waitHeld(2);
@@ -688,7 +805,7 @@ test "a turn's cancel stops its attempts, and destroy waits for every task" {
     try testing.expectEqual(Outcome.cancelled, (try reportOf(reports, 1)).outcome);
     try testing.expectEqual(live_steering.Intent.status, (try reportOf(reports, 2)).outcome.reply.intent);
     // A held request ends when its owner goes, and reports it was cancelled.
-    try expectStarted(try attempts.start(testAsk(3, "talker/model", null)));
+    try expectStarted(try attempts.start(testAsk(connection, 3, "talker/model", null)));
     transport.waitHeld(3);
     attempts.destroy();
     try testing.expectEqual(@as(usize, 3), collector.count);
@@ -701,22 +818,59 @@ test "a sink that starts an attempt while its owner goes gets a refusal at once"
     defer transport.deinit();
     const Restarter = struct {
         attempts: ?*Attempts = null,
+        connection: Connection,
         refused: ?Outcome = null,
 
         fn take(context: *anyopaque, report_value: Report) void {
             const self: *@This() = @ptrCast(@alignCast(context));
             var report = report_value;
             report.deinit(testing.allocator);
-            const immediate = self.attempts.?.start(testAsk(2, "talker/model", null)) catch return;
+            const immediate = self.attempts.?.start(testAsk(self.connection, 2, "talker/model", null)) catch return;
             if (immediate) |refusal| self.refused = refusal.outcome;
         }
     };
-    var restarter: Restarter = .{};
-    const attempts = try Attempts.create(alloc, testing.io, testSession(&transport, &.{}, false), .{ .context = &restarter, .report_fn = Restarter.take });
+    const connection = testConnection(&transport, &.{}, false);
+    var restarter: Restarter = .{ .connection = connection };
+    const attempts = try Attempts.create(alloc, testing.io, .{ .context = &restarter, .report_fn = Restarter.take });
     restarter.attempts = attempts;
-    try expectStarted(try attempts.start(testAsk(1, "talker/model", null)));
+    try expectStarted(try attempts.start(testAsk(connection, 1, "talker/model", null)));
     transport.waitHeld(1);
     attempts.destroy();
     try testing.expectEqual(@as(?Outcome, .{ .failed = .unavailable }), restarter.refused);
     try testing.expectEqual(@as(usize, 1), transport.requests().len);
+}
+
+test "an attempt's copy of its connection keeps every field, and frees all of it on any failure" {
+    const testing_allocator = @import("../shared/testing_allocator.zig");
+    var transport = fixtures.FakeTransport.init(testing.allocator, testing.io);
+    defer transport.deinit();
+    const order = [_][]const u8{ "azure", "bedrock" };
+    const direct: Connection = .{
+        .provider = transport.provider(),
+        .provider_id = .codex,
+        .credential = .{ .direct = .{ .secret_bytes = "codex-token", .source = .chatgpt_subscription, .account_id = "acct-1", .tenant_context = "team-example" } },
+        .session_id = "session-1",
+        .provider_order = &order,
+        .provider_strict = true,
+    };
+    const host_managed: Connection = .{ .provider = transport.provider(), .provider_id = .grok, .credential = .host_managed };
+    const Check = struct {
+        fn run(alloc: Allocator, connection: Connection) !void {
+            var owned = try OwnedConnection.copy(alloc, connection);
+            defer owned.deinit(alloc);
+            const view = owned.view();
+            try testing.expect(std.meta.eql(connection.provider_id, view.provider_id));
+            try testing.expectEqual(connection.provider_strict, view.provider_strict);
+            try testing.expectEqualDeep(connection.provider_order, view.provider_order);
+            try testing.expectEqualDeep(connection.session_id, view.session_id);
+            try testing.expectEqualDeep(connection.credential.secret(), view.credential.secret());
+            try testing.expectEqualDeep(connection.credential.accountId(), view.credential.accountId());
+            try testing.expectEqualDeep(connection.credential.tenant(), view.credential.tenant());
+            try testing.expectEqual(connection.credential.credentialSource(), view.credential.credentialSource());
+        }
+    };
+    for ([_]Connection{ direct, host_managed }) |connection| {
+        try Check.run(testing.allocator, connection);
+        try testing.checkAllAllocationFailures(testing_allocator.no_resize, Check.run, .{connection});
+    }
 }
