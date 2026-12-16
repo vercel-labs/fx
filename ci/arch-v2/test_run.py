@@ -370,7 +370,7 @@ class KindTests(RepoTestCase):
         )
 
 
-ARMS = 'case "$path" in\n  src/acp/*)\n    acp=true ;;\n  src/core/session/* | \\\n    build.zig)\n    s=true ;;\nesac\nout=$(cat src/a.txt)\n'
+ARMS = 'case "$path" in\n  src/acp/*)\n    acp=true ;;\n  src/core/session/* | \\\n    build.zig)\n    s=true ;;\n  src/*)\n    src=true ;;\nesac\nout=$(cat src/a.txt)\n'
 
 
 class ArchMoveLineTests(RepoTestCase):
@@ -417,6 +417,11 @@ class ArchMoveLineTests(RepoTestCase):
             ("src/acp/*)", "src/host/x.zig | src/acp/*)"),
             ("src/acp/*)", "src/acp/* | src/host/x.zig) x=1"),
             ("src/acp/*)", "src/acp/* | src/host/x.zig | other)"),
+            ("src/acp/*)", "src/acp/* | src/host/x.zig | src/host/x.zig)"),
+            # The move script adds a new path only to the first arm that took
+            # the old one in its `case` block.
+            ("build.zig)", "build.zig | src/host/x.zig)"),
+            ("src/*)", "src/* | src/host/x.zig)"),
             ("src/acp/*)", "src/acp/*|src/host/x.zig)"),
             ("src/a.txt)", "src/a.txt | src/host/x.zig)"),
         ):
@@ -427,6 +432,17 @@ class ArchMoveLineTests(RepoTestCase):
                     [f"{detector}: a move PR changes only path lines"],
                     self.move_and_check(base, {"src/acp/x.zig": "src/host/x.zig"}, {detector: ARMS.replace(old, new)}),
                 )
+
+    def test_planted_case_arm_that_gets_an_edited_file_fails(self) -> None:
+        # src/acp/main.zig changes only its import path, and the arm takes
+        # it, but it does not move, so the move script never adds it.
+        detector = "scripts/detect-ci-need.sh"
+        base = self.base_with({detector: ARMS, "src/acp/main.zig": 'const x = @import("x.zig");\n'}, ("src/acp/x.zig",))
+        writes = {"src/acp/main.zig": 'const x = @import("../host/x.zig");\n', detector: ARMS.replace("src/acp/*)", "src/acp/* | src/acp/main.zig)")}
+        self.assertEqual(
+            [f"{detector}: a move PR changes only path lines"],
+            self.move_and_check(base, {"src/acp/x.zig": "src/host/x.zig"}, writes),
+        )
 
     def test_planted_case_arm_that_loses_a_pattern_fails(self) -> None:
         detector = "scripts/detect-macos-need.sh"
