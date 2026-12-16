@@ -45,6 +45,7 @@ const file_mutation = @import("../core/tooling/file_mutation.zig");
 const file_mutation_contract = @import("../core/tooling/file_mutation_contract.zig");
 const catalog_state = @import("../core/mcp/catalog_state.zig");
 const mcp_elicitation = @import("../core/mcp/elicitation.zig");
+const question_form = @import("../core/agent/question_form.zig");
 const mrtr = @import("../core/mcp/mrtr.zig");
 const mcp_tools = @import("../core/mcp/features/tools.zig");
 const permission_auto_classifier = @import("../core/permissions/auto_classifier.zig");
@@ -1071,6 +1072,13 @@ const AcpContext = struct {
         try self.sendUpdate(out.writer.buffered());
     }
 
+    fn sendCommandStatus(self: *AcpContext, tool_call_id: []const u8, text: []const u8) !void {
+        var out: std.Io.Writer.Allocating = .init(self.alloc);
+        defer out.deinit();
+        try acp_types.writeToolCallStatusMeta(&out.writer, tool_call_id, text);
+        try self.sendUpdate(out.writer.buffered());
+    }
+
     fn sendToolCallOutputText(self: *AcpContext, tool_call_id: []const u8, text: []const u8) !void {
         const plain = try stripAnsiAlloc(self.alloc, text);
         defer if (plain.ptr != text.ptr) self.alloc.free(plain);
@@ -1333,6 +1341,7 @@ const AcpContext = struct {
             .on_output_chunk = onCommandOutputChunk,
             .mcp_progress_ctx = @ptrCast(self),
             .on_mcp_progress = onMcpProgress,
+            .command_status = .{ .context = @ptrCast(self), .show_fn = onCommandStatus },
             .session_child_capability = sessionChildCapability(session),
             .terminal_client = &self.state.terminal_client,
             .managed_executions = &self.state.managed_executions,
@@ -1822,6 +1831,66 @@ fn callHostTool(
     else
         false;
     return if (is_error) .{ .failure = owned } else .{ .success = owned };
+}
+
+/// Whether main's questions reach this client: it shows forms, and this fx
+/// can ask it for one. The tool list offers fx's question tool by this, and
+/// each call asks through `AcpQuestionAsker` by it.
+fn questionsReachClient(state: *const server.ServerState) bool {
+    if (comptime host_target.is_wasm) return false;
+    return state.cfg.allowsAcpMcp() and state.client_elicitation.supports(.form);
+}
+
+/// Puts ask_user_question's questions to the ACP client as one form of fx's
+/// own (`elicitation/create`), as fx asks for remote setup, and reads the
+/// client's reply as the answers.
+const AcpQuestionAsker = struct {
+    responder: *AcpElicitationResponderContext,
+
+    fn ask(raw: ?*anyopaque, alloc: Allocator, entries: []const types.QuestionBatchEntry) anyerror!?[][]u8 {
+        const self: *AcpQuestionAsker = @ptrCast(@alignCast(raw.?));
+        var arena_state = std.heap.ArenaAllocator.init(alloc);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        const requests = try question_form.requestsJson(arena, entries);
+        const cancel_flag = self.responder.operation_cancel_flag;
+        const deadline_ms = acpAwakeMillis() +| questionLimitMs();
+        const origin: tool_mcp_runtime.InputOrigin = .{
+            .wire = .modern_mcp,
+            .kind = .host,
+            .server_name = "",
+            .operation = .{ .tools_call = "" },
+            .connection_generation = 0,
+            .client_generation = 0,
+            .catalog_generation = 0,
+            .request_generation = 0,
+            .auth_generation = 0,
+            .deadline_ms = deadline_ms,
+            .lifecycle_cancel_flag = cancel_flag,
+        };
+        const reply = respondToAcpMcpInput(@ptrCast(self.responder), arena, origin, .{ .input_requests_json = requests }) catch |err| switch (err) {
+            // A cancelled turn reads as a dismissed question, as Esc on the
+            // terminal's box; the wait's end with no cancel is its deadline.
+            error.Cancelled => {
+                if (cancel_flag) |flag| if (flag.load(.acquire)) return null;
+                if (acpAwakeMillis() >= deadline_ms) return error.QuestionTimedOut;
+                return err;
+            },
+            else => return err,
+        };
+        return switch (try question_form.readReply(alloc, entries, reply)) {
+            .answered => |answers| answers,
+            .dismissed => null,
+        };
+    }
+};
+
+/// How long a question waits for the client's reply.
+/// `FX_TEST_QUESTION_LIMIT_MS` shortens it (down to 100 ms) for E2E tests.
+fn questionLimitMs() i64 {
+    const text = io_mod.getenv("FX_TEST_QUESTION_LIMIT_MS") orelse return question_form.answer_limit_ms;
+    const ms = std.fmt.parseInt(i64, text, 10) catch return question_form.answer_limit_ms;
+    return if (ms < 100) question_form.answer_limit_ms else ms;
 }
 
 const AcpElicitationResponderContext = struct {
@@ -3026,6 +3095,7 @@ pub fn handlePromptWithInputId(
         .permission_mode = captured_permission_mode,
         .permission_rules = session.permission_rules,
         .subagent_available = state.subagent_host != null,
+        .questions_answerable = questionsReachClient(state),
         .behind_toolbox = state.toolbox_behind.slice(),
     }, .{ .runner = if (comptime host_target.is_wasm) false else state.sandbox_policy != null });
     scope.tool_projection = &tool_projection;
@@ -3122,7 +3192,10 @@ pub fn handlePromptWithInputId(
     if (comptime !host_target.is_wasm) if (state.cfg.allowsAcpMcp()) if (session.mcp_host) |h| {
         const toolbox_arena = dynamic_tool_arena.allocator();
         agent_config.toolbox_mcp_servers = try h.catalog.serverNames(toolbox_arena);
-        agent_config.toolbox_mcp_tools = h.catalog.menuTools(toolbox_arena, agent_config.toolbox_mcp_servers, permissions.mcpRules(ctx.permissionMode(), session.permission_rules));
+        agent_config.toolbox_mcp_tools = .{
+            .reader = h.catalog.toolNamesReader(),
+            .rules = try types.dupePermissionRuleSet(toolbox_arena, permissions.mcpRules(ctx.permissionMode(), session.permission_rules)),
+        };
     };
     maybeStartAcpTitleTask(state, session, owned_prompt, recovery_checkpoint != null, ctx.observer);
     scope.complete_title_task = true;
@@ -3243,6 +3316,11 @@ fn maybeStartAcpTitleTask(
     if (comptime @import("builtin").is_test) return;
     if (comptime host_target.is_wasm) return;
     if (!state.session_titles or recovery) return;
+    // A prompt cancelled while its MCP tools loaded goes on only to end
+    // cancelled, and sends no model request
+    // (`tests/e2e/acp.test.ts` "ACP session/cancel ends a prompt as cancelled
+    // while it waits on an always-loaded server's tools/list that never answers").
+    if (session.cancel_flag.load(.seq_cst)) return;
     if (session.title_task != null) return;
     if (session.session_rt.agent.history.items.len != 0) return;
     const session_id = session.sink.id() orelse return;
@@ -3445,6 +3523,8 @@ pub fn runSubagentChild(
             .permission_mode = admission.permission_mode,
             .permission_rules = admission.rules,
             .subagent_available = true,
+            // Its questions go to its parent.
+            .questions_answerable = true,
             .behind_toolbox = state.toolbox_behind.slice(),
         },
         .{ .runner = if (comptime host_target.is_wasm) false else state.sandbox_policy != null },
@@ -3463,6 +3543,7 @@ pub fn runSubagentChild(
     };
     return subagent_agent_adapter.run(.{
         .toolbox_behind = child_projection.toolbox_builtins,
+        .mcp_tool_names = if (ctx.mcpHost()) |h| h.catalog.toolNamesReader() else null,
         .host = subagent_host,
         .tool_context = ctx.toolContextWithSignIn(subagent_sign_in, &.{}),
         .provider_set = state.cfg.provider_set,
@@ -4205,6 +4286,11 @@ fn takeSteeringBoundary(
     kind: worker_runtime.SteeringBoundaryKind,
 ) !worker_runtime.SteeringBoundaryResult {
     const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
+    if (kind == .release) {
+        // As on native: the turn takes nothing here, and a user cancel stays.
+        server.releaseSteeringInterrupt(ctx.state);
+        return .none;
+    }
     const close_if_empty = kind == .finalizing;
     if (comptime host_target.is_wasm) {
         server.noteSteeringBoundary(ctx.state);
@@ -4214,7 +4300,11 @@ fn takeSteeringBoundary(
         if (host_steering == .open and host_steering.open.handoff) {
             // As on native: a handoff's interrupt is spent and the turn ends.
             server.noteHostSteeringHandoff(ctx.state);
-            if (kind != .cancelled) return .handoff;
+            if (kind != .cancelled) {
+                // The turn ends with its reply, so the interrupt stops none of its Stop hooks.
+                server.releaseSteeringInterrupt(ctx.state);
+                return .handoff;
+            }
             _ = server.takeSteeringInterrupt(ctx.state);
             return .interrupt;
         }
@@ -4253,7 +4343,9 @@ fn takeSteeringBoundary(
         if (interrupt == .handoff) return .interrupt;
     } else if (kernel and server.steeringHandoffPending(ctx.state)) {
         // A steer that cannot join the turn runs next: the turn ends here, and
-        // its end hands back the steering it did not take.
+        // its end hands back the steering it did not take. The turn ends with
+        // its reply, so a steer's interrupt stops none of its Stop hooks.
+        server.releaseSteeringInterrupt(ctx.state);
         return .handoff;
     }
     // ACP keeps accepting steering until the turn has fully returned: a
@@ -5096,6 +5188,8 @@ fn executeToolCall(
     defer elicitation_responder.deinit();
     // WASM runs no MCP servers (allow_acp_mcp is false) and no remote setup (A4), so nothing asks it.
     if (comptime !host_target.is_wasm) tool_ctx.mcp_input_responder = elicitation_responder.responder();
+    var question_asker: AcpQuestionAsker = .{ .responder = &elicitation_responder };
+    if (questionsReachClient(ctx.state)) tool_ctx.question_asker = .{ .ctx = @ptrCast(&question_asker), .ask = AcpQuestionAsker.ask };
     tool_ctx.root_user_intent_context = request.root_user_intent_context;
     tool_ctx.root_user_messages = request.root_user_messages;
     tool_ctx.root_user_evidence_complete = request.root_user_evidence_complete;
@@ -6293,6 +6387,15 @@ fn onCommandOutputChunk(raw_ctx: *anyopaque, lifecycle_id: ?types.ToolLifecycleI
     try ctx.sendCommandOutput(id.call_id, stream, chunk);
 }
 
+/// A command's status line (`fx session status`), from a bridge task, on its
+/// shell call's card. The bridge cleaned the text.
+fn onCommandStatus(raw_ctx: *anyopaque, lifecycle_id: types.ToolLifecycleId, text: []const u8) void {
+    const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
+    ctx.sendCommandStatus(lifecycle_id.call_id, text) catch |err| {
+        debug_trace.logf("acp", "command status not sent err={s} dropped=status bytes={d}", .{ @errorName(err), text.len });
+    };
+}
+
 fn onMcpProgress(raw_ctx: *anyopaque, lifecycle_id: types.ToolLifecycleId, text: []const u8) void {
     const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
     ctx.sendToolCallProgressText(lifecycle_id.call_id, text) catch |err| {
@@ -7007,6 +7110,53 @@ test "a libfx steer waits for a step's tool call and cuts the step short once Wo
         try pushEvent(@ptrCast(&ctx), .{ .turn_phase_update = .{ .turn_id = 1, .step_id = 1, .phase = case[0] } });
         try std.testing.expectEqual(case[1], session.cancel_flag.load(.seq_cst));
     }
+}
+
+// From #6580's deep review (FXC-4793): the end of a step's tools phase asked a libfx turn to stop for the handoff
+// that waited, and the boundary that handed the turn off kept that cancel, so it stopped the Stop hooks after it.
+test "a libfx boundary that hands the turn off spends the cancel the tools phase's end asked for" {
+    for ([_]worker_runtime.SteeringBoundaryKind{ .model, .finalizing }) |kind| {
+        errdefer std.debug.print("boundary: {s}\n", .{@tagName(kind)});
+        var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena_state.deinit();
+        const alloc = arena_state.allocator();
+        var state = try initTestAcpState(alloc, "/tmp/workspace", .ask);
+        defer state.deinit();
+        state.writer = jsonrpc.Writer.initCallback(null, discardFrameForTest);
+        state.cfg.minimal_kernel = true;
+        const session = &state.active_session.?;
+        session.steering.open(alloc);
+        var ctx = AcpContext{ .alloc = alloc, .state = &state, .session_id = "session_1" };
+        try pushEvent(@ptrCast(&ctx), .{ .turn_phase_update = .{ .turn_id = 1, .step_id = 1, .phase = .running } });
+        try std.testing.expect(!session.steering.requestHandoff(&session.cancel_flag));
+        try pushEvent(@ptrCast(&ctx), .{ .turn_phase_update = .{ .turn_id = 1, .step_id = 1, .phase = .working } });
+        try std.testing.expect(session.cancel_flag.load(.seq_cst));
+
+        try std.testing.expectEqual(worker_runtime.SteeringBoundaryResult.handoff, try takeSteeringBoundary(@ptrCast(&ctx), alloc, 1, kind));
+        try std.testing.expect(!session.cancel_flag.load(.seq_cst));
+        try std.testing.expect(session.steering.handoffPending());
+    }
+}
+
+// The person's cancel still ends the turn: a handoff boundary leaves it.
+test "a libfx boundary that hands the turn off keeps the person's cancel" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const alloc = arena_state.allocator();
+    var state = try initTestAcpState(alloc, "/tmp/workspace", .ask);
+    defer state.deinit();
+    state.writer = jsonrpc.Writer.initCallback(null, discardFrameForTest);
+    state.cfg.minimal_kernel = true;
+    const session = &state.active_session.?;
+    session.steering.open(alloc);
+    var ctx = AcpContext{ .alloc = alloc, .state = &state, .session_id = "session_1" };
+    try pushEvent(@ptrCast(&ctx), .{ .turn_phase_update = .{ .turn_id = 1, .step_id = 1, .phase = .running } });
+    _ = session.steering.requestHandoff(&session.cancel_flag);
+    try pushEvent(@ptrCast(&ctx), .{ .turn_phase_update = .{ .turn_id = 1, .step_id = 1, .phase = .working } });
+    session.steering.cancelForUser(&session.cancel_flag);
+
+    _ = try takeSteeringBoundary(@ptrCast(&ctx), alloc, 1, .model);
+    try std.testing.expect(session.cancel_flag.load(.seq_cst));
 }
 
 test "FXC-2427: an MCP identity lookup that runs out of memory fails the pending tool card" {

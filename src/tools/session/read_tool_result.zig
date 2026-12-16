@@ -112,10 +112,11 @@ pub fn decode(ctx: tool_dispatch.DispatchContext, args_json: []const u8) tool_di
 fn besideRequestFailure(alloc: Allocator, args: std.json.ObjectMap) Allocator.Error!?[]u8 {
     const request = args.get("request") orelse return null;
     if (request == .null) return null;
-    const name = tool_args.firstUnknownField(args, &.{"request"}) orelse return null;
+    const unknown = tool_args.unknownFields(args, &.{"request"});
+    if (unknown.count == 0) return null;
     return try alloc.print(
-        "read_tool_result has no field {f} beside \"request\"; its fields are {s}, all inside \"request\" or all without it",
-        .{ std.json.fmt(name, .{}), comptime tool_args.fieldList(&fields) },
+        "read_tool_result {s} {f} beside \"request\"; its fields are {s}, all inside \"request\" or all without it",
+        .{ unknown.hasNoText(), unknown, comptime tool_args.fieldList(&fields) },
     );
 }
 
@@ -470,6 +471,11 @@ test "read_tool_result refuses a field beside its request wrapper, even one it t
     try expectDecodeFailure(
         "{\"request\":\"{\\\"handle\\\":\\\"T1\\\"}\",\"a\\u001b[2J\":1}",
         "read_tool_result has no field \"a\\u001b[2J\" beside \"request\"; " ++ fields_text,
+    );
+    // FXC-4866: every field beside the wrapper is named in one refusal.
+    try expectDecodeFailure(
+        "{\"request\":{\"handle\":\"T1\"},\"byte_cout\":10,\"skip\":null,\"query\":\"x\"}",
+        "read_tool_result has no fields \"byte_cout\", \"query\" beside \"request\"; " ++ fields_text,
     );
     // A null request is refused for what it is, not for the fields beside it.
     try expectDecodeFailure("{\"request\":null,\"handle\":\"T1\"}", request_refusal);

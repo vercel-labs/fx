@@ -10,6 +10,7 @@ import shutil
 import subprocess
 import tempfile
 import unittest
+from unittest import mock
 
 from scripts import check_architecture_ratchet as ratchet
 from scripts import zig_facts
@@ -149,6 +150,24 @@ class FixtureTreeTests(unittest.TestCase):
         os.symlink("../core/agent/a.zig", self.root / "src/ui/alias.zig")
         found = ratchet.crossings(self.root)
         self.assertEqual([ratchet.Crossing("src/ui/x.zig", 1, "src/ui/alias.zig")], found)
+
+    def test_a_link_and_a_direct_import_of_one_file_count_once(self) -> None:
+        # The deep review of #6593: the second import was counted by its path
+        # as written, so one file counted twice.
+        text = 'const a = @import("alias.zig");\nconst b = @import("../core/agent/a.zig");\nconst c = @import("other.zig");\n'
+        write_tree(self.root, {"src/core/agent/a.zig": "", "src/ui/x.zig": text})
+        os.symlink("../core/agent/a.zig", self.root / "src/ui/alias.zig")
+        os.symlink("alias.zig", self.root / "src/ui/other.zig")
+        found = ratchet.crossings(self.root)
+        self.assertEqual([ratchet.Crossing("src/ui/x.zig", 1, "src/ui/alias.zig")], found)
+
+    def test_a_baseline_error_is_made_safe_to_print(self) -> None:
+        # The deep review of #6593: the error went to stderr as it was.
+        write_tree(self.root, {})
+        error = ratchet.count_baseline.BaselineError("cannot read \x1b[2J\u202e")
+        with mock.patch.object(ratchet.count_baseline, "read", side_effect=error):
+            result = ratchet.check(self.root)
+        self.assertEqual(["cannot read \\x1b[2J\\u202e"], result.problems)
 
     def test_a_file_zig_cannot_parse_fails_the_check(self) -> None:
         write_tree(self.root, {"src/ui/x.zig": "const = ;\n"})

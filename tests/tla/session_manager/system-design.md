@@ -490,9 +490,10 @@ reused as ideas; no v1 code is shared.
     only the last two lines (`OpenTurnParts.tla` `OlderReads`).
   - A fork copies a line of `v` 2 as `v` 1, with a new checksum, so an older
     fx opens the fork. A fork, and a copy of a child, fails with
-    `UnsupportedVersion` at a source line of a version newer than the
-    manager reads, as a resume does, so it never writes such a line again
-    as a version it knows (`session.zig` `forkReads`).
+    `UnsupportedVersion` when a line of its source, before or after the
+    fork point or the child's cut, has a version newer than the manager
+    reads, as a resume does, so it never writes such a line again as a
+    version it knows (`session.zig` `forkReads`, `forkReadsRest`).
 - **Migration (D8, D16):** on every start with v2 as the default, during the
   one-release window, an fx background task converts every v1 session with
   at least one turn that isn't in v2 yet. It runs after startup and never on
@@ -1711,6 +1712,12 @@ only by quitting):
     every request saved before it. A resume or a fork reads the newest
     value; nothing replays a saved request into it, so a replay adds
     nothing, and each request the resumed turn sends again counts.
+  - **Gateway prices:** an AI Gateway request's price is the debit its
+    finish frame confirms, `gatewayCost`, surcharges included
+    (`src/gateway/gateway_charge.zig`); without one it is pending while its
+    generation id can still confirm one, and unavailable otherwise. A
+    request that a stop ends after its finish keeps a confirmed price
+    (`tests/tla/gateway_charge/GatewayCharge.tla` StopKeepsConfirmed).
   - **Older sessions:** a value with no `providers` keeps its totals
     unattributed: the first request this fx records starts an empty record,
     and the totals go on counting past it. A record of another version, or
@@ -3087,9 +3094,9 @@ not drop the cached prompt):
     batch before it touches the file, with the `NoSpaceLeft` cause (D29).
     The session is then failed as D40 says, with one exception: the log is
     whole, so the open turn's cancel mark alone still lands, once, in the
-    reserve, and is synced. A write that tore, a failed sync, and a failed
-    cut leave the log's end unknown, and the session takes no mark after
-    them. A snapshot the disk has no room for touches nothing, so it is
+    reserve, and is synced. A failed sync and a failed cut leave the log's
+    end unknown, and the session takes no mark after them, nor after a
+    write that tore, which D123 cuts back. A snapshot the disk has no room for touches nothing, so it is
     skipped and reported, and the session goes on (D114).
   - **The mark:** a lone `turn_cancelling` batch may use the reserve
     whenever the disk refuses more, while the session is live too. Then
@@ -3226,6 +3233,56 @@ prompt back in the input box):
   two commands; open the session read-only, which fx has no mode for;
   or let `f` edit the search while the row shows, which forks when the
   person meant to search for a word that starts with f.
+- **D124 Decision:** a listing's first page reads the recent file,
+  `.index-recent` in the store's root, never the whole index
+  (`src/core/session_manager/recent.zig`, `Catalog.recentPage`). The file
+  keeps, for each workspace and for every workspace together, the newest
+  256 root sessions as the folded index held them at one length of one
+  `index.jsonl` file, each row an index `put` line with its checksum, and
+  where a scope's rows stop being known (its boundary). Its header names
+  that index file: its inode, the length folded (whole lines only), and
+  the last folded line's length and CRC32C. A first page reads the
+  header, one scope's rows, and at most 128 KiB of index lines appended
+  since, folds them as `Index.fold` does, places no row past the
+  boundary, and checks only the rows it returns: a gone folder is left
+  out and a log that moved past its entry is read again, as `list` does
+  (D107). The page also holds every later row with its last row's time,
+  since the picker breaks equal times by the larger id and `list` by the
+  smaller one, so each caller finds its own first page in it. When the
+  file is missing, damaged, older, or names another index file, or rows
+  past the boundary could fill the page or share its last row's time, the
+  caller lists, and the trace says why (`recent_file_unused`). A full
+  listing writes the file after its repairs, also when the store refused
+  one of them, as while another fx holds `index.lock`: the file takes no
+  lock, and a reader checks each row it shows against its log. fx's own
+  rewrite of the index writes it for the new file; an append under
+  `index.lock` folds its new lines into it once they pass 32 KiB, so many
+  windows never push a reader past its bound. Writers write under a fresh
+  name in `.tmp` and rename, unsynced: a kill leaves the old file, and a
+  temporary file is swept with `.tmp`'s other entries. A write that
+  fails is traced (`recent_file_not_written`) and leaves the old file. The file is
+  derived: stable 0.0.20 lists only folders in the root and sweeps only
+  `.tmp` and `.trash`, so it ignores the file, and when it writes the
+  index, the stamp sends a reader to the index until a listing writes
+  the file again. Three limits remain. A missing or damaged file, or
+  more than 128 KiB of index lines that no writer folded in, as an older
+  fx appends them, costs one full listing. A log that a crash left ahead
+  of its index line outside the rows a page checks takes its place at
+  the next full listing, as only a stat of every session would find it.
+  A session folder that a crash left with no index line shows on a first
+  page only once a full listing has seen it, as only a read of every
+  folder would find it; the listing that follows the page shows it.
+  `tests/tla/session_manager/RecentPage.tla` models it (`FirstPageExact`),
+  and the law test in `catalog.zig` compares the fold with the whole
+  index's on random histories. **Why:** the index lists sessions in no
+  order, so a first page read from it read and parsed every line and
+  stat'ed every session: 0.6 s with 60,000 sessions and 14 s with
+  200,000 on the reference Mac, against a 5 ms limit (S4.10).
+  **Alternative:** read `index.jsonl` from its end, which cannot prove
+  the order of lines a conversion, a fork, or a repair appended; keep
+  the catalog in memory after startup, which leaves the first open slow
+  and costs every launch; or make the full pass faster, which stays far
+  over 5 ms.
 
 Settled for the check plain fx runs at every start (2026-12-14, after it
 read the whole index and checked every session's log on the input path,
@@ -3259,6 +3316,25 @@ about 280 ms of CPU at 60,000 sessions and 1 s at 200,000):
   stable fx that writes the index without it leaves stale; or a tail of
   1 MiB read by a second, lighter reader of the index format, which
   reaches further back for a second rule of how a line reads.
+
+- **D123 Decision (amends D117):** an append whose write tore, as on a
+  full disk, a file-size limit, or an I/O error, is cut back to where its
+  batch began (`Log.cutBack`), as D114 cuts back a snapshot, and the
+  session is then failed as D40 says. A later open finds none of the
+  batch's lines, so a batch lands whole or not at all for every write
+  failure fx lives through. The session still takes no cancel mark after
+  a torn write, as D117 says, and a cut that fails too leaves the log
+  down, so the next open cuts only its torn last line, as before. A
+  `kill -9` or a machine crash inside the write can still leave a prefix
+  of the batch. **Why:** a prompt's batch (`turn_started`, its `user`
+  item, `input_delivered`) that a file-size limit cut after the item kept
+  the item and lost the marker. The next launch continued the turn, so
+  the prompt reached the model, and also put it back in the composer as
+  not delivered, so Enter sent it a second time (FXC-4217,
+  `tests/tla/session/AcceptedInput.tla` `FailDelivery`, config
+  `accepted-current-failed-write`). **Alternative:** settle a prompt by
+  its id in the item line itself, which also covers a crash inside the
+  write but changes the item format that every released fx reads.
 
 ## Design Risks And Failure Behavior
 

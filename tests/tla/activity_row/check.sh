@@ -4,7 +4,9 @@
 #
 # design-a and design-b must pass. current-holds lists what origin/main keeps;
 # each other current-*.cfg shows a rule that origin/main breaks. Each
-# mutant-*.cfg plants a bug in a design that its rule must catch. The
+# mutant-*.cfg plants a bug in a design that its rule must catch;
+# mutant-a-no-burst-hold is also fx before the burst hold, whose row said
+# Working between two calls. The
 # simulate-*.cfg configs run random behaviors of design A in ideal and
 # non-ideal conditions; SIM_RUNS sets how many (default 20000).
 #
@@ -29,6 +31,7 @@ ActivityRow mutant-a-no-start-event ThinkingOnSignal
 ActivityRow mutant-a-steer-thinking ThinkingNeedsReason
 ActivityRow mutant-b-no-thought-guard NoEmptyThought
 ActivityRow mutant-b-no-metric-guard FirstOutputAgrees
+ActivityRow mutant-a-no-burst-hold NoWorkingInBurst
 ActivityRow simulate-ideal simulate $sim
 ActivityRow simulate-nonideal simulate $sim
 EOT

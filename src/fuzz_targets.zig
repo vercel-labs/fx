@@ -15,11 +15,13 @@ test {
     _ = @import("core/agent/assistant_presentation.zig");
     _ = @import("core/agent/execution_memory.zig");
     _ = @import("core/agent/presentation/inline_render.zig");
+    _ = @import("core/agent/question_form.zig");
     _ = @import("core/auth/credentials.zig");
     _ = @import("core/auth/google_oauth.zig");
     _ = @import("core/auth/google_session.zig");
     _ = @import("core/slack/install.zig");
     _ = @import("core/session_usage/session_usage.zig");
+    _ = @import("core/talker/reply.zig");
     _ = @import("usage/cache.zig");
     _ = @import("usage/google.zig");
     _ = @import("core/auth/pending_revocation.zig");
@@ -42,6 +44,7 @@ test {
     _ = @import("core/cli/cli_flags.zig");
     _ = @import("core/cli/cli_replay.zig");
     _ = @import("core/config/configured_provider.zig");
+    _ = @import("core/config/fast_talker.zig");
     _ = @import("core/execution/process_tree.zig");
     _ = @import("core/shortcuts/shortcut_map.zig");
     _ = @import("core/app/app_agents_runtime.zig");
@@ -107,6 +110,7 @@ test {
     _ = @import("core/shared/display_width.zig");
     _ = @import("core/shared/fuzzy_match.zig");
     _ = @import("core/shared/gateway_error_format.zig");
+    _ = @import("core/shared/lexical_relevance.zig");
     _ = @import("core/shared/gateway_base_url.zig");
     _ = @import("core/shared/net_proxy.zig");
     _ = @import("core/shared/provider_order.zig");
@@ -132,6 +136,7 @@ test {
     _ = @import("core/workspace/tool_files.zig");
     _ = @import("gateway/chat_completions_protocol.zig");
     _ = @import("gateway/client.zig");
+    _ = @import("gateway/gateway_charge.zig");
     _ = @import("gateway/gemini_errors.zig");
     _ = @import("gateway/gemini_interactions_protocol.zig");
     _ = @import("gateway/google_gemini.zig");
@@ -156,6 +161,8 @@ test {
     _ = @import("ui/terminal/clipboard_protocol.zig");
     _ = @import("ui/terminal/theme_monitor.zig");
     _ = @import("ui/terminal/owed_replies.zig");
+    _ = @import("ui/terminal/paste_marks.zig");
+    _ = @import("core/cli/decision_exit_fuzz.zig");
     _ = @import("ui/terminal/theme_detection.zig");
     _ = @import("ui/transcript/frozen_prefix_tests.zig");
     _ = @import("ui/transcript/tool_group_projection.zig");

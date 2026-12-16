@@ -43,7 +43,7 @@ pub fn decode(ctx: tool_dispatch.DispatchContext, args_json: []const u8) tool_di
     var parsed = args.parse(args_json) catch |err| return .{ .failure = try args.takeFailure(err) };
     defer parsed.deinit();
     const object = parsed.value.object;
-    args.onlyFields(object, &fields) catch |err| return .{ .failure = try args.takeFailure(err) };
+    args.checkFields(object, &fields, &.{"pattern"}) catch |err| return .{ .failure = try args.takeFailure(err) };
     const pattern = args.requiredString(object, "pattern") catch |err| return .{ .failure = try args.takeFailure(err) };
     const path_string = args.optionalString(object, "path") catch |err| return .{ .failure = try args.takeFailure(err) };
     const raw_mode = args.optionalString(object, "mode") catch |err| return .{ .failure = try args.takeFailure(err) };
@@ -493,6 +493,12 @@ test "glob_files decodes invalid argument shapes as failures" {
     try expectDecodeFailure("{\"pattern\":\"*.zig\",\"path\":1}", "glob_files field \"path\" must be a string");
     try expectDecodeFailure("{\"pattern\":\"*.zig\",\"mode\":\"files\"}", "glob_files field \"mode\" must be one of matches, count");
     try expectDecodeFailure("{\"pattern\":\"*.zig\",\"mode\":true}", "glob_files field \"mode\" must be a string");
+}
+
+test "FXC-4866: glob_files names a field it does not take and a wrong pattern in one refusal" {
+    const fields_note = "; its fields are pattern, path, mode";
+    try expectDecodeFailure("{\"glob\":\"*.py\"}", "glob_files has no field \"glob\"; requires string field \"pattern\"" ++ fields_note);
+    try expectDecodeFailure("{\"pattern\":[\"*.py\"],\"head_limit\":1}", "glob_files has no field \"head_limit\"; field \"pattern\" must be a string" ++ fields_note);
 }
 
 test "glob_files decodes omitted path and valid input" {

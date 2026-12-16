@@ -166,7 +166,8 @@ export async function probe(port: number, path = "/favicon.ico"): Promise<{ resu
     await response.text();
     return { result: "open", status: response.status };
   } catch (error) {
-    const text = String((error as { code?: string }).code ?? error);
+    // A timeout's DOMException code is a number, so its name is in the message.
+    const text = `${(error as { code?: unknown }).code ?? ""} ${error}`;
     if (/ECONNREFUSED|ConnectionRefused|Unable to connect/i.test(text)) return { result: "closed" };
     if (/Timeout|abort/i.test(text)) return { result: "hang" };
     if (/ECONNRESET/i.test(text)) return { result: "reset" };

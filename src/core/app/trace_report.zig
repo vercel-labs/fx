@@ -57,10 +57,13 @@
 //!   `images`: the first 3 as {`media_type`, `path` (masked)}};
 //!   `project_context` {`enabled`, `loaded`, `bytes`}; `fx_trace`, whether
 //!   `FX_TRACE` is on; `trace_log` (masked), the debug log path; `stream`
-//!   {`active`, `chunks`, `reads`, `lists`, `writes`, `edits`, `commands`,
-//!   `subagents`, `last_activity`}; `terminal` {`cols`, `rows`}; `metrics`
-//!   {`ansi_bytes`, `full_redraws`, `debounced_resizes`, `footer_updates`,
-//!   `stream_chunks`}.
+//!   {`active`, `chunks` (the pieces the current reply streamed to the
+//!   screen: text, tables, code blocks, rules, and tool activities), `reads`,
+//!   `lists`, `writes`, `edits`, `commands`, `subagents`, `last_activity`};
+//!   `terminal` {`cols`, `rows`}; `metrics` {`ansi_bytes`, `full_redraws`,
+//!   `debounced_resizes`, `footer_updates` (footer rows the screen wrote: all
+//!   of a full repaint, and each one a frame changed), `stream_chunks` (the
+//!   reply pieces the screen got in this process)}.
 //! - `problems`: `count`, then that many `problem` records, each with a `kind`:
 //!   `active_turn` {`processing`, `stream_active`, `queued`}: the trace was
 //!   taken during a turn, so it may be partial; `interrupted_turn`
@@ -164,9 +167,9 @@
 //!   `web_search` or `web_fetch_target`), `provider` (model calls only: the
 //!   provider the call went to, `gateway`, `google`, `codex`, `grok`, or a
 //!   custom connection's id), `source`, `error`, `status`, `duration_ms`,
-//!   `response_bytes`, `input_tokens`, `output_tokens`, `web_search_requests`
-//!   (web search calls
-//!   only), `stop_reason`, `provider_stop_reason`, `turn_id`, `step_id`, and
+//!   `response_bytes`, `input_tokens` and `output_tokens` (each left out when
+//!   the reply reported no usage, so 0 is a reported zero),
+//!   `web_search_requests` (web search calls only), `stop_reason`, `provider_stop_reason`, `turn_id`, `step_id`, and
 //!   the masked `gateway_error`, `gateway_schema`, and `request_shape`. A
 //!   gateway call that got a provider result also has `generation_id` (the
 //!   gateway's ID for the generation), `served_by` (the provider that served
@@ -388,7 +391,12 @@
 //! - `renderer_events`: `retained`, `capacity`, `overwritten_before`; then a
 //!   `renderer_event` per event: `at`, `sequence`, `kind`, `detail` (masked),
 //!   `truncated`. These are internal rendering decisions, not what the
-//!   terminal showed.
+//!   terminal showed, except `surface` events: each names the surface on top
+//!   of the footer, the one the keys go to, when a frame changed it, as
+//!   `surface=<name> was=<name> cols=<n> rows=<n>`. A name is `composer`,
+//!   `full_transcript`, `file_approval`, `approval`, `question`,
+//!   `wait_card`, `compact_command`, or a picker, such as `models`, `slash`,
+//!   or `file`. They never hold keys or text the person typed.
 //! - `transcript`: `entries` in the transcript and `emitted`; then a
 //!   `transcript_entry` per entry that has text: `at`, `kind` (`raw`, `user`,
 //!   `assistant`, `assistant_table`, `assistant_code_block`,
@@ -400,7 +408,8 @@
 //!   distinct secrets, or when the piece compare budget is spent while they are
 //!   masked.
 //! - `trace_log`, only when a debug trace log is set and not empty: `path`
-//!   (masked), `bytes` read from its end (at most 6 KiB), `older_lines_cut`,
+//!   (masked), `bytes` read from its end (at most 6 KiB), `older_lines_cut`
+//!   (true when the byte limit or the line limit left out an older line),
 //!   `lines`; then a `trace_log_line` per line, at most 80: `text` (masked).
 //! - `end`: `records`, the number of records before it.
 //!
@@ -2331,8 +2340,8 @@ noinline fn writeNetworkCallFields(r: *Records, call: *const diagnostics.Network
         .status = nzU64(call.status),
         .duration_ms = call.duration_ms,
         .response_bytes = call.response_bytes,
-        .input_tokens = call.input_tokens,
-        .output_tokens = call.output_tokens,
+        .input_tokens = optU64(if (call.input_tokens) |t| @as(u64, t) else null),
+        .output_tokens = optU64(if (call.output_tokens) |t| @as(u64, t) else null),
         .cache_read_tokens = optU64(if (call.cache_read_tokens) |t| @as(u64, t) else null),
         .cache_write_tokens = optU64(if (call.cache_write_tokens) |t| @as(u64, t) else null),
         .first_output_ms = optU64(if (call.first_output_ms) |ms| @as(u64, ms) else null),
@@ -3931,7 +3940,8 @@ fn writeTraceLog(r: *Records, path: []const u8) !void {
     try r.writeRecord("trace_log", .{
         .path = maskedVal(path),
         .bytes = n,
-        .older_lines_cut = offset > 0,
+        // Either limit leaves out older lines: the byte read that starts after the file's start, or the line cap.
+        .older_lines_cut = offset > 0 or start > 0,
         .lines = lines.items.len - start,
     });
     for (lines.items[start..]) |line| {
@@ -3969,12 +3979,71 @@ const partial_trace_suffix = ".partial";
 /// writes, so a trace that a closed fx left is removed, and one that runs now is not.
 const stale_partial_trace_age_ms: i64 = 10 * 60 * 1000;
 
-/// Writes `contents` to a new private `fx-trace-<UTC time>-<random>.jsonl.partial` in the temp folder. The caller
-/// publishes it with `publishTrace` or removes it with `discardTrace`.
+/// Writes `contents` to a new private `fx-trace-<UTC time>-<random>.jsonl.partial` in the temp folder, or in fx's own
+/// `traces` folder when fx cannot write the temp folder (`writeTraceFallingBack`). The caller publishes it with
+/// `publishTrace` or removes it with `discardTrace`.
 pub fn writeTrace(alloc: std.mem.Allocator, contents: []const u8) !WrittenTrace {
-    const tmp_dir = io_mod.getenv("TMPDIR") orelse "/tmp";
-    return writeTraceIn(alloc, std.mem.trimEnd(u8, tmp_dir, "/"), contents);
+    const root = profile_paths.activeRoot(alloc, io_mod.getenv("HOME")) catch null;
+    defer if (root) |path| alloc.free(path);
+    return writeTraceFallingBack(alloc, traceFolder(), root, contents);
 }
+
+/// `writeTraceIn` in `folder`. A folder fx cannot write does not stop the trace: fx writes it in its own private
+/// `traces` folder in `fallback_root` (`~/.fx` or `$FX_HOME`) instead, created when missing, and the notice names
+/// where it went. Only when both fail does the error reach the person, as `folder`'s, the folder they can fix.
+fn writeTraceFallingBack(alloc: std.mem.Allocator, folder: []const u8, fallback_root: ?[]const u8, contents: []const u8) !WrittenTrace {
+    return writeTraceIn(alloc, folder, contents) catch |err| {
+        if (err == error.Canceled) return err;
+        const root = fallback_root orelse return err;
+        const fallback = try std.Io.Dir.path.join(alloc, &.{ root, "traces" });
+        defer alloc.free(fallback);
+        if (std.mem.eql(u8, fallback, folder)) return err;
+        openFallbackTraceFolder(root) catch |fallback_err| {
+            debug_trace.logf("core", "trace temp folder failed err={s}; no fallback folder err={s}", .{ @errorName(err), @errorName(fallback_err) });
+            return err;
+        };
+        debug_trace.logf("core", "trace temp folder failed err={s}; writing in fx's traces folder", .{@errorName(err)});
+        return writeTraceIn(alloc, fallback, contents) catch |fallback_err| {
+            if (fallback_err == error.Canceled) return fallback_err;
+            debug_trace.logf("core", "trace fallback folder failed err={s}", .{@errorName(fallback_err)});
+            return err;
+        };
+    };
+}
+
+/// Makes `<root>/traces` a private folder, real and not a symlink, as fx keeps its own folders.
+fn openFallbackTraceFolder(root: []const u8) !void {
+    // Iterable, so the folder's creation can be synced through this handle (`io_mod.syncVerifiedDir`).
+    var root_dir = try std.Io.Dir.openDirAbsolute(io_mod.getIo(), root, .{ .iterate = true });
+    defer root_dir.close(io_mod.getIo());
+    var traces = try io_mod.openOrCreateVerifiedPrivateDirFromDir(root_dir, "traces");
+    traces.close();
+}
+
+/// The folder `writeTrace` writes in: `TMPDIR` without a trailing slash, or `/tmp`.
+pub fn traceFolder() []const u8 {
+    const tmp_dir = io_mod.getenv("TMPDIR") orelse "/tmp";
+    return std.mem.trimEnd(u8, tmp_dir, "/");
+}
+
+/// Why a trace could not be written, as `/trace` names it.
+pub const WriteFailure = enum {
+    missing_folder,
+    not_folder,
+    no_permission,
+    disk_full,
+    other,
+
+    pub fn of(err: anyerror) WriteFailure {
+        return switch (err) {
+            error.FileNotFound => .missing_folder,
+            error.NotDir => .not_folder,
+            error.AccessDenied, error.PermissionDenied, error.ReadOnlyFileSystem => .no_permission,
+            error.NoSpaceLeft, error.DiskQuota => .disk_full,
+            else => .other,
+        };
+    }
+};
 
 /// `writeTrace` in folder `dir`, an absolute path with no trailing slash. It first removes the `.partial` traces in
 /// `dir` that a closed fx left, which fails the write only when shutdown cancelled the job: then it writes nothing.
@@ -7428,7 +7497,16 @@ test "trace network calls keep web search counts, stop reasons, and schema diagn
     search.setModel("gateway/native-search-worker");
     search.setTerminalStopReason("max_tokens");
     diagnostics.recordNetworkCall(search);
-    var stopped: diagnostics.NetworkCall = .{ .started_at_ms = 3500, .duration_ms = 9, .status = 200, .cache_read_tokens = 7_000, .cache_write_tokens = 0, .first_output_ms = 6 };
+    var stopped: diagnostics.NetworkCall = .{
+        .started_at_ms = 3500,
+        .duration_ms = 9,
+        .status = 200,
+        .input_tokens = 0,
+        .output_tokens = 0,
+        .cache_read_tokens = 7_000,
+        .cache_write_tokens = 0,
+        .first_output_ms = 6,
+    };
     stopped.setModel("google/gemini-4-argon");
     stopped.setTerminalStopReason("other");
     stopped.setProviderStopReason("UNEXPECTED_TOOL_CALL");
@@ -7480,6 +7558,10 @@ test "trace network calls keep web search counts, stop reasons, and schema diagn
     try std.testing.expectEqual(@as(i64, 7_000), try testInt(second, "cache_read_tokens"));
     try std.testing.expectEqual(@as(i64, 0), try testInt(second, "cache_write_tokens"));
     try std.testing.expectEqual(@as(i64, 6), try testInt(second, "first_output_ms"));
+    // A reported zero stays zero, and a reply that reported no usage leaves
+    // the token counts out.
+    try std.testing.expectEqual(@as(i64, 0), try testInt(second, "input_tokens"));
+    try std.testing.expectEqual(@as(i64, 0), try testInt(second, "output_tokens"));
     // A call whose reply reported no cache use and streamed nothing leaves
     // the three fields out.
     try expectAbsent(first, "cache_read_tokens");
@@ -7491,6 +7573,8 @@ test "trace network calls keep web search counts, stop reasons, and schema diagn
     try std.testing.expectEqual(@as(i64, 12), try testInt(third, "turn_id"));
     try std.testing.expectEqual(@as(i64, 34), try testInt(third, "step_id"));
     try std.testing.expectEqual(@as(i64, 91), try testInt(third, "response_bytes"));
+    try expectAbsent(third, "input_tokens");
+    try expectAbsent(third, "output_tokens");
     try std.testing.expectEqualStrings("Invalid input", try testString(third, "gateway_error"));
     try std.testing.expectEqualStrings("path=prompt.0.content expected=string received=array", try testString(third, "gateway_schema"));
     try expectStartsWith(try testString(third, "request_shape"), "bytes=123 prompt_count=1 prompt.0 role=system content=array");
@@ -9118,6 +9202,67 @@ test "every saved input of the trace_review_records fuzz target starts with the 
     try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").trace_review_records, trace_review_records_buffer_bytes);
 }
 
+test "a trace write names a missing temp folder and a file in its place" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(dir);
+    const missing = try alloc.print("{s}/missing", .{dir});
+    defer alloc.free(missing);
+    (try tmp.dir.createFile(io_mod.getIo(), "a-file", .{})).close(io_mod.getIo());
+    const file = try alloc.print("{s}/a-file", .{dir});
+    defer alloc.free(file);
+
+    const cases = [_]struct { folder: []const u8, reason: WriteFailure }{
+        .{ .folder = missing, .reason = .missing_folder },
+        .{ .folder = file, .reason = .not_folder },
+    };
+    for (cases) |case| {
+        if (writeTraceIn(alloc, case.folder, "{}\n")) |written| {
+            var owned = written;
+            discardTrace(&owned);
+            owned.deinit(alloc);
+            return error.TestUnexpectedResult;
+        } else |err| try std.testing.expectEqual(case.reason, WriteFailure.of(err));
+    }
+    try std.testing.expectEqual(WriteFailure.no_permission, WriteFailure.of(error.AccessDenied));
+    try std.testing.expectEqual(WriteFailure.disk_full, WriteFailure.of(error.NoSpaceLeft));
+    try std.testing.expectEqual(WriteFailure.other, WriteFailure.of(error.InputOutput));
+}
+
+test "a trace that cannot use the temp folder goes to fx's traces folder, and names the temp folder when both fail" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(dir);
+    const missing = try alloc.print("{s}/missing", .{dir});
+    defer alloc.free(missing);
+    try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx");
+    try tmp.dir.createDirPath(io_mod.getIo(), "blocked/.fx");
+    (try tmp.dir.createFile(io_mod.getIo(), "blocked/.fx/traces", .{})).close(io_mod.getIo());
+    const root = try alloc.print("{s}/home/.fx", .{dir});
+    defer alloc.free(root);
+    const blocked_root = try alloc.print("{s}/blocked/.fx", .{dir});
+    defer alloc.free(blocked_root);
+
+    // The temp folder is missing, so the trace goes to a new private traces folder in fx's own folder.
+    var written = try writeTraceFallingBack(alloc, missing, root, "{}\n");
+    defer written.deinit(alloc);
+    const traces = try alloc.print("{s}/traces/", .{root});
+    defer alloc.free(traces);
+    try expectStartsWith(written.final_path, traces);
+    try publishTrace(&written);
+    const stat = try std.Io.Dir.cwd().statFile(io_mod.getIo(), traces, .{});
+    try std.testing.expectEqual(std.Io.File.Kind.directory, stat.kind);
+    if (builtin.target.os.tag != .windows) try std.testing.expectEqual(@as(u32, 0o700), @as(u32, @intCast(stat.permissions.toMode() & 0o777)));
+
+    // With fx's traces folder blocked too, or no folder of fx's own, the error is the temp folder's.
+    try std.testing.expectError(error.FileNotFound, writeTraceFallingBack(alloc, missing, blocked_root, "{}\n"));
+    try std.testing.expectError(error.FileNotFound, writeTraceFallingBack(alloc, missing, null, "{}\n"));
+}
+
 test "trace log tail leaves out a line its read starts inside" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -9173,6 +9318,59 @@ test "trace log tail leaves out a line its read starts inside" {
     try expectStartsWith(try testString(try trace.nth("trace_log_line", 0), "text"), "after line 0 ");
     try expectStartsWith(try testString(try trace.nth("trace_log_line", 76), "text"), "after line 76 ");
     try expectNotIn(w.out.written(), "AAAAAA");
+}
+
+test "trace log tail says older lines were cut when only the line cap drops them" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(dir);
+    const short_path = try alloc.print("{s}/short.log", .{dir});
+    defer alloc.free(short_path);
+    const whole_path = try alloc.print("{s}/whole.log", .{dir});
+    defer alloc.free(whole_path);
+
+    // 120 short lines fit far inside the byte read, so only the line cap drops
+    // the oldest 40; `trace_max_lines` lines fit both limits and drop nothing.
+    const short_lines = trace_max_lines + 40;
+    var short: std.Io.Writer.Allocating = .init(alloc);
+    defer short.deinit();
+    for (0..short_lines) |index| try short.writer.print("marker {d}\n", .{index});
+    try std.testing.expect(short.written().len < trace_tail_bytes);
+    var whole: std.Io.Writer.Allocating = .init(alloc);
+    defer whole.deinit();
+    for (0..trace_max_lines) |index| try whole.writer.print("marker {d}\n", .{index});
+    inline for (.{ .{ "short.log", &short }, .{ "whole.log", &whole } }) |entry| {
+        var file = try tmp.dir.createFile(io_mod.getIo(), entry[0], .{});
+        defer file.close(io_mod.getIo());
+        try file.writeStreamingAll(io_mod.getIo(), entry[1].written());
+    }
+
+    {
+        const w = try TestWriter.create();
+        defer w.destroy();
+        try writeTraceLog(&w.records, short_path);
+        var trace = try w.trace();
+        defer trace.deinit();
+        const summary = try trace.one("trace_log");
+        try std.testing.expectEqual(@as(i64, @intCast(short.written().len)), try testInt(summary, "bytes"));
+        try std.testing.expect(try testBool(summary, "older_lines_cut"));
+        try std.testing.expectEqual(@as(i64, trace_max_lines), try testInt(summary, "lines"));
+        try std.testing.expectEqualStrings("marker 40", try testString(try trace.nth("trace_log_line", 0), "text"));
+        try std.testing.expectEqualStrings("marker 119", try testString(try trace.nth("trace_log_line", trace_max_lines - 1), "text"));
+    }
+    {
+        const w = try TestWriter.create();
+        defer w.destroy();
+        try writeTraceLog(&w.records, whole_path);
+        var trace = try w.trace();
+        defer trace.deinit();
+        const summary = try trace.one("trace_log");
+        try std.testing.expect(!try testBool(summary, "older_lines_cut"));
+        try std.testing.expectEqual(@as(i64, trace_max_lines), try testInt(summary, "lines"));
+        try std.testing.expectEqualStrings("marker 0", try testString(try trace.nth("trace_log_line", 0), "text"));
+    }
 }
 
 test "trace log tail keeps the newest lines, masked, and skips logs it cannot read" {
@@ -9897,7 +10095,7 @@ test "golden byte-exact JSONL for trace_report record emitters" {
             "{{\"type\":\"compaction_event\",\"at\":\"2023-11-14T22:13:20.500Z\",\"at_ms\":1700000000500,\"sequence\":7,\"event\":\"summary_transport_failed\",\"turn_id\":3,\"step_id\":2,\"subagent_id\":5,\"failed\":true,\"detail\":\"timeout on web\",\"truncated\":false}}\n" ++
             "{{\"type\":\"interrupted_turn\",\"in_flight_tool\":\"shell\",\"in_flight_args\":\"{{\\\"cmd\\\":\\\"echo ok\\\"}}\",\"in_flight_args_bytes\":17,\"completed_tools\":[\"read_file\",\"shell\"]}}\n" ++
             "{{\"type\":\"network_call\",\"at\":\"2023-11-14T22:13:21.000Z\",\"at_ms\":1700000001000,\"model\":\"openai/gpt-5\",\"kind\":\"gateway\",\"provider\":\"gateway\",\"source\":\"subagent\",\"subagent_id\":9,\"error\":\"HttpError\",\"status\":502,\"duration_ms\":420,\"response_bytes\":2048,\"input_tokens\":1200,\"output_tokens\":300,\"cache_read_tokens\":500,\"cache_write_tokens\":100,\"first_output_ms\":85,\"web_search_requests\":2,\"stop_reason\":\"error\",\"provider_stop_reason\":\"server_error\",\"turn_id\":4,\"step_id\":1,\"generation_id\":\"gen_abc\",\"served_by\":\"edge-1\",\"effort\":\"high\",\"gateway_error\":\"bad gateway\",\"gateway_schema\":\"missing field\",\"request_shape\":\"messages=2\"}}\n" ++
-            "{{\"type\":\"network_call\",\"model\":\"openai/gpt-5\",\"kind\":\"gateway\",\"source\":\"parent\",\"duration_ms\":0,\"response_bytes\":0,\"input_tokens\":0,\"output_tokens\":0}}\n" ++
+            "{{\"type\":\"network_call\",\"model\":\"openai/gpt-5\",\"kind\":\"gateway\",\"source\":\"parent\",\"duration_ms\":0,\"response_bytes\":0}}\n" ++
             "{{\"type\":\"sign_in_event\",\"at\":\"2023-11-14T22:13:22.000Z\",\"at_ms\":1700000002000,\"sequence\":11,\"event\":\"refresh\",\"failed\":false,\"truncated\":false}}\n" ++
             "{{\"type\":\"model_catalog_event\",\"at\":\"2023-11-14T22:13:22.500Z\",\"at_ms\":1700000002500,\"sequence\":12,\"event\":\"load\",\"failed\":true,\"detail\":\"offline\",\"truncated\":true}}\n" ++
             "{{\"type\":\"tool_call\",\"at\":\"2023-11-14T22:13:23.000Z\",\"at_ms\":1700000003000,\"name\":\"read_file\",\"outcome\":\"succeeded\",\"duration_ms\":15,\"source\":\"parent\",\"call_id\":\"call_1\",\"args\":\"{{\\\"path\\\":\\\"a.txt\\\"}}\",\"args_bytes\":16,\"result_preview\":\"hello world\",\"result_bytes\":23,\"outcomes\":{{\"succeeded\":4,\"rejected\":1,\"command_failed\":0,\"tool_failed\":0,\"runtime_failed\":0}}}}\n" ++

@@ -430,6 +430,15 @@ pub fn shouldCreateResumeHandoff(state: ResumeHandoffState) bool {
 }
 
 /// How a replayed interrupted turn ends on screen.
+/// Whether a continued turn's prompt joins the composer's ↑ recall, which
+/// sends what it recalls as the person's own words. Only a prompt the person
+/// sent on the main conversation does: a parent's task and a turn a
+/// subagent's report opened are model text, and recalling them would let
+/// that text speak as the person (R4.4).
+fn recallsContinuedPrompt(on_main_conversation: bool, author: types.MessageAuthor) bool {
+    return on_main_conversation and author == .user;
+}
+
 const InterruptedTurnEnd = enum { none, cancellation, notice };
 
 /// The line that ends `entry` in a replay: a cancel shows as cancelled, unless
@@ -1030,6 +1039,13 @@ pub fn Runtime(comptime App: type) type {
                 })) |known| break :catalog known;
                 if (app.isModelCacheFailed()) break :catalog .failed;
                 if (!app.model_cache.isReady()) break :catalog .loading;
+                // The last launch's saved copy never refuses a model newer
+                // than it: this launch's own list does, or nothing can say.
+                switch (app.model_cache.copyAnswerFor(pair.model)) {
+                    .list_answers => {},
+                    .fetch_pending => break :catalog .loading,
+                    .unknown => break :catalog .failed,
+                }
                 ids = try app.snapshotCachedModelIds(app.alloc);
                 break :catalog if (ids) |list| .{ .ready = list.items } else .none;
             };
@@ -2102,6 +2118,12 @@ pub fn Runtime(comptime App: type) type {
             }
         }
 
+        fn clearDiffEntries(agent: *AppAgent) void {
+            if (comptime !agents.hasAgentField(App, "diff_entries")) return;
+            for (agent.diff_entries.items) |*entry| entry.deinit(std.heap.c_allocator);
+            agent.diff_entries.clearAndFree(std.heap.c_allocator);
+        }
+
         fn applyIdleLiveSessionTransition(
             app: *App,
             agent: *AppAgent,
@@ -2168,6 +2190,7 @@ pub fn Runtime(comptime App: type) type {
             closeSessionForSwitch(app, agent);
             app.stopStream(agent);
             app.shell.clearTranscript(app.alloc);
+            clearDiffEntries(agent);
             agent.session.reset(app.alloc);
             app.input_runtime.inputResetState().resetForSession(app.alloc);
             // A draft a menu set aside, such as the session picker's, goes
@@ -2601,6 +2624,7 @@ pub fn Runtime(comptime App: type) type {
         fn continueWithFreshJsHostSession(app: *App, agent: *AppAgent) !void {
             agent.session.reset(app.alloc);
             app.shell.clearTranscript(app.alloc);
+            clearDiffEntries(agent);
             clearCachedSessionTitle(app, agent);
             forgetRoutedModel(agent);
             try beginFreshJsHostSession(app, agent, null);
@@ -2993,6 +3017,9 @@ pub fn Runtime(comptime App: type) type {
                 // write a large session's history again.
                 for (task.notices.items) |text| try sink.appendNotice(.{ .topic = "session", .tone = .information, .body = text });
                 task.clearNotices();
+                // A host without `replay` hears of the cut from its own
+                // replay of the session (`replayResumedHistoryToSink`).
+                if (task.cycle_cut) try sink.appendNotice(.{ .topic = "session", .tone = .information, .body = session_adapter.open_cut_notice });
                 replay.notice_written = true;
             }
             const turns = task.cycle.items;
@@ -3042,7 +3069,7 @@ pub fn Runtime(comptime App: type) type {
                 if (held.display.present) try setCachedSessionTitle(app, agent, held.display.title);
                 try app.installResumeProjection(agent, &held.projection, task.holds_previous_cycle);
                 if (resumedEditsOf(agent)) |tracker| tracker.adoptResumedPaths(std.heap.c_allocator, &held.resumed_edits);
-                setResumedArchiveBoundary(agent, task.holds_previous_cycle);
+                setResumedArchiveBoundary(agent, .{ .holds_previous_cycle = task.holds_previous_cycle, .cut = task.cycle_cut });
                 debug_trace.logf("session", "event=picker_open_installed session={s} turns={d} read_us={d} replay_us={d} longest_slice_us={d} finalize_us={d} total_us={d}", .{
                     v2.id(),
                     task.cycle.items.len,
@@ -3895,8 +3922,29 @@ pub fn Runtime(comptime App: type) type {
             };
             if (resumed_answer) |answer| app.settleResumedAskAnswer(answer, true);
             taken_owned_elsewhere = true;
+            recallContinuedPrompt(app, agent, entry.user);
             debug_trace.logf("recovery", "event=turn_continued stop={s} tool_steps={d}", .{ @tagName(stop), entry.execution.tool_steps.len });
             types.freeHistoryTurn(app.alloc, taken.turn);
+        }
+
+        /// Puts the continued turn's prompt last in this launch's ↑ recall,
+        /// where it was when the person sent it, so a request that still
+        /// waits, such as one fx could not send ("↑ to edit"), is one ↑ away
+        /// rather than the /quit that ended the last launch. The saved
+        /// history keeps what the person typed, in order. Only the person's
+        /// own prompt on the main conversation joins (`recallsContinuedPrompt`).
+        fn recallContinuedPrompt(app: *App, agent: *AppAgent, user: types.UserTurn) void {
+            if (comptime !@hasField(App, "input_runtime")) return;
+            const on_main = if (comptime @hasField(App, "main_agent")) agent == &app.main_agent else false;
+            if (!recallsContinuedPrompt(on_main, user.author)) return;
+            if (comptime @hasField(App, "prompt_history")) {
+                if (!app.prompt_history.enabled) return;
+            }
+            const recall = &app.input_runtime.composer_history;
+            // One entry past what the launch loaded, so none of those drops.
+            recall.record(app.alloc, recall.entries.items.len + 1, user.text, &.{}, &.{}, &.{}, &.{}) catch |err| {
+                debug_trace.logf("recovery", "event=continued_prompt_recall_skipped err={s}", .{@errorName(err)});
+            };
         }
 
         /// Saves the row of a call a command made through `fx mcp call` in
@@ -4072,12 +4120,12 @@ pub fn Runtime(comptime App: type) type {
                     .agent = agent,
                     .resumed_edits = resumedEditsOf(agent),
                 };
-                const holds_previous = try replayWithResumeNotice(app, agent, &sink, display, notice, state.history, &historical_labels);
+                const visit = try replayWithResumeNotice(app, agent, &sink, display, notice, state.history, &historical_labels);
                 const projection_finished_ns = io_mod.nanoTimestamp();
                 try projection.finalize();
                 const finalization_finished_ns = io_mod.nanoTimestamp();
-                try app.installResumeProjection(agent, &projection, holds_previous);
-                setResumedArchiveBoundary(agent, holds_previous);
+                try app.installResumeProjection(agent, &projection, visit.holds_previous_cycle);
+                setResumedArchiveBoundary(agent, visit);
                 const install_finished_ns = io_mod.nanoTimestamp();
                 debug_trace.logf(
                     "session",
@@ -6671,8 +6719,12 @@ pub fn Runtime(comptime App: type) type {
                 try cache.starts.append(app.alloc, cache.startOf(next_back, try v2.previousCompactionCursor(end)));
             }
             const start = cache.starts.items[back - 1];
+            // Where the newer cycle starts, which ends this one. After an
+            // empty cycle was skipped, it ends past that cycle's line, which
+            // ends no turn.
+            const end = if (back == 1) cache.held_start else cache.starts.items[back - 2];
             const reader = try v2.cycleReader(std.heap.c_allocator);
-            try read.start(reader, .{ .back = back, .start = start, .generation = generation });
+            try read.start(reader, .{ .back = back, .start = start, .end = end, .generation = generation });
             debug_trace.logf("full_transcript_cache", "archive_read_started back={d} generation={d} find_us={d}", .{
                 back,
                 generation,
@@ -6687,6 +6739,8 @@ pub fn Runtime(comptime App: type) type {
             projection: resume_projection.ResumeProjection,
             labels: HistoricalSessionLabels,
             has_prior_turns: bool = false,
+            /// The page said that its cycle was cut, before its turns.
+            cut_noted: bool = false,
             /// The next turn to replay.
             next: usize = 0,
             replay_ns: i128 = 0,
@@ -6767,6 +6821,10 @@ pub fn Runtime(comptime App: type) type {
                 .labels = &replay.labels,
             };
             const slice_started_ns = io_mod.nanoTimestamp();
+            if (task.cut and !replay.cut_noted) {
+                try sink.appendNotice(.{ .topic = "session", .tone = .information, .body = session_adapter.open_cut_notice });
+                replay.cut_noted = true;
+            }
             while (replay.next < task.turns.items.len) {
                 try replayHistoryToSinkIncremental(app, agent, &sink, task.turns.items[replay.next..][0..1], &replay.has_prior_turns, &replay.labels);
                 replay.next += 1;
@@ -6812,12 +6870,15 @@ pub fn Runtime(comptime App: type) type {
             return true;
         }
 
-        fn setResumedArchiveBoundary(agent: *AppAgent, holds_previous: bool) void {
+        fn setResumedArchiveBoundary(agent: *AppAgent, visit: session_adapter.Session.CycleVisit) void {
             agent.session_persistence.resumed_archive_boundary = null;
             if (comptime !runtime_profile.allows(App, .durable_sessions)) return;
+            // A cut cycle's older turns stay in the log, and Ctrl+O starts at
+            // the cut as the screen does.
+            if (visit.cut) return;
             const v2 = agent.session_persistence.v2 orelse return;
             const newest = v2.previousCompactionCursor(null) catch return;
-            const boundary = if (!holds_previous)
+            const boundary = if (!visit.holds_previous_cycle)
                 newest.cursor
             else if (newest.cursor) |cursor|
                 (v2.previousCompactionCursor(cursor) catch return).cursor
@@ -6856,7 +6917,7 @@ pub fn Runtime(comptime App: type) type {
                 .labels = &labels,
                 .agent = agent,
             };
-            const holds_previous = try replayResumedHistoryToSink(app, agent, &sink, history, &labels);
+            const visit = try replayResumedHistoryToSink(app, agent, &sink, history, &labels);
             try projection.finalize();
             var scratch: transcript_runtime.TranscriptRuntime = .{};
             defer scratch.deinit(app.alloc);
@@ -6866,24 +6927,25 @@ pub fn Runtime(comptime App: type) type {
             // The scratch transcript runs the agent's window before the
             // replay is installed, as main's resume does.
             try scratch.setTranscriptWindowSaved(app.alloc, agent.session_persistence.v2 != null);
-            try app.installResumeProjectionInto(agent, &projection, &scratch, holds_previous);
+            try app.installResumeProjectionInto(agent, &projection, &scratch, visit.holds_previous_cycle);
             var slot: transcript_runtime.TranscriptSlot = .{};
             scratch.swapSlot(&slot);
             app.shell.swapSlot(&slot);
             transcript_runtime.TranscriptRuntime.deinitSlot(&slot, app.alloc);
-            setResumedArchiveBoundary(agent, holds_previous);
+            setResumedArchiveBoundary(agent, visit);
             syncTranscriptArchiveAvailable(app, agent);
         }
 
-        /// True when the replayed turns are the cycle before the newest
-        /// compaction, because no turn finished after it.
+        /// Whether the replayed turns are the cycle before the newest
+        /// compaction, because no turn finished after it, and whether the
+        /// cycle was cut (`session_adapter.Session.CycleVisit`).
         fn replayResumedHistoryToSink(
             app: *App,
             agent: *AppAgent,
             sink: anytype,
             context_history: []const types.HistoryTurn,
             labels: *HistoricalSessionLabels,
-        ) !bool {
+        ) !session_adapter.Session.CycleVisit {
             if (comptime runtime_profile.allows(App, .durable_sessions)) {
                 // The screen holds the newest compaction cycle; Ctrl+O reads
                 // the older ones from the log.
@@ -6898,13 +6960,18 @@ pub fn Runtime(comptime App: type) type {
                         pub fn append(self: *@This(), turn: types.HistoryTurn) !void {
                             return replayHistoryToSinkIncremental(self.app, self.agent, self.sink, &.{turn}, &self.has_prior_turns, self.labels);
                         }
+
+                        /// The notice goes where the cut cycle's turns start.
+                        pub fn cycleCut(self: *@This()) !void {
+                            try self.sink.appendNotice(.{ .topic = "session", .tone = .information, .body = session_adapter.open_cut_notice });
+                        }
                     };
                     var visitor = Visitor{ .app = app, .agent = agent, .sink = sink, .labels = labels };
                     return v2.visitHistorySinceCompaction(app.alloc, &visitor);
                 }
             }
             try replayHistoryToSink(app, agent, sink, context_history, labels);
-            return false;
+            return .{};
         }
 
         /// Replays `history` to `sink` with the resume notice. A fork's notice
@@ -6920,15 +6987,15 @@ pub fn Runtime(comptime App: type) type {
             notice: ResumeNotice,
             history: []const types.HistoryTurn,
             labels: *HistoricalSessionLabels,
-        ) !bool {
+        ) !session_adapter.Session.CycleVisit {
             // Only a real title enters the cache: the fallback placeholder must
             // not count as an existing title, or background title generation
             // would consider the session already named and never run.
             if (display.present) try setCachedSessionTitle(app, agent, display.title);
             if (notice != .fork) try writeResumeNotice(app, sink, display, notice);
-            const holds_previous = try replayResumedHistoryToSink(app, agent, sink, history, labels);
+            const visit = try replayResumedHistoryToSink(app, agent, sink, history, labels);
             if (notice == .fork) try writeResumeNotice(app, sink, display, notice);
-            return holds_previous;
+            return visit;
         }
 
         fn writeResumeNotice(
@@ -10083,6 +10150,10 @@ test "a new session keeps the launch's flags, and its --effort only once a turn 
 /// Opens a v2 session in `workspace` for `agent`, whose newest history turn
 /// is a turn a previous process stopped after one finished tool step.
 fn seedStoppedTurn(alloc: Allocator, agent: anytype, workspace: []const u8) !void {
+    try seedStoppedTurnBy(alloc, agent, workspace, .user);
+}
+
+fn seedStoppedTurnBy(alloc: Allocator, agent: anytype, workspace: []const u8, author: types.MessageAuthor) !void {
     const persistence = &agent.session_persistence;
     _ = try persistence.adoptStore(alloc, try session_adapter.Store.openFromEnv(alloc));
     var model = "test-model".*;
@@ -10093,12 +10164,49 @@ fn seedStoppedTurn(alloc: Allocator, agent: anytype, workspace: []const u8) !voi
     });
     var steps = [_]types.ToolExecutionStep{.{}};
     const stopped = try types.dupeHistoryTurn(alloc, .{ .interrupted = .{
-        .user = .{ .text = @constCast("work") },
+        .user = .{ .text = @constCast("work"), .author = author },
         .execution = .{ .tool_steps = &steps },
         .stopped_by_exit = true,
         .terminal_reason = .cancelled,
     } });
     try agent.session.agent.history.append(alloc, stopped);
+}
+
+test "a resumed turn's prompt joins the person's recall only when the person sent it" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const paths = try testPaths(alloc, &tmp);
+    defer {
+        alloc.free(paths.home);
+        alloc.free(paths.workspace);
+    }
+    const home = try TestHome.install(alloc, paths.home);
+    defer home.deinit();
+    // A parent's task and a turn a subagent's report opened are model text:
+    // sent again from the composer, they would speak as the person.
+    for ([_]types.MessageAuthor{ .user, .parent, .child }) |author| {
+        var app = try TestApp.init(alloc, paths.workspace);
+        defer app.deinit();
+        const agent = (&app).agent();
+        try seedStoppedTurnBy(alloc, agent, paths.workspace, author);
+        agent.session_persistence.pending_request_resume = .{};
+
+        Runtime(TestApp).startPendingResume(&app, agent);
+
+        try std.testing.expectEqual(@as(usize, 1), app.continued_count);
+        const recall = &app.input_runtime.composer_history;
+        try std.testing.expectEqual(@as(usize, @intFromBool(author == .user)), recall.entries.items.len);
+        if (author == .user) try std.testing.expectEqualStrings("work", recall.entryText(0).?);
+    }
+}
+
+test "only the person's own prompt on the main conversation joins the recall" {
+    try std.testing.expect(recallsContinuedPrompt(true, .user));
+    try std.testing.expect(!recallsContinuedPrompt(true, .parent));
+    try std.testing.expect(!recallsContinuedPrompt(true, .child));
+    // A subagent's screen shares the composer's recall with the main one.
+    try std.testing.expect(!recallsContinuedPrompt(false, .user));
 }
 
 test "a resumed request that cannot be queued says so in a notice" {
@@ -10930,7 +11038,7 @@ test "/fork waits for the turn and a prompt, then opens on the row below the new
     try Runtime(TestApp).initializePersistence(&app, (&app).agent(), true);
     try Runtime(TestApp).beginFresh(&app, (&app).agent(), .later, null);
     try Runtime(TestApp).openForkMenu(&app, (&app).agent());
-    try std.testing.expectEqualStrings("* session: nothing to fork yet", app.notices.last().?);
+    try std.testing.expectEqualStrings("» session: nothing to fork yet", app.notices.last().?);
 
     for ([_][]const u8{ "first", "second", "third" }) |prompt| {
         try app.agent().session_persistence.v2.?.commitTurn(.{ .assistant = .{
@@ -10940,7 +11048,7 @@ test "/fork waits for the turn and a prompt, then opens on the row below the new
     }
     app.agent().stream.active = true;
     try Runtime(TestApp).openForkMenu(&app, (&app).agent());
-    try std.testing.expectEqualStrings("* session: /fork is available once the current turn finishes", app.notices.last().?);
+    try std.testing.expectEqualStrings("» session: /fork is available once the current turn finishes", app.notices.last().?);
     try std.testing.expect(!app.agent().session_persistence.fork_menu.active());
 
     app.agent().stream.active = false;
@@ -10984,7 +11092,7 @@ test "/fork's row below the newest prompt waits for a running turn, then forks e
     // report opened: the row waits for it, and the menu stays.
     app.agent().stream.active = true;
     try std.testing.expect(try Runtime(TestApp).submitForkMenu(&app, (&app).agent(), null) == .menu_open);
-    try std.testing.expectEqualStrings("* session: /fork is available once the current turn finishes", app.notices.last().?);
+    try std.testing.expectEqualStrings("» session: /fork is available once the current turn finishes", app.notices.last().?);
     try std.testing.expect(app.agent().session_persistence.fork_menu.active());
     try std.testing.expectEqualStrings(source_id, app.agent().session_persistence.v2.?.id());
 
@@ -11056,7 +11164,7 @@ test "/fork's subagent question on the row below the newest prompt closes when a
     app.agent().stream.active = true;
     for ([_]bool{ true, false }) |bring| {
         try std.testing.expect(try Runtime(TestApp).submitForkMenu(&app, (&app).agent(), bring) == .menu_open);
-        try std.testing.expectEqualStrings("* session: /fork is available once the current turn finishes", app.notices.last().?);
+        try std.testing.expectEqualStrings("» session: /fork is available once the current turn finishes", app.notices.last().?);
         try std.testing.expect(!menu.asking());
         try std.testing.expect(menu.active());
         try std.testing.expectEqualStrings(source_id, app.agent().session_persistence.v2.?.id());
@@ -11144,7 +11252,7 @@ test "/fork on a session with a damaged line says why it can't list the prompts,
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = log_path, .data = bytes });
 
     try Runtime(TestApp).openForkMenu(&app, (&app).agent());
-    try std.testing.expectEqualStrings("⚠ session: " ++ fork_unreadable_notice, app.notices.last().?);
+    try std.testing.expectEqualStrings("! session: " ++ fork_unreadable_notice, app.notices.last().?);
     try std.testing.expect(!app.agent().session_persistence.fork_menu.active());
 }
 
@@ -13727,7 +13835,7 @@ test "interactive session resume uses the live transition and shared restore pat
     );
     try std.testing.expectEqual(@as(usize, 1), app.agent().session.historyLen());
     try std.testing.expectEqual(@as(usize, 1), app.notices.items.len);
-    try std.testing.expectEqualStrings("* session resumed: saved prompt", app.notices.items[0]);
+    try std.testing.expectEqualStrings("» session resumed: saved prompt", app.notices.items[0]);
     try std.testing.expect(!app.agent().session_persistence.session_picker.active);
 
     try std.testing.expect(app.agent().session_persistence.subagent_host != null);
@@ -13835,6 +13943,82 @@ test "Esc while a picked session opens keeps the open session, frees the pick, a
     try std.testing.expectEqual(@as(usize, 1), app.live_resume_prepare_count);
     try std.testing.expectEqualStrings(saved_session_id, app.agent().session_persistence.v2.?.id());
     try std.testing.expect(!picker.active);
+}
+
+test "a picked session too large to read whole says so once" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const paths = try testPaths(alloc, &tmp);
+    defer {
+        alloc.free(paths.home);
+        alloc.free(paths.workspace);
+    }
+
+    const home = try TestHome.install(alloc, paths.home);
+    defer home.deinit();
+
+    var app = try TestApp.init(alloc, paths.workspace);
+    defer app.deinit();
+    try configureTestPreferences(&app);
+    try Runtime(TestApp).initializePersistence(&app, (&app).agent(), true);
+    var prompts = std.heap.ArenaAllocator.init(alloc);
+    defer prompts.deinit();
+    var history: [40]types.HistoryTurn = undefined;
+    for (&history, 0..) |*turn, index| turn.* = .{ .assistant = .{
+        .user = .{ .text = try prompts.allocator().print("prompt {d}", .{index}) },
+        .assistant = @constCast("answer"),
+    } };
+    const saved_session_id = try writeSessionFixture(&app, &history);
+    defer alloc.free(saved_session_id);
+    try Runtime(TestApp).beginFresh(&app, (&app).agent(), .later, null);
+    session_adapter.test_max_open_cycle_bytes = 4096;
+    defer session_adapter.test_max_open_cycle_bytes = null;
+    try Runtime(TestApp).openSessionPicker(&app, (&app).agent());
+    try waitForSessionPickerLoad(&app);
+
+    try std.testing.expect(try Runtime(TestApp).resumeSelectedSession(&app, (&app).agent()));
+    try waitForSessionPickerOpen(&app);
+    try std.testing.expectEqualStrings(saved_session_id, app.agent().session_persistence.v2.?.id());
+    var cut_notices: usize = 0;
+    for (app.notices.items) |notice| {
+        if (std.mem.find(u8, notice, session_adapter.open_cut_notice) != null) cut_notices += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 1), cut_notices);
+}
+
+test "an open that cut its cycle leaves Ctrl+O no older cycle to read" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const paths = try testPaths(alloc, &tmp);
+    defer {
+        alloc.free(paths.home);
+        alloc.free(paths.workspace);
+    }
+
+    const home = try TestHome.install(alloc, paths.home);
+    defer home.deinit();
+
+    var app = try TestApp.init(alloc, paths.workspace);
+    defer app.deinit();
+    try configureTestPreferences(&app);
+    try Runtime(TestApp).initializePersistence(&app, (&app).agent(), true);
+    try Runtime(TestApp).beginFresh(&app, (&app).agent(), .later, null);
+    const v2 = app.agent().session_persistence.v2.?;
+    const language = session_runtime.ConversationLanguage.literal("en");
+    try v2.commitTurn(.{ .assistant = .{ .user = .{ .text = @constCast("before") }, .assistant = @constCast("answer") } }, language);
+    try v2.commitCompaction(.{ .summary = @constCast("turn before"), .removed_turn_count = 1, .compaction_count = 1 }, false, null);
+    try v2.commitTurn(.{ .assistant = .{ .user = .{ .text = @constCast("after") }, .assistant = @constCast("answer") } }, language);
+
+    // A whole cycle on the screen: Ctrl+O reads the one before it.
+    Runtime(TestApp).setResumedArchiveBoundary(app.agent(), .{});
+    try std.testing.expect(app.agent().session_persistence.resumed_archive_boundary != null);
+    // A cut one: the turns before the cut stay in the log, out of reach.
+    Runtime(TestApp).setResumedArchiveBoundary(app.agent(), .{ .cut = true });
+    try std.testing.expect(app.agent().session_persistence.resumed_archive_boundary == null);
 }
 
 test "a failed open shows on its row while that row is selected, and in a notice once the selection moved" {
@@ -14271,7 +14455,7 @@ test "resumeRequestedSession replays active-tool interruption with live cancella
     try std.testing.expect(std.mem.find(u8, app.transcript.items, "System:") == null);
     try std.testing.expect(std.mem.find(u8, app.transcript.items, "Cancelling") == null);
     try std.testing.expectEqual(@as(usize, 1), app.notices.items.len);
-    try std.testing.expectEqualStrings("* session resumed: inspect the browser", app.notices.items[0]);
+    try std.testing.expectEqualStrings("» session resumed: inspect the browser", app.notices.items[0]);
     try std.testing.expect(std.mem.find(u8, app.transcript.items, "localhost") == null);
 }
 
