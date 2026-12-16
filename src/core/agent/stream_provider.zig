@@ -42,6 +42,10 @@ pub const Event = union(enum) {
         label: ?[]const u8 = null,
         /// Complete arguments borrowed only for synchronous event delivery.
         arguments_json: ?[]const u8 = null,
+        /// True when the adapter synthesized an early request notice without a
+        /// separate wire start event (standalone AI Gateway `tool-call` or
+        /// Chat Completions tool deltas).
+        early_request: bool = false,
     },
     tool_input_delta: []const u8,
     /// The arguments a streamed tool call has so far, by its id, so a row
@@ -99,6 +103,16 @@ pub const EventSink = struct {
         arguments_json: ?[]const u8,
     ) void {
         fromContext(context).emit(.{ .tool_started = .{ .id = id, .name = name, .label = label, .arguments_json = arguments_json } });
+    }
+
+    pub fn onEarlyToolStart(
+        context: *anyopaque,
+        id: []const u8,
+        name: []const u8,
+        label: ?[]const u8,
+        arguments_json: ?[]const u8,
+    ) void {
+        fromContext(context).emit(.{ .tool_started = .{ .id = id, .name = name, .label = label, .arguments_json = arguments_json, .early_request = true } });
     }
 
     pub fn onProviderToolResult(context: *anyopaque, call: types.ToolCall) void {
