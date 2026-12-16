@@ -5296,7 +5296,7 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
         await session.waitForComposer(15_000);
         await session.sendText("HOST_R refused");
         // The provider refuses it, so it waits on fx 2's screen for Esc.
-        await session.waitForText("The provider rejected this request · press Esc", 30_000);
+        await session.waitForText("The provider rejected this request · enter retry · esc stop", 30_000);
         await switchAgent(session, "previous");
         await session.waitForPane((pane) => pane.includes("fx 1/2") && pane.includes("fx 2 needs you · fx 1/2 \u2193"), 15_000);
         await session.sendText("/agents");
@@ -5305,7 +5305,7 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
         await session.sendKeys("Escape");
         // Esc on its own screen ends the request, and the note goes.
         await switchAgent(session, "next");
-        await session.waitForPane((pane) => pane.includes("fx 2/2") && pane.includes("press Esc"), 15_000);
+        await session.waitForPane((pane) => pane.includes("fx 2/2") && pane.includes("esc stop"), 15_000);
         await session.sendKeys("Escape");
         await session.waitForPane((pane) => !pane.includes("The provider rejected this request"), 15_000);
         await switchAgent(session, "previous");

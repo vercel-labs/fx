@@ -2232,7 +2232,7 @@ for (const choice of ["Open reviewer's screen", "Change model"] as const) {
       if (choice === "Open reviewer's screen") {
         // Reviewer's own screen: its prompt and its error, which Esc ends.
         await session.waitForPane(
-          (value) => value.includes("┃ KEY_CARD_REVIEWER") && value.includes("rejected this request · press Esc"),
+          (value) => value.includes("┃ KEY_CARD_REVIEWER") && value.includes("rejected this request · enter retry · esc stop"),
           TIMEOUT,
         );
         expect(traceText()).toContain("auth picker closed reason=agent_switched stage=api_key");

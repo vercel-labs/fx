@@ -5511,9 +5511,9 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       // and the menu has no Token Pass heading.
       await session.sendText("Use Token Pass again.");
       await session.waitForText("requires an active Vercel Token Pass", 10_000);
-      await session.waitForText("press Esc", 5_000);
+      await session.waitForText("esc stop", 5_000);
       await session.sendKeys("Escape");
-      await session.waitForPane((pane) => !pane.includes("press Esc"), 5_000);
+      await session.waitForPane((pane) => !pane.includes("esc stop"), 5_000);
       await session.sendKeys("C-u");
       await session.sendKeys("C-p");
       const plain = await waitForModelsMenu(session, 4);
@@ -5588,9 +5588,9 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       // active pass.
       await session.sendText("Use Token Pass.");
       expect(await waitForCondition(() => savedTokenPassAnswer(fixture.home, apiKey) === "no_pass", 10_000)).toBe(true);
-      await session.waitForText("press Esc", 5_000);
+      await session.waitForText("esc stop", 5_000);
       await session.sendKeys("Escape");
-      await session.waitForPane((pane) => !pane.includes("press Esc"), 5_000);
+      await session.waitForPane((pane) => !pane.includes("esc stop"), 5_000);
       expect(gateway.requests).toHaveLength(1);
       expect(readFileSync(fixture.stderrPath, "utf8")).toBe("");
       await session.sendText("/quit");

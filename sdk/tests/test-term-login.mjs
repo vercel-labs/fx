@@ -335,7 +335,7 @@ const signIn = async ({ capture, runtime }, issuer, label, follows) => {
 const prompt = async ({ capture, runtime }, issuer, label, follows) => {
   runtime.write("redirected prompt\r");
   await waitFor(
-    () => (!follows && issuer.reached.length > 0) || /press Esc|Request failed:/.test(capture.transcript()),
+    () => (!follows && issuer.reached.length > 0) || /esc stop|Request failed:/.test(capture.transcript()),
     `the ${label} to end`,
     () => `reached=${issuer.reached.length}, output=${JSON.stringify(capture.transcript().slice(-1500))}`,
   );
@@ -344,7 +344,7 @@ const prompt = async ({ capture, runtime }, issuer, label, follows) => {
   // redirect the host's fetch followed.
   const failure = follows ? "Request failed: host stream failed" : "The provider rejected this request";
   if (!capture.transcript().includes(failure)) redirectProblems.push(`${label}: the terminal did not show "${failure}"`);
-  if (!capture.transcript().includes("press Esc")) return;
+  if (!capture.transcript().includes("esc stop")) return;
   // Ctrl+C ends the refused turn and Esc clears its notice, so /exit reaches
   // the composer. Esc is sent as its CSI u key, which needs no wait to tell
   // it from the start of an escape sequence.

@@ -14166,7 +14166,7 @@ test "processQueuedPrompt waits for the user after a rejected request and resend
     try runFakePrompt(&gateway, &hooks, config, fixture.job());
 
     try std.testing.expectEqual(@as(usize, 2), gateway.request_models.items.len);
-    try std.testing.expectEqualStrings("The provider rejected this request · press Esc", needUserText(&hooks).?);
+    try std.testing.expectEqualStrings("The provider rejected this request · enter retry · esc stop", needUserText(&hooks).?);
     try expectWaitingReason(&hooks, "unsupported parameter");
     try std.testing.expectEqual(types.TurnPresentationOutcome.completed, hooks.finalized_outcome.?);
 }
@@ -14196,7 +14196,7 @@ test "processQueuedPrompt ends a rejected request's wait on a provider switch an
 
     // The request was built for the provider the person left: no resend.
     try std.testing.expectEqual(@as(usize, 1), gateway.request_models.items.len);
-    try std.testing.expectEqualStrings("The provider rejected this request · press Esc", needUserText(&hooks).?);
+    try std.testing.expectEqualStrings("The provider rejected this request · enter retry · esc stop", needUserText(&hooks).?);
     var restored_buf: [256]u8 = undefined;
     const restored = try std.mem.print(&restored_buf, "restore_failed_prompt:{s}", .{std.mem.trim(u8, job.prompt, " \t\r\n")});
     try std.testing.expect(logIndex(&hooks, restored) != null);
@@ -14385,7 +14385,7 @@ test "processQueuedPrompt ends a rejected request on Esc like any other interrup
     try runFakePrompt(&gateway, &hooks, config, fixture.job());
 
     try std.testing.expectEqual(@as(usize, 1), gateway.request_models.items.len);
-    try std.testing.expectEqualStrings("The provider rejected this request · press Esc", needUserText(&hooks).?);
+    try std.testing.expectEqualStrings("The provider rejected this request · enter retry · esc stop", needUserText(&hooks).?);
     try expectWaitingReason(&hooks, "unsupported parameter");
     try std.testing.expectEqual(types.TurnPresentationOutcome.interrupted, hooks.finalized_outcome.?);
 }

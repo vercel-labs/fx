@@ -11438,7 +11438,7 @@ test "render final JSON names what a needs-you status needs" {
         .recovery = .{
             .kind = .need_user,
             .need = .rejected,
-            .text = testRecoveryText("The provider rejected this request · press Esc"),
+            .text = testRecoveryText("The provider rejected this request · enter retry · esc stop"),
             .attempt = 1,
         },
     };
@@ -11452,7 +11452,7 @@ test "render final JSON names what a needs-you status needs" {
     try std.testing.expectEqualStrings("need_user", recovery.get("state").?.string);
     try std.testing.expectEqualStrings("rejected", recovery.get("need").?.string);
     try std.testing.expectEqual(@as(i64, 1), recovery.get("attempt").?.integer);
-    try std.testing.expectEqualStrings("The provider rejected this request · press Esc", recovery.get("message").?.string);
+    try std.testing.expectEqualStrings("The provider rejected this request · enter retry · esc stop", recovery.get("message").?.string);
 }
 
 test "render final JSON includes the latest terminal recovery diagnostic" {

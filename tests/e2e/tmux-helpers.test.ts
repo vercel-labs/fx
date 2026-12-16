@@ -2402,7 +2402,7 @@ test("FXC-2117: turnSettled is true for recovery.zig stopped need-user and daily
       label: "⚠ Blocked by the content filter · press Esc and rephrase",
       shortLabel: "⚠ Blocked by content filter · Esc, then rephrase",
     },
-    { name: "needStatus rejected", label: "⚠ The provider rejected this request · press Esc" },
+    { name: "needStatus rejected", label: "⚠ The provider rejected this request · enter retry · esc stop" },
     {
       name: "needStatus too_long",
       label: "⚠ Still too long after compacting · press Esc and shorten your message",

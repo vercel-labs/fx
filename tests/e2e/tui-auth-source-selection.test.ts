@@ -2605,7 +2605,7 @@ tmuxTest("/provider switches while a refused request waits, without Esc, and the
   )]);
   const prompt = "Answer after the provider changes.";
   await session!.sendText(prompt);
-  await session!.waitForText("The provider rejected this request · press Esc", TIMEOUT);
+  await session!.waitForText("The provider rejected this request · enter retry · esc stop", TIMEOUT);
   await session!.sendText("/provider");
   await switchToCodexAndSendAgain(prompt);
 }, TIMEOUT * 2);
@@ -2633,7 +2633,7 @@ tmuxTest("/provider takes Tab, Right, Left, and Space while a refused request wa
   });
   const prompt = "Answer after the picker keys.";
   await session!.sendText(prompt);
-  await session!.waitForText("The provider rejected this request · press Esc", TIMEOUT);
+  await session!.waitForText("The provider rejected this request · enter retry · esc stop", TIMEOUT);
   await session!.sendText("/provider");
   await session!.waitForPane((pane) => pane.includes("vercel") && pane.includes("codex") && pane.includes("grok"), TIMEOUT);
   // Right acts as Enter on the highlighted row: into vercel's methods.
@@ -2676,7 +2676,7 @@ tmuxTest("a sign-in opened while a refused request waits takes the pasted code, 
     await startWaitingForProviderSwitch("fx-provider-signin-wait-", [GATEWAY_REFUSED], grok.env);
     const prompt = "Answer after the Grok sign-in.";
     await session!.sendText(prompt);
-    await session!.waitForText("The provider rejected this request · press Esc", TIMEOUT);
+    await session!.waitForText("The provider rejected this request · enter retry · esc stop", TIMEOUT);
     await session!.sendText("/login");
     await session!.waitForPane((pane) => pane.includes("vercel") && pane.includes("codex") && pane.includes("grok"), TIMEOUT);
     await session!.sendKeys("Down");

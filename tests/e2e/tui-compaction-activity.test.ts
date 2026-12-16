@@ -1444,7 +1444,7 @@ async function readAroundNotice(middle: NoticeMiddle) {
     }
     await live.sendText(NOTICE_PROMPT);
     if (middle === "provider-error") {
-      await live.waitForPane((pane) => pane.includes(NOTICE_REJECTION) && pane.includes("press Esc"), 15_000);
+      await live.waitForPane((pane) => pane.includes(NOTICE_REJECTION) && pane.includes("enter retry · esc stop"), 15_000);
       await live.sendKeys("Enter");
     } else if (middle === "effort") {
       // The step after the first read keeps the row on Running.
