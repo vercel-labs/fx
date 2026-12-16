@@ -232,7 +232,7 @@ fn checkAgents(arena: std.mem.Allocator, root: []const u8, target: []const u8) !
         .resolved => |path| path,
         // No agents folder can be there, so no agent's file can be behind a link.
         .nothing => return .none,
-        .unchecked => return .{ .unchecked = agents_path },
+        .unchecked => |place| return .{ .unchecked = place },
     };
     if (isInside(agents, target) and isProfileRest(target[agents.len + 1 ..])) return .profile;
     const io = io_mod.getIo();
@@ -280,8 +280,8 @@ fn checkAgents(arena: std.mem.Allocator, root: []const u8, target: []const u8) !
             switch (try resolve(arena, file_path)) {
                 .resolved => |resolved| if (std.ascii.eqlIgnoreCase(resolved, target)) return .profile,
                 .nothing => {},
-                .unchecked => if (unchecked == null) {
-                    unchecked = try std.Io.Dir.path.join(arena, &.{ agents, entry.name });
+                .unchecked => |place| if (unchecked == null) {
+                    unchecked = place;
                 },
             }
         }
@@ -1100,4 +1100,52 @@ test "a symlinked control folder that leads into a folder fx may not search: the
         std.debug.print("refusal {s}\n", .{refusal});
         return err;
     };
+}
+
+test "a symlinked agents folder or agent folder that leads into a folder fx may not search: the refusal names that folder" {
+    const alloc = std.testing.allocator;
+    const Case = struct {
+        /// The symlinked agents folder or agent folder, and the folder it leads to inside `home/dotfiles/locked`.
+        link: []const u8,
+        real: []const u8,
+    };
+    const cases = [_]Case{
+        .{ .link = "home/.fx/agents", .real = "home/dotfiles/locked/agents" },
+        .{ .link = "home/.fx/agents/helper", .real = "home/dotfiles/locked/helper" },
+    };
+    const io = io_mod.getIo();
+    for (cases) |case| {
+        errdefer std.debug.print("link {s}\n", .{case.link});
+        var fx: SymlinkFixture = undefined;
+        try fx.init(alloc);
+        defer fx.deinit(alloc);
+        // `~/.fx` and the folder that holds the link stay readable; the link leads into `~/dotfiles/locked`, which is not.
+        try fx.tmp.dir.createDirPath(io, case.real);
+        if (std.Io.Dir.path.dirname(case.link)) |parent| try fx.tmp.dir.createDirPath(io, parent);
+        try fx.link(alloc, case.real, case.link, true);
+        const locked = try lockFolder(fx.tmp.dir, "home/dotfiles/locked");
+        // A folder left locked fails only the temporary folder's cleanup, which reports it.
+        defer fx.tmp.dir.setFilePermissions(io, "home/dotfiles/locked", .fromMode(0o700), .{}) catch {};
+        if (!locked) return error.SkipZigTest;
+        try std.testing.expectEqual(Control.unchecked, try fx.classifyAt(alloc, "workspace/notes.md"));
+        const target = try std.Io.Dir.path.join(alloc, &.{ fx.top, "workspace/notes.md" });
+        defer alloc.free(target);
+        const refusal = try noPersonRefusal(alloc, "", .unchecked, target);
+        defer alloc.free(refusal);
+        std.testing.expect(std.mem.find(u8, refusal, "fx cannot check ~/dotfiles/locked,") != null) catch |err| {
+            std.debug.print("refusal {s}\n", .{refusal});
+            return err;
+        };
+    }
+}
+
+test "a dangling control link that loops through a missing folder leads to no file, so other targets need no person" {
+    const alloc = std.testing.allocator;
+    var fx: SymlinkFixture = undefined;
+    try fx.init(alloc);
+    defer fx.deinit(alloc);
+    // `missing/..` folds back to `~/.fx`, so the link names itself again and again, as the system finds too.
+    try fx.tmp.dir.symLink(io_mod.getIo(), "missing/../mcp.json", "home/.fx/mcp.json", .{});
+    try std.testing.expectEqual(Control.none, try fx.classifyAt(alloc, "workspace/notes.md"));
+    try std.testing.expectEqual(Control.person_only, try fx.classifyAt(alloc, "home/.fx/mcp.json"));
 }
