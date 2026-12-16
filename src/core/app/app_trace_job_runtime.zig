@@ -64,11 +64,21 @@ pub const Outcome = union(enum) {
     /// The report could not be finished.
     build_failed,
     /// The report was finished, but the file could not be written.
-    write_failed,
+    write_failed: WriteFailed,
     /// The file is at `path`, which the job owns, and `copied` says whether the clipboard took it.
     written: struct { path: []u8, copied: bool },
     /// Shutdown cancelled the job before it wrote the file.
     cancelled,
+};
+
+/// Why a trace file could not be written: its cause, and the error's name, static text.
+pub const WriteFailed = struct {
+    reason: trace_report.WriteFailure,
+    error_name: []const u8,
+
+    fn of(err: anyerror) WriteFailed {
+        return .{ .reason = .of(err), .error_name = @errorName(err) };
+    }
 };
 
 /// A finished job: how it ended, and the saved crash report the trace includes, if any. Valid until `State.finish`.
@@ -116,7 +126,7 @@ const Job = struct {
             // Shutdown cancelled the job before the write: it wrote nothing.
             if (err == error.Canceled) return .cancelled;
             debug_trace.logf("core", "trace job could not write the trace err={s}", .{@errorName(err)});
-            return .write_failed;
+            return .{ .write_failed = .of(err) };
         };
         defer self.alloc.free(written.temp_path);
         // A cancel or a close that came while the file was written: it is never published, so a cancelled job
@@ -134,7 +144,7 @@ const Job = struct {
             // Shutdown cancelled the job during the rename: it published nothing.
             if (err == error.Canceled) return .cancelled;
             debug_trace.logf("core", "trace job could not publish the trace err={s}", .{@errorName(err)});
-            return .write_failed;
+            return .{ .write_failed = .of(err) };
         };
         const path = written.final_path;
         const copied = self.steps.clipboard.copy_file(self.alloc, path) catch false;
@@ -428,7 +438,10 @@ test "a trace job says when the trace could not be built or written, and when th
         var state: State = .{};
         defer state.deinit();
         try state.start(alloc, try emptySnapshot(alloc), held.steps());
-        try testing.expectEqual(Outcome.write_failed, (try waitDone(&state)).outcome);
+        // The failure keeps the write's error, so the notice can name its cause.
+        const failed = (try waitDone(&state)).outcome.write_failed;
+        try testing.expectEqual(trace_report.WriteFailure.other, failed.reason);
+        try testing.expectEqualStrings("InjectedWriteFailure", failed.error_name);
         try testing.expectEqual(@as(u32, 0), held.copy_calls.load(.acquire));
     }
     {

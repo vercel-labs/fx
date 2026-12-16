@@ -1235,7 +1235,7 @@ pub const State = struct {
     pub fn hostMenuFilterChanged(self: *State, filter: []const u8) void {
         if (!self.host_menu.active or self.host_menu.screen != .server) return;
         const view = mcp_menu.viewOf(&self.host_menu, self.host_menu_rows, filter, self.host_menu_tools, &.{});
-        mcp_menu.filterChanged(&self.host_menu, view, filter.len > 0);
+        mcp_menu.filterChanged(&self.host_menu, view);
     }
 
     pub fn closeHostMenu(self: *State) void {
@@ -1288,7 +1288,7 @@ pub const State = struct {
             .run => |run| {
                 // A confirmed Remove went back to the list already.
                 if (self.host_menu.screen == .list) self.stopMenuTools();
-                try self.startVerbs(home, workspace_root, &.{ run.choice.verb(), run.server }, .warnings_only);
+                try self.startVerbs(home, workspace_root, run.command.words(), .warnings_only);
                 // The status follows sooner than the next refresh would show it.
                 self.host_menu_at_ms = 0;
             },

@@ -26,7 +26,9 @@ pub const Metrics = struct {
     ansi_bytes: usize = 0,
     full_redraws: usize = 0,
     debounced_resizes: usize = 0,
+    /// Footer rows the screen wrote: every footer row of a full repaint, and each one a frame changed.
     footer_line_updates: usize = 0,
+    /// Pieces of replies the screen got in this process: text, tables, code blocks, and rules.
     stream_chunks: usize = 0,
 };
 
@@ -481,6 +483,7 @@ pub const StreamState = struct {
     active: bool = false,
     phase: TurnPhase = .working,
     phase_step_id: u64 = 0,
+    /// The pieces this reply streamed to the screen: text, tables, code blocks, rules, and tool activities.
     chunks: usize = 0,
     read_count: usize = 0,
     list_count: usize = 0,
@@ -3230,6 +3233,9 @@ pub const ModelCompletion = struct {
     /// The provider's own reason for `finish_reason`, for notices and traces.
     finish_reason_raw: ProviderFinishRaw = .{},
     usage: Usage = .{},
+    /// What the reply says the request cost. Only AI Gateway's stream
+    /// decoder sets it (`src/gateway/gateway_charge.zig`).
+    price: session_usage.Price = .unavailable,
 };
 
 pub fn validGatewayGenerationId(id: []const u8) bool {

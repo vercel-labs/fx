@@ -137,6 +137,7 @@ const js_host_workspace = @import("core/hosts/js_host_workspace.zig");
 const host_target = @import("core/hosts/target.zig");
 const native_host = @import("core/hosts/native.zig");
 const debug_trace = @import("core/shared/debug_trace.zig");
+const loop_trace = @import("core/shared/loop_trace.zig");
 const display_width = @import("core/shared/display_width.zig");
 const file_index_mod = @import("core/workspace/file_index.zig");
 const mcp_host = @import("core/mcp_host/host.zig");
@@ -144,6 +145,7 @@ const mcp_access_policy = @import("core/mcp/access_policy.zig");
 const app_mcp_runtime = @import("core/app/app_mcp_runtime.zig");
 const app_hook_job_runtime = @import("core/app/app_hook_job_runtime.zig");
 const app_trace_job_runtime = @import("core/app/app_trace_job_runtime.zig");
+const app_host_calls = @import("core/app/app_host_calls.zig");
 const app_composer_clipboard = @import("core/app/composer_clipboard.zig");
 const status_note = @import("core/output/status_note.zig");
 const app_folder_trust_runtime = @import("core/app/app_folder_trust_runtime.zig");
@@ -814,6 +816,8 @@ const App = struct {
     /// The loop pass whose drain budget every agent's tick shares, while
     /// `tickAgentsInOnePass` runs; outside it each tick has its own budget.
     drain_pass: ?app_worker_runtime.DrainPass = null,
+    /// What each worker event kind recently cost a drain (`app_worker_runtime.EventCosts`).
+    drain_costs: app_worker_runtime.EventCosts = .{},
     drain_pass_count: u64 = 0,
     /// Every agent the app runs besides the first instance: the other
     /// instances, in launch order, and the subagents, in the order they
@@ -883,6 +887,9 @@ const App = struct {
     /// The `/trace` job: git, `ps`, the file write, and the clipboard copy, off the UI thread
     /// (app_trace_job_runtime.zig).
     trace_job: app_trace_job_runtime.State = .{},
+    /// The browser opens and `/copy` that run off the input loop
+    /// (app_host_calls.zig).
+    host_calls: app_host_calls.State = .{},
     /// The copy of the composer's selection, for Cmd+C and Cmd+X, off the
     /// input loop (composer_clipboard.zig).
     composer_clipboard: app_composer_clipboard.State = .{},
@@ -1663,6 +1670,9 @@ const App = struct {
         // child below, and the close latch holds its write.
         shutdown_trace.begin("trace_job_wait");
         self.trace_job.leaveForExit(handover_ms);
+        // A browser open or a copy that ended is freed; one still running is
+        // left, and its child stops with every other below.
+        self.host_calls.leaveForExit(handover_ms);
         // A copy of the composer's selection that ended is freed; one still
         // running is left, and its child stops with every other below.
         self.composer_clipboard.leaveForExit(handover_ms);
@@ -1830,6 +1840,11 @@ const App = struct {
         self.hook_job.deinit();
         shutdown_trace.begin("trace_job_join");
         self.trace_job.deinit();
+        // Only the browser terminal, which has no threads, so each call ran
+        // inside its `begin`, and tests, whose calls start no child, reach
+        // this cancel. A native fx ends through `shutdownForProcessExit`,
+        // which leaves a call still running at the handover.
+        self.host_calls.deinit();
         self.composer_clipboard.deinit();
         shutdown_trace.begin("folder_trust_stop");
         self.folder_trust.deinit();
@@ -2208,6 +2223,10 @@ const App = struct {
             model_loading or
             mcp_loading or
             session_loading or
+            // A browser open, a copy, or a clipboard read shows its result
+            // as soon as it ends.
+            self.host_calls.running() or
+            self.clipboard_read.running() or
             // A copy of the composer's selection lands as soon as it ends.
             self.composer_clipboard.running();
     }
@@ -3690,7 +3709,7 @@ const App = struct {
     /// after a bounded wait for the catalog (`model_cache_runtime.launch_effort_catalog_wait_ms`).
     pub fn resolveModelCapabilitiesForLaunchEffort(self: *App, agent: *agents.Agent, model: []const u8) model_capabilities.ResolveError!model_capabilities.CatalogRead {
         const catalog_read = launchEffortReadsCatalog(self, agent) and
-            try self.model_cache.waitForLaunchEffort(&agent.worker.worker_cancel_requested, model_cache_runtime.launch_effort_catalog_wait_ms);
+            try self.model_cache.waitForLaunchEffort(model, &agent.worker.worker_cancel_requested, model_cache_runtime.launch_effort_catalog_wait_ms);
         return .{ .capabilities = self.resolvedModelCapabilitiesOf(agent, model), .catalog_read = catalog_read };
     }
 
@@ -4666,6 +4685,9 @@ const App = struct {
         try app_commands.Handlers(App).collectHookVerbFacts(self);
         try app_commands.Handlers(App).collectFolderTrustFacts(self);
         try app_commands.Handlers(App).collectTraceFacts(self);
+        try app_commands.Handlers(App).collectFeedbackFacts(self);
+        try app_commands.Handlers(App).collectCopyFacts(self);
+        AuthAppRuntime.collectSignInBrowserFacts(self);
         if (self.launch_completion.refresh(self.alloc, self.input_runtime.edit_state.input.items, io_mod.homeDir(), self.workspace_root, self.instances.seed.launchDefaults())) {
             RenderAppRuntime.requestActiveSurfaceFrame(self, .footer);
         }
@@ -4750,11 +4772,14 @@ const App = struct {
         }
         // The tasks a closed agent left running, once they ended, and their stores.
         session_persistence.reapHandedOffTasks();
+        const page = loop_trace.span(.page);
         try self.shell.prewarmFullTranscriptPage(
             self.fullTranscriptSidecarCapability(self.screenAgent()),
             self.fullTranscriptDiffResolver(),
         );
-        if (try self.shell.pollFullTranscriptPageLoad()) {
+        const page_loaded = try self.shell.pollFullTranscriptPageLoad();
+        page.end();
+        if (page_loaded) {
             RenderAppRuntime.requestActiveSurfaceFrame(self, .modal);
         }
         if (!self.shell.fullTranscriptActive() and
@@ -4808,7 +4833,9 @@ const App = struct {
         if (comptime !host_target.is_wasm) {
             if (self.monitor_enabled) MonitorAppRuntime.tick(self);
         }
+        const drain = loop_trace.span(.drain);
         try self.tickAgentsInOnePass(app_worker_runtime.interactive_drain_budget_ns);
+        drain.end();
         AgentsAppRuntime.noteFinishedTurns(self);
         self.releaseHeldNotifications();
         AgentsAppRuntime.settleChildRuns(self);
@@ -8935,6 +8962,7 @@ test {
     _ = @import("ui/transcript/painter.zig");
     _ = @import("core/agent/worker_runtime.zig");
     _ = @import("gateway/client.zig");
+    _ = @import("gateway/gateway_charge.zig");
     _ = @import("gateway/host_stream_provider.zig");
     _ = @import("core/shared/open_job.zig");
     _ = @import("gateway/vercel_failure_diagnostics.zig");
@@ -9818,18 +9846,58 @@ test "closing the agent that asked makes its clipboard read finish without it" {
     try std.testing.expect(owned.requester == null);
 }
 
-/// Gives `agent` a prompt that passed its credential check and waits, as one waiting for its skill refresh does.
-/// Stands in for an agent's worker busy with another turn until `done` is
-/// set, so work an admission queues for the agent starts no thread of its
-/// own and stays queued. A test spawns it as the agent's worker thread.
+/// Stands in for an agent's worker busy with another turn until it is let
+/// go, so work an admission queues for the agent starts no thread of its own
+/// and stays queued. `deinit` joins the thread when no close did, so a test
+/// that fails before its close never leaves the thread running on the
+/// test's stack (R3.9).
 const BusyTestWorker = struct {
     done: std.Io.Event = .unset,
+    /// The agent whose worker thread this is, until a close joins it and frees the agent.
+    agent: ?*agents.Agent = null,
+
+    fn start(self: *BusyTestWorker, agent: *agents.Agent) !void {
+        agent.worker_thread = try std.Thread.spawn(.{}, run, .{self});
+        self.agent = agent;
+    }
 
     fn run(self: *BusyTestWorker) void {
         self.done.waitUncancelable(io_mod.getIo());
     }
+
+    /// Lets the worker end, then closes `child`, which joins the thread.
+    fn closeInstance(self: *BusyTestWorker, app: *App, child: *app_agents_runtime.ChildAgent) !void {
+        self.done.set(io_mod.getIo());
+        try App.AgentsAppRuntime.closeInstance(app, child);
+        self.agent = null;
+    }
+
+    fn deinit(self: *BusyTestWorker) void {
+        self.done.set(io_mod.getIo());
+        const agent = self.agent orelse return;
+        const thread = agent.worker_thread orelse return;
+        thread.join();
+        agent.worker_thread = null;
+    }
 };
 
+test "a test that fails before its close still joins its busy worker" {
+    const alloc = std.testing.allocator;
+    var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(io_mod.getIo());
+    var app = closingAppForTest(alloc, sink);
+    defer deinitClosingApp(&app);
+    const second = try addTestInstanceAgent(&app, "second");
+    {
+        var busy: BusyTestWorker = .{};
+        try busy.start(&second.agent);
+        defer busy.deinit();
+        // The test fails here, before its close, and `busy` leaves scope.
+    }
+    try std.testing.expect(second.agent.worker_thread == null);
+}
+
+/// Gives `agent` a prompt that passed its credential check and waits, as one waiting for its skill refresh does.
 fn giveTestAdmittedPrompt(alloc: Allocator, agent: *agents.Agent, turn_id: u64) !void {
     agent.submission.pending = .{
         .draft = .{ .turn_id = turn_id, .prompt = try alloc.dupe(u8, "the waiting prompt"), .images = &.{}, .skill_display_spans = &.{} },
@@ -10281,16 +10349,15 @@ test "a close does not count the prompts the off-screen pass already queued as n
     try giveTestAdmittedPrompt(alloc, &second.agent, 1);
     try second.agent.submission.held.append(alloc, .{ .turn_id = 2, .prompt = try alloc.dupe(u8, "held"), .images = &.{}, .skill_display_spans = &.{} });
     var busy: BusyTestWorker = .{};
-    second.agent.worker_thread = try std.Thread.spawn(.{}, BusyTestWorker.run, .{&busy});
-    defer busy.done.set(io_mod.getIo());
+    try busy.start(&second.agent);
+    defer busy.deinit();
 
     try App.AgentsAppRuntime.visitHiddenWaitingPrompts(&app, {}, App.collectHiddenPendingSubmissionInContext);
     try std.testing.expectEqual(input_submit_runtime.PendingPhase.queued, second.agent.submission.pending.?.phase);
     try std.testing.expectEqual(@as(usize, 0), second.agent.submission.held.items.len);
     try std.testing.expectEqual(@as(usize, 2), second.agent.worker.queued_prompts.items.len);
 
-    busy.done.set(io_mod.getIo());
-    try App.AgentsAppRuntime.closeInstance(&app, second);
+    try busy.closeInstance(&app, second);
 
     // The worker had both prompts, so neither is one that had not started, and the close says it had them queued.
     const transcript = try joinedLines(alloc, app.shell.notebook.transcript.items);
@@ -10839,15 +10906,14 @@ test "closing an instance counts the queued prompts whose accepted-input write f
     try giveTestAdmittedPrompt(alloc, &second.agent, 1);
     try second.agent.submission.held.append(alloc, .{ .turn_id = 2, .prompt = try alloc.dupe(u8, "held"), .images = &.{}, .skill_display_spans = &.{} });
     var busy: BusyTestWorker = .{};
-    second.agent.worker_thread = try std.Thread.spawn(.{}, BusyTestWorker.run, .{&busy});
-    defer busy.done.set(io_mod.getIo());
+    try busy.start(&second.agent);
+    defer busy.deinit();
 
     try App.AgentsAppRuntime.visitHiddenWaitingPrompts(&app, {}, App.collectHiddenPendingSubmissionInContext);
     try std.testing.expectEqual(@as(usize, 2), second.agent.worker.queued_prompts.items.len);
     for (second.agent.worker.queued_prompts.items) |queued| try std.testing.expectEqual(@as(?u64, null), queued.input_id);
 
-    busy.done.set(io_mod.getIo());
-    try App.AgentsAppRuntime.closeInstance(&app, second);
+    try busy.closeInstance(&app, second);
 
     const transcript = try joinedLines(alloc, app.shell.notebook.transcript.items);
     defer alloc.free(transcript);

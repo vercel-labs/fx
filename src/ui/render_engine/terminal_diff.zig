@@ -1,6 +1,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const debug_trace = @import("../../core/shared/debug_trace.zig");
+const loop_trace = @import("../../core/shared/loop_trace.zig");
 const io_mod = @import("../../core/shared/io.zig");
 const types = @import("../../core/shared/types.zig");
 const ui_terminal = @import("../terminal/terminal.zig");
@@ -550,8 +551,10 @@ pub fn failNextShadowFeedForTest() void {
 }
 
 pub fn flushFrame(input: FrameCommitInput) !FrameCommitResult {
+    const validate = loop_trace.span(.validate);
     try input.surface.plan.validate();
     try input.surface.validate();
+    validate.end();
 
     const alloc = input.surface.alloc;
     var target = try input.surface.copyToTargetGrid(alloc);
@@ -757,7 +760,13 @@ pub fn flushFrame(input: FrameCommitInput) !FrameCommitResult {
         movement.scroll_rows.expected_scroll_rows,
     );
     switch (effective_sink_result) {
-        .complete => {},
+        .complete => input.metrics.footer_line_updates += footerRowsWritten(
+            previous_for_diff,
+            target,
+            input.surface.plan.footer_band,
+            repaint_window,
+            full_repaint,
+        ),
         .partial => |partial| {
             debug_trace.logf(
                 "frame_commit",
@@ -2469,6 +2478,39 @@ fn countChangedCells(prev: vt_emulator.Grid, target: vt_emulator.Grid, repaint_w
         }
     }
     return changed;
+}
+
+/// The footer rows a frame writes (`types.Metrics.footer_line_updates`): on a full repaint every row of the footer
+/// band, and otherwise each footer row in the repaint window whose cells differ from the terminal's.
+fn footerRowsWritten(
+    prev: vt_emulator.Grid,
+    target: vt_emulator.Grid,
+    band: paint_plan.FrameBand,
+    repaint_window: paint_plan.FrameRepaintWindow,
+    full_repaint: bool,
+) usize {
+    if (band.isEmpty()) return 0;
+    const bottom = @min(band.bottom, target.rows);
+    if (band.top > bottom) return 0;
+    if (full_repaint) return bottom - band.top + 1;
+    var rows: usize = 0;
+    for (repaint_window.ranges()) |range| {
+        var row = @max(range.top, band.top);
+        while (row <= @min(range.bottom, bottom)) : (row += 1) {
+            if (rowChanged(prev, target, row)) rows += 1;
+        }
+    }
+    return rows;
+}
+
+fn rowChanged(prev: vt_emulator.Grid, target: vt_emulator.Grid, row: u16) bool {
+    var col: u16 = 1;
+    while (col <= target.cols) : (col += 1) {
+        const p = prev.cellAt(row, col) orelse return true;
+        const n = target.cellAt(row, col) orelse return true;
+        if (!frame_cell_match.gridCellsEqual(prev, p, target, n)) return true;
+    }
+    return false;
 }
 
 fn targetMatches(prev: vt_emulator.Grid, target: vt_emulator.Grid, repaint_window: paint_plan.FrameRepaintWindow) bool {
