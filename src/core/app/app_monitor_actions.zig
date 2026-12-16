@@ -1,16 +1,13 @@
 //! Deferred control-action execution and permission readmission for `/monitor`
-//! menu controls (`change_interval`, `restart`, `resume_*`, and `check_now`).
+//! menu controls (`change_interval`, `restart`, `resume`, and `check_now`).
 
 const std = @import("std");
 const text_utils = @import("../shared/text_utils.zig");
 const command_admission = @import("../permissions/command_admission.zig");
-const command_environment = @import("../execution/command_environment.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const fmt_rt = @import("../shared/fmt_rt.zig");
 const managed_execution = @import("../execution/managed_execution.zig");
 const monitor = @import("../monitor/monitor.zig");
-const sandbox_runner = @import("../runner/runner.zig");
-const shell_snapshot = @import("../terminal/shell_snapshot.zig");
 const tool_admission = @import("../tooling/tool_admission.zig");
 const types = @import("../shared/types.zig");
 const app_agent_runtime = @import("app_agent_runtime.zig");
@@ -19,54 +16,46 @@ const app_session_runtime = @import("app_session_runtime.zig");
 
 const Allocator = std.mem.Allocator;
 
-/// Builds canonical `monitor` tool `action="start"` JSON matching the monitor
-/// tool decoder and `tool_admission.monitorStartReadmissionOutcome`.
-fn buildStartArgsJson(alloc: Allocator, req: monitor.AdmissionRequest) ![]u8 {
+const saved = monitor.saved;
+
+/// A reminder's original bytes, including an omitted label, identify the
+/// saved permission. An edit may change only the requested interval.
+fn buildStartArgsJson(alloc: Allocator, entry: saved.Entry, new_every: ?[]const u8) ![]u8 {
+    if (entry.kind != .reminder) {
+        var start = entry;
+        start.every = new_every orelse entry.every;
+        return saved.buildCommandStartArgsJson(alloc, start);
+    }
     var out: std.Io.Writer.Allocating = .init(alloc);
     errdefer out.deinit();
-    // The saved reminder rule includes the original argument bytes, not the display label.
-    if (req.kind == .reminder) {
-        if (req.start_args_json) |raw| {
-            if (!monitor.saved.startArgsMatchesReminder(alloc, raw, .{
-                .label = req.label,
-                .every = req.current_every,
-                .prompt = req.body,
-            })) return error.InvalidReminder;
-            if (req.action != .change_interval) return alloc.dupe(u8, raw);
-            var original = try std.json.parseFromSlice(std.json.Value, alloc, raw, .{});
-            defer original.deinit();
-            const every = original.value.object.getPtr("every") orelse return error.InvalidReminder;
-            every.* = .{ .string = req.requested_every orelse return error.InvalidReminder };
-            try text_utils.writeJsonCompact(original.value, &out.writer);
-            return out.toOwnedSlice();
-        }
-    }
-    const label_opt: ?[]const u8 = if (req.label.len > 0) req.label else null;
-    const until_opt: ?[]const u8 = if (req.until_pattern) |u| (if (u.len > 0) u else null) else null;
-    const target_every: ?[]const u8 = req.requested_every orelse req.current_every;
-    switch (req.kind) {
-        .stream => std.json.Stringify.value(.{
+    if (entry.start_args_json) |raw| {
+        if (!saved.startArgsMatchesReminder(alloc, raw, entry)) return error.InvalidReminder;
+        const interval = new_every orelse return alloc.dupe(u8, raw);
+        var original = try std.json.parseFromSlice(std.json.Value, alloc, raw, .{});
+        defer original.deinit();
+        const every = original.value.object.getPtr("every") orelse return error.InvalidReminder;
+        every.* = .{ .string = interval };
+        try text_utils.writeJsonCompact(original.value, &out.writer);
+    } else {
+        try std.json.Stringify.value(.{
             .action = "start",
-            .command = req.body,
-            .label = label_opt,
-            .until = until_opt,
-        }, .{ .emit_null_optional_fields = false }, &out.writer) catch return error.OutOfMemory,
-        .scheduled_command => std.json.Stringify.value(.{
-            .action = "start",
-            .command = req.body,
-            .every = target_every,
-            .label = label_opt,
-            .until = until_opt,
-        }, .{ .emit_null_optional_fields = false }, &out.writer) catch return error.OutOfMemory,
-        .reminder => std.json.Stringify.value(.{
-            .action = "start",
-            .every = target_every,
-            .prompt = req.body,
-            .label = label_opt,
-        }, .{ .emit_null_optional_fields = false }, &out.writer) catch return error.OutOfMemory,
+            .every = new_every orelse entry.every,
+            .prompt = entry.prompt,
+            .label = if (entry.label.len > 0) entry.label else null,
+        }, .{ .emit_null_optional_fields = false }, &out.writer);
     }
     return out.toOwnedSlice();
 }
+
+pub const Admission = union(enum) {
+    command: monitor.RunConfigInput,
+    reminder: []const u8,
+    refused: struct { reason: saved.PauseKind, message: []const u8 },
+
+    fn refuse(reason: saved.PauseKind, message: []const u8) Admission {
+        return .{ .refused = .{ .reason = reason, .message = message } };
+    }
+};
 
 /// Maps a non-approved `PermissionOutcome` to a short, specific message pointing
 /// to `/permissions` without raw command/prompt text or bypass recommendations.
@@ -126,7 +115,7 @@ pub fn Runtime(comptime App: type) type {
                         reportOutcome(app, agent, mon_id, msg, true, null);
                         return;
                     }
-                    const ok = MonitorRt.spawnAndAttachScheduledRun(app, agent, registry, mon_id, launch);
+                    const ok = MonitorRt.spawnAndAttachScheduledRun(app, agent, registry, mon_id, launch.command, launch.run_config.toInput());
                     if (ok) debug_trace.logf("monitor", "event=check_now id={f}", .{monitor.traceId(mon_id)});
                     const msg = (if (ok)
                         fmt_rt.allocPrint(app.alloc, "Check started for {s}.", .{mon_id})
@@ -154,78 +143,84 @@ pub fn Runtime(comptime App: type) type {
             }
         }
 
+        /// Controls, recovery and update checks use the same unattended gate.
+        /// The result borrows arena. A saved placement must still match.
+        pub fn admit(app: *App, agent: *AppAgent, arena: Allocator, entry: saved.Entry, new_every: ?[]const u8) Admission {
+            const args = buildStartArgsJson(arena, entry, new_every) catch
+                return Admission.refuse(.uncertain, "Could not prepare monitor request.");
+            const expected: ?tool_admission.ExpectedPlacement = if (entry.placement) |placement| .{
+                .placement = monitor.fromSavedPlacement(placement),
+                .profile = entry.placement_profile,
+            } else null;
+            const outcome = callReadmission(app, agent, arena, .{
+                .id = entry.id,
+                .name = "monitor",
+                .arguments_json = args,
+            }, expected) catch |err| {
+                debug_trace.logf("monitor", "event=readmission_error id={f} err={s}", .{ monitor.traceId(entry.id), @errorName(err) });
+                return Admission.refuse(.permission_required, "Permission check failed. No changes were applied.");
+            };
+            const verdict: saved.AdmissionVerdict = if (outcome.tool_failure != null)
+                .hold_invalid
+            else if (outcome.decision == .policy_denied)
+                .denied
+            else if (outcome.decision.isDenied() or outcome.execution_authority == null)
+                .hold_permission
+            else
+                .allowed;
+            switch (saved.planPostAdmission(verdict)) {
+                .keep_paused => |reason| return Admission.refuse(reason, permissionDenialMessage(outcome)),
+                .restore_active => {},
+            }
+            const mismatch = Admission.refuse(.permission_required, "Permission check did not match this monitor.");
+            const authority = outcome.execution_authority orelse return mismatch;
+            if (entry.kind == .reminder) return if (authority == .ordinary) .{ .reminder = args } else mismatch;
+            if (authority != .run_command) return mismatch;
+            const session_id = if (comptime @hasField(AppAgent, "session_persistence")) Session.activeSessionId(agent) else null;
+            const cfg = monitor.RunConfigInput.fromAuthority(
+                arena,
+                authority.run_command,
+                entry.command,
+                new_every orelse entry.every,
+                if (comptime @hasField(App, "workspace_root")) app.workspace_root else managed_execution.admittedFingerprint(authority.run_command).resolved_cwd,
+                if (comptime @hasField(App, "sandbox_policy")) app.sandbox_policy else null,
+                .{ .session_id = session_id },
+                null,
+            ) catch |err| switch (err) {
+                error.AuthorityMismatch => return mismatch,
+                else => return Admission.refuse(.permission_required, "Sandbox placement changed or is unavailable for this monitor."),
+            };
+            return .{ .command = cfg };
+        }
+
         fn executeAdmissionAction(app: *App, agent: *AppAgent, req: monitor.AdmissionRequest, now_ms: i64) void {
             if (!checkPreconditions(app, agent, req)) return;
-
-            var arena_state = std.heap.ArenaAllocator.init(app.alloc);
-            defer arena_state.deinit();
-            const arena = arena_state.allocator();
-
-            const start_args_json = buildStartArgsJson(arena, req) catch |err| {
-                debug_trace.logf("monitor", "event=control_failed action={s} id={f} err={s}", .{ @tagName(req.action), monitor.traceId(req.monitor_id), @errorName(err) });
-                reportOutcome(app, agent, req.monitor_id, "Could not prepare monitor request.", true, null);
-                return;
-            };
-            const call: types.ToolCall = .{
-                .id = "monitor-control",
-                .name = "monitor",
-                .arguments_json = start_args_json,
-            };
-
-            const outcome = callReadmission(app, agent, arena, call, null) catch |err| {
-                debug_trace.logf("monitor", "event=control_permission_err action={s} id={f} err={s}", .{ @tagName(req.action), monitor.traceId(req.monitor_id), @errorName(err) });
-                reportOutcome(app, agent, req.monitor_id, "Permission check failed. No changes were applied.", true, null);
-                return;
-            };
-
-            if (outcome.decision.isDenied() or outcome.tool_failure != null or outcome.execution_authority == null) {
-                debug_trace.logf("monitor", "event=control_denied action={s} id={f} decision={s}", .{ @tagName(req.action), monitor.traceId(req.monitor_id), @tagName(outcome.decision) });
-                reportOutcome(app, agent, req.monitor_id, permissionDenialMessage(outcome), true, null);
-                return;
+            var storage = std.heap.ArenaAllocator.init(app.alloc);
+            defer storage.deinit();
+            const result = admit(app, agent, storage.allocator(), req.definition(), req.requested_every);
+            if (result == .refused) {
+                debug_trace.logf("monitor", "event=control_denied action={s} id={f} reason={s}", .{ @tagName(req.action), monitor.traceId(req.monitor_id), @tagName(result.refused.reason) });
+                return reportOutcome(app, agent, req.monitor_id, result.refused.message, true, null);
             }
-
-            switch (req.kind) {
-                .reminder => {
-                    switch (outcome.execution_authority.?) {
-                        .ordinary => {},
-                        else => {
-                            debug_trace.logf("monitor", "event=control_denied action={s} id={f} reason=authority_mismatch", .{ @tagName(req.action), monitor.traceId(req.monitor_id) });
-                            reportOutcome(app, agent, req.monitor_id, "Permission check did not grant reminder authority.", true, null);
-                            return;
-                        },
-                    }
-                    commitReminderAction(app, agent, req, start_args_json, now_ms);
+            switch (req.action) {
+                .change_interval => {
+                    const every = req.requested_every orelse return;
+                    const ms = req.requested_every_ms orelse return;
+                    const applied = agent.monitors.applyAdmittedInterval(
+                        req.monitor_id,
+                        every,
+                        ms,
+                        now_ms,
+                        if (result == .command) result.command else null,
+                        if (result == .reminder) result.reminder else null,
+                    ) catch false;
+                    if (!applied) return reportOutcome(app, agent, req.monitor_id, "Could not change interval while monitor is unavailable.", true, null);
+                    debug_trace.logf("monitor", "event=interval_changed id={f} kind={s} every={s}", .{ monitor.traceId(req.monitor_id), @tagName(req.kind), every });
+                    const msg = fmt_rt.allocPrint(app.alloc, "Monitor {s} interval changed to {s}.", .{ req.monitor_id, every }) catch return;
+                    defer app.alloc.free(msg);
+                    reportOutcome(app, agent, req.monitor_id, msg, false, null);
                 },
-                .scheduled_command => {
-                    const target_every = req.requested_every orelse req.current_every orelse {
-                        reportOutcome(app, agent, req.monitor_id, "Schedule interval is missing.", true, null);
-                        return;
-                    };
-                    const cmd_auth = extractCommandAuthority(outcome.execution_authority.?, .scheduled, req.body, target_every) orelse {
-                        debug_trace.logf("monitor", "event=control_denied action={s} id={f} reason=authority_mismatch", .{ @tagName(req.action), monitor.traceId(req.monitor_id) });
-                        reportOutcome(app, agent, req.monitor_id, "Permission check did not match this scheduled monitor.", true, null);
-                        return;
-                    };
-                    const run_cfg = buildFreshRunConfig(app, agent, arena, cmd_auth) orelse {
-                        debug_trace.logf("monitor", "event=control_denied action={s} id={f} reason=sandbox_placement", .{ @tagName(req.action), monitor.traceId(req.monitor_id) });
-                        reportOutcome(app, agent, req.monitor_id, "Sandbox placement changed or is unavailable for this monitor.", true, null);
-                        return;
-                    };
-                    commitScheduledAction(app, agent, req, target_every, run_cfg, now_ms);
-                },
-                .stream => {
-                    const cmd_auth = extractCommandAuthority(outcome.execution_authority.?, .stream, req.body, null) orelse {
-                        debug_trace.logf("monitor", "event=control_denied action={s} id={f} reason=authority_mismatch", .{ @tagName(req.action), monitor.traceId(req.monitor_id) });
-                        reportOutcome(app, agent, req.monitor_id, "Permission check did not match this watch.", true, null);
-                        return;
-                    };
-                    const run_cfg = buildFreshRunConfig(app, agent, arena, cmd_auth) orelse {
-                        debug_trace.logf("monitor", "event=control_denied action={s} id={f} reason=sandbox_placement", .{ @tagName(req.action), monitor.traceId(req.monitor_id) });
-                        reportOutcome(app, agent, req.monitor_id, "Sandbox placement changed or is unavailable for this watch.", true, null);
-                        return;
-                    };
-                    commitStreamAction(app, agent, req, run_cfg);
-                },
+                .@"resume", .restart => startAdmitted(app, agent, req, result, now_ms),
             }
         }
 
@@ -257,14 +252,9 @@ pub fn Runtime(comptime App: type) type {
                         return false;
                     },
                 },
-                .resume_stream => {
-                    if (agent.monitors.canResumeStream(req.monitor_id)) return true;
-                    reportOutcome(app, agent, req.monitor_id, "Watch is no longer paused.", true, null);
-                    return false;
-                },
-                .resume_scheduled, .resume_reminder => {
-                    if (agent.monitors.contains(req.monitor_id)) return true;
-                    reportOutcome(app, agent, req.monitor_id, "Monitor is no longer active.", true, null);
+                .@"resume" => {
+                    if (agent.monitors.canResume(req)) return true;
+                    reportOutcome(app, agent, req.monitor_id, "Monitor changed or is no longer paused.", true, null);
                     return false;
                 },
             }
@@ -286,281 +276,63 @@ pub fn Runtime(comptime App: type) type {
             return tool_admission.monitorReadmissionHold();
         }
 
-        fn extractCommandAuthority(
-            authority: command_admission.ToolExecutionAuthority,
-            expected_kind: command_environment.MonitorKind,
-            expected_command: []const u8,
-            expected_every: ?[]const u8,
-        ) ?command_admission.CommandExecutionAuthority {
-            const cmd_auth = switch (authority) {
-                .run_command => |v| v,
-                else => return null,
-            };
-            const fp = managed_execution.admittedFingerprint(cmd_auth);
-            if (fp.monitor_kind != expected_kind) return null;
-            if (!std.mem.eql(u8, fp.command, expected_command)) return null;
-            if (expected_every) |every| {
-                const fp_every = fp.monitor_every orelse return null;
-                if (!std.mem.eql(u8, fp_every, every)) return null;
+        fn startAdmitted(app: *App, agent: *AppAgent, req: monitor.AdmissionRequest, admission: Admission, now_ms: i64) void {
+            if (!checkPreconditions(app, agent, req)) return;
+            const registry = &agent.monitors;
+            if (comptime !@hasField(AppAgent, "managed_executions")) {
+                if (req.kind == .scheduled_command and req.action == .restart) return reportOutcome(app, agent, req.monitor_id, "Command runner is unavailable.", true, null);
             }
-            return cmd_auth;
-        }
-
-        pub fn buildFreshRunConfig(
-            app: *App,
-            agent: *AppAgent,
-            arena: Allocator,
-            cmd_auth: command_admission.CommandExecutionAuthority,
-        ) ?monitor.RunConfigInput {
-            const fp = managed_execution.admittedFingerprint(cmd_auth);
-            var sandbox_ptr: ?*const sandbox_runner.Launch = null;
-            if (fp.placement != .local) {
-                if (comptime !@hasField(App, "sandbox_policy")) return null;
-                const policy = app.sandbox_policy orelse return null;
-                const workspace = if (comptime @hasField(App, "workspace_root")) app.workspace_root else fp.resolved_cwd;
-                const placed = policy.place(arena, workspace, fp.command, null, null) catch return null;
-                if (!command_admission.keepsPlacement(fp, placed.placement, placed.profile)) return null;
-                if (placed.launch) |launch| {
-                    const dup = arena.create(sandbox_runner.Launch) catch return null;
-                    dup.* = sandbox_runner.duplicateLaunch(launch, arena) catch return null;
-                    sandbox_ptr = dup;
+            var id_buf: [64]u8 = undefined;
+            var definition = req.definition();
+            if (comptime @hasField(App, "workspace_root")) definition.workspace_root = app.workspace_root;
+            const input: monitor.Registry.StartInput = switch (req.kind) {
+                .reminder => .{ .reminder = admission.reminder },
+                .scheduled_command => .{ .scheduled_command = admission.command },
+                .stream => blk: {
+                    if (comptime !@hasField(AppAgent, "managed_executions"))
+                        return reportOutcome(app, agent, req.monitor_id, "Command runner is unavailable.", true, null);
+                    const cfg = admission.command;
+                    definition.workspace_root = definition.workspace_root orelse cfg.cwd;
+                    const fp = managed_execution.admittedFingerprint(cfg.authority);
+                    definition.placement = monitor.toSavedPlacement(fp.placement);
+                    definition.placement_profile = fp.placement_profile;
+                    const exec_id = monitor.launchCommand(&agent.managed_executions, app.alloc, &id_buf, req.body, cfg, .{}) catch |err| {
+                        debug_trace.logf("monitor", "event=control_spawn_failed err={s}", .{@errorName(err)});
+                        return reportOutcome(app, agent, req.monitor_id, "Could not start watch command.", true, null);
+                    };
+                    break :blk .{ .stream = exec_id };
+                },
+            };
+            var attached = false;
+            defer if (comptime @hasField(AppAgent, "managed_executions")) {
+                if (!attached and input == .stream) MonitorRt.stopOneBackground(&agent.managed_executions, registry.alloc, input.stream, "monitor_attach_failed");
+            };
+            if (req.action == .@"resume") {
+                attached = registry.completeResume(req, input, now_ms) catch false;
+                if (!attached) return reportOutcome(app, agent, req.monitor_id, "Monitor changed or is no longer paused.", true, null);
+                debug_trace.logf("monitor", "event=resume id={f} kind={s}", .{ monitor.traceId(req.monitor_id), @tagName(req.kind) });
+                const msg = fmt_rt.allocPrint(app.alloc, "Monitor {s} resumed.", .{req.monitor_id}) catch return;
+                defer app.alloc.free(msg);
+                return reportOutcome(app, agent, req.monitor_id, msg, false, .stop);
+            }
+            const id = registry.start(app.alloc, definition, input, now_ms) catch |err|
+                return reportStartError(app, agent, req.monitor_id, err);
+            defer app.alloc.free(id);
+            attached = true;
+            // A restarted schedule runs now, after saving the same pending
+            // state as an ordinary check. Resume waits for the next tick.
+            if (input == .scheduled_command) {
+                if (comptime @hasField(AppAgent, "managed_executions")) {
+                    if (!MonitorRt.spawnAndAttachScheduledRun(app, agent, registry, id, req.body, input.scheduled_command)) {
+                        _ = registry.remove(id);
+                        return reportOutcome(app, agent, req.monitor_id, "Could not start scheduled monitor command.", true, null);
+                    }
                 }
             }
-            const session_id = if (comptime @hasField(@TypeOf(agent.*), "session_persistence")) Session.activeSessionId(agent) else null;
-            return .{
-                .cwd = fp.resolved_cwd,
-                .environment = fp.environment,
-                .authority = cmd_auth,
-                .sandbox = sandbox_ptr,
-                .identity = .{ .session_id = session_id },
-                .shell_grant_epoch = shell_snapshot.processOwner().approvalEpoch(),
-            };
-        }
-
-        fn commandOrigin(app: *App, cfg: monitor.RunConfigInput) monitor.OriginMeta {
-            const fp = managed_execution.admittedFingerprint(cfg.authority);
-            return .{
-                .workspace_root = if (comptime @hasField(App, "workspace_root")) app.workspace_root else cfg.cwd,
-                .placement = fp.placement,
-                .placement_profile = fp.placement_profile,
-            };
-        }
-
-        fn commitReminderAction(
-            app: *App,
-            agent: *AppAgent,
-            req: monitor.AdmissionRequest,
-            start_args_json: []const u8,
-            now_ms: i64,
-        ) void {
-            const registry = &agent.monitors;
-            switch (req.action) {
-                .change_interval => {
-                    const every = req.requested_every orelse return;
-                    const every_ms = req.requested_every_ms orelse (monitor.schedule.parseEvery(every) catch return);
-                    const applied = registry.applyAdmittedInterval(req.monitor_id, every, every_ms, now_ms, null, start_args_json) catch false;
-                    if (!applied) {
-                        reportOutcome(app, agent, req.monitor_id, "Could not change interval while monitor is unavailable.", true, null);
-                        return;
-                    }
-                    debug_trace.logf("monitor", "event=interval_changed id={f} kind=reminder every={s}", .{ monitor.traceId(req.monitor_id), every });
-                    const msg = fmt_rt.allocPrint(app.alloc, "Monitor {s} interval changed to {s}.", .{ req.monitor_id, every }) catch return;
-                    defer app.alloc.free(msg);
-                    reportOutcome(app, agent, req.monitor_id, msg, false, null);
-                },
-                .resume_reminder => {
-                    const resumed = registry.completeResumeReminder(req.monitor_id, start_args_json, now_ms) catch false;
-                    if (!resumed) {
-                        reportOutcome(app, agent, req.monitor_id, "Reminder is no longer paused.", true, null);
-                        return;
-                    }
-                    debug_trace.logf("monitor", "event=resume id={f} kind=reminder", .{monitor.traceId(req.monitor_id)});
-                    const msg = fmt_rt.allocPrint(app.alloc, "Monitor {s} resumed.", .{req.monitor_id}) catch return;
-                    defer app.alloc.free(msg);
-                    reportOutcome(app, agent, req.monitor_id, msg, false, .stop);
-                },
-                .restart => {
-                    if (!checkPreconditions(app, agent, req)) return;
-                    const every = req.requested_every orelse req.current_every orelse return;
-                    const parsed_ms = req.requested_every_ms orelse (monitor.schedule.parseEvery(every) catch return);
-                    const eff_ms = monitor.effectiveIntervalMs(parsed_ms);
-                    const new_id = registry.addReminderWithMeta(app.alloc, req.label, req.body, every, eff_ms, now_ms +| eff_ms, start_args_json, .{
-                        .workspace_root = if (comptime @hasField(App, "workspace_root")) app.workspace_root else null,
-                        .started_at_ms = now_ms,
-                    }) catch |err| {
-                        reportStartError(app, agent, req.monitor_id, err);
-                        return;
-                    };
-                    defer app.alloc.free(new_id);
-                    debug_trace.logf("monitor", "event=restart id={f} from_id={f} kind=reminder every={s}", .{ monitor.traceId(new_id), monitor.traceId(req.monitor_id), every });
-                    const msg = fmt_rt.allocPrint(app.alloc, "Monitor {s} started.", .{new_id}) catch return;
-                    defer app.alloc.free(msg);
-                    reportOutcome(app, agent, req.monitor_id, msg, false, null);
-                },
-                .resume_stream, .resume_scheduled => {},
-            }
-        }
-
-        fn commitScheduledAction(
-            app: *App,
-            agent: *AppAgent,
-            req: monitor.AdmissionRequest,
-            target_every: []const u8,
-            run_cfg: monitor.RunConfigInput,
-            now_ms: i64,
-        ) void {
-            const registry = &agent.monitors;
-            switch (req.action) {
-                .change_interval => {
-                    const every_ms = req.requested_every_ms orelse (monitor.schedule.parseEvery(target_every) catch return);
-                    const applied = registry.applyAdmittedInterval(req.monitor_id, target_every, every_ms, now_ms, run_cfg, null) catch false;
-                    if (!applied) {
-                        reportOutcome(app, agent, req.monitor_id, "Wait for the active check to finish before changing the interval.", true, null);
-                        return;
-                    }
-                    debug_trace.logf("monitor", "event=interval_changed id={f} kind=scheduled_command every={s}", .{ monitor.traceId(req.monitor_id), target_every });
-                    const msg = fmt_rt.allocPrint(app.alloc, "Monitor {s} interval changed to {s}.", .{ req.monitor_id, target_every }) catch return;
-                    defer app.alloc.free(msg);
-                    reportOutcome(app, agent, req.monitor_id, msg, false, null);
-                },
-                .resume_scheduled => {
-                    const resumed = registry.completeResumeScheduled(req.monitor_id, run_cfg, now_ms) catch false;
-                    if (!resumed) {
-                        reportOutcome(app, agent, req.monitor_id, "Schedule is no longer paused.", true, null);
-                        return;
-                    }
-                    debug_trace.logf("monitor", "event=resume id={f} kind=scheduled_command", .{monitor.traceId(req.monitor_id)});
-                    const msg = fmt_rt.allocPrint(app.alloc, "Monitor {s} resumed.", .{req.monitor_id}) catch return;
-                    defer app.alloc.free(msg);
-                    reportOutcome(app, agent, req.monitor_id, msg, false, .stop);
-                },
-                .restart => {
-                    if (!checkPreconditions(app, agent, req)) return;
-                    if (comptime !@hasField(@TypeOf(agent.*), "managed_executions")) {
-                        reportOutcome(app, agent, req.monitor_id, "Command runner is unavailable.", true, null);
-                        return;
-                    }
-                    const parsed_ms = req.requested_every_ms orelse (monitor.schedule.parseEvery(target_every) catch return);
-                    const eff_ms = monitor.effectiveIntervalMs(parsed_ms);
-                    var exec_id_buf: [64]u8 = undefined;
-                    const exec_id = spawnCommand(app, agent, &exec_id_buf, req.body, run_cfg, monitor.runTimeoutMs()) orelse {
-                        reportOutcome(app, agent, req.monitor_id, "Could not start scheduled monitor command.", true, null);
-                        return;
-                    };
-                    const new_id = registry.addScheduledCommandWithMeta(
-                        app.alloc,
-                        exec_id,
-                        req.label,
-                        req.body,
-                        target_every,
-                        eff_ms,
-                        now_ms +| eff_ms,
-                        req.until_pattern,
-                        run_cfg,
-                        commandOrigin(app, run_cfg),
-                    ) catch |err| {
-                        MonitorRt.stopOneBackground(&agent.managed_executions, registry.alloc, exec_id, "restart_register_failed");
-                        reportStartError(app, agent, req.monitor_id, err);
-                        return;
-                    };
-                    defer app.alloc.free(new_id);
-                    debug_trace.logf("monitor", "event=restart id={f} from_id={f} kind=scheduled_command every={s}", .{ monitor.traceId(new_id), monitor.traceId(req.monitor_id), target_every });
-                    const msg = fmt_rt.allocPrint(app.alloc, "Monitor {s} started.", .{new_id}) catch return;
-                    defer app.alloc.free(msg);
-                    reportOutcome(app, agent, req.monitor_id, msg, false, null);
-                },
-                .resume_stream, .resume_reminder => {},
-            }
-        }
-
-        fn commitStreamAction(
-            app: *App,
-            agent: *AppAgent,
-            req: monitor.AdmissionRequest,
-            run_cfg: monitor.RunConfigInput,
-        ) void {
-            if (comptime !@hasField(@TypeOf(agent.*), "managed_executions")) {
-                reportOutcome(app, agent, req.monitor_id, "Command runner is unavailable.", true, null);
-                return;
-            }
-            const registry = &agent.monitors;
-            switch (req.action) {
-                .resume_stream => {
-                    if (!registry.canResumeStream(req.monitor_id)) {
-                        reportOutcome(app, agent, req.monitor_id, "Watch is no longer paused.", true, null);
-                        return;
-                    }
-                    var exec_id_buf: [64]u8 = undefined;
-                    const exec_id = spawnCommand(app, agent, &exec_id_buf, req.body, run_cfg, null) orelse {
-                        reportOutcome(app, agent, req.monitor_id, "Could not start watch command.", true, null);
-                        return;
-                    };
-                    const attached = registry.completeResumeStream(req.monitor_id, exec_id) catch false;
-                    if (!attached) {
-                        MonitorRt.stopOneBackground(&agent.managed_executions, registry.alloc, exec_id, "resume_stream_race");
-                        reportOutcome(app, agent, req.monitor_id, "Watch is no longer paused.", true, null);
-                        return;
-                    }
-                    debug_trace.logf("monitor", "event=resume id={f} kind=stream", .{monitor.traceId(req.monitor_id)});
-                    const msg = fmt_rt.allocPrint(app.alloc, "Monitor {s} resumed.", .{req.monitor_id}) catch return;
-                    defer app.alloc.free(msg);
-                    reportOutcome(app, agent, req.monitor_id, msg, false, .stop);
-                },
-                .restart => {
-                    if (!checkPreconditions(app, agent, req)) return;
-                    var exec_id_buf: [64]u8 = undefined;
-                    const exec_id = spawnCommand(app, agent, &exec_id_buf, req.body, run_cfg, null) orelse {
-                        reportOutcome(app, agent, req.monitor_id, "Could not start watch command.", true, null);
-                        return;
-                    };
-                    const new_id = registry.addWithMeta(app.alloc, exec_id, req.label, req.body, req.until_pattern, commandOrigin(app, run_cfg)) catch |err| {
-                        MonitorRt.stopOneBackground(&agent.managed_executions, registry.alloc, exec_id, "restart_register_failed");
-                        reportStartError(app, agent, req.monitor_id, err);
-                        return;
-                    };
-                    defer app.alloc.free(new_id);
-                    debug_trace.logf("monitor", "event=restart id={f} from_id={f} kind=stream", .{ monitor.traceId(new_id), monitor.traceId(req.monitor_id) });
-                    const msg = fmt_rt.allocPrint(app.alloc, "Monitor {s} started.", .{new_id}) catch return;
-                    defer app.alloc.free(msg);
-                    reportOutcome(app, agent, req.monitor_id, msg, false, null);
-                },
-                .change_interval, .resume_scheduled, .resume_reminder => {},
-            }
-        }
-
-        fn spawnCommand(
-            app: *App,
-            agent: *AppAgent,
-            exec_id_buf: *[64]u8,
-            command: []const u8,
-            run_cfg: monitor.RunConfigInput,
-            timeout_ms: ?usize,
-        ) ?[]const u8 {
-            const runtime = &agent.managed_executions;
-            const exec_id = runtime.generatedId(exec_id_buf) catch |err| {
-                debug_trace.logf("monitor", "event=control_spawn_failed err={s}", .{@errorName(err)});
-                return null;
-            };
-            var prepared = runtime.startCaptured(app.alloc, .{
-                .execution_id = exec_id,
-                .command = command,
-                .cwd = run_cfg.cwd,
-                .environment = run_cfg.environment,
-                .authority = run_cfg.authority,
-                .sandbox = run_cfg.sandbox,
-                .identity = run_cfg.identity,
-                .max_output_bytes = monitor.max_unread_output_bytes,
-                .timeout_ms = timeout_ms,
-                .command_artifact_dir = run_cfg.command_artifact_dir,
-                .yield_time_ms = 0,
-            }) catch |err| {
-                debug_trace.logf("monitor", "event=control_spawn_failed err={s}", .{@errorName(err)});
-                return null;
-            };
-            defer prepared.deinit(app.alloc);
-            runtime.cancelDelivery(exec_id, prepared.reservation_id) catch |err|
-                debug_trace.logf("monitor", "event=cancel_failed exec_id={f} err={s}", .{ monitor.traceId(exec_id), @errorName(err) });
-            return exec_id;
+            debug_trace.logf("monitor", "event=restart id={f} from_id={f} kind={s}", .{ monitor.traceId(id), monitor.traceId(req.monitor_id), @tagName(req.kind) });
+            const msg = fmt_rt.allocPrint(app.alloc, "Monitor {s} started.", .{id}) catch return;
+            defer app.alloc.free(msg);
+            reportOutcome(app, agent, req.monitor_id, msg, false, null);
         }
 
         fn reportCapacityReached(app: *App, agent: *AppAgent, mon_id: []const u8) void {
@@ -572,6 +344,7 @@ pub fn Runtime(comptime App: type) type {
         fn reportStartError(app: *App, agent: *AppAgent, mon_id: []const u8, err: monitor.Registry.AddError) void {
             switch (err) {
                 error.TooManyMonitors => reportCapacityReached(app, agent, mon_id),
+                error.InvalidSchedule => reportOutcome(app, agent, mon_id, "Monitor interval is invalid.", true, null),
                 error.InvalidUntil, error.UntilTooLong => reportOutcome(app, agent, mon_id, "Monitor stop pattern is invalid.", true, null),
                 error.OutOfMemory => reportOutcome(app, agent, mon_id, "Out of memory starting monitor.", true, null),
             }
@@ -706,7 +479,7 @@ test "monitor controls: buildStartArgsJson emits canonical JSON and permissionDe
         .requested_every_ms = 600_000,
         .until_pattern = @constCast("^DONE$"),
     };
-    const sched_json = try buildStartArgsJson(alloc, sched_req);
+    const sched_json = try buildStartArgsJson(alloc, sched_req.definition(), sched_req.requested_every);
     defer alloc.free(sched_json);
     try std.testing.expect(std.mem.find(u8, sched_json, "\"action\":\"start\"") != null);
     try std.testing.expect(std.mem.find(u8, sched_json, "\"every\":\"10m\"") != null);
@@ -722,6 +495,32 @@ test "monitor controls: buildStartArgsJson emits canonical JSON and permissionDe
         try std.testing.expect(std.mem.find(u8, msg, "full-access") == null);
         try std.testing.expect(std.mem.find(u8, msg, "SECRET_99") == null);
     }
+}
+
+test "monitor controls: a queued resume only applies to the exact paused definition" {
+    const alloc = std.testing.allocator;
+    var app = ActionTestApp.init(alloc);
+    defer app.deinit();
+    const registry = &app.main_agent.monitors;
+    const id = try registry.addReminder(alloc, "daily", "Check PRs", "1d", 86_400_000, 900_000, null);
+    defer alloc.free(id);
+    try std.testing.expectEqual(monitor.PauseResult.paused, try registry.pause(alloc, id));
+    const request = try registry.requestResume(alloc, id);
+    defer request.deinit(alloc);
+    try std.testing.expect(try registry.enqueueDeferredAction(.{ .admission = request.needs_admission }));
+    const changed =
+        \\{"action":"start","prompt":"Check PRs","every":"2h"}
+    ;
+    try std.testing.expect(try registry.applyAdmittedInterval(id, "2h", 7_200_000, 0, null, changed));
+    Runtime(ActionTestApp).drainPending(&app, &app.main_agent, 1000);
+    const rows = try registry.snapshotMenuRows(alloc, null, null);
+    defer {
+        for (rows) |row| row.deinit(alloc);
+        alloc.free(rows);
+    }
+    try std.testing.expectEqual(monitor.Status.paused, rows[0].status);
+    try std.testing.expectEqualStrings("2h", rows[0].every.?);
+    try std.testing.expectEqual(0, app.readmission_calls);
 }
 
 test "monitor controls: deferred owner-tick readmission commits controls, preserves state on denial/error, and blocks restart at capacity or inflight interval change without launch" {

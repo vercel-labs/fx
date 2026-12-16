@@ -19,6 +19,7 @@ const command_environment = @import("../execution/command_environment.zig");
 const managed_execution = @import("../execution/managed_execution.zig");
 const regex = @import("../regex/regex.zig");
 const sandbox_runner = @import("../runner/runner.zig");
+const shell_snapshot = @import("../terminal/shell_snapshot.zig");
 
 const event_mod = @import("event.zig");
 const schedule_mod = @import("schedule.zig");
@@ -66,15 +67,6 @@ pub const stop_save_max_attempts: u8 = 3;
 
 /// Bounded periodic background save retries per registry version.
 pub const periodic_save_max_retries: u8 = 5;
-
-/// Origin metadata captured at start time and preserved in v2 snapshots.
-pub const OriginMeta = struct {
-    started_at_ms: i64 = 0,
-    workspace_root: ?[]const u8 = null,
-    placement: ?command_environment.Placement = null,
-    placement_profile: ?[]const u8 = null,
-    pending_launch: bool = false,
-};
 
 /// Active backing execution info captured before clean shutdown.
 pub const ActiveExec = struct {
@@ -186,9 +178,7 @@ pub const StopReason = saved.StopReason;
 const EndedItem = saved.EndedItem;
 
 pub const AdmissionAction = enum {
-    resume_stream,
-    resume_scheduled,
-    resume_reminder,
+    @"resume",
     restart,
     change_interval,
 };
@@ -228,15 +218,34 @@ pub const DeferredAction = union(enum) {
 /// Caller owns all slices and frees with `deinit(alloc)`.
 pub const AdmissionRequest = struct {
     action: AdmissionAction,
-    monitor_id: []u8,
+    monitor_id: []const u8,
     kind: SourceKind,
-    label: []u8,
-    body: []u8,
-    start_args_json: ?[]u8 = null,
-    current_every: ?[]u8 = null,
-    requested_every: ?[]u8 = null,
+    label: []const u8,
+    body: []const u8,
+    start_args_json: ?[]const u8 = null,
+    current_every: ?[]const u8 = null,
+    requested_every: ?[]const u8 = null,
     requested_every_ms: ?i64 = null,
-    until_pattern: ?[]u8 = null,
+    until_pattern: ?[]const u8 = null,
+
+    pub fn definition(self: AdmissionRequest) saved.Entry {
+        return .{
+            .id = self.monitor_id,
+            .kind = self.kind,
+            .label = self.label,
+            .command = if (self.kind == .reminder) "" else self.body,
+            .prompt = if (self.kind == .reminder) self.body else null,
+            .every = self.current_every,
+            .until = self.until_pattern,
+            .start_args_json = self.start_args_json,
+        };
+    }
+
+    fn matches(self: AdmissionRequest, other: AdmissionRequest) bool {
+        return self.kind == other.kind and std.mem.eql(u8, self.body, other.body) and
+            std.mem.eql(u8, self.label, other.label) and optionalSliceEql(self.current_every, other.current_every) and
+            optionalSliceEql(self.until_pattern, other.until_pattern) and optionalSliceEql(self.start_args_json, other.start_args_json);
+    }
 
     pub fn deinit(self: AdmissionRequest, alloc: Allocator) void {
         alloc.free(self.monitor_id);
@@ -407,7 +416,137 @@ pub const RunConfigInput = struct {
     identity: child_env.Identity = .{},
     command_artifact_dir: ?[]const u8 = null,
     shell_grant_epoch: u64 = 0,
+    /// Only the authority for this command and cadence may supply a runner.
+    /// The returned configuration borrows the caller's arena and authority.
+    pub fn fromAuthority(
+        arena: Allocator,
+        authority: command_admission.CommandExecutionAuthority,
+        command: []const u8,
+        every: ?[]const u8,
+        workspace: []const u8,
+        policy: ?*const sandbox_runner.Policy,
+        identity: child_env.Identity,
+        artifact_dir: ?[]const u8,
+    ) !RunConfigInput {
+        const fp = managed_execution.admittedFingerprint(authority);
+        const kind: command_environment.MonitorKind = if (every == null) .stream else .scheduled;
+        if (fp.monitor_kind != kind or !std.mem.eql(u8, fp.command, command) or
+            !optionalSliceEql(fp.monitor_every, every)) return error.AuthorityMismatch;
+
+        var sandbox: ?*const sandbox_runner.Launch = null;
+        if (fp.placement != .local) {
+            const current = policy orelse return error.MissingPlacement;
+            const placed = try current.place(arena, workspace, command, null, null);
+            if (!command_admission.keepsPlacement(fp, placed.placement, placed.profile)) return error.PlacementChanged;
+            if (placed.launch) |launch| {
+                const owned = try arena.create(sandbox_runner.Launch);
+                owned.* = try sandbox_runner.duplicateLaunch(launch, arena);
+                sandbox = owned;
+            }
+        }
+        return .{
+            .cwd = fp.resolved_cwd,
+            .environment = fp.environment,
+            .authority = authority,
+            .sandbox = sandbox,
+            .identity = identity,
+            .command_artifact_dir = artifact_dir,
+            .shell_grant_epoch = shell_snapshot.processOwner().approvalEpoch(),
+        };
+    }
 };
+
+pub const LaunchOptions = struct {
+    timeout_ms: ?usize = null,
+    replay_capability: @FieldType(managed_execution.StartCapturedInput, "replay_capability") = null,
+    cancel_flag: ?*std.atomic.Value(bool) = null,
+};
+
+/// Generates a fresh execution ID in `exec_id_buf`, starts `command` on
+/// `runtime` with `yield_time_ms = 0`, and cancels the initial delivery
+/// reservation so the monitor loop observes all output from byte 0.
+/// Returns the generated ID slice backed by `exec_id_buf`.
+pub fn launchCommand(
+    runtime: *managed_execution.Runtime,
+    alloc: Allocator,
+    exec_id_buf: []u8,
+    command: []const u8,
+    run_cfg: RunConfigInput,
+    options: LaunchOptions,
+) ![]const u8 {
+    const exec_id = try runtime.generatedId(exec_id_buf);
+    var prepared = try runtime.startCaptured(alloc, .{
+        .execution_id = exec_id,
+        .command = command,
+        .cwd = run_cfg.cwd,
+        .environment = run_cfg.environment,
+        .authority = run_cfg.authority,
+        .sandbox = run_cfg.sandbox,
+        .identity = run_cfg.identity,
+        .max_output_bytes = max_unread_output_bytes,
+        .timeout_ms = options.timeout_ms,
+        .command_artifact_dir = run_cfg.command_artifact_dir,
+        .replay_capability = options.replay_capability,
+        .yield_time_ms = 0,
+        .cancel_flag = options.cancel_flag,
+    });
+    defer prepared.deinit(alloc);
+    runtime.cancelDelivery(exec_id, prepared.reservation_id) catch |err|
+        debug_trace.logf("monitor", "event=cancel_failed exec_id={f} err={s}", .{ traceId(exec_id), @errorName(err) });
+    return exec_id;
+}
+
+test "monitor.launchCommand generates id, preserves byte-0 output via cancelDelivery, and propagates errors" {
+    const builtin = @import("builtin");
+    if (comptime builtin.target.os.tag == .wasi) return;
+    const alloc = std.testing.allocator;
+    var runtime = managed_execution.Runtime.init(alloc);
+    defer runtime.deinit();
+
+    const cmd = "printf 'hello-launch\\n'";
+    const command_ctx: command_admission.CommandContext = .{
+        .command = cmd,
+        .resolved_cwd = "/tmp",
+        .target_os = builtin.target.os.tag,
+        .environment = .legacy,
+        .monitor_kind = .scheduled,
+        .monitor_every = "1m",
+    };
+    const run_cfg: RunConfigInput = .{
+        .cwd = "/tmp",
+        .environment = .legacy,
+        .authority = .{ .shell_allowed = .{
+            .fingerprint = .init(command_ctx),
+            .source = .yolo,
+        } },
+        .identity = .{ .session_id = "sess-launch" },
+    };
+
+    // Tiny ID buffer fails cleanly in generatedId with no execution started.
+    var tiny: [2]u8 = undefined;
+    try std.testing.expectError(error.NoSpaceLeft, launchCommand(&runtime, alloc, &tiny, cmd, run_cfg, .{ .timeout_ms = 5_000 }));
+    try std.testing.expect(!runtime.hasRunningExecution());
+
+    // The same authority cannot start a stream or a different schedule.
+    for ([_]?[]const u8{ null, "5m" }) |every| {
+        try std.testing.expectError(error.AuthorityMismatch, RunConfigInput.fromAuthority(alloc, run_cfg.authority, cmd, every, "/tmp", null, .{}, null));
+    }
+    try std.testing.expectError(error.AuthorityMismatch, RunConfigInput.fromAuthority(alloc, run_cfg.authority, "echo other", "1m", "/tmp", null, .{}, null));
+    try std.testing.expect(!runtime.hasRunningExecution());
+
+    // Successful launch cancels the initial reservation so the next wait reads from byte 0.
+    var exec_id_buf: [64]u8 = undefined;
+    const exec_id = try launchCommand(&runtime, alloc, &exec_id_buf, cmd, run_cfg, .{
+        .timeout_ms = 5_000,
+    });
+    try std.testing.expect(std.mem.startsWith(u8, exec_id, "shell-"));
+
+    var finished = try runtime.wait(alloc, exec_id, 5_000, null);
+    defer finished.deinit(alloc);
+    try runtime.commitDelivery(exec_id, finished.reservation_id);
+    try std.testing.expectEqualStrings("hello-launch\n", finished.snapshot.output_delta);
+    try std.testing.expect(finished.snapshot.state != .running);
+}
 
 /// Owned copy of the `start`-time approval, runner, sandbox, and shell epoch
 /// reused on every subsequent run of a scheduled command monitor.
@@ -927,8 +1066,8 @@ pub const Registry = struct {
     /// on `save_mutex` on the input/render loop (R2.1).
     active_saves: std.atomic.Value(usize) = .init(0),
 
-    pub const AddError = error{ TooManyMonitors, InvalidUntil, UntilTooLong, OutOfMemory };
-    pub const RestoreError = error{ TooManyMonitors, DuplicateId, InvalidId, InvalidSchedule, InvalidUntil, UntilTooLong, EventLimitReached, OutOfMemory };
+    pub const AddError = error{ TooManyMonitors, InvalidSchedule, InvalidUntil, UntilTooLong, OutOfMemory };
+    pub const RestoreError = error{ TooManyMonitors, DuplicateId, InvalidId, InvalidSchedule, InvalidUntil, UntilTooLong, EventLimitReached, MissingRunConfig, UnexpectedRunConfig, OutOfMemory };
 
     pub fn deinit(self: *Registry) void {
         for (self.items.items) |item| freeItem(self.alloc, item);
@@ -970,73 +1109,13 @@ pub const Registry = struct {
         command: []const u8,
         until_pattern: ?[]const u8,
     ) AddError![]u8 {
-        return self.addWithMeta(alloc, exec_id, label, command, until_pattern, .{});
-    }
-
-    pub fn addWithMeta(
-        self: *Registry,
-        alloc: Allocator,
-        exec_id: []const u8,
-        label: []const u8,
-        command: []const u8,
-        until_pattern: ?[]const u8,
-        meta: OriginMeta,
-    ) AddError![]u8 {
-        const io = io_mod.getIo();
-        self.mutex.lockUncancelable(io);
-        defer self.mutex.unlock(io);
-        if (self.items.items.len >= max_monitors) return error.TooManyMonitors;
-
-        const clean_until: ?[]const u8 = if (until_pattern) |pattern|
-            (if (pattern.len > 0) pattern else null)
-        else
-            null;
-        var compiled_until: ?regex.Regex = null;
-        errdefer if (compiled_until) |*re| re.deinit(self.alloc);
-        var owned_until: ?[]u8 = null;
-        errdefer if (owned_until) |pat| self.alloc.free(pat);
-        if (clean_until) |pattern| {
-            compiled_until = regex.compile(self.alloc, pattern) catch |err| switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                error.InvalidPattern => return error.InvalidUntil,
-                error.PatternTooLong => return error.UntilTooLong,
-            };
-            owned_until = try self.alloc.dupe(u8, pattern);
-        }
-
-        const minted_num = if (self.next_id == 0) 1 else self.next_id;
-        const owned_id = try fmt_rt.allocPrint(self.alloc, "mon-{d}", .{minted_num});
-        errdefer self.alloc.free(owned_id);
-        const owned_exec_id = try self.alloc.dupe(u8, exec_id);
-        errdefer self.alloc.free(owned_exec_id);
-        const owned_label = try self.alloc.dupe(u8, label);
-        errdefer self.alloc.free(owned_label);
-        const owned_command = try self.alloc.dupe(u8, command);
-        errdefer self.alloc.free(owned_command);
-        const owned_ws: ?[]u8 = if (meta.workspace_root) |ws| (if (ws.len > 0) try self.alloc.dupe(u8, ws) else null) else null;
-        errdefer if (owned_ws) |ws| self.alloc.free(ws);
-        const owned_profile: ?[]u8 = if (meta.placement_profile) |p| (if (p.len > 0) try self.alloc.dupe(u8, p) else null) else null;
-        errdefer if (owned_profile) |p| self.alloc.free(p);
-        const caller_id = try alloc.dupe(u8, owned_id);
-        errdefer alloc.free(caller_id);
-
-        const started_at = if (meta.started_at_ms > 0) meta.started_at_ms else io_mod.milliTimestamp();
-        try self.items.append(self.alloc, .{
-            .id = owned_id,
-            .exec_id = owned_exec_id,
-            .label = owned_label,
-            .command = owned_command,
-            .until_pattern = owned_until,
-            .until_regex = compiled_until,
-            .started_at_ms = started_at,
-            .workspace_root = owned_ws,
-            .placement = meta.placement,
-            .placement_profile = owned_profile,
+        return self.addItem(alloc, .{
+            .kind = .stream,
+            .label = label,
+            .command = command,
+            .until = until_pattern,
             .in_flight = exec_id.len > 0,
-        });
-        self.next_id = minted_num +| 1;
-        self.version += 1;
-        return caller_id;
+        }, exec_id, 0, null);
     }
 
     /// Registers a scheduled command monitor whose first run (`initial_exec_id`)
@@ -1055,90 +1134,19 @@ pub const Registry = struct {
         until_pattern: ?[]const u8,
         run_config: RunConfigInput,
     ) AddError![]u8 {
-        return self.addScheduledCommandWithMeta(alloc, initial_exec_id, label, command, every_text, every_ms, next_run_ms, until_pattern, run_config, .{});
-    }
-
-    pub fn addScheduledCommandWithMeta(
-        self: *Registry,
-        alloc: Allocator,
-        initial_exec_id: []const u8,
-        label: []const u8,
-        command: []const u8,
-        every_text: []const u8,
-        every_ms: i64,
-        next_run_ms: i64,
-        until_pattern: ?[]const u8,
-        run_config: RunConfigInput,
-        meta: OriginMeta,
-    ) AddError![]u8 {
-        const io = io_mod.getIo();
-        self.mutex.lockUncancelable(io);
-        defer self.mutex.unlock(io);
-        if (self.items.items.len >= max_monitors) return error.TooManyMonitors;
-
-        const clean_until: ?[]const u8 = if (until_pattern) |pattern|
-            (if (pattern.len > 0) pattern else null)
-        else
-            null;
-        var compiled_until: ?regex.Regex = null;
-        errdefer if (compiled_until) |*re| re.deinit(self.alloc);
-        var owned_until: ?[]u8 = null;
-        errdefer if (owned_until) |pat| self.alloc.free(pat);
-        if (clean_until) |pattern| {
-            compiled_until = regex.compile(self.alloc, pattern) catch |err| switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                error.InvalidPattern => return error.InvalidUntil,
-                error.PatternTooLong => return error.UntilTooLong,
-            };
-            owned_until = try self.alloc.dupe(u8, pattern);
-        }
-
-        const minted_num = if (self.next_id == 0) 1 else self.next_id;
-        const owned_id = try fmt_rt.allocPrint(self.alloc, "mon-{d}", .{minted_num});
-        errdefer self.alloc.free(owned_id);
-        const owned_exec_id = try self.alloc.dupe(u8, initial_exec_id);
-        errdefer self.alloc.free(owned_exec_id);
-        const owned_label = try self.alloc.dupe(u8, label);
-        errdefer self.alloc.free(owned_label);
-        const owned_command = try self.alloc.dupe(u8, command);
-        errdefer self.alloc.free(owned_command);
-        const owned_every = try self.alloc.dupe(u8, every_text);
-        errdefer self.alloc.free(owned_every);
-        var stored = try StoredRunConfig.cloneFrom(self.alloc, run_config);
-        errdefer stored.deinit();
         const fp = managed_execution.admittedFingerprint(run_config.authority);
-        const ws_src = meta.workspace_root orelse fp.resolved_cwd;
-        const owned_ws: ?[]u8 = if (ws_src.len > 0) try self.alloc.dupe(u8, ws_src) else null;
-        errdefer if (owned_ws) |ws| self.alloc.free(ws);
-        const placement = meta.placement orelse fp.placement;
-        const prof_src = meta.placement_profile orelse fp.placement_profile;
-        const owned_profile: ?[]u8 = if (prof_src) |p| (if (p.len > 0) try self.alloc.dupe(u8, p) else null) else null;
-        errdefer if (owned_profile) |p| self.alloc.free(p);
-        const caller_id = try alloc.dupe(u8, owned_id);
-        errdefer alloc.free(caller_id);
-
-        const started_at = if (meta.started_at_ms > 0) meta.started_at_ms else io_mod.milliTimestamp();
-        try self.items.append(self.alloc, .{
+        return self.addItem(alloc, .{
             .kind = .scheduled_command,
-            .id = owned_id,
-            .exec_id = owned_exec_id,
-            .label = owned_label,
-            .command = owned_command,
-            .until_pattern = owned_until,
-            .until_regex = compiled_until,
-            .every_text = owned_every,
-            .every_ms = every_ms,
-            .started_at_ms = started_at,
+            .label = label,
+            .command = command,
+            .until = until_pattern,
+            .every = every_text,
             .next_run_ms = next_run_ms,
-            .run_config = stored,
-            .workspace_root = owned_ws,
-            .placement = placement,
-            .placement_profile = owned_profile,
-            .in_flight = initial_exec_id.len > 0 or meta.pending_launch,
-        });
-        self.next_id = minted_num +| 1;
-        self.version += 1;
-        return caller_id;
+            .in_flight = initial_exec_id.len > 0,
+            .workspace_root = fp.resolved_cwd,
+            .placement = toSavedPlacement(fp.placement),
+            .placement_profile = fp.placement_profile,
+        }, initial_exec_id, every_ms, run_config);
     }
 
     /// Registers a recurring reminder (`every` + `prompt`, no command). First
@@ -1154,380 +1162,113 @@ pub const Registry = struct {
         next_run_ms: i64,
         start_args_json: ?[]const u8,
     ) AddError![]u8 {
-        return self.addReminderWithMeta(alloc, label, prompt, every_text, every_ms, next_run_ms, start_args_json, .{});
+        return self.addItem(alloc, .{
+            .kind = .reminder,
+            .label = label,
+            .prompt = prompt,
+            .every = every_text,
+            .next_run_ms = next_run_ms,
+            .start_args_json = start_args_json,
+        }, "", every_ms, null);
     }
 
-    pub fn addReminderWithMeta(
-        self: *Registry,
-        alloc: Allocator,
-        label: []const u8,
-        prompt: []const u8,
-        every_text: []const u8,
-        every_ms: i64,
-        next_run_ms: i64,
-        start_args_json: ?[]const u8,
-        meta: OriginMeta,
-    ) AddError![]u8 {
+    /// Fresh starts and explicit restarts mint a new ID. Only a schedule
+    /// retains its authority for later checks. No restored progress carries over.
+    pub fn start(self: *Registry, alloc: Allocator, definition: saved.Entry, input: StartInput, now_ms: i64) AddError![]u8 {
+        const kind = std.meta.activeTag(input);
+        const interval_ms = if (kind == .stream) 0 else effectiveIntervalMs(
+            schedule_mod.parseEvery(definition.every orelse "") catch return error.InvalidSchedule,
+        );
+        var entry: saved.Entry = .{
+            .kind = kind,
+            .label = definition.label,
+            .command = definition.command,
+            .until = definition.until,
+            .every = definition.every,
+            .prompt = definition.prompt,
+            .started_at_ms = now_ms,
+            .next_run_ms = if (kind == .stream) null else now_ms +| interval_ms,
+            .workspace_root = definition.workspace_root,
+            .placement = definition.placement,
+            .placement_profile = definition.placement_profile,
+            .in_flight = kind != .reminder,
+        };
+        switch (input) {
+            .stream => |exec_id| return self.addItem(alloc, entry, exec_id, 0, null),
+            .reminder => |args| {
+                entry.start_args_json = args;
+                return self.addItem(alloc, entry, "", interval_ms, null);
+            },
+            .scheduled_command => |cfg| {
+                const fp = managed_execution.admittedFingerprint(cfg.authority);
+                entry.workspace_root = entry.workspace_root orelse fp.resolved_cwd;
+                entry.placement = toSavedPlacement(fp.placement);
+                entry.placement_profile = fp.placement_profile;
+                return self.addItem(alloc, entry, "", interval_ms, cfg);
+            },
+        }
+    }
+
+    fn addItem(self: *Registry, alloc: Allocator, definition: saved.Entry, exec_id: []const u8, every_ms: i64, config: ?RunConfigInput) AddError![]u8 {
         const io = io_mod.getIo();
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
         if (self.items.items.len >= max_monitors) return error.TooManyMonitors;
 
         const minted_num = if (self.next_id == 0) 1 else self.next_id;
-        const owned_id = try fmt_rt.allocPrint(self.alloc, "mon-{d}", .{minted_num});
-        errdefer self.alloc.free(owned_id);
-        const owned_exec_id = try self.alloc.dupe(u8, "");
-        errdefer self.alloc.free(owned_exec_id);
-        const owned_label = try self.alloc.dupe(u8, label);
-        errdefer self.alloc.free(owned_label);
-        const owned_command = try self.alloc.dupe(u8, "");
-        errdefer self.alloc.free(owned_command);
-        const owned_every = try self.alloc.dupe(u8, every_text);
-        errdefer self.alloc.free(owned_every);
-        const owned_prompt = try self.alloc.dupe(u8, prompt);
-        errdefer self.alloc.free(owned_prompt);
-        const owned_args: ?[]u8 = if (start_args_json) |raw| try self.alloc.dupe(u8, raw) else null;
-        errdefer if (owned_args) |raw| self.alloc.free(raw);
-        const owned_ws: ?[]u8 = if (meta.workspace_root) |ws| (if (ws.len > 0) try self.alloc.dupe(u8, ws) else null) else null;
-        errdefer if (owned_ws) |ws| self.alloc.free(ws);
-        const caller_id = try alloc.dupe(u8, owned_id);
+        var id_buf: [32]u8 = undefined;
+        const minted_id = std.mem.print(&id_buf, "mon-{d}", .{minted_num}) catch unreachable;
+        var spec = definition;
+        spec.id = minted_id;
+        if (spec.started_at_ms <= 0) spec.started_at_ms = io_mod.milliTimestamp();
+
+        const item = try buildItem(self.alloc, spec, exec_id, every_ms, config, false);
+        errdefer freeItem(self.alloc, item);
+        const caller_id = try alloc.dupe(u8, minted_id);
         errdefer alloc.free(caller_id);
 
-        const started_at = if (meta.started_at_ms > 0) meta.started_at_ms else io_mod.milliTimestamp();
-        try self.items.append(self.alloc, .{
-            .kind = .reminder,
-            .id = owned_id,
-            .exec_id = owned_exec_id,
-            .label = owned_label,
-            .command = owned_command,
-            .every_text = owned_every,
-            .every_ms = every_ms,
-            .started_at_ms = started_at,
-            .next_run_ms = next_run_ms,
-            .prompt = owned_prompt,
-            .start_args_json = owned_args,
-            .workspace_root = owned_ws,
-        });
+        try self.items.append(self.alloc, item);
         self.next_id = minted_num +| 1;
         self.version += 1;
         return caller_id;
     }
 
-    /// Restores a previously saved reminder in place with its original `mon-N`
-    /// ID, start time, due timestamp, and event count without bumping `version`.
-    pub fn restoreReminder(
-        self: *Registry,
-        id: []const u8,
-        label: []const u8,
-        prompt: []const u8,
-        every_text: []const u8,
-        every_ms: i64,
-        started_at_ms: i64,
-        next_run_ms: i64,
-        events_emitted: u32,
-        workspace_root: ?[]const u8,
-        start_args_json: ?[]const u8,
-    ) RestoreError!void {
-        const number = saved.parseMonitorNumber(id) orelse return error.InvalidId;
-        if (every_ms <= 0 or next_run_ms <= 0) return error.InvalidSchedule;
-        if (events_emitted >= max_events) return error.EventLimitReached;
-
-        const io = io_mod.getIo();
-        self.mutex.lockUncancelable(io);
-        defer self.mutex.unlock(io);
-        if (self.items.items.len >= max_monitors) return error.TooManyMonitors;
-        if (self.indexOfLocked(id) != null) return error.DuplicateId;
-
-        var safe_label = try text_utils.encodeTerminalSafeInline(self.alloc, if (label.len > 0) label else prompt, 48);
-        defer safe_label.deinit(self.alloc);
-
-        const owned_id = try self.alloc.dupe(u8, id);
-        errdefer self.alloc.free(owned_id);
-        const owned_exec_id = try self.alloc.dupe(u8, "");
-        errdefer self.alloc.free(owned_exec_id);
-        const owned_label = try self.alloc.dupe(u8, safe_label.bytes);
-        errdefer self.alloc.free(owned_label);
-        const owned_command = try self.alloc.dupe(u8, "");
-        errdefer self.alloc.free(owned_command);
-        const owned_every = try self.alloc.dupe(u8, every_text);
-        errdefer self.alloc.free(owned_every);
-        const owned_prompt = try self.alloc.dupe(u8, prompt);
-        errdefer self.alloc.free(owned_prompt);
-        const owned_args: ?[]u8 = if (start_args_json) |raw| try self.alloc.dupe(u8, raw) else null;
-        errdefer if (owned_args) |raw| self.alloc.free(raw);
-        const owned_ws: ?[]u8 = if (workspace_root) |ws| (if (ws.len > 0) try self.alloc.dupe(u8, ws) else null) else null;
-        errdefer if (owned_ws) |ws| self.alloc.free(ws);
-
-        try self.items.append(self.alloc, .{
-            .kind = .reminder,
-            .id = owned_id,
-            .exec_id = owned_exec_id,
-            .label = owned_label,
-            .command = owned_command,
-            .every_text = owned_every,
-            .every_ms = every_ms,
-            .started_at_ms = started_at_ms,
-            .next_run_ms = next_run_ms,
-            .prompt = owned_prompt,
-            .start_args_json = owned_args,
-            .workspace_root = owned_ws,
-            .events_emitted = events_emitted,
-        });
-        if (number +| 1 > self.next_id) self.next_id = number +| 1;
-        self.menu_revision +%= 1;
-    }
-
-    /// Restores a readmitted scheduled command monitor in place with its
-    /// original ID, start time, next due time, baseline, and fresh run config
-    /// from the permission gate (never constructing authority from disk).
-    pub fn restoreScheduledCommand(
-        self: *Registry,
-        id: []const u8,
-        label: []const u8,
-        command: []const u8,
-        every_text: []const u8,
-        every_ms: i64,
-        started_at_ms: i64,
-        next_run_ms: i64,
-        until_pattern: ?[]const u8,
-        events_emitted: u32,
-        first_run_done: bool,
-        baseline: ?schedule_mod.RunFingerprint,
-        last_hash: ?u64,
-        workspace_root: ?[]const u8,
-        placement: ?command_environment.Placement,
-        placement_profile: ?[]const u8,
-        run_config: RunConfigInput,
-    ) RestoreError!void {
-        const number = saved.parseMonitorNumber(id) orelse return error.InvalidId;
-        if (every_ms <= 0 or next_run_ms <= 0) return error.InvalidSchedule;
-        if (events_emitted >= max_events) return error.EventLimitReached;
-
-        const io = io_mod.getIo();
-        self.mutex.lockUncancelable(io);
-        defer self.mutex.unlock(io);
-        if (self.items.items.len >= max_monitors) return error.TooManyMonitors;
-        if (self.indexOfLocked(id) != null) return error.DuplicateId;
-
-        const clean_until: ?[]const u8 = if (until_pattern) |pattern| (if (pattern.len > 0) pattern else null) else null;
-        var compiled_until: ?regex.Regex = null;
-        errdefer if (compiled_until) |*re| re.deinit(self.alloc);
-        var owned_until: ?[]u8 = null;
-        errdefer if (owned_until) |pat| self.alloc.free(pat);
-        if (clean_until) |pattern| {
-            compiled_until = regex.compile(self.alloc, pattern) catch |err| switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                error.InvalidPattern => return error.InvalidUntil,
-                error.PatternTooLong => return error.UntilTooLong,
-            };
-            owned_until = try self.alloc.dupe(u8, pattern);
-        }
-
-        var safe_label = try text_utils.encodeTerminalSafeInline(self.alloc, if (label.len > 0) label else command, 48);
-        defer safe_label.deinit(self.alloc);
-
-        const owned_id = try self.alloc.dupe(u8, id);
-        errdefer self.alloc.free(owned_id);
-        const owned_exec_id = try self.alloc.dupe(u8, "");
-        errdefer self.alloc.free(owned_exec_id);
-        const owned_label = try self.alloc.dupe(u8, safe_label.bytes);
-        errdefer self.alloc.free(owned_label);
-        const owned_command = try self.alloc.dupe(u8, command);
-        errdefer self.alloc.free(owned_command);
-        const owned_every = try self.alloc.dupe(u8, every_text);
-        errdefer self.alloc.free(owned_every);
-        var stored = try StoredRunConfig.cloneFrom(self.alloc, run_config);
-        errdefer stored.deinit();
-        const owned_ws: ?[]u8 = if (workspace_root) |ws| (if (ws.len > 0) try self.alloc.dupe(u8, ws) else null) else null;
-        errdefer if (owned_ws) |ws| self.alloc.free(ws);
-        const owned_profile: ?[]u8 = if (placement_profile) |p| (if (p.len > 0) try self.alloc.dupe(u8, p) else null) else null;
-        errdefer if (owned_profile) |p| self.alloc.free(p);
-
-        try self.items.append(self.alloc, .{
-            .kind = .scheduled_command,
-            .id = owned_id,
-            .exec_id = owned_exec_id,
-            .label = owned_label,
-            .command = owned_command,
-            .until_pattern = owned_until,
-            .until_regex = compiled_until,
-            .every_text = owned_every,
-            .every_ms = every_ms,
-            .started_at_ms = started_at_ms,
-            .next_run_ms = next_run_ms,
-            .baseline = baseline,
-            .first_run_done = first_run_done,
-            .run_config = stored,
-            .workspace_root = owned_ws,
-            .placement = placement,
-            .placement_profile = owned_profile,
-            .last_hash = last_hash,
-            .events_emitted = events_emitted,
-            .in_flight = false,
-        });
-        if (number +| 1 > self.next_id) self.next_id = number +| 1;
-        self.menu_revision +%= 1;
-    }
-
-    /// Restores a readmitted stream command monitor in place with its original
-    /// ID, start time, `until` regex, event count, and repeat hash.
-    pub fn restoreStream(
-        self: *Registry,
-        id: []const u8,
-        exec_id: []const u8,
-        label: []const u8,
-        command: []const u8,
-        started_at_ms: i64,
-        until_pattern: ?[]const u8,
-        events_emitted: u32,
-        last_hash: ?u64,
-        workspace_root: ?[]const u8,
-        placement: ?command_environment.Placement,
-        placement_profile: ?[]const u8,
-        in_flight: bool,
-    ) RestoreError!void {
-        const number = saved.parseMonitorNumber(id) orelse return error.InvalidId;
-        if (events_emitted >= max_events) return error.EventLimitReached;
-
-        const io = io_mod.getIo();
-        self.mutex.lockUncancelable(io);
-        defer self.mutex.unlock(io);
-        if (self.items.items.len >= max_monitors) return error.TooManyMonitors;
-        if (self.indexOfLocked(id) != null) return error.DuplicateId;
-
-        const clean_until: ?[]const u8 = if (until_pattern) |pattern| (if (pattern.len > 0) pattern else null) else null;
-        var compiled_until: ?regex.Regex = null;
-        errdefer if (compiled_until) |*re| re.deinit(self.alloc);
-        var owned_until: ?[]u8 = null;
-        errdefer if (owned_until) |pat| self.alloc.free(pat);
-        if (clean_until) |pattern| {
-            compiled_until = regex.compile(self.alloc, pattern) catch |err| switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                error.InvalidPattern => return error.InvalidUntil,
-                error.PatternTooLong => return error.UntilTooLong,
-            };
-            owned_until = try self.alloc.dupe(u8, pattern);
-        }
-
-        var safe_label = try text_utils.encodeTerminalSafeInline(self.alloc, if (label.len > 0) label else command, 48);
-        defer safe_label.deinit(self.alloc);
-
-        const owned_id = try self.alloc.dupe(u8, id);
-        errdefer self.alloc.free(owned_id);
-        const owned_exec_id = try self.alloc.dupe(u8, exec_id);
-        errdefer self.alloc.free(owned_exec_id);
-        const owned_label = try self.alloc.dupe(u8, safe_label.bytes);
-        errdefer self.alloc.free(owned_label);
-        const owned_command = try self.alloc.dupe(u8, command);
-        errdefer self.alloc.free(owned_command);
-        const owned_ws: ?[]u8 = if (workspace_root) |ws| (if (ws.len > 0) try self.alloc.dupe(u8, ws) else null) else null;
-        errdefer if (owned_ws) |ws| self.alloc.free(ws);
-        const owned_profile: ?[]u8 = if (placement_profile) |p| (if (p.len > 0) try self.alloc.dupe(u8, p) else null) else null;
-        errdefer if (owned_profile) |p| self.alloc.free(p);
-
-        try self.items.append(self.alloc, .{
-            .kind = .stream,
-            .id = owned_id,
-            .exec_id = owned_exec_id,
-            .label = owned_label,
-            .command = owned_command,
-            .until_pattern = owned_until,
-            .until_regex = compiled_until,
-            .started_at_ms = started_at_ms,
-            .workspace_root = owned_ws,
-            .placement = placement,
-            .placement_profile = owned_profile,
-            .last_hash = last_hash,
-            .events_emitted = events_emitted,
-            .in_flight = in_flight,
-        });
-        if (number +| 1 > self.next_id) self.next_id = number +| 1;
-        if (in_flight) self.version += 1;
-        self.menu_revision +%= 1;
-    }
-
-    /// Restores a valid v2 monitor entry in paused (inactive) state, preserving
-    /// its ID, timings, counts, baseline, workspace, placement, and arguments
-    /// on disk without launching or polling it.
-    pub fn restorePaused(self: *Registry, entry: saved.Entry, reason: []const u8) RestoreError!void {
+    /// Restore the complete entry before publishing it. Streams get their
+    /// execution ID only after the whole session snapshot has been saved.
+    pub fn restoreEntry(self: *Registry, entry: saved.Entry, config: ?RunConfigInput, pause_reason: ?[]const u8) RestoreError!void {
         const number = saved.parseMonitorNumber(entry.id) orelse return error.InvalidId;
-        const kind: SourceKind = switch (entry.kind orelse return error.InvalidId) {
-            .stream => .stream,
-            .scheduled_command => .scheduled_command,
-            .reminder => .reminder,
-        };
+        const kind = entry.kind orelse return error.InvalidId;
         if (entry.events_emitted >= max_events) return error.EventLimitReached;
-
+        const paused = pause_reason != null;
+        if (config != null and (paused or kind != .scheduled_command)) return error.UnexpectedRunConfig;
+        if (!paused and kind == .scheduled_command and config == null) return error.MissingRunConfig;
+        if (!paused and kind != .reminder and entry.command.len == 0) return error.InvalidSchedule;
+        if (!paused and kind == .reminder and (entry.prompt == null or entry.prompt.?.len == 0)) return error.InvalidSchedule;
+        var every_ms: i64 = 0;
+        if (kind != .stream) {
+            const parsed = schedule_mod.parseEvery(entry.every orelse "") catch blk: {
+                if (!paused) return error.InvalidSchedule;
+                break :blk 0;
+            };
+            if (!paused and (entry.next_run_ms orelse 0) <= 0) return error.InvalidSchedule;
+            if (parsed > 0) every_ms = effectiveIntervalMs(parsed);
+        }
         const io = io_mod.getIo();
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
         if (self.items.items.len >= max_monitors) return error.TooManyMonitors;
         if (self.indexOfLocked(entry.id) != null) return error.DuplicateId;
+        var spec = entry;
+        spec.paused = paused;
+        spec.pause_reason = pause_reason;
+        const active_stream = !paused and kind == .stream;
+        spec.in_flight = if (paused) entry.in_flight else active_stream;
+        const item = try buildItem(self.alloc, spec, "", every_ms, config, true);
+        errdefer freeItem(self.alloc, item);
 
-        const default_label = if (entry.command.len > 0) entry.command else (entry.prompt orelse entry.id);
-        var safe_label = try text_utils.encodeTerminalSafeInline(self.alloc, if (entry.label.len > 0) entry.label else default_label, 48);
-        defer safe_label.deinit(self.alloc);
-        var safe_reason = try text_utils.encodeTerminalSafeInline(self.alloc, reason, 256);
-        defer safe_reason.deinit(self.alloc);
-
-        const owned_id = try self.alloc.dupe(u8, entry.id);
-        errdefer self.alloc.free(owned_id);
-        const owned_exec_id = try self.alloc.dupe(u8, "");
-        errdefer self.alloc.free(owned_exec_id);
-        const owned_label = try self.alloc.dupe(u8, safe_label.bytes);
-        errdefer self.alloc.free(owned_label);
-        const owned_command = try self.alloc.dupe(u8, entry.command);
-        errdefer self.alloc.free(owned_command);
-        const owned_until: ?[]u8 = if (entry.until) |u| (if (u.len > 0) try self.alloc.dupe(u8, u) else null) else null;
-        errdefer if (owned_until) |u| self.alloc.free(u);
-        const owned_every: ?[]u8 = if (entry.every) |e| (if (e.len > 0) try self.alloc.dupe(u8, e) else null) else null;
-        errdefer if (owned_every) |e| self.alloc.free(e);
-        const owned_prompt: ?[]u8 = if (entry.prompt) |p| (if (p.len > 0) try self.alloc.dupe(u8, p) else null) else null;
-        errdefer if (owned_prompt) |p| self.alloc.free(p);
-        const owned_args: ?[]u8 = if (entry.start_args_json) |a| (if (a.len > 0) try self.alloc.dupe(u8, a) else null) else null;
-        errdefer if (owned_args) |a| self.alloc.free(a);
-        const owned_ws: ?[]u8 = if (entry.workspace_root) |ws| (if (ws.len > 0) try self.alloc.dupe(u8, ws) else null) else null;
-        errdefer if (owned_ws) |ws| self.alloc.free(ws);
-        const owned_profile: ?[]u8 = if (entry.placement_profile) |p| (if (p.len > 0) try self.alloc.dupe(u8, p) else null) else null;
-        errdefer if (owned_profile) |p| self.alloc.free(p);
-        const owned_reason: ?[]u8 = if (safe_reason.bytes.len > 0) try self.alloc.dupe(u8, safe_reason.bytes) else null;
-        errdefer if (owned_reason) |r| self.alloc.free(r);
-
-        const every_ms: i64 = if (entry.every) |e|
-            (if (schedule_mod.parseEvery(e)) |parsed| effectiveIntervalMs(parsed) else |_| 0)
-        else
-            0;
-        const baseline: ?schedule_mod.RunFingerprint = if (entry.baseline) |b|
-            .{ .output_hash = b.output_hash, .exit_code = b.exit_code }
-        else
-            null;
-        const placement: ?command_environment.Placement = if (entry.placement) |p| fromSavedPlacement(p) else null;
-
-        try self.items.append(self.alloc, .{
-            .kind = kind,
-            .id = owned_id,
-            .exec_id = owned_exec_id,
-            .label = owned_label,
-            .command = owned_command,
-            .until_pattern = owned_until,
-            .every_text = owned_every,
-            .every_ms = every_ms,
-            .started_at_ms = entry.started_at_ms,
-            .next_run_ms = entry.next_run_ms,
-            .prompt = owned_prompt,
-            .start_args_json = owned_args,
-            .baseline = baseline,
-            .first_run_done = entry.first_run_done,
-            .workspace_root = owned_ws,
-            .placement = placement,
-            .placement_profile = owned_profile,
-            .paused = true,
-            .pause_reason = owned_reason,
-            .in_flight = entry.in_flight,
-            .last_hash = entry.last_hash,
-            .events_emitted = entry.events_emitted,
-        });
+        try self.items.append(self.alloc, item);
         if (number +| 1 > self.next_id) self.next_id = number +| 1;
+        if (active_stream) self.version += 1;
         self.menu_revision +%= 1;
     }
 
@@ -2076,106 +1817,69 @@ pub const Registry = struct {
         if (item.stopping) return .stopping;
         if (!item.paused) return .not_paused;
 
-        const action: AdmissionAction = switch (item.kind) {
-            .stream => .resume_stream,
-            .scheduled_command => .resume_scheduled,
-            .reminder => .resume_reminder,
-        };
-        const req_every: ?[]const u8 = if (item.kind == .stream) null else item.every_text;
-        const req_ms: ?i64 = if (req_every) |e| (schedule_mod.parseEvery(e) catch null) else null;
-        return .{ .needs_admission = try buildAdmissionRequestFromItem(
-            alloc,
-            action,
-            item,
-            req_every,
-            req_ms,
-        ) };
+        return .{ .needs_admission = try requestForItem(item, .@"resume").clone(alloc) };
     }
 
-    /// Whether stream monitor `id` is still paused with no active/stopping exec.
-    pub fn canResumeStream(self: *Registry, id: []const u8) bool {
+    fn pausedForRequestLocked(self: *Registry, req: AdmissionRequest) ?*Item {
+        const index = self.indexOfLocked(req.monitor_id) orelse return null;
+        const item = &self.items.items[index];
+        if (!item.paused or item.stopping or item.exec_id.len != 0) return null;
+        return if (req.matches(requestForItem(item, .@"resume"))) item else null;
+    }
+
+    pub fn canResume(self: *Registry, req: AdmissionRequest) bool {
         const io = io_mod.getIo();
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
-        const index = self.indexOfLocked(id) orelse return false;
-        const item = &self.items.items[index];
-        return item.kind == .stream and item.paused and !item.stopping and item.exec_id.len == 0;
+        return self.pausedForRequestLocked(req) != null;
     }
 
-    /// Attaches a freshly admitted stream execution to the same paused `mon-N`
-    /// ID. Returns false if the monitor changed state or was removed (caller
-    /// must stop `new_exec_id`).
-    pub fn completeResumeStream(self: *Registry, id: []const u8, new_exec_id: []const u8) Allocator.Error!bool {
+    pub const StartInput = union(SourceKind) {
+        stream: []const u8,
+        scheduled_command: RunConfigInput,
+        reminder: []const u8,
+    };
+
+    /// Recheck the paused definition under the lock after permission and launch.
+    /// If the entry changed, the caller still owns any new stream process.
+    pub fn completeResume(self: *Registry, req: AdmissionRequest, input: StartInput, now_ms: i64) Allocator.Error!bool {
         const io = io_mod.getIo();
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
-        const index = self.indexOfLocked(id) orelse return false;
-        const item = &self.items.items[index];
-        if (item.kind != .stream or !item.paused or item.stopping or item.exec_id.len > 0) return false;
-        const owned_exec = try self.alloc.dupe(u8, new_exec_id);
-        self.alloc.free(item.exec_id);
-        item.exec_id = owned_exec;
-        if (item.pause_reason) |reason| self.alloc.free(reason);
-        item.pause_reason = null;
-        item.paused = false;
-        item.in_flight = true;
-        item.pending.clearRetainingCapacity();
-        item.partial_line.clearRetainingCapacity();
-        item.partial_overflow = false;
-        if (item.stop_error) |old| {
-            self.alloc.free(old);
-            item.stop_error = null;
+        const item = self.pausedForRequestLocked(req) orelse return false;
+        if (item.kind != std.meta.activeTag(input)) return false;
+        switch (input) {
+            .stream => |exec_id| {
+                const owned = try self.alloc.dupe(u8, exec_id);
+                self.alloc.free(item.exec_id);
+                item.exec_id = owned;
+                item.pending.clearRetainingCapacity();
+                item.partial_line.clearRetainingCapacity();
+                item.partial_overflow = false;
+                if (item.stop_error) |old| self.alloc.free(old);
+                item.stop_error = null;
+            },
+            .scheduled_command => |config| {
+                const fresh = try StoredRunConfig.cloneFrom(self.alloc, config);
+                if (item.run_config) |*old| old.deinit();
+                item.run_config = fresh;
+            },
+            .reminder => |args| {
+                const owned = try self.alloc.dupe(u8, args);
+                if (item.start_args_json) |old| self.alloc.free(old);
+                item.start_args_json = owned;
+            },
         }
-        self.version += 1;
-        self.menu_revision +%= 1;
-        return true;
-    }
-
-    /// Installs a freshly admitted `run_config` and resumes paused scheduled
-    /// command `id` without overlapping any active or stopping execution.
-    pub fn completeResumeScheduled(self: *Registry, id: []const u8, run_config: RunConfigInput, now_ms: i64) Allocator.Error!bool {
-        const io = io_mod.getIo();
-        self.mutex.lockUncancelable(io);
-        defer self.mutex.unlock(io);
-        const index = self.indexOfLocked(id) orelse return false;
-        const item = &self.items.items[index];
-        if (item.kind != .scheduled_command or !item.paused or item.stopping or item.exec_id.len > 0) return false;
-        const fresh_cfg = try StoredRunConfig.cloneFrom(self.alloc, run_config);
-        if (item.run_config) |*old| old.deinit();
-        item.run_config = fresh_cfg;
         if (item.pause_reason) |reason| self.alloc.free(reason);
         item.pause_reason = null;
         item.paused = false;
-        item.in_flight = false;
-        if (item.next_run_ms) |next_ms| {
-            item.next_run_ms = schedule_mod.advanceNext(now_ms, next_ms, item.every_ms);
-        } else if (item.every_ms > 0) {
-            item.next_run_ms = now_ms +| item.every_ms;
-        }
-        self.version += 1;
-        self.menu_revision +%= 1;
-        return true;
-    }
-
-    /// Updates `start_args_json` and resumes paused reminder `id`.
-    pub fn completeResumeReminder(self: *Registry, id: []const u8, start_args_json: []const u8, now_ms: i64) Allocator.Error!bool {
-        const io = io_mod.getIo();
-        self.mutex.lockUncancelable(io);
-        defer self.mutex.unlock(io);
-        const index = self.indexOfLocked(id) orelse return false;
-        const item = &self.items.items[index];
-        if (item.kind != .reminder or !item.paused or item.stopping) return false;
-        const owned_args = try self.alloc.dupe(u8, start_args_json);
-        if (item.start_args_json) |old| self.alloc.free(old);
-        item.start_args_json = owned_args;
-        if (item.pause_reason) |reason| self.alloc.free(reason);
-        item.pause_reason = null;
-        item.paused = false;
-        item.in_flight = false;
-        if (item.next_run_ms) |next_ms| {
-            item.next_run_ms = schedule_mod.advanceNext(now_ms, next_ms, item.every_ms);
-        } else if (item.every_ms > 0) {
-            item.next_run_ms = now_ms +| item.every_ms;
+        item.in_flight = item.kind == .stream;
+        if (item.kind != .stream) {
+            if (item.next_run_ms) |next_ms| {
+                item.next_run_ms = schedule_mod.advanceNext(now_ms, next_ms, item.every_ms);
+            } else if (item.every_ms > 0) {
+                item.next_run_ms = now_ms +| item.every_ms;
+            }
         }
         self.version += 1;
         self.menu_revision +%= 1;
@@ -2295,13 +1999,10 @@ pub const Registry = struct {
         if (item.every_text) |cur| {
             if (std.mem.eql(u8, cur, trimmed)) return .unchanged;
         }
-        return .{ .needs_admission = try buildAdmissionRequestFromItem(
-            alloc,
-            .change_interval,
-            item,
-            trimmed,
-            parsed_ms,
-        ) };
+        var req = requestForItem(item, .change_interval);
+        req.requested_every = trimmed;
+        req.requested_every_ms = parsed_ms;
+        return .{ .needs_admission = try req.clone(alloc) };
     }
 
     /// Verifies total capacity (including paused/stopping items) and that the
@@ -2314,12 +2015,7 @@ pub const Registry = struct {
         if (self.items.items.len >= max_monitors) return .at_capacity;
         for (self.history.items) |entry| {
             if (!std.mem.eql(u8, entry.id, req.monitor_id)) continue;
-            if (entry.kind != req.kind) return .not_found;
-            if (!std.mem.eql(u8, entry.body, req.body)) return .not_found;
-            if (!std.mem.eql(u8, entry.label, req.label)) return .not_found;
-            const same_every = optionalSliceEql(entry.every_text, req.requested_every orelse req.current_every);
-            const same_until = optionalSliceEql(entry.until_pattern, req.until_pattern);
-            return if (same_every and same_until) .ok else .not_found;
+            return if (req.matches(requestForEnded(entry))) .ok else .not_found;
         }
         return .not_found;
     }
@@ -2332,7 +2028,7 @@ pub const Registry = struct {
         if (self.items.items.len >= max_monitors) return .at_capacity;
         for (self.history.items) |*entry| {
             if (!std.mem.eql(u8, entry.id, id)) continue;
-            return .{ .needs_admission = try buildAdmissionRequestFromEnded(alloc, entry) };
+            return .{ .needs_admission = try requestForEnded(entry.*).clone(alloc) };
         }
         return .not_found;
     }
@@ -3886,25 +3582,6 @@ pub const Registry = struct {
         self.menu_revision +%= 1;
     }
 
-    pub fn restoreDetails(self: *Registry, entry: saved.Entry) Allocator.Error!void {
-        const io = io_mod.getIo();
-        self.mutex.lockUncancelable(io);
-        defer self.mutex.unlock(io);
-        const index = self.indexOfLocked(entry.id) orelse return;
-        const item = &self.items.items[index];
-        const details = entry.details;
-        const latest = if (details.latest_output) |text| try self.alloc.dupe(u8, text) else null;
-        if (item.latest_output) |old| self.alloc.free(old);
-        item.latest_output = latest;
-        item.has_log_file = details.has_log_file;
-        item.last_event_ms = details.last_event_ms;
-        item.last_check_ms = details.last_check_ms;
-        item.last_exit_code = details.last_exit_code;
-        item.last_timed_out = details.last_timed_out;
-        item.low_events_warned = details.low_events_warned;
-        item.last_notice_fingerprint = details.last_notice_fingerprint;
-    }
-
     fn recordEndedLocked(self: *Registry, item: *const Item, reason: StopReason, detail: ?[]const u8, now_ms: i64) void {
         const ended = buildEndedItem(self.alloc, item, reason, detail, now_ms) catch |err| {
             debug_trace.logf("monitor", "event=history_drop id={f} reason={s}", .{ traceId(item.id), @errorName(err) });
@@ -4233,69 +3910,29 @@ fn freeEndedItem(alloc: Allocator, entry: EndedItem) void {
     if (entry.stop_detail) |d| alloc.free(d);
 }
 
-fn buildAdmissionRequestFromItem(
-    alloc: Allocator,
-    action: AdmissionAction,
-    item: *const Item,
-    requested_every: ?[]const u8,
-    requested_every_ms: ?i64,
-) Allocator.Error!AdmissionRequest {
-    const monitor_id = try alloc.dupe(u8, item.id);
-    errdefer alloc.free(monitor_id);
-    const label = try alloc.dupe(u8, item.label);
-    errdefer alloc.free(label);
-    const raw_body = if (item.kind == .reminder) (item.prompt orelse "") else item.command;
-    const body = try alloc.dupe(u8, raw_body);
-    errdefer alloc.free(body);
-    const raw_args = if (item.start_args_json) |raw| try alloc.dupe(u8, raw) else null;
-    errdefer if (raw_args) |raw| alloc.free(raw);
-    const current_every: ?[]u8 = if (item.every_text) |e| try alloc.dupe(u8, e) else null;
-    errdefer if (current_every) |e| alloc.free(e);
-    const req_every: ?[]u8 = if (requested_every) |e| try alloc.dupe(u8, e) else null;
-    errdefer if (req_every) |e| alloc.free(e);
-    const until_pattern: ?[]u8 = if (item.until_pattern) |u| try alloc.dupe(u8, u) else null;
-    errdefer if (until_pattern) |u| alloc.free(u);
+fn requestForItem(item: *const Item, action: AdmissionAction) AdmissionRequest {
     return .{
         .action = action,
-        .monitor_id = monitor_id,
+        .monitor_id = item.id,
         .kind = item.kind,
-        .label = label,
-        .body = body,
-        .start_args_json = raw_args,
-        .current_every = current_every,
-        .requested_every = req_every,
-        .requested_every_ms = requested_every_ms,
-        .until_pattern = until_pattern,
+        .label = item.label,
+        .body = if (item.kind == .reminder) item.prompt orelse "" else item.command,
+        .start_args_json = item.start_args_json,
+        .current_every = item.every_text,
+        .until_pattern = item.until_pattern,
     };
 }
 
-fn buildAdmissionRequestFromEnded(alloc: Allocator, entry: *const EndedItem) Allocator.Error!AdmissionRequest {
-    const monitor_id = try alloc.dupe(u8, entry.id);
-    errdefer alloc.free(monitor_id);
-    const label = try alloc.dupe(u8, entry.label);
-    errdefer alloc.free(label);
-    const body = try alloc.dupe(u8, entry.body);
-    errdefer alloc.free(body);
-    const raw_args = if (entry.start_args_json) |raw| try alloc.dupe(u8, raw) else null;
-    errdefer if (raw_args) |raw| alloc.free(raw);
-    const current_every: ?[]u8 = if (entry.every_text) |e| try alloc.dupe(u8, e) else null;
-    errdefer if (current_every) |e| alloc.free(e);
-    const requested_every: ?[]u8 = if (entry.every_text) |e| try alloc.dupe(u8, e) else null;
-    errdefer if (requested_every) |e| alloc.free(e);
-    const requested_every_ms: ?i64 = if (entry.every_text) |e| (schedule_mod.parseEvery(e) catch null) else null;
-    const until_pattern: ?[]u8 = if (entry.until_pattern) |u| try alloc.dupe(u8, u) else null;
-    errdefer if (until_pattern) |u| alloc.free(u);
+fn requestForEnded(entry: EndedItem) AdmissionRequest {
     return .{
         .action = .restart,
-        .monitor_id = monitor_id,
+        .monitor_id = entry.id,
         .kind = entry.kind,
-        .label = label,
-        .body = body,
-        .start_args_json = raw_args,
-        .current_every = current_every,
-        .requested_every = requested_every,
-        .requested_every_ms = requested_every_ms,
-        .until_pattern = until_pattern,
+        .label = entry.label,
+        .body = entry.body,
+        .start_args_json = entry.start_args_json,
+        .current_every = entry.every_text,
+        .until_pattern = entry.until_pattern,
     };
 }
 
@@ -4428,6 +4065,88 @@ pub fn composeLatestOutput(alloc: Allocator, output: []const u8) Allocator.Error
         return null;
     }
     return out;
+}
+
+const BuildError = error{ InvalidUntil, UntilTooLong, OutOfMemory };
+
+fn dupeNonEmpty(alloc: Allocator, text: ?[]const u8) Allocator.Error!?[]u8 {
+    const value = text orelse return null;
+    if (value.len == 0) return null;
+    return try alloc.dupe(u8, value);
+}
+
+/// `spec` is a validated definition. Never copy live authority from disk.
+fn buildItem(alloc: Allocator, spec: saved.Entry, exec_id: []const u8, every_ms: i64, config: ?RunConfigInput, restoring: bool) BuildError!Item {
+    const kind = spec.kind.?;
+    var item: Item = .{
+        .kind = kind,
+        .id = &.{},
+        .exec_id = &.{},
+        .label = &.{},
+        .command = &.{},
+        .every_ms = every_ms,
+        .started_at_ms = spec.started_at_ms,
+        .next_run_ms = spec.next_run_ms,
+        .baseline = if (spec.baseline) |v| .{ .output_hash = v.output_hash, .exit_code = v.exit_code } else null,
+        .first_run_done = spec.first_run_done,
+        .placement = if (spec.placement) |v| fromSavedPlacement(v) else null,
+        .paused = spec.paused,
+        .in_flight = spec.in_flight,
+        .last_hash = spec.last_hash,
+        .events_emitted = spec.events_emitted,
+        .has_log_file = spec.details.has_log_file,
+        .last_event_ms = spec.details.last_event_ms,
+        .last_check_ms = spec.details.last_check_ms,
+        .last_exit_code = spec.details.last_exit_code,
+        .last_timed_out = spec.details.last_timed_out,
+        .low_events_warned = spec.details.low_events_warned,
+        .last_notice_fingerprint = spec.details.last_notice_fingerprint,
+    };
+    errdefer freeItem(alloc, item);
+
+    if (spec.until) |pattern| {
+        if (pattern.len > 0) {
+            if (!spec.paused) {
+                item.until_regex = regex.compile(alloc, pattern) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    error.InvalidPattern => return error.InvalidUntil,
+                    error.PatternTooLong => return error.UntilTooLong,
+                };
+            }
+            item.until_pattern = try alloc.dupe(u8, pattern);
+        }
+    }
+    item.id = try alloc.dupe(u8, spec.id);
+    item.exec_id = try alloc.dupe(u8, exec_id);
+    if (restoring) {
+        const raw_label = if (spec.label.len > 0)
+            spec.label
+        else if (spec.command.len > 0)
+            spec.command
+        else
+            (spec.prompt orelse spec.id);
+        var safe_label = try text_utils.encodeTerminalSafeInline(alloc, raw_label, 48);
+        defer safe_label.deinit(alloc);
+        item.label = try alloc.dupe(u8, safe_label.bytes);
+    } else {
+        item.label = try alloc.dupe(u8, spec.label);
+    }
+    item.command = try alloc.dupe(u8, spec.command);
+    item.every_text = try dupeNonEmpty(alloc, spec.every);
+    item.prompt = try dupeNonEmpty(alloc, spec.prompt);
+    item.start_args_json = try dupeNonEmpty(alloc, spec.start_args_json);
+    item.workspace_root = try dupeNonEmpty(alloc, spec.workspace_root);
+    item.placement_profile = try dupeNonEmpty(alloc, spec.placement_profile);
+    if (spec.pause_reason) |reason| {
+        var safe_reason = try text_utils.encodeTerminalSafeInline(alloc, reason, 256);
+        defer safe_reason.deinit(alloc);
+        item.pause_reason = try dupeNonEmpty(alloc, safe_reason.bytes);
+    }
+    if (config) |cfg| {
+        item.run_config = try StoredRunConfig.cloneFrom(alloc, cfg);
+    }
+    item.latest_output = if (spec.details.latest_output) |text| try alloc.dupe(u8, text) else null;
+    return item;
 }
 
 fn freeItem(alloc: Allocator, item: Item) void {
@@ -4988,26 +4707,60 @@ test "reminder: fires every interval without repeat suppression, skips on queue 
     try std.testing.expect(!registry.contains(id));
 }
 
-test "restoreReminder preserves id, started_at_ms, next_run_ms, events_emitted, start_args_json, and 100-event cap without marking unsaved" {
+test "restoreEntry restores reminder with id, started_at_ms, next_run_ms, events_emitted, start_args_json, details, and 100-event cap without marking unsaved" {
     const alloc = std.testing.allocator;
     var registry: Registry = .{ .alloc = alloc };
     defer registry.deinit();
 
     const args = "{\"action\":\"start\",\"every\":\"30d\",\"prompt\":\"Rotate keys\",\"label\":\"keys\"}";
-    try registry.restoreReminder("mon-4", "keys", "Rotate keys", "30d", 30 * 86_400_000, 1_799_000_000_000, 1_800_000_000_000, 99, "/tmp/ws", args);
+    const base_entry: saved.Entry = .{
+        .id = "mon-4",
+        .kind = .reminder,
+        .label = "keys",
+        .every = "30d",
+        .prompt = "Rotate keys",
+        .started_at_ms = 1_799_000_000_000,
+        .next_run_ms = 1_800_000_000_000,
+        .events_emitted = 99,
+        .workspace_root = "/tmp/ws",
+        .start_args_json = args,
+        .details = .{
+            .last_event_ms = 1_799_500_000_000,
+            .last_check_ms = 1_799_500_000_000,
+            .latest_output = "prior preview",
+            .low_events_warned = true,
+        },
+    };
+    try registry.restoreEntry(base_entry, null, null);
     try std.testing.expect(!registry.hasUnsaved());
     try std.testing.expectEqual(@as(usize, 1), registry.count());
     try std.testing.expect(registry.takeCountChange());
-    try std.testing.expectError(error.DuplicateId, registry.restoreReminder("mon-4", "dup", "x", "1d", 86_400_000, 1000, 1_800_000_000_000, 0, "/tmp/ws", null));
-    try std.testing.expectError(error.InvalidId, registry.restoreReminder("shell-4", "old", "x", "1d", 86_400_000, 1000, 1_800_000_000_000, 0, "/tmp/ws", null));
-    try std.testing.expectError(error.EventLimitReached, registry.restoreReminder("mon-5", "done", "x", "1d", 86_400_000, 1000, 1_800_000_000_000, max_events, "/tmp/ws", null));
+
+    var dup_entry = base_entry;
+    dup_entry.events_emitted = 0;
+    try std.testing.expectError(error.DuplicateId, registry.restoreEntry(dup_entry, null, null));
+
+    var bad_id = base_entry;
+    bad_id.id = "shell-4";
+    bad_id.events_emitted = 0;
+    try std.testing.expectError(error.InvalidId, registry.restoreEntry(bad_id, null, null));
+
+    var maxed = base_entry;
+    maxed.id = "mon-5";
+    maxed.events_emitted = max_events;
+    try std.testing.expectError(error.EventLimitReached, registry.restoreEntry(maxed, null, null));
+
+    var rem_with_cfg = base_entry;
+    rem_with_cfg.id = "mon-6";
+    rem_with_cfg.events_emitted = 0;
+    try std.testing.expectError(error.UnexpectedRunConfig, registry.restoreEntry(rem_with_cfg, testRunConfig(), null));
 
     // Next minted monitor starts after mon-4.
     const next_id = try registry.addReminder(alloc, "fresh", "Fresh", "1d", 86_400_000, 1_800_000_000_000, null);
     defer alloc.free(next_id);
     try std.testing.expectEqualStrings("mon-5", next_id);
 
-    // takeChange preserves kind, started_at_ms, events_emitted, workspace_root, and start_args_json.
+    // takeChange preserves kind, started_at_ms, events_emitted, workspace_root, start_args_json, and atomic details.
     const change = (try registry.takeChange(alloc)).?;
     defer change.deinit(alloc);
     try std.testing.expectEqual(@as(usize, 2), change.entries.len);
@@ -5017,6 +4770,9 @@ test "restoreReminder preserves id, started_at_ms, next_run_ms, events_emitted, 
     try std.testing.expectEqual(@as(u32, 99), change.entries[0].events_emitted);
     try std.testing.expectEqualStrings("/tmp/ws", change.entries[0].workspace_root.?);
     try std.testing.expectEqualStrings(args, change.entries[0].start_args_json.?);
+    try std.testing.expectEqualStrings("prior preview", change.entries[0].details.latest_output.?);
+    try std.testing.expectEqual(@as(?i64, 1_799_500_000_000), change.entries[0].details.last_event_ms);
+    try std.testing.expect(change.entries[0].details.low_events_warned);
 
     // Restored at 99/100: its very next due tick is the final 100th event and removes it.
     const final_ev = try registry.fireReminder(alloc, "mon-4", 1_800_000_000_000, false);
@@ -5026,34 +4782,37 @@ test "restoreReminder preserves id, started_at_ms, next_run_ms, events_emitted, 
     try std.testing.expect(!registry.contains("mon-4"));
 }
 
-test "restoreScheduledCommand preserves baseline and in_flight transitions, and restorePaused stays inactive in count, poll, and seen" {
+test "restoreEntry handles active scheduled, active stream pending in_flight, config rules, and paused entries" {
     const alloc = std.testing.allocator;
     var registry: Registry = .{ .alloc = alloc };
     defer registry.deinit();
 
-    const base: schedule_mod.RunFingerprint = .{
-        .output_hash = event_mod.textHash("green\n"),
-        .exit_code = 0,
+    const sched_entry: saved.Entry = .{
+        .id = "mon-2",
+        .kind = .scheduled_command,
+        .label = "green",
+        .command = "echo green",
+        .every = "5m",
+        .started_at_ms = 1_799_000_000_000,
+        .next_run_ms = 1_800_000_000_000,
+        .first_run_done = true,
+        .baseline = .{
+            .output_hash = event_mod.textHash("green\n"),
+            .exit_code = 0,
+        },
+        .workspace_root = "/tmp",
+        .placement = .local,
+        .details = .{
+            .last_check_ms = 1_799_900_000_000,
+            .last_exit_code = 0,
+            .has_log_file = true,
+        },
     };
-    try registry.restoreScheduledCommand(
-        "mon-2",
-        "green",
-        "echo green",
-        "5m",
-        300_000,
-        1_799_000_000_000,
-        1_800_000_000_000,
-        null,
-        0,
-        true,
-        base,
-        null,
-        "/tmp",
-        .local,
-        null,
-        testRunConfig(),
-    );
-    try registry.restorePaused(.{
+    // Active scheduled command requires run config.
+    try std.testing.expectError(error.MissingRunConfig, registry.restoreEntry(sched_entry, null, null));
+    try registry.restoreEntry(sched_entry, testRunConfig(), null);
+
+    const paused_entry: saved.Entry = .{
         .id = "mon-3",
         .kind = .stream,
         .label = "watch",
@@ -5063,18 +4822,49 @@ test "restoreScheduledCommand preserves baseline and in_flight transitions, and 
         .placement = .local,
         .paused = true,
         .in_flight = true,
-    }, "previous command may still be running after crash");
+    };
+    // Paused restore rejects config.
+    try std.testing.expectError(error.UnexpectedRunConfig, registry.restoreEntry(paused_entry, testRunConfig(), "paused"));
+    try registry.restoreEntry(paused_entry, null, "previous command may still be running after crash");
 
-    // Only active mon-2 counts as running and appears in seen(); paused mon-3 stays in totalCount() and snapshot.
-    try std.testing.expectEqual(@as(usize, 1), registry.count());
-    try std.testing.expectEqual(@as(usize, 2), registry.totalCount());
+    // Active stream restore rejects config, marks in_flight=true with empty exec_id, compiles until, and bumps version.
+    const stream_entry: saved.Entry = .{
+        .id = "mon-4",
+        .kind = .stream,
+        .label = "tail",
+        .command = "tail -f app.log",
+        .until = "READY",
+        .started_at_ms = 1_799_000_001_000,
+        .workspace_root = "/tmp",
+        .placement = .local,
+        .in_flight = false,
+        .details = .{ .has_log_file = true, .latest_output = "booting" },
+    };
+    try std.testing.expectError(error.UnexpectedRunConfig, registry.restoreEntry(stream_entry, testRunConfig(), null));
+    try std.testing.expect(!registry.hasUnsaved());
+    try registry.restoreEntry(stream_entry, null, null);
+    try std.testing.expect(registry.hasUnsaved());
+
+    // Active mon-2 and mon-4 count as running and appear in seen(); paused mon-3 stays in totalCount() and snapshot.
+    try std.testing.expectEqual(@as(usize, 2), registry.count());
+    try std.testing.expectEqual(@as(usize, 3), registry.totalCount());
     const active = try registry.seen(alloc);
     defer {
         for (active) |s| s.deinit(alloc);
         alloc.free(active);
     }
-    try std.testing.expectEqual(@as(usize, 1), active.len);
+    try std.testing.expectEqual(@as(usize, 2), active.len);
     try std.testing.expectEqualStrings("mon-2", active[0].id);
+    try std.testing.expectEqualStrings("mon-4", active[1].id);
+    try std.testing.expectEqualStrings("", active[1].exec_id);
+
+    const change = (try registry.takeChange(alloc)).?;
+    defer change.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 3), change.entries.len);
+    try std.testing.expect(change.entries[0].details.has_log_file);
+    try std.testing.expectEqual(@as(?i64, 0), change.entries[0].details.last_exit_code);
+    try std.testing.expect(change.entries[2].in_flight);
+    try std.testing.expectEqualStrings("booting", change.entries[2].details.latest_output.?);
 
     // Overdue tick launches once with in_flight=true, then unchanged output stays silent and clears in_flight.
     var launch = (try registry.beginScheduledLaunch(alloc, "mon-2", 1_800_000_060_000)).?;
@@ -5087,6 +4877,39 @@ test "restoreScheduledCommand preserves baseline and in_flight transitions, and 
     const listed = try registry.listText(alloc);
     defer alloc.free(listed);
     try std.testing.expect(std.mem.find(u8, listed, "[paused: previous command may still be running after crash]") != null);
+}
+
+test "restoreEntry leaves no leaks across allocation failure sweep" {
+    const entry: saved.Entry = .{
+        .id = "mon-9",
+        .kind = .scheduled_command,
+        .label = "ci",
+        .command = "echo green",
+        .until = "^GREEN$",
+        .every = "5m",
+        .started_at_ms = 1_000,
+        .next_run_ms = 2_000,
+        .first_run_done = true,
+        .baseline = .{ .output_hash = 42, .exit_code = 0 },
+        .workspace_root = "/tmp/ws",
+        .placement = .local,
+        .placement_profile = "prof",
+        .details = .{ .latest_output = "last line", .has_log_file = true },
+    };
+
+    var fail_index: usize = 0;
+    while (true) : (fail_index += 1) {
+        var failing = std.testing.FailingAllocator.init(testing_allocator.no_resize, .{ .fail_index = fail_index });
+        var registry: Registry = .{ .alloc = failing.allocator() };
+        defer registry.deinit();
+        if (registry.restoreEntry(entry, testRunConfig(), null)) |_| {
+            try std.testing.expectEqual(@as(usize, 1), registry.count());
+            break;
+        } else |err| {
+            try std.testing.expectEqual(error.OutOfMemory, err);
+            try std.testing.expectEqual(@as(usize, 0), registry.totalCount());
+        }
+    }
 }
 
 test "read-only record prevents flush and save changes until session switches, and periodic retries stay bounded" {
@@ -5269,7 +5092,7 @@ test "monitor upgrade snapshot blocks in-flight schedules and pending writes, al
     _ = try registry.followSession("sess-v2", 1);
 
     // Paused stream (even with in_flight = true from a prior crash) never blocks upgrade.
-    try registry.restorePaused(.{
+    try registry.restoreEntry(.{
         .id = "mon-1",
         .kind = .stream,
         .label = "paused-watch",
@@ -5279,7 +5102,7 @@ test "monitor upgrade snapshot blocks in-flight schedules and pending writes, al
         .placement = .local,
         .paused = true,
         .in_flight = true,
-    }, "previous command may still be running after crash");
+    }, null, "previous command may still be running after crash");
     {
         var snap = try registry.upgradeCandidateSnapshot(alloc, "sess-v2");
         defer snap.deinit(alloc);
@@ -5320,10 +5143,12 @@ test "monitor upgrade snapshot blocks in-flight schedules and pending writes, al
     _ = registry.active_saves.fetchSub(1, .release);
 
     // Read-only record with an active stream blocks so we never promise a clean snapshot we cannot write.
-    const stream_id = try registry.addWithMeta(alloc, "shell-3", "watch", "sleep 60", null, .{
+    const stream_id = try registry.start(alloc, .{
+        .label = "watch",
+        .command = "sleep 60",
         .workspace_root = "/tmp",
         .placement = .local,
-    });
+    }, .{ .stream = "shell-3" }, io_mod.milliTimestamp());
     defer alloc.free(stream_id);
     try std.testing.expect(registry.setRestartSafe(stream_id, true));
     if (try registry.takeChange(alloc)) |change| change.deinit(alloc);
@@ -5500,8 +5325,9 @@ test "monitor controls: pause binds stopping state to active exec, blocks overla
     const r_stream = try registry.requestResume(alloc, stream_id);
     defer r_stream.deinit(alloc);
     try std.testing.expect(r_stream == .needs_admission);
-    try std.testing.expectEqual(AdmissionAction.resume_stream, r_stream.needs_admission.action);
-    try std.testing.expect(try registry.completeResumeStream(stream_id, "shell-1-new"));
+    try std.testing.expectEqual(AdmissionAction.@"resume", r_stream.needs_admission.action);
+    try std.testing.expectEqual(SourceKind.stream, r_stream.needs_admission.kind);
+    try std.testing.expect(try registry.completeResume(r_stream.needs_admission, .{ .stream = "shell-1-new" }, 600_000));
     try std.testing.expectEqual(@as(usize, 2), registry.count());
     // Re-pause stream so count test below matches expected values.
     const p1b = try registry.pause(alloc, stream_id);
@@ -5530,13 +5356,14 @@ test "monitor controls: pause binds stopping state to active exec, blocks overla
     defer late_sched.deinit(alloc);
     try std.testing.expectEqual(IngestResult.gone, late_sched);
 
-    // After stop finishes, requestResume returns `.resume_scheduled` and completeResumeScheduled restores polling.
+    // Resume restores polling only after the scheduled process stops.
     registry.finishPauseStop(sched_id, "shell-2", null);
     const r_sched = try registry.requestResume(alloc, sched_id);
     defer r_sched.deinit(alloc);
     try std.testing.expect(r_sched == .needs_admission);
-    try std.testing.expectEqual(AdmissionAction.resume_scheduled, r_sched.needs_admission.action);
-    try std.testing.expect(try registry.completeResumeScheduled(sched_id, testRunConfig(), 600_000));
+    try std.testing.expectEqual(AdmissionAction.@"resume", r_sched.needs_admission.action);
+    try std.testing.expectEqual(SourceKind.scheduled_command, r_sched.needs_admission.kind);
+    try std.testing.expect(try registry.completeResume(r_sched.needs_admission, .{ .scheduled_command = testRunConfig() }, 600_000));
     try std.testing.expectEqual(@as(usize, 1), registry.count());
     try std.testing.expect(registry.takePoll(600_000));
 

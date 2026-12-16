@@ -20,7 +20,6 @@ const permissions = @import("../permissions/permissions.zig");
 const session_permission_state = @import("../permissions/session_permission_state.zig");
 const shell_snapshot = @import("../terminal/shell_snapshot.zig");
 const tool_admission = @import("../tooling/tool_admission.zig");
-const app_agent_runtime = @import("app_agent_runtime.zig");
 const app_agents_runtime = @import("app_agents_runtime.zig");
 const app_monitor_actions = @import("app_monitor_actions.zig");
 const app_permission_runtime = @import("app_permission_runtime.zig");
@@ -63,14 +62,7 @@ pub fn Runtime(comptime App: type) type {
         const Agents = app_agents_runtime.Runtime(App);
         const Session = app_session_runtime.Runtime(App);
 
-        /// Loads the session's saved monitors once it opens again, raises
-        /// `Registry.next_id` past any saved IDs and existing `mon-N.log`
-        /// files, routes legacy unversioned records to the agent, and restores
-        /// v2 snapshot entries noninteractively through the real permission
-        /// adapter (`app_agent_runtime.monitorStartReadmissionOutcome`) with
-        /// zero model turns. Paused, in-flight, workspace-changed, or
-        /// non-readmitted entries stay paused and preserved on disk.
-        fn noteLeftRunning(app: *App, agent: *AppAgent, _: i64) void {
+        fn restoreSession(app: *App, agent: *AppAgent) void {
             const home = io_mod.homeDir() orelse return;
             const id = Session.activeSessionId(agent) orelse return;
             const registry = &agent.monitors;
@@ -121,437 +113,156 @@ pub fn Runtime(comptime App: type) type {
                         reportSaveFailure(app, agent, err);
                         return;
                     };
-                    const current_workspace = if (comptime @hasField(App, "workspace_root")) app.workspace_root else "";
-                    var note_entries: std.ArrayList(saved.Entry) = .empty;
-                    defer note_entries.deinit(app.alloc);
-                    var seen_ids: [monitor.max_monitors][]const u8 = undefined;
-                    var seen_len: usize = 0;
-
-                    var pending_streams: [monitor.max_monitors]PendingStreamLaunch = undefined;
-                    var pending_streams_len: usize = 0;
-                    defer for (pending_streams[0..pending_streams_len]) |*pending| pending.run_cfg.deinit();
-
-                    var restored_count: usize = 0;
-                    var paused_count: usize = 0;
-                    var last_pause_reason: ?[]const u8 = null;
-                    var snapshot_changed = false;
-                    var restore_failed = false;
-
-                    // Phase 1: restore ALL entries into the registry before ANY
-                    // disk write or stream launch so later entries can never be
-                    // lost by a partial snapshot write.
+                    if (loaded.format == .legacy) {
+                        if (loaded.entries.len == 0) return;
+                        const text = saved.note(registry.alloc, loaded.entries) catch return;
+                        registry.setRestartNote(text);
+                        debug_trace.logf("monitor", "event=restart_noted count={d}", .{loaded.entries.len});
+                        return;
+                    }
+                    var batch: RestoreBatch = .{};
+                    defer batch.deinit();
                     for (loaded.entries) |entry| {
-                        var duplicate_id = false;
-                        if (entry.id.len > 0) {
-                            for (seen_ids[0..seen_len]) |prev| {
-                                if (std.mem.eql(u8, prev, entry.id)) {
-                                    duplicate_id = true;
-                                    break;
-                                }
-                            }
-                        }
-
-                        switch (saved.planPreAdmission(loaded.format, entry, current_workspace, duplicate_id, monitor.max_events)) {
-                            .route_to_agent => {
-                                note_entries.append(app.alloc, entry) catch |err| {
-                                    restore_failed = true;
-                                    debug_trace.logf("monitor", "event=restore_note_dropped err={s}", .{@errorName(err)});
-                                };
-                            },
-                            .skip_exhausted => {
-                                snapshot_changed = true;
-                                debug_trace.logf("monitor", "event=restore_skipped id={f} reason=event_limit", .{monitor.traceId(entry.id)});
-                            },
-                            .skip_invalid => {
-                                snapshot_changed = true;
-                                debug_trace.logf("monitor", "event=restore_skipped id={f} reason=invalid", .{monitor.traceId(entry.id)});
-                            },
-                            .keep_paused => |pause_kind| {
-                                const reason = if (pause_kind == .already_paused)
-                                    (entry.pause_reason orelse saved.defaultPauseReason(.already_paused, entry.kind))
-                                else
-                                    saved.defaultPauseReason(pause_kind, entry.kind);
-                                registry.restorePaused(entry, reason) catch |err| {
-                                    restore_failed = true;
-                                    debug_trace.logf("monitor", "event=restore_paused_failed id={f} err={s}", .{ monitor.traceId(entry.id), @errorName(err) });
-                                    continue;
-                                };
-                                if (seen_len < seen_ids.len) {
-                                    seen_ids[seen_len] = entry.id;
-                                    seen_len += 1;
-                                }
-                                if (!entry.paused) snapshot_changed = true;
-                                paused_count += 1;
-                                last_pause_reason = reason;
-                                debug_trace.logf("monitor", "event=restore_paused id={f} reason={s}", .{ monitor.traceId(entry.id), @tagName(pause_kind) });
-                            },
-                            .needs_admission => {
-                                switch (restoreViaAdmission(app, agent, registry, entry)) {
-                                    .restored => {
-                                        if (seen_len < seen_ids.len) {
-                                            seen_ids[seen_len] = entry.id;
-                                            seen_len += 1;
-                                        }
-                                        restored_count += 1;
-                                    },
-                                    .stream_pending => |pending| {
-                                        if (pending_streams_len < pending_streams.len) {
-                                            pending_streams[pending_streams_len] = pending;
-                                            pending_streams_len += 1;
-                                            if (seen_len < seen_ids.len) {
-                                                seen_ids[seen_len] = entry.id;
-                                                seen_len += 1;
-                                            }
-                                        } else {
-                                            var drop = pending;
-                                            drop.run_cfg.deinit();
-                                            restore_failed = true;
-                                        }
-                                    },
-                                    .paused => |p| {
-                                        if (seen_len < seen_ids.len) {
-                                            seen_ids[seen_len] = entry.id;
-                                            seen_len += 1;
-                                        }
-                                        snapshot_changed = true;
-                                        paused_count += 1;
-                                        last_pause_reason = p.reason;
-                                    },
-                                    .failed => {
-                                        restore_failed = true;
-                                    },
-                                }
-                            },
-                        }
-                        if (loaded.format == .snapshot) registry.restoreDetails(entry) catch |err| {
-                            debug_trace.logf("monitor", "event=preview_restore_failed id={f} err={s}", .{ monitor.traceId(entry.id), @errorName(err) });
+                        batch.restoreOne(app, agent, entry) catch |err| {
+                            batch.failed = true;
+                            debug_trace.logf("monitor", "event=restore_failed id={f} err={s}", .{ monitor.traceId(entry.id), @errorName(err) });
                         };
                     }
-
-                    // Phase 2: if any entry hit an unexpected restore failure (e.g.
-                    // OOM), preserve the original on-disk record read-only and
-                    // launch zero streams so nothing is silently dropped.
-                    if (restore_failed) {
-                        registry.setReadOnlyRecord(true);
-                        for (pending_streams[0..pending_streams_len]) |pending| {
-                            registry.pauseItem(pending.id, "restore incomplete; original snapshot preserved", true);
-                            paused_count += 1;
-                            last_pause_reason = "restore incomplete; original snapshot preserved";
-                        }
-                    } else if (note_entries.items.len > 0) {
-                        const text = saved.note(registry.alloc, note_entries.items) catch return;
-                        registry.setRestartNote(text);
-                        debug_trace.logf("monitor", "event=restart_noted count={d}", .{note_entries.items.len});
-                    } else if (pending_streams_len > 0) {
-                        // Persist COMPLETE registry (all restored streams with
-                        // `in_flight = true`, schedules, reminders, and paused
-                        // entries) BEFORE launching ANY stream, and launch ONLY
-                        // after confirmed `.saved` (never on `.skipped`/`.read_only`).
-                        registry.markUnsaved();
-                        const persisted = registry.persistNow(app.alloc, home, id, monitor.stop_save_max_attempts);
-                        switch (persisted) {
-                            .saved => {
-                                var launch_changed = false;
-                                const runtime = &agent.managed_executions;
-                                for (pending_streams[0..pending_streams_len]) |*pending| {
-                                    var exec_id_buf: [64]u8 = undefined;
-                                    const exec_id = runtime.generatedId(&exec_id_buf) catch |err| {
-                                        debug_trace.logf("monitor", "event=stream_restore_launch_failed id={f} err={s}", .{ monitor.traceId(pending.id), @errorName(err) });
-                                        registry.pauseItem(pending.id, "command failed to restart", true);
-                                        paused_count += 1;
-                                        last_pause_reason = "command failed to restart";
-                                        launch_changed = true;
-                                        continue;
-                                    };
-                                    const cfg = pending.run_cfg.toInput();
-                                    var prepared = runtime.startCaptured(app.alloc, .{
-                                        .execution_id = exec_id,
-                                        .command = pending.command,
-                                        .cwd = cfg.cwd,
-                                        .environment = cfg.environment,
-                                        .authority = cfg.authority,
-                                        .sandbox = cfg.sandbox,
-                                        .identity = cfg.identity,
-                                        .max_output_bytes = monitor.max_unread_output_bytes,
-                                        .timeout_ms = null,
-                                        .command_artifact_dir = cfg.command_artifact_dir,
-                                        .yield_time_ms = 0,
-                                    }) catch |err| {
-                                        debug_trace.logf("monitor", "event=stream_restore_launch_failed id={f} err={s}", .{ monitor.traceId(pending.id), @errorName(err) });
-                                        registry.pauseItem(pending.id, "command failed to restart", true);
-                                        paused_count += 1;
-                                        last_pause_reason = "command failed to restart";
-                                        launch_changed = true;
-                                        continue;
-                                    };
-                                    defer prepared.deinit(app.alloc);
-                                    cancelRead(runtime, exec_id, prepared.reservation_id);
-                                    const attached = registry.attachStreamExec(pending.id, exec_id) catch false;
-                                    if (!attached) {
-                                        stopOneBackground(runtime, registry.alloc, exec_id, "removed_during_restore");
-                                        continue;
-                                    }
-                                    restored_count += 1;
-                                    debug_trace.logf("monitor", "event=restored id={f} kind=stream events_emitted={d}", .{
-                                        monitor.traceId(pending.id),
-                                        pending.events_emitted,
-                                    });
-                                }
-                                if (launch_changed) {
-                                    _ = registry.persistNow(app.alloc, home, id, 1);
-                                }
-                            },
-                            .failed => |err| {
-                                debug_trace.logf("monitor", "event=record_save_failed err={s}", .{@errorName(err)});
-                                if (registry.noteSaveFailed()) reportSaveFailure(app, agent, err);
-                                for (pending_streams[0..pending_streams_len]) |pending| {
-                                    registry.pauseItem(pending.id, "could not save in-flight state", true);
-                                    paused_count += 1;
-                                    last_pause_reason = "could not save in-flight state";
-                                }
-                            },
-                            .read_only, .skipped, .unsaved_session => {
-                                for (pending_streams[0..pending_streams_len]) |pending| {
-                                    registry.pauseItem(pending.id, "could not confirm snapshot write before restart", true);
-                                    paused_count += 1;
-                                    last_pause_reason = "could not confirm snapshot write before restart";
-                                }
-                            },
-                        }
-                    } else if (snapshot_changed) {
-                        registry.markUnsaved();
-                        switch (registry.persistNow(app.alloc, home, id, 1)) {
-                            .saved, .unsaved_session => {},
-                            .read_only, .skipped => {},
-                            .failed => |err| {
-                                debug_trace.logf("monitor", "event=record_save_failed err={s}", .{@errorName(err)});
-                                if (registry.noteSaveFailed()) reportSaveFailure(app, agent, err);
-                            },
-                        }
-                    }
-
-                    if (paused_count > 0) {
-                        const msg = fmt_rt.allocPrint(app.alloc, "paused {d} saved {s} ({s})", .{
-                            paused_count,
-                            if (paused_count == 1) "monitor" else "monitors",
-                            if (paused_count > 1) "see /monitor for details" else last_pause_reason orelse "permission or prior state requires review",
-                        }) catch null;
-                        defer if (msg) |m| app.alloc.free(m);
-                        if (msg) |m| {
-                            writeNotice(app, agent, .{ .topic = "monitor", .tone = .warning, .body = m }, "restore_notice_failed");
-                        }
-                    }
-                    if (restored_count > 0) {
-                        const msg = fmt_rt.allocPrint(app.alloc, "restored {d} saved {s}", .{
-                            restored_count,
-                            if (restored_count == 1) "monitor" else "monitors",
-                        }) catch null;
-                        defer if (msg) |m| app.alloc.free(m);
-                        if (msg) |m| {
-                            writeNotice(app, agent, .{ .topic = "monitor", .tone = .neutral, .body = m }, "restore_notice_failed");
-                        }
-                    }
+                    batch.finish(app, agent, home, id);
                 },
             }
         }
 
-        // Text borrows the loaded snapshot until all pending streams are launched.
-        const PendingStreamLaunch = struct {
-            id: []const u8,
-            command: []const u8,
-            events_emitted: u32,
-            run_cfg: monitor.StoredRunConfig,
+        // No stream may launch until every entry is present and the complete
+        // snapshot records the pending launches (MonitorRecovery.tla).
+        const RestoreBatch = struct {
+            const Pending = struct { entry: saved.Entry, config: monitor.StoredRunConfig };
+            pending: [monitor.max_monitors]Pending = undefined,
+            count: usize = 0,
+            restored: usize = 0,
+            paused: usize = 0,
+            reason: []const u8 = "",
+            changed: bool = false,
+            failed: bool = false,
+
+            fn deinit(self: *RestoreBatch) void {
+                for (self.pending[0..self.count]) |*pending| pending.config.deinit();
+            }
+
+            fn notePause(self: *RestoreBatch, reason: []const u8) void {
+                self.paused += 1;
+                self.reason = reason;
+            }
+
+            fn restoreOne(self: *RestoreBatch, app: *App, agent: *AppAgent, entry: saved.Entry) !void {
+                const registry = &agent.monitors;
+                const workspace = if (comptime @hasField(App, "workspace_root")) app.workspace_root else "";
+                const plan = saved.planPreAdmission(.snapshot, entry, workspace, registry.contains(entry.id), monitor.max_events);
+                var arena = std.heap.ArenaAllocator.init(app.alloc);
+                defer arena.deinit();
+                var config: ?monitor.RunConfigInput = null;
+                const hold: ?saved.PauseKind = switch (plan) {
+                    .skip_exhausted, .skip_invalid, .route_to_agent => {
+                        self.changed = true;
+                        debug_trace.logf("monitor", "event=restore_skipped id={f} reason={s}", .{ monitor.traceId(entry.id), @tagName(plan) });
+                        return;
+                    },
+                    .keep_paused => |why| why,
+                    .needs_admission => switch (app_monitor_actions.Runtime(App).admit(app, agent, arena.allocator(), entry, null)) {
+                        .refused => |denial| denial.reason,
+                        .reminder => null,
+                        .command => |cfg| blk: {
+                            config = cfg;
+                            break :blk null;
+                        },
+                    },
+                };
+                if (hold) |why| {
+                    const reason = if (why == .already_paused) entry.pause_reason orelse "paused" else saved.defaultPauseReason(why, entry.kind);
+                    try registry.restoreEntry(entry, null, reason);
+                    if (!entry.paused) self.changed = true;
+                    self.notePause(reason);
+                    debug_trace.logf("monitor", "event=restore_paused id={f} reason={s}", .{ monitor.traceId(entry.id), @tagName(why) });
+                } else if (entry.kind == .stream) {
+                    if (self.count == self.pending.len) return error.TooManyMonitors;
+                    var owned = try monitor.StoredRunConfig.cloneFrom(app.alloc, config orelse return error.MissingRunConfig);
+                    errdefer owned.deinit();
+                    try registry.restoreEntry(entry, null, null);
+                    self.pending[self.count] = .{ .entry = entry, .config = owned };
+                    self.count += 1;
+                } else {
+                    try registry.restoreEntry(entry, config, null);
+                    self.noteRestored(entry);
+                }
+            }
+
+            fn noteRestored(self: *RestoreBatch, entry: saved.Entry) void {
+                self.restored += 1;
+                debug_trace.logf("monitor", "event=restored id={f} kind={s} events_emitted={d}", .{ monitor.traceId(entry.id), @tagName(entry.kind.?), entry.events_emitted });
+            }
+
+            fn saveBeforeLaunch(self: *RestoreBatch, app: *App, agent: *AppAgent, home: []const u8, id: []const u8) ?[]const u8 {
+                const registry = &agent.monitors;
+                if (self.failed) {
+                    registry.setReadOnlyRecord(true);
+                    return "restore incomplete; original snapshot preserved";
+                }
+                if (!self.changed and self.count == 0) return null;
+                registry.markUnsaved();
+                const attempts = if (self.count > 0) monitor.stop_save_max_attempts else 1;
+                switch (registry.persistNow(app.alloc, home, id, attempts)) {
+                    .saved => return null,
+                    .failed => |err| {
+                        debug_trace.logf("monitor", "event=record_save_failed err={s}", .{@errorName(err)});
+                        if (registry.noteSaveFailed()) reportSaveFailure(app, agent, err);
+                        return "could not save in-flight state";
+                    },
+                    .read_only, .skipped, .unsaved_session => return "could not confirm snapshot write before restart",
+                }
+            }
+
+            fn finish(self: *RestoreBatch, app: *App, agent: *AppAgent, home: []const u8, id: []const u8) void {
+                const registry = &agent.monitors;
+                const runtime = &agent.managed_executions;
+                const hold = self.saveBeforeLaunch(app, agent, home, id);
+                var launch_failed = false;
+                for (self.pending[0..self.count]) |*pending| {
+                    const entry = pending.entry;
+                    if (hold) |reason| {
+                        registry.pauseItem(entry.id, reason, true);
+                        self.notePause(reason);
+                        continue;
+                    }
+                    var exec_id_buf: [64]u8 = undefined;
+                    const exec_id = monitor.launchCommand(runtime, app.alloc, &exec_id_buf, entry.command, pending.config.toInput(), .{}) catch |err| {
+                        debug_trace.logf("monitor", "event=stream_restore_launch_failed id={f} err={s}", .{ monitor.traceId(entry.id), @errorName(err) });
+                        registry.pauseItem(entry.id, "command failed to restart", true);
+                        self.notePause("command failed to restart");
+                        launch_failed = true;
+                        continue;
+                    };
+                    if (!(registry.attachStreamExec(entry.id, exec_id) catch false)) {
+                        stopOneBackground(runtime, registry.alloc, exec_id, "removed_during_restore");
+                        continue;
+                    }
+                    self.noteRestored(entry);
+                }
+                if (launch_failed) _ = registry.persistNow(app.alloc, home, id, 1);
+                if (self.paused > 0) {
+                    const msg = fmt_rt.allocPrint(app.alloc, "paused {d} saved {s} ({s})", .{
+                        self.paused,                                                      if (self.paused == 1) "monitor" else "monitors",
+                        if (self.paused > 1) "see /monitor for details" else self.reason,
+                    }) catch return;
+                    defer app.alloc.free(msg);
+                    writeNotice(app, agent, .{ .topic = "monitor", .tone = .warning, .body = msg }, "restore_notice_failed");
+                }
+                if (self.restored > 0) {
+                    const msg = fmt_rt.allocPrint(app.alloc, "restored {d} saved {s}", .{ self.restored, if (self.restored == 1) "monitor" else "monitors" }) catch return;
+                    defer app.alloc.free(msg);
+                    writeNotice(app, agent, .{ .topic = "monitor", .tone = .neutral, .body = msg }, "restore_notice_failed");
+                }
+            }
         };
-
-        const AdmissionRestoreResult = union(enum) {
-            restored,
-            stream_pending: PendingStreamLaunch,
-            paused: struct { reason: []const u8 },
-            failed,
-        };
-
-        /// Runs the real noninteractive readmission gate (`app_agent_runtime.monitorStartReadmissionOutcome`)
-        /// for one v2 snapshot entry (reminder, scheduled command, or clean-stopped stream).
-        /// Never writes to disk or spawns processes directly; streams return `.stream_pending`
-        /// so Phase 2 persists the complete registry before launching any stream.
-        fn restoreViaAdmission(
-            app: *App,
-            agent: *AppAgent,
-            registry: *monitor.Registry,
-            entry: saved.Entry,
-        ) AdmissionRestoreResult {
-            const kind = entry.kind orelse return .failed;
-            var adm_arena_state = std.heap.ArenaAllocator.init(app.alloc);
-            defer adm_arena_state.deinit();
-            const adm_arena = adm_arena_state.allocator();
-
-            var args_json: []const u8 = "";
-            var expected_placement: ?tool_admission.ExpectedPlacement = null;
-            switch (kind) {
-                .reminder => {
-                    const raw = entry.start_args_json orelse return pauseRecovered(registry, entry, .uncertain);
-                    if (!saved.startArgsMatchesReminder(adm_arena, raw, entry)) {
-                        return pauseRecovered(registry, entry, .uncertain);
-                    }
-                    args_json = raw;
-                },
-                .stream, .scheduled_command => {
-                    const saved_placement = entry.placement orelse return pauseRecovered(registry, entry, .placement_missing);
-                    args_json = saved.buildCommandStartArgsJson(adm_arena, entry) catch return .failed;
-                    expected_placement = .{
-                        .placement = monitor.fromSavedPlacement(saved_placement),
-                        .profile = entry.placement_profile,
-                    };
-                },
-            }
-
-            const call: types.ToolCall = .{
-                .id = entry.id,
-                .name = "monitor",
-                .arguments_json = args_json,
-            };
-            const outcome = app_agent_runtime.Runtime(App).monitorStartReadmissionOutcome(
-                app,
-                agent,
-                adm_arena,
-                call,
-                expected_placement,
-            ) catch |err| {
-                debug_trace.logf("monitor", "event=readmission_error id={f} err={s}", .{ monitor.traceId(entry.id), @errorName(err) });
-                return pauseRecovered(registry, entry, .permission_required);
-            };
-
-            const verdict: saved.AdmissionVerdict = if (outcome.tool_failure != null)
-                .hold_invalid
-            else if (outcome.decision == .policy_denied)
-                .denied
-            else if (outcome.decision.isDenied() or outcome.execution_authority == null)
-                .hold_permission
-            else
-                .allowed;
-
-            switch (saved.planPostAdmission(verdict)) {
-                .keep_paused => |pause_kind| return pauseRecovered(registry, entry, pause_kind),
-                .restore_active => {},
-            }
-
-            const authority = outcome.execution_authority orelse return pauseRecovered(registry, entry, .permission_required);
-            switch (kind) {
-                .reminder => {
-                    switch (authority) {
-                        .ordinary => {},
-                        else => return pauseRecovered(registry, entry, .permission_required),
-                    }
-                    const parsed_ms = monitor.schedule.parseEvery(entry.every.?) catch return pauseRecovered(registry, entry, .uncertain);
-                    const interval_ms = monitor.effectiveIntervalMs(parsed_ms);
-                    registry.restoreReminder(
-                        entry.id,
-                        entry.label,
-                        entry.prompt.?,
-                        entry.every.?,
-                        interval_ms,
-                        entry.started_at_ms,
-                        entry.next_run_ms.?,
-                        entry.events_emitted,
-                        entry.workspace_root,
-                        entry.start_args_json,
-                    ) catch |err| {
-                        debug_trace.logf("monitor", "event=restore_failed id={f} err={s}", .{ monitor.traceId(entry.id), @errorName(err) });
-                        return .failed;
-                    };
-                    debug_trace.logf("monitor", "event=restored id={f} kind=reminder next_run_ms={d} events_emitted={d}", .{
-                        monitor.traceId(entry.id),
-                        entry.next_run_ms.?,
-                        entry.events_emitted,
-                    });
-                    return .restored;
-                },
-                .scheduled_command => {
-                    const cmd_auth = switch (authority) {
-                        .run_command => |a| a,
-                        else => return pauseRecovered(registry, entry, .permission_required),
-                    };
-                    const run_cfg = app_monitor_actions.Runtime(App).buildFreshRunConfig(app, agent, adm_arena, cmd_auth) orelse
-                        return pauseRecovered(registry, entry, .permission_required);
-                    const parsed_ms = monitor.schedule.parseEvery(entry.every.?) catch return pauseRecovered(registry, entry, .uncertain);
-                    const interval_ms = monitor.effectiveIntervalMs(parsed_ms);
-                    const baseline: ?monitor.schedule.RunFingerprint = if (entry.baseline) |b|
-                        .{ .output_hash = b.output_hash, .exit_code = b.exit_code }
-                    else
-                        null;
-                    registry.restoreScheduledCommand(
-                        entry.id,
-                        entry.label,
-                        entry.command,
-                        entry.every.?,
-                        interval_ms,
-                        entry.started_at_ms,
-                        entry.next_run_ms.?,
-                        entry.until,
-                        entry.events_emitted,
-                        entry.first_run_done,
-                        baseline,
-                        entry.last_hash,
-                        entry.workspace_root,
-                        monitor.fromSavedPlacement(entry.placement.?),
-                        entry.placement_profile,
-                        run_cfg,
-                    ) catch |err| {
-                        debug_trace.logf("monitor", "event=restore_failed id={f} err={s}", .{ monitor.traceId(entry.id), @errorName(err) });
-                        return .failed;
-                    };
-                    debug_trace.logf("monitor", "event=restored id={f} kind=scheduled_command next_run_ms={d} events_emitted={d}", .{
-                        monitor.traceId(entry.id),
-                        entry.next_run_ms.?,
-                        entry.events_emitted,
-                    });
-                    return .restored;
-                },
-                .stream => {
-                    const cmd_auth = switch (authority) {
-                        .run_command => |a| a,
-                        else => return pauseRecovered(registry, entry, .permission_required),
-                    };
-                    const run_cfg = app_monitor_actions.Runtime(App).buildFreshRunConfig(app, agent, adm_arena, cmd_auth) orelse
-                        return pauseRecovered(registry, entry, .permission_required);
-                    var stored_cfg = monitor.StoredRunConfig.cloneFrom(app.alloc, run_cfg) catch return .failed;
-                    registry.restoreStream(
-                        entry.id,
-                        "",
-                        entry.label,
-                        entry.command,
-                        entry.started_at_ms,
-                        entry.until,
-                        entry.events_emitted,
-                        entry.last_hash,
-                        entry.workspace_root,
-                        monitor.fromSavedPlacement(entry.placement.?),
-                        entry.placement_profile,
-                        true,
-                    ) catch |err| {
-                        debug_trace.logf("monitor", "event=restore_failed id={f} err={s}", .{ monitor.traceId(entry.id), @errorName(err) });
-                        stored_cfg.deinit();
-                        return .failed;
-                    };
-                    return .{ .stream_pending = .{
-                        .id = entry.id,
-                        .command = entry.command,
-                        .events_emitted = entry.events_emitted,
-                        .run_cfg = stored_cfg,
-                    } };
-                },
-            }
-        }
-
-        fn pauseRecovered(registry: *monitor.Registry, entry: saved.Entry, pause_kind: saved.PauseKind) AdmissionRestoreResult {
-            const reason = saved.defaultPauseReason(pause_kind, entry.kind);
-            registry.restorePaused(entry, reason) catch |err| {
-                debug_trace.logf("monitor", "event=restore_paused_failed id={f} err={s}", .{ monitor.traceId(entry.id), @errorName(err) });
-                return .failed;
-            };
-            debug_trace.logf("monitor", "event=restore_paused id={f} reason={s}", .{ monitor.traceId(entry.id), @tagName(pause_kind) });
-            return .{ .paused = .{ .reason = reason } };
-        }
 
         /// Evaluates automatic-upgrade readiness for `agent`'s monitors without
         /// blocking I/O or user prompts (R2.1). Re-runs exact noninteractive
@@ -632,31 +343,7 @@ pub fn Runtime(comptime App: type) type {
                 .placement_profile = stream.placement_profile,
                 .events_emitted = stream.events_emitted,
             };
-            const args_json = saved.buildCommandStartArgsJson(adm_arena, entry) catch return false;
-            const call: types.ToolCall = .{
-                .id = stream.id,
-                .name = "monitor",
-                .arguments_json = args_json,
-            };
-            const expected_placement: tool_admission.ExpectedPlacement = .{
-                .placement = saved_placement,
-                .profile = stream.placement_profile,
-            };
-            const outcome = app_agent_runtime.Runtime(App).monitorStartReadmissionOutcome(
-                app,
-                agent,
-                adm_arena,
-                call,
-                expected_placement,
-            ) catch return false;
-
-            if (outcome.tool_failure != null or outcome.decision.isDenied()) return false;
-            const authority = outcome.execution_authority orelse return false;
-            const cmd_auth = switch (authority) {
-                .run_command => |a| a,
-                else => return false,
-            };
-            return app_monitor_actions.Runtime(App).buildFreshRunConfig(app, agent, adm_arena, cmd_auth) != null;
+            return app_monitor_actions.Runtime(App).admit(app, agent, adm_arena, entry, null) == .command;
         }
 
         /// Flushes any unsaved monitor record change for `agent`'s `session_id`
@@ -1597,7 +1284,7 @@ pub fn Runtime(comptime App: type) type {
 
         fn tickMonitors(app: *App, agent: *AppAgent, now_ms: i64) void {
             const registry = &agent.monitors;
-            if (!followOpenSession(app, agent, registry, now_ms)) return;
+            if (!followOpenSession(app, agent, registry)) return;
             reconcileStoppingExecs(app, agent, registry);
             const stopping_for_restart = if (comptime @hasField(@TypeOf(agent.*), "worker") and @hasDecl(@FieldType(@TypeOf(agent.*), "worker"), "stopsForRestart"))
                 agent.worker.stopsForRestart()
@@ -1636,15 +1323,14 @@ pub fn Runtime(comptime App: type) type {
         }
 
         /// Follows `agent`'s open session. The monitors of one that closed stop,
-        /// and one that opened, by launch, the picker, or `/resume`, gets the
-        /// note of the monitors that were running, if any.
-        fn followOpenSession(app: *App, agent: *AppAgent, registry: *monitor.Registry, now_ms: i64) bool {
+        /// and the newly opened session restores only its own monitors.
+        fn followOpenSession(app: *App, agent: *AppAgent, registry: *monitor.Registry) bool {
             const followed = registry.followSession(Session.activeSessionId(agent), agent.session_persistence.conversation) catch |err| {
                 debug_trace.logf("monitor", "event=session_follow_deferred err={s}", .{@errorName(err)});
                 return false;
             };
             if (followed.departed) |departed| stopDeparted(app, agent, registry, departed);
-            if (followed.opened) noteLeftRunning(app, agent, now_ms);
+            if (followed.opened) restoreSession(app, agent);
             return true;
         }
 
@@ -1878,7 +1564,8 @@ pub fn Runtime(comptime App: type) type {
             agent: anytype,
             registry: *monitor.Registry,
             mon_id: []const u8,
-            launch: *const monitor.ScheduledLaunch,
+            command: []const u8,
+            config: monitor.RunConfigInput,
         ) bool {
             switch (registry.persistNow(app.alloc, io_mod.homeDir(), Session.activeSessionId(agent), monitor.stop_save_max_attempts)) {
                 .saved, .unsaved_session => {},
@@ -1894,33 +1581,14 @@ pub fn Runtime(comptime App: type) type {
             }
             const runtime = &agent.managed_executions;
             var exec_id_buf: [64]u8 = undefined;
-            const exec_id = runtime.generatedId(&exec_id_buf) catch |err| {
-                debug_trace.logf("monitor", "event=scheduled_launch_failed id={f} err={s}", .{ monitor.traceId(mon_id), @errorName(err) });
-                registry.cancelScheduledInFlight(mon_id);
-                _ = registry.persistNow(app.alloc, io_mod.homeDir(), Session.activeSessionId(agent), 1);
-                return false;
-            };
-            const cfg = launch.run_config.toInput();
-            var prepared = runtime.startCaptured(app.alloc, .{
-                .execution_id = exec_id,
-                .command = launch.command,
-                .cwd = cfg.cwd,
-                .environment = cfg.environment,
-                .authority = cfg.authority,
-                .sandbox = cfg.sandbox,
-                .identity = cfg.identity,
-                .max_output_bytes = monitor.max_unread_output_bytes,
+            const exec_id = monitor.launchCommand(runtime, app.alloc, &exec_id_buf, command, config, .{
                 .timeout_ms = monitor.runTimeoutMs(),
-                .command_artifact_dir = cfg.command_artifact_dir,
-                .yield_time_ms = 0,
             }) catch |err| {
                 debug_trace.logf("monitor", "event=scheduled_launch_failed id={f} err={s}", .{ monitor.traceId(mon_id), @errorName(err) });
                 registry.cancelScheduledInFlight(mon_id);
                 _ = registry.persistNow(app.alloc, io_mod.homeDir(), Session.activeSessionId(agent), 1);
                 return false;
             };
-            defer prepared.deinit(app.alloc);
-            cancelRead(runtime, exec_id, prepared.reservation_id);
             const attached = registry.attachScheduledExec(mon_id, exec_id) catch false;
             if (!attached) {
                 stopOneBackground(runtime, registry.alloc, exec_id, "removed_during_launch");
@@ -1965,7 +1633,7 @@ pub fn Runtime(comptime App: type) type {
                 return;
             }
 
-            _ = spawnAndAttachScheduledRun(app, agent, registry, item.id, &launch);
+            _ = spawnAndAttachScheduledRun(app, agent, registry, item.id, launch.command, launch.run_config.toInput());
         }
 
         fn completeScheduledEntry(
@@ -2417,7 +2085,7 @@ test "monitor controls: menu enqueues real deferred requests, enforces stopping/
     const Rt = Runtime(MenuControlTestApp);
     try Rt.openMenu(&app);
 
-    // Pause idle schedule -> immediate pause; Resume enqueues real `.resume_scheduled` on owner registry.
+    // An idle schedule pauses immediately and queues Resume on the owner.
     try std.testing.expect(try Rt.submitMenu(&app));
     try std.testing.expect(Rt.moveMenu(&app, 1));
     try std.testing.expect(try Rt.submitMenu(&app));
@@ -2427,7 +2095,8 @@ test "monitor controls: menu enqueues real deferred requests, enforces stopping/
         var drained = app.main_agent.monitors.drainDeferredActions();
         defer drained.deinit();
         try std.testing.expectEqual(@as(usize, 1), drained.items().len);
-        try std.testing.expectEqual(monitor.AdmissionAction.resume_scheduled, drained.items()[0].admission.action);
+        try std.testing.expectEqual(monitor.AdmissionAction.@"resume", drained.items()[0].admission.action);
+        try std.testing.expectEqual(monitor.SourceKind.scheduled_command, drained.items()[0].admission.kind);
     }
 
     // Change interval rejects out-of-range and enqueues valid 15m onto owner registry.
@@ -2468,7 +2137,7 @@ test "monitor controls: menu enqueues real deferred requests, enforces stopping/
         try std.testing.expectEqual(@as(usize, 0), drained.items().len);
     }
 
-    // Active stream pause enters `.stopping`, then after finishPauseStop Resume enqueues `.resume_stream`.
+    // A stream can resume only after its process stops.
     try std.testing.expect(Rt.backMenu(&app));
     try std.testing.expect(try Rt.submitMenu(&app));
     try std.testing.expect(Rt.moveMenu(&app, 1));
@@ -2487,7 +2156,8 @@ test "monitor controls: menu enqueues real deferred requests, enforces stopping/
     // A session switch must drop the pending resume, even if a new monitor reuses the ID.
     const queued = app.main_agent.monitors.pending_actions.items;
     try std.testing.expectEqual(1, queued.len);
-    try std.testing.expectEqual(monitor.AdmissionAction.resume_stream, queued[0].admission.action);
+    try std.testing.expectEqual(monitor.AdmissionAction.@"resume", queued[0].admission.action);
+    try std.testing.expectEqual(monitor.SourceKind.stream, queued[0].admission.kind);
     try std.testing.expectEqualStrings(stream_id, queued[0].monitorId());
     const switched = try app.main_agent.monitors.followSession("sess-2", 2);
     if (switched.departed) |departed| app.main_agent.monitors.freeDeparted(departed);

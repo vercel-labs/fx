@@ -2613,6 +2613,41 @@ scenario("monitor controls: pause/resume, check now without overlap, change inte
   await shell.quit();
 });
 
+scenario("monitor controls: a restarted schedule records its new ID before its first check", async (profile) => {
+  const command = 'if test -f record-path; then cp "$(cat record-path)" snapshot.tmp && mv snapshot.tmp snapshot; fi; echo run >> checks';
+  profile.script("Start scheduled checks.", [
+    () => fakeGatewayToolCall("schedule", "monitor", { action: "start", command, every: "5m", label: "checks" }),
+    () => fakeGatewayFinalText("CHECKS_READY"),
+  ]);
+  const shell = await profile.launch({ env: TRACED });
+  const t = shell.session;
+  await t.sendText("Start scheduled checks.");
+  await t.waitForReplyAndTurnEnd("CHECKS_READY", 30_000);
+  const path = recordPath(profile, shell.current()!);
+  await waitFor(() => existsSync(path) && JSON.parse(readFileSync(path, "utf8")).monitors[0]?.first_run_done, "initial check to settle");
+  await t.sendText("/monitor stop mon-1");
+  await t.waitForText("Monitor mon-1 stopped.", 15_000);
+  writeFileSync(join(profile.workspace, "record-path"), path);
+  await t.sendText("/monitor");
+  await t.waitForText("No monitors are running.", 10_000);
+  await t.sendKeys("Tab");
+  await t.waitForText("Recent monitors 1", 10_000);
+  await t.sendKeys("Enter");
+  await t.waitForText("Restart schedule", 10_000);
+  await t.sendKeys("Enter");
+  await t.waitForText("Monitor mon-2 started.", 15_000);
+  const snapshot = join(profile.workspace, "snapshot");
+  await waitFor(() => existsSync(snapshot), "restarted command to capture its snapshot");
+  const { monitors } = JSON.parse(readFileSync(snapshot, "utf8"));
+  expect(monitors).toHaveLength(1);
+  expect(monitors[0]).toMatchObject({ id: "mon-2", every: "5m", in_flight: true });
+  await t.sendKeys("Escape");
+  await t.waitForText("Recent monitors 1", 10_000);
+  await t.sendKeys("Escape");
+  await t.waitForPane(pane => !pane.includes("Recent monitors 1") && pane.includes("waiting on 1 monitor"), 10_000);
+  await shell.quit();
+});
+
 scenario("monitor controls: an exact saved reminder approval covers resume and restart but not a different interval", async (profile) => {
   const args = { action: "start", every: "1d", prompt: "Check the build" };
   profile.script("Set a reminder without a label.", [
