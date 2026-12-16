@@ -9,8 +9,11 @@
 //! at the key, and nothing opened over the composer or took it since
 //! (`cutLanding`), so the landing closes and cancels nothing the person did
 //! not see at the key. Otherwise the text stays and the status line says
-//! why. One copy runs at a time. The App owns the job, and its shutdown
-//! leaves or frees it (R3.9).
+//! why. One copy runs at a time, and one press that comes while it runs
+//! waits for it, so a quick Cmd+C then Cmd+X lands both, in order, as when
+//! the copy ran on the loop; a press past that one is refused with a note.
+//! The App owns the job and the waiting press, and its shutdown leaves or
+//! frees them (R3.9).
 
 const std = @import("std");
 const host = @import("../hosts/host.zig");
@@ -148,6 +151,9 @@ pub const Copy = struct {
 
 pub const State = struct {
     job: loop_job.Job(Copy) = .{},
+    /// A press that came while `job` ran. It starts once that copy lands
+    /// (`startWaiting`), so it is set only while `job` runs.
+    waiting: ?Copy = null,
 
     /// Whether a copy runs or waits for the tick, so the loop looks again
     /// soon.
@@ -155,16 +161,56 @@ pub const State = struct {
         return self.job.running();
     }
 
+    /// Whether a press already waits, so the next one is refused.
+    pub fn full(self: *const State) bool {
+        return self.waiting != null;
+    }
+
+    /// Starts `copy`, or keeps it until the running copy lands. On success
+    /// the state owns `copy`; on error it stays the caller's.
+    pub fn begin(self: *State, alloc: std.mem.Allocator, copy: Copy) !void {
+        if (self.full()) return error.JobBusy;
+        if (self.job.running()) {
+            self.waiting = copy;
+            return;
+        }
+        try self.job.begin(alloc, copy);
+    }
+
+    const NotStarted = struct { kind: Kind, err: anyerror };
+
+    /// Starts the press that waited, once the copy it waited for was taken.
+    /// A press that cannot start is freed, and comes back so the caller
+    /// says so.
+    pub fn startWaiting(self: *State, alloc: std.mem.Allocator) ?NotStarted {
+        var copy = self.waiting orelse return null;
+        self.waiting = null;
+        self.job.begin(alloc, copy) catch |err| {
+            const kind = copy.press.kind;
+            copy.deinit();
+            return .{ .kind = kind, .err = err };
+        };
+        return null;
+    }
+
     /// The process's exit: a copy that ends by `deadline_ms` is freed, and
-    /// one that has not is left to the exit, which stops its child.
+    /// one that has not is left to the exit, which stops its child. A press
+    /// that waits never starts.
     pub fn leaveForExit(self: *State, deadline_ms: i64) void {
+        self.dropWaiting();
         self.job.leaveForExit(deadline_ms);
     }
 
     /// A copy stops at the host's own 2 second limit, so this wait is
     /// bounded (`native.zig` `clipboard_child_timeout_seconds`).
     pub fn deinit(self: *State) void {
+        self.dropWaiting();
         self.job.deinit();
+    }
+
+    fn dropWaiting(self: *State) void {
+        if (self.waiting) |*copy| copy.deinit();
+        self.waiting = null;
     }
 };
 
@@ -268,6 +314,11 @@ const HeldClipboard = struct {
     }
 };
 
+fn takeLanded(state: *State) Copy {
+    while (state.job.poll() == null) std.atomic.spinLoopHint();
+    return state.job.take().?;
+}
+
 test "a copy runs off the calling thread with its own copy of the text, and one at a time" {
     const io = std.testing.io;
     for ([_]bool{ true, false }) |succeeds| {
@@ -275,23 +326,74 @@ test "a copy runs off the calling thread with its own copy of the text, and one 
         var state: State = .{};
         defer state.deinit();
         var text = "selected".*;
-        try state.job.begin(testing.allocator, try Copy.init(testing.allocator, held.clipboard(), &text, pressed));
+        try state.begin(testing.allocator, try Copy.init(testing.allocator, held.clipboard(), &text, pressed));
         // The task reads its copy, not the composer's buffer.
         @memset(&text, 'x');
         held.entered.waitUncancelable(io);
         try testing.expect(state.running());
         try testing.expect(state.job.take() == null);
-        var second = try Copy.init(testing.allocator, held.clipboard(), "second", pressed);
-        try testing.expectError(error.JobBusy, state.job.begin(testing.allocator, second));
-        second.deinit();
 
         held.release.set(io);
-        while (state.job.poll() == null) std.atomic.spinLoopHint();
-        var done = state.job.take().?;
+        var done = takeLanded(&state);
         defer done.deinit();
         try testing.expectEqual(succeeds, done.copied);
         try testing.expectEqualStrings("selected", held.copied[0..held.copied_len]);
         try testing.expectEqual(pressed, done.press);
+        try testing.expect(state.startWaiting(testing.allocator) == null);
         try testing.expect(!state.running());
+    }
+}
+
+test "a press while a copy runs waits for it and then runs, and a press past it is refused" {
+    const io = std.testing.io;
+    var held: HeldClipboard = .{};
+    var state: State = .{};
+    defer state.deinit();
+    // Released on every exit, so a failed check never leaves a task waiting
+    // for state.deinit to cancel it.
+    defer held.release.set(io);
+    try state.begin(testing.allocator, try Copy.init(testing.allocator, held.clipboard(), "first", pressed));
+    held.entered.waitUncancelable(io);
+
+    var cut = pressed;
+    cut.kind = .cut;
+    try state.begin(testing.allocator, try Copy.init(testing.allocator, held.clipboard(), "second", cut));
+    try testing.expect(state.full());
+    var third = try Copy.init(testing.allocator, held.clipboard(), "third", pressed);
+    try testing.expectError(error.JobBusy, state.begin(testing.allocator, third));
+    third.deinit();
+
+    held.release.set(io);
+    var first = takeLanded(&state);
+    defer first.deinit();
+    try testing.expectEqualStrings("first", first.text);
+    try testing.expect(state.startWaiting(testing.allocator) == null);
+    try testing.expect(!state.full());
+    var second = takeLanded(&state);
+    defer second.deinit();
+    try testing.expectEqualStrings("second", second.text);
+    try testing.expectEqual(Kind.cut, second.press.kind);
+    try testing.expectEqualStrings("second", held.copied[0..held.copied_len]);
+    try testing.expect(!state.running());
+}
+
+test "a press that waits is freed at shutdown and at the exit, and never runs" {
+    const io = std.testing.io;
+    for ([_]bool{ false, true }) |at_exit| {
+        var held: HeldClipboard = .{};
+        var state: State = .{};
+        defer state.deinit();
+        // Released on every exit, so a failed check never leaves a task
+        // waiting for state.deinit to cancel it.
+        defer held.release.set(io);
+        try state.begin(testing.allocator, try Copy.init(testing.allocator, held.clipboard(), "first", pressed));
+        held.entered.waitUncancelable(io);
+        try state.begin(testing.allocator, try Copy.init(testing.allocator, held.clipboard(), "second", pressed));
+
+        held.release.set(io);
+        if (at_exit) state.leaveForExit(std.math.maxInt(i64)) else state.deinit();
+        try testing.expect(!state.running());
+        try testing.expect(!state.full());
+        try testing.expectEqualStrings("first", held.copied[0..held.copied_len]);
     }
 }

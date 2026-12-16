@@ -269,9 +269,11 @@ describe.skipIf(SKIP)("tui: interrupt recovery", () => {
 
       session.sendKeysImmediate(["C-c", "o", "k", "Enter"]);
       await waitForCondition(() => followUp.started, "follow-up request after tool completion");
-      const activePane = await session.waitForAllText(["Read probe.txt", "Working"], TIMEOUT);
+      // The step after the read keeps the row on Running until its model
+      // shows what it does, and the row stays live and cancellable.
+      const activePane = await session.waitForAllText(["Read probe.txt", "Running ("], TIMEOUT);
       expect(activePane).toContain("Read probe.txt");
-      expect(activePane).toContain("Working");
+      expect(activePane).toContain("Running (");
       expect(gateway.requests[1]!.body).toContain("<turn_aborted>");
       expect(gateway.requests[1]!.body).not.toContain("<user_steering>");
       expect(countOccurrences(readTrace(tracePath), "event=worker_begin")).toBe(2);
@@ -279,7 +281,7 @@ describe.skipIf(SKIP)("tui: interrupt recovery", () => {
       await session.sendKeys("C-o");
       await session.waitForText("esc close · pgup/pgdn scroll", TIMEOUT);
       await session.sendKeys("C-o");
-      await session.waitForText("Working", TIMEOUT);
+      await session.waitForText("Running (", TIMEOUT);
       await session.sendKeys("C-c");
       await waitForCondition(() => followUp.cancelled, "follow-up cancellation");
       await waitForCondition(

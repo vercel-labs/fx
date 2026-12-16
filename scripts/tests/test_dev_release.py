@@ -10,7 +10,7 @@ import textwrap
 import unittest
 
 from scripts.tests.test_ci_modules import ci_runs_module
-from scripts.tests.workflow_text import comment_out, has_line, step_start, top_level_block, trigger_blocks, workflow_jobs
+from scripts.tests.workflow_text import comment_out, has_line, permissions_entries, step_start, top_level_block, trigger_blocks, workflow_jobs
 
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
@@ -136,6 +136,12 @@ def has_dev_gate_input(workflow: str) -> bool:
 def job_key(job: str, key: str) -> str:
     match = re.search(rf"^    {re.escape(key)}:(.*(?:\n      .*)*)", job, re.MULTILINE)
     return "" if match is None else match.group(1).strip()
+
+
+def job_permissions(job: str) -> dict[str, str]:
+    """The scopes of the job's own `permissions:` block, read with
+    permissions_entries, or none when the job has no such key."""
+    return permissions_entries(job, "    ") or {}
 
 
 def needs(job: str) -> set[str]:
@@ -268,7 +274,7 @@ class DevReleaseScheduleTests(unittest.TestCase):
         self.assertTrue(has_line(select, "GATE_RESULT: ${{ needs.gate.result }}"))
         self.assertTrue(has_line(select, "HEAD_SHA: ${{ github.sha }}"))
         self.assertIn("python3 -m scripts.green_main pick", select)
-        self.assertTrue(has_line(job_key(select, "permissions"), "actions: read"))
+        self.assertEqual("read", job_permissions(select).get("actions"))
         self.assertIn("fetch-depth: 0", select)
 
     def test_the_green_build_waits_for_a_successful_pick(self) -> None:
@@ -392,9 +398,9 @@ class DevReleaseScheduleTests(unittest.TestCase):
         # releases.fx.sh served dev.json 335 s past its 60 s cache age, so the
         # forward-only rule must not take the channel's commit from the CDN.
         publish = self.jobs["publish"]
-        permissions = job_key(publish, "permissions")
-        self.assertTrue(has_line(permissions, "actions: read"))
-        self.assertTrue(has_line(permissions, "contents: read"))
+        permissions = job_permissions(publish)
+        self.assertEqual("read", permissions.get("actions"))
+        self.assertEqual("read", permissions.get("contents"))
         decide = step_script(publish, DECIDE_STEP)
         self.assertIn('"$CHANNEL_SHA"', decide)
         self.assertNotIn("releases.fx.sh", decide)
@@ -432,7 +438,19 @@ class DevReleaseScheduleTests(unittest.TestCase):
             with self.subTest(scope):
                 # Comment out the publish job's own line, not an earlier one.
                 broken = comment_out(publish, scope)
-                self.assertFalse(has_line(job_key(broken, "permissions"), scope))
+                self.assertNotIn(scope.split(":")[0], job_permissions(broken))
+
+    def test_the_permissions_reader_refuses_what_yaml_refuses(self) -> None:
+        # The deep review of #6524: job_key read the permissions as text, so a
+        # scope under a one-line value or a scope given twice counted.
+        self.assertEqual({"actions": "read"}, job_permissions("    permissions: # least\n      actions: read # why\n    steps:\n"))
+        self.assertEqual({}, job_permissions("    runs-on: x\n"))
+        for job, message in (
+            ("    permissions: read-all\n      actions: read\n", "under a one-line value"),
+            ("    permissions:\n      actions: write\n      actions: read\n", "appears twice"),
+        ):
+            with self.subTest(job=job), self.assertRaisesRegex(AssertionError, message):
+                job_permissions(job)
 
     def test_publish_downloads_only_its_own_artifacts(self) -> None:
         self.assertEqual(artifact_names(self.workflow, "actions/upload-artifact@v4"), [])
