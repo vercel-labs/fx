@@ -1527,7 +1527,7 @@ const App = struct {
     /// thread blocked on the network or a disk scan cannot hold the prompt.
     /// The caller must end the process without further teardown; the returned
     /// handoff is owned by the caller.
-    pub fn shutdownForProcessExit(self: *App) app_session_runtime.ShutdownOutcome {
+    pub fn shutdownForProcessExit(self: *App, upgrade: ?app_entry_runtime.Upgrade) app_session_runtime.ShutdownOutcome {
         // The process ends here, so every session closed below reports exit, whatever brought it here. A hangup
         // closes without setting should_exit, and its SessionEnd hooks would otherwise run as a switch.
         self.should_exit = true;
@@ -1564,6 +1564,10 @@ const App = struct {
             AgentsAppRuntime.discardChildSubmissions(self);
         InputAppRuntime.endLatePasteForExit(self);
         var resume_line_buffer: [512]u8 = undefined;
+        const resume_id = self.exitResumeId();
+        var restart_arena = std.heap.ArenaAllocator.init(self.alloc);
+        defer restart_arena.deinit();
+        const restart = app_entry_runtime.deadlineRestart(restart_arena.allocator(), upgrade, resume_id, main_agent.session_persistence.shutdown_failure);
         // One deadline bounds the whole exit. Each wait below ends by its
         // handover, and past it the closer cuts the exit: it saves and stops,
         // and the turn this exit did not finish stays open for the next
@@ -1575,7 +1579,8 @@ const App = struct {
         app_lifecycle.beginExit(.{
             .owed_notices = owed_notices,
             .dropped_prompts = dropped_prompts,
-            .resume_line = self.exitResumeLine(&resume_line_buffer),
+            .resume_line = if (resume_id) |id| ui_render.formatOwnResumeHandoff(&resume_line_buffer, id) catch null else null,
+            .restart = restart,
         });
         const handover_ms = closer.exitHandoverMs() orelse io_mod.awakeMilliTimestamp();
         if (comptime !host_target.is_wasm) {
@@ -1926,15 +1931,9 @@ const App = struct {
         );
     }
 
-    /// The resume line a cut of the exit writes, formatted into `buffer`:
-    /// the saved session of the instance that holds the resume request, as
-    /// its own close would name it, in fx's own theme, as the exit prints it
-    /// once it released a named one (`releaseAppliedThemes`). Null when that
-    /// close would name none.
-    fn exitResumeLine(self: *App, buffer: []u8) ?[]const u8 {
+    fn exitResumeId(self: *App) ?[]const u8 {
         const holder = AgentsAppRuntime.resumeIntentHolder(self) orelse return null;
-        const id = SessionAppRuntime.exitResumeSessionId(holder) orelse return null;
-        return ui_render.formatOwnResumeHandoff(buffer, id) catch null;
+        return SessionAppRuntime.exitResumeSessionId(holder);
     }
 
     /// A wait of the exit ran out at its handover: the closer cuts the exit

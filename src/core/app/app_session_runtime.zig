@@ -5922,6 +5922,7 @@ pub fn Runtime(comptime App: type) type {
         }
 
         pub fn recordShutdownFailure(agent: *AppAgent, err: anyerror) void {
+            app_lifecycle.noteExitSaveFailure();
             if (agent.session_persistence.shutdown_failure == null) {
                 agent.session_persistence.shutdown_failure = err;
             }
