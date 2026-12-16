@@ -28,6 +28,7 @@ BillingWait mutant-no-interval BoundedRate
 BillingWait mutant-answer-after-done NoAnswerToEnded
 BillingWait mutant-account-switch SameAccount
 BillingWait mutant-retell-own-try ParentToldOnce
+BillingWait mutant-signal-storm SignalTriesBounded
 BillingWait simulate-ideal simulate $sim
 BillingWait simulate-nonideal simulate $sim
 EOV

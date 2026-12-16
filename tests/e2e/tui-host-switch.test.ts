@@ -547,6 +547,7 @@ async function reportBehindAnsweredPrompt(prompt: "approval" | "out_of_credits")
   const reports: string[] = [];
   let writerCalls = 0;
   let writerDone = false;
+  let personAnswered = false;
   let tracePath = "";
   const env: Record<string, string> = {};
   const promptText = prompt === "approval" ? "Subagent writer needs permission" : "Out of credits. What should fx do?";
@@ -563,6 +564,9 @@ async function reportBehindAnsweredPrompt(prompt: "approval" | "out_of_credits")
     if (latest.includes("SWITCH_WRITE_TASK")) {
       writerCalls += 1;
       if (writerCalls > 1) {
+        // A request of main's that works sends the writer's wait again by
+        // itself, once; only the person's answer finds credits.
+        if (prompt === "out_of_credits" && !personAnswered) return outOfCredits();
         writerDone = true;
         return text("child_done", "SWITCH_WRITER_DONE");
       }
@@ -592,6 +596,13 @@ async function reportBehindAnsweredPrompt(prompt: "approval" | "out_of_credits")
     // prompt keeps back. Answer the prompt once the worker holds the report, or
     // the report started anyway.
     await until("the report to wait for the first turn", () => traceHas(tracePath, "event=commit_gate_held") || reports.length >= 1);
+    if (prompt === "out_of_credits") {
+      // Main's request worked while the writer waited, so the writer's wait
+      // sent again by itself and waits again; the person answers that one.
+      await until("the writer's wait to wait again", () => traceHas(tracePath, "billing wait takes no signal"));
+      await session.waitForText(promptText, 30_000);
+      personAnswered = true;
+    }
     await session.sendKeys("1");
     await until("main's request for the helper's report", () => reports.length >= 1);
     expectReportCarriesFirstTurn(reports[0]!, "SWITCH_MAIN_ONE", ["main_w", "main_h"]);
@@ -782,6 +793,7 @@ async function reportWhilePromptStaysOpen(prompt: "approval" | "out_of_credits" 
   const reports: string[] = [];
   let writerCalls = 0;
   let writerDone = false;
+  let personAnswered = false;
   let tracePath = "";
   const env: Record<string, string> = {};
   const promptText = prompt === "approval" ? "Subagent writer needs permission" : "Out of credits. What should fx do?";
@@ -798,6 +810,9 @@ async function reportWhilePromptStaysOpen(prompt: "approval" | "out_of_credits" 
     if (latest.includes("SWITCH_WRITE_TASK")) {
       writerCalls += 1;
       if (writerCalls > 1) {
+        // A request of main's that works sends the writer's wait again by
+        // itself, once; only the person's answer finds credits.
+        if (prompt === "out_of_credits" && !personAnswered) return outOfCredits();
         writerDone = true;
         return text("child_done", "SWITCH_WRITER_DONE");
       }
@@ -908,7 +923,16 @@ async function reportWhilePromptStaysOpen(prompt: "approval" | "out_of_credits" 
     }
 
     if (prompt === "none") writerReleased.release();
-    else await session.sendKeys("1");
+    else {
+      if (prompt === "out_of_credits") {
+        // Main's request worked while the writer waited, so the writer's wait
+        // sent again by itself and waits again; the person answers that one.
+        await until("the writer's wait to wait again", () => traceHas(tracePath, "billing wait takes no signal"));
+        await session.waitForText(promptText, 30_000);
+        personAnswered = true;
+      }
+      await session.sendKeys("1");
+    }
     if (prompt === "approval") {
       // A typed turn owes no report, so the write and the writer's own answer
       // stand in for it; the out_of_credits variant still covers

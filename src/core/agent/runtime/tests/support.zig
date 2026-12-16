@@ -848,6 +848,9 @@ pub const FakeAgentRuntimeDeps = struct {
     out_of_credits_choices: []const runtime_deps.OutOfCreditsChoice = &.{},
     out_of_credits_index: usize = 0,
     out_of_credits_count: usize = 0,
+    /// Out-of-credits asks that carried a billing key, so their picker
+    /// would take a billing signal.
+    out_of_credits_signal_asks: usize = 0,
     /// The window closes while the out-of-credits picker is up: every
     /// request in flight is closed, as SIGHUP does, before the answer.
     close_window_at_out_of_credits: bool = false,
@@ -1638,9 +1641,10 @@ pub const FakeAgentRuntimeDeps = struct {
         return .{ .provider = .gateway, .model = try alloc.dupe(u8, model) };
     }
 
-    fn askOutOfCredits(raw: *anyopaque, _: runtime_deps.OutOfCreditsAsk) !runtime_deps.OutOfCreditsChoice {
+    fn askOutOfCredits(raw: *anyopaque, ask: runtime_deps.OutOfCreditsAsk) !runtime_deps.OutOfCreditsChoice {
         const self: *FakeAgentRuntimeDeps = @ptrCast(@alignCast(raw));
         self.out_of_credits_count += 1;
+        if (ask.billing != null) self.out_of_credits_signal_asks += 1;
         if (self.close_window_at_out_of_credits) _ = runtime_request_recovery.RequestRecovery.closeActive();
         if (self.out_of_credits_index < self.out_of_credits_choices.len) {
             const choice = self.out_of_credits_choices[self.out_of_credits_index];

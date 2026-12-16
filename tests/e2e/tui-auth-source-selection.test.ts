@@ -18146,6 +18146,43 @@ tmuxTest("Retry all affected sends each waiting request on the key again once, i
   }
 }, 90_000);
 
+// tests/tla/billing_wait/BillingWait.tla SignalTriesBounded, ParentToldOnce:
+// a subagent's request stays refused while main's work. Main's turn sends the
+// subagent's wait again once; that refusal tells main nothing new and takes
+// no more signals, so no turn of main and no refused request follows.
+tmuxTest("a subagent refused for credits while main works sends again once and starts no loop with main", async () => {
+  home = mkdtempSync(join(tmpdir(), "fx-credits-subagent-loop-"));
+  stderrPath = join(home, "stderr.log");
+  writeFileSync(stderrPath, "");
+  const tracePath = join(home, "trace.log");
+  let childCalls = 0;
+  let notes = 0;
+  gateway = startDynamicFakeGateway(async (body) => {
+    if (!body.includes("LOOP_MAIN_TASK")) {
+      childCalls += 1;
+      return creditsRefusal();
+    }
+    if (!body.includes('"loop_call_1"')) {
+      return fakeGatewayToolCall("loop_call_1", "subagent", { request: { action: "message", agent: "payer", message: "LOOP_CHILD_TASK" } });
+    }
+    if (body.includes("my last request failed and waits for the user")) notes += 1;
+    return fakeGatewayFinalText(`LOOP_MAIN_REPLY_${notes}`);
+  }, { models: [{ id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"] }] });
+  session = await startFx(home, stderrPath, gateway, undefined, tracePath, {
+    FX_TRACE_SCOPES: "recovery", FX_TEST_BILLING_POLL_MS: "600000", FX_PERMISSION_MODE: "full-access",
+  });
+  await session.waitForComposer(TIMEOUT);
+  await session.sendText("LOOP_MAIN_TASK");
+  // Main's turn for the note works and sends the subagent's wait again; the
+  // refusal makes a wait that takes no signal.
+  // A loop shows as a third request of the subagent's.
+  await waitUntil(() => childCalls > 2 || (existsSync(tracePath) && readFileSync(tracePath, "utf8").includes("billing wait takes no signal")), "the subagent's second wait");
+  await session.waitForPane((pane) => pane.includes(creditsQuestion), TIMEOUT);
+  expect(childCalls).toBe(2);
+  expect(notes).toBe(1);
+  expect(readFileSync(stderrPath, "utf8")).toBe("");
+}, 60_000);
+
 // tests/tla/billing_wait/BillingWait.tla TimerFires: nobody answers, and an
 // out-of-credits wait sends again by itself on its poll.
 tmuxTest("an out-of-credits wait sends again by itself on its poll once credits work", async () => {

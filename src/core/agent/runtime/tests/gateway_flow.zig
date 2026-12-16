@@ -14323,6 +14323,35 @@ test "a billing signal at the out-of-credits picker sends the request again at o
     try std.testing.expect(logIndex(&hooks, "interactive_notice:system:Credits work again \u{b7} fx sent the request again") != null);
 }
 
+test "a wait whose signal try is refused again takes no signal until its poll's try is refused" {
+    const alloc = std.testing.allocator;
+    const completions = [_]FakeCompletion{
+        .{ .status = .forbidden, .err_body = out_of_credits_body },
+        .{ .status = .forbidden, .err_body = out_of_credits_body },
+        .{ .status = .forbidden, .err_body = out_of_credits_body },
+        .{ .content = "AFTER_POLL" },
+    };
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    // A signal sends the first wait; its try is refused. The second wait
+    // takes no signal and wakes on its poll; that try is refused too, so the
+    // third wait takes signals again.
+    const choices = [_]runtime_deps.OutOfCreditsChoice{ .signal, .woke, .woke };
+    hooks.out_of_credits_choices = &choices;
+    var fixture = PromptFixture{};
+    var continue_flag: std.atomic.Value(bool) = .init(false);
+    var config = fixture.config();
+    config.recovery_continue_flag = &continue_flag;
+
+    try runFakePrompt(&gateway, &hooks, config, fixture.job());
+
+    try std.testing.expectEqual(@as(usize, 4), gateway.request_models.items.len);
+    try std.testing.expectEqual(@as(usize, 3), hooks.out_of_credits_count);
+    try std.testing.expectEqual(@as(usize, 2), hooks.out_of_credits_signal_asks);
+}
+
 test "a request that works names its billing key: a digest of its API key, never the key, or a sign-in's team" {
     const alloc = std.testing.allocator;
     const completions = [_]FakeCompletion{ .{ .content = "WITH_KEY" }, .{ .content = "WITH_LOGIN" } };

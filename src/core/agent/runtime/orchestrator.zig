@@ -8001,9 +8001,12 @@ fn pushRefusedTeamHint(deps: *const AgentRuntimeDeps, arena: Allocator, job: Que
 
 const UserAnswer = enum {
     resend,
-    /// A credits or budget wait sent again with nobody's answer: on its
-    /// poll, or when another request on its billing key worked.
+    /// A credits or budget wait sent again on its poll, with nobody's
+    /// answer.
     resend_on_poll,
+    /// A credits or budget wait sent again because another request on its
+    /// billing key worked (`BillingWait.tla` SignalSeen).
+    resend_on_signal,
     cancelled,
     switch_model,
     use_gemini_api_key,
@@ -8056,7 +8059,7 @@ const credits_work_again = "Credits work again \u{b7} fx sent the request again"
 /// at once when another request on its billing key worked (`signal`).
 fn resendOnItsOwn(request_recovery: *runtime_request_recovery.RequestRecovery, signal: bool) !UserAnswer {
     // The signal's send is the module's plan now; no tick brings another.
-    if (signal) if (try request_recovery.billingSignal() != null) return .resend_on_poll;
+    if (signal) if (try request_recovery.billingSignal() != null) return .resend_on_signal;
     const answer = try waitForAnswer(request_recovery);
     return if (answer == .resend) .resend_on_poll else answer;
 }
@@ -8095,7 +8098,10 @@ fn waitForUser(
     failure: agent_stream_provider.Failure,
     job: QueuedPrompt,
     budget: ?gateway_error_format.UsedUpBudget,
+    takes_signal: bool,
 ) !UserAnswer {
+    if (kind == .quota and !takes_signal) debug_trace.logf("recovery", "billing wait takes no signal reason=signal_try_refused", .{});
+    const billing: ?runtime_deps.BillingFacts = if (takes_signal) billingFacts(job) else null;
     var send = try request_recovery.failed(.{
         .kind = kind,
         .retry_after_ms = if (kind == .daily_limit) retryAfterMs(failure.retry_after_seconds) else null,
@@ -8120,7 +8126,7 @@ fn waitForUser(
             .heals_in_ms = request_recovery.healsInMs(),
             .poll_ms = request_recovery.billingPollMs(),
             .credential_source = job.credential_source,
-            .billing = billingFacts(job),
+            .billing = billing,
         });
         debug_trace.logf("recovery", "budget choice={s}", .{@tagName(choice)});
         return switch (choice) {
@@ -8142,7 +8148,7 @@ fn waitForUser(
     if (kind == .quota) if (deps.ask_out_of_credits) |ask| {
         const choice = try ask(deps.ctx, .{
             .heals_in_ms = request_recovery.healsInMs(),
-            .billing = billingFacts(job),
+            .billing = billing,
         });
         debug_trace.logf("recovery", "out of credits choice={s}", .{@tagName(choice)});
         return switch (choice) {
@@ -12931,6 +12937,8 @@ fn processQueuedPromptLoop(
         // The send on the wire is a credits or budget wait's own resend: if
         // it works, fx writes this line.
         var heal_line: ?[]const u8 = null;
+        // The send on the wire is a wait's try that a billing signal sent.
+        var signal_try = false;
         var assistant_prefill_recovery_used = false;
         // Malformed tool calls this step has answered with feedback.
         var malformed_tool_call_feedbacks: usize = 0;
@@ -14667,10 +14675,18 @@ fn processQueuedPromptLoop(
                     defer request_recovery.sign_in_renewed = null;
                     const budget = if (kind == .quota) gateway_error_format.usedUpBudget(arena, failure.detail orelse "") else null;
                     heal_line = null;
-                    const answer = try waitForUser(&request_recovery, deps, kind, failure, job, budget);
+                    // A signal's try refused again: requests on the key work
+                    // while this one does not, such as on a model the account
+                    // may not use. Its wait takes no signal until its poll or
+                    // the person tries again, so signals never drive a loop
+                    // (`BillingWait.tla` SignalTriesBounded).
+                    const takes_signal = !signal_try;
+                    signal_try = false;
+                    const answer = try waitForUser(&request_recovery, deps, kind, failure, job, budget, takes_signal);
                     switch (answer) {
-                        .resend, .resend_on_poll => {
-                            if (answer == .resend_on_poll) heal_line = if (budget != null) budget_works_again else credits_work_again;
+                        .resend, .resend_on_poll, .resend_on_signal => {
+                            if (answer != .resend) heal_line = if (budget != null) budget_works_again else credits_work_again;
+                            signal_try = answer == .resend_on_signal;
                             stream_result.deinit(arena);
                             stream_result_set = false;
                             http_failure_notice_shown = false;
@@ -15169,6 +15185,7 @@ fn processQueuedPromptLoop(
                 (settled_disposition == .completed or settled_disposition == .length_limited))
             {
                 try request_recovery.succeeded();
+                signal_try = false;
                 if (heal_line) |line| {
                     heal_line = null;
                     if (deps.push_interactive_notice) |push| try push(deps.ctx, .{

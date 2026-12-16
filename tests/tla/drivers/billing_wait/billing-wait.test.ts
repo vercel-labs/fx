@@ -25,7 +25,7 @@
 //   FX_TLA_BIN=<binary>   drives another build (a build before the plan
 //                         limit fails every rule here)
 import { expect, test } from "bun:test";
-import { mkdtempSync, mkdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { runTeardown } from "../../../evals/eval-helpers";
@@ -273,6 +273,9 @@ class GatewayWindows {
   home = "";
   workspace = "";
   funded = false;
+  /** Markers whose requests the account refuses even while funded, as for a
+   * model it may not use. */
+  refused: string[] = [];
   windows: Array<Awaited<ReturnType<Helpers["TmuxSession"]["create"]>>> = [];
   gateway: ReturnType<Helpers["startDynamicFakeGateway"]> | null = null;
 
@@ -281,8 +284,14 @@ class GatewayWindows {
   async start() {
     const evals = await import(join(worktree, "tests", "evals", "eval-helpers.ts"));
     this.gateway = this.helpers.startDynamicFakeGateway((body: string) => {
-      if (!this.funded) return creditsRefusal();
-      const marker = this.markers.find((word) => body.includes(word)) ?? "BW";
+      if (!this.funded || this.refused.some((word) => body.includes(word))) return creditsRefusal();
+      // The newest prompt's marker: a later prompt's body holds the earlier ones.
+      let marker = "BW";
+      let at = -1;
+      for (const word of this.markers) {
+        const found = body.lastIndexOf(word);
+        if (found > at) [marker, at] = [word, found];
+      }
       return this.helpers.fakeGatewaySse([
         { type: "text-delta", id: "done", delta: `${marker}_DONE` },
         { type: "finish", finishReason: { unified: "stop", raw: "stop" } },
@@ -348,6 +357,17 @@ class GatewayWindows {
       console.log(`\n===== ${what} =====\n${await window.capturePane().catch(() => "")}\n===== end =====\n`);
       throw new Error(`${what}: ${(err as Error).message}`, { cause: err });
     }
+  }
+
+  /** The signal counts of the keys that ever raised one (`generation` under
+   * `~/.fx/billing/<key>/`). */
+  signals(): number[] {
+    const root = join(this.home, ".fx", "billing");
+    if (!existsSync(root)) return [];
+    return readdirSync(root)
+      .map((key) => join(root, key, "generation"))
+      .filter((path) => existsSync(path))
+      .map((path) => Number(readFileSync(path, "utf8").trim()));
   }
 
   /** The completion requests that carried `marker`, with their keys. */
@@ -456,3 +476,32 @@ test("BillingWait: a subagent's plan limit that stays tells main once, however o
   }
   await window.stop();
 }, TIMEOUT * 2);
+
+test("BillingWait: a wait whose signal's try is refused again takes no signal from the requests that work after it", async () => {
+  const helpers = await targetHelpers();
+  const bench = new GatewayWindows(helpers, ["BW_GUARD_A1", "BW_GUARD_A2", "BW_GUARD_B"]);
+  bench.funded = true;
+  bench.refused = ["BW_GUARD_B"];
+  try {
+    await bench.start();
+    const [a, b] = await Promise.all([bench.open(KEY), bench.open(KEY)]);
+    await b.sendText("BW_GUARD_B fix the failing test");
+    await bench.pane(b, (pane) => pane.includes(creditsQuestion), "window B waits for credits");
+    // A request on the key works: B's wait sends again once, and is refused again.
+    await a.sendText("BW_GUARD_A1 fix the failing test");
+    await a.waitForReplyAndTurnEnd("BW_GUARD_A1_DONE", TIMEOUT);
+    await until(() => bench.prompts("BW_GUARD_B").length === 2, "window B's signal's try");
+    await bench.pane(b, (pane) => pane.includes(creditsQuestion), "window B waits again");
+    // Another request on the key works; B's wait takes no signal from it.
+    await a.sendText("BW_GUARD_A2 fix the failing test");
+    await a.waitForReplyAndTurnEnd("BW_GUARD_A2_DONE", TIMEOUT);
+    rule("SignalTriesBounded: the second request raised no signal for B, and B sent nothing more", () => {
+      expect(bench.signals()).toEqual([1]);
+      expect(bench.prompts("BW_GUARD_B")).toHaveLength(2);
+    });
+  } catch (err) {
+    await bench.stop(true);
+    throw err;
+  }
+  await bench.stop();
+}, TIMEOUT * 3);
