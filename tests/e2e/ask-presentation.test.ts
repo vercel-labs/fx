@@ -4152,6 +4152,9 @@ describe("fx ask web_fetch URLs", () => {
     { id: "host_nested", toolName: "web_fetch", input: { url: "https://example.com/p/https://api.sk-proj-abc.../x" } },
     // A Google access token's body holds dots, so it runs across labels.
     { id: "host_google", toolName: "web_fetch", input: { url: "https://ya29.a0AfBfakeAccessToken0123456789.example.com/x" } },
+    // A URL in another URL's path, and a path's `//` authority, in a tool's free-text arguments.
+    { id: "nested_args", toolName: "grep_files", input: { pattern: "https://example.com/p/https://api.sk-proj-abc.../x" } },
+    { id: "netpath_args", toolName: "grep_files", input: { pattern: "https://example.com//AKIAIOSFODNN7EXAMPLE.example.com/x" } },
     // A host name that only starts like a key still shows.
     { id: "host_benign", toolName: "web_fetch", input: { url: "https://sk-docs.example.com/v1" } },
   ];

@@ -15,6 +15,7 @@ const request_fragment = @import("../core/config/request_fragment.zig");
 const model_provider = @import("../core/config/model_provider.zig");
 const io_mod = @import("../core/shared/io.zig");
 const text_utils = @import("../core/shared/text_utils.zig");
+const url_reader = @import("../core/shared/url_reader.zig");
 const secret_wipe = @import("../core/auth/secret.zig");
 
 const Allocator = std.mem.Allocator;
@@ -230,14 +231,15 @@ fn maskJsonSecrets(arena: Allocator, scratch: *std.heap.ArenaAllocator, value: *
 
 /// `text` with each held secret, given by its `forms`, masked first, with
 /// asterisks of its length, then every secret `text_utils.maskSecretsCutShort`
-/// knows, whole or ended by a cut marker. `alloc` owns the result. The work is
+/// knows, whole or ended by a cut marker, after each URL with a key in a host
+/// (`url_reader.hideUrlsWithKeyHosts`). `alloc` owns the result. The work is
 /// done in `scratch`, which is reset before this returns.
 fn maskSecretText(alloc: Allocator, scratch: *std.heap.ArenaAllocator, text: []const u8, forms: []const []const u8) Allocator.Error![]u8 {
     defer _ = scratch.reset(.retain_capacity);
     const work = scratch.allocator();
     const copy = try work.dupe(u8, text);
     try maskHeldForms(work, copy, forms);
-    return alloc.dupe(u8, try text_utils.maskSecretsCutShort(work, copy));
+    return alloc.dupe(u8, try text_utils.maskSecretsCutShort(work, try url_reader.hideUrlsWithKeyHosts(work, copy)));
 }
 
 /// Each held secret in both forms a server can quote one: as sent and
@@ -433,6 +435,13 @@ test "redact_error_detail masks a key that a cut marker ends, in JSON strings an
     const plain = try redact_error_detail(alloc, "rejected ghp_SplitValue123456... here", &.{"credential-not-quoted"});
     defer alloc.free(plain);
     try std.testing.expectEqualStrings("rejected [redacted]... here", plain);
+
+    // A URL whose host holds a key in a later label hides whole.
+    const host = try redact_error_detail(alloc, "{\"error\":{\"message\":\"no route to https://api.sk-proj-abc.../v1 or https://AKIAIOSFODNN7EXAMPLE.example.com/v1\"}}", &.{"credential-not-quoted"});
+    defer alloc.free(host);
+    try std.testing.expect(std.mem.find(u8, host, "sk-proj") == null);
+    try std.testing.expect(std.mem.find(u8, host, "IOSFODNN7") == null);
+    try std.testing.expect(std.mem.find(u8, host, "no route to [redacted URL] or [redacted URL]") != null);
 }
 
 test "redact_error_detail holds a bounded amount of memory for many strings and large held secrets" {

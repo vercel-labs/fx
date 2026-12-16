@@ -306,7 +306,7 @@ pub fn maskSecretsKeepingShownUrls(arena: std.mem.Allocator, text: []const u8) s
         const line_start = if (std.mem.findLastAny(u8, text[0..start], "\r\n")) |at| at + 1 else 0;
         if (!host_hidden and text_utils.secretValueCovers(text[line_start..], start - line_start)) continue;
         try out.appendSlice(arena, try text_utils.maskSecretsCutShort(arena, text[masked_from..start]));
-        try out.appendSlice(arena, if (host_hidden) shown else span);
+        try out.appendSlice(arena, if (host_hidden) try shownHidingKeyHosts(arena, span) else span);
         masked_from = end;
         kept_any = true;
     }
@@ -315,12 +315,11 @@ pub fn maskSecretsKeepingShownUrls(arena: std.mem.Allocator, text: []const u8) s
     return out.items;
 }
 
-/// `text` with each http or https URL whose host holds a key
-/// (`text_utils.hostHoldsKey`) shown as `[redacted URL]`, as `writeDisplay`
-/// shows it, and the rest as it is. The text rules miss a key that a `.`
-/// starts, so a mask of free text runs this first. A URL runs to whitespace,
-/// a quote, `<`, `>` or a backtick. The result lives in `arena`, or is `text`
-/// itself.
+/// `text` with each http or https URL that holds a host with a key
+/// (`urlHostHoldsKey`) shown as `shownHidingKeyHosts` shows it, and the rest
+/// as it is. The text rules miss a key that a `.` starts, so a mask of free
+/// text runs this first. A URL runs to whitespace, a quote, `<`, `>` or a
+/// backtick. The result lives in `arena`, or is `text` itself.
 pub fn hideUrlsWithKeyHosts(arena: std.mem.Allocator, text: []const u8) std.mem.Allocator.Error![]const u8 {
     var out: std.ArrayList(u8) = .empty;
     var copied: usize = 0;
@@ -331,7 +330,7 @@ pub fn hideUrlsWithKeyHosts(arena: std.mem.Allocator, text: []const u8) std.mem.
         index = end;
         if (!urlHostHoldsKey(text[start..end])) continue;
         try out.appendSlice(arena, text[copied..start]);
-        try out.appendSlice(arena, unreadable_text);
+        try out.appendSlice(arena, try shownHidingKeyHosts(arena, text[start..end]));
         copied = end;
     }
     if (copied == 0) return text;
@@ -349,24 +348,29 @@ pub fn maskForDisplayOwned(alloc: std.mem.Allocator, text: []const u8) std.mem.A
     return alloc.dupe(u8, try text_utils.maskSecretsCutShort(arena, try hideUrlsWithKeyHosts(arena, text)));
 }
 
-/// Whether the host of the URL `span` holds a key, read from the URL, or,
-/// when it does not read, from its text (`roughHost`).
+/// Whether a host in the URL `span` holds a key (`text_utils.hostHoldsKey`):
+/// the authority after each `//` in it, which is its own, that of a URL in
+/// its path, query, or fragment, and that of a path that starts with `//`.
+/// Each authority runs to the next `/`, `?`, or `#`, after its last `@`, so
+/// the text is read as it reads when it does not read as a URL too. Each
+/// authority ends at or before the next `//`, so the work stays linear.
 fn urlHostHoldsKey(span: []const u8) bool {
-    return text_utils.hostHoldsKey(switch (read(span)) {
-        .url => |url| url.host_and_port,
-        .unreadable => roughHost(span),
-    });
+    var at: usize = 0;
+    while (std.mem.findPos(u8, span, at, "//")) |slashes| {
+        const rest = span[slashes + "//".len ..];
+        const authority = rest[0 .. std.mem.findAny(u8, rest, "/?#") orelse rest.len];
+        const host = if (std.mem.findScalarLast(u8, authority, '@')) |user_end| authority[user_end + 1 ..] else authority;
+        if (text_utils.hostHoldsKey(host)) return true;
+        at = slashes + "//".len;
+    }
+    return false;
 }
 
-/// The host and port of a URL that does not read, as near as its text
-/// gives them: after its `://` and the last `@` before the first `/`, `?`,
-/// or `#`, up to that byte. Such a URL shows as `[redacted URL]`, but in free
-/// text the text rules mask it, and they miss a key that a `.` starts, so its
-/// host is still asked for one.
-fn roughHost(span: []const u8) []const u8 {
-    const after_scheme = if (std.mem.find(u8, span, "://")) |at| span[at + "://".len ..] else span;
-    const authority = after_scheme[0 .. std.mem.findAny(u8, after_scheme, "/?#") orelse after_scheme.len];
-    return if (std.mem.findScalarLast(u8, authority, '@')) |at| authority[at + 1 ..] else authority;
+/// The URL `span`, one that holds a host with a key, as `writeDisplay` shows
+/// it when that hides every such host, and as `[redacted URL]` otherwise.
+fn shownHidingKeyHosts(arena: std.mem.Allocator, span: []const u8) std.mem.Allocator.Error![]const u8 {
+    const shown = try displayAlloc(arena, span);
+    return if (urlHostHoldsKey(shown)) unreadable_text else shown;
 }
 
 /// The bytes that end a URL in free text.

@@ -1173,6 +1173,27 @@ test "display masking hides a URL whose host holds a key that a dot starts, and 
         // A URL runs to whitespace, so its `:` goes with it.
         try std.testing.expectEqualStrings("Opening Fixture to [redacted URL] done", shown);
     }
+    // A URL in another URL's path, or the authority after a `//` in its
+    // path, hides by the same rule.
+    for ([_][]const u8{
+        "Searching https://example.com/p/https://api.sk-proj-abc.../x now",
+        "Searching https://example.com/p/https://AKIAIOSFODNN7EXAMPLE.example.com/x now",
+        "Searching https://example.com//AKIAIOSFODNN7EXAMPLE.example.com/x now",
+        "Searching https://example.com//api.sk-proj-abc.../x now",
+        "Searching https://example.com/p/https://aizasydfake0fake1fake2fake3fake4fake56.example.com/x now",
+        "Searching https://example.com/p/https://YA29.a0AfBfake....example.com/x now",
+    }) |text| {
+        const shown = try maskTextForDisplay(alloc, text);
+        defer alloc.free(shown);
+        for ([_][]const u8{ "sk-proj", "IOSFODNN7", "fake0fake1", "a0AfBfake" }) |secret| {
+            if (std.mem.find(u8, shown, secret) != null) {
+                std.debug.print("\nshown: {s}\n", .{shown});
+                return error.SecretShown;
+            }
+        }
+        try std.testing.expect(std.mem.startsWith(u8, shown, "Searching https://example.com/"));
+        try std.testing.expect(std.mem.endsWith(u8, shown, " now"));
+    }
     const benign = try maskTextForDisplay(alloc, "Fetching https://sk-docs.example.com/v1");
     defer alloc.free(benign);
     try std.testing.expectEqualStrings("Fetching https://sk-docs.example.com/v1", benign);
