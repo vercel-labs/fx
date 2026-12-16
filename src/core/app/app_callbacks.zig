@@ -609,6 +609,7 @@ pub fn Bindings(comptime App: type) type {
                 deps.turn_ends_by_explicit_cancel = agentTurnEndsByExplicitCancel;
                 deps.stop_steering_detached_commands = agentStopSteeringDetachedCommands;
             }
+            if (comptime @hasDecl(@TypeOf(agent.worker), "handedOff")) deps.turn_handed_off = agentTurnHandedOff;
             if (comptime @hasDecl(@TypeOf(agent.worker), "cancelQuestion")) deps.cancel_question = agentCancelQuestion;
             return deps;
         }
@@ -625,6 +626,11 @@ pub fn Bindings(comptime App: type) type {
         fn agentTurnEndsByExplicitCancel(ctx: *anyopaque, turn_id: u64) bool {
             const agent: *AppAgent = @ptrCast(@alignCast(ctx));
             return agent.worker.turnEndsByExplicitCancel(turn_id);
+        }
+
+        fn agentTurnHandedOff(ctx: *anyopaque, turn_id: u64) bool {
+            const agent: *AppAgent = @ptrCast(@alignCast(ctx));
+            return agent.worker.handedOff(turn_id);
         }
 
         fn agentCancelQuestion(ctx: *anyopaque, turn_id: u64) types.CancelQuestion {
@@ -1314,13 +1320,13 @@ pub fn Bindings(comptime App: type) type {
             _: ?[]const u8,
             _: ?[]const u8,
         ) !void {
-            _ = ctx;
             diagnostics.recordToolCallResult(.{
                 .name = call.name,
                 .arguments_json = call.arguments_json,
                 .model_output = model_output,
                 .outcome = .rejected,
                 .started_at_ms = io_mod.milliTimestamp(),
+                .chat = traceChatOfContext(ctx),
                 .call_id = call.id,
             });
         }
@@ -1333,15 +1339,22 @@ pub fn Bindings(comptime App: type) type {
             _: ?[]const u8,
             _: ?[]const u8,
         ) !void {
-            _ = ctx;
             diagnostics.recordToolCallResult(.{
                 .name = call.name,
                 .arguments_json = call.arguments_json,
                 .model_output = model_output,
                 .outcome = .tool_failed,
                 .started_at_ms = io_mod.milliTimestamp(),
+                .chat = traceChatOfContext(ctx),
                 .call_id = call.id,
             });
+        }
+
+        /// The chat of the agent behind `ctx`, for a tool call's trace record.
+        fn traceChatOfContext(ctx: *anyopaque) u64 {
+            if (comptime !agents.hasAgentField(App, "trace_chat")) return 0;
+            const agent: *AppAgent = @ptrCast(@alignCast(ctx));
+            return agents.traceChatOf(agent, &appOf(agent).main_agent);
         }
 
         fn agentPublishCommittedFileHandoff(

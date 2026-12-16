@@ -25,6 +25,7 @@ import {
   FAKE_GATEWAY_MODEL,
   fakeGatewayFinalText,
   hasEmptyComposer,
+  heldFakeGatewayFinalText,
   isComposerLine,
   startDynamicFakeGateway,
   TmuxSession,
@@ -548,6 +549,106 @@ describe.skipIf(!tmuxAvailable())("tui: status notes", () => {
         // Linux copies no trace to the clipboard, so the trace is saved, and the transcript names its whole path.
         if (process.platform === "linux") expect(scrollback.replace(/\s+/g, "")).toContain(`Tracesavedat${report.path}.`);
         expect(session.isAlive()).toBe(true);
+      } finally {
+        if (session) {
+          await session.kill();
+          session = null;
+        }
+        cleanupIsolatedTestHome(home);
+      }
+    },
+    LONG_TIMEOUT,
+  );
+
+  test(
+    "a trace during a streamed reply and /stats after it count the reply's pieces and the footer lines the screen wrote",
+    async () => {
+      const home = createIsolatedTestHome();
+      const tmpDir = join(home, "tmp");
+      mkdirSync(tmpDir);
+      const held = heldFakeGatewayFinalText();
+      const gateway = startDynamicFakeGateway(() => held.response);
+      try {
+        session = await TmuxSession.create({
+          env: {
+            HOME: home,
+            TMPDIR: tmpDir,
+            AI_GATEWAY_API_KEY: "stream-count-fake-key",
+            VERCEL_OIDC_TOKEN: undefined,
+            FX_GATEWAY_BASE_URL: gateway.baseUrl,
+            FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+            FX_MODEL: FAKE_GATEWAY_MODEL,
+          },
+          width: 100,
+          height: 24,
+        });
+        await session.waitForComposer(10_000);
+        await session.sendText("Stream some lines.");
+        held.send("first streamed line\n");
+        held.send("second streamed line\n");
+        await session.waitForText("second streamed line", 10_000);
+
+        const during = await runTrace(session, tmpDir, 15_000);
+        const state = during.one("current_state") as {
+          stream: { active: boolean; chunks: number };
+          metrics: { stream_chunks: number; footer_updates: number };
+        };
+        expect(state.stream.active).toBe(true);
+        expect(state.stream.chunks).toBeGreaterThan(0);
+        expect(state.metrics.stream_chunks).toBeGreaterThan(0);
+        expect(state.metrics.footer_updates).toBeGreaterThan(0);
+
+        held.release("last streamed line");
+        await session.waitForText("last streamed line", 10_000);
+        await session.waitForComposer(10_000);
+        await session.sendText("/stats");
+        const pane = await session.waitForText(/stream_chunks=\d+/, 5_000);
+        const stats = /footer_updates=(\d+), stream_chunks=(\d+)/.exec(pane);
+        expect(stats).not.toBeNull();
+        expect(Number(stats![1])).toBeGreaterThanOrEqual(state.metrics.footer_updates);
+        expect(Number(stats![2])).toBeGreaterThan(state.metrics.stream_chunks);
+      } finally {
+        if (session) {
+          await session.kill();
+          session = null;
+        }
+        gateway.stop();
+        cleanupIsolatedTestHome(home);
+      }
+    },
+    LONG_TIMEOUT,
+  );
+});
+
+describe.skipIf(!tmuxAvailable())("tui: trace surface events", () => {
+  test(
+    "a trace's renderer events name each footer surface the person saw and closed, with the screen size, and no typed text",
+    async () => {
+      const home = createIsolatedTestHome();
+      const tmpDir = join(home, "tmp");
+      mkdirSync(tmpDir);
+      try {
+        session = await TmuxSession.create({ env: { HOME: home, TMPDIR: tmpDir }, width: 60, height: 20 });
+        await session.waitForComposer(10_000);
+        // A menu opens and closes in a small screen, then the screen grows before /trace.
+        await session.sendText("/help");
+        await session.waitForText("esc close", 5_000);
+        await session.sendKeys("Escape");
+        await session.waitForPane((pane) => !pane.includes("esc close"), 5_000);
+        await session.resizeWindow(104, 28);
+        await session.waitForComposer(10_000);
+        const report = await runTrace(session, tmpDir, 15_000);
+
+        const surfaces = report.all("renderer_event").filter((event) => event.kind === "surface").map((event) => String(event.detail));
+        const helpOpened = surfaces.indexOf("surface=help was=slash cols=60 rows=20");
+        const helpClosed = surfaces.indexOf("surface=composer was=help cols=60 rows=20");
+        const traceMenu = surfaces.indexOf("surface=slash was=composer cols=104 rows=28");
+        expect(surfaces[0]).toBe("surface=slash was=composer cols=60 rows=20");
+        expect(helpOpened).toBeGreaterThan(0);
+        expect(helpClosed).toBeGreaterThan(helpOpened);
+        expect(traceMenu).toBeGreaterThan(helpClosed);
+        // The events name surfaces, never what the person typed.
+        for (const detail of surfaces) expect(detail).not.toMatch(/\/(help|trace)/);
       } finally {
         if (session) {
           await session.kill();
@@ -1618,13 +1719,16 @@ describe.skipIf(!tmuxAvailable() || process.platform !== "darwin")("tui: clipboa
         expect(clipboardStubLog(launched.stubDir).filter((line) => line.startsWith("start "))).toHaveLength(1);
 
         writeFileSync(join(launched.stubDir, "release"), "");
-        await session.waitForPane((pane) => pane.includes("typed while reading[Image 1]"), 10_000);
+        // The image goes where the cursor was at Ctrl+V, before the text
+        // typed while the read ran, as if it had come at once, with the
+        // space that keeps a placeholder off the text after it.
+        await session.waitForPane((pane) => pane.includes("[Image 1] typed while reading"), 10_000);
         await session.sendKeys("Enter");
         await session.waitForText("CLIPBOARD_IMAGE_ANSWER", 10_000);
 
         expect(gateway.requests).toHaveLength(1);
         const body = gateway.requests[0]!.body;
-        expect(body).toContain("typed while reading[Image #1]");
+        expect(body).toContain("[Image #1] typed while reading");
         expect(body).toContain("image/png");
         expect(clipboardStubLog(launched.stubDir).filter((line) => line.startsWith("start "))).toHaveLength(1);
         expect(readFileSync(launched.stderrPath, "utf8")).toBe("");

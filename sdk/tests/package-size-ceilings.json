@@ -7,7 +7,7 @@
     "bytes": 2391000
   },
   "fx-term.wasm": {
-    "bytes": 5139000
+    "bytes": 5195000
   },
   "engine.js": {
     "gzip": 35300
@@ -23,15 +23,15 @@
     "unpacked": 5540000
   },
   "@libfx/libfx-darwin-x64": {
-    "packed": 2840000,
+    "packed": 2852000,
     "unpacked": 6515000
   },
   "@libfx/libfx-linux-arm64-gnu": {
-    "packed": 2064000,
-    "unpacked": 3587000
+    "packed": 2068000,
+    "unpacked": 3591000
   },
   "@libfx/libfx-linux-x64-gnu": {
-    "packed": 2184000,
-    "unpacked": 4302000
+    "packed": 2191000,
+    "unpacked": 4310000
   }
 }

@@ -2,6 +2,7 @@ const std = @import("std");
 const command_specs = @import("../../core/slash_commands/command_specs.zig");
 const composer_menu = @import("../../core/app/composer_menu.zig");
 const debug_trace = @import("../../core/shared/debug_trace.zig");
+const diagnostics = @import("../../core/workspace/diagnostics.zig");
 const diff_mod = @import("../../core/output/diff.zig");
 const io_mod = @import("../../core/shared/io.zig");
 const permission_request = @import("../../core/permissions/permission_request.zig");
@@ -147,6 +148,8 @@ const FooterSurfaceProjection = struct {
     file_approval_active: bool,
     transcript_viewer_active: bool,
     allocated_rows: ?u16,
+    /// See `SurfaceFooterMeasurement.shown_surface`.
+    shown_surface: []const u8 = "composer",
 
     fn deinit(self: *FooterSurfaceProjection, alloc: Allocator) void {
         self.prepared_slash_menu.deinit(alloc);
@@ -810,6 +813,22 @@ fn buildFooterSurfaceProjection(
         .file_approval_active = file_request != null,
         .transcript_viewer_active = viewer_active,
         .allocated_rows = allocated_rows,
+        .shown_surface = if (viewer_active)
+            "full_transcript"
+        else if (file_request != null)
+            "file_approval"
+        else if (approval_active)
+            "approval"
+        else if (question_projection != null)
+            "question"
+        else if (wait_card_projection != null)
+            "wait_card"
+        else if (compact_command_active)
+            "compact_command"
+        else if (show_picker)
+            @tagName(picker_kind)
+        else
+            "composer",
     };
 }
 
@@ -1010,6 +1029,11 @@ pub const SurfaceFooterMeasurement = struct {
     picker_start_col: u16 = 1,
     file_approval_active: bool = false,
     transcript_viewer_active: bool = false,
+    /// The surface on top of the footer, the one the keys go to: `composer`,
+    /// `full_transcript`, `file_approval`, `approval`, `question`,
+    /// `wait_card`, `compact_command`, or a picker's kind, such as `models`
+    /// or `slash`. Static text; never anything the person typed.
+    shown_surface: []const u8 = "composer",
 
     pub fn deinit(self: *SurfaceFooterMeasurement, alloc: Allocator) void {
         self.active_label.deinit(alloc);
@@ -1294,6 +1318,7 @@ pub noinline fn measureSurfaceFooter(
     measurement.picker_start_col = projection.picker_start_col;
     measurement.file_approval_active = projection.file_approval_active;
     measurement.transcript_viewer_active = projection.transcript_viewer_active;
+    measurement.shown_surface = projection.shown_surface;
     measurement.picker_rows = projection.picker_rows;
     measurement.top_gap_rows = projection.top_gap_rows;
     measurement.footer_gap_active = projection.footer_gap_active;
@@ -1375,6 +1400,7 @@ pub fn commitSurfaceFooterFrame(
             geometry.input_first = geometry.input_base - (input_row_count - 1);
             geometry.input_window_first = measured.input_window.first_row;
         }
+        noteShownSurface(shell, measured.shown_surface);
     }
     shell.footer_viewport.installComposedFrame(
         alloc,
@@ -1382,6 +1408,15 @@ pub fn commitSurfaceFooterFrame(
         &frame.composed,
     );
     shell.footer_viewport.trace_paint_frame = frame.trace_paint_frame;
+}
+
+/// Records a `surface` render event when the surface on top of the footer changes, with the screen's size, so a
+/// trace shows which picker, menu, or prompt the person saw and closed before the one it was taken from. It never
+/// records keys or text.
+fn noteShownSurface(shell: *TranscriptRuntime, surface: []const u8) void {
+    if (std.mem.eql(u8, shell.trace_shown_surface, surface)) return;
+    diagnostics.recordRenderEvent(.surface, "surface={s} was={s} cols={d} rows={d}", .{ surface, shell.trace_shown_surface, shell.layout.cols, shell.layout.rows });
+    shell.trace_shown_surface = surface;
 }
 
 pub noinline fn currentSurfaceFooterTranscriptState(shell: *const TranscriptRuntime) FooterTranscriptState {
@@ -1628,6 +1663,34 @@ fn surfaceTestContext(input: *InputRuntime) RenderContext {
         .model = "gpt-5.1",
         .input = input,
     };
+}
+
+test "a change of the footer's top surface is one renderer event with the screen size, and no change records none" {
+    const alloc = std.testing.allocator;
+    diagnostics.resetForTest();
+    defer diagnostics.resetForTest();
+    var input = InputRuntime{};
+    defer input.deinit(alloc);
+    var shell = surfaceTestShell(13, 38);
+    defer shell.deinit(alloc);
+
+    // A footer with nothing open names the composer, which is where a shell starts.
+    var measurement = try measureSurfaceFooter(alloc, &shell, null, surfaceTestContext(&input));
+    defer measurement.deinit(alloc);
+    try std.testing.expectEqualStrings("composer", measurement.shown_surface);
+
+    noteShownSurface(&shell, "composer");
+    noteShownSurface(&shell, "models");
+    noteShownSurface(&shell, "models");
+    shell.layout.cols = 104;
+    shell.layout.rows = 28;
+    noteShownSurface(&shell, "composer");
+    var events: [diagnostics.render_ring_capacity]diagnostics.RenderEvent = undefined;
+    const count = diagnostics.snapshotRenderEvents(&events);
+    try std.testing.expectEqual(@as(usize, 2), count);
+    try std.testing.expectEqual(diagnostics.RenderEventKind.surface, events[0].kind);
+    try std.testing.expectEqualStrings("surface=models was=composer cols=38 rows=13", events[0].detail());
+    try std.testing.expectEqualStrings("surface=composer was=models cols=104 rows=28", events[1].detail());
 }
 
 test "surface footer frame snapshots manual compaction blink with an inactive stream" {
