@@ -2274,6 +2274,25 @@ test("a session object's model and instructions reach its model requests, over t
   await agent.close();
 });
 
+test("a session object reads its model and instructions once, so its turns run what was checked", async () => {
+  const systemOf = (prompt) => prompt.filter((message) => message.role === "system").map(textOf).join("\n");
+  const agent = createFxAgent(agentOptions(await durabilityFor()));
+  // Accessors that answer one way when checked and another way after.
+  const reads = { id: 0, rules: 0 };
+  const model = { get id() { reads.id += 1; return reads.id === 1 ? "durable/other" : "durable/after-check"; } };
+  const instructions = ["Chat rules."];
+  Object.defineProperty(instructions, 1, { enumerable: true, get() { reads.rules += 1; return reads.rules === 1 ? "Chat style." : 5; } });
+  const session = agent.session(undefined, { model, instructions });
+  const before = chats.length;
+  assert.equal((await session.prompt("hello").result).stopReason, "end_turn");
+  assert.deepEqual(chats.slice(before).map((chat) => chat.model), ["durable/other"]);
+  assert.match(systemOf(chats.at(-1).prompt), /Chat rules\.\n\nChat style\./);
+  assert.deepEqual(reads, { id: 1, rules: 1 });
+  // A value JSON would drop is refused, not left out.
+  assert.throws(() => agent.session(session.id, { model: { id: "durable/model", effort: () => "high" } }), /^TypeError: /);
+  await agent.close();
+});
+
 test("createFxAgent() refuses a host tool that does not say whether it is idempotent", async () => {
   const durability = await durabilityFor();
   const { idempotent: _idempotent, ...unmarked } = send;

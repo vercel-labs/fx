@@ -171,24 +171,32 @@ const byteView = (value) => (value instanceof ArrayBuffer ? new Uint8Array(value
 // The input is read once, by this call, and only the copy it returns is read
 // after: an accessor can return something else the next time it is read, and
 // a caller can change its blocks once the call returns, but the log must hold
-// what was checked and what the caller sent. Each image block is copied
-// before its data is checked, and the blocks are walked by index for the same
-// reason: an Array subclass can make map() return anything. Pure.
+// what was checked and what the caller sent. Each block is read once, as
+// JSON.stringify reads it: its toJSON() result when it has one, copied. The
+// blocks are walked by index for the same reason: an Array subclass can make
+// map() return anything. Image data is checked on the copy, since JSON would
+// drop a function and turn bytes into an object, and again on the JSON the
+// log holds, since a value inside the copy can have a toJSON() too. Pure.
 function inputForLog(input, { named = false, kind = "prompt" } = {}) {
-  let images = false;
-  const blocks = [];
-  for (let index = 0; index < input.length; index += 1) {
-    const block = input[index];
-    if (block?.type !== "image") {
-      blocks.push(block);
-      continue;
+  const refuseImageData = (block) => {
+    if (block?.type === "image" && block.data !== undefined && typeof block.data !== "string") {
+      throw new TypeError(`a durable ${kind} carries image data as a base64 string`);
     }
-    const image = { ...block };
-    if (image.data !== undefined && typeof image.data !== "string") throw new TypeError(`a durable ${kind} carries image data as a base64 string`);
-    if (typeof image.data === "string") images = named;
-    blocks.push(image);
+  };
+  const copies = [];
+  const length = input.length;
+  for (let index = 0; index < length; index += 1) {
+    const block = input[index];
+    const toJSON = block !== null && typeof block === "object" ? block.toJSON : undefined;
+    const value = typeof toJSON === "function" ? toJSON.call(block, String(index)) : block;
+    const copy = value !== null && typeof value === "object" && !Array.isArray(value) ? { ...value } : value;
+    refuseImageData(copy);
+    copies.push(copy);
   }
-  return { input: jsonSnapshot(blocks), images };
+  const blocks = jsonSnapshot(copies);
+  blocks.forEach(refuseImageData);
+  const images = named && blocks.some((block) => block?.type === "image" && typeof block.data === "string");
+  return { input: blocks, images };
 }
 
 // Stores each image a prompt's input holds in the session's image store,

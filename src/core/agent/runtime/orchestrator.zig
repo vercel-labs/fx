@@ -796,8 +796,9 @@ fn continue_steering_after_stop(
     finalization: *TurnFinalizationGuard,
     turn_id: u64,
     stop_state: *CommonStopState,
+    kind: worker_runtime.SteeringBoundaryKind,
 ) !bool {
-    const action = try observe_steering_boundary(deps, arena, arena, within_turn_suffix, finalization, turn_id, .finalizing);
+    const action = try observe_steering_boundary(deps, arena, arena, within_turn_suffix, finalization, turn_id, kind);
     if (action != .continued) return false;
     stop_state.retained_candidate = null;
     stop_state.latest_partial = null;
@@ -841,7 +842,12 @@ fn continueAfterFxStopAllowed(
     reply: []const u8,
     can_continue: bool,
 ) !bool {
-    if (can_continue and try continue_steering_after_stop(deps, arena, within_turn_suffix, finalization, turn_id, stop_state)) return true;
+    // While the user's Stop hooks can still continue the turn, this is not its final boundary, so it keeps the turn
+    // open to steering and mail (`tests/tla/subagent/MainMail.tla`: only a final boundary closes the turn).
+    const user_stop_may_continue = user_stop_message != null or
+        user_hooks.stopPending(stop_state.user_stop_continuations, stop_state.user_stop_done);
+    const kind: worker_runtime.SteeringBoundaryKind = if (user_stop_may_continue) .model else .finalizing;
+    if (can_continue and try continue_steering_after_stop(deps, arena, within_turn_suffix, finalization, turn_id, stop_state, kind)) return true;
     const message = user_stop_message orelse if (can_continue)
         user_hooks.stop(arena, reply, stop_state.user_stop_continuations)
     else
@@ -855,7 +861,31 @@ fn continueAfterFxStopAllowed(
         });
         return true;
     }
-    return can_continue and try continue_steering_after_stop(deps, arena, within_turn_suffix, finalization, turn_id, stop_state);
+    return can_continue and try continue_steering_after_stop(deps, arena, within_turn_suffix, finalization, turn_id, stop_state, .finalizing);
+}
+
+/// Settles a cancel that steering asked for as a finished reply's tools phase ended, before the reply's Stop hooks
+/// run. A steer that can join joins now, as one typed during those hooks stops them. A prompt that cannot join, such
+/// as an image, leaves the hooks to judge the reply, and the turn then ends completed so the prompt runs next. With
+/// no step left nothing joins: the cancel is spent, and the prompt waits for the next turn (RULES.md R3.8). True
+/// when steering joined the turn, which goes on to its next step.
+fn settleSteeringAfterReply(
+    deps: *const AgentRuntimeDeps,
+    arena: Allocator,
+    within_turn_suffix: *std.ArrayList(ChatMessage),
+    finalization: *TurnFinalizationGuard,
+    turn_id: u64,
+    cancel_flag: *const std.atomic.Value(bool),
+    reply: []const u8,
+    provider_replay: ?types.ProviderReplay,
+    step_left: bool,
+) !bool {
+    if (!cancel_flag.load(.seq_cst)) return false;
+    if (!step_left) {
+        _ = try take_steering_boundary(deps, finalization, arena, turn_id, .release);
+        return false;
+    }
+    return append_pending_steering_after_assistant(deps, arena, within_turn_suffix, finalization, turn_id, reply, provider_replay, .model);
 }
 
 /// The resend a step's request planned after a failed attempt.
@@ -15636,6 +15666,10 @@ fn processQueuedPromptLoop(
                 try replayForProviderReply(deps, arena, final_provider_replay, history_text, completion.content orelse "")
             else
                 try deps.agent_stream_provider.projectReplay(arena, final_provider_replay, &.{}, false, true);
+            if (try settleSteeringAfterReply(deps, arena, &within_turn_suffix, finalization, turn_id, config.cancel_flag, history_text, history_replay, agent_steps.allowsStep(config.agent_step_limit, step + 1))) {
+                try endReply(deps);
+                continue;
+            }
 
             // The user's Stop hooks judge the reply first when fx's own Stop has nothing to run, so a reply they let
             // end follows the normal steering and finish path below. Only a continue request takes the open branch.
@@ -18674,6 +18708,10 @@ fn processQueuedPromptLoop(
             runtime_assistant_stream.endToolsPhase(&stream_ctx);
             const final_text = try runtime_assistant_stream.normalizeAssistantTextForDisplay(arena, raw_final);
             const rendered = if (final_text.len > 0) final_text else "Done.";
+            if (try settleSteeringAfterReply(deps, arena, &within_turn_suffix, finalization, turn_id, config.cancel_flag, raw_final, terminal_replay, agent_steps.allowsStep(config.agent_step_limit, step + 1))) {
+                try endReply(deps);
+                continue;
+            }
 
             // The user's Stop hooks judge the reply first when fx's own Stop has nothing to run, so a reply they let
             // end follows the normal steering and finish path below. Only a continue request takes the open branch.

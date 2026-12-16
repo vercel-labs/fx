@@ -2031,6 +2031,74 @@ const pngName = Buffer.from(await crypto.subtle.digest("SHA-256", pngBytes)).toS
 // namespace "libfx-image-".
 const imageStreamTag = `_user_${Buffer.from("libfx-image-").toString("base64url")}`;
 
+test("a prompt and a steer read each block once, toJSON included, so the log holds the image check's copy", async () => {
+  const { agent, seen } = recordingAgent(await durabilityFor());
+  try {
+    const session = agent.session();
+    const entries = async () => (await (await agent[Symbol.for("libfx.durableInternals")].openLog(session.id)).read()).map(({ entry }) => entry);
+    const inputOf = async (id) => (await entries()).find((entry) => entry.k === "input" && entry.messageId === id)?.input;
+    const named = { type: "image", mimeType: "image/png", data: { sha256: pngName } };
+    // A block whose type reads `first`, then `later` on every read after.
+    const shiftingType = (first, later, rest) => {
+      const reads = { count: 0 };
+      return { reads, block: { get type() { reads.count += 1; return reads.count === 1 ? first : later; }, ...rest } };
+    };
+    const promptRefusal = (error) => error instanceof TypeError && error.message === "a durable prompt carries image data as a base64 string";
+    const steerRefusal = (error) => error instanceof TypeError && error.message === "a durable steer carries image data as a base64 string";
+
+    const textFirst = shiftingType("text", "image", { text: "t", mimeType: "image/png", data: png });
+    await session.prompt([textFirst.block], { messageId: "p-text-first" }).result;
+    assert.equal(textFirst.reads.count, 1, "a prompt block's type is read once");
+    assert.deepEqual(await inputOf("p-text-first"), [{ type: "text", text: "t", mimeType: "image/png", data: png }], "the log holds the text block that was checked");
+    const imageFirst = shiftingType("image", "text", { mimeType: "image/png", data: png });
+    await session.prompt([imageFirst.block], { messageId: "p-image-first" }).result;
+    assert.equal(imageFirst.reads.count, 1);
+    assert.deepEqual(await inputOf("p-image-first"), [named], "the image went to the image store");
+    await session.prompt([{ type: "text", text: "t", toJSON: () => image }], { messageId: "p-to-json" }).result;
+    assert.deepEqual(await inputOf("p-to-json"), [named], "an image a toJSON() returns goes to the image store");
+    assert.deepEqual(seen.slice(-2), [[image], [image]]);
+    // A toJSON() on a block's class is read as JSON reads it.
+    class Note { constructor(words) { this.words = words; } toJSON() { return { type: "text", text: this.words }; } }
+    await session.prompt([new Note("from a class")], { messageId: "p-class" }).result;
+    assert.deepEqual(await inputOf("p-class"), [{ type: "text", text: "from a class" }]);
+    assert.throws(() => session.prompt([{ ...image, toJSON: () => ({ ...image, data: 123 }) }]), promptRefusal);
+    assert.throws(() => session.prompt([{ type: "text", text: "t", toJSON: () => ({ type: "image", mimeType: "image/png", data: 123 }) }]), promptRefusal);
+
+    const steerImageFirst = shiftingType("image", "text", { mimeType: "image/png", data: 123 });
+    await assert.rejects(session.steer([steerImageFirst.block]), steerRefusal);
+    assert.equal(steerImageFirst.reads.count, 1, "a steer block's type is read once");
+    const steerTextFirst = shiftingType("text", "image", { text: "s", mimeType: "image/png", data: 123 });
+    await session.steer([steerTextFirst.block], { messageId: "s-text-first" });
+    assert.equal(steerTextFirst.reads.count, 1);
+    assert.deepEqual(await inputOf("s-text-first"), [{ type: "text", text: "s", mimeType: "image/png", data: 123 }]);
+    await assert.rejects(session.steer([{ type: "text", text: "s", toJSON: () => ({ type: "image", mimeType: "image/png", data: 123 }) }]), steerRefusal);
+    await assert.rejects(session.steer([{ type: "image", mimeType: "image/png", data: 123 }]), steerRefusal);
+    await assert.rejects(session.steer([{ type: "image", mimeType: "image/png", data: new Uint8Array(pngBytes) }]), steerRefusal);
+    await session.steer([{ type: "text", text: "s", toJSON: () => image }], { messageId: "s-to-json" });
+    assert.deepEqual(await inputOf("s-to-json"), [named]);
+    let textReads = 0;
+    await session.steer([{ type: "text", get text() { textReads += 1; return textReads === 1 ? "first read" : "later read"; } }], { messageId: "s-getter" });
+    assert.deepEqual(await inputOf("s-getter"), [{ type: "text", text: "first read" }]);
+
+    // A resource block's own object is copied too.
+    const resource = { type: "resource", resource: { uri: "file:///notes.md", text: "as sent" } };
+    const turn = session.prompt([resource], { messageId: "p-resource" });
+    resource.resource.text = "changed";
+    await turn.result;
+    const steerResource = { type: "resource", resource: { uri: "file:///notes.md", text: "steer as sent" } };
+    const steering = session.steer([steerResource], { messageId: "s-resource" });
+    steerResource.resource.text = "changed";
+    await steering;
+    assert.deepEqual(await inputOf("p-resource"), [{ type: "resource", resource: { uri: "file:///notes.md", text: "as sent" } }]);
+    assert.deepEqual(await inputOf("s-resource"), [{ type: "resource", resource: { uri: "file:///notes.md", text: "steer as sent" } }]);
+
+    const images = (await entries()).filter((entry) => entry.k === "input" && Array.isArray(entry.input)).flatMap((entry) => entry.input).filter((block) => block?.type === "image");
+    assert.ok(images.every((block) => typeof block.data?.sha256 === "string"), "every image in the log is named, never base64 or other data");
+  } finally {
+    await agent.close();
+  }
+});
+
 // The durability with a faulty image store: with `fault.lose`, every image
 // reads back as missing; with `fault.corrupt`, every image reads back with
 // its last byte changed; `fault.failWrites` fails that many image writes;
