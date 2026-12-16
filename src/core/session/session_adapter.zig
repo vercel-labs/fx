@@ -9478,6 +9478,37 @@ pub fn listSummaries(
     return listSummariesWith(store, alloc, active_id, cancel, NoFirstListing{});
 }
 
+/// The newest root sessions `list` would show first in `workspace`, or in
+/// every workspace when it is null, at least `limit` of them when there are,
+/// without `active_id`, read from the store's recent file and the index lines
+/// appended since it. Null when that file cannot say, and the caller lists
+/// every session (D121). v1 sessions not converted yet are not in it; they
+/// join with the whole listing. Caller owns the list.
+pub fn listRecentPage(
+    store: *Store,
+    alloc: Allocator,
+    workspace: ?[]const u8,
+    limit: usize,
+    active_id: ?[]const u8,
+) !?std.ArrayList(session_store.SessionSummary) {
+    const filter: sm.Filter = if (workspace) |root| .{ .workspace = root } else .all;
+    var page = (try store.manager.recentPage(alloc, filter, limit, active_id)) orelse return null;
+    defer page.deinit();
+    var scratch = std.heap.ArenaAllocator.init(alloc);
+    defer scratch.deinit();
+    var list: std.ArrayList(session_store.SessionSummary) = .empty;
+    errdefer {
+        for (list.items) |*summary| summary.deinit(alloc);
+        list.deinit(alloc);
+    }
+    try list.ensureTotalCapacity(alloc, page.items.len);
+    for (page.items) |item| list.appendAssumeCapacity(try summaryOf(alloc, scratch.allocator(), item));
+    // The picker breaks equal times by the larger id; the page holds every
+    // session with its last one's time, so this order's first page is in it.
+    session_summary_codec.sortSummariesNewestFirst(list.items);
+    return list;
+}
+
 const NoFirstListing = struct {
     pub fn v2Listed(_: NoFirstListing, _: []const session_store.SessionSummary) void {}
 };

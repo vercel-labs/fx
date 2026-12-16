@@ -67,8 +67,9 @@ pub const Settings = struct {
     yolo_acknowledged: ?bool = null,
     max_agent_steps: ?usize = null,
     max_tool_result_bytes: ?usize = null,
-    /// Share of usable input, 10 to 80 percent, at which automatic
-    /// compaction starts. Profile-only.
+    /// Share of the usable input that the instructions and tools leave, 10
+    /// to 80 percent, that the conversation fills when automatic compaction
+    /// starts. Profile-only.
     auto_compact_percent: ?u8 = null,
     context_limits: context_limits.Overrides = .{},
     /// Where built-in tools are offered, by tool. Profile-only.
