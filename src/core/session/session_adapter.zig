@@ -6485,16 +6485,21 @@ const Source = struct {
     /// Where a read of the cycle whose first line is at byte `cycle_start`
     /// and that ends at the compaction line `cycle_end`, or at the log's end
     /// when null, starts: null to read it whole, or `openCycleCut`'s turn,
-    /// measured from the cycle's end. It reads back once, at most about
-    /// `maxOpenCycleBytes`, a page at a time in the store's allocator.
+    /// measured from the cycle's end. A turn `cycle_end` splits belongs to
+    /// the next cycle (`cycleStart`), so this cycle ends where it starts. It
+    /// reads back once, at most about `maxOpenCycleBytes` past that start, a
+    /// page at a time in the store's allocator.
     fn oversizedCycleCut(src: Source, cycle_start: u64, cycle_end: ?sm.Cursor) !?CycleCut {
-        const end = if (cycle_end) |cursor| cursor.offset else blk: {
+        const end_line = if (cycle_end) |cursor| cursor.offset else blk: {
             var last = try src.readTo(src.store.manager.gpa, .end, .backward, 1);
             defer last.deinit();
             if (last.damaged or last.entries.len == 0) return null;
             break :blk last.entries[0].offset;
         };
         const bound = maxOpenCycleBytes();
+        if (end_line -| cycle_start <= bound) return null;
+        const turns_end: ?sm.Cursor = if (cycle_end) |cursor| try src.cycleTurnsEnd(cursor) else null;
+        const end = if (turns_end) |cursor| cursor.offset else end_line;
         if (end -| cycle_start <= bound) return null;
         const floor = end - bound;
         // One backward pass with `historyPageStart`'s rule: a turn start
@@ -6503,7 +6508,7 @@ const Source = struct {
         var newest: ?Session.PageTurn = null;
         var oldest_inside: ?Session.PageTurn = null;
         var damaged = false;
-        var from: sm.From = if (cycle_end) |cursor| .{ .at = cursor } else .end;
+        var from: sm.From = if (turns_end) |cursor| .{ .at = cursor } else .end;
         scan: while (true) {
             var page = try src.readTo(src.store.manager.gpa, from, .backward, replay_page_lines);
             defer page.deinit();
@@ -6574,6 +6579,16 @@ const Source = struct {
             else => |other| return other,
         };
         return .{ .at = start };
+    }
+
+    /// Where the turns of the cycle that the compaction line `compaction`
+    /// ends stop: the start of the turn it splits, which the next cycle
+    /// shows whole, or the line itself. When a damaged line hides that
+    /// start, the line itself, and the read back stops at the damage.
+    fn cycleTurnsEnd(src: Source, compaction: sm.Cursor) !sm.Cursor {
+        const next = try src.cycleStart(compaction);
+        if (next.hidden) return compaction;
+        return next.at orelse compaction;
     }
 
     /// The line after the compaction line `compaction` where the split turn
@@ -20788,6 +20803,120 @@ test "a compaction inside an open turn starts its display cycle at that turn's p
     try visitor.expectPrompts(&.{"first"});
     try testing.expect(!try cycles.visitHistoryCycle(testing.allocator, .{ .start = compaction, .end = null }, &visitor));
     try visitor.expectPrompts(&.{ "split", "after" });
+}
+
+test "Ctrl+O reads a small cycle whole when the compaction that ends it splits a turn too large for the bound" {
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const turn_end: sm.Event = .{ .item = .{ .type = "turn_end", .data = try encodePiece(a, .{ .turn_completed = .{} }) } };
+    const Turn = struct {
+        fn user(alloc: Allocator, text: []const u8) !sm.Event {
+            return .{ .item = .{ .type = "user", .data = try encodePiece(alloc, .{ .user = .{ .text = text } }) } };
+        }
+        fn answer(alloc: Allocator, text: []const u8) !sm.Event {
+            return .{ .item = .{ .type = "assistant", .data = try encodePiece(alloc, .{ .assistant = .{ .text = text } }) } };
+        }
+        fn compacted(alloc: Allocator, count: u64) !sm.Event {
+            return .{ .compacted = try jsonValue(alloc, CompactedData{ .summary = .{ .text = "earlier" }, .removed_turn_count = 1, .compaction_count = count }) };
+        }
+    };
+    const big = try a.alloc(u8, 8 << 10);
+    @memset(big, 'x');
+    const first = [_]sm.Event{
+        .turn_started,
+        try Turn.user(a, "first"),
+        try Turn.answer(a, "first answer"),
+        turn_end,
+        .turn_committed,
+    };
+    const split_rest = [_]sm.Event{
+        try Turn.answer(a, "split answer"),
+        turn_end,
+        .turn_committed,
+    };
+    // An overflow compaction inside a turn longer than the bound.
+    const split_id = "1786460757753-split-large";
+    const split = try t.store.manager.openImport(.{ .id = split_id, .workspace = "/w", .host = .ask, .created_ms = 1000 });
+    _ = try split.appendAt(&(first ++ [_]sm.Event{ .turn_started, try Turn.user(a, big), try Turn.compacted(a, 1) } ++ split_rest), 2000);
+    try split.publishImport();
+    split.release();
+    // The same, after a compaction between the turns: the cycle it opens
+    // holds no turn, so Ctrl+O skips it and reads the cycle before it up to
+    // the compaction that splits the turn.
+    const skipped_id = "1786460757753-split-after-empty";
+    const skipped = try t.store.manager.openImport(.{ .id = skipped_id, .workspace = "/w", .host = .ask, .created_ms = 1000 });
+    _ = try skipped.appendAt(&(first ++ [_]sm.Event{ try Turn.compacted(a, 1), .turn_started, try Turn.user(a, big), try Turn.compacted(a, 2) } ++ split_rest), 2000);
+    try skipped.publishImport();
+    skipped.release();
+    test_max_open_cycle_bytes = 4096;
+    defer test_max_open_cycle_bytes = null;
+
+    for ([_][]const u8{ split_id, skipped_id }) |id| {
+        const r = try Session.resumeSession(testing.allocator, &t.store, .{ .id = id }, "/w", .ask);
+        defer r.close();
+        const newest = (try r.previousCompactionCursor(null)).cursor.?;
+        var cycles = try r.cycleReader(testing.allocator);
+        defer cycles.deinit();
+        var visitor: CutVisitor = .{};
+        defer visitor.deinit();
+        try testing.expect(!try cycles.visitHistoryCycle(testing.allocator, .{ .start = null, .end = newest }, &visitor));
+        try testing.expectEqual(@as(usize, 0), visitor.cuts);
+        try testing.expectEqual(@as(usize, 1), visitor.prompts.items.len);
+        try testing.expectEqualStrings("first", visitor.prompts.items[0]);
+    }
+}
+
+test "Ctrl+O cuts a cycle too large for the bound among its own turns, not at the turn the next compaction splits" {
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const turn_end: sm.Event = .{ .item = .{ .type = "turn_end", .data = try encodePiece(a, .{ .turn_completed = .{} }) } };
+    var events: std.ArrayList(sm.Event) = .empty;
+    for (0..40) |number| {
+        try events.appendSlice(a, &.{
+            .turn_started,
+            .{ .item = .{ .type = "user", .data = try encodePiece(a, .{ .user = .{ .text = try a.print("prompt {d}", .{number}) } }) } },
+            .{ .item = .{ .type = "assistant", .data = try encodePiece(a, .{ .assistant = .{ .text = "answer" } }) } },
+            turn_end,
+            .turn_committed,
+        });
+    }
+    // The turn the compaction splits is longer than the bound.
+    const big = try a.alloc(u8, 8 << 10);
+    @memset(big, 'x');
+    try events.appendSlice(a, &.{
+        .turn_started,
+        .{ .item = .{ .type = "user", .data = try encodePiece(a, .{ .user = .{ .text = big } }) } },
+        .{ .compacted = try jsonValue(a, CompactedData{ .summary = .{ .text = "earlier" }, .removed_turn_count = 40, .compaction_count = 1 }) },
+        turn_end,
+        .turn_committed,
+    });
+    const id = "1786460757753-split-after-many";
+    const imported = try t.store.manager.openImport(.{ .id = id, .workspace = "/w", .host = .ask, .created_ms = 1000 });
+    _ = try imported.appendAt(events.items, 2000);
+    try imported.publishImport();
+    imported.release();
+    test_max_open_cycle_bytes = 4096;
+    defer test_max_open_cycle_bytes = null;
+
+    const r = try Session.resumeSession(testing.allocator, &t.store, .{ .id = id }, "/w", .ask);
+    defer r.close();
+    const compaction = (try r.previousCompactionCursor(null)).cursor.?;
+    var cycles = try r.cycleReader(testing.allocator);
+    defer cycles.deinit();
+    var visitor: CutVisitor = .{};
+    defer visitor.deinit();
+    try testing.expect(!try cycles.visitHistoryCycle(testing.allocator, .{ .start = null, .end = compaction }, &visitor));
+    try testing.expectEqual(@as(usize, 1), visitor.cuts);
+    try testing.expect(visitor.prompts.items.len > 0 and visitor.prompts.items.len < 40);
+    try testing.expectEqualStrings("prompt 39", visitor.prompts.items[visitor.prompts.items.len - 1]);
 }
 
 /// Collects one line per turn a history visit hands on, enough to tell any

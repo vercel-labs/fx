@@ -1802,10 +1802,15 @@ rewriting a cached prompt prefix):
     keeps its deletion quiet too, and the files that saved notes name get
     the same checks when a turn reads them back. A file it cannot stat keeps
     its copy, and only a missing or empty file counts as deleted; a file
-    under a path part that is no longer a folder is missing too. The newest
-    saved note on a file decides what a resumed turn counts: a note that said
-    the file is gone ends the delivery an older note gave, even when fx
-    cannot stat the file now. A file the total limit left out of the
+    under a path part that is no longer a folder is missing too, and the
+    policy judges it by its path with every symlink on the way resolved,
+    also a symlink to a file, so a link cannot hide a refused folder. The
+    newest saved note on a file decides what a resumed turn counts: a note
+    that said the file is gone ends the delivery an older note gave, and the
+    reminder that its rules still apply, even when fx cannot stat the file
+    now. The notes of the interrupted turn being recovered count as the
+    turn's own, so a file one of them delivered gets no reminder either. A
+    file the total limit left out of the
     instructions or of a later selection holds no copy, does not count as
     delivered, and gets no notice that it was cut, and updates that do not
     fit in `project_instructions_total_bytes` wait for a later turn.
