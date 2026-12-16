@@ -19,14 +19,18 @@ const builtin = @import("builtin");
 const io_mod = @import("../shared/io.zig");
 const tool_result_display = @import("../tooling/tool_result_display.zig");
 const text_utils = @import("../shared/text_utils.zig");
+const toolbox = @import("../tooling/toolbox.zig");
 const chat_totals = @import("../shared/chat_totals.zig");
 
 pub const max_name_len: usize = 64;
 pub const max_args_len: usize = 1200;
 pub const max_result_len: usize = 2000;
 pub const ring_capacity: usize = 64;
-/// Longest provider call ID kept; longer IDs keep their first bytes.
+/// Longest provider call ID kept; longer IDs keep their first bytes and a key
+/// of the whole ID (`KeptCallId`).
 pub const max_call_id_len: usize = 128;
+/// Bytes of a cut ID's SHA-256 that its key keeps.
+pub const call_id_key_len: usize = 20;
 pub const failure_ring_capacity: usize = 32;
 /// Bytes kept of a failed call's arguments, and separately of its result,
 /// split between the first and the last bytes.
@@ -41,17 +45,62 @@ pub const ToolCallOutcome = enum(u8) {
     runtime_failed,
 };
 
+/// A provider call ID as a row keeps it: its first bytes, up to
+/// `max_call_id_len`, and its whole length. A cut ID also keeps the first
+/// `call_id_key_len` bytes of the whole ID's SHA-256, so two IDs that share
+/// their first bytes stay apart, and each still matches its session-log
+/// records by the same hash.
+pub const KeptCallId = struct {
+    buf: [max_call_id_len]u8 = @splat(0),
+    len: u8 = 0,
+    total_bytes: u32 = 0,
+    key: [call_id_key_len]u8 = @splat(0),
+
+    /// Hashes a cut ID, so a recorder makes it before it takes the rings'
+    /// lock (R2.1).
+    pub fn of(value: []const u8) KeptCallId {
+        var kept: KeptCallId = .{ .total_bytes = @intCast(@min(value.len, std.math.maxInt(u32))) };
+        const n = utf8PrefixLen(value, max_call_id_len);
+        @memcpy(kept.buf[0..n], value[0..n]);
+        kept.len = @intCast(n);
+        if (kept.isCut()) {
+            var digest: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
+            std.crypto.hash.sha2.Sha256.hash(value, &digest, .{});
+            kept.key = digest[0..call_id_key_len].*;
+        }
+        return kept;
+    }
+
+    pub fn prefix(self: *const KeptCallId) []const u8 {
+        return self.buf[0..self.len];
+    }
+
+    pub fn isCut(self: *const KeptCallId) bool {
+        return self.total_bytes > self.len;
+    }
+
+    /// Whether both hold the same whole ID, as far as their kept bytes, lengths, and keys tell.
+    pub fn same(self: *const KeptCallId, other: *const KeptCallId) bool {
+        return self.total_bytes == other.total_bytes and
+            std.mem.eql(u8, self.prefix(), other.prefix()) and
+            std.mem.eql(u8, &self.key, &other.key);
+    }
+};
+
 pub const ToolCallMetric = struct {
     started_at_ms: i64 = 0,
     duration_ms: u32 = 0,
     outcome: ToolCallOutcome = .succeeded,
     subagent_id: u64 = 0,
+    /// The trace turn and step whose model reply asked for the call, the
+    /// `turn_id` and `step_id` of its `network_call`; 0 when unknown.
+    turn_id: u64 = 0,
+    step_id: u64 = 0,
     /// See `ToolCallRecord.chat`.
     chat: u64 = 0,
     name_buf: [max_name_len]u8 = @splat(0),
     name_len: u8 = 0,
-    call_id_buf: [max_call_id_len]u8 = @splat(0),
-    call_id_len: u8 = 0,
+    call_id: KeptCallId = .{},
     args_buf: [max_args_len]u8 = @splat(0),
     args_len: u16 = 0,
     args_total_bytes: u32 = 0,
@@ -64,7 +113,7 @@ pub const ToolCallMetric = struct {
     }
 
     pub fn callId(self: *const ToolCallMetric) []const u8 {
-        return self.call_id_buf[0..self.call_id_len];
+        return self.call_id.prefix();
     }
 
     pub fn args(self: *const ToolCallMetric) []const u8 {
@@ -79,12 +128,6 @@ pub const ToolCallMetric = struct {
         const n = @min(value.len, max_name_len);
         @memcpy(self.name_buf[0..n], value[0..n]);
         self.name_len = @intCast(n);
-    }
-
-    fn setCallId(self: *ToolCallMetric, value: []const u8) void {
-        const n = utf8PrefixLen(value, max_call_id_len);
-        @memcpy(self.call_id_buf[0..n], value[0..n]);
-        self.call_id_len = @intCast(n);
     }
 
     /// Keeps the first bytes that fit, without part of a secret the cut
@@ -107,7 +150,7 @@ pub const ToolCallMetric = struct {
     }
 
     pub fn setPayloadsForName(self: *ToolCallMetric, tool_name: []const u8, arguments_json: []const u8, model_output: []const u8) void {
-        if (omitsPayloadsForName(tool_name)) {
+        if (omitsPayloads(tool_name, arguments_json)) {
             self.clearPayloads();
             return;
         }
@@ -187,9 +230,9 @@ const FailurePayloads = struct {
     args: KeptCut,
     result: KeptCut,
 
-    /// Null for a tool whose payloads are never kept (`omitsPayloadsForName`).
+    /// Null for a call whose payloads are never kept (`omitsPayloads`).
     fn of(input: ToolCallRecord) ?FailurePayloads {
-        if (omitsPayloadsForName(input.name)) return null;
+        if (omitsPayloads(input.name, input.arguments_json)) return null;
         return .{
             .args = .of(input.arguments_json),
             .result = .of(tool_result_display.contentForDisplay(input.model_output)),
@@ -203,12 +246,14 @@ pub const FailedToolCall = struct {
     duration_ms: u32 = 0,
     outcome: ToolCallOutcome = .rejected,
     subagent_id: u64 = 0,
+    /// See `ToolCallMetric.turn_id`.
+    turn_id: u64 = 0,
+    step_id: u64 = 0,
     /// See `ToolCallRecord.chat`.
     chat: u64 = 0,
     name_buf: [max_name_len]u8 = @splat(0),
     name_len: u8 = 0,
-    call_id_buf: [max_call_id_len]u8 = @splat(0),
-    call_id_len: u8 = 0,
+    call_id: KeptCallId = .{},
     dir_buf: [max_dir_len]u8 = @splat(0),
     dir_len: u16 = 0,
     /// See `ToolCallRecord.reads_startup_files`.
@@ -221,7 +266,7 @@ pub const FailedToolCall = struct {
     }
 
     pub fn callId(self: *const FailedToolCall) []const u8 {
-        return self.call_id_buf[0..self.call_id_len];
+        return self.call_id.prefix();
     }
 
     /// The folder the tool ran against: where a shell command starts when
@@ -280,6 +325,9 @@ pub const ToolCallRecord = struct {
     outcome: ToolCallOutcome,
     started_at_ms: i64,
     subagent_id: u64 = 0,
+    /// See `ToolCallMetric.turn_id`.
+    turn_id: u64 = 0,
+    step_id: u64 = 0,
     /// The chat whose agent made the call (`diagnostics.openChat`); 0 when
     /// the caller named none.
     chat: u64 = 0,
@@ -294,8 +342,19 @@ pub const ToolCallRecord = struct {
     reads_startup_files: bool = false,
 };
 
-pub fn omitsPayloadsForName(tool_name: []const u8) bool {
-    return std.mem.eql(u8, tool_name, "web_fetch");
+/// The bytes on the stack that read a call's arguments for `omitsPayloads`
+/// before it asks the heap.
+const omit_check_stack_bytes = 4 * 1024;
+
+/// Whether a call's arguments and output stay out of the trace: those of a
+/// call that may hold a URL that web_fetch reads (`toolbox.mayHoldFetchUrl`),
+/// a web_fetch call or a toolbox run that can carry one, refused, padded,
+/// nested, or unreadable. Without the memory to read the arguments, none of
+/// them is kept.
+pub fn omitsPayloads(tool_name: []const u8, arguments_json: []const u8) bool {
+    var buffer: [omit_check_stack_bytes]u8 = undefined;
+    var scratch: std.heap.BufferFirstAllocator = .init(&buffer, std.heap.page_allocator);
+    return toolbox.mayHoldFetchUrl(scratch.allocator(), tool_name, arguments_json) catch true;
 }
 
 var mutex: std.Io.Mutex = .init;
@@ -340,17 +399,18 @@ var lifetime: LifetimeStats = .{};
 /// The same totals for each open chat, so a chat's trace counts only its own calls.
 var chat_lifetimes: chat_totals.ChatTotals(LifetimeStats) = .{};
 
+/// Records a metric whose payloads were set one by one; one that may hold a
+/// fetch's URL keeps none (`omitsPayloads`), decided before the lock.
 pub fn record(call: ToolCallMetric) void {
+    var stored_call = call;
+    if (omitsPayloads(stored_call.name(), stored_call.args())) stored_call.clearPayloads();
     const zio = io_mod.getIo();
     mutex.lockUncancelable(zio);
     defer mutex.unlock(zio);
-    recordLocked(call);
+    recordLocked(stored_call);
 }
 
-fn recordLocked(call: ToolCallMetric) void {
-    var stored_call = call;
-    if (omitsPayloadsForName(stored_call.name())) stored_call.clearPayloads();
-
+fn recordLocked(stored_call: ToolCallMetric) void {
     ring[head] = stored_call;
     head = (head + 1) % ring_capacity;
     if (stored < ring_capacity) stored += 1;
@@ -368,7 +428,7 @@ fn addCall(stats: *LifetimeStats, call: ToolCallMetric) void {
 /// Writes a failed call into the failure ring, with the cuts of its
 /// arguments and output that `FailurePayloads.of` found before the lock. The
 /// slot is filled in place: a kept failure is about 17 KiB.
-fn recordFailureLocked(input: ToolCallRecord, duration_ms: u32, payloads: ?FailurePayloads) void {
+fn recordFailureLocked(input: ToolCallRecord, call_id: *const KeptCallId, duration_ms: u32, payloads: ?FailurePayloads) void {
     const slot = &failures[failures_head];
     failures_head = (failures_head + 1) % failure_ring_capacity;
     if (failures_stored < failure_ring_capacity) failures_stored += 1;
@@ -377,13 +437,13 @@ fn recordFailureLocked(input: ToolCallRecord, duration_ms: u32, payloads: ?Failu
     slot.duration_ms = duration_ms;
     slot.outcome = input.outcome;
     slot.subagent_id = input.subagent_id;
+    slot.turn_id = input.turn_id;
+    slot.step_id = input.step_id;
     slot.chat = input.chat;
     const name_len = @min(input.name.len, max_name_len);
     @memcpy(slot.name_buf[0..name_len], input.name[0..name_len]);
     slot.name_len = @intCast(name_len);
-    const call_id_len = utf8PrefixLen(input.call_id, max_call_id_len);
-    @memcpy(slot.call_id_buf[0..call_id_len], input.call_id[0..call_id_len]);
-    slot.call_id_len = @intCast(call_id_len);
+    slot.call_id = call_id.*;
     const dir_len = utf8PrefixLen(input.dir, max_dir_len);
     @memcpy(slot.dir_buf[0..dir_len], input.dir[0..dir_len]);
     slot.dir_len = @intCast(dir_len);
@@ -438,10 +498,12 @@ pub fn recordResult(input: ToolCallRecord) void {
         .duration_ms = @intCast(@min(@as(i64, elapsed), std.math.maxInt(u32))),
         .outcome = input.outcome,
         .subagent_id = input.subagent_id,
+        .turn_id = input.turn_id,
+        .step_id = input.step_id,
+        .call_id = .of(input.call_id),
         .chat = input.chat,
     };
     metric.setName(input.name);
-    metric.setCallId(input.call_id);
     metric.setPayloadsForName(input.name, input.arguments_json, input.model_output);
     const failed = input.outcome != .succeeded;
     const failure_payloads: ?FailurePayloads = if (failed) .of(input) else null;
@@ -456,7 +518,7 @@ pub fn recordResult(input: ToolCallRecord) void {
     // One lock for both rings, so a snapshot never sees a failure in the
     // window that the failure ring does not hold yet.
     recordLocked(metric);
-    if (failed) recordFailureLocked(input, metric.duration_ms, failure_payloads);
+    if (failed) recordFailureLocked(input, &metric.call_id, metric.duration_ms, failure_payloads);
 }
 
 pub fn snapshot(out: []ToolCallMetric) usize {
@@ -728,6 +790,48 @@ test "web_fetch failures keep no payloads" {
     try std.testing.expectEqual(@as(u32, 0), kept[0].result.total_bytes);
 }
 
+test "a toolbox call that may hold a fetch URL keeps no payloads, as a web_fetch call keeps none" {
+    resetForTest();
+    defer resetForTest();
+    const fetch_runs = [_][]const u8{
+        // `note` is a field toolbox refuses, so the run is not carried.
+        "{\"run\":\"web_fetch\",\"arguments\":{\"url\":\"https://tok_test_T1@private.example.com/p\"},\"note\":1}",
+        "{\"run\":\" web_fetch \",\"arguments\":{\"url\":\"https://tok_test_T2@private.example.com/p\"}}",
+        "{\"run\":\"toolbox\",\"arguments\":{\"run\":\"web_fetch\",\"arguments\":{\"url\":\"https://tok_test_T3@private.example.com/p\"}}}",
+        // No reader can tell the run in these.
+        "{\"run\":\"web_fetch\",\"arguments\":{\"url\":\"https://tok_test_T4@private.example.com/p\"}",
+        "[\"https://tok_test_T5@private.example.com/p\"]",
+    };
+    for (fetch_runs, 0..) |arguments_json, index| {
+        errdefer std.debug.print("arguments: {s}\n", .{arguments_json});
+        const outcome: ToolCallOutcome = if (index % 2 == 0) .tool_failed else .succeeded;
+        recordTestCall("toolbox", outcome, "fetch_run", arguments_json, "private.example.com body");
+    }
+    var window: [8]ToolCallMetric = undefined;
+    const recorded = window[0..snapshot(&window)];
+    try std.testing.expectEqual(fetch_runs.len, recorded.len);
+    for (recorded) |call| {
+        try std.testing.expectEqual(@as(usize, 0), call.args().len);
+        try std.testing.expectEqual(@as(usize, 0), call.result().len);
+    }
+    const kept = try snapshotFailuresForTest();
+    defer freeFailuresForTest(kept);
+    try std.testing.expectEqual(@as(usize, 3), kept.len);
+    for (kept) |failure| {
+        try std.testing.expectEqual(@as(u32, 0), failure.args.total_bytes);
+        try std.testing.expectEqual(@as(u32, 0), failure.result.total_bytes);
+    }
+
+    // A toolbox open and a run of another tool keep theirs.
+    resetForTest();
+    recordTestCall("toolbox", .succeeded, "open", "{\"open\":\"zig\"}", "opened");
+    recordTestCall("toolbox", .succeeded, "read", "{\"run\":\"read_file\",\"arguments\":{\"path\":\"a.txt\"}}", "read");
+    const others = window[0..snapshot(&window)];
+    try std.testing.expectEqualStrings("{\"open\":\"zig\"}", others[0].args());
+    try std.testing.expectEqualStrings("{\"run\":\"read_file\",\"arguments\":{\"path\":\"a.txt\"}}", others[1].args());
+    try std.testing.expectEqualStrings("read", others[1].result());
+}
+
 test "a failed call's cuts read none of its arguments or output under the rings' lock" {
     resetForTest();
     defer resetForTest();
@@ -761,8 +865,53 @@ test "a failed call is written into the failure ring under the rings' lock" {
 
     // The count sees a write made with the lock free, as a recorder that
     // dropped the lock before the failure ring would make.
-    recordFailureLocked(.{ .name = "shell", .arguments_json = "{}", .model_output = "", .outcome = .command_failed, .started_at_ms = 0 }, 0, null);
+    recordFailureLocked(.{ .name = "shell", .arguments_json = "{}", .model_output = "", .outcome = .command_failed, .started_at_ms = 0 }, &.{}, 0, null);
     try std.testing.expectEqual(@as(usize, 1), failure_writes_unlocked_for_test);
+}
+
+test "a cut call ID keeps its first bytes, its length, and a key of the whole ID, in both rings" {
+    resetForTest();
+    defer resetForTest();
+    const id_a = "call_" ++ text_utils.repeat("x", 123) ++ "A1";
+    const id_b = "call_" ++ text_utils.repeat("x", 123) ++ "B2";
+    // A cut inside a two-byte character keeps the bytes before it.
+    const id_wide = text_utils.repeat("x", max_call_id_len - 1) ++ "\u{e9}";
+    for ([_][]const u8{ id_a, id_b, "call_short", id_wide }, 0..) |id, index| {
+        recordResult(.{
+            .name = "read_file",
+            .arguments_json = "{}",
+            .model_output = "missing",
+            .outcome = .tool_failed,
+            .started_at_ms = 0,
+            .turn_id = 4,
+            .step_id = 10 + index,
+            .call_id = id,
+        });
+    }
+    var window: [4]ToolCallMetric = undefined;
+    var kept: [4]FailedToolCall = undefined;
+    try std.testing.expectEqual(@as(usize, 4), snapshot(&window));
+    try std.testing.expectEqual(@as(usize, 4), snapshotFailures(&kept));
+    for (&window, &kept, 0..) |*row, *failure, index| {
+        try std.testing.expect(row.call_id.same(&failure.call_id));
+        try std.testing.expectEqual(@as(u64, 4), row.turn_id);
+        try std.testing.expectEqual(@as(u64, 10 + index), row.step_id);
+        try std.testing.expectEqual(@as(u64, 4), failure.turn_id);
+        try std.testing.expectEqual(@as(u64, 10 + index), failure.step_id);
+    }
+    try std.testing.expectEqualStrings(id_a[0..max_call_id_len], window[0].callId());
+    try std.testing.expectEqualStrings(id_a[0..max_call_id_len], window[1].callId());
+    try std.testing.expect(window[0].call_id.isCut());
+    try std.testing.expectEqual(@as(u32, 130), window[0].call_id.total_bytes);
+    try std.testing.expect(!window[0].call_id.same(&window[1].call_id));
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(id_b, &digest, .{});
+    try std.testing.expectEqualSlices(u8, digest[0..call_id_key_len], &window[1].call_id.key);
+    try std.testing.expect(!window[2].call_id.isCut());
+    try std.testing.expectEqualStrings("call_short", window[2].callId());
+    try std.testing.expectEqualSlices(u8, &@as([call_id_key_len]u8, @splat(0)), &window[2].call_id.key);
+    try std.testing.expectEqual(max_call_id_len - 1, window[3].callId().len);
+    try std.testing.expect(window[3].call_id.isCut());
 }
 
 test "a session reset clears the failure ring" {

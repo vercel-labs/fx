@@ -831,6 +831,59 @@ describe.skipIf(SKIP_TMUX)("tui: MCP startup", () => {
   );
 
   test(
+    "after the first frame the status line names a stdio MCP server whose command is missing, and starts no server",
+    async () => {
+      const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-e2e-mcp-missing-")));
+      const home = join(root, "home");
+      const pidPath = join(root, "works-mcp.pid");
+      const stderrPath = join(root, "stderr.log");
+      mkdirSync(join(home, ".fx"), { recursive: true });
+      writeFileSync(
+        join(home, ".fx", "mcp.json"),
+        JSON.stringify({
+          mcp: {
+            works: {
+              type: "local",
+              command: [process.execPath, MODERN_FIXTURE],
+              enabled: true,
+              environment: { FX_MCP_PID_PATH: pidPath, FX_MCP_MODE: "normal" },
+            },
+            broken: { type: "local", command: ["fx-e2e-no-such-mcp-program"], enabled: true },
+          },
+        }),
+      );
+      writeFileSync(stderrPath, "");
+
+      try {
+        session = await TmuxSession.create({
+          cwd: root,
+          env: { HOME: home, FX_AUTO_UPGRADE: "0", FX_DISABLE_KEYCHAIN: "1" },
+          stderrPath,
+          width: 100,
+          height: 30,
+        });
+        await session.waitForComposer(5_000);
+        await session.waitForText("broken command not found · /mcp", 5_000);
+        const pane = (await session.capturePaneGrid()).join("\n");
+        expect(pane).not.toContain("works command not found");
+        // The check reads only the file system: neither server started.
+        expect(existsSync(pidPath)).toBe(false);
+        await session.sendText("/quit");
+        expect(await session.waitForSessionEnd(5_000)).toBe(true);
+        expect(existsSync(pidPath)).toBe(false);
+        expect(readFileSync(stderrPath, "utf8")).toBe("");
+      } finally {
+        if (session) {
+          await session.kill();
+          session = null;
+        }
+        rmSync(root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
     "a busy MCP sign-in store doesn't hold up the first frame",
     async () => {
       const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-e2e-mcp-store-busy-")));

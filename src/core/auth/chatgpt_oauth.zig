@@ -371,10 +371,10 @@ pub fn runLogin(
         _ = url_opener.open(alloc, authorization_url) catch false;
     }
 
-    var sigint = login_flow.CliInterrupt.install();
+    var sigint = login_flow.CliInterrupt.Scope.install(.{});
     defer sigint.deinit();
     while (true) {
-        if (sigint.requested()) {
+        if (sigint.caught() != .none) {
             var saved = try login_flow.endOnInterrupt(&runtime, alloc);
             saved.deinit(alloc);
             return;
@@ -390,7 +390,7 @@ pub fn runLogin(
                 return;
             },
             .failed => |err| return err,
-            .cancelled => return if (sigint.requested()) error.Interrupted else error.Cancelled,
+            .cancelled => return if (sigint.caught() != .none) error.Interrupted else error.Cancelled,
         }
     }
 }

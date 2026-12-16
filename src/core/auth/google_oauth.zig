@@ -563,12 +563,12 @@ pub fn runLoginWithOptions(
         _ = url_opener.open(alloc, authorization_url) catch false;
     }
 
-    var sigint = login_flow.CliInterrupt.install();
+    var sigint = login_flow.CliInterrupt.Scope.install(.{});
     defer sigint.deinit();
     var stdin_url: StdinManualUrlReader = .{};
     defer stdin_url.deinit();
     while (true) {
-        if (sigint.requested()) return connectedEmail(alloc, try login_flow.endOnInterrupt(&runtime, alloc));
+        if (sigint.caught() != .none) return connectedEmail(alloc, try login_flow.endOnInterrupt(&runtime, alloc));
         if (try stdin_url.poll()) |pasted| {
             defer stdin_url.clear();
             _ = runtime.submitManualCode(alloc, pasted) catch |err| switch (err) {
@@ -592,7 +592,7 @@ pub fn runLoginWithOptions(
             },
             .succeeded => |completion| return connectedEmail(alloc, completion),
             .failed => |err| return err,
-            .cancelled => return if (sigint.requested()) error.Interrupted else error.GoogleAccessDenied,
+            .cancelled => return if (sigint.caught() != .none) error.Interrupted else error.GoogleAccessDenied,
         }
     }
 }
