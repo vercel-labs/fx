@@ -1346,17 +1346,11 @@ const store_tests = struct {
         try saveMany(&store, 6);
         var page = try store.manager.list(gpa, .all, null, 3);
         page.deinit();
-        const index = try store.indexBytes();
-        defer gpa.free(index);
-        for (0..6) |i| {
-            var buffer: [16]u8 = undefined;
-            try store.work(idOf(&buffer, i), if (i % 2 == 0) "/w1" else "/w2");
-        }
-        // Every entry behind its log and in the index twice, so the first
-        // repair the listing appends makes it rewrite the index.
-        const doubled = try std.mem.concat(gpa, u8, &.{ index, index });
-        defer gpa.free(doubled);
-        try store.writeIndex(doubled);
+        // Every entry behind its log, and at least half the index's lines
+        // stale, so the first repair the listing appends makes it rewrite
+        // the index. The sessions keep the times they were saved at, so no
+        // two share a time.
+        try store.appendStaleEntries();
         const before = try store.tmp.dir.statFile(io, "sessions/v2/index.jsonl", .{});
         var repaired = try store.manager.list(gpa, .all, null, 3);
         repaired.deinit();
