@@ -350,8 +350,7 @@ const ProgressForwarder = struct {
 
     fn onProgress(raw_ctx: *anyopaque, progress: web_search_contract.Progress) void {
         const self: *@This() = @ptrCast(@alignCast(raw_ctx));
-        const callback = self.dispatch.on_web_search_progress orelse return;
-        const callback_ctx = self.dispatch.web_search_progress_ctx orelse return;
+        const sink = self.dispatch.web_search_progress orelse return;
         const update: types.WebSearchProgress = switch (progress) {
             .query_update => |query| .{ .query_started = query },
             .results_received => |entry| .{ .results_received = .{
@@ -359,7 +358,7 @@ const ProgressForwarder = struct {
                 .result_count = entry.result_count,
             } },
         };
-        callback(callback_ctx, self.dispatch.tool_call_id, update);
+        sink.on_progress(sink.context, self.dispatch.tool_call_id, update);
     }
 };
 
@@ -375,8 +374,8 @@ fn executeForDispatch(
         request,
         ctx.cancel_flag orelse &self.fallback_cancel_flag,
         ctx.gateway_routing,
-        if (ctx.on_web_search_progress != null) ProgressForwarder.onProgress else null,
-        if (ctx.on_web_search_progress != null) @ptrCast(&progress_forwarder) else null,
+        if (ctx.web_search_progress != null) ProgressForwarder.onProgress else null,
+        if (ctx.web_search_progress != null) @ptrCast(&progress_forwarder) else null,
         ctx.trace_chat,
     );
 }

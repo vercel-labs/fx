@@ -610,10 +610,8 @@ pub fn Runtime(comptime App: type) type {
                 } else .none,
                 .permission_reviewer_provider = if (comptime @hasDecl(App, "permissionReviewerProvider")) app.permissionReviewerProvider(agent) else null,
                 .tracker = &agent.change_tracker,
-                .mcp_progress_ctx = @ptrCast(agent),
-                .on_mcp_progress = app_callbacks.Bindings(App).onMcpProgress,
-                .tool_progress_ctx = @ptrCast(agent),
-                .on_tool_progress = app_callbacks.Bindings(App).onToolProgress,
+                .mcp_progress = .{ .context = @ptrCast(agent), .show_fn = app_callbacks.Bindings(App).onMcpProgress },
+                .tool_progress = .{ .context = @ptrCast(agent), .show_fn = app_callbacks.Bindings(App).onToolProgress },
                 .nested_tool_lifecycle = .{
                     .context = @ptrCast(agent),
                     .push_fn = app_callbacks.Bindings(App).pushNestedToolLifecycle,
@@ -631,16 +629,14 @@ pub fn Runtime(comptime App: type) type {
                 ctx.web_fetch_runtime = &app.web_fetch_runtime;
                 ctx.web_fetch_artifact_store = agent.session.webFetchArtifactStore();
                 ctx.web_fetch_artifact_error = agent.session.webFetchArtifactError();
-                ctx.web_fetch_progress_ctx = @ptrCast(agent);
-                ctx.on_web_fetch_progress = app_callbacks.Bindings(App).onWebFetchProgress;
+                ctx.web_fetch_progress = .{ .context = @ptrCast(agent), .on_progress = app_callbacks.Bindings(App).onWebFetchProgress };
             }
             if (comptime @hasField(App, "web_search_runtime")) {
                 if (provider_capabilities.fx_search) {
                     ctx.web_search_backend = app.web_search_runtime.dispatchBackend();
                 }
                 ctx.web_search_runtime_ready = false;
-                ctx.web_search_progress_ctx = @ptrCast(agent);
-                ctx.on_web_search_progress = app_callbacks.Bindings(App).onWebSearchProgress;
+                ctx.web_search_progress = .{ .context = @ptrCast(agent), .on_progress = app_callbacks.Bindings(App).onWebSearchProgress };
             }
             if (comptime runtime_profile.allows(App, .mcp)) app.wireMcp(&ctx);
             if (comptime runtime_profile.allows(App, .mcp) and
@@ -3301,8 +3297,7 @@ test "app agent runtime builds tool context from app state and MCP callbacks" {
     try std.testing.expect(!ctx.web_search_runtime_ready);
     try std.testing.expect(ctx.web_search_backend != null);
     try std.testing.expect(ctx.web_fetch_runtime.? == &app.web_fetch_runtime);
-    try std.testing.expect(ctx.web_fetch_progress_ctx != null);
-    try std.testing.expect(ctx.on_web_fetch_progress != null);
+    try std.testing.expect(ctx.web_fetch_progress != null);
     // Building a context leaves the shared web-search runtime as it is: the
     // call configures it from its own sign-in when it runs
     // (`src/core/app/app_agent_runtime.zig` "a tool call keeps the sign-in a
