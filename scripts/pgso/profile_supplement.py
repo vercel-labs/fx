@@ -10,6 +10,7 @@ import re
 import uuid
 from collections.abc import Sequence
 
+from scripts.pgso.ir_cold_pre_minsize import PROFILE_SUMMARY_CUTOFF_COLD
 from scripts.pgso.model import PgsoError, make_folder, missing_or_empty, path_error, read_text, remove_left_file, write_text
 from scripts.pgso.pipeline import parse_llvm_function_name
 from scripts.pgso.runner import run_checked
@@ -17,7 +18,6 @@ from scripts.pgso.toolchain import Toolchain
 from scripts.zig_imports import display
 
 
-PROFILE_SUMMARY_CUTOFF_COLD = 600_000
 BENCHMARK_PROFILE_SUMMARY_CUTOFF_COLD = 990_000
 SUPPLEMENT_COLD_THRESHOLD_MULTIPLIER = 2
 

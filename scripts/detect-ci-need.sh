@@ -72,8 +72,9 @@
 # src/core/session_manager/log.zig and storage.zig, the shared code in
 # tests/tla/lib/ and tests/tla/drivers/lib/, or the helpers those drivers load:
 # tests/e2e/tmux-helpers.ts, tests/e2e/saved-sessions.ts,
-# tests/evals/eval-helpers.ts, tests/e2e/fixtures/mcp-modern-http.ts, and
-# tests/e2e/fixtures/shared-helpers.ts.
+# tests/evals/eval-helpers.ts, tests/e2e/fixtures/mcp-modern-http.ts,
+# tests/e2e/fixtures/shared-helpers.ts, tests/e2e/preloaded-libraries.ts, and
+# tests/e2e/fixtures/session-write-fault.c.
 #
 # managed_execution: the TLA+ shell quiet notice model job model-checks the
 # design configs of tests/tla/managed_execution/ and drives quiet_notice.zig
@@ -300,6 +301,8 @@ while IFS= read -r -d '' path; do
       require_acp "$path: a file the ACP drivers load changed" ;;
     tests/e2e/fixtures/shared-helpers.ts)
       require_subagent "$path: a file the subagent view waits driver loads changed" ;;
+    tests/e2e/preloaded-libraries.ts | tests/e2e/fixtures/session-write-fault.c)
+      require_subagent "$path: a file the accepted-input driver loads changed" ;;
     tests/e2e/fixtures/mcp-* | tests/e2e/render-lab/tape.ts)
       require_mcp "$path: a file the MCP drivers load changed" ;;
   esac
