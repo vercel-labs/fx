@@ -27,7 +27,7 @@ pub const Owner = enum {
 /// (`State.stalled`): one that kept waiting would take every later key, Esc
 /// and Ctrl+C included, as paste bytes. What it still sends is dropped
 /// (`LateRest`) until its late end marker or as long again with no bytes.
-const paste_stall_ms: i64 = 1000;
+pub const paste_stall_ms: i64 = 1000;
 
 /// Whether `owner` holds a secret, which the paste wipes when it ends.
 fn holdsSecret(owner: Owner) bool {
@@ -221,8 +221,11 @@ pub const LateRest = struct {
     /// Whether no byte came for `paste_stall_ms` up to `now_ms`. A decision's
     /// hold is never quiet, in any block: a quiet gap never tells that its
     /// paste ended (vercel-labs/fx/204). A cancel key keeps it live (R2.1).
+    /// Nor is a drop after its late end marker: it ends with that marker's
+    /// delivery, once the decoder ends the sequence the delivery cut
+    /// (`sequenceTimeoutMs`), which may be a kept Esc, not a dropped byte.
     pub fn quiet(self: *const LateRest, now_ms: i64) bool {
-        if (!self.active() or self.until_end_marker) return false;
+        if (!self.active() or self.until_end_marker or self.end_marker_seen) return false;
         return now_ms - self.last_byte_ms >= paste_stall_ms;
     }
 
@@ -1658,6 +1661,17 @@ test "after a late end marker, in its delivery, the cut start of a next block wa
     // Inside the next block, a start marker is pasted text.
     try std.testing.expect(!late.noteStartMarker());
     try std.testing.expectEqual(escape_ms, late.sequenceTimeoutMs(true, escape_ms));
+}
+
+test "a late rest after its end marker is never quiet, so the decoder ends the sequence its delivery cut before the drop ends" {
+    var late: LateRest = .{};
+    late.begin(.composer, 0);
+    late.noteByte(10);
+    late.noteEndMarker();
+    try std.testing.expect(!late.quiet(10 + 24 * 3600 * 1000));
+    // In the next block, a quiet gap ends it again, as before the marker.
+    try std.testing.expect(!late.noteStartMarker());
+    try std.testing.expect(late.quiet(10 + paste_stall_ms));
 }
 
 test "a decision's hold ends only at its end marker's delivery or a new paste" {

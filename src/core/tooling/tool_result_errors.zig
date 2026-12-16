@@ -3,6 +3,7 @@ const builtin = @import("builtin");
 const auto_classifier = @import("../permissions/auto_classifier.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const text_utils = @import("../shared/text_utils.zig");
+const url_reader = @import("../shared/url_reader.zig");
 const error_words = @import("../shared/error_words.zig");
 const types = @import("../shared/types.zig");
 const tool_dispatch = @import("tool_dispatch.zig");
@@ -252,7 +253,7 @@ pub fn permissionDenialText(
     else
         try alloc.print("{s}. {s}", .{ message, suggestion });
     defer alloc.free(text);
-    return text_utils.maskSecretsCutShortOwned(alloc, text);
+    return url_reader.maskForDisplayOwned(alloc, text);
 }
 
 /// Whether a held review failed because the reviewer's reply was malformed.
@@ -631,7 +632,7 @@ fn writeDetailValue(alloc: Allocator, writer: *std.Io.Writer, value: DetailValue
 }
 
 fn writeMaskedJsonString(alloc: Allocator, writer: *std.Io.Writer, value: []const u8) !void {
-    const masked = try text_utils.maskSecretsCutShortOwned(alloc, value);
+    const masked = try url_reader.maskForDisplayOwned(alloc, value);
     defer alloc.free(masked);
     try text_utils.writeJsonCompact(masked, writer);
 }

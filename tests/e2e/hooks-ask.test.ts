@@ -2143,4 +2143,23 @@ describe("fx ask StopFailure hooks and provider keys", () => {
     expect([payload.hook_event_name, payload.status, payload.error.includes(PROVIDER_KEY_MARK), payload.error.includes("vck_")]).toEqual(["StopFailure", 403, false, false]);
     expect(payload.error.startsWith(filler)).toBe(true);
   }, TIMEOUT);
+
+  test("a StopFailure hook gets no start of a key whose `…` marker fx's 4096-byte clip splits or drops", async () => {
+    // The provider cut the key short with `…`, three bytes, which starts
+    // 2, 1, or 0 bytes before fx's clip.
+    for (const markerBeforeClip of [2, 1, 0]) {
+      const root = createRoot({ experimental: { hooks: true } });
+      const payloadPath = join(root.workspace, "stop-failure.json");
+      writeProjectHooks(root, { hooks: { StopFailure: [{ hooks: [{ type: "command", command: `cat > "${payloadPath}"` }] }] } });
+      const filler = "a".repeat(4096 - markerBeforeClip - "vck_E2eEllip".length - 1);
+      const body = `${filler} vck_E2eEllip\u2026 and more of the provider's text`;
+
+      const { result } = await ask(root, "Say hi.", [new Response(body, { status: 403 })]);
+
+      expect(result.code).not.toBe(0);
+      const payload = JSON.parse(readFileSync(payloadPath, "utf8")) as { hook_event_name: string; status: number; error: string };
+      expect([markerBeforeClip, payload.hook_event_name, payload.status, payload.error.includes(PROVIDER_KEY_MARK), payload.error.includes("vck_")]).toEqual([markerBeforeClip, "StopFailure", 403, false, false]);
+      expect(payload.error.startsWith(filler)).toBe(true);
+    }
+  }, TIMEOUT * 3);
 });

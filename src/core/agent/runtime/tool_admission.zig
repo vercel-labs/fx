@@ -238,11 +238,7 @@ fn writeSortedJson(arena: Allocator, out: *std.Io.Writer, value: std.json.Value)
     switch (value) {
         .object => |object| {
             const keys = try arena.dupe([]const u8, object.keys());
-            sort_utils.sort([]const u8, keys, {}, struct {
-                fn lessThan(_: void, lhs: []const u8, rhs: []const u8) bool {
-                    return std.mem.order(u8, lhs, rhs) == .lt;
-                }
-            }.lessThan);
+            sort_utils.sort([]const u8, keys, {}, sort_utils.lessThanBytes);
             try out.writeByte('{');
             for (keys, 0..) |key, index| {
                 if (index > 0) try out.writeByte(',');
@@ -328,13 +324,13 @@ pub const TerminalValidationRetryState = struct {
         self.stop_after_batch = self.stop_after_batch or decision.repeated;
     }
 
+    /// Ends the step and returns whether the turn should end. The step's
+    /// errors become the ones the next step is checked against, also when
+    /// steering goes on past the limit.
     pub fn finishBatch(self: *TerminalValidationRetryState) bool {
-        if (self.stop_after_batch) return true;
-        const previous = self.previous;
-        self.previous = self.current;
-        self.current = previous;
+        std.mem.swap(std.ArrayList(TerminalValidationDigest), &self.previous, &self.current);
         self.current.clearRetainingCapacity();
-        return false;
+        return self.stop_after_batch;
     }
 };
 
@@ -654,6 +650,47 @@ test "shell request corrections stop after the complete repeated batch" {
         }
         try state.observe(alloc, call, "ordinary successful neighboring result");
         try std.testing.expectEqual(index == 1, state.finishBatch());
+    }
+}
+
+test "FXC-4824: a shell validation streak that steering goes on past ends with the step that broke it" {
+    const alloc = std.testing.allocator;
+    const call: ToolCall = .{ .id = "invalid", .name = "shell", .arguments_json = "{}" };
+    const e1 = "{\"error\":{\"code\":\"invalid_shell_request\",\"executed\":false,\"problems\":[\"E1\"]}}";
+    const e2 = "{\"error\":{\"code\":\"invalid_shell_request\",\"executed\":false,\"problems\":[\"E2\"]}}";
+    const e3 = "{\"error\":{\"code\":\"invalid_shell_request\",\"executed\":false,\"problems\":[\"E3\"]}}";
+    // The second step repeats E1, which reaches the limit, and steering goes
+    // on. It breaks E2's streak and starts E3's, so only E3 in the third
+    // step makes two steps in a row.
+    const Case = struct { third_step: []const u8, limit: ?RetryLimit };
+    const cases = [_]Case{
+        .{ .third_step = e2, .limit = null },
+        .{ .third_step = e3, .limit = .terminal_validation },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("failed case: {s}\n", .{case.third_step});
+        var malformed_arguments: MalformedArgumentsRetryState = .{};
+        var terminal_validation: TerminalValidationRetryState = .{};
+        defer terminal_validation.deinit(alloc);
+        var shell_execution_failure: ShellExecutionFailureRetryState = .{};
+        defer shell_execution_failure.deinit(alloc);
+        const steps = [_][]const []const u8{ &.{ e1, e2 }, &.{ e1, e3 }, &.{case.third_step} };
+        const limits = [_]?RetryLimit{ null, .terminal_validation, case.limit };
+        for (steps, limits) |outputs, limit| {
+            malformed_arguments.beginBatch();
+            terminal_validation.beginBatch();
+            shell_execution_failure.beginBatch();
+            for (outputs) |output| {
+                malformed_arguments.observe(call);
+                try terminal_validation.observe(alloc, call, output);
+            }
+            try std.testing.expectEqual(limit, finishRetryBatches(
+                &malformed_arguments,
+                &terminal_validation,
+                &shell_execution_failure,
+                false,
+            ));
+        }
     }
 }
 
@@ -1458,9 +1495,10 @@ pub noinline fn recordRejectedToolCall(
     model_output: []const u8,
     display_output: ?[]const u8,
     command_result_json: ?[]const u8,
+    trace: TraceContext,
 ) !void {
     const record = deps.record_tool_call_rejected orelse return;
-    try record(deps.ctx, arena, call, model_output, display_output, command_result_json);
+    try record(deps.ctx, arena, call, model_output, display_output, command_result_json, trace);
 }
 
 /// Records a call that failed the tool's own preflight or content checks
@@ -1473,9 +1511,10 @@ pub noinline fn recordFailedToolCall(
     model_output: []const u8,
     display_output: ?[]const u8,
     command_result_json: ?[]const u8,
+    trace: TraceContext,
 ) !void {
     const record = deps.record_tool_call_failed orelse return;
-    try record(deps.ctx, arena, call, model_output, display_output, command_result_json);
+    try record(deps.ctx, arena, call, model_output, display_output, command_result_json, trace);
 }
 
 test "turn file mutation denial follows canonical action rather than call identity" {

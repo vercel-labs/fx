@@ -1539,6 +1539,73 @@ test "a launch cursor wait takes a key that waited as the type-ahead's paste end
     try std.testing.expectEqualStrings("~", testDeliveryEnds(&launch, &ends));
 }
 
+/// The type-ahead "ab" and the Enter that ended it, already in its hold.
+fn heldTestTypeahead() cooked_typeahead.Typeahead {
+    const queued = "ab\n";
+    var typeahead = cooked_typeahead.Typeahead.start(.{ .canonical = true, .cr_to_nl = true }, queued.len);
+    @memcpy(typeahead.holdSpace()[0..queued.len], queued);
+    typeahead.took(queued.len);
+    return typeahead;
+}
+
+/// Reads `paste` from `terminal`, read by read, and returns whether the read
+/// that handed on its end marker ended a delivery.
+fn readTestTypeaheadPaste(terminal: *TerminalState, comptime paste: []const u8) !bool {
+    var got: [paste.len]u8 = undefined;
+    var len: usize = 0;
+    while (len < paste.len) len += try terminal.read(got[len..]);
+    try std.testing.expectEqualStrings(paste, &got);
+    return terminal.takeTypeaheadEnd();
+}
+
+test "a type-ahead paste whose tty queue cannot be read joins nothing and ends no delivery" {
+    if (comptime builtin.target.os.tag == .wasi) return error.SkipZigTest;
+    // A tty with nothing waiting: the paste's end is a delivery's.
+    const stdin_pipe = try testNonblockingPipe();
+    defer closeTestPipe(stdin_pipe);
+    var idle = TerminalState{ .stdin_fd = stdin_pipe[0], .joins_typeahead_tail = true };
+    idle.typeahead = heldTestTypeahead();
+    try std.testing.expect(try readTestTypeaheadPaste(&idle, "\x1b[200~ab\x1b[201~"));
+
+    // A tty whose queued count fx cannot read: a byte may wait, so a later one may be the paste's suffix.
+    var unreadable = TerminalState{ .stdin_fd = -1, .joins_typeahead_tail = true };
+    unreadable.typeahead = heldTestTypeahead();
+    try std.testing.expectError(error.QueueUnreadable, queuedInputBytes(unreadable.stdin_fd));
+    try std.testing.expect(!try readTestTypeaheadPaste(&unreadable, "\x1b[200~ab\x1b[201~"));
+}
+
+test "a type-ahead paste whose read of the waiting bytes fails joins nothing, ends no delivery, and leaves them in the tty" {
+    // On Linux either end of a pipe counts its queued bytes, and reading the
+    // write end fails, so a count fx can read meets a read that fails.
+    if (comptime builtin.target.os.tag != .linux) return error.SkipZigTest;
+    const stdin_pipe = try testNonblockingPipe();
+    defer closeTestPipe(stdin_pipe);
+    try std.testing.expectEqual(@as(isize, 1), std.c.write(stdin_pipe[1], "e", 1));
+    var terminal = TerminalState{ .stdin_fd = stdin_pipe[1], .joins_typeahead_tail = true };
+    terminal.typeahead = heldTestTypeahead();
+    try std.testing.expectEqual(@as(usize, 1), try queuedInputBytes(terminal.stdin_fd));
+
+    try std.testing.expect(!try readTestTypeaheadPaste(&terminal, "\x1b[200~ab\x1b[201~"));
+    try std.testing.expectEqual(@as(usize, 1), testBytesLeft(stdin_pipe[0]));
+}
+
+test "a type-ahead paste joins at most one byte less than its hold of the bytes that wait, and then ends no delivery" {
+    if (comptime builtin.target.os.tag == .wasi) return error.SkipZigTest;
+    const stdin_pipe = try testNonblockingPipe();
+    defer closeTestPipe(stdin_pipe);
+    // "ab" waited in the cooked tty when raw mode turned on; more text than join reads came right after.
+    const waiting: [5000]u8 = @splat('x');
+    const bytes = "ab\n" ++ waiting;
+    try std.testing.expectEqual(@as(isize, bytes.len), std.c.write(stdin_pipe[1], bytes, bytes.len));
+    var terminal = TerminalState{ .stdin_fd = stdin_pipe[0], .joins_typeahead_tail = true };
+    terminal.typeahead = cooked_typeahead.Typeahead.start(.{ .canonical = true, .cr_to_nl = true }, 3);
+
+    const joined = 4095;
+    try std.testing.expectEqual(@as(usize, joined), terminal.typeahead.joinSpace().len);
+    try std.testing.expect(!try readTestTypeaheadPaste(&terminal, "\x1b[200~ab\n" ++ waiting[0..joined] ++ "\x1b[201~"));
+    try std.testing.expectEqual(waiting.len - joined, testBytesLeft(stdin_pipe[0]));
+}
+
 test "a terminal that does not join the type-ahead's tail reads only the bytes asked for, so a paste after them stays whole in the tty" {
     if (comptime builtin.target.os.tag == .wasi) return error.SkipZigTest;
     const stdin_pipe = try testNonblockingPipe();
