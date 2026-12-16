@@ -3950,14 +3950,18 @@ test "a finished command's trim that fails an allocation leaves its block to the
 
 test "a decoded write under a shown assistant tail syncs only its own block" {
     const transcript_store = @import("store.zig");
-    const assistant_presentation = @import("../../core/agent/assistant_presentation.zig");
     const alloc = testing_allocator.no_resize;
     var runtime: FloorTestRuntime = .{ .layout = sync_test_layout };
     defer runtime.deinit(alloc);
     for (0..4) |_| try finishThreeLines(&runtime, alloc);
-    var events = [_]assistant_presentation.Event{.{ .text = @constCast("streaming") }};
-    transcript_store.setAssistantTail(&runtime, alloc, try transcript_store.tailEntriesFromEvents(alloc, &events));
-    try std.testing.expect(runtime.assistant_tail.items.len > 0);
+    const tail = try alloc.alloc(transcript_blocks.TranscriptEntry, 1);
+    var segments: transcript_blocks.AssistantTurnSegments = .{};
+    segments.text.appendSlice(alloc, "streaming") catch |err| {
+        alloc.free(tail);
+        return err;
+    };
+    tail[0] = .{ .assistant_turn = .{ .id = transcript_store.tail_entry_id, .segments = segments } };
+    transcript_store.setAssistantTail(&runtime, alloc, tail);
 
     block_syncs_for_test = 0;
     try writeCommandTestOutput(&runtime, alloc, floor_test_styles, "live", "one\n");
