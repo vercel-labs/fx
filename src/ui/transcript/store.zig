@@ -718,6 +718,7 @@ fn rawEntryClassClearsAssistantTail(class: RawEntryClass) bool {
         .question_resolution,
         .subagent_status,
         .unknown_raw,
+        .resumed_reply,
         => false,
     };
 }
