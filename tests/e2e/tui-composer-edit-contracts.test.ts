@@ -1061,6 +1061,17 @@ tmuxTest(
 
     await active.sendHexBytes(["16"]);
     await active.waitForText("CLIPBOARD_SHORT_TEXT", TIMEOUT);
+    // The read lands in a tick, and the box's draft file still keeps it
+    // (`draft_saver.zig`).
+    const draftsRoot = join(root!, "home", ".fx", "drafts");
+    const draftText = () =>
+      (existsSync(draftsRoot) ? readdirSync(draftsRoot) : [])
+        .map((name) => join(draftsRoot, name, "draft.json"))
+        .filter((path) => existsSync(path))
+        .map((path) => JSON.parse(readFileSync(path, "utf8")).text)[0];
+    const deadline = Date.now() + TIMEOUT;
+    while (draftText() !== "CLIPBOARD_SHORT_TEXT" && Date.now() < deadline) await Bun.sleep(25);
+    expect(draftText()).toBe("CLIPBOARD_SHORT_TEXT");
     await active.sendKeys("Enter");
     await waitForGatewayRequest();
 
