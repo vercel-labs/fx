@@ -25,6 +25,9 @@ pub const script =
     \\    *'"method":"initialize"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2025-11-25","capabilities":{"tools":{}},"serverInfo":{"name":"fake","version":"1"}}}\n' "$id" ;;
     \\    *'"method":"tools/list"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"tools":[{"name":"echo","description":"Echoes","inputSchema":{"type":"object"}}]}}\n' "$id" ;;
     \\    *'"method":"tools/call"'*slow*) printf x >> "$0.slow" ;;
+    \\    *'"method":"tools/call"'*urlwait*)
+    \\      printf x >> "$0.url"
+    \\      printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32042,"message":"URL elicitation required","data":{"elicitations":[{"mode":"url","message":"Open it","url":"https://example.test/auth","elicitationId":"u1"}]}}}\n' "$id" ;;
     \\    *'"method":"tools/call"'*withdraw*)
     \\      call=$id
     \\      printf '{"jsonrpc":"2.0","id":"e1","method":"elicitation/create","params":{"mode":"form","message":"Q1","requestedSchema":{"type":"object","properties":{"name":{"type":"string"}}}}}\n'
@@ -90,7 +93,16 @@ pub const Fixture = struct {
     /// before it acts on a call that is out. Each call appends one byte to the file, so its
     /// size is the count, and the file is never read while a server still writes it.
     pub fn slowCalls(f: *const Fixture) usize {
-        const path = testing.allocator.print("{s}.slow", .{f.server}) catch return 0;
+        return f.markedCalls("slow");
+    }
+
+    /// How many calls that mention "urlwait" the server has received, counted as `slowCalls` does.
+    pub fn urlCalls(f: *const Fixture) usize {
+        return f.markedCalls("url");
+    }
+
+    fn markedCalls(f: *const Fixture, mark: []const u8) usize {
+        const path = testing.allocator.print("{s}.{s}", .{ f.server, mark }) catch return 0;
         defer testing.allocator.free(path);
         var file = std.Io.Dir.openFileAbsolute(testing.io, path, .{}) catch return 0;
         defer file.close(testing.io);

@@ -121,9 +121,12 @@ pub const List = struct {
 
 pub const Added = struct {
     added: u32 = 0,
-    /// Tools without a plain, non-empty `name`, or whose `inputSchema` isn't an object. Such a tool takes no name, so
-    /// a later tool of the same name is kept.
+    /// Tools with no `name`, an empty or non-string one, or whose `inputSchema` isn't an object. Such a tool takes no
+    /// name, so a later tool of the same name is kept.
     invalid: u32 = 0,
+    /// Tools whose `inputSchema` is an object and whose `name` is a string written with an escape. fx does not decode
+    /// it: a stored tool's name is a slice of the server's own bytes. Such a tool takes no name either.
+    escaped_name: u32 = 0,
     /// Tools the host's reading (`Store.judge`) left out, by the reason it gave. Such a tool takes no name either.
     refused: Dropped = .{},
     /// Tools with a field written twice, `name` included: no copy of it is trusted over the other.
@@ -144,6 +147,7 @@ pub const Added = struct {
     pub fn dropped(a: Added) Dropped {
         var d: Dropped = .{};
         d.add(.unnamed, a.invalid);
+        d.add(.escaped_name, a.escaped_name);
         d.add(.repeated_field, a.repeated_field);
         d.add(.over_limit, a.header_limit);
         d.add(.unusable, a.unreadable);
@@ -156,11 +160,19 @@ pub const Added = struct {
 
 pub const AddError = wire.DecodeError || std.mem.Allocator.Error;
 
+/// Whether the raw JSON value is a string that holds an escape: `plainString` gives null for it, and for a value that is
+/// no string at all.
+fn isEscapedString(raw: []const u8) bool {
+    return raw.len >= 2 and raw[0] == '"' and wire.plainString(raw) == null;
+}
+
 /// Why fx leaves one tool out of what a server listed. The set is closed and `words` gives each its fixed words, so
 /// nothing the server wrote reaches a screen; the host shows them beside a server's status.
 pub const Drop = enum {
-    /// No plain, non-empty `name`, or an `inputSchema` that is not an object (`Store.addPage`).
+    /// No `name`, an empty one or one that is not a string, or an `inputSchema` that is not an object (`Store.addPage`).
     unnamed,
+    /// A `name` that is a string written with an escape, in a tool whose `inputSchema` is an object (`Store.addPage`).
+    escaped_name,
     /// A field of the tool written twice, `name` included (`Store.addPage`).
     repeated_field,
     /// A name an earlier tool already has: the first one that the engine's structure check and the host's reading both
@@ -176,6 +188,7 @@ pub const Drop = enum {
     pub fn words(why: Drop) []const u8 {
         return switch (why) {
             .unnamed => "a name or schema is missing",
+            .escaped_name => "a name is written with an escape",
             .repeated_field => "a field is written twice",
             .repeated_name => "a name is used by two tools",
             .bad_header => "an x-mcp-header is not valid",
@@ -335,10 +348,15 @@ pub const Store = struct {
                 }
                 continue;
             };
-            const name = wire.plainString(found[0] orelse "") orelse "";
+            const name_raw = found[0] orelse "";
+            const name = wire.plainString(name_raw) orelse "";
             const schema = found[1] orelse "";
-            if (name.len == 0 or schema.len == 0 or schema[0] != '{') {
+            if (schema.len == 0 or schema[0] != '{') {
                 added.invalid += 1;
+                continue;
+            }
+            if (name.len == 0) {
+                if (isEscapedString(name_raw)) added.escaped_name += 1 else added.invalid += 1;
                 continue;
             }
             if (store.judge) |judge| if (try judge.refuses(judge.context, raw)) |why| {
@@ -569,7 +587,7 @@ test "gathers valid tools, skipping malformed ones and later duplicates" {
         \\{"name":"b"},{"name":"c","inputSchema":null},7,{"name":"\u0064","inputSchema":{}},
         \\{"name":"a","inputSchema":{}},{"name":"d","name":"e","inputSchema":{}}],"nextCursor":"p2"}
     ));
-    try testing.expectEqual(Added{ .added = 1, .invalid = 4, .unreadable = 1, .repeated_field = 1, .duplicate = 1 }, first);
+    try testing.expectEqual(Added{ .added = 1, .invalid = 3, .escaped_name = 1, .unreadable = 1, .repeated_field = 1, .duplicate = 1 }, first);
     try testing.expectEqualStrings("\"p2\"", store.nextCursor().?);
     const second = try store.addPage(testing.allocator, try parsePage("{\"tools\":[{\"description\":\"x\",\"name\":\"b\",\"inputSchema\":{}},{\"name\":\"a\",\"inputSchema\":{}}]}"));
     try testing.expectEqual(Added{ .added = 1, .duplicate = 1 }, second);
@@ -607,6 +625,66 @@ test "a tool whose inputSchema is missing or no object is skipped and takes no n
         store.publish();
         try testing.expect(std.mem.find(u8, store.current.find("a").?.raw, "the good one") != null);
     }
+}
+
+const good_echo = "{\"name\":\"echo\",\"description\":\"the good one\",\"inputSchema\":{\"type\":\"object\"}}";
+
+test "a name written with an escape is left out as its own reason, and the tools beside it stay" {
+    const cases = [_]struct { name: []const u8, tool: []const u8, escaped_name: u32, invalid: u32 }{
+        .{ .name = "an escaped letter", .tool = "{\"name\":\"ec\\u0068o\",\"inputSchema\":{}}", .escaped_name = 1, .invalid = 0 },
+        .{ .name = "only a non-ASCII escape", .tool = "{\"name\":\"\\u00e9\",\"inputSchema\":{}}", .escaped_name = 1, .invalid = 0 },
+        .{ .name = "an escaped quote", .tool = "{\"name\":\"a\\\"b\",\"inputSchema\":{}}", .escaped_name = 1, .invalid = 0 },
+        .{ .name = "an escaped slash", .tool = "{\"name\":\"a\\/b\",\"inputSchema\":{}}", .escaped_name = 1, .invalid = 0 },
+        .{ .name = "an empty name", .tool = "{\"name\":\"\",\"inputSchema\":{}}", .escaped_name = 0, .invalid = 1 },
+        .{ .name = "no name", .tool = "{\"inputSchema\":{}}", .escaped_name = 0, .invalid = 1 },
+        .{ .name = "a name that is no string", .tool = "{\"name\":5,\"inputSchema\":{}}", .escaped_name = 0, .invalid = 1 },
+        .{ .name = "a schema that is no object", .tool = "{\"name\":\"x\",\"inputSchema\":[]}", .escaped_name = 0, .invalid = 1 },
+        .{ .name = "no schema", .tool = "{\"name\":\"x\"}", .escaped_name = 0, .invalid = 1 },
+        .{ .name = "an escaped name and a schema that is no object", .tool = "{\"name\":\"ec\\u0068o\",\"inputSchema\":null}", .escaped_name = 0, .invalid = 1 },
+    };
+    for (cases) |case| {
+        var store: Store = .{};
+        defer store.deinit(testing.allocator);
+        const page = try testing.allocator.print("{{\"tools\":[{s},{s}]}}", .{ case.tool, good_echo });
+        defer testing.allocator.free(page);
+        const added = try store.addPage(testing.allocator, try parsePage(page));
+        try testing.expectEqual(Added{ .added = 1, .invalid = case.invalid, .escaped_name = case.escaped_name }, added);
+        const left = added.dropped();
+        try testing.expectEqual(case.escaped_name, left.counts[@backingInt(Drop.escaped_name)]);
+        try testing.expectEqual(case.invalid, left.counts[@backingInt(Drop.unnamed)]);
+        try testing.expectEqual(case.invalid + case.escaped_name, left.total());
+        store.publish();
+        try testing.expectEqual(@as(usize, 1), store.current.len());
+        try testing.expectEqualStrings("echo", store.current.get(0).name);
+        try testing.expectEqualStrings(good_echo, store.current.find("echo").?.raw);
+    }
+}
+
+test "a tool whose escaped name decodes to the name of a good tool takes no name: the good tool is kept, whatever the order" {
+    const escaped_echo = "{\"name\":\"ec\\u0068o\",\"description\":\"the escaped one\",\"inputSchema\":{\"type\":\"object\"}}";
+    const orders = [_][]const u8{
+        escaped_echo ++ "," ++ good_echo,
+        good_echo ++ "," ++ escaped_echo,
+    };
+    for (orders) |tools_text| {
+        var store: Store = .{};
+        defer store.deinit(testing.allocator);
+        const added = try gatherJudged(&store, tools_text);
+        // Counted by its own reason and never as `duplicate`: the two names are different bytes to fx.
+        try testing.expectEqual(Added{ .added = 1, .escaped_name = 1 }, added);
+        store.publish();
+        try testing.expectEqual(@as(usize, 1), store.current.len());
+        try testing.expectEqualStrings(good_echo, store.current.find("echo").?.raw);
+    }
+}
+
+test "an escaped name is left out before the host's reading is asked, and by its own reason when the reading would refuse it" {
+    var store: Store = .{ .judge = test_judge };
+    defer store.deinit(testing.allocator);
+    const added = try gatherJudged(&store, "{\"name\":\"n\\u006fpe\",\"description\":\"nope\",\"inputSchema\":{}}," ++ good_echo);
+    try testing.expectEqual(@as(u32, 1), added.added);
+    try testing.expectEqual(@as(u32, 1), added.escaped_name);
+    try testing.expectEqual(@as(u32, 0), added.refused.total());
 }
 
 test "a large list over pages: each tool is found as first listed, and a later one of the same name is skipped" {
@@ -727,18 +805,20 @@ test "what a list leaves out is counted by reason, and every reason has words fx
     try testing.expectEqual(@as(?Drop, null), d.single());
 
     // A page's skips map to their reasons, one each.
-    const page = (Added{ .invalid = 1, .repeated_field = 8, .duplicate = 2, .bad_headers = 5, .header_limit = 1, .unreadable = 32 }).dropped();
+    const page = (Added{ .invalid = 1, .escaped_name = 16, .repeated_field = 8, .duplicate = 2, .bad_headers = 5, .header_limit = 1, .unreadable = 32 }).dropped();
     try testing.expectEqual(@as(u32, 1), page.counts[@backingInt(Drop.unnamed)]);
+    try testing.expectEqual(@as(u32, 16), page.counts[@backingInt(Drop.escaped_name)]);
     try testing.expectEqual(@as(u32, 8), page.counts[@backingInt(Drop.repeated_field)]);
     try testing.expectEqual(@as(u32, 2), page.counts[@backingInt(Drop.repeated_name)]);
     // Of five tools the header check refused, one gave up for size: it is over a limit, and no tool counts twice.
     try testing.expectEqual(@as(u32, 4), page.counts[@backingInt(Drop.bad_header)]);
     try testing.expectEqual(@as(u32, 1), page.counts[@backingInt(Drop.over_limit)]);
     try testing.expectEqual(@as(u32, 32), page.counts[@backingInt(Drop.unusable)]);
-    try testing.expectEqual(@as(u32, 48), page.total());
+    try testing.expectEqual(@as(u32, 64), page.total());
 
     try testing.expectEqualStrings("a field is written twice", Drop.repeated_field.words());
     try testing.expectEqualStrings("a name is used by two tools", Drop.repeated_name.words());
+    try testing.expectEqualStrings("a name is written with an escape", Drop.escaped_name.words());
     for (std.enums.values(Drop)) |why| try testing.expect(why.words().len > 0);
 }
 

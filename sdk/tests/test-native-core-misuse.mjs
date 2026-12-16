@@ -66,6 +66,12 @@ for (const [name, args] of [
   });
 }
 
+// The built-in names come from the provider catalog, in its order.
+assert.throws(() => addon.createCore({ apiKey: "test-key", home: "/tmp", workspaceRoot: "/tmp", provider: "bad!" }), {
+  code: "LIBFX_INVALID_ARGUMENT",
+  message: 'provider must be "gateway", "google", "codex", "grok" or a configured provider\'s name',
+});
+
 const getterError = new Error("host getter failed");
 assert.throws(
   () => addon.createCore(Object.defineProperty({}, "apiKey", { get() { throw getterError; } })),
@@ -83,6 +89,11 @@ for (const [options, message] of [
   [{ apiKey: "key", home: "/tmp", workspaceRoot: "/tmp", gatewayChatUrl: "http://attacker.example/chat" }, /gatewayChatUrl/],
   [{ apiKey: "key", home: "/tmp", workspaceRoot: "/tmp", gatewayChatUrl: "https://user:pass@example.com/chat" }, /gatewayChatUrl/],
   [{ apiKey: "key", home: "/tmp", workspaceRoot: "/tmp", gatewayChatUrl: "https://example.com/chat" }, /gatewayChatUrl/],
+  [{ apiKey: "key", home: "/tmp", workspaceRoot: "/tmp", gatewayChatUrl: "http://localhost/chat" }, /gatewayChatUrl/],
+  [{ apiKey: "key", home: "/tmp", workspaceRoot: "/tmp", gatewayChatUrl: "http://127.0.0.1/chat" }, /gatewayChatUrl/],
+  [{ apiKey: "key", home: "/tmp", workspaceRoot: "/tmp", gatewayChatUrl: "http://[::1]/chat" }, /gatewayChatUrl/],
+  [{ apiKey: "key", home: "/tmp", workspaceRoot: "/tmp", googlePlan: true }, /googlePlan/],
+  [{ provider: "google", home: "/tmp", workspaceRoot: "/tmp", googlePlan: "yes" }, /googlePlan/],
 ]) {
   assert.throws(() => addon.createCore(options), message);
 }

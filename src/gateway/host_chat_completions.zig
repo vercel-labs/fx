@@ -7,8 +7,8 @@ const stream_provider = @import("../core/agent/stream_provider.zig");
 const provider_set = @import("../core/gateway/provider_set.zig");
 const definitions = @import("../core/config/configured_provider.zig");
 const chat_completions = @import("chat_completions.zig");
-const gateway_client = @import("client.zig");
 const host_stream = @import("host_stream_provider.zig");
+const vercel_model_policy = @import("vercel_model_policy.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -59,8 +59,10 @@ pub fn bundle(raw: ?*anyopaque, definition: *const definitions.Definition) provi
             .stream_fn = stream,
             .build_request_fn = buildRequest,
             .project_replay_fn = chat_completions.project_replay,
+            .binds_reasoning_fn = vercel_model_policy.bindsReasoningAnyForm,
+            .from_openai_or_anthropic_fn = vercel_model_policy.fromOpenAIOrAnthropic,
         },
-        .model_catalog = chat_completions.model_catalog_provider(own),
+        .model_catalog = chat_completions.declared_model_catalog_provider(own),
     };
 }
 
@@ -92,19 +94,13 @@ fn stream(raw: ?*anyopaque, alloc: Allocator, request: stream_provider.ModelRequ
     const opened = try host_stream.openPost(alloc, transport, request, endpoint, &headers, payload);
     defer transport.close(opened.handle);
     if (opened.status != .ok) {
-        const body = try host_stream.readErrorBody(alloc, transport, opened.handle, request);
-        return .{ .failed = .{
-            .kind = gateway_client.httpFailureKind(alloc, .fromHttpStatus(opened.status), body),
-            .http_status = opened.status,
-            .detail = body,
-            .retry_after_seconds = opened.retry_after_seconds,
-            .ownership = .owned,
-        } };
+        return host_stream.refusedFailure(alloc, opened, request, try host_stream.readErrorBody(alloc, transport, opened.handle, request));
     }
 
     var reader: host_stream.HostStreamReader = undefined;
     reader.init(transport, opened.handle, request.cancel_flag, request.deadline, request.cooperative_pulse);
-    const result = chat_completions.consume(alloc, &reader.interface, request, null) catch |err| switch (err) {
+    defer reader.deinit();
+    const result = chat_completions.consume(alloc, &reader.interface, request, null, &.{}) catch |err| switch (err) {
         error.ReadFailed => return host_stream.readFailure(&reader, request.cancel_flag),
         else => return err,
     };
@@ -126,6 +122,18 @@ const reply_sse =
     "data: {\"id\":\"chat-1\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"libfx on a custom provider\"},\"finish_reason\":null}]}\n\n" ++
     "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n" ++
     "data: [DONE]\n\n";
+
+test "host chat completions replies bind their reasoning for the models that bind it" {
+    const alloc = std.testing.allocator;
+    var fake = FakeTransport{ .model = "local-model", .responses = &.{} };
+    defer fake.deinit();
+    var context = try Context.init(alloc, fake.transport(), test_provider);
+    defer context.deinit(alloc);
+    const agent_stream = bundle(&context, context.definition()).agent_stream.?;
+    try std.testing.expect(agent_stream.bindsReasoning("claude-opus-4-6"));
+    try std.testing.expect(agent_stream.bindsReasoning("anthropic/claude-opus-4.6"));
+    try std.testing.expect(!agent_stream.bindsReasoning("local-model"));
+}
 
 test "host chat completions posts the CLI's request to the provider's base URL without credentials" {
     const alloc = std.testing.allocator;
@@ -163,6 +171,50 @@ test "host chat completions returns the error status and body of a rejected requ
     try std.testing.expectEqualStrings("{\"error\":\"invalid key\"}", result.failed.detail.?);
     try std.testing.expectEqual(@as(usize, 0), fake.consumed);
     try std.testing.expectEqual(fake.calls, fake.closed);
+}
+
+test "host chat completions shows no token of a known shape a refusal quotes, plain or JSON-escaped" {
+    const gateway_error_format = @import("../core/shared/gateway_error_format.zig");
+    const alloc = std.testing.allocator;
+    // The host adds the key, so the engine holds none to mask; the shapes
+    // are masked anyway, in any field and after their escapes are decoded.
+    for ([_][]const u8{
+        "{\"detail\":\"rejected vck_HostChatLeak0123456789 and 1//0gHostChatRefresh0123456789abcdef\"}",
+        "{\"detail\":\"rejected \\u0076ck_HostChatLeak0123456789 and 1\\/\\/0gHostChatRefresh0123456789abcdef\"}",
+        "rejected vck_HostChatLeak0123456789 and 1//0gHostChatRefresh0123456789abcdef",
+    }) |body| {
+        var fake = FakeTransport{ .model = "local-model", .responses = &.{.{ .status = 400, .body = body }} };
+        defer fake.deinit();
+        var context = try Context.init(alloc, fake.transport(), test_provider);
+        defer context.deinit(alloc);
+        var result = try bundle(&context, context.definition()).agent_stream.?.stream(alloc, fake.request(.host_managed));
+        defer result.deinit(alloc);
+        const detail = result.failed.detail.?;
+        const shown = try gateway_error_format.formatHttpRecoveryDiagnostic(alloc, .bad_request, detail);
+        defer alloc.free(shown);
+        for ([_][]const u8{ detail, shown }) |text| {
+            try std.testing.expect(std.mem.find(u8, text, "HostChatLeak") == null);
+            try std.testing.expect(std.mem.find(u8, text, "HostChatRefresh") == null);
+            try std.testing.expect(std.mem.find(u8, text, "rejected [redacted] and [redacted]") != null);
+        }
+    }
+}
+
+test "host chat completions wipes every block that held a refusal's body" {
+    const testing_allocator = @import("../core/shared/testing_allocator.zig");
+    for (FakeTransport.quoting_refusals) |refusal| {
+        var fake = FakeTransport{ .model = "local-model", .responses = &.{refusal} };
+        defer fake.deinit();
+        var context = try Context.init(std.testing.allocator, fake.transport(), test_provider);
+        defer context.deinit(std.testing.allocator);
+        var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
+        const alloc = scan.allocator();
+        var result = try bundle(&context, context.definition()).agent_stream.?.stream(alloc, fake.request(.host_managed));
+        defer result.deinit(alloc);
+        try std.testing.expectEqual(@as(?std.http.Status, host_stream.httpStatus(refusal.status)), result.failed.http_status);
+        // The detail keeps the body's own text; every other block went back wiped.
+        try scan.expectWiped();
+    }
 }
 
 test "host chat completions refuses a credential held by the engine without sending" {

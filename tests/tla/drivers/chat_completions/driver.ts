@@ -28,7 +28,7 @@
 //   bun tests/tla/drivers/chat_completions/driver.ts
 //   bun tests/tla/drivers/chat_completions/driver.ts --self-check
 //   bun tests/tla/drivers/chat_completions/driver.ts --random 300 --seed 7 --jobs 8
-//   FX_BIN=/path/to/other/fx bun tests/tla/drivers/chat_completions/driver.ts --bug today
+//   FX_TLA_BIN=/path/to/other/fx bun tests/tla/drivers/chat_completions/driver.ts --bug today
 //
 // Exit codes: 0 every reply accepted (and the self-check rejected), 1 a reply
 // the model cannot produce, 2 a toolchain, build, or harness failure.

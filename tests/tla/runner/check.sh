@@ -33,6 +33,13 @@
 #   runner-setup-mutation-stale-wake              RemoteNeedsReady
 #   runner-setup-mutation-no-pin                  RemoteNeedsReady
 #   runner-setup-mutation-lost-wakeup             EventuallyEnds
+#   runner-setup-mutation-hangup-prompts-again    NoPromptAfterHangUp
+#   runner-setup-mutation-unbounded-get-retry     SetupGetCapped
+#   runner-setup-mutation-resend-rejected         NoResendAfterSignInFailure
+#   runner-setup-mutation-resend-create           NoSetupPostResent
+#   runner-setup-witness-hangup                   claims no call ends hung_up; must be violated
+#   runner-setup-witness-get-resend               claims no call runs after its setup GET was
+#                                                 sent again; must be violated
 #   runner-setup-witness-run, runner-setup-witness-reuse and
 #   runner-setup-witness-new-turn claim that a remote run cannot happen, that a
 #   run cannot use another call's yes, and that no question opens in a later
@@ -63,7 +70,7 @@
 #   ./check.sh runner-setup remote-run-mutation-resend-unknown
 set -eu
 
-cd "$(dirname "$0")"
+CDPATH='' cd -- "$(dirname -- "$0")/."
 # shellcheck source=../lib/tlc.sh
 . ../lib/tlc.sh
 
@@ -92,6 +99,12 @@ RunnerSetup runner-setup-mutation-lost-wakeup temporal
 RunnerSetup runner-setup-witness-run NoRemoteRun
 RunnerSetup runner-setup-witness-reuse NoConsentReuse
 RunnerSetup runner-setup-witness-new-turn NoQuestionAfterEarlierDecline
+RunnerSetup runner-setup-witness-hangup NoHangUpOutcome
+RunnerSetup runner-setup-mutation-hangup-prompts-again NoPromptAfterHangUp
+RunnerSetup runner-setup-mutation-unbounded-get-retry SetupGetCapped
+RunnerSetup runner-setup-mutation-resend-rejected NoResendAfterSignInFailure
+RunnerSetup runner-setup-mutation-resend-create NoSetupPostResent
+RunnerSetup runner-setup-witness-get-resend NoRunAfterGetResend
 RemoteRun remote-run -
 RemoteRun remote-run-mutation-resend-unknown NoDoubleSend
 RemoteRun remote-run-mutation-unknown-as-125 ExitTruth

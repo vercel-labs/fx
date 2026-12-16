@@ -107,6 +107,7 @@ test {
     _ = attempt;
     _ = sync;
     _ = @import("journal.zig");
+    _ = @import("setup_retry.zig");
     _ = exec;
     _ = bring_back;
     _ = isolated;

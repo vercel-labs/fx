@@ -1,0 +1,44 @@
+name: Delete old Zig cache entries
+
+# When main's build.zig or build.zig.zon changes, main's jobs save new Zig
+# cache entries under the new build-file hash, and the entries of the old hash
+# stay. Only pull requests on an older base read them, so this job deletes an
+# old-hash entry once no job read it for 6 hours. It never deletes an entry of
+# main's current hash, another prefix, or another ref
+# (scripts/delete_stale_caches.py). A failed API call only warns.
+on:
+  schedule:
+    - cron: "41 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: zig-cache-prune
+  cancel-in-progress: false
+
+jobs:
+  prune:
+    name: Delete Zig cache entries of old build files
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      actions: write
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+
+      # BUILD_HASH is the hash that ends setup-zig's keys, computed the same
+      # way from main's files, so main's current entries are kept.
+      - name: Delete old-hash entries no job read for 6 hours
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BUILD_HASH: ${{ hashFiles('build.zig', 'build.zig.zon') }}
+        run: |
+          python3 -m scripts.delete_stale_caches \
+            --prefix zig-v1- \
+            --keep-suffix="-$BUILD_HASH" \
+            --hash-keys \
+            --max-age-hours 6

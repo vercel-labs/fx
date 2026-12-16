@@ -4,7 +4,8 @@
 \* Code (vercel-labs/fx), src/core/mcp_host/runtime.zig: `run` (the owner's loop: drain, flush, waitMs, engine.next),
 \* `drain` (a start that could run a server waits while `retiring` is not 0 and this runtime is not itself retired),
 \* `waitMs` (a nap of 50 ms while something is held, else `idle_wait_ms`, 1 s), `post` (rings the engine's bell),
-\* `retireEnded` (the last step of a retired runtime's `deinit`, on its own thread).
+\* `retiredServersGone` (the step of a retired runtime's `Runtime.teardown` once its owner stopped the servers and
+\* ended, before it awaits its mod store cleanups, on the thread that runs `Host.destroy` or `Runtime.deinit`).
 \*
 \* `retiring` counts the retired runtimes in the whole program. It changes on other threads, and nothing wakes
 \* a nap when it falls to 0. So the owner must nap short whenever drain held a start: its own decision, not the
@@ -53,7 +54,7 @@ Retire ==
     /\ retiring' = 1 /\ retires' = retires + 1
     /\ UNCHANGED <<queue, held, started, bell, pc, nap>>
 
-\* `retireEnded`: its servers are gone. Nothing rings the owners' bells.
+\* `retiredServersGone`: its servers are gone. Nothing rings the owners' bells.
 RetireEnds ==
     /\ retiring = 1
     /\ retiring' = 0

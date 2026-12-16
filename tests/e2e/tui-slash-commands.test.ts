@@ -1,5 +1,4 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { execFileSync } from "node:child_process";
 import {
   existsSync,
   mkdirSync,
@@ -10,7 +9,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { FX_BIN, HAS_API_KEY } from "../evals/eval-helpers";
+import { HAS_API_KEY } from "../evals/eval-helpers";
 import { closeStatusPanel, lastTranscriptRow, panelSession, readPermissionsPanel, readStatusPanel, showsStatusPanel, waitForStatusPanel } from "./info-panel";
 import {
   FAKE_GATEWAY_MODEL,
@@ -22,6 +21,7 @@ import {
   TmuxSession,
   tmuxAvailable,
 } from "./tmux-helpers";
+import { execFxSync } from "./fx-spawn";
 
 const TMUX_SKIP = !tmuxAvailable();
 const SKIP = TMUX_SKIP || !HAS_API_KEY;
@@ -141,7 +141,7 @@ describe.skipIf(TMUX_SKIP)("tui: no-key slash commands", () => {
       expect(["ask", "auto"]).toContain(panel.fields.Mode);
       expect(panel.labels.indexOf("Change mode")).toBeGreaterThan(panel.labels.indexOf("Mode"));
       expect(panel.fields["Change mode"]).toBe("/permissions ask, auto, full-access, or reset");
-      expect(await session.captureFullScrollback()).not.toContain("* permissions:");
+      expect(await session.captureFullScrollback()).not.toContain("» permissions:");
 
       await session.sendLiteral("composer-still-usable");
       const pane = await session.waitForText("composer-still-usable", 5_000);
@@ -191,6 +191,49 @@ describe.skipIf(TMUX_SKIP)("tui: no-key slash commands", () => {
     return { stderrPath, tapePath };
   }
 
+  test(
+    "a /status value with runs of spaces starts each wrapped line at the value column",
+    async () => {
+      const root = mkdtempSync(join(tmpdir(), "fx-status-space-runs-"));
+      tempDirs.push(root);
+      const home = join(root, "home");
+      // The folder name starts with a word longer than any line, so its first
+      // line breaks after the last `/` and the name starts a line whatever the
+      // temporary folder's path is. Its runs of 2 and 3 spaces then cross a
+      // line's end at some widths.
+      const workspace = join(root, `${"z".repeat(40)}  aaaa  bbbb   cccc  dddd   eeee  ffff`);
+      mkdirSync(home);
+      mkdirSync(workspace);
+      const shell = await TmuxSession.create({ cwd: workspace, env: { HOME: home }, width: 64, height: 60 });
+      session = shell;
+      await shell.waitForComposer(10_000);
+      await shell.sendText("/status");
+      await waitForStatusPanel(shell, 5_000, (shown) => shown.labels.includes("Workspace"));
+
+      const wrong: string[] = [];
+      let wrapped = 0;
+      for (let width = 28; width <= 64; width += 1) {
+        await shell.resizeWindow(width, 60, 300);
+        // The screen itself, not the panel reader, which stops at a line it
+        // cannot read: the Workspace value's lines are those before Turns.
+        const grid: string[] = (await shell.capturePane()).split("\n");
+        const first = grid.findIndex((row) => /^ {2}Workspace {2,}\S/.test(row));
+        const next = grid.findIndex((row, index) => index > first && /^ {2}Turns {2,}\S/.test(row));
+        expect({ width, first: first >= 0, next: next > first }).toEqual({ width, first: true, next: true });
+        const valueColumn = grid[first]!.match(/^ {2}Workspace {2,}/)![0].length;
+        for (const row of grid.slice(first + 1, next)) {
+          wrapped += 1;
+          if (row.trim() === "" || row.slice(0, valueColumn).trim() !== "" || row[valueColumn] === " ") {
+            wrong.push(`${width} columns: ${JSON.stringify(row)}`);
+          }
+        }
+      }
+      expect(wrapped).toBeGreaterThan(0);
+      expect(wrong).toEqual([]);
+    },
+    60_000,
+  );
+
   /// Rows of `scrollback` that hold a labeled line of the `/status` panel.
   function panelLinesIn(scrollback: string): string[] {
     return scrollback.split("\n").filter((row) =>
@@ -226,7 +269,7 @@ describe.skipIf(TMUX_SKIP)("tui: no-key slash commands", () => {
       expect(await session!.waitForSessionEnd(5_000)).toBe(true);
       session = null;
 
-      const replay = JSON.parse(execFileSync(FX_BIN, ["replay", tapePath, "--json"], {
+      const replay = JSON.parse(execFxSync(["replay", tapePath, "--json"], {
         encoding: "utf8",
       }));
       expect(replay.frame_count).toBeGreaterThan(0);
@@ -245,7 +288,7 @@ describe.skipIf(TMUX_SKIP)("tui: no-key slash commands", () => {
       const { stderrPath } = await launchShortTerminal("answer");
 
       await session!.sendText("slow question");
-      await session!.waitForText("Thinking", 10_000);
+      await session!.waitForText("Working", 10_000);
       await session!.sendText("/status");
       await waitForStatusPanel(session!, 5_000, (shown) => shown.labels[0] === "Session");
       held.release("FIRST_ANSWER_LINE\n\nSECOND_ANSWER_LINE\n\nTHIRD_ANSWER_LINE");

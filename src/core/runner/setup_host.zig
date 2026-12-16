@@ -1,11 +1,12 @@
 //! The effects of one remote setup, for one call (spec U1 to U12, R5). The pure
 //! step in `setup.zig` decides; this file runs what it asks for: the login
 //! check, destination discovery, the copy question, the locked write, and the
-//! consent record. `ensureReady` returns ready, canceled, or a refusal text.
+//! consent record. `ensureReady` returns ready, canceled, hung_up, or a refusal text.
 //!
 //! The slot's mutex is never held across a REST call, a prompt, or a write.
 
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const vercel = @import("vercel/vercel.zig");
 const setup = @import("setup.zig");
 const consent = @import("consent.zig");
@@ -15,11 +16,15 @@ const config_write = @import("config_write.zig");
 const settings_keys = @import("../config/settings_keys.zig");
 const tool_mcp_runtime = @import("../tooling/tool_mcp_runtime.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
+const error_words = @import("../shared/error_words.zig");
 const io_mod = @import("../shared/io.zig");
+const self_exe = @import("../shared/self_exe.zig");
 const text_utils = @import("../shared/text_utils.zig");
+const model_context_encoding = @import("../shared/model_context_encoding.zig");
 const command_lex = @import("../shell_command/command_lex.zig");
 
 const testing = std.testing;
+const testing_allocator = @import("../shared/testing_allocator.zig");
 const test_server = @import("vercel/test_server.zig");
 
 const TokenHash = remote_slot.TokenHash;
@@ -105,6 +110,8 @@ pub const Host = struct {
     home: []const u8,
     loaded: config.Fingerprint,
     base: vercel.BaseUrl,
+    /// A test sets `env.vercel_token` to give a fixed token. Null reads
+    /// VERCEL_TOKEN at each check (`loginEnv`), so the host holds no copy (R4.8).
     env: vercel.Env,
     os: std.Target.Os.Tag,
     files: vercel.Files,
@@ -158,8 +165,10 @@ pub fn fxCommandWord(alloc: std.mem.Allocator, fx_bin: []const u8) std.mem.Alloc
     return alloc.print("{f}", .{text_utils.terminalSafe(word)});
 }
 
+/// The installed fx that a fix command runs (`self_exe.installedPath`), so a
+/// command given after an update replaced fx on disk still names a file.
 pub fn runningBinaryPath(arena: std.mem.Allocator) []const u8 {
-    return std.process.executablePathAlloc(io_mod.getIo(), arena) catch "fx";
+    return self_exe.installedPathAlloc(arena) catch "fx";
 }
 
 fn binaryOf(host: *const Host, arena: std.mem.Allocator) []const u8 {
@@ -169,7 +178,10 @@ fn binaryOf(host: *const Host, arena: std.mem.Allocator) []const u8 {
 pub const Result = union(enum) {
     ready: remote_slot.Destination,
     canceled,
-    refused: []const u8,
+    /// The terminal hung up at the setup's prompt. Nothing was written, and the caller ends its turn.
+    hung_up,
+    /// The model text and the display text, both allocated in the call's arena.
+    refused: model_context_encoding.ModelAndDisplay,
 };
 
 const user_step = "user";
@@ -198,6 +210,7 @@ const Reply = union(enum) {
     answered: []const u8,
     timed_out,
     failed,
+    hung_up,
 };
 
 const Parsed = union(enum) {
@@ -209,6 +222,9 @@ const Parsed = union(enum) {
 pub fn ensureReady(host: *Host, call: Call) std.mem.Allocator.Error!Result {
     while (true) {
         var login = try localLogin(host, call);
+        // The token is a copy on the call's arena, which gives its blocks back
+        // unwiped, and no result holds it (R4.8).
+        defer login.token.wipe(call.arena);
         const first = switch (try arriveResolved(host, call, &login)) {
             .transition => |found| found,
             .done => |result| return result,
@@ -235,12 +251,22 @@ pub fn ensureReady(host: *Host, call: Call) std.mem.Allocator.Error!Result {
 fn needsFlight(decision: setup.Decision) bool {
     return switch (decision) {
         .discover, .ask_copy, .create_project, .write => true,
-        .none, .wait, .ready, .need_user, .refuse, .canceled => false,
+        .none, .wait, .ready, .need_user, .refuse, .canceled, .hung_up => false,
     };
 }
 
+/// The login environment for one check. The token borrows the process
+/// environment, which libfx's host can change at any time, so it is read here
+/// and `vercel.load` copies it at once.
+fn loginEnv(host: *const Host) vercel.Env {
+    var env = host.env;
+    if (env.vercel_token == null) env.vercel_token = io_mod.getenv("VERCEL_TOKEN");
+    return env;
+}
+
+/// The login's token is a copy on the call's arena; the caller frees it with `Token.wipe`.
 fn localLogin(host: *Host, call: Call) std.mem.Allocator.Error!HostLogin {
-    const auth = try vercel.load(call.arena, host.env, host.os, host.files, host.trace, host.clock.unixS());
+    const auth = try vercel.load(call.arena, loginEnv(host), host.os, host.files, host.trace, host.clock.unixS());
     return switch (auth) {
         .missing => .{ .state = .none, .token = unused_token },
         .expired => .{ .state = .expired, .token = unused_token },
@@ -322,7 +348,7 @@ fn effectiveDestination(
 ) std.mem.Allocator.Error!EffectiveDestination {
     const team_ref: ?[]const u8 = if (intent.team) |slug|
         slug
-    else if (try vercel.loadCliTeamId(arena, host.env, host.os, host.files, host.trace)) |cli_id|
+    else if (try vercel.loadCliTeamId(arena, loginEnv(host), host.os, host.files, host.trace)) |cli_id|
         cli_id
     else if (token_hash) |hash|
         try host.slot.checkedDefaultTeam(hash, arena)
@@ -381,7 +407,7 @@ fn runOwner(host: *Host, call: Call, token: vercel.Token, first: setup.Transitio
     while (true) {
         trace(host, "setup decision={s}", .{@tagName(transition.decision)});
         switch (transition.decision) {
-            .none, .wait, .ready, .need_user, .refuse, .canceled => return finish(host, call, transition),
+            .none, .wait, .ready, .need_user, .refuse, .canceled, .hung_up => return finish(host, call, transition),
             .discover => |owner| {
                 const event = if (cancelled(call)) setup.Event.owner_canceled else try discoverEvent(host, call, token, owner);
                 transition = setup.step(transition.state, event);
@@ -409,6 +435,7 @@ fn finish(host: *Host, call: Call, transition: setup.Transition) std.mem.Allocat
         .ready => .{ .ready = (try host.slot.currentDestination(call.arena)) orelse unreachable },
         .refuse => |refusal| .{ .refused = try refusalText(call.arena, binaryOf(host, call.arena), refusal) },
         .canceled => .canceled,
+        .hung_up => .hung_up,
         .none, .wait, .need_user, .discover, .ask_copy, .create_project, .write => unreachable,
     };
 }
@@ -428,8 +455,8 @@ fn recordMark(host: *Host, call: Call, state: setup.State) std.mem.Allocator.Err
 fn discoverEvent(host: *Host, call: Call, token: vercel.Token, owner: setup.Owner) std.mem.Allocator.Error!setup.Event {
     const link = linkFor(host, call, token);
     _ = io_mod.realpathAlloc(call.arena, call.workspace_root) catch |err| {
-        const message = try workspaceRefusalText(call.arena, call.workspace_root, err);
-        return .{ .discover_refused = .{ .workspace_unresolved = message } };
+        const detail = try workspaceDetail(call.arena, call.workspace_root, err);
+        return .{ .discover_refused = .{ .workspace_unresolved = detail } };
     };
 
     const effective = try effectiveDestination(host, call.arena, call.intent, tokenHash(token));
@@ -586,6 +613,7 @@ fn askCopy(call: Call, state: setup.State, ask: setup.CopyAsk) std.mem.Allocator
         .answered => |bytes| .{ .answered = copyAnswer(try parseReply(call.arena, bytes)) },
         .timed_out => .{ .tick = asked_at_ms + setup.question_limit_ms },
         .failed => .prompt_failed,
+        .hung_up => .terminal_hung_up,
     };
 }
 
@@ -615,7 +643,9 @@ fn prompt(call: Call, key: []const u8, message: []const u8, schema: std.json.Val
         .lifecycle_cancel_flag = call.cancel,
     };
     const answer = responder.callback(responder.context, call.arena, origin, .{ .input_requests_json = input }) catch |err| return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
         error.McpInputTimedOut => .timed_out,
+        error.TerminalHungUp => .hung_up,
         else => .failed,
     };
     return .{ .answered = try entryFor(call.arena, key, answer) };
@@ -707,29 +737,63 @@ fn copySchema(arena: std.mem.Allocator) std.mem.Allocator.Error!std.json.Value {
     });
 }
 
-fn refusalText(arena: std.mem.Allocator, fx_bin: []const u8, refusal: setup.Refusal) std.mem.Allocator.Error![]const u8 {
+fn refusalText(arena: std.mem.Allocator, fx_bin: []const u8, refusal: setup.Refusal) std.mem.Allocator.Error!model_context_encoding.ModelAndDisplay {
     const bin = try fxCommandWord(arena, fx_bin);
     return switch (refusal) {
-        .no_login => e5_text,
-        .login_expired => e6_text,
-        .sub_agent => e10_text,
-        .no_channel => e7_text,
-        .declined => e8_text,
-        .no_answer => e15_text,
-        .config_changed => e14_text,
-        .config_invalid => |text| arena.print("{s}{s}{s}", .{ e4_prefix, text, e4_suffix }),
-        .workspace_unresolved => |text| text,
+        .no_login => fixedText(arena, e5_text),
+        .login_expired => fixedText(arena, e6_text),
+        .sub_agent => fixedText(arena, e10_text),
+        .no_channel => fixedText(arena, e7_text),
+        .declined => fixedText(arena, e8_text),
+        .no_answer => fixedText(arena, e15_text),
+        .config_changed => fixedText(arena, e14_text),
+        .config_invalid => |text| model_context_encoding.formatModelAndDisplay(
+            arena,
+            "{s}{f}{s}",
+            .{ e4_prefix, model_context_encoding.scalar(text), e4_suffix },
+        ),
+        .workspace_unresolved => |detail| refusalWithDetail(arena, detail),
         .no_team => |missing| noTeamText(arena, fx_bin, missing),
-        .project_not_found => |missing| arena.print(
-            "fx did not run this command: Vercel project `{f}` (from `{s}`) was not found on team `{f}`. Ask the person for a project name and run `{s} config set {s} <name>`.",
-            .{ text_utils.terminalSafe(missing.name), project_setting_key, text_utils.terminalSafe(missing.team.slug), bin, project_setting_key },
+        .project_not_found => |missing| model_context_encoding.formatModelAndDisplay(
+            arena,
+            "fx did not run this command: Vercel project `{f}` (from `{s}`) was not found on team `{f}`. Ask the person for a project name and run `{f} config set {s} <name>`.",
+            .{
+                try outsideValue(arena, missing.name),
+                project_setting_key,
+                try outsideValue(arena, missing.team.slug),
+                model_context_encoding.scalar(bin),
+                project_setting_key,
+            },
         ),
         .project_create_failed => |failure| projectCreateFailedText(arena, fx_bin, failure),
         .setup_failed => |failure| failureText(arena, failure),
     };
 }
 
-fn noTeamText(arena: std.mem.Allocator, fx_bin: []const u8, missing: setup.TeamMissing) std.mem.Allocator.Error![]const u8 {
+/// An outside value of a refusal, such as a name, a slug, or a path, as a
+/// `Scalar`. `terminalSafe` writes it first, so invalid UTF-8 and C1 control
+/// bytes stay visible escapes in the model text too, because `writeScalar`
+/// keeps bytes from 0x80 to 0xff as they are. The display text does not
+/// change: `terminalSafe` keeps its own output as it is.
+fn outsideValue(arena: std.mem.Allocator, value: []const u8) std.mem.Allocator.Error!model_context_encoding.Scalar {
+    return model_context_encoding.scalar(try arena.print("{f}", .{text_utils.terminalSafe(value)}));
+}
+
+/// A refusal with fixed text. Nothing outside is in it, so both texts are the same.
+fn fixedText(arena: std.mem.Allocator, text: []const u8) std.mem.Allocator.Error!model_context_encoding.ModelAndDisplay {
+    return .{ .model = try arena.dupe(u8, text) };
+}
+
+/// A refusal whose one outside value is `detail`, encoded for the model and shown plain.
+fn refusalWithDetail(arena: std.mem.Allocator, detail: []const u8) std.mem.Allocator.Error!model_context_encoding.ModelAndDisplay {
+    return model_context_encoding.formatModelAndDisplay(
+        arena,
+        "fx did not run this command: {f}",
+        .{model_context_encoding.scalar(detail)},
+    );
+}
+
+fn noTeamText(arena: std.mem.Allocator, fx_bin: []const u8, missing: setup.TeamMissing) std.mem.Allocator.Error!model_context_encoding.ModelAndDisplay {
     const bin = try fxCommandWord(arena, fx_bin);
     var slugs: std.Io.Writer.Allocating = .init(arena);
     const limit = @min(missing.available.len, vercel.max_team_hints);
@@ -737,68 +801,83 @@ fn noTeamText(arena: std.mem.Allocator, fx_bin: []const u8, missing: setup.TeamM
         if (index > 0) slugs.writer.writeAll(", ") catch return error.OutOfMemory;
         slugs.writer.print("{f}", .{text_utils.terminalSafe(team.slug)}) catch return error.OutOfMemory;
     }
+    const listed = model_context_encoding.scalar(slugs.written());
     if (missing.setting_slug) |slug| {
         if (limit > 0) {
-            return arena.print(
-                "fx did not run this command: Vercel team `{f}` (from `{s}`) was not found. Available teams: {s}. Ask the person which one to use and run `{s} config set {s} <slug>`.",
-                .{ text_utils.terminalSafe(slug), team_setting_key, slugs.written(), bin, team_setting_key },
+            return model_context_encoding.formatModelAndDisplay(
+                arena,
+                "fx did not run this command: Vercel team `{f}` (from `{s}`) was not found. Available teams: {f}. Ask the person which one to use and run `{f} config set {s} <slug>`.",
+                .{ try outsideValue(arena, slug), team_setting_key, listed, model_context_encoding.scalar(bin), team_setting_key },
             );
         }
-        return arena.print(
-            "fx did not run this command: Vercel team `{f}` (from `{s}`) was not found, and no teams were listed for this login. Ask the person which team slug to use and run `{s} config set {s} <slug>`.",
-            .{ text_utils.terminalSafe(slug), team_setting_key, bin, team_setting_key },
+        return model_context_encoding.formatModelAndDisplay(
+            arena,
+            "fx did not run this command: Vercel team `{f}` (from `{s}`) was not found, and no teams were listed for this login. Ask the person which team slug to use and run `{f} config set {s} <slug>`.",
+            .{ try outsideValue(arena, slug), team_setting_key, model_context_encoding.scalar(bin), team_setting_key },
         );
     }
     if (limit > 0) {
-        return arena.print(
-            "fx did not run this command: no Vercel team is selected. Available teams: {s}. Ask the person which one to use and run `{s} config set {s} <slug>`.",
-            .{ slugs.written(), bin, team_setting_key },
+        return model_context_encoding.formatModelAndDisplay(
+            arena,
+            "fx did not run this command: no Vercel team is selected. Available teams: {f}. Ask the person which one to use and run `{f} config set {s} <slug>`.",
+            .{ listed, model_context_encoding.scalar(bin), team_setting_key },
         );
     }
-    return arena.print(
-        "fx did not run this command: no Vercel team was found for this login. Ask the person which team slug to use and run `{s} config set {s} <slug>`.",
-        .{ bin, team_setting_key },
+    return model_context_encoding.formatModelAndDisplay(
+        arena,
+        "fx did not run this command: no Vercel team was found for this login. Ask the person which team slug to use and run `{f} config set {s} <slug>`.",
+        .{ model_context_encoding.scalar(bin), team_setting_key },
     );
 }
 
-fn projectCreateFailedText(arena: std.mem.Allocator, fx_bin: []const u8, failure: vercel.Failure) std.mem.Allocator.Error![]const u8 {
+fn projectCreateFailedText(arena: std.mem.Allocator, fx_bin: []const u8, failure: vercel.Failure) std.mem.Allocator.Error!model_context_encoding.ModelAndDisplay {
     const bin = try fxCommandWord(arena, fx_bin);
     var buffer: [256]u8 = undefined;
     const detail: []const u8 = switch (failure.reason) {
-        .status => |code| std.mem.print(&buffer, "HTTP {d}", .{code}) catch "HTTP error",
+        .status => |code| fmt_rt.bufPrint(&buffer, "HTTP {d}", .{code}) catch "HTTP error",
         else => vercel.describe(&buffer, failure),
     };
-    return arena.print(
-        "fx did not run this command: could not create project `{s}` ({s}). Ask the person for a project name and run `{s} config set {s} <name>`.",
-        .{ vercel.sandbox_project_name, detail, bin, project_setting_key },
+    return model_context_encoding.formatModelAndDisplay(
+        arena,
+        "fx did not run this command: could not create project `{s}` ({f}). Ask the person for a project name and run `{f} config set {s} <name>`.",
+        .{
+            vercel.sandbox_project_name,
+            model_context_encoding.scalar(detail),
+            model_context_encoding.scalar(bin),
+            project_setting_key,
+        },
     );
 }
 
-pub fn settingsErrorText(arena: std.mem.Allocator, settings_path: []const u8, err: anyerror) std.mem.Allocator.Error![]const u8 {
-    return arena.print(
-        "fx did not run this command: could not read settings {f} ({s}). Fix it and try again.",
-        .{ text_utils.terminalSafe(settings_path), @errorName(err) },
+pub fn settingsErrorText(arena: std.mem.Allocator, settings_path: []const u8, err: anyerror) std.mem.Allocator.Error!model_context_encoding.ModelAndDisplay {
+    return model_context_encoding.formatModelAndDisplay(
+        arena,
+        "fx did not run this command: could not read settings {f} ({f}). Fix it and try again.",
+        .{ try outsideValue(arena, settings_path), error_words.of(err) },
     );
 }
 
-fn workspaceRefusalText(arena: std.mem.Allocator, workspace_root: []const u8, err: anyerror) std.mem.Allocator.Error![]const u8 {
+/// The detail of an unresolved workspace folder, with the folder written as
+/// `terminalSafe` writes it, as `outsideValue` does, for `refusalWithDetail`.
+fn workspaceDetail(arena: std.mem.Allocator, workspace_root: []const u8, err: anyerror) std.mem.Allocator.Error![]const u8 {
     if (err == error.OutOfMemory) return error.OutOfMemory;
-    return arena.print(
-        "fx did not run this command: the workspace folder {f} could not be resolved: {s}",
-        .{ text_utils.terminalSafe(workspace_root), @errorName(err) },
-    );
+    return arena.print("the workspace folder {f} could not be resolved: {f}", .{ text_utils.terminalSafe(workspace_root), error_words.of(err) });
 }
 
-fn failureText(arena: std.mem.Allocator, failure: setup.StepFailure) std.mem.Allocator.Error![]const u8 {
+fn workspaceRefusalText(arena: std.mem.Allocator, workspace_root: []const u8, err: anyerror) std.mem.Allocator.Error!model_context_encoding.ModelAndDisplay {
+    return refusalWithDetail(arena, try workspaceDetail(arena, workspace_root, err));
+}
+
+fn failureText(arena: std.mem.Allocator, failure: setup.StepFailure) std.mem.Allocator.Error!model_context_encoding.ModelAndDisplay {
     var buffer: [256]u8 = undefined;
     const detail: []const u8 = switch (failure.reason) {
         .api => |reason| vercel.describe(&buffer, .{ .step = failure.step, .reason = reason }),
-        .bad_answer => try arena.print("{s}: the answer did not fit the question", .{failure.step}),
-        .write_failed => try arena.print("{s}: the config could not be written", .{failure.step}),
-        .write_lock_busy => try arena.print("{s}: config lock busy", .{failure.step}),
-        .prompt_failed => try arena.print("{s}: the question could not be shown or answered", .{failure.step}),
+        .bad_answer => try fmt_rt.allocPrint(arena, "{s}: the answer did not fit the question", .{failure.step}),
+        .write_failed => try fmt_rt.allocPrint(arena, "{s}: the config could not be written", .{failure.step}),
+        .write_lock_busy => try fmt_rt.allocPrint(arena, "{s}: config lock busy", .{failure.step}),
+        .prompt_failed => try fmt_rt.allocPrint(arena, "{s}: the question could not be shown or answered", .{failure.step}),
     };
-    return arena.print("{s}{s}", .{ e9_prefix, detail });
+    return model_context_encoding.formatModelAndDisplay(arena, "{s}{f}", .{ e9_prefix, model_context_encoding.scalar(detail) });
 }
 
 fn apiFailure(host: *const Host, arena: std.mem.Allocator, failure: vercel.Failure) std.mem.Allocator.Error!Result {
@@ -859,15 +938,23 @@ const Step = struct {
         json: []const u8,
         timed_out,
         broken,
+        hung_up,
     };
 };
 
+/// A trace sink for the tests here. Calls in the same repository share it
+/// from more than one thread (`vercel.Trace`); a test reads `captured` once
+/// they have ended.
 const Capture = struct {
     bytes: [16 * 1024]u8 = undefined,
     len: usize = 0,
+    mutex: std.Io.Mutex = .init,
 
     fn line(context: ?*anyopaque, text: []const u8) void {
         const self: *Capture = @ptrCast(@alignCast(context.?));
+        const io = io_mod.getIo();
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
         const take = @min(self.bytes.len - self.len, text.len);
         @memcpy(self.bytes[self.len..][0..take], text[0..take]);
         self.len += take;
@@ -927,6 +1014,7 @@ const Scripted = struct {
             .json => |bytes| try keyedFor(alloc, json, bytes),
             .timed_out => error.McpInputTimedOut,
             .broken => error.QuestionFailed,
+            .hung_up => error.TerminalHungUp,
         };
     }
 
@@ -938,7 +1026,7 @@ const Scripted = struct {
 fn keyedFor(alloc: std.mem.Allocator, input_json: []const u8, bare: []const u8) ![]const u8 {
     const root = try std.json.parseFromSliceLeaky(std.json.Value, alloc, input_json, .{});
     const key = root.object.keys()[0];
-    return alloc.print("{{\"{s}\":{s}}}", .{ key, bare });
+    return fmt_rt.allocPrint(alloc, "{{\"{s}\":{s}}}", .{ key, bare });
 }
 
 fn addRule(self: *Scripted) anyerror!void {
@@ -983,7 +1071,7 @@ const TestEnv = struct {
         self.server = .{ .replies = replies };
         try self.server.listen();
         try self.server.start();
-        self.origin = try alloc.print("http://127.0.0.1:{d}", .{self.server.port()});
+        self.origin = try fmt_rt.allocPrint(alloc, "http://127.0.0.1:{d}", .{self.server.port()});
         errdefer alloc.free(self.origin);
         self.capture = .{};
         self.cancel = .init(false);
@@ -1031,12 +1119,19 @@ const TestEnv = struct {
         if (current_team) |team| {
             var arena = std.heap.ArenaAllocator.init(self.alloc);
             defer arena.deinit();
-            const body = try arena.allocator().print("{{\"currentTeam\":\"{s}\"}}", .{team});
+            const body = try fmt_rt.allocPrint(arena.allocator(), "{{\"currentTeam\":\"{s}\"}}", .{team});
             try self.tmp.dir.writeFile(testing.io, .{
                 .sub_path = ".local/share/com.vercel.cli/config.json",
                 .data = body,
             });
         }
+        self.host.env = .{ .home = self.home_path };
+    }
+
+    /// Makes `data` the Vercel CLI's auth.json and the only login source.
+    fn writeAuthJson(self: *TestEnv, data: []const u8) !void {
+        try self.tmp.dir.createDirPath(testing.io, ".local/share/com.vercel.cli");
+        try self.tmp.dir.writeFile(testing.io, .{ .sub_path = ".local/share/com.vercel.cli/auth.json", .data = data });
         self.host.env = .{ .home = self.home_path };
     }
 
@@ -1078,7 +1173,7 @@ const Runner = struct {
 
 fn expectRefused(result: Result, expected: []const u8) !void {
     switch (result) {
-        .refused => |text| try testing.expectEqualStrings(expected, text),
+        .refused => |texts| try testing.expectEqualStrings(expected, texts.model),
         else => return error.TestUnexpectedResult,
     }
 }
@@ -1124,6 +1219,38 @@ test "team from user defaultTeamId resolves when CLI config is absent" {
     try testing.expectEqualStrings("GET /v2/teams/team_def HTTP/1.1", env.server.line(1));
 }
 
+const status_503: test_server.Reply = .{ .status = "503 Service Unavailable", .body = "{}" };
+
+test "a user check answered 503 once is sent again, and setup goes on and gets ready" {
+    const alloc = testing.allocator;
+    const steps = [_]Step{.{ .answer = .{ .json = accept_yes } }};
+    const env = try TestEnv.create(alloc, &.{ status_503, user_default_team_reply, team_def_reply, project_sandbox_reply }, &steps);
+    defer env.destroy();
+
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    try expectReady(try env.run(arena.allocator(), env.repo_a, "session-a", 5), "team_def", "prj_sandbox");
+    try testing.expectEqualStrings("GET /v2/user HTTP/1.1", env.server.line(0));
+    try testing.expectEqualStrings("GET /v2/user HTTP/1.1", env.server.line(1));
+    try testing.expectEqual(@as(usize, 1), env.scripted.prompts);
+}
+
+test "a user check answered 503 twice refuses with the step and the status after two sends" {
+    const alloc = testing.allocator;
+    const env = try TestEnv.create(alloc, &.{status_503}, &.{});
+    defer env.destroy();
+
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    switch (try env.run(arena.allocator(), env.repo_a, "session-a", 5)) {
+        .refused => |texts| try testing.expect(std.mem.find(u8, texts.model, e9_prefix ++ "user: HTTP 503") != null),
+        else => return error.TestUnexpectedResult,
+    }
+    env.server.close();
+    try testing.expectEqual(@as(usize, 2), env.server.servedCount());
+    try testing.expectEqual(@as(usize, 0), env.scripted.prompts);
+}
+
 test "team from explicit slug overrides CLI config and defaultTeamId" {
     const alloc = testing.allocator;
     const steps = [_]Step{.{ .answer = .{ .json = accept_yes } }};
@@ -1149,7 +1276,8 @@ test "no team found refuses with up to 10 team slugs and fx config set fix" {
     const res = try env.run(a, env.repo_a, "session-a", 5);
     const bin_cmd = try a.print("{s} config set " ++ team_setting_key ++ " <slug>", .{runningBinaryPath(a)});
     switch (res) {
-        .refused => |text| {
+        .refused => |texts| {
+            const text = texts.model;
             try testing.expect(std.mem.find(u8, text, "acme") != null);
             try testing.expect(std.mem.find(u8, text, "beta") != null);
             try testing.expect(std.mem.find(u8, text, bin_cmd) != null);
@@ -1176,7 +1304,8 @@ test "explicit project exists uses it; missing explicit project refuses with pro
     const missing = try env_missing.runWithIntent(a, env_missing.repo_a, .{ .project = "missing-proj" }, "session-a", 5);
     const bin_cmd = try a.print("{s} config set " ++ project_setting_key ++ " <name>", .{runningBinaryPath(a)});
     switch (missing) {
-        .refused => |text| {
+        .refused => |texts| {
+            const text = texts.model;
             try testing.expect(std.mem.find(u8, text, "missing-proj") != null);
             try testing.expect(std.mem.find(u8, text, bin_cmd) != null);
         },
@@ -1211,7 +1340,8 @@ test "fx-sandbox create failure refuses with HTTP status and project fix, writes
     const res = try env.run(a, env.repo_a, "session-a", 5);
     const bin_cmd = try a.print("{s} config set " ++ project_setting_key ++ " <name>", .{runningBinaryPath(a)});
     switch (res) {
-        .refused => |text| {
+        .refused => |texts| {
+            const text = texts.model;
             try testing.expect(std.mem.find(u8, text, "HTTP 500") != null);
             try testing.expect(std.mem.find(u8, text, bin_cmd) != null);
         },
@@ -1366,6 +1496,43 @@ test "cancel during the copy question writes nothing and sets no mark" {
     try testing.expect(!try consentExists(a, env, "usr_1", env.repo_a, "team_def", "prj_sandbox"));
 }
 
+test "a hang-up at the copy question ends the setup as hung_up, with nothing written and no mark" {
+    const alloc = testing.allocator;
+    const steps = [_]Step{.{ .answer = .hung_up }};
+    const env = try TestEnv.create(alloc, &.{ user_default_team_reply, team_def_reply, project_sandbox_reply }, &steps);
+    defer env.destroy();
+
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const result = try env.run(a, env.repo_a, "session-a", 5);
+    try testing.expect(result == .hung_up);
+    try testing.expectEqual(@as(usize, 1), env.scripted.prompts);
+    try testing.expectEqual(setup.Mark.none, env.slot.markFor("session-a", 5));
+    try testing.expectError(error.FileNotFound, readConfig(a, env.tmp.dir));
+    try testing.expect(!try consentExists(a, env, "usr_1", env.repo_a, "team_def", "prj_sandbox"));
+}
+
+test "prompt returns OutOfMemory, not a refusal, when the question's allocation fails" {
+    const Ask = struct {
+        fn fail(_: *anyopaque, _: std.mem.Allocator, _: tool_mcp_runtime.InputOrigin, _: tool_mcp_runtime.InputRequired) anyerror![]const u8 {
+            return error.OutOfMemory;
+        }
+    };
+    var marker: u8 = 0;
+    const responder: tool_mcp_runtime.InputResponder = .{ .context = &marker, .callback = Ask.fail };
+    var cancel = std.atomic.Value(bool).init(false);
+
+    var arena = std.heap.ArenaAllocator.init(testing_allocator.no_resize);
+    defer arena.deinit();
+    const callback_call = callFor(arena.allocator(), "/ws", .{}, true, "session", 1, responder, &cancel);
+    try testing.expectError(error.OutOfMemory, prompt(callback_call, "team", "Team?", .null, 0));
+
+    var failing = testing.FailingAllocator.init(testing_allocator.no_resize, .{ .fail_index = 0 });
+    const arena_call = callFor(failing.allocator(), "/ws", .{}, true, "session", 1, responder, &cancel);
+    try testing.expectError(error.OutOfMemory, prompt(arena_call, "team", "Team?", .null, 0));
+}
+
 test "E5, E6, E14, E15, and terminal-safe outside text hold" {
     const alloc = testing.allocator;
     var arena = std.heap.ArenaAllocator.init(alloc);
@@ -1410,6 +1577,67 @@ test "E5, E6, E14, E15, and terminal-safe outside text hold" {
     try testing.expect(env_evil.scripted.saw_evil);
     try testing.expect(!env_evil.scripted.saw_token);
     try testing.expect(std.mem.find(u8, env_evil.capture.captured(), leak_token) == null);
+}
+
+const wipe_probe = "vca_fake_wipe_probe_3485";
+// The same token with its first letter JSON-escaped: the file's bytes never hold it, only
+// the parse that decodes it and the copy that the setup keeps.
+const wipe_probe_escaped = "\\u0076" ++ wipe_probe[1..];
+
+fn readyAt(result: Result, team_id: []const u8, project_id: []const u8) bool {
+    return switch (result) {
+        .ready => |destination| std.mem.eql(u8, team_id, destination.team_id) and std.mem.eql(u8, project_id, destination.project_id),
+        else => false,
+    };
+}
+
+fn refusedWith(result: Result, text: []const u8) bool {
+    return switch (result) {
+        .refused => |texts| std.mem.eql(u8, text, texts.model),
+        else => false,
+    };
+}
+
+// These run in ReleaseFast too, where a free does not overwrite a block, so a copy of the
+// token that the call's arena gives back unwiped stays in the scanned block (R4.8).
+test "a login read from auth.json leaves no copy of its token in the call's freed arena, plain or escaped" {
+    inline for (.{ wipe_probe, wipe_probe_escaped }) |written| {
+        const steps = [_]Step{.{ .answer = .{ .json = accept_yes } }};
+        const env = try TestEnv.create(testing.allocator, &.{ user_default_team_reply, team_def_reply, project_sandbox_reply }, &steps);
+        defer env.destroy();
+        try env.writeAuthJson("{\"token\":\"" ++ written ++ "\",\"expiresAt\":1900000000}");
+
+        var scan: testing_allocator.ReleaseScan = .{ .needle = wipe_probe };
+        var arena = std.heap.ArenaAllocator.init(scan.allocator());
+        const ready = readyAt(try env.run(arena.allocator(), env.repo_a, "session-a", 5), "team_def", "prj_sandbox");
+        arena.deinit();
+
+        try testing.expect(ready);
+        try scan.expectWiped();
+    }
+}
+
+test "an auth.json that fails its check leaves no copy of its token in the call's freed arena" {
+    const cases = .{
+        .{ "{\"token\":\"" ++ wipe_probe ++ "\",\"expiresAt\":1}", e6_text },
+        .{ "{\"token\":\"" ++ wipe_probe_escaped ++ "\",\"expiresAt\":1}", e6_text },
+        .{ "{\"token\":\"" ++ wipe_probe_escaped ++ "\",\"expiresAt\":\"soon\"}", e5_text },
+        .{ "{\"token\":\"" ++ wipe_probe_escaped ++ "\"", e5_text },
+    };
+    inline for (cases) |case| {
+        const env = try TestEnv.create(testing.allocator, &.{}, &.{});
+        defer env.destroy();
+        try env.writeAuthJson(case[0]);
+
+        var scan: testing_allocator.ReleaseScan = .{ .needle = wipe_probe };
+        var arena = std.heap.ArenaAllocator.init(scan.allocator());
+        const refused = refusedWith(try env.run(arena.allocator(), env.repo_a, "session-a", 5), case[1]);
+        arena.deinit();
+
+        try testing.expect(refused);
+        try testing.expectEqual(@as(usize, 0), env.server.servedCount());
+        try scan.expectWiped();
+    }
 }
 
 test "unset project goes back to fx-sandbox and asks again, and same effective values make no REST call" {
@@ -1488,16 +1716,16 @@ test "refusal text builders use the provided fx binary path and runningBinaryPat
     try testing.expect(std.Io.Dir.path.isAbsolute(running));
 
     const custom = "/opt/custom/bin/fx";
-    const team_msg = try noTeamText(a, custom, .{});
+    const team_msg = (try noTeamText(a, custom, .{})).model;
     try testing.expect(std.mem.find(u8, team_msg, "/opt/custom/bin/fx config set " ++ team_setting_key ++ " <slug>") != null);
 
-    const proj_msg = try refusalText(a, custom, .{ .project_not_found = .{
+    const proj_msg = (try refusalText(a, custom, .{ .project_not_found = .{
         .team = .{ .id = "team_1", .slug = "acme", .name = "Acme" },
         .name = "web",
-    } });
+    } })).model;
     try testing.expect(std.mem.find(u8, proj_msg, "/opt/custom/bin/fx config set " ++ project_setting_key ++ " <name>") != null);
 
-    const create_msg = try projectCreateFailedText(a, custom, .{ .step = "create project", .reason = .{ .status = 403 } });
+    const create_msg = (try projectCreateFailedText(a, custom, .{ .step = "create project", .reason = .{ .status = 403 } })).model;
     try testing.expect(std.mem.find(u8, create_msg, "/opt/custom/bin/fx config set " ++ project_setting_key ++ " <name>") != null);
 }
 
@@ -1510,9 +1738,115 @@ test "the fx command word quotes a path a shell would split, and keeps a plain p
     try testing.expectEqualStrings("'/Users/example/My Tools/fx'", try fxCommandWord(a, "/Users/example/My Tools/fx"));
     try testing.expectEqualStrings("fx", try fxCommandWord(a, ""));
 
-    const proj_msg = try refusalText(a, "/Users/example/My Tools/fx", .{ .project_not_found = .{
+    const proj_msg = (try refusalText(a, "/Users/example/My Tools/fx", .{ .project_not_found = .{
         .team = .{ .id = "team_1", .slug = "acme", .name = "Acme" },
         .name = "web",
-    } });
+    } })).model;
     try testing.expect(std.mem.find(u8, proj_msg, "`'/Users/example/My Tools/fx' config set " ++ project_setting_key ++ " <name>`") != null);
+}
+
+test "FXC-2596: config_invalid refusal encodes the diagnostic for the model and escapes control bytes for display" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const texts = try refusalText(a, "/opt/custom/bin/fx", .{ .config_invalid = "rules[0] \"bad\x1b]0;x\x07\n\"" });
+    try testing.expectEqualStrings(
+        "fx did not run this command: rules[0] &quot;bad&#x1b;]0;x&#x07;&#x0a;&quot; Fix ~/.fx/sandbox/config.json, or turn off experimental.sandbox_execution.",
+        texts.model,
+    );
+    try testing.expectEqualStrings(
+        "fx did not run this command: rules[0] \"bad\\x1b]0;x\\x07\\x0a\" Fix ~/.fx/sandbox/config.json, or turn off experimental.sandbox_execution.",
+        texts.display.?,
+    );
+}
+
+test "FXC-2596: project_not_found refusal encodes the project and team for the model and escapes them for display" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const texts = try refusalText(a, "/opt/custom/bin/fx", .{ .project_not_found = .{
+        .team = .{ .id = "team_1", .slug = "ac\x1bme\"", .name = "Acme" },
+        .name = "we\x07b\n\"",
+    } });
+    try testing.expect(std.mem.find(u8, texts.model, "Vercel project `we\\x07b\\x0a&quot;` (from") != null);
+    try testing.expect(std.mem.find(u8, texts.model, "found on team `ac\\x1bme&quot;`") != null);
+    const display = texts.display.?;
+    try testing.expect(std.mem.find(u8, display, "Vercel project `we\\x07b\\x0a\"` (from") != null);
+    try testing.expect(std.mem.find(u8, display, "found on team `ac\\x1bme\"`") != null);
+    try testing.expect(std.mem.findScalar(u8, display, 0x1b) == null);
+}
+
+test "FXC-2596: no-team refusal encodes the setting and listed slugs for the model and escapes them for display" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const teams = [_]vercel.Team{.{ .id = "team_1", .slug = "a\x07\"", .name = "A" }};
+    const texts = try noTeamText(a, "/opt/custom/bin/fx", .{ .setting_slug = "bad\x1b\"", .available = &teams });
+    try testing.expect(std.mem.find(u8, texts.model, "Vercel team `bad\\x1b&quot;`") != null);
+    try testing.expect(std.mem.find(u8, texts.model, "Available teams: a\\x07&quot;.") != null);
+    const display = texts.display.?;
+    try testing.expect(std.mem.find(u8, display, "Vercel team `bad\\x1b\"`") != null);
+    try testing.expect(std.mem.find(u8, display, "Available teams: a\\x07\".") != null);
+}
+
+test "FXC-2596: workspace and settings refusals encode the outside values for the model and escape them for display" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const workspace = try workspaceRefusalText(a, "/w\x1b\"x", error.FileNotFound);
+    try testing.expectEqualStrings(
+        "fx did not run this command: the workspace folder /w\\x1b&quot;x could not be resolved: the file was not found",
+        workspace.model,
+    );
+    try testing.expectEqualStrings(
+        "fx did not run this command: the workspace folder /w\\x1b\"x could not be resolved: the file was not found",
+        workspace.display.?,
+    );
+
+    const settings = try settingsErrorText(a, "/home/a\x1b\"/settings.json", error.FileNotFound);
+    try testing.expectEqualStrings(
+        "fx did not run this command: could not read settings /home/a\\x1b&quot;/settings.json (the file was not found). Fix it and try again.",
+        settings.model,
+    );
+    try testing.expectEqualStrings(
+        "fx did not run this command: could not read settings /home/a\\x1b\"/settings.json (the file was not found). Fix it and try again.",
+        settings.display.?,
+    );
+}
+
+test "FXC-2596: a refusal whose outside values are plain has no display text" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const texts = try refusalText(a, "/opt/custom/bin/fx", .{ .config_invalid = "rules[0] unknown runner" });
+    try testing.expect(texts.display == null);
+}
+
+test "FXC-2596: refusal model texts keep invalid UTF-8 and C1 controls as visible escapes, as main wrote them" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const odd = "x\xff\xc2\x9by";
+    const teams = [_]vercel.Team{.{ .id = "team_1", .slug = odd, .name = "A" }};
+    const models = [_][]const u8{
+        (try refusalText(a, "/opt/custom/bin/fx", .{ .project_not_found = .{
+            .team = .{ .id = "team_1", .slug = odd, .name = "Acme" },
+            .name = odd,
+        } })).model,
+        (try noTeamText(a, "/opt/custom/bin/fx", .{ .setting_slug = odd, .available = &teams })).model,
+        (try noTeamText(a, "/opt/custom/bin/fx", .{ .available = &teams })).model,
+        (try settingsErrorText(a, "/home/" ++ odd ++ "/settings.json", error.FileNotFound)).model,
+        (try workspaceRefusalText(a, "/w/" ++ odd, error.FileNotFound)).model,
+    };
+    for (models) |model| {
+        try testing.expect(text_utils.isTerminalSafe(model));
+        try testing.expect(std.mem.findScalar(u8, model, 0xff) == null);
+        try testing.expect(std.mem.find(u8, model, "\xc2\x9b") == null);
+    }
 }

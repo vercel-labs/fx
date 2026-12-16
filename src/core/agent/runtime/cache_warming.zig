@@ -146,6 +146,35 @@ pub fn step(state: *State, timing: Timing, event: Event) Plan {
     }
 }
 
+/// Why a ping the gateway refused is not sent again.
+pub const ResendSkip = enum {
+    /// The session moved on while the ping was out: it was disarmed or
+    /// armed with another request.
+    stale,
+    /// The refusal came past the late cutoff. A refused ping did not touch
+    /// the entry, so a resend could reach an expired one and pay for a full
+    /// write.
+    late,
+};
+
+/// Why the ping of `generation`, which the gateway refused with 401, may not
+/// go out again at `now_ms`, or null when it may
+/// (`tests/tla/cache_warming/CacheWarming.tla` NoStaleResend, NoWritingPing).
+pub fn resendSkip(state: *const State, timing: Timing, generation: u64, now_ms: i64) ?ResendSkip {
+    if (!state.armed or state.in_flight != generation or state.generation != generation) return .stale;
+    if (now_ms > due(state, timing) + timing.late()) return .late;
+    return null;
+}
+
+/// Lets the refused ping of `generation` go out again at `now_ms`, unless
+/// `resendSkip` says why not. The resend is the ping that touches the entry,
+/// so its start replaces the refused one's.
+pub fn resend(state: *State, timing: Timing, generation: u64, now_ms: i64) ?ResendSkip {
+    if (resendSkip(state, timing, generation, now_ms)) |skip| return skip;
+    state.in_flight_started_ms = now_ms;
+    return null;
+}
+
 fn due(state: *const State, timing: Timing) i64 {
     return state.last_touch_ms + timing.interval();
 }
@@ -169,13 +198,13 @@ fn stop(state: *State, reason: Stop) Plan {
     return .{ .stopped = reason };
 }
 
-/// What the agent loop knows about a request it might keep warm.
+/// What the agent loop knows about a request it might keep warm. Which
+/// conversations warm at all is the host's choice: it gives a conversation a
+/// warmer or none, so a subagent the app keeps open warms as its parent does.
 pub const Candidate = struct {
     /// The request went through AI Gateway with fx's own credential.
     gateway_with_direct_credential: bool,
     model: []const u8,
-    /// The request was a root turn's, not a subagent's.
-    root_turn: bool,
     prompt_caching: bool,
     /// The request carried a reasoning effort.
     reasoning: bool,
@@ -183,7 +212,7 @@ pub const Candidate = struct {
     model_has_efforts: bool,
 };
 
-pub const Skip = enum { not_claude, not_gateway, subagent, no_prompt_caching, budget_thinking };
+pub const Skip = enum { not_claude, not_gateway, no_prompt_caching, budget_thinking };
 
 /// Why a request is not kept warm, or null when it is. Claude models with
 /// only budget-based thinking derive the thinking budget apart from the
@@ -193,7 +222,6 @@ pub const Skip = enum { not_claude, not_gateway, subagent, no_prompt_caching, bu
 pub fn skipReason(candidate: Candidate) ?Skip {
     if (!std.mem.startsWith(u8, candidate.model, "anthropic/")) return .not_claude;
     if (!candidate.gateway_with_direct_credential) return .not_gateway;
-    if (!candidate.root_turn) return .subagent;
     if (!candidate.prompt_caching) return .no_prompt_caching;
     if (candidate.reasoning and !candidate.model_has_efforts) return .budget_thinking;
     return null;
@@ -283,6 +311,44 @@ test "the timer never starts a second ping while one is on the wire" {
     try testing.expectEqual(@as(u32, 1), state.pings);
 }
 
+test "a refused ping goes out again until the late cutoff, and the resend's start is the touch" {
+    var state: State = .{};
+    _ = step(&state, claude, .{ .armed = .{ .now_ms = 1_000, .started_ms = 0 } });
+    const generation = step(&state, claude, .{ .woke = .{ .now_ms = 270_000 } }).ping;
+    // The cutoff is 285 seconds after the touch, as for a late wake.
+    try testing.expectEqual(@as(?ResendSkip, .late), resendSkip(&state, claude, generation, 285_001));
+    try testing.expectEqual(@as(?ResendSkip, null), resend(&state, claude, generation, 285_000));
+    try testing.expectEqual(@as(i64, 285_000), state.in_flight_started_ms);
+    try testing.expectEqual(@as(u32, 1), state.pings);
+    try testing.expectEqual(Plan{ .wait_until = 285_000 + 270_000 }, step(&state, claude, .{ .answered = .{ .now_ms = 286_000, .generation = generation, .outcome = .read } }));
+}
+
+test "a refused ping past the late cutoff is not sent again and changes nothing" {
+    var state: State = .{};
+    _ = step(&state, claude, .{ .armed = .{ .now_ms = 1_000, .started_ms = 0 } });
+    const generation = step(&state, claude, .{ .woke = .{ .now_ms = 270_000 } }).ping;
+    const before = state;
+    try testing.expectEqual(@as(?ResendSkip, .late), resend(&state, claude, generation, 330_000));
+    try testing.expectEqual(before, state);
+    try testing.expectEqual(Plan{ .stopped = .failed }, step(&state, claude, .{ .answered = .{ .now_ms = 330_000, .generation = generation, .outcome = .failed } }));
+}
+
+test "a refused ping is not sent again after a disarm or a newer arm" {
+    var disarmed: State = .{};
+    _ = step(&disarmed, claude, .{ .armed = .{ .now_ms = 1_000, .started_ms = 0 } });
+    const old = step(&disarmed, claude, .{ .woke = .{ .now_ms = 270_000 } }).ping;
+    _ = step(&disarmed, claude, .{ .disarmed = .{ .now_ms = 270_100 } });
+    try testing.expectEqual(@as(?ResendSkip, .stale), resend(&disarmed, claude, old, 270_200));
+    // A newer request armed the planner while the old ping was out.
+    _ = step(&disarmed, claude, .{ .armed = .{ .now_ms = 272_000, .started_ms = 270_100 } });
+    try testing.expectEqual(@as(?ResendSkip, .stale), resend(&disarmed, claude, old, 272_100));
+    try testing.expectEqual(@as(i64, 270_000), disarmed.in_flight_started_ms);
+    // No ping is on the wire at all.
+    var idle: State = .{};
+    _ = step(&idle, claude, .{ .armed = .{ .now_ms = 1_000, .started_ms = 0 } });
+    try testing.expectEqual(@as(?ResendSkip, .stale), resend(&idle, claude, idle.generation, 2_000));
+}
+
 test "nothing pings without an arm" {
     var state: State = .{};
     try testing.expectEqual(Plan.idle, step(&state, claude, .{ .woke = .{ .now_ms = 270_000 } }));
@@ -293,21 +359,17 @@ test "only Claude requests through AI Gateway with fx's credential are kept warm
     const base: Candidate = .{
         .gateway_with_direct_credential = true,
         .model = "anthropic/claude-opus-5.5",
-        .root_turn = true,
         .prompt_caching = true,
         .reasoning = true,
         .model_has_efforts = true,
     };
     try testing.expectEqual(@as(?Skip, null), skipReason(base));
     var other = base;
-    other.model = "openai/gpt-6.1";
+    other.model = "openai/gpt-6.1-sol";
     try testing.expectEqual(@as(?Skip, .not_claude), skipReason(other));
     other = base;
     other.gateway_with_direct_credential = false;
     try testing.expectEqual(@as(?Skip, .not_gateway), skipReason(other));
-    other = base;
-    other.root_turn = false;
-    try testing.expectEqual(@as(?Skip, .subagent), skipReason(other));
     other = base;
     other.prompt_caching = false;
     try testing.expectEqual(@as(?Skip, .no_prompt_caching), skipReason(other));

@@ -1,6 +1,8 @@
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const io_mod = @import("../shared/io.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
+const net_proxy = @import("../shared/net_proxy.zig");
 const helpers = @import("upgrade_helpers.zig");
 const update_target = @import("update_target.zig");
 
@@ -113,6 +115,10 @@ pub fn isDevelopmentBuildPath(path: []const u8) bool {
 /// only (`tests/tla/recovery/RestartWait.tla`).
 pub const RestartWait = enum {
     none,
+    /// A prompt was sent while the restart waited, so the turns go on: fx
+    /// restarts at the next moment Ctrl+G would restart at once. Ctrl+G
+    /// cancels.
+    when_idle,
     /// The running turns stop at their next step boundary and hold there;
     /// a second Ctrl+G cancels.
     waiting,
@@ -121,7 +127,7 @@ pub const RestartWait = enum {
     releasing,
 };
 
-const restart_wait_label = "restart pending · ctrl+g cancel";
+const restart_wait_label = "restart pending · ctrl+g to cancel";
 
 pub const AutoUpgrade = struct {
     state: std.atomic.Value(u8) = std.atomic.Value(u8).init(@backingInt(State.idle)),
@@ -147,6 +153,13 @@ pub const AutoUpgrade = struct {
     /// Main loop only. Ctrl+G accepted the upgrade while turns ran
     /// (`app_upgrade_runtime` `collectUpgradeFacts`).
     restart: RestartWait = .none,
+    /// Main loop only. A prompt sent while `restart` is `.releasing` was told
+    /// it waits for the restart, so another Enter does not say it again
+    /// (`app_upgrade_runtime` `writeHeldPromptNotice`).
+    held_prompt_noted: bool = false,
+    /// Main loop only. Ctrl+G pressed while `restart` is `.releasing` was told
+    /// the restart is under way, so another press does not say it again.
+    releasing_noted: bool = false,
     /// Main loop only. Timestamp of the last key press routed to the app.
     last_user_input_ms: ?i64 = null,
     /// Main loop only. Timestamp when `state` was first observed as `.ready`.
@@ -176,7 +189,7 @@ pub const AutoUpgrade = struct {
         self.should_stop.store(true, .release);
         // Wake a thread blocked in a transfer read so it can observe the
         // cancel flag instead of stalling on the socket.
-        self.transfer_interrupt.interrupt();
+        _ = self.transfer_interrupt.interrupt();
     }
 
     /// Stops the upgrade thread without joining it. Only an install already
@@ -262,12 +275,13 @@ pub const AutoUpgrade = struct {
 
     pub fn statusLabel(self: *AutoUpgrade, buf: []u8) []const u8 {
         if (self.restart == .waiting) return restart_wait_label;
+        if (self.restart == .when_idle) return "update ready · restarts when idle · ctrl+g to cancel";
         const state = self.getState();
         switch (state) {
             .downloading => {
                 var ver_buf: [32]u8 = undefined;
                 const ver = self.getLatestVersion(&ver_buf);
-                return std.mem.print(buf, "updating to {s}...", .{ver}) catch "";
+                return fmt_rt.bufPrint(buf, "updating to {s}...", .{ver}) catch "";
             },
             .ready => return "update ready: ctrl+g to reload",
             .failed => return "update failed",
@@ -366,12 +380,19 @@ pub const AutoUpgrade = struct {
                 debug_trace.logf("upgrade", "event=later_download_dropped target={s} err={s} kept=waiting_update", .{ label, @errorName(err) });
                 return;
             }
+            if (!failureToShow(err)) return;
             self.setState(.failed);
             return;
         };
         staged.record(target);
         self.setLatestVersion(label);
         self.setState(.ready);
+    }
+
+    /// Whether a failed install is worth showing: a cancel the person made ends
+    /// the update without a failure to show (RULES.md R2.4).
+    fn failureToShow(err: anyerror) bool {
+        return err != error.Cancelled;
     }
 
     const InstallError = error{
@@ -390,7 +411,7 @@ pub const AutoUpgrade = struct {
         target: update_target.Target,
         cdn_base: []const u8,
     ) InstallError!void {
-        var client: std.http.Client = .{ .allocator = alloc, .io = io_mod.getIo() };
+        var client = net_proxy.newClient(alloc);
         defer client.deinit();
 
         const tmp_base: []const u8 = io_mod.getenv("TMPDIR") orelse "/tmp";
@@ -398,16 +419,16 @@ pub const AutoUpgrade = struct {
         var rand_buf: [8]u8 = undefined;
         io_mod.getIo().random(&rand_buf);
         const rand_hex = std.fmt.bytesToHex(rand_buf, .lower);
-        const tmp_dir = alloc.print("{s}/" ++ download_dir_prefix ++ "{s}", .{ tmp_base, rand_hex }) catch return error.AllocFailed;
+        const tmp_dir = fmt_rt.allocPrint(alloc, "{s}/" ++ download_dir_prefix ++ "{s}", .{ tmp_base, rand_hex }) catch return error.AllocFailed;
         defer alloc.free(tmp_dir);
         defer std.Io.Dir.cwd().deleteTree(io_mod.getIo(), tmp_dir) catch {};
 
         std.Io.Dir.createDirAbsolute(io_mod.getIo(), tmp_dir, .default_dir) catch return error.ExtractionFailed;
 
-        const archive_path = alloc.print("{s}/fx.tar.gz", .{tmp_dir}) catch return error.AllocFailed;
+        const archive_path = fmt_rt.allocPrint(alloc, "{s}/fx.tar.gz", .{tmp_dir}) catch return error.AllocFailed;
         defer alloc.free(archive_path);
 
-        const archive_url = alloc.print("{s}/{s}/fx-{s}.tar.gz", .{ cdn_base, target.artifactRef(), helpers.platform }) catch return error.AllocFailed;
+        const archive_url = fmt_rt.allocPrint(alloc, "{s}/{s}/fx-{s}.tar.gz", .{ cdn_base, target.artifactRef(), helpers.platform }) catch return error.AllocFailed;
         defer alloc.free(archive_url);
 
         helpers.downloadFileStreaming(&client, archive_url, archive_path, self.transferControl()) catch |err| return switch (err) {
@@ -417,7 +438,7 @@ pub const AutoUpgrade = struct {
 
         if (self.should_stop.load(.acquire)) return error.Cancelled;
 
-        const checksum_url = alloc.print("{s}/{s}/fx-{s}.tar.gz.sha256", .{ cdn_base, target.artifactRef(), helpers.platform }) catch return error.AllocFailed;
+        const checksum_url = fmt_rt.allocPrint(alloc, "{s}/{s}/fx-{s}.tar.gz.sha256", .{ cdn_base, target.artifactRef(), helpers.platform }) catch return error.AllocFailed;
         defer alloc.free(checksum_url);
 
         helpers.verifyChecksum(&client, archive_path, checksum_url, self.transferControl()) catch |err| return switch (err) {
@@ -429,7 +450,7 @@ pub const AutoUpgrade = struct {
 
         helpers.extractTarGz(alloc, archive_path, tmp_dir) catch return error.ExtractionFailed;
 
-        const extracted_bin = alloc.print("{s}/fx", .{tmp_dir}) catch return error.AllocFailed;
+        const extracted_bin = fmt_rt.allocPrint(alloc, "{s}/fx", .{tmp_dir}) catch return error.AllocFailed;
         defer alloc.free(extracted_bin);
 
         var self_exe_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
@@ -742,9 +763,9 @@ test "a waiting restart says how to cancel it" {
     var au = AutoUpgrade{};
     var buf: [64]u8 = undefined;
     au.restart = .waiting;
-    try std.testing.expectEqualStrings("restart pending · ctrl+g cancel", au.statusLabel(&buf));
+    try std.testing.expectEqualStrings("restart pending · ctrl+g to cancel", au.statusLabel(&buf));
     au.restart = .none;
-    try std.testing.expect(!std.mem.eql(u8, "restart pending · ctrl+g cancel", au.statusLabel(&buf)));
+    try std.testing.expect(!std.mem.eql(u8, "restart pending · ctrl+g to cancel", au.statusLabel(&buf)));
 }
 
 test "statusLabel waiting returns empty" {
@@ -755,12 +776,27 @@ test "statusLabel waiting returns empty" {
     try std.testing.expectEqual(@as(usize, 0), label.len);
 }
 
+test "a restart a prompt put off until idle says so, and an exit before it drops its relaunch" {
+    var au = AutoUpgrade{};
+    var buf: [64]u8 = undefined;
+    try au.requestRelaunch("/tmp/fx-upgraded");
+    au.restart = .when_idle;
+    try std.testing.expectEqualStrings("update ready · restarts when idle · ctrl+g to cancel", au.statusLabel(&buf));
+    try std.testing.expect(au.takeRelaunchRequest() == null);
+}
+
 test "statusLabel checking returns empty" {
     var au = AutoUpgrade{};
     au.setState(.checking);
     var buf: [64]u8 = undefined;
     const label = au.statusLabel(&buf);
     try std.testing.expectEqual(@as(usize, 0), label.len);
+}
+
+test "a canceled install shows no failure, and another one does" {
+    try std.testing.expect(!AutoUpgrade.failureToShow(error.Cancelled));
+    try std.testing.expect(AutoUpgrade.failureToShow(error.DownloadFailed));
+    try std.testing.expect(AutoUpgrade.failureToShow(error.ChecksumFailed));
 }
 
 test "statusLabel failed shows update failed" {

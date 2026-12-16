@@ -1,9 +1,11 @@
 const std = @import("std");
+const fmt_rt = @import("../../core/shared/fmt_rt.zig");
 const model_contract = @import("../../core/subagent/model_contract.zig");
 const refusal = @import("../../core/subagent/refusal.zig");
 const tool_provider = @import("../../core/subagent/tool_provider.zig");
 const tool_dispatch = @import("../../core/tooling/tool_dispatch.zig");
 const debug_trace = @import("../../core/shared/debug_trace.zig");
+const testing_allocator = @import("../../core/shared/testing_allocator.zig");
 const tool_args = @import("../../core/tooling/tool_args.zig");
 
 const Allocator = std.mem.Allocator;
@@ -49,12 +51,13 @@ pub fn decode(
     ctx: tool_dispatch.DispatchContext,
     args_json: []const u8,
 ) tool_dispatch.DispatchError!tool_dispatch.DecodeResult {
-    var arena_state = std.heap.ArenaAllocator.init(ctx.allocator);
+    var arena_state = std.heap.ArenaAllocator.init(ctx.scratch_allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    var parsed = std.json.parseFromSlice(std.json.Value, arena, args_json, .{}) catch {
-        return refused(ctx, .invalid_json);
+    var parsed = std.json.parseFromSlice(std.json.Value, arena, args_json, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return refused(ctx, .invalid_json),
     };
     defer parsed.deinit();
 
@@ -63,7 +66,7 @@ pub fn decode(
         if (err == error.OutOfMemory) return error.OutOfMemory;
         debug_trace.logf("subagent", "request decode rejected code={s} field={s}", .{ decodeErrorCode(err), problem.field });
         const correction = try problemText(arena, err, problem);
-        return decodeFailure(ctx, decodeErrorCode(err), correction) catch return error.OutOfMemory;
+        return try decodeFailure(ctx, decodeErrorCode(err), correction);
     };
     const request = model_contract.validateRequest(ctx.allocator, request_input) catch |err| {
         const refused_with = try refusal.fromValidation(err);
@@ -99,7 +102,7 @@ fn decodeFailure(
 }
 
 fn refused(ctx: tool_dispatch.DispatchContext, why: refusal.Refusal) tool_dispatch.DispatchError!tool_dispatch.DecodeResult {
-    return .{ .failure = why.body(ctx.allocator) catch return error.OutOfMemory };
+    return .{ .failure = try why.body(ctx.allocator) };
 }
 
 /// Pure: the correction a model sees for a call that failed to decode.
@@ -121,9 +124,9 @@ fn problemText(arena: Allocator, err: DecodeError, problem: Problem) Allocator.E
         else
             "message needs agent and message.",
         error.UnknownField => if (problem.action.len == 0)
-            try arena.print("{s} cannot sit beside request. Put every field at the top level without request.", .{problem.field})
+            try fmt_rt.allocPrint(arena, "{s} cannot sit beside request. Put every field at the top level without request.", .{problem.field})
         else
-            try arena.print("{s} does not apply to {s}. " ++ fields, .{ problem.field, problem.action }),
+            try fmt_rt.allocPrint(arena, "{s} does not apply to {s}. " ++ fields, .{ problem.field, problem.action }),
         error.ConflictingFields => "close takes either agent or agents, not both.",
         error.InvalidFieldType => if (problem.field.len == 0)
             "subagent arguments must be a JSON object."
@@ -132,7 +135,7 @@ fn problemText(arena: Allocator, err: DecodeError, problem: Problem) Allocator.E
         else if (std.mem.eql(u8, problem.field, "agents"))
             "agents must be a list of strings."
         else
-            try arena.print("{s} must be a string.", .{problem.field}),
+            try fmt_rt.allocPrint(arena, "{s} must be a string.", .{problem.field}),
     };
 }
 
@@ -330,7 +333,7 @@ pub fn call(
 ) tool_dispatch.DispatchError!tool_dispatch.ToolResult {
     const provider = ctx.subagent_provider orelse {
         const unavailable: refusal.Refusal = .host_unavailable;
-        const body = unavailable.body(ctx.allocator) catch return error.OutOfMemory;
+        const body = try unavailable.body(ctx.allocator);
         return .{ .failure = body };
     };
     const request = &erased.as(Input).request;
@@ -378,7 +381,7 @@ fn expectDecodeFailure(args_json: []const u8, code: []const u8) !void {
         },
         .failure => |message| {
             defer alloc.free(message);
-            const needle = try alloc.print("\"error_code\":\"{s}\"", .{code});
+            const needle = try fmt_rt.allocPrint(alloc, "\"error_code\":\"{s}\"", .{code});
             defer alloc.free(needle);
             try std.testing.expect(std.mem.find(u8, message, needle) != null);
         },
@@ -519,6 +522,34 @@ test "decode accepts the seven actions and nothing else" {
     try expectDecodeFailure("{\"request\":{\"action\":\"run\",\"task\":\"do it\"}}", "invalid_enum");
     try expectDecodeFailure("{\"request\":{\"action\":\"stop\",\"child_id\":\"01J00000000000000000000000\"}}", "unknown_field");
     try expectDecodeFailure("{\"request\":{\"action\":\"cancel\",\"child_id\":\"01J00000000000000000000000\"}}", "invalid_enum");
+}
+
+test "decode parses in the scratch allocator and leaves only the request in the turn" {
+    const line = "line\n";
+    const line_count = 32 * 1024 / line.len;
+    var args: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer args.deinit();
+    try args.writer.writeAll("{\"action\":\"message\",\"agent\":\"reviewer\",\"message\":\"");
+    for (0..line_count) |_| try args.writer.writeAll("line\\n");
+    try args.writer.writeAll("\"}");
+
+    var turn: testing_allocator.TurnArena = .init();
+    defer turn.deinit();
+    const decoded = try decode(.{
+        .allocator = turn.allocator(),
+        .scratch_allocator = std.testing.allocator,
+    }, args.written());
+    const input = switch (decoded) {
+        .input => |value| value,
+        .failure => return error.TestUnexpectedResult,
+    };
+    defer input.deinit(turn.allocator());
+    const message = input.as(Input).request.message.message;
+    try std.testing.expectEqual(line_count, std.mem.count(u8, message, line));
+    try std.testing.expectEqual(line_count * line.len, message.len);
+    // The turn keeps the validated request, one copy of the message. The
+    // parse of the arguments, another copy, went back when decode returned.
+    try std.testing.expect(turn.requested_bytes < message.len + 4096);
 }
 
 fn expectCorrection(args_json: []const u8, code: []const u8, correction: []const u8) !void {
@@ -683,11 +714,6 @@ fn checkInstructionsAreWhitespace(request: model_contract.Request) anyerror!void
     try std.testing.expectEqualStrings("  ", request.message.instructions.?);
 }
 
-fn checkModelIsWhitespace(request: model_contract.Request) anyerror!void {
-    try std.testing.expectEqualStrings("  ", request.message.model.?);
-    try std.testing.expect(request.override().present());
-}
-
 test "a message still refuses what an empty optional field does not excuse" {
     // An empty or missing agent or message text is a mistake, not an optional field.
     try expectDecodeFailure("{\"action\":\"message\",\"agent\":\"\",\"message\":\"next\",\"instructions\":\"\",\"model\":\"\"}", "invalid_agent");
@@ -704,8 +730,9 @@ test "a message still refuses what an empty optional field does not excuse" {
     try expectDecodeFailure("{\"action\":\"message\",\"agent\":\"reviewer\",\"message\":\"next\",\"effort\":\"  \"}", "invalid_effort");
     try expectDecodeFailure("{\"action\":\"message\",\"agent\":\"reviewer\",\"message\":\"next\",\"report\":\"  \"}", "invalid_report");
     try expectDecodeFailure("{\"action\":\"message\",\"agent\":\"reviewer\",\"message\":\"next\",\"profile\":\"  \"}", "invalid_profile");
+    // A model is held to the saved model rule, which refuses a space at either end.
+    try expectDecodeFailure("{\"action\":\"message\",\"agent\":\"reviewer\",\"message\":\"next\",\"model\":\"  \"}", "invalid_model");
     try withMessage("{\"action\":\"message\",\"agent\":\"reviewer\",\"message\":\"next\",\"instructions\":\"  \"}", checkInstructionsAreWhitespace);
-    try withMessage("{\"action\":\"message\",\"agent\":\"reviewer\",\"message\":\"next\",\"model\":\"  \"}", checkModelIsWhitespace);
     // A message to the parent that carries a real field is still refused.
     try expectDecodeFailure("{\"action\":\"message\",\"agent\":\"parent\",\"message\":\"done\",\"instructions\":\"\",\"effort\":\"high\"}", "invalid_parent_message");
 }
@@ -858,4 +885,20 @@ test "decode accepts batch close, folds duplicates, and refuses invalid agents s
             try std.testing.expectEqualStrings("beta", names[1]);
         },
     }
+}
+
+test "decode returns OutOfMemory instead of invalid_json on scratch OOM and keeps invalid_json for malformed JSON" {
+    const alloc = testing_allocator.no_resize;
+    var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = 0 });
+    if (decode(.{ .allocator = alloc, .scratch_allocator = failing.allocator() }, "{\"action\":\"wait\"}")) |res| {
+        switch (res) {
+            .failure => |body| alloc.free(body),
+            .input => |input| input.deinit(alloc),
+        }
+        return error.TestUnexpectedResult;
+    } else |err| {
+        try std.testing.expectEqual(error.OutOfMemory, err);
+    }
+
+    try expectDecodeFailure("{not json", "invalid_json");
 }

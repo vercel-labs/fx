@@ -1,7 +1,58 @@
 const std = @import("std");
+const text_utils = @import("../shared/text_utils.zig");
 const types = @import("../shared/types.zig");
 
 const configured_provider = @import("configured_provider.zig");
+const durable_model = @import("../shared/durable_model.zig");
+
+/// The most bytes `routeKey` makes for a model id fx keeps
+/// (`durable_model.max_bytes`).
+pub const max_route_key_bytes = configured_provider.max_id_bytes + 1 + durable_model.max_bytes;
+
+/// One provider and model fx sends to, as a key: the provider's label, a
+/// zero byte, and the model. Two providers that name the same model get two
+/// keys. Allocated in `alloc`, which owns the result.
+pub fn routeKey(alloc: std.mem.Allocator, provider: ProviderId, model: []const u8) std.mem.Allocator.Error![]const u8 {
+    return std.mem.concat(alloc, u8, &.{ provider.label(), "\x00", model });
+}
+
+/// Whether `route` is the key `routeKey` makes for the provider labeled
+/// `provider_label` and `model`, as a saved model call names them.
+pub fn routeKeyMatches(route: []const u8, provider_label: []const u8, model: []const u8) bool {
+    return route.len == provider_label.len + 1 + model.len and
+        std.mem.startsWith(u8, route, provider_label) and
+        route[provider_label.len] == 0 and
+        std.mem.endsWith(u8, route, model);
+}
+
+test "a route key matches only its own provider and model" {
+    const alloc = std.testing.allocator;
+    const route = try routeKey(alloc, .gateway, "openai/gpt-5.5");
+    defer alloc.free(route);
+    try std.testing.expect(routeKeyMatches(route, "gateway", "openai/gpt-5.5"));
+    try std.testing.expect(!routeKeyMatches(route, "codex", "openai/gpt-5.5"));
+    try std.testing.expect(!routeKeyMatches(route, "gateway", "openai/gpt-5"));
+    try std.testing.expect(!routeKeyMatches(route, "gate", "way\x00openai/gpt-5.5"));
+    try std.testing.expect(!routeKeyMatches("", "", ""));
+}
+
+test "a route key tells providers that name the same model apart" {
+    const alloc = std.testing.allocator;
+    const gateway = try routeKey(alloc, .gateway, "openai/gpt-5.5");
+    defer alloc.free(gateway);
+    const codex = try routeKey(alloc, .codex, "openai/gpt-5.5");
+    defer alloc.free(codex);
+    const again = try routeKey(alloc, .gateway, "openai/gpt-5.5");
+    defer alloc.free(again);
+    try std.testing.expect(!std.mem.eql(u8, gateway, codex));
+    try std.testing.expectEqualStrings(gateway, again);
+    var longest: ProviderId = .{ .configured = .{ .len = configured_provider.max_id_bytes } };
+    @memset(&longest.configured.bytes, 'p');
+    const model: [durable_model.max_bytes]u8 = @splat('m');
+    const widest = try routeKey(alloc, longest, &model);
+    defer alloc.free(widest);
+    try std.testing.expectEqual(max_route_key_bytes, widest.len);
+}
 
 pub const ProviderId = union(enum) {
     gateway,
@@ -108,6 +159,24 @@ pub const ProviderSelection = struct {
     model: []const u8,
 };
 
+/// Whether fx has a model of its own for `provider` when nothing names one:
+/// AI Gateway's default and Google's. Codex, Grok, and custom connections
+/// need a model from the settings, a flag, or `FX_MODEL`.
+pub fn hasDefaultModel(provider: ProviderId) bool {
+    return switch (provider) {
+        .gateway, .google => true,
+        .codex, .grok, .configured => false,
+    };
+}
+
+/// The model of a selection whose provider has none: no setting names one
+/// and fx has none of its own (`hasDefaultModel`). A session saves it as its
+/// model (`session_codec.no_model`), and a run takes a real model for the
+/// provider in its place (`config_runtime.settingsModelFor`). It is a valid
+/// model id that no provider serves: spaces and parentheses keep it apart
+/// from every real one.
+pub const no_model: []const u8 = "(no model selected)";
+
 fn configured_with_name(value: []const u8) ProviderId {
     var result: ProviderId = .{ .configured = .{ .len = @intCast(value.len) } };
     @memcpy(result.configured.bytes[0..value.len], value);
@@ -145,6 +214,23 @@ pub fn parse_saved(value: std.json.Value) error{InvalidProviderBinding}!Provider
     _ = std.fmt.hexToBytes(&binding, encoded.string) catch return error.InvalidProviderBinding;
     provider.configured.binding = binding;
     return provider;
+}
+
+/// True when requests on `provider`'s route carry no credential of fx's
+/// because the host adds one at its fetch edge: every route but Gateway, in a
+/// host that manages provider routes. ACP's agent and its subagents read it.
+pub fn hostManagesRoute(provider: ProviderId, host_manages_provider_routes: bool) bool {
+    return host_manages_provider_routes and provider != .gateway;
+}
+
+test "a host that manages provider routes manages every route but Gateway" {
+    const configured = parse("local").?;
+    for ([_]ProviderId{ .codex, .grok, .google, configured }) |provider| {
+        try std.testing.expect(hostManagesRoute(provider, true));
+        try std.testing.expect(!hostManagesRoute(provider, false));
+    }
+    try std.testing.expect(!hostManagesRoute(.gateway, true));
+    try std.testing.expect(!hostManagesRoute(.gateway, false));
 }
 
 pub fn authorizesCredential(provider: ProviderId, source: ?types.CredentialSource) bool {
@@ -189,7 +275,7 @@ test "configured provider identity serializes its binding and rejects rebinding"
     try std.testing.expect(!unbound.same_authority(bound));
     var output: std.Io.Writer.Allocating = .init(alloc);
     defer output.deinit();
-    try std.json.Stringify.value(bound, .{}, &output.writer);
+    try text_utils.writeJsonCompact(bound, &output.writer);
     var decoded = try std.json.parseFromSlice(ProviderId, alloc, output.written(), .{});
     defer decoded.deinit();
     try std.testing.expectEqualStrings("local", decoded.value.label());

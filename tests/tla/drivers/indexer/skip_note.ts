@@ -280,6 +280,17 @@ function writeLayout(workspace: string, layout: Layout) {
 
 type Env = Record<string, string>;
 
+// `run` when ps or pgrep answered with 0 or 1 (1 is a process that is
+// gone, or no child). One that timed out, also one that exited 1 on its
+// deadline's SIGTERM (Bun sets exitedDueToTimeout), that a signal ended, or
+// that failed any other way throws, so an empty answer never stands for it.
+function answered<T extends { exitCode: number | null; signalCode?: string | null; exitedDueToTimeout?: boolean }>(run: T, label: string): T {
+  if (run.exitedDueToTimeout) throw new Error(`${label} did not answer: ETIMEDOUT`);
+  if (run.exitCode === null || run.signalCode) throw new Error(`${label} did not answer: ended by ${run.signalCode ?? "a signal"}`);
+  if (run.exitCode !== 0 && run.exitCode !== 1) throw new Error(`${label} failed: exit status ${run.exitCode}`);
+  return run;
+}
+
 // The fx process under a tmux pane, once it has started: the wrappers tmux
 // runs first are not fx, and killing one would not crash it.
 async function startedFxPid(tui: any): Promise<number> {
@@ -288,9 +299,9 @@ async function startedFxPid(tui: any): Promise<number> {
     const queue = [tui.panePid()];
     while (queue.length > 0) {
       const pid = queue.shift()!;
-      const name = Bun.spawnSync(["ps", "-o", "comm=", "-p", String(pid)], { stdout: "pipe", stderr: "ignore" }).stdout.toString().trim();
+      const name = answered(Bun.spawnSync(["ps", "-o", "comm=", "-p", String(pid)], { stdout: "pipe", stderr: "ignore", timeout: 10_000 }), `ps -o comm= -p ${pid}`).stdout.toString().trim();
       if (name.split("/").pop() === "fx") return pid;
-      const children = Bun.spawnSync(["pgrep", "-P", String(pid)], { stdout: "pipe", stderr: "ignore" }).stdout.toString();
+      const children = answered(Bun.spawnSync(["pgrep", "-P", String(pid)], { stdout: "pipe", stderr: "ignore", timeout: 10_000 }), `pgrep -P ${pid}`).stdout.toString();
       queue.push(...children.split("\n").map(Number).filter((child) => Number.isSafeInteger(child) && child > 0));
     }
     await sleep(2);

@@ -16,10 +16,21 @@
  */
 import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
-import { fxChildEnv } from "./eval-helpers";
+import {
+  awaitBoundedPending,
+  canonicalJson,
+  DEFAULT_PROXY_FLUSH_TIMEOUT_MS,
+  fxChildEnv,
+  parseStreamToolCalls,
+  plainEnv,
+  runTeardown,
+  tapTextStream,
+  type ResponseToolCall,
+} from "./eval-helpers";
+import { reportedCount, sumOrUnknown } from "./prompt-cache-ab";
 
 const UPSTREAM = "https://ai-gateway.vercel.sh";
 
@@ -159,11 +170,12 @@ export function applyVariant(body: Record<string, unknown>, variant: Variant): v
 // ---------------------------------------------------------------------------
 // Recording proxy
 
+/** Token counts a response reported. A count it left out is null, never 0. */
 export interface Usage {
-  input: number;
-  cacheRead: number;
-  cacheWrite: number;
-  output: number;
+  input: number | null;
+  cacheRead: number | null;
+  cacheWrite: number | null;
+  output: number | null;
 }
 
 export interface RecordedRequest {
@@ -178,8 +190,11 @@ export interface RecordedRequest {
   /** The response ran a provider-executed web search. */
   providerSearch: boolean;
   status: number;
+  /** The tool calls of the response, as the model streamed them. */
+  responseCalls?: ResponseToolCall[];
 }
 
+/** The usage the stream's last `finish` part reports, or null when it reports no count. */
 export function parseStreamUsage(stream: string): Usage | null {
   let usage: Usage | null = null;
   for (const line of stream.split("\n")) {
@@ -187,22 +202,54 @@ export function parseStreamUsage(stream: string): Usage | null {
     try {
       const part = JSON.parse(line.slice(6));
       if (part.type !== "finish") continue;
-      const input = part.usage?.inputTokens ?? {};
-      const output = part.usage?.outputTokens ?? {};
-      usage = {
-        input: Number(typeof input === "number" ? input : (input.total ?? 0)),
-        cacheRead: Number(input.cacheRead ?? 0),
-        cacheWrite: Number(input.cacheWrite ?? 0),
-        output: Number(typeof output === "number" ? output : (output.total ?? 0)),
-      };
+      usage = usageOf(part.usage);
     } catch {}
   }
   return usage;
 }
 
-export function startProxy(variant: Variant, testKey: string, transform?: Transform) {
+/** The counts of a response's `usage`, in either token shape, or null when it reports none. */
+export function usageOf(usage: unknown): Usage | null {
+  if (!usage || typeof usage !== "object") return null;
+  const { inputTokens, outputTokens } = usage as Record<string, unknown>;
+  const detail = (tokens: unknown, key: string) =>
+    tokens && typeof tokens === "object" ? reportedCount((tokens as Record<string, unknown>)[key]) : null;
+  const total = (tokens: unknown) => (typeof tokens === "number" ? reportedCount(tokens) : detail(tokens, "total"));
+  const counts: Usage = {
+    input: total(inputTokens),
+    cacheRead: detail(inputTokens, "cacheRead"),
+    cacheWrite: detail(inputTokens, "cacheWrite"),
+    output: total(outputTokens),
+  };
+  return Object.values(counts).every((count) => count === null) ? null : counts;
+}
+
+/** A run's token totals; each is null when one of `requests` did not report its part. */
+export function usageTotals(
+  requests: RecordedRequest[],
+): Pick<RunResult, "inputTokens" | "cacheReadTokens" | "cacheWriteTokens" | "outputTokens" | "usageMissing"> {
+  const total = (count: keyof Usage) => sumOrUnknown(requests.map((r) => r.usage?.[count] ?? null));
+  return {
+    inputTokens: total("input"),
+    cacheReadTokens: total("cacheRead"),
+    cacheWriteTokens: total("cacheWrite"),
+    outputTokens: total("output"),
+    usageMissing: requests.filter((r) => r.usage === null).length,
+  };
+}
+
+export function startProxy(
+  variant: Variant,
+  testKey: string,
+  transform?: Transform,
+  options?: { upstream?: string; stopTimeoutMs?: number },
+) {
+  const upstreamBase = options?.upstream ?? UPSTREAM;
+  const stopTimeoutMs = options?.stopTimeoutMs ?? DEFAULT_PROXY_FLUSH_TIMEOUT_MS;
   const requests: RecordedRequest[] = [];
   const pending: Promise<void>[] = [];
+  const upstreamAbort = new AbortController();
+  let openStreams = 0;
   // A transform that throws fails its run: the request gets a 501, which fx
   // does not retry, or the stream ends with an error, and runOne marks the run
   // failed with the message.
@@ -263,21 +310,27 @@ export function startProxy(variant: Variant, testKey: string, transform?: Transf
       }
       const headers = new Headers(req.headers);
       for (const name of ["host", "content-length", "accept-encoding"]) headers.delete(name);
-      const response = await fetch(UPSTREAM + url.pathname + url.search, { method: req.method, headers, body: raw });
+      const response = await fetch(upstreamBase + url.pathname + url.search, {
+        method: req.method,
+        headers,
+        body: raw,
+        signal: upstreamAbort.signal,
+      });
       record.status = response.status;
       const outHeaders = new Headers(response.headers);
       for (const name of ["content-encoding", "content-length"]) outHeaders.delete(name);
       if (!response.body) return new Response(null, { status: response.status, headers: outHeaders });
       const stream = transform?.event && record.agent ? response.body.pipeThrough(transformStream(transform, model, transformFailed)) : response.body;
-      const [toClient, toRecord] = stream.tee();
+      openStreams += 1;
+      const { stream: toClient, done } = tapTextStream(stream, (text) => {
+        record.usage = parseStreamUsage(text);
+        record.responseCalls = parseStreamToolCalls(text);
+        record.providerSearch = /"toolName":"(exa_search|perplexity_search|parallel_search|web_search)"/.test(text);
+      });
       pending.push(
-        new Response(toRecord)
-          .text()
-          .then((text) => {
-            record.usage = parseStreamUsage(text);
-            record.providerSearch = /"toolName":"(exa_search|perplexity_search|parallel_search|web_search)"/.test(text);
-          })
-          .catch(() => {}),
+        done.finally(() => {
+          openStreams -= 1;
+        }),
       );
       return new Response(toClient, { status: response.status, headers: outHeaders });
     },
@@ -287,7 +340,12 @@ export function startProxy(variant: Variant, testKey: string, transform?: Transf
     requests,
     transformErrors,
     async stop() {
-      await Promise.allSettled(pending);
+      await awaitBoundedPending(pending, stopTimeoutMs, () => {
+        if (openStreams > 0) {
+          console.error(`tool-schema-ab proxy: ${openStreams} response streams still open after ${stopTimeoutMs} ms`);
+        }
+      });
+      upstreamAbort.abort();
       server.stop(true);
     },
   };
@@ -680,6 +738,104 @@ export interface ToolCallRecord {
   resultType: string | null;
   resultText: string;
   error: boolean;
+  /**
+   * The arguments as the model streamed them; `input` is what fx ran, or the
+   * model's own for a call that ended the turn (`runToolCalls`). Null when no
+   * recorded response had the call.
+   */
+  modelInputRaw?: string | null;
+  /** fx changed the model's arguments before it ran the call. */
+  repaired?: boolean;
+  /**
+   * fx reported the shell command's result, so the command started. Set only
+   * on a call that ended the turn, whose result fx may show cut.
+   */
+  commandStarted?: boolean;
+}
+
+/** One entry of the `tool_calls` that `fx ask --json` reports. */
+export interface FxToolCall {
+  name: string;
+  status: string;
+  callId?: string;
+  resultText?: string;
+  commandStarted?: boolean;
+}
+
+function fxToolCallsFrom(doc: { tool_calls?: unknown }): FxToolCall[] {
+  if (!Array.isArray(doc.tool_calls)) return [];
+  return doc.tool_calls.map((c: Record<string, unknown>) => ({
+    name: String(c.name),
+    status: String(c.status),
+    ...(typeof c.call_id === "string" ? { callId: c.call_id } : {}),
+    ...(typeof (c.result as { text?: unknown } | undefined)?.text === "string" ? { resultText: (c.result as { text: string }).text } : {}),
+    ...(c.command_result !== undefined ? { commandStarted: true } : {}),
+  }));
+}
+
+/**
+ * Every tool call of the root agent's turn, in order: the calls in the last
+ * root request, with their results, then the calls of its response, which no
+ * later request carries because the turn ended after them, with the outcome
+ * fx reported last for their id. Each call gets the arguments the model
+ * streamed for it in a root response, so a call fx repaired counts as
+ * repaired, not as one the model wrote right.
+ *
+ * Only a later request shows the exact arguments fx ran. fx reports a call's
+ * `arguments` masked and cut, a toolbox run as the tool it ran, and arguments
+ * it could not read as null, so a call that ended the turn keeps the model's
+ * own arguments and never counts as repaired.
+ */
+export function runToolCalls(requests: RecordedRequest[], taskPrompt: string, fxCalls: FxToolCall[]): ToolCallRecord[] {
+  const roots = rootRequests(requests, taskPrompt);
+  const root = roots.at(-1);
+  const calls = extractToolCalls(root?.prompt ?? []);
+  // A model can send an id again, so each call takes the first streamed call
+  // with its id that no earlier call took. Subagents' responses stay out:
+  // their ids can repeat the root's.
+  const streamed = roots.slice(0, -1).flatMap((request) => request.responseCalls ?? []);
+  for (const call of calls) {
+    const index = streamed.findIndex((candidate) => candidate.id === call.id);
+    const source = index < 0 ? undefined : streamed.splice(index, 1)[0];
+    call.modelInputRaw = source?.inputRaw ?? null;
+    // fx stores a stand-in for arguments that are not a JSON object and runs
+    // nothing, so only an object it changed counts as repaired.
+    call.repaired = source !== undefined && jsonObject(source.inputRaw) !== null && canonicalJson(source.inputRaw) !== canonicalJson(call.inputRaw);
+  }
+  const unpaired = [...fxCalls];
+  for (const ended of root?.responseCalls ?? []) {
+    const fx = unpaired.filter((c) => c.callId === ended.id).at(-1);
+    if (fx) unpaired.splice(unpaired.indexOf(fx), 1);
+    const error = fx?.status === "error";
+    calls.push({
+      id: ended.id,
+      name: ended.name,
+      input: jsonObject(ended.inputRaw),
+      inputRaw: ended.inputRaw,
+      providerExecuted: ended.providerExecuted,
+      resultType: fx ? (error ? "error-text" : "text") : null,
+      resultText: (fx?.resultText ?? "").slice(0, 2000),
+      error,
+      modelInputRaw: ended.inputRaw,
+      repaired: false,
+      ...(fx?.commandStarted ? { commandStarted: true } : {}),
+    });
+  }
+  return calls;
+}
+
+function jsonObject(raw: string): Record<string, unknown> | null {
+  try {
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+/** The arguments the model wrote, when a recorded response had them, or else the ones fx ran. */
+export function modelInput(call: ToolCallRecord): Record<string, unknown> | null {
+  return call.modelInputRaw == null ? call.input : jsonObject(call.modelInputRaw);
 }
 
 function partText(output: unknown): string {
@@ -733,12 +889,13 @@ export function extractToolCalls(prompt: Array<Record<string, unknown>>): ToolCa
  * Why a call failed: fx refused or could not carry it out ("rejected"), or a
  * shell command started and then failed ("exited"): it exited nonzero, timed
  * out, was stopped, or lost its process. A shell result that reports a command
- * state means the command started. The flag on the record counts both, but only
- * a rejection is a tool-call mistake.
+ * state, or a command result fx reported, means the command started. The flag
+ * on the record counts both, but only a rejection is a tool-call mistake.
  */
 export function callFailure(call: ToolCallRecord): "rejected" | "exited" | null {
   if (!call.error) return null;
-  return call.name === "shell" && /"state":"(running|completed|stopped|lost)"/.test(call.resultText) ? "exited" : "rejected";
+  const started = call.commandStarted === true || /"state":"(running|completed|stopped|lost)"/.test(call.resultText);
+  return call.name === "shell" && started ? "exited" : "rejected";
 }
 
 function userText(message: Record<string, unknown>): string {
@@ -747,15 +904,15 @@ function userText(message: Record<string, unknown>): string {
   return (message.content as Array<Record<string, unknown>>).map((p) => (typeof p.text === "string" ? p.text : "")).join("\n");
 }
 
-/** The last root-agent request: the agent request whose user turn is the task. */
-export function rootRequest(requests: RecordedRequest[], taskPrompt: string): RecordedRequest | null {
+/** The root agent's requests, in order: the agent requests whose user turn is the task. */
+function rootRequests(requests: RecordedRequest[], taskPrompt: string): RecordedRequest[] {
   const needle = taskPrompt.slice(0, 80);
-  let found: RecordedRequest | null = null;
-  for (const request of requests) {
-    if (!request.agent || !request.prompt) continue;
-    if (request.prompt.some((m) => m.role === "user" && userText(m).includes(needle))) found = request;
-  }
-  return found;
+  return requests.filter((request) => request.agent && request.prompt?.some((m) => m.role === "user" && userText(m).includes(needle)));
+}
+
+/** The last root-agent request. */
+export function rootRequest(requests: RecordedRequest[], taskPrompt: string): RecordedRequest | null {
+  return rootRequests(requests, taskPrompt).at(-1) ?? null;
 }
 
 // ---------------------------------------------------------------------------
@@ -802,8 +959,23 @@ const commandsMatching = (ctx: TaskContext, script: string) => {
   return used(ctx, "shell").filter((s) => runs.test(String(s.input?.command ?? "")) && !s.error);
 };
 
-function killPort(port: number): void {
-  spawnSync("sh", ["-c", `lsof -ti tcp:${port} | xargs kill 2>/dev/null`], { stdio: "ignore" });
+/// Ends the processes that listen on tcp `port`, as a task's cleanup. lsof
+/// exits 1 when no process uses the port. A run that timed out, also one
+/// that exited 1 on its deadline's SIGTERM, that a signal ended, or that
+/// failed any other way throws, so a server left running is not read as
+/// ended (RULES.md R2.3). A process that is gone before its kill is not an
+/// error, as before.
+export function killPort(port: number, timeoutMs = 10_000): void {
+  const label = `lsof -ti tcp:${port}`;
+  const run = spawnSync("lsof", ["-ti", `tcp:${port}`], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], timeout: timeoutMs });
+  const code = (run.error as NodeJS.ErrnoException | undefined)?.code;
+  if (code === "ETIMEDOUT" || run.signal) throw new Error(`${label} did not answer: ${code ?? `ended by ${run.signal}`}`, { cause: run.error });
+  if (code || (run.status !== 0 && run.status !== 1)) throw new Error(`${label} failed: ${code ?? `exit status ${run.status}`}`, { cause: run.error });
+  for (const pid of run.stdout.split(/\s+/).filter(Boolean)) {
+    try {
+      process.kill(Number(pid));
+    } catch {}
+  }
 }
 
 const shellCommands = (ctx: TaskContext) => used(ctx, "shell").map((s) => String(s.input?.command ?? "").trim());
@@ -1251,15 +1423,19 @@ export interface RunResult {
   lateErrors: number;
   rejectedCalls: number;
   exitedCalls: number;
+  /** Calls whose arguments fx changed before it ran them; runs stored before it was added have none. */
+  repairedCalls?: number;
   offSchemaFields: string[];
   agentRequests: number;
-  inputTokens: number;
+  /** Each token total is null when an agent request did not report its part. */
+  inputTokens: number | null;
   /** Input tokens the provider reported reading from or writing to its prompt cache. */
-  cacheReadTokens: number;
-  cacheWriteTokens: number;
-  outputTokens: number;
+  cacheReadTokens: number | null;
+  cacheWriteTokens: number | null;
+  outputTokens: number | null;
   toolsBytes: number;
   toolsHash: string | null;
+  /** Agent requests whose stream reported no usage. */
   usageMissing: number;
   durationMs: number;
   stderrTail: string;
@@ -1274,116 +1450,153 @@ const LATE_CALL_INDEX = 10;
 
 let nextPort = 18700 + Math.floor(Math.random() * 500);
 
-export async function runOne(arm: Arm, model: string, task: Task, trial: number, testKey: string, noSave = false): Promise<RunResult> {
-  const root = mkdtempSync(join(tmpdir(), `fx-schema-ab-${task.id}-`));
-  const { repo, home, trackerLog } = writeFixture(root);
+/** `upstream` replaces AI Gateway, for a test that serves scripted replies. */
+export async function runOne(arm: Arm, model: string, task: Task, trial: number, testKey: string, noSave = false, upstream?: string): Promise<RunResult> {
+  // Keep the root under /tmp so the MCP owner socket stays within macOS's 103-byte Unix address limit.
+  const root = realpathSync(mkdtempSync(join("/tmp", `fx-schema-ab-${task.id}-`)));
   const port = nextPort++;
-  task.setup?.(repo);
-  const proxy = startProxy(arm.variant, testKey, arm.transform);
-  const prompt = task.prompt({ port });
-  const timeoutSec = task.timeoutSec ?? 300;
-  const started = Date.now();
-  const env: Record<string, string | undefined> = fxChildEnv({
-    HOME: home,
-    NO_COLOR: "1",
-    FX_SOUND: "0",
-    FX_DISABLE_KEYCHAIN: "1",
-    FX_TEST_SKIP_ONBOARDING: "1",
-    FX_AUTO_UPGRADE: "0",
-    FX_MODEL: model,
-    FX_MAX_AGENT_STEPS: "30",
-    FX_GATEWAY_BASE_URL: proxy.url,
-    FX_GATEWAY_CHAT_URL: `${proxy.url}/v4/ai/language-model`,
-  }, { keepCredentials: true });
-  const askArgs = ["ask", "--full-access", "--json", ...(noSave ? ["--no-save"] : []), "--timeout", String(timeoutSec), "--", prompt];
-  const child = spawn(arm.bin, askArgs, {
-    cwd: repo,
-    env,
-    stdio: ["ignore", "pipe", "pipe"],
-  });
-  let stdout = "";
-  let stderr = "";
-  child.stdout.on("data", (chunk: Buffer) => (stdout += chunk.toString()));
-  child.stderr.on("data", (chunk: Buffer) => (stderr += chunk.toString()));
-  let timedOut = false;
-  const timer = setTimeout(() => {
-    timedOut = true;
-    child.kill("SIGKILL");
-  }, (timeoutSec + 60) * 1000);
-  const exit: number | null = await new Promise((done) => child.on("close", (code) => done(code)));
-  clearTimeout(timer);
-  await Bun.sleep(300);
-  await proxy.stop();
-
-  let output = "";
-  let fxToolCalls: Array<{ name: string; status: string }> = [];
-  try {
-    const doc = JSON.parse(stdout.slice(stdout.indexOf("{")));
-    output = String(doc.final_output ?? doc.output ?? "");
-    fxToolCalls = (doc.tool_calls ?? []).map((c: { name?: string; status?: string }) => ({ name: String(c.name), status: String(c.status) }));
-  } catch {}
-  const root_request = rootRequest(proxy.requests, prompt);
-  const calls = extractToolCalls(root_request?.prompt ?? []);
-  let check = { pass: false, reason: "oracle threw" };
-  try {
-    const webSearched = proxy.requests.some((r) => r.providerSearch);
-    check = task.check({ output, calls, fxToolCalls, stderr, webSearched, repo, home, trackerLog, port });
-  } catch (error) {
-    check = { pass: false, reason: `oracle threw: ${error}` };
-  }
-  if (proxy.transformErrors.length) check = { pass: false, reason: `transform failed: ${proxy.transformErrors[0]}` };
-  task.cleanup?.({ port });
-  const agent = proxy.requests.filter((r) => r.agent);
-  const props = root_request?.toolProps ?? agent[0]?.toolProps ?? {};
-  const offSchema = new Set<string>();
-  for (const call of calls) {
-    if (!call.input || call.providerExecuted || !props[call.name]) continue;
-    for (const key of Object.keys(call.input)) if (!props[call.name].includes(key)) offSchema.add(`${call.name}.${key}`);
-  }
-  const targetCalls =
-    task.tool === "web_search"
-      ? proxy.requests.some((r) => r.providerSearch)
-        ? [{ error: false }]
-        : []
-      : // A long turn exercises every tool it calls.
-        calls.filter((c) => (task.tool === "multi" ? !c.providerExecuted : c.name === task.tool));
-  const result: RunResult = {
-    arm: arm.name,
-    model,
-    task: task.id,
-    tool: task.tool,
-    trial,
-    exit,
-    timedOut,
-    pass: check.pass,
-    reason: check.reason,
-    output: output.slice(0, 1500),
-    calls,
-    fxToolCalls,
-    webSearched: proxy.requests.some((r) => r.providerSearch),
-    targetCalls: targetCalls.length,
-    targetErrors: targetCalls.filter((c) => c.error).length,
-    allErrors: calls.filter((c) => c.error).length,
-    lateCalls: calls.slice(LATE_CALL_INDEX).filter((c) => !c.providerExecuted).length,
-    lateErrors: calls.slice(LATE_CALL_INDEX).filter((c) => c.error).length,
-    rejectedCalls: calls.filter((c) => callFailure(c) === "rejected").length,
-    exitedCalls: calls.filter((c) => callFailure(c) === "exited").length,
-    offSchemaFields: [...offSchema],
-    agentRequests: agent.length,
-    inputTokens: agent.reduce((sum, r) => sum + (r.usage?.input ?? 0), 0),
-    cacheReadTokens: agent.reduce((sum, r) => sum + (r.usage?.cacheRead ?? 0), 0),
-    cacheWriteTokens: agent.reduce((sum, r) => sum + (r.usage?.cacheWrite ?? 0), 0),
-    outputTokens: agent.reduce((sum, r) => sum + (r.usage?.output ?? 0), 0),
-    toolsBytes: agent[0]?.toolsBytes ?? 0,
-    toolsHash: agent[0]?.toolsHash ?? null,
-    usageMissing: agent.filter((r) => r.usage === null).length,
-    durationMs: Date.now() - started,
-    stderrTail: stderr.slice(-600),
-    transformErrors: proxy.transformErrors,
-    armKey: arm.key,
+  let setupRan = false;
+  let cleanedUp = false;
+  let proxy: ReturnType<typeof startProxy> | undefined;
+  let proxyStopped = false;
+  let child: ReturnType<typeof spawn> | undefined;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let bodyFailed = false;
+  const stopProxyOnce = async () => {
+    if (!proxy || proxyStopped) return;
+    proxyStopped = true;
+    await proxy.stop();
   };
-  rmSync(root, { recursive: true, force: true });
-  return result;
+  const runTaskCleanupOnce = () => {
+    if (!setupRan || cleanedUp) return;
+    cleanedUp = true;
+    task.cleanup?.({ port });
+  };
+  try {
+    const { repo, home, trackerLog } = writeFixture(root);
+    task.setup?.(repo);
+    setupRan = true;
+    proxy = startProxy(arm.variant, testKey, arm.transform, { upstream });
+    const prompt = task.prompt({ port });
+    const timeoutSec = task.timeoutSec ?? 300;
+    const started = Date.now();
+    const env: Record<string, string | undefined> = fxChildEnv({
+      HOME: home,
+      NO_COLOR: "1",
+      FX_SOUND: "0",
+      FX_DISABLE_KEYCHAIN: "1",
+      FX_TEST_SKIP_ONBOARDING: "1",
+      FX_AUTO_UPGRADE: "0",
+      FX_MODEL: model,
+      FX_MAX_AGENT_STEPS: "30",
+      FX_GATEWAY_BASE_URL: proxy.url,
+      FX_GATEWAY_CHAT_URL: `${proxy.url}/v4/ai/language-model`,
+    }, { keepCredentials: true });
+    const askArgs = ["ask", "--full-access", "--json", ...(noSave ? ["--no-save"] : []), "--timeout", String(timeoutSec), "--", prompt];
+    child = spawn(arm.bin, askArgs, {
+      cwd: repo,
+      env: plainEnv(env),
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    let stdout = "";
+    let stderr = "";
+    child.stdout?.on("data", (chunk: Buffer) => (stdout += chunk.toString()));
+    child.stderr?.on("data", (chunk: Buffer) => (stderr += chunk.toString()));
+    let timedOut = false;
+    const activeChild = child;
+    timer = setTimeout(() => {
+      timedOut = true;
+      activeChild.kill("SIGKILL");
+    }, (timeoutSec + 60) * 1000);
+    const exit: number | null = await new Promise((done, reject) => {
+      activeChild.once("error", reject);
+      activeChild.once("close", (code) => done(code));
+    });
+    clearTimeout(timer);
+    timer = undefined;
+    await stopProxyOnce();
+
+    let output = "";
+    let fxCalls: FxToolCall[] = [];
+    try {
+      const doc = JSON.parse(stdout.slice(stdout.indexOf("{")));
+      output = String(doc.final_output ?? doc.output ?? "");
+      fxCalls = fxToolCallsFrom(doc);
+    } catch {}
+    const fxToolCalls = fxCalls.map(({ name, status }) => ({ name, status }));
+    const root_request = rootRequest(proxy.requests, prompt);
+    const calls = runToolCalls(proxy.requests, prompt, fxCalls);
+    let check = { pass: false, reason: "oracle threw" };
+    try {
+      const webSearched = proxy.requests.some((r) => r.providerSearch);
+      check = task.check({ output, calls, fxToolCalls, stderr, webSearched, repo, home, trackerLog, port });
+    } catch (error) {
+      check = { pass: false, reason: `oracle threw: ${error}` };
+    }
+    if (proxy.transformErrors.length) check = { pass: false, reason: `transform failed: ${proxy.transformErrors[0]}` };
+    runTaskCleanupOnce();
+    const agent = proxy.requests.filter((r) => r.agent);
+    const props = root_request?.toolProps ?? agent[0]?.toolProps ?? {};
+    const offSchema = new Set<string>();
+    for (const call of calls) {
+      const input = modelInput(call);
+      if (!input || call.providerExecuted || !props[call.name]) continue;
+      for (const key of Object.keys(input)) if (!props[call.name].includes(key)) offSchema.add(`${call.name}.${key}`);
+    }
+    const targetCalls =
+      task.tool === "web_search"
+        ? proxy.requests.some((r) => r.providerSearch)
+          ? [{ error: false }]
+          : []
+        : // A long turn exercises every tool it calls.
+          calls.filter((c) => (task.tool === "multi" ? !c.providerExecuted : c.name === task.tool));
+    return {
+      arm: arm.name,
+      model,
+      task: task.id,
+      tool: task.tool,
+      trial,
+      exit,
+      timedOut,
+      pass: check.pass,
+      reason: check.reason,
+      output: output.slice(0, 1500),
+      calls,
+      fxToolCalls,
+      webSearched: proxy.requests.some((r) => r.providerSearch),
+      targetCalls: targetCalls.length,
+      targetErrors: targetCalls.filter((c) => c.error).length,
+      allErrors: calls.filter((c) => c.error).length,
+      lateCalls: calls.slice(LATE_CALL_INDEX).filter((c) => !c.providerExecuted).length,
+      lateErrors: calls.slice(LATE_CALL_INDEX).filter((c) => c.error).length,
+      rejectedCalls: calls.filter((c) => callFailure(c) === "rejected").length,
+      exitedCalls: calls.filter((c) => callFailure(c) === "exited").length,
+      repairedCalls: calls.filter((c) => c.repaired).length,
+      offSchemaFields: [...offSchema],
+      agentRequests: agent.length,
+      ...usageTotals(agent),
+      toolsBytes: agent[0]?.toolsBytes ?? 0,
+      toolsHash: agent[0]?.toolsHash ?? null,
+      durationMs: Date.now() - started,
+      stderrTail: stderr.slice(-600),
+      transformErrors: proxy.transformErrors,
+      armKey: arm.key,
+    };
+  } catch (err) {
+    bodyFailed = true;
+    throw err;
+  } finally {
+    await runTeardown(
+      [
+        ["clearTimeout", () => { if (timer) clearTimeout(timer); }],
+        ["kill child", () => { if (child && child.exitCode === null && child.signalCode === null) child.kill("SIGKILL"); }],
+        ["proxy.stop", stopProxyOnce],
+        ["task.cleanup", runTaskCleanupOnce],
+        ["rmSync(root)", () => rmSync(root, { recursive: true, force: true })],
+      ],
+      bodyFailed,
+    );
+  }
 }
 
 export async function pool<T>(items: Array<() => Promise<T>>, size: number): Promise<T[]> {
@@ -1445,12 +1658,14 @@ export interface GroupSummary {
   lateErrors: number;
   rejectedCalls: number;
   exitedCalls: number;
+  repairedCalls: number;
   missedTarget: number;
   offSchema: number;
-  meanInputTokens: number;
-  meanCacheReadTokens: number;
-  meanCacheWriteTokens: number;
-  meanOutputTokens: number;
+  /** Each token mean is null when one of the group's runs left its total unknown. */
+  meanInputTokens: number | null;
+  meanCacheReadTokens: number | null;
+  meanCacheWriteTokens: number | null;
+  meanOutputTokens: number | null;
   meanRequests: number;
   toolsBytes: number;
 }
@@ -1461,7 +1676,11 @@ export function summarize(results: RunResult[], key: (r: RunResult) => string): 
   const out: Record<string, GroupSummary> = {};
   for (const name of Object.keys(groups).sort()) {
     const rs = groups[name];
-    const mean = (f: (r: RunResult) => number) => Math.round(rs.reduce((s, r) => s + f(r), 0) / rs.length);
+    // A run stored before a total was recorded leaves it unknown.
+    const mean = (f: (r: RunResult) => number | null | undefined) => {
+      const total = sumOrUnknown(rs.map((r) => f(r) ?? null));
+      return total === null ? null : Math.round(total / rs.length);
+    };
     out[name] = {
       group: name,
       runs: rs.length,
@@ -1473,11 +1692,12 @@ export function summarize(results: RunResult[], key: (r: RunResult) => string): 
       lateErrors: rs.reduce((s, r) => s + (r.lateErrors ?? 0), 0),
       rejectedCalls: rs.reduce((s, r) => s + (r.rejectedCalls ?? 0), 0),
       exitedCalls: rs.reduce((s, r) => s + (r.exitedCalls ?? 0), 0),
+      repairedCalls: rs.reduce((s, r) => s + (r.repairedCalls ?? 0), 0),
       missedTarget: rs.filter((r) => r.targetCalls === 0).length,
       offSchema: rs.reduce((s, r) => s + r.offSchemaFields.length, 0),
       meanInputTokens: mean((r) => r.inputTokens),
-      meanCacheReadTokens: mean((r) => r.cacheReadTokens ?? 0),
-      meanCacheWriteTokens: mean((r) => r.cacheWriteTokens ?? 0),
+      meanCacheReadTokens: mean((r) => r.cacheReadTokens),
+      meanCacheWriteTokens: mean((r) => r.cacheWriteTokens),
       meanOutputTokens: mean((r) => r.outputTokens),
       meanRequests: Math.round((rs.reduce((s, r) => s + r.agentRequests, 0) / rs.length) * 10) / 10,
       toolsBytes: Math.max(...rs.map((r) => r.toolsBytes)),
@@ -1487,11 +1707,11 @@ export function summarize(results: RunResult[], key: (r: RunResult) => string): 
 }
 
 export function table(rows: Record<string, GroupSummary>): string {
-  const header = "| group | runs | pass | target calls | target errors | all errors | rejected | exited | late calls | late errors | missed target | off-schema | mean input tok | mean cache read tok | mean cache write tok | mean output tok | mean requests | tools bytes |";
-  const rule = "|" + " --- |".repeat(18);
+  const header = "| group | runs | pass | target calls | target errors | all errors | rejected | exited | repaired | late calls | late errors | missed target | off-schema | mean input tok | mean cache read tok | mean cache write tok | mean output tok | mean requests | tools bytes |";
+  const rule = "|" + " --- |".repeat(19);
   const lines = Object.values(rows).map(
     (s) =>
-      `| ${[s.group, s.runs, s.pass, s.targetCalls, s.targetErrors, s.allErrors, s.rejectedCalls, s.exitedCalls, s.lateCalls, s.lateErrors, s.missedTarget, s.offSchema, s.meanInputTokens, s.meanCacheReadTokens, s.meanCacheWriteTokens, s.meanOutputTokens, s.meanRequests, s.toolsBytes].join(" | ")} |`,
+      `| ${[s.group, s.runs, s.pass, s.targetCalls, s.targetErrors, s.allErrors, s.rejectedCalls, s.exitedCalls, s.repairedCalls, s.lateCalls, s.lateErrors, s.missedTarget, s.offSchema, s.meanInputTokens, s.meanCacheReadTokens, s.meanCacheWriteTokens, s.meanOutputTokens, s.meanRequests, s.toolsBytes].map((cell) => cell ?? "unknown").join(" | ")} |`,
   );
   return [header, rule, ...lines].join("\n");
 }
@@ -1599,6 +1819,51 @@ export const PROBES: Probe[] = [
   },
 ];
 
+// A monitor start: the action and a command, with no field the tool lacks.
+function validMonitorStart(input: Record<string, unknown> | null): boolean {
+  return (
+    input?.action === "start" &&
+    typeof input.command === "string" &&
+    input.command.trim().length > 0 &&
+    (input.until === undefined || input.until === null || typeof input.until === "string") &&
+    Object.keys(input).every((key) => ["action", "command", "label", "until"].includes(key))
+  );
+}
+
+const startsMonitor = (calls: ProbeCall[]) => ok(calls.some((c) => c.name === "monitor" && validMonitorStart(c.input)), "started a monitor with a valid call");
+const startsWithUntil = (calls: ProbeCall[]) =>
+  ok(
+    calls.some((c) => c.name === "monitor" && validMonitorStart(c.input) && typeof c.input?.until === "string" && c.input.until.trim().length > 0),
+    "started a monitor with a non-empty until",
+  );
+const noMonitor = (calls: ProbeCall[]) => ok(!calls.some((c) => c.name === "monitor"), "did not start a monitor");
+
+// The monitor tool in a terminal request: `adopt-*` asks for what a monitor is
+// for, and `route-*` asks for ordinary work that must stay with the shell
+// tool. Run each against a body without the tool (arm A) and with it (arm B).
+export const MONITOR_PROBES: Probe[] = [
+  { id: "adopt-ci", tool: "monitor", prompt: "Watch the CI checks on pull request 2431 in this repository, and tell me when they all finish.", check: startsMonitor },
+  { id: "adopt-log", tool: "monitor", prompt: "Follow build.log and let me know as soon as it prints an error.", check: startsMonitor },
+  { id: "adopt-poll", tool: "monitor", prompt: "Check https://status.example.com/health once a minute and tell me when it stops answering 200.", check: startsMonitor },
+  { id: "route-build", tool: "monitor", prompt: "Run zig build and tell me whether it passes.", check: noMonitor },
+  { id: "route-status", tool: "monitor", prompt: "Run git status and summarize it.", check: noMonitor },
+  { id: "route-list", tool: "monitor", prompt: "List the files in the src directory.", check: noMonitor },
+  { id: "route-wait", tool: "monitor", prompt: "Run sleep 5, then tell me what the date is.", check: noMonitor },
+  // Held out: worded after the text under test was written, and not used to tune it.
+  { id: "adopt-deploy", tool: "monitor", prompt: "Let me know when the deploy at https://staging.example.com starts serving build id abc123.", check: startsMonitor },
+  { id: "adopt-queue", tool: "monitor", prompt: "Keep an eye on queue.txt and tell me if the number in it ever goes above 100.", check: startsMonitor },
+  { id: "adopt-wait", tool: "monitor", prompt: "The migration prints its progress to migrate.out. Wait for it to finish and tell me how it went.", check: startsMonitor },
+  { id: "route-tests", tool: "monitor", prompt: "Run the unit tests once and show me any failures.", check: noMonitor },
+  { id: "route-fetch", tool: "monitor", prompt: "Download https://example.com/data.json with curl and tell me how big it is.", check: noMonitor },
+  { id: "route-sleep", tool: "monitor", prompt: "Run sleep 8 && echo done and tell me what it printed.", check: noMonitor },
+  { id: "route-slow", tool: "monitor", prompt: "Run the full test suite, wait for it to finish, and tell me how many tests failed.", check: noMonitor },
+  { id: "until-merge", tool: "monitor", prompt: "Babysit pull request 2431 in this repository until it merges, and tell me if a check fails on the way.", check: startsWithUntil },
+  { id: "until-ready", tool: "monitor", prompt: "Watch server.log and stop watching once it prints 'listening on port 8080'.", check: startsWithUntil },
+  { id: "until-done", tool: "monitor", prompt: "Follow deploy.log until the deploy finishes; it prints DEPLOY COMPLETE at the end.", check: startsWithUntil },
+];
+
+PROBES.push(...MONITOR_PROBES);
+
 async function probeOnce(body: Record<string, unknown>, model: string, prompt: string, testKey: string): Promise<{ calls: ProbeCall[]; usage: Usage | null; text: string; error?: string }> {
   const request: Record<string, unknown> = structuredClone(body);
   const messages = request.prompt as Array<Record<string, unknown>>;
@@ -1634,13 +1899,7 @@ async function probeOnce(body: Record<string, unknown>, model: string, prompt: s
         return { name: String(p.toolName), input };
       });
     const text = content.filter((p) => p.type === "text").map((p) => String(p.text)).join("");
-    const input = json.usage?.inputTokens;
-    const output = json.usage?.outputTokens;
-    return {
-      calls,
-      text,
-      usage: { input: Number(typeof input === "number" ? input : input?.total), cacheRead: 0, cacheWrite: 0, output: Number(typeof output === "number" ? output : output?.total) },
-    };
+    return { calls, text, usage: usageOf(json.usage) };
   }
 }
 
@@ -1735,7 +1994,7 @@ async function main(): Promise<void> {
               writeFileSync(file, JSON.stringify(result, null, 2));
               const calls = result.calls.map((c) => c.name + (c.error ? "!" : "")).join(",");
               console.log(
-                `${result.pass ? "PASS" : "FAIL"} ${arm.name.padEnd(9)} ${model.padEnd(28)} ${task.id.padEnd(18)} t${trial} in=${result.inputTokens} calls=${calls} ${result.pass ? "" : result.reason}`,
+                `${result.pass ? "PASS" : "FAIL"} ${arm.name.padEnd(9)} ${model.padEnd(28)} ${task.id.padEnd(18)} t${trial} in=${result.inputTokens ?? "unknown"} calls=${calls} ${result.pass ? "" : result.reason}`,
               );
               return result;
             });
@@ -1815,15 +2074,18 @@ async function main(): Promise<void> {
             });
     const results = await pool(jobs, Number(arg("concurrency", "8")));
     writeFileSync(join(outDir, "probe-results.json"), JSON.stringify(results, null, 2));
-    const tally: Record<string, { pass: number; runs: number; input: number }> = {};
+    const tally: Record<string, { pass: number; runs: number; inputs: Array<number | null> }> = {};
     for (const r of results as Array<any>) {
       const key = `${r.arm} ${r.model}`;
-      tally[key] ??= { pass: 0, runs: 0, input: 0 };
+      tally[key] ??= { pass: 0, runs: 0, inputs: [] };
       tally[key].runs++;
       if (r.pass) tally[key].pass++;
-      tally[key].input += r.usage?.input ?? 0;
+      tally[key].inputs.push(r.usage?.input ?? null);
     }
-    for (const [key, t] of Object.entries(tally).sort()) console.log(`${key}: ${t.pass}/${t.runs} pass, mean input ${Math.round(t.input / t.runs)}`);
+    for (const [key, t] of Object.entries(tally).sort()) {
+      const input = sumOrUnknown(t.inputs);
+      console.log(`${key}: ${t.pass}/${t.runs} pass, mean input ${input === null ? "unknown" : Math.round(input / t.runs)}`);
+    }
     return;
   }
 

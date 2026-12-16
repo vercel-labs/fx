@@ -12,8 +12,40 @@ import re
 import shutil
 import struct
 import subprocess
+import sys
 
+from scripts import child_process
+from scripts.clean_git import clean_git_environment, git_command
+from scripts.pgso.model import PgsoError
 from scripts.pgso.qualify import MeasurementResult, measure_startup
+from scripts.zig_imports import show_error
+
+# How long `codesign --verify` may take, and how long each other query may
+# take.
+VERIFY_SECONDS = 60
+QUERY_SECONDS = 30
+
+
+def run(argv: list[str], timeout_s: float, **options: object) -> subprocess.CompletedProcess:
+    """`argv` run to its end, or ValueError with the reason when it cannot
+    start, runs past `timeout_s`, or exits with a status that is not 0."""
+    try:
+        return child_process.run(argv, timeout_s=timeout_s, check=True, **options)
+    except subprocess.TimeoutExpired:
+        raise ValueError(f"{argv[0]} did not finish in {timeout_s} s") from None
+    except OSError as error:
+        raise ValueError(f"cannot run {argv[0]}: {error.strerror or error}") from None
+    except subprocess.CalledProcessError as error:
+        # Text, or bytes when the caller did not ask for text; the reason is
+        # printed through show_error, which shows its odd bytes as \\xNN and
+        # its bidi controls as \\uNNNN.
+        stderr = error.stderr.decode("utf-8", "surrogateescape") if isinstance(error.stderr, bytes) else (error.stderr or "")
+        reason = stderr.strip()
+        raise ValueError(f"{argv[0]} failed with status {error.returncode}" + (f": {reason}" if reason else "")) from None
+
+
+def query(argv: list[str], cwd: pathlib.Path | None = None, env: dict[str, str] | None = None) -> str:
+    return run(argv, QUERY_SECONDS, cwd=cwd, env=env, stderr=None, text=True).stdout.strip()
 
 
 def measurement_record(result: MeasurementResult) -> dict:
@@ -102,20 +134,24 @@ def main() -> None:
     for label, path in binaries.items():
         if not path.is_file() or path.stat().st_size > 16 * 1024 * 1024:
             raise ValueError(f"invalid {label} binary")
-        subprocess.run(["codesign", "--verify", "--strict", "--check-notarization", "-R=notarized", str(path)], check=True, timeout=60)
-        details = subprocess.run(["codesign", "--display", "--verbose=4", str(path)], capture_output=True, text=True, check=True, timeout=30).stderr
+        run(["codesign", "--verify", "--strict", "--check-notarization", "-R=notarized", str(path)], VERIFY_SECONDS, stdout=None, stderr=None)
+        details = run(["codesign", "--display", "--verbose=4", str(path)], QUERY_SECONDS, text=True).stderr
         page = 4096 if label == "control" else 16384
         for required in ("Identifier=com.vercel.fx", "TeamIdentifier=JW6Y669B67", f"Page size={page}", "flags=0x10000(runtime)", "Timestamp="):
             if required not in details:
                 raise ValueError(f"unexpected {label} signature: missing {required}")
     manifest = compare_payloads(binaries["control"].read_bytes(), binaries["candidate"].read_bytes())
-    args.output.mkdir(parents=True, exist_ok=False)
+    try:
+        # Never over an earlier run's evidence.
+        args.output.mkdir(parents=True, exist_ok=False)
+    except FileExistsError:
+        raise ValueError(f"{args.output} already exists; remove it or choose another --output") from None
     manifest.update({
         "artifact_source_sha": args.source_sha,
-        "driver_sha": subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip(),
+        "driver_sha": query(git_command(repo, "rev-parse", "HEAD"), cwd=repo, env=clean_git_environment()),
         "platform": platform.platform(),
-        "cpu": subprocess.check_output(["sysctl", "-n", "machdep.cpu.brand_string"], text=True).strip(),
-        "hyperfine": subprocess.check_output(["hyperfine", "--version"], text=True).strip(),
+        "cpu": query(["sysctl", "-n", "machdep.cpu.brand_string"]),
+        "hyperfine": query(["hyperfine", "--version"]),
         "samples_per_binary_per_command_per_cohort": samples, "cohorts": 2,
         "calibration": {"cohort": 2, "commands": ["status"], "pair": "control versus identical control"},
         "order": "alternating rounds; equal-length paths; reversed lanes in cohort 1",
@@ -146,4 +182,10 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except (ValueError, PgsoError) as error:
+        # A refused binary, a tool that failed, or a binary that the startup
+        # measurement could not run: its reason, not a traceback.
+        show_error("compare_signed_macos", error)
+        sys.exit(1)

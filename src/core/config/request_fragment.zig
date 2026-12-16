@@ -4,9 +4,8 @@
 //! go into the top level of the body. fx keeps the fields it writes itself,
 //! so a fragment that names one fails when settings load
 //! (`tests/tla/configured_provider/ConfiguredRequest.tla` OwnedKeysKeepFxValue).
-//!
-//! Imports only the standard library.
 const std = @import("std");
+const text_utils = @import("../shared/text_utils.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -75,7 +74,7 @@ pub fn parseReporting(alloc: Allocator, value: std.json.Value, reserved: []const
         if (!withinDepth(entry.value_ptr.*, max_depth)) return error.InvalidRequestFields;
         var out: std.Io.Writer.Allocating = .init(alloc);
         defer out.deinit();
-        std.json.Stringify.value(entry.value_ptr.*, .{}, &out.writer) catch return error.OutOfMemory;
+        text_utils.writeJsonCompact(entry.value_ptr.*, &out.writer) catch return error.OutOfMemory;
         total += key.len + out.written().len;
         if (total > max_bytes) return error.LimitExceeded;
         const owned_key = try alloc.dupe(u8, key);
@@ -119,7 +118,7 @@ pub fn write(writer: *std.Io.Writer, request: Fragment, level: Fragment) std.Io.
 
 fn writeField(writer: *std.Io.Writer, field: Field) std.Io.Writer.Error!void {
     try writer.writeByte(',');
-    try std.json.Stringify.value(field.key, .{}, writer);
+    try text_utils.writeJsonCompact(field.key, writer);
     try writer.writeByte(':');
     try writer.writeAll(field.value_json);
 }
