@@ -7532,6 +7532,8 @@ fn storyRowText(scratch: std.mem.Allocator, row: *const StoryRow, style: Summary
         mcp
     else if (try pendingCommandRowPhrase(scratch, full_phrase, row.detail, style.text_style)) |pending_cmd|
         pending_cmd
+    else if (try cancelledCommandRowPhrase(scratch, full_phrase, row.detail, style.text_style)) |cancelled_cmd|
+        cancelled_cmd
     else if (try shortenCommandPhrase(scratch, full_phrase, row.detail, row.launch_command, style.text_style)) |short|
         short
     else
@@ -10206,6 +10208,32 @@ fn pendingCommandRowPhrase(
     }, base_style);
 }
 
+/// Restores the normal safe compact cancelled command label from completed
+/// redacted `arguments_json` when a command was cancelled while still
+/// provisional (before authoritative start set `command_display`). Long or
+/// multi-step commands still collapse through `shortCommandSteps`, while short
+/// single-step commands such as `sleep 30` show `"Cancelled sleep 30"`.
+fn cancelledCommandRowPhrase(
+    scratch: std.mem.Allocator,
+    phrase: []const u8,
+    detail: ?*const ToolDetailRecord,
+    base_style: []const u8,
+) !?[]const u8 {
+    const record = detail orelse return null;
+    if (record.outcome != .cancelled or record.activity_kind != .command) return null;
+    if (rowCommandDisplay(record) != null) return null;
+    if (!std.mem.eql(u8, phrase, cancelled_label) and !std.mem.eql(u8, phrase, "Cancelled tool call")) return null;
+    const command = storyCommandArg(scratch, record) orelse return null;
+    const trimmed = std.mem.trim(u8, command, " \t\r\n");
+    if (trimmed.len == 0) return null;
+    const display = try terminalSafeText(scratch, trimmed);
+    if (try shortCommandSteps(scratch, command, display)) |short| {
+        return try formatShortPhrase(scratch, .{ .label = "Cancelled ", .short = short }, base_style);
+    }
+    const rebuilt = try std.mem.concat(scratch, u8, &.{ "Cancelled ", display });
+    return try highlightCommandPhrase(scratch, rebuilt, record, base_style) orelse rebuilt;
+}
+
 /// A command row's label, such as "Exited 1 ", and its command's short form.
 const ShortPhrase = struct { label: []const u8, short: ShortCommand };
 
@@ -10431,6 +10459,70 @@ test "a pending command shows only safe program summaries from completed argumen
     cd_only.command_process_presentation = null;
     cd_only.streaming = true;
     try expectRowsAtEveryWidthForTest(alloc, &pending_entry, &.{cd_only}, "● Pending command");
+}
+
+test "a command cancelled while still provisional restores its safe compact cancelled label from redacted arguments" {
+    const alloc = std.testing.allocator;
+    const cancelled_entry = [_]TranscriptEntry{.{ .raw_bytes = .{ .id = 1, .bytes = "● Cancelled tool call\n", .class = .tool_status } }};
+
+    // 1. Short single-step command cancelled while provisional shows "Cancelled sleep 30",
+    //    while the same command still pending keeps program-only "Pending command sleep".
+    var sleep_detail = try spacedCommandDetailForTest(alloc, 1, "sleep 30");
+    defer alloc.free(sleep_detail.arguments_json.?);
+    sleep_detail.command_display = null;
+    sleep_detail.command_process_presentation = null;
+    sleep_detail.outcome = null;
+    sleep_detail.streaming = true;
+    const pending_entry = [_]TranscriptEntry{.{ .raw_bytes = .{ .id = 1, .bytes = "● Pending command\n", .class = .tool_status } }};
+    try expectRowsAtEveryWidthForTest(alloc, &pending_entry, &.{sleep_detail}, "● Pending command sleep");
+    sleep_detail.outcome = .cancelled;
+    sleep_detail.streaming = false;
+    try expectRowsAtEveryWidthForTest(alloc, &cancelled_entry, &.{sleep_detail}, "● Cancelled sleep 30\n\n● Cancelled");
+
+    // 2. Long/multi-step command cancelled while provisional still collapses to safe program steps.
+    var spaced = try spacedCommandDetailForTest(alloc, 1, spaced_command_for_test);
+    defer alloc.free(spaced.arguments_json.?);
+    spaced.command_display = null;
+    spaced.command_process_presentation = null;
+    spaced.outcome = .cancelled;
+    spaced.streaming = false;
+    try expectRowsAtEveryWidthForTest(alloc, &cancelled_entry, &.{spaced}, "● Cancelled grep\n\n● Cancelled");
+
+    // 3. Provisional command cancelled before complete arguments arrive keeps "Cancelled tool call".
+    const no_args: ToolDetailRecord = .{
+        .entry_id = 1,
+        .tool_name = @constCast("shell"),
+        .activity_kind = .command,
+        .outcome = .cancelled,
+    };
+    try expectRowsAtEveryWidthForTest(alloc, &cancelled_entry, &.{no_args}, "● Cancelled tool call\n\n● Cancelled");
+
+    // 4. Three-command group where the first started and the next two cancelled while provisional.
+    var first = try spacedCommandDetailForTest(alloc, 1, "touch .ready-resumed && sleep 30");
+    defer alloc.free(first.arguments_json.?);
+    first.outcome = .cancelled;
+    first.command_process_presentation = null;
+    var second = try spacedCommandDetailForTest(alloc, 2, "sleep 30");
+    defer alloc.free(second.arguments_json.?);
+    second.command_display = null;
+    second.outcome = .cancelled;
+    second.command_process_presentation = null;
+    var third = try spacedCommandDetailForTest(alloc, 3, "sleep 30");
+    defer alloc.free(third.arguments_json.?);
+    third.command_display = null;
+    third.outcome = .cancelled;
+    third.command_process_presentation = null;
+    const group_entries = [_]TranscriptEntry{
+        .{ .raw_bytes = .{ .id = 1, .bytes = "● Cancelled touch .ready-resumed && sleep 30\n", .class = .tool_status } },
+        .{ .raw_bytes = .{ .id = 2, .bytes = "● Cancelled tool call\n", .class = .tool_status } },
+        .{ .raw_bytes = .{ .id = 3, .bytes = "● Cancelled tool call\n", .class = .tool_status } },
+    };
+    const group_text = try groupTextForTest(alloc, &group_entries, &.{ first, second, third });
+    defer alloc.free(group_text);
+    try std.testing.expectEqualStrings(
+        "├ Cancelled touch, sleep\n├ Cancelled sleep 30\n└ Cancelled sleep 30\n\n● Cancelled",
+        childLinesForTest(group_text),
+    );
 }
 
 test "a command sent with a space after it joins the command row before it" {

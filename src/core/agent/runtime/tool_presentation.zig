@@ -425,16 +425,11 @@ pub const ProvisionalToolStatuses = struct {
         const index = self.findTracked(tool_id) orelse return;
         const status = self.tracked.items[index];
         const is_shell = std.mem.eql(u8, status.tool_name, "shell") or std.mem.eql(u8, status.tool_name, "run_command");
-        const is_toolbox_call = toolbox.isCall(status.tool_name);
-        if (status.label_value != null and !is_shell and !is_toolbox_call) return;
+        if (status.label_value != null) return;
         if (std.mem.eql(u8, status.tool_name, "subagent")) {
             if (tooling_presentation.subagentStreamedAgent(arguments) == null) return;
-        } else if (is_toolbox_call) {
-            if (status.label_value != null) {
-                if (status.arguments_sent or !try argumentsObjectComplete(alloc, arguments)) return;
-            } else if (!try toolboxArgumentsNameAction(alloc, arguments)) {
-                return;
-            }
+        } else if (toolbox.isCall(status.tool_name)) {
+            if (status.arguments_sent or !try toolboxArgumentsNameAction(alloc, arguments)) return;
         } else if (is_shell) {
             if (status.arguments_sent or !try argumentsObjectComplete(alloc, arguments)) return;
         } else {
@@ -3529,6 +3524,11 @@ test "a toolbox run streamed byte by byte transitions through pending milestones
                 else => {},
             };
         }
+        var named_count: usize = 0;
+        for (capture.events.items) |event| {
+            if (event == .progress and std.mem.eql(u8, event.progress.text, named)) named_count += 1;
+        }
+        try std.testing.expectEqual(@as(usize, 1), named_count);
         const last_provisional = capture.events.items[capture.events.items.len - 2].provisional;
         const last_progress = capture.events.items[capture.events.items.len - 1].progress;
         try std.testing.expect(!last_provisional.provider_executed);
