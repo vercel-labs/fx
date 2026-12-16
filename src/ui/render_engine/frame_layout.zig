@@ -255,6 +255,24 @@ pub const PaintPlanOptions = struct {
     reset_terminal: bool = false,
 };
 
+pub fn replyAreaCapacity(
+    terminal: Layout,
+    footer: FooterMeasurement,
+    activity: ActivityState,
+) u16 {
+    if (terminal.rows == 0) return 0;
+    const footer_height = solveFooterHeight(footer, terminal.rows);
+    const reservation = solveActivityReservation(.{
+        .terminal = terminal,
+        .owned_top = 1,
+        .footer = footer,
+        .transcript = .{ .natural_visual_rows = 1 },
+        .activity = activity,
+    }, footer_height, terminal.rows);
+    const reserved_activity_rows = reservation.boundary_gap +| reservation.activity_rows +| reservation.footer_gap;
+    return terminal.rows -| footer_height -| reserved_activity_rows;
+}
+
 pub fn solve(input: SolveInput) FrameLayout {
     const terminal_rows = input.terminal.rows;
     const owned_top = clampOwnedTop(input.owned_top, terminal_rows);
