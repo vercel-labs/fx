@@ -6592,6 +6592,50 @@ fn reviewerId(runtime: *Runtime, arena: Allocator) ![]const u8 {
     return try arena.dupe(u8, registry.findPersistent("reviewer").?.id);
 }
 
+/// The `error_code` in a subagent tool answer, or null for none.
+fn answerErrorCode(answer: []const u8) ?[]const u8 {
+    const key = "\"error_code\":\"";
+    const start = (std.mem.find(u8, answer, key) orelse return null) + key.len;
+    const end = std.mem.findScalarPos(u8, answer, start, '"') orelse return null;
+    return answer[start..end];
+}
+
+/// The code the message past a full queue of a working `reviewer` returns:
+/// the unread messages in its running turn when `steerable`, else the ones
+/// that wait for its next turn.
+fn fullQueueCode(arena: Allocator, steerable: bool) ![]const u8 {
+    const alloc = std.testing.allocator;
+    var parent: child_state.TestParent = undefined;
+    try parent.init(alloc);
+    defer parent.deinit();
+    var fixture = MailboxFixture{ .hold = true, .steerable = steerable };
+    defer fixture.deinit();
+    const runtime = try mailboxRuntime(alloc, &fixture, &parent);
+    defer runtime.deinit();
+
+    _ = try callTool(runtime, arena, .{ .message = .{ .agent = "reviewer", .message = "first" } }, "call-0", null);
+    try waitForRuns(&fixture, 1);
+    const cap = if (steerable) managed_owner.max_unread_feedback else Runtime.max_pending_per_child;
+    for (0..cap) |index| _ = try callTool(runtime, arena, .{ .message = .{ .agent = "reviewer", .message = "more" } }, try arena.print("fill-{d}", .{index}), null);
+    const over = try callTool(runtime, arena, .{ .message = .{ .agent = "reviewer", .message = "one too many" } }, "call-over", null);
+    const code = try arena.dupe(u8, answerErrorCode(over) orelse return error.TestUnexpectedResult);
+
+    _ = try callTool(runtime, arena, .{ .stop = .{ .agent = "reviewer" } }, "call-stop", null);
+    fixture.release.set(io_mod.getIo());
+    try waitUntilQuiet(runtime);
+    return code;
+}
+
+test "FXC-4566: the subagent tool's description names the code each full queue of a working subagent returns" {
+    const description = @import("../../builtins/tools.zig").subagent.description;
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    for ([_]bool{ true, false }) |steerable| {
+        try expectBodyHas(description, try fullQueueCode(arena, steerable));
+    }
+}
+
 /// `reviewer`'s report rule as this process holds it.
 fn reviewerRule(runtime: *Runtime, arena: Allocator) !reports.Rule {
     var lock = runtime.managed.state_store.acquireLock();
