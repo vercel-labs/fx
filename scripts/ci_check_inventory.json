@@ -694,6 +694,20 @@
       "run": "python3 .fx/skills/zig/scripts/check_deprecated.py src build.zig benchmarks tests"
     },
     {
+      "job": "checks",
+      "step": "Check the architecture lane",
+      "job_if": "",
+      "if": "github.event_name == 'pull_request' && !contains(github.event.pull_request.labels.*.name, 'architecture')",
+      "job_continue_on_error": "",
+      "continue_on_error": "",
+      "working_directory": "",
+      "shell": "",
+      "required_by": [
+        "Build & Test"
+      ],
+      "run": "git fetch --quiet --no-tags --depth=2 origin \"$GITHUB_SHA\"\nbase=\"$(git rev-parse --verify 'HEAD^1^{commit}')\"\nhead=\"$(git rev-parse --verify 'HEAD^{commit}')\"\nlane=\"$RUNNER_TEMP/architecture-lane-base\"\ngit worktree add --quiet --detach --no-checkout \"$lane\" \"$base\"\ngit -C \"$lane\" checkout --quiet \"$base\" -- scripts\n\"$lane/scripts/check-architecture-lane.sh\" --base \"$base\" --head \"$head\""
+    },
+    {
       "job": "checks-recovery-model",
       "step": "Model-check request recovery",
       "job_if": "",

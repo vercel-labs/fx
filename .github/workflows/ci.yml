@@ -341,6 +341,26 @@ jobs:
       - name: Check fx for deprecated Zig declarations
         run: python3 .fx/skills/zig/scripts/check_deprecated.py src build.zig benchmarks tests
 
+      # A pull request without the `architecture` label may not create
+      # src/host/, src/libfx/, src/frontend/ or src/bindings/, or move a file
+      # on the move map (scripts/check-architecture-lane.sh). Build & Test
+      # needs this job, so such a pull request cannot merge. The check and
+      # the scripts it imports come from the base commit, the merge commit's
+      # first parent, checked out beside this one, so a pull request cannot
+      # pass by editing them. The labels come from the event, so adding or
+      # removing the label takes a new push. Task 11 of the fx-architect v2
+      # plan removes this step with ci/arch-v2.
+      - name: Check the architecture lane
+        if: github.event_name == 'pull_request' && !contains(github.event.pull_request.labels.*.name, 'architecture')
+        run: |
+          git fetch --quiet --no-tags --depth=2 origin "$GITHUB_SHA"
+          base="$(git rev-parse --verify 'HEAD^1^{commit}')"
+          head="$(git rev-parse --verify 'HEAD^{commit}')"
+          lane="$RUNNER_TEMP/architecture-lane-base"
+          git worktree add --quiet --detach --no-checkout "$lane" "$base"
+          git -C "$lane" checkout --quiet "$base" -- scripts
+          "$lane/scripts/check-architecture-lane.sh" --base "$base" --head "$head"
+
 
       - name: Save Zig cache
         uses: ./.github/actions/save-zig-cache
