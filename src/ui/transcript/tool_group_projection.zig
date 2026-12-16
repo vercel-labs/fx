@@ -8082,12 +8082,8 @@ fn formatTurnRecap(scratch: std.mem.Allocator, tally: StoryTally) ![]const u8 {
 fn turnSummaryTurnStart(entries: []const TranscriptEntry, summary_index: usize) usize {
     var turn_start = summary_index;
     while (turn_start > 0) {
-        const boundary = switch (entries[turn_start - 1]) {
-            .user_turn => true,
-            .raw_bytes => |raw| raw.class == .turn_summary or raw.class == .turn_cancellation,
-            else => false,
-        };
-        if (boundary) break;
+        const entry = entries[turn_start - 1];
+        if (entry == .user_turn or endsTurn(entry)) break;
         turn_start -= 1;
     }
     return turn_start;
@@ -8564,10 +8560,7 @@ fn clipStoryPhrase(scratch: std.mem.Allocator, lead: []const u8, row: *const Sto
 fn callEndsTurn(entries: []const TranscriptEntry, status_index: usize) bool {
     for (entries[status_index + 1 ..]) |entry| {
         if (toolStatusEntryId(entry) != null) return false;
-        switch (entry) {
-            .raw_bytes => |raw| if (raw.class == .turn_summary or raw.class == .turn_cancellation) return true,
-            else => {},
-        }
+        if (endsTurn(entry)) return true;
     }
     return false;
 }
@@ -17379,6 +17372,24 @@ test "a failure reason is one line of plain text within the width" {
             }
             try std.testing.expect(reason[index] >= 0x20 and reason[index] != 0x7f);
         }
+    }
+}
+
+test "a turn's recap counts only the calls after the turn before it ended or was cancelled" {
+    const alloc = std.testing.allocator;
+    for ([_]transcript_blocks.RawEntryClass{ .turn_summary, .turn_cancellation }) |boundary| {
+        const entries = [_]TranscriptEntry{
+            .{ .raw_bytes = .{ .id = 1, .bytes = "● Ran sh build.sh\n", .class = .tool_status } },
+            .{ .raw_bytes = .{ .id = 2, .bytes = "  1s", .class = boundary } },
+            .{ .raw_bytes = .{ .id = 3, .bytes = "● Ran sh test.sh\n", .class = .tool_status } },
+        };
+        const details = [_]ToolDetailRecord{
+            storyCommandDetail(1, "{\"command\":\"sh build.sh\"}", 0, null),
+            storyCommandDetail(3, "{\"command\":\"sh test.sh\"}", 0, null),
+        };
+        const recap = try computeTurnRecap(alloc, &entries, &details);
+        defer alloc.free(recap.text);
+        try std.testing.expectEqualStrings("Ran 1 command · ", recap.text);
     }
 }
 
