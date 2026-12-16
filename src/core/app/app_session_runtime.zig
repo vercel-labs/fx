@@ -6834,7 +6834,9 @@ pub fn Runtime(comptime App: type) type {
                 .labels = &replay.labels,
             };
             const slice_started_ns = io_mod.nanoTimestamp();
-            if (task.cut and !replay.cut_noted) {
+            // The notice stands before the turns it explains; a read with
+            // none is an empty cycle, which the page skips below.
+            if (task.cut and !replay.cut_noted and task.turns.items.len > 0) {
                 try sink.appendNotice(.{ .topic = "session", .tone = .information, .body = session_adapter.open_cut_notice });
                 replay.cut_noted = true;
             }
