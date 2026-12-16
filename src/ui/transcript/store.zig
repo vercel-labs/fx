@@ -1913,7 +1913,7 @@ fn commitAuthoritativeRecordedMutationStateKeepingSource(
     const unchanged_prefix = flow_prefix and entryIdsPreservePrefix(self.notebook.entries.items, shadow.notebook.entries.items);
     const rebased = if (unchanged_prefix)
         false
-    else if (flow_prefix and try commitKeepsCommittedEntries(self, shadow, alloc))
+    else if (flow_prefix and try commitKeepsCommittedEntries(self, shadow, authoritative_source.line_provenance, alloc))
         try rebaseKeepingCommittedRows(self, shadow, alloc)
     else
         try rebaseTranscriptRewrite(self, shadow, alloc, null);
@@ -3557,11 +3557,18 @@ fn finalizedPublicationEntry(self: anytype, next: anytype, entry: TranscriptEntr
 
 /// Whether a commit from `self` to `next` only drops entries and appends new
 /// ones, keeps the others in order, and keeps every entry that a committed row
-/// or a publication entry names. The committed rows then show the same
-/// entries in the same order, as in a commit that moves no entry
-/// (`tests/tla/incremental_transcript/CommitRebase.tla` `AnchorEntriesExist`,
-/// `AnchorInOrder`, and `DropOnlySkips`).
-fn commitKeepsCommittedEntries(self: anytype, next: anytype, alloc: Allocator) !bool {
+/// or a publication entry names, each drawing the text of its committed rows.
+/// `next_lines` is the line provenance of the commit's source. The committed
+/// rows then show the same entries in the same order, as in a commit that
+/// moves no entry (`tests/tla/incremental_transcript/CommitRebase.tla`
+/// `AnchorEntriesExist`, `AnchorInOrder`, `KeptRowOwners`, and
+/// `DropOnlySkips`).
+fn commitKeepsCommittedEntries(
+    self: anytype,
+    next: anytype,
+    next_lines: []const transcript_blocks.LineProvenance,
+    alloc: Allocator,
+) !bool {
     if (comptime !@hasDecl(@TypeOf(self.*), "committedRetentionIdentity")) return false;
     const identity = self.committedRetentionIdentity() orelse return false;
     const before = self.notebook.entries.items;
@@ -3575,12 +3582,34 @@ fn commitKeepsCommittedEntries(self: anytype, next: anytype, alloc: Allocator) !
     }
     var index = try command_output_runtime.EntryIndex.init(alloc, after, 0, null);
     defer index.deinit(alloc);
+    var before_index = try command_output_runtime.EntryIndex.init(alloc, before, 0, null);
+    defer before_index.deinit(alloc);
+    // Committed lines less the commit's lines, for each entry that renders
+    // whole (`rendersWhole`).
+    var whole_lines: std.AutoHashMapUnmanaged(u32, isize) = .empty;
+    defer whole_lines.deinit(alloc);
+    var extent_cursor: usize = 0;
     var previous: ?u32 = null;
     for (identity.lines) |line| {
         if (line != .entry) continue;
-        if (previous == line.entry.entry_id) continue;
-        previous = line.entry.entry_id;
-        if (index.get(line.entry.entry_id) == null) return false;
+        const id = line.entry.entry_id;
+        if (whole_lines.getPtr(id)) |count| count.* += 1;
+        if (previous == id) continue;
+        previous = id;
+        const after_entry = after[index.get(id) orelse return false];
+        const before_entry = before[before_index.get(id) orelse return false];
+        if (!keepsCommittedText(before_entry, after_entry, identity.text_extents, &extent_cursor)) return false;
+        if (rendersWhole(after_entry) and !whole_lines.contains(id)) try whole_lines.put(alloc, id, 1);
+    }
+    if (whole_lines.count() > 0) {
+        for (next_lines) |line| {
+            if (line != .entry) continue;
+            if (whole_lines.getPtr(line.entry.entry_id)) |count| count.* -= 1;
+        }
+        var counts = whole_lines.valueIterator();
+        while (counts.next()) |count| {
+            if (count.* != 0) return false;
+        }
     }
     // A text extent of an entry that left names no committed row, since no
     // line does, and the rebase reads an extent only for an entry it finds.
@@ -3588,6 +3617,156 @@ fn commitKeepsCommittedEntries(self: anytype, next: anytype, alloc: Allocator) !
         if (index.get(id) == null) return false;
     }
     return true;
+}
+
+/// Whether the rebase renders `entry` whole from the commit's entries
+/// (`rebaseTranscriptRewriteFor`): a tool status, which replaces its
+/// presentation, and a notice. Its committed rows are then kept only while it
+/// draws as many lines as they have.
+fn rendersWhole(entry: TranscriptEntry) bool {
+    return switch (entry) {
+        .raw_bytes => |raw| raw.class == .tool_status,
+        .semantic_notice => true,
+        else => false,
+    };
+}
+
+/// Whether a shown entry, `before` in the store and `after` in the commit,
+/// still draws the text of its committed rows as the rebase reads it
+/// (`rebaseTranscriptRewriteFor`). Raw text other than a tool status, and a
+/// reply, renders `before` up to its committed extent, so it must still reach
+/// it. A notice renders `after`, so it must be as it was. A tool status may
+/// change its text in place as long as it draws as many lines, which the
+/// caller checks.
+fn keepsCommittedText(
+    before: TranscriptEntry,
+    after: TranscriptEntry,
+    extents: []const source_preparation.RetentionIdentity.TextExtent,
+    cursor: *usize,
+) bool {
+    return switch (after) {
+        .raw_bytes => |raw| {
+            if (raw.class == .tool_status) return true;
+            const committed = committedExtent(extents, raw.id, cursor) orelse return false;
+            return before == .raw_bytes and before.raw_bytes.bytes.len >= committed;
+        },
+        .assistant_turn => |reply| {
+            const committed = committedExtent(extents, reply.id, cursor) orelse return false;
+            return before == .assistant_turn and before.assistant_turn.segments.text.items.len >= committed;
+        },
+        .semantic_notice => |notice| before == .semantic_notice and sameNotice(before.semantic_notice, notice),
+        else => true,
+    };
+}
+
+/// The committed byte extent of entry `id`. The search starts at `cursor`,
+/// where the last one ended, since rows name entries in the extents' order.
+fn committedExtent(extents: []const source_preparation.RetentionIdentity.TextExtent, id: u32, cursor: *usize) ?usize {
+    for (0..extents.len) |step| {
+        const at = (cursor.* + step) % extents.len;
+        if (extents[at].entry_id != id) continue;
+        cursor.* = at + 1;
+        return extents[at].bytes;
+    }
+    return null;
+}
+
+fn sameNotice(a: TranscriptEntry.SemanticNoticeEntry, b: TranscriptEntry.SemanticNoticeEntry) bool {
+    return a.inline_hidden == b.inline_hidden and
+        a.tone == b.tone and
+        a.visibility == b.visibility and
+        a.detail_visibility == b.detail_visibility and
+        a.pending_replacement == b.pending_replacement and
+        std.mem.eql(u8, a.topic, b.topic) and
+        std.mem.eql(u8, a.body, b.body) and
+        std.mem.eql(u8, a.detail, b.detail);
+}
+
+/// A store with a committed identity, for `commitKeepsCommittedEntries`.
+const KeepCheckRuntime = struct {
+    notebook: struct {
+        entries: struct { items: []const TranscriptEntry },
+        next_entry_id: u32,
+    },
+    identity: source_preparation.RetentionIdentity,
+
+    // Public, since `commitKeepsCommittedEntries` looks for it with `@hasDecl`.
+    pub fn committedRetentionIdentity(self: *const KeepCheckRuntime) ?source_preparation.RetentionIdentity {
+        return self.identity;
+    }
+};
+
+fn keepsCommittedEntriesForTest(
+    identity: source_preparation.RetentionIdentity,
+    before: []const TranscriptEntry,
+    after: []const TranscriptEntry,
+    after_lines: []const transcript_blocks.LineProvenance,
+) !bool {
+    var self: KeepCheckRuntime = .{ .notebook = .{ .entries = .{ .items = before }, .next_entry_id = 6 }, .identity = identity };
+    const next: KeepCheckRuntime = .{ .notebook = .{ .entries = .{ .items = after }, .next_entry_id = 6 }, .identity = identity };
+    return commitKeepsCommittedEntries(&self, &next, after_lines, std.testing.allocator);
+}
+
+test "a commit that drops a hidden entry keeps the committed rows only while each shown entry keeps its committed text" {
+    const alloc = std.testing.allocator;
+    var reply: AssistantTurnSegments = .{};
+    defer reply.deinit(alloc);
+    try reply.text.appendSlice(alloc, "REPLY_TEXT");
+    var short_reply: AssistantTurnSegments = .{};
+    defer short_reply.deinit(alloc);
+    try short_reply.text.appendSlice(alloc, "REPLY");
+    const notice: TranscriptEntry.SemanticNoticeEntry = .{ .id = 4, .topic = "Context", .tone = .information, .body = "NOTICE", .visibility = .compact_and_full };
+    const status = "● Running make\n";
+    const committed = [_]TranscriptEntry{
+        .{ .raw_bytes = .{ .id = 1, .bytes = "EARLY\n" } },
+        .{ .raw_bytes = .{ .id = 2, .bytes = status, .class = .tool_status } },
+        .{ .assistant_turn = .{ .id = 3, .segments = reply } },
+        .{ .semantic_notice = notice },
+        .{ .raw_bytes = .{ .id = 5, .bytes = "hidden\n", .class = .command_output, .inline_hidden = true } },
+    };
+    const early: transcript_blocks.LineProvenance = .{ .entry = .{ .entry_id = 1, .entry_class = .unknown_raw } };
+    const status_line: transcript_blocks.LineProvenance = .{ .entry = .{ .entry_id = 2, .entry_class = .tool_status } };
+    const reply_line: transcript_blocks.LineProvenance = .{ .entry = .{ .entry_id = 3, .entry_class = .assistant_turn } };
+    const notice_line: transcript_blocks.LineProvenance = .{ .entry = .{ .entry_id = 4, .entry_class = .context_notice } };
+    const lines = [_]transcript_blocks.LineProvenance{ early, .block_separator, status_line, .block_separator, reply_line, .block_separator, notice_line };
+    var extents = [_]source_preparation.RetentionIdentity.TextExtent{
+        .{ .entry_id = 1, .bytes = "EARLY\n".len },
+        .{ .entry_id = 2, .bytes = status.len },
+        .{ .entry_id = 3, .bytes = "REPLY_TEXT".len },
+        .{ .entry_id = 5, .bytes = "hidden\n".len },
+    };
+    const identity: source_preparation.RetentionIdentity = .{ .lines = &lines, .text_extents = &extents };
+    try std.testing.expect(try keepsCommittedEntriesForTest(identity, &committed, committed[0..4], &lines));
+
+    // A tool status renders whole: new text on as many lines keeps the
+    // committed rows, as a command's end does when its row says it ran. One
+    // more line draws a row the committed flow does not have.
+    var ran = committed;
+    ran[1].raw_bytes.bytes = "● Ran make\n";
+    try std.testing.expect(try keepsCommittedEntriesForTest(identity, &ran, ran[0..4], &lines));
+    const status_grew = [_]transcript_blocks.LineProvenance{ early, .block_separator, status_line, status_line, .block_separator, reply_line, .block_separator, notice_line };
+    try std.testing.expect(!try keepsCommittedEntriesForTest(identity, &committed, committed[0..4], &status_grew));
+    const status_gone = [_]transcript_blocks.LineProvenance{ early, .block_separator, reply_line, .block_separator, notice_line };
+    try std.testing.expect(!try keepsCommittedEntriesForTest(identity, &committed, committed[0..4], &status_gone));
+
+    // Other text renders up to its committed extent: more is fine, less
+    // drops committed rows.
+    var longer = committed;
+    longer[0].raw_bytes.bytes = "EARLY\nMORE\n";
+    try std.testing.expect(try keepsCommittedEntriesForTest(identity, &longer, longer[0..4], &lines));
+    var shorter = committed;
+    shorter[0].raw_bytes.bytes = "EAR";
+    try std.testing.expect(!try keepsCommittedEntriesForTest(identity, &shorter, shorter[0..4], &lines));
+    var shorter_reply = committed;
+    shorter_reply[2].assistant_turn.segments = short_reply;
+    try std.testing.expect(!try keepsCommittedEntriesForTest(identity, &shorter_reply, shorter_reply[0..4], &lines));
+
+    // A notice renders whole from the new entries.
+    var changed_notice = committed;
+    changed_notice[3].semantic_notice.body = "NOTICE_CHANGED";
+    try std.testing.expect(!try keepsCommittedEntriesForTest(identity, &committed, changed_notice[0..4], &lines));
+    const notice_grew = lines ++ [_]transcript_blocks.LineProvenance{notice_line};
+    try std.testing.expect(!try keepsCommittedEntriesForTest(identity, &committed, committed[0..4], &notice_grew));
 }
 
 /// What `rebaseTranscriptRewrite` returns for a commit that keeps the

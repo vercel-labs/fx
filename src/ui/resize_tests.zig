@@ -5369,6 +5369,118 @@ test "each command's end in a long turn keeps the committed rows without a rebas
     try std.testing.expect(transcript_store.rebases_kept_for_test >= kept + 4);
 }
 
+/// Counts the committed rows that `entry_id` draws.
+fn committedRowsOfEntryForTest(h: *Harness, entry_id: u32) !usize {
+    const identity = committedRetentionIdentityForTest(h) orelse return error.TestExpectedCommittedIdentity;
+    var rows: usize = 0;
+    for (identity.lines) |line| {
+        if (line == .entry and line.entry.entry_id == entry_id) rows += 1;
+    }
+    return rows;
+}
+
+test "a drop after a committed tool status took a line it does not draw keeps the committed rows without a rebase" {
+    var h = try Harness.init(std.testing.allocator, 80, 12, 4);
+    defer h.deinit();
+    var input = InputRuntime{};
+    defer input.deinit(h.alloc);
+    var approval: approval_prompt.ApprovalPrompt = .{};
+    defer approval.deinit(h.alloc);
+
+    try h.shell.initViewport(&h.metrics, 8);
+    _ = try h.shell.appendRawTranscriptEntry(h.alloc, "EARLY_01\nEARLY_02\n");
+    const status = try transcript_store.appendPinnedToolStatusAtomic(&h.shell, h.alloc, "● Ran make\n");
+    h.frame_redraw = true;
+    try renderTestFooter(&h, &input, &approval, &h.frame_redraw);
+    try h.flush();
+    try std.testing.expectEqual(@as(usize, 1), try committedRowsOfEntryForTest(&h, status));
+
+    // The inline transcript draws a status as one row, so a line it gains
+    // changes its text but none of its rows, as a command's end does.
+    try std.testing.expect(try transcript_store.replacePinnedToolStatusAtomic(&h.shell, h.alloc, status, "● Ran make\n  └ built 3 targets\n"));
+    const unpainted = try h.shell.appendRawTranscriptEntry(h.alloc, "LATER\n");
+    const applied = transcript_store.rebases_applied_for_test;
+    const kept = transcript_store.rebases_kept_for_test;
+    try std.testing.expect(try transcript_store.dropEntriesAtomic(&h.shell, h.alloc, &.{unpainted}));
+    // Test builds run the skipped rebase and fail if it would move a row.
+    try std.testing.expectEqual(applied, transcript_store.rebases_applied_for_test);
+    try std.testing.expectEqual(kept + 1, transcript_store.rebases_kept_for_test);
+    try std.testing.expectEqual(@as(usize, 1), try committedRowsOfEntryForTest(&h, status));
+
+    h.frame_redraw = true;
+    try renderTestFooter(&h, &input, &approval, &h.frame_redraw);
+    try h.flush();
+    _ = try findRowContaining(&h, "Ran make");
+}
+
+test "a drop after a committed notice drew another line rebases, so the notice owns the new row" {
+    var h = try Harness.init(std.testing.allocator, 80, 12, 4);
+    defer h.deinit();
+    var input = InputRuntime{};
+    defer input.deinit(h.alloc);
+    var approval: approval_prompt.ApprovalPrompt = .{};
+    defer approval.deinit(h.alloc);
+
+    try h.shell.initViewport(&h.metrics, 8);
+    _ = try h.shell.appendRawTranscriptEntry(h.alloc, "EARLY_01\nEARLY_02\n");
+    const notice = try transcript_store.appendPinnedSemanticNoticeForTest(&h.shell, h.alloc, .{ .topic = "t", .tone = .information, .body = "NOTICE_BODY" });
+    h.frame_redraw = true;
+    try renderTestFooter(&h, &input, &approval, &h.frame_redraw);
+    try h.flush();
+    const committed_rows = try committedRowsOfEntryForTest(&h, notice);
+    try std.testing.expect(committed_rows > 0);
+
+    // The notice gains a detail row under its committed rows, so the
+    // committed flow stays a prefix of the transcript and no entry moves.
+    try transcript_store.replacePinnedSemanticNoticeForTest(&h.shell, h.alloc, notice, .{ .topic = "t", .tone = .information, .body = "NOTICE_BODY", .detail = "NOTICE_DETAIL" });
+    const unpainted = try h.shell.appendRawTranscriptEntry(h.alloc, "LATER\n");
+    const applied = transcript_store.rebases_applied_for_test;
+    const kept = transcript_store.rebases_kept_for_test;
+    try std.testing.expect(try transcript_store.dropEntriesAtomic(&h.shell, h.alloc, &.{unpainted}));
+    try std.testing.expectEqual(applied + 1, transcript_store.rebases_applied_for_test);
+    try std.testing.expectEqual(kept, transcript_store.rebases_kept_for_test);
+    try std.testing.expectEqual(committed_rows + 1, try committedRowsOfEntryForTest(&h, notice));
+
+    h.frame_redraw = true;
+    try renderTestFooter(&h, &input, &approval, &h.frame_redraw);
+    try h.flush();
+    _ = try findRowContaining(&h, "NOTICE_DETAIL");
+}
+
+test "a drop after a committed pinned line shrank rebases, so the rows it no longer draws leave its committed rows" {
+    var h = try Harness.init(std.testing.allocator, 80, 12, 4);
+    defer h.deinit();
+    var input = InputRuntime{};
+    defer input.deinit(h.alloc);
+    var approval: approval_prompt.ApprovalPrompt = .{};
+    defer approval.deinit(h.alloc);
+
+    try h.shell.initViewport(&h.metrics, 8);
+    _ = try h.shell.appendRawTranscriptEntry(h.alloc, "EARLY_01\nEARLY_02\n");
+    const pinned = try transcript_store.appendPinnedLineAtomic(&h.shell, h.alloc, "PINNED_01\nPINNED_02\n", .subagent_status);
+    h.frame_redraw = true;
+    try renderTestFooter(&h, &input, &approval, &h.frame_redraw);
+    try h.flush();
+    try std.testing.expectEqual(@as(usize, 2), try committedRowsOfEntryForTest(&h, pinned));
+
+    // The pinned line settles shorter. A later row draws the text it no
+    // longer draws, so the committed flow stays a prefix of the transcript.
+    _ = try h.shell.appendRawTranscriptEntryClassified(h.alloc, "PINNED_02\n", .subagent_status);
+    try std.testing.expect(try transcript_store.settlePinnedLineAtomic(&h.shell, h.alloc, pinned, "PINNED_01\n"));
+    const unpainted = try h.shell.appendRawTranscriptEntry(h.alloc, "LATER\n");
+    const applied = transcript_store.rebases_applied_for_test;
+    const kept = transcript_store.rebases_kept_for_test;
+    try std.testing.expect(try transcript_store.dropEntriesAtomic(&h.shell, h.alloc, &.{unpainted}));
+    try std.testing.expectEqual(applied + 1, transcript_store.rebases_applied_for_test);
+    try std.testing.expectEqual(kept, transcript_store.rebases_kept_for_test);
+    try std.testing.expectEqual(@as(usize, 1), try committedRowsOfEntryForTest(&h, pinned));
+
+    h.frame_redraw = true;
+    try renderTestFooter(&h, &input, &approval, &h.frame_redraw);
+    try h.flush();
+    _ = try findRowContaining(&h, "PINNED_02");
+}
+
 test "structured command-output rewrite materializes committed transcript scroll rows" {
     var h = try Harness.init(std.testing.allocator, 80, 12, 4);
     defer h.deinit();
