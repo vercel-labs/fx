@@ -631,7 +631,7 @@ test "sibling hints include 256-byte paths up to 512 bytes total and skip longer
     };
     const io = std.testing.io;
     const long: [246]u8 = @splat('d');
-    for ([_]usize{ 245, 246 }) |length| {
+    for ([_]usize{ 160, 245, 246 }) |length| {
         const folder = long[0..length];
         try tmp.dir.createDirPath(io, folder);
         for ([_][]const u8{ "a_store.rs", "b_store.rs", "c_store.rs" }) |name| {
@@ -640,12 +640,14 @@ test "sibling hints include 256-byte paths up to 512 bytes total and skip longer
         }
         const missing = try std.Io.Dir.path.join(arena, &.{ folder, "store.rs" });
         const hints = try suggestPermittedSiblings(ctx, arena, missing);
-        if (length == 245) {
-            try std.testing.expectEqual(@as(usize, 2), hints.len);
-            try std.testing.expectEqual(@as(usize, 512), hints[0].len + hints[1].len);
-        } else {
+        if (length == 246) {
             try std.testing.expectEqual(@as(usize, 0), hints.len);
+            continue;
         }
+        // Three 171-byte paths would total 513 bytes. Two 256-byte paths fit exactly.
+        try std.testing.expectEqual(@as(usize, 2), hints.len);
+        const expected_bytes: usize = if (length == 160) 342 else 512;
+        try std.testing.expectEqual(expected_bytes, hints[0].len + hints[1].len);
     }
 }
 
