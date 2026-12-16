@@ -29,6 +29,8 @@ for its target:
 - `candidate_object_flags(paths)`, extra code-generation flags for the
   candidate object, and `link_candidate_binary(toolchain, paths)`, which links
   that object into the final executable;
+- `candidate_link_accepts_branch_addends(paths)`, whether that link accepts
+  the direct branches to `symbol+offset` that outliner suffix sharing writes;
 - `inspect_candidate(toolchain, paths, control)`, which checks the candidate's
   layout against the control and returns its metadata, and
   `candidate_evidence(metadata)`, the evidence fields for that metadata.
