@@ -264,6 +264,8 @@ class ColdPreMinsizeUnitTests(unittest.TestCase):
 
         sentinel = "array_list.Aligned([:0]const u8,null).append"
         pointer = "mem.span__anon_1([*:0]const u8)"
+        bracket_first = "Sentinel[:0].get"
+        string_argument = 'Named("key:value").get'
         proftext = (
             ":ir\n"
             f"fx;{sentinel}\n"
@@ -272,11 +274,16 @@ class ColdPreMinsizeUnitTests(unittest.TestCase):
             "# Func Hash:\n2\n# Num Counters:\n1\n# Counter Values:\n800\n\n"
             "path/file.zig:hot_b\n"
             "# Func Hash:\n3\n# Num Counters:\n1\n# Counter Values:\n700\n\n"
+            f"{bracket_first}\n"
+            "# Func Hash:\n4\n# Num Counters:\n1\n# Counter Values:\n600\n\n"
+            f"{string_argument}\n"
+            "# Func Hash:\n5\n# Num Counters:\n1\n# Counter Values:\n500\n\n"
             "fx;cold_c\n"
-            "# Func Hash:\n4\n# Num Counters:\n1\n# Counter Values:\n1\n\n"
+            "# Func Hash:\n6\n# Num Counters:\n1\n# Counter Values:\n1\n\n"
         )
-        self.assertEqual({sentinel, pointer, "hot_b", "cold_c"}, mod.profiled_function_names(proftext))
-        self.assertEqual({sentinel, pointer, "hot_b"}, mod.profile_hot_function_names(proftext, cutoff=990_000))
+        everything = {sentinel, pointer, "hot_b", bracket_first, string_argument, "cold_c"}
+        self.assertEqual(everything, mod.profiled_function_names(proftext))
+        self.assertEqual(everything - {"cold_c"}, mod.profile_hot_function_names(proftext, cutoff=990_000))
 
     def test_check_profile_summary_aborts_on_any_field_change(self) -> None:
         from scripts.pgso import ir_cold_pre_minsize as mod
