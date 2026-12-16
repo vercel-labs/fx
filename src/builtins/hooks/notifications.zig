@@ -165,11 +165,11 @@ fn Runtime(comptime App: type) type {
         }
 
         /// While any monitor still runs, fx goes on with the run when its
-        /// next event comes, so a turn that a monitor's event opened ends
-        /// without a cue. Once the last monitor has stopped, the turn of its
-        /// last event plays one.
+        /// next event comes, so a turn that answered only monitors' events
+        /// ends without a cue. Once the last monitor has stopped, the turn of
+        /// its last event plays one.
         fn monitorKeepsRunGoing(app: *App, notification: Notification) bool {
-            if (notification.kind != .turn_end or !notification.opened_by_monitor) return false;
+            if (notification.kind != .turn_end or !notification.monitor_events_only) return false;
             if (comptime !@hasDecl(App, "monitorsRunning")) return false;
             return app.monitorsRunning();
         }
@@ -264,7 +264,7 @@ fn Runtime(comptime App: type) type {
                 // Cancellation already plays the press cue; stay silent here.
                 .interrupted, .paused => return,
             };
-            enqueue(app, .{ .kind = .turn_end, .cue = cue, .opened_by_monitor = input.opened_by_monitor });
+            enqueue(app, .{ .kind = .turn_end, .cue = cue, .monitor_events_only = input.monitor_events_only });
         }
 
         fn attentionRequiredHandler(

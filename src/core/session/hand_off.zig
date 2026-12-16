@@ -25,6 +25,10 @@ pub const HandOff = struct {
         ended: *const fn (*HandOff) bool,
         /// Awaits the ended task, a finished wait, and frees it.
         free: *const fn (*HandOff) void,
+        /// Whether the task reads the theme now, so a theme change waits
+        /// (`tests/tla/session_picker/SessionOpen.tla` ThemeHeld). Null for
+        /// a task that never reads it.
+        holds_theme: ?*const fn (*HandOff) bool = null,
     };
 };
 

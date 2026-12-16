@@ -128,6 +128,9 @@ BENCHMARK_PLANS = (
             "core.agent.presentation.inline_render.",
             "core.output.activity_runtime.",
             "core.output.worker_status.",
+            # Notice rendering runs rowCellsEnd on every cell of every notice
+            # row; keep link_rows speed-shaped alongside transcript_blocks.
+            "core.shared.link_rows.",
             "ui.transcript.",
             "ui.render_engine.",
         ),

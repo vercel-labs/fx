@@ -233,7 +233,38 @@ async function exerciseAnswerWithCancel(order) {
   }
 }
 
+/** A prompt whose signal's removeEventListener throws still ends: its events finish and the next prompt runs. */
+async function exerciseBrokenSignal() {
+  // Every model request after the first answers with text.
+  modelRequests = 1;
+  const agent = await createFxEngine({
+    backend,
+    nativeAddon: resolve(scriptDir, "../../zig-out/lib/libfx.node"),
+    ...(backend === "wasm" ? { wasm: await readFile(resolve(scriptDir, "../../zig-out/bin/fx-core.wasm")) } : {}),
+    fetch(input, init) {
+      const url = init.method === "GET" ? `http://127.0.0.1:${server.address().port}/models` : input;
+      return fetch(url, init);
+    },
+    apiKey: "cancel-key",
+    gatewayChatUrl: `http://127.0.0.1:${server.address().port}/chat`,
+    model: "cancel/model",
+  });
+  try {
+    const broken = Object.assign(new EventTarget(), { aborted: false });
+    broken.removeEventListener = () => { throw new Error("the signal broke"); };
+    const turn = agent.prompt("hello", { signal: broken });
+    const drain = (async () => { for await (const _event of turn) {} })();
+    const [result] = await withTimeout(Promise.all([turn.result, drain]), "turn with a broken signal and its event stream");
+    assert.equal(result.stopReason, "end_turn");
+    assert.equal((await withTimeout(agent.prompt("again").result, "the next prompt")).stopReason, "end_turn");
+    console.log(`${backend} prompt with a broken signal passed`);
+  } finally {
+    await withTimeout(agent.close().catch(() => {}), "cleanup");
+  }
+}
+
 try {
+  await exerciseBrokenSignal();
   await exerciseCancellation("cooperative", false);
   await exerciseCancellation("before-start", false);
   for (const settlement of ["resolve", "reject"]) {

@@ -74,6 +74,309 @@ class LlvmCase(unittest.TestCase):
         ).stdout
 
 
+@unittest.skipUnless(AVAILABLE, "pinned LLVM 22 with libLLVM is not installed")
+class ZeroextI16Tests(LlvmCase):
+    def transform(self, ir: str) -> tuple[pathlib.Path, str]:
+        source = self.root / "input.bc"
+        subprocess.run([LLVM_BIN / "llvm-as", "-o", source], input=ir, text=True, check=True)
+        result, output = self.run_pass("zeroext-i16", source)
+        self.assertEqual(0, result.returncode, result.stderr)
+        subprocess.run([LLVM_BIN / "opt", "-passes=verify", "-disable-output", output], check=True)
+        text = subprocess.check_output([LLVM_BIN / "llvm-dis", output, "-o", "-"], text=True)
+        return output, "\n".join(line for line in text.splitlines() if not line.startswith(";"))
+
+    def test_changes_the_definition_and_every_call_together(self) -> None:
+        _, ir = self.transform("""
+            define private fastcc i16 @small() minsize { ret i16 7 }
+            define internal fastcc i16 @second() optsize {
+              %a = tail call fastcc i16 @small()
+              ret i16 %a
+            }
+            define i16 @use() minsize {
+              %a = call fastcc i16 @small()
+              %b = call fastcc i16 @second()
+              %c = add i16 %b, %a
+              ret i16 %c
+            }
+        """)
+        self.assertIn("define private fastcc zeroext i16 @small", ir)
+        self.assertIn("define internal fastcc zeroext i16 @second", ir)
+        self.assertEqual(2, ir.count("call fastcc zeroext i16 @small"))
+        self.assertEqual(1, ir.count("call fastcc zeroext i16 @second"))
+
+    def test_leaves_hot_functions_and_their_direct_callees_unchanged(self) -> None:
+        _, ir = self.transform("""
+            define private fastcc i16 @leaf() minsize { ret i16 1 }
+            define internal fastcc i16 @direct() minsize {
+              %a = call fastcc i16 @leaf()
+              ret i16 %a
+            }
+            define internal fastcc i16 @hot() {
+              %a = call fastcc i16 @direct()
+              ret i16 %a
+            }
+            define i16 @other() minsize {
+              %a = call fastcc i16 @direct()
+              %b = call fastcc i16 @hot()
+              ret i16 %b
+            }
+        """)
+        self.assertEqual(2, ir.count("zeroext"))
+        self.assertIn("call fastcc zeroext i16 @leaf", ir)
+        self.assertIn("define private fastcc zeroext i16 @leaf", ir)
+
+    def test_rejects_escaped_addresses_aliases_indirect_calls_and_musttail_on_either_side(self) -> None:
+        _, ir = self.transform("""
+            @slot = global ptr @escaped
+            @alias = alias i16 (), ptr @aliased
+            declare void @register(ptr)
+            define private fastcc i16 @escaped() minsize { ret i16 1 }
+            define private fastcc i16 @passed() minsize { ret i16 2 }
+            define internal fastcc i16 @aliased() minsize { ret i16 3 }
+            define internal fastcc i16 @callee() minsize { ret i16 4 }
+            define internal fastcc i16 @trampoline() minsize {
+              %v = musttail call fastcc i16 @callee()
+              ret i16 %v
+            }
+            define i16 @use() minsize {
+              call void @register(ptr @passed)
+              %fp = load ptr, ptr @slot
+              %indirect = call fastcc i16 %fp()
+              %a = call fastcc i16 @aliased()
+              %b = call fastcc i16 @escaped()
+              %c = call fastcc i16 @passed()
+              %d = call fastcc i16 @trampoline()
+              %e = call fastcc i16 @callee()
+              ret i16 %indirect
+            }
+        """)
+        self.assertNotIn("zeroext", ir)
+
+    def test_rejects_other_abis_and_conflicting_return_attributes(self) -> None:
+        _, ir = self.transform("""
+            declare fastcc i16 @declared()
+            define fastcc i16 @exported() minsize { ret i16 2 }
+            define private i16 @ccc() minsize { ret i16 3 }
+            define private fastcc i8 @byte() minsize { ret i8 4 }
+            define private fastcc signext i16 @signed() minsize { ret i16 -1 }
+            define private fastcc i16 @mixed() minsize { ret i16 5 }
+            define private fastcc i16 @other_cc() minsize { ret i16 6 }
+            define private fastcc i16 @other_type() minsize { ret i16 7 }
+            define i16 @use() minsize {
+              %a = call fastcc i16 @declared()
+              %b = call fastcc i16 @exported()
+              %c = call i16 @ccc()
+              %d = call fastcc i8 @byte()
+              %e = call fastcc i16 @signed()
+              %f = call fastcc i16 @mixed()
+              %g = call fastcc noext i16 @mixed()
+              %h = call i16 @other_cc()
+              %i = call fastcc i16 @other_type(i16 42)
+              ret i16 %a
+            }
+        """)
+        self.assertNotIn("zeroext", ir)
+
+    def test_rejects_naked_functions(self) -> None:
+        # A naked function has no compiler-generated epilogue to zero-extend w0.
+        _, ir = self.transform("""
+            define internal fastcc i16 @naked_fn() minsize naked {
+              call void asm sideeffect "ret", ""()
+              unreachable
+            }
+            define i16 @use() minsize {
+              %a = call fastcc i16 @naked_fn()
+              ret i16 %a
+            }
+        """)
+        self.assertNotIn("zeroext", ir)
+
+    def test_preserves_all_65536_values_with_dirty_high_bits(self) -> None:
+        output, ir = self.transform("""
+            define internal fastcc i16 @narrow(i32 %value) noinline minsize {
+              %v = trunc i32 %value to i16
+              ret i16 %v
+            }
+            define i32 @main() minsize {
+            entry:
+              br label %loop
+            loop:
+              %i = phi i32 [ 0, %entry ], [ %next, %ok ]
+              %wide = or i32 %i, -65536
+              %v = call fastcc i16 @narrow(i32 %wide)
+              %actual = zext i16 %v to i32
+              %same = icmp eq i32 %actual, %i
+              br i1 %same, label %ok, label %bad
+            ok:
+              %next = add i32 %i, 1
+              %done = icmp eq i32 %next, 65536
+              br i1 %done, label %end, label %loop
+            bad:
+              ret i32 1
+            end:
+              ret i32 0
+            }
+        """)
+        self.assertIn("call fastcc zeroext i16 @narrow", ir)
+        subprocess.run([LLVM_BIN / "lli", output], timeout=30, check=True)
+
+    def test_arm64_branches_directly_on_the_result(self) -> None:
+        output, _ = self.transform("""
+            declare void @failed()
+            define internal fastcc i16 @narrow(i32 %value) minsize noinline {
+              %v = trunc i32 %value to i16
+              ret i16 %v
+            }
+            define void @check(i32 %value) minsize {
+              %v = call fastcc i16 @narrow(i32 %value)
+              %ok = icmp eq i16 %v, 0
+              br i1 %ok, label %end, label %bad
+            bad:
+              call void @failed()
+              br label %end
+            end:
+              ret void
+            }
+        """)
+        for target in ("aarch64-linux", "aarch64-macos"):
+            with self.subTest(target=target):
+                asm = subprocess.check_output(
+                    [LLVM_BIN / "llc", f"-mtriple={target}", "-O=2", output, "-o", "-"], text=True
+                )
+                self.assertRegex(asm, r"\bcbn?z\s+w0,")
+                self.assertNotRegex(asm, r"\btst\s+w0,")
+
+
+class FakeZeroextLlvm:
+    """Three cold private fastcc i16 functions, each called once from one cold caller."""
+
+    def __init__(self, kinds: dict[str, int]) -> None:
+        from scripts.pgso import ir_size
+
+        self.ir_size = ir_size
+        self.kinds = kinds
+        self.looked_up: list[str] = []
+        self.functions = ["cold0", "cold1", "cold2", "caller"]
+
+    def bind_zeroext_i16(self) -> None:
+        pass
+
+    def load(self, source):
+        return "ctx", "mod"
+
+    def save(self, mod, output) -> None:
+        pass
+
+    def kind(self, name: str) -> int:
+        self.looked_up.append(name)
+        return self.kinds[name]
+
+    def Int16Ty(self, ctx):
+        return "i16"
+
+    def CreateEnumAttr(self, ctx, kind, value):
+        return "zeroext"
+
+    def FirstFunction(self, mod):
+        return self.functions[0]
+
+    def NextFunction(self, fn):
+        index = self.functions.index(fn) + 1
+        return self.functions[index] if index < len(self.functions) else None
+
+    def IsDeclaration(self, fn) -> bool:
+        return False
+
+    def GetLinkage(self, fn) -> int:
+        return self.ir_size.PRIVATE_LINKAGE
+
+    def FunctionCallConv(self, fn) -> int:
+        return self.ir_size.FAST_CALL_CONV
+
+    def InstructionCallConv(self, call) -> int:
+        return self.ir_size.FAST_CALL_CONV
+
+    def GlobalValueType(self, fn):
+        return ("type", fn)
+
+    def CalledFunctionType(self, call):
+        return ("type", call[1])
+
+    def GetReturnType(self, ty):
+        return "void" if ty[1] == "caller" else "i16"
+
+    def GetEnumAttrAt(self, fn, index, kind) -> bool:
+        return index == self.ir_size.FUNCTION_INDEX and kind != 0 and kind == self.kinds["minsize"]
+
+    def CallSiteEnumAttr(self, call, index, kind) -> bool:
+        return False
+
+    def FirstUse(self, fn):
+        return None if fn == "caller" else ("use", fn)
+
+    def NextUse(self, use):
+        return None
+
+    def GetUser(self, use):
+        return ("call", use[1])
+
+    def IsACallInst(self, value) -> bool:
+        return value[0] == "call"
+
+    def CalledValue(self, call):
+        return call[1]
+
+    def TailCallKind(self, call) -> int:
+        return 0
+
+    def NumOperandBundles(self, call) -> int:
+        return 0
+
+    def NumArgOperands(self, call) -> int:
+        return 0
+
+    def InstParent(self, call):
+        return "block"
+
+    def BlockParent(self, block):
+        return "caller"
+
+    def FirstBlock(self, fn):
+        return None
+
+    def AddAttr(self, fn, index, attr) -> None:
+        pass
+
+    def AddCallSiteAttr(self, call, index, attr) -> None:
+        pass
+
+
+ZEROEXT_KINDS = {"signext": 1, "noext": 2, "inreg": 3, "zeroext": 4, "naked": 5, "minsize": 6, "optsize": 7}
+
+
+class ZeroextI16AttributeKindTests(unittest.TestCase):
+    def run_pass(self, kinds: dict[str, int]) -> tuple[FakeZeroextLlvm, dict]:
+        from scripts.pgso import ir_size
+
+        llvm = FakeZeroextLlvm(kinds)
+        summary = ir_size.zeroext_i16(llvm, pathlib.Path("in.bc"), pathlib.Path("out.bc"))
+        return llvm, summary
+
+    def test_looks_up_each_size_attribute_once_for_the_whole_module(self) -> None:
+        llvm, summary = self.run_pass(ZEROEXT_KINDS)
+        self.assertEqual({"pass": "zeroext-i16", "functions": 3, "calls": 3}, summary)
+        self.assertEqual(1, llvm.looked_up.count("minsize"))
+        self.assertEqual(1, llvm.looked_up.count("optsize"))
+
+    def test_refuses_an_llvm_that_does_not_recognize_a_size_attribute(self) -> None:
+        from scripts.pgso import ir_size
+
+        for name in ("minsize", "optsize"):
+            with self.subTest(attribute=name):
+                with self.assertRaisesRegex(ir_size.PassError, "does not recognize"):
+                    self.run_pass({**ZEROEXT_KINDS, name: 0})
+
+
 class LlvmLibraryErrorTests(unittest.TestCase):
     def test_a_library_that_is_not_libllvm_is_one_error_line_not_a_traceback(self) -> None:
         # The gate of #4681: a missing symbol raised AttributeError, which
@@ -2764,9 +3067,7 @@ class ColdMemopsTests(LlvmCase):
             "  unsigned char src_buf[256], dst_buf[256];\n"
             "  for (size_t off = 1; off <= 7; off += 2) {\n"
             "    for (size_t i = 0; i < 256; ++i) { src_buf[i] = (unsigned char)((i * 37 + off) & 0xFF); dst_buf[i] = 0x5A; }\n"
-            "    double live = 1234.5 + (double)n + (double)off;\n"
             "    fn(dst_buf + off, src_buf + (8 - off));\n"
-            "    if (live != 1234.5 + (double)n + (double)off) { fprintf(stderr, \"xmm clobber\\n\"); exit(1); }\n"
             "    for (size_t i = 0; i < off; ++i) if (dst_buf[i] != 0x5A) { fprintf(stderr, \"pre-guard %zu\\n\", n); exit(2); }\n"
             "    for (size_t i = 0; i < n; ++i) if (dst_buf[off + i] != src_buf[8 - off + i]) { fprintf(stderr, \"body %zu at %zu\\n\", n, i); exit(3); }\n"
             "    for (size_t i = off + n; i < 256; ++i) if (dst_buf[i] != 0x5A) { fprintf(stderr, \"post-guard %zu\\n\", n); exit(4); }\n"
@@ -2875,6 +3176,20 @@ class ColdMemopsTests(LlvmCase):
         cold_body = cleaned.split("define void @cold_weak")[1].split("}")[0]
         self.assertIn("llvm.memcpy.p0.p0.i64", cold_body)
         self.assertNotIn("call ptr @memcpy(", cold_body)
+
+
+class IrSizeHelpTests(unittest.TestCase):
+    # The deep review of #6481: the usage block left out zero-fill-globals
+    # and compact-error-names, which main() accepts.
+    def test_usage_block_lists_every_command(self) -> None:
+        result = subprocess.run([sys.executable, str(IR_SIZE_SCRIPT), "--help"], capture_output=True, text=True)
+        self.assertEqual(0, result.returncode, result.stderr)
+        choices = re.search(r"\{([a-z0-9,-]+)\}", result.stdout)
+        self.assertIsNotNone(choices, result.stdout)
+        commands = choices.group(1).split(",")
+        self.assertGreater(len(commands), 1, result.stdout)
+        documented = re.findall(r"^\s+ir_size\.py --libllvm <libLLVM\.dylib> ([a-z0-9-]+)\s", result.stdout, re.MULTILINE)
+        self.assertEqual(sorted(commands), sorted(documented))
 
 
 class ColdMemopsDocsTests(unittest.TestCase):

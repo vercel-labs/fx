@@ -7,8 +7,12 @@
 # team) must pass. design-b-knowable shows the rule design B cannot keep: a
 # default row fx had time to check is refused. Each current-*.cfg shows a rule
 # the code on main breaks, and each mutant-*.cfg plants a bug in design A that
-# its rule must catch. design-*-n3 check both designs with three teams
-# (about 2 minutes on 8 CPUs). simulate-* run random behaviors; SIM_RUNS sets how many
+# its rule must catch; current-fresh and mutant-fresh-save-first save a new
+# fx login vercel login before its team check, mutant-fresh-save-unanswered
+# saves it when AI Gateway did not answer the check, and
+# mutant-fresh-save-on-stop saves it after a Ctrl+C or a hang-up stopped the
+# check. design-*-n3 check both designs
+# with three teams, without the fresh sign-in (about 2 minutes on 8 CPUs). simulate-* run random behaviors; SIM_RUNS sets how many
 # (default 20000).
 #
 # Needs Java 11+ and tla2tools.jar, as ../README.md describes.
@@ -33,6 +37,7 @@ TeamPick current-record RefusalRecorded
 TeamPick current-presser DefaultPresserSwitches
 TeamPick current-knowable KnowableDefaultNotRefused
 TeamPick current-sso SsoPickStartsSignIn
+TeamPick current-fresh RefusedTeamNeverReplacesLogin
 TeamPick mutant-default-saved NeverDefaultKnownRefused
 TeamPick mutant-busy-refuses PassingNeverRefused
 TeamPick mutant-no-cap RetriesBounded
@@ -46,6 +51,9 @@ TeamPick mutant-sso-no-recheck RefusedNeverCommitted
 TeamPick mutant-sso-no-select SsoSuccessSelectsTeam
 TeamPick mutant-any401-login TeamLevel401NotLogin
 TeamPick mutant-silent-swap SwapLossTold
+TeamPick mutant-fresh-save-first RefusedTeamNeverReplacesLogin
+TeamPick mutant-fresh-save-unanswered RefusedTeamNeverReplacesLogin
+TeamPick mutant-fresh-save-on-stop RefusedTeamNeverReplacesLogin
 TeamPick simulate-a simulate $sim
 TeamPick simulate-b simulate $sim
 EOT

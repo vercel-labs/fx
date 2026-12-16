@@ -71,7 +71,7 @@ def session_id(index: int) -> str:
 
 
 def log_text(sid: str, workspace: str, ts: int) -> str:
-    w = json.dumps(workspace)
+    w = json.dumps(workspace, ensure_ascii=False)
     lines = [
         f'{{"v":1,"seq":1,"ts":{ts},"kind":"session_created","id":"{sid}","workspace":{w},"role":"root","host":"app"',
         f'{{"v":1,"seq":2,"ts":{ts},"kind":"turn_started","turn":1',
@@ -84,7 +84,7 @@ def log_text(sid: str, workspace: str, ts: int) -> str:
 
 
 def index_line(sid: str, workspace: str, ts: int, log_len: int) -> str:
-    w = json.dumps(workspace)
+    w = json.dumps(workspace, ensure_ascii=False)
     opened = ",".join([str(ts)] + ["0"] * (HOST_COUNT - 1))
     return framed(
         f'{{"op":"put","id":"{sid}","role":"root","host":"app","workspace":{w},"origin":{w},'

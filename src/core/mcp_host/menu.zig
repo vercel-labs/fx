@@ -6,11 +6,17 @@
 //! TLA+ model: `tests/tla/mcp_host/HostLifecycle.tla`.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const fmt_rt = @import("../shared/fmt_rt.zig");
 const fuzzy_match = @import("../shared/fuzzy_match.zig");
+const sort_utils = @import("../shared/sort_utils.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const runtime = @import("runtime.zig");
 const status_words = @import("status_words.zig");
+const menu_selection = @import("menu_selection.zig");
+
+pub const Selection = menu_selection.Selection;
+pub const Item = menu_selection.Item;
 
 pub const Screen = enum { list, server, confirm };
 
@@ -65,6 +71,39 @@ pub fn rowsOf(a: std.mem.Allocator, statuses: []const runtime.Status) std.mem.Al
     const out = try a.alloc(Row, statuses.len);
     for (statuses, out) |status, *row| row.* = .{ .status = status, .target = status.target };
     return out;
+}
+
+/// The words of the `/mcp` command a choice runs on a server, after `/mcp`:
+/// the verb, for Remove the file it edits, and the server's name. The
+/// server's screen shows them and the menu runs them (`commandOf`), so the
+/// two never differ.
+pub const Command = struct {
+    buf: [3][]const u8 = undefined,
+    len: usize = 0,
+
+    pub fn words(c: *const Command) []const []const u8 {
+        return c.buf[0..c.len];
+    }
+
+    fn add(c: *Command, word: []const u8) void {
+        c.buf[c.len] = word;
+        c.len += 1;
+    }
+};
+
+/// The command `choice` runs on `row`. Remove names the file the server
+/// comes from, which its question names too, so it removes that entry also
+/// when both files have the server.
+pub fn commandOf(choice: Choice, row: Row) Command {
+    var c: Command = .{};
+    c.add(choice.verb());
+    if (choice == .remove) switch (row.status.source) {
+        .profile => c.add("--global"),
+        .workspace => c.add("--project"),
+        .acp, .mod => {},
+    };
+    c.add(row.status.name);
+    return c;
 }
 
 pub const max_choices = 4;
@@ -161,24 +200,61 @@ pub const Layout = struct {
     /// While a sign-in waits for the browser: its address, wrapped, after
     /// the heading. Nothing there is selectable.
     waiting: usize = 0,
+    /// Whether a tool filter is typed.
+    filtering: bool = false,
 
     pub fn lines(l: Layout) usize {
         return l.lead + l.choices + l.gap + l.waiting + l.tools;
     }
 
-    pub fn selectable(l: Layout) usize {
-        return l.choices + l.tools;
+    /// The line the item at place `at` among the choices, then the tools,
+    /// is on.
+    pub fn line(l: Layout, at: usize) usize {
+        return if (at < l.choices) l.lead + at else l.lead + l.choices + l.gap + l.waiting + (at - l.choices);
     }
 
-    /// The line the `cursor`th selectable item is on.
-    pub fn line(l: Layout, cursor: usize) usize {
-        return if (cursor < l.choices) l.lead + cursor else l.lead + l.choices + l.gap + l.waiting + (cursor - l.choices);
+    pub fn counts(l: Layout) menu_selection.Counts {
+        return .{ .choices = l.choices, .tools = l.tools, .filtering = l.filtering };
+    }
+
+    /// What the screen draws selected for `s`, and Enter acts on; null when
+    /// nothing is, as while a tool filter keeps no tool.
+    pub fn selected(l: Layout, s: Selection) ?Item {
+        return menu_selection.selected(menu_selection.fit(s, l.counts()), l.counts());
+    }
+
+    /// Where `s` is among the choices, then the tools.
+    pub fn position(l: Layout, s: Selection) usize {
+        return menu_selection.position(menu_selection.fit(s, l.counts()), l.counts());
     }
 
     /// Content lines shown; when everything doesn't fit, a row goes to the
     /// count of what's below.
     pub fn shown(l: Layout) usize {
-        return if (l.lines() <= l.window) l.lines() else @max(l.window -| 1, 1);
+        return l.shownIn(l.window);
+    }
+
+    /// Content lines a screen `window` lines tall shows. One that scrolls
+    /// keeps a row for the count of what's below, but never for a line the
+    /// selection needs.
+    pub fn shownIn(l: Layout, window: usize) usize {
+        return if (l.lines() <= window) l.lines() else @max(window -| 1, 1);
+    }
+
+    /// The first line a screen `window` lines tall shows after it showed
+    /// `top` first: the place of `s` stays in view, and the first choice
+    /// brings the facts back where they fit above it. The menu's moves and
+    /// the panel's draw both read it, so they never disagree.
+    pub fn scrollTop(l: Layout, top: usize, s: Selection, window: usize) usize {
+        if (l.lines() <= window) return 0;
+        const shown_lines = l.shownIn(window);
+        const place = l.position(s);
+        const at = l.line(place);
+        if (place == 0 and at < shown_lines) return 0;
+        var first = top;
+        if (at < first) first = at;
+        if (at >= first + shown_lines) first = at + 1 - shown_lines;
+        return @min(first, l.lines() - shown_lines);
     }
 };
 
@@ -209,6 +285,7 @@ pub fn serverLayout(row: Row, tools: Tools, filter: []const u8, window: usize) L
         .gap = 2,
         .tools = toolCount(tools, filter),
         .window = window,
+        .filtering = filter.len > 0,
     };
 }
 
@@ -219,9 +296,9 @@ pub const State = struct {
     screen: Screen = .list,
     selected_len: usize = 0,
     selected_buf: [name_capacity]u8 = undefined,
-    /// On a server's screen: the selected item (its choices, then its
-    /// tools), and the first line shown.
-    cursor: usize = 0,
+    /// On a server's screen: the selected choice or tool
+    /// (`menu_selection.zig`), and the first line shown.
+    selection: Selection = .{},
     top: usize = 0,
     /// The lines a server's screen shows below its title: `server_window`,
     /// or fewer when the terminal is short. A move keeps the selection in
@@ -275,7 +352,9 @@ pub const Effect = union(enum) {
     open: []const u8,
     /// Back to the list: its tools aren't needed any more.
     back,
-    run: struct { choice: Choice, server: []const u8 },
+    /// A choice ran: `command` holds its words, the ones the server's
+    /// screen shows beside it.
+    run: struct { choice: Choice, server: []const u8, command: Command },
 };
 
 pub const View = struct {
@@ -296,13 +375,20 @@ pub const View = struct {
 /// address. A shorter panel shows fewer, its `State.window`.
 pub const server_window: usize = 12;
 
+/// The servers the list keeps with `filter` typed, by their place in `rows`.
+pub fn listKeeps(rows: []const Row, filter: []const u8) fuzzy_match.Filter(ServerMatches) {
+    return .init(.{ .rows = rows, .filter = filter }, rows.len);
+}
+
 /// What `s` shows of `rows` with `filter` typed, the list's rows going into
-/// `buf`. On a server's screen `filter` narrows its tools instead.
+/// `buf`. On a server's screen `filter` narrows its tools instead. The keys
+/// and the screen must see the same list, so `buf` holds every row, or none
+/// when the caller wants only the open server.
 pub fn viewOf(s: *const State, rows: []const Row, filter: []const u8, tools: Tools, buf: []Row) View {
     var n: usize = 0;
     var open_row: ?Row = null;
     var attention_len: usize = 0;
-    const servers: fuzzy_match.Filter(ServerMatches) = .init(.{ .rows = rows, .filter = filter }, rows.len);
+    const servers = listKeeps(rows, filter);
     // The servers that need attention first, then the ones that work, each
     // group by name.
     for ([_]bool{ true, false }) |attention_pass| {
@@ -315,7 +401,7 @@ pub fn viewOf(s: *const State, rows: []const Row, filter: []const u8, tools: Too
             buf[n] = r;
             n += 1;
         }
-        std.sort.insertion(Row, buf[group_start..n], {}, byName);
+        sort_utils.sort(Row, buf[group_start..n], {}, byName);
     }
     var v: View = .{ .rows = buf[0..n], .attention_len = attention_len, .open = open_row };
     if (open_row) |r| v.layout = serverLayout(r, tools, filter, s.window);
@@ -324,16 +410,20 @@ pub fn viewOf(s: *const State, rows: []const Row, filter: []const u8, tools: Too
 
 /// Alphabetical, ignoring case, like a directory listing.
 fn byName(_: void, a: Row, b: Row) bool {
+    if (builtin.is_test) test_name_compares += 1;
     return std.ascii.lessThanIgnoreCase(a.status.name, b.status.name);
 }
 
+/// Test builds only: how many times `byName` compared two servers.
+var test_name_compares: if (builtin.is_test) usize else void = if (builtin.is_test) 0 else {};
+
 /// A new tool filter on a server's screen selects the first tool it keeps,
-/// so Enter can't run a choice by surprise; with no filter, or no tool
-/// left, the selection goes back to the first choice.
-pub fn filterChanged(s: *State, view: View, filtering: bool) void {
+/// and nothing while it keeps none, so Enter can't run a choice by surprise;
+/// with no filter the selection goes back to the first choice.
+pub fn filterChanged(s: *State, view: View) void {
     if (s.screen != .server) return;
     const l = view.layout;
-    s.cursor = if (filtering and l.tools > 0) l.choices else 0;
+    s.selection = menu_selection.filtered(l.counts());
     s.top = 0;
     keepVisible(s, l);
 }
@@ -349,12 +439,12 @@ pub fn settle(s: *State, view: View) Effect {
     if (view.open == null) {
         s.screen = .list;
         s.confirm = null;
-        s.cursor = 0;
+        s.selection = .{};
         s.top = 0;
         return .back;
     }
     const l = view.layout;
-    if (l.selectable() > 0) s.cursor = @min(s.cursor, l.selectable() - 1) else s.cursor = 0;
+    s.selection = menu_selection.fit(s.selection, l.counts());
     keepVisible(s, l);
     return .none;
 }
@@ -371,7 +461,8 @@ pub fn press(s: *State, view: View, key: Key) Effect {
                     const name = view.rows[i].status.name;
                     s.select(name);
                     s.screen = .server;
-                    s.cursor = 0;
+                    // Its tools load from now on, and the composer is empty.
+                    s.selection = menu_selection.opened(serverLayout(view.rows[i], .loading, "", s.window).counts());
                     s.top = 0;
                     return .{ .open = name };
                 },
@@ -382,29 +473,31 @@ pub fn press(s: *State, view: View, key: Key) Effect {
         .server => {
             const r = view.open orelse return settle(s, view);
             const l = view.layout;
-            // A move starts from the lines the panel draws, which differ
-            // from `top` after the terminal shrinks.
+            // A key acts on what the panel draws: the selection it draws,
+            // and the lines, which differ from `top` after the terminal
+            // shrinks.
+            s.selection = menu_selection.fit(s.selection, l.counts());
             if (key == .up or key == .down) keepVisible(s, l);
             switch (key) {
-                .up => s.cursor -|= 1,
-                .down => if (s.cursor + 1 < l.selectable()) {
-                    s.cursor += 1;
-                },
+                .up => s.selection = menu_selection.up(s.selection, l.counts()),
+                .down => s.selection = menu_selection.down(s.selection, l.counts()),
                 .left, .right => {},
                 .enter => {
                     var buf: [max_choices]Choice = undefined;
                     const cs = choices(r, &buf);
-                    if (s.cursor >= cs.len) return .none;
-                    const c = cs[s.cursor];
-                    if (!c.asks()) return .{ .run = .{ .choice = c, .server = r.status.name } };
+                    const chosen = switch (l.selected(s.selection) orelse return .none) {
+                        .choice => |i| cs[i],
+                        .tool => return .none,
+                    };
+                    if (!chosen.asks()) return .{ .run = .{ .choice = chosen, .server = r.status.name, .command = commandOf(chosen, r) } };
                     s.screen = .confirm;
-                    s.confirm = c;
+                    s.confirm = chosen;
                     s.answer_no = false;
                     return .none;
                 },
                 .escape => {
                     s.screen = .list;
-                    s.cursor = 0;
+                    s.selection = .{};
                     s.top = 0;
                     return .back;
                 },
@@ -433,10 +526,10 @@ pub fn press(s: *State, view: View, key: Key) Effect {
                     s.screen = if (c == .remove) .list else .server;
                     s.confirm = null;
                     if (c == .remove) {
-                        s.cursor = 0;
+                        s.selection = .{};
                         s.top = 0;
                     }
-                    return .{ .run = .{ .choice = c, .server = r.status.name } };
+                    return .{ .run = .{ .choice = c, .server = r.status.name, .command = commandOf(c, r) } };
                 },
                 .escape => {
                     s.screen = .server;
@@ -451,15 +544,7 @@ pub fn press(s: *State, view: View, key: Key) Effect {
 }
 
 fn keepVisible(s: *State, l: Layout) void {
-    if (l.lines() <= l.window or s.cursor == 0) {
-        s.top = 0;
-        return;
-    }
-    const at = l.line(s.cursor);
-    const shown = l.shown();
-    if (at < s.top) s.top = at;
-    if (at >= s.top + shown) s.top = at + 1 - shown;
-    s.top = @min(s.top, l.lines() - shown);
+    s.top = l.scrollTop(s.top, s.selection, l.window);
 }
 
 /// How long news of a sign-in stays on the status line.
@@ -479,13 +564,14 @@ pub const max_sign_in_text_bytes: usize = 16 * 1024;
 pub const startup_quiet_ms: i64 = 10_000;
 
 /// Whether servers started `since_start_ms` ago are done starting: none is
-/// still idle, connecting, or retrying, or `startup_quiet_ms` passed. Until
+/// still connecting or retrying, or `startup_quiet_ms` passed. An idle server
+/// waits until something needs it, so it holds nothing back. Until
 /// then the count of servers that need the user would climb while they
 /// report in, so the status line waits and shows the total once.
 pub fn startupSettled(statuses: []const runtime.Status, since_start_ms: i64) bool {
     if (since_start_ms >= startup_quiet_ms) return true;
     for (statuses) |s| switch (s.state) {
-        .idle, .connecting, .retrying => if (!needsAttention(s)) return false,
+        .connecting, .retrying => if (!needsAttention(s)) return false,
         else => {},
     };
     return true;
@@ -679,10 +765,11 @@ test "the status line waits for servers to finish starting, at most startup_quie
     const ready: runtime.Status = .{ .name = "a", .source = .profile, .transport = .http, .state = .ready };
     const login: runtime.Status = .{ .name = "b", .source = .profile, .transport = .http, .state = .idle, .needs_login = true };
     const connecting: runtime.Status = .{ .name = "c", .source = .profile, .transport = .http, .state = .connecting };
-    const never_started: runtime.Status = .{ .name = "d", .source = .profile, .transport = .stdio, .state = .idle };
+    const waits_for_need: runtime.Status = .{ .name = "d", .source = .profile, .transport = .stdio, .state = .idle };
     // A server still starting holds the line back.
     try testing.expect(!startupSettled(&.{ ready, login, connecting }, 100));
-    try testing.expect(!startupSettled(&.{ ready, never_started }, 100));
+    // One that waits until something needs it does not.
+    try testing.expect(startupSettled(&.{ ready, waits_for_need }, 100));
     // Waiting on a login is an answer, not a server still starting.
     try testing.expect(startupSettled(&.{ ready, login }, 100));
     // A slow server doesn't hold it back for long.
@@ -839,6 +926,26 @@ test "the list shows the servers that need attention first, then the ones that w
     try testing.expectEqual(@as(usize, 0), viewOf(&s, &rows, "doc", .loading, &buf).attention_len);
 }
 
+test "the list sorts thousands of servers by name in n log n comparisons" {
+    // In config order s4999 down to s0000, the worst order for an insertion sort.
+    const count: usize = 5000;
+    const rows = try testing.allocator.alloc(Row, count);
+    defer testing.allocator.free(rows);
+    const names = try testing.allocator.alloc([5]u8, count);
+    defer testing.allocator.free(names);
+    for (rows, names, 0..) |*r, *n, i| r.* = testRow(try std.mem.print(n, "s{d:0>4}", .{count - 1 - i}), .ready, .{});
+    const buf = try testing.allocator.alloc(Row, count);
+    defer testing.allocator.free(buf);
+    var s: State = .{};
+    open(&s);
+    test_name_compares = 0;
+    const v = viewOf(&s, rows, "", .loading, buf);
+    const compares = test_name_compares;
+    try testing.expectEqual(count, v.rows.len);
+    for (v.rows[0 .. count - 1], v.rows[1..]) |a, b| try testing.expect(byName({}, a, b));
+    try testing.expect(compares <= 2 * count * std.math.log2_int_ceil(usize, count));
+}
+
 test "the list opens on the first server that needs attention, and Enter, Enter logs it in" {
     const rows = [_]Row{
         testRow("aws", .ready, .{}),
@@ -899,7 +1006,7 @@ test "on a server, the next step is selected, and asking actions confirm first" 
     try testing.expectEqual(Screen.confirm, s.screen);
     // Nothing moves while the confirmation is open, and Esc cancels it.
     _ = press(&s, view, .up);
-    try testing.expectEqual(@as(usize, 1), s.cursor);
+    try testing.expectEqual(Selection{ .index = 1 }, s.selection);
     _ = press(&s, view, .escape);
     try testing.expectEqual(Screen.server, s.screen);
     _ = press(&s, view, .enter);
@@ -907,13 +1014,13 @@ test "on a server, the next step is selected, and asking actions confirm first" 
     try testing.expectEqual(Choice.remove, removed.run.choice);
     // Confirmed, Remove goes straight back to the list.
     try testing.expectEqual(Screen.list, s.screen);
-    try testing.expectEqual(@as(usize, 0), s.cursor);
+    try testing.expectEqual(Selection{}, s.selection);
     try testing.expectEqual(Effect.close, press(&s, view, .escape));
 }
 
 test "a question on its row chooses yes or no with left and right" {
     const r = testRow("linear", .failed, .{ .needs_login = true });
-    var s: State = .{ .active = true, .screen = .server, .cursor = 1 };
+    var s: State = .{ .active = true, .screen = .server, .selection = .{ .index = 1 } };
     const view: View = .{ .rows = &.{}, .open = r, .layout = serverLayout(r, .needs_login, "", 9) };
     _ = press(&s, view, .enter);
     try testing.expectEqual(Screen.confirm, s.screen);
@@ -939,6 +1046,32 @@ test "a question on its row chooses yes or no with left and right" {
     try testing.expectEqual(Choice.approve, press(&a, approval, .enter).run.choice);
 }
 
+test "Remove runs on the file its server comes from, so a name in both files still goes" {
+    // `/mcp remove NAME` alone refuses a name that both files define.
+    const cases = [_]struct { row: Row, words: []const []const u8 }{
+        .{ .row = testRow("dup", .ready, .{}), .words = &.{ "remove", "--global", "dup" } },
+        .{ .row = testRow("dup", .ready, .{ .source = .workspace }), .words = &.{ "remove", "--project", "dup" } },
+        .{ .row = testRow("dup", .ready, .{ .source = .acp }), .words = &.{ "remove", "dup" } },
+    };
+    for (cases) |case| {
+        var s: State = .{ .active = true, .screen = .confirm, .confirm = .remove };
+        const view: View = .{ .rows = &.{}, .open = case.row, .layout = serverLayout(case.row, .loading, "", 9) };
+        const run = press(&s, view, .enter).run;
+        try testing.expectEqual(Choice.remove, run.choice);
+        const words = run.command.words();
+        try testing.expectEqual(case.words.len, words.len);
+        for (case.words, words) |want, got| try testing.expectEqualStrings(want, got);
+    }
+    // Every other choice runs its verb on the name alone.
+    const r = testRow("linear", .failed, .{ .needs_login = true });
+    var s: State = .{ .active = true, .screen = .server };
+    const run = press(&s, .{ .rows = &.{}, .open = r, .layout = serverLayout(r, .needs_login, "", 9) }, .enter).run;
+    const words = run.command.words();
+    try testing.expectEqual(@as(usize, 2), words.len);
+    try testing.expectEqualStrings("login", words[0]);
+    try testing.expectEqualStrings("linear", words[1]);
+}
+
 test "the selection moves on from the choices through the tools, and the screen scrolls" {
     var tools: [30]Tool = undefined;
     for (&tools) |*t| t.* = .{ .name = "t", .description = "" };
@@ -951,14 +1084,14 @@ test "the selection moves on from the choices through the tools, and the screen 
     var s: State = .{ .active = true, .screen = .server };
     const view: View = .{ .rows = &.{}, .open = r, .layout = layout };
     for (0..10) |_| _ = press(&s, view, .down);
-    try testing.expectEqual(@as(usize, 10), s.cursor);
+    try testing.expectEqual(@as(usize, 10), layout.position(s.selection));
     // The selected tool is in view, above the count of what's below.
-    const at = layout.line(s.cursor);
+    const at = layout.line(layout.position(s.selection));
     try testing.expect(at >= s.top and at < s.top + layout.shown());
     // Enter on a tool does nothing.
     try testing.expectEqual(Effect.none, press(&s, view, .enter));
     for (0..40) |_| _ = press(&s, view, .down);
-    try testing.expectEqual(@as(usize, 31), s.cursor);
+    try testing.expectEqual(@as(usize, 31), layout.position(s.selection));
     try testing.expectEqual(layout.lines() - layout.shown(), s.top);
     for (0..40) |_| _ = press(&s, view, .up);
     try testing.expectEqual(@as(usize, 0), s.top);
@@ -973,13 +1106,14 @@ test "a move on a short panel starts from the lines it draws" {
     const all: Tools = .{ .ready = &tools };
     // On the full panel the fifth item is on line 10, and line 0 is on top.
     for (0..4) |_| _ = press(&s, viewOf(&s, &rows, "", all, &.{}), .down);
-    try testing.expectEqual(@as(usize, 10), viewOf(&s, &rows, "", all, &.{}).layout.line(s.cursor));
+    const full = viewOf(&s, &rows, "", all, &.{}).layout;
+    try testing.expectEqual(@as(usize, 10), full.line(full.position(s.selection)));
     try testing.expectEqual(@as(usize, 0), s.top);
     // A short terminal draws 6 lines: lines 6 to 10, then the count below.
     s.window = 6;
     // ↑ selects line 9, which is drawn already, so the lines stay.
     _ = press(&s, viewOf(&s, &rows, "", all, &.{}), .up);
-    try testing.expectEqual(@as(usize, 3), s.cursor);
+    try testing.expectEqual(@as(usize, 3), full.position(s.selection));
     try testing.expectEqual(@as(usize, 6), s.top);
     _ = settle(&s, viewOf(&s, &rows, "", all, &.{}));
     try testing.expectEqual(@as(usize, 6), s.top);
@@ -999,6 +1133,45 @@ test "a move on a short panel starts from the lines it draws" {
     try testing.expectEqual(@as(usize, 7), f.top);
 }
 
+test "on a short panel, a tool filter on a server with no choice keeps why or the tool it keeps in view" {
+    const tools = [_]Tool{.{ .name = "echo", .description = "Echo text" }};
+    const r = testRow("modsrv", .ready, .{ .source = .mod });
+    for ([_][]const u8{ "zzz", "echo" }) |filter| {
+        for (1..6) |window| {
+            var s: State = .{ .active = true, .screen = .server, .window = window };
+            const l = serverLayout(r, .{ .ready = &tools }, filter, window);
+            try testing.expectEqual(@as(usize, 0), l.choices);
+            try testing.expect(l.lines() > l.window);
+            filterChanged(&s, .{ .rows = &.{}, .open = r, .layout = l });
+            // The line after the blank says no tool matches, or the tool
+            // that does is on the line after the heading.
+            const must_show = if (l.tools == 0) l.lead + 1 else l.line(0);
+            try testing.expect(must_show >= s.top and must_show < s.top + l.shown());
+        }
+    }
+}
+
+test "on a short panel, Up onto the first choice keeps it in view" {
+    var tools: [3]Tool = undefined;
+    for (&tools) |*t| t.* = .{ .name = "t", .description = "" };
+    const r = testRow("github", .ready, .{});
+    for (1..6) |window| {
+        const l = serverLayout(r, .{ .ready = &tools }, "", window);
+        var s: State = .{ .active = true, .screen = .server, .window = window };
+        const view: View = .{ .rows = &.{}, .open = r, .layout = l };
+        _ = press(&s, view, .down);
+        _ = press(&s, view, .up);
+        try testing.expectEqual(@as(usize, 0), l.position(s.selection));
+        try testing.expect(l.lead >= s.top and l.lead < s.top + l.shown());
+    }
+    // Where the first choice fits below the facts, the facts show too.
+    const tall = serverLayout(r, .{ .ready = &tools }, "", 6);
+    var s: State = .{ .active = true, .screen = .server, .window = 6 };
+    _ = press(&s, .{ .rows = &.{}, .open = r, .layout = tall }, .down);
+    _ = press(&s, .{ .rows = &.{}, .open = r, .layout = tall }, .up);
+    try testing.expectEqual(@as(usize, 0), s.top);
+}
+
 test "typing on a server's screen narrows its tools; the list keeps its own filter" {
     const tools = [_]Tool{
         .{ .name = "search_logs", .description = "Find log lines" },
@@ -1014,16 +1187,19 @@ test "typing on a server's screen narrows its tools; the list keeps its own filt
     try testing.expectEqual(@as(?Tool, null), nthTool(&tools, "flag", 1));
     try testing.expectEqual(@as(usize, 0), toolCount(.loading, ""));
 
-    // A filter selects the first tool it keeps, past the choices; none left,
-    // or none typed, goes back to the first choice.
-    var s: State = .{ .active = true, .screen = .server, .cursor = 4 };
+    // A filter selects the first tool it keeps, past the choices, and
+    // nothing while it keeps none; none typed goes back to the first choice.
+    var s: State = .{ .active = true, .screen = .server, .selection = .{ .index = 1 } };
     var layout = serverLayout(r, .{ .ready = &tools }, "monitor", 8);
     try testing.expectEqual(@as(usize, 1), layout.tools);
-    filterChanged(&s, .{ .rows = &.{}, .open = r, .layout = layout }, true);
-    try testing.expectEqual(layout.choices, s.cursor);
+    filterChanged(&s, .{ .rows = &.{}, .open = r, .layout = layout });
+    try testing.expectEqual(@as(?Item, .{ .tool = 0 }), layout.selected(s.selection));
     layout = serverLayout(r, .{ .ready = &tools }, "nothing", 8);
-    filterChanged(&s, .{ .rows = &.{}, .open = r, .layout = layout }, true);
-    try testing.expectEqual(@as(usize, 0), s.cursor);
+    filterChanged(&s, .{ .rows = &.{}, .open = r, .layout = layout });
+    try testing.expectEqual(@as(?Item, null), layout.selected(s.selection));
+    layout = serverLayout(r, .{ .ready = &tools }, "", 8);
+    filterChanged(&s, .{ .rows = &.{}, .open = r, .layout = layout });
+    try testing.expectEqual(@as(?Item, .{ .choice = 0 }), layout.selected(s.selection));
 
     var list: State = .{ .active = true };
     list.keepListFilter("dat");
@@ -1033,19 +1209,63 @@ test "typing on a server's screen narrows its tools; the list keeps its own filt
     list.keepListFilter(long);
     try testing.expectEqual(@as(usize, name_capacity - 1), list.listFilter().len);
     // Off a server's screen a filter changes nothing.
-    list.cursor = 0;
-    filterChanged(&list, .{ .rows = &.{} }, true);
-    try testing.expectEqual(@as(usize, 0), list.cursor);
+    filterChanged(&list, .{ .rows = &.{} });
+    try testing.expectEqual(Selection{}, list.selection);
+}
+
+test "a tool filter never leaves a choice selected for Enter: no match, tools that load late, or a login that adds a choice" {
+    const tools = [_]Tool{
+        .{ .name = "echo", .description = "Echo text" },
+        .{ .name = "export_csv", .description = "Export as CSV" },
+    };
+    // Remove is the server's only choice.
+    var r = testRow("fixture", .ready, .{});
+    var rows = [_]Row{r};
+    var s: State = .{ .active = true };
+    var list_buf: [1]Row = undefined;
+    _ = press(&s, viewOf(&s, &rows, "", .loading, &list_buf), .enter);
+    try testing.expectEqual(Screen.server, s.screen);
+    try testing.expectEqual(@as(?Item, .{ .choice = 0 }), viewOf(&s, &rows, "", .loading, &.{}).layout.selected(s.selection));
+
+    // A filter that keeps no tool selects nothing, and Enter stays in search.
+    filterChanged(&s, viewOf(&s, &rows, "zzz", .{ .ready = &tools }, &.{}));
+    _ = settle(&s, viewOf(&s, &rows, "zzz", .{ .ready = &tools }, &.{}));
+    try testing.expectEqual(@as(?Item, null), viewOf(&s, &rows, "zzz", .{ .ready = &tools }, &.{}).layout.selected(s.selection));
+    try testing.expectEqual(Effect.none, press(&s, viewOf(&s, &rows, "zzz", .{ .ready = &tools }, &.{}), .enter));
+    try testing.expectEqual(Screen.server, s.screen);
+
+    // A filter typed while the tools load selects nothing until they come,
+    // then the first tool it keeps.
+    filterChanged(&s, viewOf(&s, &rows, "exp", .loading, &.{}));
+    _ = settle(&s, viewOf(&s, &rows, "exp", .loading, &.{}));
+    try testing.expectEqual(Effect.none, press(&s, viewOf(&s, &rows, "exp", .loading, &.{}), .enter));
+    _ = settle(&s, viewOf(&s, &rows, "exp", .{ .ready = &tools }, &.{}));
+    try testing.expectEqual(@as(?Item, .{ .tool = 0 }), viewOf(&s, &rows, "exp", .{ .ready = &tools }, &.{}).layout.selected(s.selection));
+    try testing.expectEqual(Effect.none, press(&s, viewOf(&s, &rows, "exp", .{ .ready = &tools }, &.{}), .enter));
+    try testing.expectEqual(Screen.server, s.screen);
+
+    // A login adds Log out above Remove: the selected tool stays selected.
+    r.status.signed_in = true;
+    rows[0] = r;
+    _ = settle(&s, viewOf(&s, &rows, "exp", .{ .ready = &tools }, &.{}));
+    try testing.expectEqual(@as(?Item, .{ .tool = 0 }), viewOf(&s, &rows, "exp", .{ .ready = &tools }, &.{}).layout.selected(s.selection));
+    try testing.expectEqual(Effect.none, press(&s, viewOf(&s, &rows, "exp", .{ .ready = &tools }, &.{}), .enter));
+
+    // Up is the person choosing: it reaches Remove, and Enter asks.
+    _ = press(&s, viewOf(&s, &rows, "exp", .{ .ready = &tools }, &.{}), .up);
+    try testing.expectEqual(Effect.none, press(&s, viewOf(&s, &rows, "exp", .{ .ready = &tools }, &.{}), .enter));
+    try testing.expectEqual(Screen.confirm, s.screen);
+    try testing.expectEqual(Choice.remove, s.confirm.?);
 }
 
 test "a server that goes away takes its screen back to the list" {
-    var s: State = .{ .active = true, .screen = .confirm, .confirm = .remove, .cursor = 1 };
+    var s: State = .{ .active = true, .screen = .confirm, .confirm = .remove, .selection = .{ .index = 1 } };
     try testing.expectEqual(Effect.back, settle(&s, .{ .rows = &.{} }));
     try testing.expectEqual(Screen.list, s.screen);
     try testing.expect(s.confirm == null);
-    // Fewer choices after a login clamp the cursor.
+    // Fewer choices after a login keep the selection on one that's left.
     const r = testRow("linear", .ready, .{});
-    s = .{ .active = true, .screen = .server, .cursor = 3 };
+    s = .{ .active = true, .screen = .server, .selection = .{ .index = 3 } };
     _ = settle(&s, .{ .rows = &.{}, .open = r, .layout = serverLayout(r, .loading, "", 9) });
-    try testing.expectEqual(@as(usize, 0), s.cursor);
+    try testing.expectEqual(Selection{}, s.selection);
 }

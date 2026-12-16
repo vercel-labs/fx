@@ -33,7 +33,11 @@ from scripts.pgso.pipeline import (
     candidate_object_argv,
     cleanup_outlined_ir_argv,
     emit_bitcode,
+    emit_candidate_object,
     rewrite_sparse_constants,
+    run_with_outliner_suffix_fallback,
+    run_with_zeroext_i16,
+    zeroext_i16_evidence,
 )
 from scripts.pgso.runner import display_line, error_with_notes, run_checked, show
 from scripts.pgso.toolchain import Toolchain
@@ -264,28 +268,51 @@ def build_transformed(toolchain: Toolchain, paths: PipelinePaths) -> dict[str, o
     _require_nonempty_file(paths.profile_use_bitcode, "outlined unit test bitcode")
     rewrite_sparse_constants(toolchain, paths)
     passes = {name: require_pass_applied(paths, name) for name in REQUIRED_PASSES}
-    run_checked(
-        object_argv(toolchain, paths),
-        cwd=paths.root,
-        env=os.environ.copy(),
-        timeout_s=900,
-        log_path=paths.logs / "unit-tests-object.json",
-        require_empty_stderr=True,
+    run_with_zeroext_i16(
+        toolchain,
+        paths,
+        lambda staged: run_with_outliner_suffix_fallback(
+            staged,
+            lambda enable: _link_transformed(toolchain, staged, enable_outliner_suffix=enable),
+        ),
     )
-    _require_nonempty_file(paths.profile_use_object, "unit test object")
+    zeroext = zeroext_i16_evidence(paths)["fx"]
+    if zeroext is not None:
+        passes["zeroext-i16"] = zeroext
+    return passes
+
+
+def _link_transformed(
+    toolchain: Toolchain,
+    paths: PipelinePaths,
+    *,
+    enable_outliner_suffix: bool = True,
+) -> None:
+    if enable_outliner_suffix and toolchain.target == linux.ARM64.TARGET and getattr(toolchain, "llvm_mc", None) is not None:
+        run_checked(
+            (str(toolchain.opt), "-S", str(paths.profile_use_bitcode), "-o", str(paths.profile_use_ir)),
+            cwd=paths.root, env=os.environ.copy(), timeout_s=900,
+            log_path=paths.logs / "unit-tests-ir.json", require_empty_stderr=True,
+        )
+        emit_candidate_object(
+            toolchain, paths,
+            production_flags=True, enable_outliner_suffix=True,
+            obj_argv=object_argv(toolchain, paths), log_stem="unit-tests-object",
+        )
+    else:
+        run_checked(
+            object_argv(toolchain, paths), cwd=paths.root, env=os.environ.copy(), timeout_s=900,
+            log_path=paths.logs / "unit-tests-object.json", require_empty_stderr=True,
+        )
+        _require_nonempty_file(paths.profile_use_object, "unit test object")
     link_result = run_checked(
-        link_argv(toolchain, paths),
-        cwd=paths.root,
-        env=os.environ.copy(),
-        timeout_s=900,
-        log_path=paths.logs / "link-unit-tests.json",
-        require_empty_stderr=False,
+        link_argv(toolchain, paths), cwd=paths.root, env=os.environ.copy(), timeout_s=900,
+        log_path=paths.logs / "link-unit-tests.json", require_empty_stderr=False,
     )
     if link_result.stderr_truncated:
         raise PgsoError("unit test linker stderr exceeded the capture limit")
     check_link_stderr(link_result.stderr)
     _require_nonempty_file(paths.candidate_binary, "transformed unit test executable")
-    return passes
 
 
 def _run_once(binary: pathlib.Path, repo_root: pathlib.Path, log_path: pathlib.Path) -> dict[str, int]:

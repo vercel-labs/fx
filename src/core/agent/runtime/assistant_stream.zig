@@ -338,10 +338,6 @@ pub const StreamChunkContext = struct {
         self.saw_visible_text_after_tool_start = false;
         self.first_model_output_at_ms = null;
         self.streamed_output_bytes = 0;
-        // The failed attempt's tool calls never run, so the next attempt,
-        // with its compaction and PreCompact hooks, starts out of the tools
-        // phase.
-        endToolsPhase(self);
         self.published_phase = null;
         try sendAssistantTail(self);
     }
@@ -547,15 +543,9 @@ fn startAnswerAfterTool(stream_ctx: *StreamChunkContext) void {
     };
 }
 
-pub fn onStreamToolStart(ctx: *anyopaque, tool_id: []const u8, tool_name: []const u8, label_value: ?[]const u8, arguments_json: ?[]const u8) void {
-    const stream_ctx: *StreamChunkContext = @ptrCast(@alignCast(ctx));
-    const first_tool_in_step = !stream_ctx.saw_tool_start;
-    recordStreamToolStart(ctx, tool_id, tool_name);
-    const preflight = runtime_tool_presentation.ProvisionalToolStatuses.preflight(stream_ctx.hooks.tool_registry, tool_name) orelse {
-        if (stream_ctx.raw_text.items.len > 0) stream_ctx.answer_after_tool_pending = true;
-        publishTurnPhase(stream_ctx, .running);
-        return;
-    };
+/// Commit the text before a tool row, whether the stream announced the
+/// tool's input or delivered a complete search result directly.
+pub fn beforeToolRow(stream_ctx: *StreamChunkContext, first_tool_in_step: bool) void {
     stream_ctx.markModelOutput();
     flushAssistantStream(stream_ctx) catch {};
     if (stream_ctx.saw_visible_text and !stream_ctx.last_byte_was_newline) {
@@ -574,6 +564,18 @@ pub fn onStreamToolStart(ctx: *anyopaque, tool_id: []const u8, tool_name: []cons
         };
     }
     publishTurnPhase(stream_ctx, .running);
+}
+
+pub fn onStreamToolStart(ctx: *anyopaque, tool_id: []const u8, tool_name: []const u8, label_value: ?[]const u8, arguments_json: ?[]const u8) void {
+    const stream_ctx: *StreamChunkContext = @ptrCast(@alignCast(ctx));
+    const first_tool_in_step = !stream_ctx.saw_tool_start;
+    recordStreamToolStart(ctx, tool_id, tool_name);
+    const preflight = runtime_tool_presentation.ProvisionalToolStatuses.preflight(stream_ctx.hooks.tool_registry, tool_name) orelse {
+        if (stream_ctx.raw_text.items.len > 0) stream_ctx.answer_after_tool_pending = true;
+        publishTurnPhase(stream_ctx, .running);
+        return;
+    };
+    beforeToolRow(stream_ctx, first_tool_in_step);
     switch (preflight) {
         // Published last: the flush above can push the response's trailing
         // newline, and any text landing after the notice reopens the response
@@ -1519,7 +1521,7 @@ test "a reasoning start says Thinking once and is the first output, with no thou
     };
     defer stream_ctx.deinit();
 
-    // The provider's admission says Working; a start with no text says Thinking.
+    // A step says Working as it begins; a start with no text says Thinking.
     publishTurnPhase(&stream_ctx, .working);
     onStreamReasoningStart(&stream_ctx);
     try std.testing.expect(stream_ctx.first_model_output_at_ms != null);

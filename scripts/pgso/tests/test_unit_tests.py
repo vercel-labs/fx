@@ -8,6 +8,7 @@ import sys
 import tempfile
 import types
 import unittest
+from unittest import mock
 
 from scripts.pgso import linux, macos, unit_tests
 from scripts.pgso.model import PgsoError
@@ -389,6 +390,9 @@ class TransformedUnitTestsTests(unittest.TestCase):
             f"""import pathlib, sys
 with pathlib.Path({str(actions)!r}).open("a") as stream:
     stream.write("opt " + " ".join(sys.argv[1:]) + "\\n")
+if "-disable-output" in sys.argv:
+    assert "-passes=verify" in sys.argv
+    sys.exit(0)
 pathlib.Path(sys.argv[sys.argv.index("-o") + 1]).write_bytes(b"BC\\xc0\\xdeopt")""",
         )
         llvm_split = self.write_executable(
@@ -427,7 +431,10 @@ elif args[0] == "check-outlined":
     print("{{}}")
 else:
     pathlib.Path(args[-1]).write_bytes(b"BC\\xc0\\xdeir")
-    print(json.dumps({{"pass": args[0]}}))""",
+    summary = {{"pass": args[0]}}
+    if args[0] == "zeroext-i16":
+        summary.update(functions=1, calls=2)
+    print(json.dumps(summary))""",
         )
         llc = self.write_executable(
             "llc",
@@ -481,7 +488,11 @@ print(json.dumps({{"pass": "merge-similar-cold"}}))""",
         self.assertEqual({"pass": "cold-memops"}, passes["cold-memops"])
         self.assertEqual({"pass": "merge-similar-cold"}, passes["merge-similar-cold"])
         self.assertEqual({"pass": "compress-cold-rodata"}, passes["compress-cold-rodata"])
+        self.assertTrue(passes["zeroext-i16"]["applied"])
         lines = actions.read_text().splitlines()
+        staged = next(line.split()[-1] for line in lines if line.startswith("ir_size zeroext-i16 "))
+        self.assertIn(f"opt -passes=verify -disable-output {staged}", lines)
+        self.assertIn(staged, next(line for line in lines if line.startswith("llc ")))
         self.assertTrue(any(line.startswith("ir_size tail-merge-strings ") for line in lines), lines)
         self.assertTrue(any(line.startswith("ir_size cold-memops ") for line in lines), lines)
         self.assertTrue(any(line.startswith("merge-similar-cold ") for line in lines), lines)
@@ -513,6 +524,42 @@ print(json.dumps({{"pass": "merge-similar-cold"}}))""",
             [True, True, True, True],
             [(self.paths.logs / f"outline-rounds-unit-tests-part-{i}.json").is_file() for i in range(4)],
         )
+
+    def test_the_suffix_summary_names_the_unit_tests_and_keeps_the_fx_object_flags(self) -> None:
+        self.paths.profile_use_bitcode.write_bytes(b"BC\xc0\xdeunit-tests")
+        toolchain = types.SimpleNamespace(**vars(self.toolchain()), llvm_mc=self.root / "llvm-mc")
+        llc_runs: list[tuple[str, ...]] = []
+
+        def code_generation(argv: tuple[str, ...], **_kwargs: object) -> None:
+            if argv[0] == str(toolchain.llc):
+                llc_runs.append(tuple(argv))
+            pathlib.Path(argv[-1]).write_bytes(b"object" if "-filetype=obj" in argv else b"asm\n")
+
+        def local_step(argv: tuple[str, ...], **_kwargs: object) -> types.SimpleNamespace:
+            if argv[0] == str(toolchain.opt):
+                pathlib.Path(argv[-1]).write_text('target triple = "aarch64-unknown-linux-musl"\n')
+            else:
+                self.paths.candidate_binary.write_bytes(b"executable")
+            return types.SimpleNamespace(stderr="", stderr_truncated=False)
+
+        def rewrite(_in: pathlib.Path, out: pathlib.Path, **_kwargs: object) -> dict[str, object]:
+            out.write_text("rewritten\n")
+            return {"applied": True, "fallback": False, "rewritten_helpers": 1, "expected_cold_symbols": []}
+
+        with (
+            mock.patch("scripts.pgso.pipeline.run_checked", side_effect=code_generation),
+            mock.patch.object(unit_tests, "run_checked", side_effect=local_step),
+            mock.patch.object(unit_tests, "link_argv", return_value=["ld.lld"]),
+            mock.patch("scripts.pgso.outliner_suffix.rewrite_assembly", side_effect=rewrite),
+        ):
+            unit_tests._link_transformed(toolchain, self.paths)
+
+        summary = json.loads((self.paths.logs / "outliner-suffix.json").read_text())
+        self.assertEqual(unit_tests.SELECTOR, summary["selector"])
+        self.assertTrue(summary["applied"])
+        self.assertEqual(1, len(llc_runs), llc_runs)
+        for flag in ("-filetype=asm", "-relocation-model=pic", "-function-sections", *FX_CODEGEN_FLAGS):
+            self.assertIn(flag, llc_runs[0])
 
     def test_parse_shard_accepts_one_based_specs_and_rejects_bad_values(self) -> None:
         self.assertEqual((1, 3), unit_tests.parse_shard("1/3"))

@@ -42,10 +42,11 @@
 (* processes.                                                                 *)
 (*                                                                          *)
 (* What holds a terminal's PTY keeps its backend from draining. The shell *)
-(* does until the hangup. A process the shell starts between the record    *)
-(* and the hangup, in its own process group and out of the shell's job     *)
-(* table (`lateKid`), does until something kills it: the record does not   *)
-(* list it and the hangup misses it. The launcher, which leads the         *)
+(* does until the hangup. A process the shell starts in its own process    *)
+(* group and out of the shell's job table (`lateKid`), before or after the *)
+(* record, does until something kills it: the hangup misses it, and a      *)
+(* terminal that ends by itself first is never recorded or hung up, so     *)
+(* only the sweep of its session ends it. The launcher, which leads the    *)
 (* terminal's session, does until it exits. It waits for the release byte  *)
 (* that lets its command run, and it stops waiting once its shell has      *)
 (* ended: the watchdog that reads the byte stops with the shell, so no     *)
@@ -76,7 +77,9 @@
 (* that collects the launcher as soon as it has ended, whatever its         *)
 (* session still holds: the exit close finds no entry to end the late       *)
 (* child by. "reap_in_sweep" is the host that collects the launcher         *)
-(* between the exit close's decision and its sweep.                         *)
+(* between the exit close's decision and its sweep. "skip_ended" is the     *)
+(* exit close that kills only the terminals it hung up: a late child of a   *)
+(* terminal that ended by itself before the close survives it.              *)
 (***************************************************************************)
 EXTENDS Naturals, FiniteSets, TLC
 
@@ -86,7 +89,7 @@ ASSUME MaxInst \in Nat \ {0}
 ASSUME Mutation \in {"none", "daemon_survives", "exit_skips_close",
                      "profile_wide_recover", "reattach", "list_in_flight",
                      "end_at_return", "record_once", "no_relist", "launcher_wait",
-                     "early_reap", "reap_in_sweep"}
+                     "early_reap", "reap_in_sweep", "skip_ended"}
 
 VARIABLES
     run,          \* fx process slot state
@@ -102,8 +105,8 @@ VARIABLES
     early,        \* a second caller indexed the terminal before the start's caller
     badInteract,  \* input reached a terminal not owned by the caller instance
     wrongEnd,     \* reconciliation ended a terminal whose owner is running
-    phase,        \* the exit close: "none", "recorded", "hungup", or "killed"
-    lateKid,      \* a process started after the record holds the PTY
+    phase,        \* the exit close: "none", "recorded", "hungup", "sweeping", "skipping", or "killed"
+    lateKid,      \* a process the shell left in its session out of its job table, which the hangup misses
     awayKid,      \* a process that a recorded process outside the session started after the record holds the PTY
     stuck,        \* the launcher waits for a release that cannot come, and holds the PTY
     launcher,     \* the host's entry for the terminal's launcher: "none", "held", or "collected"
@@ -277,14 +280,18 @@ ExitRecord(x, t) ==
                    pending, returned, early, badInteract, wrongEnd, lateKid,
                    awayKid, stuck, launcher, stranger, wrongSweep>>
 
-\* Between the record and the hangup, the shell may start a process in its own
-\* process group and out of its job table (`sleep 30 & disown`), which the
-\* hangup misses. Only a live shell starts one, so no process joins the
-\* session once the shell has ended.
+\* Before the hangup, the shell may start a process in its own process group
+\* and out of its job table (`sleep 30 & disown`), which the hangup misses.
+\* Only a live shell starts one, so no process joins the session once the
+\* shell has ended. Before the record, the terminal can then end by itself
+\* (`EndNatural`) and leave it behind. Such a process can start long before
+\* the exit begins; the model starts it only once the exit began, which keeps
+\* the owner's run finite for the liveness properties. Before that only the
+\* launcher's collect reads it, and the collect waits for it either way.
 ForkLate(x, t) ==
     /\ run[x] = "exiting"
     /\ OwnedBy(t, x)
-    /\ phase[t] = "recorded"
+    /\ phase[t] \in {"none", "recorded"}
     /\ alive[t]
     /\ ~lateKid[t]
     /\ lateKid' = [lateKid EXCEPT ![t] = TRUE]
@@ -329,10 +336,16 @@ ExitHangup(x, t) ==
 \* new first, which finds what such a program started after the record. The
 \* session's processes are ended only while the host still holds the
 \* launcher's entry, which is what proves whose session the pid names.
+\* A terminal that ended by itself before the close was not recorded or hung
+\* up, and gets this step too, for what it left in its session; the planted
+\* `skip_ended` leaves it out.
 ExitKill(x, t) ==
     /\ run[x] = "exiting"
     /\ OwnedBy(t, x)
-    /\ phase[t] = "hungup"
+    /\ \/ phase[t] = "hungup"
+       \/ /\ phase[t] = "none"
+          /\ ~alive[t]
+          /\ Mutation # "skip_ended"
     /\ phase' = [phase EXCEPT ![t] = IF launcher[t] = "held" THEN "sweeping" ELSE "skipping"]
     /\ rec' = [rec EXCEPT ![t] = "ended"]
     /\ shown' = [shown EXCEPT ![t] = IF shown[t] = "hidden" THEN "hidden" ELSE "ended"]
@@ -360,8 +373,11 @@ ExitSweep(x, t) ==
 \* The host collects an ended launcher, once, and so gives up its entry. The
 \* design does it when the session can hold no process any more (nothing
 \* joins an empty session), or after the exit close has ended what was left
-\* in it. A terminal's close and the freeing of its session are the same
-\* step here. The planted `early_reap` does it as soon as the launcher ended.
+\* in it. A terminal's close and the freeing of its session, when a later
+\* start takes its slot, are the same step here: a slot whose terminal still
+\* holds its launcher is not freed until this step collects it. The planted
+\* `early_reap` does it as soon as the launcher ended, as a freeing that ignored
+\* the hold would.
 \* It waits for an exit close between its decision and its sweep, which holds
 \* the terminal's exit lock; the planted `reap_in_sweep` does not.
 ReapLauncher(x, t) ==
@@ -398,8 +414,10 @@ FinishExit(x) ==
     \* The drain is bounded: what still holds the PTY (`lateKid`, `stuck`) does
     \* not hold the exit back.
     /\ \/ Mutation \in {"daemon_survives", "exit_skips_close"}
-       \/ \A t \in Ttys :
-             OwnedBy(t, x) => (~alive[t] /\ phase[t] \in {"none", "killed"})
+       \/ /\ Mutation = "skip_ended"
+          /\ \A t \in Ttys :
+                OwnedBy(t, x) => (~alive[t] /\ phase[t] \in {"none", "killed"})
+       \/ \A t \in Ttys : OwnedBy(t, x) => (~alive[t] /\ phase[t] = "killed")
     /\ run' = [run EXCEPT ![x] = "off"]
     /\ starting' = [t \in Ttys |-> IF OwnedBy(t, x) THEN FALSE ELSE starting[t]]
     /\ pending' = [t \in Ttys |-> IF OwnedBy(t, x) THEN FALSE ELSE pending[t]]
@@ -493,9 +511,10 @@ OrphansOnlyAfterCrash ==
         (alive[t] /\ ~OwnerRunning(t)) => <<owner[t].p, owner[t].i>> \in crashedInst
 
 \* After a normal exit nothing of the terminal holds the PTY, which would keep
-\* its backend from draining: no process started after the exit close recorded
-\* the tree, in the terminal's session or out of it, and not a launcher that
-\* went on waiting. A crash can leave a process that ignores the hangup.
+\* its backend from draining: no process the hangup missed, in the terminal's
+\* session or out of it, also of a terminal that ended by itself, and not a
+\* launcher that went on waiting. A crash can leave a process that ignores the
+\* hangup.
 NoHolderAfterCleanExit ==
     \A t \in Ttys :
         (~OwnerRunning(t) /\ (lateKid[t] \/ awayKid[t] \/ stuck[t]))

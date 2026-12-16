@@ -4,6 +4,7 @@ const profile_paths = @import("../shared/profile_paths.zig");
 const build_options = @import("build_options");
 const agents = @import("../agents/agents.zig");
 const composer_menu = @import("composer_menu.zig");
+const composer_clipboard = @import("composer_clipboard.zig");
 const ComposerMenu = composer_menu.ComposerMenu;
 const activity_status = @import("../output/activity_status.zig");
 const runtime_profile = @import("../hosts/runtime_profile.zig");
@@ -15,6 +16,9 @@ const app_hook_gate_runtime = @import("app_hook_gate_runtime.zig");
 const app_hook_job_runtime = @import("app_hook_job_runtime.zig");
 const app_monitor_runtime = @import("app_monitor_runtime.zig");
 const app_trace_job_runtime = @import("app_trace_job_runtime.zig");
+const app_host_calls = @import("app_host_calls.zig");
+const app_theme_runtime = @import("app_theme_runtime.zig");
+const app_skills_install_job_runtime = @import("app_skills_install_job_runtime.zig");
 const monitor = @import("../monitor/monitor.zig");
 const session_display_metadata = @import("../session/session_display_metadata.zig");
 const app_bootstrap_runtime = @import("app_bootstrap_runtime.zig");
@@ -106,7 +110,7 @@ fn write_trace_notice(app: anytype, tone: types.NoticeTone, body: []const u8) !v
 fn traceDisposition(outcome: app_trace_job_runtime.Outcome) ?TraceReportDisposition {
     return switch (outcome) {
         .cancelled, .build_failed => null,
-        .write_failed => .unavailable,
+        .write_failed => |failed| .{ .unavailable = failed },
         .written => |written| if (written.copied)
             .{ .copied_file = written.path }
         else if (@import("builtin").target.os.tag == .macos)
@@ -120,7 +124,7 @@ const TraceReportDisposition = union(enum) {
     copied_file: []const u8,
     copy_failed: []const u8,
     saved: []const u8,
-    unavailable,
+    unavailable: app_trace_job_runtime.WriteFailed,
 };
 
 /// Returns an owned trace notice whose bytes belong to the caller. When the
@@ -138,20 +142,57 @@ fn format_trace_notice(
         // The path is in the transcript (`tracePathLine`): a status line can be too short for it, and it goes.
         .copy_failed => try out.writer.writeAll("Clipboard copy failed. Trace saved. Review and redact it before sharing."),
         .saved => try out.writer.writeAll("Trace saved. Review and redact it before sharing."),
-        .unavailable => try out.writer.writeAll("Could not create trace."),
+        .unavailable => |failed| try writeTraceFailure(&out.writer, failed),
     }
     // A trace that was not written contains no crash report to name.
     if (crash) |included| if (disposition != .unavailable) try writeIncludedCrash(&out.writer, included);
     return out.toOwnedSlice();
 }
 
-/// The transcript line that names a saved trace's file, or null when the trace was copied or not written. The
-/// person may need the path after the status line's note has gone, so the transcript keeps it. The caller owns
-/// the returned bytes.
+/// The transcript line that names a saved trace's file, or the folder it could not be written in, its cause, and
+/// the fix; null when the trace was copied. The person may need these after the status line's note has gone, so
+/// the transcript keeps them. The path comes from `TMPDIR` or `HOME`, outside text, so it is drawn terminal-safe
+/// (R4.6). The caller owns the returned bytes.
 fn tracePathLine(alloc: std.mem.Allocator, disposition: TraceReportDisposition) !?[]u8 {
     return switch (disposition) {
-        .copy_failed, .saved => |path| try alloc.print("Trace saved at {s}.", .{path}),
-        .copied_file, .unavailable => null,
+        .copy_failed, .saved => |path| try alloc.print("Trace saved at {f}.", .{text_utils.terminalSafe(path)}),
+        .copied_file => null,
+        .unavailable => |failed| try alloc.print(
+            "Could not create trace in {f}: {s}. {s}",
+            .{ text_utils.terminalSafe(trace_report.traceFolder()), failureDetail(failed), failureFix(failed.reason) },
+        ),
+    };
+}
+
+/// The status line's words for a trace that could not be written: the short cause. The transcript line from
+/// `tracePathLine` names the folder and the fix, since the status line is short and goes.
+fn writeTraceFailure(writer: *std.Io.Writer, failed: app_trace_job_runtime.WriteFailed) !void {
+    switch (failed.reason) {
+        .missing_folder => try writer.writeAll("Could not create trace: the temp folder does not exist."),
+        .not_folder => try writer.writeAll("Could not create trace: the temp path is not a folder."),
+        .no_permission => try writer.writeAll("Could not create trace: fx cannot write to the temp folder."),
+        .disk_full => try writer.writeAll("Could not create trace: the disk is full."),
+        .other => try writer.print("Could not create trace (error: {s}).", .{failed.error_name}),
+    }
+}
+
+/// Why the write failed, for the transcript line: the cause in words, or the error's name.
+fn failureDetail(failed: app_trace_job_runtime.WriteFailed) []const u8 {
+    return switch (failed.reason) {
+        .missing_folder => "the folder does not exist",
+        .not_folder => "it is not a folder",
+        .no_permission => "fx cannot write to it",
+        .disk_full => "the disk is full",
+        .other => failed.error_name,
+    };
+}
+
+/// The step that lets the next `/trace` write its file.
+fn failureFix(reason: trace_report.WriteFailure) []const u8 {
+    return switch (reason) {
+        .disk_full => "Free some disk space, then run /trace again.",
+        .other => "Run /trace again. If it fails again, set TMPDIR to another folder.",
+        else => "Set TMPDIR to a folder that you can write to, then run /trace again.",
     };
 }
 
@@ -546,14 +587,33 @@ pub fn Handlers(comptime App: type) type {
             try app.writeDomainNotice(.{ .topic = "shell", .tone = .warning, .body = notice }, true);
         }
 
+        /// `/feedback` opens https://fx.sh/feedback off the input loop
+        /// (`app_host_calls.zig`), and the tick says how it went once it
+        /// ended (`collectFeedbackFacts`). While an open still runs, another
+        /// starts nothing. A test app with no jobs opens in place.
         fn handleFeedback(app: *App) !void {
-            try app.flushBeforeBlockingExternalWork();
-            const opened = if (comptime @hasDecl(App, "urlOpener")) blk: {
-                const opener = app.urlOpener();
-                const known = if (opener.starts_child) input_loop_guard.beginKnownWait(.feedback_browser, &.{.process_run_child}) else null;
-                defer if (known) |scope| scope.end();
-                break :blk opener.open(app.alloc, feedback_runtime.url) catch false;
-            } else false;
+            if (comptime !@hasDecl(App, "urlOpener")) return writeFeedbackNotice(app, false);
+            if (comptime @hasField(App, "host_calls")) {
+                var call = try app_host_calls.OpenUrl.init(app.urlOpener(), feedback_runtime.url);
+                app.host_calls.feedback_open.begin(app.alloc, call) catch |err| {
+                    call.deinit();
+                    debug_trace.logf("core", "feedback open not started err={s}", .{@errorName(err)});
+                    if (err != error.JobBusy) try writeFeedbackNotice(app, false);
+                };
+                return;
+            }
+            try writeFeedbackNotice(app, app.urlOpener().open(app.alloc, feedback_runtime.url) catch false);
+        }
+
+        /// Says how `/feedback`'s open went, once it ended.
+        pub fn collectFeedbackFacts(app: *App) !void {
+            if (comptime !@hasField(App, "host_calls")) return;
+            var call = app.host_calls.feedback_open.take() orelse return;
+            defer call.deinit();
+            try writeFeedbackNotice(app, call.opened);
+        }
+
+        fn writeFeedbackNotice(app: *App, opened: bool) !void {
             if (opened) {
                 try status_note.showOn(app, .{
                     .topic = "",
@@ -1307,7 +1367,7 @@ pub fn Handlers(comptime App: type) type {
                 try app.writeDomainNotice(.{ .topic = "hook", .tone = .warning, .body = body }, true);
                 return;
             }
-            try app.hook_job.start(io_mod.homeDir(), app.workspace_root, hooksEnabled(app), run_words);
+            try app.hook_job.start(std.heap.c_allocator, io_mod.homeDir(), app.workspace_root, hooksEnabled(app), run_words);
             app.shell.render_requests.request(.footer);
         }
 
@@ -1367,7 +1427,7 @@ pub fn Handlers(comptime App: type) type {
             // person, not fx's own agent, asks.
             if (comptime !@hasField(App, "folder_trust")) return;
             // The hook part runs on its own thread, and the tick shows what it found (collectFolderTrustFacts).
-            try app_folder_trust_runtime.run(app, &app.folder_trust, rest, hooksEnabled(app));
+            try app_folder_trust_runtime.run(app, &app.folder_trust, std.heap.c_allocator, rest, hooksEnabled(app));
             app.shell.render_requests.request(.footer);
         }
 
@@ -1398,6 +1458,15 @@ pub fn Handlers(comptime App: type) type {
             const provider = app.skillsCommandProvider();
             const command = provider.parseCommand(rest);
 
+            // An install that may clone runs as a job, so the composer stays
+            // live while it runs (R2.1).
+            if (comptime @hasField(App, "skills_install_job")) switch (command) {
+                .install => |install| if (provider.install_fn) |install_fn| {
+                    return startSkillsInstall(app, agents.screenAgentOf(app), install_fn, install);
+                },
+                else => {},
+            };
+
             if (comptime @hasDecl(App, "requestSkillsRefresh")) switch (command) {
                 .list => {
                     const generation = try app.requestSkillsRefresh();
@@ -1418,6 +1487,51 @@ pub fn Handlers(comptime App: type) type {
                 .install, .create, .remove, .path, .usage => {},
             };
             try executeSkillsCommand(app, agents.screenAgentOf(app), provider, command);
+            try collectSkillsRefreshFacts(app, agents.screenAgentOf(app));
+        }
+
+        /// Says the install started and starts its job (app_skills_install_job_runtime.zig). The tick shows its
+        /// result (`collectSkillsInstallFacts`).
+        fn startSkillsInstall(
+            app: *App,
+            agent: *AppAgent,
+            install_fn: skill_commands.InstallFn,
+            install: skill_commands.InstallCommand,
+        ) !void {
+            try writeSkillDiagnosticNotice(app, agent);
+            const install_notice = try app.alloc.print("Installing from {s}...", .{install.source});
+            defer app.alloc.free(install_notice);
+            try app.writeDomainNotice(.{ .topic = "skills", .tone = .neutral, .body = install_notice }, true);
+            app.skills_install_job.start(app.alloc, install_fn, app.skills.dir, install) catch |err| {
+                debug_trace.logf("skills", "skill install not started err={s}", .{@errorName(err)});
+                try app.writeDomainNotice(.{
+                    .topic = "skills",
+                    .tone = .@"error",
+                    .body = "Failed to install. fx could not start the install.",
+                }, true);
+            };
+        }
+
+        /// Shows the result of the install job that ended, and frees retired jobs, whose results are dropped.
+        pub fn collectSkillsInstallFacts(app: *App) !void {
+            // A host without skills starts no install (`commandHandleSkills`).
+            if (comptime !@hasField(App, "skills_install_job") or !runtime_profile.allows(App, .skills)) return;
+            const job = &app.skills_install_job;
+            job.reapRetired();
+            const outcome = job.finished() orelse return;
+            defer job.finish();
+            switch (outcome.*) {
+                .running => unreachable,
+                .done => |*result| try applySkillsCommandResult(app, result),
+                .failed => |err| {
+                    debug_trace.logf("skills", "skill install failed err={s}", .{@errorName(err)});
+                    try app.writeDomainNotice(.{
+                        .topic = "skills",
+                        .tone = .@"error",
+                        .body = "Failed to install. Check the source path or URL and try again.",
+                    }, true);
+                },
+            }
             try collectSkillsRefreshFacts(app, agents.screenAgentOf(app));
         }
 
@@ -1875,12 +1989,48 @@ pub fn Handlers(comptime App: type) type {
             return true;
         }
 
-        /// Copies one reply for `/copy`. True when the clipboard took it.
-        fn copyReply(app: *App, text: []const u8) bool {
-            const clipboard = app.clipboard();
-            const known = if (clipboard.starts_child) input_loop_guard.beginKnownWait(.copy_command_clipboard, &.{.process_spawn}) else null;
-            defer if (known) |scope| scope.end();
-            return clipboard.copy(text) catch false;
+        /// Copies one reply for `/copy` off the input loop
+        /// (`app_host_calls.zig`), and the tick says whether the clipboard
+        /// took it (`collectCopyFacts`). A test app with no jobs copies in
+        /// place.
+        fn copyReply(app: *App, text: []const u8) !void {
+            if (comptime @hasField(App, "host_calls")) {
+                var call = try app_host_calls.CopyText.init(app.clipboard(), text);
+                app.host_calls.copy.begin(app.alloc, call) catch |err| {
+                    call.deinit();
+                    debug_trace.logf("core", "copy not started err={s}", .{@errorName(err)});
+                    if (err == error.JobBusy) {
+                        return status_note.showOn(app, .{ .topic = "clipboard", .tone = .warning, .body = "/copy is still running. Wait for it to finish." });
+                    }
+                    return writeCopyNotice(app, false);
+                };
+                return;
+            }
+            try writeCopyNotice(app, app.clipboard().copy(text) catch false);
+        }
+
+        /// Says whether `/copy`'s clipboard took the reply, once it ended.
+        pub fn collectCopyFacts(app: *App) !void {
+            if (comptime !@hasField(App, "host_calls")) return;
+            var call = app.host_calls.copy.take() orelse return;
+            defer call.deinit();
+            try writeCopyNotice(app, call.copied);
+        }
+
+        fn writeCopyNotice(app: *App, copied: bool) !void {
+            if (!copied) {
+                try status_note.showOn(app, .{
+                    .topic = "clipboard",
+                    .tone = .@"error",
+                    .body = composer_clipboard.copy_failed_note,
+                });
+                return;
+            }
+            try status_note.showOn(app, .{
+                .topic = "clipboard",
+                .tone = .neutral,
+                .body = "Copied to clipboard.",
+            });
         }
 
         fn commandCopyLast(ctx: *anyopaque, target: []const u8) !void {
@@ -1895,35 +2045,16 @@ pub fn Handlers(comptime App: type) type {
                 });
                 return;
             }
-            const copied = if (target.len == 0 or std.mem.eql(u8, target, "all"))
-                copyReply(app, replies[0])
-            else blk: {
-                const targets = try copy_targets.collect(app.alloc, replies);
-                defer copy_targets.free(app.alloc, targets);
-                for (targets) |candidate| {
-                    if (std.mem.eql(u8, candidate.name, target)) {
-                        break :blk copyReply(app, candidate.text);
-                    }
-                }
-                try status_note.showOn(app, .{
-                    .topic = "clipboard",
-                    .tone = .@"error",
-                    .body = "Copy target not found. Type /copy followed by a space to see targets.",
-                });
-                return;
-            };
-            if (!copied) {
-                try status_note.showOn(app, .{
-                    .topic = "clipboard",
-                    .tone = .@"error",
-                    .body = "Failed to copy to clipboard.",
-                });
-                return;
+            if (target.len == 0 or std.mem.eql(u8, target, "all")) return copyReply(app, replies[0]);
+            const targets = try copy_targets.collect(app.alloc, replies);
+            defer copy_targets.free(app.alloc, targets);
+            for (targets) |candidate| {
+                if (std.mem.eql(u8, candidate.name, target)) return copyReply(app, candidate.text);
             }
             try status_note.showOn(app, .{
                 .topic = "clipboard",
-                .tone = .neutral,
-                .body = "Copied to clipboard.",
+                .tone = .@"error",
+                .body = "Copy target not found. Type /copy followed by a space to see targets.",
             });
         }
 
@@ -2650,10 +2781,10 @@ fn themeCatalog(app: anytype, held: *?themes.Catalog) !*const themes.Catalog {
     return &held.*.?;
 }
 
-/// `/theme <name>` applies a theme now and saves it as the `theme` setting,
-/// as `fx config set theme <name>` does. Bare `/theme` names the current
-/// theme and the choices. A theme file that does not load says why, and the
-/// current theme stays.
+/// `/theme <name>` applies a theme now, or once no finalize reads the theme,
+/// and saves it as the `theme` setting, as `fx config set theme <name>` does.
+/// Bare `/theme` names the current theme and the choices. A theme file that
+/// does not load says why, and the current theme stays.
 fn handleThemeCommand(app: anytype, rest: []const u8) !void {
     const App = @TypeOf(app.*);
     const value = std.mem.trim(u8, rest, " \t");
@@ -2674,40 +2805,90 @@ fn handleThemeCommand(app: anytype, rest: []const u8) !void {
         try app.writeDomainNotice(.{ .topic = "theme", .tone = .neutral, .body = body.written() }, true);
         return;
     };
-    if (parsed == .named) {
-        const result = try themes.check(app.alloc, parsed.named, ui_render.themeModeLight());
-        if (result != .loads) {
-            var held: ?themes.Catalog = null;
-            defer if (held) |*list| list.deinit();
-            const list = try themeCatalog(app, &held);
-            // The list also holds files whose name /theme cannot take.
-            const broken: ?themes.Broken = switch (result) {
-                .broken => |found| found,
-                else => broken: {
-                    // The list keeps such a name escaped.
-                    const escaped = try app.alloc.print("{f}", .{text_utils.terminalSafe(parsed.named)});
-                    defer app.alloc.free(escaped);
-                    break :broken if (list.find(escaped)) |entry| themes.brokenOf(entry) else null;
-                },
-            };
-            var body: std.Io.Writer.Allocating = .init(app.alloc);
-            defer body.deinit();
-            if (broken) |*found| {
-                try themes.writeBroken(&body.writer, found);
-                try body.writer.writeAll(", so ");
-                try themes.writeOutcome(&body.writer, try themes.shownValue(app.alloc, ui_render.themeModeLight()));
-                try body.writer.writeAll(" · fix the file, or pick another with /theme");
-            } else {
-                try body.writer.print("no theme named {f}; choose ", .{text_utils.terminalSafe(parsed.named)});
-                try themes.writeChoices(&body.writer, list);
-            }
-            try app.writeDomainNotice(.{ .topic = "", .tone = .@"error", .body = body.written() }, true);
+    if (parsed == .named and !try namedThemeLoads(app, parsed.named)) return;
+    if (comptime !@hasDecl(App, "applyThemeSetting")) return;
+
+    if (comptime @hasDecl(App, "sessionPickerOpenHoldsTheme")) {
+        if (app.sessionPickerOpenHoldsTheme()) {
+            // A finalize reads the theme on its worker, so the switch waits
+            // for it, as the terminal's and another surface's do
+            // (`tests/tla/session_picker/SessionOpen.tla` ThemeChange).
+            app.theme_sync.holdChoice(parsed.text());
+            debug_trace.logf("theme", "event=theme_choice_held reason=session_picker_open", .{});
+            try saveThemeChoice(app, parsed);
+            const held_body = try app.alloc.print("{f} · applies once the session open ends", .{text_utils.terminalSafe(parsed.text())});
+            defer app.alloc.free(held_body);
+            try status_note.showNamedOn(app, .{ .topic = "theme", .tone = .neutral, .body = held_body });
             return;
         }
     }
-    if (comptime !@hasDecl(App, "applyThemeSetting")) return;
-
     const named_applied = try app.applyThemeSetting(parsed.text());
+    try saveThemeChoice(app, parsed);
+    try reportThemeApplied(app, parsed, named_applied);
+}
+
+/// Applies the theme `/theme` chose while a finalize held the theme, once
+/// the hold ended (`main.zig` `collectThemeFacts`).
+pub fn applyHeldThemeChoice(app: anytype) !void {
+    const App = @TypeOf(app.*);
+    const choice = app.theme_sync.takeHeldChoice() orelse return;
+    const parsed = themes.parseValue(choice.text()) orelse return;
+    // The note that the choice waits ends with the hold, whatever comes of it.
+    if (comptime @hasField(App, "status_note")) {
+        app.status_note.clear();
+        app.shell.render_requests.request(.footer);
+    }
+    // A theme file can change while the choice waits.
+    if (parsed == .named and !try namedThemeLoads(app, parsed.named)) {
+        debug_trace.logf("theme", "event=theme_choice_refused reason=does_not_load", .{});
+        app_theme_runtime.Runtime(App).noteSettingsNaming(app, parsed.text()) catch |err| {
+            // The next settings check may say it again; nothing else depends on it.
+            debug_trace.logf("theme", "theme_settings_note_failed err={s}", .{@errorName(err)});
+        };
+        return;
+    }
+    debug_trace.logf("theme", "event=theme_choice_applied", .{});
+    const named_applied = try app.applyThemeSetting(parsed.text());
+    try reportThemeApplied(app, parsed, named_applied);
+}
+
+/// Whether the named theme `name` loads. When it does not, says why, and the
+/// current theme stays.
+fn namedThemeLoads(app: anytype, name: []const u8) !bool {
+    const result = try themes.check(app.alloc, name, ui_render.themeModeLight());
+    if (result == .loads) return true;
+    var held: ?themes.Catalog = null;
+    defer if (held) |*list| list.deinit();
+    const list = try themeCatalog(app, &held);
+    // The list also holds files whose name /theme cannot take.
+    const broken: ?themes.Broken = switch (result) {
+        .broken => |found| found,
+        else => broken: {
+            // The list keeps such a name escaped.
+            const escaped = try app.alloc.print("{f}", .{text_utils.terminalSafe(name)});
+            defer app.alloc.free(escaped);
+            break :broken if (list.find(escaped)) |entry| themes.brokenOf(entry) else null;
+        },
+    };
+    var body: std.Io.Writer.Allocating = .init(app.alloc);
+    defer body.deinit();
+    if (broken) |*found| {
+        try themes.writeBroken(&body.writer, found);
+        try body.writer.writeAll(", so ");
+        try themes.writeOutcome(&body.writer, try themes.shownValue(app.alloc, ui_render.themeModeLight()));
+        try body.writer.writeAll(" · fix the file, or pick another with /theme");
+    } else {
+        try body.writer.print("no theme named {f}; choose ", .{text_utils.terminalSafe(name)});
+        try themes.writeChoices(&body.writer, list);
+    }
+    try app.writeDomainNotice(.{ .topic = "", .tone = .@"error", .body = body.written() }, true);
+    return false;
+}
+
+/// Saves `/theme`'s choice as the `theme` setting, and says what keeps it
+/// from showing now or at the next start.
+fn saveThemeChoice(app: anytype, parsed: themes.Value) !void {
+    const App = @TypeOf(app.*);
     // A host that owns configuration, such as a browser, has no settings
     // file, so the theme lasts for this session there.
     if (comptime !runtime_profile.allows(App, .js_host_config)) {
@@ -2731,11 +2912,14 @@ fn handleThemeCommand(app: anytype, rest: []const u8) !void {
         defer app.alloc.free(env_body);
         try app.writeDomainNotice(.{ .topic = "theme", .tone = .warning, .body = env_body }, true);
     }
+}
 
+/// Says which theme `/theme`'s choice shows now.
+fn reportThemeApplied(app: anytype, parsed: themes.Value, named_applied: bool) !void {
     if (parsed == .named and !named_applied) {
         // fx applies a named theme only in a terminal of its own mode.
         const mode = if (shared_theme.current().light) "light" else "dark";
-        const body = try app.alloc.print("{f} · not a {s} theme, so fx shows its own colors in this {s} terminal", .{ text_utils.terminalSafe(value), mode, mode });
+        const body = try app.alloc.print("{f} · not a {s} theme, so fx shows its own colors in this {s} terminal", .{ text_utils.terminalSafe(parsed.named), mode, mode });
         defer app.alloc.free(body);
         try app.writeDomainNotice(.{ .topic = "theme", .tone = .warning, .body = body }, true);
         return;
@@ -3192,7 +3376,7 @@ test "a /hook test whose cancel flag lands after its last check shows the cancel
     var app = HookJobFakeApp{ .alloc = alloc };
     defer app.deinit();
     const test_words = [_][:0]const u8{ "test", "PreToolUse", "--match", "shell" };
-    try app.hook_job.start(home, home, true, &test_words);
+    try app.hook_job.start(alloc, home, home, true, &test_words);
     const job = app.hook_job.job.?;
     if (!waitFor(&job.done, 5000)) return error.JobDidNotFinish;
     // The run printed its result, and Esc's flag arrives before the tick takes the job: the window the fix closes.
@@ -3314,6 +3498,121 @@ const SkillsInstallReplayApp = struct {
     }
 };
 
+/// A `/skills install` whose clone holds until it is released or cancelled, as a clone from a remote that stalls does.
+const HeldSkillInstall = struct {
+    var calls: std.atomic.Value(usize) = .init(0);
+    var released: std.atomic.Value(bool) = .init(false);
+    /// The thread that runs the command, set before it runs. An install that runs there, as one on the input loop
+    /// does, returns at once and says so in `ran_on_command_thread`, so a test of it fails instead of hanging.
+    var command_thread: ?std.Thread.Id = null;
+    var ran_on_command_thread: std.atomic.Value(bool) = .init(false);
+
+    const provider = skill_commands.Provider{
+        .parse_command_fn = test_builtin_skills.command_provider.parse_command_fn,
+        .execute_command_fn = execute,
+        .install_fn = install,
+    };
+
+    fn reset() void {
+        calls.store(0, .seq_cst);
+        released.store(false, .seq_cst);
+        command_thread = null;
+        ran_on_command_thread.store(false, .seq_cst);
+    }
+
+    fn install(
+        alloc: std.mem.Allocator,
+        _: []const u8,
+        command: skill_commands.InstallCommand,
+        stop: skill_commands.InstallStop,
+    ) anyerror!skill_commands.CommandResult {
+        _ = calls.fetchAdd(1, .seq_cst);
+        if (command_thread) |thread| if (std.Thread.getCurrentId() == thread) {
+            ran_on_command_thread.store(true, .seq_cst);
+            return .{ .notice = .{ .text = try alloc.print("Installed: {s}", .{command.source}), .reload = true } };
+        };
+        while (!released.load(.seq_cst)) {
+            if (stop.cancel) |cancel| if (cancel.load(.seq_cst)) {
+                return .{ .notice = .{ .text = try alloc.print("Stopped installing from {s}.", .{command.source}) } };
+            };
+            // A failed yield only spins once more.
+            std.Thread.yield() catch {};
+        }
+        return .{ .notice = .{ .text = try alloc.print("Installed: {s}", .{command.source}), .reload = true } };
+    }
+
+    /// The install where the command runs, as `/skills install` ran on the input loop.
+    fn execute(
+        alloc: std.mem.Allocator,
+        command: skill_commands.Command,
+        request: skill_commands.CommandRequest,
+    ) anyerror!skill_commands.CommandResult {
+        return switch (command) {
+            .install => |value| install(alloc, request.skills_dir, value, .{}),
+            else => test_builtin_skills.command_provider.executeCommand(alloc, command, request),
+        };
+    }
+
+    fn waitCalls(target: usize) !void {
+        const until = io_mod.awakeMilliTimestamp() + 5_000;
+        while (calls.load(.seq_cst) < target) {
+            if (io_mod.awakeMilliTimestamp() >= until) return error.TestInstallNeverStarted;
+            // A failed yield only spins once more.
+            std.Thread.yield() catch {};
+        }
+    }
+};
+
+/// `SkillsInstallReplayApp` with the `/skills install` job the terminal app has.
+const SkillsInstallJobApp = struct {
+    main_agent: struct {} = .{},
+    alloc: std.mem.Allocator,
+    input_runtime: core_input_runtime.Runtime = .{},
+    skills: skill_runtime.Runtime = .{},
+    shell: transcript_runtime.TranscriptRuntime = .{},
+    skills_install_job: app_skills_install_job_runtime.State = .{},
+    reload_count: usize = 0,
+
+    fn skillsCommandProvider(_: *const SkillsInstallJobApp) skill_commands.Provider {
+        return HeldSkillInstall.provider;
+    }
+
+    fn deinit(self: *SkillsInstallJobApp) void {
+        self.skills_install_job.deinit();
+        self.input_runtime.deinit(self.alloc);
+        self.shell.deinit(self.alloc);
+    }
+
+    pub fn requestSkillsRefresh(self: *SkillsInstallJobApp) !u64 {
+        self.reload_count += 1;
+        self.skills.fresh_through_generation = self.reload_count;
+        return self.reload_count;
+    }
+
+    pub noinline fn writeDomainNotice(self: *SkillsInstallJobApp, notice: types.SemanticNotice, _: bool) !void {
+        _ = try self.shell.appendSemanticNotice(self.alloc, notice);
+    }
+
+    pub fn agent(self: anytype) @TypeOf(&self.main_agent) {
+        return &self.main_agent;
+    }
+
+    fn shows(self: *const SkillsInstallJobApp, body: []const u8) bool {
+        for (self.shell.notebook.entries.items) |entry| switch (entry) {
+            .semantic_notice => |notice| if (std.mem.eql(u8, notice.body, body)) return true,
+            else => {},
+        };
+        return false;
+    }
+
+    /// One tick of the input loop, as the terminal's thread runs it.
+    fn tick(self: *SkillsInstallJobApp) !void {
+        input_loop_guard.enter();
+        defer input_loop_guard.leave();
+        try Handlers(SkillsInstallJobApp).collectSkillsInstallFacts(self);
+    }
+};
+
 const ChangeCommandFakeApp = struct {
     alloc: std.mem.Allocator,
     main_agent: struct {
@@ -3371,8 +3670,8 @@ test "trace notice distinguishes file outcomes without a feedback CTA" {
             .expected = "Trace saved. Review and redact it before sharing.",
         },
         .{
-            .disposition = .unavailable,
-            .expected = "Could not create trace.",
+            .disposition = .{ .unavailable = .{ .reason = .missing_folder, .error_name = "FileNotFound" } },
+            .expected = "Could not create trace: the temp folder does not exist.",
         },
     };
 
@@ -3393,7 +3692,52 @@ test "only a saved trace gets a transcript line, which names its whole path" {
         try std.testing.expectEqualStrings("Trace saved at " ++ report_path ++ ".", line);
     }
     try std.testing.expect(try tracePathLine(std.testing.allocator, .{ .copied_file = report_path }) == null);
-    try std.testing.expect(try tracePathLine(std.testing.allocator, .unavailable) == null);
+}
+
+test "a trace that could not be written names its cause in the status line and its folder and fix in the transcript" {
+    const folder = trace_report.traceFolder();
+    const set_tmpdir = "Set TMPDIR to a folder that you can write to, then run /trace again.";
+    const cases = [_]struct {
+        failed: app_trace_job_runtime.WriteFailed,
+        status: []const u8,
+        detail: []const u8,
+        fix: []const u8,
+    }{
+        .{ .failed = .{ .reason = .missing_folder, .error_name = "FileNotFound" }, .status = "Could not create trace: the temp folder does not exist.", .detail = "the folder does not exist", .fix = set_tmpdir },
+        .{ .failed = .{ .reason = .not_folder, .error_name = "NotDir" }, .status = "Could not create trace: the temp path is not a folder.", .detail = "it is not a folder", .fix = set_tmpdir },
+        .{ .failed = .{ .reason = .no_permission, .error_name = "AccessDenied" }, .status = "Could not create trace: fx cannot write to the temp folder.", .detail = "fx cannot write to it", .fix = set_tmpdir },
+        .{ .failed = .{ .reason = .disk_full, .error_name = "NoSpaceLeft" }, .status = "Could not create trace: the disk is full.", .detail = "the disk is full", .fix = "Free some disk space, then run /trace again." },
+        .{ .failed = .{ .reason = .other, .error_name = "InputOutput" }, .status = "Could not create trace (error: InputOutput).", .detail = "InputOutput", .fix = "Run /trace again. If it fails again, set TMPDIR to another folder." },
+    };
+    for (cases) |case| {
+        const body = try format_trace_notice(std.testing.allocator, .{ .unavailable = case.failed }, null);
+        defer std.testing.allocator.free(body);
+        try std.testing.expectEqualStrings(case.status, body);
+        const line = (try tracePathLine(std.testing.allocator, .{ .unavailable = case.failed })).?;
+        defer std.testing.allocator.free(line);
+        const expected = try std.testing.allocator.print("Could not create trace in {s}: {s}. {s}", .{ folder, case.detail, case.fix });
+        defer std.testing.allocator.free(expected);
+        try std.testing.expectEqualStrings(expected, line);
+    }
+}
+
+test "a trace's path and folder reach the transcript with their terminal escapes shown, not sent" {
+    var environ = std.process.Environ.Map.init(std.testing.allocator);
+    defer environ.deinit();
+    io_mod.setEnvironMap(&environ);
+    defer io_mod.resetEnvironForTest();
+    try environ.put("TMPDIR", "/tmp/\x1b[31mred");
+
+    const saved = (try tracePathLine(std.testing.allocator, .{ .saved = "/tmp/\x1b[31mred/fx-trace.jsonl" })).?;
+    defer std.testing.allocator.free(saved);
+    try std.testing.expectEqualStrings("Trace saved at /tmp/\\x1b[31mred/fx-trace.jsonl.", saved);
+
+    const failed = (try tracePathLine(std.testing.allocator, .{ .unavailable = .{ .reason = .missing_folder, .error_name = "FileNotFound" } })).?;
+    defer std.testing.allocator.free(failed);
+    try std.testing.expectEqualStrings(
+        "Could not create trace in /tmp/\\x1b[31mred: the folder does not exist. Set TMPDIR to a folder that you can write to, then run /trace again.",
+        failed,
+    );
 }
 
 test "trace notice says when the trace includes a crash report and when it was saved" {
@@ -3406,9 +3750,9 @@ test "trace notice says when the trace includes a crash report and when it was s
         saved,
     );
 
-    const unavailable = try format_trace_notice(std.testing.allocator, .unavailable, timed);
+    const unavailable = try format_trace_notice(std.testing.allocator, .{ .unavailable = .{ .reason = .not_folder, .error_name = "NotDir" } }, timed);
     defer std.testing.allocator.free(unavailable);
-    try std.testing.expectEqualStrings("Could not create trace.", unavailable);
+    try std.testing.expectEqualStrings("Could not create trace: the temp path is not a folder.", unavailable);
 
     const copied = try format_trace_notice(std.testing.allocator, .{ .copied_file = report_path }, timed);
     defer std.testing.allocator.free(copied);
@@ -3667,9 +4011,76 @@ test "skills install groups command notice fragments for entry replay" {
 
     const rendered = try transcript_runtime.renderEntriesToBytes(alloc, app.shell.notebook.entries.items, 80, .{});
     defer alloc.free(rendered);
-    try std.testing.expect(std.mem.startsWith(u8, rendered, "* skills: Installing from "));
-    try std.testing.expect(std.mem.find(u8, rendered, "\n\n* skills: Installed: root-skill") != null);
+    try std.testing.expect(std.mem.startsWith(u8, rendered, "» skills: Installing from "));
+    try std.testing.expect(std.mem.find(u8, rendered, "\n\n» skills: Installed: root-skill") != null);
     try std.testing.expect(std.mem.endsWith(u8, rendered, "  Installed: nested-skill"));
+}
+
+test "skills install: the input loop never waits for a held clone, and the tick shows its result" {
+    if (@import("builtin").single_threaded) return error.SkipZigTest;
+    HeldSkillInstall.reset();
+    var app = SkillsInstallJobApp{ .alloc = std.testing.allocator };
+    defer app.deinit();
+    // On a failed check, before the App's end, so no held install outlives the test.
+    errdefer HeldSkillInstall.released.store(true, .seq_cst);
+
+    const reports = input_loop_guard.reportCountForTest();
+    HeldSkillInstall.command_thread = std.Thread.getCurrentId();
+    input_loop_guard.enter();
+    try Handlers(SkillsInstallJobApp).commandHandleSkills(@ptrCast(&app), "install held/pack");
+    input_loop_guard.leave();
+    // The install runs on a task of its own, so the loop did not wait for it.
+    try std.testing.expect(!HeldSkillInstall.ran_on_command_thread.load(.seq_cst));
+    try std.testing.expect(app.shows("Installing from held/pack..."));
+    try HeldSkillInstall.waitCalls(1);
+    try app.tick();
+    try std.testing.expect(!app.shows("Installed: held/pack"));
+
+    HeldSkillInstall.released.store(true, .seq_cst);
+    const waitFor = @import("../shared/testing_listener.zig").waitFor;
+    try std.testing.expect(waitFor(&app.skills_install_job.job.?.done, 5_000));
+    try app.tick();
+    try std.testing.expect(app.shows("Installed: held/pack"));
+    try std.testing.expect(!app.skills_install_job.running());
+    try std.testing.expectEqual(reports, input_loop_guard.reportCountForTest());
+}
+
+test "skills install: a newer install drops the older result, and an interrupt stops the running clone" {
+    if (@import("builtin").single_threaded) return error.SkipZigTest;
+    const waitFor = @import("../shared/testing_listener.zig").waitFor;
+    HeldSkillInstall.reset();
+    var app = SkillsInstallJobApp{ .alloc = std.testing.allocator };
+    defer app.deinit();
+    // On a failed check, before the App's end: it can leave a job that nothing cancels, such as an older job that was
+    // never retired, and that job must end so that the test ends. A passing run ends with a held clone that the
+    // App's end cancels.
+    errdefer HeldSkillInstall.released.store(true, .seq_cst);
+
+    try Handlers(SkillsInstallJobApp).commandHandleSkills(@ptrCast(&app), "install old/pack");
+    try HeldSkillInstall.waitCalls(1);
+    const older = app.skills_install_job.job.?;
+    try Handlers(SkillsInstallJobApp).commandHandleSkills(@ptrCast(&app), "install new/pack");
+    try HeldSkillInstall.waitCalls(2);
+    // The newer install stopped the older clone; its result never shows.
+    try std.testing.expect(waitFor(&older.done, 5_000));
+    try app.tick();
+    try std.testing.expect(app.skills_install_job.retired == null);
+    try std.testing.expect(!app.shows("Stopped installing from old/pack."));
+    try std.testing.expect(app.skills_install_job.running());
+
+    // Esc twice stops the newer clone, and the tick says so.
+    try std.testing.expect(app.skills_install_job.cancelable());
+    try std.testing.expect(app.skills_install_job.cancel());
+    try std.testing.expect(!app.skills_install_job.cancelable());
+    try std.testing.expect(waitFor(&app.skills_install_job.job.?.done, 5_000));
+    try app.tick();
+    try std.testing.expect(app.shows("Stopped installing from new/pack."));
+    try std.testing.expect(!app.shows("Installed: new/pack"));
+    try std.testing.expect(!app.skills_install_job.cancel());
+
+    // The App's end stops a clone that still holds, and waits for it.
+    try Handlers(SkillsInstallJobApp).commandHandleSkills(@ptrCast(&app), "install last/pack");
+    try HeldSkillInstall.waitCalls(3);
 }
 
 test "help command opens the catalog without writing transcript output" {

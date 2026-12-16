@@ -78,6 +78,7 @@ pub fn provider(context: *ProviderContext) stream_provider.Provider {
         .stream_fn = stream,
         .build_request_fn = buildRequest,
         .project_replay_fn = vercel_protocol.selectReplayParts,
+        .split_terminal_replay_fn = vercel_protocol.splitTerminalReplay,
         // The host writes no compaction block, but its replies bind their
         // reasoning as the native Gateway's do.
         .binds_reasoning_fn = vercel_model_policy.bindsReasoningAnyForm,
@@ -253,7 +254,8 @@ fn stream(raw: ?*anyopaque, alloc: Allocator, request: stream_provider.ModelRequ
         .ownership = .owned,
     } };
     // An error event can quote the key this request sent, as an error body
-    // can. A host-managed request carries no key here; the host masks its own.
+    // can. A host-managed request carries no key here, and only tokens of a
+    // known shape are masked; the host masks its own key.
     chat_completions_protocol.redactCompletionFailureDetail(alloc, &completed.completed.completion, request.credential.secret()) catch |err| {
         completed.deinit(alloc);
         return err;
@@ -449,9 +451,11 @@ test "a host-managed completed reply keeps the detail its error event sent, whic
     try std.testing.expectEqualStrings("invalid_api_key: refused SECRET_MARK", result.completed.completion.provider_failure_detail.?);
 }
 
-/// The Gateway client's cut of a failure detail (`client.zig`
-/// `provider_failure_detail_max_bytes`); the tests below check that it stays.
-const test_gateway_detail_cut = 600;
+/// Where the Gateway client cuts a failure detail: its limit
+/// (`types.provider_failure_detail_max_bytes`) less the "..." that marks the
+/// cut. The tests below check that it stays.
+const test_gateway_detail_limit = @import("../core/shared/types.zig").provider_failure_detail_max_bytes;
+const test_gateway_detail_cut = test_gateway_detail_limit - "...".len;
 const test_cut_key = "SECRET_MARK_0123456789";
 
 /// The detail of a completed reply whose error event's message is `message`,
@@ -479,10 +483,11 @@ test "a completed reply's detail cut inside the key it quotes shows none of the 
         defer alloc.free(message);
         const detail = try testCompletedDetail(alloc, message);
         defer alloc.free(detail);
-        try std.testing.expectEqual(@as(usize, test_gateway_detail_cut), detail.len);
+        try std.testing.expectEqual(@as(usize, test_gateway_detail_limit), detail.len);
+        try std.testing.expect(std.mem.endsWith(u8, detail, "..."));
         // The cut keeps the key's first bytes as asterisks, as a whole key's mask shows them.
-        try std.testing.expectEqualStrings(stars[0..before_cut], detail[detail.len - before_cut ..]);
-        try std.testing.expectEqual(@as(u8, ' '), detail[detail.len - before_cut - 1]);
+        try std.testing.expectEqualStrings(stars[0..before_cut], detail[test_gateway_detail_cut - before_cut .. test_gateway_detail_cut]);
+        try std.testing.expectEqual(@as(u8, ' '), detail[test_gateway_detail_cut - before_cut - 1]);
     };
 }
 
@@ -498,7 +503,7 @@ test "a completed reply's detail with no key near its cut keeps every byte it sh
     const stars: [test_cut_key.len]u8 = @splat('*');
     const head = "invalid_api_key: " ++ &filler ++ " " ++ &stars ++ " ";
     const tail: [test_gateway_detail_cut - head.len]u8 = @splat('y');
-    try std.testing.expectEqualStrings(head ++ &tail, detail);
+    try std.testing.expectEqualStrings(head ++ &tail ++ "...", detail);
 }
 
 test "a 429 refusal that names a quota wipes every copy its parse decoded from the body" {
@@ -565,6 +570,69 @@ test "host statuses outside 100 to 599 are not HTTP statuses" {
     try std.testing.expectEqual(@as(?std.http.Status, .@"continue"), httpStatus(100));
     try std.testing.expectEqual(@as(?std.http.Status, .ok), httpStatus(200));
     try std.testing.expectEqual(@as(u16, 599), @backingInt(httpStatus(599).?));
+}
+
+test "the host stream prices a Gateway request at its confirmed debit, as the native one does" {
+    const Fake = struct {
+        body: []const u8,
+        offset: usize = 0,
+        cancel_flag: std.atomic.Value(bool) = .init(false),
+
+        fn build(_: Allocator, _: stream_provider.RequestData) ![]u8 {
+            return error.UnexpectedRequest;
+        }
+        fn open(_: ?*anyopaque, _: []const u8, _: []const u8, _: []const u8, _: []const u8) !i32 {
+            return 1;
+        }
+        fn status(_: ?*anyopaque, _: i32, status_out: *u16) i32 {
+            status_out.* = 200;
+            return 1;
+        }
+        fn next(raw: ?*anyopaque, _: i32, out: []u8) i32 {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            const len = @min(out.len, self.body.len - self.offset);
+            @memcpy(out[0..len], self.body[self.offset..][0..len]);
+            self.offset += len;
+            return @intCast(len);
+        }
+        fn close(_: ?*anyopaque, _: i32) void {}
+        fn emit(_: *anyopaque, _: stream_provider.Event) void {}
+        fn admit(_: *anyopaque) !void {}
+    };
+    const body = "data: {\"type\":\"text-start\",\"id\":\"t\",\"providerMetadata\":{\"gateway\":{\"generationId\":\"gen_01ARZ3NDEKTSV4RRFFQ69G5FAV\"}}}\n\n" ++
+        "data: {\"type\":\"text-delta\",\"id\":\"t\",\"delta\":\"answer\"}\n\n" ++
+        "data: {\"type\":\"finish\",\"finishReason\":{\"unified\":\"stop\"},\"providerMetadata\":{\"gateway\":{\"cost\":\"0.011\",\"surchargeCost\":\"0.001\",\"gatewayCost\":\"0.012\"}}}\n\n";
+    var fake: Fake = .{ .body = body };
+    var context = initContext(Fake.build, .{ .fixed = "https://example.invalid" }, .{
+        .context = &fake,
+        .open_fn = Fake.open,
+        .status_fn = Fake.status,
+        .next_fn = Fake.next,
+        .close_fn = Fake.close,
+    });
+    var delivery: stream_provider.DeliveryCertainty = .init();
+    var attempt: stream_provider.AttemptEvidence = .{};
+    var result = try stream(&context, std.testing.allocator, .{
+        .credential = .host_managed,
+        .model = "fixture-model",
+        .retry_count = 0,
+        .messages = &.{},
+        .tool_choice = .auto,
+        .provider_options = .{},
+        .prepared_request_body = "{}",
+        .trace_ctx = .{},
+        .content_capture_limit = null,
+        .delivery = &delivery,
+        .attempt_evidence = &attempt,
+        .events = .{ .context = &fake, .emit_fn = Fake.emit },
+        .admission = .{ .context = &fake, .admit_fn = Fake.admit },
+        .cancel_flag = &fake.cancel_flag,
+    });
+    defer result.deinit(std.testing.allocator);
+    const price = result.completed.completion.price;
+    try std.testing.expectEqual(@as(u128, 12_000_000_000), price.reported.value.pico);
+    try std.testing.expectEqualStrings("answer", result.completed.completion.content.?);
+    try std.testing.expect(attempt.stopped_receipt == null);
 }
 
 test "host provider signals logical consumption only after valid uncancelled completion" {
@@ -1364,11 +1432,12 @@ test "a key quoted in a gateway error never reaches the failure detail" {
             .credential = .{ .direct = .{ .secret_bytes = key } },
             .expected = "rejected *****************",
         },
-        // A host-managed request carries no key here; the host masks its own.
+        // A host-managed request carries no key here, so only tokens of a
+        // known shape are masked, a bearer token among them.
         .{
             .body = "{\"detail\":\"bad credential Bearer " ++ key ++ "\"}",
             .credential = .host_managed,
-            .expected = "{\"detail\":\"bad credential Bearer " ++ key ++ "\"}",
+            .expected = "{\"detail\":\"bad credential [redacted]\"}",
         },
     };
     for (cases) |case| {

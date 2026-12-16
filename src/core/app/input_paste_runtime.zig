@@ -245,6 +245,34 @@ pub fn PasteEditRuntime(comptime App: type) type {
             };
         }
 
+        /// Whether a screen that shows a decision holds the keys: a key there
+        /// answers, approves, denies, or confirms something, so a paste never
+        /// does (`paste_framing.LateRest`). This is the one list
+        /// (vercel-labs/fx#6281 review B3):
+        /// - an approval prompt, for a command or a file (an amendment is
+        ///   free text);
+        /// - a question prompt on a choice (its free-text answer is text);
+        /// - `/fork`'s question whether the fork takes the subagents;
+        /// - the session picker's folder question and its busy row;
+        /// - a subagent's wait card, unless a sign-in code entry covers it;
+        /// - `/mcp`'s confirmation: approve, remove, or reject a server.
+        pub fn decisionShows(app: *App, agent: *AppAgent) bool {
+            // The open agent list covers the prompts of the agent it shows.
+            const prompt_shows = !composer_menu.Menus(App).isOpen(app, agent, .agents);
+            if (prompt_shows and agent.question_prompt.isActive()) return !agent.question_prompt.isFreeformSelected();
+            if (prompt_shows and agent.approval_prompt.isActive() and !agent.approval_prompt.isAmending()) return true;
+            if (forkMenuAsking(agent) or pickerRowAsks(agent)) return true;
+            const code_entry_covers = composer_menu.Menus(App).signInPlace(app, agent) != .hidden and authCodeEntryActive(app);
+            if (prompt_shows and waitCardActive(agent) and !code_entry_covers) return true;
+            return mcpConfirmationShows(app);
+        }
+
+        fn mcpConfirmationShows(app: *App) bool {
+            if (comptime !@hasField(App, "mcp") or !@hasDecl(@TypeOf(app.mcp), "hostMenuActive")) return false;
+            if (comptime !@hasField(@TypeOf(app.mcp), "host_menu") or !@hasField(@FieldType(@TypeOf(app.mcp), "host_menu"), "screen")) return false;
+            return app.mcp.hostMenuActive() and app.mcp.host_menu.screen == .confirm;
+        }
+
         /// A subagent's wait card holds the keys, so a paste must not reach
         /// the composer it covers, nor an empty one read the clipboard.
         fn waitCardActive(agent: *const AppAgent) bool {
@@ -320,19 +348,15 @@ pub fn PasteEditRuntime(comptime App: type) type {
             // sign-in hide its picker, and the composer takes the paste
             // (`composer_menu.SignInPicker.place`).
             const sign_in_shows = composer_menu.Menus(App).signInPlace(app, agent) != .hidden;
-            return if (prompt_shows and agent.question_prompt.isActive())
-                if (agent.question_prompt.isFreeformSelected()) .question_freeform else .decision_prompt
-            else if (prompt_shows and agent.approval_prompt.isAmending())
+            // Free text that a decision screen holds takes the paste as text.
+            return if (prompt_shows and agent.question_prompt.isActive() and agent.question_prompt.isFreeformSelected())
+                .question_freeform
+            else if (prompt_shows and !agent.question_prompt.isActive() and agent.approval_prompt.isAmending())
                 .approval_amendment
-            else if (prompt_shows and agent.approval_prompt.isActive())
-                .decision_prompt
-            else if (forkMenuAsking(agent) or pickerRowAsks(agent))
+            else if (decisionShows(app, agent))
                 .decision_prompt
             else if (sign_in_shows and authCodeEntryActive(app))
                 .auth_code
-                // After the code entry: a subagent's card can be lent while it is open.
-            else if (prompt_shows and waitCardActive(agent))
-                .decision_prompt
             else if (sign_in_shows and authPickerEntryActive(app))
                 .auth_picker
                 // It draws in the composer's place, so the paste reaches
@@ -343,8 +367,20 @@ pub fn PasteEditRuntime(comptime App: type) type {
                 .composer;
         }
 
-        fn openPasteCapture(app: *App, capture: PasteCaptureTarget) void {
-            input_reset.resetPendingTextScalarWithTrace(
+        /// What a capture does to the terminal's own input as it opens.
+        /// A paste's start marker was decoded just before, so its capture
+        /// starts the terminal's input afresh. Decoded text, a paste event's
+        /// or Ctrl+V's clipboard text, lands in the tick, after the terminal
+        /// may have sent more: the start of a paste's marker, a lone Esc, or
+        /// a character half typed can wait in the input then, and must stay
+        /// whole. Reset, the rest of the paste would arrive as keys and could
+        /// answer a prompt ("a paste event's text that lands while a
+        /// bracketed paste's start marker is half read keeps the marker, so
+        /// the paste answers no approval" in `app_input_runtime.zig`).
+        const TerminalInput = enum { restart, keep };
+
+        fn openPasteCapture(app: *App, capture: PasteCaptureTarget, terminal_input: TerminalInput) void {
+            if (terminal_input == .restart) input_reset.resetPendingTextScalarWithTrace(
                 &app.input_runtime.text_scalar,
                 "paste_started",
             );
@@ -377,7 +413,7 @@ pub fn PasteEditRuntime(comptime App: type) type {
                     .{},
                 );
             }
-            app.terminal_input_runtime.resetEscapeDecoder();
+            if (terminal_input == .restart) app.terminal_input_runtime.resetEscapeDecoder();
             if (gesture_reset.clearedAny()) {
                 app.shell.render_requests.request(.footer);
             }
@@ -390,9 +426,11 @@ pub fn PasteEditRuntime(comptime App: type) type {
         }
 
         pub fn beginPaste(app: *App, agent: *AppAgent, max_input_len: usize) void {
-            openPasteCapture(app, pasteCaptureTarget(app, agent, max_input_len));
+            openPasteCapture(app, pasteCaptureTarget(app, agent, max_input_len), .restart);
         }
 
+        /// Pastes text that never passed through the terminal's input as
+        /// keys, so what waits there stays (`TerminalInput.keep`).
         pub fn pasteDecodedText(
             app: *App,
             agent: *AppAgent,
@@ -411,7 +449,7 @@ pub fn PasteEditRuntime(comptime App: type) type {
             if (late != .lands) return dropDecodedPasteOverKeyField(app, text.len, late);
 
             if (pasteArriving(app)) return dropDecodedPasteWhilePasteArrives(app, capture.owner, text.len);
-            openPasteCapture(app, capture);
+            openPasteCapture(app, capture, .keep);
             // A failed copy is traced once, by the reset, with every byte
             // of `text`.
             app.input_runtime.paste.ingestDecodedSlice(app.alloc, text) catch |err| {

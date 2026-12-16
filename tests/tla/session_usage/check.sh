@@ -4,8 +4,10 @@
 # config's expected verdict.
 #
 # session-usage.cfg is the design and must pass: each recorded request
-# counts once through every stop and resume, the D92 totals count it as
-# often, and an open request keeps its newest evidence. Each witness-*.cfg
+# counts once through every stop and resume, the D92 totals hold its tokens
+# as the providers record does, and an open request keeps its newest
+# evidence: its newest price, and its newest count unless a delivery left
+# the count out. Each witness-*.cfg
 # must be violated, which shows the state it names is reachable:
 #
 #   confirm-after-resume  a confirmation replaces a kept pending price  NoConfirmAfterResume
@@ -20,6 +22,10 @@
 #   count-replaced    the totals count a repeated request again   TotalsMatch
 #   totals-apart      the totals go in a second write             TotalsMatch
 #   keep-first        a confirmation keeps the first evidence     NewestEvidence
+#   totals-keep-first newer counts change the record, not the     TotalsMatch
+#                     totals
+#   forget-count      a delivery with no count forgets the known  NewestEvidence
+#                     one
 #
 # tests/tla/drivers/session_usage/walk.ts walks the real module along the
 # model's state graph; run it with --self-check after this script.
@@ -45,4 +51,6 @@ SessionUsage mutant-no-dedupe CountedOnce
 SessionUsage mutant-count-replaced TotalsMatch
 SessionUsage mutant-totals-apart TotalsMatch
 SessionUsage mutant-keep-first NewestEvidence
+SessionUsage mutant-totals-keep-first TotalsMatch
+SessionUsage mutant-forget-count NewestEvidence
 VERDICTS

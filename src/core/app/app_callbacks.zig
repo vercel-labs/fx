@@ -27,6 +27,7 @@ const core_input_runtime = @import("../input/runtime.zig");
 const app_worker_runtime = @import("app_worker_runtime.zig");
 const turn_capture = @import("../workspace/turn_capture.zig");
 const app_session_runtime = @import("app_session_runtime.zig");
+const session_persistence = @import("../session/session_persistence.zig");
 const runtime_profile = @import("../hosts/runtime_profile.zig");
 const change_tracker_mod = @import("../workspace/change_tracker.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
@@ -548,6 +549,8 @@ pub fn Bindings(comptime App: type) type {
                 .push_tool_lifecycle = agentPushToolLifecycle,
                 .push_diff_block = agentPushDiffBlock,
                 .push_system_notice = agentPushSystemNotice,
+                .push_turn_failure_notice = agentPushTurnFailureNotice,
+                .turn_failure_told = if (comptime agents.hasAgentField(App, "turn_failure_told")) &agent.turn_failure_told else null,
                 .push_hook_notice = agentPushHookNotice,
                 .push_interactive_notice = agentPushInteractiveNotice,
                 .push_context_notice = agentPushContextNotice,
@@ -606,6 +609,7 @@ pub fn Bindings(comptime App: type) type {
                 deps.turn_ends_by_explicit_cancel = agentTurnEndsByExplicitCancel;
                 deps.stop_steering_detached_commands = agentStopSteeringDetachedCommands;
             }
+            if (comptime @hasDecl(@TypeOf(agent.worker), "handedOff")) deps.turn_handed_off = agentTurnHandedOff;
             if (comptime @hasDecl(@TypeOf(agent.worker), "cancelQuestion")) deps.cancel_question = agentCancelQuestion;
             return deps;
         }
@@ -622,6 +626,11 @@ pub fn Bindings(comptime App: type) type {
         fn agentTurnEndsByExplicitCancel(ctx: *anyopaque, turn_id: u64) bool {
             const agent: *AppAgent = @ptrCast(@alignCast(ctx));
             return agent.worker.turnEndsByExplicitCancel(turn_id);
+        }
+
+        fn agentTurnHandedOff(ctx: *anyopaque, turn_id: u64) bool {
+            const agent: *AppAgent = @ptrCast(@alignCast(ctx));
+            return agent.worker.handedOff(turn_id);
         }
 
         fn agentCancelQuestion(ctx: *anyopaque, turn_id: u64) types.CancelQuestion {
@@ -1310,14 +1319,17 @@ pub fn Bindings(comptime App: type) type {
             model_output: []const u8,
             _: ?[]const u8,
             _: ?[]const u8,
+            trace: debug_trace.TraceContext,
         ) !void {
-            _ = ctx;
             diagnostics.recordToolCallResult(.{
                 .name = call.name,
                 .arguments_json = call.arguments_json,
                 .model_output = model_output,
                 .outcome = .rejected,
                 .started_at_ms = io_mod.milliTimestamp(),
+                .turn_id = trace.turn_id,
+                .step_id = trace.step_id,
+                .chat = traceChatOfContext(ctx),
                 .call_id = call.id,
             });
         }
@@ -1329,16 +1341,26 @@ pub fn Bindings(comptime App: type) type {
             model_output: []const u8,
             _: ?[]const u8,
             _: ?[]const u8,
+            trace: debug_trace.TraceContext,
         ) !void {
-            _ = ctx;
             diagnostics.recordToolCallResult(.{
                 .name = call.name,
                 .arguments_json = call.arguments_json,
                 .model_output = model_output,
                 .outcome = .tool_failed,
                 .started_at_ms = io_mod.milliTimestamp(),
+                .turn_id = trace.turn_id,
+                .step_id = trace.step_id,
+                .chat = traceChatOfContext(ctx),
                 .call_id = call.id,
             });
+        }
+
+        /// The chat of the agent behind `ctx`, for a tool call's trace record.
+        fn traceChatOfContext(ctx: *anyopaque) u64 {
+            if (comptime !agents.hasAgentField(App, "trace_chat")) return 0;
+            const agent: *AppAgent = @ptrCast(@alignCast(ctx));
+            return agents.traceChatOf(agent, &appOf(agent).main_agent);
         }
 
         fn agentPublishCommittedFileHandoff(
@@ -1650,6 +1672,19 @@ pub fn Bindings(comptime App: type) type {
             try app_worker_runtime.Runtime(App).pushSemanticNotice(app, agent, .{
                 .topic = "",
                 .tone = .neutral,
+                .body = text,
+            });
+        }
+
+        /// The text that ends a turn on an error is the turn's closing error
+        /// line, so the worker adds no "Request failed" line after it
+        /// (`AgentRuntimeDeps.turn_failure_told`).
+        fn agentPushTurnFailureNotice(ctx: *anyopaque, text: []const u8) !void {
+            const agent: *AppAgent = @ptrCast(@alignCast(ctx));
+            const app = appOf(agent);
+            try app_worker_runtime.Runtime(App).pushSemanticNotice(app, agent, .{
+                .topic = "",
+                .tone = .@"error",
                 .body = text,
             });
         }
@@ -2125,7 +2160,7 @@ pub fn Bindings(comptime App: type) type {
             if (app.pacer.deferFinish(presentation)) return .retained;
             if (comptime @hasDecl(App, "finishPromptPresentation")) {
                 switch (app.finishPromptPresentation(presentation)) {
-                    .committed => {},
+                    .committed => app.pacer.noteImmediateFinish(presentation),
                     .presentation_failed => |err| debug_trace.logf(
                         "worker",
                         "immediate finish presentation failed kind=turn_summary size=1 reason={s}",
@@ -3253,7 +3288,7 @@ test "agent deps record rejected tool calls in feedback diagnostics" {
         .id = "denied",
         .name = "run_command",
         .arguments_json = "{\"command\":\"touch /tmp/denied\"}",
-    }, "{\"error\":{\"type\":\"tool_permission_denied\",\"reason\":\"auto_denied\"}}", null, null);
+    }, "{\"error\":{\"type\":\"tool_permission_denied\",\"reason\":\"auto_denied\"}}", null, null, .{ .turn_id = 7, .step_id = 12 });
 
     var buf: [1]diagnostics.ToolCallMetric = undefined;
     const n = diagnostics.snapshotToolCalls(&buf);
@@ -3263,6 +3298,8 @@ test "agent deps record rejected tool calls in feedback diagnostics" {
     try std.testing.expect(std.mem.find(u8, buf[0].args(), "touch /tmp/denied") != null);
     try std.testing.expect(std.mem.find(u8, buf[0].result(), "tool_permission_denied") != null);
     try std.testing.expectEqual(@as(u64, 0), buf[0].subagent_id);
+    try std.testing.expectEqual(@as(u64, 7), buf[0].turn_id);
+    try std.testing.expectEqual(@as(u64, 12), buf[0].step_id);
 }
 
 test "app semantic presentation sink retains payload ownership only after successful queueing" {
@@ -4114,6 +4151,9 @@ test "eb03: buildWorkerDeps wires withdraw_accepted_input only when v2 session i
     app.agent().session_persistence.v2_store = store_ptr;
     defer {
         app_session_runtime.Runtime(CallbackSessionApp).deinitPersistence(&app, app.agent());
+        // What that end handed off, and the store it reads through, end with the test.
+        session_persistence.awaitHandedOffTasks(null);
+        session_persistence.expectNoHandedOffTasksForTest();
         app.agent().session.deinit(alloc);
         app.agent().worker.deinit(std.heap.c_allocator);
         app.agent().managed_executions.deinit();
@@ -4337,6 +4377,9 @@ const CommitSplitTestApp = struct {
 
     fn deinitAll(self: *CommitSplitTestApp) void {
         app_session_runtime.Runtime(CommitSplitTestApp).deinitPersistence(self, self.agent());
+        // What that end handed off, and the store it reads through, end with the test.
+        session_persistence.awaitHandedOffTasks(null);
+        session_persistence.expectNoHandedOffTasksForTest();
         self.agent().session.deinit(self.alloc);
         self.agent().worker.deinit(std.heap.c_allocator);
         self.agent().change_tracker.deinit(self.alloc);

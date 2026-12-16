@@ -25,9 +25,10 @@ pub const Config = struct {
     skill_catalog: skill_invocation.Catalog = .{ .skills = &.{} },
     /// The configured MCP servers the toolbox menu lists, by name.
     toolbox_mcp_servers: []const []const u8 = &.{},
-    /// The tool names of those servers whose lists fx already held, for the
-    /// menu a conversation makes first; a server not here is listed by name.
-    toolbox_mcp_tools: []const toolbox.ServerTools = &.{},
+    /// Where the menu a conversation makes first reads those servers' tool
+    /// names; a server it names no tools of is listed by name. Null lists
+    /// every server by name.
+    toolbox_mcp_tools: ?toolbox.MenuTools = null,
     /// Built-in tools the toolbox menu lists instead of fx sending them.
     toolbox_behind: []const []const u8 = &toolbox.default_behind,
     skill_bindings: []const skill_invocation.ExplicitBinding = &.{},
@@ -76,6 +77,11 @@ pub const Config = struct {
     /// person sent is lost (`tests/tla/recovery/Resume.tla` QuitKeepsWait).
     /// Null where a turn's request cannot wait for the person.
     exit_flag: ?*const std.atomic.Value(bool) = null,
+    /// Set by the turn while its request waits to be sent again, so the
+    /// exit that `exit_flag` names leaves the turn's workspace captures
+    /// running until it saves its start capture
+    /// (`WorkerRuntime.requestShutdown`). Null where `exit_flag` is.
+    resend_wait_flag: ?*std.atomic.Value(bool) = null,
     workspace_root: []const u8 = "",
     access_scope: ?workspace_access.AccessScope = null,
     origin: TurnOrigin = .root,
@@ -93,6 +99,9 @@ pub const Config = struct {
     tool_image_display: ?*tool_image_display.Store = null,
     ephemeral_command_replay: ?*command_replay_store.EphemeralStore = null,
     subagent_id: u64 = 0,
+    /// The chat this turn's work belongs to (`diagnostics.openChat`), which
+    /// its trace records carry; a subagent's turn takes its instance's.
+    trace_chat: u64 = 0,
     context_limits: context_limits.Values = .{},
 
     /// What a request of this turn sends with `resolved`, the options its model

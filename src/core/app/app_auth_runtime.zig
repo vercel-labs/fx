@@ -1,5 +1,5 @@
 const std = @import("std");
-const input_loop_guard = @import("../shared/input_loop_guard.zig");
+const app_host_calls = @import("app_host_calls.zig");
 const agents = @import("../agents/agents.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const config_runtime = @import("../config/config_runtime.zig");
@@ -641,7 +641,7 @@ pub fn Runtime(comptime App: type) type {
                 return;
             }
             if (comptime host_target.is_wasm) {
-                try beginSignIn(app, agent, false);
+                _ = try beginSignIn(app, agent, false);
                 return;
             }
             try writeGatewayEndpointNote(app, gateway_endpoint.inUseNote());
@@ -1057,10 +1057,13 @@ pub fn Runtime(comptime App: type) type {
 
         /// Reports blocked provider interaction without changing the composer.
         pub fn reject_provider_picker_if_busy(app: *App, agent: *AppAgent) !bool {
-            // A request waiting for the sign-in fx opened has nothing in
-            // flight; it reads the new credential when it continues.
-            const turn_busy = turnBlocksProviderSwitch(app, agent) and !requestWaitsForSignIn(app, agent);
-            if (!auth_transition.provider_work_busy(turn_busy, agent.worker.queuedPromptCount())) return false;
+            return rejectBusyProviderWork(app, providerWorkBusy(app, agent));
+        }
+
+        /// Says that work holds the provider when `busy`, without changing
+        /// the composer. Returns `busy`.
+        fn rejectBusyProviderWork(app: *App, busy: bool) !bool {
+            if (!busy) return false;
             try status_note.showOn(app, .{
                 .topic = "provider",
                 .tone = .neutral,
@@ -1068,6 +1071,26 @@ pub fn Runtime(comptime App: type) type {
             });
             app.shell.render_requests.request(.footer);
             return true;
+        }
+
+        /// Whether `agent`'s active or queued work holds its provider and
+        /// credential, so the person's `/provider` choices wait for it. A
+        /// request that waits for the person's answer, or for the sign-in fx
+        /// opened, has nothing in flight; it reads the new choice when it
+        /// continues.
+        fn providerWorkBusy(app: *App, agent: *AppAgent) bool {
+            const turn_busy = turnBlocksProviderSwitch(app, agent) and !requestWaitsForSignIn(app, agent);
+            return auth_transition.provider_work_busy(turn_busy, agent.worker.queuedPromptCount());
+        }
+
+        /// Whether `agent`'s work holds the AI Gateway team, so a team choice
+        /// waits for it. A request that waits for the person's answer on AI
+        /// Gateway, a subagent's too, renews its login with the team, as the
+        /// sign-in before the choice did (`renewsOwnAnswerWait`), so only
+        /// queued prompts hold it then.
+        fn teamChoiceBusy(app: *App, agent: *AppAgent) bool {
+            if (!renewsOwnAnswerWait(app, agent, .gateway)) return providerWorkBusy(app, agent);
+            return auth_transition.provider_work_busy(false, agent.worker.queuedPromptCount());
         }
 
         fn beginProviderPickerInventoryRefresh(
@@ -1294,10 +1317,10 @@ pub fn Runtime(comptime App: type) type {
                 .source => |source| _ = try applySourceChoice(app, agent, source),
                 .action => |action| switch (action) {
                     .connections => unreachable,
-                    .login => try beginSignIn(app, agent, true),
-                    .chatgpt_login => try beginChatGptSignIn(app, agent),
-                    .grok_login => try beginGrokSignIn(app, agent),
-                    .google_login => try beginGoogleSignIn(app, agent),
+                    .login => _ = try beginSignIn(app, agent, true),
+                    .chatgpt_login => _ = try beginChatGptSignIn(app, agent),
+                    .grok_login => _ = try beginGrokSignIn(app, agent),
+                    .google_login => _ = try beginGoogleSignIn(app, agent),
                     .gemini_api_key => {
                         if (comptime !runtime_profile.allows(App, .native_auth)) {
                             try app.writeDomainNotice(.{
@@ -1949,36 +1972,38 @@ pub fn Runtime(comptime App: type) type {
             }
         }
 
-        fn beginChatGptSignIn(app: *App, agent: *AppAgent) !void {
+        /// Returns whether the sign-in opened.
+        fn beginChatGptSignIn(app: *App, agent: *AppAgent) !bool {
             noteProviderChoice(app);
-            if (try refuseCredentialChange(app, agent, .{ .sign_in = .codex })) return;
+            if (try refuseCredentialChange(app, agent, .{ .sign_in = .codex })) return false;
             try app.flushBeforeBlockingExternalWork();
-            const started = app.auth.openChatGptSignInPickerFromRoot(app.alloc);
-            if (started catch |err| {
+            const started = app.auth.openChatGptSignInPickerFromRoot(app.alloc) catch |err| {
                 cancelPromptRetryAfterAuth(app, agent);
                 debug_trace.logf("auth", "ChatGPT login failed err={s}", .{@errorName(err)});
                 try writeLoginError(app, .chatgpt_subscription, err);
-                return;
-            }) {
-                app.shell.render_requests.request(.footer);
-                if (io_mod.getenv("FX_NO_OPEN_BROWSER") == null) try openSignInBrowser(app);
-            }
+                return false;
+            };
+            if (!started) return false;
+            app.shell.render_requests.request(.footer);
+            if (io_mod.getenv("FX_NO_OPEN_BROWSER") == null) try openSignInBrowser(app);
+            return true;
         }
 
-        fn beginGrokSignIn(app: *App, agent: *AppAgent) !void {
+        /// Returns whether the sign-in opened.
+        fn beginGrokSignIn(app: *App, agent: *AppAgent) !bool {
             noteProviderChoice(app);
-            if (try refuseCredentialChange(app, agent, .{ .sign_in = .grok })) return;
+            if (try refuseCredentialChange(app, agent, .{ .sign_in = .grok })) return false;
             try app.flushBeforeBlockingExternalWork();
-            const started = app.auth.openGrokSignInPickerFromRoot(app.alloc);
-            if (started catch |err| {
+            const started = app.auth.openGrokSignInPickerFromRoot(app.alloc) catch |err| {
                 cancelPromptRetryAfterAuth(app, agent);
                 debug_trace.logf("auth", "Grok login failed err={s}", .{@errorName(err)});
                 try writeLoginError(app, .grok_subscription, err);
-                return;
-            }) {
-                app.shell.render_requests.request(.footer);
-                if (io_mod.getenv("FX_NO_OPEN_BROWSER") == null) try openSignInBrowser(app);
-            }
+                return false;
+            };
+            if (!started) return false;
+            app.shell.render_requests.request(.footer);
+            if (io_mod.getenv("FX_NO_OPEN_BROWSER") == null) try openSignInBrowser(app);
+            return true;
         }
 
         fn beginCodexSignInForProviderSwitch(app: *App, agent: *AppAgent) !void {
@@ -2009,20 +2034,21 @@ pub fn Runtime(comptime App: type) type {
             }
         }
 
-        fn beginGoogleSignIn(app: *App, agent: *AppAgent) !void {
+        /// Returns whether the sign-in opened.
+        fn beginGoogleSignIn(app: *App, agent: *AppAgent) !bool {
             noteProviderChoice(app);
-            if (try refuseCredentialChange(app, agent, .{ .sign_in = .google })) return;
+            if (try refuseCredentialChange(app, agent, .{ .sign_in = .google })) return false;
             try app.flushBeforeBlockingExternalWork();
-            const started = app.auth.openGoogleSignInPickerFromRoot(app.alloc);
-            if (started catch |err| {
+            const started = app.auth.openGoogleSignInPickerFromRoot(app.alloc) catch |err| {
                 cancelPromptRetryAfterAuth(app, agent);
                 debug_trace.logf("auth", "Google login failed err={s}", .{@errorName(err)});
                 try writeLoginError(app, .google_subscription, err);
-                return;
-            }) {
-                app.shell.render_requests.request(.footer);
-                if (io_mod.getenv("FX_NO_OPEN_BROWSER") == null) try openSignInBrowser(app);
-            }
+                return false;
+            };
+            if (!started) return false;
+            app.shell.render_requests.request(.footer);
+            if (io_mod.getenv("FX_NO_OPEN_BROWSER") == null) try openSignInBrowser(app);
+            return true;
         }
 
         pub fn beginGoogleSignInForProviderPicker(app: *App, agent: *AppAgent) !void {
@@ -2378,9 +2404,11 @@ pub fn Runtime(comptime App: type) type {
         /// that passed its credential check waits to start, or a provider's preparation runs, none opens and none
         /// changes the credential: the prompt keeps the credential its check chose, as a provider switch waits for
         /// it (`startProviderSwitch`). A sign-in also waits for active and queued work, as it would switch the
-        /// provider under it. Two sign-ins are let through: the one that renews `agent`'s own request that waits
-        /// for it, on that request's provider (`renewsOwnWaitingRequest`), and, past a preparation, the one a prompt in
-        /// `awaiting_auth` waits for, which has not passed its check (such a prompt does not block it either).
+        /// provider under it, and so do a source choice, a team choice, and a key save (`providerWorkBusy`), but for a key that a
+        /// prompt in `awaiting_auth` or a worker's key prompt waits for. Two sign-ins are let through: the one that
+        /// renews `agent`'s own request that waits for it, on that request's provider (`renewsOwnWaitingRequest`),
+        /// and, past a preparation, the one a prompt in `awaiting_auth` waits for, which has not passed its check
+        /// (such a prompt does not block it either).
         /// Returns true when it refused and said why.
         fn refuseCredentialChange(app: *App, agent: *AppAgent, change: CredentialChange) !bool {
             switch (change) {
@@ -2409,19 +2437,24 @@ pub fn Runtime(comptime App: type) type {
                     try writeAuthNotice(app, .{ .topic = "auth", .tone = .warning, .body = sign_out_busy_message });
                     return true;
                 },
-                .source_choice => if (pendingPromptBlocksPreparation(app, agent)) {
+                .source_choice => if (pendingPromptBlocksPreparation(app, agent) or
+                    (!promptAwaitsSignIn(agent) and providerWorkBusy(app, agent)))
+                {
                     try status_note.showOn(app, .{ .topic = "auth", .tone = .neutral, .body = credential_busy_message });
                     return true;
                 },
                 .api_key_save => {
-                    if (pendingPromptBlocksPreparation(app, agent)) {
+                    // The prompt may wait for this key, as for a sign-in.
+                    const key_awaited = promptAwaitsSignIn(agent);
+                    if (pendingPromptBlocksPreparation(app, agent) or
+                        (!key_awaited and !keyAskedByWorker(app) and providerWorkBusy(app, agent)))
+                    {
                         try status_note.showOn(app, .{ .topic = "auth", .tone = .neutral, .body = credential_busy_message });
                         return true;
                     }
-                    // The prompt may wait for this key, as for a sign-in.
-                    if (promptAwaitsSignIn(agent)) return false;
+                    if (key_awaited) return false;
                 },
-                .team_choice => if (pendingPromptBlocksPreparation(app, agent)) {
+                .team_choice => if (pendingPromptBlocksPreparation(app, agent) or teamChoiceBusy(app, agent)) {
                     try status_note.showOn(app, .{ .topic = "provider", .tone = .neutral, .body = provider_busy_message });
                     return true;
                 },
@@ -2439,6 +2472,14 @@ pub fn Runtime(comptime App: type) type {
         fn noteSignInRefused(app: *App, agent: *AppAgent, provider: model_provider.ProviderId, reason: SignInRefusal) void {
             sign_in_trace.record(.sign_in_start, false, "outcome=refused provider={t} reason={t}", .{ provider, reason });
             if (!promptAwaitsSignIn(agent)) cancelPromptRetryAfterAuth(app, agent);
+        }
+
+        /// Whether the key field is the Gemini key prompt a worker opened
+        /// (`provider_picker_runtime.openGoogleApiKeyPrompt`). That worker's
+        /// turn waits for the key, so its save does not wait for the turn.
+        fn keyAskedByWorker(app: *const App) bool {
+            if (comptime !@hasField(App, "input_runtime")) return false;
+            return app.input_runtime.modelPickerHoldingDraft() == .google_api_key;
         }
 
         /// Whether the screen agent's prompt waits for a sign-in, after its credential check found none usable.
@@ -2459,9 +2500,32 @@ pub fn Runtime(comptime App: type) type {
                 .intent = .post_oauth,
                 // A request that waits for the person's answer sends nothing
                 // until they answer, and the switch ends that wait.
-                .stream_active = turnBlocksProviderSwitch(app, agent),
+                .stream_active = turnBlocksProviderSwitch(app, agent) and !renewsOwnAnswerWait(app, agent, provider),
                 .queued_prompts = agent.worker.queuedPromptCount(),
             }) == .busy;
+        }
+
+        /// `agent`'s request, a subagent's too, waits for the person's answer
+        /// on `provider`, as after a refusal whose card offers Sign in. A
+        /// sign-in to that provider switches nothing: it renews the login the
+        /// request reads again when the person retries. A subagent's wait
+        /// does not end on a provider switch, so a sign-in to another
+        /// provider still waits for it (`tests/e2e/tui-host-switch.test.ts`
+        /// "S3b: Sign in on a refused request's card opens the sign-in for
+        /// that subagent").
+        fn renewsOwnAnswerWait(app: *App, agent: *AppAgent, provider: model_provider.ProviderId) bool {
+            if (comptime !provider_runtime.supported(App)) return false;
+            return provider_runtime.providerOf(app, agent).eql(provider) and waitsForPersonAnswer(app, agent);
+        }
+
+        /// `agent` is a subagent whose request waits for the person's answer
+        /// on `provider`. A provider switch would not end that wait
+        /// (`requestWaitsForAnswer`), so a sign-in to `provider` that
+        /// completes takes up its credential and switches nothing; the
+        /// request reads it when the person retries. Main's own wait ends on
+        /// the switch instead.
+        fn renewsSubagentAnswerWait(app: *App, agent: *AppAgent, provider: model_provider.ProviderId) bool {
+            return renewsOwnAnswerWait(app, agent, provider) and !requestWaitsForAnswer(app, agent);
         }
 
         fn signInLabel(provider: model_provider.ProviderId) []const u8 {
@@ -2488,10 +2552,14 @@ pub fn Runtime(comptime App: type) type {
         fn rejectPendingPreparation(app: *App) !bool {
             if (comptime !@hasDecl(@TypeOf(app.auth), "providerPreparationPending")) return false;
             if (!app.auth.providerPreparationPending()) return false;
+            const switches_provider = app.auth.providerPreparationSwitchesProvider();
             try status_note.showOn(app, .{
-                .topic = "provider",
+                .topic = if (switches_provider) "provider" else "auth",
                 .tone = .neutral,
-                .body = "Provider preparation is still in progress. ctrl+c cancels.",
+                .body = if (switches_provider)
+                    "Provider preparation is still in progress. ctrl+c cancels."
+                else
+                    "A team change is still in progress. ctrl+c cancels.",
             });
             return true;
         }
@@ -2513,10 +2581,14 @@ pub fn Runtime(comptime App: type) type {
         fn beginPreparation(app: *App, input: auth_runtime.ProviderPreparationInput) !void {
             app.auth.beginProviderPreparation(app.alloc, input) catch |err| {
                 debug_trace.logf("provider", "preparation start failed err={s}", .{@errorName(err)});
+                const switches_provider = input.intent.switchesProvider();
                 try app.writeDomainNotice(.{
-                    .topic = "provider",
+                    .topic = if (switches_provider) "provider" else "auth",
                     .tone = .@"error",
-                    .body = "Could not start provider preparation. The current provider is unchanged.",
+                    .body = if (switches_provider)
+                        "Could not start provider preparation. The current provider is unchanged."
+                    else
+                        "Could not start the team change. The current team is unchanged.",
                 }, true);
                 return;
             };
@@ -2527,12 +2599,18 @@ pub fn Runtime(comptime App: type) type {
             if (pendingPromptNeedsAdoption(app, agent)) return;
             // A cancelled preparation ends at once, even one in the middle of
             // a sign-in refresh, which keeps running until it saves the login.
+            // Its notice names what the person started: a provider switch, a
+            // team pick that turns AI Gateway on included, or a team change.
+            const switches_provider = app.auth.providerPreparationSwitchesProvider();
             if (app.auth.takeCancelledProviderPreparation()) {
                 holdPromptAfterPreparationFailure(app, agent);
                 try app.writeDomainNotice(.{
-                    .topic = "provider",
+                    .topic = if (switches_provider) "provider" else "auth",
                     .tone = .neutral,
-                    .body = "Provider preparation cancelled. The current provider is unchanged.",
+                    .body = if (switches_provider)
+                        "Provider preparation cancelled. The current provider is unchanged."
+                    else
+                        "Team change cancelled. The current team is unchanged.",
                 }, true);
                 return;
             }
@@ -2705,8 +2783,7 @@ pub fn Runtime(comptime App: type) type {
             const owned_model = try app.alloc.dupe(u8, selected_model);
             defer app.alloc.free(owned_model);
 
-            const turn_busy = turnBlocksProviderSwitch(app, agent) and !requestWaitsForSignIn(app, agent);
-            if (auth_transition.provider_work_busy(turn_busy, agent.worker.queuedPromptCount())) {
+            if (providerWorkBusy(app, agent)) {
                 try app.writeDomainNotice(.{
                     .topic = "provider",
                     .tone = .warning,
@@ -2993,7 +3070,6 @@ pub fn Runtime(comptime App: type) type {
             noteProviderChoice(app);
             if (try refuseCredentialChange(app, agent, .team_choice)) return false;
             if (try rejectFinishingSignInRefresh(app)) return false;
-            if (try reject_provider_picker_if_busy(app, agent)) return false;
             const selection = app.auth.loadedTeamSelection() orelse return false;
             if (index >= selection.teams.items.len) return false;
             var candidate = selection.validationCredential(app.alloc, index) catch |err| {
@@ -3043,7 +3119,7 @@ pub fn Runtime(comptime App: type) type {
 
         fn finishTeamPreparation(app: *App, agent: *AppAgent, task: *auth_runtime.ProviderPreparation) !bool {
             const request = task.input.intent.team;
-            if (try reject_provider_picker_if_busy(app, agent)) return false;
+            if (try rejectBusyProviderWork(app, teamChoiceBusy(app, agent))) return false;
             if (task.failure) |err| debug_trace.logf("auth", "team preparation failed err={s}", .{@errorName(err)});
             const selection = app.auth.loadedTeamSelection() orelse {
                 debug_trace.logf("auth", "team preparation discarded reason=selection_closed", .{});
@@ -3235,7 +3311,7 @@ pub fn Runtime(comptime App: type) type {
         /// screen the user came from.
         pub fn beginSignInForProviderPicker(app: *App, agent: *AppAgent) !void {
             noteProviderChoice(app);
-            try beginSignIn(app, agent, false);
+            _ = try beginSignIn(app, agent, false);
         }
 
         fn validateTeamCredential(
@@ -3311,27 +3387,29 @@ pub fn Runtime(comptime App: type) type {
             };
         }
 
-        fn beginSignIn(app: *App, agent: *AppAgent, from_root: bool) !void {
+        /// Returns whether the sign-in opened.
+        fn beginSignIn(app: *App, agent: *AppAgent, from_root: bool) !bool {
             noteProviderChoice(app);
-            if (try refuseCredentialChange(app, agent, .{ .sign_in = .gateway })) return;
+            if (try refuseCredentialChange(app, agent, .{ .sign_in = .gateway })) return false;
             try app.flushBeforeBlockingExternalWork();
 
-            const started = if (from_root)
+            const opened = if (from_root)
                 app.auth.openSignInPickerFromRoot(app.alloc)
             else
                 app.auth.openSignInPicker(app.alloc);
-            if (started catch |err| {
+            const started = opened catch |err| {
                 cancelPromptRetryAfterAuth(app, agent);
                 debug_trace.logf("auth", "login failed err={s}", .{@errorName(err)});
                 try writeLoginError(app, .fx_login, err);
-                return;
-            }) {
-                app.shell.render_requests.request(.footer);
-                // Open the browser as soon as the device code is ready instead of
-                // waiting for Enter; Enter stays as a manual re-open, and
-                // FX_NO_OPEN_BROWSER opts out for headless/SSH sessions.
-                if (io_mod.getenv("FX_NO_OPEN_BROWSER") == null) try openSignInBrowser(app);
-            }
+                return false;
+            };
+            if (!started) return false;
+            app.shell.render_requests.request(.footer);
+            // Open the browser as soon as the device code is ready instead of
+            // waiting for Enter; Enter stays as a manual re-open, and
+            // FX_NO_OPEN_BROWSER opts out for headless/SSH sessions.
+            if (io_mod.getenv("FX_NO_OPEN_BROWSER") == null) try openSignInBrowser(app);
+            return true;
         }
 
         /// Shows the device code the sign-in worker just prepared and opens
@@ -3343,16 +3421,34 @@ pub fn Runtime(comptime App: type) type {
             if (io_mod.getenv("FX_NO_OPEN_BROWSER") == null) try openSignInBrowser(app);
         }
 
+        /// Opens the sign-in page in the browser off the input loop
+        /// (`app_host_calls.zig`). The page stays on screen to copy, so an
+        /// open that fails leaves the person the URL, and the tick only
+        /// traces it (`collectSignInBrowserFacts`). While an open still runs,
+        /// another starts nothing. A test app with no jobs opens in place.
         fn openSignInBrowser(app: *App) !void {
             const url = (try app.auth.signInBrowserUrlAlloc(app.alloc)) orelse return;
             defer app.alloc.free(url);
-            const opener = app.urlOpener();
-            const known = if (opener.starts_child) input_loop_guard.beginKnownWait(.sign_in_browser, &.{.process_run_child}) else null;
-            const opened = opener.open(app.alloc, url);
-            if (known) |scope| scope.end();
-            if (!try opened) {
+            if (comptime @hasField(App, "host_calls")) {
+                var call = try app_host_calls.OpenUrl.init(app.urlOpener(), url);
+                app.host_calls.sign_in_open.begin(app.alloc, call) catch |err| {
+                    call.deinit();
+                    debug_trace.logf("auth", "login browser open not started err={s}", .{@errorName(err)});
+                };
+                return;
+            }
+            if (!try app.urlOpener().open(app.alloc, url)) {
                 debug_trace.logf("auth", "login browser launcher failed", .{});
             }
+        }
+
+        /// The end of a sign-in page open, once it ended: the page shows its
+        /// URL either way, so a failed open is only traced.
+        pub fn collectSignInBrowserFacts(app: *App) void {
+            if (comptime !@hasField(App, "host_calls")) return;
+            var call = app.host_calls.sign_in_open.take() orelse return;
+            defer call.deinit();
+            if (!call.opened) debug_trace.logf("auth", "login browser launcher failed", .{});
         }
 
         pub fn selectCredentialSource(app: *App, source: credentials.Source) !bool {
@@ -3557,10 +3653,10 @@ pub fn Runtime(comptime App: type) type {
         ) !void {
             requestPromptRetryAfterAuth(app, agent);
             switch (failure.source) {
-                .fx_login => try beginSignIn(app, agent, false),
-                .chatgpt_subscription => try beginChatGptSignIn(app, agent),
-                .grok_subscription => try beginGrokSignIn(app, agent),
-                .google_subscription => try beginGoogleSignIn(app, agent),
+                .fx_login => _ = try beginSignIn(app, agent, false),
+                .chatgpt_subscription => _ = try beginChatGptSignIn(app, agent),
+                .grok_subscription => _ = try beginGrokSignIn(app, agent),
+                .google_subscription => _ = try beginGoogleSignIn(app, agent),
                 .vercel_oidc_token,
                 .ai_gateway_api_key,
                 .stored_key,
@@ -3606,11 +3702,19 @@ pub fn Runtime(comptime App: type) type {
         /// (`tests/tla/subagent/ViewWaits.tla` ModelChosen). The provider
         /// picker shows and takes keys during the turn only then.
         pub fn requestWaitsForAnswer(app: *App, agent: *const AppAgent) bool {
-            if (comptime !@hasField(AppAgent, "worker")) return false;
-            if (comptime !@hasDecl(@TypeOf(agent.worker), "requestRecoveryEnd")) return false;
             if (comptime agents.hasAgentField(App, "role")) {
                 if (agent.role == .subagent) return false;
             }
+            return waitsForPersonAnswer(app, agent);
+        }
+
+        /// Whether `agent`'s request, a subagent's too, waits for the
+        /// person's answer after a failure other than an expired sign-in,
+        /// with no answer given yet. Such a request sends nothing until they
+        /// answer.
+        fn waitsForPersonAnswer(app: *App, agent: *const AppAgent) bool {
+            if (comptime !@hasField(AppAgent, "worker")) return false;
+            if (comptime !@hasDecl(@TypeOf(agent.worker), "requestRecoveryEnd")) return false;
             // The status row may still show a wait the person answered.
             if (agent.worker.recoveryAnswerUnread()) return false;
             if (comptime @hasDecl(App, "agentWaitsForAnswer")) return app.agentWaitsForAnswer(agent);
@@ -3747,10 +3851,15 @@ pub fn Runtime(comptime App: type) type {
         /// and takes its keys and pastes: the turn waits for the sign-in fx
         /// opened for it, or for the person's answer after another failure,
         /// when `/provider` and `/login` may switch (`requestWaitsForAnswer`).
-        /// The footer draws by this rule and the input routes by it, so a
-        /// picker on screen always takes what the person types or pastes,
-        /// a sign-in code too (R1.8, R4.8).
+        /// A sign-in a view opened for a subagent's wait shows over any turn:
+        /// it is not that turn's, and the card it stands for is hidden while
+        /// it is open. The footer draws by this rule and the input routes by
+        /// it, so a picker on screen always takes what the person types or
+        /// pastes, a sign-in code too (R1.8, R4.8).
         pub fn signInPickerShowsDuringTurn(app: *App, agent: *const AppAgent) bool {
+            if (comptime @hasDecl(App, "signInShowsForSubagent")) {
+                if (app.signInShowsForSubagent()) return true;
+            }
             if (comptime !@hasField(App, "shell") or !@hasDecl(@TypeOf(app.shell), "worker_status_state")) return false;
             return app.shell.worker_status_state().waitsForSignIn() or requestWaitsForAnswer(app, agent);
         }
@@ -3783,6 +3892,7 @@ pub fn Runtime(comptime App: type) type {
         /// between the sign-in and that request.
         fn renewsWaitingRequest(app: *App, agent: *AppAgent, provider: model_provider.ProviderId) bool {
             if (comptime !provider_runtime.supported(App)) return false;
+            if (renewsSubagentAnswerWait(app, agent, provider)) return true;
             if (!provider_runtime.providerOf(app, agent).eql(provider)) return false;
             var waiters = signInWaiters(app, agent, provider);
             return waiters.next() != null;
@@ -3790,17 +3900,19 @@ pub fn Runtime(comptime App: type) type {
 
         /// A request waits for the user to sign in again: opens the sign-in
         /// for the selected source. Signing in continues the request
-        /// (`resumePromptAfterAuth`), and Esc ends it.
-        pub fn beginRecoverySignIn(app: *App, agent: *AppAgent) !void {
-            const source = app.auth.credentialSource() orelse return;
+        /// (`resumePromptAfterAuth`), and Esc ends it. Returns whether a
+        /// sign-in opened: a source that takes none, a refusal, or a failed
+        /// start leaves the picker on screen as it was.
+        pub fn beginRecoverySignIn(app: *App, agent: *AppAgent) !bool {
+            const source = app.auth.credentialSource() orelse return false;
             debug_trace.logf("auth", "request waits for sign-in source={t}", .{source});
-            switch (source) {
+            return switch (source) {
                 .fx_login => try beginSignIn(app, agent, false),
                 .chatgpt_subscription => try beginChatGptSignIn(app, agent),
                 .grok_subscription => try beginGrokSignIn(app, agent),
                 .google_subscription => try beginGoogleSignIn(app, agent),
-                .vercel_oidc_token, .ai_gateway_api_key, .stored_key, .gemini_api_key, .host_managed, .configured => {},
-            }
+                .vercel_oidc_token, .ai_gateway_api_key, .stored_key, .gemini_api_key, .host_managed, .configured => false,
+            };
         }
 
         /// The request that waits for a sign-in took a login another fx
@@ -4191,7 +4303,35 @@ const ProviderSwitchFakeApp = struct {
     pub fn agentWaitsForAnswer(self: *ProviderSwitchFakeApp, _: *const agents.Agent) bool {
         return self.waits_for_answer;
     }
+
+    pub fn agentWaitsForSignIn(_: *ProviderSwitchFakeApp, _: *agents.Agent) bool {
+        return false;
+    }
 };
+
+test "a team choice waits for a subagent's request in flight, but not for one that waits for the person's answer on AI Gateway" {
+    const alloc = std.testing.allocator;
+    var app = ProviderSwitchFakeApp.init(alloc);
+    defer app.deinit();
+    try app.provider_selection.replaceSelection(.gateway, "openai/gpt-5");
+    app.child_agent.role = .subagent;
+    app.child_agent.stream.active = true;
+    const R = Runtime(ProviderSwitchFakeApp);
+
+    // Its request is on the wire, so the team it sends with must hold.
+    try std.testing.expect(R.teamChoiceBusy(&app, &app.child_agent));
+
+    // Refused, it waits for the person: the team its card's Sign in led to
+    // renews the login the request reads when they retry.
+    app.waits_for_answer = true;
+    try std.testing.expect(!R.teamChoiceBusy(&app, &app.child_agent));
+    // A provider choice still waits for it: a switch would not end its wait.
+    try std.testing.expect(R.providerWorkBusy(&app, &app.child_agent));
+
+    // On another provider, the team choice would switch it to AI Gateway.
+    try app.provider_selection.replaceSelection(.codex, "gpt-5.6-sol");
+    try std.testing.expect(R.teamChoiceBusy(&app, &app.child_agent));
+}
 
 test "a provider switch ends the wait for an answer of every conversation but a subagent" {
     const alloc = std.testing.allocator;
@@ -4365,6 +4505,9 @@ const SignInWaitersApp = struct {
     } = .{},
     transcript: std.ArrayList(u8) = .empty,
     waiting: std.ArrayList(*const agents.Agent) = .empty,
+    /// The agents whose request waits for the person's answer, such as
+    /// after a refusal.
+    answering: std.ArrayList(*const agents.Agent) = .empty,
     read: std.ArrayList(*const agents.Agent) = .empty,
 
     fn init(alloc: std.mem.Allocator) !SignInWaitersApp {
@@ -4380,6 +4523,7 @@ const SignInWaitersApp = struct {
         self.child_agents.deinit(self.alloc);
         self.transcript.deinit(self.alloc);
         self.waiting.deinit(self.alloc);
+        self.answering.deinit(self.alloc);
         self.read.deinit(self.alloc);
         self.provider_selection.deinit();
     }
@@ -4415,6 +4559,10 @@ const SignInWaitersApp = struct {
     pub fn agentWaitsForSignIn(self: *SignInWaitersApp, agent: *agents.Agent) bool {
         self.read.append(self.alloc, agent) catch @panic("test allocation failed");
         return std.mem.findScalar(*const agents.Agent, self.waiting.items, agent) != null;
+    }
+
+    pub fn agentWaitsForAnswer(self: *SignInWaitersApp, agent: *const agents.Agent) bool {
+        return std.mem.findScalar(*const agents.Agent, self.answering.items, agent) != null;
     }
 
     fn readCount(self: *const SignInWaitersApp, agent: *const agents.Agent) usize {
@@ -4467,6 +4615,31 @@ test "a completed sign-in continues the request of every agent that waits for it
     try std.testing.expect(SignInWaitersApp.continued(&app.main_agent));
     try std.testing.expectEqual(@as(usize, 1), app.readCount(&app.main_agent));
     try std.testing.expect(!SignInWaitersApp.continued(&other.agent));
+}
+
+test "a sign-in for the provider a subagent's refused request runs on renews its login, and main's own refusal still switches" {
+    const alloc = std.testing.allocator;
+    var app = try SignInWaitersApp.init(alloc);
+    defer app.deinit();
+    try app.provider_selection.replaceSelection(.codex, "gpt-5.6-sol");
+    var signer_id = "signer".*;
+    var signer: SignInWaitersApp.ChildAgent = .{ .id = &signer_id, .agent = .{ .role = .subagent } };
+    try app.host(&signer, .codex);
+    // The subagent's request on Codex was refused, and its card's Sign in
+    // opened the Codex sign-in for it. Nothing waits for a sign-in.
+    try app.answering.append(alloc, &signer.agent);
+
+    const R = Runtime(SignInWaitersApp);
+    // A switch would not end the subagent's wait, so the sign-in only
+    // renews the login its request reads when the person retries.
+    try std.testing.expect(R.renewsWaitingRequest(&app, &signer.agent, .codex));
+    // A Grok sign-in is for another provider, so it would switch.
+    try std.testing.expect(!R.renewsWaitingRequest(&app, &signer.agent, .grok));
+
+    // Main's own refused request ends its wait on the switch, as before.
+    app.answering.clearRetainingCapacity();
+    try app.answering.append(alloc, &app.main_agent);
+    try std.testing.expect(!R.renewsWaitingRequest(&app, &app.main_agent, .codex));
 }
 
 test "a sign-in for the provider a hidden agent waits on renews that wait, with the fork on screen" {
@@ -4591,6 +4764,8 @@ const SignInSwitchApp = struct {
         }
     } = .{},
     shell: struct { render_requests: TestRenderRequests = .{} } = .{},
+    /// The topic of the latest notice, a static string.
+    notice_topic: []const u8 = "",
     transcript: std.ArrayList(u8) = .empty,
     waiting: std.ArrayList(*const agents.Agent) = .empty,
     /// The target's model list answers 503.
@@ -4608,6 +4783,7 @@ const SignInSwitchApp = struct {
     }
 
     pub fn writeDomainNotice(self: *SignInSwitchApp, notice: types.SemanticNotice, _: bool) !void {
+        self.notice_topic = notice.topic;
         try self.transcript.appendSlice(self.alloc, notice.body);
         try self.transcript.append(self.alloc, '\n');
     }
@@ -4882,6 +5058,10 @@ const BusySignInAuth = struct {
         return self.preparation_pending;
     }
 
+    pub fn providerPreparationSwitchesProvider(self: *const BusySignInAuth) bool {
+        return self.preparation_pending;
+    }
+
     fn start(self: *BusySignInAuth) !bool {
         self.start_count += 1;
         if (self.fail_start) return error.AddressInUse;
@@ -4996,12 +5176,14 @@ test "interactive subscription sign-in rejects active and queued work before OAu
             app.agent().stream.active = case.stream_active;
             app.agent().worker.queued_prompts = case.queued_prompts;
 
-            switch (provider) {
+            // A refused sign-in says it opened none.
+            const opened = switch (provider) {
                 .codex => try Runtime(BusySignInApp).beginChatGptSignIn(&app, (&app).agent()),
                 .grok => try Runtime(BusySignInApp).beginGrokSignIn(&app, (&app).agent()),
                 .google => try Runtime(BusySignInApp).beginGoogleSignIn(&app, (&app).agent()),
                 .gateway, .configured => unreachable,
-            }
+            };
+            try std.testing.expect(!opened);
 
             try std.testing.expectEqual(@as(usize, 0), app.auth.start_count);
             try std.testing.expectEqual(@as(usize, 0), app.flush_count);
@@ -5015,14 +5197,14 @@ const SignInStart = enum { codex, grok, google, google_picker, vercel_picker, ve
 
 fn startSignIn(app: *BusySignInApp, start: SignInStart) !void {
     switch (start) {
-        .codex => try Runtime(BusySignInApp).beginChatGptSignIn(app, app.agent()),
-        .grok => try Runtime(BusySignInApp).beginGrokSignIn(app, app.agent()),
-        .google => try Runtime(BusySignInApp).beginGoogleSignIn(app, app.agent()),
+        .codex => _ = try Runtime(BusySignInApp).beginChatGptSignIn(app, app.agent()),
+        .grok => _ = try Runtime(BusySignInApp).beginGrokSignIn(app, app.agent()),
+        .google => _ = try Runtime(BusySignInApp).beginGoogleSignIn(app, app.agent()),
         .google_picker => try Runtime(BusySignInApp).beginGoogleSignInForProviderPicker(app, app.agent()),
         // `/provider vercel oauth`.
         .vercel_picker => try Runtime(BusySignInApp).beginSignInForProviderPicker(app, app.agent()),
         // The `/auth` hub's Vercel row, and onboarding's.
-        .vercel_root => try Runtime(BusySignInApp).beginSignIn(app, app.agent(), true),
+        .vercel_root => _ = try Runtime(BusySignInApp).beginSignIn(app, app.agent(), true),
     }
 }
 
@@ -5168,12 +5350,12 @@ test "every sign-in that fails to start lets the prompts waiting for it go, a pr
         app.auth.fail_start = true;
 
         switch (start) {
-            .codex => try Runtime(BusySignInApp).beginChatGptSignIn(&app, (&app).agent()),
-            .grok => try Runtime(BusySignInApp).beginGrokSignIn(&app, (&app).agent()),
-            .google => try Runtime(BusySignInApp).beginGoogleSignIn(&app, (&app).agent()),
+            .codex => try std.testing.expect(!try Runtime(BusySignInApp).beginChatGptSignIn(&app, (&app).agent())),
+            .grok => try std.testing.expect(!try Runtime(BusySignInApp).beginGrokSignIn(&app, (&app).agent())),
+            .google => try std.testing.expect(!try Runtime(BusySignInApp).beginGoogleSignIn(&app, (&app).agent())),
             .google_picker => try Runtime(BusySignInApp).beginGoogleSignInForProviderPicker(&app, (&app).agent()),
             .vercel_picker => try Runtime(BusySignInApp).beginSignInForProviderPicker(&app, (&app).agent()),
-            .vercel_root => try Runtime(BusySignInApp).beginSignIn(&app, (&app).agent(), true),
+            .vercel_root => try std.testing.expect(!try Runtime(BusySignInApp).beginSignIn(&app, (&app).agent(), true)),
             .codex_switch => try Runtime(BusySignInApp).beginCodexSignInForProviderSwitch(&app, (&app).agent()),
             .grok_switch => try Runtime(BusySignInApp).beginGrokSignInForProviderSwitch(&app, (&app).agent()),
         }
@@ -5375,6 +5557,7 @@ const TestAuth = struct {
     sign_in_code_submit_error: ?anyerror = null,
     api_key_entry_active: bool = false,
     api_key_save_count: usize = 0,
+    team_sign_in_open_count: usize = 0,
     google_logout_reconcile_count: usize = 0,
     remote_revocation_count: usize = 0,
     inventory_refresh_action: ?auth_runtime.InventoryRefreshAction = null,
@@ -5695,6 +5878,17 @@ const TestAuth = struct {
         return &self.team_selection;
     }
 
+    pub fn openTeamSignIn(
+        self: *TestAuth,
+        alloc: std.mem.Allocator,
+        request: *auth_runtime.TeamSignInRequest,
+        _: ?auth_runtime.GatewayTeamCheck,
+    ) !bool {
+        request.deinit(alloc);
+        self.team_sign_in_open_count += 1;
+        return true;
+    }
+
     fn reselectByPrecedence(self: *TestAuth, _: std.mem.Allocator) !bool {
         self.reselect_count += 1;
         return true;
@@ -5830,6 +6024,8 @@ const TestApp = struct {
     model_cache: TestModelCache = .{},
     model_cache_warmup_count: usize = 0,
     notice_write_count: usize = 0,
+    /// The topic of the latest notice, a static string.
+    notice_topic: []const u8 = "",
     transcript: std.ArrayList(u8) = .empty,
     test_url_opener: TestUrlOpener = .{},
     preference_write_count: usize = 0,
@@ -5877,6 +6073,7 @@ const TestApp = struct {
 
     pub fn writeDomainNotice(self: *TestApp, notice: types.SemanticNotice, _: bool) !void {
         self.notice_write_count += 1;
+        self.notice_topic = notice.topic;
         try self.transcript.appendSlice(self.alloc, notice.body);
         try self.transcript.append(self.alloc, '\n');
     }
@@ -6276,6 +6473,54 @@ test "an API key saves only while no prompt that passed its credential check wai
         };
         try std.testing.expectEqual(saves, app.auth.api_key_save_count);
         try std.testing.expectEqual(1 - saves, app.notice_write_count - notices_before);
+    }
+}
+
+test "an API key save and a source choice wait for active and queued work, but not for a wait on the person, a prompt that waits for the key, or a worker's key prompt" {
+    const R = Runtime(TestApp);
+    const Work = enum { none, queued, active_turn, answer_wait, answer_wait_queued, sign_in_wait, awaiting_auth_queued, worker_key_prompt };
+    for (std.enums.values(Work)) |work| {
+        errdefer std.debug.print("work={t}\n", .{work});
+        var app: TestApp = .{};
+        defer app.deinit();
+        app.auth.select_result = true;
+        app.auth.api_key_entry_active = true;
+        defer _ = app.shell.worker_status_state().clear();
+        switch (work) {
+            .none => {},
+            .queued => app.agent().worker.queued_prompts = 1,
+            .active_turn => app.agent().stream.active = true,
+            .answer_wait, .answer_wait_queued => {
+                app.agent().stream.active = true;
+                app.shell.worker_status_state().set_route_recovery(.{ .kind = .need_user });
+                if (work == .answer_wait_queued) app.agent().worker.queued_prompts = 1;
+            },
+            .sign_in_wait => {
+                app.agent().stream.active = true;
+                app.shell.worker_status_state().set_route_recovery(.{ .kind = .need_user, .need = .sign_in });
+            },
+            .awaiting_auth_queued => {
+                app.agent().submission.pending = .{ .draft = .{ .turn_id = 1, .prompt = &.{}, .images = &.{}, .skill_display_spans = &.{} } };
+                app.agent().submission.pending.?.phase = .awaiting_auth;
+                app.agent().worker.queued_prompts = 1;
+            },
+            // The running turn's worker asked for a Gemini key and waits for it.
+            .worker_key_prompt => {
+                app.agent().stream.active = true;
+                app.input_runtime.setDraftAsideForModelPicker(.google_api_key);
+            },
+        }
+        defer app.agent().submission.pending = null;
+        const refused = switch (work) {
+            .queued, .active_turn, .answer_wait_queued => true,
+            .none, .answer_wait, .sign_in_wait, .awaiting_auth_queued, .worker_key_prompt => false,
+        };
+
+        try std.testing.expect(try R.routeAuthPickerByte(&app, (&app).agent(), '\r'));
+        try std.testing.expectEqual(@as(usize, if (refused) 0 else 1), app.auth.api_key_save_count);
+        if (work == .worker_key_prompt) continue;
+        const choice = try R.applySourceChoice(&app, (&app).agent(), .stored_key);
+        try std.testing.expectEqual(if (refused) R.SourceChoice.busy else R.SourceChoice.switched, choice);
     }
 }
 
@@ -6685,9 +6930,58 @@ test "a pick of a team that needs its own sign-in sends no model request and sel
     const outcome = try Runtime(TestApp).chooseTeam(&app, (&app).agent(), 0);
 
     try std.testing.expectEqual(Runtime(TestApp).TeamPickOutcome.sign_in_started, outcome);
+    try std.testing.expectEqual(@as(usize, 1), app.auth.team_sign_in_open_count);
     try std.testing.expectEqual(@as(usize, 0), app.team_catalog_fetches);
     try std.testing.expectEqual(@as(usize, 0), app.auth.team_selection.select_count);
     try std.testing.expectEqual(credentials.Source.ai_gateway_api_key, app.auth.active_source.?);
+}
+
+test "a pick of a team that needs its own sign-in waits for active and queued work, as a pick of any other team does" {
+    const R = Runtime(TestApp);
+    const Work = enum { none, queued, active_turn, answer_wait, answer_wait_queued, sign_in_wait, awaiting_auth_queued };
+    const Team = enum { needs_sign_in, usable };
+    for (std.enums.values(Work)) |work| {
+        for (std.enums.values(Team)) |team| {
+            errdefer std.debug.print("work={t} team={t}\n", .{ work, team });
+            var app: TestApp = .{};
+            defer app.deinit();
+            if (team == .needs_sign_in) app.auth.team_selection.rows[0].state = .{ .needs_team_sign_in = .{ .saml = true } };
+            defer _ = app.shell.worker_status_state().clear();
+            switch (work) {
+                .none => {},
+                .queued => app.agent().worker.queued_prompts = 1,
+                .active_turn => app.agent().stream.active = true,
+                .answer_wait, .answer_wait_queued => {
+                    app.agent().stream.active = true;
+                    app.shell.worker_status_state().set_route_recovery(.{ .kind = .need_user });
+                    if (work == .answer_wait_queued) app.agent().worker.queued_prompts = 1;
+                },
+                .sign_in_wait => {
+                    app.agent().stream.active = true;
+                    app.shell.worker_status_state().set_route_recovery(.{ .kind = .need_user, .need = .sign_in });
+                },
+                .awaiting_auth_queued => {
+                    app.agent().submission.pending = .{ .draft = .{ .turn_id = 1, .prompt = &.{}, .images = &.{}, .skill_display_spans = &.{} } };
+                    app.agent().submission.pending.?.phase = .awaiting_auth;
+                    app.agent().worker.queued_prompts = 1;
+                },
+            }
+            defer app.agent().submission.pending = null;
+            const refused = switch (work) {
+                .queued, .active_turn, .answer_wait_queued, .awaiting_auth_queued => true,
+                .none, .answer_wait, .sign_in_wait => false,
+            };
+
+            _ = try R.chooseTeam(&app, (&app).agent(), 0);
+
+            const went_on = switch (team) {
+                .needs_sign_in => app.auth.team_sign_in_open_count == 1,
+                .usable => app.auth.team_selection.select_count == 1,
+            };
+            try std.testing.expectEqual(!refused, went_on);
+            try std.testing.expectEqual(refused, std.mem.find(u8, app.transcript.items, provider_busy_message) != null);
+        }
+    }
 }
 
 test "a team pick that AI Gateway does not answer switches and warns, and keeps the row usable" {
@@ -7293,6 +7587,91 @@ test "a screen change cancels a provider switch still preparing, and ends a team
     }
 }
 
+test "a cancelled team change says the team is unchanged, and a team pick that turns AI Gateway on says the provider is" {
+    if (@import("builtin").single_threaded) return error.SkipZigTest;
+    const cases = [_]struct { activates_gateway: bool, notice: []const u8, other: []const u8 }{
+        .{
+            .activates_gateway = false,
+            .notice = "Team change cancelled. The current team is unchanged.",
+            .other = "Provider preparation cancelled.",
+        },
+        .{
+            .activates_gateway = true,
+            .notice = "Provider preparation cancelled. The current provider is unchanged.",
+            .other = "Team change cancelled.",
+        },
+    };
+    for (cases) |case| {
+        const alloc = std.testing.allocator;
+        var app: SignInSwitchApp = .{ .workspace_root = "/tmp/workspace", .provider_selection = .init(alloc) };
+        defer app.deinit();
+        try app.auth.beginProviderPreparation(alloc, .{
+            .intent = .{ .team = .{ .index = 0, .activate_gateway = case.activates_gateway } },
+            .catalog_provider = app.providerCatalog(.gateway).?,
+            .models_path = "/models",
+            .candidate = .{ .source = .ai_gateway_api_key, .token = @constCast("key") },
+        });
+        // Esc, a new session, or a changed sign-in cancels it.
+        try std.testing.expect(app.auth.cancelProviderPreparation());
+
+        try Runtime(SignInSwitchApp).collectProviderPreparationFacts(&app, &app.main_agent);
+
+        try std.testing.expect(!app.auth.providerPreparationPending());
+        try std.testing.expect(std.mem.find(u8, app.transcript.items, case.notice) != null);
+        try std.testing.expect(std.mem.find(u8, app.transcript.items, case.other) == null);
+    }
+}
+
+test "an action refused for a team change still preparing names the team change, and one for a provider switch names the provider" {
+    const cases = [_]struct { kind: auth_runtime.ProviderPreparationKind, activates_gateway: bool = false, topic: []const u8, notice: []const u8 }{
+        .{ .kind = .provider, .topic = "provider", .notice = "Provider preparation is still in progress. ctrl+c cancels.\n" },
+        // A team pick that turns AI Gateway on switches the provider.
+        .{ .kind = .team, .activates_gateway = true, .topic = "provider", .notice = "Provider preparation is still in progress. ctrl+c cancels.\n" },
+        .{ .kind = .team, .topic = "auth", .notice = "A team change is still in progress. ctrl+c cancels.\n" },
+    };
+    for (cases) |case| {
+        var app: TestApp = .{};
+        defer app.deinit();
+        app.auth.provider_preparation = case.kind;
+        app.auth.preparation_activates_gateway = case.activates_gateway;
+
+        try std.testing.expect(try Runtime(TestApp).rejectPendingPreparation(&app));
+
+        try std.testing.expectEqualStrings(case.notice, app.transcript.items);
+        try std.testing.expectEqualStrings(case.topic, app.notice_topic);
+    }
+}
+
+test "a team change that cannot start says the team is unchanged, and a team pick that turns AI Gateway on says the provider is" {
+    if (@import("builtin").single_threaded) return error.SkipZigTest;
+    const cases = [_]struct { activates_gateway: bool, topic: []const u8, notice: []const u8 }{
+        .{ .activates_gateway = false, .topic = "auth", .notice = "Could not start the team change. The current team is unchanged.\n" },
+        .{ .activates_gateway = true, .topic = "provider", .notice = "Could not start provider preparation. The current provider is unchanged.\n" },
+    };
+    for (cases) |case| {
+        const alloc = std.testing.allocator;
+        var app: SignInSwitchApp = .{ .workspace_root = "/tmp/workspace", .provider_selection = .init(alloc) };
+        defer app.deinit();
+        const input: auth_runtime.ProviderPreparationInput = .{
+            .intent = .{ .team = .{ .index = 0, .activate_gateway = case.activates_gateway } },
+            .catalog_provider = app.providerCatalog(.gateway).?,
+            .models_path = "/models",
+            .candidate = .{ .source = .ai_gateway_api_key, .token = @constCast("key") },
+        };
+        // A preparation that already runs makes the next one fail to start.
+        try app.auth.beginProviderPreparation(alloc, input);
+        defer {
+            _ = app.auth.cancelProviderPreparation();
+            app.auth.stopProviderPreparation();
+        }
+
+        try Runtime(SignInSwitchApp).beginPreparation(&app, input);
+
+        try std.testing.expectEqualStrings(case.notice, app.transcript.items);
+        try std.testing.expectEqualStrings(case.topic, app.notice_topic);
+    }
+}
+
 test "prompts wait while the launch credential is still loading" {
     var app: TestApp = .{};
     defer app.deinit();
@@ -7869,6 +8248,9 @@ const ConfiguredSwitchApp = struct {
         fn resetForProviderChange(self: *@This()) void {
             self.resets += 1;
         }
+
+        /// Leaves the catalog with its caller, which frees it.
+        fn adoptOwnedCatalog(_: *@This(), _: credentials.CatalogAccess, _: *std.ArrayList(model_catalog.ModelCatalogEntry), _: bool, _: anytype) void {}
     } = .{},
     shell: struct { render_requests: TestRenderRequests = .{} } = .{},
     transcript: std.ArrayList(u8) = .empty,
@@ -8007,9 +8389,9 @@ test "every provider, credential, team, and sign-in choice advances the provider
             .gateway_sign_in => try rt.beginSignInForProviderPicker(&app, app.agent()),
             .google_sign_in => try rt.beginGoogleSignInForProviderPicker(&app, app.agent()),
             // The sign-ins a failed request opens.
-            .fx_sign_in => try rt.beginSignIn(&app, app.agent(), false),
-            .chatgpt_sign_in => try rt.beginChatGptSignIn(&app, app.agent()),
-            .grok_sign_in => try rt.beginGrokSignIn(&app, app.agent()),
+            .fx_sign_in => _ = try rt.beginSignIn(&app, app.agent(), false),
+            .chatgpt_sign_in => _ = try rt.beginChatGptSignIn(&app, app.agent()),
+            .grok_sign_in => _ = try rt.beginGrokSignIn(&app, app.agent()),
         }
         if (app.provider_selection.choice_generation == before) {
             std.debug.print("choice {t} left the generation at {d}\n", .{ choice, before });
@@ -8153,6 +8535,56 @@ test "a configured switch while a provider preparation is pending is refused and
     const settings_after = try tmp.dir.readFileAlloc(std.testing.io, ".fx/settings.json", alloc, .limited(1 << 16));
     defer alloc.free(settings_after);
     try std.testing.expectEqualStrings(settings_before, settings_after);
+}
+
+test "a provider preparation that finishes waits for active and queued work" {
+    const alloc = std.testing.allocator;
+    const Work = enum { none, queued, active_turn };
+    for (std.enums.values(Work)) |work| {
+        errdefer std.debug.print("work={t}\n", .{work});
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+        defer alloc.free(home);
+        var env = try StartupCredentialTestEnv.install(alloc, &.{ .{ "HOME", home }, .{ "FX_DISABLE_KEYCHAIN", "1" } });
+        defer env.deinit(alloc);
+        var app = try openConfiguredSwitchApp(alloc, &tmp, home);
+        defer app.deinit();
+        try app.provider_selection.replaceSelection(.codex, "codex-mini");
+        switch (work) {
+            .none => {},
+            .queued => app.main_agent.worker.queued = 1,
+            .active_turn => app.main_agent.stream.active = true,
+        }
+        const busy = work != .none;
+
+        var catalog: std.ArrayList(model_catalog.ModelCatalogEntry) = .empty;
+        try catalog.append(alloc, .{ .id = try alloc.dupe(u8, "openai/gpt-5"), .model_type = try alloc.dupe(u8, "language") });
+        var task: auth_runtime.ProviderPreparation = .{
+            .alloc = alloc,
+            .input = .{
+                .intent = .{ .provider = .{ .target = .gateway, .allow_login = false, .origin = .manual } },
+                .catalog_provider = .{ .fetch_fn = emptyConfiguredSwitchCatalog },
+                .models_path = "/models",
+            },
+            .transport = @import("../auth/oauth_transport.zig").unavailable_provider,
+            .secret_store = host.unavailable_secret_store,
+            .host_managed = false,
+            .credential = .{ .token = try alloc.dupe(u8, "gateway-test-key"), .source = .ai_gateway_api_key },
+            .catalog = .{ .catalog = catalog },
+        };
+        defer if (task.credential) |*credential| credential.deinit(alloc);
+        defer if (task.catalog) |*result| switch (result.*) {
+            .catalog => |*entries| model_catalog.freeModelCatalog(alloc, entries),
+            .failure => {},
+        };
+
+        const applied = try Runtime(ConfiguredSwitchApp).finishProviderSwitch(&app, app.agent(), &task);
+
+        try std.testing.expectEqual(!busy, applied);
+        try std.testing.expectEqual(busy, std.mem.find(u8, app.transcript.items, provider_busy_message) != null);
+        try std.testing.expectEqual(busy, app.provider_selection.selection().provider.eql(.codex));
+    }
 }
 
 fn emptyConfiguredSwitchCatalog(

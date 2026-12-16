@@ -150,6 +150,10 @@ pub const RenderRequestState = struct {
     animation_candidate_in_flight: bool = false,
     next_animation_generation: u64 = 1,
     consecutive_input_pending_aborts: u8 = 0,
+    /// fx read terminal input that no committed frame shows yet. The frame
+    /// that shows it does no catch-up work, so it never waits behind a
+    /// history slice (`tests/tla/flow_ledger/FlowLedger.tla` KeyBeforeSlices).
+    input_awaits_frame: bool = false,
     observed_compaction_revision: u64 = 0,
     /// The oldest wait the wait row last asked a frame for, and when that
     /// row next looks different (`requestWaitRowDue`).
@@ -171,6 +175,10 @@ pub const RenderRequestState = struct {
         range: paint_plan.FrameInvalidationRange,
     ) void {
         _ = self.pending_invalidations.appendOrCollapse(range);
+        self.requestRepaintFor(range);
+    }
+
+    fn requestRepaintFor(self: *RenderRequestState, range: paint_plan.FrameInvalidationRange) void {
         self.noteShadowStale(range);
         self.request(switch (range.reason) {
             .resize => .resize,
@@ -178,11 +186,17 @@ pub const RenderRequestState = struct {
         });
     }
 
-    /// Drops `range` from the pending invalidations when it is there as it
-    /// was recorded: a frame that paints that change itself consumes it.
-    /// Every other pending invalidation stays.
-    pub fn dropPendingInvalidation(self: *RenderRequestState, range: paint_plan.FrameInvalidationRange) void {
-        _ = self.pending_invalidations.remove(range);
+    pub fn pendingReasons(self: RenderRequestState) ReasonSet {
+        return self.pending_reasons;
+    }
+
+    /// Puts the pending reasons back to `reasons` and drops every pending
+    /// invalidation, for a frame that paints a reset itself: the reset
+    /// leaves only its own invalidation, and what it asked since `reasons`
+    /// is this frame's work.
+    pub fn consumeResetWork(self: *RenderRequestState, reasons: ReasonSet) void {
+        self.pending_reasons = reasons;
+        self.clearPendingInvalidations();
     }
 
     /// A repaint for a shadow that failed to feed, for an external clear,
@@ -244,6 +258,10 @@ pub const RenderRequestState = struct {
         self.consecutive_input_pending_aborts = 0;
     }
 
+    pub fn noteInputRead(self: *RenderRequestState) void {
+        self.input_awaits_frame = true;
+    }
+
     pub fn settledForApproval(self: RenderRequestState) bool {
         return !reasonsAffectApproval(self.pending_reasons) and
             self.pending_invalidations.isEmpty() and
@@ -252,20 +270,17 @@ pub const RenderRequestState = struct {
     }
 
     /// Replaces the pending ranges with `range`, the collapse of them and
-    /// `incoming`. The collapse keeps the most severe reason, so the shadow
-    /// is noted stale from either range that says so.
+    /// `incoming`. The collapse keeps only the most severe reason, so
+    /// `incoming` still asks for its own frame, such as a resize, and notes
+    /// the shadow stale when it says so.
     pub fn replacePendingInvalidation(
         self: *RenderRequestState,
         range: paint_plan.FrameInvalidationRange,
         incoming: paint_plan.FrameInvalidationRange,
     ) void {
         self.pending_invalidations.replaceWith(range);
-        self.noteShadowStale(range);
-        self.noteShadowStale(incoming);
-        self.request(switch (range.reason) {
-            .resize => .resize,
-            else => .external_damage,
-        });
+        self.requestRepaintFor(range);
+        self.requestRepaintFor(incoming);
     }
 
     /// Drop deferred row ranges without clearing other pending reasons.
@@ -444,6 +459,7 @@ pub const RenderRequestState = struct {
         self.attempt_shadow_stale_from = std.math.maxInt(u16);
         self.attempt_affects_approval = false;
         self.attempt_active = false;
+        self.input_awaits_frame = false;
         self.resetInputPendingAbortStreak();
     }
 
@@ -596,20 +612,20 @@ test "committing an attempt acknowledges only its captured work" {
     try std.testing.expect(state.hasReason(.transcript));
 }
 
-test "dropping the invalidation a frame paints itself keeps every other pending one" {
+test "a frame that paints a reset consumes what the reset asked and keeps the reasons asked before" {
     var state: RenderRequestState = .{};
+    state.request(.footer);
     state.requestInvalidation(.{ .reason = .external_clear, .top = 2, .bottom = 6 });
+    const reasons = state.pendingReasons();
+    state.request(.transcript);
     state.requestInvalidation(.{ .reason = .viewport_reanchor, .top = 1, .bottom = 12 });
-    state.requestInvalidation(.{ .reason = .partial_write, .top = 3, .bottom = 9 });
-    state.dropPendingInvalidation(.{ .reason = .viewport_reanchor, .top = 1, .bottom = 12 });
-    const left = state.pendingInvalidations().ranges();
-    try std.testing.expectEqual(@as(usize, 2), left.len);
-    try std.testing.expectEqual(paint_plan.FrameInvalidationReason.external_clear, left[0].reason);
-    try std.testing.expectEqual(paint_plan.FrameInvalidationReason.partial_write, left[1].reason);
+    state.consumeResetWork(reasons);
+    try std.testing.expect(state.hasReason(.footer));
+    try std.testing.expect(state.hasReason(.external_damage));
+    try std.testing.expect(!state.hasReason(.transcript));
+    try std.testing.expect(state.pendingInvalidations().isEmpty());
+    // The shadow stays stale: the reset frame's commit is what proves it again.
     try std.testing.expectEqual(@as(u16, 2), state.shadowStaleFrom());
-    // A range that is not there as recorded stays untouched.
-    state.dropPendingInvalidation(.{ .reason = .external_clear, .top = 1, .bottom = 6 });
-    try std.testing.expectEqual(@as(usize, 2), state.pendingInvalidations().ranges().len);
 }
 
 test "retry restores captured work ahead of facts requested during the attempt" {
@@ -888,8 +904,8 @@ test "the wait row asks for a frame only when its wait changes or its look next 
 
     // Another wait takes over at once.
     state.clearReason(.footer);
-    const models: wait.Wait = .{ .name = .loading_models, .started_ms = 10_520 };
-    try std.testing.expect(state.requestWaitRowDue(&.{ null, models }, 10_520));
+    const starting: wait.Wait = .{ .name = .starting_turn, .started_ms = 10_520 };
+    try std.testing.expect(state.requestWaitRowDue(&.{ null, starting }, 10_520));
     try std.testing.expect(state.hasReason(.footer));
 
     // The waits end: one frame, so the row changes at once, then none.

@@ -105,6 +105,7 @@ VERIFICATION_E2E_TESTS = (
     "poisoned-repository.test.ts",
     "tui-file-picker.test.ts",
     "tui-host-instances.test.ts",
+    "tui-intercom.test.ts",
     "tui-input-line-delete.test.ts",
     "tui-input-navigation.test.ts",
     "tui-host-switch.test.ts",
@@ -140,6 +141,7 @@ VERIFICATION_E2E_TESTS = (
     "gateway-endpoint.test.ts",
     "tui-theme-hold.test.ts",
     "tui-terminal-replies-composer.test.ts",
+    "tui-wait-wakeups.test.ts",
 )
 
 EXCLUDED_E2E_TESTS = (
@@ -150,6 +152,7 @@ EXCLUDED_E2E_TESTS = (
     "preloaded-libraries.test.ts",
     "process-alive.test.ts",
     "pty-hangup.test.ts",
+    "real-path-corpus.test.ts",
     "tmux-helpers.test.ts",
     "trace-report.test.ts",
     "tui-agent.test.ts",

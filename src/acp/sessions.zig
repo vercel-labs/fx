@@ -34,6 +34,8 @@ const session_runtime = @import("../core/session/session.zig");
 const agent_execution_memory = @import("../core/agent/execution_memory.zig");
 const tool_dispatch = @import("../core/tooling/tool_dispatch.zig");
 const tool_call_presentation = @import("tool_call_presentation.zig");
+const toolbox = @import("../core/tooling/toolbox.zig");
+const mcp_tool_words = @import("../core/mcp/tool_words.zig");
 const runtime_tool_presentation = @import("../core/agent/runtime/tool_presentation.zig");
 const read_result_presentation = @import("../core/tooling/read_tool_result_presentation.zig");
 const history_pages = @import("history_pages.zig");
@@ -539,7 +541,8 @@ fn startV2Session(
     var pair = try server.finishSessionPair(state, alloc, &plan);
     defer pair.deinit(alloc);
     // The session runs with the run's pair, which may be the environment's;
-    // its log keeps the settings' pair with `fx acp`'s flags over it
+    // its log keeps the settings' pair, or the start model it runs
+    // (`session_pair.savedModel`), with `fx acp`'s flags over it
     // (`nativeRunSources`).
     const run_sources = nativeRunSources(state);
     const seed_preferences = (session_codec.DurableSessionPreferences{
@@ -2005,6 +2008,7 @@ pub fn sendHistoryTurnAsUpdates(
         .interrupted => |i| {
             try sendExecutionHistory(out, alloc, session_id, sources, i.execution);
             if (i.assistant) |assistant| try sendAgentHistoryChunkTo(out, alloc, session_id, assistant);
+            if (i.steering_handoff) return;
             try sendAgentHistoryChunkTo(
                 out,
                 alloc,
@@ -2150,6 +2154,7 @@ fn sendExecutionHistory(
 }
 
 pub const ReplayToolCall = struct {
+    final_title: ?[]const u8 = null,
     id: []const u8,
     name: []const u8,
     title: []const u8,
@@ -2214,6 +2219,7 @@ pub fn planToolCallFrame(
     result: ?types.PersistedToolResult,
 ) !ReplayToolCall {
     var call = replayed_call;
+    if (result) |saved| call.toolbox_entry = toolbox.savedEntry(call, saved);
     call.resolved_display_target = try runtime_tool_presentation.readToolResultDisplayTarget(
         arena,
         registry,
@@ -2232,17 +2238,26 @@ pub fn planToolCallFrame(
         saved,
     );
     // A toolbox run replays as the tool it ran, as it was shown live.
-    const shown = try tool_call_presentation.shownCall(arena, call);
+    var shown = try tool_call_presentation.shownCall(arena, call);
     const name = tool_call_presentation.acpToolName(shown.name);
     // MCP identity comes from the live catalog, or from the identity recorded
     // when the session made the call; it is never guessed from the exposed
     // name.
-    const mcp_identity = if (try tool_call_presentation.mcpTarget(registry, arena, shown)) |target|
+    const mcp_target = try tool_call_presentation.mcpTarget(registry, arena, shown);
+    const mcp_identity = if (mcp_target) |target|
         (if (session_host) |h| try h.catalog.toolIdentity(arena, target) else null) orelse
             if (identities) |record| try record.lookup(arena, target) else null
     else
         null;
+    // Older sessions may have no recorded identity. A display hint must not populate MCP metadata.
+    if (mcp_identity == null) if (mcp_target) |target| if (session_host) |h| {
+        if (types.isMcpToolName(target)) shown.mcp_server_hint = mcp_tool_words.serverHint(target, try h.catalog.serverNames(arena));
+    };
     const presentation = try tool_call_presentation.describeToolCall(registry, arena, shown, mcp_identity);
+    const final_title = if (result) |saved| blk: {
+        const action = try tool_call_presentation.progressAction(arena, shown, mcp_identity, presentation.title) orelse break :blk null;
+        break :blk try tool_call_presentation.finalTitle(arena, action, if (saved.status == .success) .completed else .failed);
+    } else null;
     const masked_arguments = try agent_execution_memory.redactToolArgumentsJson(arena, shown.name, shown.arguments_json);
     // Parsed with the arena and returned in the frame; no deinit, the caller's
     // arena frees it in bulk.
@@ -2259,6 +2274,7 @@ pub fn planToolCallFrame(
         .id = call.id,
         .name = name,
         .title = presentation.title,
+        .final_title = final_title,
         .meta = presentation.meta,
         .kind = tool_call_presentation.mapToolKind(name),
         .status = replayStatus(result),
@@ -2271,7 +2287,7 @@ pub fn planToolCallFrame(
             const content = if (r.status == .failure) (r.display_output orelse r.output) else r.output;
             if (content.len == 0) break :blk null;
             const text = try tool_call_presentation.shellUpdateContentText(arena, call.name, content) orelse
-                tool_call_presentation.toolUpdateContentText(r.status == .failure, content);
+                try tool_call_presentation.toolUpdateContentText(arena, r.status == .failure, content);
             break :blk try prompt_handler.stripAnsiAlloc(arena, text);
         } else null,
         .read_miss = read_miss,
@@ -2387,7 +2403,7 @@ fn sendHistoryToolCall(
     try buffer.writer.writeAll("{\"sessionId\":");
     try writeJsonStr(session_id, &buffer.writer);
     try buffer.writer.writeAll(",\"update\":");
-    try acp_types.writeToolCallUpdate(&buffer.writer, call.id, call.status, call.content_text);
+    try acp_types.writeTitledToolCallUpdate(&buffer.writer, call.id, call.status, call.content_text, null, call.final_title);
     try buffer.writer.writeAll("}");
     try out.send(alloc, buffer.writer.buffered(), null);
 }

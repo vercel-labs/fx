@@ -45,6 +45,7 @@ const file_mutation = @import("../core/tooling/file_mutation.zig");
 const file_mutation_contract = @import("../core/tooling/file_mutation_contract.zig");
 const catalog_state = @import("../core/mcp/catalog_state.zig");
 const mcp_elicitation = @import("../core/mcp/elicitation.zig");
+const question_form = @import("../core/agent/question_form.zig");
 const mrtr = @import("../core/mcp/mrtr.zig");
 const mcp_tools = @import("../core/mcp/features/tools.zig");
 const permission_auto_classifier = @import("../core/permissions/auto_classifier.zig");
@@ -289,6 +290,7 @@ const CommandOutputTail = struct {
 };
 
 const PublishedToolCall = struct {
+    action: ?tool_call_presentation.Action = null,
     card: ToolCallCard,
     state: enum { announcing, published, failed } = .announcing,
     err: anyerror = error.Unexpected,
@@ -664,8 +666,11 @@ const AcpContext = struct {
         {
             self.published_tool_calls_mutex.lockUncancelable(io);
             defer self.published_tool_calls_mutex.unlock(io);
-            var keys = self.published_tool_calls.keyIterator();
-            while (keys.next()) |key| self.alloc.free(key.*);
+            var cards = self.published_tool_calls.iterator();
+            while (cards.next()) |entry| {
+                self.alloc.free(entry.key_ptr.*);
+                if (entry.value_ptr.action) |action| self.alloc.free(action.target);
+            }
             self.published_tool_calls.deinit(self.alloc);
         }
         // Taken only after the card lock is released, so the two never nest.
@@ -954,6 +959,7 @@ const AcpContext = struct {
         defer session_update_out.deinit();
         acp_types.writeSessionUpdate(&session_update_out.writer, self.session_id, tool_update_out.writer.buffered()) catch return error.OutOfMemory;
 
+        var action = try tool_call_presentation.progressAction(arena, shown, mcp_identity, title);
         const card_state: ToolCallCard = if (tool_presentation.isProviderSearchAlias(call.name))
             .awaiting_provider_terminal
         else
@@ -964,7 +970,9 @@ const AcpContext = struct {
             if (try self.awaitPublishedToolCallLocked(call.id)) |published| return published;
             try self.published_tool_calls.ensureUnusedCapacity(self.alloc, 1);
             const id_copy = try self.alloc.dupe(u8, call.id);
-            self.published_tool_calls.putAssumeCapacity(id_copy, .{ .card = card_state, .state = .announcing });
+            errdefer self.alloc.free(id_copy);
+            if (action) |*item| item.target = try self.alloc.dupe(u8, item.target);
+            self.published_tool_calls.putAssumeCapacity(id_copy, .{ .card = card_state, .state = .announcing, .action = action });
             break :blk id_copy;
         };
 
@@ -1021,7 +1029,11 @@ const AcpContext = struct {
         self.published_tool_calls_mutex.lockUncancelable(io_mod.getIo());
         defer self.published_tool_calls_mutex.unlock(io_mod.getIo());
         if (self.published_tool_calls.getPtr(tool_call_id)) |entry| {
-            if (entry.state == .published) entry.card = .finished;
+            if (entry.state == .published) {
+                entry.card = .finished;
+                if (entry.action) |action| self.alloc.free(action.target);
+                entry.action = null;
+            }
         }
     }
 
@@ -1045,7 +1057,7 @@ const AcpContext = struct {
             }
         }
         for (open_ids.items) |call_id| {
-            self.sendToolCallError(call_id, text) catch |err| {
+            self.sendToolCallFinal(call_id, if (std.mem.eql(u8, text, "Cancelled")) .cancelled else .failed, text, null) catch |err| {
                 debug_trace.logf("acp", "tool call card left open call_id={s} err={s}", .{ call_id, @errorName(err) });
             };
         }
@@ -1068,6 +1080,13 @@ const AcpContext = struct {
         var out: std.Io.Writer.Allocating = .init(self.alloc);
         defer out.deinit();
         try acp_types.writeToolCallUpdate(&out.writer, tool_call_id, .in_progress, plain);
+        try self.sendUpdate(out.writer.buffered());
+    }
+
+    fn sendCommandStatus(self: *AcpContext, tool_call_id: []const u8, text: []const u8) !void {
+        var out: std.Io.Writer.Allocating = .init(self.alloc);
+        defer out.deinit();
+        try acp_types.writeToolCallStatusMeta(&out.writer, tool_call_id, text);
         try self.sendUpdate(out.writer.buffered());
     }
 
@@ -1166,16 +1185,35 @@ const AcpContext = struct {
         try self.sendToolCallFinal(tool_call_id, .failed, err_text, command_result_json);
     }
 
+    /// A finished call's final update, with what the tool update contract
+    /// shows of its output (`tool_call_presentation.toolUpdateContentText`).
+    fn sendToolCallOutcome(self: *AcpContext, tool_call_id: []const u8, failed: bool, output: []const u8, command_result_json: ?[]const u8) !void {
+        const shown = try tool_call_presentation.toolUpdateContentText(self.alloc, failed, output);
+        defer self.alloc.free(shown);
+        try self.sendToolCallFinal(tool_call_id, if (failed) .failed else .completed, shown, command_result_json);
+    }
+
+    fn finalToolTitle(self: *AcpContext, id: []const u8, end: tool_call_presentation.End) Allocator.Error!?[]u8 {
+        self.published_tool_calls_mutex.lockUncancelable(io_mod.getIo());
+        defer self.published_tool_calls_mutex.unlock(io_mod.getIo());
+        const card = self.published_tool_calls.get(id) orelse return null;
+        const action = card.action orelse return null;
+        return try tool_call_presentation.finalTitle(self.alloc, action, end);
+    }
+
     /// A call's final update. Its text is the tool's whole output, which a
     /// client often shows in place of the output it streamed, so it loses
     /// its escapes as the streamed output does (`stripAnsiAlloc`).
-    fn sendToolCallFinal(self: *AcpContext, tool_call_id: []const u8, status: acp_types.ToolCallStatus, text: ?[]const u8, command_result_json: ?[]const u8) !void {
+    fn sendToolCallFinal(self: *AcpContext, tool_call_id: []const u8, end: tool_call_presentation.End, text: ?[]const u8, command_result_json: ?[]const u8) !void {
         try self.finishCommandOutput(tool_call_id);
         const plain = if (text) |value| try stripAnsiAlloc(self.alloc, value) else null;
         defer if (plain) |value| if (value.ptr != text.?.ptr) self.alloc.free(value);
         var out: std.Io.Writer.Allocating = .init(self.alloc);
         defer out.deinit();
-        try acp_types.writeToolCallUpdateWithCommandResult(&out.writer, tool_call_id, status, plain, command_result_json);
+        const title = try self.finalToolTitle(tool_call_id, end);
+        defer if (title) |value| self.alloc.free(value);
+        const status: acp_types.ToolCallStatus = if (end == .completed) .completed else .failed;
+        try acp_types.writeTitledToolCallUpdate(&out.writer, tool_call_id, status, plain, command_result_json, title);
         try self.sendUpdate(out.writer.buffered());
         self.markCardFinished(tool_call_id);
     }
@@ -1323,8 +1361,8 @@ const AcpContext = struct {
             .context_registry = self.state.cfg.context_registry,
             .output_chunk_ctx = @ptrCast(self),
             .on_output_chunk = onCommandOutputChunk,
-            .mcp_progress_ctx = @ptrCast(self),
-            .on_mcp_progress = onMcpProgress,
+            .mcp_progress = .{ .context = @ptrCast(self), .show_fn = onMcpProgress },
+            .command_status = .{ .context = @ptrCast(self), .show_fn = onCommandStatus },
             .session_child_capability = sessionChildCapability(session),
             .terminal_client = &self.state.terminal_client,
             .managed_executions = &self.state.managed_executions,
@@ -1418,17 +1456,12 @@ const ResumeRerun = struct {
             .success, .failure => |value| value,
             .rich => |content| content.text,
         };
-        const shown = tool_call_presentation.toolUpdateContentText(failed, text);
         if (self.ctx.observer) |observer| observer.emit(.{ .tool_end = .{
             .call = call,
             .status = if (failed) "failure" else "success",
             .output = text,
         } });
-        const sent = if (failed)
-            self.ctx.sendToolCallErrorWithCommandResult(acp_id, shown, null)
-        else
-            self.ctx.sendToolCallCompletedWithCommandResult(acp_id, shown, null);
-        sent catch |err| {
+        self.ctx.sendToolCallOutcome(acp_id, failed, text, null) catch |err| {
             debug_trace.logf("session", "event=libfx_resume_rerun_result_unpublished call={s} err={s}", .{ call.id, @errorName(err) });
         };
         return outcome;
@@ -1464,9 +1497,7 @@ fn callHostToolWithSchemaTypes(
         // learns of a user cancel when the call comes back cancelled: the
         // cancel's journal mark goes now, before the turn's end.
         if (result) |_| {} else |err| {
-            if (err == error.Cancelled and js_host_steering.state() == .closed) {
-                if (state.active_session) |*session| server.markCancelling(session);
-            }
+            if (err == error.Cancelled and js_host_steering.state() == .closed) hearHostUserCancel(state);
         }
         return result;
     }
@@ -1819,6 +1850,66 @@ fn callHostTool(
     else
         false;
     return if (is_error) .{ .failure = owned } else .{ .success = owned };
+}
+
+/// Whether main's questions reach this client: it shows forms, and this fx
+/// can ask it for one. The tool list offers fx's question tool by this, and
+/// each call asks through `AcpQuestionAsker` by it.
+fn questionsReachClient(state: *const server.ServerState) bool {
+    if (comptime host_target.is_wasm) return false;
+    return state.cfg.allowsAcpMcp() and state.client_elicitation.supports(.form);
+}
+
+/// Puts ask_user_question's questions to the ACP client as one form of fx's
+/// own (`elicitation/create`), as fx asks for remote setup, and reads the
+/// client's reply as the answers.
+const AcpQuestionAsker = struct {
+    responder: *AcpElicitationResponderContext,
+
+    fn ask(raw: ?*anyopaque, alloc: Allocator, entries: []const types.QuestionBatchEntry) anyerror!?[][]u8 {
+        const self: *AcpQuestionAsker = @ptrCast(@alignCast(raw.?));
+        var arena_state = std.heap.ArenaAllocator.init(alloc);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        const requests = try question_form.requestsJson(arena, entries);
+        const cancel_flag = self.responder.operation_cancel_flag;
+        const deadline_ms = acpAwakeMillis() +| questionLimitMs();
+        const origin: tool_mcp_runtime.InputOrigin = .{
+            .wire = .modern_mcp,
+            .kind = .host,
+            .server_name = "",
+            .operation = .{ .tools_call = "" },
+            .connection_generation = 0,
+            .client_generation = 0,
+            .catalog_generation = 0,
+            .request_generation = 0,
+            .auth_generation = 0,
+            .deadline_ms = deadline_ms,
+            .lifecycle_cancel_flag = cancel_flag,
+        };
+        const reply = respondToAcpMcpInput(@ptrCast(self.responder), arena, origin, .{ .input_requests_json = requests }) catch |err| switch (err) {
+            // A cancelled turn reads as a dismissed question, as Esc on the
+            // terminal's box; the wait's end with no cancel is its deadline.
+            error.Cancelled => {
+                if (cancel_flag) |flag| if (flag.load(.acquire)) return null;
+                if (acpAwakeMillis() >= deadline_ms) return error.QuestionTimedOut;
+                return err;
+            },
+            else => return err,
+        };
+        return switch (try question_form.readReply(alloc, entries, reply)) {
+            .answered => |answers| answers,
+            .dismissed => null,
+        };
+    }
+};
+
+/// How long a question waits for the client's reply.
+/// `FX_TEST_QUESTION_LIMIT_MS` shortens it (down to 100 ms) for E2E tests.
+fn questionLimitMs() i64 {
+    const text = io_mod.getenv("FX_TEST_QUESTION_LIMIT_MS") orelse return question_form.answer_limit_ms;
+    const ms = std.fmt.parseInt(i64, text, 10) catch return question_form.answer_limit_ms;
+    return if (ms < 100) question_form.answer_limit_ms else ms;
 }
 
 const AcpElicitationResponderContext = struct {
@@ -3023,6 +3114,7 @@ pub fn handlePromptWithInputId(
         .permission_mode = captured_permission_mode,
         .permission_rules = session.permission_rules,
         .subagent_available = state.subagent_host != null,
+        .questions_answerable = questionsReachClient(state),
         .behind_toolbox = state.toolbox_behind.slice(),
     }, .{ .runner = if (comptime host_target.is_wasm) false else state.sandbox_policy != null });
     scope.tool_projection = &tool_projection;
@@ -3119,7 +3211,10 @@ pub fn handlePromptWithInputId(
     if (comptime !host_target.is_wasm) if (state.cfg.allowsAcpMcp()) if (session.mcp_host) |h| {
         const toolbox_arena = dynamic_tool_arena.allocator();
         agent_config.toolbox_mcp_servers = try h.catalog.serverNames(toolbox_arena);
-        agent_config.toolbox_mcp_tools = h.catalog.menuTools(toolbox_arena, agent_config.toolbox_mcp_servers, permissions.mcpRules(ctx.permissionMode(), session.permission_rules));
+        agent_config.toolbox_mcp_tools = .{
+            .reader = h.catalog.toolNamesReader(),
+            .rules = try types.dupePermissionRuleSet(toolbox_arena, permissions.mcpRules(ctx.permissionMode(), session.permission_rules)),
+        };
     };
     maybeStartAcpTitleTask(state, session, owned_prompt, recovery_checkpoint != null, ctx.observer);
     scope.complete_title_task = true;
@@ -3240,6 +3335,11 @@ fn maybeStartAcpTitleTask(
     if (comptime @import("builtin").is_test) return;
     if (comptime host_target.is_wasm) return;
     if (!state.session_titles or recovery) return;
+    // A prompt cancelled while its MCP tools loaded goes on only to end
+    // cancelled, and sends no model request
+    // (`tests/e2e/acp.test.ts` "ACP session/cancel ends a prompt as cancelled
+    // while it waits on an always-loaded server's tools/list that never answers").
+    if (session.cancel_flag.load(.seq_cst)) return;
     if (session.title_task != null) return;
     if (session.session_rt.agent.history.items.len != 0) return;
     const session_id = session.sink.id() orelse return;
@@ -3442,6 +3542,8 @@ pub fn runSubagentChild(
             .permission_mode = admission.permission_mode,
             .permission_rules = admission.rules,
             .subagent_available = true,
+            // Its questions go to its parent.
+            .questions_answerable = true,
             .behind_toolbox = state.toolbox_behind.slice(),
         },
         .{ .runner = if (comptime host_target.is_wasm) false else state.sandbox_policy != null },
@@ -3460,6 +3562,7 @@ pub fn runSubagentChild(
     };
     return subagent_agent_adapter.run(.{
         .toolbox_behind = child_projection.toolbox_builtins,
+        .mcp_tool_names = if (ctx.mcpHost()) |h| h.catalog.toolNamesReader() else null,
         .host = subagent_host,
         .tool_context = ctx.toolContextWithSignIn(subagent_sign_in, &.{}),
         .provider_set = state.cfg.provider_set,
@@ -4108,6 +4211,7 @@ fn agentRuntimeDeps(ctx: *AcpContext) agent_runtime.AgentRuntimeDeps {
         .context_enabled = ctx.state.context_enabled,
         .finalize_turn = finalizeTurn,
         .take_steering_boundary = takeSteeringBoundary,
+        .turn_handed_off = turnHandedOff,
         // The web core's host keeps its steering queue, so the core asks it
         // while a reply streams whether a steer should cut it short.
         .cooperative_transport_pulse = if (comptime host_target.is_wasm) .{ .ctx = @ptrCast(ctx), .run = pulseHostSteering } else null,
@@ -4165,6 +4269,7 @@ fn agentRuntimeDeps(ctx: *AcpContext) agent_runtime.AgentRuntimeDeps {
         .push_turn_failure_notice = pushTurnFailureNotice,
         .push_hook_notice = pushHookNotice,
         .push_context_notice = pushContextNotice,
+        .skill_description_notices = .trace,
         // The same path: once per session, as a notice where the client shows them.
         .push_session_notice = pushSessionNotice,
         .push_command_output_complete = pushCommandOutputComplete,
@@ -4202,6 +4307,11 @@ fn takeSteeringBoundary(
     kind: worker_runtime.SteeringBoundaryKind,
 ) !worker_runtime.SteeringBoundaryResult {
     const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
+    if (kind == .release) {
+        // As on native: the turn takes nothing here, and a user cancel stays.
+        server.releaseSteeringInterrupt(ctx.state);
+        return .none;
+    }
     const close_if_empty = kind == .finalizing;
     if (comptime host_target.is_wasm) {
         server.noteSteeringBoundary(ctx.state);
@@ -4211,7 +4321,11 @@ fn takeSteeringBoundary(
         if (host_steering == .open and host_steering.open.handoff) {
             // As on native: a handoff's interrupt is spent and the turn ends.
             server.noteHostSteeringHandoff(ctx.state);
-            if (kind != .cancelled) return .handoff;
+            if (kind != .cancelled) {
+                // The turn ends with its reply, so the interrupt stops none of its Stop hooks.
+                server.releaseSteeringInterrupt(ctx.state);
+                return .handoff;
+            }
             _ = server.takeSteeringInterrupt(ctx.state);
             return .interrupt;
         }
@@ -4219,7 +4333,7 @@ fn takeSteeringBoundary(
         // learns here or at a pulse: the cancel's journal mark goes before
         // the turn's end, as the native reader writes it.
         if (kind == .cancelled and host_steering == .closed and !ctx.closed_host_steering) {
-            if (ctx.state.active_session) |*session| server.markCancelling(session);
+            hearHostUserCancel(ctx.state);
         }
         const steered = kind == .cancelled and host_steering != .closed and
             server.takeSteeringInterrupt(ctx.state) != null;
@@ -4250,7 +4364,9 @@ fn takeSteeringBoundary(
         if (interrupt == .handoff) return .interrupt;
     } else if (kernel and server.steeringHandoffPending(ctx.state)) {
         // A steer that cannot join the turn runs next: the turn ends here, and
-        // its end hands back the steering it did not take.
+        // its end hands back the steering it did not take. The turn ends with
+        // its reply, so a steer's interrupt stops none of its Stop hooks.
+        server.releaseSteeringInterrupt(ctx.state);
         return .handoff;
     }
     // ACP keeps accepting steering until the turn has fully returned: a
@@ -4285,12 +4401,25 @@ fn takeSteeringBoundary(
 fn cancelOnHostSteeringClosed(ctx: *AcpContext) void {
     if (!ctx.saw_host_steering_open or ctx.closed_host_steering) return;
     const session = if (ctx.state.active_session) |*active| active else return;
-    // The cancel's journal mark goes first, so the turn's end comes after it,
-    // as the native reader writes it (`server.markCancelling`).
+    const already_cancelled = session.cancel_flag.load(.seq_cst);
+    hearHostUserCancel(ctx.state);
+    if (already_cancelled) return;
+    debug_trace.eventf("interrupt", "cancel_requested", .{}, "source=host_steering_closed", .{});
+}
+
+/// The web core reads no ACP message while a prompt runs, so it hears the
+/// user's cancel as closed host steering and does what the native reader's
+/// `server.handleCancel` does. The cancel's journal mark goes first, so the
+/// turn's end comes after it (`server.markCancelling`). The turn's steering
+/// learns that the user cancelled, so a handoff it noted earlier does not
+/// save the turn as a handoff (`sdk/tests/test-core-steering-tools.mjs`
+/// handoffThenCancel).
+fn hearHostUserCancel(state: *server.ServerState) void {
+    const session = if (state.active_session) |*active| active else return;
     server.markCancelling(session);
     session.turn_cancel.store(true, .seq_cst);
-    if (session.cancel_flag.swap(true, .seq_cst)) return;
-    debug_trace.eventf("interrupt", "cancel_requested", .{}, "source=host_steering_closed", .{});
+    session.cancel_flag.store(true, .seq_cst);
+    if (state.cfg.minimalKernel()) session.steering.cancelForUser(&session.cancel_flag);
 }
 
 /// The turn's model stream: on the web core, `WebModelStream` over `inner`.
@@ -4535,6 +4664,11 @@ fn availableModelCapabilities(
     );
 }
 
+fn turnHandedOff(raw_ctx: *anyopaque, _: u64) bool {
+    const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
+    return server.steeringHandoffPending(ctx.state);
+}
+
 fn finalizeTurn(raw_ctx: *anyopaque, turn_id: u64, outcome: types.TurnPresentationOutcome, disposition: ?types.ProviderCompletionDisposition) !void {
     std.debug.assert(turn_id != 0);
     const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
@@ -4615,12 +4749,16 @@ fn appendStaticContext(raw_ctx: *anyopaque, arena: Allocator, messages: *std.Arr
 
 fn snapshotMcpDefinition(raw_ctx: *anyopaque, arena: Allocator, name: []const u8, known: tool_mcp_runtime.Binding) !tool_mcp_runtime.DefinitionSnapshot {
     const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
-    return tool_runtime.snapshotMcpDefinition(try ctx.toolContext(arena), arena, name, known);
+    var copy = std.heap.ArenaAllocator.init(ctx.alloc);
+    defer copy.deinit();
+    return tool_runtime.snapshotMcpDefinition(try ctx.toolContext(copy.allocator()), arena, name, known);
 }
 
 fn resolveUnselectedMcpTool(raw_ctx: *anyopaque, arena: Allocator, name: []const u8) !?tool_mcp_runtime.SelectedTool {
     const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
-    return tool_runtime.resolveUnselectedMcpTool(try ctx.toolContext(arena), arena, name);
+    var copy = std.heap.ArenaAllocator.init(ctx.alloc);
+    defer copy.deinit();
+    return tool_runtime.resolveUnselectedMcpTool(try ctx.toolContext(copy.allocator()), arena, name);
 }
 
 fn validateToolCallTexts(raw_ctx: *anyopaque, arena: Allocator, call: ToolCall) !agent_runtime.ToolCallValidationTexts {
@@ -4631,12 +4769,16 @@ fn validateToolCallTexts(raw_ctx: *anyopaque, arena: Allocator, call: ToolCall) 
             return .{ .result = .{ .failure = reason } };
         }
     }
-    return tool_runtime.validateToolCallTexts(try ctx.toolContext(arena), arena, call);
+    var copy = std.heap.ArenaAllocator.init(ctx.alloc);
+    defer copy.deinit();
+    return tool_runtime.validateToolCallTexts(try ctx.toolContext(copy.allocator()), arena, call);
 }
 
 fn checkToolAvailability(raw_ctx: *anyopaque, arena: Allocator, call: ToolCall) !?[]const u8 {
     const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
-    return tool_runtime.checkToolAvailability(try ctx.toolContext(arena), arena, call);
+    var copy = std.heap.ArenaAllocator.init(ctx.alloc);
+    defer copy.deinit();
+    return tool_runtime.checkToolAvailability(try ctx.toolContext(copy.allocator()), arena, call);
 }
 
 fn grantsForAdmission(
@@ -4653,9 +4795,12 @@ fn grantsForAdmission(
 
 fn requestPreparedFileMutationPermissionOutcomeForRuntime(raw_ctx: *anyopaque, arena: Allocator, call: ToolCall, prepared: *tool_admission.PreparedFileMutationCall, review_turn: permission_auto_classifier.ReviewTurnContext, permission_mode: PermissionMode, local_grants: []const PermissionGrant, live_authority: ?agent_runtime.LiveToolAuthority, advertised_dynamic_tool_names: []const []const u8) !command_admission.PermissionOutcome {
     const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
-    var tool_ctx = tool_runtime.withAdvertisedDynamicToolNames(try ctx.toolContext(arena), advertised_dynamic_tool_names);
+    // The outcome holds nothing of the sign-in or approvals, so the copies end with the check.
+    var copy = std.heap.ArenaAllocator.init(ctx.alloc);
+    defer copy.deinit();
+    var tool_ctx = tool_runtime.withAdvertisedDynamicToolNames(try ctx.toolContext(copy.allocator()), advertised_dynamic_tool_names);
     tool_ctx.permission_review_turn = review_turn;
-    const merged_grants = try grantsForAdmission(arena, local_grants, tool_ctx.permission_grants, live_authority);
+    const merged_grants = try grantsForAdmission(copy.allocator(), local_grants, tool_ctx.permission_grants, live_authority);
     const admission = tool_ctx.admissionInputWithLiveAuthority(live_authority);
     return tool_admission.requestPreparedFileMutationPermissionOutcome(
         admission,
@@ -4669,8 +4814,11 @@ fn requestPreparedFileMutationPermissionOutcomeForRuntime(raw_ctx: *anyopaque, a
 
 fn requestToolPermissionOutcome(raw_ctx: *anyopaque, arena: Allocator, call: ToolCall, permission_mode: PermissionMode, local_grants: []const PermissionGrant, advertised_dynamic_tool_names: []const []const u8) !command_admission.PermissionOutcome {
     const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
-    const tool_ctx = tool_runtime.withAdvertisedDynamicToolNames(try ctx.toolContext(arena), advertised_dynamic_tool_names);
-    const merged_grants = try tool_admission.appendGrants(arena, local_grants, tool_ctx.permission_grants);
+    // The outcome holds nothing of the sign-in or approvals, so the copies end with the check.
+    var copy = std.heap.ArenaAllocator.init(ctx.alloc);
+    defer copy.deinit();
+    const tool_ctx = tool_runtime.withAdvertisedDynamicToolNames(try ctx.toolContext(copy.allocator()), advertised_dynamic_tool_names);
+    const merged_grants = try tool_admission.appendGrants(copy.allocator(), local_grants, tool_ctx.permission_grants);
     return tool_admission.requestPermissionOutcome(
         tool_ctx.admissionInput(),
         arena,
@@ -4682,10 +4830,13 @@ fn requestToolPermissionOutcome(raw_ctx: *anyopaque, arena: Allocator, call: Too
 
 fn requestToolPermissionOutcomeWithRequest(raw_ctx: *anyopaque, arena: Allocator, call: ToolCall, review_turn: permission_auto_classifier.ReviewTurnContext, permission_mode: PermissionMode, local_grants: []const PermissionGrant, live_authority: ?agent_runtime.LiveToolAuthority, revalidation: ?agent_runtime.LivePermissionRevalidation, advertised_dynamic_tool_names: []const []const u8, mcp_review_schema_json: ?[]const u8) !command_admission.PermissionOutcome {
     const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
-    var tool_ctx = tool_runtime.withAdvertisedDynamicToolNames(try ctx.toolContext(arena), advertised_dynamic_tool_names);
+    // The outcome holds nothing of the sign-in or approvals, so the copies end with the check.
+    var copy = std.heap.ArenaAllocator.init(ctx.alloc);
+    defer copy.deinit();
+    var tool_ctx = tool_runtime.withAdvertisedDynamicToolNames(try ctx.toolContext(copy.allocator()), advertised_dynamic_tool_names);
     tool_ctx.permission_review_turn = review_turn;
     tool_ctx.mcp_review_schema_json = mcp_review_schema_json;
-    const merged_grants = try grantsForAdmission(arena, local_grants, tool_ctx.permission_grants, live_authority);
+    const merged_grants = try grantsForAdmission(copy.allocator(), local_grants, tool_ctx.permission_grants, live_authority);
     const admission = tool_ctx.admissionInputWithLiveAuthority(live_authority);
     return if (revalidation) |request| switch (request) {
         .action => |action| tool_admission.revalidateLiveActionPermissionOutcome(
@@ -4708,8 +4859,10 @@ fn requestToolPermissionOutcomeWithRequest(raw_ctx: *anyopaque, arena: Allocator
 
 fn instructionReadAllowed(raw_ctx: *anyopaque, arena: Allocator, path: []const u8, permission_mode: PermissionMode, local_grants: []const PermissionGrant, live_authority: ?agent_runtime.LiveToolAuthority) !bool {
     const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
-    const tool_ctx = try ctx.toolContext(arena);
-    const merged_grants = try grantsForAdmission(arena, local_grants, tool_ctx.permission_grants, live_authority);
+    var copy = std.heap.ArenaAllocator.init(ctx.alloc);
+    defer copy.deinit();
+    const tool_ctx = try ctx.toolContext(copy.allocator());
+    const merged_grants = try grantsForAdmission(copy.allocator(), local_grants, tool_ctx.permission_grants, live_authority);
     return tool_admission.instructionReadAllowed(tool_ctx.admissionInputWithLiveAuthority(live_authority), arena, path, permission_mode, merged_grants);
 }
 
@@ -4844,7 +4997,7 @@ fn openMcpCall(raw: *anyopaque, arena: Allocator, opening: mcp_call_capability.O
     // No turn's cancel, observer, or progress applies to the call.
     tc.cancel_flag = null;
     tc.observer = null;
-    tc.on_mcp_progress = null;
+    tc.mcp_progress = null;
     return tool_runtime.openBridgeRequest(arena, .{ .ctx = tc, .prompt_later = true }, opening);
 }
 
@@ -5043,8 +5196,10 @@ fn describeToolActionDenied(raw_ctx: *anyopaque, arena: Allocator, call: ToolCal
 
 fn mcpPermissionForCall(raw_ctx: *anyopaque, arena: Allocator, call: ToolCall, advertised_dynamic_tool_names: []const []const u8) !?types.McpPermission {
     const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
+    var copy = std.heap.ArenaAllocator.init(ctx.alloc);
+    defer copy.deinit();
     const tool_ctx = tool_runtime.withAdvertisedDynamicToolNames(
-        try ctx.toolContext(arena),
+        try ctx.toolContext(copy.allocator()),
         advertised_dynamic_tool_names,
     );
     return tool_admission.mcpPermissionForCall(tool_ctx.admissionInput(), arena, call);
@@ -5052,8 +5207,10 @@ fn mcpPermissionForCall(raw_ctx: *anyopaque, arena: Allocator, call: ToolCall, a
 
 fn permissionTargetForCall(raw_ctx: *anyopaque, arena: Allocator, call: ToolCall, advertised_dynamic_tool_names: []const []const u8) ![]const u8 {
     const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
+    var copy = std.heap.ArenaAllocator.init(ctx.alloc);
+    defer copy.deinit();
     const tool_ctx = tool_runtime.withAdvertisedDynamicToolNames(
-        try ctx.toolContext(arena),
+        try ctx.toolContext(copy.allocator()),
         advertised_dynamic_tool_names,
     );
     return tool_admission.permissionTargetForCall(tool_ctx.admissionInput(), arena, call);
@@ -5093,15 +5250,15 @@ fn executeToolCall(
     defer elicitation_responder.deinit();
     // WASM runs no MCP servers (allow_acp_mcp is false) and no remote setup (A4), so nothing asks it.
     if (comptime !host_target.is_wasm) tool_ctx.mcp_input_responder = elicitation_responder.responder();
+    var question_asker: AcpQuestionAsker = .{ .responder = &elicitation_responder };
+    if (questionsReachClient(ctx.state)) tool_ctx.question_asker = .{ .ctx = @ptrCast(&question_asker), .ask = AcpQuestionAsker.ask };
     tool_ctx.root_user_intent_context = request.root_user_intent_context;
     tool_ctx.root_user_messages = request.root_user_messages;
     tool_ctx.root_user_evidence_complete = request.root_user_evidence_complete;
     var progress_ctx = AcpWebSearchProgressContext{ .ctx = ctx, .tool_call_id = acp_id };
     var fetch_progress_ctx = AcpWebFetchProgressContext{ .ctx = ctx, .tool_call_id = acp_id };
-    tool_ctx.web_search_progress_ctx = @ptrCast(&progress_ctx);
-    tool_ctx.on_web_search_progress = onWebSearchProgress;
-    tool_ctx.web_fetch_progress_ctx = @ptrCast(&fetch_progress_ctx);
-    tool_ctx.on_web_fetch_progress = onWebFetchProgress;
+    tool_ctx.web_search_progress = .{ .context = @ptrCast(&progress_ctx), .on_progress = onWebSearchProgress };
+    tool_ctx.web_fetch_progress = .{ .context = @ptrCast(&fetch_progress_ctx), .on_progress = onWebFetchProgress };
     var execution_request = request;
     execution_request.session_grants = try grantsForAdmission(
         tool_sign_in.allocator(),
@@ -5136,10 +5293,12 @@ fn sendAuthorizedToolCallError(
     ctx: *AcpContext,
     _: agent_runtime.ToolExecutionRequest,
     acp_id: []const u8,
-    _: anyerror,
+    err: anyerror,
     err_text: []const u8,
 ) void {
-    ctx.sendToolCallError(acp_id, err_text) catch {};
+    ctx.sendToolCallFinal(acp_id, if (err == error.Cancelled) .cancelled else .failed, err_text, null) catch |send_err| {
+        debug_trace.logf("acp", "tool error update not sent call_id={s} err={s}", .{ acp_id, @errorName(send_err) });
+    };
 }
 
 fn completeAuthorizedToolCallTransport(
@@ -5179,37 +5338,32 @@ fn completeToolCallTransport(
     result: ToolExecutionResult,
 ) ToolExecutionResult {
     keepToolResult(ctx, call, result);
+    if (result.status != .failure and file_mutation_contract.isToolName(call.name) and
+        result.committed_file_handoff != null)
+    {
+        // The output lives as long as the result, so the publisher makes
+        // its preview (`publishDeferredToolCompletion`).
+        var deferred = result;
+        deferred.deferred_tool_completion = .{
+            .transport_id = acp_id,
+            .content_text = result.model_output,
+            .command_result_json = result.command_result_json,
+        };
+        return deferred;
+    }
     const shell_text = tool_call_presentation.shellUpdateContentText(
         ctx.alloc,
         call.name,
         result.display_output orelse result.model_output,
     ) catch null;
     defer if (shell_text) |text| ctx.alloc.free(text);
-    const output_text = shell_text orelse toolUpdateContentText(result);
-    if (result.status == .failure) {
-        ctx.sendToolCallErrorWithCommandResult(
-            acp_id,
-            output_text,
-            result.command_result_json,
-        ) catch {};
-        return result;
-    }
-    if (file_mutation_contract.isToolName(call.name) and
-        result.committed_file_handoff != null)
-    {
-        var deferred = result;
-        deferred.deferred_tool_completion = .{
-            .transport_id = acp_id,
-            .content_text = output_text,
-            .command_result_json = result.command_result_json,
-        };
-        return deferred;
-    }
-    ctx.sendToolCallCompletedWithCommandResult(
-        acp_id,
-        output_text,
-        result.command_result_json,
-    ) catch {};
+    const sent = if (shell_text) |text|
+        ctx.sendToolCallFinal(acp_id, if (result.status == .failure) .failed else .completed, text, result.command_result_json)
+    else
+        ctx.sendToolCallOutcome(acp_id, result.status == .failure, toolUpdateOutput(result), result.command_result_json);
+    // A card whose final update was not sent is closed when the turn ends
+    // (`AcpContext.finishOpenToolCalls`).
+    sent catch {};
     return result;
 }
 
@@ -5225,8 +5379,9 @@ fn publishDeferredToolCompletion(
     completion: agent_runtime.DeferredToolCompletion,
 ) agent_runtime.TransportPublicationOutcome {
     const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
-    ctx.sendToolCallCompletedWithCommandResult(
+    ctx.sendToolCallOutcome(
         completion.transport_id,
+        false,
         completion.content_text,
         completion.command_result_json,
     ) catch |err| {
@@ -5289,38 +5444,17 @@ fn writeWebFetchProgressUpdate(alloc: Allocator, writer: *std.Io.Writer, tool_ca
 /// `text` as a label of at most `max_width` columns, as
 /// `text_utils.clippedLabel` clips one, in the Markdown that `stripAnsiAlloc`
 /// makes. The columns count only the text it shows: escapes and the brackets
-/// and target of a link do not take any. A text too wide is cut after the last
-/// character that fits in `max_width - 3` columns, outside every escape, and
-/// then stripped, so a link that the cut leaves open closes with its target,
-/// and fx's "..." comes after it. A link that would open just after the cut
-/// never opens. The caller owns the result.
+/// and target of a link do not take any. A text too wide is cut by
+/// `display_width.cutPrefixIgnoringAnsi` to `max_width - 3` columns and then
+/// stripped, so a link that the cut leaves open closes with its target, and
+/// fx's "..." comes after it. A link that would open just after the cut never
+/// opens. The caller owns the result.
 fn progressLabelAlloc(alloc: Allocator, text: []const u8, max_width: usize) ![]u8 {
     const fits = display_width.fitsWidthIgnoringAnsi(text, max_width);
-    const kept = if (fits) text else text[0..shownPrefixEnd(text, max_width -| 3)];
+    const kept = if (fits) text else display_width.cutPrefixIgnoringAnsi(text, max_width -| 3);
     const plain = try stripAnsiAlloc(alloc, kept);
     defer if (plain.ptr != kept.ptr) alloc.free(plain);
     return alloc.print("{s}{s}", .{ plain, if (fits) "" else "..." });
-}
-
-/// Where the longest prefix of `text` ends whose shown characters fit in
-/// `max_width` columns, just after its last character: an escape after it
-/// is left out.
-fn shownPrefixEnd(text: []const u8, max_width: usize) usize {
-    var width: usize = 0;
-    var index: usize = 0;
-    var end: usize = 0;
-    while (index < text.len) {
-        if (text[index] == 0x1b) {
-            index = display_width.ansiSequenceEnd(text, index);
-            continue;
-        }
-        const unit = display_width.displayUnitAt(text, index);
-        if (unit.cell_width > max_width - width) break;
-        width += unit.cell_width;
-        index += unit.byte_len;
-        end = index;
-    }
-    return end;
 }
 
 fn recordToolCallRejected(
@@ -5330,6 +5464,7 @@ fn recordToolCallRejected(
     model_output: []const u8,
     display_output: ?[]const u8,
     command_result_json: ?[]const u8,
+    _: debug_trace.TraceContext,
 ) !void {
     const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
     // A card gets one final update. A call named like a provider search is
@@ -5340,15 +5475,9 @@ fn recordToolCallRejected(
         if (ctx.finalUpdateSent(provisional_id)) return;
     }
     const acp_id = try pendingToolCallId(ctx, arena, call);
-    ctx.sendToolCallErrorWithCommandResult(
-        acp_id,
-        toolUpdateContentText(.{
-            .status = .failure,
-            .model_output = model_output,
-            .display_output = display_output,
-        }),
-        command_result_json,
-    ) catch {};
+    // A card whose final update was not sent is closed when the turn ends
+    // (`AcpContext.finishOpenToolCalls`).
+    ctx.sendToolCallOutcome(acp_id, true, display_output orelse model_output, command_result_json) catch {};
 }
 
 fn recordToolCallFailed(
@@ -5358,25 +5487,19 @@ fn recordToolCallFailed(
     model_output: []const u8,
     display_output: ?[]const u8,
     command_result_json: ?[]const u8,
+    _: debug_trace.TraceContext,
 ) !void {
     const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
     const acp_id = try pendingToolCallId(ctx, arena, call);
-    ctx.sendToolCallErrorWithCommandResult(
-        acp_id,
-        toolUpdateContentText(.{
-            .status = .failure,
-            .model_output = model_output,
-            .display_output = display_output,
-        }),
-        command_result_json,
-    ) catch {};
+    // A card whose final update was not sent is closed when the turn ends
+    // (`AcpContext.finishOpenToolCalls`).
+    ctx.sendToolCallOutcome(acp_id, true, display_output orelse model_output, command_result_json) catch {};
 }
 
-fn toolUpdateContentText(result: ToolExecutionResult) []const u8 {
-    return tool_call_presentation.toolUpdateContentText(
-        result.status == .failure,
-        if (result.status == .failure) (result.display_output orelse result.model_output) else result.model_output,
-    );
+/// The output whose preview a finished call's tool_call_update shows: a
+/// failure's display output when it has one.
+fn toolUpdateOutput(result: ToolExecutionResult) []const u8 {
+    return if (result.status == .failure) (result.display_output orelse result.model_output) else result.model_output;
 }
 
 fn propagateHistoryTurn(raw_ctx: *anyopaque, turn: HistoryTurn) !void {
@@ -5588,7 +5711,9 @@ const AcpUnansweredApprovalCheck = struct {
 
     fn check(raw: *anyopaque, arena: Allocator, agent: []const u8, call: ToolCall) anyerror!?[]const u8 {
         const self: *AcpUnansweredApprovalCheck = @ptrCast(@alignCast(raw));
-        var tool_ctx = try self.ctx.toolContext(arena);
+        var copy = std.heap.ArenaAllocator.init(self.ctx.alloc);
+        defer copy.deinit();
+        var tool_ctx = try self.ctx.toolContext(copy.allocator());
         tool_ctx.session_grants = tool_ctx.permission_grants;
         tool_ctx.advertised_dynamic_tool_names = self.advertised_dynamic_tool_names;
         tool_ctx.root_user_intent_context = self.root_user_intent_context;
@@ -6110,6 +6235,8 @@ fn pushToolLifecycle(raw_ctx: *anyopaque, event: types.ToolLifecycleEvent) !void
                 .arguments_json = started.arguments_json orelse "{}",
                 .argument_integrity = started.argument_integrity,
                 .resolved_display_target = started.resolved_display_target,
+                .toolbox_entry = started.toolbox_entry,
+                .mcp_server_hint = started.mcp_server_hint,
             });
         },
         .terminal => |terminal| {
@@ -6326,6 +6453,15 @@ fn onCommandOutputChunk(raw_ctx: *anyopaque, lifecycle_id: ?types.ToolLifecycleI
     const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
     const id = lifecycle_id orelse return;
     try ctx.sendCommandOutput(id.call_id, stream, chunk);
+}
+
+/// A command's status line (`fx session status`), from a bridge task, on its
+/// shell call's card. The bridge cleaned the text.
+fn onCommandStatus(raw_ctx: *anyopaque, lifecycle_id: types.ToolLifecycleId, text: []const u8) void {
+    const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
+    ctx.sendCommandStatus(lifecycle_id.call_id, text) catch |err| {
+        debug_trace.logf("acp", "command status not sent err={s} dropped=status bytes={d}", .{ @errorName(err), text.len });
+    };
 }
 
 fn onMcpProgress(raw_ctx: *anyopaque, lifecycle_id: types.ToolLifecycleId, text: []const u8) void {
@@ -7044,6 +7180,53 @@ test "a libfx steer waits for a step's tool call and cuts the step short once Wo
     }
 }
 
+// From #6580's deep review (FXC-4793): the end of a step's tools phase asked a libfx turn to stop for the handoff
+// that waited, and the boundary that handed the turn off kept that cancel, so it stopped the Stop hooks after it.
+test "a libfx boundary that hands the turn off spends the cancel the tools phase's end asked for" {
+    for ([_]worker_runtime.SteeringBoundaryKind{ .model, .finalizing }) |kind| {
+        errdefer std.debug.print("boundary: {s}\n", .{@tagName(kind)});
+        var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena_state.deinit();
+        const alloc = arena_state.allocator();
+        var state = try initTestAcpState(alloc, "/tmp/workspace", .ask);
+        defer state.deinit();
+        state.writer = jsonrpc.Writer.initCallback(null, discardFrameForTest);
+        state.cfg.minimal_kernel = true;
+        const session = &state.active_session.?;
+        session.steering.open(alloc);
+        var ctx = AcpContext{ .alloc = alloc, .state = &state, .session_id = "session_1" };
+        try pushEvent(@ptrCast(&ctx), .{ .turn_phase_update = .{ .turn_id = 1, .step_id = 1, .phase = .running } });
+        try std.testing.expect(!session.steering.requestHandoff(&session.cancel_flag));
+        try pushEvent(@ptrCast(&ctx), .{ .turn_phase_update = .{ .turn_id = 1, .step_id = 1, .phase = .working } });
+        try std.testing.expect(session.cancel_flag.load(.seq_cst));
+
+        try std.testing.expectEqual(worker_runtime.SteeringBoundaryResult.handoff, try takeSteeringBoundary(@ptrCast(&ctx), alloc, 1, kind));
+        try std.testing.expect(!session.cancel_flag.load(.seq_cst));
+        try std.testing.expect(session.steering.handoffPending());
+    }
+}
+
+// The person's cancel still ends the turn: a handoff boundary leaves it.
+test "a libfx boundary that hands the turn off keeps the person's cancel" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const alloc = arena_state.allocator();
+    var state = try initTestAcpState(alloc, "/tmp/workspace", .ask);
+    defer state.deinit();
+    state.writer = jsonrpc.Writer.initCallback(null, discardFrameForTest);
+    state.cfg.minimal_kernel = true;
+    const session = &state.active_session.?;
+    session.steering.open(alloc);
+    var ctx = AcpContext{ .alloc = alloc, .state = &state, .session_id = "session_1" };
+    try pushEvent(@ptrCast(&ctx), .{ .turn_phase_update = .{ .turn_id = 1, .step_id = 1, .phase = .running } });
+    _ = session.steering.requestHandoff(&session.cancel_flag);
+    try pushEvent(@ptrCast(&ctx), .{ .turn_phase_update = .{ .turn_id = 1, .step_id = 1, .phase = .working } });
+    session.steering.cancelForUser(&session.cancel_flag);
+
+    _ = try takeSteeringBoundary(@ptrCast(&ctx), alloc, 1, .model);
+    try std.testing.expect(session.cancel_flag.load(.seq_cst));
+}
+
 test "FXC-2427: an MCP identity lookup that runs out of memory fails the pending tool card" {
     var fixture: fake_server.Fixture = undefined;
     try fixture.init();
@@ -7164,7 +7347,7 @@ test "FXC-2427: recordToolCallFailed passes OutOfMemory up when its card cannot 
     var ctx = AcpContext{ .alloc = alloc, .state = &state, .session_id = "session_1" };
     defer ctx.deinitPublishedToolCalls();
     const call: ToolCall = .{ .id = "call_1", .name = "read_file", .arguments_json = "{\"path\":\"a.txt\"}" };
-    try std.testing.expectError(error.OutOfMemory, recordToolCallFailed(&ctx, failing.allocator(), call, "failed", null, null));
+    try std.testing.expectError(error.OutOfMemory, recordToolCallFailed(&ctx, failing.allocator(), call, "failed", null, null, .{}));
 }
 
 test "FXC-2427: recordToolCallRejected passes OutOfMemory up when its card cannot be announced" {
@@ -7180,7 +7363,7 @@ test "FXC-2427: recordToolCallRejected passes OutOfMemory up when its card canno
     var ctx = AcpContext{ .alloc = alloc, .state = &state, .session_id = "session_1" };
     defer ctx.deinitPublishedToolCalls();
     const call: ToolCall = .{ .id = "call_1", .name = "read_file", .arguments_json = "{\"path\":\"a.txt\"}" };
-    try std.testing.expectError(error.OutOfMemory, recordToolCallRejected(&ctx, failing.allocator(), call, "refused", null, null));
+    try std.testing.expectError(error.OutOfMemory, recordToolCallRejected(&ctx, failing.allocator(), call, "refused", null, null, .{}));
 }
 
 test "FXC-2427: executeToolCall passes OutOfMemory up when its card cannot be announced" {
@@ -7769,17 +7952,13 @@ test "ACP tool notifications preserve UTF-8 for clipped and unsafe output" {
     model_output[200] = 0xa9;
     model_output[201] = 'z';
 
-    const preview = toolUpdateContentText(.{
-        .status = .failure,
-        .model_output = model_output[0..],
-    });
+    const preview = try tool_call_presentation.toolUpdateContentText(alloc, true, model_output[0..]);
+    defer alloc.free(preview);
     try std.testing.expectEqual(@as(usize, 199), preview.len);
     try std.testing.expect(std.unicode.utf8ValidateSlice(preview));
 
-    const unsafe_preview = toolUpdateContentText(.{
-        .status = .success,
-        .model_output = "command output: \xff",
-    });
+    const unsafe_preview = try tool_call_presentation.toolUpdateContentText(alloc, false, "command output: \xff");
+    defer alloc.free(unsafe_preview);
     try std.testing.expectEqualStrings(
         "binary or non-utf8 tool output omitted",
         unsafe_preview,
@@ -7975,6 +8154,39 @@ test "ACP web progress labels count only the text a link shows and close a link 
             .name = "an address with a link that the clip cuts",
             .progress = .{ .fetch = .{ .fetching = link ++ text_utils.repeat("p", 100) ++ close } },
             .shown = "Fetching [" ++ text_utils.repeat("p", 93) ++ target ++ "...",
+        },
+        .{
+            .name = "an address being converted, with a link that the clip cuts",
+            .progress = .{ .fetch = .{ .converting = link ++ text_utils.repeat("p", 100) ++ close } },
+            .shown = "Converting [" ++ text_utils.repeat("p", 93) ++ target ++ "...",
+        },
+        // From #6259's deep review (FXC-4609): a zero-width mark right after
+        // the escapes at the clip took no columns, so the cut kept it and the
+        // escapes before it, and a link opened for text the clip drops.
+        .{
+            .name = "a link that would open just after the clip, before a zero-width space",
+            .progress = .{ .search = .{ .query_started = text_utils.repeat("q", 117) ++ link ++ "\u{200b}docs" ++ close } },
+            .shown = "Searching " ++ text_utils.repeat("q", 117) ++ "...",
+        },
+        .{
+            .name = "a link that would open just after the clip, before a combining accent",
+            .progress = .{ .search = .{ .query_started = text_utils.repeat("q", 117) ++ link ++ "\u{0301}docs" ++ close } },
+            .shown = "Searching " ++ text_utils.repeat("q", 117) ++ "...",
+        },
+        .{
+            .name = "a link that would open just after the clip, before a newline",
+            .progress = .{ .search = .{ .query_started = text_utils.repeat("q", 117) ++ link ++ "\ndocs" ++ close } },
+            .shown = "Searching " ++ text_utils.repeat("q", 117) ++ "...",
+        },
+        .{
+            .name = "a link that would open one column before the clip, on a zero-width space and a wide character",
+            .progress = .{ .search = .{ .query_started = text_utils.repeat("q", 116) ++ link ++ "\u{200b}\u{754c}docs" ++ close } },
+            .shown = "Searching " ++ text_utils.repeat("q", 116) ++ "...",
+        },
+        .{
+            .name = "a style that would open just after the clip, before a combining accent",
+            .progress = .{ .search = .{ .query_started = text_utils.repeat("q", 117) ++ "\x1b[1m\u{0301}bold\x1b[0m" } },
+            .shown = "Searching " ++ text_utils.repeat("q", 117) ++ "...",
         },
     }) |case| {
         errdefer std.debug.print("{s}\n", .{case.name});
@@ -8897,10 +9109,11 @@ test "ACP tool updates preserve typed permission failures without truncation" {
     const payload = try tool_result_errors.toolPermissionDeniedJson(alloc, "run_command", .permission_required);
     defer alloc.free(payload);
 
-    const output_text = toolUpdateContentText(.{
+    const output_text = try tool_call_presentation.toolUpdateContentText(alloc, true, toolUpdateOutput(.{
         .status = .failure,
         .model_output = payload,
-    });
+    }));
+    defer alloc.free(output_text);
 
     try std.testing.expectEqualStrings(payload, output_text);
     var parsed = try std.json.parseFromSlice(std.json.Value, alloc, output_text, .{});
@@ -9889,13 +10102,13 @@ test "ACP rejection of a finished provider search sends no second card or update
         .id = "streamed_search",
         .name = "exa_search",
         .arguments_json = "{}",
-    }, "Unsupported tool: exa_search", null, null);
+    }, "Unsupported tool: exa_search", null, null, .{});
     try recordToolCallRejected(&ctx, alloc, .{
         .id = "final_search",
         .provisional_id = "streamed_search",
         .name = "exa_search",
         .arguments_json = "{}",
-    }, "Unsupported tool: exa_search", null, null);
+    }, "Unsupported tool: exa_search", null, null, .{});
     try capture.sync(io_mod.getIo());
 
     var captured_file = try tmp.dir.openFile(io_mod.getIo(), "acp-rejected-search.jsonl", .{});
@@ -9940,6 +10153,7 @@ test "ACP finishes each open tool-call card once when a turn is cancelled" {
             .arguments_json = "{\"path\":\"README.md\"}",
         } });
     }
+    _ = try ctx.sendToolCallPending(alloc, .{ .id = "list", .name = "toolbox", .arguments_json = "{\"search\":\"\",\"server\":\"slack\"}" });
     try ctx.sendToolCallCompletedWithCommandResult("ran", "read", null);
     ctx.finishOpenToolCalls("Cancelled");
     ctx.finishOpenToolCalls("Cancelled");
@@ -9949,7 +10163,7 @@ test "ACP finishes each open tool-call card once when a turn is cancelled" {
     defer captured_file.close(io_mod.getIo());
     const captured = try io_mod.readFileToEnd(alloc, &captured_file, 64 * 1024);
     var lines = std.mem.splitScalar(u8, captured, '\n');
-    var finals: [2]usize = .{ 0, 0 };
+    var finals: [3]usize = .{ 0, 0, 0 };
     while (lines.next()) |line| {
         if (line.len == 0) continue;
         const parsed = try std.json.parseFromSlice(std.json.Value, alloc, line, .{});
@@ -9959,6 +10173,10 @@ test "ACP finishes each open tool-call card once when a turn is cancelled" {
         if (std.mem.eql(u8, update.get("toolCallId").?.string, "ran")) {
             try std.testing.expectEqualStrings("completed", status);
             finals[0] += 1;
+        } else if (std.mem.eql(u8, update.get("toolCallId").?.string, "list")) {
+            try std.testing.expectEqualStrings("failed", status);
+            try std.testing.expectEqualStrings("Cancelled listing Slack tools", (update.get("title") orelse return error.MissingTitle).string);
+            finals[2] += 1;
         } else {
             try std.testing.expectEqualStrings("failed", status);
             try std.testing.expectEqualStrings(
@@ -9968,7 +10186,7 @@ test "ACP finishes each open tool-call card once when a turn is cancelled" {
             finals[1] += 1;
         }
     }
-    try std.testing.expectEqual([2]usize{ 1, 1 }, finals);
+    try std.testing.expectEqual([3]usize{ 1, 1, 1 }, finals);
 }
 
 test "ACP propagateGrant stores deduped runtime session grants" {
@@ -10463,6 +10681,41 @@ test "ACP registry callbacks preserve snapshot bytes before transient context" {
     try std.testing.expectEqualStrings("", ctx.modelVisibleProjectContext());
     try std.testing.expect(!(try ctx.toolContext(arena)).context_enabled);
     try std.testing.expect(!agentRuntimeDeps(&ctx).context_enabled);
+}
+
+fn turnBytesOfToolCallbacks(ctx: *AcpContext, call: ToolCall, instructions: []const u8) !usize {
+    var turn = testing_allocator.TurnArena.init();
+    defer turn.deinit();
+    const arena = turn.allocator();
+    _ = try validateToolCallTexts(ctx, arena, call);
+    _ = try checkToolAvailability(ctx, arena, call);
+    _ = try mcpPermissionForCall(ctx, arena, call, &.{});
+    _ = try permissionTargetForCall(ctx, arena, call, &.{});
+    _ = try requestToolPermissionOutcome(ctx, arena, call, .yolo, &.{}, &.{});
+    _ = try instructionReadAllowed(ctx, arena, instructions, .yolo, &.{}, null);
+    return turn.requested_bytes;
+}
+
+test "ACP tool callbacks keep results but not permission snapshots in the turn arena" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "AGENTS.md", .data = "rules" });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "a.txt", .data = "a" });
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(workspace);
+    const instructions = try std.Io.Dir.path.join(alloc, &.{ workspace, "AGENTS.md" });
+    defer alloc.free(instructions);
+    var state = try initTestAcpState(alloc, workspace, .yolo);
+    defer state.deinit();
+    var ctx = AcpContext{ .alloc = alloc, .state = &state, .session_id = state.active_session.?.session_id };
+    const call: ToolCall = .{ .id = "read", .name = "read_file", .arguments_json = "{\"path\":\"a.txt\"}" };
+    const plain = try turnBytesOfToolCallbacks(&ctx, call, instructions);
+    for (0..8) |index| {
+        var target: [32]u8 = undefined;
+        try state.active_session.?.retainGrant(alloc, "bash", try std.mem.print(&target, "unrelated command {d}", .{index}), 0);
+    }
+    try std.testing.expectEqual(plain, try turnBytesOfToolCallbacks(&ctx, call, instructions));
 }
 
 test "a prompt's own context follows the session's permission mode, and a captured mode wins" {

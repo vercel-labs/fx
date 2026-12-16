@@ -312,12 +312,12 @@ describe.skipIf(SKIP_TMUX)("tui: fresh-session commands", () => {
 
         for (const command of ["/clear", "/reset", "/new"]) {
           await session.sendText("/allowlist");
-          await session.waitForText("* allowlist: effective", 5_000);
+          await session.waitForText("» allowlist: effective", 5_000);
           await session.sendText(command);
           const pane = await session.waitForPane(
             (value) =>
               value.includes(banner) &&
-              !value.includes("* allowlist:") &&
+              !value.includes("» allowlist:") &&
               hasEmptyComposer(value),
             5_000,
           );
@@ -375,20 +375,20 @@ describe.skipIf(SKIP_TMUX)("tui: fresh-session commands", () => {
           await session.waitForComposer(5_000);
         }
         const before = await session.captureFullScrollback();
-        const lastNotice = before.slice(before.lastIndexOf("* allowlist:"));
-        expect(lastNotice).toContain("* allowlist: effective persistent allow rules: (none)");
+        const lastNotice = before.slice(before.lastIndexOf("» allowlist:"));
+        expect(lastNotice).toContain("» allowlist: effective persistent allow rules: (none)");
 
         await session.sendText("/new");
         await session.waitForPane(
-          (pane) => pane.includes(banner) && !pane.includes("* allowlist:") && hasEmptyComposer(pane),
+          (pane) => pane.includes(banner) && !pane.includes("» allowlist:") && hasEmptyComposer(pane),
           5_000,
         );
         const after = await session.captureFullScrollback();
-        const priorNotice = after.slice(after.lastIndexOf("* allowlist:"), after.lastIndexOf(banner)).trimEnd();
+        const priorNotice = after.slice(after.lastIndexOf("» allowlist:"), after.lastIndexOf(banner)).trimEnd();
         expect(priorNotice).toBe(lastNotice.split("\n┃")[0]?.trimEnd());
         expect(priorNotice).not.toContain("Commands 1");
         expect(priorNotice).not.toContain("run /login ·");
-        expect(await session.capturePane()).not.toContain("* allowlist:");
+        expect(await session.capturePane()).not.toContain("» allowlist:");
         const replay = JSON.parse(execFxSync(["replay", tapePath, "--json"], { encoding: "utf8" }));
         expect(replay.frame_count).toBeGreaterThan(0);
         expect(readFileSync(stderrPath, "utf8")).toBe("");
@@ -668,27 +668,27 @@ describe.skipIf(SKIP_TMUX)("tui: fresh-session commands", () => {
         // Three local notices, one after another.
         for (const view of ["effective", "workspace", "global"]) {
           await session.sendText(`/allowlist view ${view}`);
-          await session.waitForPane((pane) => pane.includes(`* allowlist: ${view} persistent allow rules`), 5_000);
+          await session.waitForPane((pane) => pane.includes(`» allowlist: ${view} persistent allow rules`), 5_000);
         }
         const before = await session.captureFullScrollback();
-        const expectedNotice = before.slice(before.lastIndexOf("* allowlist: effective")).split("\n┃")[0]?.trimEnd();
-        expect(expectedNotice).toContain("* allowlist: global persistent allow rules: (none)");
+        const expectedNotice = before.slice(before.lastIndexOf("» allowlist: effective")).split("\n┃")[0]?.trimEnd();
+        expect(expectedNotice).toContain("» allowlist: global persistent allow rules: (none)");
         session.sendLiteralImmediate("/new");
         await session.resizeWindow(78, 18, 0);
         await Bun.sleep(40);
         session.sendKeysImmediate(["Enter"]);
 
         await session.waitForPane(
-          (pane) => pane.includes(banner) && !pane.includes("* allowlist:") && hasEmptyComposer(pane),
+          (pane) => pane.includes(banner) && !pane.includes("» allowlist:") && hasEmptyComposer(pane),
           10_000,
         );
         const history = await session.captureFullScrollback();
-        const oldNotice = history.slice(history.lastIndexOf("* allowlist: effective"), history.lastIndexOf(banner));
+        const oldNotice = history.slice(history.lastIndexOf("» allowlist: effective"), history.lastIndexOf(banner));
         let lastIndex = -1;
         for (const field of [
-          "* allowlist: effective persistent allow rules: (none)",
-          "* allowlist: workspace persistent allow rules: (none)",
-          "* allowlist: global persistent allow rules: (none)",
+          "» allowlist: effective persistent allow rules: (none)",
+          "» allowlist: workspace persistent allow rules: (none)",
+          "» allowlist: global persistent allow rules: (none)",
         ]) {
           const index = oldNotice.indexOf(field);
           expect(index).toBeGreaterThan(lastIndex);
@@ -699,7 +699,7 @@ describe.skipIf(SKIP_TMUX)("tui: fresh-session commands", () => {
         expect(oldNotice).not.toContain("run /login ·");
         expect(session.isAlive()).toBe(true);
         await session.sendText("/allowlist");
-        await session.waitForPane((pane) => pane.includes("* allowlist: effective persistent allow rules") && hasEmptyComposer(pane), 5_000);
+        await session.waitForPane((pane) => pane.includes("» allowlist: effective persistent allow rules") && hasEmptyComposer(pane), 5_000);
         expect(readFileSync(stderrPath, "utf8")).toBe("");
         const replay = JSON.parse(execFxSync(["replay", tapePath, "--json"], { encoding: "utf8" }));
         expect(replay.frame_count).toBeGreaterThan(0);
@@ -734,7 +734,7 @@ describe.skipIf(SKIP_TMUX)("tui: fresh-session commands", () => {
         });
         await session.waitForComposer(10_000);
         await session.sendText("/allowlist");
-        await session.waitForText("* allowlist: effective persistent allow rules", 5_000);
+        await session.waitForText("» allowlist: effective persistent allow rules", 5_000);
         session.sendLiteralImmediate("/new");
         await session.resizeWindow(78, 3, 0);
         session.sendKeysImmediate(["Enter"]);
@@ -765,7 +765,7 @@ describe.skipIf(SKIP_TMUX)("tui: fresh-session commands", () => {
 
 describe.skipIf(SKIP_TMUX)("tui: MCP startup", () => {
   test(
-    "an unresponsive MCP server blocks neither startup nor quitting",
+    "a launch starts no MCP server, and an unresponsive one blocks neither /mcp nor quitting",
     async () => {
       const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-e2e-mcp-startup-")));
       const home = join(root, "home");
@@ -806,8 +806,10 @@ describe.skipIf(SKIP_TMUX)("tui: MCP startup", () => {
         });
         const pane = await session.waitForComposer(5_000);
         expect(hasEmptyComposer(pane)).toBe(true);
-        // After the first frame the shell starts every server in the
-        // background; this one never answers. Quitting waits for no server.
+        // A launch starts no server: nothing reached this one by the time the composer is up. The first `/mcp`
+        // command starts it in the background; it never answers, and quitting waits for no server.
+        expect(requests).toBe(0);
+        await session.sendText("/mcp list");
         const connectDeadline = Date.now() + 5_000;
         while (requests < 1 && Date.now() < connectDeadline) {
           await Bun.sleep(25);
@@ -822,6 +824,59 @@ describe.skipIf(SKIP_TMUX)("tui: MCP startup", () => {
         }
         server.stop(true);
         endPending(pending);
+        rmSync(root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "after the first frame the status line names a stdio MCP server whose command is missing, and starts no server",
+    async () => {
+      const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-e2e-mcp-missing-")));
+      const home = join(root, "home");
+      const pidPath = join(root, "works-mcp.pid");
+      const stderrPath = join(root, "stderr.log");
+      mkdirSync(join(home, ".fx"), { recursive: true });
+      writeFileSync(
+        join(home, ".fx", "mcp.json"),
+        JSON.stringify({
+          mcp: {
+            works: {
+              type: "local",
+              command: [process.execPath, MODERN_FIXTURE],
+              enabled: true,
+              environment: { FX_MCP_PID_PATH: pidPath, FX_MCP_MODE: "normal" },
+            },
+            broken: { type: "local", command: ["fx-e2e-no-such-mcp-program"], enabled: true },
+          },
+        }),
+      );
+      writeFileSync(stderrPath, "");
+
+      try {
+        session = await TmuxSession.create({
+          cwd: root,
+          env: { HOME: home, FX_AUTO_UPGRADE: "0", FX_DISABLE_KEYCHAIN: "1" },
+          stderrPath,
+          width: 100,
+          height: 30,
+        });
+        await session.waitForComposer(5_000);
+        await session.waitForText("broken command not found · /mcp", 5_000);
+        const pane = (await session.capturePaneGrid()).join("\n");
+        expect(pane).not.toContain("works command not found");
+        // The check reads only the file system: neither server started.
+        expect(existsSync(pidPath)).toBe(false);
+        await session.sendText("/quit");
+        expect(await session.waitForSessionEnd(5_000)).toBe(true);
+        expect(existsSync(pidPath)).toBe(false);
+        expect(readFileSync(stderrPath, "utf8")).toBe("");
+      } finally {
+        if (session) {
+          await session.kill();
+          session = null;
+        }
         rmSync(root, { recursive: true, force: true });
       }
     },
@@ -921,7 +976,7 @@ describe.skipIf(SKIP_TMUX)("tui: MCP startup", () => {
         while (!loaded() && Date.now() < deadline) await Bun.sleep(50);
         expect(loaded()).toBe(true);
         await session.sendKeys("Enter");
-        await session.waitForText("  Remove        /mcp remove remote", 5_000);
+        await session.waitForText("  Remove        /mcp remove --global remote", 5_000);
       } finally {
         holder.kill();
         if (session) {
@@ -2266,6 +2321,8 @@ describe.skipIf(!tmuxAvailable())("tui: a new folder opens straight to the compo
 
         session = await startTrustSession(repo, home, restartStderrPath);
         await session.waitForComposer(15_000);
+        // The trust is remembered: the next launch starts no server, and `/mcp show` needs it, which starts it.
+        await session.sendText("/mcp show project");
         await session.waitForPane(() => projectServerStarted(pidPath, wireLogPath), 15_000);
         const restartGrid = await session.capturePaneGrid();
         expect(restartGrid.join("\n")).not.toContain("This repo contains .mcp.json");

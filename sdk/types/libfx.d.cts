@@ -922,7 +922,7 @@ export interface FxSteered {
   messageId: string;
 }
 
-/** What `turn.accepted` resolves to once the prompt is stored. */
+/** The ids `turn.accepted` resolves to. */
 export interface FxAccepted {
   messageId: string;
   sessionId: string;
@@ -938,7 +938,11 @@ export interface FxTurnResult {
   error?: FxErrorSummary;
   /** The lease epoch of the worker that wrote the turn's end. */
   epoch?: number;
-  /** Set when a `prompt()` with an already accepted `messageId` reports that turn's outcome. */
+  /**
+   * Set when a `prompt()` reports the outcome of a turn that an earlier send of its `messageId` started. A retry sent
+   * while that turn still waits to start, behind another turn or before its start is stored, follows the same turn
+   * without it.
+   */
   repeated?: true;
 }
 
@@ -953,7 +957,10 @@ export type FxSessionTurnEvent = FxTurnEvent & { epoch?: number };
 
 /** A view of one durable turn. It reads the session stream only once its events, `readable` or `result` are used. Dropping it cancels nothing; call `session.cancel()` to stop the turn. */
 export interface FxTurnView<Result> {
-  /** Resolves once the prompt is stored, or at once for a prompt whose signal had already aborted. */
+  /**
+   * Resolves once the prompt is stored. A prompt whose signal aborts before its send begins is never stored: `accepted`
+   * resolves with its ids all the same, and `result` resolves with `stopReason: "cancelled"`.
+   */
   readonly accepted: Promise<FxAccepted>;
   /** Resolves when the turn ends. */
   readonly result: Promise<Result>;
@@ -986,6 +993,7 @@ export type FxStreamLine = (
     stopReason: Exclude<FxStopReason, "yielded"> | "error" | "unknown";
     usage?: FxUsage;
     error?: FxErrorSummary;
+    /** Set on a turn view's `readable` as on its `result`; see `FxTurnResult.repeated`. */
     repeated?: true;
   }
   | { type: "idle"; requestId: string }
@@ -998,12 +1006,12 @@ export type FxStreamLine = (
 
 /** One durable conversation. Opening a session reads nothing; its first prompt does. */
 export interface FxSession {
-  /** The session's id; for a new session, null until its first prompt is accepted. */
+  /** The session's id; for a new session, null until the session is first used, as by its first prompt. */
   readonly id: string | null;
   /**
    * Queues `input` as the session's next turn and returns a view of that turn. Throws a
    * TypeError or RangeError for an input libfx refuses, and stores nothing. A prompt whose
-   * `signal` aborts before it is stored is never stored, and ends `cancelled`.
+   * `signal` aborts before its send begins is never stored, and ends `cancelled`.
    */
   prompt(input: FxSessionPromptInput, options?: FxPromptOptions): FxTurn;
   /** Continues a turn a stopped process left open; its result has the stop reason `idle` when there was none. */
@@ -1013,10 +1021,14 @@ export interface FxSession {
   /**
    * Steers the running turn the way the fx CLI does: it cuts a streaming reply short, waits for a running tool, and
    * joins a turn waiting to start. When no turn runs or waits, it starts one. A steer with images or resources cannot
-   * join a turn: the running one ends at its next safe point and the steer runs next.
+   * join a turn: the running one ends at its next safe point and the steer runs next. A steer is guidance for the
+   * model, whatever it says: one such as "stop it" does not cancel the turn.
    */
   steer(input: FxSessionPromptInput, options?: FxSteerOptions): Promise<FxSteered>;
-  /** Cancels the running turn. */
+  /**
+   * Cancels the turn that runs when the cancel is stored, and only that turn: a prompt waiting behind it still runs
+   * next, once. A prompt's `signal` cancels that prompt whether it runs or waits.
+   */
   cancel(): Promise<void>;
   /** The session's history as opaque bytes, read without changing the session. */
   checkpoint(): Promise<Uint8Array>;
@@ -1026,7 +1038,7 @@ export interface FxSession {
 export interface FxAgent {
   /** The agent's name, `"default"` unless `createFxAgent()` gave one. */
   readonly name: string;
-  /** Opens the session `id`, or starts a new one without it. Any other value, `null` included, throws. */
+  /** Opens the session `id`, or starts a new one without it. Opening does no I/O; the session's first use does. Any other value, `null` included, throws. */
   session(id?: string, options?: FxSessionOptions): FxSession;
   /** An id for a new session, before its first prompt. */
   newSessionId(): Promise<string>;
@@ -1040,7 +1052,10 @@ export interface FxAgent {
   wakeHandler(): (request: Request) => Promise<Response>;
   /** Stops every turn this process runs at its next safe point, so another process continues it, and sends new work to other processes. A turn that reaches no safe point within `within` milliseconds, from 0 to 2147483647, is cut off as at its deadline; when several calls give a bound, the earliest cut-off holds. Resolves once this process let go of its sessions. */
   handOff(options?: { within?: number }): Promise<void>;
-  /** Waits for the turns this process is running, then lets their sessions go. */
+  /**
+   * Waits for the turns this process is running, then lets their sessions go. From the call on, the agent and every
+   * session it opened refuse new calls with "agent is closed".
+   */
   close(): Promise<void>;
 }
 

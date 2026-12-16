@@ -268,6 +268,24 @@ fn installAbnormalExitHandlersWithProgress(
     close_handlers_installed = true;
 }
 
+/// Prepared before shutdown. The closer cannot borrow the app or wait on an allocator.
+pub const DeadlineRestart = struct {
+    argv: [:null]const ?[*:0]const u8,
+    envp: [:null]const ?[*:0]const u8,
+    keep_fd: ?i32,
+    replace: *const fn (*const DeadlineRestart) void,
+};
+
+pub const RestartPlan = union(enum) { none, unavailable, ready: DeadlineRestart };
+
+// Published with the exit finish in closer.beginExit. Only the deadline winner reads it.
+var deadline_restart: RestartPlan = .none;
+var exit_save_failed: std.atomic.Value(bool) = .init(false);
+
+pub fn noteExitSaveFailure() void {
+    if (exit_began.load(.acquire)) exit_save_failed.store(true, .release);
+}
+
 /// The exit's last words, which every end of it writes: its own end, a cut,
 /// and a close signal's handler.
 const ExitLastWords = struct {
@@ -278,6 +296,7 @@ const ExitLastWords = struct {
     /// The resume line the exit's close prints, in fx's own theme, or null
     /// when it prints none.
     resume_line: ?[]const u8,
+    restart: RestartPlan = .none,
 };
 
 /// Begins the app's own exit (`closer.beginExit`): from here one deadline
@@ -287,6 +306,7 @@ const ExitLastWords = struct {
 /// closer can see the exit: a cut at once after it still writes them
 /// (`tests/tla/tui_close/TuiClose.tla` LastWords).
 pub fn beginExit(words: ExitLastWords) void {
+    deadline_restart = words.restart;
     keepExitOwedNotices(words.owed_notices);
     noteExitUnsentPrompts(words.dropped_prompts);
     if (words.resume_line) |line| keepExitResumeLine(line);
@@ -569,6 +589,8 @@ fn resetExitLinesForTest() void {
     if (comptime !builtin.is_test) @compileError("resetExitLinesForTest is test-only");
     exit_began.store(false, .seq_cst);
     exit_lines_taken = false;
+    deadline_restart = .none;
+    exit_save_failed.store(false, .seq_cst);
     stopping_line_shown = false;
     stopping_line_lens = @splat(0);
     cut_owed_notices_len.store(0, .seq_cst);
@@ -582,11 +604,19 @@ fn writeExitLines() void {
     const hold = ScreenHold.take();
     defer hold.release();
     if (!takeExitLinesLocked()) return;
+    writeExitNotices();
+    writeExitResumeLine();
+}
+
+fn writeExitNotices() void {
     // Nothing is left to tell when these writes fail.
     const owed = keptOwedNotices();
     if (owed.len > 0) _ = writeExitScreen(owed);
     const unsent_len = cut_unsent_line_len.load(.acquire);
     if (unsent_len > 0) _ = writeExitScreen(cut_unsent_line[0..unsent_len]);
+}
+
+fn writeExitResumeLine() void {
     const resume_len = cut_resume_line_len.load(.acquire);
     if (resume_len > 0) _ = writeExitScreen(cut_resume_line[0..resume_len]);
 }
@@ -645,14 +675,7 @@ fn writeExitPromptSentences(w: *std.Io.Writer, prompts: ExitPrompts) std.Io.Writ
             try w.print("{d} queued prompts were not sent. They were not saved, so they cannot come back.", .{prompts.unsaved});
         }
     }
-    if (prompts.unconfirmed > 0) {
-        if (w.end > 0) try w.writeAll(" ");
-        if (prompts.unconfirmed == 1) {
-            try w.writeAll("1 prompt may not have reached the model. It was not saved, so it cannot come back.");
-        } else {
-            try w.print("{d} prompts may not have reached the model. They were not saved, so they cannot come back.", .{prompts.unconfirmed});
-        }
-    }
+    try writeUnconfirmedSentence(w, prompts.unconfirmed);
     if (prompts.subagent > 0) {
         if (w.end > 0) try w.writeAll(" ");
         if (prompts.subagent == 1) {
@@ -661,21 +684,36 @@ fn writeExitPromptSentences(w: *std.Io.Writer, prompts: ExitPrompts) std.Io.Writ
             try w.print("{d} queued subagent prompts were not sent.", .{prompts.subagent});
         }
     }
-    if (prompts.subagent_unconfirmed > 0) {
-        if (w.end > 0) try w.writeAll(" ");
-        if (prompts.subagent_unconfirmed == 1) {
-            try w.writeAll("1 subagent prompt may not have reached the model.");
-        } else {
-            try w.print("{d} subagent prompts may not have reached the model.", .{prompts.subagent_unconfirmed});
-        }
+    try writeSubagentUnconfirmedSentence(w, prompts.subagent_unconfirmed);
+}
+
+/// Writes the sentence for `count` prompts of an instance that a model request carried with no response byte back,
+/// which its session log does not keep, after a space when `w` holds a sentence already; nothing for none. The exit
+/// line and a close's or a switch's notice share it.
+pub fn writeUnconfirmedSentence(w: *std.Io.Writer, count: usize) std.Io.Writer.Error!void {
+    if (count == 0) return;
+    if (w.end > 0) try w.writeAll(" ");
+    if (count == 1) {
+        try w.writeAll("1 prompt may not have reached the model. It was not saved, so it cannot come back.");
+    } else {
+        try w.print("{d} prompts may not have reached the model. They were not saved, so they cannot come back.", .{count});
     }
 }
 
-/// Ends every cut of the exit, on the closer thread after its save, at the
-/// deadline or on a close signal: gives the terminal back when the exit had
-/// not, then says what the exit would have said. The closer then ends fx,
-/// with status 0 for the deadline, or by the signal.
-fn exitCutFinish() void {
+/// As `writeUnconfirmedSentence`, for a subagent's prompts.
+pub fn writeSubagentUnconfirmedSentence(w: *std.Io.Writer, count: usize) std.Io.Writer.Error!void {
+    if (count == 0) return;
+    if (w.end > 0) try w.writeAll(" ");
+    if (count == 1) {
+        try w.writeAll("1 subagent prompt may not have reached the model.");
+    } else {
+        try w.print("{d} subagent prompts may not have reached the model.", .{count});
+    }
+}
+
+/// Runs after the winning close saved and stopped the children. A signal is
+/// a request to close, even when it interrupted an upgrade.
+fn exitCutFinish(cause: closer.ExitCut) u8 {
     if (!terminal_given_back.load(.acquire)) {
         restoreFoundTty(std.posix.STDIN_FILENO);
         // Nothing is left to tell when this write fails.
@@ -683,8 +721,25 @@ fn exitCutFinish() void {
         // The signal's own handler then leaves the terminal as it is.
         terminal_given_back.store(true, .release);
     }
-    writeExitLines();
-    debug_trace.logf("shutdown", "exit_ready cause=cut", .{});
+    if (cause == .signal or deadline_restart == .none) {
+        writeExitLines();
+        debug_trace.logf("shutdown", "exit_ready cause=cut", .{});
+        return 0;
+    }
+    // Erase the stopping line and restore the signal mask before exec.
+    if (!claimExitLines()) return 1;
+    writeExitNotices();
+    if (deadline_restart == .ready and !exit_save_failed.load(.acquire)) {
+        const restart = &deadline_restart.ready;
+        debug_trace.logf("upgrade", "event=relaunch_after_deadline", .{});
+        restart.replace(restart);
+    } else {
+        debug_trace.logf("upgrade", "event=relaunch_skipped reason=handoff_unavailable", .{});
+    }
+    const message = "fx: update installed, but relaunch failed after shutdown timed out.\n";
+    _ = std.c.write(std.posix.STDERR_FILENO, message.ptr, message.len);
+    writeExitResumeLine();
+    return 1;
 }
 
 /// Gives SIGTERM and SIGHUP back once the exit took its end. SIGINT keeps its
@@ -927,12 +982,11 @@ fn prepareStartupViewport(
     launch_start_row: *u16,
     startup_min_body_rows: u16,
 ) !u16 {
-    if (shell.layout.content_bottom > 0) {
-        const reserve_rows = @min(startup_min_body_rows, shell.layout.content_bottom);
-        const max_start_row = if (reserve_rows > 0)
-            shell.layout.content_bottom - reserve_rows + 1
-        else
-            shell.layout.content_bottom;
+    // A resume has no welcome to reserve. The first frame scrolls the shell
+    // and draws the transcript together, after the session has loaded.
+    const reserve_rows = @min(startup_min_body_rows, shell.layout.content_bottom);
+    if (reserve_rows > 0) {
+        const max_start_row = shell.layout.content_bottom - reserve_rows + 1;
         if (launch_start_row.* > max_start_row) {
             try pushLaunchRowsIntoScrollback(shell, metrics, launch_start_row.* - max_start_row);
             launch_start_row.* = max_start_row;
@@ -1806,7 +1860,10 @@ fn emitShutdownCleanupAndResume(shell: *TranscriptRuntime, metrics: *Metrics) vo
     if (ui_terminal.moveCursorSequence(&cursor_buf, shutdownCleanupRow(shell), 1)) |cursor| {
         _ = writeLifecycleTerminalBytes(shell, metrics, cursor) catch {};
     } else |_| {}
-    _ = writeLifecycleTerminalBytes(shell, metrics, "\x1b[J\x1b[?25h\n") catch {};
+    const cleanup = "\x1b[J\x1b[?25h";
+    const bytes = if (shell.footer_viewport.has_frame) cleanup else cleanup ++ "\n";
+    // Best effort: the terminal can close while fx returns it to the shell.
+    _ = writeLifecycleTerminalBytes(shell, metrics, bytes) catch {};
 }
 
 /// Writes `bytes` whole after the bytes the terminal still owes, so they never
@@ -3196,6 +3253,13 @@ test "the exit's last words are claimed once, by the exit's end or by a cut, and
 /// goes on.
 const CutFinishForTest = struct {
     var signal: std.atomic.Value(i32) = .init(0);
+    var replaced: std.atomic.Value(bool) = .init(false);
+
+    fn replace(_: *const DeadlineRestart) void {
+        replaced.store(true, .seq_cst);
+    }
+
+    const restart: RestartPlan = .{ .ready = .{ .argv = &.{}, .envp = &.{}, .keep_fd = null, .replace = replace } };
 
     fn finish(sig: std.posix.SIG) callconv(.c) void {
         signal.store(@intCast(@backingInt(sig)), .seq_cst);
@@ -3206,6 +3270,7 @@ test "a close signal at once after the exit began still writes the exit's last w
     resetExitLinesForTest();
     closer.resetForTest();
     CutFinishForTest.signal.store(0, .seq_cst);
+    CutFinishForTest.replaced.store(false, .seq_cst);
     defer {
         closer.resetForTest();
         close_latch.resetForTest();
@@ -3228,6 +3293,7 @@ test "a close signal at once after the exit began still writes the exit's last w
 
     try std.testing.expect(closer.start(CutFinishForTest.finish));
     beginExit(.{
+        .restart = CutFinishForTest.restart,
         .owed_notices = "1 queued prompt was not sent.\n",
         .dropped_prompts = .{ .unsent = 2 },
         .resume_line = "Resume this session with:\nfx --resume session-123\n",
@@ -3238,6 +3304,7 @@ test "a close signal at once after the exit began still writes the exit's last w
         // A failed yield only makes this wait look again sooner.
         std.Thread.yield() catch {};
     }
+    try std.testing.expect(!CutFinishForTest.replaced.load(.seq_cst));
     // Stdout back, so the pipe's last writer is gone and its read ends.
     try std.testing.expect(std.c.dup2(stdout_copy, std.posix.STDOUT_FILENO) >= 0);
     var buffer: [256]u8 = undefined;
@@ -3251,6 +3318,19 @@ test "a close signal at once after the exit began still writes the exit's last w
         "1 queued prompt was not sent.\n2 prompts had not started, so they were not sent.\nResume this session with:\nfx --resume session-123\n",
         buffer[0..len],
     );
+}
+
+test "a failed save during shutdown prevents an upgrade at the deadline" {
+    resetExitLinesForTest();
+    defer resetExitLinesForTest();
+    terminal_given_back.store(true, .seq_cst);
+    defer terminal_given_back.store(false, .seq_cst);
+    CutFinishForTest.replaced.store(false, .seq_cst);
+    deadline_restart = CutFinishForTest.restart;
+    exit_began.store(true, .release);
+    noteExitSaveFailure();
+    try std.testing.expectEqual(@as(u8, 1), exitCutFinish(.deadline));
+    try std.testing.expect(!CutFinishForTest.replaced.load(.seq_cst));
 }
 
 test "owed notices are the ones no frame painted, and the exit counts the ones that did not fit" {
@@ -3314,6 +3394,29 @@ test "past the entry limit, each screen's left-out notices are counted on their 
     owed.painted(5);
     owed.painted(0);
     try std.testing.expectEqualStrings("2 more notices were not shown.\n", owed.take());
+}
+
+test "past the screen limit, left-out notices are counted until the exit, and a closed screen frees its count's slot" {
+    const filler = 1000;
+    var owed: OwedNotices = .{};
+    for (0..OwedNotices.max_entries) |_| owed.note(filler, "tracked");
+    // One screen more than the slots for left-out counts: no paint can clear the last screen's notice.
+    for (1..OwedNotices.max_entries + 2) |screen| owed.note(screen, "left out");
+    owed.painted(filler);
+    for (1..OwedNotices.max_entries + 2) |screen| owed.painted(screen);
+    try std.testing.expectEqualStrings("1 more notice was not shown.\n", owed.take());
+
+    // Every slot taken, then a screen closes: its count goes to the exit, and its slot takes the next screen's
+    // count, which that screen's paint clears.
+    for (0..OwedNotices.max_entries) |_| owed.note(filler, "tracked");
+    for (1..OwedNotices.max_entries + 1) |screen| owed.note(screen, "left out");
+    owed.closed(3);
+    const next_screen = OwedNotices.max_entries + 1;
+    owed.note(next_screen, "left out after the close");
+    owed.note(next_screen, "more left out after the close");
+    owed.painted(filler);
+    for (1..OwedNotices.max_entries + 2) |screen| owed.painted(screen);
+    try std.testing.expectEqualStrings("1 more notice was not shown.\n", owed.take());
 }
 
 test "a notice after a left-out one is counted, never written ahead of it, also once another screen painted" {

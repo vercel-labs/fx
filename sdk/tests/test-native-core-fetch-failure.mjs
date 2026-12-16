@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// The host's fetch fails in three ways, and the core must end each turn as
+// The host's fetch fails in two ways, and the core must end each turn as
 // the host said:
 //
 // - The host's own fetch throws before any response: the turn fails without

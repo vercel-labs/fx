@@ -234,10 +234,12 @@ const status_line_child_descriptions = [_][]const u8{
     "Show the session title in the footer",
     "Show the workspace path and Git branch in the footer",
 };
-const experimental_children = [_][]const u8{ "hooks", "monitor", "sandbox_execution", "workspace_capture" };
+const experimental_children = [_][]const u8{ "hooks", "intercom", "monitor", "respond_style_short", "sandbox_execution", "workspace_capture" };
 const experimental_child_descriptions = [_][]const u8{
     "Run hooks from hook files; fx runs only hooks you trust",
+    "Intercom, still being built: link fx sessions on this computer so they can exchange messages; takes effect the next time fx starts",
     "Offer the monitor tool: the agent starts a command and its output arrives as messages",
+    "Ask for shorter replies by adding \"simple\" to each request sent to the model",
     "Run shell commands in a Vercel Sandbox as rules in ~/.fx/sandbox/config.json say",
     "Record the repository's state at each turn's start and end in the session, for evals",
 };
@@ -246,7 +248,7 @@ const retired_description = "No longer used; fx ignores it";
 pub const keys = [_]Key{
     .{ .name = "$schema", .where = .editor, .kind = .string, .top_level_only = true, .description = "The JSON Schema editors use to check this file" },
     .{ .name = "additional_directories", .where = .profile, .kind = .strings, .workspace_only = true, .description = "Directories added to this workspace; manage them with fx workspace" },
-    .{ .name = "auto_compact_percent", .where = .profile, .kind = .integer, .extra = &.{ .minimum = 10, .maximum = 80 }, .description = "Start automatic compaction at this percentage of usable input capacity" },
+    .{ .name = "auto_compact_percent", .where = .profile, .kind = .integer, .extra = &.{ .minimum = 10, .maximum = 80 }, .description = "Start automatic compaction when the conversation fills this percentage of the input capacity that instructions and tools leave" },
     .{ .name = "auto_upgrade", .where = .profile, .kind = .boolean, .description = "Download and install updates in the background" },
     .{ .name = "cache_warming", .where = .profile, .kind = .boolean, .description = "Keep a waiting Claude conversation's prompt cache alive for up to 30 minutes" },
     .{ .name = "codex_model", .where = .profile, .kind = .string, .extra = &.{ .superseded_by = "models.codex" }, .description = "Older form of models.codex" },
@@ -260,9 +262,10 @@ pub const keys = [_]Key{
     .{ .name = "enabledMcpjsonServers", .where = .profile, .kind = .strings, .workspace_only = true, .description = "Project MCP servers approved in this workspace; manage them with fx mcp approve and reject" },
     .{ .name = "env_allow", .where = .profile, .kind = .strings, .description = "Variables whose names look secret that the agent's commands still get when fx removes such variables" },
     // `experimental.google` turned the Google provider on before it shipped.
-    .{ .name = "experimental", .where = .profile, .kind = .switches, .extra = &.{ .children = &experimental_children, .child_descriptions = &experimental_child_descriptions, .secret_children = &.{ "mods", "inline_tool_images", "child_cooperation", "remove_env_secrets", "provider_usage" }, .retired_children = &.{"google"} }, .description = "Unfinished features, off by default" },
+    .{ .name = "experimental", .where = .profile, .kind = .switches, .extra = &.{ .children = &experimental_children, .child_descriptions = &experimental_child_descriptions, .secret_children = &.{ "mods", "inline_tool_images", "child_cooperation", "remove_env_secrets", "provider_usage", "live_steering" }, .retired_children = &.{"google"} }, .description = "Unfinished features, off by default" },
     .{ .name = "fast_mode", .where = .profile, .kind = .boolean, .description = "Use faster inference when the model supports it" },
     .{ .name = "fast_mode_model_bound", .where = .profile, .kind = .boolean, .description = "Managed by fx alongside fast_mode" },
+    .{ .name = "fast_talker", .where = .profile, .kind = .object, .map = true, .top_level_only = true, .description = "The model and effort that answer while fx works, for experimental live steering, by provider or connection, such as {\"codex\": {\"model\": \"<model id>\", \"effort\": \"low\"}}; unset uses the main model at its lowest effort" },
     .{ .name = "first_call_tool_choice", .where = .profile, .kind = .string, .extra = &.{ .values = &.{ "auto", "none" } }, .description = "Tool choice for the first request of a turn" },
     .{ .name = "gateway_endpoint", .where = .profile, .kind = .object, .top_level_only = true, .extra = &.{ .fields = &gateway_endpoint_fields, .field_names = &gateway_endpoint_field_names }, .description = "Local AI Gateway address and key file" },
     .{ .name = "grok_model", .where = .profile, .kind = .string, .extra = &.{ .superseded_by = "models.grok" }, .description = "Older form of models.grok" },

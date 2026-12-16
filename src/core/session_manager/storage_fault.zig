@@ -76,6 +76,9 @@ pub const Fault = struct {
     /// failed snapshot on another, or a power loss at a step can note them
     /// at once. A note that reads a file's length reads it under the lock,
     /// so a cut on another thread cannot land between the read and the note.
+    /// Storage calls also take `next_write` and the `fail_next_*` flags under
+    /// it, so a one-shot control that a test sets before its threads start
+    /// applies to one call only.
     synced_lock: Io.Mutex = .init,
     /// Tests only, one-shot: runs just before the next note holds
     /// `synced_lock`, where another thread can run, so a test can cut the
@@ -212,6 +215,8 @@ pub const Fault = struct {
     }
 
     pub fn planWrite(f: *Fault, len: usize) struct { allowed: usize, outcome: storage.WriteOutcome } {
+        f.synced_lock.lockUncancelable(f.io);
+        defer f.synced_lock.unlock(f.io);
         const plan = f.next_write orelse return .{ .allowed = len, .outcome = .complete };
         if (plan.after_calls > 0) {
             f.next_write.?.after_calls -= 1;
@@ -228,15 +233,15 @@ pub const Fault = struct {
     }
 
     pub fn takeSyncFailure(f: *Fault) bool {
-        return takeOnce(&f.fail_next_sync);
+        return f.takeOnce(&f.fail_next_sync);
     }
 
     pub fn takeReadFailure(f: *Fault) bool {
-        return takeOnce(&f.fail_next_read);
+        return f.takeOnce(&f.fail_next_read);
     }
 
     pub fn takeSetLengthFailure(f: *Fault) bool {
-        return takeOnce(&f.fail_next_set_length);
+        return f.takeOnce(&f.fail_next_set_length);
     }
 
     /// Before the first write to an inode, everything already in it is
@@ -396,6 +401,17 @@ pub const Fault = struct {
         f.synced_lock.lockUncancelable(f.io);
     }
 
+    /// Takes a one-shot flag under `synced_lock`, so of two calls at once
+    /// only one finds it set. It does not run `before_lock`, which is for
+    /// notes only.
+    fn takeOnce(f: *Fault, flag: *bool) bool {
+        f.synced_lock.lockUncancelable(f.io);
+        defer f.synced_lock.unlock(f.io);
+        const set = flag.*;
+        flag.* = false;
+        return set;
+    }
+
     fn find(f: *Fault, inode: Io.File.INode) ?*Tracked {
         for (f.files.items) |*tracked| {
             if (tracked.inode == inode) return tracked;
@@ -456,15 +472,6 @@ fn undo(io: Io, op: Fault.NameOp) void {
         .create => cwd.deleteTree(io, op.path) catch {},
         .rename => Io.Dir.rename(cwd, op.path, cwd, op.from, io) catch {},
     }
-}
-
-/// Takes a one-shot flag that a test sets before its threads start. It is
-/// written only when set, so calls on two threads that find it clear, as
-/// every call does unless a test set it, never write it at once.
-fn takeOnce(flag: *bool) bool {
-    if (!flag.*) return false;
-    flag.* = false;
-    return true;
 }
 
 fn freeOp(gpa: std.mem.Allocator, op: Fault.NameOp) void {
@@ -686,6 +693,105 @@ test "a one-shot hook runs once when two notes reach the lock at once" {
     }
 }
 
+test "each one-shot failure fails one call when two threads make it at once" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var fault = Fault.init(testing.allocator, testing.io, 10);
+    defer fault.deinit();
+    const s: storage.Storage = .{ .io = testing.io, .fault = &fault };
+    const root: storage.Dir = .{ .handle = tmp.dir };
+    const file = try s.createFile(root, "log");
+    defer s.closeFile(file);
+    try s.writeAt(file, "abcd", 0);
+    try s.sync(file);
+    const Call = enum { sync, read, cut };
+    const Caller = struct {
+        s: storage.Storage,
+        file: storage.File,
+        call: Call,
+        failed: bool = false,
+
+        fn run(c: *@This()) void {
+            c.make() catch {
+                c.failed = true;
+            };
+        }
+
+        fn make(c: *@This()) storage.Error!void {
+            var buffer: [4]u8 = undefined;
+            switch (c.call) {
+                .sync => try c.s.sync(c.file),
+                .read => _ = try c.s.readAt(c.file, &buffer, 0),
+                .cut => try c.s.setLength(c.file, 4),
+            }
+        }
+    };
+    // One flag at a time, so the race detector keeps each flag's last write.
+    for (std.enums.values(Call)) |call| {
+        for (0..200) |_| {
+            switch (call) {
+                .sync => fault.fail_next_sync = true,
+                .read => fault.fail_next_read = true,
+                .cut => fault.fail_next_set_length = true,
+            }
+            var callers: [2]Caller = @splat(.{ .s = s, .file = file, .call = call });
+            var threads: [2]std.Thread = undefined;
+            {
+                var started: usize = 0;
+                defer for (threads[0..started]) |thread| thread.join();
+                for (&threads, &callers) |*thread, *caller| {
+                    thread.* = try std.Thread.spawn(.{}, Caller.run, .{caller});
+                    started += 1;
+                }
+            }
+            try testing.expect(callers[0].failed != callers[1].failed);
+        }
+    }
+}
+
+test "a one-shot write plan fails one write when two threads write at once" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var fault = Fault.init(testing.allocator, testing.io, 11);
+    defer fault.deinit();
+    const s: storage.Storage = .{ .io = testing.io, .fault = &fault };
+    const root: storage.Dir = .{ .handle = tmp.dir };
+    const Writer = struct {
+        s: storage.Storage,
+        file: storage.File,
+        failed: u32 = 0,
+
+        fn run(w: *@This()) void {
+            for (0..2) |i| w.s.writeAt(w.file, "x", i) catch {
+                w.failed += 1;
+            };
+        }
+    };
+    const a = try s.createFile(root, "a");
+    defer s.closeFile(a);
+    const b = try s.createFile(root, "b");
+    defer s.closeFile(b);
+    for (0..200) |_| {
+        // Of the four writes, the second to reach the plan fails.
+        fault.next_write = .{ .after_calls = 1, .keep = 0, .then = .fail };
+        var writers: [2]Writer = .{
+            .{ .s = s, .file = a },
+            .{ .s = s, .file = b },
+        };
+        var threads: [2]std.Thread = undefined;
+        {
+            var started: usize = 0;
+            defer for (threads[0..started]) |thread| thread.join();
+            for (&threads, &writers) |*thread, *writer| {
+                thread.* = try std.Thread.spawn(.{}, Writer.run, .{writer});
+                started += 1;
+            }
+        }
+        try testing.expectEqual(@as(u32, 1), writers[0].failed + writers[1].failed);
+        try testing.expect(fault.next_write == null);
+    }
+}
+
 test "blobs written on two threads at once keep the fault store's name list whole" {
     var tmp = testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
@@ -732,8 +838,14 @@ test "blobs written on two threads at once keep the fault store's name list whol
         .{ .s = s, .root = root, .tag = 'b' },
     };
     var threads: [2]std.Thread = undefined;
-    for (&threads, &writers) |*thread, *writer| thread.* = try std.Thread.spawn(.{}, Writer.run, .{writer});
-    for (threads) |thread| thread.join();
+    {
+        var started: usize = 0;
+        defer for (threads[0..started]) |thread| thread.join();
+        for (&threads, &writers) |*thread, *writer| {
+            thread.* = try std.Thread.spawn(.{}, Writer.run, .{writer});
+            started += 1;
+        }
+    }
     for (writers) |writer| try testing.expectEqual(@as(?anyerror, null), writer.err);
     try testing.expectEqual(@as(usize, 0), fault.ops.items.len);
     try testing.expectEqual(@as(usize, 0), fault.closed_unsynced);

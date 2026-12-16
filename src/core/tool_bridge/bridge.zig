@@ -130,7 +130,9 @@ pub const Registration = struct {
     /// from `register` or `follow` until `unfollow`. Guarded by the bridge mutex.
     followed: bool = true,
     /// Where the rows of calls show while a shell call follows the command.
-    /// Guarded by the bridge mutex.
+    /// Borrowed from that shell call until its `unfollow`, so a request
+    /// copies it before it lets the mutex go (`copyRow`). Guarded by the
+    /// bridge mutex.
     row: ?capability_mod.RowTarget,
     /// Whether the command still runs, until `commandEnded`. Guarded by the
     /// bridge mutex.
@@ -835,8 +837,7 @@ fn applyLocked(out: mcp_call.Output, event: []const u8) void {
             live.recheck = true;
         },
         // The task that sent a refused request or a context request writes
-        // its answer; no other task waits on it. The wire takes no context
-        // request yet (`tests/tla/mcp_call/design/FINISH.md` F3).
+        // its answer; no other task waits on it (`answerContext`).
         .refuse, .answer => {},
     };
     if (changed) bridge.changed.broadcast(io_mod.getIo());
@@ -1193,9 +1194,9 @@ fn admit(io: std.Io, stream: std.Io.net.Stream, request: wire.Request) ?Admitted
     return null;
 }
 
-/// Answers a context request, `hello` or `info`, at once. The core checks it
-/// as a request but takes no entry, so it never waits, takes no room, and
-/// starts no check or call (`tests/tla/mcp_call/spec/McpCall.tla`
+/// Answers a context request, `hello`, `info`, or `status`, at once. The
+/// core checks it as a request but takes no entry, so it never waits, takes
+/// no room, and starts no check or call (`tests/tla/mcp_call/spec/McpCall.tla`
 /// ContextNeverWaits, ContextNeverActs), and the answer names the token's own
 /// command (ContextNamesOwnSession).
 fn answerContext(io: std.Io, arena: Allocator, stream: std.Io.net.Stream, request: wire.Request, op: mcp_call.ContextOp) void {
@@ -1216,6 +1217,7 @@ fn answerContext(io: std.Io, arena: Allocator, stream: std.Io.net.Stream, reques
                 _ = writeReply(stream, .failed, null, "fx has no command for this token.");
                 return;
             };
+            if (request.operation == .status) return showStatus(io, arena, stream, registration, request.operation.status);
             const bytes = contextJson(arena, op, registration.facts) catch {
                 bridge.mutex.unlock(io);
                 debug_trace.logf("mcp-call", "bridge op={s} not answered: no memory for the reply", .{@tagName(op)});
@@ -1233,6 +1235,82 @@ fn answerContext(io: std.Io, arena: Allocator, stream: std.Io.net.Stream, reques
     debug_trace.logf("mcp-call", "bridge op={s} dropped: the core neither answered nor refused it", .{@tagName(op)});
 }
 
+/// The most bytes of a command's status line, after `cleanStatus`.
+pub const max_status_bytes: usize = 200;
+
+/// `raw` as a command's status line: one line, terminal-safe, and cut on
+/// whole characters to `max_status_bytes`. Allocates in `arena`.
+fn cleanStatus(arena: Allocator, raw: []const u8) Allocator.Error![]const u8 {
+    return (try text_utils.encodeTerminalSafeInline(arena, raw, max_status_bytes)).bytes;
+}
+
+/// Shows a `status` request's text, cleaned, on the row of the shell call
+/// that follows `registration`'s command, through the capability its agent
+/// opens with that row, and answers. While no shell call follows, nothing
+/// shows; the core holds the owner's status all the same
+/// (`tests/tla/mcp_call/spec/McpCall.tla` StatusOnlyFromStatus). The request
+/// holds the registration as a call does (`in_use`), so the agent's end
+/// waits for it (`agentEnded`). Called with `bridge.mutex` held, which it
+/// releases.
+fn showStatus(io: std.Io, arena: Allocator, stream: std.Io.net.Stream, registration: *Registration, raw: []const u8) void {
+    const owner = @backingInt(registration.owner);
+    const followed_row = registration.row orelse {
+        bridge.mutex.unlock(io);
+        debug_trace.logf("mcp-call", "status of owner={d} not shown: no shell call follows its command dropped=status bytes={d}", .{ owner, raw.len });
+        _ = writeReply(stream, .ok, null, "");
+        return;
+    };
+    const row = copyRow(arena, followed_row) catch {
+        bridge.mutex.unlock(io);
+        debug_trace.logf("mcp-call", "status of owner={d} not shown: no memory for its row dropped=status bytes={d}", .{ owner, raw.len });
+        _ = writeReply(stream, .failed, null, "fx could not show the status: out of memory.");
+        return;
+    };
+    registration.in_use += 1;
+    bridge.mutex.unlock(io);
+    defer {
+        bridge.mutex.lockUncancelable(io);
+        registration.in_use -= 1;
+        bridge.changed.broadcast(io);
+        // As a request's end in `serve`: the command ended and no shell call
+        // follows it while this ran, so the registration ends now.
+        if (registration.in_use == 0 and !registration.command_running and !registration.followed) endUnusedLocked(io, registration);
+        bridge.mutex.unlock(io);
+    }
+    const text = cleanStatus(arena, raw) catch {
+        debug_trace.logf("mcp-call", "status of owner={d} not shown: no memory to clean it dropped=status bytes={d}", .{ owner, raw.len });
+        _ = writeReply(stream, .failed, null, "fx could not show the status: out of memory.");
+        return;
+    };
+    const capability = registration.agent.open(arena, .{
+        .agent_id = registration.agent.id,
+        .row = row,
+        .root_user_intent_context = registration.root_user_intent_context,
+    }) catch |err| {
+        debug_trace.logf("mcp-call", "status of owner={d} not shown: its agent opened no capability err={s} dropped=status bytes={d}", .{ owner, @errorName(err), text.len });
+        _ = writeReply(stream, .failed, null, if (err == error.AgentEnded)
+            "The session or run that started this command has ended, so fx can't show its status."
+        else
+            "fx could not show the status for the command's agent.");
+        return;
+    };
+    if (capability.status(text)) {
+        debug_trace.logf("mcp-call", "status of owner={d} shown bytes={d}", .{ owner, text.len });
+    } else {
+        debug_trace.logf("mcp-call", "status of owner={d} not shown: the agent's surface shows no status dropped=status bytes={d}", .{ owner, text.len });
+    }
+    _ = writeReply(stream, .ok, null, "");
+}
+
+/// `row` with its shell call's id copied into `arena`. Called with
+/// `bridge.mutex` held, while the follower that lent `row` cannot return: its
+/// turn frees the id once it unfollows, and a request can outlast that.
+fn copyRow(arena: Allocator, row: capability_mod.RowTarget) Allocator.Error!capability_mod.RowTarget {
+    var copy = row;
+    copy.shell_call.call_id = try arena.dupe(u8, row.shell_call.call_id);
+    return copy;
+}
+
 fn registrationLocked(owner: mcp_call.OwnerId) ?*Registration {
     for (bridge.registrations.items) |item| {
         if (item.owner == owner) return item;
@@ -1241,18 +1319,19 @@ fn registrationLocked(owner: mcp_call.OwnerId) ?*Registration {
 }
 
 /// The limits a command's requests meet, which `hello` reports.
-const ContextLimits = struct { request_bytes: usize, calls_in_flight: u8, entries: u8 };
+const ContextLimits = struct { request_bytes: usize, status_bytes: usize, calls_in_flight: u8, entries: u8 };
 
 /// `hello`'s answer, and `info`'s with the command's own facts after it.
 /// The result borrows nothing from `facts`.
 fn contextJson(arena: Allocator, op: mcp_call.ContextOp, facts: Facts) Allocator.Error![]u8 {
-    const all_ops = [_][]const u8{ "hello", "info", "call", "list", "search", "help" };
-    const ops: []const []const u8 = if (facts.mcp_tools) &all_ops else all_ops[0..2];
-    const limits: ContextLimits = .{ .request_bytes = wire.max_request_bytes, .calls_in_flight = bridge_state.capacity, .entries = bridge_state.entry_limit };
+    const all_ops = [_][]const u8{ "hello", "info", "status", "call", "list", "search", "help" };
+    const ops: []const []const u8 = if (facts.mcp_tools) &all_ops else all_ops[0..3];
+    const limits: ContextLimits = .{ .request_bytes = wire.max_request_bytes, .status_bytes = max_status_bytes, .calls_in_flight = bridge_state.capacity, .entries = bridge_state.entry_limit };
     var out: std.Io.Writer.Allocating = .init(arena);
     const options: std.json.Stringify.Options = .{ .emit_null_optional_fields = true };
     const written = switch (op) {
         .hello => std.json.Stringify.value(.{ .protocol = mcp_call.protocol_version, .fx_version = facts.fx_version, .ops = ops, .limits = limits }, options, &out.writer),
+        // `showStatus` answers a status with no bytes.
         .info, .status => std.json.Stringify.value(.{
             .protocol = mcp_call.protocol_version,
             .fx_version = facts.fx_version,
@@ -1519,7 +1598,10 @@ const Check = struct {
     fn run(arena: Allocator, registration: *Registration, request_id: []const u8, operation: wire.Operation, cancel: *std.atomic.Value(bool)) Check {
         const io = io_mod.getIo();
         bridge.mutex.lockUncancelable(io);
-        const row = registration.row;
+        const row = if (registration.row) |followed_row| copyRow(arena, followed_row) catch {
+            bridge.mutex.unlock(io);
+            return .{ .capability = null, .authorization = .{ .deny = "fx could not check this call for its agent: out of memory." } };
+        } else null;
         bridge.mutex.unlock(io);
         const capability = registration.agent.open(arena, .{
             .agent_id = registration.agent.id,
@@ -1544,7 +1626,7 @@ const Check = struct {
                 },
                 .list, .search, .help => .{ .allow = .{} },
                 // `serve` answers a context request before it is admitted.
-                .hello, .info => .{ .deny = "fx answers a question about the session without a check." },
+                .hello, .info, .status => .{ .deny = "fx answers a question about the session without a check." },
             },
         };
     }
@@ -1647,6 +1729,19 @@ const FakeTool = struct {
     /// test's thread only after the request ends.
     last_intent: [64]u8 = undefined,
     last_intent_len: std.atomic.Value(usize) = .init(0),
+    /// Whether the agent's surface shows a status (`Capability.status_fn`).
+    shows_status: bool = true,
+    /// Statuses shown, and the last one's text and the shell call of the row
+    /// it showed on, kept by the test's thread only after the request ends.
+    statuses: std.atomic.Value(u32) = .init(0),
+    last_status: [256]u8 = undefined,
+    last_status_len: usize = 0,
+    last_row_call: [64]u8 = undefined,
+    last_row_call_len: usize = 0,
+    /// While set, an open waits before it reads its opening, and `opening`
+    /// tells the test it got there (`releaseOpen`).
+    hold_open: std.atomic.Value(bool) = .init(false),
+    opening: std.atomic.Value(bool) = .init(false),
 
     fn agentCapability(self: *FakeTool) capability_mod.AgentCapability {
         return .{ .context = @ptrCast(self), .id = self.agent_id, .open_fn = open };
@@ -1656,12 +1751,34 @@ const FakeTool = struct {
         _ = arena;
         const self: *FakeTool = @ptrCast(@alignCast(raw));
         _ = self.opens.fetchAdd(1, .acq_rel);
+        if (self.hold_open.load(.acquire)) {
+            const io = io_mod.getIo();
+            bridge.mutex.lockUncancelable(io);
+            defer bridge.mutex.unlock(io);
+            self.opening.store(true, .release);
+            bridge.changed.broadcast(io);
+            // `releaseOpen` wakes this wait.
+            while (self.hold_open.load(.acquire)) bridge.changed.waitUncancelable(io, &bridge.mutex);
+        }
         if (self.ended.load(.acquire)) return error.AgentEnded;
         if (self.cancel_stops_check) self.check_cancel.store(opening.cancel, .release);
         const intent = opening.root_user_intent_context[0..@min(opening.root_user_intent_context.len, self.last_intent.len)];
         @memcpy(self.last_intent[0..intent.len], intent);
         self.last_intent_len.store(intent.len, .release);
-        return .{ .context = raw, .authorize_fn = authorize, .call_fn = run, .lookup_fn = lookup };
+        if (opening.row) |row| {
+            const call_id = row.shell_call.call_id[0..@min(row.shell_call.call_id.len, self.last_row_call.len)];
+            @memcpy(self.last_row_call[0..call_id.len], call_id);
+            self.last_row_call_len = call_id.len;
+        }
+        return .{ .context = raw, .authorize_fn = authorize, .call_fn = run, .lookup_fn = lookup, .status_fn = if (self.shows_status) recordStatus else null };
+    }
+
+    fn recordStatus(raw: *anyopaque, text: []const u8) void {
+        const self: *FakeTool = @ptrCast(@alignCast(raw));
+        const kept = text[0..@min(text.len, self.last_status.len)];
+        @memcpy(self.last_status[0..kept.len], kept);
+        self.last_status_len = kept.len;
+        _ = self.statuses.fetchAdd(1, .acq_rel);
     }
 
     fn lookup(raw: *anyopaque, arena: Allocator, question: capability_mod.Lookup, cancel: *std.atomic.Value(bool)) anyerror!capability_mod.CallOutcome {
@@ -1939,16 +2056,16 @@ test "hello and info answer at once for the token's own command, with no check, 
     const socket_path = try arena.dupe(u8, main_chat.environment()[0].value);
     const main_token = wire.parseToken(main_chat.environment()[1].value).?;
     const sub_token = wire.parseToken(subagent.environment()[1].value).?;
-    const limits = try arena.print(",\"limits\":{{\"request_bytes\":{d},\"calls_in_flight\":{d},\"entries\":{d}}}", .{ wire.max_request_bytes, mcp_call.default_capacity, mcp_call.max_entries });
+    const limits = try arena.print(",\"limits\":{{\"request_bytes\":{d},\"status_bytes\":{d},\"calls_in_flight\":{d},\"entries\":{d}}}", .{ wire.max_request_bytes, max_status_bytes, mcp_call.default_capacity, mcp_call.max_entries });
 
     // Each command hears about its own chat and agent, and only a session with MCP tools lists them.
     const info = try client.call(arena, std.testing.io, socket_path, main_token, .info);
     try std.testing.expectEqual(wire.Status.ok, info.header.status);
-    try std.testing.expectEqualStrings(try std.mem.concat(arena, u8, &.{ "{\"protocol\":1,\"fx_version\":\"9.9.9\",\"ops\":[\"hello\",\"info\",\"call\",\"list\",\"search\",\"help\"]", limits, ",\"session_id\":\"chat-a\",\"agent\":null,\"workspace_root\":\"/w/a\"}" }), info.bytes);
+    try std.testing.expectEqualStrings(try std.mem.concat(arena, u8, &.{ "{\"protocol\":1,\"fx_version\":\"9.9.9\",\"ops\":[\"hello\",\"info\",\"status\",\"call\",\"list\",\"search\",\"help\"]", limits, ",\"session_id\":\"chat-a\",\"agent\":null,\"workspace_root\":\"/w/a\"}" }), info.bytes);
     const sub_info = try client.call(arena, std.testing.io, socket_path, sub_token, .info);
-    try std.testing.expectEqualStrings(try std.mem.concat(arena, u8, &.{ "{\"protocol\":1,\"fx_version\":\"9.9.9\",\"ops\":[\"hello\",\"info\"]", limits, ",\"session_id\":\"chat-b\",\"agent\":\"reviewer\",\"workspace_root\":null}" }), sub_info.bytes);
+    try std.testing.expectEqualStrings(try std.mem.concat(arena, u8, &.{ "{\"protocol\":1,\"fx_version\":\"9.9.9\",\"ops\":[\"hello\",\"info\",\"status\"]", limits, ",\"session_id\":\"chat-b\",\"agent\":\"reviewer\",\"workspace_root\":null}" }), sub_info.bytes);
     const hello = try client.call(arena, std.testing.io, socket_path, sub_token, .hello);
-    try std.testing.expectEqualStrings(try std.mem.concat(arena, u8, &.{ "{\"protocol\":1,\"fx_version\":\"9.9.9\",\"ops\":[\"hello\",\"info\"]", limits, "}" }), hello.bytes);
+    try std.testing.expectEqualStrings(try std.mem.concat(arena, u8, &.{ "{\"protocol\":1,\"fx_version\":\"9.9.9\",\"ops\":[\"hello\",\"info\",\"status\"]", limits, "}" }), hello.bytes);
 
     const forged = try client.call(arena, std.testing.io, socket_path, @splat(7), .info);
     try std.testing.expectEqual(wire.Status.refused, forged.header.status);
@@ -1962,6 +2079,127 @@ test "hello and info answer at once for the token's own command, with no check, 
     const ended = try client.call(arena, std.testing.io, socket_path, sub_token, .info);
     try std.testing.expectEqual(wire.Status.refused, ended.header.status);
     try std.testing.expectEqual(wire.Reason.unauthorized, ended.header.reason.?);
+}
+
+test "a status shows, cleaned, on the row of the shell call that follows its command, with no check, and shows nothing once no shell call follows" {
+    if (!supported) return error.SkipZigTest;
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    // A permission check would wait forever, and would deny.
+    var tool: FakeTool = .{ .allow = false };
+    tool.gate.store(true, .release);
+    defer tool.gate.store(false, .release);
+    // Another command keeps the bridge open after this one ends.
+    const other = try register(tool.agentCapability(), null, "", .{ .chat = "chat-a" });
+    defer endCommandAndUnfollow(other);
+    const registration = try register(tool.agentCapability(), .{ .shell_call = .{ .turn_id = 4, .call_id = "shell-1" } }, "", .{ .chat = "chat-a" });
+    var running = true;
+    defer if (running) endCommandAndUnfollow(registration);
+    const socket_path = try arena.dupe(u8, registration.environment()[0].value);
+    const token = wire.parseToken(registration.environment()[1].value).?;
+
+    // Escapes show as text, line breaks as spaces, and the line is cut on a whole character.
+    const set = try client.call(arena, std.testing.io, socket_path, token, .{ .status = "linking\n3/7 \x1b[31mred" });
+    try std.testing.expectEqual(wire.Status.ok, set.header.status);
+    try std.testing.expectEqualStrings("", set.bytes);
+    try std.testing.expectEqual(@as(u32, 1), tool.statuses.load(.acquire));
+    try std.testing.expectEqualStrings("linking 3/7 \\x1b[31mred", tool.last_status[0..tool.last_status_len]);
+    try std.testing.expectEqualStrings("shell-1", tool.last_row_call[0..tool.last_row_call_len]);
+    const long = try client.call(arena, std.testing.io, socket_path, token, .{ .status = text_utils.repeat("ab", 98) ++ "\u{00e9}" ++ text_utils.repeat("c", 100) });
+    try std.testing.expectEqual(wire.Status.ok, long.header.status);
+    const cut = tool.last_status[0..tool.last_status_len];
+    // The two bytes of the e with an accent cross the cut, so both go.
+    try std.testing.expectEqualStrings(text_utils.repeat("ab", 98) ++ "...", cut);
+    // Empty clears the line, and is shown as such.
+    _ = try client.call(arena, std.testing.io, socket_path, token, .{ .status = "" });
+    try std.testing.expectEqual(@as(u32, 3), tool.statuses.load(.acquire));
+    try std.testing.expectEqual(@as(usize, 0), tool.last_status_len);
+    try std.testing.expect(!tool.authorizing.load(.acquire));
+    try std.testing.expectEqual(@as(u32, 0), tool.calls.load(.acquire));
+
+    // A surface that shows no status still hears an ok: the status only shows.
+    tool.shows_status = false;
+    const unshown = try client.call(arena, std.testing.io, socket_path, token, .{ .status = "hidden" });
+    try std.testing.expectEqual(wire.Status.ok, unshown.header.status);
+    try std.testing.expectEqual(@as(u32, 3), tool.statuses.load(.acquire));
+    tool.shows_status = true;
+
+    // A forged token shows nothing.
+    const forged = try client.call(arena, std.testing.io, socket_path, @splat(7), .{ .status = "forged" });
+    try std.testing.expectEqual(wire.Reason.unauthorized, forged.header.reason.?);
+    try std.testing.expectEqual(@as(u32, 3), tool.statuses.load(.acquire));
+
+    // With no shell call following the command, nothing shows, and no capability opens.
+    unfollow(registration);
+    const opens = tool.opens.load(.acquire);
+    const yielded = try client.call(arena, std.testing.io, socket_path, token, .{ .status = "yielded" });
+    try std.testing.expectEqual(wire.Status.ok, yielded.header.status);
+    try std.testing.expectEqual(@as(u32, 3), tool.statuses.load(.acquire));
+    try std.testing.expectEqual(opens, tool.opens.load(.acquire));
+
+    // A later shell call that follows the command shows the next one on its own row.
+    const followed = follow(commandId(registration), tool.agent_id, .{ .shell_call = .{ .turn_id = 5, .call_id = "shell-2" } }).?;
+    _ = try client.call(arena, std.testing.io, socket_path, token, .{ .status = "again" });
+    try std.testing.expectEqual(@as(u32, 4), tool.statuses.load(.acquire));
+    try std.testing.expectEqualStrings("shell-2", tool.last_row_call[0..tool.last_row_call_len]);
+
+    // An agent that ended shows nothing, and the command hears why.
+    tool.ended.store(true, .release);
+    const after_agent = try client.call(arena, std.testing.io, socket_path, token, .{ .status = "late" });
+    try std.testing.expectEqual(wire.Status.failed, after_agent.header.status);
+    try std.testing.expectEqual(@as(u32, 4), tool.statuses.load(.acquire));
+    tool.ended.store(false, .release);
+
+    // A command's end takes its token's statuses with it.
+    endCommandAndUnfollow(followed);
+    running = false;
+    const ended = try client.call(arena, std.testing.io, socket_path, token, .{ .status = "gone" });
+    try std.testing.expectEqual(wire.Reason.unauthorized, ended.header.reason.?);
+    try std.testing.expectEqual(@as(u32, 4), tool.statuses.load(.acquire));
+}
+
+fn releaseOpen(tool: *FakeTool) void {
+    const io = io_mod.getIo();
+    bridge.mutex.lockUncancelable(io);
+    defer bridge.mutex.unlock(io);
+    tool.hold_open.store(false, .release);
+    bridge.changed.broadcast(io);
+}
+
+test "a status or a call keeps its own copy of its row's shell call id, which the shell call's turn frees once it stops following" {
+    if (!supported) return error.SkipZigTest;
+    const operations = [_]wire.Operation{ .{ .status = "linking" }, .{ .call = .{ .tool = "mcp_s_t", .arguments_json = "{}" } } };
+    for (operations) |operation| {
+        var tool: FakeTool = .{};
+        tool.hold_open.store(true, .release);
+        // The shell call's id, which its turn's arena owns.
+        var call_id = "shell-1".*;
+        const registration = try register(tool.agentCapability(), .{ .shell_call = .{ .turn_id = 4, .call_id = &call_id } }, "", .{});
+        const id = commandId(registration);
+        errdefer commandEnded(id);
+        var request: PendingCall = .{
+            .arena_state = .init(std.testing.allocator),
+            .socket_path = registration.environment()[0].value,
+            .token = wire.parseToken(registration.environment()[1].value).?,
+            .operation = operation,
+        };
+        defer request.arena_state.deinit();
+        request.start.set(io_mod.getIo());
+        const thread = try std.Thread.spawn(.{}, PendingCall.run, .{&request});
+        // The request opens its agent's capability while the shell call
+        // stops following, returns, and its turn ends.
+        const reached = waitFor(&tool.opening);
+        unfollow(registration);
+        @memcpy(&call_id, "freed!!");
+        releaseOpen(&tool);
+        thread.join();
+        commandEnded(id);
+        try settle();
+        try reached;
+        try std.testing.expectEqual(wire.Status.ok, request.reply.?.header.status);
+        try std.testing.expectEqualStrings("shell-1", tool.last_row_call[0..tool.last_row_call_len]);
+    }
 }
 
 /// The session the core keeps for `registration`'s command.
@@ -2209,11 +2447,18 @@ const PendingCall = struct {
     arena_state: std.heap.ArenaAllocator,
     socket_path: []const u8,
     token: mcp_call.Token,
+    operation: wire.Operation = .{ .call = .{ .tool = "mcp_s_t", .arguments_json = "{}" } },
     reply: ?client.Reply = null,
     err: ?anyerror = null,
     done: std.atomic.Value(bool) = .init(false),
+    /// Set once every call of its `startCalls` has its thread, or once a
+    /// spawn failed; `aborted` then says that the call never runs.
+    start: std.Io.Event = .unset,
+    aborted: std.atomic.Value(bool) = .init(false),
 
     fn run(self: *PendingCall) void {
+        self.start.waitUncancelable(io_mod.getIo());
+        if (self.aborted.load(.acquire)) return;
         defer {
             self.done.store(true, .release);
             // Wakes a test that waits on the bridge for a call to end.
@@ -2222,7 +2467,7 @@ const PendingCall = struct {
             bridge.changed.broadcast(io);
             bridge.mutex.unlock(io);
         }
-        self.reply = client.call(self.arena_state.allocator(), io_mod.getIo(), self.socket_path, self.token, .{ .call = .{ .tool = "mcp_s_t", .arguments_json = "{}" } }) catch |err| {
+        self.reply = client.call(self.arena_state.allocator(), io_mod.getIo(), self.socket_path, self.token, self.operation) catch |err| {
             self.err = err;
             return;
         };
@@ -2770,14 +3015,27 @@ test "the turn-wait limit is two minutes unless a positive number of millisecond
 const v0_0_18_reasons = [_][]const u8{ "closed", "unauthorized", "unsupported_version", "busy", "malformed", "too_large" };
 
 /// Starts one call per entry of `calls`, each on its own thread, as the
-/// command of `registration`.
+/// command of `registration`. No call starts until every thread does, so a
+/// failed spawn joins the started threads before any of them calls.
 fn startCalls(calls: []PendingCall, threads: []std.Thread, registration: *Registration) !void {
+    const io = io_mod.getIo();
     for (calls) |*pending| pending.* = .{
         .arena_state = .init(std.testing.allocator),
         .socket_path = registration.environment()[0].value,
         .token = wire.parseToken(registration.environment()[1].value).?,
     };
-    for (calls, threads) |*pending, *thread| thread.* = try std.Thread.spawn(.{}, PendingCall.run, .{pending});
+    errdefer for (calls) |*pending| pending.arena_state.deinit();
+    var started: usize = 0;
+    errdefer for (calls[0..started], threads[0..started]) |*pending, thread| {
+        pending.aborted.store(true, .release);
+        pending.start.set(io);
+        thread.join();
+    };
+    for (calls, threads) |*pending, *thread| {
+        thread.* = try std.Thread.spawn(.{}, PendingCall.run, .{pending});
+        started += 1;
+    }
+    for (calls) |*pending| pending.start.set(io);
 }
 
 fn finishCalls(calls: []PendingCall, threads: []std.Thread) void {

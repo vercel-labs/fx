@@ -34,11 +34,11 @@ pub const Deps = struct {
     current_executable_path: CurrentExecutablePathFn = currentExecutablePathDefault,
 };
 
-/// What Ctrl+G says while the relaunch waits, and the ways out of the wait.
+/// What Ctrl+G says while the relaunch waits for the running turns.
 /// A turn stops at its next step and goes on after the restart, unless it
 /// cannot stop there, such as a turn on a provider other than the gateway,
 /// which runs to its end (`orchestrator.zig` `canStopForRestart`).
-const restart_waits_notice = "update ready · restarts when the turn stops · ctrl+g cancel · esc esc stop turn · /quit skip";
+const restart_waits_notice = "fx restarts for the update when the turn pauses; Ctrl+G cancels";
 const restart_cancelled_notice = "restart cancelled; Ctrl+G restarts for the update later";
 const restart_releasing_notice = "fx is restarting for the update now";
 /// What a prompt sent in the moment after the held turns were let go for an
@@ -46,7 +46,7 @@ const restart_releasing_notice = "fx is restarting for the update now";
 /// composer is empty (`finishWaitingRestart`).
 const restart_held_submit_notice = "fx restarts for the update once the prompt is empty; clear it, or send it after the restart";
 /// What Ctrl+G says when stopping now would lose or cut off work.
-const restart_when_idle_notice = "update ready · restarts when idle · ctrl+g cancel · /quit skip";
+const restart_when_idle_notice = "fx restarts for the update when idle; Ctrl+G cancels";
 
 /// Quiet time after the last key press before an idle automatic update restart
 /// starts (`collectUpgradeFacts`).
@@ -385,7 +385,9 @@ pub fn Runtime(comptime App: type) type {
         fn draftNotice(app: *App, agent: *AppAgent) ?[]const u8 {
             const other_screen_draft_notice = "submit or clear the prompt on another screen before updating";
             if (comptime @hasField(App, "input_runtime")) {
-                if (app.input_runtime.paste.active()) return "finish the paste before updating";
+                // A stalled paste's late rest still comes: the new fx would
+                // read it as keys.
+                if (app.input_runtime.paste.active() or app.input_runtime.late_paste.active()) return "finish the paste before updating";
                 if (app.input_runtime.composerHoldsInput()) return "submit or clear the current prompt before updating";
             }
             if (comptime agents.hasAgentField(App, "pending_images")) {
@@ -636,7 +638,7 @@ pub fn Runtime(comptime App: type) type {
             }
             if (draftNotice(app, agent)) |notice| return notice;
             if (comptime @hasField(App, "terminal_input_runtime")) {
-                if (app.terminal_input_runtime.hasPendingTerminalAction()) return "finish the key sequence before updating";
+                if (app.terminal_input_runtime.hasPendingTerminalInput()) return "finish the key sequence before updating";
             }
             return null;
         }
@@ -853,7 +855,10 @@ const TestWorker = struct {
 };
 
 const TestTerminalInputRuntime = struct {
+    /// The escape decoder holds an unfinished sequence.
     terminal_action_pending: bool = false,
+    /// The theme monitor or the cursor probe holds bytes as a possible
+    /// terminal reply.
     input_pending: bool = false,
     inner: ui_input_runtime.Runtime = .{},
 
@@ -861,12 +866,9 @@ const TestTerminalInputRuntime = struct {
         self.inner.deinit(alloc);
     }
 
-    fn hasPendingTerminalAction(self: *const TestTerminalInputRuntime) bool {
-        return self.terminal_action_pending;
-    }
-
+    /// As `input.Runtime.hasPendingTerminalInput`, every holder's bytes.
     fn hasPendingTerminalInput(self: *const TestTerminalInputRuntime) bool {
-        return self.input_pending;
+        return self.terminal_action_pending or self.input_pending;
     }
 
     pub fn hasDeferredSessionInput(self: *const TestTerminalInputRuntime) bool {
@@ -1485,6 +1487,24 @@ test "app_upgrade_runtime waits for a draft to be sent or cleared before the res
     try std.testing.expect(app.should_exit);
 }
 
+test "app_upgrade_runtime waits while a stalled paste's late rest is dropped, so the new fx reads none of it as keys" {
+    var app = TestApp{ .alloc = std.testing.allocator };
+    defer app.deinit();
+    app.upgrader.state = .ready;
+    app.input_runtime.late_paste.begin(.composer, 0);
+    var deps_state = TestDepsState{};
+
+    const outcome = try Runtime(TestApp).applyReadyUpgradeWithDeps(&app, (&app).agent(), deps_state.deps());
+    try std.testing.expectEqual(ApplyOutcome.waiting, outcome);
+    try std.testing.expectEqual(auto_upgrade.RestartWait.when_idle, app.upgrader.restart);
+    Runtime(TestApp).collectUpgradeFacts(&app);
+    try std.testing.expect(!app.should_exit);
+
+    _ = app.input_runtime.late_paste.end(.late_end_marker);
+    Runtime(TestApp).collectUpgradeFacts(&app);
+    try std.testing.expect(app.should_exit);
+}
+
 test "app_upgrade_runtime still refuses while a response streams in an app that cannot stop turns between steps" {
     var stream_app = StreamOnlyApp{ .alloc = std.testing.allocator };
     defer stream_app.notices.deinit(std.testing.allocator);
@@ -1892,7 +1912,7 @@ test "app_upgrade_runtime says the restart is under way once however often Ctrl+
     try std.testing.expectEqual(auto_upgrade.RestartWait.releasing, app.upgrader.restart);
 }
 
-test "app_upgrade_runtime names the ways out of the restart wait" {
+test "app_upgrade_runtime says when the waiting restart comes and how to cancel it" {
     var app = TestApp{ .alloc = std.testing.allocator };
     defer app.deinit();
     app.upgrader.state = .ready;
@@ -1902,7 +1922,7 @@ test "app_upgrade_runtime names the ways out of the restart wait" {
     const outcome = try Runtime(TestApp).applyReadyUpgradeWithDeps(&app, (&app).agent(), deps_state.deps());
     try std.testing.expectEqual(ApplyOutcome.waiting, outcome);
     try std.testing.expectEqualStrings(
-        "update ready · restarts when the turn stops · ctrl+g cancel · esc esc stop turn · /quit skip",
+        "fx restarts for the update when the turn pauses; Ctrl+G cancels",
         app.notices.items,
     );
 }
@@ -2227,6 +2247,21 @@ test "app_upgrade_runtime auto-restart holds while a terminal key sequence is pe
     try expectAutoRestartHeldUntilCleared(&app, struct {
         fn clear(target: *TestApp) void {
             target.terminal_input_runtime.terminal_action_pending = false;
+        }
+    }.clear);
+}
+
+test "app_upgrade_runtime auto-restart holds while the theme monitor or the cursor probe holds a key's bytes" {
+    var app = TestApp{ .alloc = std.testing.allocator };
+    defer app.deinit();
+    app.upgrader.state = .ready;
+    // A lone Esc they hold as the start of a terminal reply, with nothing
+    // in the escape decoder.
+    app.terminal_input_runtime.input_pending = true;
+
+    try expectAutoRestartHeldUntilCleared(&app, struct {
+        fn clear(target: *TestApp) void {
+            target.terminal_input_runtime.input_pending = false;
         }
     }.clear);
 }

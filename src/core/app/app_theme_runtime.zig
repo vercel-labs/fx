@@ -26,8 +26,27 @@ pub const State = struct {
     settings_seen: bool = false,
     /// The active theme's files as last seen, and the theme they are for.
     files_stamp: ?u64 = null,
-    files_for_buf: [64]u8 = undefined,
+    files_for_buf: [themes.max_theme_name_bytes]u8 = undefined,
     files_for_len: usize = 0,
+    /// The theme `/theme` chose while a finalize read the theme, which the
+    /// loop applies once the hold ends (`main.zig` `collectThemeFacts`).
+    held_choice: ?HeldChoice = null,
+
+    /// Keeps `value`, a value `/theme` took, as the choice to apply once
+    /// the hold ends, in place of one kept before.
+    pub fn holdChoice(self: *State, value: []const u8) void {
+        // A reserved word, or a name that loads, which `validThemeName` bounds.
+        std.debug.assert(value.len <= themes.max_theme_name_bytes);
+        var choice: HeldChoice = .{ .len = value.len };
+        @memcpy(choice.buf[0..value.len], value);
+        self.held_choice = choice;
+    }
+
+    /// The choice that waits, which the caller applies, and none after.
+    pub fn takeHeldChoice(self: *State) ?HeldChoice {
+        defer self.held_choice = null;
+        return self.held_choice;
+    }
 
     fn filesFor(self: *const State) []const u8 {
         return self.files_for_buf[0..self.files_for_len];
@@ -46,6 +65,15 @@ pub const State = struct {
     pub fn noteShownFiles(self: *State, source: *const themes.Source) void {
         const name = shared_theme.sourceName();
         self.noteFiles(name orelse "", if (name) |text| source.filesStamp(text) else null);
+    }
+};
+
+pub const HeldChoice = struct {
+    buf: [themes.max_theme_name_bytes]u8 = undefined,
+    len: usize,
+
+    pub fn text(self: *const HeldChoice) []const u8 {
+        return self.buf[0..self.len];
     }
 };
 
@@ -103,6 +131,23 @@ pub fn Runtime(comptime App: type) type {
             const body = try app.alloc.print("{f} · from settings.json", .{text_utils.terminalSafe(wanted)});
             defer app.alloc.free(body);
             try app.writeDomainNotice(.{ .topic = "theme", .tone = .neutral, .body = body }, true);
+        }
+
+        /// Marks `settings.json` as read when it names `value`, the held
+        /// `/theme` choice that the caller just said does not load, so the
+        /// next check does not say it again. A theme another surface saved
+        /// since still applies.
+        pub fn noteSettingsNaming(app: *App, value: []const u8) !void {
+            const home = io_mod.homeDir() orelse return;
+            // The stamp before the read, so a write between the two shows
+            // as a change at the next check.
+            const stamp = try profile_shortcuts.stampOf(app.alloc, home);
+            const saved = try readSettingsTheme(app.alloc, home) orelse return;
+            defer app.alloc.free(saved);
+            const saved_value = themes.parseValue(saved) orelse return;
+            if (!std.mem.eql(u8, saved_value.text(), value)) return;
+            app.theme_sync.settings_stamp = stamp;
+            app.theme_sync.settings_seen = true;
         }
 
         /// Draws the active theme again when one of its files changed, or

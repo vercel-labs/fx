@@ -1012,7 +1012,10 @@ describe.skipIf(!tmuxAvailable())("tui: compaction activity", () => {
       const terminal = await f.launch();
       await terminal.sendText("Ordinary control request.");
       await until(() => f.counts().ordinary === 2, "ordinary held request");
-      await terminal.waitForText(/Working \(/, 5000);
+      // The running turn's own row carries its token counts; the starting wait's row, which can still show just
+      // after the request left, has none.
+      const working = await terminal.waitForPane((pane) => /\(\d+s\) \(↑\d+/.test(pane), 5000);
+      expect(working).toMatch(/Working \(\d+s\) \(↑\d+/);
       expect(f.counts().summaries).toBe(0);
       expect(f.durable()).toBe(0);
       f.ordinaryHold.release("ORDINARY_CONTROL_OK_727a");
@@ -1444,7 +1447,8 @@ async function readAroundNotice(middle: NoticeMiddle) {
       await live.waitForPane((pane) => pane.includes(NOTICE_REJECTION) && pane.includes("press Esc"), 15_000);
       await live.sendKeys("Enter");
     } else if (middle === "effort") {
-      await live.waitForPane((pane) => pane.includes("● Read a.txt") && /Working \(/.test(pane), 15_000);
+      // The step after the first read keeps the row on Running.
+      await live.waitForPane((pane) => pane.includes("● Read a.txt") && /Running \(/.test(pane), 15_000);
       await until(() => steps === 2, "the second read's request");
       await live.sendText("/effort high");
       await live.waitForText("Next turn will use reasoning effort high", 10_000);
@@ -1516,7 +1520,7 @@ describe.skipIf(!tmuxAvailable())("tui: tool rows around a notice in the middle 
     expect(liveRows).toEqual([
       `┃ ${NOTICE_PROMPT}`,
       "● Read a.txt",
-      `⚠ ${NOTICE_REJECTION}`,
+      `! ${NOTICE_REJECTION}`,
       "● Read b.txt, c.txt",
       `  ${NOTICE_DONE}`,
     ]);
@@ -1532,7 +1536,7 @@ describe.skipIf(!tmuxAvailable())("tui: tool rows around a notice in the middle 
     expect(liveRows).toEqual([
       `┃ ${NOTICE_PROMPT}`,
       "● Read a.txt",
-      `* Next turn will use reasoning effort high for ${FAKE_GATEWAY_MODEL}`,
+      `» Next turn will use reasoning effort high for ${FAKE_GATEWAY_MODEL}`,
       "● Read b.txt, c.txt",
       `  ${NOTICE_DONE}`,
     ]);
@@ -1749,27 +1753,27 @@ const REOPEN_TURNS: ReopenTurn[] = [
       { id: "fold-grep", name: "read_tool_result", input: { handle: "T2" } },
     ],
     rows: ["● Re-read 2 earlier results from before compaction"],
-    full: ["● Reopened earlier read of client.rs", "● Reopened earlier search for \"ws.ping\""],
+    full: ["● Read earlier output from client.rs", "● Read earlier search results for \"ws.ping\""],
   },
   {
     prompt: "Reopen by query.", done: "QUERY_ROWS_DONE_2c3",
     calls: [{ id: "query-grep", name: "read_tool_result", input: { handle: "T2", query: "ws.ping" } }],
-    rows: ["● Reopened earlier search for \"ws.ping\""],
-    full: ["● Reopened earlier search for \"ws.ping\""],
+    rows: ["● Read earlier search results for \"ws.ping\""],
+    full: ["● Read earlier search results for \"ws.ping\""],
   },
   {
     // A later page does not hold the record's first line.
     prompt: "Reopen a later page.", done: "PAGE_ROWS_DONE_3d4",
     calls: [{ id: "page-log", name: "read_tool_result", input: { handle: "T3", start_byte: 30 } }],
     // The command's short form, as its own row showed it: "Ran git log --oneline".
-    rows: ["● Reopened earlier run of git log --oneline"],
-    full: ["● Reopened earlier run of git log --oneline"],
+    rows: ["● Read earlier output from git log --oneline"],
+    full: ["● Read earlier output from git log --oneline"],
   },
   {
     prompt: "Reopen the turn.", done: "TURN_ROWS_DONE_4e5",
     calls: [{ id: "turn-open", name: "read_tool_result", input: { handle: "M1" } }],
-    rows: ["● Reopened an earlier turn"],
-    full: ["● Reopened an earlier turn"],
+    rows: ["● Read an earlier turn"],
+    full: ["● Read an earlier turn"],
   },
 ];
 
@@ -1811,13 +1815,13 @@ const LARGE_TURNS: ReopenTurn[] = [
       { id: "large-fold-2", name: "read_tool_result", input: { handle: "T2" } },
     ],
     rows: ["● Re-read 2 earlier results from before compaction"],
-    full: ["● Reopened earlier read of large-1.txt", "● Reopened earlier read of large-2.txt"],
+    full: ["● Read earlier output from large-1.txt", "● Read earlier output from large-2.txt"],
   },
   {
     prompt: "Reopen one large.", done: "LARGE_ONE_DONE_8c9",
     calls: [{ id: "large-one", name: "read_tool_result", input: { handle: "T3" } }],
-    rows: ["● Reopened earlier read of large-3.txt"],
-    full: ["● Reopened earlier read of large-3.txt"],
+    rows: ["● Read earlier output from large-3.txt"],
+    full: ["● Read earlier output from large-3.txt"],
   },
 ];
 const REOPEN_LARGE_ROWS: ReopenScenario = {
@@ -1849,20 +1853,20 @@ const HOSTILE_TURNS: ReopenTurn[] = [
   {
     prompt: "Reopen the colored tool.", done: "HOSTILE_COLORED_DONE_0e1",
     calls: [{ id: "reopen-colored", name: "read_tool_result", input: { handle: "T1" } }],
-    rows: ["● Reopened earlier use of S to \\x1b[31mboom"],
-    full: ["● Reopened earlier use of S to \\x1b[31mboom"],
+    rows: ["● Read earlier output from S to \\x1b[31mboom"],
+    full: ["● Read earlier output from S to \\x1b[31mboom"],
   },
   {
     prompt: "Reopen the linked tool.", done: "HOSTILE_LINKED_DONE_1f2",
     calls: [{ id: "reopen-linked", name: "read_tool_result", input: { handle: "T2" } }],
-    rows: ["● Reopened earlier use of S to \\x1b]8;;https://evil.example\\x07click\\x1b]8;;\\x07"],
-    full: ["● Reopened earlier use of S to \\x1b]8;;https://evil.example\\x07click\\x1b]8;;\\x07"],
+    rows: ["● Read earlier output from S to \\x1b]8;;https://evil.example\\x07click\\x1b]8;;\\x07"],
+    full: ["● Read earlier output from S to \\x1b]8;;https://evil.example\\x07click\\x1b]8;;\\x07"],
   },
   {
     prompt: "Reopen the provider search.", done: "HOSTILE_SEARCH_DONE_2a3",
     calls: [{ id: "reopen-search", name: "read_tool_result", input: { handle: "T3" } }],
-    rows: ["● Reopened earlier search for \"zig 0.17\""],
-    full: ["● Reopened earlier search for \"zig 0.17\""],
+    rows: ["● Read earlier search results for \"zig 0.17\""],
+    full: ["● Read earlier search results for \"zig 0.17\""],
   },
 ];
 const REOPEN_HOSTILE_ROWS: ReopenScenario = {
@@ -2047,7 +2051,7 @@ describe.skipIf(!tmuxAvailable())("tui: saved calls reopened after a compaction"
       for (const { turn, live, resumed } of rows) {
         console.log(`${cols} cols, ${turn.prompt}: live ${JSON.stringify(live)} resumed ${JSON.stringify(resumed)}`);
       }
-      console.log(`${cols} cols, Ctrl+O: ${JSON.stringify(full.match(/● (?:Opened|Opening|Reopened|Reopening|Re-read)[^●┃]*/g))}`);
+      console.log(`${cols} cols, Ctrl+O: ${JSON.stringify(full.match(/● (?:Read earlier|Read an earlier|Re-read)[^●┃]*/g))}`);
       for (const { turn, live, resumed } of rows) {
         expect(live).toHaveLength(turn.rows.length);
         live.forEach((shown, index) => expectRowFits(shown, turn.rows[index]!, cols));
@@ -2063,7 +2067,7 @@ describe.skipIf(!tmuxAvailable())("tui: saved calls reopened after a compaction"
     const scenario = REOPEN_LARGE_ROWS;
     const { rows, full, resized, stored } = await reopenSavedCalls(120, scenario);
     for (const { cols, rows: shown } of resized) console.log(`resized to ${cols} cols: ${JSON.stringify(shown)}`);
-    console.log(`after the resizes, Ctrl+O: ${JSON.stringify(full.match(/● (?:Opened|Opening|Reopened|Reopening|Re-read)[^●┃]*/g))}`);
+    console.log(`after the resizes, Ctrl+O: ${JSON.stringify(full.match(/● (?:Read earlier|Read an earlier|Re-read)[^●┃]*/g))}`);
     // Each reopened result has a stored copy, so the transcript dropped it.
     expect(stored).toEqual(scenario.turns.flatMap((turn) => turn.calls.map((call) => call.id)));
     expect(resized.map(({ cols }) => cols)).toEqual([40, 120]);
@@ -2090,7 +2094,7 @@ describe.skipIf(!tmuxAvailable())("tui: saved calls reopened after a compaction"
     for (const { turn, live, resumed } of rows) {
       console.log(`${turn.prompt}: live ${JSON.stringify(live)} resumed ${JSON.stringify(resumed)}`);
     }
-    console.log(`Ctrl+O: ${JSON.stringify(full.match(/● (?:Opened|Opening|Reopened|Reopening|Re-read)[^●┃]*/g))}`);
+    console.log(`Ctrl+O: ${JSON.stringify(full.match(/● (?:Read earlier|Read an earlier|Re-read)[^●┃]*/g))}`);
     scenario.turns.forEach((turn, index) => {
       expect(rows[index]!.live).toEqual(turn.rows);
       expect(rows[index]!.resumed).toEqual(turn.rows);
