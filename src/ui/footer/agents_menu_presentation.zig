@@ -138,12 +138,12 @@ const Columns = struct {
         var model: usize = 0;
         for (projection.rows) |row| {
             const branch = branchWidth(row);
-            name = @max(name, branch + text_utils.terminalSafeVisibleWidth(row.name));
-            title = @max(title, text_utils.terminalSafeVisibleWidth(titleOf(row)));
-            state = @max(state, text_utils.terminalSafeVisibleWidth(row.state));
-            profile = @max(profile, text_utils.terminalSafeVisibleWidth(row.profile));
+            name = @max(name, branch + row_text.terminalSafeSingleLineWidth(row.name));
+            title = @max(title, row_text.terminalSafeSingleLineWidth(titleOf(row)));
+            state = @max(state, row_text.terminalSafeSingleLineWidth(row.state));
+            profile = @max(profile, row_text.terminalSafeSingleLineWidth(row.profile));
             var model_buf: [model_label_bytes]u8 = undefined;
-            model = @max(model, text_utils.terminalSafeVisibleWidth(modelLabel(row, &model_buf)));
+            model = @max(model, row_text.terminalSafeSingleLineWidth(modelLabel(row, &model_buf)));
         }
         name = @min(name, max_name_width);
         state = @min(state, max_state_width);
@@ -678,6 +678,21 @@ test "a purpose is drawn as a title is: control bytes, bidi overrides, and wide 
     const long = [_]AgentsMenuRow{.{ .name = "scout", .subagent = true, .title = "", .purpose = "日本語日本語日本語日本語", .state = "idle" }};
     try expectRows(.{ .rows = &long }, 30, 1, &.{
         "  └ scout  日本語日本…   idle",
+    });
+}
+
+test "the agent list's columns count emoji sequences and flattened whitespace as a row draws them" {
+    // A heart with its emoji variation selector takes two columns, and a run
+    // of tabs and line breaks draws as one space.
+    const rows = [_]AgentsMenuRow{
+        .{ .name = "main", .title = "Ship it \u{2764}\u{fe0f}", .state = "idle" },
+        .{ .name = "docs", .subagent = true, .title = "Fix\t\tthe\nbug", .state = "working", .state_tone = .active },
+    };
+    try expectRows(.{ .rows = &rows }, 80, max_inline_rows, &.{
+        "  Agents 2",
+        "",
+        "  main    Ship it \u{2764}\u{fe0f}   idle",
+        "  └ docs  Fix the bug  working",
     });
 }
 
