@@ -73,6 +73,12 @@
 #                                                                   AcceptedSetsRule
 #   restart-default  a restart gives every subagent the default report rule
 #                                                                   IdleRuleLogged
+#   queue-sets-idle-rule  a message that waits while no work runs sets the
+#                    report rule, which no line writes              IdleRuleLogged
+#   replay-sets-rule  a replayed call of a waiting message sets its rule again
+#                                                                   ReplayChangesNothing
+#   settle-drops-queued-rule  the work waiting messages start runs under the
+#                    old rule                                       AcceptedSetsRule
 #
 # steer-queue-today-rule-refusal.cfg and -today-rule-restart.cfg are fx before
 # the report rule fixes: a refused message set the rule (FXC-4561), and only
@@ -303,6 +309,9 @@ SteerQueue steer-queue-today-rule-refusal RefusalChangesNothing
 SteerQueue steer-queue-today-rule-restart IdleRuleLogged
 SteerQueue steer-queue-mutation-accept-keeps-rule AcceptedSetsRule
 SteerQueue steer-queue-mutation-restart-default IdleRuleLogged
+SteerQueue steer-queue-mutation-queue-sets-idle-rule IdleRuleLogged
+SteerQueue steer-queue-mutation-replay-sets-rule ReplayChangesNothing
+SteerQueue steer-queue-mutation-settle-drops-queued-rule AcceptedSetsRule
 StopMessage stop-message -
 StopMessage stop-message-deep -
 StopMessage stop-message-today RefusedOnlyWhenClosing
@@ -451,6 +460,8 @@ TuiParentApproval tui-approval-simulate-nonideal simulate -simulate num=20000 -d
 #                                                   ShownOnlyWhileWaiting
 #     lend-under-picker a view lends the card under the picker it opened
 #                                                    CardYieldsToPicker
+#     lend-under-own    a view lends the card under its own prompt, such as
+#                       the sign-in a card's Sign in opens  OneAtATime
 #     lend-under-hook   a view lends the card while a hook checks its pick
 #                                                    CardYieldsToHeldPick
 #     lend-beside-hook  a view lends another card beside a held pick
@@ -485,6 +496,7 @@ ViewWaits view-waits-mutant-main-answers MainOnlyTellsOrStops
 ViewWaits view-waits-mutant-view-only OwnScreenActable
 ViewWaits view-waits-mutant-row-as-wait ShownOnlyWhileWaiting
 ViewWaits view-waits-mutant-lend-under-picker CardYieldsToPicker
+ViewWaits view-waits-mutant-lend-under-own OneAtATime
 ViewWaits view-waits-mutant-lend-under-hook CardYieldsToHeldPick
 ViewWaits view-waits-mutant-lend-beside-hook NothingLentBesideHeldPick
 ViewWaits view-waits-mutant-check-outlives-close HeldOnlyWhileOpen

@@ -56,7 +56,7 @@ const defects: { name: string; rule: string; graph: string; patches: Patch[] }[]
   {
     // The route of Codex and Grok, which reads levels only from the catalog.
     name: "catalog-only", rule: "LowestAtOnce", graph: "default",
-    patches: [{ file: join(talkerDir, "route.zig"), target: "if (self.connection.provider.fixedEfforts(model)) |fixed|", planted: "if (@as(?[]const @import(\"../shared/types.zig\").ReasoningEffort, null)) |fixed|" }],
+    patches: [{ file: join(talkerDir, "route.zig"), target: "if (self.connection.provider.fixedEfforts(model)) |fixed|", planted: "if (@as(?model_capabilities.ReasoningEffortOptions, null)) |fixed|" }],
   },
   {
     name: "fixed-minimal", rule: "NoEffortRefusal", graph: "default",

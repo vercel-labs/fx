@@ -28,6 +28,7 @@ import hashlib
 import http.server
 import importlib.util
 import json
+import math
 import os
 import re
 import resource
@@ -53,6 +54,8 @@ REPORTED_ANSWER = re.compile(re.escape(ANSWER) + r"(CAP-\d+-\d+)")
 REPORT = "Subagent report"
 SETTLE_S = 3.0
 QUIET_S = 3.0
+# stderr names this many missing tokens; measurements.json holds every one.
+PRINTED_GAPS = 20
 
 
 def text_of(message) -> str:
@@ -77,12 +80,14 @@ def text_reply(text: str) -> bytes:
 class Gateway:
     """Answers the chat's model with one step of subagent calls, holds each
     subagent's request until `released` is set, and records which answers it
-    gave and which reports the chat's model read."""
+    gave and which reports the chat's model read. After `close`, a held
+    request gets no answer."""
 
     def __init__(self, children: int):
         self.children = children
         self.lock = threading.Condition()
         self.held = 0
+        self.closed = False
         self.released = threading.Event()
         self.answered: set[str] = set()
         self.reported: set[str] = set()
@@ -108,7 +113,11 @@ class Gateway:
 
             def do_POST(self):
                 body = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)) or b"{}")
-                self.reply(gateway.answer(body), "text/event-stream")
+                data = gateway.answer(body)
+                if data is None:
+                    self.close_connection = True
+                    return
+                self.reply(data, "text/event-stream")
 
         class Server(http.server.ThreadingHTTPServer):
             daemon_threads = True
@@ -122,11 +131,15 @@ class Gateway:
                 super().handle_error(request, client_address)
 
         self.server = Server(("127.0.0.1", 0), Handler)
-        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.serving = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.serving.start()
         self.base = f"http://127.0.0.1:{self.server.server_port}"
 
-    def answer(self, body: dict) -> bytes:
-        prompt = [message for message in body.get("prompt", []) if isinstance(message, dict)]
+    def answer(self, body) -> bytes | None:
+        """The reply to one request body, or None for a task or a report that
+        the gateway gets to after it closed."""
+        messages = body.get("prompt") if isinstance(body, dict) else None
+        prompt = [message for message in messages if isinstance(message, dict)] if isinstance(messages, list) else []
         users = [index for index, message in enumerate(prompt) if message.get("role") == "user"]
         last = text_of(prompt[users[-1]]) if users else ""
         tool_after = bool(users) and any(message.get("role") == "tool" for message in prompt[users[-1] + 1:])
@@ -138,6 +151,8 @@ class Gateway:
             # fx can hand several reports to one request, each its own message.
             reports = "".join(text_of(message) for message in prompt if message.get("role") == "user" and text_of(message).startswith(REPORT))
             with self.lock:
+                if self.closed:
+                    return None
                 self.reported.update(REPORTED_ANSWER.findall(reports))
             return text_reply("CAP-REPORTS-READ")
         if last.startswith("CAP-ROUND ") and not tool_after:
@@ -149,12 +164,14 @@ class Gateway:
             ])
         return text_reply("CAP-OK")
 
-    def answer_task(self, token: str) -> bytes:
+    def answer_task(self, token: str) -> bytes | None:
         with self.lock:
             self.held += 1
             self.lock.notify_all()
         self.released.wait()
         with self.lock:
+            if self.closed:
+                return None
             self.answered.add(token)
         return text_reply(ANSWER + token)
 
@@ -175,9 +192,14 @@ class Gateway:
             return set(self.reported)
 
     def close(self):
-        """Lets every held request answer, stops serving, and frees the socket."""
+        """Ends every held request without an answer, stops serving, waits for
+        the server thread, and frees the socket. A handler that runs after
+        this changes no record."""
+        with self.lock:
+            self.closed = True
         self.released.set()
         self.server.shutdown()
+        self.serving.join()
         self.server.server_close()
 
 
@@ -254,7 +276,8 @@ def saved_answers(sessions: Path) -> set[str]:
                 records.append(record)
         if not records or records[0].get("kind") != "session_created" or records[0].get("role") != "child":
             continue
-        texts = {record.get("type"): item_text(record["data"]) for record in records if record.get("kind") == "item" and isinstance(record.get("data"), dict)}
+        texts = {record["type"]: item_text(record["data"]) for record in records
+                 if record.get("kind") == "item" and isinstance(record.get("type"), str) and isinstance(record.get("data"), dict)}
         committed = any(record.get("kind") == "turn_committed" for record in records)
         task, answer = texts.get("user", ""), texts.get("assistant", "")
         if committed and task.startswith(TASK) and answer == ANSWER + task.removeprefix(TASK):
@@ -279,16 +302,20 @@ class Terminal:
     """fx on a pseudo-terminal that answers the queries a terminal answers."""
 
     def __init__(self, binary: str, env: dict, cwd: Path, rows: int = 50, cols: int = 200):
-        master, slave = os.openpty()
-        fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
-
         def leader():
             os.setsid()
             fcntl.ioctl(0, termios.TIOCSCTTY, 0)
             resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
 
-        self.process = subprocess.Popen([binary], cwd=cwd, env=env, stdin=slave, stdout=slave, stderr=slave, preexec_fn=leader, close_fds=True)
-        os.close(slave)
+        master, slave = os.openpty()
+        try:
+            fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
+            self.process = subprocess.Popen([binary], cwd=cwd, env=env, stdin=slave, stdout=slave, stderr=slave, preexec_fn=leader, close_fds=True)
+        except BaseException:
+            os.close(master)
+            raise
+        finally:
+            os.close(slave)
         self.master = master
         self.seen = b""
 
@@ -346,6 +373,9 @@ def trace_count(trace: Path, event: str) -> int:
 
 
 def run(args) -> dict:
+    # A binary that cannot be read stops the run before it makes anything.
+    binary = str(Path(args.binary).resolve())
+    binary_sha256 = hashlib.sha256(Path(binary).read_bytes()).hexdigest()
     root = Path(args.output).resolve()
     root.mkdir(mode=0o700, parents=True, exist_ok=False)
     home, workspace = root / "home", root / "workspace"
@@ -363,8 +393,7 @@ def run(args) -> dict:
         FX_PERMISSION_MODE="full-access", FX_AUTO_UPGRADE="0", FX_SOUND="0",
         FX_TRACE_LOG=str(trace), FX_TRACE_SCOPES="host",
     )
-    binary = str(Path(args.binary).resolve())
-    report = {"binary": binary, "binary_sha256": hashlib.sha256(Path(binary).read_bytes()).hexdigest(),
+    report = {"binary": binary, "binary_sha256": binary_sha256,
               "children": args.children, "rounds": args.rounds, "samples": [], "completed": False}
     try:
         drive(Terminal(binary, env, workspace), gateway, trace, args, report)
@@ -441,15 +470,15 @@ def main() -> int:
         parser.error("--children must be at least 1")
     if args.rounds < 1:
         parser.error("--rounds must be at least 1")
-    if not args.timeout > 0:
-        parser.error("--timeout must be more than 0 seconds")
+    if not (math.isfinite(args.timeout) and args.timeout > 0):
+        parser.error("--timeout must be a finite number of seconds more than 0")
     if os.path.lexists(args.output):
         parser.error(f"--output {args.output} already exists; name a folder that does not exist yet")
     report = run(args)
     print(table(report))
     if "error" in report:
         print(f"error: {report['error']}", file=sys.stderr)
-    for gap in report["missing"][:20]:
+    for gap in report["missing"][:PRINTED_GAPS]:
         print(f"missing: {gap}", file=sys.stderr)
     print(f"completed: {report['completed']} (exit code {report.get('exit_code')}, measurements.json in {args.output})")
     return 0 if report["completed"] else 1
