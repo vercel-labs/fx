@@ -12,6 +12,9 @@
 # limit-*.cfg and hangup-limit-*.cfg are known limits: the rule named breaks.
 # simulate-*.cfg run random behaviors in ideal and non-ideal conditions;
 # SIM_RUNS sets how many (default 20000).
+# relaunch-*.cfg (TuiRelaunch.tla) check the upgrade relaunch at the exit:
+# relaunch-current-cut is today's cut, which never execs; relaunch-design-a
+# passes; the two witnesses must be violated; each mutant names its rule.
 #
 # Needs Java 11+ and tla2tools.jar, as ../README.md describes.
 set -eu
@@ -62,4 +65,14 @@ HangupClose hangup-mutant-c-no-deadline ExitWithinBudget
 HangupClose hangup-mutant-c-begin-before-words LastWords
 HangupClose hangup-mutant-c-close-during-exit OneCloser
 HangupClose hangup-simulate simulate $sim
+TuiRelaunch relaunch-design-a -
+TuiRelaunch relaunch-current-cut RelaunchOnce
+TuiRelaunch relaunch-witness-cut CutNeverExecs
+TuiRelaunch relaunch-witness-cut-fail CutNeverFails
+TuiRelaunch relaunch-mutant-exec-before-restore ExecAfterTeardown
+TuiRelaunch relaunch-mutant-cut-exec-before-save ExecAfterTeardown
+TuiRelaunch relaunch-mutant-signal-relaunches SignalNoRelaunch
+TuiRelaunch relaunch-mutant-cancel-relaunches ExecOnlyCommitted
+TuiRelaunch relaunch-mutant-exec-fail-two-lines ResumeOnce
+TuiRelaunch relaunch-mutant-double-exec ExecOnce
 EOF

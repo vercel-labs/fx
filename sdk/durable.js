@@ -395,9 +395,9 @@ function stopListening(signal, listener) {
   try {
     signal.removeEventListener("abort", listener);
   } catch {
-    // The signal keeps the listener. Once its prompt is done, that listener
-    // at most sends a cancel of a turn that is over, which changes nothing,
-    // so the prompt, its worker, and the turn's other prompts go on.
+    // The signal keeps the listener, so each listener does nothing once its
+    // prompt is done, and the prompt, its worker, and the turn's other
+    // prompts go on.
   }
 }
 
@@ -2898,12 +2898,11 @@ const retryEndWaitMs = 30_000;
 // the stream; a resume learns its turn from the first one the stream shows.
 // The stream is read only once something reads the view, its events,
 // `readable` or `result`, so a prompt nobody follows holds no read open.
-// `turnEnds` says, without reading the stream, when a view's turn is over: it
-// settles once the start found the turn already ended, or failed, or a
-// reader of the view saw the turn end, and never while the turn may still
-// run and nobody reads.
-const turnEnds = new WeakMap();
-function turnView({ messageId, resumeRequest = null, start }) {
+// `over` is called, without reading the stream, once the view's turn is
+// over: when the start found the turn already ended, or a reader of the view
+// saw the turn end, before `result` settles, and never while the turn may
+// still run and nobody reads.
+function turnView({ messageId, resumeRequest = null, start, over = () => {} }) {
   // A retried turn reports the outcome of the turn its id already ran.
   let repeated = false;
   const events = [];
@@ -2920,6 +2919,7 @@ function turnView({ messageId, resumeRequest = null, start }) {
   const finish = (value, error) => {
     if (done) return;
     done = true;
+    over();
     if (error) {
       failure = error;
       settle.reject(error);
@@ -3048,9 +3048,7 @@ function turnView({ messageId, resumeRequest = null, start }) {
   };
   // A start that found its turn's end in the log, shown or not, needs no
   // read to know the turn is over.
-  const over = started.then((start) => (start.settled || start.endWithinMs !== undefined ? null : result));
-  void over.catch(() => {});
-  turnEnds.set(view, over);
+  void started.then((start) => { if (start.settled || start.endWithinMs !== undefined) over(); }, () => {});
   return view;
 }
 
@@ -3383,13 +3381,17 @@ export function createDurableAgentFactory({ harness, defaultDurability, defaultS
       // `aborted()` says whether the prompt's signal has aborted. One that
       // aborted before the prompt's send began never stores it; `progress.sent`
       // is set as the send begins, after which an abort cancels the prompt.
+      // `progress.over` is called once the turn is over, before the caller can
+      // see it: before `accepted` rejects and before `result` settles.
       const startTurn = (type, messageId, input, retried = false, aborted = () => false, ready = null, progress = null) => {
         let accept;
         const accepted = new Promise((resolve, reject) => { accept = { resolve, reject }; });
         void accepted.catch(() => {});
+        const over = () => progress?.over?.();
         const view = turnView({
           messageId,
           resumeRequest: type === "resume" ? messageId : null,
+          over,
           start: async () => {
             try {
               const read = input === undefined || ready === null || aborted() ? input : await ready();
@@ -3472,6 +3474,7 @@ export function createDurableAgentFactory({ harness, defaultDurability, defaultS
               accept.resolve({ messageId, sessionId });
               return { log, from, attaching };
             } catch (error) {
+              over();
               accept.reject(error);
               throw error;
             }
@@ -3493,13 +3496,15 @@ export function createDurableAgentFactory({ harness, defaultDurability, defaultS
          */
         prompt(input, promptOptions = {}) {
           if (closed) throw new Error(`${label} is closed`);
-          const messageId = promptOptions.messageId ?? newId("msg");
+          // Read once, so the id the turn runs under is the one that says
+          // whether this call retries an earlier one.
+          const { messageId: givenMessageId, signal } = promptOptions;
+          const retried = givenMessageId !== undefined;
+          const messageId = givenMessageId ?? newId("msg");
           if (!validId(messageId)) throw new TypeError(`messageId must be ${idRule}`);
           if (typeof input !== "string" && !Array.isArray(input)) throw new TypeError("prompt input must be a string or an array of content blocks");
-          const signal = promptOptions.signal;
           if (signal !== undefined && (typeof signal?.addEventListener !== "function" || typeof signal?.removeEventListener !== "function")) throw new TypeError("prompt signal must be an AbortSignal");
           const aborted = signal?.aborted === true;
-          const retried = promptOptions.messageId !== undefined;
           // The input travels through the queue and the log as JSON. Its
           // images go to the session's image store first and the log names
           // them; a prompt aborted before the call stores nothing, so it
@@ -3574,6 +3579,9 @@ export function createDurableAgentFactory({ harness, defaultDurability, defaultS
               stopListening(signal, stop);
             };
             const stop = () => {
+              // A signal that cannot remove this listener still calls it after
+              // the prompt is done; a cancel then would stop a retry of it.
+              if (forgotten) return;
               forget();
               if (progress.sent) void send({ type: "cancel", messageId: newId("cnl"), target: messageId }).catch(() => {});
             };
@@ -3581,8 +3589,8 @@ export function createDurableAgentFactory({ harness, defaultDurability, defaultS
             progress.watch = (backend, sessionId) => {
               if (!forgotten) unwatch = watchTurnEnd(backend, sessionId, messageId, forget);
             };
+            progress.over = forget;
             signal.addEventListener("abort", stop, { once: true });
-            void turnEnds.get(turn).finally(forget).catch(() => {});
           }
           return turn;
         },

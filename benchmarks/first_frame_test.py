@@ -221,6 +221,93 @@ class RunOnceStartFailureTests(unittest.TestCase):
             self.assertEqual(len(os.listdir("/dev/fd")), before)
 
 
+class RunOnceInterruptTests(unittest.TestCase):
+    def test_an_interrupt_kills_and_reaps_an_fx_that_ignores_hangup(self) -> None:
+        # The deep review of #6802: closing the terminal only sent SIGHUP, so
+        # Ctrl+C left an fx that ignores it running in its own session.
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            binary = pathlib.Path(tmp) / "ignores-hangup"
+            binary.write_text(
+                f"#!{sys.executable}\n"
+                "import signal, time\n"
+                "signal.signal(signal.SIGHUP, signal.SIG_IGN)\n"
+                "print('READY', flush=True)\n"
+                "time.sleep(600)\n"
+            )
+            binary.chmod(0o755)
+            real_popen, real_select = subprocess.Popen, select.select
+            spawned: list[subprocess.Popen] = []
+
+            def recording_popen(*args, **kwargs):
+                proc = real_popen(*args, **kwargs)
+                spawned.append(proc)
+                return proc
+
+            def interrupt_once_fx_is_ready(readers, writers, errors, timeout):
+                seen = b""
+                while b"READY" not in seen:
+                    real_select(readers, [], [], READY_DEADLINE_S)
+                    seen += os.read(readers[0], 4096)
+                raise KeyboardInterrupt()
+
+            try:
+                with mock.patch.object(subprocess, "Popen", recording_popen), mock.patch.object(select, "select", interrupt_once_fx_is_ready):
+                    with self.assertRaises(KeyboardInterrupt):
+                        first_frame.run_once(str(binary), tmp, os.environ.copy(), window_s=60, marker="READY", rows=24, cols=80)
+                self.assertEqual(len(spawned), 1)
+                self.assertEqual(spawned[0].returncode, -signal.SIGKILL)
+            finally:
+                for proc in spawned:
+                    if proc.returncode is None:
+                        proc.kill()
+                        proc.wait()
+
+
+SCRIPT_PATH = pathlib.Path(__file__).with_name("first_frame.py")
+
+
+class FirstFrameUsageTests(unittest.TestCase):
+    def test_flags_out_of_range_are_usage_errors(self) -> None:
+        # The deep review of #6802: `--window inf` or `nan` never sent Ctrl+D,
+        # so run_once waited forever.
+        cases = (
+            ("--window", "inf"),
+            ("--window", "nan"),
+            ("--window", "-1"),
+            ("--runs", "0"),
+            ("--warmup", "-1"),
+            ("--rows", "0"),
+            ("--cols", "0"),
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            missing_binary = str(pathlib.Path(tmp) / "missing-fx")
+            for flag, value in cases:
+                with self.subTest(flag=flag, value=value):
+                    result = subprocess.run(
+                        [sys.executable, str(SCRIPT_PATH), "--binary", missing_binary, flag, value],
+                        capture_output=True,
+                        text=True,
+                        timeout=60,
+                    )
+                    self.assertEqual(result.returncode, 2, result.stderr)
+                    self.assertIn(f"error: {flag} must", result.stderr)
+                    self.assertNotIn("Traceback", result.stderr)
+
+    def test_the_smallest_valid_flags_pass_the_checks(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            missing_binary = str(pathlib.Path(tmp) / "missing-fx")
+            result = subprocess.run(
+                [sys.executable, str(SCRIPT_PATH), "--binary", missing_binary, "--window", "0", "--runs", "1", "--warmup", "0", "--rows", "1", "--cols", "1"],
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+            self.assertEqual(result.returncode, 1, result.stderr)
+            self.assertIn("error: not executable", result.stderr)
+
+
 def exited_unreaped_child() -> subprocess.Popen:
     """A child that has exited and is not reaped yet: a zombie."""
     child = subprocess.Popen(["true"])

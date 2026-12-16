@@ -1550,6 +1550,46 @@ test("the full terminal budget starts, refuses one more, and ends together at ex
   expect(records.every((record) => record.lifecycle === "lost")).toBe(true);
 }, 150_000);
 
+test("a process an ended terminal left in its session ends at exit after a full budget of later terminals", async () => {
+  const fixture = createFixture("fx-shell-tty-kept-slot-");
+  const budget = 64;
+  const pidFile = join(fixture.root, "left.pid");
+  // The command ends at once and leaves a process that ignores the hangup in
+  // the terminal's session, so the host keeps the terminal's launcher.
+  const responses: Parameters<typeof startFakeGateway>[0] = [
+    ttyRun(
+      "shell_tty_kept_slot_left",
+      `nohup sleep 47.25 >/dev/null 2>&1 & printf '%s' "$!" > ${JSON.stringify(`${pidFile}.tmp`)} && mv ${JSON.stringify(`${pidFile}.tmp`)} ${JSON.stringify(pidFile)}; disown; exit 0`,
+      { yield_time_ms: 30_000 },
+    ),
+  ];
+  // A full budget of terminals that end at once: the last one needs a slot
+  // that a gone terminal held.
+  for (let index = 0; index < budget; index += 1) {
+    responses.push(ttyRun(`shell_tty_kept_slot_${index}`, "true", { yield_time_ms: 30_000 }));
+  }
+  responses.push(fakeGatewayFinalText("KEPT_SLOT_DONE"));
+  const gateway = startFakeGateway(responses);
+  gateways.push(gateway);
+
+  const result = await runFx(["ask", "--json", "Leave a process, then run a full budget of terminals."], {
+    cwd: fixture.workspace,
+    env: { ...askEnv(fixture, gateway), FX_MAX_AGENT_STEPS: "100" },
+    timeoutMs: 120_000,
+  });
+  const exitedAt = Date.now();
+  expect(result.code).toBe(0);
+  const statuses = (JSON.parse(result.stdout) as {
+    tool_calls: Array<{ status: string }>;
+  }).tool_calls.map(({ status }) => status);
+  expect(statuses).toHaveLength(budget + 1);
+  expect(statuses.every((status) => status === "success")).toBe(true);
+
+  const leftPid = Number(readFileSync(pidFile, "utf8"));
+  expect(leftPid).toBeGreaterThan(0);
+  await waitUntilGone([leftPid], Math.max(0, 1_500 - (Date.now() - exitedAt)));
+}, 150_000);
+
 test("FX_SESSION_ID is exported in interactive terminals and cleared for unsaved runs, and the outer chat stays in FX_PARENT_SESSION_ID", async () => {
   const fixture = createFixture("fx-session-id-tty-");
   enableChildCooperation(fixture.home);
