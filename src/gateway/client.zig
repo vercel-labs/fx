@@ -21,6 +21,8 @@ const types = @import("../core/shared/types.zig");
 const atomic_value = @import("../core/mcp/atomic_value.zig");
 const json_comparison = @import("../core/shared/json_comparison.zig");
 const sse = @import("sse.zig");
+const gateway_charge = @import("gateway_charge.zig");
+const session_usage = @import("../core/session_usage/session_usage.zig");
 const tool_call_ids = @import("tool_call_ids.zig");
 const request_deadlines = @import("request_deadlines.zig");
 const json_depth = @import("../core/shared/json_depth.zig");
@@ -2026,7 +2028,21 @@ pub const StreamRequest = struct {
     /// requests reuse pooled keep-alive connections instead of dialing per
     /// attempt. Borrowed; must outlive every in-flight stream.
     shared_pool: ?*http_pool.HttpPool = null,
+    /// Where a stop that comes after the reply's finish leaves the request's
+    /// confirmed price, which the stop's `error.Cancelled` would otherwise
+    /// drop with the reply (`tests/tla/gateway_charge/GatewayCharge.tla`
+    /// StopKeepsConfirmed).
+    stopped_receipt: ?*?session_usage.Receipt = null,
 };
+
+/// A stop that comes after the reply's finish drops the reply, but a price
+/// the reply confirmed stays in `kept` for fx to record. A request with no
+/// confirmed price keeps nothing: a later lookup owns it.
+pub fn keepStoppedReceipt(kept: ?*?session_usage.Receipt, completion: *const types.ModelCompletion) void {
+    const out = kept orelse return;
+    if (completion.price != .reported) return;
+    out.* = .init(completion.usage, completion.price, completion.generation_id);
+}
 
 pub fn streamGatewayCompletion(
     alloc: std.mem.Allocator,
@@ -2634,6 +2650,7 @@ fn streamGatewayCompletionCoreWithOptions(
             }
         }
         if (cancel_flag.load(.seq_cst)) {
+            keepStoppedReceipt(request.stopped_receipt, &completion);
             deinitGatewayCompletion(alloc, &completion);
             return error.Cancelled;
         }
@@ -5917,6 +5934,7 @@ fn consumeSseStreamTraced(
     var finish_raw: types.ProviderFinishRaw = .{};
     var finish_usage: types.Usage = .{};
     var finish_service_tier: ?types.ProviderServiceTier = null;
+    var finish_debit: gateway_charge.Debit = .absent;
     var generation_metadata_invalid = false;
     var provider_result_identity_failure: ?types.ProviderResultIdentityFailure = null;
     // The finish named a gateway stream timeout.
@@ -6366,6 +6384,8 @@ fn consumeSseStreamTraced(
             scope.finish_resolved_provider = parseSseResolvedProvider(alloc, root);
             scope.finish_routed_model = try parseSseRoutedModel(alloc, root, requested_model);
             finish_service_tier = parseSseServiceTier(root);
+            finish_debit = gateway_charge.read(root);
+            if (finish_debit == .malformed) debug_trace.logf("sse", "finish gateway_cost=malformed", .{});
             traceSseTermination(resolved_model_trace, "valid_finish", finish_reason_holder);
             break;
         }
@@ -6418,6 +6438,7 @@ fn consumeSseStreamTraced(
     completion.finish_reason = finish_reason_holder;
     completion.finish_reason_raw = finish_raw;
     completion.usage = finish_usage;
+    completion.price = gateway_charge.price(finish_debit, completion.generation_id != null, generation_metadata_invalid);
 
     debug_trace.logf(
         "stream",
@@ -6738,12 +6759,21 @@ fn fuzzGatewayChunkedStream(_: void, smith: *std.testing.Smith) !void {
         }
         try wire.print("data: {{\"type\":\"tool-call\",\"toolCallId\":\"c1\",\"toolName\":\"read_file\",\"input\":{s}}}\n\n", .{arguments.text.items});
     }
-    try wire.print(
-        "data: {{\"type\":\"finish\",\"finishReason\":{{\"unified\":\"{s}\"}},\"providerMetadata\":{{\"gateway\":{{\"routing\":{{\"canonicalSlug\":{f}}}}}}}}}\n\ndata: [DONE]\n\n",
-        .{ if (with_tool) "tool-calls" else "stop", std.json.fmt(routed_slug.text.items, .{}) },
-    );
-
     const read_buffer = try stream_fuzz.readBuffer(arena, smith);
+    // Read after every value the saved inputs hold, so each still replays
+    // its case: the debit the finish names, as a JSON string or a number,
+    // and whether the stream names its generation (`gateway_charge.zig`).
+    var debit: stream_fuzz.Text = .{};
+    try debit.generate(arena, smith, "", "", false);
+    const debit_as_number = smith.boolWeighted(1, 4);
+    const named = smith.boolWeighted(1, 1);
+    try wire.print(
+        "data: {{\"type\":\"finish\",\"finishReason\":{{\"unified\":\"{s}\"}},\"providerMetadata\":{{\"gateway\":{{{s}\"cost\":\"0.011\",\"surchargeCost\":\"0.001\",\"gatewayCost\":",
+        .{ if (with_tool) "tool-calls" else "stop", if (named) "\"generationId\":\"" ++ charge_generation_id ++ "\"," else "" },
+    );
+    if (debit_as_number) try wire.writeAll("0.012") else try wire.print("{f}", .{std.json.fmt(debit.text.items, .{})});
+    try wire.print(",\"routing\":{{\"canonicalSlug\":{f}}}}}}}}}\n\ndata: [DONE]\n\n", .{std.json.fmt(routed_slug.text.items, .{})});
+
     var fixed = std.Io.Reader.fixed(wire_buffer.written());
     var source = fixed.limited(.unlimited, read_buffer);
     var deltas: stream_fuzz.Deltas = .{ .alloc = arena };
@@ -6768,6 +6798,17 @@ fn fuzzGatewayChunkedStream(_: void, smith: *std.testing.Smith) !void {
         try std.testing.expectEqualStrings(slug, completion.routed_model orelse return error.TestExpectedRoutedModel);
     } else {
         try std.testing.expect(completion.routed_model == null);
+    }
+    // The price is the debit when it reads as a decimal string, never zero
+    // from a malformed one, and pending while a named generation can still
+    // confirm it.
+    const confirmed: ?session_usage.Decimal = if (debit_as_number) null else session_usage.parseDecimal(debit.text.items) catch null;
+    if (confirmed) |amount| {
+        try std.testing.expectEqual(amount.pico, completion.price.reported.value.pico);
+    } else if (named) {
+        try std.testing.expectEqual(session_usage.Price.pending, completion.price);
+    } else {
+        try std.testing.expectEqual(session_usage.Price.unavailable, completion.price);
     }
 }
 
@@ -6989,6 +7030,90 @@ test "consumeSseStream captures Gateway-applied service tiers" {
         defer deinitGatewayCompletion(alloc, &completion);
         try std.testing.expectEqual(@as(?types.ProviderServiceTier, case.expected), completion.service_tier);
     }
+}
+
+const charge_generation_id = "gen_01ARZ3NDEKTSV4RRFFQ69G5FAV";
+const charge_reply_frames =
+    "data: {\"type\":\"text-start\",\"id\":\"t1\",\"providerMetadata\":{\"gateway\":{\"generationId\":\"" ++ charge_generation_id ++ "\"}}}\n\n" ++
+    "data: {\"type\":\"text-delta\",\"id\":\"t1\",\"delta\":\"pnpm 10\"}\n\n";
+
+inline fn chargeFinish(comptime gateway_fields: []const u8) []const u8 {
+    return "data: {\"type\":\"finish\",\"finishReason\":{\"unified\":\"stop\"},\"usage\":{\"inputTokens\":{\"total\":3},\"outputTokens\":{\"total\":2}},\"providerMetadata\":{\"gateway\":{" ++ gateway_fields ++ "}}}\n\n";
+}
+
+fn expectUsd(expected: []const u8, price: session_usage.Price) !void {
+    const amount = switch (price) {
+        .reported => |amount| amount,
+        else => return error.TestExpectedReportedPrice,
+    };
+    try std.testing.expectEqual(session_usage.Unit.usd, amount.unit);
+    try std.testing.expectEqual((try session_usage.parseDecimal(expected)).pico, amount.value.pico);
+}
+
+test "consumeSseStream prices a request at the Gateway debit of its first finish, surcharge included once" {
+    const alloc = std.testing.allocator;
+    const Noop = struct {
+        fn chunk(_: *anyopaque, _: []const u8) void {}
+    };
+    const payload = charge_reply_frames ++
+        chargeFinish("\"cost\":\"0.011\",\"marketCost\":\"0.011\",\"surchargeCost\":\"0.001\",\"gatewayCost\":\"0.012\"") ++
+        chargeFinish("\"gatewayCost\":\"0.5\"") ++
+        "data: [DONE]\n\n";
+    var reader = std.Io.Reader.fixed(payload);
+    var cancel_flag = std.atomic.Value(bool).init(false);
+    var completion = try consumeSseStream(alloc, &reader, undefined, Noop.chunk, null, &cancel_flag);
+    defer deinitGatewayCompletion(alloc, &completion);
+    try expectUsd("0.012", completion.price);
+    try std.testing.expectEqualStrings(charge_generation_id, completion.generation_id.?);
+    try std.testing.expectEqualStrings("pnpm 10", completion.content.?);
+}
+
+test "consumeSseStream keeps the reply whatever the debit metadata says" {
+    const alloc = std.testing.allocator;
+    const Noop = struct {
+        fn chunk(_: *anyopaque, _: []const u8) void {}
+    };
+    const Expected = union(enum) { usd: []const u8, pending, unavailable };
+    const cases = [_]struct { name: []const u8, payload: []const u8, expected: Expected }{
+        .{ .name = "byok", .payload = charge_reply_frames ++ chargeFinish("\"cost\":\"0.011\",\"upstreamInferenceCost\":\"0.011\",\"surchargeCost\":\"0.001\",\"gatewayCost\":\"0.001\""), .expected = .{ .usd = "0.001" } },
+        .{ .name = "zero", .payload = charge_reply_frames ++ chargeFinish("\"gatewayCost\":\"0\""), .expected = .{ .usd = "0" } },
+        .{ .name = "text", .payload = charge_reply_frames ++ chargeFinish("\"gatewayCost\":\"twelve\""), .expected = .pending },
+        .{ .name = "number", .payload = charge_reply_frames ++ chargeFinish("\"gatewayCost\":0.012"), .expected = .pending },
+        .{ .name = "negative", .payload = charge_reply_frames ++ chargeFinish("\"gatewayCost\":\"-0.012\""), .expected = .pending },
+        .{ .name = "base only", .payload = charge_reply_frames ++ chargeFinish("\"cost\":\"0.011\",\"surchargeCost\":\"0.001\""), .expected = .pending },
+        .{ .name = "no finish", .payload = charge_reply_frames, .expected = .pending },
+        .{ .name = "no id", .payload = "data: {\"type\":\"text-delta\",\"id\":\"t1\",\"delta\":\"pnpm 10\"}\n\n" ++ chargeFinish("\"cost\":\"0.011\""), .expected = .unavailable },
+        .{ .name = "no id, confirmed", .payload = "data: {\"type\":\"text-delta\",\"id\":\"t1\",\"delta\":\"pnpm 10\"}\n\n" ++ chargeFinish("\"gatewayCost\":\"0.012\""), .expected = .{ .usd = "0.012" } },
+        .{ .name = "conflicting id", .payload = charge_reply_frames ++ chargeFinish("\"generationId\":\"gen_01ARZ3NDEKTSV4RRFFQ69G5FAW\",\"gatewayCost\":\"0.099\""), .expected = .unavailable },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("failed case: {s}\n", .{case.name});
+        var reader = std.Io.Reader.fixed(case.payload);
+        var cancel_flag = std.atomic.Value(bool).init(false);
+        var completion = try consumeSseStream(alloc, &reader, undefined, Noop.chunk, null, &cancel_flag);
+        defer deinitGatewayCompletion(alloc, &completion);
+        try std.testing.expectEqualStrings("pnpm 10", completion.content.?);
+        switch (case.expected) {
+            .usd => |amount| try expectUsd(amount, completion.price),
+            .pending => try std.testing.expectEqual(session_usage.Price.pending, completion.price),
+            .unavailable => try std.testing.expectEqual(session_usage.Price.unavailable, completion.price),
+        }
+    }
+}
+
+test "a stop after the finish keeps only a confirmed price" {
+    var kept: ?session_usage.Receipt = null;
+    var completion: types.ModelCompletion = .{ .generation_id = charge_generation_id, .usage = .{ .input_tokens = 3 }, .price = .pending };
+    keepStoppedReceipt(&kept, &completion);
+    try std.testing.expect(kept == null);
+
+    completion.price = .{ .reported = .{ .unit = .usd, .value = try session_usage.parseDecimal("0.012") } };
+    keepStoppedReceipt(null, &completion);
+    keepStoppedReceipt(&kept, &completion);
+    const reply = kept.?.reply("gateway", .metered);
+    try expectUsd("0.012", reply.source.?.price);
+    try std.testing.expectEqualStrings(charge_generation_id, reply.source.?.request_id.?);
+    try std.testing.expectEqual(@as(?u64, 3), reply.usage.input_tokens);
 }
 
 test "consumeSseStream leaves missing and unknown service tiers unconfirmed" {

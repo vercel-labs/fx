@@ -1761,6 +1761,26 @@ function startLocalGatewayFixture(expectedPromptTail: string): LocalGatewayFixtu
   };
 }
 
+/// The reply after the command: its first line comes at once, so the
+/// command's group closes and its row reads as ran, and its end waits for
+/// `gate`, so the turn stays live until the scenario lets it finish.
+function heldCompletionResponse(gate: Promise<void>): Response {
+  const encoder = new TextEncoder();
+  const event = (value: object) => encoder.encode(`data: ${JSON.stringify(value)}\n\n`);
+  return new Response(new ReadableStream<Uint8Array>({
+    async start(controller) {
+      controller.enqueue(event({ type: "text-delta", id: "render-lab", delta: `${LOCAL_GATEWAY_COMPLETION}\n` }));
+      // Comments keep the held stream alive past the server's idle timeout.
+      const keepAlive = setInterval(() => controller.enqueue(encoder.encode(": hold\n\n")), 1_000);
+      await gate;
+      clearInterval(keepAlive);
+      controller.enqueue(event({ type: "finish", finishReason: { unified: "stop", raw: "stop" }, usage: { inputTokens: { total: 1 }, outputTokens: { total: 1 } } }));
+      controller.enqueue(encoder.encode("data: [DONE]\n\n"));
+      controller.close();
+    },
+  }), { headers: { "content-type": "text/event-stream" } });
+}
+
 function startActiveToolGatewayFixture(): LocalGatewayFixture {
   const requests: string[] = [];
   let chatRequestCount = 0;
@@ -1791,7 +1811,7 @@ function startActiveToolGatewayFixture(): LocalGatewayFixture {
         }
         requests.push(`${request.method} ${url.pathname}`);
         chatRequestCount += 1;
-        if (chatRequestCount === 2) await responseGate;
+        if (chatRequestCount === 2) return heldCompletionResponse(responseGate);
         const sse = chatRequestCount === 1
           ? [
               `data: ${JSON.stringify({ type: "tool-input-start", id: "active_tool_1", toolName: "shell" })}`,
