@@ -227,6 +227,7 @@
     {"name": "whole_png", "module": "fx", "test": "a PNG check reads fuzzed bytes and calls whole only a PNG that starts with IHDR and has an IDAT and an IEND", "iterations": 300000},
     {"name": "terminal_image_reply", "module": "fx", "test": "the theme monitor takes an image answer only whole, and holds no byte past a pause, on fuzzed terminal input", "iterations": 300000},
     {"name": "launch_terminal_input", "module": "fx", "test": "the launch reads keep every byte that is not a reply, in order, and end the last delivery, on fuzzed terminal input", "iterations": 100000},
+    {"name": "cooked_typeahead", "module": "fx", "test": "cooked type-ahead reads as one paste of its text, joins only the text that waited, and keeps every other byte in order, on fuzzed bytes", "iterations": 100000},
     {"name": "paste_marks", "module": "fx", "test": "the paste tracker counts only whole markers, knows an open paste, and keeps every other byte in order, on fuzzed bytes", "iterations": 500000},
     {"name": "decision_exits", "module": "fx", "test": "every byte a decision read is finished to a line end or a paste end before the terminal goes back, on fuzzed input", "iterations": 20000},
     {"name": "owed_replies", "module": "fx", "test": "the owed reply match counts each owed reply at most once and only whole, in one paste's suffix, and nothing after its end, on fuzzed bytes", "iterations": 200000},
