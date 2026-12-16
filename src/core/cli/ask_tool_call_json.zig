@@ -367,7 +367,20 @@ const Reader = struct {
     }
 
     fn next(self: *Reader) ?ReadByte {
+        // Each decode passes a byte that starts no escape as it is, when it
+        // holds no bytes read ahead.
+        if (self.at < self.text.len and self.text[self.at] != '\\' and self.text[self.at] != '%' and !self.holdsBytesAhead()) {
+            defer self.at += 1;
+            return .{ .byte = self.text[self.at], .at = self.at };
+        }
         return self.shown(self.decoder_count);
+    }
+
+    fn holdsBytesAhead(self: *const Reader) bool {
+        for (self.decoders[0..self.decoder_count]) |decoder| {
+            if (decoder.ahead_len > 0) return true;
+        }
+        return false;
     }
 
     /// The next byte that the first `depth` decoders show.
