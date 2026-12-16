@@ -2094,6 +2094,13 @@ fn readFileMissingPathRefusal(
     if (!std.mem.eql(u8, call.name, "read_file")) return null;
     if (isAvailableDynamicTool(input, call.name)) return null;
     if (hookPermissionOf(input) == .ask) return null;
+    // The hook answer for the missing path covers neither the directory nor its other files.
+    if (input.permission_review_turn) |turn| {
+        if (turn.permission_request_hook) |hook| {
+            const checks = hook.checks_tool orelse return null;
+            if (checks(hook.context, "glob_files") or checks(hook.context, "read_file")) return null;
+        }
+    }
 
     const tool = registeredTool(input, call.name) orelse return null;
     if (tool.executor_kind != .read_file or tool.permission_target_kind != .path_existing) return null;
@@ -15250,6 +15257,14 @@ test "read_file ENOENT admission suggests permitted siblings while keeping share
     };
     const hook_outcome = try requestPermissionOutcome(hook_input, arena, miss_call, .auto, &.{});
     try std.testing.expectEqualStrings("Path not found: src/store.rs", hook_outcome.tool_failure.?);
+
+    var hook = FakePermissionRequestHook{ .verdict = .allow };
+    hook_input.permission_review_turn.?.hook_permission = .allow;
+    hook_input.permission_review_turn.?.permission_request_hook = hook.asHook();
+    const unknown = try requestPermissionOutcome(hook_input, arena, miss_call, .yolo, &.{});
+    try std.testing.expectEqualStrings("Path not found: src/store.rs", unknown.tool_failure.?);
+    try std.testing.expect(unknown.display_output == null);
+    try std.testing.expectEqual(@as(usize, 0), hook.calls);
 }
 
 test "read_file ENOENT admission honors saved glob-parent, read-parent, and read-sibling denies" {
