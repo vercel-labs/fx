@@ -10819,6 +10819,62 @@ describe("acp: model-independent", () => {
     LIVE_TIMEOUT,
   );
 
+  // A subagent works under its own mode, not main's (RULES.md R4.3): its first toolbox menu names the tools of the
+  // lists fx holds under its own rules, so a tool its mode's deny rule hides is left out there, while main, in full
+  // access, names it, and a server no rule names shows its tools to both (src/acp/prompt.zig runSubagentChild,
+  // src/core/subagent/agent_adapter.zig childMenuTools).
+  test(
+    "an ACP subagent in auto under a main agent in full access leaves a denied tool out of its first menu",
+    async () => {
+      const root = createIsolatedRoot("fx-acp-subagent-menu-");
+      writeFileSync(join(root.home, ".fx", "settings.json"), JSON.stringify({ permission: { [MCP_TOOL_NAME]: "deny" } }));
+      // A profile in the workspace can't set a permission mode (RULES.md R4.4), so this one is the person's own.
+      writeAcpProfile(root.home, "limited", { description: "Uses the servers in auto", mcp_servers: ["fixture", "other"], permission_mode: "auto" });
+      let childPrompt: string | null = null;
+      const gateway = startDynamicFakeGateway((body) => {
+        if (acpLatestUserIsReport(body)) return finalText("PARENT_DONE");
+        if (body.includes("main_delegate")) return finalText("MAIN_SENT");
+        if (body.includes("CHILD_TASK")) {
+          childPrompt ??= acpPromptText(body);
+          return finalText("CHILD_DONE");
+        }
+        return fakeGatewayToolCall("main_delegate", "subagent", {
+          request: { action: "message", agent: "limited", profile: "limited", message: "CHILD_TASK" },
+        });
+      });
+      let acp: AcpClient | undefined;
+      try {
+        acp = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
+        await acp.request("initialize", { protocolVersion: 1 }, 1);
+        const created = await acp.request(
+          "session/new",
+          {
+            cwd: root.workspace,
+            mcpServers: [
+              acpStdioServer("subagent menu", join(root.root, "fixture.pid")),
+              { ...acpStdioServer("subagent menu", join(root.root, "other.pid")), name: "other" },
+            ],
+          },
+          2,
+        ) as any;
+        expect(created.error).toBeUndefined();
+        await acp.readLine();
+        await acp.request("session/set_mode", { modeId: "full-access" }, 3);
+        const run = await runPrompt(acp, "Delegate the task.", TIMEOUT);
+        expect(run.promptResult.result.stopReason).toBe("end_turn");
+        await waitForCondition("the subagent's first request", () => childPrompt !== null, TIMEOUT);
+        // Main's own menu, in full access, names the denied tool too.
+        expect(acpPromptText(gateway.requests[0]!.body)).toMatch(/MCP servers\n- fixture \(1 tool\): echo\n- other \(1 tool\): echo\n/);
+        expect(childPrompt).toMatch(/MCP servers\n- fixture\n- other \(1 tool\): echo\n/);
+      } finally {
+        await acp?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    LIVE_TIMEOUT,
+  );
+
   test(
     "a failing hook reaches an editor that shows notices as an ACP v1 warning notice naming the hook",
     async () => {

@@ -5,7 +5,7 @@
 \* refreshChangedMcpTool; src/tools/capabilities/toolbox.zig and
 \* capability_search.zig; the tool names a conversation's first toolbox menu
 \* lists (src/core/mcp_host/model.zig menuTools), under the rules the TUI
-\* (src/core/app/app_agent_runtime.zig toolboxMenuTools), ACP, fx ask, and a
+\* (src/core/app/app_agent_runtime.zig toolboxMcpMenu), ACP, fx ask, and a
 \* subagent of either (src/core/subagent/agent_adapter.zig childMenuTools)
 \* give it; and the integrations list of a subagent, built by the TUI
 \* (src/main.zig snapshotMcpToolNames), ACP (src/acp/server.zig) and fx ask
