@@ -67,6 +67,34 @@ fn entryHiddenByActions(
     return entry_actions[index] == .hide;
 }
 
+/// The index of the newest visible `.assistant_turn` when nothing that renders
+/// inline after it has closed the reply. Trailing `.command_output` entries
+/// (hidden in compact view and owned by their command) and `.full_only` notices
+/// do not break an active reply.
+pub fn trailingAssistantTurnIndex(entries: []const transcript_blocks.TranscriptEntry) ?usize {
+    return trailingAssistantTurnIndexInterruptible(entries, null) catch |err| switch (err) {
+        error.InputPending => unreachable,
+    };
+}
+
+pub fn trailingAssistantTurnIndexInterruptible(
+    entries: []const transcript_blocks.TranscriptEntry,
+    checkpoint: ?*build_checkpoint.BuildCheckpoint,
+) error{InputPending}!?usize {
+    var index = entries.len;
+    while (index > 0) {
+        try build_checkpoint.tick(checkpoint);
+        index -= 1;
+        switch (entries[index]) {
+            .assistant_turn => |turn| return if (turn.inline_hidden) null else index,
+            .raw_bytes => |raw| if (raw.class == .command_output) continue else return null,
+            .semantic_notice => |notice| if (notice.visibility == .full_only) continue else return null,
+            else => return null,
+        }
+    }
+    return null;
+}
+
 /// Nominate the entries whose rendered start bytes bound the final flow
 /// prefix: the first entry carrying a live mutation pin, the first rendered
 /// entry of each live tool turn, and a trailing assistant entry. Omitted and
@@ -76,15 +104,14 @@ fn collectFinalityNominations(
     alloc: Allocator,
     omitted_entry_id: ?u32,
     entry_actions: []const transcript_blocks.EntryRenderAction,
+    checkpoint: ?*build_checkpoint.BuildCheckpoint,
 ) !std.ArrayList(FinalityNomination) {
     var nominations: std.ArrayList(FinalityNomination) = .empty;
     errdefer nominations.deinit(alloc);
 
-    const assistant_tail_entry_id: ?u32 = if (self.notebook.entries.items.len > 0) tail: {
-        const tail_index = self.notebook.entries.items.len - 1;
+    const assistant_tail_entry_id: ?u32 = if (try trailingAssistantTurnIndexInterruptible(self.notebook.entries.items, checkpoint)) |tail_index| tail: {
         const tail_entry = self.notebook.entries.items[tail_index];
-        if (tail_entry != .assistant_turn or
-            omitted_entry_id == tail_entry.id() or
+        if (omitted_entry_id == tail_entry.id() or
             entryHiddenByActions(entry_actions, tail_index))
         {
             break :tail null;
@@ -1262,6 +1289,7 @@ fn prepareTranscriptSourceInternal(
     var tracked_entry_start_line: ?usize = null;
     var replaceable_entry_start_byte: ?usize = null;
     var rendered_from_entries = false;
+    var rendered_tail_kind: ?transcript_blocks.TranscriptBlockKind = null;
     // The frozen prefix this preparation resumed from, and the one it
     // captured. The capture replaces the slot only after the line index is
     // built from the old slot's lines.
@@ -1296,6 +1324,7 @@ fn prepareTranscriptSourceInternal(
             alloc,
             omitted_entry_id,
             entry_actions,
+            checkpoint,
         );
         defer finality_nominations.deinit(alloc);
         const finality_entry_ids = try alloc.alloc(u32, finality_nominations.items.len);
@@ -1326,6 +1355,17 @@ fn prepareTranscriptSourceInternal(
         prefix_store = plan.store;
         if (plan.resume_from != null) prefix_lines = plan.store.?.lines(.prepared);
         captured_key = plan.capture_key;
+        // Preview pausing is active only when the interactive TUI frame sets
+        // `tail_preview_max_rows`, so `fx ask` and temporary/retention source
+        // preparations never pause blocks or mutate live pause state.
+        const tail_preview_max_rows: ?u16 = if (comptime @hasField(@TypeOf(self.*), "tail_preview_max_rows"))
+            self.tail_preview_max_rows
+        else
+            null;
+        const tail_block_previews: ?*transcript_blocks.TailBlockPreviewState = if (comptime @hasField(@TypeOf(self.*), "tail_block_previews"))
+            if (tail_preview_max_rows != null) &self.tail_block_previews else null
+        else
+            null;
         const render_options: transcript_blocks.TranscriptPreparationOptions = .{
             .target_entry_id = tracked_entry_id,
             .target_byte_entry_id = replaceable_entry_id,
@@ -1336,6 +1376,9 @@ fn prepareTranscriptSourceInternal(
             .capture_provenance = capture_provenance,
             .entry_actions = entry_actions,
             .tail = self.assistant_tail.items,
+            .tail_last_line = self.tail_last_line,
+            .tail_preview_max_rows = tail_preview_max_rows,
+            .tail_block_previews = tail_block_previews,
         };
         var resumable_options = render_options;
         resumable_options.resume_from = plan.resume_from;
@@ -1359,6 +1402,7 @@ fn prepareTranscriptSourceInternal(
         trailing_boundary_blank_rows = rendered.trailing_boundary_blank_rows;
         tracked_entry_start_line = rendered.target_entry_start_line;
         replaceable_entry_start_byte = rendered.target_entry_start_byte;
+        rendered_tail_kind = rendered.tail_emitted_kind;
         var tool_turn_floors: std.ArrayList(transcript_release.ToolTurnFloor) = .empty;
         errdefer tool_turn_floors.deinit(alloc);
         for (finality_nominations.items, 0..) |nomination, index| {
@@ -1477,12 +1521,19 @@ fn prepareTranscriptSourceInternal(
         bytes = capped;
     }
 
-    const tail_kind = transcript_blocks.compactTailVisibleBlockKindWithTail(
-        self.notebook.entries.items,
-        self.assistant_tail.items,
-        omitted_entry_id,
-        entry_actions,
-    );
+    const tail_kind = if (rendered_from_entries)
+        rendered_tail_kind orelse transcript_blocks.compactTailVisibleBlockKindForProjection(
+            self.notebook.entries.items,
+            omitted_entry_id,
+            entry_actions,
+        )
+    else
+        transcript_blocks.compactTailVisibleBlockKindWithTail(
+            self.notebook.entries.items,
+            self.assistant_tail.items,
+            omitted_entry_id,
+            entry_actions,
+        );
     // A render from entries builds its line index here, extending the frozen
     // prefix's lines, and the preview sums the same rows.
     var line_index: ?LineIndex = if (rendered_from_entries and bytes.len > 0)
@@ -1655,6 +1706,7 @@ fn checkPreparedAgainstFull(
     defer alloc.free(floors);
     var full_options = options;
     full_options.finality_entry_floor_bytes = floors;
+    full_options.read_only_tail_previews = true;
     var full = try transcript_blocks.renderEntriesForPreparationInterruptible(
         alloc,
         self.notebook.entries.items,
@@ -1670,6 +1722,7 @@ fn checkPreparedAgainstFull(
         full.target_entry_start_line == rendered.target_entry_start_line and
         full.target_entry_start_byte == rendered.target_entry_start_byte and
         full.tail_start_byte == rendered.tail_start_byte and
+        full.tail_emitted_kind == rendered.tail_emitted_kind and
         full.trailing_boundary_blank_rows == rendered.trailing_boundary_blank_rows and
         std.mem.eql(?usize, floors, options.finality_entry_floor_bytes) and
         for (full.line_provenance, rendered.line_provenance) |a, b| {

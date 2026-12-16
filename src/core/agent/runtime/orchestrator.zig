@@ -1117,6 +1117,9 @@ const StepCancel = struct {
     fn joinSteering(self: *const StepCancel, partial_assistant: []const u8) !bool {
         if (!try joinSteeringAfter(self.deps, self.arena, self.within_turn_suffix, self.finalization, self.turn_id, partial_assistant)) return false;
         self.resend.drop();
+        // The cancel that ended this step's request was the steering's, and the turn goes on with it, so the trace
+        // reads the request as replaced, not failed.
+        if (self.deps.note_steering_replaced_request) |note| note(self.deps.ctx, self.step_ctx.turn_id, self.step_ctx.step_id, self.step_ctx.subagent_id);
         return true;
     }
 
@@ -8376,6 +8379,9 @@ const ContextOverflowRecovery = struct {
     /// The step has not compacted for an overflow yet.
     recovery_available: bool = true,
     cancelled: bool = false,
+    /// A refusal that names no cause most likely refused the request's
+    /// length (`agent_stream_provider.refusedForLength`).
+    refused_for_length: bool = false,
 };
 
 fn shouldRecoverContextOverflow(failure: agent_stream_provider.Failure, recovery: ContextOverflowRecovery) bool {
@@ -8383,7 +8389,22 @@ fn shouldRecoverContextOverflow(failure: agent_stream_provider.Failure, recovery
         recovery.recovery_available and
         recovery.has_compactable_context and
         recovery.replay_safe and
-        agent_stream_provider.isContextOverflow(failure);
+        (agent_stream_provider.isContextOverflow(failure) or recovery.refused_for_length);
+}
+
+/// A request a step compacted for after its provider refused it as too long,
+/// on a model whose context window fx does not know.
+const UnknownWindowRefusal = struct {
+    /// `model_provider.routeKey`, in the turn's arena.
+    route: []const u8,
+    estimated_tokens: usize,
+};
+
+test "a bare refusal judged too long compacts on the same terms as a named overflow" {
+    const bare: agent_stream_provider.Failure = .{ .kind = .invalid_request, .detail = @constCast("AI_APICallError: Bad Request") };
+    try std.testing.expect(shouldRecoverContextOverflow(bare, .{ .has_compactable_context = true, .refused_for_length = true }));
+    try std.testing.expect(!shouldRecoverContextOverflow(bare, .{ .has_compactable_context = true }));
+    try std.testing.expect(!shouldRecoverContextOverflow(bare, .{ .has_compactable_context = true, .refused_for_length = true, .recovery_available = false }));
 }
 
 fn containsRoute(routes: []const []const u8, route: []const u8) bool {
@@ -9162,10 +9183,13 @@ fn onProviderEvent(raw: *anyopaque, event: agent_stream_provider.Event) void {
         .reasoning_delta => |chunk| runtime_assistant_stream.onStreamReasoningChunk(ctx.stream, chunk),
         .tool_input_delta => |chunk| runtime_assistant_stream.onStreamToolInputChunk(ctx.stream, chunk),
         .tool_input_progress => |progress| runtime_assistant_stream.onStreamToolInputProgress(ctx.stream, progress.id, progress.arguments),
-        .tool_started => |tool| if (ctx.required_vision)
-            onRequiredVisionStreamToolStart(ctx.stream, tool.id, tool.name, tool.label, tool.arguments_json)
-        else
-            runtime_assistant_stream.onStreamToolStart(ctx.stream, tool.id, tool.name, tool.label, tool.arguments_json),
+        .tool_started => |tool| {
+            if (tool.early_request and !ctx.stream.hooks.early_tool_request_notices) return;
+            if (ctx.required_vision)
+                onRequiredVisionStreamToolStart(ctx.stream, tool.id, tool.name, tool.label, tool.arguments_json)
+            else
+                runtime_assistant_stream.onStreamToolStart(ctx.stream, tool.id, tool.name, tool.label, tool.arguments_json);
+        },
         .provider_tool_result => |call| finishStreamedProviderCall(ctx, call),
         .reasoning_started => runtime_assistant_stream.onStreamReasoningStart(ctx.stream),
     }
@@ -10826,7 +10850,9 @@ fn processQueuedPromptInner(
             debug_trace.logf("skills", "explicit skill note queued index={d} bytes={d}", .{ explicit_note_index.?, section.text.len });
         }
     }
-    agent.restoreRequestTokenCalibration(job.history, try model_provider.routeKey(arena, job.provider, job.model));
+    const job_route = try model_provider.routeKey(arena, job.provider, job.model);
+    agent.restoreRequestTokenCalibration(job.history, job_route);
+    agent.restoreLearnedContextWindow(job.history, job_route);
     const toolbox_menu = try toolboxMenu(lifecycle.outcome_allocator, arena, deps, config, agent, job, finalization, if (skill_section) |*section| section else null, request_capabilities.context_window, &within_turn_suffix);
     // A resumed conversation sends the rules its instructions held (D93).
     const rules_attempt = if (job.resumed.checkpoint) |checkpoint| checkpoint.execution else null;
@@ -11686,11 +11712,13 @@ test "a /compact resolves capabilities that name no context window, and keeps th
 }
 
 /// The sizes a `/compact` works with. It runs outside a turn, so first it
-/// takes the calibration `history` saved for `provider`'s `model`, as a
-/// turn's first request does: after a resume, or once the conversation came
-/// back to them from another provider or model.
+/// takes the calibration and the learned context window `history` saved for
+/// `provider`'s `model`, as a turn's first request does: after a resume, or
+/// once the conversation came back to them from another provider or model.
 pub fn manualCompactionSize(arena: Allocator, agent: *runtime_agent.Agent, history: []const types.HistoryTurn, capabilities: model_capabilities.Capabilities, percent: u8, provider: model_provider.ProviderId, model: []const u8) Allocator.Error!compactor.Size {
-    agent.restoreRequestTokenCalibration(history, try model_provider.routeKey(arena, provider, model));
+    const route = try model_provider.routeKey(arena, provider, model);
+    agent.restoreRequestTokenCalibration(history, route);
+    agent.restoreLearnedContextWindow(history, route);
     return compactionSize(agent, capabilities, percent, provider, model);
 }
 
@@ -11722,11 +11750,35 @@ test "a /compact takes the calibration its history saved for its own provider an
     try std.testing.expect(elsewhere.correction == null);
 }
 
+test "compaction stays below a learned context window only where the catalog gives none" {
+    var agent: runtime_agent.Agent = .{};
+    defer agent.deinit(std.testing.allocator);
+    try std.testing.expectEqual(@as(?usize, null), compactionSize(&agent, .{}, 80, .gateway, "private/model").compact_at_tokens);
+
+    agent.learnContextWindow("gateway\x00private/model", 100_000);
+    const learned = compactionSize(&agent, .{}, 80, .gateway, "private/model");
+    try std.testing.expectEqual(@as(?usize, 80_000), learned.compact_at_tokens);
+    // It sets when to compact, never a size that stops a send.
+    try std.testing.expectEqual(@as(?usize, null), learned.usable_tokens);
+    // The catalog's window wins, and another model learned nothing.
+    try std.testing.expectEqual(@as(?usize, 400_000), compactionSize(&agent, .{ .context_window = 500_000 }, 80, .gateway, "private/model").compact_at_tokens);
+    try std.testing.expectEqual(@as(?usize, null), compactionSize(&agent, .{}, 80, .gateway, "other/model").compact_at_tokens);
+}
+
 /// The sizes compaction works with for `provider`'s `model`, including what
-/// `agent` measured of its recent requests to them: their fixed part, and how
-/// far fx's token estimate ran from the provider's count.
+/// `agent` measured of its recent requests to them: their fixed part, how
+/// far fx's token estimate ran from the provider's count, and the context
+/// window it learned when the catalog gives none.
 fn compactionSize(agent: *const runtime_agent.Agent, capabilities: model_capabilities.Capabilities, percent: u8, provider: model_provider.ProviderId, model: []const u8) compactor.Size {
     var size = compactor.Size.of(capabilities, percent);
+    // A learned window only says when to compact. It never stops a send:
+    // only a request the model takes can show it was wrong
+    // (`runtime_agent.Agent.noteTakenRequest`).
+    if (capabilities.context_window == null) if (agent.learnedContextWindow(provider.label(), model)) |tokens| {
+        var learned = capabilities;
+        learned.context_window = std.math.cast(u32, tokens) orelse std.math.maxInt(u32);
+        size.compact_at_tokens = compactor.Size.of(learned, percent).compact_at_tokens;
+    };
     size.fixed_tokens = agent.requestFixedTokens(provider.label(), model);
     if (agent.request_token_calibration) |*calibration| {
         const cost = calibration.cost;
@@ -13130,6 +13182,9 @@ fn processQueuedPromptLoop(
         var malformed_tool_call_feedbacks: usize = 0;
         var skip_next_preflight_refresh = false;
         var context_overflow_recovery: ContextOverflowRecoveryState = .ready;
+        // Its size becomes the model's learned context window once a request
+        // after the compaction is accepted, which proves the length was the cause.
+        var unknown_window_refusal: ?UnknownWindowRefusal = null;
         var request_size_retries: usize = 0;
         // The route and images of the last request refused for its size.
         var request_images_last_refused: ?SizeRefusal = null;
@@ -13706,6 +13761,7 @@ fn processQueuedPromptLoop(
                     var summary_model: runtime_text_completion.CompactorCaller = .{
                         .observer = deps.observer,
                         .model_calls = turn_model_calls.sink(&job.provider),
+                        .last_taken_bytes = agent.lastTakenRequestBytes(job.provider.label(), gateway_model),
                         .stream_provider = deps.agent_stream_provider,
                         .cooperative_transport_pulse = deps.cooperative_transport_pulse,
                         .provider = job.provider,
@@ -14578,22 +14634,36 @@ fn processQueuedPromptLoop(
                     reset_stream_for_next_attempt = true;
                     continue;
                 };
+                const window_unknown = request_capabilities.context_window == null;
+                const refused_for_length = if (request_cost_for_attempt) |cost| agent_stream_provider.refusedForLength(failure, .{
+                    .names_no_cause = gateway_error_format.namesNoCause(overlay_arena, failure.detail orelse ""),
+                    .window_unknown = window_unknown,
+                    .request_bytes = cost.serialized_bytes,
+                    .last_taken_bytes = agent.lastTakenRequestBytes(job.provider.label(), gateway_model),
+                    .untried_images = (try agent.image_refusals.untried(overlay_arena, attempt_route, try request_image_budget.imageKeys(overlay_arena, request_data.messages))).len,
+                    .out_of_credits = gateway_error_format.namesOutOfCredits(overlay_arena, failure.detail orelse ""),
+                }) else false;
                 if (shouldRecoverContextOverflow(failure, .{
                     .has_compactable_context = has_compactable_context,
                     .replay_safe = attemptReplaySafe(&stream_ctx),
                     .recovery_available = context_overflow_recovery == .ready,
                     .cancelled = config.cancel_flag.load(.seq_cst),
+                    .refused_for_length = refused_for_length,
                 })) {
                     compactor.traceEvent(
                         step_ctx,
                         .provider_overflow_recovery,
-                        "model={s} request_bytes={d} estimated_tokens={d}",
+                        "model={s} request_bytes={d} estimated_tokens={d} cause={s}",
                         .{
                             gateway_model,
                             if (request_cost_for_attempt) |cost| cost.serialized_bytes else 0,
                             if (request_cost_for_attempt) |cost| cost.estimated_input_tokens else 0,
+                            if (agent_stream_provider.isContextOverflow(failure)) "named" else "outgrew_last_taken",
                         },
                     );
+                    if (window_unknown) if (request_cost_for_attempt) |cost| {
+                        unknown_window_refusal = .{ .route = attempt_route, .estimated_tokens = cost.estimated_input_tokens };
+                    };
                     _ = summary_accumulator.finishTokenRequestWithoutUsage(false);
                     stream_result.deinit(arena);
                     stream_result_set = false;
@@ -15389,6 +15459,24 @@ fn processQueuedPromptLoop(
             if (streamSucceeded(stream_result)) {
                 agent.image_refusals.noteRefused(images_refused_in_step);
                 agent.image_refusals.noteAccepted(attempt_route, try request_image_budget.imageKeys(overlay_arena, request_data.messages));
+                if (request_cost_for_attempt) |taken| {
+                    const refused_here: ?usize = if (unknown_window_refusal) |refusal|
+                        (if (std.mem.eql(u8, refusal.route, attempt_route)) refusal.estimated_tokens else null)
+                    else
+                        null;
+                    if (refused_here) |refused_tokens| {
+                        agent.learnFromRefusal(attempt_route, refused_tokens, taken.estimated_input_tokens);
+                        compactor.traceLog(false, "context window learned model={s} refused_tokens={d} taken_tokens={d} learned={any}", .{
+                            gateway_model,
+                            refused_tokens,
+                            taken.estimated_input_tokens,
+                            agent.learnedContextWindow(job.provider.label(), gateway_model),
+                        });
+                    } else {
+                        agent.noteTakenRequest(attempt_route, taken.estimated_input_tokens);
+                    }
+                }
+                unknown_window_refusal = null;
             }
             successful_gateway_model = gateway_model;
             successful_request_cost = request_cost_for_attempt;

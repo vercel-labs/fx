@@ -734,6 +734,7 @@ pub const Runtime = struct {
                 .frame_presentation = if (no_color) .neutral else .styled,
                 .layout = layout,
                 .notebook = .{ .transcript_release = .{ .policy = .append_only } },
+                .tail_last_line = .open,
                 .keeps_held_screen = true,
             },
             .no_color = no_color,
@@ -806,6 +807,7 @@ pub const Runtime = struct {
             .code_block = pushCodeBlock,
             .thematic_rule = pushThematicRule,
             .assistant_tail = pushAssistantTail,
+            .open_line_preview = .decided,
         };
     }
 
@@ -830,13 +832,13 @@ pub const Runtime = struct {
     }
 
     /// The open tail is applied at once: `fx ask` writes committed text without a pacer.
-    fn pushAssistantTail(raw: *anyopaque, alloc: std.mem.Allocator, events: []assistant_presentation.Event) !void {
+    fn pushAssistantTail(raw: *anyopaque, alloc: std.mem.Allocator, update: assistant_presentation.AssistantTailUpdate) !void {
         const self: *Runtime = @ptrCast(@alignCast(raw));
         self.lock();
         defer self.unlock();
-        // On an error `events` stays the caller's, as `SemanticPresentationSink.assistant_tail` says.
+        // On an error `update` stays the caller's, as `SemanticPresentationSink.assistant_tail` says.
         try self.checkPendingError();
-        const id = self.shell.stageAssistantTail(alloc, events);
+        const id = self.shell.stageAssistantTailUpdate(alloc, update.mode, update.prefix_delta, update.events);
         self.shell.applyStagedAssistantTail(self.alloc, id);
         self.render() catch |err| self.rememberFailure(err);
     }
@@ -2426,7 +2428,7 @@ test "ask presentation draws a provisional tail and drops it when committed text
     // The last two words of the open line wait, since a later word could still move them.
     events[0] = .{ .text = try alloc.dupe(u8, "Streaming bold words here") };
     const sink = runtime.semanticSink();
-    try sink.assistant_tail.?(sink.ctx, alloc, events);
+    try sink.assistant_tail.?(sink.ctx, alloc, .{ .events = events });
     try std.testing.expectEqual(@as(usize, 1), runtime.shell.assistant_tail.items.len);
     try std.testing.expectEqual(@as(usize, 1), try askGridRowsContaining(&runtime, "Streaming bold"));
     try std.testing.expectEqual(@as(usize, 0), try askGridRowsContaining(&runtime, "words"));
@@ -2711,7 +2713,7 @@ test "ask presentation leaves a refused tail's events to the caller after a writ
     const events = try alloc.alloc(assistant_presentation.Event, 1);
     events[0] = .{ .text = try alloc.dupe(u8, "tail after the hang-up") };
     const sink = runtime.semanticSink();
-    try std.testing.expectError(write_err, sink.assistant_tail.?(sink.ctx, alloc, events));
+    try std.testing.expectError(write_err, sink.assistant_tail.?(sink.ctx, alloc, .{ .events = events }));
     assistant_presentation.freeEventSlice(alloc, events);
     try std.testing.expectEqual(@as(usize, 0), runtime.shell.assistant_tail.items.len);
 }
@@ -3816,6 +3818,7 @@ test "ask presentation maps closed TestPty EIO to TerminalHungUp and keeps open-
                 .hint_row = 12,
             }),
             .notebook = .{ .transcript_release = .{ .policy = .append_only } },
+            .tail_last_line = .open,
         },
         .no_color = true,
     };

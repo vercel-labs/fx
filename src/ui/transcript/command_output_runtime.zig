@@ -812,7 +812,8 @@ fn requestDecodedOutputPaint(shell: anytype, first_entry_id: ?u32) void {
 /// the new bytes of the block's entries before it swaps them in, so a failed
 /// allocation leaves the notebook as it was
 /// (`tests/tla/incremental_transcript/IncrementalTranscript.tla` `Atomic`).
-/// The caller makes sure no assistant tail shows: an appended entry drops it.
+/// Appending `.command_output` entries preserves any shown assistant tail on
+/// both success and rollback.
 pub fn applyDecodedCommandOutputInPlace(
     shell: anytype,
     alloc: Allocator,
@@ -960,6 +961,7 @@ const EntryUpdates = struct {
 /// `syncCommandOutputBlockEntries` writes them, for this block alone. The
 /// caller owns the result.
 fn prepareBlockEntryUpdates(shell: anytype, alloc: Allocator, block_index: usize) !EntryUpdates {
+    if (builtin.is_test) block_syncs_for_test += 1;
     const block = shell.notebook.command_output_blocks.items[block_index];
     var projection = try renderCompactCommandOutputWithProcessPresentation(
         alloc,
@@ -1566,7 +1568,7 @@ fn removeEachIdsFirstUses(ids: *std.ArrayList(u32), removals: *IdRemovals, which
 
 /// Id list elements read or moved by `removeEachIdsFirstUses` and
 /// `removeEntryId`, in tests.
-threadlocal var id_list_steps_for_test: usize = 0;
+pub threadlocal var id_list_steps_for_test: usize = 0;
 
 fn removeEntryId(ids: *std.ArrayList(u32), entry_id: u32) void {
     for (ids.items, 0..) |candidate, index| {
@@ -3225,9 +3227,9 @@ fn syncBlockEntriesAt(shell: anytype, alloc: Allocator, index: usize, entry_inde
     return changed;
 }
 
-/// Blocks `syncBlockEntries` rendered, in tests, leaving out the full sync
+/// Blocks rendered for direct and deferred entry updates, excluding the full sync
 /// that checks `syncCommandOutputBlockEntriesAt`.
-threadlocal var block_syncs_for_test: usize = 0;
+pub threadlocal var block_syncs_for_test: usize = 0;
 
 fn syncBlockEntries(shell: anytype, alloc: Allocator, index: usize, entry_index: *const EntryIndex) !bool {
     if (builtin.is_test) block_syncs_for_test += 1;
@@ -3985,6 +3987,9 @@ test "a decoded write under a shown assistant tail syncs only its own block" {
     block_syncs_for_test = 0;
     try writeCommandTestOutput(&runtime, alloc, floor_test_styles, "live", "one\n");
     try std.testing.expectEqual(@as(usize, 1), block_syncs_for_test);
+    const entries = runtime.notebook.entries.items;
+    try std.testing.expect(std.mem.find(u8, entries[entries.len - 1].raw_bytes.bytes, "one") != null);
+    try std.testing.expect(transcript_store.replyFollows(&runtime));
 }
 
 test "a historical command detail syncs only the block it attaches to" {

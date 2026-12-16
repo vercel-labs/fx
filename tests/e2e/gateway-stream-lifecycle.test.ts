@@ -37,6 +37,30 @@ import {
 } from "./conditional-guidance-oracle";
 import { expectPermissionModeContext } from "./permission-mode-context";
 import { completion as configuredCompletion, createConfiguredProviderFixture } from "./fixtures/chat-completions";
+import { completion as responsesCompletion, path as responsesPath } from "./fixtures/responses";
+import { completion as anthropicCompletion, path as anthropicPath } from "./fixtures/anthropic-messages";
+import { endPending, untilStopped } from "./fixtures/held-replies";
+import {
+  anthropicCall,
+  anthropicFinishToolCalls,
+  anthropicOpening,
+  chatCompletionsCall,
+  chatCompletionsFinishToolCalls,
+  chatCompletionsSplitNameCallParts,
+  createHeldSseStream,
+  gatewayFinishToolCalls,
+  gatewayStandaloneCall,
+  gatewayStreamedCall,
+  geminiCall,
+  geminiFinalText,
+  geminiFinishToolCalls,
+  geminiOpening,
+  responsesCall,
+  responsesFinishToolCalls,
+  responsesOpening,
+  type HeldToolStream,
+  type ToolSpec,
+} from "./fixtures/tool-stream-parity";
 import { childLines, childWork, compactionRecordPath, copyV1Fixture, holdChildAnswerInOrder, logLines, onlySessionId, parseCompleteJsonlLines, parseEndedJsonlLines, rebuildLog, rootSessionIds, savedSession, savedSessionIds, savedToolCallIds, savedText, savedToolResults, sessionDir, withoutConversionNotice } from "./saved-sessions";
 import { stdoutFrames } from "./render-lab/tape";
 import {
@@ -48,6 +72,7 @@ import {
   heldFakeGatewayFinalText,
   paneExitMatches,
   startDynamicFakeGateway,
+  TITLE_GENERATION_MARKER,
   TmuxSession,
   tmuxAvailable,
   turnSettled,
@@ -17750,6 +17775,100 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
     }
   });
 
+  test("a bare refusal of a grown request to a model with no context window compacts, and a resumed session compacts before it is refused", async () => {
+    const root = createFixtureRoot("unknown-window-bare-refusal");
+    const tracePath = join(root.root, "trace.log");
+    // A model fx knows nothing about, so only the catalog could give its window.
+    const model = "private/unknown-window";
+    writeFileSync(join(root.workspace, "seed-notes.txt"), "UNKNOWN_WINDOW_SEED_NOTES\n");
+    // Each prompt adds about 15 KB, so the conversation outgrows the fake's
+    // window on the second turn, and compacting a turn brings it back under.
+    const long = (word: string) => `${word} `.repeat(15_000 / (word.length + 1));
+    // Like the endpoint that prompted this, the fake refuses a turn request
+    // past its window with a bare "Bad Request" and no reason.
+    const windowBytes = 45_000;
+    let phase: "seed" | "attempt" | "resumed" = "seed";
+    // A reply that counts its request's tokens as a provider does, about one
+    // for every four bytes, so fx's estimates keep their real scale.
+    const answer = (text: string, raw: string) => fakeGatewaySse([
+      { type: "text-delta", id: "answer_1", delta: text },
+      { type: "finish", finishReason: { unified: "stop", raw: "stop" }, usage: { inputTokens: { total: Math.ceil(raw.length / 4) }, outputTokens: { total: 5 } } },
+    ]);
+    const isSummary = (raw: string) => {
+      const body = JSON.parse(raw);
+      return body.toolChoice?.type === "none" && body.tools?.length === 0;
+    };
+    const gateway = startDynamicFakeGateway((raw) => {
+      if (isSummary(raw)) return answer("Facts:\nF1: UNKNOWN_WINDOW_SUMMARY: the earlier turn read seed-notes.txt.", raw);
+      if (raw.length > windowBytes) {
+        return Response.json({ error: { message: "Bad Request", type: "AI_APICallError" } }, { status: 400 });
+      }
+      if (phase === "seed") {
+        return raw.includes('"seed-read"')
+          ? answer("SEED_DONE", raw)
+          : fakeGatewayToolCall("seed-read", "read_file", { path: "seed-notes.txt" });
+      }
+      return answer(phase === "attempt" ? "UNKNOWN_WINDOW_RECOVERED" : "RESUMED_DONE", raw);
+    }, {
+      models: [{ id: model, type: "language", tags: ["tool-use"] }],
+    });
+    const env = { ...fixtureEnv(root, gateway, tracePath), FX_MODEL: model, FX_TRACE_SCOPES: "agent,core,gateway,stream,context_compaction" };
+    try {
+      const seed = await runFx(["ask", "--json", "--auto", `Read seed-notes.txt and reply. ${long("seed")}`], { cwd: root.workspace, env, timeoutMs: 15_000 });
+      expect(seed.code).toBe(0);
+      const sessionId = parseAskJson(seed.stdout).session_id;
+      const seedRequests = gateway.requests.length;
+      phase = "attempt";
+
+      const result = await runFx(["ask", "--json", "--auto", "--resume", sessionId, `Continue with more detail. ${long("detail")}`], {
+        cwd: root.workspace,
+        env,
+        timeoutMs: 15_000,
+      });
+      const json = parseAskJson(result.stdout);
+      expect(result.stderr).not.toContain("HTTP 400");
+      expect(result.code).toBe(0);
+      expect(json.error).toBeUndefined();
+      expect(json.output).toBe("UNKNOWN_WINDOW_RECOVERED");
+
+      // The refused request, the compaction's summary requests, and the
+      // request sent again over the compacted conversation.
+      const requests = gateway.requests.slice(seedRequests).map((request) => request.body);
+      expect(requests.length).toBeGreaterThanOrEqual(3);
+      expect(isSummary(requests[0]!)).toBe(false);
+      expect(requests[0]!.length).toBeGreaterThan(windowBytes);
+      expect(requests[0]).toContain("UNKNOWN_WINDOW_SEED_NOTES");
+      expect(requests.slice(1, -1).every(isSummary)).toBe(true);
+      const retry = requests.at(-1)!;
+      expect(isSummary(retry)).toBe(false);
+      expect(retry).toContain("compacted_conversation");
+      expect(retry).not.toContain("UNKNOWN_WINDOW_SEED_NOTES");
+      expect(promptText(retry)).toContain("Continue with more detail.");
+      const trace = readFileSync(tracePath, "utf8");
+      expect(trace).toContain("cause=outgrew_last_taken");
+      expect(trace).toMatch(/context window learned .* learned=\d+/);
+
+      // A new process reads the learned window from the saved session, and
+      // compacts before it sends instead of waiting for another refusal.
+      const attemptRequests = gateway.requests.length;
+      phase = "resumed";
+      const resumed = await runFx(["ask", "--json", "--auto", "--resume", sessionId, `One more time: ${long("again")}`], {
+        cwd: root.workspace,
+        env,
+        timeoutMs: 15_000,
+      });
+      expect(resumed.code).toBe(0);
+      expect(parseAskJson(resumed.stdout).output).toBe("RESUMED_DONE");
+      const resumedRequests = gateway.requests.slice(attemptRequests).map((request) => request.body);
+      expect(isSummary(resumedRequests[0]!)).toBe(true);
+      expect(resumedRequests.every((raw) => isSummary(raw) || raw.length <= windowBytes)).toBe(true);
+      expect(isSummary(resumedRequests.at(-1)!)).toBe(false);
+    } finally {
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  });
+
   test("post-tool provider retry keeps instructions leading", async () => {
     const root = createFixtureRoot("post-tool-retry-order");
     const tracePath = join(root.root, "trace.log");
@@ -20195,3 +20314,340 @@ describe("confirmed Gateway charges", () => {
     }
   }, 40_000);
 });
+
+async function runHeldThreeToolParity(options: {
+  workspace: string;
+  stderrPath: string;
+  env: Record<string, string | undefined>;
+  prompt: string;
+  needle: string;
+  doneText: string;
+  requestCount: () => number;
+  sendCall2: () => Promise<void> | void;
+  sendCall3: () => void;
+  releaseFinish: () => void;
+}) {
+  const onePath = join(options.workspace, "one.txt");
+  const twoPath = join(options.workspace, "two.txt");
+  writeFileSync(onePath, "PRE_FINISH_ONE\n");
+  writeFileSync(twoPath, "PRE_FINISH_TWO\n");
+  writeFileSync(join(options.workspace, "three.txt"), `found ${options.needle}\n`);
+
+  let tui: TmuxSession | null = null;
+  try {
+    tui = await TmuxSession.create({
+      cmd: shellQuote(FX_BIN),
+      cwd: options.workspace,
+      isolated: true,
+      remainOnExit: true,
+      width: 140,
+      height: 40,
+      stderrPath: options.stderrPath,
+      env: options.env,
+    });
+    await tui.waitForStableComposer(15_000);
+    await tui.sendText(options.prompt);
+
+    await tui.waitForPane((pane) => pane.includes("Reading one.txt"), 15_000);
+    const afterOne = await tui.captureFullScrollback();
+    expect(afterOne).toContain("Reading one.txt");
+    expect(afterOne).not.toContain("two.txt");
+    expect(afterOne).not.toContain(options.needle);
+    expect(afterOne).not.toContain("Read one.txt");
+    expect(options.requestCount()).toBe(1);
+
+    await options.sendCall2();
+    await tui.waitForPane((pane) => pane.includes("two.txt"), 15_000);
+    const afterTwo = await tui.captureFullScrollback();
+    expect(afterTwo.indexOf("one.txt")).toBeGreaterThan(-1);
+    expect(afterTwo.indexOf("two.txt")).toBeGreaterThan(afterTwo.indexOf("one.txt"));
+    expect(afterTwo).not.toContain(options.needle);
+    expect(options.requestCount()).toBe(1);
+
+    options.sendCall3();
+    await tui.waitForPane((pane) => pane.includes(options.needle), 15_000);
+    const afterThree = await tui.captureFullScrollback();
+    const i1 = afterThree.indexOf("one.txt");
+    const i2 = afterThree.indexOf("two.txt");
+    const i3 = afterThree.indexOf(options.needle);
+    expect(i1).toBeGreaterThan(-1);
+    expect(i2).toBeGreaterThan(i1);
+    expect(i3).toBeGreaterThan(i2);
+    expect(options.requestCount()).toBe(1);
+
+    // Overwrite files before releasing finish: any premature execution would observe PRE_FINISH_*.
+    writeFileSync(onePath, "POST_FINISH_ONE\n");
+    writeFileSync(twoPath, "POST_FINISH_TWO\n");
+    options.releaseFinish();
+
+    await tui.waitForReplyAndTurnEnd(options.doneText, 20_000);
+    expect(options.requestCount()).toBe(2);
+    expect(readFileSync(options.stderrPath, "utf8")).toBe("");
+  } finally {
+    await tui?.kill();
+  }
+}
+
+test.skipIf(!tmuxAvailable())(
+  "AI Gateway reports three requested tools separately in order before finish for standalone and streamed sequences",
+  async () => {
+    const needle = "NEEDLE_S3_TOKEN";
+    const calls: ToolSpec[] = [
+      { id: "s3_call_1", name: "read_file", args: { path: "one.txt" } },
+      { id: "s3_call_2", name: "read_file", args: { path: "two.txt" } },
+      { id: "s3_call_3", name: "grep_files", args: { pattern: needle } },
+    ];
+
+    for (const mode of ["standalone", "streamed"] as const) {
+      const root = createFixtureRoot(`s3-gw-${mode}`);
+      const doneText = `S3_GATEWAY_${mode.toUpperCase()}_DONE`;
+      let held: HeldToolStream | null = null;
+      let finishReleased = false;
+      let requestIndex = 0;
+      const gateway = startDynamicFakeGateway((body) => {
+        const index = requestIndex++;
+        if (index === 0) {
+          held = createHeldSseStream();
+          held.sendRaw(mode === "standalone" ? gatewayStandaloneCall(calls[0]!) : gatewayStreamedCall(calls[0]!, true));
+          return held.response;
+        }
+        expect(finishReleased).toBe(true);
+        expect(toolResultOutput(body, "s3_call_1")).toContain("POST_FINISH_ONE");
+        expect(toolResultOutput(body, "s3_call_1")).not.toContain("PRE_FINISH_ONE");
+        expect(toolResultOutput(body, "s3_call_2")).toContain("POST_FINISH_TWO");
+        expect(toolResultOutput(body, "s3_call_2")).not.toContain("PRE_FINISH_TWO");
+        expect(toolResultOutput(body, "s3_call_3")).toContain(needle);
+        return fakeGatewayFinalText(doneText);
+      }, { models: [{ id: MODEL, type: "language", tags: ["tool-use"] }] });
+
+      try {
+        await runHeldThreeToolParity({
+          workspace: root.workspace,
+          stderrPath: join(root.root, "stderr.log"),
+          env: {
+            ...fixtureEnv(root, gateway, join(root.root, "trace.log")),
+            FX_AUTO_UPGRADE: "0",
+            FX_PERMISSION_MODE: "auto",
+          },
+          prompt: `Inspect all three files in ${mode} mode.`,
+          needle,
+          doneText,
+          requestCount: () => gateway.requestCount(),
+          sendCall2: () => held!.sendRaw(mode === "standalone" ? gatewayStandaloneCall(calls[1]!) : gatewayStreamedCall(calls[1]!, true)),
+          sendCall3: () => held!.sendRaw(mode === "standalone" ? gatewayStandaloneCall(calls[2]!) : gatewayStreamedCall(calls[2]!, true)),
+          releaseFinish: () => {
+            finishReleased = true;
+            held!.sendRaw(gatewayFinishToolCalls());
+            held!.close();
+          },
+        });
+      } finally {
+        held?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    }
+  },
+  90_000,
+);
+
+test.skipIf(!tmuxAvailable())(
+  "Chat Completions, Responses, Anthropic Messages, and Gemini Interactions report three tool requests before finish",
+  async () => {
+    const needle = "NEEDLE_ADAPTER_TOKEN";
+    const calls: ToolSpec[] = [
+      { id: "p_call_1", name: "read_file", args: { path: "one.txt" } },
+      { id: "p_call_2", name: "read_file", args: { path: "two.txt" } },
+      { id: "p_call_3", name: "grep_files", args: { pattern: needle } },
+    ];
+
+    type AdapterCase = {
+      label: string;
+      protocol: "openai-chat-completions" | "openai-responses" | "anthropic-messages";
+      routePath?: string;
+      opening: (model: string) => string;
+      call: (model: string, index: number, spec: ToolSpec, split: boolean) => string;
+      finish: (model: string) => string;
+      finalReply: (model: string, text: string) => Response;
+    };
+
+    const configuredAdapters: AdapterCase[] = [
+      {
+        label: "chat-completions",
+        protocol: "openai-chat-completions",
+        opening: () => "",
+        call: (model, index, spec, split) => chatCompletionsCall(model, index, spec, split),
+        finish: (model) => chatCompletionsFinishToolCalls(model),
+        finalReply: (model, text) => configuredCompletion(model, text),
+      },
+      {
+        label: "responses",
+        protocol: "openai-responses",
+        routePath: responsesPath,
+        opening: (model) => responsesOpening(model),
+        call: (_model, index, spec, split) => responsesCall(index, spec, split),
+        finish: (model) => responsesFinishToolCalls(model, calls),
+        finalReply: (model, text) => responsesCompletion(model, text),
+      },
+      {
+        label: "anthropic-messages",
+        protocol: "anthropic-messages",
+        routePath: anthropicPath,
+        opening: (model) => anthropicOpening(model),
+        call: (_model, index, spec, split) => anthropicCall(index, spec, split),
+        finish: () => anthropicFinishToolCalls(),
+        finalReply: (model, text) => anthropicCompletion(model, text),
+      },
+    ];
+
+    for (const adapter of configuredAdapters) {
+      const doneText = `S3_${adapter.label.toUpperCase()}_DONE`;
+      let held: HeldToolStream | null = null;
+      let finishReleased = false;
+      let step = 0;
+      const handleRequest = (body: any) => {
+        step += 1;
+        const model = body.model as string;
+        if (step === 1) {
+          held = createHeldSseStream();
+          const open = adapter.opening(model);
+          if (open.length > 0) held.sendRaw(open);
+          held.sendRaw(adapter.call(model, 0, calls[0]!, false));
+          return held.response;
+        }
+        expect(finishReleased).toBe(true);
+        const serialized = JSON.stringify(body);
+        expect(serialized).toContain("POST_FINISH_ONE");
+        expect(serialized).not.toContain("PRE_FINISH_ONE");
+        expect(serialized).toContain("POST_FINISH_TWO");
+        expect(serialized).not.toContain("PRE_FINISH_TWO");
+        expect(serialized).toContain(needle);
+        return adapter.finalReply(model, doneText);
+      };
+
+      const fixture = createConfiguredProviderFixture(
+        adapter.routePath ? undefined : handleRequest,
+        adapter.routePath ? { [adapter.routePath]: handleRequest } : {},
+      );
+      fixture.settings.providers.local.protocol = adapter.protocol;
+      fixture.settings.permission_mode = "auto";
+      fixture.save();
+
+      try {
+        await runHeldThreeToolParity({
+          workspace: fixture.workspace,
+          stderrPath: join(fixture.home, "stderr.log"),
+          env: { ...fixture.env, FX_PERMISSION_MODE: "auto" },
+          prompt: `Inspect three files via ${adapter.label}.`,
+          needle,
+          doneText,
+          requestCount: () => step,
+          sendCall2: () => {
+            if (adapter.protocol === "openai-chat-completions") {
+              // Exercise split function.name fragments (`read_` + `file`) across chunks before finish.
+              const [part1, part2] = chatCompletionsSplitNameCallParts("local-model", 1, calls[1]!, "read_".length);
+              held!.sendRaw(part1);
+              held!.sendRaw(part2);
+              return;
+            }
+            held!.sendRaw(adapter.call("local-model", 1, calls[1]!, true));
+          },
+          sendCall3: () => held!.sendRaw(adapter.call("local-model", 2, calls[2]!, false)),
+          releaseFinish: () => {
+            finishReleased = true;
+            held!.sendRaw(adapter.finish("local-model"));
+            held!.close();
+          },
+        });
+      } finally {
+        held?.close();
+        fixture.close();
+      }
+    }
+
+    // Google Gemini Interactions adapter parity check.
+    const geminiRoot = createFixtureRoot("s3-gemini");
+    const pending = new Set<() => void>();
+    let gHeld: HeldToolStream | null = null;
+    let gFinishReleased = false;
+    let gStep = 0;
+    const geminiModel = "gemini-4-hydrogen";
+    const geminiServer = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      idleTimeout: 0,
+      fetch: (request) =>
+        untilStopped(pending, (async () => {
+            const url = new URL(request.url);
+            if (request.method === "GET" && url.pathname === "/v1beta/models") {
+              return Response.json({
+                models: [{
+                  name: `models/${geminiModel}`,
+                  supportedGenerationMethods: ["generateContent"],
+                  inputTokenLimit: 1_048_576,
+                  outputTokenLimit: 65_536,
+                }],
+              });
+            }
+            if (request.method === "POST" && url.pathname === "/v1beta/interactions") {
+              const raw = await request.text();
+              if (raw.includes(TITLE_GENERATION_MARKER)) {
+                return geminiFinalText(geminiModel, "Gemini S3 Title");
+              }
+              gStep += 1;
+              if (gStep === 1) {
+                gHeld = createHeldSseStream();
+                gHeld.sendRaw(geminiOpening(geminiModel));
+                gHeld.sendRaw(geminiCall(0, calls[0]!, false));
+                return gHeld.response;
+              }
+              expect(gFinishReleased).toBe(true);
+              expect(raw).toContain("POST_FINISH_ONE");
+              expect(raw).not.toContain("PRE_FINISH_ONE");
+              expect(raw).toContain("POST_FINISH_TWO");
+              expect(raw).not.toContain("PRE_FINISH_TWO");
+              expect(raw).toContain(needle);
+              return geminiFinalText(geminiModel, "S3_GEMINI_DONE");
+            }
+            return new Response("unexpected gemini route", { status: 500 });
+          })(),
+          "gemini fixture closed",
+        ),
+    });
+
+    try {
+      await runHeldThreeToolParity({
+        workspace: geminiRoot.workspace,
+        stderrPath: join(geminiRoot.root, "stderr.log"),
+        env: {
+          HOME: geminiRoot.home,
+          FX_PROVIDER: "google",
+          FX_MODEL: geminiModel,
+          GEMINI_API_KEY: "AIza-fake-gemini-key-for-s3-parity",
+          FX_TEST_GEMINI_BASE_URL: `http://127.0.0.1:${geminiServer.port}`,
+          FX_AUTO_UPGRADE: "0",
+          FX_SOUND: "0",
+          FX_PERMISSION_MODE: "auto",
+          NO_COLOR: "1",
+        },
+        prompt: "Inspect three files via gemini.",
+        needle,
+        doneText: "S3_GEMINI_DONE",
+        requestCount: () => gStep,
+        sendCall2: () => gHeld!.sendRaw(geminiCall(1, calls[1]!, true)),
+        sendCall3: () => gHeld!.sendRaw(geminiCall(2, calls[2]!, false)),
+        releaseFinish: () => {
+          gFinishReleased = true;
+          gHeld!.sendRaw(geminiFinishToolCalls());
+          gHeld!.close();
+        },
+      });
+    } finally {
+      gHeld?.close();
+      geminiServer.stop(true);
+      endPending(pending);
+      rmSync(geminiRoot.root, { recursive: true, force: true });
+    }
+  },
+  150_000,
+);
