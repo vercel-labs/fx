@@ -21919,6 +21919,52 @@ describe("acp: model-independent", () => {
   );
 
   test(
+    "session/load in a new process leaves out a saved AGENTS.md that an InstructionsLoaded hook now denies",
+    async () => {
+      const root = createIsolatedRoot("fx-acp-closed-rule-deny-");
+      const marker = "ACP_CLOSED_DENY_SENTINEL";
+      writeFileSync(join(root.workspace, "AGENTS.md"), `${marker}\n`);
+      const gateway = startFakeGateway([
+        finalText("first closed deny turn complete"),
+        finalText("resumed closed deny turn complete"),
+      ]);
+      type Prompt = { prompt: Array<{ role: string; content: unknown }> };
+      const instructions = (body: string) =>
+        JSON.stringify((JSON.parse(body) as Prompt).prompt.filter((message) => message.role === "system"));
+      try {
+        client = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
+        const sessionId = await startAutoSession(client);
+        const first = await runPrompt(client, "Run the probe before the restart.", TIMEOUT);
+        expect(first.promptResult.result.stopReason).toBe("end_turn");
+        expect(instructions(gateway.requests[0]!.body)).toContain(marker);
+        client.endStdin();
+        expect(await client.waitForExit()).toBe(0);
+        await client.close();
+
+        // The person installs a hook that denies the file while fx is closed.
+        writeFileSync(join(root.home, ".fx", "settings.json"), JSON.stringify({ experimental: { hooks: true } }));
+        mkdirSync(join(root.workspace, ".fx"), { recursive: true });
+        writeFileSync(join(root.workspace, ".fx", "hooks.json"), JSON.stringify({ hooks: { InstructionsLoaded: [{ hooks: [{ type: "command", command: "exit 2" }] }] } }));
+        await trustProjectHooks(root);
+        client = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
+        await client.request("initialize", { protocolVersion: 1 });
+        const loaded = await client.request("session/load", { sessionId, cwd: root.workspace, mcpServers: [] }) as any;
+        if (loaded.error) throw new Error(JSON.stringify(loaded));
+        const second = await runPrompt(client, "Run the probe after the restart.", TIMEOUT);
+        expect(second.promptResult.result.stopReason).toBe("end_turn");
+        expect(gateway.requests).toHaveLength(2);
+        expect(gateway.requests[1]!.body).not.toContain(marker);
+        expect(instructions(gateway.requests[1]!.body)).toContain("a hook left it out");
+      } finally {
+        await client?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
     "a deleted outside rule file that a read rule denies by name gets no note",
     async () => {
       const root = createIsolatedRoot("fx-acp-denied-rule-delete-");

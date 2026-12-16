@@ -808,6 +808,12 @@ describe("fx ask with hooks", () => {
     expect(instructions).not.toContain(marker);
     expect(instructions).toContain('<project-rules-omitted from="AGENTS.md" reason="a hook left it out" />');
     expect(promptText(resumed.bodies[0]!)).not.toContain(marker);
+
+    // The resumed turn saved the rules it gathered, so the next resume sends them unchanged.
+    const again = await ask(root, "Once more?", [fakeGatewayFinalText("once more")], ["--yolo", "--resume", askJson(first.result.stdout).session_id]);
+    expect(again.result.code, again.result.stderr).toBe(0);
+    const againSystem = (JSON.parse(again.bodies[0]!) as Prompt).prompt.filter((message) => message.role === "system");
+    expect(JSON.stringify(againSystem)).toBe(JSON.stringify(system));
   });
 
   test("an InstructionsLoaded hook does not run for folders with no AGENTS.md", async () => {
