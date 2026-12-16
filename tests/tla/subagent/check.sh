@@ -73,6 +73,12 @@
 #                                                                   AcceptedSetsRule
 #   restart-default  a restart gives every subagent the default report rule
 #                                                                   IdleRuleLogged
+#   queue-sets-idle-rule  a message that waits while no work runs sets the
+#                    report rule, which no line writes              IdleRuleLogged
+#   replay-sets-rule  a replayed call of a waiting message sets its rule again
+#                                                                   ReplayChangesNothing
+#   settle-drops-queued-rule  the work waiting messages start runs under the
+#                    old rule                                       AcceptedSetsRule
 #
 # steer-queue-today-rule-refusal.cfg and -today-rule-restart.cfg are fx before
 # the report rule fixes: a refused message set the rule (FXC-4561), and only
@@ -303,6 +309,9 @@ SteerQueue steer-queue-today-rule-refusal RefusalChangesNothing
 SteerQueue steer-queue-today-rule-restart IdleRuleLogged
 SteerQueue steer-queue-mutation-accept-keeps-rule AcceptedSetsRule
 SteerQueue steer-queue-mutation-restart-default IdleRuleLogged
+SteerQueue steer-queue-mutation-queue-sets-idle-rule IdleRuleLogged
+SteerQueue steer-queue-mutation-replay-sets-rule ReplayChangesNothing
+SteerQueue steer-queue-mutation-settle-drops-queued-rule AcceptedSetsRule
 StopMessage stop-message -
 StopMessage stop-message-deep -
 StopMessage stop-message-today RefusedOnlyWhenClosing
