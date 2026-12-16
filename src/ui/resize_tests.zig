@@ -5330,6 +5330,45 @@ test "a command's end that drops only its hidden output rows keeps the committed
     _ = try findRowContaining(&h, "EARLY_12");
 }
 
+test "each command's end in a long turn keeps the committed rows without a rebase, also after a resize" {
+    var h = try Harness.init(std.testing.allocator, 80, 12, 4);
+    defer h.deinit();
+    var input = InputRuntime{};
+    defer input.deinit(h.alloc);
+    var approval: approval_prompt.ApprovalPrompt = .{};
+    defer approval.deinit(h.alloc);
+    const command_output_runtime = @import("transcript/command_output_runtime.zig");
+
+    try h.shell.initViewport(&h.metrics, 8);
+    _ = try h.shell.appendRawTranscriptEntry(h.alloc, "EARLY_01\nEARLY_02\nEARLY_03\nEARLY_04\n");
+    h.frame_redraw = true;
+    try renderTestFooter(&h, &input, &approval, &h.frame_redraw);
+    try h.flush();
+
+    const kept = transcript_store.rebases_kept_for_test;
+    for (0..6) |command| {
+        for (0..120) |index| {
+            var line_buf: [64]u8 = undefined;
+            try h.shell.writeCommandOutputChunk(h.alloc, &h.metrics, commandOutputStyles(), .stdout, try std.mem.print(&line_buf, "cmd-{d}-out-{d}\n", .{ command, index }), true);
+        }
+        h.frame_redraw = true;
+        try renderTestFooter(&h, &input, &approval, &h.frame_redraw);
+        try h.flush();
+        const block = h.shell.notebook.command_output_blocks.items.len - 1;
+        try std.testing.expect(try command_output_runtime.trimFinishedCommandOutputBlock(&h.shell, h.alloc, block));
+        try h.shell.flushCommandOutputSummary(h.alloc, &h.metrics, commandOutputStyles(), true);
+        var line_buf: [64]u8 = undefined;
+        _ = try h.shell.appendRawTranscriptEntry(h.alloc, try std.mem.print(&line_buf, "AFTER_{d}\n", .{command}));
+        if (command == 2) try resizeLiveThenSettled(&h, &approval, defaultFooterContext(&input), 64, 14);
+        h.frame_redraw = true;
+        try renderTestFooter(&h, &input, &approval, &h.frame_redraw);
+        try h.flush();
+        _ = try findRowContaining(&h, try std.mem.print(&line_buf, "AFTER_{d}", .{command}));
+    }
+    // Test builds run each skipped rebase and fail if it would move a row.
+    try std.testing.expect(transcript_store.rebases_kept_for_test >= kept + 4);
+}
+
 test "structured command-output rewrite materializes committed transcript scroll rows" {
     var h = try Harness.init(std.testing.allocator, 80, 12, 4);
     defer h.deinit();
