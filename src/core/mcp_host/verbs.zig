@@ -842,6 +842,9 @@ fn sourceFilePath(arena: Allocator, status: Status, p: Paths) Allocator.Error![]
 fn list(c: Context, arena: Allocator, json: bool) !u8 {
     const host = try c.hosts.get(c.hosts.context, null);
     defer if (host) |h| c.hosts.release(c.hosts.context, h);
+    // A command that names no program shows as the terminal's list shows it. The owner answers the login pick-up
+    // after it, so the statuses read below hold its result.
+    if (host) |h| h.runtime.checkCommands() catch |err| debug_trace.logf("mcp", "MCP commands not checked err={s}", .{@errorName(err)});
     // A login another fx saved since counts before statuses are read.
     if (host) |h| h.runtime.pickUpLogins() catch |err| debug_trace.logf("mcp", "MCP saved logins not checked err={s}", .{@errorName(err)});
     const statuses: []Status = if (host) |h| try h.runtime.statuses(arena) else try arena.alloc(Status, 0);

@@ -64,6 +64,13 @@ pub const NetworkCall = struct {
     /// The chat whose work sent the call (`diagnostics.openChat`); 0 when
     /// the sender named none.
     chat: u64 = 0,
+    /// Which send of a turn's request the call was (`TraceContext.try_number`),
+    /// or 0 for any other call.
+    try_number: u16 = 0,
+    /// How a reply that came back whole classifies
+    /// (`types.classifyProviderCompletion`); null for a call that returned
+    /// no reply, which `status` and `error` describe.
+    disposition: ?types.ProviderCompletionDisposition = null,
     model_buf: [max_model_len]u8 = @splat(0),
     model_len: u8 = 0,
     error_buf: [max_error_len]u8 = @splat(0),
@@ -213,9 +220,22 @@ pub const NetworkCall = struct {
     }
 
     /// Failure predicate shared by the /trace renderer and the lifetime
-    /// counters so the window and the session totals never disagree.
+    /// counters so the window and the session totals never disagree. A reply
+    /// that did not answer its request failed, though its status was 200.
     pub fn isError(self: *const NetworkCall) bool {
-        return self.error_len > 0 or (self.status != 0 and self.status >= 400);
+        return self.error_len > 0 or (self.status != 0 and self.status >= 400) or self.unanswered() != null;
+    }
+
+    /// How a reply that did not answer its request failed, or null for an
+    /// answer, even one cut at its length limit, and for a call with no reply.
+    pub fn unanswered(self: *const NetworkCall) ?types.ProviderCompletionDisposition {
+        const disposition = self.disposition orelse return null;
+        return switch (disposition) {
+            .completed, .length_limited => null,
+            .interrupted, .provider_failure, .invalid_completion => disposition,
+            // Only a turn's finish takes these; a reply never does.
+            .step_limited, .kept_failure => null,
+        };
     }
 };
 
