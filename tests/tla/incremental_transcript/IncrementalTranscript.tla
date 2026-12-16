@@ -529,20 +529,26 @@ Prepare ==
 
 -----------------------------------------------------------------------------
 
+\* Design c checks the assistant tail and loose rows only in the ideal class
+\* (design-c-ideal.cfg and the mutants that need them). With the rare events
+\* as well, design-c.cfg passed 116M states in 20 minutes without an end;
+\* without them it ends at 68M.
+TailAndLooseChecked == Design # "c" \/ Class = "ideal"
+
 Next ==
     \/ \E s \in Slots, v \in Vals : Begin(s, "append", Len(notes[s]) + 1, v)
     \/ \E s \in Slots, i \in 1..MaxItems, v \in Vals : Begin(s, "live", i, v)
     \/ Class = "nonideal" /\ \E s \in Slots, i \in 1..MaxItems, v \in Vals : Begin(s, "old", i, v)
     \/ Reserve \/ Commit \/ Fail \/ ShadowPrepare
     \* The subagent's notebook adds no loose case the main one lacks.
-    \/ LooseAppend(1)
+    \/ TailAndLooseChecked /\ LooseAppend(1)
     \* The subagent's one-row notebook adds no output case the main one lacks.
     \/ \E v \in Vals : OutputWrite(1, "append", Len(notes[1]) + 1, v)
     \/ \E i \in 1..MaxItems, v \in Vals : OutputWrite(1, "live", i, v)
     \/ \E s \in Slots : NewStep(s)
     \/ Class = "nonideal" /\ \E s \in Slots : TurnEnd(s)
     \* The subagent's notebook adds no tail case the main one lacks.
-    \/ \E shown \in BOOLEAN : StreamWord(1, shown)
+    \/ TailAndLooseChecked /\ \E shown \in BOOLEAN : StreamWord(1, shown)
     \/ Class = "nonideal" /\ Resize
     \/ Class = "nonideal" /\ Swap
     \/ Prepare
@@ -566,9 +572,8 @@ ShownMatchesFull ==
 \* memo and floors with its own notes (`source_preparation.zig`
 \* `takeProjectionFromMemo`), is a full render of what it holds: every test
 \* build compares the two (`projection_oracle`). It projects the reply its
-\* commit leaves on screen, its source's (`replyFollows`; here a commit
-\* keeps the tail, while the code's drops it when the commit appends a row,
-\* and the shadow then projects none). Mutant "shadow-drops-tail" projects
+\* commit leaves on screen (`replyFollows`). Late output keeps the source's
+\* reply until a handoff or turn boundary. Mutant "shadow-drops-tail" projects
 \* none, as a shadow that reads its own empty tail does, and so reuses a
 \* memo its source built with the reply.
 ShadowTail(s) == IF Mutant = "shadow-drops-tail" THEN FALSE ELSE tail[s]

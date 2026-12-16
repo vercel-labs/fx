@@ -226,6 +226,80 @@ pub fn subagentStreamedAction(json: []const u8) ?[]const u8 {
     return streamedStringField(json, "action", 1, 2);
 }
 
+/// The `agent` a `subagent` call names in parsed JSON arguments: top-level or
+/// inside `request`.
+pub fn parsedSubagentAgent(args: std.json.ObjectMap) ?[]const u8 {
+    return parsedFieldInObjectOrRequest(args, "agent");
+}
+
+fn parsedFieldInObjectOrRequest(args: std.json.ObjectMap, key: []const u8) ?[]const u8 {
+    if (tool_args.optionalStringArg(args, key)) |value| {
+        const trimmed = std.mem.trim(u8, value, " \t\r\n");
+        if (trimmed.len > 0) return trimmed;
+    }
+    if (args.get("request")) |request_value| {
+        if (request_value == .object) {
+            if (tool_args.optionalStringArg(request_value.object, key)) |value| {
+                const trimmed = std.mem.trim(u8, value, " \t\r\n");
+                if (trimmed.len > 0) return trimmed;
+            }
+        }
+    }
+    return null;
+}
+
+/// Pending verb shown for a local tool request before execution starts
+/// (`authoritative_started`). Provider-executed tools keep their active
+/// verb because the provider runs them as they stream. Local tools never use
+/// an active running or completed verb while pending, so a request alone
+/// never implies the tool ran. Single source of truth for core and UI (R1.8).
+pub fn pendingActionLabel(
+    tool_name: []const u8,
+    activity_kind: ?types.ToolActivityKind,
+    provider_executed: bool,
+    active_label: ?[]const u8,
+) []const u8 {
+    if (provider_executed) return active_label orelse "Searching";
+    if (std.mem.eql(u8, tool_name, "read_file")) return "Pending read";
+    if (std.mem.eql(u8, tool_name, "write_file")) return "Pending write";
+    if (std.mem.eql(u8, tool_name, "edit_file")) return "Pending edit";
+    if (std.mem.eql(u8, tool_name, "glob_files")) return "Pending match";
+    if (std.mem.eql(u8, tool_name, "grep_files")) return "Pending search";
+    if (std.mem.eql(u8, tool_name, "web_fetch")) return "Pending fetch";
+    if (std.mem.eql(u8, tool_name, "web_search")) return "Pending web search";
+    if (std.mem.eql(u8, tool_name, "shell") or std.mem.eql(u8, tool_name, "run_command")) return "Pending command";
+    if (std.mem.eql(u8, tool_name, "monitor")) return "Pending monitor";
+    if (toolbox.isCall(tool_name)) return "Pending toolbox";
+    if (std.mem.eql(u8, tool_name, "install_skill")) return "Pending skill install";
+    if (std.mem.eql(u8, tool_name, "subagent")) return "Pending subagent";
+    if (std.mem.eql(u8, tool_name, "ask_user_question")) return "Pending question";
+    if (std.mem.eql(u8, tool_name, "vision")) return "Pending inspection";
+    if (std.mem.eql(u8, tool_name, "read_tool_result")) return "Pending output read";
+    return switch (activity_kind orelse return "Pending tool call") {
+        .read => "Pending read",
+        .list => "Pending match",
+        .write => "Pending write",
+        .edit => "Pending edit",
+        .open => "Pending open",
+        .command => "Pending command",
+        .subagent => "Pending subagent",
+        .mcp => "Pending use",
+        .ask => "Pending question",
+    };
+}
+
+/// Pending verb for a `toolbox` call once its action (`open`, `run`, `search`)
+/// is known, before execution starts.
+pub fn pendingToolboxActionLabel(action_label: []const u8) []const u8 {
+    if (std.mem.eql(u8, action_label, "Opening") or std.mem.eql(u8, action_label, "Loading")) return "Pending open";
+    if (std.mem.eql(u8, action_label, "Reading skill resource")) return "Pending skill resource";
+    if (std.mem.eql(u8, action_label, mcp_using_label)) return "Pending use";
+    if (std.mem.eql(u8, action_label, "Running")) return "Pending run";
+    if (std.mem.eql(u8, action_label, "Listing")) return "Pending list";
+    if (std.mem.eql(u8, action_label, "Searching")) return "Pending search";
+    return "Pending toolbox";
+}
+
 /// The value a builtin call's row names, read from its arguments while they
 /// still stream in: the top-level string its label kind names, such as a
 /// read's `path` or a web search's `query`. Null until that value is a
