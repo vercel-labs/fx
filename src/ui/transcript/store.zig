@@ -698,6 +698,33 @@ fn statusGeometryUnchanged(cols: u16, previous: []const u8, next: []const u8) bo
     return next_lines.next() == null;
 }
 
+const AssistantTailPolicy = enum {
+    preserve,
+    clear,
+};
+
+/// Whether appending a raw entry of `class` ends the live assistant reply.
+/// Turn boundaries (`turn_summary`, `turn_cancellation`) close the reply;
+/// unrelated command output, tool statuses, diffs, and subagent updates keep
+/// a live reply visible.
+fn rawEntryClassClearsAssistantTail(class: RawEntryClass) bool {
+    return switch (class) {
+        .turn_summary, .turn_cancellation => true,
+        .welcome,
+        .tool_status,
+        .command_output,
+        .diff_block,
+        .question_resolution,
+        .subagent_status,
+        .unknown_raw,
+        => false,
+    };
+}
+
+fn assistantTailPolicyForRawClass(class: RawEntryClass) AssistantTailPolicy {
+    return if (rawEntryClassClearsAssistantTail(class)) .clear else .preserve;
+}
+
 /// Removes the entries the transcript window dropped (`transcript_window_shell.zig`),
 /// with the same cleanup the byte-cap retention runs after it prunes. Ids no
 /// longer present are skipped; a pinned entry is never removed.
@@ -708,7 +735,7 @@ pub fn dropEntriesAtomic(self: anytype, alloc: Allocator, ids: []const u32) !boo
         var shadow = try cloneRecordedMutationState(self, alloc);
         defer shadow.deinit(alloc);
         const changed = try dropEntries(&shadow, alloc, ids);
-        if (changed) try commitAuthoritativeRecordedMutationState(self, &shadow, alloc, "transcript_window_drop", .preserve_same_epoch);
+        if (changed) try commitAuthoritativeRecordedMutationState(self, &shadow, alloc, "transcript_window_drop", .preserve_same_epoch, .preserve);
         return changed;
     }
     return dropEntries(self, alloc, ids);
@@ -959,6 +986,7 @@ pub fn appendPinnedLineAtomic(
         alloc,
         pinnedLineAppendReason(class),
         .preserve_same_epoch,
+        assistantTailPolicyForRawClass(class),
     );
     return entry_id;
 }
@@ -990,7 +1018,6 @@ fn appendSemanticNoticeEntry(
     errdefer types.freeSemanticNotice(alloc, owned);
     try self.notebook.entries.ensureUnusedCapacity(alloc, 1);
     const entry_id = self.notebook.next_entry_id;
-    clearAssistantTail(self, alloc);
     derived.noteAppend(&self.notebook, null);
     self.notebook.entries.appendAssumeCapacity(.{ .semantic_notice = .{
         .id = entry_id,
@@ -1060,6 +1087,7 @@ fn appendFullOnlyNoticeAtomic(
         alloc,
         "atomic_full_only_notice_append",
         .preserve_same_epoch,
+        .preserve,
     );
     return entry_id;
 }
@@ -1114,6 +1142,7 @@ fn appendSemanticNoticeAtomicPinned(
         alloc,
         "atomic_semantic_notice_append",
         .preserve_same_epoch,
+        .preserve,
     );
     return entry_id;
 }
@@ -1156,7 +1185,7 @@ pub fn replacePinnedSemanticNoticeForTest(self: anytype, alloc: Allocator, entry
     try rebuildTranscriptCacheFromEntries(&shadow, alloc, "test semantic notice replacement");
     shadow.recomputeCursorFromTranscript();
     requestTranscriptPaint(&shadow);
-    try commitAuthoritativeRecordedMutationState(self, &shadow, alloc, "test_semantic_notice_replacement", .preserve_same_epoch);
+    try commitAuthoritativeRecordedMutationState(self, &shadow, alloc, "test_semantic_notice_replacement", .preserve_same_epoch, .preserve);
 }
 
 pub fn writeRecordedTranscriptClassifiedAtomic(
@@ -1191,6 +1220,7 @@ pub fn writeRecordedTranscriptClassifiedAtomic(
         alloc,
         "atomic_recorded_transcript_append",
         .preserve_same_epoch,
+        assistantTailPolicyForRawClass(class),
     );
     return entry_id;
 }
@@ -1229,45 +1259,16 @@ pub fn writeRecordedCommandOutputChunkAtomic(
             &mutation,
         );
     }
-    // An appended entry drops a shown assistant tail, which only a shadow's
-    // failed commit gives back.
-    if (self.assistant_tail.items.len == 0) {
-        return command_output_runtime.applyDecodedCommandOutputInPlace(self, alloc, metrics, styles, lifecycle_id, stream, text, null);
-    }
-
-    var shadow = try cloneRecordedMutationState(self, alloc);
-    defer shadow.deinit(alloc);
-    const entry_id = try command_output_runtime.applyPreparedCommandOutputMutation(
-        &shadow,
+    return command_output_runtime.applyDecodedCommandOutputInPlace(
+        self,
         alloc,
         metrics,
         styles,
         lifecycle_id,
         stream,
         text,
-        true,
-        &mutation,
+        null,
     );
-    const block_index = shadow.notebook.command_output_display.open_command_block.?;
-    _ = try command_output_runtime.syncCommandOutputBlockEntriesAt(&shadow, alloc, block_index);
-    const dirty_entry_id = entry_id orelse
-        command_output_runtime.openCommandOutputDirtyEntryId(&shadow);
-    const retention_changed = try pruneOrphanedCommandStateAndReport(&shadow, alloc);
-    try rebuildCommandOutputTranscriptCache(
-        &shadow,
-        alloc,
-        "atomic_recorded_command_output_append",
-    );
-
-    try commitAuthoritativeRecordedMutationStateFromEntry(
-        self,
-        &shadow,
-        alloc,
-        "atomic_recorded_command_output_append",
-        .preserve_same_epoch,
-        if (retention_changed) null else dirty_entry_id,
-    );
-    return entry_id;
 }
 
 // Once the stored replay owns a finished command's tail, its empty rows
@@ -1341,6 +1342,7 @@ pub fn flushRecordedCommandOutputSummaryAtomic(
         "command output consolidation",
         .preserve_same_epoch,
         if (retention_changed or compacted) null else dirty_entry_id,
+        .preserve,
     );
 }
 
@@ -1512,6 +1514,7 @@ fn replacePinnedToolStatusAtomicInternal(
         if (reposition) "lifecycle_status_reposition" else "lifecycle_status_replacement",
         rewrite_mode,
         if (retention_changed or reposition) null else entry_id,
+        if (reservations.turn_cancellation_line != null) .clear else .preserve,
     );
     return true;
 }
@@ -1627,6 +1630,7 @@ fn replacePinnedToolStatusesAtomicWithRewriteMode(
         "lifecycle_statuses_replacement",
         rewrite_mode,
         if (retention_changed) null else dirty_entry_id,
+        if (turn_cancellation_line != null) .clear else .preserve,
     );
 }
 
@@ -1674,6 +1678,7 @@ pub fn clearLifecyclePinsAtomic(
         "lifecycle_pin_cleanup",
         .preserve_same_epoch,
         if (retention_changed) null else dirty_entry_id,
+        .preserve,
     );
 }
 
@@ -1712,6 +1717,7 @@ pub fn settlePinnedLineAtomic(
         "pinned_line_settle",
         .preserve_same_epoch,
         if (retention_changed) null else entry_id,
+        .preserve,
     );
     return true;
 }
@@ -1807,7 +1813,7 @@ pub fn cloneDetachedPresentationState(self: anytype, alloc: Allocator) !@TypeOf(
     // so it keeps its own frozen prefix.
     if (comptime @hasField(@TypeOf(self.*), "frozen_prefix_source")) detached.frozen_prefix_source = null;
     if (comptime @hasField(@TypeOf(self.*), "derived_source")) detached.derived_source = null;
-    if (comptime @hasField(@TypeOf(self.*), "tail_kept_up_to")) detached.tail_kept_up_to = null;
+    if (comptime @hasField(@TypeOf(self.*), "shadow_reply_follows")) detached.shadow_reply_follows = false;
     return detached;
 }
 
@@ -1841,8 +1847,8 @@ fn cloneMutationState(self: anytype, alloc: Allocator) !@TypeOf(self.*) {
     if (comptime @hasDecl(Runtime, "borrowedDerived")) {
         shadow.derived_source = self.borrowedDerived();
     }
-    if (comptime @hasField(Runtime, "tail_kept_up_to")) {
-        shadow.tail_kept_up_to = tailKeptUpTo(self);
+    if (comptime @hasField(Runtime, "shadow_reply_follows")) {
+        shadow.shadow_reply_follows = replyFollows(self);
     }
 
     shadow.notebook.entries = try cloneEntries(alloc, self.notebook.entries.items);
@@ -1864,6 +1870,7 @@ fn commitAuthoritativeRecordedMutationState(
     alloc: Allocator,
     reason: []const u8,
     rewrite_mode: TranscriptSourceRewriteMode,
+    tail_policy: AssistantTailPolicy,
 ) !void {
     return commitAuthoritativeRecordedMutationStateFromEntry(
         self,
@@ -1872,6 +1879,7 @@ fn commitAuthoritativeRecordedMutationState(
         reason,
         rewrite_mode,
         null,
+        tail_policy,
     );
 }
 
@@ -1882,6 +1890,7 @@ fn commitAuthoritativeRecordedMutationStateFromEntry(
     reason: []const u8,
     rewrite_mode: TranscriptSourceRewriteMode,
     dirty_entry_id: ?u32,
+    tail_policy: AssistantTailPolicy,
 ) !void {
     return commitAuthoritativeRecordedMutationStateKeepingSource(
         self,
@@ -1891,6 +1900,7 @@ fn commitAuthoritativeRecordedMutationStateFromEntry(
         rewrite_mode,
         dirty_entry_id,
         null,
+        tail_policy,
     );
 }
 
@@ -1906,7 +1916,18 @@ fn commitAuthoritativeRecordedMutationStateKeepingSource(
     rewrite_mode: TranscriptSourceRewriteMode,
     dirty_entry_id: ?u32,
     kept: ?*?source_preparation.TranscriptPreparationSource,
+    tail_policy: AssistantTailPolicy,
 ) !void {
+    const Runtime = @TypeOf(shadow.*);
+    if (comptime @hasField(Runtime, "shadow_reply_follows")) {
+        shadow.shadow_reply_follows = tail_policy == .preserve and replyFollows(self);
+    }
+    if (tail_policy == .preserve and comptime @hasField(Runtime, "assistant_tail")) {
+        shadow.assistant_tail = self.assistant_tail;
+    }
+    defer if (comptime @hasField(Runtime, "assistant_tail")) {
+        shadow.assistant_tail = .empty;
+    };
     var authoritative_source = try source_preparation.prepareTranscriptSource(
         shadow,
         alloc,
@@ -1919,9 +1940,9 @@ fn commitAuthoritativeRecordedMutationStateKeepingSource(
     const rebased = if (unchanged_prefix)
         false
     else if (flow_prefix and try commitKeepsCommittedEntries(self, shadow, alloc))
-        try rebaseKeepingCommittedRows(self, shadow, alloc)
+        try rebaseKeepingCommittedRows(self, shadow, alloc, tail_policy)
     else
-        try rebaseTranscriptRewrite(self, shadow, alloc, null);
+        try rebaseTranscriptRewrite(self, shadow, alloc, null, tail_policy);
     if (rebased) debug_trace.logf("scroll", "transcript_source_publication_rebased reason={s}", .{reason});
     commitMutationStateWithReconciliationSource(
         self,
@@ -1931,6 +1952,7 @@ fn commitAuthoritativeRecordedMutationStateKeepingSource(
         if (rebased) .preserve_same_epoch else rewrite_mode,
         authoritative_source.bytes,
         dirty_entry_id,
+        tail_policy,
     );
     if (kept) |out| {
         if (!rebased) {
@@ -1948,6 +1970,7 @@ fn commitMutationStateWithReconciliationSource(
     rewrite_mode: TranscriptSourceRewriteMode,
     reconciliation_source: []const u8,
     dirty_entry_id: ?u32,
+    tail_policy: AssistantTailPolicy,
 ) void {
     const Runtime = @TypeOf(shadow.*);
     const preserves_entry_prefix = entryIdsPreservePrefix(
@@ -1959,8 +1982,9 @@ fn commitMutationStateWithReconciliationSource(
     else
         shadow.transcript_band_dirty;
     // A shadow commit swaps only the notebook, so the shown tail is dropped
-    // here when the commit appends an entry. Replacements keep it.
-    if (!commitKeepsTail(self.notebook.entries.items.len, shadow.notebook.entries.items.len)) clearAssistantTail(self, alloc);
+    // only when the commit explicitly owns or closes the reply; unrelated
+    // appends and status updates preserve it.
+    if (tail_policy == .clear) clearAssistantTail(self, alloc);
     if (comptime hasNotebookField(Runtime, "derived")) {
         self.notebook.derived.takeNotes(&shadow.notebook.derived);
         if (!preserves_entry_prefix) derived.noteAt(&self.notebook, 0);
@@ -2601,7 +2625,7 @@ pub fn appendRawBytesEntryClassifiedAt(
     try self.notebook.entries.ensureUnusedCapacity(alloc, 1);
     const entry_id = self.notebook.next_entry_id;
     self.notebook.next_entry_id +%= 1;
-    clearAssistantTail(self, alloc);
+    if (rawEntryClassClearsAssistantTail(class)) clearAssistantTail(self, alloc);
     derived.noteAppend(&self.notebook, class);
     self.notebook.entries.appendAssumeCapacity(.{ .raw_bytes = .{ .id = entry_id, .created_at_ms = created_at_ms, .bytes = bytes, .class = class } });
     replaceable_line.end(&self.notebook);
@@ -2627,7 +2651,7 @@ pub fn insertRawBytesEntryClassifiedAfter(
             .class = class,
         },
     };
-    clearAssistantTail(self, alloc);
+    if (rawEntryClassClearsAssistantTail(class)) clearAssistantTail(self, alloc);
     const at_tail = anchor_index + 1 == self.notebook.entries.items.len;
     noteInsert(&self.notebook, anchor_index + 1, class);
     self.notebook.entries.insertAssumeCapacity(anchor_index + 1, entry);
@@ -2652,7 +2676,7 @@ pub fn insertRawBytesEntryClassifiedAt(
             .class = class,
         },
     };
-    clearAssistantTail(self, alloc);
+    if (rawEntryClassClearsAssistantTail(class)) clearAssistantTail(self, alloc);
     const at_tail = index >= self.notebook.entries.items.len;
     noteInsert(&self.notebook, @min(index, self.notebook.entries.items.len), class);
     self.notebook.entries.insertAssumeCapacity(@min(index, self.notebook.entries.items.len), entry);
@@ -2702,7 +2726,7 @@ pub fn appendRawTranscriptEntryClassified(
 
     const entry_id = self.notebook.next_entry_id;
     self.notebook.next_entry_id +%= 1;
-    clearAssistantTail(self, alloc);
+    if (rawEntryClassClearsAssistantTail(class)) clearAssistantTail(self, alloc);
     derived.noteAppend(&self.notebook, class);
     self.notebook.entries.appendAssumeCapacity(.{ .raw_bytes = .{ .id = entry_id, .created_at_ms = io_mod.milliTimestamp(), .bytes = dup, .class = class } });
     entry_owns_dup = true;
@@ -2853,6 +2877,7 @@ pub fn writeUserPromptCard(
         .preserve_same_epoch,
         if (admission.retention_changed) null else admission.entry_id,
         if (comptime reuses_source) &committed_source else null,
+        .clear,
     );
     if (committed_source) |source| {
         if (comptime reuses_source) {
@@ -2981,7 +3006,7 @@ fn appendAssistantBlockAtomic(
             // The caller still owns the payload when the commit fails, so the copy must drop the entry before it is freed.
             _ = shadow.notebook.entries.pop();
         }
-        try commitAuthoritativeRecordedMutationState(self, &shadow, alloc, commit_reason, .preserve_same_epoch);
+        try commitAuthoritativeRecordedMutationState(self, &shadow, alloc, commit_reason, .preserve_same_epoch, .clear);
         return id;
     }
     return appendAssistantBlockInPlace(self, alloc, entry, rebuild_reason);
@@ -3062,14 +3087,10 @@ pub fn appendTailReplyText(self: anytype, alloc: Allocator, text: []const u8) !?
     return reply.id;
 }
 
-/// The index of the last entry when it is a shown reply. It notes nothing.
+/// The index of the newest visible reply when nothing that renders inline
+/// after it has closed the reply. It notes nothing.
 fn shownTailReplyIndex(self: anytype) ?usize {
-    if (self.notebook.entries.items.len == 0) return null;
-    const index = self.notebook.entries.items.len - 1;
-    return switch (self.notebook.entries.items[index]) {
-        .assistant_turn => |turn| if (turn.inline_hidden) null else index,
-        else => null,
-    };
+    return source_preparation.trailingAssistantTurnIndex(self.notebook.entries.items);
 }
 
 /// Entry id of every tail entry. A committed entry never has it, so a cache
@@ -3085,8 +3106,9 @@ pub fn setAssistantTail(self: anytype, alloc: Allocator, entries: []TranscriptEn
     requestTranscriptPaint(self);
 }
 
-/// Drops the assistant tail, as a committed append or a cancel does.
+/// Drops the assistant tail at a handoff or turn boundary.
 pub fn clearAssistantTail(self: anytype, alloc: Allocator) void {
+    if (comptime @hasField(@TypeOf(self.*), "shadow_reply_follows")) self.shadow_reply_follows = false;
     if (self.assistant_tail.items.len == 0) return;
     freeAssistantTail(self, alloc);
     noteTailShownChange(self, true);
@@ -3109,33 +3131,16 @@ fn noteTailShownChange(self: anytype, was_shown: bool) void {
 /// from the assistant tail, which closes the tool group they end with
 /// (`tool_group_projection.zig` `groupStaysOpen`). A mutation shadow carries
 /// no tail, so it answers for the tail its commit leaves on screen
-/// (`tail_kept_up_to`), as every projection of it must
+/// (`shadow_reply_follows`), as every projection of it must
 /// (`tests/tla/incremental_transcript/IncrementalTranscript.tla`
 /// ShadowMatchesFull).
 pub fn replyFollows(self: anytype) bool {
     const Runtime = @TypeOf(self.*);
-    if (comptime @hasField(Runtime, "tail_kept_up_to")) {
-        if (self.tail_kept_up_to) |source_entry_count| {
-            return commitKeepsTail(source_entry_count, self.notebook.entries.items.len);
-        }
+    if (comptime @hasField(Runtime, "shadow_reply_follows")) {
+        if (self.shadow_reply_follows) return true;
     }
     if (comptime !@hasField(Runtime, "assistant_tail")) return false;
     return self.assistant_tail.items.len > 0;
-}
-
-/// Whether a mutation shadow's commit keeps the assistant tail its source
-/// shows: a commit that appends an entry drops it.
-fn commitKeepsTail(source_entry_count: usize, shadow_entry_count: usize) bool {
-    return shadow_entry_count <= source_entry_count;
-}
-
-/// For a mutation shadow of `self`: how many entries `self` holds while it
-/// shows its assistant tail, or null when it shows none. A shadow's shadow
-/// commits through it, so it takes the same count.
-fn tailKeptUpTo(self: anytype) ?usize {
-    if (self.tail_kept_up_to) |source_entry_count| return source_entry_count;
-    if (self.assistant_tail.items.len == 0) return null;
-    return self.notebook.entries.items.len;
 }
 
 /// Frees the assistant tail without a paint request.
@@ -3168,9 +3173,9 @@ pub fn freezeAssistantTail(self: anytype, alloc: Allocator, reason: []const u8) 
         "assistant_tail_freeze",
         .preserve_same_epoch,
         first_id,
+        .clear,
     );
-    freeAssistantTail(self, alloc);
-    requestTranscriptPaint(self);
+    std.debug.assert(self.assistant_tail.items.len == 0);
     debug_trace.logf(
         "transcript",
         "assistant tail frozen entries={d} text_bytes={d} reason={s}",
@@ -3345,6 +3350,22 @@ fn commitAssistantStreamChunkFast(
     };
 }
 
+test "a shadow keeps the source reply through late output but not a turn boundary" {
+    const alloc = std.testing.allocator;
+    var runtime = FloorTestRuntime{ .layout = .{ .cols = 80, .rows = 24, .content_bottom = 20, .divider_top_row = 21, .input_row = 22, .divider_bottom_row = 23, .hint_row = 24 } };
+    defer runtime.deinit(alloc);
+    var events = [_]assistant_presentation.Event{.{ .text = @constCast("Live reply") }};
+    setAssistantTail(&runtime, alloc, try tailEntriesFromEvents(alloc, &events));
+    var shadow = try cloneRecordedMutationState(&runtime, alloc);
+    defer shadow.deinit(alloc);
+    try std.testing.expect(replyFollows(&shadow));
+    _ = try appendRawTranscriptEntryClassified(&shadow, alloc, "late\n", .command_output);
+    try std.testing.expect(replyFollows(&shadow));
+    _ = try appendRawTranscriptEntryClassified(&shadow, alloc, "cancelled\n", .turn_cancellation);
+    try std.testing.expect(!replyFollows(&shadow));
+    try std.testing.expect(replyFollows(&runtime));
+}
+
 test "rewrite publication compatible append and same geometry status retain fast allocation cost" {
     const alloc = testing_allocator.no_resize;
     const Runtime = @import("runtime.zig").TranscriptRuntime;
@@ -3475,7 +3496,7 @@ fn checkRewritePublicationContinuation(command: bool, retire: bool) !void {
     var failures: usize = 0;
     while (failures < 1024) : (failures += 1) {
         var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = failures });
-        _ = rebaseTranscriptRewrite(&runtime, &next, failing.allocator(), null) catch |err| {
+        _ = rebaseTranscriptRewrite(&runtime, &next, failing.allocator(), null, .preserve) catch |err| {
             if (err != error.OutOfMemory and err != error.WriteFailed) return err;
             try std.testing.expect(failing.has_induced_failure);
             try std.testing.expectEqualDeep(diagnostic, runtime.transcriptCommitDiagnostic());
@@ -3517,15 +3538,13 @@ test "a rebase leaves a live group open when the reply that closes it was never 
     try std.testing.expect(std.mem.find(u8, before.bytes, "Running ") != null);
 
     showRebaseReplyTail(&runtime, alloc);
-    try std.testing.expect(try rebaseTranscriptRewrite(&runtime, &runtime, alloc, null));
+    try std.testing.expect(try rebaseTranscriptRewrite(&runtime, &runtime, alloc, null, .preserve));
     const flow = runtime.transcript_commit_state.stable.flow;
     try std.testing.expect(std.mem.find(u8, flow, "Running ") != null);
     try std.testing.expect(std.mem.find(u8, flow, "✓") == null);
 }
 
-test "a rebase for an append that drops the shown reply leaves the live group open" {
-    // #6838's deep review: a loose row's append drops the reply, but the
-    // retained copy still projected it and closed the group.
+test "a rebase for cancellation drops the shown reply and leaves the retained group open" {
     const alloc = std.testing.allocator;
     var runtime = try liveGroupRuntimeForRebase(alloc);
     defer runtime.deinit(alloc);
@@ -3534,13 +3553,11 @@ test "a rebase for an append that drops the shown reply leaves the live group op
     defer before.deinit(alloc);
     try std.testing.expect(std.mem.find(u8, before.bytes, "Ran ") != null and std.mem.find(u8, before.bytes, "✓") != null);
 
-    // Core groups no subagent report, so it is a loose row, appended in a
-    // shadow as `writeRecordedTranscriptClassifiedAtomic` does.
     var next = try cloneRecordedMutationState(&runtime, alloc);
     defer next.deinit(alloc);
-    _ = try appendRawBytesEntryClassified(&next, alloc, try alloc.dupe(u8, "● reviewer completed"), .tool_status);
+    _ = try appendRawBytesEntryClassified(&next, alloc, try alloc.dupe(u8, "Cancelled"), .turn_cancellation);
     try std.testing.expect(!replyFollows(&next));
-    try std.testing.expect(try rebaseTranscriptRewrite(&runtime, &next, alloc, null));
+    try std.testing.expect(try rebaseTranscriptRewrite(&runtime, &next, alloc, null, .clear));
     const flow = runtime.transcript_commit_state.stable.flow;
     try std.testing.expect(std.mem.find(u8, flow, "Running ") != null);
     try std.testing.expect(std.mem.find(u8, flow, "✓") == null);
@@ -3620,7 +3637,7 @@ pub fn settleTranscriptPublication(self: anytype, alloc: Allocator, checkpoint: 
         if (owner) |id| _ = released.remove(id);
     }
     if (released.count() == 0) return false;
-    _ = try rebaseTranscriptRewrite(self, self, alloc, checkpoint);
+    _ = try rebaseTranscriptRewrite(self, self, alloc, checkpoint, .preserve);
     requestTranscriptPaint(self);
     return true;
 }
@@ -3638,11 +3655,20 @@ test "a turn's summary after a question's resolution line is a finalized publica
     const summary_id = try runtime.appendTurnSummaryEntry(alloc, .{ .turn_duration_ms = 1200 });
     const summary = runtime.notebook.entries.items[runtime.notebook.entries.items.len - 1];
     try std.testing.expectEqual(summary_id, summary.id());
-    try std.testing.expect(finalizedPublicationEntry(&runtime, &runtime, summary));
+    const trailing_assistant_id: ?u32 = if (shownTailReplyIndex(&runtime)) |index|
+        runtime.notebook.entries.items[index].id()
+    else
+        null;
+    try std.testing.expect(finalizedPublicationEntry(&runtime, summary, replaceableEntryId(&runtime), trailing_assistant_id));
 }
 
-fn finalizedPublicationEntry(self: anytype, next: anytype, entry: TranscriptEntry) bool {
-    if (replaceableEntryId(next) == entry.id()) return false;
+fn finalizedPublicationEntry(
+    self: anytype,
+    entry: TranscriptEntry,
+    replaceable_id: ?u32,
+    trailing_assistant_id: ?u32,
+) bool {
+    if (replaceable_id == entry.id()) return false;
     return switch (entry) {
         .raw_bytes => |raw| !raw.inline_hidden and !raw.lifecycle_pinned and switch (raw.class) {
             .tool_status, .command_output, .subagent_status, .welcome => false,
@@ -3650,7 +3676,7 @@ fn finalizedPublicationEntry(self: anytype, next: anytype, entry: TranscriptEntr
         },
         .semantic_notice => |notice| !notice.inline_hidden and !notice.pending_replacement,
         .assistant_turn => |assistant| !assistant.inline_hidden and
-            (next.notebook.entries.items.len == 0 or next.notebook.entries.items[next.notebook.entries.items.len - 1].id() != entry.id() or !self.notebook.transcript_release.assistant_tail_writable),
+            (trailing_assistant_id != entry.id() or !self.notebook.transcript_release.assistant_tail_writable),
         .user_turn => |user| !user.inline_hidden,
         .assistant_table, .assistant_code_block, .assistant_thematic_rule => true,
         .question_answers => |resolved| !resolved.inline_hidden,
@@ -3696,11 +3722,11 @@ fn commitKeepsCommittedEntries(self: anytype, next: anytype, alloc: Allocator) !
 /// committed flow as a prefix and every committed entry
 /// (`commitKeepsCommittedEntries`), without its work: it would map every
 /// committed row to itself. Test builds run the rebase and check that.
-fn rebaseKeepingCommittedRows(self: anytype, next: anytype, alloc: Allocator) !bool {
+fn rebaseKeepingCommittedRows(self: anytype, next: anytype, alloc: Allocator, tail_policy: AssistantTailPolicy) !bool {
     if (comptime !@hasDecl(@TypeOf(self.*), "rebaseRetainedTranscript")) return false;
     if (builtin.is_test) {
         rebases_kept_for_test += 1;
-        return rebaseTranscriptRewriteFor(self, next, alloc, null, .expect_same_rows);
+        return rebaseTranscriptRewriteFor(self, next, alloc, null, .expect_same_rows, tail_policy);
     }
     if (self.retentionSourceCols() == null) return false;
     const identity = self.committedRetentionIdentity() orelse return false;
@@ -3720,8 +3746,8 @@ const RebaseMode = enum { apply, expect_same_rows };
 pub threadlocal var rebases_applied_for_test: usize = 0;
 pub threadlocal var rebases_kept_for_test: usize = 0;
 
-fn rebaseTranscriptRewrite(self: anytype, next: anytype, alloc: Allocator, checkpoint: ?*build_checkpoint.BuildCheckpoint) !bool {
-    return rebaseTranscriptRewriteFor(self, next, alloc, checkpoint, .apply);
+fn rebaseTranscriptRewrite(self: anytype, next: anytype, alloc: Allocator, checkpoint: ?*build_checkpoint.BuildCheckpoint, tail_policy: AssistantTailPolicy) !bool {
+    return rebaseTranscriptRewriteFor(self, next, alloc, checkpoint, .apply, tail_policy);
 }
 
 fn rebaseTranscriptRewriteFor(
@@ -3730,6 +3756,7 @@ fn rebaseTranscriptRewriteFor(
     alloc: Allocator,
     checkpoint: ?*build_checkpoint.BuildCheckpoint,
     comptime mode: RebaseMode,
+    tail_policy: AssistantTailPolicy,
 ) !bool {
     try build_checkpoint.poll(checkpoint);
     if (comptime !@hasDecl(@TypeOf(self.*), "rebaseRetainedTranscript")) return false;
@@ -3748,8 +3775,8 @@ fn rebaseTranscriptRewriteFor(
         retained.assistant_tail = .empty;
     };
     // The retained copy projects the reply only from the tail it borrows
-    // below, never from the count its clone took from `next`.
-    if (comptime @hasField(@TypeOf(self.*), "tail_kept_up_to")) retained.tail_kept_up_to = null;
+    // below, never from the reply state its clone took from `next`.
+    if (comptime @hasField(@TypeOf(self.*), "shadow_reply_follows")) retained.shadow_reply_follows = false;
     retained.layout.cols = cols;
     retained.full_transcript.depth = .inline_mode;
     var previous_ids: EntryIdSet = .empty;
@@ -3758,9 +3785,7 @@ fn rebaseTranscriptRewriteFor(
         if (identity == .entry) try previous_ids.put(alloc, identity.entry.entry_id, {});
     }
     if (comptime @hasField(@TypeOf(self.*), "assistant_tail")) {
-        if (commitKeepsTail(self.notebook.entries.items.len, next.notebook.entries.items.len) and
-            previous_ids.contains(tail_entry_id))
-        {
+        if (tail_policy == .preserve and previous_ids.contains(tail_entry_id)) {
             retained.assistant_tail = self.assistant_tail;
         }
     }
@@ -3817,8 +3842,14 @@ fn rebaseTranscriptRewriteFor(
     for (committed_identity.publication_entries) |id| try retiring.put(alloc, id, {});
     const history = self.transcriptCommitDiagnostic().history_visual_offset;
     const publication_limit: ?usize = self.committedPublicationLimit();
+    const replaceable_id = replaceableEntryId(next);
+    const trailing_assistant_id: ?u32 = if (try source_preparation.trailingAssistantTurnIndexInterruptible(next.notebook.entries.items, checkpoint)) |index|
+        next.notebook.entries.items[index].id()
+    else
+        null;
     for (self.notebook.entries.items) |entry| {
-        if (!finalizedPublicationEntry(self, next, entry)) continue;
+        try build_checkpoint.tick(checkpoint);
+        if (!finalizedPublicationEntry(self, entry, replaceable_id, trailing_assistant_id)) continue;
         if (publication_limit) |limit| {
             const start = for (before.line_provenance, 0..) |line, index| {
                 if (line == .entry and line.entry.entry_id == entry.id()) break before.hard_line_starts[index];
@@ -3984,6 +4015,7 @@ pub fn retintEntriesForTheme(
         alloc,
         "theme retint",
         .preserve_same_epoch,
+        .preserve,
     );
 }
 
@@ -4004,6 +4036,7 @@ pub fn redrawEntriesInActiveStyles(self: anytype, alloc: Allocator) !void {
         alloc,
         "styles redraw",
         .preserve_same_epoch,
+        .preserve,
     );
 }
 
