@@ -2512,7 +2512,7 @@ pub const FakeAgentRuntimeDeps = struct {
                 try self.record("status:finished:{s}", .{terminal.outcome.summary});
                 if (self.fail_status_finished) return error.TestStatusPublicationFailure;
             },
-            .progress, .turn_finished => {},
+            .progress, .command_status, .turn_finished => {},
         }
         const owned = try worker_runtime.dupeToolLifecycleEvent(self.alloc, event);
         errdefer worker_runtime.freeToolLifecycleEvent(self.alloc, owned);
@@ -2828,14 +2828,26 @@ pub fn runFakePromptWithLifecycle(
 ) !void {
     var agent: runtime_agent.Agent = .{};
     defer agent.deinit(hooks.alloc);
-    try agent.restoreHistory(hooks.alloc, job.history);
     try runFakePromptOnAgent(&agent, gateway, hooks, config, job, lifecycle);
 }
 
-/// Runs `job` as the next turn of `agent`, which keeps what this process
-/// holds for the conversation from one turn to the next, as a host's agent
-/// does.
+/// Runs `job` on `agent`, which keeps what it learned for the next prompt.
 pub fn runFakePromptOnAgent(
+    agent: *runtime_agent.Agent,
+    gateway: *FakeGateway,
+    hooks: *FakeAgentRuntimeDeps,
+    config: Config,
+    job: QueuedPrompt,
+    lifecycle: runtime_lifecycle.LifecycleContext,
+) !void {
+    try agent.restoreHistory(hooks.alloc, job.history);
+    try runFakeNextTurn(agent, gateway, hooks, config, job, lifecycle);
+}
+
+/// Runs `job` as the next turn of `agent` without replacing its history, as
+/// a host runs its conversation's turns, so what this process holds for the
+/// conversation carries from one turn to the next.
+pub fn runFakeNextTurn(
     agent: *runtime_agent.Agent,
     gateway: *FakeGateway,
     hooks: *FakeAgentRuntimeDeps,

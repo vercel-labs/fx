@@ -62,7 +62,7 @@ REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT))
 
 from scripts import child_process, zig_text  # noqa: E402
-from scripts.arch_move_ci import CHECK_FILES, MoveError, keep_ci_jobs  # noqa: E402
+from scripts.arch_move_ci import CHECK_FILES, MoveError, is_safe_path, keep_ci_jobs  # noqa: E402
 from scripts.clean_git import clean_git_environment, git_command  # noqa: E402
 from scripts.unit_test_shards import group_of, test_names  # noqa: E402
 from scripts.zig_imports import display, show_error  # noqa: E402
@@ -82,10 +82,6 @@ ZIG_FMT_SECONDS = 600
 ZIG_BUILD_SECONDS = 3 * 3600
 
 MAP_LINE = re.compile(r"(\S+)\s+->\s+(\S+)")
-# A new path goes into the detectors' case arms, which bash runs while the
-# move is planned, and onto zig's command line, so a map path holds no shell
-# or glob syntax, and no segment that reads as an option.
-SAFE_SEGMENT = re.compile(r"[A-Za-z0-9_.][A-Za-z0-9_.-]*")
 # zig fmt writes a long one over three lines, with a comma after the string.
 ZIG_PATH_BUILTIN = re.compile(r'@(import|embedFile)(\s*\(\s*")([^"\\\n]*)("\s*,?\s*\))')
 # What Zig source holds that is not code: a comment, a line of a multiline
@@ -133,7 +129,7 @@ def parse_map(text: str) -> list[tuple[str, str]]:
             parts = path.removesuffix("/").split("/")
             if path.startswith("/") or any(part in ("", ".", "..") for part in parts):
                 raise MoveError(f"map line {number}: {path} must be a plain path from the repository root")
-            if not all(SAFE_SEGMENT.fullmatch(part) for part in parts):
+            if not is_safe_path(path.removesuffix("/")):
                 raise MoveError(f"map line {number}: {path} may hold only letters, digits, `_`, `.`, `-` and `/`, and no part may start with `-`")
         if old.endswith("/") != new.endswith("/"):
             raise MoveError(f"map line {number}: a folder ends with / on both sides")
@@ -159,7 +155,7 @@ def expand(pairs: list[tuple[str, str]], tracked: set[str]) -> Moves:
         else:
             raise MoveError(f"{old} is not a tracked file")
         for old_path, new_path in found:
-            if not all(SAFE_SEGMENT.fullmatch(part) for part in new_path.split("/")):
+            if not is_safe_path(new_path):
                 raise MoveError(f"{old_path}: its name may hold only letters, digits, `_`, `.`, `-` and `/`; move it by hand")
             if old_path in CHECK_FILES:
                 raise MoveError(f"{old_path}: the move check uses it where it is, so move it by hand")

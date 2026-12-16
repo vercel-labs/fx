@@ -53,15 +53,24 @@ pub fn discover(arena: Allocator, start: []const u8) DiscoverError!?Layout {
     }
 }
 
+pub const NestedRepo = enum { none, repository, invalid };
+
+/// Classifies whether the absolute directory `dir` holds a repository of its
+/// own, distinguishing a malformed `.git` file so fail-closed callers do not
+/// ignore it.
+pub fn nestedRepository(arena: Allocator, dir: []const u8) Allocator.Error!NestedRepo {
+    const found = layoutAt(arena, dir) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.InvalidGitFile => return .invalid,
+    };
+    return if (found != null) .repository else .none;
+}
+
 /// Whether the absolute directory `dir` holds a repository of its own, as
 /// git's is_nonbare_repository_dir decides: a `.git` git directory or a valid
 /// `gitdir:` file. An invalid `.git` file does not count.
 pub fn hasOwnRepository(arena: Allocator, dir: []const u8) Allocator.Error!bool {
-    const found = layoutAt(arena, dir) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        error.InvalidGitFile => return false,
-    };
-    return found != null;
+    return (try nestedRepository(arena, dir)) == .repository;
 }
 
 fn layoutAt(arena: Allocator, dir: []const u8) DiscoverError!?Layout {
