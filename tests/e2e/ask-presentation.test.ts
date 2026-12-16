@@ -663,6 +663,27 @@ describe("fx ask presentation", () => {
     expect(JSON.parse(result.stdout).output).toBe("Still answering.\n");
   }, TIMEOUT);
 
+  test("a FX_GATEWAY_BASE_URL whose host holds a key, whole or ended by a cut marker, shows none of the URL", async () => {
+    for (const base of ["https://sk-proj-abc.../v1", "https://ghp_SplitSecret123456\u2026/v1?q=zig"]) {
+      const root = createRoot();
+      const gateway = startFakeGateway([fakeGatewayFinalText("Still answering.\n")]);
+      gateways.push(gateway);
+
+      const result = await runFx(["ask", "--json", "--no-save", "--no-color", "Say hello."], {
+        cwd: root.workspace,
+        env: envWithBaseUrl(root.home, gateway, base),
+        timeoutMs: TIMEOUT,
+      });
+
+      expect(result.code, base).toBe(0);
+      const warnings = result.stderr.split("\n").filter((line) => line.includes("FX_GATEWAY_BASE_URL="));
+      expect(warnings, base).toHaveLength(1);
+      expect(warnings[0], base).toStartWith("fx ask: warning: FX_GATEWAY_BASE_URL=[redacted URL] is ignored:");
+      for (const secret of ["sk-proj", "SplitSecret"]) expect(result.stderr + result.stdout, base).not.toContain(secret);
+      expect(JSON.parse(result.stdout).output).toBe("Still answering.\n");
+    }
+  }, TIMEOUT * 2);
+
   // The warning follows the one URL rule: user info and credential values are hidden, and the rest shows.
   test("a FX_GATEWAY_BASE_URL warning shows its host, path, and plain query, and hides credential values", async () => {
     const root = createRoot();
@@ -4071,6 +4092,51 @@ describe("fx ask web_fetch URLs", () => {
         expect(end, call.id).toBeDefined();
         // The error is free text too, so one whose URL names a secret word, such as `token=`, is cut.
         if (end.error !== undefined && call.errorNamesUrl !== false) expect(end.error, call.id).toContain(namesSecret(call.shown) ? SECRET_CUT_MARKER : call.shown);
+      }
+    }
+  }, TIMEOUT * 2);
+
+  // A key that a cut marker (`...` or `…`) ends, or that a terminal escape sequence styles, shows masked as a whole
+  // key does, in a fetch's URL and in a tool's arguments (vercel-labs/fx#6588).
+  const cutShortCalls = [
+    { id: "cut_path", toolName: "web_fetch", input: { url: "https://example.com/hooks/ghp_SplitSecret123456..." } },
+    { id: "cut_query", toolName: "web_fetch", input: { url: "https://example.com/p?x=sk-proj-abc\u2026" } },
+    { id: "cut_args", toolName: "grep_files", input: { pattern: "ghp_SplitSecret123456... \u001b(0sk-proj-abc..." } },
+  ];
+
+  test("fx ask --json and --stream-events name no key that a cut marker ends in a fetch's URL or a tool's arguments", async () => {
+    for (const mode of ["--json", "--stream-events"]) {
+      const root = fetchRoot();
+      const gateway = startFakeGateway([
+        fakeGatewaySse([
+          ...cutShortCalls.map((call) => ({ type: "tool-call", toolCallId: call.id, toolName: call.toolName, input: call.input })),
+          { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+        ]),
+        fakeGatewayFinalText("FX6588_ASK_DONE\n"),
+      ]);
+      gateways.push(gateway);
+      const result = await runFx(["ask", mode, "--no-save", "--no-color", "Fetch the pages."], {
+        cwd: root.workspace,
+        env: gatewayEnv(root.home, gateway),
+        timeoutMs: TIMEOUT,
+      });
+      expect(result.code, `${mode}: ${result.stderr}`).toBe(0);
+      expect(result.stdout, mode).toContain("FX6588_ASK_DONE");
+      for (const secret of ["SplitSecret", "sk-proj"]) {
+        expect(result.stdout, mode).not.toContain(secret);
+        expect(result.stderr, mode).not.toContain(secret);
+      }
+      if (mode === "--json") {
+        const records = JSON.parse(result.stdout).tool_calls;
+        for (const call of cutShortCalls) {
+          const record = records.find((entry: { call_id: string }) => entry.call_id === call.id);
+          expect(JSON.stringify(record?.arguments), call.id).toContain("[redacted]");
+        }
+        continue;
+      }
+      const events = result.stdout.split("\n").filter((line) => line.length > 0).map((line) => JSON.parse(line));
+      for (const call of cutShortCalls) {
+        expect(events.find((event) => event.type === "tool_end" && event.call_id === call.id), call.id).toBeDefined();
       }
     }
   }, TIMEOUT * 2);

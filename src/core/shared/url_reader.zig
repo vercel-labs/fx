@@ -126,8 +126,8 @@ pub fn read(text: []const u8) Reading {
 
 /// Writes `text` for display: a readable URL with its user info, its
 /// credential values, and its path segments that hold a known token, whole or
-/// ended by a cut marker, shown as `[redacted]`, and anything else as
-/// `[redacted URL]`. A URL inside the
+/// ended by a cut marker, shown as `[redacted]`, and anything else, a URL
+/// whose host holds such a token too, as `[redacted URL]`. A URL inside the
 /// path, a query or a fragment shows by the same rule (`writeNestedUrl`).
 /// Writing its own output again gives the same output.
 pub fn writeDisplay(writer: *std.Io.Writer, text: []const u8) std.Io.Writer.Error!void {
@@ -145,6 +145,9 @@ fn writeDisplayAt(writer: *std.Io.Writer, text: []const u8, depth: usize) std.Io
         .url => |url| url,
         .unreadable => return writer.writeAll(unreadable_text),
     };
+    // A host that holds a key hides as a URL that does not read does: no
+    // part of it shows, as a nested URL with such a host shows none.
+    if (text_utils.hasSecretTokenCutShort(url.host_and_port)) return writer.writeAll(unreadable_text);
     try writer.writeAll(url.scheme);
     try writer.writeAll("://");
     if (url.has_user_info) try writer.writeAll(redacted_text ++ "@");
@@ -1446,6 +1449,48 @@ test "a URL shows a key that a cut marker ends as it shows a whole one, and no s
         const masked = try maskSecretsKeepingShownUrls(arena, text);
         try std.testing.expect(std.mem.find(u8, masked, case.secret) == null);
         try std.testing.expect(std.mem.startsWith(u8, masked, "web_fetch failed: https://example.com/"));
+    }
+}
+
+test "a URL whose host holds a key, whole or ended by a cut marker, shows as a redacted URL, and no surface keeps the key" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    for ([_]struct { url: []const u8, secret: []const u8 }{
+        .{ .url = "https://sk-proj-abc.../x", .secret = "sk-proj" },
+        .{ .url = "https://ghp_SplitSecret123456\u{2026}/x?q=1", .secret = "SplitSecret" },
+        .{ .url = "https://ghp_" ++ text_utils.repeat("A", 36) ++ ".example.com:8443/x", .secret = "AAAAAAAA" },
+    }) |case| {
+        const shown = try displayAlloc(arena, case.url);
+        try std.testing.expectEqualStrings(unreadable_text, shown);
+        try std.testing.expectEqualStrings(shown, try displayAlloc(arena, shown));
+
+        const text = try std.mem.concat(arena, u8, &.{ "web_fetch failed: ", case.url, " rejected" });
+        const masked = try maskSecretsKeepingShownUrls(arena, text);
+        try std.testing.expect(std.mem.find(u8, masked, case.secret) == null);
+        try std.testing.expect(std.mem.startsWith(u8, masked, "web_fetch failed: https://"));
+    }
+    // A host with no key still shows as written.
+    try std.testing.expectEqualStrings("https://docs.example.com/x", try displayAlloc(arena, "https://docs.example.com/x"));
+}
+
+test "a URL in a path or after a path's `//` hides a host that a cut marker ends" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    for ([_]struct { url: []const u8, shown: []const u8 }{
+        .{ .url = "https://example.com/p/https://sk-proj-abc.../x", .shown = "https://example.com/p/[redacted]" },
+        .{ .url = "https://example.com/p/https://ghp_SplitSecret123456\u{2026}/x", .shown = "https://example.com/p/[redacted]" },
+        .{ .url = "https://example.com//sk-proj-abc.../x", .shown = "https://example.com/[redacted]" },
+        .{ .url = "https://example.com//ghp_SplitSecret123456\u{2026}:443/x", .shown = "https://example.com/[redacted]" },
+    }) |case| {
+        const shown = try displayAlloc(arena, case.url);
+        try std.testing.expectEqualStrings(case.shown, shown);
+        try std.testing.expectEqualStrings(shown, try displayAlloc(arena, shown));
+    }
+    // The same paths without a key show as written.
+    for ([_][]const u8{ "https://example.com/p/https://docs.example.com/x", "https://example.com//docs.example.com/x" }) |url| {
+        try std.testing.expectEqualStrings(url, try displayAlloc(arena, url));
     }
 }
 

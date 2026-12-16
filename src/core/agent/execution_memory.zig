@@ -1005,9 +1005,10 @@ pub fn isMutationFileAction(action: types.FileEvidenceAction) bool {
 }
 
 fn durableIdentifier(alloc: Allocator, value: []const u8) ![]u8 {
-    const masked = try text_utils.maskSecrets(alloc, value);
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const masked = try text_utils.maskSecretsCutShort(arena_state.allocator(), value);
     if (masked.ptr == value.ptr) return alloc.dupe(u8, value);
-    defer alloc.free(@constCast(masked));
 
     var digest: [32]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(value, &digest, .{});
@@ -1090,6 +1091,18 @@ test "execution memory removes token-shaped call ids from JSON" {
         memory,
     );
     try std.testing.expect(std.mem.find(u8, json.written(), secret_id) == null);
+}
+
+test "a durable tool call id that holds a key, whole or ended by a cut marker, is replaced" {
+    const alloc = std.testing.allocator;
+    for ([_][]const u8{ "call ghp_SplitValue123456...", "call sk-proj-abc\u{2026}", "sk-abcdefghijklmnopqrstuvwxyz123456" }) |id| {
+        const result = try makePersistedToolResult(alloc, id, "web_fetch", .success, "ok", null);
+        defer freeTransientPersistedToolResult(alloc, result);
+        try std.testing.expect(std.mem.startsWith(u8, result.tool_call_id, "redacted-"));
+    }
+    const plain = try makePersistedToolResult(alloc, "call_abc123...", "web_fetch", .success, "ok", null);
+    defer freeTransientPersistedToolResult(alloc, plain);
+    try std.testing.expectEqualStrings("call_abc123...", plain.tool_call_id);
 }
 
 test "durable execution memory persists token-shaped values verbatim" {
