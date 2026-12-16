@@ -446,7 +446,7 @@ const InterruptedTurnEnd = enum { none, cancellation, notice };
 /// for an upgrade's restart shows none, since the turn that continues it says so
 /// (`session.continued_turn_notice`).
 fn interruptedTurnEnd(entry: types.InterruptedHistoryTurn, wrote_cancelled_call: bool) InterruptedTurnEnd {
-    if (entry.yielded) return .none;
+    if (entry.yielded or entry.steering_handoff) return .none;
     // fx stopped it, by a close or a quit while its request waited, and the
     // next launch goes on with it: the person cancelled nothing (D108).
     if (entry.stopped_by_exit and !wrote_cancelled_call and entry.cancelled_command == null) return .notice;
@@ -2195,7 +2195,9 @@ pub fn Runtime(comptime App: type) type {
             // A draft a menu set aside, such as the session picker's, goes
             // with the composer and the images it named.
             if (comptime @hasDecl(@TypeOf(app.input_runtime), "dropQueryMenuDraft")) app.input_runtime.dropQueryMenuDraft(app.alloc);
-            app.terminal_input_runtime.resetEscapeDecoder();
+            // The terminal's input belongs to the terminal, not the session:
+            // what waits in it, such as the start of a paste's marker, goes
+            // on in the session that follows.
             app_permission_runtime.Runtime(App).clearSessionGrants(app, agent);
             app.clearPendingImages(agent);
             agent.change_tracker.clear(std.heap.c_allocator);
@@ -3938,6 +3940,9 @@ pub fn Runtime(comptime App: type) type {
             if (comptime !@hasField(App, "input_runtime")) return;
             const on_main = if (comptime @hasField(App, "main_agent")) agent == &app.main_agent else false;
             if (!recallsContinuedPrompt(on_main, user.author)) return;
+            // A prompt with no words, such as an image-only one, would put a
+            // blank line first in the recall, as a submit never does.
+            if (std.mem.trim(u8, user.text, " \t\r\n").len == 0) return;
             if (comptime @hasField(App, "prompt_history")) {
                 if (!app.prompt_history.enabled) return;
             }
@@ -6834,7 +6839,9 @@ pub fn Runtime(comptime App: type) type {
                 .labels = &replay.labels,
             };
             const slice_started_ns = io_mod.nanoTimestamp();
-            if (task.cut and !replay.cut_noted) {
+            // The notice stands before the turns it explains; a read with
+            // none is an empty cycle, which the page skips below.
+            if (task.cut and !replay.cut_noted and task.turns.items.len > 0) {
                 try sink.appendNotice(.{ .topic = "session", .tone = .information, .body = session_adapter.open_cut_notice });
                 replay.cut_noted = true;
             }
@@ -7562,7 +7569,8 @@ pub fn Runtime(comptime App: type) type {
             // it, as its rows did live.
             var shown_arena = std.heap.ArenaAllocator.init(app.alloc);
             defer shown_arena.deinit();
-            const call = try namedHistoricalCall(app, agent, sink, shown_arena.allocator(), try shownHistoricalCall(app, agent, shown_arena.allocator(), model_call));
+            var call = try namedHistoricalCall(app, agent, sink, shown_arena.allocator(), try shownHistoricalCall(app, agent, shown_arena.allocator(), model_call));
+            call.toolbox_entry = toolbox.savedEntry(call, result);
             if (try writeAnsweredQuestionResult(app, sink, call, result)) return;
             if (try writeCommittedFilePresentation(app, agent, sink, call, result)) return;
 
@@ -10163,10 +10171,10 @@ test "a new session keeps the launch's flags, and its --effort only once a turn 
 /// Opens a v2 session in `workspace` for `agent`, whose newest history turn
 /// is a turn a previous process stopped after one finished tool step.
 fn seedStoppedTurn(alloc: Allocator, agent: anytype, workspace: []const u8) !void {
-    try seedStoppedTurnBy(alloc, agent, workspace, .user);
+    try seedStoppedTurnBy(alloc, agent, workspace, .{ .text = @constCast("work") });
 }
 
-fn seedStoppedTurnBy(alloc: Allocator, agent: anytype, workspace: []const u8, author: types.MessageAuthor) !void {
+fn seedStoppedTurnBy(alloc: Allocator, agent: anytype, workspace: []const u8, user: types.UserTurn) !void {
     const persistence = &agent.session_persistence;
     _ = try persistence.adoptStore(alloc, try session_adapter.Store.openFromEnv(alloc));
     var model = "test-model".*;
@@ -10177,7 +10185,7 @@ fn seedStoppedTurnBy(alloc: Allocator, agent: anytype, workspace: []const u8, au
     });
     var steps = [_]types.ToolExecutionStep{.{}};
     const stopped = try types.dupeHistoryTurn(alloc, .{ .interrupted = .{
-        .user = .{ .text = @constCast("work"), .author = author },
+        .user = user,
         .execution = .{ .tool_steps = &steps },
         .stopped_by_exit = true,
         .terminal_reason = .cancelled,
@@ -10202,7 +10210,7 @@ test "a resumed turn's prompt joins the person's recall only when the person sen
         var app = try TestApp.init(alloc, paths.workspace);
         defer app.deinit();
         const agent = (&app).agent();
-        try seedStoppedTurnBy(alloc, agent, paths.workspace, author);
+        try seedStoppedTurnBy(alloc, agent, paths.workspace, .{ .text = @constCast("work"), .author = author });
         agent.session_persistence.pending_request_resume = .{};
 
         Runtime(TestApp).startPendingResume(&app, agent);
@@ -10211,6 +10219,31 @@ test "a resumed turn's prompt joins the person's recall only when the person sen
         const recall = &app.input_runtime.composer_history;
         try std.testing.expectEqual(@as(usize, @intFromBool(author == .user)), recall.entries.items.len);
         if (author == .user) try std.testing.expectEqualStrings("work", recall.entryText(0).?);
+    }
+}
+
+test "a resumed turn with no words, such as an image-only prompt, puts no blank line in the recall" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const paths = try testPaths(alloc, &tmp);
+    defer {
+        alloc.free(paths.home);
+        alloc.free(paths.workspace);
+    }
+    const home = try TestHome.install(alloc, paths.home);
+    defer home.deinit();
+    for ([_][]const u8{ "", " \t\r\n" }) |text| {
+        var app = try TestApp.init(alloc, paths.workspace);
+        defer app.deinit();
+        const agent = (&app).agent();
+        try seedStoppedTurnBy(alloc, agent, paths.workspace, .{ .text = @constCast(text) });
+        agent.session_persistence.pending_request_resume = .{};
+
+        Runtime(TestApp).startPendingResume(&app, agent);
+
+        try std.testing.expectEqual(@as(usize, 1), app.continued_count);
+        try std.testing.expectEqual(@as(usize, 0), app.input_runtime.composer_history.entries.items.len);
     }
 }
 

@@ -93,8 +93,19 @@ pub const ToolCapabilities = struct {
     }
 };
 
-pub const WebSearchProgressFn = *const fn (*anyopaque, []const u8, core_types.WebSearchProgress) void;
-pub const WebFetchProgressFn = *const fn (*anyopaque, []const u8, core_types.WebFetchProgress) void;
+/// Where a web search call's progress shows: `on_progress` gets the call's
+/// id and each change.
+pub const WebSearchProgressSink = struct {
+    context: *anyopaque,
+    on_progress: *const fn (context: *anyopaque, tool_call_id: []const u8, progress: core_types.WebSearchProgress) void,
+};
+
+/// Where a web fetch call's progress shows: `on_progress` gets the call's id
+/// and each change.
+pub const WebFetchProgressSink = struct {
+    context: *anyopaque,
+    on_progress: *const fn (context: *anyopaque, tool_call_id: []const u8, progress: core_types.WebFetchProgress) void,
+};
 
 pub const WebSearchBackendFn = *const fn (
     *anyopaque,
@@ -356,10 +367,8 @@ pub const DispatchContext = struct {
     /// runs, from its catalog or the session's record, so the person's line
     /// names it after the tool went away. Borrowed for this call only.
     tool_call_mcp_tool: ?core_types.McpToolName = null,
-    web_search_progress_ctx: ?*anyopaque = null,
-    on_web_search_progress: ?WebSearchProgressFn = null,
-    web_fetch_progress_ctx: ?*anyopaque = null,
-    on_web_fetch_progress: ?WebFetchProgressFn = null,
+    web_search_progress: ?WebSearchProgressSink = null,
+    web_fetch_progress: ?WebFetchProgressSink = null,
     mcp_ctx: ?*anyopaque = null,
     mcp_call_tool: ?tool_mcp_runtime.CallToolFn = null,
     mcp_search_tools: ?tool_mcp_runtime.SearchToolsFn = null,

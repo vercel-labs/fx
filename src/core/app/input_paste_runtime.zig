@@ -367,8 +367,20 @@ pub fn PasteEditRuntime(comptime App: type) type {
                 .composer;
         }
 
-        fn openPasteCapture(app: *App, capture: PasteCaptureTarget) void {
-            input_reset.resetPendingTextScalarWithTrace(
+        /// What a capture does to the terminal's own input as it opens.
+        /// A paste's start marker was decoded just before, so its capture
+        /// starts the terminal's input afresh. Decoded text, a paste event's
+        /// or Ctrl+V's clipboard text, lands in the tick, after the terminal
+        /// may have sent more: the start of a paste's marker, a lone Esc, or
+        /// a character half typed can wait in the input then, and must stay
+        /// whole. Reset, the rest of the paste would arrive as keys and could
+        /// answer a prompt ("a paste event's text that lands while a
+        /// bracketed paste's start marker is half read keeps the marker, so
+        /// the paste answers no approval" in `app_input_runtime.zig`).
+        const TerminalInput = enum { restart, keep };
+
+        fn openPasteCapture(app: *App, capture: PasteCaptureTarget, terminal_input: TerminalInput) void {
+            if (terminal_input == .restart) input_reset.resetPendingTextScalarWithTrace(
                 &app.input_runtime.text_scalar,
                 "paste_started",
             );
@@ -401,7 +413,7 @@ pub fn PasteEditRuntime(comptime App: type) type {
                     .{},
                 );
             }
-            app.terminal_input_runtime.resetEscapeDecoder();
+            if (terminal_input == .restart) app.terminal_input_runtime.resetEscapeDecoder();
             if (gesture_reset.clearedAny()) {
                 app.shell.render_requests.request(.footer);
             }
@@ -414,9 +426,11 @@ pub fn PasteEditRuntime(comptime App: type) type {
         }
 
         pub fn beginPaste(app: *App, agent: *AppAgent, max_input_len: usize) void {
-            openPasteCapture(app, pasteCaptureTarget(app, agent, max_input_len));
+            openPasteCapture(app, pasteCaptureTarget(app, agent, max_input_len), .restart);
         }
 
+        /// Pastes text that never passed through the terminal's input as
+        /// keys, so what waits there stays (`TerminalInput.keep`).
         pub fn pasteDecodedText(
             app: *App,
             agent: *AppAgent,
@@ -435,7 +449,7 @@ pub fn PasteEditRuntime(comptime App: type) type {
             if (late != .lands) return dropDecodedPasteOverKeyField(app, text.len, late);
 
             if (pasteArriving(app)) return dropDecodedPasteWhilePasteArrives(app, capture.owner, text.len);
-            openPasteCapture(app, capture);
+            openPasteCapture(app, capture, .keep);
             // A failed copy is traced once, by the reset, with every byte
             // of `text`.
             app.input_runtime.paste.ingestDecodedSlice(app.alloc, text) catch |err| {

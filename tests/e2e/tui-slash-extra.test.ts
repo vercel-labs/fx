@@ -22,10 +22,13 @@ import {
   composerContains,
   FAKE_GATEWAY_MODEL,
   fakeGatewayFinalText,
+  fakeGatewayToolCall,
+  type FakeGatewayResponse,
   hasEmptyComposer,
   heldFakeGatewayFinalText,
   isComposerLine,
   startDynamicFakeGateway,
+  startFakeGateway,
   TmuxSession,
   tmuxAvailable,
 } from "./tmux-helpers";
@@ -438,6 +441,145 @@ describe.skipIf(!tmuxAvailable())("tui: trace surface events", () => {
           await session.kill();
           session = null;
         }
+        cleanupIsolatedTestHome(home);
+      }
+    },
+    LONG_TIMEOUT,
+  );
+
+  // The full transcript and the approval screen own the alternate screen, so their frames commit on paths of
+  // their own, not the inline footer's.
+  const FULL_TRANSCRIPT_FOOTER = "esc close · pgup/pgdn scroll";
+
+  function surfaceEvents(report: Awaited<ReturnType<typeof runTrace>>): string[] {
+    return report.all("renderer_event").filter((event) => event.kind === "surface").map((event) => String(event.detail));
+  }
+
+  async function startAskingSession(home: string, responses: FakeGatewayResponse[], width: number, height: number) {
+    const tmpDir = join(home, "tmp");
+    const workspace = join(home, "workspace");
+    mkdirSync(tmpDir);
+    mkdirSync(workspace);
+    mkdirSync(join(home, ".fx"));
+    writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ sandbox: "none", permission_mode: "ask", permission: {} }));
+    const gateway = startFakeGateway(responses);
+    session = await TmuxSession.create({
+      cwd: workspace,
+      env: {
+        HOME: home,
+        TMPDIR: tmpDir,
+        AI_GATEWAY_API_KEY: "trace-surface-fake-key",
+        VERCEL_OIDC_TOKEN: undefined,
+        FX_GATEWAY_BASE_URL: gateway.baseUrl,
+        FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+        FX_MODEL: FAKE_GATEWAY_MODEL,
+        FX_PERMISSION_MODE: "ask",
+      },
+      width,
+      height,
+    });
+    await session.waitForComposer(10_000);
+    return { session, gateway, tmpDir, workspace };
+  }
+
+  test(
+    "a trace names the full transcript the person opened and closed",
+    async () => {
+      const home = createIsolatedTestHome();
+      let gateway: { stop(): void } | null = null;
+      try {
+        const started = await startAskingSession(home, [fakeGatewayFinalText("full transcript reply")], 90, 24);
+        gateway = started.gateway;
+        await started.session.sendText("Say something.");
+        await started.session.waitForReplyAndTurnEnd("full transcript reply", 10_000);
+        await started.session.sendKeys("C-o");
+        await started.session.waitForText(FULL_TRANSCRIPT_FOOTER, 5_000);
+        await started.session.sendKeys("Escape");
+        await started.session.waitForPane((pane) => !pane.includes(FULL_TRANSCRIPT_FOOTER), 5_000);
+        await started.session.waitForComposer(10_000);
+        const surfaces = surfaceEvents(await runTrace(started.session, started.tmpDir, 15_000));
+
+        const opened = surfaces.indexOf("surface=full_transcript was=composer cols=90 rows=24");
+        expect(opened).toBeGreaterThanOrEqual(0);
+        expect(surfaces.indexOf("surface=composer was=full_transcript cols=90 rows=24")).toBeGreaterThan(opened);
+      } finally {
+        if (session) {
+          await session.kill();
+          session = null;
+        }
+        gateway?.stop();
+        cleanupIsolatedTestHome(home);
+      }
+    },
+    LONG_TIMEOUT,
+  );
+
+  test(
+    "a trace names the file approval screen the person answered",
+    async () => {
+      const home = createIsolatedTestHome();
+      let gateway: { stop(): void } | null = null;
+      try {
+        const started = await startAskingSession(home, [
+          fakeGatewayToolCall("trace_file_approval", "write_file", { path: "traced.txt", content: "traced\n" }),
+          fakeGatewayFinalText("file approval answered"),
+        ], 100, 30);
+        gateway = started.gateway;
+        await started.session.sendText("Write the traced file.");
+        await started.session.waitForText("Apply this change?", 10_000);
+        await started.session.sendKeys("3");
+        await started.session.waitForReplyAndTurnEnd("file approval answered", 10_000);
+        await started.session.waitForComposer(10_000);
+        const surfaces = surfaceEvents(await runTrace(started.session, started.tmpDir, 15_000));
+
+        const opened = surfaces.indexOf("surface=file_approval was=composer cols=100 rows=30");
+        expect(opened).toBeGreaterThanOrEqual(0);
+        expect(surfaces.indexOf("surface=composer was=file_approval cols=100 rows=30")).toBeGreaterThan(opened);
+        expect(existsSync(join(started.workspace, "traced.txt"))).toBe(false);
+      } finally {
+        if (session) {
+          await session.kill();
+          session = null;
+        }
+        gateway?.stop();
+        cleanupIsolatedTestHome(home);
+      }
+    },
+    LONG_TIMEOUT,
+  );
+
+  test(
+    "a trace names a command approval that took the whole small screen",
+    async () => {
+      const home = createIsolatedTestHome();
+      let gateway: { stop(): void } | null = null;
+      // Too many lines to fit in the footer of a 38x13 screen, so the approval takes the screen.
+      const command = Array.from({ length: 14 }, (_, line) => `echo traced-line-${line}`).join("\n");
+      try {
+        const started = await startAskingSession(home, [
+          fakeGatewayToolCall("trace_command_approval", "shell", { action: "run", command }),
+          fakeGatewayFinalText("command approval answered"),
+        ], 38, 13);
+        gateway = started.gateway;
+        await started.session.sendText("Run the traced lines.");
+        await started.session.waitForText("3. No", 10_000);
+        await started.session.sendKeys("3");
+        await started.session.sendKeys("Enter");
+        await started.session.waitForReplyAndTurnEnd("command approval answered", 10_000);
+        await started.session.waitForComposer(10_000);
+        await started.session.resizeWindow(104, 28);
+        await started.session.waitForComposer(10_000);
+        const surfaces = surfaceEvents(await runTrace(started.session, started.tmpDir, 15_000));
+
+        const opened = surfaces.indexOf("surface=approval was=composer cols=38 rows=13");
+        expect(opened).toBeGreaterThanOrEqual(0);
+        expect(surfaces.indexOf("surface=composer was=approval cols=38 rows=13")).toBeGreaterThan(opened);
+      } finally {
+        if (session) {
+          await session.kill();
+          session = null;
+        }
+        gateway?.stop();
         cleanupIsolatedTestHome(home);
       }
     },
@@ -1503,13 +1645,16 @@ describe.skipIf(!tmuxAvailable() || process.platform !== "darwin")("tui: clipboa
         expect(clipboardStubLog(launched.stubDir).filter((line) => line.startsWith("start "))).toHaveLength(1);
 
         writeFileSync(join(launched.stubDir, "release"), "");
-        await session.waitForPane((pane) => pane.includes("typed while reading[Image 1]"), 10_000);
+        // The image goes where the cursor was at Ctrl+V, before the text
+        // typed while the read ran, as if it had come at once, with the
+        // space that keeps a placeholder off the text after it.
+        await session.waitForPane((pane) => pane.includes("[Image 1] typed while reading"), 10_000);
         await session.sendKeys("Enter");
         await session.waitForText("CLIPBOARD_IMAGE_ANSWER", 10_000);
 
         expect(gateway.requests).toHaveLength(1);
         const body = gateway.requests[0]!.body;
-        expect(body).toContain("typed while reading[Image #1]");
+        expect(body).toContain("[Image #1] typed while reading");
         expect(body).toContain("image/png");
         expect(clipboardStubLog(launched.stubDir).filter((line) => line.startsWith("start "))).toHaveLength(1);
         expect(readFileSync(launched.stderrPath, "utf8")).toBe("");
