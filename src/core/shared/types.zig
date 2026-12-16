@@ -420,6 +420,8 @@ pub const ToolLifecycleEvent = union(enum) {
         /// title a call when it starts. Borrowed for this push only; copies
         /// omit it.
         resolved_display_target: ?[]const u8 = null,
+        toolbox_entry: ?ToolboxEntryKind = null,
+        mcp_server_hint: []const u8 = "",
         /// As `provisional.mcp_tool`.
         mcp_tool: ?McpToolName = null,
         /// Where an admitted shell command runs, when admission placed it.
@@ -1417,6 +1419,8 @@ pub const ToolboxLookup = struct {
     target: []const u8,
 };
 
+pub const ToolboxEntryKind = enum { skill, mcp_server, tool };
+
 pub const ToolCall = struct {
     id: []const u8,
     name: []const u8,
@@ -1443,6 +1447,10 @@ pub const ToolCall = struct {
     /// decide it as the tool it replaced. Borrowed only for this action.
     /// Copies and durable/provider encodings omit it.
     toolbox_lookup: ?ToolboxLookup = null,
+    /// Display only. A replay infers this from the result, not the current menu.
+    toolbox_entry: ?ToolboxEntryKind = null,
+    /// Borrowed display hint only, never a tool identity or an authority.
+    mcp_server_hint: []const u8 = "",
     /// Where an admitted shell command runs, when admission placed it.
     /// Action-scoped only; copies and durable/provider encodings omit it (R3.5).
     command_placement: ?CommandPlacement = null,
@@ -3327,7 +3335,27 @@ pub const ModelCompletion = struct {
     /// What the reply says the request cost. Only AI Gateway's stream
     /// decoder sets it (`src/gateway/gateway_charge.zig`).
     price: session_usage.Price = .unavailable,
+
+    /// The request as fx records it. A reply whose generation metadata
+    /// conflicts is recorded without an id: its first frame can name an
+    /// earlier request's generation, whose record it would replace
+    /// (`tests/tla/gateway_charge/GatewayCharge.tla` TrustedId).
+    pub fn receipt(self: *const ModelCompletion) session_usage.Receipt {
+        const id = if (self.generation_metadata_invalid) null else self.generation_id;
+        return .init(self.usage, self.price, id);
+    }
 };
+
+test "a reply with conflicting generation metadata is recorded without its id" {
+    var completion: ModelCompletion = .{ .generation_id = "gen_01ARZ3NDEKTSV4RRFFQ69G5FAV", .usage = .{ .input_tokens = 3 } };
+    const trusted = completion.receipt().reply("gateway", .metered);
+    try std.testing.expectEqualStrings("gen_01ARZ3NDEKTSV4RRFFQ69G5FAV", trusted.source.?.request_id.?);
+
+    completion.generation_metadata_invalid = true;
+    const conflicting = completion.receipt().reply("gateway", .metered);
+    try std.testing.expect(conflicting.source.?.request_id == null);
+    try std.testing.expectEqual(@as(?u64, 3), conflicting.usage.input_tokens);
+}
 
 pub fn validGatewayGenerationId(id: []const u8) bool {
     if (id.len != 30 or !std.mem.startsWith(u8, id, "gen_")) return false;
@@ -3946,6 +3974,9 @@ pub const InterruptedHistoryTurn = struct {
     cancelled_wait: ?CancelledWaitPresentation = null,
     terminal_reason: InterruptedTerminalReason = .cancelled,
     cancellation_origin: CancellationOrigin = .turn,
+    /// Steering stopped the request, not the task. An in-flight compaction
+    /// can still have been cancelled, so this is independent of its origin.
+    steering_handoff: bool = false,
     /// What the turn's "Cancelled" line asked, live and in a replay. A v2
     /// session saves `none` as a `cancel_question` item right before the
     /// turn's interruption piece; a turn without one asks.
@@ -4460,6 +4491,7 @@ pub fn dupeHistoryTurn(alloc: std.mem.Allocator, turn: HistoryTurn) !HistoryTurn
                 .cancelled_wait = cancelled_wait,
                 .terminal_reason = entry.terminal_reason,
                 .cancellation_origin = entry.cancellation_origin,
+                .steering_handoff = entry.steering_handoff,
                 .cancel_question = entry.cancel_question,
                 .stopped_by_exit = entry.stopped_by_exit,
                 .yielded = entry.yielded,

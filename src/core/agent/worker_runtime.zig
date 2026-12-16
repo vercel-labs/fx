@@ -730,6 +730,8 @@ pub const StateSnapshot = struct {
     /// The pending request is a command's `fx mcp call`, which the person
     /// answers whether or not a turn runs (`requestPermissionAnyTime`).
     pending_permission_any_time: bool = false,
+    /// What the running turn waits for, such as a sign-in refresh, or null.
+    turn_wait: ?wait.Wait = null,
 
     pub fn deinit(self: StateSnapshot, alloc: std.mem.Allocator) void {
         if (self.pending_permission_request) |request| {
@@ -4363,6 +4365,7 @@ pub const WorkerRuntime = struct {
                 null,
             .pending_permission_any_time = self.permissionRequestAwaitingDecisionLocked() and
                 self.pending_permission_any_time,
+            .turn_wait = self.turn_wait.current(),
         };
     }
 
@@ -8026,6 +8029,8 @@ pub fn dupeToolLifecycleEvent(
             else
                 null;
             errdefer if (cancelled_summary) |value| alloc.free(value);
+            const hint = try alloc.dupe(u8, started.mcp_server_hint);
+            errdefer alloc.free(hint);
             break :blk .{ .authoritative_started = .{
                 .id = .{ .turn_id = started.id.turn_id, .call_id = call_id },
                 .presentation_group_id = started.presentation_group_id,
@@ -8036,6 +8041,8 @@ pub fn dupeToolLifecycleEvent(
                 .argument_integrity = started.argument_integrity,
                 .own_arguments_json = own_arguments_json,
                 .place_after_current_transcript = started.place_after_current_transcript,
+                .toolbox_entry = started.toolbox_entry,
+                .mcp_server_hint = hint,
                 .mcp_tool = try dupeMcpToolName(alloc, started.mcp_tool),
                 .command_placement = started.command_placement,
                 .cancelled_summary = cancelled_summary,
@@ -8108,6 +8115,7 @@ pub fn freeToolLifecycleEvent(
                 alloc.free(@constCast(arguments_json));
             }
             if (started.own_arguments_json) |own| alloc.free(@constCast(own));
+            alloc.free(started.mcp_server_hint);
             if (started.cancelled_summary) |summary| alloc.free(@constCast(summary));
             freeMcpToolName(alloc, started.mcp_tool);
         },
@@ -8182,6 +8190,24 @@ test "a copied terminal event keeps the views of its images, and a failed copy f
             freeToolLifecycleEvent(a, try dupeToolLifecycleEvent(a, value));
         }
     }.run, .{event});
+}
+
+test "a copied toolbox start keeps its display kind and owns its server hint" {
+    const alloc = std.testing.allocator;
+    var hint = "slack".*;
+    const event: types.ToolLifecycleEvent = .{ .authoritative_started = .{
+        .id = .{ .turn_id = 1, .call_id = "lookup" },
+        .reconciles_provisional_call_id = null,
+        .tool_name = "toolbox",
+        .activity_kind = .read,
+        .toolbox_entry = .tool,
+        .mcp_server_hint = &hint,
+    } };
+    const copy = try dupeToolLifecycleEvent(alloc, event);
+    defer freeToolLifecycleEvent(alloc, copy);
+    hint[0] = 'x';
+    try std.testing.expectEqual(@as(?types.ToolboxEntryKind, .tool), copy.authoritative_started.toolbox_entry);
+    try std.testing.expectEqualStrings("slack", copy.authoritative_started.mcp_server_hint);
 }
 
 test "a copied start event keeps the MCP tool core named for the call" {

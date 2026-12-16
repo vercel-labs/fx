@@ -301,6 +301,16 @@ fn startsInFlight() u32 {
     return door.load(.seq_cst) & ~door_stopping;
 }
 
+/// Stops one listed child by how it stops, as a close's pass would: a child
+/// that leads a group of its own, with every process it started. For a caller
+/// that ends its child early, such as a cancelled skill install's clone. The
+/// caller still reaps it and calls `release`; a child no longer listed is
+/// left alone, so no stop reaches an id that is free.
+pub fn stopChild(slot: Slot) void {
+    if (entries[slot.index].load(.seq_cst) != slot.value) return;
+    stopEntry(slot.value);
+}
+
 /// Ends a child's listing once its caller reaped it, or is about to, so no
 /// stop reaches the id after it is free. A second call does nothing.
 pub fn release(slot: Slot) void {
@@ -1652,6 +1662,23 @@ test "a child in fx's own process group is stopped by its pid, never by group" {
     killLive();
     try expectKilled(io, &own.child);
     try expectKilled(io, &leader.child);
+}
+
+test "stop ends one listed child with its group, and leaves a released one alone" {
+    const io = std.testing.io;
+    var leader = try spawn(io, sleeperOptions(0), .{});
+    var other = try spawn(io, sleeperOptions(0), .{});
+    defer release(other.slot);
+
+    stopChild(leader.slot);
+    try expectKilled(io, &leader.child);
+    release(leader.slot);
+    // Released, so a second stop sends nothing to the id, which may be free.
+    stopChild(leader.slot);
+
+    try std.testing.expectEqual(@as(?Stop, .group), stopOfListedForTest(other.child.id.?));
+    try std.testing.expect(groupLives(other.child.id.?));
+    other.child.kill(io);
 }
 
 test "a supervisor is listed for its force request" {

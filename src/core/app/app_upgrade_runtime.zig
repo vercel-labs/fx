@@ -34,11 +34,11 @@ pub const Deps = struct {
     current_executable_path: CurrentExecutablePathFn = currentExecutablePathDefault,
 };
 
-/// What Ctrl+G says while the relaunch waits, and the ways out of the wait.
+/// What Ctrl+G says while the relaunch waits for the running turns.
 /// A turn stops at its next step and goes on after the restart, unless it
 /// cannot stop there, such as a turn on a provider other than the gateway,
 /// which runs to its end (`orchestrator.zig` `canStopForRestart`).
-const restart_waits_notice = "update ready · restarts when the turn stops · ctrl+g cancel · esc esc stop turn · /quit skip";
+const restart_waits_notice = "fx restarts for the update when the turn pauses; Ctrl+G cancels";
 const restart_cancelled_notice = "restart cancelled; Ctrl+G restarts for the update later";
 const restart_releasing_notice = "fx is restarting for the update now";
 /// What a prompt sent in the moment after the held turns were let go for an
@@ -46,7 +46,7 @@ const restart_releasing_notice = "fx is restarting for the update now";
 /// composer is empty (`finishWaitingRestart`).
 const restart_held_submit_notice = "fx restarts for the update once the prompt is empty; clear it, or send it after the restart";
 /// What Ctrl+G says when stopping now would lose or cut off work.
-const restart_when_idle_notice = "update ready · restarts when idle · ctrl+g cancel · /quit skip";
+const restart_when_idle_notice = "fx restarts for the update when idle; Ctrl+G cancels";
 
 /// Quiet time after the last key press before an idle automatic update restart
 /// starts (`collectUpgradeFacts`).
@@ -1912,7 +1912,7 @@ test "app_upgrade_runtime says the restart is under way once however often Ctrl+
     try std.testing.expectEqual(auto_upgrade.RestartWait.releasing, app.upgrader.restart);
 }
 
-test "app_upgrade_runtime names the ways out of the restart wait" {
+test "app_upgrade_runtime says when the waiting restart comes and how to cancel it" {
     var app = TestApp{ .alloc = std.testing.allocator };
     defer app.deinit();
     app.upgrader.state = .ready;
@@ -1922,7 +1922,7 @@ test "app_upgrade_runtime names the ways out of the restart wait" {
     const outcome = try Runtime(TestApp).applyReadyUpgradeWithDeps(&app, (&app).agent(), deps_state.deps());
     try std.testing.expectEqual(ApplyOutcome.waiting, outcome);
     try std.testing.expectEqualStrings(
-        "update ready · restarts when the turn stops · ctrl+g cancel · esc esc stop turn · /quit skip",
+        "fx restarts for the update when the turn pauses; Ctrl+G cancels",
         app.notices.items,
     );
 }

@@ -132,11 +132,10 @@ pub fn isSupersededResume(history: []const HistoryTurn, index: usize) bool {
     };
 }
 
-/// Whether fx later resumed the request this interrupted turn left
-/// unfinished. Such a turn reads as the resume request read it: with no
-/// abort note, since the request went on.
-fn isResumedLater(history: []const HistoryTurn, index: usize) bool {
+/// A handoff or a later resume continues the task without an abort note.
+fn continuesInterruptedTurn(history: []const HistoryTurn, index: usize) bool {
     if (history[index] != .interrupted) return false;
+    if (history[index].interrupted.steering_handoff) return true;
     var next = index + 1;
     while (next < history.len and isSupersededResume(history, next)) next += 1;
     return next < history.len and isResumeTurn(history[next]);
@@ -2567,6 +2566,12 @@ fn appendHistoryMessagesImpl(
                     .images = entry.user.images,
                 });
                 try appendExecutionMemoryMessages(alloc, messages, entry.execution);
+                if (entry.steering_handoff) {
+                    if (entry.assistant) |text| {
+                        if (text.len > 0) try messages.append(alloc, message.Message.assistantBorrowed(text, &.{}));
+                    }
+                    continue;
+                }
                 if (entry.tool_call) |tool_call| {
                     const assistant_content = try formatInterruptedAssistantToolContent(alloc, entry);
                     var owns_assistant_content = assistant_content != null;
@@ -3081,7 +3086,7 @@ fn appendHistoryRangeChatMessages(
         const first_message = messages.items.len;
         defer if (strip_for) |writer| keepOnlyReplayOf(messages.items[first_message..], writer);
         if (isSupersededResume(history, index)) continue;
-        const interrupted_projection: InterruptedChatProjection = if (isResumedLater(history, index))
+        const interrupted_projection: InterruptedChatProjection = if (continuesInterruptedTurn(history, index))
             .steering_continuation
         else
             trailing_projection;
@@ -4016,6 +4021,54 @@ test "no-output interrupted history projects synthetic assistant before marker" 
     try std.testing.expectEqual(core_types.ChatRole.user, chat_messages.items[2].role);
     try std.testing.expect(std.mem.find(u8, chat_messages.items[2].content.?, "<turn_aborted>") != null);
     try std.testing.expect(std.mem.find(u8, chat_messages.items[2].content.?, "user interrupted") == null);
+}
+
+test "a steering handoff preserves partial text but only a real cancel closes the task" {
+    const alloc = std.testing.allocator;
+    const history = [_]HistoryTurn{
+        .{ .interrupted = .{ .user = .{ .text = @constCast("start") }, .steering_handoff = true } },
+        .{ .interrupted = .{ .user = .{ .text = @constCast("redirect") }, .assistant = @constCast("partial"), .steering_handoff = true } },
+        .{ .interrupted = .{ .user = .{ .text = @constCast("stop") } } },
+    };
+    var messages: std.ArrayList(message.Message) = .empty;
+    defer deinitMessages(alloc, &messages);
+    try appendHistoryMessages(alloc, &messages, &history);
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    var chat: std.ArrayList(core_types.ChatMessage) = .empty;
+    try appendHistoryChatMessages(arena.allocator(), &chat, &history);
+    const expected = [_][]const u8{ "start", "redirect", "partial", "stop", interrupted_before_completion_output, interrupted_turn_context };
+    try std.testing.expectEqual(expected.len, messages.items.len);
+    try std.testing.expectEqual(expected.len, chat.items.len);
+    for (expected, messages.items, chat.items) |text, item, sent| {
+        try std.testing.expectEqualStrings(text, item.content.?.asText());
+        try std.testing.expectEqualStrings(text, sent.content.?);
+    }
+}
+
+// From #6780's deep review (FXC-5049): a handoff with no partial reply saves
+// an empty assistant text, and the session's messages gained an empty
+// assistant message that the model's request never had.
+test "a steering handoff with an empty partial reply adds no assistant message" {
+    const alloc = std.testing.allocator;
+    const history = [_]HistoryTurn{
+        .{ .interrupted = .{ .user = .{ .text = @constCast("start") }, .assistant = @constCast(""), .steering_handoff = true } },
+        .{ .interrupted = .{ .user = .{ .text = @constCast("next") } } },
+    };
+    var messages: std.ArrayList(message.Message) = .empty;
+    defer deinitMessages(alloc, &messages);
+    try appendHistoryMessages(alloc, &messages, &history);
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    var chat: std.ArrayList(core_types.ChatMessage) = .empty;
+    try appendHistoryChatMessages(arena.allocator(), &chat, &history);
+    const expected = [_][]const u8{ "start", "next", interrupted_before_completion_output, interrupted_turn_context };
+    try std.testing.expectEqual(expected.len, messages.items.len);
+    try std.testing.expectEqual(expected.len, chat.items.len);
+    for (expected, messages.items, chat.items) |text, item, sent| {
+        try std.testing.expectEqualStrings(text, item.content.?.asText());
+        try std.testing.expectEqualStrings(text, sent.content.?);
+    }
 }
 
 test "steering continuation omits only the trailing interrupted closure" {

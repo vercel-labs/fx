@@ -1766,6 +1766,15 @@ pub const ProviderPreparationIntent = union(enum) {
         index: usize,
         activate_gateway: bool,
     },
+
+    /// Whether it changes the provider: a provider switch, or a team pick
+    /// that turns AI Gateway on.
+    pub fn switchesProvider(self: ProviderPreparationIntent) bool {
+        return switch (self) {
+            .provider => true,
+            .team => |team| team.activate_gateway,
+        };
+    }
 };
 
 /// How long team preparation waits for a slower `/credits` reply after
@@ -3628,14 +3637,11 @@ pub const Runtime = struct {
         return std.meta.activeTag(task.input.intent);
     }
 
-    /// Whether the preparation that runs changes the provider: a provider
-    /// switch, or a team pick that turns AI Gateway on.
+    /// Whether the preparation that runs changes the provider
+    /// (`ProviderPreparationIntent.switchesProvider`).
     pub fn providerPreparationSwitchesProvider(self: *const Self) bool {
         const task = self.provider_preparation orelse return false;
-        return switch (task.input.intent) {
-            .provider => true,
-            .team => |team| team.activate_gateway,
-        };
+        return task.input.intent.switchesProvider();
     }
 
     pub fn cancelProviderPreparation(self: *Self) bool {
