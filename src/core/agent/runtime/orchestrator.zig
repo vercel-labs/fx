@@ -5078,15 +5078,47 @@ fn queueRuleUpdates(
     pending_notes: *std.ArrayList(ChatMessage),
     instructions: *runtime_user_hooks.InstructionFilterState,
     read_check: *InstructionReadCheck,
-) !void {
+) !?[]const u8 {
     const check = try checkRuleFiles(owner, arena, deps, registry, config, agent, session_start_stamps, note_stamps, context_delivery_state, replaced_sources, pending_notes, instructions, read_check);
     debug_trace.logf("context", "rule updates checked files={d} notes={d}", .{ check.files, check.notes });
+    return check.covered_update;
 }
 
 const RuleCheck = struct {
     files: usize = 0,
     notes: usize = 0,
+    covered_update: ?[]const u8 = null,
 };
+
+// A note may combine project and folder rules. Only the entire note can
+// be redundant. Host snapshots carry text instead of filesystem stamps.
+fn snapshotCoversUpdate(snapshot: []const context_contract.RuleStamp, updates: context_contract.RuleUpdates) bool {
+    if (updates.note_sources.len == 0) return false;
+    for (updates.note_sources) |source| {
+        if (source.stamp == 0) return false;
+        const entry = for (snapshot) |rule| {
+            if (std.mem.eql(u8, rule.path, source.path)) break rule;
+        } else return false;
+        if (entry.text) |text| {
+            const current = for (updates.copies) |copy| {
+                if (std.mem.eql(u8, copy.path, entry.path)) break copy.text;
+            } else return false;
+            if (!std.mem.eql(u8, text, current)) return false;
+        } else if (entry.stamp != source.stamp) return false;
+    }
+    return true;
+}
+
+// Only the note queued for this turn can be redundant at preflight. Match
+// its allocation, not the text of an earlier note or a tool result.
+fn removeCoveredUpdate(messages: *std.ArrayList(ChatMessage), cut: usize, update: []const u8) void {
+    for (messages.items[cut..], cut..) |message, index| {
+        if (!message.context_note or message.content == null or message.content.?.ptr != update.ptr) continue;
+        _ = messages.orderedRemove(index);
+        debug_trace.logf("context", "rule update omitted: fresh instructions cover all sources bytes={d}", .{update.len});
+        return;
+    }
+}
 
 fn checkRuleFiles(
     owner: Allocator,
@@ -5147,7 +5179,11 @@ fn checkRuleFiles(
         .context_note_sources = sources,
     });
     debug_trace.logf("context", "rule updates queued files={d} bytes={d}", .{ sources.len, content.len });
-    return .{ .files = held.items.len, .notes = sources.len };
+    return .{
+        .files = held.items.len,
+        .notes = sources.len,
+        .covered_update = if (snapshotCoversUpdate(session_start_stamps, updates)) pending_notes.items[pending_notes.items.len - 1].content else null,
+    };
 }
 
 /// The copy a turn checks a file against. `stale_note_stamp` is the stamp of
@@ -5380,7 +5416,21 @@ fn seedNoteSources(
     guard: NoteSourceGuard,
     notes: []const types.PersistedContextNote,
 ) Allocator.Error!void {
-    for (notes) |note| for (note.sources) |source| {
+    for (notes) |note| try seedRuleSources(arena, state, replaced, remindable, turn, note_stamps, instruction_files, guard, note.sources);
+}
+
+fn seedRuleSources(
+    arena: Allocator,
+    state: *context_contract.DeliveryState,
+    replaced: *std.ArrayList([]const u8),
+    remindable: *std.ArrayList([]const u8),
+    turn: NoteTurn,
+    note_stamps: *std.ArrayList(types.ContextNoteSource),
+    instruction_files: context_contract.InstructionFiles,
+    guard: NoteSourceGuard,
+    sources: []const types.ContextNoteSource,
+) Allocator.Error!void {
+    for (sources) |source| {
         try putNoteStamp(arena, note_stamps, source);
         if (!try guard.mayStamp(arena, instruction_files, source.path)) {
             debug_trace.logf("context", "context note source not checked: fx may not read it path={s}", .{source.path});
@@ -5413,7 +5463,33 @@ fn seedNoteSources(
             .earlier => if (!containsString(remindable.items, source.path)) try remindable.append(arena, try arena.dupe(u8, source.path)),
             .recovered => removeString(remindable, source.path),
         }
-    };
+    }
+}
+
+/// After a cut only the notes still in the request count as delivered (D93).
+/// In particular a reminder cannot take the place of a rule that was cut.
+fn rebuildRuleDelivery(
+    arena: Allocator,
+    state: *context_contract.DeliveryState,
+    replaced: *std.ArrayList([]const u8),
+    remindable: *std.ArrayList([]const u8),
+    files: context_contract.InstructionFiles,
+    guard: NoteSourceGuard,
+    snapshot: context_contract.GatheredContextSnapshot,
+    history: []const types.HistoryTurn,
+    suffix: []const ChatMessage,
+) Allocator.Error!void {
+    state.deinit(arena);
+    state.* = try context_contract.DeliveryState.initFromSnapshot(arena, snapshot);
+    replaced.clearRetainingCapacity();
+    remindable.clearRetainingCapacity();
+    var stamps: std.ArrayList(types.ContextNoteSource) = .empty;
+    try seedNoteDeliveredSources(arena, state, replaced, remindable, &stamps, files, guard, history, null);
+    for (suffix) |message| {
+        if (message.role != .system or !message.context_note) continue;
+        try seedRuleSources(arena, state, replaced, remindable, .recovered, &stamps, files, guard, message.context_note_sources);
+    }
+    debug_trace.logf("context", "rebuilt rule delivery after compaction delivered={d} reminders={d}", .{ state.delivered_sources.items.len, remindable.items.len });
 }
 
 /// Keeps the newest saved note's stamp for each file; notes come oldest first.
@@ -10590,15 +10666,12 @@ fn processQueuedPromptInner(
     // A resumed conversation sends the rules its instructions held (D93).
     const rules_attempt = if (job.resumed.checkpoint) |checkpoint| checkpoint.execution else null;
     try agent.restoreSentRules(lifecycle.outcome_allocator, job.history, rules_attempt, config.workspace_root);
-    try appendStablePromptContext(lifecycle.outcome_allocator, arena, deps, config, agent, job.context_snapshot.rule_stamps, toolbox_menu orelse if (skill_section) |section| section.text else null, &stable_prefix);
+    const stable_inputs: StableInputs = .{
+        .catalog = toolbox_menu orelse if (skill_section) |section| section.text else null,
+        .session_context = turn_hooks.sessionContext(arena),
+    };
+    try appendStablePromptContext(lifecycle.outcome_allocator, arena, deps, config, agent, job.context_snapshot.rule_stamps, stable_inputs, &stable_prefix);
     try keepSentRules(arena, agent, rules_attempt, config.workspace_root, runtime_agent.compactionCount(job.history), finalization);
-    // The session's start context, from SessionStart or SubagentStart, is the same in every request of the
-    // session, so each turn of the session puts it in its stable instructions.
-    if (turn_hooks.sessionContext(arena)) |session_context| {
-        const start = stable_prefix.items.len;
-        try stable_prefix.append(arena, .{ .role = .system, .content = session_context });
-        markCacheBreakpoint(stable_prefix.items[start..]);
-    }
     const active_history = job.history;
     const history_trace = try HistoryProjectionTrace.begin(arena, finish_trace.ctx, active_history, stable_prefix.items.len);
     // A resumed request continues the turn fx stopped, so the stopped turn is
@@ -10720,6 +10793,7 @@ fn processQueuedPromptInner(
         arena,
         turn_id,
         stable_prefix.items,
+        stable_inputs,
         &history_messages,
         &within_turn_suffix,
         &overlay_arena_state,
@@ -11273,6 +11347,12 @@ fn commitContextCompaction(
     return deps.propagate_history_turn(deps.ctx, .{ .compacted_summary = summary });
 }
 
+// Keep the original menu and hook result when a summary starts a new prefix.
+const StableInputs = struct {
+    catalog: ?[]const u8,
+    session_context: ?[]const u8,
+};
+
 fn appendStablePromptContext(
     owner: Allocator,
     alloc: Allocator,
@@ -11280,7 +11360,7 @@ fn appendStablePromptContext(
     config: Config,
     agent: *runtime_agent.Agent,
     rule_stamps: []const context_contract.RuleStamp,
-    skill_catalog_text: ?[]const u8,
+    inputs: StableInputs,
     messages: *std.ArrayList(ChatMessage),
 ) !void {
     const start = messages.items.len;
@@ -11291,7 +11371,7 @@ fn appendStablePromptContext(
     // a session in another worktree or repository can read them from the
     // cache (tests/tla/prompt_context/PromptCache.tla CrossRepoReuse).
     markCacheBreakpoint(messages.items[start..]);
-    for ([_][]const u8{ skill_catalog_text orelse "", config.host_instructions }) |content| {
+    for ([_][]const u8{ inputs.catalog orelse "", config.host_instructions }) |content| {
         if (content.len > 0) try messages.append(alloc, .{ .role = .system, .content = content });
     }
     if (config.model_prompt_overlay) |overlay| {
@@ -11305,6 +11385,9 @@ fn appendStablePromptContext(
     // per-step turn context after them changes (PromptCache.tla
     // SameWorktreeReuse and ContextChangeKeepsStable).
     markCacheBreakpoint(messages.items[start..]);
+    if (inputs.session_context) |text| {
+        try messages.append(alloc, .{ .role = .system, .content = text, .cache_breakpoint = true });
+    }
 }
 
 /// The rules every save of the turn carries (D93): what its first attempt
@@ -12345,7 +12428,8 @@ fn processQueuedPromptLoop(
     finalization: *TurnFinalizationGuard,
     arena: Allocator,
     turn_id: u64,
-    stable_prefix: []const ChatMessage,
+    initial_prefix: []const ChatMessage,
+    stable_inputs: StableInputs,
     history_messages_ptr: *std.ArrayList(ChatMessage),
     within_turn_suffix_ptr: *std.ArrayList(ChatMessage),
     overlay_arena_state: *std.heap.ArenaAllocator,
@@ -12384,6 +12468,8 @@ fn processQueuedPromptLoop(
     // The provider's count of the first request after a compaction is traced,
     // so its size can be checked against the room compaction had.
     var trace_count_after_compaction = false;
+    var stable_prefix = initial_prefix;
+    var refresh_rules = deps.context_enabled and deps.context_registry != null and agent.sent_rules.instructions != null;
     var compaction_history = job.history;
     // A session saved with raw turns after fx's own summary whose reasoning
     // the route binds compacts them all before its first request
@@ -12474,21 +12560,24 @@ fn processQueuedPromptLoop(
     );
     // Rule files edited since the model got its copy join the turn's own
     // message after the attachments' rules.
-    if (deps.context_enabled) if (deps.context_registry) |registry| try queueRuleUpdates(
-        lifecycle.outcome_allocator,
-        arena,
-        deps,
-        registry,
-        config,
-        agent,
-        job.context_snapshot.rule_stamps,
-        note_stamps.items,
-        &context_delivery_state,
-        &replaced_note_sources,
-        &pending_context_notes,
-        &instruction_filter_state,
-        &instruction_read_check,
-    );
+    var covered_update: ?[]const u8 = null;
+    if (deps.context_enabled) if (deps.context_registry) |registry| {
+        covered_update = try queueRuleUpdates(
+            lifecycle.outcome_allocator,
+            arena,
+            deps,
+            registry,
+            config,
+            agent,
+            job.context_snapshot.rule_stamps,
+            note_stamps.items,
+            &context_delivery_state,
+            &replaced_note_sources,
+            &pending_context_notes,
+            &instruction_filter_state,
+            &instruction_read_check,
+        );
+    };
     const root_user_intent_context = try turnRootUserContext(arena, config, job);
     var active_api_key: []const u8 = job.api_key;
     var owned_refreshed_api_key: ?[]u8 = null;
@@ -13599,6 +13688,28 @@ fn processQueuedPromptLoop(
                             }
                             debug_trace.logf("context", "runtime context from summary step={d} messages={d} update={}", .{ current_step_index, runtime_context.messages().len, restart.update != null });
                         }
+                        // A provider block keeps its original prefix. After fx's own
+                        // summary the update may be gone, so use the rules already
+                        // gathered for this turn. They stay fixed through later cuts.
+                        if (refresh_rules and try compactor.providerBlock(overlay_arena, outcome.checkpoint.summary) == null) {
+                            var fresh: std.ArrayList(ChatMessage) = .empty;
+                            agent.sent_rules.clear(lifecycle.outcome_allocator);
+                            try appendStablePromptContext(lifecycle.outcome_allocator, arena, deps, config, agent, job.context_snapshot.rule_stamps, stable_inputs, &fresh);
+                            stable_prefix = fresh.items;
+                            agent.request_fixed_tokens = null;
+                            refresh_rules = false;
+                            const instructions: []const u8 = agent.sent_rules.instructions orelse "";
+                            if (current_step_index == 1 and next_history.len == 1 and instructions.len > 0) {
+                                if (covered_update) |update| removeCoveredUpdate(&within_turn_suffix, compacted_suffix_len, update);
+                            }
+                        }
+                        if (deps.context_enabled) if (deps.context_registry) |registry| {
+                            try rebuildRuleDelivery(arena, &context_delivery_state, &replaced_note_sources, &remind_sources, registry.instruction_files, .{
+                                .workspace_root = config.workspace_root,
+                                .read_policy = instruction_read_check.policy(),
+                                .session_start = job.context_snapshot.rule_stamps,
+                            }, job.context_snapshot, next_history, within_turn_suffix.items[compacted_suffix_len..]);
+                        };
                         finalization.compacted_execution = .{
                             .tool_steps = finalization.compacted_execution.tool_steps + active_cut.tool_steps,
                             .steering = finalization.compacted_execution.steering + active_cut.steering,
@@ -13982,8 +14093,12 @@ fn processQueuedPromptLoop(
                 var delay_completed = true;
                 var steered_during_wait = false;
                 if (will_auto_retry) {
-                    _ = try request_recovery.failed(.{ .kind = failure_kind.?, .cause_text = failure_cause_text });
-                    if (!request_recovery.budgetExhausted()) {
+                    // A model picked during a sign-in wait's resend answers a
+                    // send fx could not make with a send at once on the
+                    // picked model, which no wait would give
+                    // (`tests/tla/recovery/Recovery.tla` PickAnswersPoll).
+                    const resend_now = try request_recovery.failed(.{ .kind = failure_kind.?, .cause_text = failure_cause_text }) != null;
+                    if (!resend_now and !request_recovery.budgetExhausted()) {
                         var partial_assistant = stream_ctx.interruption_source_or("");
                         const wait = try step_cancel.waitForResend(&request_recovery, &stream_ctx, &partial_assistant, .{
                             .route_model = gateway_model,
@@ -14152,7 +14267,7 @@ fn processQueuedPromptLoop(
                     }
                 }
                 agent.observeUsage(completion.usage);
-                recordReply(deps, &job, &.init(completion.usage, completion.price, completion.generation_id));
+                recordReply(deps, &job, &completion.receipt());
                 armCacheWarming(deps, .{
                     .candidate = .{
                         .gateway_with_direct_credential = job.provider == .gateway and
@@ -16807,6 +16922,7 @@ fn processQueuedPromptLoop(
                         .skill_locations = if (skills.catalog) |catalog| &catalog.locations else null,
                         .hooks = deps,
                         .turn_id = turn_id,
+                        .step_id = step_ctx.step_id,
                         .root_user_intent_context = parallel_execution_root_user_context,
                         .current_turn_messages = within_turn_suffix.items,
                         .session_grants = local_grants.items,
@@ -16879,6 +16995,7 @@ fn processQueuedPromptLoop(
                             prepared.model_output,
                             prepared.memory.display_output,
                             null,
+                            step_ctx,
                         ),
                         .none, .denied => try runtime_tool_admission.recordRejectedToolCall(
                             deps,
@@ -16887,6 +17004,7 @@ fn processQueuedPromptLoop(
                             prepared.model_output,
                             prepared.memory.display_output,
                             null,
+                            step_ctx,
                         ),
                     }
                 }
@@ -17040,6 +17158,7 @@ fn processQueuedPromptLoop(
                         prepared.model_output,
                         null,
                         null,
+                        step_ctx,
                     );
                     debug_trace.eventf(
                         "tool",
@@ -17202,6 +17321,7 @@ fn processQueuedPromptLoop(
                                     safe_output,
                                     prepared_terminal.memory.display_output,
                                     null,
+                                    step_ctx,
                                 );
                                 try runtime_tool_batch.appendToolResultContent(
                                     arena,
@@ -17260,6 +17380,7 @@ fn processQueuedPromptLoop(
                                     safe_output,
                                     prepared_terminal.memory.display_output,
                                     null,
+                                    step_ctx,
                                 );
                             },
                             .unsupported => {
@@ -17289,6 +17410,7 @@ fn processQueuedPromptLoop(
                                     safe_output,
                                     prepared_terminal.memory.display_output,
                                     null,
+                                    step_ctx,
                                 );
                                 try runtime_tool_batch.appendToolResultContent(
                                     arena,
@@ -17376,6 +17498,7 @@ fn processQueuedPromptLoop(
                         safe_tool_output,
                         prepared.memory.display_output,
                         null,
+                        step_ctx,
                     );
                     debug_trace.eventf("tool", "execution_result", step_ctx, "call_id={s} name={s} result_kind=validation_failure model_output_bytes={d}", .{ tool_call.id, tool_call.name, safe_tool_output.len });
                     try runtime_tool_batch.appendToolResultContent(
@@ -17414,6 +17537,7 @@ fn processQueuedPromptLoop(
                         safe_tool_output,
                         prepared.memory.display_output,
                         null,
+                        step_ctx,
                     );
                     debug_trace.eventf("tool", "execution_result", step_ctx, "call_id={s} name={s} result_kind=availability_failure model_output_bytes={d}", .{ tool_call.id, tool_call.name, safe_tool_output.len });
                     try runtime_tool_batch.appendToolResultContent(
@@ -17924,6 +18048,7 @@ fn processQueuedPromptLoop(
                     prepared_failure.model_output,
                     prepared_failure.memory.display_output,
                     null,
+                    step_ctx,
                 );
                 debug_trace.eventf(
                     "tool",
@@ -18024,6 +18149,7 @@ fn processQueuedPromptLoop(
                     prepared_denial.model_output,
                     prepared_denial.memory.display_output,
                     null,
+                    step_ctx,
                 );
                 if (deps.tool_activity_recorder) |recorder| {
                     recorder.record(tool_call.id, tool_call.name, .denied) catch |err| {
@@ -18240,6 +18366,8 @@ fn processQueuedPromptLoop(
                     false,
                 .lifecycle_id = execution_lifecycle_id,
                 .presentation_group_id = stream_ctx.provisional_statuses.presentation_group_id,
+                .trace_turn_id = step_ctx.turn_id,
+                .trace_step_id = step_ctx.step_id,
             }) catch |err| blk: {
                 if (err == error.OutOfMemory) return error.OutOfMemory;
                 if (err == error.TerminalHungUp) return error.TerminalHungUp;

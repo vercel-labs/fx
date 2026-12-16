@@ -181,6 +181,8 @@ pub const ParallelHookExecContext = struct {
     skill_locations: ?*const skill_contract.Locations = null,
     hooks: *const AgentRuntimeDeps,
     turn_id: u64,
+    /// The trace step whose model reply asked for these calls; 0 when unknown.
+    step_id: u64 = 0,
     root_user_intent_context: []const u8,
     current_turn_messages: []const ChatMessage,
     session_grants: []const PermissionGrant,
@@ -464,6 +466,8 @@ pub fn parallelHookExecute(ctx: *anyopaque, alloc: Allocator, call: ToolCall, in
             exec_ctx.classification_complete[index],
         .lifecycle_id = .{ .turn_id = exec_ctx.turn_id, .call_id = call.id },
         .presentation_group_id = exec_ctx.presentation_group_id,
+        .trace_turn_id = exec_ctx.turn_id,
+        .trace_step_id = exec_ctx.step_id,
     });
 }
 

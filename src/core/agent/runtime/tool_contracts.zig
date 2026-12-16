@@ -203,6 +203,10 @@ pub const ToolExecutionRequest = struct {
     lifecycle_id: ?types.ToolLifecycleId = null,
     /// The row group of that status row, for rows the call adds beside it.
     presentation_group_id: ?types.ToolPresentationGroupId = null,
+    /// The trace turn and step whose model reply asked for this call, so the
+    /// call's trace rows link to that reply's `network_call`; 0 when unknown.
+    trace_turn_id: u64 = 0,
+    trace_step_id: u64 = 0,
 };
 
 pub const DiffEntryPayload = diff.DiffEntryPayload;
