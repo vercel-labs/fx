@@ -2756,6 +2756,41 @@ describe("fx ask presentation", () => {
   );
 
   test.skipIf(!tmuxAvailable())(
+    "TTY fx ask shows a provider's refusal as an error line, as the TUI does",
+    async () => {
+      const root = createRoot();
+      const gateway = startFakeGateway([
+        fakeGatewaySse([
+          {
+            type: "error",
+            error: { code: "cyber_policy", message: "This content was flagged for possible cybersecurity risk.", statusCode: 400 },
+          },
+          { type: "finish", finishReason: { unified: "error" } },
+        ]),
+      ]);
+      gateways.push(gateway);
+
+      const session = await TmuxSession.create({
+        isolated: true,
+        cmd: terminalCommand(["ask", "--auto", "--no-save", "Review this code."]),
+        cwd: root.workspace,
+        env: { ...gatewayEnv(root.home, gateway), NO_COLOR: undefined },
+        width: 120,
+        height: 40,
+        remainOnExit: true,
+      });
+      sessions.push(session);
+
+      await session.waitForText("__FX_EXIT_1__", TIMEOUT);
+      const scrollback = await session.captureFullScrollback();
+      expect(scrollback).toContain(`✗ The provider refused the request to ${FAKE_GATEWAY_MODEL}.`);
+      expect(scrollback).toContain("cyber_policy: This content was flagged for possible cybersecurity risk.");
+      expect(scrollback).not.toContain("model error");
+    },
+    TIMEOUT,
+  );
+
+  test.skipIf(!tmuxAvailable())(
     "TTY header shows plain white version and resolved CLI model, effort, and fast settings without echoing the prompt",
     async () => {
       const root = createRoot();
