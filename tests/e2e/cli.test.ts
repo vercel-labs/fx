@@ -11020,15 +11020,44 @@ describe("cli: credits", () => {
     async () => {
       const home = createIsolatedTestHome();
       let hasPass = true;
+      let tracePath = "";
+      const trace = () => (existsSync(tracePath) ? readFileSync(tracePath, "utf8") : "");
+      const creditsAnswer = () => Response.json({ balance: "5.00", token_pass: hasPass ? { remaining: "79.92906" } : null });
+      // While set, the credits check's answer waits for the run's model
+      // request, so the run chooses its model on the saved answer alone.
+      let holdCredits = false;
+      const held: Array<() => void> = [];
+      const releaseHeld = () => {
+        holdCredits = false;
+        for (const send of held.splice(0)) send();
+      };
+      let lookupFinished: Promise<void> = Promise.resolve();
+      // The test's end stops the lookup wait, so it does not poll a removed folder.
+      const stopLookupWait = new AbortController();
       const gateway = startFakeGateway([
         fakeGatewayFinalText("TOKEN_PASS_ASK"),
         fakeGatewayFinalText("CHOSEN_MODEL_ASK"),
-        fakeGatewayFinalText("SAVED_ANSWER_ASK"),
+        async () => {
+          // fx chose the model before the check answered. Send the answer,
+          // and reply once the lookup has it, so the run saves it at its end.
+          releaseHeld();
+          lookupFinished = pollUntil(
+            home,
+            () => trace().includes("[credits] lookup finished"),
+            10_000,
+            "`[credits] lookup finished` in the trace",
+            stopLookupWait.signal,
+          );
+          await lookupFinished.catch(() => {});
+          return fakeGatewayFinalText("SAVED_ANSWER_ASK");
+        },
         fakeGatewayFinalText("NO_PASS_ASK"),
       ], {
-        usage: (url) => url.pathname === "/coding-agent/v1/credits"
-          ? Response.json({ balance: "5.00", token_pass: hasPass ? { remaining: "79.92906" } : null })
-          : null,
+        usage: (url) => {
+          if (url.pathname !== "/coding-agent/v1/credits") return null;
+          if (!holdCredits) return creditsAnswer();
+          return new Promise<Response>((resolve) => held.push(() => resolve(creditsAnswer())));
+        },
       });
       try {
         const env = {
@@ -11041,11 +11070,16 @@ describe("cli: credits", () => {
           FX_GATEWAY_CHAT_URL: gateway.chatUrl,
           FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
           FX_TEST_GATEWAY_CREDITS_URL: `${gateway.baseUrl}/coding-agent/v1/credits`,
+          FX_TRACE_SCOPES: "credits",
         };
         const ask = async (args: string[], answer: string) => {
           // Runs that save their session save the answer too; a --no-save run
           // leaves the profile as it was.
-          const result = await runFx(["ask", "--json", ...args, "Which model answers?"], { env, timeoutMs: TIMEOUT });
+          tracePath = join(home, `${answer}.trace.log`);
+          const result = await runFx(["ask", "--json", ...args, "Which model answers?"], {
+            env: { ...env, FX_TRACE_LOG: tracePath },
+            timeoutMs: TIMEOUT,
+          });
           expect(result.code, result.stderr).toBe(0);
           expect(result.stdout).toContain(answer);
         };
@@ -11064,12 +11098,16 @@ describe("cli: credits", () => {
         // The team loses Token Pass: this run still follows the saved
         // answer, its check saves the new one, and the next run follows it.
         hasPass = false;
+        holdCredits = true;
         await ask([], "SAVED_ANSWER_ASK");
+        await lookupFinished;
         expect(models()[2]).toBe("deepseek/deepseek-v4.1-flash");
         expect(saved()).toEqual(["no_pass"]);
         await ask([], "NO_PASS_ASK");
         expect(models()[3]).toBe("google/gemini-4-neon");
       } finally {
+        stopLookupWait.abort();
+        releaseHeld();
         gateway.stop();
         cleanupIsolatedTestHome(home);
       }
