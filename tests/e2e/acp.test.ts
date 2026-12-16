@@ -1025,13 +1025,16 @@ class AcpClient {
     return this.proc.signalCode;
   }
 
+  /// Stops fx with SIGTERM, then SIGKILL after 200 ms, and returns once it
+  /// has exited, so a later fx can take the lock of a session it held.
   async close(): Promise<void> {
-    if (!this._closed) {
-      this.proc.stdin!.end();
-      this.proc.kill("SIGTERM");
-      await new Promise((r) => setTimeout(r, 200));
-      if (!this._closed) this.proc.kill("SIGKILL");
-    }
+    if (this.proc.pid === undefined || !this.isRunning()) return;
+    const exited = new Promise<void>((resolve) => this.proc.once("exit", () => resolve()));
+    this.proc.stdin!.end();
+    this.proc.kill("SIGTERM");
+    const kill = setTimeout(() => this.proc.kill("SIGKILL"), 200);
+    await exited;
+    clearTimeout(kill);
   }
 
   async waitForExit(timeoutMs = 10_000): Promise<number | null> {
@@ -1048,6 +1051,22 @@ class AcpClient {
     });
   }
 }
+
+test("AcpClient.close returns only after fx acp has exited, so the next fx acp can take its session", async () => {
+  const root = createIsolatedRoot("fx-acp-client-close-");
+  const gateway = startFakeGateway([]);
+  try {
+    const client = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
+    expect(((await client.request("initialize", { protocolVersion: 1 }, 1)) as any).error).toBeUndefined();
+    // A stopped fx ends only on SIGKILL, so close must send it and wait.
+    process.kill(client.processId, "SIGSTOP");
+    await client.close();
+    expect(client.isRunning()).toBe(false);
+  } finally {
+    gateway.stop();
+    rmSync(root.root, { recursive: true, force: true });
+  }
+});
 
 test("ACP load and resume negotiate hooks and clear them when omitted", async () => {
   const fixture = createConfiguredProviderFixture();

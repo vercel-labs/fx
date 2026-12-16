@@ -701,6 +701,12 @@ def _link_ordered_candidate(toolchain: Toolchain, paths: PipelinePaths) -> None:
     write_text(paths.logs / "candidate-layout.json", json.dumps(layout, indent=2, sort_keys=True) + "\n", "candidate layout")
 
 
+def candidate_link_accepts_branch_addends(paths: PipelinePaths) -> bool:
+    """ELF relocations carry their own addend, so both Linux links accept a
+    branch to `symbol+offset`."""
+    return True
+
+
 def link_candidate_binary(toolchain: Toolchain, paths: PipelinePaths) -> None:
     """Link the candidate from `paths.profile_use_object`; both links strip with `-s`."""
     if paths.selector == "fx":
@@ -770,6 +776,7 @@ class Platform:
     link_instrumented = staticmethod(link_instrumented)
     public_api_flags = staticmethod(public_api_flags)
     prepare_candidate_bitcode = staticmethod(prepare_candidate_bitcode)
+    candidate_link_accepts_branch_addends = staticmethod(candidate_link_accepts_branch_addends)
     link_candidate_binary = staticmethod(link_candidate_binary)
     inspect_candidate = staticmethod(inspect_candidate)
     candidate_evidence = staticmethod(candidate_evidence)

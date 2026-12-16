@@ -629,6 +629,7 @@ const PendingToolProgress = struct {
     tool_name: []u8,
     text: ?[]u8 = null,
     visible: bool = false,
+    provisional_only: bool = false,
     stream_started: bool = false,
     /// When plain text output last showed the call's command's status line,
     /// on the awake clock, or 0 before the first (`writeCommandStatusLine`).
@@ -3356,6 +3357,7 @@ fn agentRuntimeDeps(ctx: *AskContext) agent_runtime.AgentRuntimeDeps {
         .agent_stream_provider = ctx.agentStreamProvider(),
         .observer = if (ctx.output_mode.capturesJson()) toolResultObserver(ctx) else null,
         .render_assistant_text = ctx.output_mode.isTerminal(),
+        .early_tool_request_notices = false,
         .tool_registry = ctx.toolRegistry(),
         .context_registry = ctx.deps.context_registry,
         .context_enabled = ctx.context_enabled,
@@ -4859,13 +4861,13 @@ fn pushToolLifecycle(raw_ctx: *anyopaque, event: types.ToolLifecycleEvent) !void
     switch (event) {
         .provisional => |provisional| if (!ctx.output_mode.isTerminal()) {
             if (provisional.tool_name) |tool_name| {
-                try beginPendingToolProgress(ctx, provisional.id.call_id, tool_name);
+                try beginPendingToolProgress(ctx, provisional.id.call_id, tool_name, true);
             }
         },
         .authoritative_started => |started| {
             ctx.step_count += 1;
             if (!ctx.output_mode.isTerminal()) {
-                try beginPendingToolProgress(ctx, started.id.call_id, started.tool_name);
+                try beginPendingToolProgress(ctx, started.id.call_id, started.tool_name, false);
             }
             if (ctx.output_mode.capturesJson()) {
                 const started_ms = try noteToolCallStarted(ctx, started.id.call_id);
@@ -5139,7 +5141,7 @@ fn flushUnclosedStreamToolEnds(
     }
 }
 
-fn beginPendingToolProgress(ctx: *AskContext, call_id: []const u8, tool_name: []const u8) !void {
+fn beginPendingToolProgress(ctx: *AskContext, call_id: []const u8, tool_name: []const u8, provisional_only: bool) !void {
     ctx.pending_tool_progress_mutex.lockUncancelable(io_mod.getIo());
     defer ctx.pending_tool_progress_mutex.unlock(io_mod.getIo());
     const already_started = if (findPendingToolProgressLocked(ctx, call_id)) |existing|
@@ -5155,6 +5157,7 @@ fn beginPendingToolProgress(ctx: *AskContext, call_id: []const u8, tool_name: []
     try ctx.pending_tool_progress.append(ctx.alloc, .{
         .call_id = owned_id,
         .tool_name = owned_name,
+        .provisional_only = provisional_only,
         .stream_started = already_started,
     });
 }
@@ -5164,6 +5167,11 @@ fn publishPendingToolProgress(ctx: *AskContext, call_id: []const u8, text: []con
     defer ctx.pending_tool_progress_mutex.unlock(io_mod.getIo());
 
     const pending = findPendingToolProgressLocked(ctx, call_id) orelse return;
+    // Non-terminal ask modes print plain authoritative execution progress to
+    // stderr, never TUI-styled provisional labels from early tool starts.
+    if (pending.provisional_only and (ctx.output_mode.capturesJson() or
+        ctx.output_mode == .quiet or
+        std.mem.findScalar(u8, text, 0x1b) != null)) return;
     const owned_text = try ctx.alloc.dupe(u8, text);
     if (pending.text) |previous| ctx.alloc.free(previous);
     pending.text = owned_text;
@@ -13623,6 +13631,49 @@ test "CLI nonterminal progress preserves distinct not-run labels without duplica
         "Writing file\nWriting build/pkg/proof.txt\nReading streamed input\nWriting legacy file\n",
         stderr_capture.bytes.items,
     );
+}
+
+test "CLI nonterminal modes omit TUI-styled provisional tool progress lines and keep authoritative progress" {
+    const alloc = std.testing.allocator;
+    for ([_]OutputMode{ .json, .stream_events, .quiet, .raw }) |mode| {
+        var stdout_capture: TestCapture = .{};
+        defer stdout_capture.deinit(alloc);
+        var stderr_capture: TestCapture = .{};
+        defer stderr_capture.deinit(alloc);
+        var ctx = AskContext.init(
+            alloc,
+            testConfig(),
+            testPromptRunDeps(&stdout_capture, &stderr_capture, testPresentKeyStartup),
+            "/tmp/workspace",
+        );
+        defer ctx.deinit();
+        ctx.output_mode = mode;
+
+        const deps = agentRuntimeDeps(&ctx);
+        try deps.push_tool_lifecycle(deps.ctx, .{ .provisional = .{
+            .id = .{ .turn_id = 1, .call_id = "read_1" },
+            .tool_name = "read_file",
+            .activity_kind = .read,
+        } });
+        try deps.push_tool_lifecycle(deps.ctx, .{ .progress = .{
+            .id = .{ .turn_id = 1, .call_id = "read_1" },
+            .text = "\xe2\x97\x8f Reading\x1b[0m \x1b[38;5;000245ma.txt\x1b[0m",
+        } });
+        try std.testing.expectEqualStrings("", stderr_capture.bytes.items);
+
+        try deps.push_tool_lifecycle(deps.ctx, .{ .authoritative_started = .{
+            .id = .{ .turn_id = 1, .call_id = "read_1" },
+            .reconciles_provisional_call_id = null,
+            .tool_name = "read_file",
+            .activity_kind = .read,
+        } });
+        try deps.push_tool_lifecycle(deps.ctx, .{ .progress = .{
+            .id = .{ .turn_id = 1, .call_id = "read_1" },
+            .text = "Reading a.txt",
+        } });
+        try std.testing.expectEqualStrings("Reading a.txt\n", stderr_capture.bytes.items);
+        try std.testing.expect(!deps.early_tool_request_notices);
+    }
 }
 
 test "CLI output mode selection preserves machine output precedence" {
