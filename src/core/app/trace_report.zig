@@ -9449,7 +9449,7 @@ test "trace auto reviews mark a cut call ID as its tool call row does" {
     }
     const w = try TestWriter.create();
     defer w.destroy();
-    try writeToolCalls(&w.records, &.{}, null, 0);
+    try writeToolCalls(&w.records, &.{}, null, 0, false);
     try writeAutoReviews(&w.records, 0);
     var trace = try w.trace();
     defer trace.deinit();
