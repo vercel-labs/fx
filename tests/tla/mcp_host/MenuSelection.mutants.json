@@ -1,0 +1,32 @@
+[
+  {
+    "description": "A filter that keeps no tool falls back to the last choice when the screen refreshes (fit without its filter check)",
+    "old": "    ELSE IF f THEN AtTool(0)\n",
+    "new": "    ELSE IF FALSE THEN AtTool(0)\n",
+    "invariant": "SearchNeverPicksChoice"
+  },
+  {
+    "description": "A filter typed while no tool matches, or while the tools load, selects the first choice (filtered as fx had it)",
+    "old": "RegionFiltered(c, k, f) == IF f THEN",
+    "new": "RegionFiltered(c, k, f) == IF f /\\ k > 0 THEN",
+    "invariant": "SearchNeverPicksChoice"
+  },
+  {
+    "description": "A selected tool reads its place as a choice once there are that many choices (fit by one index)",
+    "old": "    IF s.region = \"choice\" THEN\n        IF c > 0 THEN AtChoice(Min(s.i, c - 1)) ELSE AtTool(0)",
+    "new": "    IF s.region = \"choice\" \\/ s.i < c THEN\n        IF c > 0 THEN AtChoice(Min(s.i, c - 1)) ELSE AtTool(0)",
+    "invariant": "SearchNeverPicksChoice"
+  },
+  {
+    "description": "A server's screen opens on its last choice",
+    "old": "RegionOpened(c, k) == RegionFit(AtChoice(0), c, k, FALSE)",
+    "new": "RegionOpened(c, k) == RegionFit(AtChoice(c), c, k, FALSE)",
+    "invariant": "OpensOnFirstChoice"
+  },
+  {
+    "description": "Clearing the filter leaves the selection on the tools",
+    "old": "THEN AtTool(0) ELSE RegionFit(AtChoice(0), c, k, f)",
+    "new": "THEN AtTool(0) ELSE RegionFit(AtTool(0), c, k, f)",
+    "invariant": "OpensOnFirstChoice"
+  }
+]

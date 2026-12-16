@@ -666,7 +666,7 @@ jobs:
         self.commit_each(
             ("tests/tla/drivers/graph.mjs",),
             libfx=True,
-            mcp=False,
+            mcp=True,
             transcript_window=True,
             managed_execution=True,
         )

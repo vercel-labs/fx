@@ -1038,6 +1038,18 @@ pub const Provider = struct {
     /// OpenAI or Anthropic made `model`, in any form this provider names it
     /// (`vercel_model_policy.fromOpenAIOrAnthropic`).
     from_openai_or_anthropic_fn: ?*const fn (model: []const u8) bool = null,
+    /// The only effort levels this provider sends for `model`, fixed in its
+    /// adapter's code rather than read from a model catalog, in the
+    /// provider's order; empty for a model that takes none. Null when the
+    /// provider reads them from its catalog.
+    fixed_efforts_fn: ?*const fn (model: []const u8) []const types.ReasoningEffort = null,
+
+    /// The levels `model` takes on this provider, when its adapter fixes them
+    /// in code, so they are known without waiting for a catalog.
+    pub fn fixedEfforts(self: Provider, model: []const u8) ?[]const types.ReasoningEffort {
+        const fixed = self.fixed_efforts_fn orelse return null;
+        return fixed(model);
+    }
 
     pub fn fromOpenAIOrAnthropic(self: Provider, model: []const u8) bool {
         const made = self.from_openai_or_anthropic_fn orelse return false;
