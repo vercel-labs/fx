@@ -489,7 +489,7 @@ async function waitForTtyAskExit(
 
 describe("modern MCP stdio compatibility", () => {
   test.skipIf(!tmuxAvailable())(
-    "a toolbox run of an MCP tool streams into that tool's row, with no toolbox row of its own",
+    "a toolbox run of an MCP tool updates its pending row in place without a duplicate",
     async () => {
       // The shell can ask, so it says so in every request's capabilities.
       const root = createRoot("tui-streamed-toolbox-run", MODERN_FIXTURE, {
@@ -579,7 +579,7 @@ describe("modern MCP stdio compatibility", () => {
 
       sendRest?.();
       const done = await tui.waitForText("MCP_STREAMED_RUN_DONE", 20_000);
-      expect(toolRows(done)).toEqual([expect.stringContaining(`Used ${TOOL_ROW} ×3`)]);
+      expect(toolRows(done)).toEqual([`├ Used ${TOOL_ROW} ×2`, `└ Used ${TOOL_ROW}`]);
       expect(done).not.toContain(`MCP ${TOOL_NAME}`);
       expect(done).not.toContain("Pending");
       expect(readFileSync(stderrPath, "utf8")).toBe("");

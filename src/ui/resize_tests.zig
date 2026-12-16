@@ -12917,6 +12917,56 @@ test "compact tool rows survive the handoff from streamed input to execution" {
     try expectGridContains(&h, "Reading project instructions");
 }
 
+test "a painted third tool row keeps its place from pending through execution and redraw" {
+    const alloc = std.testing.allocator;
+    for ([_]u16{ 40, 80, 155 }) |cols| {
+        var h = try Harness.init(alloc, cols, 24, 4);
+        defer h.deinit();
+        try h.shell.initViewport(&h.metrics, 1);
+        const group = types.ToolPresentationGroupId{ .turn_id = 1, .anchor_step_id = 1 };
+        const calls = [_]CompactCall{
+            .{ .tool = "read_file", .kind = .read, .args = "{\"path\":\"one.md\"}", .progress = "● Pending read one.md", .summary = "Read one.md" },
+            .{ .tool = "grep_files", .kind = .read, .args = "{\"pattern\":\"needle\"}", .progress = "● Pending search needle", .summary = "Searched needle" },
+            .{ .tool = "read_file", .kind = .read, .args = "{\"path\":\"界é.md\"}", .progress = "● Pending read 界é.md", .summary = "Read 界é.md" },
+        };
+        const ids = [_][]const u8{ "read-1", "search", "read-2" };
+        for (calls, ids) |call, call_id| {
+            const id = types.ToolLifecycleId{ .turn_id = 1, .call_id = call_id };
+            _ = try h.shell.applyToolLifecycle(alloc, .{ .provisional = .{
+                .id = id,
+                .presentation_group_id = group,
+                .tool_name = call.tool,
+                .activity_kind = call.kind,
+                .arguments_json = call.args,
+            } });
+            if (!std.mem.eql(u8, call_id, "search")) _ = try h.shell.applyToolLifecycle(alloc, .{ .progress = .{ .id = id, .text = call.progress } });
+        }
+        try std.testing.expectEqual(@as(usize, 4), try paintCompactGroup(&h, 4));
+        const third = try findRowContaining(&h, "└ Pending read 界é.md");
+        for (calls, ids) |call, call_id| {
+            const id = types.ToolLifecycleId{ .turn_id = 1, .call_id = call_id };
+            _ = try h.shell.applyToolLifecycle(alloc, .{ .authoritative_started = .{
+                .id = id,
+                .presentation_group_id = group,
+                .reconciles_provisional_call_id = null,
+                .tool_name = call.tool,
+                .activity_kind = call.kind,
+                .arguments_json = call.args,
+            } });
+            _ = try paintCompactGroup(&h, 4);
+            if (std.mem.eql(u8, call_id, "search")) try expectGridContains(&h, "├ Pending search");
+            _ = try h.shell.applyToolLifecycle(alloc, .{ .terminal = .{ .id = id, .outcome = .{ .kind = .completed, .summary = call.summary } } });
+            _ = try paintCompactGroup(&h, 4);
+            try std.testing.expectEqual(third, try findRowContaining(&h, "界é.md"));
+        }
+        try h.driveResize(64, 24, 4, true);
+        try h.driveResize(cols, 24, 4, true);
+        try expectGridContains(&h, "├ Read one.md");
+        try expectGridContains(&h, "├ Searched needle");
+        try expectGridContains(&h, "└ Read 界é.md");
+    }
+}
+
 test "compact tool rows keep the failed search beside the third and fourth matches" {
     for ([_]u16{ 40, 92, 160 }) |cols| {
         const search = CompactCall{ .tool = "grep_files", .kind = .read, .args = "{\"pattern\":\"界é\"}", .progress = "● Searching 界é", .summary = "Searched 界é" };
