@@ -2381,7 +2381,9 @@ fn fallbackCommandArtifactDir(alloc: Allocator) ![]u8 {
     const pid_text = try std.mem.print(&pid_buf, "{d}", .{currentProcessId()});
 
     const zio = io_mod.getIo();
-    var root = try std.Io.Dir.openDirAbsolute(zio, temp_root, .{});
+    // Iterable, so Linux opens a real descriptor that the parent sync takes
+    // when the user's folder is new (`io_mod.syncVerifiedDir`).
+    var root = try std.Io.Dir.openDirAbsolute(zio, temp_root, .{ .iterate = true });
     defer root.close(zio);
     var user_dir = try io_mod.openOrCreateVerifiedPrivateDirFromDir(root, user_dir_name);
     defer user_dir.close();
