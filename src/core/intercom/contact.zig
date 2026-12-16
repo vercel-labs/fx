@@ -49,11 +49,6 @@ pub const Contact = struct {
     /// computers share holds both computers' records; a reader lists only
     /// its own computer's.
     host: []const u8,
-
-    /// Whether `other` names the same process launch.
-    pub fn sameLaunch(self: Contact, other: Contact) bool {
-        return self.pid == other.pid and self.started_ms == other.started_ms and std.mem.eql(u8, self.host, other.host);
-    }
 };
 
 pub const DecodeError = error{ Invalid, Incompatible, OutOfMemory };
@@ -74,8 +69,13 @@ pub fn valid(contact: Contact) bool {
         printable(contact.title, max_title_bytes, true) and
         printable(contact.folder, max_folder_bytes, false) and std.Io.Dir.path.isAbsolutePosix(contact.folder) and
         validMode(contact.mode) and
-        printable(contact.host, max_host_bytes, false) and
+        validHost(contact.host) and
         contact.activity_ms >= 0 and contact.started_ms >= 0 and contact.pid > 0;
+}
+
+/// Whether `host` can name a record's computer.
+pub fn validHost(host: []const u8) bool {
+    return printable(host, max_host_bytes, false);
 }
 
 /// `raw` as a record's title: each control character as a space, cut at a

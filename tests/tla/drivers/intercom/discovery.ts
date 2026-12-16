@@ -545,22 +545,36 @@ async function walk(cfg: string, count: number, labPath: string, start: string[]
   return { ...(await walkCode(graph, count, labPath, kindsOf(cfg), start)), states };
 }
 
-/// The first steps of the first walk along a planted model whose bug only a
-/// few paths show: process 2 offers a chat, process 1 finds it, then cannot
-/// read its record.
+/// The first steps of the first walk along a model whose case only a few
+/// paths show. b-foreign: a process of another computer offers a chat and
+/// ends without removing it, and process 1 scans, which must keep the
+/// record. loss-is-closure: process 2 offers a chat, process 1 finds it,
+/// then cannot read its record. foreign-removed: a process of another
+/// computer offers a chat, and process 1 scans while it holds its lock.
 const startOf: Record<string, string[]> = {
+  "discovery-walk-b-foreign": [
+    { name: "Launch", proc: 3, opens: 1 },
+    { name: "Launch", proc: 1, opens: 2 },
+    { name: "Crash", proc: 3 },
+    { name: "Scan", proc: 1, bad: [] },
+  ].map((step) => JSON.stringify(step)),
   "discovery-walk-mutant-loss-is-closure": [
     { name: "Launch", proc: 2, opens: 1 },
     { name: "Launch", proc: 1, opens: 2 },
     { name: "Scan", proc: 1, bad: [] },
     { name: "Scan", proc: 1, bad: [1] },
   ].map((step) => JSON.stringify(step)),
+  "discovery-walk-mutant-foreign-removed": [
+    { name: "Launch", proc: 3, opens: 1 },
+    { name: "Launch", proc: 1, opens: 2 },
+    { name: "Scan", proc: 1, bad: [] },
+  ].map((step) => JSON.stringify(step)),
 };
 
 const labPath = await buildLab();
 let ok = true;
 for (const cfg of ["discovery-walk-b", "discovery-walk-b-off", "discovery-walk-b-foreign"]) {
-  const run = await walk(cfg, walks, labPath);
+  const run = await walk(cfg, walks, labPath, startOf[cfg]);
   console.log(`${cfg}: ${run.failed ? "FAIL" : "ok"}, ${run.states} model states, ${run.steps} steps on the real fx, ${run.covered} of ${run.totalEdges} edges; steps: ${JSON.stringify(run.tally)}`);
   if (run.failed) ok = false;
 }
@@ -574,6 +588,7 @@ if (selfCheck && ok) {
     "discovery-walk-mutant-loss-is-closure",
     "discovery-walk-mutant-off-publishes",
     "discovery-walk-mutant-foreign-listed",
+    "discovery-walk-mutant-foreign-removed",
   ]) {
     const run = await walk(cfg, walks * 4, labPath, startOf[cfg]);
     console.log(`${cfg}: ${run.failed ? "ok, the code does not follow it" : "FAIL, the code followed a model it should break"} (${run.steps} steps)`);

@@ -1732,6 +1732,9 @@ const App = struct {
         self.trace_job.cancel();
         // First too, so an MCP reload changes no host from here on; the MCP stop awaits it.
         self.mcp.cancelReload();
+        // Before any session closes, so no Intercom record outlives its chat's writer lock
+        // (`tests/tla/intercom/IntercomDiscovery.tla` Quit).
+        if (comptime host_profile.durable_sessions and !host_target.is_wasm) IntercomAppRuntime.withdrawAll(self);
         // Only real interactive sessions earn a shutdown report; failed
         // startups (no TTY, too small) reach deinit through errdefer and must
         // not write to the profile directory.
@@ -6267,6 +6270,19 @@ test "inside tmux, a report read right after a frame set fx's background is drop
     for ("\x1b[?997;1n") |byte| try app.handleThemeMonitorByte(byte);
     try std.testing.expect(monitor.takeQueryRequest(io_mod.milliTimestamp()) == null);
     try std.testing.expect(monitor.takeSettledUpdate() == null);
+}
+
+test "App.deinit withdraws every Intercom record, as a cooperative host's exit ends the app" {
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var app = App{ .alloc = std.testing.allocator };
+    const folder = try tmp.dir.openDir(std.testing.io, ".", .{});
+    app_intercom_runtime.offerForTest(&app.intercom, std.testing.allocator, folder, "c1");
+    _ = try tmp.dir.statFile(std.testing.io, "c1.json", .{});
+    app.deinit();
+    for ([_][]const u8{ "c1.json", "c1.lock" }) |name| {
+        try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(std.testing.io, name, .{}));
+    }
 }
 
 test "poll timeout stays idle 250 ms while the turn waits for the person's answer to a question" {
