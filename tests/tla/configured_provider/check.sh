@@ -166,4 +166,11 @@ ConfiguredAuth configured-auth-mutation-silent-failure FailureSaysSo
 ConfiguredAuth configured-auth-mutation-rejoin-no-run WaitingHasRun
 ConfiguredAuth configured-auth-simulate-ideal simulate -simulate num=20000 -depth 20 -seed 1
 ConfiguredAuth configured-auth-simulate-nonideal simulate -simulate num=20000 -depth 20 -seed 1
+BearerFile bearer-current-file Supported
+BearerFile bearer-design-a -
+BearerFile bearer-design-b -
+BearerFile bearer-mutant-same Changed
+BearerFile bearer-stale Fresh
+BearerFile bearer-simulate-ideal simulate -simulate num=20000 -depth 20 -seed 1
+BearerFile bearer-simulate-nonideal simulate -simulate num=20000 -depth 20 -seed 1
 VERDICTS
