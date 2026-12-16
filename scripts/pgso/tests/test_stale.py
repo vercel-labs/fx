@@ -425,7 +425,15 @@ class FakeSize:
 
 
 class RunCandidateTests(unittest.TestCase):
-    def run_candidate(self, found: stale.StaleRecords, profiled_functions: int, target: str = "aarch64-linux", generics: dict | None = None):
+    def run_candidate(
+        self,
+        found: stale.StaleRecords,
+        profiled_functions: int,
+        target: str = "aarch64-linux",
+        generics: dict | None = None,
+        link_candidate: mock.Mock | None = None,
+        verify_candidate: mock.Mock | None = None,
+    ):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         root = pathlib.Path(temp.name)
@@ -448,8 +456,8 @@ class RunCandidateTests(unittest.TestCase):
                 "probe_profile_use": self.probe,
                 "add_zero_records": mock.Mock(return_value=(len(found.unusable), [], generics or {"unique": 0, "ambiguous": 0, "unmatched": 0, "no_instrumentation": 0})),
                 "apply_profile": apply_profile,
-                "link_candidate": mock.Mock(),
-                "verify_candidate": mock.Mock(return_value=candidate),
+                "link_candidate": link_candidate or mock.Mock(),
+                "verify_candidate": verify_candidate or mock.Mock(return_value=candidate),
                 "checkout_sha": mock.Mock(return_value="a" * 40),
             }.items():
                 stack.enter_context(mock.patch.object(stale, name, value))
@@ -489,6 +497,26 @@ class RunCandidateTests(unittest.TestCase):
         self.assertEqual(generics, profile_use["renumbered_generic_records"])
         # f0 and the unmatched generic get zero counts.
         self.assertEqual(2, profile_use["zero_records"])
+
+    def test_a_check_that_fails_after_suffix_sharing_rebuilds_without_it(self) -> None:
+        candidate = types.SimpleNamespace(sha256="e" * 64, artifact=FakeSize(7.79), version_output="fx 0.0.0")
+        linked: list[bool] = []
+
+        def link(_toolchain, paths, *, enable_outliner_suffix: bool = True) -> None:
+            linked.append(enable_outliner_suffix)
+            if enable_outliner_suffix:
+                (paths.logs / "outliner-suffix.json").write_text('{"applied": true, "fallback": false}\n')
+
+        verify = mock.Mock(side_effect=[PgsoError("candidate does not run"), candidate])
+        manifest, _ = self.run_candidate(
+            records(missing_names=["f0"]), 100, link_candidate=mock.Mock(side_effect=link), verify_candidate=verify,
+        )
+        self.assertEqual([True, False], linked)
+        self.assertEqual(2, verify.call_count)
+        self.assertEqual("passed", json.loads(manifest.read_text())["status"])
+        suffix = json.loads((manifest.parent / "logs" / "outliner-suffix.json").read_text())
+        self.assertTrue(suffix["fallback"])
+        self.assertIn("candidate does not run", suffix["fallback_reason"])
 
     def test_the_manifest_is_never_eligible(self) -> None:
         manifest, apply_profile = self.run_candidate(records(missing_names=["f0"]), 100)

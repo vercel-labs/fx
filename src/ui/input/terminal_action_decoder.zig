@@ -64,6 +64,13 @@ pub const Decoder = struct {
         self.* = .{};
     }
 
+    /// Keeps the unfinished sequence, and forgets that its Esc came while an
+    /// operation ran: that operation was the closing session's, so the Esc
+    /// goes on as one pressed with nothing running.
+    pub fn forgetPendingCancel(self: *Decoder) void {
+        self.cancel_pending = false;
+    }
+
     pub fn hasPending(self: *const Decoder) bool {
         return self.stage != 0 or self.late_marker.holds();
     }
@@ -528,6 +535,21 @@ test "escape timeout emits one semantic action" {
     try std.testing.expectEqual(input_action.Action.escape, ingress.event.?.action.action);
     try std.testing.expect(ingress.event.?.action.cancel_pending);
     try std.testing.expect(!decoder.hasPending());
+}
+
+test "an Esc whose cancel is forgotten stays pending and times out as an Esc with nothing to cancel" {
+    var decoder = Decoder{};
+    _ = decoder.feed(0x1b, .{
+        .now_ms = 1,
+        .paste_active = false,
+        .cancel_pending = true,
+    });
+    decoder.forgetPendingCancel();
+    try std.testing.expect(decoder.hasPending());
+    const ingress = decoder.flush(31, 30, false);
+
+    try std.testing.expectEqual(input_action.Action.escape, ingress.event.?.action.action);
+    try std.testing.expect(!ingress.event.?.action.cancel_pending);
 }
 
 test "active paste bypasses decoding and preserves pending text ownership" {
