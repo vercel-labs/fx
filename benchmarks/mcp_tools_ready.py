@@ -124,6 +124,7 @@ def run_one(binary, server_count, fixture_path, runtime_bin, keep_trace=False, t
     root = Path(tempfile.mkdtemp(prefix="fx-mcp-ready-", dir=os.fspath(base_dir)))
     fx_home = root / "home" / ".fx"
     server = None
+    serving = None
     proc = None
     succeeded = False
     try:
@@ -155,6 +156,8 @@ def run_one(binary, server_count, fixture_path, runtime_bin, keep_trace=False, t
             }
         (fx_home / "mcp.json").write_text(json.dumps({"mcp": mcp_servers}))
 
+        # Handler threads write these; main reads them once fx has exited.
+        lock = threading.Lock()
         arrivals = []
         bodies = []
 
@@ -186,9 +189,10 @@ def run_one(binary, server_count, fixture_path, runtime_bin, keep_trace=False, t
             def do_POST(self):
                 t = time.monotonic()
                 body = self.rfile.read(int(self.headers["Content-Length"])).decode("utf-8", errors="replace")
-                idx = len(arrivals)
-                arrivals.append(t)
-                bodies.append(body)
+                with lock:
+                    idx = len(arrivals)
+                    arrivals.append(t)
+                    bodies.append(body)
                 if idx == 0:
                     events = [
                         {"type": "tool-call", "toolCallId": "call_search", "toolName": "toolbox", "input": {"search": "echo"}},
@@ -202,7 +206,8 @@ def run_one(binary, server_count, fixture_path, runtime_bin, keep_trace=False, t
                 self.reply(("".join("data: " + json.dumps(e) + "\n\n" for e in events) + "data: [DONE]\n\n").encode(), "text/event-stream")
 
         server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-        threading.Thread(target=server.serve_forever, daemon=True).start()
+        serving = threading.Thread(target=server.serve_forever, daemon=True)
+        serving.start()
         base_url = f"http://127.0.0.1:{server.server_port}"
 
         env = {k: v for k, v in os.environ.items() if not k.startswith(("FX_", "OPENAI_", "GROK_", "XAI_", "AI_GATEWAY_", "VERCEL_"))}
@@ -290,8 +295,10 @@ def run_one(binary, server_count, fixture_path, runtime_bin, keep_trace=False, t
             for pipe in (proc.stdout, proc.stderr):
                 if pipe is not None and not pipe.closed:
                     pipe.close()
-        if server is not None:
+        if serving is not None:
             server.shutdown()
+            serving.join()
+        if server is not None:
             server.server_close()
         # Wait for the detached owner for this run's fx_home (exit_grace_ms = 500ms) on every path
         # before deleting root so it cannot recreate run/ or sockets after rmtree.

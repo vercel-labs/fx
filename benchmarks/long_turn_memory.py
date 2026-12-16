@@ -8,15 +8,20 @@ Artifacts include RSS samples, stdout/stderr and the private session directory.
 import argparse
 import hashlib
 import http.server
+import importlib.util
 import json
 import os
 from pathlib import Path
 import resource
-import signal
 import subprocess
 import sys
 import threading
 import time
+
+FIRST_FRAME_SPEC = importlib.util.spec_from_file_location("first_frame", Path(__file__).with_name("first_frame.py"))
+assert FIRST_FRAME_SPEC is not None and FIRST_FRAME_SPEC.loader is not None
+first_frame = importlib.util.module_from_spec(FIRST_FRAME_SPEC)
+FIRST_FRAME_SPEC.loader.exec_module(first_frame)
 
 
 def main():
@@ -30,6 +35,16 @@ def main():
     args = parser.parse_args()
     if not sys.platform.startswith("linux"):
         parser.error("RSS measurement requires Linux /proc")
+    if args.steps < 1:
+        parser.error("--steps must be at least 1")
+    if args.bytes < 0:
+        parser.error("--bytes must not be negative")
+    if args.limit_mib < 1:
+        parser.error("--limit-mib must be at least 1")
+    if args.timeout < 1:
+        parser.error("--timeout must be at least 1 second")
+    if os.path.lexists(args.output):
+        parser.error(f"--output {args.output} already exists; name a folder that does not exist yet")
     binary = str(Path(args.binary).resolve())
     binary_sha256 = hashlib.sha256(Path(binary).read_bytes()).hexdigest()
     root = Path(args.output).resolve()
@@ -40,6 +55,8 @@ def main():
     # Background title generation would consume one fixture response and shift
     # the step accounting, so the fixture profile keeps titles off.
     (home / ".fx/settings.json").write_text(json.dumps({"provider": "gateway", "model": "openai/gpt-5.5", "max_agent_steps": 0, "session_titles": False}))
+    # Handler threads write these and the sampling loop reads them.
+    lock = threading.Lock()
     count = 0
     request_bytes = 0
 
@@ -63,12 +80,14 @@ def main():
             nonlocal count, request_bytes
             size = int(self.headers["Content-Length"])
             self.rfile.read(size)
-            request_bytes = size
-            count += 1
-            if count <= args.steps:
-                text = str(count)
+            with lock:
+                request_bytes = size
+                count += 1
+                step = count
+            if step <= args.steps:
+                text = str(step)
                 (workspace / "evidence.txt").write_text(text + " " + "x" * args.bytes + "\n")
-                call = f"read_{count}"
+                call = f"read_{step}"
                 events = [{"type": "tool-call", "toolCallId": call, "toolName": "read_file", "input": {"path": "evidence.txt"}}]
                 reason = "tool-calls"
             else:
@@ -88,22 +107,33 @@ def main():
 
     started = time.monotonic()
     samples = []
-    with (root / "stdout.json").open("w") as out, (root / "stderr.log").open("w") as err:
-        proc = subprocess.Popen([binary, "ask", "--json", "--yolo", "Read the changing evidence file until the fixture finishes."], cwd=workspace, env=env, stdout=out, stderr=err, preexec_fn=limits, start_new_session=True)
-        threading.Thread(target=server.serve_forever, daemon=True).start()
-        while proc.poll() is None:
-            try:
-                status = dict(line.split(":", 1) for line in Path(f"/proc/{proc.pid}/status").read_text().splitlines() if ":" in line)
-                rss = int(status.get("VmRSS", "0 kB").split()[0])
-                samples.append({"seconds": round(time.monotonic() - started, 3), "requests": count, "rss_kib": rss, "request_bytes": request_bytes})
-            except FileNotFoundError:
-                break
-            if time.monotonic() - started > args.timeout:
-                os.killpg(proc.pid, signal.SIGKILL)
-                break
-            time.sleep(0.1)
-        code = proc.wait()
-    server.shutdown()
+    serving = threading.Thread(target=server.serve_forever, daemon=True)
+    serving.start()
+    proc = None
+    try:
+        with (root / "stdout.json").open("w") as out, (root / "stderr.log").open("w") as err:
+            proc = subprocess.Popen([binary, "ask", "--json", "--yolo", "Read the changing evidence file until the fixture finishes."], cwd=workspace, env=env, stdout=out, stderr=err, preexec_fn=limits, start_new_session=True)
+            while proc.poll() is None:
+                try:
+                    status = dict(line.split(":", 1) for line in Path(f"/proc/{proc.pid}/status").read_text().splitlines() if ":" in line)
+                    rss = int(status.get("VmRSS", "0 kB").split()[0])
+                    with lock:
+                        samples.append({"seconds": round(time.monotonic() - started, 3), "requests": count, "rss_kib": rss, "request_bytes": request_bytes})
+                except (FileNotFoundError, ProcessLookupError):
+                    break
+                if time.monotonic() - started > args.timeout:
+                    first_frame.kill_process_group(proc)
+                    break
+                time.sleep(0.1)
+            code = proc.wait()
+    finally:
+        if proc is not None:
+            first_frame.stop_process_group(proc)
+        server.shutdown()
+        serving.join()
+        server.server_close()
+    with lock:
+        requests = count
     # What the session kept: its log and blobs, and each step's tool result.
     retained = {"session_bytes": 0, "tool_output_bytes": 0, "tool_steps": 0}
     for log in (home / ".fx/sessions/v2").glob("*/log.jsonl"):
@@ -124,13 +154,13 @@ def main():
     calls = result.get("tool_calls", [])
     expected = (
         code == 0
-        and count == args.steps + 1
+        and requests == args.steps + 1
         and result.get("final_output") == "LONG_TURN_COMPLETE"
         and len(calls) == args.steps
         and all(call.get("name") == "read_file" and call.get("status") == "success" for call in calls)
         and retained["tool_steps"] == args.steps
     )
-    report = {"binary": binary, "binary_sha256": binary_sha256, "steps_requested": args.steps, "requests": count, "code": code, "completed": expected, "elapsed_seconds": round(time.monotonic() - started, 3), "peak_rss_kib": max((s["rss_kib"] for s in samples), default=0), "limit_mib": args.limit_mib, "retained": retained, "samples": samples}
+    report = {"binary": binary, "binary_sha256": binary_sha256, "steps_requested": args.steps, "requests": requests, "code": code, "completed": expected, "elapsed_seconds": round(time.monotonic() - started, 3), "peak_rss_kib": max((s["rss_kib"] for s in samples), default=0), "limit_mib": args.limit_mib, "retained": retained, "samples": samples}
     (root / "measurements.json").write_text(json.dumps(report, indent=2))
     print(json.dumps({k: v for k, v in report.items() if k != "samples"}, indent=2))
     return 0 if expected else 1

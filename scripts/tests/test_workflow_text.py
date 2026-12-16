@@ -11,12 +11,15 @@ from scripts.tests.workflow_text import (
     comment_out,
     first_code_line,
     has_line,
+    key_value,
     permissions_entries,
     read_workflow,
     run_script,
     step_index,
+    top_level_block,
     trigger_blocks,
     workflow_files,
+    workflow_job,
     workflow_jobs,
     workflow_step,
 )
@@ -171,6 +174,16 @@ class WorkflowJobsTests(unittest.TestCase):
         self.assertEqual("  # b:#note\n", workflow_jobs(workflow)["a"][-len("  # b:#note\n") :])
 
 
+class WorkflowJobTests(unittest.TestCase):
+    def test_a_job_ends_at_a_header_with_a_comment_after_a_tab(self) -> None:
+        # The deep review of #6760: workflow_jobs split job b at `  b:\t#`,
+        # but workflow_job read b's lines as part of job a.
+        for header in ("  b:\t# second", "  b:\t", "env:\t# e"):
+            with self.subTest(header=header):
+                workflow = f"on: push\njobs:\n  a:\n    runs-on: x\n{header}\n    runs-on: y\n"
+                self.assertEqual("    runs-on: x\n", workflow_job(workflow, "a"))
+
+
 class TriggerBlocksTests(unittest.TestCase):
     def test_each_trigger_maps_to_the_lines_below_its_header(self) -> None:
         workflow = (
@@ -187,6 +200,81 @@ class TriggerBlocksTests(unittest.TestCase):
         for on in ("on: push\n", "on:\n  push:\n  push:\n", "on:\n    push:\n", "on:\n  push: [main]\n", "on:\n  push:{}\n"):
             with self.subTest(on=on), self.assertRaises(AssertionError):
                 trigger_blocks(on + "jobs:\n")
+
+    def test_a_setting_under_an_empty_trigger_raises(self) -> None:
+        # The deep review of #6524: YAML refuses a block under `{}`, but the
+        # setting read as part of the trigger.
+        for on in ("on:\n  workflow_dispatch: {}\n    inputs:\n", "on:\n  workflow_dispatch: {} # none\n      inputs: x\n"):
+            with self.subTest(on=on), self.assertRaisesRegex(AssertionError, "under 'workflow_dispatch: {}'"):
+                trigger_blocks(on + "jobs:\n")
+        self.assertEqual({"workflow_dispatch": "    # inputs:\n"}, trigger_blocks("on:\n  workflow_dispatch: {}\n    # inputs:\njobs:\n"))
+
+
+class TopLevelBlockTests(unittest.TestCase):
+    def test_a_header_may_end_in_a_comment_after_a_space_or_a_tab(self) -> None:
+        for header in ("concurrency:", "concurrency: ", "concurrency: # one", "concurrency:\t# one"):
+            with self.subTest(header=header):
+                self.assertEqual("  group: g\n", top_level_block(f"{header}\n  group: g\njobs:\n", "concurrency"))
+
+    def test_a_block_ends_at_a_header_with_a_comment_after_a_tab(self) -> None:
+        # The deep review of #6760: header_line read `env:\t# e` as a
+        # header, but the block above it ran on and took `env:`'s lines.
+        for header in ("env:\t# e", "env:\t", "env: # e"):
+            with self.subTest(header=header):
+                workflow = f"concurrency:\n  group: g\n{header}\n  group: decoy\njobs:\n"
+                self.assertEqual("  group: g\n", top_level_block(workflow, "concurrency"))
+
+    def test_a_one_line_value_opens_no_block(self) -> None:
+        # The deep review of #6524: YAML refuses a block under a one-line
+        # value, but `concurrency: my-group` opened one.
+        for header in ("concurrency: my-group", "concurrency: {}", "concurrency:#one"):
+            with self.subTest(header=header), self.assertRaisesRegex(AssertionError, "no top-level 'concurrency'"):
+                top_level_block(f"{header}\n  group: g\njobs:\n", "concurrency")
+
+
+class KeyValueTests(unittest.TestCase):
+    def test_it_reads_the_one_line_value_at_the_indent(self) -> None:
+        job = "    runs-on: x\n    name: Build # shown\n    steps:\n      - name: Step\n        name: deeper\n"
+        self.assertEqual("Build", key_value(job, "    ", "name"))
+        self.assertEqual("a#b", key_value("    name: a#b\n", "    ", "name"))
+        self.assertEqual("Build", key_value("    name:\tBuild\t#\ttab\n", "    ", "name"))
+        self.assertIsNone(key_value("    runs-on: x\n      name: deeper\n", "    ", "name"))
+
+    def test_an_empty_or_comment_value_is_empty(self) -> None:
+        # YAML reads each of these as no value, so none reads the next line.
+        for line in ("    name:", "    name: ", "    name:   ", "    name: # shown", "    name:\t#"):
+            with self.subTest(line=line):
+                self.assertEqual("", key_value(f"{line}\n    needs: [a]\n", "    ", "name"))
+
+    def test_a_hash_inside_a_quoted_value_is_no_comment(self) -> None:
+        # The deep review of #6760: `name: "Build #1"` read as `"Build`.
+        for line, value in (
+            ('    name: "Build #1"', '"Build #1"'),
+            ('    name: "Build #1" # shown', '"Build #1"'),
+            ("    name: 'Build #1'\t# shown", "'Build #1'"),
+            ("    name: 'it''s #1'", "'it''s #1'"),
+            ('    name: "a \\" #b"', '"a \\" #b"'),
+        ):
+            with self.subTest(line=line):
+                self.assertEqual(value, key_value(f"{line}\n", "    ", "name"))
+
+    def test_a_hash_after_a_space_ends_a_plain_value_even_inside_quotes(self) -> None:
+        # YAML ends a plain value at ` #`, so a quote inside it does not
+        # keep the comment in. read_workflow reads the same value.
+        line = "    name: ${{ inputs.fast && 'Check #1' || 'Build' }}\n"
+        self.assertEqual("${{ inputs.fast && 'Check", key_value(line, "    ", "name"))
+        self.assertEqual("${{ inputs.fast && 'Check", read_workflow(line.strip())["name"])
+
+    def test_a_key_yaml_reads_otherwise_raises(self) -> None:
+        for text, message in (
+            ("    name:#note\n", "not a whole name: line"),
+            ("    name: a\n    name: b\n", "a second name: key"),
+            ('    name: "Build #1\n', "an unclosed quote"),
+            ("    name: 'Build' b\n", "text after a quoted name: line"),
+            ('    name: "Build"#1\n', "text after a quoted name: line"),
+        ):
+            with self.subTest(text=text), self.assertRaisesRegex(AssertionError, message):
+                key_value(text, "    ", "name")
 
 
 class PermissionsEntriesTests(unittest.TestCase):
@@ -261,6 +349,14 @@ class WorkflowStepTests(unittest.TestCase):
         real = workflow + self.STEP
         self.assertEqual(len(workflow), step_index(real, self.STEP))
 
+    def test_a_step_ends_at_a_line_with_a_comment_after_a_tab(self) -> None:
+        # The deep review of #6760: a step ran on past a next step, job, or
+        # top-level key whose `-` or colon a tab and a comment followed.
+        for after in ("      -\t# next\n        run: other\n", "  b:\t# job\n    runs-on: y\n", "env:\t# e\n  A: 1\n"):
+            with self.subTest(after=after):
+                workflow = f"    steps:\n{self.STEP}        run: make\n{after}"
+                self.assertEqual("        run: make\n", workflow_step(workflow, self.STEP))
+
 
 class RunScriptTests(unittest.TestCase):
     def test_it_reads_the_block_under_the_whole_run_line(self) -> None:
@@ -303,6 +399,15 @@ class RunScriptTests(unittest.TestCase):
         step = "        run: |\n          echo one\n         echo two\n"
         with self.assertRaisesRegex(ValueError, "left of the run block's indent"):
             run_script(step, "        ")
+
+    def test_a_tab_in_the_indent_is_refused(self) -> None:
+        # The deep review of #6524: a tab-indented line ended the block, so
+        # its later lines dropped out of the script unseen.
+        for line in ("\techo two", "        \techo two", "  \t      echo two"):
+            with self.subTest(line=line), self.assertRaisesRegex(AssertionError, "a tab in the indent"):
+                run_script(f"        run: |\n          echo one\n{line}\n", "        ")
+        # A tab past the block's indent is part of the script, as in YAML.
+        self.assertEqual("echo one\n\techo two", run_script("        run: |\n          echo one\n          \techo two\n", "        "))
 
 
 class FirstCodeLineTests(unittest.TestCase):

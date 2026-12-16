@@ -32,6 +32,7 @@ pub fn provider(context: *Context) stream_provider.Provider {
         .project_replay_fn = gemini_interactions_protocol.project_replay,
         .binds_reasoning_fn = vercel_model_policy.bindsReasoningAnyForm,
         .from_openai_or_anthropic_fn = vercel_model_policy.fromOpenAIOrAnthropic,
+        .fixed_efforts_fn = google_gemini.fixedEfforts,
     };
 }
 
@@ -173,6 +174,61 @@ test "host Google replies bind their reasoning as native Google replies do" {
     }
     try std.testing.expect(adapter.bindsReasoning("claude-opus-4-6"));
     try std.testing.expect(!adapter.bindsReasoning("gemini-4-hydrogen"));
+}
+
+test "host Google fixes the same thinking levels as native Google, with no catalog" {
+    var fake = FakeTransport{ .responses = &.{} };
+    defer fake.deinit();
+    var context = Context{ .transport = fake.transport() };
+    const adapter = provider(&context);
+    for ([_][]const u8{ "gemini-4-hydrogen", "gemini-4-carbon", "gemini-3.5-flash-lite", "gemini-flash-lite-latest", "gemini-3.8-flash", "google/gemini-4-hydrogen", "grok-4.20" }) |model| {
+        errdefer std.debug.print("failed case: {s}\n", .{model});
+        const native = google_gemini.agent_stream_provider.fixedEfforts(model).?;
+        const host = adapter.fixedEfforts(model) orelse return error.TestHostGoogleLevelsUnfixed;
+        try std.testing.expectEqual(native.len, host.len);
+        for (native.slice(), host.slice()) |want, got| try std.testing.expectEqualStrings(want.label(), got.label());
+    }
+}
+
+test "a Fast Talker steer on a libfx Google connection takes the model's own levels before and after the catalog answers" {
+    const fast_talker = @import("../core/config/fast_talker.zig");
+    const talker = @import("../core/talker/talker.zig");
+    var fake = FakeTransport{ .responses = &.{} };
+    defer fake.deinit();
+    var context = Context{ .transport = fake.transport() };
+    const connection: talker.Connection = .{
+        .provider = provider(&context),
+        .provider_id = .google,
+        .credential = .host_managed,
+    };
+    const fetched = try model_catalog_provider.fetch(std.testing.allocator, .{ .access = .host_managed, .endpoint = "", .view = .picker });
+    var catalog = fetched.catalog;
+    defer model_catalog.freeModelCatalog(std.testing.allocator, &catalog);
+
+    const Case = struct { settings: []const u8, model: []const u8, effort: ?[]const u8, warning: fast_talker.Warning = .none };
+    const cases = [_]Case{
+        .{ .settings = "{}", .model = "gemini-4-hydrogen", .effort = "low" },
+        .{ .settings = "{\"google\":{\"model\":\"gemini-3.5-flash-lite\"}}", .model = "gemini-3.5-flash-lite", .effort = "minimal" },
+        .{ .settings = "{\"google\":{\"effort\":\"minimal\"}}", .model = "gemini-4-hydrogen", .effort = "low", .warning = .unsupported_effort },
+        .{ .settings = "{\"google\":{\"model\":\"gemini-3.8-flash\",\"effort\":\"low\"}}", .model = "gemini-3.8-flash", .effort = null, .warning = .unsupported_effort },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("failed case: {s}\n", .{case.settings});
+        var parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, case.settings, .{});
+        defer parsed.deinit();
+        var settings = try fast_talker.parse(std.testing.allocator, parsed.value);
+        defer settings.deinit(std.testing.allocator);
+        for ([_]talker.Catalog{ .{}, .{ .entries = catalog.items } }) |known| {
+            const route = talker.routeFor(&settings, connection, "gemini-4-hydrogen", known);
+            try std.testing.expect(route == .ready);
+            try std.testing.expectEqualStrings(case.model, route.ready.model);
+            if (case.effort) |name| {
+                const effort = route.ready.effort orelse return error.TestSteerSentNoLevel;
+                try std.testing.expectEqualStrings(name, effort.label());
+            } else try std.testing.expectEqual(null, route.ready.effort);
+            try std.testing.expectEqual(case.warning, route.ready.warning);
+        }
+    }
 }
 
 test "host Google stream sends the CLI's request to /v1beta/interactions without credentials and parses the reply" {

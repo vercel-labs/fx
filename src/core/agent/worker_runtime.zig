@@ -330,6 +330,9 @@ pub const SteeringBoundaryKind = enum {
     model,
     cancelled,
     finalizing,
+    /// The turn can take no steering here, such as on its last step: a cancel steering asked for is spent, and the
+    /// prompt that asked for it stays queued for the next turn.
+    release,
 };
 
 const SteeringDelivery = types.SteeringDelivery;
@@ -2968,8 +2971,17 @@ pub const WorkerRuntime = struct {
         if (!self.worker_processing or self.active_turn_id != turn_id or self.exit_queue_closed) {
             return if (kind == .cancelled and cancel_requested) .interrupt else .none;
         }
+        // A cancel steering asked for, such as the one the tools phase's end asks for as a reply finishes, is spent
+        // at the boundary that settles what it asked for, as libfx's `releaseSteeringInterrupt` does. Any other
+        // cancel, such as the person's, ends the turn.
+        const steering_cancel = cancel_requested and
+            (self.steering_cancel_turn_id == turn_id or self.handed_off_turn_id == turn_id);
 
         switch (kind) {
+            .release => {
+                if (steering_cancel) self.spendSteeringCancelLocked();
+                return .none;
+            },
             // A switch that holds this worker counts its queued prompts later, so none goes into the running turn.
             .cancelled => {
                 if (!cancel_requested) return .none;
@@ -2981,11 +2993,6 @@ pub const WorkerRuntime = struct {
             },
             .model, .finalizing => {
                 if (self.switchHeldLocked()) return .none;
-                // A cancel steering asked for, such as the one the tools phase's end asks for as a reply finishes,
-                // is spent here with what it asked for, as libfx's `releaseSteeringInterrupt` does. Any other
-                // cancel, such as the person's, ends the turn.
-                const steering_cancel = cancel_requested and
-                    (self.steering_cancel_turn_id == turn_id or self.handed_off_turn_id == turn_id);
                 if (cancel_requested and !steering_cancel) return .none;
                 for (self.queued_prompts.items) |prompt| {
                     if (prompt.delivery.activeTurnId() == turn_id and !sameTurnSteeringEligible(prompt)) {
@@ -8019,6 +8026,8 @@ pub fn dupeToolLifecycleEvent(
             else
                 null;
             errdefer if (cancelled_summary) |value| alloc.free(value);
+            const hint = try alloc.dupe(u8, started.mcp_server_hint);
+            errdefer alloc.free(hint);
             break :blk .{ .authoritative_started = .{
                 .id = .{ .turn_id = started.id.turn_id, .call_id = call_id },
                 .presentation_group_id = started.presentation_group_id,
@@ -8029,6 +8038,8 @@ pub fn dupeToolLifecycleEvent(
                 .argument_integrity = started.argument_integrity,
                 .own_arguments_json = own_arguments_json,
                 .place_after_current_transcript = started.place_after_current_transcript,
+                .toolbox_entry = started.toolbox_entry,
+                .mcp_server_hint = hint,
                 .mcp_tool = try dupeMcpToolName(alloc, started.mcp_tool),
                 .command_placement = started.command_placement,
                 .cancelled_summary = cancelled_summary,
@@ -8101,6 +8112,7 @@ pub fn freeToolLifecycleEvent(
                 alloc.free(@constCast(arguments_json));
             }
             if (started.own_arguments_json) |own| alloc.free(@constCast(own));
+            alloc.free(started.mcp_server_hint);
             if (started.cancelled_summary) |summary| alloc.free(@constCast(summary));
             freeMcpToolName(alloc, started.mcp_tool);
         },
@@ -8175,6 +8187,24 @@ test "a copied terminal event keeps the views of its images, and a failed copy f
             freeToolLifecycleEvent(a, try dupeToolLifecycleEvent(a, value));
         }
     }.run, .{event});
+}
+
+test "a copied toolbox start keeps its display kind and owns its server hint" {
+    const alloc = std.testing.allocator;
+    var hint = "slack".*;
+    const event: types.ToolLifecycleEvent = .{ .authoritative_started = .{
+        .id = .{ .turn_id = 1, .call_id = "lookup" },
+        .reconciles_provisional_call_id = null,
+        .tool_name = "toolbox",
+        .activity_kind = .read,
+        .toolbox_entry = .tool,
+        .mcp_server_hint = &hint,
+    } };
+    const copy = try dupeToolLifecycleEvent(alloc, event);
+    defer freeToolLifecycleEvent(alloc, copy);
+    hint[0] = 'x';
+    try std.testing.expectEqual(@as(?types.ToolboxEntryKind, .tool), copy.authoritative_started.toolbox_entry);
+    try std.testing.expectEqualStrings("slack", copy.authoritative_started.mcp_server_hint);
 }
 
 test "a copied start event keeps the MCP tool core named for the call" {
@@ -9576,6 +9606,49 @@ test "the person's cancel after a steer's own still ends the turn at a boundary 
         try std.testing.expect(runtime.turnEndsByExplicitCancel(41));
         try std.testing.expectEqual(@as(usize, 1), runtime.queuedPromptCount());
     }
+}
+
+// From #6580's deep review (FXC-4793): on a turn's last step nothing settled the cancel the tools phase's end asked
+// for, so it stopped the finished reply's Stop hooks and turned the reply into a failure or an interruption.
+test "a release after the tools phase ended spends the cancel it asked for and keeps the prompt queued" {
+    const alloc = std.testing.allocator;
+    for ([_]bool{ false, true }) |image| {
+        errdefer std.debug.print("image: {}\n", .{image});
+        var runtime = WorkerRuntime{};
+        defer runtime.deinit(alloc);
+        runtime.worker_processing = true;
+        runtime.active_turn_id = 41;
+        try runtime.pushEvent(alloc, .{ .turn_phase_update = .{ .turn_id = 41, .step_id = 7, .phase = .running } });
+        const prompt = if (image)
+            try makeImagePrompt(alloc, "look at this screenshot", "model")
+        else
+            try makePrompt(alloc, "steer on the last step", "model");
+        try runtime.admitInteractivePrompt(alloc, prompt);
+        try runtime.pushEvent(alloc, .{ .turn_phase_update = .{ .turn_id = 41, .step_id = 7, .phase = .working } });
+        try std.testing.expect(runtime.isCancelRequested());
+
+        try std.testing.expectEqual(SteeringBoundaryResult.none, try runtime.takeSteeringBoundary(alloc, 41, .release));
+        try std.testing.expect(!runtime.isCancelRequested());
+        try std.testing.expect(!runtime.turnEndsByExplicitCancel(41));
+        try std.testing.expectEqual(@as(usize, 1), runtime.queuedPromptCount());
+    }
+}
+
+test "a release keeps the person's cancel" {
+    const alloc = std.testing.allocator;
+    var runtime = WorkerRuntime{};
+    defer runtime.deinit(alloc);
+    runtime.worker_processing = true;
+    runtime.active_turn_id = 41;
+    try runtime.pushEvent(alloc, .{ .turn_phase_update = .{ .turn_id = 41, .step_id = 7, .phase = .running } });
+    try runtime.admitInteractivePrompt(alloc, try makePrompt(alloc, "steer, then Escape", "model"));
+    try runtime.pushEvent(alloc, .{ .turn_phase_update = .{ .turn_id = 41, .step_id = 7, .phase = .working } });
+    runtime.requestInteractiveCancel(.ask);
+
+    try std.testing.expectEqual(SteeringBoundaryResult.none, try runtime.takeSteeringBoundary(alloc, 41, .release));
+    try std.testing.expect(runtime.isCancelRequested());
+    try std.testing.expect(runtime.turnEndsByExplicitCancel(41));
+    try std.testing.expectEqual(@as(usize, 1), runtime.queuedPromptCount());
 }
 
 test "steering that waited for a step's tools leaves a turn that a session switch holds going once the tools phase ends" {

@@ -42,6 +42,8 @@
 (*   view-only         the child's own screen cannot act     OwnScreenActable*)
 (*   lend-under-picker  a view lends the card under the picker it opened    *)
 (*                                                        CardYieldsToPicker *)
+(*   lend-under-own   a view lends the card under its own prompt, such as   *)
+(*                    the sign-in that a card's Sign in opens   OneAtATime  *)
 (*   stale-pick       a continue keeps its pick, so a later request uses it  *)
 (*                                                          OnceForTheWait *)
 (*   own-model-keeps-pick  the child's own model does not beat an older pick  *)
@@ -131,7 +133,14 @@
 (*                (:1574-1605) in one pass of src/main.zig:3495-3503        *)
 (*   SwitchScreen `attach` returns a lent prompt (:2504-2508)               *)
 (*   OwnPrompt    a view's own prompt returns the lent one                  *)
-(*                (app_worker_runtime.zig:1410-1414)                        *)
+(*                (app_worker_runtime.zig:1410-1414). The sign-in that a    *)
+(*                card's Sign in or a subagent's expired login opens is one  *)
+(*                too: `viewSignInHoldsItem` in `lendPrompt` and            *)
+(*                `viewKeepsWaitCard` (app_agents_runtime.zig). A sign-in    *)
+(*                main opens for itself is not: a card covers it, so the     *)
+(*                model leaves it out. Only a sign-in that opened is one    *)
+(*                (`App.beginRecoverySignIn`), and it shows over a turn on  *)
+(*                screen (`signInPickerShowsDuringTurn`), as a prompt does  *)
 (*   Stop, Close  `stopSet` returns a lent prompt, then cancels (:2253-2260)*)
 (*   End, Deadline the child ends its wait by itself; `settleLentQuestion`  *)
 (*                clears the lent copy a pass later; an MCP deadline does   *)
@@ -167,7 +176,7 @@ ASSUME Design \in {"a", "b", "current"}
 ASSUME Mutant \in {"none", "no-wait-card", "footer-blind", "picker-to-screen",
                    "own-model-keeps-pick", "no-settle", "lend-under-alt", "two-shown", "cross-tree",
                    "note-content", "main-answers", "view-only", "row-as-wait",
-                   "lend-under-picker", "stale-pick", "lend-under-hook",
+                   "lend-under-picker", "lend-under-own", "stale-pick", "lend-under-hook",
                    "lend-beside-hook", "check-outlives-close"}
 ASSUME MaxClock \in Nat
 ASSUME Hazards \in {"none", "all"}
@@ -260,7 +269,7 @@ Second(v) ==
   IF Mutant = "two-shown" /\ {j \in KidsOf(v) : Lendable(j) /\ j \notin shown[v]} # {}
   THEN {OtherKid(v)} ELSE {}
 CanLend(v) ==
-  (alt = "none" \/ Mutant = "lend-under-alt") /\ ~own_prompt[v] /\
+  (alt = "none" \/ Mutant = "lend-under-alt") /\ (~own_prompt[v] \/ Mutant = "lend-under-own") /\
   (picker[v] = "none" \/ Mutant = "lend-under-picker") /\
   ~HeldIn(v) /\ LendTarget(v) # "none"
 LentAfter(v) ==

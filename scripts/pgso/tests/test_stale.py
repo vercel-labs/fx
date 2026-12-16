@@ -16,7 +16,7 @@ from unittest import mock
 from scripts.pgso import pipeline, stale
 from scripts.pgso.model import PgsoError
 from scripts.tests.imported_helpers import covered, imported_helpers, scripts_run_by
-from scripts.tests.workflow_text import has_line, permissions_entries, trigger_blocks, workflow_jobs
+from scripts.tests.workflow_text import has_line, key_value, permissions_entries, trigger_blocks, workflow_jobs
 
 PGSO = pathlib.Path(__file__).resolve().parents[1]
 
@@ -425,7 +425,15 @@ class FakeSize:
 
 
 class RunCandidateTests(unittest.TestCase):
-    def run_candidate(self, found: stale.StaleRecords, profiled_functions: int, target: str = "aarch64-linux", generics: dict | None = None):
+    def run_candidate(
+        self,
+        found: stale.StaleRecords,
+        profiled_functions: int,
+        target: str = "aarch64-linux",
+        generics: dict | None = None,
+        link_candidate: mock.Mock | None = None,
+        verify_candidate: mock.Mock | None = None,
+    ):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         root = pathlib.Path(temp.name)
@@ -448,8 +456,8 @@ class RunCandidateTests(unittest.TestCase):
                 "probe_profile_use": self.probe,
                 "add_zero_records": mock.Mock(return_value=(len(found.unusable), [], generics or {"unique": 0, "ambiguous": 0, "unmatched": 0, "no_instrumentation": 0})),
                 "apply_profile": apply_profile,
-                "link_candidate": mock.Mock(),
-                "verify_candidate": mock.Mock(return_value=candidate),
+                "link_candidate": link_candidate or mock.Mock(),
+                "verify_candidate": verify_candidate or mock.Mock(return_value=candidate),
                 "checkout_sha": mock.Mock(return_value="a" * 40),
             }.items():
                 stack.enter_context(mock.patch.object(stale, name, value))
@@ -489,6 +497,26 @@ class RunCandidateTests(unittest.TestCase):
         self.assertEqual(generics, profile_use["renumbered_generic_records"])
         # f0 and the unmatched generic get zero counts.
         self.assertEqual(2, profile_use["zero_records"])
+
+    def test_a_check_that_fails_after_suffix_sharing_rebuilds_without_it(self) -> None:
+        candidate = types.SimpleNamespace(sha256="e" * 64, artifact=FakeSize(7.79), version_output="fx 0.0.0")
+        linked: list[bool] = []
+
+        def link(_toolchain, paths, *, enable_outliner_suffix: bool = True) -> None:
+            linked.append(enable_outliner_suffix)
+            if enable_outliner_suffix:
+                (paths.logs / "outliner-suffix.json").write_text('{"applied": true, "fallback": false}\n')
+
+        verify = mock.Mock(side_effect=[PgsoError("candidate does not run"), candidate])
+        manifest, _ = self.run_candidate(
+            records(missing_names=["f0"]), 100, link_candidate=mock.Mock(side_effect=link), verify_candidate=verify,
+        )
+        self.assertEqual([True, False], linked)
+        self.assertEqual(2, verify.call_count)
+        self.assertEqual("passed", json.loads(manifest.read_text())["status"])
+        suffix = json.loads((manifest.parent / "logs" / "outliner-suffix.json").read_text())
+        self.assertTrue(suffix["fallback"])
+        self.assertIn("candidate does not run", suffix["fallback_reason"])
 
     def test_the_manifest_is_never_eligible(self) -> None:
         manifest, apply_profile = self.run_candidate(records(missing_names=["f0"]), 100)
@@ -870,15 +898,16 @@ def caller_job(nightly: str, workflow: str) -> str | None:
 
 def job_name(workflow: str, job: str) -> str:
     """The `name:` of job `job` in `workflow`'s jobs: block, read from the
-    job's own lines. A comment after whitespace is not part of the name, and
-    `name: # shown`, which YAML reads as no name, raises."""
+    job's own lines with key_value. A comment after whitespace is not part of
+    the name, and `name: # shown` or `name: `, which YAML reads as no name,
+    raises."""
     jobs = workflow_jobs(workflow)
     if job not in jobs:
         raise AssertionError(f"the workflow has no {job} job")
-    name = re.search(r"(?m)^    name:[ \t]+([^ \t#].*?)(?:[ \t]+#.*)?[ \t]*$", jobs[job])
-    if name is None:
+    name = key_value(jobs[job], "    ", "name")
+    if not name:
         raise AssertionError(f"the {job} job has no name")
-    return name.group(1)
+    return name
 
 
 class NightlyNameTests(unittest.TestCase):
@@ -913,9 +942,13 @@ class NightlyNameTests(unittest.TestCase):
             job_name("env:\n  aggregate:\n    name: Aggregate\njobs:\n  a:\n    runs-on: x\n", "aggregate")
         # The deep review of #6384: YAML reads `name: # shown` as an empty
         # name, but `# shown` read as the name.
-        for empty in ("    name: # shown\n", "    name:\t#\n", "    name:\n"):
+        # The deep review of #6524: after `name: ` with a space, the next line
+        # read as the name.
+        for empty in ("    name: # shown\n", "    name:\t#\n", "    name:\n", "    name: \n", "    name:   \n"):
             with self.subTest(empty=empty), self.assertRaisesRegex(AssertionError, "the aggregate job has no name"):
                 job_name(f"jobs:\n  aggregate:\n{empty}    needs: [a]\n", "aggregate")
+        with self.assertRaisesRegex(AssertionError, "the aggregate job has no name"):
+            job_name("jobs:\n  aggregate:\n    name:   \n", "aggregate")
         self.assertEqual("Aggregate", job_name("jobs:\n  aggregate:\n    name:   Aggregate\n", "aggregate"))
 
     def test_the_job_name_reader_reads_only_the_jobs_own_lines(self) -> None:
