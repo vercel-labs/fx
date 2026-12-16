@@ -730,6 +730,8 @@ pub const StateSnapshot = struct {
     /// The pending request is a command's `fx mcp call`, which the person
     /// answers whether or not a turn runs (`requestPermissionAnyTime`).
     pending_permission_any_time: bool = false,
+    /// What the running turn waits for, such as a sign-in refresh, or null.
+    turn_wait: ?wait.Wait = null,
 
     pub fn deinit(self: StateSnapshot, alloc: std.mem.Allocator) void {
         if (self.pending_permission_request) |request| {
@@ -4166,7 +4168,7 @@ pub const WorkerRuntime = struct {
                 else
                     .none,
                 .turn_finished => |finished| if (finished.turn_id == self.active_turn_id) .clear else .none,
-                .provisional, .progress => .none,
+                .provisional, .progress, .command_status => .none,
             },
             else => .none,
         };
@@ -4366,6 +4368,7 @@ pub const WorkerRuntime = struct {
                 null,
             .pending_permission_any_time = self.permissionRequestAwaitingDecisionLocked() and
                 self.pending_permission_any_time,
+            .turn_wait = self.turn_wait.current(),
         };
     }
 
@@ -8001,6 +8004,8 @@ pub fn dupeToolLifecycleEvent(
                 .activity_kind = started.activity_kind,
                 .arguments_json = arguments_json,
                 .mcp_tool = try dupeMcpToolName(alloc, started.mcp_tool),
+                .provider_executed = started.provider_executed,
+                .step_order = started.step_order,
                 .cancelled_summary = cancelled_summary,
             } };
         },
@@ -8045,6 +8050,7 @@ pub fn dupeToolLifecycleEvent(
                 .mcp_server_hint = hint,
                 .mcp_tool = try dupeMcpToolName(alloc, started.mcp_tool),
                 .command_placement = started.command_placement,
+                .step_order = started.step_order,
                 .cancelled_summary = cancelled_summary,
             } };
         },
@@ -8054,6 +8060,15 @@ pub fn dupeToolLifecycleEvent(
             const text = try alloc.dupe(u8, progress.text);
             break :blk .{ .progress = .{
                 .id = .{ .turn_id = progress.id.turn_id, .call_id = call_id },
+                .text = text,
+            } };
+        },
+        .command_status => |status| blk: {
+            const call_id = try alloc.dupe(u8, status.id.call_id);
+            errdefer alloc.free(call_id);
+            const text = try alloc.dupe(u8, status.text);
+            break :blk .{ .command_status = .{
+                .id = .{ .turn_id = status.id.turn_id, .call_id = call_id },
                 .text = text,
             } };
         },
@@ -8122,6 +8137,10 @@ pub fn freeToolLifecycleEvent(
         .progress => |progress| {
             alloc.free(@constCast(progress.id.call_id));
             alloc.free(@constCast(progress.text));
+        },
+        .command_status => |status| {
+            alloc.free(@constCast(status.id.call_id));
+            alloc.free(@constCast(status.text));
         },
         .terminal => |terminal| {
             alloc.free(@constCast(terminal.id.call_id));

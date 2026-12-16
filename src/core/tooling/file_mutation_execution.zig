@@ -595,7 +595,7 @@ test "file executor kinds semantic failures preflight and missing authority deni
     };
     const mutation_input: file_mutation_contract.FileMutationInput = .{ .edit = .{
         .path = try call_alloc.dupe(u8, "strategy.ts"),
-        .old_string = try call_alloc.dupe(u8, "  trajectory?: Trajectory;\n}"),
+        .target = .{ .old_string = try call_alloc.dupe(u8, "  trajectory?: Trajectory;\n}") },
         .new_string = try call_alloc.dupe(u8, "}"),
     } };
     var allow_rules = [_]types.PermissionRule{.{
@@ -646,6 +646,87 @@ test "file executor kinds semantic failures preflight and missing authority deni
     });
     try std.testing.expectEqual(tool_contracts.ToolExecutionStatus.failure, no_authority.status);
     try std.testing.expectEqual(tool_contracts.ToolFailureKind.denied, no_authority.failure_kind);
+}
+
+test "lazy file mutation execution verifies edit_range on commit and rejects stale range without writing" {
+    const edit_range_mod = @import("edit_range.zig");
+    const io_mod = @import("../shared/io.zig");
+    const permissions = @import("../permissions/permissions.zig");
+
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace);
+    const initial = "a();\na();\n";
+    try tmp.dir.writeFile(io_mod.getIo(), .{ .sub_path = "workspace/lazy.rs", .data = initial });
+    const canonical = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace/lazy.rs");
+    defer alloc.free(canonical);
+
+    var initial_hash: edit_range_mod.Digest = undefined;
+    std.crypto.hash.sha2.Sha256.hash(initial, &initial_hash, .{});
+    const token = edit_range_mod.create(canonical, initial_hash, 2, 1).?;
+    var token_buf: [edit_range_mod.max_token_bytes]u8 = undefined;
+    const token_text = edit_range_mod.format(token, &token_buf);
+
+    var allow_rules = [_]types.PermissionRule{.{
+        .permission = @constCast("edit"),
+        .pattern = @constCast("**"),
+        .action = .allow,
+    }};
+
+    const Case = struct {
+        id: []const u8,
+        new_string: []const u8,
+        want_status: tool_contracts.ToolExecutionStatus,
+        want_failure_kind: ?tool_contracts.ToolFailureKind = null,
+        want_output_substr: ?[]const u8 = null,
+    };
+    for ([_]Case{
+        .{ .id = "lazy-ok", .new_string = "b();", .want_status = .success },
+        .{ .id = "lazy-stale", .new_string = "c();", .want_status = .failure, .want_failure_kind = .preflight, .want_output_substr = "edit_range does not match" },
+    }) |case| {
+        var call_arena = std.heap.ArenaAllocator.init(alloc);
+        defer call_arena.deinit();
+        var result_arena = std.heap.ArenaAllocator.init(alloc);
+        defer result_arena.deinit();
+        const call_alloc = call_arena.allocator();
+        const result_alloc = result_arena.allocator();
+        const args = try fmt_rt.allocPrint(call_alloc, "{{\"path\":\"lazy.rs\",\"edit_range\":\"{s}\",\"new_string\":\"{s}\"}}", .{ token_text, case.new_string });
+        const mutation_input: file_mutation_contract.FileMutationInput = .{ .edit = .{
+            .path = try call_alloc.dupe(u8, "lazy.rs"),
+            .target = .{ .edit_range = try call_alloc.dupe(u8, token_text) },
+            .new_string = try call_alloc.dupe(u8, case.new_string),
+        } };
+        const policy_targets = switch (try permissions.evaluateFileMutationTargets(
+            call_alloc,
+            workspace,
+            mutation_input,
+            .auto,
+            .{ .rules = &allow_rules },
+            &.{},
+            &.{},
+        )) {
+            .evaluated => |value| value,
+            .target_resolution_failure, .policy_denied => return error.TestExpectedAllowed,
+        };
+        const result = try execute(.{
+            .call_allocator = call_alloc,
+            .result_allocator = result_alloc,
+            .call = .{ .id = case.id, .name = "edit_file", .arguments_json = args },
+            .authorization = .{ .input = mutation_input, .policy_targets = policy_targets },
+        });
+        try std.testing.expectEqual(case.want_status, result.status);
+        if (case.want_failure_kind) |kind| try std.testing.expectEqual(kind, result.failure_kind);
+        if (case.want_output_substr) |substr| try std.testing.expect(std.mem.find(u8, result.model_output, substr) != null);
+    }
+
+    var file = try tmp.dir.openFile(io_mod.getIo(), "workspace/lazy.rs", .{});
+    defer file.close(io_mod.getIo());
+    const final_bytes = try io_mod.readFileToEnd(alloc, &file, 4096);
+    defer alloc.free(final_bytes);
+    try std.testing.expectEqualStrings("a();\nb();\n", final_bytes);
 }
 
 test "1998_U3: prepared no-op rejects stale file bytes changed on disk after preview" {

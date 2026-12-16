@@ -109,6 +109,7 @@ def main():
     samples = []
     serving = threading.Thread(target=server.serve_forever, daemon=True)
     serving.start()
+    proc = None
     try:
         with (root / "stdout.json").open("w") as out, (root / "stderr.log").open("w") as err:
             proc = subprocess.Popen([binary, "ask", "--json", "--yolo", "Read the changing evidence file until the fixture finishes."], cwd=workspace, env=env, stdout=out, stderr=err, preexec_fn=limits, start_new_session=True)
@@ -118,7 +119,7 @@ def main():
                     rss = int(status.get("VmRSS", "0 kB").split()[0])
                     with lock:
                         samples.append({"seconds": round(time.monotonic() - started, 3), "requests": count, "rss_kib": rss, "request_bytes": request_bytes})
-                except FileNotFoundError:
+                except (FileNotFoundError, ProcessLookupError):
                     break
                 if time.monotonic() - started > args.timeout:
                     first_frame.kill_process_group(proc)
@@ -126,6 +127,8 @@ def main():
                 time.sleep(0.1)
             code = proc.wait()
     finally:
+        if proc is not None:
+            first_frame.stop_process_group(proc)
         server.shutdown()
         serving.join()
         server.server_close()
