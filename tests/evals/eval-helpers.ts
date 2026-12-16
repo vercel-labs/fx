@@ -1103,11 +1103,13 @@ export function canonicalJson(raw: string): string {
  * its input or tool takes them from the input parts with its id; one whose id
  * no input part used joins the ended input parts of the same tool and
  * arguments, which a provider streamed under a provisional id; and input
- * parts that never end in a `tool-call` part are a call of their own.
+ * parts that never end in a `tool-call` part are a call of their own. A part
+ * with the id of a call that a `tool-call` part already ended starts a new
+ * call, which fx keeps under a new id.
  */
 export function parseStreamToolCalls(stream: string): ResponseToolCall[] {
   const calls: Array<ResponseToolCall & { state: "open" | "ended" | "final" }> = [];
-  const withId = (id: string) => calls.find((call) => call.id === id);
+  const withId = (id: string) => calls.find((call) => call.id === id && call.state !== "final");
   for (const line of stream.split("\n")) {
     if (!line.startsWith("data: ") || !line.includes('"tool-')) continue;
     let part: Record<string, unknown>;
