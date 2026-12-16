@@ -5079,6 +5079,42 @@ describe.skipIf(SKIP)("tui: decision prompt input isolation", () => {
   );
 
   test(
+    "a full Herdr connection queue cannot hold startup, input or exit",
+    async () => {
+      const root = createIsolatedRoot();
+      const socketPath = join(root.root, "herdr.sock");
+      const listener = Bun.spawn(["python3", "-c", `
+import socket, sys
+server = socket.socket(socket.AF_UNIX)
+server.bind(sys.argv[1])
+server.listen(0)
+filler = socket.socket(socket.AF_UNIX)
+filler.connect(sys.argv[1])
+print('ready', flush=True)
+sys.stdin.read()
+`, socketPath], { stdin: "pipe", stdout: "pipe", stderr: "inherit" });
+      try {
+        const { value } = await listener.stdout.getReader().read();
+        expect(new TextDecoder().decode(value).trim()).toBe("ready");
+        const ctx = await launchScenario([outerText("queue still full")], "herdr", {
+          FX_HERDR: "1", HERDR_SOCKET_PATH: socketPath, HERDR_PANE_ID: "w1:p1",
+        });
+        expect(readFileSync(ctx.tracePath, "utf8")).toContain("[herdr] enabled");
+        await ctx.session.sendText("Answer before Herdr accepts a connection.");
+        await ctx.session.waitForReplyAndTurnEnd("queue still full", TIMEOUT);
+        await assertProcessAliveAndClean(ctx);
+        await ctx.session.sendText("/quit");
+        expect(await ctx.session.waitForSessionEnd(5_000)).toBe(true);
+        expect(listener.exitCode).toBeNull();
+      } finally {
+        listener.stdin.end();
+        await listener.exited;
+      }
+    },
+    TIMEOUT * 2,
+  );
+
+  test(
     "a herdr socket that never answers leaves fx running",
     async () => {
       const socketRoot = createIsolatedRoot();
