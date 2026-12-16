@@ -1868,22 +1868,48 @@ const AcpQuestionAsker = struct {
             .deadline_ms = deadline_ms,
             .lifecycle_cancel_flag = cancel_flag,
         };
-        const reply = respondToAcpMcpInput(@ptrCast(self.responder), arena, origin, .{ .input_requests_json = requests }) catch |err| switch (err) {
-            // A cancelled turn reads as a dismissed question, as Esc on the
-            // terminal's box; the wait's end with no cancel is its deadline.
-            error.Cancelled => {
-                if (cancel_flag) |flag| if (flag.load(.acquire)) return null;
-                if (acpAwakeMillis() >= deadline_ms) return error.QuestionTimedOut;
-                return err;
-            },
-            else => return err,
+        const reply = respondToAcpMcpInput(@ptrCast(self.responder), arena, origin, .{ .input_requests_json = requests }) catch |err| {
+            const turn_cancelled = if (cancel_flag) |flag| flag.load(.acquire) else false;
+            return unanswered(err, turn_cancelled, acpAwakeMillis() >= deadline_ms);
         };
         return switch (try question_form.readReply(alloc, entries, reply)) {
             .answered => |answers| answers,
             .dismissed => null,
         };
     }
+
+    /// What a form that got no answer means for the question: null when the
+    /// question is dismissed, else the error the tool reports.
+    fn unanswered(err: anyerror, turn_cancelled: bool, past_deadline: bool) anyerror!?[][]u8 {
+        switch (err) {
+            // A cancelled turn reads as a dismissed question, as Esc on the
+            // terminal's box; the wait's end with no cancel is its deadline.
+            error.Cancelled => {
+                if (turn_cancelled) return null;
+                if (past_deadline) return error.QuestionTimedOut;
+                return err;
+            },
+            error.McpInputTimedOut => return error.QuestionTimedOut,
+            // A form past a size limit of the form path is too long, the
+            // answer `question_form.requestsJson` gives before it is sent.
+            error.MetadataLimitExceeded, error.LimitExceeded => return error.QuestionsTooLong,
+            else => return err,
+        }
+    }
 };
+
+test "an ACP question form that got no answer reads as dismissed, timed out, too long, or its own error" {
+    const unanswered = AcpQuestionAsker.unanswered;
+    try std.testing.expectEqual(@as(?[][]u8, null), try unanswered(error.Cancelled, true, true));
+    try std.testing.expectError(error.QuestionTimedOut, unanswered(error.Cancelled, false, true));
+    try std.testing.expectError(error.Cancelled, unanswered(error.Cancelled, false, false));
+    // An answer that came after the deadline is a timeout too.
+    try std.testing.expectError(error.QuestionTimedOut, unanswered(error.McpInputTimedOut, false, true));
+    // A form past a size limit of the form path.
+    try std.testing.expectError(error.QuestionsTooLong, unanswered(error.MetadataLimitExceeded, false, false));
+    try std.testing.expectError(error.QuestionsTooLong, unanswered(error.LimitExceeded, false, false));
+    try std.testing.expectError(error.McpInputRequired, unanswered(error.McpInputRequired, false, false));
+}
 
 /// How long a question waits for the client's reply.
 /// `FX_TEST_QUESTION_LIMIT_MS` shortens it (down to 100 ms) for E2E tests.
@@ -6434,7 +6460,7 @@ fn respondToAcpMcpInput(
         required.requests,
         required.input_requests_json,
         origin.wire,
-        .{},
+        .{ .refuse_secret_fields = refusesSecretFields(origin) },
     );
     defer {
         for (requests) |*request| request.deinit(alloc);
@@ -6531,6 +6557,7 @@ fn requestAcpElicitation(
     defer if (legacy_source_id != null and !legacy_url_retained) {
         server.removeLegacyUrl(state, url_id.?);
     };
+    const form_rules: mcp_elicitation.Limits = .{ .refuse_secret_fields = refusesSecretFields(origin) };
     const display_message = try formatAcpElicitationMessage(alloc, origin, input_request);
     defer alloc.free(display_message);
     const params = try mcp_elicitation.projectToAcpCreateParams(
@@ -6542,7 +6569,7 @@ fn requestAcpElicitation(
         } },
         url_id,
         display_message,
-        .{},
+        form_rules,
     );
     defer alloc.free(params);
     const wait = if (responder.acp.observer) |observer| observer.beginWait(.{
@@ -6589,20 +6616,20 @@ fn requestAcpElicitation(
     if (response.error_json != null) return error.McpInputRequired;
     const response_json = response.result_json orelse return error.McpInputRequired;
 
-    var projected_request = try mcp_elicitation.parseRequest(alloc, .acp, params, .{});
+    var projected_request = try mcp_elicitation.parseRequest(alloc, .acp, params, form_rules);
     defer projected_request.deinit(alloc);
     const canonical_response = try mcp_elicitation.canonicalResponse(
         alloc,
         projected_request,
         response_json,
-        .{},
+        form_rules,
     );
     errdefer alloc.free(canonical_response);
     const action = try mcp_elicitation.validateResponse(
         alloc,
         projected_request,
         canonical_response,
-        .{},
+        form_rules,
     );
     var transition_state: mcp_elicitation.RequestState = .pending;
     // The MCP engine ties an answer to the call that asked, and drops it once that
@@ -6617,7 +6644,7 @@ fn requestAcpElicitation(
     );
     switch (transition) {
         .consume => transition_state = .consumed,
-        .reject => return error.McpInputRequired,
+        .reject => |rejection| return refusedAnswerError(rejection),
     }
     std.debug.assert(transition_state == .consumed);
 
@@ -6645,6 +6672,26 @@ fn requestAcpElicitation(
     if (wait) |value| value.end(if (action == .accept) .accepted else if (action == .cancel) .cancelled else .denied, if (input_request.mode == .form) &.{canonical_response} else &.{}, null);
     wait_finished = true;
     return canonical_response;
+}
+
+/// Whether a form from `origin` is refused for a field that names a secret.
+/// fx's own forms, such as ask_user_question's, hold fx's words and fixed
+/// choices, not an MCP server's request for a secret.
+fn refusesSecretFields(origin: tool_mcp_runtime.InputOrigin) bool {
+    return origin.kind == .mcp_server;
+}
+
+/// The error for a client's answer that `decideTransition` refused. An
+/// answer past the deadline is a timeout, as no answer is.
+fn refusedAnswerError(rejection: mcp_elicitation.Rejection) error{ McpInputRequired, McpInputTimedOut } {
+    return if (rejection == .late) error.McpInputTimedOut else error.McpInputRequired;
+}
+
+test "an ACP answer that came after its deadline reads as a timeout, and any other refused answer as unusable" {
+    try std.testing.expectEqual(error.McpInputTimedOut, refusedAnswerError(.late));
+    for ([_]mcp_elicitation.Rejection{ .duplicate, .removed_server, .wrong_scope, .cancelled }) |rejection| {
+        try std.testing.expectEqual(error.McpInputRequired, refusedAnswerError(rejection));
+    }
 }
 
 fn formatAcpElicitationMessage(

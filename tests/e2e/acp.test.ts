@@ -3125,6 +3125,7 @@ test("ACP finishes a provider search the turn ended before it finished", async (
 const ASK_NO_ANSWER_ROUTE = "ask_user_question is not available in this run: no person or parent can answer a question here. Do not call it again. Decide from your task, or end your turn and ask your question in plain text in your final reply.";
 // What it reads when the client's form waits past its limit (timed_out_text).
 const ASK_TIMED_OUT = "The user did not answer your question in time. Decide from your task, or end your turn and ask your question in plain text in your final reply.";
+const ASK_TOO_LONG = "Your questions are too long to show the user in full, so fx did not ask them. Ask again with fewer or shorter questions: each question and option label at most 1024 bytes, and all questions with their option descriptions at most 4096 bytes.";
 
 function createIsolatedRoot(prefix: string) {
   // Keep the root under /tmp so the MCP owner socket stays within macOS's 103-byte Unix address limit.
@@ -9190,8 +9191,8 @@ describe("acp: model-independent", () => {
             requestedSchema: {
               type: "object",
               properties: {
-                answer_1: { type: "string", title: QUESTIONS[0]!.question, oneOf: [{ const: "main", title: "main" }, { const: "dev", title: "dev" }] },
-                answer_2: { type: "string", title: QUESTIONS[1]!.question, oneOf: [{ const: "Yes", title: "Yes" }, { const: "No", title: "No" }] },
+                answer_1: { type: "string", title: QUESTIONS[0]!.question, oneOf: [{ const: "main", title: "main" }, { const: "dev", title: "dev" }, { const: "Other", title: "Other" }] },
+                answer_2: { type: "string", title: QUESTIONS[1]!.question, oneOf: [{ const: "Yes", title: "Yes" }, { const: "No", title: "No" }, { const: "Other", title: "Other" }] },
               },
               required: ["answer_1", "answer_2"],
             },
@@ -9342,9 +9343,110 @@ describe("acp: model-independent", () => {
         expect(promptResult.result.stopReason).toBe("end_turn");
         expect(asked).toBe(0);
         const output = resultOf(modelBodies(gateway).at(-1)!, "acp_long");
-        expect(output).toEqual({
-          type: "error-text",
-          value: "Your questions are too long to show the user in full, so fx did not ask them. Ask again with each question and option label at most 1024 bytes, and all questions with their option descriptions at most 4096 bytes.",
+        expect(output).toEqual({ type: "error-text", value: ASK_TOO_LONG });
+        expect(acp.stderr).toBe("");
+      } finally {
+        await acp.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    }, TIMEOUT * 2);
+
+    async function startOneQuestionCall(callId: string, questions: unknown) {
+      const root = createIsolatedRoot("fx-acp-question-call-");
+      writeFileSync(join(root.home, ".fx", "settings.json"), JSON.stringify({ sandbox: "none", permission_mode: "auto", permission: {} }));
+      const gateway = startDynamicFakeGateway(async (body) => {
+        if (body.includes(TITLE_GENERATION_MARKER)) return finalText("Question");
+        if (resultOf(body, callId) !== undefined) return finalText("ACP_QUESTION_CALL_DONE");
+        return fakeGatewayToolCall(callId, "ask_user_question", { questions });
+      });
+      const acp = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
+      await acp.request("initialize", { protocolVersion: 1, clientCapabilities: { elicitation: { form: {} } } }, 1);
+      await acp.request("session/new", { cwd: root.workspace, mcpServers: [] }, 2);
+      await acp.readLine();
+      await acp.request("session/set_mode", { modeId: "auto" }, 3);
+      return { root, gateway, acp };
+    }
+
+    test("a question with words such as pin, token, or API key reaches the client as a form", async () => {
+      // fx's own choices can take no secret, so the MCP rule that refuses a
+      // server's secret field does not apply to them.
+      const questions = [
+        { question: "Pin the zig version in CI?", options: [{ label: "Pin it" }, { label: "Leave it" }] },
+        { question: "Raise the token limit, or keep the API key rotation?", options: [{ label: "Raise the token limit" }, { label: "Keep the rotation" }] },
+      ];
+      const { root, gateway, acp } = await startOneQuestionCall("acp_secret_words", questions);
+      try {
+        const asks: Array<Record<string, any>> = [];
+        acp.setElicitationHandler((params) => {
+          asks.push(params);
+          return { action: "accept", content: { answer_1: "Pin it", answer_2: "Raise the token limit" } };
+        });
+        const { promptResult } = await runPrompt(acp, "Ask me.", TIMEOUT);
+        expect(promptResult.result.stopReason).toBe("end_turn");
+        expect(asks).toHaveLength(1);
+        expect(asks[0]!.requestedSchema.properties.answer_1.title).toBe(questions[0]!.question);
+        expect(asks[0]!.requestedSchema.properties.answer_2.title).toBe(questions[1]!.question);
+        expect(resultOf(modelBodies(gateway).at(-1)!, "acp_secret_words")).toEqual({
+          type: "text",
+          value: JSON.stringify([{ question: questions[0]!.question, answer: "Pin it" }, { question: questions[1]!.question, answer: "Raise the token limit" }]),
+        });
+        expect(acp.stderr).toBe("");
+      } finally {
+        await acp.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    }, TIMEOUT * 2);
+
+    test("a batch within each question's limits but too large for one form request gets the too-long error and no form", async () => {
+      // 12 questions of 6 labels of 1020 bytes: each label is in the form
+      // twice, so the form passes the 128 KiB a form request may carry.
+      const label = (question: number, option: number) => `${"x".repeat(1014)} q${String(question).padStart(2, "0")}o${option}`;
+      const questions = Array.from({ length: 12 }, (_, question) => ({
+        question: `ACP_LARGE_BATCH ${question + 1}?`,
+        options: Array.from({ length: 6 }, (_, option) => ({ label: label(question + 1, option + 1) })),
+      }));
+      const { root, gateway, acp } = await startOneQuestionCall("acp_large_batch", questions);
+      try {
+        let asked = 0;
+        acp.setElicitationHandler(() => {
+          asked += 1;
+          return { action: "cancel" };
+        });
+        const { promptResult } = await runPrompt(acp, "Ask me.", TIMEOUT);
+        expect(promptResult.result.stopReason).toBe("end_turn");
+        expect(asked).toBe(0);
+        expect(resultOf(modelBodies(gateway).at(-1)!, "acp_large_batch")).toEqual({ type: "error-text", value: ASK_TOO_LONG });
+        expect(acp.stderr).toBe("");
+      } finally {
+        await acp.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    }, TIMEOUT * 2);
+
+    test("every question in the form offers Other, as the terminal's box does, and a model's own Other is that one", async () => {
+      const questions = [
+        { question: "ACP_OTHER_ONE: ship it?", options: [{ label: "Yes" }, { label: "Other" }] },
+        { question: "ACP_OTHER_TWO: which branch?", options: [{ label: "main" }, { label: "dev" }] },
+      ];
+      const { root, gateway, acp } = await startOneQuestionCall("acp_other", questions);
+      try {
+        const asks: Array<Record<string, any>> = [];
+        acp.setElicitationHandler((params) => {
+          asks.push(params);
+          return { action: "accept", content: { answer_1: "Other", answer_2: "Other" } };
+        });
+        const { promptResult } = await runPrompt(acp, "Ask me.", TIMEOUT);
+        expect(promptResult.result.stopReason).toBe("end_turn");
+        expect(asks).toHaveLength(1);
+        const properties = asks[0]!.requestedSchema.properties;
+        expect(properties.answer_1.oneOf).toEqual([{ const: "Yes", title: "Yes" }, { const: "Other", title: "Other" }]);
+        expect(properties.answer_2.oneOf).toEqual([{ const: "main", title: "main" }, { const: "dev", title: "dev" }, { const: "Other", title: "Other" }]);
+        expect(resultOf(modelBodies(gateway).at(-1)!, "acp_other")).toEqual({
+          type: "text",
+          value: JSON.stringify([{ question: questions[0]!.question, answer: "Other" }, { question: questions[1]!.question, answer: "Other" }]),
         });
         expect(acp.stderr).toBe("");
       } finally {
