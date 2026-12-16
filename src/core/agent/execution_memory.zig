@@ -1244,6 +1244,22 @@ test "redactToolArgumentsJson shows a web_fetch URL exactly as url_reader.writeD
     }
 }
 
+test "redactToolArgumentsJson hides a web_fetch URL whose host holds a key in any of its labels, a dotted Google token included" {
+    // ACP's rawInput and the Ctrl+O detail show this projection as it is.
+    const alloc = std.testing.allocator;
+    for ([_][]const u8{
+        "https://ya29.a0AfBfakeAccessToken0123456789.example.com/x",
+        "https://api.sk-proj-abc.../x",
+        "https://AKIAIOSFODNN7EXAMPLE.example.com/x",
+    }) |url| {
+        const arguments = try alloc.print("{{\"url\":{f}}}", .{std.json.fmt(url, .{})});
+        defer alloc.free(arguments);
+        const redacted = try redactToolArgumentsJson(alloc, "web_fetch", arguments);
+        defer alloc.free(redacted);
+        try std.testing.expectEqualStrings("{\"url\":\"" ++ url_reader.unreadable_text ++ "\"}", redacted);
+    }
+}
+
 test "redactToolArgumentsJson shows a toolbox run of web_fetch as a direct fetch, even a run toolbox refuses" {
     const alloc = std.testing.allocator;
     const url = "http://alice:hunter2@example.com/a";

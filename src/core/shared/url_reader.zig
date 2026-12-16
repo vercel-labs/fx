@@ -241,8 +241,11 @@ const max_upper_label_bytes = 63 + ":65535".len;
 /// `sk-docs.example.com` would read as one key. A run of dots stays with the
 /// label before it, as the cut marker that ends it. A host's case does not
 /// matter (RFC 3986 3.2.2), and web_fetch shows it lowered, so a label is
-/// read in upper case too, for a key whose shape needs it.
+/// read in upper case too, for a key whose shape needs it. A key whose body
+/// holds dots runs across labels, so it is read from each label's start to
+/// the host's end (`text_utils.hasDottedKeyAfterDot`).
 fn hostHoldsKey(host: []const u8) bool {
+    if (text_utils.hasDottedKeyAfterDot(host)) return true;
     var start: usize = 0;
     for (host, 0..) |byte, at| {
         if (byte != '.' or at + 1 >= host.len or host[at + 1] == '.') continue;
@@ -1506,6 +1509,10 @@ test "a URL whose host holds a key, whole or ended by a cut marker, shows as a r
         .{ .url = "https://akiaiosfodnn7example.invalid:443/x", .secret = "iosfodnn7" },
         .{ .url = "https://api.sk-proj-abcdefghijklmnopqrstuvwxyz0123.example.com/v1", .secret = "sk-proj" },
         .{ .url = "https://a.b.AKIAIOSFODNN7EXAMPLE:8443/v1", .secret = "IOSFODNN7" },
+        // A Google access token's body holds dots, so it runs across labels.
+        .{ .url = "https://ya29.a0AfBfakeAccessToken0123456789.example.com/x", .secret = "fakeAccess" },
+        .{ .url = "https://api.ya29.c.a0AfBfakeAccessToken0123456789/x", .secret = "fakeAccess" },
+        .{ .url = "https://api.ya29.a0AfBfake...", .secret = "a0AfB" },
     }) |case| {
         const shown = try displayAlloc(arena, case.url);
         try std.testing.expectEqualStrings(unreadable_text, shown);
@@ -1519,7 +1526,7 @@ test "a URL whose host holds a key, whole or ended by a cut marker, shows as a r
     }
     // A host with no key still shows as written, labels that start like a
     // key or end in dots included.
-    for ([_][]const u8{ "https://docs.example.com/x", "https://akamai.example.com/x", "https://sk-docs.example.com/x", "https://a.example.com.../x" }) |url| {
+    for ([_][]const u8{ "https://docs.example.com/x", "https://akamai.example.com/x", "https://sk-docs.example.com/x", "https://a.example.com.../x", "https://ya29.docs.example.com/x" }) |url| {
         try std.testing.expectEqualStrings(url, try displayAlloc(arena, url));
     }
 }
@@ -1535,6 +1542,8 @@ test "a URL in a path or after a path's `//` hides a host that holds a key, whol
         .{ .url = "https://example.com//ghp_SplitSecret123456\u{2026}:443/x", .shown = "https://example.com/[redacted]" },
         .{ .url = "https://example.com/p/https://api.sk-proj-abc.../x", .shown = "https://example.com/p/[redacted]" },
         .{ .url = "https://example.com//AKIAIOSFODNN7EXAMPLE.invalid/x", .shown = "https://example.com/[redacted]" },
+        .{ .url = "https://example.com/p/https://ya29.a0AfBfakeAccessToken0123456789.example.com/x", .shown = "https://example.com/p/[redacted]" },
+        .{ .url = "https://example.com//ya29.a0AfBfakeAccessToken0123456789.example.com/x", .shown = "https://example.com/[redacted]" },
     }) |case| {
         const shown = try displayAlloc(arena, case.url);
         try std.testing.expectEqualStrings(case.shown, shown);

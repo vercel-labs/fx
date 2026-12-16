@@ -3517,6 +3517,30 @@ fn coverSecrets(span_seg: Segment, span: SecretSpan) SecretSpan {
     return covered;
 }
 
+/// Whether a key whose body can hold dots, a Google OAuth access token
+/// (`ya29.`), whole or ended by a cut marker, starts at the start of `text`
+/// or right after one of its dots, whatever comes before that dot. The labels
+/// of a host hold such a key across their dots, where `hasSecretToken`, which
+/// starts no key right after a `.`, misses one that a label starts. A start
+/// inside the run of body bytes that an earlier start read is not read
+/// again: it would hold a shorter body of the same run, with no more pieces,
+/// so it holds no key either, and the work stays linear.
+pub fn hasDottedKeyAfterDot(text: []const u8) bool {
+    var read_to: usize = 0;
+    for (0..text.len) |start| {
+        if (start < read_to or (start > 0 and text[start - 1] != '.')) continue;
+        for (inline_token_shapes) |shape| {
+            if (shape.body != .dotted_random or !std.mem.startsWith(u8, text[start..], shape.prefix)) continue;
+            if (tokenEnd(text, start, shape) != null) return true;
+            var end = start + shape.prefix.len;
+            while (end < text.len and isTokenBodyChar(shape.body, text[end])) end += 1;
+            if (std.mem.endsWith(u8, text[start..end], "...") or std.mem.startsWith(u8, text[end..], "\u{2026}")) return true;
+            read_to = @max(read_to, end);
+        }
+    }
+    return false;
+}
+
 /// `hasSecretToken`, and also whether a cut marker ends a key, a token, or a
 /// URL credential, as `maskSecretsCutShort` finds one.
 pub fn hasSecretTokenCutShort(text: []const u8) bool {
@@ -5776,6 +5800,23 @@ fn expectCutShortIntoWithin(arena: std.mem.Allocator, text: []const u8) !void {
     var buf: [cut_short_into_fuzz_bytes]u8 = undefined;
     try std.testing.expect(std.mem.startsWith(u8, masked, maskSecretsCutShortInto(buf.len, &buf, text)));
     try std.testing.expect(std.mem.endsWith(u8, masked, maskSecretsCutShortTailInto(buf.len, &buf, text, 0)));
+}
+
+test "hasDottedKeyAfterDot finds a Google access token that a host's label starts, whole or cut short" {
+    for ([_][]const u8{
+        "ya29.a0AfBfakeAccessToken0123456789.example.com",
+        "api.ya29.c.a0AfBfakeAccessToken0123456789",
+        "api.ya29.a0AfBfake...",
+    }) |host| try std.testing.expect(hasDottedKeyAfterDot(host));
+    for ([_][]const u8{ "ya29.docs.example.com", "xya29.a0AfBfakeAccessToken0123456789", "docs.example.com", "" }) |host| {
+        try std.testing.expect(!hasDottedKeyAfterDot(host));
+    }
+    // Labels that each start like a token but hold none are read once.
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    var many: std.ArrayList(u8) = .empty;
+    for (0..20_000) |_| try many.appendSlice(arena_state.allocator(), "ya29.docs.");
+    try std.testing.expect(!hasDottedKeyAfterDot(many.items));
 }
 
 test "maskSecretsCutShortInto writes a start and maskSecretsCutShortTailInto an end of what maskSecretsCutShort returns" {

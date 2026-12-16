@@ -4111,6 +4111,8 @@ describe("fx ask web_fetch URLs", () => {
     { id: "host_label", toolName: "web_fetch", input: { url: "https://api.sk-proj-abc.../x" } },
     { id: "host_aws", toolName: "web_fetch", input: { url: "https://AKIAIOSFODNN7EXAMPLE.example.com/x" } },
     { id: "host_nested", toolName: "web_fetch", input: { url: "https://example.com/p/https://api.sk-proj-abc.../x" } },
+    // A Google access token's body holds dots, so it runs across labels.
+    { id: "host_google", toolName: "web_fetch", input: { url: "https://ya29.a0AfBfakeAccessToken0123456789.example.com/x" } },
   ];
 
   function denyAllFetchRoot() {
@@ -4138,7 +4140,7 @@ describe("fx ask web_fetch URLs", () => {
       });
       expect(result.code, `${mode}: ${result.stderr}`).toBe(0);
       expect(result.stdout, mode).toContain("FX6588_ASK_DONE");
-      for (const secret of ["SplitSecret", "sk-proj", "IOSFODNN7"]) {
+      for (const secret of ["SplitSecret", "sk-proj", "IOSFODNN7", "fakeAccessToken"]) {
         expect(result.stdout, mode).not.toContain(secret);
         expect(result.stderr, mode).not.toContain(secret);
       }
