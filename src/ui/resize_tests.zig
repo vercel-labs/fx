@@ -8981,6 +8981,45 @@ test "footer renders file picker while stream is active" {
     try expectGridContains(&h, "src/main.zig");
 }
 
+test "file picker shifts all results left only as far as the widest visible path needs" {
+    const alloc = std.testing.allocator;
+    var h = try Harness.init(alloc, 80, 24, 4);
+    defer h.deinit();
+    var input = InputRuntime{};
+    defer input.deinit(alloc);
+    const prefix = "Can we update the comment in ";
+    try input.edit_state.input.appendSlice(alloc, prefix ++ "@sources");
+    input.edit_state.cursor = input.edit_state.input.items.len;
+    var approval = approval_prompt.ApprovalPrompt{};
+    defer approval.deinit(alloc);
+
+    const folder = "packages/界/Cafe\u{0301}/sources";
+    const folder_cols = 25;
+    var ctx = defaultFooterContext(&input);
+    ctx.file_query_active = true;
+    ctx.file_completion_anchor = prefix.len;
+    ctx.file_completions = &.{
+        .{ .path = "sources.js", .kind = .file, .matched_spans = &.{} },
+        .{ .path = folder, .kind = .directory, .matched_spans = &.{} },
+    };
+    try h.shell.initViewport(&h.metrics, 15);
+    for ([_]u16{ 44, 56, 55, 120, 44 }) |cols| {
+        try h.driveResize(cols, 24, 4, true);
+        var frame_redraw = true;
+        try renderTestFooterWithContext(&h, &approval, &frame_redraw, ctx);
+        try h.flush();
+        try expectGridContains(&h, prefix ++ "@sources");
+        const indent = @min(2 + prefix.len, cols - folder_cols);
+        for ([_][]const u8{ folder ++ "/", "sources.js" }) |path| {
+            const row = try findRowContaining(&h, path);
+            var text: std.ArrayList(u8) = .empty;
+            defer text.deinit(alloc);
+            try h.vt.rowTextTrimmed(row, &text);
+            try std.testing.expectEqual(indent, std.mem.find(u8, text.items, path).?);
+        }
+    }
+}
+
 test "typed file picker survives one hundred tiny and wide resize oscillations with selection intact" {
     const alloc = std.testing.allocator;
     var h = try Harness.init(alloc, 80, 24, 4);
@@ -12084,7 +12123,7 @@ test "compact tool rows keep the failed search beside the third and fourth match
 }
 
 test "compact tool rows count parallel lookups before any of them finish" {
-    const lookup = CompactCall{ .tool = "toolbox", .kind = .open, .args = "{\"open\":\"monitor\"}", .progress = "● Opening monitor", .summary = "Opened monitor" };
+    const lookup = CompactCall{ .tool = "toolbox", .kind = .open, .args = "{\"open\":\"monitor\"}", .progress = "● Loading monitor tool", .summary = "Loaded monitor tool" };
     const search = CompactCall{ .tool = "toolbox", .kind = .read, .args = "{\"search\":\"monitor\"}", .progress = "● Searching skills and tools for monitor", .summary = "Searched skills and tools for monitor" };
     const web = CompactCall{ .tool = "exa_search", .kind = .read, .args = "{\"query\":\"help\"}", .progress = "● Searching help", .summary = "Searched help" };
     const history = CompactCall{ .tool = "read_tool_result", .kind = .read, .args = "{\"search\":[\"hello\"]}", .progress = "● Searching earlier conversation", .summary = "Searched earlier conversation" };
