@@ -32,6 +32,10 @@ const control_file_targets = @import("../permissions/control_file_targets.zig");
 const shell_resolver = @import("../terminal/shell_resolver.zig");
 const tool_args = @import("tool_args.zig");
 const tool_dispatch = @import("tool_dispatch.zig");
+const read_file_suggestions = if (builtin_tools_built and !host_target.is_wasm)
+    @import("read_file_suggestions.zig")
+else
+    struct {};
 const tool_mcp_runtime = @import("tool_mcp_runtime.zig");
 const tool_presentation = @import("tool_presentation.zig");
 const sandbox_policy = @import("../runner/runner.zig");
@@ -137,6 +141,7 @@ pub const Input = struct {
     /// sets it: a rule file's deletion is news only where its path's rules
     /// allow a read. A tool call keeps failing on a missing path.
     judge_missing_path: bool = false,
+    may_suggest_siblings: bool = true,
     /// The chat whose call is admitted, for its review's trace record
     /// (`diagnostics.openChat`).
     trace_chat: u64 = 0,
@@ -2060,6 +2065,79 @@ fn permissionTargetRefusal(arena: Allocator, call: ToolCall, err: anyerror) !?co
     return .{ .tool_failure = failure.model, .display_output = failure.display };
 }
 
+fn permissionTargetRefusalForAdmission(
+    input: Input,
+    arena: Allocator,
+    call: ToolCall,
+    permission_mode: PermissionMode,
+    local_grants: []const PermissionGrant,
+    err: anyerror,
+) !?command_admission.PermissionOutcome {
+    if (err == error.FileNotFound) {
+        if (try readFileMissingPathRefusal(input, arena, call, permission_mode, local_grants)) |outcome| {
+            return outcome;
+        }
+    }
+    return permissionTargetRefusal(arena, call, err);
+}
+
+fn readFileMissingPathRefusal(
+    input: Input,
+    arena: Allocator,
+    call: ToolCall,
+    permission_mode: PermissionMode,
+    local_grants: []const PermissionGrant,
+) !?command_admission.PermissionOutcome {
+    if (comptime !builtin_tools_built or host_target.is_wasm) return null;
+    if (input.judge_missing_path or !input.may_suggest_siblings) return null;
+    if (call.mcp_permission != null or call.toolbox_lookup != null) return null;
+    if (!std.mem.eql(u8, call.name, "read_file")) return null;
+    if (isAvailableDynamicTool(input, call.name)) return null;
+    if (hookPermissionOf(input) == .ask) return null;
+    // The hook answer for the missing path covers neither the directory nor its other files.
+    if (input.permission_review_turn) |turn| {
+        if (turn.permission_request_hook) |hook| {
+            const checks = hook.checks_tool orelse return null;
+            if (checks(hook.context, "glob_files") or checks(hook.context, "read_file")) return null;
+        }
+    }
+
+    const tool = registeredTool(input, call.name) orelse return null;
+    if (tool.executor_kind != .read_file or tool.permission_target_kind != .path_existing) return null;
+
+    const path_arg = (try readFilePathArgForSuggestion(arena, call)) orelse return null;
+    const saved_deny: ?read_file_suggestions.SavedDenyChecker = if (input.session_permission_state) |state|
+        .{ .state = state, .denies_target_fn = savedStructuredToolDeniesTarget }
+    else
+        null;
+    const suggestions = try read_file_suggestions.suggestPermittedSiblings(.{
+        .workspace_root = input.workspace_root,
+        .permission_rules = input.permission_rules,
+        .permission_mode = permission_mode,
+        .local_grants = local_grants,
+        .saved_deny = saved_deny,
+        .tool_registry = input.tool_registry,
+    }, arena, path_arg);
+    if (suggestions.len == 0) return null;
+
+    const failure = try model_context_encoding.formatModelAndDisplay(
+        arena,
+        "Path not found: {f}. Similar files in that directory: {f}",
+        .{ model_context_encoding.scalar(path_arg), model_context_encoding.scalarList(suggestions, 0) },
+    );
+    debug_trace.logf("permission", "event=permission_target_refused tool_name={s} err=FileNotFound suggestions={d}", .{ call.name, suggestions.len });
+    return .{ .tool_failure = failure.model, .display_output = failure.display };
+}
+
+fn readFilePathArgForSuggestion(arena: Allocator, call: ToolCall) Allocator.Error!?[]const u8 {
+    const args = tool_args.parseToolArgsObject(arena, call.arguments_json) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return null,
+    };
+    const path = tool_args.requiredStringArg(args, "path") catch return null;
+    return if (path.len > 0) path else null;
+}
+
 fn requestPermissionOutcomeResolved(
     input: Input,
     arena: Allocator,
@@ -2122,7 +2200,7 @@ fn requestPermissionOutcomeResolved(
     const grant_tool_name = try sessionGrantToolNameForCall(input.tool_registry, arena, call);
     const target_kind = try permissionTargetKindForCall(input, arena, call);
     var targets = permissionTargetsForCall(input, arena, call) catch |err|
-        return (try permissionTargetRefusal(arena, call, err)) orelse return err;
+        return (try permissionTargetRefusalForAdmission(input, arena, call, permission_mode, local_grants, err)) orelse return err;
     defer targets.deinit(arena);
     const vision_path_authority = visionPathExecutionAuthority(
         arena,
@@ -3869,6 +3947,65 @@ pub fn structuredToolStateKey(
     }
     const bytes = try canonical.toOwnedSlice();
     return session_permission_state.RuleKey.init(.structured_tool, bytes);
+}
+
+/// Whether `state` holds an active saved `.deny` for `tool_name` covering
+/// `target_abs`. Fails closed (returns true) if any active `.structured_tool`
+/// `.deny` cannot be decoded with this owner's `structuredToolStateKey` format.
+fn savedStructuredToolDeniesTarget(
+    state: session_permission_state.State,
+    tool_name: []const u8,
+    target_abs: []const u8,
+) bool {
+    for (state.rules.items) |rule| {
+        if (rule.decision != .deny or rule.key.kind != .structured_tool) continue;
+        if (session_permission_state.decide(state, rule.key) != .deny) continue;
+        switch (matchStructuredToolTarget(rule.key.canonical, tool_name, target_abs)) {
+            .matched, .unreadable => return true,
+            .not_matched => {},
+        }
+    }
+    return false;
+}
+
+const StructuredTargetMatch = enum { matched, not_matched, unreadable };
+
+fn matchStructuredToolTarget(
+    canonical: []const u8,
+    tool_name: []const u8,
+    target_abs: []const u8,
+) StructuredTargetMatch {
+    var cursor: usize = 0;
+    const version = readIdentityField(canonical, &cursor) orelse return .unreadable;
+    if (!std.mem.eql(u8, version, "fx-permission-state-v1")) return .unreadable;
+    const saved_tool = readIdentityField(canonical, &cursor) orelse return .unreadable;
+    _ = readIdentityField(canonical, &cursor) orelse return .unreadable; // arguments_json
+    const tool_matches = std.mem.eql(u8, saved_tool, tool_name);
+    const is_dir_root_tool = std.mem.eql(u8, tool_name, "glob_files");
+    var found = false;
+    while (cursor < canonical.len) {
+        const role = readIdentityField(canonical, &cursor) orelse return .unreadable;
+        const path = readIdentityField(canonical, &cursor) orelse return .unreadable;
+        if (tool_matches and std.mem.eql(u8, role, "target")) {
+            if (std.mem.eql(u8, path, target_abs) or
+                (is_dir_root_tool and pathing.pathInside(path, target_abs)))
+            {
+                found = true;
+            }
+        }
+    }
+    return if (found) .matched else .not_matched;
+}
+
+fn readIdentityField(bytes: []const u8, cursor: *usize) ?[]const u8 {
+    if (bytes.len - cursor.* < @sizeOf(u64)) return null;
+    const len_u64 = std.mem.readInt(u64, bytes[cursor.*..][0..@sizeOf(u64)], .big);
+    cursor.* += @sizeOf(u64);
+    const len = std.math.cast(usize, len_u64) orelse return null;
+    if (bytes.len - cursor.* < len) return null;
+    const field = bytes[cursor.* .. cursor.* + len];
+    cursor.* += len;
+    return field;
 }
 
 /// Builds the exact saved-session rule key for a monitor reminder start call
@@ -15070,4 +15207,280 @@ test "origin/main saved-session allow (plain command, foreground) approves plain
     try std.testing.expectEqual(ToolPermissionDecision.once, (try requestPermissionOutcome(input, arena, plain_call, .ask, &.{})).decision);
     try std.testing.expectEqual(ToolPermissionDecision.permission_required, (try requestPermissionOutcome(input, arena, stream_call, .ask, &.{})).decision);
     try std.testing.expectEqual(ToolPermissionDecision.permission_required, (try requestPermissionOutcome(input, arena, sched_call, .ask, &.{})).decision);
+}
+
+test "read_file ENOENT admission suggests permitted siblings while keeping shared formatter pure" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = std.testing.io;
+    try tmp.dir.createDirPath(io, "ws/src");
+    try tmp.dir.createDirPath(io, "ws/esc");
+    try tmp.dir.writeFile(io, .{ .sub_path = "ws/src/branch_store.rs", .data = "ok" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "ws/src/denied_store.rs", .data = "no" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "ws/esc/branch\"store.rs", .data = "quote" });
+
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const ws = try io_mod.dirRealpathAlloc(arena, tmp.dir, "ws");
+
+    var worker: WorkerRuntime = .{};
+    defer worker.deinit(std.testing.allocator);
+    var rules = [_]types.PermissionRule{
+        .{ .permission = @constCast("read"), .pattern = @constCast("src/denied_store.rs"), .action = .deny },
+    };
+    const tools = [_]tool_dispatch.Tool{
+        test_builtin_tools.read_file,
+        test_builtin_tools.glob_files,
+        test_builtin_tools.grep_files,
+    };
+    const base_input: Input = .{
+        .worker = &worker,
+        .workspace_root = ws,
+        .tool_registry = .{ .tools = &tools },
+        .permission_grants = &.{},
+        .permission_rules = .{ .rules = &rules },
+        .advertised_dynamic_tool_names = &.{},
+        .mcp_runtime = .{},
+    };
+    const miss_call: ToolCall = .{
+        .id = "read_miss",
+        .name = "read_file",
+        .arguments_json = "{\"path\":\"src/store.rs\"}",
+    };
+
+    // Shared formatter remains pure: no filesystem lookup or sibling hint.
+    const pure = (try permissionTargetResolutionFailureMessageTexts(arena, miss_call, error.FileNotFound)).?;
+    try std.testing.expectEqualStrings("Path not found: src/store.rs", pure.model);
+    try std.testing.expectEqual(@as(?[]u8, null), pure.display);
+
+    // Admission suggests only permitted sibling, plain display stays null when identical.
+    const outcome = try requestPermissionOutcome(base_input, arena, miss_call, .auto, &.{});
+    try std.testing.expectEqualStrings(
+        "Path not found: src/store.rs. Similar files in that directory: \"src/branch_store.rs\"",
+        outcome.tool_failure.?,
+    );
+    try std.testing.expectEqual(@as(?[]const u8, null), outcome.display_output);
+
+    // Sibling with quotes splits model-safe scalar encoding from plain display text.
+    const esc_outcome = try requestPermissionOutcome(base_input, arena, .{
+        .id = "read_esc",
+        .name = "read_file",
+        .arguments_json = "{\"path\":\"esc/store.rs\"}",
+    }, .auto, &.{});
+    try std.testing.expectEqualStrings(
+        "Path not found: esc/store.rs. Similar files in that directory: \"esc/branch&quot;store.rs\"",
+        esc_outcome.tool_failure.?,
+    );
+    try std.testing.expectEqualStrings(
+        "Path not found: esc/store.rs. Similar files in that directory: \"esc/branch\"store.rs\"",
+        esc_outcome.display_output.?,
+    );
+
+    // Other tools stay unchanged.
+    const grep_outcome = try requestPermissionOutcome(base_input, arena, .{
+        .id = "grep_miss",
+        .name = "grep_files",
+        .arguments_json = "{\"pattern\":\"x\",\"path\":\"src/store.rs\"}",
+    }, .auto, &.{});
+    try std.testing.expectEqualStrings("Path not found: src/store.rs", grep_outcome.tool_failure.?);
+
+    // Host read_file tool gets no built-in sibling suggestion.
+    var host_read = test_builtin_tools.read_file;
+    host_read.executor_kind = .host;
+    var host_input = base_input;
+    host_input.tool_registry = .{ .tools = &.{ host_read, test_builtin_tools.glob_files } };
+    const host_outcome = try requestPermissionOutcome(host_input, arena, miss_call, .auto, &.{});
+    try std.testing.expect(host_outcome.tool_failure == null);
+
+    // PreToolUse hook asking for confirmation suppresses sibling hints.
+    var hook_input = base_input;
+    hook_input.permission_review_turn = .{
+        .model = "test",
+        .pending_assistant = .{ .role = .assistant },
+        .target_call_id = miss_call.id,
+        .origin = .root,
+        .hook_permission = .ask,
+    };
+    const hook_outcome = try requestPermissionOutcome(hook_input, arena, miss_call, .auto, &.{});
+    try std.testing.expectEqualStrings("Path not found: src/store.rs", hook_outcome.tool_failure.?);
+
+    var hook = FakePermissionRequestHook{ .verdict = .allow };
+    hook_input.permission_review_turn.?.hook_permission = .allow;
+    hook_input.permission_review_turn.?.permission_request_hook = hook.asHook();
+    const unknown = try requestPermissionOutcome(hook_input, arena, miss_call, .yolo, &.{});
+    try std.testing.expectEqualStrings("Path not found: src/store.rs", unknown.tool_failure.?);
+    try std.testing.expect(unknown.display_output == null);
+    try std.testing.expectEqual(@as(usize, 0), hook.calls);
+}
+
+test "read_file ENOENT admission honors saved glob-parent, read-parent, and read-sibling denies" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = std.testing.io;
+    try tmp.dir.createDirPath(io, "ws/src");
+    try tmp.dir.writeFile(io, .{ .sub_path = "ws/src/branch_store.rs", .data = "ok" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "ws/src/saved_denied_store.rs", .data = "no" });
+
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const ws = try io_mod.dirRealpathAlloc(arena, tmp.dir, "ws");
+    const src_abs = try std.Io.Dir.path.join(arena, &.{ ws, "src" });
+    const denied_sibling_abs = try std.Io.Dir.path.join(arena, &.{ ws, "src/saved_denied_store.rs" });
+
+    var worker: WorkerRuntime = .{};
+    defer worker.deinit(std.testing.allocator);
+    const tools = [_]tool_dispatch.Tool{ test_builtin_tools.read_file, test_builtin_tools.glob_files };
+    const miss_call: ToolCall = .{
+        .id = "read_miss",
+        .name = "read_file",
+        .arguments_json = "{\"path\":\"src/store.rs\"}",
+    };
+
+    // Saved read_file deny on one sibling omits that sibling while keeping permitted siblings.
+    {
+        var empty: session_permission_state.State = .{};
+        defer empty.deinit(std.testing.allocator);
+        const key = try structuredToolStateKey(arena, "read_file", "{\"path\":\"src/saved_denied_store.rs\"}", &.{
+            .{ .role = "target", .path = denied_sibling_abs },
+        });
+        var applied = try session_permission_state.apply(std.testing.allocator, empty, .{ .set = .{
+            .key = key,
+            .display_identity = "read_file src/saved_denied_store.rs",
+            .decision = .deny,
+            .expected_generation = null,
+        } });
+        var state = applied.takeApplied().?;
+        defer state.deinit(std.testing.allocator);
+
+        const outcome = try requestPermissionOutcome(.{
+            .worker = &worker,
+            .workspace_root = ws,
+            .tool_registry = .{ .tools = &tools },
+            .permission_grants = &.{},
+            .permission_rules = .{},
+            .session_permission_state = &state,
+            .advertised_dynamic_tool_names = &.{},
+            .mcp_runtime = .{},
+        }, arena, miss_call, .auto, &.{});
+        try std.testing.expectEqualStrings(
+            "Path not found: src/store.rs. Similar files in that directory: \"src/branch_store.rs\"",
+            outcome.tool_failure.?,
+        );
+    }
+
+    // Saved glob_files deny on parent directory suppresses all sibling hints.
+    {
+        var empty: session_permission_state.State = .{};
+        defer empty.deinit(std.testing.allocator);
+        const key = try structuredToolStateKey(arena, "glob_files", "{\"pattern\":\"*\",\"path\":\"src\"}", &.{
+            .{ .role = "target", .path = src_abs },
+        });
+        var applied = try session_permission_state.apply(std.testing.allocator, empty, .{ .set = .{
+            .key = key,
+            .display_identity = "glob_files src",
+            .decision = .deny,
+            .expected_generation = null,
+        } });
+        var state = applied.takeApplied().?;
+        defer state.deinit(std.testing.allocator);
+
+        const outcome = try requestPermissionOutcome(.{
+            .worker = &worker,
+            .workspace_root = ws,
+            .tool_registry = .{ .tools = &tools },
+            .permission_grants = &.{},
+            .permission_rules = .{},
+            .session_permission_state = &state,
+            .advertised_dynamic_tool_names = &.{},
+            .mcp_runtime = .{},
+        }, arena, miss_call, .auto, &.{});
+        try std.testing.expectEqualStrings("Path not found: src/store.rs", outcome.tool_failure.?);
+    }
+
+    // Saved read_file deny on parent directory suppresses all sibling hints.
+    {
+        var empty: session_permission_state.State = .{};
+        defer empty.deinit(std.testing.allocator);
+        const key = try structuredToolStateKey(arena, "read_file", "{\"path\":\"src\"}", &.{
+            .{ .role = "target", .path = src_abs },
+        });
+        var applied = try session_permission_state.apply(std.testing.allocator, empty, .{ .set = .{
+            .key = key,
+            .display_identity = "read_file src",
+            .decision = .deny,
+            .expected_generation = null,
+        } });
+        var state = applied.takeApplied().?;
+        defer state.deinit(std.testing.allocator);
+
+        const outcome = try requestPermissionOutcome(.{
+            .worker = &worker,
+            .workspace_root = ws,
+            .tool_registry = .{ .tools = &tools },
+            .permission_grants = &.{},
+            .permission_rules = .{},
+            .session_permission_state = &state,
+            .advertised_dynamic_tool_names = &.{},
+            .mcp_runtime = .{},
+        }, arena, miss_call, .auto, &.{});
+        try std.testing.expectEqualStrings("Path not found: src/store.rs", outcome.tool_failure.?);
+    }
+
+    // Saved glob_files deny on workspace root (ancestor of src) suppresses hints in src.
+    {
+        var empty: session_permission_state.State = .{};
+        defer empty.deinit(std.testing.allocator);
+        const key = try structuredToolStateKey(arena, "glob_files", "{\"pattern\":\"*\"}", &.{
+            .{ .role = "target", .path = ws },
+        });
+        var applied = try session_permission_state.apply(std.testing.allocator, empty, .{ .set = .{
+            .key = key,
+            .display_identity = "glob_files .",
+            .decision = .deny,
+            .expected_generation = null,
+        } });
+        var state = applied.takeApplied().?;
+        defer state.deinit(std.testing.allocator);
+
+        const outcome = try requestPermissionOutcome(.{
+            .worker = &worker,
+            .workspace_root = ws,
+            .tool_registry = .{ .tools = &tools },
+            .permission_grants = &.{},
+            .permission_rules = .{},
+            .session_permission_state = &state,
+            .advertised_dynamic_tool_names = &.{},
+            .mcp_runtime = .{},
+        }, arena, miss_call, .auto, &.{});
+        try std.testing.expectEqualStrings("Path not found: src/store.rs", outcome.tool_failure.?);
+    }
+
+    // An active `.structured_tool` `.deny` whose key cannot be decoded fails closed.
+    {
+        var empty: session_permission_state.State = .{};
+        defer empty.deinit(std.testing.allocator);
+        const opaque_key = try session_permission_state.RuleKey.init(.structured_tool, "opaque-future-format");
+        var applied = try session_permission_state.apply(std.testing.allocator, empty, .{ .set = .{
+            .key = opaque_key,
+            .display_identity = "opaque deny",
+            .decision = .deny,
+            .expected_generation = null,
+        } });
+        var state = applied.takeApplied().?;
+        defer state.deinit(std.testing.allocator);
+
+        const outcome = try requestPermissionOutcome(.{
+            .worker = &worker,
+            .workspace_root = ws,
+            .tool_registry = .{ .tools = &tools },
+            .permission_grants = &.{},
+            .permission_rules = .{},
+            .session_permission_state = &state,
+            .advertised_dynamic_tool_names = &.{},
+            .mcp_runtime = .{},
+        }, arena, miss_call, .auto, &.{});
+        try std.testing.expectEqualStrings("Path not found: src/store.rs", outcome.tool_failure.?);
+    }
 }
