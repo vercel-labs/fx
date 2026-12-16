@@ -20,6 +20,9 @@
 \*                              did before preview pausing (breaks PreviewFitsArea).
 \*   "mutant_unpause_on_resize" Unpauses a paused block when the terminal grows
 \*                              (breaks PausedStaysPaused).
+\*   "mutant_blank_shrink"      Drops the paused preview to 0 when the terminal
+\*                              shrinks instead of keeping a fitting portion
+\*                              (breaks ShrinkKeepsFittingPreview).
 EXTENDS Naturals, Sequences, FiniteSets
 
 CONSTANTS Variant, MinArea, MaxArea, MaxBlockRows, GapRows, MaxResizes
@@ -42,6 +45,7 @@ vars == << areaRows, received, paused, previewRows, committedBlock, history,
 
 RangeSeq(a, b) == IF a > b THEN <<>> ELSE [i \in 1..(b - a + 1) |-> a + i - 1]
 Max(a, b) == IF a >= b THEN a ELSE b
+Min(a, b) == IF a <= b THEN a ELSE b
 
 Init ==
     /\ areaRows \in MinArea..MaxArea
@@ -102,15 +106,19 @@ Resize ==
            THEN /\ paused' = FALSE
                 /\ previewRows' = received
                 /\ seenPreview' = TRUE
+           ELSE IF Variant = "mutant_blank_shrink" /\ previewRows > 0 /\ GapRows + previewRows > nextArea
+           THEN /\ paused' = TRUE
+                /\ previewRows' = 0
+                /\ UNCHANGED seenPreview
            ELSE IF paused
            THEN /\ paused' = TRUE
-                /\ previewRows' = IF previewRows > 0 /\ GapRows + previewRows <= nextArea
-                                  THEN previewRows
+                /\ previewRows' = IF previewRows > 0
+                                  THEN Min(previewRows, Max(0, nextArea - GapRows))
                                   ELSE 0
                 /\ UNCHANGED seenPreview
            ELSE IF previewRows > 0 /\ GapRows + previewRows > nextArea
            THEN /\ paused' = TRUE
-                /\ previewRows' = 0
+                /\ previewRows' = Min(previewRows, Max(0, nextArea - GapRows))
                 /\ UNCHANGED seenPreview
            ELSE /\ UNCHANGED << paused, previewRows, seenPreview >>
     /\ UNCHANGED << received, committedBlock, history, screenBlock, phase, priorVisible >>
@@ -188,6 +196,11 @@ PriorTextPreserved ==
 AtomicHandoffNoBlank ==
     /\ phase /= "handoff_blank"
     /\ (phase \in {"closed", "cancelled", "failed"} => committedBlock = received)
+
+\* 4b. Once a preview has been shown, shrinking keeps a fitting portion visible
+\*     whenever at least one block row fits (never drops to a blank frame).
+ShrinkKeepsFittingPreview ==
+    (phase = "open" /\ seenPreview /\ areaRows > GapRows) => (previewRows > 0)
 
 \* 5. No block row enters scrollback while open; at end, history + screen has
 \*    each received row 1..received in order, exactly once.

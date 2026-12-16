@@ -13046,7 +13046,11 @@ pub const TranscriptRuntime = struct {
             cols,
             target_history_visual_offset,
         ) orelse return null;
-        if (flow_end <= flow_start or flow_start > committed_flow.len) return null;
+        const committed_end_matches = flow_start <= committed_flow.len or
+            (flow_start == committed_flow.len + 1 and
+                committed_flow.len < target_flow.len and
+                target_flow[committed_flow.len] == '\n');
+        if (flow_end <= flow_start or !committed_end_matches) return null;
         const overlap_end = @min(flow_end, committed_flow.len);
         if (overlap_end > target_flow.len or
             !std.mem.eql(
@@ -13815,7 +13819,19 @@ pub const TranscriptRuntime = struct {
                 // not follow (`screen_proof.run`, `shadowStaleFrom`), so no
                 // pending invalidation decides it a second time: the plan
                 // has granted the rows this append writes (FXC-4207).
-                if (proof.view_shown and self.committedLayoutMatches(anchor) and
+                // Never append at `anchor.cursor_row, anchor.cursor_col` while
+                // normal-buffer recovery is pending or when the anchor has zero
+                // visible rows on screen: after a tail rewrite or shrink, the
+                // stored cursor can point into removed rows and cause an invalid
+                // scroll plan (`InvalidFrameScrollPlan`).
+                const anchor_view_rows = projectionVisualRowsInArea(
+                    anchor.total_visual_rows,
+                    committedProjectionVisualOffset(anchor),
+                    self.committed_frame_layout.transcript_area,
+                );
+                if (!anchor.normal_buffer_recovery_pending and
+                    (anchor_view_rows > 0 or anchor.flow.len == 0) and
+                    proof.view_shown and self.committedLayoutMatches(anchor) and
                     target_flow.len >= anchor.flow.len and
                     std.mem.startsWith(u8, target_flow, anchor.flow))
                 {
