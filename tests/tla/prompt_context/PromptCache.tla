@@ -124,7 +124,7 @@
 (* file the saved instructions hold. The new process gathers the rules     *)
 (* again without it, so that one request misses the cache past the        *)
 (* repo-independent part (src/core/agent/runtime/agent.zig                 *)
-(* restoreSentRules, sent_rules.zig allLoadNow). Mutation                  *)
+(* restoreSentRules, sent_rules.zig noneDenied). Mutation                  *)
 (* "denied_restored" is fx before that: the new process sends the saved    *)
 (* rules, file included, which DeniedNeverSent catches.                    *)
 (* Event "outside" is a user turn after the runtime context changed        *)

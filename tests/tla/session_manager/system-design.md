@@ -1835,9 +1835,8 @@ rewriting a cached prompt prefix):
     file that a saved note covers and that changed since then goes whole,
     so no older note contradicts the instructions (`PromptCache.tla`
     "edit", p6-mutant-edit-in-instructions.cfg). A resume also gathers them
-    again when a file the saved rules hold is not among the files the
-    current gather loads, as when an InstructionsLoaded hook installed
-    while fx was closed denies it, or the file is gone or no longer loads:
+    again when the current gather's InstructionsLoaded hooks deny a file
+    the saved rules hold, as after a hook installed while fx was closed:
     saved text never brings back a file the hooks now leave out
     (`PromptCache.tla` closed_deny, DeniedNeverSent,
     p6-mutant-denied-restored.cfg).

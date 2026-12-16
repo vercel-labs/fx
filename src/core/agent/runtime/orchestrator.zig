@@ -10831,7 +10831,7 @@ fn processQueuedPromptInner(
     // A resumed conversation sends the rules its instructions held (D93).
     const rules_attempt = if (job.resumed.checkpoint) |checkpoint| checkpoint.execution else null;
     const restoring_rules = agent.sent_rules.instructions == null;
-    try agent.restoreSentRules(lifecycle.outcome_allocator, job.history, rules_attempt, config.workspace_root, job.context_snapshot.rule_stamps);
+    try agent.restoreSentRules(lifecycle.outcome_allocator, job.history, rules_attempt, config.workspace_root, job.context_snapshot.denied_sources);
     if (restoring_rules and agent.sent_rules.instructions != null) {
         if (job.context_snapshot.active_root) |root| try agent.sent_rules.matchRestoredRoot(lifecycle.outcome_allocator, root.view());
     }
