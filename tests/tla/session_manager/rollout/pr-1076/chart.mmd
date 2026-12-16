@@ -1,0 +1,25 @@
+stateDiagram-v2
+    [*] --> Waiting
+    Waiting --> Saved: fx saves a local call
+    Saved --> Running: fx starts the tool
+    Running --> Recorded: fx saves the result
+    Waiting --> Recorded: The provider returns a final search result
+    Recorded --> Answered: A crash and resume keep the result
+    Saved --> Uncertain: A crash leaves no recorded result
+    Running --> Uncertain: A crash leaves no recorded result
+    Uncertain --> Answered: fx reports a possible partial run
+    Waiting --> Lost: Mutant drops a final search result
+    note right of Lost
+        Violates RealResultsKept in one step.
+    end note
+    Waiting --> Unsaved: Mutant runs a tool without saving the call
+    note right of Unsaved
+        Violates CallBeforeExecution in one step.
+    end note
+    Waiting --> WriteFailed: First write fails
+    WriteFailed --> WriteFailed: fx reports the first error
+    WriteFailed --> WrongError: Mutant reports a different later error
+    note right of WrongError
+        Violates FirstCauseSticky in two steps.
+    end note
+    %% Omits repeated crashes, other calls and individual OS errors.
