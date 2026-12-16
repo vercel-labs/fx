@@ -3787,6 +3787,10 @@ pub fn Runtime(comptime App: type) type {
         fn requestWaitsForSignIn(app: *App, agent: *AppAgent) bool {
             if (comptime @hasDecl(App, "agentWaitsForSignIn")) return app.agentWaitsForSignIn(agent);
             if (comptime !@hasDecl(@TypeOf(app.shell), "worker_status_state")) return false;
+            // The status row may still show a wait the person answered.
+            if (comptime @hasDecl(@TypeOf(agent.worker), "recoveryAnswerUnread")) {
+                if (agent.worker.recoveryAnswerUnread()) return false;
+            }
             return app.shell.worker_status_state().waitsForSignIn();
         }
 

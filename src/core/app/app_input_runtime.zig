@@ -2577,7 +2577,7 @@ pub fn Runtime(comptime App: type) type {
                     // the module would drop it, and the answer it waits for
                     // would hold a provider switch back for the rest of the wait.
                     if (comptime @hasDecl(@TypeOf(agent.worker), "requestRecoveryContinue")) {
-                        if (recoveryTakesContinue(app) and try submit_rt.clearComposerThatSendsNothing(app, agent)) {
+                        if (recoveryTakesContinue(app, agent) and try submit_rt.clearComposerThatSendsNothing(app, agent)) {
                             agent.worker.requestRecoveryContinue();
                             debug_trace.logf("input", "event=recovery_continue", .{});
                             app.shell.render_requests.request(.footer);
@@ -4960,7 +4960,7 @@ pub fn Runtime(comptime App: type) type {
                 }
                 // A request that waits for the user ends on one Esc, which
                 // also closes a sign-in fx opened for it.
-                if (recoveryWaitsForUser(app)) {
+                if (recoveryWaitsForUser(app, agent)) {
                     if (comptime @hasField(App, "auth")) {
                         if (app.auth.pickerView().active) app.auth.closePicker(app.alloc);
                     }
@@ -5037,15 +5037,26 @@ pub fn Runtime(comptime App: type) type {
             }
         }
 
-        /// Whether the status row shows a request that waits for the user.
-        fn recoveryWaitsForUser(app: *App) bool {
+        /// Whether the status row shows a request that waits for the user, and
+        /// `agent`, the agent on screen, has not answered it yet.
+        fn recoveryWaitsForUser(app: *App, agent: *const AppAgent) bool {
             if (comptime !@hasDecl(@TypeOf(app.shell), "worker_status_state")) return false;
+            if (recoveryAnswerUnread(agent)) return false;
             return app.shell.worker_status_state().waitsForUser();
         }
 
-        fn recoveryTakesContinue(app: *App) bool {
+        fn recoveryTakesContinue(app: *App, agent: *const AppAgent) bool {
             if (comptime !@hasDecl(@TypeOf(app.shell), "worker_status_state")) return false;
+            if (recoveryAnswerUnread(agent)) return false;
             return app.shell.worker_status_state().takesContinue();
+        }
+
+        /// Whether `agent`'s status row may still show a wait the person
+        /// answered, before the worker's next status drains.
+        fn recoveryAnswerUnread(agent: *const AppAgent) bool {
+            if (comptime !@hasField(AppAgent, "worker")) return false;
+            if (comptime !@hasDecl(@TypeOf(agent.worker), "recoveryAnswerUnread")) return false;
+            return agent.worker.recoveryAnswerUnread();
         }
 
         fn cancelCompactCommandMenu(app: *App) bool {

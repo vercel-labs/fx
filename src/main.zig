@@ -19663,6 +19663,67 @@ test "wait card: the sign-in wait is read for the subagent, not the screen" {
     try std.testing.expect(App.AgentsAppRuntime.agentWaitsForSignIn(&app, &app.main_agent));
 }
 
+test "a sign-in wait the person already answered is not read as waiting before the worker's next status drains" {
+    const alloc = std.testing.allocator;
+    var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(io_mod.getIo());
+    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+    defer app.shell.deinit(alloc);
+    defer app.pacer.deinit(alloc);
+    defer app.input_runtime.deinit(alloc);
+    defer App.AgentsAppRuntime.deinitChildren(&app);
+    const signer = try addTestChildAgent(&app, "signer-id");
+    defer for ([_]*agents.Agent{ &app.main_agent, &signer.agent }) |agent| {
+        agent.approval_prompt.deinit(alloc);
+        agent.question_prompt.deinit(alloc);
+    };
+
+    signer.agent.worker.worker_processing = true;
+    signer.screen.transcript.notebook.worker_status.set_route_recovery(.{ .kind = .need_user, .need = .sign_in });
+    app.shell.worker_status_state().set_route_recovery(.{ .kind = .need_user, .need = .sign_in });
+    defer _ = app.shell.worker_status_state().clear();
+    try std.testing.expect(App.AgentsAppRuntime.agentWaitsForSignIn(&app, &signer.agent));
+    try std.testing.expect(App.AgentsAppRuntime.agentWaitsForSignIn(&app, &app.main_agent));
+
+    // A finished sign-in continued both; their rows still show the old wait.
+    signer.agent.worker.requestRecoveryContinue();
+    app.main_agent.worker.requestRecoveryContinue();
+    try std.testing.expect(!App.AgentsAppRuntime.agentWaitsForSignIn(&app, &signer.agent));
+    try std.testing.expect(!App.AgentsAppRuntime.agentWaitsForSignIn(&app, &app.main_agent));
+}
+
+test "Enter and Esc on a wait the person already answered neither answer it again nor end it before the worker's next status drains" {
+    const alloc = std.testing.allocator;
+    for ([_]bool{ false, true }) |answered| {
+        var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+        defer sink.close(io_mod.getIo());
+        var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+        defer app.shell.deinit(alloc);
+        defer app.pacer.deinit(alloc);
+        defer app.input_runtime.deinit(alloc);
+        app.shell.worker_status_state().set_route_recovery(.{ .kind = .need_user });
+        defer _ = app.shell.worker_status_state().clear();
+        app.main_agent.worker.worker_processing = true;
+        app.main_agent.worker.active_turn_id = 7;
+        app.main_agent.stream.active = true;
+
+        if (answered) {
+            // The first Enter answers the wait, and the worker takes the answer.
+            try sendTerminalBytes(&app, "\r");
+            try std.testing.expect(app.main_agent.worker.recovery_continue_requested.swap(false, .seq_cst));
+            // Its resend's status has not drained: a second Enter sends no
+            // second answer.
+            try sendTerminalBytes(&app, "\r");
+            try std.testing.expect(!app.main_agent.worker.recovery_continue_requested.load(.seq_cst));
+        }
+
+        // One Esc ends a wait, but not the resend an answer started.
+        try sendTerminalBytes(&app, "\x1b");
+        try App.InputAppRuntime.routeQuietTerminalAction(&app, io_mod.milliTimestamp(), 0, App.input_limits, max_prompt_history);
+        try std.testing.expectEqual(!answered, app.main_agent.worker.isTurnCancelRequested());
+    }
+}
+
 test "Right, Space, and Enter on /provider refuse while a request waits for an answer with a prompt queued, and open the next column with none" {
     const alloc = std.testing.allocator;
     const busy = "Provider switching is unavailable until active and queued work finishes.";
@@ -24441,6 +24502,19 @@ test "an answered subagent wait card is not lent again before the worker's next 
 
     // Retry on the card hides it the same way until the worker's next status drains.
     _ = try App.AgentsAppRuntime.answerWaitCard(app, .retry);
+    try std.testing.expect(!app.requestWaitsForUser(&helper.agent));
+    App.AgentsAppRuntime.lendPrompt(app);
+    try std.testing.expect(app.wait_card_lender == null);
+    try std.testing.expect(!app.main_agent.wait_card_prompt.isActive());
+
+    // Cancel on the card (Esc) hides it the same way: the main loop lends in
+    // the same pass that took the key, long before the worker sees the
+    // cancel and clears the row.
+    testLiveWait(app, helper, refused);
+    App.AgentsAppRuntime.lendPrompt(app);
+    try std.testing.expect(app.wait_card_lender == helper);
+    _ = try App.AgentsAppRuntime.answerWaitCard(app, .cancel);
+    try std.testing.expect(helper.agent.worker.isTurnCancelRequested());
     try std.testing.expect(!app.requestWaitsForUser(&helper.agent));
     App.AgentsAppRuntime.lendPrompt(app);
     try std.testing.expect(app.wait_card_lender == null);
