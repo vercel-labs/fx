@@ -343,7 +343,7 @@ fn resolve_literal_path(
     const resolved = switch (mode) {
         .existing => try io_mod.realpathAlloc(arena, input.absolute),
         .create => if (scope == .workspace_or_external_create and input.external_intent)
-            try resolveAbsoluteCreateTargetPath(arena, input.absolute, 0)
+            try resolveAbsoluteCreateTargetPath(arena, input.absolute)
         else
             try resolveCreateTargetPath(arena, workspace_root, input.absolute),
     };
@@ -1049,6 +1049,9 @@ pub fn resolveCreateTargetPath(
     };
 }
 
+/// The most links and folds `resolveAbsoluteCreateTargetPath` follows from the path it is given.
+pub const max_create_target_links = 16;
+
 pub fn resolveCreateTargetFromNearestExisting(
     arena: std.mem.Allocator,
     workspace_root: []const u8,
@@ -1092,21 +1095,40 @@ pub fn resolveCreateTargetFromNearestExisting(
 }
 
 /// Resolves `absolute`, which may not exist yet, through its nearest existing
-/// parent and every symlink on the way, with no workspace check. `depth` is 0
-/// for a caller outside this file. Past 16 links the path loops, as the system
-/// finds too. The result lives in `arena`.
-pub fn resolveAbsoluteCreateTargetPath(
-    arena: std.mem.Allocator,
-    absolute: []const u8,
-    depth: usize,
-) anyerror![]const u8 {
-    if (depth > 16) return error.SymLinkLoop;
+/// parent and every symlink on the way, with no workspace check. Links that
+/// come back to a path already resolved fail with `error.SymLinkLoop`, as the
+/// system would loop on them too. The result lives in `arena`.
+pub fn resolveAbsoluteCreateTargetPath(arena: std.mem.Allocator, absolute: []const u8) anyerror![]const u8 {
+    var trail: CreateTargetTrail = .{};
+    return resolveCreateTargetAlong(arena, absolute, &trail);
+}
 
+fn resolveCreateTargetAlong(arena: std.mem.Allocator, absolute: []const u8, trail: *CreateTargetTrail) anyerror![]const u8 {
+    try trail.add(absolute);
     return io_mod.realpathAlloc(arena, absolute) catch |err| switch (err) {
-        error.FileNotFound => try resolveAbsoluteCreateTargetFromNearestExisting(arena, absolute, depth),
+        error.FileNotFound => try resolveAbsoluteCreateTargetFromNearestExisting(arena, absolute, trail),
         else => return err,
     };
 }
+
+/// The paths one `resolveAbsoluteCreateTargetPath` call has resolved, the first one included, which tell links that
+/// loop from a long chain of them.
+const CreateTargetTrail = struct {
+    paths: [max_create_target_links + 1][]const u8 = undefined,
+    len: usize = 0,
+
+    /// Adds `path`, which must live as long as the trail. A path met again loops. Past the limit, fx cannot tell
+    /// where the links end, while the system may still follow them to a file, so the place stays one fx could not
+    /// check, with the error it had before loops were told apart, never one where no file can be.
+    fn add(self: *CreateTargetTrail, path: []const u8) !void {
+        for (self.paths[0..self.len]) |earlier| {
+            if (std.mem.eql(u8, earlier, path)) return error.SymLinkLoop;
+        }
+        if (self.len == self.paths.len) return error.PathOutsideWorkspace;
+        self.paths[self.len] = path;
+        self.len += 1;
+    }
+};
 
 /// Whether `err` from `resolveAbsoluteCreateTargetPath` means no file can be at the path: a file stands where a folder
 /// must be, its links loop, which the system refuses too, or no folder on it exists. Any other error, such as a folder
@@ -1335,7 +1357,7 @@ test "a path below a chain of links through files resolves up to the hop limit a
 fn resolveAbsoluteCreateTargetFromNearestExisting(
     arena: std.mem.Allocator,
     absolute: []const u8,
-    depth: usize,
+    trail: *CreateTargetTrail,
 ) anyerror![]const u8 {
     var missing_components: std.ArrayList([]const u8) = .empty;
     defer missing_components.deinit(arena);
@@ -1349,7 +1371,7 @@ fn resolveAbsoluteCreateTargetFromNearestExisting(
             }
 
             if (!hasDotPart(missing_components.items)) return joinReversed(arena, existing, missing_components.items);
-            return resolveAbsoluteCreateTargetPath(arena, try foldBelowRealFolder(arena, existing, missing_components.items), depth + 1);
+            return resolveCreateTargetAlong(arena, try foldBelowRealFolder(arena, existing, missing_components.items), trail);
         } else |err| switch (err) {
             error.FileNotFound => {
                 if (try symlinkTargetAbsolute(arena, current)) |target| {
@@ -1359,7 +1381,7 @@ fn resolveAbsoluteCreateTargetFromNearestExisting(
                         i -= 1;
                         resolved_target = try std.Io.Dir.path.join(arena, &.{ resolved_target, missing_components.items[i] });
                     }
-                    return resolveAbsoluteCreateTargetPath(arena, resolved_target, depth + 1);
+                    return resolveCreateTargetAlong(arena, resolved_target, trail);
                 }
 
                 const basename = std.Io.Dir.path.basename(current);
@@ -1391,7 +1413,7 @@ fn ensureCreateTargetSymlinksInsideWorkspace(
         } else |err| switch (err) {
             error.FileNotFound => {
                 if (try symlinkTargetAbsolute(arena, current)) |target| {
-                    try ensurePathInsideWorkspace(workspace_root, try resolveAbsoluteCreateTargetPath(arena, target, 1));
+                    try ensurePathInsideWorkspace(workspace_root, try resolveAbsoluteCreateTargetPath(arena, target));
                 }
 
                 const basename = std.Io.Dir.path.basename(current);
@@ -2825,13 +2847,13 @@ test "symlinkTargetAbsolute and resolveWorkspacePathEntryExisting return NotDir 
     try std.testing.expectError(error.NotDir, symlinkTargetAbsolute(arena, parent_blocked));
     try std.testing.expectError(error.NotDir, resolveWorkspacePathEntryExisting(arena, ws, "blocker/child"));
     try std.testing.expectError(error.NotDir, resolveCreateTargetFromNearestExisting(arena, ws, parent_blocked));
-    try std.testing.expectError(error.NotDir, resolveAbsoluteCreateTargetPath(arena, parent_blocked, 0));
+    try std.testing.expectError(error.NotDir, resolveAbsoluteCreateTargetPath(arena, parent_blocked));
 
     const ancestor_blocked = try std.Io.Dir.path.join(arena, &.{ ws, "blocker", "sub", "child" });
     try std.testing.expectError(error.NotDir, symlinkTargetAbsolute(arena, ancestor_blocked));
     try std.testing.expectError(error.NotDir, resolveWorkspacePathEntryExisting(arena, ws, "blocker/sub/child"));
     try std.testing.expectError(error.NotDir, resolveCreateTargetFromNearestExisting(arena, ws, ancestor_blocked));
-    try std.testing.expectError(error.NotDir, resolveAbsoluteCreateTargetPath(arena, ancestor_blocked, 0));
+    try std.testing.expectError(error.NotDir, resolveAbsoluteCreateTargetPath(arena, ancestor_blocked));
 }
 
 test "a dangling relative symlink with .. resolves from the folder its link really sits in" {
@@ -2855,7 +2877,7 @@ test "a dangling relative symlink with .. resolves from the folder its link real
     // The target stays unfolded, for the system to follow `linked` before it applies `..`.
     const unfolded = try std.Io.Dir.path.join(arena, &.{ top, "linked", "../target.txt" });
     try std.testing.expectEqualStrings(unfolded, (try symlinkTargetAbsolute(arena, through_link)).?);
-    try std.testing.expectEqualStrings(expected, try resolveAbsoluteCreateTargetPath(arena, through_link, 0));
+    try std.testing.expectEqualStrings(expected, try resolveAbsoluteCreateTargetPath(arena, through_link));
 }
 
 test "a dangling symlink whose target passes a symlinked folder before .. resolves as the system does" {
@@ -2895,7 +2917,7 @@ test "a dangling symlink whose target passes a symlinked folder before .. resolv
         for (case.expected, 1..) |part, index| expected_parts[index] = part;
         const expected = try std.Io.Dir.path.join(arena, expected_parts[0 .. case.expected.len + 1]);
         const link = try std.Io.Dir.path.join(arena, &.{ top, "fx", case.link });
-        try std.testing.expectEqualStrings(expected, try resolveAbsoluteCreateTargetPath(arena, link, 0));
+        try std.testing.expectEqualStrings(expected, try resolveAbsoluteCreateTargetPath(arena, link));
     }
 }
 
@@ -2963,7 +2985,35 @@ test "a dangling symlink that loops through a missing folder is a loop, where no
     const top = try io_mod.dirRealpathAlloc(arena, tmp.dir, ".");
     const loop = try std.Io.Dir.path.join(arena, &.{ top, "loop.json" });
 
-    try std.testing.expectError(error.SymLinkLoop, resolveAbsoluteCreateTargetPath(arena, loop, 0));
+    try std.testing.expectError(error.SymLinkLoop, resolveAbsoluteCreateTargetPath(arena, loop));
+}
+
+test "a dangling chain of links resolves up to the hop limit, and past it the place stays unknown, not empty" {
+    const alloc = std.testing.allocator;
+    const io = io_mod.getIo();
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const top = try io_mod.dirRealpathAlloc(arena, tmp.dir, ".");
+    // No link in either chain comes back to one before it, and the system follows each one to `end.json`, so past
+    // fx's limit the place is one fx cannot check, never one where no file can be.
+    for ([_]usize{ max_create_target_links, max_create_target_links + 1 }) |links| {
+        const prefix = try arena.print("chain{d}_", .{links});
+        for (0..links) |index| {
+            const next = if (index + 1 == links) try arena.print("{s}end.json", .{prefix}) else try arena.print("{s}{d}", .{ prefix, index + 1 });
+            try tmp.dir.symLink(io, next, try arena.print("{s}{d}", .{ prefix, index }), .{});
+        }
+        const first = try arena.print("{s}/{s}0", .{ top, prefix });
+        const resolved = resolveAbsoluteCreateTargetPath(arena, first);
+        if (links > max_create_target_links) {
+            try std.testing.expectError(error.PathOutsideWorkspace, resolved);
+            continue;
+        }
+        try std.testing.expectEqualStrings(try arena.print("{s}/{s}end.json", .{ top, prefix }), try resolved);
+    }
 }
 
 test "bounded resolver applies .. in an intermediate symlink's target after the links before it" {

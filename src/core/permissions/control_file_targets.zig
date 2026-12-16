@@ -165,7 +165,7 @@ fn resolveUnder(arena: std.mem.Allocator, base: []const u8, parts: []const []con
 /// `path` resolved as the file tools resolve a target. Out of memory is returned: an unresolved path would not name
 /// a target that resolves through a symlink, so the change would pass.
 fn resolve(arena: std.mem.Allocator, path: []const u8) !Resolution {
-    const value = pathing.resolveAbsoluteCreateTargetPath(arena, path, 0) catch |err| {
+    const value = pathing.resolveAbsoluteCreateTargetPath(arena, path) catch |err| {
         if (err == error.OutOfMemory) return error.OutOfMemory;
         if (pathing.nothingCanBeThere(err)) return .nothing;
         return .{ .unchecked = try blockedFolder(arena, path) };
@@ -298,7 +298,7 @@ const FxFolder = struct { raw: []const u8, resolved: []const u8 };
 fn fxFolder(arena: std.mem.Allocator) !?FxFolder {
     const home = io_mod.homeDir() orelse return null;
     const raw = (try profile_paths.activeRoot(arena, home)) orelse return null;
-    const resolved = pathing.resolveAbsoluteCreateTargetPath(arena, raw, 0) catch |err| switch (err) {
+    const resolved = pathing.resolveAbsoluteCreateTargetPath(arena, raw) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => raw,
     };
@@ -486,7 +486,7 @@ fn displayTarget(arena: std.mem.Allocator, target: []const u8) ![]const u8 {
         if (isInside(root, target)) return arena.print("{s}{s}", .{ profile_paths.displayRoot(), target[root.len..] });
     }
     const home = io_mod.homeDir() orelse return target;
-    const resolved = pathing.resolveAbsoluteCreateTargetPath(arena, home, 0) catch |err| switch (err) {
+    const resolved = pathing.resolveAbsoluteCreateTargetPath(arena, home) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => home,
     };
@@ -1148,4 +1148,27 @@ test "a dangling control link that loops through a missing folder leads to no fi
     try fx.tmp.dir.symLink(io_mod.getIo(), "missing/../mcp.json", "home/.fx/mcp.json", .{});
     try std.testing.expectEqual(Control.none, try fx.classifyAt(alloc, "workspace/notes.md"));
     try std.testing.expectEqual(Control.person_only, try fx.classifyAt(alloc, "home/.fx/mcp.json"));
+}
+
+test "a control link at the head of a chain longer than fx follows makes the file at its end count" {
+    const alloc = std.testing.allocator;
+    var fx: SymlinkFixture = undefined;
+    try fx.init(alloc);
+    defer fx.deinit(alloc);
+    const io = io_mod.getIo();
+    // `~/.fx/settings.json` leads through more links than fx follows, none of them back to an earlier one, to a
+    // missing workspace file. The system follows them all, so a write there writes the settings file.
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const links = pathing.max_create_target_links + 1;
+    for (0..links) |index| {
+        const name = if (index == 0) "home/.fx/settings.json" else try arena.print("home/dotfiles/chain{d}", .{index});
+        const next = if (index + 1 == links)
+            try arena.print("{s}/workspace/settings-end.json", .{fx.top})
+        else
+            try arena.print("{s}/home/dotfiles/chain{d}", .{ fx.top, index + 1 });
+        try fx.tmp.dir.symLink(io, next, name, .{});
+    }
+    try std.testing.expectEqual(Control.unchecked, try fx.classifyAt(alloc, "workspace/settings-end.json"));
 }
