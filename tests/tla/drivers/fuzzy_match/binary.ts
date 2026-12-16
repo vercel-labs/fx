@@ -27,12 +27,12 @@ export const SKILLS = [
   { root: ".fx", label: "global .fx", dir: "fx-commit", name: "fx-commit", description: "Land work with a signed commit" },
   { root: ".fx", label: "global .fx", dir: "zig-best-practices", name: "zig-best-practices", description: "Write robust Zig code" },
   { root: ".fx", label: "global .fx", dir: "zqdir", name: "deploy-check", description: "Check a deploy before release" },
-  { root: ".codex", label: "global .codex", dir: "workflow-helper", name: "workflow-helper", description: "Simplify workflows" },
-  { root: ".codex", label: "global .codex", dir: "create-issue", name: "create-issue", description: "Open a ticket in the tracker" },
+  { root: ".agents", label: "global .agents", dir: "workflow-helper", name: "workflow-helper", description: "Simplify workflows" },
+  { root: ".agents", label: "global .agents", dir: "create-issue", name: "create-issue", description: "Open a ticket in the tracker" },
   { root: ".agents", label: "global .agents", dir: "release-notes", name: "release-notes", description: "Draft the changelog" },
 ];
 export const SKILL_QUERIES = [
-  "fx", "fx commit", "fxcommit", "commit", "zbp", "workflow", "ticket", "codex", "zqdir", "rn",
+  "fx", "fx commit", "fxcommit", "commit", "zbp", "workflow", "ticket", "agents", "zqdir", "rn",
   "release notes", "-", "z", "nosuch",
 ];
 

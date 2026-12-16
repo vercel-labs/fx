@@ -107,7 +107,7 @@ fn readDisk(context: ?*anyopaque, arena: std.mem.Allocator, path: []const u8) st
         else => return .unreadable,
     };
     defer file.close(io);
-    const bytes = io_mod.readFileToEnd(arena, &file, max_auth_file_bytes) catch |err| switch (err) {
+    const bytes = io_mod.readFileToEnd(arena, &file, max_auth_file_bytes + 1) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return .unreadable,
     };
@@ -948,4 +948,23 @@ test "config.json gives a team id or none, and a team id is non-empty, bounded, 
 
 test "every saved input of the vercel_cli_config fuzz target starts with the length of the bytes it holds, within its buffer" {
     try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").vercel_cli_config, max_cli_config_bytes);
+}
+
+test "disk reads an auth file of exactly max_auth_file_bytes" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const head = "{\"token\":\"vca_full\"}";
+    const full = try arena.alloc(u8, max_auth_file_bytes);
+    @memcpy(full[0..head.len], head);
+    @memset(full[head.len..], ' ');
+    try tmp.dir.writeFile(io_mod.getIo(), .{ .sub_path = "auth.json", .data = full });
+    const dir_path = try io_mod.dirRealpathAlloc(arena, tmp.dir, ".");
+    const path = try std.Io.Dir.path.join(arena, &.{ dir_path, "auth.json" });
+    const read = try disk.read(null, arena, path);
+    try std.testing.expect(read == .bytes);
+    try std.testing.expectEqual(max_auth_file_bytes, read.bytes.len);
+    try std.testing.expect((try parseAuthJson(arena, read.bytes, test_now)) != .missing);
 }

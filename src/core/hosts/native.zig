@@ -3,10 +3,10 @@ const builtin = @import("builtin");
 const host = @import("host.zig");
 const native_secret_store = @import("native_secret_store.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
+const secret = @import("../auth/secret.zig");
 const io_mod = @import("../shared/io.zig");
 const process_group = @import("../shared/process_group.zig");
 const testing_close_hold = @import("../shared/testing_close_hold.zig");
-const child_wait = @import("../shared/child_wait.zig");
 const poll_once = @import("../shared/poll_once.zig");
 const signal_storm = @import("../shared/testing_signal_storm.zig");
 const testing_pid = @import("../shared/testing_pid.zig");
@@ -15,7 +15,6 @@ pub const clipboard = host.Clipboard{
     .copy_fn = copyToClipboard,
     .copy_file_fn = copy_file_to_clipboard,
     .read_text_fn = read_clipboard_text,
-    .starts_child = clipboardCommand(builtin.target.os.tag) != null and clipboardReadCommand(builtin.target.os.tag) != null,
 };
 
 pub const secret_store = native_secret_store.provider;
@@ -46,8 +45,7 @@ fn runClipboardCopy(
         return error.CopyFailed;
     };
     var child = spawned.child;
-    defer child_wait.killAndReap(&child, "clipboard copy");
-    defer process_group.release(spawned.slot);
+    defer process_group.killAndReap(&child, spawned.slot, "clipboard copy");
 
     const stdin = child.stdin orelse {
         debug_trace.logf("host", "clipboard copy failed reason=stdin_unavailable", .{});
@@ -66,7 +64,7 @@ fn runClipboardCopy(
         return error.CopyFailed;
     };
 
-    const term = child_wait.waitWithDeadline(&child, deadline) catch |err| {
+    const term = process_group.waitWithDeadline(&child, spawned.slot, deadline) catch |err| {
         debug_trace.logf("host", "clipboard copy wait failed err={s}", .{@errorName(err)});
         return error.CopyFailed;
     };
@@ -184,13 +182,10 @@ fn run_clipboard_process(
         .stderr = .pipe,
     }, .{});
     var child = spawned.child;
-    defer child_wait.killAndReap(&child, "clipboard file copy");
-    defer process_group.release(spawned.slot);
+    defer process_group.killAndReap(&child, spawned.slot, "clipboard file copy");
     defer close_clipboard_process_streams(&child);
 
-    const term = try child_wait.waitWithDeadline(&child, deadline);
-    // Reaped, so its id is free: the listing ends before the output is read.
-    process_group.release(spawned.slot);
+    const term = try process_group.waitWithDeadline(&child, spawned.slot, deadline);
     const stderr = try collect_clipboard_process_output(alloc, &child, deadline);
     return .{
         .term = term,
@@ -277,6 +272,9 @@ const ClipboardReadResult = struct {
 
 // Both pipes are drained before the child is waited on: a child that fills a
 // pipe cannot exit until it is read, so waiting first would time out large text.
+// The text may be a key the person copied (`RULES.md` R4.8), so the buffers
+// grow through `secret.Wiping`: every block they give back is wiped first. The
+// caller frees `text` with `secret.zeroAndFree`.
 fn collect_clipboard_read_output(
     alloc: std.mem.Allocator,
     child: *std.process.Child,
@@ -285,7 +283,8 @@ fn collect_clipboard_read_output(
 ) !ClipboardReadOutput {
     var multi_reader_buffer: std.Io.File.MultiReader.Buffer(2) = undefined;
     var multi_reader: std.Io.File.MultiReader = undefined;
-    multi_reader.init(alloc, io_mod.getIo(), multi_reader_buffer.toStreams(), &.{ child.stdout.?, child.stderr.? });
+    var wiping: secret.Wiping = .init(alloc);
+    multi_reader.init(wiping.allocator(), io_mod.getIo(), multi_reader_buffer.toStreams(), &.{ child.stdout.?, child.stderr.? });
     defer multi_reader.deinit();
 
     const stdout_reader = multi_reader.reader(0);
@@ -300,7 +299,7 @@ fn collect_clipboard_read_output(
     try multi_reader.checkAnyError();
 
     const text = try multi_reader.toOwnedSlice(0);
-    errdefer alloc.free(text);
+    errdefer secret.zeroAndFree(alloc, text);
     return .{ .text = text, .stderr = try multi_reader.toOwnedSlice(1) };
 }
 
@@ -317,16 +316,15 @@ fn run_clipboard_read(
         .stderr = .pipe,
     }, .{});
     var child = spawned.child;
-    defer child_wait.killAndReap(&child, "clipboard text read");
-    defer process_group.release(spawned.slot);
+    defer process_group.killAndReap(&child, spawned.slot, "clipboard text read");
     defer close_clipboard_process_streams(&child);
 
     const output = try collect_clipboard_read_output(alloc, &child, deadline, max_stdout_bytes);
     errdefer {
-        alloc.free(output.text);
+        secret.zeroAndFree(alloc, output.text);
         alloc.free(output.stderr);
     }
-    const term = try child_wait.waitWithDeadline(&child, deadline);
+    const term = try process_group.waitWithDeadline(&child, spawned.slot, deadline);
     return .{ .term = term, .text = output.text, .stderr = output.stderr };
 }
 
@@ -343,8 +341,9 @@ fn noTextTarget(term: std.process.Child.Term, stderr: []const u8) bool {
         std.mem.endsWith(u8, message, " not available");
 }
 
-/// Runs a read command. Returns the stdout bytes, owned by the caller, or null
-/// when the read worked but found no text. Every failed read is an error.
+/// Runs a read command. Returns the stdout bytes, owned by the caller, who
+/// frees them with `secret.zeroAndFree`, or null when the read worked but
+/// found no text. Every failed read is an error.
 fn runClipboardTextRead(
     alloc: std.mem.Allocator,
     argv: []const []const u8,
@@ -362,16 +361,16 @@ fn runClipboardTextRead(
     };
     defer alloc.free(result.stderr);
     if (noTextTarget(result.term, result.stderr)) {
-        alloc.free(result.text);
+        secret.zeroAndFree(alloc, result.text);
         return null;
     }
     if (!copySucceeded(result.term)) {
-        alloc.free(result.text);
+        secret.zeroAndFree(alloc, result.text);
         logUnsuccessfulTerm("text read", result.term);
         return error.ReadFailed;
     }
     if (result.text.len == 0) {
-        alloc.free(result.text);
+        secret.zeroAndFree(alloc, result.text);
         return null;
     }
     return result.text;
@@ -472,6 +471,30 @@ test "native clipboard read returns stdout bytes unchanged" {
     )).?;
     defer std.testing.allocator.free(text);
     try std.testing.expectEqualStrings("a\r\nb", text);
+}
+
+test "native clipboard read gives back no buffer that held the clipboard text, on success or failure" {
+    const testing_allocator = @import("../shared/testing_allocator.zig");
+    // The text may be a key the person copied (`RULES.md` R4.8). It is long,
+    // so the reader's buffer grows while it reads.
+    const print_key = "printf 'sk-NATIVE-CLIPBOARD-6089'; head -c 16384 /dev/zero | tr '\\0' x";
+    {
+        var scan: testing_allocator.ReleaseScan = .{ .needle = "sk-NATIVE-CLIPBOARD-6089" };
+        const text = (try runClipboardTextRead(scan.allocator(), &.{ "sh", "-c", print_key }, testReadDeadline(5000), max_clipboard_text_bytes)).?;
+        try std.testing.expect(std.mem.startsWith(u8, text, "sk-NATIVE-CLIPBOARD-6089"));
+        secret.zeroAndFree(scan.allocator(), text);
+        try scan.expectWiped();
+    }
+    {
+        var scan: testing_allocator.ReleaseScan = .{ .needle = "sk-NATIVE-CLIPBOARD-6089" };
+        try std.testing.expectError(error.ReadFailed, runClipboardTextRead(
+            scan.allocator(),
+            &.{ "sh", "-c", print_key ++ "; exit 3" },
+            testReadDeadline(5000),
+            max_clipboard_text_bytes,
+        ));
+        try scan.expectWiped();
+    }
 }
 
 test "native clipboard read treats xclip's no-text message as an empty clipboard" {
@@ -659,6 +682,73 @@ test "native clipboard copy delivers a large text in order to a helper that read
     const copied = try tmp.dir.readFileAlloc(io, "copied.bin", alloc, .limited(one_mebibyte_bytes + 1));
     defer alloc.free(copied);
     try std.testing.expectEqualSlices(u8, text, copied);
+}
+
+/// What `process_group.test_before_kill` saw: whether it ran, and whether the
+/// process door still listed the child it was about to kill.
+var kill_seen: std.atomic.Value(bool) = .init(false);
+var listed_at_kill: std.atomic.Value(bool) = .init(false);
+
+fn recordListedAtKill(pid: std.posix.pid_t) void {
+    listed_at_kill.store(process_group.stopOfListedForTest(pid) != null, .seq_cst);
+    kill_seen.store(true, .seq_cst);
+}
+
+fn expectListedAtKill() !void {
+    try std.testing.expect(kill_seen.load(.seq_cst));
+    try std.testing.expect(listed_at_kill.load(.seq_cst));
+    kill_seen.store(false, .seq_cst);
+    listed_at_kill.store(false, .seq_cst);
+}
+
+test "each clipboard helper still lists a child that outlives its deadline when it kills it" {
+    const alloc = std.testing.allocator;
+    kill_seen.store(false, .seq_cst);
+    process_group.test_before_kill = recordListedAtKill;
+    defer process_group.test_before_kill = null;
+    const sleeper: []const []const u8 = &.{ "/bin/sh", "-c", "exec sleep 30" };
+
+    try std.testing.expectError(error.CopyFailed, runClipboardCopy(sleeper, testReadDeadline(100), "text"));
+    try expectListedAtKill();
+    try std.testing.expectError(error.Timeout, run_clipboard_process(alloc, sleeper, testReadDeadline(100)));
+    try expectListedAtKill();
+    try std.testing.expectError(error.Timeout, run_clipboard_read(alloc, sleeper, testReadDeadline(100), 1024));
+    try expectListedAtKill();
+}
+
+/// What `process_group.test_before_reap` saw: whether it ran, and whether the
+/// process door still listed the child it was about to reap.
+var reap_seen: std.atomic.Value(bool) = .init(false);
+var listed_at_reap: std.atomic.Value(bool) = .init(false);
+
+fn recordListedAtReap(pid: std.posix.pid_t) void {
+    listed_at_reap.store(process_group.stopOfListedForTest(pid) != null, .seq_cst);
+    reap_seen.store(true, .seq_cst);
+}
+
+fn expectUnlistedAtReap() !void {
+    try std.testing.expect(reap_seen.load(.seq_cst));
+    try std.testing.expect(!listed_at_reap.load(.seq_cst));
+    reap_seen.store(false, .seq_cst);
+    listed_at_reap.store(true, .seq_cst);
+}
+
+test "each clipboard helper ends the listing of a child that exited before it reaps the child" {
+    const alloc = std.testing.allocator;
+    reap_seen.store(false, .seq_cst);
+    listed_at_reap.store(true, .seq_cst);
+    process_group.test_before_reap = recordListedAtReap;
+    defer process_group.test_before_reap = null;
+
+    try runClipboardCopy(&.{ "/bin/sh", "-c", "cat >/dev/null" }, testReadDeadline(5000), "text");
+    try expectUnlistedAtReap();
+    const copied = try run_clipboard_process(alloc, &.{ "/bin/sh", "-c", "exit 0" }, testReadDeadline(5000));
+    alloc.free(copied.stderr);
+    try expectUnlistedAtReap();
+    const read = try run_clipboard_read(alloc, &.{ "/bin/sh", "-c", "printf ok" }, testReadDeadline(5000), 1024);
+    alloc.free(read.text);
+    alloc.free(read.stderr);
+    try expectUnlistedAtReap();
 }
 
 test "the clipboard helpers hold at the process door once a close saved" {

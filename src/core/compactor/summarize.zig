@@ -276,6 +276,7 @@ fn finish(alloc: Allocator, compacted: Compacted, limit: usize) Allocator.Error!
 fn copyCompacted(out: Allocator, compacted: Compacted) Allocator.Error!Compacted {
     var copy = compacted;
     const entries = try out.alloc(checkpoint.Entry, compacted.entries.len);
+    // check_alloc_literals: `out` is the result's arena, `arena.allocator()` in this file's only caller.
     for (entries, compacted.entries) |*slot, entry| slot.* = .{ .id = try out.dupe(u8, entry.id), .text = try out.dupe(u8, entry.text) };
     copy.entries = entries;
     const used = try out.alloc(checkpoint.Used, compacted.used.len);
@@ -288,6 +289,7 @@ fn copyCompacted(out: Allocator, compacted: Compacted) Allocator.Error!Compacted
     const turns = try out.alloc(checkpoint.Turn, compacted.turns.len);
     for (turns, compacted.turns) |*slot, turn| slot.* = try copyTurn(out, turn);
     copy.turns = turns;
+    // check_alloc_literals: `out` is the result's arena, `arena.allocator()` in this file's only caller.
     if (compacted.open) |open| copy.open = .{
         .users = try dupeAll(out, open.users),
         .work = try out.dupe(u8, open.work),
@@ -644,6 +646,7 @@ fn compactPart(alloc: Allocator, kept: Allocator, lists: Allocator, request: Req
     // entries follow it.
     const shown = try lists.alloc(checkpoint.Turn, earlier.turns.len + complete_end);
     @memcpy(shown[0..earlier.turns.len], earlier.turns);
+    // check_alloc_literals: `kept` is the compaction's kept arena, `kept_state.allocator()` in every caller.
     for (shown[earlier.turns.len..], turns[0..complete_end]) |*slot, turn| slot.* = .{
         .number = turn.number,
         .users = try kept.dupe([]const u8, turn.users),
@@ -655,7 +658,9 @@ fn compactPart(alloc: Allocator, kept: Allocator, lists: Allocator, request: Req
     };
     const entries = try lists.alloc(checkpoint.Entry, earlier.entries.len + written.entries.len);
     @memcpy(entries[0..earlier.entries.len], earlier.entries);
+    // check_alloc_literals: `kept` is the compaction's kept arena, `kept_state.allocator()` in every caller.
     for (entries[earlier.entries.len..], written.entries) |*slot, entry| slot.* = .{ .id = try kept.dupe(u8, entry.id), .text = try kept.dupe(u8, entry.text) };
+    // check_alloc_literals: `kept` is the compaction's kept arena, `kept_state.allocator()` in every caller.
     const compacted: Compacted = .{
         .entries = entries,
         .used = try ledger.addUsed(lists, earlier.used, try toolCalls(scratch, turns), request.toolbox_name),
@@ -663,6 +668,7 @@ fn compactPart(alloc: Allocator, kept: Allocator, lists: Allocator, request: Req
         .ledger_count = earlier.ledger_count,
         .highest = checkpoint.highestIds(.{ .entries = entries, .highest = earlier.highest }),
         .turns = shown,
+        // check_alloc_literals: `kept` is the compaction's kept arena, `kept_state.allocator()` in every caller.
         .open = if (open_index) |index| .{
             .users = try kept.dupe([]const u8, turns[index].users),
             .work = try turnWork(kept, turns[index], written.work(0)),
@@ -801,6 +807,7 @@ fn byNumber(_: void, a: lint.Record, b: lint.Record) bool {
 
 /// A copy of `turn` made with `alloc`.
 fn copyTurn(alloc: Allocator, turn: checkpoint.Turn) Allocator.Error!checkpoint.Turn {
+    // check_alloc_literals: `alloc` is `copyCompacted`'s `out` arena, this function's only caller.
     return .{
         .number = turn.number,
         .users = try dupeAll(alloc, turn.users),
@@ -814,6 +821,7 @@ fn copyTurn(alloc: Allocator, turn: checkpoint.Turn) Allocator.Error!checkpoint.
 
 fn copyTools(alloc: Allocator, tools: []const checkpoint.Tool) Allocator.Error![]const checkpoint.Tool {
     const copies = try alloc.alloc(checkpoint.Tool, tools.len);
+    // check_alloc_literals: `alloc` is the result's `out` arena, which both callers, `copyCompacted` and `copyTurn`, pass.
     for (copies, tools) |*slot, tool| slot.* = .{ .number = tool.number, .line = try alloc.dupe(u8, tool.line), .why = try alloc.dupe(u8, tool.why) };
     return copies;
 }
@@ -835,6 +843,7 @@ fn toolLines(kept: Allocator, scratch: Allocator, turn: Prepared, written: ledge
     const before = if (turn.continued) |part| part.tools else &.{};
     const lines = try kept.alloc(checkpoint.Tool, before.len + turn.tools.len);
     @memcpy(lines[0..before.len], before);
+    // check_alloc_literals: `kept` is `compactPart`'s kept arena.
     for (lines[before.len..], turn.tools) |*slot, tool| slot.* = .{
         .number = tool.number,
         .line = try kept.dupe(u8, try codeLine(scratch, tool)),

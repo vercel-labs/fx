@@ -15,6 +15,7 @@ const fmt_rt = @import("../../core/shared/fmt_rt.zig");
 const tool_presentation = @import("../../core/tooling/tool_presentation.zig");
 const core_types = @import("../../core/shared/types.zig");
 const tool_dispatch = @import("../../core/tooling/tool_dispatch.zig");
+const tool_args = @import("../../core/tooling/tool_args.zig");
 const mcp_call_capability = @import("../../core/tool_bridge/tool_bridge.zig").capability;
 const capability_retrieval = @import("../../core/tooling/capability_retrieval.zig");
 const tool_mcp_runtime = @import("../../core/tooling/tool_mcp_runtime.zig");
@@ -72,6 +73,8 @@ fn failure(alloc: Allocator, message: []const u8) Allocator.Error!tool_dispatch.
     return .{ .failure = try alloc.dupe(u8, message) };
 }
 
+pub const fields = toolbox_core.fields;
+
 pub fn decode(ctx: tool_dispatch.DispatchContext, args_json: []const u8) tool_dispatch.DispatchError!tool_dispatch.DecodeResult {
     // std.json.Stringify cannot write back arguments nested this deep, and
     // toolbox_core.carriedCall carries no such run.
@@ -83,6 +86,8 @@ pub fn decode(ctx: tool_dispatch.DispatchContext, args_json: []const u8) tool_di
     defer parsed.deinit();
     if (parsed.value != .object) return failure(ctx.allocator, "toolbox arguments must be an object");
     const args = parsed.value.object;
+    var decoder: tool_args.ArgsDecoder = .{ .alloc = ctx.allocator, .scratch = ctx.scratch_allocator, .tool = "toolbox" };
+    decoder.onlyFields(args, &fields) catch |err| return .{ .failure = try decoder.takeFailure(err) };
 
     var action: ?Action = null;
     var target: []const u8 = "";
@@ -314,7 +319,7 @@ fn openServer(ctx: tool_dispatch.DispatchContext, input: *const Input) tool_disp
         defer ctx.allocator.free(page);
         return .{ .success = try fmt_rt.allocPrint(
             ctx.allocator,
-            "Tools of MCP server {s}, each with its arguments:\n{s}\n" ++
+            toolbox_core.server_result_prefix ++ "{s}, each with its arguments:\n{s}\n" ++
                 "Run one with toolbox run: its name and arguments matching its schema.",
             .{ input.target, page },
         ) };
@@ -328,7 +333,7 @@ fn openServer(ctx: tool_dispatch.DispatchContext, input: *const Input) tool_disp
     if (listed.status != .ok) return null;
     return .{ .success = try fmt_rt.allocPrint(
         ctx.allocator,
-        "Tools of MCP server {s}, one per line with what it does:\n{s}\n" ++
+        toolbox_core.server_result_prefix ++ "{s}, one per line with what it does:\n{s}\n" ++
             "Search this server for the tools you need, with toolbox search and server \"{s}\", which gives their arguments. " ++
             "Then run one with toolbox run. Or open one tool by its name.",
         .{ input.target, std.mem.trimEnd(u8, listed.bytes, "\n"), input.target },
@@ -481,14 +486,20 @@ fn run(ctx: tool_dispatch.DispatchContext, input: *const Input) tool_dispatch.Di
     return .{ .failure = try ctx.allocator.dupe(u8, why.model) };
 }
 
-/// Skills and MCP tools that match the query, with no side effect: nothing
-/// found becomes callable or joins the tools list. Each tool found carries
-/// its arguments, so the model can run it next; a row with no room for them
-/// says to open it. Server states and sign-in hints are included.
+/// Skills, MCP tools, and the built-in tools behind toolbox that match the
+/// query, with no side effect: nothing found becomes callable or joins the
+/// tools list. Each tool found carries its arguments, so the model can run
+/// it next; a row with no room for them says to open it. Server states and
+/// sign-in hints are included.
 fn search(ctx: tool_dispatch.DispatchContext, input: *const Input) tool_dispatch.DispatchError!tool_dispatch.ToolResult {
     const prepared = lexical_relevance.prepare(input.target) catch
         return .{ .failure = try ctx.allocator.dupe(u8, "toolbox search is too long") };
-    const found = try capability_search_impl.search(ctx, .{
+    var arena_state = std.heap.ArenaAllocator.init(ctx.scratch_allocator);
+    defer arena_state.deinit();
+    // The built-in tools behind toolbox are found too, except by a search of
+    // one server.
+    const builtin_rows = if (input.server == null) try builtinRows(arena_state.allocator(), ctx, &prepared) else &.{};
+    return capability_search_impl.search(ctx, .{
         .query = &prepared,
         // A server's search wakes that server only.
         .kind = if (input.server == null) .all else .mcp,
@@ -498,60 +509,29 @@ fn search(ctx: tool_dispatch.DispatchContext, input: *const Input) tool_dispatch
         .relevance_policy = .intent,
         .load_schemas = false,
         .schemas_in_result = true,
-    });
-    // The built-in tools behind toolbox are found too, except by a search of
-    // one server.
-    if (input.server != null) return found;
-    const runner = ctx.toolbox_run orelse return found;
-    const text = switch (found) {
-        .success => |body| body,
-        .failure, .rich => return found,
-    };
-    var arena_state = std.heap.ArenaAllocator.init(ctx.scratch_allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    const matches = runner.searchBuiltins(arena, &prepared) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => return found,
-    };
-    if (matches.len == 0) return found;
-    const merged = (try withBuiltins(ctx.allocator, arena, text, matches, runner)) orelse return found;
-    ctx.allocator.free(text);
-    return .{ .success = merged };
+    }, builtin_rows);
 }
 
-/// `result`, a search's JSON, with `matches` as its `tools`, each with its
-/// arguments as `runner` describes them, their count in `counts` and
-/// `total_matches`, and no `no_match` state. Null when `result` isn't the
-/// JSON object a search returns. The caller owns the result.
-fn withBuiltins(alloc: Allocator, arena: Allocator, result: []const u8, matches: []const tool_dispatch.ToolboxMatch, runner: tool_dispatch.ToolboxRun) Allocator.Error!?[]u8 {
-    var parsed = std.json.parseFromSliceLeaky(std.json.Value, arena, result, .{}) catch |err| switch (err) {
+/// The JSON row of each built-in tool behind toolbox that matches `query`,
+/// best first, with its arguments as the runner describes them. Allocated in
+/// `arena`.
+fn builtinRows(arena: Allocator, ctx: tool_dispatch.DispatchContext, query: *const lexical_relevance.PreparedQuery) Allocator.Error![]const []const u8 {
+    const runner = ctx.toolbox_run orelse return &.{};
+    const matches = runner.searchBuiltins(arena, query) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        else => return null,
+        else => return &.{},
     };
-    if (parsed != .object) return null;
-    var tools: std.json.Array = .init(arena);
-    for (matches) |match| {
+    const rows = try arena.alloc([]const u8, matches.len);
+    for (matches, rows) |match, *row| {
         var entry: std.json.ObjectMap = .empty;
         try entry.put(arena, "name", .{ .string = match.name });
         try entry.put(arena, "description", .{ .string = match.description });
         if (try builtinArguments(arena, runner, match.name)) |arguments| try entry.put(arena, "arguments", arguments);
-        try tools.append(.{ .object = entry });
+        var out: std.Io.Writer.Allocating = .init(arena);
+        text_utils.writeJsonCompact(std.json.Value{ .object = entry }, &out.writer) catch return error.OutOfMemory;
+        row.* = out.written();
     }
-    try parsed.object.put(arena, "tools", .{ .array = tools });
-    for ([_][]const u8{ "counts", "total_matches" }) |field| {
-        if (parsed.object.getPtr(field)) |counts| if (counts.* == .object) {
-            try counts.object.put(arena, "tools", .{ .integer = @intCast(matches.len) });
-        };
-    }
-    // A search states no_match only when it found nothing.
-    if (parsed.object.get("state")) |state| {
-        if (state == .string and std.mem.eql(u8, state.string, "no_match")) _ = parsed.object.orderedRemove("state");
-    }
-    var out: std.Io.Writer.Allocating = .init(alloc);
-    errdefer out.deinit();
-    text_utils.writeJsonCompact(parsed, &out.writer) catch return error.OutOfMemory;
-    return try out.toOwnedSlice();
+    return rows;
 }
 
 /// The input schema of built-in `name`, or null when `runner` gives none.
@@ -629,8 +609,8 @@ pub fn presentation(args: std.json.ObjectMap) ?tool_dispatch.CallPresentation {
     };
     if (args.get("open")) |value| if (value == .string) return .{
         .activity_kind = .read,
-        .action_label = "Opening",
-        .completed_action_label = "Opened",
+        .action_label = "Loading",
+        .completed_action_label = "Loaded",
         .label_arg_kind = .open,
         .label_arg_default = toolbox_core.unnamed_opened,
     };
@@ -655,8 +635,8 @@ test "a toolbox open or search names what it does, live and done, and never the 
         .{ .args = "{\"search\":\"review\"}", .live = "Searching", .done = "Searched", .kind = .search },
         .{ .args = "{\"search\":\"echo\",\"server\":\"fixture\"}", .live = "Searching", .done = "Searched", .kind = .search },
         .{ .args = "{\"search\":\"\",\"server\":\"fixture\"}", .live = "Listing", .done = "Listed", .kind = .server },
-        .{ .args = "{\"open\":\"demo-review\"}", .live = "Opening", .done = "Opened", .kind = .open },
-        .{ .args = "{\"open\":\"demo-review\",\"resource\":\"SKILL.md\"}", .live = "Opening", .done = "Opened", .kind = .open },
+        .{ .args = "{\"open\":\"demo-review\"}", .live = "Loading", .done = "Loaded", .kind = .open },
+        .{ .args = "{\"open\":\"demo-review\",\"resource\":\"SKILL.md\"}", .live = "Loading", .done = "Loaded", .kind = .open },
     };
     for (cases) |case| {
         const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, case.args, .{});
@@ -911,23 +891,28 @@ const DescribingRunner = struct {
     const runner: tool_dispatch.ToolboxRun = .{ .context = &unused, .explain_texts_fn = explainNothing, .describe_fn = describeGlob, .search_fn = searchNothing };
 };
 
-test "a search's result gains the built-in tools behind toolbox it found, with their arguments" {
-    const alloc = std.testing.allocator;
-    var arena_state = std.heap.ArenaAllocator.init(alloc);
+test "each built-in tool a search found becomes a row with its arguments, and one the runner can't describe keeps its row" {
+    const Finding = struct {
+        fn searchTwo(_: *anyopaque, _: Allocator, _: *const lexical_relevance.PreparedQuery) anyerror![]const tool_dispatch.ToolboxMatch {
+            return &.{
+                .{ .name = "glob_files", .description = "Find files." },
+                .{ .name = "missing", .description = "Not described." },
+            };
+        }
+    };
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
-    const result = "{\"skills\":[],\"mcp_tools\":[],\"counts\":{\"skills\":0,\"mcp_tools\":0},\"total_matches\":{\"skills\":0,\"mcp_tools\":0},\"state\":\"no_match\"}";
-    const merged = (try withBuiltins(alloc, arena_state.allocator(), result, &.{
-        .{ .name = "glob_files", .description = "Find files." },
-        .{ .name = "missing", .description = "Not described." },
-    }, DescribingRunner.runner)).?;
-    defer alloc.free(merged);
+    var runner = DescribingRunner.runner;
+    runner.search_fn = Finding.searchTwo;
+    const query = try lexical_relevance.prepare("files");
+    const rows = try builtinRows(arena_state.allocator(), .{ .allocator = std.testing.allocator, .toolbox_run = runner }, &query);
     // The arguments are the definition's input schema, so the model can run
-    // the tool next; a tool the runner can't describe keeps its row.
-    try std.testing.expect(std.mem.find(u8, merged, "\"tools\":[{\"name\":\"glob_files\",\"description\":\"Find files.\",\"arguments\":{\"type\":\"object\",\"properties\":{\"pattern\":{\"type\":\"string\"}}}},{\"name\":\"missing\",\"description\":\"Not described.\"}]") != null);
-    try std.testing.expect(std.mem.find(u8, merged, "\"counts\":{\"skills\":0,\"mcp_tools\":0,\"tools\":2}") != null);
-    try std.testing.expect(std.mem.find(u8, merged, "\"total_matches\":{\"skills\":0,\"mcp_tools\":0,\"tools\":2}") != null);
-    try std.testing.expect(std.mem.find(u8, merged, "no_match") == null);
-    try std.testing.expectEqual(@as(?[]u8, null), try withBuiltins(alloc, arena_state.allocator(), "not json", &.{}, DescribingRunner.runner));
+    // the tool next.
+    try std.testing.expectEqual(@as(usize, 2), rows.len);
+    try std.testing.expectEqualStrings("{\"name\":\"glob_files\",\"description\":\"Find files.\",\"arguments\":{\"type\":\"object\",\"properties\":{\"pattern\":{\"type\":\"string\"}}}}", rows[0]);
+    try std.testing.expectEqualStrings("{\"name\":\"missing\",\"description\":\"Not described.\"}", rows[1]);
+    // No runner, no rows.
+    try std.testing.expectEqual(@as(usize, 0), (try builtinRows(arena_state.allocator(), .{ .allocator = std.testing.allocator }, &query)).len);
 }
 
 test "a failed toolbox open says why and what to do next, by the name it was given" {

@@ -7,7 +7,7 @@ import pathlib
 import re
 import unittest
 
-from scripts.tests.workflow_text import workflow_jobs
+from scripts.tests.workflow_text import key_value, top_level_block, trigger_blocks, workflow_jobs
 
 WORKFLOWS = pathlib.Path(__file__).resolve().parents[2] / ".github" / "workflows"
 
@@ -23,19 +23,25 @@ REQUIRED_CHECKS = {
 
 
 def triggers(workflow: str) -> set[str]:
-    block = re.search(r"^on:\n(.*?)(?=^[\"']?[A-Za-z_]|\Z)", workflow, re.MULTILINE | re.DOTALL)
-    if block is None:
-        raise AssertionError("the workflow has no on: block")
-    return set(re.findall(r"^  ([a-z_]+):", block.group(1), re.MULTILINE))
+    """The triggers of the workflow's `on:` block, read from whole header
+    lines. A trigger written another way raises."""
+    return set(trigger_blocks(workflow))
+
+
+def reported_names(job: str) -> set[str]:
+    """The check names that a job body reports: its own `name:`, read with
+    key_value, so a comment is never part of it, and the literal choices of a
+    name chosen by an expression. A job with no name reports none here."""
+    name = key_value(job, "    ", "name")
+    if not name:
+        return set()
+    return {name.strip("'\""), *re.findall(r"'([^']+)'", name)}
 
 
 def job_names(workflow: str) -> set[str]:
-    names = set()
-    for raw in re.findall(r"^    name: (.+)$", workflow, re.MULTILINE):
-        names.add(raw.strip().strip("'\""))
-        # A name chosen by an expression lists its literal choices.
-        names.update(re.findall(r"'([^']+)'", raw))
-    return names
+    """The check names that the jobs of the workflow's jobs: block report,
+    read with workflow_jobs."""
+    return {name for job in workflow_jobs(workflow).values() for name in reported_names(job)}
 
 
 def job_condition(workflow: str, check: str) -> str:
@@ -43,11 +49,21 @@ def job_condition(workflow: str, check: str) -> str:
     none. Jobs are read with workflow_jobs, so a job header with a comment
     after it starts a job of its own."""
     for job in workflow_jobs(workflow).values():
-        names = job_names("\n" + job)
-        if check in names:
+        if check in reported_names(job):
             condition = re.search(r"^    if: (.+)$", job, re.MULTILINE)
             return condition.group(1) if condition else ""
     raise AssertionError(f"no job reports {check}")
+
+
+def concurrency_group(workflow: str) -> str | None:
+    """The `group:` of the workflow's top-level `concurrency:` block, or None
+    when it has no such block or group. The block is read with
+    top_level_block, so a header with a comment after it is read as one, and
+    a line that starts with the key but is no whole header raises. The group
+    is read with key_value, so a comment is never part of it."""
+    if re.search(r"(?m)^concurrency:", workflow) is None:
+        return None
+    return key_value(top_level_block(workflow, "concurrency"), "  ", "group") or None
 
 
 def cancels_in_progress(workflow: str, event: str, dev_gate: bool = False) -> bool:
@@ -59,13 +75,9 @@ def cancels_in_progress(workflow: str, event: str, dev_gate: bool = False) -> bo
     It never coerces a type: `!`, `&&`, and `||` take booleans, `==` and
     `!=` take two values of the same type and do not chain, and the result
     must be a boolean. It raises AssertionError on anything else."""
-    block = re.search(r"^concurrency:\n((?:[ \t].*\n|\n)*)", workflow, re.MULTILINE)
-    if block is None:
-        raise AssertionError("the workflow has no top-level concurrency")
-    value = re.search(r"^  cancel-in-progress: (.+)$", block.group(1), re.MULTILINE)
-    if value is None:
+    text = key_value(top_level_block(workflow, "concurrency"), "  ", "cancel-in-progress")
+    if not text:
         raise AssertionError("the workflow's concurrency has no cancel-in-progress")
-    text = value.group(1).strip()
     if text in ("true", "false"):
         return text == "true"
     expression = re.fullmatch(r"\$\{\{(.*)\}\}", text)
@@ -191,6 +203,13 @@ class MergeGroupTests(unittest.TestCase):
         self.assertEqual({"pull_request", "push"}, triggers("on:\n  pull_request:\n  push:\n    branches: [main]\njobs:\n"))
 
 
+    def test_the_trigger_reader_reads_only_whole_header_lines(self) -> None:
+        # The deep review of #6193: `  merge_group:#note` read as merge_group,
+        # though YAML reads no such key, and `on: # note` read as no on: block.
+        with self.assertRaisesRegex(AssertionError, "no trigger header"):
+            triggers("on:\n  merge_group:#note\njobs:\n")
+        self.assertEqual({"merge_group", "push"}, triggers("on: # note\n  merge_group: # queue\n  push:\njobs:\n"))
+
     def test_a_queue_run_cancels_an_older_run_on_its_ref(self) -> None:
         # The queue builds an entry again on the same base after an entry
         # ahead of it leaves, and the new run gets the same ref. Without a
@@ -217,10 +236,10 @@ class MergeGroupTests(unittest.TestCase):
         for path in sorted(WORKFLOWS.glob("*.yml")):
             workflow = path.read_text(encoding="utf-8")
             events = triggers(workflow) & {"push", "schedule"}
-            group = re.search(r"^concurrency:\n(?:[ \t].*\n)*?  group: (.+)$", workflow, re.MULTILINE)
+            group = concurrency_group(workflow)
             # No group, or a group for each commit, leaves a newer run no
             # running run to cancel.
-            if not events or group is None or "github.sha" in group.group(1):
+            if not events or group is None or "github.sha" in group:
                 continue
             for event in sorted(events):
                 with self.subTest(workflow=path.name, event=event):
@@ -234,6 +253,45 @@ class MergeGroupTests(unittest.TestCase):
                 workflow = (WORKFLOWS / file).read_text(encoding="utf-8")
                 self.assertTrue(cancels_in_progress(workflow, "pull_request"))
                 self.assertFalse(cancels_in_progress(workflow, "workflow_dispatch"))
+
+    def test_the_concurrency_readers_read_only_the_whole_top_level_header(self) -> None:
+        # The deep review of #6384: `^concurrency:\n` missed a header with a
+        # comment after it, so cancels_in_progress failed a workflow GitHub
+        # reads well, and the check over every workflow skipped it unseen. A
+        # `#` glued to the colon is no such key, as YAML reads it.
+        commented = "on:\n  push:\nconcurrency: # wait\n  group: g\n  cancel-in-progress: true\n\njobs:\n"
+        self.assertEqual("g", concurrency_group(commented))
+        self.assertTrue(cancels_in_progress(commented, "push"))
+        self.assertIsNone(concurrency_group("on:\n  push:\njobs:\n  a:\n    concurrency:\n      group: g\n"))
+        glued = commented.replace("concurrency: # wait", "concurrency:#wait")
+        with self.assertRaisesRegex(AssertionError, "no top-level 'concurrency'"):
+            concurrency_group(glued)
+        with self.assertRaisesRegex(AssertionError, "no top-level 'concurrency'"):
+            cancels_in_progress(glued, "push")
+
+    def test_the_concurrency_readers_read_no_comment_as_part_of_a_value(self) -> None:
+        # The deep review of #6524: a comment that named github.sha read as
+        # part of the group, so the cancel check skipped the workflow.
+        workflow = "on:\n  push:\nconcurrency:\n  # group: decoy\n  group: real # not github.sha\n  cancel-in-progress: false # wait\njobs:\n"
+        self.assertEqual("real", concurrency_group(workflow))
+        self.assertFalse(cancels_in_progress(workflow, "push"))
+        self.assertIsNone(concurrency_group("on:\n  push:\nconcurrency:\n  group: # none\n  cancel-in-progress: false\njobs:\n"))
+        with self.assertRaisesRegex(AssertionError, "has no cancel-in-progress"):
+            cancels_in_progress("concurrency:\n  group: g\n  cancel-in-progress: # none\njobs:\n", "push")
+
+    def test_the_job_name_reader_reads_only_each_jobs_own_name(self) -> None:
+        # The deep review of #6524: `^    name: (.+)$` anywhere in the file
+        # read a name inside a comment, and a comment after a name failed it.
+        workflow = (
+            "on:\n  merge_group:\n  workflow_call:\n    inputs:\n      x:\n        description: d\n"
+            "jobs:\n"
+            "  lint:\n    name: Shellcheck # required\n    runs-on: x\n"
+            "  docs:\n    name: # 'Docs'\n    runs-on: x\n"
+            "  build:\n    name: ${{ inputs.fast && 'Fast' || 'Build & Test' }}\n    runs-on: x\n"
+        )
+        self.assertEqual({"Shellcheck", "${{ inputs.fast && 'Fast' || 'Build & Test' }}", "Fast", "Build & Test"}, job_names(workflow))
+        with self.assertRaisesRegex(AssertionError, "no job reports Docs"):
+            job_condition(workflow, "Docs")
 
     def test_the_cancel_reader_evaluates_each_form(self) -> None:
         def workflow(value: str) -> str:

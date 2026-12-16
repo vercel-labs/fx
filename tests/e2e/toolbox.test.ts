@@ -20,7 +20,8 @@ const MCP_RESULT = "TOOLBOX_MCP_TOOL_RESULT";
 const SKILL_BODY = "TOOLBOX_SKILL_BODY: review each changed file and cite file:line.";
 
 // The built-in tools `fx ask --no-save` sends, in order, with toolbox in the
-// place of the tools it replaces. `subagent` needs a saved session.
+// place of the tools it replaces. `subagent` needs a saved session, and
+// `ask_user_question` someone to answer it.
 const NO_SAVE_TOOLS = [
   "read_file",
   "glob_files",
@@ -29,7 +30,6 @@ const NO_SAVE_TOOLS = [
   "write_file",
   "shell",
   "toolbox",
-  "ask_user_question",
   "web_fetch",
   "exa_search",
   "read_tool_result",
@@ -235,7 +235,9 @@ describe("toolbox", () => {
     expect(menu).toBeDefined();
     expect(menu).toContain("demo-review: Review one pull request and report problems with file:line cites.");
     expect(menu).toContain("demo-release: Cut a release from the changelog to the public download.");
-    expect(menu).toContain("fixture");
+    // fx ask starts no MCP server before its first request and never waits
+    // for one there, so the menu names the server alone.
+    expect(menu).toContain("- fixture\n");
     expect(menu).toContain("install_skill");
   }, 40_000);
 
@@ -401,6 +403,8 @@ describe("toolbox", () => {
       fakeGatewayToolCall("search_all", "toolbox", { search: "review" }),
       fakeGatewayToolCall("search_server", "toolbox", { search: "echo", server: "fixture" }),
       fakeGatewayToolCall("list_server", "toolbox", { search: "", server: "fixture" }),
+      fakeGatewayToolCall("open_server", "toolbox", { open: "fixture" }),
+      fakeGatewayToolCall("open_builtin", "toolbox", { open: "monitor" }),
       fakeGatewayToolCall("open_skill", "toolbox", { open: "demo-review" }),
       fakeGatewayToolCall("open_skill_file", "toolbox", { open: "demo-review", resource: "SKILL.md" }),
       fakeGatewayFinalText("TOOLBOX_WORDS_DONE"),
@@ -415,9 +419,11 @@ describe("toolbox", () => {
     expect(rows).toEqual([
       "Searching skills and tools for review",
       "Searching fixture's tools for echo",
-      "Listing fixture's tools",
-      "Opening demo-review",
-      "Opening demo-review",
+      "Listing Fixture tools",
+      "Listing Fixture tools",
+      "Loading monitor tool",
+      "Loading skill demo-review",
+      "Loading skill demo-review",
     ]);
     expect(result.stderr.toLowerCase()).not.toContain("toolbox");
   }, 40_000);
@@ -440,7 +446,7 @@ describe("toolbox", () => {
     });
     expect(result.code).toBe(0);
     const rows = result.stderr.split("\n").filter((line) => line.trim().length > 0);
-    expect(rows).toEqual(["Opening Fixture to echo", "Using Fixture to echo", "Using Fixture to echo"]);
+    expect(rows).toEqual(["Loading Fixture echo tool", "Using Fixture to echo", "Using Fixture to echo"]);
     expect(result.stderr).not.toContain("mcp_");
 
     active.stop();
@@ -875,6 +881,39 @@ describe("toolbox", () => {
     expectEveryRequestExtendsThePrevious(raws);
   }, 40_000);
 
+  test("a search unrelated to the built-in tools behind toolbox lists none of them and says no_match", async () => {
+    const root = createRoot();
+    const unrelated = ["what is the weather", "is it going to rain", "tell me a joke"];
+    const searches = unrelated.map((search, index) => [`unrelated_${index}`, { search }] as const);
+    const active = start([
+      ...searches.map(([id, args]) => fakeGatewayToolCall(id, "toolbox", args)),
+      fakeGatewayToolCall("related", "toolbox", { search: "install a skill" }),
+      fakeGatewayFinalText("TOOLBOX_BUILTIN_NO_MATCH_DONE"),
+    ]);
+    const result = await runFx(["ask", "--json", "--auto", "--no-save", "Look for a weather tool."], {
+      cwd: root.workspace,
+      env: env(root, active),
+      timeoutMs: 30_000,
+    });
+    expect(result.code).toBe(0);
+    expect(result.stdout).toContain("TOOLBOX_BUILTIN_NO_MATCH_DONE");
+    const last = body(modelRequests(active).at(-1)!);
+    type Found = { tools?: Array<{ name: string }>; counts?: { tools?: number }; state?: string };
+    for (const [id, args] of searches) {
+      const found = JSON.parse(resultValue(last, id)) as Found;
+      expect({ search: args.search, tools: found.tools, counts: found.counts?.tools, state: found.state }).toEqual({
+        search: args.search,
+        tools: undefined,
+        counts: undefined,
+        state: "no_match",
+      });
+    }
+    // A search that names what install_skill does still finds it.
+    const related = JSON.parse(resultValue(last, "related")) as Found;
+    expect((related.tools ?? []).map((tool) => tool.name)).toEqual(["install_skill"]);
+    expect(related.state).toBeUndefined();
+  }, 40_000);
+
   test("a settings file, a flag, and --config with the older words toolbox and direct place tools as before, with one note and one warning each", async () => {
     const root = createRoot();
     writeFileSync(join(root.home, ".fx", "settings.json"), JSON.stringify({ tool_placement: { install_skill: "direct", web_fetch: "toolbox" } }));
@@ -1018,6 +1057,91 @@ describe("toolbox", () => {
     expectEveryRequestExtendsThePrevious(raws);
   }, 40_000);
 
+  test("a one-word search finds a skill and an MCP tool by a word only their descriptions hold, after a skill that word names", async () => {
+    const root = createRoot();
+    writeSkill(root.home, "changelog", "Write the notes for one version.", "Notes.");
+    const searches: Array<[string, Record<string, unknown>]> = [
+      ["skill_word", { search: "changelog" }],
+      ["tool_word", { search: "modern" }],
+      ["scoped_word", { search: "modern", server: "fixture" }],
+      // Only a longer word holds these.
+      ["longer_word", { search: "changelogs" }],
+      ["part_of_word", { search: "log" }],
+    ];
+    const active = start([...searches.map(([id, args]) => fakeGatewayToolCall(id, "toolbox", args)), fakeGatewayFinalText("TOOLBOX_ONE_WORD_DONE")]);
+    const result = await runFx(["ask", "--json", "--auto", "--no-save", "Find the release skill and the echo tool."], {
+      cwd: root.workspace,
+      env: env(root, active),
+      timeoutMs: 30_000,
+    });
+    expect(result.code).toBe(0);
+    expect(result.stdout).toContain("TOOLBOX_ONE_WORD_DONE");
+    const last = body(modelRequests(active).at(-1)!);
+    const found = (id: string) =>
+      JSON.parse(resultValue(last, id)) as { skills: Array<{ name: string }>; mcp_tools: Array<{ name: string }>; state?: string };
+
+    // The skill named by the word comes first, then the one whose description holds it.
+    expect(found("skill_word").skills.map((skill) => skill.name)).toEqual(["changelog", "demo-release"]);
+    expect(found("skill_word").mcp_tools).toEqual([]);
+    expect(found("tool_word").mcp_tools.map((tool) => tool.name)).toEqual([MCP_TOOL]);
+    expect(found("scoped_word").mcp_tools.map((tool) => tool.name)).toEqual([MCP_TOOL]);
+    for (const id of ["longer_word", "part_of_word"]) {
+      expect(found(id).skills).toEqual([]);
+      expect(found(id).mcp_tools).toEqual([]);
+      expect(found(id).state).toBe("no_match");
+    }
+  }, 40_000);
+
+  test("a search in Japanese or French finds the skill whose description holds its words", async () => {
+    const root = createRoot();
+    writeSkill(root.home, "order-history", "注文履歴を検索します。", "Orders.");
+    writeSkill(root.home, "hotel-booking", "Faire une réservation d'hôtel.", "Hotels.");
+    const searches: Array<[string, Record<string, unknown>]> = [
+      ["japanese_words", { search: "検索 注文 履歴" }],
+      ["japanese_one_word", { search: "検索" }],
+      ["japanese_wide_space", { search: "注文履歴\u3000検索" }],
+      ["french_word", { search: "réservation" }],
+    ];
+    const active = start([...searches.map(([id, args]) => fakeGatewayToolCall(id, "toolbox", args)), fakeGatewayFinalText("TOOLBOX_ANY_SCRIPT_DONE")]);
+    const result = await runFx(["ask", "--json", "--auto", "--no-save", "注文履歴を探して。"], {
+      cwd: root.workspace,
+      env: env(root, active),
+      timeoutMs: 30_000,
+    });
+    expect(result.code).toBe(0);
+    expect(result.stdout).toContain("TOOLBOX_ANY_SCRIPT_DONE");
+    const last = body(modelRequests(active).at(-1)!);
+    const skills = (id: string) => (JSON.parse(resultValue(last, id)) as { skills: Array<{ name: string; description: string }> }).skills;
+    for (const id of ["japanese_words", "japanese_one_word", "japanese_wide_space"]) {
+      expect(skills(id).map((skill) => skill.name)).toEqual(["order-history"]);
+    }
+    expect(skills("japanese_words")[0]!.description).toBe("注文履歴を検索します。");
+    expect(skills("french_word").map((skill) => skill.name)).toEqual(["hotel-booking"]);
+  }, 40_000);
+
+  test("in a search of one server, the server's name in the words neither matches nor ranks its tools", async () => {
+    const root = createRoot();
+    const searches: Array<[string, Record<string, unknown>]> = [
+      ["name_and_nonsense", { search: "fixture whalebone zzz", server: "fixture" }],
+      ["name_and_word", { search: "fixture modern", server: "fixture" }],
+      ["name_only", { search: "fixture", server: "fixture" }],
+    ];
+    const active = start([...searches.map(([id, args]) => fakeGatewayToolCall(id, "toolbox", args)), fakeGatewayFinalText("TOOLBOX_SCOPED_NAME_DONE")]);
+    const result = await runFx(["ask", "--json", "--auto", "--no-save", "Search the fixture server."], {
+      cwd: root.workspace,
+      env: env(root, active),
+      timeoutMs: 30_000,
+    });
+    expect(result.code).toBe(0);
+    expect(result.stdout).toContain("TOOLBOX_SCOPED_NAME_DONE");
+    const last = body(modelRequests(active).at(-1)!);
+    const found = (id: string) => JSON.parse(resultValue(last, id)) as { mcp_tools: Array<{ name: string }>; state?: string };
+    expect(found("name_and_nonsense").mcp_tools).toEqual([]);
+    expect(found("name_and_nonsense").state).toBe("no_match");
+    expect(found("name_and_word").mcp_tools.map((tool) => tool.name)).toEqual([MCP_TOOL]);
+    expect(found("name_only").mcp_tools.map((tool) => tool.name)).toEqual([MCP_TOOL]);
+  }, 40_000);
+
   test("a small MCP server opens with its tools' arguments, and a big one opens with its list and pages through search", async () => {
     const root = createRoot();
     const many = startManyMcpHttpServers({ servers: 1, toolsPerServer: 30 });
@@ -1085,6 +1209,102 @@ describe("toolbox", () => {
       many.stop();
     }
   }, 60_000);
+
+  test("a search page with room for no tool offers no cursor, and a cursor from another search fails with what to do", async () => {
+    const root = createRoot();
+    const many = startManyMcpHttpServers({ servers: 1, toolsPerServer: 30 });
+    try {
+      const big = manyMcpServerName(0);
+      const config = JSON.parse(readFileSync(join(root.home, ".fx", "mcp.json"), "utf8")) as { mcp: Record<string, unknown> };
+      config.mcp[big] = { type: "http", url: many.url(0) };
+      writeFileSync(join(root.home, ".fx", "mcp.json"), JSON.stringify(config));
+      const pageOf = (raw: string, id: string) =>
+        JSON.parse(resultValue(body(raw), id) || "{}") as { mcp_tools?: SearchRow[]; next_cursor?: string; total_matches?: { mcp_tools?: number }; mcp_context_limit?: { omitted_count?: number } };
+
+      // A page too small for one row: none, and no cursor that would give it again.
+      gateway = startFakeGateway([
+        fakeGatewayToolCall("tiny_page", "toolbox", { search: "", server: big, limit: 5 }),
+        fakeGatewayFinalText("TOOLBOX_TINY_PAGE_DONE"),
+      ] as never, { models: [{ id: MODEL, type: "language", tags: ["tool-use"] }] });
+      const tiny = await runFx(["--context-limit", "mcp_search_result_bytes=400", "ask", "--json", "--auto", "--no-save", "List the big server's tools."], {
+        cwd: root.workspace,
+        env: env(root, gateway),
+        timeoutMs: 40_000,
+      });
+      expect(tiny.code).toBe(0);
+      const page = pageOf(modelRequests(gateway).at(-1)!, "tiny_page");
+      expect(page.mcp_tools).toEqual([]);
+      expect(page.next_cursor).toBeUndefined();
+      expect(page.total_matches?.mcp_tools).toBe(30);
+      expect(page.mcp_context_limit?.omitted_count).toBe(5);
+      gateway.stop();
+
+      // A cursor passed with other words than its search's.
+      gateway = startDynamicFakeGateway((raw) => {
+        if (!raw.includes('"toolCallId":"page_one"')) return fakeGatewayToolCall("page_one", "toolbox", { search: "echoes text", server: big, limit: 2 });
+        if (!raw.includes('"toolCallId":"other_search"')) {
+          const cursor = pageOf(raw, "page_one").next_cursor ?? "missing";
+          return fakeGatewayToolCall("other_search", "toolbox", { search: "server number", server: big, limit: 2, cursor });
+        }
+        return fakeGatewayFinalText("TOOLBOX_OTHER_CURSOR_DONE");
+      }, { models: [{ id: MODEL, type: "language", tags: ["tool-use"] }] });
+      const other = await runFx(["ask", "--json", "--auto", "--no-save", "Page through the big server."], {
+        cwd: root.workspace,
+        env: env(root, gateway),
+        timeoutMs: 40_000,
+      });
+      expect(other.code).toBe(0);
+      const last = modelRequests(gateway).at(-1)!;
+      expect(typeof pageOf(last, "page_one").next_cursor).toBe("string");
+      expect(resultValue(body(last), "other_search")).toStartWith("That cursor is not one this search gave.");
+      expect(JSON.parse(toolResultText(body(last), "other_search")).type).toBe("error-text");
+      expect(many.stats.toolsCall).toEqual([]);
+    } finally {
+      many.stop();
+    }
+  }, 90_000);
+
+  test("a server search and a search of every server fit the result limit at each size, built-in tools inside it", async () => {
+    const root = createRoot();
+    const many = startManyMcpHttpServers({ servers: 1, toolsPerServer: 30 });
+    try {
+      const big = manyMcpServerName(0);
+      const config = JSON.parse(readFileSync(join(root.home, ".fx", "mcp.json"), "utf8")) as { mcp: Record<string, unknown> };
+      config.mcp[big] = { type: "http", url: many.url(0) };
+      writeFileSync(join(root.home, ".fx", "mcp.json"), JSON.stringify(config));
+      type Page = { mcp_tools?: unknown[]; tools?: Array<{ name: string }>; counts?: { tools?: number }; total_matches?: { mcp_tools?: number; tools?: number } };
+      // Sizes at which a server search failed with "limit too small", or a
+      // search with built-in tools went past the limit.
+      for (const limit of [625, 725, 1024, 1300, 2000]) {
+        gateway = startFakeGateway([
+          fakeGatewayToolCall("one_server", "toolbox", { search: "echoes text", server: big, limit: 5 }),
+          fakeGatewayToolCall("every_server", "toolbox", { search: "install a skill or find files that echo text", limit: 1 }),
+          fakeGatewayFinalText("TOOLBOX_FIT_DONE"),
+        ] as never, { models: [{ id: MODEL, type: "language", tags: ["tool-use"] }] });
+        const result = await runFx(
+          ["--context-limit", `mcp_search_result_bytes=${limit}`, "--tool-placement", "glob_files=on_demand", "ask", "--json", "--auto", "--no-save", "Find the echo tools."],
+          { cwd: root.workspace, env: env(root, gateway), timeoutMs: 40_000 },
+        );
+        expect(result.code).toBe(0);
+        const last = body(modelRequests(gateway).at(-1)!);
+        for (const id of ["one_server", "every_server"]) {
+          const value = resultValue(last, id);
+          expect({ limit, id, error: JSON.parse(toolResultText(last, id)).type }).toEqual({ limit, id, error: "text" });
+          expect({ limit, id, bytes: Buffer.byteLength(value) <= limit }).toEqual({ limit, id, bytes: true });
+        }
+        const everyServer = JSON.parse(resultValue(last, "every_server")) as Page;
+        // Both built-in tools were found, and the rows that fit are counted.
+        expect(everyServer.total_matches?.tools).toBe(2);
+        expect(everyServer.counts?.tools).toBe(everyServer.tools?.length);
+        if (limit >= 1300) expect((JSON.parse(resultValue(last, "one_server")) as Page).mcp_tools?.length).toBeGreaterThan(0);
+        gateway.stop();
+        gateway = null;
+      }
+      expect(many.stats.toolsCall).toEqual([]);
+    } finally {
+      many.stop();
+    }
+  }, 120_000);
 
   test("a skill named like a tool or server is opened and decided as the skill, and kind picks the other", async () => {
     const root = createRoot();

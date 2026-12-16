@@ -26,7 +26,6 @@ const subagent_domain = @import("../../core/subagent/domain.zig");
 const command_replay_store = @import("../../core/session/command_replay_store.zig");
 const read_tool_result_presentation = @import("../../core/tooling/read_tool_result_presentation.zig");
 const mcp_tool_words = @import("../../core/mcp/tool_words.zig");
-const skill_invocation = @import("../../core/skills/skill_invocation.zig");
 const session_adapter = @import("../../core/session/session_adapter.zig");
 const vt_emulator = @import("../../core/terminal/engine.zig");
 
@@ -1678,6 +1677,10 @@ const StoryTally = struct {
     /// "Still running". They have no exit status, so they hold back the ✓
     /// too, while the header still says they ran.
     commands_still_running: usize = 0,
+    /// Whether the model may still add a call to the group
+    /// (`groupStaysOpen`). It holds back the ✓ too, which would go away
+    /// when the next call joins.
+    group_open: bool = false,
     /// Calls other than commands that failed, such as an edit that did not
     /// apply.
     other_failures: usize = 0,
@@ -1698,6 +1701,8 @@ const StoryTally = struct {
     /// toolbox calls that open a tool or search for one, which read no file.
     tool_opens: usize = 0,
     tool_opens_running: usize = 0,
+    server_lists: usize = 0,
+    server_lists_running: usize = 0,
     toolbox_searches: usize = 0,
     /// toolbox calls that open a skill.
     skill_opens: usize = 0,
@@ -1817,12 +1822,17 @@ const StoryTally = struct {
                     if (storyArgString(scratch, record, "path")) |path| try addDistinct(&self.read_paths, scratch, path) else self.unnamed_reads += 1;
                 } else if (toolbox.isCall(name)) {
                     const running = record.outcome == null;
-                    if (storyArgString(scratch, record, "open") == null) {
+                    const args = toolboxArgs(scratch, record) orelse return;
+                    const entry_kind = toolboxEntry(record, args);
+                    if (entry_kind == .mcp_server or toolbox.listsServer(args)) {
+                        self.server_lists += 1;
+                        if (running) self.server_lists_running += 1;
+                    } else if (args.get("open") == null) {
                         self.toolbox_searches += 1;
-                    } else if (toolboxOpensSkill(scratch, record)) {
+                    } else if (entry_kind == .skill) {
                         self.skill_opens += 1;
                         if (running) self.skill_opens_running += 1;
-                    } else if (running and storyArgString(scratch, record, "kind") == null) {
+                    } else if (running and entry_kind == null) {
                         self.unknown_opens += 1;
                     } else {
                         self.tool_opens += 1;
@@ -1912,17 +1922,15 @@ const StoryTally = struct {
     }
 };
 
-/// Whether a toolbox call opens a skill: its `kind` says so, it opens a
-/// skill's location, or its result is the skill's text. Core reads an open
-/// without a `kind` as a skill's when no tool or server has the name
-/// (`lookupOf` in src/core/tooling/toolbox.zig).
-fn toolboxOpensSkill(scratch: std.mem.Allocator, record: *const ToolDetailRecord) bool {
-    if (storyArgString(scratch, record, "kind")) |kind| return std.mem.eql(u8, kind, "skill");
-    const target = storyArgString(scratch, record, "open") orelse return false;
-    if (std.mem.startsWith(u8, target, "skill:") or std.Io.Dir.path.isAbsolute(target)) return true;
-    if (record.toolbox_opened_skill) return true;
-    const result = record.result orelse return false;
-    return std.mem.startsWith(u8, result, skill_invocation.content_name_prefix);
+fn toolboxArgs(scratch: std.mem.Allocator, record: *const ToolDetailRecord) ?std.json.ObjectMap {
+    const parsed = std.json.parseFromSliceLeaky(std.json.Value, scratch, record.arguments_json orelse return null, .{}) catch return null;
+    return if (parsed == .object) parsed.object else null;
+}
+
+fn toolboxEntry(record: *const ToolDetailRecord, args: std.json.ObjectMap) ?toolbox.Kind {
+    if (args.get("open") == null) return null;
+    const known = record.toolbox_entry orelse toolbox.resultKind(record.result orelse "");
+    return toolbox.openKind(args, known, null);
 }
 
 test "a toolbox open of a skill counts as a skill in its group's header" {
@@ -1931,7 +1939,7 @@ test "a toolbox open of a skill counts as a skill in its group's header" {
         .{ .raw_bytes = .{ .id = 1, .bytes = "● Searched skills and tools for signature account\n", .class = .tool_status } },
         .{ .raw_bytes = .{ .id = 2, .bytes = "● Searched skills and tools for settings\n", .class = .tool_status } },
         .{ .raw_bytes = .{ .id = 3, .bytes = "● Used an MCP tool\n", .class = .tool_status } },
-        .{ .raw_bytes = .{ .id = 4, .bytes = "● Opened ste-english\n", .class = .tool_status } },
+        .{ .raw_bytes = .{ .id = 4, .bytes = "● Loaded skill ste-english\n", .class = .tool_status } },
         .{ .raw_bytes = .{ .id = 5, .bytes = "● Read /w/a.zig\n", .class = .tool_status } },
     };
     var details = [_]ToolDetailRecord{
@@ -1944,22 +1952,22 @@ test "a toolbox open of a skill counts as a skill in its group's header" {
     const text = try groupTextForTest(alloc, &entries, &details);
     defer alloc.free(text);
     errdefer std.debug.print("skill:\n{s}\n", .{text});
-    try std.testing.expectEqualStrings("● Searched skills and tools, used an MCP tool, opened a skill, and more", firstLineForTest(text));
-    try std.testing.expect(std.mem.find(u8, text, "├ Opened ste-english\n") != null);
+    try std.testing.expectEqualStrings("● Searched skills and tools, used an MCP tool, loaded a skill, and more", firstLineForTest(text));
+    try std.testing.expect(std.mem.find(u8, text, "├ Loaded skill ste-english\n") != null);
 
-    // An open of an MCP server or a tool still opens a tool.
+    // An MCP server lists tools without running any of them.
     details[3].arguments_json = @constCast("{\"open\":\"linear\",\"kind\":\"mcp_server\"}");
     details[3].result = @constCast("{\"server\":\"linear\",\"tools\":[]}");
     const tool = try groupTextForTest(alloc, &entries, &details);
     defer alloc.free(tool);
-    try std.testing.expectEqualStrings("● Searched skills and tools, used an MCP tool, opened a tool, and more", firstLineForTest(tool));
+    try std.testing.expectEqualStrings("● Searched skills and tools, used an MCP tool, listed MCP tools, and more", firstLineForTest(tool));
 }
 
-test "a toolbox open that still waits says it is opening, and names no kind it can't tell yet" {
+test "a toolbox open that still waits says it is loading, and names no kind it can't tell yet" {
     const alloc = std.testing.allocator;
     const entries = [_]TranscriptEntry{
         .{ .raw_bytes = .{ .id = 1, .bytes = "● Failed a.txt\n", .class = .tool_status } },
-        .{ .raw_bytes = .{ .id = 2, .bytes = "● Opening demo-review\n", .class = .tool_status } },
+        .{ .raw_bytes = .{ .id = 2, .bytes = "● Loading demo-review\n", .class = .tool_status } },
     };
     var details = [_]ToolDetailRecord{
         .{ .entry_id = 1, .tool_name = @constCast("read_file"), .activity_kind = .read, .arguments_json = @constCast("{\"path\":\"a.txt\"}"), .outcome = .failed },
@@ -1967,13 +1975,13 @@ test "a toolbox open that still waits says it is opening, and names no kind it c
     };
     const waiting = try groupTextForTest(alloc, &entries, &details);
     defer alloc.free(waiting);
-    try std.testing.expectEqualStrings("● Opening a skill or tool", firstLineForTest(waiting));
+    try std.testing.expectEqualStrings("● Loading a skill or tool", firstLineForTest(waiting));
 
     // A kind the model named is known while the open still waits.
     details[1].arguments_json = @constCast("{\"open\":\"demo-review\",\"kind\":\"skill\"}");
     const skill = try groupTextForTest(alloc, &entries, &details);
     defer alloc.free(skill);
-    try std.testing.expectEqualStrings("● Opening a skill", firstLineForTest(skill));
+    try std.testing.expectEqualStrings("● Loading a skill", firstLineForTest(skill));
 
     // Once it ends, its result names the kind.
     details[1].arguments_json = @constCast("{\"open\":\"demo-review\"}");
@@ -1981,15 +1989,15 @@ test "a toolbox open that still waits says it is opening, and names no kind it c
     details[1].result = @constCast("<skill_content name=\"demo-review\" resource=\"SKILL.md\">\nbody\n</skill_content>");
     const opened = try groupTextForTest(alloc, &entries, &details);
     defer alloc.free(opened);
-    try std.testing.expect(std.mem.startsWith(u8, firstLineForTest(opened), "● Opened a skill"));
+    try std.testing.expect(std.mem.startsWith(u8, firstLineForTest(opened), "● Loaded a skill"));
 }
 
 test "a failed row in Ctrl+O says what it tried, as its compact row does" {
     const alloc = std.testing.allocator;
     const Case = struct { status: []const u8, tool_name: []const u8, arguments_json: []const u8, row: []const u8 };
     for ([_]Case{
-        .{ .status = "● Failed notes.md\n", .tool_name = "toolbox", .arguments_json = "{\"open\":\"demo-review\",\"resource\":\"notes.md\"}", .row = "● Couldn't open notes.md" },
-        .{ .status = "● Failed a skill or tool\n", .tool_name = "toolbox", .arguments_json = "{\"open\":\"\"}", .row = "● Couldn't open a skill or tool" },
+        .{ .status = "● Failed notes.md\n", .tool_name = "toolbox", .arguments_json = "{\"open\":\"demo-review\",\"resource\":\"notes.md\"}", .row = "● Couldn't read notes.md" },
+        .{ .status = "● Failed a skill or tool\n", .tool_name = "toolbox", .arguments_json = "{\"open\":\"\"}", .row = "● Couldn't load a skill or tool" },
         .{ .status = "● Failed skills and tools\n", .tool_name = "toolbox", .arguments_json = "{\"search\":\"\"}", .row = "● Couldn't search skills and tools" },
         .{ .status = "● Failed notes.txt\n", .tool_name = "read_file", .arguments_json = "{\"path\":\"notes.txt\"}", .row = "● Couldn't read notes.txt" },
     }) |case| {
@@ -2159,7 +2167,19 @@ fn isSessionFollowUp(scratch: std.mem.Allocator, record: *const ToolDetailRecord
 fn storyCommandArg(scratch: std.mem.Allocator, record: *const ToolDetailRecord) ?[]const u8 {
     if (std.mem.eql(u8, record.tool_name, "monitor")) return monitorCommandArg(scratch, record);
     if (isSessionFollowUp(scratch, record)) return null;
+    if (std.mem.eql(u8, record.tool_name, "shell") and !shellCallRuns(scratch, record)) return null;
     return shellArgString(scratch, record, "command");
+}
+
+/// Whether a shell call runs a command, as the shell reads it
+/// (`tool_args.shellActionIsRun`). A shell call's arguments are small, so
+/// they are parsed whole here. A call whose arguments do not parse yet, such
+/// as one still streaming in, keeps its command.
+fn shellCallRuns(scratch: std.mem.Allocator, record: *const ToolDetailRecord) bool {
+    const json = record.arguments_json orelse return true;
+    const outer = tool_args.parseToolArgsObject(scratch, json) catch return true;
+    const args = (tool_args.unwrapRequest(scratch, outer) catch return true) orelse return false;
+    return tool_args.shellActionIsRun(args);
 }
 
 /// A field of a shell call as the shell reads it: it drops a null
@@ -2200,10 +2220,9 @@ fn isSessionCheck(scratch: std.mem.Allocator, record: *const ToolDetailRecord) b
 /// Whether the turn of the call at `status_index` has ended: its summary or
 /// cancellation notice, or a later turn's, follows the call.
 fn turnEndedAfter(entries: []const TranscriptEntry, status_index: usize) bool {
-    for (entries[status_index + 1 ..]) |entry| switch (entry) {
-        .raw_bytes => |raw| if (raw.class == .turn_summary or raw.class == .turn_cancellation) return true,
-        else => {},
-    };
+    for (entries[status_index + 1 ..]) |entry| {
+        if (endsTurn(entry)) return true;
+    }
     return false;
 }
 
@@ -2370,7 +2389,7 @@ fn writeResultMark(writer: *std.Io.Writer, tally: StoryTally, style: SummaryStyl
     const latest_failed = tally.last_command_failed orelse return;
     if (latest_failed) {
         try writeFailureMark(writer, style);
-    } else if (tally.commands_running == 0 and tally.commands_still_running == 0) {
+    } else if (tally.commands_running == 0 and tally.commands_still_running == 0 and !tally.group_open) {
         try writer.writeAll(" ✓");
     }
 }
@@ -2430,6 +2449,7 @@ const WorkKind = enum {
     tool_opens,
     skill_opens,
     unknown_opens,
+    server_lists,
     toolbox_searches,
     reads,
     output_reads,
@@ -2465,6 +2485,7 @@ fn workAmount(tally: StoryTally, kind: WorkKind) usize {
         .tool_opens => tally.tool_opens,
         .skill_opens => tally.skill_opens,
         .unknown_opens => tally.unknown_opens,
+        .server_lists => tally.server_lists,
         .toolbox_searches => tally.toolbox_searches,
         .reads => tally.reads(),
         .output_reads => tally.output_reads,
@@ -2510,12 +2531,13 @@ fn workPhrase(scratch: std.mem.Allocator, tally: StoryTally, kind: WorkKind) ![]
         .web_pages => if (one) "read a web page" else "read web pages",
         .web_searches => try webSearchWorkPhrase(scratch, tally),
         .tool_opens => if (tally.tool_opens_running == tally.tool_opens)
-            (if (one) "opening a tool" else "opening tools")
-        else if (one) "opened a tool" else "opened tools",
+            (if (one) "loading a tool" else "loading tools")
+        else if (one) "loaded a tool" else "loaded tools",
         .skill_opens => if (tally.skill_opens_running == tally.skill_opens)
-            (if (one) "opening a skill" else "opening skills")
-        else if (one) "opened a skill" else "opened skills",
-        .unknown_opens => if (one) "opening a skill or tool" else "opening skills or tools",
+            (if (one) "loading a skill" else "loading skills")
+        else if (one) "loaded a skill" else "loaded skills",
+        .unknown_opens => if (one) "loading a skill or tool" else "loading skills or tools",
+        .server_lists => if (tally.server_lists_running == tally.server_lists) "listing MCP tools" else "listed MCP tools",
         .toolbox_searches => "searched skills and tools",
         .reads => if (one) "read a file" else "read files",
         .output_reads => "read more output",
@@ -3167,7 +3189,9 @@ const StoryIdentity = struct {
 
 const StoryRow = struct {
     entry: TranscriptEntry,
+    /// The first call owns the row even as later calls replace its text.
     entry_id: u32,
+    shown: bool = false,
     detail: ?*const ToolDetailRecord,
     identity: StoryIdentity,
     /// How many calls share the row.
@@ -3243,6 +3267,10 @@ const StoryRow = struct {
     /// How the row names a web search, once the group's header is known
     /// (`webSearchChildForm`).
     web_search_form: WebSearchRowForm = .lone,
+    /// Whether the row is the last of a group the model may still add a call
+    /// to (`groupStaysOpen`), so a command row that ran still reads as
+    /// running (`openRowPhrase`).
+    group_open: bool = false,
 };
 
 /// The name a call adds to a `.read`, `.search`, `.more_output`,
@@ -3514,6 +3542,22 @@ test "a started call that still reads as its tool's name has no row and leaves i
         try std.testing.expect(std.mem.find(u8, joined, "shell") == null);
         try std.testing.expectEqualStrings("● Sent input to fx-cloud run zig build ✓", std.mem.trim(u8, joined, "\n"));
     }
+}
+
+fn waitsForTarget(rows: []const StoryRow, record: *const ToolDetailRecord, identity: StoryIdentity) bool {
+    if (!record.streaming or record.outcome != null or storyHasArgs(record)) return false;
+    const name = record.tool_name;
+    if (identity.kind == .mcp) {
+        // A named alias already has its row, even before the rest of the arguments arrive.
+        if (!toolbox.isCall(name) or !std.mem.eql(u8, identity.key, name)) return false;
+        for (rows) |row| if (row.identity.kind == .mcp) return true;
+    } else if (identity.kind == .single and (toolbox.isCall(name) or std.mem.eql(u8, name, "read_tool_result") or tooling_presentation.isWebSearchName(name))) {
+        for (rows) |row| {
+            const earlier = row.detail orelse continue;
+            if (earlier.activity_kind == record.activity_kind and std.mem.eql(u8, earlier.tool_name, name)) return true;
+        }
+    }
+    return false;
 }
 
 /// The row a running call that does not have the arguments its row depends
@@ -4257,33 +4301,33 @@ const ReopenedCall = struct { phrase: []const u8 };
 /// A reopened record as its row names it while no saved call does.
 fn reopenedRecordNoun(kind: read_tool_result_presentation.OpenedRecordId.Kind) []const u8 {
     return switch (kind) {
-        .tool_call => "an earlier tool call",
+        .tool_call => "earlier tool output",
         .turn => "an earlier turn",
         .compaction => "an earlier summary",
     };
 }
 
 /// What a saved call did, from the record a later call reopened (D105), in
-/// the short forms its own row uses: "read of client.rs", "search for
-/// "ws.ping"", or "run of git log". Null when the target names nothing a row
+/// the short forms its own row uses: "output from client.rs", "search for
+/// "ws.ping"", or "output from git log". Null when the target names nothing a row
 /// can show, such as a path with no file name. Terminal-safe.
 fn reopenedCallWords(scratch: std.mem.Allocator, saved: types.OpenedRecord) !?[]const u8 {
     const target = saved.target;
     return switch (saved.kind) {
-        .read => try reopenedFileWords(scratch, "read of ", target),
+        .read => try reopenedFileWords(scratch, "output from ", target),
         .edit => try reopenedFileWords(scratch, "edit of ", target),
         .write => try reopenedFileWords(scratch, "write of ", target),
         .search => try std.mem.concat(scratch, u8, &.{
-            "search for ",
+            "search results for ",
             try rowQuotedQuery(scratch, try std.mem.concat(scratch, u8, &.{ "\"", try terminalSafeText(scratch, target), "\"" })),
         }),
-        .run => try std.mem.concat(scratch, u8, &.{ "run of ", try shortCommand(scratch, target) orelse try terminalSafeText(scratch, target) }),
-        .fetch => try std.mem.concat(scratch, u8, &.{ "fetch of ", try fetchTargetText(scratch, target) }),
-        .mcp => try std.mem.concat(scratch, u8, &.{ "use of ", try mcp_tool_words.words(scratch, target, null, "") }),
+        .run => try std.mem.concat(scratch, u8, &.{ "output from ", try shortCommand(scratch, target) orelse try terminalSafeText(scratch, target) }),
+        .fetch => try std.mem.concat(scratch, u8, &.{ "page from ", try fetchTargetText(scratch, target) }),
+        .mcp => try std.mem.concat(scratch, u8, &.{ "output from ", try mcp_tool_words.words(scratch, target, null, "") }),
     };
 }
 
-/// "read of client.rs": what a saved call did to a file, by the file's name.
+/// "output from client.rs": what a saved call did to a file, by the file's name.
 /// Null for a path with no file name.
 fn reopenedFileWords(scratch: std.mem.Allocator, action: []const u8, path: []const u8) !?[]const u8 {
     const name = pathFileName(path) orelse return null;
@@ -4291,27 +4335,27 @@ fn reopenedFileWords(scratch: std.mem.Allocator, action: []const u8, path: []con
 }
 
 /// A `read_tool_result` call that reopens a saved record, in its own row's
-/// words: "Reopened earlier read of client.rs" when core named the saved
-/// call, else "Reopened an earlier tool call", "an earlier turn", or "an
-/// earlier summary"; "Reopening …" while it runs, "Couldn't reopen …" when it
-/// failed, and "Cancelled reopening …". No row names the record's ID.
+/// words: "Read earlier output from client.rs" when core named the saved
+/// call, else "Read earlier tool output", "an earlier turn", or "an
+/// earlier summary"; "Reading …" while it runs, "Couldn't read …" when it
+/// failed, and "Cancelled reading …". No row names the record's ID.
 /// Null for any other call, and for one denied or held, whose row core words.
 fn reopenedCall(scratch: std.mem.Allocator, record: *const ToolDetailRecord) !?ReopenedCall {
     if (!std.mem.eql(u8, record.tool_name, "read_tool_result")) return null;
     const opened = try read_tool_result_presentation.openedRecordId(scratch, record.arguments_json orelse return null) orelse return null;
     const noun = reopenedRecordNoun(opened.kind);
     const phrase = if (storyCallFailed(record))
-        try std.mem.concat(scratch, u8, &.{ "Couldn't reopen ", noun })
+        try std.mem.concat(scratch, u8, &.{ "Couldn't read ", noun })
     else if (record.outcome) |outcome| switch (outcome) {
         .completed => named: {
             if (opened.kind == .tool_call) if (record.opened_record) |saved| if (try reopenedCallWords(scratch, saved)) |words| {
-                break :named try std.mem.concat(scratch, u8, &.{ "Reopened earlier ", words });
+                break :named try std.mem.concat(scratch, u8, &.{ "Read earlier ", words });
             };
-            break :named try std.mem.concat(scratch, u8, &.{ "Reopened ", noun });
+            break :named try std.mem.concat(scratch, u8, &.{ "Read ", noun });
         },
-        .cancelled => try std.mem.concat(scratch, u8, &.{ cancelled_label, " reopening ", noun }),
+        .cancelled => try std.mem.concat(scratch, u8, &.{ cancelled_label, " reading ", noun }),
         else => return null,
-    } else try std.mem.concat(scratch, u8, &.{ "Reopening ", noun });
+    } else try std.mem.concat(scratch, u8, &.{ "Reading ", noun });
     return .{ .phrase = phrase };
 }
 
@@ -4962,8 +5006,8 @@ test "a look into saved output has its finished row's words and name from the mo
         .{ .phrase = "● Searching command output for \"FUZZ_\"\n", .arguments = "{\"handle\":\"" ++ replay ++ "\",\"query\":\"FUZZ_\"}", .outcome = null, .row = "● Searching command output for \"FUZZ_\"" },
         .{ .phrase = "● Searched command output for \"FUZZ_\"\n", .arguments = "{\"handle\":\"" ++ replay ++ "\",\"query\":\"FUZZ_\"}", .outcome = .completed, .row = "● Searched command output for \"FUZZ_\"" },
         // A record with no saved call's name says what the record is.
-        .{ .phrase = "● Reading T5\n", .arguments = "{\"handle\":\"T5\"}", .outcome = null, .row = "● Reopening an earlier tool call" },
-        .{ .phrase = "● Opened earlier tool call T5\n", .arguments = "{\"handle\":\"T5\"}", .outcome = .completed, .row = "● Reopened an earlier tool call" },
+        .{ .phrase = "● Reading T5\n", .arguments = "{\"handle\":\"T5\"}", .outcome = null, .row = "● Reading earlier tool output" },
+        .{ .phrase = "● Opened earlier tool call T5\n", .arguments = "{\"handle\":\"T5\"}", .outcome = .completed, .row = "● Read earlier tool output" },
         .{ .phrase = "● Reading result-14acc.txt\n", .arguments = "{\"handle\":\"result-14acc.txt\",\"start_byte\":4096}", .outcome = null, .row = "● Reading more output from github.com" },
     };
     for (cases) |case| {
@@ -4994,11 +5038,11 @@ test "a cancelled look into saved output names what it read as its running row d
     const text = try groupTextForTest(alloc, &entries, &details);
     defer alloc.free(text);
     errdefer std.debug.print("cancelled:\n{s}\n", .{text});
-    // Each keeps its own row, and its notice names it as the row does.
+    // Each keeps its own row, and the one notice of the cancel that stopped
+    // both names neither.
     try std.testing.expect(std.mem.find(u8, text, "├ Cancelled github.com output for \"npx\"\n") != null);
     try std.testing.expect(std.mem.find(u8, text, "└ Cancelled github.com output for \"terminal\"\n") != null);
-    try std.testing.expect(std.mem.find(u8, text, "▪ Cancelled github.com output for \"npx\"" ++ cancellation_follow_up) != null);
-    try std.testing.expect(std.mem.find(u8, text, "▪ Cancelled github.com output for \"terminal\"" ++ cancellation_follow_up) != null);
+    try std.testing.expect(std.mem.endsWith(u8, std.mem.trimEnd(u8, text, "\n"), "\n\n▪ Cancelled" ++ cancellation_follow_up));
     try std.testing.expect(std.mem.find(u8, text, "result-14acc") == null);
     try std.testing.expect(std.mem.find(u8, text, "https://") == null);
 
@@ -5006,7 +5050,7 @@ test "a cancelled look into saved output names what it read as its running row d
     const Case = struct { handle: []const u8, arguments: []const u8, row: []const u8 };
     const cases = [_]Case{
         .{ .handle = "result-14acc.txt", .arguments = "{\"handle\":\"result-14acc.txt\",\"start_byte\":4096}", .row = "Cancelled more output from github.com" },
-        .{ .handle = "T5", .arguments = "{\"handle\":\"T5\"}", .row = "Cancelled reopening an earlier tool call" },
+        .{ .handle = "T5", .arguments = "{\"handle\":\"T5\"}", .row = "Cancelled reading earlier tool output" },
     };
     for (cases) |case| {
         const phrase = try std.mem.concat(alloc, u8, &.{ "▪ Cancelled ", case.handle, cancellation_follow_up });
@@ -5058,11 +5102,11 @@ test "reads of saved calls next to each other share one row, and each names what
     // Ctrl+O names each call in the same words, with no record ID.
     var projection = try buildExpandedStyledInterruptible(alloc, &entries, &details, 120, null);
     defer projection.deinit(alloc);
-    try std.testing.expectEqualStrings("● Reopened earlier read of client.rs", projection.entry_actions.items[0].override.bytes);
-    try std.testing.expectEqualStrings("● Reopened earlier search for \"ws.ping\"", projection.entry_actions.items[1].override.bytes);
+    try std.testing.expectEqualStrings("● Read earlier output from client.rs", projection.entry_actions.items[0].override.bytes);
+    try std.testing.expectEqualStrings("● Read earlier search results for \"ws.ping\"", projection.entry_actions.items[1].override.bytes);
 
     // Each alone keeps a row that names its saved call.
-    for (entries, details, [_][]const u8{ "● Reopened earlier read of client.rs", "● Reopened earlier search for \"ws.ping\"" }) |entry, detail, row| {
+    for (entries, details, [_][]const u8{ "● Read earlier output from client.rs", "● Read earlier search results for \"ws.ping\"" }) |entry, detail, row| {
         const one = try groupTextForTest(alloc, &[_]TranscriptEntry{entry}, &[_]ToolDetailRecord{detail});
         defer alloc.free(one);
         try std.testing.expectEqualStrings(row, std.mem.trim(u8, one, "\n"));
@@ -5102,11 +5146,11 @@ test "reads of saved calls apart keep their own rows, and a failed one keeps its
     // the run, so the turn after it has its own row too.
     const rows = std.mem.trim(u8, text, "\n");
     for ([_][]const u8{
-        "├ Reopened earlier read of client.rs\n",
+        "├ Read earlier output from client.rs\n",
         "├ Read notes.md\n",
-        "├ Reopened earlier read of client.rs\n",
-        "├ Couldn't reopen an earlier tool call\n",
-        "└ Reopened an earlier turn",
+        "├ Read earlier output from client.rs\n",
+        "├ Couldn't read earlier tool output\n",
+        "└ Read an earlier turn",
     }) |row| try std.testing.expect(std.mem.find(u8, rows, row) != null);
     try std.testing.expect(std.mem.find(u8, rows, "T5") == null);
     try std.testing.expect(std.mem.find(u8, rows, "M3") == null);
@@ -5116,28 +5160,28 @@ test "a reopened record's row names its saved call in its own row's words, and C
     const alloc = std.testing.allocator;
     const Case = struct { arguments: []const u8, outcome: ?types.ToolOutcomeKind, saved: ?types.OpenedRecord = null, row: []const u8, id: []const u8 };
     const cases = [_]Case{
-        .{ .arguments = "{\"handle\":\"T51\"}", .outcome = .completed, .saved = .{ .kind = .read, .target = "src/client.rs" }, .row = "Reopened earlier read of client.rs", .id = "T51" },
+        .{ .arguments = "{\"handle\":\"T51\"}", .outcome = .completed, .saved = .{ .kind = .read, .target = "src/client.rs" }, .row = "Read earlier output from client.rs", .id = "T51" },
         // By a search of the record and by a later page, the same.
-        .{ .arguments = "{\"handle\":\"t7\",\"query\":\"ping\"}", .outcome = .completed, .saved = .{ .kind = .search, .target = "ws.ping" }, .row = "Reopened earlier search for \"ws.ping\"", .id = "T7" },
-        .{ .arguments = "{\"request\":{\"handle\":\"T9\",\"start_byte\":4097}}", .outcome = .completed, .saved = .{ .kind = .run, .target = "git log" }, .row = "Reopened earlier run of git log", .id = "T9" },
-        .{ .arguments = "{\"handle\":\"T11\"}", .outcome = .completed, .saved = .{ .kind = .fetch, .target = "https://agentclientprotocol.com/protocol/v1/prompt-turn" }, .row = "Reopened earlier fetch of prompt-turn · agentclientprotocol.com", .id = "T11" },
-        .{ .arguments = "{\"handle\":\"T12\"}", .outcome = .completed, .saved = .{ .kind = .edit, .target = "src/client.rs" }, .row = "Reopened earlier edit of client.rs", .id = "T12" },
-        .{ .arguments = "{\"handle\":\"T13\"}", .outcome = .completed, .saved = .{ .kind = .write, .target = "src/new.rs" }, .row = "Reopened earlier write of new.rs", .id = "T13" },
-        .{ .arguments = "{\"handle\":\"T14\"}", .outcome = .completed, .saved = .{ .kind = .mcp, .target = "mcp_linear_getIssue" }, .row = "Reopened earlier use of Linear to get issue", .id = "T14" },
+        .{ .arguments = "{\"handle\":\"t7\",\"query\":\"ping\"}", .outcome = .completed, .saved = .{ .kind = .search, .target = "ws.ping" }, .row = "Read earlier search results for \"ws.ping\"", .id = "T7" },
+        .{ .arguments = "{\"request\":{\"handle\":\"T9\",\"start_byte\":4097}}", .outcome = .completed, .saved = .{ .kind = .run, .target = "git log" }, .row = "Read earlier output from git log", .id = "T9" },
+        .{ .arguments = "{\"handle\":\"T11\"}", .outcome = .completed, .saved = .{ .kind = .fetch, .target = "https://agentclientprotocol.com/protocol/v1/prompt-turn" }, .row = "Read earlier page from prompt-turn · agentclientprotocol.com", .id = "T11" },
+        .{ .arguments = "{\"handle\":\"T12\"}", .outcome = .completed, .saved = .{ .kind = .edit, .target = "src/client.rs" }, .row = "Read earlier edit of client.rs", .id = "T12" },
+        .{ .arguments = "{\"handle\":\"T13\"}", .outcome = .completed, .saved = .{ .kind = .write, .target = "src/new.rs" }, .row = "Read earlier write of new.rs", .id = "T13" },
+        .{ .arguments = "{\"handle\":\"T14\"}", .outcome = .completed, .saved = .{ .kind = .mcp, .target = "mcp_linear_getIssue" }, .row = "Read earlier output from Linear to get issue", .id = "T14" },
         // An alias that could be another server's tool names none.
-        .{ .arguments = "{\"handle\":\"T15\"}", .outcome = .completed, .saved = .{ .kind = .mcp, .target = "mcp_team_notes_search" }, .row = "Reopened earlier use of an MCP tool", .id = "T15" },
+        .{ .arguments = "{\"handle\":\"T15\"}", .outcome = .completed, .saved = .{ .kind = .mcp, .target = "mcp_team_notes_search" }, .row = "Read earlier output from an MCP tool", .id = "T15" },
         // Nothing core could name, a target a row cannot show, a turn, and
         // an earlier compaction.
-        .{ .arguments = "{\"handle\":\"T16\"}", .outcome = .completed, .row = "Reopened an earlier tool call", .id = "T16" },
-        .{ .arguments = "{\"handle\":\"T17\"}", .outcome = .completed, .saved = .{ .kind = .read, .target = "/" }, .row = "Reopened an earlier tool call", .id = "T17" },
-        .{ .arguments = "{\"handle\":\"m3\"}", .outcome = .completed, .row = "Reopened an earlier turn", .id = "M3" },
-        .{ .arguments = "{\"handle\":\"L2\"}", .outcome = .completed, .row = "Reopened an earlier summary", .id = "L2" },
+        .{ .arguments = "{\"handle\":\"T16\"}", .outcome = .completed, .row = "Read earlier tool output", .id = "T16" },
+        .{ .arguments = "{\"handle\":\"T17\"}", .outcome = .completed, .saved = .{ .kind = .read, .target = "/" }, .row = "Read earlier tool output", .id = "T17" },
+        .{ .arguments = "{\"handle\":\"m3\"}", .outcome = .completed, .row = "Read an earlier turn", .id = "M3" },
+        .{ .arguments = "{\"handle\":\"L2\"}", .outcome = .completed, .row = "Read an earlier summary", .id = "L2" },
         // A turn's record never names a saved call.
-        .{ .arguments = "{\"handle\":\"M4\"}", .outcome = .completed, .saved = .{ .kind = .read, .target = "src/client.rs" }, .row = "Reopened an earlier turn", .id = "M4" },
-        .{ .arguments = "{\"handle\":\"T18\"}", .outcome = null, .row = "Reopening an earlier tool call", .id = "T18" },
-        .{ .arguments = "{\"handle\":\"L3\"}", .outcome = null, .row = "Reopening an earlier summary", .id = "L3" },
-        .{ .arguments = "{\"handle\":\"T19\"}", .outcome = .failed, .row = "Couldn't reopen an earlier tool call", .id = "T19" },
-        .{ .arguments = "{\"handle\":\"M5\"}", .outcome = .failed, .row = "Couldn't reopen an earlier turn", .id = "M5" },
+        .{ .arguments = "{\"handle\":\"M4\"}", .outcome = .completed, .saved = .{ .kind = .read, .target = "src/client.rs" }, .row = "Read an earlier turn", .id = "M4" },
+        .{ .arguments = "{\"handle\":\"T18\"}", .outcome = null, .row = "Reading earlier tool output", .id = "T18" },
+        .{ .arguments = "{\"handle\":\"L3\"}", .outcome = null, .row = "Reading an earlier summary", .id = "L3" },
+        .{ .arguments = "{\"handle\":\"T19\"}", .outcome = .failed, .row = "Couldn't read earlier tool output", .id = "T19" },
+        .{ .arguments = "{\"handle\":\"M5\"}", .outcome = .failed, .row = "Couldn't read an earlier turn", .id = "M5" },
     };
     for (cases) |case| {
         const entries = [_]TranscriptEntry{reopenEntryForTest(1, if (case.outcome == .failed) "● Failed earlier tool call X: not found\n" else "● Opened earlier tool call X\n")};
@@ -5181,7 +5225,7 @@ test "a reopened run names its command by the short form the command's own row s
         const details = [_]ToolDetailRecord{reopenForTest(1, "{\"handle\":\"T3\"}", .completed, .{ .kind = .run, .target = command })};
         const text = try groupTextForTest(alloc, &[_]TranscriptEntry{reopenEntryForTest(1, "● Opened earlier tool call T3\n")}, &details);
         defer alloc.free(text);
-        const row = try std.mem.concat(alloc, u8, &.{ "● Reopened earlier run of ", short });
+        const row = try std.mem.concat(alloc, u8, &.{ "● Read earlier output from ", short });
         defer alloc.free(row);
         try std.testing.expectEqualStrings(row, std.mem.trim(u8, text, "\n"));
     }
@@ -5202,7 +5246,7 @@ test "a reopened record's saved call reaches its row terminal-safe" {
         var projection = try buildExpandedStyledInterruptible(alloc, &entries, &details, 120, null);
         defer projection.deinit(alloc);
         for ([_][]const u8{ painted, projection.entry_actions.items[0].override.bytes }) |shown| {
-            try std.testing.expect(std.mem.find(u8, shown, "Reopened earlier ") != null);
+            try std.testing.expect(std.mem.find(u8, shown, "Read earlier ") != null);
             for ([_][]const u8{ "\x1b[31m", "\x07", "\x1b]8", "\x1b\\", "\x1b[2J", "\x1b[0m_", "\r" }) |sequence| {
                 try std.testing.expect(std.mem.find(u8, shown, sequence) == null);
             }
@@ -5232,7 +5276,7 @@ test "a reopened MCP record names its tool terminal-safe in its row and in Ctrl+
     const entries = [_]TranscriptEntry{reopenEntryForTest(1, "● Opened earlier tool call T1\n")};
     for (escaped_mcp_tools_for_test) |tool| {
         const details = [_]ToolDetailRecord{reopenForTest(1, "{\"handle\":\"T1\"}", .completed, .{ .kind = .mcp, .target = tool.alias })};
-        const words = try std.mem.concat(alloc, u8, &.{ "Reopened earlier use of ", tool.words });
+        const words = try std.mem.concat(alloc, u8, &.{ "Read earlier output from ", tool.words });
         defer alloc.free(words);
         const painted = try paintedGroupForTest(alloc, &entries, &details, 120);
         defer alloc.free(painted);
@@ -5255,7 +5299,7 @@ test "a reopened provider web search reads as a search for its query" {
     const details = [_]ToolDetailRecord{reopenForTest(1, "{\"handle\":\"T3\"}", .completed, saved)};
     const text = try groupTextForTest(alloc, &entries, &details);
     defer alloc.free(text);
-    try std.testing.expectEqualStrings("● Reopened earlier search for \"zig 0.17\"", std.mem.trim(u8, text, "\n"));
+    try std.testing.expectEqualStrings("● Read earlier search results for \"zig 0.17\"", std.mem.trim(u8, text, "\n"));
 }
 
 test "an MCP row names a tool terminal-safe whatever its name holds, run or not" {
@@ -5298,8 +5342,8 @@ test "a reopened record's row fits a narrow terminal, with wide and combining ch
     for ([_]u16{ 120, 40, 24 }) |cols| {
         for ([_]struct { entries: []const TranscriptEntry, details: []const ToolDetailRecord, row: []const u8 }{
             .{ .entries = &fold_entries, .details = &fold_details, .row = fold_row },
-            .{ .entries = fold_entries[0..1], .details = fold_details[0..1], .row = "● Reopened earlier read of 日本語ファイル.rs" },
-            .{ .entries = fold_entries[1..], .details = fold_details[1..], .row = "● Reopened earlier search for \"cafe\u{301} ws.ping\"" },
+            .{ .entries = fold_entries[0..1], .details = fold_details[0..1], .row = "● Read earlier output from 日本語ファイル.rs" },
+            .{ .entries = fold_entries[1..], .details = fold_details[1..], .row = "● Read earlier search results for \"cafe\u{301} ws.ping\"" },
         }) |case| {
             const painted = try paintedGroupForTest(alloc, case.entries, case.details, cols);
             defer alloc.free(painted);
@@ -6248,15 +6292,15 @@ fn streamingToolboxIdentity(scratch: std.mem.Allocator, entry: TranscriptEntry, 
     if (record.outcome != null or !toolbox.isCall(record.tool_name)) return identity;
     if (storyArgString(scratch, record, "run") != null) return identity;
     const phrase = try entryStatus(scratch, entry) orelse return identity;
-    const prefix = tooling_presentation.mcp_using_label ++ " ";
-    if (!std.mem.startsWith(u8, phrase, prefix)) return identity;
-    const words = std.mem.trim(u8, phrase[prefix.len..], " \t\r\n");
-    if (words.len == 0 or std.mem.eql(u8, words, mcp_tool_words.unnamed)) return identity;
+    const active = std.mem.trim(u8, phrase, " \t\r\n");
     for (details) |*other| {
         if (other == record or other.activity_kind != .mcp) continue;
         const alias = storyArgString(scratch, other, "run") orelse other.tool_name;
         const guessed = try mcp_tool_words.guess(scratch, alias, "") orelse continue;
-        if (std.mem.eql(u8, guessed, words)) return .{ .kind = .mcp, .key = alias };
+        if (std.mem.eql(u8, guessed, mcp_tool_words.unnamed)) continue;
+        const line = try tooling_presentation.mcpCallLine(scratch, .active, guessed);
+        const value = withoutPrefix(active, line.label) orelse continue;
+        if (value.len > 0 and value[0] == ' ' and std.mem.eql(u8, value[1..], line.value)) return .{ .kind = .mcp, .key = alias };
     }
     return identity;
 }
@@ -6288,9 +6332,7 @@ pub fn extractProjectionFlagsFromResult(alloc: std.mem.Allocator, detail: *ToolD
     if (std.mem.eql(u8, res, session_adapter.unfinished_tool_output)) {
         detail.stopped_question = true;
     }
-    if (std.mem.startsWith(u8, res, skill_invocation.content_name_prefix)) {
-        detail.toolbox_opened_skill = true;
-    }
+    if (toolbox.isCall(detail.tool_name)) detail.toolbox_entry = toolbox.resultKind(res) orelse detail.toolbox_entry;
     if (detail.outcome == .completed and
         std.mem.eql(u8, detail.tool_name, "subagent") and
         !detail.subagent_report and
@@ -6347,26 +6389,23 @@ fn rowMcpAlias(scratch: std.mem.Allocator, row: *const StoryRow) ?[]const u8 {
     return storyArgString(scratch, record, "run") orelse record.tool_name;
 }
 
-/// The verbs core's line of an MCP tool's call starts with
-/// (`tool_presentation.mcpCallLine`). A call that did not run has a row of
-/// its own (`unrunMcpRowText`).
-const mcp_row_verbs = [_][]const u8{
-    tooling_presentation.mcp_used_label,
-    tooling_presentation.mcp_using_label,
-    tooling_presentation.mcp_failed_label,
-    tooling_presentation.mcp_cancelled_label,
-};
-
-/// An MCP tool's row in words, such as "Used Slack to read thread", with
-/// core's verb and the row's own words for the tool. Null for any other row.
+/// A result can name the tool more precisely than the initial status did.
 fn mcpRowPhrase(scratch: std.mem.Allocator, phrase: []const u8, row: *const StoryRow) !?[]const u8 {
     const record = row.detail orelse return null;
     if (record.activity_kind != .mcp) return null;
-    for (mcp_row_verbs) |verb| if (std.mem.startsWith(u8, phrase, verb) and std.mem.startsWith(u8, phrase[verb.len..], " ")) {
-        const shown = try mcpRowWords(scratch, row) orelse return null;
-        return try std.mem.concat(scratch, u8, &.{ verb, " ", shown });
-    };
-    return null;
+    const state: tooling_presentation.McpCallState = if (std.mem.startsWith(u8, phrase, tooling_presentation.mcp_used_label ++ " "))
+        .completed
+    else if (std.mem.startsWith(u8, phrase, tooling_presentation.mcp_using_label ++ " "))
+        .active
+    else if (std.mem.startsWith(u8, phrase, tooling_presentation.mcp_failed_label ++ " "))
+        .{ .ended = "Failed" }
+    else if (std.mem.startsWith(u8, phrase, tooling_presentation.mcp_cancelled_label ++ " "))
+        .{ .ended = "Cancelled" }
+    else
+        return null;
+    const words = try mcpRowWords(scratch, row) orelse return null;
+    const line = try tooling_presentation.mcpCallLine(scratch, state, words);
+    return try std.mem.concat(scratch, u8, &.{ line.label, " ", line.value });
 }
 
 /// An MCP call that did not run, as "Didn't use Slack to read thread ·
@@ -6390,19 +6429,19 @@ test "MCP rows say in words which server's tool a call used" {
     const Case = struct { phrase: []const u8, run: []const u8, result: ?[]const u8, outcome: ?types.ToolOutcomeKind, row: []const u8 };
     const cases = [_]Case{
         // The tool repeats its server's name.
-        .{ .phrase = "● Used an MCP tool\n", .run = "mcp_slack_slack_read_thread", .result = "{\"server\":\"slack\",\"tool\":\"mcp_slack_slack_read_thread\",\"result\":{\"content\":[]}}", .outcome = .completed, .row = "● Used Slack to read thread" },
-        .{ .phrase = "● Used an MCP tool\n", .run = "mcp_linear_get_issue", .result = "{\"server\":\"linear\",\"tool\":\"mcp_linear_get_issue\",\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"cut sho", .outcome = .completed, .row = "● Used Linear to get issue" },
+        .{ .phrase = "● Used an MCP tool\n", .run = "mcp_slack_slack_read_thread", .result = "{\"server\":\"slack\",\"tool\":\"mcp_slack_slack_read_thread\",\"result\":{\"content\":[]}}", .outcome = .completed, .row = "● Read Slack thread" },
+        .{ .phrase = "● Used an MCP tool\n", .run = "mcp_linear_get_issue", .result = "{\"server\":\"linear\",\"tool\":\"mcp_linear_get_issue\",\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"cut sho", .outcome = .completed, .row = "● Got Linear issue" },
         .{ .phrase = "● Used an MCP tool\n", .run = "mcp_chrome-devtools_take_screenshot", .result = "{\"server\":\"chrome-devtools\",\"tool\":\"mcp_chrome-devtools_take_screenshot\",\"result\":{}}", .outcome = .completed, .row = "● Used Chrome-devtools to take screenshot" },
         // A server whose name has a "_" or a space in it: the result names the server.
-        .{ .phrase = "● Used an MCP tool\n", .run = "mcp_team_notes_search", .result = "{\"server\":\"team notes\",\"tool\":\"mcp_team_notes_search\",\"result\":{}}", .outcome = .completed, .row = "● Used Team notes to search" },
+        .{ .phrase = "● Used an MCP tool\n", .run = "mcp_team_notes_search", .result = "{\"server\":\"team notes\",\"tool\":\"mcp_team_notes_search\",\"result\":{}}", .outcome = .completed, .row = "● Searched Team notes" },
         .{ .phrase = "● Used an MCP tool\n", .run = "mcp_my_srv_echo", .result = "{\"server\":\"my_srv\",\"tool\":\"mcp_my_srv_echo\",\"result\":{}}", .outcome = .completed, .row = "● Used My_srv to echo" },
         // A server name the terminal would act on shows escaped.
-        .{ .phrase = "● Used an MCP tool\n", .run = "mcp_bad_name_search", .result = "{\"server\":\"bad\\u001bname\",\"tool\":\"mcp_bad_name_search\",\"result\":{}}", .outcome = .completed, .row = "● Used Bad\\x1bname to search" },
+        .{ .phrase = "● Used an MCP tool\n", .run = "mcp_bad_name_search", .result = "{\"server\":\"bad\\u001bname\",\"tool\":\"mcp_bad_name_search\",\"result\":{}}", .outcome = .completed, .row = "● Searched Bad\\x1bname" },
         // With no result, a one-word server's alias has one "_" after "mcp_",
         // so it can only be that server's tool.
-        .{ .phrase = "● Using Linear to get issue\n", .run = "mcp_linear_getIssue", .result = null, .outcome = null, .row = "● Using Linear to get issue" },
-        .{ .phrase = "● Used Linear to get issue\n", .run = "mcp_linear_getIssue", .result = null, .outcome = .completed, .row = "● Used Linear to get issue" },
-        .{ .phrase = "● Couldn't use Linear to get issue\n", .run = "mcp_linear_getIssue", .result = null, .outcome = .failed, .row = "● Couldn't use Linear to get issue" },
+        .{ .phrase = "● Using Linear to get issue\n", .run = "mcp_linear_getIssue", .result = null, .outcome = null, .row = "● Getting Linear issue" },
+        .{ .phrase = "● Used Linear to get issue\n", .run = "mcp_linear_getIssue", .result = null, .outcome = .completed, .row = "● Got Linear issue" },
+        .{ .phrase = "● Couldn't use Linear to get issue\n", .run = "mcp_linear_getIssue", .result = null, .outcome = .failed, .row = "● Couldn't get Linear issue" },
         // A call that did not run says so, then core's reason.
         .{ .phrase = "● Didn't use Linear to get issue · denied\n", .run = "mcp_linear_getIssue", .result = null, .outcome = .denied, .row = "● Didn't use Linear to get issue · denied" },
         .{ .phrase = "● Didn't use Linear to get issue · denied by auto agent\n", .run = "mcp_linear_getIssue", .result = null, .outcome = .denied, .row = "● Didn't use Linear to get issue · denied by auto agent" },
@@ -6464,7 +6503,7 @@ test "MCP rows say in words which server's tool a call used" {
     const text = try groupTextForTest(alloc, &entries, &details);
     defer alloc.free(text);
     errdefer std.debug.print("rows:\n{s}\n", .{text});
-    try std.testing.expect(std.mem.find(u8, text, "├ Using Team_notes to search ×2\n") != null);
+    try std.testing.expect(std.mem.find(u8, text, "├ Searching Team_notes ×2\n") != null);
     try std.testing.expect(std.mem.find(u8, text, "├ Couldn't use Fixture to echo\n") != null);
     try std.testing.expect(std.mem.find(u8, text, "├ Couldn't run mcp__filesystem__read_text_file\n") != null);
     try std.testing.expect(std.mem.find(u8, text, "└ Cancelled using an MCP tool\n") != null);
@@ -6503,11 +6542,11 @@ test "MCP rows name the server and tool core named for the call, in every state"
         .{ .alias = "mcp_bad__0_PWN_srv_echo", .phrase = "● Used an MCP tool\n", .server = "bad" ++ E ++ "]0;PWN\x07srv", .tool = "echo", .outcome = .completed, .row = "● Used Bad\\x1b]0;PWN\\x07srv to echo" },
         .{ .alias = "mcp_fixture_echo", .phrase = "● Used Fixture to echo\n", .server = "fixture", .tool = "ec\x07ho", .outcome = .completed, .row = "● Used Fixture to ec\\x07ho" },
         // The tool repeats its server's name, as the alias spells it.
-        .{ .alias = "mcp_fixture_fixture_list_items", .phrase = "● Used an MCP tool\n", .server = "fixture", .tool = "fixture_list_items", .outcome = .completed, .row = "● Used Fixture to list items" },
-        .{ .alias = "mcp_Team_notes_team_notes_search", .phrase = "● Used an MCP tool\n", .server = "Team notes", .tool = "team_notes_search", .outcome = .completed, .row = "● Used Team notes to search" },
+        .{ .alias = "mcp_fixture_fixture_list_items", .phrase = "● Used an MCP tool\n", .server = "fixture", .tool = "fixture_list_items", .outcome = .completed, .row = "● Listed Fixture items" },
+        .{ .alias = "mcp_Team_notes_team_notes_search", .phrase = "● Used an MCP tool\n", .server = "Team notes", .tool = "team_notes_search", .outcome = .completed, .row = "● Searched Team notes" },
         .{ .alias = "mcp_fixture_fixture", .phrase = "● Used Fixture to fixture\n", .server = "fixture", .tool = "fixture", .outcome = .completed, .row = "● Used Fixture to fixture" },
         .{ .alias = "mcp_1password_item2Get_v3", .phrase = "● Used an MCP tool\n", .server = "1password", .tool = "item2Get_v3", .outcome = .completed, .row = "● Used 1password to item2 get v3" },
-        .{ .alias = "mcp_fixture_getHTTPStatus", .phrase = "● Used Fixture to get http status\n", .server = "fixture", .tool = "getHTTPStatus", .outcome = .completed, .row = "● Used Fixture to get http status" },
+        .{ .alias = "mcp_fixture_getHTTPStatus", .phrase = "● Used Fixture to get http status\n", .server = "fixture", .tool = "getHTTPStatus", .outcome = .completed, .row = "● Got Fixture http status" },
     };
     for (cases) |case| {
         const entries = [_]TranscriptEntry{.{ .raw_bytes = .{ .id = 1, .bytes = case.phrase, .class = .tool_status } }};
@@ -6609,6 +6648,14 @@ test "a monitor or shell call names the command its tool runs, read as the tool 
         // The shell drops a null placeholder before it runs (src/tools/shell/shell.zig elideKnownNullFields).
         .{ .tool = "shell", .args = "{\"action\":\"run\",\"command\":\"null\"}", .command = null },
         .{ .tool = "shell", .args = "{\"action\":\"run\",\"command\":\"echo null\"}", .command = "echo null" },
+        // The shell refuses an action that is not the string "run", and a call with
+        // no action whose command sits beside a session (src/tools/shell/shell.zig inferAction).
+        .{ .tool = "shell", .args = "{\"action\":null,\"command\":\"ls\"}", .command = null },
+        .{ .tool = "shell", .args = "{\"action\":7,\"command\":\"ls\"}", .command = null },
+        .{ .tool = "shell", .args = "{\"action\":\"bogus\",\"command\":\"ls\"}", .command = null },
+        .{ .tool = "shell", .args = "{\"session_id\":\"shell-1\",\"command\":\"ls\"}", .command = null },
+        .{ .tool = "shell", .args = "{\"session_id\":7,\"command\":\"ls\"}", .command = null },
+        .{ .tool = "shell", .args = "{\"command\":\"git status\"}", .command = "git status" },
     };
     for (cases) |case| {
         const record: ToolDetailRecord = .{ .entry_id = 1, .tool_name = @constCast(case.tool), .activity_kind = .command, .arguments_json = @constCast(case.args) };
@@ -6728,8 +6775,7 @@ fn storyIdentity(scratch: std.mem.Allocator, detail: ?*const ToolDetailRecord) !
 /// The failed calls of a group that the model fixed at once, and the call
 /// that fixed each run of them.
 const StoryRetries = struct {
-    /// Failed calls that the next call repeated and completed. They get no
-    /// row and no count; Ctrl+O still shows them.
+    /// Failures replaced in place by a retry. Ctrl+O still shows every attempt.
     fixed: std.AutoHashMapUnmanaged(u32, void) = .empty,
     /// The call that completed after such failures, by entry id, and which
     /// try it was.
@@ -6763,8 +6809,13 @@ fn collectStoryRetries(
             failed_run.clearRetainingCapacity();
             continue;
         };
-        // A call held for project instructions has no row.
+        // A hold for project instructions is not a retry.
         if (record.outcome == .deferred) continue;
+        // A retry must not remove a failure that already has its own child row.
+        if (record.compact_row_shown and storyCallFailed(record)) {
+            failed_run.clearRetainingCapacity();
+            continue;
+        }
         // The next edit of a file can make another change than the one that
         // failed, so a failed change is not fixed by it, only counted on the
         // file's row once any later change of the file lands.
@@ -6796,6 +6847,13 @@ fn collectStoryRetries(
             continue;
         };
         if (failed_run.items.len > 0 and !std.mem.eql(u8, key, run_key)) failed_run.clearRetainingCapacity();
+        // A refused shell request never ran. Show the next attempt in its
+        // place as soon as it has a label, even if it too is refused.
+        if (shell and failed_run.items.len > 0 and (shellCallNeverRan(scratch, record) or
+            (record.outcome == null and !try awaitsStatus(scratch, entry, record))))
+        {
+            try retries.fixed.put(scratch, failed_run.items[failed_run.items.len - 1], {});
+        }
         const outcome = record.outcome orelse {
             failed_run.clearRetainingCapacity();
             continue;
@@ -6873,10 +6931,8 @@ fn collectStoryRows(
         // and a failed change of a file that a later change changed counts
         // on that file's row.
         if (retries.fixed.contains(entry_id) or retries.folded_changes.contains(entry_id)) continue;
-        // A call held for project instructions has not run. The call that
-        // runs once they load shows instead, so the hold gets no row; Ctrl+O
-        // still shows it.
-        if (detail) |record| if (record.outcome == .deferred) continue;
+        const shown = if (detail) |record| record.compact_row_shown else false;
+        if (!shown) if (detail) |record| if (record.outcome == .deferred) continue;
         // A call that has not said what it does yet has no row, and the row
         // it joins keeps its latest status until it does.
         if (detail) |record| if (try awaitsStatus(scratch, entry, record)) {
@@ -6884,9 +6940,13 @@ fn collectStoryRows(
             continue :calls;
         };
         const identity = try reopenedRecordIdentity(scratch, detail, try savedOutputIdentity(scratch, entry, detail, details, output_sources, try streamingSubagentIdentity(scratch, entry, detail, try streamingToolboxIdentity(scratch, entry, detail, details, try statusFileIdentity(scratch, entry, detail, try fetchIdentity(scratch, entry, detail, try storyIdentity(scratch, detail)))))));
+        if (!shown) if (detail) |record| if (waitsForTarget(rows.items, record, identity)) {
+            try unshown.put(scratch, entry_id, {});
+            continue;
+        };
         // A call whose arguments have not arrived yet waits in the row it
         // will most likely join, and shows once they arrive.
-        if (identity.kind == .single) if (detail) |record| if (record.outcome == null and (!storyHasArgs(record) or joinsByArgument(record))) {
+        if (!shown and identity.kind == .single) if (detail) |record| if (record.outcome == null and (!storyHasArgs(record) or joinsByArgument(record))) {
             if (try pendingCallRow(scratch, rows.items, entry, record) != null) continue :calls;
             // With no row to wait in, a call that names nothing yet, a bare
             // verb such as "Reading", has nothing to show: its row shows once
@@ -6900,12 +6960,13 @@ fn collectStoryRows(
         // A repeated command and a reopened record join only the row right
         // before them; the other kinds join the first row they share,
         // wherever it is.
-        const candidates: []StoryRow = switch (identity.kind) {
+        const candidates: []StoryRow = if (shown) &.{} else switch (identity.kind) {
             .single, .commands => rows.items[0..0],
             .command, .reopened => rows.items[rows.items.len -| 1..],
             else => rows.items,
         };
         const target = for (candidates) |*row| {
+            if (row.shown and subagentStatusContinuation(row.entry, row.detail) != null) continue;
             if (sharesStoryRow(row.identity, identity)) break row;
             // A change still running has only the path it named, so it
             // joins the row of a call that named the file the same way.
@@ -6915,7 +6976,7 @@ fn collectStoryRows(
             // A run's record keeps its output but not the session it started,
             // so a session's first input or stop joins the run in the group
             // that still goes on, which is the one that started it.
-            if (identity.kind == .session) if (sessionRunRow(rows.items, detail.?)) |run_row| {
+            if (!shown and identity.kind == .session) if (sessionRunRow(rows.items, detail.?)) |run_row| {
                 // A row of several commands keeps naming their steps.
                 if (run_row.identity.kind == .commands) {
                     run_row.session = identity.key;
@@ -6926,7 +6987,7 @@ fn collectStoryRows(
             };
             // A different command right after one with the same label joins
             // its row as one more step.
-            if (identity.kind == .command and rows.items.len > 0) {
+            if (!shown and identity.kind == .command and rows.items.len > 0) {
                 const last = &rows.items[rows.items.len - 1];
                 if (try joinsCommandRow(scratch, last, entry, detail)) {
                     if (last.identity.kind == .command) {
@@ -6937,14 +6998,13 @@ fn collectStoryRows(
                     last.count += 1;
                     try addCallNotices(scratch, last, detail);
                     last.entry = entry;
-                    last.entry_id = entry_id;
                     last.detail = detail;
                     last.status_index = status_index;
                     if (try commandStillRunning(scratch, entry)) last.background = detail;
                     continue :calls;
                 }
             }
-            try rows.append(scratch, .{ .entry = entry, .entry_id = entry_id, .detail = detail, .identity = identity, .count = 0, .status_index = status_index });
+            try rows.append(scratch, .{ .entry = entry, .entry_id = entry_id, .detail = detail, .identity = identity, .shown = shown, .count = 0, .status_index = status_index });
             break :new &rows.items[rows.items.len - 1];
         };
         target.count += 1;
@@ -6952,7 +7012,6 @@ fn collectStoryRows(
         if (storyRowCallFailed(scratch, detail)) target.failures += 1;
         if (rechecksEndedCommand(scratch, target.detail, detail)) continue :calls;
         target.entry = entry;
-        target.entry_id = entry_id;
         target.detail = detail;
         target.starts = try messageStarts(scratch, details, entry, detail);
         target.status_index = status_index;
@@ -6997,8 +7056,8 @@ fn collectStoryRows(
     return rows;
 }
 
-/// A repeat keeps the first row's place and counts every call. A command
-/// shows its running status there instead of adding a row until it finishes.
+/// A repeat updates its row in place. Two rows already on screen stay
+/// separate even if later calls make their labels identical.
 fn joinRepeatedRows(scratch: std.mem.Allocator, rows: *std.ArrayList(StoryRow)) !void {
     // Where the first row with each key went among the kept rows.
     var firsts: std.StringHashMapUnmanaged(usize) = .empty;
@@ -7009,15 +7068,17 @@ fn joinRepeatedRows(scratch: std.mem.Allocator, rows: *std.ArrayList(StoryRow)) 
     for (rows.items) |row| {
         if (try repeatKey(scratch, &row)) |key| {
             const first = try firsts.getOrPut(scratch, key);
-            if (first.found_existing) {
+            if (first.found_existing and !row.shown) {
                 const kept_row = &rows.items[first.value_ptr.*];
                 try kept_row.notices.appendSlice(scratch, row.notices.items);
                 if (row.detail.?.outcome == null) {
                     const entry_id = kept_row.entry_id;
+                    const shown = kept_row.shown;
                     const notices = kept_row.notices;
                     const calls = rowCalls(kept_row);
                     kept_row.* = row;
                     kept_row.entry_id = entry_id;
+                    kept_row.shown = shown;
                     kept_row.notices = notices;
                     kept_row.joined_calls = calls;
                 } else kept_row.joined_calls += row.count;
@@ -7038,7 +7099,7 @@ const repeat_key_cols = std.math.maxInt(u16);
 /// keeps its own, including failures, retries and background sessions.
 fn repeatKey(scratch: std.mem.Allocator, row: *const StoryRow) !?[]const u8 {
     const record = row.detail orelse return null;
-    if (record.activity_kind == .subagent and !isSubagentMessage(scratch, record)) return null;
+    if (record.activity_kind == .subagent and (!isSubagentMessage(scratch, record) or subagentStatusContinuation(row.entry, record) != null)) return null;
     switch (row.identity.kind) {
         // Reopened records share a row only when one comes right after the
         // other.
@@ -7051,11 +7112,19 @@ fn repeatKey(scratch: std.mem.Allocator, row: *const StoryRow) !?[]const u8 {
     }
     if (row.failures > 0 or row.tries > 1 or storyCallFailed(row.detail)) return null;
     if (record.outcome == null) {
-        if (row.identity.kind != .command and row.identity.kind != .commands) return null;
+        if (row.identity.kind != .command and row.identity.kind != .commands and row.identity.kind != .single) return null;
         const body = (try storyRowText(scratch, row, .{}, repeat_key_cols)).body;
-        const running = "Running ";
-        if (!std.mem.startsWith(u8, body, running)) return null;
-        return try std.mem.concat(scratch, u8, &.{ "Ran ", body[running.len..] });
+        if (row.identity.kind == .command or row.identity.kind == .commands) {
+            return completedPhrase(scratch, body, "Running ", "Ran ");
+        }
+        if (toolbox.isCall(record.tool_name)) {
+            if (try completedPhrase(scratch, body, "Loading ", "Loaded ")) |key| return key;
+            if (try completedPhrase(scratch, body, "Listing ", "Listed ")) |key| return key;
+        }
+        if (row.web_search != null or toolbox.isCall(record.tool_name) or std.mem.eql(u8, record.tool_name, "read_tool_result")) {
+            return completedPhrase(scratch, body, "Searching ", "Searched ");
+        }
+        return null;
     }
     if (record.outcome != .completed or record.streaming) return null;
     // A web search's row says only its words (`webSearchRowText`), so its
@@ -7065,6 +7134,11 @@ fn repeatKey(scratch: std.mem.Allocator, row: *const StoryRow) !?[]const u8 {
     // A row whose command has not ended, such as a check's "Waiting for",
     // has not finished either.
     return if (phraseShowsProgress(body)) null else body;
+}
+
+fn completedPhrase(scratch: std.mem.Allocator, body: []const u8, running: []const u8, done: []const u8) !?[]const u8 {
+    const target = withoutPrefix(body, running) orelse return null;
+    return try std.mem.concat(scratch, u8, &.{ done, target });
 }
 
 /// How many calls a row stands for, with those of the later rows
@@ -7223,7 +7297,7 @@ fn storyRowText(scratch: std.mem.Allocator, row: *const StoryRow, style: Summary
     if (row.identity.kind == .commands) {
         const own_label = try commandRowLabel(scratch, row.entry, row.detail) orelse "Ran ";
         const check_label = try checkRowPhrase(scratch, row, own_label) orelse own_label;
-        const label = try combinedCommandRowLabel(scratch, check_label, row.combined.items);
+        const label = try combinedCommandRowLabel(scratch, try openRowPhrase(scratch, row, check_label), row.combined.items);
         var steps = try combinedCommandSteps(scratch, row.combined.items);
         var display = try std.mem.concat(scratch, u8, &.{ label, try formatShortCommand(scratch, steps, style.text_style) });
         // The row names each step once, so only its count says how many
@@ -7259,7 +7333,7 @@ fn storyRowText(scratch: std.mem.Allocator, row: *const StoryRow, style: Summary
     const split_failure = splitFailedPhrase(status_phrase, row.detail);
     const raw_phrase = if (split_failure) |split| split.row else status_phrase;
     const reprojected_phrase = try reprojectTruncatedCommandPhrase(scratch, raw_phrase, row.detail) orelse raw_phrase;
-    const full_phrase = try checkRowPhrase(scratch, row, reprojected_phrase) orelse reprojected_phrase;
+    const full_phrase = try openRowPhrase(scratch, row, try checkRowPhrase(scratch, row, reprojected_phrase) orelse reprojected_phrase);
     // A subagent row names its agents in their colors. A failed row is in
     // the failure style, which comes back after each name.
     const agent_restyle = if (storyCallFailed(row.detail)) style.failure_style else style.text_style;
@@ -7490,6 +7564,16 @@ fn phraseShowsProgress(phrase: []const u8) bool {
         std.mem.startsWith(u8, phrase, still_running_label ++ " ") or
         std.mem.startsWith(u8, phrase, check_running_label ++ " ") or
         std.mem.startsWith(u8, phrase, check_waited_label ++ " ");
+}
+
+/// `phrase`, a command row's label or status, as the row says it while its
+/// group stays open: a command that ran still runs, since the model may add
+/// the next call to the row (`groupStaysOpen`). Other phrases, such as
+/// "Exited 1", stay as they are.
+fn openRowPhrase(scratch: std.mem.Allocator, row: *const StoryRow, phrase: []const u8) ![]const u8 {
+    const ran_label = "Ran ";
+    if (!row.group_open or !std.mem.startsWith(u8, phrase, ran_label)) return phrase;
+    return std.mem.concat(scratch, u8, &.{ "Running ", phrase[ran_label.len..] });
 }
 
 /// Whether a row's own status already says it failed, as an old record with
@@ -7934,13 +8018,6 @@ fn couldNotPhrase(scratch: std.mem.Allocator, phrase: []const u8, record: *const
     return std.mem.concat(scratch, u8, &.{ "Couldn't ", if (std.mem.eql(u8, target, record.tool_name)) "run" else verb, " ", target });
 }
 
-/// Whether a toolbox call's arguments list one server's tools
-/// (`toolbox.listsServer`).
-fn toolboxListsServer(scratch: std.mem.Allocator, arguments_json: []const u8) bool {
-    const parsed = std.json.parseFromSliceLeaky(std.json.Value, scratch, arguments_json, .{}) catch return false;
-    return parsed == .object and toolbox.listsServer(parsed.object);
-}
-
 /// What a failed call tried to do, as in "Couldn't edit". Null for a
 /// subagent, whose rows say it in their own words.
 fn failedVerb(scratch: std.mem.Allocator, record: *const ToolDetailRecord) ?[]const u8 {
@@ -7960,13 +8037,14 @@ fn failedVerb(scratch: std.mem.Allocator, record: *const ToolDetailRecord) ?[]co
     for (verbs) |entry| if (std.mem.eql(u8, record.tool_name, entry.tool)) return entry.verb;
     if (std.mem.eql(u8, record.tool_name, "subagent")) return null;
     if (toolbox.isCall(record.tool_name)) {
-        // An empty search still searched, so the key alone names the verb;
-        // one that lists a server's tools says so, as its row does.
-        const json = record.arguments_json orelse return "use";
-        for ([_][]const u8{ "open", "run", "search" }) |action| if (jsonField(scratch, json, action) != null) {
-            if (std.mem.eql(u8, action, "search") and toolboxListsServer(scratch, json)) return "list";
-            return action;
-        };
+        const args = toolboxArgs(scratch, record) orelse return "use";
+        if (args.get("open") != null) {
+            if (toolboxEntry(record, args) == .mcp_server) return "list";
+            if (args.get("resource") != null or args.get("offset") != null) return "read";
+            return "load";
+        }
+        if (args.get("run") != null) return "run";
+        if (args.get("search") != null) return if (toolbox.listsServer(args)) "list" else "search";
         return "use";
     }
     return "run";
@@ -8109,6 +8187,7 @@ fn formatGroupBlock(
     counted_messages: []bool,
     focused_entry_id: ?u32,
     collapse_tool_calls: bool,
+    may_grow: bool,
     cols: u16,
     style: SummaryStyle,
     styles: transcript_blocks.Styles,
@@ -8121,7 +8200,7 @@ fn formatGroupBlock(
     errdefer out.deinit();
     // writeGroupBlock has no cleanup of its own, so its many failure points
     // share this one; each `try` here would repeat the cleanup in the binary.
-    const header = try writeGroupBlock(alloc, scratch_state.allocator(), &out.writer, &lines, entries, status_indices, details, detail_indices, output_sources, summary, wait_messages, counted_messages, focused_entry_id, collapse_tool_calls, cols, style, styles);
+    const header = try writeGroupBlock(alloc, scratch_state.allocator(), &out.writer, &lines, entries, status_indices, details, detail_indices, output_sources, summary, wait_messages, counted_messages, focused_entry_id, collapse_tool_calls, may_grow, cols, style, styles);
     const bytes = if (collapse_tool_calls) try alloc.dupe(u8, header) else try out.toOwnedSlice();
     errdefer alloc.free(bytes);
     return .{ .bytes = bytes, .lines = try lines.toOwnedSlice(alloc) };
@@ -8130,8 +8209,10 @@ fn formatGroupBlock(
 /// Writes a group's header and, unless `collapse_tool_calls`, its rows to
 /// `out`, and their provenance to `lines`. `wait_messages` are the messages
 /// the group's waits took (`joinWaitChain`); `counted_messages` says which of
-/// them a row counts (`countWaitMessages`). Returns the header, which lives
-/// in `scratch`.
+/// them a row counts (`countWaitMessages`). `may_grow` says whether later
+/// calls can still join them: core grouped them, and no reply shows after
+/// the entries (`groupStaysOpen`).
+/// Returns the header, which lives in `scratch`.
 fn writeGroupBlock(
     alloc: std.mem.Allocator,
     scratch: std.mem.Allocator,
@@ -8147,6 +8228,7 @@ fn writeGroupBlock(
     counted_messages: []bool,
     focused_entry_id: ?u32,
     collapse_tool_calls: bool,
+    may_grow: bool,
     cols: u16,
     style: SummaryStyle,
     styles: transcript_blocks.Styles,
@@ -8159,7 +8241,9 @@ fn writeGroupBlock(
     try joinRepeatedRows(scratch, &rows);
     // A group whose only calls name nothing yet shows nothing until they do.
     if (rows.items.len == 0 and unshown.count() > 0) return "";
-    var tally: StoryTally = .{ .search_sites = &search_sites };
+    const group_open = may_grow and groupStaysOpen(entries, status_indices, details, detail_indices);
+    if (group_open and rows.items.len > 0) rows.items[rows.items.len - 1].group_open = true;
+    var tally: StoryTally = .{ .search_sites = &search_sites, .group_open = group_open };
     var focused_in_group = false;
     for (status_indices) |status_index| {
         const entry = entries[status_index];
@@ -8208,10 +8292,11 @@ fn writeGroupBlock(
 
     const header = if (single_row) |row| blk: {
         const text = single_text.?;
+        // The ✓ waits for the model to move on, as `writeResultMark`'s does.
         const succeeded_command = if (row.detail) |record|
             isShellCommandCall(scratch, record) and record.outcome == .completed and
                 !storyCallFailed(row.detail) and !phraseNamesFailure(text.display) and
-                !phraseShowsProgress(text.display)
+                !phraseShowsProgress(text.display) and !tally.group_open
         else
             false;
         // A failure the phrase does not name, such as a status line `fx ask`
@@ -8257,32 +8342,80 @@ fn writeGroupBlock(
         try writeRowDetails(alloc, scratch, out, lines, row, if (last_static_row) "  " else "│ ", cols, style);
     }
 
+    const notice = try groupCancelNotice(scratch, entries, status_indices, details, detail_indices, rows.items) orelse return header;
+    const terminal = try transcript_blocks.renderEntryToBlock(scratch, notice, cols, styles);
+    defer terminal.deinit(scratch);
+    if (terminal.bytes.len > 0) {
+        try lines.append(alloc, .block_separator);
+        const count = std.mem.count(u8, std.mem.trimEnd(u8, terminal.bytes, "\n"), "\n") + 1;
+        try lines.appendNTimes(alloc, .{ .entry = .{ .entry_id = notice.id(), .entry_class = .tool_status, .projection_part = .group_cancel } }, count);
+        try out.writeAll("\n\n");
+        try out.writeAll(terminal.bytes);
+    }
+    return header;
+}
+
+const CancelledCall = struct {
+    entry: TranscriptEntry,
+    detail: *const ToolDetailRecord,
+};
+
+/// The notice under a group for the cancel that stopped its calls, as the
+/// status line of one of them; null when the group has no cancelled call.
+/// One cancel stops every call still running, so the group asks what fx can
+/// do differently once, however many calls it stopped
+/// (`tests/tla/cancel_notice/CancelNotice.tla` NoDoubleNotice). The
+/// notice's bytes live in `scratch`.
+fn groupCancelNotice(
+    scratch: std.mem.Allocator,
+    entries: []const TranscriptEntry,
+    status_indices: []const usize,
+    details: []const ToolDetailRecord,
+    detail_indices: *const std.AutoHashMapUnmanaged(u32, usize),
+    rows: []const StoryRow,
+) !?TranscriptEntry {
+    var cancelled: std.ArrayList(CancelledCall) = .empty;
     for (status_indices) |status_index| {
         const entry = entries[status_index];
         const entry_id = toolStatusEntryId(entry) orelse continue;
         const detail = detailForEntry(details, detail_indices, entry_id, null) orelse continue;
         if (detail.outcome != .cancelled) continue;
-
-        // A cancelled command's notice names no command, and a stopped
-        // wait's names no subagent; its row does. A call whose row names it
-        // in the compact row's words, such as a read of saved output or an
-        // MCP call, has a notice that names it so too.
-        var shown = entry;
-        const name = if (isShellCommandCall(scratch, detail) or isWaitAction(scratch, detail)) "" else try cancelledCallName(scratch, rows.items, entry_id);
-        if (name) |shown_name| if (try cancelledNotice(scratch, entry.raw_bytes.bytes, shown_name)) |notice| {
-            shown.raw_bytes.bytes = notice;
-        };
-        const terminal = try transcript_blocks.renderEntryToBlock(scratch, shown, cols, styles);
-        if (terminal.bytes.len > 0) {
-            try lines.append(alloc, .block_separator);
-            const count = std.mem.count(u8, std.mem.trimEnd(u8, terminal.bytes, "\n"), "\n") + 1;
-            try lines.appendNTimes(alloc, .{ .entry = .{ .entry_id = entry_id, .entry_class = .tool_status, .projection_part = .group_cancel } }, count);
-            try out.writeAll("\n\n");
-            try out.writeAll(terminal.bytes);
-        }
-        terminal.deinit(scratch);
+        try cancelled.append(scratch, .{ .entry = entry, .detail = detail });
     }
-    return header;
+    return switch (cancelled.items.len) {
+        0 => null,
+        1 => try loneCancelNotice(scratch, cancelled.items[0], rows),
+        else => try severalCancelNotice(scratch, cancelled.items),
+    };
+}
+
+/// A cancelled command's notice names no command, and a stopped wait's
+/// names no subagent; its row does. A call whose row names it in the compact
+/// row's words, such as a read of saved output or an MCP call, has a notice
+/// that names it so too.
+fn loneCancelNotice(scratch: std.mem.Allocator, call: CancelledCall, rows: []const StoryRow) !TranscriptEntry {
+    var shown = call.entry;
+    const name = if (isShellCommandCall(scratch, call.detail) or isWaitAction(scratch, call.detail)) "" else try cancelledCallName(scratch, rows, shown.id());
+    if (name) |shown_name| if (try cancelledNotice(scratch, shown.raw_bytes.bytes, shown_name)) |notice| {
+        shown.raw_bytes.bytes = notice;
+    };
+    return shown;
+}
+
+/// A notice for several cancelled calls names none of them, since each has
+/// its row, so it reads as a cancelled turn's own: the last line that reads
+/// `Cancelled …`, without its name, else the last line as it is.
+fn severalCancelNotice(scratch: std.mem.Allocator, calls: []const CancelledCall) !TranscriptEntry {
+    var index = calls.len;
+    while (index > 0) {
+        index -= 1;
+        var shown = calls[index].entry;
+        if (try cancelledNotice(scratch, shown.raw_bytes.bytes, "")) |notice| {
+            shown.raw_bytes.bytes = notice;
+            return shown;
+        }
+    }
+    return calls[calls.len - 1].entry;
 }
 
 /// What the row of the cancelled call `entry_id` names it by in the compact
@@ -8291,7 +8424,7 @@ fn writeGroupBlock(
 /// whose row keeps core's name.
 fn cancelledCallName(scratch: std.mem.Allocator, rows: []const StoryRow, entry_id: u32) !?[]const u8 {
     const row = for (rows) |*candidate| {
-        if (candidate.entry_id == entry_id) break candidate;
+        if (candidate.entry.id() == entry_id) break candidate;
     } else return null;
     const phrase = try savedReadRowPhrase(scratch, row) orelse named: {
         const status = try entryStatus(scratch, row.entry) orelse return null;
@@ -9992,8 +10125,8 @@ fn spacedCommandDetailForTest(alloc: std.mem.Allocator, entry_id: u32, command: 
 /// A narrow, the default, and a wide terminal, in columns.
 const row_test_widths = [_]u16{ 40, 120, 200 };
 
-/// Checks that `entries` show as `want` live and after a resume at each of
-/// row_test_widths. One comparison holds every width, so a failure shows the
+/// Checks that `entries` show as `want` live, once the model moved on, and
+/// after a resume at each of row_test_widths. One comparison holds every width, so a failure shows the
 /// rows at all of them.
 fn expectRowsAtEveryWidthForTest(alloc: std.mem.Allocator, entries: []const TranscriptEntry, details: []const ToolDetailRecord, want: []const u8) !void {
     var scratch_state = std.heap.ArenaAllocator.init(alloc);
@@ -10003,12 +10136,13 @@ fn expectRowsAtEveryWidthForTest(alloc: std.mem.Allocator, entries: []const Tran
     for (live_details) |*detail| {
         if (!detail.subagent_report) detail.presentation_group_id = .{ .turn_id = 1, .anchor_step_id = 1 };
     }
-    const View = struct { name: []const u8, details: []const ToolDetailRecord };
+    const live_entries = try withReplyAfterForTest(scratch, entries);
+    const View = struct { name: []const u8, entries: []const TranscriptEntry, details: []const ToolDetailRecord };
     var expected: std.Io.Writer.Allocating = .init(scratch);
     var actual: std.Io.Writer.Allocating = .init(scratch);
     for (row_test_widths) |cols| {
-        for ([_]View{ .{ .name = "resumed", .details = details }, .{ .name = "live", .details = live_details } }) |view| {
-            const painted = try paintedGroupForTest(scratch, entries, view.details, cols);
+        for ([_]View{ .{ .name = "resumed", .entries = entries, .details = details }, .{ .name = "live", .entries = live_entries, .details = live_details } }) |view| {
+            const painted = try paintedGroupForTest(scratch, view.entries, view.details, cols);
             const text = try visibleLinesForTest(scratch, painted, cols);
             try expected.writer.print("{d} {s}: {s}\n", .{ cols, view.name, want });
             try actual.writer.print("{d} {s}: {s}\n", .{ cols, view.name, std.mem.trim(u8, text, "\n") });
@@ -10302,13 +10436,80 @@ fn sortedDetailForEntry(
         null;
 }
 
+/// Whether the model may still add a call to the group whose calls are at
+/// `status_indices`: no call of it was cancelled, which stops the turn, and
+/// nothing after its last call shows that the model moved on, as its reply,
+/// a notice, a question, a message, the turn's end or cancel, or a call of
+/// the next group do. A call core has not grouped yet says nothing either
+/// way. A check mark shown before then would go away when the next call
+/// joins the row.
+fn groupStaysOpen(
+    entries: []const TranscriptEntry,
+    status_indices: []const usize,
+    details: []const ToolDetailRecord,
+    detail_indices: *const std.AutoHashMapUnmanaged(u32, usize),
+) bool {
+    if (status_indices.len == 0) return false;
+    for (status_indices) |index| {
+        const entry_id = toolStatusEntryId(entries[index]) orelse continue;
+        const detail = detailForEntry(details, detail_indices, entry_id, null) orelse continue;
+        if (detail.outcome == .cancelled) return false;
+    }
+    const last = std.mem.max(usize, status_indices);
+    for (entries[last + 1 ..]) |entry| {
+        const detail = if (toolStatusEntryId(entry)) |entry_id| detailForEntry(details, detail_indices, entry_id, null) else null;
+        switch (entryAfterCall(entry, detail)) {
+            .passes => {},
+            .grouped_call, .moved_on => return false,
+        }
+    }
+    return true;
+}
+
+/// What an entry after a grouped call says about whether the model may still
+/// add a call to that call's group (`groupStaysOpen`).
+const EntryAfterCall = enum {
+    /// Output, a hidden entry, or a call core has not grouped, such as a
+    /// subagent's report: it says nothing either way.
+    passes,
+    /// A call core grouped.
+    grouped_call,
+    /// The reply, a notice, a question, a message, or the turn's end or
+    /// cancel: the model moved on.
+    moved_on,
+};
+
+/// `detail` is the entry's tool detail, when it is a call and has one.
+fn entryAfterCall(entry: TranscriptEntry, detail: ?*const ToolDetailRecord) EntryAfterCall {
+    // The turn's end and its cancel close it even where the group draws
+    // their line itself.
+    if (endsTurn(entry)) return .moved_on;
+    if (!transcript_blocks.isEntryVisibleInCompactPresentation(entry) or isAttachedEntry(entry)) return .passes;
+    if (toolStatusEntryId(entry) != null) {
+        if (statusNamesAsk(entry, detail)) return .moved_on;
+        return if (presentationGroupId(detail) != null) .grouped_call else .passes;
+    }
+    return if (isTransparentCompactEntry(entry)) .passes else .moved_on;
+}
+
+/// Whether `entry` is its turn's end or cancel line.
+fn endsTurn(entry: TranscriptEntry) bool {
+    return switch (entry) {
+        .raw_bytes => |raw| raw.class == .turn_summary or raw.class == .turn_cancellation,
+        else => false,
+    };
+}
+
 fn inToolRun(entry: TranscriptEntry) bool {
     return toolStatusEntryId(entry) != null or isAttachedEntry(entry) or isTransparentCompactEntry(entry);
 }
 
 /// The memo and the rebuilt suffix must never split a group. A reply can
 /// arrive between two streamed calls of one group, so the cut itself need
-/// not be a tool entry (`tests/tla/incremental_transcript/IncrementalTranscript.tla` ShownMatchesFull).
+/// not be a tool entry. A live group that ends right before the cut is
+/// rebuilt too: whether it stays open reads the entries after it
+/// (`groupStaysOpen`), such as a reply that starts at the cut
+/// (`tests/tla/incremental_transcript/IncrementalTranscript.tla` ShownMatchesFull, `RebuildStart`).
 pub fn incrementalRebuildStart(
     alloc: std.mem.Allocator,
     entries: []const TranscriptEntry,
@@ -10319,6 +10520,9 @@ pub fn incrementalRebuildStart(
     if (dirty_entry_index >= entries.len) return null;
     var first = dirty_entry_index;
     if (first == 0) return first;
+    // The cut reaches back to that group's last call, so the scan below
+    // takes in the whole group.
+    const reach = groupedCallRightBefore(entries, details, first) orelse first;
 
     var end = first;
     while (end < entries.len and !breaksPresentationGroup(entries[end])) : (end += 1) {
@@ -10334,7 +10538,7 @@ pub fn incrementalRebuildStart(
         index -= 1;
         const entry = entries[index];
         if (index + 1 == first and inToolRun(entries[first]) and inToolRun(entry)) first = index;
-        if (index < first and last.count() == 0) break;
+        if (index < @min(first, reach) and last.count() == 0) break;
         if (breaksPresentationGroup(entry)) break;
         const id = toolStatusEntryId(entry) orelse continue;
         if (!transcript_blocks.isEntryVisibleInCompactPresentation(entry)) continue;
@@ -10343,9 +10547,34 @@ pub fn incrementalRebuildStart(
         if (statusNamesAsk(entry, detail)) continue;
         const member = try last.getOrPut(alloc, group);
         if (!member.found_existing) member.value_ptr.* = index;
-        if (member.value_ptr.* >= first) first = @min(first, index);
+        if (member.value_ptr.* >= @min(first, reach)) first = @min(first, index);
     }
     return first;
+}
+
+/// Whether `entries` end with a call core grouped, past only its output and
+/// hidden entries: the one case where a reply shown after them, from the
+/// assistant tail, closes a group (`groupStaysOpen`).
+pub fn endsInGroupedCall(entries: []const TranscriptEntry, details: []const ToolDetailRecord) bool {
+    return groupedCallRightBefore(entries, details, entries.len) != null;
+}
+
+/// The index of the last call core grouped before `cut`, when only entries
+/// that leave its group open come between them (`entryAfterCall`); null when
+/// one that closes it or none comes first.
+fn groupedCallRightBefore(entries: []const TranscriptEntry, details: []const ToolDetailRecord, cut: usize) ?usize {
+    var index = cut;
+    while (index > 0) {
+        index -= 1;
+        const entry = entries[index];
+        const detail = if (toolStatusEntryId(entry)) |id| sortedDetailForEntry(details, id) else null;
+        switch (entryAfterCall(entry, detail)) {
+            .passes => {},
+            .grouped_call => return index,
+            .moved_on => return null,
+        }
+    }
+    return null;
 }
 
 fn statusIndexLessThan(
@@ -10454,7 +10683,7 @@ pub fn materializeExpandedRelationshipsRangeInterruptible(
             .keep => projection.entry_actions.appendAssumeCapacity(.keep),
             .hide => projection.entry_actions.appendAssumeCapacity(.hide),
             .override => |override| {
-                const bytes = try materializeExpandedOverride(alloc, override.bytes, cols);
+                const bytes = try materializeExpandedOverride(alloc, override.bytes, cols, checkpoint);
                 try projection.appendOwnedOverride(alloc, override.kind, bytes);
             },
         }
@@ -10464,11 +10693,13 @@ pub fn materializeExpandedRelationshipsRangeInterruptible(
 
 /// Fits one expanded override to `cols` without hiding any of it. The full
 /// transcript exists to show everything, so rows word-wrap instead of
-/// clipping, and each wrapped row continues under the detail indent.
+/// clipping, and each wrapped row continues under the detail indent. Each
+/// line's wrap counts its work for `checkpoint` (R2.1).
 fn materializeExpandedOverride(
     alloc: std.mem.Allocator,
     bytes: []const u8,
     cols: u16,
+    checkpoint: ?*build_checkpoint.BuildCheckpoint,
 ) ![]u8 {
     var out: std.Io.Writer.Allocating = .init(alloc);
     errdefer out.deinit();
@@ -10477,7 +10708,7 @@ fn materializeExpandedOverride(
     while (lines.next()) |line| {
         if (!first) try out.writer.writeByte('\n');
         first = false;
-        const wrapped = try transcript_blocks.wrapFullToolStatus(alloc, line, cols, "    ");
+        const wrapped = try transcript_blocks.wrapFullToolStatusInterruptible(alloc, line, cols, "    ", checkpoint);
         defer alloc.free(wrapped);
         try out.writer.writeAll(wrapped);
     }
@@ -10501,6 +10732,7 @@ pub fn buildStyledFocused(
         cols,
         focused_entry_id,
         collapse_tool_calls,
+        false,
         style,
         styles,
         null,
@@ -10510,6 +10742,9 @@ pub fn buildStyledFocused(
     };
 }
 
+/// The compact projection of `entries`. `reply_follows` says whether the
+/// screen shows the model's reply after them, from the assistant tail, which
+/// closes every group (`groupStaysOpen`).
 pub fn buildStyledFocusedInterruptible(
     alloc: std.mem.Allocator,
     entries: []const TranscriptEntry,
@@ -10517,17 +10752,19 @@ pub fn buildStyledFocusedInterruptible(
     cols: u16,
     focused_entry_id: ?u32,
     collapse_tool_calls: bool,
+    reply_follows: bool,
     style: SummaryStyle,
     styles: transcript_blocks.Styles,
     checkpoint: ?*build_checkpoint.BuildCheckpoint,
 ) !Projection {
-    return buildWithStyleAndStats(
+    return buildProjection(
         alloc,
         entries,
         details,
         cols,
         focused_entry_id,
         collapse_tool_calls,
+        reply_follows,
         style,
         styles,
         .compact,
@@ -10559,6 +10796,23 @@ fn buildWithStyleAndStats(
     stats: ?*BuildStats,
     checkpoint: ?*build_checkpoint.BuildCheckpoint,
 ) !Projection {
+    return buildProjection(alloc, entries, details, cols, focused_entry_id, collapse_tool_calls, false, style, styles, mode, stats, checkpoint);
+}
+
+fn buildProjection(
+    alloc: std.mem.Allocator,
+    entries: []const TranscriptEntry,
+    details: []const ToolDetailRecord,
+    cols: u16,
+    focused_entry_id: ?u32,
+    collapse_tool_calls: bool,
+    reply_follows: bool,
+    style: SummaryStyle,
+    styles: transcript_blocks.Styles,
+    mode: ProjectionMode,
+    stats: ?*BuildStats,
+    checkpoint: ?*build_checkpoint.BuildCheckpoint,
+) !Projection {
     var projection: Projection = .{};
     errdefer projection.deinit(alloc);
     var detail_indices: std.AutoHashMapUnmanaged(u32, usize) = .empty;
@@ -10578,7 +10832,7 @@ fn buildWithStyleAndStats(
     // fillProjection has no cleanup of its own, so its many failure points,
     // such as each checkpoint tick, share this one; each `try` here would
     // repeat the cleanup in the binary.
-    try fillProjection(alloc, &projection, &detail_indices, presentation_group_indices, &presentation_groups, &presentation_group_by_id, entries, details, cols, focused_entry_id, collapse_tool_calls, style, styles, mode, stats, checkpoint);
+    try fillProjection(alloc, &projection, &detail_indices, presentation_group_indices, &presentation_groups, &presentation_group_by_id, entries, details, cols, focused_entry_id, collapse_tool_calls, reply_follows, style, styles, mode, stats, checkpoint);
     return projection;
 }
 
@@ -10815,6 +11069,7 @@ fn fillProjection(
     cols: u16,
     focused_entry_id: ?u32,
     collapse_tool_calls: bool,
+    reply_follows: bool,
     style: SummaryStyle,
     styles: transcript_blocks.Styles,
     mode: ProjectionMode,
@@ -10986,6 +11241,7 @@ fn fillProjection(
                 counted_messages,
                 focused_entry_id,
                 collapse_tool_calls,
+                !reply_follows,
                 cols,
                 style,
                 styles,
@@ -11061,6 +11317,7 @@ fn fillProjection(
             counted_messages,
             focused_entry_id,
             collapse_tool_calls,
+            false,
             cols,
             style,
             styles,
@@ -11242,7 +11499,7 @@ test "collapsed tool groups render only the summary header" {
 
 test "tool relationship grouping retries cleanly after cancellation" {
     const alloc = std.testing.allocator;
-    const entries = try alloc.alloc(TranscriptEntry, 5_000);
+    const entries = try alloc.alloc(TranscriptEntry, 2 * build_checkpoint.work_quota);
     defer alloc.free(entries);
     for (entries, 0..) |*entry, index| {
         entry.* = .{ .raw_bytes = .{
@@ -12372,14 +12629,14 @@ test "a failed call says what it tried, and why only when its turn ended on it" 
     {
         const text = try groupTextForTest(alloc, &.{failed_skill}, &.{failed_skill_detail});
         defer alloc.free(text);
-        try std.testing.expectEqualStrings("● Couldn't open fx-commit", std.mem.trim(u8, text, "\n"));
+        try std.testing.expectEqualStrings("● Couldn't load fx-commit", std.mem.trim(u8, text, "\n"));
     }
     // When the turn ended on the call, the row says why on its one line: the
     // first sentence of its error, without the instructions for the model.
     {
         const text = try groupTextForTest(alloc, &.{ failed_skill, turn_ended }, &.{failed_skill_detail});
         defer alloc.free(text);
-        try std.testing.expectEqualStrings("● Couldn't open fx-commit · Skill \"fx-commit\" is ambiguous", firstLineForTest(text));
+        try std.testing.expectEqualStrings("● Couldn't load fx-commit · Skill \"fx-commit\" is ambiguous", firstLineForTest(text));
     }
 
     // In a group, the failed row says only that it failed, the header does
@@ -12456,7 +12713,7 @@ test "a failed call says what it tried, and why only when its turn ended on it" 
     defer narrow.deinit(alloc);
     const narrow_row = narrow.entry_actions.items[0].override.bytes;
     try std.testing.expect(display_width.visibleWidthIgnoringAnsi(narrow_row) <= 40);
-    try std.testing.expect(std.mem.find(u8, narrow_row, "Couldn't open fx-commit · ") != null);
+    try std.testing.expect(std.mem.find(u8, narrow_row, "Couldn't load fx-commit · ") != null);
     var tiny = try build(alloc, &.{ failed_skill, turn_ended }, &.{failed_skill_detail}, 30);
     defer tiny.deinit(alloc);
     const tiny_row = tiny.entry_actions.items[0].override.bytes;
@@ -12754,7 +13011,7 @@ test "a failure the model fixed at once shows as the try that worked" {
         defer alloc.free(text);
         errdefer std.debug.print("group:\n{s}\n", .{text});
         try std.testing.expect(std.mem.find(u8, text, "1 failed") == null);
-        try std.testing.expect(std.mem.find(u8, text, "Couldn't open fx-commit") != null);
+        try std.testing.expect(std.mem.find(u8, text, "Couldn't load fx-commit") != null);
         try std.testing.expect(std.mem.find(u8, text, "ambiguous") == null);
         try std.testing.expect(std.mem.find(u8, text, "try") == null);
     }
@@ -13462,7 +13719,7 @@ test "a cancelled command's notice drops only the command and keeps the line's s
     try std.testing.expect(try cancelledNotice(a, "cancelled", "") == null);
 }
 
-test "only a cancelled command's notice leaves out its text, in a group with an MCP call" {
+test "a cancel's one notice under a command and an MCP call names neither, and no row shows the command's text" {
     const alloc = std.testing.allocator;
     const command = "fx mcp call mcp_fixture_echo '{\\\"text\\\":\\\"hello\\\"}' > out.txt; wc -c < out.txt";
     const entries = [_]TranscriptEntry{
@@ -13479,13 +13736,45 @@ test "only a cancelled command's notice leaves out its text, in a group with an 
     defer projection.deinit(alloc);
     const bytes = projection.entry_actions.items[0].override.bytes;
 
-    // Each command's notice names no command, and the MCP call's names its
-    // server and tool, as its row does.
-    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, bytes, "\n\n▪ Cancelled · What can fx do differently?"));
-    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, bytes, "\n\n▪ Cancelled using Fixture to echo · What can fx do differently?"));
+    // The rows name each call, the MCP call by its server and tool, so the
+    // one notice of the cancel that stopped them names none.
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, bytes, "What can fx do differently?"));
+    try std.testing.expect(std.mem.endsWith(u8, bytes, "\n\n▪ Cancelled · What can fx do differently?"));
+    try std.testing.expect(std.mem.find(u8, bytes, "Cancelled using Fixture to echo") != null);
     try std.testing.expect(std.mem.find(u8, bytes, "Cancelled mcp_fixture_echo") == null);
     try std.testing.expect(std.mem.find(u8, bytes, "> out.txt") == null);
     try std.testing.expect(std.mem.find(u8, bytes, "Cancelled sleep 30 ·") == null);
+}
+
+fn cancelledCommandForTest(comptime entry_id: u32, comptime command: []const u8) ToolDetailRecord {
+    return .{ .entry_id = entry_id, .tool_name = @constCast("shell"), .activity_kind = .command, .arguments_json = @constCast("{\"command\":\"" ++ command ++ "\"}"), .outcome = .cancelled };
+}
+
+test "one cancel shows one notice under the group of every call it stopped" {
+    const alloc = std.testing.allocator;
+    const entries = [_]TranscriptEntry{
+        .{ .raw_bytes = .{ .id = 1, .bytes = "▪ Cancelled sleep 71 · What can fx do differently?\n", .class = .tool_status } },
+        .{ .raw_bytes = .{ .id = 2, .bytes = "▪ Cancelled sleep 72 · What can fx do differently?\n", .class = .tool_status } },
+        .{ .raw_bytes = .{ .id = 3, .bytes = "▪ Cancelled sleep 73 · What can fx do differently?\n", .class = .tool_status } },
+    };
+    const details = [_]ToolDetailRecord{
+        cancelledCommandForTest(1, "sleep 71"),
+        cancelledCommandForTest(2, "sleep 72"),
+        cancelledCommandForTest(3, "sleep 73"),
+    };
+    const text = try groupTextForTest(alloc, &entries, &details);
+    defer alloc.free(text);
+    // Each call keeps its row, and the cancel that stopped them all asks
+    // once, as a turn's own cancel does.
+    try std.testing.expectEqualStrings(
+        "● 3 tool calls · 3 commands · 3 cancelled\n" ++
+            "├ Cancelled sleep 71\n" ++
+            "├ Cancelled sleep 72\n" ++
+            "└ Cancelled sleep 73\n" ++
+            "\n" ++
+            "▪ Cancelled · What can fx do differently?",
+        std.mem.trim(u8, text, "\n"),
+    );
 }
 
 test "a cancelled call clips its header to one row" {
@@ -14153,6 +14442,28 @@ test "ordinary append does not reopen a retained tool run" {
     );
 }
 
+test "a reply right after a live group rebuilds the group, which it closes" {
+    const alloc = std.testing.allocator;
+    var reply = try textEntryForTest(alloc, "Both checks passed.", false);
+    defer reply.assistant_turn.segments.deinit(alloc);
+    reply.assistant_turn.id = 5;
+    const entries = [_]TranscriptEntry{
+        .{ .raw_bytes = .{ .id = 1, .bytes = "● Ran printf one\n", .class = .tool_status } },
+        .{ .raw_bytes = .{ .id = 2, .bytes = "one\n", .class = .command_output } },
+        .{ .raw_bytes = .{ .id = 3, .bytes = "● Ran printf two\n", .class = .tool_status } },
+        .{ .raw_bytes = .{ .id = 4, .bytes = "two\n", .class = .command_output } },
+        reply,
+    };
+    const details = [_]ToolDetailRecord{ liveCommandDetailForTest(1, "printf one", 0), liveCommandDetailForTest(3, "printf two", 0) };
+    try std.testing.expectEqual(@as(usize, 0), (try incrementalRebuildStart(alloc, &entries, &details, 4, null)).?);
+
+    // Calls core did not group never stay open, so the reply after them
+    // rebuilds only itself.
+    var ungrouped = details;
+    for (&ungrouped) |*detail| detail.presentation_group_id = null;
+    try std.testing.expectEqual(@as(usize, 4), (try incrementalRebuildStart(alloc, &entries, &ungrouped, 4, null)).?);
+}
+
 test "incremental rebuild uses transcript order after lifecycle reposition" {
     const entries = [_]TranscriptEntry{
         .{ .raw_bytes = .{ .id = 2, .bytes = "second\n" } },
@@ -14497,6 +14808,193 @@ test "commands one after the other share a row, and reads show the file by name"
     try std.testing.expectEqualStrings("● Read window.ts", std.mem.trimEnd(u8, plain.entry_actions.items[0].override.bytes, "\n"));
 }
 
+/// A live group's command call: `storyCommandDetail` with the group core
+/// gave it, and the display its status line names.
+fn liveCommandDetailForTest(entry_id: u32, comptime command: []const u8, exit_code: i64) ToolDetailRecord {
+    var detail = storyCommandDetail(entry_id, "{\"command\":\"" ++ command ++ "\"}", exit_code, null);
+    detail.command_display = @constCast(command);
+    detail.presentation_group_id = .{ .turn_id = 1, .anchor_step_id = 1 };
+    return detail;
+}
+
+test "a live group of commands says Running with no check mark until the model moves on" {
+    const alloc = std.testing.allocator;
+    var reply = try textEntryForTest(alloc, "Both checks passed.", false);
+    defer reply.assistant_turn.segments.deinit(alloc);
+    reply.assistant_turn.id = 89;
+    const turn_summary = TranscriptEntry{ .raw_bytes = .{ .id = 90, .bytes = "  2s\n", .class = .turn_summary } };
+    const cancelled = TranscriptEntry{ .raw_bytes = .{ .id = 91, .bytes = "● Cancelled\n", .class = .turn_cancellation } };
+    const next_group_status = TranscriptEntry{ .raw_bytes = .{ .id = 92, .bytes = "● Read a.txt\n", .class = .tool_status } };
+    var next_group_read = ToolDetailRecord{ .entry_id = 92, .tool_name = @constCast("read_file"), .activity_kind = .read, .arguments_json = @constCast("{\"path\":\"a.txt\"}"), .outcome = .completed };
+    next_group_read.presentation_group_id = .{ .turn_id = 1, .anchor_step_id = 5 };
+    const ran_one = TranscriptEntry{ .raw_bytes = .{ .id = 1, .bytes = "● Ran printf one\n", .class = .tool_status } };
+    const ran_two = TranscriptEntry{ .raw_bytes = .{ .id = 3, .bytes = "● Ran printf two\n", .class = .tool_status } };
+    const output = TranscriptEntry{ .raw_bytes = .{ .id = 2, .bytes = "one\n", .class = .command_output } };
+    const details = [_]ToolDetailRecord{ liveCommandDetailForTest(1, "printf one", 0), liveCommandDetailForTest(3, "printf two", 0), next_group_read };
+
+    const Case = struct { name: []const u8, entries: []const TranscriptEntry, want: []const u8 };
+    const cases = [_]Case{
+        // Each call ended, but the model may still add one to the row: a
+        // check mark now would go away when the next call joins.
+        .{ .name = "one call, nothing after it", .entries = &.{ ran_one, output }, .want = "● Running printf one" },
+        .{ .name = "two calls, nothing after them", .entries = &.{ ran_one, output, ran_two }, .want = "● Running printf · 2 calls" },
+        // The model wrote, the turn ended or was stopped, or the next calls
+        // started a group of their own: the group is closed.
+        .{ .name = "the reply", .entries = &.{ ran_one, output, ran_two, reply }, .want = "● Ran printf · 2 calls ✓" },
+        .{ .name = "the turn's end", .entries = &.{ ran_one, output, turn_summary }, .want = "● Ran printf one ✓\n  Ran 1 command · 2s" },
+        .{ .name = "a cancel", .entries = &.{ ran_one, output, ran_two, cancelled }, .want = "● Ran printf · 2 calls ✓" },
+        .{ .name = "the next group", .entries = &.{ ran_one, output, ran_two, next_group_status }, .want = "● Ran printf · 2 calls ✓\n● Read a.txt" },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("case: {s}\n", .{case.name});
+        const text = try groupTextForTest(alloc, case.entries, &details);
+        defer alloc.free(text);
+        try std.testing.expectEqualStrings(case.want, std.mem.trim(u8, text, "\n"));
+    }
+
+    // A failed call shows its ✗ at once: it starts a row of its own, which no
+    // later call joins.
+    const exited = [_]TranscriptEntry{.{ .raw_bytes = .{ .id = 1, .bytes = "● Exited 1 printf one\n", .class = .tool_status } }};
+    const failed = [_]ToolDetailRecord{liveCommandDetailForTest(1, "printf one", 1)};
+    const failed_text = try groupTextForTest(alloc, &exited, &failed);
+    defer alloc.free(failed_text);
+    try std.testing.expect(std.mem.startsWith(u8, std.mem.trim(u8, failed_text, "\n"), "● Exited 1 printf one"));
+
+    // A cancelled call stops the turn, so its group is closed even when the
+    // cancel shows on the call's own row and no line follows it.
+    var stopped = details;
+    stopped[1].outcome = .cancelled;
+    stopped[1].command_process_presentation = null;
+    const cancelled_two = TranscriptEntry{ .raw_bytes = .{ .id = 3, .bytes = "● Cancelled printf two\n", .class = .tool_status } };
+    const stopped_text = try groupTextForTest(alloc, &.{ ran_one, output, cancelled_two }, &stopped);
+    defer alloc.free(stopped_text);
+    try std.testing.expect(std.mem.find(u8, firstLineForTest(stopped_text), "✓") != null);
+
+    // A resumed group, which core gave no group, is never live.
+    var resumed = details;
+    for (&resumed) |*detail| detail.presentation_group_id = null;
+    const resumed_text = try groupTextForTest(alloc, &.{ ran_one, output, ran_two }, &resumed);
+    defer alloc.free(resumed_text);
+    try std.testing.expectEqualStrings("● Ran printf · 2 calls ✓", std.mem.trim(u8, resumed_text, "\n"));
+}
+
+test "a live group with several rows holds its header's check mark until the model moves on" {
+    const alloc = std.testing.allocator;
+    var reply = try textEntryForTest(alloc, "Done.", false);
+    defer reply.assistant_turn.segments.deinit(alloc);
+    reply.assistant_turn.id = 89;
+    var read = ToolDetailRecord{ .entry_id = 1, .tool_name = @constCast("read_file"), .activity_kind = .read, .arguments_json = @constCast("{\"path\":\"a.txt\"}"), .outcome = .completed };
+    read.presentation_group_id = .{ .turn_id = 1, .anchor_step_id = 1 };
+    const details = [_]ToolDetailRecord{ read, liveCommandDetailForTest(2, "printf one", 0), liveCommandDetailForTest(3, "printf two", 0) };
+    const calls = [_]TranscriptEntry{
+        .{ .raw_bytes = .{ .id = 1, .bytes = "● Read a.txt\n", .class = .tool_status } },
+        .{ .raw_bytes = .{ .id = 2, .bytes = "● Ran printf one\n", .class = .tool_status } },
+        .{ .raw_bytes = .{ .id = 3, .bytes = "● Ran printf two\n", .class = .tool_status } },
+    };
+    const open_text = try groupTextForTest(alloc, &calls, &details);
+    defer alloc.free(open_text);
+    try std.testing.expect(std.mem.find(u8, open_text, "✓") == null);
+    try std.testing.expect(std.mem.find(u8, open_text, "└ Running printf · 2 calls") != null);
+
+    const closed_text = try groupTextForTest(alloc, &(calls ++ [_]TranscriptEntry{reply}), &details);
+    defer alloc.free(closed_text);
+    try std.testing.expect(std.mem.find(u8, firstLineForTest(closed_text), "✓") != null);
+    try std.testing.expect(std.mem.find(u8, closed_text, "└ Ran printf · 2 calls") != null);
+}
+
+test "a call core did not group, between a live group and what follows, leaves the group to rebuild" {
+    const alloc = std.testing.allocator;
+    var reply = try textEntryForTest(alloc, "Both checks passed.", false);
+    defer reply.assistant_turn.segments.deinit(alloc);
+    reply.assistant_turn.id = 4;
+    // A subagent's report, which core never groups, and a call core has not
+    // grouped yet, which has no detail.
+    const report = ToolDetailRecord{ .entry_id = 3, .tool_name = @constCast("subagent"), .activity_kind = .subagent, .arguments_json = @constCast("{}"), .outcome = .completed, .subagent_report = true };
+    const Case = struct { name: []const u8, details: []const ToolDetailRecord };
+    const cases = [_]Case{
+        .{ .name = "a subagent's report", .details = &.{ liveCommandDetailForTest(1, "printf one", 0), report } },
+        .{ .name = "a call with no detail yet", .details = &.{liveCommandDetailForTest(1, "printf one", 0)} },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("case: {s}\n", .{case.name});
+        const entries = [_]TranscriptEntry{
+            .{ .raw_bytes = .{ .id = 1, .bytes = "● Ran printf one\n", .class = .tool_status } },
+            .{ .raw_bytes = .{ .id = 2, .bytes = "one\n", .class = .command_output } },
+            .{ .raw_bytes = .{ .id = 3, .bytes = "● reviewer completed · Reviewed.\n", .class = .tool_status } },
+            reply,
+        };
+        // The group stays open past the loose call, and the reply closes it.
+        const open_text = try groupTextForTest(alloc, entries[0..3], case.details);
+        defer alloc.free(open_text);
+        try std.testing.expectEqualStrings("● Running printf one", firstLineForTest(open_text));
+        const closed_text = try groupTextForTest(alloc, &entries, case.details);
+        defer alloc.free(closed_text);
+        try std.testing.expectEqualStrings("● Ran printf one ✓", firstLineForTest(closed_text));
+
+        // So the reply's rebuild starts at the group, and a reply shown from
+        // the assistant tail notes the group too.
+        try std.testing.expectEqual(@as(usize, 0), (try incrementalRebuildStart(alloc, &entries, case.details, 3, null)).?);
+        try std.testing.expect(endsInGroupedCall(entries[0..3], case.details));
+    }
+}
+
+test "an open group's command row that ends in a session check, a stop, or input says so with no check mark" {
+    const alloc = std.testing.allocator;
+    var reply = try textEntryForTest(alloc, "Done.", false);
+    defer reply.assistant_turn.segments.deinit(alloc);
+    reply.assistant_turn.id = 9;
+    const group: types.ToolPresentationGroupId = .{ .turn_id = 1, .anchor_step_id = 1 };
+
+    // Two commands, then a check that found the second one ended: one row.
+    var first = storyCommandDetail(1, "{\"action\":\"run\",\"command\":\"printf a\"}", 0, null);
+    first.command_display = @constCast("printf a");
+    var run = storyCommandDetail(2, "{\"action\":\"run\",\"command\":\"sh loop.sh\"}", 0, null);
+    run.command_process_presentation = null;
+    run.command_display = @constCast("sh loop.sh");
+    var observe = storyCommandDetail(3, "{\"action\":\"interact\",\"session_id\":\"shell-9\"}", 0, null);
+    observe.command_process_presentation = null;
+    observe.command_display = @constCast("sh loop.sh");
+    observe.check_found_command_ended = true;
+    var checked = [_]ToolDetailRecord{ first, run, observe };
+    for (&checked) |*detail| detail.presentation_group_id = group;
+    const checked_entries = [_]TranscriptEntry{
+        .{ .raw_bytes = .{ .id = 1, .bytes = "● Ran printf a\n", .class = .tool_status } },
+        .{ .raw_bytes = .{ .id = 2, .bytes = "● Still running sh loop.sh\n", .class = .tool_status } },
+        .{ .raw_bytes = .{ .id = 3, .bytes = "● Observed sh loop.sh\n", .class = .tool_status } },
+        reply,
+    };
+    const open_checked = try groupTextForTest(alloc, checked_entries[0..3], &checked);
+    defer alloc.free(open_checked);
+    try std.testing.expectEqualStrings("● Running printf, sh loop.sh · 3 calls", firstLineForTest(open_checked));
+    const closed_checked = try groupTextForTest(alloc, &checked_entries, &checked);
+    defer alloc.free(closed_checked);
+    try std.testing.expectEqualStrings("● Ran printf, sh loop.sh · 3 calls ✓", firstLineForTest(closed_checked));
+
+    // A lone stop, or input sent to a session, says what it did, and its ✓
+    // waits for the model to move on too.
+    const Case = struct { name: []const u8, arguments: []const u8, status: []const u8 };
+    const cases = [_]Case{
+        .{ .name = "stop", .arguments = "{\"action\":\"stop\",\"session_id\":\"shell-9\"}", .status = "Stopped sh loop.sh" },
+        .{ .name = "input", .arguments = "{\"action\":\"interact\",\"session_id\":\"shell-9\",\"chars\":\"q\"}", .status = "Sent input to sh loop.sh" },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("case: {s}\n", .{case.name});
+        var call = storyCommandDetail(1, case.arguments, 0, null);
+        call.command_display = @constCast("sh loop.sh");
+        call.presentation_group_id = group;
+        const status = try std.mem.concat(alloc, u8, &.{ "● ", case.status, "\n" });
+        defer alloc.free(status);
+        const entries = [_]TranscriptEntry{ .{ .raw_bytes = .{ .id = 1, .bytes = status, .class = .tool_status } }, reply };
+        const open_text = try groupTextForTest(alloc, entries[0..1], &.{call});
+        defer alloc.free(open_text);
+        try std.testing.expect(std.mem.startsWith(u8, firstLineForTest(open_text), status[0 .. status.len - 1]));
+        try std.testing.expect(std.mem.find(u8, open_text, "✓") == null);
+        const closed_text = try groupTextForTest(alloc, &entries, &.{call});
+        defer alloc.free(closed_text);
+        try std.testing.expect(std.mem.endsWith(u8, firstLineForTest(closed_text), " ✓"));
+    }
+}
+
 fn storyCommandDetail(
     entry_id: u32,
     arguments_json: []const u8,
@@ -14746,6 +15244,30 @@ test "input to a running session and its stop are not new commands" {
     try std.testing.expect(std.mem.endsWith(u8, follow_bytes, " · 2 calls ✓") or std.mem.endsWith(u8, follow_bytes, " · 2 calls"));
 }
 
+test "compact tool rows wait for a repeat's target before drawing a separate row" {
+    const alloc = std.testing.allocator;
+    const Case = struct { tool: []const u8, kind: types.ToolActivityKind, args: []const u8, done: []const u8, pending: []const u8 };
+    for ([_]Case{
+        .{ .tool = "toolbox", .kind = .mcp, .args = "{\"run\":\"mcp_fixture_echo\"}", .done = "● Used Fixture to echo", .pending = "● Using an MCP tool" },
+        .{ .tool = "read_tool_result", .kind = .read, .args = "{\"handle\":\"T1\"}", .done = "● Read earlier tool output", .pending = "● Reading earlier tool output" },
+        .{ .tool = "toolbox", .kind = .open, .args = "{\"open\":\"monitor\"}", .done = "● Loaded monitor tool", .pending = "● Loading monitor tool" },
+    }) |case| {
+        const entries = [_]TranscriptEntry{
+            .{ .raw_bytes = .{ .id = 1, .class = .tool_status, .bytes = case.done } },
+            .{ .raw_bytes = .{ .id = 2, .class = .tool_status, .bytes = case.pending } },
+        };
+        const details = [_]ToolDetailRecord{
+            .{ .entry_id = 1, .tool_name = @constCast(case.tool), .activity_kind = case.kind, .arguments_json = @constCast(case.args), .outcome = .completed },
+            .{ .entry_id = 2, .tool_name = @constCast(case.tool), .activity_kind = case.kind, .streaming = true },
+        };
+        const before = try groupTextForTest(alloc, entries[0..1], details[0..1]);
+        defer alloc.free(before);
+        const pending = try groupTextForTest(alloc, &entries, &details);
+        defer alloc.free(pending);
+        try std.testing.expectEqualStrings(before, pending);
+    }
+}
+
 test "a running toolbox run of an MCP tool joins that tool's row before its arguments arrive" {
     // Its status names the tool first; its arguments, which name it too,
     // come later, so it must not show on its own row and fold away.
@@ -14766,11 +15288,25 @@ test "a running toolbox run of an MCP tool joins that tool's row before its argu
     try std.testing.expectEqualStrings("● Using Fixture to echo ×3", std.mem.trim(u8, text, "\n"));
 }
 
+test "a streaming toolbox search joins the same MCP action before arguments arrive" {
+    const entries = [_]TranscriptEntry{
+        .{ .raw_bytes = .{ .id = 1, .bytes = "● Searched Fixture\n", .class = .tool_status } },
+        .{ .raw_bytes = .{ .id = 2, .bytes = "● Searching Fixture\n", .class = .tool_status } },
+    };
+    const details = [_]ToolDetailRecord{
+        .{ .entry_id = 1, .tool_name = @constCast("toolbox"), .activity_kind = .mcp, .outcome = .completed, .arguments_json = @constCast("{\"run\":\"mcp_fixture_search\"}") },
+        .{ .entry_id = 2, .tool_name = @constCast("toolbox"), .activity_kind = .mcp },
+    };
+    const text = try groupTextForTest(std.testing.allocator, &entries, &details);
+    defer std.testing.allocator.free(text);
+    try std.testing.expectEqualStrings("● Searching Fixture ×2", std.mem.trim(u8, text, "\n"));
+}
+
 test "toolbox lookups and wrapped arguments name what the group did" {
     const alloc = std.testing.allocator;
     // A toolbox open reads no file, so it is not a search or a read.
     const opened = [_]TranscriptEntry{
-        .{ .raw_bytes = .{ .id = 1, .bytes = "● Opened mcp_fixture_echo\n", .class = .tool_status } },
+        .{ .raw_bytes = .{ .id = 1, .bytes = "● Loaded Fixture echo tool\n", .class = .tool_status } },
         .{ .raw_bytes = .{ .id = 2, .bytes = "● Couldn't use Fixture to echo: Invalid input\n", .class = .tool_status } },
     };
     const opened_details = [_]ToolDetailRecord{
@@ -14779,7 +15315,7 @@ test "toolbox lookups and wrapped arguments name what the group did" {
     };
     var opened_projection = try build(alloc, &opened, &opened_details, 100);
     defer opened_projection.deinit(alloc);
-    try std.testing.expect(std.mem.startsWith(u8, opened_projection.entry_actions.items[0].override.bytes, "● Opened a tool\n"));
+    try std.testing.expect(std.mem.startsWith(u8, opened_projection.entry_actions.items[0].override.bytes, "● Loaded a tool\n"));
 
     // Fields inside {"request": {...}} count like top-level ones.
     const run = "{\"request\":{\"action\":\"run\",\"command\":\"npm run dev\",\"tty\":true}}";
@@ -16125,16 +16661,27 @@ test "a message counts only on a wait row that waits for its sender" {
 /// Checks that `entries` show as `want` both live, where main's calls share
 /// one presentation group and a subagent's reports and messages have none,
 /// and after a resume, where no row has one.
+/// `entries`, then the model's reply, as a live turn shows them once the
+/// model moved on from their group (`groupStaysOpen`). Lives in `scratch`.
+fn withReplyAfterForTest(scratch: std.mem.Allocator, entries: []const TranscriptEntry) ![]TranscriptEntry {
+    var reply = try textEntryForTest(scratch, "Done.", false);
+    reply.assistant_turn.id = std.math.maxInt(u32);
+    return std.mem.concat(scratch, TranscriptEntry, &.{ entries, &.{reply} });
+}
+
 fn expectLiveAndResumedRowsForTest(alloc: std.mem.Allocator, entries: []const TranscriptEntry, details: []const ToolDetailRecord, want: []const u8) !void {
     const resumed = try groupTextForTest(alloc, entries, details);
     defer alloc.free(resumed);
     try std.testing.expectEqualStrings(want, std.mem.trim(u8, resumed, "\n"));
+    var scratch_state = std.heap.ArenaAllocator.init(alloc);
+    defer scratch_state.deinit();
+    const live_entries = try withReplyAfterForTest(scratch_state.allocator(), entries);
     const live_details = try alloc.dupe(ToolDetailRecord, details);
     defer alloc.free(live_details);
     for (live_details) |*detail| {
         if (!detail.subagent_report) detail.presentation_group_id = .{ .turn_id = 1, .anchor_step_id = 1 };
     }
-    const live = try groupTextForTest(alloc, entries, live_details);
+    const live = try groupTextForTest(alloc, live_entries, live_details);
     defer alloc.free(live);
     try std.testing.expectEqualStrings(want, std.mem.trim(u8, live, "\n"));
 }
@@ -17241,8 +17788,8 @@ test "calls of one MCP tool share a row that counts them" {
     const text = try groupTextForTest(alloc, &entries, &details);
     defer alloc.free(text);
     errdefer std.debug.print("group:\n{s}\n", .{text});
-    try std.testing.expect(std.mem.find(u8, text, "Used Slack to read thread ×4") != null);
-    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, text, "Used Slack"));
+    try std.testing.expect(std.mem.find(u8, text, "Read Slack thread ×4") != null);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, text, "Read Slack thread"));
     // The failed call kept no result to name its server.
     try std.testing.expect(std.mem.find(u8, text, "Couldn't use an MCP tool") != null);
 }
@@ -18720,4 +19267,42 @@ test "B1879 U3: checkStoryRows structured batch close agents arm produces bounde
         120, // cols
     };
     try checkStoryRows(&unwrapped_plain);
+}
+
+// FXC-4328: the expanded overrides' wrap took no checkpoint, so a pending key
+// waited for a long row or for many empty lines (R2.1).
+test "a pending key stops the expanded overrides while they wrap a long row or many empty lines" {
+    const alloc = std.testing.allocator;
+    const Probe = struct {
+        polls: usize = 0,
+
+        fn inputPending(context: *anyopaque) bool {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            self.polls += 1;
+            return true;
+        }
+    };
+    // More bytes in one row, and more empty lines, than the checkpoint's
+    // work between two polls.
+    const long_row = try alloc.alloc(u8, 4 * build_checkpoint.work_quota);
+    defer alloc.free(long_row);
+    for (long_row, 0..) |*byte, index| byte.* = if (index % 6 == 5) ' ' else 'x';
+    const empty_lines: [2 * build_checkpoint.work_quota]u8 = @splat('\n');
+    for ([_][]const u8{ long_row, &empty_lines }, 0..) |bytes, case| {
+        errdefer std.debug.print("case {d}\n", .{case});
+        var relationships: Projection = .{};
+        defer relationships.deinit(alloc);
+        try relationships.appendOwnedOverride(alloc, .tool_status, try alloc.dupe(u8, bytes));
+        var probe = Probe{};
+        var checkpoint = build_checkpoint.BuildCheckpoint.init(&probe, Probe.inputPending);
+        // A build that does not stop frees its projection before the check,
+        // so the check reads no freed memory (FXC-4617).
+        const stopped: anyerror!void = if (materializeExpandedRelationshipsRangeInterruptible(alloc, &relationships, 0, 80, &checkpoint)) |projection| blk: {
+            var owned = projection;
+            owned.deinit(alloc);
+            break :blk {};
+        } else |err| err;
+        try std.testing.expectError(error.InputPending, stopped);
+        try std.testing.expectEqual(@as(usize, 1), probe.polls);
+    }
 }

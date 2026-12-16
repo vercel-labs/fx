@@ -5,9 +5,13 @@ import os
 import pathlib
 import re
 import subprocess
+import sys
 import tempfile
 import unittest
+from unittest import mock
 
+from scripts.tests.git_env import run_git
+from scripts.tests.job_files import files_a_path_names, files_git_would_track, files_job_runs
 from scripts.tests.workflow_text import workflow_jobs
 
 
@@ -15,117 +19,92 @@ REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 SCRIPT_PATH = REPO_ROOT / "scripts" / "detect-ci-need.sh"
 GATED_STEP = re.compile(r"needs\.ci-need\.outputs\.([a-z_]+) == 'true'")
 CHECK_OUTPUTS = frozenset({"acp", "libfx", "managed_execution", "mcp", "subagent", "transcript_window"})
-# A path a step or a shell script names: from the repository root, or from the
-# script's folder with ./ or ../. It may be a file, a folder, or a glob.
-PATH_TOKEN = re.compile(r"""(?:^|[\s"'=(])((?:\.\.?/|(?:scripts|sdk|tests)/)[\w./*-]*[\w*])""")
-SCRIPT_BESIDE = re.compile(r"""\$\(dirname\b[^)]*\)/([\w.-]+\.sh)""")
-BUN_RUN = re.compile(r"""\bbun\s+run\s+([\w:-]+)""")
-# Only relative specifiers: a package such as bun:test or node:fs is not a
-# file of this repository.
-RELATIVE_IMPORT = re.compile(r"""(?:\bfrom\s+|\bimport\s*\(\s*|\bimport\s+)["'](\.\.?/[^"']+)["']""")
-# tests/tla/drivers/lib/context.ts loads these from tests/e2e/ by name.
-E2E_MODULE = re.compile(r"""\btargetModule\(\s*["']([^"']+)["']\s*\)""")
-E2E_HELPERS = re.compile(r"""\btargetHelpers\(\s*\)""")
-IMPORT_SUFFIXES = ("", ".ts", ".mjs", ".js")
-LOADABLE_SUFFIXES = (".ts", ".mjs", ".js", ".sh", ".py")
-
-
-def repository_file(root: pathlib.Path, candidate: pathlib.Path) -> str | None:
-    """`candidate`'s path relative to `root` when it is a file inside it."""
-    try:
-        relative = candidate.resolve().relative_to(root.resolve())
-    except ValueError:
-        return None
-    return str(relative) if candidate.is_file() else None
-
-
-def files_a_path_names(root: pathlib.Path, base: pathlib.Path, token: str) -> set[str]:
-    """The files of the repository at `root` that `token`, read from `base`,
-    names: the file itself, every loadable file under a folder, or the files
-    a glob matches."""
-    try:
-        target = (base / token).resolve()
-        target.relative_to(root.resolve())
-    except ValueError:
-        return set()
-    if "*" in token:
-        matches = [path for path in base.glob(token) if path.is_file()]
-    elif target.is_dir():
-        matches = [path for path in target.rglob("*") if path.suffix in LOADABLE_SUFFIXES and path.is_file()]
-    else:
-        matches = [target]
-    return {found for path in matches if (found := repository_file(root, path))}
-
-
-def files_shell_text_names(root: pathlib.Path, folder: pathlib.Path, text: str) -> set[str]:
-    """The files that shell `text` run from `folder` names: paths from the
-    repository root or from `folder`, scripts beside it through
-    `$(dirname "$0")`, and the `package.json` scripts it starts with
-    `bun run`."""
-    named: set[str] = set()
-    for token in PATH_TOKEN.findall(text):
-        base = folder if token.startswith(".") else root
-        named |= files_a_path_names(root, base, token)
-    for name in SCRIPT_BESIDE.findall(text):
-        if found := repository_file(root, folder / name):
-            named.add(found)
-    package = folder / "package.json"
-    if package.is_file():
-        scripts = json.loads(package.read_text(encoding="utf-8")).get("scripts", {})
-        for name in BUN_RUN.findall(text):
-            if name in scripts:
-                named |= files_shell_text_names(root, folder, scripts[name])
-    return named
-
-
-def files_one_file_loads(root: pathlib.Path, path: str) -> set[str]:
-    """The files of the repository at `root` that `path` loads itself: a TS
-    or JS file's relative imports and the tests/e2e/ helpers it loads by name,
-    and what a shell script names (`files_shell_text_names`). Comment lines
-    are left out."""
-    source = root / path
-    lines = [line for line in source.read_text(encoding="utf-8", errors="replace").splitlines()
-             if not line.lstrip().startswith(("#", "//", "*"))]
-    text = "\n".join(lines)
-    loaded: set[str] = set()
-    if path.endswith(IMPORT_SUFFIXES[1:]):
-        for specifier in RELATIVE_IMPORT.findall(text):
-            for suffix in IMPORT_SUFFIXES:
-                found = repository_file(root, source.parent / f"{specifier}{suffix}")
-                if found:
-                    loaded.add(found)
-                    break
-        e2e = root / "tests" / "e2e"
-        names = E2E_MODULE.findall(text) + (["tmux-helpers.ts"] if E2E_HELPERS.search(text) else [])
-        loaded |= {found for name in names if (found := repository_file(root, e2e / name))}
-    if path.endswith(".sh"):
-        loaded |= files_shell_text_names(root, source.parent, text)
-    return loaded
-
-
-def files_and_what_they_load(root: pathlib.Path, named: set[str]) -> set[str]:
-    """`named` and every file they load, and those load, in turn."""
-    found = set(named)
-    waiting = sorted(named)
-    while waiting:
-        for loaded in files_one_file_loads(root, waiting.pop()):
-            if loaded not in found:
-                found.add(loaded)
-                waiting.append(loaded)
-    return found
+# The job that runs the detector. The files it runs decide every check, so a
+# change to any of them starts every check.
+DETECTOR_JOB = "ci-need"
+GUARD_DEADLINE_SECONDS = 60
+AUTHOR = {
+    "GIT_AUTHOR_NAME": "Test",
+    "GIT_AUTHOR_EMAIL": "test@example.com",
+    "GIT_COMMITTER_NAME": "Test",
+    "GIT_COMMITTER_EMAIL": "test@example.com",
+}
 
 
 def files_each_gated_job_runs(root: pathlib.Path = REPO_ROOT) -> dict[str, set[str]]:
     """Map each ci-need output to the files of the repository at `root` that
-    the jobs it gates run: the files and folders their steps name, comment
-    lines left out, and every file those load (`files_one_file_loads`)."""
-    named: dict[str, set[str]] = {}
+    the jobs it gates run (`job_files.files_job_runs`), and that the detector's
+    own job runs, for every output."""
+    runs: dict[str, set[str]] = {}
     workflow = (root / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
-    for body in workflow_jobs(workflow).values():
+    for job, body in workflow_jobs(workflow).items():
         text = "\n".join(line for line in body.splitlines() if not line.lstrip().startswith("#"))
-        for output in set(GATED_STEP.findall(text)):
-            named.setdefault(output, set()).update(files_shell_text_names(root, root, text))
-    return {output: files_and_what_they_load(root, paths) for output, paths in named.items()}
+        outputs = CHECK_OUTPUTS if job == DETECTOR_JOB else set(GATED_STEP.findall(text))
+        files = files_job_runs(root, body) if outputs else set()
+        for output in outputs if files else ():
+            runs.setdefault(output, set()).update(files)
+    return runs
+
+
+def code_lines(text: str) -> str:
+    return "\n".join(line for line in text.splitlines() if not line.lstrip().startswith("#"))
+
+
+def subagent_job_model_folders(workflow: str) -> set[str]:
+    """The tests/tla/ folders whose check.sh a job gated on the subagent
+    output runs."""
+    folders: set[str] = set()
+    for body in workflow_jobs(workflow).values():
+        code = code_lines(body)
+        if "needs.ci-need.outputs.subagent == 'true'" in code:
+            folders.update(re.findall(r"\btests/tla/([a-z_]+)/check\.sh\b", code))
+    return folders
+
+
+def comment_above_job(workflow: str, job: str) -> str:
+    """The comment lines right above the header of `job`."""
+    lines = workflow.splitlines()
+    end = lines.index(f"  {job}:")
+    start = end
+    while start > 0 and lines[start - 1].startswith("  #"):
+        start -= 1
+    if start == end:
+        raise AssertionError(f"no comment above job {job}")
+    return "\n".join(lines[start:end])
+
+
+def detector_header_part(output: str) -> str:
+    """The paragraph of the detector's header comment that starts with
+    `<output>:`."""
+    header = SCRIPT_PATH.read_text(encoding="utf-8").split("\n\n", 1)[0]
+    for paragraph in header.split("\n#\n"):
+        if paragraph.startswith(f"# {output}:"):
+            return paragraph
+    raise AssertionError(f"no {output}: paragraph in the detector header")
+
+
+def markdown_part(text: str, heading: str) -> str:
+    """The text under `heading`, up to the next heading of the same level."""
+    level = heading.split(" ", 1)[0]
+    start = text.index(f"\n{heading}\n")
+    end = text.find(f"\n{level} ", start + 1)
+    return text[start : len(text) if end == -1 else end]
+
+
+def contributing_subagent_list() -> str:
+    """The sentence in CONTRIBUTING.md that names the subagent jobs, and the
+    list of what starts them below it."""
+    text = (REPO_ROOT / "CONTRIBUTING.md").read_text(encoding="utf-8")
+    start = text.index("The `TLA+ subagent deep models`")
+    intro, rest = text[start:].split("\n\n", 1)
+    items = []
+    for line in rest.splitlines():
+        if not line.startswith("- "):
+            break
+        items.append(line)
+    if not items:
+        raise AssertionError("no list below the subagent jobs in CONTRIBUTING.md")
+    return "\n".join([intro, *items])
 
 
 class DetectCiNeedTests(unittest.TestCase):
@@ -137,10 +116,6 @@ class DetectCiNeedTests(unittest.TestCase):
             "HOME": self.temp.name,
             "GIT_CONFIG_GLOBAL": os.devnull,
             "GIT_CONFIG_NOSYSTEM": "1",
-            "GIT_AUTHOR_NAME": "Test",
-            "GIT_AUTHOR_EMAIL": "test@example.com",
-            "GIT_COMMITTER_NAME": "Test",
-            "GIT_COMMITTER_EMAIL": "test@example.com",
         }
         self.git("init", "-q")
         self.write("src/acp/server.zig", "pub fn serve() void {}\n")
@@ -152,11 +127,7 @@ class DetectCiNeedTests(unittest.TestCase):
         self.temp.cleanup()
 
     def git(self, *args: str) -> str:
-        result = subprocess.run(
-            ["git", *args], cwd=self.root, env=self.env, check=True,
-            capture_output=True, text=True,
-        )
-        return result.stdout.strip()
+        return run_git(self.root, *args, **AUTHOR).strip()
 
     def write(self, path: str, content: str) -> None:
         target = self.root / path
@@ -388,6 +359,11 @@ class DetectCiNeedTests(unittest.TestCase):
             "tests/tla/session/accepted-design-a.cfg",
             "tests/tla/drivers/session/accepted-input.test.ts",
             "tests/tla/session/check.sh",
+            "src/core/app/input_submit_runtime.zig",
+            "src/core/session/submission_state.zig",
+            "tests/tla/submit_gate/SubmitRecord.tla",
+            "tests/tla/submit_gate/record-design.cfg",
+            "tests/tla/submit_gate/check.sh",
         ), libfx=False, mcp=False, subagent=True)
 
     def test_the_session_log_reserve_needs_the_libfx_and_subagent_checks(self) -> None:
@@ -395,6 +371,37 @@ class DetectCiNeedTests(unittest.TestCase):
             "src/core/session_manager/log.zig",
             "src/core/session_manager/storage.zig",
         ), libfx=True, mcp=False, subagent=True)
+
+    def test_the_session_batch_cut_back_needs_the_libfx_and_subagent_checks(self) -> None:
+        self.commit_each((
+            "src/core/session_manager/session.zig",
+        ), libfx=True, mcp=False, subagent=True)
+
+    def test_the_agent_views_runtime_needs_the_subagent_check(self) -> None:
+        # The deep review of #6716: this file holds the view's lent cards
+        # (subagent/ViewWaits.tla) and the drop notice of a session change
+        # or close (submit_gate/SubmitGate.tla NoSilentDrop), which the
+        # subagent jobs check and drive.
+        self.commit_each(("src/core/app/app_agents_runtime.zig",), libfx=False, mcp=False, subagent=True)
+
+    def test_every_list_of_the_subagent_jobs_models_names_each_one(self) -> None:
+        # The deep review of #6716: the submit gate model joined the jobs,
+        # and these lists of what the jobs run went on without it.
+        workflow = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+        folders = subagent_job_model_folders(workflow)
+        self.assertIn("submit_gate", folders)
+        readme = (REPO_ROOT / "tests" / "tla" / "README.md").read_text(encoding="utf-8")
+        lists = {
+            "ci.yml comment": (comment_above_job(workflow, "tla-subagent-deep"), "tests/tla/{}/"),
+            "detector header": (detector_header_part("subagent"), "tests/tla/{}/"),
+            "CONTRIBUTING.md": (contributing_subagent_list(), "`tests/tla/{}/`"),
+            "tests/tla/README.md intro": (readme.split("\n\n")[1], "{}"),
+            "tests/tla/README.md CI part": (markdown_part(readme, "## Subagent and session-write models in CI"), "`{}/check.sh"),
+        }
+        for name, (text, form) in lists.items():
+            for folder in sorted(folders):
+                with self.subTest(list=name, folder=folder):
+                    self.assertRegex(text, rf"(?<![\w/]){re.escape(form.format(folder))}(?![\w])")
 
     def test_every_file_a_gated_job_runs_starts_its_check(self) -> None:
         runs = files_each_gated_job_runs()
@@ -505,6 +512,169 @@ jobs:
             files_each_gated_job_runs(self.root),
         )
 
+    def test_a_folder_or_glob_walk_counts_only_files_git_would_track(self) -> None:
+        self.write(".gitignore", "node_modules/\n.zig-cache/\nzig-out/\n")
+        self.write(".github/workflows/ci.yml", """\
+jobs:
+  ci-need:
+    runs-on: ubuntu-latest
+  gated:
+    steps:
+      - if: needs.ci-need.outputs.libfx == 'true'
+        run: |
+          npm ci --prefix sdk/node
+          tests/tla/m/check.sh
+""")
+        self.write("sdk/node/test.mjs", "export {};\n")
+        self.write("sdk/node/node_modules/pkg/index.js", "export {};\n")
+        self.write("sdk/node/.zig-cache/o/cached.js", "export {};\n")
+        self.write("sdk/node/zig-out/bin/built.js", "export {};\n")
+        self.write("tests/tla/m/check.sh", 'for driver in ../drivers/m/*/driver.ts; do bun "$driver"; done\n')
+        self.write("tests/tla/drivers/m/a/driver.ts", "export {};\n")
+        self.write("tests/tla/drivers/m/node_modules/driver.ts", "export {};\n")
+
+        self.assertEqual(
+            {"libfx": {
+                "sdk/node/test.mjs",
+                "tests/tla/m/check.sh",
+                "tests/tla/drivers/m/a/driver.ts",
+            }},
+            files_each_gated_job_runs(self.root),
+        )
+
+    def test_package_scripts_that_start_each_other_are_read_once(self) -> None:
+        self.write(".github/workflows/ci.yml", """\
+jobs:
+  ci-need:
+    runs-on: ubuntu-latest
+  gated:
+    steps:
+      - if: needs.ci-need.outputs.subagent == 'true'
+        run: tests/tla/m/check.sh
+""")
+        self.write("tests/tla/m/check.sh", "bun run first\n")
+        self.write("tests/tla/m/package.json", json.dumps({"scripts": {
+            "first": "bun run second && bun ../drivers/m/one.ts",
+            "second": "bun run first",
+        }}))
+        self.write("tests/tla/drivers/m/one.ts", "export {};\n")
+        # A child process with a deadline, so a loop fails the test instead
+        # of holding CI.
+        result = subprocess.run(
+            [sys.executable, "-c", (
+                "import json, pathlib, sys\n"
+                "from scripts.tests.test_detect_ci_need import files_each_gated_job_runs\n"
+                "runs = files_each_gated_job_runs(pathlib.Path(sys.argv[1]))\n"
+                "print(json.dumps({output: sorted(paths) for output, paths in runs.items()}))\n"
+            ), str(self.root)],
+            cwd=REPO_ROOT, capture_output=True, text=True, timeout=GUARD_DEADLINE_SECONDS,
+        )
+        self.assertEqual(0, result.returncode, result.stderr[-2000:])
+        self.assertEqual(
+            {"subagent": ["tests/tla/drivers/m/one.ts", "tests/tla/m/check.sh"]},
+            json.loads(result.stdout),
+        )
+
+    def write_guard_repository(self) -> set[str]:
+        """A gated job that walks tests/tla/m/; returns the files the guard
+        must find there."""
+        self.write(".gitignore", "node_modules/\n")
+        self.write(".github/workflows/ci.yml", """\
+jobs:
+  ci-need:
+    runs-on: ubuntu-latest
+  gated:
+    steps:
+      - if: needs.ci-need.outputs.subagent == 'true'
+        run: bun test ./tests/tla/m
+""")
+        self.write("tests/tla/m/check.sh", "true\n")
+        self.write("tests/tla/m/driver.ts", "export {};\n")
+        self.write("tests/tla/m/node_modules/pkg.js", "export {};\n")
+        return {"tests/tla/m/check.sh", "tests/tla/m/driver.ts"}
+
+    def guard_in(self, **variables: str) -> dict[str, set[str]]:
+        """The guard's answer for this test's repository, read anew in an
+        environment with `variables` set."""
+        files_git_would_track.cache_clear()
+        self.addCleanup(files_git_would_track.cache_clear)
+        with mock.patch.dict(os.environ, variables):
+            return files_each_gated_job_runs(self.root)
+
+    def test_the_guard_reads_its_own_repository_whatever_git_variables_are_set(self) -> None:
+        expected = self.write_guard_repository()
+        other = self.root.parent / f"{self.root.name}-other"
+        self.addCleanup(lambda: subprocess.run(["rm", "-rf", str(other)], check=True))
+        # Its index holds a file that this repository has but ignores, so a
+        # guard that reads the other index counts it.
+        (other / "tests" / "tla" / "m" / "node_modules").mkdir(parents=True)
+        (other / "tests" / "tla" / "m" / "node_modules" / "pkg.js").write_text("export {};\n", encoding="utf-8")
+        run_git(other, "init", "-q")
+        run_git(other, "add", "-A")
+        run_git(other, "commit", "-q", "-m", "other", **AUTHOR)
+        for variables in (
+            {"GIT_DIR": str(other / ".git")},
+            {"GIT_DIR": str(other / ".git"), "GIT_WORK_TREE": str(other)},
+            {"GIT_INDEX_FILE": str(other / ".git" / "index")},
+        ):
+            with self.subTest(variables=sorted(variables)):
+                self.assertEqual({"subagent": expected}, self.guard_in(**variables))
+
+    def test_the_guard_applies_only_the_repository_gitignore_files(self) -> None:
+        expected = self.write_guard_repository()
+        personal = self.root.parent / f"{self.root.name}-personal"
+        self.addCleanup(lambda: subprocess.run(["rm", "-rf", str(personal)], check=True))
+        (personal / "git").mkdir(parents=True)
+        (personal / "ignore").write_text("check.sh\n", encoding="utf-8")
+        (personal / "git" / "ignore").write_text("check.sh\n", encoding="utf-8")
+        (personal / "gitconfig").write_text(f"[core]\n\texcludesFile = {personal / 'ignore'}\n", encoding="utf-8")
+        cases = (
+            ("global core.excludesFile", {"GIT_CONFIG_GLOBAL": str(personal / "gitconfig")}),
+            ("default excludes file", {"XDG_CONFIG_HOME": str(personal), "HOME": str(personal)}),
+        )
+        for name, variables in cases:
+            with self.subTest(name):
+                self.assertEqual({"subagent": expected}, self.guard_in(**variables))
+        with self.subTest("the clone's info/exclude"):
+            (self.root / ".git" / "info").mkdir(exist_ok=True)
+            (self.root / ".git" / "info" / "exclude").write_text("check.sh\n", encoding="utf-8")
+            self.assertEqual({"subagent": expected}, self.guard_in())
+
+    def test_the_tests_own_commits_ignore_personal_excludes(self) -> None:
+        personal = self.root.parent / f"{self.root.name}-home"
+        self.addCleanup(lambda: subprocess.run(["rm", "-rf", str(personal)], check=True))
+        for folder in (personal / "xdg" / "git", personal / ".config" / "git"):
+            folder.mkdir(parents=True)
+            (folder / "ignore").write_text("*.sh\n", encoding="utf-8")
+        for name, variables in (
+            ("XDG_CONFIG_HOME", {"XDG_CONFIG_HOME": str(personal / "xdg")}),
+            ("HOME", {"HOME": str(personal), "XDG_CONFIG_HOME": ""}),
+        ):
+            with self.subTest(name), mock.patch.dict(os.environ, variables):
+                path = f"tests/tla/{name.lower()}/check.sh"
+                self.write(path, "true\n")
+                self.commit(path)
+                self.assertIn(path, self.git("ls-files").splitlines())
+
+    def test_a_walk_yields_plain_repository_paths(self) -> None:
+        self.write("tests/tla/m/check.sh", "true\n")
+        self.write("tests/tla/m/driver.ts", "export {};\n")
+        self.write("scripts/tool.py", "pass\n")
+        files_git_would_track.cache_clear()
+        self.addCleanup(files_git_would_track.cache_clear)
+        everything = {"scripts/tool.py", "tests/tla/m/check.sh", "tests/tla/m/driver.ts"}
+        under_tests = {"tests/tla/m/check.sh", "tests/tla/m/driver.ts"}
+        for base, token, expected in (
+            (self.root, ".", everything),
+            (self.root, "./", everything),
+            (self.root / "tests", "..", everything),
+            (self.root, "./tests", under_tests),
+            (self.root, "tests//tla/m", under_tests),
+            (self.root, "./tests/tla/m/check.sh", {"tests/tla/m/check.sh"}),
+        ):
+            with self.subTest(token=token):
+                self.assertEqual(expected, files_a_path_names(self.root, base, token))
+
     def test_managed_execution_paths_need_only_that_check(self) -> None:
         self.commit_each((
             "src/core/execution/quiet_notice.zig",
@@ -588,7 +758,7 @@ jobs:
         self.commit_each(
             ("tests/tla/drivers/graph.mjs",),
             libfx=True,
-            mcp=False,
+            mcp=True,
             transcript_window=True,
             managed_execution=True,
         )
@@ -600,6 +770,7 @@ jobs:
             ".github/workflows/ci.yml",
             "scripts/detect-ci-need.sh",
             "scripts/ci-diff-base.sh",
+            "scripts/clean-git.sh",
             "scripts/download-tla2tools.sh",
             "scripts/download-verified.sh",
         ), libfx=True, mcp=True, transcript_window=True, subagent=True, managed_execution=True, acp=True)

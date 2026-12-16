@@ -828,8 +828,135 @@ try {
         await imaging.close().catch(() => {});
       }
     }
-    console.log(`${backend} steer withdrawn during image preparation passed: it settled as withdrawn after a cancel and after the start, and no request carried it; a steer the full queue refused held no id`);
+    // The preparation fails: the turn fails with resizeImage's error, the
+    // withdrawn steer still settles as withdrawn, and no request goes out.
+    {
+      const label = "withdrawn while the images are prepared, then the preparation failed";
+      const id = "steer-images-fails";
+      const imaging = await createFxEngine({
+        ...(testHooks ? { hooks: testHooks } : {}),
+        backend,
+        nativeAddon: addon,
+        ...(wasm ? { wasm } : {}),
+        fetch: imageFetch,
+        apiKey: "steering-key",
+        model: "steering/vision",
+        resizeImage: () => { throw new Error("RESIZE_FAILED_ON_PURPOSE"); },
+      });
+      try {
+        const firstRequest = imageBodies.length;
+        const turn = imaging.prompt([{ type: "text", text: "look at this" }, { type: "image", data: png, mimeType: "image/png" }]);
+        const steered = turn.steer("WITHDRAWN_DURING_IMAGES_FAILS", id);
+        steered.catch(() => {});
+        const withdrawal = turn.withdraw(id);
+        try { for await (const _event of turn) {} } catch {}
+        await assert.rejects(turn.result, /RESIZE_FAILED_ON_PURPOSE/, `the turn fails with resizeImage's error (${label})`);
+        assert.equal(await withdrawal, "withdrawn", `the model never saw the steer (${label})`);
+        assert.deepEqual(await steered, { id, withdrawn: true }, `the steer settles as withdrawn (${label})`);
+        assert.equal(imageBodies.length - firstRequest, 0, `no request goes out (${label})`);
+      } finally {
+        await imaging.close().catch(() => {});
+      }
+    }
+    console.log(`${backend} steer withdrawn during image preparation passed: it settled as withdrawn after a cancel, after the start, and after resizeImage failed, and no request carried it; a steer the full queue refused held no id`);
   }
+
+  // A queued follow-up settles when no turn can start for it. A short wait
+  // shows one that never settles.
+  const settledWithin = async (promise, label) => {
+    let timer;
+    try {
+      return await Promise.race([
+        promise.then((value) => ({ value }), (error) => ({ error })),
+        new Promise((_, reject) => { timer = setTimeout(() => reject(new Error(`${label} never settled`)), 3000); }),
+      ]);
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+
+  // The journal fails to store the end of the turn a follow-up waits for. No
+  // turn starts after a failed append, so the follow-up fails with that
+  // failure, and no request carries it.
+  {
+    const label = "a follow-up queued behind a turn whose end the journal failed to store";
+    const text = "QUEUED_BEHIND_FAILED_JOURNAL";
+    const stored = [];
+    let agent;
+    let followed;
+    agent = await createFxEngine({
+      ...toolOptions([
+        { name: "hold", async execute() { followed = agent.followUp(text); followed.catch(() => {}); followed.accepted.catch(() => {}); return "HELD"; } },
+      ]),
+      persistence: {
+        async load() { return { journal: [] }; },
+        async append({ data }) {
+          const events = JSON.parse(new TextDecoder().decode(data)).events;
+          if (events.some((event) => event.type === "turn_committed")) throw new Error("the store refused the turn's end");
+          stored.push(...events);
+          return { cursor: String(stored.length) };
+        },
+      },
+    });
+    try {
+      const firstRequest = toolBodies.length;
+      const turn = agent.prompt("WITHDRAW_FIRST please");
+      try { for await (const _event of turn) {} } catch {}
+      await assert.rejects(turn.result, /libfx journal append failed/, `the turn fails with the journal's failure (${label})`);
+      const settled = await settledWithin(followed, `the follow-up (${label})`);
+      assert.match(String(settled.error?.message), /libfx journal append failed/, `the follow-up fails with the journal's failure (${label})`);
+      assert.ok(toolBodies.slice(firstRequest).every((body) => !body.includes(text)), `no request carries the follow-up (${label})`);
+    } finally {
+      await agent.close().catch(() => {});
+    }
+  }
+  console.log(`${backend} follow-up behind a failed journal write passed: it failed with the journal's failure and never ran`);
+
+  // close() while a turn runs and a follow-up waits for it: close begins
+  // before the turn ends, so the follow-up never starts, no request carries
+  // it, and it fails with the close's error.
+  {
+    const label = "a follow-up queued when close() began";
+    const text = "QUEUED_WHEN_CLOSE_BEGAN";
+    const lateText = "ASKED_AFTER_CLOSE_BEGAN";
+    let agent;
+    let followed;
+    let late;
+    let closed;
+    agent = await createFxEngine(toolOptions([
+      {
+        name: "hold",
+        async execute() {
+          followed = agent.followUp(text);
+          followed.catch(() => {});
+          followed.accepted.catch(() => {});
+          closed = agent.close();
+          // The turn has not ended yet, but close began.
+          late = agent.followUp(lateText);
+          late.catch(() => {});
+          return "HELD";
+        },
+      },
+    ]));
+    try {
+      const firstRequest = toolBodies.length;
+      const turn = agent.prompt("WITHDRAW_FIRST please");
+      try { for await (const _event of turn) {} } catch {}
+      await turn.result.catch(() => {});
+      assert.ok(!("error" in await settledWithin(closed, `close (${label})`)), `close ends cleanly (${label})`);
+      const carried = toolBodies.slice(firstRequest).filter((body) => body.includes(text) || body.includes(lateText));
+      assert.equal(carried.length, 0, `no request carries either follow-up (${label})`);
+      const settled = await settledWithin(followed, `the follow-up (${label})`);
+      assert.match(String(settled.error?.message), /fx agent closed before the follow-up ran/, `the follow-up fails with the close's error (${label})`);
+      const accepted = await settledWithin(followed.accepted, `the follow-up's acceptance (${label})`);
+      assert.match(String(accepted.error?.message), /fx agent closed before the follow-up ran/, `the follow-up's acceptance fails with the close's error (${label})`);
+      const refused = await settledWithin(late, `the follow-up asked for after close began (${label})`);
+      assert.match(String(refused.error?.message), /fx agent is closed/, `a follow-up asked for after close began fails at once (${label})`);
+    } finally {
+      await agent.close().catch(() => {});
+    }
+  }
+  console.log(`${backend} follow-up queued when close began passed: it never started, no request carried it, and it failed with the close's error`);
 } finally {
   toolServer.closeAllConnections();
   await new Promise((resolveClose) => toolServer.close(resolveClose));

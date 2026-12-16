@@ -13,8 +13,7 @@ export const HARNESS_SOURCE = join(import.meta.dirname, "harness.zig");
 /// The configs TLC checks McpCall.tla with: every safety law and fault with
 /// two entries, the queue with three, the liveness law, commands in two
 /// sessions, and context requests in two sessions. The drivers walk the
-/// first two and the sessions: the core takes no context request yet
-/// (design/FINISH.md F2b).
+/// graphs of all but the liveness config.
 export const MODEL_CONFIGS = ["MCMcpCall.cfg", "MCQueue.cfg", "MCDrained.cfg", "MCSessions.cfg", "MCContext.cfg"];
 /// The core's limits for one harness: MaxInFlight and MaxEntries of the
 /// config whose runs the harness takes part in.
@@ -60,6 +59,7 @@ export type Event =
   | { event: "owner_removed"; owner: string }
   | { event: "turn_started" | "turn_ended"; agent: string }
   | { event: "request"; token: string; version: number }
+  | { event: "context_request"; token: string; version: number; op: string }
   | { event: "authorized"; id: number; decision: string }
   | { event: "call_finished"; id: number; outcome: string }
   | { event: "reply_done"; id: number; delivered: boolean }
@@ -103,12 +103,6 @@ export function shownOf(state: Record<string, unknown>): Shown {
 export function coreOf(state: Record<string, unknown>): CoreState {
   const { open, next, registered, turning, entries, statuses } = shownOf(state);
   return { open, next, registered, turning, entries, statuses };
-}
-
-/// The core takes no context request yet (design/FINISH.md F2b), so it
-/// shows no status: no owner holds one.
-function withoutContext(state: Omit<CoreState, "statuses"> & { out: Effect[] }): Shown {
-  return { ...state, statuses: { main: 0, child: 0 } };
 }
 
 /// A JSON value as TLA+: objects are records, arrays are sequences.
@@ -225,10 +219,10 @@ export class Harness {
 
   private parse(line: string): Shown {
     const parsed = JSON.parse(line) as {
-      state: { open: boolean; next: number; registered: Registered[]; turning: string[]; entries: Entry[] };
+      state: CoreState;
       out: Effect[];
     };
-    return shownOf(withoutContext({ ...parsed.state, out: parsed.out }));
+    return shownOf({ ...parsed.state, out: parsed.out });
   }
 
   async send(event: Event): Promise<Shown> {
@@ -272,7 +266,7 @@ export function eventFor(act: Act): Event {
     case "QueueTimeout": return { event: "queue_timeout", id: act.id };
     case "TurnWaitTimeout": return { event: "turn_wait_timeout", id: act.id };
     case "Crash": return { event: "crash" };
-    case "ContextRequest": throw new Error("the core takes no context request yet (design/FINISH.md F2b)");
+    case "ContextRequest": return { event: "context_request", token: act.token, version: act.version, op: act.op };
     case "Init": throw new Error("Init is not an event");
   }
 }
@@ -287,6 +281,7 @@ export function actFor(event: Event): Act {
     case "turn_started": return { name: "TurnStarted", agent: event.agent };
     case "turn_ended": return { name: "TurnEnded", agent: event.agent };
     case "request": return { name: "Request", token: event.token, version: event.version };
+    case "context_request": return { name: "ContextRequest", token: event.token, version: event.version, op: event.op };
     case "authorized": return { name: "Authorized", id: event.id, decision: event.decision };
     case "call_finished": return { name: "CallFinished", id: event.id, outcome: event.outcome };
     case "reply_done": return { name: "ReplyDone", id: event.id, delivered: event.delivered };

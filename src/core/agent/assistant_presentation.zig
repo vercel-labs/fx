@@ -25,6 +25,7 @@ pub const writeHorizontalRule = ansi.writeHorizontalRule;
 pub const TableColumnAlign = payload.TableColumnAlign;
 pub const TableRow = payload.TableRow;
 pub const TablePayload = payload.TablePayload;
+pub const table_cell_line_break = payload.table_cell_line_break;
 pub const CodeBlockPayload = payload.CodeBlockPayload;
 pub const TableCompletion = payload.TableCompletion;
 pub const CodeBlockCompletion = payload.CodeBlockCompletion;
@@ -942,7 +943,7 @@ pub const MarkdownProcessor = struct {
             return;
         }
 
-        try inline_render.writeInline(alloc, tu.withoutTerminalHardBreakMarker(line, line_has_lf), out, false, &fs, self.link_ids, self.inlineMode(line_has_lf));
+        try inline_render.writeInline(alloc, tu.withoutTerminalHardBreakMarker(line, line_has_lf), out, &fs, self.link_ids, self.inlineMode(line_has_lf));
     }
 
     /// Returns how far padded ordered markers move `line`, first closing the
@@ -1425,7 +1426,7 @@ test "markdown link is blue and underlined inside its OSC 8 scope" {
     var expected_buf: [256]u8 = undefined;
     const expected = try std.mem.print(
         &expected_buf,
-        "see \x1b]8;id=fx-{d};https://example.com\x1b\\\x1b[38;5;75m\x1b[4mdocs\x1b[24m\x1b[39m\x1b]8;;\x1b\\ please\n",
+        "see \x1b]8;id=fx-{d};https://example.com\x1b\\\x1b[4m\x1b[38;5;75mdocs\x1b[39m\x1b[24m\x1b]8;;\x1b\\ please\n",
         .{id_before},
     );
     try std.testing.expectEqualStrings(expected, out.items);
@@ -1444,7 +1445,7 @@ test "markdown link destination keeps balanced parentheses" {
     var expected_buf: [256]u8 = undefined;
     const expected = try std.mem.print(
         &expected_buf,
-        "\x1b]8;id=fx-{d};https://en.wikipedia.org/wiki/Foo_(bar)\x1b\\\x1b[38;5;75m\x1b[4mw\x1b[24m\x1b[39m\x1b]8;;\x1b\\ tail\n",
+        "\x1b]8;id=fx-{d};https://en.wikipedia.org/wiki/Foo_(bar)\x1b\\\x1b[4m\x1b[38;5;75mw\x1b[39m\x1b[24m\x1b]8;;\x1b\\ tail\n",
         .{id_before},
     );
     try std.testing.expectEqualStrings(expected, out.items);
@@ -1506,9 +1507,9 @@ test "markdown link drops its title and unwraps angle destinations" {
     var expected_buf: [512]u8 = undefined;
     const expected = try std.mem.print(
         &expected_buf,
-        "\x1b]8;id=fx-{d};https://example.com\x1b\\\x1b[38;5;75m\x1b[4mt\x1b[24m\x1b[39m\x1b]8;;\x1b\\ " ++
-            "\x1b]8;id=fx-{d};https://example.com/s\x1b\\\x1b[38;5;75m\x1b[4ms\x1b[24m\x1b[39m\x1b]8;;\x1b\\ " ++
-            "\x1b]8;id=fx-{d};https://example.com/a b\x1b\\\x1b[38;5;75m\x1b[4ma\x1b[24m\x1b[39m\x1b]8;;\x1b\\\n",
+        "\x1b]8;id=fx-{d};https://example.com\x1b\\\x1b[4m\x1b[38;5;75mt\x1b[39m\x1b[24m\x1b]8;;\x1b\\ " ++
+            "\x1b]8;id=fx-{d};https://example.com/s\x1b\\\x1b[4m\x1b[38;5;75ms\x1b[39m\x1b[24m\x1b]8;;\x1b\\ " ++
+            "\x1b]8;id=fx-{d};https://example.com/a b\x1b\\\x1b[4m\x1b[38;5;75ma\x1b[39m\x1b[24m\x1b]8;;\x1b\\\n",
         .{ id_before, id_before + 1, id_before + 2 },
     );
     try std.testing.expectEqualStrings(expected, out.items);
@@ -1538,7 +1539,7 @@ test "markdown image renders its alt text with an image marker inside one OSC 8 
     var expected_buf: [512]u8 = undefined;
     const expected = try std.mem.print(
         &expected_buf,
-        "see \x1b]8;id=fx-{d};https://example.com/diagram.png\x1b\\\x1b[38;5;75m\x1b[4m▧ architecture diagram\x1b[24m\x1b[39m\x1b]8;;\x1b\\ please\n",
+        "see \x1b]8;id=fx-{d};https://example.com/diagram.png\x1b\\\x1b[4m\x1b[38;5;75m▧ architecture diagram\x1b[39m\x1b[24m\x1b]8;;\x1b\\ please\n",
         .{id_before},
     );
     try std.testing.expectEqualStrings(expected, out.items);
@@ -1557,7 +1558,7 @@ test "markdown image uses a stable fallback for empty alt text" {
     var expected_buf: [256]u8 = undefined;
     const expected = try std.mem.print(
         &expected_buf,
-        "\x1b]8;id=fx-{d};https://example.com/diagram.png\x1b\\\x1b[38;5;75m\x1b[4m▧ image\x1b[24m\x1b[39m\x1b]8;;\x1b\\\n",
+        "\x1b]8;id=fx-{d};https://example.com/diagram.png\x1b\\\x1b[4m\x1b[38;5;75m▧ image\x1b[39m\x1b[24m\x1b]8;;\x1b\\\n",
         .{id_before},
     );
     try std.testing.expectEqualStrings(expected, out.items);
@@ -1576,7 +1577,7 @@ test "markdown image unescapes alt punctuation through the existing link emitter
     var expected_buf: [256]u8 = undefined;
     const expected = try std.mem.print(
         &expected_buf,
-        "\x1b]8;id=fx-{d};https://example.com/diagram.png\x1b\\\x1b[38;5;75m\x1b[4m▧ architecture *diagram*\x1b[24m\x1b[39m\x1b]8;;\x1b\\\n",
+        "\x1b]8;id=fx-{d};https://example.com/diagram.png\x1b\\\x1b[4m\x1b[38;5;75m▧ architecture *diagram*\x1b[39m\x1b[24m\x1b]8;;\x1b\\\n",
         .{id_before},
     );
     try std.testing.expectEqualStrings(expected, out.items);
@@ -1674,7 +1675,7 @@ test "markdown images preserve code isolation, chunk buffering, and heading unde
     var expected_buf: [512]u8 = undefined;
     const expected = try std.mem.print(
         &expected_buf,
-        "\x1b[4mbefore \x1b]8;id=fx-{d};https://example.com/diagram.png\x1b\\\x1b[38;5;75m\x1b[4m▧ diagram\x1b[24m\x1b[39m\x1b]8;;\x1b\\\x1b[4m after\x1b[24m\n",
+        "\x1b[4mbefore \x1b]8;id=fx-{d};https://example.com/diagram.png\x1b\\\x1b[4m\x1b[38;5;75m▧ diagram\x1b[39m\x1b[24m\x1b]8;;\x1b\\\x1b[4m after\x1b[24m\n",
         .{id_before},
     );
     try std.testing.expectEqualStrings(expected, out.items);
@@ -1777,7 +1778,7 @@ test "bare URL is underlined and leaves sentence punctuation literal" {
     var expected_buf: [256]u8 = undefined;
     const expected = try std.mem.print(
         &expected_buf,
-        "visit \x1b]8;id=fx-{d};https://example.com/docs\x1b\\\x1b[38;5;75m\x1b[4mhttps://example.com/docs\x1b[24m\x1b[39m\x1b]8;;\x1b\\, now\n",
+        "visit \x1b]8;id=fx-{d};https://example.com/docs\x1b\\\x1b[4m\x1b[38;5;75mhttps://example.com/docs\x1b[39m\x1b[24m\x1b]8;;\x1b\\, now\n",
         .{id_before},
     );
     try std.testing.expectEqualStrings(expected, out.items);
@@ -1798,7 +1799,7 @@ test "bare URL is recognized after streamed input chunks" {
     var expected_buf: [256]u8 = undefined;
     const expected = try std.mem.print(
         &expected_buf,
-        "visit \x1b]8;id=fx-{d};https://example.com/docs\x1b\\\x1b[38;5;75m\x1b[4mhttps://example.com/docs\x1b[24m\x1b[39m\x1b]8;;\x1b\\\n",
+        "visit \x1b]8;id=fx-{d};https://example.com/docs\x1b\\\x1b[4m\x1b[38;5;75mhttps://example.com/docs\x1b[39m\x1b[24m\x1b]8;;\x1b\\\n",
         .{id_before},
     );
     try std.testing.expectEqualStrings(expected, out.items);
@@ -1821,9 +1822,9 @@ test "angle autolinks use literal URI and email labels" {
     var expected_buf: [1024]u8 = undefined;
     const expected = try std.mem.print(
         &expected_buf,
-        "see \x1b]8;id=fx-{d};https://example.com/docs\\_literal\x1b\\\x1b[38;5;75m\x1b[4mhttps://example.com/docs\\_literal\x1b[24m\x1b[39m\x1b]8;;\x1b\\ and " ++
-            "\x1b]8;id=fx-{d};mailto:dev@example.com\x1b\\\x1b[38;5;75m\x1b[4mdev@example.com\x1b[24m\x1b[39m\x1b]8;;\x1b\\ plus " ++
-            "\x1b]8;id=fx-{d};git+ssh://example.com/repo\x1b\\\x1b[38;5;75m\x1b[4mgit+ssh://example.com/repo\x1b[24m\x1b[39m\x1b]8;;\x1b\\\n",
+        "see \x1b]8;id=fx-{d};https://example.com/docs\\_literal\x1b\\\x1b[4m\x1b[38;5;75mhttps://example.com/docs\\_literal\x1b[39m\x1b[24m\x1b]8;;\x1b\\ and " ++
+            "\x1b]8;id=fx-{d};mailto:dev@example.com\x1b\\\x1b[4m\x1b[38;5;75mdev@example.com\x1b[39m\x1b[24m\x1b]8;;\x1b\\ plus " ++
+            "\x1b]8;id=fx-{d};git+ssh://example.com/repo\x1b\\\x1b[4m\x1b[38;5;75mgit+ssh://example.com/repo\x1b[39m\x1b[24m\x1b]8;;\x1b\\\n",
         .{ id_before, id_before +% 1, id_before +% 2 },
     );
     try std.testing.expectEqualStrings(expected, out.items);
@@ -2098,9 +2099,9 @@ test "bare URLs leave closing emphasis delimiters for the inline scanner" {
     var expected_buf: [1024]u8 = undefined;
     const expected = try std.mem.print(
         &expected_buf,
-        "\x1b[1m\x1b]8;id=fx-{d};https://bold.example\x1b\\\x1b[38;5;75m\x1b[4mhttps://bold.example\x1b[24m\x1b[39m\x1b]8;;\x1b\\\x1b[22m " ++
-            "\x1b[3m\x1b]8;id=fx-{d};https://italic.example\x1b\\\x1b[38;5;75m\x1b[4mhttps://italic.example\x1b[24m\x1b[39m\x1b]8;;\x1b\\\x1b[23m " ++
-            "\x1b[9m\x1b]8;id=fx-{d};https://strike.example\x1b\\\x1b[38;5;75m\x1b[4mhttps://strike.example\x1b[24m\x1b[39m\x1b]8;;\x1b\\\x1b[29m tail\n",
+        "\x1b[1m\x1b]8;id=fx-{d};https://bold.example\x1b\\\x1b[4m\x1b[38;5;75mhttps://bold.example\x1b[39m\x1b[24m\x1b]8;;\x1b\\\x1b[1m\x1b[22m " ++
+            "\x1b[3m\x1b]8;id=fx-{d};https://italic.example\x1b\\\x1b[4m\x1b[38;5;75mhttps://italic.example\x1b[39m\x1b[24m\x1b]8;;\x1b\\\x1b[3m\x1b[23m " ++
+            "\x1b[9m\x1b]8;id=fx-{d};https://strike.example\x1b\\\x1b[4m\x1b[38;5;75mhttps://strike.example\x1b[39m\x1b[24m\x1b]8;;\x1b\\\x1b[29m tail\n",
         .{ id_before, id_before +% 1, id_before +% 2 },
     );
     try std.testing.expectEqualStrings(expected, out.items);
@@ -2131,7 +2132,7 @@ test "heading underline resumes after a link closes its local underline" {
     var expected_buf: [512]u8 = undefined;
     const expected = try std.mem.print(
         &expected_buf,
-        "\x1b[4mbefore \x1b]8;id=fx-{d};https://example.com\x1b\\\x1b[38;5;75m\x1b[4mlink\x1b[24m\x1b[39m\x1b]8;;\x1b\\\x1b[4m after\x1b[24m\nbody\n",
+        "\x1b[4mbefore \x1b]8;id=fx-{d};https://example.com\x1b\\\x1b[4m\x1b[38;5;75mlink\x1b[39m\x1b[24m\x1b]8;;\x1b\\\x1b[4m after\x1b[24m\nbody\n",
         .{id_before},
     );
     try std.testing.expectEqualStrings(expected, out.items);
@@ -2235,7 +2236,7 @@ test "backslash escapes survive heading preprocessing and code spans" {
 
     try processor.push(alloc, "## \\*\\*literal bold\\*\\* and `\\*code\\*`\n", &out);
     try std.testing.expectEqualStrings(
-        "\x1b[1m**literal bold** and " ++ shared_theme.fx_dark.inline_code_open ++ "\\*code\\*\x1b[39m\x1b[22m\n",
+        "\x1b[1m**literal bold** and " ++ shared_theme.fx_dark.inline_code_open ++ "\\*code\\*\x1b[39m\x1b[1m\x1b[22m\n",
         out.items,
     );
 }
@@ -2359,7 +2360,7 @@ test "link labels unescape visible punctuation" {
     var expected_buf: [256]u8 = undefined;
     const expected = try std.mem.print(
         &expected_buf,
-        "\x1b]8;id=fx-{d};https://example.com\x1b\\\x1b[38;5;75m\x1b[4mdocs *literal*\x1b[24m\x1b[39m\x1b]8;;\x1b\\\n",
+        "\x1b]8;id=fx-{d};https://example.com\x1b\\\x1b[4m\x1b[38;5;75mdocs *literal*\x1b[39m\x1b[24m\x1b]8;;\x1b\\\n",
         .{id_before},
     );
     try std.testing.expectEqualStrings(expected, out.items);
@@ -2480,8 +2481,8 @@ test "underscore formatted bare URLs retain path underscores and matching closer
     var expected_buf: [1024]u8 = undefined;
     const expected = try std.mem.print(
         &expected_buf,
-        "\x1b[3m\x1b]8;id=fx-{d};https://example.com/snake_case\x1b\\\x1b[38;5;75m\x1b[4mhttps://example.com/snake_case\x1b[24m\x1b[39m\x1b]8;;\x1b\\\x1b[23m tail " ++
-            "\x1b[1m\x1b]8;id=fx-{d};https://example.com/snake_case\x1b\\\x1b[38;5;75m\x1b[4mhttps://example.com/snake_case\x1b[24m\x1b[39m\x1b]8;;\x1b\\\x1b[22m tail\n",
+        "\x1b[3m\x1b]8;id=fx-{d};https://example.com/snake_case\x1b\\\x1b[4m\x1b[38;5;75mhttps://example.com/snake_case\x1b[39m\x1b[24m\x1b]8;;\x1b\\\x1b[3m\x1b[23m tail " ++
+            "\x1b[1m\x1b]8;id=fx-{d};https://example.com/snake_case\x1b\\\x1b[4m\x1b[38;5;75mhttps://example.com/snake_case\x1b[39m\x1b[24m\x1b]8;;\x1b\\\x1b[1m\x1b[22m tail\n",
         .{ id_before, id_before +% 1 },
     );
     try std.testing.expectEqualStrings(expected, out.items);
@@ -2589,7 +2590,7 @@ test "cross-form nested italic spans reassert the remaining italic style" {
     );
 }
 
-test "table payload headers reassert outer bold after inline strong closes" {
+test "table payload headers draw an inline strong span in the header's own bold" {
     const alloc = std.testing.allocator;
     var table = try parseTablePayload(
         alloc,
@@ -2605,7 +2606,7 @@ test "table payload headers reassert outer bold after inline strong closes" {
     try std.testing.expect(std.mem.find(
         u8,
         out.items,
-        "\x1b[1mprefix \x1b[1mstrong\x1b[22m\x1b[1m suffix\x1b[22m",
+        "\x1b[1mprefix strong suffix\x1b[22m",
     ) != null);
 }
 
@@ -2695,7 +2696,7 @@ test "heading strips emphasis markers around a multi backtick code span" {
 
     try processor.push(alloc, "## Run ``**raw**`` now\n", &out);
     try std.testing.expectEqualStrings(
-        "\x1b[1mRun " ++ shared_theme.fx_dark.inline_code_open ++ "**raw**\x1b[39m now\x1b[22m\n",
+        "\x1b[1mRun " ++ shared_theme.fx_dark.inline_code_open ++ "**raw**\x1b[39m\x1b[1m now\x1b[22m\n",
         out.items,
     );
 }
@@ -4480,8 +4481,8 @@ test "emphasis pairs by the delimiter stack and unmatched runs stay literal" {
             "\x1b[1mbold\x1b[22m then **open\n" ++
             "\x1b[9mgone\x1b[29m and ~~stays\n" ++
             "a ` b \x1b[1mbold\x1b[22m\n" ++
-            "\x1b[1mbold with " ++ shared_theme.fx_dark.inline_code_open ++ "code\x1b[39m inside\x1b[22m \x1b[3mit\x1b[23m\n" ++
-            "\x1b[3m\x1b[1mboth\x1b[22m\x1b[23m and \x1b[1m" ++ shared_theme.fx_dark.inline_code_open ++ "code\x1b[39m\x1b[22m\n" ++
+            "\x1b[1mbold with " ++ shared_theme.fx_dark.inline_code_open ++ "code\x1b[39m\x1b[1m inside\x1b[22m \x1b[3mit\x1b[23m\n" ++
+            "\x1b[3m\x1b[1mboth\x1b[22m\x1b[23m and \x1b[1m" ++ shared_theme.fx_dark.inline_code_open ++ "code\x1b[39m\x1b[1m\x1b[22m\n" ++
             "See \x1b[3mitalic\x1b[23m* plain\n" ++
             "text **** here \x1b[1mbold\x1b[22m and ~~~~ then \x1b[9mgone\x1b[29m and *** end\n" ++
             "\x1b[1ma \x1b[1mb\x1b[22m\x1b[1m c\x1b[22m and \x1b[3mx \x1b[3my\x1b[23m\x1b[3m z\x1b[23m\n" ++
@@ -4506,7 +4507,7 @@ test "emphasis lookahead agrees with links, code spans, and bare URLs" {
     // Emphasis around a multi backtick code span still pairs.
     out.clearRetainingCapacity();
     try processor.push(alloc, "See _a ``b`c`` d_ end\n", &out);
-    try std.testing.expectEqualStrings("See \x1b[3ma " ++ shared_theme.fx_dark.inline_code_open ++ "b`c\x1b[39m d\x1b[23m end\n", out.items);
+    try std.testing.expectEqualStrings("See \x1b[3ma " ++ shared_theme.fx_dark.inline_code_open ++ "b`c\x1b[39m\x1b[3m d\x1b[23m end\n", out.items);
 
     // URL punctuation is never read as markup, and a delimiter that ends a
     // URL still closes the span around it.
@@ -4521,7 +4522,7 @@ test "emphasis lookahead agrees with links, code spans, and bare URLs" {
     try std.testing.expect(std.mem.endsWith(
         u8,
         out.items,
-        ";https://example.com/a\x1b\\\x1b[38;5;75m\x1b[4mhttps://example.com/a\x1b[24m\x1b[39m\x1b]8;;\x1b\\\x1b[23m and " ++ shared_theme.fx_dark.inline_code_open ++ "code\x1b[39m\n",
+        ";https://example.com/a\x1b\\\x1b[4m\x1b[38;5;75mhttps://example.com/a\x1b[39m\x1b[24m\x1b]8;;\x1b\\\x1b[3m\x1b[23m and " ++ shared_theme.fx_dark.inline_code_open ++ "code\x1b[39m\n",
     ));
     // Like a GFM autolink, a URL extends to the next whitespace regardless of
     // active styles, so interior punctuation belongs to the URL and the rest
@@ -4634,7 +4635,7 @@ test "header with inline markdown" {
     defer out.deinit(alloc);
 
     try processor.push(alloc, "## Using `fx` in CI\n", &out);
-    try std.testing.expectEqualStrings("\x1b[1mUsing " ++ shared_theme.fx_dark.inline_code_open ++ "fx\x1b[39m in CI\x1b[22m\n", out.items);
+    try std.testing.expectEqualStrings("\x1b[1mUsing " ++ shared_theme.fx_dark.inline_code_open ++ "fx\x1b[39m\x1b[1m in CI\x1b[22m\n", out.items);
 }
 
 test "inline code ignores bold markers inside" {
@@ -4855,7 +4856,7 @@ test "header keeps italic and code inline" {
 
     try processor.push(alloc, "# *note* about `fx`\n", &out);
     try std.testing.expectEqualStrings(
-        "\x1b[1m\x1b[4m\x1b[3mnote\x1b[23m about " ++ shared_theme.fx_dark.inline_code_open ++ "fx\x1b[39m\x1b[24m\x1b[22m\n",
+        "\x1b[1m\x1b[4m\x1b[3mnote\x1b[23m about " ++ shared_theme.fx_dark.inline_code_open ++ "fx\x1b[39m\x1b[1m\x1b[4m\x1b[24m\x1b[22m\n",
         out.items,
     );
 }
@@ -5331,22 +5332,17 @@ fn stripEscapes(alloc: Allocator, bytes: []const u8) ![]u8 {
             i += 1;
             continue;
         }
+        if (i + 1 < bytes.len and bytes[i + 1] == ']') {
+            // The OSC ends where the terminal ends it (R1.8).
+            i = display_width.ansiSequenceEnd(bytes, i);
+            continue;
+        }
         i += 1;
         if (i >= bytes.len) break;
         if (bytes[i] == '[') {
             i += 1;
             while (i < bytes.len and (bytes[i] < 0x40 or bytes[i] > 0x7e)) i += 1;
             i += 1;
-            continue;
-        }
-        if (bytes[i] == ']') {
-            i += 1;
-            while (i < bytes.len and bytes[i] != 0x07 and bytes[i] != 0x1b) i += 1;
-            if (i < bytes.len and bytes[i] == 0x1b) {
-                i += 2;
-            } else {
-                i += 1;
-            }
             continue;
         }
         i += 1;
@@ -5498,13 +5494,14 @@ fn styledBytes(alloc: Allocator, display: []const u8) ![]StyledByte {
             continue;
         }
         if (i + 1 < display.len and display[i + 1] == ']') {
-            const end = std.mem.findAnyPos(u8, display, i + 2, "\x07\x1b") orelse display.len;
-            const osc = display[i + 2 .. end];
-            if (std.mem.startsWith(u8, osc, "8;")) {
-                const uri_start = (std.mem.findScalarPos(u8, osc, 2, ';') orelse osc.len - 1) + 1;
-                style = if (uri_start < osc.len) style | (1 << 63) else style & ~@as(u64, 1 << 63);
-            }
-            i = if (end < display.len and display[end] == 0x1b) end + 2 else end + 1;
+            // The OSC ends where the terminal ends it, and an OSC 8 that it
+            // reads as no link changes nothing (R1.8).
+            const end = display_width.ansiSequenceEnd(display, i);
+            if (link_rows.linkSequence(display[i..end])) |effect| switch (effect) {
+                .open => style |= 1 << 63,
+                .close => style &= ~@as(u64, 1 << 63),
+            };
+            i = end;
             continue;
         }
         if (i + 1 < display.len and display[i + 1] == '[') {
@@ -5513,7 +5510,9 @@ fn styledBytes(alloc: Allocator, display: []const u8) ![]StyledByte {
             if (end < display.len and display[end] == 'm') {
                 var hash = std.hash.Wyhash.init(style);
                 hash.update(display[i + 2 .. end]);
-                style = if (end == i + 2 or std.mem.eql(u8, display[i + 2 .. end], "0")) 0 else (hash.final() & ~@as(u64, 1 << 63)) | (style & (1 << 63));
+                // A reset ends the SGR state, not the link.
+                const reset = end == i + 2 or std.mem.eql(u8, display[i + 2 .. end], "0");
+                style = (if (reset) 0 else hash.final() & ~@as(u64, 1 << 63)) | (style & (1 << 63));
             }
             i = end + 1;
             continue;
@@ -5521,6 +5520,65 @@ fn styledBytes(alloc: Allocator, display: []const u8) ![]StyledByte {
         i += 1;
     }
     return out.toOwnedSlice(alloc);
+}
+
+// From #6088's review (FXC-4340): the helper found an OSC's end at its first
+// ESC and its address after a second `;` that need not be there.
+test "the shown cells of a reply link only where the terminal reads an OSC 8 link" {
+    const link: u64 = 1 << 63;
+    const cases = [_]struct { display: []const u8, text: []const u8, linked: []const bool }{
+        // No BEL or ST ends it, so the terminal reads the rest as the OSC.
+        .{ .display = "x\x1b]8;;https://a.example\x1b[31mred", .text = "x", .linked = &.{false} },
+        // An ESC inside it is part of it, up to its BEL.
+        .{ .display = "\x1b]8;;https://a.example\x1b[31m\x07a\x1b]8;;\x07b", .text = "ab", .linked = &.{ true, false } },
+        // With no second `;`, it is no link, and no close either.
+        .{ .display = "\x1b]8;;https://a.example\x07a\x1b]8;id=1\x07b\x1b]8;;\x1b\\c", .text = "abc", .linked = &.{ true, true, false } },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("{f}\n", .{std.zig.fmtString(case.display)});
+        const cells = try styledBytes(std.testing.allocator, case.display);
+        defer std.testing.allocator.free(cells);
+        try std.testing.expectEqual(case.text.len, cells.len);
+        for (cells, case.text, case.linked) |cell, byte, linked| {
+            try std.testing.expectEqual(byte, cell.byte);
+            try std.testing.expectEqual(linked, cell.style & link != 0);
+        }
+    }
+}
+
+// From #6186's deep review (FXC-4608): an SGR reset cleared the link of the
+// cells after it, where the terminal keeps the link open to its close.
+test "the shown cells of a reply keep their link across an SGR reset" {
+    const link: u64 = 1 << 63;
+    for ([_][]const u8{ "\x1b[0m", "\x1b[m" }) |reset| {
+        const display = try std.mem.concat(std.testing.allocator, u8, &.{ "\x1b]8;;https://a.example\x1b\\\x1b[31mx", reset, "y\x1b]8;;\x1b\\z" });
+        defer std.testing.allocator.free(display);
+        errdefer std.debug.print("{f}\n", .{std.zig.fmtString(display)});
+        const cells = try styledBytes(std.testing.allocator, display);
+        defer std.testing.allocator.free(cells);
+        try std.testing.expectEqual(3, cells.len);
+        try std.testing.expectEqual(link, cells[1].style);
+        try std.testing.expect(cells[0].style & link != 0);
+        try std.testing.expectEqual(0, cells[2].style);
+    }
+}
+
+// From #6186's deep review (FXC-4608): the helper ended an OSC at its first
+// ESC, where the terminal reads on to its BEL or ST.
+test "the plain text of a preview drops an OSC up to where the terminal ends it" {
+    const cases = [_]struct { display: []const u8, plain: []const u8 }{
+        // No BEL or ST ends it, so the terminal reads the rest as the OSC.
+        .{ .display = "x\x1b]8;;https://a.example\x1b[31mred", .plain = "x" },
+        // An ESC inside it is part of it, up to its BEL or ST.
+        .{ .display = "\x1b]8;;https://a.example\x1b[31m\x07a\x1b]8;;\x07b", .plain = "ab" },
+        .{ .display = "\x1b]8;;https://a.example\x1b\x1b\\a\x1b]8;;\x1b\\b", .plain = "ab" },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("{f}\n", .{std.zig.fmtString(case.display)});
+        const plain = try stripEscapes(std.testing.allocator, case.display);
+        defer std.testing.allocator.free(plain);
+        try std.testing.expectEqualStrings(case.plain, plain);
+    }
 }
 
 /// Checks that what a reader sees after a push, the committed text and then the

@@ -5,6 +5,8 @@
 # src/core/app/app_session_runtime.zig. Each config must meet its verdict.
 #
 # design-b.cfg is the design and must pass, with its liveness rules.
+# design-b-busy-launch.cfg is the design with the launch on a session of
+# this folder that another fx holds (`fx -c`), whose busy row "f" forks.
 # current.cfg is fx before: Enter opens, decodes, replays, finalizes, and
 # installs on the UI thread, which breaks UiNeverSlow. design-a.cfg runs the
 # replay on the worker too, where it reads app state the UI thread changes
@@ -59,6 +61,17 @@
 #   launch-skips-question   a launch that names a session of
 #                           another folder opens it here though a
 #                           listing shows its row                  LaunchAsksWhenShown
+#   fork-takes-source-lock  the fork's read takes the lock of the
+#                           session it copies, which another fx
+#                           holds                                  NoLockOnHeld
+#   fork-skips-question     the fork of a session of another
+#                           folder opens here without asking       NoMoveBeforeAnswer
+#   handoff-drops-hold      a closed instance hands its running
+#                           finalize off, and the theme hold no
+#                           longer sees it                         NoWorkerReadsAppState
+#   release-under-worker    the exit frees the themes the session
+#                           kept while a finalize it left past the
+#                           handover still reads them              NoWorkerReadsAppState
 #
 # current.cfg, design-a.cfg, and each mutant check only TypeOK and the rule
 # they must break, so the verdict does not depend on which TLC worker finds a
@@ -77,6 +90,7 @@ CDPATH='' cd -- "$(dirname -- "$0")/."
 sim="-simulate num=${SIM_RUNS:-20000} -depth 20 -seed 1"
 tlc_verdicts "$@" <<EOF2
 SessionOpen design-b -
+SessionOpen design-b-busy-launch -
 SessionOpen current UiNeverSlow
 SessionOpen design-a NoWorkerReadsAppState
 SessionOpen mutant-install-after-cancel NoHalfOpen
@@ -98,6 +112,10 @@ SessionOpen mutant-restart-over-work NoRestartOverWork
 SessionOpen mutant-ask-keeps-lock AskHoldsNothing
 SessionOpen mutant-ask-while-held AskOnlyWhenFree
 SessionOpen mutant-launch-skips-question LaunchAsksWhenShown
+SessionOpen mutant-fork-takes-source-lock NoLockOnHeld
+SessionOpen mutant-fork-skips-question NoMoveBeforeAnswer
+SessionOpen mutant-handoff-drops-hold NoWorkerReadsAppState
+SessionOpen mutant-release-under-worker NoWorkerReadsAppState
 SessionOpen simulate-ideal simulate $sim
 SessionOpen simulate-nonideal simulate $sim
 EOF2

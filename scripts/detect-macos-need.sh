@@ -22,6 +22,13 @@
 # without having looked at the change.
 set -euo pipefail
 
+# git runs on the checked repository alone, whatever the shell set
+# (clean-git.sh, beside this script).
+clean_git_script="${BASH_SOURCE[0]}"
+[[ "$clean_git_script" == /* ]] || clean_git_script="$PWD/$clean_git_script"
+# shellcheck source=scripts/clean-git.sh
+source "${clean_git_script%/*}/clean-git.sh"
+
 if [ "$#" -ne 2 ]; then
   printf 'usage: %s <base-revision> <head-revision>\n' "$0" >&2
   exit 2
@@ -49,7 +56,7 @@ require_sdk_native() {
 # The shared E2E helpers use it; Zig files go to scripts/zig_platform_code.py.
 has_platform_code() {
   local content
-  content="$({ git show "$head:$1" 2>/dev/null; git show "$base:$1" 2>/dev/null; } || true)"
+  content="$({ clean_git . show "$head:$1" 2>/dev/null; clean_git . show "$base:$1" 2>/dev/null; } || true)"
   grep -Eq "$2" <<<"$content"
 }
 
@@ -61,7 +68,7 @@ if ! jq -e 'type == "array"' "$platform_list" >/dev/null 2>&1; then
 fi
 
 for revision in "$base" "$head"; do
-  if ! git rev-parse --verify --quiet "$revision^{commit}" >/dev/null; then
+  if ! clean_git . rev-parse --verify --quiet "$revision^{commit}" >/dev/null; then
     printf 'error: cannot read revision %s; the macOS check cannot decide\n' "$revision" >&2
     exit 1
   fi
@@ -70,7 +77,7 @@ done
 tmp="$(mktemp)"
 trap 'rm -f "$tmp"' EXIT
 
-if ! git -c core.quotePath=false diff --name-only --no-renames -z "$base" "$head" > "$tmp"; then
+if ! clean_git . -c core.quotePath=false diff --name-only --no-renames -z "$base" "$head" > "$tmp"; then
   printf 'error: git diff %s %s failed; the macOS check cannot decide\n' "$base" "$head" >&2
   exit 1
 fi
@@ -111,7 +118,7 @@ in_list() {
 # imports is read on the head even when the base already listed its importer.
 collect_driver_inputs() {
   local revision="$1" queue file spec target area name visited=""
-  queue="$(git show "$revision:.github/workflows/macos.yml" 2>/dev/null | grep -oE 'tests/tla/drivers/[A-Za-z0-9_./-]+\.test\.ts' | sort -u || true)"
+  queue="$(clean_git . show "$revision:.github/workflows/macos.yml" 2>/dev/null | grep -oE 'tests/tla/drivers/[A-Za-z0-9_./-]+\.test\.ts' | sort -u || true)"
   while [ -n "$queue" ]; do
     file="${queue%%$'\n'*}"
     if [ "$file" = "$queue" ]; then queue=""; else queue="${queue#*$'\n'}"; fi
@@ -122,12 +129,12 @@ collect_driver_inputs() {
       target="$(normalize_path "${file%/*}/$spec")"
       case "$target" in *.ts | *.js | *.mjs | *.json) ;; *) target="$target.ts" ;; esac
       queue+="${queue:+$'\n'}$target"
-    done < <(git show "$revision:$file" 2>/dev/null | grep -oE "from [\"']\.\.?/[^\"']+[\"']" | sed -E "s/^from [\"'](.*)[\"']$/\1/" || true)
+    done < <(clean_git . show "$revision:$file" 2>/dev/null | grep -oE "from [\"']\.\.?/[^\"']+[\"']" | sed -E "s/^from [\"'](.*)[\"']$/\1/" || true)
     area="${file#tests/tla/drivers/}"
     area="${area%%/*}"
     while IFS= read -r name; do
       in_list "tests/tla/$area/$name" "$driver_models" || driver_models+="tests/tla/$area/$name"$'\n'
-    done < <(git show "$revision:$file" 2>/dev/null | grep -oE 'module: "[A-Za-z0-9_]+"' | sed -E 's/^module: "(.*)"$/\1/' || true)
+    done < <(clean_git . show "$revision:$file" 2>/dev/null | grep -oE 'module: "[A-Za-z0-9_]+"' | sed -E 's/^module: "(.*)"$/\1/' || true)
   done
 }
 
@@ -159,8 +166,20 @@ while IFS= read -r -d '' path; do
   case "$path" in
     .github/workflows/macos.yml)
       require_sdk_native "$path: the macOS checks changed" ;;
-    scripts/detect-macos-need.sh | scripts/zig_platform_code.py | scripts/child_process.py | scripts/ci-diff-base.sh | scripts/smoke-binary.sh | scripts/unit_test_shards.py | scripts/unit_test_weights.json | scripts/zig_imports.py | scripts/zig_text.py | scripts/download-tla2tools.sh | scripts/download-verified.sh | .github/actions/setup-zig/action.yml | tests/e2e/ci-run-files.sh | tests/e2e/ci-retry-filter.ts | tests/e2e/ci-shards.ts | tests/e2e/e2e-part.ts | "$platform_list" | tests/e2e/macos-shard-weights.json)
+    scripts/detect-macos-need.sh | scripts/zig_platform_code.py | scripts/child_process.py | scripts/clean_git.py | scripts/clean-git.sh | scripts/zig_facts.py | scripts/zig_facts.zig | scripts/__init__.py | scripts/ci-diff-base.sh | scripts/smoke-binary.sh | scripts/unit_test_shards.py | scripts/unit_test_weights.json | scripts/zig_imports.py | scripts/zig_text.py | scripts/download-tla2tools.sh | scripts/download-verified.sh | .github/actions/setup-zig/action.yml | tests/e2e/ci-run-files.sh | tests/e2e/ci-retry-filter.ts | tests/e2e/ci-shards.ts | tests/e2e/e2e-part.ts | "$platform_list" | tests/e2e/macos-shard-weights.json)
       require "$path: the macOS checks changed" ;;
+    # The signing tests the unit job runs on macOS, and the files they load.
+    scripts/tests/test_macos_signing.py | scripts/tests/test_signed_macos.py | scripts/compare_signed_macos.py | \
+      scripts/tests/__init__.py | scripts/tests/workflow_text.py | scripts/zig_verbose.py | \
+      scripts/pgso/__init__.py | scripts/pgso/ir_cold_pre_minsize.py | scripts/pgso/linux.py | scripts/pgso/macos.py | \
+      scripts/pgso/model.py | scripts/pgso/outliner_suffix.py | scripts/pgso/pipeline.py | scripts/pgso/platforms.py | scripts/pgso/profile_supplement.py | \
+      scripts/pgso/qualify.py | scripts/pgso/runner.py | scripts/pgso/toolchain.py)
+      require "$path: the macOS signing tests run it" ;;
+    # The build job runs the size report action's comparison script with macOS
+    # bash 3.2, through the test that reads it and the modules that test imports.
+    .github/actions/binary-size-report/action.yml | scripts/tests/test_binary_size.py | scripts/binary_size.py | \
+      scripts/binary_size_attribution.py)
+      require "$path: the macOS build job runs it" ;;
     build.zig | build.zig.zon)
       require "$path: build configuration changed" ;;
     scripts/sign-and-notarize-macos.sh)

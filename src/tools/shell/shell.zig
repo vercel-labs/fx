@@ -2,6 +2,7 @@ const std = @import("std");
 const testing_allocator = @import("../../core/shared/testing_allocator.zig");
 const builtin = @import("builtin");
 const host_target = @import("../../core/hosts/target.zig");
+const fx_version = @import("../../version.zig").version;
 const command_admission = @import("../../core/permissions/command_admission.zig");
 const command_contract = @import("../../core/execution/command_contract.zig");
 const command_environment = @import("../../core/execution/command_environment.zig");
@@ -1126,7 +1127,8 @@ test "only a command that runs on this machine reaches the fx mcp call bridge" {
 /// Registers the command this `run` is about to start, captured or in a
 /// terminal: while it runs, it can reach the session's MCP tools with
 /// `fx mcp call`, as this agent at the moment of each call
-/// (`src/core/tool_bridge/bridge.zig`), whether or not a shell call follows it. While
+/// (`src/core/tool_bridge/bridge.zig`), whether or not a shell call follows it,
+/// and `fx session info` tells it the chat and agent it runs for. While
 /// this call or a later `interact` follows it, their rows show here. Null
 /// where the bridge does not exist, for an agent with none, or when the
 /// bridge refuses; the command then runs without it. The caller must
@@ -1134,7 +1136,13 @@ test "only a command that runs on this machine reaches the fx mcp call bridge" {
 fn registerWithBridge(ctx: tool_dispatch.DispatchContext) ?*mcp_call_bridge.Registration {
     if (comptime !mcp_call_bridge.supported) return null;
     const agent = ctx.mcp_call_agent orelse return null;
-    return mcp_call_bridge.register(agent, ctx.mcp_call_row, ctx.mcp_call_root_user_intent_context, ctx.program_identity.session_id) catch |err| {
+    return mcp_call_bridge.register(agent, ctx.mcp_call_row, ctx.mcp_call_root_user_intent_context, .{
+        .chat = ctx.program_identity.session_id,
+        .agent = ctx.program_identity.agent,
+        .workspace_root = if (ctx.workspace_root.len > 0) ctx.workspace_root else null,
+        .fx_version = fx_version,
+        .mcp_tools = ctx.mcp_call_capability != null,
+    }) catch |err| {
         debug_trace.logf("mcp-call", "shell call not registered with the bridge err={s}", .{@errorName(err)});
         return null;
     };

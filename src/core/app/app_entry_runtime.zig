@@ -3,7 +3,6 @@ const profile_paths = @import("../shared/profile_paths.zig");
 const doctor_areas = @import("../cli/doctor_areas.zig");
 const agents = @import("../agents/agents.zig");
 const builtin = @import("builtin");
-const app_process_runtime = @import("app_process_runtime.zig");
 const app_session_runtime = @import("app_session_runtime.zig");
 const app_lifecycle = @import("app_lifecycle.zig");
 const auto_upgrade = @import("../upgrade/auto_upgrade.zig");
@@ -106,7 +105,6 @@ const RunIfRequestedFn = *const fn (?*anyopaque, Allocator, []const [:0]const u8
 const GetenvFn = *const fn (?*anyopaque, []const u8) ?[]const u8;
 const WriteFn = *const fn (?*anyopaque, []const u8) anyerror!void;
 const FormatUnexpectedErrorFn = *const fn ([]u8, anyerror) anyerror![]const u8;
-const StartWorkerThreadFn = *const fn (?*anyopaque, *anyopaque) anyerror!void;
 /// The last argument is the one fd the new program inherits, if any: the read
 /// end of the control dir's key pipe.
 const ReplaceProcessFn = *const fn (
@@ -128,8 +126,6 @@ const RunDeps = struct {
     stdout_ctx: ?*anyopaque = null,
     write_stdout: WriteFn = writeRealStdout,
     format_unexpected_error: FormatUnexpectedErrorFn = formatUnexpectedError,
-    worker_ctx: ?*anyopaque = null,
-    start_worker_thread: ?StartWorkerThreadFn = null,
     replace_ctx: ?*anyopaque = null,
     replace_process: ReplaceProcessFn = replaceProcessDefault,
 };
@@ -369,16 +365,8 @@ fn runInteractiveWithDeps(comptime App: type, comptime cooperative: bool, app: *
         if (@hasDecl(App, "playStartupSound") and launch.upgrade_relaunch == null) app.playStartupSound();
         if (@hasDecl(App, "startAutoUpgrade")) app.startAutoUpgrade();
         if (@hasDecl(App, "startFileIndex")) app.startFileIndex();
-        startWorkerThread(App, app, deps) catch |err| {
-            // Saved before the terminal is released, as the run error path below
-            // does. What the save left to say is printed once the terminal is back.
-            const report: CrashReportOutcome = if (comptime @hasDecl(App, "writeCrashReport")) saveCrashReport(App, app, err) else .skipped;
-            defer report.deinit(app.alloc);
-            releaseTerminalNamed(App, app);
-            reportUnexpectedInteractiveError(deps, err);
-            reportCrashReport(deps, report);
-            return err;
-        };
+        // No chat's worker thread starts here: each starts with its chat's
+        // first work (`app_process_runtime.startWorkerForWork`).
         if (@hasDecl(App, "launchStartupInstances")) app.launchStartupInstances();
         app.startModelCacheWarmup();
         if (resume_requested and @hasDecl(App, "startPendingResume")) app.startPendingResume(&app.main_agent);
@@ -812,17 +800,6 @@ fn cliSurfaceConfig(cfg: Config) cli_surface.Config {
     };
 }
 
-fn startWorkerThread(comptime App: type, app: *App, deps: RunDeps) !void {
-    if (!agents.hasAgentField(App, "worker_thread")) {
-        const start = deps.start_worker_thread orelse return error.MissingWorkerThreadDependency;
-        return start(deps.worker_ctx, @ptrCast(app));
-    }
-    if (deps.start_worker_thread) |start| {
-        return start(deps.worker_ctx, @ptrCast(app));
-    }
-    try app_process_runtime.Runtime(App).startWorkerThread(app, &app.main_agent);
-}
-
 fn runIfRequestedDefault(_: ?*anyopaque, alloc: Allocator, args: []const [:0]const u8, cfg: cli_surface.Config) !cli_surface.RunResult {
     return cli_surface.runIfRequested(alloc, args, cfg);
 }
@@ -1155,7 +1132,6 @@ const TestCapture = struct {
     init_error: ?anyerror = null,
     /// `init_error` fails only the first init.
     init_error_once: bool = false,
-    worker_error: ?anyerror = null,
     run_error: ?anyerror = null,
     stderr_error: ?anyerror = null,
     stdout_error: ?anyerror = null,
@@ -1230,8 +1206,6 @@ const TestCapture = struct {
                 failUnexpectedErrorFormatForTest
             else
                 formatUnexpectedError,
-            .worker_ctx = self,
-            .start_worker_thread = startWorkerThreadForTest,
             .replace_ctx = self,
             .replace_process = replaceProcessForTest,
         };
@@ -1309,12 +1283,6 @@ fn replaceProcessForTest(
 
 fn failUnexpectedErrorFormatForTest(_: []u8, _: anyerror) ![]const u8 {
     return error.TestUnexpectedErrorFormatFailed;
-}
-
-fn startWorkerThreadForTest(ctx: ?*anyopaque, _: *anyopaque) !void {
-    appendTestEvent("worker-thread");
-    const capture: *TestCapture = @ptrCast(@alignCast(ctx.?));
-    if (capture.worker_error) |err| return err;
 }
 
 const TestApp = struct {
@@ -1468,7 +1436,7 @@ test "app entry returns after handled CLI success without initializing app" {
     var capture = TestCapture.init(.handled_success);
     defer capture.deinit();
     const skill_roots = [_]skill_contract.RootSpec{
-        .{ .source = .workspace_shared, .path = "skills" },
+        .{ .source = .workspace_fx, .path = "skills" },
     };
     var cfg = testConfig();
     var url_opener_context: u8 = 0;
@@ -1551,7 +1519,7 @@ test "app entry runs interactive startup callbacks in active order" {
 
     try std.testing.expectEqual(RunOutcome.returned, outcome);
     try std.testing.expectEqual(@as(usize, 0), capture.stdout_calls);
-    try expectEvents(&.{ "init:none", "rebind-after-init", "auto-upgrade", "file-index", "worker-thread", "model-cache", "run", "terminal-release", "deinit" });
+    try expectEvents(&.{ "init:none", "rebind-after-init", "auto-upgrade", "file-index", "model-cache", "run", "terminal-release", "deinit" });
     try std.testing.expectEqual(@as(usize, 1), capture.startup_sound_calls);
 }
 
@@ -1602,7 +1570,6 @@ test "app entry writes exact resume handoff after interactive teardown" {
         "rebind-after-init",
         "auto-upgrade",
         "file-index",
-        "worker-thread",
         "model-cache",
         "run",
         "terminal-release",
@@ -1861,7 +1828,6 @@ test "app entry relaunches only after teardown with the validated handoff" {
         "rebind-after-init",
         "auto-upgrade",
         "file-index",
-        "worker-thread",
         "model-cache",
         "run",
         "terminal-release",
@@ -2242,19 +2208,6 @@ test "app entry says what's wrong with ~/.fx/mcp.json instead of naming the erro
     try std.testing.expectEqual(@as(usize, 1), capture.stderr_calls);
 }
 
-test "app entry releases terminal before reporting worker start errors" {
-    const alloc = std.testing.allocator;
-    var capture = TestCapture.init(.{ .interactive = .{} });
-    defer capture.deinit();
-    capture.worker_error = error.TestWorkerStartFailed;
-    capture.record_stderr_event = true;
-
-    try std.testing.expectError(error.TestWorkerStartFailed, runWithDeps(TestApp, alloc, &.{}, testConfig(), capture.deps()));
-    try std.testing.expectEqualStrings("fx: test worker start failed\n", capture.stderr.written());
-    try std.testing.expectEqual(@as(usize, 1), capture.stderr_calls);
-    try expectEvents(&.{ "init:none", "rebind-after-init", "auto-upgrade", "file-index", "worker-thread", "terminal-release", "stderr-attempt", "deinit" });
-}
-
 const terminal_release_line = "[shutdown] stage_begin name=terminal_release";
 const test_terminal_released_marker = "test_terminal_released";
 
@@ -2265,21 +2218,6 @@ fn expectReleaseNamedFirst(text: []const u8) !void {
     const begin = std.mem.find(u8, text, terminal_release_line).?;
     const released = std.mem.find(u8, text, test_terminal_released_marker).?;
     try std.testing.expect(begin < released);
-}
-
-test "a worker start failure names the terminal release before it gives the terminal back" {
-    const alloc = std.testing.allocator;
-    var trace = try TestShutdownTrace.start(alloc);
-    defer trace.deinit(alloc);
-    var capture = TestCapture.init(.{ .interactive = .{} });
-    defer capture.deinit();
-    capture.worker_error = error.TestWorkerStartFailed;
-
-    try std.testing.expectError(error.TestWorkerStartFailed, runWithDeps(TestApp, alloc, &.{}, testConfig(), capture.deps()));
-
-    const text = try trace.read(alloc);
-    defer alloc.free(text);
-    try expectReleaseNamedFirst(text);
 }
 
 test "a run error and a hang-up name the terminal release before they give the terminal back" {
@@ -2302,36 +2240,6 @@ test "a run error and a hang-up name the terminal release before they give the t
         defer alloc.free(text);
         try expectReleaseNamedFirst(text);
     }
-}
-
-test "app entry saves a crash report when a worker thread fails to start, before it releases the terminal" {
-    const alloc = std.testing.allocator;
-    var capture = TestCapture.init(.{ .interactive = .{} });
-    defer capture.deinit();
-    capture.worker_error = error.TestWorkerStartFailed;
-    capture.record_stderr_event = true;
-    capture.crash_report_path = "/Users/example/.fx/diagnostics/last-crash.jsonl";
-
-    try std.testing.expectError(error.TestWorkerStartFailed, runWithDeps(TestApp, alloc, &.{}, testConfig(), capture.deps()));
-    try std.testing.expectEqualStrings(
-        "fx: test worker start failed\nfx: crash report saved to /Users/example/.fx/diagnostics/last-crash.jsonl\n",
-        capture.stderr.written(),
-    );
-    try std.testing.expectEqual(@as(usize, 2), capture.stderr_calls);
-    try expectEvents(&.{ "init:none", "rebind-after-init", "auto-upgrade", "file-index", "worker-thread", "crash-report", "terminal-release", "stderr-attempt", "stderr-attempt", "deinit" });
-}
-
-test "app entry does not save a crash report when a worker start hits a hang-up" {
-    const alloc = std.testing.allocator;
-    var capture = TestCapture.init(.{ .interactive = .{} });
-    defer capture.deinit();
-    capture.worker_error = error.TerminalInputClosed;
-    capture.record_stderr_event = true;
-    capture.crash_report_path = "/Users/example/.fx/diagnostics/last-crash.jsonl";
-
-    try std.testing.expectError(error.TerminalInputClosed, runWithDeps(TestApp, alloc, &.{}, testConfig(), capture.deps()));
-    try std.testing.expect(std.mem.find(u8, capture.stderr.written(), "crash report") == null);
-    try expectEvents(&.{ "init:none", "rebind-after-init", "auto-upgrade", "file-index", "worker-thread", "terminal-release", "stderr-attempt", "deinit" });
 }
 
 test "app entry releases terminal before reporting initial context failures exactly" {
@@ -2360,7 +2268,6 @@ test "app entry releases terminal before reporting initial context failures exac
             "rebind-after-init",
             "auto-upgrade",
             "file-index",
-            "worker-thread",
             "model-cache",
             "run",
             "terminal-release",
@@ -2381,7 +2288,7 @@ test "app entry reports run errors before deinit and outer cleanup" {
     try std.testing.expectEqualStrings("fx: test run failed\n", capture.stderr.written());
     try std.testing.expectEqual(@as(usize, 1), capture.stderr_calls);
     try std.testing.expectEqual(@as(usize, 0), capture.stdout_calls);
-    try expectEvents(&.{ "init:none", "rebind-after-init", "auto-upgrade", "file-index", "worker-thread", "model-cache", "run", "terminal-release", "stderr-attempt", "deinit", "outer-defer" });
+    try expectEvents(&.{ "init:none", "rebind-after-init", "auto-upgrade", "file-index", "model-cache", "run", "terminal-release", "stderr-attempt", "deinit", "outer-defer" });
 }
 
 test "app entry saves a crash report before it releases the terminal and says where it is" {
@@ -2399,7 +2306,7 @@ test "app entry saves a crash report before it releases the terminal and says wh
     );
     try std.testing.expectEqual(@as(usize, 2), capture.stderr_calls);
     try std.testing.expectEqual(@as(usize, 0), capture.stdout_calls);
-    try expectEvents(&.{ "init:none", "rebind-after-init", "auto-upgrade", "file-index", "worker-thread", "model-cache", "run", "crash-report", "terminal-release", "stderr-attempt", "stderr-attempt", "deinit", "outer-defer" });
+    try expectEvents(&.{ "init:none", "rebind-after-init", "auto-upgrade", "file-index", "model-cache", "run", "crash-report", "terminal-release", "stderr-attempt", "stderr-attempt", "deinit", "outer-defer" });
 }
 
 test "app entry says a crash report is saved, and not synced, when the disk did not confirm it" {
@@ -2448,21 +2355,7 @@ test "app entry says the crash report was not saved, after the error and the ter
     try std.testing.expectError(error.TestRunFailed, runWithOuterCleanup(TestApp, alloc, &.{}, testConfig(), capture.deps()));
     try std.testing.expectEqualStrings("fx: test run failed\nfx: crash report not saved: permission denied. Check the permissions under ~/.fx/diagnostics, then reproduce the error.\n", capture.stderr.written());
     try std.testing.expectEqual(@as(usize, 2), capture.stderr_calls);
-    try expectEvents(&.{ "init:none", "rebind-after-init", "auto-upgrade", "file-index", "worker-thread", "model-cache", "run", "crash-report", "terminal-release", "stderr-attempt", "stderr-attempt", "deinit", "outer-defer" });
-}
-
-test "app entry says the crash report was not saved when a worker thread fails to start" {
-    const alloc = std.testing.allocator;
-    var capture = TestCapture.init(.{ .interactive = .{} });
-    defer capture.deinit();
-    capture.worker_error = error.TestWorkerStartFailed;
-    capture.record_stderr_event = true;
-    capture.crash_report_error = error.AccessDenied;
-
-    try std.testing.expectError(error.TestWorkerStartFailed, runWithDeps(TestApp, alloc, &.{}, testConfig(), capture.deps()));
-    try std.testing.expectEqualStrings("fx: test worker start failed\nfx: crash report not saved: permission denied. Check the permissions under ~/.fx/diagnostics, then reproduce the error.\n", capture.stderr.written());
-    try std.testing.expectEqual(@as(usize, 2), capture.stderr_calls);
-    try expectEvents(&.{ "init:none", "rebind-after-init", "auto-upgrade", "file-index", "worker-thread", "crash-report", "terminal-release", "stderr-attempt", "stderr-attempt", "deinit" });
+    try expectEvents(&.{ "init:none", "rebind-after-init", "auto-upgrade", "file-index", "model-cache", "run", "crash-report", "terminal-release", "stderr-attempt", "stderr-attempt", "deinit", "outer-defer" });
 }
 
 test "crash report not saved names the folder that failed and never says to remove ~/.fx" {
@@ -2520,7 +2413,6 @@ test "app entry does not save a crash report for a hang-up" {
         "rebind-after-init",
         "auto-upgrade",
         "file-index",
-        "worker-thread",
         "model-cache",
         "run",
         "hangup-close",
@@ -2556,7 +2448,6 @@ test "app entry treats terminal input closure as abnormal cleanup without stderr
         "rebind-after-init",
         "auto-upgrade",
         "file-index",
-        "worker-thread",
         "model-cache",
         "run",
         "hangup-close",
@@ -2578,7 +2469,7 @@ test "app entry closes as a hang-up when a frame write finds the terminal hung u
     try std.testing.expectEqualStrings("", capture.stderr.written());
     try std.testing.expectEqual(@as(usize, 0), capture.stderr_calls);
     try std.testing.expectEqual(@as(usize, 0), capture.stdout_calls);
-    try expectEvents(&.{ "init:none", "rebind-after-init", "auto-upgrade", "file-index", "worker-thread", "model-cache", "run", "hangup-close", "terminal-release", "deinit" });
+    try expectEvents(&.{ "init:none", "rebind-after-init", "auto-upgrade", "file-index", "model-cache", "run", "hangup-close", "terminal-release", "deinit" });
 }
 
 test "app entry still reports a frame write that fails another way" {
@@ -2590,7 +2481,7 @@ test "app entry still reports a frame write that fails another way" {
 
     try std.testing.expectError(error.TerminalSyncRecoveryFailed, runWithDeps(TestApp, alloc, &.{}, testConfig(), capture.deps()));
     try std.testing.expectEqualStrings("fx: terminal sync recovery failed\n", capture.stderr.written());
-    try expectEvents(&.{ "init:none", "rebind-after-init", "auto-upgrade", "file-index", "worker-thread", "model-cache", "run", "terminal-release", "stderr-attempt", "deinit" });
+    try expectEvents(&.{ "init:none", "rebind-after-init", "auto-upgrade", "file-index", "model-cache", "run", "terminal-release", "stderr-attempt", "deinit" });
 }
 
 test "app entry says a busy terminal could not take a full redraw" {
@@ -2633,7 +2524,7 @@ test "app entry preserves run errors when fatal formatting fails" {
     try std.testing.expectError(error.TestRunFailed, runWithDeps(TestApp, alloc, &.{}, testConfig(), capture.deps()));
     try std.testing.expectEqualStrings("", capture.stderr.written());
     try std.testing.expectEqual(@as(usize, 0), capture.stderr_calls);
-    try expectEvents(&.{ "init:none", "rebind-after-init", "auto-upgrade", "file-index", "worker-thread", "model-cache", "run", "terminal-release", "deinit" });
+    try expectEvents(&.{ "init:none", "rebind-after-init", "auto-upgrade", "file-index", "model-cache", "run", "terminal-release", "deinit" });
 }
 
 test "app entry preserves run errors when fatal writer fails" {
@@ -2647,7 +2538,7 @@ test "app entry preserves run errors when fatal writer fails" {
     try std.testing.expectError(error.TestRunFailed, runWithDeps(TestApp, alloc, &.{}, testConfig(), capture.deps()));
     try std.testing.expectEqualStrings("", capture.stderr.written());
     try std.testing.expectEqual(@as(usize, 1), capture.stderr_calls);
-    try expectEvents(&.{ "init:none", "rebind-after-init", "auto-upgrade", "file-index", "worker-thread", "model-cache", "run", "terminal-release", "stderr-attempt", "deinit" });
+    try expectEvents(&.{ "init:none", "rebind-after-init", "auto-upgrade", "file-index", "model-cache", "run", "terminal-release", "stderr-attempt", "deinit" });
 }
 
 test "app entry passes requested resume into app init" {
@@ -2658,7 +2549,7 @@ test "app entry passes requested resume into app init" {
     const outcome = try runWithDeps(TestApp, alloc, &.{ @constCast("resume"), @constCast("session-123") }, testConfig(), capture.deps());
 
     try std.testing.expectEqual(RunOutcome.returned, outcome);
-    try expectEvents(&.{ "init:session-123", "rebind-after-init", "resume-reconciliation", "auto-upgrade", "file-index", "worker-thread", "model-cache", "run", "terminal-release", "deinit" });
+    try expectEvents(&.{ "init:session-123", "rebind-after-init", "resume-reconciliation", "auto-upgrade", "file-index", "model-cache", "run", "terminal-release", "deinit" });
     try std.testing.expectEqual(@as(usize, 1), capture.startup_sound_calls);
 }
 
@@ -2674,7 +2565,7 @@ test "app entry opens a fresh session when an upgrade relaunch hands over a sess
     try std.testing.expectEqual(RunOutcome.returned, outcome);
     try std.testing.expectEqualStrings("", capture.stderr.written());
     // The second init has no resume, so no resumed-session warmup runs.
-    try expectEvents(&.{ "init:pristine-123", "init:none", "rebind-after-init", "auto-upgrade", "file-index", "worker-thread", "model-cache", "run", "terminal-release", "deinit" });
+    try expectEvents(&.{ "init:pristine-123", "init:none", "rebind-after-init", "auto-upgrade", "file-index", "model-cache", "run", "terminal-release", "deinit" });
     try std.testing.expectEqual(@as(usize, 0), capture.startup_sound_calls);
 }
 

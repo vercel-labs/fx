@@ -498,6 +498,7 @@ pub const TopLevelRegistry = struct {
     interactive_hint: PackedSpan = .{ .off = 0, .len = 0 },
     notes: PackedSpan = .{ .off = 0, .len = 0 },
     exclude_mods: bool = false,
+    exclude_child_cooperation: bool = false,
 
     pub fn fromSpec(comptime spec: TopLevelRegistrySpec) TopLevelRegistry {
         return packCatalog(spec, .{}).registry;
@@ -509,12 +510,31 @@ pub const TopLevelRegistry = struct {
         return copy;
     }
 
+    /// The registry without `fx session current` and `fx session info`, as
+    /// help and completion show it while the `child_cooperation` experiment is
+    /// off.
+    pub fn withoutChildCooperation(self: TopLevelRegistry) TopLevelRegistry {
+        var copy = self;
+        copy.exclude_child_cooperation = true;
+        return copy;
+    }
+
     pub fn specOptions(self: TopLevelRegistry, spec: PackedTopLevelSpec) PackedOptionList {
         return .{ .blob = self.blob, .items = self.options[spec.options_start..][0..spec.options_len] };
     }
 
     pub fn specSubcommands(self: TopLevelRegistry, spec: PackedTopLevelSpec) []const PackedSubcommand {
-        return self.subcommands[spec.subcommands_start..][0..spec.subcommands_len];
+        var subcommands = self.subcommands[spec.subcommands_start..][0..spec.subcommands_len];
+        // `current`, `info`, and `status` are the session command's last
+        // subcommands, so leaving them out takes no copy.
+        if (self.exclude_child_cooperation and spec.kind == .session) {
+            while (subcommands.len > 0) {
+                const last = subcommands[subcommands.len - 1].name(self.blob);
+                if (!std.mem.eql(u8, last, "current") and !std.mem.eql(u8, last, "info") and !std.mem.eql(u8, last, "status")) break;
+                subcommands = subcommands[0 .. subcommands.len - 1];
+            }
+        }
+        return subcommands;
     }
 
     pub fn subcommandOptions(self: TopLevelRegistry, sub: PackedSubcommand) PackedOptionList {
@@ -1488,8 +1508,15 @@ pub fn resolveSlashSubmission(registry: SlashRegistry, text: []const u8, selecte
     const count = slashCompletionCount(registry, text);
     if (count == 0) return text;
     const completion = nthSlashCompletion(registry, text, selected_index % count) orelse return text;
-    if (namesCommandWithArguments(registry, text) and std.mem.findAny(u8, completion, " \t") == null) return text;
+    if (keepsTypedArguments(registry, text, completion)) return text;
     return completion;
+}
+
+/// Whether `completion`, which names a command alone, would drop the words
+/// typed after the command that `text` names exactly. Enter and Tab keep
+/// them then.
+pub fn keepsTypedArguments(registry: SlashRegistry, text: []const u8, completion: []const u8) bool {
+    return namesCommandWithArguments(registry, text) and std.mem.findAny(u8, completion, " \t") == null;
 }
 
 fn namesCommandWithArguments(registry: SlashRegistry, text: []const u8) bool {

@@ -289,10 +289,25 @@ pub fn writeToolCallUpdateWithCommandResult(
     content_text: ?[]const u8,
     command_result_json: ?[]const u8,
 ) !void {
+    try writeTitledToolCallUpdate(w, tool_call_id, status, content_text, command_result_json, null);
+}
+
+pub fn writeTitledToolCallUpdate(
+    w: *std.Io.Writer,
+    tool_call_id: []const u8,
+    status: ToolCallStatus,
+    content_text: ?[]const u8,
+    command_result_json: ?[]const u8,
+    title: ?[]const u8,
+) !void {
     try w.writeAll("{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":");
     try writeJsonStr(tool_call_id, w);
     try w.writeAll(",\"status\":");
     try writeJsonStr(status.jsonString(), w);
+    if (title) |value| {
+        try w.writeAll(",\"title\":");
+        try writeJsonStr(value, w);
+    }
     if (content_text) |text| {
         try w.writeAll(",\"content\":[{\"type\":\"content\",\"content\":{\"type\":\"text\",\"text\":");
         try writeJsonStr(text, w);
@@ -303,6 +318,25 @@ pub fn writeToolCallUpdateWithCommandResult(
         try w.writeAll(json);
     }
     try w.writeAll("}");
+}
+
+/// A command's status line only (`fx session status`), as `_meta.fx.status`
+/// on its shell call's card, with no `status`, so a card that already shows
+/// its end is not reopened. ACP v1 allows `_meta` on every object, so a
+/// client that does not read it shows nothing new. Empty clears the line.
+pub fn writeToolCallStatusMeta(w: *std.Io.Writer, tool_call_id: []const u8, text: []const u8) !void {
+    try w.writeAll("{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":");
+    try writeJsonStr(tool_call_id, w);
+    try w.writeAll(",\"_meta\":{\"fx\":{\"status\":");
+    try writeJsonStr(text, w);
+    try w.writeAll("}}}");
+}
+
+test "a command's status line is a tool call update with only _meta.fx.status" {
+    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+    try writeToolCallStatusMeta(&out.writer, "call_1", "linking \"3/7\"");
+    try std.testing.expectEqualStrings("{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":\"call_1\",\"_meta\":{\"fx\":{\"status\":\"linking \\\"3/7\\\"\"}}}", out.written());
 }
 
 /// Title only: renames the call's row, as a history page does once it finds

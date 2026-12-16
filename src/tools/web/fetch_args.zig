@@ -1,9 +1,9 @@
 const std = @import("std");
 const testing_allocator = @import("../../core/shared/testing_allocator.zig");
 const text_utils = @import("../../core/shared/text_utils.zig");
-const model_context_encoding = @import("../../core/shared/model_context_encoding.zig");
 const tool_dispatch = @import("../../core/tooling/tool_dispatch.zig");
 const url_policy = @import("url_policy.zig");
+const web_fields = @import("web_fields.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -29,23 +29,19 @@ pub fn decode(ctx: tool_dispatch.DispatchContext, args_json: []const u8) tool_di
         return .{ .failure = try ctx.allocator.dupe(u8, "web_fetch arguments must be an object") };
     }
 
-    var it = parsed.value.object.iterator();
-    while (it.next()) |entry| {
-        if (std.mem.eql(u8, entry.key_ptr.*, "url")) continue;
-        const failure = try tool_dispatch.failureWithScalar(ctx, "web_fetch field \"{f}\" is not allowed", .{model_context_encoding.scalar(entry.key_ptr.*)});
-        return .{ .failure = failure.failure };
-    }
-
-    const url_value = parsed.value.object.get("url") orelse {
-        return .{ .failure = try ctx.allocator.dupe(u8, "web_fetch field \"url\" is required") };
+    const url_text = switch (try web_fields.check(ctx, .{
+        .tool = "web_fetch",
+        .names = &.{"url"},
+        .required = "url",
+        .refused_word = "allowed",
+    }, parsed.value.object)) {
+        .required => |text| text,
+        .failure => |failure| return .{ .failure = failure },
     };
-    if (url_value != .string) {
-        return .{ .failure = try ctx.allocator.dupe(u8, "web_fetch field \"url\" must be a string") };
-    }
 
     const input = try ctx.allocator.create(Input);
     errdefer ctx.allocator.destroy(input);
-    const url = try ctx.allocator.dupe(u8, url_value.string);
+    const url = try ctx.allocator.dupe(u8, url_text);
     input.* = .{
         .url = url,
     };
@@ -136,6 +132,49 @@ test "web_fetch decode encodes control bytes and quotes in disallowed field name
             return error.TestExpectedEqual;
         },
     }
+}
+
+fn expectNamedFailure(args_json: []const u8, model_text: []const u8, display_text: ?[]const u8) !void {
+    const alloc = std.testing.allocator;
+    var display: ?[]u8 = null;
+    defer if (display) |text| alloc.free(text);
+    switch (try decode(.{ .allocator = alloc, .display_output_sink = &display }, args_json)) {
+        .failure => |body| {
+            defer alloc.free(body);
+            try std.testing.expectEqualStrings(model_text, body);
+        },
+        .input => |input| {
+            input.deinit(alloc);
+            return error.TestExpectedFailure;
+        },
+    }
+    if (display_text) |expected| {
+        try std.testing.expectEqualStrings(expected, display orelse return error.TestExpectedDisplay);
+    } else try std.testing.expectEqual(@as(?[]u8, null), display);
+}
+
+test "FXC-4866: web_fetch names every field it does not take and a wrong url in one refusal" {
+    try expectNamedFailure(
+        "{\"prompt\":\"extract\",\"format\":\"md\"}",
+        "web_fetch fields \"prompt\", \"format\" are not allowed; field \"url\" is required",
+        null,
+    );
+    try expectNamedFailure(
+        "{\"url\":7,\"x\":1}",
+        "web_fetch field \"x\" is not allowed; field \"url\" must be a string",
+        null,
+    );
+    try expectNamedFailure(
+        "{\"url\":\"https://example.com\",\"a\":1,\"b\":1,\"c\":1,\"d\":1,\"e\":1,\"f\":1,\"g\":1,\"h\":1,\"i\":1,\"j\":1}",
+        "web_fetch fields \"a\", \"b\", \"c\", \"d\", \"e\", \"f\", \"g\", \"h\", and 2 more are not allowed",
+        null,
+    );
+    // The model reads each name scalar-encoded; the person sees it plain.
+    try expectNamedFailure(
+        "{\"url\":\"https://example.com\",\"bad\\\"one\":1,\"x\\u001b\":2}",
+        "web_fetch fields \"bad&quot;one\", \"x&#x1b;\" are not allowed",
+        "web_fetch fields \"bad\"one\", \"x\\x1b\" are not allowed",
+    );
 }
 
 test "FXC-2206: decode returns OutOfMemory instead of invalid JSON on parse OOM" {

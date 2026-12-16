@@ -752,7 +752,7 @@ test("render-lab analyzer reports trace counters and rejects quiescent work", ()
   writeFileSync(
     manifest.traceLogPath,
     [
-      "0 [frame_plan] build layout=80x24 transcript=1..19 footer=20..24 activity=0..0 invalidations=1 body=transcript captured=false",
+      "0 [frame_plan] build layout=80x24 transcript=1..19 footer=20..24 activity=0..0 invalidations=1 body=transcript transcript_body=paint",
       "0 [frame_commit] wire_frame bytes=42 accepted_bytes=42 applied_scroll_rows=0 cleanup=none",
       "0 [frame_diff] result state=committed bytes=42 changed_cells=3 full_repaint=true invalidation=reserved_gap_clear next_invalidations=0",
     ].join("\n"),

@@ -45,6 +45,8 @@ const shared_servers = @import("shared_servers.zig");
 const dropped_tools = @import("dropped_tools.zig");
 const owner_core = @import("owner_core.zig");
 const share_key = @import("share_key.zig");
+const saved_tool_names = @import("saved_tool_names.zig");
+const command_check = @import("command_check.zig");
 
 const Allocator = std.mem.Allocator;
 const engine = mcp.engine;
@@ -274,6 +276,10 @@ pub const Status = struct {
     /// An attempt since fx loaded the server's config failed and none made it ready, and fx waits to try again or
     /// tries again now (`noteKeepsFailing`). The status line names it (`status_words.attention`).
     keeps_failing: bool = false,
+    /// An idle stdio server whose command names no program fx can find (`command_check.zig`), so the start it waits
+    /// for would fail. Read from the file system after the first frame (`Runtime.checkCommands`); a start says how
+    /// it went in its own words instead. The status line names it (`status_words.attention`).
+    command_missing: bool = false,
 };
 
 /// What a server's attempts since fx loaded its config did.
@@ -320,6 +326,18 @@ pub const Logout = struct {
         /// request couldn't be sent: the tokens may still work there.
         unconfirmed,
     };
+};
+
+/// What fx already holds of a server's tool list (`Runtime.knownTools`).
+pub const KnownTools = union(enum) {
+    /// fx holds no list for the server.
+    none,
+    /// The server needs a login, so the list fx holds may be one a login it
+    /// no longer has could see.
+    needs_login,
+    /// The names in the list fx holds, but none fx leaves out of the catalog
+    /// (`dropped_tools.read`).
+    names: []const []const u8,
 };
 
 pub const ToolsResult = union(enum) {
@@ -432,6 +450,10 @@ pub const Options = struct {
     /// Enabled mod pins held by the runtime while loaded or serving (`tests/tla/mods/ModServe.tla` ServersPinned).
     mod_pins: ModPinsArg = if (build_options.libfx) .{} else null,
     mods_root: ModsRootArg = if (build_options.libfx) .{} else null,
+    /// The absolute folder that keeps each server's tool names from the last list fx got
+    /// (`saved_tool_names.zig`), so the next launch's toolbox menu names them before the server runs.
+    /// Null keeps none.
+    tool_names_dir: ?[]const u8 = null,
 };
 
 /// Where this session's shared servers come from.
@@ -542,6 +564,15 @@ const Request = struct {
         /// Starts a server's tool list without anyone waiting for it. The
         /// name is one of `servers()`, which outlive the runtime.
         need: []const u8,
+        /// Starts the tool list of every server whose tool names fx holds
+        /// none of (`prepareUnlisted`), without anyone waiting for it.
+        need_unlisted,
+        /// Reads whether each stdio server's command names a program
+        /// (`checkCommands`). It starts no process.
+        check_commands,
+        /// The tools of a server's list fx already holds. It never starts the
+        /// server or asks it for its list.
+        known_tools: []const u8,
         call: struct { server: []const u8, tool: []const u8, arguments: ?[]const u8 },
         cancel: *Request,
         login: struct { server: []const u8, open_browser: bool },
@@ -563,8 +594,8 @@ const Request = struct {
         /// Whether handling it could start a server.
         fn mayStart(k: Kind) bool {
             return switch (k) {
-                .tools, .need, .call, .login, .finish_login, .pick_up => true,
-                .cancel, .logout, .answer, .reload => false,
+                .tools, .need, .need_unlisted, .call, .login, .finish_login, .pick_up => true,
+                .known_tools, .check_commands, .cancel, .logout, .answer, .reload => false,
             };
         }
 
@@ -576,7 +607,7 @@ const Request = struct {
                 .call => |c| c.server,
                 .login => |l| l.server,
                 .finish_login => |f| f.server,
-                .pick_up, .cancel, .logout, .answer, .reload => null,
+                .known_tools, .need_unlisted, .check_commands, .pick_up, .cancel, .logout, .answer, .reload => null,
             };
         }
     };
@@ -586,6 +617,7 @@ const Request = struct {
         ok,
         failed: Error,
         tools: ToolsResult,
+        known: KnownTools,
         call: CallResult,
         reloaded: Reloaded,
     };
@@ -712,6 +744,9 @@ pub const Runtime = struct {
     /// comes back to a value the catalog already saw. Replaced with
     /// `resolved`.
     tools_epochs: []std.atomic.Value(u64),
+    /// Owner thread only: `checkCommands` ran, so a reload checks the
+    /// commands of the config it takes too.
+    commands_checked: bool = false,
     /// Owner thread only: the last `drain` held a request, for a retired runtime's servers or for a server a
     /// reload dropped, so the owner looks again soon.
     holding: bool = false,
@@ -983,6 +1018,9 @@ pub const Runtime = struct {
 
     const Flags = struct {
         needs_login: bool = false,
+        /// The command check found no program for the server's command, and no start was seen since
+        /// (`Status.command_missing`).
+        command_missing: bool = false,
         signed_in: bool = false,
         /// The last saved credential this server had or tried, so a stale
         /// one isn't taken twice.
@@ -1017,6 +1055,8 @@ pub const Runtime = struct {
         /// not at every status snapshot.
         read_here: dropped_tools.Reading = .{},
         dropped_key: ?u64 = null,
+        /// The `fingerprint` of the list whose tool names fx last kept on disk (`keepToolNames`).
+        names_kept: ?u64 = null,
         /// What the attempts since fx loaded the server's config did. A reload keeps it only for a server whose
         /// config did not change, so an added or changed server starts over.
         attempts: Attempts = .{},
@@ -1109,6 +1149,7 @@ pub const Runtime = struct {
         for (r.tools_epochs) |*e| e.* = .init(0);
         // A shared server registers its config with the owner, which runs it.
         // No owner at all leaves every server running here, as before.
+        if (options.tool_names_dir) |dir| r.options.tool_names_dir = try arena.dupe(u8, dir);
         if (r.options.share) |share| {
             // The runtime keeps its copy of the folder: the caller's string
             // is only read while this returns.
@@ -1338,12 +1379,57 @@ pub const Runtime = struct {
         };
     }
 
+    /// Reads, on the owner thread and without waiting, whether each stdio
+    /// server's command names a program fx can find, so the status line
+    /// names one that would fail before anything starts it
+    /// (`Status.command_missing`). It reads only the file system and starts
+    /// no process; a reload reads the new config the same way once this
+    /// ran. The terminal asks for it after its first frame, so the check
+    /// never delays the first screen or the input.
+    pub fn checkCommands(r: *Runtime) Error!void {
+        const req = try r.gpa.create(Request);
+        req.* = .{ .kind = .check_commands, .alloc = r.gpa, .owned = true };
+        r.post(req) catch |err| {
+            r.gpa.destroy(req);
+            return err;
+        };
+    }
+
+    /// The names in server `name`'s tool list that fx already holds, owned by
+    /// `alloc`. It never starts the server or asks it for its list, so the
+    /// toolbox menu can name a ready server's tools without waiting on it.
+    pub fn knownTools(r: *Runtime, alloc: Allocator, name: []const u8) Error!KnownTools {
+        var req: Request = .{ .kind = .{ .known_tools = name }, .alloc = alloc };
+        try r.submit(&req, null);
+        return switch (req.result) {
+            .known => |known| known,
+            .failed => |err| err,
+            else => unreachable,
+        };
+    }
+
     /// Starts getting server `name`'s tool list without waiting, so several
     /// servers start at once; `tools` then waits less. `name` is one of
     /// `servers()`' names, which outlive the runtime.
     pub fn prepare(r: *Runtime, name: []const u8) Error!void {
         const req = try r.gpa.create(Request);
         req.* = .{ .kind = .{ .need = name }, .alloc = r.gpa, .owned = true };
+        r.post(req) catch |err| {
+            r.gpa.destroy(req);
+            return err;
+        };
+    }
+
+    /// Starts getting the tool list of every server whose tool names fx holds
+    /// none of, in memory or kept from a last list (`saved_tool_names.zig`),
+    /// without waiting, so the model gets their names for the next prompt. The
+    /// first prompt asks for it; every other server waits until something
+    /// needs it, so a launch runs no MCP process
+    /// (`tests/tla/mcp_host/HostLifecycle.tla` `QuietLaunch`,
+    /// `UnlistedStartedAfterPrompt`).
+    pub fn prepareUnlisted(r: *Runtime) Error!void {
+        const req = try r.gpa.create(Request);
+        req.* = .{ .kind = .need_unlisted, .alloc = r.gpa, .owned = true };
         r.post(req) catch |err| {
             r.gpa.destroy(req);
             return err;
@@ -1465,14 +1551,23 @@ pub const Runtime = struct {
     /// After a hang-up nothing asks the terminal again, so the call ends
     /// without waiting on the server or on the dead terminal.
     fn submit(r: *Runtime, req: *Request, cancel: ?*const std.atomic.Value(bool)) Error!void {
-        // A call cancelled before it is queued is never sent: the owner would
-        // send it before it reads the cancel. It ends as a call that a cancel
-        // takes from the queue does. Other requests keep their cancel's own
-        // meaning: a logout still signs out and stops waiting for its
-        // revocation, and a tools wait still starts the list.
-        if (req.kind == .call) if (cancel) |flag| if (flag.load(.acquire)) {
-            req.result = .{ .call = .{ .ended = .{ .outcome = .cancelled, .maybe_ran = false, .timed_out = false } } };
-            return;
+        // A call, a tools wait, or a login cancelled before it is queued is
+        // never queued: the owner would send the call, start the server for
+        // its list, or open the login's listener and browser, before it reads
+        // the cancel. Each ends as one that a cancel takes from the queue
+        // does. A logout keeps its cancel's own meaning: it still signs out
+        // and stops waiting for its revocation. A tools wait cancelled once
+        // queued still starts the list; only its wait ends.
+        if (cancel) |flag| if (flag.load(.acquire)) switch (req.kind) {
+            .call => {
+                req.result = .{ .call = .{ .ended = .{ .outcome = .cancelled, .maybe_ran = false, .timed_out = false } } };
+                return;
+            },
+            .tools, .login => {
+                req.result = .{ .failed = error.Cancelled };
+                return;
+            },
+            else => {},
         };
         input_loop_guard.noteBlockingWork(.mcp_owner_request);
         _ = r.active.fetchAdd(1, .acq_rel);
@@ -1645,6 +1740,107 @@ pub const Runtime = struct {
         r.publish() catch |err| debug_trace.logf("mcp", "MCP status not published err={s}", .{@errorName(err)});
         for (r.finished.items) |req| req.done.set(r.io);
         r.finished.clearRetainingCapacity();
+        r.keepToolNames();
+    }
+
+    /// Keeps the names of each ready server's tools on disk when its list changed since fx last kept them, so the
+    /// next launch's toolbox menu names them before the server runs (`saved_tool_names.zig`). Owner thread only, and
+    /// after `publish`, so no reader of the statuses waits on the write. A write that fails is not tried again until
+    /// the list changes.
+    fn keepToolNames(r: *Runtime) void {
+        if (comptime host_target.is_wasm) return;
+        const dir = r.options.tool_names_dir orelse return;
+        for (r.resolved.servers, r.flags, 0..) |s, *flags, i| {
+            const key = s.list_key orelse continue;
+            if (s.held != null) continue;
+            const st = r.statusOf(i) orelse continue;
+            if (st.phase != .ready or !st.tools_known or st.tools_pending) continue;
+            const list = r.toolListOf(s.name) catch continue;
+            const fingerprint = list.fingerprint();
+            if (flags.names_kept == fingerprint) continue;
+            flags.names_kept = fingerprint;
+            r.writeToolNames(dir, key, list) catch |err| {
+                debug_trace.logf("mcp", "MCP tool names not kept server={s} err={s}", .{ s.name, @errorName(err) });
+            };
+        }
+    }
+
+    /// Notes, for each stdio server that runs from config, whether its
+    /// command names a program fx can find, as the spawn would look for it:
+    /// in fx's own `PATH`, from the folder the server starts in. Owner
+    /// thread only.
+    fn checkCommandsNow(r: *Runtime) void {
+        if (comptime host_target.is_wasm) return;
+        const path_env = io_mod.getenv("PATH") orelse command_check.default_path;
+        for (r.resolved.servers, r.flags, 0..) |s, *flag, i| {
+            if (s.held != null or s.transport != .stdio) continue;
+            const launch = r.stdioLaunchOf(i) orelse continue;
+            if (launch.argv.len == 0) continue;
+            flag.command_missing = !command_check.found(r.io, launch.argv[0], path_env, launch.cwd);
+        }
+    }
+
+    /// What server `i` runs, from the config it runs from: this session's
+    /// engine, or the shared owner it registered with. Owner thread only.
+    fn stdioLaunchOf(r: *Runtime, i: usize) ?StdioLaunch {
+        const name = r.resolved.servers[i].name;
+        if (r.shared) |*sh| if (sh.configOf(name)) |c| return switch (c.transport) {
+            .stdio => |p| .{ .argv = p.argv, .cwd = p.cwd },
+            else => null,
+        };
+        const k = std.mem.findScalar(usize, r.resolved.engine_server, i) orelse return null;
+        return switch (r.engine.configOf(k).transport) {
+            .stdio => |p| .{ .argv = p.argv, .cwd = p.cwd },
+            else => null,
+        };
+    }
+
+    const StdioLaunch = struct { argv: []const []const u8, cwd: ?[]const u8 };
+
+    /// Whether fx holds names of server `i`'s tools: a list it accepted, or
+    /// names it kept from a last list that it can read. Owner thread only.
+    fn namesHeld(r: *Runtime, i: usize) bool {
+        if (r.statusOf(i)) |st| if (st.tools_known) return true;
+        if (comptime host_target.is_wasm) return false;
+        const dir = r.options.tool_names_dir orelse return false;
+        const key = r.resolved.servers[i].list_key orelse return false;
+        var scratch: std.heap.ArenaAllocator = .init(r.gpa);
+        defer scratch.deinit();
+        const names = saved_tool_names.read(scratch.allocator(), dir, key) catch |err| {
+            debug_trace.logf("mcp", "MCP saved tool names not read server={s} err={s}", .{ r.resolved.servers[i].name, @errorName(err) });
+            return false;
+        };
+        return names != null;
+    }
+
+    /// Removes the names fx kept of server `i`'s tools, and writes them again with the next list it accepts.
+    fn forgetToolNames(r: *Runtime, i: usize) void {
+        r.flags[i].names_kept = null;
+        if (comptime host_target.is_wasm) return;
+        const dir = r.options.tool_names_dir orelse return;
+        const key = r.resolved.servers[i].list_key orelse return;
+        saved_tool_names.remove(dir, key) catch |err| {
+            debug_trace.logf("mcp", "MCP saved tool names not removed server={s} err={s}", .{ r.resolved.servers[i].name, @errorName(err) });
+        };
+    }
+
+    /// Writes the names of the tools of `list` that the host's reading keeps, as `copyTools` lists them.
+    fn writeToolNames(r: *Runtime, dir: []const u8, key: saved_tool_names.Key, list: *const mcp.tools.List) !void {
+        var scratch: std.heap.ArenaAllocator = .init(r.gpa);
+        defer scratch.deinit();
+        const a = scratch.allocator();
+        var names: std.ArrayList([]const u8) = .empty;
+        var reading: std.heap.ArenaAllocator = .init(r.gpa);
+        defer reading.deinit();
+        for (0..list.len()) |k| {
+            const tool = list.get(k);
+            _ = reading.reset(.retain_capacity);
+            switch (try dropped_tools.read(reading.allocator(), tool.raw)) {
+                .tool => try names.append(a, tool.name),
+                .left_out => {},
+            }
+        }
+        try saved_tool_names.write(r.gpa, dir, key, names.items);
     }
 
     /// Takes the queued requests and handles them; true once stopping.
@@ -1751,13 +1947,44 @@ pub const Runtime = struct {
                 };
                 r.finish(req, .ok);
             },
+            .known_tools => |name| {
+                const i = r.serverIndex(name) orelse return r.finish(req, .{ .known = .none });
+                if (r.resolved.servers[i].held != null) return r.finish(req, .{ .known = .none });
+                // A sign-out or a lost login keeps the list it read, as the
+                // status keeps its count but says `needs login` instead.
+                if (r.flags[i].needs_login) return r.finish(req, .{ .known = .needs_login });
+                const status = r.statusOf(i) orelse return r.finish(req, .{ .known = .none });
+                if (!status.tools_known) return r.finish(req, .{ .known = .none });
+                r.finish(req, .{ .known = .{ .names = try r.copyToolNames(req.alloc, name) } });
+            },
             .need => |name| {
                 if (r.engineServer(name) != null) r.needToolsOf(name) catch |err| {
                     debug_trace.logf("mcp", "MCP tool list not started server={s} err={s}", .{ name, @errorName(err) });
                 };
                 r.finish(req, .ok);
             },
-            .reload => |c| r.finish(req, .{ .reloaded = try r.applyReload(c.configs, c.inherited, c.mod_pins, c.mods_root) }),
+            .need_unlisted => {
+                // Each start goes through the queue as its own `.need`, so it waits, as one does, while the process a
+                // reload dropped under the server's name still stops, and a server never runs twice
+                // (`tests/tla/mcp_host/HostLifecycle.tla` `OneProcessPerServer`).
+                for (r.resolved.servers, 0..) |s, i| {
+                    if (s.held != null or r.namesHeld(i)) continue;
+                    r.prepare(s.name) catch |err| {
+                        debug_trace.logf("mcp", "MCP tool list not started server={s} err={s}", .{ s.name, @errorName(err) });
+                    };
+                }
+                r.finish(req, .ok);
+            },
+            .check_commands => {
+                r.commands_checked = true;
+                r.checkCommandsNow();
+                r.finish(req, .ok);
+            },
+            .reload => |c| {
+                const reloaded = try r.applyReload(c.configs, c.inherited, c.mod_pins, c.mods_root);
+                if (r.commands_checked) r.checkCommandsNow();
+                r.finish(req, .{ .reloaded = reloaded });
+            },
             .call => |c| {
                 const i = r.serverIndex(c.server) orelse return r.finish(req, .{ .call = .unknown_server });
                 if (r.resolved.servers[i].held != null) return r.finish(req, .{ .failed = error.Held });
@@ -1884,6 +2111,9 @@ pub const Runtime = struct {
                 const i = r.engineServer(name) orelse return r.finish(req, .{ .failed = error.UnknownServer });
                 const s = r.resolved.servers[i];
                 if (s.transport != .http) return r.finish(req, .{ .failed = error.NotHttp });
+                // The names its tools had for this login go with it, so the next login, maybe of another account,
+                // shows none of them before its own list comes.
+                r.forgetToolNames(i);
                 // The saved login is the one every other fx uses, and another fx
                 // may have saved it after this one took its own: it's revoked
                 // too, or it would stay valid at the server
@@ -2731,7 +2961,7 @@ pub const Runtime = struct {
                 debug_trace.logf("mcp", "MCP credential not saved server={s} err={s}", .{ s.name, @errorName(err) });
                 if (r.flags[i].not_saved) return;
                 r.flags[i].not_saved = true;
-                var buf: [320]u8 = undefined;
+                var buf: [credentials.refusal_text_bytes]u8 = undefined;
                 r.signInEnded(.{ .not_saved = .{ .server = s.name, .reason = r.ensureCredentialStore().writeFailure(&buf, err) } }, .{ .host = .store_write_failed });
             }
         } else {
@@ -3169,6 +3399,9 @@ pub const Runtime = struct {
             }
             const st = r.statusOf(i) orelse continue;
             o.state = State.ofPhase(st.phase);
+            // Once a start was seen, its own outcome says whether the command runs.
+            if (st.phase != .idle) r.flags[i].command_missing = false;
+            o.command_missing = r.flags[i].command_missing;
             o.keeps_failing = noteKeepsFailing(&r.flags[i].attempts, st.phase);
             o.version = if (st.version) |v| try a.dupe(u8, v) else null;
             o.tools = st.tools;
@@ -3344,6 +3577,7 @@ pub const Runtime = struct {
     // these and is sent there instead.
 
     fn needToolsOf(r: *Runtime, name: []const u8) (engine.Error || shared_servers.Error)!void {
+        r.takeLoginBeforeFirstStart(name);
         if (r.shared) |*s| if (s.has(name)) {
             s.needTools(name) catch |err| {
                 if (err != error.SharingUnavailable) return err;
@@ -3353,6 +3587,20 @@ pub const Runtime = struct {
             return;
         };
         return r.engine.needTools(name);
+    }
+
+    /// Before server `name` first starts, it takes the newest saved login: the logins fx read when it started may be
+    /// older, since a server now starts when something first needs it, which can be long after the launch, and
+    /// another fx may have signed in meanwhile (`pickUpLogin`). A server that started before has its own login.
+    fn takeLoginBeforeFirstStart(r: *Runtime, name: []const u8) void {
+        const i = r.serverIndex(name) orelse return;
+        const attempts = r.flags[i].attempts;
+        if (attempts.failed or attempts.ready) return;
+        const st = r.statusOf(i) orelse return;
+        if (st.phase != .idle or st.tools_known) return;
+        _ = r.pickUpLogin(i) catch |err| {
+            debug_trace.logf("mcp", "MCP saved login not read before the first start server={s} err={s}", .{ name, @errorName(err) });
+        };
     }
 
     /// What the host's reading makes of server `name`'s list now, read again only when the list changed: the tools it
@@ -3378,6 +3626,7 @@ pub const Runtime = struct {
     }
 
     fn callOnServer(r: *Runtime, name: []const u8, tool: []const u8, arguments: ?[]const u8) (engine.Error || shared_servers.Error)!engine.Handle {
+        r.takeLoginBeforeFirstStart(name);
         if (r.shared) |*s| if (s.has(name)) {
             const handle_ = s.call(name, tool, arguments) catch |err| {
                 if (err != error.SharingUnavailable) return err;
@@ -3517,7 +3766,7 @@ pub const Runtime = struct {
             .store => |s| s,
             .detect => return null,
         };
-        var buffer: [256]u8 = undefined;
+        var buffer: [credentials.refusal_text_bytes]u8 = undefined;
         return try alloc.dupe(u8, store.readFailure(&buffer, err));
     }
 
@@ -3550,6 +3799,22 @@ pub const Runtime = struct {
             .missing_env => fmt_rt.allocPrint(alloc, "{s} is not set", .{s.missing orelse "a variable"}),
             .invalid_env => fmt_rt.allocPrint(alloc, "{s} holds a line break or another character a header can't carry", .{s.missing orelse "a variable"}),
         };
+    }
+
+    /// The names of the tools `copyTools` would copy, without their
+    /// definitions, into `alloc`. `copyTools` traces the ones left out.
+    fn copyToolNames(r: *Runtime, alloc: Allocator, name: []const u8) Allocator.Error![]const []const u8 {
+        const list = r.toolListOf(name) catch return &.{};
+        var out: std.ArrayList([]const u8) = .empty;
+        var scratch: std.heap.ArenaAllocator = .init(r.gpa);
+        defer scratch.deinit();
+        for (0..list.len()) |k| {
+            const tool = list.get(k);
+            _ = scratch.reset(.retain_capacity);
+            if (try dropped_tools.read(scratch.allocator(), tool.raw) == .left_out) continue;
+            try out.append(alloc, try alloc.dupe(u8, tool.name));
+        }
+        return out.items;
     }
 
     /// The tools of server `name`'s list that the host keeps (`dropped_tools.read`), each copied into `alloc`. One it
@@ -4742,8 +5007,16 @@ test "tools and calls go through the owner thread, from several threads at once"
     };
     var ok: std.atomic.Value(u32) = .init(0);
     var threads: [4]std.Thread = undefined;
-    for (&threads) |*t| t.* = try std.Thread.spawn(.{}, Caller.run, .{ &r, &ok });
-    for (threads) |t| t.join();
+    {
+        // Joins every started thread, a failed spawn included, before the
+        // runtime they call goes away.
+        var started: usize = 0;
+        defer for (threads[0..started]) |t| t.join();
+        for (&threads) |*t| {
+            t.* = try std.Thread.spawn(.{}, Caller.run, .{ &r, &ok });
+            started += 1;
+        }
+    }
     try testing.expectEqual(@as(u32, 4), ok.load(.acquire));
 }
 
@@ -5129,6 +5402,166 @@ test "a call cancelled before it is queued never reaches its server, and ends ca
     try testing.expectEqual(@as(usize, 0), f.slowCalls());
 }
 
+// From the review of #5644: `fx mcp show` and `fx mcp add` ask for a list
+// with the host's closing flag or the terminal's hang-up, past the catalog.
+test "a tools wait cancelled before it is queued starts no server and ends cancelled" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const configs = [_]mcp_contract.McpServerConfig{
+        .{ .name = "fake", .command = f.server },
+        .{ .name = "other", .command = f.server },
+    };
+    var r: Runtime = undefined;
+    try r.start(testing.allocator, testing.io, &configs, &f.inherited, f.options());
+    defer r.deinit();
+
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var cancel: std.atomic.Value(bool) = .init(true);
+    try testing.expectError(error.Cancelled, r.tools(a, "fake", &cancel));
+    // The owner takes its requests in turn, so once a later one is answered,
+    // a start asked for before it shows in the statuses.
+    _ = try r.tools(a, "other", null);
+    var seen: usize = 0;
+    for (try r.statusesNow(a)) |status| {
+        if (!std.mem.eql(u8, status.name, "fake")) continue;
+        seen += 1;
+        try testing.expectEqual(State.idle, status.state);
+    }
+    try testing.expectEqual(@as(usize, 1), seen);
+}
+
+test "the command check names each stdio server whose program fx cannot find, and starts none" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const configs = [_]mcp_contract.McpServerConfig{
+        .{ .name = "fake", .command = f.server },
+        .{ .name = "gone", .command = "/no/such/folder/fx-mcp-server" },
+        .{ .name = "bare", .command = "fx-no-such-mcp-program" },
+    };
+    var r: Runtime = undefined;
+    try r.start(testing.allocator, testing.io, &configs, &f.inherited, f.options());
+    defer r.deinit();
+
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try r.checkCommands();
+    // The owner takes its requests in turn and publishes before it answers one, so once a later one is answered,
+    // the check's result shows in the statuses.
+    _ = try r.knownTools(a, "fake");
+    for (try r.statusesNow(a)) |status| {
+        errdefer std.debug.print("server={s}\n", .{status.name});
+        try testing.expectEqual(State.idle, status.state);
+        try testing.expectEqual(!std.mem.eql(u8, status.name, "fake"), status.command_missing);
+    }
+    // A start that fails says so in its own words, which take the place of the check's.
+    switch (try r.tools(a, "gone", null)) {
+        .failed => {},
+        else => return error.TestUnexpectedResult,
+    }
+    for (try r.statusesNow(a)) |status| {
+        if (!std.mem.eql(u8, status.name, "gone")) continue;
+        try testing.expect(status.state != .idle);
+        try testing.expect(!status.command_missing);
+    }
+}
+
+/// Whether the status of server `name` in `statuses` says its command is missing.
+fn commandMissingOf(statuses: []const Status, name: []const u8) !bool {
+    for (statuses) |status| if (std.mem.eql(u8, status.name, name)) return status.command_missing;
+    return error.TestUnexpectedResult;
+}
+
+test "a reload checks the commands of the config it takes once the command check ran, and not before" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const before = [_]mcp_contract.McpServerConfig{.{ .name = "fake", .command = f.server }};
+    const after = [_]mcp_contract.McpServerConfig{
+        .{ .name = "fake", .command = f.server },
+        .{ .name = "gone", .command = "/no/such/folder/fx-mcp-server" },
+    };
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    {
+        // Before the first frame asked for the check, a reload reads no command.
+        var r: Runtime = undefined;
+        try r.start(testing.allocator, testing.io, &before, &f.inherited, f.options());
+        defer r.deinit();
+        _ = try r.reload(&after, &f.inherited);
+        try testing.expect(!try commandMissingOf(try r.statusesNow(a), "gone"));
+    }
+    var r: Runtime = undefined;
+    try r.start(testing.allocator, testing.io, &before, &f.inherited, f.options());
+    defer r.deinit();
+    try r.checkCommands();
+    _ = try r.reload(&after, &f.inherited);
+    const statuses = try r.statusesNow(a);
+    try testing.expect(try commandMissingOf(statuses, "gone"));
+    try testing.expect(!try commandMissingOf(statuses, "fake"));
+    for (statuses) |status| try testing.expectEqual(State.idle, status.state);
+}
+
+test "the command check reads a shared server's command from the config it registered with the owner" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const home = try sharedHome("cmdchk");
+    defer freeSharedHome(home);
+    var stop = std.atomic.Value(bool).init(false);
+    const served = try std.Thread.spawn(.{}, serveOwner, .{ testing.io, testing.allocator, home, &stop });
+    defer {
+        stop.store(true, .release);
+        served.join();
+    }
+    try waitForOwner(home);
+
+    const configs = [_]mcp_contract.McpServerConfig{
+        .{ .name = "fake", .command = f.server },
+        .{ .name = "gone", .command = "/no/such/folder/fx-mcp-server" },
+    };
+    var options = f.options();
+    options.share = .{ .fx_home = home, .spawn_owner = false };
+    var r: Runtime = undefined;
+    try r.start(testing.allocator, testing.io, &configs, &f.inherited, options);
+    defer r.deinit();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    try testing.expect(r.shared != null);
+    try r.checkCommands();
+    // The owner publishes before it answers a later request.
+    _ = try r.knownTools(a, "fake");
+    const statuses = try r.statusesNow(a);
+    for (statuses) |status| try testing.expect(status.share_key != null);
+    try testing.expect(try commandMissingOf(statuses, "gone"));
+    try testing.expect(!try commandMissingOf(statuses, "fake"));
+}
+
+// From the review of #6294: the sign-in job passes its cancel so a login
+// cancelled at exit never opens a listener or a browser.
+test "a login cancelled before it is queued never reaches the owner and ends cancelled" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const configs = [_]mcp_contract.McpServerConfig{.{ .name = "fake", .command = f.server }};
+    var r: Runtime = undefined;
+    try r.start(testing.allocator, testing.io, &configs, &f.inherited, f.options());
+    defer r.deinit();
+
+    // The owner's first step for a login refuses a stdio server with
+    // `error.NotHttp`, so `error.Cancelled` shows the owner never took it.
+    var cancel: std.atomic.Value(bool) = .init(true);
+    try testing.expectError(error.Cancelled, r.login("fake", false, &cancel));
+    try testing.expectError(error.NotHttp, r.login("fake", false, null));
+}
+
 test "retiredGoneWithin is true when no runtime is counted, and false at its limit while one still is" {
     // An earlier test's host may still be ending: wait for it, within a limit.
     try testing.expect(retiredGoneWithin(30_000));
@@ -5370,6 +5803,50 @@ test "running refuses a pid that names no one process before it probes" {
     try testing.expectError(error.NotOneProcess, running(1));
     try testing.expectError(error.NotOneProcess, running(0));
     try testing.expectError(error.NotOneProcess, running(-1));
+}
+
+test "knownTools names only a list fx already holds, and never starts the server" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const configs = [_]mcp_contract.McpServerConfig{.{ .name = "fake", .command = f.server }};
+    var r: Runtime = undefined;
+    try r.start(testing.allocator, testing.io, &configs, &f.inherited, f.options());
+    defer r.deinit();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    try testing.expect(try r.knownTools(a, "fake") == .none);
+    try testing.expect(try r.knownTools(a, "nobody") == .none);
+    // Asking for the known list started nothing.
+    try testing.expect((try r.statuses(a))[0].state != .ready);
+
+    const listed = (try r.tools(a, "fake", null)).tools;
+    const known = (try r.knownTools(a, "fake")).names;
+    try testing.expectEqual(listed.len, known.len);
+    try testing.expectEqualStrings(listed[0].name, known[0]);
+}
+
+test "knownTools names no tools of a server that needs a login, whatever list an earlier login left" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const configs = [_]mcp_contract.McpServerConfig{.{ .name = "fake", .command = f.server }};
+    var r: Runtime = undefined;
+    try r.start(testing.allocator, testing.io, &configs, &f.inherited, f.options());
+    defer r.deinit();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    _ = (try r.tools(a, "fake", null)).tools;
+    try testing.expect((try r.statuses(a))[0].tools_known);
+    // A sign-out or a lost login sets the flag and keeps the list it read before
+    // (`Runtime.signOutAfterLoginGone`); the owner reads it at the next request.
+    r.flags[0].needs_login = true;
+    try testing.expect((try r.statuses(a))[0].tools_known);
+    try testing.expect(try r.knownTools(a, "fake") == .needs_login);
 }
 
 test "an idle server stops, keeps saying its tool count, a tool list comes from the kept list, and the next call starts it again" {
@@ -6072,18 +6549,6 @@ fn awaitDroppedCallback(fail_index: usize, stopping: bool) ![]u8 {
     defer testing.allocator.free(trace_path);
     defer debug_trace.resetForTest();
 
-    var listener = try loopback.Listener.open(testing.io, null);
-    defer listener.close(testing.io);
-    listener.expect(testing.io, "https://as.example/authorize?response_type=code&client_id=c&state=s1");
-    // The browser's return waits in the listener's backlog until `awaitBrowser` accepts it.
-    const address = try std.Io.net.IpAddress.parseIp4("127.0.0.1", listener.port);
-    const stream = try address.connect(testing.io, .{ .mode = .stream });
-    defer stream.close(testing.io);
-    var out: [256]u8 = undefined;
-    var writer = stream.writer(testing.io, &out);
-    try writer.interface.print("GET /callback?code={s}&state=s1 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n", .{callback_code});
-    try writer.interface.flush();
-
     var failing: testing.FailingAllocator = .init(testing_allocator.no_resize, .{ .fail_index = fail_index });
     var r: Runtime = undefined;
     r.gpa = failing.allocator();
@@ -6092,11 +6557,23 @@ fn awaitDroppedCallback(fail_index: usize, stopping: bool) ![]u8 {
     r.stopping = stopping;
     r.queue = .empty;
     defer r.queue.deinit(r.gpa);
-    var login: Login = .{ .runtime = &r, .server = 0, .name = "fake", .listener = listener, .deadline_ms = 0, .open_browser = false };
+    // The login owns the listener, which `awaitBrowser` closes once it takes the return.
+    var login: Login = .{ .runtime = &r, .server = 0, .name = "fake", .listener = try loopback.Listener.open(testing.io, null), .deadline_ms = 0, .open_browser = false };
+    defer login.listener.close(testing.io);
+    login.listener.expect(testing.io, "https://as.example/authorize?response_type=code&client_id=c&state=s1");
+    // The browser's return waits in the listener's backlog until `awaitBrowser` accepts it.
+    const address = try std.Io.net.IpAddress.parseIp4("127.0.0.1", login.listener.port);
+    const stream = try address.connect(testing.io, .{ .mode = .stream });
+    defer stream.close(testing.io);
+    var out: [256]u8 = undefined;
+    var writer = stream.writer(testing.io, &out);
+    try writer.interface.print("GET /callback?code={s}&state=s1 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n", .{callback_code});
+    try writer.interface.flush();
+
     try Runtime.awaitBrowser(&login);
     try testing.expectEqual(@as(usize, 0), r.queue.items.len);
 
-    const url = try testing.allocator.print("http://127.0.0.1:{d}/callback?code={s}&state=s1", .{ listener.port, callback_code });
+    const url = try testing.allocator.print("http://127.0.0.1:{d}/callback?code={s}&state=s1", .{ login.listener.port, callback_code });
     defer testing.allocator.free(url);
     const trace = try readTrace(trace_path);
     errdefer testing.allocator.free(trace);
@@ -6604,6 +7081,25 @@ test "held servers say why, and unknown names and stdio logins are refused" {
     try testing.expectError(error.Held, r.call(a, "off", "echo", null, null, null));
     try testing.expectError(error.NotHttp, r.login("fake", false, null));
     try testing.expectError(error.UnknownServer, r.logout("nope", .hold, null));
+}
+
+test "a sign-out removes the tool names fx kept for the server, so the next login shows none of them" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const dir = try std.Io.Dir.path.join(testing.allocator, &.{ f.home, "mcp-tools" });
+    defer testing.allocator.free(dir);
+    var options = f.options();
+    options.tool_names_dir = dir;
+    const configs = [_]mcp_contract.McpServerConfig{.{ .name = "web", .transport = .http, .url = "http://127.0.0.1:1/mcp" }};
+    var r: Runtime = undefined;
+    try r.start(testing.allocator, testing.io, &configs, &f.inherited, options);
+    defer r.deinit();
+    const key = r.servers()[0].list_key.?;
+    try saved_tool_names.write(testing.allocator, dir, key, &.{"search"});
+
+    _ = try r.logout("web", .hold, null);
+    try testing.expect((try saved_tool_names.read(testing.allocator, dir, key)) == null);
 }
 
 /// The record of the sign-outs kept under `home` by a file store, or null

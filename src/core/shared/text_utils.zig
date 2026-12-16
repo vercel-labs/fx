@@ -100,6 +100,55 @@ pub fn utf8PrefixByBytes(text: []const u8, max_bytes: usize) []const u8 {
     return text[0..utf8BackwardBoundary(text, max_bytes)];
 }
 
+const cut_mark = "...";
+
+/// `text` cut to fit `buf`, with a "..." mark where it was cut. The cut falls
+/// on a whole character and never inside a link: a word that holds "://"
+/// stays whole or is left out, because a cut link opens the wrong page.
+/// Returns `text` itself when it fits, else a slice of `buf`.
+pub fn cutOutsideLinks(buf: []u8, text: []const u8) []const u8 {
+    if (text.len <= buf.len) return text;
+    if (buf.len < cut_mark.len) return buf[0..0];
+    const kept = std.mem.trimEnd(u8, prefixOutsideLinks(text, buf.len - cut_mark.len), " \t\r\n");
+    @memcpy(buf[0..kept.len], kept);
+    @memcpy(buf[kept.len..][0..cut_mark.len], cut_mark);
+    return buf[0 .. kept.len + cut_mark.len];
+}
+
+/// The longest start of `text` within `max_bytes` that ends on a whole
+/// character and outside every word that holds "://".
+fn prefixOutsideLinks(text: []const u8, max_bytes: usize) []const u8 {
+    const prefix = utf8PrefixByBytes(text, max_bytes);
+    if (prefix.len == text.len) return prefix;
+    const spaces = " \t\r\n";
+    const word_start = if (std.mem.findLastAny(u8, prefix, spaces)) |space| space + 1 else 0;
+    const word_end = std.mem.findAnyPos(u8, text, prefix.len, spaces) orelse text.len;
+    const ends_between_words = word_start == prefix.len or word_end == prefix.len;
+    if (ends_between_words or std.mem.find(u8, text[word_start..word_end], "://") == null) return prefix;
+    return prefix[0..word_start];
+}
+
+test "a cut never falls inside a link" {
+    const link = "https://platform.openai.com/settings/organization/status-and-access";
+    const text = "apply for Daybreak access via " ++ link ++ " before retrying.";
+    var whole: [text.len]u8 = undefined;
+    try std.testing.expectEqualStrings(text, cutOutsideLinks(&whole, text));
+    var buf: [64]u8 = undefined;
+    // The cut would fall in the link, so the link is left out.
+    try std.testing.expectEqualStrings("apply for Daybreak access via...", cutOutsideLinks(&buf, text));
+    // A cut just after the link keeps it whole.
+    var after: ["apply for Daybreak access via ".len + link.len + "...".len]u8 = undefined;
+    try std.testing.expectEqualStrings("apply for Daybreak access via " ++ link ++ "...", cutOutsideLinks(&after, text));
+    // A cut inside a plain word stays where it is, on a whole character.
+    var plain: [10]u8 = undefined;
+    try std.testing.expectEqualStrings("é é...", cutOutsideLinks(&plain, "é é é é é é"));
+    try std.testing.expectEqualStrings("abcdefg...", cutOutsideLinks(&plain, "abcdefghijklmnop"));
+    // A link that fills the start leaves only the mark.
+    try std.testing.expectEqualStrings("...", cutOutsideLinks(&plain, link));
+    var tiny: [2]u8 = undefined;
+    try std.testing.expectEqualStrings("", cutOutsideLinks(&tiny, text));
+}
+
 pub fn normalizeLineEndingsInPlace(bytes: []u8) []u8 {
     var read: usize = 0;
     var write: usize = 0;
@@ -875,21 +924,40 @@ pub fn terminalSafeVisibleWidth(raw: []const u8) usize {
     return width;
 }
 
+/// `text` when it fits in `max_len` columns. Otherwise the characters that
+/// fit in `max_len - 3` columns and "...", written to `buf`. When those
+/// characters and "..." are longer than `buf`, as wide characters can be,
+/// whole characters come off the end until they fit, so the label never
+/// ends inside a character and keeps its "...". A `max_len` too small for
+/// "..." returns a prefix of `text`.
 pub fn clippedLabel(buf: []u8, text: []const u8, max_len: usize) []const u8 {
     if (buf.len == 0 or max_len == 0) return "";
     if (display_width.visibleWidth(text) <= max_len) return text;
 
     const keep_limit = if (max_len > 3) max_len - 3 else 0;
     const prefix = display_width.prefixByWidth(text, keep_limit);
-    const keep = @min(prefix.len, buf.len);
-    if (keep == 0) return display_width.prefixByWidth(text, max_len);
+    if (prefix.len == 0) return display_width.prefixByWidth(text, max_len);
 
+    const keep = wholeCharactersLen(prefix, if (buf.len > 3) buf.len - 3 else buf.len);
     @memcpy(buf[0..keep], prefix[0..keep]);
     if (keep + 3 <= buf.len) {
         @memcpy(buf[keep .. keep + 3], "...");
         return buf[0 .. keep + 3];
     }
     return buf[0..keep];
+}
+
+/// The bytes of the whole characters at the start of `text` that fit in
+/// `max_bytes`: each is a display unit, such as an emoji sequence, with the
+/// zero-width marks after it, so a cut never splits one or leaves a mark off.
+fn wholeCharactersLen(text: []const u8, max_bytes: usize) usize {
+    var end: usize = 0;
+    while (end < text.len) {
+        const next = display_width.zeroWidthMarksEnd(text, end + display_width.displayUnitAt(text, end).byte_len);
+        if (next > max_bytes) break;
+        end = next;
+    }
+    return end;
 }
 
 pub fn sanitizeModelText(arena: std.mem.Allocator, text: []const u8) ![]const u8 {
@@ -950,9 +1018,10 @@ pub fn secretValueCovers(text: []const u8, index: usize) bool {
 /// The text that replaces each secret span in masked output.
 const redaction_marker = "[redacted]";
 
-/// `maskSecrets` for the crash handler. It writes the masked `text` into `out`
-/// and returns the part that was written. It allocates nothing, takes no lock,
-/// and logs nothing, so the crash handler may call it.
+/// `maskSecrets` for fixed buffers, as `maskSecretsCutShortInto` uses it. It
+/// writes the masked `text` into `out` and returns the part that was written.
+/// It allocates nothing, takes no lock, and logs nothing, so the crash handler
+/// may call it.
 ///
 /// The result is always a prefix of what `maskSecrets` returns. A marker is
 /// written whole or not at all, so none is cut, and no secret byte is written.
@@ -960,12 +1029,55 @@ const redaction_marker = "[redacted]";
 /// in `out` could never be written, so it is not searched for. `findSecretSpan`
 /// still reads all of `text`, so a secret that starts inside `out` and runs past
 /// its end is matched whole.
-pub fn maskSecretsInto(out: []u8, text: []const u8) []const u8 {
+fn maskSecretsInto(out: []u8, text: []const u8) []const u8 {
     return maskSecretsIntoScan(out, text).masked;
 }
 
-/// What `maskSecretsIntoScan` wrote, and how far its span search read in `text`.
-const IntoScan = struct { masked: []const u8, searched_to: usize };
+/// The end of what `maskSecrets` returns for `text[from..]`, read with
+/// the words before `from` for context: the last `out.len` bytes, or all of
+/// it when it is shorter. A secret that starts before `from` and runs past
+/// it is left out whole. Unlike `maskSecretsInto`, it reads all of `text`,
+/// so a caller bounds `text` for a bounded cost. A result as long as `out`
+/// may start inside a marker or a UTF-8 sequence, and it holds no secret
+/// byte. It allocates nothing, takes no lock, and logs nothing.
+fn maskSecretsTailInto(out: []u8, text: []const u8, from: usize) []const u8 {
+    var tail: TailKeeper = .{ .out = out };
+    var spans: SecretSpans = .{ .text = text };
+    var written: usize = 0;
+    while (spans.next()) |span| {
+        if (span.prefix_end >= from) {
+            tail.write(text[@max(written, from)..span.prefix_end]);
+            tail.write(redaction_marker);
+        }
+        written = span.prefix_end + span.value_len;
+    }
+    tail.write(text[@min(@max(written, from), text.len)..]);
+    return tail.finish();
+}
+
+/// Keeps the last `out.len` bytes written to it, in a ring.
+const TailKeeper = struct {
+    out: []u8,
+    total: usize = 0,
+
+    fn write(self: *TailKeeper, bytes: []const u8) void {
+        if (self.out.len > 0) {
+            const skipped = bytes.len -| self.out.len;
+            for (bytes[skipped..], self.total + skipped..) |byte, at| self.out[at % self.out.len] = byte;
+        }
+        self.total += bytes.len;
+    }
+
+    fn finish(self: *TailKeeper) []const u8 {
+        if (self.total <= self.out.len) return self.out[0..self.total];
+        if (self.out.len > 0) std.mem.rotate(u8, self.out, self.total % self.out.len);
+        return self.out;
+    }
+};
+
+/// What `maskSecretsIntoScan` wrote, how far its span search read in `text`,
+/// and whether what it wrote is all of what `maskSecrets` returns.
+const IntoScan = struct { masked: []const u8, searched_to: usize, whole: bool = false };
 
 /// `maskSecretsInto`, which also reports how far the span search read. A test
 /// uses `searched_to` to pin the bound: the search never reads past the room
@@ -977,8 +1089,8 @@ fn maskSecretsIntoScan(out: []u8, text: []const u8) IntoScan {
     while (out.len > used) {
         const limit = written + (out.len - used);
         const span = spans.nextBefore(limit) orelse {
-            _ = copyPrefixInto(out, &used, text[written..]);
-            break;
+            const whole = copyPrefixInto(out, &used, text[written..]);
+            return .{ .masked = out[0..used], .searched_to = spans.at, .whole = whole };
         };
         if (!copyPrefixInto(out, &used, text[written..span.prefix_end])) break;
         if (out.len - used < redaction_marker.len) break;
@@ -1137,6 +1249,41 @@ test "maskSecretsInto output is a prefix of maskSecrets with no secret body at e
     }
 }
 
+test "maskSecretsTailInto keeps the end of the masked text at every buffer size" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    var buf: [256]u8 = undefined;
+    const texts = [_][]const u8{
+        "token=1 token=1 token=1 done",
+        "mysql -p1 -p1 -p1 done",
+        "no secret at all",
+        "OPENAI_API_KEY=sk-proj-abcdefghijklmnopqrstuvwxyz0123456789ABCD done",
+        "export GITHUB_TOKEN=ghp_abcdefghijklmnopqrstuvwxyz0123456789\n\u{1F600} end",
+        "",
+    };
+    for (texts) |text| {
+        const want = try maskSecrets(arena_state.allocator(), text);
+        for (0..buf.len + 1) |size| {
+            const got = maskSecretsTailInto(buf[0..size], text, 0);
+            try std.testing.expectEqualStrings(want[want.len -| size..], got);
+        }
+    }
+}
+
+test "maskSecretsTailInto reads the words before its start, and leaves out a secret the start splits" {
+    var buf: [64]u8 = undefined;
+    const mysql = "mysql -p1 -p2 done";
+    const from = std.mem.find(u8, mysql, " -p2").?;
+    try std.testing.expectEqualStrings(" -p[redacted] done", maskSecretsTailInto(&buf, mysql, from));
+    const assignment = "token=abcdef0123456789 rest";
+    const value_start = std.mem.find(u8, assignment, "=").? + 1;
+    try std.testing.expectEqualStrings("[redacted] rest", maskSecretsTailInto(&buf, assignment, value_start));
+    for (value_start + 1..std.mem.find(u8, assignment, " ").?) |inside| {
+        try std.testing.expectEqualStrings(" rest", maskSecretsTailInto(&buf, assignment, inside));
+    }
+    try std.testing.expectEqualStrings("", maskSecretsTailInto(&buf, assignment, assignment.len));
+}
+
 /// Whether `c` can be part of a run of secret bytes. Keys and tokens are
 /// runs of letters, digits, `-`, `_`, and `.`, and an assignment's value
 /// can also hold symbols such as `/`, `+`, and `=`. Whitespace, quotes, and
@@ -1198,7 +1345,7 @@ const SecretSpans = struct {
                 findKnownSecretSpan(self.text, self.at) orelse
                 if (insideWord(self.text, self.at)) null else if (reader.ruleAt()) |rule| matchesPasswordOrCookie(rule) else null;
             if (span) |whole| {
-                const covered = if (whole.structured) coverSecrets(reader.seg, whole) else whole;
+                const covered = coverSecrets(reader.seg, whole);
                 if (reader.inJsonString(covered)) |kept| {
                     self.at = kept.prefix_end + kept.value_len;
                     self.returned_end = self.at;
@@ -1649,9 +1796,12 @@ const token_prefixes = inline_key_prefixes ++ github_token_prefixes ++ aws_key_p
 
 /// `end`, moved back past the run of secret bytes it splits, if any; in a
 /// run longer than `max_split_secret_run`, only past a key or token that
-/// starts within `secret_prefix_window` bytes of it.
+/// starts within `secret_prefix_window` bytes of it. A `…` at `end` counts
+/// as part of the run: it is a cut marker that `maskSecretsCutShort` needs
+/// to find a key cut short, and the cut drops it.
 fn withoutSplitSecretRun(value: []const u8, end: usize) usize {
-    if (end == 0 or end >= value.len or !inSecretRun(value[end]) or !inSecretRun(value[end - 1])) return end;
+    if (end == 0 or end >= value.len or !inSecretRun(value[end - 1])) return end;
+    if (!inSecretRun(value[end]) and !std.mem.startsWith(u8, value[end..], "\u{2026}")) return end;
     var start = end;
     while (start > 0 and inSecretRun(value[start - 1])) : (start -= 1) {
         if (end - start == max_split_secret_run) break;
@@ -1667,7 +1817,7 @@ fn withoutSplitSecretRun(value: []const u8, end: usize) usize {
 
 /// How far back `secretSafeSuffixStart` walks for a secret the start falls
 /// inside: longer than a private key or a service account's JSON.
-const max_secret_lookback = 16 * 1024;
+pub const max_secret_lookback = 16 * 1024;
 
 /// Where a tail of `value` that would start at `start`, a UTF-8 boundary,
 /// starts instead so it holds no part of a secret the start splits: past the
@@ -1829,12 +1979,13 @@ fn secretEndsLine(line: []const u8, after: []const u8) bool {
     if (run_start >= window_start + secret_prefix_room_bytes) return false;
     // From room for a prefix such as `Bearer ` before the run, through the
     // run up to the window. Inside the run a secret can start only after a
-    // byte that cannot be part of a key's name, such as `?`, `&`, `/`, or `.`:
-    // every match rejects a start right after one that can.
+    // byte that cannot be part of a key's name, such as `?`, `&`, `/`, or `.`,
+    // or after a terminal escape sequence, whose `ESC` is such a byte: every
+    // match rejects a start right after one that can (`insideKeyWord`).
     const walk_end = @min(line.len, if (key_break_in_run) window_start + secret_prefix_room_bytes else run_start + 1);
     var at = run_start -| secret_prefix_room_bytes;
     while (at < walk_end) : (at += 1) {
-        if (at > run_start and isAssignmentKeyChar(line[at - 1])) continue;
+        if (at > run_start and insideKeyWord(line, at)) continue;
         const span = findKnownSecretSpan(line, at) orelse continue;
         if (span.prefix_end + span.value_len == line.len) return true;
     }
@@ -2251,12 +2402,13 @@ fn maskedExtent(line_ends: *RealLineEnds, from: usize, to: usize, closing: ?u8) 
 /// credentials, which end at their `@`, a `Bearer ` token, whose prefix
 /// holds a space, and an assignment whose value is in quotes, which ends at
 /// its own quote. Its key starts where `findSecretSpan` lets one start: not
-/// right after a key's own byte, but right after an escaped break, as
+/// right after a key's own byte (`insideKeyWord`), but right after a terminal
+/// escape sequence, right after an escaped break, as
 /// `secretValueAt` reads one, and after a `"`, whose assignment reads its
 /// value to the next `"`.
 fn mayLeaveValue(text: []const u8, at: usize) bool {
-    if (std.mem.startsWith(u8, text[at..], "https://") or std.mem.startsWith(u8, text[at..], "Bearer ")) return true;
-    if (at > 0 and isAssignmentKeyChar(text[at - 1]) and !afterEscape(text, at)) return false;
+    if (credentialUrlScheme(text, at) != null or std.mem.startsWith(u8, text[at..], "Bearer ")) return true;
+    if (insideKeyWord(text, at) and !afterEscape(text, at)) return false;
     var eq = at;
     while (eq < text.len and isAssignmentKeyChar(text[eq])) eq += 1;
     if (eq == at or eq + 1 >= text.len or text[eq] != '=') return false;
@@ -2304,7 +2456,7 @@ fn secretValueAt(text: []const u8, at: usize, line_end: usize, json: bool) ?Secr
         view_start + found.prefix_end + found.value_len == line_end and found.quote != null
     else
         (line_end > at and (text[line_end - 1] == '\'' or text[line_end - 1] == '"')) or
-            std.mem.startsWith(u8, text[at..], "https://") or
+            credentialUrlScheme(text, at) != null or
             // A `"KEY=` that ends its line: its value starts on the next.
             (at > view_start and text[at - 1] == '"' and text[line_end - 1] == '=');
     if (read_on) {
@@ -2412,7 +2564,8 @@ fn startsOwnSecret(text: []const u8, at: usize) bool {
 /// counted from `at`. The text is read from `at`, so a byte before it, such
 /// as the `n` of an escaped break, does not hide the secret. Inside the run a
 /// secret starts only after a byte that cannot be part of a key's name, such
-/// as the `.` of `CFG.API_KEY=` or the `:` of `Authorization:Bearer`.
+/// as the `.` of `CFG.API_KEY=` or the `:` of `Authorization:Bearer`, or after
+/// a terminal escape sequence (`insideKeyWord`).
 /// `max_cut_short_secret_len` starts cover any real name's prefix, so a long
 /// run costs no more than a short one.
 fn lineSecretSpan(text: []const u8, at: usize, end: usize, starts: usize) ?SecretSpan {
@@ -2420,7 +2573,7 @@ fn lineSecretSpan(text: []const u8, at: usize, end: usize, starts: usize) ?Secre
     const last_start = @min(line.len, starts);
     var start: usize = 0;
     while (start < last_start and inSecretRun(line[start])) : (start += 1) {
-        if (start > 0 and isAssignmentKeyChar(line[start - 1])) continue;
+        if (insideKeyWord(line, start)) continue;
         if (findSecretSpan(line, start)) |span| return span;
     }
     return null;
@@ -2503,6 +2656,26 @@ test "a secret whose key starts inside the first run of the next line stays mask
     try std.testing.expectEqual(cfg_line.ptr, (try joinLinesInsideSecrets(arena, cfg_line)).ptr);
     const bearer_line = "API_KEY=FIRSTSECRET12345\nAuthorization:Bearer LEAKB4TAUTHBEARER44444";
     try std.testing.expectEqual(bearer_line.ptr, (try joinLinesInsideSecrets(arena, bearer_line)).ptr);
+}
+
+test "a key right after a terminal escape sequence in a line's first run is a key of its own across a break" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const head = "sk-ant-api03-" ++ repeat("A", 40);
+    // `ESC 7` ends at `7`, so the token after it starts a key, and the break
+    // before its line stays, as it does before a key with no escape.
+    const styled_line = head ++ "\n\x1b7ghp_" ++ repeat("B", 36) ++ " thanks";
+    try std.testing.expectEqual(styled_line.ptr, (try joinLinesInsideSecrets(arena, styled_line)).ptr);
+    // A long token after the escape that ends its line, and starts before
+    // the window of the line's end that is read first, still ends the line.
+    const long_line = "key \x1b7sk-ant-api03-" ++ repeat("A", 1100);
+    try std.testing.expectEqualStrings(long_line ++ "BBBB thanks", try joinLinesInsideSecrets(arena, long_line ++ "\nBBBB thanks"));
+    // Inside another assignment's value, a styled assignment can start, and
+    // its quoted value can read past that value's end, as one with no escape
+    // can; a key that starts inside a word cannot.
+    try std.testing.expect(mayLeaveValue("x\x1b7passwd='a b'", 3));
+    try std.testing.expect(!mayLeaveValue("xXpasswd='a b'", 2));
 }
 
 test "a quoted value or a URL's credentials stay whole across an escaped break" {
@@ -2850,33 +3023,108 @@ pub fn maskSecretsCutShortCollect(arena: std.mem.Allocator, text: []const u8, va
 }
 
 /// The cut-marker pass of `maskSecretsCutShort`, over text that `maskSecrets`
-/// has already masked. It is kept apart so the collecting entry point shares it.
+/// has already masked. It is kept apart so the collecting entry point shares
+/// it. Returns `masked` when nothing is masked; otherwise the result is
+/// allocated in `arena`.
 fn maskCutShortMarkers(arena: std.mem.Allocator, masked: []const u8) std.mem.Allocator.Error![]const u8 {
+    var spans: CutShortSpans = .{ .text = masked };
     var out: std.ArrayList(u8) = .empty;
     var copied: usize = 0;
     var changed = false;
-    var last_marker_end: usize = 0;
-    var i: usize = 0;
-    while (i < masked.len) {
-        const marker_len: usize = if (std.mem.startsWith(u8, masked[i..], "...") or std.mem.startsWith(u8, masked[i..], "\u{2026}")) 3 else 0;
-        if (marker_len == 0) {
-            i += 1;
-            continue;
-        }
-        if (cutShortSecretStart(masked, @max(@max(copied, last_marker_end), i -| max_cut_short_secret_len), i)) |start| {
-            try out.appendSlice(arena, masked[copied..start]);
-            try out.appendSlice(arena, "[redacted]");
-            copied = i;
-            changed = true;
-        }
-        i += marker_len;
-        while (i < masked.len and masked[i] == '.') i += 1;
-        last_marker_end = i;
+    while (spans.next()) |span| {
+        try out.appendSlice(arena, masked[copied..span.start]);
+        try out.appendSlice(arena, redaction_marker);
+        copied = span.end;
+        changed = true;
     }
     if (!changed) return masked;
     try out.appendSlice(arena, masked[copied..]);
     return out.items;
 }
+
+/// How many bytes each cut marker takes: `...`, and `…` in UTF-8.
+const cut_marker_bytes = 3;
+
+/// How far past the start of a secret that a cut marker cut short its marker
+/// can end: `CutShortSpans` looks no further back than this from a marker.
+const cut_short_reach_bytes = max_cut_short_secret_len + cut_marker_bytes;
+
+/// `maskSecretsCutShort` for the crash handler and the task board: the start
+/// of what it returns for `text`, at most `len` bytes, in `out`. It allocates
+/// nothing, takes no lock, and logs nothing. A marker is written whole or not
+/// at all, and no byte of a secret it masks is written, also when a cut marker
+/// that ends one lies past the bytes it keeps: it masks `text` with
+/// `cut_short_reach_bytes` bytes more, and of a start that it did not mask
+/// whole it writes only the bytes that it read that far past.
+pub fn maskSecretsCutShortInto(comptime len: usize, out: *[len]u8, text: []const u8) []const u8 {
+    var masked_buf: [len + cut_short_reach_bytes]u8 = undefined;
+    const scan = maskSecretsIntoScan(&masked_buf, text);
+    const readable_end = if (scan.whole) scan.masked.len else scan.masked.len -| cut_short_reach_bytes;
+    var spans: CutShortSpans = .{ .text = scan.masked };
+    var used: usize = 0;
+    var copied: usize = 0;
+    while (spans.next()) |span| {
+        if (span.start >= readable_end) break;
+        if (!copyPrefixInto(out, &used, scan.masked[copied..span.start])) return out[0..used];
+        if (out.len - used < redaction_marker.len) return out[0..used];
+        @memcpy(out[used..][0..redaction_marker.len], redaction_marker);
+        used += redaction_marker.len;
+        copied = span.end;
+    }
+    if (copied < readable_end) _ = copyPrefixInto(out, &used, scan.masked[copied..readable_end]);
+    return out[0..used];
+}
+
+/// `maskSecretsCutShort` for the task board's ends of text: the end of what
+/// it returns for `text[from..]`, read with the words before `from` for
+/// context, as `maskSecretsTailInto` reads them, at most `len` bytes, in
+/// `out`. A result as long as `out` may start inside a marker or a UTF-8
+/// sequence, and it holds no secret byte: when the masked end is longer than
+/// what it holds, a secret cut short may start before what it kept, so a cut
+/// marker that ends one within `cut_short_reach_bytes` bytes of that start
+/// keeps only its `[redacted]`.
+pub fn maskSecretsCutShortTailInto(comptime len: usize, out: *[len]u8, text: []const u8, from: usize) []const u8 {
+    var masked_buf: [len + cut_short_reach_bytes]u8 = undefined;
+    const masked = maskSecretsTailInto(&masked_buf, text, from);
+    const readable_start: usize = if (masked.len < masked_buf.len) 0 else cut_short_reach_bytes;
+    var tail: TailKeeper = .{ .out = out };
+    var spans: CutShortSpans = .{ .text = masked };
+    var copied = readable_start;
+    while (spans.next()) |span| {
+        if (span.end <= copied) continue;
+        if (span.start > copied) tail.write(masked[copied..span.start]);
+        tail.write(redaction_marker);
+        copied = span.end;
+    }
+    tail.write(masked[copied..]);
+    return tail.finish();
+}
+
+/// The spans of masked text that `maskCutShortMarkers` replaces, in order:
+/// each from the start of a secret that a cut marker cut short to the marker.
+const CutShortSpans = struct {
+    text: []const u8,
+    at: usize = 0,
+    last_marker_end: usize = 0,
+
+    fn next(self: *CutShortSpans) ?struct { start: usize, end: usize } {
+        const text = self.text;
+        while (self.at < text.len) {
+            const marker = self.at;
+            if (!std.mem.startsWith(u8, text[marker..], "...") and !std.mem.startsWith(u8, text[marker..], "\u{2026}")) {
+                self.at += 1;
+                continue;
+            }
+            const floor = @max(self.last_marker_end, marker -| max_cut_short_secret_len);
+            const found = cutShortSecretStart(text, floor, marker);
+            self.at = marker + cut_marker_bytes;
+            while (self.at < text.len and text[self.at] == '.') self.at += 1;
+            self.last_marker_end = self.at;
+            if (found) |start| return .{ .start = start, .end = marker };
+        }
+        return null;
+    }
+};
 
 /// Where a secret that a cut marker at `end` cut short starts, or null. It
 /// looks no further back than `floor`.
@@ -2898,7 +3146,7 @@ fn cutShortSecretStart(text: []const u8, floor: usize, end: usize) ?usize {
         var search = run_start;
         while (std.mem.find(u8, text[search..end], prefix)) |relative| {
             const at = search + relative;
-            if (at == run_start or !isTokenChar(text[at - 1])) {
+            if (at == run_start or startsToken(text, at)) {
                 if (earliest == null or at < earliest.?) earliest = at;
                 break;
             }
@@ -3192,14 +3440,16 @@ test "terminal-safe text shows tag characters and supplementary variation select
 /// The secret that starts at `start` in `text`, read as plain text.
 /// `SecretSpans` reads a JSON document's strings instead.
 fn findSecretSpan(text: []const u8, start: usize) ?SecretSpan {
-    if (findKnownSecretSpan(text, start)) |span| return span;
-    const span = matchesPasswordOrCookie(.plain(text, start)) orelse return null;
+    const span = findKnownSecretSpan(text, start) orelse matchesPasswordOrCookie(.plain(text, start)) orelse return null;
     return coverSecrets(.plain(text), span);
 }
 
 /// The keys, tokens, and URL credentials that need no context around them.
 fn findKnownSecretSpan(text: []const u8, start: usize) ?SecretSpan {
     if (matchesBasicAuthUrl(text, start)) |span| return span;
+    if (start >= 2 and text[start - 1] == '/' and text[start - 2] == '/') {
+        if (matchesKeyHost(text, start)) |span| return span;
+    }
     if (matchesAwsAccessKey(text, start)) |span| return span;
     if (matchesSensitiveAssignment(text, start)) |span| return span;
     if (start + 3 < text.len) {
@@ -3214,18 +3464,20 @@ fn findKnownSecretSpan(text: []const u8, start: usize) ?SecretSpan {
 const cover_work_per_unit = 16;
 const cover_work_floor = 64 * 1024;
 
-/// `span`, a password or cookie value in `seg`, grown to the end of each
-/// secret that starts inside it and runs past it: a key or token
-/// (`findKnownSecretSpan`) or another password or cookie field
-/// (`matchesPasswordOrCookie`). Masking resumes after a span, so without this
-/// a span that ends inside `API_TOKEN="x y"`, or a quoted value that runs
-/// into the next line and ends at the next field's opening quote, would hide
-/// that field's key and show its value. It reads the span's units once; a
-/// line inside it starts after each line break it reads, and an inner key,
-/// token, or cookie it finds is stepped over, not searched again, so a run
-/// such as `TOKEN=TOKEN=...` costs time in proportion to its length. An inner
-/// password value is searched, since a flag inside it can take a longer
-/// value.
+/// `span`, a secret in `seg`, grown to the end of each secret that starts
+/// inside it and runs past it: a key or token (`findKnownSecretSpan`) or a
+/// password or cookie field (`matchesPasswordOrCookie`). Masking resumes after
+/// a span, so without this a span that ends inside `API_TOKEN="x y"`, as the
+/// value `PASSWORD=` of `OPENAI_API_KEY=PASSWORD="x y"` does, or a quoted
+/// value that runs into the next line and ends at the next field's opening
+/// quote, would hide that field's key and show its value. It looks for a
+/// secret at each unit of the span, as it grows, and a line inside it starts
+/// after each line break it reads. Each secret it finds pays its length from
+/// the read budget (`Segment.takeWork`), which the password rules also read
+/// within, so a run such as `TOKEN=TOKEN=...` or a line of `Cookie:` headers,
+/// whose values all reach its end, costs time in proportion to its length.
+/// When the budget runs out the span runs to its segment's end, `inexact`, so
+/// it fails closed.
 fn coverSecrets(span_seg: Segment, span: SecretSpan) SecretSpan {
     var work: usize = cover_work_per_unit * (span_seg.end -| span.prefix_end) + cover_work_floor;
     var seg = span_seg;
@@ -3235,27 +3487,23 @@ fn coverSecrets(span_seg: Segment, span: SecretSpan) SecretSpan {
     var prev: ?u8 = null;
     var line_start: ?usize = null;
     var command: CommandStart = .{ .start = null };
-    var skip_to = at;
     while (at < covered.prefix_end + covered.value_len and at < seg.end) {
-        if (at >= skip_to) {
-            // As `SegmentReader.ruleAt` does, a line start more than
-            // max_field_line_bytes back is not known.
-            const near_start = if (line_start) |start| (if (at - start <= max_field_line_bytes) start else null) else null;
-            const rule: RuleAt = .{ .seg = seg, .at = at, .prev = prev, .line_start = near_start, .command_start = command.near(at) };
-            const inner = findKnownSecretSpan(seg.text, at) orelse matchesPasswordOrCookie(rule);
-            if (inner) |found| {
-                const inner_end = found.prefix_end + found.value_len;
-                if (inner_end > covered.prefix_end + covered.value_len) {
-                    covered.value_len = inner_end - covered.prefix_end;
-                    covered.quote = found.quote;
-                    covered.inexact = covered.inexact or found.inexact;
-                }
-                // A key's or token's value, or a cookie's, which runs to its
-                // line's end, holds nothing that ends later, so it is stepped
-                // over. A password value ends at its quote or word, and a
-                // flag or key inside it can take a longer value, so it is
-                // searched, within the read budget (`Segment.takeWork`).
-                if (!found.structured or std.mem.eql(u8, found.kind, "cookie")) skip_to = inner_end;
+        // As `SegmentReader.ruleAt` does, a line start more than
+        // max_field_line_bytes back is not known.
+        const near_start = if (line_start) |start| (if (at - start <= max_field_line_bytes) start else null) else null;
+        const rule: RuleAt = .{ .seg = seg, .at = at, .prev = prev, .line_start = near_start, .command_start = command.near(at) };
+        const inner = findKnownSecretSpan(seg.text, at) orelse matchesPasswordOrCookie(rule);
+        if (inner) |found| {
+            const inner_end = found.prefix_end + found.value_len;
+            if (!seg.takeWork(inner_end -| at)) {
+                covered.value_len = seg.end - covered.prefix_end;
+                covered.inexact = true;
+                return covered;
+            }
+            if (inner_end > covered.prefix_end + covered.value_len) {
+                covered.value_len = inner_end - covered.prefix_end;
+                covered.quote = found.quote;
+                covered.inexact = covered.inexact or found.inexact;
             }
         }
         const unit = seg.unitAt(at);
@@ -3267,12 +3515,133 @@ fn coverSecrets(span_seg: Segment, span: SecretSpan) SecretSpan {
     return covered;
 }
 
+/// Whether a URL's host, with its port, holds a key, whole or ended by a cut
+/// marker, in any case. A host's case does not matter (RFC 3986 3.2.2), and
+/// web_fetch shows it lowered, so a prefix is matched in any case and a
+/// body's case is no evidence (`looksRandom` is not asked); a name that
+/// starts like a key and is as long as one hides too. Each label is read on
+/// its own: a `.` can be part of a token, so read whole, a key in a later
+/// label, as in `api.sk-proj-abc...`, or one that a `.` ends, as an AWS key
+/// before `.example.com`, would be missed, and `sk-docs.example.com` would
+/// read as one key. A run of dots stays with the label before it, as the cut
+/// marker that ends it. A key whose body holds dots, a `ya29.` Google token,
+/// runs across labels (`hostHoldsDottedKey`).
+pub fn hostHoldsKey(host: []const u8) bool {
+    if (hostHoldsDottedKey(host)) return true;
+    var start: usize = 0;
+    for (host, 0..) |byte, at| {
+        if (byte != '.' or at + 1 >= host.len or host[at + 1] == '.') continue;
+        const end = if (at > 0 and host[at - 1] == '.') at + 1 else at;
+        if (hostLabelHoldsKey(host[start..end])) return true;
+        start = at + 1;
+    }
+    return hostLabelHoldsKey(host[start..]);
+}
+
+/// The host of the authority that starts at `start`, right after a `//`, when
+/// it holds a key (`hostHoldsKey`): a URL's own, one nested in a URL, or a
+/// path's `//` authority. The rules for keys read none right after a `.`,
+/// and a host's labels hold one there. The authority runs over the bytes a
+/// host, its port, and its user info can hold, a cut marker's `…` among
+/// them, and the host starts after its last `@`. The span is the whole
+/// authority, its user info too: masking goes on after a span, so user info
+/// left out of it, such as a token used as a user name, would never be read.
+fn matchesKeyHost(text: []const u8, start: usize) ?SecretSpan {
+    var end = start;
+    while (end < text.len and isAuthorityByte(text[end])) end += 1;
+    const authority = text[start..end];
+    const host_start = if (std.mem.findScalarLast(u8, authority, '@')) |at| start + at + 1 else start;
+    if (host_start == end or !hostHoldsKey(text[host_start..end])) return null;
+    return .{ .prefix_end = start, .value_len = end - start, .kind = "url_host" };
+}
+
+fn isAuthorityByte(c: u8) bool {
+    return std.ascii.isAlphanumeric(c) or c >= 0x80 or std.mem.findScalar(u8, "-._~:@%[]!$&+=", c) != null;
+}
+
+/// Whether a label of a host starts with a key, as `hostHoldsKey` reads one.
+fn hostLabelHoldsKey(label: []const u8) bool {
+    for (aws_key_prefixes) |prefix| {
+        if (!std.ascii.startsWithIgnoreCase(label, prefix)) continue;
+        const end = alphanumericEnd(label, 0);
+        if (end == aws_access_key_bytes or startsCutMarker(label[end..])) return true;
+    }
+    for (github_token_prefixes) |prefix| {
+        if (!std.ascii.startsWithIgnoreCase(label, prefix)) continue;
+        const end = alphanumericEnd(label, prefix.len);
+        if (end >= github_token_bytes or startsCutMarker(label[end..])) return true;
+    }
+    for (inline_token_shapes) |shape| {
+        if (shape.body == .dotted_random or !std.ascii.startsWithIgnoreCase(label, shape.prefix)) continue;
+        if (hostKeyEnds(label, 0, shape) != null) return true;
+    }
+    return false;
+}
+
+/// The end of the run of `shape`'s body bytes after its prefix at `start` of
+/// `text` when the run is a key in a host, as `hostHoldsKey` reads one: cut
+/// short by a marker, or as long as the shape needs, with its longest piece as
+/// long as a dotted shape needs. Null otherwise.
+fn hostKeyEnds(text: []const u8, start: usize, shape: TokenShape) ?usize {
+    var end = start + shape.prefix.len;
+    while (end < text.len and isTokenBodyChar(shape.body, text[end])) end += 1;
+    // A body that holds dots takes the marker into its run, with the labels
+    // after it; one that does not stops right before it.
+    if (std.mem.find(u8, text[start + shape.prefix.len .. end], "...") != null or startsCutMarker(text[end..])) return end;
+    var key_end = end;
+    while (key_end > start + shape.prefix.len and text[key_end - 1] == '.') key_end -= 1;
+    if (key_end - start < shape.min_bytes) return null;
+    if (shape.body == .dotted_random and longestPiece(text[start + shape.prefix.len .. key_end], '.') < shape.min_piece_bytes) return null;
+    return end;
+}
+
+/// Whether `text` starts with a cut marker: `...` or `…`.
+fn startsCutMarker(text: []const u8) bool {
+    return std.mem.startsWith(u8, text, "...") or std.mem.startsWith(u8, text, "\u{2026}");
+}
+
+/// Where the run of letters and digits from `from` in `text` ends.
+fn alphanumericEnd(text: []const u8, from: usize) usize {
+    var end = from;
+    while (end < text.len and std.ascii.isAlphanumeric(text[end])) end += 1;
+    return end;
+}
+
+/// Whether a key whose body can hold dots, a `ya29.` Google token, starts at
+/// the start of `host` or right after one of its dots, as `hostHoldsKey`
+/// reads one. A start inside the run of body bytes that an earlier start
+/// read is not read again: it would hold a shorter body of the same run,
+/// with no more pieces and no marker, so it holds no key either, and the
+/// work stays linear.
+fn hostHoldsDottedKey(host: []const u8) bool {
+    var read_to: usize = 0;
+    for (0..host.len) |start| {
+        if (start < read_to or (start > 0 and host[start - 1] != '.')) continue;
+        for (inline_token_shapes) |shape| {
+            if (shape.body != .dotted_random or !std.ascii.startsWithIgnoreCase(host[start..], shape.prefix)) continue;
+            if (hostKeyEnds(host, start, shape) != null) return true;
+            var end = start + shape.prefix.len;
+            while (end < host.len and isTokenBodyChar(shape.body, host[end])) end += 1;
+            read_to = @max(read_to, end);
+        }
+    }
+    return false;
+}
+
+/// `hasSecretToken`, and also whether a cut marker ends a key, a token, or a
+/// URL credential, as `maskSecretsCutShort` finds one.
+pub fn hasSecretTokenCutShort(text: []const u8) bool {
+    if (hasSecretToken(text)) return true;
+    var spans: CutShortSpans = .{ .text = text };
+    return spans.next() != null;
+}
+
 /// Whether `text` holds a credential token that `maskSecrets` masks on its
 /// own, with no key in front: an AWS access key ID, an API key with a known
-/// prefix, a Slack or GitHub token, or a `Bearer ` token. It uses the
+/// prefix, a Slack, GitHub, Vercel, or Google token, or a `Bearer ` token. It uses the
 /// matchers and prefix lists that `findSecretSpan` uses, so the token shapes
 /// live in one place (R1.8).
-pub fn hasSecretToken(text: []const u8) bool {
+fn hasSecretToken(text: []const u8) bool {
     for (0..text.len) |start| {
         if (matchesAwsAccessKey(text, start) != null) return true;
         if (start + 3 < text.len and matchesInlineKey(text, start) != null) return true;
@@ -3280,29 +3649,172 @@ pub fn hasSecretToken(text: []const u8) bool {
     return false;
 }
 
-/// The starts of the keys and tokens `matchesInlineKey` finds, without
-/// `Bearer `, which holds a space.
-const inline_key_prefixes = [_][]const u8{ "sk-", "sk_live_", "pk_live_", "github_pat_", "xoxb-", "xoxp-" };
+/// The bytes that may follow a token's start, and what tells a key from a
+/// name that shares the start.
+const TokenBody = enum {
+    /// Any `isTokenChar` bytes.
+    any,
+    /// `isTokenChar` bytes but `.`: keys that never hold a dot, so a dot ends
+    /// one, and a host name such as `sk-docs.example.com` holds none.
+    undotted,
+    /// Letters, digits, `_`, and `-`, at least one of them an uppercase letter
+    /// or a digit, as in a random key: a snake_case name such as
+    /// `vca_register_device_driver` holds neither.
+    random,
+    /// `random` bytes in pieces joined by dots, as in a `ya29.c.` token, one
+    /// piece at least `min_piece_bytes` long: a host name's labels are short.
+    /// A dot that ends the token ends a sentence and stays unmasked.
+    dotted_random,
+};
+
+/// A key or token that `matchesInlineKey` finds by its start.
+const TokenShape = struct {
+    prefix: []const u8,
+    body: TokenBody = .any,
+    /// The fewest bytes of the whole token, its start included.
+    min_bytes: usize,
+    /// For `dotted_random`, the fewest bytes of the longest piece.
+    min_piece_bytes: usize = 0,
+};
+
+/// Every key and token `matchesInlineKey` finds by its start, the one list of
+/// them (R1.8). Each rule keeps ordinary words that share the start unmasked.
+const inline_token_shapes = [_]TokenShape{
+    .{ .prefix = "sk-", .body = .undotted, .min_bytes = 16 },
+    .{ .prefix = "sk_live_", .body = .undotted, .min_bytes = 16 },
+    .{ .prefix = "pk_live_", .body = .undotted, .min_bytes = 16 },
+    .{ .prefix = "github_pat_", .body = .undotted, .min_bytes = 16 },
+    .{ .prefix = "xoxb-", .body = .undotted, .min_bytes = 16 },
+    .{ .prefix = "xoxp-", .body = .undotted, .min_bytes = 16 },
+    // AI Gateway API keys and Vercel access tokens: the start and 56 letters
+    // and digits, which some scanners let hold `_` and `-` too. `vck_`, `AIza`,
+    // and `xai-` start the keys of fx's own providers, AI Gateway, Google, and
+    // xAI, so a provider's error text that holds one is masked even when it
+    // is not the key the request sent. A short AI Gateway key is masked too.
+    .{ .prefix = "vck_", .body = .random, .min_bytes = 16 },
+    // `vca_` and `ya29.` start the access tokens of fx's sign-ins with Vercel
+    // and Google.
+    .{ .prefix = "vca_", .body = .random, .min_bytes = 16 },
+    // Google API keys: `AIza` and 35 bytes, or fewer when a provider quotes
+    // part of one. A longer run is masked whole, since a key that more token
+    // bytes follow is still a key (vercel-labs/fx/236).
+    .{ .prefix = "AIza", .body = .random, .min_bytes = 16 },
+    // Google OAuth access tokens, which can hold dots, as `ya29.c.` ones do.
+    // A piece as long as the shortest body, so a token at the floor matches.
+    .{ .prefix = "ya29.", .body = .dotted_random, .min_bytes = 16, .min_piece_bytes = 16 - "ya29.".len },
+    // Google OAuth refresh tokens start `1//0`, never `1//` and a letter, so
+    // Python's `1//name` stays unmasked, and hold no dot, so `1//0.5` does.
+    .{ .prefix = "1//0", .body = .random, .min_bytes = 30 },
+    // xAI API keys.
+    .{ .prefix = "xai-", .body = .undotted, .min_bytes = 16 },
+};
+
+/// The end of the token of `shape` that starts at `start` with its prefix, or
+/// null when the bytes after the prefix break one of the shape's rules.
+fn tokenEnd(text: []const u8, start: usize, shape: TokenShape) ?usize {
+    const body_start = start + shape.prefix.len;
+    var end = body_start;
+    while (end < text.len and isTokenBodyChar(shape.body, text[end])) : (end += 1) {}
+    if (shape.body == .dotted_random) {
+        while (end > body_start and text[end - 1] == '.') : (end -= 1) {}
+    }
+    const total = end - start;
+    if (total < shape.min_bytes) return null;
+    const body = text[body_start..end];
+    const kept = switch (shape.body) {
+        .any, .undotted => true,
+        .random => looksRandom(body),
+        .dotted_random => looksRandom(body) and longestPiece(body, '.') >= shape.min_piece_bytes,
+    };
+    return if (kept) end else null;
+}
+
+fn isTokenBodyChar(body: TokenBody, c: u8) bool {
+    return switch (body) {
+        .any => isTokenChar(c),
+        .undotted => isTokenChar(c) and c != '.',
+        .random => std.ascii.isAlphanumeric(c) or c == '_' or c == '-',
+        .dotted_random => std.ascii.isAlphanumeric(c) or c == '_' or c == '-' or c == '.',
+    };
+}
+
+/// Whether `body` holds an uppercase letter or a digit.
+fn looksRandom(body: []const u8) bool {
+    for (body) |c| if (std.ascii.isUpper(c) or std.ascii.isDigit(c)) return true;
+    return false;
+}
+
+fn longestPiece(text: []const u8, separator: u8) usize {
+    var longest: usize = 0;
+    var pieces = std.mem.splitScalar(u8, text, separator);
+    while (pieces.next()) |piece| longest = @max(longest, piece.len);
+    return longest;
+}
+
+/// The fewest bytes of a `Bearer ` token, its prefix included.
+const min_bearer_token_bytes = 16;
+
+/// The starts of `inline_token_shapes`, without `Bearer `, which holds a space.
+const inline_key_prefixes = blk: {
+    var prefixes: [inline_token_shapes.len][]const u8 = undefined;
+    for (&prefixes, inline_token_shapes) |*prefix, shape| prefix.* = shape.prefix;
+    break :blk prefixes;
+};
 const github_token_prefixes = [_][]const u8{ "ghp_", "gho_", "ghu_", "ghs_", "ghr_" };
 const aws_key_prefixes = [_][]const u8{ "AKIA", "ASIA", "AIDA", "AGPA", "AROA", "ANPA" };
 
+/// What `matchesInlineKey` tries at a byte, by that byte: the shapes that
+/// start with it, and whether a GitHub token can.
+const InlineKeyStarts = struct {
+    shapes: []const TokenShape = &.{},
+    github: bool = false,
+};
+
+/// The one first-byte table of `matchesInlineKey`. Masking asks it at every
+/// byte of a text, so one lookup rules out most bytes, however many shapes
+/// there are.
+const inline_key_first_bytes: [256]InlineKeyStarts = blk: {
+    const shapes = inline_token_shapes ++ [_]TokenShape{.{ .prefix = bearer_prefix, .min_bytes = min_bearer_token_bytes }};
+    var table: [256]InlineKeyStarts = @splat(.{});
+    for (shapes) |shape| table[shape.prefix[0]].shapes = table[shape.prefix[0]].shapes ++ [_]TokenShape{shape};
+    for (github_token_prefixes) |prefix| table[prefix[0]].github = true;
+    break :blk table;
+};
+
 fn matchesInlineKey(text: []const u8, start: usize) ?SecretSpan {
-    if (start > 0 and isTokenChar(text[start - 1])) return null;
-    const prefixes = inline_key_prefixes ++ [_][]const u8{"Bearer "};
-    for (prefixes) |prefix| {
-        if (start + prefix.len < text.len and std.mem.startsWith(u8, text[start..], prefix)) {
-            var end = start + prefix.len;
-            while (end < text.len and isTokenChar(text[end])) : (end += 1) {}
-            const total = end - start;
-            if (total >= 16) return .{ .prefix_end = start, .value_len = total, .kind = "token" };
+    const starts = inline_key_first_bytes[text[start]];
+    if (starts.shapes.len == 0 and !starts.github) return null;
+    if (!startsToken(text, start)) return null;
+    for (starts.shapes) |shape| {
+        if (start + shape.prefix.len < text.len and std.mem.startsWith(u8, text[start..], shape.prefix)) {
+            if (tokenEnd(text, start, shape)) |end| return throughAssignment(text, .{ .prefix_end = start, .value_len = end - start, .kind = "token" });
         }
     }
-    if (matchesGithubToken(text, start)) |span| return span;
+    if (starts.github) if (matchesGithubToken(text, start)) |span| return throughAssignment(text, span);
     return null;
 }
 
+/// `token`, run on to the end of a sensitive assignment's value when the
+/// token's last word is that assignment's name, as in
+/// `Bearer OPENAI_API_KEY=...`: a token stops at `=`, and the scan goes on
+/// past the name, so it would not find the value, which need not look like
+/// a token.
+fn throughAssignment(text: []const u8, token: SecretSpan) SecretSpan {
+    const end = token.prefix_end + token.value_len;
+    if (end >= text.len or text[end] != '=') return token;
+    var key_start = end;
+    while (key_start > token.prefix_end and isAssignmentKeyChar(text[key_start - 1])) key_start -= 1;
+    const assignment = sensitiveAssignmentFrom(text, key_start) orelse return token;
+    const value_end = assignment.prefix_end + assignment.value_len;
+    if (value_end <= end) return token;
+    return .{ .prefix_end = token.prefix_end, .value_len = value_end - token.prefix_end, .kind = token.kind, .quote = assignment.quote, .inexact = assignment.inexact };
+}
+
+/// How many bytes a GitHub token takes at least, its prefix included.
+const github_token_bytes = 40;
+
 fn matchesGithubToken(text: []const u8, start: usize) ?SecretSpan {
-    if (start + 40 > text.len) return null;
+    if (start + github_token_bytes > text.len) return null;
     var found = false;
     for (github_token_prefixes) |prefix| {
         if (std.mem.startsWith(u8, text[start..], prefix)) {
@@ -3317,23 +3829,34 @@ fn matchesGithubToken(text: []const u8, start: usize) ?SecretSpan {
     return .{ .prefix_end = start, .value_len = end - start, .kind = "github_token" };
 }
 
+/// How many bytes an AWS access key ID takes, its prefix included.
+const aws_access_key_bytes = 20;
+
 fn matchesAwsAccessKey(text: []const u8, start: usize) ?SecretSpan {
     for (aws_key_prefixes) |prefix| {
-        if (start + 20 > text.len or !std.mem.startsWith(u8, text[start..], prefix)) continue;
-        const candidate = text[start .. start + 20];
+        if (start + aws_access_key_bytes > text.len or !std.mem.startsWith(u8, text[start..], prefix)) continue;
+        const candidate = text[start .. start + aws_access_key_bytes];
         for (candidate) |c| {
             if (!(std.ascii.isUpper(c) or std.ascii.isDigit(c))) return null;
         }
-        if (start > 0 and isTokenChar(text[start - 1])) return null;
-        if (start + 20 < text.len and isTokenChar(text[start + 20])) return null;
-        return .{ .prefix_end = start, .value_len = 20, .kind = "aws_access_key" };
+        if (!startsToken(text, start)) return null;
+        if (start + aws_access_key_bytes < text.len and isTokenChar(text[start + aws_access_key_bytes])) return null;
+        return throughAssignment(text, .{ .prefix_end = start, .value_len = aws_access_key_bytes, .kind = "aws_access_key" });
+    }
+    return null;
+}
+
+/// The scheme at `at` in `text` of a URL that can hold a user and password
+/// before its `@`, in any case (RFC 3986 3.1), or null.
+fn credentialUrlScheme(text: []const u8, at: usize) ?[]const u8 {
+    for ([_][]const u8{ "https://", "http://" }) |scheme| {
+        if (std.ascii.startsWithIgnoreCase(text[at..], scheme)) return scheme;
     }
     return null;
 }
 
 fn matchesBasicAuthUrl(text: []const u8, start: usize) ?SecretSpan {
-    const prefix = "https://";
-    if (!std.mem.startsWith(u8, text[start..], prefix)) return null;
+    const prefix = credentialUrlScheme(text, start) orelse return null;
     const credential_start = start + prefix.len;
     var i = credential_start;
     var colon: ?usize = null;
@@ -3351,8 +3874,24 @@ fn matchesBasicAuthUrl(text: []const u8, start: usize) ?SecretSpan {
 }
 
 fn matchesSensitiveAssignment(text: []const u8, start: usize) ?SecretSpan {
-    if (start > 0 and isAssignmentKeyChar(text[start - 1])) return null;
-    if (!isAssignmentKeyChar(text[start])) return null;
+    if (insideKeyWord(text, start)) return null;
+    return sensitiveAssignmentFrom(text, start);
+}
+
+/// Whether `at` is inside a word of key bytes: right after a letter, digit,
+/// or `_`, unless a terminal escape sequence ends there, as `\x1b[1m` does
+/// before a styled `passwd=`, though its last byte is a letter.
+inline fn insideKeyWord(text: []const u8, at: usize) bool {
+    if (at == 0 or !isAssignmentKeyChar(text[at - 1])) return false;
+    // Masking asks this at most bytes, and most are inside a plain word,
+    // where one lookup rules out an escape sequence; a call would cost more
+    // than the lookup, so this and `escapeSequenceEndsAt` are inline.
+    return at < 2 or !before_escape_final[text[at - 2]] or !escapeSequenceEndsAt(text, at);
+}
+
+/// `matchesSensitiveAssignment` with no check of the byte before `start`.
+fn sensitiveAssignmentFrom(text: []const u8, start: usize) ?SecretSpan {
+    if (start >= text.len or !isAssignmentKeyChar(text[start])) return null;
 
     var eq = start;
     while (eq < text.len and isAssignmentKeyChar(text[eq])) : (eq += 1) {}
@@ -3362,14 +3901,16 @@ fn matchesSensitiveAssignment(text: []const u8, start: usize) ?SecretSpan {
 
     const value_start = eq + 1;
     if (secretAssignmentValueSpan(text, start, value_start)) |value| {
-        return .{ .prefix_end = value.prefix_end, .value_len = value.value_len, .kind = "assignment", .quote = value.quote };
+        return .{ .prefix_end = value.prefix_end, .value_len = value.value_len, .kind = "assignment", .quote = value.quote, .inexact = value.runs_on };
     }
     return null;
 }
 
 /// One unit of the text the password and cookie rules read: a byte, or in a
 /// JSON string one escape, such as `\n` or `\"`, read as the byte it stands
-/// for. A `\u` escape past ASCII reads as 0x80, which no rule matches.
+/// for. A `\u` escape past ASCII reads as 0x80, which no rule matches, except
+/// C1 CSI (`\u009b`), which reads as its own byte, the last byte of its UTF-8
+/// form, so `escapeSequenceStart` finds the escape sequence it starts.
 const Unit = struct { byte: u8, len: usize };
 
 /// The text the password and cookie rules read: the content of one JSON
@@ -3446,6 +3987,7 @@ const Segment = struct {
             if (!std.ascii.isHex(digit)) return .{ .byte = 'u', .len = 2 };
         }
         const code = std.fmt.parseInt(u16, self.text[at + 2 .. at + 6], 16) catch unreachable;
+        if (code == c1_csi) return .{ .byte = c1_csi, .len = 6 };
         return .{ .byte = if (code < 0x80) @intCast(code) else 0x80, .len = 6 };
     }
 
@@ -3604,7 +4146,7 @@ fn matchesPasswordOrCookie(rule: RuleAt) ?SecretSpan {
     }
     if (!isAssignmentKeyChar(first)) return null;
     if (rule.prev) |prev| {
-        if (isAssignmentKeyChar(prev)) return null;
+        if (isAssignmentKeyChar(prev) and !escapeSequenceEndsAt(rule.seg.text, rule.at)) return null;
     }
     if (first == 'p') {
         if (matchesNetrcPassword(rule)) |span| return span;
@@ -3619,7 +4161,7 @@ fn matchesPasswordOrCookie(rule: RuleAt) ?SecretSpan {
 fn matchesPasswordFlag(rule: RuleAt) ?SecretSpan {
     const seg = rule.seg;
     if (rule.prev) |prev| {
-        if (!isWordGap(prev)) return null;
+        if (!isWordGap(prev) and !escapeSequenceEndsAt(seg.text, rule.at)) return null;
     }
     const flag_end = seg.matchWord(rule.at, "--password", false) orelse
         seg.matchWord(rule.at, "--passwd", false) orelse return null;
@@ -3691,9 +4233,10 @@ fn lineRunsMysqlClient(line: []const u8) bool {
 /// `echo 'machine h login u password p' >> ~/.netrc`, is read as the line.
 fn matchesNetrcPassword(rule: RuleAt) ?SecretSpan {
     const seg = rule.seg;
-    // A space or the quote that opens the string the line is in comes first.
+    // A space, the quote that opens the string the line is in, or a terminal
+    // escape sequence that styles the token comes first.
     if (rule.prev) |prev| {
-        if (!std.ascii.isWhitespace(prev) and prev != '\'' and prev != '"') return null;
+        if (!std.ascii.isWhitespace(prev) and prev != '\'' and prev != '"' and !escapeSequenceEndsAt(seg.text, rule.at)) return null;
     }
     const keyword_end = seg.matchWord(rule.at, "password", false) orelse return null;
     if (keyword_end >= seg.end or !isLineSpace(seg.unitAt(keyword_end).byte)) return null;
@@ -3703,7 +4246,7 @@ fn matchesNetrcPassword(rule: RuleAt) ?SecretSpan {
     const indent = seg.indentEnd(if (open) |quote| quote.begin else line_start);
     if (indent > rule.at) return null;
     var buf: [max_field_line_bytes]u8 = undefined;
-    const before = seg.decode(indent, rule.at, &buf);
+    const before = trimEndEscapes(seg.decode(indent, rule.at, &buf));
     if (before.len == 0) return if (fieldEndsAfter(seg, span, open)) span else null;
     const is_entry = std.mem.startsWith(u8, before, "machine ") or std.mem.startsWith(u8, before, "default ");
     return if (is_entry and std.mem.find(u8, before, " login ") != null) span else null;
@@ -3828,7 +4371,7 @@ fn fieldEndsAfter(seg: Segment, span: SecretSpan, open: ?OpenQuote) bool {
 fn matchesCookieHeader(rule: RuleAt) ?SecretSpan {
     const seg = rule.seg;
     if (rule.prev) |prev| {
-        if (std.ascii.isAlphanumeric(prev)) return null;
+        if (std.ascii.isAlphanumeric(prev) and !escapeSequenceEndsAt(seg.text, rule.at)) return null;
     }
     var at = seg.matchWord(rule.at, "cookie", true) orelse return null;
     const key_quote = quoteAt(seg, at);
@@ -3848,8 +4391,14 @@ fn matchesCookieHeader(rule: RuleAt) ?SecretSpan {
         // `case "cookie": v = x` is not a header.
         return null;
     } else open = rule.openQuote();
+    // The value runs to its line's end, so a line of headers, each found
+    // inside the one before it by `coverSecrets`, would read the line again
+    // for each: every unit read is paid from the read budget, and when it runs
+    // out the value runs to the segment's end (`Segment.takeWork`).
+    const cut_short: SecretSpan = .{ .prefix_end = at, .value_len = seg.end - at, .kind = "cookie", .quote = quote, .structured = true, .inexact = true };
     var name_end = at;
     while (name_end < seg.end) {
+        if (!seg.takeWork(1)) return cut_short;
         const unit = seg.unitAt(name_end);
         if (!isTokenChar(unit.byte) and unit.byte != '%') break;
         name_end += unit.len;
@@ -3858,13 +4407,16 @@ fn matchesCookieHeader(rule: RuleAt) ?SecretSpan {
     var i = name_end;
     var value_end = name_end;
     while (i < seg.end) {
+        if (!seg.takeWork(1)) return cut_short;
         const unit = seg.unitAt(i);
         if (unit.byte == '\n' or unit.byte == '\r') break;
         if (unit.byte == '\\' or unit.byte == '\'' or unit.byte == '"') {
+            const run_start = i;
             if (quoteAt(seg, i)) |inner| {
                 if (open != null and endsString(open.?, inner)) break;
                 i = inner.end;
             } else i = backslashRunEnd(seg, i);
+            if (!seg.takeWork(i - run_start)) return cut_short;
             value_end = i;
             continue;
         }
@@ -3918,7 +4470,7 @@ fn matchesPasswordField(rule: RuleAt) ?SecretSpan {
     const indent = seg.indentEnd(if (open) |quote| quote.begin else line_start);
     if (indent > rule.at) return null;
     var before_buf: [max_field_line_bytes]u8 = undefined;
-    const before = std.mem.trimEnd(u8, seg.decode(indent, rule.at, &before_buf), " \t");
+    const before = trimEndSpaceAndEscapes(seg.decode(indent, rule.at, &before_buf));
     if (before.len != 0 and !std.mem.eql(u8, before, "-")) return null;
     if (at >= seg.end or !isLineSpace(seg.unitAt(at).byte)) return null;
     const span = valueSpan(seg, seg.skipLineSpace(at), open, "password_field", false) orelse return null;
@@ -3938,6 +4490,24 @@ fn matchesPasswordField(rule: RuleAt) ?SecretSpan {
         }
     }
     return span;
+}
+
+/// `text` without the spaces, tabs, and terminal escape sequences at its
+/// end, such as the `\x1b[1m` that styles the key after it.
+fn trimEndSpaceAndEscapes(text: []const u8) []const u8 {
+    var end = text.len;
+    while (true) {
+        while (end > 0 and (text[end - 1] == ' ' or text[end - 1] == '\t')) end -= 1;
+        end = escapeSequenceStart(text, end) orelse break;
+    }
+    return text[0..end];
+}
+
+/// `text` without the terminal escape sequences at its end.
+fn trimEndEscapes(text: []const u8) []const u8 {
+    var end = text.len;
+    while (escapeSequenceStart(text, end)) |start| end = start;
+    return text[0..end];
 }
 
 /// What an unquoted field value stands for: its length in units, its first
@@ -4291,17 +4861,17 @@ fn isPasswordKey(name: []const u8) bool {
     return containsIgnoreCase(name, "password");
 }
 
-/// Where the JSON string whose content starts at `begin` in `text` ends: at
-/// its closing quote, or at the end of `text` when a cut ends it first.
 /// Whether `at` in `text` is inside a word of key bytes, where no password
 /// or cookie rule starts: right after a letter, digit, or `_` that is not the
-/// letter of an escape such as `\n`. It lets the scan skip the rules at most
-/// bytes.
+/// letter of an escape such as `\n` or the end of a terminal escape sequence
+/// (`insideKeyWord`). It lets the scan skip the rules at most bytes.
 fn insideWord(text: []const u8, at: usize) bool {
-    if (at == 0 or !isAssignmentKeyChar(text[at - 1])) return false;
+    if (!insideKeyWord(text, at)) return false;
     return at < 2 or text[at - 2] != '\\';
 }
 
+/// Where the JSON string whose content starts at `begin` in `text` ends: at
+/// its closing quote, or at the end of `text` when a cut ends it first.
 fn jsonStringEnd(text: []const u8, begin: usize) usize {
     var i = begin;
     while (i < text.len) {
@@ -4503,6 +5073,10 @@ const AssignmentValueSpan = struct {
     /// The quote that ends the value: its own opening quote, or the `"` of
     /// a `"KEY=value"` assignment; null when whitespace ends it.
     quote: ?u8 = null,
+    /// Whether the value runs on from a word that ends in `=` into the quoted
+    /// part after it, as in `KEY=x="y z"`, so it holds the quote between them
+    /// (`SecretSpan.inexact`).
+    runs_on: bool = false,
 };
 
 fn secretAssignmentValueSpan(
@@ -4595,6 +5169,16 @@ fn assignmentValueSpan(
     var end = value_start;
     while (end < text.len and text[end] != '\n' and text[end] != '\r' and !std.ascii.isWhitespace(text[end]) and text[end] != '"' and text[end] != '\'') : (end += 1) {}
     if (end == value_start) return null;
+    // A value that ends in `=` right before a quote, as in
+    // `OPENAI_API_KEY=x="y z"`, holds an assignment whose value is that quoted
+    // part, so it runs on to that part's end. `coverSecrets` then finds a
+    // field inside the quoted part whose own value holds the quote.
+    const opens_quote = end < text.len and (text[end] == '"' or text[end] == '\'');
+    if (opens_quote and text[end - 1] == '=') {
+        if (assignmentValueSpan(text, end - 1, end)) |inner| {
+            return .{ .prefix_end = value_start, .value_len = inner.prefix_end + inner.value_len - value_start, .quote = inner.quote, .runs_on = true };
+        }
+    }
     return .{ .prefix_end = value_start, .value_len = end - value_start };
 }
 
@@ -4628,6 +5212,114 @@ pub fn isSecretKey(key: []const u8) bool {
 const secret_key_names = [_][]const u8{ "passwd", "database_url" };
 const secret_key_parts = [_][]const u8{ "password", "api_key", "apikey", "secret", "token", "private_key", "access_key" };
 
+/// Whether a key under the key rule names a count, whose number holds no
+/// secret: it ends in `tokens`, such as `max_tokens`, or names a count after
+/// a separator or in camel case, such as `token_count`, `token-count`, or
+/// `tokenCount`. `account` does not, so the number under `account_pin` hides.
+pub fn isCountKey(key: []const u8) bool {
+    if (std.ascii.endsWithIgnoreCase(key, "tokens")) return true;
+    if (key.len > "Count".len and std.mem.endsWith(u8, key, "Count")) return true;
+    return std.ascii.endsWithIgnoreCase(key, "_count") or std.ascii.endsWithIgnoreCase(key, "-count");
+}
+
+test "isCountKey names counts, not words that end in count" {
+    for ([_][]const u8{ "max_tokens", "token_count", "token-count", "tokenCount", "INPUT_TOKEN_COUNT" }) |key| try std.testing.expect(isCountKey(key));
+    for ([_][]const u8{ "account", "account_pin", "token", "secretcount", "Count" }) |key| try std.testing.expect(!isCountKey(key));
+}
+
+/// Whether `word` holds a name or a part of the one key rule (`isSecretKey`),
+/// also written with `-` or with no separator in place of `_`, such as
+/// `x-api-key` or `privateKey`. Compared in any case. `fx ask --json` cuts
+/// free text before the first line that holds such a word.
+pub fn hasSecretKeyPart(word: []const u8) bool {
+    inline for (secret_key_words) |part| {
+        if (containsIgnoreCase(word, part)) return true;
+    }
+    return false;
+}
+
+/// Whether `text` ends with a name or a part of the key rule, as
+/// `hasSecretKeyPart` reads them; a scan that feeds a word one byte at a
+/// time asks this after each byte.
+pub fn endsWithSecretKeyPart(text: []const u8) bool {
+    if (text.len == 0 or !secret_key_word_last_bytes[std.ascii.toLower(text[text.len - 1])]) return false;
+    inline for (secret_key_words) |part| {
+        if (std.ascii.endsWithIgnoreCase(text, part)) return true;
+    }
+    return false;
+}
+
+/// The bytes, in lower case, that end a name or part of the key rule, so a
+/// byte-at-a-time scan compares only after one of them.
+const secret_key_word_last_bytes: [256]bool = blk: {
+    var last_bytes: [256]bool = @splat(false);
+    for (secret_key_words) |word| last_bytes[std.ascii.toLower(word[word.len - 1])] = true;
+    break :blk last_bytes;
+};
+
+/// The longest name or part, with its separators, of the key rule.
+pub const secret_key_word_max_bytes: usize = blk: {
+    var longest: usize = 0;
+    for (secret_key_words) |word| longest = @max(longest, word.len);
+    break :blk longest;
+};
+
+/// Each name and part of the key rule, also with `-` and with no separator
+/// in place of `_`, each spelling once, so a scan compares each only once.
+const secret_key_words: []const []const u8 = blk: {
+    var words: []const []const u8 = &.{};
+    for (secret_key_names ++ secret_key_parts) |name| {
+        for ([_][]const u8{ name, replaceUnderscores(name, "-"), replaceUnderscores(name, "") }) |spelling| {
+            if (!containsWord(words, spelling)) words = words ++ &[_][]const u8{spelling};
+        }
+    }
+    break :blk words;
+};
+
+fn containsWord(comptime words: []const []const u8, comptime word: []const u8) bool {
+    for (words) |known| {
+        if (std.mem.eql(u8, known, word)) return true;
+    }
+    return false;
+}
+
+fn replaceUnderscores(comptime name: []const u8, comptime separator: []const u8) []const u8 {
+    comptime var out: []const u8 = "";
+    inline for (name) |byte| out = out ++ if (byte == '_') separator else &[_]u8{byte};
+    return out;
+}
+
+test "the key rule's words hold each spelling once" {
+    for (secret_key_words, 0..) |word, index| {
+        for (secret_key_words[index + 1 ..]) |other| try std.testing.expect(!std.mem.eql(u8, word, other));
+    }
+}
+
+test "endsWithSecretKeyPart finds a name or part of the key rule only at the end, in any case" {
+    const ending = [_][]const u8{ "api_key", "x-API-KEY", "my_Token", "PRIVATEKEY", "db_passwd", "DatabaseUrl", "Access-Key", "client_SECRET" };
+    for (ending) |text| try std.testing.expect(endsWithSecretKeyPart(text));
+    const not_ending = [_][]const u8{ "", "y", "Y", "api_keys", "token_", "secretx", "api_ke", "passwd1", "key" };
+    for (not_ending) |text| try std.testing.expect(!endsWithSecretKeyPart(text));
+    // Every word of the key rule, in upper case, ends a text, so the
+    // last-byte filter lets each through.
+    inline for (secret_key_words) |word| {
+        const upper = comptime blk: {
+            var buf: [word.len]u8 = undefined;
+            _ = std.ascii.upperString(&buf, word);
+            break :blk buf;
+        };
+        try std.testing.expect(endsWithSecretKeyPart("x" ++ upper));
+        try std.testing.expect(endsWithSecretKeyPart(word));
+    }
+}
+
+test "hasSecretKeyPart finds the key rule's names and parts with any separator and in any case" {
+    const secret = [_][]const u8{ "client_secret", "API_TOKEN", "x-api-key", "privateKey", "Access-Key", "db_passwd", "DATABASE_URL", "databaseUrl", "max_tokens" };
+    for (secret) |word| try std.testing.expect(hasSecretKeyPart(word));
+    const plain = [_][]const u8{ "name", "owner", "region", "api", "key", "private", "pass" };
+    for (plain) |word| try std.testing.expect(!hasSecretKeyPart(word));
+}
+
 fn firstDelimiter(text: []const u8, start: usize, delimiters: []const u8) usize {
     var index = start;
     while (index < text.len) : (index += 1) {
@@ -4642,6 +5334,139 @@ fn isAssignmentKeyChar(c: u8) bool {
 
 fn isTokenChar(c: u8) bool {
     return std.ascii.isAlphanumeric(c) or c == '-' or c == '_' or c == '.';
+}
+
+/// Whether a key or token can start at `start`: it starts the text, or the
+/// character before it is not a token byte, as a byte or spelled out
+/// (`spelledCharEndingAt`), or a terminal escape sequence ends there, as
+/// `\x1b[1m` does before a styled key, though its last byte is a letter.
+fn startsToken(text: []const u8, start: usize) bool {
+    if (start == 0 or !isTokenChar(text[start - 1])) return true;
+    if (spelledCharEndingAt(text, start)) |spelled| {
+        if (spelled.char > 0x7f or !isTokenChar(@intCast(spelled.char))) return true;
+    }
+    return escapeSequenceEndsAt(text, start);
+}
+
+/// Whether a terminal escape sequence ends right before `end`
+/// (`escapeSequenceStart`).
+inline fn escapeSequenceEndsAt(text: []const u8, end: usize) bool {
+    return escapeSequenceStart(text, end) != null;
+}
+
+/// Where the terminal escape sequence that ends right before `end` starts,
+/// or null when none ends there (ECMA-48): `ESC`, intermediate bytes (0x20
+/// to 0x2f), and a final byte (0x30 to 0x7e), such as `ESC 7`, `ESC ( B`,
+/// or `ESC ( 0`; or a control sequence, `ESC [` or C1 CSI, then parameter
+/// and intermediate bytes (0x20 to 0x3f), then a final byte (0x40 to 0x7e).
+/// `ESC` then a parameter byte is a whole sequence, so in `ESC 7 X` the `X`
+/// is text. Each walk back covers only the bytes its kind allows before a
+/// final byte, and a final byte is not one of them, so no two starts' walks
+/// cover the same byte: the checks of a text's starts stay linear. `ESC`
+/// and C1 CSI may also be spelled out (`controlStart`).
+fn escapeSequenceStart(text: []const u8, end: usize) ?usize {
+    if (end < 2) return null;
+    const final = text[end - 1];
+    if (final < 0x30 or final > 0x7e) return null;
+    if (!before_escape_final[text[end - 2]]) return null;
+    var at = end - 1;
+    while (at > 0 and text[at - 1] >= 0x20 and text[at - 1] <= 0x2f) at -= 1;
+    if (controlStart(text, at, esc)) |start| return start;
+    if (final < 0x40) return null;
+    at = end - 1;
+    while (at > 0 and text[at - 1] >= 0x20 and text[at - 1] <= 0x3f) at -= 1;
+    if (at == 0) return null;
+    if (controlStart(text, at, c1_csi)) |start| return start;
+    if (text[at - 1] == '[') return controlStart(text, at - 1, esc);
+    return null;
+}
+
+/// The bytes that can stand right before an escape sequence's final byte:
+/// an intermediate or parameter byte (0x20 to 0x3f), `ESC`, C1 CSI, the `[`
+/// of `ESC [`, and the last byte of a spelled `ESC` or C1 CSI, a `b`, a `B`,
+/// or a `}` (`spelledCharEndingAt`). Masking asks `escapeSequenceStart` at
+/// most bytes inside a word, whose letters are almost none of these, so one
+/// lookup ends most asks.
+const before_escape_final: [256]bool = blk: {
+    var table: [256]bool = @splat(false);
+    for (0x20..0x40) |byte| table[byte] = true;
+    for ([_]u8{ esc, c1_csi, '[', 'b', 'B', '}' }) |byte| table[byte] = true;
+    break :blk table;
+};
+
+const esc: u8 = 0x1b;
+/// C1 CSI. Its byte is also the last byte of its UTF-8 form.
+const c1_csi: u8 = 0x9b;
+
+/// Where the control character `control` that ends right before `end`
+/// starts: its byte, or its spelling (`spelledCharEndingAt`). The byte of C1
+/// CSI counts only at the start, after ASCII, or as the last byte of its
+/// UTF-8 form `C2 9B`: after any other byte it ends a UTF-8 character, such
+/// as `ś` (`C5 9B`), not a control (RFC 3629).
+fn controlStart(text: []const u8, end: usize, control: u8) ?usize {
+    if (end == 0) return null;
+    if (text[end - 1] == control) {
+        if (control != c1_csi or end == 1 or text[end - 2] < 0x80) return end - 1;
+        return if (text[end - 2] == 0xc2) end - 2 else null;
+    }
+    // Each spelling of `ESC` (0x1b) or C1 CSI (0x9b) ends in the hex digit
+    // `b` or in `}`, so one byte rules out most ends.
+    if (std.ascii.toLower(text[end - 1]) != 'b' and text[end - 1] != '}') return null;
+    const spelled = spelledCharEndingAt(text, end) orelse return null;
+    return if (spelled.char == control) end - spelled.len else null;
+}
+
+/// A character spelled out in text: the character, and how many bytes spell it.
+const SpelledChar = struct { char: u21, len: usize };
+
+/// The character that a spelling which ends right before `end` stands for,
+/// and the spelling's length, or null. A JSON string, such as a provider's error body that a
+/// StopFailure hook gets, spells one as `\n`, `\t`, `\r`, `\f`, `\b`, or
+/// `\uXXXX` (RFC 8259 section 7), and fx's terminal-safe text as `\xHH` or
+/// `\u{H...}` (`encodeTerminalSafe`); `u` and `x` match in any case. An
+/// escaped backslash before the spelling is not ruled out: the reading errs
+/// toward masking, and terminal-safe text leaves a backslash unescaped, so
+/// counting them could not tell the two apart. It reads at most
+/// `max_braced_hex_digits` and 4 bytes back, so the checks of a text's
+/// starts stay linear.
+fn spelledCharEndingAt(text: []const u8, end: usize) ?SpelledChar {
+    if (end >= 2 and text[end - 2] == '\\') {
+        const char: ?u21 = switch (text[end - 1]) {
+            'n' => '\n',
+            't' => '\t',
+            'r' => '\r',
+            'f' => 0x0c,
+            'b' => 0x08,
+            else => null,
+        };
+        if (char) |found| return .{ .char = found, .len = 2 };
+    }
+    if (end >= 4 and text[end - 4] == '\\' and std.ascii.toLower(text[end - 3]) == 'x') {
+        if (parseHexChar(text[end - 2 .. end])) |char| return .{ .char = char, .len = 4 };
+    }
+    if (end >= 6 and text[end - 6] == '\\' and std.ascii.toLower(text[end - 5]) == 'u') {
+        if (parseHexChar(text[end - 4 .. end])) |char| return .{ .char = char, .len = 6 };
+    }
+    if (end >= 5 and text[end - 1] == '}') {
+        var digits_start = end - 1;
+        while (digits_start > 0 and end - 1 - digits_start < max_braced_hex_digits and std.ascii.isHex(text[digits_start - 1])) digits_start -= 1;
+        if (digits_start >= 3 and text[digits_start - 1] == '{' and std.ascii.toLower(text[digits_start - 2]) == 'u' and text[digits_start - 3] == '\\') {
+            const char = parseHexChar(text[digits_start .. end - 1]) orelse return null;
+            return .{ .char = char, .len = end - (digits_start - 3) };
+        }
+    }
+    return null;
+}
+
+/// The most hex digits a braced spelling holds, as `terminalSafeEncodedTokenLen` reads one.
+const max_braced_hex_digits = 8;
+
+/// The character that `digits` stand for, or null when one is not a hex
+/// digit or the number is no character.
+fn parseHexChar(digits: []const u8) ?u21 {
+    if (digits.len == 0) return null;
+    for (digits) |digit| if (!std.ascii.isHex(digit)) return null;
+    return std.fmt.parseInt(u21, digits, 16) catch null;
 }
 
 fn eqlIgnoreCase(a: []const u8, b: []const u8) bool {
@@ -4835,6 +5660,536 @@ test "maskSecrets masks inline tokens" {
     try std.testing.expectEqualStrings("token [redacted] now", masked);
 }
 
+/// Fake tokens in the shapes of the Vercel and Google credentials fx holds.
+const vercel_and_google_tokens = [_][]const u8{
+    "vck_" ++ repeat("Fk0", 17) ++ "a",
+    "vca_" ++ repeat("Fk1", 8),
+    "AIza" ++ "SyD-fake0fake1fake2fake3fake4fake56",
+    "ya29." ++ "a0AfB_fakeAccessToken0123456789abcdefghijklmnop",
+    "1//0" ++ "gFakeRefreshToken0123456789-abcdefghijklmnopqrstuvwxyz",
+};
+
+test "maskSecrets masks every Vercel and Google token shape standing alone" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var into_buf: [256]u8 = undefined;
+    for (vercel_and_google_tokens) |token| {
+        const input = try arena.print("error echoing {s} in body", .{token});
+        try std.testing.expectEqualStrings("error echoing [redacted] in body", try maskSecrets(arena, input));
+        try std.testing.expectEqualStrings("error echoing [redacted] in body", maskSecretsInto(&into_buf, input));
+        try std.testing.expect(hasSecretToken(token));
+        const quoted = try arena.print("{{\"refresh_token\":\"{s}\"}}", .{token});
+        try std.testing.expectEqualStrings("{\"refresh_token\":\"[redacted]\"}", try maskSecrets(arena, quoted));
+    }
+}
+
+test "maskSecrets keeps text that only starts like a Vercel or Google token" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const kept = [_][]const u8{
+        // Python floor division by a long name: no refresh token starts `1//` and a letter.
+        "chunk = total * 1//number_of_workers_in_the_pool_today",
+        "x = 1//0",
+        "the vck_ prefix",
+        "vck_short",
+        "an AIza key",
+        "ya29.short",
+        "id_vck_" ++ repeat("a", 30),
+        "my1//0" ++ repeat("a", 40),
+    };
+    for (kept) |text| {
+        try std.testing.expectEqualStrings(text, try maskSecrets(arena_state.allocator(), text));
+        try std.testing.expect(!hasSecretToken(text));
+    }
+}
+
+test "maskSecrets masks each Vercel and Google token shape from its whole-token floor, and keeps one byte less" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const Floor = struct { prefix: []const u8, floor: usize };
+    const floors = [_]Floor{
+        .{ .prefix = "vck_", .floor = 16 },
+        .{ .prefix = "vca_", .floor = 16 },
+        .{ .prefix = "AIza", .floor = 16 },
+        .{ .prefix = "xai-", .floor = 16 },
+        .{ .prefix = "ya29.", .floor = 16 },
+        .{ .prefix = "1//0", .floor = 30 },
+    };
+    // A random body, as a key has: capitals and digits.
+    const body = "AbCdEf1234567890GhIjKl5678MnOp";
+    for (floors) |shape| {
+        for ([_]usize{ shape.floor, shape.floor + 1 }) |len| {
+            const token = try std.mem.concat(arena, u8, &.{ shape.prefix, body[0 .. len - shape.prefix.len] });
+            const text = try arena.print("rejected {s} now", .{token});
+            try std.testing.expectEqualStrings("rejected [redacted] now", try maskSecrets(arena, text));
+            try std.testing.expect(hasSecretToken(token));
+        }
+        const short = try std.mem.concat(arena, u8, &.{ shape.prefix, body[0 .. shape.floor - 1 - shape.prefix.len] });
+        const text = try arena.print("rejected {s} now", .{short});
+        try std.testing.expectEqualStrings(text, try maskSecrets(arena, text));
+    }
+    for ([_][]const u8{ "ya29.AbCdEf123456", "ya29.AbCdEf1234567" }) |token| {
+        const text = try arena.print("token {s} expired", .{token});
+        try std.testing.expectEqualStrings("token [redacted] expired", try maskSecrets(arena, text));
+    }
+    // A host name's labels are shorter than a token's body, and hold no capital.
+    for ([_][]const u8{ "ya29.internal-cluster.example.com.local", "ya29.ab1.cd2.ef3.gh4.ij5" }) |text| {
+        try std.testing.expectEqualStrings(text, try maskSecrets(arena, text));
+    }
+}
+
+test "maskSecrets masks a whole key of every shape that more token bytes follow" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const keys = [_][]const u8{
+        "vck_" ++ repeat("Fk0", 18) ++ "ab",
+        "vca_WE6v05tg7Z5jXlNPAK_XEPcHzfjsqrpsQE-BdrxHCH92lITZzOK8pMcG",
+        "AIzaSyD-fake0fake1fake2fake3fake4fake56",
+        "ya29.a0AfB_fakeAccessToken0123456789abcdefghijklmnop",
+        "1//0gFakeRefreshToken0123456789-abcdefghijklmnopqrstuvwxyz",
+        "xai-AbCdEf1234567890abcdef",
+        "ghp_" ++ repeat("Fk0", 12),
+    };
+    for (keys) |key| {
+        for ([_][]const u8{ "Suffix7Tail", "_more-bytes9", "x" }) |suffix| {
+            const text = try arena.print("rejected {s}{s} now", .{ key, suffix });
+            try std.testing.expectEqualStrings("rejected [redacted] now", try maskSecrets(arena, text));
+        }
+    }
+}
+
+test "maskSecrets keeps names, URL segments, host names, and numbers that only start like a Vercel or Google token" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const kept = [_][]const u8{
+        "call vca_register_device_driver(dev)",
+        "fn vck_compute_checksum_for_block() void",
+        "open https://vercel.com/acme/vca_dashboard_settings_page now",
+        "connect to ya29.internal-cluster.example.com.local:443",
+        "x = 1//0.0000000000000000000000000001",
+        "AIza.config.loader.module.settings.value",
+    };
+    for (kept) |text| {
+        try std.testing.expectEqualStrings(text, try maskSecrets(arena_state.allocator(), text));
+        try std.testing.expect(!hasSecretToken(text));
+    }
+}
+
+test "maskSecrets masks Vercel and Google tokens in their real formats, and keeps the period that ends a sentence" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const Case = struct { input: []const u8, masked: []const u8 };
+    const cases = [_]Case{
+        // A Vercel token is its start and 56 letters and digits; some
+        // scanners also let its body hold `_` and `-`.
+        .{ .input = "key vck_" ++ repeat("Ab3", 18) ++ "Xy ok", .masked = "key [redacted] ok" },
+        .{ .input = "key vca_WE6v05tg7Z5jXlNPAK_XEPcHzfjsqrpsQE-BdrxHCH92lITZzOK8pMcG ok", .masked = "key [redacted] ok" },
+        // A Google API key is `AIza` and 35 bytes.
+        .{ .input = "load AIzaSyD-fake0fake1fake2fake3fake4fake56 now", .masked = "load [redacted] now" },
+        // A shorter run with a capital or a digit is part of a key, as a
+        // provider's error text can quote one.
+        .{ .input = "load AIzaSyShortButStillThirtyBytes0 now", .masked = "load [redacted] now" },
+        // A longer run can hold a whole key, so it is masked whole.
+        .{ .input = "load AIzaConfigurationLoaderForTheWholeApplicationStack now", .masked = "load [redacted] now" },
+        // A service account's access token holds dots.
+        .{ .input = "auth ya29.c.b0Aaek" ++ repeat("Fk0_Fk1-", 12) ++ " done", .masked = "auth [redacted] done" },
+        .{ .input = "token ya29.a0AfB_fakeAccessToken0123456789abcdef. Next", .masked = "token [redacted]. Next" },
+        .{ .input = "token vck_" ++ repeat("Fk0", 18) ++ "ab. Next", .masked = "token [redacted]. Next" },
+        .{ .input = "refresh 1//0gFakeRefreshToken0123456789-abcdefghijklmnopqrstuvwxyz. Next", .masked = "refresh [redacted]. Next" },
+    };
+    for (cases) |case| {
+        try std.testing.expectEqualStrings(case.masked, try maskSecrets(arena_state.allocator(), case.input));
+        try std.testing.expect(hasSecretToken(case.input));
+    }
+}
+
+/// Room for one `mask_secrets` fuzz input.
+const mask_input_capacity = 1024;
+/// Room for every allocation that one `mask_secrets` input makes.
+const mask_arena_bytes = 64 * 1024;
+/// The most bytes a planted token holds past its shape's `min_bytes`.
+const max_planted_extra_bytes = 64;
+/// The most bytes a planted token holds.
+const max_planted_token_bytes = blk: {
+    var most: usize = 0;
+    for (inline_token_shapes) |shape| most = @max(most, shape.min_bytes);
+    break :blk most + max_planted_extra_bytes;
+};
+/// A `maskSecretsInto` buffer's size is this many bytes times a fuzzed byte.
+const into_size_step_bytes = 4;
+/// The bytes that stand on each side of a planted token.
+const planted_token_edges = " \n\t\"'`,;:()[]{}<>|=";
+/// One of these stands in each planted token's body, as in a random key.
+const upper_and_digit_bytes = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+
+/// How many bytes of `text[from..to]` the masker's spans cover.
+fn maskedBytesWithin(text: []const u8, from: usize, to: usize) usize {
+    var spans: SecretSpans = .{ .text = text };
+    var covered: usize = 0;
+    while (spans.next()) |span| {
+        const start = @max(span.prefix_end, from);
+        const end = @min(span.prefix_end + span.value_len, to);
+        if (start < end) covered += end - start;
+    }
+    return covered;
+}
+
+/// Checks the masker on fuzzed text with a token of a known shape planted in
+/// it. The input is read in this order: the shape, the token's extra length
+/// (a shape of one length reads none from its byte) and its bytes after the
+/// start, the place
+/// and value of one uppercase letter or digit among them, the byte on each
+/// side of it, the size of a
+/// `maskSecretsInto` buffer, the length of the text before the token, and the
+/// rest as the text around it. Every byte of the token is masked; the
+/// `maskSecretsInto` output is a prefix of the `maskSecrets` output, and the
+/// `maskSecretsTailInto` output is its end, as `expectCutShortIntoWithin`
+/// checks for the cut-short versions; and valid UTF-8 stays valid.
+fn fuzzMaskSecrets(_: void, smith: *std.testing.Smith) !void {
+    var input_buf: [mask_input_capacity]u8 = undefined;
+    var input: PieceFuzzInput = .{ .bytes = input_buf[0..smith.slice(&input_buf)] };
+    var storage: [mask_arena_bytes]u8 = undefined;
+    var fba: std.heap.FixedBufferAllocator = .init(&storage);
+    const arena = fba.allocator();
+
+    const shape = inline_token_shapes[input.pick(inline_token_shapes.len)];
+    var token_buf: [max_planted_token_bytes]u8 = undefined;
+    const token = token_buf[0 .. shape.min_bytes + input.pick(max_planted_extra_bytes + 1)];
+    @memcpy(token[0..shape.prefix.len], shape.prefix);
+    const body = token[shape.prefix.len..];
+    for (body) |*byte| byte.* = piece_alphabet[input.pick(piece_alphabet.len)];
+    body[input.pick(body.len)] = upper_and_digit_bytes[input.pick(upper_and_digit_bytes.len)];
+    const before = planted_token_edges[input.pick(planted_token_edges.len)];
+    const after = planted_token_edges[input.pick(planted_token_edges.len)];
+    const into_size = into_size_step_bytes * input.pick(256);
+    const lead_len = input.pick(256);
+    const around = input.bytes[input.at..];
+    const lead = around[0..@min(lead_len, around.len)];
+    const text = try std.mem.concat(arena, u8, &.{ lead, &.{before}, token, &.{after}, around[lead.len..] });
+
+    const token_start = lead.len + 1;
+    try std.testing.expectEqual(token.len, maskedBytesWithin(text, token_start, token_start + token.len));
+    try std.testing.expect(hasSecretToken(token));
+    const masked = try maskSecrets(arena, text);
+    var into_buf: [into_size_step_bytes * 255]u8 = undefined;
+    try std.testing.expect(std.mem.startsWith(u8, masked, maskSecretsInto(into_buf[0..into_size], text)));
+    try std.testing.expectEqualStrings(masked[masked.len -| into_size..], maskSecretsTailInto(into_buf[0..into_size], text, 0));
+    try expectCutShortIntoWithin(arena, text);
+    if (std.unicode.utf8ValidateSlice(text)) try std.testing.expect(std.unicode.utf8ValidateSlice(masked));
+}
+
+/// The size of the fixed buffers that the fuzz targets give
+/// `maskSecretsCutShortInto` and `maskSecretsCutShortTailInto`: far shorter
+/// than `cut_short_reach_bytes`, so most fuzzed texts run past what they keep.
+const cut_short_into_fuzz_bytes = 64;
+
+/// Fails unless `maskSecretsCutShortInto` writes a start of what
+/// `maskSecretsCutShort` returns for `text`, and
+/// `maskSecretsCutShortTailInto` an end of it.
+fn expectCutShortIntoWithin(arena: std.mem.Allocator, text: []const u8) !void {
+    const masked = try maskSecretsCutShort(arena, text);
+    var buf: [cut_short_into_fuzz_bytes]u8 = undefined;
+    try std.testing.expect(std.mem.startsWith(u8, masked, maskSecretsCutShortInto(buf.len, &buf, text)));
+    try std.testing.expect(std.mem.endsWith(u8, masked, maskSecretsCutShortTailInto(buf.len, &buf, text, 0)));
+}
+
+test "a key that never holds a dot ends at one, so a host name that starts like a key is no key" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    for ([_][]const u8{ "https://sk-docs.example.com/v1", "see xoxb-docs.example.com and xai-status.example.org", "github_pat_x.example.com" }) |text| {
+        try std.testing.expectEqualStrings(text, try maskSecretsCutShort(arena, text));
+    }
+    // The key before the dot is still masked; the text after it is not part
+    // of a key of these shapes.
+    try std.testing.expectEqualStrings("key [redacted].more", try maskSecrets(arena, "key sk-abcdefghijklmnopqrstuv.more"));
+    // `Bearer` tokens hold dots, as a JWT does, and stay masked whole.
+    const bearer = try maskSecrets(arena, "sent Bearer eyJhbGciOi.eyJzdWIiOiIx.c2lnbmF0dXJl now");
+    for ([_][]const u8{ "eyJhbGciOi", "eyJzdWIiOiIx", "c2lnbmF0dXJl" }) |piece| try std.testing.expect(std.mem.find(u8, bearer, piece) == null);
+}
+
+test "the text mask hides a URL host that holds a key in any label, after any //" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const text = "upstream refused https://api.sk-proj-abc.../v1 and https://AKIAIOSFODNN7EXAMPLE.example.com/v1 and https://user@ya29.a0AfBfakeAccessToken0123456789.example.com:443/v1 and https://example.com//api.ghp_SplitValue123456\u{2026}/x";
+    const want = "upstream refused https://[redacted]/v1 and https://[redacted]/v1 and https://[redacted]/v1 and https://example.com//[redacted]/x";
+    try std.testing.expectEqualStrings(want, try maskSecrets(arena, text));
+    try std.testing.expectEqualStrings(want, try maskSecretsCutShort(arena, text));
+    var buf: [512]u8 = undefined;
+    try std.testing.expectEqualStrings(want, maskSecretsCutShortInto(buf.len, &buf, text));
+    // User info before such a host hides with it, a token used as a user name too.
+    const user_token = "clone https://ghp_" ++ repeat("A", 36) ++ "@sk-production-server.example.com/r.git now";
+    for ([_][]const u8{ try maskSecrets(arena, user_token), try maskSecretsCutShort(arena, user_token) }) |masked| {
+        try std.testing.expectEqualStrings("clone https://[redacted]/r.git now", masked);
+    }
+    // A host that only starts like a key, and a `//` that starts no host, stay.
+    for ([_][]const u8{"see https://sk-docs.example.com/v1 and a // comment and //docs.example.com"}) |plain| {
+        try std.testing.expectEqualStrings(plain, try maskSecretsCutShort(arena, plain));
+    }
+}
+
+test "hostHoldsKey finds a key in any label of a host, in any case, and leaves names that only start like one" {
+    for ([_][]const u8{
+        "ya29.a0AfBfakeAccessToken0123456789.example.com",
+        "api.ya29.c.a0AfBfakeAccessToken0123456789",
+        "api.ya29.a0AfBfake...",
+        "ya29.aafbfakeaccesstokenabcdefgh.invalid",
+        "YA29.a0AfBfakeAccessToken0123456789.example.com",
+        "aizasydfake0fake1fake2fake3fake4fake56.invalid",
+        "api.sk-proj-abc...",
+        "SK-PROJ-ABC...",
+        "AKIAIOSFODNN7EXAMPLE.example.com",
+        "a.b.akiaiosfodnn7example:8443",
+        "api.akiaiosfod...:443",
+        "AIzaSyD...",
+        "api.aizasyd...:443",
+        "ya29.a0AfBfake....example.com",
+        "api.YA29.c.abc...example.com:443",
+        "api.ghp_SplitValue123456...",
+        "api.ghp_SplitValue123456\u{2026}",
+        "api.sk-proj-abc\u{2026}",
+        "api.ghp_" ++ repeat("A", 36) ++ ".example.com",
+        "api.vck_FakeKey0123456789abcdef.example.com",
+    }) |host| try std.testing.expect(hostHoldsKey(host));
+    for ([_][]const u8{ "ya29.docs.example.com", "xya29.a0AfBfakeAccessToken0123456789", "docs.example.com", "sk-docs.example.com", "akamai.example.com", "a.example.com...", "" }) |host| {
+        try std.testing.expect(!hostHoldsKey(host));
+    }
+    // Labels that each start like a dotted key but hold none are read once.
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    var many: std.ArrayList(u8) = .empty;
+    for (0..20_000) |_| try many.appendSlice(arena_state.allocator(), "ya29.docs.");
+    try std.testing.expect(!hostHoldsKey(many.items));
+}
+
+test "maskSecretsCutShortInto writes a start and maskSecretsCutShortTailInto an end of what maskSecretsCutShort returns" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const cut_key = "ghp_SplitValue0123456789ABCDEFGHIJKL... ";
+    for (0..cut_key.len) |lead| {
+        var text: std.ArrayList(u8) = .empty;
+        try text.appendNTimes(arena, 'a', lead);
+        if (lead > 0) text.items[lead - 1] = ' ';
+        while (text.items.len < 2048) try text.appendSlice(arena, cut_key);
+        try expectCutShortIntoWithin(arena, text.items);
+        var buf: [cut_short_into_fuzz_bytes]u8 = undefined;
+        try std.testing.expect(std.mem.find(u8, maskSecretsCutShortInto(buf.len, &buf, text.items), "Split") == null);
+        try std.testing.expect(std.mem.find(u8, maskSecretsCutShortTailInto(buf.len, &buf, text.items, 0), "Split") == null);
+    }
+}
+
+test "maskSecrets masks a token of every known shape planted in fuzzed text" {
+    try std.testing.fuzz({}, fuzzMaskSecrets, .{
+        .corpus = &(@import("fuzz_seed").slices(.{
+            "\x00\x00" ++ "fake0token1body2bytes3here4fake5" ++ " \x10\x08" ++ "curl -H x: ",
+            "\x06\x05" ++ "Fk0Fk0Fk0Fk0Fk0Fk0Fk0Fk0Fk0Fk0" ++ " \n\x40\x10" ++ "error echoing  in body",
+            "\x07\x02" ++ "Fk1Fk1Fk1Fk1Fk1Fk1Fk1Fk1Fk1Fk1" ++ "\"\"\x20\x0e" ++ "{\"token\":\"x\"}",
+            "\x08\x00" ++ "SyD-fake0fake1fake2fake3fake4fake56" ++ "==\x30\x0f" ++ "GEMINI_API_KEY=x and more",
+            "\x09\x30" ++ "a0AfB_fakeAccessToken0123456789abcdefghijklmnop" ++ " \t\x10\x07" ++ "Bearer here",
+            "\x0a\x40" ++ "gFakeRefreshToken0123456789-abcdefghijklmnopqrstuvwxyz" ++ "\"\"\x00\x12" ++ "{\"refresh_token\":\"\"}",
+        }) ++ @import("fuzz_corpus").mask_secrets.*),
+    });
+}
+
+test "every saved input of the mask_secrets fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").mask_secrets, mask_input_capacity);
+}
+
+/// A kind of terminal escape sequence that a planted token follows in the
+/// `mask_after_escape` fuzz target: what starts it, whether parameter bytes
+/// (0x30 to 0x3f) may follow, and its lowest final byte, before which come
+/// intermediate bytes (0x20 to 0x2f) (ECMA-48 sections 5.3 and 5.4).
+const PlantedEscape = struct { intro: []const u8, parameters: bool, lowest_final: u8 };
+const planted_escapes = [_]PlantedEscape{
+    .{ .intro = "\x1b[", .parameters = true, .lowest_final = 0x40 },
+    .{ .intro = "\x9b", .parameters = true, .lowest_final = 0x40 },
+    .{ .intro = "\u{9b}", .parameters = true, .lowest_final = 0x40 },
+    .{ .intro = "\\u001b[", .parameters = true, .lowest_final = 0x40 },
+    .{ .intro = "\\x1b[", .parameters = true, .lowest_final = 0x40 },
+    .{ .intro = "\x1b", .parameters = false, .lowest_final = 0x30 },
+};
+/// The most parameter or intermediate bytes a planted escape sequence holds.
+const max_planted_escape_run = 8;
+
+/// Checks the masker on fuzzed text that holds a terminal escape sequence and
+/// then a secret: a token of a known shape, whole or ended by a cut marker,
+/// or a sensitive assignment. The input is read in this order: the escape
+/// kind, its parameter and intermediate counts and bytes, its final byte, the
+/// token's shape, length, and bytes, as `fuzzMaskSecrets` reads them, what is
+/// planted (`PlantedSecret`), an assignment's name, where a cut marker ends a
+/// cut token, the length of the text before the escape, and the rest as the
+/// text around it. A line break stands before the escape, so the text before
+/// it cannot make the escape part of an assignment's value. A whole token is
+/// masked whole, and `hasSecretToken` finds it after its escape; a cut token
+/// is the end of the text, and `maskSecretsCutShort` leaves no byte of it,
+/// nor do its fixed-buffer versions (`expectCutShortIntoWithin`); an
+/// assignment's value is masked whole.
+fn fuzzMaskAfterEscape(_: void, smith: *std.testing.Smith) !void {
+    var input_buf: [mask_input_capacity]u8 = undefined;
+    var input: PieceFuzzInput = .{ .bytes = input_buf[0..smith.slice(&input_buf)] };
+    var storage: [mask_arena_bytes]u8 = undefined;
+    var fba: std.heap.FixedBufferAllocator = .init(&storage);
+    const arena = fba.allocator();
+
+    const kind = planted_escapes[input.pick(planted_escapes.len)];
+    var escape: std.ArrayList(u8) = .empty;
+    try escape.appendSlice(arena, kind.intro);
+    if (kind.parameters) {
+        for (0..input.pick(max_planted_escape_run + 1)) |_| try escape.append(arena, @intCast(0x30 + input.pick(0x10)));
+    }
+    for (0..input.pick(max_planted_escape_run + 1)) |_| try escape.append(arena, @intCast(0x20 + input.pick(0x10)));
+    var final: u8 = @intCast(kind.lowest_final + input.pick(0x7f - kind.lowest_final));
+    // `ESC [` starts a control sequence rather than ending one. A `\` right
+    // before the token reads as a text escape of its first byte, as in a
+    // JSON string, so `planted_token_edges` leaves it out too.
+    if ((!kind.parameters and final == '[') or final == '\\') final = 'B';
+    try escape.append(arena, final);
+
+    const shape = inline_token_shapes[input.pick(inline_token_shapes.len)];
+    var token_buf: [max_planted_token_bytes]u8 = undefined;
+    const token = token_buf[0 .. shape.min_bytes + input.pick(max_planted_extra_bytes + 1)];
+    @memcpy(token[0..shape.prefix.len], shape.prefix);
+    const body = token[shape.prefix.len..];
+    for (body) |*byte| byte.* = piece_alphabet[input.pick(piece_alphabet.len)];
+    body[input.pick(body.len)] = upper_and_digit_bytes[input.pick(upper_and_digit_bytes.len)];
+    const planted_kinds = comptime std.enums.values(PlantedSecret);
+    const planted = planted_kinds[input.pick(planted_kinds.len)];
+    const key = planted_secret_keys[input.pick(planted_secret_keys.len)];
+    const secret = switch (planted) {
+        .whole => token,
+        .cut => token[0 .. shape.prefix.len + 1 + input.pick(body.len)],
+        .assignment => try std.mem.concat(arena, u8, &.{ key, "=", body }),
+    };
+    const lead_len = input.pick(256);
+    const around = input.bytes[input.at..];
+    const lead = around[0..@min(lead_len, around.len)];
+    const tail: []const u8 = if (planted == .cut) "..." else try std.mem.concat(arena, u8, &.{ " ", around[lead.len..] });
+    const text = try std.mem.concat(arena, u8, &.{ lead, "\n", escape.items, secret, tail });
+
+    const secret_start = lead.len + 1 + escape.items.len;
+    const secret_end = secret_start + secret.len;
+    switch (planted) {
+        .whole => {
+            try std.testing.expectEqual(token.len, maskedBytesWithin(text, secret_start, secret_end));
+            try std.testing.expect(hasSecretToken(try std.mem.concat(arena, u8, &.{ escape.items, token })));
+        },
+        .cut => {
+            const masked = try maskSecretsCutShort(arena, text);
+            try std.testing.expect(std.mem.endsWith(u8, masked, redaction_marker) or std.mem.endsWith(u8, masked, redaction_marker ++ "..."));
+            try expectCutShortIntoWithin(arena, text);
+        },
+        .assignment => try std.testing.expectEqual(body.len, maskedBytesWithin(text, secret_end - body.len, secret_end)),
+    }
+}
+
+/// What the `mask_after_escape` fuzz target plants after its escape sequence:
+/// a whole token, a token that a cut marker ends, or a sensitive assignment
+/// whose value is the token's body.
+const PlantedSecret = enum { whole, cut, assignment };
+/// The names of the assignments that target plants, by each rule of
+/// `isSecretKey`: whole names and names that hold a part.
+const planted_secret_keys = [_][]const u8{ "DATABASE_URL", "passwd", "OPENAI_API_KEY", "api_token" };
+
+test "maskSecretsCutShort masks a whole or cut token right after a fuzzed terminal escape sequence" {
+    try std.testing.fuzz({}, fuzzMaskAfterEscape, .{
+        .corpus = &(@import("fuzz_seed").slices(.{
+            "\x00\x01\x01\x00\x2d\x00\x00" ++ "fake0token1body2bytes3here4fake5" ++ "\x00\x00" ++ "\x00\x10" ++ "Key ",
+            "\x00\x01\x01\x00\x2d\x00\x00" ++ "fake0token1body2bytes3here4fake5" ++ "\x01\x05\x00\x00" ++ "a",
+            "\x05\x01\x08\x18\x00\x00" ++ "fake0token1body2bytes3here4fake5" ++ "\x01\x02\x00\x00",
+            "\x02\x02\x01\x07\x00\x2d\x00\x00" ++ "fake0token1body2bytes3here4fake5" ++ "\x00\x00\x00\x00" ++ "\xc5\x9b",
+            "\x03\x01\x01\x00\x2d\x06\x05" ++ "Fk0Fk0Fk0Fk0Fk0Fk0Fk0Fk0Fk0Fk0" ++ "\x00\x01\x30\x08" ++ "{\"e\":\"x\"}",
+        }) ++ @import("fuzz_corpus").mask_after_escape.*),
+    });
+}
+
+test "every saved input of the mask_after_escape fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").mask_after_escape, mask_input_capacity);
+}
+
+test "maskSecrets masks the keys of fx's own providers, whole or cut short" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    // An AI Gateway key, a Google API key, an xAI key, a Vercel sign-in
+    // token, and a Google sign-in access token.
+    for ([_][]const u8{
+        "vck_AbCdEf1234567890abcdef",
+        "AIzaSyAbCdEf1234567890abcdefGHIJKLMNOPQ",
+        "xai-AbCdEf1234567890abcdef",
+        "vca_AbCdEf1234567890abcdef",
+        "ya29.a0AbCdEf1234567890abcdef-GhIj_KlMn",
+    }) |key| {
+        const whole = try arena.print("Invalid key {s} for this team.", .{key});
+        try std.testing.expectEqualStrings("Invalid key [redacted] for this team.", try maskSecrets(arena, whole));
+        const cut = try arena.print("Invalid key {s}... for this team.", .{key[0..12]});
+        try std.testing.expectEqualStrings("Invalid key [redacted]... for this team.", try maskSecretsCutShort(arena, cut));
+    }
+    // A prefix inside a word starts no key, and a short word is no key.
+    for ([_][]const u8{ "header x-xai-token-auth-value-long", "run xai-grok-cli now", "see AIzaWord.", "foo_vca_AbCdEf1234567890", "see ya29.x now" }) |text| {
+        try std.testing.expectEqualStrings(text, try maskSecrets(arena, text));
+    }
+}
+
+test "a key right after a terminal escape sequence written out as text is masked" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    // A provider's JSON error body escapes ESC as `\u001b`, and fx shows it
+    // as `\x1b`, so the sequence before a key is text, not the byte.
+    const cases = [_]struct { raw: []const u8, masked: []const u8 }{
+        .{ .raw = "{\"message\":\"\\u001b[31mvck_AnsiSecret12345678\\u001B[0m\"}", .masked = "{\"message\":\"\\u001b[31m[redacted]\\u001B[0m\"}" },
+        .{ .raw = "{\"m\":\"\\u001b[31mxai-AnsiCut1...\"}", .masked = "{\"m\":\"\\u001b[31m[redacted]...\"}" },
+        .{ .raw = "{\"m\":\"\\u001b(BAKIA0123456789ABCDEF\"}", .masked = "{\"m\":\"\\u001b(B[redacted]\"}" },
+        .{ .raw = "shown \\x1b[31mya29.AnsiSecret12345678", .masked = "shown \\x1b[31m[redacted]" },
+    };
+    for (cases) |case| {
+        try std.testing.expectEqualStrings(case.masked, try maskSecretsCutShort(arena, case.raw));
+    }
+    // Text that only looks like the end of a sequence still joins the word.
+    for ([_][]const u8{ "plain [31mvck_AnsiSecret12345678", "spelled \\u01b[31mvck_AnsiSecret12345678", "word \\u001x[31mvck_AnsiSecret12345678" }) |text| {
+        try std.testing.expectEqualStrings(text, try maskSecrets(arena, text));
+    }
+}
+
+test "a key right after a character that a JSON string or terminal-safe text spells out is masked" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    // A provider's raw JSON error body, which a StopFailure hook gets, spells
+    // a line break or a tab as `\n` or `\t` (RFC 8259 section 7), and fx's
+    // terminal-safe text spells a control byte as `\x0a` or `\u{009b}`.
+    const cases = [_]struct { raw: []const u8, masked: []const u8 }{
+        .{ .raw = "{\"m\":\"key:\\nvck_LeakNewline123456\\ttab:\\tya29.LeakTabWhole123456\"}", .masked = "{\"m\":\"key:\\n[redacted]\\ttab:\\t[redacted]\"}" },
+        .{ .raw = "{\"m\":\"cut:\\nvca_LeakNlCut1...\\rxai-LeakCrCut\u{2026}\"}", .masked = "{\"m\":\"cut:\\n[redacted]...\\r[redacted]\u{2026}\"}" },
+        .{ .raw = "\\fvck_LeakFormFeed123456 \\bvck_LeakBackspace12345 \\tAKIA0123456789ABCDEF", .masked = "\\f[redacted] \\b[redacted] \\t[redacted]" },
+        .{ .raw = "\\u000avck_LeakJsonHex123456 \\x0avca_LeakShownHex12345 \\u{9}ya29.LeakBraced123456", .masked = "\\u000a[redacted] \\x0a[redacted] \\u{9}[redacted]" },
+        // C1 CSI spelled out, as JSON, as fx shows it, and in upper case.
+        .{ .raw = "plain \\u009b31mvck_LeakC1Json12345678 \\u{009b}31mvca_LeakC1Term12345678 \\x9b31mya29.LeakC1Hex12345678", .masked = "plain \\u009b31m[redacted] \\u{009b}31m[redacted] \\x9b31m[redacted]" },
+        .{ .raw = "\\U009B1mvck_LeakC1Upper12345678 \\X9B1mxai-AnsiCut1...", .masked = "\\U009B1m[redacted] \\X9B1m[redacted]..." },
+    };
+    for (cases) |case| {
+        try std.testing.expectEqualStrings(case.masked, try maskSecretsCutShort(arena, case.raw));
+    }
+    // A spelled letter joins the word, as the letter does, and so does text
+    // that only looks like a spelled character or a C1 CSI.
+    for ([_][]const u8{
+        "\\u0041vck_AbCdEf1234567890abcdef",
+        "\\x41vca_AbCdEf1234567890abcdef",
+        "\\qvck_AbCdEf1234567890abcdef",
+        "\\u00avck_AbCdEf1234567890abcdef",
+        "\\u009c31mvck_AbCdEf1234567890abcdef",
+        "\\x9g31mvck_AbCdEf1234567890abcdef",
+        "\\nfoo_vca_AbCdEf1234567890abcdef",
+    }) |text| {
+        try std.testing.expectEqualStrings(text, try maskSecretsCutShort(arena, text));
+    }
+}
+
 test "maskSecrets preserves inline-key substrings inside ordinary tokens" {
     const alloc = std.testing.allocator;
     const input = "printf output > ask-turn-default-auto.txt";
@@ -4866,6 +6221,34 @@ test "maskSecrets masks expanded model-facing secret patterns" {
         masked,
     );
     try std.testing.expect(std.mem.find(u8, masked, "AKIA0123456789ABCDEF") == null);
+}
+
+test "maskSecrets masks the user and password of an http URL as of an https one" {
+    const alloc = std.testing.allocator;
+    const cases = [_]struct { input: []const u8, masked: []const u8 }{
+        .{ .input = "url=http://alice:hunter2@example.com/a", .masked = "url=http://[redacted]@example.com/a" },
+        .{ .input = "curl http://alice:hunter2@example.com", .masked = "curl http://[redacted]@example.com" },
+        // No password, or no user part at all, holds no credential.
+        .{ .input = "http://alice@example.com/a", .masked = "http://alice@example.com/a" },
+        .{ .input = "http://example.com/a?b=c@d", .masked = "http://example.com/a?b=c@d" },
+        // A scheme is the same in any case (RFC 3986 3.1).
+        .{ .input = "HTTP://bob:hunter2@example.com/b", .masked = "HTTP://[redacted]@example.com/b" },
+        .{ .input = "url=Https://bob:hunter2@example.com", .masked = "url=Https://[redacted]@example.com" },
+        .{ .input = "HTTP://bob@example.com/b", .masked = "HTTP://bob@example.com/b" },
+    };
+    for (cases) |case| {
+        const masked = try maskSecrets(alloc, case.input);
+        defer if (masked.ptr != case.input.ptr) alloc.free(masked);
+        try std.testing.expectEqualStrings(case.masked, masked);
+    }
+    // In a tool payload, the credentials read on to their `@` over what
+    // reads as a break, as an https URL's do.
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const split = try maskToolSecrets(arena_state.allocator(), "{\"command\":\"echo ok\\nhttp://user:pass\\\\nLEAK_HTTP_SPLIT@example.com\"}");
+    try std.testing.expect(std.mem.find(u8, split, "LEAK_HTTP_SPLIT") == null);
+    const upper = try maskToolSecrets(arena_state.allocator(), "{\"extra\":\"HTTP://bob:LEAK_UPPER_HTTP@example.com/b\"}");
+    try std.testing.expect(std.mem.find(u8, upper, "LEAK_UPPER_HTTP") == null);
 }
 
 test "maskSecrets masks a password passed as a command flag" {
@@ -5836,6 +7219,25 @@ test "secretSafePrefixLen never keeps part of a key or token the cut splits" {
     }
 }
 
+test "secretSafePrefixLen leaves out a key whose cut marker the cut splits or drops" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // Each key is too short for `maskSecrets` to find whole, so only its cut
+    // marker lets a mask find it. A cut at or inside the marker drops it.
+    const head = "the provider said ";
+    for ([_][]const u8{ "\u{2026}", "..." }) |marker| {
+        const value = try std.mem.concat(arena, u8, &.{ head, "vck_LeakCut", marker, " and more" });
+        const marker_start = head.len + "vck_LeakCut".len;
+        for (head.len..marker_start + marker.len + 1) |cut| {
+            const kept = value[0..secretSafePrefixLen(value, cut)];
+            const masked = try maskSecretsCutShort(arena, kept);
+            try std.testing.expect(std.mem.find(u8, masked, "vck_Leak") == null);
+        }
+    }
+}
+
 test "secretSafePrefixLen leaves out a URL whose credential the cut splits" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
@@ -6201,6 +7603,284 @@ test "maskSecretsCutShort masks a secret a cut marker ends and leaves other text
     const long_partial = try arena.alloc(u8, "xsk-...".len * 30000);
     for (long_partial, 0..) |*byte, index| byte.* = "xsk-..."[index % "xsk-...".len];
     _ = try maskSecretsCutShort(arena, long_partial);
+}
+
+test "a key right after a terminal escape sequence is masked, whole or cut short" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const github = "ghp_" ++ repeat("A", 36);
+    const whole_cases = [_]struct { text: []const u8, masked: []const u8 }{
+        .{ .text = "Key \x1b[1m" ++ github ++ "\x1b[0m was rejected.", .masked = "Key \x1b[1m[redacted]\x1b[0m was rejected." },
+        .{ .text = "\x1b[38;5;196msk-proj-abcdefghijklmnop\x1b[0m", .masked = "\x1b[38;5;196m[redacted]\x1b[0m" },
+        .{ .text = "id \x1b[4mAKIA1234567890ABCDEF\x1b[24m", .masked = "id \x1b[4m[redacted]\x1b[24m" },
+        .{ .text = "\u{9b}1m" ++ github, .masked = "\u{9b}1m[redacted]" },
+        .{ .text = "\x1b(B" ++ github, .masked = "\x1b(B[redacted]" },
+        .{ .text = "\x1b7" ++ github, .masked = "\x1b7[redacted]" },
+        .{ .text = "\x1b(0" ++ github, .masked = "\x1b(0[redacted]" },
+        .{ .text = "\x1b#8AKIA1234567890ABCDEF", .masked = "\x1b#8[redacted]" },
+    };
+    for (whole_cases) |case| {
+        try std.testing.expectEqualStrings(case.masked, try maskSecrets(arena, case.text));
+        try std.testing.expect(hasSecretToken(case.text));
+    }
+
+    const cut_cases = [_]struct { text: []const u8, masked: []const u8 }{
+        .{ .text = "Key \x1b[1mghp_AnsiKey123456...\x1b[0m", .masked = "Key \x1b[1m[redacted]...\x1b[0m" },
+        .{ .text = "\x1b[31;1mxoxb-12\u{2026}", .masked = "\x1b[31;1m[redacted]\u{2026}" },
+        .{ .text = "\x1b(Bsk-proj-abc...", .masked = "\x1b(B[redacted]..." },
+        .{ .text = "\x1b(0sk-proj-abc...", .masked = "\x1b(0[redacted]..." },
+    };
+    for (cut_cases) |case| {
+        try std.testing.expectEqualStrings(case.masked, try maskSecretsCutShort(arena, case.text));
+    }
+
+    // A long run of digits, which can sit inside a control sequence but
+    // cannot end one, is walked once, not once for each start in it.
+    const digits = try arena.alloc(u8, 400_000);
+    @memset(digits, '1');
+    try std.testing.expectEqualStrings(digits, try maskSecretsCutShort(arena, digits));
+    const styled = try std.mem.concat(arena, u8, &.{ "\x1b[", digits, "m", github });
+    try std.testing.expect(std.mem.endsWith(u8, try maskSecrets(arena, styled), "m[redacted]"));
+    // So is a long run of intermediate bytes before digits.
+    const spaces = try arena.alloc(u8, 400_000);
+    @memset(spaces, ' ');
+    const spaced = try std.mem.concat(arena, u8, &.{ spaces, digits });
+    try std.testing.expectEqualStrings(spaced, try maskSecretsCutShort(arena, spaced));
+    const designated = try std.mem.concat(arena, u8, &.{ "\x1b", spaces, "0", github });
+    try std.testing.expect(std.mem.endsWith(u8, try maskSecrets(arena, designated), " 0[redacted]"));
+
+    // A token that runs into the name of a sensitive assignment is masked
+    // with the assignment's value, which is not token-shaped.
+    for ([_][]const u8{
+        "\x1b[1mBearer OPENAI_API_KEY=opaque/secret+value\x1b[0m",
+        "curl -H Bearer OPENAI_API_KEY=opaque/secret+value",
+        "\x1b[1mAIza" ++ repeat("X", 12) ++ "_API_KEY=opaque/secret+value",
+        "sk-proj-abcdefghijklmnopOPENAI_API_KEY=opaque/secret+value",
+        "\x1b[1mBearer OPENAI_API_KEY=\"opaque secret+value\"\x1b[0m",
+        "\x1b[1mBearer OPENAI_API_KEY='opaque secret+value'",
+        "\x1b[1mBearer OPENAI_API_KEY=opaque/secret+value...",
+        "\x1b[1mBearer MY_TOKEN_X=opaque/secret+value",
+        "\x1b[1mghp_" ++ repeat("A", 36) ++ "_API_KEY=opaque/secret+value",
+        "\x1b[31m\x1b[1mBearer x.OPENAI_API_KEY=opaque/secret+value",
+        "{\"q\":\"\x1b[1mBearer OPENAI_API_KEY=opaque/secret+value\"}",
+        "{\"q\":\"\x1b[1mBearer OPENAI_API_KEY=opaque/secret+value\\u001b[0m and more\"}",
+    }) |text| {
+        for ([_][]const u8{ try maskSecrets(arena, text), try maskSecretsCutShort(arena, text) }) |masked| {
+            try std.testing.expect(std.mem.find(u8, masked, "opaque") == null);
+            try std.testing.expect(std.mem.find(u8, masked, "secret+value") == null);
+            try std.testing.expect(std.mem.find(u8, masked, "abcdefghijklmnop") == null);
+        }
+    }
+
+    // A key start inside a word is still not a key, escape or not.
+    for ([_][]const u8{ "Xghp_AnsiKey123456...", "[1mghp_AnsiKey123456...", "\x1b[1mXghp_AnsiKey123456..." }) |text| {
+        try std.testing.expectEqualStrings(text, try maskSecretsCutShort(arena, text));
+    }
+}
+
+test "a secret assignment, a password, or a cookie right after a terminal escape sequence is masked" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    for ([_][]const u8{
+        "A=\x1b[1mDATABASE_URL=postgres://u:topsecret@h/db\x1b[0m",
+        "B=\x1b[1mpasswd=topsecret\x1b[0m",
+        "\x1b(Bpasswd=topsecret",
+        "{\"e\":\"\\u001b[1mpasswd=topsecret\\u001b[0m\"}",
+        "\x1b[1mpassword: topsecret",
+        "\x1b[1mCookie: sid=topsecret",
+    }) |text| {
+        for ([_][]const u8{ try maskSecrets(arena, text), try maskSecretsCutShort(arena, text) }) |masked| {
+            try std.testing.expect(std.mem.find(u8, masked, "topsecret") == null);
+        }
+    }
+
+    // A key name inside a word is still not a key name, escape or not.
+    const inside = "\x1b[1mXpasswd=shown";
+    try std.testing.expectEqualStrings(inside, try maskSecretsCutShort(arena, inside));
+}
+
+test "a password field after a C1 CSI that a JSON string spells is masked" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    for ([_][]const u8{
+        "{\"e\":\"\\u009b1mpassword: topsecret\"}",
+        "{\"e\":\"\\u009B1mpassword: topsecret\\u009b0m\"}",
+        "{\"e\":\"\\u009b1m\\u009b31mpassword: topsecret\"}",
+    }) |text| {
+        for ([_][]const u8{ try maskSecrets(arena, text), try maskSecretsCutShort(arena, text) }) |masked| {
+            try std.testing.expect(std.mem.find(u8, masked, "topsecret") == null);
+        }
+    }
+
+    // Another character past ASCII before the key is text, so the key is in
+    // the middle of the line.
+    const other = "{\"e\":\"\\u00e91mpassword: shown here\"}";
+    try std.testing.expectEqualStrings(other, try maskSecretsCutShort(arena, other));
+}
+
+test "a password flag or a netrc password right after a terminal escape sequence is masked" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    for ([_][]const u8{
+        "psql \x1b[1m--password topsecret",
+        "\x1b[1m--passwd topsecret\x1b[0m",
+        "{\"e\":\"psql \\u001b[1m--password topsecret\"}",
+        "{\"e\":\"psql \\u009b1m--password topsecret\"}",
+        "\x1b[1mpassword topsecret",
+        "machine h login u \x1b[1mpassword topsecret",
+        "{\"e\":\"\\u001b[1mpassword topsecret\"}",
+        "{\"e\":\"\\u009b1mpassword topsecret\"}",
+    }) |text| {
+        for ([_][]const u8{ try maskSecrets(arena, text), try maskSecretsCutShort(arena, text) }) |masked| {
+            try std.testing.expect(std.mem.find(u8, masked, "topsecret") == null);
+        }
+    }
+
+    // A flag or a keyword inside a word is still text, escape or not.
+    for ([_][]const u8{ "\x1b[1mX--password shown", "\x1b[1mXpassword shown" }) |text| {
+        try std.testing.expectEqualStrings(text, try maskSecretsCutShort(arena, text));
+    }
+}
+
+test "a terminal escape sequence ends at its final byte, and a letter's last byte ends none" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // `ESC 7` and `ESC ( 0` end at `7` and `0`, so the `X` after them is
+    // text. `ś`, `Û`, `ě`, and `‛` end in 0x9b, a UTF-8 continuation byte
+    // there, not C1 CSI.
+    const github = "ghp_" ++ repeat("A", 36);
+    for ([_][]const u8{ "\x1b7X", "\x1b(0X", "\\x1b7X", "śX", "ÛX", "ěX", "\u{201b}X" }) |lead| {
+        const cut = try std.mem.concat(arena, u8, &.{ lead, "ghp_AnsiKey123456..." });
+        try std.testing.expectEqualStrings(cut, try maskSecretsCutShort(arena, cut));
+        const whole = try std.mem.concat(arena, u8, &.{ lead, github });
+        try std.testing.expectEqualStrings(whole, try maskSecrets(arena, whole));
+        try std.testing.expect(!hasSecretToken(whole));
+    }
+
+    // C1 CSI, alone after ASCII or at the start, or in its UTF-8 form,
+    // still starts a control sequence.
+    for ([_][]const u8{ "\x9b1m", "a \x9b1m", "\u{9b}1m", "ś\u{9b}1m" }) |lead| {
+        const whole = try std.mem.concat(arena, u8, &.{ lead, github });
+        const masked = try std.mem.concat(arena, u8, &.{ lead, "[redacted]" });
+        try std.testing.expectEqualStrings(masked, try maskSecrets(arena, whole));
+    }
+}
+
+test "a token that runs into a quoted sensitive assignment is masked through the rest of its shell word" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    for ([_][]const u8{
+        "echo ok\nBearer OPENAI_API_KEY='part1'part2_leaked",
+        "echo ok\nBearer OPENAI_API_KEY=\"part1\"part2_leaked",
+        "echo ok\nOPENAI_API_KEY='part1'part2_leaked",
+    }) |text| {
+        const masked = try maskToolSecrets(arena, text);
+        try std.testing.expect(std.mem.find(u8, masked, "part1") == null);
+        try std.testing.expect(std.mem.find(u8, masked, "part2_leaked") == null);
+        try std.testing.expect(std.mem.startsWith(u8, masked, "echo ok\n"));
+    }
+}
+
+test "an AWS access key that runs into a sensitive assignment is masked through its value" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    for ([_][]const u8{
+        "AKIATOKEN12345678901=opaque/secret",
+        "\x1b[1mAKIATOKEN12345678901=opaque/secret\x1b[0m",
+    }) |text| {
+        for ([_][]const u8{ try maskSecrets(arena, text), try maskSecretsCutShort(arena, text) }) |masked| {
+            try std.testing.expect(std.mem.find(u8, masked, "opaque") == null);
+        }
+    }
+}
+
+test "an assignment value that ends in a nested assignment's name is masked through its quoted value" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    try std.testing.expectEqualStrings("curl -H [redacted]\" done", try maskSecrets(arena, "curl -H Bearer OPENAI_API_KEY=PASSWORD=\"opaque secret+value\" done"));
+    try std.testing.expectEqualStrings("env OPENAI_API_KEY=[redacted]' done", try maskSecrets(arena, "env OPENAI_API_KEY=MY_TOKEN='opaque secret+value' done"));
+    try std.testing.expectEqualStrings("env OPENAI_API_KEY=[redacted]\" done", try maskSecrets(arena, "env OPENAI_API_KEY=x=\"opaque secret+value\" done"));
+
+    for ([_][]const u8{
+        "Bearer OPENAI_API_KEY=PASSWORD=\"opaque secret+value\"",
+        "Bearer OPENAI_API_KEY=MY_TOKEN='opaque secret+value'",
+        "\x1b[1mBearer OPENAI_API_KEY=PASSWORD=\"opaque secret+value\"\x1b[0m",
+        "Bearer OPENAI_API_KEY=A_TOKEN=PASSWORD=\"opaque secret+value\"",
+        "ghp_" ++ repeat("A", 36) ++ "_API_KEY=PASSWORD=\"opaque secret+value\"",
+        "OPENAI_API_KEY=PASSWORD=\"opaque secret+value\" after",
+        "Bearer OPENAI_API_KEY=PASSWORD=\"opaque secret+value...",
+        // The inner name need not name a secret: the quoted part is still
+        // the outer value's.
+        "OPENAI_API_KEY=x=\"opaque secret+value\" after",
+        "Bearer OPENAI_API_KEY=x=\"opaque secret+value\"",
+        "OPENAI_API_KEY=MY_TOKEN=x='opaque secret+value'",
+        "Bearer OPENAI_API_KEY=x=y=\"opaque secret+value\"",
+        "\x1b[1mBearer OPENAI_API_KEY=x='opaque secret+value'\x1b[0m",
+        // A quoted value can hold a field whose own value holds the quote.
+        "OPENAI_API_KEY=MY_TOKEN='{\"password\":\"it's opaque secret+value\"}'",
+        "OPENAI_API_KEY=x='{\"password\":\"it's opaque secret+value\"}'",
+        "Bearer OPENAI_API_KEY=x='{\"password\":\"it's opaque secret+value\"}'",
+        "Bearer OPENAI_API_KEY=MY_TOKEN='{\"password\":\"it's opaque secret+value\"}'",
+        "MY_TOKEN='{\"password\":\"it's opaque secret+value\"}'",
+        "OPENAI_API_KEY=MY_TOKEN='{\"password\":\"it'\\''s opaque secret+value\"}'",
+    }) |text| {
+        for ([_][]const u8{ try maskSecrets(arena, text), try maskSecretsCutShort(arena, text) }) |masked| {
+            try std.testing.expect(std.mem.find(u8, masked, "opaque") == null);
+            try std.testing.expect(std.mem.find(u8, masked, "secret+value") == null);
+        }
+    }
+
+    // A long run of names that ends in a quoted part costs time in
+    // proportion to its length: its cover runs out of budget and masks to the
+    // end instead of reading the run again for each name.
+    const names = try arena.alloc(u8, 6 * 100_000);
+    for (0..100_000) |i| @memcpy(names[6 * i ..][0..6], "TOKEN=");
+    const chain = try std.mem.concat(arena, u8, &.{ names, "x=\"opaque secret+value\" after" });
+    for ([_][]const u8{ try maskSecrets(arena, chain), try maskSecretsCutShort(arena, chain) }) |masked| {
+        try std.testing.expect(std.mem.find(u8, masked, "opaque") == null);
+    }
+
+    // So does a long line of cookie headers, each of whose values runs to
+    // the line's end, also when the line ends in a long run of spaces that
+    // each value reads but does not hold.
+    const headers = try arena.alloc(u8, 12 * 50_000 + 600_000);
+    for (0..50_000) |i| @memcpy(headers[12 * i ..][0..12], "Cookie: a=b ");
+    @memset(headers[12 * 50_000 ..], ' ');
+    for ([_][]const u8{ try maskSecrets(arena, headers), try maskSecretsCutShort(arena, headers) }) |masked| {
+        try std.testing.expect(std.mem.startsWith(u8, masked, "Cookie: [redacted]"));
+        try std.testing.expect(std.mem.find(u8, masked, "a=b") == null);
+    }
+
+    // A cookie inside a quoted value can end at the quote that opens a later
+    // password's value; that password is masked too.
+    for ([_][]const u8{
+        "MY_TOKEN='Cookie: \"sid=abc' PASSWORD=\"opaque secret+value\"",
+        "Bearer OPENAI_API_KEY=x='Cookie: \"sid=abc' PASSWORD=\"opaque secret+value\"",
+    }) |text| {
+        for ([_][]const u8{ try maskSecrets(arena, text), try maskSecretsCutShort(arena, text) }) |masked| {
+            try std.testing.expect(std.mem.find(u8, masked, "opaque") == null);
+            try std.testing.expect(std.mem.find(u8, masked, "secret+value") == null);
+        }
+    }
+
+    // An empty quoted value holds nothing, and the text after it stays.
+    try std.testing.expectEqualStrings("OPENAI_API_KEY=[redacted]\"\" after", try maskSecrets(arena, "OPENAI_API_KEY=PASSWORD=\"\" after"));
 }
 
 test "maskSecretsCutShortCollect matches maskSecretsCutShort and collects each whole value in order" {
@@ -6820,6 +8500,29 @@ test "clippedLabel clips by display width with an ellipsis" {
 
     const fits = clippedLabel(&buf, "short", 5);
     try std.testing.expectEqualStrings("short", fits);
+}
+
+// FXC-4463: a label whose kept text was longer than its buffer was cut at the
+// buffer's last byte, inside a character, and lost its "...".
+test "clippedLabel keeps whole characters and its ellipsis when the kept text is longer than its buffer" {
+    var backing: [64]u8 = undefined;
+    const wide = "\u{65e5}";
+    const emoji = "\u{1f600}";
+    const sequence = "\u{1f469}\u{200d}\u{1f4bb}";
+    const accented = "e\u{301}";
+    const Case = struct { buf_len: usize, text: []const u8, max_len: usize, want: []const u8 };
+    for ([_]Case{
+        .{ .buf_len = 16, .text = repeat(wide, 9), .max_len = 12, .want = repeat(wide, 4) ++ "..." },
+        .{ .buf_len = 10, .text = repeat(wide, 9), .max_len = 12, .want = repeat(wide, 2) ++ "..." },
+        .{ .buf_len = 10, .text = repeat(emoji, 8), .max_len = 12, .want = emoji ++ "..." },
+        .{ .buf_len = 32, .text = repeat(sequence, 7), .max_len = 12, .want = repeat(sequence, 2) ++ "..." },
+        .{ .buf_len = 10, .text = repeat(accented, 20), .max_len = 12, .want = repeat(accented, 2) ++ "..." },
+    }) |case| {
+        errdefer std.debug.print("buffer {d}: {s}\n", .{ case.buf_len, case.want });
+        const label = clippedLabel(backing[0..case.buf_len], case.text, case.max_len);
+        try std.testing.expectEqualStrings(case.want, label);
+        try std.testing.expect(label.len <= case.buf_len);
+    }
 }
 
 test "encodeTerminalSafe visibly escapes controls line breaks and invalid UTF-8" {

@@ -181,6 +181,8 @@ pub const ParallelHookExecContext = struct {
     skill_locations: ?*const skill_contract.Locations = null,
     hooks: *const AgentRuntimeDeps,
     turn_id: u64,
+    /// The trace step whose model reply asked for these calls; 0 when unknown.
+    step_id: u64 = 0,
     root_user_intent_context: []const u8,
     current_turn_messages: []const ChatMessage,
     session_grants: []const PermissionGrant,
@@ -462,6 +464,8 @@ pub fn parallelHookExecute(ctx: *anyopaque, alloc: Allocator, call: ToolCall, in
             exec_ctx.classification_complete[index],
         .lifecycle_id = .{ .turn_id = exec_ctx.turn_id, .call_id = call.id },
         .presentation_group_id = exec_ctx.presentation_group_id,
+        .trace_turn_id = exec_ctx.turn_id,
+        .trace_step_id = exec_ctx.step_id,
     });
 }
 
@@ -1189,6 +1193,8 @@ test "FXC-4370: a sequential call the turn's cancel ended is cancelled, and an o
             try std.testing.expectEqual(@as(?usize, 0), run.first_cancelled_index);
         } else {
             try std.testing.expectEqual(.failure, run.attempts[0].completed.execution.status);
+            // The error text lives until the result copies it.
+            try std.testing.expectEqualStrings("read_file failed with Cancelled", run.attempts[0].completed.execution.model_output);
             try std.testing.expectEqualStrings("second output", run.attempts[1].completed.execution.model_output);
             try std.testing.expect(run.first_cancelled_index == null);
         }

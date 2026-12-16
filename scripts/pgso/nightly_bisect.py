@@ -39,6 +39,7 @@ import sys
 from collections.abc import Callable, Mapping, Sequence
 
 from scripts import child_process, release_dry_run
+from scripts.clean_git import clean_git_environment, git_command
 from scripts.pgso.model import PgsoError, make_folder, path_error, present, read_text, resolved, write_text
 from scripts.pgso.stale import DRIFT_MESSAGE
 from scripts.zig_imports import show_error
@@ -307,7 +308,7 @@ Git = Callable[[Sequence[str]], str]
 
 def _git(args: Sequence[str]) -> str:
     try:
-        return child_process.run(["git", *args], timeout_s=120, text=True, check=True).stdout
+        return child_process.run(git_command(os.curdir, *args), timeout_s=120, text=True, check=True, env=clean_git_environment()).stdout
     except subprocess.CalledProcessError as error:
         raise PgsoError(f"git {' '.join(args[:2])} failed: {(error.stderr or '').strip()}") from None
     except (OSError, subprocess.TimeoutExpired) as error:

@@ -199,19 +199,34 @@ pub noinline fn visibleWidth(text: []const u8) usize {
 // Same as visibleWidth, but skips over ANSI escape sequences so callers can
 // measure the rendered cell width of text that already contains styling.
 pub noinline fn visibleWidthIgnoringAnsi(text: []const u8) usize {
-    var width: usize = 0;
-    var i: usize = 0;
-    while (i < text.len) {
-        if (text[i] == 0x1b) {
-            i = ansiSequenceEnd(text, i);
-            continue;
-        }
-        const unit = displayUnitAt(text, i);
-        width +|= unit.cell_width;
-        i += unit.byte_len;
-    }
-    return width;
+    var scan: VisibleWidthScan = .{ .text = text };
+    while (scan.next()) |_| {}
+    return scan.width;
 }
+
+/// Reads `text` for `visibleWidthIgnoringAnsi` one escape sequence or display
+/// unit at a time, so a caller can count each step's bytes as work.
+pub const VisibleWidthScan = struct {
+    text: []const u8,
+    index: usize = 0,
+    /// The width of the text read so far.
+    width: usize = 0,
+
+    /// Reads the next escape sequence or display unit, and returns how many
+    /// bytes it read, or null at the end of the text.
+    pub fn next(self: *VisibleWidthScan) ?usize {
+        if (self.index >= self.text.len) return null;
+        const start = self.index;
+        if (self.text[start] == 0x1b) {
+            self.index = ansiSequenceEnd(self.text, start);
+        } else {
+            const unit = displayUnitAt(self.text, start);
+            self.width +|= unit.cell_width;
+            self.index += unit.byte_len;
+        }
+        return self.index - start;
+    }
+};
 
 /// Whether `text`, without its ANSI escape sequences, fits `max_width`
 /// columns: `visibleWidthIgnoringAnsi(text) <= max_width`. It stops at the
@@ -704,6 +719,35 @@ pub noinline fn ansiSequenceEnd(text: []const u8, index: usize) usize {
     // A byte of 0x80 or more is a character's lead byte, never a two-byte
     // escape's final byte, so the escape ends at its ESC.
     return if (kind < 0x80) @min(index + 2, text.len) else index + 1;
+}
+
+/// Whether the escape at `bytes[start..end]`, where `end` is
+/// `ansiSequenceEnd(bytes, start)`, is whole: a later byte cannot make it
+/// longer. One that ends with `bytes` before its final byte or terminator,
+/// such as a lone ESC, `ESC [ 3`, or an OSC with no BEL or ST, is not, so a
+/// reader that gets text in chunks holds it for the next chunk.
+pub fn ansiSequenceComplete(bytes: []const u8, start: usize, end: usize) bool {
+    if (end <= start + 1) return false;
+    if (start + 1 >= bytes.len) return false;
+    const kind = bytes[start + 1];
+    if (kind == '[') {
+        if (end <= start + 2) return false;
+        const last = bytes[end - 1];
+        return last >= '@' and last <= '~';
+    }
+    if (kind == ']') {
+        if (end <= start + 2) return false;
+        const last = bytes[end - 1];
+        if (last == 0x07) return true;
+        if (end >= start + 4 and bytes[end - 2] == 0x1b and last == '\\') return true;
+        return false;
+    }
+    // ESC ( B is whole at its final byte. One that a byte cut short,
+    // with more bytes after it, cannot grow.
+    if (isEscapeIntermediate(kind)) {
+        return end < bytes.len or isEscapeFinal(bytes[end - 1]);
+    }
+    return end == start + 2;
 }
 
 /// An escape sequence is ESC, then any intermediate bytes, then one final

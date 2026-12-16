@@ -17,6 +17,7 @@ pub const Facts = struct {
     animation_visible: bool = false,
     pacer_pending: bool = false,
     agent_active: bool = false,
+    herdr_pending: bool = false,
     /// Covers buffered terminal input across the action decoder (30 ms Esc flush),
     /// theme monitor (75 ms candidate buffer), cursor probe, native clear probe,
     /// and active bracketed paste.
@@ -29,6 +30,9 @@ pub const Facts = struct {
     wait_row_wake_ms: ?i32 = null,
     /// How long until the footer's status note goes, so the loop wakes to take it away (`status_note.zig`).
     status_note_wake_ms: ?i32 = null,
+    /// How long until the box's unsent text is due to be written, so the loop
+    /// wakes to write it (`draft_saver.zig`).
+    draft_wake_ms: ?i32 = null,
 
     fn focused(self: Facts) bool {
         return self.first_frame_pending or
@@ -44,6 +48,7 @@ pub const Facts = struct {
             self.animation_visible or
             self.pacer_pending or
             self.agent_active or
+            self.herdr_pending or
             self.input_pending or
             self.gesture_armed or
             self.resize_pending or
@@ -65,6 +70,7 @@ pub fn timeoutMs(facts: Facts) i32 {
     var timeout = base;
     if (facts.wait_row_wake_ms) |wake_ms| timeout = @min(timeout, @max(0, wake_ms));
     if (facts.status_note_wake_ms) |wake_ms| timeout = @min(timeout, @max(0, wake_ms));
+    if (facts.draft_wake_ms) |wake_ms| timeout = @min(timeout, @max(0, wake_ms));
     return timeout;
 }
 
@@ -104,6 +110,7 @@ test "timeoutMs returns active 8 ms timeout for each active fact" {
         .{ .animation_visible = true },
         .{ .pacer_pending = true },
         .{ .agent_active = true },
+        .{ .herdr_pending = true },
         .{ .input_pending = true },
         .{ .gesture_armed = true },
         .{ .resize_pending = true },
@@ -130,4 +137,12 @@ test "the loop wakes when the footer's status note goes, and never later than it
     try std.testing.expectEqual(@as(i32, 60), timeoutMs(.{ .wait_row_wake_ms = 60, .status_note_wake_ms = 120 }));
     try std.testing.expectEqual(@as(i32, 0), timeoutMs(.{ .status_note_wake_ms = -5 }));
     try std.testing.expectEqual(idle_ms, timeoutMs(.{ .status_note_wake_ms = idle_ms + 1 }));
+}
+
+test "the loop wakes when the box's unsent text is due to be written" {
+    try std.testing.expectEqual(@as(i32, 50), timeoutMs(.{ .draft_wake_ms = 50 }));
+    try std.testing.expectEqual(@as(i32, 0), timeoutMs(.{ .draft_wake_ms = -1 }));
+    try std.testing.expectEqual(idle_ms, timeoutMs(.{ .draft_wake_ms = 300 }));
+    try std.testing.expectEqual(active_ms, timeoutMs(.{ .agent_active = true, .draft_wake_ms = 50 }));
+    try std.testing.expectEqual(@as(i32, 30), timeoutMs(.{ .status_note_wake_ms = 60, .draft_wake_ms = 30 }));
 }

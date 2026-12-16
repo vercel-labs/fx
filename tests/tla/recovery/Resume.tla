@@ -17,8 +17,13 @@
 (* lets one process write the session.                                     *)
 (*                                                                         *)
 (* A process ends in one of four ways:                                     *)
-(* - Quit: /quit or Ctrl+C twice. It cancels the request first, as Esc     *)
-(*   does, so nothing resumes.                                             *)
+(* - Quit: /quit, or Ctrl+C twice on an idle prompt. It cancels a request  *)
+(*   that runs, as Esc does, so nothing resumes it. A request that waits   *)
+(*   to be sent again, for time or for the person, is not the person's to  *)
+(*   lose by quitting: /quit closes it as a close does, and the next       *)
+(*   launch resumes it (QuitKeepsWait). The first Ctrl+C of a turn is the  *)
+(*   person's cancel, as Esc is: it cancels the turn, waiting or not, and  *)
+(*   the second then quits with nothing left to keep (Esc).                *)
 (* - Close: SIGHUP or SIGTERM, from a closed window, a logout, or a        *)
 (*   reboot. A closed window can reach fx as its terminal hanging up       *)
 (*   before SIGHUP, and closes fx the same way. fx saves the running       *)
@@ -76,7 +81,7 @@ Bugs == {"none", "no_closing", "no_clear", "send_before_save",
          "no_lock", "yield_unclean", "yield_first",
          "yield_unsaved", "note_turn", "cancel_strands",
          "cancel_keeps_relaunch", "cancel_unsaved", "fail_open",
-         "guard_asks", "no_guard", "tool_death_uncounted",
+         "guard_asks", "no_guard", "tool_death_uncounted", "quit_cancels_wait",
          "rerun_death_uncounted", "guard_late", "no_cancel_mark",
          "close_ignores_cancel", "shows_cancelled_at_esc",
          "shows_cancelled_when_done", "shows_cancelled_when_end_unsaved",
@@ -441,13 +446,25 @@ ExitUp == [up EXCEPT !.pending = FALSE, !.armed = FALSE,
                      !.stray = @ \/ (up.armed /\ ~up.pending)]
 
 \* /quit cancels a running request first, as Esc does; a turn whose answer
-\* is saved commits. A restart that waited goes with the process.
+\* is saved commits. A request that waits to be sent again, with its turn in
+\* the log, closes as a close closes it: the record is saved clean and the
+\* turn stays for the next launch (request_recovery.zig cancel). Planted
+\* defect quit_cancels_wait: it is cancelled, as fx did before. A restart
+\* that waited goes with the process.
+QuitKeeps(p) ==
+    /\ Proposed /\ Bug # "quit_cancels_wait"
+    /\ ps[p].pc \in {"wait", "need"}
+    /\ turn.st = "open" /\ ~ps[p].cont /\ turn.rec.ph # "none"
+
 Quit(p) ==
     LET pc == ps[p].pc IN
     /\ pc # "off"
     /\ CASE pc = "final" ->
               /\ turn' = [turn EXCEPT !.st = "done", !.rec = NoRec]
               /\ fate' = [fate EXCEPT ![Cur] = "ok"]
+         [] QuitKeeps(p) ->
+              /\ turn' = [turn EXCEPT !.st = "closed", !.rec = [@ EXCEPT !.clean = TRUE]]
+              /\ UNCHANGED fate
          [] pc \in {"ask", "save", "rerun", "flight", "late", "wait", "need", "tools", "held", "cancelling", "ending"} ->
               /\ turn' = Cancelled(p)
               /\ fate' = [fate EXCEPT ![ps[p].req] = "cancel"]
@@ -812,6 +829,14 @@ ShownCancelKept == \A p \in Procs : AutoSend(p) => shown[ps[p].req] # "cancelled
 
 \* A resumed request continues the stopped turn: the log holds one turn for
 \* the request, with the work the stopped turn had.
+\* A quit while the request waits to be sent again, with its turn in the
+\* log, leaves the turn for the next launch: it never ends it as cancelled.
+QuitKeepsWait ==
+    [][\A p \in Procs :
+         (Proposed /\ Quit(p) /\ ps[p].pc \in {"wait", "need"}
+            /\ turn.st = "open" /\ ~ps[p].cont /\ turn.rec.ph # "none")
+         => turn'.st = "closed"]_vars
+
 SameTurn == ~split
 
 \* One session, one process working on its request.

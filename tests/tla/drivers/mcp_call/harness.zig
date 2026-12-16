@@ -11,11 +11,12 @@
 //!        {"event":"owner_added","owner":"child","token":"t2","agent":"a2","session":"s2"}
 //!        {"event":"turn_started","agent":"a2"}
 //!        {"event":"request","token":"t1","version":1}
+//!        {"event":"context_request","token":"t2","version":1,"op":"info"}
 //!        {"event":"authorized","id":0,"decision":"needs_turn"}
 //!        {"event":"call_finished","id":0,"outcome":"ok"}
 //!        {"event":"queue_timeout","id":1}
 //!        {"event":"turn_wait_timeout","id":1}
-//!   out: {"state":{"open":true,"next":1,"registered":[...],"turning":[...],"entries":[...]},"out":[...]}
+//!   out: {"state":{"open":true,"next":1,"registered":[...],"turning":[...],"entries":[...],"statuses":{"main":0,"child":1}},"out":[...]}
 //!
 //! `state` is `mcp_call.abstract`, and `out` is the effects `step` returned,
 //! in the spec's record shapes. The harness is a shell: it maps the model's
@@ -36,16 +37,20 @@ const Input = struct {
     decision: ?mcp_call.Decision = null,
     outcome: ?mcp_call.Outcome = null,
     delivered: ?bool = null,
+    op: ?mcp_call.ContextOp = null,
 };
 
 const RegisteredJson = struct { owner: []const u8, token: []const u8, agent: []const u8, session: []const u8 };
 const EntryJson = struct { id: u64, owner: []const u8, stage: mcp_call.Stage };
+/// How many statuses each owner holds, as the model's `statuses`: 0 or 1.
+const StatusesJson = struct { main: u8 = 0, child: u8 = 0 };
 const StateJson = struct {
     open: bool,
     next: u64,
     registered: []const RegisteredJson,
     turning: []const []const u8,
     entries: []const EntryJson,
+    statuses: StatusesJson,
 };
 const EffectJson = struct {
     kind: []const u8,
@@ -54,6 +59,9 @@ const EffectJson = struct {
     reason: ?mcp_call.Refusal = null,
     outcome: ?mcp_call.ReplyOutcome = null,
     what: ?mcp_call.Drop = null,
+    op: ?mcp_call.ContextOp = null,
+    session: ?[]const u8 = null,
+    agent: ?[]const u8 = null,
 };
 const Line = struct { state: StateJson, out: []const EffectJson };
 
@@ -138,6 +146,11 @@ fn event(input: Input) InputError!mcp_call.Event {
         .token = try token(try need([]const u8, input.token)),
         .version = try need(u32, input.version),
     } };
+    if (std.mem.eql(u8, name, "context_request")) return .{ .context_request = .{
+        .token = try token(try need([]const u8, input.token)),
+        .version = try need(u32, input.version),
+        .op = try need(mcp_call.ContextOp, input.op),
+    } };
     const id: mcp_call.RequestId = @fromBackingInt(try need(u64, input.id));
     if (std.mem.eql(u8, name, "authorized")) return .{ .authorized = .{ .id = id, .decision = try need(mcp_call.Decision, input.decision) } };
     if (std.mem.eql(u8, name, "call_finished")) return .{ .call_finished = .{ .id = id, .outcome = try need(mcp_call.Outcome, input.outcome) } };
@@ -157,6 +170,7 @@ fn effectJson(effect: mcp_call.Effect) EffectJson {
         .cancel => |id| .{ .kind = "cancel", .id = @backingInt(id) },
         .reply => |reply| .{ .kind = "reply", .id = @backingInt(reply.id), .outcome = reply.outcome },
         .log => |log| .{ .kind = "log", .id = @backingInt(log.id), .what = log.drop },
+        .answer => |answer| .{ .kind = "answer", .op = answer.op, .owner = ownerName(answer.owner), .session = sessionName(answer.session), .agent = agentName(answer.agent) },
     };
 }
 
@@ -169,6 +183,11 @@ fn writeLine(writer: *std.Io.Writer, state: *const mcp_call.State, effects: []co
         .agent = agentName(registration.agent),
         .session = sessionName(registration.session),
     };
+    var statuses: StatusesJson = .{};
+    for (view.owners()) |registration| {
+        if (!registration.status) continue;
+        if (registration.id == .main) statuses.main = 1 else statuses.child = 1;
+    }
     var turning: [mcp_call.max_owners][]const u8 = undefined;
     for (view.turning(), 0..) |id, index| turning[index] = agentName(id);
     var entries: [mcp_call.max_entries]EntryJson = undefined;
@@ -176,7 +195,7 @@ fn writeLine(writer: *std.Io.Writer, state: *const mcp_call.State, effects: []co
     var out: [mcp_call.max_effects]EffectJson = undefined;
     for (effects, 0..) |effect, index| out[index] = effectJson(effect);
     const line: Line = .{
-        .state = .{ .open = view.open, .next = view.next, .registered = registered[0..view.owners().len], .turning = turning[0..view.turning().len], .entries = entries[0..view.entries().len] },
+        .state = .{ .open = view.open, .next = view.next, .registered = registered[0..view.owners().len], .turning = turning[0..view.turning().len], .entries = entries[0..view.entries().len], .statuses = statuses },
         .out = out[0..effects.len],
     };
     try std.json.Stringify.value(line, .{ .emit_null_optional_fields = false }, writer);

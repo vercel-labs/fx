@@ -149,8 +149,8 @@ pub fn Runtime(comptime App: type) type {
         }
 
         /// `agent`'s permission mode: an instance's own, or a subagent's as
-        /// its tool calls resolve it: the one chosen on its screen, else
-        /// its profile's, else its parent's current one. A subagent whose
+        /// its tool calls resolve it: the one chosen on its screen, else the
+        /// stricter of its profile's and its parent's current one. A subagent whose
         /// run can't resolve it shows the mode the run was admitted with,
         /// and one with no run its root instance's. Never call it for a
         /// subagent while holding the authority lock, which resolving a
@@ -327,7 +327,7 @@ pub fn Runtime(comptime App: type) type {
 
         /// A fork that opens in an instance of its own takes `source`'s mode
         /// and whether the person chose it, as an in-place fork keeps its
-        /// agent's (`forkBeforeSelectedPrompt` in `app_session_runtime.zig`),
+        /// agent's (`forkAtSelection` in `app_session_runtime.zig`),
         /// never the launch's. Runs before the fork's worker starts.
         pub fn carryForkMode(app: *App, source: *AppAgent, fork: *AppAgent) void {
             if (comptime !per_instance) return;
@@ -383,6 +383,36 @@ pub fn Runtime(comptime App: type) type {
             return .{
                 .mode = instanceMode(app, permissionOwner(app, agent)),
             };
+        }
+
+        /// The mode chosen on subagent `agent`'s own screen, if any. `setMode`
+        /// writes it on the UI thread under the authority lock while the
+        /// subagent's worker reads it, so this read takes the lock too. Never
+        /// call it while holding the lock.
+        pub fn screenModeOf(app: *App, agent: *AppAgent) ?types.PermissionMode {
+            if (comptime !agents.hasAgentField(App, "permission_mode")) return null;
+            lockAuthority(app);
+            defer unlockAuthority(app);
+            return agent.permission_mode;
+        }
+
+        /// The permission rules, copied under the authority lock: an
+        /// `/allowlist` reload frees the live rules on the UI thread while a
+        /// worker's tool call reads them. The caller owns the copy, in `alloc`.
+        pub fn rulesCopy(app: *App, alloc: std.mem.Allocator) std.mem.Allocator.Error!types.PermissionRuleSet {
+            lockAuthority(app);
+            defer unlockAuthority(app);
+            return types.dupePermissionRuleSet(alloc, app.permission_engine.rules);
+        }
+
+        /// The rules every MCP path reads for `agent` (`permissions.mcpRules`),
+        /// copied under the authority lock: an `/allowlist` reload frees the
+        /// live rules on the UI thread. The caller owns the copy, in `alloc`.
+        pub fn mcpRulesCopy(app: *App, agent: anytype, alloc: std.mem.Allocator) std.mem.Allocator.Error!types.PermissionRuleSet {
+            lockAuthority(app);
+            defer unlockAuthority(app);
+            const mode = instanceMode(app, permissionOwner(app, agent));
+            return types.dupePermissionRuleSet(alloc, permissions.mcpRules(mode, app.permission_engine.rules));
         }
 
         pub fn selectMode(app: *App, agent: *AppAgent, mode: types.PermissionMode) !void {

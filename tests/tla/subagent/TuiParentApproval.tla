@@ -51,7 +51,7 @@
 (* 1218, :1270-1274), `ReturnLend` is returnApproval and keepLentApproval  *)
 (* (app_agents_runtime.zig:1278-1307), and `PersonAnswerMain` is           *)
 (* submitPermissionChoice on a lent copy, whose prompt clears in the same  *)
-(* step (input_approval_runtime.zig:257-269). `PersonAnswerChild` is the   *)
+(* step (input_approval_runtime.zig:294-306). `PersonAnswerChild` is the   *)
 (* same call on the child's own screen. `ScreenFails` is failApprovalScreen *)
 (* (app_render_runtime.zig): the screen could not open, so fx denies the   *)
 (* request, and the deny goes to the worker that owns it, which is the     *)
@@ -424,7 +424,7 @@ Withdraw(k) ==
 
 \* `submitPermissionChoice` on the child's own screen: the loop clears that
 \* prompt and the answer reaches the child's worker in one step, as
-\* input_approval_runtime.zig:259-274 does. Design b also takes the binding
+\* input_approval_runtime.zig:296-311 does. Design b also takes the binding
 \* away here; a and a2 do it in `Withdraw`, a step later.
 PersonAnswerChild(k, d) ==
   /\ lent = "none"
@@ -445,7 +445,7 @@ PersonAnswerChild(k, d) ==
 
 \* The person answers the copy lent to main's screen: the loop clears the copy
 \* and the child's prompt and submits in one step, which is why this path never
-\* left a stale copy behind (input_approval_runtime.zig:257-274).
+\* left a stale copy behind (input_approval_runtime.zig:294-311).
 PersonAnswerMain(k, d) ==
   /\ lent = k
   /\ WaitingOnWorker(k)

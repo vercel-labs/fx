@@ -16,7 +16,17 @@ from unittest import mock
 from scripts import unit_test_shards as shards
 from scripts import zig_facts, zig_text
 from scripts.tests.test_ci_modules import LIST, runs_module
-from scripts.tests.workflow_text import step_or_empty, step_start, workflow_files, workflow_job, workflow_job_span
+from scripts.tests.workflow_text import (
+    header_line,
+    run_script,
+    step_or_empty,
+    step_start,
+    top_level_block,
+    workflow_files,
+    workflow_job,
+    workflow_job_span,
+    workflow_step,
+)
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 
@@ -196,13 +206,18 @@ def shard_run_problems(ci: str, listed: str) -> list[str]:
     ci = without_yaml_comments(ci)
     if SHARD_CHECK not in ci:
         found.append(f"does not run {SHARD_CHECK!r}")
-    count = re.search(r"UNIT_SHARD_COUNT: (\d+)", ci)
+    match = re.search(r"UNIT_SHARD_COUNT: (\d+)", ci)
+    count = int(match.group(1)) if match else None
     if count is None:
         found.append("does not set UNIT_SHARD_COUNT")
+    elif count < 1:
+        # The plan deals fx's own tests into at least one shard; with none, a
+        # matrix of only the other builds would match and run none of them.
+        found.append(f"UNIT_SHARD_COUNT is {count}, not at least 1")
     else:
         indexes = re.findall(r"^          - shard: (\d+)$", ci, re.MULTILINE)
-        if indexes != [str(i) for i in range(int(count.group(1)))]:
-            found.append(f"runs shards {indexes}, not every one of {count.group(1)}")
+        if indexes != [str(i) for i in range(count)]:
+            found.append(f"runs shards {indexes}, not every one of {count}")
     return found
 
 
@@ -261,6 +276,78 @@ def macos_unit_problems(workflow: str) -> list[str]:
     if signing != 1 or not signing_step.startswith(MACOS_SIGNING_GATE + "        run: "):
         found.append("does not run the signing tests once, on shard 0")
     return found
+
+
+TSAN_JOB = "tsan"
+TSAN_RUN_STEP = "      - name: Run the unit tests\n"
+TSAN_SUMMARY_STEP = "      - name: Summarize races\n"
+# The ThreadSanitizer shards take their filters from the same command as macOS's.
+TSAN_FILTERS = MACOS_FILTERS
+TSAN_OTHER_ENTRY = ("other", "other builds")
+
+
+def tsan_shard_count(workflow: str) -> int | None:
+    """The UNIT_SHARD_COUNT that the ThreadSanitizer workflow's top-level `env`
+    sets, with `#` comments removed, or None when it sets none."""
+    text = without_yaml_comments(workflow)
+    if header_line("", "env").search(text) is None:
+        return None
+    count = re.search(r"(?m)^  UNIT_SHARD_COUNT: (\d+)$", top_level_block(text, "env"))
+    return int(count.group(1)) if count else None
+
+
+def tsan_matrix(workflow: str) -> list[tuple[str, str]]:
+    """Each (shard, label) of the ThreadSanitizer job's matrix, in order."""
+    job = workflow_job(without_yaml_comments(workflow), TSAN_JOB)
+    return re.findall(r'(?m)^          - shard: (\S+)\n            label: "([^"]*)"$', job)
+
+
+def tsan_unit_problems(workflow: str) -> list[str]:
+    """What the ThreadSanitizer workflow lacks to run every unit test once: fx's
+    own in UNIT_SHARD_COUNT shards by the plan the CI unit shards follow, and
+    the other builds in a job of their own, with `#` comments removed. An empty
+    list means it has all of them."""
+    job = workflow_job(without_yaml_comments(workflow), TSAN_JOB)
+    found = []
+    count = tsan_shard_count(workflow)
+    entries = tsan_matrix(workflow)
+    if count is None:
+        found.append("does not set UNIT_SHARD_COUNT in the workflow's env")
+    elif count < 1:
+        # The plan deals fx's own tests into at least one shard; with none, a
+        # matrix of only the other builds would match and run none of them.
+        found.append(f"UNIT_SHARD_COUNT is {count}, not at least 1")
+    elif entries != [(str(i), f"{i + 1}/{count}") for i in range(count)] + [TSAN_OTHER_ENTRY]:
+        found.append(f"the matrix is {entries}, not shards 0 to {count - 1} labeled 1/{count} to {count}/{count}, then other")
+    if "      UNIT_SHARD: ${{ matrix.shard }}\n" not in job:
+        found.append("does not take UNIT_SHARD from the matrix")
+    run = step_or_empty(job, TSAN_RUN_STEP)
+    branch = shards._OTHER_BRANCH.search(run)
+    if branch is None or not any(step == "test-other" for step, _ in shards.unit_test_commands(branch.group("body"))):
+        found.append("does not run `zig build test-other` in the other builds' branch")
+    if TSAN_FILTERS not in run:
+        found.append(f"does not run {TSAN_FILTERS!r}")
+    # `test-fx` runs only fx's own tests, which the shards split; `test` would
+    # run the other builds again in every shard.
+    if not shards._has_snippet(run, 'step="test-fx"'):
+        found.append('does not build step="test-fx" in the shards')
+    build = shard_build(run)
+    write = run.find(IMPORTS_WRITE)
+    if write == -1 or build is None or write > build.start():
+        found.append("does not write the imports file before the shard build")
+    if not passes_shard_filters(build):
+        found.append(f"does not pass {SHARD_FILTERS} to the shard build")
+    return found
+
+
+def tsan_summary_script(workflow: str) -> str:
+    """The script of the ThreadSanitizer job's Summarize races step, with the
+    matrix label that GitHub fills in set to 1/4."""
+    step = workflow_step(workflow_job(workflow, TSAN_JOB), TSAN_SUMMARY_STEP)
+    script = run_script(step, "        ").replace("${{ matrix.label }}", "1/4")
+    if "${{" in script:
+        raise AssertionError("the Summarize races step uses an expression the test does not fill in")
+    return script
 
 
 class UnitTestShardTests(unittest.TestCase):
@@ -792,6 +879,22 @@ class UnitTestShardTests(unittest.TestCase):
         ci = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
         listed = LIST.read_text(encoding="utf-8")
         self.assertEqual([], shard_run_problems(ci.replace("          - shard: 0\n", "          - shard: 0 # first\n", 1), listed))
+
+    def test_a_zero_ci_shard_count_is_a_problem(self) -> None:
+        # The deep review of #6428: with no shards, a matrix of only the other
+        # builds matched, so fx's own tests ran nowhere.
+        ci = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+        listed = LIST.read_text(encoding="utf-8")
+        self.assertEqual(1, ci.count("UNIT_SHARD_COUNT: 3"))
+        zero = ci.replace("UNIT_SHARD_COUNT: 3", "UNIT_SHARD_COUNT: 0")
+        only_other = zero
+        for index in range(3):
+            shard = f'          - shard: {index}\n            label: "{index + 1}/3"\n'
+            self.assertEqual(1, only_other.count(shard), shard)
+            only_other = only_other.replace(shard, "")
+        for name, broken in (("only the other builds", only_other), ("beside the real matrix", zero)):
+            with self.subTest(name):
+                self.assertEqual(["UNIT_SHARD_COUNT is 0, not at least 1"], shard_run_problems(broken, listed))
 
     def test_macos_runs_the_unit_shards_by_the_linux_rules(self) -> None:
         self.assertEqual([], macos_unit_problems(MACOS_YML.read_text(encoding="utf-8")))
@@ -1553,6 +1656,146 @@ class OtherBuildsCiTests(unittest.TestCase):
         self.assertIn(call, build_zig)
         found = shards.outside_problems({}, build_zig_text=build_zig.replace(call, call.removeprefix("defer ")), ci_yml_text=self.CI)
         self.assertEqual([BUILD_MESSAGE], found)
+
+
+class TsanWorkflowTests(unittest.TestCase):
+    """The nightly ThreadSanitizer workflow runs every unit test once, in the
+    shards the CI unit shards' plan makes and in the other builds, and its
+    Summarize races step writes the whole summary whatever the log holds."""
+
+    TSAN = shards.TSAN_YML.read_text(encoding="utf-8")
+    # A step with no `shell:` runs as `bash -e {0}`. With `shell: bash` it runs
+    # as `bash --noprofile --norc -eo pipefail {0}`, where a command that fails
+    # inside a pipeline fails the step too.
+    SHELLS = (("bash", "-e"), ("bash", "--noprofile", "--norc", "-eo", "pipefail"))
+    # A report that the step's time limit cut off before its SUMMARY line.
+    CUT_REPORT = "==================\nWARNING: ThreadSanitizer: data race (pid=7)\n  Write of size 8 at 0x7b0400000010 by thread T1:\n"
+
+    def test_the_real_tsan_yml_runs_every_shard_and_the_other_builds(self) -> None:
+        self.assertEqual([], tsan_unit_problems(self.TSAN))
+        self.assertEqual(4, tsan_shard_count(self.TSAN))
+
+    def test_every_test_is_in_exactly_one_tsan_shard(self) -> None:
+        # The name-level proof that `unit_test_shards check` gives Linux's
+        # count, for the count of the ThreadSanitizer shards, in the plan that
+        # the weights make, as `filters` deals it.
+        count = tsan_shard_count(self.TSAN)
+        assert count is not None
+        names = shards.test_names()
+        files = {namespace: len(found) for namespace, found in names.items()}
+        self.assertEqual([], shards.problems(files, count, names, shards.read_weights()))
+        # A count the matrix could still match, but too large for the groups,
+        # leaves a shard with no tests.
+        groups = len({shards.group_of(namespace) for namespace in files})
+        found = shards.problems(files, groups + 1, names, shards.read_weights())
+        self.assertIn(f"shard {groups} has no tests", found)
+
+    def test_a_missing_tsan_shard_line_is_found(self) -> None:
+        cases = {
+            "- shard: 1\n": "the matrix is",
+            "- shard: other\n": "the matrix is",
+            "UNIT_SHARD_COUNT: 4": "does not set UNIT_SHARD_COUNT",
+            "UNIT_SHARD: ${{ matrix.shard }}": "does not take UNIT_SHARD from the matrix",
+            "zig build test-other -Doptimize": "does not run `zig build test-other`",
+            TSAN_FILTERS: f"does not run {TSAN_FILTERS!r}",
+            'step="test-fx"': 'does not build step="test-fx"',
+            IMPORTS_WRITE: "does not write the imports file before the shard build",
+            SHARD_BUILD: f"does not pass {SHARD_FILTERS} to the shard build",
+        }
+        for needle, message in cases.items():
+            with self.subTest(needle=needle):
+                found = tsan_unit_problems(with_line_commented(self.TSAN, needle))
+                self.assertTrue(any(message in line for line in found), found)
+
+    def replaced(self, text: str, old: str, new: str) -> str:
+        """`text` with its one copy of `old` replaced by `new`."""
+        self.assertEqual(1, text.count(old), old)
+        return text.replace(old, new)
+
+    def without_tsan_shards(self, text: str) -> str:
+        """`text` with the four numbered shards removed from the matrix, so
+        only the other builds stay."""
+        for index in range(4):
+            text = self.replaced(text, f'          - shard: {index}\n            label: "{index + 1}/4"\n', "")
+        self.assertEqual([TSAN_OTHER_ENTRY], tsan_matrix(text))
+        return text
+
+    def test_a_changed_tsan_shard_line_is_found(self) -> None:
+        build = next(line for line in self.TSAN.splitlines(keepends=True) if SHARD_BUILD in line)
+        write = next(line for line in self.TSAN.splitlines(keepends=True) if IMPORTS_WRITE in line)
+        cases = {
+            "a count the matrix does not match": (self.replaced(self.TSAN, "UNIT_SHARD_COUNT: 4", "UNIT_SHARD_COUNT: 5"), "the matrix is"),
+            # The deep review of #6252: no shards and a matrix of only the
+            # other builds matched, so fx's own tests ran nowhere.
+            "no shards and only the other builds": (
+                self.replaced(self.without_tsan_shards(self.TSAN), "UNIT_SHARD_COUNT: 4", "UNIT_SHARD_COUNT: 0"),
+                "UNIT_SHARD_COUNT is 0, not at least 1",
+            ),
+            "no shards beside the real matrix": (self.replaced(self.TSAN, "UNIT_SHARD_COUNT: 4", "UNIT_SHARD_COUNT: 0"), "UNIT_SHARD_COUNT is 0, not at least 1"),
+            "a label for another count": (self.replaced(self.TSAN, 'label: "2/4"', 'label: "2/3"'), "the matrix is"),
+            "the other builds labeled another way": (self.replaced(self.TSAN, 'label: "other builds"', 'label: "other"'), "the matrix is"),
+            "another step in the other builds' branch": (
+                self.replaced(self.TSAN, "zig build test-other -Doptimize", "zig build test-fx -Doptimize"),
+                "does not run `zig build test-other`",
+            ),
+            "every build in each shard": (self.replaced(self.TSAN, 'step="test-fx"', 'step="test"'), 'does not build step="test-fx"'),
+            "no filters": (self.replaced(self.TSAN, f" {SHARD_FILTERS}", ""), f"does not pass {SHARD_FILTERS} to the shard build"),
+            "the imports file written after the build": (
+                self.replaced(self.replaced(self.TSAN, write, ""), build, build + write),
+                "does not write the imports file before the shard build",
+            ),
+            "a renamed run step": (self.replaced(self.TSAN, TSAN_RUN_STEP, "      - name: Unit tests\n"), "does not write the imports file before the shard build"),
+        }
+        for name, (broken, message) in cases.items():
+            with self.subTest(name):
+                found = tsan_unit_problems(broken)
+                self.assertTrue(any(message in line for line in found), found)
+
+    def summarize(self, log: str | None, shell: tuple[str, ...]) -> tuple[subprocess.CompletedProcess[str], str]:
+        """Runs the real Summarize races script in `shell`, after a test step
+        that failed, beside a tsan.log that holds `log`, or none; returns the
+        run and the summary it wrote."""
+        script = tsan_summary_script(self.TSAN)
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = pathlib.Path(tmp)
+            if log is not None:
+                (folder / "tsan.log").write_text(log, encoding="utf-8")
+            (folder / "step.sh").write_text(script, encoding="utf-8")
+            summary = folder / "summary.md"
+            env = {"PATH": os.environ.get("PATH", os.defpath), "LC_ALL": "C", "TESTS_OUTCOME": "failure", "GITHUB_STEP_SUMMARY": str(summary)}
+            result = subprocess.run([*shell, "step.sh"], cwd=folder, env=env, capture_output=True, text=True, timeout=60)
+            return result, summary.read_text(encoding="utf-8") if summary.exists() else ""
+
+    def test_a_report_cut_before_its_summary_line_still_writes_the_whole_summary(self) -> None:
+        # The deep review of #6153: under pipefail the grep for SUMMARY lines,
+        # which finds none, failed the step before it wrote the build summary.
+        for shell in self.SHELLS:
+            with self.subTest(shell=" ".join(shell)):
+                result, summary = self.summarize(self.CUT_REPORT, shell)
+                self.assertEqual(0, result.returncode, result.stdout + result.stderr)
+                self.assertIn("Reports: 1\n", summary)
+                self.assertTrue(summary.endswith("| Reports | Race |\n|---|---|\n\n```\nno build summary\n```\n"), summary)
+
+    def test_whole_reports_are_counted_by_their_summary_lines(self) -> None:
+        race = "data race src/core/a.zig:10 in core.a.f"
+        other = "data race src/ui/b.zig:20 in ui.b.g"
+        report = lambda line: f"WARNING: ThreadSanitizer: data race (pid=7)\nSUMMARY: ThreadSanitizer: {line} (test+0x1234)\n"
+        log = report(race) + report(other) + report(race) + "Build Summary: 25/25 steps succeeded\n"
+        for shell in self.SHELLS:
+            with self.subTest(shell=" ".join(shell)):
+                result, summary = self.summarize(log, shell)
+                self.assertEqual(0, result.returncode, result.stdout + result.stderr)
+                self.assertIn("::warning title=Unit tests with ThreadSanitizer (1/4)::The unit test step ended with failure", result.stdout)
+                self.assertIn(f"Reports: 3\n\n| Reports | Race |\n|---|---|\n| 2 | `{race}` |\n| 1 | `{other}` |\n", summary)
+                self.assertIn("```\nBuild Summary: 25/25 steps succeeded\n```\n", summary)
+
+    def test_a_missing_log_still_writes_the_summary(self) -> None:
+        for shell in self.SHELLS:
+            with self.subTest(shell=" ".join(shell)):
+                result, summary = self.summarize(None, shell)
+                self.assertEqual(0, result.returncode, result.stdout + result.stderr)
+                self.assertIn("Reports: 0\n", summary)
+                self.assertTrue(summary.endswith("```\nno build summary\n```\n"), summary)
 
 
 if __name__ == "__main__":

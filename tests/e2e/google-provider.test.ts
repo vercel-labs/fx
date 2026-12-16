@@ -675,7 +675,8 @@ describe("Google provider (Gemini API key)", () => {
 
   test("a plain-text refusal that quotes the API key across its 8 KiB parse bound shows none of the key's bytes", async () => {
     // fx parses the first 8192 bytes of a refusal. The key starts at byte
-    // 8185, so the bound splits it, and the spaces before it trim away.
+    // 8185, so the bound splits it and leaves all of it out, and only spaces
+    // are left.
     const keyStart = 8192 - 7;
     const f = createGeminiFixture(() =>
       new Response(`${" ".repeat(keyStart)}${TEST_API_KEY}`, {
@@ -692,8 +693,33 @@ describe("Google provider (Gemini API key)", () => {
     const combined = `${result.stdout}\n${result.stderr}`;
     expect(result.code, combined).not.toBe(0);
     expect(f.requests).toHaveLength(1);
-    expect(combined).toContain(`Google refused this Gemini API key (HTTP 403). ${"*".repeat(7)}`);
+    expect(combined).toContain(`Google refused this Gemini API key (HTTP 403).\n`);
+    expect(combined).not.toContain("*");
     expect(combined).not.toContain(TEST_API_KEY.slice(0, 4));
+  }, TIMEOUT);
+
+  test("a plain-text refusal that quotes a key fx does not hold across its 8 KiB parse bound shows none of that key's bytes", async () => {
+    // The key starts at byte 8185, so the bound keeps its first 7 bytes: too
+    // few for a mask to find it whole, and the bound adds no cut marker.
+    const keyStart = 8192 - 7;
+    const other = "AIzaE2eOther0123456789abcdefghijklmnopq";
+    const f = createGeminiFixture(() =>
+      new Response(`${" ".repeat(keyStart)}${other}`, {
+        status: 403,
+        headers: { "content-type": "text/plain" },
+      }),
+    );
+
+    const result = await runFx(
+      ["ask", "--provider", "google", "--no-save", "Trigger the refusal"],
+      { cwd: f.workspace, env: f.env, timeoutMs: TIMEOUT },
+    );
+
+    const combined = `${result.stdout}\n${result.stderr}`;
+    expect(result.code, combined).not.toBe(0);
+    expect(f.requests).toHaveLength(1);
+    expect(combined).toContain(`Google refused this Gemini API key (HTTP 403).\n`);
+    expect(combined).not.toContain("AIzaE2e");
   }, TIMEOUT);
 
   test("a refusal that quotes a key with a trailing space JSON-escaped shows none of the key's bytes", async () => {
@@ -936,6 +962,129 @@ describe("Google provider (Gemini API key)", () => {
       rmSync(caDir, { recursive: true, force: true });
     }
   }, TIMEOUT);
+
+  test.skipIf(!tmuxAvailable())("TUI a subagent at its daily limit goes on at once on the model the person picks", async () => {
+    // The limit resets in a day, so only the pick can send the request again
+    // before the test ends.
+    const dailyLimit = () => Response.json(
+      {
+        error: {
+          code: "too_many_requests",
+          message: "You've reached today's limit for gemini-4-hydrogen. Your daily limit refreshes in 24 hours. Until then, you can switch to other models.",
+          details: [{ "@type": "type.googleapis.com/google.rpc.RetryInfo", retryDelay: "86400s" }],
+        },
+      },
+      { status: 429 },
+    );
+    const payerModels: string[] = [];
+    let mainCalls = 0;
+    const f = createGeminiFixture((req) => {
+      if (req.rawBody.includes("You are the subagent") && req.rawBody.includes("payer")) {
+        payerModels.push(req.body.model);
+        return payerModels.length === 1 ? dailyLimit() : textTurnResponse("PAYER_DONE", { interactionId: "int_payer_done" });
+      }
+      mainCalls += 1;
+      if (mainCalls === 1) {
+        return functionCallReply({
+          model: MODEL,
+          id: "int_main_spawn",
+          callId: "call_payer",
+          name: "subagent",
+          signature: "sig-main-spawn",
+          args: { request: { action: "message", agent: "payer", message: "PAYER_TASK" } },
+        });
+      }
+      return textTurnResponse(`MAIN_DONE_${mainCalls}`, { interactionId: `int_main_${mainCalls}` });
+    });
+    const stderrPath = join(f.root, "subagent-daily-limit-stderr.log");
+    writeFileSync(stderrPath, "");
+    const session = await TmuxSession.create({
+      cmd: shellQuote(FX_BIN),
+      cwd: f.workspace,
+      env: { ...f.env, FX_PROVIDER: "google", FX_MODEL: MODEL, FX_PERMISSION_MODE: "full-access" },
+      stderrPath,
+      width: 120,
+      height: 40,
+    });
+    try {
+      await session.waitForComposer(TIMEOUT);
+      await session.sendText("Start the payer.");
+      // The subagent's own daily-limit picker, lent to the screen.
+      const question = await session.waitForText("Switch to another model", TIMEOUT);
+      expect(payerModels).toEqual([MODEL]);
+      const digit = /(\d)\)\s+Switch to another model/.exec(question)?.[1];
+      expect(digit).toBeDefined();
+      await session.sendKeys(digit!);
+      await session.waitForText("gemini-4-carbon", TIMEOUT);
+      await session.sendLiteral("carbon");
+      await session.sendKeys("Enter");
+      // The picker's second stage: the effort, kept at its default.
+      await session.waitForPane((pane) => pane.includes("medium") && pane.includes("high"), TIMEOUT);
+      await session.sendKeys("Enter");
+      await session.waitForPane(() => payerModels.length >= 2, TIMEOUT);
+      // The pick sends the request at once, on the picked model, not at the
+      // reset on the model that hit the limit.
+      expect(payerModels).toEqual([MODEL, "gemini-4-carbon"]);
+      await session.waitForText("payer finished", TIMEOUT);
+    } catch (err) {
+      console.error(await session.captureFullScrollback());
+      throw err;
+    } finally {
+      await session.kill();
+    }
+    expect(readFileSync(stderrPath, "utf8")).toBe("");
+  }, TIMEOUT * 3);
+
+  test.skipIf(!tmuxAvailable())("TUI a subagent at its daily limit tells its parent once, and names the daily limit", async () => {
+    const dailyLimit = () => Response.json(
+      { error: { code: "too_many_requests", message: "You've reached today's limit for gemini-4-hydrogen." } },
+      { status: 429 },
+    );
+    const mainBodies: string[] = [];
+    const f = createGeminiFixture((req) => {
+      if (req.rawBody.includes("You are the subagent") && req.rawBody.includes("payer")) return dailyLimit();
+      mainBodies.push(req.rawBody);
+      if (mainBodies.length === 1) {
+        return functionCallReply({
+          model: MODEL,
+          id: "int_main_spawn",
+          callId: "call_payer",
+          name: "subagent",
+          signature: "sig-main-spawn",
+          args: { request: { action: "message", agent: "payer", message: "PAYER_TASK" } },
+        });
+      }
+      return textTurnResponse(`MAIN_DONE_${mainBodies.length}`, { interactionId: `int_main_${mainBodies.length}` });
+    });
+    const stderrPath = join(f.root, "subagent-daily-limit-note-stderr.log");
+    writeFileSync(stderrPath, "");
+    const session = await TmuxSession.create({
+      cmd: shellQuote(FX_BIN),
+      cwd: f.workspace,
+      env: { ...f.env, FX_PROVIDER: "google", FX_MODEL: MODEL, FX_PERMISSION_MODE: "full-access" },
+      stderrPath,
+      width: 120,
+      height: 40,
+    });
+    const tail = "Only the user can continue it";
+    try {
+      await session.waitForComposer(TIMEOUT);
+      await session.sendText("Start the payer.");
+      await session.waitForText("Daily limit reached for gemini-4-hydrogen", TIMEOUT);
+      // Main's first request after the wait reads every note it got for it.
+      await session.waitForPane(() => mainBodies.some((body) => body.includes(tail)), TIMEOUT);
+      const told = mainBodies.find((body) => body.includes(tail))!;
+      expect(told.split(tail).length - 1).toBe(1);
+      expect(told).toContain("Usage limit reached");
+      expect(told).not.toContain("Out of credits");
+    } catch (err) {
+      console.error(await session.captureFullScrollback());
+      throw err;
+    } finally {
+      await session.kill();
+    }
+    expect(readFileSync(stderrPath, "utf8")).toBe("");
+  }, TIMEOUT * 3);
 
   test.skipIf(!tmuxAvailable())("TUI /model <name> typed before the model list loads waits for it off the input loop, then switches", async () => {
     let releaseList!: () => void;

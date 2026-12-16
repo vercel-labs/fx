@@ -43,6 +43,7 @@ pub const Settings = struct {
 
     /// A deep copy into `alloc`.
     pub fn clone(self: Settings, alloc: Allocator) Allocator.Error!Settings {
+        // check_alloc_literals: every caller passes an arena, directly or through `Usage.clone`.
         return .{
             .plan = if (self.plan) |p| try alloc.dupe(u8, p) else null,
             .on_demand_enabled = self.on_demand_enabled,

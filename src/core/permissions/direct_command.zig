@@ -3,6 +3,7 @@ const display_width = @import("../shared/display_width.zig");
 const builtin = @import("builtin");
 const child_wait = @import("../shared/child_wait.zig");
 const child_env = @import("../child_env/child_env.zig");
+const experiments = @import("../config/experiments.zig");
 const command_effect = @import("../shell_command/command_effect.zig");
 const safe_git = @import("../shell_command/safe_git.zig");
 const command_contract = @import("../execution/command_contract.zig");
@@ -283,7 +284,7 @@ fn runDirectReadOnly(
         const stage = plan.stages[child_count];
         var environment = try environmentForProfile(scratch, stage.environment_profile);
         defer environment.deinit();
-        try child_env.apply(&environment, execution_cfg.identity);
+        try child_env.apply(&environment, execution_cfg.identity, .{ .identity = experiments.on(.child_cooperation) });
 
         // The first stage leads the pipeline's group; the door stops a later
         // stage, which joins that group, by its pid alone.
@@ -536,6 +537,32 @@ test "direct commands receive fx agent environment" {
     try std.testing.expect(std.mem.find(u8, with_session.output, "FX_SESSION_ID=direct-session-1") != null);
     try std.testing.expect(std.mem.find(u8, with_session.output, "FX_AGENT=reviewer") != null);
     try std.testing.expect(std.mem.find(u8, with_session.output, "DIRECT_EXTRA_SECRET=") == null);
+}
+
+test "while child_cooperation is off, a direct command learns no chat or agent" {
+    if (builtin.target.os.tag != .macos and builtin.target.os.tag != .linux) return;
+    experiments.forceForTest(.child_cooperation, false);
+    defer experiments.forceForTest(.child_cooperation, true);
+
+    const stages = [_]command_effect.DirectStage{.{
+        .executable = "/usr/bin/env",
+        .argv = &.{"/usr/bin/env"},
+        .environment_profile = .basic_read_only,
+    }};
+    const result = try executeDirectReadOnly(.{
+        .max_command_output_bytes = 4096,
+        .identity = .{ .session_id = "direct-session-1", .agent = "reviewer", .executable = "/opt/fx/bin/fx" },
+    }, std.testing.allocator, .{
+        .command = "env",
+        .cwd = "/tmp",
+        .stages = &stages,
+    });
+    defer std.testing.allocator.free(result.output);
+
+    try std.testing.expect(std.mem.find(u8, result.output, "AI_AGENT=fx") != null);
+    for ([_][]const u8{ "FX_SESSION_ID=", "FX_AGENT=", "FX_PARENT_SESSION_ID=", "FX_BIN=" }) |name| {
+        try std.testing.expect(std.mem.find(u8, result.output, name) == null);
+    }
 }
 
 const DirectTerminationCause = enum {
@@ -999,10 +1026,16 @@ test "direct output budget synchronizes concurrent producers and has one trip ow
         }
     };
     var threads: [32]std.Thread = undefined;
-    for (&threads) |*thread| {
-        thread.* = try std.Thread.spawn(.{}, Producer.run, .{ &budget, &trip_owners });
+    {
+        // Joins every started thread, a failed spawn included, before the
+        // values they point at go away.
+        var started: usize = 0;
+        defer for (threads[0..started]) |thread| thread.join();
+        for (&threads) |*thread| {
+            thread.* = try std.Thread.spawn(.{}, Producer.run, .{ &budget, &trip_owners });
+            started += 1;
+        }
     }
-    for (threads) |thread| thread.join();
 
     try std.testing.expectEqual(@as(usize, 16), budget.admitted);
     try std.testing.expect(budget.tripped);

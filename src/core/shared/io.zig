@@ -393,11 +393,11 @@ test "openExistingRegularFileWithPolicy returns NotDir when parent or ancestor i
     try std.testing.expectEqual(std.meta.Tag(FileRead).unreadable, std.meta.activeTag(readRegularFile(alloc, ancestor_blocked, 64)));
 }
 
-/// Stats `path` relative to `base`, returning `error.NotDir` on macOS and
-/// other POSIX targets when a parent or ancestor is not a directory. Zig
-/// 0.17's Linux `statFile` (`statx`) already returns `error.NotDir`, whereas
-/// its POSIX `fstatat` path maps `ENOTDIR` to `error.FileNotFound`. Calling
-/// `fstatat` directly on those targets avoids a second syscall on misses.
+/// Stats `path` relative to `base`, returning `error.NotDir` when a parent or
+/// ancestor is not a directory and `error.NameTooLong` when one name is too
+/// long. Zig 0.17's POSIX `fstatat` path maps `ENOTDIR` to
+/// `error.FileNotFound`, and its Linux `statx` path panics in Debug on
+/// `ENAMETOOLONG`, so fx makes those calls itself on those targets.
 pub fn statFile(
     base: std.Io.Dir,
     path: []const u8,
@@ -413,27 +413,68 @@ pub fn statFileWithIo(
     path: []const u8,
     options: std.Io.Dir.StatFileOptions,
 ) std.Io.Dir.StatFileError!std.Io.File.Stat {
-    if (comptime builtin.target.os.tag != .linux and
-        builtin.target.os.tag != .windows and
+    if (comptime builtin.target.os.tag == .linux) {
+        const statx = try linuxStatx(io, base.handle, path, options.follow_symlinks);
+        return std.Io.Threaded.statFromLinux(&statx);
+    }
+    if (comptime builtin.target.os.tag != .windows and
         builtin.target.os.tag != .wasi and
         builtin.target.os.tag != .freestanding and
         builtin.link_libc)
     {
-        return posixStatFile(io, base.handle, path, options.follow_symlinks);
+        const st = try posixStat(io, base.handle, path, options.follow_symlinks);
+        return std.Io.Threaded.statFromPosix(&st);
     }
     return base.statFile(io, path, options);
 }
 
-/// Test only: answers `posixStatFile`'s cancel check for `path` first, so a test that plans a cancel or a failure at
-/// a stat reaches it where the stat skips the Io's own `dirStatFile`, as on macOS.
+/// Test only: answers the cancel check of `linuxStatx` and `posixStat` for `path` first, so a test that plans a
+/// cancel or a failure at a stat reaches it where the stat skips the Io's own `dirStatFile`.
 pub var stat_check_for_test: if (builtin.is_test) ?*const fn (path: []const u8) std.Io.Dir.StatFileError!void else void = if (builtin.is_test) null else {};
 
-fn posixStatFile(
+/// Linux's own stat of `path` relative to `dir_fd`, with the device that Zig's `File.Stat` leaves out.
+/// Zig 0.17's Linux `statFile` takes ENAMETOOLONG for a programmer bug, a panic in Debug and
+/// `error.Unexpected` otherwise, but a path shorter than PATH_MAX can still hold one name
+/// longer than the 255 bytes Linux allows.
+pub fn linuxStatx(
     io: std.Io,
     dir_fd: std.posix.fd_t,
     path: []const u8,
     follow_symlinks: bool,
-) std.Io.Dir.StatFileError!std.Io.File.Stat {
+) std.Io.Dir.StatFileError!std.os.linux.Statx {
+    if (comptime builtin.is_test) if (stat_check_for_test) |check| try check(path);
+    try io.checkCancel();
+    const linux = std.os.linux;
+    var buf: [std.posix.PATH_MAX]u8 = undefined;
+    const path_z = try std.Io.Threaded.pathToPosix(path, &buf);
+    const flags: u32 = linux.AT.NO_AUTOMOUNT | @as(u32, if (!follow_symlinks) linux.AT.SYMLINK_NOFOLLOW else 0);
+    while (true) {
+        var statx = std.mem.zeroes(linux.Statx);
+        switch (linux.errno(linux.statx(dir_fd, path_z, flags, std.Io.Threaded.linux_statx_request, &statx))) {
+            .SUCCESS => return statx,
+            .INTR => {
+                try io.checkCancel();
+                continue;
+            },
+            .NOMEM => return error.SystemResources,
+            .ACCES => return error.AccessDenied,
+            .NAMETOOLONG => return error.NameTooLong,
+            .LOOP => return error.SymLinkLoop,
+            .NOENT => return error.FileNotFound,
+            .NOTDIR => return error.NotDir,
+            .INVAL, .BADF, .FAULT => return error.Unexpected,
+            else => |e| return std.posix.unexpectedErrno(e),
+        }
+    }
+}
+
+/// The POSIX stat of `path` relative to `dir_fd`, with the device that Zig's `File.Stat` leaves out.
+pub fn posixStat(
+    io: std.Io,
+    dir_fd: std.posix.fd_t,
+    path: []const u8,
+    follow_symlinks: bool,
+) std.Io.Dir.StatFileError!std.posix.Stat {
     if (comptime builtin.is_test) if (stat_check_for_test) |check| try check(path);
     try io.checkCancel();
     var buf: [std.posix.PATH_MAX]u8 = undefined;
@@ -443,7 +484,7 @@ fn posixStatFile(
     while (true) {
         var st: std.posix.Stat = std.mem.zeroes(std.posix.Stat);
         switch (std.posix.errno(fstatat_sym(dir_fd, path_z, &st, flags))) {
-            .SUCCESS => return std.Io.Threaded.statFromPosix(&st),
+            .SUCCESS => return st,
             .INTR => {
                 try io.checkCancel();
                 continue;
@@ -635,6 +676,18 @@ test "statFile enforces the exact PATH_MAX boundary with short components" {
     defer alloc.free(too_long);
     try std.testing.expectEqual(@as(usize, std.posix.PATH_MAX), too_long.len);
     try std.testing.expectError(error.NameTooLong, statFile(tmp.dir, too_long, .{}));
+}
+
+test "statFile returns NameTooLong for one name past 255 bytes in a short path" {
+    if (comptime builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDir(getIo(), "dir", .default_dir);
+
+    // Linux and macOS allow 255 bytes in one name, far fewer than PATH_MAX in a path.
+    const long_name: [260]u8 = @splat('a');
+    try std.testing.expectError(error.NameTooLong, statFile(tmp.dir, &long_name, .{}));
+    try std.testing.expectError(error.NameTooLong, statFile(tmp.dir, "dir/" ++ long_name, .{ .follow_symlinks = false }));
 }
 
 /// Opens an existing regular file without following the final symlink and
@@ -2284,10 +2337,16 @@ pub fn setTerminalMode(fd: std.posix.fd_t, term: std.posix.termios) std.posix.Te
 const tciflush: c_int = if (builtin.target.os.tag == .linux) 0 else 1;
 extern "c" fn tcflush(fd: c_int, queue_selector: c_int) c_int;
 
-/// Drops the input terminal `fd` received and nothing read yet, a line
-/// still being edited included. A descriptor that is no terminal keeps it.
-pub fn dropUnreadInput(fd: std.posix.fd_t) void {
-    while (dropUnreadInputErrno(fd) == .INTR) {}
+/// Drops the input that waits on the terminal `fd`, unread, and returns
+/// whether the terminal took the drop. Only fx ask's exit uses it, for the
+/// rest of a paste that must not reach the shell (vercel-labs/fx/188).
+/// Async-signal-safe: one ioctl or tcflush(3).
+pub fn dropQueuedInput(fd: std.posix.fd_t) bool {
+    while (true) switch (dropUnreadInputErrno(fd)) {
+        .SUCCESS => return true,
+        .INTR => continue,
+        else => return false,
+    };
 }
 
 fn dropUnreadInputErrno(fd: std.posix.fd_t) std.posix.E {

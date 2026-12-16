@@ -485,6 +485,7 @@ fn buildRows(alloc: Allocator, entries: []const Entry, current: []const u8) ![]c
     const rows = try alloc.alloc(mod_registry.ArgumentCompletion, entries.len);
     for (ordered, rows) |entry, *row| {
         const description = try describe(alloc, entry);
+        // check_alloc_literals: every caller passes an arena (`next.allocator()` or `arena`).
         row.* = .{
             .full = try fmt_rt.allocPrint(alloc, "/theme {s}", .{entry.name}),
             .description = if (isCurrent(entry, current))

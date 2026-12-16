@@ -123,11 +123,11 @@ export class Profile {
     return { release: (text: string) => held.release(text) };
   }
 
-  async launch(options: { args?: string[]; width?: number; height?: number; env?: Record<string, string> } = {}): Promise<Shell> {
+  async launch(options: { args?: string[]; width?: number; height?: number; env?: Record<string, string>; cwd?: string } = {}): Promise<Shell> {
     const n = this.shells.length + 1;
     const shell = new Shell(this, n, await TmuxSession.create({
       cmd: [this.bin, ...(options.args ?? [])].map(shellQuote).join(" "),
-      cwd: this.workspace,
+      cwd: options.cwd ?? this.workspace,
       env: { ...this.env(join(this.root, `shell-${n}.fxtape`)), ...options.env },
       stderrPath: join(this.root, `shell-${n}.stderr`),
       width: options.width ?? 120,
@@ -337,13 +337,15 @@ export class Shell {
   }
 
   /// `/fork` with the prompt `up` rows above the newest selected, and the
-  /// fork it opened. The fork's prompt is left out of the composer.
+  /// fork it opened. The menu opens on the row below the newest prompt
+  /// (D119), so that takes one more Up. The fork's prompt is left out of the
+  /// composer.
   async fork(up: number): Promise<string> {
     return this.switching(async () => {
       await this.session.sendKeys("C-u");
       await this.session.sendText("/fork");
       await this.session.waitForText("enter fork", TIMEOUT);
-      for (let n = 0; n < up; n++) await this.session.sendKeys("Up");
+      for (let n = 0; n <= up; n++) await this.session.sendKeys("Up");
       await this.session.sendKeys("Enter");
       await this.session.waitForText("session forked", TIMEOUT);
       await settled(this.session);

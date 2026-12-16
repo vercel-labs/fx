@@ -1,4 +1,4 @@
-//! fx's TCP connect for the process `std.Io`.
+//! fx's TCP connect for the process `std.Io` and best-effort local connects.
 //!
 //! Zig 0.17's `std.Io.Threaded` calls connect(2) again when a blocking
 //! connect returns EINTR (`posixConnect` in lib/std/Io/Threaded.zig). An
@@ -19,7 +19,7 @@
 //! A connect that fails with `error.Unexpected` notes its errno in
 //! `os_errors.zig` for `/trace`.
 //!
-//! Remove this file and its use in `io.zig` once fx builds with a Zig whose
+//! Remove the TCP wrapper and its use in `io.zig` once fx builds with a Zig whose
 //! `posixConnect` no longer calls connect(2) after EINTR
 //! (https://codeberg.org/ziglang/zig/issues/31391), and let `os_errors.wrap`
 //! note failed connects instead.
@@ -336,6 +336,24 @@ fn openSocket(family: posix.sa_family_t, options: net.IpAddress.ConnectOptions) 
     }
 }
 
+/// Returns an owned nonblocking descriptor only if the local listener can
+/// take the connection immediately. A full Unix accept queue can hold a
+/// blocking connect forever, before any send or reply timeout applies.
+pub fn tryConnectUnix(path: []const u8) !posix.fd_t {
+    var address: posix.sockaddr.un = .{ .path = @splat(0) };
+    if (path.len == 0 or path.len >= address.path.len or std.mem.findScalar(u8, path, 0) != null)
+        return error.InvalidSocketPath;
+    @memcpy(address.path[0..path.len], path);
+    const fd = try openSocket(posix.AF.UNIX, .{ .mode = .stream });
+    errdefer Threaded.closeFd(fd);
+    switch (startConnect(fd, @ptrCast(&address), @sizeOf(posix.sockaddr.un))) {
+        .SUCCESS => return fd,
+        .AGAIN, .INPROGRESS, .INTR => return error.WouldBlock,
+        .NOENT, .CONNREFUSED => return error.ConnectionRefused,
+        else => return error.ConnectFailed,
+    }
+}
+
 const nonblock_flag: usize = @as(usize, 1) << @bitOffsetOf(posix.O, "NONBLOCK");
 
 /// Closes `fd` when the process runs another program.
@@ -569,10 +587,16 @@ test "tunnels kept and taken from several threads at once each reach their own t
     const io = testing.io;
     var failures: std.atomic.Value(u32) = .init(0);
     var threads: [4]std.Thread = undefined;
-    for (&threads, 0..) |*thread, i| {
-        thread.* = try std.Thread.spawn(.{}, keepAndTakeTunnels, .{ io, @as(net.Socket.Handle, @intCast(10_000 + i)), &failures });
+    {
+        // Joins every started thread, a failed spawn included, before the
+        // count they add to goes away.
+        var started: usize = 0;
+        defer for (threads[0..started]) |thread| thread.join();
+        for (&threads, 0..) |*thread, i| {
+            thread.* = try std.Thread.spawn(.{}, keepAndTakeTunnels, .{ io, @as(net.Socket.Handle, @intCast(10_000 + i)), &failures });
+            started += 1;
+        }
     }
-    for (threads) |thread| thread.join();
     try testing.expectEqual(@as(u32, 0), failures.load(.monotonic));
     for (tunnel_slots) |slot| try testing.expect(slot == null);
 }

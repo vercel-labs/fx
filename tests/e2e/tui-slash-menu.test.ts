@@ -452,20 +452,20 @@ function createSkillsMenuFixture() {
   const workspace = join(root, "workspace");
   const stderrPath = join(root, "stderr.log");
   mkdirSync(join(home, ".fx", "skills", "managed-menu"), { recursive: true });
-  mkdirSync(join(home, ".codex", "skills", "codex-menu"), { recursive: true });
+  mkdirSync(join(home, ".agents", "skills", "agents-menu"), { recursive: true });
   mkdirSync(join(home, ".agents", "skills", "compat-menu"), { recursive: true });
-  mkdirSync(join(workspace, "skills", "workspace-menu"), { recursive: true });
+  mkdirSync(join(workspace, ".fx", "skills", "workspace-menu"), { recursive: true });
   writeFileSync(
     join(home, ".fx", "skills", "managed-menu", "SKILL.md"),
     "---\nname: managed-menu\ndescription: |\n  managed menu first line\n  managed menu second line\n---\n\nManaged body\n",
   );
   writeFileSync(
-    join(workspace, "skills", "workspace-menu", "SKILL.md"),
+    join(workspace, ".fx", "skills", "workspace-menu", "SKILL.md"),
     "---\nname: workspace-menu\ndescription: workspace menu skill\n---\n\nWorkspace body\n",
   );
   writeFileSync(
-    join(home, ".codex", "skills", "codex-menu", "SKILL.md"),
-    "---\nname: codex-menu\ndescription: codex menu skill\n---\n\nCodex body\n",
+    join(home, ".agents", "skills", "agents-menu", "SKILL.md"),
+    "---\nname: agents-menu\ndescription: agents menu skill\n---\n\nAgents body\n",
   );
   writeFileSync(
     join(home, ".agents", "skills", "compat-menu", "SKILL.md"),
@@ -482,14 +482,14 @@ function createSkillRankingFixture() {
   const workspace = join(root, "workspace");
   const stderrPath = join(root, "stderr.log");
   mkdirSync(join(home, ".fx", "skills", "workflow-helper"), { recursive: true });
-  mkdirSync(join(home, ".codex", "skills", "zig-best-practices"), { recursive: true });
+  mkdirSync(join(home, ".agents", "skills", "zig-best-practices"), { recursive: true });
   mkdirSync(workspace, { recursive: true });
   writeFileSync(
     join(home, ".fx", "skills", "workflow-helper", "SKILL.md"),
     "---\nname: workflow-helper\ndescription: simplify Zig workflows\n---\n\nWorkflow body\n",
   );
   writeFileSync(
-    join(home, ".codex", "skills", "zig-best-practices", "SKILL.md"),
+    join(home, ".agents", "skills", "zig-best-practices", "SKILL.md"),
     "---\nname: zig-best-practices\ndescription: write robust Zig\n---\n\nZig body\n",
   );
   writeFileSync(stderrPath, "");
@@ -502,7 +502,7 @@ function createLinkedSkillsMenuFixture() {
   const home = join(root, "home");
   const workspace = join(root, "workspace");
   const source = join(workspace, "skill-source", "linked-menu");
-  const skillsRoot = join(workspace, ".codex", "skills");
+  const skillsRoot = join(workspace, ".agents", "skills");
   const stderrPath = join(root, "stderr.log");
   mkdirSync(join(home, ".fx"), { recursive: true });
   mkdirSync(source, { recursive: true });
@@ -527,7 +527,7 @@ function createLinkedMetadataSkillsMenuFixture() {
   const home = join(root, "home");
   const workspace = join(root, "workspace");
   const source = join(workspace, "skill-source", "linked-leaf");
-  const candidate = join(workspace, ".codex", "skills", "linked-leaf");
+  const candidate = join(workspace, ".agents", "skills", "linked-leaf");
   const stderrPath = join(root, "stderr.log");
   mkdirSync(join(home, ".fx"), { recursive: true });
   mkdirSync(source, { recursive: true });
@@ -551,7 +551,7 @@ function createUnavailableLinkedSkillFixture() {
   workDirs.push(root);
   const home = join(root, "home");
   const workspace = join(root, "workspace");
-  const skillsRoot = join(workspace, ".codex", "skills");
+  const skillsRoot = join(workspace, ".agents", "skills");
   const stderrPath = join(root, "stderr.log");
   mkdirSync(join(home, ".fx"), { recursive: true });
   mkdirSync(skillsRoot, { recursive: true });
@@ -722,7 +722,7 @@ function createExactSkillsMenuFixture() {
   const home = join(root, "home");
   const workspace = join(root, "workspace");
   const managed = join(home, ".fx", "skills", "exact-picker-managed");
-  const workspaceSkill = join(workspace, "skills", "exact-picker-workspace");
+  const workspaceSkill = join(workspace, ".fx", "skills", "exact-picker-workspace");
   const malformed = join(home, ".agents", "skills", "malformed-picker");
   const bodyA = "EXACT_PICKER_MANAGED_BODY";
   const bodyB = "EXACT_PICKER_WORKSPACE_BODY";
@@ -927,6 +927,16 @@ async function waitForSettledPane(
     await new Promise((resolve) => setTimeout(resolve, 150));
   }
   throw new Error(`pane did not settle:\n${previous}`);
+}
+
+/// Types bare `/theme` and sends it as typed: Esc hides the slash list, so
+/// Enter runs the command instead of opening the theme list.
+async function sendBareThemeCommandAsTyped(current: TmuxSession): Promise<void> {
+  await current.sendLiteralText("/theme");
+  await current.waitForText("choose the color theme", 5_000);
+  await current.sendKeys("Escape");
+  await current.waitForPane((pane) => !pane.includes("choose the color theme"), 5_000);
+  await current.sendKeys("Enter");
 }
 
 async function clearRenameComposer(current: TmuxSession): Promise<void> {
@@ -1183,7 +1193,9 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       await s.waitForText("your file, dark · current", 5_000);
       await clearRenameComposer(s);
 
-      await s.sendText("/theme");
+      // Enter on bare /theme opens the list; after Esc hides it, Enter sends
+      // the text as typed, which names the theme and the choices.
+      await sendBareThemeCommandAsTyped(s);
       await s.waitForPane((pane) => flat(pane).includes("theme: cursor-dark · choose off, fx, light, dark, geist, breadbin, dotmatrix, beige, added-later, cursor-dark, or cursor-light"), 5_000);
 
       expect(gateway!.requests).toHaveLength(0);
@@ -1548,12 +1560,533 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       await s.waitForText("NO_COLOR is set, so fx shows no colors until it is unset", 5_000);
       expect(await s.capturePaneEscapes()).not.toMatch(/\x1b\[[0-9;]*[34]8;[25];/);
       expect(JSON.parse(readFileSync(join(home, ".fx", "settings.json"), "utf8")).theme).toBe("geist");
-      await s.sendText("/theme");
+      await sendBareThemeCommandAsTyped(s);
       await s.waitForPane((pane) => pane.replace(/\s+/g, "").includes("·NO_COLORisset,sofxshowsnocolors"), 5_000);
       expect(readFileSync(stderrPath, "utf8")).toBe("");
     },
     TEST_TIMEOUT,
   );
+
+  /// The theme row the `/theme` list highlights: the one whose name is bold,
+  /// in whatever colors the screen shows.
+  function highlightedThemeRow(escapes: string): string {
+    for (const line of escapes.split("\n")) {
+      const match = line.match(/((?:\x1b\[[0-9;]*m)+)([a-z][a-z0-9-]*)\x1b\[[0-9;]*m\s{2,}\S/);
+      if (match && /\x1b\[(?:[0-9;]*;)?1(?:;[0-9;]*)?m/.test(match[1])) return match[2];
+    }
+    return "";
+  }
+
+  async function waitForThemeHighlight(s: TmuxSession, expected: string): Promise<string> {
+    let last = "";
+    const pane = await s.waitForEscapes((escapes) => {
+      last = highlightedThemeRow(escapes);
+      return last === expected;
+    }, 5_000).catch(() => null);
+    if (pane === null) throw new Error(`expected the /theme highlight on "${expected}", found "${last}"\n${await s.capturePane()}`);
+    return pane;
+  }
+
+  function savedTheme(home: string): unknown {
+    return JSON.parse(readFileSync(join(home, ".fx", "settings.json"), "utf8")).theme;
+  }
+
+  async function startThemePreviewSession(env: Record<string, string | undefined>, label: string) {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), `fx-theme-preview-${label}-`)));
+    workDirs.push(root);
+    const home = join(root, "home");
+    const workspace = join(root, "workspace");
+    const stderrPath = join(root, "stderr.log");
+    const tapePath = join(root, "preview.fxtape");
+    mkdirSync(join(home, ".fx"), { recursive: true });
+    mkdirSync(workspace, { recursive: true });
+    writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ sandbox: "none", permission: {} }));
+    return { root, home, workspace, stderrPath, tapePath };
+  }
+
+  // The dotmatrix and geist dividers, so a row of either shows on screen.
+  const DOTMATRIX_DIVIDER = "\x1b[38;2;116;131;115m";
+  const GEIST_DIVIDER = "\x1b[38;2;135;135;135m";
+  // The dotmatrix and breadbin status line colors, which show with the list closed too.
+  const DOTMATRIX_STATUSLINE = "\x1b[38;2;169;175;155m";
+  const BREADBIN_STATUSLINE = "\x1b[38;2;172;172;172m";
+  const TRUECOLOR_SGR = /\x1b\[[0-9;]*[34]8;2;/;
+
+  test(
+    "/theme shows the highlighted theme on the whole screen while it moves, and Esc gives back the theme in use without saving",
+    async () => {
+      const { home, workspace, stderrPath } = await startThemePreviewSession({}, "move");
+      gateway = startFakeGateway([fakeGatewayFinalText("PREVIEW_REPLY with `code` and **bold** words")]);
+      session = await TmuxSession.create({
+        cwd: workspace,
+        env: {
+          HOME: home,
+          AI_GATEWAY_API_KEY: "fake-theme-preview-key",
+          VERCEL_OIDC_TOKEN: undefined,
+          FX_GATEWAY_BASE_URL: gateway.baseUrl,
+          FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+          FX_MODEL: FAKE_GATEWAY_MODEL,
+          FX_AUTO_UPGRADE: "0",
+          NO_COLOR: undefined,
+          COLORTERM: "truecolor",
+          COLORFGBG: "15;0",
+        },
+        width: 110,
+        height: 30,
+        stderrPath,
+      });
+      const s = session;
+      await s.waitForComposer(10_000);
+      await s.sendText("hello");
+      await s.waitForReplyAndTurnEnd("bold words", 10_000);
+      await waitForSettledPane(s, (current) => current.includes("PREVIEW_REPLY with code and bold words"));
+      const transcriptRow = (escapes: string) => escapes.split("\n").find((line) => line.includes("PREVIEW_REPLY")) ?? "";
+      const welcomeRow = (escapes: string) => escapes.split("\n")[0];
+      const before = await s.capturePaneEscapes();
+      expect(before).not.toMatch(TRUECOLOR_SGR);
+
+      // Bare /theme and Enter opens the list on the theme in use, as bare
+      // /model and Enter opens the model list.
+      await s.sendLiteralText("/theme");
+      await s.waitForText("choose the color theme", 5_000);
+      await s.sendKeys("Enter");
+      let pane = await waitForThemeHighlight(s, "fx");
+      expect(composerContains(await s.capturePane(), "/theme")).toBe(true);
+      expect(pane).not.toMatch(TRUECOLOR_SGR);
+
+      // Each move shows the highlighted theme on the whole screen at once:
+      // the list, the status line, and the transcript above them.
+      await s.sendKeys("Down");
+      pane = await waitForThemeHighlight(s, "geist");
+      await s.waitForEscapes((escapes) => escapes.includes(GEIST_DIVIDER), 5_000);
+      for (const sendKey of ["Down", "Down"]) await s.sendKeys(sendKey);
+      await waitForThemeHighlight(s, "dotmatrix");
+      pane = await s.waitForEscapes(
+        (escapes) => escapes.includes(DOTMATRIX_DIVIDER) && !escapes.includes(GEIST_DIVIDER) && TRUECOLOR_SGR.test(transcriptRow(escapes)),
+        5_000,
+      );
+      expect(welcomeRow(pane)).not.toBe(welcomeRow(before));
+      // A preview saves nothing.
+      expect(savedTheme(home)).toBeUndefined();
+
+      // Esc closes the list and the theme in use comes back on every row.
+      await s.sendKeys("Escape");
+      pane = await s.waitForEscapes((escapes) => !TRUECOLOR_SGR.test(escapes), 5_000);
+      expect(transcriptRow(pane)).toBe(transcriptRow(before));
+      expect(welcomeRow(pane)).toBe(welcomeRow(before));
+      expect(savedTheme(home)).toBeUndefined();
+
+      // Space types into the filter: it picks nothing.
+      await s.sendKeys("C-u");
+      await s.waitForPane(hasEmptyComposer, 5_000);
+      await s.sendLiteralText("/theme ");
+      await waitForThemeHighlight(s, "fx");
+      for (const sendKey of ["Down", "Down", "Down"]) await s.sendKeys(sendKey);
+      await waitForThemeHighlight(s, "dotmatrix");
+      await s.sendKeys("Space");
+      // The text changed, so the list starts on the theme in use again, and
+      // so does the screen.
+      await waitForThemeHighlight(s, "fx");
+      await s.waitForEscapes((escapes) => !TRUECOLOR_SGR.test(escapes), 5_000);
+      expect(savedTheme(home)).toBeUndefined();
+
+      // Tab writes the highlighted name into the composer, still previewed.
+      await s.sendKeys("C-u");
+      await s.waitForPane(hasEmptyComposer, 5_000);
+      await s.sendLiteralText("/theme dot");
+      await waitForThemeHighlight(s, "dotmatrix");
+      await s.waitForEscapes((escapes) => escapes.includes(DOTMATRIX_DIVIDER), 5_000);
+      await s.sendKeys("Tab");
+      await s.waitForPane((current) => composerContains(current, "/theme dotmatrix"), 5_000);
+      expect((await s.capturePaneEscapes()).includes(DOTMATRIX_DIVIDER)).toBe(true);
+      expect(savedTheme(home)).toBeUndefined();
+
+      // Enter is the real choice: it applies the theme and saves it.
+      await s.sendKeys("Enter");
+      await s.waitForText("theme: dotmatrix", 5_000);
+      expect(savedTheme(home)).toBe("dotmatrix");
+      pane = await s.capturePaneEscapes();
+      expect(TRUECOLOR_SGR.test(transcriptRow(pane))).toBe(true);
+
+      // A move from the saved theme previews another and Esc gives the saved one back.
+      await s.sendLiteralText("/theme ");
+      await waitForThemeHighlight(s, "dotmatrix");
+      await s.sendKeys("Up");
+      await waitForThemeHighlight(s, "breadbin");
+      await s.waitForEscapes((escapes) => escapes.includes(BREADBIN_STATUSLINE) && !escapes.includes(DOTMATRIX_STATUSLINE), 5_000);
+      await s.sendKeys("Escape");
+      await s.waitForEscapes((escapes) => escapes.includes(DOTMATRIX_STATUSLINE) && !escapes.includes(BREADBIN_STATUSLINE), 5_000);
+      expect(savedTheme(home)).toBe("dotmatrix");
+
+      expect(gateway!.requests).toHaveLength(1);
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+    },
+    TEST_TIMEOUT,
+  );
+
+  test(
+    "a /theme preview redraws only the screen, however long the transcript",
+    async () => {
+      const { home, workspace, stderrPath, tapePath } = await startThemePreviewSession({}, "cost");
+      const lines = 2_000;
+      const reply = Array.from({ length: lines }, (_, index) => `row ${index} with **bold** and \`code\` to color`).join("\n\n");
+      gateway = startFakeGateway([fakeGatewayFinalText(reply)]);
+      session = await TmuxSession.create({
+        cwd: workspace,
+        env: {
+          HOME: home,
+          AI_GATEWAY_API_KEY: "fake-theme-preview-cost-key",
+          VERCEL_OIDC_TOKEN: undefined,
+          FX_GATEWAY_BASE_URL: gateway.baseUrl,
+          FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+          FX_MODEL: FAKE_GATEWAY_MODEL,
+          FX_AUTO_UPGRADE: "0",
+          FX_RECORD: tapePath,
+          NO_COLOR: undefined,
+          COLORTERM: "truecolor",
+          COLORFGBG: "15;0",
+        },
+        width: 100,
+        height: 30,
+        stderrPath,
+      });
+      const s = session;
+      await s.waitForComposer(10_000);
+      await s.sendText("hello");
+      await s.waitForReplyAndTurnEnd(`row ${lines - 1} with`, 60_000);
+      await s.sendLiteralText("/theme ");
+      await waitForThemeHighlight(s, "fx");
+      const tapeBytes = () => readFileSync(tapePath).length;
+      // The tape stops growing once fx has drawn everything it owes.
+      const settledTape = async () => {
+        let last = tapeBytes();
+        for (;;) {
+          await waitForSettledPane(s, () => true);
+          const now = tapeBytes();
+          if (now === last) return now;
+          last = now;
+        }
+      };
+      const transcriptBytes = lines * "row 0000 with bold and code to color".length;
+      for (const [key, theme, divider] of [["Down", "geist", GEIST_DIVIDER], ["Down", "breadbin", null], ["Down", "dotmatrix", DOTMATRIX_DIVIDER]] as const) {
+        const start = await settledTape();
+        await s.sendKeys(key);
+        await waitForThemeHighlight(s, theme);
+        if (divider) await s.waitForEscapes((escapes) => escapes.includes(divider), 5_000);
+        const end = await settledTape();
+        expect(await s.capturePane()).toContain(theme);
+        // A full redraw writes every transcript row again; a preview writes
+        // about one screen.
+        expect(end - start).toBeLessThan(transcriptBytes / 4);
+      }
+      await s.sendKeys("Escape");
+      await s.waitForEscapes((escapes) => !TRUECOLOR_SGR.test(escapes), 5_000);
+      expect(savedTheme(home)).toBeUndefined();
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+    },
+    TEST_TIMEOUT,
+  );
+
+  /// Starts fx with `settings` and the theme files in `themeFiles`, recording
+  /// what it draws.
+  async function startSavedThemeSession(label: string, settings: Record<string, unknown>, themeFiles: Record<string, string> = {}) {
+    const paths = await startThemePreviewSession({}, label);
+    writeFileSync(join(paths.home, ".fx", "settings.json"), JSON.stringify({ sandbox: "none", permission: {}, ...settings }));
+    mkdirSync(join(paths.home, ".fx", "themes"), { recursive: true });
+    for (const [name, body] of Object.entries(themeFiles)) writeFileSync(join(paths.home, ".fx", "themes", name), body);
+    gateway = startFakeGateway([]);
+    session = await TmuxSession.create({
+      cwd: paths.workspace,
+      env: {
+        HOME: paths.home,
+        AI_GATEWAY_API_KEY: "fake-theme-preview-saved-key",
+        VERCEL_OIDC_TOKEN: undefined,
+        FX_GATEWAY_BASE_URL: gateway.baseUrl,
+        FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+        FX_MODEL: FAKE_GATEWAY_MODEL,
+        FX_AUTO_UPGRADE: "0",
+        FX_RECORD: paths.tapePath,
+        NO_COLOR: undefined,
+        COLORTERM: "truecolor",
+        COLORFGBG: "15;0",
+      },
+      width: 100,
+      height: 30,
+      stderrPath: paths.stderrPath,
+    });
+    await session.waitForComposer(10_000);
+    return paths;
+  }
+
+  const drawnSince = (tapePath: string, start: number) =>
+    Buffer.concat(stdoutFrames(tapePath).map((frame) => frame.payload)).toString("latin1").slice(start);
+  const drawnLength = (tapePath: string) => Buffer.concat(stdoutFrames(tapePath).map((frame) => frame.payload)).length;
+  const HOLLY = JSON.stringify({ type: "dark", background: "#0B3D0B", colors: { hint: "#E0FFE0", divider: "#3C8C3C", statusline: "#9CC79C" } });
+
+  test(
+    "opening /theme on a theme with a background keeps that background and never shows another theme first",
+    async () => {
+      const { home, tapePath, stderrPath } = await startSavedThemeSession("open", { theme: "holly" }, { "holly.json": HOLLY });
+      const s = session!;
+      await s.waitForEscapes((escapes) => escapes.includes("\x1b[38;2;156;199;156m"), 5_000);
+      await waitForSettledPane(s, () => true);
+      const start = drawnLength(tapePath);
+      await s.sendLiteralText("/theme ");
+      await waitForThemeHighlight(s, "holly");
+      await waitForSettledPane(s, () => true);
+      const drawn = drawnSince(tapePath, start);
+      // No frame gave the terminal its own background back, and none showed
+      // `off`'s colors, which the list's first row would show.
+      expect(drawn).not.toContain("\x1b]111");
+      expect(drawn).not.toContain("\x1b[90m");
+      expect(savedTheme(home)).toBe("holly");
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+    },
+    TEST_TIMEOUT,
+  );
+
+  test(
+    "/theme and Enter typed at once keep the theme in use",
+    async () => {
+      const { home, stderrPath } = await startSavedThemeSession("burst", { theme: "dotmatrix" });
+      const s = session!;
+      // One write: no frame runs between the space and Enter.
+      await s.sendLiteralText("/theme \r");
+      await s.waitForText("theme: dotmatrix", 5_000);
+      expect(savedTheme(home)).toBe("dotmatrix");
+      // The first Enter opens the list and the second chooses its row, the
+      // theme in use, so the composer is empty again.
+      await s.waitForPane(hasEmptyComposer, 5_000);
+      await s.sendLiteralText("/theme\r\r");
+      await s.waitForPane((pane) => hasEmptyComposer(pane) && !pane.includes("olive greens"), 5_000);
+      expect(savedTheme(home)).toBe("dotmatrix");
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+    },
+    TEST_TIMEOUT,
+  );
+
+  test(
+    "/theme opens on fx, whose colors show, when the saved theme does not load",
+    async () => {
+      const { home, tapePath, stderrPath } = await startSavedThemeSession("unloaded", { theme: "gone" });
+      const s = session!;
+      await waitForSettledPane(s, () => true);
+      const start = drawnLength(tapePath);
+      await s.sendLiteralText("/theme ");
+      await waitForThemeHighlight(s, "fx");
+      await waitForSettledPane(s, () => true);
+      // No frame showed `off`, the list's first row.
+      const drawn = drawnSince(tapePath, start);
+      expect(drawn).not.toContain("\x1b]111");
+      expect(drawn).not.toContain("\x1b[90m");
+      await s.sendKeys("Escape");
+      await s.waitForPane((pane) => !pane.includes("olive greens"), 5_000);
+      expect(savedTheme(home)).toBe("gone");
+      // Enter at once chooses fx, the colors on screen, never `off`.
+      await s.sendKeys("C-u");
+      await s.waitForPane(hasEmptyComposer, 5_000);
+      await s.sendLiteralText("/theme \r");
+      await s.waitForText("theme: fx", 5_000);
+      expect(savedTheme(home)).toBe("fx");
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+    },
+    TEST_TIMEOUT,
+  );
+
+  test(
+    "moving the /theme preview between two themes with the same colors keeps showing those colors",
+    async () => {
+      // Two files, one palette: the second preview frees the first one's
+      // theme, so the shown colors must not borrow from it. The first file
+      // is large, so the memory that held its theme goes back to the system.
+      const colors = { dim: "#C8A0F0", hint: "#E0FFE0", divider: "#3C8C3C", statusline: "#9CC79C" };
+      const large = JSON.stringify({ $schema: `https://example.com/${"x".repeat(400_000)}`, type: "dark", colors });
+      const small = JSON.stringify({ type: "dark", colors });
+      const { home, tapePath, stderrPath } = await startSavedThemeSession("twins", {}, { "twin-a.json": large, "twin-b.json": small });
+      const s = session!;
+      await waitForSettledPane(s, () => true);
+      await s.sendLiteralText("/theme twin");
+      await waitForThemeHighlight(s, "twin-a");
+      await s.waitForEscapes((escapes) => escapes.includes("\x1b[38;2;200;160;240m"), 5_000);
+      await waitForSettledPane(s, () => true);
+      for (const [key, name] of [["Down", "twin-b"], ["Up", "twin-a"], ["Down", "twin-b"]] as const) {
+        const start = drawnLength(tapePath);
+        await s.sendKeys(key);
+        await waitForThemeHighlight(s, name);
+        await waitForSettledPane(s, () => true);
+        // The two rows the highlight left and reached are painted again,
+        // their descriptions in the twins' dim color.
+        const drawn = drawnSince(tapePath, start);
+        expect(drawn).toContain("\x1b[38;2;200;160;240m");
+        expect(drawn).not.toContain("\x1b[38;5;245m");
+        expect(drawn).not.toContain("\xaa");
+      }
+      await s.sendKeys("Escape");
+      await waitForSettledPane(s, () => true);
+      expect(savedTheme(home)).toBeUndefined();
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+    },
+    TEST_TIMEOUT,
+  );
+
+  test(
+    "a /theme preview shows the status line in the colors the real switch gives it",
+    async () => {
+      const { home, stderrPath } = await startSavedThemeSession("status", {});
+      const s = session!;
+      // The status row up to the model; a notice can follow it on the right.
+      const statusRow = (escapes: string) => {
+        const row = escapes.split("\n").find((line) => line.includes("gpt-5")) ?? "";
+        return row.slice(0, row.indexOf("gpt-5") + "gpt-5".length);
+      };
+      await s.sendLiteralText("/theme dotmatrix");
+      await waitForThemeHighlight(s, "dotmatrix");
+      const previewed = statusRow(await s.waitForEscapes((escapes) => TRUECOLOR_SGR.test(statusRow(escapes)), 5_000));
+      await s.sendKeys("Enter");
+      await s.waitForText("theme: dotmatrix", 5_000);
+      const chosen = statusRow(await s.waitForEscapes((escapes) => escapes.includes(DOTMATRIX_STATUSLINE), 5_000));
+      expect(previewed).toBe(chosen);
+      expect(savedTheme(home)).toBe("dotmatrix");
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+    },
+    TEST_TIMEOUT,
+  );
+
+  test(
+    "a theme file edited after a preview shows its new colors the next time /theme previews it",
+    async () => {
+      const green = JSON.stringify({ type: "dark", colors: { statusline: "#00FF00", divider: "#00FF00" } });
+      const red = JSON.stringify({ type: "dark", colors: { statusline: "#FF0000", divider: "#FF0000" } });
+      const { home, stderrPath } = await startSavedThemeSession("edit", {}, { "mine.json": green });
+      const s = session!;
+      await s.sendLiteralText("/theme mine");
+      await waitForThemeHighlight(s, "mine");
+      await s.waitForEscapes((escapes) => escapes.includes("\x1b[38;2;0;255;0m"), 5_000);
+      await s.sendKeys("Escape");
+      await s.waitForEscapes((escapes) => !escapes.includes("\x1b[38;2;0;255;0m"), 5_000);
+      writeFileSync(join(home, ".fx", "themes", "mine.json"), red);
+      await s.sendKeys("C-u");
+      await s.waitForPane(hasEmptyComposer, 5_000);
+      await s.sendLiteralText("/theme mine");
+      await waitForThemeHighlight(s, "mine");
+      const pane = await s.waitForEscapes((escapes) => escapes.includes("\x1b[38;2;255;0;0m"), 5_000);
+      expect(pane).not.toContain("\x1b[38;2;0;255;0m");
+      expect(savedTheme(home)).toBeUndefined();
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+    },
+    TEST_TIMEOUT,
+  );
+
+  test(
+    "rows that scroll off while /theme previews keep no color of the preview in the scrollback",
+    async () => {
+      const { home, workspace, stderrPath } = await startThemePreviewSession({}, "scroll");
+      const held = heldFakeGatewayFinalText();
+      gateway = startFakeGateway([() => held.response]);
+      session = await TmuxSession.create({
+        cwd: workspace,
+        env: {
+          HOME: home,
+          AI_GATEWAY_API_KEY: "fake-theme-preview-scroll-key",
+          VERCEL_OIDC_TOKEN: undefined,
+          FX_GATEWAY_BASE_URL: gateway.baseUrl,
+          FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+          FX_MODEL: FAKE_GATEWAY_MODEL,
+          FX_AUTO_UPGRADE: "0",
+          NO_COLOR: undefined,
+          COLORTERM: "truecolor",
+          COLORFGBG: "15;0",
+        },
+        width: 100,
+        height: 30,
+        stderrPath,
+      });
+      const s = session;
+      await s.waitForComposer(10_000);
+      await s.sendText("hello");
+      held.send("FIRST row with `code`\n\n");
+      await s.waitForText("FIRST row", 10_000);
+      await s.sendLiteralText("/theme ");
+      await waitForThemeHighlight(s, "fx");
+      for (const sendKey of ["Down", "Down", "Down"]) await s.sendKeys(sendKey);
+      await waitForThemeHighlight(s, "dotmatrix");
+      await s.waitForEscapes((escapes) => TRUECOLOR_SGR.test(escapes), 5_000);
+      for (let row = 0; row < 60; row += 1) held.send(`streamed ${row} with \`code\` words\n\n`);
+      await s.waitForText("streamed 59", 10_000);
+      // The terminal scrolled rows painted in the preview's colors up.
+      const history = (await s.captureFullScrollbackEscapes()).split("\n");
+      expect(history.slice(0, -30).some((line) => TRUECOLOR_SGR.test(line))).toBe(true);
+
+      // Back on the theme in use, with the list still open, the scrollback
+      // is drawn again in its colors.
+      for (const sendKey of ["Up", "Up", "Up"]) await s.sendKeys(sendKey);
+      await waitForThemeHighlight(s, "fx");
+      const full = await s.waitForScrollbackEscapes((escapes) => !TRUECOLOR_SGR.test(escapes), 5_000);
+      expect(full).toContain("streamed 0 with");
+
+      await s.sendKeys("Escape");
+      held.release("END");
+      await s.waitForText("END", 10_000);
+      expect(savedTheme(home)).toBeUndefined();
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+    },
+    TEST_TIMEOUT,
+  );
+
+  for (const terminal of [
+    { label: "256-color", env: { COLORTERM: undefined, TERM_PROGRAM: "Apple_Terminal", NO_COLOR: undefined }, dotmatrix: /\x1b\[[0-9;]*38;5;\d+/ },
+    { label: "NO_COLOR", env: { COLORTERM: "truecolor", NO_COLOR: "1" }, dotmatrix: null },
+  ] as const) {
+    test(
+      `/theme previews in a ${terminal.label} terminal and saves only the choice`,
+      async () => {
+        const { home, workspace, stderrPath } = await startThemePreviewSession({}, terminal.label.toLowerCase());
+        gateway = startFakeGateway([]);
+        session = await TmuxSession.create({
+          cwd: workspace,
+          env: {
+            HOME: home,
+            AI_GATEWAY_API_KEY: "fake-theme-preview-terminal-key",
+            VERCEL_OIDC_TOKEN: undefined,
+            FX_GATEWAY_BASE_URL: gateway.baseUrl,
+            FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+            FX_MODEL: FAKE_GATEWAY_MODEL,
+            FX_AUTO_UPGRADE: "0",
+            COLORFGBG: "15;0",
+            ...terminal.env,
+          },
+          width: 110,
+          height: 30,
+          stderrPath,
+        });
+        const s = session;
+        await s.waitForComposer(10_000);
+        const before = await s.capturePaneEscapes();
+        await s.sendLiteralText("/theme ");
+        await s.waitForText("olive greens", 5_000);
+        for (const sendKey of ["Down", "Down", "Down"]) await s.sendKeys(sendKey);
+        if (terminal.dotmatrix) {
+          await waitForThemeHighlight(s, "dotmatrix");
+          const pane = await s.waitForEscapes((escapes) => escapes.split("\n")[0] !== before.split("\n")[0], 5_000);
+          // No truecolor in a terminal without it: the 256-color palette.
+          expect(pane).not.toMatch(TRUECOLOR_SGR);
+          expect(pane).toMatch(terminal.dotmatrix);
+        } else {
+          await waitForSettledPane(s, () => true);
+          expect(await s.capturePaneEscapes()).not.toMatch(/\x1b\[[0-9;]*[34]8;[25];/);
+        }
+        expect(savedTheme(home)).toBeUndefined();
+        await s.sendKeys("Escape");
+        await s.waitForEscapes((escapes) => escapes.split("\n")[0] === before.split("\n")[0], 5_000);
+        await s.sendKeys("C-u");
+        await s.sendText("/theme dotmatrix");
+        await s.waitForText("theme: dotmatrix", 5_000);
+        expect(savedTheme(home)).toBe("dotmatrix");
+        expect(readFileSync(stderrPath, "utf8")).toBe("");
+      },
+      TEST_TIMEOUT,
+    );
+  }
 
   test(
     "a /rename title that matches a skill stays a title",
@@ -1640,6 +2173,15 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       await s.sendText("/rename name");
       await s.waitForText('renamed to "name"', 5_000);
       expect(await s.paneTitle()).toBe("name");
+
+      // Tab keeps the typed title too, as Enter does.
+      await s.sendLiteralText("/rename me");
+      await waitForSettledPane(s, (current) => composerContains(current, "/rename me"));
+      await s.sendKeys("Tab");
+      const tabbed = await waitForSettledPane(s, (current) => composerContains(current, "/rename"));
+      expect(composerContains(tabbed, "/rename me")).toBe(true);
+      await s.sendKeys("Enter");
+      await s.waitForText('renamed to "me"', 5_000);
       expect(await s.capturePane()).not.toContain("nothing to name yet");
 
       await s.sendText(`/rename ${"x".repeat(241)}`);
@@ -1809,7 +2351,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       await session.sendText("/skills");
       const menu = await waitForSkillsMenu(session, 1);
       expect(menu.join("\n")).toContain("linked-menu");
-      expect(menu.join("\n")).toContain("Codex · Workspace");
+      expect(menu.join("\n")).toContain("Agents · Workspace");
       await session.sendKeys("Enter");
       await session.waitForPane(
         (pane) => composerContains(pane, "linked-menu"),
@@ -2033,7 +2575,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       await session.sendText("/skills");
       const menu = await waitForSkillsMenu(session, 1);
       expect(menu.join("\n")).toContain("linked-leaf");
-      expect(menu.join("\n")).toContain("Codex · Workspace");
+      expect(menu.join("\n")).toContain("Agents · Workspace");
       await session.sendKeys("Enter");
       await session.waitForPane(
         (pane) => composerContains(pane, "linked-leaf"),
@@ -3569,7 +4111,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       expect(await alternateCount("\x1b[?1049l")).toBe(leavesBeforeSkills);
       // The title shows only the active source; Tab moves through the rest.
       expect(pane).toContain("skills   < All >");
-      expect(pane).not.toContain("Claude");
+      expect(pane).not.toContain("< fx >");
       expect(pane).toContain("managed-menu");
       expect(pane).toContain("fx · Global");
       expect(pane).toContain("workspace-menu");
@@ -3778,16 +4320,16 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       await session.sendKeys("C-u");
       await session.sendText("/skills");
       await waitForSkillsMenu(session, 4);
-      // Tab skips Claude, which has no skills here: fx, Workspace, Codex.
       await session.sendKeys("Tab");
       await session.sendKeys("Tab");
-      await session.sendKeys("Tab");
-      await session.waitForText("< Codex >", 5_000);
+      await session.waitForText("< Agents >", 5_000);
       grid = await session.capturePaneGrid();
-      const codexPane = grid.join("\n");
-      expect(codexPane).toContain("< Codex >");
-      expect(codexPane).toContain("codex-menu");
-      expect(codexPane).toContain("Codex · Global");
+      const agentsPane = grid.join("\n");
+      expect(agentsPane).toContain("< Agents >");
+      expect(agentsPane).toContain("agents-menu");
+      expect(agentsPane).toContain("compat-menu");
+      expect(agentsPane).toContain("Agents · Global");
+      expect(agentsPane).not.toContain("managed-menu");
 
       await session.sendKeys("C-[");
       await session.waitForPane((current) => !current.includes("↑↓ navigate"), 5_000);
@@ -3980,7 +4522,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       await session.sendLiteralText("/mode");
       await session.sendKeys("Enter");
       await waitForModelsMenu(session, 4);
-      expect(await session.captureFullScrollback()).not.toContain(`* model: ${currentModel}`);
+      expect(await session.captureFullScrollback()).not.toContain(`» model: ${currentModel}`);
       await session.sendKeys("Escape");
       await session.waitForPane(
         (current) => hasEmptyComposer(current) && !/^models\s/m.test(current),
@@ -4084,7 +4626,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       await session.sendKeys("Down");
       await session.sendKeys("Down");
       await session.sendKeys("Enter");
-      await session.waitForText(`* Switched to ${selectedModel}`, 5_000);
+      await session.waitForText(`» Switched to ${selectedModel}`, 5_000);
 
       const settings = JSON.parse(readFileSync(fixture.settingsPath, "utf8")) as { models?: { gateway?: string } };
       expect(settings.models?.gateway).toBe(selectedModel);
@@ -4187,7 +4729,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
         5_000,
       );
       await session.sendKeys("Enter");
-      await session.waitForText(`* Switched to ${selectedModel}`, 5_000);
+      await session.waitForText(`» Switched to ${selectedModel}`, 5_000);
       pane = await session.capturePane();
       expect(composerContains(pane, "hello drXaft")).toBe(true);
       expect(composerContains(pane, "/model")).toBe(false);
@@ -4223,7 +4765,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       );
       await session.sendLiteralText("normal");
       await session.sendKeys("Enter");
-      await session.waitForText(`* Switched to ${currentModel}`, 5_000);
+      await session.waitForText(`» Switched to ${currentModel}`, 5_000);
       await session.waitForPane((current) => composerContains(current, "hello drXaft"), 5_000);
       pane = await session.capturePane();
       expect(composerContains(pane, "/model")).toBe(false);
@@ -4523,7 +5065,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       // The left-out model is still in the catalog, so its id selects it.
       await session.sendLiteralText(`/model ${foldedModel}`);
       await session.sendKeys("Enter");
-      await session.waitForText(`* Switched to ${foldedModel}`, 5_000);
+      await session.waitForText(`» Switched to ${foldedModel}`, 5_000);
       expect(JSON.parse(readFileSync(fixture.settingsPath, "utf8")).models.gateway).toBe(foldedModel);
       expect(session.isAlive()).toBe(true);
       expect(readFileSync(fixture.stderrPath, "utf8")).toBe("");
@@ -4573,7 +5115,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       await session.waitForText(selectedModel, 10_000);
       await session.sendLiteralText(selectedModel);
       await session.sendKeys("Enter");
-      await session.waitForText(`* Switched to ${selectedModel}`, 5_000);
+      await session.waitForText(`» Switched to ${selectedModel}`, 5_000);
 
       const pane = (await session.capturePaneGrid()).join("\n");
       expect(hasEmptyComposer(pane)).toBe(true);
@@ -4627,7 +5169,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       await session.sendLiteralText("/model acme");
       await session.waitForText(shown, 10_000);
       await session.sendKeys("Enter");
-      await session.waitForText(`* Switched to ${shown}`, 5_000);
+      await session.waitForText(`» Switched to ${shown}`, 5_000);
 
       const pane = (await session.capturePaneGrid()).join("\n");
       expect(pane).toContain(`Switched to ${shown} (effort: default, speed: normal)`);

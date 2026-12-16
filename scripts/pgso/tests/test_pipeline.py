@@ -402,9 +402,13 @@ class PgsoPipelineTests(unittest.TestCase):
         ):
             self.assertIn(flag, command)
         self.assertNotIn("-no_deduplicate", command)
-        original = candidate_link_argv(self.toolchain, self.paths)
+        probe_paths = dataclasses.replace(
+            self.paths, profile_use_object=self.paths.candidate / "runtime-probe.o"
+        )
+        expected_probe_base = candidate_link_argv(self.toolchain, probe_paths)
         probe = candidate_runtime_probe_argv(self.toolchain, self.paths)
-        self.assertEqual(original, tuple(arg for arg in probe if arg != "-###"))
+        self.assertEqual(expected_probe_base, tuple(arg for arg in probe if arg != "-###"))
+        self.assertNotIn(str(self.paths.profile_use_object), probe)
         self.assertEqual(1, probe.count("-###"))
         self.assertIn("-O2", probe)
         self.assertIn("-s", probe)
@@ -1561,10 +1565,13 @@ with pathlib.Path({str(actions)!r}).open('a') as stream:
         zig = self.write_executable(
             "zig-probe",
             f"""import pathlib,sys
-assert '-###' in sys.argv and '-O2' in sys.argv and '-s' in sys.argv
 with pathlib.Path({str(actions)!r}).open('a') as stream:
-    stream.write('probe ' + ' '.join(sys.argv[1:]) + '\\n')
-print('zig ld -platform_version macos 13.0.0 26.4 {runtime}')""",
+    stream.write(('probe-stub ' if '-c' in sys.argv else 'probe ') + ' '.join(sys.argv[1:]) + '\\n')
+if '-c' in sys.argv:
+    pathlib.Path(sys.argv[sys.argv.index('-o') + 1]).write_bytes(b'stub-obj')
+else:
+    assert '-###' in sys.argv and '-O2' in sys.argv and '-s' in sys.argv
+    print('zig ld -platform_version macos 13.0.0 26.4 {runtime}')""",
         )
         otool = self.write_executable("otool", f"print({self.good_candidate_metadata().load_commands!r})")
         ar = self.write_executable(
@@ -1629,8 +1636,11 @@ pathlib.Path(sys.argv[sys.argv.index('-map') + 1]).write_bytes({link_map!r}.enco
                 "-machine-outliner-reruns=1 -homogeneous-prolog-epilog "
                 f"{self.paths.profile_use_bitcode} -o "
                 f"{self.paths.profile_use_object}",
+                "probe-stub cc -c -target aarch64-macos -O2 "
+                f"{self.paths.candidate / 'runtime-probe.c'} -o "
+                f"{self.paths.candidate / 'runtime-probe.o'}",
                 "probe cc -### -target aarch64-macos -O2 -Wl,-dead_strip -s "
-                f"{self.paths.profile_use_object} -o "
+                f"{self.paths.candidate / 'runtime-probe.o'} -o "
                 f"{self.paths.candidate_binary} -lc",
                 f"ar t {runtime}",
                 f"ar x {runtime}",
@@ -1663,6 +1673,157 @@ pathlib.Path(sys.argv[sys.argv.index('-map') + 1]).write_bytes({link_map!r}.enco
             sha256_file(runtime),
             (self.paths.logs / "candidate-layout.json").read_text(),
         )
+
+    def zeroext_link(self, paths, target="aarch64-macos", *, production=False, fail="", timeouts=None):
+        from scripts.pgso import pipeline
+
+        original = b"BC\xc0\xdeoriginal"
+        changed = b"BC\xc0\xdechanged"
+        paths.profile_use_bitcode.write_bytes(original)
+        calls = []
+        timeouts = [] if timeouts is None else timeouts
+        platform = types.SimpleNamespace(
+            prepare_candidate_bitcode=lambda *_: calls.append("prepare"),
+            candidate_object_flags=lambda _: (),
+            link_candidate_binary=lambda *_: calls.append("link"),
+        )
+        toolchain = self.replace_toolchain(platform=platform, target=target)
+
+        def run(argv, **kwargs):
+            if "zeroext-i16" in argv:
+                calls.append("zeroext")
+                timeouts.append(("zeroext", kwargs["timeout_s"]))
+                self.assertEqual(original, pathlib.Path(argv[-2]).read_bytes())
+                pathlib.Path(argv[-1]).write_bytes(changed)
+                if fail == "transform":
+                    raise PgsoError("transform failed")
+                if fail == "cancel":
+                    raise runner.PipelineCancelled("cancelled")
+                return types.SimpleNamespace(stdout=json.dumps({"pass": "zeroext-i16", "functions": 1, "calls": 2}))
+            if "-passes=verify" in argv:
+                calls.append("verify")
+                timeouts.append(("verify", kwargs["timeout_s"]))
+                if fail == "verify":
+                    raise PgsoError("verify failed")
+                return
+            output = pathlib.Path(argv[argv.index("-o") + 1])
+            data = pathlib.Path(argv[argv.index("-o") - 1]).read_bytes()
+            if "-filetype=obj" in argv:
+                calls.append(data)
+                if fail == "both" or (fail == "codegen" and data == changed):
+                    raise PgsoError("codegen failed")
+            output.write_bytes(data)
+
+        with mock.patch.object(pipeline, "run_checked", run):
+            link_candidate(toolchain, paths, production_flags=production, require_release_safe_evidence=False)
+        return calls
+
+    def test_zeroext_only_runs_on_arm64_production_codegen(self) -> None:
+        for target, selector, production, expected in (
+            ("aarch64-macos", "fx", False, True),
+            ("aarch64-linux", "fx", False, True),
+            ("x86_64-linux", "fx", False, False),
+            ("aarch64-linux", "file_index", False, False),
+            ("aarch64-linux", "file_index", True, True),
+        ):
+            with self.subTest(target=target, selector=selector, production=production):
+                paths = PipelinePaths.create(self.root / f"{target}-{selector}-{production}", selector=selector)
+                calls = self.zeroext_link(paths, target, production=production)
+                expected_calls = ["zeroext", "verify", b"BC\xc0\xdechanged"] if expected else [b"BC\xc0\xdeoriginal"]
+                self.assertEqual(["prepare", *expected_calls, "link"], calls)
+                self.assertEqual(expected, (paths.logs / "zeroext-i16.json").is_file())
+
+    def test_zeroext_pass_and_verify_share_the_named_time_limit(self) -> None:
+        from scripts.pgso import pipeline
+
+        timeouts = []
+        with mock.patch.object(pipeline, "ZEROEXT_I16_TIMEOUT_S", 7):
+            self.zeroext_link(self.paths, timeouts=timeouts)
+        self.assertEqual([("zeroext", 7), ("verify", 7)], timeouts)
+
+    def test_zeroext_failure_preserves_the_input_and_records_the_reason(self) -> None:
+        from scripts.pgso import pipeline
+
+        for fail in ("transform", "verify", "codegen"):
+            with self.subTest(fail=fail):
+                calls = self.zeroext_link(self.paths, fail=fail)
+                self.assertIn("zeroext", calls)
+                self.assertEqual([b"BC\xc0\xdeoriginal", "link"], calls[-2:])
+                self.assertEqual(b"BC\xc0\xdeoriginal", self.paths.profile_use_bitcode.read_bytes())
+                self.assertEqual(b"BC\xc0\xdeoriginal", self.paths.profile_use_ir.read_bytes())
+                log = json.loads((self.paths.logs / "zeroext-i16.json").read_text())
+                self.assertFalse(log["applied"])
+                self.assertTrue(log["fallback"])
+                self.assertIn(f"{fail} failed", log["fallback_reason"])
+                self.assertEqual(log, pipeline.zeroext_i16_evidence(self.paths)["fx"])
+                self.assertEqual([], list(self.paths.candidate.glob("*.zeroext-*.bc")))
+
+    def test_zeroext_benchmark_fallback_is_visible_alongside_a_successful_fx_pass(self) -> None:
+        from scripts.pgso import pipeline
+
+        bench = PipelinePaths.create(self.paths.root / "heavy" / "approval_review", selector="approval_review")
+        self.zeroext_link(self.paths)
+        self.zeroext_link(bench, production=True, fail="verify")
+        evidence = pipeline.zeroext_i16_evidence(self.paths)
+        self.assertTrue(evidence["fx"]["applied"])
+        self.assertEqual(2, evidence["fx"]["calls"])
+        self.assertEqual(["approval_review"], evidence["fallbacks"])
+        self.assertIn("verify failed", evidence["benchmarks"]["approval_review"]["fallback_reason"])
+
+    def test_zeroext_fallback_survives_an_unwritable_summary_and_does_not_stick(self) -> None:
+        from scripts.pgso import pipeline
+
+        bench = PipelinePaths.create(self.paths.root / "heavy" / "file_index", selector="file_index")
+        summary = bench.logs / "zeroext-i16.json"
+        summary.mkdir()
+        self.zeroext_link(bench, production=True)
+        self.assertEqual(b"BC\xc0\xdeoriginal", bench.profile_use_bitcode.read_bytes())
+        evidence = pipeline.zeroext_i16_evidence(self.paths)
+        self.assertEqual(["file_index"], evidence["fallbacks"])
+        reason = evidence["benchmarks"]["file_index"]["fallback_reason"]
+        self.assertIn("could not write zeroext-i16 summary", reason)
+        self.assertIn(str(summary), reason)
+
+        summary.rmdir()
+        self.zeroext_link(bench, production=True)
+        evidence = pipeline.zeroext_i16_evidence(self.paths)
+        self.assertFalse(evidence["any_fallback"])
+        self.assertTrue(evidence["benchmarks"]["file_index"]["applied"])
+
+    def test_zeroext_fallback_supersedes_a_read_only_success(self) -> None:
+        from scripts.pgso import pipeline
+
+        self.zeroext_link(self.paths)
+        summary = self.paths.logs / "zeroext-i16.json"
+        with mock.patch.object(pipeline, "write_text", side_effect=PgsoError("summary is read-only")):
+            for fail in ("", "verify"):
+                with self.subTest(fail=fail):
+                    self.zeroext_link(self.paths, fail=fail)
+                    self.assertTrue(json.loads(summary.read_text())["applied"])
+                    evidence = pipeline.zeroext_i16_evidence(self.paths)
+                    self.assertEqual(["fx"], evidence["fallbacks"])
+                    self.assertFalse(evidence["fx"]["applied"])
+                    reason = "verify failed" if fail else "summary is read-only"
+                    self.assertIn(reason, evidence["fx"]["fallback_reason"])
+
+    def test_malformed_zeroext_log_does_not_break_the_manifest(self) -> None:
+        from scripts.pgso import pipeline
+
+        log = self.paths.logs / "zeroext-i16.json"
+        for text in ("not JSON", "[]", '{"applied":true}', '{"fallback":"no"}'):
+            with self.subTest(text=text):
+                log.write_text(text)
+                evidence = pipeline.zeroext_i16_evidence(self.paths)
+                self.assertTrue(evidence["any_fallback"])
+                self.assertIn("fx", evidence["fallbacks"])
+                self.assertTrue(evidence["fx"]["fallback_reason"])
+
+    def test_zeroext_propagates_cancellation_and_failure_of_the_unchanged_build(self) -> None:
+        with self.assertRaisesRegex(runner.PipelineCancelled, "cancelled"):
+            self.zeroext_link(self.paths, fail="cancel")
+        self.assertEqual([], list(self.paths.candidate.glob("*.zeroext-*.bc")))
+        with self.assertRaisesRegex(PgsoError, "codegen failed"):
+            self.zeroext_link(self.paths, fail="both")
 
     def test_the_platform_prepares_the_bitcode_before_code_generation(self) -> None:
         actions = self.root / "prepare-actions.txt"
@@ -2571,6 +2732,36 @@ print(json.dumps({"defined": 0, "hot": 0, "optsize": 0, "minsize": 0}))""",
                                 paths.profile_use_bitcode.name + suffix
                             ).exists()
                         )
+
+    def test_cold_memops_fixed_helpers_enabled_only_for_linux_x86_64_fx_and_unit_tests(self) -> None:
+        from scripts.pgso import linux
+        from scripts.pgso.pipeline import rewrite_sparse_constants
+
+        cases = (
+            ("x86_64-linux", linux.X86_64, "fx", True),
+            ("x86_64-linux", linux.X86_64, "unit_tests", True),
+            ("x86_64-linux", linux.X86_64, "ui_activity", False),
+            ("aarch64-linux", linux.ARM64, "fx", False),
+            ("aarch64-macos", macos, "fx", False),
+        )
+        for target, plat, selector, expected in cases:
+            with self.subTest(target=target, selector=selector):
+                actions = self.root / f"memops-fixed-actions-{target}-{selector}"
+                paths = PipelinePaths.create(self.root / f"memops-fixed-{target}-{selector}", selector=selector)
+                paths.profile_use_bitcode.write_bytes(b"BC\xc0\xde" + b"bitcode")
+                toolchain = dataclasses.replace(
+                    self.profile_use_toolchain(actions),
+                    target=target,
+                    platform=plat,
+                )
+                rewrite_sparse_constants(toolchain, paths)
+                lines = actions.read_text().splitlines()
+                memops_lines = [line for line in lines if "cold-memops " in line]
+                if selector in ("fx", "unit_tests"):
+                    self.assertEqual(1, len(memops_lines), lines)
+                    self.assertEqual(expected, "--fixed-helpers" in memops_lines[0], memops_lines[0])
+                else:
+                    self.assertEqual([], memops_lines, lines)
 
     def test_cold_arm64_scheduling_runs_only_for_linux_arm64_fx_and_unit_tests(self) -> None:
         from scripts.pgso import linux

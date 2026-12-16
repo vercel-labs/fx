@@ -48,6 +48,7 @@ import {
 import { readTapeFrames, readWholeStdoutFrames, readWholeTape } from "./render-lab/tape";
 import { logLines, onlySessionId, parseCompleteJsonlLines, sessionDir } from "./saved-sessions";
 import { bunSpawnFxSync, execFxSync } from "./fx-spawn";
+import { waitForCondition } from "./fixtures/shared-helpers";
 
 const SKIP = !tmuxAvailable();
 const TIMEOUT = 30_000;
@@ -2150,7 +2151,7 @@ describe.skipIf(SKIP)("tui: resize", () => {
   );
 
   test(
-    "the MCP servers that connect at launch show nowhere, and the footer stays on the last row of a full screen",
+    "an MCP server that connects after the first /mcp command shows nowhere, and the footer stays on the last row of a full screen",
     async () => {
       const root = realpathSync(mkdtempSync(join("/tmp", "fx-activity-row-goes-")));
       const home = join(root, "home");
@@ -2216,6 +2217,8 @@ describe.skipIf(SKIP)("tui: resize", () => {
       });
       const lastRow = (text: string) => text.replace(/\n$/, "").split("\n").at(-1)!;
       await session.waitForPane((text) => text.includes(markers.at(-1)!) && lastRow(text).trim() !== "", 15_000);
+      // A launch starts no server: the first `/mcp` command starts `slow`.
+      await session.sendText("/mcp list");
       // Every screen until `slow` answers and fx asks for its tools: no MCP words, the footer once, on the last row.
       let wrong = "";
       await session.waitForPane((pane) => {
@@ -2318,6 +2321,82 @@ describe.skipIf(SKIP)("tui: resize", () => {
     },
     TIMEOUT,
   );
+
+  test("compact tool rows never shrink when a search succeeds on retry", async () => {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-search-retry-")));
+    tempDirs.push(root);
+    const workspace = join(root, "workspace");
+    const folder = join(workspace, "notes");
+    const tape = join(root, "search.tape");
+    const stderrPath = join(root, "stderr.log");
+    mkdirSync(workspace);
+    const restore = () => {
+      mkdirSync(folder);
+      writeFileSync(join(folder, "a.txt"), "needle\n");
+    };
+    restore();
+    const search = (id: string) => fakeGatewayToolCall(id, "grep_files", { pattern: "needle", path: "notes" });
+    const retry = Promise.withResolvers<Response>();
+    const held = heldFakeGatewayFinalText();
+    const gateway = startFakeGateway([
+      fakeGatewaySse([
+        { type: "text-delta", id: "intro", delta: Array.from({ length: 12 }, (_, i) => `Note ${i}.\n\n`).join("") },
+        { type: "tool-call", toolCallId: "first", toolName: "grep_files", input: { pattern: "needle", path: "notes" } },
+        { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+      ]),
+      search("second"),
+      () => {
+        rmSync(folder, { recursive: true });
+        return search("missing");
+      },
+      () => retry.promise,
+      () => held.response,
+    ]);
+    gateways.push(gateway);
+    session = await createResizeSession({
+      cwd: workspace, width: 92, height: 15, stderrPath,
+      env: {
+        HOME: join(root, "home"), AI_GATEWAY_API_KEY: "fake-search-retry", FX_MODEL: FAKE_GATEWAY_MODEL,
+        FX_PERMISSION_MODE: "full-access", FX_GATEWAY_BASE_URL: gateway.baseUrl,
+        FX_GATEWAY_CHAT_URL: gateway.chatUrl, FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl, FX_RECORD: tape,
+      },
+    });
+    await session.waitForComposer();
+    await session.sendText("Search the notes again.");
+    try {
+      await session.waitForText("└ Couldn't search needle", TIMEOUT);
+      restore();
+      retry.resolve(search("retry"));
+      const pane = await session.waitForText("Searched needle ×3", TIMEOUT);
+      const lines = pane.split("\n").map(line => line.trim());
+      const last = lines.findLastIndex(line => /^[●├└] /.test(line));
+      expect(last).toBeGreaterThan(0);
+      expect(lines.slice(last + 1).findIndex(Boolean)).toBe(1);
+    } finally {
+      retry.resolve(fakeGatewayFinalText("STOP"));
+      held.release("SEARCH_FINISHED");
+    }
+    await session.waitForReplyAndTurnEnd("SEARCH_FINISHED", TIMEOUT);
+    const frames = execFxSync(["replay", tape, "--frames"], { cwd: workspace, encoding: "utf8" });
+    let height = 0;
+    for (const frame of frames.split(/^--- frame /m)) {
+      const rows = frame.split("\n").filter(line => /^\|[●├└] /.test(line));
+      expect(rows.length).toBeGreaterThanOrEqual(height);
+      height = rows.length;
+    }
+    expect(height).toBe(3);
+    const history = await session.captureFullScrollback();
+    expect(history).toContain("├ Searched needle ×3");
+    expect(history).toContain("└ Couldn't search needle");
+    await session.resizeWindow(92, 40, 250);
+    await session.sendKeys("C-o");
+    const expanded = await session.waitForText("esc close", TIMEOUT);
+    expect((expanded.match(/Searched needle/g) ?? []).length).toBeGreaterThanOrEqual(3);
+    expect(expanded).toContain("Couldn't search needle");
+    await session.sendKeys("C-o");
+    await session.waitForComposer(TIMEOUT);
+    expectEmptyStderr(stderrPath);
+  }, TIMEOUT * 3);
 
   test("a repeated command changes status in place across a file read", async () => {
     const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-running-repeat-")));
@@ -2541,7 +2620,7 @@ describe.skipIf(SKIP)("tui: resize", () => {
       await session.waitForStableComposer(15_000);
       await assertRows(tailCount);
       await session.sendText("/allowlist");
-      await session.waitForText("* allowlist: effective", 10_000);
+      await session.waitForText("» allowlist: effective", 10_000);
       await session.waitForStableComposer(10_000);
       await assertRows(tailCount);
       await session.sendText("/quit");
@@ -2770,7 +2849,7 @@ describe.skipIf(SKIP)("tui: resize", () => {
           });
           check("native history after output", () => expectHistory(afterOutput, true));
           await session.sendText("/allowlist");
-          await session.waitForText("* allowlist: effective", 10_000);
+          await session.waitForText("» allowlist: effective", 10_000);
           await session.waitForStableComposer(10_000);
           const afterNotice = await capture("after-notice");
           check("native history after a local notice", () => expectHistory(afterNotice, true));
@@ -3092,7 +3171,7 @@ describe.skipIf(SKIP)("tui: resize", () => {
         help: countOccurrences(scrollback, "Run /help for commands"),
         recording: countOccurrences(
           scrollback,
-          "⚠ recording: visual terminal capture:",
+          "! recording: visual terminal capture:",
         ),
         seed: countOccurrences(scrollback, seedMarker),
       });
@@ -6554,32 +6633,50 @@ describe.skipIf(SKIP)("tui: rows above a short terminal's first view", () => {
     };
   }
 
+  /// fx started with an unknown FX_THEME on a `width`x`height` pane, then a
+  /// twenty-row reply: the full scrollback holds the banner, the theme
+  /// notice, and every reply row once.
+  async function expectUnknownThemeStartKeepsEveryRow(width: number, height: number) {
+    const rows = Array.from({ length: 20 }, (_, i) => `reply-row-${String(i + 1).padStart(2, "0")}`);
+    const gateway = startFakeGateway([fakeGatewayFinalText(rows.join("\n\n"))]);
+    gateways.push(gateway);
+    session = await createResizeSession({
+      cmd: shellQuote(FX_BIN),
+      env: { ...shortTerminalEnv(gateway), FX_THEME: "nope" },
+      width,
+      height,
+    });
+    await session.waitForComposer(TIMEOUT);
+    await session.sendText("Reply with twenty rows.");
+    await waitForJoinedCount(session, rows[rows.length - 1]!, 1);
+    await session.waitForComposer(TIMEOUT);
+    const joined = joinedRows(await session.captureFullScrollback());
+    expect(count(joined, "Run /help for commands")).toBe(1);
+    expect(count(
+      joined,
+      "FX_THEME names nope, which this fx doesn't have, so fx uses its own colors · unset FX_THEME, or set it to a theme /theme lists",
+    )).toBe(1);
+    for (const row of rows) expect(count(joined, row)).toBe(1);
+  }
+
   test(
     "a start on a 60x5 pane with an unknown FX_THEME keeps the banner, the whole notice, and every reply row once",
     async () => {
       // The banner and the notice are taller than the 1-row transcript area
       // at the first frame, so its view starts below them; they are owed and
       // written later, never counted as in scrollback unwritten (FXC-4058).
-      const rows = Array.from({ length: 20 }, (_, i) => `reply-row-${String(i + 1).padStart(2, "0")}`);
-      const gateway = startFakeGateway([fakeGatewayFinalText(rows.join("\n\n"))]);
-      gateways.push(gateway);
-      session = await createResizeSession({
-        cmd: shellQuote(FX_BIN),
-        env: { ...shortTerminalEnv(gateway), FX_THEME: "nope" },
-        width: 60,
-        height: 5,
-      });
-      await session.waitForComposer(TIMEOUT);
-      await session.sendText("Reply with twenty rows.");
-      await waitForJoinedCount(session, rows[rows.length - 1]!, 1);
-      await session.waitForComposer(TIMEOUT);
-      const joined = joinedRows(await session.captureFullScrollback());
-      expect(count(joined, "Run /help for commands")).toBe(1);
-      expect(count(
-        joined,
-        "FX_THEME names nope, which this fx doesn't have, so fx uses its own colors · unset FX_THEME, or set it to a theme /theme lists",
-      )).toBe(1);
-      for (const row of rows) expect(count(joined, row)).toBe(1);
+      await expectUnknownThemeStartKeepsEveryRow(60, 5);
+    },
+    TIMEOUT * 3,
+  );
+
+  test(
+    "a start on a 40x7 pane with an unknown FX_THEME keeps the banner, the whole notice, and every reply row once",
+    async () => {
+      // The first frame pins the banner above the notice's last row, rows
+      // that do not follow each other; the next frame wrote that row into
+      // scrollback in place of the notice's first row (FXC-4206).
+      await expectUnknownThemeStartKeepsEveryRow(40, 7);
     },
     TIMEOUT * 3,
   );
@@ -6610,6 +6707,101 @@ describe.skipIf(SKIP)("tui: rows above a short terminal's first view", () => {
       expect(count(settled, "/help")).toBe(2);
       expect(count(settled, "old-session-reply")).toBe(1);
       expect(count(joined, "/help")).toBe(2);
+    },
+    TIMEOUT * 3,
+  );
+});
+
+describe.skipIf(SKIP)("tui: a prompt sent while the pane is too small", () => {
+  const TOO_SMALL = /\[resize\] invalid_dimensions err=TerminalTooSmall/;
+  const SKIPPED_FRAME = /pending_prompt_frame_skipped turn_id=\d+ reason=size_refused/;
+
+  // The scrollback's rows, trimmed and joined with spaces, so text that a
+  // narrow pane wraps reads whole.
+  function joinedRows(scrollback: string): string {
+    return scrollback
+      .split("\n")
+      .map((line) => line.trim())
+      .filter((line) => line.length > 0)
+      .join(" ");
+  }
+
+  /** fx at 40x8 with a fake Gateway, shrunk to 25x4, which fx refuses. */
+  async function launchThenShrink(label: string, respond: () => Response | Promise<Response>) {
+    const root = pastCapRoot(label);
+    const gateway = startFakeGateway([respond]);
+    gateways.push(gateway);
+    session = await createResizeSession({
+      cmd: shellQuote(FX_BIN),
+      env: {
+        ...root.env,
+        AI_GATEWAY_API_KEY: "fake-small-pane-key",
+        VERCEL_OIDC_TOKEN: undefined,
+        FX_GATEWAY_BASE_URL: gateway.baseUrl,
+        FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+        FX_MODEL: FAKE_GATEWAY_MODEL,
+        FX_AUTO_UPGRADE: "0",
+        NO_COLOR: "1",
+        FX_TRACE_SCOPES: "input,resize,worker",
+      },
+      stderrPath: root.stderrPath,
+      width: 40,
+      height: 8,
+    });
+    const active = session;
+    await active.waitForComposer(TIMEOUT);
+    const at = traceLength(root.tracePath);
+    await active.resizeWindow(25, 4, 0);
+    await waitForTraceAfter(active, root.tracePath, at, TOO_SMALL, "the refused size");
+    return { root, gateway, active };
+  }
+
+  test(
+    "its turn starts at once, and the reply lands once after the pane grows",
+    async () => {
+      const reply = Array.from({ length: 4 }, (_, i) => `small-pane-reply-${i + 1}`);
+      let requested = false;
+      const { root, gateway, active } = await launchThenShrink("small-pane-prompt", () => {
+        requested = true;
+        return fakeGatewayFinalText(reply.join("\n\n"));
+      });
+      const sent = traceLength(root.tracePath);
+      await active.sendText("small pane prompt");
+      // No frame can commit at this size, so the prompt does not wait for one.
+      await waitForTraceAfter(active, root.tracePath, sent, SKIPPED_FRAME, "the skipped frame");
+      expect(await waitForCondition(() => requested, 2_000)).toBe(true);
+      await waitForTraceAfter(active, root.tracePath, sent, /assistant_chunk_applied/, "the reply in the transcript");
+
+      const grow = traceLength(root.tracePath);
+      await active.resizeWindow(40, 8, 0);
+      await waitForTraceAfter(active, root.tracePath, grow, /\[resize\] settled_reset_committed/, "the reset at the size that fits");
+      const joined = joinedRows(await waitForLiveScrollbackText(active, reply.at(-1)!, TIMEOUT));
+      for (const row of reply) expect(countOccurrences(joined, row)).toBe(1);
+      expect(countOccurrences(joined, "small pane prompt")).toBe(1);
+      expect(gateway.requestCount()).toBe(1);
+      expect(readFileSync(root.stderrPath, "utf8")).toBe("");
+    },
+    TIMEOUT * 3,
+  );
+
+  test(
+    "Ctrl+C while the pane is too small stops its turn",
+    async () => {
+      const held = heldFakeGatewayFinalText();
+      let requested = false;
+      const { root, active } = await launchThenShrink("small-pane-cancel", () => {
+        requested = true;
+        return held.response;
+      });
+      await active.sendText("small pane prompt to stop");
+      expect(await waitForCondition(() => requested, 2_000)).toBe(true);
+      await active.sendKeys("C-c");
+      const grow = traceLength(root.tracePath);
+      await active.resizeWindow(40, 8, 0);
+      await waitForTraceAfter(active, root.tracePath, grow, /\[resize\] settled_reset_committed/, "the reset at the size that fits");
+      // The stop's notice shows once the pane fits.
+      await active.waitForText("Cancelled", TIMEOUT);
+      held.dispose();
     },
     TIMEOUT * 3,
   );

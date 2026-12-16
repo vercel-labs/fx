@@ -3,6 +3,7 @@ const builtin = @import("builtin");
 const auto_classifier = @import("../permissions/auto_classifier.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const text_utils = @import("../shared/text_utils.zig");
+const url_reader = @import("../shared/url_reader.zig");
 const error_words = @import("../shared/error_words.zig");
 const types = @import("../shared/types.zig");
 const tool_dispatch = @import("tool_dispatch.zig");
@@ -251,12 +252,8 @@ pub fn permissionDenialText(
         try alloc.print("{s}: {s} {s}", .{ message, advice.?, suggestion })
     else
         try alloc.print("{s}. {s}", .{ message, suggestion });
-    const masked = text_utils.maskSecrets(alloc, text) catch {
-        alloc.free(text);
-        return error.OutOfMemory;
-    };
-    if (masked.ptr != text.ptr) alloc.free(text);
-    return masked;
+    defer alloc.free(text);
+    return url_reader.maskForDisplayOwned(alloc, text);
 }
 
 /// Whether a held review failed because the reviewer's reply was malformed.
@@ -635,8 +632,8 @@ fn writeDetailValue(alloc: Allocator, writer: *std.Io.Writer, value: DetailValue
 }
 
 fn writeMaskedJsonString(alloc: Allocator, writer: *std.Io.Writer, value: []const u8) !void {
-    const masked = try text_utils.maskSecrets(alloc, value);
-    defer if (masked.ptr != value.ptr) alloc.free(masked);
+    const masked = try url_reader.maskForDisplayOwned(alloc, value);
+    defer alloc.free(masked);
     try text_utils.writeJsonCompact(masked, writer);
 }
 
@@ -811,6 +808,19 @@ test "denial text says why a tool did not run and what to change" {
         defer alloc.free(text);
         try std.testing.expectEqualStrings(case.expected, text);
     }
+}
+
+test "a denial's advice and a failure's details hide a key that a cut marker ends" {
+    const alloc = std.testing.allocator;
+    const text = try permissionDenialText(alloc, "run_command", .review_caution, "It sends ghp_SplitValue123456... out.", null);
+    defer alloc.free(text);
+    try std.testing.expect(std.mem.find(u8, text, "SplitValue") == null);
+    try std.testing.expect(std.mem.find(u8, text, "[redacted]...") != null);
+
+    const details = [_]Detail{.{ .name = "field", .value = .{ .string = "\x1b(0sk-proj-abc..." } }};
+    const body = try toolExecutionFailureJson(alloc, .{ .tool_name = "glob_files", .message = "glob_files failed", .details = &details });
+    defer alloc.free(body);
+    try std.testing.expect(std.mem.find(u8, body, "sk-proj") == null);
 }
 
 test "tool permission denied JSON explains policy and headless blockers" {

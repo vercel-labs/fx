@@ -5,6 +5,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const hooks = @import("../../hooks/hooks.zig");
 const io_mod = @import("../shared/io.zig");
+const experiments = @import("../config/experiments.zig");
 const test_signal = @import("test_signal.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const error_words = @import("../shared/error_words.zig");
@@ -65,7 +66,7 @@ pub fn run(
         .agent = request.agent,
         .parent_session_id = session_layout.outerChat(base_env),
         .executable = self_exe.programPath(),
-    });
+    }, .{ .identity = experiments.on(.child_cooperation) });
     for (request.env) |entry| try env.put(entry.name, entry.value);
 
     // The door lists the group at once, so a signal handler or a close can
@@ -597,6 +598,33 @@ test "a hook sees the chat and the subagent its event names, never ones fx inher
         defer freeResult(alloc, result);
         try std.testing.expectEqualStrings(case.expected, result.exited.stdout);
     }
+}
+
+test "while child_cooperation is off, a hook learns no chat, agent, outer chat, or fx path, not even inherited ones" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    experiments.forceForTest(.child_cooperation, false);
+    defer experiments.forceForTest(.child_cooperation, true);
+    var env = try testEnv(alloc);
+    defer env.deinit();
+    try env.put("FX_SESSION_ID", "outer-session");
+    try env.put("FX_AGENT", "outer-agent");
+    try env.put("FX_PARENT_SESSION_ID", "outer-parent");
+    try env.put("FX_BIN", "/outer/fx");
+    const result = try run(alloc, io, &env, live_groups.newOwner(), .{
+        .argv = &.{ "/bin/sh", "-c", "printf %s \"${FX_SESSION_ID-unset}/${FX_AGENT-unset}/${FX_PARENT_SESSION_ID-unset}/${FX_BIN-unset}\"" },
+        .stdin = "",
+        .cwd = "/tmp",
+        .session_id = "chat-1",
+        .agent = "reviewer",
+        .env = &.{},
+        .timeout_ms = 5000,
+        .stdout_limit = 1024 * 1024,
+        .stderr_limit = 64 * 1024,
+        .cancel = null,
+    });
+    defer freeResult(alloc, result);
+    try std.testing.expectEqualStrings("unset/unset/unset/unset", result.exited.stdout);
 }
 
 test "a hook starts in the directory it is given" {

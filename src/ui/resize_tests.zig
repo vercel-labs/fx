@@ -84,6 +84,9 @@ pub const Harness = struct {
     frame_redraw: bool = false,
     footer_surface_opening: bool = false,
     last_frame: TestFrameObservation = .{},
+    /// Footer frames read the transcript through the frame cache, as the
+    /// app's frames do, instead of preparing it again.
+    cached_frame_source: bool = false,
 
     pub fn init(alloc: Allocator, cols: u16, rows: u16, footer_rows: u16) !Harness {
         var tmp = std.testing.tmpDir(.{});
@@ -295,6 +298,8 @@ pub const Harness = struct {
             try self.prepareFullTranscriptSource()
         else if (omitted_entry_id) |entry_id|
             try self.shell.prepareTranscriptSourceOmittingEntry(self.alloc, entry_id)
+        else if (self.cached_frame_source)
+            try self.shell.cachedTranscriptSource(self.alloc)
         else
             try self.shell.prepareTranscriptSource(self.alloc, tracked_entry_id);
         defer source.deinit(self.alloc);
@@ -2169,6 +2174,113 @@ test "streamed H1 keeps bold underline through shrink and grow" {
     const wide_cell = h.vt.cellAt(wide, 3) orelse return error.TestMissingHeadingCell;
     try std.testing.expect(wide_cell.style.flags.bold);
     try std.testing.expect(wide_cell.style.flags.underline);
+}
+
+/// Streams plain lines that fill the screen, then `span_line`, in pieces of
+/// a few bytes until just after `cut_after` inside its span, so the frame
+/// ends with the span open. One piece then closes the span, ends the line,
+/// and adds a plain line, so that append starts inside the span and the
+/// stream scrolls; the rest goes in small pieces, so later frames scroll
+/// past it. After each frame, every row that shows a plain line must draw
+/// with no style and no link: the span's style belongs only to its row.
+fn expectStreamedSpanLeavesPlainRowsPlain(span_line: []const u8, cut_after: []const u8) !void {
+    const piece_bytes = 5;
+    const plain_line_count = 16;
+    const tail_line_count = 6;
+    const alloc = std.testing.allocator;
+    var h = try Harness.init(alloc, 40, 12, 4);
+    defer h.deinit();
+    try h.shell.initViewport(&h.metrics, 1);
+    var input = InputRuntime{};
+    defer input.deinit(alloc);
+    var approval = approval_prompt.ApprovalPrompt{};
+    defer approval.deinit(alloc);
+
+    var source: std.ArrayList(u8) = .empty;
+    defer source.deinit(alloc);
+    for (0..plain_line_count) |index| try source.print(alloc, "- plain {d}\n", .{index});
+    try source.print(alloc, "\n{s}\n\n", .{span_line});
+    for (0..tail_line_count) |index| try source.print(alloc, "- plain tail {d}\n", .{index});
+    var processor = assistant_presentation.MarkdownProcessor{};
+    defer processor.deinit(alloc);
+    var formatted: std.ArrayList(u8) = .empty;
+    defer formatted.deinit(alloc);
+    try processor.push(alloc, source.items, &formatted);
+    try processor.flush(alloc, &formatted);
+    const cut_start = std.mem.find(u8, formatted.items, cut_after) orelse return error.TestMissingCut;
+    const cut = cut_start + cut_after.len;
+    const first_tail_line = "plain tail 0";
+    const first_tail_start = std.mem.findPos(u8, formatted.items, cut, first_tail_line) orelse return error.TestMissingTail;
+    const span_piece_end = first_tail_start + first_tail_line.len;
+
+    var start: usize = 0;
+    var plain_rows_checked: usize = 0;
+    while (start < formatted.items.len) {
+        const end = if (start < cut)
+            nextPieceEnd(formatted.items, start, @min(start + piece_bytes, cut))
+        else if (start < span_piece_end)
+            span_piece_end
+        else
+            nextPieceEnd(formatted.items, start, @min(start + piece_bytes, formatted.items.len));
+        _ = try h.shell.streamAssistantChunk(alloc, &h.metrics, formatted.items[start..end]);
+        try renderTestFooter(&h, &input, &approval, &h.frame_redraw);
+        try h.flush();
+        start = end;
+        plain_rows_checked += try expectPlainRowsUnstyled(&h);
+    }
+    try std.testing.expect(plain_rows_checked > 0);
+}
+
+/// `wanted`, moved past any escape sequence or UTF-8 sequence it would cut,
+/// as a model's stream never cuts either.
+fn nextPieceEnd(bytes: []const u8, start: usize, wanted: usize) usize {
+    var end = wanted;
+    var scan = start;
+    while (scan < end) {
+        if (bytes[scan] == 0x1b) {
+            scan = display_width.ansiSequenceEnd(bytes, scan);
+            end = @max(end, scan);
+        } else scan += 1;
+    }
+    while (end < bytes.len and bytes[end] & 0xc0 == 0x80) end += 1;
+    return end;
+}
+
+/// Fails when a row that shows a plain list item has a cell with a style or
+/// a link in its gutter or from its text to the row's end; only its bullet
+/// is dim. Returns how many such rows it checked.
+fn expectPlainRowsUnstyled(h: *Harness) !usize {
+    const gutter_cols = 2;
+    var checked: usize = 0;
+    var row: u16 = 1;
+    while (row <= h.shell.layout.content_bottom) : (row += 1) {
+        var text: std.ArrayList(u8) = .empty;
+        defer text.deinit(h.alloc);
+        try h.vt.rowTextTrimmed(row, &text);
+        const text_start = std.mem.find(u8, text.items, "plain ") orelse continue;
+        checked += 1;
+        const text_col: u16 = @intCast(display_width.visibleWidth(text.items[0..text_start]) + 1);
+        var col: u16 = 1;
+        while (col <= h.vt.cols) : (col += 1) {
+            if (col > gutter_cols and col < text_col) continue;
+            const cell = h.vt.cellAt(row, col) orelse return error.TestMissingCell;
+            errdefer std.debug.print("row {d} col {d} \"{s}\" drew with another row's style\n", .{ row, col, text.items });
+            try std.testing.expect(cell.style.eql(.{}));
+        }
+    }
+    return checked;
+}
+
+test "a heading streamed on a full screen leaves the plain rows above it without underline" {
+    try expectStreamedSpanLeavesPlainRowsPlain("### Short heading", "Short he");
+}
+
+test "bold text streamed on a full screen leaves the plain rows above it without bold" {
+    try expectStreamedSpanLeavesPlainRowsPlain("1. **Bold *and italic* span.** Then.", "and ita");
+}
+
+test "a link streamed on a full screen leaves the plain rows above it without its style or link" {
+    try expectStreamedSpanLeavesPlainRowsPlain("See [the doc](https://example.com/doc) end.", "the d");
 }
 
 test "streamed link with parenthesized destination keeps the full URL" {
@@ -4588,8 +4700,10 @@ test "a table cell draws a control in any place as text, the same before and aft
         .{ .cell = "\rMK 日", .drawn = "\\x0dMK 日" },
         .{ .cell = "MK\r日", .drawn = "MK\\x0d日" },
         .{ .cell = "\r", .drawn = "\\x0d" },
-        .{ .cell = "MK 日\r\n", .drawn = "MK 日\\x0d\\x0a" },
-        .{ .cell = "MK\n日", .drawn = "MK\\x0a日" },
+        // A line break is the cell's own, from a `<br>` (`table_cell_line_break`):
+        // the cell starts a new line there, inside its column.
+        .{ .cell = "MK 日\r\n", .drawn = "│ MK 日\\x0d │" },
+        .{ .cell = "MK\n日", .drawn = "│ MK │ MK │" },
         .{ .cell = "MK\t日", .drawn = "MK 日" },
         .{ .cell = "MK\x00\x07\x08日", .drawn = "MK\\x00\\x07\\x08日" },
         .{ .cell = "MK\x0b\x0c\x7f日", .drawn = "MK\\x0b\\x0c\\x7f日" },
@@ -4708,7 +4822,9 @@ test "settled cancel projection keeps the retained transcript aligned with the f
     try h.flush();
 
     const settled_footer_row = try findFirstDividerRowAfter(&h, cancel_row);
-    try std.testing.expectEqual(TestBodyDisposition.paint, h.last_frame.body_disposition);
+    // The close's reset painted its own reanchor, so the next frame keeps the
+    // body it shows (FXC-4207).
+    try std.testing.expectEqual(TestBodyDisposition.retain, h.last_frame.body_disposition);
     try std.testing.expectEqual(initial_footer_row, settled_footer_row);
     try expectExactlyOneBlankRowBetween(&h, cancel_row, settled_footer_row);
 }
@@ -6007,6 +6123,201 @@ test "welcome logo stays pinned during footer-reserved overflow" {
     try expectGridContains(&h, "content line 44");
 }
 
+/// A launch on a 40x7 terminal: the welcome and four rows that a 3-row area
+/// cannot hold, so the first frame pins the welcome above the last row.
+fn startPinnedWelcome(h: *Harness, screen: *FillScrollback, input: *const InputRuntime, approval: *const approval_prompt.ApprovalPrompt) !void {
+    try h.shell.initViewportWithReservedRows(&h.metrics, 1, ui_render.welcome_message_reserved_rows);
+    const welcome = try ui_render.welcomeMessage(h.alloc);
+    defer h.alloc.free(welcome);
+    try h.shell.writeTranscriptClassified(h.alloc, &h.metrics, welcome, true, .welcome);
+    try h.shell.writeTranscript(h.alloc, &h.metrics, "note 1\nnote 2\nnote 3\nnote 4\n", true);
+    try fillFrame(h, screen, input, approval);
+}
+
+/// How many of `rows` hold `needle`.
+fn rowsHolding(rows: []const []u8, needle: []const u8) usize {
+    var count: usize = 0;
+    for (rows) |row| {
+        if (std.mem.find(u8, row, needle) != null) count += 1;
+    }
+    return count;
+}
+
+test "a first frame that pins the welcome above the last rows writes every row once" {
+    // The pinned welcome shows rows that do not follow each other in the
+    // flow (the welcome, then the last note). Its commit claimed the screen
+    // held the flow's first rows in order, so the next frame scrolled the
+    // last note into scrollback where the first one belonged (FXC-4206).
+    const alloc = std.testing.allocator;
+    var h = try Harness.init(alloc, 40, 7, 4);
+    defer h.deinit();
+    var screen = try FillScrollback.init(40, 7);
+    defer screen.deinit();
+    var input = InputRuntime{};
+    defer input.deinit(alloc);
+    var approval = approval_prompt.ApprovalPrompt{};
+    defer approval.deinit(alloc);
+
+    try startPinnedWelcome(&h, &screen, &input, &approval);
+    try std.testing.expect(h.shell.last_visible_transcript_split_active);
+    var rows = try fillRowsOnceWritten(&h, &screen, &input, &approval);
+    defer freeFillRows(alloc, &rows);
+    try std.testing.expectEqual(@as(usize, 1), rowsHolding(rows.items, "Run /help for commands"));
+    try expectNamedRowsOnceInOrder(rows.items, &.{ "note 1", "note 2", "note 3", "note 4" });
+}
+
+test "a pinned welcome over a long overflow writes every row once" {
+    // The setup of "welcome logo stays pinned during footer-reserved
+    // overflow": 45 rows under the welcome, of which the first frame shows
+    // only the last.
+    const alloc = std.testing.allocator;
+    var h = try Harness.init(alloc, 96, 43, 4);
+    defer h.deinit();
+    var screen = try FillScrollback.init(96, 43);
+    defer screen.deinit();
+    var input = InputRuntime{};
+    defer input.deinit(alloc);
+    var approval = approval_prompt.ApprovalPrompt{};
+    defer approval.deinit(alloc);
+
+    try h.shell.initViewportWithReservedRows(&h.metrics, 6, ui_render.welcome_message_reserved_rows);
+    const welcome = try ui_render.welcomeMessage(alloc);
+    defer alloc.free(welcome);
+    try h.shell.writeTranscriptClassified(alloc, &h.metrics, welcome, true, .welcome);
+    var body: std.ArrayList(u8) = .empty;
+    defer body.deinit(alloc);
+    var names: [45][]const u8 = undefined;
+    var name_bufs: [45][24]u8 = undefined;
+    for (&names, &name_bufs, 0..) |*name, *buf, i| {
+        name.* = try std.mem.print(buf, "content line {d}", .{i});
+        try body.appendSlice(alloc, name.*);
+        try body.append(alloc, '\n');
+    }
+    try h.shell.writeTranscriptClassified(alloc, &h.metrics, body.items, true, .subagent_status);
+    try fillFrame(&h, &screen, &input, &approval);
+    try std.testing.expect(h.shell.last_visible_transcript_split_active);
+
+    var rows = try fillRowsOnceWritten(&h, &screen, &input, &approval);
+    defer freeFillRows(alloc, &rows);
+    try std.testing.expectEqual(@as(usize, 1), rowsHolding(rows.items, "Run /help for commands"));
+    try expectNamedRowsOnceInOrder(rows.items, &names);
+}
+
+test "a row after a frame the terminal took no byte of lands in a free row of the TUI and scrolls nothing" {
+    // FXC-3851: the frame after one that took no byte recovers it, and its
+    // new row fits under the others, so no row leaves the top.
+    const alloc = std.testing.allocator;
+    var h = try Harness.init(alloc, 40, 12, 4);
+    defer h.deinit();
+    var screen = try FillScrollback.init(40, 12);
+    defer screen.deinit();
+    var input = InputRuntime{};
+    defer input.deinit(alloc);
+    var approval = approval_prompt.ApprovalPrompt{};
+    defer approval.deinit(alloc);
+
+    try h.shell.initViewport(&h.metrics, 1);
+    for ([_][]const u8{ "row 1\n", "row 2\n" }) |line| {
+        _ = try h.shell.appendRawTranscriptEntryClassified(alloc, line, .unknown_raw);
+    }
+    try fillFrame(&h, &screen, &input, &approval);
+
+    _ = try h.shell.appendRawTranscriptEntryClassified(alloc, "row 3\n", .unknown_raw);
+    var none = PartialFrameSink{ .file = h.file, .accept = 0, .shell = &h.shell };
+    h.shell.test_frame_sink = none.sink();
+    try fillFrame(&h, &screen, &input, &approval);
+    h.shell.test_frame_sink = null;
+
+    _ = try h.shell.appendRawTranscriptEntryClassified(alloc, "row 4\n", .unknown_raw);
+    try fillFrame(&h, &screen, &input, &approval);
+    var frames: usize = 0;
+    while (!try fillWritten(&h)) : (frames += 1) {
+        if (frames >= 4) return error.TestRowsNeverWritten;
+        try fillFrame(&h, &screen, &input, &approval);
+    }
+
+    errdefer std.debug.print("scrollback rows: {d}\n", .{screen.rows.items.len});
+    try std.testing.expectEqual(@as(usize, 0), screen.rows.items.len);
+    var rows = try screen.allRows(alloc, h.shell.committed_frame_layout.transcript_area.bottom);
+    defer freeFillRows(alloc, &rows);
+    var named: usize = 0;
+    for (rows.items) |row| {
+        if (row.len == 0) continue;
+        var want_buf: [16]u8 = undefined;
+        try std.testing.expectEqualStrings(try std.mem.print(&want_buf, "row {d}", .{named + 1}), row);
+        named += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 4), named);
+    try expectFillScrollbackIsStore(&h, &screen, &.{});
+}
+
+test "frames after a pinned welcome reach a stable commit while rows keep arriving, and write every row once" {
+    // The pin lasts while no frame reached the terminal whole
+    // (`has_committed_frame`), so a busy terminal that cuts the first frames
+    // repeats it. The first frame after a whole one has no pin and commits
+    // stable, whatever arrives meanwhile.
+    const alloc = std.testing.allocator;
+    var h = try Harness.init(alloc, 40, 7, 4);
+    defer h.deinit();
+    var screen = try FillScrollback.init(40, 7);
+    defer screen.deinit();
+    var input = InputRuntime{};
+    defer input.deinit(alloc);
+    var approval = approval_prompt.ApprovalPrompt{};
+    defer approval.deinit(alloc);
+
+    var names: [12][]const u8 = undefined;
+    var name_bufs: [12][16]u8 = undefined;
+    for (&names, &name_bufs, 0..) |*name, *buf, i| name.* = try std.mem.print(buf, "note {d}", .{i + 1});
+
+    var cut = PartialFrameSink{ .file = h.file, .accept = 40, .shell = &h.shell };
+    h.shell.test_frame_sink = cut.sink();
+    try startPinnedWelcome(&h, &screen, &input, &approval);
+    h.shell.test_frame_sink = null;
+    var next: usize = 4;
+    while (next < 7) : (next += 1) {
+        const line = try std.mem.concat(alloc, u8, &.{ names[next], "\n" });
+        defer alloc.free(line);
+        try h.shell.writeTranscript(alloc, &h.metrics, line, true);
+        // No frame reached the terminal whole, so this one pins the welcome
+        // again.
+        errdefer std.debug.print("a cut frame counted as whole before frame {d}\n", .{next});
+        try std.testing.expect(!h.shell.has_committed_frame);
+        var again = PartialFrameSink{ .file = h.file, .accept = 40, .shell = &h.shell };
+        h.shell.test_frame_sink = again.sink();
+        try fillFrame(&h, &screen, &input, &approval);
+        h.shell.test_frame_sink = null;
+    }
+
+    var whole_frames: usize = 0;
+    while (h.shell.transcriptCommitDiagnostic().state != .stable) : (whole_frames += 1) {
+        if (whole_frames >= 3) return error.TestPinnedWelcomeNeverStable;
+        const line = try std.mem.concat(alloc, u8, &.{ names[next], "\n" });
+        defer alloc.free(line);
+        next += 1;
+        try h.shell.writeTranscript(alloc, &h.metrics, line, true);
+        try h.shell.drainOwedBytes(&h.metrics);
+        try fillFrame(&h, &screen, &input, &approval);
+        // The first whole frame still pins the welcome: none reached the
+        // terminal whole before it.
+        if (whole_frames == 0) {
+            errdefer std.debug.print("the first whole frame did not pin the welcome\n", .{});
+            try std.testing.expect(h.shell.last_visible_transcript_split_active);
+        }
+    }
+    while (next < names.len) : (next += 1) {
+        const line = try std.mem.concat(alloc, u8, &.{ names[next], "\n" });
+        defer alloc.free(line);
+        try h.shell.writeTranscript(alloc, &h.metrics, line, true);
+        try h.shell.drainOwedBytes(&h.metrics);
+        try fillFrame(&h, &screen, &input, &approval);
+    }
+    var rows = try fillRowsOnceWritten(&h, &screen, &input, &approval);
+    defer freeFillRows(alloc, &rows);
+    try std.testing.expectEqual(@as(usize, 1), rowsHolding(rows.items, "Run /help for commands"));
+    try expectNamedRowsOnceInOrder(rows.items, &names);
+}
+
 test "welcome pinning does not hide submitted user prompt" {
     var h = try Harness.init(std.testing.allocator, 82, 47, 4);
     defer h.deinit();
@@ -6962,6 +7273,43 @@ test "clean footer frame skips repaint when nothing is dirty" {
     try std.testing.expectEqual(updates_after_first, h.metrics.footer_line_updates);
 }
 
+test "a footer frame counts each footer line it writes, and only the lines that changed" {
+    var h = try Harness.init(std.testing.allocator, 80, 24, 4);
+    defer h.deinit();
+
+    var input = InputRuntime{};
+    defer input.deinit(h.alloc);
+    var approval = approval_prompt.ApprovalPrompt{};
+    defer approval.deinit(h.alloc);
+
+    var frame_redraw = true;
+    try h.shell.initViewport(&h.metrics, 15);
+    try std.testing.expectEqual(@as(usize, 0), h.metrics.footer_line_updates);
+    try renderTestFooter(&h, &input, &approval, &frame_redraw);
+    try h.flush();
+    const after_first = h.metrics.footer_line_updates;
+    try std.testing.expect(after_first > 0);
+
+    var before: [24]std.ArrayList(u8) = @splat(.empty);
+    defer for (&before) |*row| row.deinit(h.alloc);
+    for (&before, 1..) |*row, index| try h.vt.rowText(@intCast(index), row);
+
+    // A typed letter changes the composer's row, and the frame writes only the rows that changed.
+    try input.insertionState().insertByte(h.alloc, 'x');
+    try renderTestFooter(&h, &input, &approval, &frame_redraw);
+    try h.flush();
+    var changed: usize = 0;
+    var after: std.ArrayList(u8) = .empty;
+    defer after.deinit(h.alloc);
+    for (&before, 1..) |*row, index| {
+        after.clearRetainingCapacity();
+        try h.vt.rowText(@intCast(index), &after);
+        if (!std.mem.eql(u8, row.items, after.items)) changed += 1;
+    }
+    try std.testing.expect(changed > 0);
+    try std.testing.expectEqual(after_first + changed, h.metrics.footer_line_updates);
+}
+
 test "clean footer frame does not spam trace on idle ticks" {
     var h = try Harness.init(std.testing.allocator, 80, 24, 4);
     defer h.deinit();
@@ -7480,6 +7828,83 @@ test "a footer surface closed after transcript growth leaves the composer on the
     }
 }
 
+test "the frame after a footer closes with a reset appends its rows, and a folded row lands once" {
+    // The reset frame paints from the viewport it anchors, so that anchor's
+    // invalidation is its own: left pending, the next frame refused its
+    // append while its plan counted the rows as written (FXC-4207).
+    const alloc = std.testing.allocator;
+    var h = try Harness.init(alloc, 40, 12, 4);
+    defer h.deinit();
+    var screen = try FillScrollback.init(40, 12);
+    defer screen.deinit();
+    var input = InputRuntime{};
+    defer input.deinit(alloc);
+    var approval = approval_prompt.ApprovalPrompt{};
+    defer approval.deinit(alloc);
+
+    try h.shell.initViewport(&h.metrics, 1);
+    for (0..14) |i| {
+        var buf: [16]u8 = undefined;
+        try h.shell.writeTranscript(alloc, &h.metrics, try std.mem.print(&buf, "row {d:0>2}\n", .{i}), true);
+    }
+    try fillFrame(&h, &screen, &input, &approval);
+    for (0..2 * @as(usize, h.shell.layout.cols)) |_| try input.insertionState().insertByte(alloc, 'k');
+    try fillFrame(&h, &screen, &input, &approval);
+    const close_offset = try h.file.length(io_mod.getIo());
+    input.inputResetState().clearCurrent(alloc);
+    try fillFrame(&h, &screen, &input, &approval);
+    const close_bytes = try readEmittedSince(&h, close_offset);
+    defer alloc.free(close_bytes);
+    if (std.mem.find(u8, close_bytes, "\x1b[3J") == null) return error.TestFooterCloseDidNotReset;
+    for (h.shell.render_requests.pendingInvalidations().ranges()) |range| {
+        if (range.reason == .viewport_reanchor) return error.TestResetLeftItsReanchorPending;
+    }
+
+    try h.shell.writeTranscript(alloc, &h.metrics, "row 14 abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopq\nrow 15\n", true);
+    try fillFrame(&h, &screen, &input, &approval);
+    if (h.last_frame.document_append_bytes == 0) return error.TestFrameAfterResetDidNotAppend;
+    var frames: usize = 0;
+    while (!try fillWritten(&h) or h.shell.hasOwedBytes()) : (frames += 1) {
+        if (frames >= 60) return error.TestRowsNeverWritten;
+        try fillFrame(&h, &screen, &input, &approval);
+    }
+    try capturePhysicalFrameInto(&h, &screen);
+    try expectFillScrollbackIsStore(&h, &screen, &.{});
+}
+
+test "a frame that paints a footer-close reset leaves no work for the next frame" {
+    const alloc = std.testing.allocator;
+    var h = try Harness.init(alloc, 40, 12, 4);
+    defer h.deinit();
+    var screen = try FillScrollback.init(40, 12);
+    defer screen.deinit();
+    var input = InputRuntime{};
+    defer input.deinit(alloc);
+    var approval = approval_prompt.ApprovalPrompt{};
+    defer approval.deinit(alloc);
+
+    try h.shell.initViewport(&h.metrics, 1);
+    for (0..14) |i| {
+        var buf: [16]u8 = undefined;
+        try h.shell.writeTranscript(alloc, &h.metrics, try std.mem.print(&buf, "row {d:0>2}\n", .{i}), true);
+    }
+    try fillFrame(&h, &screen, &input, &approval);
+    for (0..2 * @as(usize, h.shell.layout.cols)) |_| try input.insertionState().insertByte(alloc, 'k');
+    try fillFrame(&h, &screen, &input, &approval);
+    try std.testing.expect(!h.shell.render_requests.hasPending());
+
+    const close_offset = try h.file.length(io_mod.getIo());
+    input.inputResetState().clearCurrent(alloc);
+    try fillFrame(&h, &screen, &input, &approval);
+    const close_bytes = try readEmittedSince(&h, close_offset);
+    defer alloc.free(close_bytes);
+    if (std.mem.find(u8, close_bytes, "\x1b[3J") == null) return error.TestFooterCloseDidNotReset;
+    try std.testing.expect(!h.shell.terminal_reset_pending);
+    // The reset frame painted the viewport it anchored, so another frame
+    // would change nothing.
+    try std.testing.expect(!h.shell.render_requests.hasPending());
+}
+
 test "the MCP status line that names a server needing attention goes from a full screen and leaves the composer on the bottom row" {
     const alloc = std.testing.allocator;
     var h = try Harness.init(alloc, 100, 20, 4);
@@ -7604,6 +8029,49 @@ fn driveFooterCloseReset(h: *Harness, drop_states: bool) !FooterCloseBytes {
         .states_before_close = states_before_close,
         .states_after_close = states_after_close,
     };
+}
+
+fn stableCommittedFlow(h: *Harness) ![]const u8 {
+    return switch (h.shell.transcript_commit_state) {
+        .stable => |anchor| anchor.flow,
+        .invalid, .recovering => error.TestTranscriptNotStable,
+    };
+}
+
+test "a frame that changes only the composer keeps the committed flow without copying it" {
+    const alloc = std.testing.allocator;
+    var h = try Harness.init(alloc, 100, 20, 4);
+    defer h.deinit();
+    h.cached_frame_source = true;
+    var input = InputRuntime{};
+    defer input.deinit(alloc);
+    var approval = approval_prompt.ApprovalPrompt{};
+    defer approval.deinit(alloc);
+
+    try h.shell.initViewport(&h.metrics, 1);
+    try h.shell.writeTranscript(alloc, &h.metrics, "line 01\nline 02\nline 03\nline 04\nline 05\n", true);
+    // The first commit changes the frame cache's key, so the frame after it
+    // prepares the source once more.
+    for (0..2) |_| {
+        h.frame_redraw = true;
+        try renderTestFooter(&h, &input, &approval, &h.frame_redraw);
+        try h.flush();
+    }
+    const before_ptr = (try stableCommittedFlow(&h)).ptr;
+    const before = try alloc.dupe(u8, try stableCommittedFlow(&h));
+    defer alloc.free(before);
+
+    try input.edit_state.input.appendSlice(alloc, "a");
+    input.edit_state.cursor = input.edit_state.input.items.len;
+    h.frame_redraw = true;
+    try renderTestFooter(&h, &input, &approval, &h.frame_redraw);
+    try h.flush();
+
+    // A key costs the same whatever the transcript holds: the frame reads
+    // the cached flow and the anchor keeps the very bytes it committed.
+    const after = try stableCommittedFlow(&h);
+    try std.testing.expectEqualStrings(before, after);
+    try std.testing.expectEqual(before_ptr, after.ptr);
 }
 
 test "a footer close reset keeps the presentation states whose bytes are unchanged" {
@@ -8511,6 +8979,45 @@ test "footer renders file picker while stream is active" {
 
     try expectGridContains(&h, "@sr");
     try expectGridContains(&h, "src/main.zig");
+}
+
+test "file picker shifts all results left only as far as the widest visible path needs" {
+    const alloc = std.testing.allocator;
+    var h = try Harness.init(alloc, 80, 24, 4);
+    defer h.deinit();
+    var input = InputRuntime{};
+    defer input.deinit(alloc);
+    const prefix = "Can we update the comment in ";
+    try input.edit_state.input.appendSlice(alloc, prefix ++ "@sources");
+    input.edit_state.cursor = input.edit_state.input.items.len;
+    var approval = approval_prompt.ApprovalPrompt{};
+    defer approval.deinit(alloc);
+
+    const folder = "packages/界/Cafe\u{0301}/sources";
+    const folder_cols = 25;
+    var ctx = defaultFooterContext(&input);
+    ctx.file_query_active = true;
+    ctx.file_completion_anchor = prefix.len;
+    ctx.file_completions = &.{
+        .{ .path = "sources.js", .kind = .file, .matched_spans = &.{} },
+        .{ .path = folder, .kind = .directory, .matched_spans = &.{} },
+    };
+    try h.shell.initViewport(&h.metrics, 15);
+    for ([_]u16{ 44, 56, 55, 120, 44 }) |cols| {
+        try h.driveResize(cols, 24, 4, true);
+        var frame_redraw = true;
+        try renderTestFooterWithContext(&h, &approval, &frame_redraw, ctx);
+        try h.flush();
+        try expectGridContains(&h, prefix ++ "@sources");
+        const indent = @min(2 + prefix.len, cols - folder_cols);
+        for ([_][]const u8{ folder ++ "/", "sources.js" }) |path| {
+            const row = try findRowContaining(&h, path);
+            var text: std.ArrayList(u8) = .empty;
+            defer text.deinit(alloc);
+            try h.vt.rowTextTrimmed(row, &text);
+            try std.testing.expectEqual(indent, std.mem.find(u8, text.items, path).?);
+        }
+    }
 }
 
 test "typed file picker survives one hundred tiny and wide resize oscillations with selection intact" {
@@ -11502,6 +12009,416 @@ fn renderToolRows(h: *Harness, input: *InputRuntime, approval: *approval_prompt.
     h.frame_redraw = true;
     try renderTestFooter(h, input, approval, &h.frame_redraw);
     try h.flush();
+}
+
+const CompactCall = struct {
+    tool: []const u8,
+    kind: types.ToolActivityKind,
+    args: []const u8,
+    progress: []const u8,
+    summary: []const u8,
+    outcome: types.ToolOutcomeKind = .completed,
+};
+
+fn paintCompactGroup(h: *Harness, minimum: usize) !usize {
+    try h.renderTranscriptFrame();
+    try h.flush();
+    const grid = try captureTrimmedGrid(h, h.alloc);
+    defer h.alloc.free(grid);
+    var lines = std.mem.splitScalar(u8, grid, '\n');
+    var count: usize = 0;
+    while (lines.next()) |line| {
+        const text = std.mem.trimStart(u8, line, " ");
+        if (std.mem.startsWith(u8, text, "● ") or std.mem.startsWith(u8, text, "├ ") or std.mem.startsWith(u8, text, "└ ")) count += 1;
+    }
+    errdefer std.debug.print("tool group: {d} -> {d}\n{s}\n", .{ minimum, count, grid });
+    try std.testing.expect(count >= minimum);
+    return count;
+}
+
+fn checkCompactGroup(cols: u16, calls: []const CompactCall, parallel: bool, expected: usize, marker: []const u8) !void {
+    const alloc = std.testing.allocator;
+    var h = try Harness.init(alloc, cols, 15, 3);
+    defer h.deinit();
+    try h.shell.initViewport(&h.metrics, 1);
+    const ids = [_][]const u8{ "a", "b", "c", "d", "e", "f" };
+    var height: usize = 1;
+    for (calls, 0..) |call, i| {
+        const id = types.ToolLifecycleId{ .turn_id = 1, .call_id = ids[i] };
+        _ = try h.shell.applyToolLifecycle(alloc, .{ .authoritative_started = .{
+            .id = id,
+            .presentation_group_id = .{ .turn_id = 1, .anchor_step_id = 1 },
+            .reconciles_provisional_call_id = null,
+            .tool_name = call.tool,
+            .activity_kind = call.kind,
+            .arguments_json = call.args,
+        } });
+        if (call.kind == .command) try h.shell.setToolCommandMetadata(alloc, id, call.summary["Ran ".len..], "Ran");
+        _ = try h.shell.applyToolLifecycle(alloc, .{ .progress = .{ .id = id, .text = call.progress } });
+        height = try paintCompactGroup(&h, height);
+        if (!parallel) {
+            _ = try h.shell.applyToolLifecycle(alloc, .{ .terminal = .{ .id = id, .outcome = .{ .kind = call.outcome, .summary = call.summary } } });
+            height = try paintCompactGroup(&h, height);
+        }
+    }
+    if (parallel) for (0..calls.len) |index| {
+        const i = calls.len - 1 - index;
+        _ = try h.shell.applyToolLifecycle(alloc, .{ .terminal = .{
+            .id = .{ .turn_id = 1, .call_id = ids[i] },
+            .outcome = .{ .kind = calls[i].outcome, .summary = calls[i].summary },
+        } });
+        height = try paintCompactGroup(&h, height);
+    };
+    try std.testing.expectEqual(expected, height);
+    try expectGridContains(&h, marker);
+    try h.driveResize(80, 18, 3, true);
+    try std.testing.expectEqual(expected, try paintCompactGroup(&h, height));
+    try expectGridContains(&h, marker);
+}
+
+test "compact tool rows survive the handoff from streamed input to execution" {
+    const alloc = std.testing.allocator;
+    var h = try Harness.init(alloc, 92, 15, 3);
+    defer h.deinit();
+    try h.shell.initViewport(&h.metrics, 1);
+    const group = types.ToolPresentationGroupId{ .turn_id = 1, .anchor_step_id = 1 };
+    try applyCompletedReadForGroupFinalityResizeTest(&h, 1, "read", group);
+    const id = types.ToolLifecycleId{ .turn_id = 1, .call_id = "search" };
+    const args = "{\"pattern\":\"needle\"}";
+    _ = try h.shell.applyToolLifecycle(alloc, .{ .provisional = .{
+        .id = id,
+        .presentation_group_id = group,
+        .tool_name = "grep_files",
+        .activity_kind = .read,
+        .arguments_json = args,
+    } });
+    _ = try h.shell.applyToolLifecycle(alloc, .{ .progress = .{ .id = id, .text = "● Searching needle" } });
+    _ = try paintCompactGroup(&h, 3);
+    _ = try h.shell.applyToolLifecycle(alloc, .{ .authoritative_started = .{
+        .id = id,
+        .presentation_group_id = group,
+        .reconciles_provisional_call_id = null,
+        .tool_name = "grep_files",
+        .activity_kind = .read,
+        .arguments_json = args,
+    } });
+    _ = try paintCompactGroup(&h, 3);
+    try expectGridContains(&h, "└ Searching needle");
+    _ = try h.shell.applyToolLifecycle(alloc, .{ .terminal = .{ .id = id, .outcome = .{ .kind = .deferred, .summary = "Reading project instructions before continuing: needle" } } });
+    _ = try paintCompactGroup(&h, 3);
+    try expectGridContains(&h, "Reading project instructions");
+}
+
+test "compact tool rows keep the failed search beside the third and fourth matches" {
+    for ([_]u16{ 40, 92, 160 }) |cols| {
+        const search = CompactCall{ .tool = "grep_files", .kind = .read, .args = "{\"pattern\":\"界é\"}", .progress = "● Searching 界é", .summary = "Searched 界é" };
+        const glob = CompactCall{ .tool = "glob_files", .kind = .list, .args = "{\"pattern\":\"*.txt\"}", .progress = "● Matching *.txt", .summary = "Matched *.txt" };
+        for ([_]CompactCall{ search, glob }) |call| {
+            var failed = call;
+            failed.summary = "Failed to search";
+            failed.outcome = .failed;
+            try checkCompactGroup(cols, &.{ call, call, failed, call, failed, call }, false, 4, "×4");
+        }
+    }
+}
+
+test "compact tool rows count parallel lookups before any of them finish" {
+    const lookup = CompactCall{ .tool = "toolbox", .kind = .open, .args = "{\"open\":\"monitor\"}", .progress = "● Loading monitor tool", .summary = "Loaded monitor tool" };
+    const search = CompactCall{ .tool = "toolbox", .kind = .read, .args = "{\"search\":\"monitor\"}", .progress = "● Searching skills and tools for monitor", .summary = "Searched skills and tools for monitor" };
+    const web = CompactCall{ .tool = "exa_search", .kind = .read, .args = "{\"query\":\"help\"}", .progress = "● Searching help", .summary = "Searched help" };
+    const history = CompactCall{ .tool = "read_tool_result", .kind = .read, .args = "{\"search\":[\"hello\"]}", .progress = "● Searching earlier conversation", .summary = "Searched earlier conversation" };
+    for ([_]CompactCall{ lookup, search, web, history }) |call| {
+        try checkCompactGroup(92, &.{ call, call, call, call }, true, 1, "4 calls");
+    }
+}
+
+test "compact tool rows keep the detail of a subagent when its next status has none" {
+    const status = CompactCall{ .tool = "subagent", .kind = .subagent, .args = "{\"action\":\"status\"}", .progress = "● Checking agents", .summary = "Checked agents" };
+    var detailed = status;
+    detailed.summary = "Checked agents\n  scout · working";
+    try checkCompactGroup(92, &.{ detailed, status }, false, 3, "scout · working");
+}
+
+test "compact tool rows keep failed edits after another edit lands" {
+    const change = CompactCall{ .tool = "edit_file", .kind = .edit, .args = "{\"path\":\"a.txt\",\"old_string\":\"a\",\"new_string\":\"b\"}", .progress = "● Editing a.txt", .summary = "Edited a.txt +1/-1" };
+    var failed = change;
+    failed.outcome = .failed;
+    failed.summary = "Failed a.txt";
+    try checkCompactGroup(92, &.{ change, failed, change }, false, 3, "2 edits");
+}
+
+test "compact tool rows keep a second sequence when the last command makes both read alike" {
+    const pwd = CompactCall{ .tool = "shell", .kind = .command, .args = "{\"action\":\"run\",\"command\":\"pwd\"}", .progress = "● Running pwd", .summary = "Ran pwd" };
+    const list = CompactCall{ .tool = "shell", .kind = .command, .args = "{\"action\":\"run\",\"command\":\"ls\"}", .progress = "● Running ls", .summary = "Ran ls" };
+    const read = CompactCall{ .tool = "read_file", .kind = .read, .args = "{\"path\":\"a.txt\"}", .progress = "● Reading a.txt", .summary = "Read a.txt" };
+    // The group stays open, so its last row still says Running.
+    try checkCompactGroup(92, &.{ pwd, list, read, pwd, list }, false, 4, "└ Running pwd, ls · 2 calls");
+}
+
+test "a command group holds its check mark until the reply shows, also from the assistant tail" {
+    const alloc = std.testing.allocator;
+    var h = try Harness.init(alloc, 92, 15, 3);
+    defer h.deinit();
+    try h.shell.initViewport(&h.metrics, 1);
+    const group = types.ToolPresentationGroupId{ .turn_id = 1, .anchor_step_id = 1 };
+    const id = types.ToolLifecycleId{ .turn_id = 1, .call_id = "printf-1" };
+    _ = try h.shell.applyToolLifecycle(alloc, .{ .authoritative_started = .{
+        .id = id,
+        .presentation_group_id = group,
+        .reconciles_provisional_call_id = null,
+        .tool_name = "shell",
+        .activity_kind = .command,
+        .arguments_json = "{\"action\":\"run\",\"command\":\"printf one\"}",
+    } });
+    try h.shell.setToolCommandMetadata(alloc, id, "printf one", "Ran");
+    _ = try h.shell.applyToolLifecycle(alloc, .{ .terminal = .{ .id = id, .outcome = .{ .kind = .completed, .summary = "Ran printf one" } } });
+    // The command ended while fx waits for the model, which may add the next
+    // call to the row.
+    _ = try paintCompactGroup(&h, 1);
+    try expectGridContains(&h, "● Running printf one");
+    try expectGridNotContains(&h, "✓");
+
+    // The reply's first words show from the assistant tail before they join
+    // the transcript: the group is closed.
+    var events = [_]assistant_presentation.Event{.{ .text = @constCast("The check passed.\n") }};
+    transcript_store.setAssistantTail(&h.shell, alloc, try transcript_store.tailEntriesFromEvents(alloc, &events));
+    _ = try paintCompactGroup(&h, 1);
+    try expectGridContains(&h, "● Ran printf one ✓");
+    try expectGridContains(&h, "The check passed.");
+}
+
+/// Runs `printf one` as the only call of a live group, with its output.
+fn runLiveGroupedPrintf(h: *Harness) !void {
+    const id = types.ToolLifecycleId{ .turn_id = 1, .call_id = "printf-1" };
+    _ = try h.shell.applyToolLifecycle(h.alloc, .{ .authoritative_started = .{
+        .id = id,
+        .presentation_group_id = .{ .turn_id = 1, .anchor_step_id = 1 },
+        .reconciles_provisional_call_id = null,
+        .tool_name = "shell",
+        .activity_kind = .command,
+        .arguments_json = "{\"action\":\"run\",\"command\":\"printf one\"}",
+    } });
+    try h.shell.setToolCommandMetadata(h.alloc, id, "printf one", "Ran");
+    try h.shell.writeCommandOutputChunk(h.alloc, &h.metrics, commandOutputStyles(), .stdout, "one\n", true);
+    _ = try h.shell.applyToolLifecycle(h.alloc, .{ .terminal = .{ .id = id, .outcome = .{ .kind = .completed, .summary = "Ran printf one" } } });
+}
+
+fn showReplyTail(h: *Harness) !void {
+    var events = [_]assistant_presentation.Event{.{ .text = @constCast("The check passed.\n") }};
+    transcript_store.setAssistantTail(&h.shell, h.alloc, try transcript_store.tailEntriesFromEvents(h.alloc, &events));
+}
+
+test "a subagent's report after a live command group leaves the reply from the assistant tail to close it" {
+    const alloc = std.testing.allocator;
+    var h = try Harness.init(alloc, 92, 15, 3);
+    defer h.deinit();
+    try h.shell.initViewport(&h.metrics, 1);
+    try runLiveGroupedPrintf(&h);
+    // Core groups no report, so the group may still take the model's next
+    // call.
+    const report_call: types.ToolCall = .{ .id = "", .name = "subagent", .arguments_json = "{}" };
+    const report_result: types.PersistedToolResult = .{
+        .tool_call_id = @constCast(""),
+        .tool_name = @constCast("subagent"),
+        .status = .success,
+        .output = @constCast("Reviewed."),
+        .output_bytes = 9,
+        .stored_output_bytes = 9,
+    };
+    const report_id = try h.shell.writeCompletedToolStatusReturningEntryId(alloc, &h.metrics, .completed, "reviewer completed · Reviewed.", true);
+    try h.shell.attachSubagentReportDetail(alloc, report_id, report_call, report_result);
+    _ = try paintCompactGroup(&h, 1);
+    try expectGridContains(&h, "● Running printf one");
+    try expectGridNotContains(&h, "✓");
+
+    try showReplyTail(&h);
+    _ = try paintCompactGroup(&h, 1);
+    try expectGridContains(&h, "● Ran printf one ✓");
+    try expectGridContains(&h, "The check passed.");
+}
+
+test "a store write that keeps the shown reply projects the group it closes as the screen shows it" {
+    const alloc = std.testing.allocator;
+    var h = try Harness.init(alloc, 92, 15, 3);
+    defer h.deinit();
+    try h.shell.initViewport(&h.metrics, 1);
+    try runLiveGroupedPrintf(&h);
+    try showReplyTail(&h);
+    _ = try paintCompactGroup(&h, 1);
+    try expectGridContains(&h, "● Ran printf one ✓");
+
+    // Releasing the call's pinned status line replaces the entries in a
+    // shadow and changes no row, and its commit keeps the reply on screen,
+    // which still closes the group.
+    const status_id = h.shell.notebook.entries.items[0].id();
+    try std.testing.expect(h.shell.notebook.entries.items[0].raw_bytes.lifecycle_pinned);
+    try std.testing.expect(try transcript_store.releasePinnedLineAtomic(&h.shell, alloc, status_id));
+    _ = try paintCompactGroup(&h, 1);
+    try expectGridContains(&h, "● Ran printf one ✓");
+    try expectGridContains(&h, "The check passed.");
+}
+
+test "compact tool rows join a plain progress command with an earlier running command before paint" {
+    const alloc = std.testing.allocator;
+    var h = try Harness.init(alloc, 60, 15, 3);
+    defer h.deinit();
+    try h.shell.initViewport(&h.metrics, 1);
+
+    const group = types.ToolPresentationGroupId{ .turn_id = 1, .anchor_step_id = 1 };
+    const first_id = types.ToolLifecycleId{ .turn_id = 1, .call_id = "send-1" };
+    const first_cmd = "sh ./rexboard/send.sh 925 \"note\" | tail -1;";
+    _ = try h.shell.applyToolLifecycle(alloc, .{ .authoritative_started = .{
+        .id = first_id,
+        .presentation_group_id = group,
+        .reconciles_provisional_call_id = null,
+        .tool_name = "shell",
+        .activity_kind = .command,
+        .arguments_json = "{\"action\":\"run\",\"command\":\"sh ./rexboard/send.sh 925 \\\"note\\\" | tail -1;\"}",
+    } });
+    try h.shell.setToolCommandMetadata(alloc, first_id, first_cmd, "Ran");
+    _ = try h.shell.applyToolLifecycle(alloc, .{ .progress = .{
+        .id = first_id,
+        .text = "Running " ++ first_cmd,
+    } });
+    try std.testing.expectEqual(@as(usize, 1), try paintCompactGroup(&h, 1));
+    _ = try h.shell.applyToolLifecycle(alloc, .{ .terminal = .{
+        .id = first_id,
+        .outcome = .{ .kind = .completed, .summary = "Running " ++ first_cmd },
+    } });
+    try std.testing.expectEqual(@as(usize, 1), try paintCompactGroup(&h, 1));
+
+    const second_id = types.ToolLifecycleId{ .turn_id = 1, .call_id = "send-2" };
+    const second_cmd = "API_KEY=FAKEVALUE1234567890abc sh ./rexboard/send.sh 926 \"hi\"";
+    _ = try h.shell.applyToolLifecycle(alloc, .{ .authoritative_started = .{
+        .id = second_id,
+        .presentation_group_id = group,
+        .reconciles_provisional_call_id = null,
+        .tool_name = "shell",
+        .activity_kind = .command,
+        .arguments_json = "{\"action\":\"run\",\"command\":\"API_KEY=[redacted] sh ./rexboard/send.sh 926 \\\"hi\\\"\"}",
+        .own_arguments_json = "{\"action\":\"run\",\"command\":\"API_KEY=FAKEVALUE1234567890abc sh ./rexboard/send.sh 926 \\\"hi\\\"\"}",
+    } });
+    try h.shell.setToolCommandMetadata(alloc, second_id, second_cmd, "Ran");
+    _ = try h.shell.applyToolLifecycle(alloc, .{ .progress = .{
+        .id = second_id,
+        .text = "Running " ++ second_cmd,
+    } });
+    try std.testing.expectEqual(@as(usize, 1), try paintCompactGroup(&h, 1));
+    try expectGridContains(&h, "● Running sh send.sh · 2 calls");
+
+    _ = try h.shell.applyToolLifecycle(alloc, .{ .terminal = .{
+        .id = second_id,
+        .outcome = .{ .kind = .completed, .summary = "Running " ++ second_cmd },
+    } });
+    try std.testing.expectEqual(@as(usize, 1), try paintCompactGroup(&h, 1));
+    try expectGridContains(&h, "● Running sh send.sh · 2 calls");
+}
+
+test "compact tool rows keep a refused command when a different command follows and Ctrl+O shows every attempt" {
+    const alloc = std.testing.allocator;
+    var h = try Harness.init(alloc, 92, 20, 3);
+    defer h.deinit();
+    try h.shell.initViewport(&h.metrics, 1);
+
+    const group = types.ToolPresentationGroupId{ .turn_id = 1, .anchor_step_id = 1 };
+    const read_id = types.ToolLifecycleId{ .turn_id = 1, .call_id = "read-1" };
+    _ = try h.shell.applyToolLifecycle(alloc, .{ .authoritative_started = .{
+        .id = read_id,
+        .presentation_group_id = group,
+        .reconciles_provisional_call_id = null,
+        .tool_name = "read_file",
+        .activity_kind = .read,
+        .arguments_json = "{\"path\":\"a.txt\"}",
+    } });
+    _ = try h.shell.applyToolLifecycle(alloc, .{ .terminal = .{
+        .id = read_id,
+        .outcome = .{ .kind = .completed, .summary = "Read a.txt" },
+    } });
+    _ = try paintCompactGroup(&h, 1);
+
+    const refused_id = types.ToolLifecycleId{ .turn_id = 1, .call_id = "refused-1" };
+    _ = try h.shell.applyToolLifecycle(alloc, .{ .authoritative_started = .{
+        .id = refused_id,
+        .presentation_group_id = group,
+        .reconciles_provisional_call_id = null,
+        .tool_name = "shell",
+        .activity_kind = .command,
+        .arguments_json = "{\"action\":\"run\",\"command\":\"printf RETRY_OK\",\"profile\":\"clean\",\"tty\":true}",
+    } });
+    try h.shell.setToolCommandMetadata(alloc, refused_id, "printf RETRY_OK", "Ran");
+    _ = try h.shell.applyToolLifecycle(alloc, .{ .terminal = .{
+        .id = refused_id,
+        .outcome = .{ .kind = .failed, .summary = "Failed printf RETRY_OK · 1 invalid field" },
+        .result = "{\"error\":{\"code\":\"invalid_shell_request\",\"executed\":false,\"problems\":[\"Choose either profile or shell.\"]}}",
+    } });
+    _ = try paintCompactGroup(&h, 3);
+    try expectGridContains(&h, "Couldn't run printf RETRY_OK");
+
+    const other_id = types.ToolLifecycleId{ .turn_id = 1, .call_id = "other-1" };
+    _ = try h.shell.applyToolLifecycle(alloc, .{ .authoritative_started = .{
+        .id = other_id,
+        .presentation_group_id = group,
+        .reconciles_provisional_call_id = null,
+        .tool_name = "shell",
+        .activity_kind = .command,
+        .arguments_json = "{\"action\":\"run\",\"command\":\"printf OTHER_OK\"}",
+    } });
+    try h.shell.setToolCommandMetadata(alloc, other_id, "printf OTHER_OK", "Ran");
+    _ = try h.shell.applyToolLifecycle(alloc, .{ .terminal = .{
+        .id = other_id,
+        .outcome = .{ .kind = .completed, .summary = "Ran printf OTHER_OK" },
+    } });
+    try std.testing.expectEqual(@as(usize, 4), try paintCompactGroup(&h, 4));
+    try expectGridContains(&h, "├ Couldn't run printf RETRY_OK");
+    // The model may still add a call, so the group's last row says Running.
+    try expectGridContains(&h, "└ Running printf OTHER_OK");
+
+    const retry_id = types.ToolLifecycleId{ .turn_id = 1, .call_id = "retry-1" };
+    _ = try h.shell.applyToolLifecycle(alloc, .{ .authoritative_started = .{
+        .id = retry_id,
+        .presentation_group_id = group,
+        .reconciles_provisional_call_id = null,
+        .tool_name = "shell",
+        .activity_kind = .command,
+        .arguments_json = "{\"action\":\"run\",\"command\":\"printf RETRY_OK\"}",
+    } });
+    try h.shell.setToolCommandMetadata(alloc, retry_id, "printf RETRY_OK", "Ran");
+    _ = try h.shell.applyToolLifecycle(alloc, .{ .terminal = .{
+        .id = retry_id,
+        .outcome = .{ .kind = .completed, .summary = "Ran printf RETRY_OK" },
+    } });
+    try std.testing.expectEqual(@as(usize, 4), try paintCompactGroup(&h, 4));
+    try expectGridContains(&h, "├ Couldn't run printf RETRY_OK");
+    try expectGridContains(&h, "└ Running printf · 2 calls");
+
+    var projection = try h.shell.buildFullTranscriptProjection(alloc, null);
+    defer projection.deinit(alloc);
+    const full = try full_transcript_screen.renderProjectionViewportSourceInterruptible(
+        alloc,
+        &projection,
+        null,
+        h.shell.layout.cols,
+        64,
+        0,
+        null,
+    );
+    defer alloc.free(full);
+    var plain: std.ArrayList(u8) = .empty;
+    defer plain.deinit(alloc);
+    var i: usize = 0;
+    while (i < full.len) {
+        const next = display_width.ansiSequenceEnd(full, i);
+        if (next != i) {
+            i = next;
+            continue;
+        }
+        try plain.append(alloc, full[i]);
+        i += 1;
+    }
+    errdefer std.debug.print("full plain:\n{s}\n", .{plain.items});
+    try std.testing.expect(std.mem.find(u8, plain.items, "Failed printf RETRY_OK") != null);
+    try std.testing.expect(std.mem.find(u8, plain.items, "Ran printf OTHER_OK") != null);
+    try std.testing.expect(std.mem.find(u8, plain.items, "Ran printf RETRY_OK") != null);
 }
 
 test "a started call that core has not named yet shows no tool name on the grid" {
@@ -14615,7 +15532,7 @@ fn expectReplayCutLeavesTopUnknown(accept: usize) !bool {
         h.shell.test_frame_sink = null;
         const frame_cut = h.last_frame.cut orelse continue;
         if (h.last_frame.document_append_clear_rows == null) continue;
-        switch (frame_cut.phase) {
+        switch (frame_cut) {
             .document_append, .after_document_append => {
                 try std.testing.expectEqual(@as(u16, 0), try recoveryRunProven(&h));
                 checked = true;
@@ -14698,7 +15615,7 @@ fn expectBlankTopReplayCutProvesShownRows(accept: usize) !bool {
         h.shell.test_frame_sink = null;
         const frame_cut = h.last_frame.cut orelse continue;
         if (h.last_frame.document_append_clear_rows == null) continue;
-        if (frame_cut.phase == .before_document_append or frame_cut.phase == .paint) continue;
+        if (frame_cut == .before_document_append or frame_cut == .paint) continue;
         if (!blank_before or !try fillRowBlank(&screen, top)) continue;
         try expectProvenRowsOnScreen(&h, &screen);
         checked = true;
@@ -14757,7 +15674,7 @@ const BandReplayKind = enum {
 /// The cases one kind's sweep ran: every cut, by the phase it fell in.
 const BandReplaySweep = struct {
     cuts: usize = 0,
-    phases: [std.enums.values(FrameCutPhase).len]usize = @splat(0),
+    phases: [std.enums.values(FrameCut).len]usize = @splat(0),
     /// What each cut that left fx recovering left in the area.
     areas: [std.enums.values(CutArea).len]usize = @splat(0),
 };
@@ -14867,6 +15784,20 @@ fn expectLiveRowsAfterCutLandOnce(h: *Harness, screen: *FillScrollback, input: *
     try expectFillScrollbackIsStore(h, screen, &.{});
 }
 
+/// As `expectLiveRowsAfterCutLandOnce`, but the three live rows land before
+/// the first recovery frame, which then has more rows than free screen rows.
+fn expectLiveRowsInOneFrameAfterCutLandOnce(h: *Harness, screen: *FillScrollback, input: *InputRuntime, approval: *approval_prompt.ApprovalPrompt) !void {
+    for ([_][]const u8{ "live A\n", "live B\n", "live C\n" }) |row| {
+        _ = try h.shell.appendRawTranscriptEntryClassified(h.alloc, row, .unknown_raw);
+    }
+    var frames: usize = 0;
+    while (!try fillWritten(h)) : (frames += 1) {
+        if (frames >= 40) return error.TestLiveRowsNeverWritten;
+        try fillFrame(h, screen, input, approval);
+    }
+    try expectFillScrollbackIsStore(h, screen, &.{});
+}
+
 /// The length of the band replay of `kind`, the frame after
 /// `setUpBandReplay`, taken whole on a fresh terminal.
 fn bandReplayFrameLen(kind: BandReplayKind, shifted: bool) !usize {
@@ -14948,7 +15879,7 @@ fn sweepBandReplayCuts(kind: BandReplayKind, shifted: bool, part: CutPart) !Band
         if (h.last_frame.document_append_clear_rows == null) return error.TestNotABandReplay;
         const frame_cut = h.last_frame.cut orelse return error.TestReplayNotCut;
         sweep.cuts += 1;
-        sweep.phases[@backingInt(frame_cut.phase)] += 1;
+        sweep.phases[@backingInt(frame_cut)] += 1;
         if (h.shell.transcriptCommitDiagnostic().state == .recovering) sweep.areas[@backingInt(try cutAreaAfter(&h))] += 1;
         try expectLiveRowsAfterCutLandOnce(&h, &screen, &input, &approval);
     }
@@ -14978,8 +15909,8 @@ fn expectBandReplaySweep(kind: BandReplayKind) !void {
     for ([_]bool{ false, true }) |shifted| {
         const sweep = try sweepBandReplayCuts(kind, shifted, .whole);
         errdefer std.debug.print("{t} shifted={}: {d} cuts, by phase {any}\n", .{ kind, shifted, sweep.cuts, sweep.phases });
-        try std.testing.expect(sweep.phases[@backingInt(FrameCutPhase.paint)] > 0);
-        try std.testing.expect(sweep.phases[@backingInt(FrameCutPhase.document_append)] > 0);
+        try std.testing.expect(sweep.phases[@backingInt(FrameCut.paint)] > 0);
+        try std.testing.expect(sweep.phases[@backingInt(FrameCut.document_append)] > 0);
     }
 }
 
@@ -15011,7 +15942,7 @@ test "a replay after a takeover cut at the start of its paint over a blank top r
     const frame_cut = h.last_frame.cut orelse return error.TestReplayNotCut;
     const top = h.shell.committed_frame_layout.transcript_area.top;
     try std.testing.expect(h.last_frame.document_append_clear_rows != null);
-    try std.testing.expectEqual(FrameCutPhase.paint, frame_cut.phase);
+    try std.testing.expectEqual(FrameCut.paint, frame_cut);
     // The shadow proves the blank top row and no row under it.
     try std.testing.expectEqual(@as(u16, 1), try recoveryRunProven(&h));
     try std.testing.expect(try fillRowBlank(&screen, top));
@@ -15023,7 +15954,7 @@ test "a replay after a takeover cut at the start of its paint over a blank top r
 /// longest band replay, so its sweep runs as four tests. The first half of
 /// its cuts reaches the document and the second half the paint, so together
 /// they check what `expectBandReplaySweep` checks for each other kind.
-fn expectResumedFillSliceSweep(shifted: bool, half: usize, phase: FrameCutPhase) !void {
+fn expectResumedFillSliceSweep(shifted: bool, half: usize, phase: FrameCut) !void {
     const sweep = try sweepBandReplayCuts(.catch_up_behind_view, shifted, .{ .index = half, .count = 2 });
     errdefer std.debug.print("catch_up_behind_view shifted={} half {d}: {d} cuts, by phase {any}\n", .{ shifted, half, sweep.cuts, sweep.phases });
     try std.testing.expect(sweep.phases[@backingInt(phase)] > 0);
@@ -15061,7 +15992,7 @@ test "a replay of rows owed at the view cut after any byte, then live rows, keep
     try expectBandReplaySweep(.catch_up_at_view);
 }
 
-const FrameCutPhase = @FieldType(render_engine.terminal_diff.FrameCut, "phase");
+const FrameCut = render_engine.terminal_diff.FrameCut;
 
 /// The shape of a rewrite that shrinks a six-row notice to two rows.
 const RewriteShrink = struct {
@@ -15072,6 +16003,9 @@ const RewriteShrink = struct {
     /// A two-row draft grows the footer before the next frame, so that
     /// frame also displaces rows into history (`geometry_rebase`).
     footer_growth: bool = true,
+    /// The live rows after the cut land before one frame, so the first
+    /// recovery frame scrolls rows from its progress.
+    live_rows_in_one_frame: bool = false,
 };
 
 /// Brings `h` to a stable anchor that shows a six-row notice, then
@@ -15127,7 +16061,7 @@ test "a rewrite that shrinks a notice while the footer grows, cut in its paint, 
     // them, so the endpoint is the view's end, not the old notice's end.
     _ = try cutRewriteShrink(&h, &screen, &input, &approval, .{ .raw_rows = 0 }, 56);
     const frame_cut = h.last_frame.cut orelse return error.TestFrameNotCut;
-    try std.testing.expectEqual(FrameCutPhase.paint, frame_cut.phase);
+    try std.testing.expectEqual(FrameCut.paint, frame_cut);
     // The shadow proves the view's two rows, so the next append starts
     // under them.
     try std.testing.expectEqual(@as(u16, 2), try recoveryRunProven(&h));
@@ -15156,6 +16090,11 @@ test "a rewrite that shrinks a notice while the footer grows, cut before its fir
 
 test "a rewrite that shrinks a notice while the footer grows, cut after any byte, then live rows, keeps every row once" {
     for ([_]usize{ 0, 3 }) |raw_rows| try sweepRewriteShrink(.{ .raw_rows = raw_rows });
+}
+
+test "a rewrite that shrinks a notice while the footer grows, cut after any byte, then live rows in one frame, keeps every row once" {
+    // The sweep that catches a proof one row too long, without the plant.
+    try sweepRewriteShrink(.{ .raw_rows = 0, .live_rows_in_one_frame = true });
 }
 
 test "a rewrite that shrinks a notice with no footer growth, cut after any byte, then live rows, keeps every row once" {
@@ -15721,7 +16660,11 @@ fn sweepRewriteShrink(shape: RewriteShrink) !void {
         defer approval.deinit(alloc);
         try std.testing.expectEqual(frame_len, try cutRewriteShrink(&h, &screen, &input, &approval, shape, accept));
         _ = h.last_frame.cut orelse return error.TestFrameNotCut;
-        try expectLiveRowsAfterCutLandOnce(&h, &screen, &input, &approval);
+        if (shape.live_rows_in_one_frame) {
+            try expectLiveRowsInOneFrameAfterCutLandOnce(&h, &screen, &input, &approval);
+        } else {
+            try expectLiveRowsAfterCutLandOnce(&h, &screen, &input, &approval);
+        }
     }
 }
 
@@ -15825,7 +16768,7 @@ fn deferredCutTop(
     area_top: u16,
 ) DeferredCutTop {
     const cut = frame.cut orelse return .whole;
-    if (cut.phase != .paint) return .before_paint;
+    if (cut != .paint) return .before_paint;
     if (frame.committed_scroll_rows != 0 or frame.unplanned_scroll_rows != 0) return .scrolled;
     if (vt_emulator.Grid.rowsMatchAt(shadow.*, area_top, painted.*, area_top)) return .top_row_painted;
     if (vt_emulator.Grid.rowsMatchAt(shadow.*, area_top, before.*, area_top)) return .top_row_unpainted;
@@ -15969,10 +16912,12 @@ test "the cut sweeps catch a screen proof that counts one row too many" {
     // The planted bug proves one row under the rows the shadow shows. It
     // breaks a law only when a scroll pushes that row before a paint
     // repairs it, which a rewrite cut at every byte reaches
-    // (`tests/tla/screen_proof/ScreenProof.tla` Trust).
+    // (`tests/tla/screen_proof/ScreenProof.tla` Trust). Live rows that land
+    // one per frame fit the free rows under the cut and scroll nothing
+    // (FXC-3851), so they land in one frame here, which must scroll.
     screen_proof.test_plant = .one_row_too_many;
     defer screen_proof.test_plant = .none;
-    try std.testing.expectError(error.TestScrollbackIsNotTheStore, sweepRewriteShrink(.{ .raw_rows = 0 }));
+    try std.testing.expectError(error.TestScrollbackIsNotTheStore, sweepRewriteShrink(.{ .raw_rows = 0, .live_rows_in_one_frame = true }));
 }
 
 fn expectHistoryFillCompletesOnSmallWriteTty(per_write: usize, lines: usize) !void {
@@ -16871,7 +17816,7 @@ test "four rows that land in one frame after a resize to 40x9 land once" {
 
 /// The chain `seed` names with the short screens in its resize list: its
 /// start, 24 random steps, a resize, then its settle and check.
-fn expectSmallScreenChainKeepsEveryRowOnce(seed: u64) !void {
+fn expectSmallScreenChainKeepsEveryRowOnce(seed: u64, with_output: bool) !void {
     const alloc = std.testing.allocator;
     var prng = std.Random.DefaultPrng.init(seed);
     const rnd = prng.random();
@@ -16883,19 +17828,27 @@ fn expectSmallScreenChainKeepsEveryRowOnce(seed: u64) !void {
     defer input.deinit(alloc);
     var approval = approval_prompt.ApprovalPrompt{};
     defer approval.deinit(alloc);
-    var chain = Chain{ .h = &h, .screen = &screen, .input = &input, .approval = &approval, .tty = .{ .file = h.file, .budget = 0 }, .with_output = true, .resize_sizes = &small_chain_resize_sizes };
+    var chain = Chain{ .h = &h, .screen = &screen, .input = &input, .approval = &approval, .tty = .{ .file = h.file, .budget = 0 }, .with_output = with_output, .resize_sizes = &small_chain_resize_sizes };
     defer h.shell.test_tty = null;
-    errdefer std.debug.print("small-screen chain seed {d}\n", .{seed});
+    errdefer std.debug.print("small-screen chain seed {d} output {}\n", .{ seed, with_output });
     try chain.start(rnd);
     for (0..24) |_| try chain.step(rnd, rnd.enumValue(ChainOp));
     try chain.step(rnd, .resize);
     try chain.settleAndCheck();
 }
 
+test "the plain small-screen chain that lost a folded row keeps every row once" {
+    // Seed 20207: a footer closed with a reset while the terminal was busy;
+    // the next frame refused its append on the reset's own pending reanchor
+    // while its plan counted the new rows as written, so a folded row
+    // scrolled into scrollback as blank rows (FXC-4207).
+    try expectSmallScreenChainKeepsEveryRowOnce(20207, false);
+}
+
 test "the small-screen chains that wrote a row twice keep every row once" {
     // Seeds 20076, 20105, 20125 and 20253 of 300 such chains failed on main
     // with a row shown twice (FXC-4077).
-    for ([_]u64{ 20076, 20105, 20125, 20253 }) |seed| try expectSmallScreenChainKeepsEveryRowOnce(seed);
+    for ([_]u64{ 20076, 20105, 20125, 20253 }) |seed| try expectSmallScreenChainKeepsEveryRowOnce(seed, true);
 }
 
 /// What a short-screen chain reached: its frames that found their append

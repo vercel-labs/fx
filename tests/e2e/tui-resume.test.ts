@@ -25,7 +25,7 @@ import {
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { waitForPath, withoutEscapes, withoutEscapes as stripAnsi } from "./fixtures/shared-helpers";
-import { FX_BIN, fxChildEnv, runFx } from "../evals/eval-helpers";
+import { cleanupIsolatedTestHome, createIsolatedTestHome, FX_BIN, fxChildEnv, runFx } from "../evals/eval-helpers";
 import { completion as configuredCompletion, createConfiguredProviderFixture, toolCompletion as configuredToolCompletion } from "./fixtures/chat-completions";
 import { replayGrids } from "./info-panel";
 import { catalogMenuItemCount, findFooterBlocks } from "./tui-render-assertions";
@@ -57,7 +57,7 @@ import { readTapeFrames } from "./render-lab/tape";
 import { writtenBytes, writtenBytesAfterExit, writtenBytesHolding, writtenBytesThroughEcho } from "./tape-writes";
 import { startModernMcpHttpFixture } from "./fixtures/mcp-modern-http";
 import { textReply } from "./gemini-review-fake";
-import { commandReplays, logLines, onlySessionId, rootSessionIds, savedSessionIds, savedText, sessionDir, storeRoot } from "./saved-sessions";
+import { commandReplays, logLines, onlySessionId, rootSessionIds, savedSessionIds, savedText, sessionDir, storeRoot, writeListedSessions } from "./saved-sessions";
 import { endedLogLines, parseCompleteJsonlLines, rebuildLog } from "./saved-sessions";
 import { bunSpawnFx, bunSpawnFxSync } from "./fx-spawn";
 import { withoutShellTermNotice } from "./shell-job-notice";
@@ -511,6 +511,61 @@ for (const mode of ["job control", "own session", "ignored"] as const) {
     TIMEOUT * 2,
   );
 }
+
+test.skipIf(!tmuxAvailable())(
+  "resume at the bottom keeps the shell still until first paint and the transcript still on exit",
+  async () => {
+    const home = createIsolatedTestHome();
+    const tape = join(home, "resume.fxtape");
+    const stderrPath = join(home, "stderr.log");
+    const size = { cols: 100, rows: 24 };
+    const prior = "LAST_SHELL_LINE";
+    const last = "LAST_REPLY_LINE";
+    const gateway = startFakeGateway([fakeGatewayFinalText("filler\n".repeat(40) + last)]);
+    const env = gatewayEnv(home, gateway);
+    let active: TmuxSession | undefined;
+    try {
+      const seed = await runFx(["ask", "--json", "Fill the screen."], { cwd: home, env, timeoutMs: TIMEOUT });
+      expect(seed.code).toBe(0);
+      const id = sessionIdFromHome(home);
+      const shell = `\x1b[${size.rows - 1};1H${prior}\r\n`;
+      const launch = `printf '%s' ${shellQuote(shell)}; ${shellQuote(FX_BIN)} --resume ${shellQuote(id)}; printf 'SHELL_STATUS_%s' "$?"; read -r line`;
+      active = await TmuxSession.create({
+        cmd: `/bin/sh -c ${shellQuote(launch)}`,
+        cwd: home,
+        env: { ...env, FX_RECORD: tape },
+        width: size.cols, height: size.rows, stderrPath,
+      });
+      await active.waitForText(last, TIMEOUT);
+      await active.waitForStableComposer(TIMEOUT);
+      const before = await active.capturePaneGrid();
+      const lastRow = before.findIndex(row => row.includes(last));
+      expect(lastRow).toBeGreaterThan(0);
+      await active.sendKeys("C-c");
+      await active.waitForText("again to exit", TIMEOUT);
+      await active.sendKeys("C-c");
+      await active.waitForText("SHELL_STATUS_0", TIMEOUT);
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+      const after = await active.capturePaneGrid();
+      const scrollback = stripAnsi(await active.captureFullScrollback());
+      expect(countOccurrences(scrollback, prior)).toBe(1);
+      expect(scrollback).toContain(`${RESUME_LABEL}\n${RESUME_COMMAND} ${id}`);
+
+      // Replay up to the cursor hide that starts the first paint, even on a fast resume.
+      const bytes = writtenBytesAfterExit(tape);
+      const paint = bytes.indexOf("\x1b[?25l");
+      expect(paint).toBeGreaterThan(0);
+      const gap = replayPaneBytes(home, home, "gap", size, Buffer.concat([Buffer.from(shell), bytes.subarray(0, paint)]));
+      expect({ shell: gap.indexOf(prior), reply: after.findIndex(row => row.includes(last)) })
+        .toEqual({ shell: size.rows - 2, reply: lastRow });
+    } finally {
+      await active?.kill();
+      gateway.stop();
+      cleanupIsolatedTestHome(home);
+    }
+  },
+  TIMEOUT * 2,
+);
 
 test.skipIf(!tmuxAvailable())(
   "resume publication preserves history from a low native cursor",
@@ -1316,7 +1371,7 @@ test.skipIf(!tmuxAvailable())(
         });
         const resumed = await waitForScrollbackMarkers(
           active,
-          [`* session resumed: ${title}`, marker],
+          [`» session resumed: ${title}`, marker],
           TIMEOUT,
         );
         expect(resumed).toContain(marker);
@@ -2156,6 +2211,55 @@ test.skipIf(!tmuxAvailable())(
 );
 
 test.skipIf(!tmuxAvailable())(
+  "the /resume first page comes from the recent file and lists the rows the whole listing lists (S4.10, D124)",
+  async () => {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-resume-first-page-")));
+    const home = join(root, "home");
+    const workspace = join(root, "workspace");
+    const other = join(root, "other");
+    const trace = join(root, "trace.log");
+    mkdirSync(workspace, { recursive: true });
+    mkdirSync(other);
+    // Two workspaces, so the page must hold this one's sessions only.
+    writeListedSessions(home, 900, (i) => (i % 3 === 0 ? other : workspace), "first page row ");
+    let active: TmuxSession | null = null;
+    try {
+      // The first listing reads every session and writes the recent file.
+      const listed = await runFx(["sessions", "--json"], { cwd: workspace, env: { HOME: home } });
+      expect(listed.code, listed.stderr).toBe(0);
+      expect(existsSync(join(storeRoot(home), ".index-recent"))).toBe(true);
+
+      active = await TmuxSession.create({
+        cmd: shellQuote(FX_BIN),
+        cwd: workspace,
+        env: { HOME: home, AI_GATEWAY_API_KEY: "fake-tui-resume-key", VERCEL_OIDC_TOKEN: undefined, FX_AUTO_UPGRADE: "0", NO_COLOR: "1", FX_TRACE_LOG: trace, FX_TRACE_SCOPES: "core" },
+        stderrPath: join(root, "stderr.log"),
+        width: 100,
+        height: 30,
+      });
+      await active.waitForComposer(TIMEOUT);
+      await active.sendText("/resume");
+      const rowsOf = (pane: string) => [...stripAnsi(pane).matchAll(/first page row (\d+)\b/g)].map((match) => Number(match[1]));
+      // The newest session of this workspace is 899; 897 is the other one's.
+      const firstPane = await active.waitForPane((pane) => rowsOf(pane).includes(899), TIMEOUT);
+      const firstRows = rowsOf(firstPane);
+      const expected = Array.from({ length: firstRows.length }, (_, n) => 899 - Math.floor(n / 2) * 3 - (n % 2));
+      expect(firstRows).toEqual(expected);
+      expect(readFileSync(trace, "utf8")).toContain("session picker first page listed");
+
+      // The whole listing lands and shows the same rows.
+      await waitForCondition(() => readFileSync(trace, "utf8").includes("session picker catalog shown"), "the whole listing shown");
+      expect(rowsOf(await active.capturePane())).toEqual(firstRows);
+      await active.sendKeys("Escape");
+    } finally {
+      if (active) await active.kill();
+      rmSync(root, { recursive: true, force: true });
+    }
+  },
+  60_000,
+);
+
+test.skipIf(!tmuxAvailable())(
   "picker resume with live shell handles omits the stale-handle note",
   async () => {
     const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-resume-live-handles-")));
@@ -2423,7 +2527,7 @@ test.skipIf(!tmuxAvailable())(
       expect(compact).not.toContain(stderrTail);
 
       await active.sendText("/allowlist");
-      await active.waitForText("* allowlist: effective", TIMEOUT);
+      await active.waitForText("» allowlist: effective", TIMEOUT);
       expect(active.paneStatus()).toEqual({ dead: false, status: null });
       const sessionId = sessionIdFromHome(home);
 
@@ -5231,25 +5335,25 @@ test.skipIf(!tmuxAvailable())(
   TIMEOUT * 2,
 );
 
+const BUSY_ROW = "This session is open in another fx. Fork it, or close it there and retry.";
+
 test.skipIf(!tmuxAvailable())(
-  "contended startup resume stays non-interactive and recovers after release",
+  "a launch resume of a session another fx holds shows the picker's busy row and opens the session once the owner quits",
   async () => {
     const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-tui-contended-resume-")));
     const home = join(root, "home");
     const workspace = join(root, "workspace");
     const ownerStderrPath = join(root, "owner-stderr.log");
     const contenderStderrPath = join(root, "contender-stderr.log");
-    const retryStderrPath = join(root, "retry-stderr.log");
-    const contenderTapePath = join(root, "contender.fxtape");
     mkdirSync(home);
     mkdirSync(workspace);
     const workspaceRoot = realpathSync(workspace);
     const savedMarker = "CONTENDED_RESUME_SAVED_MARKER";
+    const savedTitle = "Save the contended resume fixture.";
     const ownerGateway = startFakeGateway([fakeGatewayFinalText(savedMarker)]);
-    const retryGateway = startFakeGateway([]);
+    const contenderGateway = startFakeGateway([]);
     let owner: TmuxSession | null = null;
     let contender: TmuxSession | null = null;
-    let retry: TmuxSession | null = null;
     let passed = false;
 
     try {
@@ -5259,108 +5363,156 @@ test.skipIf(!tmuxAvailable())(
         cwd: workspaceRoot,
         env: gatewayEnv(home, ownerGateway),
         stderrPath: ownerStderrPath,
+        width: 120,
       });
       await owner.waitForComposer(TIMEOUT);
-      await owner.sendText("Save the contended resume fixture.");
-      await owner.waitForText(savedMarker, TIMEOUT);
-      expect(owner.isPaneAlive()).toBe(true);
+      await owner.sendText(savedTitle);
+      await owner.waitForReplyAndTurnEnd(savedMarker, TIMEOUT);
+      const id = onlySessionId(home);
 
       writeFileSync(contenderStderrPath, "");
       contender = await TmuxSession.create({
         cmd: `${shellQuote(FX_BIN)} --resume last`,
         cwd: workspaceRoot,
-        env: {
-          ...gatewayEnv(home, ownerGateway),
-          FX_RECORD: contenderTapePath,
-          FX_RECORD_INPUT: "1",
-        },
+        env: gatewayEnv(home, contenderGateway),
         stderrPath: contenderStderrPath,
-        remainOnExit: true,
+        width: 120,
       });
-      await contender.sendLiteralText("/");
-      await contender.sendLiteralText("/");
-      // The pane's wrapper records fx's exit status as fx exits; tmux can mark
-      // the pane dead many seconds later.
-      await waitForCondition(
-        () => contender!.recordedExitStatus() !== null,
-        "contended resume to exit",
-      );
-
-      expect(contender.recordedExitStatus()).toBe(1);
-      expect(readFileSync(contenderStderrPath, "utf8")).toBe(
-        "fx: another fx process may be using this session (running or suspended); check other terminals or run jobs, then use fg or quit that process\n",
-      );
+      // The same row `/resume` shows for a session open in another fx, on
+      // the session the launch named.
+      const busy = await contender.waitForPane((pane) => pane.includes(BUSY_ROW) && pane.includes(savedTitle), TIMEOUT);
+      expect(busy).toContain("enter retry");
+      expect(busy).toContain("f fork");
+      expect(busy).not.toContain("SessionBusy");
+      expect(contender.isPaneAlive()).toBe(true);
       expect(owner.isPaneAlive()).toBe(true);
-      const contenderScrollback = await contender.captureFullScrollback();
-      expect(contenderScrollback).not.toContain("❯");
-      expect(contenderScrollback).not.toContain("┃");
-      expect(contenderScrollback).not.toContain("show available slash commands");
-      const contenderReplay = await runFx(["replay", contenderTapePath, "--frames"], {
-        cwd: workspaceRoot,
-        env: { HOME: home },
-      });
-      expect(contenderReplay.code).toBe(0);
-      expect(contenderReplay.stderr).toBe("");
-      expect(contenderReplay.stdout).not.toContain("❯");
-      expect(contenderReplay.stdout).not.toContain("┃");
-      expect(contenderReplay.stdout).not.toContain("show available slash commands");
-      const contenderFrames = readTapeFrames(contenderTapePath);
-      const contenderStdout = Buffer.concat(
-        contenderFrames.filter((frame) => frame.kind === 1).map((frame) => frame.payload),
-      ).toString("binary");
-      // The launch cursor query (`cursor_probe.queryBytes(.ansi_tagged, true)`)
-      // wraps itself in a synchronized update, as frames are on here, and it
-      // is no frame.
-      const launchCursorQuery = "\x1b[?2026h\x1b7\x1b[1G\x1b[6n\x1b[2G\x1b[6n\x1b8\x1b[?2026l";
-      expect(contenderStdout.split(launchCursorQuery).length).toBeLessThanOrEqual(2);
-      expect(contenderStdout.replace(launchCursorQuery, "")).not.toContain("\x1b[?2026h");
-      expect(contenderFrames.filter((frame) => frame.kind === 2)).toHaveLength(0);
+      expect(readFileSync(contenderStderrPath, "utf8")).toBe("");
+
+      // Typed text does not edit the search while the row asks: an "x"
+      // search would list no row for the Enters below to retry.
+      await contender.sendLiteralText("x");
+      // Esc goes back to the list, and Enter while the owner still holds the
+      // session shows the busy row again.
+      await contender.sendKeys("Escape");
+      await contender.waitForPane((pane) => !pane.includes(BUSY_ROW) && pane.includes("enter resume") && pane.includes(savedTitle), TIMEOUT);
+      await contender.sendKeys("Enter");
+      await contender.waitForPane((pane) => pane.includes(BUSY_ROW), TIMEOUT);
 
       await owner.sendText("/quit");
       expect(await owner.waitForSessionEnd()).toBe(true);
       await owner.kill();
       owner = null;
 
-      writeFileSync(retryStderrPath, "");
-      retry = await TmuxSession.create({
-        cmd: `${shellQuote(FX_BIN)} --resume last`,
-        cwd: workspaceRoot,
-        env: gatewayEnv(home, retryGateway),
-        stderrPath: retryStderrPath,
-      });
-      await retry.waitForComposer(TIMEOUT);
-      const resumedScrollback = await waitForScrollback(retry, savedMarker);
-      expect(resumedScrollback).toContain(savedMarker);
-      const composerRows = (await retry.capturePaneGrid()).filter(isEmptyComposerLine);
-      expect(composerRows).toHaveLength(1);
-
-      await retry.sendLiteralText("/");
-      await retry.waitForText("show available slash commands", TIMEOUT);
-      await retry.sendLiteralText("/");
-      await retry.waitForPane(
-        (pane) =>
-          pane.split("\n").some((row) => /^┃ \/\/$/.test(row)) &&
-          !pane.includes("show available slash commands"),
-        TIMEOUT,
-      );
-      expect(retry.isPaneAlive()).toBe(true);
-      await retry.sendKeys("C-u");
-      await retry.sendText("/quit");
-      expect(await retry.waitForSessionEnd()).toBe(true);
-      expect(readFileSync(retryStderrPath, "utf8")).toBe("");
-      await retry.kill();
-      retry = null;
+      await contender.sendKeys("Enter");
+      const resumed = await waitForScrollback(contender, savedMarker);
+      expect(resumed).toContain(`» session resumed: ${savedTitle}`);
+      expect(resumed).not.toContain("session forked");
+      await waitForSessionPickerClosed(contender);
+      expect(rootSessionIds(home)).toEqual([id]);
+      await contender.sendText("/quit");
+      expect(await contender.waitForSessionEnd()).toBe(true);
+      expect(readFileSync(contenderStderrPath, "utf8")).toBe("");
+      expect(readFileSync(ownerStderrPath, "utf8")).toBe("");
+      await contender.kill();
+      contender = null;
       passed = true;
     } finally {
       if (owner) await owner.kill();
       if (contender) await contender.kill();
-      if (retry) await retry.kill();
       ownerGateway.stop();
-      retryGateway.stop();
+      contenderGateway.stop();
       if (passed) {
         rmSync(root, { recursive: true, force: true });
       } else {
         console.error(`retained contended resume artifacts at ${root}`);
+      }
+    }
+  },
+  TIMEOUT * 2,
+);
+
+test.skipIf(!tmuxAvailable())(
+  "fx -c on a session another fx holds forks it with f and continues in the fork while the owner keeps the session",
+  async () => {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-tui-continue-fork-")));
+    const home = join(root, "home");
+    const workspace = join(root, "workspace");
+    const ownerStderrPath = join(root, "owner-stderr.log");
+    const contenderStderrPath = join(root, "contender-stderr.log");
+    mkdirSync(home);
+    mkdirSync(workspace);
+    const workspaceRoot = realpathSync(workspace);
+    const savedMarker = "CONTINUE_FORK_SAVED_MARKER";
+    const savedTitle = "Save the continue fork fixture.";
+    const forkMarker = "CONTINUE_FORK_REPLY_MARKER";
+    const ownerGateway = startFakeGateway([fakeGatewayFinalText(savedMarker)]);
+    const contenderGateway = startFakeGateway([fakeGatewayFinalText(forkMarker)]);
+    let owner: TmuxSession | null = null;
+    let contender: TmuxSession | null = null;
+    let passed = false;
+
+    try {
+      writeFileSync(ownerStderrPath, "");
+      owner = await TmuxSession.create({
+        cmd: shellQuote(FX_BIN),
+        cwd: workspaceRoot,
+        env: gatewayEnv(home, ownerGateway),
+        stderrPath: ownerStderrPath,
+        width: 120,
+      });
+      await owner.waitForComposer(TIMEOUT);
+      await owner.sendText(savedTitle);
+      await owner.waitForReplyAndTurnEnd(savedMarker, TIMEOUT);
+      const id = onlySessionId(home);
+
+      writeFileSync(contenderStderrPath, "");
+      contender = await TmuxSession.create({
+        cmd: `${shellQuote(FX_BIN)} -c`,
+        cwd: workspaceRoot,
+        env: gatewayEnv(home, contenderGateway),
+        stderrPath: contenderStderrPath,
+        width: 120,
+      });
+      await contender.waitForPane((pane) => pane.includes(BUSY_ROW) && pane.includes(savedTitle), TIMEOUT);
+      expect(readFileSync(contenderStderrPath, "utf8")).toBe("");
+
+      await contender.sendLiteralText("f");
+      const forked = await waitForScrollback(contender, savedMarker);
+      expect(forked).toContain("» session forked:");
+      expect(forked).toContain(`fx --resume ${id}`);
+      await waitForSessionPickerClosed(contender);
+      const roots = rootSessionIds(home);
+      expect(roots).toHaveLength(2);
+      const forkId = roots.find((root) => root !== id)!;
+      expect(logLines(home, forkId)[0]!.workspace).toBe(workspaceRoot);
+
+      // The contender works in the fork; the owner keeps its session.
+      await contender.sendText("Continue in the fork.");
+      await contender.waitForReplyAndTurnEnd(forkMarker, TIMEOUT);
+      expect(savedText(home, forkId)).toContain("Continue in the fork.");
+      expect(savedText(home, id)).not.toContain("Continue in the fork.");
+      expect(owner.isPaneAlive()).toBe(true);
+
+      await contender.sendText("/quit");
+      expect(await contender.waitForSessionEnd()).toBe(true);
+      await owner.sendText("/quit");
+      expect(await owner.waitForSessionEnd()).toBe(true);
+      expect(readFileSync(contenderStderrPath, "utf8")).toBe("");
+      expect(readFileSync(ownerStderrPath, "utf8")).toBe("");
+      await contender.kill();
+      contender = null;
+      await owner.kill();
+      owner = null;
+      passed = true;
+    } finally {
+      if (owner) await owner.kill();
+      if (contender) await contender.kill();
+      ownerGateway.stop();
+      contenderGateway.stop();
+      if (passed) {
+        rmSync(root, { recursive: true, force: true });
+      } else {
+        console.error(`retained continue fork artifacts at ${root}`);
       }
     }
   },
@@ -5417,7 +5569,7 @@ test.skipIf(!tmuxAvailable())(
       await contender.sendKeys("Enter");
       await contender.waitForPane(
         (pane) => stripAnsi(pane).includes(
-          "This session is open in another fx. Close it there, then press enter to retry.",
+          "This session is open in another fx. Fork it, or close it there and retry.",
         ),
         1_000,
       );
@@ -5426,7 +5578,7 @@ test.skipIf(!tmuxAvailable())(
       const contendedPicker = stripAnsi(await contender.capturePane());
       expect(contendedPicker).toContain(savedTitle);
       expect(contendedPicker).toContain(
-        "This session is open in another fx. Close it there, then press enter to retry.",
+        "This session is open in another fx. Fork it, or close it there and retry.",
       );
       expect(contendedPicker).not.toContain("SessionBusy");
       const contendedEntries = visibleSessionPickerEntries(
@@ -5446,7 +5598,7 @@ test.skipIf(!tmuxAvailable())(
 
       await contender.sendKeys("Enter");
       const resumed = await waitForScrollback(contender, savedMarker);
-      expect(resumed).toContain(`* session resumed: ${savedTitle}`);
+      expect(resumed).toContain(`» session resumed: ${savedTitle}`);
       expect(resumed).toContain(savedMarker);
       expect(resumed).not.toContain("SessionBusy");
       await waitForSessionPickerClosed(contender);
@@ -8025,7 +8177,7 @@ test.skipIf(!tmuxAvailable())(
         `(\x1b[4m\x1b]8;;https://fx.sh/changelog#v${version}\x1b\\notes\x1b[0m`,
       );
       expect(noticeEscapes).toContain("\x1b]8;;\x1b\\)");
-      expect(resumed).not.toContain("* session resumed:");
+      expect(resumed).not.toContain("» session resumed:");
       expect(resumed).not.toMatch(/[*✓!✗⊘i] session: resumed:/);
 
       const argvLines = readFileSync(argvLogPath, "utf8").trim().split("\n");
@@ -9415,6 +9567,8 @@ test.skipIf(!tmuxAvailable())(
       const sessionsBeforeFork = rootSessionIds(f.home).length;
       await active.sendText("/fork");
       await active.waitForPane((pane) => pane.includes("enter fork"), TIMEOUT);
+      // Up from the row below the newest prompt to that prompt (D119).
+      await active.sendKeys("Up");
       await active.sendKeys("Enter");
       await active.waitForPane((pane) => stripAnsi(pane).includes("no model is selected for this connection") && !pane.includes("enter fork"), TIMEOUT);
       expect(rootSessionIds(f.home)).toHaveLength(sessionsBeforeFork);
@@ -13628,7 +13782,7 @@ test.skipIf(!tmuxAvailable())(
       await active.waitForText("Restart fx there?", TIMEOUT);
       await active.sendLiteralText("n");
       const resumed = await waitForScrollback(active, workspaceBMarker);
-      expect(resumed).toContain("* session resumed: Save the workspace B transcript.");
+      expect(resumed).toContain("» session resumed: Save the workspace B transcript.");
       expect(resumed).toContain(workspaceBMarker);
       expect(resumed).not.toContain(workspaceAMarker);
       expect(active.isPaneAlive()).toBe(true);
@@ -13974,7 +14128,7 @@ test.skipIf(!tmuxAvailable())(
       );
       await active.sendKeys("Enter");
       const resumed = await waitForSessionPickerClosed(active);
-      expect(resumed).toContain(`* session resumed: Save ${savedMarkers[0]!}.`);
+      expect(resumed).toContain(`» session resumed: Save ${savedMarkers[0]!}.`);
       expect(resumed).toContain(savedMarkers[0]!);
 
       await active.sendText("/resume");
@@ -13982,10 +14136,10 @@ test.skipIf(!tmuxAvailable())(
       await active.sendKeys("Escape");
       const afterEscape = await waitForSessionPickerClosed(active);
       expect(await active.captureFullScrollback()).toContain(
-        `* session resumed: Save ${savedMarkers[0]!}.`,
+        `» session resumed: Save ${savedMarkers[0]!}.`,
       );
       expect(afterEscape).toContain(savedMarkers[0]!);
-      expect(afterEscape).not.toContain(`* session resumed: Save ${savedMarkers[10]!}.`);
+      expect(afterEscape).not.toContain(`» session resumed: Save ${savedMarkers[10]!}.`);
       expect(afterEscape).not.toContain(savedMarkers[10]!);
 
       await active.sendText("/resume");
@@ -14001,7 +14155,7 @@ test.skipIf(!tmuxAvailable())(
       );
       await active.sendKeys("Enter");
       const secondResume = await waitForSessionPickerClosed(active);
-      expect(secondResume).toContain(`* session resumed: Save ${savedMarkers[10]!}.`);
+      expect(secondResume).toContain(`» session resumed: Save ${savedMarkers[10]!}.`);
       expect(active.isPaneAlive()).toBe(true);
       expect(readFileSync(stderrPath, "utf8")).toBe("");
 
@@ -14179,8 +14333,9 @@ test.skipIf(!tmuxAvailable())(
         height: 40,
       });
       await active.waitForComposer(TIMEOUT);
-      await active.waitForText("What can fx do differently?", TIMEOUT);
-      const resumedGrid = await active.capturePaneGrid();
+      const resumedGrid = (await active.waitForAllText(["What can fx do differently?", "▪ Cancelled"], TIMEOUT))
+        .replace(/\n$/, "")
+        .split("\n");
       const footer = findFooterBlocks(resumedGrid).at(-1);
       const cancelledRow = resumedGrid.findIndex((row) => row.includes("▪ Cancelled"));
       expect(footer).toBeDefined();
@@ -14455,9 +14610,9 @@ test.skipIf(!tmuxAvailable())(
         height: 32,
       });
       await active.waitForComposer(TIMEOUT);
-      const resumed = stripAnsi(await waitForScrollback(
+      const resumed = stripAnsi(await waitForScrollbackMarkers(
         active,
-        "What can fx do differently?",
+        ["What can fx do differently?", "▪ Cancelled"],
         timeout,
       ));
       const cancelledIndex = resumed.indexOf("Cancelled");
@@ -14586,7 +14741,7 @@ for (const scenario of cancelledRowCases) {
         await active.sendText("Run the commands.");
         await waitForCondition(() => existsSync(readyPath), "the command's readiness file", timeout);
         await active.sendInterruptEscapePair(timeout);
-        const live = compactToolRows(await waitForScrollback(active, "What can fx do differently?", timeout));
+        const live = compactToolRows(await waitForScrollbackMarkers(active, [CANCELLED_COMMAND_NOTICE, scenario.row], timeout));
         await waitForCondition(
           () => existsSync(tracePath) && readFileSync(tracePath, "utf8").includes("event=interrupt_persisted"),
           "the interrupted turn on disk",
@@ -14614,7 +14769,7 @@ for (const scenario of cancelledRowCases) {
           height: 32,
         });
         await active.waitForComposer(TIMEOUT);
-        const resumed = compactToolRows(await waitForScrollback(active, "What can fx do differently?", timeout));
+        const resumed = compactToolRows(await waitForScrollbackMarkers(active, [CANCELLED_COMMAND_NOTICE, scenario.row], timeout));
         expect(resumed).toEqual(live);
         expect(resumed.filter((line) => line.startsWith("▪"))).toEqual([CANCELLED_COMMAND_NOTICE]);
         expect(resumed.join("\n")).not.toContain(scenario.command);
@@ -14709,7 +14864,9 @@ for (const scenario of cancelledCallCases) {
         await active.sendText("Make the call.");
         await active.waitForText("esc cancel", timeout);
         await active.sendKeys("Escape");
-        const live = compactToolRows(await waitForScrollback(active, "What can fx do differently?", timeout));
+        const live = compactToolRows(
+          await waitForScrollbackMarkers(active, ["What can fx do differently?", "▪ Cancelled", scenario.row], timeout),
+        );
         await waitForCondition(
           () => existsSync(tracePath) && readFileSync(tracePath, "utf8").includes("event=interrupt_persisted"),
           "the interrupted turn on disk",
@@ -14733,7 +14890,9 @@ for (const scenario of cancelledCallCases) {
         await active.waitForComposer(TIMEOUT);
         // The row, and the notice under it, read as they did live, with no
         // second notice of the turn's own.
-        const resumed = compactToolRows(await waitForScrollback(active, "What can fx do differently?", timeout));
+        const resumed = compactToolRows(
+          await waitForScrollbackMarkers(active, ["What can fx do differently?", "▪ Cancelled", scenario.row], timeout),
+        );
         expect(resumed).toEqual(live);
         expect(resumed.filter((line) => line.startsWith("▪"))).toHaveLength(1);
         // Ctrl+O gains the call's line, as it has live.
@@ -14823,7 +14982,7 @@ test.skipIf(!tmuxAvailable())(
       });
       await active.waitForComposer(TIMEOUT);
       // A resume shows no row for it either, only the turn's notice.
-      const resumed = compactToolRows(await waitForScrollback(active, "What can fx do differently?", timeout));
+      const resumed = compactToolRows(await waitForScrollbackMarkers(active, ["What can fx do differently?", "▪ Cancelled"], timeout));
       expect(resumed).toEqual(["▪ Cancelled · What can fx do differently?"]);
       // Ctrl+O shows no line of the call's own, and no raw arguments.
       await active.sendKeys("C-o");
@@ -15242,9 +15401,10 @@ test.skipIf(!tmuxAvailable())("remembered continuation restores the selected con
     const trace = readFileSync(join(root, "continue-a.trace"), "utf8");
     expect(trace).not.toContain("mode=workspace_writable_last");
     expect(trace).not.toContain("session picker catalog loaded");
+    // A second window on the session shows the picker's busy row on it (D120).
     other = await open(["--continue"], "busy");
-    expect(await exitStatus(other)).toBe(1);
-    expect(readFileSync(join(root, "busy.stderr"), "utf8")).toContain("another fx process");
+    await other.waitForText(BUSY_ROW, TIMEOUT);
+    expect(readFileSync(join(root, "busy.stderr"), "utf8")).toBe("");
     await other.kill(); other = null;
     await active.sendText("/resume");
     await active.waitForText("enter resume", TIMEOUT);
@@ -15492,7 +15652,7 @@ test.skipIf(!tmuxAvailable())(
       const pane = await active.waitForText("RESUMED_ANSWER_7310", TIMEOUT);
       expect(pane).toContain("Resuming the interrupted request");
       // The killed turn reads as stopped, not as a failure.
-      expect(pane).toContain("⚠ fx stopped before this turn finished");
+      expect(pane).toContain("! fx stopped before this turn finished");
       expect(pane).not.toContain("✗ Failed");
       // The note is for the model; the transcript never shows it.
       expect(pane).not.toContain(RESUME_NOTE);
@@ -15502,6 +15662,88 @@ test.skipIf(!tmuxAvailable())(
       expect(resumed!.body).toContain("Plan the trip.");
       await active.waitForComposer(TIMEOUT);
       expect(readFileSync(second.stderrPath, "utf8")).toBe("");
+    } finally {
+      await active?.kill();
+      gateway.stop();
+      rmSync(fixture.root, { recursive: true, force: true });
+    }
+  },
+  TIMEOUT * 3,
+);
+
+/// One step's three shell calls. The first touches `.ready-<tag>` once it
+/// runs; the others wait for it, since fx runs commands one at a time.
+function threeShellCalls(tag: string): Response {
+  const commands = [`touch .ready-${tag} && sleep 30`, "sleep 30", "sleep 30"];
+  return fakeGatewaySse([
+    ...commands.map((command, index) => ({
+      type: "tool-call",
+      toolCallId: `${tag}-${index + 1}`,
+      toolName: "shell",
+      input: { request: { action: "run", command, yield_time_ms: 30_000, timeout_ms: 600_000 } },
+    })),
+    { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+  ]);
+}
+
+test.skipIf(!tmuxAvailable())(
+  "one Ctrl+C over the three commands a resumed request ran asks once, live and after resume",
+  async () => {
+    const fixture = resumeFixture("fx-resume-one-cancel-");
+    const tracePath = join(fixture.root, "trace.log");
+    const gateway = startDynamicFakeGateway(async (body) => {
+      if (body.includes(RESUME_NOTE)) return threeShellCalls("resumed");
+      if (body.includes("Check the disk.")) return threeShellCalls("first");
+      return fakeGatewayFinalText("UNEXPECTED");
+    });
+    let active: TmuxSession | null = null;
+    try {
+      // fx dies while the step's commands run, as with a kill -9.
+      active = (await launchFx(fixture, gateway, "", "first")).session;
+      await active.sendText("Check the disk.");
+      await waitForCondition(() => existsSync(join(fixture.workspace, ".ready-first")), "the first command to run");
+      await endFx(active, "SIGKILL");
+      active = null;
+
+      // The resume sends the request again, the model runs three commands
+      // again, and one Ctrl+C stops them all.
+      const second = await launchFx(fixture, gateway, "--resume last", "second", {
+        FX_TRACE_LOG: tracePath,
+        FX_TRACE_SCOPES: "session,interrupt",
+      });
+      active = second.session;
+      await waitForCondition(() => existsSync(join(fixture.workspace, ".ready-resumed")), "the resumed command to run");
+      await active.sendKeys("C-c");
+      await waitForScrollbackMarkers(active, [CANCELLED_COMMAND_NOTICE, "└ Cancelled sleep 30"]);
+      await waitForCondition(
+        () => existsSync(tracePath) && readFileSync(tracePath, "utf8").includes("event=interrupt_persisted"),
+        "the cancelled turn on disk",
+      );
+      const live = await active.captureFullScrollback();
+      // Each command keeps its row, and the cancel shows one notice.
+      const resumedRequest = live.slice(live.indexOf("Resuming the interrupted request"));
+      expect(compactToolRows(resumedRequest)).toEqual([
+        "● 3 tool calls · 3 commands · 3 cancelled",
+        "├ Cancelled touch, sleep",
+        "├ Cancelled sleep 30",
+        "└ Cancelled sleep 30",
+        CANCELLED_COMMAND_NOTICE,
+      ]);
+      expect(countOccurrences(live, "What can fx do differently?")).toBe(1);
+      await active.sendText("/quit");
+      expect(await active.waitForSessionEnd()).toBe(true);
+      await active.kill();
+      active = null;
+      expect(readFileSync(second.stderrPath, "utf8")).toBe("");
+
+      // The saved turn shows one notice too.
+      const requestsBefore = gateway.requests.length;
+      const third = await launchFx(fixture, gateway, "--resume last", "third");
+      active = third.session;
+      const resumed = await waitForScrollbackMarkers(active, ["Resuming the interrupted request", CANCELLED_COMMAND_NOTICE]);
+      expect(countOccurrences(resumed, "What can fx do differently?")).toBe(1);
+      expect(gateway.requests.length).toBe(requestsBefore);
+      expect(readFileSync(third.stderrPath, "utf8")).toBe("");
     } finally {
       await active?.kill();
       gateway.stop();
@@ -15770,11 +16012,11 @@ test.skipIf(!tmuxAvailable())(
       await active.waitForComposer(TIMEOUT);
       const scrollback = await active.waitForStableScrollback((s) => s.includes(answer));
       const expectedRows = [
-        "* session resumed: Plan the trip.",
+        "» session resumed: Plan the trip.",
         "┃ Plan the trip.",
         "● Ran echo · 3 calls",
-        "⚠ fx stopped before this turn finished",
-        "* session: Resuming the interrupted request",
+        "! fx stopped before this turn finished",
+        "» session: Resuming the interrupted request",
         answer,
       ];
       let previousIndex = -1;
@@ -16317,7 +16559,7 @@ test.skipIf(!tmuxAvailable())(
       const pane = await active.capturePane();
       expect(pane).not.toContain(LOOP_NOTICE);
       // A closed window reads as stopped, not as cancelled.
-      expect(pane).toContain("⚠ fx stopped before this turn finished");
+      expect(pane).toContain("! fx stopped before this turn finished");
       expect(pane).not.toContain("⊘ Cancelled");
       expect(readFileSync(third.stderrPath, "utf8")).toBe("");
     } finally {
@@ -19116,6 +19358,8 @@ test.skipIf(!tmuxAvailable())("a forked prompt that ends in a $ word comes back 
     await terminal.waitForComposer(TIMEOUT);
     await terminal.sendText("/fork");
     await terminal.waitForPane((pane) => pane.includes("enter fork") && pane.includes("run $s1"), TIMEOUT);
+    // Up from the row below the newest prompt to that prompt (D119).
+    await terminal.sendKeys("Up");
     await terminal.sendKeys("Enter");
     await waitForDollarPromptList(terminal);
   });
@@ -19203,8 +19447,8 @@ const endedTurnCases: Array<{
       { type: "finish", finishReason: { unified: "error" } },
     ]),
     end: async (session, prompt) => {
-      // The prompt goes back to the composer, as before.
-      await session.waitForPane((pane) => pane.includes("Request failed") && pane.includes(`┃ ${prompt}`) && turnSettled(pane), TIMEOUT);
+      // The provider's refusal ends the turn, and the prompt goes back to the composer, as before.
+      await session.waitForPane((pane) => pane.includes("The provider refused the request to") && pane.includes(`┃ ${prompt}`) && turnSettled(pane), TIMEOUT);
       await session.sendKeys("C-u");
       await session.waitForComposer(TIMEOUT);
     },
@@ -19707,6 +19951,8 @@ test.skipIf(!tmuxAvailable())(
       await endFx(active, "SIGKILL");
       active = null;
 
+      // No catalog is known at the second launch: the copy the first one saved would name the levels at once.
+      rmSync(join(fixture.home, ".fx", "model-catalog"), { recursive: true, force: true });
       holdModels = true;
       const tracePath = join(fixture.root, "second-trace.log");
       const second = await launchFx(fixture, gateway, "-c --effort xhigh", "second", {
@@ -19729,6 +19975,157 @@ test.skipIf(!tmuxAvailable())(
       expect(trace()).toContain("launch effort checked effort=xhigh verdict=unlisted turn_effort=auto");
       expect(readFileSync(second.stderrPath, "utf8")).toBe("");
     } finally {
+      await active?.kill();
+      gateway.stop();
+      rmSync(fixture.root, { recursive: true, force: true });
+    }
+  },
+  TIMEOUT * 3,
+);
+
+// The first launch saved its catalog, so the second knows the model's levels
+// before its own fetch answers, and the resumed turn checks the launch effort
+// at once (`src/core/app/model_cache_runtime.zig` `adoptCopy`).
+test.skipIf(!tmuxAvailable())(
+  "a resumed turn under fx -c with a launch --effort reads the model's levels from the saved catalog without waiting for the fetch",
+  async () => {
+    const fixture = resumeFixture("fx-resume-saved-levels-");
+    const model = "test/cap-model";
+    let reached: () => void = () => {};
+    const inFlight = new Promise<void>((resolve) => (reached = resolve));
+    let holdModels = false;
+    let releaseModels: () => void = () => {};
+    const resumedBodies: string[] = [];
+    const gateway = startDynamicFakeGateway(async (body) => {
+      if (body.includes(RESUME_NOTE)) {
+        resumedBodies.push(body);
+        return fakeGatewayFinalText("RESUMED_FROM_COPY_4448");
+      }
+      if (body.includes("Plan the trip.")) {
+        reached();
+        return new Promise<Response>(() => {});
+      }
+      return fakeGatewayFinalText("Local title");
+    }, {
+      models: async () => {
+        if (holdModels) await new Promise<void>((resolve) => (releaseModels = resolve));
+        return [{
+          id: model,
+          type: "language",
+          tags: ["tool-use", "reasoning"],
+          reasoning_options: [{ type: "effort", values: ["low", "medium", "high"] }],
+        }];
+      },
+    });
+    let active: TmuxSession | null = null;
+    try {
+      active = (await launchFx(fixture, gateway, "", "first", { FX_MODEL: model })).session;
+      await active.sendText("Plan the trip.");
+      await inFlight;
+      await waitForCondition(() => existsSync(join(fixture.home, ".fx", "model-catalog")) && readdirSync(join(fixture.home, ".fx", "model-catalog")).some((name) => name.endsWith(".json")), "the first launch's catalog copy");
+      await endFx(active, "SIGKILL");
+      active = null;
+
+      // The second launch's fetch never answers until the end of the test.
+      holdModels = true;
+      const tracePath = join(fixture.root, "second-trace.log");
+      const second = await launchFx(fixture, gateway, "-c --effort xhigh", "second", {
+        FX_MODEL: model,
+        FX_TRACE_LOG: tracePath,
+        FX_TRACE_SCOPES: "agent,effort,catalog",
+      });
+      active = second.session;
+      const trace = () => (existsSync(tracePath) ? readFileSync(tracePath, "utf8") : "");
+      await active.waitForReplyAndTurnEnd("RESUMED_FROM_COPY_4448", TIMEOUT);
+      expect(resumedBodies).toHaveLength(1);
+      expect(JSON.parse(resumedBodies[0]!).reasoning).toBeUndefined();
+      await active.waitForText(`Reasoning effort "xhigh" is not available for model "${model}"`, TIMEOUT);
+      expect(trace()).toContain("model catalog copy adopted entries=1");
+      expect(trace()).toContain("launch effort checked effort=xhigh verdict=unlisted turn_effort=auto");
+      expect(readFileSync(second.stderrPath, "utf8")).toBe("");
+    } finally {
+      releaseModels();
+      await active?.kill();
+      gateway.stop();
+      rmSync(fixture.root, { recursive: true, force: true });
+    }
+  },
+  TIMEOUT * 3,
+);
+
+// A model released after the first launch saved its catalog is not in the
+// copy, so the second launch waits for its own fetch to judge the launch's
+// --model and --effort (`src/core/app/model_cache_runtime.zig` `copyAnswerFor`).
+test.skipIf(!tmuxAvailable())(
+  "a resumed turn under fx -c with a launch --model and --effort newer than the saved catalog waits for the fetch and keeps both",
+  async () => {
+    const fixture = resumeFixture("fx-resume-newer-than-copy-");
+    const savedModel = "test/cap-model";
+    const newModel = "test/new-release";
+    let reached: () => void = () => {};
+    const inFlight = new Promise<void>((resolve) => (reached = resolve));
+    let listNew = false;
+    let holdModels = false;
+    let modelsAsked = false;
+    let releaseModels: () => void = () => {};
+    const resumedBodies: string[] = [];
+    const gateway = startDynamicFakeGateway(async (body) => {
+      if (body.includes(RESUME_NOTE)) {
+        resumedBodies.push(body);
+        return fakeGatewayFinalText("RESUMED_ON_NEW_RELEASE_4707");
+      }
+      if (body.includes("Plan the trip.")) {
+        reached();
+        return new Promise<Response>(() => {});
+      }
+      return fakeGatewayFinalText("Local title");
+    }, {
+      models: async () => {
+        if (holdModels) {
+          modelsAsked = true;
+          await new Promise<void>((resolve) => (releaseModels = resolve));
+        }
+        const levels = [{ type: "effort", values: ["low", "medium", "high"] }];
+        const saved = { id: savedModel, type: "language", tags: ["tool-use", "reasoning"], reasoning_options: levels };
+        return listNew ? [saved, { id: newModel, type: "language", tags: ["tool-use", "reasoning"], reasoning_options: levels }] : [saved];
+      },
+    });
+    let active: TmuxSession | null = null;
+    try {
+      active = (await launchFx(fixture, gateway, "", "first", { FX_MODEL: savedModel })).session;
+      await active.sendText("Plan the trip.");
+      await inFlight;
+      await waitForCondition(() => existsSync(join(fixture.home, ".fx", "model-catalog")) && readdirSync(join(fixture.home, ".fx", "model-catalog")).some((name) => name.endsWith(".json")), "the first launch's catalog copy");
+      await endFx(active, "SIGKILL");
+      active = null;
+
+      listNew = true;
+      holdModels = true;
+      const tracePath = join(fixture.root, "second-trace.log");
+      const second = await launchFx(fixture, gateway, `-c --model ${newModel} --effort high`, "second", {
+        FX_TRACE_LOG: tracePath,
+        FX_TRACE_SCOPES: "agent,effort,catalog",
+      });
+      active = second.session;
+      const trace = () => (existsSync(tracePath) ? readFileSync(tracePath, "utf8") : "");
+      await waitForCondition(
+        () => modelsAsked && trace().includes("model catalog copy adopted entries=1") && trace().includes("launch effort catalog wait begin"),
+        "the resumed turn waiting for the launch's own catalog",
+      );
+      // The copy cannot name the new model's levels, so the request has not gone out.
+      expect(resumedBodies).toHaveLength(0);
+      releaseModels();
+
+      await active.waitForReplyAndTurnEnd("RESUMED_ON_NEW_RELEASE_4707", TIMEOUT);
+      expect(resumedBodies).toHaveLength(1);
+      expect(JSON.parse(resumedBodies[0]!).reasoning).toBe("high");
+      expect(trace()).toContain("launch effort checked effort=high verdict=listed turn_effort=high");
+      const screen = await active.captureFullScrollback();
+      expect(screen).not.toContain("is not kept for this session");
+      expect(screen).not.toContain("is not available for model");
+      expect(readFileSync(second.stderrPath, "utf8")).toBe("");
+    } finally {
+      releaseModels();
       await active?.kill();
       gateway.stop();
       rmSync(fixture.root, { recursive: true, force: true });

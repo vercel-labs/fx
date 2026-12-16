@@ -33,12 +33,17 @@ pub const Input = struct {
     }
 };
 
+/// The fields glob_files takes, in the order its schema advertises them
+/// (`src/builtins/tools.zig` pins the two lists equal).
+pub const fields = [_][]const u8{ "pattern", "path", "mode" };
+
 /// Decodes glob_files JSON into an owned Input released by ToolInput.deinit.
 pub fn decode(ctx: tool_dispatch.DispatchContext, args_json: []const u8) tool_dispatch.DispatchError!tool_dispatch.DecodeResult {
     var args: tool_args.ArgsDecoder = .{ .alloc = ctx.allocator, .scratch = ctx.scratch_allocator, .tool = "glob_files" };
     var parsed = args.parse(args_json) catch |err| return .{ .failure = try args.takeFailure(err) };
     defer parsed.deinit();
     const object = parsed.value.object;
+    args.checkFields(object, &fields, &.{"pattern"}) catch |err| return .{ .failure = try args.takeFailure(err) };
     const pattern = args.requiredString(object, "pattern") catch |err| return .{ .failure = try args.takeFailure(err) };
     const path_string = args.optionalString(object, "path") catch |err| return .{ .failure = try args.takeFailure(err) };
     const raw_mode = args.optionalString(object, "mode") catch |err| return .{ .failure = try args.takeFailure(err) };
@@ -468,7 +473,8 @@ fn createNumberedFiles(tmp: *std.testing.TmpDir, count: usize) !void {
 }
 
 test "glob_files decode parses its arguments in the scratch allocator and leaves only the input in the turn" {
-    const arguments = "{\"pattern\":\"**/*.zig\",\"pad\":[" ++ text_utils.repeat("1,", 16 * 1024) ++ "0]}";
+    // The null field's escaped name decodes to 8 KiB, which only the parse holds.
+    const arguments = "{\"pattern\":\"**/*.zig\",\"" ++ text_utils.repeat("\\u0070", 8 * 1024) ++ "\":null}";
     var turn: testing_allocator.TurnArena = .init();
     defer turn.deinit();
     const input = switch (try decode(.{ .allocator = turn.allocator(), .scratch_allocator = std.testing.allocator }, arguments)) {
@@ -487,6 +493,12 @@ test "glob_files decodes invalid argument shapes as failures" {
     try expectDecodeFailure("{\"pattern\":\"*.zig\",\"path\":1}", "glob_files field \"path\" must be a string");
     try expectDecodeFailure("{\"pattern\":\"*.zig\",\"mode\":\"files\"}", "glob_files field \"mode\" must be one of matches, count");
     try expectDecodeFailure("{\"pattern\":\"*.zig\",\"mode\":true}", "glob_files field \"mode\" must be a string");
+}
+
+test "FXC-4866: glob_files names a field it does not take and a wrong pattern in one refusal" {
+    const fields_note = "; its fields are pattern, path, mode";
+    try expectDecodeFailure("{\"glob\":\"*.py\"}", "glob_files has no field \"glob\"; requires string field \"pattern\"" ++ fields_note);
+    try expectDecodeFailure("{\"pattern\":[\"*.py\"],\"head_limit\":1}", "glob_files has no field \"head_limit\"; field \"pattern\" must be a string" ++ fields_note);
 }
 
 test "glob_files decodes omitted path and valid input" {

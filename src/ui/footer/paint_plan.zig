@@ -968,17 +968,19 @@ pub fn composeFooterFrame(
             const selected = input.picker_selection_index % input.file_picker_items.len;
             var row = rows.picker_start;
             const visible_rows = picker_presentation.filePickerItemRows(input.picker_rows, ctx.file_completion_status != null);
+            const window_start = picker_presentation.updateEdgeScrollPickerWindowStart(input.picker_window_start, input.file_picker_items.len, selected, visible_rows);
+            const window = picker_presentation.edgeScrollPickerWindowFromStart(input.file_picker_items.len, window_start, visible_rows);
+            const items = input.file_picker_items[window.start..window.end];
+            const start_col = picker_presentation.filePickerStartColumn(input.picker_start_col, items, shell.layout.cols);
             const status_rows = input.picker_rows - visible_rows;
             if (status_rows > 0) {
                 const status = ctx.file_completion_status.?;
-                var status_row = try picker_presentation.composePickerOptionRow(alloc, .file, input.picker_start_col, status, false, shell.layout.cols);
+                var status_row = try picker_presentation.composePickerOptionRow(alloc, .file, start_col, status, false, shell.layout.cols);
                 try pushFooterBandRow(alloc, &frame, plan, row, &status_row);
                 row += 1;
             }
-            const window_start = picker_presentation.updateEdgeScrollPickerWindowStart(input.picker_window_start, input.file_picker_items.len, selected, visible_rows);
-            const window = picker_presentation.edgeScrollPickerWindowFromStart(input.file_picker_items.len, window_start, visible_rows);
-            for (input.file_picker_items[window.start..window.end], window.start..) |item, i| {
-                var picker_row = try picker_presentation.composeFilePickerOptionRow(alloc, input.picker_start_col, item, ctx.file_completion_has_selection and i == selected, shell.layout.cols);
+            for (items, window.start..) |item, i| {
+                var picker_row = try picker_presentation.composeFilePickerOptionRow(alloc, start_col, item, ctx.file_completion_has_selection and i == selected, shell.layout.cols);
                 try pushFooterBandRow(alloc, &frame, plan, row, &picker_row);
                 row += 1;
             }
@@ -1055,6 +1057,8 @@ pub fn composeFooterFrame(
         try input_presentation.composeHelpMenuHintRow(alloc, shell.layout.cols, ctx.ctrl_c_pending)
     else if (input.show_picker and input.picker_kind == .sessions and ctx.session_menu.folder_question != null)
         try input_presentation.composeVariantHintRow(alloc, shell.layout.cols, ctx.ctrl_c_pending, &resume_menu_presentation.folder_question_hint_variants)
+    else if (input.show_picker and input.picker_kind == .sessions and ctx.session_menu.selection_failure == .open_elsewhere)
+        try input_presentation.composeVariantHintRow(alloc, shell.layout.cols, ctx.ctrl_c_pending, &resume_menu_presentation.busy_row_hint_variants)
     else if (input.show_picker and input.picker_kind == .sessions)
         try input_presentation.composeResumeMenuHintRow(alloc, shell.layout.cols, ctx.ctrl_c_pending)
     else if (input.show_picker and input.picker_kind == .fork and ctx.fork_menu.question != null)
@@ -1484,7 +1488,7 @@ test "transcript viewer footer shows the status note beside its keys" {
     defer shell.deinit(alloc);
     var ctx = testContext(&input);
     ctx.transcript_depth = .full;
-    ctx.status_note = "typing not added while the key field is open";
+    ctx.status_note = "typing not added while a sign-in field is open";
     var planner_input: FooterPlannerInput = .{
         .active_label = null,
         .ctx = ctx,
@@ -1504,7 +1508,7 @@ test "transcript viewer footer shows the status note beside its keys" {
         &frame,
         frame_plan.paint.footer.hint,
         shell.layout.cols,
-        "  esc close · pgup/pgdn scroll      typing not added while the key field is open",
+        "  esc close · pgup/pgdn scroll    typing not added while a sign-in field is open",
     );
     try std.testing.expect(std.mem.find(u8, frame.rows.items[0].text.items, ui_render.red_style) == null);
 
@@ -1523,7 +1527,7 @@ test "transcript viewer footer shows the status note beside its keys" {
     try std.testing.expect(std.mem.find(u8, warn_frame.rows.items[0].text.items, ui_render.red_style) != null);
 
     // An armed Ctrl+C shows the note beside its prompt.
-    planner_input.ctx.status_note = "typing not added while the key field is open";
+    planner_input.ctx.status_note = "typing not added while a sign-in field is open";
     planner_input.ctx.status_note_warns = false;
     planner_input.ctx.ctrl_c_pending = true;
     const armed_plan = planFooterPaint(&shell, planner_input);
@@ -1533,7 +1537,7 @@ test "transcript viewer footer shows the status note beside its keys" {
         &armed_frame,
         armed_plan.paint.footer.hint,
         shell.layout.cols,
-        "  press ctrl+c again to exit        typing not added while the key field is open",
+        "  press ctrl+c again to exit      typing not added while a sign-in field is open",
     );
 
     // On a narrow terminal the note takes the keys' place for its few
@@ -1655,7 +1659,7 @@ test "a footer row that runs out of memory before its push is freed" {
     // The transcript viewer's keys row, alone and with a status note.
     try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, composeFooterFrameAndFree, .{ &shell, planner_input });
     var noted_input = planner_input;
-    noted_input.ctx.status_note = "typing not added while the key field is open";
+    noted_input.ctx.status_note = "typing not added while a sign-in field is open";
     try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, composeFooterFrameAndFree, .{ &shell, noted_input });
 
     // A question panel's rows. The writer of the panel's text reports a failed

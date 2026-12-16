@@ -19,6 +19,7 @@ import {
 } from "./tmux-helpers";
 import { spawnFx } from "./fx-spawn";
 import { withoutCallDetails } from "./ask-tool-calls";
+import { PROVIDER_KEY_ERROR_MASKED, PROVIDER_KEY_MARK, providerKeyErrorResponse } from "./provider-key-error";
 
 // Hooks inside a real `fx ask` turn against a fake model. Each test checks what fx sent to the
 // model (the request bodies) and what it did (files on disk), not internal state.
@@ -961,7 +962,7 @@ describe("fx ask with hooks", () => {
       { name: "bad id", inherited: { FX_SESSION_ID: "bad/id", FX_PARENT_SESSION_ID: "stale-parent" }, parent: "unset" },
     ];
     for (const { name, inherited, parent } of cases) {
-      const root = createRoot({ experimental: { hooks: true } });
+      const root = createRoot({ experimental: { hooks: true, child_cooperation: true } });
       const report = join(root.workspace, "hook-env");
       writeProjectHooks(root, {
         hooks: {
@@ -994,7 +995,7 @@ describe("fx ask with hooks", () => {
   });
 
   test("a hook gets FX_BIN, the fx that runs it, in place of an inherited one", async () => {
-    const root = createRoot({ experimental: { hooks: true } });
+    const root = createRoot({ experimental: { hooks: true, child_cooperation: true } });
     const report = join(root.workspace, "hook-fx-bin");
     writeProjectHooks(root, {
       hooks: {
@@ -1297,7 +1298,7 @@ describe("fx ask with hooks in a subagent", () => {
   test(
     "a subagent's hook names the chat in FX_SESSION_ID and the subagent in FX_AGENT, and main's names only the chat",
     async () => {
-      const root = createRoot({ experimental: { hooks: true } });
+      const root = createRoot({ experimental: { hooks: true, child_cooperation: true } });
       const report = join(root.workspace, "hook-ids");
       // Each shell call's hook adds `S=<FX_SESSION_ID> A=<FX_AGENT> P=<FX_PARENT_SESSION_ID>`.
       writeProjectHooks(root, {
@@ -1429,7 +1430,11 @@ describe("fx ask with a deep updatedInput", () => {
     expect(sent).not.toContain(OTHER_MARK);
   }, TIMEOUT);
 
-  test("a toolbox run whose hook input nests 255 levels runs with the hook's input", async () => {
+  // read_file has no field "a", so its refusal of the hook's deep "a" shows
+  // that the hook's input, and not the model's, reached the tool.
+  const HOOK_INPUT_REFUSED = "read_file has no field \"a\"; its fields are path, start_line, line_count";
+
+  test("a toolbox run whose hook input nests 255 levels reaches read_file with the hook's input", async () => {
     const root = rootWithNoteAndOther(FITS_CARRIED);
 
     const { result, bodies } = await ask(root, "Read the note.", [
@@ -1438,13 +1443,14 @@ describe("fx ask with a deep updatedInput", () => {
     ]);
 
     expect(result.code, result.stderr).toBe(0);
+    expect(result.stderr).not.toContain("nests too deeply");
     expect(bodies).toHaveLength(2);
     const sent = promptText(bodies[1]!);
-    expect(sent).toContain(OTHER_MARK);
+    expect(sent).toContain(HOOK_INPUT_REFUSED);
     expect(sent).not.toContain("hello world");
   }, TIMEOUT);
 
-  test("a direct read_file whose hook input nests 256 levels runs with the hook's input", async () => {
+  test("a direct read_file whose hook input nests 256 levels reaches read_file with the hook's input", async () => {
     const root = rootWithNoteAndOther(TOO_DEEP_FOR_CARRIED);
 
     const { result, bodies } = await ask(root, "Read the note.", [
@@ -1453,9 +1459,10 @@ describe("fx ask with a deep updatedInput", () => {
     ]);
 
     expect(result.code, result.stderr).toBe(0);
+    expect(result.stderr).not.toContain("nests too deeply");
     expect(bodies).toHaveLength(2);
     const sent = promptText(bodies[1]!);
-    expect(sent).toContain(OTHER_MARK);
+    expect(sent).toContain(HOOK_INPUT_REFUSED);
     expect(sent).not.toContain("hello world");
   }, TIMEOUT);
 });
@@ -1681,6 +1688,31 @@ describe("fx ask with hooks on MCP tools", () => {
       const lines = result.stdout.trim().split("\n").map((line) => JSON.parse(line));
       const call = lines.at(-1).tool_calls.find((entry: { call_id: string }) => entry.call_id === "hooked");
       expect(call.result.text).toBe("REPLACED_BY_HOOK");
+    }
+  }, TIMEOUT * 2);
+
+  // A committed file change takes its own path through the tool batch, so a
+  // PostToolUse hook that replaces a write_file or edit_file result decides
+  // what leaves fx there too (deep review of #5908, B1).
+  test("fx ask JSON shows a write_file or edit_file result after a PostToolUse hook replaced it, never the tool's own output", async () => {
+    const replace = JSON.stringify({ hookSpecificOutput: { hookEventName: "PostToolUse", updatedToolOutput: "REPLACED_BY_HOOK" } });
+    for (const mode of ["--json", "--stream-events"] as const) {
+      const root = createRoot({ experimental: { hooks: true } });
+      writeFileSync(join(root.workspace, "edit-me.txt"), "before\n");
+      writeProjectHooks(root, { hooks: { PostToolUse: [{ matcher: "write_file|edit_file", hooks: [{ type: "command", command: `cat > /dev/null; printf '%s' '${replace}'` }] }] } });
+      const { result, bodies } = await runAsk(root, "Write and edit the files.", startFakeGateway([
+        fakeGatewayToolCall("hooked_write", "write_file", { path: "new-file.txt", content: "OWN_WRITE_CONTENT\n" }),
+        fakeGatewayToolCall("hooked_edit", "edit_file", { path: "edit-me.txt", old_string: "before", new_string: "after" }),
+        fakeGatewayFinalText("DONE"),
+      ]), [mode, "--no-save", "--full-access"], true, false);
+      expect(result.code, result.stderr).toBe(0);
+      expect(String(bodies.at(-1))).toContain("REPLACED_BY_HOOK");
+      const lines = result.stdout.trim().split("\n").map((line) => JSON.parse(line));
+      for (const id of ["hooked_write", "hooked_edit"]) {
+        const call = lines.at(-1).tool_calls.find((entry: { call_id: string }) => entry.call_id === id);
+        expect(call.status, id).toBe("success");
+        expect(call.result.text, id).toBe("REPLACED_BY_HOOK");
+      }
     }
   }, TIMEOUT * 2);
 
@@ -2077,4 +2109,57 @@ describe("fx ask hooks report the mode the turn runs under", () => {
     expect(modes(child)).toEqual(["PreModelRequest auto", "SubagentStart auto", "SubagentStop auto"]);
     for (const payload of all.filter((payload) => payload.agent_id === undefined)) expect(payload.permission_mode).toBe("full-access");
   }, TIMEOUT * 2);
+});
+
+// A provider's error can quote the key it refused. A StopFailure hook is a program fx does not own,
+// so it gets the error with each key masked, whole or cut short (RULES.md R4.8).
+describe("fx ask StopFailure hooks and provider keys", () => {
+  test("a StopFailure hook gets the provider's error with every key it quotes masked", async () => {
+    const root = createRoot({ experimental: { hooks: true } });
+    const payloadPath = join(root.workspace, "stop-failure.json");
+    writeProjectHooks(root, { hooks: { StopFailure: [{ hooks: [{ type: "command", command: `cat > "${payloadPath}"` }] }] } });
+
+    const { result } = await ask(root, "Say hi.", [providerKeyErrorResponse()]);
+
+    expect(result.code).not.toBe(0);
+    const payload = JSON.parse(readFileSync(payloadPath, "utf8")) as { hook_event_name: string; status: number; error: string };
+    expect(payload.error).not.toContain(PROVIDER_KEY_MARK);
+    expect([payload.hook_event_name, payload.status, JSON.parse(payload.error).error.message]).toEqual(["StopFailure", 403, PROVIDER_KEY_ERROR_MASKED]);
+  }, TIMEOUT);
+
+  test("a StopFailure hook gets no start of a key that fx's 4096-byte clip of the error cuts", async () => {
+    const root = createRoot({ experimental: { hooks: true } });
+    const payloadPath = join(root.workspace, "stop-failure.json");
+    writeProjectHooks(root, { hooks: { StopFailure: [{ hooks: [{ type: "command", command: `cat > "${payloadPath}"` }] }] } });
+    // The provider quotes a key it cut short itself. Its cut marker `...`
+    // would let a mask find it, but fx's clip falls after the first dot.
+    const filler = "a".repeat(4096 - "vck_E2eStrad.".length - 1);
+    const body = `${filler} vck_E2eStrad... and more of the provider's text`;
+
+    const { result } = await ask(root, "Say hi.", [new Response(body, { status: 403 })]);
+
+    expect(result.code).not.toBe(0);
+    const payload = JSON.parse(readFileSync(payloadPath, "utf8")) as { hook_event_name: string; status: number; error: string };
+    expect([payload.hook_event_name, payload.status, payload.error.includes(PROVIDER_KEY_MARK), payload.error.includes("vck_")]).toEqual(["StopFailure", 403, false, false]);
+    expect(payload.error.startsWith(filler)).toBe(true);
+  }, TIMEOUT);
+
+  test("a StopFailure hook gets no start of a key whose `…` marker fx's 4096-byte clip splits or drops", async () => {
+    // The provider cut the key short with `…`, three bytes, which starts
+    // 2, 1, or 0 bytes before fx's clip.
+    for (const markerBeforeClip of [2, 1, 0]) {
+      const root = createRoot({ experimental: { hooks: true } });
+      const payloadPath = join(root.workspace, "stop-failure.json");
+      writeProjectHooks(root, { hooks: { StopFailure: [{ hooks: [{ type: "command", command: `cat > "${payloadPath}"` }] }] } });
+      const filler = "a".repeat(4096 - markerBeforeClip - "vck_E2eEllip".length - 1);
+      const body = `${filler} vck_E2eEllip\u2026 and more of the provider's text`;
+
+      const { result } = await ask(root, "Say hi.", [new Response(body, { status: 403 })]);
+
+      expect(result.code).not.toBe(0);
+      const payload = JSON.parse(readFileSync(payloadPath, "utf8")) as { hook_event_name: string; status: number; error: string };
+      expect([markerBeforeClip, payload.hook_event_name, payload.status, payload.error.includes(PROVIDER_KEY_MARK), payload.error.includes("vck_")]).toEqual([markerBeforeClip, "StopFailure", 403, false, false]);
+      expect(payload.error.startsWith(filler)).toBe(true);
+    }
+  }, TIMEOUT * 3);
 });

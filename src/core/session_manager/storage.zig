@@ -78,6 +78,8 @@ const Stat = struct {
     /// Last modification, milliseconds since the epoch, held at the ends of
     /// `i64` (`timestampMs`).
     mtime_ms: i64,
+    /// Tells a file that a rename replaced from the one a reader saw before.
+    inode: u64,
 };
 
 /// `t` in whole milliseconds, as `std.Io.Timestamp.toMilliseconds` gives it,
@@ -270,6 +272,7 @@ pub const Storage = struct {
             },
             .mode = st.permissions.toMode() & 0o777,
             .mtime_ms = timestampMs(st.mtime),
+            .inode = st.inode,
         };
     }
 
@@ -465,7 +468,15 @@ pub const Storage = struct {
             },
             .mode = st.permissions.toMode() & 0o777,
             .mtime_ms = timestampMs(st.mtime),
+            .inode = st.inode,
         };
+    }
+
+    /// Concurrent listings need independent directory offsets. Close with `closeDir`.
+    pub fn reopenDir(s: Storage, dir: Dir) Error!Dir {
+        try s.alive();
+        const handle = dir.handle.openDir(s.io, ".", .{ .iterate = true }) catch |err| return translate(err);
+        return .{ .handle = handle };
     }
 
     /// Lists a folder opened by this Storage.
@@ -478,7 +489,7 @@ pub const Storage = struct {
     }
 
     fn alive(s: Storage) Error!void {
-        if (hooks) if (s.fault) |f| if (f.dead) return error.Io;
+        if (hooks) if (s.fault) |f| if (f.dead.load(.acquire)) return error.Io;
     }
 };
 
@@ -1028,6 +1039,34 @@ test "a folder rename never replaces a non-empty folder" {
     s.closeDir(taken);
     try testing.expectError(error.AlreadyExists, s.rename(root, "staged", root, "taken"));
     try s.rename(root, "staged", root, "fresh");
+}
+
+test "interleaved listings of a reopened directory each see every entry once" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const s: Storage = .{ .io = testing.io };
+    const root = testRoot(&tmp);
+    // Force both iterators to refill their buffers from the directory.
+    const count = 128;
+    for (0..count) |i| {
+        var buf: [8]u8 = undefined;
+        s.closeFile(try s.createFile(root, try std.mem.print(&buf, "{d}", .{i})));
+    }
+    const first = try s.reopenDir(root);
+    defer s.closeDir(first);
+    const second = try s.reopenDir(root);
+    defer s.closeDir(second);
+    var readers = [_]Listing{ s.list(first), s.list(second) };
+    var seen: [2][count]bool = @splat(@splat(false));
+    for (0..count) |_| {
+        for (&readers, &seen) |*reader, *names| {
+            const entry = try reader.next() orelse return error.MissingEntry;
+            const n = try std.fmt.parseInt(usize, entry.name, 10);
+            try testing.expect(n < count and !names[n]);
+            names[n] = true;
+        }
+    }
+    for (&readers) |*reader| try testing.expect(try reader.next() == null);
 }
 
 test "listing names every entry" {

@@ -660,11 +660,12 @@ pub fn composeHintRow(
     var beside_buf: [max_status_line_len]u8 = undefined;
     var layout = layoutHintRow(approval_active, ctx, hint_line, hint_is_model_line, right, width, &beside_buf);
     // The background work gives way first, whatever the tone of the status
-    // beside it. Beside a status it never cuts the model line; alone it may,
-    // as far as `layoutHintRow` lets any status.
+    // beside it: it drops its verb before it cuts the model line. Beside a
+    // status it never cuts the model line; alone, its last form may, as far
+    // as `layoutHintRow` lets any status.
     if (right.kind == .status) {
         for ([_]?[]const u8{ with_short_background, without_background }) |fallback| {
-            if (layout.right_shown and !(status_text.len > 0 and layout.left_cut)) break;
+            if (layout.right_shown and !layout.left_cut) break;
             right.text = fallback orelse continue;
             layout = layoutHintRow(approval_active, ctx, hint_line, hint_is_model_line, right, width, &beside_buf);
         }
@@ -1420,7 +1421,7 @@ test "composer skill token shows only its name" {
         .raw_end = "$review".len,
         .name = "review",
         .path = "/tmp/review",
-        .display_source = .workspace_codex,
+        .display_source = .workspace_agents,
     }};
     const source = visual_layout.Source{
         .input = "$review",
@@ -2542,11 +2543,81 @@ test "the background note names the working subagents and the monitors, whole an
         .{ .work = .{ .monitors = 1 }, .whole = "1 monitor", .short = "1 monitor" },
         .{ .work = .{ .monitors = 2 }, .whole = "2 monitors", .short = "2 monitors" },
         .{ .work = .{ .working_subagents = 2, .monitors = 1 }, .whole = "2 subagents working · 1 monitor", .short = "2 subagents · 1 monitor" },
-        .{ .work = .{ .working_subagents = std.math.maxInt(usize), .monitors = std.math.maxInt(usize) }, .whole = "18446744073709551615 subagents working · 18446744073709551615 monitors", .short = "18446744073709551615 subagents · 18446744073709551615 monitors" },
     };
     for (cases) |case| {
         try std.testing.expectEqualStrings(case.whole, backgroundNote(case.work, .whole, &buf));
         try std.testing.expectEqualStrings(case.short, backgroundNote(case.work, .short, &buf));
+    }
+
+    // The largest counts still fit, whatever the width of `usize`.
+    const most = std.math.maxInt(usize);
+    var want_buf: [max_background_note_len]u8 = undefined;
+    const largest: render_input.BackgroundWork = .{ .working_subagents = most, .monitors = most };
+    try std.testing.expectEqualStrings(
+        try std.mem.print(&want_buf, "{d} subagents working · {d} monitors", .{ most, most }),
+        backgroundNote(largest, .whole, &buf),
+    );
+    try std.testing.expectEqualStrings(
+        try std.mem.print(&want_buf, "{d} subagents · {d} monitors", .{ most, most }),
+        backgroundNote(largest, .short, &buf),
+    );
+}
+
+test "alone on the right, the counts drop their verb before they cut a model name wider than the floor" {
+    var input = InputRuntime{};
+    defer input.deinit(std.testing.allocator);
+    var ctx = testRenderContext(&input);
+    // Eleven columns, wider than `min_hint_columns`.
+    ctx.model = "openai/gpt-6-astra";
+    ctx.agent_label = "main ↓";
+    ctx.background = .{ .working_subagents = 1, .monitors = 1 };
+    var left_buf: [256]u8 = undefined;
+    var right_buf: [256]u8 = undefined;
+
+    const whole = "1 subagent working · 1 monitor · main ↓";
+    const short = "1 subagent · 1 monitor · main ↓";
+    const cases = [_]struct { width: u16, left: []const u8, right: []const u8 }{
+        .{ .width = 57, .left = "ask · gpt-6-astra", .right = whole },
+        .{ .width = 51, .left = "gpt-6-astra", .right = whole },
+        // The whole counts would cut the model name, so they drop the verb.
+        .{ .width = 50, .left = "ask · gpt-6-astra", .right = short },
+        .{ .width = 43, .left = "gpt-6-astra", .right = short },
+        // Only the short form may cut the model name, down to the floor.
+        .{ .width = 42, .left = "gpt-6-ast…", .right = short },
+        .{ .width = 40, .left = "gpt-6-a…", .right = short },
+        .{ .width = 39, .left = "ask · gpt-6-astra", .right = "" },
+    };
+    for (cases) |case| {
+        var row = try composeHintRow(std.testing.allocator, false, ctx, .hidden, case.width);
+        defer row.deinit(std.testing.allocator);
+        try std.testing.expectEqualStrings(case.left, hintRowLeftText(row.items, &left_buf));
+        try std.testing.expectEqualStrings(case.right, hintRowRightText(row.items, &right_buf));
+    }
+}
+
+test "the whole counts never cut the model line, with effort and context, at any width" {
+    var input = InputRuntime{};
+    defer input.deinit(std.testing.allocator);
+    var left_buf: [512]u8 = undefined;
+    var right_buf: [256]u8 = undefined;
+    for ([_][]const u8{ "openai/gpt-5.1", "google/gemini-3.8-flash" }) |model| {
+        var ctx = testRenderContext(&input);
+        ctx.model = model;
+        ctx.effort = types.ReasoningEffort.literal("high");
+        ctx.model_supports_effort = true;
+        ctx.statusline = .{ .context_used = 602_000, .context_total = 1_000_000 };
+        ctx.agent_label = "main ↓";
+        ctx.background = .{ .working_subagents = 2, .monitors = 1 };
+        var shown_short = false;
+        for (0..220) |width| {
+            var row = try composeHintRow(std.testing.allocator, false, ctx, .hidden, @intCast(width));
+            defer row.deinit(std.testing.allocator);
+            const right = hintRowRightText(row.items, &right_buf);
+            const cut = std.mem.endsWith(u8, hintRowLeftText(row.items, &left_buf), "…");
+            if (std.mem.find(u8, right, "working") != null) try std.testing.expect(!cut);
+            if (std.mem.startsWith(u8, right, "2 subagents · ")) shown_short = true;
+        }
+        try std.testing.expect(shown_short);
     }
 }
 

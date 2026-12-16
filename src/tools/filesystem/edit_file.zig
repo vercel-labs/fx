@@ -22,6 +22,10 @@ pub const Input = struct {
     }
 };
 
+/// The fields edit_file takes, in the order its schema advertises them
+/// (`src/builtins/tools.zig` pins the two lists equal).
+pub const fields = [_][]const u8{ "path", "old_string", "new_string" };
+
 /// Decodes edit_file JSON into an owned Input released by ToolInput.deinit.
 pub fn decode(
     ctx: tool_dispatch.DispatchContext,
@@ -30,6 +34,8 @@ pub fn decode(
     var args: tool_args.ArgsDecoder = .{ .alloc = ctx.allocator, .scratch = ctx.scratch_allocator, .tool = "edit_file" };
     var parsed = args.parse(args_json) catch |err| return .{ .failure = try args.takeFailure(err) };
     defer parsed.deinit();
+    // Every wrong field is named at once, so one corrected call can pass.
+    args.checkFields(parsed.value.object, &fields, &fields) catch |err| return .{ .failure = try args.takeFailure(err) };
     const path = args.requiredString(parsed.value.object, "path") catch |err| return .{ .failure = try args.takeFailure(err) };
     const old = args.requiredString(parsed.value.object, "old_string") catch |err| return .{ .failure = try args.takeFailure(err) };
     const new = args.requiredString(parsed.value.object, "new_string") catch |err| return .{ .failure = try args.takeFailure(err) };
@@ -119,7 +125,8 @@ pub fn isIrreversible(_: tool_dispatch.ToolInput) bool {
 fn noopInputDeinit(_: *anyopaque, _: Allocator) void {}
 
 test "edit_file decode parses its arguments in the scratch allocator and leaves only the input in the turn" {
-    const arguments = "{\"path\":\"notes.txt\",\"old_string\":\"old\",\"new_string\":\"new\",\"pad\":[" ++ text_utils.repeat("1,", 16 * 1024) ++ "0]}";
+    // The null field's escaped name decodes to 8 KiB, which only the parse holds.
+    const arguments = "{\"path\":\"notes.txt\",\"old_string\":\"old\",\"new_string\":\"new\",\"" ++ text_utils.repeat("\\u0070", 8 * 1024) ++ "\":null}";
     var turn: testing_allocator.TurnArena = .init();
     defer turn.deinit();
     const input = switch (try decode(.{ .allocator = turn.allocator(), .scratch_allocator = std.testing.allocator }, arguments)) {
@@ -153,6 +160,38 @@ test "edit_file decodes invalid argument shapes as failures" {
             case.json,
         );
         switch (decoded) {
+            .failure => |reason| {
+                defer std.testing.allocator.free(reason);
+                try std.testing.expectEqualStrings(case.reason, reason);
+            },
+            .input => |input| {
+                input.deinit(std.testing.allocator);
+                return error.TestExpectedDecodeFailure;
+            },
+        }
+    }
+}
+
+test "FXC-4152: edit_file names every wrong field in one failure" {
+    const fields_note = "; its fields are path, old_string, new_string";
+    const cases = [_]struct { json: []const u8, reason: []const u8 }{
+        .{
+            .json = "{\"path\":\"a.txt\",\"old_text\":\"alpha\",\"new_text\":\"beta\"}",
+            .reason = "edit_file has no fields \"old_text\", \"new_text\"; requires string fields \"old_string\", \"new_string\"" ++ fields_note,
+        },
+        .{
+            .json = "{\"file\":\"a.txt\",\"old\":\"alpha\",\"new\":\"beta\"}",
+            .reason = "edit_file has no fields \"file\", \"old\", \"new\"; requires string fields \"path\", \"old_string\", \"new_string\"" ++ fields_note,
+        },
+        .{ .json = "{\"path\":\"a.txt\"}", .reason = "edit_file requires string fields \"old_string\", \"new_string\"" },
+        .{ .json = "{\"path\":1,\"old_string\":2,\"new_string\":\"b\"}", .reason = "edit_file fields \"path\", \"old_string\" must be strings" },
+        .{
+            .json = "{\"path\":\"a.txt\",\"old_string\":1,\"extra\":true}",
+            .reason = "edit_file has no field \"extra\"; requires string field \"new_string\"; field \"old_string\" must be a string" ++ fields_note,
+        },
+    };
+    for (cases) |case| {
+        switch (try decode(.{ .allocator = std.testing.allocator }, case.json)) {
             .failure => |reason| {
                 defer std.testing.allocator.free(reason);
                 try std.testing.expectEqualStrings(case.reason, reason);

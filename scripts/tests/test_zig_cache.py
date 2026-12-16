@@ -13,7 +13,7 @@ import pathlib
 import re
 import unittest
 
-from scripts.tests.workflow_text import TOP_LEVEL_KEY, header_line, workflow_files, workflow_jobs
+from scripts.tests.workflow_text import header_line, trigger_blocks, workflow_files, workflow_jobs
 
 SETUP_ZIG = "./.github/actions/setup-zig"
 SAVE_ZIG_CACHE = "./.github/actions/save-zig-cache"
@@ -47,13 +47,13 @@ def step_input(step: str, name: str) -> str | None:
 def runs_on_main(workflow: str) -> bool:
     """Whether main runs `workflow`: on a push, on a schedule, or after another
     workflow ends. GitHub runs a scheduled workflow and a workflow_run workflow
-    on the default branch, so their github.ref is main."""
-    block = header_line("", "on").search(workflow)
-    if block is None:
+    on the default branch, so their github.ref is main. The triggers are read
+    with trigger_blocks, so a trigger that YAML does not read as one, such as
+    `  push:#note`, raises instead of counting. A workflow with no on: line
+    does not run on main."""
+    if header_line("", "on").search(workflow) is None:
         return False
-    end = TOP_LEVEL_KEY.search(workflow, block.end())
-    triggers = workflow[block.end() : None if end is None else end.start()]
-    return re.search(r"(?m)^  (?:push|schedule|workflow_run):", triggers) is not None
+    return not {"push", "schedule", "workflow_run"}.isdisjoint(trigger_blocks(workflow))
 
 
 CALLED_WORKFLOW = re.compile(r"(?m)^    uses: \./\.github/workflows/([^\s@]+)(?:[ \t]+(?:#.*)?)?$")
@@ -170,14 +170,11 @@ MAIN_GUARD = "    if: github.ref == 'refs/heads/main'\n"
 def macos_fill_problems(workflow: str) -> list[str]:
     """Every way macos-zig-cache.yml, whose text is `workflow`, could run
     somewhere other than on main: a trigger other than schedule and
-    workflow_dispatch, and a job without the refs/heads/main guard."""
+    workflow_dispatch, and a job without the refs/heads/main guard. A trigger
+    that trigger_blocks cannot read, such as a quoted `  'push':`, raises."""
     found = []
-    block = header_line("", "on").search(workflow)
-    end = None if block is None else TOP_LEVEL_KEY.search(workflow, block.end())
-    triggers = [] if block is None else re.findall(
-        r"(?m)^  ([A-Za-z_]+):", workflow[block.end() : None if end is None else end.start()]
-    )
-    if sorted(triggers) != ["schedule", "workflow_dispatch"]:
+    triggers = sorted(trigger_blocks(workflow))
+    if triggers != ["schedule", "workflow_dispatch"]:
         found.append(f"{MACOS_FILL} starts on {triggers}, not only on schedule and workflow_dispatch")
     for job_name, job_text in workflow_jobs(workflow).items():
         steps = header_line("    ", "steps").search(job_text)
@@ -445,6 +442,20 @@ class ZigCacheTests(unittest.TestCase):
                 self.assertEqual(
                     [f"{MACOS_FILL}: unit runs without the refs/heads/main guard"], macos_fill_problems(changed)
                 )
+
+    def test_the_trigger_readers_read_only_whole_header_lines(self) -> None:
+        # The deep review of #6247: a `#` glued to `push:` read as a push,
+        # which YAML does not, so a save there counted as main's, and a quoted
+        # trigger dropped out of the macOS cache workflow's trigger list.
+        saver = "jobs:\n" + job(SETUP.format(key="ci-build") + SAVE, "build")
+        self.assertTrue(runs_on_main(f"on: # main\n  push: # every push\n    branches: [main]\n{saver}"))
+        with self.assertRaisesRegex(AssertionError, "no trigger header"):
+            runs_on_main(f"on:\n  pull_request:\n  push:#main\n{saver}")
+        on = "on:\n  schedule:\n    - cron: '0 3 * * *'\n  workflow_dispatch:\n"
+        job_text = f"{MAIN_GUARD}    runs-on: macos-15\n    steps:\n      - run: real\n"
+        self.assertEqual([], macos_fill_problems(f"{on.replace('on:', 'on: # c', 1)}jobs:\n  unit:\n{job_text}"))
+        with self.assertRaisesRegex(AssertionError, "no trigger header"):
+            macos_fill_problems(f"{on}  'pull_request':\njobs:\n  unit:\n{job_text}")
 
     def test_a_deeper_steps_line_does_not_hide_the_main_guard(self) -> None:
         # The deep review of #6030: a `steps:` line in an env block scalar

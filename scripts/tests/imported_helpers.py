@@ -7,71 +7,69 @@ uses it, as #6082 did for `scripts/zig_verbose.py` (FXC-4337). It lists each
 
 from __future__ import annotations
 
-import ast
 import fnmatch
 import pathlib
 import re
+
+from scripts.tests.job_files import files_job_steps_name, files_python_file_imports
+from scripts.tests.workflow_text import space_indent, top_level_span, trigger_blocks, workflow_jobs
 
 REPO = pathlib.Path(__file__).resolve().parents[2]
 WORKFLOWS = REPO / ".github" / "workflows"
 
 
-def _direct(path: pathlib.Path) -> set[pathlib.Path]:
-    """The `scripts` modules that `path` imports, as files."""
-    found = set()
-    for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"), filename=str(path))):
-        if isinstance(node, ast.ImportFrom) and node.module and node.level == 0:
-            names = [node.module] + [f"{node.module}.{alias.name}" for alias in node.names]
-        elif isinstance(node, ast.Import):
-            names = [alias.name for alias in node.names]
-        else:
-            continue
-        for name in names:
-            if name.split(".")[0] != "scripts":
-                continue
-            file = REPO.joinpath(*name.split(".")).with_suffix(".py")
-            if file.is_file():
-                found.add(file)
-    return found
-
-
 def imported_helpers(entry: str) -> set[str]:
     """Each `scripts/` file that `entry`, a path from the repository's root,
-    imports, directly or through another, as a path from the root. `entry`
-    itself is not in it."""
-    start = REPO / entry
-    seen: set[pathlib.Path] = set()
-    todo = [start]
+    imports, directly or through another, as a path from the root, with the
+    package files those imports load (`job_files.files_python_file_imports`).
+    `entry` itself is not in it."""
+    seen = {entry}
+    todo = [entry]
     while todo:
-        file = todo.pop()
-        if file in seen:
-            continue
-        seen.add(file)
-        todo.extend(_direct(file) - seen)
-    seen.discard(start)
-    return {file.relative_to(REPO).as_posix() for file in seen}
+        for helper in files_python_file_imports(REPO, todo.pop()):
+            if helper.startswith("scripts/") and helper not in seen:
+                seen.add(helper)
+                todo.append(helper)
+    seen.discard(entry)
+    return seen
 
 
 def pull_request_paths(workflow: str) -> list[str]:
-    """The `paths` of `workflow`'s `pull_request` trigger, in order."""
-    text = (WORKFLOWS / workflow).read_text(encoding="utf-8")
-    block = re.search(r"^  pull_request:\n    paths:\n((?:      - .*\n)+)", text, re.MULTILINE)
-    if block is None:
+    """The `paths` of `workflow`'s `pull_request` trigger, in order. The
+    trigger is read with trigger_blocks, and `paths:` must be its first line,
+    as before. A comment after a header or an entry, or on a line of its own,
+    is not part of the list; an entry line of another form, or a tab in a
+    line's indent, raises."""
+    trigger = trigger_blocks((WORKFLOWS / workflow).read_text(encoding="utf-8")).get("pull_request")
+    lines = [] if trigger is None else trigger.splitlines()
+    if not lines or re.fullmatch(r"    paths:(?:[ \t]+(?:#.*)?)?", lines[0]) is None:
         raise AssertionError(f"{workflow} has no pull_request paths")
-    return [line.removeprefix("      - ").strip('"') for line in block.group(1).splitlines()]
+    paths = []
+    for line in lines[1:]:
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        if space_indent(line) <= 4:
+            break
+        entry = re.fullmatch(r"      - ([^\s#]\S*)(?:[ \t]+#.*)?[ \t]*", line)
+        if entry is None:
+            raise AssertionError(f"{workflow} has a pull_request paths line that is no entry: {line!r}")
+        paths.append(entry.group(1).strip('"'))
+    if not paths:
+        raise AssertionError(f"{workflow} has no pull_request paths")
+    return paths
 
 
 def scripts_run_by(workflow: str) -> set[str]:
     """Each `scripts/` file that `workflow`'s jobs run, by its path (such as
     `scripts/smoke-binary.sh`) or as a module (such as `python3 -m
-    scripts.pgso.stale`), as a path from the root."""
+    scripts.pgso.stale`, with the package files it loads), as a path from the
+    root (`job_files.files_job_steps_name`)."""
     text = (WORKFLOWS / workflow).read_text(encoding="utf-8")
-    jobs = text[text.index("\njobs:\n") :]
-    found = set()
-    for line in jobs.splitlines():
-        names = re.findall(r"(?<![\w./-])(scripts/[\w./-]+)", line)
-        names += [module.replace(".", "/") + ".py" for module in re.findall(r"python3 -m (scripts(?:\.\w+)+)", line)]
-        found.update(name for name in names if (REPO / name).is_file())
+    # Raises unless jobs: is a whole header line, which may end in a comment.
+    top_level_span(text, "jobs")
+    found: set[str] = set()
+    for body in workflow_jobs(text).values():
+        found |= {path for path in files_job_steps_name(REPO, body) if path.startswith("scripts/")}
     return found
 
 

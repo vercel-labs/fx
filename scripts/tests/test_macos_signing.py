@@ -20,7 +20,6 @@ from scripts.tests.workflow_text import (
     step_end,
     step_index,
     step_start,
-    top_level_block,
     trigger_blocks,
     workflow_job,
     workflow_job_span,
@@ -69,15 +68,17 @@ def insert_after_libfx_publish_step(workflow: str, step: str) -> str:
 
 def publish_env_moved_to_trailing_step(workflow: str) -> str:
     """`workflow` with the npm publish step's `env:` block, from its whole line
-    at the step key indent to the next line at that indent or less, moved
+    at the step key indent, which may end in whitespace or a comment after
+    whitespace, to the next line at that indent or less that is not a
+    comment, moved
     into a new unnamed step after it, as a test's broken workflow. A step with
     no such line of its own, such as one with only a deeper copy, raises."""
     body_start = step_index(workflow, LIBFX_PUBLISH_STEP_NAME) + len(LIBFX_PUBLISH_STEP_NAME)
     stop = step_end(workflow, body_start)
-    header = re.compile(r"(?m)^        env:(?:[ \t]+#.*)?\n").search(workflow, body_start, stop)
+    header = re.compile(r"(?m)^        env:(?:[ \t]+(?:#.*)?)?\n").search(workflow, body_start, stop)
     if header is None:
         raise ValueError("the publish step has no env: line")
-    after = re.compile(r"(?m)^ {0,8}[^ \n]").search(workflow, header.end(), stop)
+    after = re.compile(r"(?m)^ {0,8}[^ #\n]").search(workflow, header.end(), stop)
     env_end = stop if after is None else after.start()
     without_env = workflow[: header.start()] + workflow[env_end:]
     return insert_after_libfx_publish_step(without_env, "      - run: echo done\n" + workflow[header.start() : env_end])
@@ -896,6 +897,22 @@ class MacosSigningWorkflowTests(unittest.TestCase):
             [line for line in publish_env_moved_to_trailing_step(reordered).splitlines() if line.strip()],
         )
 
+    def test_moving_the_publish_env_keeps_its_comments_and_trailing_spaces(self) -> None:
+        # The deep review of #6193: a comment at the step key indent inside
+        # env: ended the block, so only the env: line moved, and `env:  `
+        # with trailing spaces was no env: line.
+        workflow = PUBLISH_LIBFX_WORKFLOW_PATH.read_text(encoding="utf-8")
+        step = workflow_step(workflow, LIBFX_PUBLISH_STEP_NAME)
+        for header in ("        env:\n        # note\n", "        env:  \n", "        env:\t# note\n"):
+            with self.subTest(header=header):
+                broken = workflow.replace(step, step.replace("        env:\n", header, 1), 1)
+                moved = publish_env_moved_to_trailing_step(broken)
+                trailing = moved[moved.index("      - run: echo done\n") :]
+                self.assertTrue(trailing.startswith(f"      - run: echo done\n{header}"))
+                for line in ("          NPM_TAG: ${{ needs.metadata.outputs.npm_tag }}\n", "          CHANNEL: ${{ needs.metadata.outputs.channel }}\n"):
+                    self.assertIn(line, trailing)
+                    self.assertNotIn(line, workflow_step(moved, LIBFX_PUBLISH_STEP_NAME))
+
     def test_moving_the_publish_env_needs_the_steps_own_env_line(self) -> None:
         # The gate of #6193: the move read the first `        env:` text after
         # the step's name, a deeper copy too, so it cut a step with no env:
@@ -1109,9 +1126,9 @@ class LinuxReleaseWorkflowTests(unittest.TestCase):
                 self.assertIn("evidence-retention-days: 90", caller)
                 assert_pgso_caller_passes_only_google_client_secret(self, caller)
                 workflow = workflow_path.read_text(encoding="utf-8")
-                triggers = top_level_block(workflow, "on")
-                self.assertIn("  workflow_call:\n", triggers)
-                self.assertIn("value: ${{ jobs.aggregate.outputs.artifact-id }}", triggers)
+                triggers = trigger_blocks(workflow)
+                self.assertIn("workflow_call", triggers)
+                self.assertIn("value: ${{ jobs.aggregate.outputs.artifact-id }}", triggers["workflow_call"])
                 self.assertIn("artifact-id: ${{ steps.upload.outputs.artifact-id }}", workflow)
                 self.assertIn(
                     "retention-days: ${{ inputs.evidence-retention-days || 14 }}", workflow

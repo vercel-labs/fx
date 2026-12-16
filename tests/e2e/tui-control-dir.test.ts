@@ -206,6 +206,18 @@ async function waitForWaitJson(
   });
 }
 
+/// Each user message's text in a model request, without the runtime context
+/// updates fx adds to its end.
+function userTexts(body: string): string[] {
+  const request = JSON.parse(body) as { prompt?: Array<{ role?: string; content?: unknown }> };
+  const withoutUpdates = (text: string) => text.replace(/\s*<fx-context-update>[\s\S]*?<\/fx-context-update>/g, "");
+  return (request.prompt ?? []).filter((message) => message.role === "user").map((message) => {
+    if (typeof message.content === "string") return withoutUpdates(message.content);
+    if (!Array.isArray(message.content)) return "";
+    return withoutUpdates(message.content.map((part: any) => (typeof part?.text === "string" ? part.text : "")).join(""));
+  });
+}
+
 /// fx acks a refused command before it moves the file to rejected/.
 async function waitForRejected(dir: string, id: string) {
   await waitFor(`${id} kept in rejected/`, () => (existsSync(join(dir, "rejected", `${id}.json`)) ? true : null));
@@ -236,8 +248,12 @@ describe.skipIf(SKIP)("tui: --control-dir external control channel", () => {
   let active: TmuxSession | null = null;
   let gateway: ReturnType<typeof startDynamicFakeGateway> | null = null;
   let root: string | null = null;
+  // Lets a gateway reply that a test holds go, so the gateway can stop.
+  let releaseGates: (() => void) | null = null;
 
   afterEach(async () => {
+    releaseGates?.();
+    releaseGates = null;
     if (active) {
       await active.kill();
       active = null;
@@ -385,6 +401,141 @@ describe.skipIf(SKIP)("tui: --control-dir external control channel", () => {
   );
 
   test(
+    "while a subagent's screen is shown, main's answer and cancel from the inbox go to main's transcript, and main's cancel line settles there",
+    async () => {
+      // #6350's deep review: the inbox's commands ran on whichever transcript
+      // the screen held, so main's lines landed on the subagent's screen and
+      // main's "Cancelling…" line was pinned there with nothing to settle it.
+      root = mkdtempSync(join(tmpdir(), "fx-control-dir-hidden-"));
+      const home = join(root, "home");
+      const workspace = join(root, "ws");
+      const controlRoot = join(root, "control");
+      const stderrPath = join(root, "stderr.log");
+      mkdirSync(join(home, ".fx"), { recursive: true });
+      writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ sandbox: "none" }));
+      mkdirSync(workspace, { recursive: true });
+      writeFileSync(stderrPath, "");
+      const ctrl = new Controller(root, "hidden");
+
+      const isMain = (body: string) => userTexts(body).some((text) => text.includes("HIDDEN_MAIN_USER"));
+      const ask = (id: string, question: string) =>
+        fakeGatewayToolCall(id, "ask_user_question", {
+          questions: [{ question, options: [{ label: "HIDDEN_PICKED", description: "Pick this" }, { label: "Other", description: "Not this" }] }],
+        });
+      // Each question waits in the gateway until the test shows the worker,
+      // so main asks it while hidden. A prompt for a hidden agent waits to
+      // start until it is on screen, so each turn starts on main's screen.
+      const gate = () => {
+        let release = () => {};
+        const promise = new Promise<void>((resolve) => { release = resolve; });
+        return { promise, release };
+      };
+      const answerGate = gate();
+      const cancelGate = gate();
+      releaseGates = () => { answerGate.release(); cancelGate.release(); };
+      let mainCalls = 0;
+      gateway = startDynamicFakeGateway(async (body) => {
+        if (!isMain(body)) return fakeGatewayFinalText("HIDDEN_WORKER_DONE");
+        mainCalls += 1;
+        const latest = userTexts(body).at(-1) ?? "";
+        if (body.includes("HIDDEN_PICKED") && latest.includes("HIDDEN_ASK_ANSWER")) return fakeGatewayFinalText("HIDDEN_ANSWERED_OK");
+        if (latest.includes("HIDDEN_ASK_ANSWER")) {
+          await answerGate.promise;
+          return ask("hidden_ask_a", "Which path?");
+        }
+        if (latest.includes("HIDDEN_ASK_CANCEL")) {
+          await cancelGate.promise;
+          return ask("hidden_ask_c", "Cancel this one?");
+        }
+        if (mainCalls === 1) {
+          return fakeGatewayToolCall("hidden_sub", "subagent", {
+            request: { action: "message", agent: "worker", message: "HIDDEN_WORKER_TASK say done" },
+          });
+        }
+        return fakeGatewayFinalText("HIDDEN_MAIN_IDLE");
+      });
+
+      active = await TmuxSession.create({
+        cmd: ctrl.command(FX_BIN, "", controlRoot),
+        cwd: workspace,
+        env: { ...gatewayEnv(home, gateway), FX_PERMISSION_MODE: "auto" },
+        stderrPath,
+        width: 120,
+        height: 40,
+      });
+      await active.waitForComposer(TIMEOUT);
+      const { sessionId, dir } = await waitForSessionControlDir(controlRoot);
+
+      dropCommand(ctrl, sessionId, dir, "cmd-start", { op: "send_prompt", text: "HIDDEN_MAIN_USER start the worker" });
+      expect((await waitForAck(ctrl, sessionId, dir, "cmd-start")).status).toBe("applied");
+      await active.waitForPane((pane) => pane.includes("worker finished") && pane.includes("HIDDEN_MAIN_IDLE"), TIMEOUT);
+      await active.waitForComposer(TIMEOUT);
+
+      const workerScreen = (pane: string) => / {2,}worker \u00b7 /.test(pane) && pane.includes("HIDDEN_WORKER_DONE");
+      // Down opens the agent list on the row of the agent on screen; main's
+      // row is first and the worker's second.
+      const show = async (agent: "main" | "worker") => {
+        await active!.sendKeys("Down");
+        await active!.waitForText("enter switch", 10_000);
+        await active!.sendKeys(agent === "main" ? "Up" : "Down");
+        await active!.sendKeys("Enter");
+        if (agent === "worker") await active!.waitForPane(workerScreen, 15_000);
+        else await active!.waitForPane((pane) => !/ {2,}worker \u00b7 /.test(pane) && !pane.includes("enter switch"), 15_000);
+      };
+
+      // Main's turn starts on its own screen, and its question comes while
+      // the worker is on screen; the inbox answers it.
+      dropCommand(ctrl, sessionId, dir, "cmd-ask-a", { op: "send_prompt", text: "HIDDEN_ASK_ANSWER now" });
+      expect((await waitForAck(ctrl, sessionId, dir, "cmd-ask-a")).status).toBe("applied");
+      await active.waitForText("HIDDEN_ASK_ANSWER now", TIMEOUT);
+      await show("worker");
+      answerGate.release();
+      const askA = await waitForWaitJson(ctrl, sessionId, dir, (wait) => wait.questions?.[0]?.question === "Which path?");
+      dropCommand(ctrl, sessionId, dir, "cmd-answer-a", { op: "answer_question", wait_id: askA.wait_id, answers: ["HIDDEN_PICKED"] });
+      expect((await waitForAck(ctrl, sessionId, dir, "cmd-answer-a")).status).toBe("applied");
+      await waitFor("main's answered turn", () =>
+        gateway!.requests.some((request) => isMain(request.body) && request.body.includes("HIDDEN_PICKED")) ? true : null);
+
+      // A second question for main, which the inbox cancels.
+      await show("main");
+      await active.waitForReplyAndTurnEnd("HIDDEN_ANSWERED_OK", TIMEOUT);
+      dropCommand(ctrl, sessionId, dir, "cmd-ask-c", { op: "send_prompt", text: "HIDDEN_ASK_CANCEL now" });
+      expect((await waitForAck(ctrl, sessionId, dir, "cmd-ask-c")).status).toBe("applied");
+      await active.waitForText("HIDDEN_ASK_CANCEL now", TIMEOUT);
+      await show("worker");
+      cancelGate.release();
+      const askC = await waitForWaitJson(ctrl, sessionId, dir, (wait) => wait.questions?.[0]?.question === "Cancel this one?");
+      dropCommand(ctrl, sessionId, dir, "cmd-cancel-c", { op: "answer_question", wait_id: askC.wait_id, cancel: true });
+      expect((await waitForAck(ctrl, sessionId, dir, "cmd-cancel-c")).status).toBe("applied");
+      await waitFor("wait.json removed", () => (!existsSync(join(dir, "wait.json")) ? true : null));
+
+      // Back on main: the answer and the cancel are there, and the cancel
+      // says "Cancelled".
+      await show("main");
+      const main = await active.waitForPane((pane) =>
+        pane.includes("HIDDEN_PICKED") &&
+        pane.includes("HIDDEN_ANSWERED_OK") &&
+        pane.includes("HIDDEN_ASK_CANCEL now") &&
+        pane.includes("Cancelled") &&
+        !pane.includes("Cancelling"), 15_000);
+      expect(main).toContain("HIDDEN_ASK_ANSWER now");
+
+      // The worker's screen shows none of main's lines.
+      await show("worker");
+      const worker = await active.capturePane();
+      for (const line of ["HIDDEN_ASK_ANSWER", "HIDDEN_PICKED", "HIDDEN_ANSWERED_OK", "HIDDEN_ASK_CANCEL", "Cancelling", "Cancelled"]) {
+        expect(worker).not.toContain(line);
+      }
+
+      dropCommand(ctrl, sessionId, dir, "cmd-quit", { op: "quit", mode: "when_rest_or_waiting" });
+      expect((await waitForAck(ctrl, sessionId, dir, "cmd-quit")).status).toBe("applied");
+      expect(await active.waitForSessionEnd(TIMEOUT)).toBe(true);
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+    },
+    TIMEOUT * 3,
+  );
+
+  test(
     "a relative --control-dir shows an approval in a signed wait.json that the controller can verify, and a signed deny answers it",
     async () => {
       root = mkdtempSync(join(tmpdir(), "fx-control-dir-a-"));
@@ -464,6 +615,77 @@ describe.skipIf(SKIP)("tui: --control-dir external control channel", () => {
       expect(deniedSeen).toBe(true);
       await waitFor("wait.json removed", () => (!existsSync(join(dir, "wait.json")) ? true : null));
 
+      dropCommand(ctrl, sessionId, dir, "cmd-quit", { op: "quit", mode: "when_rest_or_waiting" });
+      expect((await waitForAck(ctrl, sessionId, dir, "cmd-quit")).status).toBe("applied");
+      expect(await active.waitForSessionEnd(TIMEOUT)).toBe(true);
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+    },
+    TIMEOUT * 2,
+  );
+
+  test(
+    "a signed allow grants a command approval the pane is too narrow to show, and an allow for another wait is refused",
+    async () => {
+      // The signed wait proves what the controller saw; the terminal's own
+      // screen proves nothing about a remote person, so a narrow pane that
+      // cannot show the command does not hold a control answer (FXC-4491).
+      root = mkdtempSync(join(tmpdir(), "fx-control-dir-narrow-"));
+      const home = join(root, "home");
+      const workspace = join(root, "ws");
+      const controlRoot = join(workspace, "control-narrow");
+      const stderrPath = join(root, "stderr.log");
+      mkdirSync(home, { recursive: true });
+      mkdirSync(workspace, { recursive: true });
+      writeFileSync(stderrPath, "");
+      const ctrl = new Controller(root, "narrow");
+      const marker = join(workspace, "control-narrow-marker");
+
+      gateway = startDynamicFakeGateway(async (body) => {
+        if (body.includes("CONTROL_NARROW_RAN")) return fakeGatewayFinalText("CONTROL_NARROW_GRANTED_OK");
+        if (body.includes("Run the narrow command now")) {
+          return fakeGatewayToolCall("ctrl_narrow_1", "shell", { action: "run", command: "touch control-narrow-marker && echo CONTROL_NARROW_RAN" });
+        }
+        return fakeGatewayFinalText("UNEXPECTED");
+      });
+
+      active = await TmuxSession.create({
+        cmd: ctrl.command(FX_BIN, "--ask", "control-narrow"),
+        cwd: workspace,
+        env: gatewayEnv(home, gateway),
+        stderrPath,
+        width: 100,
+        height: 32,
+      });
+      await active.waitForComposer(TIMEOUT);
+
+      const { sessionId, dir } = await waitForSessionControlDir(controlRoot);
+      dropCommand(ctrl, sessionId, dir, "cmd-run", { op: "send_prompt", text: "Run the narrow command now" });
+      expect((await waitForAck(ctrl, sessionId, dir, "cmd-run")).status).toBe("applied");
+      const waitState = await waitForWaitJson(ctrl, sessionId, dir);
+      expect(waitState.kind).toBe("approval");
+
+      await active.resizeWindow(30, 5, 0);
+      await active.waitForText("Widen to see the command", TIMEOUT);
+
+      // An allow for another wait is refused, and nothing runs.
+      dropCommand(ctrl, sessionId, dir, "cmd-allow-other-wait", {
+        op: "answer_approval",
+        wait_id: "not-the-shown-wait",
+        request_id: waitState.request_id,
+        decision: "allow_once",
+      });
+      const otherAck = await waitForAck(ctrl, sessionId, dir, "cmd-allow-other-wait");
+      expect(otherAck.status).toBe("rejected");
+      expect(otherAck.reason).toBe("wrong_wait_id");
+      expect(existsSync(marker)).toBe(false);
+      expect(existsSync(join(dir, "wait.json"))).toBe(true);
+
+      dropCommand(ctrl, sessionId, dir, "cmd-allow", { op: "answer_approval", wait_id: waitState.wait_id, request_id: waitState.request_id, decision: "allow_once" });
+      expect((await waitForAck(ctrl, sessionId, dir, "cmd-allow")).status).toBe("applied");
+      await waitFor("the granted command ran", () => (existsSync(marker) ? true : null));
+
+      await active.resizeWindow(100, 32, 0);
+      await active.waitForReplyAndTurnEnd("CONTROL_NARROW_GRANTED_OK", TIMEOUT);
       dropCommand(ctrl, sessionId, dir, "cmd-quit", { op: "quit", mode: "when_rest_or_waiting" });
       expect((await waitForAck(ctrl, sessionId, dir, "cmd-quit")).status).toBe("applied");
       expect(await active.waitForSessionEnd(TIMEOUT)).toBe(true);

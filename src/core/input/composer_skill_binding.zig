@@ -110,7 +110,7 @@ test "composer skill binding owns canonical mutation and transient cleanup" {
         "rev".len,
         "review",
         "/tmp/review/SKILL.md",
-        .workspace_codex,
+        .workspace_agents,
     );
 
     try std.testing.expectEqualStrings("$review next", fixture.edit.input.items);
@@ -122,7 +122,7 @@ test "composer skill binding owns canonical mutation and transient cleanup" {
     try std.testing.expectEqual(@as(usize, "$review".len), token.raw_end);
     try std.testing.expectEqualStrings("review", token.name);
     try std.testing.expectEqualStrings("/tmp/review/SKILL.md", token.path);
-    try std.testing.expectEqual(skill_contract.SkillSource.workspace_codex, token.display_source.?);
+    try std.testing.expectEqual(skill_contract.SkillSource.workspace_agents, token.display_source.?);
     try std.testing.expect(token.owns_trailing_separator);
     try std.testing.expect(fixture.entities.pending_auto_separator != null);
     try std.testing.expect(fixture.history.peekUndo() == null);

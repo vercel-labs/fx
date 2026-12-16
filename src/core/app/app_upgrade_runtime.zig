@@ -385,7 +385,9 @@ pub fn Runtime(comptime App: type) type {
         fn draftNotice(app: *App, agent: *AppAgent) ?[]const u8 {
             const other_screen_draft_notice = "submit or clear the prompt on another screen before updating";
             if (comptime @hasField(App, "input_runtime")) {
-                if (app.input_runtime.paste.active()) return "finish the paste before updating";
+                // A stalled paste's late rest still comes: the new fx would
+                // read it as keys.
+                if (app.input_runtime.paste.active() or app.input_runtime.late_paste.active()) return "finish the paste before updating";
                 if (app.input_runtime.composerHoldsInput()) return "submit or clear the current prompt before updating";
             }
             if (comptime agents.hasAgentField(App, "pending_images")) {
@@ -636,7 +638,7 @@ pub fn Runtime(comptime App: type) type {
             }
             if (draftNotice(app, agent)) |notice| return notice;
             if (comptime @hasField(App, "terminal_input_runtime")) {
-                if (app.terminal_input_runtime.hasPendingTerminalAction()) return "finish the key sequence before updating";
+                if (app.terminal_input_runtime.hasPendingTerminalInput()) return "finish the key sequence before updating";
             }
             return null;
         }
@@ -853,7 +855,10 @@ const TestWorker = struct {
 };
 
 const TestTerminalInputRuntime = struct {
+    /// The escape decoder holds an unfinished sequence.
     terminal_action_pending: bool = false,
+    /// The theme monitor or the cursor probe holds bytes as a possible
+    /// terminal reply.
     input_pending: bool = false,
     inner: ui_input_runtime.Runtime = .{},
 
@@ -861,12 +866,9 @@ const TestTerminalInputRuntime = struct {
         self.inner.deinit(alloc);
     }
 
-    fn hasPendingTerminalAction(self: *const TestTerminalInputRuntime) bool {
-        return self.terminal_action_pending;
-    }
-
+    /// As `input.Runtime.hasPendingTerminalInput`, every holder's bytes.
     fn hasPendingTerminalInput(self: *const TestTerminalInputRuntime) bool {
-        return self.input_pending;
+        return self.terminal_action_pending or self.input_pending;
     }
 
     pub fn hasDeferredSessionInput(self: *const TestTerminalInputRuntime) bool {
@@ -1481,6 +1483,24 @@ test "app_upgrade_runtime waits for a draft to be sent or cleared before the res
     try std.testing.expect(!app.should_exit);
 
     app.input_runtime.edit_state.input.clearRetainingCapacity();
+    Runtime(TestApp).collectUpgradeFacts(&app);
+    try std.testing.expect(app.should_exit);
+}
+
+test "app_upgrade_runtime waits while a stalled paste's late rest is dropped, so the new fx reads none of it as keys" {
+    var app = TestApp{ .alloc = std.testing.allocator };
+    defer app.deinit();
+    app.upgrader.state = .ready;
+    app.input_runtime.late_paste.begin(.composer, 0);
+    var deps_state = TestDepsState{};
+
+    const outcome = try Runtime(TestApp).applyReadyUpgradeWithDeps(&app, (&app).agent(), deps_state.deps());
+    try std.testing.expectEqual(ApplyOutcome.waiting, outcome);
+    try std.testing.expectEqual(auto_upgrade.RestartWait.when_idle, app.upgrader.restart);
+    Runtime(TestApp).collectUpgradeFacts(&app);
+    try std.testing.expect(!app.should_exit);
+
+    _ = app.input_runtime.late_paste.end(.late_end_marker);
     Runtime(TestApp).collectUpgradeFacts(&app);
     try std.testing.expect(app.should_exit);
 }
@@ -2227,6 +2247,21 @@ test "app_upgrade_runtime auto-restart holds while a terminal key sequence is pe
     try expectAutoRestartHeldUntilCleared(&app, struct {
         fn clear(target: *TestApp) void {
             target.terminal_input_runtime.terminal_action_pending = false;
+        }
+    }.clear);
+}
+
+test "app_upgrade_runtime auto-restart holds while the theme monitor or the cursor probe holds a key's bytes" {
+    var app = TestApp{ .alloc = std.testing.allocator };
+    defer app.deinit();
+    app.upgrader.state = .ready;
+    // A lone Esc they hold as the start of a terminal reply, with nothing
+    // in the escape decoder.
+    app.terminal_input_runtime.input_pending = true;
+
+    try expectAutoRestartHeldUntilCleared(&app, struct {
+        fn clear(target: *TestApp) void {
+            target.terminal_input_runtime.input_pending = false;
         }
     }.clear);
 }

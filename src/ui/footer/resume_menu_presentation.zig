@@ -27,7 +27,16 @@ const path_rows: u16 = 0;
 const item_gap_rows: u16 = 0;
 
 const compact_retry_text = " · retry";
+const compact_busy_text = " · busy, f fork";
 const compact_question_text = " · restart there?";
+
+/// The keys the busy row takes, widest first: the row of a session another
+/// fx has open.
+pub const busy_row_hint_variants = [_][]const u8{
+    "enter retry     f fork     esc back",
+    "enter retry  f fork  esc back",
+    "enter f esc",
+};
 
 /// The keys the folder question takes, widest first (D112).
 pub const folder_question_hint_variants = [_][]const u8{
@@ -263,11 +272,17 @@ pub fn composeSessionMenuRow(
             projection.now_ms,
             columns,
             width,
-            if (projection.folder_question != null) compact_question_text else compact_retry_text,
+            compactFeedbackText(projection),
         );
     }
     const opening: ?OpeningMark = if (projection.isOpening(summary.*)) .{ .marker_phase = projection.marker_phase } else null;
     return composeTitleRowOpening(alloc, summary.*, display_index == layout.selected, projection.now_ms, columns, width, opening);
+}
+
+fn compactFeedbackText(projection: SessionMenuProjection) []const u8 {
+    if (projection.folder_question != null) return compact_question_text;
+    if (projection.selection_failure == .open_elsewhere) return compact_busy_text;
+    return compact_retry_text;
 }
 
 /// A row whose session opens: its right cluster says so, after fx's
@@ -706,7 +721,7 @@ test "resume menu explains retryable selected session contention" {
     }{
         .{
             .failure = .open_elsewhere,
-            .message = "This session is open in another fx. Close it there, then press enter to retry.",
+            .message = "This session is open in another fx. Fork it, or close it there and retry.",
         },
         .{
             .failure = .being_updated,
@@ -730,6 +745,28 @@ test "resume menu explains retryable selected session contention" {
         try std.testing.expect(std.mem.find(u8, row.items, case.message) != null);
         try std.testing.expect(std.mem.find(u8, row.items, "SessionCommitBoundaryUnavailable") == null);
     }
+}
+
+test "resume menu's compact busy row names the fork key" {
+    const alloc = std.testing.allocator;
+    const summaries = [_]session_store.SessionSummary{.{
+        .id = @constCast("one"),
+        .title = @constCast("Selected session"),
+        .created_at_ms = 1,
+        .updated_at_ms = 1,
+        .conversation_language = .literal("en"),
+        .history_len = 1,
+    }};
+    const projection: SessionMenuProjection = .{
+        .active = true,
+        .load_state = .ready,
+        .summaries = &summaries,
+        .selection_failure = .open_elsewhere,
+    };
+    var row = try composeSessionMenuRow(alloc, projection, 1, 100, 2);
+    defer row.deinit(alloc);
+    try std.testing.expect(std.mem.find(u8, row.items, "Selected session") != null);
+    try std.testing.expect(std.mem.find(u8, row.items, "busy, f fork") != null);
 }
 
 test "resume menu keeps selected title and retry feedback in compact layouts" {

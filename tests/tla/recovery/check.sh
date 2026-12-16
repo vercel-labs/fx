@@ -28,6 +28,12 @@
 #                       host that can ask too                              NeverGivesUp
 #   updates-return      a send after a wait carries the refused effort
 #                       updates again                                      DropsUpdatesOnce
+#   not-sent-ends       a send fx itself could not make ends the turn
+#                       on a host that can ask                             NeverGivesUp
+#   not-sent-relaunch-asks  a relaunch asks again instead of sending such
+#                       a request once                                     NotSentResendsOnRelaunch
+#   pick-dropped        a model picked during a sign-in wait's resend
+#                       changes nothing when that resend fails             PickAnswersPoll
 #
 # RecoveryTimed.tla adds a discrete clock. recovery-timed.cfg must pass, and
 # each of its mutations plants one defect:
@@ -71,6 +77,8 @@
 #                       failed, with no mark synced                        ShownCancelKept
 #   tools-run-unsaved   a failed save of the tool calls still runs them    ToolsRunSaved
 #   tools-run-unsaved-later  the same, only on a step after one that ran  ToolsRunSaved
+#   quit-cancels-wait   a quit cancels a request that waits to be sent
+#                       again, as fx did before                            QuitKeepsWait
 #                       tools
 #
 # RestartWait.tla models one process's main loop against the workers it
@@ -247,6 +255,9 @@ Recovery recovery-mutation-budget-never-ends temporal
 Recovery recovery-mutation-schedule-never-ends ScheduleEnds
 Recovery recovery-mutation-schedule-on-uncapped NeverGivesUp
 Recovery recovery-mutation-updates-return DropsUpdatesOnce
+Recovery recovery-mutation-not-sent-ends NeverGivesUp
+Recovery recovery-mutation-not-sent-relaunch-asks NotSentResendsOnRelaunch
+Recovery recovery-mutation-pick-dropped PickAnswersPoll
 RecoveryTimed recovery-timed -
 RecoveryTimed recovery-mutation-unbounded-wait WaitBounded
 RecoveryTimed recovery-mutation-frozen-countdown StatusFresh
@@ -278,6 +289,7 @@ Resume resume-mutation-rerun-death-uncounted CrashLoopStops
 Resume resume-mutation-fail-open NoFalseCrash -workers 1
 Resume resume-mutation-tools-run-unsaved ToolsRunSaved
 Resume resume-mutation-tools-run-unsaved-later ToolsRunSaved
+Resume resume-mutation-quit-cancels-wait QuitKeepsWait
 Resume resume-cancel-today CloseKeepsCancel
 Resume resume-mutation-close-ignores-cancel CloseKeepsCancel
 Resume resume-mutation-shows-cancelled-at-esc ShownCancelKept

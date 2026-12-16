@@ -637,12 +637,317 @@ describe("fx mod add on a live terminal", () => {
       mkdirSync(dir, { recursive: true });
       const session = await PtySession.launch({ bin: FX_BIN, args: ["mod", "add", folder], env: definedEnv(f.env), cwd: f.workspace, dir });
       try {
-        // The answer waits in the terminal's input until fx reads the question.
+        // Only an answer typed after the question shows decides.
+        expect(await waitForInstallQuestion(session)).toBe(true);
         session.write(`${answer}\r`);
         const exit = await session.waitForExit(45_000);
         expect(exit?.code).toBe(code);
-        expect(session.stderr()).toContain("Install glm? [y/N]");
         expect(isModLink(f, "glm")).toBe(installed);
+      } finally {
+        await session.dispose();
+      }
+    } finally {
+      f.close();
+    }
+  }, 60_000);
+
+  /// Waits until the install question is on the terminal: stderr holds it,
+  /// and stdout, the terminal here, has bracketed paste mode on.
+  async function waitForInstallQuestion(session: PtySession): Promise<boolean> {
+    return session.waitForOutput((output) => output.includes("\x1b[?2004h") && session.stderr().includes("Install glm? [y/N]"), 30_000);
+  }
+
+  /// A paste's end marker may be forged, so fx reads the line after it to
+  /// its end before it gives the terminal back (vercel-labs/fx/250): waits
+  /// until fx says so, then presses Enter.
+  async function pressEnterAtLineWait(session: PtySession) {
+    expect(await session.waitForOutput((output) => output.includes("Waiting for the end of a line before fx exits. Press Enter to go on."), 30_000)).toBe(true);
+    session.write("\r");
+  }
+
+  // Input that waits before the question is no answer: a typed y, or the
+  // start of a paste that began before paste mode was on and so has no
+  // markers, whose late y would otherwise count (vercel-labs/fx#6281
+  // review F1, vercel-labs/fx/201).
+  test.each([
+    ["a y typed before it shows", "y\r"],
+    ["an unmarked paste's start before it shows, then a y after", "nope"],
+  ])("%s installs nothing, and the question says why", async (_what, before) => {
+    const f = fixture(() => completion("glm-model", "unused"));
+    try {
+      const folder = makeModFolder(f, "glm", glmManifest("http://127.0.0.1:1/v1", null));
+      const dir = join(f.home, "live");
+      mkdirSync(dir, { recursive: true });
+      // fx starts only once the test made the go file, so the bytes are in
+      // the terminal's input before fx runs.
+      const go = join(dir, "go");
+      const session = await PtySession.launch({
+        bin: "/bin/sh",
+        args: ["-c", 'while [ ! -e "$0" ]; do /bin/sleep 0.01; done; exec "$1" mod add "$2"', go, FX_BIN, folder],
+        env: definedEnv(f.env),
+        cwd: f.workspace,
+        dir,
+      });
+      try {
+        session.write(before);
+        // The terminal's echo shows it holds the bytes.
+        expect(await session.waitForOutput((output) => output.includes(before.replace("\r", "\r\n")), 10_000)).toBe(true);
+        writeFileSync(go, "");
+        expect(await waitForInstallQuestion(session)).toBe(true);
+        // The paste's late y, or the person's, after the question shows.
+        if (before === "nope") session.write("y\r");
+        const exit = await session.waitForExit(45_000);
+        expect(exit?.code).toBe(1);
+        expect(isModLink(f, "glm")).toBe(false);
+        expect(session.stderr()).toContain("Input came before the question showed, so this counts as no.");
+      } finally {
+        await session.dispose();
+      }
+    } finally {
+      f.close();
+    }
+  }, 60_000);
+
+  // An unmarked paste's start waits before the question, and its next line
+  // comes after it shows: the question answers no, reads the rest of that
+  // line first, and leaves nothing for the shell to run (vercel-labs/fx/206).
+  test("an unmarked paste's next line after the question is read with it, so nothing of it reaches the shell", async () => {
+    const f = fixture(() => completion("glm-model", "unused"));
+    try {
+      const folder = makeModFolder(f, "glm", glmManifest("http://127.0.0.1:1/v1", null));
+      const dir = join(f.home, "live");
+      mkdirSync(dir, { recursive: true });
+      const go = join(dir, "go");
+      // After fx ends, the shell reads what fx left in the terminal's input,
+      // as its next command would, and prints it as hex.
+      const left = 'old=$(stty -g); stty -icanon -echo min 0 time 5; left=$(dd bs=256 count=1 2>/dev/null | od -An -tx1 | tr -d " \\n"); stty "$old"';
+      const script = `PATH=/usr/bin:/bin; while [ ! -e "$0" ]; do sleep 0.01; done; "$1" mod add "$2"; status=$?; ${left}; printf '\\n__LEFT_[%s]__ __STATUS_[%s]__\\n' "$left" "$status"`;
+      const session = await PtySession.launch({ bin: "/bin/sh", args: ["-c", script, go, FX_BIN, folder], env: definedEnv(f.env), cwd: f.workspace, dir });
+      try {
+        session.write("nope");
+        expect(await session.waitForOutput((output) => output.includes("nope"), 10_000)).toBe(true);
+        writeFileSync(go, "");
+        expect(await waitForInstallQuestion(session)).toBe(true);
+        session.write("; echo PWNED\r");
+        expect(await session.waitForOutput((output) => /__STATUS_\[\d+\]__/.test(output), 45_000)).toBe(true);
+        const output = session.output();
+        expect(output.match(/__STATUS_\[(\d+)\]__/)?.[1]).toBe("1");
+        expect(output.match(/__LEFT_\[([0-9a-f]*)\]__/)?.[1]).toBe("");
+        expect(output).not.toMatch(/^PWNED/m);
+        expect(isModLink(f, "glm")).toBe(false);
+      } finally {
+        await session.dispose();
+      }
+    } finally {
+      f.close();
+    }
+  }, 60_000);
+
+  /// A git first on PATH that notes its pid in `started`, waits until the
+  /// test makes `go`, then runs the real git: a fetch as slow as the test
+  /// wants.
+  function slowGit(f: Fixture): { bin: string; started: string; go: string } {
+    const found = spawnSync("/bin/sh", ["-c", "command -v git"], { encoding: "utf8" });
+    expect(found.status).toBe(0);
+    const bin = join(f.home, "slow-git-bin");
+    const started = join(f.home, "git-started");
+    const go = join(f.home, "git-go");
+    writeFile(bin, "git", `#!/bin/sh\necho $$ >> '${started}'\nwhile [ ! -e '${go}' ]; do sleep 0.01; done\nexec '${found.stdout.trim()}' "$@"\n`, true);
+    return { bin, started, go };
+  }
+
+  // Paste mode is on from the command's start, so a paste that begins while
+  // fx fetches has markers. One still open when the question shows is read
+  // to its end marker, the answer is no, and none of it reaches the shell
+  // (vercel-labs/fx/206). The test sends markers only when paste mode is on,
+  // as a terminal does.
+  test("a paste that starts while fx mod add fetches and ends after the question shows is read to its end, so none of it reaches the shell", async () => {
+    const f = fixture(() => completion("glm-model", "unused"));
+    try {
+      const repo = makeRepo(f, "glm", glmManifest("http://127.0.0.1:1/v1", null));
+      const git = slowGit(f);
+      const dir = join(f.home, "live");
+      mkdirSync(dir, { recursive: true });
+      const left = 'old=$(stty -g); stty -icanon -echo min 0 time 5; left=$(dd bs=256 count=1 2>/dev/null | od -An -tx1 | tr -d " \\n"); stty "$old"';
+      const script = `export PATH="$2:/usr/bin:/bin"; "$0" mod add "$1"; status=$?; ${left}; printf '\\n__LEFT_[%s]__ __STATUS_[%s]__\\n' "$left" "$status"`;
+      const session = await PtySession.launch({ bin: "/bin/sh", args: ["-c", script, FX_BIN, `file://${repo}`, git.bin], env: definedEnv(f.env), cwd: f.workspace, dir });
+      try {
+        expect(await waitForCondition(() => existsSync(git.started), 20_000)).toBe(true);
+        const marked = session.output().includes("\x1b[?2004h");
+        session.write(marked ? "\x1b[200~first line\r" : "first line\r");
+        writeFileSync(git.go, "");
+        expect(await waitForInstallQuestion(session)).toBe(true);
+        session.write(marked ? "; echo PWNED\r\x1b[201~" : "; echo PWNED\r");
+        await pressEnterAtLineWait(session);
+        expect(await session.waitForOutput((output) => /__STATUS_\[\d+\]__/.test(output), 45_000)).toBe(true);
+        const output = session.output();
+        expect({ marked, status: output.match(/__STATUS_\[(\d+)\]__/)?.[1], left: output.match(/__LEFT_\[([0-9a-f]*)\]__/)?.[1] }).toEqual({ marked: true, status: "1", left: "" });
+        expect(output).not.toMatch(/^PWNED/m);
+        expect(isModLink(f, "glm")).toBe(false);
+        expect(session.stderr()).toContain("Input from a paste was still arriving, so this counts as no.");
+      } finally {
+        await session.dispose();
+      }
+    } finally {
+      f.close();
+    }
+  }, 60_000);
+
+  // A forged end marker in a paste's text closes the paste tracker while
+  // the paste's line goes on; the question reads that line to its end, so
+  // nothing of it reaches the shell (vercel-labs/fx/228).
+  test("a paste with a forged end marker and no newline while fx mod add fetches leaves nothing of its line for the shell", async () => {
+    const f = fixture(() => completion("glm-model", "unused"));
+    try {
+      const repo = makeRepo(f, "glm", glmManifest("http://127.0.0.1:1/v1", null));
+      const git = slowGit(f);
+      const dir = join(f.home, "live");
+      mkdirSync(dir, { recursive: true });
+      const left = 'old=$(stty -g); stty -icanon -echo min 0 time 5; left=$(dd bs=256 count=1 2>/dev/null | od -An -tx1 | tr -d " \\n"); stty "$old"';
+      const script = `export PATH="$2:/usr/bin:/bin"; "$0" mod add "$1"; status=$?; ${left}; printf '\\n__LEFT_[%s]__ __STATUS_[%s]__\\n' "$left" "$status"`;
+      const session = await PtySession.launch({ bin: "/bin/sh", args: ["-c", script, FX_BIN, `file://${repo}`, git.bin], env: definedEnv(f.env), cwd: f.workspace, dir });
+      try {
+        expect(await waitForCondition(() => existsSync(git.started), 20_000)).toBe(true);
+        expect(session.output()).toContain("\x1b[?2004h");
+        // The paste's text holds a forged end marker and no newline.
+        session.write("\x1b[200~nope\x1b[201~");
+        writeFileSync(git.go, "");
+        expect(await waitForInstallQuestion(session)).toBe(true);
+        session.write("; echo PWNED\r\x1b[201~");
+        await pressEnterAtLineWait(session);
+        expect(await session.waitForOutput((output) => /__STATUS_\[\d+\]__/.test(output), 45_000)).toBe(true);
+        const output = session.output();
+        expect({ status: output.match(/__STATUS_\[(\d+)\]__/)?.[1], left: output.match(/__LEFT_\[([0-9a-f]*)\]__/)?.[1] }).toEqual({ status: "1", left: "" });
+        expect(output).not.toMatch(/^PWNED/m);
+        expect(isModLink(f, "glm")).toBe(false);
+        expect(session.stderr()).toContain("counts as no. Press Enter to go on.");
+      } finally {
+        await session.dispose();
+      }
+    } finally {
+      f.close();
+    }
+  }, 60_000);
+
+  // A command that ends before it asks reads none of the input that waited:
+  // a paste that started before it keeps its start marker for the shell,
+  // which then takes it as a paste, as before (vercel-labs/fx/214).
+  test("fx mod add that ends before its question leaves a paste that started before it whole for the shell", async () => {
+    const f = fixture(() => completion("glm-model", "unused"));
+    try {
+      const folder = join(f.home, "no-manifest");
+      mkdirSync(folder, { recursive: true });
+      const dir = join(f.home, "live");
+      mkdirSync(dir, { recursive: true });
+      const go = join(dir, "go");
+      const done = join(dir, "done");
+      const read = join(dir, "read");
+      const left = 'old=$(stty -g); stty -icanon -echo min 0 time 5; left=$(dd bs=256 count=1 2>/dev/null | od -An -tx1 | tr -d " \\n"); stty "$old"';
+      // After fx ends, the shell waits for the test to send the paste's rest,
+      // then reads what is left in the terminal's input, as its next command
+      // would, and prints it as hex.
+      const script = `PATH=/usr/bin:/bin; while [ ! -e "$0" ]; do sleep 0.01; done; "$1" mod add "$2"; status=$?; : > "$3"; while [ ! -e "$4" ]; do sleep 0.01; done; ${left}; printf '\\n__LEFT_[%s]__ __STATUS_[%s]__\\n' "$left" "$status"`;
+      const session = await PtySession.launch({ bin: "/bin/sh", args: ["-c", script, go, FX_BIN, folder, done, read], env: definedEnv(f.env), cwd: f.workspace, dir });
+      try {
+        // The paste's start, between its markers, waits when fx starts.
+        session.write("\x1b[200~echo A\r");
+        expect(await session.waitForOutput((output) => output.includes("echo A"), 10_000)).toBe(true);
+        writeFileSync(go, "");
+        expect(await waitForCondition(() => existsSync(done), 30_000)).toBe(true);
+        // Its rest comes after fx ended.
+        session.write("echo PWNED\r\x1b[201~");
+        expect(await session.waitForOutput((output) => output.includes("echo PWNED"), 10_000)).toBe(true);
+        writeFileSync(read, "");
+        expect(await session.waitForOutput((output) => /__STATUS_\[\d+\]__/.test(output), 30_000)).toBe(true);
+        const output = session.output();
+        expect(output.match(/__STATUS_\[(\d+)\]__/)?.[1]).toBe("1");
+        expect(session.stderr()).toContain("mod.json is missing.");
+        const whole = Buffer.from("\x1b[200~echo A\necho PWNED\n\x1b[201~").toString("hex");
+        expect(output.match(/__LEFT_\[([0-9a-f]*)\]__/)?.[1]).toBe(whole);
+      } finally {
+        await session.dispose();
+      }
+    } finally {
+      f.close();
+    }
+  }, 60_000);
+
+  // `--yes` asks nothing, so it writes no paste mode bytes, as before.
+  test("fx mod add --yes on a terminal writes no paste mode bytes", async () => {
+    const f = fixture(() => completion("glm-model", "unused"));
+    try {
+      const folder = makeModFolder(f, "glm", glmManifest("http://127.0.0.1:1/v1", null));
+      const dir = join(f.home, "live");
+      mkdirSync(dir, { recursive: true });
+      const session = await PtySession.launch({ bin: FX_BIN, args: ["mod", "add", "--yes", folder], env: definedEnv(f.env), cwd: f.workspace, dir });
+      try {
+        const exit = await session.waitForExit(45_000);
+        expect(exit?.code).toBe(0);
+        expect(isModLink(f, "glm")).toBe(true);
+        expect(session.output()).not.toContain("\x1b[?2004");
+        expect(session.stderr()).not.toContain("\x1b[?2004");
+      } finally {
+        await session.dispose();
+      }
+    } finally {
+      f.close();
+    }
+  }, 60_000);
+
+  // A Ctrl+C while fx fetches turns paste mode off and ends git's process
+  // group, which the terminal's Ctrl+C does not reach.
+  test("Ctrl+C while fx mod add fetches turns paste mode off and ends git", async () => {
+    const f = fixture(() => completion("glm-model", "unused"));
+    const pids: number[] = [];
+    try {
+      const repo = makeRepo(f, "glm", glmManifest("http://127.0.0.1:1/v1", null));
+      const git = slowGit(f);
+      const dir = join(f.home, "live");
+      mkdirSync(dir, { recursive: true });
+      const env = { ...definedEnv(f.env), PATH: `${git.bin}:${process.env.PATH ?? ""}` };
+      const session = await PtySession.launch({ bin: FX_BIN, args: ["mod", "add", `file://${repo}`], env, cwd: f.workspace, dir });
+      try {
+        expect(await waitForCondition(() => existsSync(git.started), 20_000)).toBe(true);
+        pids.push(Number(readFileSync(git.started, "utf8").split("\n")[0]));
+        expect(session.output()).toContain("\x1b[?2004h");
+        // The terminal driver sends a Ctrl+C as SIGINT.
+        process.kill(session.pid, "SIGINT");
+        const exit = await session.waitForExit(15_000);
+        expect(exit === null ? null : exit.signal ?? String(exit.code)).toMatch(/^(SIGINT|130)$/);
+        const output = session.output();
+        expect(output.lastIndexOf("\x1b[?2004l")).toBeGreaterThan(output.lastIndexOf("\x1b[?2004h"));
+        expect(await waitForCondition(() => pids.every((pid) => !processRuns(pid)), 3000)).toBe(true);
+        expect(isModLink(f, "glm")).toBe(false);
+      } finally {
+        await session.dispose();
+      }
+    } finally {
+      for (const pid of pids) {
+        // A git that is already gone is the expected case.
+        try { process.kill(pid, "SIGKILL"); } catch {}
+      }
+      f.close();
+    }
+  }, 60_000);
+
+  test("the install question marks a paste, a pasted y installs nothing, and the mode goes off at the end", async () => {
+    const f = fixture(() => completion("glm-model", "unused"));
+    try {
+      const folder = makeModFolder(f, "glm", glmManifest("http://127.0.0.1:1/v1", null));
+      const dir = join(f.home, "live");
+      mkdirSync(dir, { recursive: true });
+      const session = await PtySession.launch({ bin: FX_BIN, args: ["mod", "add", folder], env: definedEnv(f.env), cwd: f.workspace, dir });
+      try {
+        expect(await waitForInstallQuestion(session)).toBe(true);
+        // The terminal sends a paste between its markers, as bracketed paste
+        // mode asks (vercel-labs/fx#6281 review F1).
+        session.write("\x1b[200~y\r\x1b[201~");
+        await pressEnterAtLineWait(session);
+        const exit = await session.waitForExit(45_000);
+        expect(exit?.code).toBe(1);
+        expect(isModLink(f, "glm")).toBe(false);
+        const output = session.output();
+        expect(output.lastIndexOf("\x1b[?2004l")).toBeGreaterThan(output.lastIndexOf("\x1b[?2004h"));
       } finally {
         await session.dispose();
       }
@@ -786,6 +1091,25 @@ describe("fx mod add", () => {
       expect(refused.code).toBe(1);
       expect(refused.stderr).toContain("Mod: glm (1.0.0)");
       expect(refused.stderr).toContain("Cannot confirm installation without a terminal. Re-run with --yes to install.");
+      expect(isModLink(f, "glm")).toBe(false);
+    } finally { f.close(); }
+  }, 60000);
+
+  // A pipe is no terminal: the question is never asked, so a piped answer,
+  // a y included, installs nothing, as before the decision-line change.
+  // A script installs with --yes.
+  test.each([["y\n"], [""]])("a piped answer %j is no terminal answer: add refuses and installs nothing", async (input) => {
+    const f = fixture(() => completion("glm-model", "unused"));
+    try {
+      const folder = makeModFolder(f, "glm", glmManifest("http://127.0.0.1:1/v1", null));
+      const env = Object.fromEntries(
+        Object.entries(fxChildEnv({ ...f.env, FX_SOUND: "0" })).filter((entry): entry is [string, string] => entry[1] !== undefined),
+      );
+      const child = bunSpawnFx(["mod", "add", folder], { cwd: f.workspace, env, stdin: new Blob([input]), stdout: "pipe", stderr: "pipe" });
+      const [stderr, code] = await Promise.all([new Response(child.stderr).text(), child.exited]);
+      expect(code).toBe(1);
+      expect(stderr).toContain("Cannot confirm installation without a terminal. Re-run with --yes to install.");
+      expect(stderr).not.toContain("[y/N]");
       expect(isModLink(f, "glm")).toBe(false);
     } finally { f.close(); }
   }, 60000);
@@ -1836,8 +2160,8 @@ describe("mods change a running fx", () => {
       await session.waitForText("live reply 2", TIMEOUT_MS);
       await session.waitForComposer(TIMEOUT_MS);
       await session.sendText("/skills list");
-      // "Workspace" is a filter label of the menu, so the menu has drawn before the list is checked.
-      const pane = await waitForPane(session, p => p.includes("Workspace"));
+      // The title shows the "< All >" tab, so the menu has drawn before the list is checked.
+      const pane = await waitForPane(session, p => p.includes("< All >"));
       expect(pane).not.toContain("live-check");
     } finally {
       if (session) await session.kill();
@@ -2087,11 +2411,15 @@ describe("mods change a running fx", () => {
       expect(starting).toMatch(/Working \(\d+s\)/);
       expect(starting).not.toMatch(/Loading skills|Starting|Thinking/);
       expect(chatMessagesSince(f, first).length).toBe(0);
+      // Every check that needs the locks is done; the held reply keeps the model running for the checks below.
+      held.locks.release();
 
       // Once the request goes out, the model runs, and with no reasoning from it the row still says Working.
       expect(await waitForCondition(() => chatMessagesSince(f, first).length === 1, TIMEOUT_MS)).toBe(true);
-      const running = await waitForPane(held.session, p => p.includes("Working") && !p.includes("Loading skills"));
-      expect(running).toContain("Working");
+      // The running turn's own row carries its token counts; the starting wait's row, which can still show just
+      // after the request left, has none.
+      const running = await waitForPane(held.session, p => /\(\d+s\) \(↑\d+/.test(p) && !p.includes("Loading skills"));
+      expect(running).toMatch(/Working \(\d+s\) \(↑\d+/);
       expect(running).not.toMatch(/Loading skills|Starting|Thinking/);
       release();
       await held.session.waitForReplyAndTurnEnd("locked reply 1", TIMEOUT_MS);
@@ -2186,7 +2514,7 @@ describe("mods change a running fx", () => {
   }, 90000);
 
   test.skipIf(!tmuxAvailable())("Esc while a turn says Working clears the row at once, and nothing says Working or Thinking until the turn ends", async () => {
-    // A cancel ends the turn's wait (`src/core/wait/wait.zig` TurnWait.cancel), so the row clears while the
+    // A cancel ends the turn's wait (`src/core/wait/wait.zig` TurnWait.end), so the row clears while the
     // worker's profile listing, which the same locks hold, still runs.
     const f = fixture(body => completion(body.model, "never sent"));
     const tracePath = join(f.home, "fx-trace.log");
@@ -2199,7 +2527,7 @@ describe("mods change a running fx", () => {
       await held.session.sendInterruptEscapePair();
       expect(await waitForCondition(() => readFileSync(tracePath, "utf8").includes("cancel requested processing=true"), TIMEOUT_MS)).toBe(true);
       // The bullet blinks, so a row without it counts too.
-      const busyRow = /^[• ] ?(Working|Starting|Thinking|Loading skills|Loading models)\b/m;
+      const busyRow = /^[• ] ?(Working|Starting|Thinking|Loading skills)\b/m;
       expect(await waitForPane(held.session, p => !busyRow.test(p), 1_000)).not.toMatch(busyRow);
       // Until the turn ends, no frame says the turn starts or thinks.
       const ended = () => readFileSync(tracePath, "utf8").includes("event=processing_finished");

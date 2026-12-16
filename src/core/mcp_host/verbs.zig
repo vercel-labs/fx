@@ -700,6 +700,7 @@ fn runParsed(c: Context, arena: Allocator, args: []const []const u8) !u8 {
 const not_plain_words = "isn't a plain file; replace it with one";
 const link_loop_words = "is a link that loops or passes through too many links; replace it with a plain file";
 const too_large_words = std.fmt.comptimePrint("is over {d} MB, the most fx reads; make it smaller", .{config_file.max_read_bytes / (1024 * 1024)});
+const too_large_after_words = std.fmt.comptimePrint("written back, it would be over {d} MB, the most fx reads; make it smaller by hand first", .{config_file.max_read_bytes / (1024 * 1024)});
 const too_deep_words = std.fmt.comptimePrint("is nested more than {d} levels deep; flatten it by hand first", .{json_depth.max_depth});
 
 /// Why a write to `path` failed; a link says what it points to.
@@ -734,6 +735,7 @@ fn refusalWords(arena: Allocator, refusal: config_file.Refusal) ![]const u8 {
             const words = try project_config.misspelledWords(arena, misspelled);
             return fmt_rt.allocPrint(arena, "{s}, and run the command again", .{words});
         },
+        .too_large => return too_large_after_words,
     }
 }
 
@@ -742,6 +744,7 @@ fn refusalToken(refusal: config_file.Refusal) []const u8 {
     return switch (refusal) {
         .entry => |problem| @tagName(problem),
         .misspelled => "misspelled_key",
+        .too_large => "too_large",
     };
 }
 
@@ -823,6 +826,9 @@ fn sourceFilePath(arena: Allocator, status: Status, p: Paths) Allocator.Error![]
 fn list(c: Context, arena: Allocator, json: bool) !u8 {
     const host = try c.hosts.get(c.hosts.context, null);
     defer if (host) |h| c.hosts.release(c.hosts.context, h);
+    // A command that names no program shows as the terminal's list shows it. The owner answers the login pick-up
+    // after it, so the statuses read below hold its result.
+    if (host) |h| h.runtime.checkCommands() catch |err| debug_trace.logf("mcp", "MCP commands not checked err={s}", .{@errorName(err)});
     // A login another fx saved since counts before statuses are read.
     if (host) |h| h.runtime.pickUpLogins() catch |err| debug_trace.logf("mcp", "MCP saved logins not checked err={s}", .{@errorName(err)});
     const statuses: []Status = if (host) |h| try h.runtime.statuses(arena) else try arena.alloc(Status, 0);
@@ -1266,7 +1272,7 @@ fn remove(c: Context, arena: Allocator, name: []const u8, only: ?config_file.Fil
     // The server is gone from the config, but every fx that adds it back
     // would sign in with the login still saved.
     if (kept) |k| {
-        var buffer: [320]u8 = undefined;
+        var buffer: [credentials.refusal_text_bytes]u8 = undefined;
         const shown = try safe(arena, name);
         try fmt_rt.print(c.err, "Removed {s} from {s}, but couldn't delete its saved login: {s}. Once that's fixed, add it back and run {s} logout {s} to delete it.\n", .{
             shown, fileLabel(file), k.store.writeFailure(&buffer, k.err), c.surface.prog(), shown,
@@ -1329,15 +1335,20 @@ fn trust(c: Context, arena: Allocator, action: project_config.ProjectMcpAction) 
 /// A sign-in or sign-out that changed nothing, since the saved sign-ins can't
 /// be read.
 fn unreadableLogins(c: Context, arena: Allocator, doing: []const u8, name: []const u8) !u8 {
+    var buffer: [credentials.refusal_text_bytes]u8 = undefined;
+    if (credentials.Store.detect(arena, c.home).refusalText(&buffer)) |why| {
+        try fmt_rt.print(c.err, "Can't {s} {s}: {s}\n", .{ doing, try safe(arena, name), why });
+        return 1;
+    }
     try fmt_rt.print(c.err, "Can't {s} {s}: fx can't read the saved MCP sign-ins in {s}. A newer fx saved them, or they're damaged; fix or delete them, then try again.\n", .{
-        doing, try safe(arena, name), credentials.Store.detect(arena, c.home).place(),
+        doing, try safe(arena, name), credentials.Store.detect(arena, c.home).place(&buffer),
     });
     return 1;
 }
 
 /// A sign-out that changed nothing, since the saved sign-ins couldn't be changed.
 fn notSignedOut(c: Context, arena: Allocator, name: []const u8, store: credentials.Store, err: anyerror) !u8 {
-    var buffer: [320]u8 = undefined;
+    var buffer: [credentials.refusal_text_bytes]u8 = undefined;
     try fmt_rt.print(c.err, "Couldn't sign out of {s}: {s}. Try again once that's fixed.\n", .{ try safe(arena, name), store.writeFailure(&buffer, err) });
     return 1;
 }
@@ -1380,7 +1391,7 @@ fn logout(c: Context, arena: Allocator, name: []const u8) !u8 {
     };
     if (done.kept) |err| {
         if (saved == null and !was.signed_in) return notSignedOut(c, arena, name, store, err);
-        var buffer: [320]u8 = undefined;
+        var buffer: [credentials.refusal_text_bytes]u8 = undefined;
         try fmt_rt.print(c.err, "Signed out of {s} here, but couldn't remove its saved login: {s}. Sign out again once that's fixed.\n", .{
             try safe(arena, name), store.writeFailure(&buffer, err),
         });

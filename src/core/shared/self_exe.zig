@@ -117,13 +117,58 @@ fn onDiskPathIsThisFx(path: []const u8) bool {
     return sameFile(path, linux_self_exe) catch false;
 }
 
-/// Whether both paths name one regular file. It looks only at what each path
-/// names and never opens it: an open waits forever on a named pipe that no
-/// one writes, and fx may run a file that it may not read (mode 0111).
+/// What tells one file from another: the device of its filesystem, its inode
+/// there, and whether it is a regular file.
+const FileIdentity = struct {
+    dev_major: u32,
+    dev_minor: u32,
+    inode: u64,
+    regular: bool,
+};
+
+/// Whether two identities name one regular file: the same inode on the same
+/// device, since each filesystem numbers its own inodes.
+fn sameRegularFile(left: FileIdentity, right: FileIdentity) bool {
+    return left.regular and right.regular and left.inode == right.inode and
+        left.dev_major == right.dev_major and left.dev_minor == right.dev_minor;
+}
+
+/// Whether both paths name one regular file.
 fn sameFile(left: []const u8, right: []const u8) !bool {
-    const left_stat = try std.Io.Dir.cwd().statFile(io_mod.getIo(), left, .{});
-    const right_stat = try std.Io.Dir.cwd().statFile(io_mod.getIo(), right, .{});
-    return left_stat.kind == .file and right_stat.kind == .file and left_stat.inode == right_stat.inode;
+    return sameRegularFile(try fileIdentity(left), try fileIdentity(right));
+}
+
+/// The identity of the file that `path` names, through any symlinks. It looks
+/// only at what the path names and never opens it: an open waits forever on a
+/// named pipe that no one writes, and fx may run a file that it may not read
+/// (mode 0111). Only Linux names fx's own file by such a path.
+fn fileIdentity(path: []const u8) !FileIdentity {
+    if (comptime builtin.target.os.tag != .linux) return error.Unsupported;
+    const linux = std.os.linux;
+    var path_z: [std.Io.Dir.max_path_bytes + 1]u8 = undefined;
+    if (path.len >= path_z.len) return error.NameTooLong;
+    @memcpy(path_z[0..path.len], path);
+    path_z[path.len] = 0;
+    while (true) {
+        var statx = std.mem.zeroes(linux.Statx);
+        switch (linux.errno(linux.statx(linux.AT.FDCWD, path_z[0..path.len :0], 0, .{ .TYPE = true, .INO = true }, &statx))) {
+            .SUCCESS => {
+                if (!statx.mask.TYPE or !statx.mask.INO) return error.Unexpected;
+                return .{
+                    .dev_major = statx.dev_major,
+                    .dev_minor = statx.dev_minor,
+                    .inode = statx.ino,
+                    .regular = linux.S.ISREG(statx.mode),
+                };
+            },
+            .INTR => {},
+            .NOENT, .NOTDIR, .LOOP => return error.FileNotFound,
+            .ACCES => return error.AccessDenied,
+            .NAMETOOLONG => return error.NameTooLong,
+            .NOMEM => return error.SystemResources,
+            else => return error.Unexpected,
+        }
+    }
 }
 
 /// For a test that needs the installed fx binary. `zig build test` installs it first, and
@@ -390,4 +435,35 @@ test "two names of a file fx may run but not read are one file" {
     const right = try std.Io.Dir.path.join(alloc, &.{ dir_path, "fx (deleted)" });
     defer alloc.free(right);
     try std.testing.expect(try sameFile(left, right));
+}
+
+test "one file is one inode on one device, and a regular file" {
+    const fx: FileIdentity = .{ .dev_major = 8, .dev_minor = 1, .inode = 1234, .regular = true };
+    try std.testing.expect(sameRegularFile(fx, fx));
+    // Another filesystem numbers its own inodes, so another file there can have this inode.
+    try std.testing.expect(!sameRegularFile(fx, .{ .dev_major = 0, .dev_minor = 45, .inode = 1234, .regular = true }));
+    try std.testing.expect(!sameRegularFile(fx, .{ .dev_major = 8, .dev_minor = 2, .inode = 1234, .regular = true }));
+    try std.testing.expect(!sameRegularFile(fx, .{ .dev_major = 8, .dev_minor = 1, .inode = 1235, .regular = true }));
+    // A named pipe or a folder is never the fx that runs.
+    try std.testing.expect(!sameRegularFile(fx, .{ .dev_major = 8, .dev_minor = 1, .inode = 1234, .regular = false }));
+    try std.testing.expect(!sameRegularFile(.{ .dev_major = 8, .dev_minor = 1, .inode = 1234, .regular = false }, fx));
+}
+
+test "a path whose last part is longer than a file name may be is no fx, and fx goes on" {
+    if (builtin.target.os.tag != .linux) return;
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir_path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(dir_path);
+    // Short as a whole, but its last part is past the 255 bytes Linux allows
+    // a name, as a 250-byte fx file name gets once Linux marks it deleted.
+    const long_name: [260]u8 = @splat('a');
+    const path = try std.Io.Dir.path.join(alloc, &.{ dir_path, &long_name });
+    defer alloc.free(path);
+    try std.testing.expectError(error.NameTooLong, sameFile(path, linux_self_exe));
+    try std.testing.expect(!onDiskPathIsThisFx(path));
+    const marked = try std.mem.concat(alloc, u8, &.{ path, linux_deleted_suffix });
+    defer alloc.free(marked);
+    try std.testing.expectEqualStrings(path, withoutDeletedSuffix(marked));
 }

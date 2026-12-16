@@ -166,10 +166,18 @@ pub const FetchFn = *const fn (
     FetchInput,
 ) Allocator.Error!ProviderResult;
 
+/// Returns the owned name of the exact place a fetch for `endpoint` and
+/// `access` reads, or null to keep no copy of it.
+pub const CopyScopeFn = *const fn (Allocator, []const u8, credentials.CatalogAccess) Allocator.Error!?[]u8;
+
 pub const Provider = struct {
     /// When set, context must outlive every in-flight fetch and capability lookup.
     context: ?*anyopaque = null,
     fetch_fn: FetchFn,
+    /// Set when fx may keep a copy of this provider's catalog on disk, so the
+    /// next launch lists its models before its own fetch answers. The name it
+    /// returns keeps one place's copy from answering for another's.
+    copy_scope_fn: ?CopyScopeFn = null,
     /// Reads already-owned metadata without allocation, I/O, or waiting.
     lookup_capabilities_fn: ?*const fn (?*anyopaque, []const u8) model_capabilities.Capabilities = null,
     provider_id: model_provider.ProviderId = .gateway,
@@ -185,6 +193,13 @@ pub const Provider = struct {
     /// Returns owned catalog entries; the caller frees them with `freeModelCatalog`.
     pub fn fetch(self: Provider, alloc: Allocator, input: FetchInput) Allocator.Error!ProviderResult {
         return self.fetch_fn(self.context, alloc, input);
+    }
+
+    /// The owned name of the place a fetch for `endpoint` and `access` reads,
+    /// or null when fx keeps no copy of this catalog.
+    pub fn copyScope(self: Provider, alloc: Allocator, endpoint: []const u8, access: credentials.CatalogAccess) Allocator.Error!?[]u8 {
+        const scope_fn = self.copy_scope_fn orelse return null;
+        return scope_fn(alloc, endpoint, access);
     }
 
     /// Null means lookup is unsupported, not that the model is unknown.

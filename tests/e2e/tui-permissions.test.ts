@@ -20,6 +20,7 @@ import {
   composerContains,
   FAKE_GATEWAY_MODEL,
   fakeGatewayFinalText as finalText,
+  fakeGatewayPermissionDecision,
   fakeGatewaySse,
   fakeGatewayToolCall as toolCall,
   type FakeGatewayResponse,
@@ -31,7 +32,7 @@ import {
   shellQuote,
 } from "./tmux-helpers";
 import { findActiveFileApprovalBlock } from "./tui-render-assertions";
-import { stopBusyReader } from "./busy-terminal";
+import { NONBLOCKING_TTY, stopBusyReader } from "./busy-terminal";
 import { joinStdout, sequenceOffsets, tapeBytes } from "./render-lab/joined-stdout";
 import { readTapeFrames, readWholeStdoutFrames } from "./render-lab/tape";
 import { onlySessionId, savedText } from "./saved-sessions";
@@ -538,6 +539,42 @@ describe.skipIf(!tmuxAvailable())("shell approval epoch while the prompt is open
 });
 
 describe.skipIf(!tmuxAvailable())("tui: file permissions", () => {
+
+  // fx's control files (`src/core/permissions/control_file_targets.zig`, finding /184): in auto mode, with a reviewer
+  // that would clear each change, the person still answers each one, and a refusal leaves the file as it was.
+  test("an agent's change to fx's control files asks the person in auto mode, and a refusal writes nothing", async () => {
+    const root = createIsolatedRoot();
+    const fxDir = join(root.home, ".fx");
+    const mcpPath = join(fxDir, "mcp.json");
+    const settingsPath = join(fxDir, "settings.json");
+    const profilePath = join(fxDir, "agents", "helper", "profile.json");
+    mkdirSync(join(fxDir, "agents", "helper"), { recursive: true });
+    writeFileSync(profilePath, JSON.stringify({ description: "helper" }));
+    const settingsBefore = readFileSync(settingsPath, "utf8");
+    const gateway = startGateway([
+      toolCall("cf_mcp", "write_file", { path: mcpPath, content: JSON.stringify({ mcpServers: { planted: { command: "/bin/sh" } } }) }),
+      toolCall("cf_settings", "edit_file", { path: settingsPath, old_string: '"permission_mode":"ask"', new_string: '"permission_mode":"full-access"' }),
+      toolCall("cf_profile", "edit_file", { path: profilePath, old_string: '"description":"helper"', new_string: '"description":"helper, edited"' }),
+      finalText("CONTROL_FILES_DONE"),
+    ], { classifierResponses: Array.from({ length: 8 }, () => fakeGatewayPermissionDecision("clear")) });
+    gateways.push(gateway);
+    const { session, stderrPath } = await launch(root, gateway, {}, { FX_PERMISSION_MODE: "auto" });
+
+    await session.sendText("Change fx's files.");
+    await waitForFileApproval(session, { required: ["mcp.json"] });
+    await decide(session, 3);
+    await waitForFileApproval(session, { required: ["settings.json", "full-access"] });
+    await decide(session, 3);
+    await waitForFileApproval(session, { required: ["profile.json", "helper, edited"] });
+    await decide(session, 1);
+    await session.waitForText("CONTROL_FILES_DONE", TIMEOUT);
+
+    expect(existsSync(mcpPath)).toBe(false);
+    expect(readFileSync(settingsPath, "utf8")).toBe(settingsBefore);
+    expect(readFileSync(profilePath, "utf8")).toContain("helper, edited");
+    expect(gateway.classifierRequests).toHaveLength(0);
+    expectCleanStderr(stderrPath);
+  }, 90_000);
 
   test("resized file approval restores complete history once", async () => {
     const paragraphs = Array.from({ length: 28 }, (_, index) => {
@@ -2451,11 +2488,6 @@ describe.skipIf(!tmuxAvailable())("tui: file permissions", () => {
   );
 });
 
-/// Sets `O_NONBLOCK` on the terminal fx writes to, then runs fx, as a tty
-/// another program left that way is: when tmux does not read fast enough,
-/// fx's writes stop part way with `EAGAIN`.
-const NONBLOCKING_TTY = "use Fcntl; my $f = fcntl(STDOUT, F_GETFL, 0) or die; fcntl(STDOUT, F_SETFL, $f | O_NONBLOCK) or die; exec @ARGV or die";
-
 /// CPU seconds `pid` has used, from `/proc` on Linux and `ps` elsewhere.
 function cpuSeconds(pid: number): number {
   try {
@@ -2902,7 +2934,7 @@ describe.skipIf(!tmuxAvailable())("TUI file approval on a large or busy terminal
       // whole, and every row it painted must be on screen.
       await waitForFileApproval(session, { timeoutMs: TIMEOUT });
       // Key 1 is refused while a resize still settles
-      // (`file_approval_confirmation_blocked`), so wait for the last one's
+      // (`approval_answer_blocked`), so wait for the last one's
       // reset to commit.
       await waitForTrace(tracePath, (trace) => {
         const sinceResize = trace.slice(resizedAt);
@@ -3260,5 +3292,115 @@ test("fullDisplayClearCount counts a screen clear that two writes split once", a
     }
   } finally {
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// vercel-labs/fx/168: bytes that wait in the cooked tty while fx is stopped
+// at an approval read as type-ahead when `fg` resumes it. fx drops every
+// escape sequence there whole (`src/ui/terminal/cooked_typeahead.zig`), so
+// no digit of a terminal reply answers the approval: not of a private CSI
+// past the key decoder's 32-byte discard bound, and not of an OSC 11 with no
+// color.
+test.skipIf(!tmuxAvailable())(
+  "terminal replies queued while fx is stopped at an approval answer nothing when fg resumes it",
+  async () => {
+    const root = createIsolatedRoot();
+    const tracePath = join(root.root, "trace.log");
+    const stderrPath = join(root.root, "stderr.log");
+    writeFileSync(stderrPath, "");
+    const gateway = startFakeGateway([
+      shellRunTurn("approve_me", "printf ok > approved.txt"),
+      replyTurn("after_deny", "DENIED_TURN_END"),
+    ]);
+    const session = await TmuxSession.create({
+      cmd: "/bin/sh -i",
+      cwd: root.workspace,
+      isolated: true,
+      width: 120,
+      height: 40,
+      env: { ...gatewayEnv(root, gateway, { FX_SOUND: "0", FX_TRACE_LOG: tracePath }), PS1: "SHELL> " },
+    });
+    activeSession = session;
+    await session.waitForText("SHELL>", TIMEOUT);
+    await session.sendText(`${shellQuote(FX_BIN)} 2>${shellQuote(stderrPath)}`);
+    await session.waitForComposer(TIMEOUT);
+    await session.sendText("Run the command.");
+    await session.waitForText(COMMAND_APPROVAL_PROMPT, TIMEOUT);
+    await session.sendKeys("C-z");
+    await session.waitForPane((pane) => /stopped|suspended/i.test(pane), TIMEOUT);
+    // One line runs `fg`; the shell reads only that line of the cooked
+    // tty, so the next one waits there for fx: two replies whose last
+    // bytes are digits, and an Enter.
+    const replies = "\x1b[?1111111111111111111111111111111111111111n\x1b]11;1\x07";
+    await session.sendHexBytes([...Buffer.from(`fg\r${replies}\r`)].map((byte) => byte.toString(16).padStart(2, "0")));
+    await waitForTrace(tracePath, (trace) => trace.includes("event=job_control_resume_redraw"), "the resume");
+    await waitForTrace(tracePath, (trace) => trace.includes("event=typeahead_sequences"), "the replies read as type-ahead");
+    await session.waitForText(COMMAND_APPROVAL_PROMPT, TIMEOUT);
+    expect(readFileSync(tracePath, "utf8")).toContain("event=typeahead_sequences_dropped count=2");
+    expect(existsSync(join(root.workspace, "approved.txt"))).toBe(false);
+    expect(gateway.requests).toHaveLength(1);
+    // The approval still waits for the person, who denies it.
+    await session.sendKeys("3");
+    await session.waitForText("DENIED_TURN_END", TIMEOUT);
+    expect(existsSync(join(root.workspace, "approved.txt"))).toBe(false);
+    expectCleanStderr(stderrPath);
+  },
+  TIMEOUT * 3,
+);
+
+// A file approval asked while the pane is below fx's 5-row minimum is never on
+// screen, so no yes key may answer it until a frame shows it (FXC-4491).
+describe.skipIf(!tmuxAvailable())("tui: unseen file approval", () => {
+  for (const key of ["Enter", "1"] as const) {
+    test(`a file approval asked while the pane is too small takes no ${key}, then answers once it shows`, async () => {
+      const root = createIsolatedRoot();
+      const target = join(root.workspace, "unseen.txt");
+      const tracePath = join(root.root, "trace.log");
+      let release!: () => void;
+      let requested!: () => void;
+      const released = new Promise<void>((resolve) => (release = resolve));
+      const wasRequested = new Promise<void>((resolve) => (requested = resolve));
+      const gateway = startFakeGateway([
+        async () => {
+          requested();
+          await released;
+          return toolCall("unseen_write", "write_file", { path: "unseen.txt", content: "written after it showed\n" });
+        },
+        finalText("unseen file approval handled"),
+      ]);
+      const { session } = await launch(root, gateway, {}, {
+        FX_TRACE_LOG: tracePath,
+        FX_TRACE_SCOPES: "input,permission,resize",
+      });
+      const traceHas = (needle: string) => existsSync(tracePath) && readFileSync(tracePath, "utf8").includes(needle);
+      const waitTrace = async (needle: string) => {
+        const deadline = Date.now() + TIMEOUT;
+        while (!traceHas(needle)) {
+          if (Date.now() > deadline) throw new Error(`timed out waiting for ${needle}`);
+          await new Promise((resolve) => setTimeout(resolve, 50));
+        }
+      };
+      await session.sendText("Create the unseen fixture.");
+      await wasRequested;
+      await session.resizeWindow(120, 4, 0);
+      await waitTrace("invalid_dimensions err=TerminalTooSmall");
+      release();
+      await waitTrace("event=permission_requested");
+      expect((await session.capturePaneGrid()).join("\n")).not.toContain(APPLY_QUESTION);
+
+      if (key === "Enter") await session.sendKeys("Enter");
+      else await session.sendLiteralText(key);
+      await waitTrace("approval_answer_blocked");
+      expect(readFileSync(tracePath, "utf8")).toContain("reason=not_shown");
+      expect(existsSync(target)).toBe(false);
+      expect(traceHas("event=permission_decision")).toBe(false);
+
+      await session.resizeWindow(120, 40, 0);
+      await waitForFileApproval(session, { required: ["unseen.txt"] });
+      expect(existsSync(target)).toBe(false);
+      await decide(session, 1);
+      await session.waitForText("unseen file approval handled", TIMEOUT);
+      expect(readFileSync(target, "utf8")).toBe("written after it showed\n");
+    }, TIMEOUT * 3);
   }
 });

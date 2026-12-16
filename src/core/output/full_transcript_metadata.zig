@@ -100,7 +100,11 @@ pub fn writeModelCallText(writer: *std.Io.Writer, record: types.ModelCallRecord)
         return;
     }
     try writer.writeAll(model);
-    if (record.routed_model) |routed| try fmt_rt.print(writer, " → {s}", .{bareModel(routed)});
+    // As the status line, no arrow to a name that reads as nothing or as the model itself.
+    if (record.routed_model) |routed| {
+        const routed_name = bareModel(routed);
+        if (routed_name.len > 0 and !std.mem.eql(u8, routed_name, model)) try fmt_rt.print(writer, " → {s}", .{routed_name});
+    }
     if (record.served_by) |served_by| try fmt_rt.print(writer, " via {s}", .{served_by});
     try writer.writeAll(" · ");
     try writeDuration(writer, record.elapsed_ms);
@@ -319,6 +323,28 @@ test "a call to an alias names the model it was routed to before the provider" {
         .generation_id = "gen_01JC7P5XQ2M8VZ",
     });
     try std.testing.expectEqualStrings("team-alias → claude-sonnet-4.5 via anthropic · 2.1 s · gen_01JC7P5XQ2M8VZ", out.written());
+}
+
+test "a call line names no routed model that reads as the model itself or as nothing, as the status line does" {
+    const Case = struct { model: []const u8, routed: []const u8, expected: []const u8 };
+    const cases = [_]Case{
+        .{ .model = "vmc/gpt-5", .routed = "openai/gpt-5", .expected = "gpt-5 via openai · 2.1 s" },
+        .{ .model = "vmc/team-alias", .routed = "openai/", .expected = "team-alias via openai · 2.1 s" },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("failed case: {s} -> {s}\n", .{ case.model, case.routed });
+        var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+        defer out.deinit();
+        try writeModelCallText(&out.writer, .{
+            .at_ms = 1,
+            .elapsed_ms = 2_140,
+            .provider = "gateway",
+            .model = case.model,
+            .served_by = "openai",
+            .routed_model = case.routed,
+        });
+        try std.testing.expectEqualStrings(case.expected, out.written());
+    }
 }
 
 test "a failed call's second line names the server's wait, retried or not, and says retrying nowhere" {

@@ -67,6 +67,15 @@ function createFixture(prefix: string) {
   };
 }
 
+/// Turns on `experimental.child_cooperation`, which gives each command its
+/// session in FX_SESSION_ID and the outer chat in FX_PARENT_SESSION_ID.
+function enableChildCooperation(home: string) {
+  const path = join(home, ".fx", "settings.json");
+  const settings = JSON.parse(readFileSync(path, "utf8"));
+  settings.experimental = { ...settings.experimental, child_cooperation: true };
+  writeFileSync(path, JSON.stringify(settings) + "\n");
+}
+
 async function launch(
   fixture: ReturnType<typeof createFixture>,
   gateway: ReturnType<typeof startFakeGateway>,
@@ -1542,6 +1551,7 @@ test("the full terminal budget starts, refuses one more, and ends together at ex
 
 test("FX_SESSION_ID is exported in interactive terminals and cleared for unsaved runs, and the outer chat stays in FX_PARENT_SESSION_ID", async () => {
   const fixture = createFixture("fx-session-id-tty-");
+  enableChildCooperation(fixture.home);
   const ttyGateway = startFakeGateway([
     ttyRun("shell_tty_sid", "printf 'TTY_SID=%s TTY_PARENT=%s\\n' \"$FX_SESSION_ID\" \"${FX_PARENT_SESSION_ID-unset}\""),
     fakeGatewayFinalText("TTY_SID_DONE"),

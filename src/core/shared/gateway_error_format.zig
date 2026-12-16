@@ -1,11 +1,13 @@
 const std = @import("std");
 const fmt_rt = @import("fmt_rt.zig");
 const text_utils = @import("text_utils.zig");
+const url_reader = @import("url_reader.zig");
+const types = @import("types.zig");
 const token_pass = @import("../gateway/token_pass.zig");
 
 const Allocator = std.mem.Allocator;
 const max_published_error_bytes: usize = 1024;
-const max_recovery_diagnostic_bytes: usize = 600;
+const max_recovery_diagnostic_bytes = types.provider_failure_detail_max_bytes;
 
 pub fn formatSchemaDiagnostic(alloc: Allocator, detail: []const u8) !?[]u8 {
     if (detail.len == 0) return null;
@@ -592,6 +594,29 @@ test "formatHttpErrorNotice falls back to the param when the message is empty" {
     try std.testing.expectEqualStrings("Restricted.", notice.body);
 }
 
+test "an HTTP error text leaves out a link that its cut would split" {
+    const alloc = std.testing.allocator;
+    const link = "https://example.com/" ++ text_utils.repeat("a", 60);
+    // Every word is the link, so a cut that splits a word splits a link.
+    const body = "{\"error\":{\"message\":\"" ++ text_utils.repeat(link ++ " ", 20) ++ "\"}}";
+    const recovery = try formatHttpRecoveryDiagnostic(alloc, .bad_request, body);
+    defer alloc.free(recovery);
+    const message = try formatHttpErrorMessage(alloc, .bad_request, body);
+    defer alloc.free(message);
+    const notice = try formatHttpErrorNotice(alloc, .bad_request, body);
+    defer notice.deinit(alloc);
+    const Case = struct { text: []const u8, limit: usize };
+    for ([_]Case{
+        .{ .text = recovery, .limit = max_recovery_diagnostic_bytes },
+        .{ .text = message, .limit = max_published_error_bytes },
+        .{ .text = notice.body, .limit = max_published_error_bytes },
+    }) |case| {
+        errdefer std.debug.print("text: {s}\n", .{case.text});
+        try std.testing.expect(case.text.len <= case.limit);
+        try std.testing.expect(std.mem.endsWith(u8, case.text, link ++ "..."));
+    }
+}
+
 fn formatFallbackBounded(
     alloc: Allocator,
     status: std.http.Status,
@@ -605,11 +630,18 @@ fn formatFallbackBounded(
 }
 
 fn sanitizeExternalText(alloc: Allocator, raw: []const u8, max_bytes: usize) ![]u8 {
-    const masked = try text_utils.maskSecrets(alloc, raw);
-    defer if (masked.ptr != raw.ptr) alloc.free(masked);
-
-    const encoded = try text_utils.encodeTerminalSafe(alloc, masked, max_bytes);
-    return encoded.bytes;
+    // A provider can quote a key it cut short itself, such as `ghp_ab12...`,
+    // which `maskSecrets` finds only whole. A later cut that drops the `...`
+    // would leave a start that no mask finds, so both forms go here (R4.8).
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const masked = try url_reader.maskForDisplay(arena, raw);
+    // Each cut keeps a link whole or leaves it out. The first one bounds the
+    // text to encode, and the second one bounds the escapes the encoding adds.
+    const kept = text_utils.cutOutsideLinks(try arena.alloc(u8, max_bytes), masked);
+    const encoded = try text_utils.encodeTerminalSafe(arena, kept, std.math.maxInt(usize));
+    return alloc.dupe(u8, text_utils.cutOutsideLinks(try arena.alloc(u8, max_bytes), encoded.bytes));
 }
 
 fn objectValue(value: std.json.Value) ?std.json.ObjectMap {
@@ -823,6 +855,21 @@ test "formatHttpErrorMessage masks structured and fallback secrets" {
     try std.testing.expect(std.mem.find(u8, fallback, secret) == null);
 }
 
+test "formatHttpErrorMessage masks a standalone AI Gateway key and Google token that an error quotes" {
+    const alloc = std.testing.allocator;
+    const structured = try formatHttpErrorMessage(
+        alloc,
+        .unauthorized,
+        "{\"error\":{\"code\":\"invalid_api_key\",\"message\":\"key vck_Fk0Fk0Fk0Fk0Fk0Fk0Fk0Fk0Fk0Fk0 is not valid\"}}",
+    );
+    defer alloc.free(structured);
+    try std.testing.expectEqualStrings("API access denied · HTTP 401 · invalid_api_key: key [redacted] is not valid", structured);
+
+    const fallback = try formatHttpErrorMessage(alloc, .unauthorized, "token ya29.a0AfB_fakeAccessToken0123456789abcdef expired");
+    defer alloc.free(fallback);
+    try std.testing.expectEqualStrings("HTTP 401: token [redacted] expired", fallback);
+}
+
 test "formatHttpErrorNotice keeps the provider message and puts Token Pass rows after it" {
     const alloc = std.testing.allocator;
     const detail =
@@ -879,6 +926,19 @@ test "formatHttpErrorNotice keeps Token Pass rows for a param-only denial" {
 
     try std.testing.expect(std.mem.startsWith(u8, notice.body, "This model requires an active Vercel Token Pass."));
     try std.testing.expect(std.mem.find(u8, notice.body, "Subscribe to Token Pass") != null);
+}
+
+test "formatHttpErrorNotice masks a secret the provider cut short" {
+    const alloc = std.testing.allocator;
+    const detail =
+        \\{"error":{"message":"Key ghp_SplitSecret123456... was rejected."}}
+    ;
+    const notice = try formatHttpErrorNotice(alloc, .unauthorized, detail);
+    defer notice.deinit(alloc);
+
+    try std.testing.expect(std.mem.find(u8, notice.body, "ghp_Split") == null);
+    try std.testing.expect(std.mem.find(u8, notice.body, "[redacted]") != null);
+    try std.testing.expect(std.mem.endsWith(u8, notice.body, "was rejected."));
 }
 
 test "formatHttpErrorNotice names a quota code and no provider" {

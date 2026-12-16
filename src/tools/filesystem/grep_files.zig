@@ -14,11 +14,12 @@ const text_utils = @import("../../core/shared/text_utils.zig");
 const tool_dispatch = @import("../../core/tooling/tool_dispatch.zig");
 const tool_args = @import("../../core/tooling/tool_args.zig");
 const tool_result_errors = @import("../../core/tooling/tool_result_errors.zig");
+const tool_repair = @import("../../core/tool_repair/tool_repair.zig");
 
 const Allocator = std.mem.Allocator;
 
 const output_cap = grep_search.output_cap;
-const context_lines_cap: usize = 5;
+pub const context_lines_cap: usize = 5;
 const context_file_byte_cap: usize = 200 * 1024;
 
 const OutputMode = enum {
@@ -55,12 +56,26 @@ pub const Input = struct {
     }
 };
 
+/// The fields grep_files takes, in the order its schema advertises them
+/// (`src/builtins/tools.zig` pins the two lists equal).
+pub const fields = [_][]const u8{ "pattern", "path", "include", "case_insensitive", "mode", "context_lines", "head_limit", "offset" };
+
+/// grep_files's rules for validate-then-repair at intake (`src/core/tool_repair/`).
+pub const input_rules: tool_repair.ToolRules = .{ .repair_fn = repairCountAlias };
+
+/// `limit`, the result count other search tools take, means head_limit.
+/// Nothing else is guessed: a typo gets decode's correction instead.
+fn repairCountAlias(_: ?*const anyopaque, arena: Allocator, object: *std.json.ObjectMap) Allocator.Error!?[]const u8 {
+    return tool_repair.moveAlias(arena, object, "limit", "head_limit");
+}
+
 /// Decodes grep_files JSON into an owned Input released by ToolInput.deinit.
 pub fn decode(ctx: tool_dispatch.DispatchContext, args_json: []const u8) tool_dispatch.DispatchError!tool_dispatch.DecodeResult {
     var args: tool_args.ArgsDecoder = .{ .alloc = ctx.allocator, .scratch = ctx.scratch_allocator, .tool = "grep_files" };
     var parsed = args.parse(args_json) catch |err| return .{ .failure = try args.takeFailure(err) };
     defer parsed.deinit();
     const object = parsed.value.object;
+    args.checkFields(object, &fields, &.{"pattern"}) catch |err| return .{ .failure = try args.takeFailure(err) };
     const pattern = args.requiredString(object, "pattern") catch |err| return .{ .failure = try args.takeFailure(err) };
     const path_string = args.optionalString(object, "path") catch |err| return .{ .failure = try args.takeFailure(err) };
     const include_string = args.optionalString(object, "include") catch |err| return .{ .failure = try args.takeFailure(err) };
@@ -688,7 +703,8 @@ fn dispatchGrepFilesRaw(alloc: Allocator, workspace_root: []const u8, args_json:
 }
 
 test "grep_files decode parses its arguments in the scratch allocator and leaves only the input in the turn" {
-    const arguments = "{\"pattern\":\"needle\",\"pad\":[" ++ text_utils.repeat("1,", 16 * 1024) ++ "0]}";
+    // The null field's escaped name decodes to 8 KiB, which only the parse holds.
+    const arguments = "{\"pattern\":\"needle\",\"" ++ text_utils.repeat("\\u0070", 8 * 1024) ++ "\":null}";
     var turn: testing_allocator.TurnArena = .init();
     defer turn.deinit();
     const input = switch (try decode(.{ .allocator = turn.allocator(), .scratch_allocator = std.testing.allocator }, arguments)) {
@@ -1075,6 +1091,23 @@ test "grep_files decodes invalid argument shapes as failures" {
     try expectDecodeFailure("{\"pattern\":\"needle\",\"case_insensitive\":\"true\"}", "grep_files field \"case_insensitive\" must be a boolean");
     try expectDecodeFailure("{\"pattern\":\"needle\",\"mode\":\"files\"}", "grep_files field \"mode\" must be one of matches, files_with_matches, count");
     try expectDecodeFailure("{\"pattern\":\"needle\",\"mode\":2}", "grep_files field \"mode\" must be a string");
+}
+
+test "FXC-4866: grep_files names the fields it does not take and a wrong pattern in one refusal" {
+    const fields_note = "; its fields are pattern, path, include, case_insensitive, mode, context_lines, head_limit, offset";
+    try expectDecodeFailure("{\"query\":\"needle\",\"limit\":5}", "grep_files has no fields \"query\", \"limit\"; requires string field \"pattern\"" ++ fields_note);
+    try expectDecodeFailure("{\"pattern\":null,\"glob\":\"*.zig\"}", "grep_files has no field \"glob\"; field \"pattern\" must be a string" ++ fields_note);
+}
+
+test "grep_files refuses a field it does not take before searching, and names its fields" {
+    const fields_note = "; its fields are pattern, path, include, case_insensitive, mode, context_lines, head_limit, offset";
+    try expectDecodeFailure("{\"pattern\":\"needle\",\"head_limt\":1}", "grep_files has no field \"head_limt\"" ++ fields_note);
+    try expectDecodeFailure("{\"pattern\":\"needle\",\"limit\":1}", "grep_files has no field \"limit\"" ++ fields_note);
+    try expectDecodeFailure("{\"pattern\":\"needle\",\"head_limit\":2,\"limit\":1}", "grep_files has no field \"limit\"" ++ fields_note);
+    // grep's zero rule stays: head_limit has no zero-as-absent.
+    try expectDecodeFailure("{\"pattern\":\"needle\",\"head_limit\":0}", "grep_files field \"head_limit\" must be a positive integer");
+    // A null asks for nothing, so it changes no page.
+    try expectDecodeInput("{\"pattern\":\"needle\",\"limit\":null,\"head_limit\":2}", "needle", ".", null, false, 2, 0);
 }
 
 test "grep_files validate preserves active raw pattern and path values" {

@@ -5,6 +5,8 @@
     ir_size.py --libllvm <libLLVM.dylib> sparse-constants <in.bc> <out.bc>
     ir_size.py --libllvm <libLLVM.dylib> overlay-constants <in.bc> <out.bc>
     ir_size.py --libllvm <libLLVM.dylib> overlay-pointer-constants <in.bc> <out.bc>
+    ir_size.py --libllvm <libLLVM.dylib> zero-fill-globals <in.bc> <out.bc>
+    ir_size.py --libllvm <libLLVM.dylib> compact-error-names <in.bc> <out.bc>
     ir_size.py --libllvm <libLLVM.dylib> expand-constant-exprs <in.bc> <out.bc>
     ir_size.py --libllvm <libLLVM.dylib> swap-compares <in.bc> <out.bc>
     ir_size.py --libllvm <libLLVM.dylib> widen-constants <in.bc> <out.bc>
@@ -15,9 +17,10 @@
     ir_size.py --libllvm <libLLVM.dylib> opt-size <in.bc> <out.bc> --functions <names.txt>
     ir_size.py --libllvm <libLLVM.dylib> name-functions <in.bc> <out.bc>
     ir_size.py --libllvm <libLLVM.dylib> tail-merge-strings <in.bc> <out.bc>
-    ir_size.py --libllvm <libLLVM.dylib> cold-memops [--min-bytes N] <in.bc> <out.bc>
+    ir_size.py --libllvm <libLLVM.dylib> cold-memops [--min-bytes N] [--fixed-helpers] [--max-helper-bytes N] [--min-helper-uses N] <in.bc> <out.bc>
     ir_size.py --libllvm <libLLVM.dylib> compress-cold-rodata [--exclude-functions <names.txt>] [--max-chunk-bytes N] <in.bc> <out.bc>
     ir_size.py --libllvm <libLLVM.dylib> cold-arm64-scheduling [--exclude-functions <names.txt>] <in.bc> <out.bc>
+    ir_size.py --libllvm <libLLVM.dylib> zeroext-i16 <in.bc> <out.bc>
 
 outline-helpers marks small shared std helpers as noinline: the allocator's
 slice free, remap, and aligned allocation, the writer's write, writeAll,
@@ -229,6 +232,11 @@ ZERO_FILL_MAX_STORES = 8
 # llvm.memcpy / llvm.memmove / llvm.memset intrinsics strictly longer than this
 # many bytes into nobuiltin libc calls so codegen does not unroll them inline.
 COLD_MEMOP_MIN_BYTES = 16
+COLD_MEMOP_MAX_HELPER_BYTES = 128
+COLD_MEMOP_MIN_HELPER_USES = 24
+COLD_MEMOP_HELPER_CHUNK_BYTES = 64
+COLD_MEMOP_HELPER_PREFIX = "__pgso_cold_"
+PRESERVE_ALL_CALL_CONV = 15
 COLD_MEMOP_INTRINSICS = {
     "llvm.memcpy.p0.p0.i64": ("memcpy", False),
     "llvm.memmove.p0.p0.i64": ("memmove", False),
@@ -487,6 +495,16 @@ class Llvm:
         self.ConstPtrToInt = f("LLVMConstPtrToInt", P, P, P)
         self.ConstSub = f("LLVMConstSub", P, P, P)
         self.ConstTrunc = f("LLVMConstTrunc", P, P, P)
+        self.SetFunctionCallConv = f("LLVMSetFunctionCallConv", None, P, C.c_uint)
+        self.SetInstructionCallConv = f("LLVMSetInstructionCallConv", None, P, C.c_uint)
+        self.BuildRetVoid = f("LLVMBuildRetVoid", P, P)
+
+    def bind_zeroext_i16(self) -> None:
+        # Missing optional-pass symbols must not prevent earlier passes from running.
+        self.TailCallKind = self._fn("LLVMGetTailCallKind", C.c_uint, P)
+        self.NumOperandBundles = self._fn("LLVMGetNumOperandBundles", C.c_uint, P)
+        self.CalledFunctionType = self._fn("LLVMGetCalledFunctionType", P, P)
+        self.InstructionCallConv = self._fn("LLVMGetInstructionCallConv", C.c_uint, P)
 
     def _fn(self, name, res, *args):
         # A library that is not libLLVM, or an LLVM without this function,
@@ -2927,30 +2945,128 @@ def cold_arm64_scheduling(
     }
 
 
+FAST_CALL_CONV = 8
+MUST_TAIL = 2
+RETURN_INDEX = 0
+
+
+def _speed_optimized(llvm: Llvm, fn, size: tuple[int, ...]) -> bool:
+    # As in ir_cold_pre_minsize.inspect: neither size attribute means hot.
+    return not any(llvm.GetEnumAttrAt(fn, FUNCTION_INDEX, attr) for attr in size)
+
+
+def _can_zeroextend_call(
+    llvm: Llvm, fn, call, incompatible: tuple[int, ...], size: tuple[int, ...]
+) -> bool:
+    if not llvm.IsACallInst(call) or llvm.CalledValue(call) != fn:
+        return False
+    if llvm.InstructionCallConv(call) != FAST_CALL_CONV or llvm.CalledFunctionType(call) != llvm.GlobalValueType(fn):
+        return False
+    if llvm.TailCallKind(call) == MUST_TAIL or llvm.NumOperandBundles(call):
+        return False
+    if any(llvm.CallSiteEnumAttr(call, RETURN_INDEX, attr) for attr in incompatible):
+        return False
+    # A direct call can also pass the same function as a pointer argument.
+    if any(llvm.GetOperand(call, i) == fn for i in range(llvm.NumArgOperands(call))):
+        return False
+    caller = llvm.BlockParent(llvm.InstParent(call))
+    return not _speed_optimized(llvm, caller, size)
+
+
+def _zeroext_calls(
+    llvm: Llvm, fn, i16, incompatible: tuple[int, ...], naked: int, size: tuple[int, ...]
+) -> list:
+    if llvm.IsDeclaration(fn) or llvm.GetLinkage(fn) not in (INTERNAL_LINKAGE, PRIVATE_LINKAGE):
+        return []
+    if llvm.FunctionCallConv(fn) != FAST_CALL_CONV or llvm.GetReturnType(llvm.GlobalValueType(fn)) != i16:
+        return []
+    if (
+        _speed_optimized(llvm, fn, size)
+        or llvm.GetEnumAttrAt(fn, FUNCTION_INDEX, naked)
+        or any(llvm.GetEnumAttrAt(fn, RETURN_INDEX, attr) for attr in incompatible)
+    ):
+        return []
+    calls = _users(llvm, fn)
+    if not calls or not all(_can_zeroextend_call(llvm, fn, call, incompatible, size) for call in calls):
+        return []
+    # The caller's return ABI must also match a musttail call it makes.
+    if any(llvm.IsACallInst(inst) and llvm.TailCallKind(inst) == MUST_TAIL for inst in _instructions(llvm, fn)):
+        return []
+    return calls
+
+
+def zeroext_i16(llvm: Llvm, source: pathlib.Path, output: pathlib.Path) -> dict:
+    """Let arm64 callers branch on the register without first masking off high bits."""
+    llvm.bind_zeroext_i16()
+    ctx, mod = llvm.load(source)
+    i16 = llvm.Int16Ty(ctx)
+    incompatible = tuple(llvm.kind(name) for name in ("signext", "noext", "inreg", "zeroext"))
+    naked = llvm.kind("naked")
+    size = tuple(llvm.kind(name) for name in ("minsize", "optsize"))
+    if not all((*incompatible, naked, *size)):
+        raise PassError("LLVM does not recognize the i16 return or function size attributes")
+    attr = llvm.CreateEnumAttr(ctx, llvm.kind("zeroext"), 0)
+    changed_functions = changed_calls = 0
+    fn = llvm.FirstFunction(mod)
+    while fn:
+        calls = _zeroext_calls(llvm, fn, i16, incompatible, naked, size)
+        if calls:
+            llvm.AddAttr(fn, RETURN_INDEX, attr)
+            for call in calls:
+                llvm.AddCallSiteAttr(call, RETURN_INDEX, attr)
+            changed_functions += 1
+            changed_calls += len(calls)
+        fn = llvm.NextFunction(fn)
+    llvm.save(mod, output)
+    return {"pass": "zeroext-i16", "functions": changed_functions, "calls": changed_calls}
+
+
 def cold_memops(
     llvm: Llvm,
     source: pathlib.Path,
     output: pathlib.Path,
     *,
     min_bytes: int = COLD_MEMOP_MIN_BYTES,
+    fixed_helpers: bool = False,
+    max_helper_bytes: int = COLD_MEMOP_MAX_HELPER_BYTES,
+    min_helper_uses: int = COLD_MEMOP_MIN_HELPER_USES,
 ) -> dict:
     """Inside `minsize` functions, rewrite non-volatile constant-length memory
     intrinsics strictly larger than `min_bytes` into `nobuiltin` libc calls.
 
-    Hot functions without `minsize` keep inline copies and fills; volatile
-    operations, variable lengths, inline-only intrinsics, and lengths at or
-    under `min_bytes` are left untouched.
+    With `fixed_helpers`, frequent `memcpy` and constant-byte `memset` sites
+    within `(min_bytes, max_helper_bytes]` (at least `min_helper_uses` uses)
+    instead call internal `preserve_allcc` leaf helpers built from chunked
+    `<= 64 B` `llvm.*.inline` intrinsics (`align 1`, `noinline`, `nounwind`,
+    `"nooutline"`), so callers drop length setup without `rep movsb`/`stosb`
+    or XMM clobbers. `memmove`, volatile sites, non-`addrspace(0)` pointers,
+    and symbol collisions fall back cleanly.
     """
     if min_bytes < 0:
         raise PassError("--min-bytes must be non-negative")
+    if max_helper_bytes < 0:
+        raise PassError("--max-helper-bytes must be non-negative")
+    if min_helper_uses < 1:
+        raise PassError("--min-helper-uses must be at least 1")
     ctx, mod = llvm.load(source)
     minsize_kind = llvm.kind("minsize")
     nobuiltin_attr = llvm.CreateEnumAttr(ctx, llvm.kind("nobuiltin"), 0)
+    void_ty = llvm.VoidTy(ctx)
     ptr_ty = llvm.PointerType(ctx, 0)
+    i1_ty = llvm.IntTy(ctx, 1)
+    i8_ty = llvm.Int8Ty(ctx)
     i32_ty = llvm.Int32Ty(ctx)
     i64_ty = llvm.Int64Ty(ctx)
     builder = llvm.CreateBuilder(ctx)
     libc_targets: dict[str, tuple[object, object] | None] = {}
+
+    def symbol_exists(raw_name: bytes) -> bool:
+        return bool(
+            llvm.GetNamedFunction(mod, raw_name)
+            or llvm.GetNamedGlobal(mod, raw_name)
+            or llvm.GetNamedAlias(mod, raw_name, len(raw_name))
+            or llvm.GetNamedIFunc(mod, raw_name, len(raw_name))
+        )
 
     def get_libc_target(libc_name: str, is_memset: bool):
         if libc_name in libc_targets:
@@ -2969,11 +3085,7 @@ def cold_memops(
                 libc_targets[libc_name] = None
                 return None
             target_fn = existing
-        elif (
-            llvm.GetNamedGlobal(mod, raw_name)
-            or llvm.GetNamedAlias(mod, raw_name, len(raw_name))
-            or llvm.GetNamedIFunc(mod, raw_name, len(raw_name))
-        ):
+        elif symbol_exists(raw_name):
             libc_targets[libc_name] = None
             return None
         else:
@@ -2985,10 +3097,32 @@ def cold_memops(
         libc_targets[libc_name] = (target_fn, fn_type)
         return libc_targets[libc_name]
 
+    def helper_key(inst, libc_name: str, is_memset: bool, n: int):
+        if not fixed_helpers or libc_name == "memmove" or n > max_helper_bytes:
+            return None
+        if llvm.FirstUse(inst):
+            return None
+        dst = llvm.GetOperand(inst, 0)
+        if llvm.PointerAddressSpace(llvm.TypeOf(dst)) != 0:
+            return None
+        if is_memset:
+            val = llvm.GetOperand(inst, 1)
+            if not llvm.IsAConstantInt(val):
+                return None
+            return ("memset", n, int(llvm.ConstZExt(val)) & 0xFF)
+        src = llvm.GetOperand(inst, 1)
+        if llvm.PointerAddressSpace(llvm.TypeOf(src)) != 0:
+            return None
+        return ("memcpy", n, None)
+
     summary = {
         "pass": "cold-memops",
         "min_bytes": min_bytes,
+        "fixed_helpers": fixed_helpers,
         "minsize_functions": 0,
+        "helper_functions": 0,
+        "helper_calls": 0,
+        "helper_bytes": 0,
         "rewritten_memcpy": 0,
         "rewritten_memmove": 0,
         "rewritten_memset": 0,
@@ -2999,12 +3133,149 @@ def cold_memops(
         "skipped_non_constant": 0,
         "skipped_small": 0,
         "skipped_signature": 0,
+        "skipped_helper_collision": 0,
     }
+
+    fixed_targets: dict[tuple[str, int, int | None], tuple[object, object]] = {}
+    if fixed_helpers and max_helper_bytes > min_bytes:
+        key_counts: dict[tuple[str, int, int | None], int] = {}
+        fn = llvm.FirstFunction(mod)
+        while fn:
+            if not llvm.IsDeclaration(fn):
+                fn_name = llvm.name(fn)
+                if (
+                    fn_name not in ("memcpy", "memmove", "memset")
+                    and not fn_name.startswith(COLD_MEMOP_HELPER_PREFIX)
+                    and bool(llvm.GetEnumAttrAt(fn, FUNCTION_INDEX, minsize_kind))
+                ):
+                    for inst in _instructions(llvm, fn):
+                        if not llvm.IsACallInst(inst) or not llvm.IsAIntrinsic(inst):
+                            continue
+                        callee = llvm.CalledValue(inst)
+                        if not callee or not llvm.IsAFunction(callee):
+                            continue
+                        spec = COLD_MEMOP_INTRINSICS.get(llvm.name(callee))
+                        if spec is None or llvm.NumArgOperands(inst) != 4:
+                            continue
+                        vol = llvm.GetOperand(inst, 3)
+                        if not llvm.IsAConstantInt(vol) or llvm.ConstZExt(vol) != 0:
+                            continue
+                        length = llvm.GetOperand(inst, 2)
+                        if not llvm.IsAConstantInt(length):
+                            continue
+                        n = int(llvm.ConstZExt(length))
+                        if n <= min_bytes:
+                            continue
+                        key = helper_key(inst, spec[0], spec[1], n)
+                        if key is not None:
+                            key_counts[key] = key_counts.get(key, 0) + 1
+            fn = llvm.NextFunction(fn)
+
+        inline_intrinsics: dict[bool, tuple[object, object] | None] = {}
+
+        def get_inline_intrinsic(is_memset: bool):
+            if is_memset in inline_intrinsics:
+                return inline_intrinsics[is_memset]
+            iname = "llvm.memset.inline.p0.i64" if is_memset else "llvm.memcpy.inline.p0.p0.i64"
+            raw = iname.encode()
+            ptys = (P * 4)(ptr_ty, i8_ty if is_memset else ptr_ty, i64_ty, i1_ty)
+            fty = llvm.FunctionType(void_ty, ptys, 4, 0)
+            existing = llvm.GetNamedFunction(mod, raw)
+            if existing:
+                if not llvm.IsDeclaration(existing) or llvm.GlobalValueType(existing) != fty:
+                    inline_intrinsics[is_memset] = None
+                    return None
+                ifn = existing
+            elif symbol_exists(raw):
+                inline_intrinsics[is_memset] = None
+                return None
+            else:
+                ifn = llvm.AddFunction(mod, raw, fty)
+                if llvm.name(ifn) != iname:
+                    llvm.DeleteFunction(ifn)
+                    inline_intrinsics[is_memset] = None
+                    return None
+            inline_intrinsics[is_memset] = (ifn, fty)
+            return inline_intrinsics[is_memset]
+
+        fn_attrs = (
+            llvm.CreateEnumAttr(ctx, llvm.kind("noinline"), 0),
+            llvm.CreateEnumAttr(ctx, llvm.kind("nounwind"), 0),
+            llvm.CreateEnumAttr(ctx, llvm.kind("willreturn"), 0),
+            llvm.CreateEnumAttr(ctx, llvm.kind("nofree"), 0),
+            llvm.CreateEnumAttr(ctx, llvm.kind("nosync"), 0),
+            llvm.CreateStringAttr(ctx, b"nooutline", 9, b"", 0),
+        )
+        align1_attr = llvm.CreateEnumAttr(ctx, llvm.kind("align"), 1)
+        writeonly_attr = llvm.CreateEnumAttr(ctx, llvm.kind("writeonly"), 0)
+        readonly_attr = llvm.CreateEnumAttr(ctx, llvm.kind("readonly"), 0)
+        false_val = llvm.ConstInt(i1_ty, 0, 0)
+
+        for key in sorted(k for k, c in key_counts.items() if c >= min_helper_uses):
+            op, n, fill = key
+            is_memset = op == "memset"
+            intr = get_inline_intrinsic(is_memset)
+            if intr is None:
+                continue
+            hname = f"{COLD_MEMOP_HELPER_PREFIX}{op}_{n}" + ("" if fill is None else f"_{fill}")
+            raw_hname = hname.encode()
+            if symbol_exists(raw_hname):
+                summary["skipped_helper_collision"] += 1
+                continue
+            ptys = (P * 1)(ptr_ty) if is_memset else (P * 2)(ptr_ty, ptr_ty)
+            hfty = llvm.FunctionType(void_ty, ptys, 1 if is_memset else 2, 0)
+            hfn = llvm.AddFunction(mod, raw_hname, hfty)
+            if llvm.name(hfn) != hname:
+                llvm.DeleteFunction(hfn)
+                summary["skipped_helper_collision"] += 1
+                continue
+            llvm.SetLinkage(hfn, INTERNAL_LINKAGE)
+            llvm.SetFunctionCallConv(hfn, PRESERVE_ALL_CALL_CONV)
+            for attr in fn_attrs:
+                llvm.AddAttr(hfn, FUNCTION_INDEX, attr)
+            llvm.AddAttr(hfn, 1, writeonly_attr)
+            if not is_memset:
+                llvm.AddAttr(hfn, 2, readonly_attr)
+            bb = llvm.AppendBlock(ctx, hfn, b"entry")
+            llvm.PositionAtEnd(builder, bb)
+            p_dst = llvm.GetParam(hfn, 0)
+            p_src = None if is_memset else llvm.GetParam(hfn, 1)
+            intr_fn, intr_fty = intr
+            fill_val = llvm.ConstInt(i8_ty, fill, 0) if is_memset else None
+            # Emit <= 64 B inline chunks so x86_64 codegen lowers every size
+            # 17..128 to fixed mov sequences with no rep movsb/stosb or XMM use.
+            off = 0
+            while off < n:
+                chunk = min(COLD_MEMOP_HELPER_CHUNK_BYTES, n - off)
+                if off == 0:
+                    dst_ptr = p_dst
+                    src_ptr = p_src
+                else:
+                    off_idx = (P * 1)(llvm.ConstInt(i64_ty, off, 0))
+                    dst_ptr = llvm.BuildGEP2(builder, i8_ty, p_dst, off_idx, 1, b"")
+                    src_ptr = None if is_memset else llvm.BuildGEP2(builder, i8_ty, p_src, off_idx, 1, b"")
+                chunk_val = llvm.ConstInt(i64_ty, chunk, 0)
+                if is_memset:
+                    icall = llvm.BuildCall2(
+                        builder, intr_fty, intr_fn, (P * 4)(dst_ptr, fill_val, chunk_val, false_val), 4, b""
+                    )
+                    llvm.AddCallSiteAttr(icall, 1, align1_attr)
+                else:
+                    icall = llvm.BuildCall2(
+                        builder, intr_fty, intr_fn, (P * 4)(dst_ptr, src_ptr, chunk_val, false_val), 4, b""
+                    )
+                    llvm.AddCallSiteAttr(icall, 1, align1_attr)
+                    llvm.AddCallSiteAttr(icall, 2, align1_attr)
+                off += chunk
+            llvm.BuildRetVoid(builder)
+            fixed_targets[key] = (hfn, hfty)
+            summary["helper_functions"] += 1
+
     fn = llvm.FirstFunction(mod)
     while fn:
         if not llvm.IsDeclaration(fn):
             fn_name = llvm.name(fn)
-            if fn_name not in ("memcpy", "memmove", "memset"):
+            if fn_name not in ("memcpy", "memmove", "memset") and not fn_name.startswith(COLD_MEMOP_HELPER_PREFIX):
                 is_minsize = bool(llvm.GetEnumAttrAt(fn, FUNCTION_INDEX, minsize_kind))
                 if is_minsize:
                     summary["minsize_functions"] += 1
@@ -3035,6 +3306,27 @@ def cold_memops(
                         summary["skipped_small"] += 1
                         continue
                     libc_name, is_memset = spec
+                    key = helper_key(inst, libc_name, is_memset, n)
+                    if key in fixed_targets:
+                        hfn, hfty = fixed_targets[key]
+                        llvm.PositionBefore(builder, inst)
+                        dst = llvm.GetOperand(inst, 0)
+                        if is_memset:
+                            call = llvm.BuildCall2(builder, hfty, hfn, (P * 1)(dst), 1, b"")
+                        else:
+                            src = llvm.GetOperand(inst, 1)
+                            call = llvm.BuildCall2(builder, hfty, hfn, (P * 2)(dst, src), 2, b"")
+                        llvm.SetInstructionCallConv(call, PRESERVE_ALL_CALL_CONV)
+                        loc = llvm.DebugLoc(inst)
+                        if loc:
+                            llvm.SetDebugLoc(call, loc)
+                        llvm.Erase(inst)
+                        summary["helper_calls"] += 1
+                        summary["helper_bytes"] += n
+                        summary[f"rewritten_{libc_name}"] += 1
+                        summary["rewritten_calls"] += 1
+                        summary["rewritten_bytes"] += n
+                        continue
                     resolved = get_libc_target(libc_name, is_memset)
                     if resolved is None:
                         summary["skipped_signature"] += 1
@@ -4624,6 +4916,7 @@ def main(argv: list[str] | None = None) -> int:
             "cold-memops",
             "compress-cold-rodata",
             "cold-arm64-scheduling",
+            "zeroext-i16",
         ),
     )
     parser.add_argument("source", type=pathlib.Path)
@@ -4631,6 +4924,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--functions", type=pathlib.Path)
     parser.add_argument("--exclude-functions", type=pathlib.Path)
     parser.add_argument("--min-bytes", type=int)
+    parser.add_argument("--fixed-helpers", action="store_true")
+    parser.add_argument("--max-helper-bytes", type=int)
+    parser.add_argument("--min-helper-uses", type=int)
     parser.add_argument("--max-chunk-bytes", type=int)
     args = parser.parse_args(argv)
     if (args.output is None) != (args.command in ("check-outlined", "dropped-outputs")):
@@ -4644,6 +4940,12 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--exclude-functions goes only with cold-arm64-scheduling or compress-cold-rodata")
     if args.min_bytes is not None and args.command != "cold-memops":
         parser.error("--min-bytes goes only with cold-memops")
+    if args.fixed_helpers and args.command != "cold-memops":
+        parser.error("--fixed-helpers goes only with cold-memops")
+    if (args.max_helper_bytes is not None or args.min_helper_uses is not None) and (
+        args.command != "cold-memops" or not args.fixed_helpers
+    ):
+        parser.error("--max-helper-bytes and --min-helper-uses require cold-memops --fixed-helpers")
     if args.max_chunk_bytes is not None and args.command != "compress-cold-rodata":
         parser.error("--max-chunk-bytes goes only with compress-cold-rodata")
     try:
@@ -4658,7 +4960,21 @@ def main(argv: list[str] | None = None) -> int:
             summary = opt_size(llvm, args.source, args.output, args.functions)
         elif args.command == "cold-memops":
             min_bytes = COLD_MEMOP_MIN_BYTES if args.min_bytes is None else args.min_bytes
-            summary = cold_memops(llvm, args.source, args.output, min_bytes=min_bytes)
+            max_helper_bytes = (
+                COLD_MEMOP_MAX_HELPER_BYTES if args.max_helper_bytes is None else args.max_helper_bytes
+            )
+            min_helper_uses = (
+                COLD_MEMOP_MIN_HELPER_USES if args.min_helper_uses is None else args.min_helper_uses
+            )
+            summary = cold_memops(
+                llvm,
+                args.source,
+                args.output,
+                min_bytes=min_bytes,
+                fixed_helpers=args.fixed_helpers,
+                max_helper_bytes=max_helper_bytes,
+                min_helper_uses=min_helper_uses,
+            )
         elif args.command == "compress-cold-rodata":
             max_chunk = COLD_RODATA_MAX_CHUNK_BYTES if args.max_chunk_bytes is None else args.max_chunk_bytes
             summary = compress_cold_rodata(
@@ -4689,6 +5005,7 @@ def main(argv: list[str] | None = None) -> int:
                 "minsize-functions": minsize_functions,
                 "name-functions": name_functions,
                 "tail-merge-strings": tail_merge_strings,
+                "zeroext-i16": zeroext_i16,
             }[args.command]
             summary = run(llvm, args.source, args.output)
     except (OSError, PassError) as error:

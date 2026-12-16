@@ -8,6 +8,7 @@ const command_output_runtime = @import("command_output_runtime.zig");
 const source_preparation = @import("source_preparation.zig");
 const transcript_runtime = @import("runtime.zig");
 const transcript_store = @import("store.zig");
+const replaceable_line = @import("replaceable_line.zig");
 const question_resolution = @import("../render_engine/question_resolution.zig");
 
 const Allocator = std.mem.Allocator;
@@ -69,8 +70,7 @@ pub const ResumeProjection = struct {
         const entry_id = entry.id();
         try transcript_store.appendBuiltEntry(&self.runtime, self.alloc, entry);
         self.runtime.notebook.next_entry_id +%= 1;
-        self.runtime.notebook.replaceable_last_line = false;
-        self.runtime.notebook.replaceable_start = 0;
+        replaceable_line.end(&self.runtime.notebook);
         return entry_id;
     }
 
@@ -145,10 +145,7 @@ pub const ResumeProjection = struct {
 
     pub fn appendAssistantText(self: *ResumeProjection, text: []const u8) !void {
         if (text.len == 0) return;
-        if (self.runtime.tailAssistantSegments()) |segments| {
-            try segments.text.appendSlice(self.alloc, text);
-            return;
-        }
+        if (try transcript_store.appendTailReplyText(&self.runtime, self.alloc, text) != null) return;
         var segments: transcript_runtime.AssistantTurnSegments = .{};
         errdefer segments.deinit(self.alloc);
         try segments.text.appendSlice(self.alloc, text);
@@ -434,8 +431,8 @@ pub const ResumeProjection = struct {
 
         if (!retention_changed) {
             self.runtime.notebook.transcript.clearRetainingCapacity();
-            self.runtime.notebook.replaceable_last_line = false;
-            self.runtime.notebook.replaceable_start = 0;
+            // The clear removed the line, so the line ends with it.
+            replaceable_line.end(&self.runtime.notebook);
             _ = try transcript_store.appendCappedWithinCapacity(
                 &self.runtime.notebook.transcript,
                 self.alloc,
@@ -932,4 +929,26 @@ test "live resume projection releases every failed detached build" {
         checkLiveResumeProjectionAllocationFailures,
         .{},
     );
+}
+
+test "a resumed reply's text that fails an allocation leaves the reply and the dirty floor as they were" {
+    // #6571's deep review: the projection noted the reply as changed before
+    // the append that can fail.
+    const derived = @import("derived/derived.zig");
+    const alloc = testing_allocator.no_resize;
+    var source: TranscriptRuntime = .{};
+    source.layout.cols = 80;
+    defer source.deinit(alloc);
+    var failing = std.testing.FailingAllocator.init(alloc, .{});
+    var projection = try ResumeProjection.initEmpty(failing.allocator(), &source, 42, 1);
+    defer projection.deinit();
+    try projection.appendAssistantText("one");
+    const segments = &projection.runtime.notebook.entries.items[0].assistant_turn.segments;
+    segments.text.shrinkAndFree(failing.allocator(), segments.text.items.len);
+    projection.runtime.notebook.derived.settle();
+
+    failing.fail_index = failing.alloc_index;
+    try std.testing.expectError(error.OutOfMemory, projection.appendAssistantText(" two"));
+    try std.testing.expectEqualStrings("one", segments.text.items);
+    try std.testing.expectEqual(derived.clean, projection.runtime.notebook.derived.floor());
 }

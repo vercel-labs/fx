@@ -470,28 +470,14 @@ const FetchBridge = struct {
         const io = io_mod.getIo();
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
-        while (true) switch (self.phase) {
-            .request_pending, .awaiting_response => |active| {
-                if (active != handle) return -2;
-                self.wake.waitUncancelable(io, &self.mutex);
-            },
-            .streaming => |active| {
-                if (active != handle) return -2;
+        while (true) switch (fetch_state.statusStep(self.phase, handle)) {
+            .wait => self.wake.waitUncancelable(io, &self.mutex),
+            .status => {
                 status_out.* = self.status;
                 return 1;
             },
-            .terminal => |terminal| {
-                if (terminal.handle != handle) return -2;
-                return switch (terminal.kind) {
-                    .success => result: {
-                        status_out.* = self.status;
-                        break :result 1;
-                    },
-                    .failure => -1,
-                    .aborted => -2,
-                };
-            },
-            else => return -2,
+            .failed => return -1,
+            .stale => return -2,
         };
     }
 
@@ -502,11 +488,7 @@ const FetchBridge = struct {
         const io = io_mod.getIo();
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
-        return switch (self.phase) {
-            .streaming => |active| if (active == handle) self.retry_after_seconds else -1,
-            .terminal => |terminal| if (terminal.handle == handle and terminal.kind == .success) self.retry_after_seconds else -1,
-            else => -1,
-        };
+        return if (fetch_state.statusStep(self.phase, handle) == .status) self.retry_after_seconds else -1;
     }
 
     fn next(raw: ?*anyopaque, handle: i32, out: []u8) i32 {
@@ -515,27 +497,27 @@ const FetchBridge = struct {
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
         while (true) {
-            const terminal_kind: ?fetch_state.TerminalKind = switch (self.phase) {
-                .streaming => |active| if (active == handle) null else return -2,
-                .terminal => |terminal| if (terminal.handle == handle) terminal.kind else return -2,
-                else => return -2,
-            };
-            if (terminal_kind) |kind| switch (kind) {
-                .failure => return -1,
-                .aborted => return -2,
-                .success => {},
-            };
-            const available = self.response.items.len - self.response_offset;
-            if (available > 0) {
-                const len = @min(out.len, available);
-                @memcpy(out[0..len], self.response.items[self.response_offset..][0..len]);
-                self.response_offset += len;
-                self.wake.broadcast(io);
-                return @intCast(len);
+            const unread = self.response.items.len - self.response_offset;
+            switch (fetch_state.readStep(self.phase, handle, unread)) {
+                .stale => return -2,
+                .failed => return -1,
+                .end => {
+                    self.response.clearRetainingCapacity();
+                    self.response_offset = 0;
+                    return 0;
+                },
+                .bytes => {
+                    const len = @min(out.len, unread);
+                    @memcpy(out[0..len], self.response.items[self.response_offset..][0..len]);
+                    self.response_offset += len;
+                    self.wake.broadcast(io);
+                    return @intCast(len);
+                },
+                .wait => {
+                    self.response.clearRetainingCapacity();
+                    self.response_offset = 0;
+                },
             }
-            self.response.clearRetainingCapacity();
-            self.response_offset = 0;
-            if (terminal_kind != null) return 0;
             // While no bytes arrive, the reader checks its request's cancel
             // flag and deadline every pulse, so a cancel the core sets, such
             // as a libfx steer cutting a reply short, does not wait for the

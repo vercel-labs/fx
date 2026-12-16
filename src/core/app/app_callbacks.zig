@@ -27,6 +27,7 @@ const core_input_runtime = @import("../input/runtime.zig");
 const app_worker_runtime = @import("app_worker_runtime.zig");
 const turn_capture = @import("../workspace/turn_capture.zig");
 const app_session_runtime = @import("app_session_runtime.zig");
+const session_persistence = @import("../session/session_persistence.zig");
 const runtime_profile = @import("../hosts/runtime_profile.zig");
 const change_tracker_mod = @import("../workspace/change_tracker.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
@@ -98,21 +99,18 @@ fn preparedDiffPayloadWithFullAllocator(
     );
 }
 
-const out_of_credits_options = [_]types.QuestionOption{
-    .{ .label = "I added credits, retry", .description = "Send the request again." },
-    .{ .label = "Switch to another model", .description = "Open the model picker with your message back in the composer." },
-    .{ .label = "Switch provider", .description = "Open /provider. Your message comes back after a switch." },
-    .{ .label = "Cancel this turn", .description = "Stop this request." },
-};
+const credits_retry: types.QuestionOption = .{ .label = "I added credits, retry", .description = "Send the request again." };
+const credits_switch_model: types.QuestionOption = .{ .label = "Switch to another model", .description = "Open the model picker with your message back in the composer." };
+/// Shared by the out-of-credits and daily-limit pickers.
+const switch_provider: types.QuestionOption = .{ .label = "Switch provider", .description = "Open /provider. Your message comes back after a switch." };
+const credits_cancel: types.QuestionOption = .{ .label = "Cancel this turn", .description = "Stop this request." };
+
+const out_of_credits_options = [_]types.QuestionOption{ credits_retry, credits_switch_model, switch_provider, credits_cancel };
 
 /// A subagent's wait continues on its own pick, and no provider switch ends
 /// it (`app_auth_runtime.zig` requestWaitsForAnswer), so its picker leaves
 /// out "Switch provider".
-const subagent_out_of_credits_options = [_]types.QuestionOption{
-    out_of_credits_options[0],
-    out_of_credits_options[1],
-    out_of_credits_options[3],
-};
+const subagent_out_of_credits_options = [_]types.QuestionOption{ credits_retry, credits_switch_model, credits_cancel };
 
 fn outOfCreditsOptions(subagent: bool) []const types.QuestionOption {
     return if (subagent) &subagent_out_of_credits_options else &out_of_credits_options;
@@ -139,8 +137,8 @@ const daily_limit_cancel: types.QuestionOption = .{ .label = "Cancel this turn",
 /// The Google AI Ultra plan's monthly allowance covers every Gemini model, so
 /// its picker offers a Gemini API key, not another model. Another provider
 /// works on either route; a subagent's picker leaves it out, as for credits.
-const plan_daily_limit_options = [_]types.QuestionOption{ daily_limit_api_key, out_of_credits_options[2], daily_limit_cancel };
-const key_daily_limit_options = [_]types.QuestionOption{ daily_limit_switch_model, out_of_credits_options[2], daily_limit_cancel };
+const plan_daily_limit_options = [_]types.QuestionOption{ daily_limit_api_key, switch_provider, daily_limit_cancel };
+const key_daily_limit_options = [_]types.QuestionOption{ daily_limit_switch_model, switch_provider, daily_limit_cancel };
 const subagent_plan_daily_limit_options = [_]types.QuestionOption{ daily_limit_api_key, daily_limit_cancel };
 const subagent_key_daily_limit_options = [_]types.QuestionOption{ daily_limit_switch_model, daily_limit_cancel };
 
@@ -156,7 +154,7 @@ fn dailyLimitChoice(on_google_plan: bool, subagent: bool, label: []const u8) age
         if (!std.mem.eql(u8, option.label, label)) continue;
         if (std.mem.eql(u8, label, daily_limit_switch_model.label)) return .switch_model;
         if (std.mem.eql(u8, label, daily_limit_api_key.label)) return .use_api_key;
-        if (std.mem.eql(u8, label, out_of_credits_options[2].label)) return .switch_provider;
+        if (std.mem.eql(u8, label, switch_provider.label)) return .switch_provider;
     }
     return .cancel;
 }
@@ -184,15 +182,19 @@ test "the daily-limit picker offers another provider to the main conversation on
     try std.testing.expectEqual(agent_runtime.DailyLimitChoice.cancel, dailyLimitChoice(true, false, ""));
 }
 
-/// The out-of-credits picker's choice for `label`, the option picked. Only a
-/// retry goes on with the turn, so only it marks `worker`'s work for Herdr.
-fn outOfCreditsChoice(worker: anytype, label: []const u8) agent_runtime.OutOfCreditsChoice {
-    if (std.mem.eql(u8, label, out_of_credits_options[0].label)) {
-        worker.markBeganWork();
-        return .retry;
+/// The out-of-credits picker's choice for `label`, the option picked; a
+/// label the picker did not offer, or Esc, cancels. Only a retry goes on
+/// with the turn, so only it marks `worker`'s work for Herdr.
+fn outOfCreditsChoice(worker: anytype, subagent: bool, label: []const u8) agent_runtime.OutOfCreditsChoice {
+    for (outOfCreditsOptions(subagent)) |option| {
+        if (!std.mem.eql(u8, option.label, label)) continue;
+        if (std.mem.eql(u8, label, credits_retry.label)) {
+            worker.markBeganWork();
+            return .retry;
+        }
+        if (std.mem.eql(u8, label, credits_switch_model.label)) return .switch_model;
+        if (std.mem.eql(u8, label, switch_provider.label)) return .switch_provider;
     }
-    if (std.mem.eql(u8, label, out_of_credits_options[1].label)) return .switch_model;
-    if (std.mem.eql(u8, label, out_of_credits_options[2].label)) return .switch_provider;
     return .cancel;
 }
 
@@ -205,14 +207,18 @@ test "only the out-of-credits retry marks the turn as working" {
     for (out_of_credits_options, expected) |option, choice| {
         var worker = worker_runtime.WorkerRuntime{};
         defer worker.deinit(alloc);
-        try std.testing.expectEqual(choice, outOfCreditsChoice(&worker, option.label));
+        try std.testing.expectEqual(choice, outOfCreditsChoice(&worker, false, option.label));
         try std.testing.expectEqual(choice == .retry, worker.takeBeganWork());
     }
     // Esc on the picker answers nothing, which cancels.
     var worker = worker_runtime.WorkerRuntime{};
     defer worker.deinit(alloc);
-    try std.testing.expectEqual(agent_runtime.OutOfCreditsChoice.cancel, outOfCreditsChoice(&worker, ""));
+    try std.testing.expectEqual(agent_runtime.OutOfCreditsChoice.cancel, outOfCreditsChoice(&worker, false, ""));
     try std.testing.expect(!worker.takeBeganWork());
+    // A label the picker did not offer cancels too: a subagent's picker
+    // has no provider switch, as the daily-limit picker reads its own.
+    try std.testing.expectEqual(agent_runtime.OutOfCreditsChoice.cancel, outOfCreditsChoice(&worker, true, "Switch provider"));
+    try std.testing.expectEqual(agent_runtime.OutOfCreditsChoice.switch_model, outOfCreditsChoice(&worker, true, "Switch to another model"));
 }
 
 test "prepared preview formatter preserves context and informative elision" {
@@ -520,6 +526,10 @@ pub fn Bindings(comptime App: type) type {
                     if (agent.session_persistence.v2 != null) SessionCallbacks.requestRecord else null
                 else
                     null,
+                .sync_session_log = if (comptime agents.hasAgentField(App, "session_persistence"))
+                    if (agent.session_persistence.v2 != null) SessionCallbacks.syncWritten else null
+                else
+                    null,
                 .session_log_turns = if (comptime agents.hasAgentField(App, "session_persistence"))
                     agent.session_persistence.v2 != null
                 else
@@ -539,6 +549,8 @@ pub fn Bindings(comptime App: type) type {
                 .push_tool_lifecycle = agentPushToolLifecycle,
                 .push_diff_block = agentPushDiffBlock,
                 .push_system_notice = agentPushSystemNotice,
+                .push_turn_failure_notice = agentPushTurnFailureNotice,
+                .turn_failure_told = if (comptime agents.hasAgentField(App, "turn_failure_told")) &agent.turn_failure_told else null,
                 .push_hook_notice = agentPushHookNotice,
                 .push_interactive_notice = agentPushInteractiveNotice,
                 .push_context_notice = agentPushContextNotice,
@@ -597,6 +609,7 @@ pub fn Bindings(comptime App: type) type {
                 deps.turn_ends_by_explicit_cancel = agentTurnEndsByExplicitCancel;
                 deps.stop_steering_detached_commands = agentStopSteeringDetachedCommands;
             }
+            if (comptime @hasDecl(@TypeOf(agent.worker), "handedOff")) deps.turn_handed_off = agentTurnHandedOff;
             if (comptime @hasDecl(@TypeOf(agent.worker), "cancelQuestion")) deps.cancel_question = agentCancelQuestion;
             return deps;
         }
@@ -613,6 +626,11 @@ pub fn Bindings(comptime App: type) type {
         fn agentTurnEndsByExplicitCancel(ctx: *anyopaque, turn_id: u64) bool {
             const agent: *AppAgent = @ptrCast(@alignCast(ctx));
             return agent.worker.turnEndsByExplicitCancel(turn_id);
+        }
+
+        fn agentTurnHandedOff(ctx: *anyopaque, turn_id: u64) bool {
+            const agent: *AppAgent = @ptrCast(@alignCast(ctx));
+            return agent.worker.handedOff(turn_id);
         }
 
         fn agentCancelQuestion(ctx: *anyopaque, turn_id: u64) types.CancelQuestion {
@@ -667,8 +685,10 @@ pub fn Bindings(comptime App: type) type {
             const worker_token = try alloc.dupe(u8, refreshed.token);
             errdefer secret.zeroAndFree(alloc, worker_token);
             // The selection is on another provider, such as the fork on
-            // screen's: only this request sends the login, and the selection
-            // stays as it is. Such a login names no team.
+            // screen's, or there is none, such as after a sign-out there:
+            // only this request sends the login, and the selection stays as
+            // it is. Such a login has the request's own account and names no
+            // team, so the request keeps its own team.
             if (decision == .worker_only) return .{ .token = worker_token };
             // The login matches the app's current choice, which can be a team
             // the user picked after the request started, so the request sends
@@ -1299,14 +1319,17 @@ pub fn Bindings(comptime App: type) type {
             model_output: []const u8,
             _: ?[]const u8,
             _: ?[]const u8,
+            trace: debug_trace.TraceContext,
         ) !void {
-            _ = ctx;
             diagnostics.recordToolCallResult(.{
                 .name = call.name,
                 .arguments_json = call.arguments_json,
                 .model_output = model_output,
                 .outcome = .rejected,
                 .started_at_ms = io_mod.milliTimestamp(),
+                .turn_id = trace.turn_id,
+                .step_id = trace.step_id,
+                .chat = traceChatOfContext(ctx),
                 .call_id = call.id,
             });
         }
@@ -1318,16 +1341,26 @@ pub fn Bindings(comptime App: type) type {
             model_output: []const u8,
             _: ?[]const u8,
             _: ?[]const u8,
+            trace: debug_trace.TraceContext,
         ) !void {
-            _ = ctx;
             diagnostics.recordToolCallResult(.{
                 .name = call.name,
                 .arguments_json = call.arguments_json,
                 .model_output = model_output,
                 .outcome = .tool_failed,
                 .started_at_ms = io_mod.milliTimestamp(),
+                .turn_id = trace.turn_id,
+                .step_id = trace.step_id,
+                .chat = traceChatOfContext(ctx),
                 .call_id = call.id,
             });
+        }
+
+        /// The chat of the agent behind `ctx`, for a tool call's trace record.
+        fn traceChatOfContext(ctx: *anyopaque) u64 {
+            if (comptime !agents.hasAgentField(App, "trace_chat")) return 0;
+            const agent: *AppAgent = @ptrCast(@alignCast(ctx));
+            return agents.traceChatOf(agent, &appOf(agent).main_agent);
         }
 
         fn agentPublishCommittedFileHandoff(
@@ -1504,6 +1537,9 @@ pub fn Bindings(comptime App: type) type {
 
         fn agentSaveJsHostTurnPiece(ctx: *anyopaque, progress: agent_runtime.TurnProgress) anyerror!void {
             const agent: *AppAgent = @ptrCast(@alignCast(ctx));
+            // The piece is saved on the turn's own stack, so it waits behind an
+            // earlier turn's commit as a compaction does.
+            if (comptime runtime_profile.allows(App, .cooperative_agent)) try agent.worker.holdTurnPiece();
             app_session_runtime.Runtime(App).saveJsHostTurnPiece(appOf(agent), agent, progress);
         }
 
@@ -1636,6 +1672,19 @@ pub fn Bindings(comptime App: type) type {
             try app_worker_runtime.Runtime(App).pushSemanticNotice(app, agent, .{
                 .topic = "",
                 .tone = .neutral,
+                .body = text,
+            });
+        }
+
+        /// The text that ends a turn on an error is the turn's closing error
+        /// line, so the worker adds no "Request failed" line after it
+        /// (`AgentRuntimeDeps.turn_failure_told`).
+        fn agentPushTurnFailureNotice(ctx: *anyopaque, text: []const u8) !void {
+            const agent: *AppAgent = @ptrCast(@alignCast(ctx));
+            const app = appOf(agent);
+            try app_worker_runtime.Runtime(App).pushSemanticNotice(app, agent, .{
+                .topic = "",
+                .tone = .@"error",
                 .body = text,
             });
         }
@@ -1776,7 +1825,7 @@ pub fn Bindings(comptime App: type) type {
                 std.heap.c_allocator.free(owned);
             };
             const label = if (answers) |owned| (if (owned.len > 0) owned[0] else "") else "";
-            return outOfCreditsChoice(&agent.worker, label);
+            return outOfCreditsChoice(&agent.worker, subagent, label);
         }
 
         fn agentStoredSignInResumed(ctx: *anyopaque) void {
@@ -2026,26 +2075,36 @@ pub fn Bindings(comptime App: type) type {
             try app.writeDomainNotice(notice, true);
         }
 
+        /// Applies a worker's refreshed credential event, and says whether
+        /// the app took it or dropped it as stale, so a dropped one closes
+        /// no sign-in.
         fn workerBridgeCredentialRefreshed(
             ctx: *anyopaque,
             credential: credentials.Credential,
-        ) !void {
-            if (comptime !@hasField(App, "auth")) return;
+        ) !app_worker_runtime.CredentialEvent {
+            if (comptime !@hasField(App, "auth")) return .taken;
             const agent: *AppAgent = @ptrCast(@alignCast(ctx));
             const app = appOf(agent);
             var owned = try credential.clone(app.alloc);
             defer owned.deinit(app.alloc);
             switch (app.auth.adoptWorkerRefresh(app.alloc, &owned)) {
-                .adopted => {},
+                .adopted => return .taken,
                 // The selection moved to another provider after the worker
                 // read it, such as a switch that applied since; the request
                 // already sends its own login.
-                .other_provider => debug_trace.logf("auth", "refreshed login kept by its request only source={t} reason=selection_on_another_provider", .{owned.source}),
-                // The person signed out or chose another team or source on
-                // the same provider after the worker read the selection. The
-                // event is stale: the selection stays as the person left it,
-                // and the event loop goes on (R3.1).
-                .authority_changed => debug_trace.logf("auth", "refreshed login dropped source={t} reason=selection_changed", .{owned.source}),
+                .other_provider => {
+                    debug_trace.logf("auth", "refreshed login kept by its request only source={t} reason=selection_on_another_provider", .{owned.source});
+                    return .taken;
+                },
+                // The person signed out, which left no selection, or chose
+                // another team or source on the same provider after the
+                // worker read the selection. The event is stale: the
+                // selection stays as the person left it, a sign-in the person
+                // opened since stays open, and the event loop goes on (R3.1).
+                .authority_changed => {
+                    debug_trace.logf("auth", "refreshed login dropped source={t} reason=selection_changed", .{owned.source});
+                    return .dropped;
+                },
             }
         }
 
@@ -2907,7 +2966,7 @@ test "worker credential publication adopts secret rotation on the app owner" {
         .refresh_after_ms = std.math.maxInt(i64),
     };
     defer refreshed.deinit(alloc);
-    try Bindings(CredentialRefreshApp).workerBridgeCredentialRefreshed((&app).agent(), refreshed);
+    try std.testing.expectEqual(app_worker_runtime.CredentialEvent.taken, try Bindings(CredentialRefreshApp).workerBridgeCredentialRefreshed((&app).agent(), refreshed));
 
     try std.testing.expectEqualStrings("fresh-token", app.auth.apiKey().?);
     try std.testing.expectEqualStrings("team_123", app.auth.gatewayTeam().?);
@@ -2940,7 +2999,10 @@ test "a worker credential event the selection no longer takes is dropped, and th
         defer refreshed.deinit(alloc);
 
         // The drain calls this with `try`, so no error is the loop going on.
-        try Bindings(CredentialRefreshApp).workerBridgeCredentialRefreshed((&app).agent(), refreshed);
+        // A stale event says it was dropped, so the drain closes no sign-in;
+        // one the request keeps for itself was taken.
+        const expected: app_worker_runtime.CredentialEvent = if (case == .other_provider) .taken else .dropped;
+        try std.testing.expectEqual(expected, try Bindings(CredentialRefreshApp).workerBridgeCredentialRefreshed((&app).agent(), refreshed));
 
         switch (case) {
             .signed_out => try std.testing.expect(app.auth.selected_credential == null),
@@ -3226,7 +3288,7 @@ test "agent deps record rejected tool calls in feedback diagnostics" {
         .id = "denied",
         .name = "run_command",
         .arguments_json = "{\"command\":\"touch /tmp/denied\"}",
-    }, "{\"error\":{\"type\":\"tool_permission_denied\",\"reason\":\"auto_denied\"}}", null, null);
+    }, "{\"error\":{\"type\":\"tool_permission_denied\",\"reason\":\"auto_denied\"}}", null, null, .{ .turn_id = 7, .step_id = 12 });
 
     var buf: [1]diagnostics.ToolCallMetric = undefined;
     const n = diagnostics.snapshotToolCalls(&buf);
@@ -3236,6 +3298,8 @@ test "agent deps record rejected tool calls in feedback diagnostics" {
     try std.testing.expect(std.mem.find(u8, buf[0].args(), "touch /tmp/denied") != null);
     try std.testing.expect(std.mem.find(u8, buf[0].result(), "tool_permission_denied") != null);
     try std.testing.expectEqual(@as(u64, 0), buf[0].subagent_id);
+    try std.testing.expectEqual(@as(u64, 7), buf[0].turn_id);
+    try std.testing.expectEqual(@as(u64, 12), buf[0].step_id);
 }
 
 test "app semantic presentation sink retains payload ownership only after successful queueing" {
@@ -4087,6 +4151,9 @@ test "eb03: buildWorkerDeps wires withdraw_accepted_input only when v2 session i
     app.agent().session_persistence.v2_store = store_ptr;
     defer {
         app_session_runtime.Runtime(CallbackSessionApp).deinitPersistence(&app, app.agent());
+        // What that end handed off, and the store it reads through, end with the test.
+        session_persistence.awaitHandedOffTasks(null);
+        session_persistence.expectNoHandedOffTasksForTest();
         app.agent().session.deinit(alloc);
         app.agent().worker.deinit(std.heap.c_allocator);
         app.agent().managed_executions.deinit();
@@ -4310,6 +4377,9 @@ const CommitSplitTestApp = struct {
 
     fn deinitAll(self: *CommitSplitTestApp) void {
         app_session_runtime.Runtime(CommitSplitTestApp).deinitPersistence(self, self.agent());
+        // What that end handed off, and the store it reads through, end with the test.
+        session_persistence.awaitHandedOffTasks(null);
+        session_persistence.expectNoHandedOffTasksForTest();
         self.agent().session.deinit(self.alloc);
         self.agent().worker.deinit(std.heap.c_allocator);
         self.agent().change_tracker.deinit(self.alloc);

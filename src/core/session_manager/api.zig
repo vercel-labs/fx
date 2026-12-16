@@ -62,9 +62,6 @@ pub const max_blob_bytes = session_mod.max_blob_bytes;
 pub const new_id_len = schema.new_id_len;
 pub const newId = schema.newId;
 pub const validId = schema.validId;
-/// The format version from which a `compacted` line may leave a turn in
-/// progress without its text (`Session.raiseVersion`).
-pub const open_turn_version = schema.open_turn_version;
 /// Largest `data` or `value` accepted in one event; the adapter moves
 /// bodies above its own, smaller threshold into blobs.
 const max_value_bytes: usize = log_mod.max_line_bytes - 64 * 1024;
@@ -386,9 +383,22 @@ pub const Manager = struct {
     /// then, and how each one's newest work stood (D97). The caller frees
     /// it with `deinit`.
     pub fn stateAt(m: *Manager, source: []const u8, at: ForkPoint) OpenError!State {
+        return m.readAtPoint(State, session_mod.stateAt, source, at);
+    }
+
+    /// The seq of the line where fork point `at` of `source` ends now, which
+    /// `ForkPoint.line` names: a fork chosen at `.now` keeps that end while
+    /// the source grows (D119).
+    pub fn forkPointLine(m: *Manager, source: []const u8, at: ForkPoint) OpenError!u64 {
+        return m.readAtPoint(u64, session_mod.forkPointLine, source, at);
+    }
+
+    /// `read_at`, one of the session module's reads at a fork point, with the
+    /// checks and errors every such read shares.
+    fn readAtPoint(m: *Manager, comptime T: type, comptime read_at: anytype, source: []const u8, at: ForkPoint) OpenError!T {
         try checkId(source);
         if (!try readyToRead(m)) return error.NotFound;
-        return session_mod.stateAt(&m.env, source, at) catch |err| switch (err) {
+        return read_at(&m.env, source, at) catch |err| switch (err) {
             error.NotFound, error.Busy, error.ChildSession, error.Corrupt, error.UnsupportedVersion, error.InvalidForkPoint, error.OutOfMemory => |e| e,
             else => |io_err| storage.ioFault(io_err),
         };
@@ -470,15 +480,30 @@ pub const Manager = struct {
         };
     }
 
-    /// The session `host` last worked in, in `workspace`, from the index
-    /// alone, as `openResume` picks it for `.last_opened` (D104). The caller
-    /// frees it.
+    /// The session `host` last worked in, as `openResume` picks it for
+    /// `.last_opened` after checking the index against the logs (D104, D107).
+    /// The caller frees the id.
     pub fn lastOpened(m: *Manager, gpa: std.mem.Allocator, workspace: []const u8, host: Host) OpenError!?[]u8 {
         try checkText(workspace);
         if (!try readyToRead(m)) return null;
         const id = (try m.resolve(workspace, .{ .last_opened = host })) orelse return null;
         defer m.gpa.free(id);
         return try gpa.dupe(u8, id);
+    }
+
+    /// `lastOpened`, from only the newest entries of the index, for a check
+    /// that runs at every start: its cost does not grow with saved sessions
+    /// (R2.2). A session `host` last worked in long ago is not found, and no
+    /// log is read to check an entry (`Catalog.resolveRecent`). The caller
+    /// frees the id.
+    pub fn lastOpenedRecently(m: *Manager, gpa: std.mem.Allocator, workspace: []const u8, host: Host) OpenError!?[]u8 {
+        try checkText(workspace);
+        if (!try readyToRead(m)) return null;
+        return m.catalog().resolveRecent(gpa, workspace, host) catch |err| switch (err) {
+            error.Busy => error.Busy,
+            error.OutOfMemory => error.OutOfMemory,
+            else => |io_err| storage.ioFault(io_err),
+        };
     }
 
     /// Whether another process has session `id` open for writing. When none
@@ -515,10 +540,19 @@ pub const Manager = struct {
         return std.Io.Dir.path.join(gpa, &.{ m.root_path, id, "blobs", hash });
     }
 
-    /// Root sessions, newest first, from the index alone.
+    /// Root sessions, newest first. Missing or stale entries come from the logs (D107).
     pub fn list(m: *Manager, gpa: std.mem.Allocator, filter: Filter, cursor: ?ListCursor, limit: usize) ListError!ListPage {
         if (!try readyToRead(m)) return .{ .arena = .init(gpa), .items = &.{}, .next = null };
         return m.catalog().list(gpa, filter, cursor, @max(limit, 1));
+    }
+
+    /// The first page of `list(filter, null, limit)`, without `skip_id`,
+    /// plus every later session with the last one's time, read from the
+    /// recent file and the index lines appended since, or null when that
+    /// file cannot say and the caller must `list` (D124).
+    pub fn recentPage(m: *Manager, gpa: std.mem.Allocator, filter: Filter, limit: usize, skip_id: ?[]const u8) ListError!?ListPage {
+        if (!try readyToRead(m)) return .{ .arena = .init(gpa), .items = &.{}, .next = null };
+        return m.catalog().recentPage(gpa, filter, @max(limit, 1), skip_id);
     }
 
     /// Deletes a session and the children it owns. Busy if any is open.
@@ -582,18 +616,16 @@ pub const Session = struct {
         return s.inner.id();
     }
 
-    /// Writes this and every later line of the session with format version
-    /// `v` or newer, so an fx that knows only an older one opens it
-    /// read-only (`schema.version`). The raise outlives the handle.
-    pub fn raiseVersion(s: Session, v: u32) void {
-        s.inner.raiseVersion(v);
-    }
-
     /// Appends a batch and returns the seq of its last line. Returns after
     /// the fsync when the batch holds a durable-class event (D3).
     pub fn append(s: Session, events: []const Event) AppendError!u64 {
         if (s.import and s.inner.awaitsPublish()) return error.InvalidArgument;
         return s.appendChecked(events, null);
+    }
+
+    /// Returns once every line appended so far is synced (`Session.syncWritten`).
+    pub fn syncWritten(s: Session) AppendError!void {
+        return s.inner.syncWritten();
     }
 
     /// Import only, before `publishImport`: appends a batch stamped with its
@@ -945,6 +977,7 @@ test {
     _ = @import("fold.zig");
     _ = @import("session.zig");
     _ = @import("catalog.zig");
+    _ = @import("recent.zig");
     _ = @import("lock_wait.zig");
     _ = @import("testing_corpus.zig");
     // Fault injection and traces exist only with -Dhooks=true.
@@ -1682,6 +1715,124 @@ const api_tests = struct {
         back.release();
     }
 
+    test "a published session is listed and remembered even when the index never took its first write" {
+        var f: Fixture = undefined;
+        try f.init();
+        defer f.deinit();
+        const m = f.manager;
+        m.env.options.lock_wait_ms = 0;
+        try m.ready();
+        const s = try m.openNew(.{ .workspace = "/w", .host = .app });
+        defer s.release();
+        {
+            const lock = try holdIndexLockOfTest(m);
+            defer releaseIndexLockOfTest(m, lock);
+            _ = try s.append(&.{ .turn_started, piece });
+            const found = try m.lastOpened(gpa, "/w", .app) orelse return error.MissingSession;
+            defer gpa.free(found);
+            try testing.expectEqualStrings(s.id(), found);
+            try testing.expect(try m.lastOpened(gpa, "/w", .ask) == null);
+            try testing.expect(try m.lastOpened(gpa, "/elsewhere", .app) == null);
+        }
+        const ids = try listIds(m, .all);
+        defer freeIds(ids);
+        try testing.expectEqual(@as(usize, 1), ids.len);
+        try testing.expectEqualStrings(s.id(), ids[0]);
+        try testing.expectEqual(@as(usize, 1), try indexLines(&f));
+    }
+
+    test "a lost index does not expose children or credit the app for a conversion" {
+        var f: Fixture = undefined;
+        try f.init();
+        defer f.deinit();
+        const m = f.manager;
+        const id = "1786460757753-import";
+        const parent = try m.openImport(.{ .id = id, .workspace = "/w", .host = .app, .created_ms = 1000 });
+        defer parent.release();
+        _ = try parent.appendAt(&.{ .{ .set = .{ .key = .v1_source, .value = "{}" } }, .turn_started, piece, .turn_committed }, 2000);
+        try parent.publishImport();
+        const child = try m.openNew(.{ .workspace = "/w", .host = .child, .role = .child, .parent = id });
+        defer child.release();
+        _ = try child.append(&.{ .turn_started, piece });
+        var dir = try f.dir();
+        defer dir.close(io);
+        try dir.deleteFile(io, "index.jsonl");
+        const ids = try listIds(m, .all);
+        defer freeIds(ids);
+        try expectIdSet(ids, &.{id});
+        try testing.expect(try m.lastOpened(gpa, "/w", .app) == null);
+        try dir.deleteFile(io, "index.jsonl");
+        _ = try m.rebuild();
+        try testing.expect(try m.lastOpened(gpa, "/w", .app) == null);
+    }
+
+    test "a direct rebuild restores the creating host when the index is missing" {
+        var f: Fixture = undefined;
+        try f.init();
+        defer f.deinit();
+        const m = f.manager;
+        const s = try m.openNew(.{ .workspace = "/w", .host = .app });
+        defer s.release();
+        _ = try s.append(&.{ .turn_started, piece, .turn_committed });
+        var dir = try f.dir();
+        defer dir.close(io);
+        try dir.deleteFile(io, "index.jsonl");
+        _ = try m.rebuild();
+        const found = try m.lastOpened(gpa, "/w", .app) orelse return error.MissingSession;
+        defer gpa.free(found);
+        try testing.expectEqualStrings(s.id(), found);
+        try testing.expect(try m.lastOpened(gpa, "/w", .ask) == null);
+    }
+
+    test "listing and rebuilding skip a folder whose name differs from its log id" {
+        var f: Fixture = undefined;
+        try f.init();
+        defer f.deinit();
+        const m = f.manager;
+        const s = try m.openNew(.{ .workspace = "/w", .host = .app });
+        _ = try s.append(&.{ .turn_started, piece, .turn_committed });
+        const id = try gpa.dupe(u8, s.id());
+        defer gpa.free(id);
+        s.release();
+        var dir = try f.dir();
+        defer dir.close(io);
+        try dir.rename(id, dir, "other", io);
+        try dir.writeFile(io, .{ .sub_path = "index.jsonl", .data = "" });
+        const ids = try listIds(m, .all);
+        defer freeIds(ids);
+        try testing.expectEqual(@as(usize, 0), ids.len);
+        try testing.expectEqual(@as(usize, 0), try indexLines(&f));
+        try testing.expectEqual(@as(u64, 0), (try m.rebuild()).sessions);
+        try testing.expectEqual(@as(usize, 0), try indexLines(&f));
+    }
+
+    test "a fork of a conversion counts as app work after index loss, but the conversion does not" {
+        var f: Fixture = undefined;
+        try f.init();
+        defer f.deinit();
+        const m = f.manager;
+        const id = "1786460757753-source";
+        const source = try m.openImport(.{ .id = id, .workspace = "/w", .host = .app, .created_ms = 1000 });
+        defer source.release();
+        _ = try source.appendAt(&.{ .turn_started, piece, .turn_committed, .{ .set = .{ .key = .v1_source, .value = "{}" } } }, 2000);
+        try source.publishImport();
+        _ = try source.append(&.{ .turn_started, piece, .turn_committed });
+        const fork = try m.openFork(.{ .source = id, .workspace = "/w", .host = .app, .at = .{ .turn = 2 } });
+        defer fork.release();
+        var state = try fork.state(gpa);
+        defer state.deinit(gpa);
+        try testing.expect(state.v1_source != null);
+        var dir = try f.dir();
+        defer dir.close(io);
+        for ([_]bool{ false, true }) |rebuild| {
+            try dir.deleteFile(io, "index.jsonl");
+            if (rebuild) _ = try m.rebuild();
+            const found = try m.lastOpened(gpa, "/w", .app) orelse return error.MissingFork;
+            defer gpa.free(found);
+            try testing.expectEqualStrings(fork.id(), found);
+        }
+    }
+
     test "lastOpened names the app's session from the index, and isBusy sees its writer" {
         var f: Fixture = undefined;
         try f.init();
@@ -2197,8 +2348,16 @@ const api_tests = struct {
             }
         };
         var threads: [2]std.Thread = undefined;
-        for (&threads) |*thread| thread.* = try std.Thread.spawn(.{}, Run.turns, .{s});
-        for (threads) |thread| thread.join();
+        {
+            // Joins every started thread, a failed spawn included, before
+            // the session they append to is released.
+            var started: usize = 0;
+            defer for (threads[0..started]) |thread| thread.join();
+            for (&threads) |*thread| {
+                thread.* = try std.Thread.spawn(.{}, Run.turns, .{s});
+                started += 1;
+            }
+        }
 
         // The entry is built from one read of the session, so its count and
         // the stamp of the log it names cannot come from two moments and
@@ -2922,9 +3081,11 @@ const api_tests = struct {
         // The index is lost, and a leftover sits in .trash.
         try root.deleteFile(io, "index.jsonl");
         try root.createDirPath(io, ".trash/leftover");
-        const empty = try listIds(m, .all);
-        defer freeIds(empty);
-        try testing.expectEqual(@as(usize, 0), empty.len);
+        const recovered = try listIds(m, .all);
+        defer freeIds(recovered);
+        try testing.expectEqual(healed.len, recovered.len);
+        for (healed, recovered) |expected, actual| try testing.expectEqualStrings(expected, actual);
+        try root.deleteFile(io, "index.jsonl");
         const rebuilt = try m.rebuild();
         try testing.expectEqual(@as(u64, 2), rebuilt.sessions);
         try testing.expectEqual(@as(u64, 1), rebuilt.swept);
@@ -3143,25 +3304,29 @@ const api_tests = struct {
         defer f.deinit();
         const m = f.manager;
         const s = try m.openNew(.{ .workspace = "/w", .host = .app });
+        defer s.release();
         _ = try s.append(&.{ .turn_started, piece, .turn_committed });
         const Writer = struct {
             fn run(session: api.Session) void {
                 for (0..200) |_| _ = session.append(&.{ .turn_started, piece, .turn_committed }) catch return;
             }
         };
-        const writer = try std.Thread.spawn(.{}, Writer.run, .{s});
-        for (0..200) |_| {
-            var page = try s.read(gpa, .end, .backward, 20);
-            defer page.deinit();
-            // Newest first, one line after another, never a torn line.
-            for (page.entries[1..], page.entries[0 .. page.entries.len - 1]) |older, newer| {
-                try testing.expectEqual(newer.seq - 1, older.seq);
+        {
+            // Joins the writer before the session it appends to is released,
+            // also when a read or a check below fails.
+            const writer = try std.Thread.spawn(.{}, Writer.run, .{s});
+            defer writer.join();
+            for (0..200) |_| {
+                var page = try s.read(gpa, .end, .backward, 20);
+                defer page.deinit();
+                // Newest first, one line after another, never a torn line.
+                for (page.entries[1..], page.entries[0 .. page.entries.len - 1]) |older, newer| {
+                    try testing.expectEqual(newer.seq - 1, older.seq);
+                }
             }
         }
-        writer.join();
         try s.close();
         try testing.expectError(error.SessionClosed, s.read(gpa, .end, .backward, 10));
-        s.release();
     }
 
     test "the index entry reads the workspace from its own state copy while another thread moves it" {

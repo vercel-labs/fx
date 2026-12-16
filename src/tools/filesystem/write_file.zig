@@ -20,6 +20,10 @@ pub const Input = struct {
     }
 };
 
+/// The fields write_file takes, in the order its schema advertises them
+/// (`src/builtins/tools.zig` pins the two lists equal).
+pub const fields = [_][]const u8{ "path", "content" };
+
 /// Decodes write_file JSON into an owned Input released by ToolInput.deinit.
 pub fn decode(
     ctx: tool_dispatch.DispatchContext,
@@ -28,6 +32,8 @@ pub fn decode(
     var args: tool_args.ArgsDecoder = .{ .alloc = ctx.allocator, .scratch = ctx.scratch_allocator, .tool = "write_file" };
     var parsed = args.parse(args_json) catch |err| return .{ .failure = try args.takeFailure(err) };
     defer parsed.deinit();
+    // Every wrong field is named at once, so one corrected call can pass.
+    args.checkFields(parsed.value.object, &fields, &fields) catch |err| return .{ .failure = try args.takeFailure(err) };
     const path = args.requiredString(parsed.value.object, "path") catch |err| return .{ .failure = try args.takeFailure(err) };
     const content = args.requiredString(parsed.value.object, "content") catch |err| return .{ .failure = try args.takeFailure(err) };
 
@@ -106,7 +112,8 @@ pub fn isIrreversible(_: tool_dispatch.ToolInput) bool {
 fn noopInputDeinit(_: *anyopaque, _: Allocator) void {}
 
 test "write_file decode parses its arguments in the scratch allocator and leaves only the input in the turn" {
-    const arguments = "{\"path\":\"notes.txt\",\"content\":\"hello\\n\",\"pad\":[" ++ text_utils.repeat("1,", 16 * 1024) ++ "0]}";
+    // The null field's escaped name decodes to 8 KiB, which only the parse holds.
+    const arguments = "{\"path\":\"notes.txt\",\"content\":\"hello\\n\",\"" ++ text_utils.repeat("\\u0070", 8 * 1024) ++ "\":null}";
     var turn: testing_allocator.TurnArena = .init();
     defer turn.deinit();
     const input = switch (try decode(.{ .allocator = turn.allocator(), .scratch_allocator = std.testing.allocator }, arguments)) {
@@ -129,6 +136,12 @@ test "write_file decodes invalid argument shapes as failures" {
         .{ .json = "{\"path\":1,\"content\":\"x\"}", .reason = "write_file field \"path\" must be a string" },
         .{ .json = "{\"path\":\"/tmp/x\"}", .reason = "write_file requires string field \"content\"" },
         .{ .json = "{\"path\":\"/tmp/x\",\"content\":1}", .reason = "write_file field \"content\" must be a string" },
+        // FXC-4152: every wrong field at once.
+        .{ .json = "{}", .reason = "write_file requires string fields \"path\", \"content\"" },
+        .{
+            .json = "{\"file_path\":\"/tmp/x\",\"text\":\"x\"}",
+            .reason = "write_file has no fields \"file_path\", \"text\"; requires string fields \"path\", \"content\"; its fields are path, content",
+        },
     };
 
     for (cases) |case| {

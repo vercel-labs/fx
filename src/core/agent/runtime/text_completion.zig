@@ -182,10 +182,11 @@ fn sendAndRead(alloc: Allocator, request: Request) Error!Outcome {
             // Provider error bodies are third-party text: mask secrets and
             // neutralize control bytes before the detail reaches /trace.
             const detail = failure.detail orelse "";
-            const masked = try text_utils.maskSecrets(alloc, detail);
-            // `maskSecrets` returns `detail` itself when it masks nothing, and
-            // `streamed` frees that.
-            defer if (masked.ptr != detail.ptr) alloc.free(masked);
+            // A provider can quote a key it cut short, which `maskSecrets`
+            // finds only whole; the preview's cut could also drop its `...`.
+            var mask_arena = std.heap.ArenaAllocator.init(alloc);
+            defer mask_arena.deinit();
+            const masked = try text_utils.maskSecretsCutShort(mask_arena.allocator(), detail);
             var detail_buf: [512]u8 = undefined;
             const safe_detail = debug_trace.preview(debug_trace.terminalPreview(&detail_buf, masked), 240);
             var outcome = try failed(alloc, .provider, "kind={s} detail={s}", .{ @tagName(failure.kind), safe_detail });
@@ -587,7 +588,8 @@ pub const CompactorCaller = struct {
                 {
                     return .updates_refused;
                 }
-                return .{ .reply = try providerFailed(alloc, .provider, "kind={s}", .{@tagName(failure.kind)}) };
+                const reason: compactor.FailureReason = if (agent_stream_provider.isContextOverflow(failure)) .overflow else .provider;
+                return .{ .reply = try providerFailed(alloc, reason, "kind={s}", .{@tagName(failure.kind)}) };
             },
             .completed => |completed| completed.completion,
         };
@@ -599,8 +601,14 @@ pub const CompactorCaller = struct {
             return .{ .reply = try providerFailed(alloc, .incomplete, "finish_reason={s}", .{if (completion.finish_reason) |reason| @tagName(reason) else "missing"}) };
         }
         const parts = completion.provider_state_json orelse return .{ .reply = try providerFailed(alloc, .provider, "kind=no_block", .{}) };
-        if (!self.stream_provider.holdsCompactionBlock(alloc, parts)) return .{ .reply = try providerFailed(alloc, .provider, "kind=no_block parts_bytes={d}", .{parts.len}) };
         const text = completion.content orelse "";
+        // Only a whole block of the provider the request asked goes back to
+        // this model; the other provider's block, or one without its sealed
+        // content or signed text, would fail every later request (FXC-4524).
+        const expected = conversation.provider_options.compaction orelse return .{ .reply = try providerFailed(alloc, .provider, "kind=unsupported model={s}", .{self.model}) };
+        if (!self.stream_provider.holdsCompactionBlock(alloc, expected, parts, text)) {
+            return .{ .reply = try providerFailed(alloc, .provider, "kind=no_block expected={s} parts_bytes={d} text_bytes={d}", .{ @tagName(expected), parts.len, text.len }) };
+        }
         if (!std.unicode.utf8ValidateSlice(text)) return .{ .reply = try providerFailed(alloc, .truncated, "bytes={d}", .{text.len}) };
         compactor.traceLog(false, "provider compaction block model={s} text_bytes={d} parts_bytes={d} input_tokens={any} cache_read_tokens={any}", .{ self.model, text.len, parts.len, completion.usage.input_tokens, completion.usage.cache_read_tokens });
         if (self.usage_total) |total| total.add(completion.usage);
@@ -887,7 +895,7 @@ test "a compactor reply that came back whole stands after a cancel, and a cut on
             return .anthropic;
         }
 
-        fn holdsBlock(_: Allocator, _: []const u8) bool {
+        fn holdsBlock(_: Allocator, _: model_capabilities.ProviderCompaction, _: []const u8, _: []const u8) bool {
             return true;
         }
     };
@@ -1163,7 +1171,7 @@ test "a provider compaction request rejected with 401 is sent once more with the
             return .anthropic;
         }
 
-        fn holdsBlock(_: Allocator, _: []const u8) bool {
+        fn holdsBlock(_: Allocator, _: model_capabilities.ProviderCompaction, _: []const u8, _: []const u8) bool {
             return true;
         }
     };
@@ -1265,7 +1273,7 @@ test "a provider compaction request whose effort updates a fallback refuses goes
             return .openai;
         }
 
-        fn holdsBlock(_: Allocator, _: []const u8) bool {
+        fn holdsBlock(_: Allocator, _: model_capabilities.ProviderCompaction, _: []const u8, _: []const u8) bool {
             return true;
         }
     };
@@ -1335,6 +1343,66 @@ test "a provider compaction request whose effort updates a fallback refuses goes
     }
 }
 
+test "a provider compaction refused as too long reads as overflow, and any other refusal as the provider's" {
+    const testing = std.testing;
+    const Fake = struct {
+        kind: agent_stream_provider.FailureKind,
+        detail: []const u8,
+
+        fn stream(raw: ?*anyopaque, alloc: Allocator, request: agent_stream_provider.ModelRequest) !runtime_gateway_step.StreamResult {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            try request.admission.admit();
+            return .{ .failed = .{ .kind = self.kind, .detail = try alloc.dupe(u8, self.detail), .ownership = .owned } };
+        }
+
+        fn capabilities(_: *anyopaque, _: []const u8) model_capabilities.Capabilities {
+            return .{};
+        }
+
+        fn providerCompaction(_: []const u8) ?model_capabilities.ProviderCompaction {
+            return .openai;
+        }
+    };
+    const Case = struct { kind: agent_stream_provider.FailureKind, detail: []const u8, reason: compactor.FailureReason };
+    const cases = [_]Case{
+        .{ .kind = .request_too_large, .detail = "request entity too large", .reason = .overflow },
+        .{ .kind = .invalid_request, .detail = "{\"error\":{\"code\":\"context_length_exceeded\"}}", .reason = .overflow },
+        .{ .kind = .invalid_request, .detail = "{\"error\":{\"message\":\"bad input\"}}", .reason = .provider },
+        .{ .kind = .server_error, .detail = "upstream failed", .reason = .provider },
+    };
+    const instructions = [_]types.ChatMessage{.{ .role = .system, .content = "the agent's instructions" }};
+    const history = [_]types.ChatMessage{ .{ .role = .user, .content = "fix the build" }, .{ .role = .assistant, .content = "Fixed." } };
+    var cancel = std.atomic.Value(bool).init(false);
+    for (cases) |case| {
+        var fake: Fake = .{ .kind = case.kind, .detail = case.detail };
+        var summary_model: CompactorCaller = .{
+            .stream_provider = .{ .context = &fake, .stream_fn = Fake.stream, .provider_compaction_fn = Fake.providerCompaction },
+            .provider = .gateway,
+            .model = "openai/gpt-6.3-astra",
+            .api_key = "key",
+            .retry_count = 0,
+            .capabilities_context = &fake,
+            .capabilities_fn = Fake.capabilities,
+            .conversation = .{ .model = "openai/gpt-6.3-astra", .instructions = &instructions, .messages = &history, .tools = .{ .advertised_names = &.{"shell"} }, .tool_choice = .auto, .provider_options = .{} },
+        };
+        defer summary_model.deinit();
+        const caller = summary_model.caller();
+        const reply = try caller.vtable.compact_with_provider.?(caller.context, testing.allocator, .{ .older = null, .cancel_flag = &cancel, .trace_ctx = .{} });
+        switch (reply) {
+            .block => |block| {
+                testing.allocator.free(block.provider);
+                testing.allocator.free(block.text);
+                testing.allocator.free(block.parts_json);
+                return error.TestUnexpectedResult;
+            },
+            .failed => |failure| {
+                defer testing.allocator.free(failure.detail);
+                try testing.expectEqual(case.reason, failure.reason);
+            },
+        }
+    }
+}
+
 test "a provider compaction sends the request's own messages for the compacted turns, with a folder's rules joined to its tool result" {
     const testing = std.testing;
     const Fake = struct {
@@ -1363,7 +1431,7 @@ test "a provider compaction sends the request's own messages for the compacted t
             return .openai;
         }
 
-        fn holdsBlock(_: Allocator, _: []const u8) bool {
+        fn holdsBlock(_: Allocator, _: model_capabilities.ProviderCompaction, _: []const u8, _: []const u8) bool {
             return true;
         }
     };
@@ -1486,6 +1554,31 @@ test "a stream provider that sets only its compaction policy counts the replies 
     const caller = summary_model.caller();
     try testing.expect(caller.modelBindsReasoning("anthropic/claude-opus-5.5"));
     try testing.expect(!caller.modelBindsReasoning("google/gemini-3-flash"));
+}
+
+test "a failed request's detail masks a key the provider cut short" {
+    const testing = std.testing;
+    const Fake = struct {
+        fn stream(_: ?*anyopaque, alloc: Allocator, request: agent_stream_provider.ModelRequest) !runtime_gateway_step.StreamResult {
+            try request.admission.admit();
+            return .{ .failed = .{ .kind = .server_error, .detail = try alloc.dupe(u8, "Key ghp_SplitSecret123456... was rejected."), .ownership = .owned } };
+        }
+    };
+    var cancel = std.atomic.Value(bool).init(false);
+    const outcome = try complete(testing.allocator, .{
+        .stream_provider = .{ .context = null, .stream_fn = Fake.stream },
+        .credential = .{ .direct = .{ .secret_bytes = "key" } },
+        .model = "m",
+        .retry_count = 0,
+        .cancel_flag = &cancel,
+        .max_bytes = 1024,
+        .trace_ctx = .{},
+        .system = "s",
+        .user = "u",
+    });
+    defer testing.allocator.free(outcome.failed.detail);
+    try testing.expect(std.mem.find(u8, outcome.failed.detail, "ghp_Sp") == null);
+    try testing.expect(std.mem.find(u8, outcome.failed.detail, "[redacted]") != null);
 }
 
 test "a marked 401 in the compactor replays once without loading a stored credential" {

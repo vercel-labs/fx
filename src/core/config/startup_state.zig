@@ -23,6 +23,7 @@ const model_provider = @import("model_provider.zig");
 const model_capabilities = @import("model_capabilities.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const skill_runtime = @import("../skills/skill_runtime.zig");
+const env_secrets = @import("env_secrets.zig");
 const themes = @import("../themes/themes.zig");
 const workspace_access = @import("../workspace/workspace_access.zig");
 const update_target = @import("../upgrade/update_target.zig");
@@ -143,6 +144,12 @@ pub const StartupState = struct {
     sandbox_execution: bool = false,
     /// `experimental.monitor`: offer the monitor tool.
     monitor: bool = false,
+    /// `experimental.intercom`: true only when the profile's top level holds
+    /// the JSON boolean true. Read once at launch, so a change takes effect at
+    /// the next launch.
+    intercom: bool = false,
+    /// `experimental.respond_style_short`: add "respond simply" to each request.
+    respond_style_short: bool = false,
     /// Resolved `sandbox_team` slug from the profile; empty when unset or rejected.
     sandbox_team: []u8 = &.{},
     /// Resolved `sandbox_project` name from the profile; empty when unset or rejected.
@@ -861,6 +868,9 @@ fn loadStartupStateWithKeychainRead(
     // Skill authority checks run across discovery, refresh, and the skill tool,
     // so the profile setting is installed process-wide like the env var.
     try skill_runtime.setConfiguredSymlinkAuthorities(settings.skill_symlink_authorities orelse &.{});
+    // The agent's commands start from every surface, so the allowed names are
+    // installed process-wide in the same way.
+    try env_secrets.setAllowed(settings.env_allow orelse &.{});
 
     // A launch --provider override must bind configured provider names against
     // the registry just like the settings and FX_PROVIDER paths do.
@@ -1019,6 +1029,8 @@ pub fn resolveSettings(alloc: Allocator, state: *StartupState, detailed: *const 
     state.workspace_capture = settings.experimental_workspace_capture orelse false;
     state.sandbox_execution = settings.experimental_sandbox_execution orelse false;
     state.monitor = settings.experimental_monitor orelse false;
+    state.intercom = settings.experimental_intercom orelse false;
+    state.respond_style_short = settings.experimental_respond_style_short orelse false;
     state.sandbox_team = try alloc.dupe(u8, settings.sandbox_team orelse "");
     state.sandbox_project = try alloc.dupe(u8, settings.sandbox_project orelse "");
     state.notification_attention_required = sound_on_override orelse settings.notification_attention_required orelse notification_sound.default_enabled;
@@ -1640,6 +1652,36 @@ test "loadStartupState resolves slash menu categories default and explicit false
     var hidden = try loadStartupStateForWorkspace(std.testing.allocator, workspace_root, "default-model", 25);
     defer hidden.deinit(std.testing.allocator);
     try std.testing.expect(!hidden.slash_menu_categories);
+}
+
+test "loadStartupState resolves experimental.respond_style_short off by default and on from the profile only" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx");
+    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
+
+    const home_root = try io_mod.dirRealpathAlloc(std.testing.allocator, tmp.dir, "home");
+    defer std.testing.allocator.free(home_root);
+    const workspace_root = try io_mod.dirRealpathAlloc(std.testing.allocator, tmp.dir, "workspace");
+    defer std.testing.allocator.free(workspace_root);
+
+    var env = try TestEnv.install(std.testing.allocator, &.{.{ .key = "HOME", .value = home_root }});
+    defer env.deinit();
+
+    var initial = try loadStartupStateForWorkspace(std.testing.allocator, workspace_root, "default-model", 25);
+    defer initial.deinit(std.testing.allocator);
+    try std.testing.expect(!initial.respond_style_short);
+
+    try writeFixtureFile(tmp.dir, "workspace/.fx.json", "{\"experimental\":{\"respond_style_short\":true}}\n");
+    var project = try loadStartupStateForWorkspace(std.testing.allocator, workspace_root, "default-model", 25);
+    defer project.deinit(std.testing.allocator);
+    try std.testing.expect(!project.respond_style_short);
+
+    try writeFixtureFile(tmp.dir, "home/.fx/settings.json", "{\"experimental\":{\"respond_style_short\":true}}\n");
+    var on = try loadStartupStateForWorkspace(std.testing.allocator, workspace_root, "default-model", 25);
+    defer on.deinit(std.testing.allocator);
+    try std.testing.expect(on.respond_style_short);
 }
 
 test "loadStartupState resolves max_agent_steps default zero and positive values" {

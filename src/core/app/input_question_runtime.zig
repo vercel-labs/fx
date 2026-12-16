@@ -17,7 +17,7 @@ pub fn QuestionRuntime(comptime App: type) type {
         const AppAgent = if (@hasField(App, "main_agent")) @FieldType(App, "main_agent") else struct {};
         const interrupt = input_interrupt_runtime.InterruptRuntime(App);
 
-        pub fn handleQuestionAction(app: *App, agent: *AppAgent, action: question_prompt.Action) !bool {
+        fn handleQuestionAction(app: *App, agent: *AppAgent, action: question_prompt.Action) !bool {
             return switch (try handleQuestionActionWithLimit(app, agent, action, null)) {
                 .consumed => true,
                 .ignored => false,
@@ -64,7 +64,7 @@ pub fn QuestionRuntime(comptime App: type) type {
 
         pub fn cancelQuestionPrompt(app: *App, agent: *AppAgent) !void {
             if (comptime @hasDecl(App, "answerLentQuestion")) {
-                if (try app.answerLentQuestion(cancelQuestionPrompt)) return;
+                if (try app.answerLentQuestion(agent, cancelQuestionPrompt)) return;
             }
             const route_recovery = isRouteRecoveryPrompt(agent);
             const mcp_elicitation = isMcpElicitationPrompt(agent);
@@ -91,7 +91,7 @@ pub fn QuestionRuntime(comptime App: type) type {
 
         pub fn submitQuestionBatch(app: *App, agent: *AppAgent) !void {
             if (comptime @hasDecl(App, "answerLentQuestion")) {
-                if (try app.answerLentQuestion(submitQuestionBatch)) return;
+                if (try app.answerLentQuestion(agent, submitQuestionBatch)) return;
             }
             if (comptime @hasDecl(App, "screenAgentId")) {
                 debug_trace.eventf("host", "question_answered", .{}, "agent={s} screen={s}", .{
@@ -127,7 +127,7 @@ pub fn QuestionRuntime(comptime App: type) type {
             return true;
         }
 
-        pub fn rerenderQuestionBlock(app: *App) !void {
+        fn rerenderQuestionBlock(app: *App) !void {
             app.shell.render_requests.request(.modal);
         }
 
@@ -312,7 +312,7 @@ test "a question's cancel in a later turn parks the notice of an earlier turn th
             self.lines += 1;
         }
 
-        pub fn appendQuestionAnswers(_: *@This(), _: anytype) !void {}
+        fn appendQuestionAnswers(_: *@This(), _: anytype) !void {}
 
         /// Its own agent is the one on its screen (`agents.screenAgentOf`).
         pub fn agent(self: anytype) @TypeOf(&self.main_agent) {
@@ -362,7 +362,7 @@ test "a question's cancel that reached no turn keeps no notice and says Cancelle
             self.lines += 1;
         }
 
-        pub fn appendQuestionAnswers(_: *@This(), _: anytype) !void {}
+        fn appendQuestionAnswers(_: *@This(), _: anytype) !void {}
 
         /// Its own agent is the one on its screen (`agents.screenAgentOf`).
         pub fn agent(self: anytype) @TypeOf(&self.main_agent) {

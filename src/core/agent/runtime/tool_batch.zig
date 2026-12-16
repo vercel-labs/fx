@@ -379,6 +379,7 @@ pub fn assembleParallelToolResults(
                 safe_tool_output,
                 null,
                 null,
+                step_ctx,
             );
         } else if (!parallel_status_terminalized[original_index]) {
             _ = try provisional_statuses.finishExecutedCall(
@@ -493,9 +494,11 @@ pub fn processCommittedFileResult(
     // already written, so nothing before the append below may return an error.
     var content = model_output;
     var message_memory: ?types.ToolResultMemory = prepared_memory;
+    var hook_replaced = false;
     if (batch.user_hooks) |user_hooks| {
         const applied = user_hooks.postToolResult(history_allocator, batch, tool_call, model_output, result_status == .success);
         if (applied.replaced) {
+            hook_replaced = true;
             // The saved copy of the tool's output is dropped, so resume cannot send the original.
             debug_trace.logf("hooks", "post-tool hook replaced the output of {s}; its saved memory is dropped", .{tool_call.name});
             content = applied.output;
@@ -515,6 +518,7 @@ pub fn processCommittedFileResult(
         .call = tool_call,
         .output = content,
         .status = result_status,
+        .hook_replaced = hook_replaced,
     } });
     debug_trace.eventf(
         "tool",

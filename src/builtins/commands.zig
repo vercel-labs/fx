@@ -167,12 +167,18 @@ const config_options = [_]command_specs.OptionDoc{
     json_option,
 };
 
+/// `current`, `info`, and `status` stay last, and only their rows name them:
+/// while the `child_cooperation` experiment is off, the registry leaves them
+/// out (`TopLevelRegistry.withoutChildCooperation`), so help shows no trace
+/// of them.
 const session_subcommands = [_]command_specs.SubcommandDoc{
     .{ .usage = "last", .description = "Inspect the current workspace session" },
-    .{ .usage = "current", .description = "Inspect the session of the fx agent that runs this command" },
     .{ .usage = "resume [last|<id>|<folder>]", .description = "Resume the latest workspace session or a session by id" },
     .{ .usage = "fork <last|id>", .description = "Copy a saved or live session into a new session", .options = &session_fork_option_docs },
     .{ .usage = "recover <id>", .description = "Copy a recoverable corrupt session into a new session" },
+    .{ .usage = "current", .description = "Inspect the session of the fx agent that runs this command, from FX_SESSION_ID and FX_AGENT" },
+    .{ .usage = "info [--json]", .description = "Ask the live fx session what this command runs in and what it may ask", .options = &session_info_option_docs },
+    .{ .usage = "status TEXT", .description = "Show TEXT as this command's status line in the live fx session; an empty TEXT clears it" },
 };
 
 /// The most turns `fx session --tail` shows. Its help, its parser, and the
@@ -190,6 +196,8 @@ const session_fork_option_docs = [_]command_specs.OptionDoc{
     .{ .flag = "--id <id>", .description = "Fork a saved session by exact id" },
     json_option,
 };
+
+const session_info_option_docs = [_]command_specs.OptionDoc{json_option};
 
 const acp_option_docs = agentRunOptions("sessions this server starts", "", .without_provider_order) ++ [_]command_specs.OptionDoc{
     .{ .flag = "--log-file <path>", .description = "Write ACP logs to a file" },
@@ -209,6 +217,7 @@ const replay_option_docs = [_]command_specs.OptionDoc{
     .{ .flag = "--frames", .description = "Render each captured frame" },
     .{ .flag = "--golden <path>", .description = "Write the final rendered grid to a file" },
     .{ .flag = "--frames-dir <path>", .description = "Write rendered frames to a directory" },
+    .{ .flag = "--cells", .description = "Print the final screen's text, styles, cursor, and modes as JSON" },
     json_option,
 };
 
@@ -232,7 +241,7 @@ pub const hook_log_default_limit = 20;
 /// result, in bytes.
 pub const ask_tool_call_text_max_bytes = 4096;
 const ask_tool_call_detail = std.fmt.comptimePrint(
-    "Each JSON tool_calls entry has its call_id, its arguments with secrets masked and each string cut after {d} bytes, started_at and ended_at in UTC, and duration_ms. result holds the first {d} bytes of what the model read, masked, with its full size in bytes and whether it was truncated. --stream-events tool_start lines add arguments and started_at, and tool_end lines add ended_at and duration_ms.",
+    "Each JSON tool_calls entry has its call_id, its arguments with secret-named keys masked and each string cut after {d} bytes, started_at and ended_at in UTC, and duration_ms. result holds the first {d} bytes of what the model read, masked, with its full size in bytes and whether it was truncated. Free text, such as result.text, a string argument, command_result.command, and a tool_start target, stops before its first line that names a secret, such as a line with api_key or token, and ends with a cut marker. --stream-events tool_start lines add arguments and started_at, and tool_end lines add ended_at and duration_ms.",
     .{ ask_tool_call_text_max_bytes, ask_tool_call_text_max_bytes },
 );
 /// `--limit <n>` for `fx hook log`: how many recent runs to show.
@@ -550,13 +559,12 @@ const top_level_specs_src = [_]TopLevelSpec{
     .{
         .kind = .session,
         .token = "session",
-        .usage = "session <last|current|id|id/agent>|--id <id> [" ++ session_tail_flag ++ "] [--json] | session resume [last|<id>|<folder>] | session fork <last|id>|--id <id> [--json] | session recover <id>|--id <id> [--json]",
+        .usage = "session <last|id|id/agent>|--id <id> [" ++ session_tail_flag ++ "] [--json] | session resume [last|<id>|<folder>] | session fork <last|id>|--id <id> [--json] | session recover <id>|--id <id> [--json]",
         .summary = "Inspect, resume, fork, or recover saved sessions",
         .subcommands = &session_subcommands,
         .options = &session_option_docs,
         .details = &.{
             "<id>/<agent> reads a subagent by the name its parent gave it, and <id>/<agent>/<agent> that subagent's own; fx sessions --live lists them.",
-            "current reads the session that FX_SESSION_ID names, and below it the subagent that FX_AGENT names. fx sets both for every command its agent runs.",
             "Reading takes no lock, so it works while another fx has the session open. --tail shows finished turns; the one in progress is not saved yet.",
         },
     },
@@ -618,7 +626,7 @@ const top_level_specs_src = [_]TopLevelSpec{
     .{
         .kind = .replay,
         .token = "replay",
-        .usage = "replay <tape> [--frames] [--json] [--golden <path>] [--frames-dir <path>]",
+        .usage = "replay <tape> [--frames] [--json] [--cells] [--golden <path>] [--frames-dir <path>]",
         .summary = "Replay a recorded terminal session",
         .hidden_from_top_level_help = true,
         .options = &replay_option_docs,
@@ -675,6 +683,7 @@ const top_level_specs_src = [_]TopLevelSpec{
         .options = &json_only_option_docs,
         .details = &.{
             "Themes come from fx, from files in ~/.fx/themes, and from enabled mods. Choose one with /theme or fx theme set <name>.",
+            "In the terminal, /theme opens the list on the theme in use. Each move shows the highlighted theme on the whole screen without saving it; Enter chooses and saves it, and Esc goes back to the theme in use.",
             "set checks the theme first, as fx config set theme does: it refuses a name no theme has or a theme that does not load, and changes nothing then. It saves the theme for every workspace and warns about keys fx ignores.",
             "show names the theme value, where it is set (FX_THEME, ~/.fx/settings.json, or the default), the theme whose colors show, and the light or dark mode with how fx knows it.",
             "check reads a theme by name, with its -dark or -light sibling, or a file by path, and names each problem by its key. It exits 1 when the theme does not load; keys fx ignores are warnings.",
@@ -972,9 +981,13 @@ pub const launch_options = top_level_registry.optionRange(top_level_packed.extra
 
 /// The commands this process offers. While `experimental.mods` is off, `fx mod`
 /// leaves the registry, so dispatch, typo suggestions, help, and completion all
-/// treat it as an unknown word.
+/// treat it as an unknown word. While `experimental.child_cooperation` is off,
+/// help and completion leave out `fx session current`, which `fx session` then
+/// reads as a session id.
 pub fn topLevelRegistry() TopLevelRegistry {
-    return if (experiments.on(.mods)) top_level_registry else top_level_registry.withoutMods();
+    var registry = if (experiments.on(.mods)) top_level_registry else top_level_registry.withoutMods();
+    if (!experiments.on(.child_cooperation)) registry = registry.withoutChildCooperation();
+    return registry;
 }
 
 pub fn matchesTopLevel(token: []const u8, kind: TopLevelKind) bool {
@@ -1012,7 +1025,7 @@ const slash_specs_src = [_]SlashSpec{
     .{ .kind = .close_instance, .command = "/close", .help_entry = "/close", .completion_description = "close the fx instance on screen", .presentation_category = .session },
     .{ .kind = .show_agents, .command = "/agents", .help_entry = "/agents", .completion_description = "list the open agents and switch to one", .presentation_category = .session },
     .{ .kind = .rename_session, .command = "/rename", .help_entry = "/rename [title]", .completion_description = command_specs.rename_description, .presentation_category = .session, .has_args = true, .accepts_payload = true },
-    .{ .kind = .fork_session, .command = "/fork", .help_entry = "/fork", .completion_description = "fork the session before a prompt", .presentation_category = .session },
+    .{ .kind = .fork_session, .command = "/fork", .help_entry = "/fork", .completion_description = "fork the session as it is, or before a prompt", .presentation_category = .session },
     .{ .kind = .login, .command = "/login", .help_entry = "/login", .completion_description = "choose the model provider and how it signs in", .presentation_category = .account, .has_args = true },
     .{ .kind = .logout, .command = "/logout", .help_entry = "/" ++ logout_usage, .completion_description = "sign out of a provider session", .presentation_category = .account, .has_args = true, .accepts_payload = true },
     .{ .kind = .provider, .command = "/provider", .help_entry = "/provider", .completion_description = "choose the model provider and how it signs in", .presentation_category = .account, .has_args = true },
