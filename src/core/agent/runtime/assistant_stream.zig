@@ -60,6 +60,8 @@ pub const SemanticPresentationSink = struct {
     /// is the allocator that made them. Null when the sink shows no tail, so
     /// the stream builds no preview for it.
     assistant_tail: ?*const fn (ctx: *anyopaque, alloc: Allocator, events: []assistant_presentation.Event) anyerror!void,
+    /// How provisional previews render the unfinished last line.
+    open_line_preview: assistant_presentation.OpenLinePreview = .decided,
 };
 
 /// The tool calls a reply started, every tool alike, kept without allocation
@@ -552,6 +554,9 @@ pub fn beforeToolRow(stream_ctx: *StreamChunkContext, first_tool_in_step: bool) 
         stream_ctx.hooks.push_text(stream_ctx.hooks.ctx, .{ .assistant_rendered = "\n" }) catch {};
         stream_ctx.recordTextOutput("\n");
     }
+    // Flushing text that arrived before the step's first tool is pre-tool text,
+    // not text written after a tool started.
+    if (first_tool_in_step) stream_ctx.saw_visible_text_after_tool_start = false;
     startAnswerAfterTool(stream_ctx);
     if (first_tool_in_step and
         stream_ctx.saw_visible_text and
@@ -841,7 +846,7 @@ fn deliverStagedTailSnapshot(
         try tail.append(alloc, .{ .text = text });
     }
     stream_ctx.tail_previews_built += 1;
-    _ = try stream_ctx.staged_markdown.renderProvisional(alloc, &tail);
+    _ = try stream_ctx.staged_markdown.renderProvisionalWithPolicy(alloc, &tail, sink.open_line_preview);
     if (tailAlreadyShown(stream_ctx, tail.items)) return;
     try deliverAssistantTail(sink, stream_ctx, try tail.toOwnedSlice(alloc));
 }
@@ -953,7 +958,7 @@ fn sendAssistantTail(stream_ctx: *StreamChunkContext) !void {
     var tail: std.ArrayList(assistant_presentation.Event) = .empty;
     defer deinitEventList(alloc, &tail);
     stream_ctx.tail_previews_built += 1;
-    _ = try stream_ctx.markdown.renderProvisional(alloc, &tail);
+    _ = try stream_ctx.markdown.renderProvisionalWithPolicy(alloc, &tail, sink.open_line_preview);
     if (tailAlreadyShown(stream_ctx, tail.items)) return;
     try deliverAssistantTail(sink, stream_ctx, try tail.toOwnedSlice(alloc));
 }
@@ -2150,6 +2155,7 @@ test "assistant prose before the first tool starts a new presentation group" {
         types.ToolPresentationGroupId{ .turn_id = 7, .anchor_step_id = 12 },
         capture.lifecycle_events.items[0].provisional.presentation_group_id.?,
     );
+    try std.testing.expect(!stream_ctx.saw_visible_text_after_tool_start);
 }
 
 test "assistant prose between streamed sibling tools keeps their presentation group" {
