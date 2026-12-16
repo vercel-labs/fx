@@ -1339,8 +1339,7 @@ const AcpContext = struct {
             .context_registry = self.state.cfg.context_registry,
             .output_chunk_ctx = @ptrCast(self),
             .on_output_chunk = onCommandOutputChunk,
-            .mcp_progress_ctx = @ptrCast(self),
-            .on_mcp_progress = onMcpProgress,
+            .mcp_progress = .{ .context = @ptrCast(self), .show_fn = onMcpProgress },
             .command_status = .{ .context = @ptrCast(self), .show_fn = onCommandStatus },
             .session_child_capability = sessionChildCapability(session),
             .terminal_client = &self.state.terminal_client,
@@ -4192,6 +4191,7 @@ fn agentRuntimeDeps(ctx: *AcpContext) agent_runtime.AgentRuntimeDeps {
         .context_enabled = ctx.state.context_enabled,
         .finalize_turn = finalizeTurn,
         .take_steering_boundary = takeSteeringBoundary,
+        .turn_handed_off = turnHandedOff,
         // The web core's host keeps its steering queue, so the core asks it
         // while a reply streams whether a steer should cut it short.
         .cooperative_transport_pulse = if (comptime host_target.is_wasm) .{ .ctx = @ptrCast(ctx), .run = pulseHostSteering } else null,
@@ -4287,6 +4287,11 @@ fn takeSteeringBoundary(
     kind: worker_runtime.SteeringBoundaryKind,
 ) !worker_runtime.SteeringBoundaryResult {
     const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
+    if (kind == .release) {
+        // As on native: the turn takes nothing here, and a user cancel stays.
+        server.releaseSteeringInterrupt(ctx.state);
+        return .none;
+    }
     const close_if_empty = kind == .finalizing;
     if (comptime host_target.is_wasm) {
         server.noteSteeringBoundary(ctx.state);
@@ -4296,7 +4301,11 @@ fn takeSteeringBoundary(
         if (host_steering == .open and host_steering.open.handoff) {
             // As on native: a handoff's interrupt is spent and the turn ends.
             server.noteHostSteeringHandoff(ctx.state);
-            if (kind != .cancelled) return .handoff;
+            if (kind != .cancelled) {
+                // The turn ends with its reply, so the interrupt stops none of its Stop hooks.
+                server.releaseSteeringInterrupt(ctx.state);
+                return .handoff;
+            }
             _ = server.takeSteeringInterrupt(ctx.state);
             return .interrupt;
         }
@@ -4335,7 +4344,9 @@ fn takeSteeringBoundary(
         if (interrupt == .handoff) return .interrupt;
     } else if (kernel and server.steeringHandoffPending(ctx.state)) {
         // A steer that cannot join the turn runs next: the turn ends here, and
-        // its end hands back the steering it did not take.
+        // its end hands back the steering it did not take. The turn ends with
+        // its reply, so a steer's interrupt stops none of its Stop hooks.
+        server.releaseSteeringInterrupt(ctx.state);
         return .handoff;
     }
     // ACP keeps accepting steering until the turn has fully returned: a
@@ -4618,6 +4629,11 @@ fn availableModelCapabilities(
         model,
         ctx.state.cfg.provider_set.select(ctx.routeView(session).provider).fallbackModelCapabilities(model),
     );
+}
+
+fn turnHandedOff(raw_ctx: *anyopaque, _: u64) bool {
+    const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
+    return server.steeringHandoffPending(ctx.state);
 }
 
 fn finalizeTurn(raw_ctx: *anyopaque, turn_id: u64, outcome: types.TurnPresentationOutcome, disposition: ?types.ProviderCompletionDisposition) !void {
@@ -4929,7 +4945,7 @@ fn openMcpCall(raw: *anyopaque, arena: Allocator, opening: mcp_call_capability.O
     // No turn's cancel, observer, or progress applies to the call.
     tc.cancel_flag = null;
     tc.observer = null;
-    tc.on_mcp_progress = null;
+    tc.mcp_progress = null;
     return tool_runtime.openBridgeRequest(arena, .{ .ctx = tc, .prompt_later = true }, opening);
 }
 
@@ -5185,10 +5201,8 @@ fn executeToolCall(
     tool_ctx.root_user_evidence_complete = request.root_user_evidence_complete;
     var progress_ctx = AcpWebSearchProgressContext{ .ctx = ctx, .tool_call_id = acp_id };
     var fetch_progress_ctx = AcpWebFetchProgressContext{ .ctx = ctx, .tool_call_id = acp_id };
-    tool_ctx.web_search_progress_ctx = @ptrCast(&progress_ctx);
-    tool_ctx.on_web_search_progress = onWebSearchProgress;
-    tool_ctx.web_fetch_progress_ctx = @ptrCast(&fetch_progress_ctx);
-    tool_ctx.on_web_fetch_progress = onWebFetchProgress;
+    tool_ctx.web_search_progress = .{ .context = @ptrCast(&progress_ctx), .on_progress = onWebSearchProgress };
+    tool_ctx.web_fetch_progress = .{ .context = @ptrCast(&fetch_progress_ctx), .on_progress = onWebFetchProgress };
     var execution_request = request;
     execution_request.session_grants = try grantsForAdmission(
         tool_sign_in.allocator(),
@@ -7100,6 +7114,53 @@ test "a libfx steer waits for a step's tool call and cuts the step short once Wo
         try pushEvent(@ptrCast(&ctx), .{ .turn_phase_update = .{ .turn_id = 1, .step_id = 1, .phase = case[0] } });
         try std.testing.expectEqual(case[1], session.cancel_flag.load(.seq_cst));
     }
+}
+
+// From #6580's deep review (FXC-4793): the end of a step's tools phase asked a libfx turn to stop for the handoff
+// that waited, and the boundary that handed the turn off kept that cancel, so it stopped the Stop hooks after it.
+test "a libfx boundary that hands the turn off spends the cancel the tools phase's end asked for" {
+    for ([_]worker_runtime.SteeringBoundaryKind{ .model, .finalizing }) |kind| {
+        errdefer std.debug.print("boundary: {s}\n", .{@tagName(kind)});
+        var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena_state.deinit();
+        const alloc = arena_state.allocator();
+        var state = try initTestAcpState(alloc, "/tmp/workspace", .ask);
+        defer state.deinit();
+        state.writer = jsonrpc.Writer.initCallback(null, discardFrameForTest);
+        state.cfg.minimal_kernel = true;
+        const session = &state.active_session.?;
+        session.steering.open(alloc);
+        var ctx = AcpContext{ .alloc = alloc, .state = &state, .session_id = "session_1" };
+        try pushEvent(@ptrCast(&ctx), .{ .turn_phase_update = .{ .turn_id = 1, .step_id = 1, .phase = .running } });
+        try std.testing.expect(!session.steering.requestHandoff(&session.cancel_flag));
+        try pushEvent(@ptrCast(&ctx), .{ .turn_phase_update = .{ .turn_id = 1, .step_id = 1, .phase = .working } });
+        try std.testing.expect(session.cancel_flag.load(.seq_cst));
+
+        try std.testing.expectEqual(worker_runtime.SteeringBoundaryResult.handoff, try takeSteeringBoundary(@ptrCast(&ctx), alloc, 1, kind));
+        try std.testing.expect(!session.cancel_flag.load(.seq_cst));
+        try std.testing.expect(session.steering.handoffPending());
+    }
+}
+
+// The person's cancel still ends the turn: a handoff boundary leaves it.
+test "a libfx boundary that hands the turn off keeps the person's cancel" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const alloc = arena_state.allocator();
+    var state = try initTestAcpState(alloc, "/tmp/workspace", .ask);
+    defer state.deinit();
+    state.writer = jsonrpc.Writer.initCallback(null, discardFrameForTest);
+    state.cfg.minimal_kernel = true;
+    const session = &state.active_session.?;
+    session.steering.open(alloc);
+    var ctx = AcpContext{ .alloc = alloc, .state = &state, .session_id = "session_1" };
+    try pushEvent(@ptrCast(&ctx), .{ .turn_phase_update = .{ .turn_id = 1, .step_id = 1, .phase = .running } });
+    _ = session.steering.requestHandoff(&session.cancel_flag);
+    try pushEvent(@ptrCast(&ctx), .{ .turn_phase_update = .{ .turn_id = 1, .step_id = 1, .phase = .working } });
+    session.steering.cancelForUser(&session.cancel_flag);
+
+    _ = try takeSteeringBoundary(@ptrCast(&ctx), alloc, 1, .model);
+    try std.testing.expect(session.cancel_flag.load(.seq_cst));
 }
 
 test "FXC-2427: an MCP identity lookup that runs out of memory fails the pending tool card" {

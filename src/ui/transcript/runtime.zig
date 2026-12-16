@@ -6201,6 +6201,7 @@ const transcript_slot_fields = [_][:0]const u8{
     "frozen_prefix",
     "frozen_prefix_source",
     "derived_source",
+    "tail_kept_up_to",
     "transcript_window",
     "transcript_archive_available",
     "transcript_archive_damaged",
@@ -6270,6 +6271,7 @@ const transcript_screen_fields = [_][:0]const u8{
     "history_slice_bytes",
     "footer_viewport",
     "extra_input_rows",
+    "trace_shown_surface",
     "footer_reserved_base_rows",
     "command_output_render",
     "shimmer_active",
@@ -6514,6 +6516,12 @@ pub const TranscriptRuntime = struct {
     /// Set on the mutation shadows cloned from a runtime: they read the
     /// runtime's projection memo and never change it.
     derived_source: ?*derived.Derived = null,
+    /// Set on the mutation shadows cloned from a runtime that shows its
+    /// assistant tail: how many entries the runtime held. A shadow carries
+    /// no tail, but its commit keeps the runtime's while it appends no
+    /// entry, so it projects the reply after its entries until then
+    /// (`store.zig` `replyFollows`).
+    tail_kept_up_to: ?usize = null,
     /// The transcript window, when it decides what the transcript holds
     /// (`transcript_window_shell.zig`). Mutation shadows never carry it.
     transcript_window: ?transcript_window_shell.Shell = null,
@@ -6560,6 +6568,9 @@ pub const TranscriptRuntime = struct {
     history_slice_bytes: ?usize = null,
     footer_viewport: footer_viewport_runtime.FooterViewport = .{},
     extra_input_rows: u16 = 0,
+    /// The surface on top of the footer at the last committed frame, as `/trace` names it
+    /// (`surface_frame.SurfaceFooterMeasurement.shown_surface`). Static text.
+    trace_shown_surface: []const u8 = "composer",
     footer_reserved_base_rows: u16 = 3,
     command_output_render: CommandOutputRenderPolicy = .{},
     shimmer_active: bool = false,

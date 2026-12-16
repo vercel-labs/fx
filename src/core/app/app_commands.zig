@@ -16,6 +16,7 @@ const app_hook_gate_runtime = @import("app_hook_gate_runtime.zig");
 const app_hook_job_runtime = @import("app_hook_job_runtime.zig");
 const app_monitor_runtime = @import("app_monitor_runtime.zig");
 const app_trace_job_runtime = @import("app_trace_job_runtime.zig");
+const app_host_calls = @import("app_host_calls.zig");
 const app_theme_runtime = @import("app_theme_runtime.zig");
 const monitor = @import("../monitor/monitor.zig");
 const session_display_metadata = @import("../session/session_display_metadata.zig");
@@ -108,7 +109,7 @@ fn write_trace_notice(app: anytype, tone: types.NoticeTone, body: []const u8) !v
 fn traceDisposition(outcome: app_trace_job_runtime.Outcome) ?TraceReportDisposition {
     return switch (outcome) {
         .cancelled, .build_failed => null,
-        .write_failed => .unavailable,
+        .write_failed => |failed| .{ .unavailable = failed },
         .written => |written| if (written.copied)
             .{ .copied_file = written.path }
         else if (@import("builtin").target.os.tag == .macos)
@@ -122,7 +123,7 @@ const TraceReportDisposition = union(enum) {
     copied_file: []const u8,
     copy_failed: []const u8,
     saved: []const u8,
-    unavailable,
+    unavailable: app_trace_job_runtime.WriteFailed,
 };
 
 /// Returns an owned trace notice whose bytes belong to the caller. When the
@@ -140,7 +141,7 @@ fn format_trace_notice(
         // The path is in the transcript (`tracePathLine`): a status line can be too short for it, and it goes.
         .copy_failed => try out.writer.writeAll("Clipboard copy failed. Trace saved. Review and redact it before sharing."),
         .saved => try out.writer.writeAll("Trace saved. Review and redact it before sharing."),
-        .unavailable => try out.writer.writeAll("Could not create trace."),
+        .unavailable => |failed| try writeTraceFailure(&out.writer, failed),
     }
     // A trace that was not written contains no crash report to name.
     if (crash) |included| if (disposition != .unavailable) try writeIncludedCrash(&out.writer, included);
@@ -153,7 +154,43 @@ fn format_trace_notice(
 fn tracePathLine(alloc: std.mem.Allocator, disposition: TraceReportDisposition) !?[]u8 {
     return switch (disposition) {
         .copy_failed, .saved => |path| try alloc.print("Trace saved at {s}.", .{path}),
-        .copied_file, .unavailable => null,
+        .copied_file => null,
+        .unavailable => |failed| try alloc.print(
+            "Could not create trace in {s}: {s}. {s}",
+            .{ trace_report.traceFolder(), failureDetail(failed), failureFix(failed.reason) },
+        ),
+    };
+}
+
+/// The status line's words for a trace that could not be written: the short cause. The transcript line from
+/// `tracePathLine` names the folder and the fix, since the status line is short and goes.
+fn writeTraceFailure(writer: *std.Io.Writer, failed: app_trace_job_runtime.WriteFailed) !void {
+    switch (failed.reason) {
+        .missing_folder => try writer.writeAll("Could not create trace: the temp folder does not exist."),
+        .not_folder => try writer.writeAll("Could not create trace: the temp path is not a folder."),
+        .no_permission => try writer.writeAll("Could not create trace: fx cannot write to the temp folder."),
+        .disk_full => try writer.writeAll("Could not create trace: the disk is full."),
+        .other => try writer.print("Could not create trace (error: {s}).", .{failed.error_name}),
+    }
+}
+
+/// Why the write failed, for the transcript line: the cause in words, or the error's name.
+fn failureDetail(failed: app_trace_job_runtime.WriteFailed) []const u8 {
+    return switch (failed.reason) {
+        .missing_folder => "the folder does not exist",
+        .not_folder => "it is not a folder",
+        .no_permission => "fx cannot write to it",
+        .disk_full => "the disk is full",
+        .other => failed.error_name,
+    };
+}
+
+/// The step that lets the next `/trace` write its file.
+fn failureFix(reason: trace_report.WriteFailure) []const u8 {
+    return switch (reason) {
+        .disk_full => "Free some disk space, then run /trace again.",
+        .other => "Run /trace again. If it fails again, set TMPDIR to another folder.",
+        else => "Set TMPDIR to a folder that you can write to, then run /trace again.",
     };
 }
 
@@ -548,14 +585,33 @@ pub fn Handlers(comptime App: type) type {
             try app.writeDomainNotice(.{ .topic = "shell", .tone = .warning, .body = notice }, true);
         }
 
+        /// `/feedback` opens https://fx.sh/feedback off the input loop
+        /// (`app_host_calls.zig`), and the tick says how it went once it
+        /// ended (`collectFeedbackFacts`). While an open still runs, another
+        /// starts nothing. A test app with no jobs opens in place.
         fn handleFeedback(app: *App) !void {
-            try app.flushBeforeBlockingExternalWork();
-            const opened = if (comptime @hasDecl(App, "urlOpener")) blk: {
-                const opener = app.urlOpener();
-                const known = if (opener.starts_child) input_loop_guard.beginKnownWait(.feedback_browser, &.{.process_run_child}) else null;
-                defer if (known) |scope| scope.end();
-                break :blk opener.open(app.alloc, feedback_runtime.url) catch false;
-            } else false;
+            if (comptime !@hasDecl(App, "urlOpener")) return writeFeedbackNotice(app, false);
+            if (comptime @hasField(App, "host_calls")) {
+                var call = try app_host_calls.OpenUrl.init(app.urlOpener(), feedback_runtime.url);
+                app.host_calls.feedback_open.begin(app.alloc, call) catch |err| {
+                    call.deinit();
+                    debug_trace.logf("core", "feedback open not started err={s}", .{@errorName(err)});
+                    if (err != error.JobBusy) try writeFeedbackNotice(app, false);
+                };
+                return;
+            }
+            try writeFeedbackNotice(app, app.urlOpener().open(app.alloc, feedback_runtime.url) catch false);
+        }
+
+        /// Says how `/feedback`'s open went, once it ended.
+        pub fn collectFeedbackFacts(app: *App) !void {
+            if (comptime !@hasField(App, "host_calls")) return;
+            var call = app.host_calls.feedback_open.take() orelse return;
+            defer call.deinit();
+            try writeFeedbackNotice(app, call.opened);
+        }
+
+        fn writeFeedbackNotice(app: *App, opened: bool) !void {
             if (opened) {
                 try status_note.showOn(app, .{
                     .topic = "",
@@ -1877,12 +1933,48 @@ pub fn Handlers(comptime App: type) type {
             return true;
         }
 
-        /// Copies one reply for `/copy`. True when the clipboard took it.
-        fn copyReply(app: *App, text: []const u8) bool {
-            const clipboard = app.clipboard();
-            const known = if (clipboard.starts_child) input_loop_guard.beginKnownWait(.copy_command_clipboard, &.{.process_spawn}) else null;
-            defer if (known) |scope| scope.end();
-            return clipboard.copy(text) catch false;
+        /// Copies one reply for `/copy` off the input loop
+        /// (`app_host_calls.zig`), and the tick says whether the clipboard
+        /// took it (`collectCopyFacts`). A test app with no jobs copies in
+        /// place.
+        fn copyReply(app: *App, text: []const u8) !void {
+            if (comptime @hasField(App, "host_calls")) {
+                var call = try app_host_calls.CopyText.init(app.clipboard(), text);
+                app.host_calls.copy.begin(app.alloc, call) catch |err| {
+                    call.deinit();
+                    debug_trace.logf("core", "copy not started err={s}", .{@errorName(err)});
+                    if (err == error.JobBusy) {
+                        return status_note.showOn(app, .{ .topic = "clipboard", .tone = .warning, .body = "/copy is still running. Wait for it to finish." });
+                    }
+                    return writeCopyNotice(app, false);
+                };
+                return;
+            }
+            try writeCopyNotice(app, app.clipboard().copy(text) catch false);
+        }
+
+        /// Says whether `/copy`'s clipboard took the reply, once it ended.
+        pub fn collectCopyFacts(app: *App) !void {
+            if (comptime !@hasField(App, "host_calls")) return;
+            var call = app.host_calls.copy.take() orelse return;
+            defer call.deinit();
+            try writeCopyNotice(app, call.copied);
+        }
+
+        fn writeCopyNotice(app: *App, copied: bool) !void {
+            if (!copied) {
+                try status_note.showOn(app, .{
+                    .topic = "clipboard",
+                    .tone = .@"error",
+                    .body = composer_clipboard.copy_failed_note,
+                });
+                return;
+            }
+            try status_note.showOn(app, .{
+                .topic = "clipboard",
+                .tone = .neutral,
+                .body = "Copied to clipboard.",
+            });
         }
 
         fn commandCopyLast(ctx: *anyopaque, target: []const u8) !void {
@@ -1897,35 +1989,16 @@ pub fn Handlers(comptime App: type) type {
                 });
                 return;
             }
-            const copied = if (target.len == 0 or std.mem.eql(u8, target, "all"))
-                copyReply(app, replies[0])
-            else blk: {
-                const targets = try copy_targets.collect(app.alloc, replies);
-                defer copy_targets.free(app.alloc, targets);
-                for (targets) |candidate| {
-                    if (std.mem.eql(u8, candidate.name, target)) {
-                        break :blk copyReply(app, candidate.text);
-                    }
-                }
-                try status_note.showOn(app, .{
-                    .topic = "clipboard",
-                    .tone = .@"error",
-                    .body = "Copy target not found. Type /copy followed by a space to see targets.",
-                });
-                return;
-            };
-            if (!copied) {
-                try status_note.showOn(app, .{
-                    .topic = "clipboard",
-                    .tone = .@"error",
-                    .body = composer_clipboard.copy_failed_note,
-                });
-                return;
+            if (target.len == 0 or std.mem.eql(u8, target, "all")) return copyReply(app, replies[0]);
+            const targets = try copy_targets.collect(app.alloc, replies);
+            defer copy_targets.free(app.alloc, targets);
+            for (targets) |candidate| {
+                if (std.mem.eql(u8, candidate.name, target)) return copyReply(app, candidate.text);
             }
             try status_note.showOn(app, .{
                 .topic = "clipboard",
-                .tone = .neutral,
-                .body = "Copied to clipboard.",
+                .tone = .@"error",
+                .body = "Copy target not found. Type /copy followed by a space to see targets.",
             });
         }
 
@@ -3426,8 +3499,8 @@ test "trace notice distinguishes file outcomes without a feedback CTA" {
             .expected = "Trace saved. Review and redact it before sharing.",
         },
         .{
-            .disposition = .unavailable,
-            .expected = "Could not create trace.",
+            .disposition = .{ .unavailable = .{ .reason = .missing_folder, .error_name = "FileNotFound" } },
+            .expected = "Could not create trace: the temp folder does not exist.",
         },
     };
 
@@ -3448,7 +3521,33 @@ test "only a saved trace gets a transcript line, which names its whole path" {
         try std.testing.expectEqualStrings("Trace saved at " ++ report_path ++ ".", line);
     }
     try std.testing.expect(try tracePathLine(std.testing.allocator, .{ .copied_file = report_path }) == null);
-    try std.testing.expect(try tracePathLine(std.testing.allocator, .unavailable) == null);
+}
+
+test "a trace that could not be written names its cause in the status line and its folder and fix in the transcript" {
+    const folder = trace_report.traceFolder();
+    const set_tmpdir = "Set TMPDIR to a folder that you can write to, then run /trace again.";
+    const cases = [_]struct {
+        failed: app_trace_job_runtime.WriteFailed,
+        status: []const u8,
+        detail: []const u8,
+        fix: []const u8,
+    }{
+        .{ .failed = .{ .reason = .missing_folder, .error_name = "FileNotFound" }, .status = "Could not create trace: the temp folder does not exist.", .detail = "the folder does not exist", .fix = set_tmpdir },
+        .{ .failed = .{ .reason = .not_folder, .error_name = "NotDir" }, .status = "Could not create trace: the temp path is not a folder.", .detail = "it is not a folder", .fix = set_tmpdir },
+        .{ .failed = .{ .reason = .no_permission, .error_name = "AccessDenied" }, .status = "Could not create trace: fx cannot write to the temp folder.", .detail = "fx cannot write to it", .fix = set_tmpdir },
+        .{ .failed = .{ .reason = .disk_full, .error_name = "NoSpaceLeft" }, .status = "Could not create trace: the disk is full.", .detail = "the disk is full", .fix = "Free some disk space, then run /trace again." },
+        .{ .failed = .{ .reason = .other, .error_name = "InputOutput" }, .status = "Could not create trace (error: InputOutput).", .detail = "InputOutput", .fix = "Run /trace again. If it fails again, set TMPDIR to another folder." },
+    };
+    for (cases) |case| {
+        const body = try format_trace_notice(std.testing.allocator, .{ .unavailable = case.failed }, null);
+        defer std.testing.allocator.free(body);
+        try std.testing.expectEqualStrings(case.status, body);
+        const line = (try tracePathLine(std.testing.allocator, .{ .unavailable = case.failed })).?;
+        defer std.testing.allocator.free(line);
+        const expected = try std.testing.allocator.print("Could not create trace in {s}: {s}. {s}", .{ folder, case.detail, case.fix });
+        defer std.testing.allocator.free(expected);
+        try std.testing.expectEqualStrings(expected, line);
+    }
 }
 
 test "trace notice says when the trace includes a crash report and when it was saved" {
@@ -3461,9 +3560,9 @@ test "trace notice says when the trace includes a crash report and when it was s
         saved,
     );
 
-    const unavailable = try format_trace_notice(std.testing.allocator, .unavailable, timed);
+    const unavailable = try format_trace_notice(std.testing.allocator, .{ .unavailable = .{ .reason = .not_folder, .error_name = "NotDir" } }, timed);
     defer std.testing.allocator.free(unavailable);
-    try std.testing.expectEqualStrings("Could not create trace.", unavailable);
+    try std.testing.expectEqualStrings("Could not create trace: the temp path is not a folder.", unavailable);
 
     const copied = try format_trace_notice(std.testing.allocator, .{ .copied_file = report_path }, timed);
     defer std.testing.allocator.free(copied);

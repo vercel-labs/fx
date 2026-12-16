@@ -7109,6 +7109,100 @@ test "Ctrl+O polls for a pending key before it makes all of a large tool output 
     try std.testing.expectEqualStrings(unpolled.written(), polled.written());
 }
 
+/// Polls with no key pending, and keeps the most bytes `out` grew by before
+/// a poll, between two polls, or after the last.
+const OutputGrowthProbe = struct {
+    out: *std.Io.Writer.Allocating,
+    last_len: usize = 0,
+    widest_growth: usize = 0,
+
+    fn inputPending(context: *anyopaque) bool {
+        const self: *OutputGrowthProbe = @ptrCast(@alignCast(context));
+        self.noteGrowth();
+        return false;
+    }
+
+    fn noteGrowth(self: *OutputGrowthProbe) void {
+        const len = self.out.written().len;
+        self.widest_growth = @max(self.widest_growth, len - self.last_len);
+        self.last_len = len;
+    }
+};
+
+// From #6652's deep review (FXC-4926): Ctrl+O wrote all the wrapped rows of a
+// tool's output, and of a notice line, after the wrap's last poll, so a
+// pending key waited for all of them (R2.1).
+test "Ctrl+O polls for input while it writes the wrapped rows of a tool output or a notice line" {
+    const alloc = std.testing.allocator;
+    const quota = build_checkpoint.work_quota;
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(alloc);
+    var index: usize = 0;
+    while (text.items.len < 16 * quota) : (index += 1) try text.print(alloc, "word{d} ", .{index});
+    const Case = enum { tool_output, notice_line };
+    for (std.enums.values(Case)) |case| {
+        errdefer std.debug.print("case {t}\n", .{case});
+        var out: std.Io.Writer.Allocating = .init(alloc);
+        defer out.deinit();
+        var probe = OutputGrowthProbe{ .out = &out };
+        var checkpoint = BuildCheckpoint.init(&probe, OutputGrowthProbe.inputPending);
+        switch (case) {
+            .tool_output => try appendTerminalSafeToolOutputInterruptible(&out.writer, alloc, test_plain_styles, text.items, 80, &checkpoint),
+            .notice_line => {
+                var builder = ProjectionBuilder.init(alloc, test_plain_styles, 80);
+                defer builder.deinit();
+                // The gray rows read only the screen's width and the build.
+                var context = ProjectionComposeContext{
+                    .alloc = alloc,
+                    .builder = &builder,
+                    .entries = &.{},
+                    .source_index = undefined,
+                    .entry_actions = &.{},
+                    .anchor_entry_id = null,
+                    .emitted_command_blocks = &.{},
+                    .full_diff_resolver = null,
+                    .cols = 80,
+                    .checkpoint = &checkpoint,
+                };
+                try context.appendGrayRows(&out, text.items);
+            },
+        }
+        probe.noteGrowth();
+        errdefer std.debug.print("widest growth {d} bytes of {d}\n", .{ probe.widest_growth, out.written().len });
+        try std.testing.expect(probe.widest_growth <= 2 * quota);
+    }
+}
+
+// From #6652's deep review (FXC-4926): Ctrl+O made all of a saved result's
+// preview terminal-safe before it counted any work, when the result itself
+// was gone, so a pending key waited for that pass (R2.1).
+test "Ctrl+O polls for a pending key before it makes all of an unavailable result's preview terminal-safe" {
+    const test_alloc = std.testing.allocator;
+    var preview: std.ArrayList(u8) = .empty;
+    defer preview.deinit(test_alloc);
+    while (preview.items.len < 16 * build_checkpoint.work_quota) try preview.appendSlice(test_alloc, "ab日本\x1b[31m\t🚀\x07c\n");
+    const Probe = struct {
+        counted: *testing_allocator.LiveBytes,
+        live_at_first_poll: ?usize = null,
+
+        fn inputPending(context: *anyopaque) bool {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            if (self.live_at_first_poll == null) self.live_at_first_poll = self.counted.live;
+            return true;
+        }
+    };
+    var counted: testing_allocator.LiveBytes = .{ .child = test_alloc };
+    const alloc = counted.allocator();
+    var pending = Probe{ .counted = &counted };
+    var stopping = BuildCheckpoint.init(&pending, Probe.inputPending);
+    var walker = ProjectionRowWalker.initWindow(alloc, 80, 0, std.math.maxInt(u16), &stopping);
+    defer walker.deinit();
+    const stored: StoredResult = .{ .handle = "gone", .preview = preview.items };
+    try std.testing.expectError(error.InputPending, appendStoredResultFallback(alloc, &walker, test_plain_styles, stored));
+    // The key stops it before it holds the preview's terminal-safe copy.
+    try std.testing.expect(pending.live_at_first_poll.? < preview.items.len / 4);
+}
+
 // FXC-4139: a run of zero-width bytes in a row ends at 256 bytes, but each
 // visible unit starts a new one, so the two rows a paged record holds can each
 // be nearly 20 KiB at 80 columns, and their render went on with no checkpoint.
@@ -8684,6 +8778,7 @@ fn appendStoredResultFallback(
                 styles,
                 stored,
                 styled_prefix,
+                walker.build_checkpoint,
             );
             defer alloc.free(fallback);
             if (!try walker.appendWithSoftWrapPrefix(fallback, styled_prefix)) return false;
@@ -8695,6 +8790,7 @@ fn appendStoredResultFallback(
         styles,
         stored,
         styled_prefix,
+        walker.build_checkpoint,
     );
     defer alloc.free(fallback);
     if (!try walker.appendWithSoftWrapPrefix(fallback, styled_prefix)) return false;
@@ -8805,11 +8901,15 @@ fn degradeStoredResult(stored: *StoredResult, err: anyerror) StoredResultDegrada
     return .unavailable;
 }
 
+/// The preview a saved result keeps, terminal-safe, for when the result is
+/// gone. Its bytes count as work for `checkpoint` as it makes them safe
+/// (R2.1). The caller owns the returned bytes.
 fn storedResultFallbackBytes(
     alloc: Allocator,
     styles: transcript_blocks.Styles,
     stored: StoredResult,
     styled_prefix: []const u8,
+    checkpoint: ?*BuildCheckpoint,
 ) ![]u8 {
     var out: std.Io.Writer.Allocating = .init(alloc);
     errdefer out.deinit();
@@ -8818,9 +8918,10 @@ fn storedResultFallbackBytes(
         .prefix = styled_prefix,
         .line_suffix = styles.reset_style,
     };
-    try terminal_safe.append(
+    try terminal_safe.appendCounted(
         &out.writer,
         tool_result_display.contentForDisplay(stored.preview orelse ""),
+        checkpoint,
     );
     try terminal_safe.finish(&out.writer);
     if (!terminal_safe.line_start) try out.writer.writeByte('\n');
@@ -9451,7 +9552,8 @@ const ProjectionComposeContext = struct {
     }
 
     /// Word-wraps `text` to the screen, later rows under the detail indent,
-    /// each row gray on its own.
+    /// each row gray on its own. Each row it writes counts as work for the
+    /// build's checkpoint (R2.1).
     fn appendGrayRows(self: *ProjectionComposeContext, out: *std.Io.Writer.Allocating, text: []const u8) !void {
         const wrapped = try transcript_blocks.wrapFullToolStatusInterruptible(self.alloc, text, self.cols, detail_indent, self.checkpoint);
         defer self.alloc.free(wrapped);
@@ -9459,6 +9561,7 @@ const ProjectionComposeContext = struct {
         var rows = std.mem.splitScalar(u8, wrapped, '\n');
         var first = true;
         while (rows.next()) |row| {
+            try build_checkpoint.consume(self.checkpoint, row.len + 1);
             if (!first) try out.writer.writeByte('\n');
             first = false;
             try out.writer.print("{s}{s}{s}", .{ styles.dim_style, row, styles.reset_style });
@@ -10171,6 +10274,7 @@ fn appendTerminalSafeToolOutputInterruptible(
         const newline_offset = std.mem.findScalar(u8, wrapped[row_start..], '\n');
         const row_end = if (newline_offset) |offset| row_start + offset else wrapped.len;
         const row = wrapped[row_start..row_end];
+        try build_checkpoint.consume(checkpoint, row.len + 1);
         try writer.writeAll(styles.dim_style);
         try writer.writeAll(row);
         try writer.writeAll(styles.reset_style);
@@ -13327,6 +13431,28 @@ test "full projection hides the credentials of a toolbox run of web_fetch that t
         const hidden = std.mem.find(u8, painted, "hunter2") == null and std.mem.find(u8, painted, "tok_secret_99") == null;
         const shows_url = std.mem.find(u8, painted, "example.com") != null or std.mem.find(u8, painted, "[redacted URL]") != null;
         if (hidden and shows_url) continue;
+        failed_cases += 1;
+        std.debug.print("toolbox {s} shows:\n{s}\n", .{ arguments_json, painted });
+    }
+    try std.testing.expectEqual(@as(usize, 0), failed_cases);
+}
+
+test "full projection shows none of a toolbox call's arguments that no reader can tell a run in, as ACP does" {
+    const alloc = std.testing.allocator;
+    const past = json_depth.stringify_max_depth + 4;
+    const deep = text_utils.repeat("{\"a\":", past) ++ "\"https:\\/\\/u:tok_test_D1@example.com\"" ++ text_utils.repeat("}", past);
+    const runs = [_][]const u8{
+        "{\"run\":\"web_fetch\",\"arguments\":{\"url\":\"https:\\/\\/alice:tok_test_C1@example.com\\/a\"}",
+        "{\"run\":\"web_fetch\",\"arguments\":{\"url\":\"https://tok_test_C2@example.com/a\"}",
+        "[\"https://tok_test_C3@example.com/a\"]",
+        deep,
+        "{\"run\":\"toolbox\",\"arguments\":\"{\\\"run\\\":\\\"web_fetch\\\",\\\"arguments\\\":{\\\"url\\\":\\\"https://user:pw@host:tok_test_C4/x\\\"}\"}",
+    };
+    var failed_cases: usize = 0;
+    for (runs) |arguments_json| {
+        const painted = try paintFailedCallArgumentsForTest(alloc, "toolbox", arguments_json);
+        defer alloc.free(painted);
+        if (std.mem.find(u8, painted, "tok_test_") == null and std.mem.find(u8, painted, "[redacted URL]") != null) continue;
         failed_cases += 1;
         std.debug.print("toolbox {s} shows:\n{s}\n", .{ arguments_json, painted });
     }
