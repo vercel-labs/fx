@@ -8045,10 +8045,10 @@ fn continueOnPickedModel(request_recovery: *runtime_request_recovery.RequestReco
     return try request_recovery.waitForSend() != null;
 }
 
-/// Reports a failure that needs the user and waits for their answer.
 /// The line a used-up budget's own resend writes once it works.
 const budget_works_again = "The AI Gateway budget works again \u{b7} fx sent the request again";
 
+/// Reports a failure that needs the user and waits for their answer.
 fn waitForUser(
     request_recovery: *runtime_request_recovery.RequestRecovery,
     deps: *const AgentRuntimeDeps,
