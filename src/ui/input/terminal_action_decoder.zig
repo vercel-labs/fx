@@ -449,15 +449,21 @@ test "the decoder says when its unfinished sequence is the start of a paste's st
     };
     var decoder = Decoder{};
     try std.testing.expect(!decoder.pendingMayStartPaste());
-    for ("\x1b[200") |byte| {
-        _ = decoder.feed(byte, context);
-        try std.testing.expect(decoder.pendingMayStartPaste());
+    // An Esc right before the marker makes it meta-prefixed, and the decoder
+    // still decodes it as the start marker, so its start is one too.
+    for ([_][]const u8{ "\x1b[200", "\x1b\x1b[200" }) |prefix| {
+        errdefer std.log.err("prefix={f}", .{std.ascii.hexEscape(prefix, .lower)});
+        decoder.reset();
+        for (prefix) |byte| {
+            _ = decoder.feed(byte, context);
+            try std.testing.expect(decoder.pendingMayStartPaste());
+        }
+        try std.testing.expectEqual(input_action.Action.paste_start, decoder.feed('~', context).event.?.action.action);
+        try std.testing.expect(!decoder.pendingMayStartPaste());
     }
-    try std.testing.expectEqual(input_action.Action.paste_start, decoder.feed('~', context).event.?.action.action);
-    try std.testing.expect(!decoder.pendingMayStartPaste());
 
     // Other sequences, finished or not, start no start marker.
-    for ([_][]const u8{ "\x1b[201", "\x1b[3", "\x1b[02", "\x1b[2000", "\x1b[20;", "\x1bO", "\x1b[<", "\x1b\x1b", "\x1b\x1b[" }) |bytes| {
+    for ([_][]const u8{ "\x1b[201", "\x1b[3", "\x1b[02", "\x1b[2000", "\x1b[20;", "\x1bO", "\x1b[<", "\x1b\x1b[201", "\x1b\x1bO" }) |bytes| {
         errdefer std.log.err("bytes={f}", .{std.ascii.hexEscape(bytes, .lower)});
         decoder.reset();
         for (bytes) |byte| _ = decoder.feed(byte, context);
