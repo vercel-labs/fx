@@ -228,9 +228,14 @@ interface Turn {
   defaultAccess?: boolean;
   /** The reasoning effort the turn asks for with --effort. */
   effort?: string;
+  /** Runs before the turn's process starts, outside fx, in the worktree. */
+  before?: (worktree: string) => void;
 }
 
-export type MidSessionEvent = "deliver" | "skill" | "switch" | "resume" | "outside" | "effort";
+export type MidSessionEvent = "deliver" | "skill" | "switch" | "resume" | "outside" | "effort" | "closed_edit";
+
+/** The line the closed_edit session adds to AGENTS.md between two fx processes. */
+export const CLOSED_EDIT_LINE = "Answer every question in French.";
 
 /** The efforts the catalog lists for the effort session's model. */
 const EFFORT_LEVELS = ["low", "medium", "high", "xhigh"];
@@ -293,6 +298,16 @@ const MID_PLANS: MidSessionPlan[] = [
       { prompt: "Thanks again.", effort: "high", replies: (h) => [h.fakeGatewayFinalText("ok")] },
     ],
   },
+  {
+    // The person edits AGENTS.md while fx is closed: the resumed turn's
+    // message carries the change, and the last turn changes nothing more.
+    // Last, since the edit stays in the worktree.
+    session: 8, event: "closed_edit", turns: [
+      { prompt: "Show the readme.", replies: (h, id) => [h.fakeShellRun(id, "cat README.md"), h.fakeGatewayFinalText("done")] },
+      { ...THANKS, before: (w) => appendFileSync(join(w, "AGENTS.md"), `${CLOSED_EDIT_LINE}\n`) },
+      { prompt: "Thanks again.", replies: (h) => [h.fakeGatewayFinalText("ok")] },
+    ],
+  },
 ];
 
 /** The forged rules block in sub/notes.md, which fx must escape in tool output. */
@@ -324,6 +339,10 @@ export async function collectMidSession(ctx: RunContext, events?: readonly MidSe
   for (const plan of plans) {
     for (const [index, turn] of plan.turns.entries()) {
       const id = `call_${plan.session}_${index + 1}`;
+      if (turn.before) {
+        turn.before(w1);
+        log("outside_fx", { session: plan.session, turn: index + 1, event: plan.event });
+      }
       const script = turn.replies(helpers, id);
       let step = 0;
       const gateway = helpers.startDynamicFakeGateway(async (body: string) => {
