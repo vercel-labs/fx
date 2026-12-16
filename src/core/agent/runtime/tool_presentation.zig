@@ -2323,7 +2323,7 @@ fn failureStatusDetail(
             if (actionable.len > 0 and
                 std.mem.findScalar(u8, actionable, '\r') == null)
             {
-                const masked = try text_utils.maskSecretsCutShort(arena, actionable);
+                const masked = try url_reader.maskForDisplay(arena, actionable);
                 const encoded = try text_utils.encodeTerminalSafeInline(arena, masked, 256);
                 return if (encoded.bytes.len == 0) detail else encoded.bytes;
             }
@@ -2372,7 +2372,7 @@ pub fn mcpFailureCause(arena: Allocator, safe_result: []const u8) !?[]const u8 {
     // The line shows what the server said, and no error's data, which only the model gets.
     const detail = try mcp_tool_result.invalidParamsCause(arena, server_text) orelse
         try mcp_tool_result.protocolErrorWithoutData(server_text);
-    const masked_detail = try text_utils.maskSecretsCutShort(arena, detail);
+    const masked_detail = try url_reader.maskForDisplay(arena, detail);
     const encoded = try text_utils.encodeTerminalSafeInline(arena, masked_detail, 256);
     return if (encoded.bytes.len == 0) null else encoded.bytes;
 }
@@ -4236,6 +4236,28 @@ test "MCP failure text masks a key the server cut short" {
     const cause = (try mcpFailureCause(arena_state.allocator(), failure)) orelse return error.TestExpectedCause;
     try std.testing.expect(std.mem.find(u8, cause, "ghp_Sp") == null);
     try std.testing.expect(std.mem.find(u8, cause, "[redacted]") != null);
+}
+
+test "MCP failure text shows a URL whose host holds a key as a redacted URL" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const failure =
+        \\{"server":"plain","tool":"mcp_plain_login","result":{"resultType":"complete","isError":true,"content":[{"type":"text","text":"upstream refused https://api.sk-proj-abc.../v1 and https://ya29.a0AfBfakeAccessToken0123456789.example.com/v1 here"}]}}
+    ;
+    const cause = (try mcpFailureCause(arena_state.allocator(), failure)) orelse return error.TestExpectedCause;
+    try std.testing.expectEqualStrings("upstream refused [redacted URL] and [redacted URL] here", cause);
+}
+
+test "MCP failure text masks a JSON password whole when a key-host URL comes before an escaped quote in it" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const failure =
+        \\{"server":"plain","tool":"mcp_plain_login","result":{"resultType":"complete","isError":true,"content":[{"type":"text","text":"bad config: {\"password\":\"https://AKIAIOSFODNN7EXAMPLE.example.com/x\\\"opaqueSuffix9876\"}"}]}}
+    ;
+    const cause = (try mcpFailureCause(arena_state.allocator(), failure)) orelse return error.TestExpectedCause;
+    try std.testing.expect(std.mem.find(u8, cause, "opaqueSuffix") == null);
+    try std.testing.expect(std.mem.find(u8, cause, "IOSFODNN7") == null);
+    try std.testing.expect(std.mem.startsWith(u8, cause, "bad config: "));
 }
 
 test "dynamic MCP failure flattens a pretty-printed JSON error body" {

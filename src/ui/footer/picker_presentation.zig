@@ -1013,13 +1013,20 @@ fn filePickerLabelWidth(item: file_index.SearchResult) usize {
     return display_width.visibleWidth(item.path) +| @intFromBool(item.kind == .directory);
 }
 
-pub fn filePickerStartColumn(anchor: u16, items: []const file_index.SearchResult, width: u16) u16 {
-    var widest: usize = 0;
-    for (items) |item| {
-        widest = @max(widest, filePickerLabelWidth(item));
-        if (widest >= width) return 1;
-    }
+pub fn filePickerStartColumn(anchor: u16, items: []const file_index.SearchResult, status: ?[]const u8, width: u16) u16 {
+    var widest: usize = if (status) |text| row_text.terminalSafeSingleLineWidth(text) else 0;
+    for (items) |item| widest = @max(widest, filePickerLabelWidth(item));
+    if (widest >= width) return 1;
     return @intCast(@min(anchor, width - widest + 1));
+}
+
+pub fn filePickerStatusLabel(loading: bool, failed: bool) []const u8 {
+    return if (loading)
+        "indexing files..."
+    else if (failed)
+        "unable to index files"
+    else
+        "no matching files";
 }
 
 pub fn composeFilePickerOptionRow(
@@ -1099,12 +1106,7 @@ pub fn composePickerStatusRowWithProvider(
         },
         .models => "no models available",
         .effort => "no reasoning effort levels",
-        .file => if (loading)
-            "indexing files..."
-        else if (failed)
-            "unable to index files"
-        else
-            "no matching files",
+        .file => filePickerStatusLabel(loading, failed),
         .slash => unreachable,
         .skills => "no matching skills",
         .help => "no matching commands",
@@ -2012,6 +2014,30 @@ test "compose model picker option row aligns bare effort values" {
     try std.testing.expect(std.mem.find(u8, row.items, "\x1b[23G") != null);
     try std.testing.expect(std.mem.find(u8, row.items, "high") != null);
     try std.testing.expect(std.mem.find(u8, row.items, "[high]") == null);
+}
+
+test "file picker start column stays under the anchor until the widest row would be cut off" {
+    const items = [_]file_index.SearchResult{
+        .{ .path = "src", .kind = .directory, .matched_spans = &.{} },
+        .{ .path = "src/main.zig", .kind = .file, .matched_spans = &.{} },
+    };
+    try std.testing.expectEqual(@as(u16, 30), filePickerStartColumn(30, &items, null, 80));
+    try std.testing.expectEqual(@as(u16, 30), filePickerStartColumn(30, &items, null, 41));
+    try std.testing.expectEqual(@as(u16, 29), filePickerStartColumn(30, &items, null, 40));
+    try std.testing.expectEqual(@as(u16, 1), filePickerStartColumn(30, &items, null, 12));
+    try std.testing.expectEqual(@as(u16, 1), filePickerStartColumn(30, &items, null, 5));
+    try std.testing.expectEqual(@as(u16, 1), filePickerStartColumn(30, &items, null, 0));
+    try std.testing.expectEqual(@as(u16, 30), filePickerStartColumn(30, &.{}, null, 80));
+    try std.testing.expectEqual(@as(u16, 1), filePickerStartColumn(30, &.{}, null, 0));
+}
+
+test "file picker start column counts the status row as wide as it is drawn" {
+    const items = [_]file_index.SearchResult{.{ .path = "a.zig", .kind = .file, .matched_spans = &.{} }};
+    try std.testing.expectEqual(@as(u16, 30), filePickerStartColumn(30, &items, "indexing", 80));
+    try std.testing.expectEqual(@as(u16, 21), filePickerStartColumn(30, &items, "indexing files...", 37));
+    try std.testing.expectEqual(@as(u16, 21), filePickerStartColumn(30, &.{}, "indexing files...", 37));
+    try std.testing.expectEqual(@as(u16, 1), filePickerStartColumn(30, &items, "indexing files...", 17));
+    try std.testing.expectEqual(@as(u16, 13), filePickerStartColumn(30, &.{}, "索引失败", 20));
 }
 
 test "file picker rows keep distinguishing basename text when narrow" {
