@@ -6387,6 +6387,36 @@ test "a ready frame with the last word of a reply skips only this poll's wait" {
     try std.testing.expectEqual(loop_timeout.active_ms, App.loopPollTimeoutMs(app, 8));
 }
 
+test "a reply that finishes after its text is out skips only this poll's wait" {
+    var fixture: NullSinkApp = undefined;
+    try fixture.init(std.testing.allocator);
+    defer fixture.deinit();
+    defer fixture.app.lifecycle_runtime.deinit();
+    defer loop_wake.disarm();
+    const app = &fixture.app;
+    const agent = &app.main_agent;
+    defer agent.worker.deinit(std.heap.c_allocator);
+    defer agent.session_persistence.deinit(app.alloc);
+    defer agent.session.deinit(app.alloc);
+    defer agent.session_title.deinit(app.alloc);
+    try app.pacer.enqueue(app.alloc, "done ");
+    try app.pacer.tick(app.alloc, 0, app.pacerCallbacks());
+    try app.pacer.tick(app.alloc, assistant_pacer.reveal_frame_ns, app.pacerCallbacks());
+    try std.testing.expect(!app.pacer.hasPending());
+    const turn: types.HistoryTurn = .{ .assistant = .{ .user = .{ .text = @constCast("ask") }, .assistant = @constCast("done") } };
+    try agent.worker.pushEvent(std.heap.c_allocator, .{ .finish_prompt = &.{
+        .turn = turn,
+        .summary = .{ .token_progress = .{ .output_tokens = 1 } },
+        .terminal_outcome = .completed,
+    } });
+    try App.tickAgentInContext({}, app, agent);
+    try std.testing.expect(!agent.worker.hasPendingEvents());
+    app.shell.render_requests.request(.transcript);
+    try std.testing.expectEqual(@as(i32, 0), App.loopPollTimeoutMs(app, 8));
+    try App.tickAgentInContext({}, app, agent);
+    try std.testing.expectEqual(loop_timeout.active_ms, App.loopPollTimeoutMs(app, 8));
+}
+
 test "polling for a frame does not start the file picker's wait before input" {
     var fixture: NullSinkApp = undefined;
     try fixture.init(std.testing.allocator);
