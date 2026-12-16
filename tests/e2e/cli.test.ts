@@ -52,7 +52,7 @@ import {
 import { onlySessionId, saveAsOlderFx, savedSession, savedText, sessionDir } from "./saved-sessions";
 import { PtySession } from "./pty-session";
 import { startFakeIssuer } from "./fx-login-fakes";
-import { anyFxLoginStored, signInKeyedFxLogin, storedKeyedFxLogin } from "./fx-login-store";
+import { anyFxLoginStored, fxLoginStoreSnapshot, lastFxLoginKey, signInKeyedFxLogin, storedKeyedFxLogin } from "./fx-login-store";
 import { startRemoteSetupFixture } from "./remote-setup-fixture";
 import {
   codexBreakdownBody,
@@ -16286,12 +16286,13 @@ describe("fx login Token Pass status", () => {
       const issuer = startCliLoginIssuer({ id: "team_denied", slug: "denied-team", name: "Denied Team" });
       const { gateway, modelRequests } = startGatewayAnsweringNewLogin(refusal.reply);
       try {
-        writeSeededFxAuth(home, "team_old", issuer.issuerUrl);
-        const authPath = join(home, ".fx", "auth.json");
-        const before = readFileSync(authPath, "utf8");
+        writeSeededKeyedFxAuth(home, "team_old", issuer.issuerUrl);
+        const before = fxLoginStoreSnapshot(home);
         const r = await runFx(["login"], { env: cliLoginEnv(home, issuer.issuerUrl, gateway.baseUrl) });
         expect(r.code).toBe(1);
-        expect(readFileSync(authPath, "utf8")).toBe(before);
+        // Its entry, its credential, and the index's last key, byte for
+        // byte, and no entry or credential for the new login.
+        expect(fxLoginStoreSnapshot(home)).toEqual(before);
         expect(r.stdout).not.toContain("Signed in to Vercel.");
         expect(r.stderr).toBe(`fx login: Denied Team (denied-team) cannot use AI Gateway: ${refusal.why}. fx kept your earlier login.\n`);
         // fx asked about the new login's team with the new login before any save.
@@ -16306,17 +16307,49 @@ describe("fx login Token Pass status", () => {
     }, TIMEOUT);
   }
 
+  test("fx login vercel moves an old fx's one-login record into the login store first, and keeps it there unchanged when AI Gateway refuses the new login's team", async () => {
+    const home = realpathSync(mkdtempSync(join(tmpdir(), "fx-cli-login-team-refused-old-")));
+    const issuer = startCliLoginIssuer({ id: "team_denied", slug: "denied-team", name: "Denied Team" });
+    const { gateway, modelRequests } = startGatewayRefusingNewLogin(403);
+    try {
+      writeSeededFxAuth(home, "team_old", issuer.issuerUrl);
+      const r = await runFx(["login"], { env: cliLoginEnv(home, issuer.issuerUrl, gateway.baseUrl) });
+      expect(r.code).toBe(1);
+      expect(r.stderr).toBe("fx login: Denied Team (denied-team) cannot use AI Gateway: the new login has no access to the team (HTTP 403). fx kept your earlier login.\n");
+      // The sign-in's first read moved the old record into the store, where
+      // it is the only login, as it was; nothing of the new login is saved.
+      expect(existsSync(join(home, ".fx", "auth.json"))).toBe(false);
+      expect(lastFxLoginKey(home)).toBe("team_old");
+      expect(storedKeyedFxLogin(home)).toMatchObject({
+        issuer: issuer.issuerUrl,
+        access_token: SEEDED_GATEWAY_TOKEN,
+        refresh_token: "seeded-refresh-token",
+        team_id: "team_old",
+        team_slug: "vercel-labs",
+      });
+      const files = fxLoginStoreSnapshot(home);
+      expect(Object.keys(files).filter((file) => file.startsWith("logins/"))).toEqual(["logins/team_old.json"]);
+      expect(JSON.stringify(files)).not.toContain("cli-login-token");
+      expect(JSON.stringify(files)).not.toContain("cli-refresh-token");
+      expect(modelRequests).toEqual([{ authorization: "Bearer cli-login-token", teamId: "team_denied" }]);
+      expect(issuer.revocations.map((form) => form.token)).toContain("cli-refresh-token");
+    } finally {
+      gateway.stop();
+      issuer.stop();
+      rmSync(home, { recursive: true, force: true });
+    }
+  }, TIMEOUT);
+
   test("fx login vercel keeps the earlier login when the new login's team needs its SAML sign-in, and sends that team no request", async () => {
     const home = realpathSync(mkdtempSync(join(tmpdir(), "fx-cli-login-team-saml-")));
     const issuer = startCliLoginIssuer({ id: "team_saml", slug: "labs", name: "Labs", limited: true, limitedBy: ["scope"], saml: { enforced: true } });
     const { gateway, modelRequests } = startGatewayRefusingNewLogin(403);
     try {
-      writeSeededFxAuth(home, "team_saml", issuer.issuerUrl);
-      const authPath = join(home, ".fx", "auth.json");
-      const before = readFileSync(authPath, "utf8");
+      writeSeededKeyedFxAuth(home, "team_saml", issuer.issuerUrl);
+      const before = fxLoginStoreSnapshot(home);
       const r = await runFx(["login"], { env: cliLoginEnv(home, issuer.issuerUrl, gateway.baseUrl) });
       expect(r.code).toBe(1);
-      expect(readFileSync(authPath, "utf8")).toBe(before);
+      expect(fxLoginStoreSnapshot(home)).toEqual(before);
       expect(r.stderr).toBe(
         "fx login: Labs (labs) needs its own SAML sign-in for the new login, so fx kept your earlier login. Choose the team in the /login team list of fx to sign in to it.\n",
       );
@@ -16334,12 +16367,11 @@ describe("fx login Token Pass status", () => {
     const home = realpathSync(mkdtempSync(join(tmpdir(), "fx-cli-login-team-unchecked-")));
     const issuer = startCliLoginIssuer({ id: "team_busy", slug: "busy-team", name: "Busy Team" });
     try {
-      writeSeededFxAuth(home, "team_old", issuer.issuerUrl);
-      const authPath = join(home, ".fx", "auth.json");
-      const before = readFileSync(authPath, "utf8");
+      writeSeededKeyedFxAuth(home, "team_old", issuer.issuerUrl);
+      const before = fxLoginStoreSnapshot(home);
       const r = await runFx(["login"], { env: cliLoginEnv(home, issuer.issuerUrl, gatewayUrl) });
       expect({ code: r.code, stderr: r.stderr }).toEqual({ code: 1, stderr });
-      expect(readFileSync(authPath, "utf8")).toBe(before);
+      expect(fxLoginStoreSnapshot(home)).toEqual(before);
       expect(r.stdout).not.toContain("Signed in to Vercel.");
       expect(issuer.revocations.map((form) => form.token)).toContain("cli-refresh-token");
     } finally {
@@ -16418,8 +16450,8 @@ describe("fx login Token Pass status", () => {
   }
 
   /** Checks that fx kept the saved login byte for byte and kept the new login to revoke later, unsaved and unrevoked. */
-  function expectEarlierLoginKeptAndNewKeptToRevoke(home: string, before: string, issuer: { issuerUrl: string; revocations: RevocationForm[] }) {
-    expect(readFileSync(join(home, ".fx", "auth.json"), "utf8")).toBe(before);
+  function expectEarlierLoginKeptAndNewKeptToRevoke(home: string, before: Record<string, string>, issuer: { issuerUrl: string; revocations: RevocationForm[] }) {
+    expect(fxLoginStoreSnapshot(home)).toEqual(before);
     expectKeptUnsavedLogin(home, { refreshToken: "cli-refresh-token", accessToken: "cli-login-token", issuerUrl: issuer.issuerUrl });
     expect(issuer.revocations).toEqual([]);
   }
@@ -16432,8 +16464,8 @@ describe("fx login Token Pass status", () => {
       const home = realpathSync(mkdtempSync(join(tmpdir(), "fx-cli-login-team-signal-")));
       const issuer = startCliLoginIssuer({ id: "team_held", slug: "held-team", name: "Held Team" });
       const gateway = await startHeldGateway();
-      writeSeededFxAuth(home, "team_old", issuer.issuerUrl);
-      const before = readFileSync(join(home, ".fx", "auth.json"), "utf8");
+      writeSeededKeyedFxAuth(home, "team_old", issuer.issuerUrl);
+      const before = fxLoginStoreSnapshot(home);
       const fx = bunSpawnFx(["login"], {
         cwd: home,
         env: fxChildEnv({ ...cliLoginEnv(home, issuer.issuerUrl, gateway.baseUrl), FX_SOUND: "0" }),
@@ -16465,8 +16497,8 @@ describe("fx login Token Pass status", () => {
     const gateway = await startHeldGateway();
     let pty: PtySession | null = null;
     try {
-      writeSeededFxAuth(home, "team_old", issuer.issuerUrl);
-      const before = readFileSync(join(home, ".fx", "auth.json"), "utf8");
+      writeSeededKeyedFxAuth(home, "team_old", issuer.issuerUrl);
+      const before = fxLoginStoreSnapshot(home);
       pty = await PtySession.launch({
         bin: FX_BIN,
         args: ["login", "vercel"],
@@ -16502,12 +16534,11 @@ describe("fx login Token Pass status", () => {
     const issuer = startCliLoginIssuer({ id: "team_none", slug: "none", name: "None" }, { noTeams: true });
     const { gateway, modelRequests } = startGatewayRefusingNewLogin(200);
     try {
-      writeSeededFxAuth(home, "team_old", issuer.issuerUrl);
-      const authPath = join(home, ".fx", "auth.json");
-      const before = readFileSync(authPath, "utf8");
+      writeSeededKeyedFxAuth(home, "team_old", issuer.issuerUrl);
+      const before = fxLoginStoreSnapshot(home);
       const r = await runFx(["login"], { env: cliLoginEnv(home, issuer.issuerUrl, gateway.baseUrl) });
       expect({ code: r.code, stderr: r.stderr }).toEqual({ code: 1, stderr: "fx login: Vercel lists no team for the new login, so fx kept your earlier login.\n" });
-      expect(readFileSync(authPath, "utf8")).toBe(before);
+      expect(fxLoginStoreSnapshot(home)).toEqual(before);
       expect(modelRequests).toEqual([]);
       expect(issuer.revocations.map((form) => form.token)).toContain("cli-refresh-token");
     } finally {
@@ -16517,7 +16548,7 @@ describe("fx login Token Pass status", () => {
     }
   }, TIMEOUT);
 
-  test("fx login vercel replaces the earlier login when AI Gateway serves the new login's team", async () => {
+  test("fx login vercel makes the new login the last choice when AI Gateway serves the new login's team, and the earlier team keeps its login", async () => {
     const home = realpathSync(mkdtempSync(join(tmpdir(), "fx-cli-login-team-served-")));
     const issuer = startCliLoginIssuer({ id: "team_new", slug: "new-team", name: "New Team" });
     const { gateway, modelRequests } = startGatewayRefusingNewLogin(200);
@@ -16526,8 +16557,12 @@ describe("fx login Token Pass status", () => {
       const r = await runFx(["login"], { env: cliLoginEnv(home, issuer.issuerUrl, gateway.baseUrl) });
       expect(r.code, r.stderr).toBe(0);
       expect(r.stdout).toContain("Signed in to Vercel.");
-      const saved = JSON.parse(readFileSync(join(home, ".fx", "auth.json"), "utf8"));
-      expect(saved.team_id).toBe("team_new");
+      // The first read moved the old record into the login store; the new
+      // login is filed under its own team and chosen last.
+      expect(existsSync(join(home, ".fx", "auth.json"))).toBe(false);
+      expect(lastFxLoginKey(home)).toBe("team_new");
+      expect(storedKeyedFxLogin(home)).toMatchObject({ team_id: "team_new", access_token: "cli-login-token" });
+      expect(storedKeyedFxLogin(home, "team_old")).toMatchObject({ team_id: "team_old", access_token: SEEDED_GATEWAY_TOKEN });
       expect(issuer.revocations.map((form) => form.token)).not.toContain("cli-refresh-token");
       expect(modelRequests.length).toBeGreaterThanOrEqual(1);
     } finally {
@@ -16537,7 +16572,7 @@ describe("fx login Token Pass status", () => {
     }
   }, TIMEOUT);
 
-  test("fx login vercel with a gateway endpoint set saves the new login over the earlier one without a team check, and says the endpoint is in use", async () => {
+  test("fx login vercel with a gateway endpoint set saves the new login as the last choice without a team check, and says the endpoint is in use", async () => {
     const home = realpathSync(mkdtempSync(join(tmpdir(), "fx-cli-login-endpoint-")));
     const issuer = startCliLoginIssuer({ id: "team_new", slug: "new-team", name: "New Team" });
     const { gateway, modelRequests } = startGatewayRefusingNewLogin(200);
@@ -16556,8 +16591,8 @@ describe("fx login Token Pass status", () => {
       expect(r.stdout).toContain("A gateway endpoint in ~/.fx/settings.json is in use; this sign-in applies once it is removed.\n");
       // While the endpoint is set, the login goes to no Gateway address, so no
       // team is checked and the new login is saved for when it is removed.
-      const saved = JSON.parse(readFileSync(join(home, ".fx", "auth.json"), "utf8"));
-      expect(saved.team_id).toBe("team_new");
+      expect(lastFxLoginKey(home)).toBe("team_new");
+      expect(storedKeyedFxLogin(home)).toMatchObject({ team_id: "team_new", access_token: "cli-login-token" });
       expect(issuer.revocations).toEqual([]);
       expect(modelRequests.filter((request) => request.authorization === "Bearer cli-login-token")).toEqual([]);
     } finally {
@@ -16574,8 +16609,8 @@ describe("fx login Token Pass status", () => {
     try {
       const r = await runFx(["login"], { env: cliLoginEnv(home, issuer.issuerUrl, gateway.baseUrl) });
       expect(r.code).toBe(1);
-      const saved = JSON.parse(readFileSync(join(home, ".fx", "auth.json"), "utf8"));
-      expect(saved.team_id).toBe("team_denied");
+      expect(lastFxLoginKey(home)).toBe("team_denied");
+      expect(storedKeyedFxLogin(home)).toMatchObject({ team_id: "team_denied", access_token: "cli-login-token" });
     } finally {
       gateway.stop();
       issuer.stop();

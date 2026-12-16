@@ -6706,10 +6706,39 @@ test "a sign-in counts a saved fx login, also one it cannot read, and starts on 
     // With no teams, a saved login still counts.
     try std.testing.expect(savedLogin(alloc, &.{}).present);
 
-    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = ".fx/auth.json", .data = "not json", .flags = .{ .permissions = .fromMode(0o600) } });
+    // A login in the store whose credential fx cannot read still counts,
+    // and starts on no team.
+    const entry_bytes = try tmp.dir.readFileAlloc(std.testing.io, ".fx/logins/team_b.json", alloc, .limited(4096));
+    defer alloc.free(entry_bytes);
+    const entry = try std.json.parseFromSlice(std.json.Value, alloc, entry_bytes, .{});
+    defer entry.deinit();
+    const credential_path = try std.fmt.allocPrint(alloc, ".fx/credentials/{s}.json", .{entry.value.object.get("credential").?.string});
+    defer alloc.free(credential_path);
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = credential_path, .data = "not json", .flags = .{ .permissions = .fromMode(0o600) } });
     const unreadable = savedLogin(alloc, &teams);
     try std.testing.expect(unreadable.present);
     try std.testing.expect(unreadable.team == null);
+
+    // So does a profile whose only login is an old one-login record fx
+    // cannot read, which stays in place.
+    var old_tmp = std.testing.tmpDir(.{});
+    defer old_tmp.cleanup();
+    const old_home = try io_mod.dirRealpathAlloc(alloc, old_tmp.dir, "");
+    defer alloc.free(old_home);
+    try env.put("HOME", old_home);
+    try old_tmp.dir.createDirPath(std.testing.io, ".fx");
+    var old_fx = try old_tmp.dir.openDir(std.testing.io, ".fx", .{ .iterate = true });
+    defer old_fx.close(std.testing.io);
+    try old_fx.setPermissions(std.testing.io, .fromMode(0o700));
+    try old_fx.writeFile(std.testing.io, .{ .sub_path = "auth.json", .data = "not json", .flags = .{ .permissions = .fromMode(0o600) } });
+    const unreadable_old = savedLogin(alloc, &teams);
+    try std.testing.expect(unreadable_old.present);
+    try std.testing.expect(unreadable_old.team == null);
+    // The same profile with a record fx can read starts on its team.
+    try old_fx.writeFile(std.testing.io, .{ .sub_path = "auth.json", .data = "{\"version\":1,\"issuer\":\"https://vercel.com\",\"client_id\":\"client\"," ++
+        "\"access_token\":\"access\",\"refresh_token\":\"refresh\",\"expires_at_ms\":4102444800000," ++
+        "\"scope\":\"openid offline_access\",\"token_type\":\"Bearer\",\"team_id\":\"team_b\"}", .flags = .{ .permissions = .fromMode(0o600) } });
+    try std.testing.expectEqual(@as(?*const Team, &teams[1]), savedLogin(alloc, &teams).team);
 }
 
 test "a pasted code loses its bracketed paste markers, and other bytes stay" {

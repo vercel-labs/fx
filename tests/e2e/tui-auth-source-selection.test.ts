@@ -4729,9 +4729,10 @@ tmuxTest(
     oauth = startFakeOAuth(ACQUIRED_LOGIN_TOKEN, undefined, 3600, Infinity, {
       teams: [{ id: "team_123", slug: "vercel-labs", name: "Vercel Labs" }],
     });
-    writeSeededFxLogin(home, Date.now() + 60 * 60 * 1000, oauth.issuerUrl, "team_123");
-    const authPath = join(home, ".fx", "auth.json");
-    const before = readFileSync(authPath, "utf8");
+    // The login is in the login store, so every file that holds it can be
+    // compared byte for byte, with no old record for the first read to move.
+    writeKeyedSeededFxLogin(home, Date.now() + 60 * 60 * 1000, oauth.issuerUrl, "team_123");
+    const before = fxLoginStoreSnapshot(home);
 
     session = await startFx(home, stderrPath, gateway, oauth.issuerUrl, undefined, {
       AI_GATEWAY_API_KEY: undefined,
@@ -4747,7 +4748,7 @@ tmuxTest(
     await session.sendKeys("Enter");
     await session.waitForPane((pane) => /vercel-labs · current/.test(pane), TIMEOUT);
     expect(oauth.requests.filter((request) => request.path === "/oauth/device")).toHaveLength(0);
-    expect(readFileSync(authPath, "utf8")).toBe(before);
+    expect(fxLoginStoreSnapshot(home)).toEqual(before);
     expect(session.isAlive()).toBe(true);
     expect(readFileSync(stderrPath, "utf8")).toBe("");
   },
@@ -4780,7 +4781,9 @@ tmuxTest(
     await session.waitForComposer(TIMEOUT);
     await session.sendText("Answer after I sign in again.");
     await session.waitForText("Sign in with Vercel", TIMEOUT);
-    expect(existsSync(join(home, ".fx", "auth.json"))).toBe(false);
+    // The first read moved the old record into the login store, and the
+    // refused refresh removed it there: no login is left, in either place.
+    expect(anyFxLoginStored(home)).toBe(false);
     expect(session.isAlive()).toBe(true);
     expect(readFileSync(stderrPath, "utf8")).toBe("");
   },
