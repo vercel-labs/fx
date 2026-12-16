@@ -6551,6 +6551,7 @@ const CacheWarmingRequest = struct {
     body: ?[]const u8,
     session_id: ?[]const u8,
     agent_trace: agent_stream_provider.AgentTrace,
+    trace_chat: u64,
     api_key: []const u8,
     credential_source: ?types.CredentialSource,
     account_id: ?[]const u8,
@@ -6574,6 +6575,7 @@ fn armCacheWarming(deps: *const AgentRuntimeDeps, request: CacheWarmingRequest) 
         .model = request.candidate.model,
         .session_id = request.session_id,
         .agent_trace = request.agent_trace,
+        .trace_chat = request.trace_chat,
         .body = body,
         .api_key = request.api_key,
         .credential_source = request.credential_source,
@@ -9431,6 +9433,7 @@ pub fn processAgentPrompt(
     const traced_subagent_id: u64 = if (effective_config.origin == .subagent) effective_config.subagent_id else 0;
     if (traced_subagent_id != 0) diagnostics.recordSubagentTurnStart(.{
         .subagent_id = traced_subagent_id,
+        .chat = effective_config.trace_chat,
         .session_id = effective_lifecycle.scope.session_id orelse "",
         .model = effective_job.model,
         .effort = effective_job.agent_settings.effort.label(),
@@ -10213,7 +10216,7 @@ fn processQueuedPromptInner(
         if (config.origin == .root) job.prompt else "",
     );
     const turn_id = job.turn_id;
-    var finish_trace = PromptFinishTrace{ .ctx = .{ .turn_id = turn_id, .subagent_id = config.subagent_id } };
+    var finish_trace = PromptFinishTrace{ .ctx = .{ .turn_id = turn_id, .subagent_id = config.subagent_id, .chat = config.trace_chat } };
     inner_scope.finish_trace = &finish_trace;
     inner_scope.trace_error_armed = true;
 
@@ -12469,7 +12472,7 @@ fn processQueuedPromptLoop(
         };
         defer step_scope.release();
         errdefer step_scope.on_error = true;
-        const step_ctx: TraceContext = .{ .turn_id = turn_id, .step_id = debug_trace.nextStepId(), .subagent_id = config.subagent_id };
+        const step_ctx: TraceContext = .{ .turn_id = turn_id, .step_id = debug_trace.nextStepId(), .subagent_id = config.subagent_id, .chat = config.trace_chat };
         const presentation_group_id = runtime_tool_presentation.presentationGroupForStep(
             active_presentation_group_id,
             turn_id,
@@ -13971,6 +13974,7 @@ fn processQueuedPromptLoop(
                     .body = prepared_request_body,
                     .session_id = lifecycle.scope.session_id,
                     .agent_trace = lifecycle.agentTrace(),
+                    .trace_chat = config.trace_chat,
                     .api_key = active_api_key,
                     .credential_source = job.credential_source,
                     .account_id = job.account_id,
@@ -15366,6 +15370,7 @@ fn processQueuedPromptLoop(
             diagnostics.recordOutputLimitStop(.{
                 .model = job.model,
                 .subagent_id = config.subagent_id,
+                .chat = config.trace_chat,
                 .turn_id = turn_id,
                 .step_id = step_ctx.step_id,
                 .output_limit = sent_output_limit,
@@ -15454,6 +15459,7 @@ fn processQueuedPromptLoop(
             diagnostics.recordOutputLimitStop(.{
                 .model = job.model,
                 .subagent_id = config.subagent_id,
+                .chat = config.trace_chat,
                 .turn_id = turn_id,
                 .step_id = step_ctx.step_id,
                 .output_limit = sent_output_limit,
@@ -16402,7 +16408,7 @@ fn processQueuedPromptLoop(
                             "call_id={s} tool_name={s}",
                             .{ parallel_call.id, parallel_call.name },
                         );
-                        tooling_tool_admission.recordReusedReviewHold(parallel_call, hold, config.origin == .subagent);
+                        tooling_tool_admission.recordReusedReviewHold(parallel_call, hold, config.origin == .subagent, config.trace_chat);
                     }
                     const maybe_parallel_permission: ?command_admission.PermissionOutcome = if (parallel_preserved_review_hold) |outcome|
                         outcome
@@ -17478,7 +17484,7 @@ fn processQueuedPromptLoop(
             }
             // The review hold decides the call only when nothing before it does.
             if (live_target_failure == null and preserved_denial == null) {
-                if (preserved_review_hold) |hold| tooling_tool_admission.recordReusedReviewHold(execution_call, hold, config.origin == .subagent);
+                if (preserved_review_hold) |hold| tooling_tool_admission.recordReusedReviewHold(execution_call, hold, config.origin == .subagent, config.trace_chat);
             }
             const maybe_permission: ?command_admission.PermissionOutcome = if (live_cancelled)
                 null

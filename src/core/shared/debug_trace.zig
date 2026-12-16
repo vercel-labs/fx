@@ -30,6 +30,9 @@ pub const TraceContext = struct {
     turn_id: u64 = 0,
     step_id: u64 = 0,
     subagent_id: u64 = 0,
+    /// The chat whose work this is, which `/trace` attributes its records to
+    /// (`diagnostics.openChat`); 0 when the caller names none.
+    chat: u64 = 0,
 };
 
 var state_mutex: std.Io.Mutex = .init;
