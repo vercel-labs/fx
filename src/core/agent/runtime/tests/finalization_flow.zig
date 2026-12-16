@@ -1704,6 +1704,22 @@ test "a user Stop hook that continues a reply with no text after its search send
     try expectBodyNotContains(&gateway, 1, "\"content\":[]");
     try std.testing.expectEqualStrings("second reply", deps.history_turns.items[0].assistant.assistant);
     try std.testing.expectEqual(@as(usize, 1), countInSavedAssistant(deps.history_turns.items[0].assistant, "Checking."));
+
+    // The next turn restores the saved turn as the continued request sent
+    // it, so the provider's prompt cache still covers it
+    // (`tests/tla/saved_turn/`).
+    var next_gateway = FakeGateway.init(alloc, &.{.{ .content = "next reply" }});
+    defer next_gateway.deinit();
+    var next_deps = FakeAgentRuntimeDeps.init(alloc);
+    defer next_deps.deinit();
+    var next_fixture = PromptFixture{};
+    var next_job = next_fixture.job();
+    next_job.history = deps.history_turns.items;
+    try runFakePrompt(&next_gateway, &next_deps, next_fixture.config(), next_job);
+    const continued = gateway.request_bodies.items[1];
+    const turn_start = std.mem.find(u8, continued, "{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"user prompt\"}]}").?;
+    const turn_end = std.mem.find(u8, continued, "],\"tools\"").?;
+    try expectBodyContains(&next_gateway, 0, continued[turn_start..turn_end]);
 }
 
 test "a user Stop hook continues at most three times per turn" {
