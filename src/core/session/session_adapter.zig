@@ -2908,7 +2908,7 @@ pub const Session = struct {
         if (self.saved()) return self.folderPath(alloc);
         var name_buf: [16]u8 = undefined;
         const name = std.mem.print(&name_buf, "{x:0>16}", .{std.hash.Wyhash.hash(0, workspace)}) catch unreachable;
-        return profile_paths.rootPath(alloc, self.store.home, &.{ "drafts", name });
+        return profile_paths.rootPath(alloc, self.store.home, &.{ profile_paths.drafts_dir_name, name });
     }
 
     /// Which folder `draftFolder` names: it changes with the session, and

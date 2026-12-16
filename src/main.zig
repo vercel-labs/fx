@@ -15236,6 +15236,38 @@ test "a terminal's clipboard image that lands while a bracketed paste is still a
     }
 }
 
+test "a kept draft comes back after what was typed meanwhile, and one that does not fit leaves the typing with a note" {
+    const alloc = std.testing.allocator;
+    var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(io_mod.getIo());
+    var write_buf: [512]u8 = undefined;
+    var write_sink: std.Io.Writer = .fixed(&write_buf);
+    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink, .layout = keyFieldClipboardTestShellLayout() } };
+    app.terminal.test_write_sink = &write_sink;
+    defer app.shell.deinit(alloc);
+    defer app.pacer.deinit(alloc);
+    defer app.input_runtime.deinit(alloc);
+    defer app.terminal_input_runtime.deinit(alloc);
+    defer App.AgentsAppRuntime.deinitChildren(&app);
+
+    try App.SessionAppRuntime.restoreDraft(&app, "kept draft");
+    try std.testing.expectEqualStrings("kept draft", app.input_runtime.edit_state.input.items);
+
+    app.input_runtime.inputResetState().clearCurrent(alloc);
+    try app.input_runtime.edit_state.setText(alloc, "typed first");
+    try App.SessionAppRuntime.restoreDraft(&app, "kept draft");
+    try std.testing.expectEqualStrings("typed first\n\nkept draft", app.input_runtime.edit_state.input.items);
+
+    app.input_runtime.inputResetState().clearCurrent(alloc);
+    const nearly_full = try alloc.alloc(u8, App.input_limits.composer_bytes - "kept".len);
+    defer alloc.free(nearly_full);
+    @memset(nearly_full, 'x');
+    try app.input_runtime.edit_state.setText(alloc, nearly_full);
+    try App.SessionAppRuntime.restoreDraft(&app, "kept draft");
+    try std.testing.expectEqualStrings(nearly_full, app.input_runtime.edit_state.input.items);
+    try std.testing.expect(std.mem.find(u8, app.status_note.text(io_mod.milliTimestamp()), "did not fit") != null);
+}
+
 test "a terminal paste event's text that is dropped leaves an open menu's selection where it was" {
     const alloc = std.testing.allocator;
     var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
