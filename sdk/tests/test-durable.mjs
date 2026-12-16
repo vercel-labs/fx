@@ -2306,6 +2306,23 @@ test("createFxAgent() refuses a host tool that does not say whether it is idempo
   await agent.close();
 });
 
+test("createFxAgent() reads each tool's idempotent and name once, so a cut-off call reruns only as checked", async () => {
+  const durability = await durabilityFor();
+  const reads = {};
+  const once = (name, first, later) => ({
+    enumerable: true,
+    get() { reads[name] = (reads[name] ?? 0) + 1; return reads[name] === 1 ? first : later; },
+  });
+  // Checked as not safe to run twice, then read as safe: it must stay unsafe.
+  const shifting = (label) => Object.defineProperties({ ...send }, {
+    idempotent: once(`${label}.idempotent`, false, true),
+    name: once(`${label}.name`, "send", "lookup"),
+  });
+  await createFxAgent(agentOptions(durability, { tools: [lookup, shifting("listed")] })).close();
+  await createFxAgent(agentOptions(durability, { tools: { lookup, send: shifting("keyed") } })).close();
+  assert.deepEqual(reads, { "listed.idempotent": 1, "listed.name": 1, "keyed.idempotent": 1, "keyed.name": 1 });
+});
+
 test("a tool that stops being idempotent changes the tools a checkpoint names", async () => {
   const durability = await durabilityFor();
   const first = createFxAgent(agentOptions(durability));
