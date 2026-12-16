@@ -8,6 +8,7 @@ const std = @import("std");
 const wait_card = @import("../../core/agent/wait_card.zig");
 const display_width = @import("../../core/shared/display_width.zig");
 const text_utils = @import("../../core/shared/text_utils.zig");
+const types = @import("../../core/shared/types.zig");
 const testing_allocator = @import("../../core/shared/testing_allocator.zig");
 const vt_emulator = @import("../../core/terminal/engine.zig");
 const ui_render = @import("../render.zig");
@@ -18,7 +19,7 @@ const Allocator = std.mem.Allocator;
 /// The rows above the first choice: the name and reason, the detail line and
 /// a gap. The choices follow, then the key row.
 const lead_rows: u16 = 3;
-const warning_sign = "\u{26a0} ";
+const warning_sign = types.warning_sign;
 const chosen_mark = "\u{25b8} ";
 const spare_mark = "  ";
 const hint_text = "  \u{2191}\u{2193} choose   enter run   esc cancel this turn   type after you choose";
@@ -110,7 +111,7 @@ test "wait card: the rows name the subagent and the reason, number every choice,
     var text: std.ArrayList(u8) = .empty;
     defer text.deinit(alloc);
     try grid.rowTextTrimmed(1, &text);
-    try std.testing.expectEqualStrings("  \u{26a0} signer: Sign-in expired", text.items);
+    try std.testing.expectEqualStrings("  ! signer: Sign-in expired", text.items);
     text.clearRetainingCapacity();
     try grid.rowTextTrimmed(2, &text);
     try std.testing.expectEqualStrings("  waiting 1s", text.items);

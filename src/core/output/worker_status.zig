@@ -3,7 +3,7 @@ const activity_runtime = @import("activity_runtime.zig");
 const types = @import("../shared/types.zig");
 
 /// The warning sign before a waiting or "needs you" status.
-const warning_sign = "⚠ ";
+const warning_sign = types.warning_sign;
 /// The thinking row's bullet, before a request that is on the wire again.
 const live_bullet = "• ";
 const label_capacity = types.RouteRecoveryStatus.label_max_bytes + @max(warning_sign.len, live_bullet.len);
@@ -212,7 +212,7 @@ test "worker status shows the recovery module's text behind the sign its kind ca
         .text = testText("Connection lost · retrying in 4s (try 3) · 12s"),
         .attempt = 2,
     });
-    try expectLabel(&state, "⚠ Connection lost · retrying in 4s (try 3) · 12s", null, .warning);
+    try expectLabel(&state, "! Connection lost · retrying in 4s (try 3) · 12s", null, .warning);
 
     // A resend wears the thinking row's bullet in its live tone. Each refresh
     // from the module replaces the row; nothing counts locally.
@@ -231,8 +231,8 @@ test "worker status shows the recovery module's text behind the sign its kind ca
     });
     try expectLabel(
         &state,
-        "⚠ Blocked by the content filter · press Esc and rephrase",
-        "⚠ Blocked by content filter · Esc, then rephrase",
+        "! Blocked by the content filter · press Esc and rephrase",
+        "! Blocked by content filter · Esc, then rephrase",
         .warning,
     );
 
@@ -247,15 +247,15 @@ test "worker status keeps fx's wording for terminal outcomes" {
         .attempt = 3,
         .cause = .response_interrupted,
     });
-    try expectLabel(&state, "⚠ Response ended early · stopped after 3 attempts", null, .danger);
+    try expectLabel(&state, "! Response ended early · stopped after 3 attempts", null, .danger);
 }
 
 test "worker status API state is sticky until explicitly cleared" {
     var state: State = .none;
-    state.set_api("⚠ API access denied · HTTP 403 · Provider: wafer", .danger);
+    state.set_api("! API access denied · HTTP 403 · Provider: wafer", .danger);
 
     try std.testing.expect(!state.clear_route_recovery());
-    try expectLabel(&state, "⚠ API access denied · HTTP 403 · Provider: wafer", null, .danger);
+    try expectLabel(&state, "! API access denied · HTTP 403 · Provider: wafer", null, .danger);
     try std.testing.expect(state.clear());
     try std.testing.expect(state.projection() == null);
 }

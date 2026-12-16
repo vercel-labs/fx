@@ -1886,7 +1886,7 @@ test "surface footer measurement preserves route recovery status tone" {
         .has_api_key = true,
         .model = "gpt-5.1",
         .activity = .{ .turn_thinking = .{
-            .label = "⚠ blocked · content filter",
+            .label = "! blocked · content filter",
             .tone = .danger,
         } },
         .input = &input,
@@ -1899,7 +1899,7 @@ test "surface footer measurement preserves route recovery status tone" {
     switch (measurement.activity_projection) {
         .turn_thinking => |thinking| {
             try std.testing.expectEqual(ActivityProjection.Tone.danger, thinking.tone);
-            try std.testing.expectEqualStrings("⚠ blocked · content filter", thinking.label);
+            try std.testing.expectEqualStrings("! blocked · content filter", thinking.label);
         },
         .none, .tool_slot => return error.TestUnexpectedResult,
     }

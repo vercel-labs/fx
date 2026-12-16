@@ -1100,8 +1100,8 @@ fn fitStatusLabel(thinking: ActivityProjection.TurnThinking, cols: u16) Activity
 // columns, where the row draws none of either form, so it keeps the full one.
 test "a status keeps its full label at no columns" {
     const thinking: ActivityProjection.TurnThinking = .{
-        .label = "\u{26a0} Blocked by the content filter \u{b7} press Esc and rephrase",
-        .short_label = "\u{26a0} Blocked \u{b7} Esc",
+        .label = "! Blocked by the content filter \u{b7} press Esc and rephrase",
+        .short_label = "! Blocked \u{b7} Esc",
         .tone = .danger,
     };
     try std.testing.expectEqualStrings(thinking.label, fitStatusLabel(thinking, 0).turn_thinking.label);
@@ -1109,8 +1109,8 @@ test "a status keeps its full label at no columns" {
 
 test "a status shows its short form only when the row is narrower than its text" {
     const thinking: ActivityProjection.TurnThinking = .{
-        .label = "⚠ Blocked by the content filter · press Esc and rephrase",
-        .short_label = "⚠ Blocked by content filter · Esc, then rephrase",
+        .label = "! Blocked by the content filter · press Esc and rephrase",
+        .short_label = "! Blocked by content filter · Esc, then rephrase",
         .tone = .danger,
     };
     try std.testing.expectEqualStrings(thinking.label, fitStatusLabel(thinking, 80).turn_thinking.label);
@@ -1133,11 +1133,11 @@ test "a status reads its label only up to the columns of its row" {
     for ([_]usize{ 60, 600 }, 0..) |words, index| {
         var label: std.ArrayList(u8) = .empty;
         defer label.deinit(alloc);
-        try label.appendSlice(alloc, "\u{26a0} ");
+        try label.appendSlice(alloc, "! ");
         for (0..words) |_| try label.appendSlice(alloc, "word ");
-        const thinking: ActivityProjection.TurnThinking = .{ .label = label.items, .short_label = "\u{26a0} short", .tone = .danger };
+        const thinking: ActivityProjection.TurnThinking = .{ .label = label.items, .short_label = "! short", .tone = .danger };
         const before = display_width.unitReadsForTest();
-        try std.testing.expectEqualStrings("\u{26a0} short", fitStatusLabel(thinking, 40).turn_thinking.label);
+        try std.testing.expectEqualStrings("! short", fitStatusLabel(thinking, 40).turn_thinking.label);
         reads[index] = display_width.unitReadsForTest() - before;
     }
     errdefer std.debug.print("{d} reads for 60 words, {d} for 600\n", .{ reads[0], reads[1] });
@@ -1668,7 +1668,7 @@ test "a running turn's own status keeps the row while it waits to start, and a w
     // No turn runs: the waiting prompt's wait takes the row from a status the last turn left.
     ctx.stream = .{};
     ctx.pending_prompt_activity = true;
-    ctx.activity = .{ .turn_thinking = .{ .label = "⚠ Blocked by the content filter", .tone = .danger } };
+    ctx.activity = .{ .turn_thinking = .{ .label = "! Blocked by the content filter", .tone = .danger } };
     ctx.shown_wait = .{ .name = .loading_skills, .started_ms = 18_000 };
     try std.testing.expectEqualStrings("• Loading skills (2s)", frameOwnedActivityProjection(&buf, &shell, ctx, null).turn_thinking.label);
 }
@@ -1838,7 +1838,7 @@ test "frame-owned activity preserves route recovery status tone" {
         .has_api_key = true,
         .model = "gpt-5.1",
         .activity = .{ .turn_thinking = .{
-            .label = "⚠ API error · attempt 1/3 failed · retrying",
+            .label = "! API error · attempt 1/3 failed · retrying",
             .tone = .warning,
         } },
         .input = &input,
@@ -1848,7 +1848,7 @@ test "frame-owned activity preserves route recovery status tone" {
     switch (frameOwnedActivityProjection(&active_buf, &shell, ctx, null)) {
         .turn_thinking => |thinking| {
             try std.testing.expectEqual(ActivityProjection.Tone.warning, thinking.tone);
-            try std.testing.expectEqualStrings("⚠ API error · attempt 1/3 failed · retrying", thinking.label);
+            try std.testing.expectEqualStrings("! API error · attempt 1/3 failed · retrying", thinking.label);
         },
         .none, .tool_slot => return error.TestUnexpectedResult,
     }
@@ -1944,7 +1944,7 @@ test "frame-owned activity shows live streaming token progress" {
 }
 
 test "static turn status reserves wrapped activity rows" {
-    const label = "⚠ API access denied · HTTP 403 · Provider: wafer · Your team has restricted access to this provider. Contact the owner of the account.";
+    const label = "! API access denied · HTTP 403 · Provider: wafer · Your team has restricted access to this provider. Contact the owner of the account.";
     const projection: ActivityProjection = .{ .turn_thinking = .{
         .label = label,
         .tone = .danger,
@@ -1960,7 +1960,7 @@ test "static turn status reserves wrapped activity rows" {
 }
 
 test "static turn status wraps at word boundaries" {
-    const label = "⚠ aaaaaaaa bbbbbbbbbbb";
+    const label = "! aaaaaaaa bbbbbbbbbbb";
     const projection: ActivityProjection = .{ .turn_thinking = .{
         .label = label,
         .tone = .danger,

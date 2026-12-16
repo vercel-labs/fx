@@ -1784,7 +1784,7 @@ pub fn Bindings(comptime App: type) type {
             }
             const label = if (auth_failure) |failure|
                 try std.heap.c_allocator.print(
-                    "⚠ {s} · {s}",
+                    types.warning_sign ++ "{s} · {s}",
                     .{
                         message,
                         switch (failure.source) {
@@ -1799,7 +1799,7 @@ pub fn Bindings(comptime App: type) type {
                     },
                 )
             else
-                try std.heap.c_allocator.print("⚠ {s}", .{message});
+                try std.heap.c_allocator.print(types.warning_sign ++ "{s}", .{message});
             defer std.heap.c_allocator.free(label);
             try app_worker_runtime.Runtime(App).pushEvent(app, agent, .{ .api_status_text = label });
         }

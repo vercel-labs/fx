@@ -643,11 +643,11 @@ fn writeStaticStyledText(out: []u8, label: []const u8, style: []const u8) []cons
 
 test "activity status styles paint static colored text" {
     var buf: [128]u8 = undefined;
-    const result = writeStaticStyledText(&buf, "⚠ API error", ui_render.warning_style);
+    const result = writeStaticStyledText(&buf, "! API error", ui_render.warning_style);
     var expected_buf: [128]u8 = undefined;
     const expected = std.mem.print(
         &expected_buf,
-        "{s}⚠ API error{s}",
+        "{s}! API error{s}",
         .{ ui_render.warning_style, ui_render.reset_style },
     ) catch return error.TestUnexpectedResult;
     try std.testing.expectEqualStrings(expected, result);
@@ -849,14 +849,14 @@ test "activity surface painter wraps static status labels under marker" {
     defer fixtures.shadow.deinit();
 
     const result = try paintActivityIntoSurface(&fixtures.surface, .{
-        .label = "⚠ API access denied · HTTP 403 · Provider: wafer · Your team has restricted access to this provider. Contact the owner of the account.",
+        .label = "! API access denied · HTTP 403 · Provider: wafer · Your team has restricted access to this provider. Contact the owner of the account.",
         .shimmer_pos = -8,
         .style = .danger,
     });
 
     try std.testing.expect(result.painted);
     try std.testing.expectEqual(@as(u16, 3), result.row);
-    try std.testing.expectEqual(@as(u21, '⚠'), fixtures.surface.cellAt(3, 1).?.codepoint);
+    try std.testing.expectEqual(@as(u21, '!'), fixtures.surface.cellAt(3, 1).?.codepoint);
     try std.testing.expectEqual(@as(u21, ' '), fixtures.surface.cellAt(4, 1).?.codepoint);
     try std.testing.expectEqual(@as(u21, ' '), fixtures.surface.cellAt(4, 2).?.codepoint);
     try std.testing.expect(fixtures.surface.cellAt(4, 3).?.codepoint != ' ');
@@ -868,14 +868,14 @@ test "activity surface painter wraps static status labels under marker" {
 test "static status truncation preserves recovery action and attempt suffix" {
     const preview = try wrappedStaticActivityLabel(
         std.testing.allocator,
-        "⚠ Provider unavailable · no_available_providers: No providers are currently available · retrying request in 4s · attempt 4/10",
+        "! Provider unavailable · no_available_providers: No providers are currently available · retrying request in 4s · attempt 4/10",
         32,
         3,
         true,
     );
     defer preview.deinit(std.testing.allocator);
 
-    try std.testing.expect(std.mem.startsWith(u8, preview.bytes, "⚠ Provider unavailable ·"));
+    try std.testing.expect(std.mem.startsWith(u8, preview.bytes, "! Provider unavailable ·"));
     try std.testing.expect(std.mem.find(u8, preview.bytes, "no_available_providers:") != null);
     try std.testing.expect(std.mem.find(u8, preview.bytes, "...") != null);
     try std.testing.expect(std.mem.endsWith(u8, preview.bytes, "attempt 4/10"));
@@ -928,72 +928,72 @@ test "activity label cuts close a link that the cut leaves open before the marke
     // open. The link closes at that row's end, so the indent and the marker
     // are out of it. The kept end is still inside the link, so it opens again,
     // and the label never closes it, so it closes at the end (FXC-3779).
-    const trailing = try wrappedStaticActivityLabel(alloc, "\u{26a0} " ++ link ++ "aaaa bbbb cccc dddd eeee ffff", 10, 2, true);
+    const trailing = try wrappedStaticActivityLabel(alloc, "! " ++ link ++ "aaaa bbbb cccc dddd eeee ffff", 10, 2, true);
     defer trailing.deinit(alloc);
-    try std.testing.expectEqualStrings("\u{26a0} " ++ link ++ "aaaa" ++ close ++ "\n  ..." ++ link ++ " ffff" ++ close, trailing.bytes);
+    try std.testing.expectEqualStrings("! " ++ link ++ "aaaa" ++ close ++ "\n  ..." ++ link ++ " ffff" ++ close, trailing.bytes);
 
     // The link closes in the kept end, so the end opens it again up to there.
-    const closes_in_end = try wrappedStaticActivityLabel(alloc, "\u{26a0} " ++ link ++ "aaaa bbbb cccc dddd eeee ff" ++ close ++ "ff", 10, 2, true);
+    const closes_in_end = try wrappedStaticActivityLabel(alloc, "! " ++ link ++ "aaaa bbbb cccc dddd eeee ff" ++ close ++ "ff", 10, 2, true);
     defer closes_in_end.deinit(alloc);
-    try std.testing.expectEqualStrings("\u{26a0} " ++ link ++ "aaaa" ++ close ++ "\n  ..." ++ link ++ " ff" ++ close ++ "ff", closes_in_end.bytes);
+    try std.testing.expectEqualStrings("! " ++ link ++ "aaaa" ++ close ++ "\n  ..." ++ link ++ " ff" ++ close ++ "ff", closes_in_end.bytes);
 
     // A link that opens in the kept end opens there, as in the label.
-    const opens_in_end = try wrappedStaticActivityLabel(alloc, "\u{26a0} aaaa bbbb cccc dddd eeee f" ++ link ++ "fff", 10, 2, true);
+    const opens_in_end = try wrappedStaticActivityLabel(alloc, "! aaaa bbbb cccc dddd eeee f" ++ link ++ "fff", 10, 2, true);
     defer opens_in_end.deinit(alloc);
-    try std.testing.expectEqualStrings("\u{26a0} aaaa\n  ... f" ++ link ++ "fff" ++ close, opens_in_end.bytes);
+    try std.testing.expectEqualStrings("! aaaa\n  ... f" ++ link ++ "fff" ++ close, opens_in_end.bytes);
 
     // The link the kept end opens is the one open where it starts, in the
     // label: here one that opens in the part the cut leaves out...
-    const opens_in_middle = try wrappedStaticActivityLabel(alloc, "\u{26a0} aaaa bbbb " ++ link ++ "cccc dddd eeee ffff", 10, 2, true);
+    const opens_in_middle = try wrappedStaticActivityLabel(alloc, "! aaaa bbbb " ++ link ++ "cccc dddd eeee ffff", 10, 2, true);
     defer opens_in_middle.deinit(alloc);
-    try std.testing.expectEqualStrings("\u{26a0} aaaa\n  ..." ++ link ++ " ffff" ++ close, opens_in_middle.bytes);
+    try std.testing.expectEqualStrings("! aaaa\n  ..." ++ link ++ " ffff" ++ close, opens_in_middle.bytes);
     // ...and one that takes the place of the drawn row's link there.
     const other = "\x1b]8;;https://other.example\x1b\\";
-    const replaced_in_middle = try wrappedStaticActivityLabel(alloc, "\u{26a0} " ++ link ++ "aaaa bbbb " ++ other ++ "cccc dddd eeee ffff", 10, 2, true);
+    const replaced_in_middle = try wrappedStaticActivityLabel(alloc, "! " ++ link ++ "aaaa bbbb " ++ other ++ "cccc dddd eeee ffff", 10, 2, true);
     defer replaced_in_middle.deinit(alloc);
-    try std.testing.expectEqualStrings("\u{26a0} " ++ link ++ "aaaa" ++ close ++ "\n  ..." ++ other ++ " ffff" ++ close, replaced_in_middle.bytes);
+    try std.testing.expectEqualStrings("! " ++ link ++ "aaaa" ++ close ++ "\n  ..." ++ other ++ " ffff" ++ close, replaced_in_middle.bytes);
 
     // The link opens again with its own parameters and terminator.
     const bel_trailing_link = "\x1b]8;id=1;https://example.com\x07";
-    const bel_trailing = try wrappedStaticActivityLabel(alloc, "\u{26a0} " ++ bel_trailing_link ++ "aaaa bbbb cccc dddd eeee ffff", 10, 2, true);
+    const bel_trailing = try wrappedStaticActivityLabel(alloc, "! " ++ bel_trailing_link ++ "aaaa bbbb cccc dddd eeee ffff", 10, 2, true);
     defer bel_trailing.deinit(alloc);
-    try std.testing.expectEqualStrings("\u{26a0} " ++ bel_trailing_link ++ "aaaa" ++ close ++ "\n  ..." ++ bel_trailing_link ++ " ffff" ++ close, bel_trailing.bytes);
+    try std.testing.expectEqualStrings("! " ++ bel_trailing_link ++ "aaaa" ++ close ++ "\n  ..." ++ bel_trailing_link ++ " ffff" ++ close, bel_trailing.bytes);
 
     // At 5 columns the last row has room for the marker alone, so no kept
     // end is drawn and no link opens after the marker.
-    const narrow = try wrappedStaticActivityLabel(alloc, "\u{26a0} " ++ link ++ "aaaa bbbb cccc", 5, 2, true);
+    const narrow = try wrappedStaticActivityLabel(alloc, "! " ++ link ++ "aaaa bbbb cccc", 5, 2, true);
     defer narrow.deinit(alloc);
-    try std.testing.expectEqualStrings("\u{26a0} " ++ link ++ "aaa" ++ close ++ "\n  ...", narrow.bytes);
+    try std.testing.expectEqualStrings("! " ++ link ++ "aaa" ++ close ++ "\n  ...", narrow.bytes);
 
     // At 6 columns the kept end has room for 1 column, so a 2-column last
     // character stays out, and what comes after it draws nothing: a link
     // that opens, a link that closes, or a combining mark. None of it comes
     // after the marker.
-    const opens_after_wide = try wrappedStaticActivityLabel(alloc, "\u{26a0} aaaa bbbb \u{6f22}" ++ link, 6, 2, true);
+    const opens_after_wide = try wrappedStaticActivityLabel(alloc, "! aaaa bbbb \u{6f22}" ++ link, 6, 2, true);
     defer opens_after_wide.deinit(alloc);
-    try std.testing.expectEqualStrings("\u{26a0} aaaa\n  ...", opens_after_wide.bytes);
-    const closes_after_wide = try wrappedStaticActivityLabel(alloc, "\u{26a0} " ++ link ++ "aaaa bbbb \u{6f22}" ++ close, 6, 2, true);
+    try std.testing.expectEqualStrings("! aaaa\n  ...", opens_after_wide.bytes);
+    const closes_after_wide = try wrappedStaticActivityLabel(alloc, "! " ++ link ++ "aaaa bbbb \u{6f22}" ++ close, 6, 2, true);
     defer closes_after_wide.deinit(alloc);
-    try std.testing.expectEqualStrings("\u{26a0} " ++ link ++ "aaaa" ++ close ++ "\n  ...", closes_after_wide.bytes);
-    const mark_after_wide = try wrappedStaticActivityLabel(alloc, "\u{26a0} aaaa bbbb \u{6f22}\u{0301}", 6, 2, true);
+    try std.testing.expectEqualStrings("! " ++ link ++ "aaaa" ++ close ++ "\n  ...", closes_after_wide.bytes);
+    const mark_after_wide = try wrappedStaticActivityLabel(alloc, "! aaaa bbbb \u{6f22}\u{0301}", 6, 2, true);
     defer mark_after_wide.deinit(alloc);
-    try std.testing.expectEqualStrings("\u{26a0} aaaa\n  ...", mark_after_wide.bytes);
+    try std.testing.expectEqualStrings("! aaaa\n  ...", mark_after_wide.bytes);
     // A mark whose character the cut left out stays out with it, also when
     // the kept end draws text after it.
-    const mark_then_text = try wrappedStaticActivityLabel(alloc, "\u{26a0} aaaa bbbb \u{6f22}\u{0301}x", 6, 2, true);
+    const mark_then_text = try wrappedStaticActivityLabel(alloc, "! aaaa bbbb \u{6f22}\u{0301}x", 6, 2, true);
     defer mark_then_text.deinit(alloc);
-    try std.testing.expectEqualStrings("\u{26a0} aaaa\n  ...x", mark_then_text.bytes);
+    try std.testing.expectEqualStrings("! aaaa\n  ...x", mark_then_text.bytes);
 
     // The row above the marker ends with a link or a style that opens for
     // the text after its break, which the cut leaves out: neither is written,
     // so the indent and the marker stay out of them. Both are on in the kept
     // end, so both open again for it.
-    const opens_at_break = try wrappedStaticActivityLabel(alloc, "\u{26a0} aaaa" ++ link ++ " bbbb cccc dddd", 10, 2, true);
+    const opens_at_break = try wrappedStaticActivityLabel(alloc, "! aaaa" ++ link ++ " bbbb cccc dddd", 10, 2, true);
     defer opens_at_break.deinit(alloc);
-    try std.testing.expectEqualStrings("\u{26a0} aaaa\n  ..." ++ link ++ " dddd" ++ close, opens_at_break.bytes);
-    const style_at_break = try wrappedStaticActivityLabel(alloc, "\u{26a0} aaaa\x1b[1m bbbb cccc dddd", 10, 2, true);
+    try std.testing.expectEqualStrings("! aaaa\n  ..." ++ link ++ " dddd" ++ close, opens_at_break.bytes);
+    const style_at_break = try wrappedStaticActivityLabel(alloc, "! aaaa\x1b[1m bbbb cccc dddd", 10, 2, true);
     defer style_at_break.deinit(alloc);
-    try std.testing.expectEqualStrings("\u{26a0} aaaa\n  ...\x1b[1m dddd", style_at_break.bytes);
+    try std.testing.expectEqualStrings("! aaaa\n  ...\x1b[1m dddd", style_at_break.bytes);
 
     // A link closed before the cut gets no second close.
     const closed = try previewActivityRowLabel(alloc, "\u{2022} " ++ link ++ "aa" ++ close ++ " bbbbbbbbbbbb", 10);
@@ -1008,9 +1008,9 @@ test "activity label cuts close a link that the cut leaves open before the marke
 
     // The link closes in the part that the cut leaves out, but it is open
     // where the marker goes, so it still closes before the marker.
-    const middle = try wrappedStaticActivityLabel(alloc, "\u{26a0} " ++ link ++ "aaaa bbbb cccc" ++ close ++ " dddd eeee ffff", 10, 2, true);
+    const middle = try wrappedStaticActivityLabel(alloc, "! " ++ link ++ "aaaa bbbb cccc" ++ close ++ " dddd eeee ffff", 10, 2, true);
     defer middle.deinit(alloc);
-    try std.testing.expectEqualStrings("\u{26a0} " ++ link ++ "aaaa" ++ close ++ "\n  ... ffff", middle.bytes);
+    try std.testing.expectEqualStrings("! " ++ link ++ "aaaa" ++ close ++ "\n  ... ffff", middle.bytes);
 
     // A link with parameters that ends in BEL instead of ST.
     const bel_link = "\x1b]8;id=1;https://example.com\x07";
@@ -1159,18 +1159,18 @@ test "the activity band holds as many rows as a static status label paints, at e
         "\t\u{4e2d}\r",
         "\x1b  bcde",
         // Only the first line of a label draws.
-        "\u{26a0} short\nand a long second line of text",
+        "! short\nand a long second line of text",
         // A marker that leaves no room for a wide character draws no indent.
         "\u{2713} \u{6f22}\u{5b57}\u{6f22}\u{5b57} ee",
         "\u{6f22} \u{5b57}\u{6f22} dd",
         "\u{6f22}\u{5b57}\u{6f22}\u{5b57}\u{6f22}\u{5b57}",
-        "\u{26a0} Add credits at \x1b]8;;https://fx.sh/billing\x1b\\fx.sh/billing \x1b]8;;\x1b\\or switch the model now",
+        "! Add credits at \x1b]8;;https://fx.sh/billing\x1b\\fx.sh/billing \x1b]8;;\x1b\\or switch the model now",
         "\u{25cf} \x1b[7mfirst word second word third word",
         "ab cd",
         // Wider than its rows only by the spaces at its end.
-        "\u{26a0} Error  ",
-        "\u{26a0} Error \u{0301}",
-        "\u{26a0} aaaa bbbbb  ",
+        "! Error  ",
+        "! Error \u{0301}",
+        "! aaaa bbbbb  ",
         // Zero-width characters that a break leaves alone (FXC-4027).
         "\u{2022} a \u{301} b",
         "\u{2022} aaaaaaaaaa \u{301} bbbbbbbbbb",
@@ -1216,7 +1216,7 @@ test "the activity band count of a long label reads only the rows the band holds
         for ([_]usize{ 60, 600 }, 0..) |words, index| {
             var label: std.ArrayList(u8) = .empty;
             defer label.deinit(alloc);
-            try label.appendSlice(alloc, "\u{26a0} ");
+            try label.appendSlice(alloc, "! ");
             try label.appendSlice(alloc, case.lead);
             for (0..words) |_| try label.appendSlice(alloc, "word ");
             const before = display_width.unitReadsForTest();
@@ -1260,7 +1260,7 @@ test "a static label with one column left after its marker reads only what its r
     for ([_]usize{ 60, 600 }, 0..) |words, index| {
         var label: std.ArrayList(u8) = .empty;
         defer label.deinit(alloc);
-        try label.appendSlice(alloc, "\u{26a0} ");
+        try label.appendSlice(alloc, "! ");
         for (0..words) |_| try label.appendSlice(alloc, "word ");
         const before = display_width.unitReadsForTest();
         const rows = StaticLabelRows.init(label.items, 3, 3);
@@ -1300,20 +1300,20 @@ test "a static label keeps its marker unless a wide character its rows reach has
     const Case = struct { label: []const u8, keeps_marker: bool };
     var far: std.ArrayList(u8) = .empty;
     defer far.deinit(alloc);
-    try far.appendSlice(alloc, "\u{26a0} ");
+    try far.appendSlice(alloc, "! ");
     try far.appendNTimes(alloc, 'a', 50);
     try far.appendSlice(alloc, "\u{65e5}");
     var after_spaces: std.ArrayList(u8) = .empty;
     defer after_spaces.deinit(alloc);
-    try after_spaces.appendSlice(alloc, "\u{26a0} a");
+    try after_spaces.appendSlice(alloc, "! a");
     try after_spaces.appendNTimes(alloc, ' ', 100);
     try after_spaces.appendSlice(alloc, "\u{65e5}");
     for ([_]Case{
-        .{ .label = "\u{26a0} a\u{65e5} bbbbbb", .keeps_marker = false },
+        .{ .label = "! a\u{65e5} bbbbbb", .keeps_marker = false },
         .{ .label = after_spaces.items, .keeps_marker = false },
         // Three rows of one column end long before the wide character.
         .{ .label = far.items, .keeps_marker = true },
-        .{ .label = "\u{26a0} aaaaaa bbbbbb", .keeps_marker = true },
+        .{ .label = "! aaaaaa bbbbbb", .keeps_marker = true },
     }) |case| {
         errdefer std.debug.print("label {f}\n", .{std.zig.fmtString(case.label)});
         const rows = StaticLabelRows.init(case.label, 3, 3);
@@ -1355,15 +1355,15 @@ test "a static status label wider than its rows only by the spaces at its end dr
     const alloc = std.testing.allocator;
     const Case = struct { label: []const u8, cols: u16, max_rows: u16, want: []const u8 };
     for ([_]Case{
-        .{ .label = "\u{26a0} Error ", .cols = 7, .max_rows = 1, .want = "\u{26a0} Error" },
-        .{ .label = "\u{26a0} Error \u{0301}", .cols = 7, .max_rows = 1, .want = "\u{26a0} Error" },
-        .{ .label = "\u{26a0} aaaa bbbbb  ", .cols = 7, .max_rows = 2, .want = "\u{26a0} aaaa\n  bbbbb" },
+        .{ .label = "! Error ", .cols = 7, .max_rows = 1, .want = "! Error" },
+        .{ .label = "! Error \u{0301}", .cols = 7, .max_rows = 1, .want = "! Error" },
+        .{ .label = "! aaaa bbbbb  ", .cols = 7, .max_rows = 2, .want = "! aaaa\n  bbbbb" },
         // `wrapStaticActivityRow` in `tests/e2e/tmux-helpers.test.ts` checks
         // this label too.
-        .{ .label = "\u{26a0} aaaa bbbbb ccccc  ", .cols = 7, .max_rows = 3, .want = "\u{26a0} aaaa\n  bbbbb\n  ccccc" },
+        .{ .label = "! aaaa bbbbb ccccc  ", .cols = 7, .max_rows = 3, .want = "! aaaa\n  bbbbb\n  ccccc" },
         // One more character that draws still takes the cut.
-        .{ .label = "\u{26a0} Error x", .cols = 7, .max_rows = 1, .want = "\u{26a0} Er..." },
-        .{ .label = "\u{26a0} aaaa bbbbb x", .cols = 7, .max_rows = 2, .want = "\u{26a0} aaaa\n  bb..." },
+        .{ .label = "! Error x", .cols = 7, .max_rows = 1, .want = "! Er..." },
+        .{ .label = "! aaaa bbbbb x", .cols = 7, .max_rows = 2, .want = "! aaaa\n  bb..." },
     }) |case| {
         errdefer std.debug.print("label {f} at {d} columns, {d} rows\n", .{ std.zig.fmtString(case.label), case.cols, case.max_rows });
         const wrapped = try wrappedStaticActivityLabel(alloc, case.label, case.cols, case.max_rows, false);
@@ -1641,10 +1641,10 @@ test "a style that ends right before an activity cut stays ended over the marker
     const Case = struct { label: []const u8, keeps_end: bool };
     for ([_]Case{
         // The row above ends with the end; the last row draws the marker.
-        .{ .label = "\u{26a0} \x1b[1maaaa\x1b[22m bbbb cccc dddd", .keeps_end = true },
+        .{ .label = "! \x1b[1maaaa\x1b[22m bbbb cccc dddd", .keeps_end = true },
         // The last row's text ends with the end, right before the marker.
-        .{ .label = "\u{26a0} aaaa \x1b[1mbbbb\x1b[22m cccc dddd", .keeps_end = false },
-        .{ .label = "\u{26a0} aaaa \x1b[7mbbbb\x1b[0m cccc dddd", .keeps_end = false },
+        .{ .label = "! aaaa \x1b[1mbbbb\x1b[22m cccc dddd", .keeps_end = false },
+        .{ .label = "! aaaa \x1b[7mbbbb\x1b[0m cccc dddd", .keeps_end = false },
     }) |case| {
         errdefer std.debug.print("label {s} keeps end {}\n", .{ case.label, case.keeps_end });
         const preview = try wrappedStaticActivityLabel(alloc, case.label, 10, 2, case.keeps_end);
@@ -1661,7 +1661,7 @@ test "a one-row activity cut keeps the style ends right before it" {
     const alloc = std.testing.allocator;
     for ([_][]const u8{
         "\u{25cf} \x1b[1mabcde\x1b[22mfghij",
-        "\u{26a0} \x1b[1mabcde\x1b[22mfghij",
+        "! \x1b[1mabcde\x1b[22mfghij",
         "\u{25cf} \x1b[3mabcde\x1b[23mfghij",
         "\u{25cf} \x1b[31mabcde\x1b[0mfghij",
         "\u{25cf} \x1b[1mabcde\x1b[4m\u{0301}\x1b[22;24mfghij",
@@ -1680,9 +1680,9 @@ test "a wrapped activity cut keeps the style ends after a zero-width mark" {
     // the marker drew bold.
     const alloc = std.testing.allocator;
     for ([_][]const u8{
-        "\u{26a0} aaaa \x1b[1mbbbb\x1b[4m\u{0301}\x1b[22;24m cccc dddd",
-        "\u{26a0} aaaa \x1b[1mbbbb\x1b[4m\u{200b}\x1b[22;24m cccc dddd",
-        "\u{26a0} \x1b[1maaaa\x1b[4m\u{200b}\x1b[22;24m bbbb cccc dddd",
+        "! aaaa \x1b[1mbbbb\x1b[4m\u{0301}\x1b[22;24m cccc dddd",
+        "! aaaa \x1b[1mbbbb\x1b[4m\u{200b}\x1b[22;24m cccc dddd",
+        "! \x1b[1maaaa\x1b[4m\u{200b}\x1b[22;24m bbbb cccc dddd",
     }) |label| for ([_]bool{ false, true }) |keeps_end| {
         errdefer std.debug.print("label {s} keeps end {}\n", .{ label, keeps_end });
         const preview = try wrappedStaticActivityLabel(alloc, label, 10, 2, keeps_end);
@@ -1715,9 +1715,9 @@ test "an activity cut keeps the ends of dim, underline, strike, a background, an
         // A style on the second row reaches the marker only in the cut that
         // drops the label's end, and one that ends on the first row only in
         // the cut that keeps it (#5308's review), so both labels take both cuts.
-        const second_row_label = try std.mem.concat(alloc, u8, &.{ "\u{26a0} aaaa ", style.open, "bbbb", style.end, " cccc dddd" });
+        const second_row_label = try std.mem.concat(alloc, u8, &.{ "! aaaa ", style.open, "bbbb", style.end, " cccc dddd" });
         defer alloc.free(second_row_label);
-        const first_row_label = try std.mem.concat(alloc, u8, &.{ "\u{26a0} ", style.open, "aaaa", style.end, " bbbb cccc dddd" });
+        const first_row_label = try std.mem.concat(alloc, u8, &.{ "! ", style.open, "aaaa", style.end, " bbbb cccc dddd" });
         defer alloc.free(first_row_label);
         for ([_][]const u8{ second_row_label, first_row_label }) |wrapped_label| for ([_]bool{ false, true }) |keeps_end| {
             errdefer std.debug.print("label \"{f}\" keeps_end={}\n", .{ std.zig.fmtString(wrapped_label), keeps_end });
@@ -1754,10 +1754,10 @@ test "an activity cut keeps no style end that comes after a tab" {
     const one_row = try previewActivityRowLabel(alloc, "\u{25cf} \x1b[1mabcde\x1b[4m\t\x1b[22mfghij", 10);
     defer one_row.deinit(alloc);
     // The last row's text ends with the tab, right before the marker.
-    const last_row = try wrappedStaticActivityLabel(alloc, "\u{26a0} aaaa \x1b[1mbbbb\x1b[4m\t\x1b[22m cccc dddd", 9, 2, false);
+    const last_row = try wrappedStaticActivityLabel(alloc, "! aaaa \x1b[1mbbbb\x1b[4m\t\x1b[22m cccc dddd", 9, 2, false);
     defer last_row.deinit(alloc);
     // The row above ends with the tab; the last row draws the marker.
-    const row_above = try wrappedStaticActivityLabel(alloc, "\u{26a0} \x1b[1maaaa\x1b[4m\t\x1b[22m bbbb cccc dddd", 6, 2, true);
+    const row_above = try wrappedStaticActivityLabel(alloc, "! \x1b[1maaaa\x1b[4m\t\x1b[22m bbbb cccc dddd", 6, 2, true);
     defer row_above.deinit(alloc);
     for ([_]Case{
         .{ .bytes = one_row.bytes, .cols = 10, .rows = 1 },
@@ -1797,7 +1797,7 @@ test "a wrapped activity row opens no link that closes before its text" {
     // once, with no text.
     const alloc = std.testing.allocator;
     const open = "\x1b]8;;https://fx.sh/billing\x1b\\";
-    const label = "\u{26a0} Add credits at " ++ open ++ "fx.sh/billing \x1b]8;;\x1b\\or switch the model now";
+    const label = "! Add credits at " ++ open ++ "fx.sh/billing \x1b]8;;\x1b\\or switch the model now";
     var cols: u16 = 10;
     while (cols <= 40) : (cols += 1) {
         for ([_]u16{ 2, 3 }) |max_rows| for ([_]bool{ false, true }) |keeps_end| {
@@ -1882,13 +1882,13 @@ test "activity surface painter breaks static status rows at word boundaries" {
     defer fixtures.shadow.deinit();
 
     const result = try paintActivityIntoSurface(&fixtures.surface, .{
-        .label = "⚠ aaaaaa bbbb",
+        .label = "! aaaaaa bbbb",
         .shimmer_pos = -8,
         .style = .danger,
     });
 
     try std.testing.expect(result.painted);
-    try std.testing.expectEqual(@as(u21, '⚠'), fixtures.surface.cellAt(3, 1).?.codepoint);
+    try std.testing.expectEqual(@as(u21, '!'), fixtures.surface.cellAt(3, 1).?.codepoint);
     try std.testing.expectEqual(@as(u21, 'a'), fixtures.surface.cellAt(3, 8).?.codepoint);
     try std.testing.expectEqual(@as(u21, ' '), fixtures.surface.cellAt(3, 10).?.codepoint);
     try std.testing.expectEqual(@as(u21, ' '), fixtures.surface.cellAt(4, 2).?.codepoint);
