@@ -938,7 +938,11 @@ export interface FxTurnResult {
   error?: FxErrorSummary;
   /** The lease epoch of the worker that wrote the turn's end. */
   epoch?: number;
-  /** Set when a `prompt()` with an already accepted `messageId` reports that turn's outcome. */
+  /**
+   * Set when a `prompt()` reports the outcome of a turn that an earlier send of its `messageId` started. A retry sent
+   * while that turn still waits to start, behind another turn or before its start is stored, follows the same turn
+   * without it.
+   */
   repeated?: true;
 }
 
@@ -989,6 +993,7 @@ export type FxStreamLine = (
     stopReason: Exclude<FxStopReason, "yielded"> | "error" | "unknown";
     usage?: FxUsage;
     error?: FxErrorSummary;
+    /** Set on a turn view's `readable` as on its `result`; see `FxTurnResult.repeated`. */
     repeated?: true;
   }
   | { type: "idle"; requestId: string }

@@ -409,6 +409,8 @@ async function realRun(helpers: any, saved: any, how: How, phase: Phase): Promis
   try {
     if (phase !== START_ERROR) {
       await session.waitForComposer(TIMEOUT);
+      // A launch starts no MCP server; the first /mcp command starts the ones fx holds no tool names of.
+      await session.sendText("/mcp show fixture");
       await waitForFile(mcpPid);
     }
     if (phase === "turn" || phase === "turnalt" || phase === "shut_turn") {

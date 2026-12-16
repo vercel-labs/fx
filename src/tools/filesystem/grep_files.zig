@@ -75,7 +75,7 @@ pub fn decode(ctx: tool_dispatch.DispatchContext, args_json: []const u8) tool_di
     var parsed = args.parse(args_json) catch |err| return .{ .failure = try args.takeFailure(err) };
     defer parsed.deinit();
     const object = parsed.value.object;
-    args.onlyFields(object, &fields) catch |err| return .{ .failure = try args.takeFailure(err) };
+    args.checkFields(object, &fields, &.{"pattern"}) catch |err| return .{ .failure = try args.takeFailure(err) };
     const pattern = args.requiredString(object, "pattern") catch |err| return .{ .failure = try args.takeFailure(err) };
     const path_string = args.optionalString(object, "path") catch |err| return .{ .failure = try args.takeFailure(err) };
     const include_string = args.optionalString(object, "include") catch |err| return .{ .failure = try args.takeFailure(err) };
@@ -1091,6 +1091,12 @@ test "grep_files decodes invalid argument shapes as failures" {
     try expectDecodeFailure("{\"pattern\":\"needle\",\"case_insensitive\":\"true\"}", "grep_files field \"case_insensitive\" must be a boolean");
     try expectDecodeFailure("{\"pattern\":\"needle\",\"mode\":\"files\"}", "grep_files field \"mode\" must be one of matches, files_with_matches, count");
     try expectDecodeFailure("{\"pattern\":\"needle\",\"mode\":2}", "grep_files field \"mode\" must be a string");
+}
+
+test "FXC-4866: grep_files names the fields it does not take and a wrong pattern in one refusal" {
+    const fields_note = "; its fields are pattern, path, include, case_insensitive, mode, context_lines, head_limit, offset";
+    try expectDecodeFailure("{\"query\":\"needle\",\"limit\":5}", "grep_files has no fields \"query\", \"limit\"; requires string field \"pattern\"" ++ fields_note);
+    try expectDecodeFailure("{\"pattern\":null,\"glob\":\"*.zig\"}", "grep_files has no field \"glob\"; field \"pattern\" must be a string" ++ fields_note);
 }
 
 test "grep_files refuses a field it does not take before searching, and names its fields" {
