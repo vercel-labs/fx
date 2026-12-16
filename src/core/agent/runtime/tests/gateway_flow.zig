@@ -15615,6 +15615,58 @@ test "processQueuedPrompt asks the out-of-credits picker and resends after credi
     try std.testing.expectEqual(types.TurnPresentationOutcome.completed, hooks.finalized_outcome.?);
 }
 
+test "processQueuedPrompt reads the saved login again when the person retries a wait, on every login a refusal leaves good" {
+    const alloc = std.testing.allocator;
+    const cases = [_]struct {
+        source: types.CredentialSource,
+        provider: model_provider.ProviderId,
+        refusal: FakeCompletion,
+        picker_retry: bool,
+    }{
+        .{ .source = .fx_login, .provider = .gateway, .refusal = .{ .status = .forbidden, .err_body = out_of_credits_body }, .picker_retry = true },
+        .{
+            .source = .chatgpt_subscription,
+            .provider = .codex,
+            .refusal = .{ .status = .too_many_requests, .err_body = "{\"error\":{\"code\":\"insufficient_quota\",\"message\":\"quota used up\"}}" },
+            .picker_retry = true,
+        },
+        .{
+            .source = .grok_subscription,
+            .provider = .grok,
+            .refusal = .{ .status = .bad_request, .err_body = "{\"error\":{\"message\":\"unsupported parameter\"}}" },
+            .picker_retry = false,
+        },
+    };
+    for (cases) |case| {
+        const completions = [_]FakeCompletion{ case.refusal, .{ .content = "answer after the retry" } };
+        var gateway = FakeGateway.init(alloc, &completions);
+        defer gateway.deinit();
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        defer hooks.deinit();
+        hooks.credential_refresh_tokens = &.{ "token-before", "token-renewed" };
+        const choices = [_]runtime_deps.OutOfCreditsChoice{.retry};
+        if (case.picker_retry) hooks.out_of_credits_choices = &choices;
+        var fixture = PromptFixture{};
+        var continue_flag: std.atomic.Value(bool) = .init(false);
+        if (!case.picker_retry) hooks.continue_on_need_user = &continue_flag;
+        var config = fixture.config();
+        config.recovery_continue_flag = &continue_flag;
+        var job = fixture.job();
+        job.provider = case.provider;
+        job.credential_source = case.source;
+
+        try runFakePrompt(&gateway, &hooks, config, job);
+
+        // Another chat or fx may have renewed the login while the request
+        // waited, so the retry reads it again: an `.if_needed` load would
+        // skip the store for a login verified in the last 30 s.
+        try std.testing.expectEqualSlices(runtime_deps.CredentialRefreshMode, &.{ .if_needed, .reload }, hooks.credential_refresh_modes.items);
+        try std.testing.expectEqual(@as(usize, 2), gateway.request_api_keys.items.len);
+        try std.testing.expectEqualStrings("token-renewed", gateway.request_api_keys.items[1]);
+        try std.testing.expectEqual(types.TurnPresentationOutcome.completed, hooks.finalized_outcome.?);
+    }
+}
+
 test "processQueuedPrompt hands the prompt back and opens the model picker when the user switches models" {
     const alloc = std.testing.allocator;
     const completions = [_]FakeCompletion{

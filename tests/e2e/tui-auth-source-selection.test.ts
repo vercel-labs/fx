@@ -25,7 +25,7 @@ import { firstPaintAfter } from "./render-lab/joined-stdout";
 import { readWholeTape } from "./render-lab/tape";
 import { tapeHoldsText } from "./tape-writes";
 import { equivalentPngEncodings, solidPng } from "./fixtures/image-encoding";
-import { rotateFxLogin, startFakeIssuer, storedFxLoginToken, writeFxLogin } from "./fx-login-fakes";
+import { rotateFxLogin, signInFxLoginToTeam, startFakeIssuer, storedFxLoginToken, writeFxLogin } from "./fx-login-fakes";
 import { parseCompleteJsonlLines, rootSessionIds, savedText, sessionDir } from "./saved-sessions";
 import {
   FAKE_GATEWAY_MODEL,
@@ -4495,6 +4495,89 @@ tmuxTest(
     }
   },
   90_000,
+);
+
+// Another fx renewed the shared login while this chat waited on a refusal
+// that a sign-in does not fix. The person's retry sends the renewed login,
+// not the copy this fx proved seconds before: that 30 s skip is for the sends
+// fx makes on its own (`requestPathCredentialVerifiedRecently` in
+// src/core/auth/auth_runtime.zig).
+tmuxTest(
+  "a retry after an out-of-credits refusal sends the login another fx renewed while it waited",
+  async () => {
+    home = mkdtempSync(join(tmpdir(), "fx-tui-credits-retry-renewed-"));
+    stderrPath = join(home, "stderr.log");
+    writeFileSync(stderrPath, "");
+    const RENEWED_TOKEN = "renewed-login-token";
+    const PROMPT = "Answer once the login is renewed.";
+    gateway = startDynamicFakeGateway(() => {
+      const sent = gateway!.requests.at(-1)?.headers.get("authorization");
+      if (sent === `Bearer ${RENEWED_TOKEN}`) return fakeGatewayFinalText("RENEWED_LOGIN_ANSWER");
+      return new Response(
+        JSON.stringify({ error: { code: "credit_card_required", message: "Buy credits to use AI Gateway." } }),
+        { status: 403, headers: { "content-type": "application/json" } },
+      );
+    });
+    oauth = startFakeOAuth("unexpected-refresh-token");
+    writeSeededFxLogin(home, Date.now() + 60 * 60 * 1000, oauth.issuerUrl, "team_123");
+    session = await startFx(home, stderrPath, gateway, oauth.issuerUrl, undefined, {
+      AI_GATEWAY_API_KEY: undefined,
+    });
+    await session.waitForComposer(TIMEOUT);
+    await session.sendText(PROMPT);
+    await session.waitForAllText(["I added credits, retry", "Cancel this turn"], TIMEOUT);
+
+    rotateFxLogin(home, RENEWED_TOKEN);
+    await session.sendKeys("Enter");
+    const promptSends = () => gateway!.requests.filter((request) => request.body.includes(PROMPT));
+    await session.waitForPane(() => promptSends().length >= 2, TIMEOUT);
+    expect(promptSends().map((request) => request.headers.get("authorization"))).toEqual([
+      `Bearer ${LOGIN_TOKEN}`,
+      `Bearer ${RENEWED_TOKEN}`,
+    ]);
+    await session.waitForText("RENEWED_LOGIN_ANSWER", TIMEOUT);
+    // The renewed login was read, not refreshed again.
+    expect(oauth.requests.filter((request) => request.path === "/oauth/token")).toHaveLength(0);
+    expect(readFileSync(stderrPath, "utf8")).toBe("");
+  },
+  60_000,
+);
+
+// The same wait, but the other fx signed in to another team: that login is
+// not this chat's, so the retry keeps its own login and team.
+tmuxTest(
+  "a retry after an out-of-credits refusal keeps its team when another fx signed in to another team",
+  async () => {
+    home = mkdtempSync(join(tmpdir(), "fx-tui-credits-retry-other-team-"));
+    stderrPath = join(home, "stderr.log");
+    writeFileSync(stderrPath, "");
+    const OTHER_TEAM_TOKEN = "other-team-login-token";
+    const PROMPT = "Answer only on my own team.";
+    gateway = startDynamicFakeGateway(() => new Response(
+      JSON.stringify({ error: { code: "credit_card_required", message: "Buy credits to use AI Gateway." } }),
+      { status: 403, headers: { "content-type": "application/json" } },
+    ));
+    oauth = startFakeOAuth("unexpected-refresh-token");
+    writeSeededFxLogin(home, Date.now() + 60 * 60 * 1000, oauth.issuerUrl, "team_123");
+    session = await startFx(home, stderrPath, gateway, oauth.issuerUrl, undefined, {
+      AI_GATEWAY_API_KEY: undefined,
+    });
+    await session.waitForComposer(TIMEOUT);
+    await session.sendText(PROMPT);
+    await session.waitForAllText(["I added credits, retry", "Cancel this turn"], TIMEOUT);
+
+    signInFxLoginToTeam(home, OTHER_TEAM_TOKEN, "team_other");
+    await session.sendKeys("Enter");
+    const promptSends = () => gateway!.requests.filter((request) => request.body.includes(PROMPT));
+    await session.waitForPane(() => promptSends().length >= 2, TIMEOUT);
+    expect(promptSends().map((request) => request.headers.get("authorization"))).toEqual([
+      `Bearer ${LOGIN_TOKEN}`,
+      `Bearer ${LOGIN_TOKEN}`,
+    ]);
+    expect(promptSends().map((request) => request.headers.get("x-vercel-ai-gateway-team"))).toEqual(["team_123", "team_123"]);
+    expect(readFileSync(stderrPath, "utf8")).toBe("");
+  },
+  60_000,
 );
 
 tmuxTest(
