@@ -16,9 +16,9 @@ import { resolve } from "node:path";
 import { FX_BIN, REPO_ROOT } from "../../evals/eval-helpers";
 import { killLiveTmuxSessions } from "../tmux-helpers";
 import { cases } from "./cases";
-import type { Case, Evidence } from "./lib/case";
+import { verdictOf, type Case, type Evidence } from "./lib/case";
 import { Run } from "./lib/run";
-import { selectByChange, staleGlobs } from "./lib/select";
+import { chooseCases, platformProblem, staleGlobs } from "./lib/select";
 
 type Result = { id: string; split: string; repeat: number; ok: boolean; ms: number; error?: string; root?: string; evidence?: Evidence };
 
@@ -98,19 +98,23 @@ async function main(): Promise<number> {
   const keep = process.argv.includes("--keep");
   const only = argValue("--cases")?.split(",");
   const base = argValue("--changed-from");
-  let selected = only ? cases.filter((entry) => only.includes(entry.id)) : [...cases];
-  if (base) {
-    const changed = changedFiles(base);
-    selected = selectByChange(changed, selected);
-    // A case of a bug still open fails until its fix lands: CI leaves it out.
-    const open = selected.filter((entry) => entry.openBug);
-    selected = selected.filter((entry) => !entry.openBug);
-    console.error(`${changed.length} changed files select ${selected.length + open.length} of ${cases.length} cases`);
-    for (const entry of open) console.error(`skip ${entry.id}: open bug ${entry.openBug}`);
+  const select = process.argv.includes("--select");
+  const changed = base ? changedFiles(base) : undefined;
+  const { selected, open, unknown } = chooseCases(cases, { only, changed, forCi: select || base !== undefined });
+  if (unknown.length > 0) {
+    console.error(`No case has the id ${unknown.join(", ")}. --list shows every case.`);
+    return 2;
   }
-  if (process.argv.includes("--select")) {
+  if (changed) console.error(`${changed.length} changed files select ${selected.length + open.length} of ${cases.length} cases`);
+  for (const entry of open) console.error(`skip ${entry.id}: open bug ${entry.openBug}`);
+  if (select) {
     console.log(`cases=${selected.map((entry) => entry.id).join(",")}`);
     return 0;
+  }
+  const problem = platformProblem(process.platform);
+  if (problem) {
+    console.error(problem);
+    return 2;
   }
   if (selected.length === 0) {
     console.log("No case covers the changed files.");
@@ -138,7 +142,7 @@ async function main(): Promise<number> {
     const disagreement = splitDisagreement(entry, mine);
     const ok = mine.every((result) => result.ok) && disagreement === undefined;
     const ms = mine.reduce((sum, result) => sum + result.ms, 0);
-    const verdict = entry.openBug ? (ok ? `OPEN BUG ${entry.openBug} NOW PASSES` : `fails as expected (open ${entry.openBug})`) : ok ? "pass" : "FAIL";
+    const verdict = verdictOf(entry, ok);
     if (!ok && !entry.openBug) failed += 1;
     if (disagreement) console.log(`FAIL ${entry.id}: ${disagreement}`);
     rows.push(`${entry.id.padEnd(4)} ${verdict.padEnd(40)} ${String(mine.filter((result) => result.ok).length).padStart(3)}/${String(mine.length).padEnd(3)} ${(ms / 1000).toFixed(1).padStart(6)} s  ${entry.title}`);
@@ -152,7 +156,7 @@ async function main(): Promise<number> {
     const table = selected.map((entry) => {
       const mine = results.filter((result) => result.id === entry.id);
       const ok = mine.every((result) => result.ok) && splitDisagreement(entry, mine) === undefined;
-      return `| ${entry.id} | ${ok ? "pass" : "FAIL"} | ${mine.length} | ${(mine.reduce((sum, result) => sum + result.ms, 0) / 1000).toFixed(1)} s | ${entry.title} |`;
+      return `| ${entry.id} | ${verdictOf(entry, ok)} | ${mine.length} | ${(mine.reduce((sum, result) => sum + result.ms, 0) / 1000).toFixed(1)} s | ${entry.title} |`;
     });
     appendFileSync(summary, `### Real-path corpus\n\n| Case | Result | Runs | Time | Title |\n|---|---|---|---|---|\n${table.join("\n")}\n\n${selected.length} cases, ${wall.toFixed(1)} s wall with ${jobs} jobs.\n`);
   }
