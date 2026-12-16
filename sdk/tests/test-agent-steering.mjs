@@ -957,6 +957,25 @@ try {
     }
   }
   console.log(`${backend} follow-up queued when close began passed: it never started, no request carried it, and it failed with the close's error`);
+
+  // close() still waits for the core before it stops it, but prompt() and
+  // resume() asked for once it began are refused at once, as followUp() is.
+  {
+    const label = "a prompt or resume asked for after close() began";
+    const text = "PROMPT_AFTER_CLOSE_BEGAN";
+    const agent = await createFxEngine(toolOptions([]));
+    try {
+      const firstRequest = toolBodies.length;
+      const closed = agent.close();
+      assert.throws(() => agent.resume(), /fx agent is closed/, `resume() is refused (${label})`);
+      assert.throws(() => agent.prompt(text), /fx agent is closed/, `prompt() is refused (${label})`);
+      assert.ok(!("error" in await settledWithin(closed, `close (${label})`)), `close ends cleanly (${label})`);
+      assert.equal(toolBodies.slice(firstRequest).filter((body) => body.includes(text)).length, 0, `no request carries the prompt (${label})`);
+    } finally {
+      await agent.close().catch(() => {});
+    }
+  }
+  console.log(`${backend} prompt and resume after close began passed: both were refused at once, and no request carried the prompt`);
 } finally {
   toolServer.closeAllConnections();
   await new Promise((resolveClose) => toolServer.close(resolveClose));

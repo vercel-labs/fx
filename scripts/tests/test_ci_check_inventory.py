@@ -109,7 +109,7 @@ class PlantedBugTests(unittest.TestCase):
         self.assert_caught(broken, "checks: Check CLI shape changed its job_if")
 
     def test_a_job_dropped_from_build_and_test_is_caught(self) -> None:
-        broken = replace_once(replace_once(workflow(), " checks-models,", ""), "length == 23 and", "length == 22 and")
+        broken = replace_once(replace_once(workflow(), " checks-models,", ""), "length == 24 and", "length == 23 and")
         self.assert_caught(broken, "checks-models: Walk the compaction row's number along its model changed its required_by")
 
     def test_a_weakened_command_is_caught(self) -> None:

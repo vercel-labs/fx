@@ -268,6 +268,24 @@ fn installAbnormalExitHandlersWithProgress(
     close_handlers_installed = true;
 }
 
+/// Prepared before shutdown. The closer cannot borrow the app or wait on an allocator.
+pub const DeadlineRestart = struct {
+    argv: [:null]const ?[*:0]const u8,
+    envp: [:null]const ?[*:0]const u8,
+    keep_fd: ?i32,
+    replace: *const fn (*const DeadlineRestart) void,
+};
+
+pub const RestartPlan = union(enum) { none, unavailable, ready: DeadlineRestart };
+
+// Published with the exit finish in closer.beginExit. Only the deadline winner reads it.
+var deadline_restart: RestartPlan = .none;
+var exit_save_failed: std.atomic.Value(bool) = .init(false);
+
+pub fn noteExitSaveFailure() void {
+    if (exit_began.load(.acquire)) exit_save_failed.store(true, .release);
+}
+
 /// The exit's last words, which every end of it writes: its own end, a cut,
 /// and a close signal's handler.
 const ExitLastWords = struct {
@@ -278,6 +296,7 @@ const ExitLastWords = struct {
     /// The resume line the exit's close prints, in fx's own theme, or null
     /// when it prints none.
     resume_line: ?[]const u8,
+    restart: RestartPlan = .none,
 };
 
 /// Begins the app's own exit (`closer.beginExit`): from here one deadline
@@ -287,6 +306,7 @@ const ExitLastWords = struct {
 /// closer can see the exit: a cut at once after it still writes them
 /// (`tests/tla/tui_close/TuiClose.tla` LastWords).
 pub fn beginExit(words: ExitLastWords) void {
+    deadline_restart = words.restart;
     keepExitOwedNotices(words.owed_notices);
     noteExitUnsentPrompts(words.dropped_prompts);
     if (words.resume_line) |line| keepExitResumeLine(line);
@@ -569,6 +589,8 @@ fn resetExitLinesForTest() void {
     if (comptime !builtin.is_test) @compileError("resetExitLinesForTest is test-only");
     exit_began.store(false, .seq_cst);
     exit_lines_taken = false;
+    deadline_restart = .none;
+    exit_save_failed.store(false, .seq_cst);
     stopping_line_shown = false;
     stopping_line_lens = @splat(0);
     cut_owed_notices_len.store(0, .seq_cst);
@@ -582,11 +604,19 @@ fn writeExitLines() void {
     const hold = ScreenHold.take();
     defer hold.release();
     if (!takeExitLinesLocked()) return;
+    writeExitNotices();
+    writeExitResumeLine();
+}
+
+fn writeExitNotices() void {
     // Nothing is left to tell when these writes fail.
     const owed = keptOwedNotices();
     if (owed.len > 0) _ = writeExitScreen(owed);
     const unsent_len = cut_unsent_line_len.load(.acquire);
     if (unsent_len > 0) _ = writeExitScreen(cut_unsent_line[0..unsent_len]);
+}
+
+fn writeExitResumeLine() void {
     const resume_len = cut_resume_line_len.load(.acquire);
     if (resume_len > 0) _ = writeExitScreen(cut_resume_line[0..resume_len]);
 }
@@ -681,11 +711,9 @@ pub fn writeSubagentUnconfirmedSentence(w: *std.Io.Writer, count: usize) std.Io.
     }
 }
 
-/// Ends every cut of the exit, on the closer thread after its save, at the
-/// deadline or on a close signal: gives the terminal back when the exit had
-/// not, then says what the exit would have said. The closer then ends fx,
-/// with status 0 for the deadline, or by the signal.
-fn exitCutFinish() void {
+/// Runs after the winning close saved and stopped the children. A signal is
+/// a request to close, even when it interrupted an upgrade.
+fn exitCutFinish(cause: closer.ExitCut) u8 {
     if (!terminal_given_back.load(.acquire)) {
         restoreFoundTty(std.posix.STDIN_FILENO);
         // Nothing is left to tell when this write fails.
@@ -693,8 +721,25 @@ fn exitCutFinish() void {
         // The signal's own handler then leaves the terminal as it is.
         terminal_given_back.store(true, .release);
     }
-    writeExitLines();
-    debug_trace.logf("shutdown", "exit_ready cause=cut", .{});
+    if (cause == .signal or deadline_restart == .none) {
+        writeExitLines();
+        debug_trace.logf("shutdown", "exit_ready cause=cut", .{});
+        return 0;
+    }
+    // Erase the stopping line and restore the signal mask before exec.
+    if (!claimExitLines()) return 1;
+    writeExitNotices();
+    if (deadline_restart == .ready and !exit_save_failed.load(.acquire)) {
+        const restart = &deadline_restart.ready;
+        debug_trace.logf("upgrade", "event=relaunch_after_deadline", .{});
+        restart.replace(restart);
+    } else {
+        debug_trace.logf("upgrade", "event=relaunch_skipped reason=handoff_unavailable", .{});
+    }
+    const message = "fx: update installed, but relaunch failed after shutdown timed out.\n";
+    _ = std.c.write(std.posix.STDERR_FILENO, message.ptr, message.len);
+    writeExitResumeLine();
+    return 1;
 }
 
 /// Gives SIGTERM and SIGHUP back once the exit took its end. SIGINT keeps its
@@ -1218,7 +1263,7 @@ const last_shutdown_max_bytes = 64 * 1024;
 
 /// Reads the shutdown breakdown at `path`, up to `last_shutdown_max_bytes`.
 fn readLastShutdownReportAt(alloc: Allocator, path: []const u8) io_mod.FileRead {
-    return io_mod.readRegularFile(alloc, path, last_shutdown_max_bytes);
+    return io_mod.readRegularFile(alloc, path, last_shutdown_max_bytes + 1);
 }
 
 test "last shutdown report read refuses a FIFO at once and reads a regular file" {
@@ -1244,6 +1289,25 @@ test "last shutdown report read refuses a FIFO at once and reads a regular file"
         .bytes => |bytes| try std.testing.expectEqualStrings("{\"total_ms\":1}", bytes),
         else => return error.TestExpectedBytes,
     }
+}
+
+test "last shutdown report read takes a file of exactly last_shutdown_max_bytes, and one byte more is too large" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const dir = try io_mod.dirRealpathAlloc(arena, tmp.dir, ".");
+    const text = try arena.alloc(u8, last_shutdown_max_bytes + 1);
+    @memset(text, ' ');
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "full.json", .data = text[0..last_shutdown_max_bytes] });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "over.json", .data = text });
+
+    switch (readLastShutdownReportAt(arena, try std.Io.Dir.path.join(arena, &.{ dir, "full.json" }))) {
+        .bytes => |bytes| try std.testing.expectEqual(last_shutdown_max_bytes, bytes.len),
+        else => return error.TestExpectedBytes,
+    }
+    try std.testing.expect(std.meta.activeTag(readLastShutdownReportAt(arena, try std.Io.Dir.path.join(arena, &.{ dir, "over.json" }))) == .too_large);
 }
 
 test "shutdown stage trace advances monotonically and records each step when the next begins" {
@@ -3208,6 +3272,13 @@ test "the exit's last words are claimed once, by the exit's end or by a cut, and
 /// goes on.
 const CutFinishForTest = struct {
     var signal: std.atomic.Value(i32) = .init(0);
+    var replaced: std.atomic.Value(bool) = .init(false);
+
+    fn replace(_: *const DeadlineRestart) void {
+        replaced.store(true, .seq_cst);
+    }
+
+    const restart: RestartPlan = .{ .ready = .{ .argv = &.{}, .envp = &.{}, .keep_fd = null, .replace = replace } };
 
     fn finish(sig: std.posix.SIG) callconv(.c) void {
         signal.store(@intCast(@backingInt(sig)), .seq_cst);
@@ -3218,6 +3289,7 @@ test "a close signal at once after the exit began still writes the exit's last w
     resetExitLinesForTest();
     closer.resetForTest();
     CutFinishForTest.signal.store(0, .seq_cst);
+    CutFinishForTest.replaced.store(false, .seq_cst);
     defer {
         closer.resetForTest();
         close_latch.resetForTest();
@@ -3240,6 +3312,7 @@ test "a close signal at once after the exit began still writes the exit's last w
 
     try std.testing.expect(closer.start(CutFinishForTest.finish));
     beginExit(.{
+        .restart = CutFinishForTest.restart,
         .owed_notices = "1 queued prompt was not sent.\n",
         .dropped_prompts = .{ .unsent = 2 },
         .resume_line = "Resume this session with:\nfx --resume session-123\n",
@@ -3250,6 +3323,7 @@ test "a close signal at once after the exit began still writes the exit's last w
         // A failed yield only makes this wait look again sooner.
         std.Thread.yield() catch {};
     }
+    try std.testing.expect(!CutFinishForTest.replaced.load(.seq_cst));
     // Stdout back, so the pipe's last writer is gone and its read ends.
     try std.testing.expect(std.c.dup2(stdout_copy, std.posix.STDOUT_FILENO) >= 0);
     var buffer: [256]u8 = undefined;
@@ -3263,6 +3337,19 @@ test "a close signal at once after the exit began still writes the exit's last w
         "1 queued prompt was not sent.\n2 prompts had not started, so they were not sent.\nResume this session with:\nfx --resume session-123\n",
         buffer[0..len],
     );
+}
+
+test "a failed save during shutdown prevents an upgrade at the deadline" {
+    resetExitLinesForTest();
+    defer resetExitLinesForTest();
+    terminal_given_back.store(true, .seq_cst);
+    defer terminal_given_back.store(false, .seq_cst);
+    CutFinishForTest.replaced.store(false, .seq_cst);
+    deadline_restart = CutFinishForTest.restart;
+    exit_began.store(true, .release);
+    noteExitSaveFailure();
+    try std.testing.expectEqual(@as(u8, 1), exitCutFinish(.deadline));
+    try std.testing.expect(!CutFinishForTest.replaced.load(.seq_cst));
 }
 
 test "owed notices are the ones no frame painted, and the exit counts the ones that did not fit" {

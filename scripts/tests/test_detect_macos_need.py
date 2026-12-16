@@ -1436,11 +1436,9 @@ class MacosWorkflowConcurrencyTests(unittest.TestCase):
 
     @classmethod
     def _job_field(cls, lines: list[str], job_id: str, key: str) -> str | None:
-        prefix = f"    {key}:"
-        for line in cls._job_lines(lines, job_id):
-            if line.startswith(prefix):
-                return line[len(prefix) :].strip()
-        return None
+        """The value of the job's own `key:` line, read with key_value, so a
+        comment is never part of it."""
+        return workflow_text.key_value("\n".join(cls._job_lines(lines, job_id)), "    ", key)
 
     @staticmethod
     def _concurrency_lines(workflow: str) -> list[str]:
@@ -1456,6 +1454,15 @@ class MacosWorkflowConcurrencyTests(unittest.TestCase):
         workflow = "on:\n  pull_request:\nconcurrency: # one\n  # group: decoy\n  group: g # why\n  cancel-in-progress: true\njobs:\n"
         self.assertEqual(["  group: g # why", "  cancel-in-progress: true"], self._concurrency_lines(workflow))
         self.assertEqual(("g", "true"), concurrency(workflow))
+
+    def test_a_job_field_reader_reads_the_value_without_its_comment(self) -> None:
+        # The deep review of #6760: a comment after `name:` or `if:` read as
+        # part of the value, so the check name could never match.
+        lines = ["jobs:", "  macos:", "    name: macOS arm64 # required", "    if:\talways()\t# tab", "    steps:", "      - name: deeper"]
+        self.assertEqual("macOS arm64", self._job_field(lines, "macos", "name"))
+        self.assertEqual("always()", self._job_field(lines, "macos", "if"))
+        self.assertEqual("", self._job_field(["jobs:", "  macos:", "    if: # none"], "macos", "if"))
+        self.assertIsNone(self._job_field(lines, "macos", "runs-on"))
 
     def test_a_concurrency_group_isolates_dispatch_from_pull_request_runs(self) -> None:
         workflow = (REPO_ROOT / MACOS_WORKFLOW).read_text(encoding="utf-8")

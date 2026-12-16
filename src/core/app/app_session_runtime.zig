@@ -32,7 +32,9 @@ const core_input_runtime = @import("../input/runtime.zig");
 const io_mod = @import("../shared/io.zig");
 const app_input_runtime = @import("app_input_runtime.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
-const paste_blocks = @import("../input/pasted_blocks.zig");
+const own_draft = @import("../input/own_draft.zig");
+const draft_saver = @import("../session/draft_saver.zig");
+const input_paste_runtime = @import("input_paste_runtime.zig");
 const self_exe = @import("../shared/self_exe.zig");
 const app_worker_runtime = @import("app_worker_runtime.zig");
 const text_utils = @import("../shared/text_utils.zig");
@@ -93,6 +95,10 @@ const update_notes = @import("../upgrade/update_notes.zig");
 const update_target = @import("../upgrade/update_target.zig");
 const session_persistence = @import("../session/session_persistence.zig");
 const status_note = @import("../output/status_note.zig");
+
+/// The note when a kept draft comes back to a box that cannot take it with
+/// what was typed meanwhile.
+const draft_did_not_fit = "The unsent text kept from before did not fit in the box with what you typed, so it was not put back.";
 const BackgroundSessionPolicy = session_persistence.BackgroundSessionPolicy;
 const LiveSessionWait = session_persistence.LiveSessionWait;
 pub const SessionPickerScope = session_persistence.SessionPickerScope;
@@ -1105,6 +1111,25 @@ pub fn Runtime(comptime App: type) type {
             var saved = v2.currentPreferences(app.alloc) catch |err| return warnPreferenceSaveFailed(app, agent, err);
             defer saved.deinit(app.alloc);
             v2.setPreferences(saved.withRunChoices(.{ .pair = pair })) catch |err| warnPreferenceSaveFailed(app, agent, err);
+        }
+
+        /// Makes the Token Pass start model the model of `agent`'s open
+        /// session and saves it there, never in the settings: a resume runs
+        /// the saved model and never the start model, so it goes on with the
+        /// model the session ran, as `fx acp` saves it (`session_pair.savedModel`).
+        pub fn saveStartModel(app: *App, agent: *AppAgent, model: []const u8) void {
+            if (comptime !agents.hasAgentField(App, "session_persistence")) return;
+            const preferences = if (agent.session_persistence.session_preferences) |*value| value else return;
+            const owned = app.alloc.dupe(u8, model) catch |err| return warnPreferenceSaveFailed(app, agent, err);
+            app.alloc.free(preferences.model);
+            preferences.model = owned;
+            commitJsHostSnapshot(app, agent, "preferences", .keep);
+            agent.session_persistence.write_mutex.lockUncancelable(io_mod.getIo());
+            defer agent.session_persistence.write_mutex.unlock(io_mod.getIo());
+            const v2 = agent.session_persistence.v2 orelse return;
+            var saved = v2.currentPreferences(app.alloc) catch |err| return warnPreferenceSaveFailed(app, agent, err);
+            defer saved.deinit(app.alloc);
+            v2.setPreferences(saved.withRunChoices(.{ .pair = .{ .provider = preferences.provider, .model = model } })) catch |err| warnPreferenceSaveFailed(app, agent, err);
         }
 
         /// Saves `preferences` into `agent`'s open session.
@@ -2218,13 +2243,16 @@ pub fn Runtime(comptime App: type) type {
             if (comptime @hasDecl(@TypeOf(app.input_runtime), "dropQueryMenuDraft")) app.input_runtime.dropQueryMenuDraft(app.alloc);
             // The terminal's input belongs to the terminal, not the session:
             // what waits in it, such as the start of a paste's marker, goes
-            // on in the session that follows.
+            // on in the session that follows. An Esc read while the old
+            // session's turn ran was against that turn, which is gone.
+            app.terminal_input_runtime.forgetPendingEscapeCancel();
             app_permission_runtime.Runtime(App).clearSessionGrants(app, agent);
             app.clearPendingImages(agent);
             agent.change_tracker.clear(std.heap.c_allocator);
             // The next session's trace counts only its own work; another
             // instance's records and totals stay.
             closeTraceChat(agent);
+            if (comptime agents.hasAgentField(App, "trace_restored")) agent.trace_restored = null;
             _ = background_policy;
             agent.context_snapshot.deinit(app.alloc);
             // The closed session's close keeps the cancel (`Session.close`),
@@ -3447,88 +3475,124 @@ pub fn Runtime(comptime App: type) type {
             try applyPendingInputRestore(app, agent, task);
         }
 
-        /// Keeps the main conversation's unsent box text in its session's
-        /// draft file, off the input path (`draft_saver.zig`), and puts a
-        /// kept draft back in an empty box once its session opens. Only the
-        /// window that writes the session has `v2`, so only it writes or
-        /// removes the draft. A box that a menu borrows or that shows a
-        /// history entry is not the person's draft, so it is left alone.
+        /// Keeps the main conversation's unsent text in its session's draft
+        /// file, off the input path (`draft_saver.zig`), and puts a kept
+        /// draft back in the box once its session opens. Only the window
+        /// that writes the session has `v2`, so only it writes or removes the
+        /// draft. The person's text is the box's, or the draft a menu or
+        /// history browsing set aside behind it (`own_draft.zig`).
         pub fn collectDraft(app: *App, agent: *AppAgent) void {
-            if (comptime !@hasField(App, "input_runtime") or !@hasField(App, "workspace_root") or !@hasDecl(App, "input_limits")) return;
+            if (comptime !keepsDrafts()) return;
             if (agent != &app.main_agent) return;
             const v2 = agent.session_persistence.v2 orelse return;
             const saver = &agent.session_persistence.draft;
-            const key = v2.draftKey();
-            const max_bytes = App.input_limits.composer_bytes;
+            saver.collect();
+            // A task that runs ends on its own; the loop looks again soon (R2.1).
+            if (saver.busy()) return;
             const now_ms = io_mod.milliTimestamp();
-            if (saver.bindsAnother(key)) {
-                const folder = v2.draftFolder(app.alloc, app.workspace_root) catch |err| {
-                    debug_trace.logf("draft", "event=folder_unknown err={s}", .{@errorName(err)});
+            const max_bytes = App.input_limits.composer_bytes;
+            const key = v2.draftKey();
+            if (saver.bindsAnother(key)) return moveDraft(app, saver, v2, key, max_bytes, now_ms);
+            if (saver.offered != null) {
+                const holder = ownDraftHolder(app) orelse return;
+                if (own_draft.boxIsOwn(holder)) {
+                    const text = saver.takeOffered().?;
+                    defer saver.alloc.free(text);
+                    restoreDraft(app, text) catch |err| {
+                        debug_trace.logf("draft", "event=restore_failed bytes={d} err={s}", .{ text.len, @errorName(err) });
+                    };
+                }
+            }
+            const holder = ownDraftHolder(app) orelse return;
+            const revision = own_draft.revision(holder);
+            if (saver.needsNote(revision)) {
+                const text = own_draft.text(app.alloc, holder) catch |err| {
+                    debug_trace.logf("draft", "event=read_failed err={s}", .{@errorName(err)});
                     return;
                 };
-                defer app.alloc.free(folder);
-                // A new session's folder is the workspace's, which another
-                // window starting a new session there shares.
-                saver.bind(key, folder, !v2.saved(), max_bytes, now_ms) catch |err| {
-                    debug_trace.logf("draft", "event=bind_failed err={s}", .{@errorName(err)});
-                    return;
-                };
+                defer app.alloc.free(text);
+                saver.note(revision, text, now_ms);
             }
-            const input = &app.input_runtime;
-            if (input.composer_history.activeIndex() != null or input.modelPickerHoldingDraft() != null) return;
-            const folder = saver.folder.?;
-            if (saver.takeOffered()) |text| {
-                defer std.heap.c_allocator.free(text);
-                restoreDraft(app, text) catch |err| {
-                    debug_trace.logf("draft", "event=restore_failed bytes={d} err={s}", .{ text.len, @errorName(err) });
-                };
-            }
-            const expanded = paste_blocks.expand(app.alloc, input.edit_state.input.items, input.entities.pasted_blocks.items) catch |err| {
-                debug_trace.logf("draft", "event=expand_failed err={s}", .{@errorName(err)});
+            if (!saver.saveDue(now_ms)) return;
+            const text = own_draft.text(app.alloc, holder) catch |err| {
+                debug_trace.logf("draft", "event=read_failed err={s}", .{@errorName(err)});
                 return;
             };
-            defer if (expanded.owned) app.alloc.free(expanded.text);
-            saver.note(expanded.text, now_ms);
-            saver.poll(folder, expanded.text, max_bytes, now_ms);
+            defer app.alloc.free(text);
+            saver.startSave(text, max_bytes, now_ms);
+        }
+
+        fn keepsDrafts() bool {
+            return @hasField(App, "input_runtime") and @hasField(App, "workspace_root") and @hasDecl(App, "input_limits");
+        }
+
+        /// Where the person's own text is now, or null while a secret entry,
+        /// such as an API key, holds the box: then the draft file is left as
+        /// it is.
+        fn ownDraftHolder(app: *App) ?own_draft.Holder {
+            if (provider_picker_runtime.Runtime(App).keyEntryHoldsComposer(app)) return null;
+            const menu_holds_box = input_paste_runtime.PasteEditRuntime(App).composerBorrowedAsQuery(app);
+            return app.input_runtime.ownDraft(menu_holds_box);
+        }
+
+        /// The box now belongs to another session, or its session reached
+        /// the disk: the draft moves to that session's folder.
+        fn moveDraft(app: *App, saver: *draft_saver.DraftSaver, v2: anytype, key: u64, max_bytes: usize, now_ms: i64) void {
+            const folder = v2.draftFolder(app.alloc, app.workspace_root) catch |err| {
+                debug_trace.logf("draft", "event=folder_unknown err={s}", .{@errorName(err)});
+                return;
+            };
+            defer app.alloc.free(folder);
+            const kind: draft_saver.Place.Kind = if (v2.saved()) .saved_session else .new_session;
+            saver.rebind(key, .{ .folder = folder, .kind = kind }, max_bytes, now_ms) catch |err| {
+                debug_trace.logf("draft", "event=bind_failed err={s}", .{@errorName(err)});
+            };
         }
 
         /// Puts a kept draft back in the box: in place of an empty box, or
-        /// after what the person typed meanwhile, so neither is lost.
-        fn restoreDraft(app: *App, text: []const u8) !void {
+        /// after what the person typed meanwhile, so neither is lost. When
+        /// both do not fit in the box, the person's typing stays and a note
+        /// says the kept draft did not come back (R3.8).
+        pub fn restoreDraft(app: *App, text: []const u8) !void {
             const input = &app.input_runtime;
             const existing_len = input.edit_state.input.items.len;
             if (existing_len == 0 and input.entities.pasted_blocks.items.len == 0) {
                 try input.textReplacementState().replace(app.alloc, text);
             } else {
                 _ = input.edit_state.setCursor(existing_len);
-                const suffix = try std.mem.concat(app.alloc, u8, &.{ "\n\n", text });
+                const suffix = try std.mem.concat(app.alloc, u8, &.{ own_draft.separator, text });
                 defer app.alloc.free(suffix);
-                try input.insertionState().insertSlice(app.alloc, suffix);
+                const inserted = try input.insertionState().insertSliceBounded(app.alloc, suffix, App.input_limits.composer_bytes);
+                if (inserted == .limit_exceeded) {
+                    debug_trace.logf("draft", "event=restore_dropped bytes={d} reason=input_limit", .{text.len});
+                    try status_note.showOn(app, .{ .topic = "input", .tone = .warning, .body = draft_did_not_fit });
+                    return;
+                }
             }
             if (comptime @hasField(App, "shell")) app.shell.render_requests.request(.footer);
             debug_trace.logf("draft", "event=restored bytes={d} appended={}", .{ text.len, existing_len > 0 });
         }
 
-        /// The exit keeps the box's last text itself, after any write that
-        /// runs, so the words typed just before a quit survive it.
+        /// The exit keeps the person's last text itself, after any write
+        /// that runs, so the words typed just before a quit survive it. A
+        /// kept draft that the box has not taken yet stays with it.
         pub fn flushDraftForExit(app: *App, agent: *AppAgent) void {
-            if (comptime !@hasField(App, "input_runtime") or !@hasDecl(App, "input_limits")) return;
+            if (comptime !keepsDrafts()) return;
             const saver = &agent.session_persistence.draft;
-            const folder = saver.folder orelse return;
+            defer saver.deinit();
             if (agent.session_persistence.v2 == null) return;
-            const input = &app.input_runtime;
-            if (input.composer_history.activeIndex() != null or input.modelPickerHoldingDraft() != null) {
-                saver.deinit();
-                return;
-            }
-            const expanded = paste_blocks.expand(app.alloc, input.edit_state.input.items, input.entities.pasted_blocks.items) catch |err| {
-                debug_trace.logf("draft", "event=exit_expand_failed err={s}", .{@errorName(err)});
-                saver.deinit();
+            const holder = ownDraftHolder(app) orelse return;
+            const own = own_draft.text(app.alloc, holder) catch |err| {
+                debug_trace.logf("draft", "event=exit_read_failed err={s}", .{@errorName(err)});
                 return;
             };
-            defer if (expanded.owned) app.alloc.free(expanded.text);
-            saver.flushForExit(folder, expanded.text, App.input_limits.composer_bytes, io_mod.milliTimestamp());
-            saver.deinit();
+            defer app.alloc.free(own);
+            const last = own_draft.join(app.alloc, own, saver.offered orelse "") catch |err| {
+                debug_trace.logf("draft", "event=exit_read_failed err={s}", .{@errorName(err)});
+                return;
+            };
+            defer app.alloc.free(last);
+            saver.flushForExit(last, App.input_limits.composer_bytes, io_mod.milliTimestamp());
         }
 
         fn applyPendingInputRestore(
@@ -4085,6 +4149,11 @@ pub fn Runtime(comptime App: type) type {
         /// (`resumeModel`); the session keeps saving no model.
         fn restoreResumedAgentState(app: *App, agent: *AppAgent, state: session_codec.DurableSessionState, resume_model: ?[]const u8) !void {
             noteConversationChoice(app);
+            // The trace's records begin in this process, so it says what the
+            // session held before them.
+            if (comptime agents.hasAgentField(App, "trace_restored")) {
+                agent.trace_restored = .{ .turns = state.history.len, .saved_at_ms = state.updated_at_ms };
+            }
             if (comptime agents.hasAgentField(App, "next_image_id")) {
                 agent.next_image_id = try nextImageIdForResume(app.alloc, state.history);
             }
@@ -4358,6 +4427,9 @@ pub fn Runtime(comptime App: type) type {
                 );
             } else if (task.failure) |err| {
                 if (picker.load_state != .ready) picker.load_state = .failed;
+                // A Load more that waited on this listing ends with it, so
+                // the person can ask again.
+                picker.loading_more = false;
                 try writeSessionPickerError(app, err);
             } else {
                 const cache = &agent.session_persistence.session_picker_cache;
@@ -4365,19 +4437,25 @@ pub fn Runtime(comptime App: type) type {
                     resumePageLimitForRows(app.shell.layout.rows)
                 else
                     session_store.default_resume_page_limit;
-                applySessionPickerCatalogPage(
+                // A Load more that waited on a first page gets the rows past it.
+                const waited_more = picker.loading_more;
+                const rows = if (waited_more) picker.summaries.items.len + limit else limit;
+                if (applySessionPickerCatalogPage(
                     picker,
                     app.alloc,
                     cache,
                     pickerSource(app, agent).?.workspace_root,
                     app.input_runtime.edit_state.input.items,
                     null,
-                    limit,
+                    rows,
                     false,
-                ) catch |err| {
+                )) |_| {
+                    if (waited_more) try input_completion_runtime.CompletionRuntime(App).syncSessionPickerWindowStart(app, agent);
+                } else |err| {
                     picker.load_state = .failed;
+                    picker.loading_more = false;
                     try writeSessionPickerError(app, err);
-                };
+                }
                 debug_trace.logf("core", "session picker catalog shown sessions={d}", .{cache.catalog.summaries.items.len});
             }
 
@@ -4518,10 +4596,8 @@ pub fn Runtime(comptime App: type) type {
             else
                 session_store.default_resume_page_limit;
 
+            if (cache.holdsPageOnly()) return awaitWholeListing(app, agent, source, active_id);
             picker.loading_more = true;
-            // A first page lists nothing past itself: the whole listing,
-            // already running, shows the next rows when it lands.
-            if (cache.holdsPageOnly()) return;
             applySessionPickerCatalogPage(
                 picker,
                 app.alloc,
@@ -4536,6 +4612,25 @@ pub fn Runtime(comptime App: type) type {
                 return err;
             };
             try input_completion_runtime.CompletionRuntime(App).syncSessionPickerWindowStart(app, agent);
+            if (comptime @hasField(App, "shell")) {
+                app.shell.render_requests.request(.footer);
+            }
+        }
+
+        /// A first page lists nothing past itself: the whole listing shows
+        /// the next rows when it lands (`pollSessionPicker`). With none
+        /// running for the picker, such as after one failed, lists again.
+        fn awaitWholeListing(app: *App, agent: *AppAgent, source: SessionPickerLoad.Source, active_id: ?[]const u8) !void {
+            const picker = &agent.session_persistence.session_picker;
+            const loader = &agent.session_persistence.session_picker_load;
+            const running = if (loader.matchingInitialGeneration(active_id)) |generation| generation == picker.generation else false;
+            if (!running) {
+                const request = try SessionPickerLoad.PageRequest.init(loader.allocateGeneration(), active_id);
+                const generation = request.generation;
+                try loader.schedule(source, request);
+                picker.generation = generation;
+            }
+            picker.loading_more = true;
             if (comptime @hasField(App, "shell")) {
                 app.shell.render_requests.request(.footer);
             }
@@ -4611,7 +4706,7 @@ pub fn Runtime(comptime App: type) type {
         ) void {
             const terminal = switch (event) {
                 .terminal => |value| value,
-                .provisional, .authoritative_started, .progress, .turn_finished => return,
+                .provisional, .authoritative_started, .progress, .command_status, .turn_finished => return,
             };
             if (!captured_command_call) {
                 discardPendingCancelledCommand(app, agent, terminal.id, "non_command_terminal");
@@ -5979,6 +6074,7 @@ pub fn Runtime(comptime App: type) type {
         }
 
         pub fn recordShutdownFailure(agent: *AppAgent, err: anyerror) void {
+            app_lifecycle.noteExitSaveFailure();
             if (agent.session_persistence.shutdown_failure == null) {
                 agent.session_persistence.shutdown_failure = err;
             }
@@ -16106,6 +16202,194 @@ test "a search typed before the recent file's first page lands waits for the who
     try Runtime(TestApp).pollSessionPicker(&app, (&app).agent());
     try std.testing.expectEqual(.ready, picker.load_state);
     try std.testing.expectEqualStrings("whole-8", picker.selectedId(app.input_runtime.edit_state.input.items) orelse "");
+}
+
+/// Opens the picker on a held listing and shows its recent-file first page:
+/// `whole`'s newest sessions of this folder, and one past the page.
+fn showHeldFirstPage(app: *TestApp, workspace: []const u8, whole: *const session_catalog_cache.ActionableSessionCatalog) !*SessionPickerLoad.Task {
+    const catalog_alloc = std.heap.c_allocator;
+    const limit = resumePageLimitForRows(app.shell.layout.rows);
+    const loader = &app.agent().session_persistence.session_picker_load;
+    const held = try createHeldSessionPickerTask(loader.allocateGeneration(), app.agent().session_persistence.v2.?.id(), app.agent().session_persistence.v2_store.?);
+    loader.task = held;
+    try held.request.withFirstPage(workspace, limit + 1);
+    var page: session_catalog_cache.ActionableSessionCatalog = .{};
+    errdefer page.deinit(catalog_alloc);
+    for (whole.summaries.items) |summary| {
+        if (!std.mem.eql(u8, summary.workspace_root.?, workspace)) continue;
+        if (page.summaries.items.len == limit + 1) break;
+        var copied = try session_summary_codec.cloneSessionSummary(catalog_alloc, summary);
+        page.summaries.append(catalog_alloc, copied) catch |err| {
+            copied.deinit(catalog_alloc);
+            return err;
+        };
+    }
+    held.first_part = page;
+    held.first_part_is_page = true;
+    held.first_part_ready.store(true, .release);
+    held.first_page_tried.store(true, .release);
+
+    try Runtime(TestApp).openSessionPicker(app, app.agent());
+    try Runtime(TestApp).pollSessionPicker(app, app.agent());
+    try std.testing.expect(app.agent().session_persistence.session_picker_cache.holdsPageOnly());
+    return held;
+}
+
+test "Load more on the recent file's first page shows the rows past it once the whole listing lands (D124)" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const paths = try testPaths(alloc, &tmp);
+    defer {
+        alloc.free(paths.home);
+        alloc.free(paths.workspace);
+    }
+    const home = try TestHome.install(alloc, paths.home);
+    defer home.deinit();
+
+    var app = try TestApp.init(alloc, paths.workspace);
+    defer app.deinit();
+    try configureTestPreferences(&app);
+    try Runtime(TestApp).initializePersistence(&app, (&app).agent(), true);
+    try Runtime(TestApp).beginFresh(&app, (&app).agent(), .later, null);
+    const limit = resumePageLimitForRows(app.shell.layout.rows);
+    var whole = try testPickerCatalog(paths.workspace, 6 * limit, "whole");
+    defer whole.deinit(std.heap.c_allocator);
+    const held = try showHeldFirstPage(&app, paths.workspace, &whole);
+    const picker = &app.agent().session_persistence.session_picker;
+    try std.testing.expectEqual(limit, picker.summaries.items.len);
+
+    picker.selected = picker.filteredItemCount(app.input_runtime.edit_state.input.items);
+    try std.testing.expect(try Runtime(TestApp).loadMoreSessionPicker(&app, (&app).agent()));
+    try std.testing.expect(picker.loading_more);
+
+    held.catalog = whole;
+    whole = .{};
+    held.done.store(true, .release);
+    try Runtime(TestApp).pollSessionPicker(&app, (&app).agent());
+    try std.testing.expect(!picker.loading_more);
+    try std.testing.expectEqual(2 * limit, picker.summaries.items.len);
+    try std.testing.expect(picker.has_more);
+    // As a Load more on a whole catalog does, the first new row is selected,
+    // and the list scrolls to show it.
+    try std.testing.expectEqual(limit, picker.selected);
+    try std.testing.expect(picker.window_start > 0);
+}
+
+test "scrolling to the last row of the recent file's first page shows the rows past it once the whole listing lands (D124)" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const paths = try testPaths(alloc, &tmp);
+    defer {
+        alloc.free(paths.home);
+        alloc.free(paths.workspace);
+    }
+    const home = try TestHome.install(alloc, paths.home);
+    defer home.deinit();
+
+    var app = try TestApp.init(alloc, paths.workspace);
+    defer app.deinit();
+    try configureTestPreferences(&app);
+    try Runtime(TestApp).initializePersistence(&app, (&app).agent(), true);
+    try Runtime(TestApp).beginFresh(&app, (&app).agent(), .later, null);
+    const limit = resumePageLimitForRows(app.shell.layout.rows);
+    var whole = try testPickerCatalog(paths.workspace, 6 * limit, "whole");
+    defer whole.deinit(std.heap.c_allocator);
+    const held = try showHeldFirstPage(&app, paths.workspace, &whole);
+    const picker = &app.agent().session_persistence.session_picker;
+    const query = app.input_runtime.edit_state.input.items;
+
+    picker.selected = limit - 2;
+    try std.testing.expect(Runtime(TestApp).moveSessionPicker(&app, (&app).agent(), 1, @intCast(limit + 1)));
+    try std.testing.expect(picker.loading_more);
+    var last_id_buffer: [32]u8 = undefined;
+    const last_id = try std.mem.print(&last_id_buffer, "{s}", .{picker.selectedId(query).?});
+
+    held.catalog = whole;
+    whole = .{};
+    held.done.store(true, .release);
+    try Runtime(TestApp).pollSessionPicker(&app, (&app).agent());
+    try std.testing.expect(!picker.loading_more);
+    try std.testing.expectEqual(2 * limit, picker.summaries.items.len);
+    try std.testing.expectEqualStrings(last_id, picker.selectedId(query) orelse "");
+}
+
+test "a whole listing that fails while Load more waits on the recent file's first page ends Loading more (D124)" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const paths = try testPaths(alloc, &tmp);
+    defer {
+        alloc.free(paths.home);
+        alloc.free(paths.workspace);
+    }
+    const home = try TestHome.install(alloc, paths.home);
+    defer home.deinit();
+
+    var app = try TestApp.init(alloc, paths.workspace);
+    defer app.deinit();
+    try configureTestPreferences(&app);
+    try Runtime(TestApp).initializePersistence(&app, (&app).agent(), true);
+    try Runtime(TestApp).beginFresh(&app, (&app).agent(), .later, null);
+    const limit = resumePageLimitForRows(app.shell.layout.rows);
+    var whole = try testPickerCatalog(paths.workspace, 6 * limit, "whole");
+    defer whole.deinit(std.heap.c_allocator);
+    const held = try showHeldFirstPage(&app, paths.workspace, &whole);
+    const picker = &app.agent().session_persistence.session_picker;
+
+    picker.selected = picker.filteredItemCount(app.input_runtime.edit_state.input.items);
+    try std.testing.expect(try Runtime(TestApp).loadMoreSessionPicker(&app, (&app).agent()));
+    try std.testing.expect(picker.loading_more);
+    const notices_before = app.notices.items.len;
+
+    held.failure = error.InputOutput;
+    held.done.store(true, .release);
+    try Runtime(TestApp).pollSessionPicker(&app, (&app).agent());
+    try std.testing.expect(!picker.loading_more);
+    try std.testing.expectEqual(.ready, picker.load_state);
+    try std.testing.expectEqual(limit, picker.summaries.items.len);
+    try std.testing.expectEqual(notices_before + 1, app.notices.items.len);
+}
+
+test "Load more on the recent file's first page lists again when no whole listing runs (D124)" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const paths = try testPaths(alloc, &tmp);
+    defer {
+        alloc.free(paths.home);
+        alloc.free(paths.workspace);
+    }
+    const home = try TestHome.install(alloc, paths.home);
+    defer home.deinit();
+
+    var app = try TestApp.init(alloc, paths.workspace);
+    defer app.deinit();
+    try configureTestPreferences(&app);
+    try Runtime(TestApp).initializePersistence(&app, (&app).agent(), true);
+    try Runtime(TestApp).beginFresh(&app, (&app).agent(), .later, null);
+    const limit = resumePageLimitForRows(app.shell.layout.rows);
+    var whole = try testPickerCatalog(paths.workspace, 6 * limit, "whole");
+    defer whole.deinit(std.heap.c_allocator);
+    const held = try showHeldFirstPage(&app, paths.workspace, &whole);
+    const picker = &app.agent().session_persistence.session_picker;
+    const loader = &app.agent().session_persistence.session_picker_load;
+
+    held.failure = error.InputOutput;
+    held.done.store(true, .release);
+    try Runtime(TestApp).pollSessionPicker(&app, (&app).agent());
+    try std.testing.expect(loader.task == null);
+
+    picker.selected = picker.filteredItemCount(app.input_runtime.edit_state.input.items);
+    try std.testing.expect(try Runtime(TestApp).loadMoreSessionPicker(&app, (&app).agent()));
+    try std.testing.expect(picker.loading_more);
+    const relisting = loader.task orelse return error.TestExpectedListing;
+    try std.testing.expectEqual(picker.generation, relisting.request.generation);
+    try std.testing.expect(relisting.request.first_page == null);
+    try waitForSessionPickerLoad(&app);
+    try std.testing.expect(!picker.loading_more);
+    try std.testing.expect(!app.agent().session_persistence.session_picker_cache.holdsPageOnly());
 }
 
 test "session picker keeps the visible scope when a stale catalog completes" {

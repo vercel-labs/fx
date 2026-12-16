@@ -78,6 +78,23 @@ function answerOf(response: any, next: boolean): Answer {
   return { kind: "ok", stop: String(response?.result?.stopReason ?? ""), delivery: String(delivery), code: 0 };
 }
 
+/// The `initialize` params. fx sends sh.fx/steeringDelivery only to a client
+/// that lists sh.fx/promptDelivery in its clientCapabilities._meta, so --next
+/// lists it.
+function initializeParams(next: boolean): Record<string, unknown> {
+  return next
+    ? { protocolVersion: 1, clientCapabilities: { _meta: { "sh.fx/promptDelivery": {} } } }
+    : { protocolVersion: 1 };
+}
+
+/// `initialize` must list sh.fx/promptDelivery exactly when --next runs. Reads
+/// the request from the harness log.
+function assertInitializeListsDelivery(entries: object[], next: boolean) {
+  const sent = entries.find((entry: any) => entry.dir === "out" && entry.method === "initialize") as any;
+  const listed = sent?.params?.clientCapabilities?._meta?.["sh.fx/promptDelivery"] !== undefined;
+  if (listed !== next) throw new Error(`initialize listed sh.fx/promptDelivery: ${listed}, but --next is ${next}`);
+}
+
 // ------------------------------------------------------------------ runs --
 
 async function runPlan(plan: Plan, dir: string, next: boolean) {
@@ -109,14 +126,22 @@ async function runPlan(plan: Plan, dir: string, next: boolean) {
   /// Waits for every prompt still open to get its answer.
   const settle = async () => {
     const open = [...outstanding.keys()];
-    const timeout = new Promise<never>((_, reject) => setTimeout(() => reject(new Error(`no answer within 30 s for ${open.filter((label) => answers[label] === undefined).join(", ")}`)), 30_000));
-    await Promise.race([Promise.all([...outstanding.values()]), timeout]);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timeout = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(new Error(`no answer within 30 s for ${open.filter((label) => answers[label] === undefined).join(", ")}`)), 30_000);
+    });
+    try {
+      await Promise.race([Promise.all([...outstanding.values()]), timeout]);
+    } finally {
+      clearTimeout(timer);
+    }
     outstanding.clear();
   };
 
   try {
     await fixture.init();
-    const acp = await fixture.start();
+    const acp = await fixture.start(initializeParams(next));
+    assertInitializeListsDelivery(fixture.acpLog, next);
     const created = await acp.request("session/new", { cwd: fixture.workspace, mcpServers: [] });
     const sessionId = created.result?.sessionId;
     if (typeof sessionId !== "string") throw new Error(`session/new failed: ${JSON.stringify(created.error)}`);

@@ -1,0 +1,25 @@
+%% BearerFile.tla: one request. Combines file errors and terminal failures.
+stateDiagram-v2
+    [*] --> Ready: Select the connection
+    Ready --> Stopped: Missing or unsafe file, conflicting address
+    Ready --> Waiting: Send with the current token
+    Waiting --> Done: Provider accepts
+    Waiting --> Stopped: Redirect, timeout, or cancel
+    Waiting --> Check: Provider refuses the token
+    Check --> Stopped: Same token, invalid file, or partial reply
+    Check --> Retried: Safe request and a new token
+    Retried --> Stopped: Provider refuses again
+    Retried --> Done: Provider accepts
+    Ready --> Stale: Design B sends a token after file removal
+    Check --> Reused: Mutant resends the rejected token
+    [*] --> Unsupported: Current parser rejects file
+    note right of Stale
+        Fresh: load, remove file, send cached token
+    end note
+    note right of Reused
+        Changed: send, 401, send unchanged token
+    end note
+    note right of Unsupported
+        Supported: select file on the old binary
+    end note
+%% Omitted: file replacements during waits, crash, disk full, duplicate stop events.
