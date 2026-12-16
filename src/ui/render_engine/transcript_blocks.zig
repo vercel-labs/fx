@@ -87,6 +87,11 @@ pub const ToolDetailRecord = struct {
     /// Reserved step ordinal so later known provisional rows keep model order
     /// beside earlier non-provisional calls. Live memory only (R3.5).
     step_order: ?types.ToolStepOrder = null,
+    /// True once an interactive question prompt opened for this provisional
+    /// `ask_user_question` call, so its `● Pending question` row hides instead
+    /// of sitting above the open prompt or leaving `● Asked` / duplicate
+    /// `▪ Cancelled` behind. Live memory only (R3.5).
+    superseded_by_question_prompt: bool = false,
     /// The first call of a child row already painted in the compact transcript.
     compact_row_shown: bool = false,
     fallback_disposition: ?ToolFallbackDisposition = null,

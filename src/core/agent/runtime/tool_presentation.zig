@@ -113,6 +113,8 @@ pub const ProvisionalToolStatuses = struct {
         step_order: ?types.ToolStepOrder = null,
         /// Whether the call's row was published.
         shown: bool = true,
+        /// Whether whole redacted arguments have already been published on the provisional detail.
+        arguments_sent: bool = false,
 
         fn deinit(self: *TrackedStatus, alloc: Allocator) void {
             alloc.free(self.id);
@@ -300,14 +302,11 @@ pub const ProvisionalToolStatuses = struct {
                 if (hides_target) break :resolve null;
                 is_url_target = spec.label_arg_kind == .url;
                 const is_shell = spec.executor_kind == .terminal or spec.executor_kind == .run_command;
+                // Pending shell/run_command rows never embed raw command text in
+                // provisional progress; compact UI summarizes completed redacted
+                // `arguments_json` via `shortCommandSteps`/`collectShortSteps`.
+                if (is_shell) break :resolve null;
                 if (arguments_json) |json| {
-                    if (is_shell) {
-                        const cmd = if (parsed_args) |args|
-                            tooling_presentation.parsedShellCommand(args)
-                        else
-                            tooling_presentation.shellStreamedCommand(json);
-                        break :resolve cmd orelse self.trackedLabel(tool_id);
-                    }
                     const value = if (parsed_args) |args| blk: {
                         const presentation = tool_dispatch.presentationForArgs(spec.*, args);
                         is_url_target = presentation.label_arg_kind == .url;
@@ -378,6 +377,7 @@ pub const ProvisionalToolStatuses = struct {
         const owned_progress_label = try alloc.dupe(u8, label);
         errdefer alloc.free(owned_progress_label);
         self.tracked.items[index].shown = true;
+        if (provisional_arguments != null) self.tracked.items[index].arguments_sent = true;
         const tracked = self.tracked.items[index];
         const provider_executed = !is_toolbox and streamStartMayHaveExecutedAtProvider(hooks.tool_registry, shown_tool_name);
         hooks.push_tool_lifecycle(hooks.ctx, .{
@@ -424,13 +424,19 @@ pub const ProvisionalToolStatuses = struct {
     ) !void {
         const index = self.findTracked(tool_id) orelse return;
         const status = self.tracked.items[index];
-        if (status.label_value != null) return;
+        const is_shell = std.mem.eql(u8, status.tool_name, "shell") or std.mem.eql(u8, status.tool_name, "run_command");
+        const is_toolbox_call = toolbox.isCall(status.tool_name);
+        if (status.label_value != null and !is_shell and !is_toolbox_call) return;
         if (std.mem.eql(u8, status.tool_name, "subagent")) {
             if (tooling_presentation.subagentStreamedAgent(arguments) == null) return;
-        } else if (toolbox.isCall(status.tool_name)) {
-            if (!try toolboxArgumentsNameAction(alloc, arguments)) return;
-        } else if (std.mem.eql(u8, status.tool_name, "shell") or std.mem.eql(u8, status.tool_name, "run_command")) {
-            if (tooling_presentation.shellStreamedCommand(arguments) == null) return;
+        } else if (is_toolbox_call) {
+            if (status.label_value != null) {
+                if (status.arguments_sent or !try argumentsObjectComplete(alloc, arguments)) return;
+            } else if (!try toolboxArgumentsNameAction(alloc, arguments)) {
+                return;
+            }
+        } else if (is_shell) {
+            if (status.arguments_sent or !try argumentsObjectComplete(alloc, arguments)) return;
         } else {
             const spec = hooks.tool_registry.lookup(status.tool_name) orelse return;
             if (tooling_presentation.streamedLabelValue(spec.label_arg_kind, arguments) == null) return;
@@ -448,8 +454,12 @@ pub const ProvisionalToolStatuses = struct {
             alloc.free(action);
             return true;
         }
-        // Only arguments that end their object can be the whole call, so
-        // the parse below runs once, not on every chunk.
+        return argumentsObjectComplete(alloc, arguments);
+    }
+
+    /// True once `arguments` parses as a complete JSON object, checked only
+    /// when the trimmed bytes start with `{` and end with `}`.
+    fn argumentsObjectComplete(alloc: Allocator, arguments: []const u8) Allocator.Error!bool {
         const trimmed = std.mem.trim(u8, arguments, " \t\r\n");
         if (trimmed.len < 2 or trimmed[0] != '{' or trimmed[trimmed.len - 1] != '}') return false;
         var scratch = std.heap.ArenaAllocator.init(alloc);
@@ -855,6 +865,14 @@ pub const ProvisionalToolStatuses = struct {
         return true;
     }
 
+    /// Whether any tracked call has a shown provisional row in this step.
+    pub fn hasAnyShown(self: *const ProvisionalToolStatuses) bool {
+        for (self.tracked.items) |status| {
+            if (status.shown) return true;
+        }
+        return false;
+    }
+
     /// Whether the call's row was published. A hidden call has no row to
     /// settle, so the call's own start shows it.
     fn has(self: *const ProvisionalToolStatuses, id: []const u8) bool {
@@ -1151,20 +1169,15 @@ fn toolboxBuiltinRunRow(
         metadata.action_label;
     var activity_kind = metadata.activity_kind;
     const hides_target = spec.executor_kind == .ask_user_question or std.mem.eql(u8, spec.name, "monitor");
-    const is_shell = (spec.executor_kind == .terminal or spec.executor_kind == .run_command) and !hides_target;
-    const raw_target: ?[]const u8 = if (hides_target)
+    const is_shell = spec.executor_kind == .terminal or spec.executor_kind == .run_command;
+    const raw_target: ?[]const u8 = if (hides_target or is_shell)
         null
     else if (whole) parsed: {
         const args = tool_args.parseToolArgsObject(scratch, shown.arguments_json) catch break :parsed null;
         const presentation = tool_dispatch.presentationForArgs(spec.*, args);
         activity_kind = presentation.activity_kind;
-        if (is_shell) {
-            break :parsed tooling_presentation.parsedShellCommand(args);
-        }
         break :parsed try tooling_presentation.statusLabelValue(scratch, presentation, args);
-    } else if (is_shell)
-        tooling_presentation.streamedRunCommand(arguments_json)
-    else if (tooling_presentation.streamedRunLabelValue(spec.label_arg_kind, arguments_json)) |value|
+    } else if (tooling_presentation.streamedRunLabelValue(spec.label_arg_kind, arguments_json)) |value|
         try tooling_presentation.shownLabelValue(scratch, spec.label_arg_kind, value)
     else
         null;
@@ -3281,7 +3294,7 @@ test "a streaming toolbox run of a built-in tool shows a pending row and settles
         .{ .arguments_json = "{\"run\":\"write_file\",\"argu", .tool = "write_file", .expected_label = "Pending write", .expected_value = null },
         .{ .arguments_json = "{\"run\":\"edit_file\",\"arguments\":{\"path\":\"a.txt\"}}", .tool = "edit_file", .expected_label = "Pending edit", .expected_value = "a.txt" },
         .{ .arguments_json = "{\"run\":\"ask_user_question\",\"argu", .tool = "ask_user_question", .expected_label = "Pending question", .expected_value = null },
-        .{ .arguments_json = "{\"run\":\"shell\",\"arguments\":{\"action\":\"run\",\"command\":\"ls\"}}", .tool = "shell", .expected_label = "Pending command", .expected_value = "ls" },
+        .{ .arguments_json = "{\"run\":\"shell\",\"arguments\":{\"action\":\"run\",\"command\":\"ls\"}}", .tool = "shell", .expected_label = "Pending command", .expected_value = null },
     };
     for (cases) |case| {
         var capture = ProvisionalStatusTestCapture{ .alloc = alloc };
@@ -5253,15 +5266,19 @@ test "provisional publish updates write, edit, command, and toolbox rows in plac
     try std.testing.expect(std.mem.find(u8, capture.events.items[5].progress.text, "notes/safe\\x1b[31m.txt") != null);
     try std.testing.expect(std.mem.find(u8, capture.events.items[5].progress.text, "\x1b[31m") == null);
 
-    // Shell command target masks secrets and stays pending.
+    // Shell pending progress stays bare `Pending command` without exposing raw arguments or secrets.
     const shell_meta = ProvisionalToolStatuses.preflight(hooks.tool_registry, "shell", true) orelse return error.TestExpectedEqual;
     try statuses.publish(&hooks, alloc, 12, "s1", "shell", shell_meta.activity_kind, shell_meta.action_label, null, null);
     try statuses.observeArguments(&hooks, alloc, 12, "s1", "{\"action\":\"run\",\"command\":\"API_KEY=sk-test-1234567890abcdef123456 echo ok\"");
+    try statuses.observeArguments(&hooks, alloc, 12, "s1", "{\"action\":\"run\",\"command\":\"API_KEY=sk-test-1234567890abcdef123456 echo ok\"}");
+    const last_prov = capture.events.items[capture.events.items.len - 2].provisional;
     const last_progress = capture.events.items[capture.events.items.len - 1].progress;
     try std.testing.expectEqualStrings("s1", last_progress.id.call_id);
-    try std.testing.expect(std.mem.find(u8, last_progress.text, "Pending command") != null);
+    try std.testing.expectEqualStrings("● Pending command\x1b[0m", last_progress.text);
     try std.testing.expect(std.mem.find(u8, last_progress.text, "sk-test-1234567890abcdef123456") == null);
-    try std.testing.expect(std.mem.find(u8, last_progress.text, "echo ok") != null);
+    try std.testing.expect(std.mem.find(u8, last_progress.text, "echo ok") == null);
+    try std.testing.expect(last_prov.arguments_json != null);
+    try std.testing.expect(std.mem.find(u8, last_prov.arguments_json.?, "sk-test-1234567890abcdef123456") == null);
 }
 
 test "provisional publish ignores arbitrary first-string hints when arguments JSON is supplied and resolves reordered or escaped targets safely" {
@@ -5272,7 +5289,7 @@ test "provisional publish ignores arbitrary first-string hints when arguments JS
     var statuses = ProvisionalToolStatuses{};
     defer statuses.deinit(alloc);
 
-    // 1. Shell final call with action before command and escaped quotes: must show command, never "run".
+    // 1. Shell final call with action before command and escaped quotes: bare pending label, redacted whole args for UI summary, never "run" or raw arguments.
     const shell_meta = ProvisionalToolStatuses.preflight(hooks.tool_registry, "shell", true) orelse return error.TestExpectedEqual;
     try statuses.publish(
         &hooks,
@@ -5285,12 +5302,14 @@ test "provisional publish ignores arbitrary first-string hints when arguments JS
         "run",
         "{\"action\":\"run\",\"command\":\"echo \\\"hello world\\\"\"}",
     );
+    const cmd_prov = capture.events.items[0].provisional;
     const cmd_progress = capture.events.items[1].progress.text;
-    try std.testing.expect(std.mem.find(u8, cmd_progress, "Pending command") != null);
-    try std.testing.expect(std.mem.find(u8, cmd_progress, "echo \"hello world\"") != null);
+    try std.testing.expectEqualStrings("● Pending command\x1b[0m", cmd_progress);
+    try std.testing.expect(cmd_prov.arguments_json != null);
+    try std.testing.expect(std.mem.find(u8, cmd_progress, "hello world") == null);
     try std.testing.expect(std.mem.find(u8, cmd_progress, "Pending command\x1b[0m " ++ shared_theme.fx_dark.tool_stdout_style ++ "run") == null);
 
-    // 2. Shell complete command with secret: secret masked in progress, tracked label, provisional arguments, and cancelled summary (R4.8).
+    // 2. Shell complete command with secret: secret and raw arguments absent from progress, tracked label, and cancelled summary; masked in provisional arguments (R4.8).
     try statuses.publish(
         &hooks,
         alloc,
@@ -5307,9 +5326,8 @@ test "provisional publish ignores arbitrary first-string hints when arguments JS
     try std.testing.expect(std.mem.find(u8, secret_prog, "sk-test-1234567890abcdef123456") == null);
     try std.testing.expect(std.mem.find(u8, secret_prov.arguments_json.?, "sk-test-1234567890abcdef123456") == null);
     try std.testing.expect(std.mem.find(u8, secret_prov.cancelled_summary.?, "sk-test-1234567890abcdef123456") == null);
-    const secret_tracked = statuses.trackedLabel("cmd_secret") orelse return error.TestExpectedEqual;
-    try std.testing.expect(std.mem.find(u8, secret_tracked, "sk-test-1234567890abcdef123456") == null);
-    try std.testing.expect(std.mem.find(u8, secret_prog, "echo \"ok\"") != null);
+    try std.testing.expect(statuses.trackedLabel("cmd_secret") == null);
+    try std.testing.expectEqualStrings("● Pending command\x1b[0m", secret_prog);
 
     // 3. write_file with content first: must show path, never content.
     const write_meta = ProvisionalToolStatuses.preflight(hooks.tool_registry, "write_file", true) orelse return error.TestExpectedEqual;
@@ -5422,4 +5440,131 @@ test "provisional publish ignores arbitrary first-string hints when arguments JS
     try std.testing.expectEqual(@as(usize, 0), non_tui_capture.events.items.len);
     const non_tui_read = ProvisionalToolStatuses.preflight(non_tui_hooks.tool_registry, "read_file", false) orelse return error.TestExpectedEqual;
     try std.testing.expectEqualStrings("Reading", non_tui_read.action_label);
+}
+
+test "pending command labels never leak raw arguments or secrets across shell, run_command, toolbox, partial JSON, and hints" {
+    const alloc = std.testing.allocator;
+    var capture = ProvisionalStatusTestCapture{ .alloc = alloc };
+    defer capture.deinit();
+    const hooks = capture.hooks();
+    var statuses = ProvisionalToolStatuses{};
+    defer statuses.deinit(alloc);
+
+    const shell_meta = ProvisionalToolStatuses.preflight(hooks.tool_registry, "shell", true) orelse return error.TestExpectedEqual;
+    const run_cmd_meta = ProvisionalToolStatuses.preflight(hooks.tool_registry, "run_command", true) orelse return error.TestExpectedEqual;
+    const tb_meta = ProvisionalToolStatuses.preflight(hooks.tool_registry, toolbox.tool_name, true) orelse return error.TestExpectedEqual;
+
+    // 1. Complete shell call with cd, quotes, and search phrase: bare provisional progress, whole arguments handed to UI.
+    try statuses.publish(
+        &hooks,
+        alloc,
+        30,
+        "sh_spaced",
+        "shell",
+        shell_meta.activity_kind,
+        shell_meta.action_label,
+        null,
+        "{\"action\":\"run\",\"command\":\"cd ~/.fx/sessions/v2; grep -l -i \\\"Chief Of Staff\\\" */log.jsonl 2>/dev/null | head; \"}",
+    );
+    const spaced_prov = capture.events.items[capture.events.items.len - 2].provisional;
+    const spaced_prog = capture.events.items[capture.events.items.len - 1].progress.text;
+    try std.testing.expectEqualStrings("● Pending command\x1b[0m", spaced_prog);
+    try std.testing.expect(spaced_prov.arguments_json != null);
+    try std.testing.expect(std.mem.find(u8, spaced_prog, "Chief Of Staff") == null);
+    try std.testing.expect(std.mem.find(u8, spaced_prog, ".fx/sessions") == null);
+    try std.testing.expect(std.mem.find(u8, spaced_prov.cancelled_summary.?, "Chief Of Staff") == null);
+
+    // 2. Streaming partial JSON stays bare until whole JSON completes, then publishes redacted arguments_json once.
+    try statuses.publish(&hooks, alloc, 30, "sh_partial", "shell", shell_meta.activity_kind, shell_meta.action_label, null, null);
+    const events_after_start = capture.events.items.len;
+    try statuses.observeArguments(&hooks, alloc, 30, "sh_partial", "{\"action\":\"run\",\"command\":\"API_KEY=sk-test-1234567890abcdef123456 sleep 2; cd ~/.fx/sessions/v2; grep -l -i \\\"Chief");
+    try std.testing.expectEqual(events_after_start, capture.events.items.len);
+    try statuses.observeArguments(&hooks, alloc, 30, "sh_partial", "{\"action\":\"run\",\"command\":\"API_KEY=sk-test-1234567890abcdef123456 sleep 2; cd ~/.fx/sessions/v2; grep -l -i \\\"Chief Of Staff\\\" */log.jsonl 2>/dev/null | head; \",\"yield_time_ms\":500}");
+    try std.testing.expectEqual(events_after_start + 2, capture.events.items.len);
+    const partial_prov = capture.events.items[capture.events.items.len - 2].provisional;
+    const partial_prog = capture.events.items[capture.events.items.len - 1].progress.text;
+    try std.testing.expectEqualStrings("● Pending command\x1b[0m", partial_prog);
+    try std.testing.expect(partial_prov.arguments_json != null);
+    try std.testing.expect(std.mem.find(u8, partial_prov.arguments_json.?, "sk-test-1234567890abcdef123456") == null);
+    try std.testing.expect(std.mem.find(u8, partial_prog, "Chief") == null);
+
+    // 3. run_command with inline script and arguments: bare progress, no raw body.
+    try statuses.publish(
+        &hooks,
+        alloc,
+        30,
+        "rc_1",
+        "run_command",
+        run_cmd_meta.activity_kind,
+        run_cmd_meta.action_label,
+        null,
+        "{\"command\":\"python3 -c 'print(\\\"RAW_SECRET_BODY\\\")'\"}",
+    );
+    const rc_prog = capture.events.items[capture.events.items.len - 1].progress.text;
+    try std.testing.expectEqualStrings("● Pending command\x1b[0m", rc_prog);
+    try std.testing.expect(std.mem.find(u8, rc_prog, "RAW_SECRET_BODY") == null);
+
+    // 4. Toolbox-wrapped shell and run_command (partial and whole JSON): bare progress, inner whole args handed to UI.
+    try statuses.publish(&hooks, alloc, 30, "tb_sh", toolbox.tool_name, tb_meta.activity_kind, tb_meta.action_label, null, null);
+    try statuses.observeArguments(
+        &hooks,
+        alloc,
+        30,
+        "tb_sh",
+        "{\"run\":\"shell\",\"arguments\":{\"action\":\"run\",\"command\":\"cd /tmp/secret; grep -i \\\"PRIVATE_NEEDLE\\\"",
+    );
+    const tb_partial = capture.events.items[capture.events.items.len - 1].progress.text;
+    try std.testing.expectEqualStrings("● Pending command\x1b[0m", tb_partial);
+    try std.testing.expect(std.mem.find(u8, tb_partial, "PRIVATE_NEEDLE") == null);
+    try std.testing.expect(std.mem.find(u8, tb_partial, "/tmp/secret") == null);
+
+    try statuses.publish(
+        &hooks,
+        alloc,
+        30,
+        "tb_sh_whole",
+        toolbox.tool_name,
+        tb_meta.activity_kind,
+        tb_meta.action_label,
+        null,
+        "{\"run\":\"shell\",\"arguments\":{\"action\":\"run\",\"command\":\"TOKEN=sk-test-1234567890abcdef123456 curl -H 'Authorization: Bearer SECRET' https://example.com\"}}",
+    );
+    const tb_whole_prov = capture.events.items[capture.events.items.len - 2].provisional;
+    const tb_whole = capture.events.items[capture.events.items.len - 1].progress.text;
+    try std.testing.expectEqualStrings("● Pending command\x1b[0m", tb_whole);
+    try std.testing.expect(tb_whole_prov.arguments_json != null);
+    try std.testing.expect(std.mem.find(u8, tb_whole_prov.arguments_json.?, "sk-test-1234567890abcdef123456") == null);
+    try std.testing.expect(std.mem.find(u8, tb_whole, "SECRET") == null);
+
+    try statuses.publish(
+        &hooks,
+        alloc,
+        30,
+        "tb_rc_whole",
+        toolbox.tool_name,
+        tb_meta.activity_kind,
+        tb_meta.action_label,
+        null,
+        "{\"run\":\"run_command\",\"arguments\":{\"command\":\"TOKEN=sk-test-1234567890abcdef123456 curl -H 'Authorization: Bearer SECRET' https://example.com\"}}",
+    );
+    const tb_rc = capture.events.items[capture.events.items.len - 1].progress.text;
+    try std.testing.expect(std.mem.find(u8, tb_rc, "SECRET") == null);
+    try std.testing.expect(std.mem.find(u8, tb_rc, "sk-test-1234567890abcdef123456") == null);
+    try std.testing.expect(std.mem.find(u8, tb_rc, "example.com") == null);
+
+    // 5. Fallback label_value hint with null arguments_json never leaks raw command text.
+    try statuses.publish(
+        &hooks,
+        alloc,
+        30,
+        "sh_hint",
+        "shell",
+        shell_meta.activity_kind,
+        shell_meta.action_label,
+        "cd ~/.fx/sessions/v2; grep \"HINT_SECRET\" log.jsonl",
+        null,
+    );
+    const hint_prog = capture.events.items[capture.events.items.len - 1].progress.text;
+    try std.testing.expectEqualStrings("● Pending command\x1b[0m", hint_prog);
+    try std.testing.expect(std.mem.find(u8, hint_prog, "HINT_SECRET") == null);
 }

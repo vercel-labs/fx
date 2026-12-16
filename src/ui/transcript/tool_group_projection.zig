@@ -279,6 +279,36 @@ fn statusNamesAsk(entry: TranscriptEntry, detail: ?*const ToolDetailRecord) bool
     };
 }
 
+/// Whether an `ask_user_question` status row is already represented by its
+/// interactive question card (`.question_answers` when answered, or
+/// `.question_resolution` when cancelled at the prompt). Pending rows stay
+/// visible while streaming; failed/denied rows and pre-prompt cancellations
+/// (which produce no card) stay visible too.
+fn askStatusSupersededByCard(
+    entries: []const TranscriptEntry,
+    index: usize,
+    detail: ?*const ToolDetailRecord,
+) bool {
+    const record = detail orelse return false;
+    if (record.outcome) |outcome| {
+        if (outcome != .completed and outcome != .cancelled) return false;
+    }
+    if (record.superseded_by_question_prompt) return true;
+    for (entries[index + 1 ..]) |later| {
+        switch (later) {
+            .question_answers => return true,
+            .user_turn => return false,
+            .raw_bytes => |raw| switch (raw.class) {
+                .question_resolution => return true,
+                .turn_summary => return false,
+                else => {},
+            },
+            else => {},
+        }
+    }
+    return false;
+}
+
 /// A question that fx stopped before the person answered it, by a crash or
 /// a closed window, as a resume shows it: "● Couldn't ask you · fx stopped",
 /// where core's row says only "Failed". Null for any other question's row.
@@ -744,6 +774,83 @@ fn normalizedPath(scratch: std.mem.Allocator, path: []const u8) ![]const u8 {
     }
     if (std.mem.eql(u8, out.items, path)) return path;
     return out.items;
+}
+
+/// Whether `detail` is a pending `tool_name` (`"write_file"` or `"edit_file"`,
+/// direct or via `toolbox`) whose parsed target path matches `preview_path`
+/// under exact normalized equality or exact workspace-root-relative equality
+/// (never an arbitrary suffix match).
+pub fn pendingFileChangeMatchesPreview(
+    alloc: std.mem.Allocator,
+    detail: *const ToolDetailRecord,
+    tool_name: []const u8,
+    preview_path: []const u8,
+    workspace_root: ?[]const u8,
+    max_encoded_path_bytes: usize,
+) bool {
+    if (preview_path.len == 0) return false;
+    var scratch_state = std.heap.ArenaAllocator.init(alloc);
+    defer scratch_state.deinit();
+    const scratch = scratch_state.allocator();
+
+    const change = (fileChangeOf(scratch, detail) catch return false) orelse return false;
+    if (!std.mem.eql(u8, change.tool, tool_name)) return false;
+    const raw_path = jsonArgString(scratch, change.arguments, "path") orelse
+        jsonArgString(scratch, change.arguments, "file_path") orelse
+        return false;
+
+    const norm_preview = normalizedPath(scratch, preview_path) catch return false;
+    if (norm_preview.len == 0) return false;
+
+    if (encodedPathMatchesPreview(scratch, raw_path, preview_path, norm_preview, max_encoded_path_bytes)) {
+        return true;
+    }
+
+    const root = workspace_root orelse return false;
+    const norm_root = normalizedPath(scratch, root) catch return false;
+    if (norm_root.len == 0) return false;
+
+    const norm_raw = normalizedPath(scratch, raw_path) catch return false;
+    if (std.mem.startsWith(u8, norm_raw, "/")) {
+        if (stripExactRootPrefix(norm_raw, norm_root)) |relative| {
+            if (encodedPathMatchesPreview(scratch, relative, preview_path, norm_preview, max_encoded_path_bytes)) {
+                return true;
+            }
+        }
+    } else if (!std.mem.startsWith(u8, norm_raw, "..")) {
+        const joined = std.mem.concat(scratch, u8, &.{ norm_root, "/", norm_raw }) catch return false;
+        if (encodedPathMatchesPreview(scratch, joined, preview_path, norm_preview, max_encoded_path_bytes)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn encodedPathMatchesPreview(
+    scratch: std.mem.Allocator,
+    candidate_path: []const u8,
+    preview_path: []const u8,
+    norm_preview: []const u8,
+    max_encoded_path_bytes: usize,
+) bool {
+    const encoded = text_utils.encodeTerminalSafePathTail(
+        scratch,
+        candidate_path,
+        max_encoded_path_bytes,
+    ) catch return false;
+    if (std.mem.eql(u8, encoded.bytes, preview_path)) return true;
+    const norm_encoded = normalizedPath(scratch, encoded.bytes) catch return false;
+    return std.mem.eql(u8, norm_encoded, norm_preview);
+}
+
+fn stripExactRootPrefix(abs_path: []const u8, norm_root: []const u8) ?[]const u8 {
+    if (std.mem.eql(u8, norm_root, "/")) {
+        return if (abs_path.len > 1 and abs_path[0] == '/') abs_path[1..] else null;
+    }
+    if (abs_path.len <= norm_root.len + 1) return null;
+    if (!std.mem.startsWith(u8, abs_path, norm_root)) return null;
+    if (abs_path[norm_root.len] != '/') return null;
+    return abs_path[norm_root.len + 1 ..];
 }
 
 /// The row identity of a completed edit or write, or one still running,
@@ -7423,6 +7530,8 @@ fn storyRowText(scratch: std.mem.Allocator, row: *const StoryRow, style: Summary
         agent
     else if (try mcpRowPhrase(scratch, full_phrase, row)) |mcp|
         mcp
+    else if (try pendingCommandRowPhrase(scratch, full_phrase, row.detail, style.text_style)) |pending_cmd|
+        pending_cmd
     else if (try shortenCommandPhrase(scratch, full_phrase, row.detail, row.launch_command, style.text_style)) |short|
         short
     else
@@ -8330,10 +8439,12 @@ fn writeGroupBlock(
     }
     try tally.subagent_rows.note(scratch, rows.items);
     try countWaitMessages(scratch, entries, rows.items, wait_messages, counted_messages);
-    const last_status_index = if (status_indices.len > 0) std.mem.max(usize, status_indices) else 0;
-    for (rows.items, 0..) |*row, row_index| {
+    // The last call can update an earlier row. Its entry can also precede
+    // another call's entry when the provider announced it first.
+    for (rows.items) |*row| {
         if (!storyCallFailed(row.detail)) continue;
-        row.ends_turn = row_index + 1 == rows.items.len and callEndsTurn(entries, last_status_index);
+        row.ends_turn = status_indices.len > 0 and row.status_index == status_indices[status_indices.len - 1] and
+            callEndsTurn(entries, std.mem.max(usize, status_indices));
         if (row.ends_turn and (!isShellCommandCall(scratch, row.detail.?) or shellCallNeverRan(scratch, row.detail.?))) tally.turn_ending_failures += 1;
     }
     var last_command_row: ?usize = null;
@@ -10064,6 +10175,37 @@ fn shortenCommandPhrase(
     return try formatShortPhrase(scratch, parts, base_style);
 }
 
+/// Summarizes a pending command row from its completed redacted `arguments_json`
+/// to safe program/subcommand steps only, using `collectShortSteps` without ever
+/// falling back to raw arguments or secrets. Returns null until complete args
+/// name at least one safe program step, keeping bare `"Pending command"`.
+fn pendingCommandRowPhrase(
+    scratch: std.mem.Allocator,
+    phrase: []const u8,
+    detail: ?*const ToolDetailRecord,
+    base_style: []const u8,
+) !?[]const u8 {
+    const record = detail orelse return null;
+    if (!isPendingRequest(record) or record.activity_kind != .command) return null;
+    if (!std.mem.eql(u8, phrase, "Pending command")) return null;
+    const command = storyCommandArg(scratch, record) orelse return null;
+    var steps: std.ArrayList([]const u8) = .empty;
+    var raw_steps: usize = 0;
+    const lexed = try collectShortSteps(scratch, command, &steps, &raw_steps, 0);
+    if (!lexed) return null;
+    var shown: std.ArrayList([]const u8) = .empty;
+    for (steps.items) |text| {
+        if (shown.items.len > 0 and std.mem.eql(u8, shown.items[shown.items.len - 1], text)) continue;
+        try shown.append(scratch, text);
+    }
+    if (shown.items.len == 0) return null;
+    const kept = @min(shown.items.len, short_command_max_steps);
+    return try formatShortPhrase(scratch, .{
+        .label = "Pending command ",
+        .short = .{ .steps = shown.items[0..kept], .more = shown.items.len - kept },
+    }, base_style);
+}
+
 /// A command row's label, such as "Exited 1 ", and its command's short form.
 const ShortPhrase = struct { label: []const u8, short: ShortCommand };
 
@@ -10239,6 +10381,56 @@ test "a command sent with a space after it shows its short form while it runs" {
     detail.command_process_presentation = null;
     const running = [_]TranscriptEntry{.{ .raw_bytes = .{ .id = 1, .bytes = "● Running " ++ spaced_command_for_test ++ "\n", .class = .tool_status } }};
     try expectRowsAtEveryWidthForTest(alloc, &running, &.{detail}, "● Running grep");
+}
+
+test "a pending command shows only safe program summaries from completed arguments and bare Pending command until then" {
+    const alloc = std.testing.allocator;
+    const pending_entry = [_]TranscriptEntry{.{ .raw_bytes = .{ .id = 1, .bytes = "● Pending command\n", .class = .tool_status } }};
+
+    // 1. Before complete arguments arrive, shows bare Pending command.
+    const no_args: ToolDetailRecord = .{
+        .entry_id = 1,
+        .tool_name = @constCast("shell"),
+        .activity_kind = .command,
+        .streaming = true,
+    };
+    try expectRowsAtEveryWidthForTest(alloc, &pending_entry, &.{no_args}, "● Pending command");
+
+    // 2. Spaced command with cd and quoted search phrase shows only "grep".
+    var spaced = try spacedCommandDetailForTest(alloc, 1, spaced_command_for_test);
+    defer alloc.free(spaced.arguments_json.?);
+    spaced.command_display = null;
+    spaced.outcome = null;
+    spaced.command_process_presentation = null;
+    spaced.streaming = true;
+    try expectRowsAtEveryWidthForTest(alloc, &pending_entry, &.{spaced}, "● Pending command grep");
+
+    // 3. Multi-step command shows "sleep, grep" and never raw arguments.
+    var multi = try spacedCommandDetailForTest(alloc, 1, "sleep 2; " ++ spaced_command_for_test);
+    defer alloc.free(multi.arguments_json.?);
+    multi.command_display = null;
+    multi.outcome = null;
+    multi.command_process_presentation = null;
+    multi.streaming = true;
+    try expectRowsAtEveryWidthForTest(alloc, &pending_entry, &.{multi}, "● Pending command sleep, grep");
+
+    // 4. Short single command with arguments shows program name only ("printf"), never "MIXED_OK".
+    var short_cmd = try spacedCommandDetailForTest(alloc, 1, "printf MIXED_OK");
+    defer alloc.free(short_cmd.arguments_json.?);
+    short_cmd.command_display = null;
+    short_cmd.outcome = null;
+    short_cmd.command_process_presentation = null;
+    short_cmd.streaming = true;
+    try expectRowsAtEveryWidthForTest(alloc, &pending_entry, &.{short_cmd}, "● Pending command printf");
+
+    // 5. Setup-only command (cd) shows bare Pending command without leaking the path.
+    var cd_only = try spacedCommandDetailForTest(alloc, 1, "cd ~/.fx/sessions/v2");
+    defer alloc.free(cd_only.arguments_json.?);
+    cd_only.command_display = null;
+    cd_only.outcome = null;
+    cd_only.command_process_presentation = null;
+    cd_only.streaming = true;
+    try expectRowsAtEveryWidthForTest(alloc, &pending_entry, &.{cd_only}, "● Pending command");
 }
 
 test "a command sent with a space after it joins the command row before it" {
@@ -10839,6 +11031,37 @@ pub fn buildStyledFocusedInterruptible(
         details,
         cols,
         focused_entry_id,
+        null,
+        collapse_tool_calls,
+        reply_follows,
+        style,
+        styles,
+        .compact,
+        null,
+        checkpoint,
+    );
+}
+
+pub fn buildStyledFocusedOmittingInterruptible(
+    alloc: std.mem.Allocator,
+    entries: []const TranscriptEntry,
+    details: []const ToolDetailRecord,
+    cols: u16,
+    focused_entry_id: ?u32,
+    omitted_entry_id: ?u32,
+    collapse_tool_calls: bool,
+    reply_follows: bool,
+    style: SummaryStyle,
+    styles: transcript_blocks.Styles,
+    checkpoint: ?*build_checkpoint.BuildCheckpoint,
+) !Projection {
+    return buildProjection(
+        alloc,
+        entries,
+        details,
+        cols,
+        focused_entry_id,
+        omitted_entry_id,
         collapse_tool_calls,
         reply_follows,
         style,
@@ -10872,7 +11095,7 @@ fn buildWithStyleAndStats(
     stats: ?*BuildStats,
     checkpoint: ?*build_checkpoint.BuildCheckpoint,
 ) !Projection {
-    return buildProjection(alloc, entries, details, cols, focused_entry_id, collapse_tool_calls, false, style, styles, mode, stats, checkpoint);
+    return buildProjection(alloc, entries, details, cols, focused_entry_id, null, collapse_tool_calls, false, style, styles, mode, stats, checkpoint);
 }
 
 fn buildProjection(
@@ -10881,6 +11104,7 @@ fn buildProjection(
     details: []const ToolDetailRecord,
     cols: u16,
     focused_entry_id: ?u32,
+    omitted_entry_id: ?u32,
     collapse_tool_calls: bool,
     reply_follows: bool,
     style: SummaryStyle,
@@ -10908,7 +11132,7 @@ fn buildProjection(
     // fillProjection has no cleanup of its own, so its many failure points,
     // such as each checkpoint tick, share this one; each `try` here would
     // repeat the cleanup in the binary.
-    try fillProjection(alloc, &projection, &detail_indices, presentation_group_indices, &presentation_groups, &presentation_group_by_id, entries, details, cols, focused_entry_id, collapse_tool_calls, reply_follows, style, styles, mode, stats, checkpoint);
+    try fillProjection(alloc, &projection, &detail_indices, presentation_group_indices, &presentation_groups, &presentation_group_by_id, entries, details, cols, focused_entry_id, omitted_entry_id, collapse_tool_calls, reply_follows, style, styles, mode, stats, checkpoint);
     return projection;
 }
 
@@ -11144,6 +11368,7 @@ fn fillProjection(
     details: []const ToolDetailRecord,
     cols: u16,
     focused_entry_id: ?u32,
+    omitted_entry_id: ?u32,
     collapse_tool_calls: bool,
     reply_follows: bool,
     style: SummaryStyle,
@@ -11180,6 +11405,7 @@ fn fillProjection(
         if (breaksPresentationGroup(entry)) group_breaks += 1;
         if (mode == .compact and !transcript_blocks.isEntryVisibleInCompactPresentation(entry)) continue;
         const entry_id = toolStatusEntryId(entry) orelse continue;
+        if (omitted_entry_id == entry_id) continue;
         const detail = detailForEntry(details, detail_indices, entry_id, stats);
         if (statusNamesAsk(entry, detail)) continue;
         const group_id = presentationGroupId(detail) orelse continue;
@@ -11244,6 +11470,9 @@ fn fillProjection(
             };
             const detail = detailForEntry(details, detail_indices, entry_id, stats);
             if (statusNamesAsk(entries[expanded_index], detail)) {
+                if (detail) |record| if (record.outcome == .cancelled and askStatusSupersededByCard(entries, expanded_index, detail)) {
+                    projection.entry_actions.items[expanded_index] = .hide;
+                };
                 expanded_index += 1;
                 continue;
             }
@@ -11296,6 +11525,11 @@ fn fillProjection(
             index += 1;
             continue;
         };
+        if (omitted_entry_id == entry_id) {
+            projection.entry_actions.items[index] = .hide;
+            index += 1;
+            continue;
+        }
 
         if (presentation_group_indices[index]) |group_index| {
             const group = &presentation_groups.items[group_index];
@@ -11352,7 +11586,11 @@ fn fillProjection(
 
         const detail = detailForEntry(details, detail_indices, entry_id, stats);
         if (statusNamesAsk(entries[index], detail)) {
-            if (try stoppedQuestionRow(alloc, detail, entry_id, cols, style)) |row| try projection.setOwnedGroup(alloc, index, row);
+            if (try stoppedQuestionRow(alloc, detail, entry_id, cols, style)) |row| {
+                try projection.setOwnedGroup(alloc, index, row);
+            } else if (askStatusSupersededByCard(entries, index, detail)) {
+                projection.entry_actions.items[index] = .hide;
+            }
             index += 1;
             continue;
         }
@@ -11370,6 +11608,10 @@ fn fillProjection(
             if (!transcript_blocks.isEntryVisibleInCompactPresentation(entries[index])) continue;
             if (presentation_group_indices[index] != null) break;
             if (toolStatusEntryId(entries[index])) |group_entry_id| {
+                if (omitted_entry_id == group_entry_id) {
+                    projection.entry_actions.items[index] = .hide;
+                    continue;
+                }
                 const group_detail = detailForEntry(details, detail_indices, group_entry_id, stats);
                 // A message a wait's row took shows there (`joinWaitChain`).
                 if (isSubagentUpdateRow(group_detail) and projection.entry_actions.items[index] == .hide) continue;
@@ -19469,4 +19711,109 @@ test "reserved step_order keeps an earlier non-provisional call ahead of a later
         std.mem.trim(u8, text, "\n"),
         "● Ran a command ✓\n├ Couldn't run mcp__missing__probe\n└ Ran printf ok",
     ));
+}
+
+test "ask_user_question pending header stays visible while pending and hides once answered or superseded by question resolution" {
+    const alloc = std.testing.allocator;
+    var answers = [_]types.QuestionAnswer{.{
+        .question = @constCast("Choose next step?"),
+        .answer = @constCast("Run tests"),
+    }};
+
+    // 1. Pending question before any card stays visible.
+    {
+        const entries = [_]TranscriptEntry{
+            .{ .raw_bytes = .{ .id = 1, .bytes = "● Pending question\x1b[0m\n", .class = .tool_status } },
+        };
+        const details = [_]ToolDetailRecord{
+            .{ .entry_id = 1, .tool_name = @constCast("ask_user_question"), .activity_kind = .ask, .streaming = true },
+        };
+        var projection = try build(alloc, &entries, &details, 120);
+        defer projection.deinit(alloc);
+        try std.testing.expect(projection.entry_actions.items[0] == .keep);
+    }
+
+    // 2. Completed question followed by its answered card hides the ● Asked status row.
+    {
+        const entries = [_]TranscriptEntry{
+            .{ .raw_bytes = .{ .id = 1, .bytes = "● Asked\n", .class = .tool_status } },
+            .{ .question_answers = .{ .id = 2, .answers = &answers } },
+        };
+        const details = [_]ToolDetailRecord{
+            .{ .entry_id = 1, .tool_name = @constCast("ask_user_question"), .activity_kind = .ask, .outcome = .completed },
+        };
+        var projection = try build(alloc, &entries, &details, 120);
+        defer projection.deinit(alloc);
+        try std.testing.expect(projection.entry_actions.items[0] == .hide);
+        try std.testing.expect(projection.entry_actions.items[1] == .keep);
+    }
+
+    // 3. Pending question already followed by an answer card hides immediately (no overlap frame).
+    {
+        const entries = [_]TranscriptEntry{
+            .{ .raw_bytes = .{ .id = 1, .bytes = "● Pending question\x1b[0m\n", .class = .tool_status } },
+            .{ .question_answers = .{ .id = 2, .answers = &answers } },
+        };
+        const details = [_]ToolDetailRecord{
+            .{ .entry_id = 1, .tool_name = @constCast("ask_user_question"), .activity_kind = .ask, .streaming = true },
+        };
+        var projection = try build(alloc, &entries, &details, 120);
+        defer projection.deinit(alloc);
+        try std.testing.expect(projection.entry_actions.items[0] == .hide);
+    }
+
+    // 4. Question cancelled at the prompt hides the duplicate tool_status row when question_resolution follows.
+    {
+        const entries = [_]TranscriptEntry{
+            .{ .raw_bytes = .{ .id = 1, .bytes = "▪ Cancelled  · What can fx do differently?\n", .class = .tool_status } },
+            .{ .raw_bytes = .{ .id = 2, .bytes = "▪ Cancelled\n", .class = .question_resolution } },
+        };
+        const details = [_]ToolDetailRecord{
+            .{ .entry_id = 1, .tool_name = @constCast("ask_user_question"), .activity_kind = .ask, .outcome = .cancelled },
+        };
+        var projection = try build(alloc, &entries, &details, 120);
+        defer projection.deinit(alloc);
+        try std.testing.expect(projection.entry_actions.items[0] == .hide);
+        try std.testing.expect(projection.entry_actions.items[1] == .keep);
+    }
+
+    // 5. Question cancelled before the prompt opened (no question_resolution) keeps its cancelled status row.
+    {
+        const entries = [_]TranscriptEntry{
+            .{ .raw_bytes = .{ .id = 1, .bytes = "▪ Cancelled\n", .class = .tool_status } },
+        };
+        const details = [_]ToolDetailRecord{
+            .{ .entry_id = 1, .tool_name = @constCast("ask_user_question"), .activity_kind = .ask, .outcome = .cancelled },
+        };
+        var projection = try build(alloc, &entries, &details, 120);
+        defer projection.deinit(alloc);
+        try std.testing.expect(projection.entry_actions.items[0] == .keep);
+    }
+
+    // 6. A failed question is never hidden even if a later question in the turn is answered.
+    {
+        const entries = [_]TranscriptEntry{
+            .{ .raw_bytes = .{ .id = 1, .bytes = "● Failed ask_user_question\n", .class = .tool_status } },
+            .{ .question_answers = .{ .id = 2, .answers = &answers } },
+        };
+        const details = [_]ToolDetailRecord{
+            .{ .entry_id = 1, .tool_name = @constCast("ask_user_question"), .activity_kind = .ask, .outcome = .failed },
+        };
+        var projection = try build(alloc, &entries, &details, 120);
+        defer projection.deinit(alloc);
+        try std.testing.expect(projection.entry_actions.items[0] == .keep);
+    }
+
+    // 7. Once the interactive question prompt opens on screen, the pending row hides immediately.
+    {
+        const entries = [_]TranscriptEntry{
+            .{ .raw_bytes = .{ .id = 1, .bytes = "● Pending question\x1b[0m\n", .class = .tool_status } },
+        };
+        const details = [_]ToolDetailRecord{
+            .{ .entry_id = 1, .tool_name = @constCast("ask_user_question"), .activity_kind = .ask, .streaming = true, .superseded_by_question_prompt = true },
+        };
+        var projection = try build(alloc, &entries, &details, 120);
+        defer projection.deinit(alloc);
+        try std.testing.expect(projection.entry_actions.items[0] == .hide);
+    }
 }

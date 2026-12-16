@@ -6009,6 +6009,7 @@ const CachedCompactTranscriptSource = struct {
     content_revision: u64,
     cols: u16,
     has_committed_frame: bool,
+    omitted_entry_id: ?u32 = null,
 };
 
 const CompactTranscriptSourceCache = struct {
@@ -6030,11 +6031,22 @@ const CompactTranscriptSourceCache = struct {
         cols: u16,
         has_committed_frame: bool,
     ) ?*TranscriptPreparationSource {
+        return self.findWithOmitted(content_revision, cols, has_committed_frame, null);
+    }
+
+    fn findWithOmitted(
+        self: *CompactTranscriptSourceCache,
+        content_revision: u64,
+        cols: u16,
+        has_committed_frame: bool,
+        omitted_entry_id: ?u32,
+    ) ?*TranscriptPreparationSource {
         for (&self.entries) |*entry| {
             if (entry.*) |*cached| {
                 if (cached.content_revision == content_revision and
                     cached.cols == cols and
-                    cached.has_committed_frame == has_committed_frame)
+                    cached.has_committed_frame == has_committed_frame and
+                    cached.omitted_entry_id == omitted_entry_id)
                 {
                     return &cached.source;
                 }
@@ -7420,6 +7432,40 @@ pub const TranscriptRuntime = struct {
         return record.entry_id;
     }
 
+    /// The live pending tool-status entry in the current turn currently
+    /// awaiting a file approval for `tool_name` (`"write_file"` or
+    /// `"edit_file"`) on `preview_path`. Bounded to active provisional records
+    /// in `lifecycle_state`, using `tool_group_projection`'s parsed-argument
+    /// path matcher with no fallback to an unrelated target.
+    pub fn pendingFileToolEntryId(
+        self: *const TranscriptRuntime,
+        alloc: Allocator,
+        tool_name: []const u8,
+        preview_path: []const u8,
+    ) ?u32 {
+        var matched_entry_id: ?u32 = null;
+        var matched_focus_seq: u64 = std.math.maxInt(u64);
+        var iterator = self.notebook.lifecycle_state.records.valueIterator();
+        while (iterator.next()) |record| {
+            if (record.phase != .provisional) continue;
+            const detail = self.toolDetailForEntry(record.entry_id) orelse continue;
+            if (detail.origin != .live or !detail.streaming or detail.outcome != null or detail.provider_executed) continue;
+            if (!tool_group_projection.pendingFileChangeMatchesPreview(
+                alloc,
+                detail,
+                tool_name,
+                preview_path,
+                self.file_link_root,
+                diff_mod.max_encoded_path_bytes,
+            )) continue;
+            if (matched_entry_id == null or record.focus_seq < matched_focus_seq) {
+                matched_entry_id = record.entry_id;
+                matched_focus_seq = record.focus_seq;
+            }
+        }
+        return matched_entry_id;
+    }
+
     pub fn focusedToolActivityKind(
         self: *const TranscriptRuntime,
     ) ?types.ToolActivityKind {
@@ -7772,27 +7818,59 @@ pub const TranscriptRuntime = struct {
         return lifecycleStartLine(alloc, name, mcp_tool);
     }
 
+    fn hasVisibleAssistantEntryAfter(self: *const TranscriptRuntime, entry_id: u32) bool {
+        const entries = self.notebook.entries.items;
+        var saw_visible_assistant = false;
+        var index = entries.len;
+        while (index > 0) {
+            index -= 1;
+            const entry = entries[index];
+            if (entry.id() == entry_id) return saw_visible_assistant;
+            switch (entry) {
+                .user_turn => return false,
+                .raw_bytes => |raw| if (raw.class == .turn_summary or raw.class == .turn_cancellation) return false,
+                .assistant_turn => |turn| if (!turn.inline_hidden) {
+                    saw_visible_assistant = true;
+                },
+                .assistant_table, .assistant_code_block, .assistant_thematic_rule => {
+                    saw_visible_assistant = true;
+                },
+                else => {},
+            }
+        }
+        return false;
+    }
+
     fn replacePinnedLifecycleStatus(
         self: *TranscriptRuntime,
         alloc: Allocator,
         entry_id: u32,
         line: []const u8,
         place_after_current_transcript: bool,
+        place_after_streamed_prose: bool,
     ) !bool {
-        return if (place_after_current_transcript)
-            transcript_store.replacePinnedToolStatusAtEndAtomic(
-                self,
-                alloc,
-                entry_id,
-                line,
-            )
-        else
-            transcript_store.replacePinnedToolStatusAtomic(
+        if (place_after_current_transcript) {
+            return transcript_store.replacePinnedToolStatusAtEndAtomic(
                 self,
                 alloc,
                 entry_id,
                 line,
             );
+        }
+        if (place_after_streamed_prose) {
+            return transcript_store.replacePinnedToolStatusAfterProseAtomic(
+                self,
+                alloc,
+                entry_id,
+                line,
+            );
+        }
+        return transcript_store.replacePinnedToolStatusAtomic(
+            self,
+            alloc,
+            entry_id,
+            line,
+        );
     }
 
     fn applyProvisionalLifecycle(
@@ -7834,6 +7912,7 @@ pub const TranscriptRuntime = struct {
                 alloc,
                 record.entry_id,
                 line,
+                false,
                 false,
             )) return error.MissingLifecycleTranscriptEntry;
             activity_runtime.replaceToolName(alloc, record, owned_name);
@@ -7943,6 +8022,7 @@ pub const TranscriptRuntime = struct {
                         alias_record.entry_id,
                         line,
                         place_after_current_transcript,
+                        alias_record.phase == .provisional and self.hasVisibleAssistantEntryAfter(alias_record.entry_id),
                     )) return error.MissingLifecycleTranscriptEntry;
                 }
                 self.notebook.lifecycle_state.rekeyOwned(
@@ -7989,6 +8069,7 @@ pub const TranscriptRuntime = struct {
                 record.entry_id,
                 line,
                 place_after_current_transcript,
+                record.phase == .provisional and self.hasVisibleAssistantEntryAfter(record.entry_id),
             )) return error.MissingLifecycleTranscriptEntry;
             const first_authoritative = self.notebook.lifecycle_state.promoteOwned(
                 alloc,
@@ -8061,6 +8142,7 @@ pub const TranscriptRuntime = struct {
             alloc,
             record.entry_id,
             line,
+            false,
             false,
         )) return error.MissingLifecycleTranscriptEntry;
         return null;
@@ -9908,6 +9990,13 @@ pub const TranscriptRuntime = struct {
     /// Copies `answers`; the caller keeps its own.
     pub fn appendQuestionAnswers(self: *TranscriptRuntime, alloc: Allocator, answers: []const types.QuestionAnswer) !u32 {
         return transcript_store.appendQuestionAnswers(self, alloc, answers);
+    }
+
+    /// Marks open provisional `ask_user_question` rows as superseded once the
+    /// interactive question prompt opens on screen, so `● Pending question`
+    /// clears when the prompt takes over instead of displacing rows above it.
+    pub fn supersedePendingAskStatuses(self: *TranscriptRuntime) void {
+        transcript_store.supersedePendingAskStatuses(self);
     }
 
     /// Walk `entries` and return a pointer to the segments of the
@@ -15795,6 +15884,49 @@ pub const TranscriptRuntime = struct {
             error.InputPending => unreachable,
             else => |other| return other,
         };
+    }
+
+    /// Cached compact transcript source with one pending tool entry omitted
+    /// from its tool group projection, so repeated file-approval repaints
+    /// (choice movement, wheel scroll) reuse the shared source in O(1) without
+    /// mutating the normal screen's memo or cache slot.
+    pub fn cachedTranscriptSourceOmittingEntry(
+        self: *TranscriptRuntime,
+        alloc: Allocator,
+        omitted_entry_id: u32,
+    ) !TranscriptPreparationSource {
+        _ = try transcript_store.settleTranscriptPublication(self, alloc, null);
+        const tail_shown = self.assistant_tail.items.len > 0;
+        if (!tail_shown) {
+            if (self.notebook.compact_transcript_source_cache.findWithOmitted(
+                self.notebook.full_transcript_content_revision,
+                self.layout.cols,
+                self.has_committed_frame,
+                omitted_entry_id,
+            )) |source| {
+                source.preview.cursor_row = self.cursor_row;
+                source.preview.cursor_col = self.cursor_col;
+                source.preview.replaceable_row = self.replaceable_row;
+                source.replaceable_row = self.replaceable_row;
+                return source.clone(alloc);
+            }
+        }
+        var source = try source_preparation.prepareTranscriptSourceOmittingToolGroupEntry(
+            self,
+            alloc,
+            omitted_entry_id,
+        );
+        errdefer source.deinit(alloc);
+        try source.ensureLineIndex(alloc);
+        if (tail_shown) return source;
+        const cached = self.notebook.compact_transcript_source_cache.insert(alloc, .{
+            .source = source,
+            .content_revision = self.notebook.full_transcript_content_revision,
+            .cols = self.layout.cols,
+            .has_committed_frame = self.has_committed_frame,
+            .omitted_entry_id = omitted_entry_id,
+        });
+        return cached.clone(alloc);
     }
 
     pub fn cachedTranscriptSourceInterruptible(

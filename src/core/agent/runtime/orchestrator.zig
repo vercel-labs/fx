@@ -16148,7 +16148,19 @@ fn processQueuedPromptLoop(
         const step_has_content = !terminal_provider_completion and completion.content != null and completion.content.?.len > 0;
         empty_reply_nudged = false;
         if (step_has_content) {
-            try endReply(deps);
+            // `onStreamToolStart` already closed pre-tool prose with "\n" and
+            // `.answer_break` before showing the early pending tool row. Do not
+            // emit another "\n" after that tool row when no text followed it,
+            // or the transcript opens an empty reply before command output.
+            if (deps.pending_tool_headers and
+                stream_ctx.provisional_statuses.hasAnyShown() and
+                stream_ctx.saw_visible_text and
+                !stream_ctx.saw_visible_text_after_tool_start)
+            {
+                try deps.push_text(deps.ctx, .answer_break);
+            } else {
+                try endReply(deps);
+            }
             silent_tool_steps = 0;
         } else {
             silent_tool_steps += 1;

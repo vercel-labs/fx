@@ -313,11 +313,13 @@ pub const AgentRuntimeDeps = struct {
     flush_assistant_stream_per_content_chunk: bool = false,
     render_assistant_text: bool = true,
     /// Whether synthesized early tool-request notices (without a separate wire
-    /// start event) enter the live provisional lifecycle. `fx ask` sets this
-    /// false so its non-interactive stdout, stderr, redaction, and terminal
-    /// prose-break contracts stay on authoritative lifecycle events while
-    /// preserving prior streamed `tool-input-start` receipts.
-    early_tool_request_notices: bool = true,
+    /// start event, such as standalone AI Gateway `tool-call` or Chat
+    /// Completions tool deltas) enter the live provisional lifecycle. Only
+    /// interactive TUI hosts enable this alongside `pending_tool_headers`;
+    /// non-TUI hosts (`fx ask`, ACP, libfx) keep it false while preserving
+    /// genuine wire start events (`tool-input-start`, Responses, Anthropic,
+    /// Gemini).
+    early_tool_request_notices: bool = false,
     cooperative_transport_pulse: ?agent_stream_provider.CooperativePulse = null,
     tool_registry: tool_dispatch.Registry = .{},
     context_registry: ?context_contract.Registry = null,

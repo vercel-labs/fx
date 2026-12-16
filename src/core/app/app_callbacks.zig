@@ -547,6 +547,7 @@ pub fn Bindings(comptime App: type) type {
                 .push_event = agentPushEvent,
                 .push_text = agentPushText,
                 .push_tool_lifecycle = agentPushToolLifecycle,
+                .early_tool_request_notices = true,
                 .pending_tool_headers = true,
                 .push_diff_block = agentPushDiffBlock,
                 .push_system_notice = agentPushSystemNotice,
@@ -3011,6 +3012,8 @@ test "a long TUI reply queues about one text event per model chunk, not one per 
     defer app.deinit();
     const agent = (&app).agent();
     const deps = Bindings(FakeApp).agentRuntimeDeps(&app, agent);
+    try std.testing.expect(deps.early_tool_request_notices);
+    try std.testing.expect(deps.pending_tool_headers);
     var stream_ctx = assistant_stream.StreamChunkContext{
         .hooks = &deps,
         .semantic_presentation = Bindings(FakeApp).semanticPresentationSink(agent),

@@ -10550,6 +10550,8 @@ test "ACP registry callbacks preserve snapshot bytes before transient context" {
     try std.testing.expectEqualStrings("", ctx.modelVisibleProjectContext());
     try std.testing.expect(!(try ctx.toolContext(arena)).context_enabled);
     try std.testing.expect(!agentRuntimeDeps(&ctx).context_enabled);
+    try std.testing.expect(!agentRuntimeDeps(&ctx).early_tool_request_notices);
+    try std.testing.expect(!agentRuntimeDeps(&ctx).pending_tool_headers);
 }
 
 test "a prompt's own context follows the session's permission mode, and a captured mode wins" {

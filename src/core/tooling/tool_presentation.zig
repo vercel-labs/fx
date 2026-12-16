@@ -226,22 +226,6 @@ pub fn subagentStreamedAction(json: []const u8) ?[]const u8 {
     return streamedStringField(json, "action", 1, 2);
 }
 
-/// The `command` a `shell` or `run_command` call names, read from its
-/// arguments while they still stream in: top-level or inside `request`. Null
-/// until that value is a complete string with no escapes. The result is a
-/// slice of `json`.
-pub fn shellStreamedCommand(json: []const u8) ?[]const u8 {
-    return streamedStringField(json, "command", 1, 2);
-}
-
-/// The `command` a `shell` or `run_command` call names in parsed JSON
-/// arguments: top-level or inside `request`. Returns null for non-run actions
-/// or calls without a non-empty string `command` (never falls back to
-/// `action`).
-pub fn parsedShellCommand(args: std.json.ObjectMap) ?[]const u8 {
-    return parsedFieldInObjectOrRequest(args, "command");
-}
-
 /// The `agent` a `subagent` call names in parsed JSON arguments: top-level or
 /// inside `request`.
 pub fn parsedSubagentAgent(args: std.json.ObjectMap) ?[]const u8 {
@@ -262,12 +246,6 @@ fn parsedFieldInObjectOrRequest(args: std.json.ObjectMap, key: []const u8) ?[]co
         }
     }
     return null;
-}
-
-/// The `command` a toolbox run of `shell` names inside its `arguments` object
-/// while the JSON still streams in. Null until complete with no escapes.
-pub fn streamedRunCommand(json: []const u8) ?[]const u8 {
-    return streamedStringFieldIn(json, "arguments", "command", 2, 3);
 }
 
 /// Pending verb shown for a local tool request before execution starts

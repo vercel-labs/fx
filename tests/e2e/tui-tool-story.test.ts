@@ -4183,10 +4183,11 @@ test.skipIf(!tmuxAvailable())(
       (pane) =>
         pane.includes("● 2 pending tool calls") &&
         pane.includes("├ Pending read a.md") &&
-        pane.includes("└ Pending command printf MIXED_OK"),
+        pane.includes("└ Pending command printf"),
       TIMEOUT,
     );
     expect(held).not.toContain(unknownToolName);
+    expect(held).not.toContain("MIXED_OK");
     expect(held).not.toContain("Read a.md");
     expect(held).not.toContain("Ran printf MIXED_OK");
 
@@ -4200,6 +4201,122 @@ test.skipIf(!tmuxAvailable())(
       "└ Ran printf MIXED_OK",
     ]);
     expect(donePane.some((line) => line.includes("Pending"))).toBe(false);
+  },
+  TIMEOUT * 2,
+);
+
+test.skipIf(!tmuxAvailable())(
+  "held pending command streams only safe program summaries and never exposes raw arguments or secrets in any compact frame",
+  async () => {
+    const encoder = new TextEncoder();
+    const finalText = "PENDING_SUMMARY_SAFE_DONE.";
+    const secret = "sk-test-9876543210fedcba987654";
+    const fullCommand = `API_KEY=${secret} cd ~/.fx/sessions/v2; grep -l -i "Chief Of Staff" */log.jsonl 2>/dev/null | head; `;
+    let sendEvent: ((event: object) => void) | null = null;
+    let closeStream: (() => void) | null = null;
+    let timer: ReturnType<typeof setInterval> | undefined;
+    let opened!: () => void;
+    const streamReady = new Promise<void>((resolve) => {
+      opened = resolve;
+    });
+
+    const root = createStoryRoot();
+    roots.push(root);
+    const tape = join(root.root, "pending-command.tape");
+
+    const gateway = startFakeGateway([
+      () =>
+        new Response(
+          new ReadableStream<Uint8Array>({
+            start(controller) {
+              const send = (event: object) =>
+                controller.enqueue(encoder.encode(`data: ${JSON.stringify(event)}\n\n`));
+              sendEvent = send;
+              closeStream = () => {
+                clearInterval(timer);
+                controller.enqueue(encoder.encode("data: [DONE]\n\n"));
+                controller.close();
+              };
+              send({ type: "tool-input-start", id: "cmd_safe_1", toolName: "shell" });
+              send({
+                type: "tool-input-delta",
+                id: "cmd_safe_1",
+                delta: `{"action":"run","command":"API_KEY=${secret} cd ~/.fx/sessions/v2; grep -l -i \\"Chief`,
+              });
+              timer = setInterval(() => controller.enqueue(encoder.encode(": hold\n\n")), 50);
+              opened();
+            },
+            cancel() {
+              clearInterval(timer);
+            },
+          }),
+          { headers: { "content-type": "text/event-stream" } },
+        ),
+      fakeGatewayFinalText(finalText),
+    ]);
+    gateways.push(gateway);
+
+    const session = await TmuxSession.create({
+      cwd: root.workspace,
+      env: { ...storyEnv(root, gateway), FX_PERMISSION_MODE: "full-access", FX_RECORD: tape },
+      width: 120,
+      height: 40,
+    });
+    sessions.push(session);
+    await session.waitForComposer(TIMEOUT);
+    await session.sendText("Check sessions safely.");
+    await streamReady;
+
+    // While partial JSON is held before finish, the pending row shows only bare Pending command.
+    const partialHeld = await session.waitForPane(
+      (pane) => pane.includes("● Pending command"),
+      TIMEOUT,
+    );
+    expect(partialHeld).not.toContain("Chief");
+    expect(partialHeld).not.toContain(secret);
+    expect(partialHeld).not.toContain("API_KEY");
+    expect(partialHeld).not.toContain(".fx/sessions");
+
+    // Delivering the full tool-call before finish keeps only the safe program summary.
+    sendEvent!({
+      type: "tool-input-delta",
+      id: "cmd_safe_1",
+      delta: ` Of Staff\\" */log.jsonl 2>/dev/null | head; ","yield_time_ms":5000}`,
+    });
+    sendEvent!({ type: "tool-input-end", id: "cmd_safe_1" });
+    sendEvent!({
+      type: "tool-call",
+      toolCallId: "cmd_safe_1",
+      toolName: "shell",
+      input: { action: "run", command: fullCommand, yield_time_ms: 5000 },
+    });
+    const completeHeld = await session.waitForPane(
+      (pane) => pane.includes("● Pending command grep"),
+      TIMEOUT,
+    );
+    expect(completeHeld).not.toContain("Chief Of Staff");
+    expect(completeHeld).not.toContain(secret);
+    expect(completeHeld).not.toContain(".fx/sessions");
+
+    sendEvent!({ type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } });
+    closeStream!();
+    const donePane = await session.waitForReplyAndTurnEnd(finalText, TIMEOUT);
+    expect(donePane).toContain("● Ran grep");
+
+    await session.sendText("/quit");
+    await session.waitForSessionEnd(TIMEOUT);
+
+    const replay = await runFx(["replay", tape, "--frames"], { cwd: root.workspace, env: { HOME: root.home } });
+    expect(replay.code).toBe(0);
+    const frameRows = replay.stdout
+      .split("\n")
+      .map((line) => line.replace(/^\|/, "").replace(/\|$/, "").trimEnd())
+      .filter((line) => /^(●|├|└) /.test(line));
+    expect(frameRows.some((row) => row.includes("Pending command grep"))).toBe(true);
+    expect(frameRows.filter((row) => row.includes("Chief Of Staff"))).toEqual([]);
+    expect(frameRows.filter((row) => row.includes("Chief"))).toEqual([]);
+    expect(frameRows.filter((row) => row.includes(secret))).toEqual([]);
+    expect(frameRows.filter((row) => row.includes(".fx/sessions"))).toEqual([]);
   },
   TIMEOUT * 2,
 );
