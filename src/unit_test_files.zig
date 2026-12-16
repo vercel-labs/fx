@@ -119,6 +119,7 @@ test {
     _ = @import("core/app/app_host_config_runtime.zig");
     _ = @import("core/app/app_input_runtime.zig");
     _ = @import("core/app/app_instances_runtime.zig");
+    _ = @import("core/app/app_intercom_runtime.zig");
     _ = @import("core/app/app_lifecycle.zig");
     _ = @import("core/app/app_mcp_reload_job.zig");
     _ = @import("core/app/app_mcp_runtime.zig");
@@ -367,6 +368,7 @@ test {
     _ = @import("core/intercom/availability.zig");
     _ = @import("core/intercom/contact.zig");
     _ = @import("core/intercom/contacts.zig");
+    _ = @import("core/intercom/intercom.zig");
     _ = @import("core/live_steering/live_steering.zig");
     _ = @import("core/mcp/access_policy.zig");
     _ = @import("core/mcp/atomic_value.zig");
