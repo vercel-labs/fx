@@ -2231,13 +2231,16 @@ pub fn Runtime(comptime App: type) type {
             if (comptime @hasDecl(@TypeOf(app.input_runtime), "dropQueryMenuDraft")) app.input_runtime.dropQueryMenuDraft(app.alloc);
             // The terminal's input belongs to the terminal, not the session:
             // what waits in it, such as the start of a paste's marker, goes
-            // on in the session that follows.
+            // on in the session that follows. An Esc read while the old
+            // session's turn ran was against that turn, which is gone.
+            app.terminal_input_runtime.forgetPendingEscapeCancel();
             app_permission_runtime.Runtime(App).clearSessionGrants(app, agent);
             app.clearPendingImages(agent);
             agent.change_tracker.clear(std.heap.c_allocator);
             // The next session's trace counts only its own work; another
             // instance's records and totals stay.
             closeTraceChat(agent);
+            if (comptime agents.hasAgentField(App, "trace_restored")) agent.trace_restored = null;
             _ = background_policy;
             agent.context_snapshot.deinit(app.alloc);
             // The closed session's close keeps the cancel (`Session.close`),
@@ -4134,6 +4137,11 @@ pub fn Runtime(comptime App: type) type {
         /// (`resumeModel`); the session keeps saving no model.
         fn restoreResumedAgentState(app: *App, agent: *AppAgent, state: session_codec.DurableSessionState, resume_model: ?[]const u8) !void {
             noteConversationChoice(app);
+            // The trace's records begin in this process, so it says what the
+            // session held before them.
+            if (comptime agents.hasAgentField(App, "trace_restored")) {
+                agent.trace_restored = .{ .turns = state.history.len, .saved_at_ms = state.updated_at_ms };
+            }
             if (comptime agents.hasAgentField(App, "next_image_id")) {
                 agent.next_image_id = try nextImageIdForResume(app.alloc, state.history);
             }

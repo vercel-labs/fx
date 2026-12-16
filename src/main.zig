@@ -148,6 +148,7 @@ const app_hook_job_runtime = @import("core/app/app_hook_job_runtime.zig");
 const app_trace_job_runtime = @import("core/app/app_trace_job_runtime.zig");
 const app_host_calls = @import("core/app/app_host_calls.zig");
 const app_composer_clipboard = @import("core/app/composer_clipboard.zig");
+const app_skills_install_job_runtime = @import("core/app/app_skills_install_job_runtime.zig");
 const status_note = @import("core/output/status_note.zig");
 const app_folder_trust_runtime = @import("core/app/app_folder_trust_runtime.zig");
 const app_hook_gate_runtime = @import("core/app/app_hook_gate_runtime.zig");
@@ -903,6 +904,9 @@ const App = struct {
     /// The copy of the composer's selection, for Cmd+C and Cmd+X, off the
     /// input loop (composer_clipboard.zig).
     composer_clipboard: app_composer_clipboard.State = .{},
+    /// The `/skills install` jobs: their clone and copy run off the terminal's thread
+    /// (app_skills_install_job_runtime.zig).
+    skills_install_job: app_skills_install_job_runtime.State = .{},
     /// The short note the footer's status line shows for a few seconds (`showStatusNote`).
     status_note: status_note.Note = .{},
     /// A setting change waiting for its ConfigChange hooks (app_hook_gate_runtime.zig).
@@ -1694,6 +1698,11 @@ const App = struct {
         // A copy of the composer's selection that ended is freed; one still
         // running is left, and its child stops with every other below.
         self.composer_clipboard.leaveForExit(handover_ms);
+        // A `/skills install` gets until the handover too, then is left: its
+        // clone stops with every other child below, and the close latch holds
+        // its copy.
+        shutdown_trace.begin("skills_install_wait");
+        self.skills_install_job.leaveForExit(handover_ms);
         // No turn runs now, so only a handed-off finalize left past the
         // handover can read the named theme, which keeps it; otherwise the
         // resume line the exit prints next takes fx's own dim style.
@@ -1864,6 +1873,8 @@ const App = struct {
         // which leaves a call still running at the handover.
         self.host_calls.deinit();
         self.composer_clipboard.deinit();
+        shutdown_trace.begin("skills_install_join");
+        self.skills_install_job.deinit();
         shutdown_trace.begin("folder_trust_stop");
         self.folder_trust.deinit();
         shutdown_trace.begin("mcp_children_terminate");
@@ -4707,6 +4718,7 @@ const App = struct {
         try app_commands.Handlers(App).collectHookVerbFacts(self);
         try app_commands.Handlers(App).collectFolderTrustFacts(self);
         try app_commands.Handlers(App).collectTraceFacts(self);
+        try app_commands.Handlers(App).collectSkillsInstallFacts(self);
         try app_commands.Handlers(App).collectFeedbackFacts(self);
         try app_commands.Handlers(App).collectCopyFacts(self);
         AuthAppRuntime.collectSignInBrowserFacts(self);
@@ -7567,18 +7579,19 @@ test "app teardown names each step that can wait when it starts" {
     defer alloc.free(trace);
 
     try expectEachStageBegins(trace, &.{
-        "stream_stop",   "background_stops", "worker_join",            "session_close",
-        "hook_job_join", "trace_job_join",   "mcp_children_terminate", "credentials_save",
+        "stream_stop",      "background_stops", "worker_join",         "session_close",
+        "hook_job_join",    "trace_job_join",   "skills_install_join", "mcp_children_terminate",
+        "credentials_save",
     });
     // Every begin, in the order the teardown runs its steps. A test app holds no terminal, so its release has
     // nothing to wait for and writes no begin; it holds no interactive session, so it writes no report.
     try expectStageBeginsInOrder(alloc, trace, &.{
-        "stream_stop",        "background_stops",        "children_stop",           "worker_join",
-        "cache_warmer_close", "finished_prompts_settle", "background_runtimes_end", "children_close",
-        "left_tasks_end",     "session_close",           "transcript_loads_stop",   "persistence_finalize",
-        "hook_job_join",      "trace_job_join",          "folder_trust_stop",       "mcp_children_terminate",
-        "mods_stop",          "file_index_join",         "hook_runtimes_stop",      "credentials_save",
-        "workspace_stop",
+        "stream_stop",            "background_stops",        "children_stop",           "worker_join",
+        "cache_warmer_close",     "finished_prompts_settle", "background_runtimes_end", "children_close",
+        "left_tasks_end",         "session_close",           "transcript_loads_stop",   "persistence_finalize",
+        "hook_job_join",          "trace_job_join",          "skills_install_join",     "folder_trust_stop",
+        "mcp_children_terminate", "mods_stop",               "file_index_join",         "hook_runtimes_stop",
+        "credentials_save",       "workspace_stop",
     });
 }
 
@@ -8250,6 +8263,51 @@ test "a session switch that comes while a bracketed paste is open drops the past
     try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
 }
 
+test "an Esc read under the old session's turn, whose timeout ends after a session switch, arms no interrupt in the idle session that follows" {
+    const alloc = std.testing.allocator;
+    var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(io_mod.getIo());
+    // An empty stdin, so the Esc's timeout is not held for bytes that wait.
+    const idle_stdin = try std.Io.Threaded.pipe2(.{ .NONBLOCK = true, .CLOEXEC = true });
+    defer for (idle_stdin) |fd| {
+        _ = std.c.close(fd);
+    };
+    var app = App{
+        .alloc = alloc,
+        .terminal = .{ .stdin_fd = idle_stdin[0] },
+        .shell = .{ .stdout_file = sink, .layout = .{
+            .rows = 24,
+            .cols = 80,
+            .content_bottom = 21,
+            .divider_top_row = 22,
+            .input_row = 23,
+            .divider_bottom_row = 24,
+            .hint_row = 22,
+        } },
+    };
+    defer app.deinit();
+    // The old session's turn runs when the Esc is read, so the Esc waits for
+    // its timeout as a press against that turn.
+    app.main_agent.stream.active = true;
+    try app.handleTerminalInputByte(0x1b);
+    try std.testing.expect(app.terminal_input_runtime.hasPendingTerminalAction());
+    app.main_agent.stream.active = false;
+    app.main_agent.session_persistence.pending_live_session_policy = .carry_forward;
+    try std.testing.expect(app.screenAgent().worker.takeSessionTransitionHold());
+    try app.terminal_input_runtime.markDeferredSessionDeliveryEpoch(alloc);
+
+    try app_session_runtime.Runtime(App).settlePendingLiveSessionTransition(&app, (&app).screenAgent());
+    _ = try app_input_runtime.Runtime(App).flushDeferredSessionInput(&app, App.input_limits, max_prompt_history);
+    app_session_runtime.Runtime(App).finishDeferredSessionInputReplay(&app, (&app).screenAgent());
+    // The Esc is still the terminal's, so its timeout ends in the new session.
+    try std.testing.expect(app.terminal_input_runtime.hasPendingTerminalAction());
+    const after_timeout_ms = io_mod.milliTimestamp() + 1_000;
+    try app_input_runtime.Runtime(App).routeQuietTerminalAction(&app, after_timeout_ms, 30, App.input_limits, max_prompt_history);
+
+    try std.testing.expect(!app.terminal_input_runtime.hasPendingTerminalAction());
+    try std.testing.expect(!app.input_runtime.gestures.escapeInterruptArmed());
+}
+
 test "stalled fresh-session handoff replays Ctrl+C after timeout" {
     const alloc = std.testing.allocator;
     var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
@@ -8815,6 +8873,7 @@ test {
     _ = @import("core/app/app_bootstrap_runtime.zig");
     _ = @import("core/app/app_hook_job_runtime.zig");
     _ = @import("core/app/app_trace_job_runtime.zig");
+    _ = @import("core/app/app_skills_install_job_runtime.zig");
     _ = @import("core/app/app_hook_gate_runtime.zig");
     _ = @import("core/app/app_callbacks.zig");
     _ = @import("core/app/app_commands.zig");

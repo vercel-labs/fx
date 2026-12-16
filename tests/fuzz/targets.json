@@ -188,6 +188,7 @@
     {"name": "secret_pieces", "module": "fx", "test": "maskSecretPieces masks every piece of a wrapped value and keeps other bytes on fuzzed rows", "iterations": 400000},
     {"name": "mask_secrets", "module": "fx", "test": "maskSecrets masks a token of every known shape planted in fuzzed text", "iterations": 200000},
     {"name": "mask_after_escape", "module": "fx", "test": "maskSecretsCutShort masks a whole or cut token right after a fuzzed terminal escape sequence", "iterations": 200000},
+    {"name": "secret_cover", "module": "fx", "test": "a secret's cover keeps the text after its quoted value wherever the scan keeps it, on fuzzed values", "iterations": 30000},
     {"name": "tool_arguments_redaction", "module": "fx", "test": "redactToolArgumentsJson keeps fuzzed arguments valid JSON", "iterations": 200000},
     {"name": "ask_tool_call_json", "module": "fx", "test": "fx ask tool call arguments and results stay bounded JSON on fuzzed bytes", "iterations": 3000},
     {"name": "flight_recorder_segment", "module": "fx", "test": "a flight recorder segment reads or is refused on fuzzed bytes, and a written segment reads back the same", "iterations": 75000},

@@ -3577,6 +3577,57 @@ describe("effect-aware command permissions", () => {
   );
 
   test.skipIf(!tmuxAvailable())(
+    "TUI trace of a resumed session says its calls begin in this process, not that the session did no work",
+    async () => {
+      const root = createIsolatedRoot();
+      installClipboardFixture(root, "#!/bin/sh\nexit 1\n");
+      writeFileSync(join(root.workspace, "note.txt"), "note\n");
+      const prompt = "Read the resumed note.";
+      const gateway = startDynamicFakeGateway(async (body) => {
+        if (!body.includes(prompt)) return finalText("title");
+        if (body.includes('"toolCallId":"resume_read"')) return finalText("FIRST_ANSWER");
+        return gatewayToolCall("read_file", { path: "note.txt" }, "resume_read");
+      });
+      gateways.push(gateway);
+      const env = gatewayEnv(root, gateway, { PATH: hostilePath(root), TMPDIR: root.root, FX_PERMISSION_MODE: "yolo" });
+      activeSession = await TmuxSession.create({ cmd: shellQuote(FX_BIN), cwd: root.workspace, env, width: 120, height: 40 });
+      await activeSession.waitForComposer(TIMEOUT);
+      await activeSession.sendText(prompt);
+      await activeSession.waitForReplyAndTurnEnd("FIRST_ANSWER", TIMEOUT);
+      const live = await runTrace(activeSession, root.root);
+      await activeSession.sendText("/quit");
+      expect(await activeSession.waitForSessionEnd(TIMEOUT)).toBe(true);
+      await activeSession.kill();
+
+      activeSession = await TmuxSession.create({ cmd: `${shellQuote(FX_BIN)} -c`, cwd: root.workspace, env, width: 120, height: 40 });
+      await activeSession.waitForComposer(TIMEOUT);
+      await activeSession.waitForText("FIRST_ANSWER", TIMEOUT);
+      const restored = await runTrace(activeSession, root.root);
+
+      // The live trace covered the whole session; the resumed one still names
+      // the same session, holds none of its calls, and says why.
+      expect(live.one("coverage")).toMatchObject({ covers: "this_process", turn_ids: "this_process" });
+      expect(live.one("coverage").restored_turns).toBeUndefined();
+      expect(live.one("network")).toMatchObject({ complete: true, restored_history: false });
+      expect(live.one("tool_calls")).toMatchObject({ retained: 1, complete: true, restored_history: false });
+      expect((restored.one("current_state") as { session_id: string }).session_id)
+        .toBe((live.one("current_state") as { session_id: string }).session_id);
+      expect(restored.one("coverage")).toMatchObject({ covers: "this_process", restored_turns: 1 });
+      expect(restored.one("coverage").restored_saved_at_ms).toEqual(expect.any(Number));
+      expect(restored.one("network")).toMatchObject({ retained: 0, complete: false, restored_history: true });
+      expect(restored.one("tool_calls")).toMatchObject({ retained: 0, complete: false, restored_history: true });
+
+      // A new session started here restores nothing.
+      await activeSession.sendText("/new");
+      await activeSession.waitForPane((pane) => !pane.includes("FIRST_ANSWER"), TIMEOUT);
+      const fresh = await runTrace(activeSession, root.root);
+      expect(fresh.one("coverage").restored_turns).toBeUndefined();
+      expect(fresh.one("network")).toMatchObject({ complete: true, restored_history: false });
+    },
+    TIMEOUT * 2,
+  );
+
+  test.skipIf(!tmuxAvailable())(
     "TUI trace counts a reply cut off with status 200 as a failed try and names the try that answered",
     async () => {
       for (const variant of ["error frame", "no finish"] as const) {
