@@ -368,12 +368,18 @@ function turnEnded(backend, sessionId, messageId) {
   deleteStoreEntry(turnEndWatchers, backend, watchers, key);
   for (const ref of refs) {
     collectedWatchers.unregister(ref);
-    try {
-      ref.deref()?.();
-    } catch {
-      // The prompt's own signal threw as its listener was removed. The
-      // worker that calls this goes on, and so do the turn's other prompts.
-    }
+    ref.deref()?.();
+  }
+}
+
+// Takes `listener` off a prompt's abort `signal`, which the caller supplied.
+function stopListening(signal, listener) {
+  try {
+    signal.removeEventListener("abort", listener);
+  } catch {
+    // The signal keeps the listener. Once its prompt is done, that listener
+    // at most sends a cancel of a turn that is over, which changes nothing,
+    // so the prompt, its worker, and the turn's other prompts go on.
   }
 }
 
@@ -3494,7 +3500,7 @@ export function createDurableAgentFactory({ harness, defaultDurability, defaultS
             let release = () => {};
             const abortion = signal === undefined ? null : new Promise((resolve) => {
               signal.addEventListener("abort", resolve, { once: true });
-              release = () => signal.removeEventListener("abort", resolve);
+              release = () => stopListening(signal, resolve);
             });
             const unlessAborted = (promise) => {
               if (abortion === null) return promise;
@@ -3545,8 +3551,9 @@ export function createDurableAgentFactory({ harness, defaultDurability, defaultS
             let unwatch = null;
             const forget = () => {
               forgotten = true;
-              signal.removeEventListener("abort", stop);
               unwatch?.();
+              unwatch = null;
+              stopListening(signal, stop);
             };
             const stop = () => {
               forget();
