@@ -1131,8 +1131,8 @@ test "xAI Grok shows none of the bytes of a token that the detail's cut splits" 
     const alloc = std.testing.allocator;
     const token = "SECRET_MARK_0123456789";
     const stars: [token.len]u8 = @splat('*');
-    // The detail keeps its first 253 bytes and marks the cut with "...".
-    const cut = types.ModelFailureDiagnostic.max_bytes - "...".len;
+    // The detail fills its limit, with "..." where it was cut.
+    const cut = types.provider_failure_detail_max_bytes - "...".len;
     for ([_]bool{ false, true }) |escaped| for ([_]usize{ 1, 9, token.len - 1 }) |before_cut| {
         const wire = try raw_answer_testing.responsesErrorQuotingAt(alloc, token, cut - before_cut - "invalid_api_key: ".len, escaped, 400);
         defer alloc.free(wire);
@@ -1152,7 +1152,7 @@ test "xAI Grok shows none of the bytes of a token that the detail's cut splits" 
         var result = try streamed;
         defer result.deinit(alloc);
         const detail = result.completed.completion.provider_failure_detail.?;
-        try std.testing.expectEqual(types.ModelFailureDiagnostic.max_bytes, detail.len);
+        try std.testing.expectEqual(types.provider_failure_detail_max_bytes, detail.len);
         try std.testing.expect(std.mem.endsWith(u8, detail, "..."));
         try std.testing.expectEqualStrings(stars[0..before_cut], detail[cut - before_cut .. cut]);
         try std.testing.expectEqual(@as(u8, ' '), detail[cut - before_cut - 1]);
@@ -1386,4 +1386,172 @@ test "eb03: ChatMessage.input_id leaves Grok request body byte-identical" {
     });
     defer alloc.free(body_with);
     try std.testing.expectEqualStrings(body_without, body_with);
+}
+
+// The Fast Talker of live steering v2 on the Grok route: its requests go to
+// the Grok subscription proxy on the active Grok session, with the Talker's
+// own model, backend header, and effort (`tests/tla/talker/TalkerConnection.tla`).
+const talker_route = @import("talker_route_testing.zig");
+const talker_module = @import("../core/talker/talker.zig");
+const model_catalog = @import("../core/gateway/model_catalog.zig");
+
+/// The Grok route on the shared Talker catalog. Free with `deinit`.
+const TalkerGrok = struct {
+    catalog: std.ArrayList(model_catalog.ModelCatalogEntry),
+
+    fn init() !TalkerGrok {
+        const result = try @import("xai_grok_models.zig").catalogFromBodies(std.testing.allocator, talker_module.fixtures.grok_catalog, null);
+        return .{ .catalog = switch (result) {
+            .catalog => |catalog| catalog,
+            .failure => return error.TestCatalogRefused,
+        } };
+    }
+
+    fn deinit(self: *TalkerGrok) void {
+        model_catalog.freeModelCatalog(std.testing.allocator, &self.catalog);
+    }
+
+    fn route(self: *const TalkerGrok) talker_route.Route {
+        return .{
+            .provider = agent_stream_provider,
+            .provider_id = .grok,
+            .endpoint_env = e2e_endpoint_env,
+            .catalog = self.catalog.items,
+            .authoritative = @import("../builtins/providers.zig").native.grok.capabilities.authoritative_model_catalog,
+            .main_model = "grok-main",
+        };
+    }
+};
+
+fn grokSignIn(token: []const u8, account: []const u8) types.CredentialLease {
+    return talker_route.signIn(.grok_subscription, token, account);
+}
+
+test "a Grok Fast Talker request keeps the session and its model's backend, sends its own effort, and never reaches AI Gateway" {
+    const alloc = std.testing.allocator;
+    var grok = try TalkerGrok.init();
+    defer grok.deinit();
+    const harness = try talker_route.Harness.start(alloc, std.testing.io, grok.route(), &.{.{ .events = talker_route.replies.status }});
+    defer harness.stop();
+
+    try harness.ask(1, "{\"grok\":{\"model\":\"grok-mini\"},\"codex\":{\"model\":\"gpt-mini\"}}", grokSignIn("grok-token-1", "acct_1"));
+    var report = harness.report(1);
+    defer report.deinit(alloc);
+    try std.testing.expectEqual(@import("../core/live_steering/live_steering.zig").Intent.status, report.outcome.reply.intent);
+    try std.testing.expectEqual(@as(?u64, 18), report.usage.output_tokens);
+
+    const request = harness.server.waitFor(1)[0];
+    try std.testing.expect(std.mem.startsWith(u8, request.head, "POST /responses "));
+    try std.testing.expectEqualStrings("Bearer grok-token-1", request.header("authorization").?);
+    try std.testing.expectEqualStrings("acct_1", request.header("x-grok-user-id").?);
+    try std.testing.expectEqualStrings(talker_route.session_id, request.header("x-grok-conv-id").?);
+    // The proxy picks the model's backend from this header.
+    try std.testing.expectEqualStrings("grok-mini", request.header("x-grok-model-override").?);
+    const body = request.body;
+    try std.testing.expect(std.mem.find(u8, body, "\"model\":\"grok-mini\"") != null);
+    try std.testing.expect(std.mem.find(u8, body, "\"reasoning\":{\"effort\":\"low\"") != null);
+    try std.testing.expect(std.mem.find(u8, body, "\"store\":false") != null);
+    try std.testing.expect(std.mem.find(u8, body, "previous_response_id") == null);
+    try std.testing.expectEqual(@as(usize, 1), talker_route.count(body, "\"role\":\"user\""));
+    try std.testing.expectEqual(@as(usize, 1), talker_route.count(body, "\"type\":\"function\""));
+    try std.testing.expect(std.mem.find(u8, body, "\"name\":\"ask_user_question\"") != null);
+    try std.testing.expect(std.mem.find(u8, body, "\"only\"") == null);
+    try std.testing.expect(std.mem.find(u8, body, "\"max_output_tokens\":1024") != null);
+    try harness.expectNoGatewayRequest();
+}
+
+test "a Grok Fast Talker sends no effort to a model without effort support, and keeps a model on another backend" {
+    const alloc = std.testing.allocator;
+    var grok = try TalkerGrok.init();
+    defer grok.deinit();
+    const status: talker_route.Reply = .{ .events = talker_route.replies.status };
+    const harness = try talker_route.Harness.start(alloc, std.testing.io, grok.route(), &.{ status, status, status, status });
+    defer harness.stop();
+    const account = grokSignIn("grok-token-1", "acct_1");
+
+    const Case = struct { settings: []const u8, model: []const u8, effort: ?[]const u8 };
+    const cases = [_]Case{
+        // The main model takes no effort: none by default, none when named.
+        .{ .settings = "{}", .model = "grok-main", .effort = null },
+        .{ .settings = "{\"grok\":{\"effort\":\"low\"}}", .model = "grok-main", .effort = null },
+        // Grok's catalog does not list every model, so this one is sent.
+        .{ .settings = "{\"grok\":{\"model\":\"grok-chat\",\"effort\":\"high\"}}", .model = "grok-chat", .effort = "\"reasoning\":{\"effort\":\"high\"" },
+        .{ .settings = "{\"grok\":{\"model\":\"grok-mini\",\"effort\":\"auto\"}}", .model = "grok-mini", .effort = null },
+    };
+    for (cases, 1..) |case, input| {
+        errdefer std.debug.print("failed case: {s}\n", .{case.settings});
+        try harness.ask(input, case.settings, account);
+        var report = harness.report(input);
+        report.deinit(alloc);
+        const request = harness.server.waitFor(input)[input - 1];
+        try std.testing.expectEqualStrings(case.model, request.header("x-grok-model-override").?);
+        if (case.effort) |effort| {
+            try std.testing.expect(std.mem.find(u8, request.body, effort) != null);
+        } else try std.testing.expect(std.mem.find(u8, request.body, "\"reasoning\"") == null);
+    }
+    try harness.expectNoGatewayRequest();
+}
+
+test "a Grok sign-in change reaches the next Fast Talker request, and the one in flight keeps its own" {
+    const alloc = std.testing.allocator;
+    var grok = try TalkerGrok.init();
+    defer grok.deinit();
+    const harness = try talker_route.Harness.start(alloc, std.testing.io, grok.route(), &.{
+        .{ .held = talker_route.replies.status },
+        .{ .events = talker_route.replies.status },
+    });
+    defer harness.stop();
+
+    try harness.ask(1, "{}", grokSignIn("grok-token-1", "acct_1"));
+    _ = harness.server.waitFor(1);
+    try harness.ask(2, "{}", grokSignIn("grok-token-2", "acct_2"));
+    var second = harness.report(2);
+    defer second.deinit(alloc);
+    harness.server.release(0);
+    var first = harness.report(1);
+    defer first.deinit(alloc);
+    try std.testing.expect(first.outcome == .reply and second.outcome == .reply);
+
+    const requests = harness.server.waitFor(2);
+    try std.testing.expectEqualStrings("Bearer grok-token-1", requests[0].header("authorization").?);
+    try std.testing.expectEqualStrings("acct_1", requests[0].header("x-grok-user-id").?);
+    try std.testing.expectEqualStrings("Bearer grok-token-2", requests[1].header("authorization").?);
+    try std.testing.expectEqualStrings("acct_2", requests[1].header("x-grok-user-id").?);
+    try harness.expectNoGatewayRequest();
+}
+
+test "a Grok Fast Talker timeout and cancel leave the main stream running" {
+    const alloc = std.testing.allocator;
+    var grok = try TalkerGrok.init();
+    defer grok.deinit();
+    const harness = try talker_route.Harness.start(alloc, std.testing.io, grok.route(), &.{
+        .{ .held = talker_route.replies.main },
+        .silent,
+        .silent,
+    });
+    defer harness.stop();
+    const account = grokSignIn("grok-token-1", "acct_1");
+    var main = try harness.startMain(account);
+    _ = harness.server.waitFor(1);
+
+    harness.attempts.timeout_ms = 300;
+    try harness.ask(1, "{}", account);
+    var timed_out = harness.report(1);
+    defer timed_out.deinit(alloc);
+    try std.testing.expectEqual(talker_module.Outcome{ .failed = .timeout }, timed_out.outcome);
+
+    try harness.ask(2, "{}", account);
+    _ = harness.server.waitFor(3);
+    harness.attempts.cancel(2);
+    var cancelled = harness.report(2);
+    defer cancelled.deinit(alloc);
+    try std.testing.expectEqual(talker_module.Outcome.cancelled, cancelled.outcome);
+    try std.testing.expectEqual(null, cancelled.event(0));
+
+    harness.server.release(0);
+    const text = try main.finish(std.testing.io);
+    defer alloc.free(text);
+    try std.testing.expectEqualStrings("The database tests passed.", text);
+    try std.testing.expect(std.mem.find(u8, harness.server.waitFor(3)[0].body, "\"reasoning\":{\"effort\":\"high\"") != null);
+    try harness.expectNoGatewayRequest();
 }

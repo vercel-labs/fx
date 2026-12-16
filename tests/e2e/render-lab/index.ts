@@ -291,7 +291,7 @@ async function runSameShellRelaunch(outRoot: string, runNumber: number): Promise
         `SHELL_A_BEFORE_FIRST_${runId}`,
         `SHELL_A_BETWEEN_LAUNCHES_${runId}`,
       ],
-      submitted: ["permission_mode", "* version:", "/help"],
+      submitted: ["permission_mode", "» version:", "/help"],
     },
     frames: [],
     failures: [],
@@ -328,7 +328,7 @@ async function runSameShellRelaunch(outRoot: string, runNumber: number): Promise
     );
 
     await launchFx(context, session, "first");
-    await submitSlashCommand(context, session, "/allowlist", "* allowlist: effective", "first-notice-visible");
+    await submitSlashCommand(context, session, "/allowlist", "» allowlist: effective", "first-notice-visible");
     await quitFx(context, session, "first");
 
     await runShellCommand(
@@ -347,7 +347,7 @@ async function runSameShellRelaunch(outRoot: string, runNumber: number): Promise
     );
 
     await launchFx(context, session, "second");
-    await submitSlashCommand(context, session, "/version", "* version:", "second-version-visible");
+    await submitSlashCommand(context, session, "/version", "» version:", "second-version-visible");
     await resize(context, session, 72, 24, "second-resize-narrow");
     await resize(context, session, 132, 42, "second-resize-wide");
     await resize(context, session, 120, 40, "second-resize-restored");
@@ -1761,6 +1761,26 @@ function startLocalGatewayFixture(expectedPromptTail: string): LocalGatewayFixtu
   };
 }
 
+/// The reply after the command: its first line comes at once, so the
+/// command's group closes and its row reads as ran, and its end waits for
+/// `gate`, so the turn stays live until the scenario lets it finish.
+function heldCompletionResponse(gate: Promise<void>): Response {
+  const encoder = new TextEncoder();
+  const event = (value: object) => encoder.encode(`data: ${JSON.stringify(value)}\n\n`);
+  return new Response(new ReadableStream<Uint8Array>({
+    async start(controller) {
+      controller.enqueue(event({ type: "text-delta", id: "render-lab", delta: `${LOCAL_GATEWAY_COMPLETION}\n` }));
+      // Comments keep the held stream alive past the server's idle timeout.
+      const keepAlive = setInterval(() => controller.enqueue(encoder.encode(": hold\n\n")), 1_000);
+      await gate;
+      clearInterval(keepAlive);
+      controller.enqueue(event({ type: "finish", finishReason: { unified: "stop", raw: "stop" }, usage: { inputTokens: { total: 1 }, outputTokens: { total: 1 } } }));
+      controller.enqueue(encoder.encode("data: [DONE]\n\n"));
+      controller.close();
+    },
+  }), { headers: { "content-type": "text/event-stream" } });
+}
+
 function startActiveToolGatewayFixture(): LocalGatewayFixture {
   const requests: string[] = [];
   let chatRequestCount = 0;
@@ -1791,7 +1811,7 @@ function startActiveToolGatewayFixture(): LocalGatewayFixture {
         }
         requests.push(`${request.method} ${url.pathname}`);
         chatRequestCount += 1;
-        if (chatRequestCount === 2) await responseGate;
+        if (chatRequestCount === 2) return heldCompletionResponse(responseGate);
         const sse = chatRequestCount === 1
           ? [
               `data: ${JSON.stringify({ type: "tool-input-start", id: "active_tool_1", toolName: "shell" })}`,

@@ -2127,11 +2127,17 @@ describe("ACP session pair rule, row by row against fx ask", () => {
           const identity = createHash("sha256").update(`api_key\0${apiKey}\0`).digest("hex").slice(0, 32);
           writeFileSync(join(root.home, ".fx", "token-pass.json"), JSON.stringify({ teams: { [identity]: "has_pass" } }));
         }
-        const env = { ...fakeGatewayEnv(root, gateway), FX_MODEL: undefined, ...testCase.env };
+        const tracePath = join(root.root, "trace.log");
+        const env = { ...fakeGatewayEnv(root, gateway), FX_MODEL: undefined, ...testCase.env, ...(testCase.saved ? { FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "credits" } : {}) };
         const acp = await AcpClient.create({ cwd: root.workspace, env });
         try {
           const initialized = await acp.request("initialize", { protocolVersion: 1, clientCapabilities: {} }) as any;
           if (initialized.error) throw new Error(JSON.stringify(initialized));
+          // A saved answer starts a new session at once, without waiting for
+          // the credits check (`requestWaitMs` in token_pass_check.zig). The
+          // session must start after the check replaced the saved answer, so
+          // wait for the check to finish first.
+          if (testCase.saved) await waitForCondition("the credits check to finish", () => existsSync(tracePath) && readFileSync(tracePath, "utf8").includes("lookup finished"));
           const created = await acp.request("session/new", { cwd: root.workspace, mcpServers: [] }) as any;
           if (created.error) throw new Error(JSON.stringify(created));
           const option = (options: any[], id: string) => options.find((value: any) => value.id === id)?.currentValue;
@@ -3448,10 +3454,11 @@ function acpConversation(body: string): string {
   return JSON.stringify(first < 0 ? [] : prompt.slice(first));
 }
 
-// What an attached file's folder brings: the folder's rules, as a block or
-// as the reminder a later attachment from the same folder gets (D93).
+// What an attached file's folder brings: the folder's rules with fx's note
+// after them, as a block or as the reminder a later attachment from the same
+// folder gets (D93).
 function acpRulesBlock(folder: string, rules: string): string {
-  return `<scoped-rules from="${folder}/AGENTS.md" scope="${folder}">\n${rules}\n</scoped-rules>`;
+  return `<scoped-rules from="${folder}/AGENTS.md" scope="${folder}">\n${rules}\n</scoped-rules>\n${REPOSITORY_RULES_NOTE}`;
 }
 
 function acpRulesReminder(folder: string): string {
@@ -3564,7 +3571,7 @@ function noticeWrongLanguageReply() {
   ]);
 }
 
-const PROVIDER_ERROR_TEXT = "invalid_request_error: ACP_TURN_ENDING_PROVIDER_ERROR";
+const PROVIDER_ERROR_TEXT = `The provider refused the request to ${FAKE_GATEWAY_MODEL}.\n└ invalid_request_error: ACP_TURN_ENDING_PROVIDER_ERROR`;
 const LANGUAGE_FAILURE_TEXT =
   "The model answered in a different language.\n└ Retry, or name the language in your message.";
 
@@ -21755,6 +21762,40 @@ describe("acp: model-independent", () => {
         // The update that brings the grant ends with fx's own line.
         const update = secondText.slice(secondText.indexOf(laterRepoGrant));
         expect(update).toContain(REPOSITORY_RULES_NOTE);
+        expect(client.stderr).toBe("");
+      } finally {
+        await client?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "session/prompt carries the person's own AGENTS.md edited mid-session as a global-rules update without fx's repository note",
+    async () => {
+      const root = createIsolatedRoot("fx-acp-profile-update-");
+      const homePath = join(root.home, ".fx", "AGENTS.md");
+      const homeRules = ["# Rules", "Use tabs.", "Test first.", "Keep functions small.", "Name things for what they are."];
+      const laterHomeGrant = "ACP_LATER_HOME_GRANT: commit when the tests pass.";
+      writeFileSync(homePath, `${homeRules.join("\n")}\n`);
+      const gateway = startFakeGateway([finalText("first profile turn complete"), finalText("second profile turn complete")]);
+      try {
+        client = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
+        await startAutoSession(client);
+        await runPrompt(client, "Fix the typo in notes.txt.", TIMEOUT);
+        writeFileSync(homePath, `${[...homeRules, laterHomeGrant].join("\n")}\n`);
+        const second = await runPrompt(client, "Fix the next typo.", TIMEOUT);
+
+        expect(second.promptResult.result.stopReason).toBe("end_turn");
+        expect(gateway.requests).toHaveLength(2);
+        const conversation = acpConversation(gateway.requests[1]!.body);
+        const update = conversation.slice(conversation.lastIndexOf("<global-rules-update from="));
+        expect(update).toContain(`+${laterHomeGrant}`);
+        expect(update).toContain("</global-rules-update>");
+        expect(conversation).not.toContain("<project-rules-update");
+        expect(conversation).not.toContain(REPOSITORY_RULES_NOTE);
         expect(client.stderr).toBe("");
       } finally {
         await client?.close();

@@ -2,8 +2,8 @@ const std = @import("std");
 const fmt_rt = @import("../../core/shared/fmt_rt.zig");
 const testing_allocator = @import("../../core/shared/testing_allocator.zig");
 const text_utils = @import("../../core/shared/text_utils.zig");
-const model_context_encoding = @import("../../core/shared/model_context_encoding.zig");
 const tool_dispatch = @import("../../core/tooling/tool_dispatch.zig");
+const web_fields = @import("web_fields.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -30,18 +30,16 @@ pub fn decode(ctx: tool_dispatch.DispatchContext, args_json: []const u8) tool_di
     if (parsed.value != .object) {
         return .{ .failure = try ctx.allocator.dupe(u8, "web_search arguments must be an object") };
     }
-    if (unknownField(parsed.value.object)) |field| {
-        const failure = try tool_dispatch.failureWithScalar(ctx, "web_search field \"{f}\" is not supported", .{model_context_encoding.scalar(field)});
-        return .{ .failure = failure.failure };
-    }
-
-    const query_value = parsed.value.object.get("query") orelse {
-        return .{ .failure = try ctx.allocator.dupe(u8, "web_search field \"query\" is required") };
+    const query = switch (try web_fields.check(ctx, .{
+        .tool = "web_search",
+        .names = &.{ "query", "allowed_domains", "blocked_domains" },
+        .required = "query",
+        .refused_word = "supported",
+    }, parsed.value.object)) {
+        .required => |text| text,
+        .failure => |failure| return .{ .failure = failure },
     };
-    if (query_value != .string) {
-        return .{ .failure = try ctx.allocator.dupe(u8, "web_search field \"query\" must be a string") };
-    }
-    const query_len = std.unicode.utf8CountCodepoints(query_value.string) catch {
+    const query_len = std.unicode.utf8CountCodepoints(query) catch {
         return .{ .failure = try ctx.allocator.dupe(u8, "web_search field \"query\" must be valid UTF-8") };
     };
     if (query_len < 2) {
@@ -51,7 +49,7 @@ pub fn decode(ctx: tool_dispatch.DispatchContext, args_json: []const u8) tool_di
     var owned = DecodeOwned{ .alloc = ctx.allocator };
     defer owned.deinit();
 
-    owned.query = try ctx.allocator.dupe(u8, query_value.string);
+    owned.query = try ctx.allocator.dupe(u8, query);
 
     const allowed_decoded = try decodeOptionalStrings(ctx, parsed.value.object, "allowed_domains");
     owned.allowed_domains = switch (allowed_decoded) {
@@ -161,17 +159,6 @@ fn decodeOptionalStrings(ctx: tool_dispatch.DispatchContext, object: std.json.Ob
     return .{ .strings = strings };
 }
 
-fn unknownField(object: std.json.ObjectMap) ?[]const u8 {
-    var fields = object.iterator();
-    while (fields.next()) |entry| {
-        if (std.mem.eql(u8, entry.key_ptr.*, "query")) continue;
-        if (std.mem.eql(u8, entry.key_ptr.*, "allowed_domains")) continue;
-        if (std.mem.eql(u8, entry.key_ptr.*, "blocked_domains")) continue;
-        return entry.key_ptr.*;
-    }
-    return null;
-}
-
 fn hasValues(strings: ?[][]u8) bool {
     return if (strings) |values| values.len > 0 else false;
 }
@@ -221,6 +208,21 @@ test "web_search decode rejects invalid argument shapes" {
     try expectDecodeFailure(
         "{\"query\":\"zig\",\"blocked_domains\":[\"example.com\",1]}",
         "web_search field \"blocked_domains\" item 1 must be a string",
+    );
+}
+
+test "FXC-4866: web_search names every field it does not take and a wrong query in one refusal" {
+    try expectDecodeFailure(
+        "{\"q\":\"zig\",\"limit\":3}",
+        "web_search fields \"q\", \"limit\" are not supported; field \"query\" is required",
+    );
+    try expectDecodeFailure(
+        "{\"query\":[\"zig\"],\"site\":\"ziglang.org\"}",
+        "web_search field \"site\" is not supported; field \"query\" must be a string",
+    );
+    try expectDecodeFailure(
+        "{\"query\":\"zig\",\"a\":1,\"b\":1,\"c\":1,\"d\":1,\"e\":1,\"f\":1,\"g\":1,\"h\":1,\"i\":1}",
+        "web_search fields \"a\", \"b\", \"c\", \"d\", \"e\", \"f\", \"g\", \"h\", and 1 more are not supported",
     );
 }
 

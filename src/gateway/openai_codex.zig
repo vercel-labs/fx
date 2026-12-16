@@ -977,14 +977,14 @@ test "OpenAI Codex shows none of the bytes of a token that the detail's cut spli
     const alloc = std.testing.allocator;
     const token = "SECRET_MARK_0123456789";
     const stars: [token.len]u8 = @splat('*');
-    // The detail keeps its first 253 bytes and marks the cut with "...".
-    const cut = types.ModelFailureDiagnostic.max_bytes - "...".len;
+    // The detail fills its limit, with "..." where it was cut.
+    const cut = types.provider_failure_detail_max_bytes - "...".len;
     for ([_]bool{ false, true }) |escaped| for ([_]usize{ 1, 9, token.len - 1 }) |before_cut| {
         const wire = try raw_answer_testing.responsesErrorQuotingAt(alloc, token, cut - before_cut - "invalid_api_key: ".len, escaped, 400);
         defer alloc.free(wire);
         const detail = try testCodexDetail(alloc, wire, token);
         defer alloc.free(detail);
-        try std.testing.expectEqual(types.ModelFailureDiagnostic.max_bytes, detail.len);
+        try std.testing.expectEqual(types.provider_failure_detail_max_bytes, detail.len);
         try std.testing.expect(std.mem.endsWith(u8, detail, "..."));
         try std.testing.expectEqualStrings(stars[0..before_cut], detail[cut - before_cut .. cut]);
         try std.testing.expectEqual(@as(u8, ' '), detail[cut - before_cut - 1]);
@@ -995,14 +995,14 @@ test "OpenAI Codex keeps every byte of a detail with no token near its cut" {
     const raw_answer_testing = @import("raw_answer_testing.zig");
     const alloc = std.testing.allocator;
     const token = "SECRET_MARK_0123456789";
-    const wire = try raw_answer_testing.responsesErrorQuotingAt(alloc, token, 40, false, 400);
+    const wire = try raw_answer_testing.responsesErrorQuotingAt(alloc, token, 40, false, 2 * types.provider_failure_detail_max_bytes);
     defer alloc.free(wire);
     const detail = try testCodexDetail(alloc, wire, token);
     defer alloc.free(detail);
     const filler: [39]u8 = @splat('x');
     const stars: [token.len]u8 = @splat('*');
     const head = "invalid_api_key: " ++ &filler ++ " " ++ &stars ++ " ";
-    const tail: [types.ModelFailureDiagnostic.max_bytes - "...".len - head.len]u8 = @splat('y');
+    const tail: [types.provider_failure_detail_max_bytes - "...".len - head.len]u8 = @splat('y');
     try std.testing.expectEqualStrings(head ++ &tail ++ "...", detail);
 }
 
@@ -1408,7 +1408,7 @@ fn fuzzResponsesErrorShowsNoKeyPiece(_: void, smith: *std.testing.Smith) !void {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const code = try stream_fuzz.heldKeyText(arena, smith, 64);
-    const message = try stream_fuzz.heldKeyText(arena, smith, 2 * types.ModelFailureDiagnostic.max_bytes);
+    const message = try stream_fuzz.heldKeyText(arena, smith, 2 * types.provider_failure_detail_max_bytes);
     // A custom connection also sends a header value, which can sit inside the key.
     const secrets: []const []const u8 = if (smith.boolWeighted(1, 1)) &.{ stream_fuzz.inner_key, stream_fuzz.held_key } else &.{stream_fuzz.held_key};
     const wire = try arena.print("data: {{\"type\":\"error\",\"code\":{f},\"message\":{f}}}\n\n", .{ std.json.fmt(code, .{}), std.json.fmt(message, .{}) });
@@ -1471,4 +1471,178 @@ test "eb03: ChatMessage.input_id leaves Codex request body byte-identical" {
     });
     defer alloc.free(body_with);
     try std.testing.expectEqualStrings(body_without, body_with);
+}
+
+// The Fast Talker of live steering v2 on the Codex route: its requests go
+// to the Codex endpoint on the active ChatGPT account, with the Talker's own
+// model and effort (`tests/tla/talker/TalkerConnection.tla`).
+const talker_route = @import("talker_route_testing.zig");
+const talker_module = @import("../core/talker/talker.zig");
+const model_catalog = @import("../core/gateway/model_catalog.zig");
+
+/// The Codex route on the shared Talker catalog. Free with `deinit`.
+const TalkerCodex = struct {
+    catalog: std.ArrayList(model_catalog.ModelCatalogEntry),
+
+    fn init() !TalkerCodex {
+        const result = try @import("openai_codex_models.zig").catalogFromBody(std.testing.allocator, talker_module.fixtures.codex_catalog);
+        return .{ .catalog = switch (result) {
+            .catalog => |catalog| catalog,
+            .failure => return error.TestCatalogRefused,
+        } };
+    }
+
+    fn deinit(self: *TalkerCodex) void {
+        model_catalog.freeModelCatalog(std.testing.allocator, &self.catalog);
+    }
+
+    fn route(self: *const TalkerCodex) talker_route.Route {
+        return .{
+            .provider = agent_stream_provider,
+            .provider_id = .codex,
+            .endpoint_env = e2e_endpoint_env,
+            .catalog = self.catalog.items,
+            .authoritative = bundle_capabilities.authoritative_model_catalog,
+            .main_model = "gpt-main",
+        };
+    }
+};
+
+fn codexSignIn(token: []const u8, account: []const u8) types.CredentialLease {
+    return talker_route.signIn(.chatgpt_subscription, token, account);
+}
+
+test "a Codex Fast Talker request keeps the account and session, sends its own model and effort, and never reaches AI Gateway" {
+    const alloc = std.testing.allocator;
+    var codex = try TalkerCodex.init();
+    defer codex.deinit();
+    const harness = try talker_route.Harness.start(alloc, std.testing.io, codex.route(), &.{.{ .events = talker_route.replies.status }});
+    defer harness.stop();
+
+    try harness.ask(1, "{\"codex\":{\"model\":\"gpt-mini\"},\"grok\":{\"model\":\"grok-mini\"}}", codexSignIn("codex-token-1", "acct-1"));
+    var report = harness.report(1);
+    defer report.deinit(alloc);
+    try std.testing.expectEqual(@import("../core/live_steering/live_steering.zig").Intent.status, report.outcome.reply.intent);
+    try std.testing.expectEqual(@as(?u64, 18), report.usage.output_tokens);
+
+    const request = harness.server.waitFor(1)[0];
+    try std.testing.expect(std.mem.startsWith(u8, request.head, "POST /responses "));
+    try std.testing.expectEqualStrings("Bearer codex-token-1", request.header("authorization").?);
+    try std.testing.expectEqualStrings("acct-1", request.header("chatgpt-account-id").?);
+    try std.testing.expectEqualStrings(talker_route.session_id, request.header("session-id").?);
+    const body = request.body;
+    // The Codex entry's model at that model's lowest level, never the main effort.
+    try std.testing.expect(std.mem.find(u8, body, "\"model\":\"gpt-mini\"") != null);
+    try std.testing.expect(std.mem.find(u8, body, "\"reasoning\":{\"effort\":\"none\"") != null);
+    // A fresh request: no stored response, no earlier one, one user message.
+    try std.testing.expect(std.mem.find(u8, body, "\"store\":false") != null);
+    try std.testing.expect(std.mem.find(u8, body, "previous_response_id") == null);
+    try std.testing.expectEqual(@as(usize, 1), talker_route.count(body, "\"role\":\"user\""));
+    try std.testing.expect(std.mem.find(u8, body, "Did the connection test pass?") != null);
+    // ask_user_question alone, no AI Gateway routing, and no output cap,
+    // which the Codex endpoint refuses.
+    try std.testing.expectEqual(@as(usize, 1), talker_route.count(body, "\"type\":\"function\""));
+    try std.testing.expect(std.mem.find(u8, body, "\"name\":\"ask_user_question\"") != null);
+    try std.testing.expect(std.mem.find(u8, body, "\"only\"") == null);
+    try std.testing.expect(std.mem.find(u8, body, "max_output_tokens") == null);
+    try harness.expectNoGatewayRequest();
+}
+
+test "a Codex Fast Talker effort follows the Talker model: effort only, no levels, auto, and a model the account lacks" {
+    const alloc = std.testing.allocator;
+    var codex = try TalkerCodex.init();
+    defer codex.deinit();
+    const status: talker_route.Reply = .{ .events = talker_route.replies.status };
+    const harness = try talker_route.Harness.start(alloc, std.testing.io, codex.route(), &.{ status, status, status });
+    defer harness.stop();
+    const account = codexSignIn("codex-token-1", "acct-1");
+
+    const Case = struct { settings: []const u8, model: []const u8, effort: ?[]const u8 };
+    const cases = [_]Case{
+        .{ .settings = "{\"codex\":{\"effort\":\"high\"}}", .model = "\"model\":\"gpt-main\"", .effort = "\"reasoning\":{\"effort\":\"high\"" },
+        .{ .settings = "{\"codex\":{\"model\":\"gpt-plain\",\"effort\":\"low\"}}", .model = "\"model\":\"gpt-plain\"", .effort = null },
+        .{ .settings = "{\"codex\":{\"effort\":\"auto\"}}", .model = "\"model\":\"gpt-main\"", .effort = null },
+    };
+    for (cases, 1..) |case, input| {
+        errdefer std.debug.print("failed case: {s}\n", .{case.settings});
+        try harness.ask(input, case.settings, account);
+        var report = harness.report(input);
+        report.deinit(alloc);
+        const body = harness.server.waitFor(input)[input - 1].body;
+        try std.testing.expect(std.mem.find(u8, body, case.model) != null);
+        if (case.effort) |effort| {
+            try std.testing.expect(std.mem.find(u8, body, effort) != null);
+        } else try std.testing.expect(std.mem.find(u8, body, "\"reasoning\"") == null);
+    }
+    // Codex's catalog lists every model the account can use: nothing is sent.
+    try harness.expectFallback(9, "{\"codex\":{\"model\":\"gpt-gone\"}}", account);
+    try harness.expectNoGatewayRequest();
+}
+
+test "a Codex sign-in change reaches the next Fast Talker request, and the one in flight keeps its own" {
+    const alloc = std.testing.allocator;
+    var codex = try TalkerCodex.init();
+    defer codex.deinit();
+    const harness = try talker_route.Harness.start(alloc, std.testing.io, codex.route(), &.{
+        .{ .held = talker_route.replies.status },
+        .{ .events = talker_route.replies.status },
+    });
+    defer harness.stop();
+
+    try harness.ask(1, "{}", codexSignIn("codex-token-1", "acct-1"));
+    _ = harness.server.waitFor(1);
+    // A token refresh or another account: the host's next ask carries it.
+    try harness.ask(2, "{}", codexSignIn("codex-token-2", "acct-2"));
+    var second = harness.report(2);
+    defer second.deinit(alloc);
+    harness.server.release(0);
+    var first = harness.report(1);
+    defer first.deinit(alloc);
+    try std.testing.expect(first.outcome == .reply and second.outcome == .reply);
+
+    const requests = harness.server.waitFor(2);
+    try std.testing.expectEqualStrings("Bearer codex-token-1", requests[0].header("authorization").?);
+    try std.testing.expectEqualStrings("acct-1", requests[0].header("chatgpt-account-id").?);
+    try std.testing.expectEqualStrings("Bearer codex-token-2", requests[1].header("authorization").?);
+    try std.testing.expectEqualStrings("acct-2", requests[1].header("chatgpt-account-id").?);
+    try harness.expectNoGatewayRequest();
+}
+
+test "a Codex Fast Talker timeout and cancel leave the main stream running" {
+    const alloc = std.testing.allocator;
+    var codex = try TalkerCodex.init();
+    defer codex.deinit();
+    const harness = try talker_route.Harness.start(alloc, std.testing.io, codex.route(), &.{
+        .{ .held = talker_route.replies.main },
+        .silent,
+        .silent,
+    });
+    defer harness.stop();
+    const account = codexSignIn("codex-token-1", "acct-1");
+    var main = try harness.startMain(account);
+    _ = harness.server.waitFor(1);
+
+    harness.attempts.timeout_ms = 300;
+    try harness.ask(1, "{}", account);
+    var timed_out = harness.report(1);
+    defer timed_out.deinit(alloc);
+    try std.testing.expectEqual(talker_module.Outcome{ .failed = .timeout }, timed_out.outcome);
+
+    try harness.ask(2, "{}", account);
+    _ = harness.server.waitFor(3);
+    harness.attempts.cancel(2);
+    var cancelled = harness.report(2);
+    defer cancelled.deinit(alloc);
+    try std.testing.expectEqual(talker_module.Outcome.cancelled, cancelled.outcome);
+    try std.testing.expectEqual(null, cancelled.event(0));
+
+    // The main request was never touched: it ends with its own reply.
+    harness.server.release(0);
+    const text = try main.finish(std.testing.io);
+    defer alloc.free(text);
+    try std.testing.expectEqualStrings("The database tests passed.", text);
+    const requests = harness.server.waitFor(3);
+    try std.testing.expect(std.mem.find(u8, requests[0].body, "\"reasoning\":{\"effort\":\"high\"") != null);
+    try std.testing.expect(std.mem.find(u8, requests[1].body, "\"reasoning\":{\"effort\":\"low\"") != null);
+    try harness.expectNoGatewayRequest();
 }
