@@ -2308,9 +2308,19 @@ for await (const line of createInterface({ input: process.stdin })) {
       await markerBlinks(tui, "ready");
       expect(lineWith(await tui.capturePane(), "gated")).not.toContain("tools");
 
+      // `fx mcp list` in another terminal asks the shared owner, which has
+      // no list of this server yet either: it says no count, not 0 tools.
+      const listed = await mcp(root, "list");
+      expect(listed.code).toBe(0);
+      expect(lineWith(listed.stdout, "gated")).toMatch(/ +ready$/);
+      const listedJson = await mcp(root, "list", "--json");
+      expect(listedJson.code).toBe(0);
+      expect(JSON.parse(listedJson.stdout).servers).toEqual([expect.objectContaining({ name: "gated", status: "ready", tools: null })]);
+
       writeFileSync(toolsListGate, "go");
       await tui.waitForText(/^ {2}gated +ready · 1 tool/m, 15_000);
       expect(lineWith(await tui.capturePane(), "gated")).not.toContain("•");
+      expect(JSON.parse((await mcp(root, "list", "--json")).stdout).servers).toEqual([expect.objectContaining({ name: "gated", status: "ready", tools: 1 })]);
     } finally {
       // The server waits on its gates; open them so it can end with fx.
       writeFileSync(initializeGate, "go");
