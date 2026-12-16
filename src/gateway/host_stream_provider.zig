@@ -571,6 +571,69 @@ test "host statuses outside 100 to 599 are not HTTP statuses" {
     try std.testing.expectEqual(@as(u16, 599), @backingInt(httpStatus(599).?));
 }
 
+test "the host stream prices a Gateway request at its confirmed debit, as the native one does" {
+    const Fake = struct {
+        body: []const u8,
+        offset: usize = 0,
+        cancel_flag: std.atomic.Value(bool) = .init(false),
+
+        fn build(_: Allocator, _: stream_provider.RequestData) ![]u8 {
+            return error.UnexpectedRequest;
+        }
+        fn open(_: ?*anyopaque, _: []const u8, _: []const u8, _: []const u8, _: []const u8) !i32 {
+            return 1;
+        }
+        fn status(_: ?*anyopaque, _: i32, status_out: *u16) i32 {
+            status_out.* = 200;
+            return 1;
+        }
+        fn next(raw: ?*anyopaque, _: i32, out: []u8) i32 {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            const len = @min(out.len, self.body.len - self.offset);
+            @memcpy(out[0..len], self.body[self.offset..][0..len]);
+            self.offset += len;
+            return @intCast(len);
+        }
+        fn close(_: ?*anyopaque, _: i32) void {}
+        fn emit(_: *anyopaque, _: stream_provider.Event) void {}
+        fn admit(_: *anyopaque) !void {}
+    };
+    const body = "data: {\"type\":\"text-start\",\"id\":\"t\",\"providerMetadata\":{\"gateway\":{\"generationId\":\"gen_01ARZ3NDEKTSV4RRFFQ69G5FAV\"}}}\n\n" ++
+        "data: {\"type\":\"text-delta\",\"id\":\"t\",\"delta\":\"answer\"}\n\n" ++
+        "data: {\"type\":\"finish\",\"finishReason\":{\"unified\":\"stop\"},\"providerMetadata\":{\"gateway\":{\"cost\":\"0.011\",\"surchargeCost\":\"0.001\",\"gatewayCost\":\"0.012\"}}}\n\n";
+    var fake: Fake = .{ .body = body };
+    var context = initContext(Fake.build, .{ .fixed = "https://example.invalid" }, .{
+        .context = &fake,
+        .open_fn = Fake.open,
+        .status_fn = Fake.status,
+        .next_fn = Fake.next,
+        .close_fn = Fake.close,
+    });
+    var delivery: stream_provider.DeliveryCertainty = .init();
+    var attempt: stream_provider.AttemptEvidence = .{};
+    var result = try stream(&context, std.testing.allocator, .{
+        .credential = .host_managed,
+        .model = "fixture-model",
+        .retry_count = 0,
+        .messages = &.{},
+        .tool_choice = .auto,
+        .provider_options = .{},
+        .prepared_request_body = "{}",
+        .trace_ctx = .{},
+        .content_capture_limit = null,
+        .delivery = &delivery,
+        .attempt_evidence = &attempt,
+        .events = .{ .context = &fake, .emit_fn = Fake.emit },
+        .admission = .{ .context = &fake, .admit_fn = Fake.admit },
+        .cancel_flag = &fake.cancel_flag,
+    });
+    defer result.deinit(std.testing.allocator);
+    const price = result.completed.completion.price;
+    try std.testing.expectEqual(@as(u128, 12_000_000_000), price.reported.value.pico);
+    try std.testing.expectEqualStrings("answer", result.completed.completion.content.?);
+    try std.testing.expect(attempt.stopped_receipt == null);
+}
+
 test "host provider signals logical consumption only after valid uncancelled completion" {
     const FakeTransport = struct {
         body: []const u8,

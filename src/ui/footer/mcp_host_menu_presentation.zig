@@ -169,10 +169,13 @@ pub fn menuRowCount(alloc: Allocator, p: Projection, width: u16, budget: u16) !u
     const wanted: usize = switch (p.state.screen) {
         .list => blk: {
             // Every server's lines, filtered or not, so typing never shrinks the list.
-            const buf = try alloc.alloc(menu.Row, p.rows.len);
-            defer alloc.free(buf);
-            const shown = @max(listLines(menu.viewOf(&p.state, p.rows, "", p.tools, buf)), 1);
-            break :blk 1 + (if (p.rows.len == 0) 2 else shown) + @as(usize, @intFromBool(p.notes > 0)) + @as(usize, @intFromBool(p.reloading));
+            const shown = @max(listLinesOf(p.rows.len, attentionCount(p.rows)), 1);
+            const empty = if (p.rows.len == 0) empty: {
+                var arena: std.heap.ArenaAllocator = .init(alloc);
+                defer arena.deinit();
+                break :empty 1 + (try addServerRows(arena.allocator(), width)).len;
+            } else 0;
+            break :blk 1 + (if (p.rows.len == 0) empty else shown) + @as(usize, @intFromBool(p.notes > 0)) + @as(usize, @intFromBool(p.reloading));
         },
         .server => if (p.openRow()) |r| try serverRows(alloc, p, r, width) else 1,
         .confirm => if (p.openRow()) |r| (if (asksInPlace(p))
@@ -290,13 +293,24 @@ fn signInLinkRow(alloc: Allocator, url: []const u8, width: u16) !Row {
 /// the servers that need attention, and a blank line between them and the
 /// servers that work after them.
 fn listLines(v: menu.View) usize {
-    return v.rows.len + extraLines(v);
+    return listLinesOf(v.rows.len, v.attention_len);
+}
+
+/// The list's lines for `servers` servers, `attention` of which need attention.
+fn listLinesOf(servers: usize, attention: usize) usize {
+    return servers + extraLines(servers, attention);
 }
 
 /// The heading, and the blank line when servers that work follow.
-fn extraLines(v: menu.View) usize {
-    if (v.attention_len == 0) return 0;
-    return if (v.attention_len < v.rows.len) 2 else 1;
+fn extraLines(servers: usize, attention: usize) usize {
+    if (attention == 0) return 0;
+    return if (attention < servers) 2 else 1;
+}
+
+fn attentionCount(rows: []const menu.Row) usize {
+    var count: usize = 0;
+    for (rows) |r| count += @intFromBool(menu.needsAttention(r.status));
+    return count;
 }
 
 /// The list line the `i`th row of `v` is on.
@@ -316,9 +330,7 @@ fn rowOfLine(v: menu.View, line: usize) ?usize {
 /// list's servers after the filter, a separate confirmation's lines, or a
 /// server screen with its waiting address wrapped.
 const FrameText = union(enum) {
-    /// Every server the filter keeps, the same list the keys move in
-    /// (`hostMenuKey`), so the row drawn selected is the one Enter opens.
-    list: menu.View,
+    list: ListFrame,
     /// Null when the open server is gone.
     server: ?ServerScreen,
     confirm: []const ConfirmLine,
@@ -326,10 +338,22 @@ const FrameText = union(enum) {
     /// The text is in `arena`.
     fn prepare(arena: Allocator, p: Projection, width: u16) !FrameText {
         if (!hasTitleGap(p)) return .{ .confirm = try confirmLines(arena, p, width) };
-        if (p.state.screen == .list) return .{ .list = menu.viewOf(&p.state, p.rows, p.filter, p.tools, try arena.alloc(menu.Row, p.rows.len)) };
+        if (p.state.screen == .list) {
+            const view = menu.viewOf(&p.state, p.rows, p.filter, p.tools, try arena.alloc(menu.Row, p.rows.len));
+            return .{ .list = .{ .view = view, .status_width = try statusWidth(arena, view.rows, width) } };
+        }
         const r = p.openRow() orelse return .{ .server = null };
         return .{ .server = try p.screen(arena, r, width) };
     }
+};
+
+/// The list as one frame draws it, prepared once for all its rows.
+const ListFrame = struct {
+    /// Every server the filter keeps, the same list the keys move in
+    /// (`hostMenuKey`), so the row drawn selected is the one Enter opens.
+    view: menu.View,
+    /// The status column's width, the same on every row (`statusWidth`).
+    status_width: usize,
 };
 
 fn composeRow(alloc: Allocator, p: Projection, index: u16, width: u16, row_count: u16) !Row {
@@ -346,7 +370,7 @@ fn composeRowFrom(alloc: Allocator, arena: Allocator, p: Projection, text: Frame
     const shifted = if (index > 1) index - 1 else index;
     return switch (text) {
         .confirm => |lines| confirmRowFrom(alloc, arena, p, lines, index, width, row_count),
-        .list => |view| if (index == 1) .empty else listRow(alloc, arena, p, view, shifted, width, row_count - 1),
+        .list => |list| if (index == 1) .empty else listRow(alloc, arena, p, list, shifted, width, row_count - 1),
         .server => |s| if (index == 1) .empty else serverRow(alloc, arena, p, s orelse return .empty, shifted, width, row_count - 1),
     };
 }
@@ -366,7 +390,7 @@ pub fn composeRows(alloc: Allocator, p: Projection, width: u16, row_count: u16) 
     var arena_state: std.heap.ArenaAllocator = .init(alloc);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const text: FrameText = if (row_count > 0 and width > 0 and p.active()) try FrameText.prepare(arena, p, width) else .{ .list = .{ .rows = &.{} } };
+    const text: FrameText = if (row_count > 0 and width > 0 and p.active()) try FrameText.prepare(arena, p, width) else .{ .list = .{ .view = .{ .rows = &.{} }, .status_width = 0 } };
     while (made < row_count) : (made += 1) rows[made] = try composeRowFrom(alloc, arena, p, text, made, width, row_count);
     return rows;
 }
@@ -386,7 +410,8 @@ fn listHeading(alloc: Allocator, name: []const u8, width: u16) !Row {
     return row;
 }
 
-fn listRow(alloc: Allocator, arena: Allocator, p: Projection, view: menu.View, index: u16, width: u16, row_count: u16) !Row {
+fn listRow(alloc: Allocator, arena: Allocator, p: Projection, list: ListFrame, index: u16, width: u16, row_count: u16) !Row {
+    const view = list.view;
     const rows = view.rows;
     if (index == 0) return title(alloc, "MCP servers", width);
     const has_note = p.notes > 0;
@@ -396,12 +421,12 @@ fn listRow(alloc: Allocator, arena: Allocator, p: Projection, view: menu.View, i
     }
     const tail = @as(u16, @intFromBool(has_note)) + @intFromBool(p.reloading);
     if (p.reloading and index == row_count -| (1 + @as(u16, @intFromBool(has_note)))) return reloadingRow(alloc, width, p.marker_phase);
-    if (p.rows.len == 0) return menu_frame.composeMessageRowAt(
-        alloc,
-        if (index == 1) "no MCP servers." else "add one with /mcp add NAME URL or /mcp add NAME -- COMMAND.",
-        width,
-        row_indent,
-    );
+    if (p.rows.len == 0) {
+        if (index == 1) return menu_frame.composeMessageRowAt(alloc, "no MCP servers.", width, row_indent);
+        const ways = try addServerRows(arena, width);
+        if (index - 2 >= ways.len) return .empty;
+        return menu_frame.composeMessageRowAt(alloc, ways[index - 2], width, row_indent);
+    }
     const body = row_count -| (1 + tail);
     if (rows.len == 0) return if (index == 1) menu_frame.composeMessageRowAt(alloc, "no matching servers.", width, row_indent) else .empty;
     const selected = p.state.selectedIndex(rows) orelse 0;
@@ -412,7 +437,7 @@ fn listRow(alloc: Allocator, arena: Allocator, p: Projection, view: menu.View, i
     if (line >= listLines(view)) return .empty;
     const i = rowOfLine(view, line) orelse
         return if (line == 0) listHeading(alloc, "Needs attention", width) else .empty;
-    return serverListRow(alloc, arena, rows[i], i == selected, width, try statusWidth(arena, rows, width), p.marker_phase);
+    return serverListRow(alloc, arena, rows[i], i == selected, width, list.status_width, p.marker_phase);
 }
 
 /// The row under the servers while a changed config loads: fx's working
@@ -433,6 +458,25 @@ fn reloadingRow(alloc: Allocator, width: u16, marker_phase: i16) !Row {
 
 const reloading_text = "loading the changed config…";
 
+/// The two ways to add a server, which the list shows when it has none.
+const add_server_ways = [_][]const u8{ "add one with /mcp add NAME URL", "or /mcp add NAME -- COMMAND." };
+
+/// The rows that say how to add a server, in `arena`: one row where both
+/// ways fit, else each way on rows of its own, wrapped at its spaces
+/// (`nextWrapped`), so a narrow terminal cuts neither. A message row leaves
+/// its last cell empty (`menu_frame.composeMessageRowAt`).
+fn addServerRows(arena: Allocator, width: u16) ![]const []const u8 {
+    const cols = @max((@as(usize, width) -| 1) -| row_indent, 1);
+    const whole = add_server_ways[0] ++ " " ++ add_server_ways[1];
+    if (whole.len <= cols) return arena.dupe([]const u8, &.{whole});
+    var rows: std.ArrayList([]const u8) = .empty;
+    for (add_server_ways) |way| {
+        var rest = way;
+        while (rest.len > 0) try rows.append(arena, nextWrapped(&rest, cols));
+    }
+    return rows.items;
+}
+
 /// The width of a row's name column.
 fn nameWidth(width: u16) usize {
     return std.math.clamp(@as(usize, width) / 4, 12, 22);
@@ -450,6 +494,7 @@ fn statusStart(width: u16) usize {
 fn statusWidth(arena: Allocator, rows: []const menu.Row, width: u16) !usize {
     const start = statusStart(width);
     if (width < 64) return @as(usize, width) -| start;
+    if (builtin.is_test) test_status_width_scans += 1;
     var want: usize = 22;
     for (rows) |r| {
         const marker_width = if (loads(r)) row_text.loading_marker_width else 0;
@@ -459,6 +504,9 @@ fn statusWidth(arena: Allocator, rows: []const menu.Row, width: u16) !usize {
     const room = @as(usize, width) -| start -| (2 + 7);
     return @min(want, @max(room, 22));
 }
+
+/// Test builds only: how many times `statusWidth` read every row's status.
+var test_status_width_scans: if (builtin.is_test) usize else void = if (builtin.is_test) 0 else {};
 
 /// A server on its way to ready, to its first tools, or to a login: its status
 /// shows fx's working marker.
@@ -584,7 +632,8 @@ fn serverLine(alloc: Allocator, arena: Allocator, p: Projection, s: ServerScreen
         try row_text.appendSingleLineEllipsized(alloc, &row, cs[at].label(), room);
         if (width >= 56) {
             try row_text.appendSpacesToColumn(alloc, &row, 16);
-            const command = try arena.print("/mcp {s} {s}", .{ cs[at].verb(), r.status.name });
+            const runs = menu.commandOf(cs[at], r);
+            const command = try arena.print("/mcp {s}", .{try std.mem.join(arena, " ", runs.words())});
             try row_text.appendTerminalSafeSingleLine(alloc, &row, command, @as(usize, width) -| 16);
         }
         try row.appendSlice(alloc, ui_render.reset_style);
@@ -905,12 +954,20 @@ fn asksInPlace(p: Projection) bool {
 pub fn hintVariants(p: Projection) []const []const u8 {
     return switch (p.state.screen) {
         .list => if (shownServerCount(p) == 0) &.{"esc close"} else &.{ "↑↓ navigate     enter open     esc close", "↑↓ move  enter open  esc", "enter open  esc close", "enter esc" },
-        // A question asked in place leaves the server's hint line as it was;
-        // the row shows its answers.
-        .confirm => if (asksInPlace(p)) serverHints(p) else &.{ "enter confirm     esc cancel", "enter confirm  esc cancel", "enter esc" },
+        .confirm => if (asksInPlace(p)) &in_place_question_hints else &.{ "enter confirm     esc cancel", "enter confirm  esc cancel", "enter esc" },
         .server => serverHints(p),
     };
 }
+
+/// The hint line while Remove or Reject asks on its row: ← and → choose yes
+/// or no, Enter confirms the answer chosen, and Esc cancels. ↑ and ↓ do
+/// nothing there (`menu.press`), so the line never offers them.
+const in_place_question_hints = [_][]const u8{
+    "←→ choose     enter confirm     esc cancel",
+    "←→ choose  enter confirm  esc cancel",
+    "←→ choose  enter  esc",
+    "←→ enter esc",
+};
 
 /// The servers the list shows after the composer's filter.
 fn shownServerCount(p: Projection) usize {
@@ -1126,6 +1183,48 @@ test "past 256 servers, the row the list draws selected is the one Enter opens" 
     try testing.expect(p.showsLoading());
 }
 
+test "the list's height counts every server's lines without allocating" {
+    // Every third server needs attention: s000, s003, and on to s297.
+    const count = 300;
+    var rows: [count]menu.Row = undefined;
+    var names: [count][4]u8 = undefined;
+    for (&rows, &names, 0..) |*r, *n, i| {
+        r.* = .{ .status = testStatus(try std.mem.print(n, "s{d:0>3}", .{i}), if (i % 3 == 0) .waiting_for_approval else .ready) };
+    }
+    const Case = struct { rows: []const menu.Row, height: u16 };
+    const cases = [_]Case{
+        // The title, its gap, the heading, and the server.
+        .{ .rows = rows[0..1], .height = 4 },
+        .{ .rows = rows[1..3], .height = 4 },
+        // The heading and the blank line between the groups.
+        .{ .rows = &rows, .height = 2 + count + 2 },
+    };
+    for (cases) |case| {
+        // A filter never shrinks the list.
+        var p: Projection = .{ .rows = case.rows, .filter = "s1" };
+        menu.open(&p.state);
+        var failing: std.testing.FailingAllocator = .init(testing.allocator, .{ .fail_index = 0 });
+        try testing.expectEqual(case.height, try menuRowCount(failing.allocator(), p, 88, 400));
+        try testing.expectEqual(@as(usize, 0), failing.allocations);
+    }
+}
+
+test "a frame measures the status column once for all its rows" {
+    const count = 20;
+    var rows: [count]menu.Row = undefined;
+    var names: [count][3]u8 = undefined;
+    for (&rows, &names, 0..) |*r, *n, i| r.* = .{ .status = testStatus(try std.mem.print(n, "s{d:0>2}", .{i}), .ready) };
+    var p: Projection = .{ .rows = &rows };
+    menu.open(&p.state);
+    test_status_width_scans = 0;
+    const drawn = try composeRows(testing.allocator, p, 88, max_inline_rows);
+    defer {
+        for (drawn) |*row| row.deinit(testing.allocator);
+        testing.allocator.free(drawn);
+    }
+    try testing.expectEqual(@as(usize, 1), test_status_width_scans);
+}
+
 test "an idle server's row and screen say its saved login, as fx mcp list does" {
     var plain = testStatus("plain", .idle);
     plain.signed_in = true;
@@ -1210,6 +1309,12 @@ test "a refused tool list shows whole in the list where the row has room, and in
     try testing.expect(std.mem.find(u8, narrow, "ready · 3 tools") == null);
     try testing.expect(std.mem.find(u8, narrow, "newer list refused") != null);
     try testing.expect(std.mem.find(u8, narrow, "\u{2026}") == null);
+
+    // A filter that keeps no long row takes the column back to its 22.
+    p.filter = "plain";
+    const filtered = try render(p, 88);
+    defer testing.allocator.free(filtered);
+    try testing.expectEqualStrings("  plain                   idle                    profile", rowOfServer(filtered, "plain").?);
 
     // A view with no long row keeps its 22 columns.
     const quiet = [_]menu.Row{.{ .status = plain }};
@@ -1314,7 +1419,7 @@ test "a server's screen: facts, choices with their commands, then tools" {
         \\  protocol  2025-11-25
         \\
         \\  Log out       /mcp logout github
-        \\  Remove        /mcp remove github
+        \\  Remove        /mcp remove --global github
         \\
         \\  Tools
         \\  create_issue          Create a new issue.
@@ -1324,6 +1429,21 @@ test "a server's screen: facts, choices with their commands, then tools" {
     // On a tool, Enter does nothing, so the hint doesn't offer it.
     p.state.cursor = 2;
     try testing.expectEqualStrings("↑↓ navigate     esc back", hintVariants(p)[0]);
+}
+
+test "Remove on a server's screen shows the command it runs, with the file it edits" {
+    // `/mcp remove NAME` alone refuses a name that both files define, so
+    // the row names the file its server comes from, as the menu runs it.
+    var proj = testStatus("proj", .ready);
+    proj.source = .workspace;
+    const rows = [_]menu.Row{.{ .status = proj, .target = "https://p/mcp" }};
+    var p: Projection = .{ .rows = &rows, .tools = .{ .ready = &.{} } };
+    menu.open(&p.state);
+    _ = menu.press(&p.state, .{ .rows = &rows }, .enter);
+    const text = try render(p, 88);
+    defer testing.allocator.free(text);
+    try testing.expect(std.mem.find(u8, text, "\n  Reject        /mcp reject proj\n") != null);
+    try testing.expect(std.mem.find(u8, text, "\n  Remove        /mcp remove --project proj\n") != null);
 }
 
 test "a tool filter on a server's screen keeps the panel's height" {
@@ -1853,13 +1973,13 @@ test "Remove asks on its own row, at the same size" {
     _ = menu.press(&p.state, .{ .rows = &rows, .open = rows[0], .layout = p.layout(rows[0]) }, .enter);
     try testing.expectEqual(menu.Screen.confirm, p.state.screen);
     try testing.expectEqual(server_rows, try menuRowCount(testing.allocator, p, 88, 40));
-    // The question takes Remove's row with its answers; the hint line stays
-    // the server screen's.
+    // The question takes Remove's row with its answers; the hint line says
+    // the question's keys.
     const text = try render(p, 88);
     defer testing.allocator.free(text);
     try testing.expect(std.mem.find(u8, text, "  Remove github and its login from ~/.fx/mcp.json?   yes  no\n") != null);
     try testing.expect(std.mem.find(u8, text, "  Log out       /mcp logout github\n") != null);
-    try testing.expectEqualStrings("↑↓ navigate     enter run     esc back", hintVariants(p)[0]);
+    try testing.expectEqualStrings("←→ choose     enter confirm     esc cancel", hintVariants(p)[0]);
     var asked = try composeRow(testing.allocator, p, 7, 88, try menuRowCount(testing.allocator, p, 88, 40));
     defer asked.deinit(testing.allocator);
     const answers = try testing.allocator.print("{s}yes{s}  {s}no{s}", .{ ui_render.selected_completion_style, ui_render.reset_style, ui_render.dim_style, ui_render.reset_style });
@@ -1876,6 +1996,61 @@ test "Remove asks on its own row, at the same size" {
     defer row.deinit(testing.allocator);
     try testing.expect(std.mem.find(u8, row.items, "Remove x") != null);
     try testing.expect(std.mem.find(u8, row.items, "\x1b[2J") == null);
+}
+
+test "Remove and Reject asked on their row say their keys at every width: left and right choose, Enter confirms, Esc cancels" {
+    const input_presentation = @import("input_presentation.zig");
+    var gh = testStatus("github", .ready);
+    gh.signed_in = true;
+    var proj = testStatus("proj", .waiting_for_approval);
+    proj.source = .workspace;
+    proj.transport = .stdio;
+    const remove_rows = [_]menu.Row{.{ .status = gh, .target = "https://api.github.com/mcp" }};
+    const reject_rows = [_]menu.Row{.{ .status = proj, .target = "node proj.js" }};
+    // Log out, Remove; and Approve, Reject, Remove.
+    const cases = [_]struct { rows: *const [1]menu.Row, choice: usize, asked: menu.Choice }{
+        .{ .rows = &remove_rows, .choice = 1, .asked = .remove },
+        .{ .rows = &reject_rows, .choice = 1, .asked = .reject },
+    };
+    for (cases) |case| {
+        var p = testConfirm(case.rows, case.choice);
+        const view: menu.View = .{ .rows = case.rows, .open = case.rows[0], .layout = p.layout(case.rows[0]) };
+        try testing.expectEqual(menu.Screen.confirm, p.state.screen);
+        try testing.expectEqual(case.asked, p.state.confirm.?);
+        // Yes is chosen first.
+        try testing.expect(!p.state.answer_no);
+        for ([_]u16{ 100, 41, 40, 30, 21, 20, 12 }) |width| {
+            var hint = try input_presentation.composeVariantHintRow(testing.allocator, width, false, hintVariants(p));
+            defer hint.deinit(testing.allocator);
+            const text = try stripped(hint.items);
+            try testing.expect(display_width.visibleWidth(text) <= width);
+            try testing.expect(std.mem.startsWith(u8, text, "←→ "));
+            try testing.expect(std.mem.find(u8, text, "enter") != null);
+            try testing.expect(std.mem.find(u8, text, "esc") != null);
+            try testing.expect(std.mem.find(u8, text, "↑↓") == null);
+            const drawn = try render(p, width);
+            defer testing.allocator.free(drawn);
+            try testing.expect(std.mem.find(u8, drawn, "   yes  no\n") != null);
+        }
+        try testing.expectEqualStrings("←→ choose     enter confirm     esc cancel", hintVariants(p)[0]);
+        // Up and Down leave the answer; → chooses no, and Enter on no runs nothing.
+        _ = menu.press(&p.state, view, .up);
+        _ = menu.press(&p.state, view, .down);
+        try testing.expect(!p.state.answer_no);
+        _ = menu.press(&p.state, view, .right);
+        try testing.expect(p.state.answer_no);
+        try testing.expectEqual(menu.Effect.none, menu.press(&p.state, view, .enter));
+        try testing.expectEqual(menu.Screen.server, p.state.screen);
+        // Asked again it starts on yes; Esc cancels, and yes with Enter runs it.
+        _ = menu.press(&p.state, view, .enter);
+        try testing.expect(!p.state.answer_no);
+        try testing.expectEqual(menu.Effect.none, menu.press(&p.state, view, .escape));
+        try testing.expectEqual(menu.Screen.server, p.state.screen);
+        _ = menu.press(&p.state, view, .enter);
+        _ = menu.press(&p.state, view, .right);
+        _ = menu.press(&p.state, view, .left);
+        try testing.expectEqual(case.asked, menu.press(&p.state, view, .enter).run.choice);
+    }
 }
 
 test "a sign-in that waits links its address in one line, like the transcript" {
@@ -2607,7 +2782,7 @@ test "a login under way says so until its address comes" {
         \\  status    • needs login
         \\
         \\  Log in        /mcp login linear
-        \\  Remove        /mcp remove linear
+        \\  Remove        /mcp remove --global linear
         \\
         \\  • Signing in…
         \\
@@ -2689,7 +2864,7 @@ test "a server that connects, retries, or signs in blinks fx's working marker be
     try testing.expect(std.mem.find(u8, row.items, "•") == null);
 }
 
-test "a ready server whose first tools are on their way blinks the marker until they come" {
+test "a ready server whose first tools are on their way blinks the marker, with no count, until they come" {
     var listing = testStatus("listing", .ready);
     listing.tools_pending = true;
     var rows = [_]menu.Row{.{ .status = listing }};
@@ -2697,7 +2872,8 @@ test "a ready server whose first tools are on their way blinks the marker until 
     menu.open(&p.state);
     const pending = try render(p, 88);
     defer testing.allocator.free(pending);
-    try testing.expect(std.mem.find(u8, pending, "  listing                 • ready · 0 tools       profile\n") != null);
+    // fx doesn't know how many tools it has yet, so the row says no count, not 0.
+    try testing.expect(std.mem.find(u8, pending, "  listing                 • ready                 profile\n") != null);
     try testing.expect(p.showsLoading());
 
     rows[0].status.tools_pending = false;
@@ -2771,7 +2947,7 @@ test "a loading server's screen blinks the marker on its status and on Loading t
         \\  file      ~/.fx/mcp.json
         \\  status    • connecting
         \\
-        \\  Remove        /mcp remove slow
+        \\  Remove        /mcp remove --global slow
         \\
         \\  • loading tools…
         \\
@@ -2850,6 +3026,50 @@ test "no servers points to /mcp add" {
     try testing.expectEqualStrings("esc close", hintVariants(p)[0]);
 }
 
+test "with no servers, both ways to add one show whole on a narrow terminal, each on rows of its own" {
+    var p: Projection = .{};
+    menu.open(&p.state);
+    const at_33 = try render(p, 33);
+    defer testing.allocator.free(at_33);
+    try testing.expectEqualStrings(
+        \\MCP servers
+        \\
+        \\  no MCP servers.
+        \\  add one with /mcp add NAME URL
+        \\  or /mcp add NAME -- COMMAND.
+        \\
+    , at_33);
+    const at_32 = try render(p, 32);
+    defer testing.allocator.free(at_32);
+    try testing.expectEqualStrings(
+        \\MCP servers
+        \\
+        \\  no MCP servers.
+        \\  add one with /mcp add NAME
+        \\  URL
+        \\  or /mcp add NAME -- COMMAND.
+        \\
+    , at_32);
+    // Narrower, each way wraps at its spaces and still loses no word.
+    const at_20 = try render(p, 20);
+    defer testing.allocator.free(at_20);
+    try testing.expectEqualStrings(
+        \\MCP servers
+        \\
+        \\  no MCP servers.
+        \\  add one with /mcp
+        \\  add NAME URL
+        \\  or /mcp add NAME
+        \\  -- COMMAND.
+        \\
+    , at_20);
+    // A config note still takes the last row.
+    p.notes = 1;
+    const noted = try render(p, 33);
+    defer testing.allocator.free(noted);
+    try testing.expect(std.mem.find(u8, noted, "  or /mcp add NAME -- COMMAND.\n  1 config note: ") != null);
+}
+
 test "while a changed config loads, the list shows the servers it has and a row with the marker that says so" {
     var ctx = testStatus("context7", .ready);
     ctx.tools = 2;
@@ -2907,7 +3127,7 @@ test "a server that needs a login says so, once" {
         \\  status    needs login
         \\
         \\  Log in        /mcp login linear
-        \\  Remove        /mcp remove linear
+        \\  Remove        /mcp remove --global linear
         \\
         \\  its tools show here once you log in.
         \\

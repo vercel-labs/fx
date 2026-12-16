@@ -822,6 +822,7 @@ fn streamAgentCompletion(
         },
         .conversation = .{ .messages = request.messages, .current_turn_messages = request.current_turn_messages },
         .shared_pool = shared_pool,
+        .stopped_receipt = &request.attempt_evidence.stopped_receipt,
     };
     const result = (if (request.deadline) |deadline|
         gateway_client.streamGatewayCompletionBounded(
