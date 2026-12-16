@@ -2,12 +2,12 @@
 // along StreamTail.tla / StreamTailTrace.tla.
 //
 // Runs the built fx in tmux (FX_PERMISSION_MODE=ask, FX_SOUND=0) against a fake
-// gateway across three streaming fixtures, counts on fixture (a) the words each
-// frame shows for the first time, from fx's own terminal tape (FX_RECORD),
-// parses FX_TRACE_LOG (FX_TRACE_SCOPES=pacer), and checks each trace with TLC.
-// The tape holds each write fx made, so a pane poll that runs late under load,
-// and sees two frames as one, cannot make a frame look larger than it was
-// (FXC-3800). A paint fx wrote in two writes counts as one frame (FXC-3825).
+// gateway across four streaming fixtures, checks on fx's own terminal tape
+// (FX_RECORD) that complete paragraphs appear in one paint frame without
+// intermediate timed word steps, parses FX_TRACE_LOG (FX_TRACE_SCOPES=pacer),
+// and checks each trace with TLC against TraceNextFrameShowsAll and
+// TraceNoLossAtFinish. A paint fx wrote in two writes counts as one frame
+// (FXC-3825).
 import { describe, expect, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -26,28 +26,19 @@ test("the screen reader leaves no byte of ESC 7 or ESC ( B on a row", () => {
   const row = observedScreen("w1 \x1b7w2\x1b(B w3\x1b$(B", { headingKey: "none" }, 1).rows[0]!;
   expect({ text: row.text, cells: row.cells.map((cell) => cell.text) }).toEqual({ text: "w1 w2 w3", cells: ["w1", "w2", "w3"] });
 });
-// The pane is read only to see the reply end; the tape counts the frames.
+// The pane is read only to observe stream milestones and turn end; the tape counts the frames.
 const PANE_POLL_MS = 20;
+// Kept for the pure newWordsPerFrame unit tests below.
 const MAX_NEW_WORDS_PER_FRAME_A = 12;
-// pacer.zig's reveal_window_frames: ceil(reveal_drain_window_ns / reveal_frame_ns) = ceil(100 / 16) = 7.
-// A step that waited W - 1 reveals shows on the next one; the pacer shows it
-// once it waited (W - 1) frames, 96 ms (reveal_age_cap_ns), which a tick that
-// reveals at most once a frame reaches by then.
-const PACER_WINDOW_FRAMES = Math.ceil(100 / 16);
 // The words fixture (a) sends.
 const FIXTURE_A_WORDS = /\b(?:pa\d{2}|ps\d{2})\b/g;
-// Fixture (d) counts only the line after the rule. Before #5614 its words
-// showed 9 or 10 at once; paced, they show a few a frame. A release build
-// shows about 2, and up to 4 on a busy machine. A Debug build, whose frames
-// are slower, shows up to 4 on an idle machine, and on a busy machine its late
-// frame can show the words that waited past the age cap at once and pass the
-// limit. So run this fixture on a release build, as CI does.
+const FIXTURE_A_BURST_WORDS = /\bpa\d{2}\b/g;
+const FIXTURE_C_WORDS = /\bpc\d{2}\b/g;
 const FIXTURE_D_WORDS = /\bpe\d{2}\b/g;
-const MAX_NEW_WORDS_PER_FRAME_D = 6;
 
 type PacerEvent =
   | { type: "slot_queued"; backlog: number }
-  | { type: "reveal"; k: number; backlog: number; rate: number; window: number; finish: number; finishing: number }
+  | { type: "reveal"; k: number; backlog: number; finishing: number }
   | { type: "finish_deferred"; backlog: number }
   | { type: "finish_fired"; pending: number; slots: number };
 
@@ -167,16 +158,13 @@ function parsePacerTrace(raw: string): PacerEvent[] {
       out.push({ type: "slot_queued", backlog: Number(slotQueued[1]) });
       continue;
     }
-    const reveal = /\breveal k=(\d+) backlog=(\d+) rate_steps=(\d+) window_steps=(\d+) finish_steps=(\d+) finishing=(\d+)/.exec(line);
+    const reveal = /\breveal k=(\d+) backlog=(\d+).*?\bfinishing=(\d+)/.exec(line);
     if (reveal) {
       out.push({
         type: "reveal",
         k: Number(reveal[1]),
         backlog: Number(reveal[2]),
-        rate: Number(reveal[3]),
-        window: Number(reveal[4]),
-        finish: Number(reveal[5]),
-        finishing: Number(reveal[6]),
+        finishing: Number(reveal[3]),
       });
       continue;
     }
@@ -199,7 +187,7 @@ function toTlaSeq(events: PacerEvent[]): string {
       case "slot_queued":
         return `[type |-> "slot_queued", backlog |-> ${ev.backlog}]`;
       case "reveal":
-        return `[type |-> "reveal", k |-> ${ev.k}, backlog |-> ${ev.backlog}, rate |-> ${ev.rate}, window |-> ${ev.window}, finish |-> ${ev.finish}, finishing |-> ${ev.finishing}]`;
+        return `[type |-> "reveal", k |-> ${ev.k}, backlog |-> ${ev.backlog}, finishing |-> ${ev.finishing}]`;
       case "finish_deferred":
         return `[type |-> "finish_deferred", backlog |-> ${ev.backlog}]`;
       case "finish_fired":
@@ -232,14 +220,13 @@ async function checkTraceWithTlc(name: string, events: PacerEvent[]) {
         "SPECIFICATION TraceSpec",
         "CONSTANTS",
         "    MaxLen = 1",
-        '    Variant = "design_paced"',
+        '    Variant = "design_next_frame"',
         "    ScreenRows = 3",
         "    ScrollLag = 0",
         "    ChunkMax = 1",
-        `    W = ${PACER_WINDOW_FRAMES}`,
+        "    W = 1",
         "INVARIANTS",
-        "    RevealInBounds",
-        "    TraceBoundedStall",
+        "    TraceNextFrameShowsAll",
         "    TraceNoLossAtFinish",
         "    NotAllMatched",
         "",
@@ -395,7 +382,7 @@ async function runFixtureInTui(
       events,
       stderr,
     });
-    return { events, traceRaw, stderr, maxNewWordsPerFrame, wordDeltas, wordsSeen, fullScreen };
+    return { events, frames, traceRaw, stderr, maxNewWordsPerFrame, wordDeltas, wordsSeen, fullScreen };
   } finally {
     await session?.kill();
     gateway.stop();
@@ -432,18 +419,40 @@ describe("wordsOutsideSyncUpdates", () => {
   });
 });
 
-describe("paced TUI trace against StreamTailTrace", () => {
-  test("fixture (a): 24-word burst then single words reveals smoothly and passes TLC", async () => {
+describe("StreamTailTrace checker self-check", () => {
+  test("rejects deliberate word-pacing delay where k < backlog", async () => {
+    const delayed: PacerEvent[] = [
+      { type: "slot_queued", backlog: 4 },
+      { type: "reveal", k: 2, backlog: 4, finishing: 0 },
+      { type: "reveal", k: 2, backlog: 2, finishing: 0 },
+      { type: "finish_fired", pending: 0, slots: 0 },
+    ];
+    const tlc = await checkTraceWithTlc("selfcheck-delayed", delayed);
+    expect(tlc.violated).toBe("TraceNextFrameShowsAll");
+  }, 60_000);
+
+  test("rejects finish fired while bytes or slots remain pending", async () => {
+    const lossy: PacerEvent[] = [
+      { type: "slot_queued", backlog: 1 },
+      { type: "finish_fired", pending: 5, slots: 1 },
+    ];
+    const tlc = await checkTraceWithTlc("selfcheck-loss", lossy);
+    expect(tlc.violated).toBe("TraceNoLossAtFinish");
+  }, 60_000);
+});
+
+describe("next-frame TUI trace against StreamTailTrace", () => {
+  test("fixture (a): 24-word complete paragraph appears in one paint frame without intermediate word steps and passes TLC", async () => {
     const burst = words("pa", 1, 24);
     const run = await runFixtureInTui(
       "burst24",
       "1111",
       () =>
         sseResponse(async (send, finish) => {
-          send(`${burst} `);
+          send(`${burst}\n\n`);
           await Bun.sleep(220);
           for (let i = 1; i <= 4; i++) {
-            send(`ps0${i} `);
+            send(`ps0${i}\n`);
             await Bun.sleep(30);
           }
           finish();
@@ -451,18 +460,18 @@ describe("paced TUI trace against StreamTailTrace", () => {
       { frameWords: FIXTURE_A_WORDS, expectedEndText: "ps04" },
     );
 
+    const burstPaint = newWordsPerFrame(run.frames, FIXTURE_A_BURST_WORDS);
     const reveals = run.events.filter((e) => e.type === "reveal");
-    const largestReveal = Math.max(0, ...reveals.map((e) => (e.type === "reveal" ? e.k : 0)));
     console.log(
-      `[fixture a] binary=${binary} maxNewWordsPerFrame=${run.maxNewWordsPerFrame} deltas=${JSON.stringify(run.wordDeltas)} largestReveal=${largestReveal} events=${run.events.length}`,
+      `[fixture a] binary=${binary} burstDeltas=${JSON.stringify(burstPaint.deltas)} allDeltas=${JSON.stringify(run.wordDeltas)} events=${run.events.length}`,
     );
     expect(run.stderr).toBe("");
     expect(run.fullScreen).toContain("pa01");
     expect(run.fullScreen).toContain("ps04");
-    // Every word reached the tape, so no frame was missed.
     expect(run.wordsSeen.size).toBe(28);
-    expect(run.maxNewWordsPerFrame).toBeLessThanOrEqual(MAX_NEW_WORDS_PER_FRAME_A);
-
+    // All 24 words of the complete paragraph appear together in one paint frame.
+    expect(burstPaint.seen.size).toBe(24);
+    expect(burstPaint.deltas).toEqual([24]);
     expect(reveals.length).toBeGreaterThan(0);
 
     const tlc = await checkTraceWithTlc("burst24", run.events);
@@ -484,7 +493,7 @@ describe("paced TUI trace against StreamTailTrace", () => {
           await Bun.sleep(40);
           send("const gamma = alpha + beta;\n```\n\n");
           await Bun.sleep(220);
-          send(closeProse);
+          send(`${closeProse}\n\n`);
           finish();
         }),
       { expectedEndText: "pb24" },
@@ -504,38 +513,35 @@ describe("paced TUI trace against StreamTailTrace", () => {
     expect(tlc.violated).toBe("NotAllMatched");
   }, 60_000);
 
-  test("fixture (c): 60-word paragraph before finish exercises finish deadline and passes TLC", async () => {
+  test("fixture (c): 60-word paragraph before finish shows in one paint frame without post-finish animation and passes TLC", async () => {
     const para60 = words("pc", 1, 60);
     const run = await runFixtureInTui(
       "finish60",
       "3333",
       () =>
         sseResponse(async (send, finish) => {
-          send(para60);
+          send(`${para60}\n\n`);
           finish();
         }),
-      { expectedEndText: "pc60" },
+      { frameWords: FIXTURE_C_WORDS, expectedEndText: "pc60" },
     );
 
-    console.log(`[fixture c] binary=${binary} events=${run.events.length}`);
+    console.log(`[fixture c] binary=${binary} deltas=${JSON.stringify(run.wordDeltas)} events=${run.events.length}`);
     expect(run.stderr).toBe("");
     expect(run.fullScreen).toContain("pc01");
     expect(run.fullScreen).toContain("pc60");
+    expect(run.wordsSeen.size).toBe(60);
+    expect(run.wordDeltas).toEqual([60]);
 
     const reveals = run.events.filter((e) => e.type === "reveal");
     expect(reveals.length).toBeGreaterThan(0);
-    expect(run.events.some((e) => e.type === "finish_deferred")).toBe(true);
-    expect(run.events.some((e) => e.type === "finish_fired")).toBe(true);
 
     const tlc = await checkTraceWithTlc("finish60", run.events);
     console.log(`[fixture c TLC] violated=${tlc.violated} distinct=${tlc.distinctStates} ms=${tlc.durationMs}`);
     expect(tlc.violated).toBe("NotAllMatched");
   }, 60_000);
 
-  test("fixture (d): the line after a rule reveals word by word, as the line before it", async () => {
-    // From #5614's deep review: the rule dropped the tail the screen had let
-    // go of, but the pacer still counted its words as shown, and the next
-    // line waited behind the shown words typing again, so it showed whole.
+  test("fixture (d): complete paragraph after a rule shows together in one paint frame and passes TLC", async () => {
     const before = words("pd", 1, 12);
     const after = words("pe", 1, 12);
     const run = await runFixtureInTui(
@@ -543,21 +549,21 @@ describe("paced TUI trace against StreamTailTrace", () => {
       "4444",
       () =>
         sseResponse(async (send, finish) => {
-          send(`${before} `);
+          send(`${before}\n\n`);
           await Bun.sleep(400);
-          send(`\n\n---\n${after} `);
+          send(`---\n\n${after}\n\n`);
           await Bun.sleep(400);
           finish();
         }),
       { frameWords: FIXTURE_D_WORDS, expectedEndText: "pe12" },
     );
 
-    console.log(`[fixture d] binary=${binary} maxNewWordsPerFrame=${run.maxNewWordsPerFrame} deltas=${JSON.stringify(run.wordDeltas)} events=${run.events.length}`);
+    console.log(`[fixture d] binary=${binary} deltas=${JSON.stringify(run.wordDeltas)} events=${run.events.length}`);
     expect(run.stderr).toBe("");
     expect(run.fullScreen).toContain("pd12");
     expect(run.fullScreen).toContain("pe12");
     expect(run.wordsSeen.size).toBe(12);
-    expect(run.maxNewWordsPerFrame).toBeLessThanOrEqual(MAX_NEW_WORDS_PER_FRAME_D);
+    expect(run.wordDeltas).toEqual([12]);
 
     const tlc = await checkTraceWithTlc("rule", run.events);
     console.log(`[fixture d TLC] violated=${tlc.violated} distinct=${tlc.distinctStates} ms=${tlc.durationMs}`);
