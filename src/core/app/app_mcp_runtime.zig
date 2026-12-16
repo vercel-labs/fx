@@ -1235,7 +1235,7 @@ pub const State = struct {
     pub fn hostMenuFilterChanged(self: *State, filter: []const u8) void {
         if (!self.host_menu.active or self.host_menu.screen != .server) return;
         const view = mcp_menu.viewOf(&self.host_menu, self.host_menu_rows, filter, self.host_menu_tools, &.{});
-        mcp_menu.filterChanged(&self.host_menu, view, filter.len > 0);
+        mcp_menu.filterChanged(&self.host_menu, view);
     }
 
     pub fn closeHostMenu(self: *State) void {

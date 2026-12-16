@@ -796,8 +796,9 @@ fn continue_steering_after_stop(
     finalization: *TurnFinalizationGuard,
     turn_id: u64,
     stop_state: *CommonStopState,
+    kind: worker_runtime.SteeringBoundaryKind,
 ) !bool {
-    const action = try observe_steering_boundary(deps, arena, arena, within_turn_suffix, finalization, turn_id, .finalizing);
+    const action = try observe_steering_boundary(deps, arena, arena, within_turn_suffix, finalization, turn_id, kind);
     if (action != .continued) return false;
     stop_state.retained_candidate = null;
     stop_state.latest_partial = null;
@@ -841,7 +842,12 @@ fn continueAfterFxStopAllowed(
     reply: []const u8,
     can_continue: bool,
 ) !bool {
-    if (can_continue and try continue_steering_after_stop(deps, arena, within_turn_suffix, finalization, turn_id, stop_state)) return true;
+    // While the user's Stop hooks can still continue the turn, this is not its final boundary, so it keeps the turn
+    // open to steering and mail (`tests/tla/subagent/MainMail.tla`: only a final boundary closes the turn).
+    const user_stop_may_continue = user_stop_message != null or
+        user_hooks.stopPending(stop_state.user_stop_continuations, stop_state.user_stop_done);
+    const kind: worker_runtime.SteeringBoundaryKind = if (user_stop_may_continue) .model else .finalizing;
+    if (can_continue and try continue_steering_after_stop(deps, arena, within_turn_suffix, finalization, turn_id, stop_state, kind)) return true;
     const message = user_stop_message orelse if (can_continue)
         user_hooks.stop(arena, reply, stop_state.user_stop_continuations)
     else
@@ -855,7 +861,31 @@ fn continueAfterFxStopAllowed(
         });
         return true;
     }
-    return can_continue and try continue_steering_after_stop(deps, arena, within_turn_suffix, finalization, turn_id, stop_state);
+    return can_continue and try continue_steering_after_stop(deps, arena, within_turn_suffix, finalization, turn_id, stop_state, .finalizing);
+}
+
+/// Settles a cancel that steering asked for as a finished reply's tools phase ended, before the reply's Stop hooks
+/// run. A steer that can join joins now, as one typed during those hooks stops them. A prompt that cannot join, such
+/// as an image, leaves the hooks to judge the reply, and the turn then ends completed so the prompt runs next. With
+/// no step left nothing joins: the cancel is spent, and the prompt waits for the next turn (RULES.md R3.8). True
+/// when steering joined the turn, which goes on to its next step.
+fn settleSteeringAfterReply(
+    deps: *const AgentRuntimeDeps,
+    arena: Allocator,
+    within_turn_suffix: *std.ArrayList(ChatMessage),
+    finalization: *TurnFinalizationGuard,
+    turn_id: u64,
+    cancel_flag: *const std.atomic.Value(bool),
+    reply: []const u8,
+    provider_replay: ?types.ProviderReplay,
+    step_left: bool,
+) !bool {
+    if (!cancel_flag.load(.seq_cst)) return false;
+    if (!step_left) {
+        _ = try take_steering_boundary(deps, finalization, arena, turn_id, .release);
+        return false;
+    }
+    return append_pending_steering_after_assistant(deps, arena, within_turn_suffix, finalization, turn_id, reply, provider_replay, .model);
 }
 
 /// The resend a step's request planned after a failed attempt.
@@ -5190,8 +5220,9 @@ test "a saved note's file that the read policy refuses is not read, and one that
     var notes = [_]types.PersistedContextNote{.{ .text = @constCast("note"), .after_tool_step_count = 0, .sources = &sources }};
     var state: context_contract.DeliveryState = .{};
     var replaced: std.ArrayList([]const u8) = .empty;
+    var remindable: std.ArrayList([]const u8) = .empty;
     var note_stamps: std.ArrayList(types.ContextNoteSource) = .empty;
-    try seedNoteSources(arena, &state, &replaced, null, &note_stamps, SeedHost.files, guard, &notes);
+    try seedNoteSources(arena, &state, &replaced, &remindable, .recovered, &note_stamps, SeedHost.files, guard, &notes);
 
     // Only the file inside the workspace was read, and its failed read did
     // not make it look gone.
@@ -5223,12 +5254,50 @@ test "a saved deletion note ends what an older note delivered, also when the fil
     var replaced: std.ArrayList([]const u8) = .empty;
     var remindable: std.ArrayList([]const u8) = .empty;
     var note_stamps: std.ArrayList(types.ContextNoteSource) = .empty;
-    try seedNoteSources(arena, &state, &replaced, &remindable, &note_stamps, SeedHost.files, .{ .workspace_root = "/workspace" }, &notes);
+    try seedNoteSources(arena, &state, &replaced, &remindable, .earlier, &note_stamps, SeedHost.files, .{ .workspace_root = "/workspace" }, &notes);
 
     // The model last read that both files are gone, so neither counts as
     // delivered and no reminder says their rules still apply.
     try std.testing.expectEqual(@as(usize, 0), state.delivered_sources.items.len);
     try std.testing.expectEqual(@as(usize, 0), remindable.items.len);
+    try std.testing.expectEqual(@as(usize, 2), replaced.items.len);
+}
+
+test "a recovered turn's own notes end the reminders an earlier turn's notes left" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const deleted_path = "/workspace/sub/AGENTS.md";
+    const sent_again = "/workspace/again/AGENTS.md";
+    const current_stamp = SeedHost.files.sourceStamp(arena, deleted_path);
+    var earlier_sources = [_]types.ContextNoteSource{
+        .{ .path = deleted_path, .stamp = current_stamp },
+        .{ .path = sent_again, .stamp = current_stamp },
+        .{ .path = SeedHost.broken, .stamp = 9 },
+    };
+    var recovered_sources = [_]types.ContextNoteSource{
+        .{ .path = deleted_path, .stamp = 0 },
+        .{ .path = sent_again, .stamp = current_stamp },
+        .{ .path = SeedHost.broken, .stamp = 0 },
+    };
+    var earlier_notes = [_]types.PersistedContextNote{.{ .text = @constCast("rules"), .after_tool_step_count = 0, .sources = &earlier_sources }};
+    var recovered_notes = [_]types.PersistedContextNote{.{ .text = @constCast("update"), .after_tool_step_count = 1, .sources = &recovered_sources }};
+    const history = [_]types.HistoryTurn{.{ .assistant = .{
+        .user = .{ .text = @constCast("question") },
+        .assistant = @constCast("answer"),
+        .execution = .{ .context_notes = &earlier_notes },
+    } }};
+    var state: context_contract.DeliveryState = .{};
+    var replaced: std.ArrayList([]const u8) = .empty;
+    var remindable: std.ArrayList([]const u8) = .empty;
+    var note_stamps: std.ArrayList(types.ContextNoteSource) = .empty;
+    try seedNoteDeliveredSources(arena, &state, &replaced, &remindable, &note_stamps, SeedHost.files, .{ .workspace_root = "/workspace" }, &history, .{ .context_notes = &recovered_notes });
+
+    // The recovered turn last said two files are gone and sent the third in
+    // this very turn, so no reminder may say the earlier rules still apply.
+    try std.testing.expectEqual(@as(usize, 0), remindable.items.len);
+    try std.testing.expectEqual(@as(usize, 1), state.delivered_sources.items.len);
+    try std.testing.expectEqualStrings(sent_again, state.delivered_sources.items[0]);
     try std.testing.expectEqual(@as(usize, 2), replaced.items.len);
 }
 
@@ -5253,7 +5322,8 @@ fn heldContains(held: []const context_contract.HeldRule, path: []const u8) bool 
 /// counting as delivered, and the next tool call that reaches it delivers its
 /// current rules in a new note. A note a compaction dropped is not counted
 /// either. Files an earlier turn's note delivered also go to `remindable`;
-/// the recovered turn's own notes do not.
+/// the recovered turn's own notes take files out of it, as this turn's
+/// notes do.
 fn seedNoteDeliveredSources(
     arena: Allocator,
     state: *context_contract.DeliveryState,
@@ -5271,10 +5341,14 @@ fn seedNoteDeliveredSources(
             .interrupted => |entry| entry.execution,
             .compacted_summary => continue,
         };
-        try seedNoteSources(arena, state, replaced, remindable, note_stamps, instruction_files, guard, execution.context_notes);
+        try seedNoteSources(arena, state, replaced, remindable, .earlier, note_stamps, instruction_files, guard, execution.context_notes);
     }
-    if (recovery) |execution| try seedNoteSources(arena, state, replaced, null, note_stamps, instruction_files, guard, execution.context_notes);
+    if (recovery) |execution| try seedNoteSources(arena, state, replaced, remindable, .recovered, note_stamps, instruction_files, guard, execution.context_notes);
 }
+
+/// Which turn saved the notes being seeded. A reminder repeats rules an
+/// earlier turn sent; a file the recovered turn sent is already in it.
+const NoteTurn = enum { earlier, recovered };
 
 /// What a turn may learn about a file that a saved note names (D93).
 const NoteSourceGuard = struct {
@@ -5302,20 +5376,22 @@ fn seedNoteSources(
     arena: Allocator,
     state: *context_contract.DeliveryState,
     replaced: *std.ArrayList([]const u8),
-    remindable: ?*std.ArrayList([]const u8),
+    remindable: *std.ArrayList([]const u8),
+    turn: NoteTurn,
     note_stamps: *std.ArrayList(types.ContextNoteSource),
     instruction_files: context_contract.InstructionFiles,
     guard: NoteSourceGuard,
     notes: []const types.PersistedContextNote,
 ) Allocator.Error!void {
-    for (notes) |note| try seedRuleSources(arena, state, replaced, remindable, note_stamps, instruction_files, guard, note.sources);
+    for (notes) |note| try seedRuleSources(arena, state, replaced, remindable, turn, note_stamps, instruction_files, guard, note.sources);
 }
 
 fn seedRuleSources(
     arena: Allocator,
     state: *context_contract.DeliveryState,
     replaced: *std.ArrayList([]const u8),
-    remindable: ?*std.ArrayList([]const u8),
+    remindable: *std.ArrayList([]const u8),
+    turn: NoteTurn,
     note_stamps: *std.ArrayList(types.ContextNoteSource),
     instruction_files: context_contract.InstructionFiles,
     guard: NoteSourceGuard,
@@ -5342,7 +5418,7 @@ fn seedRuleSources(
             });
             if (!containsString(replaced.items, source.path)) try replaced.append(arena, try arena.dupe(u8, source.path));
             removeString(&state.delivered_sources, source.path);
-            if (remindable) |list| removeString(list, source.path);
+            removeString(remindable, source.path);
             continue;
         }
         // A later note delivered this file again after it changed.
@@ -5350,8 +5426,10 @@ fn seedRuleSources(
         if (!containsString(state.delivered_sources.items, source.path)) {
             try state.delivered_sources.append(arena, try arena.dupe(u8, source.path));
         }
-        const list = remindable orelse continue;
-        if (!containsString(list.items, source.path)) try list.append(arena, try arena.dupe(u8, source.path));
+        switch (turn) {
+            .earlier => if (!containsString(remindable.items, source.path)) try remindable.append(arena, try arena.dupe(u8, source.path)),
+            .recovered => removeString(remindable, source.path),
+        }
     }
 }
 
@@ -5376,8 +5454,7 @@ fn rebuildRuleDelivery(
     try seedNoteDeliveredSources(arena, state, replaced, remindable, &stamps, files, guard, history, null);
     for (suffix) |message| {
         if (message.role != .system or !message.context_note) continue;
-        try seedRuleSources(arena, state, replaced, null, &stamps, files, guard, message.context_note_sources);
-        for (message.context_note_sources) |source| removeString(remindable, source.path);
+        try seedRuleSources(arena, state, replaced, remindable, .recovered, &stamps, files, guard, message.context_note_sources);
     }
     debug_trace.logf("context", "rebuilt rule delivery after compaction delivered={d} reminders={d}", .{ state.delivered_sources.items.len, remindable.items.len });
 }
@@ -6483,17 +6560,20 @@ fn appendTurnPiece(
     if (deps.session_log_turns) finalization.turn_saved = true;
 }
 
-/// Every line the turn wrote, its prompt first, reaches the disk before its
-/// request leaves fx: a hard stop after the model has the prompt never loses
-/// it (`RULES.md` R3.4). Called after the last write before each send.
-fn syncBeforeSend(deps: *const AgentRuntimeDeps, step_ctx: TraceContext) !void {
+/// Every line the turn wrote reaches the disk before the next thing fx
+/// cannot take back: its request leaving fx (`send`), so a hard stop after
+/// the model has the prompt never loses it (`RULES.md` R3.4), or its step's
+/// tools running (`tools`), so a machine crash after a tool's effect still
+/// finds the call saved as running and the model reads that it may have
+/// partly run (D28, D124). Called after the last write before each.
+fn syncBefore(deps: *const AgentRuntimeDeps, step_ctx: TraceContext, comptime what: enum { send, tools }) !void {
     const sync = deps.sync_session_log orelse return;
     const sync_started_ns = io_mod.nanoTimestamp();
     sync(deps.ctx) catch |err| {
-        debug_trace.eventf("session", "sync_before_send_failed", step_ctx, "err={s}", .{@errorName(err)});
+        debug_trace.eventf("session", "sync_before_" ++ @tagName(what) ++ "_failed", step_ctx, "err={s}", .{@errorName(err)});
         return err;
     };
-    debug_trace.eventf("session", "synced_before_send", step_ctx, "sync_us={d}", .{@divTrunc(io_mod.nanoTimestamp() - sync_started_ns, std.time.ns_per_us)});
+    debug_trace.eventf("session", "synced_before_" ++ @tagName(what), step_ctx, "sync_us={d}", .{@divTrunc(io_mod.nanoTimestamp() - sync_started_ns, std.time.ns_per_us)});
 }
 
 /// Saves the turn's user message through `append_turn_piece` as the turn
@@ -6594,6 +6674,7 @@ const CacheWarmingRequest = struct {
     body: ?[]const u8,
     session_id: ?[]const u8,
     agent_trace: agent_stream_provider.AgentTrace,
+    trace_chat: u64,
     api_key: []const u8,
     credential_source: ?types.CredentialSource,
     account_id: ?[]const u8,
@@ -6617,6 +6698,7 @@ fn armCacheWarming(deps: *const AgentRuntimeDeps, request: CacheWarmingRequest) 
         .model = request.candidate.model,
         .session_id = request.session_id,
         .agent_trace = request.agent_trace,
+        .trace_chat = request.trace_chat,
         .body = body,
         .api_key = request.api_key,
         .credential_source = request.credential_source,
@@ -9474,6 +9556,7 @@ pub fn processAgentPrompt(
     const traced_subagent_id: u64 = if (effective_config.origin == .subagent) effective_config.subagent_id else 0;
     if (traced_subagent_id != 0) diagnostics.recordSubagentTurnStart(.{
         .subagent_id = traced_subagent_id,
+        .chat = effective_config.trace_chat,
         .session_id = effective_lifecycle.scope.session_id orelse "",
         .model = effective_job.model,
         .effort = effective_job.agent_settings.effort.label(),
@@ -10256,7 +10339,7 @@ fn processQueuedPromptInner(
         if (config.origin == .root) job.prompt else "",
     );
     const turn_id = job.turn_id;
-    var finish_trace = PromptFinishTrace{ .ctx = .{ .turn_id = turn_id, .subagent_id = config.subagent_id } };
+    var finish_trace = PromptFinishTrace{ .ctx = .{ .turn_id = turn_id, .subagent_id = config.subagent_id, .chat = config.trace_chat } };
     inner_scope.finish_trace = &finish_trace;
     inner_scope.trace_error_armed = true;
 
@@ -12525,7 +12608,7 @@ fn processQueuedPromptLoop(
         };
         defer step_scope.release();
         errdefer step_scope.on_error = true;
-        const step_ctx: TraceContext = .{ .turn_id = turn_id, .step_id = debug_trace.nextStepId(), .subagent_id = config.subagent_id };
+        const step_ctx: TraceContext = .{ .turn_id = turn_id, .step_id = debug_trace.nextStepId(), .subagent_id = config.subagent_id, .chat = config.trace_chat };
         const presentation_group_id = runtime_tool_presentation.presentationGroupForStep(
             active_presentation_group_id,
             turn_id,
@@ -13579,7 +13662,7 @@ fn processQueuedPromptLoop(
                 // Its record goes on the turn that write opened.
                 request_recovery.flushRecord();
             }
-            try syncBeforeSend(deps, step_ctx);
+            try syncBefore(deps, step_ctx, .send);
             // The write just made keeps the try of a resend of fx's own, so
             // the failed call before it shows now and a death from here on
             // leaves the same row after a resume.
@@ -13607,7 +13690,7 @@ fn processQueuedPromptLoop(
                     // all, once its send's record is saved again and synced.
                     .go_on => {
                         try request_recovery.reopenAfterYield();
-                        try syncBeforeSend(deps, step_ctx);
+                        try syncBefore(deps, step_ctx, .send);
                     },
                     .cancelled => {
                         // The request never went out, so its token count
@@ -13718,6 +13801,9 @@ fn processQueuedPromptLoop(
                 .provider_attempt_owner = .agent,
             };
             request_recovery.beginSend();
+            // Each send's trace record names its try, so a trace links a
+            // failed try to the one that answered.
+            model_request.trace_ctx.try_number = request_recovery.tryNumber();
             const streamed = streamMainCompletion(deps, arena, model_request, if (user_hooks.active()) &user_hooks else null);
             request_recovery.endSend();
             stream_result = streamed catch |err| {
@@ -14049,6 +14135,7 @@ fn processQueuedPromptLoop(
                     .body = prepared_request_body,
                     .session_id = lifecycle.scope.session_id,
                     .agent_trace = lifecycle.agentTrace(),
+                    .trace_chat = config.trace_chat,
                     .api_key = active_api_key,
                     .credential_source = job.credential_source,
                     .account_id = job.account_id,
@@ -15444,6 +15531,7 @@ fn processQueuedPromptLoop(
             diagnostics.recordOutputLimitStop(.{
                 .model = job.model,
                 .subagent_id = config.subagent_id,
+                .chat = config.trace_chat,
                 .turn_id = turn_id,
                 .step_id = step_ctx.step_id,
                 .output_limit = sent_output_limit,
@@ -15532,6 +15620,7 @@ fn processQueuedPromptLoop(
             diagnostics.recordOutputLimitStop(.{
                 .model = job.model,
                 .subagent_id = config.subagent_id,
+                .chat = config.trace_chat,
                 .turn_id = turn_id,
                 .step_id = step_ctx.step_id,
                 .output_limit = sent_output_limit,
@@ -15651,6 +15740,10 @@ fn processQueuedPromptLoop(
                 try replayForProviderReply(deps, arena, final_provider_replay, history_text, completion.content orelse "")
             else
                 try deps.agent_stream_provider.projectReplay(arena, final_provider_replay, &.{}, false, true);
+            if (try settleSteeringAfterReply(deps, arena, &within_turn_suffix, finalization, turn_id, config.cancel_flag, history_text, history_replay, agent_steps.allowsStep(config.agent_step_limit, step + 1))) {
+                try endReply(deps);
+                continue;
+            }
 
             // The user's Stop hooks judge the reply first when fx's own Stop has nothing to run, so a reply they let
             // end follows the normal steering and finish path below. Only a continue request takes the open branch.
@@ -16252,6 +16345,7 @@ fn processQueuedPromptLoop(
                 provider_replay,
         );
         try appendRunningToolCalls(deps, finalization, job, within_turn_suffix.items, effective_tool_calls);
+        if (effective_tool_calls.len > 0) try syncBefore(deps, step_ctx, .tools);
 
         const step_has_content = !terminal_provider_completion and completion.content != null and completion.content.?.len > 0;
         empty_reply_nudged = false;
@@ -16475,7 +16569,7 @@ fn processQueuedPromptLoop(
                             "call_id={s} tool_name={s}",
                             .{ parallel_call.id, parallel_call.name },
                         );
-                        tooling_tool_admission.recordReusedReviewHold(parallel_call, hold, config.origin == .subagent);
+                        tooling_tool_admission.recordReusedReviewHold(parallel_call, hold, config.origin == .subagent, config.trace_chat);
                     }
                     const maybe_parallel_permission: ?command_admission.PermissionOutcome = if (parallel_preserved_review_hold) |outcome|
                         outcome
@@ -17551,7 +17645,7 @@ fn processQueuedPromptLoop(
             }
             // The review hold decides the call only when nothing before it does.
             if (live_target_failure == null and preserved_denial == null) {
-                if (preserved_review_hold) |hold| tooling_tool_admission.recordReusedReviewHold(execution_call, hold, config.origin == .subagent);
+                if (preserved_review_hold) |hold| tooling_tool_admission.recordReusedReviewHold(execution_call, hold, config.origin == .subagent, config.trace_chat);
             }
             const maybe_permission: ?command_admission.PermissionOutcome = if (live_cancelled)
                 null
@@ -18689,6 +18783,10 @@ fn processQueuedPromptLoop(
             runtime_assistant_stream.endToolsPhase(&stream_ctx);
             const final_text = try runtime_assistant_stream.normalizeAssistantTextForDisplay(arena, raw_final);
             const rendered = if (final_text.len > 0) final_text else "Done.";
+            if (try settleSteeringAfterReply(deps, arena, &within_turn_suffix, finalization, turn_id, config.cancel_flag, raw_final, terminal_replay, agent_steps.allowsStep(config.agent_step_limit, step + 1))) {
+                try endReply(deps);
+                continue;
+            }
 
             // The user's Stop hooks judge the reply first when fx's own Stop has nothing to run, so a reply they let
             // end follows the normal steering and finish path below. Only a continue request takes the open branch.

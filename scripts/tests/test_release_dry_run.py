@@ -18,6 +18,7 @@ from scripts.tests.workflow_text import (
     WORKFLOWS,
     first_code_line,
     has_line,
+    permissions_entries,
     top_level_block,
     workflow_job,
     workflow_jobs,
@@ -228,8 +229,7 @@ class TriggerAndSafetyTests(unittest.TestCase):
 
     def test_no_job_waits_for_a_person_or_can_publish(self) -> None:
         workflow = dry_run()
-        permissions = without_lines(top_level_block(workflow, "permissions"), "#", "\n")
-        self.assertEqual("  contents: read\n", permissions)
+        self.assertEqual({"contents": "read"}, permissions_entries(workflow, ""))
         for job, body in workflow_jobs(workflow).items():
             with self.subTest(job):
                 self.assertNotIn("environment:", body)
