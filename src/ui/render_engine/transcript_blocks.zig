@@ -128,7 +128,7 @@ pub const ToolDetailRecord = struct {
     /// for a call that has not started or a restored row.
     cancelled_summary: ?[]u8 = null,
     stopped_question: bool = false,
-    toolbox_opened_skill: bool = false,
+    toolbox_entry: ?types.ToolboxEntryKind = null,
     invalid_field_count: u16 = 0,
 
     pub fn isCapturedCommand(self: ToolDetailRecord) bool {

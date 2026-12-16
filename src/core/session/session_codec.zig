@@ -1743,6 +1743,7 @@ noinline fn writeHistoryTurnTo(writer: *std.Io.Writer, turn: session.HistoryTurn
             try writer.writeByte(']');
             try writer.writeAll(",\"terminal_reason\":");
             try writeJsonString(writer, @tagName(entry.terminal_reason));
+            if (entry.steering_handoff) try writer.writeAll(",\"steering_handoff\":true");
             if (entry.cancellation_origin == .compaction) {
                 try writer.writeAll(",\"cancellation_origin\":\"compaction\"");
             }
@@ -1922,6 +1923,7 @@ pub fn parseHistoryTurnWithImages(
             has_presentation,
             has_terminal_reason,
             has_cancellation_origin,
+            source.get("steering_handoff") != null,
         );
         const user = try parseUserTurn(alloc, object.get("user") orelse return error.InvalidSessionFormat, sources);
         errdefer session.freeUserTurn(alloc, user);
@@ -1938,6 +1940,8 @@ pub fn parseHistoryTurnWithImages(
             try parseInterruptedTerminalReason(object, "terminal_reason")
         else
             types.InterruptedTerminalReason.cancelled;
+        const steering_handoff = object.get("steering_handoff") != null and try requireBool(object, "steering_handoff");
+        if (steering_handoff and (terminal_reason != .cancelled or tool_call != null)) return error.InvalidSessionFormat;
         const cancellation_origin: types.CancellationOrigin = if (has_cancellation_origin)
             std.meta.stringToEnum(types.CancellationOrigin, try requireString(object, "cancellation_origin")) orelse
                 return error.InvalidSessionFormat
@@ -1974,6 +1978,7 @@ pub fn parseHistoryTurnWithImages(
             .cancelled_command = cancelled_command,
             .terminal_reason = terminal_reason,
             .cancellation_origin = cancellation_origin,
+            .steering_handoff = steering_handoff,
         } };
     }
     return error.InvalidSessionFormat;
@@ -5109,8 +5114,9 @@ fn exactInterruptedHistoryObject(
     has_presentation: bool,
     has_terminal_reason: bool,
     has_cancellation_origin: bool,
+    has_steering_handoff: bool,
 ) !std.json.ObjectMap {
-    var keys: [9][]const u8 = undefined;
+    var keys: [10][]const u8 = undefined;
     keys[0] = "kind";
     keys[1] = "user";
     keys[2] = "assistant";
@@ -5127,6 +5133,10 @@ fn exactInterruptedHistoryObject(
     }
     if (has_terminal_reason) {
         keys[len] = "terminal_reason";
+        len += 1;
+    }
+    if (has_steering_handoff) {
+        keys[len] = "steering_handoff";
         len += 1;
     }
     if (has_cancellation_origin) {
@@ -6907,6 +6917,24 @@ test "durable cancellation provenance defaults old records and preserves ordinar
     defer out.deinit();
     try writeHistoryTurn(&out.writer, turn);
     try std.testing.expectEqualStrings(old[0 .. old.len - 1] ++ ",\"terminal_reason\":\"cancelled\"}", out.written());
+}
+
+test "journal and checkpoint history preserve a steering handoff" {
+    const alloc = std.testing.allocator;
+    const turn: session.HistoryTurn = .{ .interrupted = .{
+        .user = .{ .text = @constCast("start") },
+        .assistant = @constCast("partial"),
+        .steering_handoff = true,
+    } };
+    var out: std.Io.Writer.Allocating = .init(alloc);
+    defer out.deinit();
+    try writeHistoryTurn(&out.writer, turn);
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, out.written(), .{});
+    defer parsed.deinit();
+    const decoded = try parseHistoryTurn(alloc, parsed.value);
+    defer session.freeHistoryTurn(alloc, decoded);
+    try std.testing.expect(decoded.interrupted.steering_handoff);
+    try std.testing.expectEqualStrings("partial", decoded.interrupted.assistant.?);
 }
 
 test "durable cancellation provenance roundtrips and cleans allocation failures" {

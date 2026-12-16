@@ -114,7 +114,7 @@ def case_arms(text: str) -> list[CaseArm]:
     return arms
 
 
-def _arm_matches(arm: CaseArm, path: str) -> bool:
+def arm_matches(arm: CaseArm, path: str) -> bool:
     # A case pattern's `*` also matches `/`, as fnmatch's does.
     return any(fnmatch.fnmatchcase(path, pattern) for pattern in arm.patterns)
 
@@ -191,12 +191,12 @@ class DetectorRunner:
         return frozenset(name for name, _, value in (line.partition("=") for line in lines) if value == "true")
 
 
-def _first_arms(text: str, path: str) -> tuple[int | None, ...]:
+def first_arms(text: str, path: str) -> tuple[int | None, ...]:
     """For each `case "$path" in` block, the arm, counted from 0 over all
     blocks, that takes `path` first, or None. Bash runs only that arm."""
     arms = case_arms(text)
     blocks = sorted({arm.block for arm in arms})
-    return tuple(next((i for i, arm in enumerate(arms) if arm.block == block and _arm_matches(arm, path)), None) for block in blocks)
+    return tuple(next((i for i, arm in enumerate(arms) if arm.block == block and arm_matches(arm, path)), None) for block in blocks)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -223,8 +223,8 @@ def _keep_detector(detector: str, old: str, new: str, files: dict[str, str], che
         old_arms, new_arms = case_arms(old), case_arms(new)
         if len(old_arms) != len(new_arms):
             raise MoveError(f"{detector}: the rewrite changed its case arms")
-        for first in _first_arms(old, old_path):
-            if first is not None and not _arm_matches(new_arms[first], new_path):
+        for first in first_arms(old, old_path):
+            if first is not None and not arm_matches(new_arms[first], new_path):
                 new = _add_to_arm(new, new_arms[first], new_path)
                 new_arms = case_arms(new)
                 added += 1
@@ -259,7 +259,7 @@ def _same_detector_arms(detector: str, old: str, new: str, files: dict[str, str]
 
         return f"{detector} takes {old_path} in `{shown(before, case_arms(old))}` but {new_path} in `{shown(after, case_arms(text))}`"
 
-    check = _DetectorCheck(before=lambda path: _first_arms(old, path), after=_first_arms, differ=differ)
+    check = _DetectorCheck(before=lambda path: first_arms(old, path), after=first_arms, differ=differ)
     return _keep_detector(detector, old, new, files, check)
 
 
