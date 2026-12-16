@@ -6118,9 +6118,10 @@ pub const TranscriptNotebook = struct {
     folded_command_blocks: std.ArrayList(FoldedCommandBlock) = .empty,
     command_output_blocks: std.ArrayList(CommandOutputBlock) = .empty,
     /// What the last sync of every command block rendered for, or null
-    /// when a write left blocks whose entries do not show what they render,
-    /// as a resumed history's detached finishes do until its finish step
-    /// syncs them. When it differs from now, the next sync syncs every block
+    /// when a change left blocks not marked stale whose entries do not show
+    /// what they render, as a resumed history's detached finishes do until
+    /// its finish step syncs them. When it differs from now, the next sync
+    /// syncs every block; otherwise only the stale ones
     /// (`command_output_runtime.syncCommandOutputBlockEntriesAt`).
     command_entries_sync_key: ?u64 = null,
     full_transcript_content_revision: u64 = 0,
@@ -8159,7 +8160,13 @@ pub const TranscriptRuntime = struct {
                     const same_entry = command_output_runtime.commandBlockOwnsDetailOutput(block, detail.*);
                     const same_lifecycle = command_output_runtime.sameLifecycleId(block.lifecycle_id, id);
                     if (same_entry or same_lifecycle) {
+                        // A trim that fails leaves its block marked stale, so
+                        // the next sync renders it. Tests stop at a block the
+                        // trim's sync found out of sync.
                         _ = command_output_runtime.trimFinishedCommandOutputBlock(self, alloc, block_index) catch |err| {
+                            if (@import("builtin").is_test and @as(anyerror, err) == error.TestOtherBlockOutOfSync) {
+                                std.debug.panic("trim of command block {d} found another block out of sync", .{block_index});
+                            }
                             debug_trace.logf("command_output", "trim skipped err={s}", .{@errorName(err)});
                         };
                         break;
@@ -8537,7 +8544,8 @@ pub const TranscriptRuntime = struct {
             null,
             self.latestCommandOutputEntryId(),
         );
-        if (try command_output_runtime.syncCommandOutputBlockEntries(self, alloc)) {
+        const block_index = self.latestCommandOutputBlockIndex() orelse return;
+        if (try command_output_runtime.syncCommandOutputBlockEntriesAt(self, alloc, block_index)) {
             try self.rebuildTranscriptCacheAfterStructuredRewrite(
                 alloc,
                 "historical command process presentation",
@@ -9089,6 +9097,11 @@ pub const TranscriptRuntime = struct {
         const detail = self.toolDetailPtr(entry_id).?;
         const detail_before = toolDetailContent(detail);
         defer self.noteToolDetailChange(detail, detail_before);
+        const presentation_changes = !std.meta.eql(detail.command_process_presentation, pending.command_process_presentation) or
+            (activity_kind == .command and detail.command_output_entry_id != pending.command_output_entry_id);
+        // The blocks that show the presentation before the change and after it.
+        if (presentation_changes) command_output_runtime.noteDetailPresentationChange(self, detail.*);
+        defer if (presentation_changes) command_output_runtime.noteDetailPresentationChange(self, detail.*);
         detail.activity_kind = activity_kind;
         detail.outcome = outcome;
         // A call that ran had its whole arguments: one that completed, or
@@ -9215,14 +9228,22 @@ pub const TranscriptRuntime = struct {
         pending.bytes = null;
         self.notebook.command_output_blocks.appendAssumeCapacity(pending.block.?);
         pending.block = null;
+        // Its entry is empty until a sync renders its process row.
+        command_output_runtime.noteBlockEntriesStale(self, self.notebook.command_output_blocks.items.len - 1);
         self.markTranscriptContentDirtyFrom(pending.entry_id);
     }
 
     fn latestCommandOutputEntryId(self: *const TranscriptRuntime) ?u32 {
+        const index = self.latestCommandOutputBlockIndex() orelse return null;
+        return command_output_runtime.commandBlockEntryId(self.notebook.command_output_blocks.items[index]);
+    }
+
+    /// The last command output block with an entry.
+    fn latestCommandOutputBlockIndex(self: *const TranscriptRuntime) ?usize {
         var index = self.notebook.command_output_blocks.items.len;
         while (index > 0) {
             index -= 1;
-            if (command_output_runtime.commandBlockEntryId(self.notebook.command_output_blocks.items[index])) |entry_id| return entry_id;
+            if (command_output_runtime.commandBlockEntryId(self.notebook.command_output_blocks.items[index]) != null) return index;
         }
         return null;
     }
@@ -21594,6 +21615,79 @@ fn testEntryIndex(runtime: *const TranscriptRuntime, entry_id: u32) usize {
     var index: usize = 0;
     while (runtime.notebook.entries.items[index].id() != entry_id) index += 1;
     return index;
+}
+
+/// Starts the command `id`, writes `text` to its block, and ends the block.
+/// In tests the end checks every other block with a full sync and fails with
+/// `error.TestOtherBlockOutOfSync` when one it skipped was stale.
+fn testRunCommandOutput(runtime: *TranscriptRuntime, alloc: Allocator, id: types.ToolLifecycleId, text: []const u8) !void {
+    try testStartCommand(runtime, alloc, id);
+    var metrics: Metrics = .{};
+    try runtime.writeCommandOutputChunkForLifecycle(alloc, &metrics, test_command_output_styles, id, .stdout, text, true);
+    try runtime.flushCommandOutputSummaryForLifecycle(alloc, &metrics, test_command_output_styles, id, true);
+}
+
+fn testEndCommand(runtime: *TranscriptRuntime, alloc: Allocator, id: types.ToolLifecycleId, exit_code: i32) !void {
+    _ = try runtime.applyToolLifecycle(alloc, .{ .terminal = .{
+        .id = id,
+        .outcome = .{ .kind = .completed, .summary = "Ran printf demo" },
+        .result_memory = .{ .command_process_presentation = .{ .exit_code = exit_code } },
+    } });
+}
+
+fn testEntriesShow(runtime: *const TranscriptRuntime, text: []const u8) bool {
+    for (runtime.notebook.entries.items) |entry| {
+        if (entry == .raw_bytes and std.mem.find(u8, entry.raw_bytes.bytes, text) != null) return true;
+    }
+    return false;
+}
+
+test "a command's exit code that comes after its block ended reaches its entries at the next command's end" {
+    const alloc = std.testing.allocator;
+    var runtime = testCommandOutputRuntime();
+    defer runtime.deinit(alloc);
+    const first = types.ToolLifecycleId{ .turn_id = 1, .call_id = "first" };
+    try testRunCommandOutput(&runtime, alloc, first, "one\n");
+    try testEndCommand(&runtime, alloc, first, 0);
+    const failed = types.ToolLifecycleId{ .turn_id = 1, .call_id = "failed" };
+    try testRunCommandOutput(&runtime, alloc, failed, "two\n");
+    try testEndCommand(&runtime, alloc, failed, 7);
+
+    try testRunCommandOutput(&runtime, alloc, .{ .turn_id = 1, .call_id = "next" }, "three\n");
+    try std.testing.expect(testEntriesShow(&runtime, "exit code 7"));
+}
+
+test "a failed command with no output gets its exit code into its entry at the next command's end" {
+    const alloc = std.testing.allocator;
+    var runtime = testCommandOutputRuntime();
+    defer runtime.deinit(alloc);
+    const first = types.ToolLifecycleId{ .turn_id = 1, .call_id = "first" };
+    try testRunCommandOutput(&runtime, alloc, first, "one\n");
+    try testEndCommand(&runtime, alloc, first, 0);
+    const failed = types.ToolLifecycleId{ .turn_id = 1, .call_id = "failed" };
+    try testStartCommand(&runtime, alloc, failed);
+    try testEndCommand(&runtime, alloc, failed, 7);
+
+    try testRunCommandOutput(&runtime, alloc, .{ .turn_id = 1, .call_id = "next" }, "three\n");
+    try std.testing.expect(testEntriesShow(&runtime, "exit code 7"));
+}
+
+test "a dropped status entry takes its exit code out of the output entries it leaves" {
+    const alloc = std.testing.allocator;
+    var runtime = testCommandOutputRuntime();
+    defer runtime.deinit(alloc);
+    const failed = types.ToolLifecycleId{ .turn_id = 1, .call_id = "failed" };
+    try testRunCommandOutput(&runtime, alloc, failed, "one\n");
+    const status_entry_id = runtime.toolActivityRecord(failed).?.entry_id;
+    try testEndCommand(&runtime, alloc, failed, 7);
+    try testRunCommandOutput(&runtime, alloc, .{ .turn_id = 1, .call_id = "second" }, "two\n");
+    _ = try runtime.applyToolLifecycle(alloc, .{ .turn_finished = .{ .turn_id = 1, .outcome = .completed } });
+    try runtime.finishLifecycleBatch(alloc);
+    try std.testing.expect(testEntriesShow(&runtime, "exit code 7"));
+
+    try std.testing.expect(try transcript_store.dropEntriesAtomic(&runtime, alloc, &.{status_entry_id}));
+    try std.testing.expect(!testEntriesShow(&runtime, "exit code 7"));
+    try testRunCommandOutput(&runtime, alloc, .{ .turn_id = 2, .call_id = "next" }, "three\n");
 }
 
 /// Starts the command `id` and writes `text` to a command output block that
