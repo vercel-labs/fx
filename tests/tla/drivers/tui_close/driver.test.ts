@@ -41,7 +41,7 @@
 // Needs tmux, Java with tla2tools.jar, and a built fx (FX_TLA_BIN or zig-out/bin/fx).
 import { expect, test } from "bun:test";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { shownFileState, waitForCondition } from "../../../e2e/fixtures/shared-helpers";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -550,6 +550,63 @@ test.skipIf(!isTmux())("every reachable close and exit of design-c is run or lis
   for (const [reason, n] of byReason) console.log(`  ${n} listed: ${reason}`);
   expect(failures).toEqual([]);
 }, 20 * 60_000);
+
+test.skipIf(!isTmux())("an idle upgrade cut before the first turn reaches a TuiRelaunch end", async () => {
+  const dir = join(artifacts, "relaunch");
+  const cfg = "relaunch-design-a.cfg";
+  const checked = await runTlc(dir, "TuiRelaunch", cfg, ["TuiRelaunch.tla", cfg], join(TLA_ROOT, "tui_close"), ["-dump", "dot,actionlabels", "graph"]);
+  expect(checked.exitCode).toBe(0);
+  const graph = await loadGraph(dir);
+  const ends = [...graph.states.values()].filter(s => s.ended && s.req === "committed" && s.ender === "cut");
+  expect(ends.length).toBeGreaterThan(0);
+
+  const helpers = await targetHelpers();
+  const home = join(dir, "home");
+  mkdirSync(home);
+  const exe = join(dir, "fx");
+  copyFileSync(binary, exe);
+  const argv = join(dir, "argv");
+  const held = join(dir, "held");
+  const release = join(dir, "release");
+  const trace = join(dir, "trace");
+  const upgrade = helpers.startUpgradeServer(dir, argv, { relaunchEnv: { FX_AUTO_UPGRADE: "0" } });
+  const gateway = helpers.startFakeGateway([helpers.fakeGatewayFinalText("FRESH_REPLY")]);
+  let session;
+  try {
+    session = await helpers.TmuxSession.create({
+      cmd: shellQuote(exe), cwd: dir, remainOnExit: true,
+      env: {
+        HOME: home, FX_SOUND: "0", FX_AUTO_UPGRADE: "1", FX_TEST_UPGRADE_BASE_URL: upgrade.baseUrl,
+        FX_TEST_UPGRADE_CHECK_INTERVAL_MS: "200", FX_TEST_UPGRADE_IDLE_QUIET_MS: "100",
+        FX_TEST_SHUTDOWN_RELEASE_HELD: held, FX_TEST_SHUTDOWN_RELEASE_RELEASE: release,
+        FX_TRACE_LOG: trace, FX_TRACE_SCOPES: "app,shutdown,upgrade",
+        AI_GATEWAY_API_KEY: "fake-tui-relaunch-key", FX_MODEL: helpers.FAKE_GATEWAY_MODEL,
+        FX_GATEWAY_BASE_URL: gateway.baseUrl, FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+      },
+    });
+    await waitForFile(held);
+    const pane = session;
+    expect(await waitForCondition(() => pane.paneStatus().dead || existsSync(argv), TIMEOUT)).toBe(true);
+    expect(readFileSync(trace, "utf8")).toContain("exit_cut reason=deadline");
+    const execs = existsSync(argv) ? readFileSync(argv, "utf8").trim().split("\n").length : 0;
+    const lines = (await pane.captureFullScrollback()).split("Resume this session with:").length - 1;
+    const res = pane.paneStatus().dead ? "failed" : "ok";
+    expect(ends.some(s => s.execs === execs && s.lines === lines && s.res === res)).toBe(true);
+    expect(res).toBe("ok");
+    writeFileSync(release, "go");
+    await pane.waitForText("fx has been updated", TIMEOUT);
+    await pane.sendText("FIRST_PROMPT");
+    await pane.waitForReplyAndTurnEnd("FRESH_REPLY", TIMEOUT);
+    await pane.sendText("/exit");
+    expect(await waitForCondition(() => pane.paneStatus().dead, TIMEOUT)).toBe(true);
+    expect(pane.paneStatus().status).toBe(0);
+  } finally {
+    writeFileSync(release, "go");
+    await session?.kill();
+    gateway.stop();
+    upgrade.stop();
+  }
+}, 120_000);
 
 function isTmux(): boolean {
   try {
