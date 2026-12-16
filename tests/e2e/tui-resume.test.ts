@@ -11953,6 +11953,97 @@ test.skipIf(!tmuxAvailable())(
   UPGRADE_TIMEOUT * 2,
 );
 
+for (const mode of ["idle", "ctrl+g", "missing executable"] as const) {
+  test.skipIf(!tmuxAvailable())(
+    `upgrade at the shutdown deadline: ${mode}`,
+    async () => {
+      const home = createIsolatedTestHome();
+      const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-upgrade-deadline-")));
+      const exe = join(root, "fx");
+      const argv = join(root, "argv");
+      const trace = join(root, "trace");
+      const stderr = join(root, "stderr");
+      const held = join(root, "held");
+      const release = join(root, "release");
+      const ran = join(root, "ran");
+      const done = join(root, "done");
+      const update = startUpgradeServer(root, argv, { relaunchEnv: {
+        FX_AUTO_UPGRADE: "0", FX_TEST_SHUTDOWN_RELEASE_HELD: "", FX_TEST_SHUTDOWN_RELEASE_RELEASE: "",
+      } });
+      const command = "echo $$ >> ran; while [ ! -f done ]; do sleep 0.05; done; echo RESULT_$$";
+      const gateway = startDynamicFakeGateway((body) => {
+        if (body.includes("AFTER_RESTART")) return fakeGatewayFinalText("STILL_HERE");
+        if (mode !== "ctrl+g") return fakeGatewayFinalText("SAVED_BEFORE_UPDATE");
+        if (body.includes('"call_once"')) return fakeGatewayFinalText("CONTINUED_WITH_RESULT");
+        return fakeShellRun("call_once", command, { yield_time_ms: 120_000 });
+      });
+      let session: TmuxSession | undefined;
+      try {
+        copyFileSync(FX_BIN, exe);
+        chmodSync(exe, 0o755);
+        session = await TmuxSession.create({
+          cmd: shellQuote(exe), cwd: root, stderrPath: stderr, remainOnExit: true,
+          env: {
+            ...gatewayEnv(home, gateway), FX_PERMISSION_MODE: "full-access",
+            FX_AUTO_UPGRADE: "1", FX_TEST_UPGRADE_BASE_URL: update.baseUrl,
+            FX_TEST_UPGRADE_CHECK_INTERVAL_MS: "200", FX_TEST_UPGRADE_IDLE_QUIET_MS: mode === "ctrl+g" ? "3600000" : "100",
+            FX_TEST_SHUTDOWN_RELEASE_HELD: held, FX_TEST_SHUTDOWN_RELEASE_RELEASE: release,
+            FX_TRACE_LOG: trace, FX_TRACE_SCOPES: "upgrade,app,shutdown,recovery",
+          },
+        });
+        await session.waitForComposer(TIMEOUT);
+        await session.sendText("BEFORE_RESTART");
+        if (mode === "ctrl+g") {
+          await waitForPath(ran, TIMEOUT, 50);
+          await session.waitForText("update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
+          await session.sendHexBytes(["07"]);
+          await session.waitForText("restart pending", TIMEOUT);
+          writeFileSync(done, "");
+        } else {
+          await session.waitForReplyAndTurnEnd("SAVED_BEFORE_UPDATE", TIMEOUT);
+        }
+        const id = onlySessionId(home);
+        await waitForPath(held, UPGRADE_TIMEOUT, 25);
+        if (mode === "missing executable") rmSync(exe);
+        const pane = session;
+        await waitForCondition(() => existsSync(argv) || pane.paneStatus().dead, "relaunch or exit");
+        expect(readFileSync(trace, "utf8")).toContain("event=exit_cut reason=deadline");
+        if (mode === "missing executable") {
+          expect(pane.paneStatus().status).toBe(1);
+          expect(readFileSync(stderr, "utf8")).toContain("relaunch failed");
+          expect(countOccurrences(await pane.captureFullScrollback(), `${RESUME_COMMAND} ${id}`)).toBe(1);
+          return;
+        }
+        expect(pane.paneStatus().dead).toBe(false);
+        await pane.waitForReplyAndTurnEnd(mode === "ctrl+g" ? "CONTINUED_WITH_RESULT" : "SAVED_BEFORE_UPDATE", TIMEOUT);
+        expect(readFileSync(argv, "utf8").trim().split("\n")).toEqual([`${exe}\tresume\t${id}\t--upgrade-relaunch`]);
+        expect(await pane.captureFullScrollback()).not.toContain(RESUME_LABEL);
+        if (mode === "ctrl+g") {
+          const pids = readFileSync(ran, "utf8").trim().split("\n");
+          expect(pids).toHaveLength(1);
+          expect(gateway.requests.at(-1)!.body).toContain(`RESULT_${pids[0]}`);
+        }
+        await pane.sendText("AFTER_RESTART");
+        await pane.waitForReplyAndTurnEnd("STILL_HERE", TIMEOUT);
+        expect(onlySessionId(home)).toBe(id);
+        expect(readFileSync(stderr, "utf8")).toBe("");
+        await pane.sendText("/exit");
+        await waitForCondition(() => pane.paneStatus().dead, "normal quit");
+        expect(pane.paneStatus().status).toBe(0);
+      } finally {
+        writeFileSync(done, "");
+        writeFileSync(release, "");
+        await session?.kill();
+        gateway.stop();
+        update.stop();
+        cleanupIsolatedTestHome(home);
+        rmSync(root, { recursive: true, force: true });
+      }
+    },
+    UPGRADE_TIMEOUT * 2,
+  );
+}
+
 test.skipIf(!tmuxAvailable())(
   "idle update auto-restart restarts without ctrl+g and resumes with the screen in place",
   async () => {
