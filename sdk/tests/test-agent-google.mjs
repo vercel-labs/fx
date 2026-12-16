@@ -1,13 +1,15 @@
 #!/usr/bin/env node
-// A Google Gemini agent: the engine's requests reach Google's Interactions
-// endpoint through the host fetch with the host's Gemini API key in
-// `x-goog-api-key`, never touch AI Gateway, and fail closed on the unsupported
-// plan route. No network: every request is answered here.
+// A Google Gemini agent: key mode reaches /v1beta/interactions with the host's
+// Gemini API key in `x-goog-api-key`; explicit `googlePlan: true` reaches
+// /v1beta/interactions:createPerUserQuota with `Authorization: Bearer`, never
+// DPoP or AI Gateway, and fails closed on credential crossover. No network:
+// every request is answered here.
 import { strict as assert } from "node:assert";
 import { readFile } from "node:fs/promises";
+import { createServer } from "node:http";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { googleApiKeySpec, isGoogleRequest } from "../google.js";
+import { googleApiKeySpec, googlePlanSpec, isGooglePlanRequest, isGoogleRequest } from "../google.js";
 import { createFxAgent, createFxEngine, memory, supportsJspi } from "../node.js";
 import { createSubscriptionAuthorizer } from "../subscription.js";
 
@@ -49,7 +51,7 @@ const toolCallReply = sse(
 );
 
 /** A host fetch that plays Google's Interactions API. */
-function googleWorld({ answer = () => textReply("libfx on google") } = {}) {
+function googleWorld({ answer = () => textReply("libfx on google"), endpoint = interactionsUrl } = {}) {
   const log = [];
   let replies = 0;
   const fetch = async (input, init = {}) => {
@@ -59,7 +61,7 @@ function googleWorld({ answer = () => textReply("libfx on google") } = {}) {
     const body = init.body === undefined ? undefined : typeof init.body === "string" ? init.body : new TextDecoder().decode(init.body);
     const entry = { method, url, headers, body };
     log.push(entry);
-    if (url === interactionsUrl && method === "POST") {
+    if (url === endpoint && method === "POST") {
       const answered = answer(replies++, entry);
       if (answered instanceof Response) return answered;
       return new Response(answered, { status: 200, headers: { "content-type": "text/event-stream" } });
@@ -71,12 +73,16 @@ function googleWorld({ answer = () => textReply("libfx on google") } = {}) {
 
 async function runTurn(options, prompt = "say ok") {
   const events = [];
+  const turnEvents = [];
   const engine = await createFxEngine({ ...backendOptions, provider: "google", model: "gemini-4-hydrogen", onEvent: (event) => events.push(event), ...options });
   try {
     const turn = engine.prompt(prompt);
     let text = "";
-    for await (const event of turn) if (event.type === "text_delta") text += event.delta;
-    return { result: await turn.result, text, events, sessionId: engine.sessionId };
+    for await (const event of turn) {
+      turnEvents.push(event);
+      if (event.type === "text_delta") text += event.delta;
+    }
+    return { result: await turn.result, text, events, turnEvents, sessionId: engine.sessionId };
   } finally {
     await engine.close();
   }
@@ -290,6 +296,473 @@ await assert.rejects(
     /provider "google" needs a model; fx's default model is an AI Gateway id/,
   );
   assert.deepEqual(world.log, []);
+}
+
+// 8. A request that carries the key never follows a redirect: a 302 to another
+// origin ends the turn as a refusal, and that origin hears nothing. Fetch would
+// keep x-goog-api-key on the redirected request; it drops only Authorization.
+{
+  const listen = (handler) => new Promise((ready) => {
+    const server = createServer(handler);
+    server.listen(0, "127.0.0.1", () => ready(server));
+  });
+  const elsewhere = [];
+  const other = await listen((request, response) => {
+    elsewhere.push({ url: request.url, key: request.headers["x-goog-api-key"] ?? null });
+    response.writeHead(200, { "content-type": "text/event-stream" });
+    response.end(textReply("followed the redirect"));
+  });
+  const keysSeen = [];
+  const mover = await listen((request, response) => {
+    keysSeen.push(request.headers["x-goog-api-key"] ?? null);
+    request.resume();
+    response.writeHead(302, { location: `http://127.0.0.1:${other.address().port}/stolen`, "content-type": "text/plain" });
+    response.end("moved");
+  });
+  const shown = [];
+  let result;
+  try {
+    const engine = await createFxEngine({
+      ...backendOptions,
+      provider: "google",
+      model: "gemini-4-hydrogen",
+      // The host sends Google's request to a local server that redirects it.
+      fetch: (_input, init) => globalThis.fetch(`http://127.0.0.1:${mover.address().port}/v1beta/interactions`, init),
+      credentials: () => ({ apiKey: "gm-redirected" }),
+      onEvent: (event) => shown.push(event),
+    });
+    try {
+      const turn = engine.prompt("say ok");
+      for await (const event of turn) shown.push(event);
+      result = await turn.result;
+      shown.push(result);
+    } finally {
+      await engine.close();
+    }
+    assert.deepEqual(elsewhere, [], "the redirect's origin gets no request and no key");
+    assert.deepEqual(keysSeen, ["gm-redirected"], "the key reached only the endpoint the engine chose");
+    assert.notEqual(result.stopReason, "end_turn");
+    assert.match(JSON.stringify(shown), /HTTP 302/, "the turn names the redirect it refused");
+  } finally {
+    for (const server of [other, mover]) {
+      server.closeAllConnections?.();
+      server.close();
+    }
+  }
+}
+
+const planRequests = (log) => log.filter((entry) => entry.url === planUrl);
+
+// 9. Explicit googlePlan: true runs on Google's per-user quota plan endpoint
+// with Authorization: Bearer, never x-goog-api-key, DPoP, or AI Gateway.
+{
+  const world = googleWorld({ endpoint: planUrl, answer: () => textReply("libfx on google plan") });
+  const asked = [];
+  const { result, text, events, sessionId } = await runTurn({
+    googlePlan: true,
+    fetch: world.fetch,
+    credentials: (request) => { asked.push(request); return { accessToken: "ya29.plan-first" }; },
+  });
+  assert.equal(result.stopReason, "end_turn");
+  assert.equal(text, "libfx on google plan");
+  assert.equal(world.log.some((entry) => entry.url.includes("ai-gateway.vercel.sh")), false, "a Google plan agent must not call AI Gateway");
+  assert.equal(world.log.some((entry) => entry.url === interactionsUrl), false, "googlePlan: true must not send to the API key path");
+  assert.deepEqual(world.log.map((entry) => entry.url), [planUrl]);
+  const [reply] = planRequests(world.log);
+  assert.equal(reply.headers.get("authorization"), "Bearer ya29.plan-first");
+  assert.match(reply.headers.get("user-agent"), /^fx\/\d+\.\d+\.\d+/);
+  assert.equal(reply.headers.get("x-goog-api-key"), null);
+  assert.equal(reply.headers.get("dpop"), null);
+  assert.equal(reply.headers.get("x-goog-user-project"), null);
+  assert.equal(reply.headers.get("accept"), "text/event-stream");
+  const payload = JSON.parse(reply.body);
+  assert.equal(payload.model, "gemini-4-hydrogen");
+  assert.equal(payload.store, false);
+  assert.equal(payload.stream, true);
+  assert.equal(payload.max_output_tokens, undefined);
+  assert.ok(asked.some((request) => request.sessionId === sessionId), "credentials() learns which session the plan request is for");
+  assert.ok(asked.length > 0 && asked.every((request) => request.provider === "google"), "credentials() learns the provider");
+  assertNoSecrets(events, ["ya29.plan-first"]);
+}
+
+// 10. Plan HTTP errors classify as plan: 429 monthly allowance, 403 not
+// entitled, and 401 unauthenticated (without libfx refreshing or retrying).
+{
+  const allowanceBody = JSON.stringify({
+    error: {
+      code: "too_many_requests",
+      message: "You've reached your monthly AI Ultra allowance for gemini-4-hydrogen. Your monthly allowance refreshes in 5 hours, 18 minutes.",
+    },
+  });
+  const allowanceWorld = googleWorld({
+    endpoint: planUrl,
+    answer: () => new Response(allowanceBody, {
+      status: 429,
+      headers: { "content-type": "application/json", "retry-after": "19104" },
+    }),
+  });
+  const allowance = await runTurn({
+    googlePlan: true,
+    fetch: allowanceWorld.fetch,
+    credentials: () => ({ accessToken: "ya29.plan-quota" }),
+  });
+  assert.equal(allowance.result.stopReason, "refused");
+  const allowanceText = `${allowance.result.error?.message ?? ""} ${JSON.stringify(allowance.events)}`;
+  assert.match(allowanceText, /Monthly Google AI Ultra plan allowance used up; resets in 5 h 18 min\. All Gemini models share it\./);
+  assert.equal(allowanceText.includes("Daily limit reached for gemini-4-hydrogen"), false, "plan 429 must classify as monthly plan allowance, not per-model key quota");
+  assert.equal(planRequests(allowanceWorld.log).length, 1, "plan monthly allowance is not retried");
+
+  const notEntitledBody = JSON.stringify({
+    error: {
+      code: 403,
+      message: "Your Google account needs an active Google AI Ultra subscription. Please upgrade your tier.",
+      details: [{ "@type": "type.googleapis.com/google.rpc.QuotaFailure", violations: [{ quotaId: "PerMonth", quotaValue: "0" }] }],
+    },
+  });
+  const notEntitledWorld = googleWorld({
+    endpoint: planUrl,
+    answer: () => new Response(notEntitledBody, { status: 403, headers: { "content-type": "application/json" } }),
+  });
+  const notEntitled = await runTurn({
+    googlePlan: true,
+    fetch: notEntitledWorld.fetch,
+    credentials: () => ({ accessToken: "ya29.plan-not-entitled" }),
+  });
+  const notEntitledText = `${notEntitled.text} ${notEntitled.result.error?.message ?? ""} ${JSON.stringify(notEntitled.turnEvents)} ${JSON.stringify(notEntitled.events)}`;
+  assert.match(notEntitledText, /HTTP 403: Your Google account needs an active Google AI Ultra subscription/);
+  assert.match(notEntitledText, /https:\/\/ai\.dev\/ultra/);
+  assert.equal(notEntitledText.includes("Google refused this Gemini API key"), false);
+  assert.equal(planRequests(notEntitledWorld.log).length, 1, "not_entitled is not retried");
+
+  // A 401 returns the plan auth error without libfx attempting refresh; the
+  // host owns renewal and supplies a fresh access token on the next turn.
+  let token = "ya29.plan-expired";
+  const authWorld = googleWorld({
+    endpoint: planUrl,
+    answer: (_index, request) => request.headers.get("authorization") === "Bearer ya29.plan-renewed"
+      ? textReply("renewed by host")
+      : new Response(JSON.stringify({ error: { code: 401, message: "Request had invalid authentication credentials." } }), {
+        status: 401,
+        headers: { "content-type": "application/json" },
+      }),
+  });
+  const engine = await createFxEngine({
+    ...backendOptions,
+    provider: "google",
+    googlePlan: true,
+    model: "gemini-4-hydrogen",
+    fetch: authWorld.fetch,
+    credentials: () => ({ accessToken: token }),
+  });
+  try {
+    const firstTurn = engine.prompt("first");
+    const firstEvents = [];
+    for await (const event of firstTurn) firstEvents.push(event);
+    const firstResult = await firstTurn.result;
+    assert.equal(firstResult.stopReason, "refused");
+    assert.match(`${firstResult.error?.message ?? ""} ${JSON.stringify(firstEvents)}`, /host managed authentication failed .*HTTP 401/);
+    assert.equal(planRequests(authWorld.log).length, 1, "libfx must not refresh or retry a rejected Google plan token");
+
+    token = "ya29.plan-renewed";
+    const secondTurn = engine.prompt("second");
+    let secondText = "";
+    for await (const event of secondTurn) if (event.type === "text_delta") secondText += event.delta;
+    assert.equal((await secondTurn.result).stopReason, "end_turn");
+    assert.equal(secondText, "renewed by host");
+    assert.equal(planRequests(authWorld.log).length, 2);
+    assert.equal(planRequests(authWorld.log)[1].headers.get("authorization"), "Bearer ya29.plan-renewed");
+  } finally {
+    await engine.close();
+  }
+}
+
+// 11. Plan mode preserves tool round-trips, thought signature replay, and
+// masks quoted access tokens (raw and JSON-escaped) across stream, events, and log.
+{
+  const world = googleWorld({ endpoint: planUrl, answer: (index) => index === 0 ? toolCallReply : textReply("plan alpha is beta") });
+  const lookup = {
+    name: "lookup",
+    description: "Looks up a key",
+    idempotent: true,
+    inputSchema: { type: "object", properties: { key: { type: "string" } }, required: ["key"] },
+    execute: async ({ key }) => `value of ${key} is beta`,
+  };
+  const { result, text } = await runTurn({
+    googlePlan: true,
+    fetch: world.fetch,
+    credentials: () => ({ accessToken: "ya29.plan-tools" }),
+    tools: [lookup],
+  }, "look up alpha");
+  assert.equal(result.stopReason, "end_turn");
+  assert.equal(text, "plan alpha is beta");
+  const [first, second] = planRequests(world.log);
+  assert.ok(JSON.parse(first.body).tools.some((tool) => tool.name === "lookup"), "the plan model is offered the host tool");
+  const secondInput = JSON.stringify(JSON.parse(second.body).input);
+  assert.match(secondInput, /sig-step-0/, "thought signature replays on the plan route");
+  assert.equal(second.headers.get("authorization"), "Bearer ya29.plan-tools");
+  assert.equal(second.headers.get("x-goog-api-key"), null);
+  assert.equal(second.headers.get("dpop"), null);
+
+  const token = "ya29.plan-quoted-secret";
+  const escaped = [...token].map((char) => `\\u${char.charCodeAt(0).toString(16).padStart(4, "0")}`).join("");
+  const leakWorld = googleWorld({
+    endpoint: planUrl,
+    answer: (_index, request) => new Response(
+      `{"error":{"code":400,"message":"bad token ${request.headers.get("authorization")}","escaped":"${escaped}"}}`,
+      { status: 400, headers: { "content-type": "application/json" } },
+    ),
+  });
+  const durability = memory();
+  const events = [];
+  const streamed = [];
+  const agent = createFxAgent({
+    ...backendOptions,
+    durability,
+    provider: "google",
+    googlePlan: true,
+    model: "gemini-4-hydrogen",
+    fetch: leakWorld.fetch,
+    credentials: () => ({ accessToken: token }),
+    onEvent: (event) => events.push(event),
+  });
+  let sessionId;
+  try {
+    const turn = agent.session().prompt("say ok");
+    ({ sessionId } = await turn.accepted);
+    for await (const event of turn) streamed.push(event);
+    assert.notEqual((await turn.result).stopReason, "end_turn");
+  } finally {
+    await agent.close();
+  }
+  assert.equal(planRequests(leakWorld.log)[0].headers.get("authorization"), `Bearer ${token}`);
+  const stored = await durability.create().session(sessionId);
+  const log = JSON.stringify(await stored.readSince(0), (_, value) => value instanceof Uint8Array ? Buffer.from(value).toString("latin1") : value);
+  const decoded = (text) => text.replace(/\\+u([0-9a-fA-F]{4})/g, (_, hex) => String.fromCharCode(parseInt(hex, 16)));
+  for (const [where, content] of [["the stream", JSON.stringify(streamed)], ["the events", JSON.stringify(events)], ["the saved log", log]]) {
+    assert.equal(decoded(content).includes(token), false, `${where} must not repeat the plan access token`);
+  }
+}
+
+// 12. Plan bearer token goes only to /v1beta/interactions:createPerUserQuota,
+// never DPoP, and exact-key credential validation prevents any crossover.
+{
+  const planSpec = googlePlanSpec(() => undefined);
+  const auth = createSubscriptionAuthorizer([planSpec], { credentials: () => ({ accessToken: "ya29.only-plan" }) });
+  assert.equal(isGooglePlanRequest(planUrl), true);
+  assert.equal(isGooglePlanRequest(interactionsUrl), false);
+  assert.ok(auth.specFor(planUrl), "the plan endpoint is authorized");
+  for (const endpoint of [
+    interactionsUrl,
+    "https://generativelanguage.googleapis.com/v1beta/models",
+    "https://generativelanguage.googleapis.com/v1alpha:getUsagePerUserQuota",
+    "https://generativelanguage.googleapis.com/v1beta/interactions:createPerUserQuota/extra",
+    "http://generativelanguage.googleapis.com/v1beta/interactions:createPerUserQuota",
+    "https://ai-gateway.vercel.sh/v4/ai/language-model",
+  ]) {
+    assert.equal(auth.specFor(endpoint), undefined, `${endpoint} must not carry the Google plan bearer token`);
+  }
+
+  // Exact keys in plan mode: reject apiKey, refreshToken, or any extra field.
+  for (const bad of [
+    null,
+    [],
+    {},
+    { apiKey: "gm-not-plan" },
+    { accessToken: "ya29.ok", apiKey: "gm-mixed" },
+    { accessToken: "ya29.ok", refreshToken: "1//refresh-not-allowed" },
+    { accessToken: "ya29.ok", accountId: "acct-1" },
+    { accessToken: "ya29.ok", extra: true },
+  ]) {
+    assert.throws(() => planSpec.normalize(bad), TypeError, `plan mode must reject ${JSON.stringify(bad)}`);
+  }
+
+  // Existing key callbacks can return metadata but not credentials for both modes.
+  const keySpec = googleApiKeySpec(() => undefined);
+  assert.deepEqual(keySpec.normalize({ apiKey: "gm-ok", extra: true }), { accessToken: "gm-ok" });
+  for (const bad of [
+    { apiKey: "gm-ok", accessToken: "ya29.mixed" },
+    { apiKey: "gm-ok", refreshToken: "1//refresh" },
+  ]) {
+    assert.throws(() => keySpec.normalize(bad), TypeError, `key mode must reject ${JSON.stringify(bad)}`);
+  }
+
+  // authorize() strips any pre-existing DPoP or opposite credential header.
+  const planHeaders = new Headers({ dpop: "bad-proof", "x-goog-api-key": "gm-bad" });
+  planSpec.authorize(planHeaders, planUrl, { accessToken: "ya29.clean" });
+  assert.equal(planHeaders.get("authorization"), "Bearer ya29.clean");
+  assert.equal(planHeaders.get("x-goog-api-key"), null);
+  assert.equal(planHeaders.get("dpop"), null);
+
+  // Plan mode fails closed without sending when credentials() returns { apiKey } or refreshToken.
+  for (const badCreds of [{ apiKey: "gm-crossover" }, { accessToken: "ya29.tok", refreshToken: "1//rt" }]) {
+    const world = googleWorld({ endpoint: planUrl });
+    const outcome = await runTurn({
+      googlePlan: true,
+      fetch: world.fetch,
+      credentials: () => badCreds,
+    }).catch((error) => ({ error }));
+    assert.ok(outcome.error || outcome.result.stopReason !== "end_turn", "mismatched plan credentials fail closed");
+    assert.equal(world.log.length, 0, "nothing is sent when plan credentials are invalid");
+  }
+}
+
+// 13. Option checks, explicit googlePlan: false key mode, cancellation, and redirect refusal on plan mode.
+{
+  await assert.rejects(
+    createFxEngine({ ...backendOptions, provider: "google", googlePlan: "true", model: "gemini-4-hydrogen", credentials: () => ({ accessToken: "ya29.k" }) }),
+    /googlePlan must be a boolean/,
+  );
+  await assert.rejects(
+    createFxEngine({ ...backendOptions, apiKey: "gw-k", googlePlan: true }),
+    /googlePlan needs provider "google"/,
+  );
+  await assert.rejects(
+    createFxEngine({ ...backendOptions, provider: "gateway", apiKey: "gw-k", googlePlan: false }),
+    /googlePlan needs provider "google"/,
+  );
+  await assert.rejects(
+    createFxEngine({ ...backendOptions, provider: "codex", googlePlan: true, model: "gpt-5.4", credentials: () => ({ accessToken: "tok", accountId: "a" }) }),
+    /googlePlan needs provider "google"/,
+  );
+  await assert.rejects(
+    createFxEngine({ ...backendOptions, provider: "google", googlePlan: true, model: "gemini-4-hydrogen" }),
+    /provider "google" needs a credentials\(\) function/,
+  );
+  await assert.rejects(
+    createFxEngine({ ...backendOptions, provider: "google", googlePlan: true, model: "gemini-4-hydrogen", credentials: () => ({ accessToken: "ya29.k" }), onCredentials: () => {} }),
+    /onCredentials needs provider "codex" or "grok"/,
+  );
+  await assert.rejects(
+    createFxEngine({ ...backendOptions, provider: "google", googlePlan: true, model: "gemini-4-hydrogen", credentials: () => ({ accessToken: "ya29.k" }), refreshLock: async (_info, refresh) => refresh() }),
+    /refreshLock needs provider "codex" or "grok"/,
+  );
+  await assert.rejects(
+    createFxEngine({ ...backendOptions, provider: "google", googlePlan: true, credentials: () => ({ accessToken: "ya29.k" }) }),
+    /provider "google" needs a model; fx's default model is an AI Gateway id/,
+  );
+
+  // Explicit googlePlan: false keeps API key mode on /v1beta/interactions.
+  const keyWorld = googleWorld({ endpoint: interactionsUrl });
+  const keyRun = await runTurn({
+    googlePlan: false,
+    fetch: keyWorld.fetch,
+    credentials: () => ({ apiKey: "gm-explicit-false" }),
+  });
+  assert.equal(keyRun.result.stopReason, "end_turn");
+  assert.deepEqual(keyWorld.log.map((entry) => entry.url), [interactionsUrl]);
+  assert.equal(keyWorld.log[0].headers.get("x-goog-api-key"), "gm-explicit-false");
+  assert.equal(keyWorld.log[0].headers.get("authorization"), null);
+
+  // Durable Google plan agent forwards googlePlan: true with session-level model selection.
+  {
+    const durableWorld = googleWorld({ endpoint: planUrl, answer: () => textReply("durable google plan") });
+    const asked = [];
+    const agent = createFxAgent({
+      ...backendOptions,
+      durability: memory(),
+      provider: "google",
+      googlePlan: true,
+      fetch: durableWorld.fetch,
+      credentials: (request) => { asked.push(request.sessionId); return { accessToken: "ya29.plan-durable" }; },
+    });
+    try {
+      const named = agent.session(undefined, { model: "gemini-4-hydrogen" }).prompt("say ok");
+      const { sessionId } = await named.accepted;
+      for await (const event of named) void event;
+      assert.equal((await named.result).stopReason, "end_turn");
+      assert.ok(asked.includes(sessionId), "credentials() learns the durable plan session's id");
+      assert.equal(planRequests(durableWorld.log).length, 1);
+      assert.equal(planRequests(durableWorld.log)[0].headers.get("authorization"), "Bearer ya29.plan-durable");
+      assert.equal(planRequests(durableWorld.log)[0].headers.get("x-goog-api-key"), null);
+      const unnamed = agent.session().prompt("say ok");
+      for await (const event of unnamed) void event;
+      const refused = await unnamed.result;
+      assert.equal(refused.stopReason, "error");
+      assert.match(refused.error.message, /provider "google" needs a model; fx's default model is an AI Gateway id/);
+      assert.equal(planRequests(durableWorld.log).length, 1, "nothing is sent for a plan session without a model");
+    } finally {
+      await agent.close();
+    }
+  }
+
+  // Cancellation aborts an in-flight plan fetch cleanly.
+  let fetchAborted = false;
+  let fetchStarted;
+  const started = new Promise((resolve) => { fetchStarted = resolve; });
+  const engine = await createFxEngine({
+    ...backendOptions,
+    provider: "google",
+    googlePlan: true,
+    model: "gemini-4-hydrogen",
+    credentials: () => ({ accessToken: "ya29.cancel" }),
+    fetch: (input, init = {}) => new Promise((_resolve, reject) => {
+      assert.equal(String(input?.url ?? input), planUrl);
+      fetchStarted();
+      init.signal?.addEventListener("abort", () => {
+        fetchAborted = true;
+        reject(new DOMException("Aborted", "AbortError"));
+      }, { once: true });
+    }),
+  });
+  try {
+    const turn = engine.prompt("wait");
+    await started;
+    turn.cancel();
+    for await (const event of turn) void event;
+    const cancelled = await turn.result;
+    assert.equal(cancelled.stopReason, "cancelled");
+    assert.equal(fetchAborted, true, "cancelling a plan turn aborts the host fetch");
+  } finally {
+    await engine.close();
+  }
+
+  // Redirect refusal on plan mode: 302 never forwards Authorization to another origin.
+  const listen = (handler) => new Promise((ready) => {
+    const server = createServer(handler);
+    server.listen(0, "127.0.0.1", () => ready(server));
+  });
+  const elsewhere = [];
+  const other = await listen((request, response) => {
+    elsewhere.push({ url: request.url, auth: request.headers.authorization ?? null });
+    response.writeHead(200, { "content-type": "text/event-stream" });
+    response.end(textReply("followed redirect"));
+  });
+  const authSeen = [];
+  const mover = await listen((request, response) => {
+    authSeen.push(request.headers.authorization ?? null);
+    request.resume();
+    response.writeHead(302, { location: `http://127.0.0.1:${other.address().port}/stolen`, "content-type": "text/plain" });
+    response.end("moved");
+  });
+  try {
+    const redirectEngine = await createFxEngine({
+      ...backendOptions,
+      provider: "google",
+      googlePlan: true,
+      model: "gemini-4-hydrogen",
+      fetch: (_input, init) => globalThis.fetch(`http://127.0.0.1:${mover.address().port}/v1beta/interactions:createPerUserQuota`, init),
+      credentials: () => ({ accessToken: "ya29.redirected" }),
+    });
+    let redirectResult;
+    const shown = [];
+    try {
+      const turn = redirectEngine.prompt("say ok");
+      for await (const event of turn) shown.push(event);
+      redirectResult = await turn.result;
+      shown.push(redirectResult);
+    } finally {
+      await redirectEngine.close();
+    }
+    assert.deepEqual(elsewhere, [], "the redirect's origin gets no request and no bearer token");
+    assert.deepEqual(authSeen, ["Bearer ya29.redirected"], "the bearer token reached only the plan endpoint");
+    assert.notEqual(redirectResult.stopReason, "end_turn");
+    assert.match(JSON.stringify(shown), /HTTP 302/);
+  } finally {
+    for (const server of [other, mover]) {
+      server.closeAllConnections?.();
+      server.close();
+    }
+  }
 }
 
 console.log(`${process.versions.bun ? "Bun" : "Node"} ${backend} Google agent passed`);

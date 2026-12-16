@@ -1,7 +1,10 @@
 const std = @import("std");
+const fmt_rt = @import("../core/shared/fmt_rt.zig");
+const text_utils = @import("../core/shared/text_utils.zig");
 const model_catalog = @import("../core/gateway/model_catalog.zig");
 const host_stream = @import("host_stream_provider.zig");
 const builtin_gateway = @import("../builtins/gateway.zig");
+const secret = @import("../core/auth/secret.zig");
 const Allocator = std.mem.Allocator;
 
 const max_catalog_bytes = 4 * 1024 * 1024;
@@ -15,10 +18,10 @@ fn fetch(raw: ?*anyopaque, alloc: Allocator, input: model_catalog.FetchInput) Al
     const transport: *host_stream.Transport = @ptrCast(@alignCast(raw.?));
     const team_path = try builtin_gateway.modelCatalogTeamPath(alloc, input.endpoint, input.access);
     defer if (team_path) |owned| alloc.free(owned);
-    const url = try alloc.print("{s}{s}", .{ builtin_gateway.default_model_catalog_base_url, team_path orelse input.endpoint });
+    const url = try fmt_rt.allocPrint(alloc, "{s}{s}", .{ builtin_gateway.default_model_catalog_base_url, team_path orelse input.endpoint });
     defer alloc.free(url);
-    const auth = if (input.access.authorizationCredential()) |credential| try alloc.print("Bearer {s}", .{credential}) else null;
-    defer if (auth) |value| alloc.free(value);
+    const auth = if (input.access.authorizationCredential()) |credential| try secret.allocPrint(alloc, "Bearer {s}", .{credential}) else null;
+    defer if (auth) |value| secret.zeroAndFree(alloc, value);
     var headers: std.ArrayList(std.http.Header) = .empty;
     defer headers.deinit(alloc);
     if (auth) |value| try headers.append(alloc, .{ .name = "authorization", .value = value });
@@ -27,7 +30,7 @@ fn fetch(raw: ?*anyopaque, alloc: Allocator, input: model_catalog.FetchInput) Al
         .body => |body| body,
         .failure => |failure| return .{ .failure = failure },
     };
-    defer alloc.free(body);
+    defer secret.zeroAndFree(alloc, body);
     const catalog = builtin_gateway.parseModelCatalogForView(alloc, body, input.view) catch |err| {
         if (err == error.OutOfMemory) return error.OutOfMemory;
         return .{ .failure = .{ .category = .malformed_response } };
@@ -35,8 +38,70 @@ fn fetch(raw: ?*anyopaque, alloc: Allocator, input: model_catalog.FetchInput) Al
     return .{ .catalog = catalog };
 }
 
+test "a catalog fetch through the host gives back wiped every block that held its Bearer header" {
+    const credentials = @import("../core/auth/credentials.zig");
+    const testing_allocator = @import("../core/shared/testing_allocator.zig");
+    const RecordingTransport = struct {
+        headers: [512]u8 = undefined,
+        headers_len: usize = 0,
+
+        fn open(raw: ?*anyopaque, _: []const u8, _: []const u8, headers_json: []const u8, _: []const u8) anyerror!i32 {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            if (headers_json.len > self.headers.len) return error.TestRequestTooLarge;
+            @memcpy(self.headers[0..headers_json.len], headers_json);
+            self.headers_len = headers_json.len;
+            return 3;
+        }
+        fn status(_: ?*anyopaque, _: i32, status_out: *u16) i32 {
+            status_out.* = 401;
+            return 1;
+        }
+        fn next(_: ?*anyopaque, _: i32, _: []u8) i32 {
+            return 0;
+        }
+        fn close(_: ?*anyopaque, _: i32) void {}
+    };
+    var recorder: RecordingTransport = .{};
+    var transport: host_stream.Transport = .{
+        .context = &recorder,
+        .open_fn = RecordingTransport.open,
+        .status_fn = RecordingTransport.status,
+        .next_fn = RecordingTransport.next,
+        .close_fn = RecordingTransport.close,
+    };
+    var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
+    const result = try provider(&transport).fetch(scan.allocator(), .{
+        .access = credentials.catalogAccessForCredential(.ai_gateway_api_key, "SECRET_MARK", null),
+        .endpoint = builtin_gateway.models_path,
+    });
+    try std.testing.expect(result == .failure);
+    try std.testing.expect(std.mem.find(u8, recorder.headers[0..recorder.headers_len], "Bearer SECRET_MARK") != null);
+    try scan.expectWiped();
+}
+
+test "FXC-4107: a host catalog body that quotes a secret goes back wiped, also each block it outgrew" {
+    const credentials = @import("../core/auth/credentials.zig");
+    const testing_allocator = @import("../core/shared/testing_allocator.zig");
+    const FakeTransport = @import("host_transport_testing.zig").FakeTransport;
+    // The secret is in a field the catalog does not keep, so only the body
+    // holds it, and the body outgrows the 16 KiB read, so it moves as it grows.
+    const padding: [40_000]u8 = @splat('x');
+    const body = "{\"note\":\"refused SECRET_MARK\",\"pad\":\"" ++ &padding ++ "\",\"data\":[{\"id\":\"fx/test-model\",\"type\":\"language\"}]}";
+    var fake = FakeTransport{ .responses = &.{.{ .status = 200, .body = body }} };
+    defer fake.deinit();
+    var transport = fake.transport();
+    var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
+    var result = try provider(&transport).fetch(scan.allocator(), .{
+        .access = credentials.catalogAccessForCredential(.ai_gateway_api_key, "test-key", null),
+        .endpoint = builtin_gateway.models_path,
+    });
+    if (result == .catalog) model_catalog.freeModelCatalog(scan.allocator(), &result.catalog) else return error.TestExpectedCatalog;
+    try scan.expectWiped();
+}
+
 pub const GetResult = union(enum) {
-    /// Owned by the caller.
+    /// Owned by the caller, who frees it with `secret.zeroAndFree`: it can
+    /// quote a credential the request carried.
     body: []u8,
     failure: model_catalog.Failure,
 };
@@ -51,9 +116,11 @@ pub fn get(
     cancel_flag: ?*std.atomic.Value(bool),
     max_bytes: usize,
 ) Allocator.Error!GetResult {
-    var encoded: std.Io.Writer.Allocating = .init(alloc);
+    // The headers can hold the Bearer header, so every block the writer gives back is wiped.
+    var wiping: secret.Wiping = .init(alloc);
+    var encoded: std.Io.Writer.Allocating = .init(wiping.allocator());
     defer encoded.deinit();
-    std.json.Stringify.value(headers, .{}, &encoded.writer) catch return error.OutOfMemory;
+    text_utils.writeJsonCompact(headers, &encoded.writer) catch return error.OutOfMemory;
     if (cancelled(cancel_flag)) return .{ .failure = .{ .category = .cancellation } };
     const handle = transport.open_fn(transport.context, "GET", url, encoded.written(), "") catch return .{ .failure = .{ .category = .transport } };
     if (handle < 0) return .{ .failure = .{ .category = .transport } };
@@ -67,9 +134,12 @@ pub fn get(
     }
     const http_status = host_stream.httpStatus(status) orelse return .{ .failure = .{ .category = .transport } };
     if (http_status != .ok) return .{ .failure = model_catalog.failureForHttpStatus(http_status) };
+    // The body can quote the credential too, so it grows through the same
+    // wiping allocator, and its read buffer is zeroed.
     var body: std.ArrayList(u8) = .empty;
-    defer body.deinit(alloc);
+    defer body.deinit(wiping.allocator());
     var chunk: [16 * 1024]u8 = undefined;
+    defer std.crypto.secureZero(u8, &chunk);
     while (true) {
         if (cancelled(cancel_flag)) return .{ .failure = .{ .category = .cancellation } };
         const count = transport.next_fn(transport.context, handle, &chunk);
@@ -78,9 +148,9 @@ pub fn get(
         if (count == 0) break;
         const size: usize = @intCast(count);
         if (size > chunk.len or size > max_bytes -| body.items.len) return .{ .failure = .{ .category = .resource_exhausted } };
-        try body.appendSlice(alloc, chunk[0..size]);
+        try body.appendSlice(wiping.allocator(), chunk[0..size]);
     }
-    return .{ .body = try body.toOwnedSlice(alloc) };
+    return .{ .body = try body.toOwnedSlice(wiping.allocator()) };
 }
 
 fn cancelled(cancel_flag: ?*std.atomic.Value(bool)) bool {
@@ -130,6 +200,40 @@ test "catalog GET fails cleanly on a status outside the HTTP range" {
     }
 }
 
+test "a catalog GET cancelled before it opens never reaches the host" {
+    // No caller has a pulse to give this door (FXC-3625): each fetch runs
+    // outside a turn, so the flag it checks here is the whole check.
+    const FakeTransport = struct {
+        opens: usize = 0,
+
+        fn open(raw: ?*anyopaque, _: []const u8, _: []const u8, _: []const u8, _: []const u8) anyerror!i32 {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.opens += 1;
+            return 3;
+        }
+        fn status(_: ?*anyopaque, _: i32, _: *u16) i32 {
+            return -1;
+        }
+        fn next(_: ?*anyopaque, _: i32, _: []u8) i32 {
+            return -1;
+        }
+        fn close(_: ?*anyopaque, _: i32) void {}
+    };
+    var fake: FakeTransport = .{};
+    const transport: host_stream.Transport = .{
+        .context = &fake,
+        .open_fn = FakeTransport.open,
+        .status_fn = FakeTransport.status,
+        .next_fn = FakeTransport.next,
+        .close_fn = FakeTransport.close,
+    };
+    var cancel_flag = std.atomic.Value(bool).init(true);
+    const result = try get(std.testing.allocator, transport, "https://example.invalid/v1/models", &.{}, &cancel_flag, 1024);
+    try std.testing.expect(result == .failure);
+    try std.testing.expectEqual(model_catalog.FailureCategory.cancellation, result.failure.category);
+    try std.testing.expectEqual(@as(usize, 0), fake.opens);
+}
+
 test "catalog sends an fx login team as teamId and other teams in the team header" {
     const credentials = @import("../core/auth/credentials.zig");
     const RecordingTransport = struct {
@@ -167,6 +271,7 @@ test "catalog sends an fx login team as teamId and other teams in the team heade
     };
 
     for (cases) |case| {
+        errdefer std.debug.print("failed case: {s}\n", .{case.url});
         var recorder: RecordingTransport = .{};
         var transport: host_stream.Transport = .{
             .context = &recorder,

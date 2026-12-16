@@ -5,22 +5,29 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   realpathSync,
   rmSync,
+  statSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { FX_BIN, runFx } from "../evals/eval-helpers";
+import { bunSpawnFxSync } from "./fx-spawn";
+import { loadsPreloadedLibraries } from "./preloaded-libraries";
 import { findFooterBlocks, readTrace } from "./tui-render-assertions";
-import { savedSessionIds, sessionDir, storeRoot } from "./saved-sessions";
+import { onlySessionId, parseCompleteJsonlLines, savedSessionIds, sessionDir, storeRoot } from "./saved-sessions";
 import {
   FAKE_GATEWAY_MODEL,
   fakeGatewayFinalText,
+  fakeGatewaySse,
   fakeGatewayToolCall,
   fakeShellRun,
   heldFakeGatewayFinalText,
+  lastComposerLine,
+  shellQuote,
   startFakeGateway,
   TmuxSession,
   tmuxAvailable,
@@ -52,22 +59,6 @@ type HoldState = {
 let session: TmuxSession | null = null;
 let gateway: GatewayHandle | null = null;
 let root: string | null = null;
-
-// A static Linux binary has no ELF interpreter, so nothing acts on
-// LD_PRELOAD. macOS binaries always load through dyld.
-function loadsPreloadedLibraries(binary: string): boolean {
-  if (process.platform !== "linux" || !existsSync(binary)) return true;
-  const elf = readFileSync(binary);
-  const PT_INTERP = 3;
-  if (elf.readUInt32BE(0) !== 0x7f454c46 || elf[4] !== 2 || elf[5] !== 1) return true;
-  const offset = Number(elf.readBigUInt64LE(0x20));
-  const size = elf.readUInt16LE(0x36);
-  const count = elf.readUInt16LE(0x38);
-  for (let i = 0; i < count; i++) {
-    if (elf.readUInt32LE(offset + i * size) === PT_INTERP) return true;
-  }
-  return false;
-}
 
 afterEach(async () => {
   if (session) {
@@ -112,8 +103,7 @@ describe.skipIf(SKIP)("tui: interrupt recovery", () => {
       const saved = readFileSync(eventPath);
       const stderrPath = join(root, "stderr.log"), tracePath = join(root, "trace.log");
       const arm = join(root, "armed"), receipt = join(root, "injected.txt");
-      const quote = (text: string) => `'${text.replaceAll("'", "'\\''")}'`;
-      session = await TmuxSession.create({ cmd: `${quote(FX_BIN)} --resume ${quote(id)}`, cwd: workspace,
+      session = await TmuxSession.create({ cmd: `${shellQuote(FX_BIN)} --resume ${shellQuote(id)}`, cwd: workspace,
         isolated: true, remainOnExit: true, width: 110, height: 36, stderrPath,
         env: { ...env, [process.platform === "darwin" ? "DYLD_INSERT_LIBRARIES" : "LD_PRELOAD"]: library,
           FX_TEST_SYNC_TARGET: eventPath, FX_TEST_SYNC_ARM: arm, FX_TEST_SYNC_RECORD: receipt,
@@ -215,7 +205,7 @@ describe.skipIf(SKIP)("tui: interrupt recovery", () => {
       expect(gateway.requests[1]!.body).not.toContain("DISCARD_THIS_DRAFT");
       expect(gateway.requests[1]!.body).toContain("<turn_aborted>");
       expect(readFileSync(stderrPath, "utf8")).toBe("");
-      const replay = Bun.spawnSync([join(import.meta.dir, "../../zig-out/bin/fx"), "replay", tapePath]);
+      const replay = bunSpawnFxSync(["replay", tapePath]);
       expect(replay.exitCode).toBe(0);
       expect(replay.stdout.toString()).toContain("COMPOSER_INTERRUPT_RECOVERED");
       if (mode !== "unbound") {
@@ -223,7 +213,7 @@ describe.skipIf(SKIP)("tui: interrupt recovery", () => {
         // reserved binding never runs /version.
         await pressCtrlC();
         await session.waitForText("press ctrl+c again to exit", TIMEOUT);
-        expect((await session.capturePaneGrid()).join("\n")).not.toContain("* version:");
+        expect((await session.capturePaneGrid()).join("\n")).not.toContain("» version:");
         expect(session.isPaneAlive()).toBe(true);
       }
     },
@@ -275,14 +265,15 @@ describe.skipIf(SKIP)("tui: interrupt recovery", () => {
       await session.waitForComposer(TIMEOUT);
       await session.sendText("Hold this response.");
       await waitForCondition(() => held.started, "first request start");
-      await session.waitForText("Thinking", TIMEOUT);
+      await session.waitForText("Working", TIMEOUT);
 
       session.sendKeysImmediate(["C-c", "o", "k", "Enter"]);
       await waitForCondition(() => followUp.started, "follow-up request after tool completion");
-      await session.waitForText("Thinking", TIMEOUT);
-      const activeGrid = await session.capturePaneGrid();
-      expect(activeGrid.join("\n")).toContain("Read probe.txt");
-      expect(activeGrid.join("\n")).toContain("Thinking");
+      // The step after the read keeps the row on Running until its model
+      // shows what it does, and the row stays live and cancellable.
+      const activePane = await session.waitForAllText(["Read probe.txt", "Running ("], TIMEOUT);
+      expect(activePane).toContain("Read probe.txt");
+      expect(activePane).toContain("Running (");
       expect(gateway.requests[1]!.body).toContain("<turn_aborted>");
       expect(gateway.requests[1]!.body).not.toContain("<user_steering>");
       expect(countOccurrences(readTrace(tracePath), "event=worker_begin")).toBe(2);
@@ -290,7 +281,7 @@ describe.skipIf(SKIP)("tui: interrupt recovery", () => {
       await session.sendKeys("C-o");
       await session.waitForText("esc close · pgup/pgdn scroll", TIMEOUT);
       await session.sendKeys("C-o");
-      await session.waitForText("Thinking", TIMEOUT);
+      await session.waitForText("Running (", TIMEOUT);
       await session.sendKeys("C-c");
       await waitForCondition(() => followUp.cancelled, "follow-up cancellation");
       await waitForCondition(
@@ -306,16 +297,16 @@ describe.skipIf(SKIP)("tui: interrupt recovery", () => {
       const scrollback = await session.captureFullScrollback();
       expect(scrollback).toContain("Read probe.txt");
       expect(countOccurrences(scrollback, "What can fx do differently?")).toBe(2);
-      expect((await session.capturePaneGrid()).join("\n")).not.toContain("Thinking");
+      expect((await session.capturePaneGrid()).join("\n")).not.toContain("Working");
       expect(gateway.requests).toHaveLength(4);
       expect(held.cancelCount).toBe(1);
       expect(followUp.cancelCount).toBe(1);
       expect(readFileSync(stderrPath, "utf8")).toBe("");
       expect(session.isPaneAlive()).toBe(true);
-      const replay = Bun.spawnSync([join(import.meta.dir, "../../zig-out/bin/fx"), "replay", tapePath]);
+      const replay = bunSpawnFxSync(["replay", tapePath]);
       expect(replay.exitCode).toBe(0);
       expect(replay.stdout.toString()).toContain("CANCEL_NEXT_PROMPT_COMPLETE");
-      expect(replay.stdout.toString()).not.toContain("Thinking");
+      expect(replay.stdout.toString()).not.toContain("Working");
     },
     TIMEOUT * 2,
   );
@@ -564,8 +555,9 @@ describe.skipIf(SKIP)("tui: interrupt recovery", () => {
       await session.sendKeys("Escape");
       await waitForCondition(() => held.cancelled, "gateway stream cancellation");
       await waitForTrace(tracePath, "event=interrupt_persisted", TIMEOUT);
-      await session.waitForText("What can fx do differently?", TIMEOUT);
-      const cancelledGrid = await session.capturePaneGrid();
+      const cancelledGrid = (await session.waitForAllText(["What can fx do differently?", "▪ Cancelled"], TIMEOUT))
+        .replace(/\n$/, "")
+        .split("\n");
       const footer = findFooterBlocks(cancelledGrid).at(-1);
       const cancelledRow = cancelledGrid.findIndex((row) => row.includes("▪ Cancelled"));
       expect(footer).toBeDefined();
@@ -652,11 +644,7 @@ describe.skipIf(SKIP)("tui: interrupt recovery", () => {
       );
       expect(sessionIds).toHaveLength(1);
       const events = readFileSync(join(sessionDir(home, sessionIds[0]!), "log.jsonl"), "utf8");
-      const interruptedEvents = events
-        .trim()
-        .split("\n")
-        .filter(Boolean)
-        .map((line) => JSON.parse(line))
+      const interruptedEvents = parseCompleteJsonlLines<any>(events)
         .filter((line) => line.kind === "turn_interrupted");
       expect(interruptedEvents).toHaveLength(1);
       for (const chunk of PARTIAL_CHUNKS) {
@@ -755,8 +743,8 @@ while :; do sleep 1; done
       await Bun.sleep(150);
       const cancelStartedAt = Date.now();
       await session.sendKeys("Escape");
-      const immediateCancellation = await session.waitForText(
-        "What can fx do differently?",
+      const immediateCancellation = await session.waitForAllText(
+        ["What can fx do differently?", "▪ Cancelled"],
         TIMEOUT,
       );
       expect(Date.now() - cancelStartedAt).toBeLessThan(500);
@@ -872,14 +860,14 @@ while :; do sleep 1; done
 
       expect(session.paneStatus().status).toBe(0);
       expect(readFileSync(stderrPath, "utf8")).toBe("");
-      expect(readTrace(tracePath)).toContain("stage name=complete");
+      expect(readTrace(tracePath)).toContain("stage name=save_and_stop");
       await waitForCondition(() => !processExists(commandPid), "held command termination");
     },
     TIMEOUT * 2,
   );
 
   test(
-    "late successful tool settlement stays truthful after Escape",
+    "a cancelled search row never changes when the search ends after Escape",
     async () => {
       root = realpathSync(mkdtempSync(join(tmpdir(), "fx-late-tool-success-")));
       const home = join(root, "home");
@@ -938,14 +926,17 @@ while :; do sleep 1; done
       await Bun.sleep(150);
       const cancelStartedAt = Date.now();
       await session.sendKeys("Escape");
-      await session.waitForText("What can fx do differently?", TIMEOUT);
+      const cancelledPane = await session.waitForAllText(["What can fx do differently?", `Cancelled ${pattern}`], TIMEOUT);
       expect(Date.now() - cancelStartedAt).toBeLessThan(500);
       expect(readTrace(tracePath)).not.toContain(
         `event=after_tool_execution call_id=${callId}`,
       );
+      const shownRows = rowsNaming(cancelledPane, pattern);
+      expect(shownRows.join("\n")).toContain(`Cancelled ${pattern}`);
       writeFileSync(releasePath, "");
       await waitForTrace(tracePath, `event=after_tool_execution`, TIMEOUT);
       await waitForTrace(tracePath, "finish processing queued=0", TIMEOUT);
+      await expectRowsUnchanged(session, pattern, shownRows);
 
       const trace = readTrace(tracePath);
       const traceLines = trace.split("\n");
@@ -959,13 +950,167 @@ while :; do sleep 1; done
       const cancelIndex = traceLines.findIndex((line) => line.includes("event=cancel_requested"));
       expect(cancelIndex).toBeGreaterThanOrEqual(0);
       expect(cancelIndex).toBeLessThan(completedToolIndex);
-      await session.waitForText(`Searched ${pattern}`, TIMEOUT);
+      expect(trace).toContain("late terminal kept cancelled row");
       const scrollback = await session.captureFullScrollback();
-      expect(scrollback).toContain(`Searched ${pattern}`);
+      expect(scrollback).not.toContain(`Searched ${pattern}`);
       expect(countOccurrences(scrollback, "What can fx do differently?")).toBe(1);
-      expect(scrollback).not.toContain("⊘ Cancelled");
       expect(scrollback).not.toContain("Cancelling");
       expect(gateway.requests).toHaveLength(1);
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+      expect(session.isPaneAlive()).toBe(true);
+    },
+    TIMEOUT * 2,
+  );
+
+  test(
+    "a cancelled streamed search row stays cancelled when its start reaches the screen later",
+    async () => {
+      root = realpathSync(mkdtempSync(join(tmpdir(), "fx-late-tool-start-")));
+      const home = join(root, "home");
+      const workspace = join(root, "workspace");
+      const stderrPath = join(root, "stderr.log");
+      const tracePath = join(root, "trace.log");
+      const releasePath = join(root, "grep-release");
+      const pattern = "LATE_START_NEEDLE";
+      const callId = "late_start_grep";
+      const input = { pattern, head_limit: 5 };
+      mkdirSync(join(home, ".fx"), { recursive: true });
+      mkdirSync(workspace, { recursive: true });
+      writeFileSync(join(home, ".fx", "settings.json"), "{}");
+
+      // The call's streamed row comes after the first text. Its start waits
+      // until the screen has taken the many small pieces of text after it,
+      // which takes about two seconds, so the cancel comes between the two.
+      gateway = startFakeGateway([
+        fakeGatewaySse([
+          { type: "text-delta", id: "lead", delta: "Searching the workspace.\n\n" },
+          { type: "tool-input-start", id: callId, toolName: "grep_files" },
+          { type: "tool-input-delta", id: callId, delta: JSON.stringify(input) },
+          { type: "tool-input-end", id: callId },
+          { type: "tool-call", toolCallId: callId, toolName: "grep_files", input },
+          ...Array.from({ length: 600 }, () => ({ type: "text-delta", id: "tail", delta: "go on. " })),
+          { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+        ]),
+      ]);
+      session = await TmuxSession.create({
+        cwd: realpathSync(workspace),
+        stderrPath,
+        width: 120,
+        height: 40,
+        env: {
+          HOME: home,
+          AI_GATEWAY_API_KEY: "fake-late-tool-start-key",
+          VERCEL_OIDC_TOKEN: undefined,
+          FX_AUTO_UPGRADE: "0",
+          FX_GATEWAY_BASE_URL: gateway.baseUrl,
+          FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+          FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl,
+          FX_MODEL: FAKE_GATEWAY_MODEL,
+          FX_TRACE_SCOPES: `${TRACE_SCOPES},tool,ui_activity,worker`,
+          FX_TRACE_LOG: tracePath,
+          // The search holds its result until this file exists.
+          FX_TEST_GREP_RELEASE: releasePath,
+        },
+      });
+      await session.waitForComposer(TIMEOUT);
+
+      await session.sendText("Search for the needle.");
+      await waitForTrace(tracePath, "lifecycle_reduced kind=provisional turn_id=1", TIMEOUT);
+      await waitForTrace(tracePath, `event=execution_start turn_id=1 step_id=1 call_id=${callId}`, TIMEOUT);
+      expect(readTrace(tracePath)).not.toContain("lifecycle_reduced kind=authoritative_started");
+
+      await session.sendKeys("C-c");
+      // The long text can push the row above the pane. The turn's line names
+      // the call too, and can show before the call's own row, so the wait
+      // names both rows.
+      const scrollback = () => session!.captureFullScrollback();
+      const cancelDeadline = Date.now() + TIMEOUT;
+      const cancelledRows = ["What can fx do differently?", `● Cancelled ${pattern}`];
+      let cancelled = await scrollback();
+      while (!cancelledRows.every((text) => cancelled.includes(text))) {
+        if (Date.now() > cancelDeadline) throw new Error("Timed out waiting for the cancelled row.");
+        await Bun.sleep(50);
+        cancelled = await scrollback();
+      }
+      const shownRows = rowsNaming(cancelled, pattern);
+      expect(shownRows.join("\n")).toContain(`Cancelled ${pattern}`);
+      writeFileSync(releasePath, "");
+      // The call's start reaches the transcript after the cancel.
+      await waitForTrace(tracePath, "lifecycle_reduced kind=authoritative_started turn_id=1", TIMEOUT);
+      await waitForTrace(tracePath, "finish processing queued=0", TIMEOUT);
+      await expectRowsUnchanged(session, pattern, shownRows, scrollback);
+      expect(await scrollback()).not.toContain("● grep_files");
+      expect(readTrace(tracePath)).toContain("late lifecycle event ignored turn_id=1 kind=authoritative_started");
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+      expect(session.isPaneAlive()).toBe(true);
+    },
+    TIMEOUT * 2,
+  );
+
+  test(
+    "a cancelled shell command row names its command at once and never changes",
+    async () => {
+      root = realpathSync(mkdtempSync(join(tmpdir(), "fx-cancel-row-shell-")));
+      const home = join(root, "home");
+      const workspace = join(root, "workspace");
+      const stderrPath = join(root, "stderr.log");
+      const tracePath = join(root, "trace.log");
+      mkdirSync(join(home, ".fx"), { recursive: true });
+      mkdirSync(workspace, { recursive: true });
+      writeFileSync(join(home, ".fx", "settings.json"), "{}");
+      const workspaceRoot = realpathSync(workspace);
+      const pidPath = join(workspaceRoot, "hold.pid");
+      // Ignoring TERM makes the stop wait out its grace period before the
+      // kill, the longest a cancelled command takes to end.
+      writeFileSync(
+        join(workspaceRoot, "hold.sh"),
+        `#!/bin/sh
+trap '' TERM
+echo $$ > hold.pid
+while :; do sleep 1; done
+`,
+      );
+      chmodSync(join(workspaceRoot, "hold.sh"), 0o755);
+
+      gateway = startFakeGateway([
+        fakeShellRun("cancel-row-hold", "./hold.sh", { timeout_ms: 600_000 }),
+      ]);
+      session = await TmuxSession.create({
+        cwd: workspaceRoot,
+        stderrPath,
+        width: 120,
+        height: 40,
+        env: {
+          HOME: home,
+          AI_GATEWAY_API_KEY: "fake-cancel-row-shell-key",
+          VERCEL_OIDC_TOKEN: undefined,
+          FX_AUTO_UPGRADE: "0",
+          FX_PERMISSION_MODE: "full-access",
+          FX_GATEWAY_BASE_URL: gateway.baseUrl,
+          FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+          FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl,
+          FX_MODEL: FAKE_GATEWAY_MODEL,
+          FX_TRACE_SCOPES: `${TRACE_SCOPES},tool,ui_activity`,
+          FX_TRACE_LOG: tracePath,
+        },
+      });
+      await session.waitForComposer(TIMEOUT);
+
+      await session.sendText("Run the held command.");
+      await waitForCondition(
+        () => existsSync(pidPath) && readFileSync(pidPath, "utf8").trim().length > 0,
+        "held command start",
+      );
+
+      await session.sendKeys("C-c");
+      const cancelledPane = await session.waitForAllText(["What can fx do differently?", "Cancelled ./hold.sh"], TIMEOUT);
+      const shownRows = rowsNaming(cancelledPane, "hold.sh");
+      expect(shownRows.join("\n")).toContain("Cancelled ./hold.sh");
+      // The command's own end, after its stop's grace period, reaches the
+      // transcript, which keeps the row it showed.
+      await waitForTrace(tracePath, "late terminal kept cancelled row", TIMEOUT);
+      await waitForTrace(tracePath, "finish processing queued=0", TIMEOUT);
+      await expectRowsUnchanged(session, "hold.sh", shownRows);
       expect(readFileSync(stderrPath, "utf8")).toBe("");
       expect(session.isPaneAlive()).toBe(true);
     },
@@ -1032,6 +1177,356 @@ while :; do sleep 1; done
     },
     TIMEOUT * 2,
   );
+
+  // G's lost prompt (Dec 13): fx itself failed before the request left, the
+  // turn ended as a normal one, and after the relaunch the prompt showed only
+  // "Failed" and was never sent. Here a gateway address fx cannot use is the
+  // cause, and the relaunch, as in G's case, clears it.
+  test(
+    "a prompt fx could not send stays with its reason, survives a quit, and goes out once after the relaunch",
+    async () => {
+      root = realpathSync(mkdtempSync(join(tmpdir(), "fx-unsent-prompt-")));
+      const home = join(root, "home"), workspace = join(root, "workspace");
+      mkdirSync(join(home, ".fx"), { recursive: true });
+      mkdirSync(workspace);
+      const stderrPath = join(root, "stderr.log");
+      gateway = startFakeGateway([fakeGatewayFinalText("UNSENT_PROMPT_REPLY_517")]);
+      const env = {
+        HOME: home, AI_GATEWAY_API_KEY: "fake-unsent-prompt", VERCEL_OIDC_TOKEN: undefined, FX_AUTO_UPGRADE: "0",
+        FX_MODEL: FAKE_GATEWAY_MODEL, FX_GATEWAY_BASE_URL: gateway.baseUrl, FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+        FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl,
+      };
+      session = await TmuxSession.create({
+        cwd: workspace, isolated: true, width: 110, height: 30, stderrPath,
+        env: { ...env, FX_GATEWAY_CHAT_URL: "http://[::1", FX_TEST_GATEWAY_CHAT_URL: "http://[::1" },
+      });
+      await session.waitForStableComposer(TIMEOUT);
+      await session.sendText("UNSENT_PROMPT_TEXT_517 keep me");
+      const failed = await session.waitForText("Not sent: invalid e2e gateway url", TIMEOUT);
+      expect(failed).toContain("Enter to send again, ↑ to edit, Esc to stop");
+      expect(failed).toContain("UNSENT_PROMPT_TEXT_517 keep me");
+      expect(failed).not.toContain("Request failed");
+      await session.sendText("/quit");
+      await session.waitForSessionEnd(TIMEOUT);
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+      expect(gateway.requests).toHaveLength(0);
+      await session.kill();
+
+      const id = onlySessionId(home);
+      session = await TmuxSession.create({
+        cmd: `${shellQuote(FX_BIN)} --resume ${shellQuote(id)}`, cwd: workspace, isolated: true, width: 110, height: 30,
+        stderrPath, env,
+      });
+      const resumed = await session.waitForReplyAndTurnEnd("UNSENT_PROMPT_REPLY_517", TIMEOUT);
+      expect(gateway.requests).toHaveLength(1);
+      expect(gateway.requests[0]!.body).toContain("UNSENT_PROMPT_TEXT_517 keep me");
+      expect(resumed).toContain("fx stopped before this turn finished");
+      expect(resumed).not.toContain("Cancelled");
+      expect(resumed).not.toContain("Failed");
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+    },
+    TIMEOUT * 3,
+  );
+
+  test(
+    "after a relaunch, ↑ on a prompt fx still could not send brings back the prompt, not /quit",
+    async () => {
+      root = realpathSync(mkdtempSync(join(tmpdir(), "fx-unsent-recall-")));
+      const home = join(root, "home"), workspace = join(root, "workspace");
+      mkdirSync(join(home, ".fx"), { recursive: true });
+      mkdirSync(workspace);
+      const stderrPath = join(root, "stderr.log");
+      gateway = startFakeGateway([]);
+      const env = {
+        HOME: home, AI_GATEWAY_API_KEY: "fake-unsent-recall", VERCEL_OIDC_TOKEN: undefined, FX_AUTO_UPGRADE: "0",
+        FX_MODEL: FAKE_GATEWAY_MODEL, FX_GATEWAY_BASE_URL: gateway.baseUrl,
+        FX_GATEWAY_CHAT_URL: "http://[::1", FX_TEST_GATEWAY_CHAT_URL: "http://[::1",
+      };
+      session = await TmuxSession.create({ cwd: workspace, isolated: true, width: 110, height: 30, stderrPath, env });
+      await session.waitForStableComposer(TIMEOUT);
+      await session.sendText("UNSENT_RECALL_TEXT_519");
+      await session.waitForText("Not sent: invalid e2e gateway url", TIMEOUT);
+      await session.sendText("/quit");
+      await session.waitForSessionEnd(TIMEOUT);
+      await session.kill();
+
+      const id = onlySessionId(home);
+      session = await TmuxSession.create({
+        cmd: `${shellQuote(FX_BIN)} --resume ${shellQuote(id)}`, cwd: workspace, isolated: true, width: 110, height: 30,
+        stderrPath, env,
+      });
+      // The relaunch sends it once, fx fails again, and it asks again.
+      await session.waitForText("Enter to send again, ↑ to edit, Esc to stop", TIMEOUT);
+      await session.sendKeys("Up");
+      const recalled = await session.waitForPane(
+        (pane) => (lastComposerLine(pane) ?? "").includes("UNSENT_RECALL_TEXT_519"),
+        TIMEOUT,
+      );
+      expect(lastComposerLine(recalled)).not.toContain("/quit");
+      expect(gateway.requests).toHaveLength(0);
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+    },
+    TIMEOUT * 3,
+  );
+
+  test(
+    "a quit while a refused request waits for the person keeps the turn, and the relaunch asks again",
+    async () => {
+      root = realpathSync(mkdtempSync(join(tmpdir(), "fx-refused-quit-")));
+      const home = join(root, "home"), workspace = join(root, "workspace");
+      mkdirSync(join(home, ".fx"), { recursive: true });
+      mkdirSync(workspace);
+      const stderrPath = join(root, "stderr.log");
+      gateway = startFakeGateway([
+        Response.json({ error: { message: "refused by the test" } }, { status: 400 }),
+        fakeGatewayFinalText("REFUSED_THEN_SENT_518"),
+      ]);
+      const env = {
+        HOME: home, AI_GATEWAY_API_KEY: "fake-refused-quit", VERCEL_OIDC_TOKEN: undefined, FX_AUTO_UPGRADE: "0",
+        FX_MODEL: FAKE_GATEWAY_MODEL, FX_GATEWAY_BASE_URL: gateway.baseUrl, FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+        FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl,
+      };
+      session = await TmuxSession.create({ cwd: workspace, isolated: true, width: 110, height: 30, stderrPath, env });
+      await session.waitForStableComposer(TIMEOUT);
+      await session.sendText("REFUSED_PROMPT_518");
+      await session.waitForText("The provider rejected this request", TIMEOUT);
+      await session.sendText("/quit");
+      await session.waitForSessionEnd(TIMEOUT);
+      await session.kill();
+
+      const id = onlySessionId(home);
+      session = await TmuxSession.create({
+        cmd: `${shellQuote(FX_BIN)} --resume ${shellQuote(id)}`, cwd: workspace, isolated: true, width: 110, height: 30,
+        stderrPath, env,
+      });
+      // A refusal is not fx's own: the relaunch asks again, and sends nothing first.
+      const asked = await session.waitForText("The provider rejected this request", TIMEOUT);
+      expect(asked).not.toContain("Cancelled");
+      expect(gateway.requests).toHaveLength(1);
+      await session.sendKeys("Enter");
+      await session.waitForReplyAndTurnEnd("REFUSED_THEN_SENT_518", TIMEOUT);
+      expect(gateway.requests).toHaveLength(2);
+      expect(gateway.requests[1]!.body).toContain("REFUSED_PROMPT_518");
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+    },
+    TIMEOUT * 3,
+  );
+
+  // Pranit, Dec 14: text typed in the box but not sent survives a quit, a
+  // crash, or a restart. It is kept as typed, as a sent prompt is.
+  for (const resumed of [false, true]) test(
+    `unsent box text survives a hard stop (${resumed ? "resumed" : "new"} session), privately, until it is sent`,
+    async () => {
+      root = realpathSync(mkdtempSync(join(tmpdir(), "fx-draft-kept-")));
+      const home = join(root, "home"), workspace = join(root, "workspace");
+      mkdirSync(join(home, ".fx"), { recursive: true });
+      mkdirSync(workspace);
+      gateway = startFakeGateway([
+        ...(resumed ? [fakeGatewayFinalText("SEED_REPLY_521")] : []),
+        fakeGatewayFinalText("DRAFT_SENT_REPLY_521"),
+      ]);
+      const env = {
+        HOME: home, AI_GATEWAY_API_KEY: "fake-draft", VERCEL_OIDC_TOKEN: undefined, FX_AUTO_UPGRADE: "0",
+        FX_MODEL: FAKE_GATEWAY_MODEL, FX_GATEWAY_BASE_URL: gateway.baseUrl, FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+        FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl,
+      };
+      let id: string | undefined;
+      if (resumed) {
+        const seeded = await runFx(["ask", "--json", "Seed the session."], { cwd: workspace, env, timeoutMs: TIMEOUT });
+        expect(seeded.code).toBe(0);
+        id = JSON.parse(seeded.stdout).session_id;
+      }
+      const draftsRoot = join(home, ".fx", "drafts");
+      const newDrafts = () => existsSync(draftsRoot) ? readdirSync(draftsRoot).map((name) => join(draftsRoot, name)) : [];
+      const draftFolder = () => id ? sessionDir(home, id) : (newDrafts()[0] ?? join(draftsRoot, "none"));
+      const draftPath = () => join(draftFolder(), "draft.json");
+      const cmd = id ? `${shellQuote(FX_BIN)} --resume ${shellQuote(id)}` : undefined;
+      session = await TmuxSession.create({ cmd, cwd: workspace, isolated: true, remainOnExit: true, width: 110, height: 30, env });
+      await session.waitForStableComposer(TIMEOUT);
+      await session.sendLiteral("UNSENT_DRAFT_521 with sk-test-key-0123456789abcdef");
+      await waitForCondition(() => existsSync(draftPath()) && readFileSync(draftPath(), "utf8").includes("0123456789abcdef"), "the saved draft");
+      expect(statSync(draftPath()).mode & 0o777).toBe(0o600);
+      expect(statSync(draftFolder()).mode & 0o777).toBe(0o700);
+      process.kill(session.processPid(), "SIGKILL");
+      await session.waitForPane(() => session!.paneStatus().dead, TIMEOUT);
+      await session.kill();
+
+      session = await TmuxSession.create({ cmd, cwd: workspace, isolated: true, width: 110, height: 30, env });
+      await session.waitForText("UNSENT_DRAFT_521 with sk-test-key-0123456789abcdef", TIMEOUT);
+      await session.sendKeys("Enter");
+      await session.waitForReplyAndTurnEnd("DRAFT_SENT_REPLY_521", TIMEOUT);
+      expect(gateway.requests.at(-1)!.body).toContain("UNSENT_DRAFT_521");
+      // Sent: no draft is left to come back.
+      const sessionId = id ?? onlySessionId(home);
+      await waitForCondition(() => !existsSync(join(sessionDir(home, sessionId), "draft.json")) &&
+        !newDrafts().some((folder) => existsSync(join(folder, "draft.json"))), "the draft's removal");
+    },
+    TIMEOUT * 3,
+  );
+
+  // Release QA: the request left fx before the prompt reached the session log,
+  // so a hard stop in that gap lost a prompt the model already had. The fake
+  // gateway kills fx the moment the request arrives.
+  for (const resumed of [false, true]) test(
+    `a prompt is saved on disk before its request leaves fx (${resumed ? "resumed" : "new"} session)`,
+    async () => {
+      root = realpathSync(mkdtempSync(join(tmpdir(), "fx-save-before-send-")));
+      const home = join(root, "home"), workspace = join(root, "workspace");
+      mkdirSync(join(home, ".fx"), { recursive: true });
+      mkdirSync(workspace);
+      let killed = false;
+      gateway = startFakeGateway([
+        ...(resumed ? [fakeGatewayFinalText("EARLIER_TURN_REPLY_519")] : []),
+        () => {
+          // SIGKILL: no close, no save; only what is on disk now survives.
+          process.kill(session!.processPid(), "SIGKILL");
+          killed = true;
+          return fakeGatewayFinalText("NEVER_SEEN_519");
+        },
+        fakeGatewayFinalText("AFTER_KILL_REPLY_519"),
+      ]);
+      const env = {
+        HOME: home, AI_GATEWAY_API_KEY: "fake-save-before-send", VERCEL_OIDC_TOKEN: undefined, FX_AUTO_UPGRADE: "0",
+        FX_MODEL: FAKE_GATEWAY_MODEL, FX_GATEWAY_BASE_URL: gateway.baseUrl, FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+        FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl,
+      };
+      if (resumed) {
+        const seeded = await runFx(["ask", "--json", "Seed the session."], { cwd: workspace, env, timeoutMs: TIMEOUT });
+        expect(seeded.code).toBe(0);
+      }
+      const cmd = resumed ? `${shellQuote(FX_BIN)} --resume ${shellQuote(onlySessionId(home))}` : undefined;
+      session = await TmuxSession.create({ cmd, cwd: workspace, isolated: true, remainOnExit: true, width: 110, height: 30, env });
+      await session.waitForStableComposer(TIMEOUT);
+      await session.sendText("SAVED_BEFORE_SEND_519");
+      await waitForCondition(() => killed, "the request that kills fx");
+      await session.waitForPane(() => session!.paneStatus().dead, TIMEOUT);
+
+      const id = onlySessionId(home);
+      const log = readFileSync(join(sessionDir(home, id), "log.jsonl"), "utf8");
+      expect(log).toContain("SAVED_BEFORE_SEND_519");
+      await session.kill();
+      session = await TmuxSession.create({
+        cmd: `${shellQuote(FX_BIN)} --resume ${shellQuote(id)}`, cwd: workspace, isolated: true, width: 110, height: 30, env,
+      });
+      await session.waitForReplyAndTurnEnd("AFTER_KILL_REPLY_519", TIMEOUT);
+      expect(gateway.requests.at(-1)!.body).toContain("SAVED_BEFORE_SEND_519");
+    },
+    TIMEOUT * 3,
+  );
+
+  // A SIGKILL keeps written bytes, so only a failed sync shows whether the
+  // prompt was synced before its request left: fx must not send a prompt the
+  // disk did not take.
+  test.skipIf(!PRELOADS_LIBRARIES)("a prompt the disk does not take never leaves fx", async () => {
+    root = realpathSync(mkdtempSync(join(tmpdir(), "fx-sync-before-send-")));
+    const home = join(root, "home"), workspace = join(root, "workspace");
+    mkdirSync(home); mkdirSync(workspace);
+    const library = join(root, process.platform === "darwin" ? "sync-fault.dylib" : "sync-fault.so");
+    const compiled = Bun.spawnSync(["cc", ...(process.platform === "darwin" ? ["-dynamiclib"] : ["-shared", "-fPIC"]),
+      "-O2", "-Wall", "-Wextra", join(import.meta.dirname, "fixtures", "session-sync-fault.c"), "-o", library,
+      ...(process.platform === "darwin" ? [] : ["-ldl"])]);
+    expect(compiled.exitCode).toBe(0);
+    gateway = startFakeGateway([fakeGatewayFinalText("SEED_REPLY_520"), fakeGatewayFinalText("MUST_NOT_BE_ASKED_520")]);
+    const env = { HOME: home, AI_GATEWAY_API_KEY: "fake-sync-before-send", VERCEL_OIDC_TOKEN: undefined,
+      FX_DISABLE_KEYCHAIN: "1", FX_TEST_SKIP_ONBOARDING: "1", FX_SOUND: "0", FX_AUTO_UPGRADE: "0",
+      FX_MODEL: FAKE_GATEWAY_MODEL, FX_GATEWAY_BASE_URL: gateway.baseUrl, FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+      FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl, FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models` };
+    const seeded = await runFx(["ask", "--json", "Seed the session."], { cwd: workspace, env, timeoutMs: TIMEOUT });
+    expect(seeded.code).toBe(0);
+    const id = JSON.parse(seeded.stdout).session_id;
+    const eventPath = join(sessionDir(home, id), "log.jsonl");
+    const arm = join(root, "armed"), receipt = join(root, "injected.txt");
+    writeFileSync(arm, "armed");
+    session = await TmuxSession.create({ cmd: `${shellQuote(FX_BIN)} --resume ${shellQuote(id)}`, cwd: workspace,
+      isolated: true, width: 110, height: 30,
+      env: { ...env, [process.platform === "darwin" ? "DYLD_INSERT_LIBRARIES" : "LD_PRELOAD"]: library,
+        FX_TEST_SYNC_TARGET: eventPath, FX_TEST_SYNC_ARM: arm, FX_TEST_SYNC_RECORD: receipt,
+        FX_TEST_SYNC_MATCH: "SYNC_BEFORE_SEND_520" } });
+    await session.waitForStableComposer(TIMEOUT);
+    await session.sendText("SYNC_BEFORE_SEND_520");
+    // The turn ends on the save's failure, with the prompt on screen and its reason.
+    const pane = await session.waitForAllText(["SYNC_BEFORE_SEND_520", "Couldn't save this turn", "Request failed"], TIMEOUT);
+    expect(pane).toContain("SYNC_BEFORE_SEND_520");
+    expect(existsSync(receipt)).toBe(true);
+    expect(gateway.requests).toHaveLength(1);
+    expect(gateway.requests.some((request) => request.body.includes("SYNC_BEFORE_SEND_520"))).toBe(false);
+  }, TIMEOUT * 3);
+
+  // A machine crash keeps only synced bytes, so a tool may run only once the
+  // write that saves its call as running is synced: else the next launch
+  // could lose the call and run it again unwarned (D124).
+  test.skipIf(!PRELOADS_LIBRARIES)("a tool call the disk does not take never runs", async () => {
+    root = realpathSync(mkdtempSync(join(tmpdir(), "fx-sync-before-tools-")));
+    const home = join(root, "home"), workspace = join(root, "workspace");
+    mkdirSync(join(home, ".fx"), { recursive: true }); mkdirSync(workspace);
+    writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ sandbox: "none", permission_mode: "full-access", permission: {} }));
+    const library = join(root, process.platform === "darwin" ? "sync-fault.dylib" : "sync-fault.so");
+    const compiled = Bun.spawnSync(["cc", ...(process.platform === "darwin" ? ["-dynamiclib"] : ["-shared", "-fPIC"]),
+      "-O2", "-Wall", "-Wextra", join(import.meta.dirname, "fixtures", "session-sync-fault.c"), "-o", library,
+      ...(process.platform === "darwin" ? [] : ["-ldl"])]);
+    expect(compiled.exitCode).toBe(0);
+    const effect = join(workspace, "effect.txt");
+    gateway = startFakeGateway([
+      fakeGatewayFinalText("SEED_REPLY_525"),
+      fakeShellRun("call_effect_525", `printf X > ${shellQuote(effect)}`),
+      fakeGatewayFinalText("MUST_NOT_BE_ASKED_525"),
+    ]);
+    const env = { HOME: home, AI_GATEWAY_API_KEY: "fake-sync-before-tools", VERCEL_OIDC_TOKEN: undefined,
+      FX_DISABLE_KEYCHAIN: "1", FX_TEST_SKIP_ONBOARDING: "1", FX_SOUND: "0", FX_AUTO_UPGRADE: "0",
+      FX_PERMISSION_MODE: "full-access", FX_MODEL: FAKE_GATEWAY_MODEL, FX_GATEWAY_BASE_URL: gateway.baseUrl,
+      FX_GATEWAY_CHAT_URL: gateway.chatUrl, FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl,
+      FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models` };
+    const seeded = await runFx(["ask", "--json", "Seed the session."], { cwd: workspace, env, timeoutMs: TIMEOUT });
+    expect(seeded.code).toBe(0);
+    const id = JSON.parse(seeded.stdout).session_id;
+    const arm = join(root, "armed"), receipt = join(root, "injected.txt");
+    writeFileSync(arm, "armed");
+    session = await TmuxSession.create({ cmd: `${shellQuote(FX_BIN)} --resume ${shellQuote(id)}`, cwd: workspace,
+      isolated: true, width: 110, height: 30,
+      env: { ...env, [process.platform === "darwin" ? "DYLD_INSERT_LIBRARIES" : "LD_PRELOAD"]: library,
+        FX_TEST_SYNC_TARGET: join(sessionDir(home, id), "log.jsonl"), FX_TEST_SYNC_ARM: arm, FX_TEST_SYNC_RECORD: receipt,
+        FX_TEST_SYNC_MATCH: '"type":"tool_running"' } });
+    await session.waitForStableComposer(TIMEOUT);
+    await session.sendText("RUN_EFFECT_525");
+    await session.waitForAllText(["RUN_EFFECT_525", "Couldn't save this turn"], TIMEOUT);
+    expect(existsSync(receipt)).toBe(true);
+    expect(existsSync(effect)).toBe(false);
+    expect(gateway.requests).toHaveLength(2);
+  }, TIMEOUT * 3);
+
+  // The same failed sync under `fx ask`: the turn fails without its request,
+  // and the trace names the sync that failed.
+  test.skipIf(!PRELOADS_LIBRARIES)("an fx ask prompt the disk does not take never leaves fx, and the trace names the failed sync", async () => {
+    root = realpathSync(mkdtempSync(join(tmpdir(), "fx-ask-sync-before-send-")));
+    const home = join(root, "home"), workspace = join(root, "workspace");
+    mkdirSync(home); mkdirSync(workspace);
+    const library = join(root, process.platform === "darwin" ? "sync-fault.dylib" : "sync-fault.so");
+    const compiled = Bun.spawnSync(["cc", ...(process.platform === "darwin" ? ["-dynamiclib"] : ["-shared", "-fPIC"]),
+      "-O2", "-Wall", "-Wextra", join(import.meta.dirname, "fixtures", "session-sync-fault.c"), "-o", library,
+      ...(process.platform === "darwin" ? [] : ["-ldl"])]);
+    expect(compiled.exitCode).toBe(0);
+    gateway = startFakeGateway([fakeGatewayFinalText("SEED_REPLY_521"), fakeGatewayFinalText("MUST_NOT_BE_ASKED_521")]);
+    const env = { HOME: home, AI_GATEWAY_API_KEY: "fake-ask-sync-before-send", VERCEL_OIDC_TOKEN: undefined,
+      FX_DISABLE_KEYCHAIN: "1", FX_TEST_SKIP_ONBOARDING: "1", FX_SOUND: "0", FX_AUTO_UPGRADE: "0",
+      FX_MODEL: FAKE_GATEWAY_MODEL, FX_GATEWAY_BASE_URL: gateway.baseUrl, FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+      FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl, FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models` };
+    const seeded = await runFx(["ask", "--json", "Seed the session."], { cwd: workspace, env, timeoutMs: TIMEOUT });
+    expect(seeded.code).toBe(0);
+    const id = JSON.parse(seeded.stdout).session_id;
+    const arm = join(root, "armed"), receipt = join(root, "injected.txt"), tracePath = join(root, "trace.log");
+    writeFileSync(arm, "armed");
+    const asked = await runFx(["ask", "--json", "--resume", id, "SYNC_BEFORE_SEND_521"], { cwd: workspace, timeoutMs: TIMEOUT,
+      env: { ...env, [process.platform === "darwin" ? "DYLD_INSERT_LIBRARIES" : "LD_PRELOAD"]: library,
+        FX_TEST_SYNC_TARGET: join(sessionDir(home, id), "log.jsonl"), FX_TEST_SYNC_ARM: arm, FX_TEST_SYNC_RECORD: receipt,
+        FX_TEST_SYNC_MATCH: "SYNC_BEFORE_SEND_521", FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "session" } });
+    expect(asked.code).toBe(1);
+    expect(existsSync(receipt)).toBe(true);
+    expect(gateway.requests).toHaveLength(1);
+    expect(gateway.requests.some((request) => request.body.includes("SYNC_BEFORE_SEND_521"))).toBe(false);
+    const trace = readTrace(tracePath);
+    expect(trace).toContain("sync_before_send_failed");
+    expect(trace).not.toContain("synced_before_send");
+  }, TIMEOUT * 3);
 
 });
 
@@ -1143,4 +1638,28 @@ async function waitForCondition(
 
 function countOccurrences(text: string, needle: string): number {
   return text.split(needle).length - 1;
+}
+
+function rowsNaming(screen: string, needle: string): string[] {
+  return screen
+    .split("\n")
+    .map((row) => row.trimEnd())
+    .filter((row) => row.includes(needle));
+}
+
+// The reported bug: a cancelled row changed to another text about two
+// seconds after it showed. The tool's end and the turn's end have both
+// happened when this runs, so the screen has no event left to wait on; it
+// samples the rows for three seconds and each sample must match.
+async function expectRowsUnchanged(
+  session: TmuxSession,
+  needle: string,
+  shownRows: string[],
+  capture: () => Promise<string> = () => session.capturePane(),
+): Promise<void> {
+  const deadline = Date.now() + 3_000;
+  while (Date.now() < deadline) {
+    expect(rowsNaming(await capture(), needle)).toEqual(shownRows);
+    await Bun.sleep(100);
+  }
 }

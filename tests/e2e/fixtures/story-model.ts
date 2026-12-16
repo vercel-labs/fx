@@ -2,9 +2,10 @@
 // many tool results the request already carries, so the script does not
 // depend on how many requests fx makes between steps. A subagent child's
 // first request is answered from its task instead.
-import { chmodSync, mkdirSync, mkdtempSync, realpathSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { runTeardownSync } from "../../evals/eval-helpers";
 import { fakeGatewaySse, startDynamicFakeGateway } from "../tmux-helpers";
 
 export type StoryCall = { name: string; input: Record<string, unknown> };
@@ -181,24 +182,29 @@ export type StoryRoot = { root: string; home: string; workspace: string };
 
 export function createStoryRoot(settings: Record<string, unknown> = {}): StoryRoot {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-tool-story-e2e-")));
-  const home = join(root, "home");
-  const workspace = join(root, "workspace");
-  mkdirSync(join(home, ".fx"), { recursive: true });
-  mkdirSync(join(workspace, "desktop", "src"), { recursive: true });
-  writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ sandbox: "none", ...settings }));
-  writeFileSync(join(workspace, "desktop", "src", "main.ts"), MAIN_TS);
-  writeFileSync(join(workspace, "desktop", "src", "window.ts"), WINDOW_TS);
-  for (const [name, body] of Object.entries({
-    "build.sh": BUILD_SH,
-    "test.sh": TEST_SH,
-    "hostile.sh": HOSTILE_SH,
-    "styled-build.sh": STYLED_BUILD_SH,
-    "linked-check.sh": LINKED_CHECK_SH,
-    "bel-linked-check.sh": BEL_LINKED_CHECK_SH,
-    "check.sh": CHECK_SH,
-  })) {
-    writeFileSync(join(workspace, name), body);
-    chmodSync(join(workspace, name), 0o755);
+  try {
+    const home = join(root, "home");
+    const workspace = join(root, "workspace");
+    mkdirSync(join(home, ".fx"), { recursive: true });
+    mkdirSync(join(workspace, "desktop", "src"), { recursive: true });
+    writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ sandbox: "none", ...settings }));
+    writeFileSync(join(workspace, "desktop", "src", "main.ts"), MAIN_TS);
+    writeFileSync(join(workspace, "desktop", "src", "window.ts"), WINDOW_TS);
+    for (const [name, body] of Object.entries({
+      "build.sh": BUILD_SH,
+      "test.sh": TEST_SH,
+      "hostile.sh": HOSTILE_SH,
+      "styled-build.sh": STYLED_BUILD_SH,
+      "linked-check.sh": LINKED_CHECK_SH,
+      "bel-linked-check.sh": BEL_LINKED_CHECK_SH,
+      "check.sh": CHECK_SH,
+    })) {
+      writeFileSync(join(workspace, name), body);
+      chmodSync(join(workspace, name), 0o755);
+    }
+    return { root, home, workspace: realpathSync(workspace) };
+  } catch (err) {
+    runTeardownSync([["rmSync(root)", () => rmSync(root, { recursive: true, force: true })]], true);
+    throw err;
   }
-  return { root, home, workspace: realpathSync(workspace) };
 }

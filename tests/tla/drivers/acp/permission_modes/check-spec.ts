@@ -124,6 +124,20 @@ const MUTANTS: Mutant[] = [
     expect: "PromptEnforcesMode",
   },
   {
+    id: "mid-turn-captured",
+    note: "a turn's tool steps keep the mode the turn started in (fx before the mid-turn fix)",
+    from: `Obs(kind, v, ok, FALSE, NoView, Enforce(next), kept)`,
+    to: `Obs(kind, v, ok, FALSE, NoView, Enforce(cur), kept)`,
+    expect: "ToolStepEnforcesMode",
+  },
+  {
+    id: "mid-turn-config-refused",
+    note: "set_config_option refuses a mode change while a turn runs (fx before the mid-turn fix)",
+    from: `LET ok == v \\in Modes\n        next`,
+    to: `LET ok == v \\in Modes /\\ kind # "midset"\n        next`,
+    expect: "UnknownRejected",
+  },
+  {
     id: "rejection-changes-mode",
     note: "a rejected change still switches the session",
     from: `ELSE /\\ last' = Obs("set", v, FALSE, FALSE, NoView, "none", profile)\n         /\\ UNCHANGED <<profile, cur, saved>>`,

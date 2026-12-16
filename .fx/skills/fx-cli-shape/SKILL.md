@@ -37,7 +37,7 @@ fx  ask      "fix the login bug"  --model <id>
 | `fx`, `fx "<prompt>"` | Opens an interactive session, with or without a first prompt | The agent-run set, `--profile <name>`, and `--instances <n>` |
 | `fx -c`, `fx -r [last\|<id>]`, `fx session resume` | Reopens a saved session | The agent-run set, after the target: `fx -c --model <id>` |
 | `fx ask "<prompt>"` | Runs one request and exits. Scripts use this | The agent-run set, plus `--json`, `--timeout`, and `--config key=value` |
-| `fx acp` | Serves an editor over ACP | The agent-run set without the 2 provider-order flags, which do nothing in ACP |
+| `fx acp` | Serves an editor over ACP | The agent-run set without the 2 provider-order flags, which do nothing in ACP; `fx acp login` runs the sign-in a client's terminal auth method starts |
 | `fx pr`, `fx issue` | Runs the agent on a pull request or an issue | The agent-run set, plus `--create` |
 | Every other command | Does one job without the agent, such as `fx status` | Only its own flags |
 
@@ -115,7 +115,7 @@ A flag or env var for a setting takes the setting's name: `session_titles` gets 
 - **Flag syntax.** `--x value` and `--x=value` both work, a boolean pairs `--x` with `--no-x`, and when flags repeat or conflict the last one wins.
 - **Env vars carry context, not preferences.** To change a setting for one `fx ask` run, use `--config key=value`.
 - **Output.** Results go to stdout and diagnostics to stderr. A command that prints data takes `--json`, and its fields are only added. Exit 0 means success, 1 means the work failed, and 2 means the command line is wrong.
-- **Renames never break users.** The old name keeps working for at least 2 releases and 30 days, with a warning that names its replacement.
+- **Renames never break users.** The old name keeps working for at least 2 releases and 30 days, with a warning that names its replacement. A renamed key in a saved settings file keeps working forever.
 
 [references/rules.md](references/rules.md) has these rules in full, and the rest: experiments, slash commands, precedence, scopes, and error text.
 

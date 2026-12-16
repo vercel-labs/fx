@@ -32,7 +32,7 @@
 #   ./check.sh doctor doctor-mutation-join
 set -eu
 
-cd "$(dirname "$0")"
+CDPATH='' cd -- "$(dirname -- "$0")/."
 # shellcheck source=../lib/tlc.sh
 . ../lib/tlc.sh
 

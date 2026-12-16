@@ -2,7 +2,11 @@
 //! parses response bodies; the caller owns all I/O.
 
 const std = @import("std");
+const fmt_rt = @import("../core/shared/fmt_rt.zig");
+const collections = @import("../core/shared/collections.zig");
 const sort_utils = @import("../core/shared/sort_utils.zig");
+const durable_model = @import("../core/shared/durable_model.zig");
+const secret = @import("../core/auth/secret.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -10,7 +14,7 @@ const Allocator = std.mem.Allocator;
 pub const max_body_bytes: usize = 1024 * 1024;
 /// Most model rows kept from one response.
 pub const max_models: usize = 256;
-const max_model_name_bytes: usize = 256;
+const max_model_name_bytes: usize = durable_model.max_bytes;
 
 /// Whose spend a report covers, chosen by how fx is signed in.
 pub const Scope = enum {
@@ -23,6 +27,9 @@ pub const Scope = enum {
     codex,
     /// A Grok plan: its allowance and credits, not AI Gateway reports.
     grok,
+    /// A Google AI Ultra plan: its monthly allowance and model shares, not AI
+    /// Gateway reports.
+    google,
 
     /// Whether usage comes from AI Gateway reports rather than a provider's
     /// plan.
@@ -155,7 +162,7 @@ pub const MonthDay = struct {
 };
 
 pub fn monthDay(day: i64) MonthDay {
-    const epoch_day: std.time.epoch.EpochDay = .{ .day = @intCast(@max(day, 0)) };
+    const epoch_day: std.time.epoch.EpochDay = .{ .day = @intCast(std.math.clamp(day, 0, last_formattable_day)) };
     const year_day = epoch_day.calculateYearDay();
     const month_day = year_day.calculateMonthDay();
     return .{ .year = year_day.year, .month = month_day.month.numeric(), .day = @as(u5, month_day.day_index) + 1 };
@@ -169,7 +176,7 @@ pub fn monthStart(day: i64) i64 {
 /// The first UTC day of the next calendar month.
 pub fn nextMonthStart(day: i64) i64 {
     var d = monthStart(day) + 27;
-    while (monthDay(d).day != 1) d += 1;
+    while (d <= last_formattable_day and monthDay(d).day != 1) d += 1;
     return d;
 }
 
@@ -182,16 +189,20 @@ pub fn budgetResetDay(period: RefreshPeriod, today: i64) ?i64 {
     };
 }
 
-/// `YYYY-MM-DD` for a UTC day number.
-pub fn formatDay(buf: *[10]u8, day: i64) []const u8 {
+/// The UTC day number of 9999-12-31, the last day `YYYY-MM-DD` can hold.
+pub const last_formattable_day: i64 = 2_932_896;
+
+/// `YYYY-MM-DD` for a UTC day number. Days before 1970 format as 1970-01-01.
+fn formatDay(buf: *[10]u8, day: i64) error{YearOutOfRange}![]const u8 {
+    if (day > last_formattable_day) return error.YearOutOfRange;
     const epoch_day: std.time.epoch.EpochDay = .{ .day = @intCast(@max(day, 0)) };
     const year_day = epoch_day.calculateYearDay();
     const month_day = year_day.calculateMonthDay();
-    return std.mem.print(buf, "{d:0>4}-{d:0>2}-{d:0>2}", .{
+    return fmt_rt.bufPrint(buf, "{d:0>4}-{d:0>2}-{d:0>2}", .{
         year_day.year,
         month_day.month.numeric(),
         @as(u32, month_day.day_index) + 1,
-    }) catch unreachable;
+    }) catch error.YearOutOfRange;
 }
 
 /// The `/v1/report` path for per-model usage over the UTC days `first..last`.
@@ -201,11 +212,11 @@ pub fn reportPath(buf: []u8, scope: Scope, first: i64, last: i64) ![]const u8 {
     const filter = switch (scope) {
         .member => "metered_scope=user",
         .api_key => "api_key_id=self",
-        .codex, .grok => return error.NotAiGateway,
+        .codex, .grok, .google => return error.NotAiGateway,
     };
-    return std.mem.print(buf, "/v1/report?start_date={s}&end_date={s}&group_by=model&{s}", .{
-        formatDay(&a, first),
-        formatDay(&b, last),
+    return fmt_rt.bufPrint(buf, "/v1/report?start_date={s}&end_date={s}&group_by=model&{s}", .{
+        try formatDay(&a, first),
+        try formatDay(&b, last),
         filter,
     });
 }
@@ -214,8 +225,8 @@ pub fn reportPath(buf: []u8, scope: Scope, first: i64, last: i64) ![]const u8 {
 /// the query small; the budget does not depend on the range.
 pub fn budgetPath(buf: []u8, team_id: []const u8, day: i64) ![]const u8 {
     var d: [10]u8 = undefined;
-    const date = formatDay(&d, day);
-    return std.mem.print(buf, "/ai-gateway/usage-report?teamId={s}&scope=user&start={s}&end={s}", .{ team_id, date, date });
+    const date = try formatDay(&d, day);
+    return fmt_rt.bufPrint(buf, "/ai-gateway/usage-report?teamId={s}&scope=user&start={s}&end={s}", .{ team_id, date, date });
 }
 
 pub const ParseError = error{ InvalidResponse, OutOfMemory };
@@ -225,10 +236,24 @@ pub const ParseError = error{ InvalidResponse, OutOfMemory };
 /// which copies every string, so `body` may be freed right after.
 pub fn parseModelRows(gpa: Allocator, body: []const u8) ParseError!Rows {
     if (body.len > max_body_bytes) return error.InvalidResponse;
+    // The answer can quote the bearer the request sent, and the parse copies
+    // every string, so it runs in a scratch arena whose blocks go back wiped,
+    // and only the rows are copied out.
+    var wiping: secret.Wiping = .init(gpa);
+    var scratch = std.heap.ArenaAllocator.init(wiping.allocator());
+    defer scratch.deinit();
+    const parsed = try modelRowsIn(scratch.allocator(), body);
+
     var arena = std.heap.ArenaAllocator.init(gpa);
     errdefer arena.deinit();
-    const alloc = arena.allocator();
+    const models = try arena.allocator().alloc(ModelRow, parsed.len);
+    for (models, parsed) |*to, from| to.* = .{ .model = try arena.allocator().dupe(u8, from.model), .totals = from.totals };
+    return .{ .arena = arena, .models = models };
+}
 
+/// The summed and sorted rows of a `/v1/report` body. Every string points
+/// into `alloc`.
+fn modelRowsIn(alloc: Allocator, body: []const u8) ParseError![]ModelRow {
     const root = std.json.parseFromSliceLeaky(std.json.Value, alloc, body, .{ .allocate = .alloc_always }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return error.InvalidResponse,
@@ -237,7 +262,7 @@ pub fn parseModelRows(gpa: Allocator, body: []const u8) ParseError!Rows {
     const results = root.object.get("results") orelse return error.InvalidResponse;
     if (results != .array) return error.InvalidResponse;
 
-    var rows: std.ArrayList(ModelRow) = .empty;
+    var rows: collections.List(ModelRow) = .empty;
     for (results.array.items) |item| {
         if (item != .object) return error.InvalidResponse;
         const model_value = item.object.get("model") orelse return error.InvalidResponse;
@@ -277,14 +302,17 @@ pub fn parseModelRows(gpa: Allocator, body: []const u8) ParseError!Rows {
         try rows.append(alloc, .{ .model = model, .totals = totals });
     }
     sort_utils.sort(ModelRow, rows.items, {}, costDescending);
-    return .{ .arena = arena, .models = rows.items };
+    return rows.items;
 }
 
 /// Parses the budget out of a `usage-report` body: `users[0].budget`, or null
 /// when the member has no budget.
 pub fn parseBudget(gpa: Allocator, body: []const u8) ParseError!?Budget {
     if (body.len > max_body_bytes) return error.InvalidResponse;
-    var arena = std.heap.ArenaAllocator.init(gpa);
+    // The answer can quote the bearer the request sent, and the parse copies
+    // its strings, so the arena's blocks go back wiped.
+    var wiping: secret.Wiping = .init(gpa);
+    var arena = std.heap.ArenaAllocator.init(wiping.allocator());
     defer arena.deinit();
     const root = std.json.parseFromSliceLeaky(std.json.Value, arena.allocator(), body, .{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -366,6 +394,60 @@ test "paths pick the filter for how fx is signed in" {
         try budgetPath(&buf, "team_1", day),
     );
     try testing.expectError(error.NotAiGateway, reportPath(&buf, .codex, day, day));
+}
+
+test "paths refuse a day past the year 9999 instead of panicking" {
+    var buf: [256]u8 = undefined;
+    const last_day = 2_932_896; // 9999-12-31
+    try testing.expectEqualStrings(
+        "/ai-gateway/usage-report?teamId=team_1&scope=user&start=9999-12-31&end=9999-12-31",
+        try budgetPath(&buf, "team_1", last_day),
+    );
+    for ([_]i64{ last_day + 1, std.math.maxInt(i64) }) |day| {
+        try testing.expectError(error.YearOutOfRange, reportPath(&buf, .member, last_day, day));
+        try testing.expectError(error.YearOutOfRange, budgetPath(&buf, "team_1", day));
+    }
+    try testing.expectError(error.YearOutOfRange, reportPath(&buf, .member, last_day + 1, last_day));
+    try testing.expectEqualStrings(
+        "/ai-gateway/usage-report?teamId=team_1&scope=user&start=1970-01-01&end=1970-01-01",
+        try budgetPath(&buf, "team_1", -1),
+    );
+    try testing.expectEqualStrings(
+        "/ai-gateway/usage-report?teamId=team_1&scope=user&start=1970-01-01&end=1970-01-01",
+        try budgetPath(&buf, "team_1", std.math.minInt(i64)),
+    );
+}
+
+test "monthDay clamps a day outside the years 1970 to 9999 instead of panicking" {
+    try testing.expectEqual(MonthDay{ .year = 9999, .month = 12, .day = 31 }, monthDay(std.math.maxInt(i64)));
+    try testing.expectEqual(MonthDay{ .year = 1970, .month = 1, .day = 1 }, monthDay(std.math.minInt(i64)));
+}
+
+test "nextMonthStart after December 9999 is 10000-01-01 and returns" {
+    try testing.expectEqual(@as(i64, 2_932_897), nextMonthStart(2_932_896));
+}
+
+fn modelRowBody(alloc: Allocator, name_len: usize) ![]u8 {
+    const name = try alloc.alloc(u8, name_len);
+    defer alloc.free(name);
+    @memset(name, 'm');
+    return alloc.print("{{\"results\":[{{\"model\":\"{s}\",\"request_count\":1,\"total_cost\":1}}]}}", .{name});
+}
+
+test "usage report keeps a model name of 300 and 1024 bytes" {
+    inline for (.{ 300, 1024 }) |len| {
+        const body = try modelRowBody(testing.allocator, len);
+        defer testing.allocator.free(body);
+        var rows = try parseModelRows(testing.allocator, body);
+        defer rows.deinit();
+        try testing.expectEqual(@as(usize, len), rows.models[0].model.len);
+    }
+}
+
+test "usage report refuses a model name of 1025 bytes" {
+    const body = try modelRowBody(testing.allocator, 1025);
+    defer testing.allocator.free(body);
+    try testing.expectError(error.InvalidResponse, parseModelRows(testing.allocator, body));
 }
 
 test "model rows parse, merge duplicates and sort by cost" {

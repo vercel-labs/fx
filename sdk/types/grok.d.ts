@@ -3,7 +3,7 @@ import type { FxProviderCredentials, FxFetch } from "./libfx.cjs";
 
 /** Options every network step accepts. */
 export interface GrokRequestOptions {
-  /** Replaces the global `fetch` for xAI's sign-in endpoints. */
+  /** Replaces the global `fetch` for xAI's sign-in endpoints. It must keep each request's `redirect: "manual"`. */
   fetch?: FxFetch;
   signal?: AbortSignal;
 }
@@ -40,7 +40,8 @@ export type GrokSignInErrorCode =
   | "LIBFX_GROK_DEVICE_CODE_EXPIRED"
   | "LIBFX_GROK_ACCOUNT_UNAVAILABLE"
   | "LIBFX_GROK_ACCOUNT_CHANGED"
-  | "LIBFX_GROK_REFRESH_FAILED";
+  | "LIBFX_GROK_REFRESH_FAILED"
+  | "LIBFX_REDIRECT_REFUSED";
 
 /** Starts a sign-in where the user pastes back the address xAI opens. */
 export declare function startSignIn(): Promise<GrokSignIn>;

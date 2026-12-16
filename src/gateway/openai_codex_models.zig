@@ -1,9 +1,11 @@
 const std = @import("std");
+const fmt_rt = @import("../core/shared/fmt_rt.zig");
 const chatgpt_oauth = @import("../core/auth/chatgpt_oauth.zig");
 const credentials = @import("../core/auth/credentials.zig");
 const model_catalog = @import("../core/gateway/model_catalog.zig");
 const gateway_provider = @import("../core/gateway/gateway_provider.zig");
 const io_mod = @import("../core/shared/io.zig");
+const durable_model = @import("../core/shared/durable_model.zig");
 const secret = @import("../core/auth/secret.zig");
 const types = @import("../core/shared/types.zig");
 const gateway_client = @import("client.zig");
@@ -12,7 +14,7 @@ const catalog_fetch_failure = @import("catalog_fetch_failure.zig");
 const raw_answer_testing = @import("raw_answer_testing.zig");
 
 const max_catalog_models: usize = 128;
-const max_model_id_bytes: usize = 1024;
+const max_model_id_bytes: usize = durable_model.max_bytes;
 pub const max_catalog_bytes: usize = 4 * 1024 * 1024;
 const fetch_timeout_ms: i64 = 30_000;
 const default_models_endpoint = "https://chatgpt.com/backend-api/codex/models";
@@ -178,7 +180,7 @@ const FetchOperation = struct {
             .accept_encoding = .omit,
         };
         if (self.credential) |credential| {
-            auth_header = try self.alloc.print("Bearer {s}", .{credential});
+            auth_header = try secret.allocPrint(self.alloc, "Bearer {s}", .{credential});
             headers.authorization = .{ .override = auth_header.? };
         }
         const body_buffer = try self.alloc.alloc(u8, max_catalog_bytes + 1);
@@ -222,7 +224,8 @@ pub fn modelsUrl(alloc: std.mem.Allocator, version: ?[]const u8) ![]u8 {
     }
     const compatible = version orelse return alloc.dupe(u8, base);
     const separator: u8 = if (std.mem.findScalar(u8, base, '?') == null) '?' else '&';
-    return alloc.print(
+    return fmt_rt.allocPrint(
+        alloc,
         "{s}{c}client_version={s}",
         .{ base, separator, compatible },
     );
@@ -232,7 +235,10 @@ fn parseCatalog(
     alloc: std.mem.Allocator,
     json_text: []const u8,
 ) !std.ArrayList(model_catalog.ModelCatalogEntry) {
-    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, json_text, .{});
+    // The answer can quote the token the request sent, and the parse copies
+    // its strings, so its blocks go back wiped.
+    var wiping: secret.Wiping = .init(alloc);
+    var parsed = try std.json.parseFromSlice(std.json.Value, wiping.allocator(), json_text, .{});
     defer parsed.deinit();
     if (parsed.value != .object) return error.InvalidCodexModelCatalog;
     const models_value = parsed.value.object.get("models") orelse
@@ -361,6 +367,21 @@ test "Codex catalog parser keeps visible API models and live capabilities" {
     try std.testing.expectEqual(@as(u32, 272_000), model.context_window);
 }
 
+test "FXC-4107: the Codex catalog parse gives back wiped every block that held a quoted secret" {
+    const testing_allocator = @import("../core/shared/testing_allocator.zig");
+    // Escaped, the secret is only in the copies the parse decodes.
+    const json =
+        \\{"note":"refused SECRET\u005fMARK","models":[
+        \\  {"slug":"gpt-5.4-mini","visibility":"list","supported_in_api":true,"priority":7,"supported_reasoning_levels":[{"effort":"low"}],"additional_speed_tiers":[],"input_modalities":["text"],"context_window":272000}
+        \\]}
+    ;
+    var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
+    var catalog = try parseCatalog(scan.allocator(), json);
+    try std.testing.expectEqual(@as(usize, 1), catalog.items.len);
+    model_catalog.freeModelCatalog(scan.allocator(), &catalog);
+    try scan.expectWiped();
+}
+
 test "Codex catalog URL carries the pinned client version" {
     const url = try modelsUrl(std.testing.allocator, versions.codex_client_version);
     defer std.testing.allocator.free(url);
@@ -376,8 +397,12 @@ test "host-managed Codex catalog auth carries no local headers" {
 test "a Codex catalog fetch stops at once when cancelled during a lookup that hangs" {
     const stuck_lookup_testing = @import("stuck_lookup_testing.zig");
     var stuck = stuck_lookup_testing.StuckLookups.install();
-    defer gateway_client.waitForOwnClientOpenJobs() catch {};
-    defer stuck.deinit();
+    defer {
+        stuck.release();
+        // A job that is still open fails the test's leak check.
+        gateway_client.waitForOwnClientOpenJobs() catch {};
+        stuck.deinit();
+    }
     var cancel = std.atomic.Value(bool).init(false);
     const canceller = try stuck.cancelOnceStuck(&cancel);
     defer canceller.join();
@@ -466,4 +491,28 @@ test "Codex catalog body over its size cap is malformed and not retryable" {
     const answer = try alloc.print("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}", .{ body.len, body });
     defer alloc.free(answer);
     try expectCodexCatalogFailure(answer, .malformed_response, false);
+}
+
+test "a Codex catalog fetch gives back wiped every block that held its Bearer header" {
+    const testing_allocator = @import("../core/shared/testing_allocator.zig");
+    const alloc = std.testing.allocator;
+    const answer = try raw_answer_testing.httpAnswer(alloc, "200 OK", codex_reviewer_body);
+    defer alloc.free(answer);
+    var head: raw_answer_testing.AnswerServer.RequestHead = .{};
+    const server = try raw_answer_testing.AnswerServer.startCapturing(alloc, answer, &head);
+    const url = try server.url(alloc, "/backend-api/codex/models");
+    defer alloc.free(url);
+    var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
+    var operation = FetchOperation{
+        .alloc = scan.allocator(),
+        .url = url,
+        .credential = "SECRET_MARK",
+        .account_id = "acct_codex",
+    };
+    const fetched = operation.run();
+    try server.finish();
+    var response = try fetched;
+    response.deinit(scan.allocator());
+    try std.testing.expect(std.mem.find(u8, head.bytes(), "Bearer SECRET_MARK\r\n") != null);
+    try scan.expectWiped();
 }

@@ -12,7 +12,9 @@
 // the lab holds. The model starts on either kind of host, one that can ask
 // the user and one that cannot, so the graph has an initial state for each.
 // The module treats both alike; only fx's end of a request that needs the
-// user differs (HostEnds).
+// user differs (HostEnds). A request whose provider names its own waits for
+// its 5xx (`capped`, the Google AI Ultra plan's 503 and 504) starts on every
+// host but the budgeted one, so the graph has five initial states.
 //
 // Usage (from the repository root):
 //   bun tests/tla/drivers/recovery/driver.ts
@@ -29,11 +31,11 @@ import { REPO_ROOT, TLA_ROOT, outDir, runTlc } from "../lib/tlc";
 type Model = Record<string, any>;
 type Edge = { to: string; label: string };
 type Graph = { states: Map<string, Model>; next: Map<string, Edge[]>; inits: string[] };
-type Op = Record<string, unknown> & { continues?: boolean };
+type Op = Record<string, unknown> & { continues?: boolean; crashes?: number };
 type Result = {
-  plan: { save: boolean; send: { compact: boolean; no_fast: boolean } | null; status: { kind: string; need: string | null } | null; finish: string | null } | null;
-  state: { phase: string; need: string | null; attempt: number; deaths: number; clean: boolean; flowing: boolean; streak: number; streak_kind: string | null };
-  disk: { ph: string; clean: boolean; deaths: number; need: string | null } | null;
+  plan: { save: boolean; send: { compact: boolean; no_fast: boolean; no_effort_updates: boolean } | null; status: { kind: string; need: string | null } | null; finish: string | null } | null;
+  state: { phase: string; need: string | null; attempt: number; clean: boolean; flowing: boolean; streak: number; streak_kind: string | null; no_effort_updates: boolean };
+  disk: { ph: string; clean: boolean; deaths: number; need: string | null; cause: string | null } | null;
   error: string | null;
 };
 type Step = { label: string; from: string; to: string; ops: Op[] };
@@ -43,7 +45,7 @@ const MaxAttempt = 3; // Recovery.tla MaxAttempt
 const FilterResends = 3; // Recovery.tla FilterResends
 const Active = new Set(["working", "waiting", "need_user"]);
 // Steps after which the model has a send on the wire, when it has one.
-const Sends = new Set(["Init", "TimerFires", "SignInPoll", "UserActs", "Relaunch", "Continue", "Blocked"]);
+const Sends = new Set(["Init", "TimerFires", "SignInPoll", "UserActs", "Relaunch", "Continue", "Blocked", "Refused"]);
 
 function flag(name: string): boolean {
   return process.argv.includes(name);
@@ -127,7 +129,7 @@ async function loadGraph(out: string): Promise<Graph> {
     states.set(id!, state);
     if (/style\s*=\s*filled/.test(rest!)) inits.push(id!);
   }
-  if (inits.length !== 3) fail(2, `the graph has ${inits.length} initial states, not one for each kind of host`);
+  if (inits.length !== 5) fail(2, `the graph has ${inits.length} initial states, not one for each kind of host and request`);
   console.log(`graph: ${states.size} states, ${run.durationMs} ms`);
   return { states, next, inits };
 }
@@ -137,33 +139,42 @@ async function loadGraph(out: string): Promise<Graph> {
 // fix, then a broken gateway, otherwise a complete answer. A broken gateway
 // fails as a 5xx or as a refused login, and a sign-in wait resends at the end
 // of its wait or when the sign-in fx opened closes, by the attempt's parity,
-// so both of each are walked. A block is a content filter's failure, and
+// so both of each are walked. A capped request's broken gateway is always a
+// 5xx that carries the provider's waits: the Google AI Ultra plan has no
+// refused fx login. A block is a content filter's failure, and
 // fx ending a request nobody can answer drops the module's state, since
 // that host keeps no record.
 function opsFor(label: string, s: Model): Op[] {
   switch (label) {
-    case "Responding": return [{ op: "event", name: "responding" }];
-    case "HandOff": return [{ op: "handoff" }];
+    // A minute of silence on the wire first, as on a slow link: a resend's
+    // retry status must still show when the first byte comes
+    // (RetryStaysUntilAnswer).
+    case "Responding": return [{ op: "silent" }, { op: "event", name: "responding" }];
     case "Respond":
       if (s.net === "down") return [{ op: "failed", kind: "offline" }];
       if (s.needUser) return [{ op: "failed", kind: "sign_in" }];
+      if (s.gateway === "broken" && s.capped) return [{ op: "failed", kind: "server", capped: true }];
       if (s.gateway === "broken") return [{ op: "failed", kind: s.attempt % 2 === 0 ? "refused" : "server" }];
       return [{ op: "event", name: "succeeded" }];
     case "SignInPoll":
       return s.attempt % 2 === 0 ? [{ op: "event", name: "sign_in_closed" }] : [{ op: "poll" }];
     case "Blocked": return [{ op: "failed", kind: "content_filter" }];
+    case "Refused": return [{ op: "failed", kind: "rejected", updates_refused: true }];
     case "HostEnds": return [{ op: "abandon" }];
     case "Drop": return [{ op: "failed", kind: "dropped" }];
+    case "LocalFails": return [{ op: "failed", kind: "not_sent" }];
     case "TimerFires": return [{ op: "wait" }];
     case "Crash": return [{ op: "exit" }];
     case "Close": return [{ op: "event", name: "closing" }, { op: "exit" }];
-    case "Relaunch": return [{ op: "start", resume: true }];
+    case "Relaunch": return [{ op: "start", resume: true, crashes: s.deaths }];
     case "Yield": return [{ op: "event", name: "closing" }, { op: "exit" }];
-    case "Continue": return [{ op: "start", resume: true, continues: true }];
+    case "Continue": return [{ op: "start", resume: true, continues: true, crashes: s.deaths }];
     case "UserCancels": return [{ op: "event", name: "user_cancel" }];
     case "UserActs": return [{ op: "event", name: "user_continue" }];
+    case "PickDuringPoll": return [{ op: "event", name: "model_picked" }];
     case "NetDown": case "NetUp": case "GatewayBreak": case "GatewayHeal": case "NeedUserFault":
-    case "TroubleClears": case "FilterFault": case "FilterClears":
+    case "TroubleClears": case "FilterFault": case "FilterClears": case "RefusalFault": case "RefusalClears":
+    case "LocalFault": case "LocalClears":
       return [];
     default:
       throw new Error(`no mapping for model action ${label}`);
@@ -289,11 +300,30 @@ function check(walks: Walk[], graph: Graph, results: Result[], tamper: boolean):
       // The saved record, after every step that reaches the lab.
       expect("record says a send is in flight", t.savedInflight, last.disk?.ph === "sending");
       expect("record marks a clean exit", t.savedClean, last.disk?.clean ?? false);
+      // A relaunch sends by itself only a question that waits on a send fx
+      // could not make, so the record names that wait and no earlier one
+      // (NotSentResendsOnRelaunch).
+      if (t.alive && t.phase === "need_user") {
+        expect("record waits on a send fx could not make", t.notSent, last.disk?.cause === "not_sent");
+      }
 
       // A failure never resends at once (NoHotRetry); time, a relaunch, or
       // the user comes first. Every step that sends in the model sends here.
       const sent = own.some((result) => result.plan?.send);
-      expect("send planned", Sends.has(step.label) && t.inflight, sent);
+      // A model picked during a sign-in resend answers that resend's
+      // failure, so the request goes out at once (PickAnswersPoll).
+      const pickAnswered = s.picked && s.polling && (step.label === "Respond" || step.label === "LocalFails");
+      expect("send planned", (Sends.has(step.label) || pickAnswered) && t.inflight, sent);
+      // A send leaves out the effort updates once the request dropped them,
+      // and only then (DropsUpdatesOnce).
+      const send = own.find((result) => result.plan?.send)?.plan?.send;
+      if (send) expect("send without effort updates", t.dropped, send.no_effort_updates);
+
+      // A minute of silence before the first byte never clears a resend's
+      // retry status (RetryStaysUntilAnswer).
+      if (step.label === "Responding" && s.status === "retrying") {
+        expect("status while the resend is silent", "retrying", own[0]!.plan?.status?.kind ?? "retrying");
+      }
 
       // The status line, which a new process starts without.
       if (step.label === "Init" || step.label === "Relaunch" || step.label === "Continue") shown = "clear";
@@ -307,11 +337,14 @@ function check(walks: Walk[], graph: Graph, results: Result[], tamper: boolean):
       if (!t.alive) return;
       if (!Active.has(t.phase)) {
         // fx, not the module, ends a request nobody can answer (HostEnds);
-        // a budgeted host ends inside the module with finish: "failed".
+        // a budgeted host ends inside the module with finish: "failed", and a
+        // start at the crash-loop guard with finish: "crash_loop".
         const finish = t.phase === "done_ok"
           ? "succeeded"
           : t.phase === "done_cancel"
           ? "cancelled"
+          : t.phase === "done_crash_loop"
+          ? "crash_loop"
           : step.label === "HostEnds"
           ? null
           : "failed";
@@ -323,15 +356,14 @@ function check(walks: Walk[], graph: Graph, results: Result[], tamper: boolean):
       expect("phase", t.phase, phaseOf(real.phase, tamper));
       expect("attempt", t.attempt, Math.min(real.attempt, MaxAttempt));
       expect("flowing", t.flowing, real.flowing);
-      expect("abrupt deaths", t.seenDeaths, Math.min(real.deaths, options.faults));
+      expect("effort updates dropped", t.dropped, real.no_effort_updates);
       // The run of blocks is the module's streak while it counts blocks;
       // the model's saturates one past the resends.
       expect("blocks in a row", t.filterRun,
         real.streak_kind === "content_filter" ? Math.min(real.streak, FilterResends + 1) : 0);
-      // A relaunch that asks first asks about the crash loop, unless the
-      // request was already waiting for the user.
-      if ((step.label === "Relaunch" || step.label === "Continue") && t.phase === "need_user" && s.phase !== "need_user") {
-        expect("need", "crash_loop", real.need);
+      // A relaunch or continuation never opens a new question.
+      if ((step.label === "Relaunch" || step.label === "Continue") && t.phase === "need_user") {
+        expect("already waiting", true, s.phase === "need_user");
       }
     });
   });
@@ -386,13 +418,13 @@ if (options.selfCheck) {
     },
     {
       name: "shows the retry status on a resend while waiting for a sign-in",
-      target: "        .send = .{ .no_fast = state.flags.no_fast },\n        .status = show(state, signInStatus(state, now_ms)),",
-      planted: "        .send = .{ .no_fast = state.flags.no_fast },\n        .status = show(state, retryingStatus(state)),",
+      target: "        .send = .{ .no_fast = state.flags.no_fast, .no_effort_updates = state.no_effort_updates },\n        .status = show(state, signInStatus(state, now_ms)),",
+      planted: "        .send = .{ .no_fast = state.flags.no_fast, .no_effort_updates = state.no_effort_updates },\n        .status = show(state, retryingStatus(state)),",
     },
     {
-      name: "never hands a resend's status back to the thinking row",
-      target: "else if (state.shown != 0 and !state.flowing and now_ms -| state.sent_ms >= handoff_ms)",
-      planted: "else if (state.shown != 0 and !state.flowing and now_ms -| state.sent_ms >= handoff_ms and false)",
+      name: "hands a silent resend's status back to the thinking row, as fx did",
+      target: "        .sending => if (state.polling)\n            refresh(state, signInStatus(state, now_ms))\n        else\n            .{},",
+      planted: "        .sending => if (state.polling)\n            refresh(state, signInStatus(state, now_ms))\n        else if (state.shown != 0 and !state.flowing)\n            .{ .status = show(state, .{ .kind = .clear }) }\n        else\n            .{},",
     },
     {
       name: "resends every blocked reply",
@@ -410,9 +442,9 @@ if (options.selfCheck) {
       planted: "",
     },
     {
-      name: "forgets its crashes when the user signs in",
-      target: "if (state.need == .crash_loop) state.abrupt_deaths = 0;",
-      planted: "state.abrupt_deaths = 0;",
+      name: "ignores the crash-loop guard on start",
+      target: "    if (stopsTurn(start.crashes)) {\n        state.* = .{};\n        return .{ .finish = .crash_loop };\n    }\n",
+      planted: "",
     },
     {
       name: "shows a turn it continues after a restart as a retry",
@@ -420,9 +452,39 @@ if (options.selfCheck) {
       planted: "",
     },
     {
+      name: "sends the request again with the effort updates the provider refused",
+      target: "        .no_fast = state.flags.no_fast,\n        .no_effort_updates = state.no_effort_updates,\n    };",
+      planted: "        .no_fast = state.flags.no_fast,\n    };",
+    },
+    {
+      name: "asks the user when a provider refuses the effort updates",
+      target: ".rejected => if (failure.updates_refused and !state.no_effort_updates)",
+      planted: ".rejected => if (false and failure.updates_refused and !state.no_effort_updates)",
+    },
+    {
       name: "ignores the retry budget on a budgeted host",
-      target: "if (elapsed_ms +| requested_delay_ms > budget_ms) {",
-      planted: "if (false and elapsed_ms +| requested_delay_ms > budget_ms) {",
+      target: "    return elapsed_ms +| delay_ms > budget_ms;",
+      planted: "    return false and elapsed_ms +| delay_ms > budget_ms;",
+    },
+    {
+      name: "keeps resending a capped request on its last own wait",
+      target: "    if (state.scheduled_resends >= waits_ms.len) return finishFailed(state);\n    const delay_ms = waits_ms[state.scheduled_resends];",
+      planted: "    const delay_ms = waits_ms[@min(state.scheduled_resends, waits_ms.len - 1)];",
+    },
+    {
+      name: "waits its own backoff for a failure that names the provider's waits",
+      target: "    if (failure.resend_waits_ms) |waits| return waitOnSchedule(state, failure, waits, now_ms);\n",
+      planted: "",
+    },
+    {
+      name: "drops a model picked during a sign-in resend when that resend fails",
+      target: "    if (polled and answer == .model_picked) return answerPolledPick(state, failure, now_ms);\n",
+      planted: "",
+    },
+    {
+      name: "keeps the cause of a send fx could not make on a later question, as fx did",
+      target: "    noteCause(state, .sign_in, null);\n    state.wait_until_ms = now_ms +| sign_in_poll_ms;",
+      planted: "    state.wait_until_ms = now_ms +| sign_in_poll_ms;",
     },
   ];
   let mutantsCaught = true;

@@ -9,6 +9,7 @@ import {
   readdirSync,
   realpathSync,
   rmSync,
+  statSync,
   utimesSync,
   writeFileSync,
 } from "node:fs";
@@ -25,6 +26,7 @@ import {
   startFakeGateway,
   TmuxSession,
   tmuxAvailable,
+  shellQuote,
 } from "./tmux-helpers";
 
 const TIMEOUT = 30_000;
@@ -198,7 +200,7 @@ function historyBatch(batch: number, config: Config): Response {
       toolName: "read_file",
       input: {
         path: "resume-tool-payload.txt",
-        line_start: (tool * 73) % 600,
+        start_line: (tool * 73) % 600,
         line_count: 200,
       },
     });
@@ -232,7 +234,7 @@ async function seedRealSession(paths: Paths, config: Config): Promise<IndexedSum
   let session: TmuxSession | null = null;
   try {
     session = await TmuxSession.create({
-      cmd: FX_BIN,
+      cmd: shellQuote(FX_BIN),
       cwd: realpathSync(paths.workspace),
       env: {
         ...gatewayEnv(paths.home, gateway),
@@ -274,8 +276,8 @@ async function seedRealSession(paths: Paths, config: Config): Promise<IndexedSum
   return {
     id: sessionIds[0]!,
     created_at_ms: lines[0].ts,
-    // The listing's time is the newest turn or item line, not `closed` (D104).
-    updated_at_ms: lines.findLast((line) => ["turn_started", "item", "turn_committed", "turn_interrupted"].includes(line.kind)).ts,
+    // The listing's time is the newest message, not a turn line, a tool line or `closed` (D110).
+    updated_at_ms: lines.findLast((line) => line.kind === "item" && ["user", "assistant", "steering"].includes(line.type)).ts,
     workspace_root: created.workspace,
     origin_workspace_root: created.workspace,
     conversation_language: "en",
@@ -385,11 +387,21 @@ async function waitForMenu(
   marker: string,
   scope: "Current workspace" | "All workspaces",
 ): Promise<string> {
-  const visibleMarker = marker.slice(-7);
+  const visibleMarker = marker.slice(0, 15);
   return session.waitForPane((pane) => {
     const plain = stripAnsi(pane);
     return plain.includes(visibleMarker) && plain.includes(`[${scope}]`) && menuCount(plain) > 0;
   }, TIMEOUT * 4);
+}
+
+/// Waits until `text` is in the pane's scrollback. A resumed history fills
+/// scrollback behind the live view a slice a frame, after the live view shows.
+async function waitForScrollback(session: TmuxSession, text: string, timeout: number): Promise<void> {
+  const deadline = Date.now() + timeout;
+  while (!(await session.captureFullScrollback()).includes(text)) {
+    if (Date.now() > deadline) throw new Error(`Timed out waiting for ${text} in scrollback`);
+    await Bun.sleep(50);
+  }
 }
 
 async function time(
@@ -406,13 +418,14 @@ async function time(
 function processStats(pid: number): { rssKib: number; threads: number; fileDescriptors: number } {
   const rssKib = Number(execFileSync("ps", ["-o", "rss=", "-p", String(pid)], {
     encoding: "utf8",
+    timeout: 10_000,
   }).trim());
   const threads = platform() === "darwin"
-    ? execFileSync("ps", ["-M", "-p", String(pid)], { encoding: "utf8" })
+    ? execFileSync("ps", ["-M", "-p", String(pid)], { encoding: "utf8", timeout: 10_000 })
       .trim().split("\n").length - 1
     : readdirSync(`/proc/${pid}/task`).length;
   const fileDescriptors = platform() === "darwin"
-    ? execFileSync("/usr/sbin/lsof", ["-p", String(pid)], { encoding: "utf8" })
+    ? execFileSync("/usr/sbin/lsof", ["-p", String(pid)], { encoding: "utf8", timeout: 10_000 })
       .trim().split("\n").length - 1
     : readdirSync(`/proc/${pid}/fd`).length;
   return { rssKib, threads, fileDescriptors };
@@ -514,13 +527,12 @@ async function runStress(config: Config): Promise<Paths> {
   let passed = false;
   let cacheBuildMs = 0;
   try {
-    // v1's listing cache: without it the listing reads every v1 session,
-    // and fx lists them without writing it back.
+    // v1's listing cache: without it the listing reads every v1 session.
     const cachePath = join(paths.home, ".fx", "sessions", ".resume-catalog");
     rmSync(cachePath, { force: true });
     const buildStarted = performance.now();
     session = await TmuxSession.create({
-      cmd: FX_BIN,
+      cmd: shellQuote(FX_BIN),
       cwd: realpathSync(paths.workspace),
       env: { ...gatewayEnv(paths.home, gateway), FX_TRACE_LOG: paths.trace, FX_TRACE_SCOPES: "core,session" },
       stderrPath: paths.stderr, width: 112, height: 32, minimumHistoryLines: 50_000,
@@ -529,7 +541,14 @@ async function runStress(config: Config): Promise<Paths> {
     await session.sendText("/resume");
     await waitForMenu(session, REAL_TITLE, "Current workspace");
     cacheBuildMs = performance.now() - buildStarted;
-    expect(existsSync(cachePath)).toBe(false);
+    // The listing writes the rows it verified, so this cold one builds the
+    // cache the next listing answers from. It lands while the menu is open.
+    const cacheDeadline = performance.now() + TIMEOUT * 4;
+    while (!existsSync(cachePath) && performance.now() < cacheDeadline) {
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+    expect(existsSync(cachePath)).toBe(true);
+    expect(statSync(cachePath).size).toBeGreaterThan(0);
     await session.sendKeys("Escape");
     await session.waitForPane((pane) => {
       const plain = stripAnsi(pane);
@@ -543,7 +562,7 @@ async function runStress(config: Config): Promise<Paths> {
     writeFileSync(paths.stderr, "");
     const coldStarted = performance.now();
     session = await TmuxSession.create({
-      cmd: FX_BIN,
+      cmd: shellQuote(FX_BIN),
       cwd: realpathSync(paths.workspace),
       env: {
         ...gatewayEnv(paths.home, gateway),
@@ -587,10 +606,13 @@ async function runStress(config: Config): Promise<Paths> {
       () => session!.sendKeys("Enter"),
       () => session!.waitForText(FINAL_MARKER, TIMEOUT * 20),
     );
+    // The live view shows first; the history then fills scrollback behind it,
+    // oldest row first, so the last chat row lands after the first.
+    const lastChatMarker = `RESUME_CHAT_${pad(config.chatBatches * config.chatLinesPerBatch - 1)}`;
+    await waitForScrollback(session, "RESUME_CHAT_000000", TIMEOUT * 4);
+    await waitForScrollback(session, lastChatMarker, TIMEOUT * 4);
     expect(await session.captureFullScrollback()).toContain("RESUME_CHAT_000000");
-    expect(await session.captureFullScrollback()).toContain(
-      `RESUME_CHAT_${pad(config.chatBatches * config.chatLinesPerBatch - 1)}`,
-    );
+    expect(await session.captureFullScrollback()).toContain(lastChatMarker);
     expect(await session.captureFullScrollback()).toContain("resume-tool-payload.txt");
 
     if (profiler) await profiler.exited;

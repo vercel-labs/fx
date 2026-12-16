@@ -12,7 +12,7 @@ pub const max_label_chars = 128;
 pub const max_label_bytes = max_label_chars * 4;
 
 pub const Decision = enum {
-    /// The label is Rex's own or the one fx asked for last, and differs.
+    /// The label is Rex's own or the one fx last applied, and differs.
     rename,
     /// The session already has the label.
     already_named,
@@ -22,7 +22,7 @@ pub const Decision = enum {
 
 /// True for the label Rex gives a session that nobody named, such as
 /// `morning-atoll`: two runs of lowercase ASCII letters joined by one hyphen.
-pub fn isRexMadeUpLabel(label: []const u8) bool {
+fn isRexMadeUpLabel(label: []const u8) bool {
     const hyphen = std.mem.findScalar(u8, label, '-') orelse return false;
     return isLowercaseWord(label[0..hyphen]) and isLowercaseWord(label[hyphen + 1 ..]);
 }
@@ -85,11 +85,11 @@ fn classify(sequence: []const u8) Kind {
 
 /// Whether fx renames a session that has `current` to `wanted`. fx renames
 /// only a session that still has Rex's made-up label, or the label fx itself
-/// asked for last (`last_wanted`), so a name that a person gave stays.
-pub fn decide(current: []const u8, wanted: []const u8, last_wanted: ?[]const u8) Decision {
+/// last set (`last_applied`), so a name that a person gave stays.
+pub fn decide(current: []const u8, wanted: []const u8, last_applied: ?[]const u8) Decision {
     if (std.mem.eql(u8, current, wanted)) return .already_named;
     if (isRexMadeUpLabel(current)) return .rename;
-    if (last_wanted) |label| {
+    if (last_applied) |label| {
         if (std.mem.eql(u8, current, label)) return .rename;
     }
     return .named_by_someone_else;
@@ -142,7 +142,7 @@ test "a long title is cut at a whole character after the label limit" {
     try std.testing.expectEqualStrings(text_utils.repeat("y", max_label_chars - 1), spaced);
 }
 
-test "fx renames only Rex's own label or the label it asked for last" {
+test "fx renames only Rex's own label or the label it last applied" {
     try std.testing.expectEqual(Decision.rename, decide("morning-atoll", "Fix login", null));
     try std.testing.expectEqual(Decision.rename, decide("Fix login", "Fix logout", "Fix login"));
     try std.testing.expectEqual(Decision.already_named, decide("Fix login", "Fix login", null));

@@ -10,7 +10,7 @@
 //   raw-mark frames  frames in which a reply row shows markup such as ** or a pipe row
 //
 //   bun benchmarks/stream_latency.ts --binary <path> [--binary <path> ...]
-//     [--runs N] [--scenario s1|s2|s3|s4 ...] [--json <path>]
+//     [--runs N] [--scenario s1|s2|s3|s4|s5 ...] [--json <path>]
 //
 // Binaries take turns, run by run, after WARMUP_RUNS unrecorded launches each, so
 // a before-and-after pair sees the same machine state. Needs tmux. Sound is off.
@@ -24,6 +24,7 @@ import {
   FAKE_GATEWAY_MODEL,
   fakeGatewayFinalText,
   startDynamicFakeGateway,
+  tmuxArgv,
   tmuxAvailable,
   TmuxSession,
 } from "../tests/e2e/tmux-helpers";
@@ -72,6 +73,20 @@ function tallPieces(): string[] {
   return ["| key | value |\n", "|---|---|\n", ...rows, "```\n", ...code, "```\n", "Done.\n"];
 }
 
+const LONG_LIST_ITEMS = 2_000;
+// Every word of a reply must stay in tmux's history to count, and s5's list is taller than tmux's default.
+const HISTORY_LINES = 2 * LONG_LIST_ITEMS;
+
+// A list of LONG_LIST_ITEMS items and "Done." in one delta, as when a model sends a long reply at once.
+// Each item has words, as the reveal paces words, and fits on one row.
+function longListPieces(): string[] {
+  const items = Array.from(
+    { length: LONG_LIST_ITEMS },
+    (_, i) => `- item${i + 1} the quick brown fox jumps over the lazy dog\n`,
+  ).join("");
+  return [`${items}\nDone.\n`];
+}
+
 type History = { prompt: string; text: string; waitFor: string };
 type Scenario = {
   id: string;
@@ -110,6 +125,13 @@ const SCENARIOS: Scenario[] = [
     name: "s4-tall-blocks",
     prompt: "latency tall blocks prompt",
     pieces: tallPieces(),
+    endMarker: /Done\./,
+  },
+  {
+    id: "s5",
+    name: "s5-long-list",
+    prompt: "latency long list prompt",
+    pieces: longListPieces(),
     endMarker: /Done\./,
   },
 ];
@@ -211,7 +233,7 @@ function pacedReply(pieces: string[], deltaTimes: number[]): Response {
 
 // Captured without blocking, so the gateway's timer keeps running while tmux answers.
 async function capturePane(session: TmuxSession): Promise<string> {
-  const proc = Bun.spawn(["tmux", "capture-pane", "-t", session.name, "-p", "-S", "-"], {
+  const proc = Bun.spawn(tmuxArgv(["capture-pane", "-t", session.name, "-p", "-S", "-"], session.server), {
     stdout: "pipe",
     stderr: "ignore",
   });
@@ -301,6 +323,7 @@ async function runOnce(binary: string, scenario: Scenario): Promise<Measurement>
       cwd: workspace,
       width: TERMINAL_WIDTH,
       height: TERMINAL_HEIGHT,
+      minimumHistoryLines: HISTORY_LINES,
       startupWaitMs: 0,
       env: {
         HOME: home,
@@ -403,7 +426,7 @@ async function main(): Promise<void> {
   const runs = values.runs === undefined ? DEFAULT_RUNS : positiveInteger(values.runs);
   const scenarios = (values.scenario ?? SCENARIOS.map((s) => s.id)).map((id) => {
     const scenario = SCENARIOS.find((s) => s.id === id);
-    if (!scenario) throw new Error(`unknown scenario ${id}: use s1, s2, s3 or s4`);
+    if (!scenario) throw new Error(`unknown scenario ${id}: use s1, s2, s3, s4 or s5`);
     return scenario;
   });
 

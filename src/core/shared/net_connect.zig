@@ -1,4 +1,4 @@
-//! fx's TCP connect for the process `std.Io`.
+//! fx's TCP connect for the process `std.Io` and best-effort local connects.
 //!
 //! Zig 0.17's `std.Io.Threaded` calls connect(2) again when a blocking
 //! connect returns EINTR (`posixConnect` in lib/std/Io/Threaded.zig). An
@@ -19,7 +19,7 @@
 //! A connect that fails with `error.Unexpected` notes its errno in
 //! `os_errors.zig` for `/trace`.
 //!
-//! Remove this file and its use in `io.zig` once fx builds with a Zig whose
+//! Remove the TCP wrapper and its use in `io.zig` once fx builds with a Zig whose
 //! `posixConnect` no longer calls connect(2) after EINTR
 //! (https://codeberg.org/ziglang/zig/issues/31391), and let `os_errors.wrap`
 //! note failed connects instead.
@@ -37,8 +37,9 @@ const supported = switch (builtin.target.os.tag) {
     else => false,
 };
 
-/// How long one poll(2) waits before the connect checks for cancelation.
-const cancel_check_ms = 20;
+/// How long one poll(2) waits before the connect, or `net_proxy`'s wait for
+/// a CONNECT reply, checks for cancelation.
+pub const cancel_check_ms = 20;
 
 // Installed before threads start, like the Darwin process adapter.
 var wrapped_vtable: std.Io.VTable = undefined;
@@ -58,6 +59,83 @@ pub fn wrap(inner: std.Io) std.Io {
     return .{ .userdata = inner.userdata, .vtable = &wrapped_vtable };
 }
 
+/// Whether `tunnelHost` connects reach `takeTunnel`. False where `wrap`
+/// keeps std's own connect.
+pub const tunnels_supported = supported;
+
+/// The host a proxied TLS connection asks std to connect to. It is in the
+/// IPv6 discard prefix (RFC 6666), and fx never connects to it: a connect
+/// to it gets the socket of an open proxy tunnel or fails.
+///
+/// std's TLS connection can only be made on a socket that std connects
+/// itself (`std.http.Client.Connection.Tls.create` is private), and
+/// Zig 0.17.1 neither starts TLS on a CONNECT tunnel nor sends
+/// Proxy-Authorization on it. So `net_proxy` opens the tunnel, puts its socket
+/// here under a port number, and asks std for a TLS connection to
+/// `tunnel_host` on that port. Remove this once fx builds with a Zig whose
+/// `std.http.Client.connectProxied` does both
+/// (https://codeberg.org/ziglang/zig/issues/35294).
+pub const tunnel_host = "100::";
+const tunnel_ip6: [16]u8 = .{ 0x01, 0x00 } ++ @as([14]u8, @splat(0));
+
+const TunnelSlot = struct { port: u16, socket: net.Socket };
+const max_tunnels = 32;
+var tunnel_lock: std.Io.Mutex = .init;
+var tunnel_slots: [max_tunnels]?TunnelSlot = @splat(null);
+
+/// Keeps `socket` until `takeTunnel` or `dropTunnel` and returns its port.
+/// The port is random and unused, so a host that also resolves to
+/// `tunnel_host` cannot name a live tunnel by counting.
+/// Fails when every slot is in use; the caller still owns `socket` then.
+pub fn putTunnel(io: std.Io, socket: net.Socket) error{TooManyTunnels}!u16 {
+    tunnel_lock.lockUncancelable(io);
+    defer tunnel_lock.unlock(io);
+    const free = for (&tunnel_slots) |*slot| {
+        if (slot.* == null) break slot;
+    } else return error.TooManyTunnels;
+    const port = while (true) {
+        var bytes: [2]u8 = undefined;
+        io.random(&bytes);
+        const candidate = std.mem.readInt(u16, &bytes, .little);
+        if (candidate != 0 and !tunnelPortInUse(candidate)) break candidate;
+    };
+    free.* = .{ .port = port, .socket = socket };
+    return port;
+}
+
+fn tunnelPortInUse(port: u16) bool {
+    for (tunnel_slots) |slot| {
+        if (slot) |kept| if (kept.port == port) return true;
+    }
+    return false;
+}
+
+fn takeTunnel(io: std.Io, port: u16) ?net.Socket {
+    tunnel_lock.lockUncancelable(io);
+    defer tunnel_lock.unlock(io);
+    for (&tunnel_slots) |*slot| {
+        const kept = slot.* orelse continue;
+        if (kept.port != port) continue;
+        slot.* = null;
+        return kept.socket;
+    }
+    return null;
+}
+
+/// Closes the socket kept under `port` when no connect took it.
+pub fn dropTunnel(io: std.Io, port: u16) void {
+    const socket = takeTunnel(io, port) orelse return;
+    socket.close(io);
+    debug_trace.logf("proxy", "event=tunnel_dropped port={d} reason=not_taken", .{port});
+}
+
+fn isTunnelAddress(address: *const net.IpAddress) ?u16 {
+    return switch (address.*) {
+        .ip6 => |a| if (std.mem.eql(u8, &a.bytes, &tunnel_ip6)) a.port else null,
+        .ip4 => null,
+    };
+}
+
 fn netConnectIp(
     userdata: ?*anyopaque,
     address: *const net.IpAddress,
@@ -65,6 +143,12 @@ fn netConnectIp(
 ) net.IpAddress.ConnectError!net.Socket {
     const inner = wrapped_inner.?;
     const io: std.Io = .{ .userdata = userdata, .vtable = inner };
+    if (isTunnelAddress(address)) |port| {
+        // Never a real connect, also with no tunnel kept under `port`.
+        if (takeTunnel(io, port)) |socket| return socket;
+        debug_trace.logf("proxy", "event=tunnel_connect_refused port={d} reason=no_tunnel", .{port});
+        return error.ConnectionRefused;
+    }
     // std doesn't implement connect timeouts yet; those stay with std.
     if (options.timeout != .none or !std.options.networking) return inner.netConnectIp(userdata, address, options);
     unexpected_errno = 0;
@@ -190,7 +274,20 @@ fn socketError(fd: posix.fd_t) net.IpAddress.ConnectError!void {
         else => |err| return unexpected(err),
     }
     if (value == 0) return;
-    return connectError(@fromBackingInt(@intCast(value)));
+    return socketErrorFromCode(value);
+}
+
+fn socketErrorFromCode(code: c_int) net.IpAddress.ConnectError!void {
+    const err = errnoFromCode(code) orelse return error.Unexpected;
+    return connectError(err);
+}
+
+/// The errno for a socket error code, or null when the code does not fit the
+/// errno type. A socket error is an errno, so only a bad value gets here.
+fn errnoFromCode(code: c_int) ?posix.E {
+    const Backing = @typeInfo(posix.E).@"enum".tag_type;
+    const backing = std.math.cast(Backing, code) orelse return null;
+    return @fromBackingInt(backing);
 }
 
 /// The errors std's `posixConnect` reports for a failed connect. EPERM, which
@@ -236,6 +333,24 @@ fn openSocket(family: posix.sa_family_t, options: net.IpAddress.ConnectOptions) 
             .PROTOTYPE => return error.SocketModeUnsupported,
             else => |err| return unexpected(err),
         }
+    }
+}
+
+/// Returns an owned nonblocking descriptor only if the local listener can
+/// take the connection immediately. A full Unix accept queue can hold a
+/// blocking connect forever, before any send or reply timeout applies.
+pub fn tryConnectUnix(path: []const u8) !posix.fd_t {
+    var address: posix.sockaddr.un = .{ .path = @splat(0) };
+    if (path.len == 0 or path.len >= address.path.len or std.mem.findScalar(u8, path, 0) != null)
+        return error.InvalidSocketPath;
+    @memcpy(address.path[0..path.len], path);
+    const fd = try openSocket(posix.AF.UNIX, .{ .mode = .stream });
+    errdefer Threaded.closeFd(fd);
+    switch (startConnect(fd, @ptrCast(&address), @sizeOf(posix.sockaddr.un))) {
+        .SUCCESS => return fd,
+        .AGAIN, .INPROGRESS, .INTR => return error.WouldBlock,
+        .NOENT, .CONNREFUSED => return error.ConnectionRefused,
+        else => return error.ConnectFailed,
     }
 }
 
@@ -421,6 +536,91 @@ test "connect reaches a local listener and returns a blocking socket" {
     try testing.expect(socket.address.getPort() != server.socket.address.getPort());
 }
 
+fn tunnelAddress(port: u16) !net.IpAddress {
+    return net.IpAddress.parse(tunnel_host, port);
+}
+
+test "a connect to the tunnel host with no tunnel kept is refused and never connects" {
+    if (comptime !supported) return error.SkipZigTest;
+    // The process Io: on macOS `wrap` sits on the Darwin process adapter.
+    const io = io_mod.getIo();
+    // Port 9 would be the discard service on a host that answered.
+    const address = try tunnelAddress(9);
+    try testing.expectError(error.ConnectionRefused, address.connect(io, .{ .mode = .stream }));
+}
+
+test "a kept tunnel socket goes to exactly one connect" {
+    if (comptime !supported) return error.SkipZigTest;
+    // The process Io: on macOS `wrap` sits on the Darwin process adapter.
+    const io = io_mod.getIo();
+    var server = try loopback(0).listen(io, .{});
+    defer server.deinit(io);
+    const client = try connect(io, &server.socket.address, .{ .mode = .stream });
+    const accepted = try server.accept(io);
+    defer accepted.close(io);
+
+    const port = try putTunnel(io, client);
+    const address = try tunnelAddress(port);
+    const stream = try address.connect(io, .{ .mode = .stream });
+    defer stream.close(io);
+    try testing.expectEqual(client.handle, stream.socket.handle);
+    try testing.expectError(error.ConnectionRefused, address.connect(io, .{ .mode = .stream }));
+}
+
+fn keepAndTakeTunnels(io: std.Io, handle: net.Socket.Handle, failures: *std.atomic.Value(u32)) void {
+    for (0..200) |_| {
+        const port = putTunnel(io, .{ .handle = handle, .address = loopback(0) }) catch {
+            _ = failures.fetchAdd(1, .monotonic);
+            continue;
+        };
+        const taken = takeTunnel(io, port) orelse {
+            _ = failures.fetchAdd(1, .monotonic);
+            continue;
+        };
+        if (taken.handle != handle) _ = failures.fetchAdd(1, .monotonic);
+    }
+}
+
+test "tunnels kept and taken from several threads at once each reach their own taker" {
+    // The handles are never closed, so they need not be real sockets.
+    if (comptime !supported) return error.SkipZigTest;
+    const io = testing.io;
+    var failures: std.atomic.Value(u32) = .init(0);
+    var threads: [4]std.Thread = undefined;
+    {
+        // Joins every started thread, a failed spawn included, before the
+        // count they add to goes away.
+        var started: usize = 0;
+        defer for (threads[0..started]) |thread| thread.join();
+        for (&threads, 0..) |*thread, i| {
+            thread.* = try std.Thread.spawn(.{}, keepAndTakeTunnels, .{ io, @as(net.Socket.Handle, @intCast(10_000 + i)), &failures });
+            started += 1;
+        }
+    }
+    try testing.expectEqual(@as(u32, 0), failures.load(.monotonic));
+    for (tunnel_slots) |slot| try testing.expect(slot == null);
+}
+
+test "a tunnel socket no connect took is closed by dropTunnel" {
+    if (comptime !supported) return error.SkipZigTest;
+    // The process Io: on macOS `wrap` sits on the Darwin process adapter.
+    const io = io_mod.getIo();
+    var server = try loopback(0).listen(io, .{});
+    defer server.deinit(io);
+    const client = try connect(io, &server.socket.address, .{ .mode = .stream });
+    const accepted = try server.accept(io);
+    defer accepted.close(io);
+
+    const port = try putTunnel(io, client);
+    dropTunnel(io, port);
+    const address = try tunnelAddress(port);
+    try testing.expectError(error.ConnectionRefused, address.connect(io, .{ .mode = .stream }));
+    // The peer sees the close: its read ends at once.
+    var buf: [1]u8 = undefined;
+    var reader = accepted.reader(io, &buf);
+    try testing.expectError(error.EndOfStream, reader.interface.takeByte());
+}
+
 test "connect reports a port nobody listens on as refused" {
     const io = testing.io;
     const address = loopback(0);
@@ -431,10 +631,69 @@ test "connect reports a port nobody listens on as refused" {
     try testing.expectError(error.ConnectionRefused, connect(io, &closed, .{ .mode = .stream }));
 }
 
+const unix_path_capacity = @typeInfo(@FieldType(posix.sockaddr.un, "path")).array.len;
+
+/// A socket path under /tmp: a test's tmpDir path can pass the 104-byte limit on macOS.
+fn tempSocketPath(buffer: []u8, tag: []const u8) ![]const u8 {
+    return std.mem.print(buffer, "/tmp/fx-net-connect-{s}-{d}.sock", .{ tag, std.c.getpid() });
+}
+
+test "tryConnectUnix rejects a path that cannot name a socket, and refuses one nobody listens on" {
+    const io = testing.io;
+    try testing.expectError(error.InvalidSocketPath, tryConnectUnix(""));
+    try testing.expectError(error.InvalidSocketPath, tryConnectUnix("/tmp/fx\x00.sock"));
+    var long_path: [unix_path_capacity]u8 = @splat('x');
+    @memcpy(long_path[0.."/tmp/".len], "/tmp/");
+    try testing.expectError(error.InvalidSocketPath, tryConnectUnix(&long_path));
+    try testing.expectError(error.ConnectionRefused, tryConnectUnix(long_path[0 .. long_path.len - 1]));
+
+    var buffer: [128]u8 = undefined;
+    const stale = try tempSocketPath(&buffer, "stale");
+    std.Io.Dir.cwd().deleteFile(io, stale) catch {}; // A file an earlier run left; there need not be one.
+    defer std.Io.Dir.cwd().deleteFile(io, stale) catch {}; // Cleanup only: nothing is asserted on it.
+    // What an exited Herdr leaves: its socket file with no listener.
+    var server = try (try net.UnixAddress.init(stale)).listen(io, .{});
+    server.deinit(io);
+    try testing.expectError(error.ConnectionRefused, tryConnectUnix(stale));
+}
+
+test "tryConnectUnix returns at once when the listener's accept queue is full" {
+    const io = testing.io;
+    var buffer: [128]u8 = undefined;
+    const path = try tempSocketPath(&buffer, "full");
+    std.Io.Dir.cwd().deleteFile(io, path) catch {}; // A file an earlier run left; there need not be one.
+    defer std.Io.Dir.cwd().deleteFile(io, path) catch {}; // Cleanup only: nothing is asserted on it.
+    var server = try (try net.UnixAddress.init(path)).listen(io, .{ .kernel_backlog = 1 });
+    defer server.deinit(io);
+
+    var connected: [64]posix.fd_t = undefined;
+    var count: usize = 0;
+    defer for (connected[0..count]) |fd| Threaded.closeFd(fd);
+    const full_queue_error = while (count < connected.len) {
+        const started_ms = io_mod.awakeMilliTimestamp();
+        const fd = tryConnectUnix(path) catch |err| {
+            try testing.expect(io_mod.awakeMilliTimestamp() - started_ms < 1_000);
+            break err;
+        };
+        connected[count] = fd;
+        count += 1;
+        try testing.expect(try isNonblocking(fd));
+    } else return error.AcceptQueueNeverFilled;
+    try testing.expect(count > 0);
+    // Linux reports a full queue as EAGAIN; macOS can refuse the connect instead.
+    try testing.expect(full_queue_error == error.WouldBlock or full_queue_error == error.ConnectionRefused);
+}
+
 test "a connect errno that std has no name for is kept for os_errors" {
     unexpected_errno = 0;
     try testing.expectEqual(error.Unexpected, connectError(.HOSTDOWN));
     try testing.expectEqual(@as(u16, @backingInt(posix.E.HOSTDOWN)), unexpected_errno);
+}
+
+test "a connect socket error outside the errno range is Unexpected" {
+    try testing.expectError(error.Unexpected, socketErrorFromCode(70000));
+    try testing.expectError(error.Unexpected, socketErrorFromCode(-1));
+    try testing.expectError(error.ConnectionRefused, socketErrorFromCode(@as(c_int, @backingInt(posix.E.CONNREFUSED))));
 }
 
 test "a connect that SIGIO interrupts while it waits still connects" {
@@ -516,16 +775,24 @@ test "connects on worker threads all succeed while another thread sends SIGIO" {
     var acceptor: Acceptor = .{ .server = &server };
     try acceptor.start();
     var threads: [workers]std.Thread = undefined;
-    for (&threads) |*t| t.* = try std.Thread.spawn(.{}, Shared.work, .{&shared});
-
     var signals: usize = 0;
-    while (shared.connected.load(.monotonic) + shared.failed.load(.monotonic) < workers * connects_per_worker) {
-        for (threads) |t| _ = std.c.pthread_kill(t.getHandle(), .IO);
-        signals += 1;
-        try io.sleep(.fromMicroseconds(50), .awake);
+    // The acceptor's thread runs until this block ends: the workers join first,
+    // then it stops once, on every path, before an assertion fails or the
+    // server is freed.
+    {
+        defer acceptor.stop();
+        var started: usize = 0;
+        defer for (threads[0..started]) |t| t.join();
+        for (&threads) |*t| {
+            t.* = try std.Thread.spawn(.{}, Shared.work, .{&shared});
+            started += 1;
+        }
+        while (shared.connected.load(.monotonic) + shared.failed.load(.monotonic) < workers * connects_per_worker) {
+            for (threads) |t| _ = std.c.pthread_kill(t.getHandle(), .IO);
+            signals += 1;
+            try io.sleep(.fromMicroseconds(50), .awake);
+        }
     }
-    for (threads) |t| t.join();
-    acceptor.stop();
 
     try testing.expect(signals > 0);
     const first_error = shared.first_error.load(.monotonic);
@@ -540,6 +807,8 @@ test "waiting for a connect ends promptly when its task is canceled" {
     defer pair.close();
 
     var task = try io.concurrent(awaitConnected, .{ io, pair.fds[0] });
+    // A test that fails before its cancel leaves nothing running on its stack.
+    errdefer _ = task.cancel(io) catch {};
     try io.sleep(.fromMilliseconds(100), .awake);
     const started = std.Io.Clock.Timestamp.now(io, .awake);
     const result = task.cancel(io);
@@ -625,6 +894,8 @@ test "a cancel while a connect waits closes its socket and ends within 100 ms" {
     // A cancel that landed before `holdStart` ran would otherwise check the descriptor of an earlier test.
     started_fd.store(-1, .release);
     var task = try io.concurrent(holdConnect, .{ io, loopback(9) });
+    // A test that fails before its cancel leaves nothing running on its stack.
+    errdefer _ = task.cancel(io) catch {};
     // `holdStart` records the descriptor when the connect begins, so the cancel is ordered after the start by that
     // signal and not by a sleep. The wait is bounded, so a connect that never starts fails the test instead of hanging it.
     var polls: u32 = 0;
@@ -644,23 +915,18 @@ test "a cancel while a connect waits closes its socket and ends within 100 ms" {
     try testing.expect(!looksLeaked(fd));
 }
 
-var gate_ready: std.atomic.Value(bool) = .init(false);
-var gate_open: std.atomic.Value(bool) = .init(false);
-
-/// Waits, without any Io call, until the test has asked this task to cancel,
-/// then writes a trace line and checks for the cancel.
+/// Waits for the test's cancel, which is the only thing that ends the wait, then takes that cancel again and writes
+/// a trace line with it pending. The line must leave it for the task's own check.
 fn traceWhileCancelRequested(io: std.Io) error{Canceled}!void {
-    gate_ready.store(true, .release);
-    // A failed yield only makes this spin tighter; the loop still ends when the gate opens.
-    while (!gate_open.load(.acquire)) std.Thread.yield() catch {};
-    traceConnect(3, "start", null);
-    try io.checkCancel();
-}
-
-fn openGateSoon(io: std.Io) void {
-    // Nothing cancels this task, and a sleep that failed would only open the gate sooner, which the test then reports.
-    io.sleep(.fromMilliseconds(100), .awake) catch {};
-    gate_open.store(true, .release);
+    var never_set: std.Io.Event = .unset;
+    never_set.wait(io) catch |err| switch (err) {
+        error.Canceled => {
+            io.recancel();
+            traceConnect(3, "start", null);
+            return io.checkCancel();
+        },
+    };
+    unreachable; // nothing sets `never_set`
 }
 
 test "a trace line does not swallow the cancel that a connect is waiting for" {
@@ -676,17 +942,9 @@ test "a trace line does not swallow the cancel that a connect is waiting for" {
     defer debug_trace.resetForTest();
     try debug_trace.configureForTestWithScopes(alloc, path, "net");
 
-    gate_ready.store(false, .release);
-    gate_open.store(false, .release);
     var task = try io.concurrent(traceWhileCancelRequested, .{io});
-    while (!gate_ready.load(.acquire)) try io.sleep(.fromMilliseconds(1), .awake);
-    // The timer starts once the task is waiting: a task that took more than its 100 ms to start would find the gate
-    // open before the cancel was asked for, and end without one.
-    var opener = try io.concurrent(openGateSoon, .{io});
-    // The cancel is requested while the task is still between Io calls: it is
-    // delivered at the task's next cancelation point.
+    // A task that has not started yet meets the cancel at its first wait, so the order of the two needs no help.
     const result = task.cancel(io);
-    opener.await(io);
     try testing.expectError(error.Canceled, result);
 }
 
@@ -804,6 +1062,8 @@ test "waiting for a connect uses no CPU while it waits" {
 
     wait_cpu_us.store(-1, .release);
     var task = try io.concurrent(awaitMeasured, .{ io, pair.fds[0] });
+    // A test that fails before its cancel leaves nothing running on its stack.
+    errdefer _ = task.cancel(io) catch {};
     try io.sleep(.fromMilliseconds(1500), .awake);
     try testing.expectError(error.Canceled, task.cancel(io));
     const cpu_us = wait_cpu_us.load(.acquire);

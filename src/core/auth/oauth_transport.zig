@@ -32,6 +32,42 @@ pub const Request = struct {
     /// answers, so a dropped answer would sign out every fx process that
     /// shares the sign-in. Only the request's deadline ends it.
     outlives_cancel: bool = false,
+    /// Set by a `Cancellable` with `cancel_until_sent` on a request that
+    /// `outlives_cancel`. The transport ends the request at a cancel only
+    /// until it starts to send.
+    send_gate: ?*SendGate = null,
+};
+
+/// Decides, once, whether a cancel or the send of a refresh's request wins.
+/// A cancel claims the gate only while no send has started, and a send claims
+/// it only while no cancel has, so a request is never cut off after it starts
+/// to send, and never sent after its cancel won.
+pub const SendGate = struct {
+    cancel_flag: *std.atomic.Value(bool),
+    state: std.atomic.Value(State) = .init(.waiting),
+
+    const State = enum(u8) { waiting, sending, cancelled };
+
+    /// Returns true when a set cancel flag ends the request before its send.
+    pub fn cancelBeforeSend(self: *SendGate) bool {
+        if (!self.cancel_flag.load(.seq_cst)) return false;
+        return self.state.cmpxchgStrong(.waiting, .cancelled, .seq_cst, .seq_cst) == null;
+    }
+
+    /// Called before the first byte of the request is written.
+    pub fn beginSend(self: *SendGate) error{Cancelled}!void {
+        if (self.state.cmpxchgStrong(.waiting, .sending, .seq_cst, .seq_cst) != null) return error.Cancelled;
+    }
+
+    /// True once a cancel ended the request before its send.
+    pub fn cancelled(self: *const SendGate) bool {
+        return self.state.load(.seq_cst) == .cancelled;
+    }
+
+    /// True once the request started to send.
+    fn sent(self: *const SendGate) bool {
+        return self.state.load(.seq_cst) == .sending;
+    }
 };
 
 pub const Disposition = enum {
@@ -44,8 +80,10 @@ pub const Response = struct {
     disposition: Disposition,
     /// Owned bytes allocated with the allocator passed to `Provider.execute`.
     body: []u8,
-    /// The HTTP status, or 0 when the transport doesn't say. A caller that
-    /// takes any 2xx, as an RFC 7009 revocation does, reads it.
+    /// The HTTP status, or 0 when the transport doesn't say. Every transport
+    /// fx sends requests through sets it, so `redirected` sees each 3xx and
+    /// `refusedByIssuer` each refusal. A caller that takes any 2xx, as an
+    /// RFC 7009 revocation does, reads it.
     status: u16 = 0,
     /// Optional `DPoP-Nonce` response header, owned by `Response`.
     dpop_nonce: ?[]u8 = null,
@@ -60,6 +98,22 @@ pub const Response = struct {
             .disposition = .rejected,
             .body = &.{},
         };
+    }
+
+    /// True for a 3xx. No transport follows one, so its body is not the
+    /// answer of the endpoint fx asked, and a caller fails it unread.
+    pub fn redirected(self: Response) bool {
+        return self.status >= 300 and self.status <= 399;
+    }
+
+    /// True for a 4xx other than 429: the only answer whose body can end a
+    /// saved login, such as a refresh's `invalid_grant`. A 3xx, a 429, or a
+    /// 5xx can be a proxy's or a CDN's page and passes on a retry, so the
+    /// login stays whatever its body says. MCP logins keep the same rule in
+    /// `src/mcp/auth/oauth.zig` `refreshRefusal`, since `src/mcp/` imports
+    /// only `std` and its own files.
+    pub fn refusedByIssuer(self: Response) bool {
+        return self.status >= 400 and self.status <= 499 and self.status != 429;
     }
 
     /// Transfers ownership of `body` to the caller.
@@ -87,11 +141,18 @@ pub const Provider = struct {
 
 /// Sends every request through `inner` with `cancel_flag` set, so the owner
 /// of a background request can stop it. A request that `outlives_cancel` is
-/// not sent once cancelled, and runs to the end once sent. Must outlive the
-/// requests it sends.
+/// not sent once cancelled, and runs to the end once sent. With
+/// `cancel_until_sent`, the cancel also ends such a request while it has not
+/// started to send (`SendGate`). Once one such request has started to send,
+/// the refresh's later ones, such as Grok's userinfo request, ignore the
+/// cancel too: the issuer has already retired the stored refresh token, so
+/// the refresh must run to its end and save the new one. It carries one
+/// refresh, so make one for each. Must outlive the requests it sends.
 pub const Cancellable = struct {
     inner: Provider,
     cancel_flag: *std.atomic.Value(bool),
+    cancel_until_sent: bool = false,
+    refresh_sent: std.atomic.Value(bool) = .init(false),
 
     pub fn provider(self: *Cancellable) Provider {
         return .{ .context = self, .execute_fn = execute };
@@ -99,13 +160,24 @@ pub const Cancellable = struct {
 
     fn execute(raw: ?*anyopaque, alloc: Allocator, request: Request) !Response {
         const self: *Cancellable = @ptrCast(@alignCast(raw.?));
-        if (request.outlives_cancel) {
-            if (self.cancel_flag.load(.seq_cst)) return error.Cancelled;
-            return self.inner.execute(alloc, request);
-        }
+        if (request.outlives_cancel) return self.executeRefresh(alloc, request);
         var bounded = request;
         bounded.cancel_flag = self.cancel_flag;
         return self.inner.execute(alloc, bounded);
+    }
+
+    fn executeRefresh(self: *Cancellable, alloc: Allocator, request: Request) !Response {
+        if (self.refresh_sent.load(.seq_cst)) return self.inner.execute(alloc, request);
+        if (self.cancel_flag.load(.seq_cst)) return error.Cancelled;
+        if (!self.cancel_until_sent) {
+            self.refresh_sent.store(true, .seq_cst);
+            return self.inner.execute(alloc, request);
+        }
+        var gate: SendGate = .{ .cancel_flag = self.cancel_flag };
+        defer if (gate.sent()) self.refresh_sent.store(true, .seq_cst);
+        var gated = request;
+        gated.send_gate = &gate;
+        return self.inner.execute(alloc, gated);
     }
 };
 
@@ -142,16 +214,167 @@ test "cancellable transport adds its cancel flag to every request" {
     var refresh = try cancellable.provider().execute(std.testing.allocator, .{ .method = .post_form, .url = "https://issuer.test/token", .outlives_cancel = true });
     defer refresh.deinit(std.testing.allocator);
     try std.testing.expect(recorder.seen == null);
-    // Once cancelled, it is never sent.
+    // Once cancelled, a refresh that has not sent is never sent.
+    var next_refresh: Cancellable = .{
+        .inner = .{ .context = &recorder, .execute_fn = Recorder.execute },
+        .cancel_flag = &cancel,
+    };
     recorder.seen = &cancel;
     cancel.store(true, .seq_cst);
-    try std.testing.expectError(error.Cancelled, cancellable.provider().execute(std.testing.allocator, .{ .method = .post_form, .url = "https://issuer.test/token", .outlives_cancel = true }));
+    try std.testing.expectError(error.Cancelled, next_refresh.provider().execute(std.testing.allocator, .{ .method = .post_form, .url = "https://issuer.test/token", .outlives_cancel = true }));
     try std.testing.expectEqual(&cancel, recorder.seen.?);
+}
+
+test "a refresh stopped by a cancel before its send returns Cancelled" {
+    const Lookup = struct {
+        cancel: *std.atomic.Value(bool),
+        polls: usize = 0,
+
+        // Stands in for a lookup that hangs: it polls until a cancel arrives,
+        // and never sends.
+        fn execute(raw: ?*anyopaque, _: Allocator, request: Request) !Response {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            const gate = request.send_gate orelse return error.TestUnexpectedResult;
+            while (self.polls < 1000) : (self.polls += 1) {
+                if (self.polls == 2) self.cancel.store(true, .seq_cst);
+                if (gate.cancelBeforeSend()) return error.Cancelled;
+            }
+            return error.TestUnexpectedResult;
+        }
+    };
+    var cancel = std.atomic.Value(bool).init(false);
+    var lookup: Lookup = .{ .cancel = &cancel };
+    var cancellable: Cancellable = .{
+        .inner = .{ .context = &lookup, .execute_fn = Lookup.execute },
+        .cancel_flag = &cancel,
+        .cancel_until_sent = true,
+    };
+    try std.testing.expectError(error.Cancelled, cancellable.provider().execute(std.testing.allocator, .{ .method = .post_form, .url = "https://issuer.test/token", .outlives_cancel = true }));
+    try std.testing.expectEqual(@as(usize, 2), lookup.polls);
+}
+
+test "a refresh that has started to send ignores a cancel" {
+    const Answer = struct {
+        cancel: *std.atomic.Value(bool),
+
+        fn execute(raw: ?*anyopaque, _: Allocator, request: Request) !Response {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            const gate = request.send_gate orelse return error.TestUnexpectedResult;
+            try gate.beginSend();
+            self.cancel.store(true, .seq_cst);
+            if (gate.cancelBeforeSend()) return error.TestUnexpectedResult;
+            return .{ .disposition = .accepted, .body = try std.testing.allocator.dupe(u8, "tokens") };
+        }
+    };
+    var cancel = std.atomic.Value(bool).init(false);
+    var answer: Answer = .{ .cancel = &cancel };
+    var cancellable: Cancellable = .{
+        .inner = .{ .context = &answer, .execute_fn = Answer.execute },
+        .cancel_flag = &cancel,
+        .cancel_until_sent = true,
+    };
+    var response = try cancellable.provider().execute(std.testing.allocator, .{ .method = .post_form, .url = "https://issuer.test/token", .outlives_cancel = true });
+    defer response.deinit(std.testing.allocator);
+    try std.testing.expectEqualStrings("tokens", response.body);
+}
+
+test "a send gate lets a cancel win only before the send starts" {
+    var cancel = std.atomic.Value(bool).init(true);
+    var cancelled_first: SendGate = .{ .cancel_flag = &cancel };
+    try std.testing.expect(cancelled_first.cancelBeforeSend());
+    try std.testing.expect(cancelled_first.cancelled());
+    try std.testing.expectError(error.Cancelled, cancelled_first.beginSend());
+
+    cancel.store(false, .seq_cst);
+    var sent_first: SendGate = .{ .cancel_flag = &cancel };
+    try sent_first.beginSend();
+    cancel.store(true, .seq_cst);
+    try std.testing.expect(!sent_first.cancelBeforeSend());
+    try std.testing.expect(!sent_first.cancelled());
+}
+
+/// Stands in for an issuer whose refresh sends two requests, as Grok's token
+/// and userinfo requests do. The cancel comes during the first request,
+/// before or after it starts to send. Like the real transport, a gate or a
+/// cancel flag on a request ends it at a cancel.
+const TwoRequestRefresh = struct {
+    cancel: *std.atomic.Value(bool),
+    cancel_before_send: bool = false,
+    calls: usize = 0,
+
+    fn provider(self: *TwoRequestRefresh) Provider {
+        return .{ .context = self, .execute_fn = execute };
+    }
+
+    fn execute(raw: ?*anyopaque, alloc: Allocator, request: Request) !Response {
+        const self: *TwoRequestRefresh = @ptrCast(@alignCast(raw.?));
+        self.calls += 1;
+        if (self.calls == 1 and self.cancel_before_send) self.cancel.store(true, .seq_cst);
+        if (request.send_gate) |gate| {
+            if (gate.cancelBeforeSend()) return error.Cancelled;
+            try gate.beginSend();
+        }
+        if (request.cancel_flag) |flag| if (flag.load(.seq_cst)) return error.Cancelled;
+        if (self.calls == 1) self.cancel.store(true, .seq_cst);
+        return .{ .disposition = .accepted, .body = try alloc.dupe(u8, if (self.calls == 1) "tokens" else "account") };
+    }
+};
+
+test "a cancel after a refresh starts to send lets the rest of the refresh run" {
+    for ([_]bool{ false, true }) |cancel_until_sent| {
+        var cancel = std.atomic.Value(bool).init(false);
+        var issuer: TwoRequestRefresh = .{ .cancel = &cancel };
+        var cancellable: Cancellable = .{ .inner = issuer.provider(), .cancel_flag = &cancel, .cancel_until_sent = cancel_until_sent };
+        var token = try cancellable.provider().execute(std.testing.allocator, .{ .method = .post_form, .url = "https://issuer.test/token", .outlives_cancel = true });
+        defer token.deinit(std.testing.allocator);
+        try std.testing.expect(cancel.load(.seq_cst));
+
+        var account = try cancellable.provider().execute(std.testing.allocator, .{ .method = .get, .url = "https://issuer.test/userinfo", .outlives_cancel = true });
+        defer account.deinit(std.testing.allocator);
+        try std.testing.expectEqualStrings("account", account.body);
+        try std.testing.expectEqual(@as(usize, 2), issuer.calls);
+    }
+}
+
+test "a refresh cancelled before its first send sends none of its later requests" {
+    var cancel = std.atomic.Value(bool).init(false);
+    var issuer: TwoRequestRefresh = .{ .cancel = &cancel, .cancel_before_send = true };
+    var cancellable: Cancellable = .{ .inner = issuer.provider(), .cancel_flag = &cancel, .cancel_until_sent = true };
+    try std.testing.expectError(error.Cancelled, cancellable.provider().execute(std.testing.allocator, .{ .method = .post_form, .url = "https://issuer.test/token", .outlives_cancel = true }));
+    try std.testing.expectError(error.Cancelled, cancellable.provider().execute(std.testing.allocator, .{ .method = .get, .url = "https://issuer.test/userinfo", .outlives_cancel = true }));
+    try std.testing.expectEqual(@as(usize, 1), issuer.calls);
+}
+
+test "a cancel after a refresh sent still cuts off a request outside the refresh" {
+    var cancel = std.atomic.Value(bool).init(false);
+    var issuer: TwoRequestRefresh = .{ .cancel = &cancel };
+    var cancellable: Cancellable = .{ .inner = issuer.provider(), .cancel_flag = &cancel, .cancel_until_sent = true };
+    var token = try cancellable.provider().execute(std.testing.allocator, .{ .method = .post_form, .url = "https://issuer.test/token", .outlives_cancel = true });
+    defer token.deinit(std.testing.allocator);
+    try std.testing.expectError(error.Cancelled, cancellable.provider().execute(std.testing.allocator, .{ .method = .get, .url = "https://issuer.test/models" }));
 }
 
 pub const unavailable_provider = Provider{
     .execute_fn = unavailable,
 };
+
+test "only a 4xx other than 429 is a refusal by the issuer" {
+    const cases = [_]struct { status: u16, refused: bool }{
+        .{ .status = 0, .refused = false },
+        .{ .status = 200, .refused = false },
+        .{ .status = 399, .refused = false },
+        .{ .status = 400, .refused = true },
+        .{ .status = 428, .refused = true },
+        .{ .status = 429, .refused = false },
+        .{ .status = 430, .refused = true },
+        .{ .status = 499, .refused = true },
+        .{ .status = 500, .refused = false },
+    };
+    for (cases) |case| {
+        const response: Response = .{ .disposition = .rejected, .body = &.{}, .status = case.status };
+        try std.testing.expectEqual(case.refused, response.refusedByIssuer());
+    }
+}
 
 test "response transfers owned bytes exactly once" {
     var response = Response{

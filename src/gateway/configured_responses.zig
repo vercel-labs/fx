@@ -4,6 +4,8 @@
 //! streamed reply. The wire format is `responses_protocol.zig`'s, which the
 //! ChatGPT and Grok adapters share; `configured_transport.zig` sends it.
 const std = @import("std");
+const fmt_rt = @import("../core/shared/fmt_rt.zig");
+const text_utils = @import("../core/shared/text_utils.zig");
 const responses_protocol = @import("responses_protocol.zig");
 const stream_provider = @import("../core/agent/stream_provider.zig");
 const types = @import("../core/shared/types.zig");
@@ -87,7 +89,7 @@ pub fn build_request(alloc: Allocator, request: stream_provider.RequestData, opt
     defer out.deinit();
     const writer = &out.writer;
     try writer.writeAll("{\"model\":");
-    try std.json.Stringify.value(request.model, .{}, writer);
+    try text_utils.writeJsonCompact(request.model, writer);
     // fx keeps the conversation itself, so the server stores nothing.
     try writer.writeAll(",\"stream\":true,\"store\":false");
     try writer.writeAll(",\"input\":[");
@@ -96,7 +98,7 @@ pub fn build_request(alloc: Allocator, request: stream_provider.RequestData, opt
     var system_end: usize = 0;
     if (has_system) {
         try writer.writeAll("{\"role\":\"system\",\"content\":[{\"type\":\"input_text\",\"text\":");
-        try std.json.Stringify.value(instructions.written(), .{}, writer);
+        try text_utils.writeJsonCompact(instructions.written(), writer);
         try writer.writeAll("}]}");
         system_end = out.written().len;
         try writer.writeByte(',');
@@ -118,11 +120,11 @@ pub fn build_request(alloc: Allocator, request: stream_provider.RequestData, opt
         if (options.tool_choice_mode == .send) {
             const choice: types.ToolChoice = if (request.vision_mode == .required) .required else request.tool_choice;
             try writer.writeAll(",\"tool_choice\":");
-            try std.json.Stringify.value(@tagName(choice), .{}, writer);
+            try text_utils.writeJsonCompact(@tagName(choice), writer);
         }
         if (provider_options.parallel_tool_calls) |parallel| {
             try writer.writeAll(",\"parallel_tool_calls\":");
-            try std.json.Stringify.value(parallel, .{}, writer);
+            try text_utils.writeJsonCompact(parallel, writer);
         }
     }
     // With nothing stored, a reasoning model's reasoning travels back
@@ -130,16 +132,16 @@ pub fn build_request(alloc: Allocator, request: stream_provider.RequestData, opt
     if (options.include_reasoning) try writer.writeAll(",\"include\":[\"reasoning.encrypted_content\"]");
     if (request.response_format) |format| {
         try writer.writeAll(",\"text\":{\"format\":{\"type\":\"json_schema\",\"name\":");
-        try std.json.Stringify.value(format.name, .{}, writer);
+        try text_utils.writeJsonCompact(format.name, writer);
         if (format.description.len != 0) {
             try writer.writeAll(",\"description\":");
-            try std.json.Stringify.value(format.description, .{}, writer);
+            try text_utils.writeJsonCompact(format.description, writer);
         }
         try writer.writeAll(",\"schema\":");
-        try std.json.Stringify.value(format.schema, .{}, writer);
+        try text_utils.writeJsonCompact(format.schema, writer);
         try writer.writeAll(",\"strict\":true}}");
     }
-    if (request.max_output_tokens) |limit| try writer.print(",\"max_output_tokens\":{d}", .{limit});
+    if (request.max_output_tokens) |limit| try fmt_rt.print(writer, ",\"max_output_tokens\":{d}", .{limit});
     const effort_fields = if (provider_options.reasoning != null) options.effort_fields orelse request_fragment.Fragment{} else request_fragment.Fragment{};
     try request_fragment.write(writer, options.request_fields, effort_fields);
     try writer.writeByte('}');
@@ -175,11 +177,14 @@ fn selectTools(alloc: Allocator, request: stream_provider.RequestData) !Selected
     return .{ .selection = selection, .added = functions };
 }
 
-/// Reads a successful streamed reply. The result owns the completion.
-pub fn consume(alloc: Allocator, reader: *std.Io.Reader, request: stream_provider.ModelRequest, progress: ?sse.Progress) !stream_provider.Result {
+/// Reads a successful streamed reply. The result owns the completion, whose
+/// failure detail masks `secrets` before it is cut.
+pub fn consume(alloc: Allocator, reader: *std.Io.Reader, request: stream_provider.ModelRequest, progress: ?sse.Progress, secrets: []const []const u8) !stream_provider.Result {
     var events = request.events;
     var reducer = try responses_protocol.Reducer.init(alloc, .{ .messages = request.messages, .current_turn_messages = request.current_turn_messages });
     defer reducer.deinit(alloc);
+    reducer.requested_model = request.model;
+    reducer.secrets = secrets;
     var lines: sse.Reader = .{ .max_event_bytes = max_event_bytes, .max_total_bytes = max_stream_bytes, .progress = progress };
     defer lines.deinit(alloc);
     const callbacks = responses_protocol.StreamCallbacks{
@@ -187,6 +192,7 @@ pub fn consume(alloc: Allocator, reader: *std.Io.Reader, request: stream_provide
         .on_content = stream_provider.EventSink.onContentChunk,
         .on_tool_start = stream_provider.EventSink.onToolStart,
         .on_reasoning = stream_provider.EventSink.onReasoningChunk,
+        .on_reasoning_start = stream_provider.EventSink.onReasoningStart,
         .on_tool_input = stream_provider.EventSink.onToolInputChunk,
     };
     while (lines.next(alloc, reader, request.cancel_flag) catch |err| return named(err)) |json_text| {
@@ -357,6 +363,7 @@ test "configured responses asks for encrypted reasoning only for a model that re
     const alloc = std.testing.allocator;
     const provider = test_provider();
     for ([_]bool{ false, true }) |reasons| {
+        errdefer std.debug.print("failed case: reasons {}\n", .{reasons});
         const body = try build_request(alloc, test_request(), .{ .provider = &provider, .include_reasoning = reasons });
         defer alloc.free(body);
         var parsed = try std.json.parseFromSlice(std.json.Value, alloc, body, .{});
@@ -407,13 +414,26 @@ test "configured responses sends a structured reply's schema" {
 
 const RecordedEvents = struct {
     content: std.ArrayList(u8) = .empty,
+    /// The name of each event, in order, such as `reasoning_started;content_delta;`.
+    kinds: std.ArrayList(u8) = .empty,
+    failed: bool = false,
 
     fn emit(raw: *anyopaque, event: stream_provider.Event) void {
         const self: *RecordedEvents = @ptrCast(@alignCast(raw));
+        self.kinds.print(std.testing.allocator, "{s};", .{@tagName(event)}) catch {
+            self.failed = true;
+        };
         switch (event) {
-            .content_delta => |text| self.content.appendSlice(std.testing.allocator, text) catch {},
+            .content_delta => |text| self.content.appendSlice(std.testing.allocator, text) catch {
+                self.failed = true;
+            },
             else => {},
         }
+    }
+
+    fn deinit(self: *RecordedEvents) void {
+        self.content.deinit(std.testing.allocator);
+        self.kinds.deinit(std.testing.allocator);
     }
 };
 
@@ -439,7 +459,7 @@ fn test_consume_in(alloc: Allocator, bytes: []const u8, recorded: *RecordedEvent
         .attempt_evidence = &evidence,
         .events = .{ .context = recorded, .emit_fn = RecordedEvents.emit },
         .cancel_flag = &cancel,
-    }, null);
+    }, null, &.{});
 }
 
 test "configured responses reads a real server's text reply with its cached and reasoning counts" {
@@ -454,7 +474,7 @@ test "configured responses reads a real server's text reply with its cached and 
         "event: response.output_item.done\ndata: {\"item\":{\"content\":[{\"annotations\":[],\"text\":\"Hello\",\"type\":\"output_text\"}],\"id\":\"msg_1\",\"role\":\"assistant\",\"status\":\"completed\",\"type\":\"message\"},\"output_index\":0,\"sequence_number\":4,\"type\":\"response.output_item.done\"}\n\n" ++
         "event: response.completed\ndata: {\"response\":{\"id\":\"resp_1\",\"model\":\"qwen2.5:0.5b\",\"object\":\"response\",\"output\":[{\"content\":[{\"annotations\":[],\"text\":\"Hello\",\"type\":\"output_text\"}],\"id\":\"msg_1\",\"role\":\"assistant\",\"status\":\"completed\",\"type\":\"message\"}],\"status\":\"completed\",\"usage\":{\"input_tokens\":30,\"input_tokens_details\":{\"cached_tokens\":12},\"output_tokens\":2,\"output_tokens_details\":{\"reasoning_tokens\":1},\"total_tokens\":32}},\"sequence_number\":5,\"type\":\"response.completed\"}\n\n";
     var recorded: RecordedEvents = .{};
-    defer recorded.content.deinit(alloc);
+    defer recorded.deinit();
     var result = try test_consume(alloc, captured, &recorded);
     defer result.deinit(alloc);
     const completion = result.completed.completion;
@@ -482,6 +502,23 @@ fn test_call_ids(alloc: Allocator, completion: types.ModelCompletion) ![]u8 {
     return out.toOwnedSlice(alloc);
 }
 
+test "configured responses reasoning start: an encrypted reasoning item with no summary says so before the answer" {
+    const alloc = std.testing.allocator;
+    const wire =
+        "data: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"id\":\"rs_1\",\"type\":\"reasoning\",\"summary\":[]}}\n\n" ++
+        "data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"id\":\"rs_1\",\"type\":\"reasoning\",\"summary\":[],\"encrypted_content\":\"opaque\"}}\n\n" ++
+        "data: {\"type\":\"response.output_item.added\",\"output_index\":1,\"item\":{\"type\":\"message\"}}\n\n" ++
+        "data: {\"type\":\"response.output_text.delta\",\"output_index\":1,\"delta\":\"hello\"}\n\n" ++
+        test_completed;
+    var recorded: RecordedEvents = .{};
+    defer recorded.deinit();
+    var result = try test_consume(alloc, wire, &recorded);
+    defer result.deinit(alloc);
+    try std.testing.expect(!recorded.failed);
+    try std.testing.expectEqualStrings("reasoning_started;content_delta;", recorded.kinds.items);
+    try std.testing.expectEqualStrings("hello", recorded.content.items);
+}
+
 test "configured responses gives a call the id an earlier step used an fx id" {
     const alloc = std.testing.allocator;
     const earlier = [_]types.ToolCall{.{ .id = "dup", .name = "read_file", .arguments_json = "{\"path\":\"old\"}" }};
@@ -491,7 +528,7 @@ test "configured responses gives a call the id an earlier step used an fx id" {
         .{ .role = .tool, .tool_call_id = "dup", .tool_name = "read_file", .content = "read" },
     };
     var recorded: RecordedEvents = .{};
-    defer recorded.content.deinit(alloc);
+    defer recorded.deinit();
     var result = try test_consume_in(alloc, comptime test_function_call("0", ",\"call_id\":\"dup\"") ++ test_completed, &recorded, &messages);
     defer result.deinit(alloc);
     const ids = try test_call_ids(alloc, result.completed.completion);
@@ -509,7 +546,7 @@ test "configured responses keeps the id of a call sent again with an earlier cal
         .{ .role = .tool, .tool_call_id = "dup", .tool_name = "read_file", .content = "read" },
     };
     var recorded: RecordedEvents = .{};
-    defer recorded.content.deinit(alloc);
+    defer recorded.deinit();
     const wire = comptime test_function_call("0", ",\"call_id\":\"dup\"") ++ test_function_call("1", ",\"call_id\":\"dup\"") ++ test_completed;
     var result = try test_consume_in(alloc, wire, &recorded, &messages);
     defer result.deinit(alloc);
@@ -529,7 +566,7 @@ test "configured responses gives repeated, missing, and empty call ids fx ids" {
         test_function_call("3", ",\"call_id\":\"\"") ++
         test_completed;
     var recorded: RecordedEvents = .{};
-    defer recorded.content.deinit(alloc);
+    defer recorded.deinit();
     var result = try test_consume_in(alloc, wire, &recorded, &.{});
     defer result.deinit(alloc);
     const ids = try test_call_ids(alloc, result.completed.completion);
@@ -542,7 +579,47 @@ test "configured responses fails a reply that never finishes" {
     const alloc = std.testing.allocator;
     const cut = "event: response.created\ndata: {\"response\":{\"id\":\"resp_1\",\"status\":\"in_progress\",\"output\":[]},\"type\":\"response.created\"}\n\n";
     var recorded: RecordedEvents = .{};
-    defer recorded.content.deinit(alloc);
+    defer recorded.deinit();
     try std.testing.expectError(error.ResponsesStreamIncomplete, test_consume(alloc, cut, &recorded));
     try std.testing.expectError(error.MalformedResponsesEvent, test_consume(alloc, "data: {not json\n\n", &recorded));
+}
+
+test "configured responses wipes the parse of a failure that quotes the key, read in small pieces" {
+    const testing_allocator = @import("../core/shared/testing_allocator.zig");
+    const secret = @import("../core/auth/secret.zig");
+    for (responses_protocol.test_quoting_failures) |event| for ([_]usize{ 1, 7, 64 }) |size| {
+        errdefer std.debug.print("failed case: {s}, read size: {d}\n", .{ event, size });
+        const wire = try std.testing.allocator.print("data: {s}\n\n", .{event});
+        defer std.testing.allocator.free(wire);
+        var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
+        var buffer: [64]u8 = undefined;
+        var fixed = std.Io.Reader.fixed(wire);
+        var source = fixed.limited(.unlimited, buffer[0..size]);
+        var recorded: RecordedEvents = .{};
+        var cancel = std.atomic.Value(bool).init(false);
+        var delivery = stream_provider.DeliveryCertainty.init();
+        var evidence: stream_provider.AttemptEvidence = .{};
+        var result = try consume(scan.allocator(), &source.interface, .{
+            .credential = .{ .direct = .{ .source = .configured } },
+            .model = "qwen2.5:0.5b",
+            .retry_count = 0,
+            .messages = &.{},
+            .tool_choice = .auto,
+            .provider_options = .{},
+            .trace_ctx = .{},
+            .content_capture_limit = null,
+            .delivery = &delivery,
+            .attempt_evidence = &evidence,
+            .events = .{ .context = &recorded, .emit_fn = RecordedEvents.emit },
+            .cancel_flag = &cancel,
+        }, null, &.{});
+        const completion = &result.completed.completion;
+        try std.testing.expectEqual(types.ProviderFinishReason.provider_error, completion.finish_reason.?);
+        try std.testing.expect(std.mem.find(u8, completion.provider_failure_detail.?, "SECRET_MARK") != null);
+        // The detail leaves wiped, as a caller that masks it would give it back.
+        secret.zeroAndFree(scan.allocator(), @constCast(completion.provider_failure_detail.?));
+        completion.provider_failure_detail = null;
+        result.deinit(scan.allocator());
+        try scan.expectWiped();
+    };
 }

@@ -14,6 +14,7 @@
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { runTeardown } from "../../../evals/eval-helpers";
 import { binary, targetHelpers, worktree } from "../lib/context";
 import { LIST_HINT, listRows, seeded } from "./lib";
 
@@ -30,16 +31,18 @@ const random = seeded(seed);
 const { TmuxSession, startFakeGateway, FAKE_GATEWAY_MODEL } = await targetHelpers();
 const evals = await import(join(worktree, "tests", "evals", "eval-helpers.ts"));
 const gateway = startFakeGateway([]);
-const home: string = evals.createIsolatedTestHome();
-const workspace = realpathSync(mkdtempSync(join(tmpdir(), "fx-tla-agents-menu-stress-")));
-mkdirSync(join(home, ".fx"), { recursive: true });
-const trace = join(home, "fx-trace.log");
-const events = (name: string) => (existsSync(trace) ? readFileSync(trace, "utf8").split("\n").filter((line) => line.includes(`event=${name} `)) : []);
-const switches = () => events("agent_switched");
-
+let home: string | undefined;
+let workspace: string | undefined;
 let session: any;
 const started = performance.now();
 try {
+  home = evals.createIsolatedTestHome();
+  workspace = realpathSync(mkdtempSync(join(tmpdir(), "fx-tla-agents-menu-stress-")));
+  mkdirSync(join(home, ".fx"), { recursive: true });
+  const trace = join(home, "fx-trace.log");
+  const events = (name: string) => (existsSync(trace) ? readFileSync(trace, "utf8").split("\n").filter((line) => line.includes(`event=${name} `)) : []);
+  const switches = () => events("agent_switched");
+
   session = await TmuxSession.create({
     cmd: binary,
     cwd: workspace,
@@ -127,8 +130,13 @@ try {
   console.error(`FAIL ${(error as Error).message}`);
   process.exitCode = 1;
 } finally {
-  await session?.kill();
-  gateway.stop();
-  evals.cleanupIsolatedTestHome(home);
-  rmSync(workspace, { recursive: true, force: true });
+  await runTeardown(
+    [
+      ["session.kill", () => session?.kill()],
+      ["gateway.stop", () => gateway.stop()],
+      ["cleanupIsolatedTestHome", () => { if (home) evals.cleanupIsolatedTestHome(home); }],
+      ["rmSync(workspace)", () => { if (workspace) rmSync(workspace, { recursive: true, force: true }); }],
+    ],
+    process.exitCode === 1,
+  );
 }

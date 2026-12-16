@@ -7,7 +7,9 @@
 // fx runs in tmux against a local gateway with its trace on. The driver reads
 // fx's pane, its trace and the gateway's requests, and checks each against the
 // rule the model states for it: ShownWhenFree (the card is the tree's oldest
-// live item while the view is free), CardYieldsToPicker (no card for the child
+// live item while the view is free), OneAtATime (the sign-in a card's Sign in
+// or a subagent's expired login opens is the view's own prompt, so no card is
+// lent while it shows), CardYieldsToPicker (no card for the child
 // whose picker is open), ActionReachesOwner and ModelChosen (the choice
 // reaches the child and its request continues on the model it took),
 // NoStaleShown (a stop never lends the card again), HeldUnderAltScreen, and
@@ -16,12 +18,14 @@
 // than replayed through TLC.
 //
 //   bun test ./tests/tla/drivers/subagent/view-waits.test.ts
-//   FX_BIN=<binary>   drives another build (the fail-before run points it at a
-//                     scratch copy of b205b3bfd4)
+//   FX_TLA_BIN=<binary>   drives another build (the fail-before run points it at a
+//                         scratch copy of b205b3bfd4)
 import { expect, test } from "bun:test";
-import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, watch } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
+import { waitForCondition } from "../../../e2e/fixtures/shared-helpers";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { runTeardown } from "../../../evals/eval-helpers";
 import { binary, targetHelpers, worktree } from "../lib/context";
 
 const TIMEOUT = 120_000;
@@ -119,6 +123,27 @@ function cardDigit(pane: string, label: string): string {
   return digit[1]!;
 }
 
+function unauthorized(): Response {
+  return new Response(JSON.stringify({ error: { type: "authentication_error", message: "token expired" } }), {
+    status: 401,
+    headers: { "content-type": "application/json" },
+  });
+}
+
+/** A Vercel sign-in for the view: the fx login it starts from, and a sign-in
+ * server whose device sign-in stays pending, so its code stays on screen. */
+async function signInSetup() {
+  const fakes = await import(join(worktree, "tests", "e2e", "fx-login-fakes.ts"));
+  const issuer = fakes.startFakeIssuer({ pendingDeviceSignIn: true, refresh: () => Response.json({ error: "invalid_grant" }, { status: 400 }) });
+  return {
+    issuer,
+    extra: {
+      setupHome: (home: string) => fakes.writeFxLogin(home, issuer.issuerUrl, "seeded-token"),
+      env: { AI_GATEWAY_API_KEY: undefined, FX_DISABLE_KEYCHAIN: "1", FX_TEST_OAUTH_ISSUER_URL: issuer.issuerUrl },
+    },
+  };
+}
+
 /** A card drawn for `name` with the refused reason. */
 const cardShows = (pane: string, name: string) => pane.includes(`${name}: The provider rejected this request`);
 
@@ -141,54 +166,82 @@ class View {
   gateway: Gateway | null = null;
   mark = 0;
 
-  constructor(readonly helpers: Helpers, readonly respond: (body: string) => Response | Promise<Response>, readonly instances = 1) {}
+  constructor(
+    readonly helpers: Helpers,
+    readonly respond: (body: string) => Response | Promise<Response>,
+    readonly instances = 1,
+    readonly extra: { env?: Record<string, string | undefined>; setupHome?: (home: string) => void } = {},
+  ) {}
 
   async start() {
     const helpers = this.helpers;
     const evals = await import(join(worktree, "tests", "evals", "eval-helpers.ts"));
-    // fx's own profile, as the E2E helpers and the agents_menu driver make it.
-    this.home = evals.createIsolatedTestHome();
-    this.workspace = realpathSync(mkdtempSync(join(tmpdir(), "fx-tla-view-ws-")));
-    this.tracePath = join(this.home, TRACE_FILE_NAME);
-    // The catalog the picker lists: main's model first, the payer's second.
-    this.gateway = helpers.startDynamicFakeGateway((body: string) => this.respond(body), {
-      models: [
-        { id: helpers.FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"] },
-        { id: SECOND_MODEL, type: "language", tags: ["tool-use"] },
-      ],
-    });
-    this.session = await helpers.TmuxSession.create({
-      cmd: binary,
-      cwd: this.workspace,
-      env: {
-        HOME: this.home,
-        AI_GATEWAY_API_KEY: "fake-view-waits-key",
-        VERCEL_OIDC_TOKEN: undefined,
-        FX_GATEWAY_BASE_URL: this.gateway.baseUrl,
-        FX_GATEWAY_CHAT_URL: this.gateway.chatUrl,
-        FX_MODEL: helpers.FAKE_GATEWAY_MODEL,
-        FX_PERMISSION_MODE: "auto",
-        FX_AUTO_UPGRADE: "0",
-        FX_SOUND: "0",
-        FX_TRACE_LOG: this.tracePath,
-        FX_TRACE_SCOPES: TRACE_SCOPES,
-        ...(this.instances > 1 ? { FX_TEST_INSTANCES: String(this.instances) } : {}),
-      },
-      width: 120,
-      height: 40,
-    });
-    await this.session.waitForComposer(30_000);
+    try {
+      // fx's own profile, as the E2E helpers and the agents_menu driver make it.
+      this.home = evals.createIsolatedTestHome();
+      this.workspace = realpathSync(mkdtempSync(join(tmpdir(), "fx-tla-view-ws-")));
+      this.tracePath = join(this.home, TRACE_FILE_NAME);
+      this.extra.setupHome?.(this.home);
+      // The catalog the picker lists: main's model first, the payer's second.
+      this.gateway = helpers.startDynamicFakeGateway((body: string) => this.respond(body), {
+        models: [
+          { id: helpers.FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"] },
+          { id: SECOND_MODEL, type: "language", tags: ["tool-use"] },
+        ],
+      });
+      this.session = await helpers.TmuxSession.create({
+        cmd: binary,
+        cwd: this.workspace,
+        env: {
+          HOME: this.home,
+          AI_GATEWAY_API_KEY: "fake-view-waits-key",
+          VERCEL_OIDC_TOKEN: undefined,
+          FX_GATEWAY_BASE_URL: this.gateway.baseUrl,
+          FX_GATEWAY_CHAT_URL: this.gateway.chatUrl,
+          FX_MODEL: helpers.FAKE_GATEWAY_MODEL,
+          FX_PERMISSION_MODE: "auto",
+          FX_AUTO_UPGRADE: "0",
+          FX_SOUND: "0",
+          FX_TRACE_LOG: this.tracePath,
+          FX_TRACE_SCOPES: TRACE_SCOPES,
+          ...(this.instances > 1 ? { FX_TEST_INSTANCES: String(this.instances) } : {}),
+          ...this.extra.env,
+        },
+        width: 120,
+        height: 40,
+      });
+      await this.session.waitForComposer(30_000);
+    } catch (err) {
+      await this.stop(true);
+      throw err;
+    }
   }
 
-  async stop() {
-    try {
-      await this.session?.kill();
-    } finally {
-      this.gateway?.stop();
-      const evals = await import(join(worktree, "tests", "evals", "eval-helpers.ts"));
-      if (this.home) evals.cleanupIsolatedTestHome(this.home);
-      if (this.workspace) rmSync(this.workspace, { recursive: true, force: true });
-    }
+  async stop(bodyFailed = false) {
+    const session = this.session;
+    const gateway = this.gateway;
+    const home = this.home;
+    const workspace = this.workspace;
+    this.session = undefined;
+    this.gateway = undefined;
+    this.home = "";
+    this.workspace = "";
+    await runTeardown(
+      [
+        ["session.kill", () => session?.kill()],
+        ["gateway.stop", () => gateway?.stop()],
+        [
+          "cleanupIsolatedTestHome",
+          async () => {
+            if (!home) return;
+            const evals = await import(join(worktree, "tests", "evals", "eval-helpers.ts"));
+            evals.cleanupIsolatedTestHome(home);
+          },
+        ],
+        ["rmSync(workspace)", () => { if (workspace) rmSync(workspace, { recursive: true, force: true }); }],
+      ],
+      bodyFailed,
+    );
   }
 
   seen(): Seen[] {
@@ -215,28 +268,15 @@ class View {
   }
 
   /** The events of `names` written since `newMark`, in order, under `label`,
-   * the rule they check. The signal is fx's own write to its trace file: each
-   * change event re-reads the lines, so nothing here waits on a clock
-   * (`RULES.md` R7.3). */
+   * the rule they check. It polls fx's trace file for them rather than watch
+   * the folder, because Bun can report a file's creation and no event for a
+   * write right after it. */
   async watch(names: string[], label = names.join(", "), ms = 30_000): Promise<Obs[]> {
     const found = () => this.sinceMark().flatMap((line) =>
       names.filter((name) => line.includes(name)).map((event) => ({ event, line })),
     );
-    const controller = AbortSignal.timeout(ms);
-    const events = watch(this.home, { signal: controller });
-    try {
-      const already = found();
-      if (already.length > 0) return already;
-      for await (const event of events) {
-        if (String(event.filename ?? "") !== TRACE_FILE_NAME) continue;
-        const seen = found();
-        if (seen.length > 0) return seen;
-      }
-    } catch (err) {
-      if (!controller.aborted) throw err;
-    } finally {
-      events.close();
-    }
+    let seen: Obs[] = [];
+    if (await waitForCondition(() => (seen = found()).length > 0, ms)) return seen;
     await this.dump(`${label}: none of ${names.join(", ")} appeared in the trace`);
     throw new Error(`${label}: none of ${names.join(", ")} appeared in the trace`);
   }
@@ -487,5 +527,79 @@ test("ViewWaits: an instance's child shows in that instance's view only", async 
     throw err;
   } finally {
     await view.stop();
+  }
+}, TIMEOUT);
+
+test("ViewWaits: Sign in on a card opens the view's own sign-in over it, and the card comes back after it", async () => {
+  const helpers = await targetHelpers();
+  const signIn = await signInSetup();
+  const view = new View(helpers, (body) => {
+    if (roleOf(body) === "signer") return refused();
+    if (!body.includes('"vw_signer"')) {
+      return spawnTool(helpers, "vw_signer", "signer", "VW_SIGNER_TASK");
+    }
+    return text(helpers, "main_done", "VW_MAIN_DONE");
+  }, 1, signIn.extra);
+  try {
+    await view.start();
+    await view.session!.sendText("VW_MAIN start it");
+    await view.text("VW_MAIN_DONE");
+    const card = await view.matches(/signer: The provider rejected this request/, "ShownWhenFree: signer's card is shown");
+    view.newMark();
+    await view.keys(cardDigit(card, "Sign in"));
+    // OneAtATime: the sign-in is the view's own prompt, so it shows alone.
+    const own = await view.matches(/TEST-CODE|sign-in is unavailable/, "OneAtATime: the card's Sign in opens the sign-in");
+    rule("OneAtATime: the sign-in opens, not a refusal", () => expect(own).not.toContain("sign-in is unavailable"));
+    rule("OneAtATime: no card beside the sign-in", () => expect(own).not.toContain("Open signer's screen"));
+    // A frame later the card is still not lent over the open sign-in.
+    await view.matches(/Waiting for authorization/, "OneAtATime: the sign-in stays drawn");
+    rule("OneAtATime: no card lent while the sign-in shows", () =>
+      expect(view.sinceMark().filter((line) => line.includes(CARD_LENT)).length).toBeLessThanOrEqual(0));
+    // OwnPromptDone, then ShownWhenFree: Esc closes the sign-in, and the
+    // next pass lends the still-waiting card again.
+    await view.keys("Escape");
+    const back = await view.matches(/Open signer's screen/, "ShownWhenFree: the card comes back after the sign-in closes");
+    rule("ShownWhenFree: the code is gone with its sign-in", () => expect(back).not.toContain("TEST-CODE"));
+  } catch (err) {
+    await view.dump("OneAtATime: Sign in on a card");
+    throw err;
+  } finally {
+    await view.stop();
+    signIn.issuer.stop();
+  }
+}, TIMEOUT);
+
+test("ViewWaits: a subagent's expired login opens the sign-in first, and its card shows after it", async () => {
+  const helpers = await targetHelpers();
+  const signIn = await signInSetup();
+  const view = new View(helpers, (body) => {
+    if (roleOf(body) === "expired") return unauthorized();
+    if (!body.includes('"vw_expired"')) {
+      return spawnTool(helpers, "vw_expired", "expired", "VW_EXPIRED_TASK");
+    }
+    return text(helpers, "main_done", "VW_MAIN_DONE");
+  }, 1, signIn.extra);
+  try {
+    await view.start();
+    view.newMark();
+    await view.session!.sendText("VW_MAIN start it");
+    await view.text("VW_MAIN_DONE");
+    // OneAtATime: fx opens the sign-in for the child's expired login as the
+    // view's own prompt, so it shows alone and no card is lent over it.
+    const own = await view.matches(/TEST-CODE/, "OneAtATime: the expired login opens the sign-in");
+    rule("OneAtATime: no card beside the sign-in", () => expect(own).not.toContain("Open expired's screen"));
+    await view.matches(/expired needs you/, "FooterQuietForShown: the footer names the wait the screen does not show");
+    rule("OneAtATime: no card lent while the sign-in shows", () =>
+      expect(view.sinceMark().filter((line) => line.includes(CARD_LENT)).length).toBeLessThanOrEqual(0));
+    // Esc closes the sign-in only: the child still waits, so its card is lent.
+    await view.keys("Escape");
+    const back = await view.matches(/expired: Sign-in expired/, "ShownWhenFree: the card shows after the sign-in closes");
+    rule("ShownWhenFree: the child was not stopped", () => expect(back).not.toContain("expired was cancelled"));
+  } catch (err) {
+    await view.dump("OneAtATime: a subagent's expired login");
+    throw err;
+  } finally {
+    await view.stop();
+    signIn.issuer.stop();
   }
 }, TIMEOUT);

@@ -2,6 +2,8 @@
 //! fx profile directory and changed only under an advisory lock.
 
 const std = @import("std");
+const builtin = @import("builtin");
+const text_utils = @import("../shared/text_utils.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const host_target = @import("../hosts/target.zig");
 const host = @import("../hosts/host.zig");
@@ -10,6 +12,7 @@ const leased_lock = @import("../shared/leased_lock.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
 const types = @import("../shared/types.zig");
 const oauth_transport = @import("oauth_transport.zig");
+const save_gate = @import("save_gate.zig");
 const secret = @import("secret.zig");
 const session_presence = @import("session_presence.zig");
 
@@ -39,7 +42,7 @@ pub const DeleteOutcome = enum {
 };
 
 pub fn refreshDeadlineMs(expires_at_ms: i64) i64 {
-    return @max(expires_at_ms - expiry_skew_ms, 0);
+    return @max(expires_at_ms -| expiry_skew_ms, 0);
 }
 
 /// `invalid_session` and `unavailable` are error literals such as
@@ -92,7 +95,18 @@ pub fn Store(comptime spec: Spec, comptime invalid_session: anytype, comptime un
                 return loadFromDir(alloc, &self.fx_dir.dir);
             }
 
+            /// Tests only: the next this many saves fail before they write
+            /// anything, as on a full disk, and each counts it down.
+            pub var test_failing_saves: if (builtin.is_test) usize else void =
+                if (builtin.is_test) 0 else {};
+
             pub fn save(self: *Mutation, alloc: Allocator, session: Session) !void {
+                if (comptime builtin.is_test) {
+                    if (test_failing_saves > 0) {
+                        test_failing_saves -= 1;
+                        return error.NoSpaceLeft;
+                    }
+                }
                 const text = try stringify(alloc, session);
                 defer secret.zeroAndFree(alloc, text);
                 try io_mod.durableReplaceVerified(alloc, &self.fx_dir, spec.auth_file_name, text);
@@ -121,7 +135,7 @@ pub fn Store(comptime spec: Spec, comptime invalid_session: anytype, comptime un
             if (comptime host_target.is_wasm) return null;
             const home = io_mod.homeDir() orelse return null;
             var home_dir = std.Io.Dir.openDirAbsolute(io_mod.getIo(), profile_paths.rootParent(home), .{ .iterate = true }) catch |err| {
-                debug_trace.logf("auth", spec.trace_label ++ " session load failed step=open_home err={s}", .{@errorName(err)});
+                debug_trace.logf("auth", spec.trace_label ++ " session load failed step=open_home err={t}", .{err});
                 if (err == error.FileNotFound) return null;
                 return session_presence.storageError(spec.auth_file_name, err);
             };
@@ -132,7 +146,7 @@ pub fn Store(comptime spec: Spec, comptime invalid_session: anytype, comptime un
                 .follow_symlinks = false,
             }) catch |err| {
                 if (err != error.FileNotFound) {
-                    debug_trace.logf("auth", spec.trace_label ++ " session load failed step=open_profile err={s}", .{@errorName(err)});
+                    debug_trace.logf("auth", spec.trace_label ++ " session load failed step=open_profile err={t}", .{err});
                 }
                 if (err == error.FileNotFound) return null;
                 return session_presence.storageError(spec.auth_file_name, err);
@@ -143,7 +157,7 @@ pub fn Store(comptime spec: Spec, comptime invalid_session: anytype, comptime un
 
         fn loadFromDir(alloc: Allocator, fx_dir: *std.Io.Dir) !?Session {
             var current = (session_presence.openCurrent(fx_dir.*, spec.auth_file_name) catch |err| {
-                debug_trace.logf("auth", spec.trace_label ++ " session load failed step=open_file err={s}", .{@errorName(err)});
+                debug_trace.logf("auth", spec.trace_label ++ " session load failed step=open_file err={t}", .{err});
                 return session_presence.storageError(spec.auth_file_name, err);
             }) orelse return null;
             defer current.file.close(io_mod.getIo());
@@ -155,21 +169,29 @@ pub fn Store(comptime spec: Spec, comptime invalid_session: anytype, comptime un
                 return error.InsecureAuthFile;
             }
 
-            const bytes = io_mod.readFileToEnd(alloc, &file, max_auth_file_bytes) catch |err| return session_presence.storageError(spec.auth_file_name, err);
+            var wiping: secret.Wiping = .init(alloc);
+            const bytes = io_mod.readFileToEnd(wiping.allocator(), &file, max_auth_file_bytes + 1) catch |err| return session_presence.storageError(spec.auth_file_name, err);
             defer secret.zeroAndFree(alloc, bytes);
             return parse(alloc, bytes) catch |err| switch (err) {
                 error.OutOfMemory => return err,
                 else => {
-                    debug_trace.logf("auth", spec.trace_label ++ " session load failed step=parse err={s}", .{@errorName(err)});
+                    debug_trace.logf("auth", spec.trace_label ++ " session load failed step=parse err={t}", .{err});
                     return invalid_session;
                 },
             };
         }
 
         pub fn saveNewSession(alloc: Allocator, session: Session) !void {
+            return saveNewSessionGated(alloc, session, save_gate.open);
+        }
+
+        /// Saves a sign-in's new login when `gate` lets it, under the
+        /// login's lock, and returns `error.Cancelled` when it does not.
+        pub fn saveNewSessionGated(alloc: Allocator, session: Session, gate: save_gate.SaveGate) !void {
             if (comptime host_target.is_wasm) return unavailable;
             var mutation = try beginMutation();
             defer mutation.deinit();
+            if (!gate.enter()) return error.Cancelled;
             try mutation.save(alloc, session);
         }
 
@@ -215,7 +237,8 @@ pub fn Store(comptime spec: Spec, comptime invalid_session: anytype, comptime un
         }
 
         pub fn parse(alloc: Allocator, bytes: []const u8) !Session {
-            var parsed = try std.json.parseFromSlice(std.json.Value, alloc, bytes, .{});
+            var wiping: secret.Wiping = .init(alloc);
+            var parsed = try std.json.parseFromSlice(std.json.Value, wiping.allocator(), bytes, .{});
             defer parsed.deinit();
             if (parsed.value != .object) return invalid_session;
             const object = parsed.value.object;
@@ -242,14 +265,15 @@ pub fn Store(comptime spec: Spec, comptime invalid_session: anytype, comptime un
         /// can always be loaded again.
         pub fn stringify(alloc: Allocator, session: Session) ![]u8 {
             if (!types.validCredentialAccountId(session.account_id)) return invalid_session;
-            var out: std.Io.Writer.Allocating = .init(alloc);
+            var wiping: secret.Wiping = .init(alloc);
+            var out: std.Io.Writer.Allocating = .init(wiping.allocator());
             errdefer out.deinit();
             try out.writer.writeAll("{\"version\":1,\"access_token\":");
-            try std.json.Stringify.value(session.access_token, .{}, &out.writer);
+            try text_utils.writeJsonCompact(session.access_token, &out.writer);
             try out.writer.writeAll(",\"refresh_token\":");
-            try std.json.Stringify.value(session.refresh_token, .{}, &out.writer);
+            try text_utils.writeJsonCompact(session.refresh_token, &out.writer);
             try out.writer.print(",\"expires_at_ms\":{d},\"account_id\":", .{session.expires_at_ms});
-            try std.json.Stringify.value(session.account_id, .{}, &out.writer);
+            try text_utils.writeJsonCompact(session.account_id, &out.writer);
             try out.writer.writeAll("}\n");
             return out.toOwnedSlice();
         }
@@ -319,6 +343,78 @@ test "subscription auth session round trips without exposing token fields to str
 test "subscription session refresh deadline keeps a one minute safety margin" {
     try std.testing.expectEqual(@as(i64, 40_000), refreshDeadlineMs(100_000));
     try std.testing.expectEqual(@as(i64, 0), refreshDeadlineMs(10_000));
+    try std.testing.expectEqual(@as(i64, 0), refreshDeadlineMs(0));
+    try std.testing.expectEqual(@as(i64, 0), refreshDeadlineMs(-1));
+    try std.testing.expectEqual(@as(i64, 0), refreshDeadlineMs(std.math.minInt(i64) + expiry_skew_ms));
+    try std.testing.expectEqual(@as(i64, 0), refreshDeadlineMs(std.math.minInt(i64) + expiry_skew_ms - 1));
+    try std.testing.expectEqual(@as(i64, 0), refreshDeadlineMs(std.math.minInt(i64)));
+    try std.testing.expectEqual(@as(i64, std.math.maxInt(i64) - expiry_skew_ms), refreshDeadlineMs(std.math.maxInt(i64)));
+}
+
+test "subscription session reads an out-of-range stored expiry as expired" {
+    // The auth file's expiry is any JSON integer, so the smallest i64 has to
+    // read as expired rather than overflow when the margin is subtracted.
+    const alloc = std.testing.allocator;
+    var session = try TestStore.parse(alloc,
+        \\{"version":1,"access_token":"access","refresh_token":"refresh","expires_at_ms":-9223372036854775808,"account_id":"acct"}
+    );
+    defer session.deinit(alloc);
+    try std.testing.expectEqual(@as(i64, std.math.minInt(i64)), session.expires_at_ms);
+    try std.testing.expect(session.expired(0));
+}
+
+fn fuzzStoredExpiry(_: void, smith: *std.testing.Smith) !void {
+    // The margin matters at both edges of i64 and around zero, so those are
+    // drawn as often as anywhere else.
+    const expires_at_ms: i64 = switch (smith.valueRangeAtMost(u8, 0, 3)) {
+        0 => smith.value(i64),
+        1 => std.math.minInt(i64) + smith.valueRangeAtMost(i64, 0, 2 * expiry_skew_ms),
+        2 => std.math.maxInt(i64) - smith.valueRangeAtMost(i64, 0, 2 * expiry_skew_ms),
+        else => smith.valueRangeAtMost(i64, -2 * expiry_skew_ms, 2 * expiry_skew_ms),
+    };
+    const now_ms = smith.valueRangeAtMost(i64, 0, std.math.maxInt(i64));
+    const deadline = refreshDeadlineMs(expires_at_ms);
+    const want: i64 = if (expires_at_ms >= expiry_skew_ms) expires_at_ms - expiry_skew_ms else 0;
+    try std.testing.expectEqual(want, deadline);
+
+    // The same answer after the expiry is saved and read back.
+    const alloc = std.testing.allocator;
+    var session = TestStore.Session{
+        .access_token = try alloc.dupe(u8, "access"),
+        .refresh_token = try alloc.dupe(u8, "refresh"),
+        .expires_at_ms = expires_at_ms,
+        .account_id = try alloc.dupe(u8, "acct"),
+    };
+    defer session.deinit(alloc);
+    const encoded = try TestStore.stringify(alloc, session);
+    defer secret.zeroAndFree(alloc, encoded);
+    var decoded = try TestStore.parse(alloc, encoded);
+    defer decoded.deinit(alloc);
+    try std.testing.expectEqual(expires_at_ms, decoded.expires_at_ms);
+    try std.testing.expectEqual(deadline <= now_ms, decoded.expired(now_ms));
+    // An expiry that has passed reads as expired, and one more than the
+    // margin ahead does not.
+    if (expires_at_ms <= now_ms) try std.testing.expect(decoded.expired(now_ms));
+    if (expires_at_ms > now_ms and expires_at_ms - now_ms > expiry_skew_ms) try std.testing.expect(!decoded.expired(now_ms));
+}
+
+test "a stored subscription expiry reads as expired or live on fuzzed values" {
+    const fuzz_seed = @import("fuzz_seed");
+    // An expiry is how it is drawn (0 any value, 1 near the least i64, 2 near the most, else near zero)
+    // and what that reads, then now.
+    const seeds = [_][]const u8{
+        "",
+        // Exactly the margin, read at zero.
+        fuzz_seed.encode(&.{ .{ .int = 3 }, fuzz_seed.ranged(i64, expiry_skew_ms), fuzz_seed.ranged(i64, 0) }),
+        // A date in 2100, read half a margin before it.
+        fuzz_seed.encode(&.{ .{ .int = 0 }, fuzz_seed.value(i64, 4102444800000), fuzz_seed.ranged(i64, 4102444800000 - expiry_skew_ms / 2) }),
+        // Near the least i64, read a second in.
+        fuzz_seed.encode(&.{ .{ .int = 1 }, fuzz_seed.ranged(i64, 5), fuzz_seed.ranged(i64, 1000) }),
+        // Near the most i64, read at the end of time.
+        fuzz_seed.encode(&.{ .{ .int = 2 }, fuzz_seed.ranged(i64, 2 * expiry_skew_ms), fuzz_seed.ranged(i64, std.math.maxInt(i64)) }),
+    };
+    try fuzz_seed.expectSeedsReadWhole({}, fuzzStoredExpiry, &seeds);
+    try std.testing.fuzz({}, fuzzStoredExpiry, .{ .corpus = &(seeds ++ @import("fuzz_corpus").subscription_expiry.*) });
 }
 
 test "subscription session refuses to save an account ID it could not load" {
@@ -331,4 +427,63 @@ test "subscription session refuses to save an account ID it could not load" {
     };
     defer session.deinit(alloc);
     try std.testing.expectError(error.InvalidTestAuthSession, TestStore.stringify(alloc, session));
+}
+
+test "saving and loading a subscription session gives back no block that still holds its tokens" {
+    const testing_allocator = @import("../shared/testing_allocator.zig");
+    // A short token, and one long enough to outgrow a buffer that grows.
+    var long: [1200]u8 = @splat('x');
+    @memcpy(long[0.."SECRET_MARK".len], "SECRET_MARK");
+    for ([_][]const u8{ "SECRET_MARK", &long }) |token| {
+        const session: TestStore.Session = .{
+            .access_token = @constCast(token),
+            .refresh_token = @constCast(token),
+            .expires_at_ms = 1234,
+            .account_id = @constCast("acct_test"),
+        };
+        {
+            var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
+            const alloc = scan.allocator();
+            const text = try TestStore.stringify(alloc, session);
+            var loaded = try TestStore.parse(alloc, text);
+            secret.zeroAndFree(alloc, text);
+            loaded.deinit(alloc);
+            try scan.expectWiped();
+        }
+        {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            const text = try TestStore.stringify(std.testing.allocator, session);
+            defer secret.zeroAndFree(std.testing.allocator, text);
+            var file = try tmp.dir.createFile(std.testing.io, "test-auth.json", .{
+                .truncate = true,
+                .permissions = std.Io.File.Permissions.fromMode(0o600),
+            });
+            defer file.close(std.testing.io);
+            try file.writeStreamingAll(std.testing.io, text);
+            var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
+            const alloc = scan.allocator();
+            var loaded = (try TestStore.loadFromDir(alloc, &tmp.dir)).?;
+            loaded.deinit(alloc);
+            try scan.expectWiped();
+        }
+    }
+}
+
+test "a subscription auth file of exactly max_auth_file_bytes loads" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const head = "{\"version\":1,\"access_token\":\"access\",\"refresh_token\":\"refresh\",\"expires_at_ms\":1,\"account_id\":\"acct\"}";
+    const full = try alloc.alloc(u8, max_auth_file_bytes);
+    defer alloc.free(full);
+    @memcpy(full[0..head.len], head);
+    @memset(full[head.len..], ' ');
+    var file = try tmp.dir.createFile(std.testing.io, "test-auth.json", .{ .truncate = true, .permissions = std.Io.File.Permissions.fromMode(0o600) });
+    try file.writeStreamingAll(std.testing.io, full);
+    file.close(std.testing.io);
+
+    var loaded = (try TestStore.loadFromDir(alloc, &tmp.dir)).?;
+    defer loaded.deinit(alloc);
+    try std.testing.expectEqualStrings("access", loaded.access_token);
 }

@@ -36,12 +36,19 @@ import termios
 import time
 
 DEFAULT_MARKER = "Run /help"
+EOF_EXIT_TIMEOUT_S = 10.0
 
-# (pattern, reply). A None reply answers DECRQM for the captured mode.
+def cursor_position_reply(match):
+    """The cursor report for a `CSI 6 n` at the column fx moved to first."""
+    return b"\x1b[1;" + (match.group(1) or b"1") + b"R"
+
+
+# (pattern, reply). A None reply answers DECRQM for the captured mode, and a
+# callable reply builds the answer from the match.
 QUERY_REPLIES = [
     (re.compile(rb"\x1b\]11;\?(?:\x1b\\|\x07)"), b"\x1b]11;rgb:1d1d/1f1f/2121\x1b\\"),
     (re.compile(rb"\x1b\]10;\?(?:\x1b\\|\x07)"), b"\x1b]10;rgb:e5e5/e5e5/e5e5\x1b\\"),
-    (re.compile(rb"\x1b\[6n"), b"\x1b[1;1R"),
+    (re.compile(rb"(?:\x1b\[(\d+)G)?\x1b\[6n"), cursor_position_reply),
     (re.compile(rb"\x1b\[\?996n"), b"\x1b[?997;1n"),
     (re.compile(rb"\x1b\[\?u"), b"\x1b[?0u"),
     (re.compile(rb"\x1b\[>q"), b"\x1bP>|first-frame\x1b\\"),
@@ -60,7 +67,12 @@ def query_replies(chunk, background_reply=True):
     out = b""
     for pattern, reply in QUERY_REPLIES if background_reply else QUERY_REPLIES[1:]:
         for match in pattern.finditer(chunk):
-            out += b"\x1b[?" + match.group(1) + b";2$y" if reply is None else reply
+            if reply is None:
+                out += b"\x1b[?" + match.group(1) + b";2$y"
+            elif callable(reply):
+                out += reply(match)
+            else:
+                out += reply
     return out
 
 
@@ -72,18 +84,39 @@ def percentile(values, p):
     return ordered[max(1, math.ceil(p / 100 * len(ordered))) - 1]
 
 
-def run_once(binary, cwd, env, window_s, marker, rows, cols, background_reply=True):
+def kill_process_group(proc):
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        try:
+            proc.kill()
+        except ProcessLookupError:
+            pass
+
+
+def run_once(binary, cwd, env, window_s, marker, rows, cols, background_reply=True, eof_timeout_s=EOF_EXIT_TIMEOUT_S):
     master, slave = os.openpty()
-    fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
+    try:
+        return measure_once(master, slave, binary, cwd, env, window_s, marker, rows, cols, background_reply, eof_timeout_s)
+    finally:
+        os.close(master)
+
+
+def measure_once(master, slave, binary, cwd, env, window_s, marker, rows, cols, background_reply, eof_timeout_s):
+    """One launch of `run_once` on the pseudo-terminal `master`/`slave`. It
+    closes `slave` once fx has it or could not start; the caller owns `master`."""
 
     def become_session_leader():
         os.setsid()
         fcntl.ioctl(0, termios.TIOCSCTTY, 0)
 
-    start = time.perf_counter()
-    proc = subprocess.Popen([binary], cwd=cwd, env=env, stdin=slave, stdout=slave, stderr=slave,
-                            preexec_fn=become_session_leader, close_fds=True)
-    os.close(slave)
+    try:
+        fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
+        start = time.perf_counter()
+        proc = subprocess.Popen([binary], cwd=cwd, env=env, stdin=slave, stdout=slave, stderr=slave,
+                                preexec_fn=become_session_leader, close_fds=True)
+    finally:
+        os.close(slave)
     first_byte = first_frame = eof_sent = None
     seen = b""
     status = rusage = None
@@ -111,21 +144,16 @@ def run_once(binary, cwd, env, window_s, marker, rows, cols, background_reply=Tr
                     first_frame = stamp
         pid, status, rusage = os.wait4(proc.pid, os.WNOHANG)
         if pid:
+            proc.returncode = os.waitstatus_to_exitcode(status)
             exited = time.perf_counter()
             break
-        if eof_sent is not None and time.perf_counter() - eof_sent > 10:
-            try:
-                os.killpg(proc.pid, signal.SIGKILL)
-            except (ProcessLookupError, PermissionError):
-                try:
-                    proc.kill()
-                except ProcessLookupError:
-                    pass
+        if eof_sent is not None and time.perf_counter() - eof_sent > eof_timeout_s:
+            kill_process_group(proc)
             _, status, rusage = os.wait4(proc.pid, 0)
+            proc.returncode = -signal.SIGKILL
             exited = time.perf_counter()
             status = -9
             break
-    os.close(master)
 
     def ms(stamp):
         return None if stamp is None else round((stamp - start) * 1000, 3)

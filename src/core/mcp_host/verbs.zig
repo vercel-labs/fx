@@ -7,6 +7,7 @@ const std = @import("std");
 const io_mod = @import("../shared/io.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const text_utils = @import("../shared/text_utils.zig");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const json_depth = @import("../shared/json_depth.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
 const config_runtime = @import("../config/config_runtime.zig");
@@ -20,10 +21,13 @@ const oauth_transport = @import("../auth/oauth_transport.zig");
 const pending_revocation = @import("../auth/pending_revocation.zig");
 const slack = @import("slack.zig");
 const login_words = @import("login_words.zig");
+const status_words = @import("status_words.zig");
+const menu = @import("menu.zig");
 const runtime_mod = @import("runtime.zig");
-const mcp = @import("../../mcp/mcp.zig");
+const owner_client = @import("owner_client.zig");
 const mcp_call_client = @import("mcp_call_client.zig");
-const ui_terminal = @import("../../ui/terminal/terminal.zig");
+const terminal_hangup = @import("../shared/terminal_hangup.zig");
+const login_flow = @import("../auth/login_flow.zig");
 const output_contracts = @import("../output/output_contracts.zig");
 const Host = @import("host.zig").Host;
 
@@ -102,9 +106,10 @@ pub fn parse(arena: Allocator, surface: Surface, args: []const []const u8) Alloc
         if (std.mem.eql(u8, old, "resource") or std.mem.eql(u8, old, "prompt"))
             return moved(arena, "{s} {s} is gone: fx doesn't support MCP resources and prompts yet.", .{ p, old });
         const command = surface.progWithArticle();
+        const shown_old = (try text_utils.encodeTerminalSafe(arena, old, std.math.maxInt(usize))).bytes;
         if (settings_messages.closest(old, &verb_names)) |near|
-            return usage(arena, null, "'{f}' isn't {s} command; did you mean {s}?", .{ text_utils.terminalSafe(old), command, near });
-        return usage(arena, null, "'{f}' isn't {s} command.", .{ text_utils.terminalSafe(old), command });
+            return usage(arena, null, "'{s}' isn't {s} command; did you mean {s}?", .{ shown_old, command, near });
+        return usage(arena, null, "'{s}' isn't {s} command.", .{ shown_old, command });
     };
 
     // Flags come before `--`; everything after it is a stdio server's command.
@@ -250,18 +255,18 @@ const add_options = builtin_commands.mcp_add_options;
 const login_options = builtin_commands.mcp_login_options;
 const approve_options = builtin_commands.mcp_approve_options;
 
-const VerbFlags = struct { docs: []const OptionDoc, ids: []const Flag };
+const VerbFlags = struct { docs: command_specs.PackedOptionList, ids: []const Flag };
 
-fn verbFlagsFor(comptime docs: []const OptionDoc) VerbFlags {
+fn verbFlagsFor(comptime docs: command_specs.PackedOptionList) VerbFlags {
     const ids = comptime ids: {
-        var ids: [docs.len]Flag = undefined;
-        for (docs, &ids) |doc, *id| {
+        var ids: [docs.items.len]Flag = undefined;
+        for (0..docs.items.len) |i| {
             // `--no-browser` is `.no_browser`.
-            const name = cli_flags.flagName(doc)[2..];
+            const name = cli_flags.flagName(docs.flag(i))[2..];
             var field: [name.len]u8 = undefined;
             for (name, &field) |c, *f| f.* = if (c == '-') '_' else c;
             const final = field;
-            id.* = @field(Flag, &final);
+            ids[i] = @field(Flag, &final);
         }
         break :ids ids;
     };
@@ -271,26 +276,69 @@ fn verbFlagsFor(comptime docs: []const OptionDoc) VerbFlags {
 /// The flags `verb` takes on `surface`: `--json` only on the CLI.
 fn verbFlags(verb: Verb, surface: Surface) VerbFlags {
     return switch (verb) {
-        .list => if (surface == .cli) verbFlagsFor(&list_cli_options) else verbFlagsFor(&list_shell_options),
-        .show => if (surface == .cli) verbFlagsFor(&show_cli_options) else verbFlagsFor(&.{}),
-        .add => verbFlagsFor(&add_options),
-        .remove => verbFlagsFor(&scope_options),
-        .login => verbFlagsFor(&login_options),
-        .approve => verbFlagsFor(&approve_options),
-        .logout, .reject, .call => verbFlagsFor(&.{}),
+        .list => if (surface == .cli) verbFlagsFor(list_cli_options) else verbFlagsFor(list_shell_options),
+        .show => if (surface == .cli) verbFlagsFor(show_cli_options) else verbFlagsFor(.empty),
+        .add => verbFlagsFor(add_options),
+        .remove => verbFlagsFor(scope_options),
+        .login => verbFlagsFor(login_options),
+        .approve => verbFlagsFor(approve_options),
+        .logout, .reject, .call => verbFlagsFor(.empty),
     };
 }
 
-fn moved(arena: Allocator, comptime fmt: []const u8, args: anytype) Allocator.Error!Parsed {
-    return .{ .moved = try arena.print(fmt, args) };
+inline fn moved(arena: Allocator, comptime fmt: []const u8, args: anytype) Allocator.Error!Parsed {
+    return .{ .moved = try fmt_rt.allocPrint(arena, fmt, args) };
 }
 
-fn usage(arena: Allocator, verb: ?Verb, comptime fmt: []const u8, args: anytype) Allocator.Error!Parsed {
-    return .{ .usage = .{ .verb = verb, .message = try arena.print(fmt, args) } };
+inline fn usage(arena: Allocator, verb: ?Verb, comptime fmt: []const u8, args: anytype) Allocator.Error!Parsed {
+    return .{ .usage = .{ .verb = verb, .message = try fmt_rt.allocPrint(arena, fmt, args) } };
 }
+
+const JsonOut = struct {
+    w: *Writer,
+    first: bool = true,
+
+    noinline fn beginObj(self: *JsonOut) !void {
+        try self.w.writeByte('{');
+        self.first = true;
+    }
+
+    noinline fn endObj(self: *JsonOut) !void {
+        try self.w.writeByte('}');
+        self.first = false;
+    }
+
+    noinline fn key(self: *JsonOut, name: []const u8) !void {
+        if (!self.first) try self.w.writeByte(',');
+        self.first = false;
+        try self.w.writeByte('"');
+        try self.w.writeAll(name);
+        try self.w.writeAll("\":");
+    }
+
+    noinline fn writeJsonString(w: *Writer, value: []const u8) !void {
+        var jw: std.json.Stringify = .{ .writer = w };
+        try jw.write(value);
+    }
+
+    noinline fn str(self: *JsonOut, name: []const u8, value: []const u8) !void {
+        try self.key(name);
+        try writeJsonString(self.w, value);
+    }
+
+    noinline fn optStr(self: *JsonOut, name: []const u8, value: ?[]const u8) !void {
+        try self.key(name);
+        if (value) |v| try writeJsonString(self.w, v) else try self.w.writeAll("null");
+    }
+
+    noinline fn optUint(self: *JsonOut, name: []const u8, value: ?u64) !void {
+        try self.key(name);
+        if (value) |v| try fmt_rt.print(self.w, "{d}", .{v}) else try self.w.writeAll("null");
+    }
+};
 
 const overview = [_][2][]const u8{
-    .{ "list", "configured servers; never connects" },
+    .{ "list", "configured servers; starts none" },
     .{ "show NAME", "connect to NAME: status, version, tools" },
     .{ "add NAME URL", "add an HTTP server" },
     .{ "add NAME -- CMD [ARGS...]", "add a stdio server" },
@@ -318,23 +366,23 @@ pub fn writeUsage(w: *Writer, surface: Surface, verb: ?Verb) Writer.Error!void {
         return w.print("\nRun '{s} COMMAND -h' for a command's flags.\n", .{p});
     };
     switch (v) {
-        .list => try w.print("usage: {s} list{s}\n", .{ p, json }),
-        .show => try w.print("usage: {s} show NAME{s}\n", .{ p, json }),
-        .add => try w.print(
+        .list => try fmt_rt.print(w, "usage: {s} list{s}\n", .{ p, json }),
+        .show => try fmt_rt.print(w, "usage: {s} show NAME{s}\n", .{ p, json }),
+        .add => try fmt_rt.print(w,
             \\usage: {s} add [--global | --project] [--no-login] [--header K=V]... NAME URL
             \\       {s} add [--global | --project] [--env K=V]... NAME -- COMMAND [ARGS...]
             \\       {s} add [--global | --project] [--no-login] slack
-            \\  --global    write ~/.fx/mcp.json, the default
+            \\  --global    write mcp.json in the fx profile (~/.fx, or $FX_HOME), the default
             \\  --project   write ./.mcp.json
             \\  --no-login  don't sign in to an HTTP server that needs a login
             \\
         , .{ p, p, p }),
-        .remove => try w.print("usage: {s} remove [--global | --project] NAME\n", .{p}),
-        .login => try w.print("usage: {s} login [--no-browser] NAME\n  --no-browser  print the address instead of opening it\n", .{p}),
-        .logout => try w.print("usage: {s} logout NAME\n", .{p}),
-        .approve => try w.print("usage: {s} approve NAME | --all\n", .{p}),
-        .reject => try w.print("usage: {s} reject NAME\n", .{p}),
-        .call => try w.print(
+        .remove => try fmt_rt.print(w, "usage: {s} remove [--global | --project] NAME\n", .{p}),
+        .login => try fmt_rt.print(w, "usage: {s} login [--no-browser] NAME\n  --no-browser  print the address instead of opening it\n", .{p}),
+        .logout => try fmt_rt.print(w, "usage: {s} logout NAME\n", .{p}),
+        .approve => try fmt_rt.print(w, "usage: {s} approve NAME | --all\n", .{p}),
+        .reject => try fmt_rt.print(w, "usage: {s} reject NAME\n", .{p}),
+        .call => try fmt_rt.print(w,
             \\usage: {s} call TOOL [JSON | -]
             \\       {s} call list SERVER
             \\       {s} call search QUERY...
@@ -342,20 +390,24 @@ pub fn writeUsage(w: *Writer, surface: Surface, verb: ?Verb) Writer.Error!void {
             \\  Runs the MCP tool TOOL, such as mcp_linear_list_issues, with the JSON
             \\  object of arguments, or with the object on stdin for -. Prints just
             \\  the tool's data, so a command can save it to a file or filter it.
+            \\  The data comes whole, up to 16 MiB; past that none of it comes.
             \\  When stdout is not a terminal, one line on stderr gives the data's
             \\  size and shape, with the values of short fields that repeat.
             \\  list prints every tool of SERVER and search the tools that best
             \\  match QUERY, one per line: the name, a tab, and the description.
             \\  help prints the arguments TOOL takes and what it does.
-            \\  Works only in a command that fx's shell tool runs, while that shell
-            \\  call runs, so check a slow job with one short shell call per check,
-            \\  not one long loop. Asks permission as a direct call of TOOL would;
-            \\  list, search, and help need none and show only the tools that agent
-            \\  may use.
+            \\  Works only in a command that fx's shell tool runs, until that command
+            \\  ends, also after its shell call returns. Asks permission as a
+            \\  direct call of TOOL would at that moment; in an editor that asks
+            \\  only during a prompt, a call that needs an answer waits up to 2
+            \\  minutes for the next one. list, search, and help need no permission
+            \\  and show only the tools that agent may use.
             \\  Exits 0 on success, 1 when the call fails, 2 for a usage mistake,
-            \\  3 outside a running fx shell call, 4 when too many calls are
-            \\  running, 5 when permission is not granted, and 6 when the tool
-            \\  returns an error.
+            \\  3 outside a command fx's shell tool runs, after that command or its
+            \\  agent ends, after 2 minutes with no prompt to ask in, or against
+            \\  another fx version, 4 when too many calls are running, 5 when
+            \\  permission is not granted, 6 when the tool returns an error, and 7
+            \\  when the tool ran and returned more than 16 MiB.
             \\
         , .{ p, p, p, p }),
     }
@@ -386,30 +438,158 @@ pub const Context = struct {
     home: []const u8,
     workspace_root: []const u8,
     hosts: Hosts,
-    /// Ends a `show` still connecting, such as when fx quits.
+    /// Whether fx's own agent runs the verb (`AI_AGENT=fx`, read by the caller). It may not approve a project server:
+    /// trust comes only from the person.
+    agent_is_fx: bool,
+    /// Ends a verb's wait on its server, such as when fx quits or the CLI's
+    /// terminal hangs up: a `show` or an `add` still connecting, and a
+    /// `logout` that waits for its revocation, which then stays kept.
     cancel: ?*const std.atomic.Value(bool) = null,
-    /// How a `login` that signs in and every `logout` send the sign-outs that
-    /// earlier logouts kept (`kept_sign_outs.zig`). Null: they wait for the
-    /// next TUI start, or for an `fx mcp` command that has this.
+    /// How a `login` or an `add` sends the sign-outs that earlier logouts
+    /// kept (`kept_sign_outs.zig`) before it signs in, as `fx login` does,
+    /// and again once it signed in, and how every `logout` sends them. Null:
+    /// they wait for the next TUI start, or for an `fx mcp` command that has
+    /// this.
     kept_sign_outs: ?KeptSignOutRetry = null,
+};
+
+/// Asks whether the CLI's terminal hung up. The check may look at the
+/// terminal itself and record what it saw, so its context is mutable.
+const HangUpProbe = struct {
+    context: *anyopaque,
+    check: *const fn (context: *anyopaque) bool,
 };
 
 const KeptSignOutRetry = struct {
     transport: oauth_transport.Provider,
     /// Runs before the first revocation goes out.
     notice: ?auth_oauth.BeforeRevocation = null,
+    /// The CLI's terminal hang-up, which also cancels `transport`'s requests.
+    /// Once it reports one, the verb ends quietly after the retry.
+    hung_up: ?HangUpProbe = null,
 
     /// Sends those of the logins saved under `home`; one that fails stays
     /// kept for the next retry, and nothing is said, since the logout that
-    /// kept it already did.
-    fn run(retry: ?KeptSignOutRetry, alloc: Allocator, home: []const u8) void {
+    /// kept it already did. Sign-outs fx dropped before it could revoke them
+    /// get one line on `err`. A hang-up says nothing and ends the verb
+    /// (`tests/tla/cli_hangup/CliHangup.tla` `GoneIsQuiet`).
+    fn run(retry: ?KeptSignOutRetry, alloc: Allocator, home: []const u8, err: *Writer) error{TerminalHungUp}!void {
         const r = retry orelse return;
         const outcome = kept_sign_outs.retry(alloc, home, r.transport, r.notice);
-        if (outcome.revoked != 0 or outcome.failed) {
-            debug_trace.logf("mcp", "MCP kept sign-outs retried revoked={d} failed={}", .{ outcome.revoked, outcome.failed });
+        if (outcome.revoked != 0 or outcome.failed or outcome.dropped != 0) {
+            debug_trace.logf("mcp", "MCP kept sign-outs retried revoked={d} failed={} dropped={d}", .{ outcome.revoked, outcome.failed, outcome.dropped });
         }
+        tellDropped(r.hung_up, outcome.dropped, err) catch {
+            // Nobody heard of the dropped count, so it stays in the store for
+            // the next retry to tell. With none, the store is not looked for.
+            // Only a hang-up ends the verb; a line that failed on a live
+            // terminal leaves it to go on.
+            kept_sign_outs.endDropped(alloc, home, outcome, .not_told);
+            if (hungUp(r.hung_up)) return error.TerminalHungUp;
+            return;
+        };
+        kept_sign_outs.endDropped(alloc, home, outcome, .told);
+    }
+
+    fn hungUp(hung_up: ?HangUpProbe) bool {
+        const probe = hung_up orelse return false;
+        return probe.check(probe.context);
+    }
+
+    /// Tells `err` how many MCP sign-outs fx dropped before it could revoke
+    /// them, and flushes it here, so a line that never reached the terminal
+    /// is known before the count leaves the store. Fails when the terminal hung
+    /// up, or when the line could not be written or flushed. The CLI's `err`
+    /// empties its buffer before it writes, so a failed line is never written
+    /// later, and the stream takes the verb's next line as before. It also
+    /// drops a line without an error once the probe would see the hang-up,
+    /// and the probe never forgets one, so the line reached the terminal only
+    /// when the probe still sees none after the flush. A hang-up just after a
+    /// line that did reach it counts as not told too: the next retry tells it
+    /// again, which is better than never.
+    fn tellDropped(hung_up: ?HangUpProbe, dropped: u32, err: *Writer) error{NotTold}!void {
+        if (hungUp(hung_up)) return error.NotTold;
+        if (dropped == 0) return;
+        const notice: pending_revocation.DroppedNotice = .{ .count = dropped, .provider = "MCP" };
+        err.print("fx: {f}\n", .{notice}) catch |write_err| return notTold(dropped, write_err);
+        err.flush() catch |write_err| return notTold(dropped, write_err);
+        if (hungUp(hung_up)) return notTold(dropped, error.TerminalHungUp);
+    }
+
+    fn notTold(dropped: u32, write_err: anyerror) error{NotTold} {
+        debug_trace.logf("mcp", "dropped MCP kept sign-outs not reported, kept for the next retry count={d} err={s}", .{ dropped, @errorName(write_err) });
+        return error.NotTold;
     }
 };
+
+const TestHangUp = struct {
+    gone: bool,
+
+    fn probe(self: *TestHangUp) HangUpProbe {
+        return .{ .context = self, .check = check };
+    }
+
+    fn check(context: *anyopaque) bool {
+        const self: *TestHangUp = @ptrCast(@alignCast(context));
+        return self.gone;
+    }
+};
+
+/// A stream that takes a line into its buffer and fails when it is flushed,
+/// as the CLI's stderr does on a terminal that closed.
+fn failAtFlush(_: *Writer, _: []const []const u8, _: usize) Writer.Error!usize {
+    return error.WriteFailed;
+}
+
+test "the dropped MCP sign-outs are told and flushed on a working terminal, and kept back when they cannot be" {
+    const line = "fx: 3 earlier MCP sign-outs were dropped before fx could revoke them; they may stay active until they expire.\n";
+    var live: TestHangUp = .{ .gone = false };
+    var buffer: [256]u8 = undefined;
+    var told: Writer = .fixed(&buffer);
+    try KeptSignOutRetry.tellDropped(live.probe(), 3, &told);
+    try testing.expectEqualStrings(line, told.buffered());
+    // Nothing dropped: nothing to tell, and no probe set: no hang-up to see.
+    try KeptSignOutRetry.tellDropped(null, 0, &told);
+    try testing.expectEqualStrings(line, told.buffered());
+
+    // The line fits the buffer, but its flush fails.
+    var held: [256]u8 = undefined;
+    var closed: Writer = .{ .vtable = &.{ .drain = failAtFlush }, .buffer = &held };
+    try testing.expectError(error.NotTold, KeptSignOutRetry.tellDropped(live.probe(), 3, &closed));
+
+    // The terminal hung up: nothing is written, even with nothing dropped.
+    var gone: TestHangUp = .{ .gone = true };
+    var unused_buffer: [256]u8 = undefined;
+    var unused: Writer = .fixed(&unused_buffer);
+    try testing.expectError(error.NotTold, KeptSignOutRetry.tellDropped(gone.probe(), 3, &unused));
+    try testing.expectError(error.NotTold, KeptSignOutRetry.tellDropped(gone.probe(), 0, &unused));
+    try testing.expectEqual(@as(usize, 0), unused.buffered().len);
+}
+
+/// A stream whose terminal hangs up as the line is flushed, after the probe
+/// looked, and that then drops the line without an error, as the CLI's stderr
+/// does once its stdout watch sees the hang-up (`DepsWriter.quiet_after_watch`).
+const HangUpAtFlush = struct {
+    terminal: *TestHangUp,
+    interface: Writer,
+
+    fn drain(w: *Writer, data: []const []const u8, splat: usize) Writer.Error!usize {
+        const self: *HangUpAtFlush = @alignCast(@fieldParentPtr("interface", w));
+        self.terminal.gone = true;
+        w.end = 0;
+        var dropped: usize = 0;
+        for (data[0 .. data.len - 1]) |d| dropped += d.len;
+        return dropped + data[data.len - 1].len * splat;
+    }
+};
+
+test "a dropped MCP sign-outs line that a hang-up drops at its flush is not told, so its count stays" {
+    var terminal: TestHangUp = .{ .gone = false };
+    var buffer: [256]u8 = undefined;
+    var stream: HangUpAtFlush = .{ .terminal = &terminal, .interface = .{ .vtable = &.{ .drain = HangUpAtFlush.drain }, .buffer = &buffer } };
+    try testing.expectError(error.NotTold, KeptSignOutRetry.tellDropped(terminal.probe(), 3, &stream.interface));
+    try testing.expect(terminal.gone);
+}
 
 /// Runs `fx mcp ARGS` or `/mcp ARGS` and returns the exit code: 0 for
 /// success, 1 for a failure, 2 for a usage mistake. `call` has more; see
@@ -431,7 +611,8 @@ pub fn run(c: Context, args: []const []const u8) u8 {
 /// hang-up ends quietly, as the other CLI commands do.
 fn reportFailure(err_writer: *Writer, surface: Surface, err: anyerror) u8 {
     if (err == error.TerminalHungUp) return output_contracts.terminal_hung_up_exit_code;
-    err_writer.print("{s}: {s}\n", .{ surface.prog(), describe(err) }) catch {};
+    // Final error-reporting path; return exit code 1 even if stderr cannot be written.
+    fmt_rt.print(err_writer, "{s}: {s}\n", .{ surface.prog(), describe(err) }) catch {};
     return 1;
 }
 
@@ -456,15 +637,12 @@ fn jsonUsageKind(surface: Surface, verb: ?Verb, args: []const []const u8) ?[]con
 /// dropped as the other commands drop it.
 fn writeJsonUsage(w: *std.Io.Writer, kind: []const u8, prefix: []const u8, message: []const u8) !void {
     const text = if (std.mem.startsWith(u8, message, prefix)) message[prefix.len..] else message;
-    var json: std.json.Stringify = .{ .writer = w };
-    try json.beginObject();
-    try json.objectField("kind");
-    try json.write(kind);
-    try json.objectField("error");
-    try json.write(text);
-    try json.objectField("code");
-    try json.write("InvalidLocalSurfaceArgs");
-    try json.endObject();
+    var j: JsonOut = .{ .w = w };
+    try j.beginObj();
+    try j.str("kind", kind);
+    try j.str("error", text);
+    try j.str("code", "InvalidLocalSurfaceArgs");
+    try j.endObj();
     try w.writeByte('\n');
 }
 
@@ -473,18 +651,25 @@ fn runParsed(c: Context, arena: Allocator, args: []const []const u8) !u8 {
         .command => |command| command,
         .usage => |u| {
             if (jsonUsageKind(c.surface, u.verb, args)) |kind| {
-                try writeJsonUsage(c.out, kind, try arena.print("{s} {s}: ", .{ c.surface.prog(), args[0] }), u.message);
+                try writeJsonUsage(c.out, kind, try fmt_rt.allocPrint(arena, "{s} {s}: ", .{ c.surface.prog(), args[0] }), u.message);
                 return 2;
             }
-            try c.err.print("{s}\n", .{u.message});
+            try fmt_rt.print(c.err, "{s}\n", .{u.message});
             try writeUsage(c.err, c.surface, u.verb);
             return 2;
         },
         .moved => |message| {
-            try c.err.print("{s}\n", .{message});
+            try fmt_rt.print(c.err, "{s}\n", .{message});
             return 2;
         },
     };
+    // Trust comes only from the person, so fx's own agent cannot approve a project server, by name or with --all.
+    // This is the one check for `fx mcp approve`, `/mcp approve`, and the /mcp menu's Approve, and it comes before any
+    // file is read. Rejecting a server only takes trust away, so the agent may.
+    if (c.agent_is_fx and command == .approve) {
+        try fmt_rt.print(c.err, "{s} approve needs a person, so it does not run inside fx's own agent.\n", .{c.surface.prog()});
+        return 1;
+    }
     // Every verb but help and call reads or writes under `~/.fx`; call talks
     // to the running fx over its socket. The shell passes an empty home when
     // `io_mod.homeDir` has none, and a path built from it would land under
@@ -515,6 +700,7 @@ fn runParsed(c: Context, arena: Allocator, args: []const []const u8) !u8 {
 const not_plain_words = "isn't a plain file; replace it with one";
 const link_loop_words = "is a link that loops or passes through too many links; replace it with a plain file";
 const too_large_words = std.fmt.comptimePrint("is over {d} MB, the most fx reads; make it smaller", .{config_file.max_read_bytes / (1024 * 1024)});
+const too_large_after_words = std.fmt.comptimePrint("written back, it would be over {d} MB, the most fx reads; make it smaller by hand first", .{config_file.max_read_bytes / (1024 * 1024)});
 const too_deep_words = std.fmt.comptimePrint("is nested more than {d} levels deep; flatten it by hand first", .{json_depth.max_depth});
 
 /// Why a write to `path` failed; a link says what it points to.
@@ -535,7 +721,7 @@ fn whyNot(arena: Allocator, err: anyerror, path: []const u8) ![]const u8 {
         return "it has another hard link, and fx edits only a plain file; edit it by hand";
     };
     const target = try safe(arena, buffer[0..n]);
-    return try arena.print("it's a link to {s}, and fx edits only a plain file; edit {s} by hand", .{ target, target });
+    return try fmt_rt.allocPrint(arena, "it's a link to {s}, and fx edits only a plain file; edit {s} by hand", .{ target, target });
 }
 
 /// Why an edit isn't made, ending a sentence like "Couldn't add NAME to FILE: ...".
@@ -547,8 +733,9 @@ fn refusalWords(arena: Allocator, refusal: config_file.Refusal) ![]const u8 {
         .entry => |problem| return project_config.entryProblemWords(problem),
         .misspelled => |misspelled| {
             const words = try project_config.misspelledWords(arena, misspelled);
-            return arena.print("{s}, and run the command again", .{words});
+            return fmt_rt.allocPrint(arena, "{s}, and run the command again", .{words});
         },
+        .too_large => return too_large_after_words,
     }
 }
 
@@ -557,6 +744,7 @@ fn refusalToken(refusal: config_file.Refusal) []const u8 {
     return switch (refusal) {
         .entry => |problem| @tagName(problem),
         .misspelled => "misspelled_key",
+        .too_large => "too_large",
     };
 }
 
@@ -594,12 +782,13 @@ fn isProfileConfigError(err: anyerror) bool {
     return std.mem.startsWith(u8, @errorName(err), "McpConfig");
 }
 
-const Paths = struct { profile: []const u8, project: []const u8 };
+const Paths = struct { profile: []const u8, project: []const u8, mods_dir: []const u8 = "" };
 
 fn paths(c: Context, arena: Allocator) !Paths {
     return .{
         .profile = try profile_paths.mcpConfigPath(arena, c.home),
         .project = try std.Io.Dir.path.join(arena, &.{ c.workspace_root, ".mcp.json" }),
+        .mods_dir = try profile_paths.modsDir(arena, c.home),
     };
 }
 
@@ -610,107 +799,143 @@ fn fileLabel(file: config_file.File) []const u8 {
     };
 }
 
-fn sourceFile(status: Status) config_file.File {
-    return if (status.source == .workspace) .project else .profile;
+fn sourceLabel(arena: Allocator, status: Status) Allocator.Error![]const u8 {
+    return switch (status.source) {
+        .workspace => ".mcp.json",
+        .profile, .acp => profile_paths.displayText("~/.fx/mcp.json"),
+        .mod => fmt_rt.allocPrint(arena, "mod {s}", .{try safe(arena, status.mod_name orelse "unknown")}),
+    };
+}
+
+fn sourceToken(status: Status) []const u8 {
+    return switch (status.source) {
+        .workspace => "project",
+        .mod => "mod",
+        .profile, .acp => "profile",
+    };
+}
+
+fn sourceFilePath(arena: Allocator, status: Status, p: Paths) Allocator.Error![]const u8 {
+    return switch (status.source) {
+        .workspace => p.project,
+        .profile, .acp => p.profile,
+        .mod => std.Io.Dir.path.join(arena, &.{ p.mods_dir, status.mod_name orelse "unknown", "mod.json" }),
+    };
 }
 
 fn list(c: Context, arena: Allocator, json: bool) !u8 {
     const host = try c.hosts.get(c.hosts.context, null);
     defer if (host) |h| c.hosts.release(c.hosts.context, h);
+    // A command that names no program shows as the terminal's list shows it. The owner answers the login pick-up
+    // after it, so the statuses read below hold its result.
+    if (host) |h| h.runtime.checkCommands() catch |err| debug_trace.logf("mcp", "MCP commands not checked err={s}", .{@errorName(err)});
     // A login another fx saved since counts before statuses are read.
     if (host) |h| h.runtime.pickUpLogins() catch |err| debug_trace.logf("mcp", "MCP saved logins not checked err={s}", .{@errorName(err)});
-    const statuses = if (host) |h| try h.runtime.statuses(arena) else &.{};
-    if (host) |h| try writeNotes(c, h);
+    const statuses: []Status = if (host) |h| try h.runtime.statuses(arena) else try arena.alloc(Status, 0);
+    if (host) |h| if (h.runtime.shareHome()) |share_home| peekOwner(arena, share_home, statuses, c.surface);
+    if (host) |h| try writeNotes(c, arena, h);
     const p = try paths(c, arena);
     if (json) {
-        try writeListJson(c.out, statuses, p);
+        try writeListJson(c.out, arena, statuses, p);
         return 0;
     }
     if (statuses.len == 0) {
-        try c.out.print("No MCP servers configured. Add one with: {s} add NAME URL\n", .{c.surface.prog()});
+        try fmt_rt.print(c.out, "No MCP servers configured. Add one with: {s} add NAME URL\n", .{c.surface.prog()});
         return 0;
     }
     try writeList(c.out, arena, statuses);
     return 0;
 }
 
-/// The status in words, as `list` and `show` say it. An idle server that holds a saved login says "saved login":
-/// nothing has asked its server to take that login, so it is not "signed in".
-pub fn statusText(arena: Allocator, s: Status) Allocator.Error![]const u8 {
-    return switch (s.state) {
-        .disabled => "disabled",
-        .waiting_for_approval => "waiting for approval",
-        .rejected => "rejected",
-        .unsupported => "not supported",
-        .missing_env => try arena.print("needs ${s}", .{s.missing orelse "a variable"}),
-        .invalid_env => try arena.print("can't use ${s}", .{s.missing orelse "a variable"}),
-        else => if (s.needs_login) "needs login" else switch (s.state) {
-            .ready => if (s.tools_error == null)
-                try arena.print("ready, {d} tool{s}", .{ s.tools, if (s.tools == 1) "" else "s" })
-            else if (s.tools == 0)
-                try arena.print("ready, {s}", .{faultText(s, .tool_list, .whole)})
-            else
-                try arena.print("ready, {d} tool{s}, {s}", .{ s.tools, if (s.tools == 1) "" else "s", faultText(s, .newer_list, .whole) }),
-            .connecting => "connecting",
-            .retrying => "retrying",
-            .failed => "failed",
-            .idle => if (s.signed_in) "saved login" else "not started",
-            else => unreachable,
-        },
+/// How long `list` asks the shared owner what it runs before it shows what
+/// the session knows.
+const owner_peek_ms: u32 = 500;
+
+/// Puts what the shared owner of this build runs over each shared row that
+/// takes it (`takesPeek`), so `list` says what the owner knows. It starts and
+/// registers nothing (`owner_client.peek`); with no owner, or no answer in
+/// time, the rows stay.
+fn peekOwner(arena: Allocator, share_home: []const u8, statuses: []Status, surface: Surface) void {
+    var keys: std.ArrayList(@FieldType(owner_client.Peeked, "key")) = .empty;
+    for (statuses) |s| if (s.share_key) |key| if (takesPeek(surface, s)) keys.append(arena, key) catch return;
+    if (keys.items.len == 0) return;
+    const answers = owner_client.peek(io_mod.getIo(), arena, share_home, keys.items, owner_peek_ms) catch |err| {
+        debug_trace.logf("mcp", "MCP owner not asked what it runs reason={s}", .{@errorName(err)});
+        return;
     };
+    putPeeked(statuses, answers, surface);
 }
 
-/// The status as the `/mcp` menu and its completions say it: how a server runs. A saved login is no part of that,
-/// so an idle server says "not started" whether or not it holds one. `statusText` is what `list` and `show` say.
-pub fn runStatusText(arena: Allocator, s: Status) Allocator.Error![]const u8 {
-    var running = s;
-    running.signed_in = false;
-    return statusText(arena, running);
+/// Whether a shared row shows the owner's answer. `fx mcp list` runs in a
+/// process that knows only what the owner says, so each row does. A
+/// session's `/mcp list` keeps a row it knows: its tool count is the list fx
+/// checked itself, which can leave out tools the owner's engine kept, as
+/// `/mcp` shows it. Only a row the session knows nothing of yet takes the
+/// owner's.
+fn takesPeek(surface: Surface, s: Status) bool {
+    return surface == .cli or (s.state == .idle and !s.tools_known);
 }
 
-/// What a refused tool list is called, by the kind of answer, behind `subject`: "refused", or, for a status that says
-/// the server can't answer now (`mcp.tools.temporary_statuses`), "unavailable (HTTP n)", or in fewer words
-/// "unavailable (n)" and "unavailable". The words of every place that says a list's refusal come from here, spelled
-/// out at compile time.
-fn faultText(s: Status, comptime subject: enum { none, tool_list, newer_list }, comptime form: enum { whole, number, bare }) []const u8 {
-    const lead = switch (subject) {
-        .none => "",
-        .tool_list => "tool list ",
-        .newer_list => "newer list ",
+/// Each row the owner holds that takes its answer (`takesPeek`) takes the
+/// owner's phase and tool count.
+fn putPeeked(statuses: []Status, answers: []const owner_client.Peeked, surface: Surface) void {
+    for (answers) |answer| {
+        if (!answer.held) continue;
+        for (statuses) |*s| {
+            if (!takesPeek(surface, s.*)) continue;
+            const key = s.share_key orelse continue;
+            if (!std.mem.eql(u8, &key, &answer.key)) continue;
+            s.state = runtime_mod.State.ofPhase(answer.phase);
+            s.tools = answer.tools;
+            s.tools_known = answer.tools_known;
+        }
+    }
+}
+
+test "list shows the owner's phase and tools for each row it holds, and leaves the others" {
+    const held: @FieldType(owner_client.Peeked, "key") = @splat('a');
+    const free: @FieldType(owner_client.Peeked, "key") = @splat('b');
+    var statuses = [_]Status{
+        .{ .name = "ready-there", .source = .profile, .transport = .stdio, .state = .idle, .share_key = held },
+        .{ .name = "not-held", .source = .profile, .transport = .stdio, .state = .idle, .share_key = free },
+        .{ .name = "local", .source = .profile, .transport = .stdio, .state = .ready, .tools = 4, .tools_known = true },
     };
-    if (s.tools_unavailable == 0) return lead ++ "refused";
-    inline for (mcp.tools.temporary_statuses) |status| {
-        if (s.tools_unavailable == status) return lead ++ switch (form) {
-            .whole => std.fmt.comptimePrint("unavailable (HTTP {d})", .{status}),
-            .number => std.fmt.comptimePrint("unavailable ({d})", .{status}),
-            .bare => "unavailable",
-        };
-    }
-    return lead ++ "unavailable";
+    putPeeked(&statuses, &.{
+        .{ .id = 1, .key = held, .held = true, .phase = .ready, .tools = 3, .tools_known = true },
+        .{ .id = 1, .key = free, .held = false },
+    }, .cli);
+    try std.testing.expectEqual(runtime_mod.State.ready, statuses[0].state);
+    try std.testing.expectEqual(@as(usize, 3), statuses[0].tools);
+    try std.testing.expect(statuses[0].tools_known);
+    try std.testing.expectEqual(runtime_mod.State.idle, statuses[1].state);
+    try std.testing.expect(!statuses[1].tools_known);
+    try std.testing.expectEqual(runtime_mod.State.ready, statuses[2].state);
+    try std.testing.expectEqual(@as(usize, 4), statuses[2].tools);
 }
 
-/// The status of a refused-list row for a place `width` columns wide: all of it, else the longest of the same facts
-/// in fewer words that fits (`tool list refused`, `list refused`, `refused`; `unavailable (HTTP 503)`, `unavailable`),
-/// so a cut never takes the word that says it. The shortest is returned when none fits.
-pub fn statusThatFits(arena: Allocator, s: Status, width: usize) Allocator.Error![]const u8 {
-    const whole = try runStatusText(arena, s);
-    if (s.tools_error == null or whole.len <= width) return whole;
-    var forms: [4][]const u8 = undefined;
-    var n: usize = 0;
-    forms[n] = if (s.tools == 0) faultText(s, .tool_list, .whole) else faultText(s, .newer_list, .whole);
-    n += 1;
-    if (s.tools_unavailable == 0) {
-        forms[n] = "list refused";
-        forms[n + 1] = "refused";
-        n += 2;
-    } else {
-        forms[n] = faultText(s, .none, .whole);
-        forms[n + 1] = faultText(s, .none, .number);
-        forms[n + 2] = faultText(s, .none, .bare);
-        n += 3;
-    }
-    for (forms[0..n]) |form| if (form.len <= width) return form;
-    return forms[n - 1];
+test "a session's /mcp list keeps the tool count it checked itself, and takes the owner's only for a row it knows nothing of" {
+    const checked: @FieldType(owner_client.Peeked, "key") = @splat('a');
+    const unknown: @FieldType(owner_client.Peeked, "key") = @splat('b');
+    const answers = [_]owner_client.Peeked{
+        .{ .id = 1, .key = checked, .held = true, .phase = .ready, .tools = 3, .tools_known = true },
+        .{ .id = 1, .key = unknown, .held = true, .phase = .ready, .tools = 5, .tools_known = true },
+    };
+    // fx's own check left one of the owner's 3 tools out of this session's list.
+    const rows = [_]Status{
+        .{ .name = "checked", .source = .profile, .transport = .stdio, .state = .ready, .tools = 2, .tools_known = true, .share_key = checked },
+        .{ .name = "unknown", .source = .profile, .transport = .stdio, .state = .idle, .share_key = unknown },
+    };
+    var in_session = rows;
+    putPeeked(&in_session, &answers, .shell);
+    try std.testing.expectEqual(@as(usize, 2), in_session[0].tools);
+    try std.testing.expectEqual(runtime_mod.State.ready, in_session[1].state);
+    try std.testing.expectEqual(@as(usize, 5), in_session[1].tools);
+    try std.testing.expect(in_session[1].tools_known);
+
+    var in_terminal = rows;
+    putPeeked(&in_terminal, &answers, .cli);
+    try std.testing.expectEqual(@as(usize, 3), in_terminal[0].tools);
+    try std.testing.expectEqual(@as(usize, 5), in_terminal[1].tools);
 }
 
 /// Why fx left tools out of a server's list, in words: the one reason they share, or that there is more than one.
@@ -724,7 +949,7 @@ fn droppedWhy(d: @FieldType(Status, "dropped")) []const u8 {
 pub fn droppedText(arena: Allocator, s: Status) Allocator.Error!?[]const u8 {
     const n = s.dropped.total();
     if (n == 0) return null;
-    return try arena.print("{d} tool{s}: {s}", .{ n, if (n == 1) "" else "s", droppedWhy(s.dropped) });
+    return try fmt_rt.allocPrint(arena, "{d} tool{s}: {s}", .{ n, if (n == 1) "" else "s", droppedWhy(s.dropped) });
 }
 
 /// The line `show` adds after the status when fx refused the server's tool list: the fixed reason, and, when
@@ -732,28 +957,8 @@ pub fn droppedText(arena: Allocator, s: Status) Allocator.Error!?[]const u8 {
 fn writeListRefusal(w: *Writer, s: Status) !void {
     const why = s.tools_error orelse return;
     const kind = if (s.tools_unavailable == 0) "refused" else "unavailable";
-    if (s.tools == 0) return w.print("  tool list  {s}: {s}\n", .{ kind, why });
-    try w.print("  tool list  newer list {s}: {s}. fx still uses the older list of {d} tool{s}.\n", .{ kind, why, s.tools, if (s.tools == 1) "" else "s" });
-}
-
-/// The `status` word of `list --json` and `show --json`, which `fx doctor` reads from each check child (`src/core/cli/doctor_probes.zig`).
-pub fn statusToken(s: Status) []const u8 {
-    return switch (s.state) {
-        .disabled => "disabled",
-        .waiting_for_approval => "waiting_for_approval",
-        .rejected => "rejected",
-        .unsupported => "not_supported",
-        .missing_env => "missing_env",
-        .invalid_env => "invalid_env",
-        else => if (s.needs_login) "needs_login" else switch (s.state) {
-            .ready => "ready",
-            .connecting => "connecting",
-            .retrying => "retrying",
-            .failed => "failed",
-            .idle => if (s.signed_in) "saved_login" else "not_started",
-            else => unreachable,
-        },
-    };
+    if (s.tools == 0) return fmt_rt.print(w, "  tool list  {s}: {s}\n", .{ kind, why });
+    try fmt_rt.print(w, "  tool list  newer list {s}: {s}. fx still uses the older list of {d} tool{s}.\n", .{ kind, why, s.tools, if (s.tools == 1) "" else "s" });
 }
 
 fn writeList(w: *Writer, arena: Allocator, statuses: []const Status) !void {
@@ -761,7 +966,7 @@ fn writeList(w: *Writer, arena: Allocator, statuses: []const Status) !void {
     const rows = try arena.alloc([4][]const u8, statuses.len);
     var widths: [3]usize = .{ headers[0].len, headers[1].len, headers[2].len };
     for (statuses, rows) |s, *row| {
-        row.* = .{ try safe(arena, s.name), fileLabel(sourceFile(s)), @tagName(s.transport), try statusText(arena, s) };
+        row.* = .{ try safe(arena, s.name), try sourceLabel(arena, s), @tagName(s.transport), try status_words.row(arena, s) };
         for (0..3) |k| widths[k] = @max(widths[k], text_utils.terminalSafeVisibleWidth(row[k]));
     }
     try writeRow(w, headers, widths);
@@ -773,63 +978,48 @@ fn writeRow(w: *Writer, row: [4][]const u8, widths: [3]usize) !void {
         try w.writeAll(row[k]);
         try w.splatByteAll(' ', widths[k] - text_utils.terminalSafeVisibleWidth(row[k]) + 2);
     }
-    try w.print("{s}\n", .{row[3]});
+    try fmt_rt.print(w, "{s}\n", .{row[3]});
 }
 
-fn writeListJson(w: *Writer, statuses: []const Status, p: Paths) !void {
-    var jw: std.json.Stringify = .{ .writer = w };
-    try jw.beginObject();
-    try jw.objectField("servers");
-    try jw.beginArray();
-    for (statuses) |s| {
-        try jw.beginObject();
-        try writeStatusFields(&jw, s, p);
-        try jw.objectField("tools");
-        try jw.write(if (s.state == .ready) @as(?usize, s.tools) else null);
-        try jw.endObject();
+fn writeListJson(w: *Writer, arena: Allocator, statuses: []const Status, p: Paths) !void {
+    var j: JsonOut = .{ .w = w };
+    try w.writeAll("{\"servers\":[");
+    for (statuses, 0..) |s, i| {
+        if (i > 0) try w.writeByte(',');
+        try j.beginObj();
+        try writeStatusFields(&j, arena, s, p);
+        try j.optUint("tools", status_words.toolCount(s));
+        try j.endObj();
     }
-    try jw.endArray();
-    try jw.endObject();
-    try w.writeByte('\n');
+    try w.writeAll("]}\n");
 }
 
-fn writeStatusFields(jw: *std.json.Stringify, s: Status, p: Paths) !void {
-    const file = sourceFile(s);
-    try jw.objectField("name");
-    try jw.write(s.name);
-    try jw.objectField("source");
-    try jw.write(@tagName(file));
-    try jw.objectField("file");
-    try jw.write(if (file == .project) p.project else p.profile);
-    try jw.objectField("transport");
-    try jw.write(@tagName(s.transport));
-    try jw.objectField("status");
-    try jw.write(statusToken(s));
-    try jw.objectField("error");
-    try jw.write(s.last_error);
-    try jw.objectField("tools_error");
-    try jw.write(s.tools_error);
+noinline fn writeStatusFields(j: *JsonOut, arena: Allocator, s: Status, p: Paths) !void {
+    try j.str("name", s.name);
+    try j.str("source", sourceToken(s));
+    if (s.source == .mod) try j.optStr("mod", s.mod_name);
+    try j.str("file", try sourceFilePath(arena, s, p));
+    try j.str("transport", @tagName(s.transport));
+    try j.str("status", status_words.token(s));
+    try j.optStr("login", status_words.login(s));
+    try j.optStr("error", s.last_error);
+    try j.optStr("tools_error", s.tools_error);
     // Null when fx kept every tool of the list; else how many it left out and the one reason they share, or that
     // there is more than one.
-    try jw.objectField("tools_left_out");
+    try j.key("tools_left_out");
     if (s.dropped.total() == 0) {
-        try jw.write(null);
+        try j.w.writeAll("null");
     } else {
-        try jw.beginObject();
-        try jw.objectField("count");
-        try jw.write(s.dropped.total());
-        try jw.objectField("reason");
-        try jw.write(droppedWhy(s.dropped));
-        try jw.endObject();
+        try j.beginObj();
+        try j.optUint("count", s.dropped.total());
+        try j.str("reason", droppedWhy(s.dropped));
+        try j.endObj();
     }
 }
 
 /// What loading the config skipped, so a server never vanishes without a reason.
-fn writeNotes(c: Context, host: *Host) !void {
-    // A reload on the UI thread may replace them meanwhile.
-    host.notes_mutex.lockUncancelable(host.runtime.io);
-    defer host.notes_mutex.unlock(host.runtime.io);
-    for (host.notes) |note| try c.err.print("note: {s}\n", .{note});
+fn writeNotes(c: Context, arena: Allocator, host: *Host) !void {
+    for (try host.notesCopy(arena)) |note| try fmt_rt.print(c.err, "note: {s}\n", .{note});
 }
 
 fn safe(arena: Allocator, raw: []const u8) Allocator.Error![]const u8 {
@@ -841,9 +1031,10 @@ fn safeLong(arena: Allocator, raw: []const u8) Allocator.Error![]const u8 {
     return (try text_utils.encodeTerminalSafeInline(arena, raw, login_words.max_failure_bytes)).bytes;
 }
 
-/// A sign-in address is only useful whole, so it isn't shortened.
+/// A sign-in address is only useful whole, so it is cut only past the limit
+/// that every drawn sign-in address has.
 fn safeUrl(arena: Allocator, raw: []const u8) Allocator.Error![]const u8 {
-    return (try text_utils.encodeTerminalSafeInline(arena, raw, 16 * 1024)).bytes;
+    return (try text_utils.encodeTerminalSafeInline(arena, raw, menu.max_sign_in_text_bytes)).bytes;
 }
 
 fn findStatus(statuses: []const Status, name: []const u8) ?Status {
@@ -854,7 +1045,7 @@ fn findStatus(statuses: []const Status, name: []const u8) ?Status {
 fn show(c: Context, arena: Allocator, name: []const u8, json: bool) !u8 {
     const host = (try c.hosts.get(c.hosts.context, null)) orelse return missing(c, arena, name);
     defer c.hosts.release(c.hosts.context, host);
-    try writeNotes(c, host);
+    try writeNotes(c, arena, host);
     const server = findServer(host, name) orelse return missing(c, arena, name);
     const tools: []runtime_mod.Tool = switch (host.runtime.tools(arena, name, c.cancel) catch |err| switch (err) {
         error.Held => runtime_mod.ToolsResult{ .tools = &.{} },
@@ -868,44 +1059,38 @@ fn show(c: Context, arena: Allocator, name: []const u8, json: bool) !u8 {
     const status = findStatus(try host.runtime.statuses(arena), name) orelse return missing(c, arena, name);
     const p = try paths(c, arena);
     if (json) {
-        var jw: std.json.Stringify = .{ .writer = c.out };
-        try jw.beginObject();
-        try writeStatusFields(&jw, status, p);
-        try jw.objectField("version");
-        try jw.write(status.version);
-        try jw.objectField("url");
-        try jw.write(server.url);
-        try jw.objectField("command");
-        try jw.write(server.command);
-        try jw.objectField("tools");
-        try jw.beginArray();
-        for (tools) |t| {
-            try jw.beginObject();
-            try jw.objectField("name");
-            try jw.write(t.name);
-            try jw.objectField("description");
-            try jw.write(try toolDescription(arena, t.raw));
-            try jw.endObject();
+        var j: JsonOut = .{ .w = c.out };
+        try j.beginObj();
+        try writeStatusFields(&j, arena, status, p);
+        try j.optStr("version", status.version);
+        try j.optStr("url", server.url);
+        try j.optStr("command", server.command);
+        try j.key("tools");
+        try c.out.writeByte('[');
+        for (tools, 0..) |t, i| {
+            if (i > 0) try c.out.writeByte(',');
+            try j.beginObj();
+            try j.str("name", t.name);
+            try j.optStr("description", try toolDescription(arena, t.raw));
+            try j.endObj();
         }
-        try jw.endArray();
-        try jw.endObject();
-        try c.out.writeByte('\n');
+        try c.out.writeAll("]}\n");
     } else {
         const w = c.out;
-        try w.print("{s}\n", .{try safe(arena, name)});
-        try w.print("  status     {s}\n", .{try statusText(arena, status)});
+        try fmt_rt.print(w, "{s}\n", .{try safe(arena, name)});
+        try fmt_rt.print(w, "  status     {s}\n", .{try status_words.row(arena, status)});
         try writeListRefusal(w, status);
-        if (try droppedText(arena, status)) |left_out| try w.print("  left out   {s}\n", .{left_out});
-        if (status.version) |v| try w.print("  version    {s}\n", .{try safe(arena, v)});
-        try w.print("  transport  {s}\n", .{@tagName(status.transport)});
-        if (server.url) |u| try w.print("  url        {s}\n", .{try safe(arena, u)});
-        if (server.command) |cmd| try w.print("  command    {s}\n", .{try safe(arena, cmd)});
-        try w.print("  source     {s}\n", .{fileLabel(sourceFile(status))});
-        if (status.last_error) |e| try w.print("  error      {s}\n", .{try safe(arena, e)});
-        if (status.needs_login) try w.print("  next       {s} login {s}\n", .{ c.surface.prog(), try safe(arena, name) });
-        if (status.state == .waiting_for_approval) try w.print("  next       {s} approve {s}\n", .{ c.surface.prog(), try safe(arena, name) });
+        if (try droppedText(arena, status)) |left_out| try fmt_rt.print(w, "  left out   {s}\n", .{left_out});
+        if (status.version) |v| try fmt_rt.print(w, "  version    {s}\n", .{try safe(arena, v)});
+        try fmt_rt.print(w, "  transport  {s}\n", .{@tagName(status.transport)});
+        if (server.url) |u| try fmt_rt.print(w, "  url        {s}\n", .{try safe(arena, u)});
+        if (server.command) |cmd| try fmt_rt.print(w, "  command    {s}\n", .{try safe(arena, cmd)});
+        try fmt_rt.print(w, "  source     {s}\n", .{try sourceLabel(arena, status)});
+        if (status.last_error) |e| try fmt_rt.print(w, "  error      {s}\n", .{try safe(arena, e)});
+        if (status.needs_login) try fmt_rt.print(w, "  next       {s} login {s}\n", .{ c.surface.prog(), try safe(arena, name) });
+        if (status.state == .waiting_for_approval) try fmt_rt.print(w, "  next       {s} approve {s}\n", .{ c.surface.prog(), try safe(arena, name) });
         if (tools.len > 0) {
-            try w.print("  tools      {d}\n", .{tools.len});
+            try fmt_rt.print(w, "  tools      {d}\n", .{tools.len});
             var width: usize = 0;
             const names = try arena.alloc([]const u8, tools.len);
             for (tools, names) |t, *n| {
@@ -913,14 +1098,14 @@ fn show(c: Context, arena: Allocator, name: []const u8, json: bool) !u8 {
                 width = @max(width, text_utils.terminalSafeVisibleWidth(n.*));
             }
             for (tools, names) |t, n| {
-                try w.print("    {s}", .{n});
+                try fmt_rt.print(w, "    {s}", .{n});
                 const d = try toolDescription(arena, t.raw) orelse "";
                 if (d.len == 0) {
                     try w.writeByte('\n');
                     continue;
                 }
                 try w.splatByteAll(' ', width - text_utils.terminalSafeVisibleWidth(n) + 2);
-                try w.print("{s}\n", .{try safe(arena, d)});
+                try fmt_rt.print(w, "{s}\n", .{try safe(arena, d)});
             }
         }
     }
@@ -928,7 +1113,7 @@ fn show(c: Context, arena: Allocator, name: []const u8, json: bool) !u8 {
 }
 
 fn missing(c: Context, arena: Allocator, name: []const u8) !u8 {
-    try c.err.print("No MCP server named {s}. {s} list shows them.\n", .{ try safe(arena, name), c.surface.prog() });
+    try fmt_rt.print(c.err, "No MCP server named {s}. {s} list shows them.\n", .{ try safe(arena, name), c.surface.prog() });
     return 1;
 }
 
@@ -939,11 +1124,14 @@ fn findServer(host: *Host, name: []const u8) ?@import("config.zig").Server {
 
 /// A tool's description, first line only.
 pub fn toolDescription(arena: Allocator, raw: []const u8) !?[]const u8 {
-    const value = std.json.parseFromSliceLeaky(std.json.Value, arena, raw, .{}) catch return null;
+    const value = std.json.parseFromSliceLeaky(std.json.Value, arena, raw, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => return null,
+    };
     if (value != .object) return null;
     const d = value.object.get("description") orelse return null;
     if (d != .string) return null;
-    const line = std.mem.trim(u8, d.string[0 .. std.mem.findScalar(u8, d.string, '\n') orelse d.string.len], " \t\r");
+    const line = std.mem.trim(u8, d.string[0 .. std.mem.findScalar(u8, d.string, '\n') orelse d.string.len], &std.ascii.whitespace);
     return line;
 }
 
@@ -951,22 +1139,22 @@ fn add(c: Context, arena: Allocator, name: []const u8, file: config_file.File, e
     const p = try paths(c, arena);
     const path = if (file == .project) p.project else p.profile;
     const updated = config_file.update(c.gpa, p.profile, file, path, .{ .add = .{ .name = name, .entry = entry } }) catch |err| {
-        try c.err.print("Couldn't add {s} to {s}: {s}.\n", .{ name, fileLabel(file), try whyNot(arena, err, path) });
+        try fmt_rt.print(c.err, "Couldn't add {s} to {s}: {s}.\n", .{ name, fileLabel(file), try whyNot(arena, err, path) });
         return 1;
     };
     switch (updated) {
         .refused => |refusal| {
             debug_trace.logf("mcp", "MCP add refused server={s} file={s} why={s}", .{ name, @tagName(file), refusalToken(refusal) });
-            try c.err.print("Couldn't add {s} to {s}: {s}.\n", .{ name, fileLabel(file), try refusalWords(arena, refusal) });
+            try fmt_rt.print(c.err, "Couldn't add {s} to {s}: {s}.\n", .{ name, fileLabel(file), try refusalWords(arena, refusal) });
             return 1;
         },
         .added, .removed, .missing => {},
     }
     c.hosts.changed(c.hosts.context);
-    try c.out.print("Added {s} to {s}.\n", .{ name, fileLabel(file) });
+    try fmt_rt.print(c.out, "Added {s} to {s}.\n", .{ name, fileLabel(file) });
     const other: config_file.File = if (file == .project) .profile else .project;
     if (try defines(c, arena, other, if (other == .project) p.project else p.profile, name)) {
-        try c.out.print("{s} is also in {s}; the one in {s}/mcp.json is used.\n", .{ name, fileLabel(other), profile_paths.displayRoot() });
+        try fmt_rt.print(c.out, "{s} is also in {s}; the one in {s}/mcp.json is used.\n", .{ name, fileLabel(other), profile_paths.displayRoot() });
     }
     // A project server waits for approval before it can ask for a login.
     if (login_after and file == .profile and entry == .http) {
@@ -976,7 +1164,9 @@ fn add(c: Context, arena: Allocator, name: []const u8, file: config_file.File, e
         }
         signInAfterAdd(c, arena, name) catch |err| {
             debug_trace.logf("mcp", "MCP sign-in after add failed server={s} err={s}", .{ name, @errorName(err) });
-            try c.err.print("Couldn't check whether {s} needs a login: {s}. {s} login {s} signs in.\n", .{ name, describe(err), c.surface.prog(), name });
+            // A hung-up terminal ends the command quietly, as it does for `login`.
+            if (err == error.TerminalHungUp) return err;
+            try fmt_rt.print(c.err, "Couldn't check whether {s} needs a login: {s}. {s} login {s} signs in.\n", .{ name, describe(err), c.surface.prog(), name });
         };
     }
     return 0;
@@ -1002,13 +1192,16 @@ fn signInAfterAdd(c: Context, arena: Allocator, name: []const u8) !void {
     };
     if (listed != .needs_login) return;
     if (!canOpenBrowser()) {
-        try c.out.print("{s} needs a login. Sign in with: {s} login {s}\n", .{ name, c.surface.prog(), name });
+        try fmt_rt.print(c.out, "{s} needs a login. Sign in with: {s} login {s}\n", .{ name, c.surface.prog(), name });
         return;
     }
-    try c.out.print("{s} needs a login.\n", .{name});
+    // A hung-up terminal ends the add before the sign-in message, with no browser (`tests/tla/drivers/cli_hangup/cli_hangup.test.ts` "fx mcp add of a server that needs a login, with stdin on a hung-up pty, ends quietly, keeps the server, and opens no browser").
+    if (c.surface == .cli) try login_flow.failIfTerminalHungUp(std.posix.STDIN_FILENO, std.posix.STDOUT_FILENO);
+    try KeptSignOutRetry.run(c.kept_sign_outs, c.gpa, c.home, c.err);
+    try fmt_rt.print(c.out, "{s} needs a login.\n", .{name});
     try c.out.flush();
     const code = (try beginLogin(c, arena, host, server, name, true)) orelse try waitForLogin(c, arena, host, &waiter, true);
-    if (code != 0) try c.err.print("{s} is added. Sign in later with: {s} login {s}\n", .{ name, c.surface.prog(), name });
+    if (code != 0) try fmt_rt.print(c.err, "{s} is added. Sign in later with: {s} login {s}\n", .{ name, c.surface.prog(), name });
 }
 
 fn defines(c: Context, arena: Allocator, file: config_file.File, path: []const u8, name: []const u8) !bool {
@@ -1022,7 +1215,7 @@ fn defines(c: Context, arena: Allocator, file: config_file.File, path: []const u
 /// the refusal's, which `add` and an edit of that profile give. Null when no such key holds the name.
 fn misspelledKeyHint(arena: Allocator, text: []const u8, name: []const u8) !?[]const u8 {
     const key = (try project_config.misspelledKeyHolding(arena, text, name)) orelse return null;
-    return try arena.print("{s} is in {s}, but {s}.", .{ try safe(arena, name), fileLabel(.profile), try refusalWords(arena, .{ .misspelled = key }) });
+    return try fmt_rt.allocPrint(arena, "{s} is in {s}, but {s}.", .{ try safe(arena, name), fileLabel(.profile), try refusalWords(arena, .{ .misspelled = key }) });
 }
 
 fn remove(c: Context, arena: Allocator, name: []const u8, only: ?config_file.File) !u8 {
@@ -1030,16 +1223,16 @@ fn remove(c: Context, arena: Allocator, name: []const u8, only: ?config_file.Fil
     const in_profile = (only == null or only == .profile) and try defines(c, arena, .profile, p.profile, name);
     const in_project = (only == null or only == .project) and try defines(c, arena, .project, p.project, name);
     if (in_profile and in_project) {
-        try c.err.print("{s} is in both {s}/mcp.json and .mcp.json. Add --global or --project.\n", .{ try safe(arena, name), profile_paths.displayRoot() });
+        try fmt_rt.print(c.err, "{s} is in both {s}/mcp.json and .mcp.json. Add --global or --project.\n", .{ try safe(arena, name), profile_paths.displayRoot() });
         return 2;
     }
     if (!in_profile and !in_project) {
         const where = if (only) |f| fileLabel(f) else profile_paths.displayText("~/.fx/mcp.json or .mcp.json");
-        try c.err.print("No MCP server named {s} in {s}.\n", .{ try safe(arena, name), where });
+        try fmt_rt.print(c.err, "No MCP server named {s} in {s}.\n", .{ try safe(arena, name), where });
         // The profile may list the name under a servers key that fx doesn't read: say so, and write nothing.
         if (only == null or only == .profile) {
             if (try config_file.read(arena, p.profile)) |text| {
-                if (try misspelledKeyHint(arena, text, name)) |hint| try c.err.print("{s}\n", .{hint});
+                if (try misspelledKeyHint(arena, text, name)) |hint| try fmt_rt.print(c.err, "{s}\n", .{hint});
             }
         }
         return 1;
@@ -1047,14 +1240,14 @@ fn remove(c: Context, arena: Allocator, name: []const u8, only: ?config_file.Fil
     const file: config_file.File = if (in_profile) .profile else .project;
     const path = if (file == .project) p.project else p.profile;
     const updated = config_file.update(c.gpa, p.profile, file, path, .{ .remove = name }) catch |err| {
-        try c.err.print("Couldn't remove {s} from {s}: {s}.\n", .{ try safe(arena, name), fileLabel(file), try whyNot(arena, err, path) });
+        try fmt_rt.print(c.err, "Couldn't remove {s} from {s}: {s}.\n", .{ try safe(arena, name), fileLabel(file), try whyNot(arena, err, path) });
         return 1;
     };
     const url = switch (updated) {
         .removed => |u| u,
         .refused => |refusal| {
             debug_trace.logf("mcp", "MCP remove refused server={s} file={s} why={s}", .{ try safe(arena, name), @tagName(file), refusalToken(refusal) });
-            try c.err.print("Couldn't remove {s} from {s}: {s}.\n", .{ try safe(arena, name), fileLabel(file), try refusalWords(arena, refusal) });
+            try fmt_rt.print(c.err, "Couldn't remove {s} from {s}: {s}.\n", .{ try safe(arena, name), fileLabel(file), try refusalWords(arena, refusal) });
             return 1;
         },
         .added, .missing => null,
@@ -1079,14 +1272,14 @@ fn remove(c: Context, arena: Allocator, name: []const u8, only: ?config_file.Fil
     // The server is gone from the config, but every fx that adds it back
     // would sign in with the login still saved.
     if (kept) |k| {
-        var buffer: [320]u8 = undefined;
+        var buffer: [credentials.refusal_text_bytes]u8 = undefined;
         const shown = try safe(arena, name);
-        try c.err.print("Removed {s} from {s}, but couldn't delete its saved login: {s}. Once that's fixed, add it back and run {s} logout {s} to delete it.\n", .{
+        try fmt_rt.print(c.err, "Removed {s} from {s}, but couldn't delete its saved login: {s}. Once that's fixed, add it back and run {s} logout {s} to delete it.\n", .{
             shown, fileLabel(file), k.store.writeFailure(&buffer, k.err), c.surface.prog(), shown,
         });
         return 1;
     }
-    try c.out.print("Removed {s} from {s}{s}.\n", .{ name, fileLabel(file), if (forgot) ", and deleted its login" else "" });
+    try fmt_rt.print(c.out, "Removed {s} from {s}{s}.\n", .{ name, fileLabel(file), if (forgot) ", and deleted its login" else "" });
     return 0;
 }
 
@@ -1101,13 +1294,13 @@ fn trust(c: Context, arena: Allocator, action: project_config.ProjectMcpAction) 
         switch (action) {
             .approve, .reject => |name| if (std.mem.eql(u8, s.name, name)) try targets.append(arena, s),
             .approve_all => if (s.held != .rejected) try targets.append(arena, s),
-            .reset => {},
+            .revoke_all, .reset => {},
         }
     }
     if (targets.items.len == 0) {
         switch (action) {
-            .approve, .reject => |name| try c.err.print("No project server named {s} in .mcp.json.\n", .{try safe(arena, name)}),
-            else => try c.err.print("No project servers are waiting for approval.\n", .{}),
+            .approve, .reject => |name| try fmt_rt.print(c.err, "No project server named {s} in .mcp.json.\n", .{try safe(arena, name)}),
+            else => try fmt_rt.print(c.err, "No project servers are waiting for approval.\n", .{}),
         }
         return 1;
     }
@@ -1119,7 +1312,7 @@ fn trust(c: Context, arena: Allocator, action: project_config.ProjectMcpAction) 
         defer attempt.deinit(arena);
         switch (attempt) {
             .failure => |f| {
-                try c.err.print("Couldn't save that choice: {s}.\n", .{describe(f.err)});
+                try fmt_rt.print(c.err, "Couldn't save that choice: {s}.\n", .{describe(f.err)});
                 return 1;
             },
             .outcome => {},
@@ -1131,9 +1324,9 @@ fn trust(c: Context, arena: Allocator, action: project_config.ProjectMcpAction) 
         const target = s.command orelse s.url orelse "";
         const how = if (s.command != null) "runs" else "connects to";
         if (action == .reject) {
-            try c.out.print("{s} {s}. fx won't start it in this project.\n", .{ verb, try safe(arena, s.name) });
+            try fmt_rt.print(c.out, "{s} {s}. fx won't start it in this project.\n", .{ verb, try safe(arena, s.name) });
         } else {
-            try c.out.print("{s} {s}, which {s}: {s}\n", .{ verb, try safe(arena, s.name), how, try safe(arena, target) });
+            try fmt_rt.print(c.out, "{s} {s}, which {s}: {s}\n", .{ verb, try safe(arena, s.name), how, try safe(arena, target) });
         }
     }
     return 0;
@@ -1142,16 +1335,21 @@ fn trust(c: Context, arena: Allocator, action: project_config.ProjectMcpAction) 
 /// A sign-in or sign-out that changed nothing, since the saved sign-ins can't
 /// be read.
 fn unreadableLogins(c: Context, arena: Allocator, doing: []const u8, name: []const u8) !u8 {
-    try c.err.print("Can't {s} {s}: fx can't read the saved MCP sign-ins in {s}. A newer fx saved them, or they're damaged; fix or delete them, then try again.\n", .{
-        doing, try safe(arena, name), credentials.Store.detect(arena, c.home).place(),
+    var buffer: [credentials.refusal_text_bytes]u8 = undefined;
+    if (credentials.Store.detect(arena, c.home).refusalText(&buffer)) |why| {
+        try fmt_rt.print(c.err, "Can't {s} {s}: {s}\n", .{ doing, try safe(arena, name), why });
+        return 1;
+    }
+    try fmt_rt.print(c.err, "Can't {s} {s}: fx can't read the saved MCP sign-ins in {s}. A newer fx saved them, or they're damaged; fix or delete them, then try again.\n", .{
+        doing, try safe(arena, name), credentials.Store.detect(arena, c.home).place(&buffer),
     });
     return 1;
 }
 
 /// A sign-out that changed nothing, since the saved sign-ins couldn't be changed.
 fn notSignedOut(c: Context, arena: Allocator, name: []const u8, store: credentials.Store, err: anyerror) !u8 {
-    var buffer: [320]u8 = undefined;
-    try c.err.print("Couldn't sign out of {s}: {s}. Try again once that's fixed.\n", .{ try safe(arena, name), store.writeFailure(&buffer, err) });
+    var buffer: [credentials.refusal_text_bytes]u8 = undefined;
+    try fmt_rt.print(c.err, "Couldn't sign out of {s}: {s}. Try again once that's fixed.\n", .{ try safe(arena, name), store.writeFailure(&buffer, err) });
     return 1;
 }
 
@@ -1160,7 +1358,7 @@ fn logout(c: Context, arena: Allocator, name: []const u8) !u8 {
     defer c.hosts.release(c.hosts.context, host);
     const server = findServer(host, name) orelse return missing(c, arena, name);
     if (server.transport == .stdio) {
-        try c.err.print("{s} runs a command, so it has no login.\n", .{try safe(arena, name)});
+        try fmt_rt.print(c.err, "{s} runs a command, so it has no login.\n", .{try safe(arena, name)});
         return 1;
     }
     const was = findStatus(try host.runtime.statuses(arena), name) orelse return missing(c, arena, name);
@@ -1172,7 +1370,12 @@ fn logout(c: Context, arena: Allocator, name: []const u8) !u8 {
         else => return notSignedOut(c, arena, name, store, err),
     };
     defer if (saved) |v| secret.zeroAndFree(arena, v);
-    const done: runtime_mod.Logout = host.runtime.logout(name) catch |err| switch (err) {
+    // A logout with its own retry after it holds the lease on a sign-out its
+    // server refused, so that retry leaves it. One without, as `/mcp logout`
+    // in the shell, gives it back, so another fx's retry sends it while the
+    // shell stays open.
+    const failed_lease: kept_sign_outs.FailedLease = if (c.kept_sign_outs == null) .release else .hold;
+    const done: runtime_mod.Logout = host.runtime.logout(name, failed_lease, c.cancel) catch |err| switch (err) {
         // A held server isn't in the engine; its saved login still goes, and
         // when it can't, nothing changed.
         error.UnknownServer => held: {
@@ -1188,8 +1391,8 @@ fn logout(c: Context, arena: Allocator, name: []const u8) !u8 {
     };
     if (done.kept) |err| {
         if (saved == null and !was.signed_in) return notSignedOut(c, arena, name, store, err);
-        var buffer: [320]u8 = undefined;
-        try c.err.print("Signed out of {s} here, but couldn't remove its saved login: {s}. Sign out again once that's fixed.\n", .{
+        var buffer: [credentials.refusal_text_bytes]u8 = undefined;
+        try fmt_rt.print(c.err, "Signed out of {s} here, but couldn't remove its saved login: {s}. Sign out again once that's fixed.\n", .{
             try safe(arena, name), store.writeFailure(&buffer, err),
         });
         return 1;
@@ -1197,22 +1400,22 @@ fn logout(c: Context, arena: Allocator, name: []const u8) !u8 {
     if (saved != null or was.signed_in) {
         const shown = try safe(arena, name);
         switch (done.revocation) {
-            .confirmed => try c.out.print("Signed out of {s}.\n", .{shown}),
+            .confirmed => try fmt_rt.print(c.out, "Signed out of {s}.\n", .{shown}),
             // The server never hears of a logout it wasn't sent: a copy of
             // the tokens keeps working there.
-            .none => try c.out.print("Signed out of {s} here, but the login wasn't revoked at its server, so its tokens stay valid until they expire.\n", .{shown}),
+            .none => try fmt_rt.print(c.out, "Signed out of {s} here, but the login wasn't revoked at its server, so its tokens stay valid until they expire.\n", .{shown}),
             .unconfirmed => if (done.retry_later)
-                try c.out.print("Signed out of {s} here, but its server didn't confirm the revocation, so its tokens may stay valid for now. " ++ pending_revocation.retry_later ++ ".\n", .{shown})
+                try fmt_rt.print(c.out, "Signed out of {s} here, but its server didn't confirm the revocation, so its tokens may stay valid for now. " ++ pending_revocation.retry_later ++ ".\n", .{shown})
             else
-                try c.out.print("Signed out of {s} here, but its server didn't confirm the revocation, so its tokens may stay valid until they expire.\n", .{shown}),
+                try fmt_rt.print(c.out, "Signed out of {s} here, but its server didn't confirm the revocation, so its tokens may stay valid until they expire.\n", .{shown}),
         }
     } else {
-        try c.out.print("{s} wasn't signed in.\n", .{try safe(arena, name)});
+        try fmt_rt.print(c.out, "{s} wasn't signed in.\n", .{try safe(arena, name)});
     }
     // The sign-out just kept is leased to this fx, so this retry leaves it
     // and sends only older ones.
     try c.out.flush();
-    KeptSignOutRetry.run(c.kept_sign_outs, c.gpa, c.home);
+    try KeptSignOutRetry.run(c.kept_sign_outs, c.gpa, c.home, c.err);
     return 0;
 }
 
@@ -1254,7 +1457,7 @@ const Waiter = struct {
                 w.reason = w.gpa.dupe(u8, f.reason) catch null;
                 w.done = false;
             },
-            .needs_login => {},
+            .needs_login, .login_dropped, .tool_left_out => {},
             .not_saved => |n| if (std.mem.eql(u8, n.server, w.name) and w.not_saved == null) {
                 w.not_saved = w.gpa.dupe(u8, n.reason) catch null;
             },
@@ -1283,9 +1486,16 @@ fn login(c: Context, arena: Allocator, name: []const u8, browser: bool) !u8 {
     defer c.hosts.release(c.hosts.context, host);
     const server = findServer(host, name) orelse return missing(c, arena, name);
     if (server.transport == .stdio) {
-        try c.err.print("{s} runs a command, so it has no login.\n", .{try safe(arena, name)});
+        try fmt_rt.print(c.err, "{s} runs a command, so it has no login.\n", .{try safe(arena, name)});
         return 1;
     }
+    // A hung-up terminal ends the login before `beginLogin` binds its port or writes an address, with or
+    // without a browser (`tests/tla/drivers/cli_hangup/cli_hangup.test.ts` "fx mcp login --no-browser with
+    // stdin on a hung-up pty prints no address and ends quietly", and "fx mcp login --no-browser with stdin
+    // on a hung-up pty and its callback port in use ends quietly with 129", where a bind would have
+    // reported `CallbackPortInUse`).
+    if (c.surface == .cli) try login_flow.failIfTerminalHungUp(std.posix.STDIN_FILENO, std.posix.STDOUT_FILENO);
+    try KeptSignOutRetry.run(c.kept_sign_outs, c.gpa, c.home, c.err);
     if (try beginLogin(c, arena, host, server, name, open)) |code| return code;
     // The shell's host reports the address and the outcome in the transcript.
     if (c.surface == .shell) return 0;
@@ -1295,17 +1505,17 @@ fn login(c: Context, arena: Allocator, name: []const u8, browser: bool) !u8 {
 /// Starts signing in to `server`. Null once it has started; else the exit
 /// code, having said why it couldn't.
 fn beginLogin(c: Context, arena: Allocator, host: *Host, server: @import("config.zig").Server, name: []const u8, open: bool) !?u8 {
-    host.runtime.login(name, open) catch |err| switch (err) {
+    host.runtime.login(name, open, null) catch |err| switch (err) {
         error.Held => {
             const status = findStatus(try host.runtime.statuses(arena), name) orelse return try missing(c, arena, name);
-            try c.err.print("{s} is {s}", .{ try safe(arena, name), try statusText(arena, status) });
-            if (status.state == .waiting_for_approval) try c.err.print(": {s} approve {s}", .{ c.surface.prog(), try safe(arena, name) });
+            try fmt_rt.print(c.err, "{s} is {s}", .{ try safe(arena, name), try status_words.row(arena, status) });
+            if (status.state == .waiting_for_approval) try fmt_rt.print(c.err, ": {s} approve {s}", .{ c.surface.prog(), try safe(arena, name) });
             try c.err.writeAll(".\n");
             return 1;
         },
         error.CredentialStoreUnreadable => return try unreadableLogins(c, arena, "sign in to", name),
         error.CallbackPortInUse => {
-            try c.err.print("Couldn't sign in to {s}: port {d} is in use, maybe by another app signing in. Try again once it's free.\n", .{ try safe(arena, name), server.callback_port.? });
+            try fmt_rt.print(c.err, "Couldn't sign in to {s}: port {d} is in use, maybe by another app signing in. Try again once it's free.\n", .{ try safe(arena, name), server.callback_port.? });
             return 1;
         },
         else => return err,
@@ -1318,6 +1528,7 @@ fn waitForLogin(c: Context, arena: Allocator, host: *Host, waiter: *Waiter, open
     const name = waiter.name;
     var line: std.ArrayList(u8) = .empty;
     while (true) {
+        if (c.surface == .cli) try login_flow.failIfTerminalHungUp(std.posix.STDIN_FILENO, std.posix.STDOUT_FILENO);
         var done: ?bool = null;
         var unchecked = false;
         var url: ?[]const u8 = null;
@@ -1336,27 +1547,27 @@ fn waitForLogin(c: Context, arena: Allocator, host: *Host, waiter: *Waiter, open
         if (url) |u| {
             const shown = try safeUrl(arena, u);
             if (open) {
-                try c.out.print("Approve in your browser. If it didn't open, go to:\n  {s}\n", .{shown});
+                try fmt_rt.print(c.out, "Approve in your browser. If it didn't open, go to:\n  {s}\n", .{shown});
             } else {
-                try c.out.print("Open this address in a browser and approve:\n  {s}\nThen paste the address the browser ends on here, or wait if it comes back on its own.\n", .{shown});
+                try fmt_rt.print(c.out, "Open this address in a browser and approve:\n  {s}\nThen paste the address the browser ends on here, or wait if it comes back on its own.\n", .{shown});
             }
             try c.out.flush();
         }
         if (done) |ok| {
             // The login was saved first, so a failed save is known by now.
             if (ok) if (not_saved) |why| {
-                try c.err.print("Signed in to {s}, but couldn't save the login: {s}. Sign in again once that's fixed.\n", .{ try safe(arena, name), try safe(arena, why) });
+                try fmt_rt.print(c.err, "Signed in to {s}, but couldn't save the login: {s}. Sign in again once that's fixed.\n", .{ try safe(arena, name), try safe(arena, why) });
                 return 1;
             };
             if (ok) {
                 if (unchecked) {
-                    try c.out.print("Signed in to {s}, but fx couldn't check the login with it.\n", .{try safe(arena, name)});
-                } else try c.out.print("Signed in to {s}.\n", .{try safe(arena, name)});
+                    try fmt_rt.print(c.out, "Signed in to {s}, but fx couldn't check the login with it.\n", .{try safe(arena, name)});
+                } else try fmt_rt.print(c.out, "Signed in to {s}.\n", .{try safe(arena, name)});
                 try c.out.flush();
-                KeptSignOutRetry.run(c.kept_sign_outs, c.gpa, c.home);
+                try KeptSignOutRetry.run(c.kept_sign_outs, c.gpa, c.home, c.err);
                 return 0;
             }
-            try c.err.print("Couldn't sign in to {s}: {s}.\n", .{ try safe(arena, name), try safeLong(arena, waiter.reason orelse "the server refused") });
+            try fmt_rt.print(c.err, "Couldn't sign in to {s}: {s}.\n", .{ try safe(arena, name), try safeLong(arena, waiter.reason orelse "the server refused") });
             return 1;
         }
         if (!open and waiter.shown) {
@@ -1375,7 +1586,14 @@ fn waitForLogin(c: Context, arena: Allocator, host: *Host, waiter: *Waiter, open
 fn readPasted(arena: Allocator, line: *std.ArrayList(u8)) !?[]const u8 {
     var fds = [_]std.posix.pollfd{.{ .fd = std.posix.STDIN_FILENO, .events = std.posix.POLL.IN, .revents = 0 }};
     if (try std.posix.poll(&fds, 100) == 0) return null;
-    return readPastedFrom(arena, line, std.posix.STDIN_FILENO, std.posix.read, ui_terminal.terminalGone, sleepPasteSlice);
+    return readPastedFrom(arena, line, std.posix.STDIN_FILENO, std.posix.read, pasteReadGone, sleepPasteSlice);
+}
+
+/// Whether a paste read that failed, or ended, means the terminal hung up. End of
+/// file is no read error, so only the hang-up check decides it.
+fn pasteReadGone(fd: std.posix.fd_t, err: anyerror) bool {
+    if (err == error.EndOfStream) return terminal_hangup.terminalInputGone(fd);
+    return terminal_hangup.terminalGone(fd, err);
 }
 
 /// Reads what waits on `fd` and takes a complete line from it. Test seam for the read, the hang-up check, and the wait.
@@ -1386,8 +1604,9 @@ fn readPastedFrom(arena: Allocator, line: *std.ArrayList(u8), fd: std.posix.fd_t
         sleepFn();
         return null;
     };
-    // stdin closed: wait for the browser instead.
+    // stdin closed: wait for the browser instead, unless the terminal hung up.
     if (n == 0) {
+        if (goneFn(fd, error.EndOfStream)) return error.TerminalHungUp;
         sleepFn();
         return null;
     }
@@ -1474,6 +1693,15 @@ test "a complete pasted line is returned without its line break, without sleepin
     try testing.expectEqual(@as(usize, 0), CountingSleep.calls);
 }
 
+test "FXC-2568: a paste read at end of file on a terminal that hung up ends the login as a hang-up, without sleeping" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    var line: std.ArrayList(u8) = .empty;
+    CountingSleep.calls = 0;
+    try testing.expectError(error.TerminalHungUp, readPastedFrom(arena_state.allocator(), &line, std.posix.STDIN_FILENO, readNothing, goneYes, CountingSleep.sleep));
+    try testing.expectEqual(@as(usize, 0), CountingSleep.calls);
+}
+
 fn parseCli(arena: Allocator, args: []const []const u8) !Parsed {
     return parse(arena, .cli, args);
 }
@@ -1501,6 +1729,27 @@ test "a verb that fails for another reason says it in fx's words and exits 1" {
     defer err.deinit();
     try testing.expectEqual(@as(u8, 1), reportFailure(&err.writer, .cli, error.OutOfMemory));
     try testing.expectEqualStrings("fx mcp: out of memory\n", err.written());
+}
+
+test "FXC-2450: toolDescription returns OutOfMemory when the tool JSON parse runs out of memory" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var failing = std.testing.FailingAllocator.init(arena.allocator(), .{ .fail_index = 0 });
+    try std.testing.expectError(error.OutOfMemory, toolDescription(failing.allocator(), "{\"description\":\"Reads a file.\"}"));
+    try std.testing.expect(failing.has_induced_failure);
+
+    const first_line = (try toolDescription(arena.allocator(), "{\"description\":\"Reads a file.\\nMore.\"}")).?;
+    try std.testing.expectEqualStrings("Reads a file.", first_line);
+    try std.testing.expectEqual(@as(?[]const u8, null), try toolDescription(arena.allocator(), "not json"));
+}
+
+test "a tool description's first line drops every ASCII whitespace byte around it, VT and FF too" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try std.testing.expectEqualStrings("", (try toolDescription(a, "{\"description\":\"\\u000b\"}")).?);
+    try std.testing.expectEqualStrings("", (try toolDescription(a, "{\"description\":\"\\u000c\\nMore.\"}")).?);
+    try std.testing.expectEqualStrings("Reads a file.", (try toolDescription(a, "{\"description\":\" \\u000bReads a file.\\u000c\\r\\nMore.\"}")).?);
 }
 
 test "a server name is letters, digits, underscores, and hyphens" {
@@ -1632,39 +1881,12 @@ test "parse turns mistakes into usage, and old verbs into pointers" {
     try testing.expectEqualStrings("'nope' isn't a /mcp command.", (try parse(a, .shell, &.{"nope"})).usage.message);
 }
 
-test "status words: an idle server says a saved login only when it holds one, held states first" {
-    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena_state.deinit();
-    const a = arena_state.allocator();
-    const base: Status = .{ .name = "x", .source = .profile, .transport = .http, .state = .idle };
-    var s = base;
-    try testing.expectEqualStrings("not started", try statusText(a, s));
-    s.signed_in = true;
-    try testing.expectEqualStrings("saved login", try statusText(a, s));
-    s = base;
-    s.state = .ready;
-    s.tools = 1;
-    try testing.expectEqualStrings("ready, 1 tool", try statusText(a, s));
-    // fx refused the server's newest tool list: a ready server says so, with or without an older list still served.
-    s.tools_error = "a field is written twice";
-    try testing.expectEqualStrings("ready, 1 tool, newer list refused", try statusText(a, s));
-    s.tools = 2;
-    try testing.expectEqualStrings("ready, 2 tools, newer list refused", try statusText(a, s));
-    s.tools = 0;
-    try testing.expectEqualStrings("ready, tool list refused", try statusText(a, s));
-    try testing.expectEqualStrings("ready", statusToken(s));
-    s.tools_error = null;
-    s.tools = 1;
-    s.needs_login = true;
-    try testing.expectEqualStrings("needs login", try statusText(a, s));
-    try testing.expectEqualStrings("needs_login", statusToken(s));
-    s = base;
-    s.state = .missing_env;
-    s.missing = "TOKEN";
-    s.needs_login = true;
-    try testing.expectEqualStrings("needs $TOKEN", try statusText(a, s));
-    s.state = .waiting_for_approval;
-    try testing.expectEqualStrings("waiting for approval", try statusText(a, s));
+test "fx mcp add help names the profile folder that FX_HOME can move" {
+    const alloc = std.testing.allocator;
+    var out: Writer.Allocating = .init(alloc);
+    defer out.deinit();
+    try writeUsage(&out.writer, .cli, .add);
+    try std.testing.expect(std.mem.find(u8, out.written(), "  --global    write mcp.json in the fx profile (~/.fx, or $FX_HOME), the default\n") != null);
 }
 
 test "every verb that uses ~/.fx needs an absolute home" {
@@ -1689,11 +1911,48 @@ test "every verb that uses ~/.fx needs an absolute home" {
             .home = home,
             .workspace_root = "/Users/example/project",
             .hosts = .{ .context = &unused, .get = NoHosts.get, .release = NoHosts.release, .changed = NoHosts.changed },
+            .agent_is_fx = false,
         };
         try testing.expectEqual(@as(u8, 1), run(c, &.{ "add", "probe", "http://127.0.0.1:9/mcp" }));
         try testing.expectEqualStrings("/mcp: HOME is not set to an absolute path\n", err.written());
         try testing.expectEqual(@as(u8, 0), run(c, &.{"help"}));
         try testing.expect(out.written().len > 0);
+    }
+}
+
+test "fx's own agent cannot approve a project server on either surface, before any file is read" {
+    const NoHosts = struct {
+        fn get(_: *anyopaque, _: ?runtime_mod.Notify) anyerror!?*Host {
+            return error.TestUnexpectedResult;
+        }
+        fn release(_: *anyopaque, _: *Host) void {}
+        fn changed(_: *anyopaque) void {}
+    };
+    var unused: u8 = 0;
+    for ([_]Surface{ .cli, .shell }) |surface| {
+        for ([_][]const []const u8{ &.{ "approve", "docs" }, &.{ "approve", "--all" } }) |args| {
+            var out: Writer.Allocating = .init(testing.allocator);
+            defer out.deinit();
+            var err: Writer.Allocating = .init(testing.allocator);
+            defer err.deinit();
+            // No home and hosts that fail the test if asked: the refusal must come before either is used.
+            const c: Context = .{
+                .gpa = testing.allocator,
+                .out = &out.writer,
+                .err = &err.writer,
+                .surface = surface,
+                .home = "",
+                .workspace_root = "/Users/example/project",
+                .hosts = .{ .context = &unused, .get = NoHosts.get, .release = NoHosts.release, .changed = NoHosts.changed },
+                .agent_is_fx = true,
+            };
+            try testing.expectEqual(@as(u8, 1), run(c, args));
+            const want = if (surface == .cli) "fx mcp" else "/mcp";
+            const expected = try testing.allocator.print("{s} approve needs a person, so it does not run inside fx's own agent.\n", .{want});
+            defer testing.allocator.free(expected);
+            try testing.expectEqualStrings(expected, err.written());
+            try testing.expectEqualStrings("", out.written());
+        }
     }
 }
 
@@ -1709,15 +1968,15 @@ test "list lines up its columns and keeps hostile names inert" {
     try writeList(&out.writer, a, &statuses);
     try testing.expectEqualStrings(
         \\NAME      SOURCE          TRANSPORT  STATUS
-        \\context7  ~/.fx/mcp.json  http       ready, 2 tools
+        \\context7  ~/.fx/mcp.json  http       ready · 2 tools
         \\x\x1b[2J  .mcp.json       stdio      waiting for approval
         \\
     , out.written());
 
     var json: Writer.Allocating = .init(a);
-    try writeListJson(&json.writer, statuses[0..1], .{ .profile = "/h/.fx/mcp.json", .project = "/w/.mcp.json" });
+    try writeListJson(&json.writer, a, statuses[0..1], .{ .profile = "/h/.fx/mcp.json", .project = "/w/.mcp.json" });
     try testing.expectEqualStrings(
-        \\{"servers":[{"name":"context7","source":"profile","file":"/h/.fx/mcp.json","transport":"http","status":"ready","error":null,"tools_error":null,"tools_left_out":null,"tools":2}]}
+        \\{"servers":[{"name":"context7","source":"profile","file":"/h/.fx/mcp.json","transport":"http","status":"ready","login":null,"error":null,"tools_error":null,"tools_left_out":null,"tools":2}]}
         \\
     , json.written());
 }
@@ -1736,17 +1995,17 @@ test "a refused tool list shows in the status, the JSON and a line of show, and 
     try writeList(&out.writer, a, &statuses);
     try testing.expectEqualStrings(
         \\NAME   SOURCE          TRANSPORT  STATUS
-        \\none   ~/.fx/mcp.json  stdio      ready, tool list refused
-        \\older  ~/.fx/mcp.json  stdio      ready, 3 tools, newer list refused
-        \\fine   ~/.fx/mcp.json  stdio      ready, 3 tools
+        \\none   ~/.fx/mcp.json  stdio      ready · tool list refused
+        \\older  ~/.fx/mcp.json  stdio      ready · 3 tools · newer list refused
+        \\fine   ~/.fx/mcp.json  stdio      ready · 3 tools
         \\
     , out.written());
 
     // `error` still says a server is down, and this one is not; `status` and `tools` keep their meaning.
     var json: Writer.Allocating = .init(a);
-    try writeListJson(&json.writer, statuses[0..2], .{ .profile = "/h/.fx/mcp.json", .project = "/w/.mcp.json" });
+    try writeListJson(&json.writer, a, statuses[0..2], .{ .profile = "/h/.fx/mcp.json", .project = "/w/.mcp.json" });
     try testing.expectEqualStrings(
-        \\{"servers":[{"name":"none","source":"profile","file":"/h/.fx/mcp.json","transport":"stdio","status":"ready","error":null,"tools_error":"\"tools\" is not a list","tools_left_out":null,"tools":0},{"name":"older","source":"profile","file":"/h/.fx/mcp.json","transport":"stdio","status":"ready","error":null,"tools_error":"\"tools\" is not a list","tools_left_out":null,"tools":3}]}
+        \\{"servers":[{"name":"none","source":"profile","file":"/h/.fx/mcp.json","transport":"stdio","status":"ready","login":null,"error":null,"tools_error":"\"tools\" is not a list","tools_left_out":null,"tools":0},{"name":"older","source":"profile","file":"/h/.fx/mcp.json","transport":"stdio","status":"ready","login":null,"error":null,"tools_error":"\"tools\" is not a list","tools_left_out":null,"tools":3}]}
         \\
     , json.written());
 
@@ -1759,7 +2018,7 @@ test "a refused tool list shows in the status, the JSON and a line of show, and 
     , lines.written());
 }
 
-test "a tool list answered with a temporary status is unavailable, in the status, the show line and every narrower form" {
+test "a tool list answered with a temporary status is unavailable in the show line" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const a = arena_state.allocator();
@@ -1770,13 +2029,6 @@ test "a tool list answered with a temporary status is unavailable, in the status
     var refused = none;
     refused.tools_error = "the server answered the list with HTTP 403";
     refused.tools_unavailable = 0;
-    var older_refused = refused;
-    older_refused.tools = 3;
-
-    try testing.expectEqualStrings("ready, tool list unavailable (HTTP 503)", try statusText(a, none));
-    try testing.expectEqualStrings("ready, 3 tools, newer list unavailable (HTTP 503)", try statusText(a, older));
-    try testing.expectEqualStrings("ready, tool list refused", try statusText(a, refused));
-    try testing.expectEqualStrings("ready", statusToken(none));
 
     var lines: Writer.Allocating = .init(a);
     for ([_]Status{ none, older, refused }) |s| try writeListRefusal(&lines.writer, s);
@@ -1786,23 +2038,6 @@ test "a tool list answered with a temporary status is unavailable, in the status
         \\  tool list  refused: the server answered the list with HTTP 403
         \\
     , lines.written());
-
-    // The status in a place `width` columns wide: all of it, else the longest fewer words that fit.
-    const cases = [_]struct { s: Status, width: usize, want: []const u8 }{
-        .{ .s = none, .width = 80, .want = "ready, tool list unavailable (HTTP 503)" },
-        .{ .s = none, .width = 38, .want = "tool list unavailable (HTTP 503)" },
-        .{ .s = none, .width = 31, .want = "unavailable (HTTP 503)" },
-        .{ .s = none, .width = 21, .want = "unavailable (503)" },
-        .{ .s = none, .width = 16, .want = "unavailable" },
-        .{ .s = none, .width = 5, .want = "unavailable" },
-        .{ .s = older, .width = 40, .want = "newer list unavailable (HTTP 503)" },
-        .{ .s = refused, .width = 24, .want = "ready, tool list refused" },
-        .{ .s = refused, .width = 23, .want = "tool list refused" },
-        .{ .s = refused, .width = 16, .want = "list refused" },
-        .{ .s = refused, .width = 11, .want = "refused" },
-        .{ .s = older_refused, .width = 20, .want = "newer list refused" },
-    };
-    for (cases) |case| try testing.expectEqualStrings(case.want, try statusThatFits(a, case.s, case.width));
 }
 
 test "a name that only a misspelled key holds gets a line with the key and the fix, and no other name does" {
@@ -1880,65 +2115,6 @@ test "an MCP file fx can't read gets fx's words, and only mcp.json's own errors 
     try testing.expectEqualStrings("it is over 1 MB, the most fx reads; make it smaller", try whyNot(a, error.StreamTooLong, "/example/.mcp.json"));
 }
 
-test "a saved login is said by an idle server only, in words and in JSON, and a connected one says it is ready" {
-    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena_state.deinit();
-    const a = arena_state.allocator();
-    const base: Status = .{ .name = "x", .source = .profile, .transport = .http, .state = .idle };
-    try testing.expectEqualStrings("not started", try statusText(a, base));
-    try testing.expectEqualStrings("not_started", statusToken(base));
-    var saved = base;
-    saved.signed_in = true;
-    try testing.expectEqualStrings("saved login", try statusText(a, saved));
-    try testing.expectEqualStrings("saved_login", statusToken(saved));
-    // A server fx connected and that accepted the login is ready; it is not "saved login".
-    var connected = saved;
-    connected.state = .ready;
-    connected.tools = 2;
-    try testing.expectEqualStrings("ready, 2 tools", try statusText(a, connected));
-    try testing.expectEqualStrings("ready", statusToken(connected));
-    // Every other state keeps its own words with a login kept.
-    const others = [_]struct { state: runtime_mod.State, text: []const u8, token: []const u8 }{
-        .{ .state = .connecting, .text = "connecting", .token = "connecting" },
-        .{ .state = .retrying, .text = "retrying", .token = "retrying" },
-        .{ .state = .failed, .text = "failed", .token = "failed" },
-    };
-    for (others) |o| {
-        var s = saved;
-        s.state = o.state;
-        try testing.expectEqualStrings(o.text, try statusText(a, s));
-        try testing.expectEqualStrings(o.token, statusToken(s));
-    }
-    // A login the server refused is not a saved one, whatever the flag says.
-    var refused = saved;
-    refused.needs_login = true;
-    try testing.expectEqualStrings("needs login", try statusText(a, refused));
-    try testing.expectEqualStrings("needs_login", statusToken(refused));
-}
-
-test "the menu's words for a status are the list's, except that an idle server never says it holds a login" {
-    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena_state.deinit();
-    const a = arena_state.allocator();
-    var s: Status = .{ .name = "x", .source = .profile, .transport = .http, .state = .idle, .signed_in = true };
-    try testing.expectEqualStrings("saved login", try statusText(a, s));
-    try testing.expectEqualStrings("not started", try runStatusText(a, s));
-    const states = [_]runtime_mod.State{ .idle, .connecting, .ready, .retrying, .failed, .disabled, .waiting_for_approval, .rejected, .unsupported };
-    for (states) |state| {
-        for ([_]bool{ false, true }) |held| {
-            s.state = state;
-            s.signed_in = held;
-            s.tools = 2;
-            const menu_words = try runStatusText(a, s);
-            if (state == .idle) {
-                try testing.expectEqualStrings("not started", menu_words);
-            } else {
-                try testing.expectEqualStrings(try statusText(a, s), menu_words);
-            }
-        }
-    }
-}
-
 test "tools fx left out are said once, in the same words, by show's line and the JSON, and kept tools say nothing" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
@@ -1952,17 +2128,28 @@ test "tools fx left out are said once, in the same words, by show's line and the
     var two = kept;
     two.dropped.add(.over_limit, 2);
     try testing.expectEqualStrings("2 tools: a limit on size or nesting is passed", (try droppedText(a, two)).?);
+    var escaped = kept;
+    escaped.dropped.add(.escaped_name, 1);
+    try testing.expectEqualStrings("1 tool: a name is written with an escape", (try droppedText(a, escaped)).?);
+    var no_name = kept;
+    no_name.dropped.add(.unnamed, 2);
+    try testing.expectEqualStrings("2 tools: a name or schema is missing", (try droppedText(a, no_name)).?);
     var mixed = kept;
     mixed.dropped.add(.unnamed, 1);
     mixed.dropped.add(.unusable, 2);
     try testing.expectEqualStrings("3 tools: more than one reason", (try droppedText(a, mixed)).?);
+    var escaped_and_missing = kept;
+    escaped_and_missing.dropped.add(.unnamed, 1);
+    escaped_and_missing.dropped.add(.escaped_name, 1);
+    try testing.expectEqualStrings("2 tools: more than one reason", (try droppedText(a, escaped_and_missing)).?);
 
     // The JSON names the same count and reason, and is null for a list that kept every tool.
     one.name = "one";
     mixed.name = "mixed";
-    const statuses = [_]Status{ kept, one, mixed };
+    escaped.name = "escaped";
+    const statuses = [_]Status{ kept, one, mixed, escaped };
     var json: Writer.Allocating = .init(a);
-    try writeListJson(&json.writer, &statuses, .{ .profile = "/h/.fx/mcp.json", .project = "/w/.mcp.json" });
+    try writeListJson(&json.writer, a, &statuses, .{ .profile = "/h/.fx/mcp.json", .project = "/w/.mcp.json" });
     const parsed = try std.json.parseFromSliceLeaky(std.json.Value, a, json.written(), .{});
     const servers = parsed.object.get("servers").?.array.items;
     try testing.expect(servers[0].object.get("tools_left_out").? == .null);
@@ -1972,4 +2159,111 @@ test "tools fx left out are said once, in the same words, by show's line and the
     const left_mixed = servers[2].object.get("tools_left_out").?.object;
     try testing.expectEqual(@as(i64, 3), left_mixed.get("count").?.integer);
     try testing.expectEqualStrings("more than one reason", left_mixed.get("reason").?.string);
+    const left_escaped = servers[3].object.get("tools_left_out").?.object;
+    try testing.expectEqual(@as(i64, 1), left_escaped.get("count").?.integer);
+    try testing.expectEqualStrings("a name is written with an escape", left_escaped.get("reason").?.string);
+}
+
+test "list and show format mod servers with mod <name> text and source/mod/file JSON" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const statuses = [_]Status{
+        .{ .name = "fs", .source = .mod, .mod_name = "alpha", .transport = .stdio, .state = .ready, .tools = 2 },
+        .{ .name = "evil", .source = .mod, .mod_name = "a\x1b[31mb", .transport = .http, .state = .idle },
+    };
+    var text: Writer.Allocating = .init(a);
+    try writeList(&text.writer, a, &statuses);
+    try testing.expect(std.mem.find(u8, text.written(), "mod alpha") != null);
+    try testing.expect(std.mem.findScalar(u8, text.written(), 0x1b) == null);
+    try testing.expectEqualStrings("mod alpha", try sourceLabel(a, statuses[0]));
+
+    var json: Writer.Allocating = .init(a);
+    try writeListJson(&json.writer, a, statuses[0..1], .{ .profile = "/h/.fx/mcp.json", .project = "/w/.mcp.json", .mods_dir = "/h/.fx/mods" });
+    const parsed = try std.json.parseFromSliceLeaky(std.json.Value, a, json.written(), .{});
+    const entry = parsed.object.get("servers").?.array.items[0].object;
+    try testing.expectEqualStrings("mod", entry.get("source").?.string);
+    try testing.expectEqualStrings("alpha", entry.get("mod").?.string);
+    try testing.expectEqualStrings("/h/.fx/mods/alpha/mod.json", entry.get("file").?.string);
+}
+
+test "golden byte-exact mcp_host verbs usage, JSON, and status formatting" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    // 1. writeJsonUsage
+    var ju: Writer.Allocating = .init(a);
+    try writeJsonUsage(&ju.writer, "mcp_list", "fx mcp list: ", "fx mcp list: unknown flag");
+    try testing.expectEqualStrings("{\"kind\":\"mcp_list\",\"error\":\"unknown flag\",\"code\":\"InvalidLocalSurfaceArgs\"}\n", ju.written());
+
+    // 2. writeListJson (profile + mod + dropped)
+    var dropped: @FieldType(Status, "dropped") = .{};
+    dropped.add(.unnamed, 1);
+    const statuses = [_]Status{
+        .{ .name = "srv", .source = .profile, .transport = .http, .state = .ready, .tools = 2, .last_error = "warn" },
+        .{ .name = "m1", .source = .mod, .mod_name = "alpha", .transport = .stdio, .state = .idle, .dropped = dropped },
+        .{ .name = "web", .source = .profile, .transport = .http, .state = .idle, .signed_in = true, .tools = 4, .tools_known = true },
+    };
+    var lj: Writer.Allocating = .init(a);
+    try writeListJson(&lj.writer, a, &statuses, .{ .profile = "/h/.fx/mcp.json", .project = "/w/.mcp.json", .mods_dir = "/h/.fx/mods" });
+    try testing.expectEqualStrings(
+        "{\"servers\":[{\"name\":\"srv\",\"source\":\"profile\",\"file\":\"/h/.fx/mcp.json\",\"transport\":\"http\",\"status\":\"ready\",\"login\":null,\"error\":\"warn\",\"tools_error\":null,\"tools_left_out\":null,\"tools\":2},{\"name\":\"m1\",\"source\":\"mod\",\"mod\":\"alpha\",\"file\":\"/h/.fx/mods/alpha/mod.json\",\"transport\":\"stdio\",\"status\":\"idle\",\"login\":null,\"error\":null,\"tools_error\":null,\"tools_left_out\":{\"count\":1,\"reason\":\"a name or schema is missing\"},\"tools\":null},{\"name\":\"web\",\"source\":\"profile\",\"file\":\"/h/.fx/mcp.json\",\"transport\":\"http\",\"status\":\"idle\",\"login\":\"saved\",\"error\":null,\"tools_error\":null,\"tools_left_out\":null,\"tools\":4}]}\n",
+        lj.written(),
+    );
+
+    // 3. droppedText, writeListRefusal
+    try testing.expectEqualStrings("1 tool: a name or schema is missing", (try droppedText(a, statuses[1])).?);
+    var lr: Writer.Allocating = .init(a);
+    try writeListRefusal(&lr.writer, .{ .name = "x", .source = .profile, .transport = .http, .state = .ready, .tools = 1, .tools_error = "bad schema" });
+    try testing.expectEqualStrings("  tool list  newer list refused: bad schema. fx still uses the older list of 1 tool.\n", lr.written());
+
+    // 4. parse moved/usage messages
+    try testing.expectEqualStrings("fx mcp auth is now fx mcp login NAME.", (try parse(a, .cli, &.{"auth"})).moved);
+    try testing.expectEqualStrings("fx mcp list --connect is now fx mcp show NAME.", (try parse(a, .cli, &.{ "list", "--connect" })).moved);
+    try testing.expectEqualStrings("fx mcp add needs a NAME.", (try parse(a, .cli, &.{"add"})).usage.message);
+    try testing.expectEqualStrings("--env needs KEY=VALUE.", (try parse(a, .cli, &.{ "add", "--env", "NOEQ", "a", "--", "x" })).usage.message);
+    try testing.expectEqualStrings("'  bad\\x09cmd  ' isn't an fx mcp command.", (try parse(a, .cli, &.{"  bad\tcmd  "})).usage.message);
+
+    // 5. writeUsage across both surfaces + all verbs
+    var u_out: Writer.Allocating = .init(a);
+    for ([_]Surface{ .cli, .shell }) |surf| {
+        try writeUsage(&u_out.writer, surf, null);
+        for (std.enums.values(Verb)) |v| try writeUsage(&u_out.writer, surf, v);
+    }
+    var h: u64 = 0xcbf29ce484222325;
+    for (u_out.written()) |b| h = (h ^ b) *% 0x100000001b3;
+    try testing.expectEqual(@as(u64, 15268701721315517181), h);
+
+    var bad_utf8: Writer.Allocating = .init(a);
+    try writeJsonUsage(&bad_utf8.writer, "usage", "fx mcp", "bad\xff");
+    try testing.expectEqualStrings("{\"kind\":\"usage\",\"error\":[98,97,100,255],\"code\":\"InvalidLocalSurfaceArgs\"}\n", bad_utf8.written());
+}
+
+test "safeUrl draws a sign-in address whole up to the sign-in limit, then cuts it with ..." {
+    // From #4646's deep review: `fx mcp login` prints the address through
+    // `safeUrl`, which must keep the limit every drawn sign-in address has.
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const max = menu.max_sign_in_text_bytes;
+    try std.testing.expectEqualStrings("", try safeUrl(a, ""));
+
+    const whole = try a.alloc(u8, max);
+    @memset(whole, 'a');
+    try std.testing.expectEqualStrings(whole, try safeUrl(a, whole));
+
+    const longer = try a.alloc(u8, max + 1);
+    @memset(longer, 'a');
+    const cut = try safeUrl(a, longer);
+    try std.testing.expectEqual(max, cut.len);
+    try std.testing.expectEqualStrings(longer[0 .. max - 3], cut[0 .. max - 3]);
+    try std.testing.expect(std.mem.endsWith(u8, cut, "..."));
+
+    // A bidi override and a control byte show as escapes, and the terminal
+    // acts on neither.
+    const hostile = try safeUrl(a, "https://example.com/\u{202e}x\x1b[2J");
+    try std.testing.expect(std.mem.find(u8, hostile, "\u{202e}") == null);
+    try std.testing.expect(std.mem.findScalar(u8, hostile, 0x1b) == null);
+    try std.testing.expect(std.mem.find(u8, hostile, "\\u{202e}") != null);
 }

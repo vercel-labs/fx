@@ -3,6 +3,7 @@
 //! built-in run takes the L1 values, and a third-party provider takes the L2 values. This
 //! module is pure: no I/O and no clock.
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const command_environment = @import("../execution/command_environment.zig");
 const command_lex = @import("../shell_command/command_lex.zig");
 const runner_main = @import("runner_main.zig");
@@ -104,11 +105,11 @@ fn buildInvocation(
         try appendPair(arena, &out, "--team-slug", builtin.team_slug);
         try appendPair(arena, &out, "--project-name", builtin.project_name);
         try appendPair(arena, &out, "--user-id", builtin.user_id);
-        try appendPair(arena, &out, "--grace-ms", try arena.print("{d}", .{launch.grace_ms}));
-        if (timeout_ms) |value| try appendPair(arena, &out, "--timeout-ms", try arena.print("{d}", .{value}));
+        try appendPair(arena, &out, "--grace-ms", try fmt_rt.allocPrint(arena, "{d}", .{launch.grace_ms}));
+        if (timeout_ms) |value| try appendPair(arena, &out, "--timeout-ms", try fmt_rt.allocPrint(arena, "{d}", .{value}));
         for (builtin.include) |path| try appendPair(arena, &out, "--include", path);
         for (builtin.bring_back) |path| try appendPair(arena, &out, "--bring-back", path);
-        if (builtin.vcpus) |count| try appendPair(arena, &out, "--vcpus", try arena.print("{d}", .{count}));
+        if (builtin.vcpus) |count| try appendPair(arena, &out, "--vcpus", try fmt_rt.allocPrint(arena, "{d}", .{count}));
     } else {
         for (launch.provider_args) |word| try appendWord(arena, &out, word);
         try appendWords(arena, &out, &.{ "run", "--mode", mode, "--root", launch.workspace_root, "--cwd", cwd, "--state", launch.state_dir });

@@ -1,0 +1,16 @@
+{
+  "ticket": "FXC-3912",
+  "state": "enforced",
+  "checks": [
+    {
+      "name": "no file has more wrong-direction imports than the ratchet baseline",
+      "argv": ["bash", "scripts/check-architecture-ratchet.sh"],
+      "passes": true
+    },
+    {
+      "name": "ratchet tests: a planted src/ui/ import of core/agent/ fails, removing an existing one lowers the count and passes",
+      "argv": ["python3", "-m", "unittest", "scripts.tests.test_check_architecture_ratchet"],
+      "passes": true
+    }
+  ]
+}

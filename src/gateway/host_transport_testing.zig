@@ -8,6 +8,13 @@ const host_stream = @import("host_stream_provider.zig");
 pub const FakeTransport = struct {
     pub const Response = struct { status: u16, body: []const u8, retry_after: i32 = -1 };
     pub const max_calls = 4;
+    /// Refusals whose bodies quote `SECRET_MARK`, a secret fx cannot name:
+    /// plain for the buffers that read a body, escaped for a parse that
+    /// decodes a copy of it.
+    pub const quoting_refusals = [_]Response{
+        .{ .status = 401, .body = "{\"detail\":\"token SECRET_MARK was refused\"}" },
+        .{ .status = 429, .body = "{\"error\":{\"code\":\"insufficient_quota\",\"message\":\"SECRET_MARK, or \\u0053ECRET_MARK, is out of credit\"}}" },
+    };
 
     responses: []const Response,
     /// The model and prepared body of `request()`.
