@@ -604,7 +604,7 @@ jobs:
   zig:
     name: Build & Test
     if: ${{ always() && !inputs.dev_gate }}
-    needs: [zig_mode, macos-compile, checks, checks-recovery-model, checks-recovery-driver, checks-models, drivers, sdk-node-wasm, sdk-node-napi, sdk-bun, sdk-model, sdk-napi-pgso, sdk-package-guards, sdk-browser-wasm, tla-mcp, tla-mcp-host-models, tla-mcp-host, tla-transcript-window, tla-subagent-deep, tla-subagent, tla-subagent-drivers, tla-managed-execution, tla-acp]
+    needs: [zig_mode, macos-compile, checks, checks-recovery-model, checks-recovery-driver, checks-models, drivers, sdk-node-wasm, sdk-node-napi, sdk-bun, sdk-model, sdk-napi-pgso, sdk-package-guards, sdk-browser-wasm, tla-mcp, tla-mcp-host-models, tla-mcp-host, tla-transcript-window, tla-login-per-team, tla-subagent-deep, tla-subagent, tla-subagent-drivers, tla-managed-execution, tla-acp]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -613,7 +613,7 @@ jobs:
           RESULTS: ${{ toJSON(needs.*.result) }}
         run: |
           printf '%s\n' "$RESULTS"
-          jq -e 'length == 23 and all(.[]; . == "success")' <<<"$RESULTS"
+          jq -e 'length == 24 and all(.[]; . == "success")' <<<"$RESULTS"
 
   build:
     name: Build fx (ReleaseSafe)
@@ -678,6 +678,7 @@ jobs:
       subagent: ${{ steps.detect.outputs.subagent }}
       managed_execution: ${{ steps.detect.outputs.managed_execution }}
       acp: ${{ steps.detect.outputs.acp }}
+      login_per_team: ${{ steps.detect.outputs.login_per_team }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -1619,6 +1620,36 @@ jobs:
           scripts/download-tla2tools.sh "$jar"
           TLA2TOOLS_JAR="$jar" tests/tla/transcript_window/check.sh --ci
 
+  # The logins kept per team (tests/tla/auth/LoginPerTeam.tla). A pull request
+  # checks the login store's configs and its planted bugs (check.sh --ci pr);
+  # a push to main or a dispatch checks every
+  # LoginPerTeam config, in three parts side by side (main-1, main-2, main-3).
+  # A pull request runs it only when scripts/detect-ci-need.sh finds a change
+  # to its code; otherwise its steps skip and the job passes. The other auth
+  # configs stay local.
+  tla-login-per-team:
+    name: TLA+ login per team model (${{ matrix.part }})
+    if: ${{ !inputs.dev_gate }}
+    needs: ci-need
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        part: ${{ fromJSON((github.event_name == 'push' || github.event_name == 'workflow_dispatch') && '["main-1","main-2","main-3"]' || '["pr"]') }}
+    steps:
+      - uses: actions/checkout@v4
+        if: needs.ci-need.outputs.login_per_team == 'true'
+      - name: Model-check the logins kept per team
+        if: needs.ci-need.outputs.login_per_team == 'true'
+        env:
+          PART: ${{ matrix.part }}
+        run: |
+          set -euo pipefail
+          jar="$RUNNER_TEMP/tla2tools.jar"
+          scripts/download-tla2tools.sh "$jar"
+          TLA2TOOLS_JAR="$jar" tests/tla/auth/check.sh --ci "$PART"
+
   # The subagent models in tests/tla/subagent/ (steering, stop-then-message,
   # main-mail, wait-nudge, and the others), the turn cancel model in
   # tests/tla/turn_cancel/, the session-write, live sessions, and
@@ -2134,6 +2165,7 @@ jobs:
             tests/tla/acp_eof/check.sh
             tests/tla/agent_runtime/check.sh
             tests/tla/agents/check.sh
+            tests/tla/auth/check.sh
             tests/tla/cli_hangup/check.sh
             tests/tla/compaction_progress/check.sh
             tests/tla/configured_provider/check.sh
