@@ -207,7 +207,8 @@ pub fn pickPlan(state: State) PickPlan {
     };
 }
 
-/// What fx does when a team sign-in finishes.
+/// What fx does when a sign-in of a new fx login finishes: a team sign-in
+/// (`afterTeamSignIn`) or `fx login vercel` (`afterSignIn`).
 pub const SignInPlan = enum {
     /// Save the new login and select the team.
     select,
@@ -221,6 +222,11 @@ pub const SignInPlan = enum {
     /// Keep the old login: the new login's team list has no such team, for
     /// example because the browser signed in to another Vercel account.
     keep_old_team_missing,
+    /// Keep the old login: AI Gateway did not answer the check of the team,
+    /// or fx could not read its answer, so the check did not pass. Only
+    /// `afterSignIn` plans it; a team sign-in saves such a login with a
+    /// warning instead.
+    keep_old_not_checked,
 };
 
 /// Decides from the target team's state with the new login, or null when
@@ -236,12 +242,31 @@ pub fn afterTeamSignIn(target_with_new_login: ?State) SignInPlan {
     };
 }
 
-/// Whether a team sign-in's plan saves the new login. Every other plan
+/// What fx does when any sign-in of a new fx login finishes, before it saves
+/// the login: `fx login vercel`, the TUI's sign-in, or a team sign-in.
+/// `had_login` says an fx login is saved now. `target_with_new_login` is the
+/// state, with the new login, of the team the new login would be saved
+/// with, or null when the new login has no such team. A new login replaces a
+/// saved one only when its check passes: AI Gateway serves that team. With no
+/// saved login nothing is lost, so the new one is saved and fx needs no check
+/// (`tests/tla/team_readiness/TeamPick.tla` RefusedTeamNeverReplacesLogin).
+pub fn afterSignIn(had_login: bool, target_with_new_login: ?State) SignInPlan {
+    if (!had_login) return .select;
+    const state = target_with_new_login orelse return .keep_old_team_missing;
+    return switch (state) {
+        .usable => .select,
+        .busy, .unchecked => .keep_old_not_checked,
+        .needs_team_sign_in => .keep_old_still_limited,
+        .refused => .keep_old_refused,
+    };
+}
+
+/// Whether a sign-in's plan saves the new login. Every other plan
 /// keeps the old login and revokes the new one.
 pub fn savesNewLogin(plan: SignInPlan) bool {
     return switch (plan) {
         .select, .select_with_warning => true,
-        .keep_old_still_limited, .keep_old_refused, .keep_old_team_missing => false,
+        .keep_old_still_limited, .keep_old_refused, .keep_old_team_missing, .keep_old_not_checked => false,
     };
 }
 
@@ -371,6 +396,40 @@ test "a team sign-in replaces the login only when the new login can use the team
     try std.testing.expectEqual(SignInPlan.keep_old_still_limited, afterTeamSignIn(.{ .needs_team_sign_in = .{ .saml = true } }));
     try std.testing.expectEqual(SignInPlan.keep_old_refused, afterTeamSignIn(.{ .refused = .{ .reason = .no_access, .http_status = 403 } }));
     try std.testing.expectEqual(SignInPlan.keep_old_team_missing, afterTeamSignIn(null));
+}
+
+test "a new login replaces a saved one only when AI Gateway serves its team, and with none saved it is always saved" {
+    const states = [_]?State{
+        .usable,
+        .unchecked,
+        .{ .busy = .{ .http_status = 0 } },
+        .{ .busy = .{ .http_status = 429 } },
+        .{ .busy = .{ .http_status = 503 } },
+        .{ .needs_team_sign_in = .{ .saml = false } },
+        .{ .needs_team_sign_in = .{ .saml = true } },
+        .{ .refused = .{ .reason = .no_access, .http_status = 403 } },
+        .{ .refused = .{ .reason = .login_not_accepted_here, .http_status = 401 } },
+        .{ .refused = .{ .reason = .no_models, .http_status = 200 } },
+        .{ .refused = .{ .reason = .refused, .http_status = 402 } },
+        null,
+    };
+    for (states) |state| {
+        try std.testing.expectEqual(SignInPlan.select, afterSignIn(false, state));
+        const served = if (state) |value| value == .usable else false;
+        try std.testing.expectEqual(served, savesNewLogin(afterSignIn(true, state)));
+    }
+}
+
+test "a new login whose check got no answer fx can read keeps the saved login, while a team sign-in still saves it with a warning" {
+    const unanswered = [_]State{ .unchecked, .{ .busy = .{ .http_status = 0 } }, .{ .busy = .{ .http_status = 503 } } };
+    for (unanswered) |state| {
+        try std.testing.expect(!savesNewLogin(afterSignIn(true, state)));
+        try std.testing.expectEqual(SignInPlan.select_with_warning, afterTeamSignIn(state));
+    }
+    for (unanswered) |state| try std.testing.expectEqual(SignInPlan.keep_old_not_checked, afterSignIn(true, state));
+    try std.testing.expectEqual(SignInPlan.keep_old_refused, afterSignIn(true, .{ .refused = .{ .reason = .no_access, .http_status = 403 } }));
+    try std.testing.expectEqual(SignInPlan.keep_old_still_limited, afterSignIn(true, .{ .needs_team_sign_in = .{ .saml = true } }));
+    try std.testing.expectEqual(SignInPlan.keep_old_team_missing, afterSignIn(true, null));
 }
 
 test "only a plan that selects the team saves the new login" {

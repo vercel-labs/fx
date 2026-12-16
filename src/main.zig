@@ -2128,6 +2128,7 @@ const App = struct {
         return .{
             .next_iteration_due = self.takeDrainContinuationDue() or
                 self.screenAgent().session_persistence.session_picker_open.replayDue() or
+                self.screenAgent().session_persistence.session_picker_load.takePageFrameDue() or
                 (render_pending and !listing_pending and self.replyFrameReadyForPoll()),
             .first_frame_pending = self.shell.render_requests.hasReason(.first_frame),
             .auth_refresh_active = self.auth.sourceInventoryRefreshActive(),
@@ -2174,9 +2175,13 @@ const App = struct {
     /// a sleep that a key or the timeout ended gives the next event one byte,
     /// and no more (OneWakePerArm).
     fn armedPollTimeout(self: *App, timeout_ms: i32) i32 {
-        if (timeout_ms <= loop_timeout.active_ms) return timeout_ms;
+        const picker_load = &self.screenAgent().session_persistence.session_picker_load;
+        // A `/resume` first page wakes the loop as soon as it is read, so it
+        // shows within S4.10's 5 ms however long the loop would sleep
+        // (`tests/tla/loop_wake/LoopWake.tla` PageNeverWaits).
+        if (timeout_ms <= loop_timeout.active_ms and !picker_load.firstPagePending()) return timeout_ms;
         loop_wake.arm(shell_runtime.wakeLoop);
-        if (self.anyAgentHasNewWork()) {
+        if (self.anyAgentHasNewWork() or picker_load.firstPageReady()) {
             loop_wake.disarm();
             return 0;
         }
@@ -8125,6 +8130,81 @@ test "deferred paste settles before input from the next delivery epoch" {
     app_session_runtime.Runtime(App).finishDeferredSessionInputReplay(&app, (&app).screenAgent());
     try std.testing.expect(!app.input_runtime.paste.active());
     try std.testing.expect(app.input_runtime.edit_state.input.items.len > pasted_input_len);
+}
+
+test "a session switch that comes while a bracketed paste's start marker is half read keeps the marker, so the paste is neither typed nor sent" {
+    const alloc = std.testing.allocator;
+    var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(io_mod.getIo());
+    var app = App{
+        .alloc = alloc,
+        .shell = .{ .stdout_file = sink, .layout = .{
+            .rows = 24,
+            .cols = 80,
+            .content_bottom = 21,
+            .divider_top_row = 22,
+            .input_row = 23,
+            .divider_bottom_row = 24,
+            .hint_row = 22,
+        } },
+    };
+    defer app.deinit();
+    // The start of a paste's marker is read before the switch begins.
+    for ("\x1b[20") |byte| try app.handleTerminalInputByte(byte);
+    try std.testing.expect(app.terminal_input_runtime.hasPendingTerminalAction());
+    app.main_agent.session_persistence.pending_live_session_policy = .carry_forward;
+    try std.testing.expect(app.screenAgent().worker.takeSessionTransitionHold());
+    // The rest waits for the switch. Read as keys, its carriage return
+    // would send the prompt.
+    for ("0~hello\rworld\x1b[201~") |byte| try app.handleTerminalInputByte(byte);
+    try app.terminal_input_runtime.markDeferredSessionDeliveryEpoch(alloc);
+
+    try app_session_runtime.Runtime(App).settlePendingLiveSessionTransition(&app, (&app).screenAgent());
+    _ = try app_input_runtime.Runtime(App).flushDeferredSessionInput(&app, App.input_limits, max_prompt_history);
+    app_session_runtime.Runtime(App).finishDeferredSessionInputReplay(&app, (&app).screenAgent());
+
+    try std.testing.expect(!app.input_runtime.paste.active());
+    try std.testing.expect(app.main_agent.submission.pending == null);
+    try std.testing.expectEqualStrings("hello\nworld", app.input_runtime.edit_state.input.items);
+}
+
+test "a session switch that comes while a bracketed paste is open drops the paste's rest, so none of it lands or is sent" {
+    const alloc = std.testing.allocator;
+    var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(io_mod.getIo());
+    var app = App{
+        .alloc = alloc,
+        .shell = .{ .stdout_file = sink, .layout = .{
+            .rows = 24,
+            .cols = 80,
+            .content_bottom = 21,
+            .divider_top_row = 22,
+            .input_row = 23,
+            .divider_bottom_row = 24,
+            .hint_row = 22,
+        } },
+    };
+    defer app.deinit();
+    // A paste opens before the switch begins.
+    for ("\x1b[200~hel") |byte| try app.handleTerminalInputByte(byte);
+    try std.testing.expect(app.input_runtime.paste.active());
+    app.main_agent.session_persistence.pending_live_session_policy = .carry_forward;
+    try std.testing.expect(app.screenAgent().worker.takeSessionTransitionHold());
+    // The rest waits for the switch. Read as keys, its carriage return
+    // would send the prompt.
+    for ("lo\rworld\x1b[201~") |byte| try app.handleTerminalInputByte(byte);
+    try app.terminal_input_runtime.markDeferredSessionDeliveryEpoch(alloc);
+
+    try app_session_runtime.Runtime(App).settlePendingLiveSessionTransition(&app, (&app).screenAgent());
+    _ = try app_input_runtime.Runtime(App).flushDeferredSessionInput(&app, App.input_limits, max_prompt_history);
+    app_session_runtime.Runtime(App).finishDeferredSessionInputReplay(&app, (&app).screenAgent());
+
+    // The paste was for the old session's composer: none of it lands, and
+    // its end marker ends the drop, so the keys after it are the person's.
+    try std.testing.expect(!app.input_runtime.paste.active());
+    try std.testing.expect(!app.input_runtime.late_paste.active());
+    try std.testing.expect(app.main_agent.submission.pending == null);
+    try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
 }
 
 test "stalled fresh-session handoff replays Ctrl+C after timeout" {
