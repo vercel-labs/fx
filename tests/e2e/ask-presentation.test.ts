@@ -102,6 +102,16 @@ function createRoot() {
   return { root, home: realpathSync(home), workspace: realpathSync(workspace) };
 }
 
+/// A PATH whose `osascript` fails, so `/trace` on macOS saves its report and
+/// names the file, as on Linux, instead of copying it to the clipboard.
+function pathWithFailingOsascript(root: string): string {
+  const bin = join(root, "clipboard-bin");
+  mkdirSync(bin);
+  writeFileSync(join(bin, "osascript"), "#!/bin/sh\nexit 1\n");
+  chmodSync(join(bin, "osascript"), 0o755);
+  return `${bin}:${process.env.PATH}`;
+}
+
 function createShortRoot() {
   const root = realpathSync(mkdtempSync("/tmp/fx-ask-terminal-"));
   roots.push(root);
@@ -3995,10 +4005,6 @@ describe("fx ask shell startup files", () => {
       const root = createRoot();
       const secret = `FX_SENTINEL_${crypto.randomUUID()}`;
       writeStartupFiles(root.home, `export FX_E2E_SECRET=${secret}\n`);
-      const clipboardBin = join(root.root, "clipboard-bin");
-      mkdirSync(clipboardBin);
-      writeFileSync(join(clipboardBin, "osascript"), "#!/bin/sh\nexit 1\n");
-      chmodSync(join(clipboardBin, "osascript"), 0o755);
       const tracePath = join(root.root, "fx-trace.log");
       const gateway = startFakeGateway([
         userShellRun("secret", "test -n \"$FX_E2E_SECRET\" && printf FX_SECRET_VISIBLE"),
@@ -4017,7 +4023,7 @@ describe("fx ask shell startup files", () => {
           FX_AUTO_UPGRADE: "0",
           FX_TRACE_LOG: tracePath,
           FX_TRACE_SCOPES: "core,tool,agent,session",
-          PATH: `${clipboardBin}:${process.env.PATH}`,
+          PATH: pathWithFailingOsascript(root.root),
           TMPDIR: root.root,
         },
       });
@@ -4319,7 +4325,7 @@ describe("fx ask web_fetch URLs", () => {
         width: 110,
         height: 34,
         stderrPath: join(root.root, "stderr.log"),
-        env: { ...gatewayEnv(root.home, gateway), FX_SOUND: "0", FX_AUTO_UPGRADE: "0", TMPDIR: root.root },
+        env: { ...gatewayEnv(root.home, gateway), FX_SOUND: "0", FX_AUTO_UPGRADE: "0", TMPDIR: root.root, PATH: pathWithFailingOsascript(root.root) },
       });
       try {
         await session.waitForComposer(TIMEOUT);
