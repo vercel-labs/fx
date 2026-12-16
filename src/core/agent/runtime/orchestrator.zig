@@ -682,13 +682,22 @@ fn observe_steering_boundary(
 /// Adds each boundary message to the turn, framed by who wrote it: the
 /// user's as a live user update, a parent agent's as that agent's feedback,
 /// and a subagent's as the untrusted report it already is, never the
-/// user's.
-fn append_steering_guidance(
+/// user's. A live steering correction comes with fx's note to recheck the
+/// work done meanwhile (`runtime_execution_memory.appendCorrection`). Public
+/// for the lab of `tests/tla/drivers/live_steering/delivery.ts`, which frames
+/// what a boundary takes through it.
+pub fn append_steering_guidance(
     arena: Allocator,
     within_turn_suffix: *std.ArrayList(ChatMessage),
     guidance: []const worker_runtime.SteeringMessage,
 ) !void {
+    var noted = false;
     for (guidance) |message| {
+        if (message.correction) |correction| {
+            try runtime_execution_memory.appendCorrection(arena, within_turn_suffix, if (noted) .later_at_boundary else .first_at_boundary, message.text, message.input_id, correction.question, correction.answer);
+            noted = true;
+            continue;
+        }
         try within_turn_suffix.append(arena, .{
             .role = .user,
             .content = try framedMessage(arena, message.author, message.text),
@@ -10361,8 +10370,10 @@ fn processQueuedPromptInner(
     turn_hooks.sessionStart(arena, job.history.len > 0);
     var prompt_context: ?[]const u8 = null;
     if (comptime !host_target.is_wasm) {
+        // A live steering correction passed the submit hook when its host admitted it, before the Fast Talker
+        // read it, so it does not pass it twice.
         const person_prompt = config.origin == .root and job.author == .user and job.mail == .none and
-            job.resumed.checkpoint == null and job.resumed.request == null;
+            job.resumed.checkpoint == null and job.resumed.request == null and job.correction == null;
         if (person_prompt) {
             const applied = turn_hooks.userPromptSubmit(arena, job.prompt);
             if (applied.blocked_notice) |notice| {
@@ -10396,6 +10407,11 @@ fn processQueuedPromptInner(
             .context_note = true,
         });
         debug_trace.logf("context", "stale shell handles note queued turn_start=true recovered_messages={d}", .{within_turn_suffix.items.len - 1});
+    }
+    // A correction that starts follow-up work gets fx's note after its own message, and its answer, if any,
+    // as the user's next message (`tests/tla/live_steering/WorkerDelivery.tla` StartTurn).
+    if (job.correction) |correction| {
+        try runtime_execution_memory.appendCorrection(arena, &within_turn_suffix, .turn_prompt, job.prompt, job.input_id, correction.question, correction.answer);
     }
 
     // Reuse request storage across steps. On macOS, return its pages at turn

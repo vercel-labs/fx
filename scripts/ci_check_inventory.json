@@ -1031,6 +1031,20 @@
     },
     {
       "job": "checks-models",
+      "step": "Walk the worker's delivery of live steering corrections along its model",
+      "job_if": "",
+      "if": "",
+      "job_continue_on_error": "",
+      "continue_on_error": "",
+      "working_directory": "",
+      "shell": "",
+      "required_by": [
+        "Build & Test"
+      ],
+      "run": "TLA2TOOLS_JAR=\"$RUNNER_TEMP/tla2tools.jar\" bun tests/tla/drivers/live_steering/delivery.ts"
+    },
+    {
+      "job": "checks-models",
       "step": "Walk the Fast Talker attempts and live steering along their model",
       "job_if": "",
       "if": "",

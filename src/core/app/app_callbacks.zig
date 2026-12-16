@@ -1068,20 +1068,12 @@ pub fn Bindings(comptime App: type) type {
             );
             return switch (result) {
                 .continue_turn => |owned| .{
-                    .continue_turn = try copyOwnedSteering(arena, owned),
+                    .continue_turn = try worker_runtime.moveSteeringMessages(arena, std.heap.c_allocator, owned),
                 },
                 .none => .none,
                 .handoff => .handoff,
                 .interrupt => .interrupt,
             };
-        }
-
-        fn copyOwnedSteering(arena: std.mem.Allocator, owned: []worker_runtime.SteeringMessage) ![]worker_runtime.SteeringMessage {
-            if (owned.len == 0) return &.{};
-            defer worker_runtime.freeSteeringMessages(std.heap.c_allocator, owned);
-            const result = try arena.alloc(worker_runtime.SteeringMessage, owned.len);
-            for (owned, result) |message, *dest| dest.* = .{ .text = try arena.dupe(u8, message.text), .author = message.author, .input_id = message.input_id };
-            return result;
         }
 
         fn agentAppendStaticContext(ctx: *anyopaque, arena: Allocator, messages: *std.ArrayList(ChatMessage)) !void {
@@ -4054,7 +4046,7 @@ test "agentAskDailyLimit formats question and options per route with no retry" {
     try std.testing.expectEqualStrings("Cancel this turn", app.agent().worker.recovery_options.items[2]);
 }
 
-test "eb03: copyOwnedSteering preserves input_id across arena copy" {
+test "eb03: moveSteeringMessages preserves input_id and a correction across arena copy" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -4064,6 +4056,7 @@ test "eb03: copyOwnedSteering preserves input_id across arena copy" {
         .text = try std.heap.c_allocator.dupe(u8, "first"),
         .author = .user,
         .input_id = 77,
+        .correction = .{ .input = 3, .question = try std.heap.c_allocator.dupe(u8, "which?"), .answer = try std.heap.c_allocator.dupe(u8, "this") },
     };
     owned[1] = .{
         .text = try std.heap.c_allocator.dupe(u8, "second"),
@@ -4071,12 +4064,16 @@ test "eb03: copyOwnedSteering preserves input_id across arena copy" {
         .input_id = null,
     };
 
-    const copied = try Bindings(FakeApp).copyOwnedSteering(arena, owned);
+    const copied = try worker_runtime.moveSteeringMessages(arena, std.heap.c_allocator, owned);
     try std.testing.expectEqual(@as(usize, 2), copied.len);
     try std.testing.expectEqualStrings("first", copied[0].text);
     try std.testing.expectEqual(@as(?u64, 77), copied[0].input_id);
+    try std.testing.expectEqual(@as(u64, 3), copied[0].correction.?.input);
+    try std.testing.expectEqualStrings("which?", copied[0].correction.?.question.?);
+    try std.testing.expectEqualStrings("this", copied[0].correction.?.answer.?);
     try std.testing.expectEqualStrings("second", copied[1].text);
     try std.testing.expectEqual(@as(?u64, null), copied[1].input_id);
+    try std.testing.expect(copied[1].correction == null);
 }
 
 test "eb03: buildWorkerDeps wires withdraw_accepted_input only when v2 session is active" {

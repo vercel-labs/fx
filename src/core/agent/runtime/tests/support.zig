@@ -468,6 +468,8 @@ pub const FakeGateway = struct {
             request.attempt_evidence.expired_wait = completion.expired_wait;
             return err;
         }
+        // A response came back, as a real transport tells the gate at its first byte.
+        request.delivery.confirmDelivery();
 
         if (completion.cancel_before_output) {
             request.cancel_flag.store(true, .seq_cst);
@@ -990,6 +992,8 @@ pub const FakeAgentRuntimeDeps = struct {
     steering_messages: []const []const u8 = &.{},
     /// Who wrote the fake's steering messages.
     steering_author: worker_runtime.MessageAuthor = .user,
+    /// The fake's steering messages are live steering corrections, numbered from 1 in order.
+    steering_corrections: bool = false,
     steering_take_at: usize = 1,
     steering_take_count: usize = 0,
     /// The steering at `steering_take_at` cannot join the turn, as a
@@ -1015,6 +1019,9 @@ pub const FakeAgentRuntimeDeps = struct {
     /// Whether `steering_worker` had closed the turn to steering and mail as each model request was admitted.
     steering_closed_at_admit: [4]?bool = @splat(null),
     admitted_by_worker: usize = 0,
+    /// Tells `steering_worker` when a request is withdrawn and when its first response byte comes back, as the
+    /// app's callbacks do.
+    worker_confirms: bool = false,
     /// Closes `steering_worker`'s queue for the exit as the first model request is about to leave, as an
     /// exit that begins then does, and keeps its count in `exit_count` and what was still queued in
     /// `exit_queue_left`.
@@ -1052,6 +1059,9 @@ pub const FakeAgentRuntimeDeps = struct {
         },
         /// Posts it as a subagent's report, the way mail reaches the worker, instead of typing it.
         mail: bool = false,
+        /// Posts it as the live steering correction with this input, as live steering's `post` does, instead
+        /// of typing it.
+        correction: ?u64 = null,
         admitted: bool = false,
         /// Whether its admission asked the turn to stop at once.
         cut_short: bool = false,
@@ -1066,6 +1076,8 @@ pub const FakeAgentRuntimeDeps = struct {
         steer.in_tools_phase = worker.tool_phase_step_id != null;
         if (steer.mail) {
             try postReport(self.alloc, worker, steer.text);
+        } else if (steer.correction) |input| {
+            try postCorrection(self.alloc, worker, steer.text, input);
         } else {
             try admitTypedPrompt(self.alloc, worker, steer.text, false);
         }
@@ -1094,6 +1106,31 @@ pub const FakeAgentRuntimeDeps = struct {
             .permission_mode = .auto,
             .history = history,
             .grants = grants,
+        });
+    }
+
+    /// Posts `text` into `worker` as live steering correction `input`. The worker owns it once it takes it.
+    fn postCorrection(alloc: Allocator, worker: *worker_runtime.WorkerRuntime, text: []const u8, input: u64) !void {
+        const prompt_text = try alloc.dupe(u8, text);
+        errdefer alloc.free(prompt_text);
+        const model = try alloc.dupe(u8, "provider/model");
+        errdefer alloc.free(model);
+        const api_key = try alloc.dupe(u8, "key");
+        errdefer alloc.free(api_key);
+        const history = try alloc.alloc(types.HistoryTurn, 0);
+        errdefer alloc.free(history);
+        const grants = try alloc.alloc(types.PermissionGrant, 0);
+        errdefer alloc.free(grants);
+        try worker.postCorrection(alloc, .{
+            .author = .user,
+            .prompt = prompt_text,
+            .images = &.{},
+            .model = model,
+            .api_key = api_key,
+            .permission_mode = .auto,
+            .history = history,
+            .grants = grants,
+            .correction = .{ .input = input },
         });
     }
 
@@ -1268,6 +1305,8 @@ pub const FakeAgentRuntimeDeps = struct {
             .model_catalog_failure = catalogFailure,
             .admit_model_request = if (self.steering_worker != null) admitWorkerModelRequest else null,
             .deliver_model_request = if (self.steering_worker != null) deliverWorkerModelRequest else null,
+            .withdraw_model_request = if (self.steering_worker != null and self.worker_confirms) withdrawWorkerModelRequest else null,
+            .confirm_model_request = if (self.steering_worker != null and self.worker_confirms) confirmWorkerModelRequest else null,
             .take_steering_boundary = if (self.steering_worker != null)
                 takeWorkerSteeringBoundary
             else if (self.steering_messages.len > 0 or
@@ -1472,7 +1511,11 @@ pub const FakeAgentRuntimeDeps = struct {
         if (source.len == 0) return if (kind == .cancelled) .interrupt else .none;
         self.texts_at_steering_take = self.texts.items.len;
         const messages = try arena.alloc(worker_runtime.SteeringMessage, source.len);
-        for (source, messages) |text, *copy| copy.* = .{ .text = try arena.dupe(u8, text), .author = self.steering_author };
+        for (source, messages, 1..) |text, *copy, input| copy.* = .{
+            .text = try arena.dupe(u8, text),
+            .author = self.steering_author,
+            .correction = if (self.steering_corrections) .{ .input = input } else null,
+        };
         return .{ .continue_turn = messages };
     }
 
@@ -1505,6 +1548,16 @@ pub const FakeAgentRuntimeDeps = struct {
         return worker.deliverModelRequest(turn_id);
     }
 
+    fn withdrawWorkerModelRequest(raw: *anyopaque, turn_id: u64) void {
+        const self: *FakeAgentRuntimeDeps = @ptrCast(@alignCast(raw));
+        self.steering_worker.?.withdrawModelRequest(turn_id);
+    }
+
+    fn confirmWorkerModelRequest(raw: *anyopaque, turn_id: u64) void {
+        const self: *FakeAgentRuntimeDeps = @ptrCast(@alignCast(raw));
+        self.steering_worker.?.confirmModelRequest(turn_id);
+    }
+
     /// Takes steering from `steering_worker` and copies it into the turn's
     /// arena, as the app's callback does.
     fn takeWorkerSteeringBoundary(
@@ -1524,12 +1577,7 @@ pub const FakeAgentRuntimeDeps = struct {
             .retry_wait => {},
         };
         return switch (result) {
-            .continue_turn => |owned| blk: {
-                defer worker_runtime.freeSteeringMessages(self.alloc, owned);
-                const messages = try arena.alloc(worker_runtime.SteeringMessage, owned.len);
-                for (owned, messages) |message, *copy| copy.* = .{ .text = try arena.dupe(u8, message.text), .author = message.author, .input_id = message.input_id };
-                break :blk .{ .continue_turn = messages };
-            },
+            .continue_turn => |owned| .{ .continue_turn = try worker_runtime.moveSteeringMessages(arena, self.alloc, owned) },
             .none => .none,
             .handoff => .handoff,
             .interrupt => .interrupt,
