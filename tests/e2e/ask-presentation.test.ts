@@ -664,7 +664,12 @@ describe("fx ask presentation", () => {
   }, TIMEOUT);
 
   test("a FX_GATEWAY_BASE_URL whose host holds a key, whole or ended by a cut marker, shows none of the URL", async () => {
-    for (const base of ["https://sk-proj-abc.../v1", "https://ghp_SplitSecret123456\u2026/v1?q=zig"]) {
+    for (const base of [
+      "https://sk-proj-abc.../v1",
+      "https://ghp_SplitSecret123456\u2026/v1?q=zig",
+      "https://api.sk-proj-abc.../v1",
+      "https://AKIAIOSFODNN7EXAMPLE.example.com/v1",
+    ]) {
       const root = createRoot();
       const gateway = startFakeGateway([fakeGatewayFinalText("Still answering.\n")]);
       gateways.push(gateway);
@@ -679,7 +684,7 @@ describe("fx ask presentation", () => {
       const warnings = result.stderr.split("\n").filter((line) => line.includes("FX_GATEWAY_BASE_URL="));
       expect(warnings, base).toHaveLength(1);
       expect(warnings[0], base).toStartWith("fx ask: warning: FX_GATEWAY_BASE_URL=[redacted URL] is ignored:");
-      for (const secret of ["sk-proj", "SplitSecret"]) expect(result.stderr + result.stdout, base).not.toContain(secret);
+      for (const secret of ["sk-proj", "SplitSecret", "IOSFODNN7"]) expect(result.stderr + result.stdout, base).not.toContain(secret);
       expect(JSON.parse(result.stdout).output).toBe("Still answering.\n");
     }
   }, TIMEOUT * 2);
@@ -4102,11 +4107,22 @@ describe("fx ask web_fetch URLs", () => {
     { id: "cut_path", toolName: "web_fetch", input: { url: "https://example.com/hooks/ghp_SplitSecret123456..." } },
     { id: "cut_query", toolName: "web_fetch", input: { url: "https://example.com/p?x=sk-proj-abc\u2026" } },
     { id: "cut_args", toolName: "grep_files", input: { pattern: "ghp_SplitSecret123456... \u001b(0sk-proj-abc..." } },
+    // A key in a later label of a host, or one that a `.` ends.
+    { id: "host_label", toolName: "web_fetch", input: { url: "https://api.sk-proj-abc.../x" } },
+    { id: "host_aws", toolName: "web_fetch", input: { url: "https://AKIAIOSFODNN7EXAMPLE.example.com/x" } },
+    { id: "host_nested", toolName: "web_fetch", input: { url: "https://example.com/p/https://api.sk-proj-abc.../x" } },
   ];
+
+  function denyAllFetchRoot() {
+    const root = createRoot();
+    mkdirSync(join(root.home, ".fx"), { recursive: true });
+    writeFileSync(join(root.home, ".fx", "settings.json"), JSON.stringify({ permission: { web_fetch: { "domain:*": "deny" } } }));
+    return root;
+  }
 
   test("fx ask --json and --stream-events name no key that a cut marker ends in a fetch's URL or a tool's arguments", async () => {
     for (const mode of ["--json", "--stream-events"]) {
-      const root = fetchRoot();
+      const root = denyAllFetchRoot();
       const gateway = startFakeGateway([
         fakeGatewaySse([
           ...cutShortCalls.map((call) => ({ type: "tool-call", toolCallId: call.id, toolName: call.toolName, input: call.input })),
@@ -4122,7 +4138,7 @@ describe("fx ask web_fetch URLs", () => {
       });
       expect(result.code, `${mode}: ${result.stderr}`).toBe(0);
       expect(result.stdout, mode).toContain("FX6588_ASK_DONE");
-      for (const secret of ["SplitSecret", "sk-proj"]) {
+      for (const secret of ["SplitSecret", "sk-proj", "IOSFODNN7"]) {
         expect(result.stdout, mode).not.toContain(secret);
         expect(result.stderr, mode).not.toContain(secret);
       }
@@ -4130,7 +4146,7 @@ describe("fx ask web_fetch URLs", () => {
         const records = JSON.parse(result.stdout).tool_calls;
         for (const call of cutShortCalls) {
           const record = records.find((entry: { call_id: string }) => entry.call_id === call.id);
-          expect(JSON.stringify(record?.arguments), call.id).toContain("[redacted]");
+          expect(JSON.stringify(record?.arguments), call.id).toContain("[redacted");
         }
         continue;
       }
