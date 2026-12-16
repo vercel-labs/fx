@@ -137,6 +137,9 @@ pub const Input = struct {
     /// sets it: a rule file's deletion is news only where its path's rules
     /// allow a read. A tool call keeps failing on a missing path.
     judge_missing_path: bool = false,
+    /// The chat whose call is admitted, for its review's trace record
+    /// (`diagnostics.openChat`).
+    trace_chat: u64 = 0,
 };
 
 fn registeredTool(input: Input, name: []const u8) ?*const tool_dispatch.Tool {
@@ -1324,6 +1327,7 @@ fn reviewedActionText(action: permission_auto_classifier.Action) []const u8 {
 /// Records a review for `/trace`. With no reviewed action, as when no review
 /// could start, the call's own arguments stand in for it.
 fn recordAutoReview(
+    chat: u64,
     call: ToolCall,
     review_turn: ?permission_auto_classifier.ReviewTurnContext,
     action: ?permission_auto_classifier.Action,
@@ -1335,6 +1339,7 @@ fn recordAutoReview(
         .outcome = trace.outcome,
         .risk = trace.risk,
         .origin = traceOrigin(review_turn),
+        .chat = chat,
         .elapsed_ms = @intCast(std.math.clamp(ended_ms - started_ms, 0, std.math.maxInt(u32))),
         .call_id = call.id,
         .tool_name = call.name,
@@ -1354,6 +1359,7 @@ pub fn recordReusedReviewHold(
     call: ToolCall,
     hold: command_admission.PermissionOutcome,
     from_subagent: bool,
+    chat: u64,
 ) void {
     const evidence_incomplete = hold.denial_reason == .review_evidence_incomplete;
     const caution = hold.auto_review_result;
@@ -1362,6 +1368,7 @@ pub fn recordReusedReviewHold(
         .risk = if (caution) |result| traceRisk(result.risk) else .none,
         .origin = if (from_subagent) .subagent else .root,
         .reused = true,
+        .chat = chat,
         .call_id = call.id,
         .tool_name = call.name,
         .action = call.arguments_json,
@@ -1392,7 +1399,7 @@ fn reviewerUnavailableOutcome(
 ) !command_admission.PermissionOutcome {
     traceReviewerUnavailable(call, failure);
     const now_ms = io_mod.milliTimestamp();
-    recordAutoReview(call, input.permission_review_turn, null, .{ .outcome = .unavailable, .reason = @tagName(failure) }, now_ms, now_ms);
+    recordAutoReview(input.trace_chat, call, input.permission_review_turn, null, .{ .outcome = .unavailable, .reason = @tagName(failure) }, now_ms, now_ms);
     return .{
         .decision = .deny,
         .denial_reason = .review_unavailable,
@@ -1628,13 +1635,13 @@ fn runAutomaticReview(
             "event=auto_review_result tool_name={s} decision=cancelled_or_error fallback_reason={s} elapsed_ms={d} execution_started=false call_id={s}",
             .{ call.name, @errorName(err), io_mod.milliTimestamp() - started_ms, call.id },
         );
-        recordAutoReview(call, request.review_turn, request.action, .{ .outcome = .@"error", .reason = @errorName(err), .attempts = traceAttempts(arena, request), .attempts_omitted = traceAttemptsOmitted(request) }, started_ms, io_mod.milliTimestamp());
+        recordAutoReview(input.trace_chat, call, request.review_turn, request.action, .{ .outcome = .@"error", .reason = @errorName(err), .attempts = traceAttempts(arena, request), .attempts_omitted = traceAttemptsOmitted(request) }, started_ms, io_mod.milliTimestamp());
         return err;
     };
     var trace = reviewTraceOf(review);
     trace.attempts = traceAttempts(arena, request);
     trace.attempts_omitted = traceAttemptsOmitted(request);
-    recordAutoReview(call, request.review_turn, request.action, trace, started_ms, io_mod.milliTimestamp());
+    recordAutoReview(input.trace_chat, call, request.review_turn, request.action, trace, started_ms, io_mod.milliTimestamp());
     switch (review) {
         .valid => |result| debug_trace.logf(
             "permission",
@@ -8529,6 +8536,49 @@ test "an instruction file outside the workspace whose folder became a file gets 
         }};
         input.permission_rules = if (case.pattern == null) .{} else .{ .rules = &rules };
         try std.testing.expectEqual(case.readable, try instructionReadAllowed(input, arena, rules_path, .ask, &.{}));
+    }
+}
+
+test "an instruction file below a symlink to a file in a denied folder gets the denied folder's answer" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
+    try tmp.dir.createDirPath(io_mod.getIo(), "secret");
+    try tmp.dir.createDirPath(io_mod.getIo(), "front");
+    var plain = try tmp.dir.createFile(io_mod.getIo(), "secret/plain", .{ .truncate = true });
+    plain.close(io_mod.getIo());
+    try tmp.dir.symLink(io_mod.getIo(), "../secret/plain", "front/to_file", .{});
+    try tmp.dir.symLink(io_mod.getIo(), "../secret/plain/inner", "front/through_file", .{});
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace);
+    const front = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "front");
+    defer alloc.free(front);
+    const secret = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "secret");
+    defer alloc.free(secret);
+    const secret_pattern = try alloc.print("{s}/**", .{secret});
+    defer alloc.free(secret_pattern);
+
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var worker: WorkerRuntime = .{};
+    defer worker.deinit(alloc);
+    var input = testInputWithClassifier(&worker, permission_auto_classifier.Classifier.disabled());
+    input.workspace_root = workspace;
+    input.tool_registry = .{ .tools = &.{test_builtin_tools.read_file} };
+    var rules = [_]types.PermissionRule{.{
+        .permission = @constCast("read"),
+        .pattern = secret_pattern,
+        .action = .deny,
+    }};
+
+    for ([_][]const u8{ "to_file/AGENTS.md", "to_file/sub/AGENTS.md", "through_file/AGENTS.md" }) |below| {
+        const rules_path = try std.Io.Dir.path.join(arena, &.{ front, below });
+        input.permission_rules = .{};
+        try std.testing.expect(try instructionReadAllowed(input, arena, rules_path, .ask, &.{}));
+        input.permission_rules = .{ .rules = &rules };
+        try std.testing.expect(!try instructionReadAllowed(input, arena, rules_path, .ask, &.{}));
     }
 }
 

@@ -1536,6 +1536,48 @@ while :; do sleep 1; done
     expect(gateway.requests.some((request) => request.body.includes("SYNC_BEFORE_SEND_520"))).toBe(false);
   }, TIMEOUT * 3);
 
+  // A machine crash keeps only synced bytes, so a tool may run only once the
+  // write that saves its call as running is synced: else the next launch
+  // could lose the call and run it again unwarned (D124).
+  test.skipIf(!PRELOADS_LIBRARIES)("a tool call the disk does not take never runs", async () => {
+    root = realpathSync(mkdtempSync(join(tmpdir(), "fx-sync-before-tools-")));
+    const home = join(root, "home"), workspace = join(root, "workspace");
+    mkdirSync(join(home, ".fx"), { recursive: true }); mkdirSync(workspace);
+    writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ sandbox: "none", permission_mode: "full-access", permission: {} }));
+    const library = join(root, process.platform === "darwin" ? "sync-fault.dylib" : "sync-fault.so");
+    const compiled = Bun.spawnSync(["cc", ...(process.platform === "darwin" ? ["-dynamiclib"] : ["-shared", "-fPIC"]),
+      "-O2", "-Wall", "-Wextra", join(import.meta.dirname, "fixtures", "session-sync-fault.c"), "-o", library,
+      ...(process.platform === "darwin" ? [] : ["-ldl"])]);
+    expect(compiled.exitCode).toBe(0);
+    const effect = join(workspace, "effect.txt");
+    gateway = startFakeGateway([
+      fakeGatewayFinalText("SEED_REPLY_525"),
+      fakeShellRun("call_effect_525", `printf X > ${shellQuote(effect)}`),
+      fakeGatewayFinalText("MUST_NOT_BE_ASKED_525"),
+    ]);
+    const env = { HOME: home, AI_GATEWAY_API_KEY: "fake-sync-before-tools", VERCEL_OIDC_TOKEN: undefined,
+      FX_DISABLE_KEYCHAIN: "1", FX_TEST_SKIP_ONBOARDING: "1", FX_SOUND: "0", FX_AUTO_UPGRADE: "0",
+      FX_PERMISSION_MODE: "full-access", FX_MODEL: FAKE_GATEWAY_MODEL, FX_GATEWAY_BASE_URL: gateway.baseUrl,
+      FX_GATEWAY_CHAT_URL: gateway.chatUrl, FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl,
+      FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models` };
+    const seeded = await runFx(["ask", "--json", "Seed the session."], { cwd: workspace, env, timeoutMs: TIMEOUT });
+    expect(seeded.code).toBe(0);
+    const id = JSON.parse(seeded.stdout).session_id;
+    const arm = join(root, "armed"), receipt = join(root, "injected.txt");
+    writeFileSync(arm, "armed");
+    session = await TmuxSession.create({ cmd: `${shellQuote(FX_BIN)} --resume ${shellQuote(id)}`, cwd: workspace,
+      isolated: true, width: 110, height: 30,
+      env: { ...env, [process.platform === "darwin" ? "DYLD_INSERT_LIBRARIES" : "LD_PRELOAD"]: library,
+        FX_TEST_SYNC_TARGET: join(sessionDir(home, id), "log.jsonl"), FX_TEST_SYNC_ARM: arm, FX_TEST_SYNC_RECORD: receipt,
+        FX_TEST_SYNC_MATCH: '"type":"tool_running"' } });
+    await session.waitForStableComposer(TIMEOUT);
+    await session.sendText("RUN_EFFECT_525");
+    await session.waitForAllText(["RUN_EFFECT_525", "Couldn't save this turn"], TIMEOUT);
+    expect(existsSync(receipt)).toBe(true);
+    expect(existsSync(effect)).toBe(false);
+    expect(gateway.requests).toHaveLength(2);
+  }, TIMEOUT * 3);
+
   // The same failed sync under `fx ask`: the turn fails without its request,
   // and the trace names the sync that failed.
   test.skipIf(!PRELOADS_LIBRARIES)("an fx ask prompt the disk does not take never leaves fx, and the trace names the failed sync", async () => {

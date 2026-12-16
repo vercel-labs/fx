@@ -4301,8 +4301,21 @@ const GatewayReplayBuilder = struct {
         self.needed = true;
     }
 
+    // Without positions a terminal reply puts all text after its searches,
+    // and a local tool joins the preceding batch of provider calls.
+    fn hasProviderContinuation(self: *const GatewayReplayBuilder, calls: []const types.ToolCall) bool {
+        if (calls.len == 0 or calls[0].provider_result == null) return false;
+        for (calls[1..]) |call| if (call.provider_result == null) return true;
+        var saw_text = false;
+        for (self.parts.items) |part| {
+            if (part.kind == .text and part.length != 0) saw_text = true;
+            if (part.kind == .tool_call and saw_text) return true;
+        }
+        return false;
+    }
+
     fn finish(self: *GatewayReplayBuilder, content: []const u8, calls: []const types.ToolCall) !?[]u8 {
-        if (!self.needed) return null;
+        if (!self.needed and !self.hasProviderContinuation(calls)) return null;
         var out: std.Io.Writer.Allocating = .init(self.alloc);
         errdefer out.deinit();
         try out.writer.writeByte('[');
@@ -5574,15 +5587,11 @@ fn materializeToolCalls(
 fn replyAdmittedSoFar(
     alloc: std.mem.Allocator,
     accumulators: []const SseToolCallAccumulator,
-    identity_failure: ?types.ProviderResultIdentityFailure,
 ) !bool {
     const calls = try alloc.alloc(types.ToolCall, accumulators.len);
     defer alloc.free(calls);
     for (accumulators, calls) |*acc, *call| call.* = acc.borrowedCall();
-    return types.admissionBeforeProviderResults(.{
-        .tool_calls = calls,
-        .provider_result_identity_failure = identity_failure,
-    }) == .admitted;
+    return types.admissionBeforeProviderResults(.{ .tool_calls = calls }) == .admitted;
 }
 
 fn extractFirstJsonStringValue(args: []const u8) ?[]const u8 {
@@ -5937,6 +5946,9 @@ fn consumeSseStreamTraced(
     var finish_debit: gateway_charge.Debit = .absent;
     var generation_metadata_invalid = false;
     var provider_result_identity_failure: ?types.ProviderResultIdentityFailure = null;
+    // Result bytes do not change admission. Check a parallel batch once,
+    // until another call arrives or the stream reports an identity error.
+    var admitted_calls: usize = 0;
     // The finish named a gateway stream timeout.
     var finish_timeout = false;
     var error_event_class: ?ErrorEventClass = null;
@@ -6362,7 +6374,10 @@ fn consumeSseStreamTraced(
             // breaks its admission, so none of its calls may show as done
             // before then.
             if (!preliminary) if (on_provider_tool_result) |callback| {
-                if (try replyAdmittedSoFar(alloc, scope.tool_accumulators.items, provider_result_identity_failure)) {
+                if (provider_result_identity_failure == null and (admitted_calls == scope.tool_accumulators.items.len or
+                    try replyAdmittedSoFar(alloc, scope.tool_accumulators.items)))
+                {
+                    admitted_calls = scope.tool_accumulators.items.len;
                     callback(callback_ctx, acc.borrowedCall());
                 }
             };
@@ -6403,7 +6418,11 @@ fn consumeSseStreamTraced(
     // and the block it wrote is replayed like any finished reply.
     const compaction_finish = finish_reason_holder == .other and std.mem.eql(u8, finish_raw.slice(), "compaction");
     if (finish_reason_holder == .stop or finish_reason_holder == .tool_calls or compaction_finish) {
-        completion.provider_state_json = try scope.replay.finish(completion.content orelse "", completion.tool_calls);
+        completion.provider_state_json = scope.replay.finish(completion.content orelse "", completion.tool_calls) catch |err| switch (err) {
+            // The replay writes only to an allocating buffer, not the network.
+            error.WriteFailed => return error.OutOfMemory,
+            else => return err,
+        };
     } else if (finish_reason_holder == .length) {
         // fx runs the calls a cut reply finished, and the next request must
         // carry their provider state, such as Gemini's thought signatures.
@@ -6411,7 +6430,7 @@ fn consumeSseStreamTraced(
         // replayed; the next request then goes without provider state, as a
         // cut reply's always did, so a cut reply never fails here.
         completion.provider_state_json = scope.replay.finish(completion.content orelse "", completion.tool_calls) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
+            error.OutOfMemory, error.WriteFailed => return error.OutOfMemory,
             else => null,
         };
     }
@@ -7517,6 +7536,36 @@ test "a refusal's error event keeps the provider's whole message with its link" 
     var long = try testStreamOutcome("data: {\"type\":\"error\",\"error\":{\"code\":\"cyber_policy\",\"message\":\"" ++ filler ++ " see https://platform.openai.com/settings\"}}\n\n" ++ test_error_finish);
     defer deinitGatewayCompletion(std.testing.allocator, &long);
     try std.testing.expectEqualStrings("cyber_policy: " ++ filler ++ " see...", long.provider_failure_detail.?);
+}
+
+test "a provider failure detail keeps no start of a key fx does not hold that its cut splits" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    // None of these is the key fx sent, so only the shown text's mask can find
+    // them: whole, by the `...` or `…` the provider cut one short with, or by
+    // the `Bearer ` before it.
+    const cut = provider_failure_detail_max_bytes - "...".len;
+    for ([_][]const u8{
+        "vck_LeakWhole0123456789abcdefgh",
+        "vck_LeakCut...",
+        "vck_LeakCut\u{2026}",
+        "ghp_Leak" ++ text_utils.repeat("A", 32),
+        "Bearer tokenLeak0123456789abcdef",
+    }) |key| {
+        for (1..key.len + 1) |before_cut| {
+            const lead = try arena.alloc(u8, cut - before_cut - 1);
+            @memset(lead, 'x');
+            const text = try std.mem.concat(arena, u8, &.{ lead, " ", key, " and more of the provider's text" });
+            var detail: FailureDetail = .{};
+            try replaceProviderFailureDetail(alloc, &detail, text);
+            defer alloc.free(detail.text.?);
+            const shown = try text_utils.maskSecretsCutShort(arena, detail.text.?);
+            try std.testing.expect(std.mem.find(u8, shown, "Leak") == null);
+            try std.testing.expect(std.mem.startsWith(u8, detail.text.?, lead));
+        }
+    }
 }
 
 const test_filter_message = "Output blocked by content filtering policy";
@@ -10582,6 +10631,29 @@ fn checkConsumeSseAllocationFailures(alloc: std.mem.Allocator) !void {
         types.AuthoritativeToolAdmission.admitted,
         types.authoritativeToolAdmission(completion),
     );
+}
+
+test "plain text after a provider search keeps its position across allocation failures" {
+    const Check = struct {
+        fn run(alloc: std.mem.Allocator) !void {
+            const payload =
+                "data: {\"type\":\"tool-call\",\"toolCallId\":\"s\",\"toolName\":\"exa_search\",\"input\":{},\"providerExecuted\":true}\n\n" ++
+                "data: {\"type\":\"tool-result\",\"toolCallId\":\"s\",\"result\":{\"results\":[]}}\n\n" ++
+                "data: {\"type\":\"text-delta\",\"id\":\"t\",\"delta\":\"Reading.\"}\n\n" ++
+                "data: {\"type\":\"tool-call\",\"toolCallId\":\"r\",\"toolName\":\"read_file\",\"input\":{}}\n\n" ++
+                "data: {\"type\":\"finish\",\"finishReason\":{\"unified\":\"tool-calls\"}}\n\n";
+            var reader = std.Io.Reader.fixed(payload);
+            var cancelled = std.atomic.Value(bool).init(false);
+            var completion = try consumeSseStream(alloc, &reader, undefined, chunk, null, &cancelled);
+            defer deinitGatewayCompletion(alloc, &completion);
+            try std.testing.expectEqualStrings(
+                \\[{"type":"tool-call","toolCallId":"s"},{"type":"text","offset":0,"length":8},{"type":"tool-call","toolCallId":"r"}]
+            , completion.provider_state_json orelse return error.TestExpectedProviderReplay);
+        }
+
+        fn chunk(_: *anyopaque, _: []const u8) void {}
+    };
+    try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, Check.run, .{});
 }
 
 test "consumeSseStream frees all response state across allocation failures" {
