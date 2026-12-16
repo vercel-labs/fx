@@ -13,6 +13,7 @@ const auto_review_metrics = @import("auto_review_metrics.zig");
 const compactor = @import("../compactor/compactor.zig");
 const model_catalog_metrics = @import("model_catalog_metrics.zig");
 const output_limit_metrics = @import("output_limit_metrics.zig");
+const inflight_metrics = @import("inflight_metrics.zig");
 const sign_in_trace = @import("../auth/sign_in_trace.zig");
 const io_mod = @import("../shared/io.zig");
 const os_errors = @import("../shared/os_errors.zig");
@@ -61,6 +62,35 @@ pub const OutputLimitStop = output_limit_metrics.Stop;
 pub const OutputLimitRecord = output_limit_metrics.Record;
 pub const OutputLimitAction = output_limit_metrics.Action;
 pub const output_limit_stop_capacity = output_limit_metrics.ring_capacity;
+pub const InFlightCall = inflight_metrics.Call;
+pub const InFlightTicket = inflight_metrics.Ticket;
+pub const in_flight_capacity = inflight_metrics.capacity;
+
+/// Starts listing a model request or tool call in `/trace` while it runs.
+/// Null when the table is full; end it with `endInFlight` either way.
+pub fn beginInFlight(call: inflight_metrics.Begin) ?InFlightTicket {
+    return inflight_metrics.begin(call);
+}
+
+/// Notes that a request in flight streamed something; `output` says it was
+/// the reply's own output.
+pub fn inFlightProgress(ticket: ?InFlightTicket, at_ms: i64, output: bool) void {
+    inflight_metrics.progress(ticket, at_ms, output);
+}
+
+pub fn endInFlight(ticket: ?InFlightTicket) void {
+    inflight_metrics.end(ticket);
+}
+
+/// Copies the calls in flight, oldest first.
+pub fn snapshotInFlight(out: []InFlightCall) usize {
+    return inflight_metrics.snapshot(out);
+}
+
+/// Calls that ran while the in-flight table was full, since fx started.
+pub fn inFlightUntrackedCount() u64 {
+    return inflight_metrics.untrackedCount();
+}
 
 /// Records a reply cut off at its output limit, and what fx did next, so
 /// `/trace` lists it as a problem without FX_TRACE.
@@ -321,6 +351,7 @@ pub fn resetSession() void {
     auto_review_metrics.reset();
     os_errors.reset(io_mod.getIo());
     output_limit_metrics.reset();
+    inflight_metrics.reset();
 }
 
 pub fn resetForTest() void {
