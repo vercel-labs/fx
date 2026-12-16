@@ -18,7 +18,7 @@ from scripts.tests.workflow_text import workflow_jobs
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 SCRIPT_PATH = REPO_ROOT / "scripts" / "detect-ci-need.sh"
 GATED_STEP = re.compile(r"needs\.ci-need\.outputs\.([a-z_]+) == 'true'")
-CHECK_OUTPUTS = frozenset({"acp", "libfx", "managed_execution", "mcp", "subagent", "transcript_window"})
+CHECK_OUTPUTS = frozenset({"acp", "libfx", "login_per_team", "managed_execution", "mcp", "subagent", "transcript_window"})
 # The job that runs the detector. The files it runs decide every check, so a
 # change to any of them starts every check.
 DETECTOR_JOB = "ci-need"
@@ -167,6 +167,7 @@ class DetectCiNeedTests(unittest.TestCase):
         subagent: bool = False,
         managed_execution: bool = False,
         acp: bool = False,
+        login_per_team: bool = False,
         **env: str,
     ) -> str:
         code, outputs, text = self.detect(**env)
@@ -179,6 +180,7 @@ class DetectCiNeedTests(unittest.TestCase):
                 "subagent": str(subagent).lower(),
                 "managed_execution": str(managed_execution).lower(),
                 "acp": str(acp).lower(),
+                "login_per_team": str(login_per_team).lower(),
             },
             outputs,
             text,
@@ -195,6 +197,7 @@ class DetectCiNeedTests(unittest.TestCase):
         subagent: bool = False,
         managed_execution: bool = False,
         acp: bool = False,
+        login_per_team: bool = False,
     ) -> None:
         for path in paths:
             with self.subTest(path=path):
@@ -207,6 +210,7 @@ class DetectCiNeedTests(unittest.TestCase):
                     subagent=subagent,
                     managed_execution=managed_execution,
                     acp=acp,
+                    login_per_team=login_per_team,
                 )
                 self.assertIn(path, text)
                 self.base = self.git("rev-parse", "HEAD")
@@ -279,7 +283,7 @@ class DetectCiNeedTests(unittest.TestCase):
     def test_native_keychain_needs_the_libfx_and_mcp_checks(self) -> None:
         self.commit_each((
             "src/core/hosts/native_keychain.zig",
-        ), libfx=True, mcp=True)
+        ), libfx=True, mcp=True, login_per_team=True)
 
     def test_other_host_and_mcp_fixture_files_keep_their_narrow_checks(self) -> None:
         self.commit_each((
@@ -365,6 +369,23 @@ class DetectCiNeedTests(unittest.TestCase):
             "tests/tla/submit_gate/record-design.cfg",
             "tests/tla/submit_gate/check.sh",
         ), libfx=False, mcp=False, subagent=True)
+
+    def test_login_per_team_paths_need_only_that_check(self) -> None:
+        self.commit_each((
+            "src/core/auth/oauth_session.zig",
+            "src/core/auth/login_store.zig",
+            "tests/tla/auth/LoginPerTeam.tla",
+            "tests/tla/auth/LoginPerTeam-design-b.cfg",
+            "tests/tla/auth/check.sh",
+        ), libfx=False, mcp=False, login_per_team=True)
+
+    def test_other_auth_callers_need_no_login_per_team_check(self) -> None:
+        self.write("src/core/app/app_auth_runtime.zig", "pub fn run() void {}\n")
+        self.write("tests/tla/drivers/auth/login-per-team.test.ts", "test\n")
+        self.write("tests/e2e/login-per-team.test.ts", "test\n")
+        self.commit("head")
+
+        self.assert_needs(libfx=False, mcp=False, login_per_team=False)
 
     def test_the_session_log_reserve_needs_the_libfx_and_subagent_checks(self) -> None:
         self.commit_each((
@@ -698,6 +719,7 @@ jobs:
     def test_shared_model_check_code_needs_each_check_that_loads_it(self) -> None:
         self.commit_each(
             ("tests/tla/lib/tlc.sh",), libfx=True, mcp=True, subagent=True, managed_execution=True, acp=True,
+            login_per_team=True,
         )
 
     def test_other_session_and_agent_files_need_no_subagent_check(self) -> None:
@@ -773,7 +795,8 @@ jobs:
             "scripts/clean-git.sh",
             "scripts/download-tla2tools.sh",
             "scripts/download-verified.sh",
-        ), libfx=True, mcp=True, transcript_window=True, subagent=True, managed_execution=True, acp=True)
+        ), libfx=True, mcp=True, transcript_window=True, subagent=True, managed_execution=True, acp=True,
+            login_per_team=True)
 
     def test_a_helper_only_the_subagent_drivers_load_needs_only_that_check(self) -> None:
         self.commit_each(("tests/e2e/fixtures/shared-helpers.ts",), libfx=False, mcp=False, subagent=True)
@@ -807,6 +830,7 @@ jobs:
             subagent=True,
             managed_execution=True,
             acp=True,
+            login_per_team=True,
             CI_NEED_REQUESTED="push to main",
         )
         self.assertIn("push to main", text)

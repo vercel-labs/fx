@@ -3,6 +3,7 @@
 //! and check those files. fx.sh serves a copy at each file's `$id`.
 
 const std = @import("std");
+const gateway_endpoint = @import("../gateway_endpoint/gateway_endpoint.zig");
 const settings_keys = @import("settings_keys.zig");
 const settings_store = @import("settings_store.zig");
 const shortcut_rules = @import("../shortcuts/shortcuts.zig");
@@ -161,6 +162,7 @@ fn writeKey(jw: *std.json.Stringify, key: settings_keys.Key) !void {
         .object => {
             try field(jw, "type", "object");
             if (key.fields().len > 0) try writeFields(jw, key.fields());
+            if (std.mem.eql(u8, key.name, "gateway_endpoint")) try writeGatewaySources(jw);
         },
         .shortcuts => {
             // Chord names are not listed here: the key grammar decides which are valid,
@@ -199,13 +201,34 @@ fn writeKey(jw: *std.json.Stringify, key: settings_keys.Key) !void {
     try jw.endObject();
 }
 
-/// An object of fixed string members: `properties`, `required`, and no
-/// other members.
+fn writeGatewaySources(jw: *std.json.Stringify) !void {
+    try jw.objectField("maxProperties");
+    try jw.write(@as(usize, 2));
+    try jw.objectField("oneOf");
+    try jw.beginArray();
+    try jw.write(.{ .required = &[_][]const u8{"key_file"}, .properties = .{ .base_url = .{ .pattern = gateway_endpoint.loopback_pattern } } });
+    try jw.write(.{ .required = &[_][]const u8{"auth"} });
+    try jw.endArray();
+}
+
 fn writeFields(jw: *std.json.Stringify, fields: []const settings_keys.Field) !void {
     try jw.objectField("properties");
     try jw.beginObject();
     for (fields) |member| {
         try jw.objectField(member.name);
+        if (member.kind == .bearer_auth) {
+            try jw.write(.{
+                .type = "object",
+                .description = member.description,
+                .required = &[_][]const u8{ "type", "file" },
+                .additionalProperties = false,
+                .properties = .{
+                    .type = .{ .@"const" = "bearer" },
+                    .file = .{ .type = "string", .pattern = gateway_endpoint.key_file_pattern, .maxLength = gateway_endpoint.max_key_file_name_bytes },
+                },
+            });
+            continue;
+        }
         try jw.beginObject();
         try field(jw, "description", member.description);
         try field(jw, "type", "string");
@@ -372,13 +395,22 @@ test "the schema lists gateway_endpoint's members, their bounds and the required
     try std.testing.expectEqualStrings("object", object.get("type").?.string);
     try std.testing.expect(!object.get("additionalProperties").?.bool);
     const members = object.get("properties").?.object;
-    try std.testing.expectEqual(@as(i64, 23), members.get("base_url").?.object.get("maxLength").?.integer);
+    try std.testing.expectEqual(@as(i64, gateway_endpoint.max_base_url_bytes), members.get("base_url").?.object.get("maxLength").?.integer);
     try std.testing.expectEqual(@as(i64, 64), members.get("key_file").?.object.get("maxLength").?.integer);
-    try std.testing.expectEqual(@as(usize, 2), members.count());
+    try std.testing.expectEqual(@as(usize, 3), members.count());
     const required = object.get("required").?.array.items;
-    try std.testing.expectEqual(@as(usize, 2), required.len);
+    try std.testing.expectEqual(@as(usize, 1), required.len);
     try std.testing.expectEqualStrings("base_url", required[0].string);
-    try std.testing.expectEqualStrings("key_file", required[1].string);
+    // A public URL rules out the loopback branch, even when both sources are present.
+    try std.testing.expect(object.contains("maxProperties"));
+    try std.testing.expectEqual(@as(i64, 2), object.get("maxProperties").?.integer);
+    const sources = object.get("oneOf").?.array.items;
+    try std.testing.expectEqual(@as(usize, 2), sources.len);
+    try std.testing.expectEqualStrings("key_file", sources[0].object.get("required").?.array.items[0].string);
+    try std.testing.expectEqualStrings("auth", sources[1].object.get("required").?.array.items[0].string);
+    const auth = members.get("auth").?.object.get("properties").?.object;
+    try std.testing.expectEqualStrings("bearer", auth.get("type").?.object.get("const").?.string);
+    try std.testing.expectEqualStrings(gateway_endpoint.key_file_pattern, auth.get("file").?.object.get("pattern").?.string);
     // Only the top level of the profile names it.
     const workspace = parsed.value.object.get("$defs").?.object.get("workspace").?.object.get("properties").?.object;
     try std.testing.expect(!workspace.contains("gateway_endpoint"));

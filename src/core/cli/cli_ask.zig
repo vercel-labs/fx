@@ -2413,7 +2413,9 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
             pool.init(alloc);
             scope.gateway_pool = pool;
             cfg.provider_set.useGatewayHttpPool(pool);
-            if (startup.provider == .gateway) pool.warmAsync(gateway_client.resolveChatUrlForWarmup(cfg.gateway_chat_url));
+            if (startup.provider == .gateway) {
+                if (gateway_client.resolveChatUrlForWarmup(cfg.gateway_chat_url)) |url| pool.warmAsync(url);
+            }
         } else |_| {}
     }
 
@@ -15572,9 +15574,10 @@ test "fx ask goes on with its setup while a slow Keychain read of the fx login r
     var home: @import("../auth/stored_login_testing.zig").StoredLoginHome = undefined;
     try home.install(alloc);
     defer home.deinit();
-    var keychain: oauth_session.FakeOAuthKeychain = .{ .alloc = alloc, .value = try alloc.dupe(u8, oauth_session.test_keychain_login_json), .hold_loads = .init(true) };
+    var keychain: oauth_session.FakeOAuthKeychain = .{ .alloc = alloc, .hold_loads = .init(true) };
     defer keychain.deinit();
     keychain.install();
+    try oauth_session.seedLoginForTest(alloc, &keychain, oauth_session.test_keychain_login_json);
     defer oauth_session.FakeOAuthKeychain.uninstall();
     setup_keychain = &keychain;
     defer setup_keychain = null;
@@ -15629,9 +15632,10 @@ test "fx ask reads the fx login from the store once, and every later read still 
     const login = "{\"version\":1,\"issuer\":\"https://vercel.com\",\"client_id\":\"client\"," ++
         "\"access_token\":\"keychain-access\",\"refresh_token\":\"refresh\",\"expires_at_ms\":4102444800000," ++
         "\"scope\":\"openid offline_access\",\"token_type\":\"Bearer\",\"team_id\":\"team_fixture\"}";
-    var keychain: oauth_session.FakeOAuthKeychain = .{ .alloc = alloc, .value = try alloc.dupe(u8, login) };
+    var keychain: oauth_session.FakeOAuthKeychain = .{ .alloc = alloc };
     defer keychain.deinit();
     keychain.install();
+    try oauth_session.seedLoginForTest(alloc, &keychain, login);
     defer oauth_session.FakeOAuthKeychain.uninstall();
 
     // The run's own startup: the profile in HOME, the sign-in in the Keychain.
@@ -15667,13 +15671,15 @@ test "fx ask reads the fx login from the store once, and every later read still 
     var after_login = (try auth_runtime.prepareCredential(alloc, transport, cfg.secret_store, .gateway, null)).?;
     defer after_login.deinit(alloc);
     try std.testing.expectEqualStrings("next-access", after_login.token);
-    try std.testing.expect(keychain.load_calls > reads_before_login_read);
+    try std.testing.expectEqual(reads_before_login_read + 1, keychain.load_calls);
 
     // After a logout deletes it, the next read finds none.
-    var logout = (try oauth_session.beginExistingMutation()).?;
+    var logout = (try oauth_session.beginExistingMutation(alloc)).?;
     _ = try logout.delete(alloc);
     logout.deinit();
     const reads_before_logout_read = keychain.load_calls;
     try std.testing.expect(try auth_runtime.prepareCredential(alloc, transport, cfg.secret_store, .gateway, null) == null);
-    try std.testing.expect(keychain.load_calls > reads_before_logout_read);
+    // The login store's index answers that no login is left, so the read
+    // asks the Keychain nothing.
+    try std.testing.expectEqual(reads_before_logout_read, keychain.load_calls);
 }

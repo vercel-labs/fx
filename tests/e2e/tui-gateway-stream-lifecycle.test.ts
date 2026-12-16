@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
+import { createHeldSseStream, sseData } from "./fixtures/tool-stream-parity";
 import { processAlive as isProcessAlive } from "./process-alive";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -4857,7 +4858,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
   );
 
   test(
-    "a subagent call whose arguments are still coming shows no row of its own",
+    "a subagent call keeps its pending row as its arguments and result arrive",
     async () => {
       const finalSentinel = "FX_SUBAGENT_PENDING_ROW_COMPLETE";
       const encoder = new TextEncoder();
@@ -4907,8 +4908,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       const treeRows = (pane: string) =>
         pane.split("\n").map((line) => line.trim()).filter((line) => /^(●|├|└) /.test(line));
       await session!.sendText("Check the subagents twice.");
-      // While the second call's action streams, it waits in the status row
-      // instead of showing a row of its own that later folds into it.
+      // The second call stays visible alongside the first until it finishes.
       const frames: string[][] = [];
       await waitForScrollback(session!, (value) => value.includes("Checked subagents"), "the first status row");
       for (let i = 0; i < 15; i += 1) {
@@ -4917,8 +4917,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
         frames.push(treeRows(await session!.capturePane()));
       }
       sendRest?.();
-      // Its arguments have ended but it has not run yet: core still says
-      // "Managing", which a slow machine can paint before the call runs.
+      // The arguments are complete but the call has not run yet.
       for (let i = 0; i < 15; i += 1) {
         const seen = heartbeats;
         await waitForCondition(() => heartbeats > seen, "a heartbeat of the held subagent call after its tool call");
@@ -4934,8 +4933,9 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       for (const frame of frames) expect(frame.some((row) => row.includes("Managing"))).toBe(false);
       expect(frames.some((frame) => frame.some((row) => row === "└ Pending subagent"))).toBe(true);
       const last = frames[frames.length - 1];
-      expect(last).toHaveLength(1);
-      expect(last[0]).toStartWith("● Checked subagents");
+      const firstPending = frames.findIndex((frame) => frame.includes("└ Pending subagent"));
+      for (const frame of frames.slice(firstPending)) expect(frame).toHaveLength(3);
+      expect(last.slice(1)).toEqual(["├ Checked subagents", "└ Checked subagents"]);
       expect(readFileSync(stderrPath, "utf8")).toBe("");
     },
     TIMEOUT * 2,
@@ -5968,12 +5968,19 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
     "recovering tool lifecycle admits resumed tools on the same turn",
     async () => {
       const finalText = "Resumed tool lifecycle completed.";
+      const secondRead = createHeldSseStream();
+      secondRead.sendRaw(sseData({
+        type: "tool-call",
+        toolCallId: "read_after_pause",
+        toolName: "read_file",
+        input: { path: "after.txt" },
+      }));
       const { queuedGateway, stderrPath } = await launchRouteRecoveryTui(
         "fx-tui-recovery-tool-lifecycle-",
         [
           fakeGatewayToolCall("read_before_pause", "read_file", { path: "before.txt" }),
           ...Array.from({ length: 10 }, () => retryAfterUnavailable(1)),
-          fakeGatewayToolCall("read_after_pause", "read_file", { path: "after.txt" }),
+          secondRead.response,
           fakeGatewayFinalText(finalText),
         ],
       );
@@ -5981,20 +5988,19 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       writeFileSync(join(root!, "workspace", "after.txt"), "after\n");
 
       await session!.sendText("Read both fixture files across recovery.");
-      // Exact-equality polling races the burst at the end of the retry chain
-      // (requests 11-13 can land inside one poll interval), so wait for the
-      // chain to pass the tenth failure instead.
-      await waitForCondition(
-        () => queuedGateway.requests.length >= 11,
-        "autonomous retries after the confirmed tool",
-      );
+      try {
+        await session!.waitForText("└ Pending read after.txt", TIMEOUT);
+        expect(queuedGateway.requests).toHaveLength(12);
+        secondRead.sendRaw(sseData({ type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } }) + sseData("[DONE]"));
+      } finally {
+        secondRead.close();
+      }
       await session!.waitForReplyAndTurnEnd(finalText, TIMEOUT);
       const scrollback = await session!.captureFullScrollback();
 
       expect(queuedGateway.requests).toHaveLength(13);
-      // Both reads render inside one uninterrupted tool group now that the
-      // turn no longer pauses between them, and their one row is its line.
-      expect(scrollback).toContain("● Read before.txt, after.txt");
+      expect(scrollback).toContain("● Read files\n├ Read before.txt\n└ Read after.txt");
+      expect(scrollback).not.toContain("Pending read");
       expect(scrollback).toContain(finalText);
       expect(readFileSync(stderrPath, "utf8")).toBe("");
     },
@@ -10191,63 +10197,70 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       writeFileSync(join(workspace, "one.txt"), "first fixture\n");
       writeFileSync(join(workspace, "two.txt"), "second fixture\n");
 
+      const readBatch = createHeldSseStream();
+      for (const event of [
+        { type: "text-start", id: "scrollback_text" },
+        {
+          type: "text-delta",
+          id: "scrollback_text",
+          delta: `${pre_tool_lines.slice(0, 5).join("\n")}\n`,
+        },
+        {
+          type: "text-delta",
+          id: "scrollback_text",
+          delta: `${pre_tool_lines.slice(5).join("\n")}\n`,
+        },
+        { type: "text-end", id: "scrollback_text" },
+        {
+          type: "tool-call",
+          toolCallId: "scrollback_read_one",
+          toolName: "read_file",
+          input: { path: "one.txt" },
+        },
+        {
+          type: "tool-call",
+          toolCallId: "scrollback_read_two",
+          toolName: "read_file",
+          input: { path: "two.txt" },
+        },
+      ]) readBatch.sendRaw(sseData(event));
       const scrollback_gateway = startFakeGateway([
-        fakeGatewaySse([
-          { type: "text-start", id: "scrollback_text" },
-          {
-            type: "text-delta",
-            id: "scrollback_text",
-            delta: `${pre_tool_lines.slice(0, 5).join("\n")}\n`,
-          },
-          {
-            type: "text-delta",
-            id: "scrollback_text",
-            delta: `${pre_tool_lines.slice(5).join("\n")}\n`,
-          },
-          { type: "text-end", id: "scrollback_text" },
-          {
-            type: "tool-call",
-            toolCallId: "scrollback_read_one",
-            toolName: "read_file",
-            input: { path: "one.txt" },
-          },
-          {
-            type: "tool-call",
-            toolCallId: "scrollback_read_two",
-            toolName: "read_file",
-            input: { path: "two.txt" },
-          },
-          {
-            type: "finish",
-            finishReason: { unified: "tool-calls", raw: "tool-calls" },
-          },
-        ]),
+        readBatch.response,
         fakeGatewayFinalText(final_text),
       ]);
       gateway = scrollback_gateway;
+      const env = {
+        HOME: home,
+        AI_GATEWAY_API_KEY: "fake-status-scrollback-key",
+        VERCEL_OIDC_TOKEN: undefined,
+        FX_AUTO_UPGRADE: "0",
+        FX_PERMISSION_MODE: "auto",
+        FX_GATEWAY_BASE_URL: scrollback_gateway.baseUrl,
+        FX_GATEWAY_CHAT_URL: scrollback_gateway.chatUrl,
+        FX_TEST_GATEWAY_CHAT_URL: scrollback_gateway.chatUrl,
+        FX_MODEL: MODEL,
+      };
       session = await TmuxSession.create({
         cwd: workspace,
         width: 64,
         height: 16,
         minimumHistoryLines: 200,
         stderrPath,
-        env: {
-          HOME: home,
-          AI_GATEWAY_API_KEY: "fake-status-scrollback-key",
-          VERCEL_OIDC_TOKEN: undefined,
-          FX_AUTO_UPGRADE: "0",
-          FX_PERMISSION_MODE: "auto",
-          FX_GATEWAY_BASE_URL: scrollback_gateway.baseUrl,
-          FX_GATEWAY_CHAT_URL: scrollback_gateway.chatUrl,
-          FX_TEST_GATEWAY_CHAT_URL: scrollback_gateway.chatUrl,
-          FX_MODEL: MODEL,
-        },
+        env,
       });
 
       await session.waitForComposer(TIMEOUT);
       await session.sendText("Read both fixtures.");
-      await session.waitForText(final_text, TIMEOUT);
-      await Bun.sleep(250);
+      try {
+        await session.waitForText("└ Pending read two.txt", TIMEOUT);
+        readBatch.sendRaw(sseData({
+          type: "finish",
+          finishReason: { unified: "tool-calls", raw: "tool-calls" },
+        }) + sseData("[DONE]"));
+      } finally {
+        readBatch.close();
+      }
+      await session.waitForReplyAndTurnEnd(final_text, TIMEOUT);
       const scrollback = await session.captureFullScrollback();
 
       let previous_index = -1;
@@ -10257,10 +10270,30 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
         expect(line_index).toBeGreaterThan(previous_index);
         previous_index = line_index;
       }
-      // Both reads share one row that names each file, which is the group's
-      // line.
-      expect(scrollback).toContain("● Read one.txt, two.txt");
+      // Both painted reads keep their live rows; resume folds them into one.
+      expect(scrollback).toContain("● Read files\n├ Read one.txt\n└ Read two.txt");
+      expect(scrollback).not.toContain("Pending read");
       expect(readFileSync(stderrPath, "utf8")).toBe("");
+
+      await session.sendText("/quit");
+      expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);
+      session = null;
+
+      const resumedStderr = join(root, "resumed-stderr.log");
+      session = await TmuxSession.create({
+        cmd: `${shellQuote(FX_BIN)} --resume last`,
+        cwd: workspace,
+        width: 64,
+        height: 16,
+        minimumHistoryLines: 200,
+        stderrPath: resumedStderr,
+        env,
+      });
+      await session.waitForComposer(TIMEOUT);
+      await session.waitForText(final_text, TIMEOUT);
+      const resumed = await session.captureFullScrollback();
+      expect(resumed).toContain("● Read one.txt, two.txt");
+      expect(readFileSync(resumedStderr, "utf8")).toBe("");
     },
     TIMEOUT,
   );
@@ -10364,7 +10397,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
   );
 
   test(
-    "reads of more of two saved files share one row that names each file",
+    "reads of more of two saved files keep their live rows and share a compact row on resume",
     async () => {
       root = realpathSync(mkdtempSync(join(tmpdir(), "fx-read-more-rows-")));
       const home = join(root, "home");
@@ -10382,6 +10415,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       writeFileSync(skill, text("SKILL"));
       writeFileSync(rules, text("RULES"));
       const finalText = "READ_MORE_ROWS_FINISHED";
+      const moreBatch = createHeldSseStream();
 
       const readGateway = startDynamicFakeGateway((body) => {
         const request = JSON.parse(body) as { prompt: Array<{ role: string; content: unknown }> };
@@ -10406,50 +10440,82 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
         const skillHandle = handleOf(skillRead);
         const rulesHandle = handleOf(rulesRead);
         if (!skillHandle || !rulesHandle) return new Response("missing saved read handle", { status: 500 });
-        return fakeGatewaySse([
+        for (const event of [
           { type: "tool-call", toolCallId: "more_skill", toolName: "read_tool_result", input: { request: { handle: skillHandle, start_byte: 4096, byte_count: 1024 } } },
           { type: "tool-call", toolCallId: "more_rules", toolName: "read_tool_result", input: { request: { handle: rulesHandle, start_byte: 4096, byte_count: 1024 } } },
-          { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
-        ]);
+        ]) moreBatch.sendRaw(sseData(event));
+        return moreBatch.response;
       }, { classifierDecision: "clear" });
       gateway = readGateway;
+      const env = {
+        HOME: home,
+        AI_GATEWAY_API_KEY: "fake-read-more-rows-key",
+        VERCEL_OIDC_TOKEN: undefined,
+        FX_DISABLE_KEYCHAIN: "1",
+        FX_SOUND: "0",
+        FX_AUTO_UPGRADE: "0",
+        FX_PERMISSION_MODE: "auto",
+        FX_GATEWAY_BASE_URL: readGateway.baseUrl,
+        FX_GATEWAY_CHAT_URL: readGateway.chatUrl,
+        FX_TEST_GATEWAY_CHAT_URL: readGateway.chatUrl,
+        FX_MODEL: MODEL,
+      };
       session = await TmuxSession.create({
         cwd: workspace,
         width: 110,
         height: 35,
         stderrPath,
-        env: {
-          HOME: home,
-          AI_GATEWAY_API_KEY: "fake-read-more-rows-key",
-          VERCEL_OIDC_TOKEN: undefined,
-          FX_DISABLE_KEYCHAIN: "1",
-          FX_SOUND: "0",
-          FX_AUTO_UPGRADE: "0",
-          FX_PERMISSION_MODE: "auto",
-          FX_GATEWAY_BASE_URL: readGateway.baseUrl,
-          FX_GATEWAY_CHAT_URL: readGateway.chatUrl,
-          FX_TEST_GATEWAY_CHAT_URL: readGateway.chatUrl,
-          FX_MODEL: MODEL,
-        },
+        env,
       });
 
       await session.waitForComposer(TIMEOUT);
       await session.sendText("Read both reference files, then read more of each.");
+      try {
+        await session.waitForText("└ Pending read of more output from rules.md", TIMEOUT);
+        moreBatch.sendRaw(sseData({ type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } }) + sseData("[DONE]"));
+      } finally {
+        moreBatch.close();
+      }
       await session.waitForReplyAndTurnEnd(finalText, TIMEOUT);
       const lines = (await session.captureFullScrollback()).split("\n").map((line) => line.trim());
 
-      // One row names both files by name; it neither repeats the full path,
-      // cut at the same place on both rows, nor says the group searched.
-      expect(lines.some((line) => /^[●├└] Read more output from SKILL\.md, rules\.md$/.test(line))).toBe(true);
+      // Each painted read keeps its live row by file name; neither repeats the
+      // full path nor says the group searched.
+      expect(lines.filter((line) => /^[●├└] Read more output from /.test(line))).toEqual([
+        "├ Read more output from SKILL.md",
+        "└ Read more output from rules.md",
+      ]);
       expect(lines.filter((line) => line.includes("Read more output from /"))).toEqual([]);
       expect(lines.filter((line) => /^● .*[Ss]earched/.test(line))).toEqual([]);
       expect(readFileSync(stderrPath, "utf8")).toBe("");
+
+      await session.sendText("/quit");
+      expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);
+      session = null;
+
+      // On resume no live rows have been painted, so both files share one row.
+      const resumedStderr = join(root, "resumed-stderr.log");
+      session = await TmuxSession.create({
+        cmd: `${shellQuote(FX_BIN)} --resume last`,
+        cwd: workspace,
+        width: 110,
+        height: 35,
+        stderrPath: resumedStderr,
+        env,
+      });
+      await session.waitForComposer(TIMEOUT);
+      await session.waitForText(finalText, TIMEOUT);
+      const resumedLines = (await session.captureFullScrollback()).split("\n").map((line) => line.trim());
+      expect(resumedLines.some((line) => /^[●├└] Read more output from SKILL\.md, rules\.md$/.test(line))).toBe(true);
+      expect(resumedLines.filter((line) => line.includes("Read more output from /"))).toEqual([]);
+      expect(resumedLines.filter((line) => /^● .*[Ss]earched/.test(line))).toEqual([]);
+      expect(readFileSync(resumedStderr, "utf8")).toBe("");
     },
     TIMEOUT * 2,
   );
 
   test(
-    "searches of one saved file share one row that names the file and each search, while they stream in, once they ran, and after a resume",
+    "searches of one saved file keep their live rows and share a compact row on resume",
     async () => {
       root = realpathSync(mkdtempSync(join(tmpdir(), "fx-saved-search-rows-")));
       const home = join(root, "home");
@@ -10556,8 +10622,11 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       sendRest?.();
       await session.waitForReplyAndTurnEnd(finalText, TIMEOUT);
       const live = toolRows(await session.captureFullScrollback());
-      expect(live).toContain(done);
-      expect(live.filter((row) => row.includes("output for "))).toEqual([done]);
+      expect(live.filter((row) => row.includes("output for "))).toEqual([
+        '├ Searched reference-notes.md output for "alpha"',
+        '├ Searched reference-notes.md output for "beta"',
+        '└ Searched reference-notes.md output for "gamma"',
+      ]);
       expect(live.filter((row) => row.includes("/reference-notes.md") || row.includes("result-") || row.includes("Searching") || row.includes("Pending"))).toEqual([]);
 
       // Ctrl+O keeps core's row for each search, by the file's path.
@@ -10577,7 +10646,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);
       session = null;
 
-      // A resume shows the row the live session ended with.
+      // On resume no live row has been painted, so all three queries can share a row.
       const resumedStderr = join(root, "resumed-stderr.log");
       session = await TmuxSession.create({ cmd: `${shellQuote(FX_BIN)} --resume last`, cwd: workspace, width: 140, height: 35, stderrPath: resumedStderr, env });
       await session.waitForComposer(TIMEOUT);
@@ -12343,33 +12412,16 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       const nestedCommand = `cd ${nested} && pwd`;
       const thirdCommand = "printf TOOL_SUMMARY_THIRD_COMMAND";
       const finalText = "TOOL_SUMMARY_FINAL";
-      const summaryGateway = startFakeGateway([
-        fakeGatewaySse([
-          {
-            type: "tool-call",
-            toolCallId: "tool_summary_first",
-            toolName: "shell",
-            input: { request: { action: "run", yield_time_ms: 30_000, timeout_ms: 600_000, command: firstCommand } },
-          },
-          {
-            type: "tool-call",
-            toolCallId: "tool_summary_nested",
-            toolName: "shell",
-            input: { request: { action: "run", yield_time_ms: 30_000, timeout_ms: 600_000, command: nestedCommand } },
-          },
-          {
-            type: "tool-call",
-            toolCallId: "tool_summary_third",
-            toolName: "shell",
-            input: { request: { action: "run", yield_time_ms: 30_000, timeout_ms: 600_000, command: thirdCommand } },
-          },
-          {
-            type: "finish",
-            finishReason: { unified: "tool-calls", raw: "tool-calls" },
-          },
-        ]),
-        fakeGatewayFinalText(finalText),
-      ]);
+      const batch = createHeldSseStream();
+      for (const [id, command] of [["first", firstCommand], ["nested", nestedCommand], ["third", thirdCommand]]) {
+        batch.sendRaw(sseData({
+          type: "tool-call",
+          toolCallId: `tool_summary_${id}`,
+          toolName: "shell",
+          input: { request: { action: "run", yield_time_ms: 30_000, timeout_ms: 600_000, command } },
+        }));
+      }
+      const summaryGateway = startFakeGateway([batch.response, fakeGatewayFinalText(finalText)]);
       gateway = summaryGateway;
 
       const gatewayEnv = {
@@ -12400,19 +12452,23 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
 
       await session.waitForComposer(TIMEOUT);
       await session.sendText("Run the prepared command summary fixture.");
+      try {
+        await session.waitForText("● 3 pending tool calls", TIMEOUT);
+        batch.sendRaw(sseData({ type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } }) + sseData("[DONE]"));
+      } finally {
+        batch.close();
+      }
       await session.waitForReplyAndTurnEnd(finalText, TIMEOUT);
 
       const compact = await session.captureFullScrollback();
-      // The no-op cd drops out of the short form; Ctrl-O keeps the full command.
-      // The three commands share one row by their steps, which is the
-      // group's line and counts them; printf ran again after pwd, so it
-      // comes last. Ctrl+O shows each.
-      expect(compact).toContain("● Ran pwd, printf · 3 calls ✓\n");
+      // Each painted command keeps its row. Only resume groups all three.
+      const liveRows = `● Ran commands ✓\n├ Ran printf\n├ Ran pwd\n└ Ran ${thirdCommand}`;
+      expect(compact).toContain(liveRows);
       expect(withoutWorkspaceStatusline(compact)).not.toContain(workspace);
       expect(compact).not.toContain(`Ran ${firstCommand}`);
 
       await session.resizeWindow(80, 24);
-      await session.waitForText("● Ran pwd, printf · 3 calls ✓", TIMEOUT);
+      await session.waitForText(liveRows, TIMEOUT);
       await session.sendKeys("C-o");
       const fullAtTail = await session.waitForAllText([finalText, `● Ran ${thirdCommand}`], TIMEOUT);
       let fullAtNested = fullAtTail;
@@ -12459,7 +12515,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       expect(readFileSync(stderrPath, "utf8")).toBe("");
 
       await session.sendKeys("C-o");
-      await session.waitForText("● Ran pwd, printf · 3 calls ✓", TIMEOUT);
+      await session.waitForText(liveRows, TIMEOUT);
       await session.sendText("/quit");
       expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);
       await session.kill();
