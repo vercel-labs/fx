@@ -1009,6 +1009,8 @@ describe("version-scoped legacy MCP remote transports", () => {
       });
 
       await tui.waitForComposer(15_000);
+      // A launch starts no server; the first /mcp command starts it.
+      await tui.sendText("/mcp show fixture");
       const listDeadline = Date.now() + 15_000;
       while (
         !streamable.requests.some(

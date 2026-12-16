@@ -12112,7 +12112,40 @@ test "compact tool rows keep a second sequence when the last command makes both 
     const pwd = CompactCall{ .tool = "shell", .kind = .command, .args = "{\"action\":\"run\",\"command\":\"pwd\"}", .progress = "● Running pwd", .summary = "Ran pwd" };
     const list = CompactCall{ .tool = "shell", .kind = .command, .args = "{\"action\":\"run\",\"command\":\"ls\"}", .progress = "● Running ls", .summary = "Ran ls" };
     const read = CompactCall{ .tool = "read_file", .kind = .read, .args = "{\"path\":\"a.txt\"}", .progress = "● Reading a.txt", .summary = "Read a.txt" };
-    try checkCompactGroup(92, &.{ pwd, list, read, pwd, list }, false, 4, "└ Ran pwd, ls · 2 calls");
+    // The group stays open, so its last row still says Running.
+    try checkCompactGroup(92, &.{ pwd, list, read, pwd, list }, false, 4, "└ Running pwd, ls · 2 calls");
+}
+
+test "a command group holds its check mark until the reply shows, also from the assistant tail" {
+    const alloc = std.testing.allocator;
+    var h = try Harness.init(alloc, 92, 15, 3);
+    defer h.deinit();
+    try h.shell.initViewport(&h.metrics, 1);
+    const group = types.ToolPresentationGroupId{ .turn_id = 1, .anchor_step_id = 1 };
+    const id = types.ToolLifecycleId{ .turn_id = 1, .call_id = "printf-1" };
+    _ = try h.shell.applyToolLifecycle(alloc, .{ .authoritative_started = .{
+        .id = id,
+        .presentation_group_id = group,
+        .reconciles_provisional_call_id = null,
+        .tool_name = "shell",
+        .activity_kind = .command,
+        .arguments_json = "{\"action\":\"run\",\"command\":\"printf one\"}",
+    } });
+    try h.shell.setToolCommandMetadata(alloc, id, "printf one", "Ran");
+    _ = try h.shell.applyToolLifecycle(alloc, .{ .terminal = .{ .id = id, .outcome = .{ .kind = .completed, .summary = "Ran printf one" } } });
+    // The command ended while fx waits for the model, which may add the next
+    // call to the row.
+    _ = try paintCompactGroup(&h, 1);
+    try expectGridContains(&h, "● Running printf one");
+    try expectGridNotContains(&h, "✓");
+
+    // The reply's first words show from the assistant tail before they join
+    // the transcript: the group is closed.
+    var events = [_]assistant_presentation.Event{.{ .text = @constCast("The check passed.\n") }};
+    transcript_store.setAssistantTail(&h.shell, alloc, try transcript_store.tailEntriesFromEvents(alloc, &events));
+    _ = try paintCompactGroup(&h, 1);
+    try expectGridContains(&h, "● Ran printf one ✓");
+    try expectGridContains(&h, "The check passed.");
 }
 
 test "compact tool rows join a plain progress command with an earlier running command before paint" {
@@ -12227,7 +12260,8 @@ test "compact tool rows keep a refused command when a different command follows 
     } });
     try std.testing.expectEqual(@as(usize, 4), try paintCompactGroup(&h, 4));
     try expectGridContains(&h, "├ Couldn't run printf RETRY_OK");
-    try expectGridContains(&h, "└ Ran printf OTHER_OK");
+    // The model may still add a call, so the group's last row says Running.
+    try expectGridContains(&h, "└ Running printf OTHER_OK");
 
     const retry_id = types.ToolLifecycleId{ .turn_id = 1, .call_id = "retry-1" };
     _ = try h.shell.applyToolLifecycle(alloc, .{ .authoritative_started = .{
@@ -12245,7 +12279,7 @@ test "compact tool rows keep a refused command when a different command follows 
     } });
     try std.testing.expectEqual(@as(usize, 4), try paintCompactGroup(&h, 4));
     try expectGridContains(&h, "├ Couldn't run printf RETRY_OK");
-    try expectGridContains(&h, "└ Ran printf · 2 calls");
+    try expectGridContains(&h, "└ Running printf · 2 calls");
 
     var projection = try h.shell.buildFullTranscriptProjection(alloc, null);
     defer projection.deinit(alloc);
