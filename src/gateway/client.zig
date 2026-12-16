@@ -297,6 +297,8 @@ var resolved_model_trace_emitted = std.atomic.Value(bool).init(false);
 var test_cancel_watcher_spawn_error: ?anyerror = null;
 var test_cancel_watcher_poll_ms: ?i64 = null;
 var test_cancel_watcher_waiting: ?*std.Io.Event = null;
+/// Runs after a pooled stream's finish, before its body drains.
+var test_before_pool_drain: ?*const fn () void = null;
 var test_open_poll_ms: ?i64 = null;
 /// Waits `waitForOpen` began while its open still ran.
 var test_open_waits_while_running: std.atomic.Value(u32) = .init(0);
@@ -2041,7 +2043,7 @@ pub const StreamRequest = struct {
 pub fn keepStoppedReceipt(kept: ?*?session_usage.Receipt, completion: *const types.ModelCompletion) void {
     const out = kept orelse return;
     if (completion.price != .reported) return;
-    out.* = .init(completion.usage, completion.price, completion.generation_id);
+    out.* = completion.receipt();
 }
 
 pub fn streamGatewayCompletion(
@@ -2088,7 +2090,7 @@ pub fn streamGatewayCompletionBounded(
         .expected_provider_tool_name = expected_provider_tool_name,
         .cancel_flag = cancel_flag,
     };
-    return runBoundedStreamOperation(alloc, cancel_flag, deadline, &operation);
+    return runBoundedStreamOperation(alloc, cancel_flag, deadline, request.stopped_receipt, &operation);
 }
 
 fn expectedProviderToolName(alloc: std.mem.Allocator, payload: []const u8) !?[]const u8 {
@@ -2190,7 +2192,7 @@ fn runBoundedCompletion(
         .expected_provider_tool_name = expected_provider_tool_name,
         .cancel_flag = cancel_flag,
     };
-    return runBoundedStreamOperation(alloc, cancel_flag, deadline, &operation);
+    return runBoundedStreamOperation(alloc, cancel_flag, deadline, request.stopped_receipt, &operation);
 }
 
 const BoundedGatewayOperation = struct {
@@ -2619,6 +2621,9 @@ fn streamGatewayCompletionCoreWithOptions(
             // must not hang an already-completed request. The watcher's
             // deadline shuts the socket, turning the hang into a drain error;
             // only reuse is lost, never the response.
+            if (builtin.is_test) {
+                if (test_before_pool_drain) |hook| hook();
+            }
             const drain_started = io_mod.milliTimestamp();
             var drain_watch_done: std.Io.Event = .unset;
             const drain_deadline = std.Io.Clock.Timestamp{
@@ -2645,6 +2650,8 @@ fn streamGatewayCompletionCoreWithOptions(
         }
         if (active_connected_watch) |watch| {
             if (watch.finish()) |err| {
+                // The watch saw the stop first, yet the stop still came after the finish.
+                if (err == error.Cancelled) keepStoppedReceipt(request.stopped_receipt, &completion);
                 deinitGatewayCompletion(alloc, &completion);
                 return @as(anyerror!StreamResult, err);
             }
@@ -2932,16 +2939,41 @@ fn runBoundedStreamOperation(
     alloc: std.mem.Allocator,
     cancel_flag: *std.atomic.Value(bool),
     deadline: std.Io.Clock.Timestamp,
+    stopped_receipt: ?*?session_usage.Receipt,
     operation: anytype,
 ) !StreamResult {
-    return runBoundedHttpOperation(
-        StreamResult,
+    const Operation = @TypeOf(operation);
+    const Keeping = struct {
+        op: Operation,
+        stopped_receipt: ?*?session_usage.Receipt,
+
+        fn run(self: *@This()) !DiscardableStream {
+            return .{ .result = try self.op.run(), .stopped_receipt = self.stopped_receipt };
+        }
+    };
+    var keeping: Keeping = .{ .op = operation, .stopped_receipt = stopped_receipt };
+    const finished = try runBoundedHttpOperation(
+        DiscardableStream,
         alloc,
         cancel_flag,
         deadline,
-        operation,
+        &keeping,
     );
+    return finished.result;
 }
+
+/// A bounded stream's result. The bounded runner frees one that a stop or the
+/// deadline discards, and the price it confirmed stays in `stopped_receipt`
+/// (`tests/tla/gateway_charge/GatewayCharge.tla` StopKeepsConfirmed).
+const DiscardableStream = struct {
+    result: StreamResult,
+    stopped_receipt: ?*?session_usage.Receipt,
+
+    pub fn deinit(self: *DiscardableStream, alloc: std.mem.Allocator) void {
+        keepStoppedReceipt(self.stopped_receipt, &self.result.completion);
+        self.result.deinit(alloc);
+    }
+};
 
 pub fn runBoundedHttpOperation(
     comptime Result: type,
@@ -10886,6 +10918,8 @@ const BoundedProbe = struct {
     active_tasks: usize = 0,
     network_opens: usize = 0,
     reached_stage: ?BoundedProbeStage = null,
+    /// The reply's finish confirmed a $0.012 debit.
+    confirmed_price: bool = false,
 
     fn run(self: *@This()) anyerror!StreamResult {
         self.request_starts += 1;
@@ -10917,7 +10951,7 @@ const BoundedProbe = struct {
     fn successResult(self: *@This()) !StreamResult {
         const content = try self.alloc.dupe(u8, "ok");
         errdefer self.alloc.free(content);
-        return .{
+        var result: StreamResult = .{
             .status = .ok,
             .completion = .{
                 .content = content,
@@ -10925,6 +10959,13 @@ const BoundedProbe = struct {
                 .finish_reason = .stop,
             },
         };
+        if (self.confirmed_price) {
+            errdefer self.alloc.free(result.completion.provider_state_json.?);
+            const debit = try session_usage.parseDecimal("0.012");
+            result.completion.generation_id = try self.alloc.dupe(u8, charge_generation_id);
+            result.completion.price = .{ .reported = .{ .unit = .usd, .value = debit } };
+        }
+        return result;
     }
 };
 
@@ -10959,6 +11000,7 @@ const LoopbackGatewayMode = enum {
     reset_after_head_read,
     slow_terminal_chunk,
     never_terminating_body,
+    priced_finish_open_body,
 };
 
 const LoopbackGatewayFixture = struct {
@@ -11404,14 +11446,15 @@ const LoopbackGatewayFixture = struct {
                 self.hold();
                 try writeLoopbackGatewayBytes(zio, stream, "0\r\n\r\n");
             },
-            .never_terminating_body => {
+            .never_terminating_body, .priced_finish_open_body => {
                 try readLoopbackGatewayRequest(zio, stream, self);
                 self.markStage();
-                var frame_buf: [512]u8 = undefined;
+                const payload = if (self.mode == .priced_finish_open_body) priced_sse_payload else keep_alive_sse_payload;
+                var frame_buf: [1024]u8 = undefined;
                 const partial = try std.mem.print(
                     &frame_buf,
                     "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n{x}\r\n{s}\r\n",
-                    .{ keep_alive_sse_payload.len, keep_alive_sse_payload },
+                    .{ payload.len, payload },
                 );
                 try writeLoopbackGatewayBytes(zio, stream, partial);
                 // The terminal chunk never comes; keep the body open with
@@ -13470,6 +13513,11 @@ const keep_alive_sse_payload =
     "data: {\"type\":\"text-delta\",\"id\":\"answer\",\"delta\":\"ok\"}\n\n" ++
     "data: {\"type\":\"finish\",\"finishReason\":{\"unified\":\"stop\"}}\n\n";
 
+/// A reply whose finish confirms the Gateway's $0.012 debit.
+const priced_sse_payload =
+    "data: {\"type\":\"text-delta\",\"id\":\"answer\",\"delta\":\"ok\"}\n\n" ++
+    "data: {\"type\":\"finish\",\"finishReason\":{\"unified\":\"stop\"},\"providerMetadata\":{\"gateway\":{\"generationId\":\"" ++ charge_generation_id ++ "\",\"gatewayCost\":\"0.012\"}}}\n\n";
+
 /// Larger than the client's transfer buffer, so it cannot all be read ahead
 /// while the terminal SSE event is parsed.
 const keep_alive_padding = text_utils.repeat(":", 66 * 1024);
@@ -13653,7 +13701,7 @@ test "bounded stream admission rejects cancellation before expiry without starti
 
     try std.testing.expectError(
         error.Cancelled,
-        runBoundedStreamOperation(std.testing.allocator, &cancel_flag, testAwakeDeadlineAfter(-1), &probe),
+        runBoundedStreamOperation(std.testing.allocator, &cancel_flag, testAwakeDeadlineAfter(-1), null, &probe),
     );
     try std.testing.expectEqual(@as(usize, 0), probe.request_starts);
     try std.testing.expectEqual(@as(usize, 0), probe.active_tasks);
@@ -13670,7 +13718,7 @@ test "bounded stream admission rejects expiry without starting work" {
 
     try std.testing.expectError(
         error.Timeout,
-        runBoundedStreamOperation(std.testing.allocator, &cancel_flag, testAwakeDeadlineAfter(-1), &probe),
+        runBoundedStreamOperation(std.testing.allocator, &cancel_flag, testAwakeDeadlineAfter(-1), null, &probe),
     );
     try std.testing.expectEqual(@as(usize, 0), probe.request_starts);
     try std.testing.expectEqual(@as(usize, 0), probe.active_tasks);
@@ -13685,7 +13733,7 @@ test "bounded stream returns a request result and joins control branches" {
         .mode = .success,
     };
 
-    var result = try runBoundedStreamOperation(std.testing.allocator, &cancel_flag, testAwakeDeadlineAfter(1000), &probe);
+    var result = try runBoundedStreamOperation(std.testing.allocator, &cancel_flag, testAwakeDeadlineAfter(1000), null, &probe);
     defer result.deinit(std.testing.allocator);
 
     try std.testing.expectEqualStrings("ok", result.completion.content.?);
@@ -13707,7 +13755,7 @@ test "bounded stream deadline cancels and joins every blocked request stage" {
 
         try std.testing.expectError(
             error.Timeout,
-            runBoundedStreamOperation(std.testing.allocator, &cancel_flag, testAwakeDeadlineAfter(1), &probe),
+            runBoundedStreamOperation(std.testing.allocator, &cancel_flag, testAwakeDeadlineAfter(1), null, &probe),
         );
         try std.testing.expectEqual(stage, probe.reached_stage.?);
         try std.testing.expectEqual(@as(usize, 0), probe.active_tasks);
@@ -13744,7 +13792,7 @@ test "bounded stream deadline does not depend on async capacity" {
     };
     try std.testing.expectError(
         error.Timeout,
-        runBoundedStreamOperation(std.testing.allocator, &cancel_flag, testAwakeDeadlineAfter(1), &probe),
+        runBoundedStreamOperation(std.testing.allocator, &cancel_flag, testAwakeDeadlineAfter(1), null, &probe),
     );
     done.store(true, .seq_cst);
     try std.testing.expectEqual(@as(usize, 0), probe.active_tasks);
@@ -13771,7 +13819,7 @@ test "bounded stream traces deadline termination" {
     };
     try std.testing.expectError(
         error.Timeout,
-        runBoundedStreamOperation(alloc, &cancel_flag, testAwakeDeadlineAfter(1), &probe),
+        runBoundedStreamOperation(alloc, &cancel_flag, testAwakeDeadlineAfter(1), null, &probe),
     );
 
     debug_trace.shutdown();
@@ -13799,7 +13847,7 @@ test "bounded stream cancellation cancels and joins every blocked request stage"
             .mode = .wait,
             .stage = stage,
         };
-        const result = runBoundedStreamOperation(std.testing.allocator, &cancel_flag, testAwakeDeadlineAfter(1000), &probe);
+        const result = runBoundedStreamOperation(std.testing.allocator, &cancel_flag, testAwakeDeadlineAfter(1000), null, &probe);
         thread.join();
 
         try std.testing.expectError(error.Cancelled, result);
@@ -13818,7 +13866,7 @@ test "bounded stream cancellation wins when observable while deadline cleanup co
 
     try std.testing.expectError(
         error.Cancelled,
-        runBoundedStreamOperation(std.testing.allocator, &cancel_flag, testAwakeDeadlineAfter(1), &probe),
+        runBoundedStreamOperation(std.testing.allocator, &cancel_flag, testAwakeDeadlineAfter(1), null, &probe),
     );
     try std.testing.expect(cancel_flag.load(.seq_cst));
     try std.testing.expectEqual(@as(usize, 0), probe.active_tasks);
@@ -13834,9 +13882,85 @@ test "bounded stream discards a successful result when cancellation wins before 
 
     try std.testing.expectError(
         error.Cancelled,
-        runBoundedStreamOperation(std.testing.allocator, &cancel_flag, testAwakeDeadlineAfter(1000), &probe),
+        runBoundedStreamOperation(std.testing.allocator, &cancel_flag, testAwakeDeadlineAfter(1000), null, &probe),
     );
     try std.testing.expectEqual(@as(usize, 0), probe.active_tasks);
+}
+
+test "a bounded stream that a stop discards after its finish keeps the confirmed price" {
+    var cancel_flag = std.atomic.Value(bool).init(false);
+    var kept: ?session_usage.Receipt = null;
+    var probe = BoundedProbe{
+        .alloc = std.testing.allocator,
+        .cancel_flag = &cancel_flag,
+        .mode = .success_and_cancel,
+        .confirmed_price = true,
+    };
+
+    try std.testing.expectError(
+        error.Cancelled,
+        runBoundedStreamOperation(std.testing.allocator, &cancel_flag, testAwakeDeadlineAfter(1000), &kept, &probe),
+    );
+    const receipt = kept orelse return error.TestExpectedKeptReceipt;
+    const reply = receipt.reply("gateway", .metered);
+    try expectUsd("0.012", reply.source.?.price);
+    try std.testing.expectEqualStrings(charge_generation_id, reply.source.?.request_id.?);
+}
+
+/// Stops a pooled request after its finish is read, before its body drains.
+/// The drain's watch does not start, so the request's own watch sees the stop
+/// first, as it does whenever it wakes before the drain's watch.
+const StopDuringPoolDrain = struct {
+    var cancel_flag = std.atomic.Value(bool).init(false);
+
+    fn stop() void {
+        test_cancel_watcher_spawn_error = error.TestDrainWatcherNotStarted;
+        cancel_flag.store(true, .seq_cst);
+    }
+};
+
+test "a stop while a pooled stream drains after its finish keeps the confirmed price" {
+    var harness = try ConnectionSetupHarness.init(.priced_finish_open_body, false);
+    defer harness.deinit();
+    try harness.start();
+
+    var pool: http_pool.HttpPool = undefined;
+    pool.init(std.testing.allocator);
+    defer _ = pool.deinit();
+
+    StopDuringPoolDrain.cancel_flag.store(false, .seq_cst);
+    test_before_pool_drain = StopDuringPoolDrain.stop;
+    defer test_before_pool_drain = null;
+    defer test_cancel_watcher_spawn_error = null;
+
+    var kept: ?session_usage.Receipt = null;
+    var callback_ctx: u8 = 0;
+    const result = streamGatewayCompletionCore(
+        std.testing.allocator,
+        .{
+            .api_key = "test-key",
+            .model = "test/model",
+            .retry_count = 1,
+            .chat_url = harness.url,
+            .payload = "{}",
+            .shared_pool = &pool,
+            .stopped_receipt = &kept,
+        },
+        @ptrCast(&callback_ctx),
+        discardConnectionSetupTestChunk,
+        null,
+        &StopDuringPoolDrain.cancel_flag,
+        null,
+        true,
+    );
+
+    try std.testing.expectError(error.Cancelled, result);
+    const receipt = kept orelse return error.TestExpectedKeptReceipt;
+    const reply = receipt.reply("gateway", .metered);
+    try expectUsd("0.012", reply.source.?.price);
+    try std.testing.expectEqualStrings(charge_generation_id, reply.source.?.request_id.?);
+    harness.fixture.deinit();
+    if (harness.fixture.failure) |err| return err;
 }
 
 test "bounded gateway cancellation joins a real TLS handshake stall" {
@@ -15248,7 +15372,7 @@ test "a bounded request's deadline walks away from an unpooled open stuck in its
     };
     var operation: Operation = .{ .url = fixture.url, .stuck = &stuck, .cancel_flag = &cancel_flag };
     const started = std.Io.Clock.Timestamp.now(io_mod.getIo(), .awake);
-    const result = runBoundedStreamOperation(std.testing.allocator, &cancel_flag, testAwakeDeadlineAfter(100), &operation);
+    const result = runBoundedStreamOperation(std.testing.allocator, &cancel_flag, testAwakeDeadlineAfter(100), null, &operation);
     const elapsed_ms = elapsedMsSince(started);
 
     try std.testing.expectError(error.Timeout, result);

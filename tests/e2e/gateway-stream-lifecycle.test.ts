@@ -54,7 +54,7 @@ import {
   shellQuote,
 } from "./tmux-helpers";
 import { ignoresFileModes } from "./file-modes";
-import { collectFiles, ipv6LoopbackAvailable, waitForPath } from "./fixtures/shared-helpers";
+import { collectFiles, ipv6LoopbackAvailable, waitForFileState, waitForPath } from "./fixtures/shared-helpers";
 import { CYBER_POLICY_REFUSAL } from "./fixtures/provider-refusals";
 import { bunSpawnFx, bunSpawnFxSync, spawnFx } from "./fx-spawn";
 import { withoutCallDetails } from "./ask-tool-calls";
@@ -4725,6 +4725,197 @@ describe("gateway stream lifecycle", () => {
     } finally {
       gateway.stop();
       rmSync(root.root, { recursive: true, force: true });
+    }
+  });
+
+  test("nested worktree reuses identical project rules", async () => {
+    const root = createFixtureRoot("nested-worktree-rules");
+    const tracePath = join(root.root, "trace.log");
+    const rootSentinel = "NESTED_WORKTREE_ROOT_SENTINEL";
+    const narrowRule = "NESTED_WORKTREE_NARROW_SUB_RULE";
+    const paddingLine = "Follow the repository coding conventions carefully.\n";
+    const padding = paddingLine.repeat(Math.ceil(66_000 / paddingLine.length));
+    const rootBody = `# Root Rules\n${rootSentinel}\n${padding}TAIL_ROOT_ORIGINAL\n`;
+    const diffTailBody = `# Root Rules\n${rootSentinel}\n${padding}TAIL_WORKTREE_DIFFERENT\n`;
+
+    const wt1SubDir = join(root.workspace, "tmp", "wt-1", "sub");
+    const wtDiffDir = join(root.workspace, "tmp", "wt-diff");
+    const wt2Dir = join(root.workspace, "tmp", "wt-2");
+    mkdirSync(wt1SubDir, { recursive: true });
+    mkdirSync(wtDiffDir, { recursive: true });
+    mkdirSync(wt2Dir, { recursive: true });
+
+    writeFileSync(join(root.workspace, "AGENTS.md"), rootBody);
+    writeFileSync(join(root.workspace, "tmp", "wt-1", "AGENTS.md"), rootBody);
+    writeFileSync(join(wt1SubDir, "AGENTS.md"), `${narrowRule}\n`);
+    writeFileSync(join(wt1SubDir, "file.txt"), "hello from worktree\n");
+    writeFileSync(join(wtDiffDir, "AGENTS.md"), diffTailBody);
+    writeFileSync(join(wtDiffDir, "file.txt"), "hello from diff tail\n");
+    writeFileSync(join(wt2Dir, "AGENTS.md"), rootBody);
+
+    const wt2OutPath = join(wt2Dir, "out.txt");
+    const readSubCallId = "wt_read_sub";
+    const readAgentsCallId = "wt_read_agents";
+    const readDiffCallId = "wt_read_diff";
+    const writeFirstCallId = "wt_write_first";
+    const writeSecondCallId = "wt_write_second";
+    const wt2ExistsAtRequest: boolean[] = [];
+    let responseIndex = 0;
+    const gateway = startGateway(() => {
+      wt2ExistsAtRequest.push(existsSync(wt2OutPath));
+      switch (responseIndex++) {
+        case 0:
+          return fakeGatewayToolCall(readSubCallId, "read_file", { path: "tmp/wt-1/sub/file.txt" });
+        case 1:
+          return fakeGatewayToolCall(readAgentsCallId, "read_file", { path: "tmp/wt-1/AGENTS.md", start_line: 1, line_count: 5 });
+        case 2:
+          return fakeGatewayToolCall(readDiffCallId, "read_file", { path: "tmp/wt-diff/file.txt" });
+        case 3:
+          return fakeGatewayToolCall(writeFirstCallId, "write_file", { path: "tmp/wt-2/out.txt", content: "written in wt-2\n" });
+        case 4:
+          return fakeGatewayToolCall(writeSecondCallId, "write_file", { path: "tmp/wt-2/out.txt", content: "written in wt-2\n" });
+        case 5:
+          return fakeGatewayFinalText("nested worktree reuse complete");
+        default:
+          return new Response("unexpected request", { status: 500 });
+      }
+    });
+
+    try {
+      const result = await runFx(
+        ["ask", "--json", "--auto", "--no-save", "Inspect the nested worktrees and write the output file."],
+        { cwd: root.workspace, env: fixtureEnv(root, gateway, tracePath), timeoutMs: 30_000 },
+      );
+
+      expect(result.code).toBe(0);
+      expect(JSON.parse(result.stdout).output).toBe("nested worktree reuse complete");
+      expect(gateway.requests).toHaveLength(6);
+      expect(wt2ExistsAtRequest).toEqual([false, false, false, false, false, true]);
+
+      // Request 0: root rules and its truncation notice appear once.
+      const req0 = gateway.requests[0]!.body;
+      expect(occurrenceCount(req0, rootSentinel)).toBe(1);
+      expect(req0).toContain('source_file=\\"AGENTS.md\\"');
+
+      // Request 1: entering tmp/wt-1/sub reuses root with a short reference,
+      // skips repeating the >64 KiB body and truncation marker, and preserves narrower sub rules.
+      const readSubResult = toolResultOutput(gateway.requests[1]!.body, readSubCallId);
+      expect(readSubResult).toContain("hello from worktree");
+      expect(readSubResult).toContain('<scoped-rules from="tmp/wt-1/AGENTS.md" scope="tmp/wt-1" same-as="AGENTS.md">');
+      expect(readSubResult).not.toContain(rootSentinel);
+      expect(readSubResult).not.toContain('source_file="tmp/wt-1/AGENTS.md"');
+      expect(readSubResult).toContain(`<scoped-rules from="tmp/wt-1/sub/AGENTS.md" scope="tmp/wt-1/sub">\n${narrowRule}\n</scoped-rules>`);
+      expect(occurrenceCount(gateway.requests[1]!.body, rootSentinel)).toBe(1);
+
+      // Request 2: explicit read_file of tmp/wt-1/AGENTS.md remains untouched.
+      const readAgentsResult = toolResultOutput(gateway.requests[2]!.body, readAgentsCallId);
+      expect(readAgentsResult).toContain(rootSentinel);
+
+      // Request 3: same >64 KiB prefix but different tail falls back to normal delivery.
+      const readDiffResult = toolResultOutput(gateway.requests[3]!.body, readDiffCallId);
+      expect(readDiffResult).toContain("hello from diff tail");
+      expect(readDiffResult).toContain('<scoped-rules from="tmp/wt-diff/AGENTS.md" scope="tmp/wt-diff">\n');
+      expect(readDiffResult).not.toContain('same-as="AGENTS.md"');
+      expect(readDiffResult).toContain(rootSentinel);
+      expect(readDiffResult).toContain('<context_limit name="project_instruction_file_bytes" action="truncated" source_file="tmp/wt-diff/AGENTS.md"');
+
+      // Request 4: first write into byte-identical tmp/wt-2 is still deferred with a short reference.
+      const deferredWriteResult = toolResultOutput(gateway.requests[4]!.body, writeFirstCallId);
+      expect(deferredWriteResult.startsWith(
+        "Scoped project instructions were added before execution. Review them and reissue this tool call if it is still appropriate.\n\n",
+      )).toBe(true);
+      expect(deferredWriteResult).toContain('<scoped-rules from="tmp/wt-2/AGENTS.md" scope="tmp/wt-2" same-as="AGENTS.md">');
+      expect(deferredWriteResult).not.toContain(rootSentinel);
+      expect(deferredWriteResult).not.toContain('source_file="tmp/wt-2/AGENTS.md"');
+
+      // Request 5: reissued write executes cleanly.
+      expect(toolResultOutput(gateway.requests[5]!.body, writeSecondCallId)).not.toContain("Not executed");
+      expect(readFileSync(wt2OutPath, "utf8")).toBe("written in wt-2\n");
+      expect(result.stderr).toContain('/workspace/AGENTS.md" were cut:');
+      expect(result.stderr).toContain('/workspace/tmp/wt-diff/AGENTS.md" were cut:');
+      expect(result.stderr).not.toContain('tmp/wt-1/AGENTS.md" were cut:');
+      expect(result.stderr).not.toContain('tmp/wt-2/AGENTS.md" were cut:');
+    } finally {
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  });
+
+  test("nested worktree short reference materializes old rules on resume only after a root edit or deletion", async () => {
+    for (const change of ["edit", "delete", "unchanged"] as const) {
+      const root = createFixtureRoot(`nested-worktree-resume-${change}`);
+      const tracePath = join(root.root, "trace.log");
+      const originalRule = `ORIGINAL_SHARED_WORKTREE_RULE_${change}`;
+      const editedRootRule = `EDITED_ROOT_AFTER_RESTART_RULE_${change}`;
+      const wtDir = join(root.workspace, "tmp", "wt-1");
+      mkdirSync(wtDir, { recursive: true });
+      writeFileSync(join(root.workspace, "AGENTS.md"), `${originalRule}\n`);
+      writeFileSync(join(wtDir, "AGENTS.md"), `${originalRule}\n`);
+      writeFileSync(join(wtDir, "file.txt"), "hello from saved worktree\n");
+
+      const readCallId = `resume_wt_read_${change}`;
+      const responses = [
+        fakeGatewayToolCall(readCallId, "read_file", { path: "tmp/wt-1/file.txt" }),
+        fakeGatewayFinalText("turn 1 done"),
+        fakeGatewayFinalText("turn 2 resumed"),
+      ];
+      const gateway = startGateway(() => responses.shift() ?? new Response("unexpected request", { status: 500 }));
+
+      try {
+        const first = await runFx(
+          ["ask", "--json", "--auto", "Inspect tmp/wt-1/file.txt."],
+          { cwd: root.workspace, env: fixtureEnv(root, gateway, tracePath), timeoutMs: 30_000 },
+        );
+        expect(first.code).toBe(0);
+        const firstJson = parseAskJson(first.stdout);
+        expect(firstJson.output).toBe("turn 1 done");
+        expect(gateway.requests).toHaveLength(2);
+        const firstToolOut = toolResultOutput(gateway.requests[1]!.body, readCallId);
+        expect(firstToolOut).toContain('<scoped-rules from="tmp/wt-1/AGENTS.md" scope="tmp/wt-1" same-as="AGENTS.md">');
+        expect(firstToolOut).not.toContain(originalRule);
+
+        if (change === "edit") {
+          writeFileSync(join(root.workspace, "AGENTS.md"), `${editedRootRule}\n`);
+        } else if (change === "delete") {
+          rmSync(join(root.workspace, "AGENTS.md"));
+        }
+
+        const resumed = await runFx(
+          ["ask", "--json", "--auto", "--resume", firstJson.session_id, "Continue in tmp/wt-1."],
+          { cwd: root.workspace, env: fixtureEnv(root, gateway, tracePath), timeoutMs: 30_000 },
+        );
+        expect(resumed.code).toBe(0);
+        expect(parseAskJson(resumed.stdout).output).toBe("turn 2 resumed");
+        expect(gateway.requests).toHaveLength(3);
+
+        const resumedBody = gateway.requests[2]!.body;
+        const resumedPrompt: Array<{ role: string; content: unknown }> = JSON.parse(resumedBody).prompt;
+        const resumedSystem = resumedPrompt
+          .filter((m) => m.role === "system")
+          .map((m) => contentText(m.content))
+          .join("\n");
+        const resumedUser = contentText(resumedPrompt.filter((m) => m.role === "user").at(-1)!.content);
+
+        // Resume keeps the original instructions. Changes ride on the new turn (D93).
+        expect(resumedSystem).toContain(originalRule);
+        expect(resumedSystem).not.toContain(editedRootRule);
+        if (change === "unchanged") {
+          expect(resumedUser).not.toContain(originalRule);
+          expect(resumedUser).not.toContain('from="tmp/wt-1/AGENTS.md"');
+          continue;
+        }
+        if (change === "edit") {
+          expect(resumedUser).toContain(editedRootRule);
+        } else {
+          expect(resumedUser).toContain("This file was deleted or emptied");
+        }
+        expect(resumedUser).toContain('<scoped-rules from="tmp/wt-1/AGENTS.md" scope="tmp/wt-1">');
+        expect(resumedUser).toContain("The rules below replace the earlier copy from the same file.");
+        expect(resumedUser).toContain(originalRule);
+      } finally {
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
     }
   });
 
@@ -10793,6 +10984,9 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
           // dozen tokens of the running turn, and the turn starts with main's
           // list of subagents, which rides with its step. Then the read is
           // compacted along with the cancelled turn, and the summary has it.
+          // The usage the read's request reports makes the conversation fill
+          // more than 80% of the room the instructions and tools leave, so
+          // the next request is due.
           if (trigger === "automatic" && compactions > 0 && latest.includes("Read the follow-up file") && !hasToolResult(body, "cancelled-history-wait")) {
             expect(summarizedFollowUp).toBe(true);
             readCompacted = true;
@@ -10802,7 +10996,7 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
             expect(toolResultOutput(body, "cancelled-history-wait")).toBe("aborted by user");
             return fakeGatewaySse([
               { type: "tool-call", toolCallId: "cancel-follow-up-read", toolName: "read_file", input: { path: "follow-up.txt" } },
-              { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" }, ...(trigger === "automatic" ? { usage: { inputTokens: { total: 120000 }, outputTokens: { total: 10 } } } : {}) },
+              { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" }, ...(trigger === "automatic" ? { usage: { inputTokens: { total: 124000 }, outputTokens: { total: 10 } } } : {}) },
             ]);
           }
           // The parent waits for its working child's report.
@@ -19817,7 +20011,7 @@ describe("confirmed Gateway charges", () => {
   type SavedPrice = Record<string, { unit: string; value: string } | Record<string, never>>;
   type SavedRecord = {
     input_tokens: number | null;
-    providers?: { open: Array<{ provider: string; id: string; price: SavedPrice }>; rows: Array<{ provider: string; settled: { requests: number; usd?: string } }> };
+    providers?: { open: Array<{ provider: string; id: string; price: SavedPrice }>; rows: Array<{ provider: string; settled: { requests: number; usd?: string | null; unavailable?: number } }> };
   };
   function savedRecord(home: string, id: string): SavedRecord | undefined {
     return (logLines(home, id) as Array<{ kind: string; key?: string; value?: SavedRecord }>)
@@ -19928,6 +20122,74 @@ describe("confirmed Gateway charges", () => {
       expect(prices(savedRecord(root.home, id))).toEqual({ [generation(7)]: "reported 0.012" });
     } finally {
       releaseHeld(new Response("stopped", { status: 500 }));
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  }, 40_000);
+
+  test("a stop while fx drains a finished reply's open body keeps the confirmed price", async () => {
+    const { root, gateway, env, setReplies } = chargeFixture("charges-late-stop", true);
+    const tracePath = join(root.root, "trace.log");
+    // The finish arrives and the body stays open, so fx is still draining it
+    // for the connection pool when the stop comes.
+    let closeBody = () => {};
+    const frames = [{ type: "text-delta", id: "a", delta: "Done." }, finish("stop", generation(11), receipt)];
+    setReplies([new Response(new ReadableStream({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode(frames.map((frame) => `data: ${JSON.stringify(frame)}\n\n`).join("")));
+        closeBody = () => { try { controller.close(); } catch { /* already closed */ } };
+      },
+    }), { headers: { "content-type": "text/event-stream" } })]);
+    const stopped = bunSpawnFx(["ask", "--yolo", "--json", "--", "Check README.md."], {
+      cwd: root.workspace,
+      env,
+      stdin: "ignore",
+      stdout: "ignore",
+      stderr: "pipe",
+    });
+    try {
+      // The main request's finish, not an earlier side request's.
+      await waitForFileState(tracePath, (trace) => {
+        const step = trace?.indexOf("event=step_begin") ?? -1;
+        return step >= 0 && trace!.indexOf("termination cause=valid_finish", step) >= 0;
+      }, { timeoutMs: 15_000, describe: "the main request's finish" });
+      stopped.kill("SIGINT");
+      await stopped.exited;
+      const id = onlySessionId(root.home);
+      expect(prices(savedRecord(root.home, id))).toEqual({ [generation(11)]: "reported 0.012" });
+    } finally {
+      if (stopped.exitCode === null) stopped.kill("SIGKILL");
+      await stopped.exited;
+      closeBody();
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  }, 40_000);
+
+  test("a reply whose frames name an earlier request's generation leaves that request's price alone and counts as a request of its own", async () => {
+    const { root, gateway, env, setReplies, left } = chargeFixture("charges-conflict", true);
+    try {
+      setReplies([
+        fakeGatewaySse([shellCall("charge_conflict"), finish("tool-calls", generation(21), receipt)]),
+        // Its first frame names the earlier request's generation and its
+        // finish another one, so neither id is its own for certain.
+        fakeGatewaySse([
+          { type: "text-start", id: "a", providerMetadata: { gateway: { generationId: generation(21) } } },
+          { type: "text-delta", id: "a", delta: "The project needs pnpm 10." },
+          finish("stop", generation(22), { ...receipt, gatewayCost: "0.099" }),
+        ]),
+      ]);
+      const run = await runFx(["ask", "--yolo", "--json", "--", "Why did the install fail?"], { cwd: root.workspace, env, timeoutMs: 30_000 });
+      expect(run.code).toBe(0);
+      expect(left()).toBe(0);
+      const result = parseAskJson(run.stdout);
+      expect(result.final_output).toBe("The project needs pnpm 10.");
+      const saved = savedRecord(root.home, result.session_id);
+      expect(prices(saved)).toEqual({ [generation(21)]: "reported 0.012" });
+      // The conflicting request counts once, with no price and no id.
+      expect(saved?.providers?.rows.map((row) => row.settled)).toMatchObject([{ requests: 1, unavailable: 1, usd: null }]);
+      expect(saved?.input_tokens).toBe(200);
+    } finally {
       gateway.stop();
       rmSync(root.root, { recursive: true, force: true });
     }
