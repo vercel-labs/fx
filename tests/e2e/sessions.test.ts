@@ -888,15 +888,17 @@ test("fx ask saves to v2, resumes by id and by last, and never writes v1", async
     expect(first.output).toBe("V2_FIRST_ANSWER");
     const id: string = first.session_id;
     expect(id.length).toBeGreaterThan(0);
-    // The first turn saves the toolbox menu it sent (D103) and the runtime
-    // context it captured (D94) right after its user message, checkpoints
-    // recovery before the model call and clears it after the call
-    // completes, alongside the model call (D96).
+    // The first turn saves the toolbox menu it sent (D103), the rules its
+    // instructions hold (D93), and the runtime context it captured (D94)
+    // right after its user message, checkpoints recovery before the model
+    // call and clears it after the call completes, alongside the model call
+    // (D96).
     expect(shape(logLines(fixture.home, id))).toEqual([
       "session_created",
       "turn_started",
       "item:user",
       "item:toolbox_menu",
+      "item:sent_rules",
       "item:runtime_context",
       "item:recovery",
       "item:model_call",
@@ -928,6 +930,7 @@ test("fx ask saves to v2, resumes by id and by last, and never writes v1", async
     // The resumed turns send the saved copies and save none of their own.
     expect(shape(logLines(fixture.home, id)).filter((kind) => kind === "item:runtime_context").length).toBe(1);
     expect(shape(logLines(fixture.home, id)).filter((kind) => kind === "item:toolbox_menu").length).toBe(1);
+    expect(shape(logLines(fixture.home, id)).filter((kind) => kind === "item:sent_rules").length).toBe(1);
     expectNoV1Sessions(fixture);
   } finally {
     gateway.stop();
@@ -2307,10 +2310,11 @@ const compactionFaultFile = "fault-notes.txt";
 test("a turn whose compaction after a tool step the disk refuses still ends fx ask and ACP with the reopen advice", async () => {
   const { fixture, gateway, id, faultEnv, log } = await seedCompactionFault("fx-v2-tool-compaction-fault-", true);
   writeFileSync(join(fixture.workspace, compactionFaultFile), "COMPACTION_FAULT_FILE\n" + "Compaction fault file line.\n".repeat(1000));
-  // The session's last request is about 15.6K tokens and the file adds about
-  // 7K, so at 65% of the window the turn's first request stays under the
-  // threshold and its second, after the tool step, compacts (60% to 70% do).
-  const compactEnv = { ...faultEnv, FX_AUTO_COMPACT_PERCENT: "65" };
+  // The session's last request is about 15.5K tokens, about 4.9K of them
+  // instructions and tools, and the file adds about 3.7K, so at 55% of the
+  // room those leave the turn's first request stays under the threshold and
+  // its second, after the tool step, compacts (50% to 60% do).
+  const compactEnv = { ...faultEnv, FX_AUTO_COMPACT_PERCENT: "55" };
   const args = ["--resume", id, compactionFaultToolPrompt];
   const acpHome = join(fixture.root, "acp-home");
   let client: AcpRpc | undefined;
@@ -8763,6 +8767,78 @@ test.skipIf(!tmuxAvailable())("text typed while the app answers steers that turn
   }
 }, TIMEOUT * 4);
 
+for (const input of ["skill", "image"] as const) {
+  test.skipIf(!tmuxAvailable())(`${input} handoff keeps the reply without a cancellation on resume`, async () => {
+    const fixture = createFixture("fx-v2-handoff-");
+    const hold: Hold = { started: false, cancelled: false };
+    const gateway = startFakeGateway([
+      () => heldReply(hold, "BEFORE_HANDOFF\nSTILL_WORKING\n"),
+      fakeGatewayFinalText("AFTER_HANDOFF"),
+      fakeGatewayFinalText("AFTER_REOPEN"),
+      fakeGatewayFinalText("AFTER_CLI"),
+    ], VISION_MODEL);
+    try {
+      const skill = join(fixture.home, ".fx", "skills", "change-focus");
+      mkdirSync(skill, { recursive: true });
+      writeFileSync(join(skill, "SKILL.md"), "---\nname: change-focus\ndescription: Change focus.\n---\nReview the details.\n");
+      const app = await startApp(fixture, gateway, []);
+      await app.session.sendText("Start a long answer.");
+      await app.session.waitForText("BEFORE_HANDOFF", TIMEOUT);
+      if (input === "skill") {
+        await app.session.sendLiteralText("$change-focus");
+        await app.session.waitForText("enter use", TIMEOUT);
+        await app.session.sendKeys("Enter");
+      } else {
+        const image = join(fixture.workspace, "dot.png");
+        writeFileSync(image, Buffer.from(PNG_1X1, "base64"));
+        await app.session.pasteText(droppedPath(image));
+        await app.session.waitForText("[Image 1]", TIMEOUT);
+      }
+      await app.session.sendText(" Check the details.");
+      await app.session.waitForReplyAndTurnEnd("AFTER_HANDOFF", TIMEOUT);
+      expect(gateway.requests[1]!.body).toContain("<user_steering>");
+      expect(gateway.requests[1]!.body).not.toContain("<turn_aborted>");
+      await quitApp(app);
+
+      const id = onlySessionId(fixture.home);
+      const resumed = await startApp(fixture, gateway, ["-c"]);
+      const shown = await scrollbackContains(resumed.session, "AFTER_HANDOFF");
+      await resumed.session.sendText("What changed?");
+      await resumed.session.waitForReplyAndTurnEnd("AFTER_REOPEN", TIMEOUT);
+      await quitApp(resumed);
+      const client = await AcpRpc.start(fixture, gateway);
+      try {
+        await client.ok("session/load", { sessionId: id, cwd: fixture.workspace, mcpServers: [] });
+      } finally {
+        await client.close();
+      }
+      const replay = client.texts("agent_message_chunk").join("\n");
+      const request = gateway.requests.at(-1)!.body;
+      for (const text of [shown, replay, request]) {
+        expect(text).toContain("BEFORE_HANDOFF");
+        expect(text).toContain("AFTER_HANDOFF");
+      }
+      expect(shown).not.toContain("Cancelled");
+      expect(replay).not.toContain("Cancelled");
+      expect(request).not.toContain("<turn_aborted>");
+      const cli = await ask(fixture, gateway, ["--resume", id, "Check once more."]);
+      expect(cli.code).toBe(0);
+      expect(gateway.requests.at(-1)!.body).toContain("AFTER_REOPEN");
+      expect(gateway.requests.at(-1)!.body).not.toContain("<turn_aborted>");
+      const detail = await command(fixture, gateway, ["session", id, "--json"]);
+      expect(JSON.parse(detail.stdout).history[0]).toMatchObject({ kind: "interrupted", steering_handoff: true });
+      const text = await command(fixture, gateway, ["session", id]);
+      expect(text.stdout).toContain("[steering handoff]");
+      expect(text.stdout).not.toContain("[interrupted]");
+      expectWholeLog(fixture, id);
+    } finally {
+      hold.release?.();
+      gateway.stop();
+      rmSync(fixture.root, { recursive: true, force: true });
+    }
+  }, TIMEOUT * 4);
+}
+
 test.skipIf(!tmuxAvailable())("a cancelled app reply is saved as cancelled, and the session continues after a resume", async () => {
   const fixture = createFixture("fx-v2-app-cancel-");
   const hold: Hold = { started: false, cancelled: false };
@@ -8798,6 +8874,7 @@ test.skipIf(!tmuxAvailable())("a cancelled app reply is saved as cancelled, and 
     const resumed = await startApp(fixture, gateway, ["-c"]);
     const shown = await scrollbackContains(resumed.session, "AFTER_CANCEL_ANSWER");
     expect(shown).toContain("PARTIAL_BEFORE_CANCEL");
+    expect(countIn(shown, "Cancelled")).toBe(1);
     await resumed.session.sendText("Continue after the resume.");
     await resumed.session.waitForText("AFTER_CANCEL_RESUME", TIMEOUT);
     await quitApp(resumed);
