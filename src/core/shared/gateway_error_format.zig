@@ -1,6 +1,7 @@
 const std = @import("std");
 const fmt_rt = @import("fmt_rt.zig");
 const text_utils = @import("text_utils.zig");
+const url_reader = @import("url_reader.zig");
 const types = @import("types.zig");
 const token_pass = @import("../gateway/token_pass.zig");
 
@@ -702,7 +703,7 @@ fn sanitizeExternalText(alloc: Allocator, raw: []const u8, max_bytes: usize) ![]
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const masked = try text_utils.maskSecretsCutShort(arena, raw);
+    const masked = try url_reader.maskForDisplay(arena, raw);
     // Each cut keeps a link whole or leaves it out. The first one bounds the
     // text to encode, and the second one bounds the escapes the encoding adds.
     const kept = text_utils.cutOutsideLinks(try arena.alloc(u8, max_bytes), masked);
