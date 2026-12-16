@@ -2677,7 +2677,11 @@ describe("TUI bash ask", () => {
       await active.waitForText("CHILD_TUI_DONE", TIMEOUT);
       await active.waitForComposer(TIMEOUT);
 
-      const childRequest = gateway.requests.find((request) => request.body.includes('"toolCallId":"child_ask"'));
+      // The parent's answer can end before the child's bash call returns, so
+      // wait for the child's next model request, the one that carries the answer.
+      const childAsked = (request: { body: string }) => request.body.includes('"toolCallId":"child_ask"');
+      expect(await waitForCondition(() => gateway.requests.some(childAsked), TIMEOUT)).toBe(true);
+      const childRequest = gateway.requests.find(childAsked);
       expect(childRequest).toBeDefined();
       const output = toolResultText(childRequest!.body, "child_ask");
       expect(output).toContain("exit=0");
