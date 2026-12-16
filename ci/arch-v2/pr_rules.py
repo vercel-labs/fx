@@ -9,7 +9,7 @@ import re
 import subprocess
 import pathlib
 
-from scripts.arch_move_ci import ARM_DETECTORS, DETECTORS, MoveError, case_arms, first_arms
+from scripts.arch_move_ci import ARM_DETECTORS, DETECTORS, CaseArm, MoveError, arm_matches, case_arms, first_arms
 from scripts.unit_test_shards import group_of
 
 TICKET = re.compile(r"FXC-[0-9]+")
@@ -36,7 +36,6 @@ TOP_FOLDERS = ("src", "sdk", "tests", "scripts", "ci", "docs", "benchmarks", ".g
 #   gets ` | <new path>` before its `)` when its glob misses the new path, so
 #   CI starts the same jobs for it (scripts/arch_move_ci.py).
 ARM_FILES = (*DETECTORS, *ARM_DETECTORS)
-ADDED_ALTERNATIVE = re.compile(r"^(.*\S) \| ([^\s|()]+)$")
 HUNK_START = re.compile(r"^@@ -([0-9]+)")
 # - The unit test weights name each group by its path from src/, with no file
 #   extension, such as "core/app": a group whose tested files all move to one
@@ -56,6 +55,7 @@ class FileChange:
     hunks: tuple[tuple[tuple[str, ...], tuple[str, ...]], ...] = ()  # (removed, added) for each hunk
     hunk_starts: tuple[int, ...] = ()  # the old line, from 1, of each hunk's first removed line
     old_text: str = ""  # the text before the change, read for a CI change detector only
+    new_text: str = ""  # the text after the change, read for a CI change detector only
 
 
 def field_values(body: str, field: str) -> list[str]:
@@ -120,43 +120,53 @@ def same_but_paths(removed: str, added: str) -> bool:
     return without_paths(removed) == without_paths(added)
 
 
-def arm_additions(old_text: str, moved: dict[str, str]) -> dict[int, frozenset[str]]:
+@dataclasses.dataclass(frozen=True)
+class ArmAddition:
+    paths: frozenset[str]  # the new paths the move script may add to the arm
+    arm: CaseArm  # the arm in the detector's new text
+
+
+def arm_additions(old_text: str, new_text: str, moved: dict[str, str]) -> dict[int, ArmAddition]:
     """For each line, from 0, of a detector's old text that ends a case arm's
-    patterns, the new paths that scripts/arch-move.py may add to it: those
-    of the moved files that the arm took first in its `case` block. Any
-    other line, such as a pipe stage in `$(cat a/b.txt | scripts/f.sh)`,
-    gets none, and so does a detector whose arms the move script cannot
-    read."""
+    patterns, what scripts/arch-move.py may add to it: the new paths of the
+    moved files that the arm took first in its `case` block. Any other line,
+    such as a pipe stage in `$(cat a/b.txt | scripts/f.sh)`, gets none, and
+    so does a detector whose arms the move script cannot read, or whose
+    arms changed in number, which the move script refuses."""
     try:
-        arms = case_arms(old_text)
+        old_arms, new_arms = case_arms(old_text), case_arms(new_text)
+        if len(old_arms) != len(new_arms):
+            return {}
         found: dict[int, set[str]] = {}
         for old, new in moved.items():
             for first in first_arms(old_text, old):
                 if first is not None:
-                    found.setdefault(arms[first].last_line, set()).add(new)
+                    found.setdefault(first, set()).add(new)
     except MoveError:
         return {}
-    return {line: frozenset(paths) for line, paths in found.items()}
+    return {old_arms[i].last_line: ArmAddition(frozenset(paths), new_arms[i]) for i, paths in found.items()}
 
 
-def same_but_arm_paths(removed: str, added: str, new_paths: frozenset[str]) -> bool:
-    """`added` is `removed` with only its paths changed, after taking off the
-    ` | <path>` alternatives at the end of a case arm's patterns that name one
-    of `new_paths`, each at most once. The removed line keeps all its
-    patterns, so a move cannot drop one."""
+def same_but_arm_paths(removed: str, added: str, addition: ArmAddition | None) -> bool:
+    """`added` is `removed` with only its paths changed, or with ` | <path>`
+    alternatives at the end of a case arm's patterns as the move script adds
+    them: each one of `addition.paths`, at most once, and only when the
+    arm's other patterns miss it. The removed line keeps all its patterns,
+    so a move cannot drop one."""
     if same_but_paths(removed, added):
         return True
     line = added.rstrip()
-    if not new_paths or not line.endswith(")"):
+    count = line.count(" | ") - removed.count(" | ")
+    if addition is None or count < 1 or not line.endswith(")"):
         return False
-    left = set(new_paths)
-    patterns = line[:-1]
-    while (match := ADDED_ALTERNATIVE.fullmatch(patterns)) is not None and match.group(2) in left:
-        left.remove(match.group(2))
-        patterns = match.group(1)
-        if same_but_paths(removed, patterns + ")"):
-            return True
-    return False
+    parts = line[:-1].split(" | ")
+    paths = parts[-count:]
+    if len(set(paths)) != count or not set(paths) <= addition.paths:
+        return False
+    others = CaseArm(addition.arm.block, addition.arm.last_line, addition.arm.patterns[:-count])
+    if any(arm_matches(others, path) for path in paths):
+        return False
+    return same_but_paths(removed, " | ".join(parts[:-count]) + ")")
 
 
 def same_but_group(removed: str, added: str, renames: frozenset[tuple[str, str]]) -> bool:
@@ -193,10 +203,10 @@ def only_paths_changed(change: FileChange, moved: dict[str, str]) -> bool:
     if change.opaque or len(change.hunk_starts) != len(change.hunks):
         return False
     if change.new_path in ARM_FILES:
-        additions = arm_additions(change.old_text, moved)
+        additions = arm_additions(change.old_text, change.new_text, moved)
 
         def same(line: int, removed: str, added: str) -> bool:
-            return same_but_arm_paths(removed, added, additions.get(line, frozenset()))
+            return same_but_arm_paths(removed, added, additions.get(line))
 
     elif change.new_path in GROUP_FILES:
         renames = group_renames(moved)
@@ -284,12 +294,18 @@ def diff_changes(repo: pathlib.Path, base: str, head: str) -> list[FileChange]:
         else:
             changes.append(FileChange(status, old, new, *changed_lines(next(patches))))
     # The case arms of a changed detector are read from its old text, which
-    # names the arm that took each moved file.
+    # names the arm that took each moved file, and from its new text, which
+    # holds the arm's patterns after the move.
     detectors = [i for i, c in enumerate(changes) if c.status in ("M", "R") and c.new_path in ARM_FILES]
     if detectors:
         fork = git(repo, "merge-base", "--end-of-options", base, head).strip()
         for i in detectors:
-            changes[i] = dataclasses.replace(changes[i], old_text=git(repo, "show", "--end-of-options", f"{fork}:{changes[i].old_path}"))
+            change = changes[i]
+            changes[i] = dataclasses.replace(
+                change,
+                old_text=git(repo, "show", "--end-of-options", f"{fork}:{change.old_path}"),
+                new_text=git(repo, "show", "--end-of-options", f"{head}:{change.new_path}"),
+            )
     return changes
 
 

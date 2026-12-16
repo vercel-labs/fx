@@ -114,7 +114,7 @@ def case_arms(text: str) -> list[CaseArm]:
     return arms
 
 
-def _arm_matches(arm: CaseArm, path: str) -> bool:
+def arm_matches(arm: CaseArm, path: str) -> bool:
     # A case pattern's `*` also matches `/`, as fnmatch's does.
     return any(fnmatch.fnmatchcase(path, pattern) for pattern in arm.patterns)
 
@@ -196,7 +196,7 @@ def first_arms(text: str, path: str) -> tuple[int | None, ...]:
     blocks, that takes `path` first, or None. Bash runs only that arm."""
     arms = case_arms(text)
     blocks = sorted({arm.block for arm in arms})
-    return tuple(next((i for i, arm in enumerate(arms) if arm.block == block and _arm_matches(arm, path)), None) for block in blocks)
+    return tuple(next((i for i, arm in enumerate(arms) if arm.block == block and arm_matches(arm, path)), None) for block in blocks)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -224,7 +224,7 @@ def _keep_detector(detector: str, old: str, new: str, files: dict[str, str], che
         if len(old_arms) != len(new_arms):
             raise MoveError(f"{detector}: the rewrite changed its case arms")
         for first in first_arms(old, old_path):
-            if first is not None and not _arm_matches(new_arms[first], new_path):
+            if first is not None and not arm_matches(new_arms[first], new_path):
                 new = _add_to_arm(new, new_arms[first], new_path)
                 new_arms = case_arms(new)
                 added += 1

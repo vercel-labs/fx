@@ -373,6 +373,10 @@ class KindTests(RepoTestCase):
 ARMS = 'case "$path" in\n  src/acp/*)\n    acp=true ;;\n  src/core/session/* | \\\n    build.zig)\n    s=true ;;\n  src/*)\n    src=true ;;\nesac\nout=$(cat src/a.txt)\n'
 
 
+def arm_with(*patterns: str) -> pr_rules.CaseArm:
+    return pr_rules.CaseArm(0, 1, patterns)
+
+
 class ArchMoveLineTests(RepoTestCase):
     """The two kinds of lines that scripts/arch-move.py writes besides path
     rewrites, which a move PR keeps (FXC-4702), and every other change to
@@ -432,6 +436,29 @@ class ArchMoveLineTests(RepoTestCase):
                     [f"{detector}: a move PR changes only path lines"],
                     self.move_and_check(base, {"src/acp/x.zig": "src/host/x.zig"}, {detector: ARMS.replace(old, new)}),
                 )
+
+    def test_planted_case_arm_path_that_the_arm_takes_already_fails(self) -> None:
+        # The move script adds a new path only when the arm misses it: the
+        # glob takes src/acp/sub/x.zig, and the rewritten literal takes
+        # src/b/y.zig.
+        detector = "scripts/detect-ci-need.sh"
+        text = ARMS.replace("src/acp/*)", "src/acp/* | src/a/y.zig)")
+        for moves, new in (
+            ({"src/acp/x.zig": "src/acp/sub/x.zig"}, text.replace("src/acp/* | src/a/y.zig)", "src/acp/* | src/a/y.zig | src/acp/sub/x.zig)")),
+            ({"src/a/y.zig": "src/b/y.zig"}, text.replace("src/acp/* | src/a/y.zig)", "src/acp/* | src/b/y.zig | src/b/y.zig)")),
+        ):
+            with self.subTest(new), tempfile.TemporaryDirectory() as folder:
+                self.repo = GitRepo(pathlib.Path(folder))
+                base = self.base_with({detector: text}, tuple(moves))
+                self.assertEqual([f"{detector}: a move PR changes only path lines"], self.move_and_check(base, moves, {detector: new}))
+
+    def test_many_added_alternatives_are_judged_in_linear_time(self) -> None:
+        paths = [f"src/host/f{n}.zig" for n in range(3000)]
+        arm = arm_with("src/acp/*", *paths)
+        addition = pr_rules.ArmAddition(frozenset(paths), arm)
+        started = time.monotonic()
+        self.assertTrue(pr_rules.same_but_arm_paths("  src/acp/*)", "  src/acp/* | " + " | ".join(paths) + ")", addition))
+        self.assertLess(time.monotonic() - started, 1.0)
 
     def test_planted_case_arm_that_gets_an_edited_file_fails(self) -> None:
         # src/acp/main.zig changes only its import path, and the arm takes
