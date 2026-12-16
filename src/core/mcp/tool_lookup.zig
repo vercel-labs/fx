@@ -15,12 +15,13 @@ const model_context_encoding = @import("../shared/model_context_encoding.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const tool_args = @import("../tooling/tool_args.zig");
 const tool_search = @import("tool_search.zig");
+const tools_feature = @import("features/tools.zig");
 
 const Allocator = std.mem.Allocator;
 const Writer = std.Io.Writer;
 
-/// The longest tool name `list`, `search`, and `help` print.
-const max_name_bytes = 256;
+/// The longest tool name `list`, `search`, and `help` print: the longest a server may list.
+const max_name_bytes = (tools_feature.Limits{}).max_name_bytes;
 /// The longest reason `list` or `search` gives for finding no tools.
 const max_problem_bytes = 1024;
 /// The longest description on a `list` or `search` line.
@@ -353,6 +354,16 @@ test "a long description is cut at a character, and the last page has no cursor"
     try testing.expect(std.unicode.utf8ValidateSlice(line));
     try testing.expect(std.mem.endsWith(u8, line, "...\n"));
     try testing.expect(line.len <= "t\t".len + max_line_description_bytes + "\n".len);
+}
+
+test "the longest tool name a server may list prints whole" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var out: Writer.Allocating = .init(arena);
+    const longest: [(tools_feature.Limits{}).max_name_bytes]u8 = @splat('n');
+    _ = try writeToolLines(arena, &out.writer, "{\"tools\":[{\"name\":\"" ++ longest ++ "\",\"description\":\"d\"}],\"next_cursor\":null}");
+    try testing.expectEqualStrings(longest ++ "\td\n", out.written());
 }
 
 test "an empty page says why: a login, a failed server, or no such server" {

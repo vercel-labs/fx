@@ -458,6 +458,7 @@ pub const Shared = struct {
             .version = slot.version,
             .tools = slot.tools_store.current.len(),
             .tools_known = slot.tools_known,
+            // No `lists_published`: only a login's end reads it, and a stdio server never signs in.
             .last_error = slot.last_error,
             .list_refusal = slot.list_refusal,
             .tools_pending = slot.tools_pending,

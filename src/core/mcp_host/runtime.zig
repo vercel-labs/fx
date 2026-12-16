@@ -332,8 +332,8 @@ pub const Logout = struct {
 pub const KnownTools = union(enum) {
     /// fx holds no list for the server.
     none,
-    /// The server needs a login, so the list fx holds may be one a login it
-    /// no longer has could see.
+    /// The server needs a login, or its login ended since fx got the list it
+    /// holds, so that list may be one a login it no longer has could see.
     needs_login,
     /// The names in the list fx holds, but none fx leaves out of the catalog
     /// (`dropped_tools.read`).
@@ -1055,10 +1055,14 @@ pub const Runtime = struct {
         /// not at every status snapshot.
         read_here: dropped_tools.Reading = .{},
         dropped_key: ?u64 = null,
-        /// The `fingerprint` of the list whose tool names need no write (`keepToolNames`): the list fx last kept
-        /// on disk, or the one the server held when its login ended, whose names went with that login
-        /// (`forgetToolNames`). A login changes no list, so `setLoginFlags` keeps it.
-        names_settled: ?u64 = null,
+        /// The `fingerprint` of the list whose tool names fx last kept on disk, or tried to (`keepToolNames`), so
+        /// the same tools are not written again. Null once they are removed (`forgetToolNames`).
+        names_kept: ?u64 = null,
+        /// The `lists_published` count of the list the server held when its login ended (`forgetToolNames`). That
+        /// list came for the ended login, so fx neither keeps its names nor names its tools (`known_tools`) until
+        /// the server sends another, even one with the same tools. A login changes no list, so `setLoginFlags`
+        /// keeps this and `names_kept`.
+        ended_login_list: ?u64 = null,
         /// What the attempts since fx loaded the server's config did. A reload keeps it only for a server whose
         /// config did not change, so an added or changed server starts over.
         attempts: Attempts = .{},
@@ -1758,10 +1762,11 @@ pub const Runtime = struct {
             if (s.held != null) continue;
             const st = r.statusOf(i) orelse continue;
             if (st.phase != .ready or !st.tools_known or st.tools_pending) continue;
+            if (flags.ended_login_list == st.lists_published) continue;
             const list = r.toolListOf(s.name) catch continue;
             const fingerprint = list.fingerprint();
-            if (flags.names_settled == fingerprint) continue;
-            flags.names_settled = fingerprint;
+            if (flags.names_kept == fingerprint) continue;
+            flags.names_kept = fingerprint;
             r.writeToolNames(dir, key, list) catch |err| {
                 debug_trace.logf("mcp", "MCP tool names not kept server={s} err={s}", .{ s.name, @errorName(err) });
             };
@@ -1818,9 +1823,10 @@ pub const Runtime = struct {
 
     /// Server `i`'s login ended: removes the names fx kept of its tools, so the next login, maybe of another
     /// account, shows none of them before its own list comes (Vercel Security Review vercel-labs/fx/234). The list
-    /// the engine still holds came for the login that ended, so only another list is kept again.
+    /// the engine still holds came for the login that ended, so only a list the server sends after it is kept again.
     fn forgetToolNames(r: *Runtime, i: usize) void {
-        r.flags[i].names_settled = r.heldListFingerprint(i);
+        r.flags[i].names_kept = null;
+        r.flags[i].ended_login_list = r.heldListCount(i);
         if (comptime host_target.is_wasm) return;
         const dir = r.options.tool_names_dir orelse return;
         const key = r.resolved.servers[i].list_key orelse return;
@@ -1829,12 +1835,11 @@ pub const Runtime = struct {
         };
     }
 
-    /// The `fingerprint` of the list server `i` holds, or null when it holds none.
-    fn heldListFingerprint(r: *Runtime, i: usize) ?u64 {
+    /// The `lists_published` count of the list server `i` holds, or null when it holds none.
+    fn heldListCount(r: *Runtime, i: usize) ?u64 {
         const st = r.statusOf(i) orelse return null;
         if (!st.tools_known) return null;
-        const list = r.toolListOf(r.resolved.servers[i].name) catch return null;
-        return list.fingerprint();
+        return st.lists_published;
     }
 
     /// Writes the names of the tools of `list` that the host's reading keeps, as `copyTools` lists them.
@@ -1968,6 +1973,8 @@ pub const Runtime = struct {
                 if (r.flags[i].needs_login) return r.finish(req, .{ .known = .needs_login });
                 const status = r.statusOf(i) orelse return r.finish(req, .{ .known = .none });
                 if (!status.tools_known) return r.finish(req, .{ .known = .none });
+                // A logout leaves a server that needs no login, and the list it read came for the login that ended.
+                if (r.flags[i].ended_login_list == status.lists_published) return r.finish(req, .{ .known = .needs_login });
                 r.finish(req, .{ .known = .{ .names = try r.copyToolNames(req.alloc, name) } });
             },
             .need => |name| {
@@ -2980,8 +2987,9 @@ pub const Runtime = struct {
             }
         } else {
             // The tokens are gone, so this process is signed out whatever
-            // the store holds.
+            // the store holds, and the names of its tools go with the login.
             r.flags[i].signed_in = false;
+            r.forgetToolNames(i);
             const own = r.flags[i].tried orelse return debug_trace.logf("mcp", "MCP login dropped server={s} saved=none", .{s.name});
             // Why it went is recorded with it, so another fx and the next run say so.
             const why = reasonOf(try r.engine.lostLogin(s.name), io_mod.milliTimestamp());
@@ -3961,11 +3969,12 @@ pub const Runtime = struct {
 
     /// Gives server `i` the login flags `fresh`. A login changes how the server signs in, not what its
     /// connect attempts since fx loaded its config did, so `attempts` stays: one that keeps failing keeps its
-    /// note. Nor does it change the list the server holds, so `names_settled` stays.
+    /// note. Nor does it change the list the server holds, so `names_kept` and `ended_login_list` stay.
     fn setLoginFlags(r: *Runtime, i: usize, fresh: Flags) void {
         var flags = fresh;
         flags.attempts = r.flags[i].attempts;
-        flags.names_settled = r.flags[i].names_settled;
+        flags.names_kept = r.flags[i].names_kept;
+        flags.ended_login_list = r.flags[i].ended_login_list;
         r.flags[i] = flags;
     }
 
@@ -7118,12 +7127,13 @@ test "a sign-out removes the tool names fx kept for the server, so the next logi
     try testing.expect((try saved_tool_names.read(testing.allocator, dir, key)) == null);
 }
 
-/// Test only: runs the owner's steps until server `i` holds a list it accepted, then publishes.
-fn ownerStepsUntilListed(r: *Runtime, i: usize) !void {
+/// Test only: runs the owner's steps until server `i` holds a list it accepted after the first `lists_before`, then
+/// publishes.
+fn ownerStepsUntilListed(r: *Runtime, i: usize, lists_before: u64) !void {
     const deadline = io_mod.milliTimestamp() + 10_000;
     while (true) {
         const st = r.statusOf(i) orelse return error.TestUnexpectedResult;
-        if (st.phase == .ready and st.tools_known and !st.tools_pending) break;
+        if (st.phase == .ready and st.tools_known and !st.tools_pending and st.lists_published > lists_before) break;
         if (io_mod.milliTimestamp() > deadline) return error.Timeout;
         if (try r.engine.next(100)) |e| try r.onEvent(e);
     }
@@ -7155,7 +7165,7 @@ test "a login that ends keeps the list the server still holds off disk" {
     defer r.deinit();
     const key = r.servers()[0].list_key.?;
     try r.engine.needTools("fake");
-    try ownerStepsUntilListed(&r, 0);
+    try ownerStepsUntilListed(&r, 0, 0);
     r.keepToolNames();
     try testing.expect(try savedNamesExist(dir, key));
 
@@ -7164,6 +7174,89 @@ test "a login that ends keeps the list the server still holds off disk" {
     r.forgetToolNames(0);
     r.setLoginFlags(0, .{});
     r.keepToolNames();
+    try testing.expect(!try savedNamesExist(dir, key));
+}
+
+// Before, fx told the list a login left by its tools, so a new login whose server listed the same tools never had
+// their names kept again for the rest of the session.
+test "a list the server sends after a login ended has its tool names kept, even with the same tools" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const dir = try toolNamesDirForTest(f.home);
+    defer testing.allocator.free(dir);
+    var options = f.options();
+    options.tool_names_dir = dir;
+    const configs = [_]mcp_contract.McpServerConfig{.{ .name = "fake", .command = f.server }};
+    var r: Runtime = undefined;
+    try r.startOwner(testing.allocator, testing.io, &configs, &f.inherited, options, false);
+    defer r.deinit();
+    const key = r.servers()[0].list_key.?;
+    try r.engine.needTools("fake");
+    try ownerStepsUntilListed(&r, 0, 0);
+    r.keepToolNames();
+    r.forgetToolNames(0);
+    r.setLoginFlags(0, .{});
+    r.keepToolNames();
+    try testing.expect(!try savedNamesExist(dir, key));
+
+    // What a new login does: the server is asked again, and it lists the same tools.
+    const lists_before = r.statusOf(0).?.lists_published;
+    try r.engine.reconnect("fake");
+    try ownerStepsUntilListed(&r, 0, lists_before);
+    r.keepToolNames();
+    try testing.expect(try savedNamesExist(dir, key));
+}
+
+test "knownTools names no tools of the list a login that ended left, and names those of the next list" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const configs = [_]mcp_contract.McpServerConfig{.{ .name = "fake", .command = f.server }};
+    var r: Runtime = undefined;
+    try r.startOwner(testing.allocator, testing.io, &configs, &f.inherited, f.options(), false);
+    defer r.deinit();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    try r.engine.needTools("fake");
+    try ownerStepsUntilListed(&r, 0, 0);
+
+    // What a logout does: the login flags start over, so the server needs no login, and the engine keeps the list.
+    r.forgetToolNames(0);
+    r.setLoginFlags(0, .{});
+    var after_logout: Request = .{ .kind = .{ .known_tools = "fake" }, .alloc = arena.allocator() };
+    try r.handle(&after_logout);
+    try testing.expect(after_logout.result.known == .needs_login);
+
+    const lists_before = r.statusOf(0).?.lists_published;
+    try r.engine.reconnect("fake");
+    try ownerStepsUntilListed(&r, 0, lists_before);
+    var after_new_list: Request = .{ .kind = .{ .known_tools = "fake" }, .alloc = arena.allocator() };
+    try r.handle(&after_new_list);
+    try testing.expect(after_new_list.result.known.names.len > 0);
+}
+
+// A refused refresh that no request waited for, or a new issuer, drops the tokens with no `auth_required`: only the
+// save that follows says the login ended.
+test "a login whose tokens the engine dropped takes the tool names fx kept with it" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const dir = try toolNamesDirForTest(f.home);
+    defer testing.allocator.free(dir);
+    var options = f.options();
+    options.tool_names_dir = dir;
+    const configs = [_]mcp_contract.McpServerConfig{.{ .name = "web", .transport = .http, .url = "https://web.example.invalid/mcp" }};
+    var r: Runtime = undefined;
+    try r.startOwner(testing.allocator, testing.io, &configs, &f.inherited, options, false);
+    defer r.deinit();
+    const key = r.servers()[0].list_key.?;
+    try saved_tool_names.write(testing.allocator, dir, key, &.{"search"});
+    r.flags[0] = .{ .signed_in = true };
+
+    // The engine holds no tokens, so the save finds none.
+    try r.onServer(0, "web", .credential);
+    try testing.expect(!r.flags[0].signed_in);
     try testing.expect(!try savedNamesExist(dir, key));
 }
 

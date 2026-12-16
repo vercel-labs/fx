@@ -334,6 +334,8 @@ pub const Server = struct {
     catalog: catalog.Catalog,
     /// Its `check_headers` is set for each page from the session's era, and its `judge` from `Options.judge`.
     store: tools.Store = .{},
+    /// How many lists `store` has published (`listsPublished`).
+    lists_published: u64 = 0,
     logicals: [32]Logical = undefined,
     next_handle: Handle = 1,
     timers: std.ArrayList(Timer) = .empty,
@@ -480,6 +482,13 @@ pub const Server = struct {
     /// stop and a restart until the next one.
     pub fn hasToolList(r: *const Server) bool {
         return r.catalog.cache != .none;
+    }
+
+    /// How many tool lists the server sent that fx accepted. Each one counts, even with the same tools as the last, so
+    /// a host tells a list that came after some moment from one it held then. A list served again from the cache, or
+    /// kept after a failed listing, does not count.
+    pub fn listsPublished(r: *const Server) u64 {
+        return r.lists_published;
     }
 
     /// How many tools of the list `toolList` returns fx left out, by reason; empty for a list that kept every tool and
@@ -2382,6 +2391,7 @@ pub const Server = struct {
     /// The listing ended with a list: the gathered tools and what the pages left out become the published ones.
     fn publishStore(r: *Server) void {
         r.store.publish();
+        r.lists_published += 1;
         r.dropped = r.gathering_dropped;
         r.gathering_dropped = .{};
     }

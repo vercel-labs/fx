@@ -1484,6 +1484,65 @@ describe("MCP login", () => {
     expect(savedFiles()).toEqual([]);
   }, 60_000);
 
+  // Before, fx told the list a logout left by its tools, so after signing back in to a server that listed the same
+  // tools, it never kept their names again in that session.
+  test.skipIf(!tmuxAvailable())("a shell that signs back in after a /mcp logout keeps the names of the tools the server lists then", async () => {
+    upstream = startModernMcpHttpFixture("json");
+    auth = startAuthFixture(upstream.url);
+    const root = createRoot(auth);
+    seedV2Credential(root, auth);
+    const savedDir = join(root.home, ".fx", "mcp-tools");
+    const savedFiles = () => (existsSync(savedDir) ? readdirSync(savedDir) : []);
+    gateway = startFakeGateway([], { models: [{ id: MODEL, type: "language", tags: ["tool-use"] }] });
+    tui = await TmuxSession.create({
+      isolated: true, cwd: root.workspace, width: 140, height: 36,
+      env: { ...v2Env(root), FX_GATEWAY_BASE_URL: gateway.baseUrl, FX_GATEWAY_CHAT_URL: gateway.chatUrl },
+    });
+    await tui.waitForComposer(15_000);
+    await tui.sendText("/mcp show fixture");
+    await tui.waitForText("ready · 1 tool", 15_000);
+    expect(await waitForCondition(() => savedFiles().length === 1, 10_000)).toBe(true);
+    await tui.sendText("/mcp logout fixture");
+    await tui.waitForText("Signed out of fixture.", 15_000);
+    expect(savedFiles()).toEqual([]);
+
+    await tui.sendText("/mcp login fixture");
+    await tui.waitForText("Signed in to fixture.", 20_000);
+    expect(auth.tokenExchanges).toBe(1);
+    expect(await waitForCondition(() => savedFiles().length === 1, 10_000)).toBe(true);
+    await tui.sendText("/quit");
+    expect(await tui.waitForSessionEnd(15_000)).toBe(true);
+    expect(savedFiles().length).toBe(1);
+  }, 60_000);
+
+  // Before, a logout left a server that needs no login, so the first toolbox menu after it named the tools of the
+  // list the signed-out account's login got.
+  test.skipIf(!tmuxAvailable())("the first toolbox menu after a shell's /mcp logout names none of the signed-out account's tools", async () => {
+    upstream = startModernMcpHttpFixture("json");
+    auth = startAuthFixture(upstream.url);
+    const root = createRoot(auth);
+    seedV2Credential(root, auth);
+    gateway = startFakeGateway([fakeGatewayFinalText("Menu read.")], { models: [{ id: MODEL, type: "language", tags: ["tool-use"] }] });
+    tui = await TmuxSession.create({
+      isolated: true, cwd: root.workspace, width: 140, height: 36,
+      env: { ...v2Env(root), FX_GATEWAY_BASE_URL: gateway.baseUrl, FX_GATEWAY_CHAT_URL: gateway.chatUrl },
+    });
+    await tui.waitForComposer(15_000);
+    await tui.sendText("/mcp show fixture");
+    await tui.waitForText("ready · 1 tool", 15_000);
+    await tui.sendText("/mcp logout fixture");
+    await tui.waitForText("Signed out of fixture.", 15_000);
+
+    await tui.sendText("Which MCP tools are there?");
+    await tui.waitForReplyAndTurnEnd("Menu read.", 20_000);
+    const body = gateway.requests.at(-1)?.body ?? "";
+    const menu = body.slice(body.indexOf("<toolbox>"), body.indexOf("</toolbox>"));
+    // The server stays in the menu, without the tools of the list its signed-out login got.
+    expect(menu).toContain("- fixture");
+    expect(menu).not.toContain("fixture (1 tool)");
+    expect(menu).not.toContain("echo");
+  }, 60_000);
+
   // RFC 7009 confirms a revocation with any 2xx. Before, the retry took only
   // a 200, so a server that answers 204 got the same kept sign-out again at
   // every later command.
