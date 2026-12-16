@@ -49,10 +49,41 @@
 #   cancel-reports        a cancelled attempt still reports      CancelledSilent
 #   cancel-stops-main     a cancel cuts the main stream          MainUnaffected
 #
+# TalkerGoogle.tla models the endpoint, sign-in, model, and thinking level
+# of a request on a Gemini API key or plan. google-design.cfg and
+# google-design-two.cfg are the design, where the route reads the levels
+# Google's adapter fixes in code, and must pass. google-current-catalog.cfg
+# and google-current-catalog-named.cfg are the route before it, which read
+# levels only from the catalog, and google-design-wait.cfg waits for the
+# catalog; each breaks the rule it names. Each google-mutant-*.cfg plants one
+# defect:
+#
+#   fixed-minimal         an unset effort sends minimal          NoEffortRefusal
+#   inherits-main-effort  an unset effort sends the main
+#                         agent's                                LowestAtOnce
+#   named-unchecked       a level the model does not take is
+#                         sent                                   NoEffortRefusal
+#   auto-lowest           auto sends the lowest level            AutoOmits
+#   foreign-entry         the route reads the AI Gateway entry   ModelRule
+#   gateway-route         the request goes to AI Gateway         OnRoute
+#   key-endpoint          a plan request goes to the API key
+#                         endpoint                               OnRoute
+#   plan-sends-unserved   the plan sends a model it does not
+#                         serve                                  PlanServesOnly
+#   paused-sends          a plan request goes out while its
+#                         allowance is paused                    PausedSendsNothing
+#   resend                a failed request is sent again         OneWire
+#   refresh               a 401 makes the Talker sign in again   TokensBySignIn
+#   clarify-malformed     an ask_user_question call reads as
+#                         malformed                              Translated
+#   waits                 a steer waits for the catalog          NeverWaits
+#
 # bun tests/tla/drivers/talker/driver.ts walks the real attempts and live
-# steering along the design's state graph, and
+# steering along the design's state graph,
 # bun tests/tla/drivers/talker/connection.ts walks the real routes and
-# attempts on the Codex and Grok serializers along TalkerConnection.tla.
+# attempts on the Codex and Grok serializers along TalkerConnection.tla, and
+# bun tests/tla/drivers/talker/google.ts walks them on the real Google
+# adapter, over loopback HTTP, along TalkerGoogle.tla.
 #
 # Needs Java 11+ and tla2tools.jar, as ../README.md describes.
 #
@@ -96,4 +127,23 @@ TalkerConnection connection-mutant-timeout-unavailable TimeoutReported
 TalkerConnection connection-mutant-cancel-reports CancelledSilent
 TalkerConnection connection-mutant-cancel-stops-main MainUnaffected
 TalkerConnection connection-simulate simulate -simulate num=20000 -depth 30 -seed 1
+TalkerGoogle google-design -
+TalkerGoogle google-design-two -
+TalkerGoogle google-current-catalog LowestAtOnce
+TalkerGoogle google-current-catalog-named NoEffortRefusal
+TalkerGoogle google-design-wait NeverWaits
+TalkerGoogle google-mutant-fixed-minimal NoEffortRefusal
+TalkerGoogle google-mutant-inherits-main-effort LowestAtOnce
+TalkerGoogle google-mutant-named-unchecked NoEffortRefusal
+TalkerGoogle google-mutant-auto-lowest AutoOmits
+TalkerGoogle google-mutant-foreign-entry ModelRule
+TalkerGoogle google-mutant-gateway-route OnRoute
+TalkerGoogle google-mutant-key-endpoint OnRoute
+TalkerGoogle google-mutant-plan-sends-unserved PlanServesOnly
+TalkerGoogle google-mutant-paused-sends PausedSendsNothing
+TalkerGoogle google-mutant-resend OneWire
+TalkerGoogle google-mutant-refresh TokensBySignIn
+TalkerGoogle google-mutant-clarify-malformed Translated
+TalkerGoogle google-mutant-waits NeverWaits
+TalkerGoogle google-simulate simulate -simulate num=20000 -depth 30 -seed 1
 VERDICTS

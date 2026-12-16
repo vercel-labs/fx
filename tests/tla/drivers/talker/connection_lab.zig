@@ -181,19 +181,20 @@ const Lab = struct {
                 providers.native.grok.capabilities.authoritative_model_catalog,
         };
         const provider_id: @import("core/config/model_provider.zig").ProviderId = if (provider == .codex) .codex else .grok;
-        const route = talker.routeFor(&self.settings, provider_id, mainModel(provider), catalog);
+        const connection: talker.Connection = .{
+            .provider = self.transports[index].provider(),
+            .provider_id = provider_id,
+            .credential = try self.credential(provider, input),
+            .session_id = "session-1",
+        };
+        const route = talker.routeFor(&self.settings, connection, mainModel(provider), catalog);
         const immediate = try self.attempts.?.start(.{
             .turn = 1,
             .input = input,
             .attempt = input,
             .revision = 0,
             .text = "Did the connection test pass?",
-            .connection = .{
-                .provider = self.transports[index].provider(),
-                .provider_id = provider_id,
-                .credential = try self.credential(provider, input),
-                .session_id = "session-1",
-            },
+            .connection = connection,
             .route = route,
         });
         if (immediate) |report_value| {

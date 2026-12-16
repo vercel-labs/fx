@@ -96,16 +96,27 @@ def kill_process_group(proc):
 
 def run_once(binary, cwd, env, window_s, marker, rows, cols, background_reply=True, eof_timeout_s=EOF_EXIT_TIMEOUT_S):
     master, slave = os.openpty()
-    fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
+    try:
+        return measure_once(master, slave, binary, cwd, env, window_s, marker, rows, cols, background_reply, eof_timeout_s)
+    finally:
+        os.close(master)
+
+
+def measure_once(master, slave, binary, cwd, env, window_s, marker, rows, cols, background_reply, eof_timeout_s):
+    """One launch of `run_once` on the pseudo-terminal `master`/`slave`. It
+    closes `slave` once fx has it or could not start; the caller owns `master`."""
 
     def become_session_leader():
         os.setsid()
         fcntl.ioctl(0, termios.TIOCSCTTY, 0)
 
-    start = time.perf_counter()
-    proc = subprocess.Popen([binary], cwd=cwd, env=env, stdin=slave, stdout=slave, stderr=slave,
-                            preexec_fn=become_session_leader, close_fds=True)
-    os.close(slave)
+    try:
+        fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
+        start = time.perf_counter()
+        proc = subprocess.Popen([binary], cwd=cwd, env=env, stdin=slave, stdout=slave, stderr=slave,
+                                preexec_fn=become_session_leader, close_fds=True)
+    finally:
+        os.close(slave)
     first_byte = first_frame = eof_sent = None
     seen = b""
     status = rusage = None
@@ -143,7 +154,6 @@ def run_once(binary, cwd, env, window_s, marker, rows, cols, background_reply=Tr
             exited = time.perf_counter()
             status = -9
             break
-    os.close(master)
 
     def ms(stamp):
         return None if stamp is None else round((stamp - start) * 1000, 3)

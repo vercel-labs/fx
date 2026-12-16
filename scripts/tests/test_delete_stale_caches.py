@@ -25,7 +25,7 @@ import unittest
 from unittest import mock
 
 from scripts import delete_stale_caches as stale
-from scripts.tests.workflow_text import WORKFLOWS, has_line, run_script, top_level_block, workflow_job, workflow_jobs, workflow_step
+from scripts.tests.workflow_text import WORKFLOWS, has_line, permissions_entries, run_script, top_level_block, workflow_job, workflow_jobs, workflow_step
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 BINARY_SIZE = WORKFLOWS / "binary-size.yml"
@@ -429,11 +429,10 @@ class WorkflowTests(unittest.TestCase):
 
     def test_only_this_job_may_write_actions(self) -> None:
         self.assertTrue(has_line(self.job, "actions: write", indent="      "))
-        self.assertTrue(has_line(top_level_block(self.workflow, "permissions"), "contents: read", indent="  "))
+        self.assertEqual({"contents": "read"}, permissions_entries(self.workflow, ""))
         for name, body in self.jobs.items():
             with self.subTest(job=name):
                 self.assertEqual(name == JOB, "actions: write" in body)
-        self.assertNotIn("actions: write", top_level_block(self.workflow, "permissions"))
 
     def test_it_prunes_every_target_the_push_saves_and_keeps_this_commit(self) -> None:
         compare = workflow_job(self.workflow, "compare")
