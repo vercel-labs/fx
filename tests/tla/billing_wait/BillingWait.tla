@@ -39,6 +39,8 @@
 (*   answer-after-done design b withdraws the picker a step after the try  *)
 (*                     worked                              NoAnswerToEnded *)
 (*   account-switch    a try takes the newest saved account  SameAccount   *)
+(*   retell-own-try    a refusal of fx's own try tells the parent of the   *)
+(*                     wait again                          ParentToldOnce  *)
 (***************************************************************************)
 EXTENDS Naturals, FiniteSets
 
@@ -55,7 +57,8 @@ Phases == {"idle", "sending", "blocked", "done", "cancelled"}
 
 ASSUME Design \in {"current", "a", "b"}
 ASSUME Mutant \in {"none", "signal-any-key", "resend-twice", "cancelled-resend",
-                   "no-interval", "answer-after-done", "account-switch"}
+                   "no-interval", "answer-after-done", "account-switch",
+                   "retell-own-try"}
 ASSUME Hazards \in {"none", "all"}
 
 VARIABLES
@@ -71,10 +74,17 @@ VARIABLES
   cancel_tried, \* a cancelled wait tried again
   answered_ended, \* a person's answer met a wait that had already ended
   account,      \* each wait: the account its tries use
-  stale         \* design b mutant: a picker left open after its try worked
+  stale,        \* design b mutant: a picker left open after its try worked
+  try_by,       \* each wait: who sent its try in flight or its last one
+  retold        \* the parent heard again of a wait it knew of
+
+\* A subagent's parent hears of a wait when it blocks after the first send or
+\* the person's try (`noteChildWaiting` in src/core/app/app_agents_runtime.zig).
+\* A refusal of fx's own try is the same wait (`RouteRecoveryStatus.repeat`).
+noteVars == <<try_by, retold>>
 
 vars == <<phase, picker, funded, gen, seen, due, sig_sends, bad_signal,
-          bad_timer, cancel_tried, answered_ended, account, stale>>
+          bad_timer, cancel_tried, answered_ended, account, stale, noteVars>>
 
 Healing == Design # "current"
 Blocked(w) == phase[w] = "blocked"
@@ -96,13 +106,15 @@ Init ==
   /\ answered_ended = FALSE
   /\ account = [w \in Waits |-> "own"]
   /\ stale = [w \in Waits |-> FALSE]
+  /\ try_by = [w \in Waits |-> "start"]
+  /\ retold = FALSE
 
 \* The person sends a prompt; its request goes out.
 Start(w) ==
   /\ phase[w] = "idle"
   /\ phase' = [phase EXCEPT ![w] = "sending"]
   /\ UNCHANGED <<picker, funded, gen, seen, due, sig_sends, bad_signal, bad_timer,
-                 cancel_tried, answered_ended, account, stale>>
+                 cancel_tried, answered_ended, account, stale, noteVars>>
 
 \* The provider answers the try in flight. It works when the key is funded,
 \* and then raises the key's signal while another wait of the key is
@@ -121,12 +133,15 @@ Reply(w) ==
                           THEN picker ELSE [picker EXCEPT ![w] = FALSE]
              /\ stale' = IF Design = "b" /\ Mutant = "answer-after-done" /\ picker[w]
                          THEN [stale EXCEPT ![w] = TRUE] ELSE stale
+             /\ UNCHANGED retold
         ELSE /\ phase' = [phase EXCEPT ![w] = "blocked"]
              /\ picker' = [picker EXCEPT ![w] = TRUE]
+             (* The parent hears of the wait unless fx's own try failed. *)
+             /\ retold' = (retold \/ (Mutant = "retell-own-try" /\ try_by[w] \in {"timer", "signal"}))
              /\ UNCHANGED <<gen, stale>>
   /\ due' = [due EXCEPT ![w] = FALSE]
   /\ UNCHANGED <<funded, seen, sig_sends, bad_signal, bad_timer, cancel_tried,
-                 answered_ended, account>>
+                 answered_ended, account, try_by>>
 
 \* Starts a try for w, for `why`. Design a closes the picker first.
 Try(w, why) ==
@@ -134,6 +149,7 @@ Try(w, why) ==
   /\ picker' = IF Design = "b" /\ why \in {"timer", "signal"}
                THEN picker ELSE [picker EXCEPT ![w] = FALSE]
   /\ account' = IF Mutant = "account-switch" THEN [account EXCEPT ![w] = "newest"] ELSE account
+  /\ try_by' = [try_by EXCEPT ![w] = why]
 
 \* The person picks "retry" on the picker.
 PersonRetry(w) ==
@@ -142,9 +158,9 @@ PersonRetry(w) ==
   /\ IF Blocked(w)
      THEN Try(w, "person")
      ELSE /\ picker' = [picker EXCEPT ![w] = FALSE]
-          /\ UNCHANGED <<phase, account>>
+          /\ UNCHANGED <<phase, account, try_by>>
   /\ UNCHANGED <<funded, gen, seen, due, sig_sends, bad_signal, bad_timer,
-                 cancel_tried, stale>>
+                 cancel_tried, stale, retold>>
 
 \* "Retry all affected (N)": shown while 2 or more waits of the key block.
 \* It retries this wait and raises the key's signal for the others.
@@ -158,7 +174,7 @@ PersonRetryAll(w) ==
   /\ seen' = [seen EXCEPT ![w] = gen[KeyOf(w)] + 1]
   /\ Try(w, "person")
   /\ UNCHANGED <<funded, due, sig_sends, bad_signal, bad_timer, cancel_tried,
-                 answered_ended, stale>>
+                 answered_ended, stale, retold>>
 
 \* The person cancels the turn from the picker, or with Esc. In design b a
 \* try may be in flight; its answer is then dropped.
@@ -168,7 +184,7 @@ PersonCancel(w) ==
   /\ phase' = [phase EXCEPT ![w] = IF phase[w] \in {"blocked", "sending"} THEN "cancelled" ELSE phase[w]]
   /\ picker' = [picker EXCEPT ![w] = FALSE]
   /\ UNCHANGED <<funded, gen, seen, due, sig_sends, bad_signal, bad_timer,
-                 cancel_tried, account, stale>>
+                 cancel_tried, account, stale, noteVars>>
 
 \* The 5 minutes, or the reset time, pass for a blocked wait.
 TimePasses(w) ==
@@ -177,7 +193,7 @@ TimePasses(w) ==
   /\ ~due[w]
   /\ due' = [due EXCEPT ![w] = TRUE]
   /\ UNCHANGED <<phase, picker, funded, gen, seen, sig_sends, bad_signal,
-                 bad_timer, cancel_tried, answered_ended, account, stale>>
+                 bad_timer, cancel_tried, answered_ended, account, stale, noteVars>>
 
 \* The timer tries the wait again.
 TimerFires(w) ==
@@ -188,7 +204,7 @@ TimerFires(w) ==
   /\ cancel_tried' = (cancel_tried \/ phase[w] = "cancelled")
   /\ due' = [due EXCEPT ![w] = FALSE]
   /\ Try(w, "timer")
-  /\ UNCHANGED <<funded, gen, seen, sig_sends, bad_signal, answered_ended, stale>>
+  /\ UNCHANGED <<funded, gen, seen, sig_sends, bad_signal, answered_ended, stale, retold>>
 
 \* A wait reads its key's signal and tries again, once for each signal.
 SignalSeen(w) ==
@@ -201,7 +217,7 @@ SignalSeen(w) ==
        /\ seen' = IF Mutant = "resend-twice" THEN seen ELSE [seen EXCEPT ![w] = gen[k]]
   /\ sig_sends' = [sig_sends EXCEPT ![w] = sig_sends[w] + 1]
   /\ Try(w, "signal")
-  /\ UNCHANGED <<funded, gen, due, bad_timer, cancel_tried, answered_ended, stale>>
+  /\ UNCHANGED <<funded, gen, due, bad_timer, cancel_tried, answered_ended, stale, retold>>
 
 \* The billing source works again: credits added, a budget raised or reset,
 \* a plan limit reset. With hazards, it can also run out again.
@@ -209,14 +225,14 @@ Fund(k) ==
   /\ ~funded[k]
   /\ funded' = [funded EXCEPT ![k] = TRUE]
   /\ UNCHANGED <<phase, picker, gen, seen, due, sig_sends, bad_signal,
-                 bad_timer, cancel_tried, answered_ended, account, stale>>
+                 bad_timer, cancel_tried, answered_ended, account, stale, noteVars>>
 
 Unfund(k) ==
   /\ Hazards = "all"
   /\ funded[k]
   /\ funded' = [funded EXCEPT ![k] = FALSE]
   /\ UNCHANGED <<phase, picker, gen, seen, due, sig_sends, bad_signal,
-                 bad_timer, cancel_tried, answered_ended, account, stale>>
+                 bad_timer, cancel_tried, answered_ended, account, stale, noteVars>>
 
 \* Every wait ended: nothing more to do.
 Finished == \A w \in Waits : phase[w] \in {"done", "cancelled"}
@@ -249,6 +265,8 @@ TypeOK ==
   /\ due \in [Waits -> BOOLEAN]
   /\ sig_sends \in [Waits -> Nat]
   /\ account \in [Waits -> {"own", "newest"}]
+  /\ try_by \in [Waits -> {"start", "person", "timer", "signal"}]
+  /\ retold \in BOOLEAN
 
 \* A signal moves only the waits of its own key.
 OnlyMatching == ~bad_signal
@@ -267,6 +285,10 @@ NoAnswerToEnded == ~answered_ended
 
 \* Every try uses the wait's own account and team.
 SameAccount == \A w \in Waits : account[w] = "own"
+
+\* A refusal of fx's own try is the wait the parent heard of: it tells the
+\* parent nothing new, so the parent runs no turn for it.
+ParentToldOnce == ~retold
 
 \* A picker shows only for a wait that has not ended.
 PickerOnlyWhileWaiting == \A w \in Waits : picker[w] => phase[w] \in {"blocked", "sending"}
