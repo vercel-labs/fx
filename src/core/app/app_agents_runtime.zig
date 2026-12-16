@@ -1629,7 +1629,7 @@ pub fn Runtime(comptime App: type) type {
             if (alternateScreenOwned(app)) return;
             const borrower = instanceOnScreen(app) orelse return;
             if (viewPickerHoldsItem(app)) return;
-            if (viewAuthPickerOpen(app)) return;
+            if (viewSignInHoldsItem(app)) return;
             if (viewHookHoldsPick(app, borrower)) return;
             if (borrower.approval_prompt.isActive() or borrower.question_prompt.isActive() or borrower.wait_card_prompt.isActive()) return;
             var oldest: ?struct { child: *ChildAgent, kind: PromptKind, asked: u64 } = null;
@@ -1724,6 +1724,7 @@ pub fn Runtime(comptime App: type) type {
             if (child.agent.question_prompt.isActive()) return false;
             if (!child.agent.worker.isProcessing()) return false;
             if (modelPickerOpenFor(app, child)) return false;
+            if (signInOpenFor(app, child)) return false;
             // The picker the wait's own answer opened waits for the main loop:
             // the card is not lent in the pass before it, so it never flashes.
             if (child.agent.worker.hasPendingModelPicker()) return false;
@@ -1747,15 +1748,47 @@ pub fn Runtime(comptime App: type) type {
             return modelPickerHolds(app);
         }
 
-        /// Whether the view shows an auth picker, such as the sign-in a card's
-        /// Sign in opens and the team choice that follows it. It is the view's
-        /// own prompt: nothing is lent over it, a lent card goes back, and the
-        /// card comes back once it closes, so the person sees the sign-in's
-        /// code (`tests/tla/subagent/ViewWaits.tla` OwnPrompt, OneAtATime).
-        fn viewAuthPickerOpen(app: *const App) bool {
+        /// Whether the view shows the sign-in it opened for a subagent's wait,
+        /// with the team choice that follows it: the card's Sign in, or the
+        /// subagent's expired login. It is the view's own prompt: nothing is
+        /// lent over it, a lent card goes back, and the card comes back once
+        /// it closes, so the person sees the sign-in's code
+        /// (`tests/tla/subagent/ViewWaits.tla` OwnPrompt, OneAtATime). A
+        /// sign-in main opens for itself is not one: a card covers it.
+        fn viewSignInHoldsItem(app: *const App) bool {
+            if (comptime !@hasField(App, "sign_in_target")) return false;
+            return app.sign_in_target != null and authPickerOpen(app);
+        }
+
+        /// Whether the open sign-in is the one the view opened for `child`'s
+        /// wait.
+        fn signInOpenFor(app: *const App, child: *const ChildAgent) bool {
+            if (comptime !@hasField(App, "sign_in_target")) return false;
+            return app.sign_in_target == &child.agent and authPickerOpen(app);
+        }
+
+        fn authPickerOpen(app: *const App) bool {
             if (comptime !@hasField(App, "auth")) return false;
             if (comptime !@hasField(@TypeOf(app.auth), "picker_active")) return false;
             return app.auth.picker_active;
+        }
+
+        /// Remembers the subagent a sign-in opens for, so the sign-in stands
+        /// where its wait's card would (`viewSignInHoldsItem`). A sign-in for
+        /// main, or an instance, remembers none.
+        pub fn noteSignInTarget(app: *App, agent: *AppAgent) void {
+            if (comptime !@hasField(App, "sign_in_target")) return;
+            const subagent = if (comptime agents.hasAgentField(App, "role")) agent.role == .subagent else false;
+            app.sign_in_target = if (subagent) agent else null;
+        }
+
+        /// Forgets the subagent once its sign-in has closed, so its card
+        /// comes back and a later sign-in main opens is main's own.
+        pub fn settleSignInTarget(app: *App) void {
+            if (comptime !@hasField(App, "sign_in_target")) return;
+            if (app.sign_in_target == null or authPickerOpen(app)) return;
+            app.sign_in_target = null;
+            debug_trace.eventf("host", "sign_in_target_cleared", .{}, "", .{});
         }
 
         /// Whether a hook check holds a pick the person submitted in this view:
@@ -1844,7 +1877,7 @@ pub fn Runtime(comptime App: type) type {
             // The picker takes the footer, and the card comes back after it
             // closes, oldest item first.
             if (viewPickerHoldsItem(app)) return false;
-            if (viewAuthPickerOpen(app)) return false;
+            if (viewSignInHoldsItem(app)) return false;
             const borrower = rootInstance(app, child);
             // So does a pick its hook check still holds.
             if (viewHookHoldsPick(app, borrower)) return false;
@@ -3462,6 +3495,11 @@ pub fn Runtime(comptime App: type) type {
         /// back the draft it set aside (`tests/tla/subagent/ViewWaits.tla`
         /// ActionReachesOwner).
         fn letGoOfModelPickerFor(app: *App, agent: *AppAgent) void {
+            // The sign-in stays open for the next sign-in waiter; it is no
+            // longer this agent's.
+            if (comptime @hasField(App, "sign_in_target")) {
+                if (app.sign_in_target == agent) app.sign_in_target = null;
+            }
             if (comptime !@hasField(App, "model_choice_target")) return;
             if (app.model_choice_target != agent) return;
             app.model_choice_target = null;

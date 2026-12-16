@@ -856,6 +856,10 @@ const App = struct {
     /// The agent the open model picker changes, while a view opened it for a
     /// subagent's wait. Owned by `app_agents_runtime.zig`.
     model_choice_target: ?*agents.Agent = null,
+    /// The subagent whose wait the open sign-in is for, while a view opened
+    /// it for that wait: its card's Sign in, or its expired login. Owned by
+    /// `app_agents_runtime.zig`.
+    sign_in_target: ?*agents.Agent = null,
     /// How many subagent prompts have been asked, which orders them for the
     /// instance's screen. Owned by `app_agents_runtime.zig`.
     prompt_order: u64 = 0,
@@ -2023,6 +2027,7 @@ const App = struct {
     }
 
     pub fn beginRecoverySignIn(self: *App, agent: *agents.Agent) !void {
+        AgentsAppRuntime.noteSignInTarget(self, agent);
         try AuthAppRuntime.beginRecoverySignIn(self, agent);
     }
 
@@ -4806,6 +4811,7 @@ const App = struct {
         AgentsAppRuntime.settleChildRuns(self);
         AgentsAppRuntime.settleLentQuestion(self);
         AgentsAppRuntime.settleModelChoiceTarget(self);
+        AgentsAppRuntime.settleSignInTarget(self);
         AgentsAppRuntime.settleLentWaitCard(self);
         AgentsAppRuntime.lendPrompt(self);
         AgentsAppRuntime.announceUnansweredApprovals(self);
@@ -22277,6 +22283,50 @@ test "Ctrl+X over a wait card that covers a key field closes the field with its 
         try std.testing.expect(!App.AgentsAppRuntime.menuActive(&app));
         try std.testing.expectEqualStrings(field.draftAfter(), app.input_runtime.edit_state.input.items);
     }
+}
+
+test "a subagent's card covers a sign-in main opened, and stays back while the sign-in for its own wait shows" {
+    const alloc = std.testing.allocator;
+    var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(io_mod.getIo());
+    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+    defer app.shell.deinit(alloc);
+    defer app.pacer.deinit(alloc);
+    defer app.input_runtime.deinit(alloc);
+    defer App.AgentsAppRuntime.deinitChildren(&app);
+    defer app.instances.agents_menu.deinit(alloc);
+    defer app.auth.closePicker(alloc);
+    const payer = try addTestChildAgent(&app, "payer-id");
+    payer.name = try alloc.dupe(u8, "payer");
+    defer for ([_]*agents.Agent{ &app.main_agent, &payer.agent }) |agent| {
+        agent.approval_prompt.deinit(alloc);
+        agent.question_prompt.deinit(alloc);
+    };
+    // Main's own sign-in is open, and the card covers it.
+    app.auth.picker_active = true;
+    testLiveWait(&app, payer, testWaitStatus(.rejected, "The provider rejected this request \u{b7} press Esc"));
+    App.AgentsAppRuntime.lendPrompt(&app);
+    try std.testing.expect(app.main_agent.wait_card_prompt.isActive());
+
+    // The card's Sign in opens the sign-in for the subagent's wait: the card
+    // goes back and is not lent again while that sign-in shows.
+    App.AgentsAppRuntime.noteSignInTarget(&app, &payer.agent);
+    App.AgentsAppRuntime.settleLentWaitCard(&app);
+    App.AgentsAppRuntime.lendPrompt(&app);
+    try std.testing.expect(!app.main_agent.wait_card_prompt.isActive());
+
+    // The sign-in closes: the view forgets the subagent, and the card is back.
+    app.auth.picker_active = false;
+    App.AgentsAppRuntime.settleSignInTarget(&app);
+    App.AgentsAppRuntime.lendPrompt(&app);
+    try std.testing.expect(app.main_agent.wait_card_prompt.isActive());
+    try std.testing.expectEqual(@as(?*agents.Agent, null), app.sign_in_target);
+
+    // A sign-in for main remembers no subagent, so the card stays over it.
+    app.auth.picker_active = true;
+    App.AgentsAppRuntime.noteSignInTarget(&app, &app.main_agent);
+    App.AgentsAppRuntime.settleLentWaitCard(&app);
+    try std.testing.expect(app.main_agent.wait_card_prompt.isActive());
 }
 
 test "Ctrl+X while a key saves takes the key line out before the agent list sets the draft aside, so Esc on the list or a switch from it keeps no key line" {
