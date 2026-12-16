@@ -149,6 +149,7 @@ const cases = {
       const next = await run.prompt("go on");
       assert.equal(next.result.stopReason, "end_turn");
       assert.equal(run.requests.length, 2);
+      assert.ok(!run.requests[1].includes("<turn_aborted>"), "a handoff is not a user cancellation");
       for (const text of ["WORK_DONE_1", "WORK_DONE_2"]) {
         assert.ok(run.requests[1].includes(text), `the next prompt's request holds ${text}`);
       }
