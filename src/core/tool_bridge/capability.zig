@@ -106,6 +106,22 @@ pub const AgentMessageRequest = struct {
     report: ?AgentReport = null,
 };
 
+/// The most domain filters a web search takes of each kind.
+pub const max_domain_filters: usize = 32;
+
+/// `fx tool web URL`: fetch one page, as the `web_fetch` tool does.
+pub const WebFetchRequest = struct {
+    url: []const u8,
+};
+
+/// `fx tool search QUERY`: search the web, as the `web_search` tool does. At most
+/// one of the two domain lists is non-empty, since the tool takes one filter kind.
+pub const WebSearchRequest = struct {
+    query: []const u8,
+    allowed_domains: []const []const u8 = &.{},
+    blocked_domains: []const []const u8 = &.{},
+};
+
 pub const BashToolRequest = union(enum) {
     skill_list,
     skill_open: SkillOpenRequest,
@@ -114,6 +130,8 @@ pub const BashToolRequest = union(enum) {
     agent_status: ?[]const u8,
     agent_stop: []const u8,
     agent_close: []const u8,
+    web_fetch: WebFetchRequest,
+    web_search: WebSearchRequest,
 };
 
 /// How a call ended. `busy`: its MCP server already ran as many calls as it
@@ -150,6 +168,8 @@ pub const CallOutcome = struct {
     status: CallStatus,
     /// The tool's data for `ok` and `tool_error`, or what failed.
     bytes: []const u8,
+    /// A one-line diagnostic for stderr, set only by a handler that has one.
+    notice: ?[]const u8 = null,
 };
 
 /// A question about the MCP tools themselves: `fx mcp call list`, `search`,
@@ -215,7 +235,52 @@ pub const Opening = struct {
     /// Whether the request's command is a bash tool program, which may change
     /// files through `fx tool` (`Facts.file_ops`).
     file_ops: bool = false,
+    /// The total of the command's bridged searches, which the bash call reads
+    /// when its program ends. Null when no bash call takes the usage.
+    usage: ?*UsageTotal = null,
 };
+
+/// The usage a bash program's bridged searches spent, summed as each one
+/// finishes. The bridge serves each request on its own thread, so each add
+/// takes the lock.
+pub const UsageTotal = struct {
+    lock: std.Io.Mutex = .init,
+    total: ?types.ToolUsage = null,
+
+    pub fn add(self: *UsageTotal, spent: types.ToolUsage) void {
+        const io = io_mod.getIo();
+        self.lock.lockUncancelable(io);
+        defer self.lock.unlock(io);
+        self.total = sumUsage(self.total, spent);
+    }
+
+    pub fn read(self: *UsageTotal) ?types.ToolUsage {
+        const io = io_mod.getIo();
+        self.lock.lockUncancelable(io);
+        defer self.lock.unlock(io);
+        return self.total;
+    }
+};
+
+/// The sum of two usage totals, where a null one counts as nothing.
+pub fn sumUsage(total: ?types.ToolUsage, spent: types.ToolUsage) types.ToolUsage {
+    var sum = total orelse types.ToolUsage{};
+    sum.input_tokens += spent.input_tokens;
+    sum.output_tokens += spent.output_tokens;
+    sum.web_search_requests += spent.web_search_requests;
+    return sum;
+}
+
+test "a usage total sums its adds, and reads nothing until one" {
+    var total: UsageTotal = .{};
+    try std.testing.expect(total.read() == null);
+    total.add(.{ .input_tokens = 5, .output_tokens = 7, .web_search_requests = 1 });
+    total.add(.{ .input_tokens = 2, .output_tokens = 3 });
+    const sum = total.read().?;
+    try std.testing.expectEqual(@as(u64, 7), sum.input_tokens);
+    try std.testing.expectEqual(@as(u64, 10), sum.output_tokens);
+    try std.testing.expectEqual(@as(u32, 1), sum.web_search_requests);
+}
 
 /// The permission check and call of one request, as `AgentCapability.open`
 /// built them.

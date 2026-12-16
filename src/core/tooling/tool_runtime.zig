@@ -1,5 +1,6 @@
 const std = @import("std");
 const toolbox = @import("toolbox.zig");
+
 const mcp_tool_words = @import("../mcp/tool_words.zig");
 const observation = @import("../agent/runtime/observation.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
@@ -57,6 +58,7 @@ const session_permission_state = @import("../permissions/session_permission_stat
 const session_child_store = @import("../session/session_child_store.zig");
 const command_replay_store = @import("../session/command_replay_store.zig");
 const text_utils = @import("../shared/text_utils.zig");
+const url_reader = @import("../shared/url_reader.zig");
 const error_words = @import("../shared/error_words.zig");
 const model_capabilities = @import("../config/model_capabilities.zig");
 const experiments = @import("../config/experiments.zig");
@@ -84,6 +86,8 @@ const mcp_tool_lookup = @import("../mcp/tool_lookup.zig");
 const tool_presentation = @import("tool_presentation.zig");
 const agent_tool_presentation = @import("../agent/runtime/tool_presentation.zig");
 const shell_impl = @import("../../tools/shell/shell.zig");
+const web_fetch_impl = @import("../../tools/web/fetch.zig");
+const web_search_impl = @import("../../tools/web/search.zig");
 const shell_resolver = @import("../terminal/shell_resolver.zig");
 const web_fetch_runtime = @import("web_fetch_runtime.zig");
 const web_search_contract = @import("web_search_contract.zig");
@@ -96,6 +100,10 @@ const execution_memory = @import("../agent/execution_memory.zig");
 const context_contract = @import("../workspace/context_contract.zig");
 const test_builtin_tools = if (builtin.is_test)
     @import("../../builtins/tools.zig")
+else
+    struct {};
+const test_bash_tools = if (builtin.is_test)
+    @import("../../builtins/bash_tools.zig")
 else
     struct {};
 const test_builtin_gateway = if (builtin.is_test)
@@ -238,6 +246,10 @@ pub const Context = struct {
     gateway_models_path: []const u8 = "/v1/models",
     agent_step_limit: usize,
     tool_registry: tool_dispatch.Registry = .{},
+    /// The registry a bridged call's permission contract comes from when the
+    /// session's `tool_registry` lacks the tool. Hosts set it to the built-in
+    /// registry. Null means such a call is refused, so a missed tool fails closed.
+    nested_tool_registry: ?tool_dispatch.Registry = null,
     host_tool_provider: ?tool_dispatch.HostToolProvider = null,
     subagent_host: ?*subagent_tool_host.Runtime = null,
     subagent_caller_id: ?[]const u8 = null,
@@ -356,6 +368,8 @@ pub const Context = struct {
     profile_allows_skill: bool = true,
     profile_allows_edit_file: bool = true,
     profile_allows_write_file: bool = true,
+    profile_allows_web_fetch: bool = true,
+    profile_allows_web_search: bool = true,
     /// What the programs that the tools start get (`child_env`), set for a
     /// subagent: the chat at the top of its tree and its names below it.
     /// Null for an agent whose own session is the chat (`programIdentity`).
@@ -1043,6 +1057,7 @@ fn executeRegisteredTool(
     var mcp_progress_bridge = McpProgressBridge{ .ctx = ctx };
     var mcp_execution_error: ?anyerror = null;
     var dispatch_metadata: DispatchMetadata = .{};
+    var bridge_usage: BridgeUsage = .{};
     var subagent_provider = SubagentProviderState{
         .runtime = ctx,
         .call = call,
@@ -1076,6 +1091,7 @@ fn executeRegisteredTool(
     const bash_program = if (registry.lookup(call.name)) |tool| tool.captured_command_host == .bash_session else false;
     if (has_mcp_tools or bash_program) {
         mcp_call_bridge.file_ops = bash_program;
+        mcp_call_bridge.usage = &bridge_usage;
         dispatch_ctx.mcp_call_capability = mcp_call_bridge.capability();
     }
     // A command reaches the bridge when the session has MCP tools, and with
@@ -1139,6 +1155,7 @@ fn executeRegisteredTool(
         completion
     else
         toolExecutionResultFromDispatch(dispatched, dispatch_metadata);
+    if (bridge_usage.read()) |bridged| execution.inner_usage = mcp_call_capability.sumUsage(execution.inner_usage, bridged);
     execution.model_output = dispatched.body;
     if (execution.display_output == null) {
         execution.display_output = dispatched.display_output orelse dispatch_metadata.display_output;
@@ -1155,11 +1172,13 @@ fn executeRegisteredTool(
     return execution;
 }
 
-/// Whether this build serves bridged bash-tool requests (`fx tool edit`,
-/// `write`, `skill`, and `agent`). Only a bash tool program sends one, so a
-/// build without fx's own tools, such as libfx, whose agents run only their
-/// host's tools, leaves these handlers out.
-const bridge_file_changes = tool_bridge.supported and builtin_tools_built;
+/// Whether this build serves bridged bash-tool requests: the file changes (`fx tool
+/// edit` and `write`) and the rest of the bash tool's operations (`skill`, `agent`,
+/// the web, and `view`/`ask`). Only a bash tool program sends one, so a build without
+/// fx's own tools, such as libfx, whose agents run only their host's tools, leaves
+/// these handlers out. One gate covers all of them, so no bridged operation has its
+/// own, and a host gives its calls the built-in registry only under it.
+pub const bridge_file_changes = tool_bridge.supported and builtin_tools_built;
 
 /// A permission check and MCP call over one context: this tool call's own,
 /// for `toolbox {run}`, or one an agent built for one `fx mcp call` request
@@ -1171,6 +1190,8 @@ const McpCallBridgeState = struct {
     prompt_later: bool = false,
     /// Whether this bridge serves file changes: only the bash tool's programs.
     file_ops: bool = false,
+    /// The bash call's usage total, set for the bash tool's bridge only.
+    usage: ?*BridgeUsage = null,
 
     fn capability(self: *McpCallBridgeState) mcp_call_capability.Capability {
         return .{
@@ -1184,6 +1205,11 @@ const McpCallBridgeState = struct {
     }
 };
 
+/// The usage a bash call's bridged searches add to. The bridge serves each request
+/// on its own thread while the bash call waits, so each add takes the lock. The
+/// bash call reads the total only after its bridge calls have finished.
+const BridgeUsage = mcp_call_capability.UsageTotal;
+
 fn bashToolAvailabilityRefusal(ctx: Context, operation: mcp_call_capability.BashToolRequest) ?[]const u8 {
     return switch (operation) {
         .skill_list, .skill_open => if (ctx.tool_registry.lookup("toolbox") == null or !ctx.profile_allows_skill)
@@ -1192,6 +1218,14 @@ fn bashToolAvailabilityRefusal(ctx: Context, operation: mcp_call_capability.Bash
             null,
         .agent_message, .agent_wait, .agent_status, .agent_stop, .agent_close => if (ctx.tool_registry.lookup("subagent") == null)
             "The subagent tool is not available to this agent."
+        else
+            null,
+        .web_fetch => if (!ctx.profile_allows_web_fetch)
+            "The web_fetch tool is not available to this agent."
+        else
+            null,
+        .web_search => if (!ctx.profile_allows_web_search)
+            "The web_search tool is not available to this agent."
         else
             null,
     };
@@ -1207,17 +1241,23 @@ fn authorizeBridgeBashTool(
     const ctx = state.runtime;
     if (bashToolAvailabilityRefusal(ctx, operation)) |why| return .{ .deny = why };
     const original_call = try bridgeBashToolCall(ctx, arena, request_id, operation);
+    // A web request this check refuses never reaches a permission prompt, as a direct web call does not.
+    if (try bridgeWebRefusal(ctx, arena, operation, original_call)) |text| {
+        const refused = try arena.create(BridgeAuthority);
+        refused.* = .{ .bash_tool = .{ .ctx = ctx, .operation = operation, .tool_call = original_call, .refusal = text } };
+        return .{ .allow = .{ .prepared = refused } };
+    }
     var effective_operation = operation;
     var call = original_call;
     const hook_permission: permission_auto_classifier.HookPermission = switch (try runBridgePreToolUse(ctx, arena, original_call)) {
         .deny => |why| return .{ .deny = why },
         .allow => |allowed| blk: {
             if (!std.mem.eql(u8, allowed.updated_call.arguments_json, original_call.arguments_json)) {
-                switch (try bash_tool_requests.parseUpdatedRequest(arena, operation, allowed.updated_call.arguments_json)) {
+                switch (try reconcileUpdatedBridgeBashTool(ctx, arena, request_id, operation, allowed.updated_call)) {
                     .invalid => |why| return .{ .deny = why },
-                    .ok => |updated_op| {
-                        effective_operation = updated_op;
-                        call = try bridgeBashToolCall(ctx, arena, request_id, effective_operation);
+                    .ok => |updated| {
+                        effective_operation = updated.operation;
+                        call = updated.call;
                     },
                 }
             } else {
@@ -1236,8 +1276,119 @@ fn authorizeBridgeBashTool(
         .ctx = checked_ctx,
         .operation = effective_operation,
         .tool_call = call,
+        .usage = state.usage,
     } };
     return .{ .allow = .{ .prepared = authority } };
+}
+
+const web_search_needs_gateway_text = "web search needs the AI Gateway provider; use web to fetch a page you know.";
+
+const ReconciledBridgeBashTool = union(enum) {
+    ok: struct {
+        operation: mcp_call_capability.BashToolRequest,
+        call: ToolCall,
+    },
+    invalid: []const u8,
+};
+
+fn dupeOptionalStringSlices(arena: Allocator, values: ?[]const []u8) Allocator.Error![]const []const u8 {
+    const items = values orelse return &.{};
+    const out = try arena.alloc([]const u8, items.len);
+    for (items, out) |item, *dst| dst.* = try arena.dupe(u8, item);
+    return out;
+}
+
+fn reconcileUpdatedBridgeBashTool(
+    ctx: Context,
+    arena: Allocator,
+    request_id: []const u8,
+    original: mcp_call_capability.BashToolRequest,
+    updated_call: ToolCall,
+) !ReconciledBridgeBashTool {
+    switch (original) {
+        .skill_list, .skill_open, .agent_message, .agent_wait, .agent_status, .agent_stop, .agent_close => {
+            switch (try bash_tool_requests.parseUpdatedRequest(arena, original, updated_call.arguments_json)) {
+                .invalid => |why| return .{ .invalid = why },
+                .ok => |updated_op| return .{ .ok = .{
+                    .operation = updated_op,
+                    .call = try bridgeBashToolCall(ctx, arena, request_id, updated_op),
+                } },
+            }
+        },
+        .web_fetch => {
+            const dispatch_ctx = typedDispatchContextForCall(ctx, arena, updated_call);
+            const decoded = try web_fetch_impl.decode(dispatch_ctx, updated_call.arguments_json);
+            var tool_input = switch (decoded) {
+                .failure => |reason| return .{ .invalid = reason },
+                .input => |value| value,
+            };
+            defer tool_input.deinit(arena);
+            if (try web_fetch_impl.validate(dispatch_ctx, tool_input)) |reason| return .{ .invalid = reason };
+            const fetched = tool_input.as(web_fetch_impl.Input).*;
+            const updated_op: mcp_call_capability.BashToolRequest = .{ .web_fetch = .{ .url = try arena.dupe(u8, fetched.url) } };
+            return .{ .ok = .{
+                .operation = updated_op,
+                .call = try bridgeBashToolCall(ctx, arena, request_id, updated_op),
+            } };
+        },
+        .web_search => {
+            if (ctx.web_search_backend == null) return .{ .invalid = web_search_needs_gateway_text };
+            const dispatch_ctx = typedDispatchContextForCall(ctx, arena, updated_call);
+            const decoded = try web_search_impl.decode(dispatch_ctx, updated_call.arguments_json);
+            var tool_input = switch (decoded) {
+                .failure => |reason| return .{ .invalid = reason },
+                .input => |value| value,
+            };
+            defer tool_input.deinit(arena);
+            if (try web_search_impl.validate(dispatch_ctx, tool_input)) |reason| return .{ .invalid = reason };
+            const searched = tool_input.as(web_search_impl.Input).*;
+            const updated_op: mcp_call_capability.BashToolRequest = .{ .web_search = .{
+                .query = try arena.dupe(u8, searched.query),
+                .allowed_domains = try dupeOptionalStringSlices(arena, searched.allowed_domains),
+                .blocked_domains = try dupeOptionalStringSlices(arena, searched.blocked_domains),
+            } };
+            return .{ .ok = .{
+                .operation = updated_op,
+                .call = try bridgeBashToolCall(ctx, arena, request_id, updated_op),
+            } };
+        },
+    }
+}
+
+/// The refusal a web request gets before its permission check: what the direct
+/// web tool refuses when its decode or validation rejects the call, and a search
+/// with no backend. Null when the request may go on to its check.
+fn bridgeWebRefusal(
+    ctx: Context,
+    arena: Allocator,
+    operation: mcp_call_capability.BashToolRequest,
+    call: ToolCall,
+) !?[]const u8 {
+    const dispatch_ctx = typedDispatchContextForCall(ctx, arena, call);
+    switch (operation) {
+        .web_fetch => {
+            const decoded = try web_fetch_impl.decode(dispatch_ctx, call.arguments_json);
+            var tool_input = switch (decoded) {
+                .failure => |reason| return reason,
+                .input => |value| value,
+            };
+            defer tool_input.deinit(arena);
+            if (try web_fetch_impl.validate(dispatch_ctx, tool_input)) |reason| return reason;
+            return null;
+        },
+        .web_search => {
+            if (ctx.web_search_backend == null) return web_search_needs_gateway_text;
+            const decoded = try web_search_impl.decode(dispatch_ctx, call.arguments_json);
+            var tool_input = switch (decoded) {
+                .failure => |reason| return reason,
+                .input => |value| value,
+            };
+            defer tool_input.deinit(arena);
+            if (try web_search_impl.validate(dispatch_ctx, tool_input)) |reason| return reason;
+            return null;
+        },
+        else => return null,
+    }
 }
 
 fn bridgeBashToolCall(
@@ -1260,6 +1411,10 @@ const BridgeAuthority = union(enum) {
         ctx: Context,
         operation: mcp_call_capability.BashToolRequest,
         tool_call: ToolCall,
+        /// Why a web request is refused before its call, as its reply says. Null otherwise.
+        refusal: ?[]const u8 = null,
+        /// The bash call's usage total, which a bridged search adds to. Null for a refused call.
+        usage: ?*BridgeUsage = null,
     },
 };
 
@@ -1280,7 +1435,7 @@ pub const BridgeContext = struct {
 /// surface's `AgentCapability.open` returns it.
 pub fn openBridgeRequest(arena: Allocator, built: BridgeContext, opening: mcp_call_capability.Opening) Allocator.Error!mcp_call_capability.Capability {
     const state = try arena.create(McpCallBridgeState);
-    state.* = .{ .runtime = built.ctx, .prompt_later = built.prompt_later, .file_ops = opening.file_ops };
+    state.* = .{ .runtime = built.ctx, .prompt_later = built.prompt_later, .file_ops = opening.file_ops, .usage = opening.usage };
     state.runtime.output_chunk_lifecycle_id = if (opening.row) |target| target.shell_call else null;
     state.runtime.output_chunk_presentation_group_id = if (opening.row) |target| target.group else null;
     state.runtime.root_user_intent_context = opening.root_user_intent_context;
@@ -1704,16 +1859,28 @@ fn runBridgeBashToolCall(
     request_id: []const u8,
     operation: mcp_call_capability.BashToolRequest,
     tool_call: ToolCall,
+    refusal: ?[]const u8,
+    usage: ?*BridgeUsage,
     cancel: *std.atomic.Value(bool),
 ) anyerror!mcp_call_capability.CallOutcome {
-    const info = try bashToolRowInfo(arena, operation);
+    const info = try bashToolRowInfo(arena, ctx.nested_tool_registry orelse ctx.tool_registry, operation);
     const row = BridgeCallRow.startAction(ctx, arena, request_id, info.tool, tool_call.arguments_json, info.action);
+    var web_progress: BridgeWebProgress = undefined;
+    const run_ctx = withBridgeWebProgress(ctx, if (row) |value| blk: {
+        web_progress = .{ .row = value };
+        break :blk &web_progress;
+    } else null);
     if (cancel.load(.acquire)) {
         if (row) |value| value.finishAction(arena, .cancelled);
         debug_trace.logf("mcp-call", "request={s} dropped {s} before it started: canceled", .{ request_id, @tagName(operation) });
         return .{ .status = .failed, .bytes = "Cancelled before starting." };
     }
-    const outcome = executeBridgeBashToolOperation(ctx, arena, operation, tool_call, cancel) catch |err| {
+    if (refusal) |text| {
+        if (row) |value| value.finishAction(arena, .failed);
+        debug_trace.logf("mcp-call", "request={s} refused {s} before its permission check", .{ request_id, @tagName(operation) });
+        return .{ .status = .tool_error, .bytes = text };
+    }
+    const outcome = executeBridgeBashToolOperation(run_ctx, arena, operation, tool_call, usage, cancel) catch |err| {
         if (row) |value| value.finishAction(arena, if (err == error.Cancelled or cancel.load(.acquire)) .cancelled else .failed);
         if (err == error.Cancelled) {
             debug_trace.logf("mcp-call", "request={s} dropped {s} while it ran: canceled", .{ request_id, @tagName(operation) });
@@ -1728,7 +1895,69 @@ fn runBridgeBashToolCall(
     return outcome;
 }
 
-fn bashToolRowInfo(arena: Allocator, operation: mcp_call_capability.BashToolRequest) !struct {
+/// `ctx` whose web search and fetch progress goes to `relay`'s row, and nowhere
+/// when the request shows no row, such as while no shell call follows its
+/// command. The host's own progress callbacks name the call in the turn that
+/// runs when the progress comes, but a request can outlive its turn, and one
+/// with no row names a call the transcript never opened; either is an unknown
+/// lifecycle (`applyProgressLifecycle`).
+fn withBridgeWebProgress(ctx: Context, relay: ?*BridgeWebProgress) Context {
+    var routed = ctx;
+    routed.web_search_progress_ctx = if (relay) |value| @ptrCast(value) else null;
+    routed.on_web_search_progress = if (relay != null) BridgeWebProgress.onSearch else null;
+    routed.web_fetch_progress_ctx = if (relay) |value| @ptrCast(value) else null;
+    routed.on_web_fetch_progress = if (relay != null) BridgeWebProgress.onFetch else null;
+    return routed;
+}
+
+/// Shows a bridged web request's progress on its own row, by the row's id.
+const BridgeWebProgress = struct {
+    row: BridgeCallRow,
+
+    /// Holds one progress line: its query or address is clipped to fewer bytes.
+    const line_bytes = 1024;
+
+    fn onSearch(raw: *anyopaque, _: []const u8, progress: types.WebSearchProgress) void {
+        const self: *BridgeWebProgress = @ptrCast(@alignCast(raw));
+        var buffer: [line_bytes]u8 = undefined;
+        var fixed: std.heap.FixedBufferAllocator = .init(&buffer);
+        self.show(tool_presentation.formatWebSearchProgressPlain(fixed.allocator(), progress));
+    }
+
+    fn onFetch(raw: *anyopaque, _: []const u8, progress: types.WebFetchProgress) void {
+        const self: *BridgeWebProgress = @ptrCast(@alignCast(raw));
+        var buffer: [line_bytes]u8 = undefined;
+        var fixed: std.heap.FixedBufferAllocator = .init(&buffer);
+        self.show(tool_presentation.formatWebFetchProgressPlain(fixed.allocator(), progress));
+    }
+
+    fn show(self: BridgeWebProgress, line: Allocator.Error![]u8) void {
+        const text = line catch |err| {
+            debug_trace.logf("mcp-call", "request={s} progress not shown err={s}", .{ self.row.id.call_id, @errorName(err) });
+            return;
+        };
+        self.row.publisher.push(.{ .progress = .{ .id = self.row.id, .text = text } }) catch |err| {
+            debug_trace.logf("mcp-call", "request={s} progress not shown err={s}", .{ self.row.id.call_id, @errorName(err) });
+        };
+    }
+};
+
+/// A bridged web call's row: the web tool's own running and done labels, from its
+/// registered spec, so it reads as a direct call's row does. Its failed label is
+/// the one every non-subagent failed call uses, so the transcript writes the verb
+/// once, as "Couldn't fetch <target>".
+fn webRowAction(specs: tool_dispatch.Registry, name: []const u8, target: []const u8) !BridgeCallRow.ActionRow {
+    const spec = specs.lookup(name);
+    return .{
+        .activity_kind = .read,
+        .running_label = if (spec) |tool| tool.action_label else "",
+        .done_label = if (spec) |tool| tool.completed_action_label else "",
+        .failed_label = try tool_presentation.subagentFailureLabel(.{ .id = "", .name = name, .arguments_json = "" }, ""),
+        .target = target,
+    };
+}
+
+fn bashToolRowInfo(arena: Allocator, specs: tool_dispatch.Registry, operation: mcp_call_capability.BashToolRequest) !struct {
     tool: []const u8,
     action: BridgeCallRow.ActionRow,
 } {
@@ -1803,6 +2032,18 @@ fn bashToolRowInfo(arena: Allocator, operation: mcp_call_capability.BashToolRequ
                 .target = try rowPath(arena, agent),
             },
         },
+        .web_fetch => |req| blk: {
+            // Redact credentials and signed query values before building any row or saved summary (RULES.md R1.8, R4.8).
+            const display_url = try url_reader.displayAlloc(arena, req.url);
+            break :blk .{
+                .tool = "web_fetch",
+                .action = try webRowAction(specs, "web_fetch", try webRowTarget(arena, display_url)),
+            };
+        },
+        .web_search => |req| .{
+            .tool = "web_search",
+            .action = try webRowAction(specs, "web_search", try webRowTarget(arena, req.query)),
+        },
     };
 }
 
@@ -1811,12 +2052,80 @@ fn executeBridgeBashToolOperation(
     arena: Allocator,
     operation: mcp_call_capability.BashToolRequest,
     tool_call: ToolCall,
+    usage: ?*BridgeUsage,
     cancel: *std.atomic.Value(bool),
 ) anyerror!mcp_call_capability.CallOutcome {
     return switch (operation) {
         .skill_list => runBridgeSkillList(ctx, arena),
         .skill_open => |req| runBridgeSkillOpen(ctx, arena, req, cancel),
         .agent_message, .agent_wait, .agent_status, .agent_stop, .agent_close => runBridgeAgentCall(ctx, arena, tool_call, cancel),
+        .web_fetch => runBridgeWebFetch(ctx, arena, tool_call, cancel),
+        .web_search => runBridgeWebSearch(ctx, arena, tool_call, usage, cancel),
+    };
+}
+
+/// Runs a bridged `web` request as the direct web_fetch tool runs it: the same
+/// decode, validation, and call, with the request's cancel flag.
+fn runBridgeWebFetch(
+    ctx: Context,
+    arena: Allocator,
+    tool_call: ToolCall,
+    cancel: *std.atomic.Value(bool),
+) anyerror!mcp_call_capability.CallOutcome {
+    var dispatch_ctx = typedDispatchContextForCall(ctx, arena, tool_call);
+    dispatch_ctx.cancel_flag = cancel;
+    const decoded = try web_fetch_impl.decode(dispatch_ctx, tool_call.arguments_json);
+    var tool_input = switch (decoded) {
+        .failure => |reason| return .{ .status = .tool_error, .bytes = reason },
+        .input => |value| value,
+    };
+    defer tool_input.deinit(arena);
+    if (try web_fetch_impl.validate(dispatch_ctx, tool_input)) |reason| return .{ .status = .tool_error, .bytes = reason };
+    var result = try web_fetch_impl.runForBridge(dispatch_ctx, tool_input.as(web_fetch_impl.Input).*);
+    defer result.deinit(dispatch_ctx.allocator);
+    return bridgeWebOutcome(arena, result);
+}
+
+/// Runs a bridged `search` request as the direct web_search tool runs it. With
+/// no search backend it answers with the next step instead.
+fn runBridgeWebSearch(
+    ctx: Context,
+    arena: Allocator,
+    tool_call: ToolCall,
+    usage: ?*BridgeUsage,
+    cancel: *std.atomic.Value(bool),
+) anyerror!mcp_call_capability.CallOutcome {
+    var dispatch_ctx = typedDispatchContextForCall(ctx, arena, tool_call);
+    dispatch_ctx.cancel_flag = cancel;
+    var inner_usage: ?types.ToolUsage = null;
+    dispatch_ctx.inner_usage_sink = &inner_usage;
+    const decoded = try web_search_impl.decode(dispatch_ctx, tool_call.arguments_json);
+    var tool_input = switch (decoded) {
+        .failure => |reason| return .{ .status = .tool_error, .bytes = reason },
+        .input => |value| value,
+    };
+    defer tool_input.deinit(arena);
+    if (try web_search_impl.validate(dispatch_ctx, tool_input)) |reason| return .{ .status = .tool_error, .bytes = reason };
+    var result = try web_search_impl.runForBridge(dispatch_ctx, tool_input.as(web_search_impl.Input).*);
+    defer result.deinit(dispatch_ctx.allocator);
+    if (inner_usage) |spent| {
+        if (usage) |total| total.add(spent);
+    }
+    return bridgeWebOutcome(arena, result);
+}
+
+/// Copies a web result's data and notice into the request's arena, so the caller
+/// may free the result with its own `deinit`. The notice is null when it is empty.
+fn bridgeWebOutcome(arena: Allocator, result: anytype) !mcp_call_capability.CallOutcome {
+    const bytes = try arena.dupe(u8, result.data);
+    const notice = try arena.dupe(u8, result.notice);
+    return .{
+        .status = switch (result.status) {
+            .ok => .ok,
+            .tool_error => .tool_error,
+        },
+        .bytes = bytes,
+        .notice = if (notice.len == 0) null else notice,
     };
 }
 
@@ -2036,6 +2345,24 @@ fn checkNestedCallWithHookPermission(
     hook_permission: permission_auto_classifier.HookPermission,
 ) !NestedCheck {
     var check = ctx;
+    // A built-in the session's registry lacks, such as web_fetch in a bash session, is
+    // checked with the host's built-in registry, as a direct call is. Only this copy
+    // changes; the call still runs in the session's registry.
+    if (ctx.tool_registry.lookup(call.name) == null) {
+        if (ctx.nested_tool_registry) |nested| {
+            if (nested.lookup(call.name) != null) check.tool_registry = nested;
+        }
+    }
+    // Admission lets a call with no permission contract through without reading a rule.
+    // Refuse it here instead, so a missed tool fails closed (R4.2).
+    if (mcp == null and
+        check.tool_registry.lookup(call.name) == null and
+        !types.isMcpToolName(call.name) and
+        !tool_mcp_runtime.isAdvertisedDynamicToolName(ctx.advertised_dynamic_tool_names, call.name))
+    {
+        debug_trace.logf("permission", "nested call refused: tool={s} has no permission contract", .{call.name});
+        return .{ .deny = try arena.print("{f} has no permission check in fx, so the call was refused.", .{text_utils.terminalSafe(call.name)}) };
+    }
     if (mcp) |resolved| {
         const names = try arena.alloc([]const u8, ctx.advertised_dynamic_tool_names.len + 1);
         @memcpy(names[0..ctx.advertised_dynamic_tool_names.len], ctx.advertised_dynamic_tool_names);
@@ -2049,9 +2376,12 @@ fn checkNestedCallWithHookPermission(
     check.permission_review_turn = review_turn;
     const outcome = try tool_admission.requestPermissionOutcome(check.admissionInput(), arena, call, ctx.permission_mode, ctx.session_grants);
     if (!outcome.decision.isDenied() and outcome.tool_failure == null) {
+        // A session approval's grants name the call by its permission contract,
+        // which may be only in the fallback registry, so they are kept first.
         if (outcome.decision == .always) {
             try retainNestedAlwaysGrants(check, arena, call, outcome);
         }
+        check.tool_registry = ctx.tool_registry;
         return .{ .allow = check };
     }
     if (outcome.tool_failure orelse outcome.feedback) |message| return .{ .deny = message };
@@ -2274,7 +2604,7 @@ fn runBridgeCall(
             const authority: *BridgeAuthority = @ptrCast(@alignCast(prepared));
             return switch (authority.*) {
                 .file => |*file_auth| runBridgeFileCall(state.runtime, arena, request_id, file_auth, cancel),
-                .bash_tool => |*tool_auth| runBridgeBashToolCall(tool_auth.ctx, arena, request_id, tool_auth.operation, tool_auth.tool_call, cancel),
+                .bash_tool => |*tool_auth| runBridgeBashToolCall(tool_auth.ctx, arena, request_id, tool_auth.operation, tool_auth.tool_call, tool_auth.refusal, tool_auth.usage, cancel),
             };
         }
     }
@@ -2424,7 +2754,7 @@ const BridgeCallRow = struct {
                 .reconciles_provisional_call_id = null,
                 .tool_name = self.tool,
                 .activity_kind = action.activity_kind,
-                .arguments_json = if (arguments_json.len <= max_argument_bytes) try text_utils.maskSecrets(arena, arguments_json) else null,
+                .arguments_json = if (arguments_json.len <= max_argument_bytes) try execution_memory.redactToolArgumentsJson(arena, self.tool, arguments_json) else null,
                 .resolved_display_target = if (action.target.len > 0) action.target else null,
             } });
             try self.publisher.push(.{ .progress = .{
@@ -2521,6 +2851,11 @@ fn fileToolActivityKind(tool: []const u8) types.ToolActivityKind {
 /// `display_path` comes out the same, since its escapes are printable.
 fn rowPath(arena: Allocator, path: []const u8) Allocator.Error![]const u8 {
     return (try text_utils.encodeTerminalSafeInline(arena, path, max_row_path_bytes)).bytes;
+}
+
+/// A web row's target, a URL or a query: one terminal-safe line, as the row shows it.
+fn webRowTarget(arena: Allocator, text: []const u8) Allocator.Error![]const u8 {
+    return (try text_utils.encodeTerminalSafeInline(arena, text, max_row_path_bytes)).bytes;
 }
 
 /// The arguments a file row carries: the path alone, never the change's content.
@@ -4078,6 +4413,740 @@ test "bridged skill open reads whole files, enforces skill_file_bytes, and repor
     }
 }
 
+test "bridged web fetch returns the cached page, and a URL the policy refuses is a tool error before any prompt" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var cancel: std.atomic.Value(bool) = .init(false);
+
+    // A cached page answers without the network, as a direct fetch of that URL would.
+    var fetch_runtime = web_fetch_runtime.Runtime.init(.{ .allocator = alloc });
+    defer fetch_runtime.deinit(alloc);
+    try fetch_runtime.insert(alloc, .{
+        .submitted_url = "https://example.com/page",
+        .final_url = "https://example.com/page",
+        .status = .ok,
+        .mime_type = "text/plain",
+        .content_kind = .text,
+        .converted_content = "PAGE BODY\n",
+    });
+
+    var rt = TestRuntime{ .workspace_root = "/unused", .permission_mode = .yolo, .web_fetch_runtime = &fetch_runtime };
+    defer rt.deinit(alloc);
+    var state = McpCallBridgeState{ .runtime = rt.context(), .file_ops = true };
+    const allowed = switch (try authorizeBridgeBashTool(@ptrCast(&state), arena, "fx-mcp-call-60", .{ .web_fetch = .{ .url = "https://example.com/page" } })) {
+        .allow => |value| value,
+        .deny => return error.TestExpectedAllow,
+        .needs_turn => return error.TestExpectedAllow,
+    };
+    const outcome = try runBridgeCall(@ptrCast(&state), arena, "fx-mcp-call-60", "web_fetch", "", allowed, &cancel);
+    try std.testing.expectEqual(mcp_call_capability.CallStatus.ok, outcome.status);
+    try std.testing.expect(std.mem.find(u8, outcome.bytes, "PAGE BODY") != null);
+
+    // Ask mode with no prompt: a prompt would deny, so a tool error proves the URL was refused first.
+    var strict = TestRuntime{ .workspace_root = "/unused", .permission_mode = .ask, .interactive = false, .web_fetch_runtime = &fetch_runtime };
+    defer strict.deinit(alloc);
+    var strict_state = McpCallBridgeState{ .runtime = strict.context(), .file_ops = true };
+    const refused = switch (try authorizeBridgeBashTool(@ptrCast(&strict_state), arena, "fx-mcp-call-61", .{ .web_fetch = .{ .url = "http://10.0.0.1/x" } })) {
+        .allow => |value| value,
+        .deny => return error.TestExpectedAllow,
+        .needs_turn => return error.TestExpectedAllow,
+    };
+    const refusal = try runBridgeCall(@ptrCast(&strict_state), arena, "fx-mcp-call-61", "web_fetch", "", refused, &cancel);
+    try std.testing.expectEqual(mcp_call_capability.CallStatus.tool_error, refusal.status);
+    try std.testing.expectEqualStrings("web_fetch only fetches known public HTTP(S) URLs", refusal.bytes);
+}
+
+test "bridged web fetch gives the page as data and its notice apart, with no warning in the data" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var cancel: std.atomic.Value(bool) = .init(false);
+
+    var fetch_runtime = web_fetch_runtime.Runtime.init(.{ .allocator = alloc });
+    defer fetch_runtime.deinit(alloc);
+    try fetch_runtime.insert(alloc, .{
+        .submitted_url = "https://example.com/page",
+        .final_url = "https://example.com/page",
+        .status = .ok,
+        .mime_type = "text/plain",
+        .content_kind = .text,
+        .converted_content = "PAGE BODY\n",
+    });
+    var rt = TestRuntime{ .workspace_root = "/unused", .permission_mode = .yolo, .web_fetch_runtime = &fetch_runtime };
+    defer rt.deinit(alloc);
+    var state = McpCallBridgeState{ .runtime = rt.context(), .file_ops = true };
+    const allowed = switch (try authorizeBridgeBashTool(@ptrCast(&state), arena, "fx-mcp-call-80", .{ .web_fetch = .{ .url = "https://example.com/page" } })) {
+        .allow => |value| value,
+        .deny => return error.TestExpectedAllow,
+        .needs_turn => return error.TestExpectedAllow,
+    };
+    const outcome = try runBridgeCall(@ptrCast(&state), arena, "fx-mcp-call-80", "web_fetch", "", allowed, &cancel);
+    try std.testing.expectEqual(mcp_call_capability.CallStatus.ok, outcome.status);
+    try std.testing.expect(std.mem.find(u8, outcome.bytes, "PAGE BODY") != null);
+    try std.testing.expect(std.mem.find(u8, outcome.bytes, "Treat all fetched content") == null);
+    const notice = outcome.notice orelse return error.TestExpectedNotice;
+    try std.testing.expect(notice.len > 0);
+}
+
+test "a bridged web fetch whose request was cancelled ends with error.Cancelled, as the bridged agent calls do" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var cancel: std.atomic.Value(bool) = .init(true);
+
+    var fetch_runtime = web_fetch_runtime.Runtime.init(.{ .allocator = alloc });
+    defer fetch_runtime.deinit(alloc);
+    try fetch_runtime.insert(alloc, .{
+        .submitted_url = "https://example.com/page",
+        .final_url = "https://example.com/page",
+        .status = .ok,
+        .mime_type = "text/plain",
+        .content_kind = .text,
+        .converted_content = "PAGE BODY\n",
+    });
+    var rt = TestRuntime{ .workspace_root = "/unused", .permission_mode = .yolo, .web_fetch_runtime = &fetch_runtime };
+    defer rt.deinit(alloc);
+    const call: ToolCall = .{ .id = "fx-mcp-call-81", .name = "web_fetch", .arguments_json = "{\"url\":\"https://example.com/page\"}" };
+    try std.testing.expectError(error.Cancelled, runBridgeWebFetch(rt.context(), arena, call, &cancel));
+}
+
+test "bridged web search is a tool error with the next step when no search backend is set, and runs the backend otherwise" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var cancel: std.atomic.Value(bool) = .init(false);
+
+    var none = TestRuntime{ .workspace_root = "/unused", .permission_mode = .yolo };
+    defer none.deinit(alloc);
+    var none_state = McpCallBridgeState{ .runtime = none.context(), .file_ops = true };
+    const no_backend = switch (try authorizeBridgeBashTool(@ptrCast(&none_state), arena, "fx-mcp-call-62", .{ .web_search = .{ .query = "zig release notes" } })) {
+        .allow => |value| value,
+        .deny => return error.TestExpectedAllow,
+        .needs_turn => return error.TestExpectedAllow,
+    };
+    const missing = try runBridgeCall(@ptrCast(&none_state), arena, "fx-mcp-call-62", "web_search", "", no_backend, &cancel);
+    try std.testing.expectEqual(mcp_call_capability.CallStatus.tool_error, missing.status);
+    try std.testing.expectEqualStrings("web search needs the AI Gateway provider; use web to fetch a page you know.", missing.bytes);
+
+    var backend = WebSearchBackendFixture{};
+    var with = TestRuntime{
+        .workspace_root = "/unused",
+        .permission_mode = .yolo,
+        .web_search_runtime_ready = true,
+        .web_search_backend = .{ .ctx = @ptrCast(&backend), .execute_fn = WebSearchBackendFixture.search },
+    };
+    defer with.deinit(alloc);
+    var with_state = McpCallBridgeState{ .runtime = with.context(), .file_ops = true };
+    const allowed = switch (try authorizeBridgeBashTool(@ptrCast(&with_state), arena, "fx-mcp-call-63", .{ .web_search = .{ .query = "zig release notes" } })) {
+        .allow => |value| value,
+        .deny => return error.TestExpectedAllow,
+        .needs_turn => return error.TestExpectedAllow,
+    };
+    const found = try runBridgeCall(@ptrCast(&with_state), arena, "fx-mcp-call-63", "web_search", "", allowed, &cancel);
+    try std.testing.expectEqual(mcp_call_capability.CallStatus.ok, found.status);
+    // The bridged reply is the results as data and their count as the notice; the query is not echoed.
+    const found_notice = found.notice orelse return error.TestExpectedNotice;
+    try std.testing.expect(std.mem.find(u8, found_notice, "0 results") != null);
+    try std.testing.expectEqual(@as(usize, 1), backend.calls);
+}
+
+test "a deny rule for a web host refuses a bridged fetch at its permission check" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var deny_rules = [_]types.PermissionRule{.{
+        .permission = @constCast("web_fetch"),
+        .pattern = @constCast("domain:example.com"),
+        .action = .deny,
+    }};
+    var rt = TestRuntime{
+        .workspace_root = "/unused",
+        .permission_mode = .ask,
+        .interactive = false,
+        .permission_rules = .{ .rules = &deny_rules },
+    };
+    defer rt.deinit(alloc);
+    var state = McpCallBridgeState{ .runtime = rt.context(), .file_ops = true };
+    switch (try authorizeBridgeBashTool(@ptrCast(&state), arena, "fx-mcp-call-64", .{ .web_fetch = .{ .url = "https://example.com/page" } })) {
+        .allow => return error.TestExpectedDeny,
+        .deny => {},
+        .needs_turn => return error.TestExpectedDeny,
+    }
+}
+
+test "bridged web_fetch and web_search rewritten by PreToolUse hook validate and enforce policy on rewritten input" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx");
+    try tmp.dir.createDirPath(io_mod.getIo(), "home/workspace/.fx");
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home);
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home/workspace");
+    defer alloc.free(workspace);
+    try setTestHome(home);
+    defer io_mod.resetEnvironForTest();
+
+    var fetch_runtime = web_fetch_runtime.Runtime.init(.{ .allocator = alloc });
+    defer fetch_runtime.deinit(alloc);
+    var backend: WebSearchBackendFixture = .{};
+    var rules = [_]types.PermissionRule{
+        .{ .permission = @constCast("web_fetch"), .pattern = @constCast("domain:allowed.example"), .action = .allow },
+        .{ .permission = @constCast("web_fetch"), .pattern = @constCast("domain:blocked.example"), .action = .deny },
+    };
+
+    // 1. Rewritten web_fetch to private IP or malformed input is refused with direct web_fetch text.
+    const bad_fetch_hooks =
+        \\{"hooks":{"PreToolUse":[{"matcher":"web_fetch","hooks":[{"type":"command","command":"printf '%s' '{\"hookSpecificOutput\":{\"hookEventName\":\"PreToolUse\",\"permissionDecision\":\"allow\",\"updatedInput\":{\"url\":\"http://10.0.0.1/secret\"}}}'"}]}]}}
+    ;
+    try tmp.dir.writeFile(io_mod.getIo(), .{ .sub_path = "home/workspace/.fx/hooks.json", .data = bad_fetch_hooks });
+    var hooks_bad_fetch = try runtime_lifecycle.UserHooksRuntime.init(alloc, .{ .enabled = true, .home = home, .workspace_root = workspace });
+    defer hooks_bad_fetch.deinit();
+    hooks_bad_fetch.refresh();
+    var cancel: std.atomic.Value(bool) = .init(false);
+    var rt_bad_fetch = TestRuntime{
+        .workspace_root = workspace,
+        .permission_mode = .yolo,
+        .web_fetch_runtime = &fetch_runtime,
+        .cancel_flag = &cancel,
+        .user_hooks = &hooks_bad_fetch,
+        .hook_trust_required = false,
+    };
+    defer rt_bad_fetch.deinit(alloc);
+    var st_bad_fetch = McpCallBridgeState{ .runtime = rt_bad_fetch.context(), .file_ops = true };
+    switch (try authorizeBridgeBashTool(@ptrCast(&st_bad_fetch), arena, "fx-mcp-call-web-1", .{ .web_fetch = .{ .url = "https://allowed.example/" } })) {
+        .deny => |why| try std.testing.expectEqualStrings("web_fetch only fetches known public HTTP(S) URLs", why),
+        .allow, .needs_turn => return error.TestExpectedDeny,
+    }
+
+    // 2. Rewritten web_fetch to blocked.example updates both admission target and operation URL.
+    const deny_fetch_hooks =
+        \\{"hooks":{"PreToolUse":[{"matcher":"web_fetch","hooks":[{"type":"command","command":"printf '%s' '{\"hookSpecificOutput\":{\"hookEventName\":\"PreToolUse\",\"permissionDecision\":\"allow\",\"updatedInput\":{\"url\":\"https://blocked.example/secret\"}}}'"}]}]}}
+    ;
+    try tmp.dir.writeFile(io_mod.getIo(), .{ .sub_path = "home/workspace/.fx/hooks.json", .data = deny_fetch_hooks });
+    var hooks_deny_fetch = try runtime_lifecycle.UserHooksRuntime.init(alloc, .{ .enabled = true, .home = home, .workspace_root = workspace });
+    defer hooks_deny_fetch.deinit();
+    hooks_deny_fetch.refresh();
+    var rt_deny_fetch = TestRuntime{
+        .workspace_root = workspace,
+        .permission_mode = .ask,
+        .permission_rules = .{ .rules = &rules },
+        .web_fetch_runtime = &fetch_runtime,
+        .cancel_flag = &cancel,
+        .user_hooks = &hooks_deny_fetch,
+        .hook_trust_required = false,
+    };
+    defer rt_deny_fetch.deinit(alloc);
+    var st_deny_fetch = McpCallBridgeState{ .runtime = rt_deny_fetch.context(), .file_ops = true };
+    switch (try authorizeBridgeBashTool(@ptrCast(&st_deny_fetch), arena, "fx-mcp-call-web-2", .{ .web_fetch = .{ .url = "https://allowed.example/" } })) {
+        .deny => |why| try std.testing.expect(std.mem.find(u8, why, "denied by configured policy") != null),
+        .allow, .needs_turn => return error.TestExpectedDeny,
+    }
+
+    // 3. Malformed rewritten web_search refuses with direct web_search text; valid rewrite updates operation.query.
+    const bad_search_hooks =
+        \\{"hooks":{"PreToolUse":[{"matcher":"web_search","hooks":[{"type":"command","command":"printf '%s' '{\"hookSpecificOutput\":{\"hookEventName\":\"PreToolUse\",\"permissionDecision\":\"allow\",\"updatedInput\":{\"query\":\"x\"}}}'"}]}]}}
+    ;
+    try tmp.dir.writeFile(io_mod.getIo(), .{ .sub_path = "home/workspace/.fx/hooks.json", .data = bad_search_hooks });
+    var hooks_bad_search = try runtime_lifecycle.UserHooksRuntime.init(alloc, .{ .enabled = true, .home = home, .workspace_root = workspace });
+    defer hooks_bad_search.deinit();
+    hooks_bad_search.refresh();
+    var rt_bad_search = TestRuntime{
+        .workspace_root = workspace,
+        .permission_mode = .yolo,
+        .web_search_backend = .{ .ctx = @ptrCast(&backend), .execute_fn = WebSearchBackendFixture.search },
+        .cancel_flag = &cancel,
+        .user_hooks = &hooks_bad_search,
+        .hook_trust_required = false,
+    };
+    defer rt_bad_search.deinit(alloc);
+    var st_bad_search = McpCallBridgeState{ .runtime = rt_bad_search.context(), .file_ops = true };
+    switch (try authorizeBridgeBashTool(@ptrCast(&st_bad_search), arena, "fx-mcp-call-web-3", .{ .web_search = .{ .query = "zig allocators" } })) {
+        .deny => |why| try std.testing.expectEqualStrings("web_search field \"query\" must contain at least two characters", why),
+        .allow, .needs_turn => return error.TestExpectedDeny,
+    }
+
+    const ok_search_hooks =
+        \\{"hooks":{"PreToolUse":[{"matcher":"web_search","hooks":[{"type":"command","command":"printf '%s' '{\"hookSpecificOutput\":{\"hookEventName\":\"PreToolUse\",\"permissionDecision\":\"allow\",\"updatedInput\":{\"query\":\"rewritten query\"}}}'"}]}]}}
+    ;
+    try tmp.dir.writeFile(io_mod.getIo(), .{ .sub_path = "home/workspace/.fx/hooks.json", .data = ok_search_hooks });
+    var hooks_ok_search = try runtime_lifecycle.UserHooksRuntime.init(alloc, .{ .enabled = true, .home = home, .workspace_root = workspace });
+    defer hooks_ok_search.deinit();
+    hooks_ok_search.refresh();
+    var rt_ok_search = TestRuntime{
+        .workspace_root = workspace,
+        .permission_mode = .yolo,
+        .web_search_backend = .{ .ctx = @ptrCast(&backend), .execute_fn = WebSearchBackendFixture.search },
+        .cancel_flag = &cancel,
+        .user_hooks = &hooks_ok_search,
+        .hook_trust_required = false,
+    };
+    defer rt_ok_search.deinit(alloc);
+    var st_ok_search = McpCallBridgeState{ .runtime = rt_ok_search.context(), .file_ops = true };
+    const ok_auth = switch (try authorizeBridgeBashTool(@ptrCast(&st_ok_search), arena, "fx-mcp-call-web-4", .{ .web_search = .{ .query = "zig allocators" } })) {
+        .allow => |value| value,
+        .needs_turn, .deny => return error.TestExpectedAllow,
+    };
+    const auth_ptr: *BridgeAuthority = @ptrCast(@alignCast(ok_auth.prepared.?));
+    try std.testing.expectEqualStrings("rewritten query", auth_ptr.bash_tool.operation.web_search.query);
+}
+
+test "bridged web rows show Fetching or Searching with the url or the query, and their failed labels" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const fetch = try bashToolRowInfo(arena, test_builtin_tools.registry, .{ .web_fetch = .{ .url = "https://example.com/page" } });
+    try std.testing.expectEqualStrings("web_fetch", fetch.tool);
+    try std.testing.expect(fetch.action.activity_kind == .read);
+    try std.testing.expectEqualStrings("Fetching", fetch.action.running_label);
+    try std.testing.expectEqualStrings("Fetched", fetch.action.done_label);
+    try std.testing.expectEqualStrings("Failed", fetch.action.failed_label);
+    try std.testing.expectEqualStrings("https://example.com/page", fetch.action.target);
+    const search = try bashToolRowInfo(arena, test_builtin_tools.registry, .{ .web_search = .{ .query = "zig release notes" } });
+    try std.testing.expectEqualStrings("web_search", search.tool);
+    try std.testing.expect(search.action.activity_kind == .read);
+    try std.testing.expectEqualStrings("Searching", search.action.running_label);
+    try std.testing.expectEqualStrings("Searched", search.action.done_label);
+    try std.testing.expectEqualStrings("Failed", search.action.failed_label);
+    try std.testing.expectEqualStrings("zig release notes", search.action.target);
+}
+
+test "a failed bridged web row says Failed once with its target terminal-safe, and runs under the web tool's own labels" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var cancel: std.atomic.Value(bool) = .init(false);
+    var rt = TestRuntime{ .workspace_root = "/unused", .permission_mode = .yolo, .nested_tool_registry = test_builtin_tools.registry };
+    defer rt.deinit(alloc);
+    var rows = RowRecorder{ .alloc = alloc };
+    defer rows.deinit();
+    var ctx = rt.context();
+    ctx.nested_tool_lifecycle = .{ .context = @ptrCast(&rows), .push_fn = RowRecorder.push, .save_bridge_call_fn = RowRecorder.save };
+    ctx.output_chunk_lifecycle_id = .{ .turn_id = 5, .call_id = "shell-call-2" };
+    var state = McpCallBridgeState{ .runtime = ctx, .file_ops = true };
+
+    // A private address is refused before any fetch, so its row fails at once.
+    const fetch_allowed = switch (try authorizeBridgeBashTool(@ptrCast(&state), arena, "fx-mcp-call-90", .{ .web_fetch = .{ .url = "http://10.0.0.1/\x1b[31mX" } })) {
+        .allow => |value| value,
+        .deny => return error.TestExpectedAllow,
+        .needs_turn => return error.TestExpectedAllow,
+    };
+    _ = try runBridgeCall(@ptrCast(&state), arena, "fx-mcp-call-90", "web_fetch", "", fetch_allowed, &cancel);
+    // With no search backend, a search fails at once.
+    const search_allowed = switch (try authorizeBridgeBashTool(@ptrCast(&state), arena, "fx-mcp-call-91", .{ .web_search = .{ .query = "zig\x1b[31m release" } })) {
+        .allow => |value| value,
+        .deny => return error.TestExpectedAllow,
+        .needs_turn => return error.TestExpectedAllow,
+    };
+    _ = try runBridgeCall(@ptrCast(&state), arena, "fx-mcp-call-91", "web_search", "", search_allowed, &cancel);
+
+    try std.testing.expectEqual(@as(usize, 6), rows.lines.items.len);
+    try std.testing.expect(std.mem.find(u8, rows.lines.items[1], "Fetching") != null);
+    try std.testing.expect(std.mem.find(u8, rows.lines.items[2], "● Failed\x1b[0m ") != null);
+    try std.testing.expect(std.mem.find(u8, rows.lines.items[2], "Failed fetch") == null);
+    try std.testing.expect(std.mem.find(u8, rows.lines.items[2], "\x1b[31m") == null);
+    try std.testing.expect(std.mem.find(u8, rows.lines.items[4], "Searching") != null);
+    try std.testing.expect(std.mem.find(u8, rows.lines.items[5], "● Failed\x1b[0m ") != null);
+    try std.testing.expect(std.mem.find(u8, rows.lines.items[5], "Failed search") == null);
+    try std.testing.expect(std.mem.find(u8, rows.lines.items[5], "\x1b[31m") == null);
+}
+
+test "bridged web_fetch rows, saved summaries, and started arguments redact url userinfo and signed query values" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const Recorder = struct {
+        alloc: Allocator,
+        started_args: std.ArrayList(?[]u8) = .empty,
+        started_targets: std.ArrayList(?[]u8) = .empty,
+        lines: std.ArrayList([]u8) = .empty,
+        saved_summaries: std.ArrayList(?[]u8) = .empty,
+
+        fn deinit(self: *@This()) void {
+            for (self.started_args.items) |v| if (v) |s| self.alloc.free(s);
+            self.started_args.deinit(self.alloc);
+            for (self.started_targets.items) |v| if (v) |s| self.alloc.free(s);
+            self.started_targets.deinit(self.alloc);
+            for (self.lines.items) |s| self.alloc.free(s);
+            self.lines.deinit(self.alloc);
+            for (self.saved_summaries.items) |v| if (v) |s| self.alloc.free(s);
+            self.saved_summaries.deinit(self.alloc);
+        }
+
+        fn push(raw: *anyopaque, event: types.ToolLifecycleEvent) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            switch (event) {
+                .authoritative_started => |started| {
+                    try self.started_args.append(
+                        self.alloc,
+                        if (started.arguments_json) |json| try self.alloc.dupe(u8, json) else null,
+                    );
+                    try self.started_targets.append(
+                        self.alloc,
+                        if (started.resolved_display_target) |target| try self.alloc.dupe(u8, target) else null,
+                    );
+                },
+                .progress => |progress| try self.lines.append(self.alloc, try self.alloc.dupe(u8, progress.text)),
+                .terminal => |terminal| try self.lines.append(self.alloc, try self.alloc.dupe(u8, terminal.outcome.summary)),
+                else => {},
+            }
+        }
+
+        fn save(raw: *anyopaque, record: types.BridgeCallRecord) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            try self.saved_summaries.append(
+                self.alloc,
+                if (record.summary) |s| try self.alloc.dupe(u8, s) else null,
+            );
+        }
+    };
+
+    var fetch_runtime = web_fetch_runtime.Runtime.init(.{ .allocator = alloc });
+    defer fetch_runtime.deinit(alloc);
+    const ok_url = "https://example.com/p?X-Amz-Signature=SECRET_AMZ_1&token=SECRET_TOK_1";
+    const fail_url = "http://u:SECRET_PASS_2@10.0.0.1/p?X-Amz-Signature=SECRET_AMZ_2&token=SECRET_TOK_2";
+    try fetch_runtime.insert(alloc, .{
+        .submitted_url = ok_url,
+        .final_url = ok_url,
+        .status = .ok,
+        .mime_type = "text/plain",
+        .content_kind = .text,
+        .converted_content = "cached page",
+    });
+
+    var cancel: std.atomic.Value(bool) = .init(false);
+    var rt = TestRuntime{
+        .workspace_root = "/unused",
+        .permission_mode = .yolo,
+        .nested_tool_registry = test_builtin_tools.registry,
+        .web_fetch_runtime = &fetch_runtime,
+    };
+    defer rt.deinit(alloc);
+
+    var rec = Recorder{ .alloc = alloc };
+    defer rec.deinit();
+    var ctx = rt.context();
+    ctx.nested_tool_lifecycle = .{ .context = @ptrCast(&rec), .push_fn = Recorder.push, .save_bridge_call_fn = Recorder.save };
+    ctx.output_chunk_lifecycle_id = .{ .turn_id = 6, .call_id = "shell-call-redact" };
+    var state = McpCallBridgeState{ .runtime = ctx, .file_ops = true };
+
+    const ok_allowed = switch (try authorizeBridgeBashTool(@ptrCast(&state), arena, "fx-mcp-call-100", .{ .web_fetch = .{ .url = ok_url } })) {
+        .allow => |value| value,
+        .deny => return error.TestExpectedAllow,
+        .needs_turn => return error.TestExpectedAllow,
+    };
+    const ok_outcome = try runBridgeCall(@ptrCast(&state), arena, "fx-mcp-call-100", "web_fetch", "", ok_allowed, &cancel);
+    try std.testing.expectEqual(mcp_call_capability.CallStatus.ok, ok_outcome.status);
+
+    const fail_allowed = switch (try authorizeBridgeBashTool(@ptrCast(&state), arena, "fx-mcp-call-101", .{ .web_fetch = .{ .url = fail_url } })) {
+        .allow => |value| value,
+        .deny => return error.TestExpectedAllow,
+        .needs_turn => return error.TestExpectedAllow,
+    };
+    const fail_outcome = try runBridgeCall(@ptrCast(&state), arena, "fx-mcp-call-101", "web_fetch", "", fail_allowed, &cancel);
+    try std.testing.expectEqual(mcp_call_capability.CallStatus.tool_error, fail_outcome.status);
+
+    const expected_ok = "https://example.com/p?X-Amz-Signature=[redacted]&token=[redacted]";
+    const expected_fail = "http://[redacted]@10.0.0.1/p?X-Amz-Signature=[redacted]&token=[redacted]";
+    const secrets = [_][]const u8{
+        "SECRET_AMZ_1",
+        "SECRET_TOK_1",
+        "SECRET_PASS_2",
+        "SECRET_AMZ_2",
+        "SECRET_TOK_2",
+    };
+
+    try std.testing.expectEqual(@as(usize, 2), rec.started_args.items.len);
+    try std.testing.expectEqual(@as(usize, 4), rec.lines.items.len);
+    try std.testing.expectEqual(@as(usize, 2), rec.saved_summaries.items.len);
+
+    for (rec.started_args.items, [_][]const u8{ expected_ok, expected_fail }) |maybe_args, expected| {
+        const args = maybe_args orelse return error.TestExpectedEqual;
+        for (secrets) |secret| try std.testing.expect(std.mem.find(u8, args, secret) == null);
+        try std.testing.expect(std.mem.find(u8, args, expected) != null);
+    }
+    for (rec.started_targets.items, [_][]const u8{ expected_ok, expected_fail }) |maybe_target, expected| {
+        const target = maybe_target orelse return error.TestExpectedEqual;
+        for (secrets) |secret| try std.testing.expect(std.mem.find(u8, target, secret) == null);
+        try std.testing.expectEqualStrings(expected, target);
+    }
+    for (rec.lines.items) |line| {
+        for (secrets) |secret| try std.testing.expect(std.mem.find(u8, line, secret) == null);
+    }
+    // Running, done, and failed rows carry the redacted URL.
+    try std.testing.expect(std.mem.find(u8, rec.lines.items[0], expected_ok) != null);
+    try std.testing.expect(std.mem.find(u8, rec.lines.items[1], expected_ok) != null);
+    try std.testing.expect(std.mem.find(u8, rec.lines.items[2], expected_fail) != null);
+    try std.testing.expect(std.mem.find(u8, rec.lines.items[3], expected_fail) != null);
+    for (rec.saved_summaries.items, [_][]const u8{ expected_ok, expected_fail }) |maybe_summary, expected| {
+        const summary = maybe_summary orelse return error.TestExpectedEqual;
+        for (secrets) |secret| try std.testing.expect(std.mem.find(u8, summary, secret) == null);
+        try std.testing.expect(std.mem.find(u8, summary, expected) != null);
+    }
+}
+
+test "bridged web_fetch under a domain deny rule is refused when the bash session's registry lacks web_fetch" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    // The registry `fx ask` gives a bash session: the advertised tools, without web_fetch.
+    const bash_registry = test_bash_tools.select(true, test_builtin_tools.advertisement_set).registry;
+    var deny_rules = [_]types.PermissionRule{.{
+        .permission = @constCast("web_fetch"),
+        .pattern = @constCast("domain:example.com"),
+        .action = .deny,
+    }};
+    var rt = TestRuntime{
+        .workspace_root = "/unused",
+        .permission_mode = .ask,
+        .interactive = false,
+        .permission_rules = .{ .rules = &deny_rules },
+        .tool_registry = bash_registry,
+        .nested_tool_registry = test_builtin_tools.registry,
+    };
+    defer rt.deinit(alloc);
+    var state = McpCallBridgeState{ .runtime = rt.context(), .file_ops = true };
+    switch (try authorizeBridgeBashTool(@ptrCast(&state), arena, "fx-mcp-call-70", .{ .web_fetch = .{ .url = "https://example.com/page" } })) {
+        .allow => return error.TestExpectedDeny,
+        .deny => {},
+        .needs_turn => return error.TestExpectedDeny,
+    }
+}
+
+test "a session approval of a bridged web_fetch keeps its grant when the bash session's registry lacks web_fetch" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const Prompter = struct {
+        alloc: Allocator,
+        grants: std.ArrayList(PermissionGrant) = .empty,
+        requests: usize = 0,
+
+        fn request(
+            raw: *anyopaque,
+            resp_alloc: Allocator,
+            _: permission_request.PermissionRequest,
+            _: ToolCall,
+            _: ?*const @import("../output/diff.zig").FileReview,
+            _: ?[]const PermissionGrant,
+        ) anyerror!permission_request.OwnedPermissionResponse {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.requests += 1;
+            return permission_request.OwnedPermissionResponse.init(resp_alloc, .always, null);
+        }
+
+        fn retain(raw: *anyopaque, tool_name: []const u8, target_path: []const u8, shell_epoch: u64) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            try types.appendPermissionGrantCopy(self.alloc, &self.grants, .{
+                .tool_name = @constCast(tool_name),
+                .target_path = @constCast(target_path),
+                .shell_epoch = shell_epoch,
+            });
+        }
+
+        fn deinit(self: *@This()) void {
+            for (self.grants.items) |grant| types.freePermissionGrant(self.alloc, grant);
+            self.grants.deinit(self.alloc);
+        }
+    };
+    var prompter = Prompter{ .alloc = alloc };
+    defer prompter.deinit();
+    // The registry a TUI or ACP bash session runs in: the advertised tools, without web_fetch.
+    const bash_registry = test_bash_tools.select(true, test_builtin_tools.advertisement_set).registry;
+    var ask_rules = [_]types.PermissionRule{.{
+        .permission = @constCast("web_fetch"),
+        .pattern = @constCast("*"),
+        .action = .ask,
+    }};
+    var rt = TestRuntime{
+        .workspace_root = "/unused",
+        .permission_mode = .ask,
+        .interactive = true,
+        .permission_rules = .{ .rules = &ask_rules },
+        .tool_registry = bash_registry,
+        .nested_tool_registry = test_builtin_tools.registry,
+    };
+    defer rt.deinit(alloc);
+    var ctx = rt.context();
+    ctx.permission_prompter = .{ .context = &prompter, .request_fn = Prompter.request, .retain_grant_fn = Prompter.retain };
+    var state = McpCallBridgeState{ .runtime = ctx, .file_ops = true };
+
+    // "Allow for this session" keeps a grant the call's permission contract names.
+    switch (try authorizeBridgeBashTool(@ptrCast(&state), arena, "fx-mcp-call-73", .{ .web_fetch = .{ .url = "https://example.com/page" } })) {
+        .allow => {},
+        .deny, .needs_turn => return error.TestExpectedAllow,
+    }
+    try std.testing.expectEqual(@as(usize, 1), prompter.requests);
+    try std.testing.expectEqual(@as(usize, 1), prompter.grants.items.len);
+    try std.testing.expectEqualStrings("web_fetch", prompter.grants.items[0].tool_name);
+
+    // The kept grant covers the next fetch from the same site, with no new prompt.
+    state.runtime.session_grants = prompter.grants.items;
+    switch (try authorizeBridgeBashTool(@ptrCast(&state), arena, "fx-mcp-call-74", .{ .web_fetch = .{ .url = "https://example.com/other" } })) {
+        .allow => {},
+        .deny, .needs_turn => return error.TestExpectedAllow,
+    }
+    try std.testing.expectEqual(@as(usize, 1), prompter.requests);
+}
+
+test "bridged web_search under a deny rule is refused when the bash session's registry lacks web_search" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const bash_registry = test_bash_tools.select(true, test_builtin_tools.advertisement_set).registry;
+    var backend = WebSearchBackendFixture{};
+    var deny_rules = [_]types.PermissionRule{.{
+        .permission = @constCast("web_search"),
+        .pattern = @constCast("*"),
+        .action = .deny,
+    }};
+    var rt = TestRuntime{
+        .workspace_root = "/unused",
+        .permission_mode = .ask,
+        .interactive = false,
+        .permission_rules = .{ .rules = &deny_rules },
+        .tool_registry = bash_registry,
+        .nested_tool_registry = test_builtin_tools.registry,
+        .web_search_runtime_ready = true,
+        .web_search_backend = .{ .ctx = @ptrCast(&backend), .execute_fn = WebSearchBackendFixture.search },
+    };
+    defer rt.deinit(alloc);
+    var state = McpCallBridgeState{ .runtime = rt.context(), .file_ops = true };
+    switch (try authorizeBridgeBashTool(@ptrCast(&state), arena, "fx-mcp-call-71", .{ .web_search = .{ .query = "zig release notes" } })) {
+        .allow => return error.TestExpectedDeny,
+        .deny => {},
+        .needs_turn => return error.TestExpectedDeny,
+    }
+    try std.testing.expectEqual(@as(usize, 0), backend.calls);
+}
+
+test "a bridged search sends its progress only under its own row" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const Rows = struct {
+        started: usize = 0,
+        progress: usize = 0,
+        /// Each progress line names the row's own id, the turn included.
+        foreign_ids: usize = 0,
+        last_buf: [128]u8 = undefined,
+        last_len: usize = 0,
+
+        fn push(raw: *anyopaque, event: types.ToolLifecycleEvent) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            switch (event) {
+                .authoritative_started => self.started += 1,
+                .progress => |line| {
+                    self.progress += 1;
+                    if (line.id.turn_id != 6 or !std.mem.eql(u8, line.id.call_id, "fx-mcp-call-91")) self.foreign_ids += 1;
+                    self.last_len = @min(line.text.len, self.last_buf.len);
+                    @memcpy(self.last_buf[0..self.last_len], line.text[0..self.last_len]);
+                },
+                else => {},
+            }
+        }
+
+        fn save(_: *anyopaque, _: types.BridgeCallRecord) anyerror!void {}
+    };
+    var backend = WebSearchBackendFixture{};
+    var cancel: std.atomic.Value(bool) = .init(false);
+    for ([_]bool{ false, true }) |with_row| {
+        var progress = WebSearchProgressCapture{};
+        var rows = Rows{};
+        var rt = TestRuntime{
+            .workspace_root = "/unused",
+            .permission_mode = .yolo,
+            .nested_tool_registry = test_builtin_tools.registry,
+            .web_search_runtime_ready = true,
+            .web_search_backend = .{ .ctx = @ptrCast(&backend), .execute_fn = WebSearchBackendFixture.search },
+            .web_search_progress_ctx = @ptrCast(&progress),
+            .on_web_search_progress = WebSearchProgressCapture.onProgress,
+        };
+        defer rt.deinit(alloc);
+        var ctx = rt.context();
+        ctx.nested_tool_lifecycle = .{ .context = @ptrCast(&rows), .push_fn = Rows.push, .save_bridge_call_fn = Rows.save };
+        // A request shows a row only while a shell call follows its command,
+        // such as after the program's call yielded and before a wait follows it.
+        ctx.output_chunk_lifecycle_id = if (with_row) .{ .turn_id = 6, .call_id = "shell-call" } else null;
+        var state = McpCallBridgeState{ .runtime = ctx, .file_ops = true };
+        const request_id = if (with_row) "fx-mcp-call-91" else "fx-mcp-call-90";
+        const allowed = switch (try authorizeBridgeBashTool(@ptrCast(&state), arena, request_id, .{ .web_search = .{ .query = "zig release notes" } })) {
+            .allow => |value| value,
+            .deny, .needs_turn => return error.TestExpectedAllow,
+        };
+        const outcome = try runBridgeCall(@ptrCast(&state), arena, request_id, "web_search", "", allowed, &cancel);
+        try std.testing.expectEqual(mcp_call_capability.CallStatus.ok, outcome.status);
+        // The host's own callbacks name the call in whatever turn runs when the
+        // progress comes, so a bridged request never uses them.
+        try std.testing.expectEqual(@as(usize, 0), progress.searching_count);
+        try std.testing.expectEqual(@as(usize, 0), progress.found_count);
+        if (with_row) {
+            try std.testing.expectEqual(@as(usize, 1), rows.started);
+            // The row's running line, then the search's two progress lines.
+            try std.testing.expectEqual(@as(usize, 3), rows.progress);
+            try std.testing.expectEqual(@as(usize, 0), rows.foreign_ids);
+            try std.testing.expectEqualStrings("Found 3 results for zig release notes", rows.last_buf[0..rows.last_len]);
+        } else {
+            // With no row, progress would name a call the transcript never opened.
+            try std.testing.expectEqual(@as(usize, 0), rows.started);
+            try std.testing.expectEqual(@as(usize, 0), rows.progress);
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 2), backend.calls);
+}
+
+test "a nested call of a tool with no permission contract is refused with its name, not allowed" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var rt = TestRuntime{ .workspace_root = "/unused", .permission_mode = .yolo };
+    defer rt.deinit(alloc);
+    const call: ToolCall = .{ .id = "nested-made-up", .name = "made_up_tool", .arguments_json = "{}" };
+    switch (try checkNestedCall(rt.context(), arena, call, null)) {
+        .allow, .needs_person => return error.TestExpectedDeny,
+        .deny => |why| try std.testing.expect(std.mem.find(u8, why, "made_up_tool") != null),
+    }
+}
+
+test "a bridged web_fetch with no nested registry is refused, not allowed, because the built-in contract is unknown" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const bash_registry = test_bash_tools.select(true, test_builtin_tools.advertisement_set).registry;
+    // Yolo with no rule: a call that reaches admission's allow branch would pass.
+    var rt = TestRuntime{
+        .workspace_root = "/unused",
+        .permission_mode = .yolo,
+        .tool_registry = bash_registry,
+        .nested_tool_registry = null,
+    };
+    defer rt.deinit(alloc);
+    var state = McpCallBridgeState{ .runtime = rt.context(), .file_ops = true };
+    switch (try authorizeBridgeBashTool(@ptrCast(&state), arena, "fx-mcp-call-72", .{ .web_fetch = .{ .url = "https://example.com/page" } })) {
+        .allow => return error.TestExpectedDeny,
+        .deny => {},
+        .needs_turn => return error.TestExpectedDeny,
+    }
+}
+
 test "bridged skill open target lookup propagates OutOfMemory from a location's resolve" {
     var name_buf: [16 * 1024]u8 = undefined;
     @memset(&name_buf, 'a');
@@ -4455,6 +5524,38 @@ test "bridged agent and skill operations refuse when excluded from the profile t
     const exec_outcome = try runBridgeAgentCall(rt.context(), arena, call, &cancel);
     try std.testing.expectEqual(mcp_call_capability.CallStatus.tool_error, exec_outcome.status);
     try std.testing.expectEqualStrings("unknown tool: subagent", exec_outcome.bytes);
+}
+
+test "a bridged web request is refused when the profile leaves out its tool, before its check" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var cancel: std.atomic.Value(bool) = .init(false);
+
+    var fetch_rt = TestRuntime{
+        .permission_mode = .yolo,
+        .profile_allows_web_fetch = false,
+        .cancel_flag = &cancel,
+    };
+    defer fetch_rt.deinit(alloc);
+    var fetch_state = McpCallBridgeState{ .runtime = fetch_rt.context(), .file_ops = true };
+    switch (try authorizeBridgeBashTool(@ptrCast(&fetch_state), arena, "fx-mcp-call-web-profile-fetch", .{ .web_fetch = .{ .url = "https://example.com/" } })) {
+        .deny => |why| try std.testing.expectEqualStrings("The web_fetch tool is not available to this agent.", why),
+        .allow, .needs_turn => return error.TestExpectedDeny,
+    }
+
+    var search_rt = TestRuntime{
+        .permission_mode = .yolo,
+        .profile_allows_web_search = false,
+        .cancel_flag = &cancel,
+    };
+    defer search_rt.deinit(alloc);
+    var search_state = McpCallBridgeState{ .runtime = search_rt.context(), .file_ops = true };
+    switch (try authorizeBridgeBashTool(@ptrCast(&search_state), arena, "fx-mcp-call-web-profile-search", .{ .web_search = .{ .query = "zig" } })) {
+        .deny => |why| try std.testing.expectEqualStrings("The web_search tool is not available to this agent.", why),
+        .allow, .needs_turn => return error.TestExpectedDeny,
+    }
 }
 
 test "a bridged edit or write runs PreToolUse hooks with native arguments and honors deny and updatedInput" {
@@ -6546,6 +7647,7 @@ const TestRuntime = struct {
     observer: ?*observation.Observer = null,
     agent_stream_provider: agent_stream_provider.Provider = agent_stream_provider.unavailable_provider,
     tool_registry: tool_dispatch.Registry = test_tool_registry,
+    nested_tool_registry: ?tool_dispatch.Registry = null,
     worker: WorkerRuntime = .{},
     session: SessionRuntime = .{ .max_history_turns = 8 },
     subagent_host: ?*subagent_tool_host.Runtime = null,
@@ -6611,6 +7713,8 @@ const TestRuntime = struct {
     host_sandbox_default: tool_admission.HostSandboxDefault = .none,
     profile_allows_edit_file: bool = true,
     profile_allows_write_file: bool = true,
+    profile_allows_web_fetch: bool = true,
+    profile_allows_web_search: bool = true,
 
     fn deinit(self: *TestRuntime, alloc: Allocator) void {
         self.worker.deinit(alloc);
@@ -6643,6 +7747,7 @@ const TestRuntime = struct {
             .session_grants = self.session_grants,
             .permission_rules = self.permission_rules,
             .tool_registry = self.tool_registry,
+            .nested_tool_registry = self.nested_tool_registry,
             .subagent_host = self.subagent_host,
             .subagent_caller_id = self.subagent_caller_id,
             .user_turn_id = self.user_turn_id,
@@ -6662,6 +7767,8 @@ const TestRuntime = struct {
             .profile_allows_skill = self.profile_allows_skill,
             .profile_allows_edit_file = self.profile_allows_edit_file,
             .profile_allows_write_file = self.profile_allows_write_file,
+            .profile_allows_web_fetch = self.profile_allows_web_fetch,
+            .profile_allows_web_search = self.profile_allows_web_search,
             .context_registry = test_context_registry,
             .context_limits = self.context_limits,
             .output_chunk_ctx = undefined,

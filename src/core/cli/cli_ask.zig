@@ -1414,6 +1414,7 @@ const AskContext = struct {
             });
         }
         var tc: tool_runtime.Context = .{
+            .nested_tool_registry = if (comptime tool_runtime.bridge_file_changes) builtin_tools.registry else null,
             .workspace_root = self.workspace_root,
             .sandbox_policy = self.sandbox_policy,
             .access_scope = self.workspace_access.scope(self.workspace_root),

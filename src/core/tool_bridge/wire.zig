@@ -28,9 +28,10 @@ const fmt_rt = @import("../shared/fmt_rt.zig");
 const capability_mod = @import("capability.zig");
 const edit_blocks = @import("edit_blocks.zig");
 const json_depth = @import("../shared/json_depth.zig");
+const text_utils = @import("../shared/text_utils.zig");
+const url_reader = @import("../shared/url_reader.zig");
 const mcp_call = @import("core.zig");
 const server_json_depth = @import("../mcp/server_json_depth.zig");
-const text_utils = @import("../shared/text_utils.zig");
 const child_env = @import("../child_env/child_env.zig");
 const io_mod = @import("../shared/io.zig");
 
@@ -80,6 +81,8 @@ pub fn openLiveFile(io: std.Io, dir: std.Io.Dir, sub_path: []const u8) !std.Io.F
 pub const max_request_bytes: usize = 1024 * 1024;
 /// The longest reply header line the client reads.
 pub const max_header_bytes: usize = 4 * 1024;
+/// The longest reply notice the bridge sends, after it is encoded as one terminal-safe line.
+pub const max_notice_bytes: usize = 1024;
 /// The deepest arguments object a call may carry: the same limit fx puts on any JSON from an MCP server,
 /// so every writer on the way to the server can write it.
 pub const max_arguments_depth: usize = server_json_depth.max_server_json_depth;
@@ -119,6 +122,10 @@ pub const Operation = union(enum) {
     agent_status: ?[]const u8,
     agent_stop: []const u8,
     agent_close: []const u8,
+    /// `fx tool web URL`: fetch one page.
+    web_fetch: capability_mod.WebFetchRequest,
+    /// `fx tool search QUERY`: search the web.
+    web_search: capability_mod.WebSearchRequest,
     /// The protocol, this fx's version, and the operations and limits of
     /// the token (`mcp_call.ContextOp.hello`).
     hello,
@@ -129,7 +136,7 @@ pub const Operation = union(enum) {
     /// The lookup this operation is, or null for a change, a call, or a context op.
     pub fn lookup(self: Operation) ?capability_mod.Lookup {
         return switch (self) {
-            .call, .edit, .write, .hello, .info, .skill_list, .skill_open, .agent_message, .agent_wait, .agent_status, .agent_stop, .agent_close => null,
+            .call, .edit, .write, .hello, .info, .skill_list, .skill_open, .agent_message, .agent_wait, .agent_status, .agent_stop, .agent_close, .web_fetch, .web_search => null,
             .list => |server| .{ .list = server },
             .search => |query| .{ .search = query },
             .help => |tool| .{ .help = tool },
@@ -143,11 +150,12 @@ pub const Operation = union(enum) {
         return switch (self) {
             .hello => .hello,
             .info => .info,
-            .call, .edit, .write, .skill_list, .skill_open, .agent_message, .agent_wait, .agent_status, .agent_stop, .agent_close, .list, .search, .help => null,
+            .call, .edit, .write, .skill_list, .skill_open, .agent_message, .agent_wait, .agent_status, .agent_stop, .agent_close, .web_fetch, .web_search, .list, .search, .help => null,
         };
     }
 
-    /// What the request names, for logs and messages.
+    /// What the request names, as sent. A web page's URL can hold credentials,
+    /// so a message or a log line names the request by `shownSubject`.
     pub fn subject(self: Operation) []const u8 {
         return switch (self) {
             .call => |value| value.tool,
@@ -160,8 +168,21 @@ pub const Operation = union(enum) {
             .agent_status => |agent| agent orelse "agent status",
             .agent_stop => |agent| agent,
             .agent_close => |agent| agent,
+            .web_fetch => |value| value.url,
+            .web_search => |value| value.query,
             .list, .search, .help => |text| text,
             .hello, .info => "",
+        };
+    }
+
+    /// What the request names, for a message or a log line: a web page's URL
+    /// as its row shows it, without user info or credential values (RULES.md
+    /// R4.8), and every other subject as sent. The caller makes it
+    /// terminal-safe. The result is in `arena`, or is the request's own bytes.
+    pub fn shownSubject(self: Operation, arena: std.mem.Allocator) std.mem.Allocator.Error![]const u8 {
+        return switch (self) {
+            .web_fetch => |value| url_reader.displayAlloc(arena, value.url),
+            else => self.subject(),
         };
     }
 };
@@ -223,6 +244,8 @@ pub fn parseRequest(arena: Allocator, line: []const u8) RequestError!Request {
         .agent_status => .{ .agent_status = try optionalNonEmptyString(object, "agent") },
         .agent_stop => .{ .agent_stop = try nonEmptyString(object, "agent") },
         .agent_close => .{ .agent_close = try nonEmptyString(object, "agent") },
+        .web_fetch => .{ .web_fetch = .{ .url = try nonEmptyString(object, "url") } },
+        .web_search => .{ .web_search = try parseWebSearch(arena, object) },
         .hello => .hello,
         .info => .info,
     };
@@ -250,6 +273,35 @@ fn optionalNonEmptyString(object: std.json.ObjectMap, key: []const u8) RequestEr
     if (value == .null) return null;
     if (value != .string or value.string.len == 0) return error.MalformedRequest;
     return value.string;
+}
+
+/// A web search's query and its domain filters. Only one filter kind may be
+/// non-empty, as the web_search tool takes one.
+fn parseWebSearch(arena: Allocator, object: std.json.ObjectMap) RequestError!capability_mod.WebSearchRequest {
+    const allowed = try optionalDomainList(arena, object, "allowed_domains");
+    const blocked = try optionalDomainList(arena, object, "blocked_domains");
+    if (allowed.len > 0 and blocked.len > 0) return error.MalformedRequest;
+    return .{
+        .query = try nonEmptyString(object, "query"),
+        .allowed_domains = allowed,
+        .blocked_domains = blocked,
+    };
+}
+
+/// The domain filters an optional list field names: at most
+/// `capability_mod.max_domain_filters` non-empty strings. A missing or null field names none.
+fn optionalDomainList(arena: Allocator, object: std.json.ObjectMap, key: []const u8) RequestError![]const []const u8 {
+    const value = object.get(key) orelse return &.{};
+    if (value == .null) return &.{};
+    if (value != .array) return error.MalformedRequest;
+    const items = value.array.items;
+    if (items.len > capability_mod.max_domain_filters) return error.MalformedRequest;
+    const domains = try arena.alloc([]const u8, items.len);
+    for (items, domains) |item, *domain| {
+        if (item != .string or item.string.len == 0) return error.MalformedRequest;
+        domain.* = item.string;
+    }
+    return domains;
 }
 
 fn optionalReport(object: std.json.ObjectMap) RequestError!?capability_mod.AgentReport {
@@ -323,6 +375,12 @@ pub fn writeRequest(writer: *std.Io.Writer, token: mcp_call.Token, operation: Op
             if (maybe_agent) |agent| try writeField(writer, "agent", agent);
         },
         .agent_stop, .agent_close => |agent| try writeField(writer, "agent", agent),
+        .web_fetch => |value| try writeField(writer, "url", value.url),
+        .web_search => |value| {
+            try writeField(writer, "query", value.query);
+            if (value.allowed_domains.len > 0) try writeDomainList(writer, "allowed_domains", value.allowed_domains);
+            if (value.blocked_domains.len > 0) try writeDomainList(writer, "blocked_domains", value.blocked_domains);
+        },
         .hello, .info => {},
     }
     try writer.writeAll("}\n");
@@ -331,6 +389,15 @@ pub fn writeRequest(writer: *std.Io.Writer, token: mcp_call.Token, operation: Op
 fn writeField(writer: *std.Io.Writer, comptime key: []const u8, text: []const u8) std.Io.Writer.Error!void {
     try writer.writeAll(",\"" ++ key ++ "\":");
     try text_utils.writeJsonCompact(text, writer);
+}
+
+fn writeDomainList(writer: *std.Io.Writer, comptime key: []const u8, domains: []const []const u8) std.Io.Writer.Error!void {
+    try writer.writeAll(",\"" ++ key ++ "\":[");
+    for (domains, 0..) |domain, index| {
+        if (index > 0) try writer.writeByte(',');
+        try std.json.Stringify.value(domain, .{}, writer);
+    }
+    try writer.writeByte(']');
 }
 
 pub const Status = enum { ok, tool_error, failed, denied, refused };
@@ -370,12 +437,24 @@ pub const Header = struct {
     /// ignores it and reads a failure with the same words.
     too_large: bool = false,
     bytes: u64,
+    /// A one-line diagnostic for stderr, already bounded by `boundedNotice`.
+    notice: ?[]const u8 = null,
 };
+
+/// The notice as the bridge sends it: terminal-safe, one line, and at most
+/// `max_notice_bytes`, cut on a token boundary with "...".
+pub fn boundedNotice(arena: Allocator, raw: []const u8) error{OutOfMemory}![]const u8 {
+    return (try text_utils.encodeTerminalSafeInline(arena, raw, max_notice_bytes)).bytes;
+}
 
 pub fn writeHeader(writer: *std.Io.Writer, header: Header) std.Io.Writer.Error!void {
     try fmt_rt.print(writer, "{{\"v\":{d},\"status\":\"{s}\"", .{ mcp_call.protocol_version, @tagName(header.status) });
     if (header.reason) |reason| try fmt_rt.print(writer, ",\"reason\":\"{s}\"", .{@tagName(reason)});
     if (header.too_large) try writer.writeAll(",\"too_large\":true");
+    if (header.notice) |notice| {
+        try writer.writeAll(",\"notice\":");
+        try std.json.Stringify.value(notice, .{}, writer);
+    }
     try fmt_rt.print(writer, ",\"bytes\":{d}}}\n", .{header.bytes});
 }
 
@@ -400,6 +479,10 @@ pub fn parseHeader(arena: Allocator, line: []const u8) HeaderError!Header {
         if (raw != .string) return error.MalformedReply;
         break :blk std.meta.stringToEnum(Reason, raw.string) orelse return error.MalformedReply;
     } else null;
+    const notice: ?[]const u8 = if (value.object.get("notice")) |raw| blk: {
+        if (raw != .string) return error.MalformedReply;
+        break :blk raw.string;
+    } else null;
     const too_large = if (value.object.get("too_large")) |raw| blk: {
         if (raw != .bool) return error.MalformedReply;
         break :blk raw.bool;
@@ -409,6 +492,7 @@ pub fn parseHeader(arena: Allocator, line: []const u8) HeaderError!Header {
         .reason = reason,
         .too_large = too_large,
         .bytes = @intCast(bytes.integer),
+        .notice = notice,
     };
 }
 
@@ -528,6 +612,85 @@ test "a reply header round-trips and rejects another version" {
     try std.testing.expectEqual(@as(u64, 12), header.bytes);
     try std.testing.expectError(error.UnsupportedReply, parseHeader(arena, "{\"v\":2,\"status\":\"ok\",\"bytes\":0}"));
     try std.testing.expectError(error.MalformedReply, parseHeader(arena, "{\"v\":1,\"status\":\"maybe\",\"bytes\":0}"));
+}
+
+test "a reply header round-trips with and without a notice" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var out: std.Io.Writer.Allocating = .init(arena);
+    try writeHeader(&out.writer, .{ .status = .ok, .bytes = 5, .notice = "a \"quoted\" note" });
+    const with_notice = out.written();
+    const parsed = try parseHeader(arena, with_notice[0 .. with_notice.len - 1]);
+    try std.testing.expectEqualStrings("a \"quoted\" note", parsed.notice orelse return error.TestUnexpectedResult);
+    try std.testing.expectEqual(@as(u64, 5), parsed.bytes);
+
+    var plain: std.Io.Writer.Allocating = .init(arena);
+    try writeHeader(&plain.writer, .{ .status = .ok, .bytes = 5 });
+    const without = plain.written();
+    const bare = try parseHeader(arena, without[0 .. without.len - 1]);
+    try std.testing.expect(bare.notice == null);
+}
+
+test "a reply header refuses a notice that is not a string" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try std.testing.expectError(error.MalformedReply, parseHeader(arena, "{\"v\":1,\"status\":\"ok\",\"bytes\":0,\"notice\":7}"));
+}
+
+test "a notice is cut to the bound and encoded as one terminal-safe line" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var raw: std.Io.Writer.Allocating = .init(arena);
+    try raw.writer.writeAll("\x1b[31m\nnote ");
+    try raw.writer.splatByteAll('a', 3000);
+    const bounded = try boundedNotice(arena, raw.written());
+    try std.testing.expect(bounded.len <= max_notice_bytes);
+    try std.testing.expect(std.mem.findScalar(u8, bounded, 0x1b) == null);
+    try std.testing.expect(std.mem.findScalar(u8, bounded, '\n') == null);
+    try std.testing.expect(std.mem.endsWith(u8, bounded, "..."));
+}
+
+test "a web request round-trips with its url, its query, and its domain filters, if any" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const token: mcp_call.Token = @splat(0x03);
+    const allowed = [_][]const u8{ "ziglang.org", "example.com" };
+    const blocked = [_][]const u8{"spam.example"};
+    for ([_]Operation{
+        .{ .web_fetch = .{ .url = "https://example.com/a?b=\"c\"" } },
+        .{ .web_search = .{ .query = "zig allocators" } },
+        .{ .web_search = .{ .query = "zig", .allowed_domains = &allowed } },
+        .{ .web_search = .{ .query = "zig", .blocked_domains = &blocked } },
+    }) |operation| {
+        var out: std.Io.Writer.Allocating = .init(arena);
+        try writeRequest(&out.writer, token, operation);
+        const line = out.written();
+        try std.testing.expect(std.mem.endsWith(u8, line, "}\n"));
+        const parsed = try parseRequest(arena, line[0 .. line.len - 1]);
+        try std.testing.expectEqual(std.meta.activeTag(operation), std.meta.activeTag(parsed.operation));
+        try expectSameOperation(operation, parsed.operation);
+        try std.testing.expect(parsed.operation.lookup() == null);
+    }
+}
+
+test "a web request that is not one well-formed url or query is malformed" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    for ([_][]const u8{
+        "{\"v\":1,\"token\":\"\",\"op\":\"web_fetch\"}",
+        "{\"v\":1,\"token\":\"\",\"op\":\"web_fetch\",\"url\":\"\"}",
+        "{\"v\":1,\"token\":\"\",\"op\":\"web_fetch\",\"url\":7}",
+        "{\"v\":1,\"token\":\"\",\"op\":\"web_search\",\"query\":\"\"}",
+        "{\"v\":1,\"token\":\"\",\"op\":\"web_search\",\"query\":\"zig\",\"allowed_domains\":\"a.com\"}",
+        "{\"v\":1,\"token\":\"\",\"op\":\"web_search\",\"query\":\"zig\",\"allowed_domains\":[\"\"]}",
+        "{\"v\":1,\"token\":\"\",\"op\":\"web_search\",\"query\":\"zig\",\"blocked_domains\":[7]}",
+        "{\"v\":1,\"token\":\"\",\"op\":\"web_search\",\"query\":\"zig\",\"allowed_domains\":[\"a.com\"],\"blocked_domains\":[\"b.com\"]}",
+    }) |line| try std.testing.expectError(error.MalformedRequest, parseRequest(arena, line));
 }
 
 /// An arguments object nested `levels` deep: `{}` at the core, one `{"a":` around it per level.
@@ -857,7 +1020,18 @@ fn expectSameOperation(want: Operation, got: Operation) !void {
         .agent_status => |w| try expectOptionalStrings(w, got.agent_status),
         .agent_stop => |w| try std.testing.expectEqualStrings(w, got.agent_stop),
         .agent_close => |w| try std.testing.expectEqualStrings(w, got.agent_close),
+        .web_fetch => |w| try std.testing.expectEqualStrings(w.url, got.web_fetch.url),
+        .web_search => |w| {
+            try std.testing.expectEqualStrings(w.query, got.web_search.query);
+            try expectStringLists(w.allowed_domains, got.web_search.allowed_domains);
+            try expectStringLists(w.blocked_domains, got.web_search.blocked_domains);
+        },
     }
+}
+
+fn expectStringLists(want: []const []const u8, got: []const []const u8) !void {
+    try std.testing.expectEqual(want.len, got.len);
+    for (want, got) |w, g| try std.testing.expectEqualStrings(w, g);
 }
 
 fn expectOptionalStrings(want: ?[]const u8, got: ?[]const u8) !void {

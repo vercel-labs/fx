@@ -68,6 +68,7 @@ const test_builtin_tools = if (@import("builtin").is_test)
     @import("../../builtins/tools.zig")
 else
     struct {};
+const builtin_tools = @import("../../builtins/tools.zig");
 const tool_presentation = @import("../tooling/tool_presentation.zig");
 const tool_runtime = @import("../tooling/tool_runtime.zig");
 const mcp_call_capability = @import("../tool_bridge/tool_bridge.zig").capability;
@@ -532,6 +533,7 @@ pub fn Runtime(comptime App: type) type {
             else
                 provider_set.Bundle.Capabilities{};
             var ctx: tool_runtime.Context = .{
+                .nested_tool_registry = if (comptime tool_runtime.bridge_file_changes) builtin_tools.registry else null,
                 .workspace_root = workspace.root,
                 .sandbox_policy = if (comptime @hasField(App, "sandbox_policy")) app.sandbox_policy else null,
                 .access_scope = workspace.access_scope,
@@ -659,6 +661,22 @@ pub fn Runtime(comptime App: type) type {
                     profiles.allowsTool(
                         &agent.profile.profile,
                         "write_file",
+                        if (comptime @hasField(App, "toolbox_behind")) app.toolbox_behind.slice() else &toolbox.default_behind,
+                    )
+                else
+                    true,
+                .profile_allows_web_fetch = if (comptime agents.hasAgentField(App, "profile"))
+                    profiles.allowsTool(
+                        &agent.profile.profile,
+                        "web_fetch",
+                        if (comptime @hasField(App, "toolbox_behind")) app.toolbox_behind.slice() else &toolbox.default_behind,
+                    )
+                else
+                    true,
+                .profile_allows_web_search = if (comptime agents.hasAgentField(App, "profile"))
+                    profiles.allowsTool(
+                        &agent.profile.profile,
+                        "web_search",
                         if (comptime @hasField(App, "toolbox_behind")) app.toolbox_behind.slice() else &toolbox.default_behind,
                     )
                 else
@@ -2652,6 +2670,13 @@ fn makeTestContextSnapshot(alloc: Allocator, provider_id: []const u8, content: [
 
 fn testToolContext(app: *FakeApp) tool_runtime.Context {
     return Runtime(FakeApp).toolContext(app, app.agent(), &test_ignored_list_entries, 100, 1024, 40, 120, 2048, 2, test_gateway_chat_url);
+}
+
+test "the app's tool context carries the built-in registry for nested permission checks" {
+    const alloc = std.testing.allocator;
+    var app = try FakeApp.init(alloc);
+    defer app.deinit();
+    try std.testing.expect(testToolContext(&app).nested_tool_registry != null);
 }
 
 /// Holds a projection inside its snapshot until the test releases it.

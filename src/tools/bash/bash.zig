@@ -369,6 +369,12 @@ fn callRunLimited(
     };
     defer prepared.deinit(ctx.allocator);
     end_notice_attached = true;
+    // The bridged searches this program made spent their usage on this call.
+    if (comptime mcp_call_bridge.supported) {
+        if (bridge_registration) |registration| if (ctx.inner_usage_sink) |sink| {
+            if (registration.usage.read()) |spent| sink.* = spent;
+        };
+    }
     const outcome = finish(ctx, runtime, &prepared, leftover, notes, .{ .folder = results_folder, .limits = limits });
     // The program started and its result, with the state-lost notice, was delivered, so the loss has been reported.
     if (outcome) |_| {

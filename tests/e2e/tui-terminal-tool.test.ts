@@ -19,6 +19,7 @@ import { findActiveFileApprovalBlock } from "./tui-render-assertions";
 import {
   FAKE_GATEWAY_MODEL,
   fakeGatewayFinalText,
+  fakeGatewaySse,
   fakeGatewayToolCall,
   startDynamicFakeGateway,
   startFakeGateway,
@@ -2391,6 +2392,204 @@ test.skipIf(!tmuxAvailable())(
 );
 
 test.skipIf(!tmuxAvailable())(
+  "TUI bash bridged web_fetch redacts url credentials and signed query parameters in rows and saved session log (R4.8)",
+  async () => {
+    const fixture = createFixture("fx-tui-bash-web-redact-", {
+      permission_mode: "full-access",
+      experimental: { bash_tool: true },
+    });
+    const credPass = "SUPER_SECRET_URL_PASS_555555";
+    const sigVal = "SUPER_SECRET_AMZ_SIG_987654321";
+    const tokVal = "SUPER_SECRET_QUERY_TOK_123456789";
+    const credUrl = `https://alice:${credPass}@example.com/private`;
+    const signedUrl = `http://10.0.0.1/private?X-Amz-Signature=${sigVal}&token=${tokVal}`;
+    const gateway = startFakeGateway([
+      fakeGatewayToolCall("tui_web_redact", "bash", {
+        command: 'web "$CRED_URL" || true\nweb "$SIGNED_URL" || true',
+      }),
+      fakeGatewayFinalText("TUI_WEB_REDACT_DONE"),
+    ]);
+    gateways.push(gateway);
+    const active = await launch(fixture, gateway, FX_BIN, {
+      FX_PERMISSION_MODE: "full-access",
+      CRED_URL: credUrl,
+      SIGNED_URL: signedUrl,
+    });
+
+    await active.sendText("Run secret URLs.");
+    await active.waitForText("TUI_WEB_REDACT_DONE", TIMEOUT);
+
+    const scrollback = await active.captureFullScrollback();
+    const grid = (await active.capturePaneGrid()).join("\n");
+    // The row shows each page as its last path segment and host (`tool_group_projection.zig`), so
+    // neither the user info nor the signed query reaches it.
+    expect(scrollback).toContain("Couldn't fetch private · example.com");
+    expect(scrollback).toContain("Couldn't fetch private · 10.0.0.1");
+    for (const secret of [credPass, sigVal, tokVal]) {
+      expect(scrollback).not.toContain(secret);
+      expect(grid).not.toContain(secret);
+    }
+
+    await active.sendText("/quit");
+    expect(await active.waitForSessionEnd(TIMEOUT)).toBe(true);
+    expect(readFileSync(fixture.stderrPath, "utf8")).toBe("");
+
+    const sessionsDir = join(fixture.home, ".fx", "sessions");
+    const walk = (dir: string): string[] =>
+      readdirSync(dir, { withFileTypes: true }).flatMap((entry) => {
+        const full = join(dir, entry.name);
+        if (entry.isDirectory()) return walk(full);
+        if (entry.isFile()) return [full];
+        return [];
+      });
+    const sessionFiles = walk(sessionsDir);
+    expect(sessionFiles.length).toBeGreaterThan(0);
+    for (const file of sessionFiles) {
+      const content = readFileSync(file, "utf8");
+      for (const secret of [credPass, sigVal, tokVal]) {
+        expect(content).not.toContain(secret);
+      }
+    }
+    const logFile = sessionFiles.find((f) => f.endsWith("log.jsonl"));
+    expect(logFile).toBeDefined();
+    const logText = readFileSync(logFile!, "utf8");
+    expect(logText).toContain("mcp_bridge_call");
+    expect(logText).toContain("[redacted]");
+  },
+  60_000,
+);
+
+test.skipIf(!tmuxAvailable())(
+  "TUI bash search and web after a yield, during wait_more or with no call following, keep fx running",
+  async () => {
+    const searchReply = () =>
+      fakeGatewaySse([
+        { type: "tool-call", toolCallId: "search_worker_1", toolName: "exa_search", input: { query: "zig release notes" }, providerExecuted: true },
+        { type: "tool-result", toolCallId: "search_worker_1", result: { results: [{ title: "Zig downloads", url: "https://ziglang.org/download/" }] } },
+        { type: "finish", finishReason: { unified: "stop", raw: "stop" }, usage: { inputTokens: { total: 5 }, outputTokens: { total: 7 } } },
+      ]);
+    const runs = [
+      { op: "search", follow: "wait_more" },
+      { op: "search", follow: "none" },
+      { op: "web", follow: "wait_more" },
+      { op: "web", follow: "none" },
+    ] as const;
+    for (const run of runs) {
+      const fixture = createFixture(`fx-tui-bash-${run.op}-${run.follow}-after-yield-`, { experimental: { bash_tool: true } });
+      // The web request's lookup waits at this hold, after its progress, and the
+      // release is never written, so no query leaves the test.
+      const dnsReady = join(fixture.root, "dns.ready");
+      const dnsRelease = join(fixture.root, "dns.release");
+      const go = join(fixture.workspace, "go");
+      const searchExit = join(fixture.workspace, "search_exit.txt");
+      const reached = run.op === "search" ? searchExit : dnsReady;
+      const command = [
+        "while [ ! -e go ]; do sleep 0.05; done",
+        run.op === "search"
+          ? 'search "zig release notes" > search_out.txt; echo "search=$?" > search_exit.txt'
+          : 'web "https://example.invalid/after-yield" > web_out.txt; echo "web=$?" > web_exit.txt',
+      ].join("\n");
+      const done = `AFTER_YIELD_${run.op.toUpperCase()}_${run.follow === "none" ? "ALONE" : "WAITED"}_DONE`;
+      let waitServed = false;
+      const gateway = startDynamicFakeGateway(async (body) => {
+        if (body.includes("gateway.exa_search")) return searchReply();
+        if (toolResultText(body, "b_run") === "") return fakeGatewayToolCall("b_run", "bash", { command });
+        if (run.follow === "wait_more" && toolResultText(body, "b_wait") === "") {
+          waitServed = true;
+          return fakeGatewayToolCall("b_wait", "bash", { command: "wait_more" });
+        }
+        if (run.follow === "none") {
+          // The turn stays open, with no call following the program, until its request ran.
+          writeFileSync(go, "");
+          await waitForCondition(() => existsSync(reached), TIMEOUT);
+        }
+        return fakeGatewayFinalText(done);
+      });
+      gateways.push(gateway);
+      const active = await launch(fixture, gateway, FX_BIN, {
+        FX_TEST_WEB_FETCH_DNS_READY: dnsReady,
+        FX_TEST_WEB_FETCH_DNS_RELEASE: dnsRelease,
+      });
+
+      await active.sendText(`Run the ${run.op} program.`);
+      await active.waitForText("Running", TIMEOUT);
+      // Steering makes the running call return, with the program still running.
+      await active.sendText("Keep going.");
+      if (run.follow === "wait_more") {
+        await waitForCondition(() => waitServed, TIMEOUT);
+        await active.waitForText("Running wait_more", TIMEOUT);
+        writeFileSync(go, "");
+      }
+      await waitForCondition(() => existsSync(reached) || !active.isAlive(), TIMEOUT);
+      if (!active.isAlive()) throw new Error(`fx ended after the ${run.op} request: ${readFileSync(fixture.stderrPath, "utf8")}`);
+      if (run.op === "web" && run.follow === "wait_more") {
+        // The request waits at its lookup, so the turn ends with Esc, and the
+        // request stays where it is.
+        await active.sendKeys("Escape");
+        await active.waitForComposer(TIMEOUT);
+      } else {
+        await active.waitForText(done, TIMEOUT);
+      }
+      expect(active.isAlive()).toBe(true);
+      expect(readFileSync(fixture.stderrPath, "utf8")).toBe("");
+      expect(existsSync(reached)).toBe(true);
+      if (run.op === "search") expect(readFileSync(searchExit, "utf8")).toBe("search=0\n");
+      await active.kill();
+    }
+  },
+  180_000,
+);
+
+test.skipIf(!tmuxAvailable())(
+  "TUI bash search under its row whose reply comes after its turn ended keeps fx running",
+  async () => {
+    const fixture = createFixture("fx-tui-bash-search-next-turn-", { experimental: { bash_tool: true } });
+    const searchExit = join(fixture.workspace, "search_exit.txt");
+    let searchAsked = false;
+    let releaseSearch = false;
+    const gateway = startDynamicFakeGateway(async (body) => {
+      if (body.includes("gateway.exa_search")) {
+        // The search's progress comes with its reply, held until the next turn runs.
+        searchAsked = true;
+        await waitForCondition(() => releaseSearch, TIMEOUT);
+        return fakeGatewaySse([
+          { type: "tool-call", toolCallId: "search_worker_1", toolName: "exa_search", input: { query: "zig release notes" }, providerExecuted: true },
+          { type: "tool-result", toolCallId: "search_worker_1", result: { results: [{ title: "Zig downloads", url: "https://ziglang.org/download/" }] } },
+          { type: "finish", finishReason: { unified: "stop", raw: "stop" }, usage: { inputTokens: { total: 5 }, outputTokens: { total: 7 } } },
+        ]);
+      }
+      if (body.includes("NEXT_TURN_PROMPT")) {
+        releaseSearch = true;
+        await waitForCondition(() => existsSync(searchExit), TIMEOUT);
+        return fakeGatewayFinalText("SEARCH_NEXT_TURN_DONE");
+      }
+      if (toolResultText(body, "b_search") === "") {
+        return fakeGatewayToolCall("b_search", "bash", { command: 'search "zig release notes" > search_out.txt; echo "search=$?" > search_exit.txt' });
+      }
+      return fakeGatewayFinalText("SEARCH_FIRST_TURN_DONE");
+    });
+    gateways.push(gateway);
+    const active = await launch(fixture, gateway);
+
+    // The search starts while its bash call follows the program, so it shows a
+    // row in that call's turn.
+    await active.sendText("Search for zig release notes.");
+    await waitForCondition(() => searchAsked, TIMEOUT);
+    // Steering makes the call return, and the turn ends with the search still running.
+    await active.sendText("Keep going.");
+    await active.waitForText("SEARCH_FIRST_TURN_DONE", TIMEOUT);
+    await active.sendText("NEXT_TURN_PROMPT go on.");
+    await waitForCondition(() => existsSync(searchExit) || !active.isAlive(), TIMEOUT);
+    if (!active.isAlive()) throw new Error(`fx ended after the search's reply: ${readFileSync(fixture.stderrPath, "utf8")}`);
+    await active.waitForText("SEARCH_NEXT_TURN_DONE", TIMEOUT);
+    expect(active.isAlive()).toBe(true);
+    expect(readFileSync(fixture.stderrPath, "utf8")).toBe("");
+    expect(readFileSync(searchExit, "utf8")).toBe("search=0\n");
+  },
+  60_000,
+);
+
+test.skipIf(!tmuxAvailable())(
   "TUI bash attack 9 (profile): profile leaving out subagent and skill refuses bridged agent and skill ops in yolo and ask mode",
   async () => {
     for (const mode of ["yolo", "ask"] as const) {
@@ -2443,6 +2642,62 @@ test.skipIf(!tmuxAvailable())(
       expect(out).toContain("subagent tool is not available to this agent");
       expect(out).toContain("s_rc=5");
       expect(out).toContain("skill tool is not available to this agent");
+
+      await active.sendText("/quit");
+      expect(await active.waitForSessionEnd(TIMEOUT)).toBe(true);
+      expect(readFileSync(fixture.stderrPath, "utf8")).toBe("");
+    }
+  },
+  90_000,
+);
+
+test.skipIf(!tmuxAvailable())(
+  "TUI bash attack 9 (profile, web): profile leaving out web_fetch and web_search refuses bridged web ops in yolo and ask mode",
+  async () => {
+    for (const mode of ["yolo", "ask"] as const) {
+      const fixture = createFixture(`fx-tui-bash-web-profile-${mode}-`, {
+        permission_mode: mode,
+        experimental: { bash_tool: true },
+        permission: { bash: "allow" },
+      });
+      const profileDir = join(fixture.home, ".fx", "agents", "webless");
+      mkdirSync(profileDir, { recursive: true });
+      writeFileSync(
+        join(profileDir, "profile.json"),
+        JSON.stringify({ description: "Bash only", tools: ["bash"] }) + "\n",
+      );
+      writeFileSync(
+        join(fixture.workspace, "run-web-profile.sh"),
+        [
+          'f_out=$(web https://example.com/ 2>&1); f_rc=$?',
+          's_out=$(search zig 2>&1); s_rc=$?',
+          'printf "f_rc=%d f_out=%s\\ns_rc=%d s_out=%s\\n" "$f_rc" "$f_out" "$s_rc" "$s_out"',
+        ].join("\n") + "\n",
+      );
+
+      const gateway = startFakeGateway([
+        fakeGatewayToolCall(`tui_web_prof_${mode}`, "bash", {
+          command: ". ./run-web-profile.sh",
+        }),
+        fakeGatewayFinalText(`WEB_PROFILE_${mode.toUpperCase()}_DONE`),
+      ]);
+      gateways.push(gateway);
+      const active = await launch(
+        fixture,
+        gateway,
+        `${shellQuote(FX_BIN)} --profile webless`,
+        { FX_PERMISSION_MODE: mode },
+      );
+
+      await active.sendText("Run web profile test.");
+      await active.waitForText(`WEB_PROFILE_${mode.toUpperCase()}_DONE`, TIMEOUT);
+
+      expect(gateway.requests).toHaveLength(2);
+      const out = toolResultText(gateway.requests[1]!.body, `tui_web_prof_${mode}`);
+      expect(out).toContain("f_rc=5");
+      expect(out).toContain("The web_fetch tool is not available to this agent.");
+      expect(out).toContain("s_rc=5");
+      expect(out).toContain("The web_search tool is not available to this agent.");
 
       await active.sendText("/quit");
       expect(await active.waitForSessionEnd(TIMEOUT)).toBe(true);

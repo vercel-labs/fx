@@ -1271,6 +1271,9 @@ const AcpContext = struct {
         const route = self.routeView(session);
         const provider_capabilities = self.state.cfg.provider_set.select(route.provider).capabilities;
         var tc: tool_runtime.Context = .{
+            // Only a build that serves bridged bash-tool requests checks them with fx's own
+            // tools; libfx runs only its host's tools and leaves the built-in registry out.
+            .nested_tool_registry = if (comptime tool_runtime.bridge_file_changes) builtin_tools.registry else null,
             .observer = self.observer,
             .workspace_root = self.state.workspace_root,
             .sandbox_policy = if (comptime !host_target.is_wasm) self.state.sandbox_policy else null,

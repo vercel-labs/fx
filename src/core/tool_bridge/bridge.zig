@@ -157,6 +157,9 @@ pub const Registration = struct {
     variables: [2]command_runner.EnvironmentVariable = undefined,
     /// What `hello` and `info` answer, with owned copies of the strings.
     facts: Facts = .{},
+    /// The usage of this command's bridged searches. The bash call reads it
+    /// when its program ends, and a search finishing later counts for no call.
+    usage: capability_mod.UsageTotal = .{},
 
     /// The variables a command needs to reach the bridge as this owner.
     /// Valid while the command runs or a shell call follows it.
@@ -985,13 +988,16 @@ const ReplyHead = struct {
     status: wire.Status,
     reason: ?wire.Reason = null,
     too_large: bool = false,
+    /// A one-line diagnostic, already bounded by `wire.boundedNotice`.
+    notice: ?[]const u8 = null,
 };
 
-/// `writeReply` with every header field.
+/// `writeReply` with every header field. The header holds a bounded notice,
+/// so its buffer is as long as a header may be.
 fn writeReplyAs(stream: std.Io.net.Stream, head: ReplyHead, bytes: []const u8) bool {
-    var buffer: [256]u8 = undefined;
+    var buffer: [wire.max_header_bytes]u8 = undefined;
     var header: std.Io.Writer = .fixed(&buffer);
-    wire.writeHeader(&header, .{ .status = head.status, .reason = head.reason, .too_large = head.too_large, .bytes = bytes.len }) catch return false;
+    wire.writeHeader(&header, .{ .status = head.status, .reason = head.reason, .too_large = head.too_large, .notice = head.notice, .bytes = bytes.len }) catch return false;
     const fd = stream.socket.handle;
     // macOS can block a large `send` on a Unix socket whose client does not
     // read, even with MSG_DONTWAIT, so the stall limit needs a non-blocking socket.
@@ -1459,18 +1465,18 @@ fn serve(stream: std.Io.net.Stream, wake_read: posix.fd_t) void {
     const reply_event = live.reply_event;
     bridge.mutex.unlock(io);
     const outcome = reply orelse return;
-    const answer: struct { status: wire.Status, reason: ?wire.Reason = null, too_large: bool = false, bytes: []const u8 } = switch (outcome) {
-        .ok => .{ .status = .ok, .bytes = kept.?.bytes },
-        .tool_error => .{ .status = .tool_error, .bytes = kept.?.bytes },
+    const answer: struct { status: wire.Status, reason: ?wire.Reason = null, too_large: bool = false, notice: ?[]const u8 = null, bytes: []const u8 } = switch (outcome) {
+        .ok => .{ .status = .ok, .notice = kept.?.notice, .bytes = kept.?.bytes },
+        .tool_error => .{ .status = .tool_error, .notice = kept.?.notice, .bytes = kept.?.bytes },
         // A client from before `too_large` reads it as a failure with these words.
-        .failed => .{ .status = .failed, .too_large = kept.?.status == .too_large, .bytes = kept.?.bytes },
+        .failed => .{ .status = .failed, .too_large = kept.?.status == .too_large, .notice = kept.?.notice, .bytes = kept.?.bytes },
         .denied => if (file_refused) .{ .status = .refused, .reason = .file_tool_unavailable, .bytes = authorization.deny } else .{ .status = .denied, .bytes = authorization.deny },
         // Its server had no room (the call's own words), or the queue's wait ran out.
         .busy => .{ .status = .refused, .reason = .busy, .bytes = if (kept) |value| value.bytes else queueFullText(arena, wait_ms) },
         .ended => .{ .status = .refused, .reason = .closed, .bytes = endedText(reply_event, waited_for) },
         .no_turn => .{ .status = .refused, .reason = .unauthorized, .bytes = noTurnText(arena, turn_wait_limit_ms) },
     };
-    const delivered = writeReplyAs(stream, .{ .status = answer.status, .reason = answer.reason, .too_large = answer.too_large }, answer.bytes);
+    const delivered = writeReplyAs(stream, .{ .status = answer.status, .reason = answer.reason, .too_large = answer.too_large, .notice = answer.notice }, answer.bytes);
     bridge.mutex.lockUncancelable(io);
     _ = step(.{ .reply_done = .{ .id = work.id, .delivery = if (delivered) .delivered else .lost } });
     bridge.mutex.unlock(io);
@@ -1540,6 +1546,7 @@ const Check = struct {
             .root_user_intent_context = registration.root_user_intent_context,
             .cancel = cancel,
             .file_ops = registration.facts.file_ops,
+            .usage = &registration.usage,
         }) catch |err| return .{
             .capability = null,
             .authorization = .{ .deny = if (err == error.AgentEnded)
@@ -1549,14 +1556,14 @@ const Check = struct {
         };
         const file_refused = switch (operation) {
             .edit, .write => capability.authorize_file_fn == null,
-            .skill_list, .skill_open, .agent_message, .agent_wait, .agent_status, .agent_stop, .agent_close => capability.authorize_bash_tool_fn == null,
+            .skill_list, .skill_open, .agent_message, .agent_wait, .agent_status, .agent_stop, .agent_close, .web_fetch, .web_search => capability.authorize_bash_tool_fn == null,
             .call, .list, .search, .help, .hello, .info => false,
         };
         return .{
             .capability = capability,
             .file_refused = file_refused,
             .authorization = if (file_refused) .{ .deny = capability_mod.file_tool_unavailable_text } else switch (operation) {
-                .call, .edit, .write, .skill_list, .skill_open, .agent_message, .agent_wait, .agent_status, .agent_stop, .agent_close => gatedCheck(arena, capability, registration, id, request_id, operation),
+                .call, .edit, .write, .skill_list, .skill_open, .agent_message, .agent_wait, .agent_status, .agent_stop, .agent_close, .web_fetch, .web_search => gatedCheck(arena, capability, registration, id, request_id, operation),
                 .list, .search, .help => .{ .allow = .{} },
                 // `serve` answers a context request before it is admitted.
                 .hello, .info => .{ .deny = "fx answers a question about the session without a check." },
@@ -1602,9 +1609,19 @@ fn gatedCheck(
         .agent_status => |agent| capability.authorizeBashTool(arena, request_id, .{ .agent_status = agent }),
         .agent_stop => |agent| capability.authorizeBashTool(arena, request_id, .{ .agent_stop = agent }),
         .agent_close => |agent| capability.authorizeBashTool(arena, request_id, .{ .agent_close = agent }),
+        .web_fetch => |value| capability.authorizeBashTool(arena, request_id, .{ .web_fetch = value }),
+        .web_search => |value| capability.authorizeBashTool(arena, request_id, .{ .web_search = value }),
         .list, .search, .help, .hello, .info => unreachable, // no check for a lookup or a context request
     };
-    return checked catch |err| .{ .deny = arena.print("The permission check for {f} failed: {s}", .{ text_utils.terminalSafe(operation.subject()), @errorName(err) }) catch "The permission check failed." };
+    return checked catch |err| .{ .deny = checkFailedText(arena, operation, err) };
+}
+
+/// Why the permission check of `operation` failed, for the calling command,
+/// which prints it where the model reads it.
+fn checkFailedText(arena: Allocator, operation: wire.Operation, err: anyerror) []const u8 {
+    const fallback = "The permission check failed.";
+    const shown = operation.shownSubject(arena) catch return fallback;
+    return arena.print("The permission check for {f} failed: {s}", .{ text_utils.terminalSafe(shown), @errorName(err) }) catch fallback;
 }
 
 const KeptOutcome = struct {
@@ -1612,11 +1629,22 @@ const KeptOutcome = struct {
     bytes: []const u8,
     /// Whether `bytes` is `bridge.request_allocator`'s, rather than a fixed message.
     owned: bool,
+    /// The bounded notice for the reply header, in `bridge.request_allocator`'s memory.
+    notice: ?[]const u8 = null,
 
     fn deinit(self: KeptOutcome) void {
         if (self.owned) bridge.request_allocator.free(self.bytes);
+        if (self.notice) |notice| bridge.request_allocator.free(notice);
     }
 };
+
+/// The notice a call's outcome keeps: bounded and terminal-safe, in the
+/// request's own memory. A notice is a diagnostic, so when that memory is out
+/// it is dropped and the data still reaches the client.
+fn keptNotice(work: Allocator, raw: []const u8) ?[]const u8 {
+    const bounded = wire.boundedNotice(work, raw) catch return null;
+    return bridge.request_allocator.dupe(u8, bounded) catch null;
+}
 
 /// Runs an admitted request's work in an arena of its own, and keeps one
 /// copy of its outcome's bytes. The arena goes before the reply is written,
@@ -1639,7 +1667,8 @@ fn runKeepingOutcome(
         debug_trace.logf("mcp-call", "request={s} dropped=result bytes={d} reason=no memory to keep it for the reply", .{ request_id, outcome.bytes.len });
         return .{ .status = .failed, .bytes = "fx could not keep the result: out of memory.", .owned = false };
     };
-    return .{ .status = outcome.status, .bytes = bytes, .owned = true };
+    const notice = if (outcome.notice) |raw| keptNotice(work, raw) else null;
+    return .{ .status = outcome.status, .bytes = bytes, .owned = true, .notice = notice };
 }
 
 /// Runs an admitted request's work: its MCP call, its file change, or its lookup.
@@ -1655,7 +1684,7 @@ fn runOperation(
     return switch (operation) {
         .call => |value| capability.call(arena, request_id, value.tool, value.arguments_json, allowed, cancel),
         // A file change's or a gated bash-tool operation's authority holds its call, so the tool and arguments are empty.
-        .edit, .write, .skill_list, .skill_open, .agent_message, .agent_wait, .agent_status, .agent_stop, .agent_close => capability.call(arena, request_id, operation.subject(), "", allowed, cancel),
+        .edit, .write, .skill_list, .skill_open, .agent_message, .agent_wait, .agent_status, .agent_stop, .agent_close, .web_fetch, .web_search => capability.call(arena, request_id, operation.subject(), "", allowed, cancel),
         .list, .search, .help, .hello, .info => unreachable, // answered by the lookup above, or before admission
     };
 }
@@ -1687,6 +1716,8 @@ const FakeTool = struct {
     /// The registration offers no file handler, as a shell command's does.
     no_files: bool = false,
     calls: std.atomic.Value(u32) = .init(0),
+    /// The notice each ordinary call's reply carries.
+    notice: ?[]const u8 = null,
     /// When above zero, a call answers with this many bytes, after it asks
     /// its arena for `work_bytes` more, as a real call's copies do.
     result_bytes: usize = 0,
@@ -1830,7 +1861,7 @@ const FakeTool = struct {
             @memset(result, 'r');
             return .{ .status = .ok, .bytes = result };
         }
-        return .{ .status = .ok, .bytes = try fmt_rt.allocPrint(arena, "{s} {s}\n", .{ tool, arguments_json }) };
+        return .{ .status = .ok, .bytes = try fmt_rt.allocPrint(arena, "{s} {s}\n", .{ tool, arguments_json }), .notice = self.notice };
     }
 };
 
@@ -1993,6 +2024,38 @@ test "a failed permission check names the tool as visible escapes, not raw bytes
     const reply = try client.call(arena, std.testing.io, variables[0].value, wire.parseToken(variables[1].value).?, .{ .call = .{ .tool = "mcp_s_\x1b]0;x\x07\x00t", .arguments_json = "{}" } });
     try std.testing.expectEqual(wire.Status.denied, reply.header.status);
     try std.testing.expectEqualStrings("The permission check for mcp_s_\\x1b]0;x\\x07\\x00t failed: PermissionCheckFailed", reply.bytes);
+    try std.testing.expectEqual(@as(u32, 0), tool.calls.load(.acquire));
+}
+
+test "a failed permission check names a web page without its credentials or signed query values" {
+    if (!supported) return error.SkipZigTest;
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tool: FakeTool = .{ .fail = true };
+    const registration = try register(tool.agentCapability(), null, "", .{});
+    defer endCommandAndUnfollow(registration);
+    const variables = registration.environment();
+    const token = wire.parseToken(variables[1].value).?;
+    // A program can read the URL from a variable the model never saw, and its
+    // output goes back to the model and into the saved session.
+    const url = "https://user:SECRET_PASS@example.com/p?X-Amz-Signature=SECRET_SIG&token=SECRET_TOK";
+    const reply = try client.call(arena, std.testing.io, variables[0].value, token, .{ .web_fetch = .{ .url = url } });
+    try std.testing.expectEqual(wire.Status.denied, reply.header.status);
+    try std.testing.expectEqualStrings("The permission check for https://[redacted]@example.com/p?X-Amz-Signature=[redacted]&token=[redacted] failed: PermissionCheckFailed", reply.bytes);
+    for ([_][]const u8{ "SECRET_PASS", "SECRET_SIG", "SECRET_TOK" }) |secret| try std.testing.expect(std.mem.find(u8, reply.bytes, secret) == null);
+
+    // Other subjects show as sent, with their control bytes as visible escapes.
+    const named = [_]struct { operation: wire.Operation, text: []const u8 }{
+        .{ .operation = .{ .write = .{ .path = "a\x1b]0;x\x07.txt", .content = "" } }, .text = "The permission check for a\\x1b]0;x\\x07.txt failed: PermissionCheckFailed" },
+        .{ .operation = .{ .skill_open = .{ .name = "sk\x1b[2Jill" } }, .text = "The permission check for sk\\x1b[2Jill failed: PermissionCheckFailed" },
+        .{ .operation = .{ .agent_stop = "ag\x07ent" }, .text = "The permission check for ag\\x07ent failed: PermissionCheckFailed" },
+    };
+    for (named) |case| {
+        const named_reply = try client.call(arena, std.testing.io, variables[0].value, token, case.operation);
+        try std.testing.expectEqual(wire.Status.denied, named_reply.header.status);
+        try std.testing.expectEqualStrings(case.text, named_reply.bytes);
+    }
     try std.testing.expectEqual(@as(u32, 0), tool.calls.load(.acquire));
 }
 
@@ -2252,6 +2315,54 @@ test "an edit whose client leaves while its permission check waits applies nothi
 
     try std.testing.expectEqual(@as(u32, 0), tool.file_calls.load(.acquire));
     try std.testing.expectEqual(@as(u32, 0), tool.calls.load(.acquire));
+}
+
+test "a reply notice is one terminal-safe line, and its header stays under the limit" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var raw: std.Io.Writer.Allocating = .init(arena);
+    try raw.writer.writeAll("\x1b[31m\nnote ");
+    try raw.writer.splatByteAll('"', 5000);
+    const bounded = try wire.boundedNotice(arena, raw.written());
+    var out: std.Io.Writer.Allocating = .init(arena);
+    try wire.writeHeader(&out.writer, .{ .status = .ok, .bytes = 4, .notice = bounded });
+    const written = out.written();
+    try std.testing.expect(written.len < wire.max_header_bytes);
+    const header = try wire.parseHeader(arena, written[0 .. written.len - 1]);
+    const notice = header.notice orelse return error.TestUnexpectedResult;
+    try std.testing.expect(notice.len <= wire.max_notice_bytes);
+    try std.testing.expect(std.mem.findScalar(u8, notice, 0x1b) == null);
+    try std.testing.expect(std.mem.findScalar(u8, notice, '\n') == null);
+}
+
+test "a handler's notice reaches the reply header, and its data follows" {
+    if (!supported) return error.SkipZigTest;
+    const io = std.testing.io;
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tool: FakeTool = .{ .notice = "fx could not read one line of the page." };
+    const registration = try register(tool.agentCapability(), null, "", .{});
+    defer endCommandAndUnfollow(registration);
+    const variables = registration.environment();
+    const address = try std.Io.net.UnixAddress.init(variables[0].value);
+    const token = wire.parseToken(variables[1].value).?;
+
+    const stream = try address.connect(io);
+    defer stream.close(io);
+    var write_buffer: [512]u8 = undefined;
+    var writer = stream.writer(io, &write_buffer);
+    try wire.writeRequest(&writer.interface, token, .{ .call = .{ .tool = "mcp_s_notice", .arguments_json = "{}" } });
+    try writer.interface.flush();
+    var read_buffer: [wire.max_header_bytes]u8 = undefined;
+    var reader = stream.reader(io, &read_buffer);
+    const line = (try reader.interface.takeDelimiter('\n')) orelse return error.TestUnexpectedResult;
+    const header = try wire.parseHeader(arena, line);
+    try std.testing.expectEqual(wire.Status.ok, header.status);
+    try std.testing.expectEqualStrings("fx could not read one line of the page.", header.notice orelse return error.TestUnexpectedResult);
+    const bytes = try reader.interface.readAllocAll(arena, @intCast(header.bytes));
+    try std.testing.expectEqualStrings("mcp_s_notice {}\n", bytes);
 }
 
 test "a request that leaves while it waits for the prompt lock opens no prompt" {
@@ -3390,6 +3501,8 @@ test "new skill and agent operations go through authorizeBashTool and never run 
         .{ .agent_status = null },
         .{ .agent_stop = "worker" },
         .{ .agent_close = "worker" },
+        .{ .web_fetch = .{ .url = "https://example.com/" } },
+        .{ .web_search = .{ .query = "zig", .allowed_domains = &.{"ziglang.org"} } },
     };
 
     // Allowed: each operation is checked by authorizeBashTool, then runs.
