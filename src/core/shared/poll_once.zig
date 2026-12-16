@@ -64,7 +64,14 @@ fn selectUnwatchable(fds: []posix.pollfd, timeout_ms: i32) Outcome {
     var wait: std.c.timeval = .{ .sec = @divTrunc(wait_ms, 1000), .usec = @rem(wait_ms, 1000) * 1000 };
     const rc = select(highest_fd + 1, &read_set, &write_set, null, &wait);
     if (rc < 0) {
-        if (!other_ready and posix.errno(rc) == .INTR) return .interrupted;
+        if (other_ready) {
+            // The ready descriptors carry the answer; the unwatchable ones report nothing.
+            for (fds) |*entry| {
+                if (isUnwatchable(entry.*)) entry.revents = 0;
+            }
+            return .ready;
+        }
+        if (posix.errno(rc) == .INTR) return .interrupted;
         // A failed select leaves poll's answer, which the caller reads as gone.
         return .ready;
     }

@@ -4628,7 +4628,11 @@ describe.skipIf(!tmuxAvailable())("fx ask on a terminal that stops reading", () 
     expect(await waitForCondition(() => owesTerminal(ask.trace()), TIMEOUT)).toBe(true);
     const pid = await ask.fxPid();
     expect(await waitForCondition(() => ask.trace().includes("[ask] room wait started"), TIMEOUT)).toBe(true);
-    expect(ended(pid)).toBe(false);
+    // fx ask sleeps in the wait until the terminal takes bytes: a wait that
+    // ended at once traces its end first, and a wait that spins never sleeps.
+    const roomWaitEnded = () => ask.trace().includes("[ask] room wait ended");
+    expect(await waitForCondition(() => processState(pid).startsWith("S") && !roomWaitEnded(), TIMEOUT)).toBe(true);
+    expect(roomWaitEnded()).toBe(false);
     // The terminal's reader dies: its pty goes away, as a closed window's does.
     process.kill(ask.serverPid, "SIGKILL");
     expect(await waitForCondition(() => ended(pid), 5_000)).toBe(true);
