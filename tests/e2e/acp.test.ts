@@ -29900,6 +29900,10 @@ test(
         const starts = updates.filter((update: any) => update.sessionUpdate === "tool_call" && update.toolCallId === call.id);
         expect(JSON.stringify(starts.map((update: any) => update.rawInput)), call.id).toContain("http://[redacted]@example.com/a");
       }
+      // The carried run keeps the spaces around its name, and is a fetch all the same (FXC-4944).
+      const padded = updates.filter((update: any) => update.sessionUpdate === "tool_call" && update.toolCallId === "run_padded");
+      expect(padded.length).toBeGreaterThan(0);
+      for (const update of padded) expect(update.kind).toBe("fetch");
     };
 
     let client: AcpClient | undefined;

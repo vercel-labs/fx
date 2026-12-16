@@ -13333,6 +13333,28 @@ test "full projection hides the credentials of a toolbox run of web_fetch that t
     try std.testing.expectEqual(@as(usize, 0), failed_cases);
 }
 
+test "full projection shows none of a toolbox call's arguments that no reader can tell a run in, as ACP does" {
+    const alloc = std.testing.allocator;
+    const past = json_depth.stringify_max_depth + 4;
+    const deep = text_utils.repeat("{\"a\":", past) ++ "\"https:\\/\\/u:tok_test_D1@example.com\"" ++ text_utils.repeat("}", past);
+    const runs = [_][]const u8{
+        "{\"run\":\"web_fetch\",\"arguments\":{\"url\":\"https:\\/\\/alice:tok_test_C1@example.com\\/a\"}",
+        "{\"run\":\"web_fetch\",\"arguments\":{\"url\":\"https://tok_test_C2@example.com/a\"}",
+        "[\"https://tok_test_C3@example.com/a\"]",
+        deep,
+        "{\"run\":\"toolbox\",\"arguments\":\"{\\\"run\\\":\\\"web_fetch\\\",\\\"arguments\\\":{\\\"url\\\":\\\"https://user:pw@host:tok_test_C4/x\\\"}\"}",
+    };
+    var failed_cases: usize = 0;
+    for (runs) |arguments_json| {
+        const painted = try paintFailedCallArgumentsForTest(alloc, "toolbox", arguments_json);
+        defer alloc.free(painted);
+        if (std.mem.find(u8, painted, "tok_test_") == null and std.mem.find(u8, painted, "[redacted URL]") != null) continue;
+        failed_cases += 1;
+        std.debug.print("toolbox {s} shows:\n{s}\n", .{ arguments_json, painted });
+    }
+    try std.testing.expectEqual(@as(usize, 0), failed_cases);
+}
+
 test "full projection shows a fetch's URL, its own or a toolbox run's, without a credential's value" {
     const alloc = std.testing.allocator;
     const url = "https://example.com/p?a&token=tok_test_123&b=1#x&y";
