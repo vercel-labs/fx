@@ -4883,7 +4883,10 @@ test "a bare refusal of a request larger than the last one the model took compac
     };
     const cases = [_]Case{
         .{ .name = "grown past what worked", .recovers = true },
+        .{ .name = "a plain text refusal that gives no reason", .err_body = "Bad Request", .recovers = true },
+        .{ .name = "a refusal with no body", .err_body = "", .recovers = true },
         .{ .name = "a refusal that gives a reason", .err_body = "{\"error\":{\"message\":\"refused for the test\"}}", .recovers = false },
+        .{ .name = "a plain text refusal that gives a reason", .err_body = "Bad Request: invalid tool schema", .recovers = false },
         .{ .name = "nothing known to have worked", .took_smaller_request = false, .recovers = false },
         .{ .name = "known context window", .context_window = 1_000_000, .recovers = false },
     };

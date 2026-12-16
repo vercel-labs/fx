@@ -197,18 +197,25 @@ const no_cause_messages = [_][]const u8{ "", "Bad Request" };
 /// The AI SDK names its error before the provider's message.
 const sdk_error_prefix = "AI_APICallError:";
 
-/// Whether an HTTP error body gives no reason for the refusal: its
-/// `error.message` is missing or says only what the status does. Some
-/// providers refuse a request past their context window this way.
+/// Whether an HTTP error body gives no reason for the refusal: a JSON body
+/// whose `error.message` is missing or says only what the status does, or a
+/// plain text body that says no more. Some providers refuse a request past
+/// their context window this way.
 pub fn namesNoCause(alloc: Allocator, detail: []const u8) bool {
-    var parsed = std.json.parseFromSlice(std.json.Value, alloc, detail, .{}) catch return false;
+    var parsed = std.json.parseFromSlice(std.json.Value, alloc, detail, .{}) catch return saysOnlyTheStatus(detail);
     defer parsed.deinit();
     const root = objectValue(parsed.value) orelse return false;
     const error_object = objectValue(root.get("error") orelse return false) orelse return false;
-    var message = std.mem.trim(u8, stringField(error_object, "message") orelse "", " \t\r\n");
-    if (std.mem.startsWith(u8, message, sdk_error_prefix)) message = std.mem.trim(u8, message[sdk_error_prefix.len..], " \t\r\n");
+    return saysOnlyTheStatus(stringField(error_object, "message") orelse "");
+}
+
+/// Whether `message` says nothing more than HTTP 400 itself, once the AI
+/// SDK's name for its error is off.
+fn saysOnlyTheStatus(message: []const u8) bool {
+    var text = std.mem.trim(u8, message, " \t\r\n");
+    if (std.mem.startsWith(u8, text, sdk_error_prefix)) text = std.mem.trim(u8, text[sdk_error_prefix.len..], " \t\r\n");
     for (no_cause_messages) |bare| {
-        if (std.ascii.eqlIgnoreCase(message, bare)) return true;
+        if (std.ascii.eqlIgnoreCase(text, bare)) return true;
     }
     return false;
 }
@@ -233,8 +240,18 @@ test "namesNoCause reads only a refusal that gives no reason" {
     try std.testing.expect(!namesNoCause(alloc,
         \\{"error":{"message":"Bad Request: invalid tool schema"}}
     ));
-    try std.testing.expect(!namesNoCause(alloc, "Bad Request"));
-    try std.testing.expect(!namesNoCause(alloc, ""));
+    // A provider that answers in plain text, or with no body at all.
+    try std.testing.expect(namesNoCause(alloc, "Bad Request"));
+    try std.testing.expect(namesNoCause(alloc, " bad request\n"));
+    try std.testing.expect(namesNoCause(alloc, "AI_APICallError: Bad Request"));
+    try std.testing.expect(namesNoCause(alloc, ""));
+    try std.testing.expect(!namesNoCause(alloc, "Bad Request: prompt has an unsupported part"));
+    try std.testing.expect(!namesNoCause(alloc, "<html><body>400 Bad Request</body></html>"));
+    // Valid JSON that is no error body names nothing either way.
+    try std.testing.expect(!namesNoCause(alloc, "\"Bad Request\""));
+    try std.testing.expect(!namesNoCause(alloc,
+        \\{"error":"Bad Request"}
+    ));
 }
 
 /// What the AI Gateway says when it sent a GPT-6 request on to a fallback
@@ -493,13 +510,13 @@ fn fuzzNamesNoCause(_: void, smith: *std.testing.Smith) anyerror!void {
     var buffer: [no_cause_buffer_bytes + 1]u8 = undefined;
     const detail = buffer[0..@intCast(smith.slice(buffer[0..no_cause_buffer_bytes]))];
     if (!namesNoCause(alloc, detail)) return;
-    // Only a whole JSON body gives no reason: the same body with bytes after
-    // it, or without its last one, is none.
-    try std.testing.expect(std.json.validate(alloc, detail) catch false);
+    // A body that gives no reason is a whole JSON error body or text with no
+    // more than the status's words, so one more byte after it, or one fewer
+    // at its end, gives a reason or is no body fx reads.
     buffer[detail.len] = 'x';
     try std.testing.expect(!namesNoCause(alloc, buffer[0 .. detail.len + 1]));
     const body = std.mem.trimEnd(u8, detail, " \t\r\n");
-    try std.testing.expect(!namesNoCause(alloc, body[0 .. body.len - 1]));
+    if (body.len > 0) try std.testing.expect(!namesNoCause(alloc, body[0 .. body.len - 1]));
 }
 
 test "a refusal that gives no reason is read or refused on fuzzed Gateway error bodies" {
