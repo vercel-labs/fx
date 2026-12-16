@@ -585,6 +585,7 @@ fn targetFailureText(alloc: Allocator, failure: file_mutation_contract.FileTarge
     return switch (failure) {
         .hooks_trust_file => try alloc.dupe(u8, "the hooks trust file changes only through fx hook trust"),
         .control_dir => try alloc.dupe(u8, "the control dir takes only commands its controller signs; no file tool writes it"),
+        .control_dir_unchecked => try alloc.dupe(u8, "fx cannot check where the control dir is, so no file tool writes until it can; make the folders on its path readable again"),
         else => try fmt_rt.allocPrint(alloc, "file mutation target resolution failed: {s}", .{@tagName(failure)}),
     };
 }
