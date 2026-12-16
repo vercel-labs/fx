@@ -1249,13 +1249,22 @@ test "a path below a symlink to a file whose target passes a symlinked folder be
     try tmp.dir.symLink(io, "../deep/inner", "allowed/sub", .{ .is_directory = true });
     try tmp.dir.symLink(io, "sub/../plain", "allowed/through_sub", .{});
     try tmp.dir.symLink(io, "missing/../sub/../plain", "allowed/missing_then_sub", .{});
+    // The link's target goes on below the file it reaches.
+    try tmp.dir.symLink(io, "sub/../plain/inner", "allowed/through_sub_inner", .{});
     const root = try io_mod.dirRealpathAlloc(arena, tmp.dir, ".");
+    try tmp.dir.symLink(io, try std.Io.Dir.path.join(arena, &.{ root, "allowed/sub/../plain/inner" }), "allowed/absolute_inner", .{});
 
-    for ([_][]const u8{ "allowed/through_sub/AGENTS.md", "allowed/missing_then_sub/AGENTS.md" }) |written| {
-        errdefer std.debug.print("written {s}\n", .{written});
+    const Case = struct { written: []const u8, resolved: []const u8 };
+    for ([_]Case{
+        .{ .written = "allowed/through_sub/AGENTS.md", .resolved = "deep/plain/AGENTS.md" },
+        .{ .written = "allowed/missing_then_sub/AGENTS.md", .resolved = "deep/plain/AGENTS.md" },
+        .{ .written = "allowed/through_sub_inner/sub/AGENTS.md", .resolved = "deep/plain/inner/sub/AGENTS.md" },
+        .{ .written = "allowed/absolute_inner/sub/AGENTS.md", .resolved = "deep/plain/inner/sub/AGENTS.md" },
+    }) |case| {
+        errdefer std.debug.print("written {s}\n", .{case.written});
         try std.testing.expectEqualStrings(
-            try std.Io.Dir.path.join(arena, &.{ root, "deep/plain/AGENTS.md" }),
-            try resolveBelowNonFolder(arena, try std.Io.Dir.path.join(arena, &.{ root, written })),
+            try std.Io.Dir.path.join(arena, &.{ root, case.resolved }),
+            try resolveBelowNonFolder(arena, try std.Io.Dir.path.join(arena, &.{ root, case.written })),
         );
     }
 }
@@ -1275,6 +1284,40 @@ test "a path below a symlink loop fails instead of resolving" {
         error.SymLinkLoop,
         resolveBelowNonFolder(arena, try std.Io.Dir.path.join(arena, &.{ root, "loop_a", "AGENTS.md" })),
     );
+}
+
+test "a path below a chain of links through files resolves up to the hop limit and fails past it" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = io_mod.getIo();
+    var file = try tmp.dir.createFile(io, "plain", .{});
+    file.close(io);
+    const root = try io_mod.dirRealpathAlloc(arena, tmp.dir, ".");
+
+    // Each link leads through the next one and the last through `plain`, so the system
+    // fails on the file, not on the loop limit, and every link costs fx one hop.
+    for ([_]usize{ max_symlink_hops_below_non_folder, max_symlink_hops_below_non_folder + 1 }) |links| {
+        const prefix = try std.fmt.allocPrint(arena, "chain{d}_", .{links});
+        for (0..links) |index| {
+            const next = if (index + 1 == links) "plain/x" else try std.fmt.allocPrint(arena, "{s}{d}/x", .{ prefix, index + 1 });
+            try tmp.dir.symLink(io, next, try std.fmt.allocPrint(arena, "{s}{d}", .{ prefix, index }), .{});
+        }
+        const written = try std.fmt.allocPrint(arena, "{s}/{s}0/AGENTS.md", .{ root, prefix });
+        const resolved = resolveBelowNonFolder(arena, written);
+        if (links > max_symlink_hops_below_non_folder) {
+            try std.testing.expectError(error.SymLinkLoop, resolved);
+            continue;
+        }
+        var expected: std.ArrayList(u8) = .empty;
+        try expected.print(arena, "{s}/plain", .{root});
+        for (0..links) |_| try expected.appendSlice(arena, "/x");
+        try expected.appendSlice(arena, "/AGENTS.md");
+        try std.testing.expectEqualStrings(expected.items, try resolved);
+    }
 }
 
 fn resolveAbsoluteCreateTargetFromNearestExisting(
@@ -2830,10 +2873,12 @@ test "a dangling symlink whose target passes a symlinked folder before .. resolv
         .{ .link = "absolute", .expected = &.{ "ws", "absolute.json" } },
         .{ .link = "through-missing", .expected = &.{ "ws", "deep", "after-missing.json" } },
         .{ .link = "missing-then-link", .expected = &.{ "ws", "after-both.json" } },
+        // A path that goes on below the dangling link goes on from where the link leads.
+        .{ .link = "relative/sub/AGENTS.md", .expected = &.{ "ws", "relative.json", "sub", "AGENTS.md" } },
     };
     for (cases) |case| {
         errdefer std.debug.print("link {s}\n", .{case.link});
-        var expected_parts: [4][]const u8 = undefined;
+        var expected_parts: [5][]const u8 = undefined;
         expected_parts[0] = top;
         for (case.expected, 1..) |part, index| expected_parts[index] = part;
         const expected = try std.Io.Dir.path.join(arena, expected_parts[0 .. case.expected.len + 1]);
