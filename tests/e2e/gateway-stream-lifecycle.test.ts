@@ -13322,7 +13322,7 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
       releaseWorker();
       expect(run.code).toBe(0);
       expect(results.refusal_busy).toBe(
-        '{"ok":false,"result":"The subagent is busy, and instructions can only be set while it is idle. Send the message again without instructions, or wait for its report and then send it with them.","error_code":"child_busy"}',
+        '{"ok":false,"result":"The subagent is busy, and instructions can only be set while it is idle. Send the message again without instructions, or send it with them once it is idle: wait for its report, or call status if its report rule is never.","error_code":"child_busy"}',
       );
       expect(results.refusal_stop).toBe(
         '{"ok":false,"result":"No open subagent is named \\"ghost\\". Open subagents: worker.","error_code":"child_unavailable"}',

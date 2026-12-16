@@ -88,8 +88,8 @@ pub const Refusal = union(enum) {
                 .not_owner => "Only the agent that started the subagents can message, stop, close or list them. You can still send a message to \"parent\".",
                 .unidentified => "fx could not tell which agent made this call, so it was refused. Continue without it.",
             }),
-            .wait_unavailable => try writer.writeAll("wait is not available here. A subagent's report arrives on its own when its work ends, so keep working or end your turn."),
-            .child_busy => try writer.writeAll("The subagent is busy, and instructions can only be set while it is idle. Send the message again without instructions, or wait for its report and then send it with them."),
+            .wait_unavailable => try writer.writeAll("wait is not available here. A subagent's report arrives on its own when its work ends, unless its report rule is never, so keep working or end your turn."),
+            .child_busy => try writer.writeAll("The subagent is busy, and instructions can only be set while it is idle. Send the message again without instructions, or send it with them once it is idle: wait for its report, or call status if its report rule is never."),
             .override_after_create => try writer.writeAll("model, effort and profile are fixed when a subagent is created, so this one keeps its own: send the message again without them. To change them, close it and start a new one, which loses its conversation."),
             .child_closing => try writer.writeAll("The subagent is being closed and takes no message. Once it is gone, a message to its name starts a new one, or use another name."),
             .child_unavailable => |unavailable| switch (unavailable) {
@@ -219,7 +219,7 @@ const subagent_limit = std.fmt.comptimePrint(
     .{child_state.max_children},
 );
 const subagent_queue_full = std.fmt.comptimePrint(
-    "The subagent already has {d} of your messages waiting. Call wait for its report, then send this one again.",
+    "The subagent already has {d} of your messages waiting. Call wait for its report, or status if its report rule is never, then send this one again.",
     .{agent_frame.queue_cap},
 );
 const parent_queue_full = std.fmt.comptimePrint(
@@ -424,7 +424,7 @@ test "a refusal says what to do next for the case it names" {
     const busy: Refusal = .child_busy;
     out.clearRetainingCapacity();
     try busy.sentence(&out.writer);
-    try std.testing.expectEqualStrings("The subagent is busy, and instructions can only be set while it is idle. Send the message again without instructions, or wait for its report and then send it with them.", out.written());
+    try std.testing.expectEqualStrings("The subagent is busy, and instructions can only be set while it is idle. Send the message again without instructions, or send it with them once it is idle: wait for its report, or call status if its report rule is never.", out.written());
 
     out.clearRetainingCapacity();
     try (Refusal{ .host_failure = .subagent_limit }).sentence(&out.writer);
@@ -453,6 +453,22 @@ test "each validation failure and each turned-away message maps to a refusal wit
     try std.testing.expectEqualStrings("child_not_persistent", fromReject(.child_not_persistent).code());
 }
 
+test "FXC-4940: no refusal promises a subagent's report without its rule of never" {
+    const alloc = std.testing.allocator;
+    var problems: std.ArrayList(u8) = .empty;
+    defer problems.deinit(alloc);
+    for (samples) |sample| {
+        const encoded = try sample.body(alloc);
+        defer alloc.free(encoded);
+        const promises = std.mem.find(u8, encoded, "arrives on its own") != null or
+            std.mem.find(u8, encoded, "wait for its report") != null;
+        if (promises and std.mem.find(u8, encoded, "report rule is never") == null) {
+            try problems.print(alloc, "{s}\n", .{encoded});
+        }
+    }
+    try std.testing.expectEqualStrings("", problems.items);
+}
+
 test "a subagent at work and one waiting for an approval get the same refusal for instructions" {
     const alloc = std.testing.allocator;
     var request = try model_contract.validateRequest(alloc, .{ .message = .{
@@ -465,7 +481,7 @@ test "a subagent at work and one waiting for an approval get the same refusal fo
     // "waiting for the user's answer" for a running subagent that has asked
     // (`Runtime.ChildState`). `plan` refuses instructions in both phases, so
     // the sentence says busy, which is true of each, not working.
-    const expected = "{\"ok\":false,\"result\":\"The subagent is busy, and instructions can only be set while it is idle. Send the message again without instructions, or wait for its report and then send it with them.\",\"error_code\":\"child_busy\"}";
+    const expected = "{\"ok\":false,\"result\":\"The subagent is busy, and instructions can only be set while it is idle. Send the message again without instructions, or send it with them once it is idle: wait for its report, or call status if its report rule is never.\",\"error_code\":\"child_busy\"}";
     for ([_]child_state.Phase{ .running, .awaiting_approval }) |phase| {
         const planned = model_contract.plan(request, .{ .kind = .persistent, .phase = phase });
         try std.testing.expectEqual(model_contract.Plan{ .reject = .child_busy }, planned);
