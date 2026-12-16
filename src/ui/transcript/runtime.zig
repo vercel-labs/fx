@@ -197,7 +197,7 @@ const JoinedPageStore = struct {
     }
 
     fn entryAt(self: JoinedPageStore, index: usize) ?TranscriptEntry {
-        if (index < self.trimmed) return null;
+        if (index < self.trimmed or index >= self.len()) return null;
         if (index < self.heldStart()) return self.archived[index - self.trimmed];
         return self.held[index - self.heldStart()];
     }
@@ -223,39 +223,82 @@ const JoinedPageStore = struct {
         return trimmedRowsCost(self.entryAt(index) orelse return 1);
     }
 
+    fn isHeadRowAt(self: JoinedPageStore, index: usize) bool {
+        return self.isCommandOutputAt(index) and !self.isEmptyTrimmedAt(index);
+    }
+
+    /// The trimmed command that holds the entry at `index`: its status row,
+    /// the head rows it kept, and the trimmed rows that stand for the rest
+    /// of its output. Null for an entry of no trimmed command. It starts no
+    /// earlier than the entries in memory.
+    fn trimmedCommandAt(self: JoinedPageStore, index: usize) ?full_transcript_page.SourceRange {
+        var end = index;
+        if (self.isToolStatusAt(end)) end += 1;
+        var head_left: usize = command_output_runtime.compact_output_row_limit;
+        while (head_left > 0 and self.isHeadRowAt(end)) {
+            end += 1;
+            head_left -= 1;
+        }
+        if (!self.isEmptyTrimmedAt(end)) return null;
+        var start = end;
+        while (self.isEmptyTrimmedAt(end)) end += 1;
+        while (start > 0 and self.isEmptyTrimmedAt(start - 1)) start -= 1;
+        head_left = command_output_runtime.compact_output_row_limit;
+        while (head_left > 0 and start > 0 and self.isHeadRowAt(start - 1)) {
+            start -= 1;
+            head_left -= 1;
+        }
+        if (start > 0 and self.isToolStatusAt(start - 1)) start -= 1;
+        if (start > index) return null;
+        return .{ .start = start, .end = end };
+    }
+
+    /// The trimmed command that a page starting or ending at `index` would
+    /// cut in two, or null.
+    fn trimmedCommandAcross(self: JoinedPageStore, index: usize) ?full_transcript_page.SourceRange {
+        const command = self.trimmedCommandAt(index) orelse return null;
+        return if (command.start < index) command else null;
+    }
+
+    fn rangeCost(self: JoinedPageStore, range: full_transcript_page.SourceRange) usize {
+        var total: usize = 0;
+        for (range.start..range.end) |index| total +|= self.cost(index);
+        return total;
+    }
+
+    /// The page's range, which holds each trimmed command whole: a page
+    /// draws a trimmed command's whole output once it holds any of its
+    /// entries, and a page cut inside one would draw it under a made-up
+    /// heading and page up from its first line to its end
+    /// (`transcript_window_runtime_tests.zig` "Ctrl+O pages hold each
+    /// trimmed command whole, whatever its length").
     fn sourceRange(self: JoinedPageStore, request: full_transcript_page.Request) full_transcript_page.SourceRange {
-        const total = self.len();
         var range = full_transcript_page.weightedSourceRange(request, self);
-        if (range.start > self.trimmed and range.start < total and self.isEmptyTrimmedAt(range.start)) {
-            while (range.start > self.trimmed and self.isEmptyTrimmedAt(range.start - 1)) {
-                range.start -= 1;
-            }
-            var head_left: usize = command_output_runtime.compact_output_row_limit;
-            while (range.start > self.trimmed and head_left > 0 and self.isCommandOutputAt(range.start - 1)) {
-                range.start -= 1;
-                head_left -= 1;
-            }
-            if (range.start > self.trimmed and self.isToolStatusAt(range.start - 1)) {
-                range.start -= 1;
-            }
-            // The entries before the command open its page too, while they
-            // fit in half the budget. A page anchored among them takes the
-            // entries before its anchor the same way
-            // (`full_transcript_page.weightedSourceRange`), so both pages
-            // stop at the same trimmed command and paging up shows each
-            // command once.
-            var lead_left: usize = @min(full_transcript_page.max_source_entries / 2, full_transcript_page.max_source_entries -| range.len());
-            while (range.start > self.trimmed) {
-                const lead_cost = self.cost(range.start - 1);
-                if (lead_cost > lead_left) break;
-                lead_left -= lead_cost;
-                range.start -= 1;
-            }
+        if (self.trimmedCommandAcross(range.start)) |command| {
+            range.start = command.start;
+            self.takeLeadEntries(&range);
         }
-        while (range.end < total and self.isEmptyTrimmedAt(range.end)) {
-            range.end += 1;
-        }
+        if (self.trimmedCommandAcross(range.end)) |command| range.end = command.end;
         return range;
+    }
+
+    /// The entries before a page that opens on a trimmed command open it
+    /// too, while they fit in half the budget, and an earlier trimmed
+    /// command only whole. A page anchored among them takes the entries
+    /// before its anchor the same way
+    /// (`full_transcript_page.weightedSourceRange`), so both pages stop at
+    /// the same trimmed command and paging up shows each command once. The
+    /// command itself may cost the whole budget, so it does not count.
+    fn takeLeadEntries(self: JoinedPageStore, range: *full_transcript_page.SourceRange) void {
+        var lead_left: usize = full_transcript_page.max_source_entries / 2;
+        while (range.start > self.trimmed) {
+            const lead = self.trimmedCommandAt(range.start - 1) orelse
+                full_transcript_page.SourceRange{ .start = range.start - 1, .end = range.start };
+            const lead_cost = self.rangeCost(.{ .start = lead.start, .end = range.start });
+            if (lead_cost > lead_left) break;
+            lead_left -= lead_cost;
+            range.start = lead.start;
+        }
     }
 };
 
@@ -3778,7 +3821,7 @@ test "nonzero command remains Ran in the current compact projection" {
     try std.testing.expect(std.mem.find(u8, source.bytes, "Failed") == null);
 }
 
-test "a command process entry clears the shown assistant tail when it commits" {
+test "a command process entry preserves the shown assistant tail when it commits" {
     const alloc = std.testing.allocator;
     var runtime = TranscriptRuntime{ .layout = .{
         .rows = 24,
@@ -3808,7 +3851,7 @@ test "a command process entry clears the shown assistant tail when it commits" {
         .outcome = .{ .kind = .completed, .summary = "Ran false" },
         .result_memory = .{ .command_process_presentation = .{ .exit_code = 7 } },
     } });
-    try std.testing.expectEqual(@as(usize, 0), runtime.assistant_tail.items.len);
+    try std.testing.expectEqual(@as(usize, 1), runtime.assistant_tail.items.len);
 }
 
 test "terminal lifecycle records distinguish captured exec from durable actions" {
@@ -6118,9 +6161,10 @@ pub const TranscriptNotebook = struct {
     folded_command_blocks: std.ArrayList(FoldedCommandBlock) = .empty,
     command_output_blocks: std.ArrayList(CommandOutputBlock) = .empty,
     /// What the last sync of every command block rendered for, or null
-    /// when a write left blocks whose entries do not show what they render,
-    /// as a resumed history's detached finishes do until its finish step
-    /// syncs them. When it differs from now, the next sync syncs every block
+    /// when a change left blocks not marked stale whose entries do not show
+    /// what they render, as a resumed history's detached finishes do until
+    /// its finish step syncs them. When it differs from now, the next sync
+    /// syncs every block; otherwise only the stale ones
     /// (`command_output_runtime.syncCommandOutputBlockEntriesAt`).
     command_entries_sync_key: ?u64 = null,
     full_transcript_content_revision: u64 = 0,
@@ -6209,7 +6253,7 @@ const transcript_slot_fields = [_][:0]const u8{
     "frozen_prefix",
     "frozen_prefix_source",
     "derived_source",
-    "tail_kept_up_to",
+    "shadow_reply_follows",
     "transcript_window",
     "transcript_archive_available",
     "transcript_archive_damaged",
@@ -6502,7 +6546,9 @@ pub const TranscriptRuntime = struct {
     /// so this lasts until the transcript is cleared, not only while Ctrl+O
     /// is open: reopening it can reuse a page without reading the log.
     transcript_archive_damaged: bool = false,
-    /// Which entry of the requested cycle Ctrl+O lands on once it loads.
+    /// How Ctrl+O lands once the requested cycle loads: on its first or last
+    /// entry, or, with `transcript_archive_land_index`, on that entry's start
+    /// or end.
     transcript_archive_boundary: ?ArchiveLanding = null,
     /// The page store index Ctrl+O lands on once the whole cycle loads, for
     /// a move into the part a trimmed cycle let go.
@@ -6524,12 +6570,9 @@ pub const TranscriptRuntime = struct {
     /// Set on the mutation shadows cloned from a runtime: they read the
     /// runtime's projection memo and never change it.
     derived_source: ?*derived.Derived = null,
-    /// Set on the mutation shadows cloned from a runtime that shows its
-    /// assistant tail: how many entries the runtime held. A shadow carries
-    /// no tail, but its commit keeps the runtime's while it appends no
-    /// entry, so it projects the reply after its entries until then
-    /// (`store.zig` `replyFollows`).
-    tail_kept_up_to: ?usize = null,
+    /// A mutation shadow projects its source's reply without owning the tail.
+    /// Late output keeps the reply; a handoff or turn boundary clears it.
+    shadow_reply_follows: bool = false,
     /// The transcript window, when it decides what the transcript holds
     /// (`transcript_window_shell.zig`). Mutation shadows never carry it.
     transcript_window: ?transcript_window_shell.Shell = null,
@@ -8162,7 +8205,13 @@ pub const TranscriptRuntime = struct {
                     const same_entry = command_output_runtime.commandBlockOwnsDetailOutput(block, detail.*);
                     const same_lifecycle = command_output_runtime.sameLifecycleId(block.lifecycle_id, id);
                     if (same_entry or same_lifecycle) {
+                        // A trim that fails leaves its block marked stale, so
+                        // the next sync renders it. Tests stop at a block the
+                        // trim's sync found out of sync.
                         _ = command_output_runtime.trimFinishedCommandOutputBlock(self, alloc, block_index) catch |err| {
+                            if (@import("builtin").is_test and @as(anyerror, err) == error.TestOtherBlockOutOfSync) {
+                                std.debug.panic("trim of command block {d} found another block out of sync", .{block_index});
+                            }
                             debug_trace.logf("command_output", "trim skipped err={s}", .{@errorName(err)});
                         };
                         break;
@@ -8178,11 +8227,11 @@ pub const TranscriptRuntime = struct {
         finished: types.TurnFinished,
         preserve_normal_buffer_anchor: bool,
     ) !?types.ToolActivityKind {
+        if (finished.turn_id == 0) return error.InvalidTurnId;
+        if (!self.notebook.lifecycle_state.shouldApplyTurnFinished(finished.turn_id)) return null;
         if (finished.outcome == .interrupted or self.staged_assistant_tails.items.len == 0) {
             self.clearAssistantTail(alloc);
         }
-        if (finished.turn_id == 0) return error.InvalidTurnId;
-        if (!self.notebook.lifecycle_state.shouldApplyTurnFinished(finished.turn_id)) return null;
 
         const unsettled = try self.notebook.lifecycle_state.collectFallbackRecords(
             alloc,
@@ -8540,7 +8589,8 @@ pub const TranscriptRuntime = struct {
             null,
             self.latestCommandOutputEntryId(),
         );
-        if (try command_output_runtime.syncCommandOutputBlockEntries(self, alloc)) {
+        const block_index = self.latestCommandOutputBlockIndex() orelse return;
+        if (try command_output_runtime.syncCommandOutputBlockEntriesAt(self, alloc, block_index)) {
             try self.rebuildTranscriptCacheAfterStructuredRewrite(
                 alloc,
                 "historical command process presentation",
@@ -9086,12 +9136,17 @@ pub const TranscriptRuntime = struct {
         pending: *PendingToolDetailTerminal,
     ) void {
         if (pending.command_process_entry) |*entry| {
-            self.commitCommandProcessPresentationEntry(alloc, entry);
+            self.commitCommandProcessPresentationEntry(entry);
             pending.command_process_entry = null;
         }
         const detail = self.toolDetailPtr(entry_id).?;
         const detail_before = toolDetailContent(detail);
         defer self.noteToolDetailChange(detail, detail_before);
+        const presentation_changes = !std.meta.eql(detail.command_process_presentation, pending.command_process_presentation) or
+            (activity_kind == .command and detail.command_output_entry_id != pending.command_output_entry_id);
+        // The blocks that show the presentation before the change and after it.
+        if (presentation_changes) command_output_runtime.noteDetailPresentationChange(self, detail.*);
+        defer if (presentation_changes) command_output_runtime.noteDetailPresentationChange(self, detail.*);
         detail.activity_kind = activity_kind;
         detail.outcome = outcome;
         // A call that ran had its whole arguments: one that completed, or
@@ -9202,12 +9257,10 @@ pub const TranscriptRuntime = struct {
 
     fn commitCommandProcessPresentationEntry(
         self: *TranscriptRuntime,
-        alloc: Allocator,
         pending: *PendingCommandProcessEntry,
     ) void {
         std.debug.assert(self.notebook.next_entry_id == pending.entry_id);
         self.notebook.next_entry_id +%= 1;
-        self.clearAssistantTail(alloc);
         replaceable_line.end(&self.notebook);
         const entry: TranscriptEntry = .{ .raw_bytes = .{
             .id = pending.entry_id,
@@ -9220,14 +9273,22 @@ pub const TranscriptRuntime = struct {
         pending.bytes = null;
         self.notebook.command_output_blocks.appendAssumeCapacity(pending.block.?);
         pending.block = null;
+        // Its entry is empty until a sync renders its process row.
+        command_output_runtime.noteBlockEntriesStale(self, self.notebook.command_output_blocks.items.len - 1);
         self.markTranscriptContentDirtyFrom(pending.entry_id);
     }
 
     fn latestCommandOutputEntryId(self: *const TranscriptRuntime) ?u32 {
+        const index = self.latestCommandOutputBlockIndex() orelse return null;
+        return command_output_runtime.commandBlockEntryId(self.notebook.command_output_blocks.items[index]);
+    }
+
+    /// The last command output block with an entry.
+    fn latestCommandOutputBlockIndex(self: *const TranscriptRuntime) ?usize {
         var index = self.notebook.command_output_blocks.items.len;
         while (index > 0) {
             index -= 1;
-            if (command_output_runtime.commandBlockEntryId(self.notebook.command_output_blocks.items[index])) |entry_id| return entry_id;
+            if (command_output_runtime.commandBlockEntryId(self.notebook.command_output_blocks.items[index]) != null) return index;
         }
         return null;
     }
@@ -9769,13 +9830,19 @@ pub const TranscriptRuntime = struct {
         const entries = self.notebook.entries.items;
         var added: usize = 0;
         while (added < entries.len and entries[entries.len - 1 - added].id() >= first) added += 1;
-        // Everything the attempt produced is still unshown text.
-        if (added == 0) return true;
+        // Everything the attempt produced is still unshown or live tail text.
+        if (added == 0) {
+            self.discardStagedAssistantTail();
+            self.clearAssistantTail(alloc);
+            return true;
+        }
         if (added > 1 or entries[entries.len - 1] != .assistant_turn) return false;
         const tail_id = entries[entries.len - 1].id();
         if (try self.entryReachedHistory(alloc, tail_id)) return false;
 
         try self.assertCanMutateTranscript();
+        self.discardStagedAssistantTail();
+        self.clearAssistantTail(alloc);
         derived.noteMoved(&self.notebook, self.notebook.entries.items.len - 1);
         var removed = self.notebook.entries.orderedRemove(self.notebook.entries.items.len - 1);
         removed.deinit(alloc);
@@ -10137,7 +10204,7 @@ pub const TranscriptRuntime = struct {
             // Ctrl+O lands on that entry, whose index the load keeps.
             const back = self.pageStoreArchiveBack(anchor) orelse return;
             self.transcript_archive_request = back;
-            self.transcript_archive_boundary = null;
+            self.transcript_archive_boundary = land;
             self.transcript_archive_land_index = land_index;
             debug_trace.logf("full_transcript_cache", "archive_requested back={d} land_index={d} reason=trimmed", .{ back, land_index });
             return;
@@ -10193,6 +10260,7 @@ pub const TranscriptRuntime = struct {
             return;
         }
         if (self.transcript_archive_land_index) |land_index| {
+            const land = self.transcript_archive_boundary orelse .first;
             self.transcript_archive_land_index = null;
             self.transcript_archive_boundary = null;
             const anchor = self.full_transcript_page_anchor;
@@ -10208,7 +10276,7 @@ pub const TranscriptRuntime = struct {
                 .archive => |archive| .{ .archive = .{ .back = archive.back, .entry_index = index } },
             };
             const entry_id = self.pageStoreEntryId(anchor, index) orelse return;
-            self.full_transcript = self.full_transcript.select_page_boundary(entry_id);
+            self.landOnPageEntry(entry_id, land);
             return;
         }
         const land = self.transcript_archive_boundary orelse return;
@@ -13189,12 +13257,12 @@ pub const TranscriptRuntime = struct {
         save: ?*?FlowBoundary,
     ) !u16 {
         const cell = prepared.frame_proof orelse
-            return self.measureScreenProofRun(alloc, prepared, flow, total_visual_rows, first_row, area_top, max_rows, kept, save);
+            return self.measureScreenProofRun(alloc, prepared, flow, total_visual_rows, first_row, area_top, max_rows, kept, save, self.frame_checkpoint);
         if (!cell.measured) try self.measureFrameProof(prepared, cell);
         const measured = cell.proof orelse
-            return self.measureScreenProofRun(alloc, prepared, flow, total_visual_rows, first_row, area_top, max_rows, kept, save);
+            return self.measureScreenProofRun(alloc, prepared, flow, total_visual_rows, first_row, area_top, max_rows, kept, save, self.frame_checkpoint);
         const kept_run = measured.runFor(flow, first_row, area_top, max_rows, self.layout.cols) orelse
-            return self.measureScreenProofRun(alloc, prepared, flow, total_visual_rows, first_row, area_top, max_rows, kept, save);
+            return self.measureScreenProofRun(alloc, prepared, flow, total_visual_rows, first_row, area_top, max_rows, kept, save, self.frame_checkpoint);
         const plant_wrong = @import("builtin").is_test and self.test_plant_kept == .wrong_proof;
         const run = if (plant_wrong) (if (kept_run > 0) kept_run - 1 else 1) else kept_run;
         if (save) |slot| if (measured.state) |state| {
@@ -13206,10 +13274,11 @@ pub const TranscriptRuntime = struct {
             // The proof kept for the frame is the one the shadow gives now:
             // nothing wrote to the screen since it was measured. Test builds
             // only, as `source_preparation.prefix_oracle`: the check measures
-            // again on every read.
+            // again on every read. It checks the screen alone, so a key that
+            // waits does not stop it as it stops the frame's own feed.
             var again_state: ?FlowBoundary = null;
             defer if (again_state) |*state| state.deinit(alloc);
-            const again = try self.measureScreenProofRun(alloc, prepared, flow, total_visual_rows, first_row, area_top, max_rows, kept, &again_state);
+            const again = try self.measureScreenProofRun(alloc, prepared, flow, total_visual_rows, first_row, area_top, max_rows, kept, &again_state, null);
             if (again != run) return error.FrameProofKeptStale;
             if (save) |slot| if (again_state) |state| {
                 const kept_state = slot.* orelse return error.FrameProofKeptStale;
@@ -13223,7 +13292,8 @@ pub const TranscriptRuntime = struct {
         return run;
     }
 
-    /// `screenProofRun`, measured from the shadow.
+    /// `screenProofRun`, measured from the shadow. The feed stops when
+    /// `checkpoint` finds a key waiting (`screenProofWire`).
     fn measureScreenProofRun(
         self: *const TranscriptRuntime,
         alloc: Allocator,
@@ -13235,9 +13305,10 @@ pub const TranscriptRuntime = struct {
         max_rows: u16,
         kept: ?ProofKeptStates,
         save: ?*?FlowBoundary,
+        checkpoint: ?*build_checkpoint.BuildCheckpoint,
     ) !u16 {
         const shadow = self.shadow_vt orelse return 0;
-        var proof_wire = (try self.screenProofWire(alloc, prepared, flow, total_visual_rows, first_row, area_top, max_rows, kept, save)) orelse return 0;
+        var proof_wire = (try self.screenProofWire(alloc, prepared, flow, total_visual_rows, first_row, area_top, max_rows, kept, save, checkpoint)) orelse return 0;
         defer proof_wire.deinit(alloc);
         return screen_proof.run(alloc, shadow, proof_wire.expected(self.frame_presentation), area_top, self.render_requests.shadowStaleFrom());
     }
@@ -13284,7 +13355,7 @@ pub const TranscriptRuntime = struct {
         }
         var state: ?FlowBoundary = null;
         defer if (state) |*value| value.deinit(alloc);
-        const run = try self.measureScreenProofRun(alloc, prepared, flow, total, first, committed.top, max_rows, kept, &state);
+        const run = try self.measureScreenProofRun(alloc, prepared, flow, total, first, committed.top, max_rows, kept, &state, self.frame_checkpoint);
         cell.proof = .{
             .flow = flow,
             .first_row = first,
@@ -13306,7 +13377,8 @@ pub const TranscriptRuntime = struct {
     /// The bytes an append writes for the flow's visual rows from
     /// `first_row`, at most `max_rows` and down to the screen's last row:
     /// what the screen shows there if the proof holds (`screenProofRun`).
-    /// Null when the shadow cannot be read at this frame's size.
+    /// Null when the shadow cannot be read at this frame's size, or when
+    /// `checkpoint` finds a key waiting during the feed.
     fn screenProofWire(
         self: *const TranscriptRuntime,
         alloc: Allocator,
@@ -13318,6 +13390,7 @@ pub const TranscriptRuntime = struct {
         max_rows: u16,
         kept: ?ProofKeptStates,
         save: ?*?FlowBoundary,
+        checkpoint: ?*build_checkpoint.BuildCheckpoint,
     ) !?ScreenProofWire {
         const shadow = self.shadow_vt orelse return null;
         const cols = self.layout.cols;
@@ -13347,7 +13420,7 @@ pub const TranscriptRuntime = struct {
         else
             proof_feed_bytes;
         if (feed_bytes > feed_budget) return null;
-        var at_start = transcript_painter.controlBoundaryAtInterruptible(alloc, flow, cols, start, cached, self.frame_checkpoint) catch |err| switch (err) {
+        var at_start = transcript_painter.controlBoundaryAtInterruptible(alloc, flow, cols, start, cached, checkpoint) catch |err| switch (err) {
             error.InputPending => return null,
             else => |other| return other,
         };
@@ -13416,7 +13489,7 @@ pub const TranscriptRuntime = struct {
         var metrics: Metrics = .{};
         var prepared = try self.prepareTranscriptSurfacePaintFromSourceForArea(alloc, &metrics, source, area);
         defer prepared.deinit(alloc);
-        var proof_wire = (try self.screenProofWire(alloc, &prepared, prepared.bytes, prepared.sourceTotalVisualRows(), receipt.accepted_visual_offset, area.top, std.math.maxInt(u16), null, null)) orelse return null;
+        var proof_wire = (try self.screenProofWire(alloc, &prepared, prepared.bytes, prepared.sourceTotalVisualRows(), receipt.accepted_visual_offset, area.top, std.math.maxInt(u16), null, null, self.frame_checkpoint)) orelse return null;
         defer proof_wire.deinit(alloc);
         return try screen_proof.expectedGrid(alloc, self.layout.cols, proof_wire.expected(self.frame_presentation));
     }
@@ -13493,7 +13566,7 @@ pub const TranscriptRuntime = struct {
         const cursor_row_kept = screen.cursor_col > lastCharacterCol(screen, screen.cursor_row);
         const rows_to_cursor = (screen.cursor_row + @intFromBool(cursor_row_kept)) -| start.screen_row;
         if (rows_to_cursor == 0) return @min(start.flow_row, view.written);
-        var wire = (try self.screenProofWire(alloc, prepared, prepared.bytes, prepared.sourceTotalVisualRows(), start.flow_row, start.screen_row, rows_to_cursor, null, null)) orelse
+        var wire = (try self.screenProofWire(alloc, prepared, prepared.bytes, prepared.sourceTotalVisualRows(), start.flow_row, start.screen_row, rows_to_cursor, null, null, self.frame_checkpoint)) orelse
             return @min(start.flow_row, view.written);
         defer wire.deinit(alloc);
         const run = try screen_proof.run(alloc, screen, wire.expected(self.frame_presentation), start.screen_row, stale_from);
@@ -16156,7 +16229,7 @@ pub const TranscriptRuntime = struct {
             const held = self.archiveFor(request.anchor.archive.back) orelse return error.TranscriptArchiveNotLoaded;
             const cycle = JoinedPageStore{ .archived = &.{}, .held = held.runtime.notebook.entries.items };
             const range = cycle.sourceRange(request);
-            var source = try self.snapshotArchivedRange(held, request, range);
+            var source = try self.snapshotArchivedRange(held, request, range, capability);
             source.range = range;
             return source;
         }
@@ -16172,7 +16245,7 @@ pub const TranscriptRuntime = struct {
         // (`archiveEntryIdBase`).
         const archived_end = @min(range.end, held_start);
         var source = if (range.start < archived_end)
-            try self.snapshotArchivedRange(self.archiveFor(1).?, request, .{ .start = range.start - store.trimmed, .end = archived_end - store.trimmed })
+            try self.snapshotArchivedRange(self.archiveFor(1).?, request, .{ .start = range.start - store.trimmed, .end = archived_end - store.trimmed }, capability)
         else
             try self.snapshotEntryRange(request, .{ .start = 0, .end = 0 }, null, null);
         errdefer source.deinit(alloc);
@@ -16188,16 +16261,19 @@ pub const TranscriptRuntime = struct {
         return source;
     }
 
-    /// A page of an older cycle, shown with this runtime's Ctrl+O state.
+    /// A page of an older cycle, shown with this runtime's Ctrl+O state. The
+    /// cycle's command replays are in the same session, so the page reads
+    /// them through `capability`.
     fn snapshotArchivedRange(
         self: *const TranscriptRuntime,
         archive: *const TranscriptArchive,
         request: full_transcript_page.Request,
         range: full_transcript_page.SourceRange,
+        capability: ?*session_child_store.SessionChildCapability,
     ) !full_transcript_worker.Source {
         archive.runtime.layout = self.layout;
         archive.runtime.command_output_render = self.command_output_render;
-        var source = try archive.runtime.snapshotEntryRange(request, range, null, null);
+        var source = try archive.runtime.snapshotEntryRange(request, range, capability, null);
         source.presentation = self.presentationForRebuiltPage();
         source.visible_rows = @intCast(@min(self.fullTranscriptPageRows(), std.math.maxInt(u16)));
         return source;
@@ -19754,6 +19830,86 @@ fn recoveringAppendBaseForShownWith(
     return base;
 }
 
+test "a key that waits between two reads of a frame's kept proof leaves the test-build check to the screen" {
+    // Test builds measure the kept proof again on each read, to check that
+    // nothing wrote to the screen since. A key that waits stops the frame's
+    // own feed, but not that check: stopped, it proved nothing and called the
+    // kept proof stale.
+    const alloc = std.testing.allocator;
+    const committed_flow = recovering_rows_1_to_4 ++ recovering_rows_5_to_8 ++ "\n";
+    const area: render_engine.frame_layout.FrameRect = .{ .top = 1, .bottom = 4 };
+    var runtime = TranscriptRuntime{
+        .layout = .{ .rows = 8, .cols = 40, .content_bottom = 4, .divider_top_row = 5, .input_row = 6, .divider_bottom_row = 7, .hint_row = 8 },
+        .owned_top_row = 1,
+        .committed_frame_layout = .{
+            .layout_id = 17,
+            .owned_top = 1,
+            .owned_band = .{ .top = 1, .bottom = 8 },
+            .body_area = area,
+            .transcript_area = area,
+            .footer_area = .{ .top = 5, .bottom = 8 },
+            .solved_frame_height = 8,
+            .terminal_rows = 8,
+            .terminal_cols = 40,
+        },
+    };
+    defer runtime.deinit(alloc);
+    try paintFlowIntoShadowForTest(&runtime, recovering_rows_5_to_8, area);
+    runtime.transcript_commit_state = .{ .recovering = .{
+        .accepted_visual_offset = 4,
+        .accepted_history_visual_offset = 4,
+        .attempt_total_visual_rows = 8,
+        .materialized_visual_offset = 4,
+        .materialized_visual_rows = 4,
+        .materialized_flow_len = committed_flow.len,
+        .remaining_resize_reflow_rows = 0,
+        .remaining_semantic_rows = 0,
+        .remaining_semantic_progress_rows = 0,
+        .dropped_semantic_rows = 0,
+        .remaining_unplanned_scroll_rows = 0,
+        .attempt_cols = 40,
+        .projection_rebase_pending = false,
+        .tracks_semantic_progress = true,
+        .flow = try alloc.dupe(u8, committed_flow),
+        .normal_buffer_recovery_pending = false,
+        .history_catchup_pending = false,
+        .history_behind_live_view = false,
+    } };
+
+    var source = try runtime.prepareFullTranscriptViewportSource(alloc, try alloc.dupe(u8, committed_flow));
+    defer source.deinit(alloc);
+    var metrics: Metrics = .{};
+    var prepared = try runtime.prepareTranscriptSurfacePaintFromSourceForArea(alloc, &metrics, &source, area);
+    defer prepared.deinit(alloc);
+    prepared.frame_proof = try transcript_painter.FrameProofCell.create(alloc);
+
+    var first_save: ?FlowBoundary = null;
+    defer if (first_save) |*boundary| boundary.deinit(alloc);
+    const first = try runtime.frameProof(alloc, &prepared, source.bytes, area, &first_save);
+    try std.testing.expect(first.run > 0);
+
+    const WaitingKey = struct {
+        polls: usize = 0,
+
+        fn pending(context: *anyopaque) bool {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            self.polls += 1;
+            return true;
+        }
+    };
+    var key: WaitingKey = .{};
+    var checkpoint = build_checkpoint.BuildCheckpoint.init(&key, WaitingKey.pending);
+    // The frame did almost a quota of work before, so the next fed byte polls.
+    try build_checkpoint.consume(&checkpoint, build_checkpoint.work_quota - 1);
+    runtime.frame_checkpoint = &checkpoint;
+
+    var second_save: ?FlowBoundary = null;
+    defer if (second_save) |*boundary| boundary.deinit(alloc);
+    const second = try runtime.frameProof(alloc, &prepared, source.bytes, area, &second_save);
+    try std.testing.expectEqual(first.run, second.run);
+    try std.testing.expectEqual(@as(usize, 0), key.polls);
+}
+
 const recovering_rows_1_to_4 =
     "recover-row-01\nrecover-row-02\nrecover-row-03\nrecover-row-04\n";
 /// Row 8 is bold, so a row compare sees its style.
@@ -20187,21 +20343,166 @@ test "staged assistant tail is freed when a newer tail replaces it and when the 
     runtime.deinit(alloc);
 }
 
-test "a non-assistant append and a finished turn each clear the assistant tail" {
+// Ownership rule for `assistant_tail`: only the active reply's own handoff
+// (`streamAssistantChunk`, assistant blocks, `freezeAssistantTail`, explicit
+// empty tail) and deliberate turn/transcript ends (`turn_summary`,
+// `turn_cancellation`, user prompt, active `turn_finished`, `clearTranscript`,
+// `discardAssistantAttempt`) clear the shown tail. Unrelated direct appends,
+// atomic command output swaps, notices, tool status updates, and stale
+// `turn_finished` events preserve the live reply.
+test "unrelated appends and status updates preserve the assistant tail while own handoff and turn ends clear it" {
     const alloc = std.testing.allocator;
-    var runtime: TranscriptRuntime = .{};
+    var runtime = TranscriptRuntime{ .layout = .{
+        .rows = 24,
+        .cols = 80,
+        .content_bottom = 20,
+        .divider_top_row = 21,
+        .input_row = 22,
+        .divider_bottom_row = 23,
+        .hint_row = 24,
+    } };
     defer runtime.deinit(alloc);
+    var metrics = Metrics{};
     var events = [_]assistant_presentation.Event{.{ .text = @constCast("streaming") }};
+
+    // Finalize turn 1 first so a stale turn_finished(1) can be tested during turn 2.
+    _ = try runtime.applyTurnFinishedLifecycle(alloc, .{ .turn_id = 1, .outcome = .completed }, false);
+
+    const cmd_id = types.ToolLifecycleId{ .turn_id = 2, .call_id = "bg-cmd" };
+    _ = try runtime.applyToolLifecycle(alloc, .{ .authoritative_started = .{
+        .id = cmd_id,
+        .reconciles_provisional_call_id = null,
+        .tool_name = "shell",
+        .activity_kind = .command,
+        .arguments_json = "{\"action\":\"run\",\"command\":\"sh bg.sh\"}",
+    } });
 
     transcript_store.setAssistantTail(&runtime, alloc, try transcript_store.tailEntriesFromEvents(alloc, &events));
     try std.testing.expectEqual(@as(usize, 1), runtime.assistant_tail.items.len);
-    _ = try transcript_store.appendRawTranscriptEntry(&runtime, alloc, "tool status");
+
+    // Direct raw append, atomic pinned status, status update, command output,
+    // command summary flush, notices, and stale turn_finished all preserve the tail.
+    _ = try transcript_store.appendRawTranscriptEntry(&runtime, alloc, "tool status\n");
+    try std.testing.expectEqual(@as(usize, 1), runtime.assistant_tail.items.len);
+
+    const pinned_id = try transcript_store.appendPinnedToolStatusAtomic(&runtime, alloc, "● Running helper\n");
+    try std.testing.expectEqual(@as(usize, 1), runtime.assistant_tail.items.len);
+    try std.testing.expect(try transcript_store.replacePinnedToolStatusAtomic(&runtime, alloc, pinned_id, "● Ran helper\n"));
+    try std.testing.expectEqual(@as(usize, 1), runtime.assistant_tail.items.len);
+
+    try runtime.writeCommandOutputChunkForLifecycle(alloc, &metrics, .{}, cmd_id, .stdout, "late-1\nlate-2\nlate-3\n", true);
+    try std.testing.expectEqual(@as(usize, 1), runtime.assistant_tail.items.len);
+    try runtime.flushCommandOutputSummaryForLifecycle(alloc, &metrics, .{}, cmd_id, true);
+    try std.testing.expectEqual(@as(usize, 1), runtime.assistant_tail.items.len);
+
+    _ = try runtime.appendSemanticNotice(alloc, .{ .topic = "info", .tone = .neutral, .body = "background note" });
+    try std.testing.expectEqual(@as(usize, 1), runtime.assistant_tail.items.len);
+    try transcript_store.writeNotice(&runtime, alloc, &metrics, .{ .topic = "call", .tone = .neutral, .body = "full-only", .visibility = .full_only }, true);
+    try std.testing.expectEqual(@as(usize, 1), runtime.assistant_tail.items.len);
+
+    _ = try runtime.applyTurnFinishedLifecycle(alloc, .{ .turn_id = 1, .outcome = .interrupted }, false);
+    try std.testing.expectEqual(@as(usize, 1), runtime.assistant_tail.items.len);
+
+    // Live reply's own handoff clears the tail atomically.
+    _ = try runtime.streamAssistantChunk(alloc, &metrics, "committed reply\n");
+    try std.testing.expectEqual(@as(usize, 0), runtime.assistant_tail.items.len);
+
+    // Turn summary and turn cancellation clear the tail.
+    transcript_store.setAssistantTail(&runtime, alloc, try transcript_store.tailEntriesFromEvents(alloc, &events));
+    _ = try transcript_store.writeRecordedTranscriptClassifiedAtomic(&runtime, alloc, &metrics, "  1s\n", .turn_summary);
     try std.testing.expectEqual(@as(usize, 0), runtime.assistant_tail.items.len);
 
     transcript_store.setAssistantTail(&runtime, alloc, try transcript_store.tailEntriesFromEvents(alloc, &events));
-    // The tail is cleared before the turn's own checks, so their failure does not matter here.
-    _ = runtime.applyTurnFinishedLifecycle(alloc, .{ .turn_id = 7, .outcome = .interrupted }, false) catch {};
+    _ = try transcript_store.writeRecordedTranscriptClassifiedAtomic(&runtime, alloc, &metrics, "Cancelled\n", .turn_cancellation);
     try std.testing.expectEqual(@as(usize, 0), runtime.assistant_tail.items.len);
+
+    // An active turn's finished lifecycle clears the tail.
+    transcript_store.setAssistantTail(&runtime, alloc, try transcript_store.tailEntriesFromEvents(alloc, &events));
+    _ = try runtime.applyTurnFinishedLifecycle(alloc, .{ .turn_id = 7, .outcome = .interrupted }, false);
+    try std.testing.expectEqual(@as(usize, 0), runtime.assistant_tail.items.len);
+}
+
+test "grouped tool updates preserve a shown assistant tail and keep the group closed through handoff" {
+    const alloc = std.testing.allocator;
+    var runtime = TranscriptRuntime{ .layout = .{
+        .rows = 24,
+        .cols = 80,
+        .content_bottom = 20,
+        .divider_top_row = 21,
+        .input_row = 22,
+        .divider_bottom_row = 23,
+        .hint_row = 24,
+    } };
+    defer runtime.deinit(alloc);
+    var metrics = Metrics{};
+
+    const group_id = types.ToolPresentationGroupId{ .turn_id = 1, .anchor_step_id = 1 };
+    const read_id = types.ToolLifecycleId{ .turn_id = 1, .call_id = "grouped-read" };
+    const cmd_id = types.ToolLifecycleId{ .turn_id = 1, .call_id = "grouped-cmd" };
+    _ = try runtime.applyToolLifecycle(alloc, .{ .authoritative_started = .{
+        .id = read_id,
+        .presentation_group_id = group_id,
+        .reconciles_provisional_call_id = null,
+        .tool_name = "read_file",
+        .activity_kind = .read,
+        .arguments_json = "{\"path\":\"README.md\"}",
+    } });
+    _ = try runtime.applyToolLifecycle(alloc, .{ .terminal = .{
+        .id = read_id,
+        .outcome = .{ .kind = .completed, .summary = "Read README.md" },
+    } });
+    _ = try runtime.applyToolLifecycle(alloc, .{ .authoritative_started = .{
+        .id = cmd_id,
+        .presentation_group_id = group_id,
+        .reconciles_provisional_call_id = null,
+        .tool_name = "shell",
+        .activity_kind = .command,
+        .arguments_json = "{\"action\":\"run\",\"command\":\"sh bg.sh\"}",
+    } });
+
+    // Before a reply follows, the grouped call stays open.
+    {
+        var open_source = try runtime.prepareTranscriptSource(alloc, null);
+        defer open_source.deinit(alloc);
+        try std.testing.expect(std.mem.find(u8, open_source.bytes, "✓") == null);
+    }
+
+    // Showing the live reply closes the preceding group via noteTailShownChange.
+    var events = [_]assistant_presentation.Event{.{ .text = @constCast("LIVE_GROUP_REPLY") }};
+    transcript_store.setAssistantTail(&runtime, alloc, try transcript_store.tailEntriesFromEvents(alloc, &events));
+    {
+        var live_source = try runtime.prepareTranscriptSource(alloc, null);
+        defer live_source.deinit(alloc);
+        try std.testing.expect(std.mem.find(u8, live_source.bytes, "LIVE_GROUP_REPLY") != null);
+    }
+
+    // Unrelated output and terminal completion for the grouped command keep
+    // the live reply visible and mark the closed group complete.
+    try runtime.writeCommandOutputChunkForLifecycle(alloc, &metrics, .{}, cmd_id, .stdout, "late-1\nlate-2\nlate-3\n", true);
+    try std.testing.expectEqual(@as(usize, 1), runtime.assistant_tail.items.len);
+    _ = try runtime.applyToolLifecycle(alloc, .{ .terminal = .{
+        .id = cmd_id,
+        .outcome = .{ .kind = .completed, .summary = "Ran sh bg.sh" },
+        .result_memory = .{ .command_process_presentation = .{ .exit_code = 0 } },
+    } });
+    try std.testing.expectEqual(@as(usize, 1), runtime.assistant_tail.items.len);
+    {
+        var updated_source = try runtime.prepareTranscriptSource(alloc, null);
+        defer updated_source.deinit(alloc);
+        try std.testing.expect(std.mem.find(u8, updated_source.bytes, "LIVE_GROUP_REPLY") != null);
+        try std.testing.expect(std.mem.find(u8, updated_source.bytes, "✓") != null);
+    }
+
+    // Final handoff replaces the live tail with committed rows and keeps the closed group.
+    _ = try runtime.streamAssistantChunk(alloc, &metrics, "LIVE_GROUP_REPLY final.\n");
+    try std.testing.expectEqual(@as(usize, 0), runtime.assistant_tail.items.len);
+    {
+        var final_source = try runtime.prepareTranscriptSource(alloc, null);
+        defer final_source.deinit(alloc);
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, final_source.bytes, "LIVE_GROUP_REPLY"));
+        try std.testing.expect(std.mem.find(u8, final_source.bytes, "LIVE_GROUP_REPLY final.") != null);
+        try std.testing.expect(std.mem.find(u8, final_source.bytes, "✓") != null);
+    }
 }
 
 test "turn_finished keeps shown assistant tail while staged tails wait for the pacer" {
@@ -21363,6 +21664,79 @@ fn testEntryIndex(runtime: *const TranscriptRuntime, entry_id: u32) usize {
     var index: usize = 0;
     while (runtime.notebook.entries.items[index].id() != entry_id) index += 1;
     return index;
+}
+
+/// Starts the command `id`, writes `text` to its block, and ends the block.
+/// In tests the end checks every other block with a full sync and fails with
+/// `error.TestOtherBlockOutOfSync` when one it skipped was stale.
+fn testRunCommandOutput(runtime: *TranscriptRuntime, alloc: Allocator, id: types.ToolLifecycleId, text: []const u8) !void {
+    try testStartCommand(runtime, alloc, id);
+    var metrics: Metrics = .{};
+    try runtime.writeCommandOutputChunkForLifecycle(alloc, &metrics, test_command_output_styles, id, .stdout, text, true);
+    try runtime.flushCommandOutputSummaryForLifecycle(alloc, &metrics, test_command_output_styles, id, true);
+}
+
+fn testEndCommand(runtime: *TranscriptRuntime, alloc: Allocator, id: types.ToolLifecycleId, exit_code: i32) !void {
+    _ = try runtime.applyToolLifecycle(alloc, .{ .terminal = .{
+        .id = id,
+        .outcome = .{ .kind = .completed, .summary = "Ran printf demo" },
+        .result_memory = .{ .command_process_presentation = .{ .exit_code = exit_code } },
+    } });
+}
+
+fn testEntriesShow(runtime: *const TranscriptRuntime, text: []const u8) bool {
+    for (runtime.notebook.entries.items) |entry| {
+        if (entry == .raw_bytes and std.mem.find(u8, entry.raw_bytes.bytes, text) != null) return true;
+    }
+    return false;
+}
+
+test "a command's exit code that comes after its block ended reaches its entries at the next command's end" {
+    const alloc = std.testing.allocator;
+    var runtime = testCommandOutputRuntime();
+    defer runtime.deinit(alloc);
+    const first = types.ToolLifecycleId{ .turn_id = 1, .call_id = "first" };
+    try testRunCommandOutput(&runtime, alloc, first, "one\n");
+    try testEndCommand(&runtime, alloc, first, 0);
+    const failed = types.ToolLifecycleId{ .turn_id = 1, .call_id = "failed" };
+    try testRunCommandOutput(&runtime, alloc, failed, "two\n");
+    try testEndCommand(&runtime, alloc, failed, 7);
+
+    try testRunCommandOutput(&runtime, alloc, .{ .turn_id = 1, .call_id = "next" }, "three\n");
+    try std.testing.expect(testEntriesShow(&runtime, "exit code 7"));
+}
+
+test "a failed command with no output gets its exit code into its entry at the next command's end" {
+    const alloc = std.testing.allocator;
+    var runtime = testCommandOutputRuntime();
+    defer runtime.deinit(alloc);
+    const first = types.ToolLifecycleId{ .turn_id = 1, .call_id = "first" };
+    try testRunCommandOutput(&runtime, alloc, first, "one\n");
+    try testEndCommand(&runtime, alloc, first, 0);
+    const failed = types.ToolLifecycleId{ .turn_id = 1, .call_id = "failed" };
+    try testStartCommand(&runtime, alloc, failed);
+    try testEndCommand(&runtime, alloc, failed, 7);
+
+    try testRunCommandOutput(&runtime, alloc, .{ .turn_id = 1, .call_id = "next" }, "three\n");
+    try std.testing.expect(testEntriesShow(&runtime, "exit code 7"));
+}
+
+test "a dropped status entry takes its exit code out of the output entries it leaves" {
+    const alloc = std.testing.allocator;
+    var runtime = testCommandOutputRuntime();
+    defer runtime.deinit(alloc);
+    const failed = types.ToolLifecycleId{ .turn_id = 1, .call_id = "failed" };
+    try testRunCommandOutput(&runtime, alloc, failed, "one\n");
+    const status_entry_id = runtime.toolActivityRecord(failed).?.entry_id;
+    try testEndCommand(&runtime, alloc, failed, 7);
+    try testRunCommandOutput(&runtime, alloc, .{ .turn_id = 1, .call_id = "second" }, "two\n");
+    _ = try runtime.applyToolLifecycle(alloc, .{ .turn_finished = .{ .turn_id = 1, .outcome = .completed } });
+    try runtime.finishLifecycleBatch(alloc);
+    try std.testing.expect(testEntriesShow(&runtime, "exit code 7"));
+
+    try std.testing.expect(try transcript_store.dropEntriesAtomic(&runtime, alloc, &.{status_entry_id}));
+    try std.testing.expect(!testEntriesShow(&runtime, "exit code 7"));
+    try testRunCommandOutput(&runtime, alloc, .{ .turn_id = 2, .call_id = "next" }, "three\n");
 }
 
 /// Starts the command `id` and writes `text` to a command output block that

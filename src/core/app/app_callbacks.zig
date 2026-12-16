@@ -1952,31 +1952,22 @@ pub fn Bindings(comptime App: type) type {
         }
 
         /// The tail goes to the screen's transcript; its id is the pacer's tail.
-        fn workerBridgeAppendAssistantTail(ctx: *anyopaque, events: []assistant_presentation.Event, queued_ns: i128) !void {
+        fn workerBridgeAppendAssistantTail(ctx: *anyopaque, events: []assistant_presentation.Event, _: i128) !void {
             const agent: *AppAgent = @ptrCast(@alignCast(ctx));
             const app = appOf(agent);
             if (events.len == 0 and !app.pacer.hasPendingText() and !app.pacer.hasTail()) {
                 assistant_presentation.freeEventSlice(std.heap.c_allocator, events);
                 app.shell.clearAssistantTail(app.alloc);
-                app.pacer.tailCleared();
                 return;
             }
-            const shape: assistant_pacer.TailShape = .{
-                .words = assistant_presentation.wordCount(events),
-                .bytes = assistant_presentation.textBytes(events),
-            };
             const id = app.shell.stageAssistantTail(std.heap.c_allocator, events);
-            try app.pacer.setTailAt(app.alloc, id, queued_ns, shape);
+            try app.pacer.setTail(app.alloc, id);
         }
 
         fn workerBridgeDrainAssistantText(ctx: *anyopaque) !app_worker_runtime.AssistantTextDrainResult {
             const agent: *AppAgent = @ptrCast(@alignCast(ctx));
             const app = appOf(agent);
-            const now_ns = io_mod.nanoTimestamp();
-            if (!pacerPausedByPrompt(app, agent) and app.pacer.boundaryWaits(now_ns)) {
-                return .blocked;
-            }
-            try app.pacer.flushPresentationAtBoundary(app.alloc, now_ns, app.pacerCallbacks());
+            try app.pacer.flushPresentationAtBoundary(app.alloc, io_mod.nanoTimestamp(), app.pacerCallbacks());
             return .drained;
         }
 
@@ -2160,7 +2151,7 @@ pub fn Bindings(comptime App: type) type {
             if (app.pacer.deferFinish(presentation)) return .retained;
             if (comptime @hasDecl(App, "finishPromptPresentation")) {
                 switch (app.finishPromptPresentation(presentation)) {
-                    .committed => {},
+                    .committed => app.pacer.noteImmediateFinish(presentation),
                     .presentation_failed => |err| debug_trace.logf(
                         "worker",
                         "immediate finish presentation failed kind=turn_summary size=1 reason={s}",
@@ -2341,17 +2332,12 @@ const FakeSession = struct {
 const FakePacer = struct {
     text: std.ArrayList(u8) = .empty,
     defer_history: bool = false,
-    block_drain: bool = false,
     enqueue_count: usize = 0,
     flush_count: usize = 0,
     tail_id: ?u64 = null,
 
     pub fn hasPending(self: *const FakePacer) bool {
-        return self.block_drain;
-    }
-
-    pub fn boundaryWaits(self: *const FakePacer, _: i128) bool {
-        return self.block_drain;
+        return self.text.items.len > 0 or self.tail_id != null;
     }
 
     pub fn hasPendingText(self: *const FakePacer) bool {
@@ -2375,9 +2361,7 @@ const FakePacer = struct {
         self.tail_id = null;
     }
 
-    pub fn tailCleared(_: *FakePacer) void {}
-
-    pub fn setTailAt(self: *FakePacer, alloc: std.mem.Allocator, id: u64, _: i128, _: assistant_pacer.TailShape) !void {
+    pub fn setTail(self: *FakePacer, alloc: std.mem.Allocator, id: u64) !void {
         _ = alloc;
         self.tail_id = id;
     }
@@ -2386,6 +2370,8 @@ const FakePacer = struct {
         _ = presentation;
         return self.defer_history;
     }
+
+    pub fn noteImmediateFinish(_: *FakePacer, _: assistant_pacer.DeferredPresentation) void {}
 
     pub fn takeDeferredSaveFailure(_: *FakePacer) ?anyerror {
         return null;
@@ -4218,24 +4204,18 @@ test "pacerPausedByPrompt pauses for a key entry only while it shows" {
     try std.testing.expect(pausedByPrompt(&app, &app.main_agent));
 }
 
-test "workerBridgeDrainAssistantText blocks while pacer has pending output" {
+test "workerBridgeDrainAssistantText flushes pending output immediately without blocking" {
     var app = FakeApp.init(std.testing.allocator);
     defer app.deinit();
-    app.pacer.block_drain = true;
+    try app.pacer.enqueue(std.testing.allocator, "pending reply");
 
     const deps = Bindings(FakeApp).workerEventHandlers((&app).agent());
-    try std.testing.expectEqual(
-        app_worker_runtime.AssistantTextDrainResult.blocked,
-        try deps.drain_assistant_text(deps.ctx),
-    );
-    try std.testing.expectEqual(@as(usize, 0), app.pacer.flush_count);
-
-    app.pacer.block_drain = false;
     try std.testing.expectEqual(
         app_worker_runtime.AssistantTextDrainResult.drained,
         try deps.drain_assistant_text(deps.ctx),
     );
     try std.testing.expectEqual(@as(usize, 1), app.pacer.flush_count);
+    try std.testing.expectEqual(@as(usize, 0), app.pacer.text.items.len);
 }
 
 const CommitSplitTestApp = struct {
@@ -4690,7 +4670,7 @@ test "word steps the worker queued a reveal window ago show at once, so the tool
     try std.testing.expectEqual(@as(usize, 0), agent.worker.worker_events.pending().len);
 }
 
-test "word steps the worker queued within the reveal window keep the tool row after them waiting" {
+test "freshly queued words and tail flush at once before a tool row without waiting" {
     const alloc = std.testing.allocator;
     var app = CommitSplitTestApp{
         .alloc = alloc,
@@ -4708,23 +4688,26 @@ test "word steps the worker queued within the reveal window keep the tool row af
     const worker_alloc = std.heap.c_allocator;
     var tail_text = "open line".*;
     var tail = [_]assistant_presentation.Event{.{ .text = &tail_text }};
-    try agent.worker.pushEvent(worker_alloc, .{ .assistant_presentation = .{ .text = @constCast("word ") } });
-    // Queued a minute ahead, so the step stays inside the window however
-    // slowly the test reaches the drain.
+    try agent.worker.pushEvent(worker_alloc, .{ .assistant_presentation = .{ .text = @constCast("word one two three ") } });
     try agent.worker.pushEvent(worker_alloc, .{ .assistant_presentation = .{ .assistant_tail = .{
         .events = &tail,
         .queued_ns = io_mod.nanoTimestamp() + 60 * std.time.ns_per_s,
     } } });
     try agent.worker.pushEvent(worker_alloc, .{ .tool_lifecycle = &.{ .provisional = .{
-        .id = .{ .turn_id = 2, .call_id = "call_after_words" },
+        .id = .{ .turn_id = 2, .call_id = "call_immediate_boundary" },
         .tool_name = "shell",
         .activity_kind = .command,
     } } });
 
     try app_worker_runtime.Runtime(CommitSplitTestApp).tick(&app, agent, Bindings(CommitSplitTestApp).workerEventHandlers(agent));
 
-    try std.testing.expect(app.pacer.hasPending());
-    try std.testing.expectEqual(@as(usize, 1), agent.worker.worker_events.pending().len);
+    try std.testing.expect(!app.pacer.hasPending());
+    try std.testing.expectEqual(@as(usize, 0), agent.worker.worker_events.pending().len);
+    try std.testing.expectEqual(@as(usize, 2), app.shell.notebook.entries.items.len);
+    try std.testing.expect(app.shell.notebook.entries.items[0] == .assistant_turn);
+    try std.testing.expect(std.mem.find(u8, app.shell.notebook.entries.items[0].assistant_turn.segments.text.items, "word one two three ") != null);
+    try std.testing.expect(app.shell.notebook.entries.items[1] == .raw_bytes);
+    try std.testing.expect(app.shell.notebook.entries.items[1].raw_bytes.class == .tool_status);
 }
 
 test "save failure during pending paced reply defers save-failure notice until reply finishes" {
