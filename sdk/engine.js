@@ -45,10 +45,8 @@ const maxPromptImageDataBytes = 5 * 1024 * 1024;
 const maxPromptImagesDataBytes = 8 * 1024 * 1024;
 const maxPromptImageBytes = (maxPromptImageDataBytes / 4) * 3;
 const maxPromptImagesBytes = (maxPromptImagesDataBytes / 4) * 3;
-// A typed tool result's images: `max_tool_images` in
-// src/core/images/image_data.zig must match it.
+// Matches max_tool_images in src/core/images/image_data.zig.
 const maxToolResultImages = 8;
-// An image's media type, prompt or tool result, in UTF-16 code units.
 const maxImageMimeTypeLength = 128;
 // Matches the native attachment table: one prompt's images or one checkpoint.
 const maxPendingAttachments = 8;
@@ -206,16 +204,12 @@ export function normalizeAgentOptions(value) {
   if (Object.hasOwn(options, "env")) {
     throw new TypeError("createFxEngine() does not accept env; pass apiKey and model directly");
   }
-  // Derived from the caller's provider, never taken from the options. The
-  // definition is kept beside the provider it came from under a key only this
-  // module holds, so normalizing again (node.js does before the engine does)
-  // reads the provider once.
-  const checked = options[checkedCustomProvider];
+  // The definition replaces the caller's provider, so normalizing again
+  // (node.js does before the engine does) reads the provider once.
   const custom = options.provider !== null && typeof options.provider === "object"
-    ? (checked?.provider === options.provider ? checked.custom : customProviderDefinition(options.provider))
+    ? customProviderDefinition(options.provider)
     : undefined;
-  if (custom === undefined) delete options[checkedCustomProvider];
-  else options[checkedCustomProvider] = { provider: options.provider, custom };
+  if (custom) options.provider = custom;
   if (!custom && options.provider !== undefined && options.provider !== "gateway" && !subscriptionProviders.has(options.provider) && !apiKeyProviders.has(options.provider)) {
     throw new TypeError("provider must be \"gateway\", \"google\", \"codex\", \"grok\" or a custom provider { name, baseUrl }");
   }
@@ -291,9 +285,6 @@ export const journalMarksWanted = Symbol.for("libfx.journalMarks");
 // checkpoints only name it. Durable sessions give one to the engines they
 // run; without it, images stay inline.
 export const persistenceImages = Symbol.for("libfx.persistenceImages");
-// Not `Symbol.for`, so no caller can hand normalizeAgentOptions() a
-// definition it did not check.
-const checkedCustomProvider = Symbol("libfx.checkedCustomProvider");
 // `{ images, bytes }`: a smaller image window than the core's, the newest
 // images a session with an image store keeps, so tests can reach its edge.
 const imageWindowLimits = Symbol.for("libfx.imageWindow");
@@ -1066,12 +1057,25 @@ function toolSchemaHash(descriptors) {
 // `tests/tla/durable/ParallelBatch.tla`.
 function normalizeHostTools(value) {
   if (value === undefined) return { descriptors: [], executors: new Map() };
-  const entries = hostToolEntries(value);
+  // A list is read by index, as an Array subclass can make its own methods
+  // return anything, and a keyed tool's fields once.
+  let entries;
+  if (Array.isArray(value)) {
+    entries = Array.from({ length: value.length }, (_, index) => value[index]);
+  } else if (value && typeof value === "object") {
+    entries = Object.entries(value).map(([key, tool]) => {
+      if (!tool || typeof tool !== "object") throw new TypeError(`tool ${key} must be an object`);
+      const fields = hostToolFields(tool);
+      if (fields.name !== undefined && fields.name !== key) throw new TypeError(`tool ${key} has a different name: ${fields.name}`);
+      return { ...fields, name: key };
+    });
+  } else {
+    throw new TypeError("tools must be an array or an object");
+  }
   const descriptors = [];
   const executors = new Map();
   const names = new Set();
-  for (let index = 0; index < entries.length; index += 1) {
-    const tool = entries[index];
+  for (const [index, tool] of entries.entries()) {
     if (!tool || typeof tool !== "object") throw new TypeError(`tool ${index} must be an object`);
     const { name, description, inputSchema, execute, providerExecuted, writes, idempotent } = tool;
     if (typeof name !== "string" || !/^[A-Za-z0-9_-]{1,64}$/.test(name)) {
@@ -1114,28 +1118,7 @@ function normalizeHostTools(value) {
   return { descriptors, executors };
 }
 
-// The tools as a plain array of `hostToolFields` copies, a keyed tool named by
-// its key. A list is read by index, as an Array subclass can make its own
-// methods return anything. Anything that is not a tool stays as it is, for
-// the caller to refuse.
-function hostToolEntries(value) {
-  if (Array.isArray(value)) {
-    return Array.from({ length: value.length }, (_, index) => {
-      const tool = value[index];
-      return tool && typeof tool === "object" ? hostToolFields(tool) : tool;
-    });
-  }
-  if (!value || typeof value !== "object") throw new TypeError("tools must be an array or an object");
-  return Object.entries(value).map(([key, tool]) => {
-    if (!tool || typeof tool !== "object") throw new TypeError(`tool ${key} must be an object`);
-    const fields = hostToolFields(tool);
-    if (fields.name !== undefined && fields.name !== key) throw new TypeError(`tool ${key} has a different name: ${fields.name}`);
-    return { ...fields, name: key };
-  });
-}
-
-// What libfx reads of a host tool, each field read once, so an accessor can't
-// show a check one value and a later read another.
+// What libfx reads of a host tool, each field read once.
 export function hostToolFields(tool) {
   const { name, description, inputSchema, execute, providerExecuted, writes, idempotent } = tool;
   return { name, description, inputSchema, execute, providerExecuted, writes, idempotent };
@@ -1187,11 +1170,9 @@ export function normalizeInstructions(value) {
   return instructions;
 }
 
-// A host tool's result as the core takes it. A typed result is read once,
-// each image by index, so an accessor can't show the checks one value and the
-// core another, and an Array subclass can't make its own map() return
-// anything. `typed` holds what was read, so the result can be encoded again
-// without reading the tool's object again.
+// A typed result is read once, each image by index, so an accessor can't show
+// the checks one value and the core another, and an Array subclass can't make
+// its own map() return anything. `typed` is what was read.
 function hostToolContent(value) {
   if (value?.type === "libfx.tool-result") {
     const { text, images: givenImages, isError } = value;
@@ -1209,8 +1190,6 @@ function hostToolContent(value) {
   return { content: encoded === undefined ? "null" : encoded, rich: false };
 }
 
-// A typed result's text and images as the content the core takes, within the
-// result limit: referenced images give up their data first.
 function typedToolContent({ text, images: given, isError }) {
   let images = given;
   if (promptImageDataBytes(images) > maxPromptImagesDataBytes) images = omitReferencedImageData(images);
@@ -1691,7 +1670,7 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
       }
     }
     if (!stored.size) return normalized;
-    // The stored images' blocks carry their names, so the core names them too.
+    // Stored images carry their names, so the core names them too.
     const { typed } = normalized;
     const images = typed.images.map((image) => (image.data !== undefined && stored.has(image.data) ? { ...image, stored: stored.get(image.data) } : image));
     return typedToolContent({ ...typed, images });
