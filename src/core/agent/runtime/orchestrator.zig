@@ -10477,7 +10477,7 @@ fn processQueuedPromptInner(
     const toolbox_menu = try toolboxMenu(lifecycle.outcome_allocator, arena, deps, config, agent, job, finalization, if (skill_section) |*section| section else null, request_capabilities.context_window, &within_turn_suffix);
     // A resumed conversation sends the rules its instructions held (D93).
     const rules_attempt = if (job.resumed.checkpoint) |checkpoint| checkpoint.execution else null;
-    try agent.restoreSentRules(lifecycle.outcome_allocator, job.history, rules_attempt, config.workspace_root);
+    try agent.restoreSentRules(lifecycle.outcome_allocator, job.history, rules_attempt, config.workspace_root, job.context_snapshot.rule_stamps);
     try appendStablePromptContext(lifecycle.outcome_allocator, arena, deps, config, agent, job.context_snapshot.rule_stamps, toolbox_menu orelse if (skill_section) |section| section.text else null, &stable_prefix);
     try keepSentRules(arena, agent, rules_attempt, config.workspace_root, runtime_agent.compactionCount(job.history), finalization);
     // The session's start context, from SessionStart or SubagentStart, is the same in every request of the

@@ -787,6 +787,29 @@ describe("fx ask with hooks", () => {
     expect(first).toContain('<project-rules-omitted from="AGENTS.md" reason="a hook left it out" />');
   });
 
+  test("a resumed fx ask leaves out a saved project AGENTS.md that an InstructionsLoaded hook now denies", async () => {
+    const root = createRoot({ experimental: { hooks: true } });
+    const marker = "PROJECT-RULE-MARK-6";
+    writeFileSync(join(root.workspace, "AGENTS.md"), `${marker}\n`);
+
+    // The first run saves the session with the file in its instructions.
+    const first = await ask(root, "Say hello.", [fakeGatewayFinalText("hello")], ["--yolo"]);
+    expect(first.result.code, first.result.stderr).toBe(0);
+    expect(promptText(first.bodies[0]!)).toContain(marker);
+
+    // The person installs a hook that denies the file, then resumes in the unchanged workspace.
+    writeProjectHooks(root, instructionsLoadedHooks("exit 2"));
+    const resumed = await ask(root, "And now?", [fakeGatewayFinalText("again")], ["--yolo", "--resume", askJson(first.result.stdout).session_id]);
+    expect(resumed.result.code, resumed.result.stderr).toBe(0);
+    expect(resumed.bodies).toHaveLength(1);
+    type Prompt = { prompt: Array<{ role: string; content: unknown }> };
+    const system = (JSON.parse(resumed.bodies[0]!) as Prompt).prompt.filter((message) => message.role === "system");
+    const instructions = promptText(JSON.stringify({ prompt: system }));
+    expect(instructions).not.toContain(marker);
+    expect(instructions).toContain('<project-rules-omitted from="AGENTS.md" reason="a hook left it out" />');
+    expect(promptText(resumed.bodies[0]!)).not.toContain(marker);
+  });
+
   test("an InstructionsLoaded hook does not run for folders with no AGENTS.md", async () => {
     const root = createRoot({ experimental: { hooks: true } });
     // The root AGENTS.md shows that the hook runs in this turn, so the silence for sub/ means something.

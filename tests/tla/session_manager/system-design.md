@@ -1834,7 +1834,13 @@ rewriting a cached prompt prefix):
     from another workspace, as when the session's folder moved (D112); a
     file that a saved note covers and that changed since then goes whole,
     so no older note contradicts the instructions (`PromptCache.tla`
-    "edit", p6-mutant-edit-in-instructions.cfg).
+    "edit", p6-mutant-edit-in-instructions.cfg). A resume also gathers them
+    again when a file the saved rules hold is not among the files the
+    current gather loads, as when an InstructionsLoaded hook installed
+    while fx was closed denies it, or the file is gone or no longer loads:
+    saved text never brings back a file the hooks now leave out
+    (`PromptCache.tla` closed_deny, DeniedNeverSent,
+    p6-mutant-denied-restored.cfg).
   - **Older fx:** an fx from before D93 does not know the type and leaves
     the item out (D17), so it reads the turn without the note. An fx from
     before the saved rules leaves the `sent_rules` item out the same way

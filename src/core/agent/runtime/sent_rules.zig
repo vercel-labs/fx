@@ -27,6 +27,18 @@ const Copy = struct {
     }
 };
 
+/// Whether each file `saved` holds is among `loaded`, the rule files the
+/// current gather loads after the InstructionsLoaded hooks decided, at any
+/// stamp. A file that was edited still loads; one a hook now denies does not.
+pub fn allLoadNow(saved: types.SavedSentRules, loaded: []const context_contract.RuleStamp) bool {
+    for (saved.copies) |copy| {
+        for (loaded) |entry| {
+            if (std.mem.eql(u8, entry.path, copy.path)) break;
+        } else return false;
+    }
+    return true;
+}
+
 pub const SentRules = struct {
     /// The project-rules text of the instructions, empty when they held none.
     /// Null before the conversation's first request in this process and after

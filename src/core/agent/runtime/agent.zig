@@ -13,6 +13,7 @@ const toolbox = @import("../../tooling/toolbox.zig");
 const compactor = @import("../../compactor/compactor.zig");
 const io_mod = @import("../../shared/io.zig");
 const sent_rules = @import("sent_rules.zig");
+const context_contract = @import("../../workspace/context_contract.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -267,14 +268,18 @@ pub const Agent = struct {
     /// `tests/tla/prompt_context/PromptCache.tla` closed_edit). Rules saved
     /// before that compaction, or for another workspace, are not restored,
     /// and the request gathers them again, as after a compaction in this
-    /// process. `attempt` is this turn's own earlier attempt, when it is
-    /// being recovered.
+    /// process. So are rules that hold a file missing from `loaded`, the rule
+    /// files the current gather loads: a file an InstructionsLoaded hook now
+    /// denies, or one that is gone or no longer loads, never reaches the model
+    /// through the saved text. `attempt` is this turn's own earlier attempt,
+    /// when it is being recovered.
     pub fn restoreSentRules(
         self: *Agent,
         alloc: Allocator,
         history: []const types.HistoryTurn,
         attempt: ?types.ExecutionMemory,
         workspace_root: []const u8,
+        loaded: []const context_contract.RuleStamp,
     ) Allocator.Error!void {
         if (self.sent_rules.instructions != null) return;
         const compactions = compactionCount(history);
@@ -298,6 +303,10 @@ pub const Agent = struct {
         const saved = newest orelse return;
         if (!std.mem.eql(u8, saved.workspace_root, workspace_root)) {
             debug_trace.logf("context", "saved rules not restored: they were saved for another workspace", .{});
+            return;
+        }
+        if (!sent_rules.allLoadNow(saved, loaded)) {
+            debug_trace.logf("context", "saved rules not restored: a file they hold does not load now", .{});
             return;
         }
         try self.sent_rules.restore(alloc, saved);
@@ -952,10 +961,11 @@ test "a resumed Agent sends the rules its newest turn saved since the newest com
     var sources = [_]types.ContextNoteSource{.{ .path = "/w/AGENTS.md", .stamp = 9 }};
     var notes = [_]types.PersistedContextNote{.{ .text = @constCast("edit"), .after_tool_step_count = 0, .sources = &sources }};
     const history = [_]types.HistoryTurn{ menuTurn(.{ .sent_rules = first }), menuTurn(.{ .context_notes = &notes }) };
+    const seed_loaded = [_]context_contract.RuleStamp{.{ .path = @constCast("/w/AGENTS.md"), .stamp = 9 }};
 
     var agent: Agent = .{};
     defer agent.deinit(alloc);
-    try agent.restoreSentRules(alloc, &history, null, "/w");
+    try agent.restoreSentRules(alloc, &history, null, "/w", &seed_loaded);
     try std.testing.expectEqualStrings("rules of turn 1", agent.sent_rules.instructions.?);
     try std.testing.expect(!agent.sent_rules.unsaved);
     // The note's stamp stands for the file, and the seed is checked.
@@ -965,12 +975,12 @@ test "a resumed Agent sends the rules its newest turn saved since the newest com
 
     // Rules the conversation already holds stay.
     const later: types.SavedSentRules = .{ .workspace_root = @constCast("/w"), .instructions = @constCast("rules of the attempt"), .copies = &.{}, .compaction_count = 0 };
-    try agent.restoreSentRules(alloc, &history, .{ .sent_rules = later }, "/w");
+    try agent.restoreSentRules(alloc, &history, .{ .sent_rules = later }, "/w", &seed_loaded);
     try std.testing.expectEqualStrings("rules of turn 1", agent.sent_rules.instructions.?);
 
     // A recovered attempt's own rules are newer than its history's.
     agent.sent_rules.clear(alloc);
-    try agent.restoreSentRules(alloc, &history, .{ .sent_rules = later }, "/w");
+    try agent.restoreSentRules(alloc, &history, .{ .sent_rules = later }, "/w", &seed_loaded);
     try std.testing.expectEqualStrings("rules of the attempt", agent.sent_rules.instructions.?);
     try std.testing.expectEqual(@as(usize, 0), agent.sent_rules.copies.items.len);
 
@@ -979,7 +989,7 @@ test "a resumed Agent sends the rules its newest turn saved since the newest com
     const other: types.SavedSentRules = .{ .workspace_root = @constCast("/w"), .instructions = @constCast("rules of the other session"), .copies = &.{}, .compaction_count = 0 };
     const other_history = [_]types.HistoryTurn{menuTurn(.{ .sent_rules = other })};
     try agent.restoreHistory(alloc, &other_history);
-    try agent.restoreSentRules(alloc, agent.history.items, null, "/w");
+    try agent.restoreSentRules(alloc, agent.history.items, null, "/w", &.{});
     try std.testing.expectEqualStrings("rules of the other session", agent.sent_rules.instructions.?);
 }
 
@@ -991,12 +1001,12 @@ test "a resumed Agent gathers the rules again after a compaction or in another w
 
     // A checkpoint after the saving turn replaced the prefix those rules began.
     const compacted = [_]types.HistoryTurn{ menuTurn(.{ .sent_rules = saved }), checkpointTurn("<context_handoff>summary</context_handoff>", 1), menuTurn(.{}) };
-    try agent.restoreSentRules(alloc, &compacted, null, "/w");
+    try agent.restoreSentRules(alloc, &compacted, null, "/w", &.{});
     try std.testing.expectEqual(@as(?[]u8, null), agent.sent_rules.instructions);
 
     // A session opened in another folder takes that folder's rules.
     const moved = [_]types.HistoryTurn{menuTurn(.{ .sent_rules = saved })};
-    try agent.restoreSentRules(alloc, &moved, null, "/elsewhere");
+    try agent.restoreSentRules(alloc, &moved, null, "/elsewhere", &.{});
     try std.testing.expectEqual(@as(?[]u8, null), agent.sent_rules.instructions);
 
     // Rules a turn saved after the checkpoint come back.
@@ -1004,8 +1014,38 @@ test "a resumed Agent gathers the rules again after a compaction or in another w
     after.instructions = @constCast("rules after");
     after.compaction_count = 1;
     const resumed = [_]types.HistoryTurn{ menuTurn(.{ .sent_rules = saved }), checkpointTurn("<context_handoff>summary</context_handoff>", 1), menuTurn(.{ .sent_rules = after }) };
-    try agent.restoreSentRules(alloc, &resumed, null, "/w");
+    try agent.restoreSentRules(alloc, &resumed, null, "/w", &.{});
     try std.testing.expectEqualStrings("rules after", agent.sent_rules.instructions.?);
+}
+
+test "a resumed Agent gathers the rules again when a file its saved rules hold does not load now" {
+    const alloc = std.testing.allocator;
+    var copies = [_]types.SavedRuleCopy{
+        .{ .path = @constCast("/w/AGENTS.md"), .stamp = 7, .seeded = true },
+        .{ .path = @constCast("/w/.fx/AGENTS.md"), .stamp = 8, .seeded = true },
+    };
+    const saved: types.SavedSentRules = .{ .workspace_root = @constCast("/w"), .instructions = @constCast("rules of both files"), .copies = &copies, .compaction_count = 0 };
+    const history = [_]types.HistoryTurn{menuTurn(.{ .sent_rules = saved })};
+    var agent: Agent = .{};
+    defer agent.deinit(alloc);
+
+    // An InstructionsLoaded hook installed while fx was closed denies one of
+    // the files, so the gather left it out and the saved text must not go.
+    const one = [_]context_contract.RuleStamp{.{ .path = @constCast("/w/.fx/AGENTS.md"), .stamp = 8 }};
+    try agent.restoreSentRules(alloc, &history, null, "/w", &one);
+    try std.testing.expectEqual(@as(?[]u8, null), agent.sent_rules.instructions);
+
+    // A recovered attempt's saved rules get the same check.
+    try agent.restoreSentRules(alloc, &.{}, .{ .sent_rules = saved }, "/w", &one);
+    try std.testing.expectEqual(@as(?[]u8, null), agent.sent_rules.instructions);
+
+    // With both files loading now, at any stamp, the saved rules come back.
+    const both = [_]context_contract.RuleStamp{
+        .{ .path = @constCast("/w/.fx/AGENTS.md"), .stamp = 8 },
+        .{ .path = @constCast("/w/AGENTS.md"), .stamp = 9 },
+    };
+    try agent.restoreSentRules(alloc, &history, null, "/w", &both);
+    try std.testing.expectEqualStrings("rules of both files", agent.sent_rules.instructions.?);
 }
 
 test "a waiting /compact remembers the model it waits for, and a /compact on another model waits for that one" {

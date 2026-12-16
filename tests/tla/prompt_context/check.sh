@@ -64,6 +64,12 @@
 # did, which MidSessionKeepsHistory catches, and
 # p6-mutant-closed-edit-not-noted.cfg keeps the instructions but not the copies,
 # so the edit never reaches the model, which EditReachesModel catches.
+# p6-closed-deny.cfg and p6-openai-closed-deny.cfg add the first turn after fx
+# restarted when an InstructionsLoaded hook installed while fx was closed denies
+# a rule file the saved instructions hold: the new process gathers the rules
+# again without it, which DeniedNeverSent checks.
+# p6-mutant-denied-restored.cfg sends the saved rules anyway, as fx did, which
+# DeniedNeverSent catches.
 #
 # The openai-*.cfg configs check the same designs under OpenAI GPT-5.6 and later
 # rules (Family = "openai"). openai-mutant-explicit-only.cfg is the agent request
@@ -129,6 +135,9 @@ MCPromptCache p6-closed-edit - -deadlock
 MCPromptCache p6-openai-closed-edit - -deadlock
 MCPromptCache p6-current-closed-edit MidSessionKeepsHistory -deadlock
 MCPromptCache p6-mutant-closed-edit-not-noted EditReachesModel -deadlock
+MCPromptCache p6-closed-deny - -deadlock
+MCPromptCache p6-openai-closed-deny - -deadlock
+MCPromptCache p6-mutant-denied-restored DeniedNeverSent -deadlock
 MCPromptCache p6-overlay - -deadlock
 MCPromptCache p6-openai-overlay - -deadlock
 MCPromptCache p6-mutant-overlay-rebuilt MidSessionKeepsHistory -deadlock
