@@ -3527,6 +3527,98 @@ fn checkRewritePublicationContinuation(command: bool, retire: bool) !void {
     }
 }
 
+test "a rebase leaves a live group open when the reply that closes it was never painted" {
+    // #6838's deep review: the retained copy kept the source's shown-tail
+    // count, so it projected the reply it does not hold and closed the group.
+    const alloc = std.testing.allocator;
+    var runtime = try liveGroupRuntimeForRebase(alloc);
+    defer runtime.deinit(alloc);
+    var before = try paintRuntimeForRebase(&runtime, alloc);
+    defer before.deinit(alloc);
+    try std.testing.expect(std.mem.find(u8, before.bytes, "Running ") != null);
+
+    showRebaseReplyTail(&runtime, alloc);
+    try std.testing.expect(try rebaseTranscriptRewrite(&runtime, &runtime, alloc, null, .preserve));
+    const flow = runtime.transcript_commit_state.stable.flow;
+    try std.testing.expect(std.mem.find(u8, flow, "Running ") != null);
+    try std.testing.expect(std.mem.find(u8, flow, "✓") == null);
+}
+
+test "a rebase for cancellation drops the shown reply and leaves the retained group open" {
+    const alloc = std.testing.allocator;
+    var runtime = try liveGroupRuntimeForRebase(alloc);
+    defer runtime.deinit(alloc);
+    showRebaseReplyTail(&runtime, alloc);
+    var before = try paintRuntimeForRebase(&runtime, alloc);
+    defer before.deinit(alloc);
+    try std.testing.expect(std.mem.find(u8, before.bytes, "Ran ") != null and std.mem.find(u8, before.bytes, "✓") != null);
+
+    var next = try cloneRecordedMutationState(&runtime, alloc);
+    defer next.deinit(alloc);
+    _ = try appendRawBytesEntryClassified(&next, alloc, try alloc.dupe(u8, "Cancelled"), .turn_cancellation);
+    try std.testing.expect(!replyFollows(&next));
+    try std.testing.expect(try rebaseTranscriptRewrite(&runtime, &next, alloc, null, .clear));
+    const flow = runtime.transcript_commit_state.stable.flow;
+    try std.testing.expect(std.mem.find(u8, flow, "Running ") != null);
+    try std.testing.expect(std.mem.find(u8, flow, "✓") == null);
+}
+
+/// A runtime whose notebook ends with `printf one` as the only call of a
+/// live group, with its output.
+fn liveGroupRuntimeForRebase(alloc: Allocator) !@import("runtime.zig").TranscriptRuntime {
+    var runtime: @import("runtime.zig").TranscriptRuntime = .{
+        .layout = .{ .cols = 80, .rows = 12, .content_bottom = 8, .divider_top_row = 9, .input_row = 10, .divider_bottom_row = 11, .hint_row = 12 },
+        .detached_commit_alloc = alloc,
+        .committed_frame_layout = .{ .terminal_cols = 80, .terminal_rows = 12 },
+    };
+    errdefer runtime.deinit(alloc);
+    var metrics: Metrics = .{};
+    const id: types.ToolLifecycleId = .{ .turn_id = 1, .call_id = "printf-1" };
+    _ = try runtime.applyToolLifecycle(alloc, .{ .authoritative_started = .{
+        .id = id,
+        .presentation_group_id = .{ .turn_id = 1, .anchor_step_id = 1 },
+        .reconciles_provisional_call_id = null,
+        .tool_name = "shell",
+        .activity_kind = .command,
+        .arguments_json = "{\"action\":\"run\",\"command\":\"printf one\"}",
+    } });
+    try runtime.setToolCommandMetadata(alloc, id, "printf one", "Ran");
+    try runtime.writeCommandOutputChunkForLifecycle(alloc, &metrics, .{}, id, .stdout, "one\n", true);
+    _ = try runtime.applyToolLifecycle(alloc, .{ .terminal = .{ .id = id, .outcome = .{ .kind = .completed, .summary = "Ran printf one" } } });
+    return runtime;
+}
+
+fn showRebaseReplyTail(runtime: anytype, alloc: Allocator) void {
+    var events = [_]assistant_presentation.Event{.{ .text = @constCast("The check passed.\n") }};
+    const entries = tailEntriesFromEvents(alloc, &events) catch @panic("test tail");
+    setAssistantTail(runtime, alloc, entries);
+}
+
+/// Commits what `runtime` shows now as its painted flow and returns that
+/// source, which the caller owns.
+fn paintRuntimeForRebase(runtime: anytype, alloc: Allocator) !source_preparation.TranscriptPreparationSource {
+    var painted = try source_preparation.prepareRetentionSource(runtime, alloc);
+    errdefer painted.deinit(alloc);
+    const flow = try alloc.dupe(u8, painted.bytes);
+    errdefer alloc.free(flow);
+    runtime.transcript_commit_state = .{ .stable = .{
+        .history_catchup_pending = false,
+        .normal_buffer_recovery_pending = false,
+        .flow = flow,
+        .retention_identity = try source_preparation.RetentionIdentity.capture(runtime, alloc, &painted),
+        .visual_offset = 0,
+        .history_visual_offset = 0,
+        .total_visual_rows = 1,
+        .selection = .{ .start_line = 0, .top_row = 1, .bottom_row = 8, .partial_skip_rows = 0, .line_count = 1 },
+        .cursor_row = 1,
+        .cursor_col = 0,
+        .occupied_last_row = 1,
+        .occupied_last_row_blank = false,
+        .layout_id = 0,
+    } };
+    return painted;
+}
+
 pub fn settleTranscriptPublication(self: anytype, alloc: Allocator, checkpoint: ?*build_checkpoint.BuildCheckpoint) !bool {
     try build_checkpoint.poll(checkpoint);
     const identity = self.committedRetentionIdentity() orelse return false;
@@ -3682,6 +3774,9 @@ fn rebaseTranscriptRewriteFor(
     defer if (comptime @hasField(@TypeOf(self.*), "assistant_tail")) {
         retained.assistant_tail = .empty;
     };
+    // The retained copy projects the reply only from the tail it borrows
+    // below, never from the reply state its clone took from `next`.
+    if (comptime @hasField(@TypeOf(self.*), "shadow_reply_follows")) retained.shadow_reply_follows = false;
     retained.layout.cols = cols;
     retained.full_transcript.depth = .inline_mode;
     var previous_ids: EntryIdSet = .empty;
