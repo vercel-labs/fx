@@ -46,6 +46,67 @@ def files_each_gated_job_runs(root: pathlib.Path = REPO_ROOT) -> dict[str, set[s
     return runs
 
 
+def code_lines(text: str) -> str:
+    return "\n".join(line for line in text.splitlines() if not line.lstrip().startswith("#"))
+
+
+def subagent_job_model_folders(workflow: str) -> set[str]:
+    """The tests/tla/ folders whose check.sh a job gated on the subagent
+    output runs."""
+    folders: set[str] = set()
+    for body in workflow_jobs(workflow).values():
+        code = code_lines(body)
+        if "needs.ci-need.outputs.subagent == 'true'" in code:
+            folders.update(re.findall(r"\btests/tla/([a-z_]+)/check\.sh\b", code))
+    return folders
+
+
+def comment_above_job(workflow: str, job: str) -> str:
+    """The comment lines right above the header of `job`."""
+    lines = workflow.splitlines()
+    end = lines.index(f"  {job}:")
+    start = end
+    while start > 0 and lines[start - 1].startswith("  #"):
+        start -= 1
+    if start == end:
+        raise AssertionError(f"no comment above job {job}")
+    return "\n".join(lines[start:end])
+
+
+def detector_header_part(output: str) -> str:
+    """The paragraph of the detector's header comment that starts with
+    `<output>:`."""
+    header = SCRIPT_PATH.read_text(encoding="utf-8").split("\n\n", 1)[0]
+    for paragraph in header.split("\n#\n"):
+        if paragraph.startswith(f"# {output}:"):
+            return paragraph
+    raise AssertionError(f"no {output}: paragraph in the detector header")
+
+
+def markdown_part(text: str, heading: str) -> str:
+    """The text under `heading`, up to the next heading of the same level."""
+    level = heading.split(" ", 1)[0]
+    start = text.index(f"\n{heading}\n")
+    end = text.find(f"\n{level} ", start + 1)
+    return text[start : len(text) if end == -1 else end]
+
+
+def contributing_subagent_list() -> str:
+    """The sentence in CONTRIBUTING.md that names the subagent jobs, and the
+    list of what starts them below it."""
+    text = (REPO_ROOT / "CONTRIBUTING.md").read_text(encoding="utf-8")
+    start = text.index("The `TLA+ subagent deep models`")
+    intro, rest = text[start:].split("\n\n", 1)
+    items = []
+    for line in rest.splitlines():
+        if not line.startswith("- "):
+            break
+        items.append(line)
+    if not items:
+        raise AssertionError("no list below the subagent jobs in CONTRIBUTING.md")
+    return "\n".join([intro, *items])
+
+
 class DetectCiNeedTests(unittest.TestCase):
     def setUp(self) -> None:
         self.temp = tempfile.TemporaryDirectory()
@@ -315,6 +376,32 @@ class DetectCiNeedTests(unittest.TestCase):
         self.commit_each((
             "src/core/session_manager/session.zig",
         ), libfx=True, mcp=False, subagent=True)
+
+    def test_the_agent_views_runtime_needs_the_subagent_check(self) -> None:
+        # The deep review of #6716: this file holds the view's lent cards
+        # (subagent/ViewWaits.tla) and the drop notice of a session change
+        # or close (submit_gate/SubmitGate.tla NoSilentDrop), which the
+        # subagent jobs check and drive.
+        self.commit_each(("src/core/app/app_agents_runtime.zig",), libfx=False, mcp=False, subagent=True)
+
+    def test_every_list_of_the_subagent_jobs_models_names_each_one(self) -> None:
+        # The deep review of #6716: the submit gate model joined the jobs,
+        # and these lists of what the jobs run went on without it.
+        workflow = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+        folders = subagent_job_model_folders(workflow)
+        self.assertIn("submit_gate", folders)
+        readme = (REPO_ROOT / "tests" / "tla" / "README.md").read_text(encoding="utf-8")
+        lists = {
+            "ci.yml comment": (comment_above_job(workflow, "tla-subagent-deep"), "tests/tla/{}/"),
+            "detector header": (detector_header_part("subagent"), "tests/tla/{}/"),
+            "CONTRIBUTING.md": (contributing_subagent_list(), "`tests/tla/{}/`"),
+            "tests/tla/README.md intro": (readme.split("\n\n")[1], "{}"),
+            "tests/tla/README.md CI part": (markdown_part(readme, "## Subagent and session-write models in CI"), "`{}/check.sh"),
+        }
+        for name, (text, form) in lists.items():
+            for folder in sorted(folders):
+                with self.subTest(list=name, folder=folder):
+                    self.assertRegex(text, rf"(?<![\w/]){re.escape(form.format(folder))}(?![\w])")
 
     def test_every_file_a_gated_job_runs_starts_its_check(self) -> None:
         runs = files_each_gated_job_runs()
