@@ -3025,6 +3025,16 @@ test "trace tool arguments mask netrc and password fields in double and single s
     }
 }
 
+test "trace tool arguments mask a URL password that a shell-escaped apostrophe splits" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const masked = try maskToolText(arena, "{\"command\":\"env MY_TOKEN='https://user:N3trc'\\\\''Passw0rd@example.com/api' ./deploy\"}");
+    try std.testing.expect(std.mem.find(u8, masked, "N3trc") == null);
+    try std.testing.expect(std.mem.find(u8, masked, "Passw0rd") == null);
+    try std.testing.expect(std.mem.find(u8, masked, "@example.com/api' ./deploy") != null);
+}
+
 test "trace tool arguments mask an escaped password that the argument cut leaves without its closing quote" {
     const max_args_len = @import("../workspace/tool_call_metrics.zig").max_args_len;
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);

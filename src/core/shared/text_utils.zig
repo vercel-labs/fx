@@ -3501,13 +3501,16 @@ const OwnClose = struct {
     }
 
     /// Whether `found`, a key or token that starts at `at` inside the value
-    /// and runs past this quote, reads this quote as its own: no quote comes
-    /// between `at` and this one. That quote ends the string the key is in,
-    /// so it opens no value, as it does not for `TOKEN=` in
-    /// `KEY='mysql -pTOKEN=' echo` or `KEY='TOKEN=a=' echo`. A quote before
-    /// it can open a value that holds it, as the `"` of `KEY='TOKEN="it's"'`
-    /// does.
+    /// and runs past this quote, reads this quote as its own: a quote closes
+    /// its value, and no quote comes between `at` and this one, so this one
+    /// opened it. That quote ends the string the key is in, so it opens no
+    /// value, as it does not for `TOKEN=` in `KEY='mysql -pTOKEN=' echo` or
+    /// `KEY='TOKEN=a=' echo`. A quote before it can open a value that holds
+    /// it, as the `"` of `KEY='TOKEN="it's"'` does. A URL's credentials end
+    /// at their `@`, whatever quotes they hold, as in
+    /// `KEY='https://u:a'\''b@host'`, so they read no quote as their own.
     fn readAsOwn(self: OwnClose, at: usize, found: SecretSpan) bool {
+        if (found.quote == null) return false;
         if (at >= self.at or found.prefix_end + found.value_len <= self.at) return false;
         const quote = self.last_inner_quote orelse return true;
         return quote < at;
@@ -7694,6 +7697,9 @@ test "a cover reads the fields inside a secret's value with the string and line 
         "MY_TOKEN='password: \"it's opaque secret+value\"'",
         "MY_TOKEN='machine h login u password \"it's opaque secret+value\"'",
         "MY_TOKEN='TOKEN=\"it's opaque secret+value\"'",
+        // A URL's credentials end at their `@`, not at a quote, so they run
+        // on past the `'` of a shell-escaped apostrophe.
+        "MY_TOKEN='https://user:opaque'\\''secret+value@example.com/api' done",
     }) |text| {
         for ([_][]const u8{ try maskSecrets(arena, text), try maskSecretsCutShort(arena, text), try maskToolSecrets(arena, text) }) |masked| {
             try std.testing.expect(std.mem.find(u8, masked, "opaque") == null);
