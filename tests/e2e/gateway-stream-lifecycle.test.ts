@@ -17775,6 +17775,100 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
     }
   });
 
+  test("a bare refusal of a grown request to a model with no context window compacts, and a resumed session compacts before it is refused", async () => {
+    const root = createFixtureRoot("unknown-window-bare-refusal");
+    const tracePath = join(root.root, "trace.log");
+    // A model fx knows nothing about, so only the catalog could give its window.
+    const model = "private/unknown-window";
+    writeFileSync(join(root.workspace, "seed-notes.txt"), "UNKNOWN_WINDOW_SEED_NOTES\n");
+    // Each prompt adds about 15 KB, so the conversation outgrows the fake's
+    // window on the second turn, and compacting a turn brings it back under.
+    const long = (word: string) => `${word} `.repeat(15_000 / (word.length + 1));
+    // Like the endpoint that prompted this, the fake refuses a turn request
+    // past its window with a bare "Bad Request" and no reason.
+    const windowBytes = 45_000;
+    let phase: "seed" | "attempt" | "resumed" = "seed";
+    // A reply that counts its request's tokens as a provider does, about one
+    // for every four bytes, so fx's estimates keep their real scale.
+    const answer = (text: string, raw: string) => fakeGatewaySse([
+      { type: "text-delta", id: "answer_1", delta: text },
+      { type: "finish", finishReason: { unified: "stop", raw: "stop" }, usage: { inputTokens: { total: Math.ceil(raw.length / 4) }, outputTokens: { total: 5 } } },
+    ]);
+    const isSummary = (raw: string) => {
+      const body = JSON.parse(raw);
+      return body.toolChoice?.type === "none" && body.tools?.length === 0;
+    };
+    const gateway = startDynamicFakeGateway((raw) => {
+      if (isSummary(raw)) return answer("Facts:\nF1: UNKNOWN_WINDOW_SUMMARY: the earlier turn read seed-notes.txt.", raw);
+      if (raw.length > windowBytes) {
+        return Response.json({ error: { message: "Bad Request", type: "AI_APICallError" } }, { status: 400 });
+      }
+      if (phase === "seed") {
+        return raw.includes('"seed-read"')
+          ? answer("SEED_DONE", raw)
+          : fakeGatewayToolCall("seed-read", "read_file", { path: "seed-notes.txt" });
+      }
+      return answer(phase === "attempt" ? "UNKNOWN_WINDOW_RECOVERED" : "RESUMED_DONE", raw);
+    }, {
+      models: [{ id: model, type: "language", tags: ["tool-use"] }],
+    });
+    const env = { ...fixtureEnv(root, gateway, tracePath), FX_MODEL: model, FX_TRACE_SCOPES: "agent,core,gateway,stream,context_compaction" };
+    try {
+      const seed = await runFx(["ask", "--json", "--auto", `Read seed-notes.txt and reply. ${long("seed")}`], { cwd: root.workspace, env, timeoutMs: 15_000 });
+      expect(seed.code).toBe(0);
+      const sessionId = parseAskJson(seed.stdout).session_id;
+      const seedRequests = gateway.requests.length;
+      phase = "attempt";
+
+      const result = await runFx(["ask", "--json", "--auto", "--resume", sessionId, `Continue with more detail. ${long("detail")}`], {
+        cwd: root.workspace,
+        env,
+        timeoutMs: 15_000,
+      });
+      const json = parseAskJson(result.stdout);
+      expect(result.stderr).not.toContain("HTTP 400");
+      expect(result.code).toBe(0);
+      expect(json.error).toBeUndefined();
+      expect(json.output).toBe("UNKNOWN_WINDOW_RECOVERED");
+
+      // The refused request, the compaction's summary requests, and the
+      // request sent again over the compacted conversation.
+      const requests = gateway.requests.slice(seedRequests).map((request) => request.body);
+      expect(requests.length).toBeGreaterThanOrEqual(3);
+      expect(isSummary(requests[0]!)).toBe(false);
+      expect(requests[0]!.length).toBeGreaterThan(windowBytes);
+      expect(requests[0]).toContain("UNKNOWN_WINDOW_SEED_NOTES");
+      expect(requests.slice(1, -1).every(isSummary)).toBe(true);
+      const retry = requests.at(-1)!;
+      expect(isSummary(retry)).toBe(false);
+      expect(retry).toContain("compacted_conversation");
+      expect(retry).not.toContain("UNKNOWN_WINDOW_SEED_NOTES");
+      expect(promptText(retry)).toContain("Continue with more detail.");
+      const trace = readFileSync(tracePath, "utf8");
+      expect(trace).toContain("cause=outgrew_last_taken");
+      expect(trace).toMatch(/context window learned .* learned=\d+/);
+
+      // A new process reads the learned window from the saved session, and
+      // compacts before it sends instead of waiting for another refusal.
+      const attemptRequests = gateway.requests.length;
+      phase = "resumed";
+      const resumed = await runFx(["ask", "--json", "--auto", "--resume", sessionId, `One more time: ${long("again")}`], {
+        cwd: root.workspace,
+        env,
+        timeoutMs: 15_000,
+      });
+      expect(resumed.code).toBe(0);
+      expect(parseAskJson(resumed.stdout).output).toBe("RESUMED_DONE");
+      const resumedRequests = gateway.requests.slice(attemptRequests).map((request) => request.body);
+      expect(isSummary(resumedRequests[0]!)).toBe(true);
+      expect(resumedRequests.every((raw) => isSummary(raw) || raw.length <= windowBytes)).toBe(true);
+      expect(isSummary(resumedRequests.at(-1)!)).toBe(false);
+    } finally {
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  });
+
   test("post-tool provider retry keeps instructions leading", async () => {
     const root = createFixtureRoot("post-tool-retry-order");
     const tracePath = join(root.root, "trace.log");
