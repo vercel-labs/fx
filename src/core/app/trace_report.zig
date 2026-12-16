@@ -1942,8 +1942,8 @@ fn writeLastShutdown(r: *Records, contents: ?[]const u8) !void {
     try r.end();
 }
 
-/// The most bytes of the saved crash report that `readLastCrashReport` reads.
-/// A longer file reads as `too_large`.
+/// The most bytes of the saved crash report that `readLastCrashReport` reads,
+/// and that `writeCrashReport` writes. A longer file reads as `too_large`.
 const last_crash_max_bytes = 16 * 1024 * 1024;
 
 /// The crash report that `writeCrashReport` saved under `home`, read for the
@@ -1958,7 +1958,12 @@ fn readLastCrashReportIn(alloc: std.mem.Allocator, home_dir: ?[]const u8) io_mod
 
 /// Reads the crash report at `path`, as `readLastCrashReport` does.
 fn readLastCrashReportAt(alloc: std.mem.Allocator, path: []const u8) io_mod.FileRead {
-    return io_mod.readRegularFile(alloc, path, last_crash_max_bytes);
+    return readCrashReportWithin(alloc, path, last_crash_max_bytes);
+}
+
+/// Reads the crash report at `path`, of at most `max_bytes`.
+fn readCrashReportWithin(alloc: std.mem.Allocator, path: []const u8, max_bytes: usize) io_mod.FileRead {
+    return io_mod.readRegularFile(alloc, path, max_bytes + 1);
 }
 
 /// Writes the last-crash section for a read of the saved report. A report that
@@ -4644,8 +4649,7 @@ const CrashCut = struct {
     }
 
     fn fits(self: *const CrashCut) bool {
-        // The reader rejects a file of exactly `max_bytes`, so the report must be shorter.
-        return self.size() < self.max_bytes;
+        return self.size() <= self.max_bytes;
     }
 
     fn drop(self: *CrashCut, index: usize) void {
@@ -4670,13 +4674,13 @@ fn crashTruncatedRecord(buf: []u8, limit_bytes: usize, original_bytes: usize, dr
     return std.mem.print(buf, "{{\"type\":\"crash_report_truncated\",\"limit_bytes\":{d},\"original_bytes\":{d},\"dropped_transcript_records\":{d},\"dropped_other_records\":{d}}}\n", .{ limit_bytes, original_bytes, dropped_transcript, dropped_other }) catch unreachable;
 }
 
-/// `report` cut to fit in `max_bytes`, which the caller frees. A report that is
-/// already shorter than `max_bytes` is returned as it is. The cut drops the
+/// `report` cut to fit in `max_bytes`, which the caller frees. A report that
+/// already fits is returned as it is. The cut drops the
 /// oldest transcript records first, then the trace log, then the other records,
 /// oldest first, and writes a `crash_report_truncated` record in their place. If
 /// even that is too long, only the head records that fit are kept.
 fn capCrashReportBytes(alloc: std.mem.Allocator, report: []const u8, max_bytes: usize) ![]u8 {
-    if (report.len < max_bytes) return alloc.dupe(u8, report);
+    if (report.len <= max_bytes) return alloc.dupe(u8, report);
 
     var parts = try splitCrashReport(alloc, report);
     defer parts.deinit(alloc);
@@ -4714,7 +4718,7 @@ fn writeCutCrashReport(alloc: std.mem.Allocator, parts: *const CrashParts, cut: 
     var buf: [crash_truncated_record_max_bytes]u8 = undefined;
     try out.writer.writeAll(cut.notice(&buf));
     if (parts.end) |line| try writeCrashLine(&out.writer, line);
-    std.debug.assert(out.written().len < cut.max_bytes);
+    std.debug.assert(out.written().len <= cut.max_bytes);
     return out.toOwnedSlice();
 }
 
@@ -4725,7 +4729,7 @@ fn headOnlyCrashReport(alloc: std.mem.Allocator, parts: *const CrashParts, max_b
     defer out.deinit();
     var used: usize = 0;
     for (parts.head.items) |line| {
-        if (used + line.len + 1 >= max_bytes) break;
+        if (used + line.len + 1 > max_bytes) break;
         try writeCrashLine(&out.writer, line);
         used += line.len + 1;
     }
@@ -5411,6 +5415,22 @@ fn testCrashReport(arena: std.mem.Allocator, entries: usize, entry_bytes: usize,
     return report.items;
 }
 
+test "trace last crash read takes a file of exactly the cap, the most a crash report holds" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const dir = try io_mod.dirRealpathAlloc(a, tmp.dir, ".");
+    const full = try a.alloc(u8, last_crash_max_bytes);
+    @memset(full, 'x');
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "full-crash.jsonl", .data = full });
+    switch (readLastCrashReportAt(a, try std.Io.Dir.path.join(a, &.{ dir, "full-crash.jsonl" }))) {
+        .bytes => |bytes| try std.testing.expectEqual(last_crash_max_bytes, bytes.len),
+        else => return error.TestExpectedBytes,
+    }
+}
+
 test "crash report cap returns a report under the limit unchanged" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -5421,11 +5441,14 @@ test "crash report cap returns a report under the limit unchanged" {
     try std.testing.expect(std.mem.find(u8, capped, "crash_report_truncated") == null);
 }
 
-test "crash report cap treats a report of exactly the limit as too long" {
+test "crash report cap returns a report of exactly the limit unchanged, and cuts one byte more" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const report = try testCrashReport(arena.allocator(), 3, 100, "");
-    const capped = try capCrashReportBytes(std.testing.allocator, report, report.len);
+    const kept = try capCrashReportBytes(std.testing.allocator, report, report.len);
+    defer std.testing.allocator.free(kept);
+    try std.testing.expectEqualStrings(report, kept);
+    const capped = try capCrashReportBytes(std.testing.allocator, report, report.len - 1);
     defer std.testing.allocator.free(capped);
     try std.testing.expect(capped.len < report.len);
     try std.testing.expect(std.mem.find(u8, capped, "crash_report_truncated") != null);
@@ -5505,11 +5528,11 @@ test "crash report cap keeps a crash that /trace reads back, where the full repo
     const full_path = try std.Io.Dir.path.join(a, &.{ dir, "full-crash.jsonl" });
     const capped_path = try std.Io.Dir.path.join(a, &.{ dir, "capped-crash.jsonl" });
     // The uncut report is over the limit, so `/trace` reads it as too_large.
-    try std.testing.expectEqual(std.meta.Tag(io_mod.FileRead).too_large, std.meta.activeTag(io_mod.readRegularFile(a, full_path, limit)));
+    try std.testing.expectEqual(std.meta.Tag(io_mod.FileRead).too_large, std.meta.activeTag(readCrashReportWithin(a, full_path, limit)));
 
     const w = try TestWriter.create();
     defer w.destroy();
-    try writeLastCrashRead(&w.records, io_mod.readRegularFile(a, capped_path, limit), crash_test_now_ms);
+    try writeLastCrashRead(&w.records, readCrashReportWithin(a, capped_path, limit), crash_test_now_ms);
     var trace = try w.trace();
     defer trace.deinit();
     const crash = try trace.one("last_crash");
@@ -5534,7 +5557,7 @@ test "crash report cap keeps only the header when the limit is too small for the
     const report = try testCrashReport(arena.allocator(), 3, 100, "");
     const capped = try capCrashReportBytes(std.testing.allocator, report, 256);
     defer std.testing.allocator.free(capped);
-    try std.testing.expect(capped.len < 256);
+    try std.testing.expect(capped.len <= 256);
 
     var trace = try TestTrace.parse(capped);
     defer trace.deinit();
@@ -5551,7 +5574,7 @@ test "crash report cap holds the limit and valid JSONL at every limit" {
     while (limit <= report.len + 1) : (limit += 1) {
         const capped = try capCrashReportBytes(std.testing.allocator, report, limit);
         defer std.testing.allocator.free(capped);
-        try std.testing.expect(capped.len < limit);
+        try std.testing.expect(capped.len <= limit);
         var trace = try TestTrace.parse(capped);
         defer trace.deinit();
     }

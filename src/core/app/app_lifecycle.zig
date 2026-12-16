@@ -1263,7 +1263,7 @@ const last_shutdown_max_bytes = 64 * 1024;
 
 /// Reads the shutdown breakdown at `path`, up to `last_shutdown_max_bytes`.
 fn readLastShutdownReportAt(alloc: Allocator, path: []const u8) io_mod.FileRead {
-    return io_mod.readRegularFile(alloc, path, last_shutdown_max_bytes);
+    return io_mod.readRegularFile(alloc, path, last_shutdown_max_bytes + 1);
 }
 
 test "last shutdown report read refuses a FIFO at once and reads a regular file" {
@@ -1289,6 +1289,25 @@ test "last shutdown report read refuses a FIFO at once and reads a regular file"
         .bytes => |bytes| try std.testing.expectEqualStrings("{\"total_ms\":1}", bytes),
         else => return error.TestExpectedBytes,
     }
+}
+
+test "last shutdown report read takes a file of exactly last_shutdown_max_bytes, and one byte more is too large" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const dir = try io_mod.dirRealpathAlloc(arena, tmp.dir, ".");
+    const text = try arena.alloc(u8, last_shutdown_max_bytes + 1);
+    @memset(text, ' ');
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "full.json", .data = text[0..last_shutdown_max_bytes] });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "over.json", .data = text });
+
+    switch (readLastShutdownReportAt(arena, try std.Io.Dir.path.join(arena, &.{ dir, "full.json" }))) {
+        .bytes => |bytes| try std.testing.expectEqual(last_shutdown_max_bytes, bytes.len),
+        else => return error.TestExpectedBytes,
+    }
+    try std.testing.expect(std.meta.activeTag(readLastShutdownReportAt(arena, try std.Io.Dir.path.join(arena, &.{ dir, "over.json" }))) == .too_large);
 }
 
 test "shutdown stage trace advances monotonically and records each step when the next begins" {
