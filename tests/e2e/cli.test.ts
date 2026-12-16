@@ -13233,6 +13233,8 @@ describe("cli: ask success", () => {
   for (const [placement, settings, call] of [
     ["direct", {}, { name: "ask_user_question", input: ASK_QUESTION }],
     ["toolbox", { tool_placement: { ask_user_question: "on_demand" } }, { name: "toolbox", input: { run: "ask_user_question", arguments: ASK_QUESTION } }],
+    // A field the tool does not take must not hide that no one can answer.
+    ["direct, with a field the tool does not take", {}, { name: "ask_user_question", input: { ...ASK_QUESTION, multiSelect: true } }],
   ] as const) {
     test(
       `fx ask --json offers no question tool (${placement}), a question call gets an error result, and the session resumes`,
