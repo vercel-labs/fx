@@ -19,6 +19,7 @@ MARKERS = (
     b"inline_tool_images",
     b"child_cooperation",
     b'"type":"command_status"',
+    b"applyCommandStatusLifecycle",
     b"fx could not show the status: out of memory.",
     b"Run the matching hooks for an event",
     b"Watch CI, PRs, logs, or deploys",

@@ -612,7 +612,7 @@ pub fn Runtime(comptime App: type) type {
                 .permission_reviewer_provider = if (comptime @hasDecl(App, "permissionReviewerProvider")) app.permissionReviewerProvider(agent) else null,
                 .tracker = &agent.change_tracker,
                 .mcp_progress = .{ .context = @ptrCast(agent), .show_fn = app_callbacks.Bindings(App).onMcpProgress },
-                .command_status = .{ .context = @ptrCast(agent), .show_fn = app_callbacks.Bindings(App).onCommandStatus },
+                .command_status = if (comptime experiment_build.included) .{ .context = @ptrCast(agent), .show_fn = app_callbacks.Bindings(App).onCommandStatus } else null,
                 .tool_progress = .{ .context = @ptrCast(agent), .show_fn = app_callbacks.Bindings(App).onToolProgress },
                 .nested_tool_lifecycle = .{
                     .context = @ptrCast(agent),

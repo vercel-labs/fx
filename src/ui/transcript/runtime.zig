@@ -7421,11 +7421,11 @@ pub const TranscriptRuntime = struct {
                 progress.id,
                 progress.text,
             ),
-            .command_status => |status| self.applyCommandStatusLifecycle(
+            .command_status => |status| if (comptime experiment_build.included) self.applyCommandStatusLifecycle(
                 alloc,
                 status.id,
                 status.text,
-            ),
+            ) else return null,
             .terminal => |terminal| self.applyTerminalLifecycle(
                 alloc,
                 terminal.id,
@@ -7903,7 +7903,9 @@ pub const TranscriptRuntime = struct {
     ) ![]u8 {
         if (record.phase == .provisional and std.mem.eql(u8, record.tool_name orelse "", name) and !types.isMcpToolName(name)) {
             // The label without the status a command showed after it.
-            if (record.command_status_base) |base| return lifecycleLine(alloc, base);
+            if (comptime experiment_build.included) {
+                if (record.command_status_base) |base| return lifecycleLine(alloc, base);
+            }
             return self.shownToolLine(alloc, record.entry_id);
         }
         return lifecycleStartLine(alloc, name, mcp_tool);
@@ -8006,7 +8008,7 @@ pub const TranscriptRuntime = struct {
                 false,
                 false,
             )) return error.MissingLifecycleTranscriptEntry;
-            record.dropCommandStatusBase(alloc);
+            if (comptime experiment_build.included) record.dropCommandStatusBase(alloc);
             activity_runtime.replaceToolName(alloc, record, owned_name);
             record.activity_kind = activity_kind;
             self.commitLifecycleToolDetailStart(
@@ -8118,7 +8120,7 @@ pub const TranscriptRuntime = struct {
                         place_after_current_transcript,
                         alias_record.phase == .provisional and self.hasVisibleAssistantEntryAfter(alias_record.entry_id),
                     )) return error.MissingLifecycleTranscriptEntry;
-                    self.notebook.lifecycle_state.recordPtr(alias).?.dropCommandStatusBase(alloc);
+                    if (comptime experiment_build.included) self.notebook.lifecycle_state.recordPtr(alias).?.dropCommandStatusBase(alloc);
                 }
                 self.notebook.lifecycle_state.rekeyOwned(
                     alloc,
@@ -8167,7 +8169,7 @@ pub const TranscriptRuntime = struct {
                 place_after_current_transcript,
                 record.phase == .provisional and self.hasVisibleAssistantEntryAfter(record.entry_id),
             )) return error.MissingLifecycleTranscriptEntry;
-            record.dropCommandStatusBase(alloc);
+            if (comptime experiment_build.included) record.dropCommandStatusBase(alloc);
             const first_authoritative = self.notebook.lifecycle_state.promoteOwned(
                 alloc,
                 record,
@@ -8243,7 +8245,7 @@ pub const TranscriptRuntime = struct {
             false,
             false,
         )) return error.MissingLifecycleTranscriptEntry;
-        record.dropCommandStatusBase(alloc);
+        if (comptime experiment_build.included) record.dropCommandStatusBase(alloc);
         return null;
     }
 

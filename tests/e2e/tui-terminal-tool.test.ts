@@ -1664,7 +1664,7 @@ function writeStatusScript(workspace: string): void {
 }
 
 test.skipIf(!tmuxAvailable())(
-  "a command's fx session status shows dim after its running row's own line, a newer one takes its place, and the row's end takes it away",
+  "[dev-experiment:child_cooperation] a command's fx session status shows dim after its running row's own line, a newer one takes its place, and the row's end takes it away",
   async () => {
     const fixture = createFixture("fx-shell-status-row-");
     enableChildCooperation(fixture.home);
@@ -1710,7 +1710,7 @@ test.skipIf(!tmuxAvailable())(
 );
 
 test.skipIf(!tmuxAvailable())(
-  "fx ask in a terminal shows a command's fx session status after its running row, as the TUI does, and the row's end takes it away",
+  "[dev-experiment:child_cooperation] fx ask in a terminal shows a command's fx session status after its running row, as the TUI does, and the row's end takes it away",
   async () => {
     const fixture = createFixture("fx-shell-status-ask-");
     enableChildCooperation(fixture.home);
@@ -1757,7 +1757,7 @@ test.skipIf(!tmuxAvailable())(
 );
 
 test.skipIf(!tmuxAvailable())(
-  "a subagent's command's fx session status shows on that command's own row on the subagent's screen, and goes when the command ends",
+  "[dev-experiment:child_cooperation] a subagent's command's fx session status shows on that command's own row on the subagent's screen, and goes when the command ends",
   async () => {
     const fixture = createFixture("fx-shell-status-child-");
     enableChildCooperation(fixture.home);

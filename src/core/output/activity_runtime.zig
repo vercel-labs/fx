@@ -1,4 +1,5 @@
 const std = @import("std");
+const experiment_build = @import("../config/experiment_build.zig");
 const types = @import("../shared/types.zig");
 
 pub const ToolLifecyclePhase = enum {
@@ -35,7 +36,7 @@ pub const ToolPresentationRecord = struct {
     /// The row's own line, owned, from the first status of the command the
     /// call runs or follows (`fx session status`) until a new line of the
     /// row's own replaces it: each status shows after it.
-    command_status_base: ?[]u8 = null,
+    command_status_base: if (experiment_build.included) ?[]u8 else void = if (experiment_build.included) null else {},
 
     /// Forgets the row's own line kept for a status: a new line of the
     /// row's own replaces it, and the next status shows after the new one.
@@ -586,7 +587,9 @@ fn freeRecord(
 ) void {
     alloc.free(@constCast(record.id.call_id));
     if (record.tool_name) |tool_name| alloc.free(@constCast(tool_name));
-    if (record.command_status_base) |base| alloc.free(base);
+    if (comptime experiment_build.included) {
+        if (record.command_status_base) |base| alloc.free(base);
+    }
 }
 
 test "tool activity start admission describes invalid and finalized identities" {
