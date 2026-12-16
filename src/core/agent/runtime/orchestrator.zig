@@ -9781,6 +9781,12 @@ fn keepExplicitSkillNote(
     return cut;
 }
 
+fn pushSkillNotice(deps: *const AgentRuntimeDeps, notice: []const u8, description_bytes: usize) !void {
+    if (deps.skill_description_notices == .show or description_bytes == 0) return deps.pushContextNotice(notice);
+    debug_trace.logf("skills", "{s}", .{std.mem.trimEnd(u8, notice[0..description_bytes], "\n")});
+    if (description_bytes < notice.len) try deps.pushContextNotice(notice[description_bytes..]);
+}
+
 fn prepareSkillCatalog(
     alloc: Allocator,
     deps: *const AgentRuntimeDeps,
@@ -9800,10 +9806,34 @@ fn prepareSkillCatalog(
     // With toolbox the catalog's text isn't sent, so its shortening isn't
     // news; the menu counts what it leaves out.
     if (!toolbox.isAdvertised(config.advertised_tool_names)) {
-        if (section.notice) |notice| try deps.pushContextNotice(notice);
+        if (section.notice) |notice| try pushSkillNotice(deps, notice, section.description_notice_bytes);
     }
     if (section.diagnostic_notice) |notice| try deps.pushContextNotice(notice);
     return section;
+}
+
+test "tracing shortened skill descriptions keeps a warning from the same catalog" {
+    const support = @import("tests/support.zig");
+    const alloc = std.testing.allocator;
+    var fixture = support.PromptFixture{};
+    var config = fixture.config();
+    config.skill_catalog = .{ .skills = &.{
+        .{ .name = "long", .description = "A long description", .path = "/skills/long", .source = .global_fx },
+        .{ .name = "hidden", .description = "Short", .path = "/skills/\xffhidden", .source = .global_fx },
+    } };
+    config.context_limits.skill_description_bytes = .{ .value = .{ .bytes = 5 }, .source = .command_line };
+    for ([_]bool{ false, true }) |trace| {
+        var fake = support.FakeAgentRuntimeDeps.init(alloc);
+        defer fake.deinit();
+        var deps = fake.deps();
+        if (trace) deps.skill_description_notices = .trace;
+        var section = (try prepareSkillCatalog(alloc, &deps, config, null)).?;
+        defer section.deinit(alloc);
+        try std.testing.expectEqual(@as(usize, 1), fake.context_notices.items.len);
+        const shown = fake.context_notices.items[0];
+        try std.testing.expect(std.mem.find(u8, shown, "1 skill was left out") != null);
+        try std.testing.expectEqual(!trace, std.mem.find(u8, shown, "skill_description_bytes") != null);
+    }
 }
 
 /// The toolbox menu for this request: the one this conversation sent first,
@@ -9841,7 +9871,7 @@ fn toolboxMenu(
     if (descriptions_limited > 0) {
         var notice: std.Io.Writer.Allocating = .init(arena);
         skill_runtime.writeDescriptionsShortened(&notice.writer, descriptions_limited, config.context_limits) catch return error.OutOfMemory;
-        try deps.pushContextNotice(notice.written());
+        try pushSkillNotice(deps, notice.written(), notice.written().len);
     }
     try appendMcpServerEntries(arena, &entries, config.toolbox_mcp_servers, config.toolbox_mcp_tools, kept);
     for (config.toolbox_behind) |name| {
