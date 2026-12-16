@@ -55,11 +55,10 @@ const fact_col: usize = 12;
 /// sign-in link, a confirmation's question and detail, and every message,
 /// such as `no matching servers.`.
 const row_indent: usize = 2;
-/// The most columns a tool's name takes before its description.
+/// The fewest columns a tool's name column has (`toolNameWidth`).
 const tool_name_width: usize = 20;
-/// The column a tool's description starts at, two columns after the widest
-/// name, and below which it has no room.
-const tool_description_col: usize = row_indent + tool_name_width + 2;
+/// The columns between a tool's name column and its description.
+const tool_name_gap: usize = 2;
 
 pub const Projection = struct {
     state: menu.State = .{},
@@ -124,7 +123,7 @@ pub const Projection = struct {
         const address = try p.addressRows(arena, r, width);
         var l = p.layout(r);
         l.waiting = address.len;
-        return .{ .row = r, .layout = l, .address = address };
+        return .{ .row = r, .layout = l, .address = address, .tool_name_width = toolNameWidth(menu.toolsFor(r, p.tools), width) };
     }
 
     /// The sign-in address while the open server waits for the browser; null
@@ -216,7 +215,27 @@ const ServerScreen = struct {
     layout: menu.Layout,
     /// The waiting address's rows below the heading (`Projection.addressRows`).
     address: []const []const u8,
+    /// The tools' name column (`toolNameWidth`).
+    tool_name_width: usize = tool_name_width,
 };
+
+/// The columns of a server screen's tool name column at `width`: its widest
+/// tool name as a row draws it, at least `tool_name_width` and at most half
+/// the row after its indent. Every tool counts, so typing a filter never
+/// moves the descriptions. A name wider than the column is cut in its
+/// middle (`toolRow`).
+fn toolNameWidth(tools: menu.Tools, width: u16) usize {
+    const most = (@as(usize, width) -| row_indent) / 2;
+    var widest: usize = 0;
+    switch (tools) {
+        .ready => |all| for (all) |tool| {
+            widest = @max(widest, row_text.terminalSafeSingleLineWidth(tool.name));
+            if (widest >= most) break;
+        },
+        else => {},
+    }
+    return @max(tool_name_width, @min(widest, most));
+}
 
 /// Test builds only: how many times `Projection.addressRows` wrapped an address.
 var test_address_builds: if (builtin.is_test) usize else void = if (builtin.is_test) 0 else {};
@@ -615,7 +634,7 @@ fn serverLine(alloc: Allocator, arena: Allocator, p: Projection, s: ServerScreen
     const cs = menu.choices(r, &buf);
     const at = line - l.lead;
     if (at < cs.len) {
-        const selected = p.state.cursor == at;
+        const selected = std.meta.eql(l.selected(p.state.selection), menu.Item{ .choice = at });
         const style = if (selected) ui_render.selected_completion_style else ui_render.dim_style;
         var row: Row = .empty;
         errdefer row.deinit(alloc);
@@ -700,7 +719,7 @@ fn serverLine(alloc: Allocator, arena: Allocator, p: Projection, s: ServerScreen
     };
     const ti = after - 2 - l.waiting;
     const tool = menu.nthTool(tools, p.filter, ti) orelse return .empty;
-    return toolRow(alloc, tool, p.state.cursor == cs.len + ti, width);
+    return toolRow(alloc, tool, std.meta.eql(l.selected(p.state.selection), menu.Item{ .tool = ti }), width, s.tool_name_width);
 }
 
 /// The question of an in-place confirmation, then its answers, after the
@@ -726,28 +745,29 @@ fn appendInPlaceConfirmation(alloc: Allocator, arena: Allocator, row: *Row, p: P
     if (room < answers_width) try row.appendSlice(alloc, ui_render.reset_style);
 }
 
-/// A tool's row: its name, and its description from `tool_description_col`.
-/// Below that column the description has no room, and the name takes what
-/// the row has after its indent.
-fn toolRow(alloc: Allocator, tool: menu.Tool, selected: bool, width: u16) !Row {
+/// A tool's row: its name in a column `name_width` wide (`toolNameWidth`),
+/// cut in its middle when wider, so tools that differ only at the end stay
+/// apart, then its description. Where the row ends before the description's
+/// column, the name takes what the row has after its indent.
+fn toolRow(alloc: Allocator, tool: menu.Tool, selected: bool, width: u16, name_width: usize) !Row {
     var row: Row = .empty;
     errdefer row.deinit(alloc);
+    const description_col = row_indent + name_width + tool_name_gap;
     try row.appendSlice(alloc, if (selected) ui_render.selected_completion_style else ui_render.dim_style);
     try row.appendNTimes(alloc, ' ', @min(row_indent, width));
-    try row_text.appendTerminalSafeSingleLine(alloc, &row, tool.name, @min(tool_name_width, @as(usize, width) -| row_indent));
-    try row_text.appendSpacesToColumn(alloc, &row, @min(tool_description_col, width));
-    try row_text.appendTerminalSafeSingleLine(alloc, &row, tool.description, @as(usize, width) -| tool_description_col);
+    try row_text.appendTerminalSafeSingleLineMiddleEllipsized(alloc, &row, tool.name, @min(name_width, @as(usize, width) -| row_indent));
+    try row_text.appendSpacesToColumn(alloc, &row, @min(description_col, width));
+    try row_text.appendTerminalSafeSingleLine(alloc, &row, tool.description, @as(usize, width) -| description_col);
     try row.appendSlice(alloc, ui_render.reset_style);
     return row;
 }
 
-fn serverRow(alloc: Allocator, arena: Allocator, shown: Projection, s: ServerScreen, index: u16, width: u16, row_count: u16) !Row {
+fn serverRow(alloc: Allocator, arena: Allocator, p: Projection, s: ServerScreen, index: u16, width: u16, row_count: u16) !Row {
     if (index == 0) return title(alloc, s.row.status.name, width);
     const l = s.layout;
     // A filter typed since the last key can leave fewer items than the
-    // selection's place; draw it on the last one left.
-    var p = shown;
-    p.state.cursor = @min(p.state.cursor, l.selectable() -| 1);
+    // selection's place: the layout reads the selection where the menu's
+    // next key finds it (`Layout.selected`, `Layout.position`).
     const window: usize = row_count - 1;
     if (l.lines() <= window) return serverLine(alloc, arena, p, s, index - 1, width);
     const v = scrolled(p.state, l, window);
@@ -765,10 +785,12 @@ const Scrolled = struct { top: usize, lines: usize, below: usize };
 fn scrolled(state: menu.State, l: menu.Layout, window: usize) Scrolled {
     const shown = @max(window -| 1, 1);
     var top = @min(state.top, l.lines() - shown);
-    const at = l.line(state.cursor);
+    const position = l.position(state.selection);
+    const at = l.line(position);
     if (at < top) top = at;
     if (at >= top + shown) top = at + 1 - shown;
-    if (state.cursor == 0) top = 0;
+    top = @min(top, l.lines() - shown);
+    if (position == 0) top = 0;
     var lines = window;
     if (top + lines < l.lines()) lines -= 1;
     lines = @min(lines, l.lines() - top);
@@ -976,8 +998,8 @@ fn shownServerCount(p: Projection) usize {
 
 fn serverHints(p: Projection) []const []const u8 {
     const r = p.openRow() orelse return &.{"esc back"};
-    var buf: [menu.max_choices]menu.Choice = undefined;
-    if (p.state.cursor >= menu.choices(r, &buf).len) return &.{ "↑↓ navigate     esc back", "↑↓ move  esc back", "esc" };
+    const on_choice = if (p.layout(r).selected(p.state.selection)) |item| item == .choice else false;
+    if (!on_choice) return &.{ "↑↓ navigate     esc back", "↑↓ move  esc back", "esc" };
     return &.{ "↑↓ navigate     enter run     esc back", "↑↓ move  enter run  esc", "enter run  esc back", "enter esc" };
 }
 
@@ -1427,7 +1449,7 @@ test "a server's screen: facts, choices with their commands, then tools" {
         \\
     , text);
     // On a tool, Enter does nothing, so the hint doesn't offer it.
-    p.state.cursor = 2;
+    p.state.selection = .{ .region = .tool };
     try testing.expectEqualStrings("↑↓ navigate     esc back", hintVariants(p)[0]);
 }
 
@@ -1466,6 +1488,58 @@ test "a tool filter on a server's screen keeps the panel's height" {
         const text = try render(p, 88);
         defer testing.allocator.free(text);
         try testing.expect(std.mem.find(u8, text, "create_issue") == null or std.mem.eql(u8, filter, "issue"));
+    }
+}
+
+test "a tool filter that keeps no tool, or waits for the tools, draws nothing selected and offers no Enter" {
+    const rows = [_]menu.Row{.{ .status = testStatus("fixture", .ready), .target = "https://h/mcp" }};
+    const tools = [_]menu.Tool{.{ .name = "echo", .description = "Echo text" }};
+    for ([_]menu.Tools{ .{ .ready = &tools }, .loading }) |listed| {
+        var p: Projection = .{ .rows = &rows, .tools = listed };
+        menu.open(&p.state);
+        _ = menu.press(&p.state, .{ .rows = &rows }, .enter);
+        p.filter = if (listed == .ready) "zzz" else "echo";
+        menu.filterChanged(&p.state, .{ .rows = &rows, .open = rows[0], .layout = p.layout(rows[0]) });
+        _ = menu.settle(&p.state, .{ .rows = &rows, .open = rows[0], .layout = p.layout(rows[0]) });
+        const drawn = try composeRows(testing.allocator, p, 88, try menuRowCount(testing.allocator, p, 88, max_inline_rows));
+        defer {
+            for (drawn) |*row| row.deinit(testing.allocator);
+            testing.allocator.free(drawn);
+        }
+        var removes: usize = 0;
+        for (drawn) |row| {
+            if (std.mem.find(u8, row.items, "Remove") == null) continue;
+            removes += 1;
+            try testing.expect(!std.mem.startsWith(u8, row.items, ui_render.selected_completion_style));
+        }
+        try testing.expectEqual(@as(usize, 1), removes);
+        try testing.expectEqualStrings("↑↓ navigate     esc back", hintVariants(p)[0]);
+    }
+}
+
+test "on a short panel, a tool filter that keeps no tool, or waits for the tools, still shows why" {
+    const rows = [_]menu.Row{.{ .status = testStatus("fixture", .ready), .target = "https://h/mcp" }};
+    const tools = [_]menu.Tool{.{ .name = "echo", .description = "Echo text" }};
+    for ([_]menu.Tools{ .{ .ready = &tools }, .loading }) |listed| {
+        for ([_]u16{ 3, 4, 5, 6, 8 }) |budget| {
+            var p: Projection = .{ .rows = &rows, .tools = listed };
+            menu.open(&p.state);
+            _ = menu.press(&p.state, .{ .rows = &rows }, .enter);
+            p.state.window = serverWindow(budget);
+            p.filter = if (listed == .ready) "zzz" else "echo";
+            const l = menu.serverLayout(rows[0], p.tools, p.filter, p.state.window);
+            try testing.expect(l.lines() > l.window);
+            menu.filterChanged(&p.state, .{ .rows = &rows, .open = rows[0], .layout = l });
+            _ = menu.settle(&p.state, .{ .rows = &rows, .open = rows[0], .layout = l });
+            const text = try renderIn(p, 88, budget);
+            defer testing.allocator.free(text);
+            const why = if (listed == .ready) "  no matching tools.\n" else "loading tools…\n";
+            try testing.expect(std.mem.find(u8, text, why) != null);
+            // Only the row kept for what's below stays blank.
+            try testing.expect(!std.mem.endsWith(u8, text, "\n\n\n"));
+            // The panel scrolls the lines as the menu's next key finds them.
+            try testing.expectEqual(p.state.top, scrolled(p.state, l, p.state.window).top);
+        }
     }
 }
 
@@ -1893,12 +1967,12 @@ test "composeRows draws each row as composeRow does, and prepares a confirmation
     }
 }
 
-/// A server's screen in `rows` with its `cursor`th choice pressed.
-fn testConfirm(rows: *const [1]menu.Row, cursor: usize) Projection {
+/// A server's screen in `rows` with its `choice`th choice pressed.
+fn testConfirm(rows: *const [1]menu.Row, choice: usize) Projection {
     var p: Projection = .{ .rows = rows, .tools = .{ .ready = &.{} } };
     menu.open(&p.state);
     _ = menu.press(&p.state, .{ .rows = rows }, .enter);
-    p.state.cursor = cursor;
+    p.state.selection = .{ .index = choice };
     _ = menu.press(&p.state, .{ .rows = rows, .open = rows[0], .layout = p.layout(rows[0]) }, .enter);
     return p;
 }
@@ -1968,7 +2042,7 @@ test "Remove asks on its own row, at the same size" {
     menu.open(&p.state);
     _ = menu.press(&p.state, .{ .rows = &rows }, .enter);
     // Log out, then Remove.
-    p.state.cursor = 1;
+    p.state.selection = .{ .index = 1 };
     const server_rows = try menuRowCount(testing.allocator, p, 88, 40);
     _ = menu.press(&p.state, .{ .rows = &rows, .open = rows[0], .layout = p.layout(rows[0]) }, .enter);
     try testing.expectEqual(menu.Screen.confirm, p.state.screen);
@@ -2192,6 +2266,129 @@ test "a tool's description starts two columns after the widest name" {
     }
 }
 
+/// The tool rows of a server's screen: the rows after its `Tools` heading.
+fn toolRowsOf(text: []const u8) []const u8 {
+    const heading = "\n  Tools\n";
+    return text[std.mem.find(u8, text, heading).? + heading.len ..];
+}
+
+test "a tool's name column grows to the widest name, up to half the row, and cuts a longer name in its middle" {
+    var rep = testStatus("reports", .ready);
+    rep.tools = 3;
+    const rows = [_]menu.Row{.{ .status = rep, .target = "https://r/mcp" }};
+    const tools = [_]menu.Tool{
+        .{ .name = "export_quarterly_report_pdf", .description = "Export the quarterly report as a PDF." },
+        .{ .name = "export_quarterly_report_csv", .description = "Export the quarterly report as CSV." },
+        .{ .name = "echo", .description = "Echo text." },
+    };
+    var p: Projection = .{ .rows = &rows, .tools = .{ .ready = &tools } };
+    menu.open(&p.state);
+    _ = menu.press(&p.state, .{ .rows = &rows }, .enter);
+    const Case = struct { width: u16, tools: []const u8 };
+    const cases = [_]Case{
+        // Wide, the names show whole: the column is 27, the widest name.
+        .{ .width = 160, .tools =
+        \\  export_quarterly_report_pdf  Export the quarterly report as a PDF.
+        \\  export_quarterly_report_csv  Export the quarterly report as CSV.
+        \\  echo                         Echo text.
+        \\
+        },
+        // Half of the 48 columns after the indent is 24, so the names lose
+        // their middle and keep the ends that tell them apart.
+        .{ .width = 50, .tools =
+        \\  export_quart…_report_pdf  Export the quarterly …
+        \\  export_quart…_report_csv  Export the quarterly …
+        \\  echo                      Echo text.
+        \\
+        },
+        // The column never takes fewer than 20.
+        .{ .width = 40, .tools =
+        \\  export_qua…eport_pdf  Export the quar…
+        \\  export_qua…eport_csv  Export the quar…
+        \\  echo                  Echo text.
+        \\
+        },
+    };
+    for (cases) |case| {
+        const text = try render(p, case.width);
+        defer testing.allocator.free(text);
+        try testing.expectEqualStrings(case.tools, toolRowsOf(text));
+    }
+    // A filter keeps the column of every tool, so the descriptions stay put.
+    p.filter = "echo";
+    const filtered = try render(p, 160);
+    defer testing.allocator.free(filtered);
+    try testing.expectEqualStrings("  echo                         Echo text.", std.mem.trimEnd(u8, toolRowsOf(filtered), "\n"));
+}
+
+test "a tool's name column measures each name as its row draws it" {
+    var srv = testStatus("odd", .ready);
+    srv.tools = 3;
+    const rows = [_]menu.Row{.{ .status = srv, .target = "https://o/mcp" }};
+    // 26 columns: 3 wide characters, then 20 ASCII ones. A control byte
+    // draws as its escape, wider than the byte, and a name too long to
+    // measure whole is wider than any column.
+    const wide = [_]menu.Tool{ .{ .name = "検索ツ" ++ text_utils.repeat("x", 20), .description = "wide" }, .{ .name = "a\x1bb", .description = "escaped" } };
+    const huge = wide ++ [_]menu.Tool{.{ .name = text_utils.repeat("y", 5000), .description = "huge" }};
+    const Case = struct { tools: []const menu.Tool, widest: usize };
+    for ([_]Case{ .{ .tools = &wide, .widest = 26 }, .{ .tools = &huge, .widest = std.math.maxInt(u16) } }) |case| {
+        var p: Projection = .{ .rows = &rows, .tools = .{ .ready = case.tools } };
+        menu.open(&p.state);
+        _ = menu.press(&p.state, .{ .rows = &rows }, .enter);
+        var width: u16 = 1;
+        while (width <= 200) : (width += 1) {
+            const text = try render(p, width);
+            defer testing.allocator.free(text);
+            if (std.mem.find(u8, text, "\n  Tools\n") == null) continue;
+            // Every description starts two columns after the name column:
+            // the widest name, at least 20 and at most half the row after
+            // its indent.
+            const half = (@as(usize, width) - row_indent) / 2;
+            const column = row_indent + @max(tool_name_width, @min(case.widest, half)) + tool_name_gap;
+            var lines = std.mem.splitScalar(u8, toolRowsOf(text), '\n');
+            while (lines.next()) |line| {
+                for ([_][]const u8{ "wide", "escaped", "huge" }) |description| {
+                    const at = std.mem.find(u8, line, description) orelse continue;
+                    try testing.expectEqual(column, display_width.visibleWidth(line[0..at]));
+                }
+            }
+        }
+    }
+}
+
+test "a tool's name column counts emoji sequences, flattened whitespace, and escapes as its row draws them" {
+    const Case = struct { name: []const u8, drawn: usize };
+    const cases = [_]Case{
+        // A heart with its emoji variation selector takes two columns.
+        .{ .name = "\u{2764}\u{fe0f}export_quarterly_report", .drawn = 25 },
+        // A waving hand with its skin tone is one emoji, two columns.
+        .{ .name = "\u{1f44b}\u{1f3fd}" ++ text_utils.repeat("w", 22), .drawn = 24 },
+        // Leading spaces go, and a run of tabs and line breaks is one space.
+        .{ .name = text_utils.repeat(" ", 40) ++ "echo", .drawn = 4 },
+        .{ .name = "tab\tseparated\t\ttool\r\nname\n\n\nhere", .drawn = 28 },
+        // A control byte draws as its four-column escape.
+        .{ .name = "ctl\x1b" ++ text_utils.repeat("z", 20), .drawn = 27 },
+    };
+    for (cases) |case| {
+        var srv = testStatus("odd", .ready);
+        srv.tools = 1;
+        const rows = [_]menu.Row{.{ .status = srv, .target = "https://o/mcp" }};
+        const tools = [_]menu.Tool{.{ .name = case.name, .description = "the description" }};
+        var p: Projection = .{ .rows = &rows, .tools = .{ .ready = &tools } };
+        menu.open(&p.state);
+        _ = menu.press(&p.state, .{ .rows = &rows }, .enter);
+        for ([_]u16{ 80, 160 }) |width| {
+            const text = try render(p, width);
+            defer testing.allocator.free(text);
+            const tool_row = std.mem.trimEnd(u8, toolRowsOf(text), "\n");
+            // Every name fits half of either row, so it shows whole.
+            try testing.expect(std.mem.find(u8, tool_row, "…") == null);
+            const at = std.mem.find(u8, tool_row, "the description").?;
+            try testing.expectEqual(row_indent + @max(tool_name_width, case.drawn) + tool_name_gap, display_width.visibleWidth(tool_row[0..at]));
+        }
+    }
+}
+
 test "the menu's messages start at the rows' indent" {
     // An empty list: what it has, and how to add one.
     var empty: Projection = .{};
@@ -2330,7 +2527,7 @@ test "a frame wraps the waiting address once for all its rows" {
     const waiting = testWaiting(&rows, odd);
     // Remove asks on the server's own screen, which keeps the address.
     var removing = waiting;
-    removing.state.cursor = 2;
+    removing.state.selection = .{ .index = 2 };
     _ = menu.press(&removing.state, .{ .rows = &rows, .open = rows[0], .layout = removing.layout(rows[0]) }, .enter);
     try testing.expectEqual(menu.Choice.remove, removing.state.confirm.?);
     var done = waiting;
@@ -2546,7 +2743,7 @@ test "an in-place confirmation cut at the row's edge closes its style" {
     var removing: Projection = .{ .rows = &rows, .tools = .{ .ready = &.{} } };
     menu.open(&removing.state);
     _ = menu.press(&removing.state, .{ .rows = &rows }, .enter);
-    removing.state.cursor = 1;
+    removing.state.selection = .{ .index = 1 };
     _ = menu.press(&removing.state, .{ .rows = &rows, .open = rows[0], .layout = removing.layout(rows[0]) }, .enter);
     try testing.expectEqual(menu.Choice.remove, removing.state.confirm.?);
     for ([_]bool{ false, true }) |answer_no| {
@@ -2594,7 +2791,7 @@ test "every row of the list and of a server's screen fits a narrow panel, its te
     _ = menu.press(&screen.state, .{ .rows = &rows }, .enter);
     // Remove asks on its own row.
     var removing = screen;
-    removing.state.cursor = 1;
+    removing.state.selection = .{ .index = 1 };
     _ = menu.press(&removing.state, .{ .rows = &rows, .open = rows[0], .layout = removing.layout(rows[0]) }, .enter);
     try testing.expectEqual(menu.Choice.remove, removing.state.confirm.?);
     var answer_no = removing;
@@ -2613,7 +2810,8 @@ test "every row of the list and of a server's screen fits a narrow panel, its te
     try testing.expect(std.mem.find(u8, narrow_list, "\n  project…\n") != null);
     const narrow_screen = try renderIn(screen, 6, 40);
     defer testing.allocator.free(narrow_screen);
-    for ([_][]const u8{ "\n  Log…\n", "\n  Rem…\n", "\n  cre…\n" }) |row| try testing.expect(std.mem.find(u8, narrow_screen, row) != null);
+    // A tool's name loses its middle, as on a wide row (`toolRow`).
+    for ([_][]const u8{ "\n  Log…\n", "\n  Rem…\n", "\n  cr…e\n" }) |row| try testing.expect(std.mem.find(u8, narrow_screen, row) != null);
     // Too narrow for the question, the answers are cut at the row's edge.
     const narrow_question = try renderIn(removing, 8, 40);
     defer testing.allocator.free(narrow_question);

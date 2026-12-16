@@ -11,10 +11,12 @@ from scripts.tests.workflow_text import (
     comment_out,
     first_code_line,
     has_line,
+    key_value,
     permissions_entries,
     read_workflow,
     run_script,
     step_index,
+    top_level_block,
     trigger_blocks,
     workflow_files,
     workflow_jobs,
@@ -188,6 +190,51 @@ class TriggerBlocksTests(unittest.TestCase):
             with self.subTest(on=on), self.assertRaises(AssertionError):
                 trigger_blocks(on + "jobs:\n")
 
+    def test_a_setting_under_an_empty_trigger_raises(self) -> None:
+        # The deep review of #6524: YAML refuses a block under `{}`, but the
+        # setting read as part of the trigger.
+        for on in ("on:\n  workflow_dispatch: {}\n    inputs:\n", "on:\n  workflow_dispatch: {} # none\n      inputs: x\n"):
+            with self.subTest(on=on), self.assertRaisesRegex(AssertionError, "under 'workflow_dispatch: {}'"):
+                trigger_blocks(on + "jobs:\n")
+        self.assertEqual({"workflow_dispatch": "    # inputs:\n"}, trigger_blocks("on:\n  workflow_dispatch: {}\n    # inputs:\njobs:\n"))
+
+
+class TopLevelBlockTests(unittest.TestCase):
+    def test_a_header_may_end_in_a_comment_after_a_space_or_a_tab(self) -> None:
+        for header in ("concurrency:", "concurrency: ", "concurrency: # one", "concurrency:\t# one"):
+            with self.subTest(header=header):
+                self.assertEqual("  group: g\n", top_level_block(f"{header}\n  group: g\njobs:\n", "concurrency"))
+
+    def test_a_one_line_value_opens_no_block(self) -> None:
+        # The deep review of #6524: YAML refuses a block under a one-line
+        # value, but `concurrency: my-group` opened one.
+        for header in ("concurrency: my-group", "concurrency: {}", "concurrency:#one"):
+            with self.subTest(header=header), self.assertRaisesRegex(AssertionError, "no top-level 'concurrency'"):
+                top_level_block(f"{header}\n  group: g\njobs:\n", "concurrency")
+
+
+class KeyValueTests(unittest.TestCase):
+    def test_it_reads_the_one_line_value_at_the_indent(self) -> None:
+        job = "    runs-on: x\n    name: Build # shown\n    steps:\n      - name: Step\n        name: deeper\n"
+        self.assertEqual("Build", key_value(job, "    ", "name"))
+        self.assertEqual("a#b", key_value("    name: a#b\n", "    ", "name"))
+        self.assertEqual("Build", key_value("    name:\tBuild\t#\ttab\n", "    ", "name"))
+        self.assertIsNone(key_value("    runs-on: x\n      name: deeper\n", "    ", "name"))
+
+    def test_an_empty_or_comment_value_is_empty(self) -> None:
+        # YAML reads each of these as no value, so none reads the next line.
+        for line in ("    name:", "    name: ", "    name:   ", "    name: # shown", "    name:\t#"):
+            with self.subTest(line=line):
+                self.assertEqual("", key_value(f"{line}\n    needs: [a]\n", "    ", "name"))
+
+    def test_a_key_yaml_reads_otherwise_raises(self) -> None:
+        for text, message in (
+            ("    name:#note\n", "not a whole name: line"),
+            ("    name: a\n    name: b\n", "a second name: key"),
+        ):
+            with self.subTest(text=text), self.assertRaisesRegex(AssertionError, message):
+                key_value(text, "    ", "name")
+
 
 class PermissionsEntriesTests(unittest.TestCase):
     def test_it_reads_a_block_or_a_one_line_value(self) -> None:
@@ -303,6 +350,15 @@ class RunScriptTests(unittest.TestCase):
         step = "        run: |\n          echo one\n         echo two\n"
         with self.assertRaisesRegex(ValueError, "left of the run block's indent"):
             run_script(step, "        ")
+
+    def test_a_tab_in_the_indent_is_refused(self) -> None:
+        # The deep review of #6524: a tab-indented line ended the block, so
+        # its later lines dropped out of the script unseen.
+        for line in ("\techo two", "        \techo two", "  \t      echo two"):
+            with self.subTest(line=line), self.assertRaisesRegex(AssertionError, "a tab in the indent"):
+                run_script(f"        run: |\n          echo one\n{line}\n", "        ")
+        # A tab past the block's indent is part of the script, as in YAML.
+        self.assertEqual("echo one\n\techo two", run_script("        run: |\n          echo one\n          \techo two\n", "        "))
 
 
 class FirstCodeLineTests(unittest.TestCase):

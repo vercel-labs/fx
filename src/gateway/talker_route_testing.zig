@@ -1,4 +1,5 @@
-//! The harness the Fast Talker tests of the Codex and Grok routes share:
+//! The harness the Fast Talker tests of the Codex, Grok, and Google routes
+//! share:
 //! real attempts (`src/core/talker/talker.zig`) sent on the route's real
 //! transport to a loopback `responses_test_server.Server`, with AI Gateway's
 //! chat URL on a trap server that must get no request, and a main agent
@@ -26,12 +27,79 @@ pub const replies = struct {
     pub const main = textEvents("The database tests passed.");
 };
 
+/// The protocols a custom connection speaks (`configured_provider.Protocol`).
+pub const CustomProtocol = enum { chat, responses, messages };
+
+/// Replies in each protocol a custom connection speaks, as event streams:
+/// a text reply and a call of one tool.
+pub const custom_replies = struct {
+    pub const status_json = "{\"intent\":\"status\",\"reply\":\"It's still running.\"}";
+
+    pub fn text(comptime protocol: CustomProtocol, comptime body: []const u8) []const u8 {
+        const quoted = comptime test_server.jsonString(body);
+        return comptime switch (protocol) {
+            .chat => chatChunk("{\"role\":\"assistant\",\"content\":" ++ quoted ++ "}", "null") ++ chatEnd("stop"),
+            .responses => textEvents(body),
+            .messages => messagesStart() ++
+                messagesEvent("content_block_start", "{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}") ++
+                messagesEvent("content_block_delta", "{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":" ++ quoted ++ "}}") ++
+                messagesEnd("end_turn"),
+        };
+    }
+
+    /// A call of tool `name` with the JSON object `arguments`.
+    pub fn call(comptime protocol: CustomProtocol, comptime name: []const u8, comptime arguments: []const u8) []const u8 {
+        const quoted = comptime test_server.jsonString(arguments);
+        return comptime switch (protocol) {
+            .chat => chatChunk("{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"call_1\",\"index\":0,\"type\":\"function\",\"function\":{\"name\":\"" ++ name ++ "\",\"arguments\":" ++ quoted ++ "}}]}", "null") ++ chatEnd("tool_calls"),
+            .responses => responsesItem("added", name, quoted) ++ responsesItem("done", name, quoted) ++
+                "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"usage\":{\"input_tokens\":120,\"output_tokens\":18}}}\n\n",
+            .messages => messagesStart() ++
+                messagesEvent("content_block_start", "{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"call_1\",\"name\":\"" ++ name ++ "\",\"input\":{}}}") ++
+                messagesEvent("content_block_delta", "{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":" ++ quoted ++ "}}") ++
+                messagesEnd("tool_use"),
+        };
+    }
+
+    fn chatChunk(comptime delta: []const u8, comptime finish: []const u8) []const u8 {
+        return "data: {\"id\":\"chat-1\",\"object\":\"chat.completion.chunk\",\"model\":\"served\",\"choices\":[{\"index\":0,\"delta\":" ++ delta ++ ",\"finish_reason\":" ++ finish ++ "}]}\n\n";
+    }
+
+    fn chatEnd(comptime finish: []const u8) []const u8 {
+        return chatChunk("{}", "\"" ++ finish ++ "\"") ++
+            "data: {\"id\":\"chat-1\",\"object\":\"chat.completion.chunk\",\"model\":\"served\",\"choices\":[],\"usage\":{\"prompt_tokens\":120,\"completion_tokens\":18,\"total_tokens\":138}}\n\n" ++
+            "data: [DONE]\n\n";
+    }
+
+    fn responsesItem(comptime phase: []const u8, comptime name: []const u8, comptime quoted: []const u8) []const u8 {
+        return "data: {\"type\":\"response.output_item." ++ phase ++ "\",\"output_index\":0,\"item\":{\"type\":\"function_call\",\"call_id\":\"call_1\",\"name\":\"" ++ name ++ "\",\"arguments\":" ++ quoted ++ "}}\n\n";
+    }
+
+    fn messagesEvent(comptime kind: []const u8, comptime data: []const u8) []const u8 {
+        return "event: " ++ kind ++ "\ndata: " ++ data ++ "\n\n";
+    }
+
+    fn messagesStart() []const u8 {
+        return messagesEvent("message_start", "{\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"served\",\"content\":[],\"usage\":{\"input_tokens\":120,\"output_tokens\":0}}}");
+    }
+
+    fn messagesEnd(comptime stop_reason: []const u8) []const u8 {
+        return messagesEvent("content_block_stop", "{\"type\":\"content_block_stop\",\"index\":0}") ++
+            messagesEvent("message_delta", "{\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"" ++ stop_reason ++ "\"},\"usage\":{\"output_tokens\":18}}") ++
+            messagesEvent("message_stop", "{\"type\":\"message_stop\"}");
+    }
+};
+
 pub const Route = struct {
     provider: stream_provider.Provider,
     provider_id: model_provider.ProviderId,
     /// The variable that points the route at a loopback server.
     endpoint_env: []const u8,
-    catalog: []const model_catalog.ModelCatalogEntry,
+    /// What that variable names on the server: the endpoint itself, or the
+    /// base the adapter adds its own path to.
+    endpoint_path: []const u8 = "/responses",
+    /// The catalog's entries, or null while it has not answered.
+    catalog: ?[]const model_catalog.ModelCatalogEntry,
     authoritative: bool,
     /// The main agent's model.
     main_model: []const u8,
@@ -50,7 +118,6 @@ pub const Harness = struct {
     route: Route,
     server: *test_server.Server,
     trap: *test_server.Server,
-    urls: [2][]u8,
     env: *raw_answer_testing.Env,
     collector: Collector,
     attempts: *talker.Attempts,
@@ -59,29 +126,38 @@ pub const Harness = struct {
     /// `answers`, in the order they come. The caller frees the result with
     /// `stop`.
     pub fn start(alloc: Allocator, io: std.Io, route: Route, answers: []const Reply) !*Harness {
-        const self = try alloc.create(Harness);
-        errdefer alloc.destroy(self);
         const server = try test_server.Server.start(alloc, io, answers);
         errdefer server.stop();
+        const url = try server.url(alloc, route.endpoint_path);
+        defer alloc.free(url);
+        return adopt(alloc, io, route, server, &.{.{ route.endpoint_env, url }});
+    }
+
+    /// Takes `server`, which the route already sends to, such as a custom
+    /// connection whose settings name its URL, and sets the environment
+    /// `env` beside AI Gateway's trap URL. The caller frees the result
+    /// with `stop`, which also stops `server`.
+    pub fn adopt(alloc: Allocator, io: std.Io, route: Route, server: *test_server.Server, env: []const [2][]const u8) !*Harness {
+        const self = try alloc.create(Harness);
+        errdefer alloc.destroy(self);
         const trap = try test_server.Server.start(alloc, io, &.{.silent});
         errdefer trap.stop();
-        const url = try server.url(alloc, "/responses");
-        errdefer alloc.free(url);
         const trap_url = try trap.url(alloc, "/v1/chat/completions");
-        errdefer alloc.free(trap_url);
-        const env = try raw_answer_testing.Env.install(alloc, &.{
-            .{ route.endpoint_env, url },
-            .{ "FX_TEST_GATEWAY_CHAT_URL", trap_url },
-        });
-        errdefer env.deinit();
+        defer alloc.free(trap_url);
+        var pairs: std.ArrayList([2][]const u8) = .empty;
+        defer pairs.deinit(alloc);
+        try pairs.appendSlice(alloc, env);
+        try pairs.append(alloc, .{ "FX_TEST_GATEWAY_CHAT_URL", trap_url });
+        // The environment map keeps its own copies.
+        const installed = try raw_answer_testing.Env.install(alloc, pairs.items);
+        errdefer installed.deinit();
         self.* = .{
             .alloc = alloc,
             .io = io,
             .route = route,
             .server = server,
             .trap = trap,
-            .urls = .{ url, trap_url },
-            .env = env,
+            .env = installed,
             .collector = .{ .io = io },
             .attempts = undefined,
         };
@@ -95,13 +171,12 @@ pub const Harness = struct {
         self.server.stop();
         self.trap.stop();
         self.env.deinit();
-        for (self.urls) |url| self.alloc.free(url);
         self.alloc.destroy(self);
     }
 
-    /// The route a steer with `settings` takes on this route.
-    fn routeOf(self: *Harness, settings: *const fast_talker.Settings) fast_talker.Route {
-        return talker.routeFor(settings, self.route.provider_id, self.route.main_model, .{
+    /// The route a steer with `settings` takes on `connection`.
+    fn routeOf(self: *Harness, settings: *const fast_talker.Settings, connection: talker.Connection) fast_talker.Route {
+        return talker.routeFor(settings, connection, self.route.main_model, .{
             .entries = self.route.catalog,
             .authoritative = self.route.authoritative,
         });
@@ -130,22 +205,23 @@ pub const Harness = struct {
         var settings = try parseSettings(self.alloc, settings_json);
         // The route borrows the settings; `start` copies what it keeps.
         defer settings.deinit(self.alloc);
+        const connection: talker.Connection = .{
+            .provider = self.route.provider,
+            .provider_id = self.route.provider_id,
+            .credential = credential,
+            .session_id = session_id,
+            // A strict AI Gateway list, which no other route may send.
+            .provider_order = &.{"azure"},
+            .provider_strict = true,
+        };
         return self.attempts.start(.{
             .turn = 1,
             .input = input,
             .attempt = input,
             .revision = 0,
             .text = "Did the connection test pass?",
-            .connection = .{
-                .provider = self.route.provider,
-                .provider_id = self.route.provider_id,
-                .credential = credential,
-                .session_id = session_id,
-                // A strict AI Gateway list, which no other route may send.
-                .provider_order = &.{"azure"},
-                .provider_strict = true,
-            },
-            .route = self.routeOf(&settings),
+            .connection = connection,
+            .route = self.routeOf(&settings, connection),
         });
     }
 
