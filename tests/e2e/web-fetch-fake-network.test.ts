@@ -1,21 +1,23 @@
 import { describe, expect, test } from "bun:test";
 import { EventEmitter } from "node:events";
-import { spawn as nodeSpawn, type ChildProcess } from "node:child_process";
+import { type ChildProcess } from "node:child_process";
 import {
   existsSync,
   mkdirSync,
   mkdtempSync,
   realpathSync,
   rmSync,
-  watch,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { basename, dirname, join } from "node:path";
-import { FX_BIN, fxChildEnv, runFx } from "../evals/eval-helpers";
+import { join } from "node:path";
+import { waitForCondition, waitForPath } from "./fixtures/shared-helpers";
+import { fxChildEnv, runFx } from "../evals/eval-helpers";
 import { LineQueue } from "./line-queue";
 import { savedText } from "./saved-sessions";
 import { fakeGatewayTitleDefault, TITLE_GENERATION_MARKER } from "./tmux-helpers";
+import { bunSpawnFx, spawnFx } from "./fx-spawn";
+import { withoutCallDetails } from "./ask-tool-calls";
 
 const TIMEOUT = 20_000;
 const FETCH_URL = "https://example.com/docs";
@@ -23,7 +25,7 @@ const OUTER_MODEL = "openai/gpt-5";
 const PROVIDER_MODELS = [
   "anthropic/claude-sonnet-4.6",
   "openai/gpt-5",
-  "google/gemini-3-pro",
+  "google/gemini-3-flash",
   "xai/grok-4",
 ] as const;
 
@@ -256,7 +258,7 @@ class AcpClient {
         (entry): entry is [string, string] => entry[1] !== undefined,
       ),
     );
-    return new AcpClient(nodeSpawn(FX_BIN, ["acp"], {
+    return new AcpClient(spawnFx(["acp"], {
       cwd,
       env: definedEnv,
       stdio: ["pipe", "pipe", "pipe"],
@@ -388,7 +390,7 @@ describe("web_fetch Gateway fixture", () => {
         );
 
         const json = parseFxJson(result);
-        expect(json.tool_calls).toContainEqual({
+        expect(withoutCallDetails(json.tool_calls)).toContainEqual({
           name: "web_fetch",
           status: "error",
         });
@@ -427,7 +429,7 @@ describe("web_fetch Gateway fixture", () => {
         );
 
         const json = parseFxJson(result);
-        expect(json.tool_calls).toContainEqual({ name: "web_fetch", status: "error" });
+        expect(withoutCallDetails(json.tool_calls)).toContainEqual({ name: "web_fetch", status: "error" });
         expect(gateway.requests).toHaveLength(2);
         expect(gateway.requests[1].body).toContain("web_fetch field");
         expect(gateway.requests[1].body).toContain("prompt");
@@ -464,6 +466,39 @@ describe("web_fetch Gateway fixture", () => {
         expect(gateway.requests[1].body).toContain("web_fetch field");
         expect(gateway.requests[1].body).toContain("prompt");
         expect(gateway.requests[1].body).not.toContain("permission_required");
+        expectNoFetchProgress(result.stderr);
+      } finally {
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "fx ask --json judges a whitespace-padded web_fetch URL by its domain deny rule and finishes the turn",
+    async () => {
+      const root = createIsolatedRoot({ webFetchPermission: "deny" });
+      const gateway = startFakeGateway([
+        outerWebFetchCall({ url: " https://example.com/x " }),
+        outerText("padded fetch denial handled"),
+      ]);
+      try {
+        const result = await runFx(
+          ["ask", "--auto", "--json", "--no-save", "Fetch the padded URL."],
+          {
+            cwd: root.workspace,
+            env: fakeGatewayEnv(root, gateway),
+            timeoutMs: TIMEOUT,
+          },
+        );
+
+        const json = parseFxJson(result);
+        expect(json.output).toContain("padded fetch denial handled");
+        expect(gateway.requests).toHaveLength(2);
+        expect(gateway.requests[1].body).toContain("fetch_outer_1");
+        expect(gateway.requests[1].body).toContain("policy_denied");
+        expect(gateway.requests[1].body).not.toContain("The tool arguments are not valid");
         expectNoFetchProgress(result.stderr);
       } finally {
         gateway.stop();
@@ -541,7 +576,7 @@ describe("web_fetch Gateway fixture", () => {
 
         const json = parseFxJson(result);
         expect(
-          json.tool_calls.filter((call) => call.name === "web_fetch"),
+          withoutCallDetails(json.tool_calls).filter((call) => call.name === "web_fetch"),
         ).toEqual([{ name: "web_fetch", status: "error" }]);
       } finally {
         gateway.stop();
@@ -685,7 +720,7 @@ describe("web_fetch Gateway fixture", () => {
           ...boundary.env,
         }))).filter((entry): entry is [string, string] => entry[1] !== undefined),
       );
-      const proc = Bun.spawn([FX_BIN, "ask", "--auto", "--json", "--no-save", "Fetch docs."], {
+      const proc = bunSpawnFx(["ask", "--auto", "--json", "--no-save", "Fetch docs."], {
         cwd: root.workspace,
         env,
         stdin: "ignore",
@@ -700,7 +735,7 @@ describe("web_fetch Gateway fixture", () => {
         proc.kill("SIGKILL");
       };
       try {
-        await waitForMarkerFile(boundary.ready, 5_000);
+        await waitForPath(boundary.ready, 5_000);
         watchdog.addEventListener("abort", onWatchdog, { once: true });
         proc.kill("SIGINT");
         const exitCode = await proc.exited;
@@ -742,7 +777,7 @@ describe("web_fetch Gateway fixture", () => {
           method: "session/prompt",
           params: { prompt: [{ type: "text", text: "Fetch docs." }] },
         });
-        await waitForMarkerFile(boundary.ready, 5_000);
+        await waitForPath(boundary.ready, 5_000);
 
         client.send({ jsonrpc: "2.0", id: 11, method: "session/cancel", params: {} });
         let promptResp: any = null;
@@ -789,7 +824,7 @@ describe("web_fetch Gateway fixture", () => {
           method: "session/prompt",
           params: { prompt: [{ type: "text", text: "Fetch docs." }] },
         });
-        await waitForMarkerFile(boundary.ready, 5_000);
+        await waitForPath(boundary.ready, 5_000);
 
         client.endStdin();
         expect(await client.waitForExit(1_000)).toBe(0);
@@ -821,32 +856,6 @@ function createDnsBoundary(root: string) {
 
 function releaseDnsBoundary(boundary: ReturnType<typeof createDnsBoundary>) {
   if (!existsSync(boundary.release)) writeFileSync(boundary.release, "release\n");
-}
-
-async function waitForMarkerFile(path: string, timeoutMs = 5_000): Promise<void> {
-  if (existsSync(path)) return;
-  const dir = dirname(path);
-  const base = basename(path);
-  await new Promise<void>((resolve, reject) => {
-    const signal = AbortSignal.timeout(timeoutMs);
-    const onAbort = () => {
-      watcher.close();
-      reject(new Error(`Timed out waiting for ${path}`));
-    };
-    const watcher = watch(dir, (_event, filename) => {
-      if ((filename === null || filename === base) && existsSync(path)) {
-        signal.removeEventListener("abort", onAbort);
-        watcher.close();
-        resolve();
-      }
-    });
-    signal.addEventListener("abort", onAbort, { once: true });
-    if (existsSync(path)) {
-      signal.removeEventListener("abort", onAbort);
-      watcher.close();
-      resolve();
-    }
-  });
 }
 
 describe("the ACP test client's reader", () => {

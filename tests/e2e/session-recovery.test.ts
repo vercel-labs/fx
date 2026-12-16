@@ -20,13 +20,19 @@ import { FX_BIN, runFx } from "../evals/eval-helpers";
 import {
   FAKE_GATEWAY_MODEL,
   fakeGatewayFinalText,
+  fakeGatewayPermissionDecision,
   fakeGatewayToolCall,
+  shellQuote,
+  fakeGatewaySse,
+  startDynamicFakeGateway,
   startFakeGateway,
   TmuxSession,
   tmuxAvailable,
 } from "./tmux-helpers";
 import { ignoresFileModes } from "./file-modes";
-import { copyV1Fixture, savedSession, savedSessionIds, savedText, savedToolResults, sessionDir, storeRoot, withoutConversionNotice } from "./saved-sessions";
+import { bunSpawnFx } from "./fx-spawn";
+import { writeChatGptLogin } from "./usage-fakes";
+import { copyV1Fixture, endedLogLines, logLines, rebuildLog, savedSession, savedSessionIds, savedText, savedToolResults, sessionDir, storeRoot, withoutConversionNotice } from "./saved-sessions";
 
 const TIMEOUT = 30_000;
 
@@ -227,6 +233,292 @@ test("conversation language survives an ordinary saved turn and resume", async (
     rmSync(fixture.root, { recursive: true, force: true });
   }
 }, TIMEOUT);
+
+/// Adds lines to the end of session `id`'s log, sealed as fx seals its
+/// own, as another writer could have saved them.
+function appendLines(home: string, id: string, extra: Record<string, unknown>[]) {
+  const lines = (endedLogLines(home, id) as { kind: string }[])
+    .filter((line) => line.kind !== "snapshot");
+  let seen = 0;
+  rebuildLog(home, id, (line) => {
+    seen += 1;
+    if (seen < lines.length) return line;
+    return [line, ...extra.map((added) => ({ v: line.v, seq: 0, ts: line.ts, ...added }))];
+  });
+}
+
+/// Adds `set` lines for settings another writer saved.
+function appendSettings(home: string, id: string, settings: Record<string, unknown>) {
+  appendLines(home, id, Object.entries(settings).map(([key, value]) => ({ kind: "set", key, value })));
+}
+
+/// The newest `set` value for `key` in session `id`'s log.
+function newestSetting(home: string, id: string, key: string): unknown {
+  const sets = (endedLogLines(home, id) as { kind: string; key?: string; value?: unknown }[])
+    .filter((line) => line.kind === "set" && line.key === key);
+  return sets.at(-1)?.value;
+}
+
+test("a saved workspace that is a list of bytes leaves line 1's workspace in effect for listing, show, fork and resume", async () => {
+  const fixture = createFixture("fx-saved-text-bytes-");
+  const gateway = startFakeGateway([fakeGatewayFinalText("FIRST_ANSWER"), fakeGatewayFinalText("RESUMED_ANSWER"), fakeGatewayFinalText("RESUMED_AGAIN")]);
+  const run = (args: string[]) => runFx(args, { cwd: fixture.workspace, env: gatewayEnv(fixture, gateway), timeoutMs: TIMEOUT });
+  try {
+    const seeded = await run(["ask", "--json", "hello"]);
+    expect(seeded.code).toBe(0);
+    const id = JSON.parse(seeded.stdout).session_id;
+    // Bytes that are not UTF-8, and a terminal's escape sequence.
+    for (const bytes of [[255], [27, 91, 50, 74]]) {
+      appendSettings(fixture.home, id, { workspace: bytes });
+      const listed = await run(["sessions", "--all", "--json"]);
+      expect(listed.signal).toBeNull();
+      expect(listed.code).toBe(0);
+      const entry = JSON.parse(listed.stdout).sessions.find((session: { id: string }) => session.id === id);
+      expect(entry.workspace_root).toBe(fixture.workspace);
+      expect(listed.stdout).not.toContain("\\u001b");
+      const shown = await run(["session", "--id", id, "--json"]);
+      expect(shown.signal).toBeNull();
+      expect(shown.code).toBe(0);
+      expect(JSON.parse(shown.stdout).id).toBe(id);
+      const forked = await run(["session", "fork", id, "--json"]);
+      expect(forked.signal).toBeNull();
+      expect(forked.code).toBe(0);
+      // A resume writes the workspace again as text.
+      const resumed = await run(["ask", "--json", "--resume", id, "again"]);
+      expect(resumed.signal).toBeNull();
+      expect(resumed.code).toBe(0);
+      expect(newestSetting(fixture.home, id, "workspace")).toBe(fixture.workspace);
+    }
+  } finally {
+    gateway.stop();
+    rmSync(fixture.root, { recursive: true, force: true });
+  }
+}, TIMEOUT * 4);
+
+test("a saved title, language or client prompt that is a list of bytes is never read as text", async () => {
+  for (const key of ["title", "language", "client_prompt"]) {
+    // Bytes that are not UTF-8, and a terminal's escape sequence.
+    for (const bytes of [[255], [27, 91, 50, 74]]) {
+      const fixture = createFixture("fx-saved-text-bytes-");
+      const gateway = startFakeGateway([fakeGatewayFinalText("FIRST_ANSWER"), fakeGatewayFinalText("RESUMED_ANSWER")]);
+      const run = (args: string[]) => runFx(args, { cwd: fixture.workspace, env: gatewayEnv(fixture, gateway), timeoutMs: TIMEOUT });
+      try {
+        const seeded = await run(["ask", "--json", "hello"]);
+        expect(seeded.code).toBe(0);
+        const id = JSON.parse(seeded.stdout).session_id;
+        appendSettings(fixture.home, id, { [key]: bytes });
+        // Only an ACP client reads its own prompt; the other two make the
+        // record corrupt, and fx says so instead of showing the bytes.
+        const readable = key === "client_prompt";
+        const listed = await run(["sessions", "--all", "--json"]);
+        expect(listed.signal).toBeNull();
+        expect(listed.stdout).not.toContain("\\u001b");
+        expect(listed.stdout).not.toContain("\\u00ff");
+        if (readable) {
+          expect(listed.code).toBe(0);
+          expect(JSON.parse(listed.stdout).sessions.find((session: { id: string }) => session.id === id).title).toBe("hello");
+        } else {
+          expect(listed.code).toBe(1);
+          expect(JSON.parse(listed.stdout).code).toBe("InvalidSessionFormat");
+        }
+        const text = await run(["sessions", "--all"]);
+        expect(text.signal).toBeNull();
+        expect(text.stdout + text.stderr).not.toContain("\u001b[2J");
+        expect(text.stdout + text.stderr).not.toContain("\ufffd");
+        const shown = await run(["session", "--id", id, "--json"]);
+        expect(shown.signal).toBeNull();
+        expect(shown.code).toBe(readable ? 0 : 1);
+        if (!readable) expect(JSON.parse(shown.stdout).code).toBe("InvalidSessionFormat");
+        const forked = await run(["session", "fork", id, "--json"]);
+        expect(forked.signal).toBeNull();
+        expect(forked.code).toBe(0);
+        const resumed = await run(["ask", "--json", "--resume", id, "again"]);
+        expect(resumed.signal).toBeNull();
+        expect(resumed.code).toBe(readable ? 0 : 1);
+        expect(resumed.stderr).not.toContain("panic");
+      } finally {
+        gateway.stop();
+        rmSync(fixture.root, { recursive: true, force: true });
+      }
+    }
+  }
+}, TIMEOUT * 20);
+
+test("a saved compaction summary that is a list of bytes damages the session, and is never read as text", async () => {
+  // A summary as fx writes it, bytes that are not UTF-8, and a terminal's
+  // escape sequence, which is UTF-8.
+  for (const summary of ["EARLIER_WORK_SUMMARY", [255], [27, 91, 50, 74]]) {
+    const fixture = createFixture("fx-saved-summary-bytes-");
+    const gateway = startFakeGateway([fakeGatewayFinalText("FIRST_ANSWER"), fakeGatewayFinalText("RESUMED_ANSWER")]);
+    const run = (args: string[]) => runFx(args, { cwd: fixture.workspace, env: gatewayEnv(fixture, gateway), timeoutMs: TIMEOUT });
+    try {
+      const seeded = await run(["ask", "--json", "hello"]);
+      expect(seeded.code).toBe(0);
+      const id = JSON.parse(seeded.stdout).session_id;
+      appendLines(fixture.home, id, [{ kind: "compacted", data: { summary, removed_turn_count: 1, compaction_count: 1 } }]);
+      const readable = typeof summary === "string";
+      const shown = await run(["session", "--id", id, "--json"]);
+      expect(shown.signal).toBeNull();
+      expect(shown.stdout).not.toContain("\\u001b");
+      if (readable) {
+        expect(shown.code).toBe(0);
+        expect(shown.stdout).toContain("EARLIER_WORK_SUMMARY");
+      } else {
+        expect(shown.code).toBe(1);
+        expect(JSON.parse(shown.stdout).code).toBe("InvalidSessionFormat");
+      }
+      const resumed = await run(["ask", "--json", "--resume", id, "again"]);
+      expect(resumed.signal).toBeNull();
+      expect(resumed.stderr).not.toContain("panic");
+      expect(resumed.code).toBe(readable ? 0 : 1);
+      // The model reads the summary only when it is text.
+      expect(gateway.requests).toHaveLength(readable ? 2 : 1);
+      if (readable) expect(gateway.requests[1]!.body).toContain("EARLIER_WORK_SUMMARY");
+    } finally {
+      gateway.stop();
+      rmSync(fixture.root, { recursive: true, force: true });
+    }
+  }
+}, TIMEOUT * 6);
+
+test("a saved piece whose text is a list of bytes damages the session, and is never read as text", async () => {
+  // The user's message as text, then as bytes: "ok" and a terminal's
+  // escape sequence. Then "ANS" in the answer and "m" in a runtime context
+  // message. All are UTF-8, but fx writes text only as JSON strings.
+  const edits: Array<[string, Record<string, unknown>]> = [
+    ["user", { text: "ok" }],
+    ["user", { text: [111, 107] }],
+    ["user", { text: [27, 91, 50, 74] }],
+    ["assistant", { text: [65, 78, 83] }],
+    ["runtime_context", { messages: [[109]] }],
+  ];
+  for (const [type, data] of edits) {
+    const fixture = createFixture("fx-saved-piece-bytes-");
+    const gateway = startFakeGateway([fakeGatewayFinalText("FIRST_ANSWER"), fakeGatewayFinalText("RESUMED_ANSWER")]);
+    const run = (args: string[]) => runFx(args, { cwd: fixture.workspace, env: gatewayEnv(fixture, gateway), timeoutMs: TIMEOUT });
+    try {
+      const seeded = await run(["ask", "--json", "hello"]);
+      expect(seeded.code).toBe(0);
+      const id = JSON.parse(seeded.stdout).session_id;
+      let edited = 0;
+      rebuildLog(fixture.home, id, (line) => {
+        if (line.kind !== "item" || line.type !== type) return line;
+        edited += 1;
+        return { ...line, data: { ...line.data, ...data } };
+      });
+      expect(edited).toBe(1);
+      const readable = typeof data.text === "string";
+      const shown = await run(["session", "--id", id, "--json"]);
+      expect(shown.signal).toBeNull();
+      expect(shown.stdout).not.toContain("\\u001b");
+      if (readable) {
+        expect(shown.code).toBe(0);
+      } else {
+        expect(shown.code).toBe(1);
+        expect(JSON.parse(shown.stdout).code).toBe("InvalidSessionFormat");
+      }
+      const resumed = await run(["ask", "--json", "--resume", id, "again"]);
+      expect(resumed.signal).toBeNull();
+      expect(resumed.stderr).not.toContain("panic");
+      expect(resumed.code).toBe(readable ? 0 : 1);
+      // The model reads the history only when its text is text.
+      expect(gateway.requests).toHaveLength(readable ? 2 : 1);
+      if (readable) expect(gateway.requests[1]!.body).toContain("FIRST_ANSWER");
+    } finally {
+      gateway.stop();
+      rmSync(fixture.root, { recursive: true, force: true });
+    }
+  }
+}, TIMEOUT * 10);
+
+test("an author item that names the user as a list of bytes leaves the message a subagent's, which a safety review never trusts", async () => {
+  // "user" as fx writes it, then as bytes.
+  for (const by of ["user", [117, 115, 101, 114]]) {
+    const fixture = createFixture("fx-saved-author-bytes-");
+    mkdirSync(join(fixture.home, ".fx"), { recursive: true });
+    writeFileSync(join(fixture.home, ".fx", "settings.json"), JSON.stringify({ sandbox: "none", permission: {} }));
+    const marker = join(fixture.workspace, "reviewed-marker");
+    const gateway = startFakeGateway(
+      [
+        fakeGatewayFinalText("FIRST_ANSWER"),
+        fakeGatewayToolCall("call-shell-1", "shell", { request: { action: "run", command: `touch ${shellQuote(marker)}`, yield_time_ms: 30_000 } }),
+        fakeGatewayFinalText("DONE"),
+      ],
+      { classifierResponses: [fakeGatewayPermissionDecision("clear", "review")] },
+    );
+    const run = (args: string[]) => runFx(args, {
+      cwd: fixture.workspace,
+      env: { ...gatewayEnv(fixture, gateway), FX_PERMISSION_MODE: "auto" },
+      timeoutMs: TIMEOUT,
+    });
+    try {
+      const seeded = await run(["ask", "--json", "SAVED_OPENING_REQUEST"]);
+      expect(seeded.code).toBe(0);
+      const id = JSON.parse(seeded.stdout).session_id;
+      // The item after a turn's user piece names who wrote that message.
+      let added = 0;
+      rebuildLog(fixture.home, id, (line) => {
+        if (line.kind !== "item" || line.type !== "user") return line;
+        added += 1;
+        return [line, { v: line.v, seq: 0, ts: line.ts, kind: "item", turn: line.turn, type: "author", data: { by } }];
+      });
+      expect(added).toBe(1);
+      const resumed = await run(["ask", "--json", "--resume", id, "check status"]);
+      expect(resumed.signal).toBeNull();
+      expect(resumed.code).toBe(0);
+      expect(existsSync(marker)).toBe(true);
+      // The review sees the earlier request only as the user's.
+      expect(gateway.classifierRequests).toHaveLength(1);
+      const review = gateway.classifierRequests[0]!.body;
+      expect(review).toContain("check status");
+      expect(review.includes("SAVED_OPENING_REQUEST")).toBe(by === "user");
+    } finally {
+      gateway.stop();
+      rmSync(fixture.root, { recursive: true, force: true });
+    }
+  }
+}, TIMEOUT * 4);
+
+test("a v1 event whose text is a list of bytes damages the session, which stays as v1 saved it", async () => {
+  // The fixture as v1 wrote it, then its message as bytes: "ok" and a
+  // terminal's escape sequence. Then its answer as "ANS": an answer has no
+  // parser of its own, so only the frame's own parse reads it.
+  const edits: Array<["user" | "assistant", number[]] | null> = [null, ["user", [111, 107]], ["user", [27, 91, 50, 74]], ["assistant", [65, 78, 83]]];
+  for (const edit of edits) {
+    const fixture = createFixture("fx-v1-event-bytes-");
+    const gateway = startFakeGateway([fakeGatewayFinalText("RESUMED_ANSWER")]);
+    const run = (args: string[]) => runFx(args, { cwd: fixture.workspace, env: gatewayEnv(fixture, gateway), timeoutMs: TIMEOUT });
+    try {
+      const [id] = copyV1Fixture(fixture.home, "plain");
+      const events = join(fixture.home, ".fx", "sessions", id!, "events.jsonl");
+      let edited = 0;
+      const lines = readFileSync(events, "utf8").split("\n").filter(Boolean).map((raw) => {
+        const frame = JSON.parse(raw);
+        if (edit === null || typeof frame.event?.[edit[0]]?.text !== "string") return raw;
+        edited += 1;
+        frame.event[edit[0]].text = edit[1];
+        return JSON.stringify(frame);
+      });
+      expect(edited).toBe(edit === null ? 0 : 1);
+      writeFileSync(events, lines.join("\n") + "\n");
+      const saved = readFileSync(events, "utf8");
+      const shown = await run(["session", "--id", id!, "--json"]);
+      expect(shown.signal).toBeNull();
+      expect(shown.stdout).not.toContain("\\u001b");
+      expect(shown.code).toBe(edit === null ? 0 : 1);
+      const resumed = await run(["ask", "--json", "--resume", id!, "again"]);
+      expect(resumed.signal).toBeNull();
+      expect(resumed.stderr).not.toContain("panic");
+      expect(resumed.code).toBe(edit === null ? 0 : 1);
+      expect(gateway.requests).toHaveLength(edit === null ? 1 : 0);
+      if (edit !== null) expect(readFileSync(events, "utf8")).toBe(saved);
+    } finally {
+      gateway.stop();
+      rmSync(fixture.root, { recursive: true, force: true });
+    }
+  }
+}, TIMEOUT * 6);
+
 const LEGACY_ANSWER = "LEGACY_COMMITTED_ANSWER";
 const LEGACY_PARTIAL = "LEGACY_PARTIAL_EVIDENCE";
 const LEGACY_TOOL_CALL_ID = "legacy-recorded-read";
@@ -427,11 +719,10 @@ describe("session recovery", () => {
       const oldHashes = savedFileHashes(legacy.source);
       const healthyId = await createSavedSession(fixture, gateway);
       const env = { ...legacyGatewayEnv(fixture, gateway), FX_SOUND: "0", FX_TEST_SKIP_ONBOARDING: "1" };
-      const quote = (value: string) => `'${value.replaceAll("'", "'\\''")}'`;
       async function resume(args: string[], marker: string, label: string) {
         const stderrPath = join(fixture.root, `${label}.stderr`);
         tui = await TmuxSession.create({
-          cmd: [FX_BIN, ...args].map(quote).join(" "), cwd: fixture.workspace,
+          cmd: [FX_BIN, ...args].map(shellQuote).join(" "), cwd: fixture.workspace,
           isolated: true, remainOnExit: true, width: 110, height: 40, stderrPath,
           env: { ...env, FX_RECORD: join(fixture.root, `${label}.fxtape`) },
         });
@@ -1421,7 +1712,7 @@ describe("session recovery", () => {
       const failure = JSON.parse(detail.stdout);
       expect(failure.code).toBe("InvalidSessionFormat");
       expect(failure.error).toContain(`session ${sessionId} can't be read: `);
-      expect(failure.error).toContain("run `fx doctor`");
+      expect(failure.error).toContain("run `fx doctor sessions`");
       if (fault === "unreadable") chmodSync(eventsPath, 0o600);
       expect(readFileSync(eventsPath, "utf8")).toBe(corrupted);
       expect(gateway.requests).toHaveLength(0);
@@ -1436,4 +1727,197 @@ describe("session recovery", () => {
   // A mode that removes every permission does not stop root, or a user that
   // holds CAP_DAC_OVERRIDE, from reading the file, so the case skips for them.
   test.skipIf(ignoresFileModes()).each(["unreadable"] as const)(corruptHistoryTitle, failsClosedOnCorruptHistory, TIMEOUT);
+});
+
+/// One provider and billing mode's share of a session's usage, as the
+/// newest `set usage` value of its log saves it (D121): its settled requests
+/// and the ones still open for a later confirmation.
+type SavedUsage = {
+  input_tokens: number | null;
+  output_tokens: number | null;
+  providers?: {
+    v: number;
+    rows: Array<{ provider: string; billing: string | null; settled: { requests: number; usage: { input_tokens: number | null } } }>;
+    open: Array<{ provider: string; billing: string | null; id: string; usage: { input_tokens: number | null } }>;
+  };
+};
+
+function savedUsage(home: string, id: string): SavedUsage | undefined {
+  return (logLines(home, id) as Array<{ kind: string; key?: string; value?: SavedUsage }>)
+    .filter((line) => line.kind === "set" && line.key === "usage")
+    .map((line) => line.value)
+    .at(-1);
+}
+
+/// The requests and input tokens a saved value counts for `provider`.
+function providerShare(usage: SavedUsage | undefined, provider: string) {
+  const record = usage?.providers;
+  const rows = record?.rows.filter((row) => row.provider === provider) ?? [];
+  const open = record?.open.filter((entry) => entry.provider === provider) ?? [];
+  return {
+    billing: rows.map((row) => row.billing),
+    requests: rows.reduce((sum, row) => sum + row.settled.requests, 0) + open.length,
+    input_tokens: rows.reduce((sum, row) => sum + (row.settled.usage.input_tokens ?? 0), 0) +
+      open.reduce((sum, entry) => sum + (entry.usage.input_tokens ?? 0), 0),
+    open_ids: open.map((entry) => entry.id),
+  };
+}
+
+describe("provider usage", () => {
+  /// A request id in AI Gateway's form.
+  const generation = (n: number) => `gen_01JC7P5XQ2M8VZ${String(n).padStart(12, "0")}`;
+  const finish = (reason: "stop" | "tool-calls", input: number, output: number, id?: string) => ({
+    type: "finish",
+    finishReason: { unified: reason, raw: reason },
+    usage: { inputTokens: { total: input }, outputTokens: { total: output } },
+    ...(id ? { providerMetadata: { gateway: { generationId: id } } } : {}),
+  });
+  const shellStep = (callId: string, command: string, input: number, output: number, id: string) =>
+    fakeGatewaySse([
+      { type: "tool-call", toolCallId: callId, toolName: "shell", input: { request: { action: "run", command, yield_time_ms: 60_000 } } },
+      finish("tool-calls", input, output, id),
+    ]);
+
+  test("each request survives a stop before the turn ends, a resume replays none, the same request again counts once, and older totals stay unattributed", async () => {
+    const fixture = createFixture("fx-provider-usage-");
+    // Each run's replies, in order.
+    let replies: Array<Response | (() => Promise<Response>)> = [];
+    const gateway = startDynamicFakeGateway(() => {
+      const next = replies.shift();
+      if (next === undefined) return new Response("unexpected request", { status: 500 });
+      return typeof next === "function" ? next() : next;
+    });
+    let releaseHeld = (_reply: Response) => {};
+    const env = gatewayEnv(fixture, gateway);
+    const settingsPath = join(fixture.home, ".fx", "settings.json");
+    try {
+      // An fx with the experiment off saves only the D92 totals.
+      replies = [fakeGatewaySse([{ type: "text-delta", id: "a", delta: "First." }, finish("stop", 500, 10)])];
+      const first = await runFx(["ask", "--yolo", "--json", "--", "Start the usage fixture."], { cwd: fixture.workspace, env, timeoutMs: TIMEOUT });
+      expect(first.code).toBe(0);
+      const id = JSON.parse(first.stdout).session_id as string;
+      expect(savedUsage(fixture.home, id)?.providers).toBeUndefined();
+
+      mkdirSync(join(fixture.home, ".fx"), { recursive: true });
+      writeFileSync(settingsPath, JSON.stringify({ experimental: { provider_usage: true } }));
+
+      // Two requests, then a stop while the turn's third request waits. fx
+      // sends the third only after the second reply's tool ran, so the
+      // second reply's usage is saved by then.
+      let thirdArrived = () => {};
+      const third = new Promise<void>((resolve) => { thirdArrived = resolve; });
+      const held = new Promise<Response>((resolve) => { releaseHeld = resolve; });
+      replies = [
+        shellStep("usage_1", "true", 100, 7, generation(1)),
+        shellStep("usage_2", "true", 50, 3, generation(2)),
+        () => { thirdArrived(); return held; },
+      ];
+      const stopped = bunSpawnFx(["ask", "--yolo", "--json", "--resume", id, "--", "Run the usage steps."], {
+        cwd: fixture.workspace,
+        env,
+        stdin: "ignore",
+        stdout: "ignore",
+        stderr: "pipe",
+      });
+      try {
+        await third;
+        stopped.kill("SIGKILL");
+        await stopped.exited;
+      } finally {
+        if (stopped.exitCode === null) stopped.kill("SIGKILL");
+      }
+      const afterStop = savedUsage(fixture.home, id);
+      expect(afterStop?.input_tokens).toBe(650);
+      expect(providerShare(afterStop, "gateway")).toEqual({
+        billing: ["metered"],
+        requests: 2,
+        input_tokens: 150,
+        open_ids: [generation(1), generation(2)],
+      });
+
+      // The resume reads the saved record and replays none of it. Its first
+      // request is new; its second names the same request again, as a
+      // repeated confirmation does, so it counts once.
+      replies = [
+        shellStep("usage_3", "true", 20, 2, generation(3)),
+        fakeGatewaySse([{ type: "text-delta", id: "b", delta: "Done." }, finish("stop", 20, 2, generation(3))]),
+      ];
+      const resumed = await runFx(["ask", "--yolo", "--json", "--resume", id, "--", "Finish up."], { cwd: fixture.workspace, env, timeoutMs: TIMEOUT });
+      expect(resumed.code).toBe(0);
+      expect(replies).toHaveLength(0);
+      const afterResume = savedUsage(fixture.home, id);
+      expect(providerShare(afterResume, "gateway")).toEqual({
+        billing: ["metered"],
+        requests: 3,
+        input_tokens: 170,
+        open_ids: [generation(1), generation(2), generation(3)],
+      });
+      // The D92 totals count each request once too; the 500 tokens saved
+      // before the record began stay out of every provider's share.
+      expect(afterResume?.input_tokens).toBe(670);
+      expect(afterResume?.output_tokens).toBe(22);
+    } finally {
+      releaseHeld(new Response("stopped", { status: 500 }));
+      gateway.stop();
+      rmSync(fixture.root, { recursive: true, force: true });
+    }
+  }, 60_000);
+
+  test("AI Gateway and Codex replies in one session keep separate shares across restarts", async () => {
+    const fixture = createFixture("fx-provider-usage-codex-");
+    let gatewayReplies: Response[] = [];
+    const gateway = startDynamicFakeGateway(() => gatewayReplies.shift() ?? new Response("unexpected request", { status: 500 }));
+    const codexBodies: string[] = [];
+    const codex = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      async fetch(request) {
+        const path = new URL(request.url).pathname;
+        if (path === "/models") {
+          return Response.json({ models: [{ slug: "gpt-5.4-mini", visibility: "list", supported_in_api: true, supported_reasoning_levels: [{ effort: "low" }], input_modalities: ["text"], context_window: 128000 }] });
+        }
+        codexBodies.push(await request.text());
+        const completed = { type: "response.completed", response: { id: "resp_usage_1", status: "completed", usage: { input_tokens: 12_000, output_tokens: 800 } } };
+        return new Response(
+          `data: ${JSON.stringify({ type: "response.output_text.delta", delta: "Codex answered." })}\n\n` + `data: ${JSON.stringify(completed)}\n\n`,
+          { headers: { "content-type": "text/event-stream" } },
+        );
+      },
+    });
+    const base = `http://127.0.0.1:${codex.port}`;
+    mkdirSync(join(fixture.home, ".fx"), { recursive: true });
+    writeFileSync(join(fixture.home, ".fx", "settings.json"), JSON.stringify({ experimental: { provider_usage: true } }));
+    writeChatGptLogin(fixture.home);
+    const env = {
+      ...gatewayEnv(fixture, gateway),
+      FX_TEST_OPENAI_CODEX_RESPONSES_URL: `${base}/responses`,
+      FX_TEST_OPENAI_CODEX_MODELS_URL: `${base}/models`,
+      FX_TEST_CHATGPT_TOKEN_URL: `${base}/token`,
+    };
+    const ask = (args: string[]) => runFx(["ask", "--yolo", "--json", ...args], { cwd: fixture.workspace, env, timeoutMs: TIMEOUT });
+    try {
+      gatewayReplies = [fakeGatewaySse([{ type: "text-delta", id: "a", delta: "Gateway answered." }, finish("stop", 64_000, 2_600, generation(11))])];
+      const first = await ask(["--", "Why did the install fail?"]);
+      expect(first.code).toBe(0);
+      const id = JSON.parse(first.stdout).session_id as string;
+
+      const second = await ask(["--resume", id, "--provider", "codex", "--model", "gpt-5.4-mini", "--", "Check the setup guide."]);
+      expect(second.code).toBe(0);
+      expect(codexBodies).toHaveLength(1);
+
+      gatewayReplies = [fakeGatewaySse([{ type: "text-delta", id: "b", delta: "Gateway again." }, finish("stop", 20_000, 600, generation(12))])];
+      const third = await ask(["--resume", id, "--provider", "gateway", "--", "Back to the Gateway."]);
+      expect(third.code).toBe(0);
+      expect(gatewayReplies).toHaveLength(0);
+
+      const saved = savedUsage(fixture.home, id);
+      expect(saved?.input_tokens).toBe(96_000);
+      expect(providerShare(saved, "gateway")).toEqual({ billing: ["metered"], requests: 2, input_tokens: 84_000, open_ids: [generation(11), generation(12)] });
+      expect(providerShare(saved, "codex")).toEqual({ billing: ["subscription"], requests: 1, input_tokens: 12_000, open_ids: ["resp_usage_1"] });
+    } finally {
+      codex.stop(true);
+      gateway.stop();
+      rmSync(fixture.root, { recursive: true, force: true });
+    }
+  }, 60_000);
 });

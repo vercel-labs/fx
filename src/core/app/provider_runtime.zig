@@ -3,6 +3,7 @@ const agents = @import("../agents/agents.zig");
 const session_codec = @import("../session/session_codec.zig");
 const builtin = @import("builtin");
 const model_provider = @import("../config/model_provider.zig");
+const configured_provider = @import("../config/configured_provider.zig");
 const http_pool = @import("../shared/http_pool.zig");
 
 const Allocator = std.mem.Allocator;
@@ -15,6 +16,10 @@ pub const Runtime = struct {
     model: std.ArrayList(u8) = .empty,
     definitions: @import("../config/configured_provider.zig").Registry = .{},
     model_requests_blocked: bool = false,
+    /// Counts the person's provider choices, so work a choice started can
+    /// tell when a later one replaced it. A change fx makes on its own, such
+    /// as Token Pass's start model, is no choice.
+    choice_generation: u64 = 0,
     /// Process-long pooled HTTP client for gateway chat traffic. Heap-allocated
     /// so the pointer stays stable when this Runtime is copied by value; null
     /// when allocation failed (requests then dial per attempt, as before).
@@ -29,7 +34,7 @@ pub const Runtime = struct {
     pub fn ensureGatewayHttpPool(self: *Self) void {
         if (self.gateway_http_pool != null) return;
         const pool = self.alloc.create(http_pool.HttpPool) catch return;
-        pool.* = http_pool.HttpPool.init(self.alloc);
+        pool.init(self.alloc);
         self.gateway_http_pool = pool;
     }
 
@@ -76,6 +81,12 @@ pub const Runtime = struct {
         self.model = .fromOwnedSlice(owned_model.*);
         owned_model.* = &.{};
         self.active_provider = target_provider;
+    }
+
+    /// A provider choice counts even when it leaves the selection as it was,
+    /// such as one fx refuses or a pick of the provider already in use.
+    pub fn noteChoice(self: *Self) void {
+        self.choice_generation +%= 1;
     }
 };
 
@@ -144,6 +155,15 @@ fn subagentPreferencesMut(app: anytype, agent: anytype) ?*session_codec.DurableS
     return null;
 }
 
+/// The definition of the custom connection `provider` names, when `app` holds it.
+/// Null for a built-in provider, and for an app without a provider selection.
+pub fn configuredDefinition(app: anytype, id: model_provider.ProviderId) ?*const configured_provider.Definition {
+    const App = @TypeOf(app.*);
+    if (comptime !@hasField(App, "provider_selection")) return null;
+    if (id != .configured) return null;
+    return app.provider_selection.definitions.get(id.label());
+}
+
 /// The provider of the agent on screen, for main-loop screen code.
 pub fn provider(app: anytype) model_provider.ProviderId {
     return providerOf(app, screenAgentIfTracked(app));
@@ -180,7 +200,7 @@ pub fn replaceModelFor(app: anytype, agent: anytype, value: []const u8) !void {
             return;
         }
     }
-    return replaceModel(app, value);
+    return replaceAppModel(app, value);
 }
 
 pub fn replaceSelectionFor(
@@ -198,17 +218,23 @@ pub fn replaceSelectionFor(
             return;
         }
     }
-    return replaceSelection(app, selected_provider, value);
+    return replaceAppSelection(app, selected_provider, value);
 }
 
 pub fn replaceModel(app: anytype, value: []const u8) !void {
-    const App = @TypeOf(app.*);
     if (subagentPreferencesMut(app, screenAgentIfTracked(app))) |preferences| {
         const owned = try app.alloc.dupe(u8, value);
         app.alloc.free(preferences.model);
         preferences.model = owned;
         return;
     }
+    return replaceAppModel(app, value);
+}
+
+/// The app's own model: the main chat's selection, which every agent without
+/// its own choice runs. It changes no agent on screen.
+fn replaceAppModel(app: anytype, value: []const u8) !void {
+    const App = @TypeOf(app.*);
     if (comptime @hasField(App, "provider_selection")) {
         return app.provider_selection.replaceModel(value);
     }
@@ -228,18 +254,28 @@ pub fn replaceSelection(
     selected_provider: model_provider.ProviderId,
     value: []const u8,
 ) !void {
-    const App = @TypeOf(app.*);
     if (subagentPreferencesMut(app, screenAgentIfTracked(app))) |preferences| {
         try replaceModel(app, value);
         preferences.provider = selected_provider;
         return;
     }
+    return replaceAppSelection(app, selected_provider, value);
+}
+
+/// The app's own selection: the main chat's model and provider. It changes
+/// no agent on screen.
+fn replaceAppSelection(
+    app: anytype,
+    selected_provider: model_provider.ProviderId,
+    value: []const u8,
+) !void {
+    const App = @TypeOf(app.*);
     if (comptime @hasField(App, "provider_selection")) {
         return app.provider_selection.replaceSelection(selected_provider, value);
     }
     if (comptime builtin.is_test and @hasField(App, "selected_model")) {
         if (@hasField(App, "selected_provider")) app.selected_provider = selected_provider;
-        return replaceModel(app, value);
+        return replaceAppModel(app, value);
     }
     @compileError("app must own provider_selection");
 }
@@ -327,4 +363,23 @@ test "wait card: a model change for a subagent keeps to that subagent" {
     // The agent on screen keeps the app's selection.
     try replaceModelFor(&app, &app.main_agent, "main/next");
     try std.testing.expectEqualStrings("main/next", app.selected_model.items);
+}
+
+test "wait card: a change for the first instance never reaches the subagent on screen" {
+    const alloc = std.testing.allocator;
+    var app = ModelForTestApp{ .alloc = alloc };
+    defer app.selected_model.deinit(alloc);
+    try app.selected_model.appendSlice(alloc, "main/model");
+    var shown: agents.Agent = .{};
+    shown.session_persistence.session_preferences = try testPreferences(alloc, "shown/model");
+    defer alloc.free(shown.session_persistence.session_preferences.?.model);
+    app.screen_owner = &shown;
+
+    // The first instance's choice moves; the subagent on screen keeps its own.
+    try replaceModelFor(&app, &app.main_agent, "main/next");
+    try replaceSelectionFor(&app, &app.main_agent, .grok, "main/other");
+    try std.testing.expectEqualStrings("main/other", app.selected_model.items);
+    try std.testing.expect(app.selected_provider.eql(.grok));
+    try std.testing.expectEqualStrings("shown/model", shown.session_persistence.session_preferences.?.model);
+    try std.testing.expect(shown.session_persistence.session_preferences.?.provider.eql(.gateway));
 }

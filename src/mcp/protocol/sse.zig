@@ -34,6 +34,8 @@ pub const Parser = struct {
     /// Takes the line at the end of `buf`, from `mark`. A data line's value
     /// stays there, after a LF when data came before, so `buf` holds the
     /// event's data and nothing else; any other line is read and cut off.
+    /// What is cut is wiped, so `buf` holds nothing past its items that it
+    /// didn't before: an event can quote a credential.
     /// An empty line ends the event: when it carried data, an id, or a
     /// retry, returns it, its data `buf`'s items, which the caller then takes
     /// or clears.
@@ -60,11 +62,15 @@ pub const Parser = struct {
             const at = mark + @intFromBool(p.has_data);
             if (p.has_data) buf.items[mark] = '\n';
             @memmove(buf.items[at..][0..len], buf.items[mark + start ..][0..len]);
+            std.crypto.secureZero(u8, buf.items[at + len ..]);
             buf.shrinkRetainingCapacity(at + len);
             p.has_data = true;
             return null;
         }
-        defer buf.shrinkRetainingCapacity(mark);
+        defer {
+            std.crypto.secureZero(u8, buf.items[mark..]);
+            buf.shrinkRetainingCapacity(mark);
+        }
         if (text[0] == ':') return null;
         const value = text[start..];
         if (std.mem.eql(u8, field, "id")) {

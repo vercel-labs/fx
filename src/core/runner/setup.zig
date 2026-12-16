@@ -204,6 +204,9 @@ pub const Event = union(enum) {
     /// The open prompt could not be shown or answered (E9). Nothing is written,
     /// and no mark is set, as with a failed REST step.
     prompt_failed,
+    /// The terminal hung up while the open prompt waited for its answer. Nothing is written,
+    /// and no mark is set, as the user never answered.
+    terminal_hung_up,
     new_turn,
 };
 
@@ -229,6 +232,8 @@ pub const Decision = union(enum) {
     refuse: Refusal,
     /// The call ends canceled (U7). Nothing is written, and no mark is set.
     canceled,
+    /// The call ends because the terminal hung up at its prompt (R2.5). Nothing is written, and no mark is set.
+    hung_up,
 };
 
 pub const Transition = struct {
@@ -347,6 +352,7 @@ fn copyPrompt(prompt: CopyPrompt, event: Event) Transition {
             stay(.{ .copy_prompt = prompt }, .none),
         .owner_canceled => cancelSetup(),
         .prompt_failed => fail(step_copy, .prompt_failed),
+        .terminal_hung_up => endWith(.none, .hung_up),
         else => stay(.{ .copy_prompt = prompt }, .none),
     };
 }

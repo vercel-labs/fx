@@ -7,8 +7,8 @@
 # plants one defect that its named invariant must catch.
 set -eu
 
-cd "$(dirname "$0")"
-# shellcheck source=../lib/tlc.sh
+CDPATH='' cd -- "$(dirname -- "$0")/."
+# shellcheck source-path=SCRIPTDIR source=../lib/tlc.sh
 . ../lib/tlc.sh
 
 sim="-simulate num=${SIM_RUNS:-20000} -depth 20 -seed 1"

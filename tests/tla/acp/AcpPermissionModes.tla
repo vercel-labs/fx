@@ -17,11 +17,17 @@
 (*  - A prompt is enforced by the mode the client was shown: ask asks the  *)
 (*    client, auto sends the action to fx's automatic reviewer, and full   *)
 (*    access runs it without asking.                                       *)
+(*  - A change while a prompt runs, through either method, applies as one *)
+(*    between prompts does, and the turn's next tool step is enforced by   *)
+(*    the new mode: each tool step reads the session's mode as it is then. *)
 (*  - Mode option values carry only ACP's fields (value, name,             *)
 (*    description, _meta).                                                 *)
 (*                                                                         *)
 (* `last` is what the client observes for the latest step; `stored` is    *)
 (* the profile's saved mode read back from settings.json after the step.  *)
+(*                                                                         *)
+(* MidTurn is one prompt whose model reply waits while the client sends   *)
+(* the change; the reply's tool call is the turn's next tool step.         *)
 (*                                                                         *)
 (* Assumptions: one fx acp process at a time drives one active session;   *)
 (* other fx processes may save a mode between steps (External); resume    *)
@@ -35,6 +41,7 @@ CONSTANTS Profiles,  \* saved modes a run may start from: Modes \cup {"unset"}
 ModeSeq == <<"auto", "ask", "full-access">>
 Modes == {ModeSeq[k] : k \in 1..Len(ModeSeq)}
 ModesCsv == "auto,ask,full-access"
+MidOps == {"midset", "midlegacy"}
 NamesCsv == "Auto,Ask,Full access"
 DefaultMode == "auto"
 
@@ -92,6 +99,19 @@ SetLegacy(v) ==
     ELSE /\ last' = Obs("legacy", v, FALSE, FALSE, NoView, "none", profile)
          /\ UNCHANGED <<profile, cur, saved>>
 
+\* A prompt whose model reply waits while the client changes the mode with
+\* session/set_config_option (midset) or session/set_mode (midlegacy). The
+\* change applies as SetConfig and SetLegacy apply it, and the reply's tool
+\* call is enforced in the mode the session has at that step.
+MidTurn(kind, v) ==
+    LET ok == v \in Modes
+        next == IF ok THEN v ELSE cur
+        kept == IF ok THEN v ELSE profile
+    IN /\ cur' = next
+       /\ profile' = kept
+       /\ saved' = TRUE
+       /\ last' = Obs(kind, v, ok, FALSE, NoView, Enforce(next), kept)
+
 Prompt ==
     /\ saved' = TRUE
     /\ last' = Obs("prompt", "none", TRUE, FALSE, NoView, Enforce(cur), profile)
@@ -135,6 +155,7 @@ Status ==
 
 Next ==
     \/ \E v \in Values : SetConfig(v) \/ SetLegacy(v)
+    \/ \E v \in Values, kind \in MidOps : MidTurn(kind, v)
     \/ \E v \in Modes : External(v)
     \/ Prompt
     \/ Resume
@@ -154,7 +175,7 @@ EnforceTable == [m \in Modes |->
                     ELSE "direct/ran"]
 
 SessionOps == {"new", "resume", "fresh"}
-ChangeOps == {"set", "legacy"}
+ChangeOps == {"set", "legacy"} \cup MidOps
 
 ListsExactlyCliModes ==
     last.hasView =>
@@ -188,6 +209,9 @@ ChangeIsSaved ==
 StoredIsProfile == last.stored = profile
 
 PromptEnforcesMode == last.op = "prompt" => last.enforce = EnforceTable[cur]
+
+\* A change during a turn applies at the turn's next tool step.
+ToolStepEnforcesMode == last.op \in MidOps => last.enforce = EnforceTable[cur]
 
 TypeOK ==
     /\ profile \in Modes \cup {"unset"}

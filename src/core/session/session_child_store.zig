@@ -1,6 +1,8 @@
 const std = @import("std");
+const collections = @import("../shared/collections.zig");
 const config_runtime = @import("../config/config_runtime.zig");
 const io_mod = @import("../shared/io.zig");
+const testing_fifo = @import("../shared/testing_fifo.zig");
 const artifact_digest = @import("artifact_digest.zig");
 
 const Allocator = std.mem.Allocator;
@@ -76,6 +78,11 @@ pub const BlobError = error{
     FileTooBig,
 };
 
+/// What keeping a compactor record can fail with: a blob's errors, or the
+/// session refusing every write after an earlier fault (D40), which only a
+/// reopen clears.
+pub const RecordError = BlobError || error{SessionPersistenceUncertain};
+
 /// The large bodies of a v2 session, each a blob of that session named by
 /// its hash (D44). The session adapter implements it; every capability
 /// that holds it keeps it alive through `retain` and `release`, so a copy
@@ -92,7 +99,7 @@ pub const Blobs = struct {
         put_file: *const fn (ctx: *anyopaque, file: std.Io.File, len: u64) BlobError!Hash,
         /// Keeps `bytes` as the compactor record `name`, replacing any record
         /// of that name (D50).
-        put_record: *const fn (ctx: *anyopaque, name: []const u8, bytes: []const u8) BlobError!void,
+        put_record: *const fn (ctx: *anyopaque, name: []const u8, bytes: []const u8) RecordError!void,
         /// Every compactor record's name, with a moved session's old
         /// tool-results names (D50). `arena` owns the list.
         record_names: *const fn (ctx: *anyopaque, arena: Allocator) BlobError![]const []const u8,
@@ -198,13 +205,7 @@ pub const ManagedFile = struct {
         var read_buf: [8192]u8 = undefined;
         var reader = self.impl.file.reader(io_mod.getIo(), &read_buf);
         try reader.seekTo(start);
-        var total: usize = 0;
-        while (total < out.len) {
-            const read_len = try reader.interface.readSliceShort(out[total..]);
-            if (read_len == 0) break;
-            total += read_len;
-        }
-        return total;
+        return reader.interface.readSliceShort(out);
     }
 
     pub fn relativeName(self: ManagedFile) []const u8 {
@@ -600,8 +601,8 @@ pub const MemoryBlobsForTesting = struct {
     alloc: Allocator,
     dir: ?[]const u8 = null,
     mutex: std.Io.Mutex = .init,
-    bodies: std.StringHashMapUnmanaged([]u8) = .empty,
-    records: std.array_hash_map.String(Blobs.Hash) = .empty,
+    bodies: collections.StringArrayMap([]u8) = .empty,
+    records: collections.StringArrayMap(Blobs.Hash) = .empty,
     refs: usize = 0,
     closed: bool = false,
     puts: usize = 0,
@@ -691,7 +692,7 @@ pub const MemoryBlobsForTesting = struct {
         return put(ctx, bytes);
     }
 
-    fn putRecord(ctx: *anyopaque, name: []const u8, bytes: []const u8) BlobError!void {
+    fn putRecord(ctx: *anyopaque, name: []const u8, bytes: []const u8) RecordError!void {
         const self = from(ctx);
         const hash = try put(ctx, bytes);
         self.mutex.lockUncancelable(io_mod.getIo());
@@ -815,7 +816,7 @@ pub const SessionChildCapability = struct {
     /// Keeps `bytes` as the compactor record `name`, replacing any of that
     /// name; `holdsBlobs` only (D50). `readBlob` and `openBlobFile` read it
     /// back under `.tool_results`.
-    pub fn putRecord(self: *SessionChildCapability, name: []const u8, bytes: []const u8) BlobError!void {
+    pub fn putRecord(self: *SessionChildCapability, name: []const u8, bytes: []const u8) RecordError!void {
         const blobs = try self.writableBlobs();
         return blobs.vtable.put_record(blobs.ctx, name, bytes);
     }
@@ -843,7 +844,7 @@ pub const SessionChildCapability = struct {
         const hash = try blobs.vtable.resolve(blobs.ctx, kind, name);
         const file_path = try blobs.vtable.path(blobs.ctx, alloc, &hash);
         defer alloc.free(file_path);
-        return std.Io.Dir.openFileAbsolute(io_mod.getIo(), file_path, .{ .follow_symlinks = false }) catch |err| switch (err) {
+        return io_mod.openExistingReadOnlyRegularFile(std.Io.Dir.cwd(), file_path, .no_follow) catch |err| switch (err) {
             error.FileNotFound => error.BlobNotFound,
             error.AccessDenied, error.PermissionDenied => error.AccessDenied,
             else => error.BlobStoreFailed,
@@ -1261,7 +1262,7 @@ pub const SessionChildCapability = struct {
             };
         };
 
-        var names: std.ArrayList([]u8) = .empty;
+        var names: collections.List([]u8) = .empty;
         errdefer {
             for (names.items) |name| alloc.free(name);
             names.deinit(alloc);
@@ -1624,6 +1625,56 @@ fn countEntries(dir: std.Io.Dir) !usize {
     return count;
 }
 
+test "FXC-2762: a FIFO blob is refused at once as a store failure, and the blob open never waits for a writer" {
+    if (comptime @import("builtin").target.os.tag == .windows or @import("builtin").target.os.tag == .wasi) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const blob_dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(blob_dir);
+    var memory = MemoryBlobsForTesting.initWithFiles(alloc, blob_dir);
+    defer memory.deinit();
+    var capability = try SessionChildCapability.initBlobs(alloc, memory.blobs(), "", .writable);
+    defer capability.deinit();
+    const hash = try capability.putBlob("blob body");
+    const name = try alloc.print("artifact-{s}.bin", .{hash[0..]});
+    defer alloc.free(name);
+    const path = try std.Io.Dir.path.join(alloc, &.{ blob_dir, hash[0..] });
+    defer alloc.free(path);
+    const path_z = try alloc.dupeSentinel(u8, path, 0);
+    defer alloc.free(path_z);
+    try tmp.dir.deleteFile(io_mod.getIo(), hash[0..]);
+    try testing_fifo.makeFifo(path_z.ptr);
+
+    var guard: testing_fifo.WriterGuard = .{};
+    try guard.start(path_z.ptr);
+    defer guard.finish();
+    const opened = capability.openBlobFile(alloc, .command_artifacts, name);
+    if (guard.fired.load(.seq_cst)) return error.FifoOpenBlocked;
+    try std.testing.expectError(error.BlobStoreFailed, opened);
+}
+
+test "FXC-2762: a regular blob opens read-only through the regular-file helper" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const blob_dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(blob_dir);
+    var memory = MemoryBlobsForTesting.initWithFiles(alloc, blob_dir);
+    defer memory.deinit();
+    var capability = try SessionChildCapability.initBlobs(alloc, memory.blobs(), "", .writable);
+    defer capability.deinit();
+    const hash = try capability.putBlob("blob body");
+    const name = try alloc.print("artifact-{s}.bin", .{hash[0..]});
+    defer alloc.free(name);
+
+    var file = try capability.openBlobFile(alloc, .command_artifacts, name);
+    defer file.close(io_mod.getIo());
+    var buffer: [32]u8 = undefined;
+    const len = try file.readPositionalAll(io_mod.getIo(), &buffer, 0);
+    try std.testing.expectEqualStrings("blob body", buffer[0..len]);
+}
+
 test "private read-only file remains valid after atomic replacement unlinks it" {
     if (comptime @import("builtin").target.os.tag == .windows or
         @import("builtin").target.os.tag == .wasi)
@@ -1864,6 +1915,38 @@ test "retained route handle contains pathname swaps" {
         .{},
     );
     try std.testing.expectEqual(std.Io.File.Kind.file, contained.kind);
+}
+
+test "FXC-2597: readRangeInto returns each chunk edge size exactly" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var session = try openTestSession(alloc, &tmp);
+    defer session.dir.close(io_mod.getIo());
+    defer alloc.free(session.display_path);
+    var capability = try SessionChildCapability.initForTesting(
+        alloc,
+        session.dir,
+        session.display_path,
+        .writable,
+        .{},
+    );
+    defer capability.deinit();
+
+    var out: [8193]u8 = undefined;
+    const sizes = [_]usize{ 0, 8191, 8192, 8193 };
+    for (sizes) |size| {
+        const bytes = try alloc.alloc(u8, size);
+        defer alloc.free(bytes);
+        @memset(bytes, 'r');
+        var written = try capability.atomicReplace(alloc, .tool_results, "edge.json", bytes);
+        written.deinit(alloc);
+        var file = try capability.openFileReadOnly(alloc, .tool_results, "edge.json");
+        defer file.deinit();
+        const got = try file.readRangeInto(0, &out);
+        try std.testing.expectEqual(size, got);
+        try std.testing.expectEqualSlices(u8, bytes, out[0..got]);
+    }
 }
 
 test "read only capability leaves every missing fixed route absent" {

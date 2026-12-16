@@ -1,10 +1,9 @@
 import { afterEach, expect, test } from "bun:test";
-import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { FX_BIN } from "../evals/eval-helpers";
-import { composerContains, FAKE_GATEWAY_MODEL, fakeGatewayFinalText, fakeShellRun, startFakeGateway, TmuxSession, tmuxAvailable } from "./tmux-helpers";
+import { composerContains, FAKE_GATEWAY_MODEL, fakeGatewayFinalText, fakeShellRun, shellQuote, startFakeGateway, TmuxSession, tmuxAvailable } from "./tmux-helpers";
 
 const tmuxTest = test.skipIf(!tmuxAvailable());
 const PASTE_START = ["1b", "5b", "32", "30", "30", "7e"] as const;
@@ -30,8 +29,7 @@ async function waitForTrace(path: string, text: string, timeout_ms = 5_000): Pro
 }
 
 function clearPaneTerminal(active: TmuxSession): void {
-  const tty = execFileSync(
-    "tmux",
+  const tty = active.run(
     ["display-message", "-t", active.name, "-p", "#{pane_tty}"],
     { encoding: "utf-8" },
   ).trim();
@@ -52,11 +50,12 @@ tmuxTest("direct native-clear recovery resets the view and replays the held draf
   const old_marker = "PRE_NATIVE_CLEAR_MARKER_8213";
 
   session = await TmuxSession.create({
-    cmd: `sh -c "printf '${old_marker}\\n'; exec '${FX_BIN}'"`,
+    cmd: `sh -c ${shellQuote(`printf '${old_marker}\\n'; exec ${shellQuote(FX_BIN)}`)}`,
     width: 100,
     height: 30,
     stderrPath: stderr_path,
     env: {
+      HOME: dir,
       AI_GATEWAY_API_KEY: undefined,
       VERCEL_OIDC_TOKEN: undefined,
       FX_THEME: undefined,
@@ -145,11 +144,12 @@ tmuxTest("direct healthy screens retain an ordinary burst without resetting", as
   const old_marker = "PRE_NATIVE_MATCH_MARKER_4051";
 
   session = await TmuxSession.create({
-    cmd: `sh -c "printf '${old_marker}\\n'; exec '${FX_BIN}'"`,
+    cmd: `sh -c ${shellQuote(`printf '${old_marker}\\n'; exec ${shellQuote(FX_BIN)}`)}`,
     width: 100,
     height: 30,
     stderrPath: stderr_path,
     env: {
+      HOME: dir,
       AI_GATEWAY_API_KEY: undefined,
       VERCEL_OIDC_TOKEN: undefined,
       FX_THEME: undefined,
@@ -181,6 +181,7 @@ tmuxTest("native-clear replay settles a complete paste before the next key", asy
     height: 30,
     stderrPath: stderr_path,
     env: {
+      HOME: dir,
       AI_GATEWAY_API_KEY: undefined,
       VERCEL_OIDC_TOKEN: undefined,
       FX_THEME: undefined,
@@ -216,6 +217,7 @@ tmuxTest("tmux leaves native-clear probing disabled and preserves ordinary input
     height: 30,
     stderrPath: stderr_path,
     env: {
+      HOME: dir,
       AI_GATEWAY_API_KEY: undefined,
       VERCEL_OIDC_TOKEN: undefined,
       FX_TRACE_LOG: trace_path,
@@ -328,8 +330,7 @@ tmuxTest("bracketed paste comes back after the terminal turns it off under fx", 
 
   // A terminal reset, or another program's restore, turns bracketed paste off
   // and tells fx nothing. Without it, each line break in a paste presses Enter.
-  const tty = execFileSync(
-    "tmux",
+  const tty = session.run(
     ["display-message", "-t", session.name, "-p", "#{pane_tty}"],
     { encoding: "utf-8" },
   ).trim();

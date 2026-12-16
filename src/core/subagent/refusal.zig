@@ -11,6 +11,7 @@
 //! of this kind and stay with the code that builds them.
 
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const agent_frame = @import("../shared/agent_frame.zig");
 const child_state = @import("child_state.zig");
 const domain = @import("domain.zig");
@@ -97,7 +98,7 @@ pub const Refusal = union(enum) {
             },
             .child_not_persistent => try writer.writeAll("That subagent comes from an older session and takes no messages. Message a new name to start another."),
             .child_cancelled => try writer.writeAll("The subagent's turn was cancelled before it took the message, so it was not sent. Call status, then send it again."),
-            .child_restarting => try writer.writeAll("This subagent is pausing for an upgrade restart. Send again after the restart."),
+            .child_restarting => try writer.writeAll("fx asked its agents to stop for an upgrade restart, so the message was not sent. Send it again later."),
             .state_unavailable => try writer.writeAll("fx could not reach the subagent's turn, so the message was not sent. Call status, then send it again."),
             .operation_conflict => try writer.writeAll("This call reuses the id of an earlier call that carried different content, so nothing was sent. Send the message again."),
             .queue_full => |fault| try writer.writeAll(switch (fault) {
@@ -107,7 +108,7 @@ pub const Refusal = union(enum) {
             .no_parent => |fault| try writer.writeAll(switch (fault) {
                 .none => "You have no parent agent, because you are the main agent. Say it in your reply to the user.",
                 .unreachable_now => "Your parent cannot take a message now. Put it in your final reply instead.",
-                .restarting => "Your parent is restarting for an upgrade and cannot take a message now. Put it in your final reply instead.",
+                .restarting => "fx asked your parent to stop for an upgrade restart, so it cannot take a message now. Put it in your final reply instead.",
             }),
             .host_failure => |fault| try writer.writeAll(switch (fault) {
                 .subagent_limit => subagent_limit,
@@ -123,11 +124,11 @@ pub const Refusal = union(enum) {
         defer text.deinit();
         // An allocating writer fails only when it cannot grow.
         self.sentence(&text.writer) catch return error.OutOfMemory;
-        return model_contract.encodeResultAlloc(alloc, .{
+        return try model_contract.encodeResultAlloc(alloc, .{
             .ok = false,
             .result = text.written(),
             .error_code = self.code(),
-        }) catch return error.OutOfMemory;
+        });
     }
 };
 
@@ -202,7 +203,7 @@ const instructions_rule = std.fmt.comptimePrint(
     .{domain.max_instructions_bytes},
 );
 const model_rule = std.fmt.comptimePrint(
-    "model must be 1 to {d} bytes of valid text with no NUL character. Leave the field out to use the default.",
+    "model must be 1 to {d} bytes of valid text with no control character and no space at either end. Leave the field out to use the default.",
     .{domain.max_model_bytes},
 );
 const effort_rule = std.fmt.comptimePrint(
@@ -229,7 +230,7 @@ const parent_queue_full = std.fmt.comptimePrint(
 /// "No open subagent is named X.", then the open ones up to `max_named_open`
 /// and a count of the rest. `agent` passed the name rule, so it is quotable.
 fn writeNotOpen(writer: *std.Io.Writer, agent: []const u8, open: []const []const u8) std.Io.Writer.Error!void {
-    try writer.print("No open subagent is named \"{s}\". ", .{agent});
+    try fmt_rt.print(writer, "No open subagent is named \"{s}\". ", .{agent});
     try writeOpenRoster(writer, open);
 }
 
@@ -243,7 +244,7 @@ pub fn writeOpenRoster(writer: *std.Io.Writer, open: []const []const u8) std.Io.
         if (index > 0) try writer.writeAll(", ");
         try writer.writeAll(name);
     }
-    if (open.len > named) try writer.print(", and {d} more; status lists every one", .{open.len - named});
+    if (open.len > named) try fmt_rt.print(writer, ", and {d} more; status lists every one", .{open.len - named});
     try writer.writeByte('.');
 }
 
@@ -406,7 +407,19 @@ test "a refusal says what to do next for the case it names" {
     const restarting: Refusal = .child_restarting;
     out.clearRetainingCapacity();
     try restarting.sentence(&out.writer);
-    try std.testing.expectEqualStrings("This subagent is pausing for an upgrade restart. Send again after the restart.", out.written());
+    try std.testing.expectEqualStrings("fx asked its agents to stop for an upgrade restart, so the message was not sent. Send it again later.", out.written());
+
+    // While the restart waits, a prompt or a second Ctrl+G can put it off,
+    // so neither refusal says the restart is under way.
+    for ([_]Refusal{ .child_restarting, .{ .no_parent = .restarting } }) |refusal| {
+        out.clearRetainingCapacity();
+        try refusal.sentence(&out.writer);
+        const text = out.written();
+        for ([_][]const u8{ "is restarting", "is pausing", "after the restart" }) |claim| {
+            try std.testing.expect(std.mem.find(u8, text, claim) == null);
+        }
+        try std.testing.expect(std.mem.find(u8, text, "asked") != null);
+    }
 
     const busy: Refusal = .child_busy;
     out.clearRetainingCapacity();

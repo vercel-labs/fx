@@ -17,6 +17,7 @@ import {
   type FxEngineTurnResult,
   type FxHostTool,
   type FxHooks,
+  type FxObserve,
   type FxHookEvent,
   type FxToolResult,
   type JournalRecord,
@@ -30,7 +31,7 @@ function assertType<T extends true>(): void {}
 declare const process: { env: Record<string, string | undefined> };
 declare const apiKey: string;
 
-const hooks: FxHooks = {
+const observe: FxObserve = {
   captureContent: true,
   onEvent(event: FxHookEvent) {
     if (event.type === "model.start") {
@@ -45,8 +46,11 @@ const hooks: FxHooks = {
   },
   async onError(_error: unknown) {},
 };
-void createFxEngine({ apiKey, hooks });
-void createFxAgent({ apiKey, hooks });
+void createFxEngine({ apiKey, observe });
+void createFxAgent({ apiKey, observe });
+// The deprecated name still type-checks.
+const legacy: FxHooks = observe;
+void createFxEngine({ apiKey, hooks: legacy });
 const interactiveTool: FxHostTool = {
   name: "confirm",
   description: "Ask the host",
@@ -58,6 +62,8 @@ const interactiveTool: FxHostTool = {
     const childHooks: import("libfx/browser").FxHooks = context.observation.childHooks();
     const wasmObserver: import("libfx/wasm").FxToolObservation = context.observation;
     void childHooks;
+    const childObserve: import("libfx/browser").FxObserve = context.observation.childObserve();
+    void childObserve;
     void wasmObserver;
     return response.outcome;
   },
@@ -291,7 +297,7 @@ export async function codexEngine(): Promise<FxEngine> {
   await createFxEngine({ apiKey, model, refreshLock: async (_info, refresh) => refresh() });
   // @ts-expect-error a Gateway engine needs apiKey
   await createFxEngine({ provider: "gateway", model });
-  // @ts-expect-error a provider named by string is Gateway, Codex or Grok
+  // @ts-expect-error a provider named by string is Gateway, Google, Codex or Grok
   await createFxEngine({ provider: "custom", apiKey, model });
   return engine;
 }
@@ -346,6 +352,12 @@ export async function googleEngine(): Promise<FxEngine> {
     model: "gemini-4-hydrogen",
     credentials: ({ provider, sessionId }) => keyStore.load(provider, sessionId),
   });
+  await createFxEngine({
+    provider: "google",
+    googlePlan: false,
+    model: "gemini-4-hydrogen",
+    credentials: ({ provider, sessionId }) => keyStore.load(provider, sessionId),
+  });
   // @ts-expect-error a Google request expects a Gemini API key, not plan tokens
   await createFxEngine({ provider: "google", model, credentials: ({ provider, sessionId }) => planTokens.load(provider, sessionId) });
   // @ts-expect-error a Google API key is never refreshed
@@ -354,5 +366,33 @@ export async function googleEngine(): Promise<FxEngine> {
   await createFxEngine({ provider: "google", model, credentials: ({ provider }) => keyStore.load(provider), refreshLock: async (_info, refresh) => refresh() });
   // @ts-expect-error a Google engine needs a model: fx's default is an AI Gateway id
   await createFxEngine({ provider: "google", credentials: ({ provider, sessionId }) => keyStore.load(provider, sessionId) });
+  return engine;
+}
+
+// A local Google AI Ultra plan engine with a host-supplied short-lived access token.
+declare const googlePlanStore: { load(provider: "google", sessionId?: string): Promise<{ accessToken: string }> };
+export async function googlePlanEngine(): Promise<FxEngine> {
+  const engine = await createFxEngine({
+    provider: "google",
+    googlePlan: true,
+    model: "gemini-4-hydrogen",
+    credentials: ({ provider, sessionId }) => googlePlanStore.load(provider, sessionId),
+  });
+  // @ts-expect-error Google plan mode expects { accessToken }, not { apiKey }
+  await createFxEngine({ provider: "google", googlePlan: true, model, credentials: ({ provider, sessionId }) => keyStore.load(provider, sessionId) });
+  // @ts-expect-error Google plan mode does not accept refresh tokens
+  await createFxEngine({ provider: "google", googlePlan: true, model, credentials: async () => ({ accessToken: "tok", refreshToken: "rt" }) });
+  // @ts-expect-error Google plan mode does not accept mixed apiKey + accessToken
+  await createFxEngine({ provider: "google", googlePlan: true, model, credentials: async () => ({ accessToken: "tok", apiKey: "k" }) });
+  // @ts-expect-error Google plan mode does not accept FxProviderCredentials (which may carry refreshToken)
+  await createFxEngine({ provider: "google", googlePlan: true, model, credentials: ({ provider, sessionId }) => planTokens.load(provider, sessionId) });
+  // @ts-expect-error Google plan mode is never refreshed by libfx
+  await createFxEngine({ provider: "google", googlePlan: true, model, credentials: ({ provider }) => googlePlanStore.load(provider), onCredentials: () => {} });
+  // @ts-expect-error Google plan mode is never refreshed by libfx, so it takes no lock
+  await createFxEngine({ provider: "google", googlePlan: true, model, credentials: ({ provider }) => googlePlanStore.load(provider), refreshLock: async (_info, refresh) => refresh() });
+  // @ts-expect-error Google plan mode needs a model: fx's default is an AI Gateway id
+  await createFxEngine({ provider: "google", googlePlan: true, credentials: ({ provider, sessionId }) => googlePlanStore.load(provider, sessionId) });
+  // @ts-expect-error googlePlan requires provider "google"
+  await createFxEngine({ apiKey: "gw-k", googlePlan: true });
   return engine;
 }

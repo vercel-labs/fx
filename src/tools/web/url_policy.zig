@@ -1,7 +1,11 @@
 const std = @import("std");
+const fmt_rt = @import("../../core/shared/fmt_rt.zig");
 
 const Allocator = std.mem.Allocator;
 const IpAddress = std.Io.net.IpAddress;
+const testing_allocator = @import("../../core/shared/testing_allocator.zig");
+const url_reader = @import("../../core/shared/url_reader.zig");
+const permissions = @import("../../core/permissions/permissions.zig");
 
 pub const Error = error{
     UrlTooLong,
@@ -23,7 +27,6 @@ pub const Error = error{
     NonPublicAddress,
     PortChanged,
     ProtocolChanged,
-    WriteFailed,
     OutOfMemory,
 };
 
@@ -90,42 +93,35 @@ pub const RedirectDecision = struct {
     }
 };
 
-const ParsedAuthority = struct {
-    host: []const u8,
-    port: ?u16,
-    is_ipv6_literal: bool = false,
-};
-
 pub fn normalize(alloc: Allocator, raw_url: []const u8) Error!ValidatedUrl {
     if (raw_url.len == 0) return error.EmptyUrl;
     if (raw_url.len > max_url_bytes) return error.UrlTooLong;
     try rejectControlBytes(raw_url);
     try validatePercentEncoding(raw_url);
 
-    const scheme_end = std.mem.find(u8, raw_url, "://") orelse return error.UnsupportedScheme;
-    const raw_scheme = raw_url[0..scheme_end];
-    const input_scheme: Scheme = if (std.ascii.eqlIgnoreCase(raw_scheme, "http"))
-        .http
-    else if (std.ascii.eqlIgnoreCase(raw_scheme, "https"))
-        .https
+    // `url_reader` trims the bytes `web_fetch` trims; a URL that still has
+    // a space around it is not one fx sends.
+    if (raw_url[0] == ' ' or raw_url[raw_url.len - 1] == ' ') return error.RequestTargetWhitespace;
+    const url = switch (url_reader.read(raw_url)) {
+        .url => |url| url,
+        .unreadable => |reason| return readError(reason),
+    };
+    const input_scheme: Scheme = if (std.ascii.eqlIgnoreCase(url.scheme, "http")) .http else .https;
+    if (url.has_user_info) return error.CredentialedUrl;
+
+    const is_ipv6_literal = url.host[0] == '[';
+    const raw_host = if (is_ipv6_literal) url.host[1 .. url.host.len - 1] else url.host;
+    const raw_port: ?u16 = if (url.port) |digits|
+        (if (digits.len == 0) return error.InvalidPort else std.fmt.parseInt(u16, digits, 10) catch return error.InvalidPort)
     else
-        return error.UnsupportedScheme;
-
-    const authority_start = scheme_end + "://".len;
-    const authority_end = authorityEnd(raw_url, authority_start);
-    if (authority_end == authority_start) return error.MissingHost;
-
-    const authority = raw_url[authority_start..authority_end];
-    if (std.mem.findScalar(u8, authority, '@') != null) return error.CredentialedUrl;
-
-    const parsed_authority = try parseAuthority(authority);
-    const host_policy = try canonicalizeHost(alloc, parsed_authority.host, parsed_authority.is_ipv6_literal);
+        null;
+    const host_policy = try canonicalizeHost(alloc, raw_host, is_ipv6_literal);
     defer alloc.free(host_policy.host);
 
     const scheme: Scheme = .https;
-    const port = normalizedPort(input_scheme, parsed_authority.port);
-    const explicit_port = normalizedExplicitPort(scheme, port, parsed_authority.port);
-    const raw_path_query = stripFragment(raw_url[authority_end..]);
+    const port = normalizedPort(input_scheme, raw_port);
+    const explicit_port = normalizedExplicitPort(scheme, port, raw_port);
+    const raw_path_query = stripFragment(raw_url[url.authority_end..]);
     const path_query = try normalizePathQuery(alloc, raw_path_query);
     errdefer alloc.free(path_query);
 
@@ -140,6 +136,27 @@ pub fn normalize(alloc: Allocator, raw_url: []const u8) Error!ValidatedUrl {
         .path_query = path_query,
         .retrieval_url = retrieval_url,
         .literal_address = host_policy.literal_address,
+    };
+}
+
+/// The error that names why `url_reader` cannot read a URL.
+fn readError(reason: url_reader.Unreadable) Error {
+    return switch (reason) {
+        .empty => error.EmptyUrl,
+        .control_byte => error.ControlByte,
+        .no_http_scheme => error.UnsupportedScheme,
+        .empty_host => error.MissingHost,
+        .ipv6_zone => error.ScopeIdRejected,
+        .percent_in_host => error.PercentEncodedHost,
+        .non_ascii_host => error.UnicodeHost,
+        .bad_port => error.InvalidPort,
+        .space_in_authority,
+        .backslash_in_authority,
+        .ipv6_not_closed,
+        .bad_ipv6_byte,
+        .text_after_ipv6,
+        .bad_host_byte,
+        => error.MalformedHost,
     };
 }
 
@@ -166,6 +183,7 @@ pub fn redirectTarget(alloc: Allocator, current: ValidatedUrl, location: []const
         error.UrlTooLong,
         error.NonPublicAddress,
         => |e| return e,
+        error.OutOfMemory => return error.OutOfMemory,
         else => return error.MalformedLocation,
     };
     errdefer target.deinit(alloc);
@@ -194,48 +212,6 @@ fn normalizedExplicitPort(scheme: Scheme, port: u16, raw_explicit: ?u16) ?u16 {
     if (raw_explicit == null) return null;
     if (port == scheme.defaultPort()) return null;
     return port;
-}
-
-fn authorityEnd(url: []const u8, start: usize) usize {
-    var index = start;
-    while (index < url.len) : (index += 1) {
-        switch (url[index]) {
-            '/', '?', '#' => return index,
-            else => {},
-        }
-    }
-    return url.len;
-}
-
-fn parseAuthority(authority: []const u8) Error!ParsedAuthority {
-    if (authority.len == 0) return error.MissingHost;
-    if (authority[0] == '[') {
-        const end = std.mem.findScalar(u8, authority, ']') orelse return error.MalformedHost;
-        if (end == 1) return error.MissingHost;
-        const host = authority[1..end];
-        if (std.mem.findScalar(u8, host, '%') != null) return error.ScopeIdRejected;
-        if (end + 1 == authority.len) return .{ .host = host, .port = null, .is_ipv6_literal = true };
-        if (authority[end + 1] != ':') return error.MalformedHost;
-        return .{
-            .host = host,
-            .port = try parsePort(authority[end + 2 ..]),
-            .is_ipv6_literal = true,
-        };
-    }
-
-    const colon = std.mem.findScalarLast(u8, authority, ':') orelse authority.len;
-    if (colon == 0) return error.MissingHost;
-    const host = authority[0..colon];
-    const port = if (colon == authority.len) null else try parsePort(authority[colon + 1 ..]);
-    return .{ .host = host, .port = port };
-}
-
-fn parsePort(raw: []const u8) Error!u16 {
-    if (raw.len == 0) return error.InvalidPort;
-    for (raw) |char| {
-        if (!std.ascii.isDigit(char)) return error.InvalidPort;
-    }
-    return std.fmt.parseInt(u16, raw, 10) catch return error.InvalidPort;
 }
 
 const CanonicalHost = struct {
@@ -405,7 +381,7 @@ fn normalizePathQuery(alloc: Allocator, path_query: []const u8) ![]u8 {
         if (std.ascii.isWhitespace(char)) return error.RequestTargetWhitespace;
     }
     if (path_query.len == 0) return alloc.dupe(u8, "/");
-    if (path_query[0] == '?') return alloc.print("/{s}", .{path_query});
+    if (path_query[0] == '?') return fmt_rt.allocPrint(alloc, "/{s}", .{path_query});
     return alloc.dupe(u8, path_query);
 }
 
@@ -413,14 +389,14 @@ fn formatRetrievalUrl(alloc: Allocator, scheme: Scheme, host: []const u8, explic
     const host_text = try hostForUrl(alloc, host);
     defer alloc.free(host_text);
     if (explicit_port) |port| {
-        return alloc.print("{s}://{s}:{d}{s}", .{ scheme.text(), host_text, port, path_query });
+        return fmt_rt.allocPrint(alloc, "{s}://{s}:{d}{s}", .{ scheme.text(), host_text, port, path_query });
     }
-    return alloc.print("{s}://{s}{s}", .{ scheme.text(), host_text, path_query });
+    return fmt_rt.allocPrint(alloc, "{s}://{s}{s}", .{ scheme.text(), host_text, path_query });
 }
 
 fn hostForUrl(alloc: Allocator, canonical_host: []const u8) ![]u8 {
     if (std.mem.findScalar(u8, canonical_host, ':') == null) return alloc.dupe(u8, canonical_host);
-    return alloc.print("[{s}]", .{canonical_host});
+    return fmt_rt.allocPrint(alloc, "[{s}]", .{canonical_host});
 }
 
 fn absoluteRedirectUrl(alloc: Allocator, current: ValidatedUrl, location: []const u8) Error![]u8 {
@@ -431,7 +407,7 @@ fn absoluteRedirectUrl(alloc: Allocator, current: ValidatedUrl, location: []cons
         return alloc.dupe(u8, without_fragment);
     }
     if (std.mem.startsWith(u8, without_fragment, "//")) {
-        return alloc.print("{s}:{s}", .{ current.scheme.text(), without_fragment });
+        return fmt_rt.allocPrint(alloc, "{s}:{s}", .{ current.scheme.text(), without_fragment });
     }
     if (hasUnsupportedAbsoluteScheme(without_fragment)) return error.UnsupportedScheme;
 
@@ -459,15 +435,15 @@ fn mergeRelativePath(alloc: Allocator, current_path_query: []const u8, relative:
     const relative_path = relative[0..query_start];
     const relative_query = relative[query_start..];
 
-    const joined = try alloc.print("{s}{s}", .{ current_path[0..base_end], relative_path });
+    const joined = try fmt_rt.allocPrint(alloc, "{s}{s}", .{ current_path[0..base_end], relative_path });
     defer alloc.free(joined);
 
     const normalized_path = try removeDotSegments(alloc, joined);
     defer alloc.free(normalized_path);
-    return alloc.print("{s}{s}", .{ normalized_path, relative_query });
+    return fmt_rt.allocPrint(alloc, "{s}{s}", .{ normalized_path, relative_query });
 }
 
-fn removeDotSegments(alloc: Allocator, path: []const u8) ![]u8 {
+fn removeDotSegments(alloc: Allocator, path: []const u8) Allocator.Error![]u8 {
     var segments: std.ArrayList([]const u8) = .empty;
     defer segments.deinit(alloc);
 
@@ -481,15 +457,15 @@ fn removeDotSegments(alloc: Allocator, path: []const u8) ![]u8 {
         try segments.append(alloc, segment);
     }
 
-    var writer: std.Io.Writer.Allocating = .init(alloc);
-    errdefer writer.deinit();
-    try writer.writer.writeByte('/');
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(alloc);
+    try out.append(alloc, '/');
     for (segments.items, 0..) |segment, index| {
-        if (index > 0) try writer.writer.writeByte('/');
-        try writer.writer.writeAll(segment);
+        if (index > 0) try out.append(alloc, '/');
+        try out.appendSlice(alloc, segment);
     }
-    if (std.mem.endsWith(u8, path, "/") and segments.items.len > 0) try writer.writer.writeByte('/');
-    return writer.toOwnedSlice();
+    if (std.mem.endsWith(u8, path, "/") and segments.items.len > 0) try out.append(alloc, '/');
+    return out.toOwnedSlice(alloc);
 }
 
 fn sameHostOrOptionalWww(a: []const u8, b: []const u8) bool {
@@ -574,6 +550,22 @@ test "web_fetch rejects non http schemes credentials single label hosts and over
     defer alloc.free(overlong);
     @memset(overlong, 'a');
     try std.testing.expectError(error.UrlTooLong, normalize(alloc, overlong));
+}
+
+test "web_fetch refuses as malformed a host with a byte no host name holds, also in one label, and an empty port before `//`" {
+    const alloc = std.testing.allocator;
+    for ([_][]const u8{
+        "https://a_b.com/x",
+        "https://a_b/x",
+        "https://a.com}https://user:pw@b.com/y",
+        "https://a~b.com/x",
+        "https://a;b.com/x",
+    }) |url| {
+        errdefer std.debug.print("url: {s}\n", .{url});
+        try std.testing.expectError(error.MalformedHost, normalize(alloc, url));
+    }
+    try std.testing.expectError(error.InvalidPort, normalize(alloc, "http://https://user:pw@b.com/y"));
+    try std.testing.expectError(error.InvalidPort, normalize(alloc, "https://[2606:4700::1]://user:pw@b.com/y"));
 }
 
 test "web_fetch canonicalizes ascii hostname root dot and rejects malformed percent encoded and unicode host bytes" {
@@ -740,6 +732,33 @@ test "web_fetch relative redirect resolves before admission and malformed locati
     try std.testing.expectError(error.MalformedLocation, redirectTarget(alloc, current, "https://exa mple.com/"));
 }
 
+test "FXC-2539: redirect normalization returns OutOfMemory at every allocation index" {
+    const alloc = testing_allocator.no_resize;
+
+    var current = try normalize(alloc, "https://example.com/a/b/page");
+    defer current.deinit(alloc);
+
+    var saw_oom = false;
+    var saw_non_oom = false;
+    var fail_index: usize = 0;
+    while (fail_index < 256) : (fail_index += 1) {
+        var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = fail_index });
+        const result = redirectTarget(failing.allocator(), current, "../next?q=1");
+        if (!failing.has_induced_failure) {
+            var redirected = try result;
+            defer redirected.deinit(alloc);
+            try std.testing.expectEqual(.follow, redirected.kind);
+            try std.testing.expectEqualStrings("https://example.com/a/next?q=1", redirected.target.?.retrieval_url);
+            saw_non_oom = true;
+            break;
+        }
+        try std.testing.expectError(error.OutOfMemory, result);
+        saw_oom = true;
+    }
+    try std.testing.expect(saw_oom);
+    try std.testing.expect(saw_non_oom);
+}
+
 test "web_fetch redirect normalization rejects credentials scope ids control bytes and port changes" {
     const alloc = std.testing.allocator;
 
@@ -900,4 +919,297 @@ fn expectFuzzAdmittedUrl(alloc: Allocator, url: ValidatedUrl) !void {
     } else {
         try std.testing.expectEqualStrings(url.canonical_host, uri_host);
     }
+}
+
+/// The longest saved input of the `url_reader` fuzz target is about 64 KiB.
+const max_fuzz_reader_bytes = 66 * 1024;
+/// The bytes that `fetch_args.zig` trims from a URL before `normalize`.
+const fetch_trimmed_bytes = " \t\r\n";
+
+/// When `normalize` accepts `text`, `url_reader` reads it as a URL with the
+/// host and the port that fx fetches. Gives whether `normalize` accepted it.
+fn expectReaderMatchesFetch(alloc: Allocator, text: []const u8) !bool {
+    var fetched = normalize(alloc, std.mem.trim(u8, text, fetch_trimmed_bytes)) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => return false,
+    };
+    defer fetched.deinit(alloc);
+    const url = switch (url_reader.read(text)) {
+        .url => |url| url,
+        .unreadable => {
+            std.debug.print("normalize accepts what url_reader cannot read: {s}\n", .{text});
+            return error.TestExpectedReadableUrl;
+        },
+    };
+
+    var host = url.host;
+    if (host.len > 0 and host[0] == '[') host = host[1 .. host.len - 1];
+    host = stripOneRootDot(host);
+    try std.testing.expect(std.ascii.eqlIgnoreCase(fetched.canonical_host, host));
+
+    const written_port: ?u16 = if (url.port) |digits|
+        (if (digits.len == 0) null else try std.fmt.parseInt(u16, digits, 10))
+    else
+        null;
+    const is_http = std.ascii.eqlIgnoreCase(url.scheme, "http");
+    try std.testing.expectEqual(normalizedPort(if (is_http) .http else .https, written_port), fetched.port);
+    return true;
+}
+
+fn savedSlice(saved: []const u8) []const u8 {
+    return saved[4..][0..std.mem.readInt(u32, saved[0..4], .little)];
+}
+
+test "url_reader reads every saved URL that normalize accepts, with the host and port it fetches" {
+    var accepted: usize = 0;
+    for (@import("fuzz_corpus").url_reader) |saved| {
+        if (try expectReaderMatchesFetch(std.testing.allocator, savedSlice(saved))) accepted += 1;
+    }
+    try std.testing.expect(accepted >= 43);
+}
+
+test "url_reader host is the host the web_fetch permission check judges, for every saved URL that normalize accepts" {
+    const alloc = std.testing.allocator;
+    var accepted: usize = 0;
+    for (@import("fuzz_corpus").url_reader) |saved| {
+        const text = savedSlice(saved);
+        var fetched = normalize(alloc, std.mem.trim(u8, text, fetch_trimmed_bytes)) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => continue,
+        };
+        defer fetched.deinit(alloc);
+        accepted += 1;
+
+        const target = try permissions.webFetchDomainTargetForUrl(alloc, text);
+        defer alloc.free(target);
+        const host = url_reader.read(text).url.host;
+        const lower = try std.ascii.allocLowerString(alloc, stripOneRootDot(host));
+        defer alloc.free(lower);
+        const expected = try alloc.print("domain:{s}", .{lower});
+        defer alloc.free(expected);
+        errdefer std.debug.print("permission target of {s}\n", .{text});
+        try std.testing.expectEqualStrings(expected, target);
+        // The same host the fetch connects to, in brackets for an IPv6 address.
+        const fetched_host = if (lower[0] == '[') lower[1 .. lower.len - 1] else lower;
+        try std.testing.expectEqualStrings(fetched.canonical_host, fetched_host);
+    }
+    try std.testing.expect(accepted >= 43);
+}
+
+test "every saved input of the url_reader fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").url_reader, max_fuzz_reader_bytes);
+}
+
+test "url_reader shows no marked secret and only the host fx fetches, on fuzzed URLs" {
+    try std.testing.fuzz({}, fuzzUrlReader, .{
+        .corpus = &(@import("fuzz_seed").slices(.{
+            "",
+            "https://user:pw@example.com:8080/p?q=zig&token=x#access_token=y&state=z",
+        }) ++ @import("fuzz_corpus").url_reader.*),
+    });
+}
+
+/// Put in each secret part of a built URL. It must never show.
+const fuzz_marker = "tok_test_";
+const fuzz_schemes = [_][]const u8{ "https://", "http://", "HTTPS://", "hTtP://" };
+const fuzz_hosts = [_][]const u8{ "example.com", "Example.COM.", "8.8.8.8", "[2606:4700::1]", "[::1]", "host", "a-b.example" };
+const fuzz_ports = [_][]const u8{ "", ":", ":443", ":8080", ":80" };
+const fuzz_paths = [_][]const u8{ "", "/", "/p", "/a b", "/@writer/post" };
+/// The bytes put after a marker: each URL delimiter, its percent form, a
+/// control byte and a space.
+const fuzz_marker_ends = [_][]const u8{ "", "?", "#", "/", "@", ":", "]", "[", "\\", "%40", "&", " ", "\x01", "\x7f" };
+/// After a user name, a `?`, `#` or `/` ends the authority, so that name is
+/// the host that every reader, and the fetch, reads (T2), and it shows.
+const fuzz_user_name_ends = [_][]const u8{ "", "@", ":", "]", "[", "\\", "%40", " ", "\x01", "\x7f" };
+const fuzz_credential_keys = [_][]const u8{ "token", "%74oken", "Api_Key", "x_password", "key", "sig", "a?sig", "X-Amz-Signature", "AUTHORIZATION" };
+const fuzz_plain_segments = [_][]const u8{ "q=zig", "flag", "", "=", "page=2", "a=b=c" };
+/// The text before a nested URL in a query or fragment segment.
+const fuzz_nested_url_keys = [_][]const u8{ "next=", "", "a=b;cb=", "x" };
+/// What joins a URL to the marked URL after it: a sub-delim, a byte that no
+/// host name holds, a `-` that leaves `a.com-https:` with an empty port, or
+/// nothing, as in `http://https://`.
+const fuzz_url_joins = [_][]const u8{ ";b=", ",", "}", "{", "\"", "_", "~", "`", "-", "" };
+/// The password of a nested URL whose user info holds a `&`. A number reads
+/// as a port when the `&` cuts it.
+const fuzz_ampersand_passwords = [_][]const u8{ "pw", "1234", "" };
+/// What can come between the `&` in a nested URL's password and a second
+/// `&` before the marker: nothing, or a `/` or `@` that a strict reader ends
+/// the authority or the user info at, but that user info can run past.
+const fuzz_user_info_breaks = [_][]const u8{ "", "a/b&", "a@/b&" };
+/// The same in a query or fragment, where a `?` is no end of it either. In
+/// the path, a `?` starts the query, which shows by its own rule (FXC-3605).
+const fuzz_pairs_user_info_breaks = fuzz_user_info_breaks ++ [_][]const u8{ "a?b&", "a@?b&" };
+/// The `@` that can end such user info: in the nested URL, or after the `#`
+/// that starts the fragment of the URL it is nested in.
+const fuzz_user_info_ats = [_][]const u8{ "@other.com/x", "#@other.com/x" };
+/// What starts a `;` parameter in a nested URL's path.
+const fuzz_parameter_starts = [_][]const u8{ ";", "%3B", "%3b" };
+
+/// Writes the start of a URL with no secret that the marked URL after it
+/// joins: a host or none, then one of `fuzz_url_joins`.
+fn appendUrlJoin(alloc: Allocator, smith: *std.testing.Smith, out: *std.ArrayList(u8)) !void {
+    if (smith.index(4) != 0) try out.appendSlice(alloc, "a.com");
+    try out.appendSlice(alloc, fuzz_url_joins[smith.index(fuzz_url_joins.len)]);
+}
+
+/// A URL built from parts, with `fuzz_marker` in its user name, its password,
+/// a port that is not a number, a path segment of a known token shape, the
+/// values of credential keys, a value of a known token shape, the user info
+/// of a URL inside the path, a query or a fragment or joined to it
+/// (`appendUrlJoin`), the user info after a path's leading `//`, and fragment
+/// values, each before a delimiter.
+fn appendMarkedUrl(alloc: Allocator, smith: *std.testing.Smith, out: *std.ArrayList(u8)) !void {
+    try out.appendSlice(alloc, fuzz_schemes[smith.index(fuzz_schemes.len)]);
+    // A URL joined to a second one, with no host of its own to read.
+    if (smith.index(8) == 7) {
+        try appendUrlJoin(alloc, smith, out);
+        return appendMarkedNestedUrl(alloc, smith, out, false);
+    }
+    switch (smith.index(4)) {
+        0 => {},
+        1 => try out.print(alloc, "{s}U{s}@", .{ fuzz_marker, fuzz_user_name_ends[smith.index(fuzz_user_name_ends.len)] }),
+        2 => try out.print(alloc, "user:{s}P{s}@", .{ fuzz_marker, fuzz_marker_ends[smith.index(fuzz_marker_ends.len)] }),
+        else => try out.print(alloc, "{s}U{s}:{s}P{s}@", .{
+            fuzz_marker,
+            fuzz_user_name_ends[smith.index(fuzz_user_name_ends.len)],
+            fuzz_marker,
+            fuzz_marker_ends[smith.index(fuzz_marker_ends.len)],
+        }),
+    }
+    try out.appendSlice(alloc, fuzz_hosts[smith.index(fuzz_hosts.len)]);
+    if (smith.index(4) == 0) {
+        try out.print(alloc, ":{s}N{s}", .{ fuzz_marker, fuzz_marker_ends[smith.index(fuzz_marker_ends.len)] });
+    } else {
+        try out.appendSlice(alloc, fuzz_ports[smith.index(fuzz_ports.len)]);
+    }
+    switch (smith.index(6)) {
+        // A path segment of a known token shape, such as a webhook's key.
+        0 => try out.print(alloc, "/v1/sk-{s}ABCDEFGH{s}", .{ fuzz_marker, fuzz_marker_ends[smith.index(fuzz_marker_ends.len)] }),
+        // A URL with user info inside the path, alone or joined to another.
+        1 => {
+            try out.appendSlice(alloc, "/r/");
+            if (smith.index(2) == 0) {
+                try out.appendSlice(alloc, fuzz_schemes[smith.index(fuzz_schemes.len)]);
+                try appendUrlJoin(alloc, smith, out);
+            }
+            try appendMarkedNestedUrl(alloc, smith, out, false);
+        },
+        // User info after a leading `//`, which after an empty port is a
+        // URL whose `:` the port took.
+        2 => try out.print(alloc, "//{s}U:{s}P{s}@b.com/y", .{ fuzz_marker, fuzz_marker, fuzz_marker_ends[smith.index(fuzz_marker_ends.len)] }),
+        else => try out.appendSlice(alloc, fuzz_paths[smith.index(fuzz_paths.len)]),
+    }
+    if (smith.index(3) != 0) {
+        try out.append(alloc, '?');
+        try appendMarkedPairs(alloc, smith, out);
+    }
+    if (smith.index(3) != 0) {
+        try out.append(alloc, '#');
+        if (smith.index(3) == 0) try out.appendSlice(alloc, "/cb?");
+        try appendMarkedPairs(alloc, smith, out);
+    }
+}
+
+fn appendMarkedPairs(alloc: Allocator, smith: *std.testing.Smith, out: *std.ArrayList(u8)) !void {
+    for (0..smith.valueRangeAtMost(u8, 1, 4)) |n| {
+        if (n > 0) try out.append(alloc, '&');
+        switch (smith.index(4)) {
+            0 => try out.appendSlice(alloc, fuzz_plain_segments[smith.index(fuzz_plain_segments.len)]),
+            1 => try out.print(alloc, "{s}={s}V{s}", .{
+                fuzz_credential_keys[smith.index(fuzz_credential_keys.len)],
+                fuzz_marker,
+                fuzz_marker_ends[smith.index(fuzz_marker_ends.len)],
+            }),
+            2 => try out.print(alloc, "v=sk-{s}ABCDEFGH{s}", .{ fuzz_marker, fuzz_marker_ends[smith.index(fuzz_marker_ends.len)] }),
+            // A URL with user info as a value, or as the whole segment.
+            else => {
+                try out.appendSlice(alloc, fuzz_nested_url_keys[smith.index(fuzz_nested_url_keys.len)]);
+                if (smith.index(3) == 0) {
+                    try out.appendSlice(alloc, fuzz_schemes[smith.index(fuzz_schemes.len)]);
+                    try appendUrlJoin(alloc, smith, out);
+                }
+                try appendMarkedNestedUrl(alloc, smith, out, true);
+            },
+        }
+    }
+}
+
+/// A URL with `fuzz_marker` in its user name and its password, after a `&`
+/// in its password and a `fuzz_user_info_breaks` before an `@` or a `#@`,
+/// or as the value of a `;token=` after its host or in its path, to nest in
+/// another URL's path, query or fragment. `in_pairs` tells whether it is in
+/// a query or fragment.
+fn appendMarkedNestedUrl(alloc: Allocator, smith: *std.testing.Smith, out: *std.ArrayList(u8), in_pairs: bool) !void {
+    const scheme = fuzz_schemes[smith.index(fuzz_schemes.len)];
+    const breaks: []const []const u8 = if (in_pairs) &fuzz_pairs_user_info_breaks else &fuzz_user_info_breaks;
+    switch (smith.index(4)) {
+        0 => try out.print(alloc, "{s}{s}U{s}:{s}P{s}@other.com/x", .{
+            scheme,
+            fuzz_marker,
+            fuzz_user_name_ends[smith.index(fuzz_user_name_ends.len)],
+            fuzz_marker,
+            fuzz_marker_ends[smith.index(fuzz_marker_ends.len)],
+        }),
+        1 => try out.print(alloc, "{s}user:{s}&{s}{s}P{s}{s}", .{
+            scheme,
+            fuzz_ampersand_passwords[smith.index(fuzz_ampersand_passwords.len)],
+            breaks[smith.index(breaks.len)],
+            fuzz_marker,
+            fuzz_marker_ends[smith.index(fuzz_marker_ends.len)],
+            fuzz_user_info_ats[smith.index(fuzz_user_info_ats.len)],
+        }),
+        2 => try out.print(alloc, "{s}other.com{s}token={s}V{s}", .{
+            scheme,
+            fuzz_parameter_starts[smith.index(fuzz_parameter_starts.len)],
+            fuzz_marker,
+            fuzz_marker_ends[smith.index(fuzz_marker_ends.len)],
+        }),
+        else => try out.print(alloc, "{s}other.com/x{s}token={s}V{s}", .{
+            scheme,
+            fuzz_parameter_starts[smith.index(fuzz_parameter_starts.len)],
+            fuzz_marker,
+            fuzz_marker_ends[smith.index(fuzz_marker_ends.len)],
+        }),
+    }
+}
+
+fn fuzzUrlReader(_: void, smith: *std.testing.Smith) anyerror!void {
+    const alloc = std.testing.allocator;
+    const buffer = try alloc.alloc(u8, max_fuzz_reader_bytes);
+    defer alloc.free(buffer);
+    try expectReaderLaws(alloc, buffer[0..smith.slice(buffer)], null);
+
+    var built: std.ArrayList(u8) = .empty;
+    defer built.deinit(alloc);
+    try appendMarkedUrl(alloc, smith, &built);
+    try expectReaderLaws(alloc, built.items, fuzz_marker);
+}
+
+/// F1 to F5 of the FXC-3024 URL reader for one input.
+fn expectReaderLaws(alloc: Allocator, text: []const u8, marker: ?[]const u8) !void {
+    var shown: std.Io.Writer.Allocating = .init(alloc);
+    defer shown.deinit();
+    try url_reader.writeDisplay(&shown.writer, text);
+    const output = shown.written();
+
+    // F2: a secret part of a built URL never shows.
+    if (marker) |secret| {
+        if (std.mem.find(u8, output, secret) != null) {
+            std.debug.print("shows the marker: {s}\n  from: {s}\n", .{ output, text });
+            return error.TestUnexpectedResult;
+        }
+    }
+    // F5: no control byte, and each byte more than the input is in a `[redacted]`.
+    for (output) |byte| try std.testing.expect(byte >= 0x20 and byte != 0x7f);
+    switch (url_reader.read(text)) {
+        .unreadable => try std.testing.expectEqualStrings("[redacted URL]", output),
+        .url => try std.testing.expect(output.len <= text.len + std.mem.count(u8, output, "[redacted]") * "[redacted]".len),
+    }
+    // F4: showing the output again changes nothing.
+    var again: std.Io.Writer.Allocating = .init(alloc);
+    defer again.deinit();
+    try url_reader.writeDisplay(&again.writer, output);
+    try std.testing.expectEqualStrings(output, again.written());
+    // F3: a shown host is the host the fetch reads, and a URL the fetch takes reads.
+    _ = try expectReaderMatchesFetch(alloc, text);
 }

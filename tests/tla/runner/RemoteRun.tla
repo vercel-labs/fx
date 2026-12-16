@@ -21,9 +21,9 @@
 (* and an overlapping run in the same repository may write its own         *)
 (* version in the sandbox, with or without bringing it back; a file newer  *)
 (* than this run's stamp comes back whichever run wrote it. A stop         *)
-(* (SIGTERM to the runner) kills the remote command before the runner      *)
-(* exits 143; before the id is known, it waits for the id or ends as an    *)
-(* unknown start.                                                          *)
+(* (SIGTERM, SIGINT or SIGHUP to the runner) kills the remote command      *)
+(* before the runner exits 143; before the id is known, it waits for the   *)
+(* id or ends as an unknown start.                                         *)
 (*                                                                         *)
 (* A tracked file the command deletes is gone from the sandbox. Its record *)
 (* leaves at the bring back, so the next push sends this machine's copy (V9). *)
@@ -41,7 +41,8 @@
 (* and sandbox.zig.                                                        *)
 (*                                                                         *)
 (* Exit codes: "cmd" the command's own, "125" did not run, "143" stopped,  *)
-(* "255" result unknown.                                                   *)
+(* "255" result unknown. "143" stands for every stop: the runner exits 128 *)
+(* plus the signal, so 143, 130 or 129.                                    *)
 (*                                                                         *)
 (* Bug names one planted defect, or "none" for the design. check.sh lists  *)
 (* each defect and the rule that must catch it.                            *)
@@ -81,7 +82,7 @@ VARIABLES
     userEdit,   \* the user edited the Mac file after its baseline point
     remoteCmd,  \* the remote command
     sends,      \* start requests that were fully sent
-    stopReq,    \* SIGTERM reached the runner
+    stopReq,    \* a stop signal (SIGTERM, SIGINT or SIGHUP) reached the runner
     killSent,   \* the runner sent the remote kill
     overwrote,  \* bring back wrote over a user edit made after the baseline
     closes,     \* idle closes of the stream so far

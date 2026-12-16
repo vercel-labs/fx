@@ -93,8 +93,8 @@ pub const Call = struct {
 };
 
 /// Writes `raw` into `out` as one terminal-safe line of at most
-/// `max_label_bytes`: secrets are masked as tool-call arguments are
-/// (`text_utils.maskSecrets`), whitespace runs become one space, control
+/// `max_label_bytes`: secrets are masked, also a key the label already cut
+/// short (`text_utils.maskSecretsCutShort`), whitespace runs become one space, control
 /// bytes and invalid UTF-8 get visible escapes, and a cut label ends in an
 /// ellipsis. The label reaches another agent's model through status and the
 /// quiet note. Returns the length written.
@@ -103,7 +103,7 @@ pub fn storeLabel(out: *[max_label_bytes]u8, raw: []const u8) usize {
     var fixed = std.heap.FixedBufferAllocator.init(&scratch);
     const alloc = fixed.allocator();
     const searched = text_utils.utf8PrefixByBytes(raw, max_masked_label_bytes);
-    const masked = text_utils.maskSecrets(alloc, searched) catch return storeFallback(out);
+    const masked = text_utils.maskSecretsCutShort(alloc, searched) catch return storeFallback(out);
     const head = text_utils.utf8PrefixByBytes(masked, max_raw_label_bytes);
     const encoded = text_utils.encodeTerminalSafeInline(alloc, head, max_label_bytes - ellipsis.len) catch return storeFallback(out);
     var len = encoded.bytes.len;
@@ -133,6 +133,13 @@ test "a call's label masks secrets, also ones a cut would split" {
     const late = out[0..storeLabel(&out, "Running " ++ pad ++ " Bearer qrelayfixturetoken")];
     try std.testing.expect(std.mem.find(u8, late, "qrelay") == null);
     try std.testing.expect(std.mem.endsWith(u8, late, "[redacted]"));
+}
+
+test "a call's label masks a key the label cut short" {
+    var out: [max_label_bytes]u8 = undefined;
+    const label = out[0..storeLabel(&out, "Running curl -H 'Authorization: token ghp_SplitSecret123456...' api")];
+    try std.testing.expect(std.mem.find(u8, label, "ghp_Sp") == null);
+    try std.testing.expect(std.mem.find(u8, label, "[redacted]...") != null);
 }
 
 test "a call's label stays one line, terminal-safe, and bounded" {
@@ -182,6 +189,10 @@ test "a subagent's call label stays bounded, one line, and terminal-safe on fuzz
     });
 }
 
+test "every saved input of the subagent_call_label fuzz target starts with the length of bytes that fit its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").subagent_call_label, fuzz_call_label_bytes);
+}
+
 /// 200 four-byte characters, past the raw limit, so the cut lands inside one.
 const long_label_seed: [800]u8 = blk: {
     var bytes: [800]u8 = undefined;
@@ -189,11 +200,14 @@ const long_label_seed: [800]u8 = blk: {
     break :blk bytes;
 };
 
+/// The longest input `fuzzCallLabel` reads: past the longest label it masks.
+const fuzz_call_label_bytes = max_masked_label_bytes + 256;
+
 /// Whatever the bytes, the stored label fits its buffer and is valid UTF-8
 /// with no control bytes. The input runs past the secret search, so that
 /// limit is fuzzed too.
 fn fuzzCallLabel(_: void, smith: *std.testing.Smith) !void {
-    var buffer: [max_masked_label_bytes + 256]u8 = undefined;
+    var buffer: [fuzz_call_label_bytes]u8 = undefined;
     const len: usize = @intCast(smith.slice(&buffer));
     const input = buffer[0..len];
     var out: [max_label_bytes]u8 = undefined;

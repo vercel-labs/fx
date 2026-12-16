@@ -1,4 +1,4 @@
-//! Multi-account saved login store for Google AI Pro or Ultra plan OAuth + DPoP.
+//! Multi-account saved login store for Google AI Ultra plan OAuth + DPoP.
 //!
 //! Why `subscription_session.Store` is not used directly (`RULES.md` R6.5):
 //! `subscription_session.Store` hardcodes a single-account profile-file JSON
@@ -15,6 +15,7 @@
 //! `signOutOnDevice` takes the same lock.
 
 const std = @import("std");
+const text_utils = @import("../shared/text_utils.zig");
 const builtin = @import("builtin");
 const debug_trace = @import("../shared/debug_trace.zig");
 const host = @import("../hosts/host.zig");
@@ -276,6 +277,7 @@ const KeychainBackend = struct {
     load_fn: *const fn (?*anyopaque, Allocator) KeychainError!?[]u8,
     store_fn: *const fn (?*anyopaque, []const u8) KeychainError!void,
     delete_fn: *const fn (?*anyopaque, Allocator) KeychainError!bool,
+    presence_fn: *const fn (?*anyopaque) native_keychain.Error!host.SecretStorePresence = nativeKeychainPresence,
 
     fn load(self: KeychainBackend, alloc: Allocator) KeychainError!?[]u8 {
         return self.load_fn(self.context, alloc);
@@ -288,7 +290,15 @@ const KeychainBackend = struct {
     fn delete(self: KeychainBackend, alloc: Allocator) KeychainError!bool {
         return self.delete_fn(self.context, alloc);
     }
+
+    fn presence(self: KeychainBackend) native_keychain.Error!host.SecretStorePresence {
+        return self.presence_fn(self.context);
+    }
 };
+
+fn nativeKeychainPresence(_: ?*anyopaque) native_keychain.Error!host.SecretStorePresence {
+    return native_keychain.googleSessionPresence();
+}
 
 const native_keychain_backend: KeychainBackend = .{
     .load_fn = nativeKeychainLoad,
@@ -308,23 +318,55 @@ fn nativeKeychainDelete(_: ?*anyopaque, alloc: Allocator) KeychainError!bool {
     return native_keychain.deleteGoogleSession(alloc);
 }
 
-fn selectStorageBackend(os_tag: std.Target.Os.Tag, keychain_disabled: bool) StorageBackend {
-    if (os_tag == .macos and !keychain_disabled) return .macos_keychain;
-    return .profile_file;
+fn selectStorageBackend(os_tag: std.Target.Os.Tag, disable_switch: ?[]const u8) StorageBackend {
+    return if (native_keychain.mayUseKeychainFor(os_tag, disable_switch)) .macos_keychain else .profile_file;
+}
+
+pub fn selectStoresInKeychain(os_tag: std.Target.Os.Tag, disable_switch: ?[]const u8) bool {
+    return selectStorageBackend(os_tag, disable_switch) == .macos_keychain;
+}
+
+/// Whether Google logins are kept in the macOS Keychain rather than the profile file.
+pub fn storesInKeychain() bool {
+    if (comptime host_target.is_wasm) return false;
+    if (comptime builtin.is_test) return false;
+    return storageBackend() == .macos_keychain;
+}
+
+/// Tests only: the fake Keychain a test of a whole flow puts in place of the
+/// macOS Keychain (`FakeGoogleKeychain.install`).
+var test_keychain: ?KeychainBackend = null;
+
+pub fn testKeychainInstalled() bool {
+    return (comptime builtin.is_test) and test_keychain != null;
 }
 
 fn storageBackend() StorageBackend {
     // A temporary HOME does not isolate the host account's macOS Keychain.
     // Keychain-specific tests inject their backend explicitly.
     if (comptime host_target.is_wasm) return .profile_file;
-    if (comptime builtin.is_test) return .profile_file;
-    return selectStorageBackend(builtin.target.os.tag, native_keychain.isDisabled());
+    if (comptime builtin.is_test) return if (test_keychain != null) .macos_keychain else .profile_file;
+    return if (native_keychain.mayUseKeychain()) .macos_keychain else .profile_file;
+}
+
+fn keychainBackend() KeychainBackend {
+    if (comptime builtin.is_test) {
+        if (test_keychain) |fake| return fake;
+    }
+    return native_keychain_backend;
+}
+
+fn keychainPresence() native_keychain.Error!host.SecretStorePresence {
+    if (comptime builtin.is_test) {
+        if (test_keychain) |fake| return fake.presence();
+    }
+    return native_keychain.googleSessionPresence();
 }
 
 pub fn presence() host.SecretStorePresence {
     if (comptime host_target.is_wasm) return .missing;
     return switch (storageBackend()) {
-        .macos_keychain => native_keychain.googleSessionPresence() catch .unavailable,
+        .macos_keychain => keychainPresence() catch .unavailable,
         .profile_file => session_presence.profileFile(auth_file_name, max_record_bytes),
     };
 }
@@ -333,7 +375,7 @@ pub fn requireSignInStorage() error{CredentialStorageUnavailable}!void {
     if (comptime host_target.is_wasm) return;
     const check_file = switch (storageBackend()) {
         .macos_keychain => blk: {
-            const available = native_keychain.googleSessionPresence() catch return error.CredentialStorageUnavailable;
+            const available = keychainPresence() catch return error.CredentialStorageUnavailable;
             if (available == .unavailable) return error.CredentialStorageUnavailable;
             break :blk lock_file_name;
         },
@@ -423,7 +465,7 @@ pub const Mutation = struct {
 pub fn load(alloc: Allocator) !?Record {
     if (comptime host_target.is_wasm) return null;
     return switch (storageBackend()) {
-        .macos_keychain => loadKeychain(alloc, native_keychain_backend),
+        .macos_keychain => loadKeychain(alloc, keychainBackend()),
         .profile_file => loadProfileFile(alloc),
     };
 }
@@ -485,7 +527,24 @@ fn openPrivateFxDir(create: bool) !?io_mod.VerifiedDir {
 pub fn beginMutation(alloc: Allocator) !Mutation {
     if (comptime host_target.is_wasm) return error.CredentialStorageUnavailable;
     const fx_dir = (try openPrivateFxDir(true)).?;
-    return lockAndReadMutation(alloc, fx_dir, mutation_lock_wait_ms, .{}, storageBackend(), native_keychain_backend);
+    return lockAndReadMutation(alloc, fx_dir, mutation_lock_wait_ms, .{}, storageBackend(), keychainBackend());
+}
+
+/// Like `beginMutation`, except the wait for `google-auth.lock` ends with
+/// `error.Cancelled` once `cancel_flag` is set, so a cancelled sign-in does not
+/// wait out another fx's hold (`tests/tla/gemini_auth/GoogleSignInCancel.tla`
+/// CancelStopsLockWait).
+pub fn beginCancellableMutation(alloc: Allocator, cancel_flag: *const std.atomic.Value(bool)) !Mutation {
+    if (comptime host_target.is_wasm) return error.CredentialStorageUnavailable;
+    const fx_dir = (try openPrivateFxDir(true)).?;
+    const ops: io_mod.LockOps = .{ .ctx = @constCast(cancel_flag), .try_lock = tryLockUnlessCancelled };
+    return lockAndReadMutation(alloc, fx_dir, mutation_lock_wait_ms, ops, storageBackend(), keychainBackend());
+}
+
+fn tryLockUnlessCancelled(ctx: ?*anyopaque, file: std.Io.File) anyerror!bool {
+    const cancel_flag: *const std.atomic.Value(bool) = @ptrCast(@alignCast(ctx.?));
+    if (cancel_flag.load(.seq_cst)) return error.Cancelled;
+    return file.tryLock(io_mod.getIo(), .exclusive);
 }
 
 /// Like `beginMutation`, except on profile-file storage it returns null without
@@ -494,7 +553,7 @@ pub fn beginExistingMutation(alloc: Allocator) !?Mutation {
     if (comptime host_target.is_wasm) return null;
     const backend = storageBackend();
     const fx_dir = (try openPrivateFxDir(backend == .macos_keychain)) orelse return null;
-    return try lockAndReadMutation(alloc, fx_dir, mutation_lock_wait_ms, .{}, backend, native_keychain_backend);
+    return try lockAndReadMutation(alloc, fx_dir, mutation_lock_wait_ms, .{}, backend, keychainBackend());
 }
 
 /// Removes `sub` from the saved Google accounts under `google-auth.lock`,
@@ -600,7 +659,7 @@ fn loadFromKeychain(alloc: Allocator, keychain: KeychainBackend) !?Record {
 
 fn loadFromDir(alloc: Allocator, fx_dir: *std.Io.Dir) !?Record {
     var current = (session_presence.openCurrent(fx_dir.*, auth_file_name) catch |err| {
-        debug_trace.logf("auth", "Google session load failed step=open_file err={s}", .{@errorName(err)});
+        debug_trace.logf("auth", "Google session load failed step=open_file err={t}", .{err});
         return session_presence.storageError(auth_file_name, err);
     }) orelse return null;
     defer current.file.close(io_mod.getIo());
@@ -611,7 +670,10 @@ fn loadFromDir(alloc: Allocator, fx_dir: *std.Io.Dir) !?Record {
         return error.InsecureAuthFile;
     }
 
-    const bytes = io_mod.readFileToEnd(alloc, &current.file, max_record_bytes + 1) catch |err| switch (err) {
+    // The read buffer grows around the tokens, and is freed when the file is
+    // too large. Its result comes straight from `alloc`.
+    var wiping: secret.Wiping = .init(alloc);
+    const bytes = io_mod.readFileToEnd(wiping.allocator(), &current.file, max_record_bytes + 1) catch |err| switch (err) {
         error.StreamTooLong => return error.GoogleSessionTooLarge,
         else => return session_presence.storageError(auth_file_name, err),
     };
@@ -623,7 +685,7 @@ fn parseLoaded(alloc: Allocator, source: []const u8, bytes: []const u8) !Record 
     return parse(alloc, bytes) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => {
-            debug_trace.logf("auth", "Google session load failed source={s} step=parse err={s}", .{ source, @errorName(err) });
+            debug_trace.logf("auth", "Google session load failed source={s} step=parse err={t}", .{ source, err });
             return err;
         },
     };
@@ -639,10 +701,54 @@ fn publishAndVerifyKeychain(alloc: Allocator, keychain: KeychainBackend, bytes: 
     if (!std.mem.eql(u8, bytes, persisted)) return error.GoogleSessionKeychainWriteMismatch;
 }
 
+const AccountEntry = struct {
+    key: []const u8,
+    value: AccountInput,
+};
+
+const AccountsList = struct {
+    items: []AccountEntry = &.{},
+
+    pub fn jsonParse(
+        allocator: Allocator,
+        source: anytype,
+        options: std.json.ParseOptions,
+    ) std.json.ParseError(@TypeOf(source.*))!@This() {
+        if (.object_begin != try source.next()) return error.UnexpectedToken;
+        var list: std.ArrayList(AccountEntry) = .empty;
+        while (true) {
+            const token = try source.nextAlloc(allocator, options.allocate.?);
+            const key = switch (token) {
+                .string, .allocated_string => |slice| slice,
+                .object_end => break,
+                else => return error.UnexpectedToken,
+            };
+            const value = try json_decode.text_only.innerParse(AccountInput, allocator, source, options);
+            var existing: ?usize = null;
+            for (list.items, 0..) |entry, idx| {
+                if (std.mem.eql(u8, entry.key, key)) {
+                    existing = idx;
+                    break;
+                }
+            }
+            if (existing) |idx| {
+                switch (options.duplicate_field_behavior) {
+                    .use_first => {},
+                    .@"error" => return error.DuplicateField,
+                    .use_last => list.items[idx].value = value,
+                }
+            } else {
+                try list.append(allocator, .{ .key = key, .value = value });
+            }
+        }
+        return .{ .items = list.items };
+    }
+};
+
 const JsonRecord = struct {
     schema_version: i64,
     active_account_sub: []const u8,
-    accounts: std.json.ArrayHashMap(AccountInput),
+    accounts: AccountsList,
 };
 
 /// Parses a versioned Google session JSON record (`bytes`). Caller owns the
@@ -651,19 +757,24 @@ pub fn parse(alloc: Allocator, bytes: []const u8) ParseError!Record {
     if (bytes.len == 0) return error.InvalidGoogleSession;
     if (bytes.len > max_record_bytes) return error.GoogleSessionTooLarge;
 
-    var arena: std.heap.ArenaAllocator = .init(alloc);
+    // The parse decodes the tokens, the DPoP key, and the nonce, so its arena
+    // wipes every block it gives back, also when the parse fails (R4.8).
+    // `Account.init` copies every field the record keeps onto `alloc`.
+    var wiping: secret.Wiping = .init(alloc);
+    var arena: std.heap.ArenaAllocator = .init(wiping.allocator());
     defer arena.deinit();
 
-    const parsed = json_decode.parseFromSliceLeaky(JsonRecord, arena.allocator(), bytes, .{
+    // fx writes every field as a JSON string, after `validateAccountInput`
+    // checks it is text, so one saved as an array of numbers is not fx's.
+    const parsed = json_decode.text_only.parseFromSliceLeaky(JsonRecord, arena.allocator(), bytes, .{
         .ignore_unknown_fields = true,
     }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return error.InvalidGoogleSession,
     };
-    defer zeroParsedSecrets(bytes, parsed);
 
     if (parsed.schema_version != schema_version) return error.InvalidGoogleSession;
-    const count = parsed.accounts.map.count();
+    const count = parsed.accounts.items.len;
     if (count == 0) return error.InvalidGoogleSession;
     if (count > max_accounts) return error.GoogleSessionTooManyAccounts;
     if (!validSubject(parsed.active_account_sub)) return error.InvalidGoogleSession;
@@ -675,10 +786,9 @@ pub fn parse(alloc: Allocator, bytes: []const u8) ParseError!Record {
     errdefer record.deinit(alloc);
 
     try record.accounts.ensureTotalCapacity(alloc, count);
-    var it = parsed.accounts.map.iterator();
-    while (it.next()) |entry| {
-        const input = entry.value_ptr.*;
-        if (!std.mem.eql(u8, entry.key_ptr.*, input.subject)) return error.InvalidGoogleSession;
+    for (parsed.accounts.items) |entry| {
+        const input = entry.value;
+        if (!std.mem.eql(u8, entry.key, input.subject)) return error.InvalidGoogleSession;
         try validateAccountInput(input);
         record.accounts.appendAssumeCapacity(try Account.init(alloc, input));
     }
@@ -705,7 +815,10 @@ pub fn stringify(alloc: Allocator, record: Record) ParseError![]u8 {
         }
     }
 
-    var out: std.Io.Writer.Allocating = .init(alloc);
+    // The record grows around its tokens, so each block its growth gives back is wiped.
+    // Its result comes straight from `alloc`.
+    var wiping: secret.Wiping = .init(alloc);
+    var out: std.Io.Writer.Allocating = .init(wiping.allocator());
     errdefer {
         std.crypto.secureZero(u8, out.writer.buffer);
         out.deinit();
@@ -718,35 +831,35 @@ pub fn stringify(alloc: Allocator, record: Record) ParseError![]u8 {
 
 fn writeRecordJson(writer: *std.Io.Writer, active_sub: []const u8, accounts: []const Account) std.Io.Writer.Error!void {
     try writer.writeAll("{\"schema_version\":1,\"active_account_sub\":");
-    try std.json.Stringify.value(active_sub, .{}, writer);
+    try text_utils.writeJsonCompact(active_sub, writer);
     try writer.writeAll(",\"accounts\":{");
     for (accounts, 0..) |account, i| {
         if (i > 0) try writer.writeByte(',');
-        try std.json.Stringify.value(account.subject, .{}, writer);
-        try writer.writeByte(':');
-        try std.json.Stringify.value(account.asInput(), .{ .emit_null_optional_fields = false }, writer);
+        try text_utils.writeJsonCompact(account.subject, writer);
+        try writer.writeAll(":{\"subject\":");
+        try text_utils.writeJsonCompact(account.subject, writer);
+        try writer.writeAll(",\"email\":");
+        try text_utils.writeJsonCompact(account.email, writer);
+        try writer.writeAll(",\"client_id\":");
+        try text_utils.writeJsonCompact(account.client_id, writer);
+        try writer.writeAll(",\"refresh_token\":");
+        try text_utils.writeJsonCompact(account.refresh_token, writer);
+        try writer.print(",\"refresh_token_expires_at_s\":{d},\"access_token\":", .{account.refresh_token_expires_at_s});
+        try text_utils.writeJsonCompact(account.access_token, writer);
+        try writer.print(",\"access_token_expires_at_s\":{d},\"dpop_private_key\":", .{account.access_token_expires_at_s});
+        try text_utils.writeJsonCompact(account.dpop_private_key, writer);
+        if (account.dpop_nonce) |nonce| {
+            try writer.writeAll(",\"dpop_nonce\":");
+            try text_utils.writeJsonCompact(nonce, writer);
+        }
+        try writer.writeAll(",\"granted_scopes\":[");
+        for (account.granted_scopes, 0..) |scope, j| {
+            if (j > 0) try writer.writeByte(',');
+            try text_utils.writeJsonCompact(scope, writer);
+        }
+        try writer.writeAll("]}");
     }
     try writer.writeAll("}}\n");
-}
-
-fn zeroParsedSecrets(source_bytes: []const u8, parsed: JsonRecord) void {
-    var it = parsed.accounts.map.iterator();
-    while (it.next()) |entry| {
-        const value = entry.value_ptr.*;
-        zeroArenaSlice(source_bytes, value.refresh_token);
-        zeroArenaSlice(source_bytes, value.access_token);
-        zeroArenaSlice(source_bytes, value.dpop_private_key);
-        if (value.dpop_nonce) |nonce| zeroArenaSlice(source_bytes, nonce);
-    }
-}
-
-fn zeroArenaSlice(source_bytes: []const u8, slice: []const u8) void {
-    if (slice.len == 0) return;
-    const src_start = @intFromPtr(source_bytes.ptr);
-    const src_end = src_start + source_bytes.len;
-    const slice_start = @intFromPtr(slice.ptr);
-    if (slice_start >= src_start and slice_start < src_end) return;
-    std.crypto.secureZero(u8, @constCast(slice));
 }
 
 fn validateAccountInput(input: AccountInput) ParseError!void {
@@ -820,12 +933,23 @@ const TestEnv = struct {
     }
 };
 
-const FakeGoogleKeychain = struct {
+pub const FakeGoogleKeychain = struct {
     alloc: Allocator,
     value: ?[]u8 = null,
+    load_err: ?native_keychain.Error = null,
     load_calls: usize = 0,
     store_calls: usize = 0,
     delete_calls: usize = 0,
+
+    pub fn install(self: *FakeGoogleKeychain) void {
+        if (comptime !builtin.is_test) @compileError("FakeGoogleKeychain is test-only");
+        test_keychain = self.backend();
+    }
+
+    pub fn uninstall() void {
+        if (comptime !builtin.is_test) @compileError("FakeGoogleKeychain is test-only");
+        test_keychain = null;
+    }
 
     fn backend(self: *FakeGoogleKeychain) KeychainBackend {
         return .{
@@ -833,10 +957,17 @@ const FakeGoogleKeychain = struct {
             .load_fn = loadCallback,
             .store_fn = storeCallback,
             .delete_fn = deleteCallback,
+            .presence_fn = presenceCallback,
         };
     }
 
-    fn deinit(self: *FakeGoogleKeychain) void {
+    fn presenceCallback(raw: ?*anyopaque) native_keychain.Error!host.SecretStorePresence {
+        const self: *FakeGoogleKeychain = @ptrCast(@alignCast(raw.?));
+        if (self.load_err) |err| return err;
+        return if (self.value != null) .present else .missing;
+    }
+
+    pub fn deinit(self: *FakeGoogleKeychain) void {
         if (self.value) |v| secret.zeroAndFree(self.alloc, v);
         self.* = undefined;
     }
@@ -844,6 +975,7 @@ const FakeGoogleKeychain = struct {
     fn loadCallback(raw: ?*anyopaque, alloc: Allocator) KeychainError!?[]u8 {
         const self: *FakeGoogleKeychain = @ptrCast(@alignCast(raw.?));
         self.load_calls += 1;
+        if (self.load_err) |err| return err;
         const stored = self.value orelse return error.KeychainItemNotFound;
         return try alloc.dupe(u8, stored);
     }
@@ -889,6 +1021,22 @@ fn testAccountInput(sub: []const u8, email: []const u8, key: []const u8, nonce: 
             "https://www.googleapis.com/auth/generative-language.peruserquota",
         },
     };
+}
+
+/// Builds a valid, unexpired serialized Google session JSON for tests that
+/// install `FakeGoogleKeychain`. Caller frees with `secret.zeroAndFree`.
+pub fn testKeychainLoginJsonAlloc(alloc: Allocator, access_token: []const u8) ![]u8 {
+    if (comptime !builtin.is_test) @compileError("testKeychainLoginJsonAlloc is test-only");
+    const key = try testDpopKeyAlloc(alloc, 0x33);
+    defer secret.zeroAndFree(alloc, key);
+    var input = testAccountInput("sub-test-kc", "kc-google@example.com", key, null);
+    input.access_token = access_token;
+    input.access_token_expires_at_s = 4_102_444_800;
+    input.refresh_token_expires_at_s = 4_102_500_000;
+    var record: Record = .{};
+    defer record.deinit(alloc);
+    try record.upsertAccount(alloc, input, true);
+    return stringify(alloc, record);
 }
 
 fn seedTestAccounts(alloc: Allocator, inputs: []const AccountInput, active_index: usize) !void {
@@ -1094,7 +1242,20 @@ test "Google session lock is held during reads and writes and serializes handles
             }
             const stamp = leased_lock.readStamp(&dir, lock_file_name) orelse return;
             self.stamps.append(testing.allocator, stamp) catch return;
-            io_mod.sleep(3 * std.time.ns_per_ms);
+            // Advance past `stamp`'s millisecond so the next restamp records a strictly greater value.
+            const deadline = std.Io.Clock.Timestamp.fromNow(testing.io, .{
+                .clock = .awake,
+                .raw = .fromMilliseconds(100),
+            });
+            var logged_yield_err = false;
+            while (io_mod.awakeMilliTimestamp() <= stamp) {
+                if (std.Io.Clock.Timestamp.now(testing.io, .awake).durationTo(deadline).raw.nanoseconds <= 0) break;
+                std.Thread.yield() catch |err| if (!logged_yield_err) {
+                    logged_yield_err = true;
+                    // Yield is advisory while waiting for the awake millisecond tick; keep polling until the deadline.
+                    debug_trace.logf("auth", "yield unavailable while advancing test stamp err={s}", .{@errorName(err)});
+                };
+            }
         }
 
         fn probeLoad(raw: ?*anyopaque, a: Allocator) KeychainError!?[]u8 {
@@ -1216,10 +1377,35 @@ test "Google session beginMutation and beginExistingMutation return InvalidGoogl
 }
 
 test "Google session backend selection uses Keychain on macOS only when enabled" {
-    try testing.expectEqual(StorageBackend.macos_keychain, selectStorageBackend(.macos, false));
-    try testing.expectEqual(StorageBackend.profile_file, selectStorageBackend(.macos, true));
-    try testing.expectEqual(StorageBackend.profile_file, selectStorageBackend(.linux, false));
-    try testing.expectEqual(StorageBackend.profile_file, selectStorageBackend(.linux, true));
+    try testing.expectEqual(StorageBackend.macos_keychain, selectStorageBackend(.macos, null));
+    try testing.expectEqual(StorageBackend.macos_keychain, selectStorageBackend(.macos, "0"));
+    try testing.expectEqual(StorageBackend.profile_file, selectStorageBackend(.macos, "1"));
+    try testing.expectEqual(StorageBackend.profile_file, selectStorageBackend(.macos, "true"));
+    try testing.expectEqual(StorageBackend.profile_file, selectStorageBackend(.linux, null));
+    try testing.expectEqual(StorageBackend.profile_file, selectStorageBackend(.linux, "1"));
+}
+
+test "Google session reads each text only from a JSON string" {
+    const sample =
+        \\{"schema_version":1,"active_account_sub":"1076915035","accounts":{"1076915035":{"subject":"1076915035","email":"developer@example.com","client_id":"client-1","refresh_token":"1//r1","refresh_token_expires_at_s":1764115200,"access_token":"ya29.a1","access_token_expires_at_s":1763514000,"dpop_private_key":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAE","dpop_nonce":"n1","granted_scopes":["openid"]}}}
+    ;
+    var record = try parse(testing.allocator, sample);
+    record.deinit(testing.allocator);
+    // Each as an array of its bytes, which `stringify` never writes.
+    for ([_][2][]const u8{
+        .{ "\"active_account_sub\":\"1076915035\"", "\"active_account_sub\":[49,48,55,54,57,49,53,48,51,53]" },
+        .{ "\"subject\":\"1076915035\"", "\"subject\":[49,48,55,54,57,49,53,48,51,53]" },
+        .{ "\"developer@example.com\"", "[100,101,118]" },
+        .{ "\"client-1\"", "[99,45,49]" },
+        .{ "\"1//r1\"", "[114,49]" },
+        .{ "\"ya29.a1\"", "[97,49]" },
+        .{ "\"n1\"", "[110,49]" },
+        .{ "[\"openid\"]", "[[111,112,101,110,105,100]]" },
+    }) |swap| {
+        const bytes = try std.mem.replaceOwned(u8, testing.allocator, sample, swap[0], swap[1]);
+        defer testing.allocator.free(bytes);
+        try testing.expectError(error.InvalidGoogleSession, parse(testing.allocator, bytes));
+    }
 }
 
 test "Google session parse cleans up allocation failures" {
@@ -1234,8 +1420,99 @@ fn checkParseAllocationFailures(alloc: Allocator) !void {
     record.deinit(alloc);
 }
 
+const quoted_session_token = "SECRET_MARK_google_session";
+/// A token as a writer that escapes `/` saves it, such as a Google refresh
+/// token's `1//`. Its many escapes make the decoded copy grow after it holds
+/// the secret.
+const escaped_session_token = "\\u0053" ++ quoted_session_token[1..] ++ text_utils.repeat("\\/", 2048);
+const decoded_session_token = quoted_session_token ++ text_utils.repeat("/", 2048);
+
+/// A saved record whose refresh token, access token, and DPoP nonce are
+/// `token_json`.
+fn testSecretRecord(comptime token_json: []const u8) []const u8 {
+    return "{\"schema_version\":1,\"active_account_sub\":\"1076915035\",\"accounts\":{\"1076915035\":{\"subject\":\"1076915035\",\"email\":\"developer@example.com\",\"client_id\":\"client-1\",\"refresh_token\":\"" ++ token_json ++
+        "\",\"refresh_token_expires_at_s\":1764115200,\"access_token\":\"" ++ token_json ++
+        "\",\"access_token_expires_at_s\":1763514000,\"dpop_private_key\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAE\",\"dpop_nonce\":\"" ++ token_json ++
+        "\",\"granted_scopes\":[\"openid\"]}}}";
+}
+
+fn expectSessionParseWiped(comptime token_json: []const u8, decoded: []const u8) !void {
+    var scan: testing_allocator.ReleaseScan = .{ .needle = quoted_session_token };
+    const alloc = scan.allocator();
+    var record = try parse(alloc, testSecretRecord(token_json));
+    const account = record.activeAccount().?;
+    try testing.expectEqualStrings(decoded, account.refresh_token);
+    try testing.expectEqualStrings(decoded, account.access_token);
+    try testing.expectEqualStrings(decoded, account.dpop_nonce.?);
+    record.deinit(alloc);
+    try scan.expectWiped();
+}
+
+test "a saved Google session with plain tokens parses and gives back no block that still holds them" {
+    // A plain token stays in the input, since the parse points into it. This
+    // pins that no copy of it reaches a block the parse gives back.
+    try expectSessionParseWiped(quoted_session_token, quoted_session_token);
+}
+
+test "a saved Google session with JSON-escaped tokens parses and gives back no block that still holds them" {
+    try expectSessionParseWiped(escaped_session_token, decoded_session_token);
+}
+
+test "a saved Google session that fails its parse after a token gives back no block that still holds it" {
+    var scan: testing_allocator.ReleaseScan = .{ .needle = quoted_session_token };
+    const cut = comptime testSecretRecord(escaped_session_token);
+    const end = comptime std.mem.find(u8, cut, "\"refresh_token_expires_at_s\"").?;
+    try testing.expectError(error.InvalidGoogleSession, parse(scan.allocator(), cut[0..end]));
+    try scan.expectWiped();
+}
+
+test "loading a saved Google session file gives back no block that still holds its tokens, also when the file is too large" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    // The tokens come first and the padding after them, so the read buffer
+    // grows after it holds them.
+    const record = comptime testSecretRecord(quoted_session_token);
+    const padded = record ++ text_utils.repeat(" ", 3 * 8192);
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = auth_file_name, .data = padded, .flags = .{ .permissions = .fromMode(0o600) } });
+    {
+        var scan: testing_allocator.ReleaseScan = .{ .needle = quoted_session_token };
+        const alloc = scan.allocator();
+        var loaded = (try loadFromDir(alloc, &tmp.dir)) orelse return error.TestUnexpectedMissingGoogleSession;
+        try testing.expectEqualStrings(quoted_session_token, loaded.activeAccount().?.refresh_token);
+        loaded.deinit(alloc);
+        try scan.expectWiped();
+    }
+
+    const oversized = try testing.allocator.alloc(u8, max_record_bytes + 1);
+    defer testing.allocator.free(oversized);
+    @memset(oversized, ' ');
+    @memcpy(oversized[0..record.len], record);
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = auth_file_name, .data = oversized, .flags = .{ .permissions = .fromMode(0o600) } });
+    {
+        var scan: testing_allocator.ReleaseScan = .{ .needle = quoted_session_token };
+        try testing.expectError(error.GoogleSessionTooLarge, loadFromDir(scan.allocator(), &tmp.dir));
+        try scan.expectWiped();
+    }
+}
+
+test "saving a Google session gives back no block that still holds its tokens" {
+    // The writer grows as the record is written, after the tokens are in it.
+    var record = try parse(testing.allocator, testSecretRecord(quoted_session_token));
+    defer record.deinit(testing.allocator);
+    var scan: testing_allocator.ReleaseScan = .{ .needle = quoted_session_token };
+    const text = try stringify(scan.allocator(), record);
+    const holds_tokens = std.mem.find(u8, text, quoted_session_token) != null;
+    secret.zeroAndFree(scan.allocator(), text);
+    try testing.expect(holds_tokens);
+    try scan.expectWiped();
+}
+
+/// The most bytes of an input that `fuzzRecord` reads. A saved input past it
+/// reads as empty.
+const google_session_parse_buffer_bytes = 8192;
+
 fn fuzzRecord(_: void, smith: *testing.Smith) !void {
-    var buffer: [8192]u8 = undefined;
+    var buffer: [google_session_parse_buffer_bytes]u8 = undefined;
     const len: usize = @intCast(smith.slice(&buffer));
     const alloc = testing.allocator;
 
@@ -1281,8 +1558,14 @@ test "a Google session record parses or is refused on fuzzed bytes, and what par
             "",
             "{}",
             "{\"schema_version\":2,\"active_account_sub\":\"1\",\"accounts\":{}}",
+            // An email as an array of its bytes, which fx never writes.
+            "{\"schema_version\":1,\"active_account_sub\":\"1\",\"accounts\":{\"1\":{\"subject\":\"1\",\"email\":[117],\"client_id\":\"c\",\"refresh_token\":\"r\",\"refresh_token_expires_at_s\":10,\"access_token\":\"a\",\"access_token_expires_at_s\":5,\"dpop_private_key\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAE\",\"granted_scopes\":[]}}}",
             "{\"schema_version\":1,\"active_account_sub\":\"1\",\"accounts\":{\"1\":{\"subject\":\"1\",\"email\":\"u@example.com\",\"client_id\":\"c\",\"refresh_token\":\"r\",\"refresh_token_expires_at_s\":10,\"access_token\":\"a\",\"access_token_expires_at_s\":5,\"dpop_private_key\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAE\",\"granted_scopes\":[]}}}",
             "{\"schema_version\":1,\"active_account_sub\":\"1\",\"accounts\":{\"1\":{\"subject\":\"1\",\"email\":\"u@example.com\",\"client_id\":\"c\",\"refresh_token\":\"r\",\"refresh_token_expires_at_s\":10,\"access_token\":\"a\",\"access_token_expires_at_s\":5,\"dpop_private_key\":\"bad\",\"granted_scopes\":[\"openid\"]}}}",
         }) ++ @import("fuzz_corpus").google_session_parse.*),
     });
+}
+
+test "every saved input of the google_session_parse fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").google_session_parse, google_session_parse_buffer_bytes);
 }

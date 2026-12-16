@@ -17,6 +17,7 @@ import {
   startFakeGateway,
   type FakeGatewayResponse,
 } from "./tmux-helpers";
+import { withoutCallDetails } from "./ask-tool-calls";
 
 const TIMEOUT = 120_000;
 const CONFIGURED_SANDBOX = process.platform === "darwin" ? "os" : "none";
@@ -175,7 +176,7 @@ describe("external file permissions", () => {
           ],
         );
         const read = parseFxJson(readResult);
-        expect(read.tool_calls).toContainEqual({ name: "read_file", status: "success" });
+        expect(withoutCallDetails(read.tool_calls)).toContainEqual({ name: "read_file", status: "success" });
         expect(read.output).toContain("FX_E2E_EXTERNAL_READ");
 
         const { gateway: classifiedGateway, result: classifiedResult } =
@@ -206,7 +207,7 @@ describe("external file permissions", () => {
         expect(trace).toContain("event=auto_review_result tool_name=write_file decision=clear");
         expect(classifiedGateway.classifierRequests).toHaveLength(1);
         const classified = parseFxJson(classifiedResult);
-        expect(classified.tool_calls).toContainEqual({ name: "write_file", status: "success" });
+        expect(withoutCallDetails(classified.tool_calls)).toContainEqual({ name: "write_file", status: "success" });
         expect(readFileSync(classifiedTarget, "utf-8")).toBe("FX_E2E_EXTERNAL_CLASSIFIED");
 
         writeFileSync(
@@ -238,7 +239,7 @@ describe("external file permissions", () => {
           ],
         );
         const allowed = parseFxJson(allowedResult);
-        expect(allowed.tool_calls).toContainEqual({ name: "write_file", status: "success" });
+        expect(withoutCallDetails(allowed.tool_calls)).toContainEqual({ name: "write_file", status: "success" });
         expect(readFileSync(allowedTarget, "utf-8")).toBe("FX_E2E_EXTERNAL_ALLOWED");
         expect(allowedGateway.classifierRequests).toHaveLength(0);
       } finally {
@@ -276,7 +277,7 @@ describe("failed edit hints", () => {
         ],
       );
       const output = parseFxJson(result);
-      expect(output.tool_calls).toContainEqual({ name: "edit_file", status: "error" });
+      expect(withoutCallDetails(output.tool_calls)).toContainEqual({ name: "edit_file", status: "error" });
       expect(readFileSync(target, "utf8")).toBe(CONTENT);
       expect(gateway.requests).toHaveLength(2);
       const prompt = JSON.parse(gateway.requests[1]!.body).prompt as Array<{ role: string }>;
@@ -305,6 +306,194 @@ describe("failed edit hints", () => {
       }));
       expect(toolResults).toContain("old_string not found in file. Re-read the file");
       expect(toolResults).not.toContain(SECRET);
+    },
+    TIMEOUT,
+  );
+});
+
+describe("verified line range edits", () => {
+  function lastToolResultText(requestBody: string): string {
+    const prompt = JSON.parse(requestBody).prompt as Array<{
+      role: string;
+      content?: unknown;
+    }>;
+    const toolMessages = prompt.filter((message) => message.role === "tool");
+    const latest = toolMessages[toolMessages.length - 1];
+    return JSON.stringify(latest ?? {});
+  }
+
+  function extractEditRange(toolResultJson: string): string {
+    const match = toolResultJson.match(/<edit_range>(v1:\d+:\d+:[0-9a-f]{64})<\/edit_range>/);
+    if (!match?.[1]) {
+      throw new Error(`expected <edit_range> token in tool result: ${toolResultJson}`);
+    }
+    return match[1];
+  }
+
+  test(
+    "edit_file replaces a verified line range",
+    async () => {
+      const root = createIsolatedRoot("fx-edit-range-");
+      try {
+        const target = join(root.workspace, "target.rs");
+        const secretTarget = join(root.external, "secret.txt");
+        const deniedTarget = join(root.external, "denied.rs");
+        const SECRET = "FX_E2E_RANGE_SECRET_VALUE";
+        const initialRust = [
+          "fn first() {",
+          "    emit(",
+          "        alpha,",
+          "        beta,",
+          "    );",
+          "}",
+          "fn second() {",
+          "    emit(",
+          "        alpha,",
+          "        beta,",
+          "    );",
+          "}",
+          "",
+        ].join("\n");
+        const expectedAfterRangeEdit = [
+          "fn first() {",
+          "    emit(",
+          "        alpha,",
+          "        beta,",
+          "    );",
+          "}",
+          "fn second() {",
+          "    emit(",
+          "        alpha,",
+          "        gamma,",
+          "    );",
+          "}",
+          "",
+        ].join("\n");
+        const deniedContent = "fn keep() {\n    stay();\n}\n";
+        writeFileSync(target, initialRust);
+        writeFileSync(secretTarget, `token = ${SECRET}\n`);
+        writeFileSync(deniedTarget, deniedContent);
+        writeFileSync(
+          join(root.home, ".fx", "settings.json"),
+          JSON.stringify({
+            permission: {
+              read: { [secretTarget]: "deny" },
+              edit: {
+                [`${root.workspace}/**`]: "allow",
+                [secretTarget]: "allow",
+                [deniedTarget]: "deny",
+              },
+            },
+          }),
+        );
+
+        let targetRange = "";
+        let deniedRange = "";
+        let staleResultText = "";
+        let mixedResultText = "";
+        let wrongPathResultText = "";
+        let deniedResultText = "";
+
+        const { result } = await runWithFakeGateway(
+          root,
+          [
+            "ask",
+            "--json",
+            "--no-save",
+            "--auto",
+            "Update only the second wrapped emit call in target.rs using a verified line range.",
+          ],
+          [
+            fakeGatewayToolCall("range_read_target", "read_file", {
+              path: "target.rs",
+              start_line: 8,
+              line_count: 4,
+              for_edit: true,
+            }),
+            (body) => {
+              targetRange = extractEditRange(lastToolResultText(body));
+              expect(targetRange).toMatch(/^v1:8:4:[0-9a-f]{64}$/);
+              return fakeGatewayToolCall("range_edit_target", "edit_file", {
+                path: "target.rs",
+                edit_range: targetRange,
+                new_string: "    emit(\n        alpha,\n        gamma,\n    );",
+              });
+            },
+            () => {
+              expect(readFileSync(target, "utf8")).toBe(expectedAfterRangeEdit);
+              return fakeGatewayToolCall("range_edit_stale", "edit_file", {
+                path: "target.rs",
+                edit_range: targetRange,
+                new_string: "    stale();",
+              });
+            },
+            (body) => {
+              staleResultText = lastToolResultText(body);
+              expect(readFileSync(target, "utf8")).toBe(expectedAfterRangeEdit);
+              return fakeGatewayToolCall("range_edit_mixed", "edit_file", {
+                path: "target.rs",
+                old_string: "gamma",
+                edit_range: targetRange,
+                new_string: "delta",
+              });
+            },
+            (body) => {
+              mixedResultText = lastToolResultText(body);
+              expect(readFileSync(target, "utf8")).toBe(expectedAfterRangeEdit);
+              return fakeGatewayToolCall("range_edit_wrong_secret", "edit_file", {
+                path: secretTarget,
+                edit_range: targetRange,
+                new_string: "token = overwritten",
+              });
+            },
+            (body) => {
+              wrongPathResultText = lastToolResultText(body);
+              expect(readFileSync(secretTarget, "utf8")).toBe(`token = ${SECRET}\n`);
+              return fakeGatewayToolCall("range_read_denied", "read_file", {
+                path: deniedTarget,
+                start_line: 1,
+                line_count: 3,
+                for_edit: true,
+              });
+            },
+            (body) => {
+              deniedRange = extractEditRange(lastToolResultText(body));
+              expect(deniedRange).toMatch(/^v1:1:3:[0-9a-f]{64}$/);
+              return fakeGatewayToolCall("range_edit_denied", "edit_file", {
+                path: deniedTarget,
+                edit_range: deniedRange,
+                new_string: "fn changed() {}\n",
+              });
+            },
+            (body) => {
+              deniedResultText = lastToolResultText(body);
+              return fakeGatewayFinalText("verified line range test complete");
+            },
+          ],
+        );
+
+        const output = parseFxJson(result);
+        expect(withoutCallDetails(output.tool_calls)).toEqual([
+          { name: "read_file", status: "success" },
+          { name: "edit_file", status: "success" },
+          { name: "edit_file", status: "error" },
+          { name: "edit_file", status: "error" },
+          { name: "edit_file", status: "error" },
+          { name: "read_file", status: "success" },
+          { name: "edit_file", status: "error" },
+        ]);
+        expect(readFileSync(target, "utf8")).toBe(expectedAfterRangeEdit);
+        expect(readFileSync(secretTarget, "utf8")).toBe(`token = ${SECRET}\n`);
+        expect(readFileSync(deniedTarget, "utf8")).toBe(deniedContent);
+        expect(staleResultText).toContain("edit_range does not match");
+        expect(mixedResultText).toContain("old_string");
+        expect(mixedResultText).toContain("edit_range");
+        expect(wrongPathResultText).toContain("edit_range does not match");
+        expect(wrongPathResultText).not.toContain(SECRET);
+        expect(deniedResultText).toContain("denied");
+      } finally {
+        rmSync(root.root, { recursive: true, force: true });
+      }
     },
     TIMEOUT,
   );

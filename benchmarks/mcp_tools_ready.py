@@ -43,9 +43,17 @@ def summarize(values):
     }
 
 
+# How long `ps` may take to list the processes (RULES.md R2.3).
+PS_TIMEOUT_SECONDS = 10
+
+
 def owner_pids_for(fx_home):
-    target = str(fx_home)
-    ps = subprocess.run(["ps", "-ww", "-eo", "pid=,args="], capture_output=True, text=True)
+    # The owner runs as `fx --fx-internal-mcp-owner <fx_home>` and takes no later
+    # argument, so its command line ends with the flag and the whole path. The path
+    # can hold spaces.
+    marker = f"--fx-internal-mcp-owner {os.fsdecode(fx_home)}"
+    # A ps that hangs raises TimeoutExpired: "no owner" would end a wait early.
+    ps = subprocess.run(["ps", "-ww", "-eo", "pid=,args="], capture_output=True, text=True, timeout=PS_TIMEOUT_SECONDS)
     if ps.returncode != 0:
         return []
     pids = []
@@ -60,8 +68,8 @@ def owner_pids_for(fx_home):
             continue
         if pid == self_pid:
             continue
-        tokens = parts[1].split()
-        if "--fx-internal-mcp-owner" in tokens and target in tokens:
+        args = parts[1]
+        if args.endswith(" " + marker):
             pids.append(pid)
     return pids
 
@@ -111,11 +119,12 @@ def kill_process_group(proc):
             pass
 
 
-def run_one(binary, server_count, fixture_path, runtime_bin, keep_trace=False, timeout_s=PROC_TIMEOUT_S):
-    # Use a short path under /tmp because Unix domain socket paths are limited to 103 bytes on macOS.
-    root = Path(tempfile.mkdtemp(prefix="fx-mcp-ready-", dir="/tmp"))
+def run_one(binary, server_count, fixture_path, runtime_bin, keep_trace=False, timeout_s=PROC_TIMEOUT_S, base_dir="/tmp"):
+    # Use a short path under /tmp by default because Unix domain socket paths are limited to 103 bytes on macOS.
+    root = Path(tempfile.mkdtemp(prefix="fx-mcp-ready-", dir=os.fspath(base_dir)))
     fx_home = root / "home" / ".fx"
     server = None
+    serving = None
     proc = None
     succeeded = False
     try:
@@ -147,6 +156,8 @@ def run_one(binary, server_count, fixture_path, runtime_bin, keep_trace=False, t
             }
         (fx_home / "mcp.json").write_text(json.dumps({"mcp": mcp_servers}))
 
+        # Handler threads write these; main reads them once fx has exited.
+        lock = threading.Lock()
         arrivals = []
         bodies = []
 
@@ -178,9 +189,10 @@ def run_one(binary, server_count, fixture_path, runtime_bin, keep_trace=False, t
             def do_POST(self):
                 t = time.monotonic()
                 body = self.rfile.read(int(self.headers["Content-Length"])).decode("utf-8", errors="replace")
-                idx = len(arrivals)
-                arrivals.append(t)
-                bodies.append(body)
+                with lock:
+                    idx = len(arrivals)
+                    arrivals.append(t)
+                    bodies.append(body)
                 if idx == 0:
                     events = [
                         {"type": "tool-call", "toolCallId": "call_search", "toolName": "toolbox", "input": {"search": "echo"}},
@@ -194,7 +206,8 @@ def run_one(binary, server_count, fixture_path, runtime_bin, keep_trace=False, t
                 self.reply(("".join("data: " + json.dumps(e) + "\n\n" for e in events) + "data: [DONE]\n\n").encode(), "text/event-stream")
 
         server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-        threading.Thread(target=server.serve_forever, daemon=True).start()
+        serving = threading.Thread(target=server.serve_forever, daemon=True)
+        serving.start()
         base_url = f"http://127.0.0.1:{server.server_port}"
 
         env = {k: v for k, v in os.environ.items() if not k.startswith(("FX_", "OPENAI_", "GROK_", "XAI_", "AI_GATEWAY_", "VERCEL_"))}
@@ -282,8 +295,10 @@ def run_one(binary, server_count, fixture_path, runtime_bin, keep_trace=False, t
             for pipe in (proc.stdout, proc.stderr):
                 if pipe is not None and not pipe.closed:
                     pipe.close()
-        if server is not None:
+        if serving is not None:
             server.shutdown()
+            serving.join()
+        if server is not None:
             server.server_close()
         # Wait for the detached owner for this run's fx_home (exit_grace_ms = 500ms) on every path
         # before deleting root so it cannot recreate run/ or sockets after rmtree.

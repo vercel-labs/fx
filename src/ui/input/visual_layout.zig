@@ -1339,7 +1339,7 @@ test "skill token width ignores internal source metadata" {
         .raw_end = "$review".len,
         .name = "review",
         .path = "/tmp/review",
-        .display_source = .workspace_codex,
+        .display_source = .workspace_agents,
     };
 
     try std.testing.expectEqual(@as(usize, "review".len), skillTokenVisibleWidth(unique));

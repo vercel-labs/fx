@@ -1,7 +1,10 @@
 const std = @import("std");
+const edit_range = @import("../../core/tooling/edit_range.zig");
+const fmt_rt = @import("../../core/shared/fmt_rt.zig");
 const io_mod = @import("../../core/shared/io.zig");
 const pathing = @import("../../core/workspace/pathing.zig");
 const read_tracker = @import("../../core/workspace/read_tracker.zig");
+const testing_allocator = @import("../../core/shared/testing_allocator.zig");
 const text_utils = @import("../../core/shared/text_utils.zig");
 const image_data = @import("../../core/images/image_data.zig");
 const png_downscale = @import("../../core/images/png_downscale.zig");
@@ -9,6 +12,7 @@ const core_types = @import("../../core/shared/types.zig");
 const tool_dispatch = @import("../../core/tooling/tool_dispatch.zig");
 const tool_args = @import("../../core/tooling/tool_args.zig");
 const tool_result_errors = @import("../../core/tooling/tool_result_errors.zig");
+const tool_repair = @import("../../core/tool_repair/tool_repair.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -27,6 +31,9 @@ pub const Input = struct {
     path: []u8,
     start_line: usize = 1,
     line_count: usize = tool_dispatch.default_max_read_file_lines,
+    requested_start_line: ?usize = null,
+    requested_line_count: ?usize = null,
+    for_edit: bool = false,
 
     /// Frees the owned normalized path.
     pub fn deinit(self: *Input, alloc: Allocator) void {
@@ -35,11 +42,26 @@ pub const Input = struct {
     }
 };
 
+/// The fields read_file takes, in the order its schema advertises them
+/// (`src/builtins/tools.zig` pins the two lists equal).
+pub const fields = [_][]const u8{ "path", "start_line", "line_count", "for_edit" };
+
+/// read_file's rules for validate-then-repair at intake (`src/core/tool_repair/`).
+pub const input_rules: tool_repair.ToolRules = .{ .repair_fn = repairCountAlias };
+
+/// `limit`, the line count other read tools take, means line_count. Nothing
+/// else is guessed: a typo, or `offset`, whose base could be 0 or 1, gets
+/// decode's correction instead.
+fn repairCountAlias(_: ?*const anyopaque, arena: Allocator, object: *std.json.ObjectMap) Allocator.Error!?[]const u8 {
+    return tool_repair.moveAlias(arena, object, "limit", "line_count");
+}
+
 /// Decodes read_file JSON into an owned Input released by ToolInput.deinit.
 pub fn decode(ctx: tool_dispatch.DispatchContext, args_json: []const u8) tool_dispatch.DispatchError!tool_dispatch.DecodeResult {
-    var args: tool_args.ArgsDecoder = .{ .alloc = ctx.allocator, .tool = "read_file" };
+    var args: tool_args.ArgsDecoder = .{ .alloc = ctx.allocator, .scratch = ctx.scratch_allocator, .tool = "read_file" };
     var parsed = args.parse(args_json) catch |err| return .{ .failure = try args.takeFailure(err) };
     defer parsed.deinit();
+    args.checkFields(parsed.value.object, &fields, &.{"path"}) catch |err| return .{ .failure = try args.takeFailure(err) };
     const path = args.requiredString(parsed.value.object, "path") catch |err| return .{ .failure = try args.takeFailure(err) };
     // Check the line fields before allocating the input, so a rejected call
     // leaves nothing to free.
@@ -48,9 +70,13 @@ pub fn decode(ctx: tool_dispatch.DispatchContext, args_json: []const u8) tool_di
         .value => |value| value,
         .failure => |body| return .{ .failure = body },
     };
-    const line_count: ?usize = switch (try parseOptionalPositive(ctx.allocator, parsed.value.object, "line_count")) {
+    const requested_line_count: ?usize = switch (try parseOptionalPositive(ctx.allocator, parsed.value.object, "line_count")) {
         .missing => null,
-        .value => |value| @min(value, max_line_count),
+        .value => |value| value,
+        .failure => |body| return .{ .failure = body },
+    };
+    const for_edit: bool = switch (try parseOptionalBool(ctx.allocator, parsed.value.object, "for_edit")) {
+        .value => |flag| flag,
         .failure => |body| return .{ .failure = body },
     };
 
@@ -58,9 +84,16 @@ pub fn decode(ctx: tool_dispatch.DispatchContext, args_json: []const u8) tool_di
     errdefer ctx.allocator.destroy(input);
     input.* = .{
         .path = try ctx.allocator.dupe(u8, path),
+        .for_edit = for_edit,
     };
-    if (start_line) |value| input.start_line = value;
-    if (line_count) |value| input.line_count = value;
+    if (start_line) |value| {
+        input.requested_start_line = value;
+        input.start_line = value;
+    }
+    if (requested_line_count) |value| {
+        input.requested_line_count = value;
+        input.line_count = @min(value, max_line_count);
+    }
 
     return .{ .input = .{ .ptr = input, .deinit_fn = inputDeinit } };
 }
@@ -71,15 +104,29 @@ const PositiveParse = union(enum) {
     failure: []u8,
 };
 
+const BoolParse = union(enum) {
+    value: bool,
+    failure: []u8,
+};
+
 /// Zero counts as absent: models send `line_count: 0` to mean "no count" and
 /// `start_line: 0` to mean "from the top", so those read with the defaults.
 fn parseOptionalPositive(alloc: Allocator, object: std.json.ObjectMap, key: []const u8) tool_dispatch.DispatchError!PositiveParse {
     const value = object.get(key) orelse return .missing;
     if (value == .integer and value.integer == 0) return .missing;
     if (value != .integer or value.integer < 1) {
-        return .{ .failure = try alloc.print("read_file field \"{s}\" must be a positive integer", .{key}) };
+        return .{ .failure = try fmt_rt.allocPrint(alloc, "read_file field \"{s}\" must be a positive integer", .{key}) };
     }
     return .{ .value = @intCast(value.integer) };
+}
+
+fn parseOptionalBool(alloc: Allocator, object: std.json.ObjectMap, key: []const u8) tool_dispatch.DispatchError!BoolParse {
+    const value = object.get(key) orelse return .{ .value = false };
+    return switch (value) {
+        .null => .{ .value = false },
+        .bool => |flag| .{ .value = flag },
+        else => .{ .failure = try fmt_rt.allocPrint(alloc, "read_file field \"{s}\" must be a boolean", .{key}) },
+    };
 }
 
 fn inputDeinit(ptr: *anyopaque, alloc: Allocator) void {
@@ -115,7 +162,8 @@ fn replaceOwnedPath(alloc: Allocator, input: *Input, owned: []u8) void {
 pub fn call(ctx: tool_dispatch.DispatchContext, erased: tool_dispatch.ToolInput) tool_dispatch.DispatchError!tool_dispatch.ToolResult {
     const input = erased.as(Input);
 
-    var arena_state = std.heap.ArenaAllocator.init(ctx.allocator);
+    // Scratch memory returns when the call ends; only the result uses ctx.allocator.
+    var arena_state = std.heap.ArenaAllocator.init(ctx.scratch_allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
@@ -146,14 +194,15 @@ pub fn call(ctx: tool_dispatch.DispatchContext, erased: tool_dispatch.ToolInput)
         return readFileFailure(ctx.allocator, err, target);
     };
     const text = content[0..actual_len];
-    const rel = pathing.workspaceRelativePath(arena, ctx.workspace_root, target) catch target;
+    const rel = try pathing.workspaceRelativePath(arena, ctx.workspace_root, target);
 
     if (!text_utils.isModelSafeText(text)) {
-        if (try imageToolResult(ctx, rel, text, stat.size, truncated_by_size or actual_len != stat.size)) |result| return result;
+        if (try imageToolResult(ctx, arena, rel, text, stat.size, truncated_by_size or actual_len != stat.size)) |result| return result;
         tool_dispatch.reportToolResultMemory(ctx, .{
             .model_view_covers_full_file = false,
         });
-        return .{ .success = try ctx.allocator.print(
+        return .{ .success = try fmt_rt.allocPrint(
+            ctx.allocator,
             "<path>{s}</path>\n<content>binary or non-utf8 file omitted ({d} bytes)</content>",
             .{ rel, stat.size },
         ) };
@@ -172,7 +221,20 @@ pub fn call(ctx: tool_dispatch.DispatchContext, erased: tool_dispatch.ToolInput)
         .model_view_covers_full_file = model_view_covers_full_file,
     });
 
-    return .{ .success = try formatReadOutput(ctx.allocator, rel, &selected, records.items, scan, snapshot_covers_full_file) };
+    const range_token = selectEditRangeToken(target, &selected, records.items.len, scan, snapshot_covers_full_file);
+    var range_buf: [edit_range.max_token_bytes]u8 = undefined;
+    const range_text: ?[]const u8 = if (range_token) |token| edit_range.format(token, &range_buf) else null;
+
+    return .{ .success = try formatReadOutput(
+        ctx.allocator,
+        rel,
+        &selected,
+        records.items,
+        scan,
+        snapshot_covers_full_file,
+        range_text,
+        ctx.max_tool_result_bytes,
+    ) };
 }
 
 fn readFileFailure(alloc: Allocator, err: anyerror, path: []const u8) tool_dispatch.DispatchError!tool_dispatch.ToolResult {
@@ -206,37 +268,46 @@ fn readFileFailure(alloc: Allocator, err: anyerror, path: []const u8) tool_dispa
     }) };
 }
 
+/// Fills `buffer` from `reader` and returns the byte count, which is less than
+/// `buffer.len` only when the stream ended. `readSliceShort` keeps reading
+/// until the buffer is full or the stream ends, so one call is enough.
 fn readIntoBuffer(reader: *std.Io.Reader, buffer: []u8) !usize {
-    var total: usize = 0;
-    while (total < buffer.len) {
-        const n = try reader.readSliceShort(buffer[total..]);
-        if (n == 0) break;
-        total += n;
-    }
-    return total;
+    return reader.readSliceShort(buffer);
 }
 
 /// Raw image bytes that fit the encoded tool-image attach limit.
 const max_attach_image_bytes: usize = image_data.max_encoded_image_bytes / 4 * 3;
 
 /// Attaches supported images within the absolute pixel and encoded byte
-/// limits. Oversized or incompletely read images return their source path and
-/// recovery guidance. Non-image content uses the binary-omitted summary.
+/// limits. An animated image attaches its first frame only, since some
+/// providers refuse an image with more than one frame, and the history
+/// would send it again with every request. Oversized, unreadable, or
+/// incompletely read images return their source path and recovery guidance.
+/// Non-image content uses the binary-omitted summary. `arena` holds the
+/// first frame's copy until the call ends.
 fn imageToolResult(
     ctx: tool_dispatch.DispatchContext,
+    arena: Allocator,
     rel: []const u8,
-    bytes: []const u8,
+    file_bytes: []const u8,
     file_size: u64,
     incomplete_read: bool,
 ) tool_dispatch.DispatchError!?tool_dispatch.ToolResult {
-    const mime_type = image_data.detectMediaTypeFromBytes(bytes) orelse return null;
+    const mime_type = image_data.detectMediaTypeFromBytes(file_bytes) orelse return null;
+    const first_frame: ?[]const u8 = switch (try image_data.stillImage(arena, file_bytes)) {
+        .first_frame => |copy| copy,
+        .already_still => null,
+        .unreadable => return try imageNotAttached(ctx, rel, mime_type, file_size, "the image is animated and its first frame could not be read", save_first_frame_advice),
+    };
+    const bytes = first_frame orelse file_bytes;
+    // A read limit that cut the file short can still hold its whole first frame.
+    const incomplete = incomplete_read and first_frame == null;
     const dimensions = image_data.imageDimensions(bytes);
-    const encoded_len = std.base64.standard.Encoder.calcSize(bytes.len);
-    if (incomplete_read or dimensions == null or encoded_len > image_data.max_encoded_image_bytes or
+    const encoded_len = std.base64.Base64Encoder.init(std.base64.standard_alphabet_chars, '=').calcSize(bytes.len);
+    if (incomplete or dimensions == null or encoded_len > image_data.max_encoded_image_bytes or
         dimensions.?.exceeds(image_data.max_single_image_dimension))
     {
-        tool_dispatch.reportToolResultMemory(ctx, .{ .model_view_covers_full_file = false });
-        const reason = if (incomplete_read)
+        const reason = if (incomplete)
             "the file exceeds read_file's 10 MiB read limit"
         else if (dimensions == null)
             "the image dimensions could not be verified"
@@ -244,17 +315,18 @@ fn imageToolResult(
             "the image exceeds the 5 MiB encoded attach limit"
         else
             "the image exceeds 8000 pixels per side";
-        return .{ .success = try ctx.allocator.print(
-            "<path>{s}</path>\n<content>image not attached: {s} ({d} bytes); {s}. Use an available image tool to save a smaller copy to a new file, then read_file the copy. If no image tool is available, ask the user before installing one.</content>",
-            .{ rel, mime_type, file_size, reason },
-        ) };
+        return try imageNotAttached(ctx, rel, mime_type, file_size, reason, save_smaller_copy_advice);
     }
     var text: std.Io.Writer.Allocating = .init(ctx.allocator);
     errdefer text.deinit();
-    text.writer.print("<path>{s}</path>\n<content>image attached ({s}, {d} bytes)</content>", .{ rel, mime_type, file_size }) catch return error.OutOfMemory;
+    if (first_frame != null) {
+        fmt_rt.print(&text.writer, "<path>{s}</path>\n<content>image attached ({s}, {d} bytes): the first frame only, since the image is animated</content>", .{ rel, mime_type, file_size }) catch return error.OutOfMemory;
+    } else {
+        fmt_rt.print(&text.writer, "<path>{s}</path>\n<content>image attached ({s}, {d} bytes)</content>", .{ rel, mime_type, file_size }) catch return error.OutOfMemory;
+    }
     const encoded = try ctx.allocator.alloc(u8, encoded_len);
     errdefer ctx.allocator.free(encoded);
-    _ = std.base64.standard.Encoder.encode(encoded, bytes);
+    _ = std.base64.Base64Encoder.init(std.base64.standard_alphabet_chars, '=').encode(encoded, bytes);
     const owned_mime = try ctx.allocator.dupe(u8, mime_type);
     errdefer ctx.allocator.free(owned_mime);
     const images = try ctx.allocator.alloc(core_types.ToolImage, 1);
@@ -270,6 +342,25 @@ fn imageToolResult(
     } };
 }
 
+const save_smaller_copy_advice = "Use an available image tool to save a smaller copy to a new file, then read_file the copy.";
+const save_first_frame_advice = "Use an available image tool to save its first frame as a PNG file, then read_file the copy.";
+
+fn imageNotAttached(
+    ctx: tool_dispatch.DispatchContext,
+    rel: []const u8,
+    mime_type: []const u8,
+    file_size: u64,
+    reason: []const u8,
+    advice: []const u8,
+) tool_dispatch.DispatchError!tool_dispatch.ToolResult {
+    tool_dispatch.reportToolResultMemory(ctx, .{ .model_view_covers_full_file = false });
+    return .{ .success = try fmt_rt.allocPrint(
+        ctx.allocator,
+        "<path>{s}</path>\n<content>image not attached: {s} ({d} bytes); {s}. {s} If no image tool is available, ask the user before installing one.</content>",
+        .{ rel, mime_type, file_size, reason, advice },
+    ) };
+}
+
 const LineRecord = struct {
     number: usize,
     text: []u8,
@@ -279,6 +370,7 @@ const ReadScan = struct {
     total_lines: usize,
     content_hash: read_tracker.ContentHash,
     display_truncated: bool,
+    content_truncated: bool,
 };
 
 const DisplayBudget = struct {
@@ -292,6 +384,7 @@ const LineSelectionState = struct {
     max_line_len: usize,
     records: *std.ArrayList(LineRecord),
     display_truncated: bool = false,
+    content_truncated: bool = false,
     stop_display: bool = false,
     budget: DisplayBudget = .{},
 
@@ -314,6 +407,7 @@ const LineSelectionState = struct {
         const rendered_bytes = self.budget.bytes + renderedLineBytes(self.budget.width, display_len);
         if (rendered_bytes > max_model_output_bytes) {
             self.display_truncated = true;
+            self.content_truncated = true;
             self.stop_display = true;
             return;
         }
@@ -322,6 +416,7 @@ const LineSelectionState = struct {
         @memcpy(display_text[0..clipped_len], text[0..clipped_len]);
         if (line_truncated) {
             self.display_truncated = true;
+            self.content_truncated = true;
             @memcpy(display_text[clipped_len..], line_truncated_suffix);
         }
         try self.records.append(self.alloc, .{
@@ -365,7 +460,27 @@ fn selectLinesFromContent(
         .total_lines = total_lines,
         .content_hash = hasher.finalResult(),
         .display_truncated = selection.display_truncated,
+        .content_truncated = selection.content_truncated,
     };
+}
+
+/// Emits a version-checked `edit_range` only when the caller opted in with
+/// explicit positive `start_line` and `line_count` and every requested line
+/// exists and was shown in full from a complete file read.
+fn selectEditRangeToken(
+    canonical_path: []const u8,
+    input: *const Input,
+    returned_lines: usize,
+    scan: ReadScan,
+    snapshot_covers_full_file: bool,
+) ?edit_range.Token {
+    if (!input.for_edit or !snapshot_covers_full_file or scan.content_truncated) return null;
+    const req_start = input.requested_start_line orelse return null;
+    const req_count = input.requested_line_count orelse return null;
+    if (returned_lines != req_count or req_start > scan.total_lines) return null;
+    const end_line = std.math.add(usize, req_start - 1, req_count) catch return null;
+    if (end_line > scan.total_lines) return null;
+    return edit_range.create(canonical_path, scan.content_hash, req_start, req_count);
 }
 
 fn modelViewCoversFullFile(input: *const Input, scan: ReadScan, returned_lines: usize) bool {
@@ -396,15 +511,17 @@ fn formatReadOutput(
     records: []const LineRecord,
     scan: ReadScan,
     snapshot_covers_full_file: bool,
+    edit_range_text: ?[]const u8,
+    max_tool_result_bytes: usize,
 ) tool_dispatch.DispatchError![]u8 {
     var out: std.Io.Writer.Allocating = .init(alloc);
     defer out.deinit();
 
-    out.writer.print("<path>{s}</path>\n<content>\n", .{rel}) catch return error.OutOfMemory;
+    fmt_rt.print(&out.writer, "<path>{s}</path>\n<content>\n", .{rel}) catch return error.OutOfMemory;
     if (records.len > 0) {
         writeRecords(&out.writer, records) catch return error.OutOfMemory;
     } else if (scan.total_lines > 0 and input.start_line > scan.total_lines) {
-        out.writer.print("... [start_line {d} is beyond end of file; total lines {d}]\n", .{ input.start_line, scan.total_lines }) catch return error.OutOfMemory;
+        fmt_rt.print(&out.writer, "... [start_line {d} is beyond end of file; total lines {d}]\n", .{ input.start_line, scan.total_lines }) catch return error.OutOfMemory;
     }
 
     const include_sentinel = !modelViewCoversFullFile(input, scan, records.len) or !snapshot_covers_full_file;
@@ -412,6 +529,13 @@ fn formatReadOutput(
         writeTruncationSentinel(&out.writer, records.len, scan.total_lines, snapshot_covers_full_file) catch return error.OutOfMemory;
     }
     out.writer.writeAll("</content>") catch return error.OutOfMemory;
+    if (edit_range_text) |token| {
+        const suffix_len = "\n<edit_range></edit_range>".len + token.len;
+        const total_len = std.math.add(usize, out.written().len, suffix_len) catch null;
+        if (total_len != null and (max_tool_result_bytes == 0 or total_len.? <= max_tool_result_bytes)) {
+            fmt_rt.print(&out.writer, "\n<edit_range>{s}</edit_range>", .{token}) catch return error.OutOfMemory;
+        }
+    }
     return try out.toOwnedSlice();
 }
 
@@ -433,9 +557,9 @@ fn writeRecordsWithWidth(writer: *std.Io.Writer, records: []const LineRecord, wi
 
 fn writeTruncationSentinel(writer: *std.Io.Writer, shown_lines: usize, total_lines: usize, snapshot_covers_full_file: bool) !void {
     if (snapshot_covers_full_file) {
-        try writer.print("... [showing {d} of {d} lines; use start_line/line_count to read more.]\n", .{ shown_lines, total_lines });
+        try fmt_rt.print(writer, "... [showing {d} of {d} lines; use start_line/line_count to read more.]\n", .{ shown_lines, total_lines });
     } else {
-        try writer.print("... [showing {d} of at least {d} lines; file snapshot was capped before EOF.]\n", .{ shown_lines, total_lines });
+        try fmt_rt.print(writer, "... [showing {d} of at least {d} lines; file snapshot was capped before EOF.]\n", .{ shown_lines, total_lines });
     }
 }
 
@@ -543,6 +667,72 @@ fn longLineText(alloc: Allocator, line_count: usize) ![]u8 {
     return try out.toOwnedSlice(alloc);
 }
 
+test "read_file decode parses its arguments in the scratch allocator and leaves only the input in the turn" {
+    // The null field's escaped name decodes to 8 KiB, which only the parse holds.
+    const arguments = "{\"path\":\"notes.txt\",\"" ++ text_utils.repeat("\\u0070", 8 * 1024) ++ "\":null}";
+    var turn: testing_allocator.TurnArena = .init();
+    defer turn.deinit();
+    const input = switch (try decode(.{ .allocator = turn.allocator(), .scratch_allocator = std.testing.allocator }, arguments)) {
+        .input => |value| value.as(Input),
+        .failure => return error.TestUnexpectedResult,
+    };
+    try std.testing.expectEqualStrings("notes.txt", input.path);
+    try std.testing.expect(turn.requested_bytes < 4096);
+}
+
+test "FXC-4866: read_file names a field it does not take and a wrong path in one refusal" {
+    const alloc = std.testing.allocator;
+    const fields_note = "; its fields are path, start_line, line_count, for_edit";
+    for ([_][2][]const u8{
+        .{ "{\"file\":\"a.txt\"}", "read_file has no field \"file\"; requires string field \"path\"" ++ fields_note },
+        .{ "{\"path\":7,\"lines\":3}", "read_file has no field \"lines\"; field \"path\" must be a string" ++ fields_note },
+    }) |case| {
+        switch (try decode(.{ .allocator = alloc }, case[0])) {
+            .input => |input| {
+                input.deinit(alloc);
+                return error.TestUnexpectedResult;
+            },
+            .failure => |text| {
+                defer alloc.free(text);
+                try std.testing.expectEqualStrings(case[1], text);
+            },
+        }
+    }
+}
+
+test "read_file refuses a field it does not take before reading, and names its fields" {
+    const alloc = std.testing.allocator;
+    const fields_note = "; its fields are path, start_line, line_count, for_edit";
+    for ([_][2][]const u8{
+        .{ "{\"path\":\"a.txt\",\"line_cout\":1}", "read_file has no field \"line_cout\"" ++ fields_note },
+        .{ "{\"path\":\"a.txt\",\"limit\":1}", "read_file has no field \"limit\"" ++ fields_note },
+        .{ "{\"path\":\"a.txt\",\"line_count\":2,\"limit\":1}", "read_file has no field \"limit\"" ++ fields_note },
+        .{ "{\"path\":\"a.txt\",\"offset\":5}", "read_file has no field \"offset\"" ++ fields_note },
+    }) |case| {
+        switch (try decode(.{ .allocator = alloc }, case[0])) {
+            .input => |input| {
+                input.deinit(alloc);
+                return error.TestUnexpectedResult;
+            },
+            .failure => |text| {
+                defer alloc.free(text);
+                try std.testing.expectEqualStrings(case[1], text);
+            },
+        }
+    }
+    // A null asks for nothing, so it changes no range.
+    switch (try decode(.{ .allocator = alloc }, "{\"path\":\"a.txt\",\"offset\":null,\"line_count\":3}")) {
+        .input => |erased| {
+            defer erased.deinit(alloc);
+            try std.testing.expectEqual(@as(usize, 3), erased.as(Input).line_count);
+        },
+        .failure => |text| {
+            alloc.free(text);
+            return error.TestUnexpectedResult;
+        },
+    }
+}
+
 test "read_file reads workspace-relative path" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -564,6 +754,55 @@ test "read_file reads workspace-relative path" {
     try std.testing.expectEqual(.success, result.status);
     try std.testing.expectEqualStrings("<path>notes/today.txt</path>\n<content>\n1\thello\n</content>", result.body);
     try std.testing.expect(result.tool_result_memory.?.model_view_covers_full_file.?);
+}
+
+test "read_file keeps its per-call read on the scratch allocator" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const workspace = try workspaceRoot(alloc, tmp);
+    defer alloc.free(workspace);
+    const data = try alloc.alloc(u8, 128 * 1024);
+    defer alloc.free(data);
+    @memset(data, 'x');
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "big.txt", .data = data });
+
+    var turn_state = std.heap.ArenaAllocator.init(alloc);
+    defer turn_state.deinit();
+    const registry = tool_dispatch.Registry{ .tools = &.{read_file_dispatch_tool} };
+    const before = turn_state.queryCapacity();
+    const result = try tool_dispatch.dispatchToolCall(.{
+        .allocator = turn_state.allocator(),
+        .scratch_allocator = alloc,
+        .permission_mode = .auto,
+        .workspace_root = workspace,
+    }, registry, .{ .id = "call_1", .name = "read_file", .arguments_json = "{\"path\":\"big.txt\"}" });
+    try std.testing.expectEqual(.success, result.status);
+    // The 128 KiB file is read in the call's scratch; the turn keeps only the result text.
+    try std.testing.expect(turn_state.queryCapacity() - before < 64 * 1024);
+}
+
+fn checkReadFileAllocationFailures(gpa: Allocator, workspace: []const u8) !void {
+    var input: Input = .{ .path = @constCast("notes.txt") };
+    const result = try call(
+        .{ .allocator = gpa, .scratch_allocator = gpa, .workspace_root = workspace },
+        .{ .ptr = &input, .deinit_fn = noopInputDeinit },
+    );
+    defer result.deinit(gpa);
+    try std.testing.expect(result == .success);
+}
+
+test "out of memory while showing the read path relative to the workspace is returned, never the absolute path" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const workspace = try workspaceRoot(alloc, tmp);
+    defer alloc.free(workspace);
+    // The file is empty so the call's arena holds no spare room when the path
+    // is made relative: with content, the arena serves that allocation from
+    // the block it took for the content, and no failure reaches it.
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "notes.txt", .data = "" });
+    try testing_allocator.expectEachAllocationFailureReturned(checkReadFileAllocationFailures, .{workspace});
 }
 
 test "read_file external absolute path preserves absolute display" {
@@ -800,6 +1039,55 @@ test "read_file attaches a png image to the tool result" {
     try std.testing.expectEqualStrings("image/png", result.images[0].mime_type);
     try std.testing.expectEqualStrings(test_png_base64, result.images[0].data);
     try std.testing.expect(result.tool_result_memory.?.model_view_covers_full_file.?);
+}
+
+test "read_file attaches only the first frame of an animated gif" {
+    const alloc = std.testing.allocator;
+    const screen = "GIF89a\x01\x00\x01\x00\xf0\x00\x00\xff\x00\x00\x00\x00\xff";
+    const loop = "\x21\xff\x0bNETSCAPE2.0\x03\x01\x00\x00\x00";
+    const delay = "\x21\xf9\x04\x04\x32\x00\x00\x00";
+    const red = "\x2c\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02\x44\x01\x00";
+    const blue = "\x2c\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02\x4c\x01\x00";
+    const animated = screen ++ loop ++ delay ++ red ++ delay ++ blue ++ "\x3b";
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "bug.gif", .data = animated });
+    const path = try tmpPath(alloc, tmp, "bug.gif");
+    defer alloc.free(path);
+    const args = try alloc.print("{{\"path\":\"{s}\"}}", .{path});
+    defer alloc.free(args);
+
+    const result = try dispatchReadFile(alloc, args);
+    defer result.deinit(alloc);
+
+    try std.testing.expectEqual(.success, result.status);
+    try std.testing.expect(std.mem.find(u8, result.body, "image attached (image/gif, 85 bytes): the first frame only, since the image is animated") != null);
+    try std.testing.expectEqual(@as(usize, 1), result.images.len);
+    try std.testing.expectEqualStrings("image/gif", result.images[0].mime_type);
+    var sent: [64]u8 = undefined;
+    const sent_len = try std.base64.standard.Decoder.calcSizeForSlice(result.images[0].data);
+    try std.base64.standard.Decoder.decode(sent[0..sent_len], result.images[0].data);
+    try std.testing.expectEqualSlices(u8, screen ++ delay ++ red ++ "\x3b", sent[0..sent_len]);
+}
+
+test "read_file explains an animated image whose first frame it cannot read" {
+    const alloc = std.testing.allocator;
+    // An extended WebP with the animation flag and no frame.
+    const webp = "RIFF\x16\x00\x00\x00WEBPVP8X\x0a\x00\x00\x00\x02\x00\x00\x00\x02\x00\x00\x01\x00\x00";
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "broken.webp", .data = webp });
+    const path = try tmpPath(alloc, tmp, "broken.webp");
+    defer alloc.free(path);
+    const args = try alloc.print("{{\"path\":\"{s}\"}}", .{path});
+    defer alloc.free(args);
+
+    const result = try dispatchReadFile(alloc, args);
+    defer result.deinit(alloc);
+
+    try std.testing.expectEqual(.success, result.status);
+    try std.testing.expect(std.mem.find(u8, result.body, "image not attached: image/webp (30 bytes); the image is animated and its first frame could not be read. Use an available image tool to save its first frame as a PNG file") != null);
+    try std.testing.expectEqual(@as(usize, 0), result.images.len);
 }
 
 test "read_file detects images by magic bytes regardless of extension" {
@@ -1308,4 +1596,102 @@ test "read_file records empty and beyond-end successes" {
     const beyond_record = tracker.lookup(file_path).?;
     try std.testing.expect(!beyond_record.model_view_covers_full_file);
     try std.testing.expect(beyond_record.snapshot_covers_full_file);
+}
+
+test "read_file for_edit emits a verified edit_range only for fully shown requested text lines" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const content = "alpha\nbeta\ngamma\ndelta\n";
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "sample.txt", .data = content });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "empty.txt", .data = "" });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "binary.bin", .data = "abc\x00def" });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "long.txt", .data = "short\n0123456789abcdef\n" });
+    const workspace = try workspaceRoot(alloc, tmp);
+    defer alloc.free(workspace);
+    const canonical = try tmpPath(alloc, tmp, "sample.txt");
+    defer alloc.free(canonical);
+
+    // Invalid for_edit type is rejected at decode.
+    switch (try decode(.{ .allocator = alloc }, "{\"path\":\"sample.txt\",\"for_edit\":\"yes\"}")) {
+        .input => |input| {
+            input.deinit(alloc);
+            return error.TestUnexpectedResult;
+        },
+        .failure => |reason| {
+            defer alloc.free(reason);
+            try std.testing.expectEqualStrings("read_file field \"for_edit\" must be a boolean", reason);
+        },
+    }
+
+    // Default (for_edit omitted or false) does not emit edit_range.
+    {
+        const res = try dispatchReadFileInWorkspace(alloc, workspace, "{\"path\":\"sample.txt\",\"start_line\":2,\"line_count\":2,\"for_edit\":false}");
+        defer res.deinit(alloc);
+        try std.testing.expectEqual(.success, res.status);
+        try std.testing.expect(std.mem.find(u8, res.body, "<edit_range>") == null);
+    }
+
+    // Valid sub-range with for_edit=true emits a verifiable token bound to canonical path and full hash.
+    {
+        const res = try dispatchReadFileInWorkspace(alloc, workspace, "{\"path\":\"sample.txt\",\"start_line\":2,\"line_count\":2,\"for_edit\":true}");
+        defer res.deinit(alloc);
+        try std.testing.expectEqual(.success, res.status);
+        const open = std.mem.find(u8, res.body, "\n<edit_range>") orelse return error.TestUnexpectedResult;
+        const close = std.mem.find(u8, res.body[open..], "</edit_range>") orelse return error.TestUnexpectedResult;
+        const raw_token = res.body[open + "\n<edit_range>".len .. open + close];
+        const token = edit_range.parse(raw_token) orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqual(@as(usize, 2), token.start_line);
+        try std.testing.expectEqual(@as(usize, 2), token.line_count);
+        try std.testing.expect(edit_range.verify(token, canonical, read_tracker.contentHash(content)));
+        try std.testing.expect(!edit_range.verify(token, "/other/sample.txt", read_tracker.contentHash(content)));
+    }
+
+    // Out-of-bounds, past-EOF, missing/zero range args, empty, and binary reads omit edit_range.
+    for ([_][]const u8{
+        "{\"path\":\"sample.txt\",\"start_line\":9,\"line_count\":2,\"for_edit\":true}",
+        "{\"path\":\"sample.txt\",\"start_line\":3,\"line_count\":5,\"for_edit\":true}",
+        "{\"path\":\"sample.txt\",\"for_edit\":true}",
+        "{\"path\":\"sample.txt\",\"start_line\":1,\"for_edit\":true}",
+        "{\"path\":\"sample.txt\",\"line_count\":2,\"for_edit\":true}",
+        "{\"path\":\"sample.txt\",\"start_line\":0,\"line_count\":2,\"for_edit\":true}",
+        "{\"path\":\"sample.txt\",\"start_line\":1,\"line_count\":0,\"for_edit\":true}",
+        "{\"path\":\"empty.txt\",\"start_line\":1,\"line_count\":1,\"for_edit\":true}",
+        "{\"path\":\"binary.bin\",\"start_line\":1,\"line_count\":1,\"for_edit\":true}",
+    }) |args| {
+        const res = try dispatchReadFileInWorkspace(alloc, workspace, args);
+        defer res.deinit(alloc);
+        try std.testing.expectEqual(.success, res.status);
+        try std.testing.expect(std.mem.find(u8, res.body, "<edit_range>") == null);
+    }
+
+    // Line-length truncation, line-count cap truncation, and tool-result-byte cap all omit edit_range.
+    const registry = tool_dispatch.Registry{ .tools = &.{read_file_dispatch_tool} };
+    const CapCase = struct {
+        args: []const u8,
+        max_line_len: usize = tool_dispatch.default_max_read_file_line_len,
+        max_lines: usize = tool_dispatch.default_max_read_file_lines,
+        max_result_bytes: usize = 64 * 1024,
+    };
+    for ([_]CapCase{
+        .{ .args = "{\"path\":\"long.txt\",\"start_line\":1,\"line_count\":2,\"for_edit\":true}", .max_line_len = 8 },
+        .{ .args = "{\"path\":\"sample.txt\",\"start_line\":1,\"line_count\":3,\"for_edit\":true}", .max_lines = 2 },
+        .{ .args = "{\"path\":\"sample.txt\",\"start_line\":1,\"line_count\":2,\"for_edit\":true}", .max_result_bytes = 80 },
+    }) |case| {
+        const res = try tool_dispatch.dispatchToolCall(.{
+            .allocator = alloc,
+            .permission_mode = .auto,
+            .workspace_root = workspace,
+            .max_read_file_line_len = case.max_line_len,
+            .max_read_file_lines = case.max_lines,
+            .max_tool_result_bytes = case.max_result_bytes,
+        }, registry, .{
+            .id = "c_cap",
+            .name = "read_file",
+            .arguments_json = case.args,
+        });
+        defer res.deinit(alloc);
+        try std.testing.expectEqual(.success, res.status);
+        try std.testing.expect(std.mem.find(u8, res.body, "<edit_range>") == null);
+    }
 }
