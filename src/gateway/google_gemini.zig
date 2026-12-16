@@ -37,7 +37,6 @@ const stream_stall_timeout_ms: i64 = stream_stall_timeout_seconds * std.time.ms_
 const send_buffer_bytes: usize = 8 * 1024;
 const error_transfer_buffer_bytes: usize = 16 * 1024;
 const stream_transfer_buffer_bytes: usize = 256 * 1024;
-const max_refusal_detail_bytes: usize = 256;
 const max_refusal_parse_bytes: usize = 8 * 1024;
 const refused_api_key_cli_message = "Google refused this Gemini API key. Paste a valid key: fx login google --api-key.";
 const refused_api_key_tui_message = "Google refused this Gemini API key. Paste a valid key: /provider google api-key";
@@ -535,8 +534,9 @@ fn extractRedactedRefusalDetail(
     // so none of them can split the key and leave its first bytes.
     const masked_body = try chat_completions_protocol.maskedForCut(alloc, body, secrets);
     defer secret.zeroAndFree(alloc, masked_body);
-    // The bound and the cut keep no start of a key fx does not hold, which
-    // only a mask of the shown text can find, and only whole (R4.8).
+    // The bound keeps no start of a key fx does not hold, which only a mask
+    // of the shown text can find, and only whole (R4.8). The cut below adds
+    // a `...` marker, by which that mask finds a key the cut splits.
     const bounded = masked_body[0..text_utils.secretSafePrefixLen(masked_body, max_refusal_parse_bytes)];
     // The parse decodes escapes, so it and the message it copies out can
     // still spell the key.
@@ -551,9 +551,11 @@ fn extractRedactedRefusalDetail(
     defer secret.zeroAndFree(alloc, masked);
     const trimmed = std.mem.trim(u8, masked, " \t\r\n");
     if (trimmed.len == 0) return null;
-    const prefix = trimmed[0..text_utils.secretSafePrefixLen(trimmed, max_refusal_detail_bytes)];
-    if (prefix.len == 0) return null;
-    const owned = try alloc.dupe(u8, prefix);
+    var cut_buf: [types.provider_failure_detail_max_bytes]u8 = undefined;
+    defer std.crypto.secureZero(u8, &cut_buf);
+    const kept = text_utils.cutOutsideLinks(&cut_buf, trimmed);
+    if (kept.len == 0) return null;
+    const owned = try alloc.dupe(u8, kept);
     const redacted = try chat_completions_protocol.redactOwnedErrorBody(alloc, owned, credential_secret);
     if (redacted.len == 0) {
         alloc.free(redacted);
@@ -1744,33 +1746,45 @@ test "Google Gemini refused API key 400 tells the person which key to paste" {
 test "Google Gemini's refusal detail shows none of the bytes of a key that its cut splits" {
     const alloc = std.testing.allocator;
     const key = "SECRET_MARK_0123456789";
+    const stars: [key.len]u8 = @splat('*');
+    const kept_bytes = types.provider_failure_detail_max_bytes - "...".len;
     for ([_]bool{ false, true }) |escaped| for ([_]usize{ 1, 9, key.len - 1 }) |before_cut| {
-        const message = try raw_answer_testing.messageQuotingAt(alloc, key, max_refusal_detail_bytes - before_cut, escaped, 40);
+        const message = try raw_answer_testing.messageQuotingAt(alloc, key, kept_bytes - before_cut, escaped, 40);
         defer alloc.free(message);
         const body = try alloc.print("{{\"error\":{{\"code\":403,\"message\":\"{s}\"}}}}", .{message});
         defer alloc.free(body);
         const detail = (try extractRedactedRefusalDetail(alloc, body, key)).?;
         defer secret.zeroAndFree(alloc, detail);
-        // The masked key is a run the cut splits, so the cut leaves it out.
-        try std.testing.expectEqualStrings(message[0 .. max_refusal_detail_bytes - before_cut], detail);
-        try std.testing.expectEqual(@as(u8, ' '), detail[detail.len - 1]);
+        try std.testing.expectEqual(types.provider_failure_detail_max_bytes, detail.len);
+        try std.testing.expectEqualStrings(stars[0..before_cut], detail[kept_bytes - before_cut .. kept_bytes]);
+        try std.testing.expectEqualStrings("...", detail[kept_bytes..]);
+        try std.testing.expectEqual(@as(u8, ' '), detail[kept_bytes - before_cut - 1]);
     };
 }
 
-test "Google Gemini's refusal detail with no key near its cut keeps every byte" {
+test "Google Gemini's refusal detail with no key near its cut keeps every byte before it" {
     const alloc = std.testing.allocator;
     const key = "SECRET_MARK_0123456789";
-    const filler: [39]u8 = @splat('x');
-    const stars: [key.len]u8 = @splat('*');
-    const head = &filler ++ " " ++ &stars ++ " ";
-    const tail: [max_refusal_detail_bytes - head.len]u8 = @splat('y');
-    // The cut falls between words, so it splits no run that could be a key.
-    const message = &filler ++ " " ++ key ++ " " ++ &tail ++ " and more of the message";
+    const message = try raw_answer_testing.messageQuotingAt(alloc, key, 40, false, 800);
+    defer alloc.free(message);
     const body = try alloc.print("{{\"error\":{{\"code\":403,\"message\":\"{s}\"}}}}", .{message});
     defer alloc.free(body);
     const detail = (try extractRedactedRefusalDetail(alloc, body, key)).?;
     defer secret.zeroAndFree(alloc, detail);
-    try std.testing.expectEqualStrings(head ++ &tail, detail);
+    const filler: [39]u8 = @splat('x');
+    const stars: [key.len]u8 = @splat('*');
+    const head = &filler ++ " " ++ &stars ++ " ";
+    const tail: [types.provider_failure_detail_max_bytes - "...".len - head.len]u8 = @splat('y');
+    try std.testing.expectEqualStrings(head ++ &tail ++ "...", detail);
+}
+
+test "Google Gemini's refusal detail keeps the shared limit and leaves out a link that its cut would split" {
+    const alloc = std.testing.allocator;
+    const filler = text_utils.repeat("x", types.provider_failure_detail_max_bytes - 40);
+    const body = "{\"error\":{\"code\":403,\"message\":\"" ++ filler ++ " https://example.com/" ++ text_utils.repeat("a", 60) ++ " then retry.\"}}";
+    const detail = (try extractRedactedRefusalDetail(alloc, body, null)).?;
+    defer secret.zeroAndFree(alloc, detail);
+    try std.testing.expectEqualStrings(filler ++ "...", detail);
 }
 
 test "Google Gemini's plain-text refusal shows none of a key that its parse bound splits" {
@@ -1785,16 +1799,17 @@ test "Google Gemini's plain-text refusal shows none of a key that its parse boun
     try std.testing.expectEqual(@as(?[]u8, null), detail);
 }
 
-test "Google Gemini's refusal detail keeps no start of a key fx does not hold that its cut splits" {
+test "Google Gemini's refusal detail keeps no start of a key fx does not hold that its cut or its parse bound splits" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const alloc = std.testing.allocator;
     // Neither key is the one fx sent, so only the shown text's mask can find
     // them: the first whole, the second by the `...` the provider cut it with.
+    const kept_bytes = types.provider_failure_detail_max_bytes - "...".len;
     for ([_][]const u8{ "AIzaSyLeakWhole0123456789abcdefghijklm", "AIzaLeakCut..." }) |key| {
         for (1..key.len) |before_cut| {
-            const message = try raw_answer_testing.messageQuotingAt(alloc, key, max_refusal_detail_bytes - before_cut, false, 40);
+            const message = try raw_answer_testing.messageQuotingAt(alloc, key, kept_bytes - before_cut, false, 40);
             defer alloc.free(message);
             const body = try alloc.print("{{\"error\":{{\"code\":403,\"message\":\"{s}\"}}}}", .{message});
             defer alloc.free(body);
@@ -1887,7 +1902,7 @@ test "a Gemini API key refusal shows no piece of the key, wherever the key falls
         // Spaces push the key across the parse bound, as in the #5395 review.
         fuzz_seed.encode(&.{ .{ .bytes = &@as([max_refusal_parse_bytes - 7]u8, @splat(0xc0)) }, .{ .int = 1 }, .{ .int = max_refusal_parse_bytes - 7 }, .{ .int = 0 } }),
         // The key across the detail's cut, in a JSON refusal.
-        fuzz_seed.encode(&.{ .{ .bytes = &@as([300]u8, @splat('x')) }, .{ .int = 1 }, .{ .int = max_refusal_detail_bytes - 8 }, .{ .int = 1 } }),
+        fuzz_seed.encode(&.{ .{ .bytes = &@as([700]u8, @splat('x')) }, .{ .int = 1 }, .{ .int = types.provider_failure_detail_max_bytes - 8 }, .{ .int = 1 } }),
     };
     try @import("fuzz_seed").expectSeedsReadWhole({}, fuzzRefusalShowsNoKeyPiece, &seeds);
     try std.testing.fuzz({}, fuzzRefusalShowsNoKeyPiece, .{

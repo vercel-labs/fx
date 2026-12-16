@@ -3670,10 +3670,10 @@ fn matchesAwsAccessKey(text: []const u8, start: usize) ?SecretSpan {
 }
 
 /// The scheme at `at` in `text` of a URL that can hold a user and password
-/// before its `@`, or null.
+/// before its `@`, in any case (RFC 3986 3.1), or null.
 fn credentialUrlScheme(text: []const u8, at: usize) ?[]const u8 {
     for ([_][]const u8{ "https://", "http://" }) |scheme| {
-        if (std.mem.startsWith(u8, text[at..], scheme)) return scheme;
+        if (std.ascii.startsWithIgnoreCase(text[at..], scheme)) return scheme;
     }
     return null;
 }
@@ -5937,6 +5937,10 @@ test "maskSecrets masks the user and password of an http URL as of an https one"
         // No password, or no user part at all, holds no credential.
         .{ .input = "http://alice@example.com/a", .masked = "http://alice@example.com/a" },
         .{ .input = "http://example.com/a?b=c@d", .masked = "http://example.com/a?b=c@d" },
+        // A scheme is the same in any case (RFC 3986 3.1).
+        .{ .input = "HTTP://bob:hunter2@example.com/b", .masked = "HTTP://[redacted]@example.com/b" },
+        .{ .input = "url=Https://bob:hunter2@example.com", .masked = "url=Https://[redacted]@example.com" },
+        .{ .input = "HTTP://bob@example.com/b", .masked = "HTTP://bob@example.com/b" },
     };
     for (cases) |case| {
         const masked = try maskSecrets(alloc, case.input);
@@ -5949,6 +5953,8 @@ test "maskSecrets masks the user and password of an http URL as of an https one"
     defer arena_state.deinit();
     const split = try maskToolSecrets(arena_state.allocator(), "{\"command\":\"echo ok\\nhttp://user:pass\\\\nLEAK_HTTP_SPLIT@example.com\"}");
     try std.testing.expect(std.mem.find(u8, split, "LEAK_HTTP_SPLIT") == null);
+    const upper = try maskToolSecrets(arena_state.allocator(), "{\"extra\":\"HTTP://bob:LEAK_UPPER_HTTP@example.com/b\"}");
+    try std.testing.expect(std.mem.find(u8, upper, "LEAK_UPPER_HTTP") == null);
 }
 
 test "maskSecrets masks a password passed as a command flag" {

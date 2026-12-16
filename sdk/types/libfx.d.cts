@@ -922,7 +922,7 @@ export interface FxSteered {
   messageId: string;
 }
 
-/** What `turn.accepted` resolves to once the prompt is stored. */
+/** The ids `turn.accepted` resolves to. */
 export interface FxAccepted {
   messageId: string;
   sessionId: string;
@@ -1011,7 +1011,7 @@ export interface FxSession {
   /**
    * Queues `input` as the session's next turn and returns a view of that turn. Throws a
    * TypeError or RangeError for an input libfx refuses, and stores nothing. A prompt whose
-   * `signal` aborts before it is stored is never stored, and ends `cancelled`.
+   * `signal` aborts before its send begins is never stored, and ends `cancelled`.
    */
   prompt(input: FxSessionPromptInput, options?: FxPromptOptions): FxTurn;
   /** Continues a turn a stopped process left open; its result has the stop reason `idle` when there was none. */
