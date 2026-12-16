@@ -5921,12 +5921,19 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
     "recovering tool lifecycle admits resumed tools on the same turn",
     async () => {
       const finalText = "Resumed tool lifecycle completed.";
+      const secondRead = createHeldSseStream();
+      secondRead.sendRaw(sseData({
+        type: "tool-call",
+        toolCallId: "read_after_pause",
+        toolName: "read_file",
+        input: { path: "after.txt" },
+      }));
       const { queuedGateway, stderrPath } = await launchRouteRecoveryTui(
         "fx-tui-recovery-tool-lifecycle-",
         [
           fakeGatewayToolCall("read_before_pause", "read_file", { path: "before.txt" }),
           ...Array.from({ length: 10 }, () => retryAfterUnavailable(1)),
-          fakeGatewayToolCall("read_after_pause", "read_file", { path: "after.txt" }),
+          secondRead.response,
           fakeGatewayFinalText(finalText),
         ],
       );
@@ -5934,20 +5941,19 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       writeFileSync(join(root!, "workspace", "after.txt"), "after\n");
 
       await session!.sendText("Read both fixture files across recovery.");
-      // Exact-equality polling races the burst at the end of the retry chain
-      // (requests 11-13 can land inside one poll interval), so wait for the
-      // chain to pass the tenth failure instead.
-      await waitForCondition(
-        () => queuedGateway.requests.length >= 11,
-        "autonomous retries after the confirmed tool",
-      );
+      try {
+        await session!.waitForText("└ Pending read after.txt", TIMEOUT);
+        expect(queuedGateway.requests).toHaveLength(12);
+        secondRead.sendRaw(sseData({ type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } }) + sseData("[DONE]"));
+      } finally {
+        secondRead.close();
+      }
       await session!.waitForReplyAndTurnEnd(finalText, TIMEOUT);
       const scrollback = await session!.captureFullScrollback();
 
       expect(queuedGateway.requests).toHaveLength(13);
-      // Both reads render inside one uninterrupted tool group now that the
-      // turn no longer pauses between them, and their one row is its line.
-      expect(scrollback).toContain("● Read before.txt, after.txt");
+      expect(scrollback).toContain("● Read files\n├ Read before.txt\n└ Read after.txt");
+      expect(scrollback).not.toContain("Pending read");
       expect(scrollback).toContain(finalText);
       expect(readFileSync(stderrPath, "utf8")).toBe("");
     },
