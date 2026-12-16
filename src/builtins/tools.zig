@@ -1656,15 +1656,24 @@ test "built-in ask_user_question dispatch uses live interactive callback" {
 }
 
 test "built-in ask_user_question with no one to answer fails before parsing and says what to do instead" {
-    var result = try tool_dispatch.dispatchToolCall(.{ .allocator = std.testing.allocator }, registry, .{
-        .id = "ask_1",
-        .name = "ask_user_question",
-        .arguments_json = "not-json",
-    });
-    defer result.deinit(std.testing.allocator);
+    // A field the tool does not take, or the legacy permission field, must
+    // not hide that no one can answer: the model would fix the field and
+    // call again.
+    for ([_][]const u8{
+        "not-json",
+        "{\"questions\":[{\"question\":\"Proceed?\",\"options\":[{\"label\":\"Yes\"},{\"label\":\"No\"}]}],\"multiSelect\":true}",
+        "{\"questions\":[{\"question\":\"Proceed?\",\"options\":[{\"label\":\"Yes\"},{\"label\":\"No\"}]}],\"permission_request_id\":\"p1\"}",
+    }) |arguments_json| {
+        var result = try tool_dispatch.dispatchToolCall(.{ .allocator = std.testing.allocator }, registry, .{
+            .id = "ask_1",
+            .name = "ask_user_question",
+            .arguments_json = arguments_json,
+        });
+        defer result.deinit(std.testing.allocator);
 
-    try std.testing.expectEqual(.failure, result.status);
-    try std.testing.expectEqualStrings(ask_user_question_impl.no_answer_route_text, result.body);
+        try std.testing.expectEqual(.failure, result.status);
+        try std.testing.expectEqualStrings(ask_user_question_impl.no_answer_route_text, result.body);
+    }
 }
 
 test "built-in vision owns product metadata schema and callbacks" {
@@ -2071,5 +2080,6 @@ fn takesCall(arena: std.mem.Allocator, tool: ToolSpec, args_json: []const u8) !b
         .failure => return false,
     };
     const validate = tool.validate orelse return true;
-    return try validate(.{ .allocator = arena }, input) == null;
+    // ask_user_question reads its fields only where someone can answer it.
+    return try validate(.{ .allocator = arena, .ask_question_batch = AskDispatchFixture.request }, input) == null;
 }
