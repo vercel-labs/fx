@@ -101,6 +101,16 @@ pub const ConversationToolboxMenu = struct {
     entries_hash: u64,
 };
 
+/// A sent rules item's data (D93): the project rules the turn's instructions
+/// held, as it gathered them, and the copy of each rule file the model held
+/// then (`types.SavedSentRules`).
+pub const ConversationSentRules = struct {
+    workspace_root: []const u8,
+    instructions: []const u8,
+    copies: []const types.SavedRuleCopy = &.{},
+    compaction_count: usize = 0,
+};
+
 /// `T` without the fields `omitted` names: every other field, with its type
 /// and default. A type parses a frame or piece as this when some of its
 /// fields live only in memory or in items of their own, so strict parsing
@@ -390,6 +400,10 @@ pub const ConversationEvent = union(enum) {
     /// session saves one, as its `turn_effort` item, which an older fx leaves
     /// out (D17, D106).
     turn_effort: ConversationTurnEffort,
+    /// The project rules a turn gathered for the conversation's instructions,
+    /// right after its user message. Only a v2 session saves them, as its
+    /// `sent_rules` item, which an older fx leaves out (D17, D93).
+    sent_rules: ConversationSentRules,
     /// A settled model call, for Ctrl+O and never for the model. Only a v2
     /// session saves one, as its `model_call` item, which an older fx leaves
     /// out (D17).
@@ -478,6 +492,7 @@ pub fn validateConversationTransition(
         .runtime_context => return rejectInvalidConversationEvent("runtime-context-v1"),
         .toolbox_menu, .toolbox_noted => return rejectInvalidConversationEvent("toolbox-v1"),
         .turn_effort => return rejectInvalidConversationEvent("turn-effort-v1"),
+        .sent_rules => return rejectInvalidConversationEvent("sent-rules-v1"),
         .model_call => return rejectInvalidConversationEvent("model-call-v1"),
     }
 }
@@ -563,6 +578,15 @@ pub fn validateConversationEventShape(event: ConversationEvent, schema_version: 
         .model_call => |value| try validateModelCallRecord(value),
         // Its decoder accepts only an effort label.
         .turn_effort => {},
+        // Rules a turn sent may be empty, and a copy may hold no text.
+        .sent_rules => |value| {
+            if (value.workspace_root.len == 0) return rejectInvalidConversationEvent("sent-rules-workspace");
+            try validateOptionalConversationText(value.instructions);
+            for (value.copies) |copy| {
+                if (copy.path.len == 0) return rejectInvalidConversationEvent("sent-rules-copy-path");
+                if (copy.text) |text| try validateOptionalConversationText(text);
+            }
+        },
         .tool_call => |call| {
             try validateConversationIdentity(call.call_id);
             try validateConversationIdentity(call.tool_name);
@@ -764,7 +788,7 @@ pub fn decodeConversationFrameLeaky(
     // context, toolbox record or turn effort; only a v2 session saves them
     // (D93, D94, D103, D106).
     switch (value.event) {
-        .context_note, .runtime_context, .toolbox_menu, .toolbox_noted, .turn_effort, .model_call => return error.InvalidConversationFrame,
+        .context_note, .runtime_context, .toolbox_menu, .toolbox_noted, .turn_effort, .sent_rules, .model_call => return error.InvalidConversationFrame,
         else => {},
     }
     return value;
@@ -894,11 +918,12 @@ pub fn appendExecutionConversationEvents(
     // Right after the user message, where every save of the turn has them,
     // so a streamed turn keeps the same prefix (D94, D103, D106). The effort
     // comes first: the save before the first request has it, but no runtime
-    // context yet. The toolbox records follow: the turn has them before its
-    // first step captures the runtime context.
+    // context yet. The toolbox records and the sent rules follow: the turn
+    // has them before its first step captures the runtime context.
     if (execution.turn_effort) |effort| try events.append(alloc, .{ .turn_effort = .{ .effort = effort, .update = execution.effort_update } });
     if (execution.toolbox_menu) |menu| try events.append(alloc, .{ .toolbox_menu = .{ .text = menu.text, .entries_hash = menu.entries_hash } });
     if (execution.toolbox_noted) |noted| try events.append(alloc, .{ .toolbox_noted = noted });
+    if (execution.sent_rules) |saved| try events.append(alloc, .{ .sent_rules = .{ .workspace_root = saved.workspace_root, .instructions = saved.instructions, .copies = saved.copies, .compaction_count = saved.compaction_count } });
     if (execution.runtime_context) |texts| try events.append(alloc, .{ .runtime_context = .{ .messages = texts } });
     var note_index: usize = 0;
     try appendContextNoteConversationEvents(alloc, events, execution.context_notes, &note_index, 0);

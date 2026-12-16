@@ -21866,6 +21866,59 @@ describe("acp: model-independent", () => {
   );
 
   test(
+    "session/load in a new process sends the instructions the session saved and carries a rule file edited while it was closed",
+    async () => {
+      const root = createIsolatedRoot("fx-acp-closed-rule-edit-");
+      const firstMarker = "ACP_CLOSED_EDIT_FIRST_SENTINEL";
+      const closedMarker = "ACP_CLOSED_EDIT_WHILE_CLOSED_SENTINEL";
+      const rulesPath = join(root.workspace, "AGENTS.md");
+      writeFileSync(rulesPath, `${firstMarker}\n`);
+      const gateway = startFakeGateway([
+        finalText("first closed edit turn complete"),
+        finalText("resumed closed edit turn complete"),
+      ]);
+      try {
+        client = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
+        const sessionId = await startAutoSession(client);
+        const first = await runPrompt(client, "Run the probe before the restart.", TIMEOUT);
+        expect(first.promptResult.result.stopReason).toBe("end_turn");
+        client.endStdin();
+        expect(await client.waitForExit()).toBe(0);
+        expect(client.stderr).toBe("");
+        await client.close();
+
+        writeFileSync(rulesPath, `${firstMarker}\n${closedMarker}\n`);
+        client = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
+        await client.request("initialize", { protocolVersion: 1 });
+        const loaded = await client.request("session/load", { sessionId, cwd: root.workspace, mcpServers: [] }) as any;
+        if (loaded.error) throw new Error(JSON.stringify(loaded));
+        const second = await runPrompt(client, "Run the probe after the restart.", TIMEOUT);
+        expect(second.promptResult.result.stopReason).toBe("end_turn");
+        expect(gateway.requests).toHaveLength(2);
+
+        // The new process sends the instructions the provider cached
+        // (PromptCache.tla closed_edit); the edit rides on its turn's message.
+        type Prompt = { prompt: Array<{ role: string; content: unknown }> };
+        const firstPrompt = (JSON.parse(gateway.requests[0]!.body) as Prompt).prompt;
+        const secondPrompt = (JSON.parse(gateway.requests[1]!.body) as Prompt).prompt;
+        const instructions = (prompt: Prompt["prompt"]) =>
+          JSON.stringify(prompt.filter((message) => message.role === "system"));
+        expect(instructions(secondPrompt)).toBe(instructions(firstPrompt));
+        expect(instructions(secondPrompt)).not.toContain(closedMarker);
+        const secondTurn = JSON.stringify(secondPrompt.at(-1));
+        expect(secondTurn).toContain(`<project-rules from=\\"AGENTS.md\\">`);
+        expect(secondTurn).toContain(closedMarker);
+        expect(client.stderr).toBe("");
+      } finally {
+        await client?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
     "a deleted outside rule file that a read rule denies by name gets no note",
     async () => {
       const root = createIsolatedRoot("fx-acp-denied-rule-delete-");
