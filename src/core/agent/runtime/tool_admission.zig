@@ -238,11 +238,7 @@ fn writeSortedJson(arena: Allocator, out: *std.Io.Writer, value: std.json.Value)
     switch (value) {
         .object => |object| {
             const keys = try arena.dupe([]const u8, object.keys());
-            sort_utils.sort([]const u8, keys, {}, struct {
-                fn lessThan(_: void, lhs: []const u8, rhs: []const u8) bool {
-                    return std.mem.order(u8, lhs, rhs) == .lt;
-                }
-            }.lessThan);
+            sort_utils.sort([]const u8, keys, {}, sort_utils.lessThanBytes);
             try out.writeByte('{');
             for (keys, 0..) |key, index| {
                 if (index > 0) try out.writeByte(',');
