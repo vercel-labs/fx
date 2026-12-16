@@ -2806,16 +2806,6 @@ def _inspect_hot_functions(toolchain: Toolchain, paths: PipelinePaths) -> tuple[
             "hot-no-outline-inspect.json",
         )
         result = tuple(sorted(info["hot"]))
-    except PgsoError as error:
-        # Fallback hot-list inspection is best-effort when cold pre-minsize is off.
-        one_line_reason = " ".join(str(error).split())
-        emit_progress(f"warning: hot no-outline inspection failed ({paths.selector}): {one_line_reason}")
-        try:
-            remove_file(inspect_json, "hot no-outline inspection JSON", missing_ok=True)
-        except PgsoError:
-            # Cleanup failure must not abort the fallback path.
-            pass
-        return ()
     except BaseException as error:
         remove_left_file(
             inspect_json,
@@ -2823,7 +2813,12 @@ def _inspect_hot_functions(toolchain: Toolchain, paths: PipelinePaths) -> tuple[
             error,
             made=os.path.lexists(inspect_json),
         )
-        raise
+        if isinstance(error, PipelineCancelled) or not isinstance(error, PgsoError):
+            raise
+        # Fallback hot-list inspection is best-effort when cold pre-minsize is off.
+        one_line_reason = " ".join(str(error).split())
+        emit_progress(f"warning: hot no-outline inspection failed ({paths.selector}): {one_line_reason}")
+        return ()
     remove_file(inspect_json, "hot no-outline inspection JSON", missing_ok=True)
     return result
 
