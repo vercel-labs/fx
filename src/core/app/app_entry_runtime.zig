@@ -353,7 +353,7 @@ fn runInteractiveWithDeps(comptime App: type, comptime cooperative: bool, app: *
         if (comptime cooperative) {
             app.deinit();
         } else {
-            var shutdown = app.shutdownForProcessExit(null);
+            var shutdown = app.shutdownForProcessExit(.{});
             defer shutdown.deinit(alloc);
             if (app_lifecycle.claimExitLines()) writeLastWords(deps, shutdown.dropped_prompts);
             if (shutdown.failure) |err| reportShutdownFailure(deps, err);
@@ -400,7 +400,7 @@ fn runInteractiveWithDeps(comptime App: type, comptime cooperative: bool, app: *
             if (comptime cooperative) {
                 app.deinit();
             } else {
-                var shutdown = app.shutdownForProcessExit(null);
+                var shutdown = app.shutdownForProcessExit(.{});
                 defer shutdown.deinit(alloc);
                 if (shutdown.failure) |failure| {
                     reportShutdownFailure(deps, failure);
@@ -453,21 +453,25 @@ fn runInteractiveWithDeps(comptime App: type, comptime cooperative: bool, app: *
             if (folder_relaunch == null) app.clearProgramResume();
         }
     }
-    var upgrade_env = if (relaunch_request != null and @hasDecl(App, "putProgramResumeToken"))
+    var restart_env = if ((relaunch_request != null or folder_relaunch != null) and @hasDecl(App, "putProgramResumeToken"))
         relaunchEnvironWithResumeToken(App, alloc)
     else
         null;
-    defer if (upgrade_env) |*env| env.deinit();
+    defer if (restart_env) |*env| env.deinit();
+    const restart_environ: ?*const std.process.Environ.Map = if (restart_env) |*env| env else null;
     const upgrade: ?Upgrade = if (relaunch_request) |*request| .{
         .request = request,
         .control = control_handoff,
-        .environ = if (upgrade_env) |*env| env else null,
+        .environ = restart_environ,
     } else null;
     app_needs_deinit = false;
     const shutdown: app_session_runtime.ShutdownOutcome = if (comptime cooperative) blk: {
         app.deinit();
         break :blk .{};
-    } else app.shutdownForProcessExit(upgrade);
+    } else app.shutdownForProcessExit(.{
+        .upgrade = upgrade,
+        .folder = if (folder_relaunch) |*relaunch| .{ .relaunch = relaunch, .environ = restart_environ } else null,
+    });
     // The exit's last words appear once: a close signal from here on ends fx
     // at once, and its handler writes them when this did not take them first
     // (`app_lifecycle.claimExitLines`).
@@ -510,7 +514,7 @@ fn runInteractiveWithDeps(comptime App: type, comptime cooperative: bool, app: *
             var handoff = value;
             handoff.deinit(alloc);
         }
-        relaunchInSessionFolder(App, alloc, deps, relaunch);
+        relaunchInSessionFolder(alloc, deps, relaunch, restart_environ);
         return .{ .exit = 1 };
     }
     if (handoff_value) |value| {
@@ -629,23 +633,81 @@ pub const Upgrade = struct {
     /// Freeze the session ID and all exec storage before teardown can free them.
     fn prepareDeadline(self: Upgrade, arena: Allocator, id: []const u8) !app_lifecycle.DeadlineRestart {
         var args: UpgradeArgs = undefined;
-        const words = args.build(self, id);
-        const argv = try arena.allocSentinel(?[*:0]const u8, words.len, null);
-        for (words, 0..) |word, i| argv[i] = (try arena.dupeSentinel(u8, word, 0)).ptr;
-        const env = self.environ orelse &(try io_mod.cloneEnvironMap(arena));
-        const block = try env.createPosixBlock(arena, .{});
-        return .{ .argv = argv, .envp = block.slice, .keep_fd = self.keepFd(), .replace = replaceAtDeadline };
+        return .{
+            .argv = try execArgv(arena, args.build(self, id)),
+            .envp = try execEnvironment(arena, self.environ),
+            .keep_fd = self.keepFd(),
+            .replace = replaceAtDeadline,
+        };
     }
 };
 
-pub fn deadlineRestart(arena: Allocator, upgrade: ?Upgrade, session_id: ?[]const u8, save_failure: ?anyerror) app_lifecycle.RestartPlan {
-    const restart = upgrade orelse return .none;
-    if (save_failure != null or session_id == null) return .unavailable;
-    const prepared = restart.prepareDeadline(arena, session_id.?) catch |err| {
-        debug_trace.logf("upgrade", "event=deadline_relaunch_unavailable err={s}", .{@errorName(err)});
-        return .unavailable;
+/// The folder restart the picker's folder question asked for (D112). The entry point owns both until shutdown
+/// returns.
+pub const FolderRestart = struct {
+    relaunch: *const app_session_runtime.FolderRelaunch,
+    environ: ?*const std.process.Environ.Map,
+
+    /// As `relaunchInSessionFolder` starts it, in storage a cut can use once teardown freed the rest.
+    fn prepareDeadline(self: FolderRestart, arena: Allocator) !app_lifecycle.DeadlineRestart {
+        var exe_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        const exe_path = try upgrade_helpers.currentExecutablePath(&exe_buf);
+        return .{
+            .argv = try execArgv(arena, try self.relaunch.argv(arena, exe_path)),
+            .envp = try execEnvironment(arena, self.environ),
+            .keep_fd = null,
+            .folder = (try arena.dupeSentinel(u8, self.relaunch.folder(), 0)).ptr,
+            .replace = replaceAtDeadline,
+        };
+    }
+};
+
+/// The restarts the exit was asked to run, which a cut at its deadline runs in its place.
+pub const Restart = struct {
+    upgrade: ?Upgrade = null,
+    folder: ?FolderRestart = null,
+};
+
+const upgrade_deadline_failure = "fx: update installed, but relaunch failed after shutdown timed out.\n";
+
+fn execArgv(arena: Allocator, words: []const []const u8) ![:null]const ?[*:0]const u8 {
+    const argv = try arena.allocSentinel(?[*:0]const u8, words.len, null);
+    for (words, 0..) |word, i| argv[i] = (try arena.dupeSentinel(u8, word, 0)).ptr;
+    return argv;
+}
+
+/// `environ`, or the process's own when null.
+fn execEnvironment(arena: Allocator, environ: ?*const std.process.Environ.Map) ![:null]const ?[*:0]const u8 {
+    const env = environ orelse &(try io_mod.cloneEnvironMap(arena));
+    return (try env.createPosixBlock(arena, .{})).slice;
+}
+
+/// What a cut at the exit's deadline runs and writes in place of `restart`, all in `arena`; null when the exit runs
+/// no restart. An update goes ahead of a folder restart, as the exit's own end does.
+pub fn deadlineRestart(arena: Allocator, restart: Restart, session_id: ?[]const u8, save_failure: ?anyerror) ?app_lifecycle.RestartPlan {
+    if (restart.upgrade) |upgrade| {
+        const notice = if (restart.folder) |folder| folderRelaunchSkippedText(arena, folder.relaunch, error.UpdateRestartsInstead) else "";
+        return .{
+            .exec = if (save_failure != null or session_id == null) null else preparedOrNull(upgrade.prepareDeadline(arena, session_id.?)),
+            .notice = notice,
+            .failure = upgrade_deadline_failure,
+            .resume_line = true,
+        };
+    }
+    const folder = restart.folder orelse return null;
+    return .{
+        .exec = if (save_failure != null) null else preparedOrNull(folder.prepareDeadline(arena)),
+        .notice = unsentLaunchPromptNotice(arena, folder.relaunch),
+        .failure = folderRelaunchFailureText(arena, error.ShutdownTimedOut, folder.relaunch),
+        .resume_line = false,
     };
-    return .{ .ready = prepared };
+}
+
+fn preparedOrNull(prepared: anyerror!app_lifecycle.DeadlineRestart) ?app_lifecycle.DeadlineRestart {
+    return prepared catch |err| {
+        debug_trace.logf("upgrade", "event=deadline_relaunch_unavailable err={s}", .{@errorName(err)});
+        return null;
+    };
 }
 
 test "deadline restart owns its arguments and environment and requires a valid handoff" {
@@ -661,21 +723,80 @@ test "deadline restart owns its arguments and environment and requires a valid h
     var root = "/control".*;
     const upgrade: Upgrade = .{ .request = &request, .control = .{ .root_dir = &root, .read_fd = 27 }, .environ = &env };
     const alloc = arena.allocator();
-    try std.testing.expect(deadlineRestart(alloc, null, &id, null) == .none);
-    try std.testing.expect(deadlineRestart(alloc, upgrade, null, null) == .unavailable);
-    try std.testing.expect(deadlineRestart(alloc, upgrade, &id, error.InputOutput) == .unavailable);
-    const plan = deadlineRestart(alloc, upgrade, &id, null);
-    try std.testing.expect(plan == .ready);
+    try std.testing.expect(deadlineRestart(alloc, .{}, &id, null) == null);
+    try std.testing.expect(deadlineRestart(alloc, .{ .upgrade = upgrade }, null, null).?.exec == null);
+    try std.testing.expect(deadlineRestart(alloc, .{ .upgrade = upgrade }, &id, error.InputOutput).?.exec == null);
+    const plan = deadlineRestart(alloc, .{ .upgrade = upgrade }, &id, null) orelse return error.TestExpectedPlan;
+    const exec = plan.exec orelse return error.TestExpectedExec;
     @memset(&id, 'x');
     @memset(&root, 'x');
     @memset(&request.executable_path_buf, 'x');
     @memset(&request.previous_revision_buf, 'x');
     env.clearRetainingCapacity();
     const expected = [_][]const u8{ "/bin/fx", "--control-dir", "/control", "--control-key-fd", "27", "resume", "before", "--upgrade-relaunch", "abc" };
-    try std.testing.expectEqual(expected.len, plan.ready.argv.len);
-    for (expected, plan.ready.argv) |arg, actual| try std.testing.expectEqualStrings(arg, std.mem.span(actual.?));
-    try std.testing.expectEqual(@as(?i32, 27), plan.ready.keep_fd);
-    try std.testing.expectEqualStrings("HOME=/example", std.mem.span(plan.ready.envp[0].?));
+    try std.testing.expectEqual(expected.len, exec.argv.len);
+    for (expected, exec.argv) |arg, actual| try std.testing.expectEqualStrings(arg, std.mem.span(actual.?));
+    try std.testing.expectEqual(@as(?i32, 27), exec.keep_fd);
+    try std.testing.expectEqual(@as(?[*:0]const u8, null), exec.folder);
+    try std.testing.expectEqualStrings("HOME=/example", std.mem.span(exec.envp[0].?));
+    try std.testing.expectEqualStrings("", plan.notice);
+    try std.testing.expectEqualStrings(upgrade_deadline_failure, plan.failure);
+    try std.testing.expect(plan.resume_line);
+}
+
+test "a cut at the deadline runs the folder restart in its folder, says what it does not send, and how to resume its session when it does not start (R3.8, D112)" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var env = std.process.Environ.Map.init(std.testing.allocator);
+    defer env.deinit();
+    try env.put("HOME", "/example");
+    inline for (.{ FolderRestartPrompt.prints, FolderRestartPrompt.sends }) |kind| {
+        var relaunch = try testFolderRelaunch("LAUNCH_PROMPT", kind);
+        defer relaunch.deinit(std.testing.allocator);
+        relaunch.args = try app_session_runtime.FolderRelaunch.restartArgs(std.testing.allocator, &.{"--ask"}, null);
+        const folder: FolderRestart = .{ .relaunch = &relaunch, .environ = &env };
+        const plan = deadlineRestart(alloc, .{ .folder = folder }, null, null) orelse return error.TestExpectedPlan;
+        const exec = plan.exec orelse return error.TestExpectedExec;
+        // The restart's words and storage outlive the restart the exit frees.
+        const after_exe = switch (kind) {
+            .sends => &[_][]const u8{ "--ask", "--resume", "folder-session", "--", "LAUNCH_PROMPT" },
+            .prints => &[_][]const u8{ "--ask", "--resume", "folder-session" },
+        };
+        try std.testing.expectEqual(after_exe.len + 1, exec.argv.len);
+        for (after_exe, exec.argv[1..]) |arg, actual| try std.testing.expectEqualStrings(arg, std.mem.span(actual.?));
+        try std.testing.expectEqualStrings("/no/such/folder/fx-test", std.mem.span(exec.folder.?));
+        try std.testing.expectEqual(@as(?i32, null), exec.keep_fd);
+        try std.testing.expectEqualStrings("HOME=/example", std.mem.span(exec.envp[0].?));
+        const skipped = comptime folderRestartSkippedText(kind, "shutdown timed out");
+        const unsent = "fx: the first prompt of the launch was for another session, so it was not sent:\nLAUNCH_PROMPT\n";
+        try std.testing.expectEqualStrings(if (kind == .prints) unsent else "", plan.notice);
+        try std.testing.expectEqualStrings(skipped[if (kind == .prints) unsent.len else 0..], plan.failure);
+        try std.testing.expect(!plan.resume_line);
+        // A failed save leaves no restart to run, and says the same.
+        const unsaved = deadlineRestart(alloc, .{ .folder = folder }, null, error.InputOutput) orelse return error.TestExpectedPlan;
+        try std.testing.expect(unsaved.exec == null);
+        try std.testing.expectEqualStrings(plan.failure, unsaved.failure);
+    }
+}
+
+test "an update that a cut at the deadline runs says first what became of the folder restart it goes ahead of (R3.8, D112)" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var request: auto_upgrade.RelaunchRequest = .{ .executable_path_len = 7 };
+    @memcpy(request.executable_path_buf[0..7], "/bin/fx");
+    const upgrade: Upgrade = .{ .request = &request, .control = null, .environ = null };
+    inline for (.{ FolderRestartPrompt.prints, FolderRestartPrompt.sends }) |kind| {
+        var relaunch = try testFolderRelaunch("LAUNCH_PROMPT", kind);
+        defer relaunch.deinit(std.testing.allocator);
+        const restart: Restart = .{ .upgrade = upgrade, .folder = .{ .relaunch = &relaunch, .environ = null } };
+        const plan = deadlineRestart(arena.allocator(), restart, "session-123", null) orelse return error.TestExpectedPlan;
+        try std.testing.expect(plan.exec != null);
+        try std.testing.expectEqual(@as(?[*:0]const u8, null), plan.exec.?.folder);
+        try std.testing.expectEqualStrings(comptime folderRestartSkippedText(kind, "update restarts instead"), plan.notice);
+        try std.testing.expectEqualStrings(upgrade_deadline_failure, plan.failure);
+        try std.testing.expect(plan.resume_line);
+    }
 }
 
 const Replacement = union(enum) {
@@ -699,6 +820,13 @@ fn replaceProcessDefault(replacement: Replacement, keep_fd: ?i32) std.process.Re
         .standard => |launch| return std.process.replace(launch.io, launch.options),
         .prepared => |launch| {
             // The main thread may be blocked in I/O. Use only the prebuilt vectors here.
+            if (launch.folder) |folder| {
+                const chdir_rc = std.c.chdir(folder);
+                if (chdir_rc != 0) {
+                    debug_trace.logf("upgrade", "event=deadline_chdir_failed errno={s}", .{@tagName(std.posix.errno(chdir_rc))});
+                    return error.SystemResources;
+                }
+            }
             const rc = std.c.execve(launch.argv[0].?, launch.argv.ptr, launch.envp.ptr);
             debug_trace.logf("upgrade", "event=deadline_exec_failed errno={s}", .{@tagName(std.posix.errno(rc))});
             return error.SystemResources;
@@ -728,9 +856,11 @@ test "a relaunch keeps only the key pipe's read end across the exec" {
 /// folder, which the picker's folder question chose (D112). The launch then
 /// reads that folder's settings, instructions, skills, hooks, and MCP
 /// servers, as any launch there does, but keeps this launch's flags and the
-/// permission mode in use (`FolderRelaunch.restartArgs`). Returns only when
-/// the start failed, after it says how to resume by hand.
-fn relaunchInSessionFolder(comptime App: type, alloc: Allocator, deps: RunDeps, relaunch: *const app_session_runtime.FolderRelaunch) void {
+/// permission mode in use (`FolderRelaunch.restartArgs`), with `environ`, or
+/// the process's own when null. Returns only when the start failed, after it
+/// says how to resume by hand. A cut at the exit's deadline starts it the same
+/// way (`FolderRestart.prepareDeadline`).
+fn relaunchInSessionFolder(alloc: Allocator, deps: RunDeps, relaunch: *const app_session_runtime.FolderRelaunch, environ: ?*const std.process.Environ.Map) void {
     // First, so every way the restart can fail prints it too (R3.8).
     writeUnsentLaunchPrompt(alloc, deps, relaunch);
     const zio = io_mod.getIo();
@@ -744,15 +874,7 @@ fn relaunchInSessionFolder(comptime App: type, alloc: Allocator, deps: RunDeps, 
     std.process.setCurrentPath(zio, relaunch.folder()) catch |err| return writeFolderRelaunchFailure(deps, err, relaunch);
     const argv = relaunch.argv(alloc, exe_path) catch |err| return writeFolderRelaunchFailure(deps, err, relaunch);
     defer alloc.free(argv);
-    var relaunch_environ: ?std.process.Environ.Map = if (comptime @hasDecl(App, "putProgramResumeToken"))
-        relaunchEnvironWithResumeToken(App, alloc)
-    else
-        null;
-    defer if (relaunch_environ) |*environ| environ.deinit();
-    const err = deps.replace_process(deps.replace_ctx, zio, .{
-        .argv = argv,
-        .environ_map = if (relaunch_environ) |*environ| environ else null,
-    }, null);
+    const err = deps.replace_process(deps.replace_ctx, zio, .{ .argv = argv, .environ_map = environ }, null);
     writeFolderRelaunchFailure(deps, err, relaunch);
 }
 
@@ -763,14 +885,25 @@ fn relaunchInSessionFolder(comptime App: type, alloc: Allocator, deps: RunDeps, 
 fn writeUnsentLaunchPrompt(alloc: Allocator, deps: RunDeps, relaunch: *const app_session_runtime.FolderRelaunch) void {
     const prompt = relaunch.unsent_prompt orelse return;
     debug_trace.logf("input", "event=launch_prompt_unsent_on_restart named_session={} prompt_bytes={d}", .{ relaunch.unsent_named_session, prompt.len });
-    const reason = relaunch.unsentReason();
-    const message = alloc.print("fx: {s}:\n{f}\n", .{ reason, text_utils.terminalSafe(prompt) }) catch {
+    const message = unsentLaunchPromptText(alloc, relaunch, prompt) catch {
         writeStderr(deps, "fx: ");
-        writeStderr(deps, reason);
+        writeStderr(deps, relaunch.unsentReason());
         return writeStderr(deps, ".\n");
     };
     defer alloc.free(message);
     writeStderr(deps, message);
+}
+
+/// `prompt`, the launch prompt the folder restart does not send, as stderr shows it. The caller owns the text.
+fn unsentLaunchPromptText(alloc: Allocator, relaunch: *const app_session_runtime.FolderRelaunch, prompt: []const u8) Allocator.Error![]u8 {
+    return alloc.print("fx: {s}:\n{f}\n", .{ relaunch.unsentReason(), text_utils.terminalSafe(prompt) });
+}
+
+/// As `writeUnsentLaunchPrompt` says it, in `arena`, for a cut at the exit's deadline to write: "" when the restart
+/// sends its launch prompt or has none.
+fn unsentLaunchPromptNotice(arena: Allocator, relaunch: *const app_session_runtime.FolderRelaunch) []const u8 {
+    const prompt = relaunch.unsent_prompt orelse return "";
+    return unsentLaunchPromptText(arena, relaunch, prompt) catch unsent_launch_prompt_fallback;
 }
 
 /// The exit does not run the folder restart the question asked for (D112),
@@ -782,12 +915,28 @@ fn writeFolderRelaunchSkipped(alloc: Allocator, deps: RunDeps, relaunch: *const 
     writeFolderRelaunchFailure(deps, reason, relaunch);
 }
 
+/// As `writeFolderRelaunchSkipped` says it, in `arena`, for a cut at the exit's deadline to write.
+fn folderRelaunchSkippedText(arena: Allocator, relaunch: *const app_session_runtime.FolderRelaunch, reason: anyerror) []const u8 {
+    const unsent = unsentLaunchPromptNotice(arena, relaunch);
+    const failure = folderRelaunchFailureText(arena, reason, relaunch);
+    return std.mem.concat(arena, u8, &.{ unsent, failure }) catch failure;
+}
+
+/// Said in place of an unsent launch prompt that fx had no memory left to quote.
+const unsent_launch_prompt_fallback = "fx: the launch's first prompt was not sent.\n";
+
 fn writeFolderRelaunchFailure(deps: RunDeps, err: anyerror, relaunch: *const app_session_runtime.FolderRelaunch) void {
     debug_trace.logf("session", "event=folder_relaunch_failed err={s}", .{@errorName(err)});
     var buffer: [std.Io.Dir.max_path_bytes + 512]u8 = undefined;
+    var fixed: std.heap.FixedBufferAllocator = .init(&buffer);
+    writeStderr(deps, folderRelaunchFailureText(fixed.allocator(), err, relaunch));
+}
+
+/// How the folder restart failed for `err`, and how to resume its session from its folder. The text is in `alloc`,
+/// or static when that fails.
+fn folderRelaunchFailureText(alloc: Allocator, err: anyerror, relaunch: *const app_session_runtime.FolderRelaunch) []const u8 {
     var words: [128]u8 = undefined;
-    const message = std.mem.print(
-        &buffer,
+    return alloc.print(
         "fx: couldn't start again in {f}: {s}\nResume the session from that folder with:\nfx --resume {s}\n{s}",
         .{
             text_utils.terminalSafe(relaunch.folder()),
@@ -796,7 +945,6 @@ fn writeFolderRelaunchFailure(deps: RunDeps, err: anyerror, relaunch: *const app
             if (relaunch.launch_prompt != null) "The launch's first prompt was not sent.\n" else "",
         },
     ) catch "fx: couldn't start again in the session's folder; run `fx --resume` there.\n";
-    writeStderr(deps, message);
 }
 
 fn writeUpgradeRelaunchFailure(
@@ -1394,7 +1542,7 @@ const TestApp = struct {
         self.* = undefined;
     }
 
-    fn shutdownForProcessExit(self: *TestApp, _: ?Upgrade) app_session_runtime.ShutdownOutcome {
+    fn shutdownForProcessExit(self: *TestApp, _: Restart) app_session_runtime.ShutdownOutcome {
         const handoff: ?app_session_runtime.ResumeHandoff = if (active_capture.?.resume_handoff_id) |id| blk: {
             const session_id = std.testing.allocator.dupe(u8, id) catch {
                 self.deinit();
@@ -1927,7 +2075,7 @@ test "a folder restart that fails before it starts still prints the launch promp
     relaunch.unsent_prompt = try alloc.dupe(u8, "UNSENT_PROMPT");
     relaunch.unsent_named_session = false;
 
-    relaunchInSessionFolder(TestApp, alloc, capture.deps(), &relaunch);
+    relaunchInSessionFolder(alloc, capture.deps(), &relaunch, null);
 
     const written = capture.stderr.written();
     try std.testing.expect(std.mem.find(u8, written, "fx: the launch named no session, so its first prompt was not sent:\nUNSENT_PROMPT\n") != null);

@@ -48,7 +48,7 @@ import { dirname, join } from "node:path";
 import { parseValue } from "../graph.mjs";
 import { processRuns } from "../../../e2e/tmux-helpers";
 import { TLA_ROOT, runTlc, writeJson } from "../lib/tlc";
-import { artifacts, binary, shellQuote, targetHelpers, targetModule } from "../lib/context";
+import { artifacts, binary, shellQuote, targetHelpers, targetModule, testEnvironment } from "../lib/context";
 
 const TIMEOUT = 30_000;
 const CLOSE_RECORDED_MARK = "fx-close-recorded";
@@ -607,6 +607,80 @@ test.skipIf(!isTmux())("an idle upgrade cut before the first turn reaches a TuiR
     upgrade.stop();
   }
 }, 120_000);
+
+// The folder restart (D112) commits its relaunch as an update does. Its exec
+// fails when no fx is left at the path this one started from.
+for (const res of ["ok", "failed"] as const) {
+  test.skipIf(!isTmux())(`a folder restart cut at the deadline reaches a TuiRelaunch end: ${res}`, async () => {
+    const dir = join(artifacts, `folder-relaunch-${res}`);
+    const cfg = "relaunch-design-a.cfg";
+    const checked = await runTlc(dir, "TuiRelaunch", cfg, ["TuiRelaunch.tla", cfg], join(TLA_ROOT, "tui_close"), ["-dump", "dot,actionlabels", "graph"]);
+    expect(checked.exitCode).toBe(0);
+    const graph = await loadGraph(dir);
+    const ends = [...graph.states.values()].filter(s => s.ended && s.req === "committed" && s.ender === "cut");
+
+    const helpers = await targetHelpers();
+    const home = join(dir, "home");
+    const first = join(dir, "first");
+    const other = join(dir, "other");
+    for (const folder of [home, first, other]) mkdirSync(folder);
+    const exe = join(dir, "fx");
+    copyFileSync(binary, exe);
+    const held = join(dir, "held");
+    const release = join(dir, "release");
+    const trace = join(dir, "trace");
+    const gateway = helpers.startDynamicFakeGateway(() => helpers.fakeGatewayFinalText("SAVED_REPLY"));
+    const fxEnv = {
+      HOME: home, FX_SOUND: "0", FX_AUTO_UPGRADE: "0", FX_PERMISSION_MODE: "full-access",
+      AI_GATEWAY_API_KEY: "fake-tui-relaunch-key", FX_MODEL: helpers.FAKE_GATEWAY_MODEL,
+      FX_GATEWAY_BASE_URL: gateway.baseUrl, FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+    };
+    let session;
+    try {
+      // Async: the fake gateway answers on this process's event loop.
+      const ask = Bun.spawn([exe, "ask", "--json", "FOLDER_START"], { cwd: first, env: testEnvironment(fxEnv), stdin: "ignore", stdout: "pipe", stderr: "pipe" });
+      const saved = await new Response(ask.stdout).text();
+      expect(await ask.exited).toBe(0);
+      const id: string = JSON.parse(saved).session_id;
+      session = await helpers.TmuxSession.create({
+        cmd: `${shellQuote(exe)} --resume ${id}`, cwd: other, remainOnExit: true, width: 400, height: 30,
+        env: {
+          ...fxEnv,
+          FX_TEST_SHUTDOWN_RELEASE_HELD: held, FX_TEST_SHUTDOWN_RELEASE_RELEASE: release,
+          FX_TRACE_LOG: trace, FX_TRACE_SCOPES: "app,shutdown,upgrade",
+        },
+      });
+      const pane = session;
+      await pane.waitForText("Restart fx there?", TIMEOUT);
+      if (res === "failed") rmSync(exe);
+      await pane.sendKeys("Enter");
+      await waitForFile(held);
+      // The restarted fx shows the session it resumed, or the failed one ends.
+      if (res === "ok") await pane.waitForPane((text: string) => !text.includes("Restart fx there?") && text.includes("SAVED_REPLY"), TIMEOUT);
+      else expect(await waitForCondition(() => pane.paneStatus().dead, TIMEOUT)).toBe(true);
+      const traced = readFileSync(trace, "utf8");
+      expect(traced).toContain("exit_cut reason=deadline");
+      const execs = traced.split("event=relaunch_after_deadline").length - 1;
+      const scrollback = await pane.captureFullScrollback();
+      const lines = scrollback.split("Resume the session from that folder with:").length - 1 + scrollback.split("Resume this session with:").length - 1;
+      const reached = pane.paneStatus().dead ? "failed" : "ok";
+      expect(reached).toBe(res);
+      expect(ends.some(s => s.execs === execs && s.lines === lines && s.res === reached)).toBe(true);
+      if (res === "failed") {
+        expect(pane.paneStatus().status).toBe(1);
+        return;
+      }
+      writeFileSync(release, "go");
+      await pane.sendText("/exit");
+      expect(await waitForCondition(() => pane.paneStatus().dead, TIMEOUT)).toBe(true);
+      expect(pane.paneStatus().status).toBe(0);
+    } finally {
+      writeFileSync(release, "go");
+      await session?.kill();
+      gateway.stop();
+    }
+  }, 120_000);
+}
 
 function isTmux(): boolean {
   try {

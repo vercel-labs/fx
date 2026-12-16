@@ -273,13 +273,26 @@ pub const DeadlineRestart = struct {
     argv: [:null]const ?[*:0]const u8,
     envp: [:null]const ?[*:0]const u8,
     keep_fd: ?i32,
+    /// The folder the new fx starts in, or null for this one's.
+    folder: ?[*:0]const u8 = null,
     replace: *const fn (*const DeadlineRestart) void,
 };
 
-pub const RestartPlan = union(enum) { none, unavailable, ready: DeadlineRestart };
+/// The restart the exit was asked for, with all it writes, for a cut at the deadline to run in its place.
+pub const RestartPlan = struct {
+    /// Null when the restart cannot start, such as when no session can be named to resume.
+    exec: ?DeadlineRestart,
+    /// Written to stderr before the exec, also when it does not start: what the restart does not carry, such as a
+    /// launch prompt it does not send (R3.8).
+    notice: []const u8 = "",
+    /// Written to stderr when the restart does not start.
+    failure: []const u8,
+    /// Whether the exit's resume line follows `failure`. A folder restart's failure names its own session.
+    resume_line: bool,
+};
 
 // Published with the exit finish in closer.beginExit. Only the deadline winner reads it.
-var deadline_restart: RestartPlan = .none;
+var deadline_restart: ?RestartPlan = null;
 var exit_save_failed: std.atomic.Value(bool) = .init(false);
 
 pub fn noteExitSaveFailure() void {
@@ -296,7 +309,7 @@ const ExitLastWords = struct {
     /// The resume line the exit's close prints, in fx's own theme, or null
     /// when it prints none.
     resume_line: ?[]const u8,
-    restart: RestartPlan = .none,
+    restart: ?RestartPlan = null,
 };
 
 /// Begins the app's own exit (`closer.beginExit`): from here one deadline
@@ -589,7 +602,7 @@ fn resetExitLinesForTest() void {
     if (comptime !builtin.is_test) @compileError("resetExitLinesForTest is test-only");
     exit_began.store(false, .seq_cst);
     exit_lines_taken = false;
-    deadline_restart = .none;
+    deadline_restart = null;
     exit_save_failed.store(false, .seq_cst);
     stopping_line_shown = false;
     stopping_line_lens = @splat(0);
@@ -721,7 +734,8 @@ fn exitCutFinish(cause: closer.ExitCut) u8 {
         // The signal's own handler then leaves the terminal as it is.
         terminal_given_back.store(true, .release);
     }
-    if (cause == .signal or deadline_restart == .none) {
+    const plan = if (cause == .signal) null else if (deadline_restart) |*restart| restart else null;
+    if (plan == null) {
         writeExitLines();
         debug_trace.logf("shutdown", "exit_ready cause=cut", .{});
         return 0;
@@ -729,17 +743,30 @@ fn exitCutFinish(cause: closer.ExitCut) u8 {
     // Erase the stopping line and restore the signal mask before exec.
     if (!claimExitLines()) return 1;
     writeExitNotices();
-    if (deadline_restart == .ready and !exit_save_failed.load(.acquire)) {
-        const restart = &deadline_restart.ready;
+    if (plan.?.notice.len > 0) {
+        debug_trace.logf("upgrade", "event=deadline_restart_notice bytes={d}", .{plan.?.notice.len});
+        writeStderrAll(plan.?.notice);
+    }
+    if (plan.?.exec != null and !exit_save_failed.load(.acquire)) {
+        const restart = &plan.?.exec.?;
         debug_trace.logf("upgrade", "event=relaunch_after_deadline", .{});
         restart.replace(restart);
     } else {
         debug_trace.logf("upgrade", "event=relaunch_skipped reason=handoff_unavailable", .{});
     }
-    const message = "fx: update installed, but relaunch failed after shutdown timed out.\n";
-    _ = std.c.write(std.posix.STDERR_FILENO, message.ptr, message.len);
-    writeExitResumeLine();
+    writeStderrAll(plan.?.failure);
+    if (plan.?.resume_line) writeExitResumeLine();
     return 1;
+}
+
+/// Async-signal-safe: `write(2)` until all of `text` is out or a write fails, when nothing is left to tell.
+fn writeStderrAll(text: []const u8) void {
+    var rest = text;
+    while (rest.len > 0) {
+        const written = std.c.write(std.posix.STDERR_FILENO, rest.ptr, rest.len);
+        if (written <= 0) return;
+        rest = rest[@intCast(written)..];
+    }
 }
 
 /// Gives SIGTERM and SIGHUP back once the exit took its end. SIGINT keeps its
@@ -3259,7 +3286,11 @@ const CutFinishForTest = struct {
         replaced.store(true, .seq_cst);
     }
 
-    const restart: RestartPlan = .{ .ready = .{ .argv = &.{}, .envp = &.{}, .keep_fd = null, .replace = replace } };
+    const restart: RestartPlan = .{
+        .exec = .{ .argv = &.{}, .envp = &.{}, .keep_fd = null, .replace = replace },
+        .failure = "fx: update installed, but relaunch failed after shutdown timed out.\n",
+        .resume_line = true,
+    };
 
     fn finish(sig: std.posix.SIG) callconv(.c) void {
         signal.store(@intCast(@backingInt(sig)), .seq_cst);
@@ -3331,6 +3362,75 @@ test "a failed save during shutdown prevents an upgrade at the deadline" {
     noteExitSaveFailure();
     try std.testing.expectEqual(@as(u8, 1), exitCutFinish(.deadline));
     try std.testing.expect(!CutFinishForTest.replaced.load(.seq_cst));
+}
+
+/// Reads what was written to the pipe `fd` until its last writer closed it.
+fn readPipeForTest(fd: std.c.fd_t, buffer: []u8) []const u8 {
+    var len: usize = 0;
+    while (len < buffer.len) {
+        const read = std.c.read(fd, buffer[len..].ptr, buffer.len - len);
+        if (read <= 0) break;
+        len += @intCast(read);
+    }
+    return buffer[0..len];
+}
+
+/// Points `target` (stdout or stderr) at a new pipe until `restore`.
+const PipedFdForTest = struct {
+    target: std.c.fd_t,
+    saved: std.c.fd_t,
+    read_end: std.c.fd_t,
+
+    fn init(target: std.c.fd_t) !PipedFdForTest {
+        const pipe = try std.Io.Threaded.pipe2(.{ .CLOEXEC = true });
+        const saved = std.c.dup(target);
+        try std.testing.expect(saved >= 0);
+        try std.testing.expect(std.c.dup2(pipe[1], target) >= 0);
+        _ = std.c.close(pipe[1]);
+        return .{ .target = target, .saved = saved, .read_end = pipe[0] };
+    }
+
+    /// Gives `target` back, so the pipe's last writer is gone, then reads it.
+    fn restore(self: *PipedFdForTest, buffer: []u8) []const u8 {
+        _ = std.c.dup2(self.saved, self.target);
+        _ = std.c.close(self.saved);
+        defer _ = std.c.close(self.read_end);
+        return readPipeForTest(self.read_end, buffer);
+    }
+};
+
+const RestartWordsForTest = struct {
+    /// Marks in stderr where the exec ran, between the notice and the failure.
+    fn replace(_: *const DeadlineRestart) void {
+        writeStderrAll("EXEC\n");
+    }
+};
+
+test "a deadline cut writes the restart's notice before its exec, then its failure, with the exit's resume line only when the plan asks" {
+    for ([_]bool{ false, true }) |resume_line| {
+        resetExitLinesForTest();
+        defer resetExitLinesForTest();
+        terminal_given_back.store(true, .seq_cst);
+        defer terminal_given_back.store(false, .seq_cst);
+        keepExitResumeLine("Resume this session with:\nfx --resume session-123\n");
+        deadline_restart = .{
+            .exec = .{ .argv = &.{}, .envp = &.{}, .keep_fd = null, .replace = RestartWordsForTest.replace },
+            .notice = "NOTICE\n",
+            .failure = "FAILURE\n",
+            .resume_line = resume_line,
+        };
+        exit_began.store(true, .release);
+        var stdout = try PipedFdForTest.init(std.posix.STDOUT_FILENO);
+        var stderr = try PipedFdForTest.init(std.posix.STDERR_FILENO);
+        const status = exitCutFinish(.deadline);
+        var err_buffer: [256]u8 = undefined;
+        const err_text = stderr.restore(&err_buffer);
+        var out_buffer: [256]u8 = undefined;
+        const out_text = stdout.restore(&out_buffer);
+        try std.testing.expectEqual(@as(u8, 1), status);
+        try std.testing.expectEqualStrings("NOTICE\nEXEC\nFAILURE\n", err_text);
+        try std.testing.expectEqualStrings(if (resume_line) "Resume this session with:\nfx --resume session-123\n" else "", out_text);
+    }
 }
 
 test "owed notices are the ones no frame painted, and the exit counts the ones that did not fit" {

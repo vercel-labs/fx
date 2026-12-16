@@ -5436,12 +5436,14 @@ pub fn Runtime(comptime App: type) type {
 
         /// Saves and closes `agent`'s session. When it is the instance that
         /// holds the resume request (`resumeIntentHolder`), keeps the resume
-        /// command it makes for the exit to print.
+        /// command it makes for the exit to print, and its save failure, which
+        /// the teardown that follows forgets.
         fn finalizeInstancePersistence(app: *App, agent: *agents.Agent) void {
             const Session = app_session_runtime.Runtime(App);
             if (comptime @hasField(App, "instances")) {
                 if (agent.role == .instance and resumeIntentHolder(app) == agent) {
                     const handoff = Session.finalizePersistenceWithResumeHandoff(app, agent);
+                    if (app.instances.exit_failure == null) app.instances.exit_failure = agent.session_persistence.shutdown_failure;
                     if (app.instances.exit_handoff == null) {
                         app.instances.exit_handoff = handoff;
                     } else if (handoff) |value| {

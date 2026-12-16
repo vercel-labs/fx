@@ -2,7 +2,7 @@
 %% Omits repeated signals and the planted faults other than the lost relaunch.
 stateDiagram-v2
     [*] --> Running
-    Running --> Requested: update ready at idle or Ctrl+G
+    Running --> Requested: update ready at idle, Ctrl+G, or folder restart
     Requested --> Running: cancel before shutdown
     Running --> Quit: ordinary exit
     Requested --> Closing: keep the restart arguments

@@ -1,9 +1,14 @@
 ------------------------------ MODULE TuiRelaunch ------------------------------
 (***************************************************************************)
-(* How an upgrade relaunch ends the TUI when the exit's deadline cuts it.  *)
+(* How a relaunch ends the TUI when the exit's deadline cuts it.           *)
 (*                                                                         *)
-(* An automatic upgrade or Ctrl+G commits a relaunch before the terminal   *)
-(* is torn down (`req` = "committed"). The exit that then ends fx saves    *)
+(* An automatic upgrade, Ctrl+G, or the picker's folder restart (D112)     *)
+(* commits a relaunch before the terminal is torn down (`req` =            *)
+(* "committed"). The kind changes no step: each is prepared before the     *)
+(* exit begins (`app_entry_runtime.deadlineRestart`), and the cut runs     *)
+(* whichever was committed; an upgrade goes ahead of a folder restart, and *)
+(* that folder restart's words go out before the exec, as main's end      *)
+(* writes them. The exit that then ends fx saves                           *)
 (* and stops, restores the tty and screen, and execs the new fx once. Each *)
 (* end is one of three: main's own end (`exit` reaches "claimed"), the     *)
 (* closer's cut at the deadline ("cut": its watchdog, or main's cutExit),  *)
@@ -14,9 +19,10 @@
 (* Today's code (`Design` = "current") ends a cut with _exit(0) and never  *)
 (* execs, so a committed relaunch is lost. Design "a" execs once at the    *)
 (* cut, after its save and tty restore, as main's end does. A failed exec  *)
-(* prints its error and one resume line. A replaced fx prints no resume    *)
-(* line, as main's relaunch does today. A close signal ends fx without an  *)
-(* exec in every design.                                                   *)
+(* prints its error and one resume line: an upgrade's names the session it *)
+(* would resume, a folder restart's the session it opens. A replaced fx    *)
+(* prints no resume line, as main's relaunch does today. A close signal    *)
+(* ends fx without an exec in every design.                                *)
 (*                                                                         *)
 (* Rules, each an invariant:                                               *)
 (* - ExecOnce: at most one exec attempt.                                   *)
@@ -121,7 +127,7 @@ Attempt(r) ==
     /\ errors' = IF r = "failed" THEN errors + 1 ELSE errors
     /\ lines' = IF r = "failed" THEN lines + FailLines ELSE lines
 
-\* Ctrl+G or an automatic upgrade commits a relaunch; a second Ctrl+G cancels it.
+\* Ctrl+G, an automatic upgrade, or the folder restart commits a relaunch; a second Ctrl+G cancels an update's.
 \* Both come before the exit, since the input loop stops at it.
 Commit ==
     /\ exit = "idle" /\ req = "none"

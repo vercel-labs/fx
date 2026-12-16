@@ -2205,6 +2205,80 @@ test.skipIf(!tmuxAvailable())(
   TIMEOUT * 3,
 );
 
+// The shutdown hold keeps the exit past its deadline, so the closer cuts it
+// (`tests/tla/tui_close/TuiRelaunch.tla` RelaunchOnce, FailureReported).
+for (const mode of ["restarts", "missing executable"] as const) {
+  test.skipIf(!tmuxAvailable())(
+    `a folder restart that the shutdown deadline cuts still runs, with its launch prompt: ${mode} (D112)`,
+    async () => {
+      const fixture = await setupTwoFolders();
+      const held = join(fixture.root, "held");
+      const release = join(fixture.root, "release");
+      const trace = join(fixture.root, "trace");
+      const exe = join(fixture.root, "bin", "fx");
+      let active: TmuxSession | null = null;
+      let passed = false;
+      try {
+        mkdirSync(join(fixture.root, "bin"));
+        copyFileSync(FX_BIN, exe);
+        chmodSync(exe, 0o755);
+        active = await TmuxSession.create({
+          cmd: `${shellQuote(exe)} --resume ${fixture.id} FOLDER_PWD`,
+          cwd: fixture.other,
+          env: {
+            ...fixture.env,
+            FX_TEST_SHUTDOWN_RELEASE_HELD: held,
+            FX_TEST_SHUTDOWN_RELEASE_RELEASE: release,
+            FX_TRACE_LOG: trace,
+            FX_TRACE_SCOPES: "app,shutdown,session,upgrade",
+          },
+          stderrPath: fixture.stderrPath,
+          width: folderQuestionPaneWidth(fixture.first),
+          height: 30,
+          remainOnExit: true,
+        });
+        await active.waitForPane((pane) => stripAnsi(pane).includes(folderQuestion(fixture.first)), TIMEOUT);
+        // The running fx keeps its file open; the restart finds none at its path.
+        if (mode === "missing executable") rmSync(exe);
+        await active.sendKeys("Enter");
+        await waitForPath(held, TIMEOUT, 25);
+        const pane = active;
+        if (mode === "missing executable") {
+          await pane.waitForPane(() => pane.recordedExitStatus() !== null, TIMEOUT);
+          expect(readFileSync(trace, "utf8")).toContain("event=exit_cut reason=deadline");
+          expect(pane.recordedExitStatus()).toBe(1);
+          expect(readFileSync(fixture.stderrPath, "utf8")).toBe(
+            `fx: couldn't start again in ${fixture.first}: shutdown timed out\nResume the session from that folder with:\nfx --resume ${fixture.id}\n` +
+              "The launch's first prompt was not sent.\n",
+          );
+          expect(await pane.captureFullScrollback()).not.toContain("Resume this session with:");
+          passed = true;
+          return;
+        }
+        // The restarted fx sends the launch prompt in the session's folder.
+        await pane.waitForPane((text) => stripAnsi(text).includes("PWD_DONE") && hasEmptyComposer(stripAnsi(text)), TIMEOUT);
+        expect(readFileSync(trace, "utf8")).toContain("event=exit_cut reason=deadline");
+        expect(pwdFolder(fixture)).toBe(fixture.first);
+        expect(readFileSync(fixture.stderrPath, "utf8")).toBe("");
+        expect(await pane.captureFullScrollback()).not.toContain("Resume this session with:");
+        writeFileSync(release, "");
+        await pane.sendText("/quit");
+        await pane.waitForPane(() => pane.recordedExitStatus() !== null, TIMEOUT);
+        expect(pane.recordedExitStatus()).toBe(0);
+        expect(await sessionFolders(fixture)).toContainEqual([fixture.id, fixture.first]);
+        passed = true;
+      } finally {
+        writeFileSync(release, "");
+        if (active) await active.kill();
+        fixture.gateway.stop();
+        if (passed) rmSync(fixture.root, { recursive: true, force: true });
+        else console.error(`retained resume-folder artifacts at ${fixture.root}`);
+      }
+    },
+    TIMEOUT * 3,
+  );
+}
+
 test.skipIf(!tmuxAvailable())(
   "closing an instance whose abandoned open still finalizes hands the open off, and fx exits cleanly once it ends",
   async () => {
