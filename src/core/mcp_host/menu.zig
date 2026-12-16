@@ -231,7 +231,30 @@ pub const Layout = struct {
     /// Content lines shown; when everything doesn't fit, a row goes to the
     /// count of what's below.
     pub fn shown(l: Layout) usize {
-        return if (l.lines() <= l.window) l.lines() else @max(l.window -| 1, 1);
+        return l.shownIn(l.window);
+    }
+
+    /// Content lines a screen `window` lines tall shows. One that scrolls
+    /// keeps a row for the count of what's below, but never for a line the
+    /// selection needs.
+    pub fn shownIn(l: Layout, window: usize) usize {
+        return if (l.lines() <= window) l.lines() else @max(window -| 1, 1);
+    }
+
+    /// The first line a screen `window` lines tall shows after it showed
+    /// `top` first: the place of `s` stays in view, and the first choice
+    /// brings the facts back where they fit above it. The menu's moves and
+    /// the panel's draw both read it, so they never disagree.
+    pub fn scrollTop(l: Layout, top: usize, s: Selection, window: usize) usize {
+        if (l.lines() <= window) return 0;
+        const shown_lines = l.shownIn(window);
+        const place = l.position(s);
+        const at = l.line(place);
+        if (place == 0 and at < shown_lines) return 0;
+        var first = top;
+        if (at < first) first = at;
+        if (at >= first + shown_lines) first = at + 1 - shown_lines;
+        return @min(first, l.lines() - shown_lines);
     }
 };
 
@@ -521,16 +544,7 @@ pub fn press(s: *State, view: View, key: Key) Effect {
 }
 
 fn keepVisible(s: *State, l: Layout) void {
-    const position = l.position(s.selection);
-    if (l.lines() <= l.window or position == 0) {
-        s.top = 0;
-        return;
-    }
-    const at = l.line(position);
-    const shown = l.shown();
-    if (at < s.top) s.top = at;
-    if (at >= s.top + shown) s.top = at + 1 - shown;
-    s.top = @min(s.top, l.lines() - shown);
+    s.top = l.scrollTop(s.top, s.selection, l.window);
 }
 
 /// How long news of a sign-in stays on the status line.
@@ -1117,6 +1131,45 @@ test "a move on a short panel starts from the lines it draws" {
     try testing.expectEqual(@as(usize, 7), f.top);
     _ = press(&f, viewOf(&f, &rows, "", few, &.{}), .up);
     try testing.expectEqual(@as(usize, 7), f.top);
+}
+
+test "on a short panel, a tool filter on a server with no choice keeps why or the tool it keeps in view" {
+    const tools = [_]Tool{.{ .name = "echo", .description = "Echo text" }};
+    const r = testRow("modsrv", .ready, .{ .source = .mod });
+    for ([_][]const u8{ "zzz", "echo" }) |filter| {
+        for (1..6) |window| {
+            var s: State = .{ .active = true, .screen = .server, .window = window };
+            const l = serverLayout(r, .{ .ready = &tools }, filter, window);
+            try testing.expectEqual(@as(usize, 0), l.choices);
+            try testing.expect(l.lines() > l.window);
+            filterChanged(&s, .{ .rows = &.{}, .open = r, .layout = l });
+            // The line after the blank says no tool matches, or the tool
+            // that does is on the line after the heading.
+            const must_show = if (l.tools == 0) l.lead + 1 else l.line(0);
+            try testing.expect(must_show >= s.top and must_show < s.top + l.shown());
+        }
+    }
+}
+
+test "on a short panel, Up onto the first choice keeps it in view" {
+    var tools: [3]Tool = undefined;
+    for (&tools) |*t| t.* = .{ .name = "t", .description = "" };
+    const r = testRow("github", .ready, .{});
+    for (1..6) |window| {
+        const l = serverLayout(r, .{ .ready = &tools }, "", window);
+        var s: State = .{ .active = true, .screen = .server, .window = window };
+        const view: View = .{ .rows = &.{}, .open = r, .layout = l };
+        _ = press(&s, view, .down);
+        _ = press(&s, view, .up);
+        try testing.expectEqual(@as(usize, 0), l.position(s.selection));
+        try testing.expect(l.lead >= s.top and l.lead < s.top + l.shown());
+    }
+    // Where the first choice fits below the facts, the facts show too.
+    const tall = serverLayout(r, .{ .ready = &tools }, "", 6);
+    var s: State = .{ .active = true, .screen = .server, .window = 6 };
+    _ = press(&s, .{ .rows = &.{}, .open = r, .layout = tall }, .down);
+    _ = press(&s, .{ .rows = &.{}, .open = r, .layout = tall }, .up);
+    try testing.expectEqual(@as(usize, 0), s.top);
 }
 
 test "typing on a server's screen narrows its tools; the list keeps its own filter" {

@@ -1685,6 +1685,7 @@ pathlib.Path(sys.argv[sys.argv.index('-map') + 1]).write_bytes({link_map!r}.enco
         platform = types.SimpleNamespace(
             prepare_candidate_bitcode=lambda *_: calls.append("prepare"),
             candidate_object_flags=lambda _: (),
+            candidate_link_accepts_branch_addends=lambda _paths: True,
             link_candidate_binary=lambda *_: calls.append("link"),
         )
         toolchain = self.replace_toolchain(platform=platform, target=target)
@@ -1844,6 +1845,7 @@ pathlib.Path(sys.argv[sys.argv.index('-o') + 1]).write_bytes(b'artifact')""",
         platform = types.SimpleNamespace(
             prepare_candidate_bitcode=record("prepare"),
             candidate_object_flags=lambda _paths: (),
+            candidate_link_accepts_branch_addends=lambda _paths: True,
             link_candidate_binary=record("link"),
         )
         toolchain = self.replace_toolchain(opt=tool, llc=tool, platform=platform)
