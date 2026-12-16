@@ -218,7 +218,7 @@ pub fn call(ctx: tool_dispatch.DispatchContext, erased: tool_dispatch.ToolInput)
 }
 
 fn callStart(ctx: tool_dispatch.DispatchContext, registry: *monitor.Registry, input: *const Input) tool_dispatch.DispatchError!tool_dispatch.ToolResult {
-    if (registry.count() >= monitor.max_monitors) return .{
+    if (registry.totalCount() >= monitor.max_monitors) return .{
         .failure = try fmt_rt.allocPrint(ctx.allocator, "monitor limit reached: {d} monitors run. Stop one first.", .{monitor.max_monitors}),
     };
     if (input.prompt.len > 0) return callStartReminder(ctx, registry, input);
@@ -259,7 +259,24 @@ fn callStart(ctx: tool_dispatch.DispatchContext, registry: *monitor.Registry, in
             if (shell_commit) |token| token.cancel();
             if (try firstLook(ctx, exec_id)) |ended| return .{ .failure = ended };
             const until_opt: ?[]const u8 = if (input.until.len > 0) input.until else null;
-            const mon_id = registry.add(ctx.allocator, exec_id, input.label, input.command, until_opt) catch |err| {
+            var stream_meta: monitor.OriginMeta = .{
+                .workspace_root = if (ctx.workspace_root.len > 0) ctx.workspace_root else null,
+                .placement = .local,
+            };
+            if (ctx.execution_authority) |auth| {
+                switch (auth) {
+                    .run_command => |cmd_auth| {
+                        const fp = managed_execution.admittedFingerprint(cmd_auth);
+                        stream_meta.placement = fp.placement;
+                        stream_meta.placement_profile = fp.placement_profile;
+                        if (stream_meta.workspace_root == null and fp.resolved_cwd.len > 0) {
+                            stream_meta.workspace_root = fp.resolved_cwd;
+                        }
+                    },
+                    else => {},
+                }
+            }
+            const mon_id = registry.addWithMeta(ctx.allocator, exec_id, input.label, input.command, until_opt, stream_meta) catch |err| {
                 stopQuietly(ctx, exec_id);
                 return switch (err) {
                     error.OutOfMemory => error.OutOfMemory,
@@ -269,11 +286,17 @@ fn callStart(ctx: tool_dispatch.DispatchContext, registry: *monitor.Registry, in
                 };
             };
             defer ctx.allocator.free(mon_id);
+            const persist_note = try formatStartPersistenceNote(
+                ctx.allocator,
+                registry,
+                registry.persistNow(ctx.allocator, io_mod.homeDir(), null, monitor.stop_save_max_attempts),
+            );
+            defer ctx.allocator.free(persist_note);
             debug_trace.logf("monitor", "event=start id={f} command_bytes={d}", .{ monitor.traceId(mon_id), input.command.len });
             return .{ .success = try fmt_rt.allocPrint(
                 ctx.allocator,
-                "Monitor {s} ({s}) started. Its output arrives as messages from it, at most one every {d} seconds, up to {d} events. Read the file each message names with read_file for everything it printed: the newest 4 to 8 MiB. Stop it with action=stop and id={s}.",
-                .{ mon_id, input.label, @divTrunc(monitor.event.min_gap_ms, 1000), monitor.max_events, mon_id },
+                "Monitor {s} ({s}) started. Its output arrives as messages from it, at most one every {d} seconds, up to {d} events. Read the file each message names with read_file for everything it printed: the newest 4 to 8 MiB. Stop it with action=stop and id={s}.{s}",
+                .{ mon_id, input.label, @divTrunc(monitor.event.min_gap_ms, 1000), monitor.max_events, mon_id, persist_note },
             ) };
         },
     }
@@ -281,8 +304,9 @@ fn callStart(ctx: tool_dispatch.DispatchContext, registry: *monitor.Registry, in
 
 fn callStartReminder(ctx: tool_dispatch.DispatchContext, registry: *monitor.Registry, input: *const Input) tool_dispatch.DispatchError!tool_dispatch.ToolResult {
     const interval_ms = monitor.effectiveIntervalMs(input.every_ms);
-    const next_run_ms = io_mod.milliTimestamp() +| interval_ms;
-    const mon_id = registry.addReminder(
+    const now_ms = io_mod.milliTimestamp();
+    const next_run_ms = now_ms +| interval_ms;
+    const mon_id = registry.addReminderWithMeta(
         ctx.allocator,
         input.label,
         input.prompt,
@@ -290,17 +314,27 @@ fn callStartReminder(ctx: tool_dispatch.DispatchContext, registry: *monitor.Regi
         interval_ms,
         next_run_ms,
         if (input.raw_args_json.len > 0) input.raw_args_json else null,
+        .{
+            .started_at_ms = now_ms,
+            .workspace_root = if (ctx.workspace_root.len > 0) ctx.workspace_root else null,
+        },
     ) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.TooManyMonitors => return .{ .failure = try fmt_rt.allocPrint(ctx.allocator, "monitor limit reached: {d} monitors run.", .{monitor.max_monitors}) },
         error.InvalidUntil, error.UntilTooLong => return .{ .failure = try ctx.allocator.dupe(u8, "monitor reminder failed to register.") },
     };
     defer ctx.allocator.free(mon_id);
+    const persist_note = try formatStartPersistenceNote(
+        ctx.allocator,
+        registry,
+        registry.persistNow(ctx.allocator, io_mod.homeDir(), null, monitor.stop_save_max_attempts),
+    );
+    defer ctx.allocator.free(persist_note);
     debug_trace.logf("monitor", "event=start kind=reminder id={f} every={s} prompt_bytes={d}", .{ monitor.traceId(mon_id), input.every, input.prompt.len });
     return .{ .success = try fmt_rt.allocPrint(
         ctx.allocator,
-        "Monitor {s} ({s}) started as a reminder every {s} (first reminder in {s}), up to {d} events. Stop it with action=stop and id={s}.",
-        .{ mon_id, input.label, input.every, input.every, monitor.max_events, mon_id },
+        "Monitor {s} ({s}) started as a reminder every {s} (first reminder in {s}), up to {d} events. Stop it with action=stop and id={s}.{s}",
+        .{ mon_id, input.label, input.every, input.every, monitor.max_events, mon_id, persist_note },
     ) };
 }
 
@@ -347,9 +381,49 @@ fn callStartScheduledCommand(ctx: tool_dispatch.DispatchContext, registry: *moni
         .shell_grant_epoch = epoch,
     };
 
+    const interval_ms = monitor.effectiveIntervalMs(input.every_ms);
+    const now_ms = io_mod.milliTimestamp();
+    const next_run_ms = now_ms +| interval_ms;
+    const until_opt: ?[]const u8 = if (input.until.len > 0) input.until else null;
+    // Register with `in_flight = true` and persist intent BEFORE spawning run 1
+    // so a crash during run 1 never leaves an unrecorded execution (R3.3).
+    const mon_id = registry.addScheduledCommandWithMeta(
+        ctx.allocator,
+        "",
+        input.label,
+        input.command,
+        input.every,
+        interval_ms,
+        next_run_ms,
+        until_opt,
+        run_cfg,
+        .{
+            .started_at_ms = now_ms,
+            .workspace_root = if (ctx.workspace_root.len > 0) ctx.workspace_root else fp.resolved_cwd,
+            .placement = fp.placement,
+            .placement_profile = fp.placement_profile,
+            .pending_launch = true,
+        },
+    ) catch |err| {
+        return switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            error.TooManyMonitors => .{ .failure = try fmt_rt.allocPrint(ctx.allocator, "monitor limit reached: {d} monitors run.", .{monitor.max_monitors}) },
+            error.InvalidUntil => .{ .failure = try invalidUntilMessage(ctx.allocator, ctx.scratch_allocator, input.until, regex.diagnose(input.until) orelse .{ .kind = .other, .offset = 0, .len = 0 }) },
+            error.UntilTooLong => .{ .failure = try fmt_rt.allocPrint(ctx.allocator, "monitor field \"until\" is longer than {d} bytes", .{regex.max_pattern_bytes}) },
+        };
+    };
+    defer ctx.allocator.free(mon_id);
+
+    const persist_res = registry.persistNow(ctx.allocator, io_mod.homeDir(), null, monitor.stop_save_max_attempts);
+    const persist_note = try formatStartPersistenceNote(ctx.allocator, registry, persist_res);
+    defer ctx.allocator.free(persist_note);
+
     var exec_id_buf: [64]u8 = undefined;
-    const exec_id = runtime.generatedId(&exec_id_buf) catch |err|
+    const exec_id = runtime.generatedId(&exec_id_buf) catch |err| {
+        _ = registry.remove(mon_id);
+        _ = registry.persistNow(ctx.allocator, io_mod.homeDir(), null, 1);
         return .{ .failure = try fmt_rt.allocPrint(ctx.allocator, "monitor scheduled command could not start: {s}", .{@errorName(err)}) };
+    };
     var prepared = runtime.startCaptured(ctx.allocator, .{
         .execution_id = exec_id,
         .command = input.command,
@@ -364,43 +438,48 @@ fn callStartScheduledCommand(ctx: tool_dispatch.DispatchContext, registry: *moni
         .replay_capability = ctx.session_child_capability,
         .yield_time_ms = 0,
         .cancel_flag = ctx.cancel_flag,
-    }) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => return .{ .failure = try fmt_rt.allocPrint(ctx.allocator, "monitor scheduled command could not start: {s}", .{@errorName(err)}) },
+    }) catch |err| {
+        _ = registry.remove(mon_id);
+        _ = registry.persistNow(ctx.allocator, io_mod.homeDir(), null, 1);
+        return switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            else => .{ .failure = try fmt_rt.allocPrint(ctx.allocator, "monitor scheduled command could not start: {s}", .{@errorName(err)}) },
+        };
     };
     defer prepared.deinit(ctx.allocator);
     // Give back any output already captured so the monitor loop reads run 1 whole.
     runtime.cancelDelivery(exec_id, prepared.reservation_id) catch {};
-
-    const interval_ms = monitor.effectiveIntervalMs(input.every_ms);
-    const next_run_ms = io_mod.milliTimestamp() +| interval_ms;
-    const until_opt: ?[]const u8 = if (input.until.len > 0) input.until else null;
-    const mon_id = registry.addScheduledCommand(
-        ctx.allocator,
-        exec_id,
-        input.label,
-        input.command,
-        input.every,
-        interval_ms,
-        next_run_ms,
-        until_opt,
-        run_cfg,
-    ) catch |err| {
+    const attached = registry.attachScheduledExec(mon_id, exec_id) catch false;
+    if (!attached) {
         stopQuietly(ctx, exec_id);
-        return switch (err) {
-            error.OutOfMemory => error.OutOfMemory,
-            error.TooManyMonitors => .{ .failure = try fmt_rt.allocPrint(ctx.allocator, "monitor limit reached: {d} monitors run.", .{monitor.max_monitors}) },
-            error.InvalidUntil => .{ .failure = try invalidUntilMessage(ctx.allocator, ctx.scratch_allocator, input.until, regex.diagnose(input.until) orelse .{ .kind = .other, .offset = 0, .len = 0 }) },
-            error.UntilTooLong => .{ .failure = try fmt_rt.allocPrint(ctx.allocator, "monitor field \"until\" is longer than {d} bytes", .{regex.max_pattern_bytes}) },
-        };
-    };
-    defer ctx.allocator.free(mon_id);
+        return .{ .failure = try ctx.allocator.dupe(u8, "monitor scheduled command was removed during start.") };
+    }
     debug_trace.logf("monitor", "event=start kind=scheduled_command id={f} every={s} command_bytes={d}", .{ monitor.traceId(mon_id), input.every, input.command.len });
     return .{ .success = try fmt_rt.allocPrint(
         ctx.allocator,
-        "Monitor {s} ({s}) started, running every {s} (first run started now, 60s timeout per run). Events arrive only when output or exit code changes, up to {d} events. Stop it with action=stop and id={s}.",
-        .{ mon_id, input.label, input.every, monitor.max_events, mon_id },
+        "Monitor {s} ({s}) started, running every {s} (first run started now, 60s timeout per run). Events arrive only when output or exit code changes, up to {d} events. Stop it with action=stop and id={s}.{s}",
+        .{ mon_id, input.label, input.every, monitor.max_events, mon_id, persist_note },
     ) };
+}
+
+/// Formats an explicit temporary-only warning whenever a newly started monitor
+/// could not be persisted durably so start acknowledgments never imply false durability.
+fn formatStartPersistenceNote(alloc: Allocator, registry: *monitor.Registry, result: monitor.PersistResult) Allocator.Error![]u8 {
+    return switch (result) {
+        .saved => alloc.dupe(u8, ""),
+        .unsaved_session => alloc.dupe(u8, " Note: no saved session snapshot is active; this monitor is temporary for this session only and will not recover after restart."),
+        .read_only => alloc.dupe(u8, " Warning: monitor snapshot is read-only; this monitor is temporary for this session only and will not recover after restart."),
+        .skipped => alloc.dupe(u8, " Warning: monitor snapshot was not written; this monitor is temporary for this session only and will not recover after restart."),
+        .failed => |err| blk: {
+            debug_trace.logf("monitor", "event=record_save_failed err={s}", .{@errorName(err)});
+            _ = registry.noteSaveFailed();
+            break :blk fmt_rt.allocPrint(
+                alloc,
+                " Warning: monitor snapshot could not be saved ({s}); this monitor is temporary for this session only and will not recover after restart.",
+                .{@errorName(err)},
+            );
+        },
+    };
 }
 
 /// Watches command `id` for `first_look_ms`. Returns the failure text when it
@@ -489,8 +568,7 @@ fn callStop(ctx: tool_dispatch.DispatchContext, registry: *monitor.Registry, inp
     };
     if (kept.exec_id.len == 0) {
         registry.freeKept(kept);
-        debug_trace.logf("monitor", "event=stop id={f} reason=agent_stop", .{monitor.traceId(input.id)});
-        return .{ .success = try fmt_rt.allocPrint(ctx.allocator, "Monitor {s} stopped.", .{input.id}) };
+        return finishToolStop(ctx, registry, input.id);
     }
     const shell_args = shellArguments(ctx.allocator, .{ .action = "stop", .session_id = kept.exec_id }) catch |err| {
         registry.restore(kept);
@@ -505,8 +583,7 @@ fn callStop(ctx: tool_dispatch.DispatchContext, registry: *monitor.Registry, inp
         .success => |body| {
             ctx.allocator.free(body);
             registry.freeKept(kept);
-            debug_trace.logf("monitor", "event=stop id={f} reason=agent_stop", .{monitor.traceId(input.id)});
-            return .{ .success = try fmt_rt.allocPrint(ctx.allocator, "Monitor {s} stopped.", .{input.id}) };
+            return finishToolStop(ctx, registry, input.id);
         },
         .failure, .rich => {
             // The stop kills the command before it reads the result, so a
@@ -518,8 +595,41 @@ fn callStop(ctx: tool_dispatch.DispatchContext, registry: *monitor.Registry, inp
             }
             stopped.deinit(ctx.allocator);
             registry.freeKept(kept);
-            debug_trace.logf("monitor", "event=stop id={f} reason=agent_stop", .{monitor.traceId(input.id)});
-            return .{ .success = try fmt_rt.allocPrint(ctx.allocator, "Monitor {s} stopped.", .{input.id}) };
+            return finishToolStop(ctx, registry, input.id);
+        },
+    }
+}
+
+fn finishToolStop(ctx: tool_dispatch.DispatchContext, registry: *monitor.Registry, id: []const u8) tool_dispatch.DispatchError!tool_dispatch.ToolResult {
+    switch (registry.persistNow(ctx.allocator, io_mod.homeDir(), null, monitor.stop_save_max_attempts)) {
+        .saved, .unsaved_session => {
+            debug_trace.logf("monitor", "event=stop id={f} reason=agent_stop", .{monitor.traceId(id)});
+            return .{ .success = try fmt_rt.allocPrint(ctx.allocator, "Monitor {s} stopped.", .{id}) };
+        },
+        .read_only => {
+            debug_trace.logf("monitor", "event=stop id={f} reason=agent_stop_read_only", .{monitor.traceId(id)});
+            return .{ .failure = try fmt_rt.allocPrint(
+                ctx.allocator,
+                "Monitor {s} stopped in this session, but snapshot is read-only; saved record was not updated.",
+                .{id},
+            ) };
+        },
+        .skipped => {
+            debug_trace.logf("monitor", "event=stop id={f} reason=agent_stop_skipped", .{monitor.traceId(id)});
+            return .{ .failure = try fmt_rt.allocPrint(
+                ctx.allocator,
+                "Monitor {s} stopped in this session, but snapshot save was skipped; saved record was not updated.",
+                .{id},
+            ) };
+        },
+        .failed => |err| {
+            debug_trace.logf("monitor", "event=record_save_failed err={s}", .{@errorName(err)});
+            debug_trace.logf("monitor", "event=stop id={f} reason=agent_stop_unsaved", .{monitor.traceId(id)});
+            return .{ .failure = try fmt_rt.allocPrint(
+                ctx.allocator,
+                "Monitor {s} stopped in this session, but snapshot could not be saved ({s}); saved record was not updated.",
+                .{ id, @errorName(err) },
+            ) };
         },
     }
 }

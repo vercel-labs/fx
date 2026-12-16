@@ -576,6 +576,10 @@ pub fn Runtime(comptime App: type) type {
                 debug_trace.logf("input", "picker row ignored shortcut reason=not_an_answer", .{});
                 return;
             }
+            if (monitorMenuBlocksTyping(app, agent) and action != .redraw and !movesThroughList(action)) {
+                debug_trace.logf("input", "monitor menu ignored shortcut reason=non_text_screen", .{});
+                return;
+            }
             if (waitCardHoldsKeys(app, agent) and action != .redraw) {
                 debug_trace.logf("input", "wait card dropped shortcut reason=card_holds_keys", .{});
                 return;
@@ -1943,6 +1947,10 @@ pub fn Runtime(comptime App: type) type {
             if (!redraws and !prompt_holds_keys and !pickerRowAsks(agent) and
                 try dropKeyOverKeyField(app, "byte", keyFieldNoteForByte(byte))) return;
             if (byte >= 0x80) {
+                if (!prompt_holds_keys and monitorMenuBlocksTyping(app, agent)) {
+                    debug_trace.logf("input", "monitor menu ignored byte reason=non_text_screen", .{});
+                    return;
+                }
                 try handleTextByte(app, agent, .composer, byte, max_input_len);
                 return;
             }
@@ -2530,10 +2538,7 @@ pub fn Runtime(comptime App: type) type {
                     return true;
                 },
                 .mcp => return if (delta < 0) try backMcpHostMenuScreen(app) else try enterMcpHostMenuItem(app),
-                .monitors => return if (delta < 0)
-                    app_monitor_runtime.Runtime(App).backMenu(app)
-                else
-                    try app_monitor_runtime.Runtime(App).enterMenuItem(app),
+                .monitors => return try app_monitor_runtime.Runtime(App).sidewaysMenu(app, delta),
                 .agents, .model, .help, .effort, .skills, .sessions => return false,
             }
         }
@@ -2682,6 +2687,10 @@ pub fn Runtime(comptime App: type) type {
                     }
                 },
                 ' ' => {
+                    if (monitorMenuBlocksTyping(app, agent)) {
+                        debug_trace.logf("input", "monitor menu ignored byte reason=non_text_screen", .{});
+                        return;
+                    }
                     dismissMentionSkillsMenuForSpace(app);
                     // Under a catalog menu the composer is only its query, so
                     // a typed `/model <id> ` switches nothing.
@@ -2823,6 +2832,10 @@ pub fn Runtime(comptime App: type) type {
                         return;
                     }
                     if (byte >= 32 and byte != 127) {
+                        if (monitorMenuBlocksTyping(app, agent)) {
+                            debug_trace.logf("input", "monitor menu ignored byte reason=non_text_screen", .{});
+                            return;
+                        }
                         const result = try insertComposerSliceBounded(
                             app,
                             agent,
@@ -2876,6 +2889,10 @@ pub fn Runtime(comptime App: type) type {
         /// press goes on to the exit rules, so quitting stays one gesture.
         /// The agent list takes Ctrl+C itself (`routeAgentsMenuInput`).
         fn ctrlCComposerMenu(app: *App, agent: *AppAgent, menu: ComposerMenu) MenuCtrlC {
+            const monitor_origin = if (menu == .monitors)
+                app_agents_runtime.Runtime(App).takeMonitorDetailOrigin(app)
+            else
+                null;
             switch (menu) {
                 .agents => return .passed,
                 .usage => return if (exitUsageMenuIfActive(app)) .used else .passed,
@@ -2883,6 +2900,7 @@ pub fn Runtime(comptime App: type) type {
                 .settings, .model, .help, .effort, .mcp, .monitors, .skills => {},
             }
             if (!app_commands.Handlers(App).closeComposerMenu(app, agent, menu, "ctrl_c")) return .passed;
+            if (monitor_origin) |origin| app_agents_runtime.Runtime(App).restoreMonitorDetailOrigin(app, origin);
             app.shell.render_requests.request(.footer);
             return .closed;
         }
@@ -3130,10 +3148,10 @@ pub fn Runtime(comptime App: type) type {
 
         /// Why Ctrl+X opens no agent list as the app is now, the reason its
         /// trace line names, or null when it opens one: the full transcript
-        /// owns the screen, or there is no other agent to switch to.
+        /// owns the screen, or there is no other agent or active monitor.
         fn agentsMenuRefusal(app: *App) ?[]const u8 {
             if (app.shell.fullTranscriptActive()) return "full_transcript";
-            if (!app_agents_runtime.Runtime(App).hasAnotherAgent(app)) return "no_other_agent";
+            if (!app_agents_runtime.Runtime(App).canOpenMenu(app)) return "no_other_agent";
             return null;
         }
 
@@ -3663,6 +3681,14 @@ pub fn Runtime(comptime App: type) type {
         /// the row, that the key answers for.
         fn pickerRowAsks(agent: *AppAgent) bool {
             return folderQuestionShows(agent) or busyRowShows(agent);
+        }
+
+        /// Whether `/monitor` is on a non-text screen (`.detail` or `.log_view`)
+        /// where unhandled typing is consumed rather than written to the composer.
+        fn monitorMenuBlocksTyping(app: *App, agent: *AppAgent) bool {
+            if (comptime !@hasField(App, "monitor_menu")) return false;
+            if (composer_menus.keyMenu(app, agent) != .monitors) return false;
+            return app.monitor_menu.screen == .detail or app.monitor_menu.screen == .log_view;
         }
 
         fn settingsMenuActive(app: *App) bool {
@@ -4922,7 +4948,8 @@ pub fn Runtime(comptime App: type) type {
                 .usage => try cycleUsageMenuPeriod(app, delta),
                 .skills => cycleSkillsMenuSource(app, delta),
                 .sessions => try toggleSessionPickerScopeIfActive(app, agent),
-                .effort, .mcp, .monitors => return .ignored,
+                .effort, .mcp => return .ignored,
+                .monitors => return if (app_monitor_runtime.Runtime(App).cycleMenuTab(app, delta)) .changed else .ignored,
             };
             return if (changed) .changed else .passed;
         }
@@ -6996,6 +7023,47 @@ test "every composer menu answers every key and closes" {
                 },
             }
         }
+    }
+}
+
+test "short monitor: detail and log_view consume unhandled typing while list/edit_interval accept input and Ctrl+C restores original draft" {
+    const alloc = std.testing.allocator;
+    const Menus = composer_menu.Menus(RoutingFakeApp);
+
+    for ([_]monitor_mod.menu.Screen{ .detail, .log_view }) |screen| {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        try feedRoutingBytes(&app, "keep my draft");
+        app.input_runtime.setDraftAsideForQueryMenu();
+        app.monitor_menu.active = true;
+        app.monitor_menu.screen = screen;
+
+        // Printable ASCII ('j', 'k', 'q', ' '), UTF-8 ('é'), and Backspace must be consumed without touching composer.
+        try feedRoutingBytes(&app, "jkq \xc3\xa9\x7f");
+        try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
+        try std.testing.expect(app.monitor_menu.active);
+        try std.testing.expectEqual(screen, app.monitor_menu.screen);
+
+        // Ctrl+C still closes the monitor menu and restores the set-aside original draft.
+        try feedRoutingBytes(&app, "\x03");
+        try std.testing.expectEqual(@as(?ComposerMenu, null), Menus.active(&app, app.agent()));
+        try std.testing.expectEqualStrings("keep my draft", app.input_runtime.edit_state.input.items);
+    }
+
+    // List search and Change interval still accept typed input normally.
+    for ([_]monitor_mod.menu.Screen{ .list, .edit_interval }) |screen| {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        try feedRoutingBytes(&app, "keep my draft");
+        app.input_runtime.setDraftAsideForQueryMenu();
+        app.monitor_menu.active = true;
+        app.monitor_menu.screen = screen;
+
+        try feedRoutingBytes(&app, "5m");
+        try std.testing.expectEqualStrings("5m", app.input_runtime.edit_state.input.items);
+
+        try feedRoutingBytes(&app, "\x03");
+        try std.testing.expectEqualStrings("keep my draft", app.input_runtime.edit_state.input.items);
     }
 }
 
