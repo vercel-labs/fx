@@ -91,11 +91,26 @@ interface PromptMessage {
   content: unknown;
 }
 
+/**
+ * The tools of auto mode's safety reviewer. Each review request offers one of
+ * them alone (src/core/permissions/auto_classifier.zig `ToolOffer`).
+ */
+const REVIEWER_TOOLS = new Set(["permission_decision", "read_prior_result"]);
+
+/** Whether a request's `tools` are the safety reviewer's. */
+export function offersReviewerTool(tools: unknown[]): boolean {
+  return tools.some((tool) => {
+    const name = (tool as { name?: unknown } | null)?.name;
+    return typeof name === "string" && REVIEWER_TOOLS.has(name);
+  });
+}
+
 /** An agent request: one with tools and a prompt, not a title or reviewer request. */
 export function agentPrompt(body: unknown): PromptMessage[] | null {
   if (!body || typeof body !== "object") return null;
   const { prompt, tools } = body as { prompt?: unknown; tools?: unknown };
   if (!Array.isArray(prompt) || !Array.isArray(tools) || tools.length === 0) return null;
+  if (offersReviewerTool(tools)) return null;
   return prompt as PromptMessage[];
 }
 

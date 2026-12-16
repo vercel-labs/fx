@@ -86,6 +86,9 @@ describe("prompt cache A/B helpers", () => {
   test("only requests with tools and a prompt are agent requests", () => {
     expect(agentPrompt({ prompt: [user("x")], tools: [{ name: "read_file" }] })).toHaveLength(1);
     expect(agentPrompt({ prompt: [user("title this")], tools: [] })).toBeNull();
+    // The safety reviewer's requests, which offer one of its two tools each.
+    expect(agentPrompt({ prompt: [user("review this")], tools: [{ name: "permission_decision" }] })).toBeNull();
+    expect(agentPrompt({ prompt: [user("review this")], tools: [{ name: "read_prior_result" }] })).toBeNull();
     expect(agentPrompt({ prompt: "x", tools: [{}] })).toBeNull();
     expect(agentPrompt(null)).toBeNull();
   });
