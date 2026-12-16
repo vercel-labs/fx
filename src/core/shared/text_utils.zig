@@ -3447,6 +3447,9 @@ fn findSecretSpan(text: []const u8, start: usize) ?SecretSpan {
 /// The keys, tokens, and URL credentials that need no context around them.
 fn findKnownSecretSpan(text: []const u8, start: usize) ?SecretSpan {
     if (matchesBasicAuthUrl(text, start)) |span| return span;
+    if (start >= 2 and text[start - 1] == '/' and text[start - 2] == '/') {
+        if (matchesKeyHost(text, start)) |span| return span;
+    }
     if (matchesAwsAccessKey(text, start)) |span| return span;
     if (matchesSensitiveAssignment(text, start)) |span| return span;
     if (start + 3 < text.len) {
@@ -3533,6 +3536,25 @@ pub fn hostHoldsKey(host: []const u8) bool {
         start = at + 1;
     }
     return hostLabelHoldsKey(host[start..]);
+}
+
+/// The host of the authority that starts at `start`, right after a `//`, when
+/// it holds a key (`hostHoldsKey`): a URL's own, one nested in a URL, or a
+/// path's `//` authority. The rules for keys read none right after a `.`,
+/// and a host's labels hold one there. The authority runs over the bytes a
+/// host, its port, and its user info can hold, a cut marker's `…` among
+/// them, and the host starts after its last `@`.
+fn matchesKeyHost(text: []const u8, start: usize) ?SecretSpan {
+    var end = start;
+    while (end < text.len and isAuthorityByte(text[end])) end += 1;
+    const authority = text[start..end];
+    const host_start = if (std.mem.findScalarLast(u8, authority, '@')) |at| start + at + 1 else start;
+    if (host_start == end or !hostHoldsKey(text[host_start..end])) return null;
+    return .{ .prefix_end = host_start, .value_len = end - host_start, .kind = "url_host" };
+}
+
+fn isAuthorityByte(c: u8) bool {
+    return std.ascii.isAlphanumeric(c) or c >= 0x80 or std.mem.findScalar(u8, "-._~:@%[]!$&+=", c) != null;
 }
 
 /// Whether a label of a host starts with a key, as `hostHoldsKey` reads one.
@@ -5885,6 +5907,22 @@ test "a key that never holds a dot ends at one, so a host name that starts like 
     // `Bearer` tokens hold dots, as a JWT does, and stay masked whole.
     const bearer = try maskSecrets(arena, "sent Bearer eyJhbGciOi.eyJzdWIiOiIx.c2lnbmF0dXJl now");
     for ([_][]const u8{ "eyJhbGciOi", "eyJzdWIiOiIx", "c2lnbmF0dXJl" }) |piece| try std.testing.expect(std.mem.find(u8, bearer, piece) == null);
+}
+
+test "the text mask hides a URL host that holds a key in any label, after any //" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const text = "upstream refused https://api.sk-proj-abc.../v1 and https://AKIAIOSFODNN7EXAMPLE.example.com/v1 and https://user@ya29.a0AfBfakeAccessToken0123456789.example.com:443/v1 and https://example.com//api.ghp_SplitValue123456\u{2026}/x";
+    const want = "upstream refused https://[redacted]/v1 and https://[redacted]/v1 and https://user@[redacted]/v1 and https://example.com//[redacted]/x";
+    try std.testing.expectEqualStrings(want, try maskSecrets(arena, text));
+    try std.testing.expectEqualStrings(want, try maskSecretsCutShort(arena, text));
+    var buf: [512]u8 = undefined;
+    try std.testing.expectEqualStrings(want, maskSecretsCutShortInto(buf.len, &buf, text));
+    // A host that only starts like a key, and a `//` that starts no host, stay.
+    for ([_][]const u8{"see https://sk-docs.example.com/v1 and a // comment and //docs.example.com"}) |plain| {
+        try std.testing.expectEqualStrings(plain, try maskSecretsCutShort(arena, plain));
+    }
 }
 
 test "hostHoldsKey finds a key in any label of a host, in any case, and leaves names that only start like one" {

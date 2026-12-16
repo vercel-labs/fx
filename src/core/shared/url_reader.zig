@@ -305,13 +305,13 @@ pub fn maskSecretsKeepingShownUrls(arena: std.mem.Allocator, text: []const u8) s
         // it. No secret value runs past a line break.
         const line_start = if (std.mem.findLastAny(u8, text[0..start], "\r\n")) |at| at + 1 else 0;
         if (text_utils.secretValueCovers(text[line_start..], start - line_start)) continue;
-        try out.appendSlice(arena, try maskText(arena, text[masked_from..start]));
+        try out.appendSlice(arena, try maskForDisplay(arena, text[masked_from..start]));
         try out.appendSlice(arena, if (host_hidden) try shownHidingKeyHosts(arena, span) else span);
         masked_from = end;
         kept_any = true;
     }
-    if (!kept_any) return maskText(arena, text);
-    try out.appendSlice(arena, try maskText(arena, text[masked_from..]));
+    if (!kept_any) return maskForDisplay(arena, text);
+    try out.appendSlice(arena, try maskForDisplay(arena, text[masked_from..]));
     return out.items;
 }
 
@@ -338,18 +338,20 @@ pub fn hideUrlsWithKeyHosts(arena: std.mem.Allocator, text: []const u8) std.mem.
     return out.items;
 }
 
-/// `maskText` for text that a display shows, in memory that the caller owns
-/// and frees with `alloc`, which need not be an arena.
+/// `maskForDisplay` in memory that the caller owns and frees with `alloc`,
+/// which need not be an arena.
 pub fn maskForDisplayOwned(alloc: std.mem.Allocator, text: []const u8) std.mem.Allocator.Error![]u8 {
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
-    return alloc.dupe(u8, try maskText(arena_state.allocator(), text));
+    return alloc.dupe(u8, try maskForDisplay(arena_state.allocator(), text));
 }
 
 /// `text_utils.maskSecretsCutShort` over `text` after `hideUrlsWithKeyHosts`,
-/// so a URL that is an assignment's value hides with it, key host or not.
-/// The result lives in `arena`, or is `text` itself.
-fn maskText(arena: std.mem.Allocator, text: []const u8) std.mem.Allocator.Error![]const u8 {
+/// for text that a display shows: a URL whose host holds a key shows as
+/// `writeDisplay` shows it, and a URL that is an assignment's value hides
+/// with it, key host or not. The result lives in `arena`, or is `text`
+/// itself.
+pub fn maskForDisplay(arena: std.mem.Allocator, text: []const u8) std.mem.Allocator.Error![]const u8 {
     return text_utils.maskSecretsCutShort(arena, try hideUrlsWithKeyHosts(arena, text));
 }
 
