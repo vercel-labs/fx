@@ -54,7 +54,7 @@ function mockFx(): { dir: string; bin: string } {
 
 async function runDriver(args: string[], fxBin: string): Promise<{ exit: number; output: string }> {
   const proc = Bun.spawn(["bun", driver, ...args], {
-    env: { ...process.env, FX_BIN: fxBin, FX_SOUND: "0" },
+    env: { ...process.env, FX_TLA_BIN: fxBin, FX_SOUND: "0" },
     stdout: "pipe",
     stderr: "pipe",
   });
