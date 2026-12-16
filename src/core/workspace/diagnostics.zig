@@ -32,8 +32,9 @@ pub const FailedToolCall = tool_call_metrics.FailedToolCall;
 pub const KeptText = tool_call_metrics.KeptText;
 pub const failed_tool_call_capacity = tool_call_metrics.failure_ring_capacity;
 /// Whether a tool's calls keep no arguments or result in the trace.
-pub const omitsToolPayloads = tool_call_metrics.omitsPayloadsForName;
+pub const omitsToolPayloads = tool_call_metrics.omitsPayloads;
 pub const RenderEvent = render_metrics.Event;
+pub const RenderEventKind = render_metrics.Kind;
 pub const render_ring_capacity = render_metrics.ring_capacity;
 pub const SubagentTurn = subagent_turn_metrics.Turn;
 pub const SubagentTurnStart = subagent_turn_metrics.Start;
