@@ -1712,6 +1712,108 @@ describe.skipIf(!tmuxAvailable() || process.platform !== "darwin")("tui: clipboa
   );
 });
 
+/// Stands in for the clipboard tools of a Ctrl+V whose text read hangs:
+/// `osascript` finds no image at once, a copy succeeds, and the text read
+/// (`pbpaste`, or `xclip -o`) writes its process ID to `startedPath`, then
+/// runs for 10 seconds, past fx's own 2 second limit for it.
+function writeHeldClipboardTextRead(binDir: string, startedPath: string): void {
+  const script = [
+    "#!/bin/sh",
+    "case \"$(basename \"$0\")\" in",
+    "  osascript) exit 1 ;;",
+    "  pbcopy) cat > /dev/null; exit 0 ;;",
+    "  xclip) read=no; for arg in \"$@\"; do [ \"$arg\" = -o ] && read=yes; done",
+    "    [ \"$read\" = yes ] || { cat > /dev/null; exit 0; } ;;",
+    "esac",
+    `echo $$ > '${startedPath}'`,
+    "i=0",
+    "while [ \"$i\" -lt 1000 ]; do sleep 0.01; i=$((i + 1)); done",
+    "printf 'LATE_CLIPBOARD_TEXT'",
+    "",
+  ].join("\n");
+  for (const command of ["osascript", "pbcopy", "pbpaste", "xclip"]) {
+    const path = join(binDir, command);
+    writeFileSync(path, script);
+    chmodSync(path, 0o755);
+  }
+}
+
+describe.skipIf(!tmuxAvailable() || CLIPBOARD_PROGRAM === null)("tui: clipboard text read at exit", () => {
+  test(
+    "/quit during Ctrl+V's hung clipboard text read ends fx within its exit budget and stops the read",
+    async () => {
+      const home = createIsolatedTestHome();
+      const binDir = join(home, "bin");
+      const stderrPath = join(home, "stderr.log");
+      const tracePath = join(home, "trace.log");
+      const startedPath = join(home, "read.started");
+      mkdirSync(binDir);
+      writeHeldClipboardTextRead(binDir, startedPath);
+      const gateway = startDynamicFakeGateway(() => fakeGatewayFinalText("unused"));
+      try {
+        session = await TmuxSession.create({
+          stderrPath,
+          env: {
+            HOME: home,
+            AI_GATEWAY_API_KEY: "clipboard-text-fake-key",
+            VERCEL_OIDC_TOKEN: undefined,
+            FX_GATEWAY_BASE_URL: gateway.baseUrl,
+            FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+            FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl,
+            FX_MODEL: FAKE_GATEWAY_MODEL,
+            FX_AUTO_UPGRADE: "0",
+            FX_TRACE_LOG: tracePath,
+            FX_TRACE_SCOPES: "app,images,shutdown",
+            PATH: `${binDir}:${process.env.PATH ?? ""}`,
+            TMPDIR: home,
+            // Over SSH, Ctrl+V asks the terminal instead of reading the
+            // clipboard here, so a run from an SSH shell takes the local path.
+            SSH_CONNECTION: undefined,
+            SSH_CLIENT: undefined,
+            SSH_TTY: undefined,
+          },
+          width: 120,
+          height: 40,
+        });
+        await session.waitForComposer(10_000);
+
+        await session.sendKeys("C-v");
+        await session.waitForPane(
+          () => existsSync(startedPath) && readFileSync(startedPath, "utf8").endsWith("\n"),
+          5_000,
+        );
+        const pid = Number(readFileSync(startedPath, "utf8").trim());
+        expect(processAlive(pid)).toBe(true);
+
+        // The read started well inside its 2 second limit, so an exit that
+        // waited for it would run past the closer's deadline and be cut.
+        await session.sendText("/quit");
+        expect(await session.waitForSessionEnd(5_000)).toBe(true);
+        session = null;
+        const deadline = Date.now() + 3_000;
+        while (processAlive(pid) && Date.now() < deadline) await Bun.sleep(25);
+        expect(processAlive(pid)).toBe(false);
+
+        const trace = readFileSync(tracePath, "utf8");
+        expect(trace).not.toContain("event=exit_cut");
+        expect(trace).toContain("event=clipboard_read_left");
+        // The exit ran to its end: the shutdown report is written last.
+        expect(trace).toContain("name=shutdown_report_write");
+        expect(gateway.requests).toHaveLength(0);
+        expect(readFileSync(stderrPath, "utf8")).toBe("");
+      } finally {
+        if (session) {
+          await session.kill();
+          session = null;
+        }
+        gateway.stop();
+        cleanupIsolatedTestHome(home);
+      }
+    },
+    TIMEOUT,
+  );
+});
+
 describe.skipIf(!tmuxAvailable())("tui: active session transitions", () => {
   test(
     "active /clear cancels a fake Gateway turn and accepts a follow-up prompt",

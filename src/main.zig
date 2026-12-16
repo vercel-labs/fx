@@ -1607,8 +1607,6 @@ const App = struct {
         // Every child's worker stops before main's commands, whose stop can take seconds, so no child starts a
         // queued prompt meanwhile; main's commands' requests stop waiting for its thread first.
         AgentsAppRuntime.stopWorkersThenMainCommands(self, .force);
-        // Kills an osascript still exporting the clipboard and joins its worker.
-        self.clipboard_read.deinit(self.alloc);
         ControlAppRuntime.deinit(self);
         shutdown_trace.begin("terminals_end");
         // Terminals belong to this process and end with it, with no prompt.
@@ -1689,6 +1687,10 @@ const App = struct {
         // A copy of the composer's selection that ended is freed; one still
         // running is left, and its child stops with every other below.
         self.composer_clipboard.leaveForExit(handover_ms);
+        // An osascript still exporting the clipboard is killed and freed; a
+        // clipboard text read still running is left, and its child stops
+        // with every other below.
+        self.clipboard_read.leaveForExit(self.alloc, handover_ms);
         // No turn runs now, so only a handed-off finalize left past the
         // handover can read the named theme, which keeps it; otherwise the
         // resume line the exit prints next takes fx's own dim style.

@@ -15,7 +15,8 @@
 //! text read starts only while its `SecretGuard` says no secret entry opened
 //! since the press, and its text is zeroed before it is freed. The text read
 //! is the host's, through `pbpaste` or `xclip`, which stops at its own 2
-//! second limit and does not see the cancel flag. One read runs at a time: a
+//! second limit and does not see the cancel flag, so the process's exit
+//! leaves one still running (`leaveForExit`). One read runs at a time: a
 //! start is refused until the first read is taken.
 //!
 //! `tests/tla/clipboard_read/ClipboardRead.tla` models the read, and
@@ -417,10 +418,30 @@ pub const Runtime = struct {
         debug_trace.logf("images", "event=clipboard_read_requester_closed", .{});
     }
 
+    /// The process's exit: sets the cancel flag, which kills osascript at its
+    /// next poll, and waits for the read until `deadline_ms` on the awake
+    /// clock. A read that ended is freed as `deinit` frees it. The host's
+    /// text read does not see the flag and runs to its own 2 second limit,
+    /// past the exit's deadline, so one still running then is left: the
+    /// exit stops its child with every other (`process_group.stopEvery`),
+    /// and the app its task writes to lives until the process ends
+    /// (`ClipboardRead.tla` ExitLeavesText, ShutdownNeverWaitsForDeadline).
+    pub fn leaveForExit(self: *Runtime, alloc: Allocator, deadline_ms: i64) void {
+        if (self.task == null) return;
+        self.cancel.store(true, .seq_cst);
+        const wait_ms = @max(deadline_ms - io_mod.awakeMilliTimestamp(), 0);
+        self.waitFinished(.{ .duration = .{ .clock = .awake, .raw = .fromMilliseconds(wait_ms) } }) catch |err| {
+            debug_trace.logf("images", "event=clipboard_read_left reason=exit text_only={} wait_end={s}", .{ self.text_only, @errorName(err) });
+            return;
+        };
+        self.deinit(alloc);
+    }
+
     /// Stops a read in flight and awaits its task, which kills osascript at
-    /// its next poll, so shutdown never waits out the deadline
-    /// (`ClipboardRead.tla` ShutdownNeverWaitsForDeadline). A finished read
-    /// nobody took is freed and logged as dropped.
+    /// its next poll. The host's text read does not see the cancel flag, so
+    /// this waits for it up to its own 2 second limit; the process's exit
+    /// calls `leaveForExit` instead. A finished read nobody took is freed and
+    /// logged as dropped.
     pub fn deinit(self: *Runtime, alloc: Allocator) void {
         self.cancel.store(true, .seq_cst);
         if (self.task) |*task| task.await(io_mod.getIo());
@@ -612,6 +633,81 @@ test "a finished clipboard image nobody took is freed at shutdown" {
     // The testing allocator reports a leak if deinit drops the image.
     runtime.deinit(std.testing.allocator);
     try std.testing.expectError(error.FileNotFound, std.Io.Dir.accessAbsolute(std.testing.io, dir, .{}));
+}
+
+/// A clipboard whose text read blocks until released, as a hung `pbpaste`
+/// or `xclip -o` does, and does not see the cancel flag.
+const HeldTextClipboard = struct {
+    entered: std.Io.Event = .unset,
+    release: std.Io.Event = .unset,
+    text: []const u8 = "late words",
+
+    fn clipboard(self: *HeldTextClipboard) host.Clipboard {
+        return .{ .context = self, .copy_fn = FakeTextClipboard.copyNothing, .read_text_fn = readText };
+    }
+
+    fn readText(context: ?*anyopaque, alloc: Allocator) host.ClipboardError!?[]u8 {
+        const self: *HeldTextClipboard = @ptrCast(@alignCast(context.?));
+        self.entered.set(io_mod.getIo());
+        self.release.waitTimeout(io_mod.getIo(), test_wait_limit) catch return error.ReadTimedOut;
+        return try alloc.dupe(u8, self.text);
+    }
+};
+
+/// How long after the call a test gives the exit's wait.
+const test_exit_wait_ms = 100;
+
+test "the exit leaves a text read that does not see the cancel flag once its deadline passes" {
+    var held: HeldTextClipboard = .{};
+    var runtime: Runtime = .{ .loader = .{ .load = ScriptedLoader.load, .supported = false } };
+    // The left task still writes its text, so the runtime outlives it, as
+    // the app outlives the exit (`main.zig` `runInteractiveToExit`).
+    defer runtime.deinit(std.testing.allocator);
+    defer held.release.set(io_mod.getIo());
+
+    try std.testing.expectEqual(Start.started, try runtime.startText(std.testing.allocator, &agent_a, .composer, held.clipboard(), .none));
+    held.entered.waitTimeout(io_mod.getIo(), test_wait_limit) catch return error.ReadNeverEnteredTheReader;
+
+    const deadline_ms = io_mod.awakeMilliTimestamp() + test_exit_wait_ms;
+    runtime.leaveForExit(std.testing.allocator, deadline_ms);
+    try std.testing.expect(io_mod.awakeMilliTimestamp() >= deadline_ms);
+    try std.testing.expect(runtime.running());
+    try std.testing.expect(runtime.phase == .reading);
+}
+
+test "the exit stops osascript through the cancel flag and frees the read well before its deadline" {
+    var scripted: ScriptedLoader = .{};
+    var runtime: Runtime = .{ .loader = scripted.loader() };
+    defer runtime.deinit(std.testing.allocator);
+    try std.testing.expectEqual(Start.started, try runtime.start(std.testing.allocator, &agent_a, .notice));
+    try waitEntered(&scripted);
+
+    // A deadline the loader's own wait never reaches: only the cancel flag
+    // ends this read.
+    runtime.leaveForExit(std.testing.allocator, io_mod.awakeMilliTimestamp() + 60 * std.time.ms_per_s);
+    try std.testing.expectEqual(@as(u32, 1), scripted.cancelled.load(.seq_cst));
+    try std.testing.expect(!runtime.running());
+    try std.testing.expect(runtime.outcome == null);
+}
+
+test "the exit frees a finished text read nobody took" {
+    var text: FakeTextClipboard = .{ .text = "sk-copied-key" };
+    var runtime: Runtime = .{ .loader = .{ .load = ScriptedLoader.load, .supported = false } };
+    defer runtime.deinit(std.testing.allocator);
+    try std.testing.expectEqual(Start.started, try runtime.startText(std.testing.allocator, &agent_a, .composer, text.clipboard(), .none));
+    runtime.waitFinished(test_wait_limit) catch return error.ReadNeverFinished;
+
+    // The testing allocator reports a leak if the exit drops the text.
+    runtime.leaveForExit(std.testing.allocator, io_mod.awakeMilliTimestamp());
+    try std.testing.expect(!runtime.running());
+    try std.testing.expect(runtime.outcome == null);
+}
+
+test "the exit with no read running returns at once" {
+    var runtime: Runtime = .{};
+    defer runtime.deinit(std.testing.allocator);
+    runtime.leaveForExit(std.testing.allocator, io_mod.awakeMilliTimestamp() + 60 * std.time.ms_per_s);
+    try std.testing.expect(!runtime.running());
 }
 
 test "a clipboard read started by an agent that closed is taken without it" {

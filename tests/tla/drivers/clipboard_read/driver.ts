@@ -5,12 +5,15 @@
 // and a local fake gateway. The osascript stub logs its pid, then waits for
 // the driver to release it and writes a PNG or exits 1 as osascript does for
 // an empty clipboard. The pbpaste stub prints CLIPBOARD_TEXT, which Ctrl+V
-// pastes when the read finds no image. Neither reads the real clipboard.
+// pastes when the read finds no image; while the run's `hold-text` file
+// exists, it logs its pid and waits first, as a hung pbpaste does. Neither
+// reads the real clipboard.
 // The driver presses keys, watches the pane and the stub's log, and records
 // what fx did as steps of the design: the key it sent, the notice a paste
 // showed, how osascript ended, and what reached the screen when the read was
 // collected. A key fx does not read within WAIT_MS while osascript runs is
-// recorded as Stalled.
+// recorded as Stalled, and so is a /quit whose exit the closer cut at its
+// deadline (`event=exit_cut` in the trace log): the quit never finished.
 //
 // TLC then checks each run with TraceClipboardRead.tla: a run that is not a
 // behavior of the design ends in a deadlock. fx before the clipboard read
@@ -22,7 +25,8 @@
 //   bun tests/tla/drivers/clipboard_read/driver.ts [scenario...]
 //
 // Scenarios: image, no-image (Ctrl+V pastes the text), paste-no-image
-// (/paste shows the notice), timeout, quit. macOS only: fx reads clipboard
+// (/paste shows the notice), timeout, quit, quit-text (/quit while Ctrl+V's
+// text read hangs). macOS only: fx reads clipboard
 // images only there. Output goes to FX_TLA_OUT or a new temp folder.
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -35,7 +39,7 @@ const WAIT_MS = 3_000;
 const TIMEOUT_WAIT_MS = 16_000;
 const SPEC_DIR = join(TLA_ROOT, "clipboard_read");
 const PNG = join(REPO_ROOT, "tests", "e2e", "fixtures", "placeholder-logo.png");
-const SCENARIOS = ["image", "no-image", "paste-no-image", "timeout", "quit"] as const;
+const SCENARIOS = ["image", "no-image", "paste-no-image", "timeout", "quit", "quit-text"] as const;
 const CLIPBOARD_TEXT = "CLIPBOARD_DRIVER_TEXT";
 type Scenario = (typeof SCENARIOS)[number];
 
@@ -75,7 +79,20 @@ function writeStub(binDir: string, stubDir: string) {
   );
   chmodSync(stub, 0o755);
   const pbpaste = join(binDir, "pbpaste");
-  writeFileSync(pbpaste, `#!/bin/sh\nprintf '%s' '${CLIPBOARD_TEXT}'\n`);
+  writeFileSync(
+    pbpaste,
+    [
+      "#!/bin/sh",
+      `dir='${stubDir}'`,
+      "if [ -e \"$dir/hold-text\" ]; then",
+      "  echo \"text-start $$\" >> \"$dir/log\"",
+      "  i=0",
+      "  while [ \"$i\" -lt 200 ]; do sleep 0.05; i=$((i + 1)); done",
+      "fi",
+      `printf '%s' '${CLIPBOARD_TEXT}'`,
+      "",
+    ].join("\n"),
+  );
   chmodSync(pbpaste, 0o755);
 }
 
@@ -167,7 +184,7 @@ class Run {
         FX_GATEWAY_BASE_URL: this.gateway.baseUrl,
         FX_GATEWAY_CHAT_URL: this.gateway.chatUrl,
         FX_TRACE_LOG: join(this.dir, "trace.log"),
-        FX_TRACE_SCOPES: "images,input,ui",
+        FX_TRACE_SCOPES: "app,images,input,ui",
       },
     });
     await this.session.waitForComposer(15_000);
@@ -290,6 +307,41 @@ class Run {
     this.steps.push({ name: "Exit" });
   }
 
+  textStarted(): number | null {
+    const line = this.stubLog().find((entry) => entry.startsWith("text-start "));
+    return line ? Number(line.split(" ")[1]) : null;
+  }
+
+  // /quit while the held text read runs. The design leaves the read, whose
+  // pbpaste does not see the cancel flag, and the exit's stop of every child
+  // ends it (`ClipboardRead.tla` ExitLeavesText).
+  async quitDuringTextRead() {
+    if (this.broken) return;
+    const textPid = await until(() => this.textStarted(), WAIT_MS);
+    if (textPid === null) {
+      this.broken = true;
+      return;
+    }
+    this.steps.push({ name: "Collect", seen: "none" }, { name: "TextStart" });
+    await this.session.sendText("/quit");
+    this.steps.push({ name: "Press", key: "quit" });
+    const ended = await this.session.waitForSessionEnd(WAIT_MS).catch(() => false);
+    const trace = existsSync(join(this.dir, "trace.log")) ? readFileSync(join(this.dir, "trace.log"), "utf8") : "";
+    if (!ended || trace.includes("event=exit_cut")) {
+      this.steps.push({ name: "Stalled" });
+      this.broken = true;
+      return;
+    }
+    this.session = null;
+    this.steps.push({ name: "Quit" });
+    // No child outlives fx.
+    if (!(await until(() => !alive(textPid), WAIT_MS))) {
+      this.broken = true;
+      return;
+    }
+    this.steps.push({ name: "Exit" });
+  }
+
   async stop() {
     if (this.session) await this.session.kill();
     this.session = null;
@@ -343,6 +395,14 @@ async function drive(run: Run) {
       await run.paste();
       const pid = await run.childStarted(0);
       if (pid !== null) await run.quit(pid);
+      break;
+    }
+    case "quit-text": {
+      writeFileSync(join(run.stubDir, "hold-text"), "");
+      await run.paste();
+      const pid = await run.childStarted(0);
+      if (pid !== null) await run.release("no_image", pid);
+      await run.quitDuringTextRead();
       break;
     }
   }
