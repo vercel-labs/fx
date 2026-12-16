@@ -815,6 +815,8 @@ const App = struct {
     /// The loop pass whose drain budget every agent's tick shares, while
     /// `tickAgentsInOnePass` runs; outside it each tick has its own budget.
     drain_pass: ?app_worker_runtime.DrainPass = null,
+    /// What each worker event kind recently cost a drain (`app_worker_runtime.EventCosts`).
+    drain_costs: app_worker_runtime.EventCosts = .{},
     drain_pass_count: u64 = 0,
     /// Every agent the app runs besides the first instance: the other
     /// instances, in launch order, and the subagents, in the order they
@@ -3675,7 +3677,7 @@ const App = struct {
     /// after a bounded wait for the catalog (`model_cache_runtime.launch_effort_catalog_wait_ms`).
     pub fn resolveModelCapabilitiesForLaunchEffort(self: *App, agent: *agents.Agent, model: []const u8) model_capabilities.ResolveError!model_capabilities.CatalogRead {
         const catalog_read = launchEffortReadsCatalog(self, agent) and
-            try self.model_cache.waitForLaunchEffort(&agent.worker.worker_cancel_requested, model_cache_runtime.launch_effort_catalog_wait_ms);
+            try self.model_cache.waitForLaunchEffort(model, &agent.worker.worker_cancel_requested, model_cache_runtime.launch_effort_catalog_wait_ms);
         return .{ .capabilities = self.resolvedModelCapabilitiesOf(agent, model), .catalog_read = catalog_read };
     }
 

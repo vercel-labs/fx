@@ -20005,6 +20005,87 @@ test.skipIf(!tmuxAvailable())(
   TIMEOUT * 3,
 );
 
+// A model released after the first launch saved its catalog is not in the
+// copy, so the second launch waits for its own fetch to judge the launch's
+// --model and --effort (`src/core/app/model_cache_runtime.zig` `copyAnswerFor`).
+test.skipIf(!tmuxAvailable())(
+  "a resumed turn under fx -c with a launch --model and --effort newer than the saved catalog waits for the fetch and keeps both",
+  async () => {
+    const fixture = resumeFixture("fx-resume-newer-than-copy-");
+    const savedModel = "test/cap-model";
+    const newModel = "test/new-release";
+    let reached: () => void = () => {};
+    const inFlight = new Promise<void>((resolve) => (reached = resolve));
+    let listNew = false;
+    let holdModels = false;
+    let modelsAsked = false;
+    let releaseModels: () => void = () => {};
+    const resumedBodies: string[] = [];
+    const gateway = startDynamicFakeGateway(async (body) => {
+      if (body.includes(RESUME_NOTE)) {
+        resumedBodies.push(body);
+        return fakeGatewayFinalText("RESUMED_ON_NEW_RELEASE_4707");
+      }
+      if (body.includes("Plan the trip.")) {
+        reached();
+        return new Promise<Response>(() => {});
+      }
+      return fakeGatewayFinalText("Local title");
+    }, {
+      models: async () => {
+        if (holdModels) {
+          modelsAsked = true;
+          await new Promise<void>((resolve) => (releaseModels = resolve));
+        }
+        const levels = [{ type: "effort", values: ["low", "medium", "high"] }];
+        const saved = { id: savedModel, type: "language", tags: ["tool-use", "reasoning"], reasoning_options: levels };
+        return listNew ? [saved, { id: newModel, type: "language", tags: ["tool-use", "reasoning"], reasoning_options: levels }] : [saved];
+      },
+    });
+    let active: TmuxSession | null = null;
+    try {
+      active = (await launchFx(fixture, gateway, "", "first", { FX_MODEL: savedModel })).session;
+      await active.sendText("Plan the trip.");
+      await inFlight;
+      await waitForCondition(() => existsSync(join(fixture.home, ".fx", "model-catalog")) && readdirSync(join(fixture.home, ".fx", "model-catalog")).some((name) => name.endsWith(".json")), "the first launch's catalog copy");
+      await endFx(active, "SIGKILL");
+      active = null;
+
+      listNew = true;
+      holdModels = true;
+      const tracePath = join(fixture.root, "second-trace.log");
+      const second = await launchFx(fixture, gateway, `-c --model ${newModel} --effort high`, "second", {
+        FX_TRACE_LOG: tracePath,
+        FX_TRACE_SCOPES: "agent,effort,catalog",
+      });
+      active = second.session;
+      const trace = () => (existsSync(tracePath) ? readFileSync(tracePath, "utf8") : "");
+      await waitForCondition(
+        () => modelsAsked && trace().includes("model catalog copy adopted entries=1") && trace().includes("launch effort catalog wait begin"),
+        "the resumed turn waiting for the launch's own catalog",
+      );
+      // The copy cannot name the new model's levels, so the request has not gone out.
+      expect(resumedBodies).toHaveLength(0);
+      releaseModels();
+
+      await active.waitForReplyAndTurnEnd("RESUMED_ON_NEW_RELEASE_4707", TIMEOUT);
+      expect(resumedBodies).toHaveLength(1);
+      expect(JSON.parse(resumedBodies[0]!).reasoning).toBe("high");
+      expect(trace()).toContain("launch effort checked effort=high verdict=listed turn_effort=high");
+      const screen = await active.captureFullScrollback();
+      expect(screen).not.toContain("is not kept for this session");
+      expect(screen).not.toContain("is not available for model");
+      expect(readFileSync(second.stderrPath, "utf8")).toBe("");
+    } finally {
+      releaseModels();
+      await active?.kill();
+      gateway.stop();
+      rmSync(fixture.root, { recursive: true, force: true });
+    }
+  },
+  TIMEOUT * 3,
+);
+
 // A prompt typed during a manual /compact waits for it, then starts its own
 // turn, which is where a launch --effort meets the model's levels.
 test.skipIf(!tmuxAvailable())(
