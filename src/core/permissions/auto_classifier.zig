@@ -431,6 +431,8 @@ pub const PermissionRequestVerdict = union(enum) {
 /// Asks the user's hooks about one permission prompt before a person sees it.
 pub const PermissionRequestHook = struct {
     context: *anyopaque,
+    /// Whether a built-in tool needs a hook decision. Null if the host cannot check without running hooks.
+    checks_tool: ?*const fn (context: *anyopaque, name: []const u8) bool = null,
     /// Null means no hook answered; fx then asks the person. Memory comes from `arena`.
     run: *const fn (context: *anyopaque, arena: std.mem.Allocator, call: types.ToolCall, label: []const u8) ?PermissionRequestVerdict,
 };

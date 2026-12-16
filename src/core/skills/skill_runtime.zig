@@ -3892,7 +3892,7 @@ fn renderSkillPrompt(
     if (skills.len == 0) return .{ .text = try alloc.dupe(u8, "") };
     const budget = SkillPromptBudget.resolve(limits.skill_catalog_bytes, context_window);
     const header =
-        "Skills provide task instructions. Use named skills and clearly matching skills before substantive work.\n" ++
+        "Skills provide task instructions.\n" ++
         "Read selected skills completely, including required references. Descriptions may be shortened; metadata is not loaded instructions.\n" ++
         "<available_skills>\n";
     const footer = "</available_skills>\n";

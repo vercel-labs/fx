@@ -15,7 +15,12 @@ PGSO_WORKFLOWS = ("pgso-macos-arm64.yml", "pgso-linux-arm64.yml", "pgso-linux-x8
 
 
 def workflow_name(workflow: str) -> str:
-    return re.search(r"^name: (.+)$", workflow, re.MULTILINE).group(1).strip()
+    """The workflow's top-level `name:`, read with key_value, so a comment is
+    never part of it. A workflow without one raises."""
+    name = key_value(workflow, "", "name")
+    if not name:
+        raise AssertionError("the workflow has no name")
+    return name
 
 
 def concurrency(workflow: str) -> tuple[str, str]:
@@ -164,6 +169,20 @@ class PgsoConcurrencyTests(unittest.TestCase):
         for missing in ("  group: g\n", "  cancel-in-progress: true\n"):
             with self.subTest(missing=missing), self.assertRaisesRegex(AssertionError, "has no"):
                 concurrency(f"concurrency:\n{decoys}{missing}jobs:\n")
+
+    def test_concurrency_reader_stops_at_a_key_with_a_comment_after_a_tab(self) -> None:
+        # The deep review of #6760: the block ran on past `env:\t# e`, so
+        # env's own `group:` read as a second group.
+        workflow = "concurrency:\n  group: g\n  cancel-in-progress: true\nenv:\t# e\n  group: decoy\njobs:\n"
+        self.assertEqual(("g", "true"), concurrency(workflow))
+
+    def test_name_reader_reads_the_top_level_name_without_its_comment(self) -> None:
+        # The deep review of #6760: `^name: (.+)$` read a comment as part of
+        # the name, which github.workflow does not have.
+        self.assertEqual("PGSO", workflow_name("name: PGSO # macOS\non:\n  workflow_call:\njobs:\n  a:\n    name: job\n"))
+        self.assertEqual("PGSO", workflow_name("on:\n  workflow_call:\nname:\tPGSO\t# tab\njobs:\n"))
+        with self.assertRaisesRegex(AssertionError, "has no name"):
+            workflow_name("name: # none\non:\n  workflow_call:\njobs:\n  a:\n    name: job\n")
 
     def test_each_pgso_workflow_is_called_and_dispatched(self) -> None:
         self.assertTrue(called_and_dispatched("on:\n  workflow_call: # from release\n  workflow_dispatch:\njobs:\n"))

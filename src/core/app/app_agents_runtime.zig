@@ -1729,7 +1729,6 @@ pub fn Runtime(comptime App: type) type {
             if (child.agent.question_prompt.isActive()) return false;
             if (!child.agent.worker.isProcessing()) return false;
             if (modelPickerOpenFor(app, child)) return false;
-            if (signInOpenFor(app, child)) return false;
             // The picker the wait's own answer opened waits for the main loop:
             // the card is not lent in the pass before it, so it never flashes.
             if (child.agent.worker.hasPendingModelPicker()) return false;
@@ -1758,18 +1757,23 @@ pub fn Runtime(comptime App: type) type {
         /// subagent's expired login. It is the view's own prompt: nothing is
         /// lent over it, a lent card goes back, and the card comes back once
         /// it closes, so the person sees the sign-in's code
-        /// (`tests/tla/subagent/ViewWaits.tla` OwnPrompt, OneAtATime). A
-        /// sign-in main opens for itself is not one: a card covers it.
-        fn viewSignInHoldsItem(app: *const App) bool {
+        /// (`tests/tla/subagent/ViewWaits.tla` OwnPrompt, OneAtATime). It
+        /// shows over a turn that runs on screen, such as main's while it
+        /// waits for that subagent (`signInPickerShowsDuringTurn`). A sign-in
+        /// main opens for itself is not one: a card covers it.
+        pub fn viewSignInHoldsItem(app: *const App) bool {
             if (comptime !@hasField(App, "sign_in_target")) return false;
             return app.sign_in_target != null and authPickerOpen(app);
         }
 
-        /// Whether the open sign-in is the one the view opened for `child`'s
-        /// wait.
-        fn signInOpenFor(app: *const App, child: *const ChildAgent) bool {
-            if (comptime !@hasField(App, "sign_in_target")) return false;
-            return app.sign_in_target == &child.agent and authPickerOpen(app);
+        /// The agent the open sign-in acts for: the subagent whose wait the
+        /// view opened it for, while it shows, or else `screen_agent`. Its
+        /// team choice and its completion are judged for that subagent's
+        /// work, as the sign-in's start was, and not for the turn on screen.
+        pub fn signInAgent(app: *App, screen_agent: *AppAgent) *AppAgent {
+            if (comptime !@hasField(App, "sign_in_target")) return screen_agent;
+            if (!viewSignInHoldsItem(app)) return screen_agent;
+            return app.sign_in_target.?;
         }
 
         fn authPickerOpen(app: *const App) bool {
@@ -5333,7 +5337,7 @@ pub fn Runtime(comptime App: type) type {
                     const crossing = memory.quiet_crossing orelse return;
                     host.noteChildQuiet(child.id, child.displayName(), crossing);
                 },
-                .provisional, .progress, .turn_finished => {},
+                .provisional, .progress, .command_status, .turn_finished => {},
             }
         }
 

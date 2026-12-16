@@ -1850,6 +1850,15 @@ pub fn Runtime(comptime App: type) type {
                 if (!presentation_shell.fullTranscriptActive()) {
                     const prepare = loop_trace.span(.prepare);
                     defer prepare.end();
+                    const prev_tail_max = presentation_shell.tail_preview_max_rows;
+                    defer presentation_shell.tail_preview_max_rows = prev_tail_max;
+                    if (footer_measurement) |*measurement| {
+                        presentation_shell.tail_preview_max_rows = render_engine.frame_layout.replyAreaCapacity(
+                            presentation_shell.layout,
+                            measurement.frameLayoutMeasurement(),
+                            frameActivityStateFromMeasurement(presentation_shell, measurement),
+                        );
+                    }
                     if (omitted_entry_id) |entry_id| {
                         owned_transcript_source = try presentation_shell.prepareTranscriptSourceForFrameInterruptible(
                             app.alloc,
@@ -2435,6 +2444,20 @@ pub fn Runtime(comptime App: type) type {
             };
         }
 
+        fn omittedPendingApprovalEntryId(
+            shell: *const transcript_runtime.TranscriptRuntime,
+            alloc: std.mem.Allocator,
+            request: permission_request.PermissionRequest,
+        ) ?u32 {
+            if (request.origin != .active_session) return null;
+            const file_request = request.file orelse return null;
+            const tool_name: []const u8 = switch (file_request.kind) {
+                .write => "write_file",
+                .edit => "edit_file",
+            };
+            return shell.pendingFileToolEntryId(alloc, tool_name, file_request.preview.path);
+        }
+
         fn renderApprovalScreen(app: *App, agent: *AppAgent) !FrameAttemptResult {
             const approval = agent.approval_prompt.projection() orelse return error.MissingApprovalRequest;
             const request = approval.request;
@@ -2474,7 +2497,11 @@ pub fn Runtime(comptime App: type) type {
                 .none => .none,
                 .progressive => |present| .{ .progressive = present },
                 .projected => blk: {
-                    transcript_source = app.shell.cachedTranscriptSource(app.alloc) catch |err|
+                    const omitted_entry_id = omittedPendingApprovalEntryId(&app.shell, app.alloc, approval.request);
+                    transcript_source = (if (omitted_entry_id) |entry_id|
+                        app.shell.cachedTranscriptSourceOmittingEntry(app.alloc, entry_id)
+                    else
+                        app.shell.cachedTranscriptSource(app.alloc)) catch |err|
                         return failApprovalScreen(app, agent, request.id, err);
                     break :blk .{ .projected = transcript_source.?.bytes };
                 },
@@ -6854,8 +6881,8 @@ test "core.app_render_runtime switches footer from Generating to done in the sam
     var waiting_note_buf: [128]u8 = undefined;
     const steering: SteeringProjection = .{};
 
-    // Tick 1 releases "hello " and keeps "world" + deferred presentation -> Generating.
-    try pacer.tick(alloc, 0, pacer_cb);
+    // While pending text and deferred finish sit in the pacer (before its tick),
+    // the activity row shows Generating.
     try std.testing.expect(pacer.hasPending());
     try std.testing.expectEqual(@as(usize, 0), Callbacks.countSummaries(&app));
     {
@@ -6873,8 +6900,9 @@ test "core.app_render_runtime switches footer from Generating to done in the sam
         }
     }
 
-    // Tick 2 releases "world", writes the summary row, and clears deferred presentation in the same tick -> done.
-    try pacer.tick(alloc, assistant_pacer.reveal_frame_ns, pacer_cb);
+    // One tick releases all of "hello world", writes the summary row, and clears
+    // deferred presentation in the same tick -> done.
+    try pacer.tick(alloc, 0, pacer_cb);
     try std.testing.expect(!pacer.hasPending());
     try std.testing.expectEqual(@as(usize, 1), Callbacks.countSummaries(&app));
     {
@@ -9135,6 +9163,139 @@ test "core.app_render_runtime file approval returns to the preserved inline skil
     try std.testing.expect(try coordinatorGridContains(app.shell.shadow_vt.?.*, "transcript behind inline skills"));
 }
 
+test "core.app_render_runtime file approval omits active pending write so prompt and reply stay visible across resize" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var file = try tmp.dir.createFile(
+        std.testing.io,
+        "file-approval-omits-pending.out",
+        .{ .read = true },
+    );
+    defer file.close(io_mod.getIo());
+
+    const preview_lines = [_]diff_mod.PreviewLine{
+        .{ .op = .addition, .new_line = 1, .text = "visibility-marker" },
+    };
+    const request: permission_request.PermissionRequest = .{
+        .id = 88,
+        .label = "write_file combining-visibility.txt",
+        .file = .{
+            .kind = .write,
+            .intent = .mutation,
+            .preview = .{
+                .path = "combining-visibility.txt",
+                .lines = &preview_lines,
+                .additions = 1,
+                .deletions = 0,
+                .truncated = false,
+            },
+            .scope = .workspace_files,
+        },
+    };
+    var review = try diff_mod.FileReview.init(alloc, "", "visibility-marker\n");
+    defer review.deinit(alloc);
+
+    var app = try CoordinatorTestApp.init(.{
+        .alloc = alloc,
+        .shell = .{
+            .stdout_file = file,
+            .layout = .{
+                .rows = 16,
+                .cols = 70,
+                .content_bottom = 12,
+                .divider_top_row = 13,
+                .input_row = 14,
+                .divider_bottom_row = 15,
+                .hint_row = 16,
+            },
+            .owned_top_row = 1,
+            .viewport_top_row = 1,
+        },
+    });
+    defer app.deinit();
+    try app.shell.initBacking(alloc);
+    try app.shell.enableShadowVt(alloc);
+    _ = try app.shell.appendRawTranscriptEntryClassified(alloc, "┃ Create the combining fixture\n", .unknown_raw);
+    _ = try app.shell.applyToolLifecycle(alloc, .{ .provisional = .{
+        .id = .{ .turn_id = 1, .call_id = "w_comb" },
+        .tool_name = "write_file",
+        .activity_kind = .write,
+        .arguments_json = "{\"path\":\"combining-visibility.txt\",\"content\":\"visibility-marker\\n\"}",
+    } });
+    _ = try app.shell.applyToolLifecycle(alloc, .{ .progress = .{
+        .id = .{ .turn_id = 1, .call_id = "w_comb" },
+        .text = "Pending write combining-visibility.txt",
+    } });
+
+    // Subagent and command approvals must not hide the active session's pending file row.
+    var subagent_request = request;
+    subagent_request.origin = .{ .subagent = "helper" };
+    try std.testing.expectEqual(
+        @as(?u32, null),
+        Runtime(CoordinatorTestApp).omittedPendingApprovalEntryId(&app.shell, alloc, subagent_request),
+    );
+    const command_request: permission_request.PermissionRequest = .{
+        .id = 89,
+        .label = "shell.run echo hi",
+        .command = "echo hi",
+    };
+    try std.testing.expectEqual(
+        @as(?u32, null),
+        Runtime(CoordinatorTestApp).omittedPendingApprovalEntryId(&app.shell, alloc, command_request),
+    );
+    try std.testing.expect(
+        Runtime(CoordinatorTestApp).omittedPendingApprovalEntryId(&app.shell, alloc, request) != null,
+    );
+
+    try std.testing.expect(try app.agent().approval_prompt.syncRequest(alloc, request));
+    try std.testing.expect(app.agent().approval_prompt.adoptReview(
+        alloc,
+        app.agent().approval_prompt.request.?.id,
+        &review,
+        try diff_mod.OwnedReview.init(alloc, &review),
+    ));
+    app.shell.render_requests.request(.modal);
+    try Runtime(CoordinatorTestApp).flushRequestedFrame(&app, (&app).agent());
+    try Runtime(CoordinatorTestApp).flushRequestedFrame(&app, (&app).agent());
+
+    // At 70x16, omitting the active pending write keeps the prompt and review visible.
+    try std.testing.expectEqual(shell_runtime.AlternateScreenOwner.file_approval, app.terminal.alternate_screen_owner);
+    try std.testing.expect(try coordinatorGridContains(app.shell.shadow_vt.?.*, "Create the combining fixture"));
+    try std.testing.expect(try coordinatorGridContains(app.shell.shadow_vt.?.*, "visibility-marker"));
+    try std.testing.expect(!try coordinatorGridContains(app.shell.shadow_vt.?.*, "Pending write"));
+
+    // With an assistant reply too, resizing to 70x18 shows prompt, reply, and approval without pending duplication.
+    app.agent().approval_prompt.clear(alloc);
+    app.shell.render_requests.request(.modal);
+    try Runtime(CoordinatorTestApp).flushRequestedFrame(&app, (&app).agent());
+    _ = try app.shell.appendRawTranscriptEntryClassified(alloc, "  I will write that file now.\n", .unknown_raw);
+    app.shell.layout = .{
+        .rows = 18,
+        .cols = 70,
+        .content_bottom = 14,
+        .divider_top_row = 15,
+        .input_row = 16,
+        .divider_bottom_row = 17,
+        .hint_row = 18,
+    };
+    try std.testing.expect(try app.agent().approval_prompt.syncRequest(alloc, request));
+    try std.testing.expect(app.agent().approval_prompt.adoptReview(
+        alloc,
+        app.agent().approval_prompt.request.?.id,
+        &review,
+        try diff_mod.OwnedReview.init(alloc, &review),
+    ));
+    app.shell.render_requests.request(.modal);
+    try Runtime(CoordinatorTestApp).flushRequestedFrame(&app, (&app).agent());
+    try Runtime(CoordinatorTestApp).flushRequestedFrame(&app, (&app).agent());
+
+    try std.testing.expect(try coordinatorGridContains(app.shell.shadow_vt.?.*, "Create the combining fixture"));
+    try std.testing.expect(try coordinatorGridContains(app.shell.shadow_vt.?.*, "I will write that file now."));
+    try std.testing.expect(try coordinatorGridContains(app.shell.shadow_vt.?.*, "visibility-marker"));
+    try std.testing.expect(!try coordinatorGridContains(app.shell.shadow_vt.?.*, "Pending write"));
+}
+
 test "core.app_render_runtime file approvals commit the alternate screen for each request" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -10386,6 +10547,98 @@ test "owed bytes go out once the terminal reads, with no frame to draw" {
     var wire: [16]u8 = undefined;
     const n = try file.readPositionalAll(std.testing.io, &wire, 0);
     try std.testing.expectEqualStrings("\x1b]9;4;0\x07", wire[0..n]);
+}
+
+test "first writable frame after a blocked write shows all pending pacer chunks in order" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var file = try tmp.dir.createFile(std.testing.io, "pacer-blocked-write.log", .{ .read = true });
+    defer file.close(io_mod.getIo());
+
+    var app = try CoordinatorTestApp.init(.{
+        .alloc = alloc,
+        .shell = .{
+            .stdout_file = file,
+            .layout = .{ .rows = 24, .cols = 80, .content_bottom = 20, .divider_top_row = 21, .input_row = 22, .divider_bottom_row = 23, .hint_row = 24 },
+            .owned_top_row = 1,
+            .viewport_top_row = 1,
+        },
+        .pacer = .{ .real = .{} },
+    });
+    defer app.deinit();
+    try app.selected_model.appendSlice(alloc, "test-model");
+    try app.shell.initBacking(alloc);
+    try app.shell.enableShadowVt(alloc);
+    defer app.shell.disableShadowVt();
+
+    app.shell.render_requests.request(.first_frame);
+    try Runtime(CoordinatorTestApp).flushRequestedFrame(&app, (&app).agent());
+
+    const Callbacks = struct {
+        fn emit(raw: *anyopaque, text: []const u8) anyerror!void {
+            const target: *CoordinatorTestApp = @ptrCast(@alignCast(raw));
+            _ = try target.shell.streamAssistantChunk(target.alloc, &target.metrics, text);
+        }
+        fn finish(_: *anyopaque, _: assistant_pacer.DeferredPresentation) anyerror!assistant_pacer.FinishResult {
+            return .committed;
+        }
+    };
+    const pacer = &app.pacer.real.?;
+    const pacer_cb: assistant_pacer.TickCallbacks = .{
+        .emit_ctx = &app,
+        .emit_fn = Callbacks.emit,
+        .finish_ctx = &app,
+        .finish_fn = Callbacks.finish,
+    };
+
+    // Block the terminal right after a partial write, then stream multiple chunks through the pacer.
+    var tty = transcript_io.TestTty{ .file = file, .budget = 12 };
+    app.shell.test_tty = &tty;
+    try pacer.enqueue(alloc, "first blocked line\n");
+    try pacer.tick(alloc, 0, pacer_cb);
+    app.shell.render_requests.request(.transcript);
+    try Runtime(CoordinatorTestApp).flushRequestedFrame(&app, (&app).agent());
+    try std.testing.expect(app.shell.hasOwedBytes());
+
+    // While the terminal stays blocked (budget = 0), more chunks arrive and drain cleanly into the transcript.
+    tty.budget = 0;
+    try pacer.enqueue(alloc, "second line while busy\n");
+    try pacer.enqueue(alloc, "third line while busy\n");
+    try pacer.tick(alloc, 1, pacer_cb);
+    try std.testing.expect(!pacer.hasPending());
+    app.shell.render_requests.request(.transcript);
+    try Runtime(CoordinatorTestApp).flushRequestedFrame(&app, (&app).agent());
+    try std.testing.expect(app.shell.hasOwedBytes());
+
+    // Once writable, draining owed bytes and painting the next writable frame shows all three lines in order.
+    tty.budget = std.math.maxInt(usize);
+    var frames: usize = 0;
+    while (app.shell.hasOwedBytes() or app.shell.render_requests.hasPending()) : (frames += 1) {
+        try std.testing.expect(frames < 4);
+        try Runtime(CoordinatorTestApp).flushRequestedFrame(&app, (&app).agent());
+    }
+
+    const wire = try readApprovalTestWire(alloc, file);
+    defer alloc.free(wire);
+    var rows = try busyTerminalScrollRows(alloc, 80, 24, wire);
+    defer {
+        for (rows.items) |row| alloc.free(row);
+        rows.deinit(alloc);
+    }
+    var joined: std.ArrayList(u8) = .empty;
+    defer joined.deinit(alloc);
+    for (rows.items) |row| {
+        try joined.appendSlice(alloc, row);
+        try joined.append(alloc, '\n');
+    }
+    const pos1 = std.mem.find(u8, joined.items, "first blocked line") orelse return error.TestExpectedFirstLine;
+    const pos2 = std.mem.find(u8, joined.items, "second line while busy") orelse return error.TestExpectedSecondLine;
+    const pos3 = std.mem.find(u8, joined.items, "third line while busy") orelse return error.TestExpectedThirdLine;
+    try std.testing.expect(pos1 < pos2 and pos2 < pos3);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, joined.items, "first blocked line"));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, joined.items, "second line while busy"));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, joined.items, "third line while busy"));
 }
 
 test "approval screen clear decision rebuilds first request replacements and resizes only" {

@@ -1497,9 +1497,7 @@ fn callHostToolWithSchemaTypes(
         // learns of a user cancel when the call comes back cancelled: the
         // cancel's journal mark goes now, before the turn's end.
         if (result) |_| {} else |err| {
-            if (err == error.Cancelled and js_host_steering.state() == .closed) {
-                if (state.active_session) |*session| server.markCancelling(session);
-            }
+            if (err == error.Cancelled and js_host_steering.state() == .closed) hearHostUserCancel(state);
         }
         return result;
     }
@@ -1889,22 +1887,48 @@ const AcpQuestionAsker = struct {
             .deadline_ms = deadline_ms,
             .lifecycle_cancel_flag = cancel_flag,
         };
-        const reply = respondToAcpMcpInput(@ptrCast(self.responder), arena, origin, .{ .input_requests_json = requests }) catch |err| switch (err) {
-            // A cancelled turn reads as a dismissed question, as Esc on the
-            // terminal's box; the wait's end with no cancel is its deadline.
-            error.Cancelled => {
-                if (cancel_flag) |flag| if (flag.load(.acquire)) return null;
-                if (acpAwakeMillis() >= deadline_ms) return error.QuestionTimedOut;
-                return err;
-            },
-            else => return err,
+        const reply = respondToAcpMcpInput(@ptrCast(self.responder), arena, origin, .{ .input_requests_json = requests }) catch |err| {
+            const turn_cancelled = if (cancel_flag) |flag| flag.load(.acquire) else false;
+            return unanswered(err, turn_cancelled, acpAwakeMillis() >= deadline_ms);
         };
         return switch (try question_form.readReply(alloc, entries, reply)) {
             .answered => |answers| answers,
             .dismissed => null,
         };
     }
+
+    /// What a form that got no answer means for the question: null when the
+    /// question is dismissed, else the error the tool reports.
+    fn unanswered(err: anyerror, turn_cancelled: bool, past_deadline: bool) anyerror!?[][]u8 {
+        switch (err) {
+            // A cancelled turn reads as a dismissed question, as Esc on the
+            // terminal's box; the wait's end with no cancel is its deadline.
+            error.Cancelled => {
+                if (turn_cancelled) return null;
+                if (past_deadline) return error.QuestionTimedOut;
+                return err;
+            },
+            error.McpInputTimedOut => return error.QuestionTimedOut,
+            // A form past a size limit of the form path is too long, the
+            // answer `question_form.requestsJson` gives before it is sent.
+            error.MetadataLimitExceeded, error.LimitExceeded => return error.QuestionsTooLong,
+            else => return err,
+        }
+    }
 };
+
+test "an ACP question form that got no answer reads as dismissed, timed out, too long, or its own error" {
+    const unanswered = AcpQuestionAsker.unanswered;
+    try std.testing.expectEqual(@as(?[][]u8, null), try unanswered(error.Cancelled, true, true));
+    try std.testing.expectError(error.QuestionTimedOut, unanswered(error.Cancelled, false, true));
+    try std.testing.expectError(error.Cancelled, unanswered(error.Cancelled, false, false));
+    // An answer that came after the deadline is a timeout too.
+    try std.testing.expectError(error.QuestionTimedOut, unanswered(error.McpInputTimedOut, false, true));
+    // A form past a size limit of the form path.
+    try std.testing.expectError(error.QuestionsTooLong, unanswered(error.MetadataLimitExceeded, false, false));
+    try std.testing.expectError(error.QuestionsTooLong, unanswered(error.LimitExceeded, false, false));
+    try std.testing.expectError(error.McpInputRequired, unanswered(error.McpInputRequired, false, false));
+}
 
 /// How long a question waits for the client's reply.
 /// `FX_TEST_QUESTION_LIMIT_MS` shortens it (down to 100 ms) for E2E tests.
@@ -2527,6 +2551,10 @@ fn handleManualCompact(
 
     const refold = try agent_runtime.keptReasoningToRefold(arena, deps.agent_stream_provider, history);
     const toolbox_menu = try session.session_rt.agent.compactionToolboxMenu(alloc, arena, history);
+    // Restores the conversation's calibration, which tells the size of the
+    // last request its model took.
+    const size = try agent_runtime.manualCompactionSize(arena, &session.session_rt.agent, history, capabilities, session.turn_settings.auto_compact_percent, session.provider, session.model);
+    summary_model.last_taken_bytes = session.session_rt.agent.lastTakenRequestBytes(session.provider.label(), session.model);
     // The summary works in `c_allocator` under the arena, which frees as the
     // summary goes (`compactor.compact`).
     var result = agent_runtime.compactContext(arena, std.heap.c_allocator, &deps, .{
@@ -2536,7 +2564,7 @@ fn handleManualCompact(
         .compactor = .{
             .history = history,
             .append_messages = session_runtime.appendHistoryChatMessages,
-            .size = try agent_runtime.manualCompactionSize(arena, &session.session_rt.agent, history, capabilities, session.turn_settings.auto_compact_percent, session.provider, session.model),
+            .size = size,
             .caller = summary_model.caller(),
             .records = if (sessionChildCapability(session)) |capability| result_store.compactorStore(capability) else null,
             .cancel_flag = &session.cancel_flag,
@@ -4335,7 +4363,7 @@ fn takeSteeringBoundary(
         // learns here or at a pulse: the cancel's journal mark goes before
         // the turn's end, as the native reader writes it.
         if (kind == .cancelled and host_steering == .closed and !ctx.closed_host_steering) {
-            if (ctx.state.active_session) |*session| server.markCancelling(session);
+            hearHostUserCancel(ctx.state);
         }
         const steered = kind == .cancelled and host_steering != .closed and
             server.takeSteeringInterrupt(ctx.state) != null;
@@ -4403,12 +4431,25 @@ fn takeSteeringBoundary(
 fn cancelOnHostSteeringClosed(ctx: *AcpContext) void {
     if (!ctx.saw_host_steering_open or ctx.closed_host_steering) return;
     const session = if (ctx.state.active_session) |*active| active else return;
-    // The cancel's journal mark goes first, so the turn's end comes after it,
-    // as the native reader writes it (`server.markCancelling`).
+    const already_cancelled = session.cancel_flag.load(.seq_cst);
+    hearHostUserCancel(ctx.state);
+    if (already_cancelled) return;
+    debug_trace.eventf("interrupt", "cancel_requested", .{}, "source=host_steering_closed", .{});
+}
+
+/// The web core reads no ACP message while a prompt runs, so it hears the
+/// user's cancel as closed host steering and does what the native reader's
+/// `server.handleCancel` does. The cancel's journal mark goes first, so the
+/// turn's end comes after it (`server.markCancelling`). The turn's steering
+/// learns that the user cancelled, so a handoff it noted earlier does not
+/// save the turn as a handoff (`sdk/tests/test-core-steering-tools.mjs`
+/// handoffThenCancel).
+fn hearHostUserCancel(state: *server.ServerState) void {
+    const session = if (state.active_session) |*active| active else return;
     server.markCancelling(session);
     session.turn_cancel.store(true, .seq_cst);
-    if (session.cancel_flag.swap(true, .seq_cst)) return;
-    debug_trace.eventf("interrupt", "cancel_requested", .{}, "source=host_steering_closed", .{});
+    session.cancel_flag.store(true, .seq_cst);
+    if (state.cfg.minimalKernel()) session.steering.cancelForUser(&session.cancel_flag);
 }
 
 /// The turn's model stream: on the web core, `WebModelStream` over `inner`.
@@ -6228,7 +6269,8 @@ fn pushToolLifecycle(raw_ctx: *anyopaque, event: types.ToolLifecycleEvent) !void
             if (ctx.state.cfg.minimalKernel()) server.noteSteeringTool(ctx.state, terminal.id.call_id, false);
             try ctx.sendProviderTerminal(terminal.id.call_id, terminal.outcome, terminal.result);
         },
-        .progress, .turn_finished => {},
+        // ACP sends a command's status from its own sink (`onCommandStatus`).
+        .progress, .command_status, .turn_finished => {},
     }
 }
 
@@ -6487,7 +6529,7 @@ fn respondToAcpMcpInput(
         required.requests,
         required.input_requests_json,
         origin.wire,
-        .{},
+        .{ .refuse_secret_fields = refusesSecretFields(origin) },
     );
     defer {
         for (requests) |*request| request.deinit(alloc);
@@ -6584,6 +6626,7 @@ fn requestAcpElicitation(
     defer if (legacy_source_id != null and !legacy_url_retained) {
         server.removeLegacyUrl(state, url_id.?);
     };
+    const form_rules: mcp_elicitation.Limits = .{ .refuse_secret_fields = refusesSecretFields(origin) };
     const display_message = try formatAcpElicitationMessage(alloc, origin, input_request);
     defer alloc.free(display_message);
     const params = try mcp_elicitation.projectToAcpCreateParams(
@@ -6595,7 +6638,7 @@ fn requestAcpElicitation(
         } },
         url_id,
         display_message,
-        .{},
+        form_rules,
     );
     defer alloc.free(params);
     const wait = if (responder.acp.observer) |observer| observer.beginWait(.{
@@ -6642,20 +6685,20 @@ fn requestAcpElicitation(
     if (response.error_json != null) return error.McpInputRequired;
     const response_json = response.result_json orelse return error.McpInputRequired;
 
-    var projected_request = try mcp_elicitation.parseRequest(alloc, .acp, params, .{});
+    var projected_request = try mcp_elicitation.parseRequest(alloc, .acp, params, form_rules);
     defer projected_request.deinit(alloc);
     const canonical_response = try mcp_elicitation.canonicalResponse(
         alloc,
         projected_request,
         response_json,
-        .{},
+        form_rules,
     );
     errdefer alloc.free(canonical_response);
     const action = try mcp_elicitation.validateResponse(
         alloc,
         projected_request,
         canonical_response,
-        .{},
+        form_rules,
     );
     var transition_state: mcp_elicitation.RequestState = .pending;
     // The MCP engine ties an answer to the call that asked, and drops it once that
@@ -6670,7 +6713,7 @@ fn requestAcpElicitation(
     );
     switch (transition) {
         .consume => transition_state = .consumed,
-        .reject => return error.McpInputRequired,
+        .reject => |rejection| return refusedAnswerError(rejection),
     }
     std.debug.assert(transition_state == .consumed);
 
@@ -6698,6 +6741,26 @@ fn requestAcpElicitation(
     if (wait) |value| value.end(if (action == .accept) .accepted else if (action == .cancel) .cancelled else .denied, if (input_request.mode == .form) &.{canonical_response} else &.{}, null);
     wait_finished = true;
     return canonical_response;
+}
+
+/// Whether a form from `origin` is refused for a field that names a secret.
+/// fx's own forms, such as ask_user_question's, hold fx's words and fixed
+/// choices, not an MCP server's request for a secret.
+fn refusesSecretFields(origin: tool_mcp_runtime.InputOrigin) bool {
+    return origin.kind == .mcp_server;
+}
+
+/// The error for a client's answer that `decideTransition` refused. An
+/// answer past the deadline is a timeout, as no answer is.
+fn refusedAnswerError(rejection: mcp_elicitation.Rejection) error{ McpInputRequired, McpInputTimedOut } {
+    return if (rejection == .late) error.McpInputTimedOut else error.McpInputRequired;
+}
+
+test "an ACP answer that came after its deadline reads as a timeout, and any other refused answer as unusable" {
+    try std.testing.expectEqual(error.McpInputTimedOut, refusedAnswerError(.late));
+    for ([_]mcp_elicitation.Rejection{ .duplicate, .removed_server, .wrong_scope, .cancelled }) |rejection| {
+        try std.testing.expectEqual(error.McpInputRequired, refusedAnswerError(rejection));
+    }
 }
 
 fn formatAcpElicitationMessage(
@@ -10666,6 +10729,8 @@ test "ACP registry callbacks preserve snapshot bytes before transient context" {
     try std.testing.expectEqualStrings("", ctx.modelVisibleProjectContext());
     try std.testing.expect(!(try ctx.toolContext(arena)).context_enabled);
     try std.testing.expect(!agentRuntimeDeps(&ctx).context_enabled);
+    try std.testing.expect(!agentRuntimeDeps(&ctx).early_tool_request_notices);
+    try std.testing.expect(!agentRuntimeDeps(&ctx).pending_tool_headers);
 }
 
 fn turnBytesOfToolCallbacks(ctx: *AcpContext, call: ToolCall, instructions: []const u8) !usize {
