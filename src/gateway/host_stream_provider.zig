@@ -253,7 +253,8 @@ fn stream(raw: ?*anyopaque, alloc: Allocator, request: stream_provider.ModelRequ
         .ownership = .owned,
     } };
     // An error event can quote the key this request sent, as an error body
-    // can. A host-managed request carries no key here; the host masks its own.
+    // can. A host-managed request carries no key here, and only tokens of a
+    // known shape are masked; the host masks its own key.
     chat_completions_protocol.redactCompletionFailureDetail(alloc, &completed.completed.completion, request.credential.secret()) catch |err| {
         completed.deinit(alloc);
         return err;

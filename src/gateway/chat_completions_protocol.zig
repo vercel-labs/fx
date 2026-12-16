@@ -115,15 +115,15 @@ fn check_json_depth(text: []const u8) Error!void {
     if (json_depth.exceeds(text)) return error.JsonTooDeep;
 }
 
-/// Takes ownership of `body` and returns the caller-owned copy with
-/// `credential` masked, as `redact_error_detail` masks it: the detail reaches
-/// the turn, its events, and the saved session, so a server that quotes the
-/// request's own key back must not put it there. With no credential, returns
-/// `body` itself.
+/// Takes ownership of `body`, wipes it, and returns the caller-owned copy
+/// that `redact_error_detail` makes, with `credential` masked when there is
+/// one: the detail reaches the turn, its events, and the saved session, so a
+/// server that quotes a key back must not put it there. A host-managed
+/// request holds no credential, and its body is masked all the same.
 pub fn redactOwnedErrorBody(alloc: Allocator, body: []u8, credential: ?[]const u8) Allocator.Error![]u8 {
-    const secret = credential orelse return body;
     defer secret_wipe.zeroAndFree(alloc, body);
-    return redact_error_detail(alloc, body, &.{secret});
+    var slot: [1][]const u8 = undefined;
+    return redact_error_detail(alloc, body, secretList(&slot, credential));
 }
 
 /// Masks `credential` in the provider failure detail that `completion` owns,
@@ -139,11 +139,6 @@ pub fn redactCompletionFailureDetail(alloc: Allocator, completion: *types.ModelC
 
 test "an owned error body loses the credential it quotes, and stays bounded" {
     const alloc = std.testing.allocator;
-    const raw = try alloc.dupe(u8, "refused secret-token");
-    const kept = try redactOwnedErrorBody(alloc, raw, null);
-    defer alloc.free(kept);
-    try std.testing.expectEqual(raw.ptr, kept.ptr);
-
     const echoed = try alloc.dupe(u8, "{\"error\":{\"message\":\"refused secret-token\"}}");
     const masked = try redactOwnedErrorBody(alloc, echoed, "secret-token");
     defer alloc.free(masked);
@@ -160,6 +155,26 @@ test "an owned error body loses the credential it quotes, and stays bounded" {
     const empty = try redactOwnedErrorBody(alloc, try alloc.dupe(u8, ""), "");
     defer alloc.free(empty);
     try std.testing.expectEqualStrings("", empty);
+}
+
+test "an owned error body with no credential still loses every known token shape, and stays bounded" {
+    // A host-managed request holds no credential, and its refusal can quote
+    // tokens JSON-escaped in any field.
+    const alloc = std.testing.allocator;
+    const quoting = "{\"detail\":\"rejected \\u0076ck_HostCustomLeak01234567890 and 1\\/\\/0gHostCustomRefresh0123456789abcde\"}";
+    const masked = try redactOwnedErrorBody(alloc, try alloc.dupe(u8, quoting), null);
+    defer alloc.free(masked);
+    try std.testing.expectEqualStrings("{\"detail\":\"rejected [redacted] and [redacted]\"}", masked);
+
+    const plain = try redactOwnedErrorBody(alloc, try alloc.dupe(u8, "refused AIzaSyHostCustomLeak0123456789abcdefghij"), null);
+    defer alloc.free(plain);
+    try std.testing.expectEqualStrings("refused [redacted]", plain);
+
+    const huge = try alloc.alloc(u8, 1 << 20);
+    @memset(huge, 'x');
+    const bounded = try redactOwnedErrorBody(alloc, huge, null);
+    defer alloc.free(bounded);
+    try std.testing.expect(bounded.len < 128);
 }
 
 /// The longest provider error detail fx decodes and masks; a longer one
@@ -234,7 +249,12 @@ fn maskJsonSecrets(arena: Allocator, scratch: *std.heap.ArenaAllocator, value: *
 /// reset before this returns.
 fn maskSecretText(alloc: Allocator, scratch: *std.heap.ArenaAllocator, text: []const u8, forms: []const []const u8) Allocator.Error![]u8 {
     defer _ = scratch.reset(.retain_capacity);
-    const work = scratch.allocator();
+    return maskedCopy(alloc, scratch.allocator(), text, forms);
+}
+
+/// `text` masked as `maskSecretText` masks it. `alloc` owns the result, and
+/// `work`, an arena the caller frees, holds the copies made on the way.
+fn maskedCopy(alloc: Allocator, work: Allocator, text: []const u8, forms: []const []const u8) Allocator.Error![]u8 {
     const copy = try work.dupe(u8, text);
     try maskHeldForms(work, copy, forms);
     return alloc.dupe(u8, try text_utils.maskSecrets(work, copy));
@@ -276,18 +296,6 @@ const HeldForms = struct {
     }
 };
 
-/// Masks each of `secrets`, the keys a request sent, in the whole of `text`,
-/// in place, in both forms a server can quote one: as sent and JSON-escaped.
-/// This is the one way error text is masked before it is bounded, trimmed,
-/// parsed, decoded or cut (RULES.md R4.8): a cut made first can split a key
-/// and leave its first bytes, which no mask finds after.
-fn maskHeldSecrets(alloc: Allocator, text: []u8, secrets: []const []const u8) Allocator.Error!void {
-    if (text.len == 0 or secrets.len == 0) return;
-    const held = try HeldForms.init(alloc, secrets);
-    defer held.deinit(alloc);
-    try maskHeldForms(alloc, text, held.forms);
-}
-
 /// Masks every one of `forms` in the whole of `text`, in place, with
 /// asterisks. Every form is found in an unmasked copy of `text`, so a secret
 /// that holds a shorter one, or overlaps another, is masked whole in any
@@ -305,15 +313,22 @@ fn maskHeldForms(alloc: Allocator, text: []u8, forms: []const []const u8) Alloca
     }
 }
 
-/// A copy of `text` with each of `secrets` masked in the whole of it, as
-/// `maskHeldSecrets` masks them, for a caller that bounds, trims or cuts it
-/// next: a cut of this copy shows only asterisks of a secret it splits. The
-/// caller frees it with `zeroAndFree`.
+/// A copy of `text` with each of `secrets`, the keys a request sent, masked
+/// in the whole of it in both forms a server can quote one, as sent and
+/// JSON-escaped, and then every secret `text_utils.maskSecrets` knows. This
+/// is the one way error text is masked before it is bounded, trimmed,
+/// parsed, decoded or cut (RULES.md R4.8): a cut made first can split a key
+/// and leave its first bytes, which no mask finds after. A cut of this copy
+/// shows only asterisks of a held secret it splits, and no byte of another.
+/// The caller frees it with `zeroAndFree`.
 pub fn maskedForCut(alloc: Allocator, text: []const u8, secrets: []const []const u8) Allocator.Error![]u8 {
-    const copy = try alloc.dupe(u8, text);
-    errdefer secret_wipe.zeroAndFree(alloc, copy);
-    try maskHeldSecrets(alloc, copy, secrets);
-    return copy;
+    const held = try HeldForms.init(alloc, secrets);
+    defer held.deinit(alloc);
+    // Built through Wiping: the copies hold every secret `text` does.
+    var wiping: secret_wipe.Wiping = .init(alloc);
+    var scratch: std.heap.ArenaAllocator = .init(wiping.allocator());
+    defer scratch.deinit();
+    return maskedCopy(alloc, scratch.allocator(), text, held.forms);
 }
 
 /// `key` as a list of one secret, held in `slot`, or no secrets without a key.
@@ -345,6 +360,20 @@ test "a copy for a cut masks a secret the cut splits, and leaves text without on
     try std.testing.expectEqualStrings(text, none);
 }
 
+test "a copy for a cut masks a token of a known shape that the cut splits, with no key held" {
+    const alloc = std.testing.allocator;
+    const filler: [20]u8 = @splat('x');
+    // A cut at 33 would keep `vck_` and a few bytes, which no mask finds after.
+    const text: []const u8 = &filler ++ " refused vck_CutSplitLeak0123456789, then more";
+    const masked = try maskedForCut(alloc, text, &.{});
+    defer secret_wipe.zeroAndFree(alloc, masked);
+    try std.testing.expectEqualStrings(&filler ++ " refused [redacted], then more", masked);
+    // A held key is masked with asterisks as before, beside it.
+    const both = try maskedForCut(alloc, "SECRET_MARK and AIzaSyCutSplitLeak0123456789abcdefghijk", &.{"SECRET_MARK"});
+    defer secret_wipe.zeroAndFree(alloc, both);
+    try std.testing.expectEqualStrings("*********** and [redacted]", both);
+}
+
 test "held secrets are masked whole when one sits inside another or overlaps it, in any order" {
     const alloc = std.testing.allocator;
     const cases = [_]struct { secrets: []const []const u8, text: []const u8, masked: []const u8 }{
@@ -358,18 +387,18 @@ test "held secrets are masked whole when one sits inside another or overlaps it,
     };
     for (cases) |case| {
         errdefer std.debug.print("failed case: {s}\n", .{case.text});
-        const text = try alloc.dupe(u8, case.text);
-        defer alloc.free(text);
-        try maskHeldSecrets(alloc, text, case.secrets);
-        try std.testing.expectEqualStrings(case.masked, text);
+        const masked = try maskedForCut(alloc, case.text, case.secrets);
+        defer secret_wipe.zeroAndFree(alloc, masked);
+        try std.testing.expectEqualStrings(case.masked, masked);
     }
 }
 
-test "maskHeldSecrets wipes its unmasked copy and the escaped forms it builds" {
+test "maskedForCut wipes its unmasked copies and the escaped forms it builds" {
     var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
-    var text = "refused SECRET_MARK and SECRET\\\\MARK_TWO".*;
-    try maskHeldSecrets(scan.allocator(), &text, &.{ "SECRET_MARK", "SECRET\\MARK_TWO" });
-    try std.testing.expectEqualStrings("refused *********** and ****************", &text);
+    const alloc = scan.allocator();
+    const masked = try maskedForCut(alloc, "refused SECRET_MARK and SECRET\\\\MARK_TWO", &.{ "SECRET_MARK", "SECRET\\MARK_TWO" });
+    try std.testing.expectEqualStrings("refused *********** and ****************", masked);
+    secret_wipe.zeroAndFree(alloc, masked);
     try scan.expectWiped();
 }
 
@@ -502,8 +531,8 @@ test "chat completions error masking releases partial allocations" {
             defer alloc.free(invalid);
             const plain = try redact_error_detail(alloc, "rejected alpha/beta", &.{ "alpha/beta", "beta" });
             defer alloc.free(plain);
-            var text = "rejected alpha/beta".*;
-            try maskHeldSecrets(alloc, &text, &.{ "alpha", "alpha/beta" });
+            const masked = try maskedForCut(alloc, "rejected alpha/beta and vck_PartialAlloc0123456789", &.{ "alpha", "alpha/beta" });
+            secret_wipe.zeroAndFree(alloc, masked);
         }
     };
     try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, Probe.run, .{});
