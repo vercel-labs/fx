@@ -1669,7 +1669,7 @@ jobs:
           tests/tla/subagent/check.sh steer-queue stop-message main-mail main-mail-acp main-mail-handoff quiet-relay wait-nudge turn-stop view-waits-design-a view-waits-chart question-route
           tests/tla/turn_cancel/check.sh design-a design-b full-today full-reserved
           tests/tla/session/check.sh session-write session-write-witness-added-during-write session-write-witness-waits session-write-witness-relisted live-holds live-simulate live-witness-stale live-witness-idle-parent live-witness-open-fails-on-scan accepted-design-a accepted-design-a2 accepted-design-b
-          tests/tla/submit_gate/check.sh design design-held-starts record-design
+          tests/tla/submit_gate/check.sh design design-held-starts record-design record-design-fresh
 
   tla-subagent-drivers:
     name: TLA+ subagent and session-write drivers

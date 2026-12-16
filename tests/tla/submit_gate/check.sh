@@ -39,8 +39,12 @@
 # record-mutant-*.cfg plants one bug: the worker records a handed-over prompt
 # again, a Ctrl+C or a drop leaves its record open so a resume gives back a
 # prompt that left, a Ctrl+C withdraws the promoted prompt's record, and a
-# resume sends the prompts it gave back on its own. Every run ends once its
-# prompts and crashes are used up, so these configs pass -deadlock.
+# resume sends the prompts it gave back on its own. record-design-fresh starts
+# in a session with no folder yet, whose workspace draft keeps the prompts sent
+# before the first turn (FXC-2841); three more planted bugs clear that draft at
+# Enter (fx before FXC-2841), keep it after the session has its folder, or keep
+# a prompt a Ctrl+C took away. Every run ends once its prompts and crashes are
+# used up, so these configs pass -deadlock.
 #
 # The E2E tests "/trace runs while a prompt waits for a skill refresh that mod
 # pin locks hold back", "/new while a prompt waits for a skill refresh says
@@ -96,4 +100,8 @@ SubmitRecord record-mutant-keep-on-cancel LeftNeverRestored -deadlock
 SubmitRecord record-mutant-keep-on-drop LeftNeverRestored -deadlock
 SubmitRecord record-mutant-withdraw-promoted KeptAcrossCrash -deadlock
 SubmitRecord record-mutant-auto-send-restored NoAutoSend -deadlock
+SubmitRecord record-design-fresh - -deadlock
+SubmitRecord record-mutant-drop-draft-at-enter KeptAcrossCrash -deadlock
+SubmitRecord record-mutant-keep-draft-after-folder DraftOnlyBeforeFolder -deadlock
+SubmitRecord record-mutant-keep-draft-on-cancel LeftNeverRestored -deadlock
 CHECKS
