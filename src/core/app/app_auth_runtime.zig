@@ -2523,10 +2523,14 @@ pub fn Runtime(comptime App: type) type {
         fn rejectPendingPreparation(app: *App) !bool {
             if (comptime !@hasDecl(@TypeOf(app.auth), "providerPreparationPending")) return false;
             if (!app.auth.providerPreparationPending()) return false;
+            const switches_provider = app.auth.providerPreparationSwitchesProvider();
             try status_note.showOn(app, .{
-                .topic = "provider",
+                .topic = if (switches_provider) "provider" else "auth",
                 .tone = .neutral,
-                .body = "Provider preparation is still in progress. ctrl+c cancels.",
+                .body = if (switches_provider)
+                    "Provider preparation is still in progress. ctrl+c cancels."
+                else
+                    "A team change is still in progress. ctrl+c cancels.",
             });
             return true;
         }
@@ -2548,10 +2552,14 @@ pub fn Runtime(comptime App: type) type {
         fn beginPreparation(app: *App, input: auth_runtime.ProviderPreparationInput) !void {
             app.auth.beginProviderPreparation(app.alloc, input) catch |err| {
                 debug_trace.logf("provider", "preparation start failed err={s}", .{@errorName(err)});
+                const switches_provider = input.intent.switchesProvider();
                 try app.writeDomainNotice(.{
-                    .topic = "provider",
+                    .topic = if (switches_provider) "provider" else "auth",
                     .tone = .@"error",
-                    .body = "Could not start provider preparation. The current provider is unchanged.",
+                    .body = if (switches_provider)
+                        "Could not start provider preparation. The current provider is unchanged."
+                    else
+                        "Could not start the team change. The current team is unchanged.",
                 }, true);
                 return;
             };
@@ -4656,6 +4664,8 @@ const SignInSwitchApp = struct {
         }
     } = .{},
     shell: struct { render_requests: TestRenderRequests = .{} } = .{},
+    /// The topic of the latest notice, a static string.
+    notice_topic: []const u8 = "",
     transcript: std.ArrayList(u8) = .empty,
     waiting: std.ArrayList(*const agents.Agent) = .empty,
     /// The target's model list answers 503.
@@ -4673,6 +4683,7 @@ const SignInSwitchApp = struct {
     }
 
     pub fn writeDomainNotice(self: *SignInSwitchApp, notice: types.SemanticNotice, _: bool) !void {
+        self.notice_topic = notice.topic;
         try self.transcript.appendSlice(self.alloc, notice.body);
         try self.transcript.append(self.alloc, '\n');
     }
@@ -4944,6 +4955,10 @@ const BusySignInAuth = struct {
     preparation_pending: bool = false,
 
     pub fn providerPreparationPending(self: *const BusySignInAuth) bool {
+        return self.preparation_pending;
+    }
+
+    pub fn providerPreparationSwitchesProvider(self: *const BusySignInAuth) bool {
         return self.preparation_pending;
     }
 
@@ -5907,6 +5922,8 @@ const TestApp = struct {
     model_cache: TestModelCache = .{},
     model_cache_warmup_count: usize = 0,
     notice_write_count: usize = 0,
+    /// The topic of the latest notice, a static string.
+    notice_topic: []const u8 = "",
     transcript: std.ArrayList(u8) = .empty,
     test_url_opener: TestUrlOpener = .{},
     preference_write_count: usize = 0,
@@ -5954,6 +5971,7 @@ const TestApp = struct {
 
     pub fn writeDomainNotice(self: *TestApp, notice: types.SemanticNotice, _: bool) !void {
         self.notice_write_count += 1;
+        self.notice_topic = notice.topic;
         try self.transcript.appendSlice(self.alloc, notice.body);
         try self.transcript.append(self.alloc, '\n');
     }
@@ -7499,6 +7517,56 @@ test "a cancelled team change says the team is unchanged, and a team pick that t
         try std.testing.expect(!app.auth.providerPreparationPending());
         try std.testing.expect(std.mem.find(u8, app.transcript.items, case.notice) != null);
         try std.testing.expect(std.mem.find(u8, app.transcript.items, case.other) == null);
+    }
+}
+
+test "an action refused for a team change still preparing names the team change, and one for a provider switch names the provider" {
+    const cases = [_]struct { kind: auth_runtime.ProviderPreparationKind, activates_gateway: bool = false, topic: []const u8, notice: []const u8 }{
+        .{ .kind = .provider, .topic = "provider", .notice = "Provider preparation is still in progress. ctrl+c cancels.\n" },
+        // A team pick that turns AI Gateway on switches the provider.
+        .{ .kind = .team, .activates_gateway = true, .topic = "provider", .notice = "Provider preparation is still in progress. ctrl+c cancels.\n" },
+        .{ .kind = .team, .topic = "auth", .notice = "A team change is still in progress. ctrl+c cancels.\n" },
+    };
+    for (cases) |case| {
+        var app: TestApp = .{};
+        defer app.deinit();
+        app.auth.provider_preparation = case.kind;
+        app.auth.preparation_activates_gateway = case.activates_gateway;
+
+        try std.testing.expect(try Runtime(TestApp).rejectPendingPreparation(&app));
+
+        try std.testing.expectEqualStrings(case.notice, app.transcript.items);
+        try std.testing.expectEqualStrings(case.topic, app.notice_topic);
+    }
+}
+
+test "a team change that cannot start says the team is unchanged, and a team pick that turns AI Gateway on says the provider is" {
+    if (@import("builtin").single_threaded) return error.SkipZigTest;
+    const cases = [_]struct { activates_gateway: bool, topic: []const u8, notice: []const u8 }{
+        .{ .activates_gateway = false, .topic = "auth", .notice = "Could not start the team change. The current team is unchanged.\n" },
+        .{ .activates_gateway = true, .topic = "provider", .notice = "Could not start provider preparation. The current provider is unchanged.\n" },
+    };
+    for (cases) |case| {
+        const alloc = std.testing.allocator;
+        var app: SignInSwitchApp = .{ .workspace_root = "/tmp/workspace", .provider_selection = .init(alloc) };
+        defer app.deinit();
+        const input: auth_runtime.ProviderPreparationInput = .{
+            .intent = .{ .team = .{ .index = 0, .activate_gateway = case.activates_gateway } },
+            .catalog_provider = app.providerCatalog(.gateway).?,
+            .models_path = "/models",
+            .candidate = .{ .source = .ai_gateway_api_key, .token = @constCast("key") },
+        };
+        // A preparation that already runs makes the next one fail to start.
+        try app.auth.beginProviderPreparation(alloc, input);
+        defer {
+            _ = app.auth.cancelProviderPreparation();
+            app.auth.stopProviderPreparation();
+        }
+
+        try Runtime(SignInSwitchApp).beginPreparation(&app, input);
+
+        try std.testing.expectEqualStrings(case.notice, app.transcript.items);
+        try std.testing.expectEqualStrings(case.topic, app.notice_topic);
     }
 }
 
