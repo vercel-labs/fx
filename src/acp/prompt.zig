@@ -290,6 +290,7 @@ const CommandOutputTail = struct {
 };
 
 const PublishedToolCall = struct {
+    action: ?tool_call_presentation.Action = null,
     card: ToolCallCard,
     state: enum { announcing, published, failed } = .announcing,
     err: anyerror = error.Unexpected,
@@ -665,8 +666,11 @@ const AcpContext = struct {
         {
             self.published_tool_calls_mutex.lockUncancelable(io);
             defer self.published_tool_calls_mutex.unlock(io);
-            var keys = self.published_tool_calls.keyIterator();
-            while (keys.next()) |key| self.alloc.free(key.*);
+            var cards = self.published_tool_calls.iterator();
+            while (cards.next()) |entry| {
+                self.alloc.free(entry.key_ptr.*);
+                if (entry.value_ptr.action) |action| self.alloc.free(action.target);
+            }
             self.published_tool_calls.deinit(self.alloc);
         }
         // Taken only after the card lock is released, so the two never nest.
@@ -965,7 +969,10 @@ const AcpContext = struct {
             if (try self.awaitPublishedToolCallLocked(call.id)) |published| return published;
             try self.published_tool_calls.ensureUnusedCapacity(self.alloc, 1);
             const id_copy = try self.alloc.dupe(u8, call.id);
-            self.published_tool_calls.putAssumeCapacity(id_copy, .{ .card = card_state, .state = .announcing });
+            errdefer self.alloc.free(id_copy);
+            var action = tool_call_presentation.progressAction(shown, mcp_identity, title);
+            if (action) |*item| item.target = try self.alloc.dupe(u8, item.target);
+            self.published_tool_calls.putAssumeCapacity(id_copy, .{ .card = card_state, .state = .announcing, .action = action });
             break :blk id_copy;
         };
 
@@ -1022,7 +1029,11 @@ const AcpContext = struct {
         self.published_tool_calls_mutex.lockUncancelable(io_mod.getIo());
         defer self.published_tool_calls_mutex.unlock(io_mod.getIo());
         if (self.published_tool_calls.getPtr(tool_call_id)) |entry| {
-            if (entry.state == .published) entry.card = .finished;
+            if (entry.state == .published) {
+                entry.card = .finished;
+                if (entry.action) |action| self.alloc.free(action.target);
+                entry.action = null;
+            }
         }
     }
 
@@ -1046,7 +1057,7 @@ const AcpContext = struct {
             }
         }
         for (open_ids.items) |call_id| {
-            self.sendToolCallError(call_id, text) catch |err| {
+            self.sendToolCallFinal(call_id, if (std.mem.eql(u8, text, "Cancelled")) .cancelled else .failed, text, null) catch |err| {
                 debug_trace.logf("acp", "tool call card left open call_id={s} err={s}", .{ call_id, @errorName(err) });
             };
         }
@@ -1182,16 +1193,27 @@ const AcpContext = struct {
         try self.sendToolCallFinal(tool_call_id, if (failed) .failed else .completed, shown, command_result_json);
     }
 
+    fn finalToolTitle(self: *AcpContext, id: []const u8, end: tool_call_presentation.End) Allocator.Error!?[]u8 {
+        self.published_tool_calls_mutex.lockUncancelable(io_mod.getIo());
+        defer self.published_tool_calls_mutex.unlock(io_mod.getIo());
+        const card = self.published_tool_calls.get(id) orelse return null;
+        const action = card.action orelse return null;
+        return try tool_call_presentation.finalTitle(self.alloc, action, end);
+    }
+
     /// A call's final update. Its text is the tool's whole output, which a
     /// client often shows in place of the output it streamed, so it loses
     /// its escapes as the streamed output does (`stripAnsiAlloc`).
-    fn sendToolCallFinal(self: *AcpContext, tool_call_id: []const u8, status: acp_types.ToolCallStatus, text: ?[]const u8, command_result_json: ?[]const u8) !void {
+    fn sendToolCallFinal(self: *AcpContext, tool_call_id: []const u8, end: tool_call_presentation.End, text: ?[]const u8, command_result_json: ?[]const u8) !void {
         try self.finishCommandOutput(tool_call_id);
         const plain = if (text) |value| try stripAnsiAlloc(self.alloc, value) else null;
         defer if (plain) |value| if (value.ptr != text.?.ptr) self.alloc.free(value);
         var out: std.Io.Writer.Allocating = .init(self.alloc);
         defer out.deinit();
-        try acp_types.writeToolCallUpdateWithCommandResult(&out.writer, tool_call_id, status, plain, command_result_json);
+        const title = try self.finalToolTitle(tool_call_id, end);
+        defer if (title) |value| self.alloc.free(value);
+        const status: acp_types.ToolCallStatus = if (end == .completed) .completed else .failed;
+        try acp_types.writeTitledToolCallUpdate(&out.writer, tool_call_id, status, plain, command_result_json, title);
         try self.sendUpdate(out.writer.buffered());
         self.markCardFinished(tool_call_id);
     }
@@ -5222,10 +5244,12 @@ fn sendAuthorizedToolCallError(
     ctx: *AcpContext,
     _: agent_runtime.ToolExecutionRequest,
     acp_id: []const u8,
-    _: anyerror,
+    err: anyerror,
     err_text: []const u8,
 ) void {
-    ctx.sendToolCallError(acp_id, err_text) catch {};
+    ctx.sendToolCallFinal(acp_id, if (err == error.Cancelled) .cancelled else .failed, err_text, null) catch |send_err| {
+        debug_trace.logf("acp", "tool error update not sent call_id={s} err={s}", .{ acp_id, @errorName(send_err) });
+    };
 }
 
 fn completeAuthorizedToolCallTransport(
@@ -10029,6 +10053,7 @@ test "ACP finishes each open tool-call card once when a turn is cancelled" {
             .arguments_json = "{\"path\":\"README.md\"}",
         } });
     }
+    _ = try ctx.sendToolCallPending(alloc, .{ .id = "list", .name = "toolbox", .arguments_json = "{\"search\":\"\",\"server\":\"slack\"}" });
     try ctx.sendToolCallCompletedWithCommandResult("ran", "read", null);
     ctx.finishOpenToolCalls("Cancelled");
     ctx.finishOpenToolCalls("Cancelled");
@@ -10038,7 +10063,7 @@ test "ACP finishes each open tool-call card once when a turn is cancelled" {
     defer captured_file.close(io_mod.getIo());
     const captured = try io_mod.readFileToEnd(alloc, &captured_file, 64 * 1024);
     var lines = std.mem.splitScalar(u8, captured, '\n');
-    var finals: [2]usize = .{ 0, 0 };
+    var finals: [3]usize = .{ 0, 0, 0 };
     while (lines.next()) |line| {
         if (line.len == 0) continue;
         const parsed = try std.json.parseFromSlice(std.json.Value, alloc, line, .{});
@@ -10048,6 +10073,10 @@ test "ACP finishes each open tool-call card once when a turn is cancelled" {
         if (std.mem.eql(u8, update.get("toolCallId").?.string, "ran")) {
             try std.testing.expectEqualStrings("completed", status);
             finals[0] += 1;
+        } else if (std.mem.eql(u8, update.get("toolCallId").?.string, "list")) {
+            try std.testing.expectEqualStrings("failed", status);
+            try std.testing.expectEqualStrings("Cancelled listing Slack tools", (update.get("title") orelse return error.MissingTitle).string);
+            finals[2] += 1;
         } else {
             try std.testing.expectEqualStrings("failed", status);
             try std.testing.expectEqualStrings(
@@ -10057,7 +10086,7 @@ test "ACP finishes each open tool-call card once when a turn is cancelled" {
             finals[1] += 1;
         }
     }
-    try std.testing.expectEqual([2]usize{ 1, 1 }, finals);
+    try std.testing.expectEqual([3]usize{ 1, 1, 1 }, finals);
 }
 
 test "ACP propagateGrant stores deduped runtime session grants" {

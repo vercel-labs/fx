@@ -89,6 +89,27 @@ pub fn shownCall(arena: Allocator, call: ToolCall) Allocator.Error!ToolCall {
     return shown;
 }
 
+pub const Action = mcp_tool_words.Action;
+pub const End = enum { completed, failed, cancelled };
+
+/// Only fx's own action titles change with status. A server's title is its own.
+pub fn progressAction(call: ToolCall, identity: ?catalog_state.ToolIdentity, title: []const u8) ?mcp_tool_words.Action {
+    if (identity) |known| {
+        if (!toolbox.isCall(call.name) and (known.title != null or std.mem.eql(u8, known.tool, title))) return null;
+    } else if (!toolbox.isCall(call.name) and !types.isMcpToolName(call.name) and !std.mem.eql(u8, call.name, "read_tool_result")) return null;
+    return mcp_tool_words.fromProgress(title);
+}
+
+/// The caller owns the returned title.
+pub fn finalTitle(alloc: Allocator, action: mcp_tool_words.Action, end: End) Allocator.Error![]u8 {
+    const verb = action.verb;
+    return switch (end) {
+        .completed => alloc.print("{s} {s}", .{ verb.done, action.target }),
+        .failed => alloc.print("Couldn't {s} {s}", .{ verb.base, action.target }),
+        .cancelled => alloc.print("Cancelled {c}{s} {s}", .{ std.ascii.toLower(verb.active[0]), verb.active[1..], action.target }),
+    };
+}
+
 pub const ToolCallPresentation = struct {
     title: []const u8,
     meta: acp_types.ToolCallMeta,
@@ -314,6 +335,10 @@ test "describeToolCall flags internal discovery and names MCP identity" {
     const messages = try describeToolCall(registry, arena, .{ .id = "messages", .name = "mcp_slack_slack_search_messages", .arguments_json = "{}" }, .{ .server = &service, .tool = &search_name });
     try std.testing.expectEqualStrings("Searching Slack messages", messages.title);
     try std.testing.expectEqualStrings("slack_search_messages", messages.meta.mcp.?.tool);
+    const action = mcp_tool_words.fromProgress(messages.title).?;
+    try std.testing.expectEqualStrings("Searched Slack messages", try finalTitle(arena, action, .completed));
+    try std.testing.expectEqualStrings("Couldn't search Slack messages", try finalTitle(arena, action, .failed));
+    try std.testing.expectEqualStrings("Cancelled searching Slack messages", try finalTitle(arena, action, .cancelled));
 
     var server_name = "mini".*;
     var tool_name = "browser_eval".*;

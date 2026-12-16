@@ -3529,6 +3529,29 @@ exec "$FX_MCP_FIXTURE_RUNTIME" "$FX_MCP_FIXTURE_PATH"`,
     expect(readWire(root.wireLogPath).filter((entry) => entry.message.method === "tools/call")).toEqual([]);
   }, 40_000);
 
+  test.skipIf(!tmuxAvailable())("a saved fx ask keeps MCP labels after the server is removed", async () => {
+    const root = createRoot("ask-resume-labels", MODERN_FIXTURE, { expectedElicitation: "both" });
+    configureFixtureServer(root, "slack", { FX_MCP_INITIAL_TOOL_NAME: "slack_search_messages" });
+    const alias = "mcp_slack_slack_search_messages";
+    const active = startFakeGateway([
+      fakeGatewayToolCall("select", "toolbox", { open: alias }),
+      fakeGatewayToolCall("search", "toolbox", { run: alias, arguments: { text: "hello" } }),
+      fakeGatewayFinalText("ASK_LABELS_DONE"),
+    ], { models: [{ id: MODEL, type: "language", tags: ["tool-use"] }] });
+    gateway = active;
+    const env = fixtureEnv(root, active);
+    const result = await runFx(["ask", "--auto", "--json", "Search messages."], { cwd: root.workspace, env, timeoutMs: 30_000 });
+    expect(result.code).toBe(0);
+    writeFileSync(join(root.home, ".fx", "mcp.json"), JSON.stringify({ mcp: {} }));
+    tui = await TmuxSession.create({ cmd: `${JSON.stringify(FX_BIN)} --resume last`, isolated: true, cwd: root.workspace, width: 120, height: 32, env });
+    await tui.waitForComposer(15_000);
+    await tui.waitForText("ASK_LABELS_DONE", 10_000);
+    const rows = await tui.captureFullScrollback();
+    expect(rows).toContain("Loaded Slack message search");
+    expect(rows).toContain("Searched Slack messages");
+    expect(readWire(root.wireLogPath).filter((entry) => entry.message.method === "tools/call")).toHaveLength(1);
+  }, 60_000);
+
   // Names a review found read wrong, or as no server, before each call's
   // server and tool were recorded.
   const namedCalls: Array<{ label: string; server: string; tool: string; decision: "clear" | "caution"; row: string }> = [

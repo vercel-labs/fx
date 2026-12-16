@@ -2152,6 +2152,7 @@ fn sendExecutionHistory(
 }
 
 pub const ReplayToolCall = struct {
+    final_title: ?[]const u8 = null,
     id: []const u8,
     name: []const u8,
     title: []const u8,
@@ -2251,6 +2252,10 @@ pub fn planToolCallFrame(
         if (types.isMcpToolName(target)) shown.mcp_server_hint = mcp_tool_words.serverHint(target, try h.catalog.serverNames(arena));
     };
     const presentation = try tool_call_presentation.describeToolCall(registry, arena, shown, mcp_identity);
+    const final_title = if (result) |saved| blk: {
+        const action = tool_call_presentation.progressAction(shown, mcp_identity, presentation.title) orelse break :blk null;
+        break :blk try tool_call_presentation.finalTitle(arena, action, if (saved.status == .success) .completed else .failed);
+    } else null;
     const masked_arguments = try agent_execution_memory.redactToolArgumentsJson(arena, shown.name, shown.arguments_json);
     // Parsed with the arena and returned in the frame; no deinit, the caller's
     // arena frees it in bulk.
@@ -2267,6 +2272,7 @@ pub fn planToolCallFrame(
         .id = call.id,
         .name = name,
         .title = presentation.title,
+        .final_title = final_title,
         .meta = presentation.meta,
         .kind = tool_call_presentation.mapToolKind(name),
         .status = replayStatus(result),
@@ -2395,7 +2401,7 @@ fn sendHistoryToolCall(
     try buffer.writer.writeAll("{\"sessionId\":");
     try writeJsonStr(session_id, &buffer.writer);
     try buffer.writer.writeAll(",\"update\":");
-    try acp_types.writeToolCallUpdate(&buffer.writer, call.id, call.status, call.content_text);
+    try acp_types.writeTitledToolCallUpdate(&buffer.writer, call.id, call.status, call.content_text, null, call.final_title);
     try buffer.writer.writeAll("}");
     try out.send(alloc, buffer.writer.buffered(), null);
 }
