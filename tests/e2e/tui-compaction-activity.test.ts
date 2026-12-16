@@ -1447,7 +1447,8 @@ async function readAroundNotice(middle: NoticeMiddle) {
       await live.waitForPane((pane) => pane.includes(NOTICE_REJECTION) && pane.includes("press Esc"), 15_000);
       await live.sendKeys("Enter");
     } else if (middle === "effort") {
-      await live.waitForPane((pane) => pane.includes("● Read a.txt") && /Working \(/.test(pane), 15_000);
+      // The step after the first read keeps the row on Running.
+      await live.waitForPane((pane) => pane.includes("● Read a.txt") && /Running \(/.test(pane), 15_000);
       await until(() => steps === 2, "the second read's request");
       await live.sendText("/effort high");
       await live.waitForText("Next turn will use reasoning effort high", 10_000);

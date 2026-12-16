@@ -9,6 +9,7 @@ const builtin = @import("builtin");
 const poll_once = @import("../../core/shared/poll_once.zig");
 const std = @import("std");
 const debug_trace = @import("../../core/shared/debug_trace.zig");
+const loop_trace = @import("../../core/shared/loop_trace.zig");
 const io_mod = @import("../../core/shared/io.zig");
 const record_tape = @import("../../core/workspace/record_tape.zig");
 const types = @import("../../core/shared/types.zig");
@@ -339,6 +340,8 @@ pub const OwedBytes = struct {
 /// took only part of is the frame commit's to recover (`terminal_diff`
 /// recoverPartialFrame), which owes its cleanup here (`oweFrameBytes`).
 pub fn writeFrameBytes(shell: anytype, metrics: *Metrics, bytes: []const u8) terminal_diff.FrameSinkWriteResult {
+    const write = loop_trace.span(.write);
+    defer write.end();
     const Shell = @TypeOf(shell.*);
     // One write takes the owed frame tail, then owed control bytes, then
     // `bytes`, in that strict order, so none of `bytes` goes out while any

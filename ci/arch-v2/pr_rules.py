@@ -29,6 +29,11 @@ FILE_END = re.compile(r"\.[A-Za-z][A-Za-z0-9]*$")
 TOP_FOLDERS = ("src", "sdk", "tests", "scripts", "ci", "docs", "benchmarks", ".github")
 # One pattern of a shell case arm.
 CASE_WORD = re.compile(r"[^\s|()]+")
+# The files that name each unit test group by its path from src/, with no
+# file extension, such as "core/app": scripts/arch-move.py renames a group
+# whose tested files all move, and its seconds stay as they are.
+GROUP_FILES = ("scripts/unit_test_weights.json",)
+GROUP_LINE = re.compile(r'^(\s*)"\w+(?:/\w+)*"(:\s*[0-9.]+,?)$')
 
 
 @dataclasses.dataclass(frozen=True)
@@ -98,10 +103,10 @@ def is_path(word: str, quoted: bool) -> bool:
 def without_paths(line: str) -> str:
     line = QUOTED_WORD.sub(lambda m: '"<path>"' if is_path(m.group(2), True) else m.group(0), line)
     line = BARE_WORD.sub(lambda m: "<path>" if is_path(m.group(0), False) else m.group(0), line).rstrip()
-    return without_arm_paths(line)
+    return _without_arm_paths(line)
 
 
-def without_arm_paths(line: str) -> str:
+def _without_arm_paths(line: str) -> str:
     """A line that ends a shell case arm's patterns, without the paths at its
     end: scripts/arch-move.py adds a moved file to the arm whose glob took
     it, so CI starts the same jobs for it. Only a whole line of patterns
@@ -125,7 +130,12 @@ def only_paths_changed(change: FileChange) -> bool:
     mode change has no lines, so it fails too."""
     if change.opaque:
         return False
-    return all(list(map(without_paths, removed)) == list(map(without_paths, added)) for removed, added in change.hunks)
+    names_groups = change.new_path in GROUP_FILES
+
+    def plain(line: str) -> str:
+        return without_paths(GROUP_LINE.sub(r'\1"<group>"\2', line) if names_groups else line)
+
+    return all(list(map(plain, removed)) == list(map(plain, added)) for removed, added in change.hunks)
 
 
 def kind_problems(kind: str, changes: list[FileChange]) -> list[str]:
@@ -174,8 +184,9 @@ def diff_changes(repo: pathlib.Path, base: str, head: str) -> list[FileChange]:
     -z`, which never quotes a name; the lines come from the patch, which lists
     the files in the same order. git lists a type change, such as a file that
     became a symlink, once by name but writes it as two patches, the old file
-    deleted and the new one added, so it takes both."""
-    common = ["--no-color", "--no-ext-diff", "-M", f"{base}...{head}"]
+    deleted and the new one added, so it takes both. `-l0` lifts the limit on
+    rename detection, so a large move is still a move."""
+    common = ["--no-color", "--no-ext-diff", "-M", "-l0", "--end-of-options", f"{base}...{head}"]
     names = git(repo, "diff", "--name-status", "-z", *common)
     patch = git(repo, "diff", "-U0", "--src-prefix=a/", "--dst-prefix=b/", *common)
     entries = parse_name_status(names)

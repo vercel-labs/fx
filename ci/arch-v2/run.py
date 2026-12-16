@@ -38,6 +38,7 @@ import pr_rules  # noqa: E402
 import size_report  # noqa: E402
 import size_rule  # noqa: E402
 from scripts import check_architecture_lane as lane  # noqa: E402
+from scripts.zig_imports import display  # noqa: E402
 
 LABEL = lane.LABEL
 # Binary Size takes up to 45 minutes.
@@ -80,17 +81,19 @@ def architecture_report(repo: pathlib.Path, base: str, head: str, body: str) -> 
     failures += pr_rules.frozen_problems(changes)
     if kind is not None:
         failures += pr_rules.kind_problems(kind, changes)
-    return [f"kind: {kind or 'unknown'}, {len(changes)} files changed"], failures
+    # Each failure is one line that may name a path, so a line break in the
+    # path is escaped too.
+    return [f"kind: {kind or 'unknown'}, {len(changes)} files changed"], [display(failure) for failure in failures]
 
 
 def lane_report(repo: pathlib.Path, base: str, head: str) -> tuple[list[str], list[str]]:
     try:
         found = lane.problems(repo, base, head)
     except lane.LaneError as error:
-        return ["lane check: cannot run"], [f"lane check: {error}"]
+        return ["lane check: cannot run"], [f"lane check: {display(str(error))}"]
     if not found:
         return ["lane check: passes"], []
-    return [f"lane check: {len(found)} problems"], [f"lane check: {line}; {lane.HOW_TO_FIX}" for line in found]
+    return [f"lane check: {len(found)} problems"], [f"lane check: {display(line)}; {lane.HOW_TO_FIX}" for line in found]
 
 
 def ci(args: argparse.Namespace) -> int:
@@ -126,8 +129,11 @@ def show(lines: list[str], failures: list[str]) -> None:
     text = "\n".join(lines)
     if failures:
         text += "\n\nFailures:\n" + "\n".join(f"- {failure}" for failure in failures)
-    # A path that is not UTF-8 reads as lone surrogates, which no UTF-8
-    # writer takes.
+    # A check's output keeps its line breaks; every other character that
+    # drives a terminal or changes the layout is escaped (RULES.md R4.6).
+    text = "\n".join(display(line) for line in text.split("\n"))
+    # display shows a byte that is not UTF-8 as \xNN. A lone surrogate from
+    # the event JSON stands for no byte, and no UTF-8 writer takes it.
     text = LONE_SURROGATE.sub("\ufffd", text)
     print(text)
     summary = os.environ.get("GITHUB_STEP_SUMMARY")
