@@ -1989,6 +1989,49 @@ describe("ACP session pair rule, row by row against fx ask", () => {
     expect(results).toEqual(expected);
   }, 180_000);
 
+  // A session that started on the Token Pass default keeps it as its own
+  // model, so a session/load in a new fx acp runs and shows the model the
+  // session ran, not fx's own AI Gateway default.
+  test("a session that started on the Token Pass default goes on with it after session/load", async () => {
+    const tokenPassDefault = "deepseek/deepseek-v4.1-flash";
+    const root = createIsolatedRoot("fx-acp-token-pass-load-");
+    const gateway = startDynamicFakeGateway(() => finalText("TOKEN_PASS_LOAD_OK"), {
+      models: tokenPassCatalog(true),
+      usage: tokenPassCreditsReply(true),
+      titleResponses: Array.from({ length: 4 }, () => finalText("Token Pass Load Title")),
+    } as any);
+    try {
+      writeFileSync(join(root.home, ".fx", "settings.json"), JSON.stringify({ auto_upgrade: false }));
+      const env = { ...fakeGatewayEnv(root, gateway), FX_MODEL: undefined };
+      const turn = async (savedId: string | null) => {
+        const acp = await AcpClient.create({ cwd: root.workspace, env });
+        try {
+          await acp.request("initialize", { protocolVersion: 1, clientCapabilities: {} });
+          const opened = await acp.request(savedId ? "session/load" : "session/new", { ...(savedId ? { sessionId: savedId } : {}), cwd: root.workspace, mcpServers: [] }) as any;
+          if (opened.error) throw new Error(JSON.stringify(opened));
+          const sessionId: string = savedId ?? opened.result.sessionId;
+          const shown = opened.result.configOptions.find((option: any) => option.id === "model").currentValue;
+          const since = gateway.requests.length;
+          const prompted = await acp.request("session/prompt", { sessionId, prompt: [{ type: "text", text: "Which model answers?" }] }) as any;
+          if (prompted.error) throw new Error(JSON.stringify(prompted));
+          const sent = gateway.requests.slice(since).map((request) => request.headers.get("ai-language-model-id"));
+          acp.endStdin();
+          await acp.waitForExit();
+          return { sessionId, shown, sent };
+        } finally { await acp.close(); }
+      };
+      const created = await turn(null);
+      const loaded = await turn(created.sessionId);
+      expect({ created: { shown: created.shown, sent: created.sent }, loaded: { shown: loaded.shown, sent: loaded.sent } }).toEqual({
+        created: { shown: tokenPassDefault, sent: [tokenPassDefault] },
+        loaded: { shown: tokenPassDefault, sent: [tokenPassDefault] },
+      });
+    } finally {
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  }, 60_000);
+
   // Rows S1 to S24: a speed flag of `fx acp` sets the speed of every new
   // session, as it does for `fx ask`, also over the Token Pass start model,
   // which turns off only the speeds no flag set. Each flag runs over the
@@ -14214,6 +14257,60 @@ describe("acp: model-independent", () => {
       LIVE_TIMEOUT,
     );
   }
+
+  // Before, an ACP session's host had no folder for the names of each server's tools, so it neither kept them nor named
+  // them at the next launch, as the terminal app and fx ask do.
+  test(
+    "ACP keeps the names of a server's tools, and the next session names them while the server has not answered",
+    async () => {
+      const root = createIsolatedRoot("fx-acp-saved-tool-names-");
+      const hold = join(root.root, "hold");
+      // While `hold` is there, the server waits before it starts, so it answers nothing.
+      const server = {
+        name: "fixture",
+        command: "/bin/sh",
+        args: ["-c", 'while [ -e "$FX_TEST_HOLD" ]; do sleep 0.05; done; exec "$0" "$1"', process.execPath, MCP_STDIO_FIXTURE],
+        env: [{ name: "FX_TEST_HOLD", value: hold }],
+        // A server that is always loaded is waited for before the turn; this one's tools show in the toolbox menu.
+        _meta: { fx: { shared: false, alwaysLoaded: false } },
+      };
+      const gateway = startFakeGateway([
+        fakeGatewayToolCall("open_echo", "toolbox", { open: "mcp_fixture_echo" }),
+        finalText("LISTED"),
+        finalText("NAMED"),
+      ]);
+      const savedDir = join(root.home, ".fx", "mcp-tools");
+      const startSession = async () => {
+        const started = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
+        await started.request("initialize", { protocolVersion: 1 }, 1);
+        const created = await started.request("session/new", { cwd: root.workspace, mcpServers: [server] }, 2) as any;
+        expect(created.error).toBeUndefined();
+        return started;
+      };
+      let client: AcpClient | undefined;
+      try {
+        client = await startSession();
+        const listed = await runPrompt(client, "Open the fixture's echo tool.", TIMEOUT);
+        expect(listed.promptResult.result.stopReason).toBe("end_turn");
+        await client.close();
+        const files = existsSync(savedDir) ? readdirSync(savedDir) : [];
+        expect(files).toHaveLength(1);
+        expect(JSON.parse(readFileSync(join(savedDir, files[0]!), "utf8"))).toEqual({ version: 1, names: ["echo"] });
+
+        writeFileSync(hold, "");
+        client = await startSession();
+        const named = await runPrompt(client, "Which MCP tools are there?", TIMEOUT);
+        expect(named.promptResult.result.stopReason).toBe("end_turn");
+        expect(acpTaggedBlock(gateway.requests.at(-1)!.body, "toolbox")).toContain("- fixture (1 tool): echo");
+      } finally {
+        rmSync(hold, { force: true });
+        await client?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    60_000,
+  );
 
   // Each tool's title, as the server lists it: a title wrapped in VT and FF is trimmed; one with VT or FF inside, or only
   // those, falls back to the tool's name; a tool with no usable title shows its annotation title.

@@ -5479,6 +5479,7 @@ fn recordToolCallRejected(
     model_output: []const u8,
     display_output: ?[]const u8,
     command_result_json: ?[]const u8,
+    _: debug_trace.TraceContext,
 ) !void {
     const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
     // A card gets one final update. A call named like a provider search is
@@ -5501,6 +5502,7 @@ fn recordToolCallFailed(
     model_output: []const u8,
     display_output: ?[]const u8,
     command_result_json: ?[]const u8,
+    _: debug_trace.TraceContext,
 ) !void {
     const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
     const acp_id = try pendingToolCallId(ctx, arena, call);
@@ -7381,7 +7383,7 @@ test "FXC-2427: recordToolCallFailed passes OutOfMemory up when its card cannot 
     var ctx = AcpContext{ .alloc = alloc, .state = &state, .session_id = "session_1" };
     defer ctx.deinitPublishedToolCalls();
     const call: ToolCall = .{ .id = "call_1", .name = "read_file", .arguments_json = "{\"path\":\"a.txt\"}" };
-    try std.testing.expectError(error.OutOfMemory, recordToolCallFailed(&ctx, failing.allocator(), call, "failed", null, null));
+    try std.testing.expectError(error.OutOfMemory, recordToolCallFailed(&ctx, failing.allocator(), call, "failed", null, null, .{}));
 }
 
 test "FXC-2427: recordToolCallRejected passes OutOfMemory up when its card cannot be announced" {
@@ -7397,7 +7399,7 @@ test "FXC-2427: recordToolCallRejected passes OutOfMemory up when its card canno
     var ctx = AcpContext{ .alloc = alloc, .state = &state, .session_id = "session_1" };
     defer ctx.deinitPublishedToolCalls();
     const call: ToolCall = .{ .id = "call_1", .name = "read_file", .arguments_json = "{\"path\":\"a.txt\"}" };
-    try std.testing.expectError(error.OutOfMemory, recordToolCallRejected(&ctx, failing.allocator(), call, "refused", null, null));
+    try std.testing.expectError(error.OutOfMemory, recordToolCallRejected(&ctx, failing.allocator(), call, "refused", null, null, .{}));
 }
 
 test "FXC-2427: executeToolCall passes OutOfMemory up when its card cannot be announced" {
@@ -10136,13 +10138,13 @@ test "ACP rejection of a finished provider search sends no second card or update
         .id = "streamed_search",
         .name = "exa_search",
         .arguments_json = "{}",
-    }, "Unsupported tool: exa_search", null, null);
+    }, "Unsupported tool: exa_search", null, null, .{});
     try recordToolCallRejected(&ctx, alloc, .{
         .id = "final_search",
         .provisional_id = "streamed_search",
         .name = "exa_search",
         .arguments_json = "{}",
-    }, "Unsupported tool: exa_search", null, null);
+    }, "Unsupported tool: exa_search", null, null, .{});
     try capture.sync(io_mod.getIo());
 
     var captured_file = try tmp.dir.openFile(io_mod.getIo(), "acp-rejected-search.jsonl", .{});

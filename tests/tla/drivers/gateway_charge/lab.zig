@@ -134,7 +134,7 @@ const Lab = struct {
 
     fn record(self: *Lab, index: usize) !void {
         const completion = &(self.requests[index].completion orelse return error.NotFinished);
-        self.recordReceipt(index, &.init(completion.usage, completion.price, completion.generation_id));
+        self.recordReceipt(index, &completion.receipt());
     }
 
     /// The native transport's stop (`keepStoppedReceipt`), then the
