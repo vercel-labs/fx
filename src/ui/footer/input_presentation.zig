@@ -906,6 +906,15 @@ pub fn composeResumeMenuHintRow(alloc: Allocator, width: u16, ctrl_c_pending: bo
 /// fx's hint line: the widest of `variants` that fits, or the warning that
 /// a second Ctrl+C exits.
 pub fn composeVariantHintRow(alloc: Allocator, width: u16, ctrl_c_pending: bool, variants: []const []const u8) !std.ArrayList(u8) {
+    return composeStyledVariantHintRow(alloc, width, ctrl_c_pending, variants, ui_render.dim_style);
+}
+
+pub fn composeActivityHintRow(alloc: Allocator, width: u16, ctrl_c_pending: bool, activity: render_input.AgentsMenuProjection) !std.ArrayList(u8) {
+    const variants = @import("agents_menu_presentation.zig").hintVariants(activity);
+    return composeStyledVariantHintRow(alloc, width, ctrl_c_pending, variants, if (activity.close_armed) ui_render.red_style else ui_render.dim_style);
+}
+
+fn composeStyledVariantHintRow(alloc: Allocator, width: u16, ctrl_c_pending: bool, variants: []const []const u8, style: []const u8) !std.ArrayList(u8) {
     var row: std.ArrayList(u8) = .empty;
     errdefer row.deinit(alloc);
     if (ctrl_c_pending) {
@@ -914,7 +923,7 @@ pub fn composeVariantHintRow(alloc: Allocator, width: u16, ctrl_c_pending: bool,
         try row.appendSlice(alloc, ui_render.reset_style);
         return row;
     }
-    try row.appendSlice(alloc, ui_render.dim_style);
+    try row.appendSlice(alloc, style);
     try row_text.appendClipped(alloc, &row, widestFittingHint(variants, width), width);
     try row.appendSlice(alloc, ui_render.reset_style);
     return row;

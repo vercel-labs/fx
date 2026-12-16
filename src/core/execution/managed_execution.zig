@@ -417,7 +417,7 @@ pub const RunningShell = struct {
     folder: []const u8,
     output: []const u8,
     started_ms: i64,
-    quiet_ms: i64,
+    last_output_ms: i64,
     backend: contract.Backend,
     stopping: bool,
 };
@@ -1765,7 +1765,6 @@ pub const Runtime = struct {
         self.mutex.lockUncancelable(zio);
         defer self.mutex.unlock(zio);
         var rows: std.ArrayList(RunningShell) = .empty;
-        const now = io_mod.milliTimestamp();
         for (self.entries) |candidate| {
             const entry = candidate orelse continue;
             if (entry.monitor_owned) continue;
@@ -1778,7 +1777,7 @@ pub const Runtime = struct {
                 .folder = try arena.dupe(u8, entry.cwd[0..@min(entry.cwd.len, std.Io.Dir.max_path_bytes)]),
                 .output = try arena.dupe(u8, entry.shell_tail[0..entry.shell_tail_len]),
                 .started_ms = entry.started_ms,
-                .quiet_ms = @max(0, now -| entry.last_output_ms),
+                .last_output_ms = entry.last_output_ms,
                 .backend = entry.backend(),
                 .stopping = entry.state == .stopping,
             });

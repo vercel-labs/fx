@@ -231,7 +231,16 @@ pub const AgentStateTone = enum {
     needs_user,
 };
 
-pub const ActivityTab = enum { all, agents, shells, monitors };
+pub const ActivityTab = enum {
+    all,
+    agents,
+    shells,
+    monitors,
+
+    pub fn count(monitors_enabled: bool) usize {
+        return std.enums.values(ActivityTab).len - @as(usize, @intFromBool(!monitors_enabled));
+    }
+};
 pub const ActivityKind = enum { agent, shell, monitor };
 
 pub const AgentsMenuRow = struct {
@@ -264,14 +273,30 @@ pub const AgentsMenuRow = struct {
     effort: []const u8 = "",
 };
 
+/// Borrowed from the Activity snapshot. Only the highlighted work is wrapped.
+pub const ActivityWork = struct {
+    pub const Fact = struct { label: []const u8, value: []const u8 };
+    status: []const u8,
+    monitor_kind: ?[]const u8 = null,
+    facts: []const Fact,
+    command_label: []const u8 = "command",
+    command: []const u8,
+    /// Null for monitors, empty for a silent shell.
+    output: ?[]const u8 = null,
+};
+
+pub const ActivityPreview = struct {
+    work: ActivityWork,
+    command_lines: []const []const u8,
+    output_lines: []const []const u8,
+};
+
 /// The agent list ↓ and Ctrl+X open: every open agent in switch order, each
 /// instance followed by its own subagents.
 pub const AgentsMenuProjection = struct {
     tab: ActivityTab = .all,
     monitors_enabled: bool = false,
-    /// Borrowed plain-text lines replace the list when nonempty.
-    detail: []const []const u8 = &.{},
-    detail_scroll: usize = 0,
+    preview: ?ActivityPreview = null,
     rows: []const AgentsMenuRow = &.{},
     selected: usize = 0,
     window_start: usize = 0,
@@ -288,7 +313,7 @@ pub const AgentsMenuProjection = struct {
 
     /// A search that matches nothing still shows the list, with no rows.
     pub fn active(self: AgentsMenuProjection) bool {
-        return self.rows.len > 0 or self.search.len > 0 or self.tab != .all or self.detail.len > 0;
+        return self.rows.len > 0 or self.search.len > 0 or self.tab != .all;
     }
 };
 

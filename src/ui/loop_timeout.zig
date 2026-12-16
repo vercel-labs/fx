@@ -28,6 +28,7 @@ pub const Facts = struct {
     /// Milliseconds until the wait row next changes (`waitRowWakeMs`), or
     /// null with no wait row. The loop sleeps no longer than this.
     wait_row_wake_ms: ?i32 = null,
+    activity_wake_ms: ?i32 = null,
     /// How long until the footer's status note goes, so the loop wakes to take it away (`status_note.zig`).
     status_note_wake_ms: ?i32 = null,
     /// How long until the box's unsent text is due to be written, so the loop
@@ -68,6 +69,7 @@ pub fn timeoutMs(facts: Facts) i32 {
     else
         idle_ms;
     var timeout = base;
+    if (facts.activity_wake_ms) |wake_ms| timeout = @min(timeout, @max(0, wake_ms));
     if (facts.wait_row_wake_ms) |wake_ms| timeout = @min(timeout, @max(0, wake_ms));
     if (facts.status_note_wake_ms) |wake_ms| timeout = @min(timeout, @max(0, wake_ms));
     if (facts.draft_wake_ms) |wake_ms| timeout = @min(timeout, @max(0, wake_ms));
@@ -123,6 +125,7 @@ test "timeoutMs returns active 8 ms timeout for each active fact" {
 
 test "a wait row wakes the loop at its next change, and never later than the loop would wake anyway" {
     // An idle loop waits only until the wait row's next blink or second.
+    try std.testing.expectEqual(@as(i32, 7), timeoutMs(.{ .activity_wake_ms = 7 }));
     try std.testing.expectEqual(@as(i32, 120), timeoutMs(.{ .wait_row_wake_ms = 120 }));
     try std.testing.expectEqual(@as(i32, 0), timeoutMs(.{ .wait_row_wake_ms = 0 }));
     try std.testing.expectEqual(idle_ms, timeoutMs(.{ .wait_row_wake_ms = 400 }));

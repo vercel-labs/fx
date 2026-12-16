@@ -2146,6 +2146,7 @@ const App = struct {
             .gesture_armed = self.anyInputGestureArmed(),
             .resize_pending = resize_interlock.resizePending() or !shell_runtime.resizeLifecycleIdle(&self.shell),
             .open_ui_waiting = self.openUiWaitingForBackground(),
+            .activity_wake_ms = self.instances.agents_menu.clockWakeMs(io_mod.milliTimestamp()),
             .wait_row_wake_ms = self.shell.render_requests.waitRowWakeMs(io_mod.milliTimestamp()),
             .status_note_wake_ms = self.status_note.wakeMs(io_mod.milliTimestamp()),
             .draft_wake_ms = self.main_agent.session_persistence.draft.wakeMs(io_mod.milliTimestamp()),
@@ -10528,15 +10529,16 @@ const NullSinkApp = struct {
     }
 };
 
-test "Activity requests a fresh footer when a shell disappears from details" {
-    try expectShellSettlementFrame(true);
+test "Activity hovering a shell preserves the screen and removes the card on exit" {
+    try expectShellSettlementFrame(true, false);
+    try expectShellSettlementFrame(true, true);
 }
 
 test "Activity requests a fresh footer when a stopped shell leaves the list" {
-    try expectShellSettlementFrame(false);
+    try expectShellSettlementFrame(false, false);
 }
 
-fn expectShellSettlementFrame(detail: bool) !void {
+fn expectShellSettlementFrame(hover: bool, from_other: bool) !void {
     const alloc = std.testing.allocator;
     var fixture: NullSinkApp = undefined;
     try fixture.init(alloc);
@@ -10555,26 +10557,49 @@ fn expectShellSettlementFrame(detail: bool) !void {
     });
     defer started.deinit(alloc);
     try executions.commitDelivery("shell-1", started.reservation_id);
+    // In the second case, fx 2 is on screen but the row above belongs to fx 1.
+    if (from_other) app.agent_on_screen = try addTestInstanceAgent(app, "second");
     const menu = &app.instances.agents_menu;
     menu.open = true;
-    menu.tab = .shells;
     defer menu.deinit(alloc);
+    _ = try app.shell.appendRawTranscriptEntry(alloc, "unchanged answer");
+    const before = try alloc.dupe(u8, app.shell.notebook.transcript.items);
+    defer alloc.free(before);
+    const screen = app.agent_on_screen;
     const list = app.agentsMenuProjection();
-    try std.testing.expectEqual(1, list.rows.len);
-    try std.testing.expectEqual(false, list.selected_closable);
-    const hints = @import("ui/footer/agents_menu_presentation.zig").hintVariants;
-    for (hints(list)) |hint| try std.testing.expect(std.mem.find(u8, hint, "delete close") == null);
-    if (detail) {
-        try std.testing.expect(try App.AgentsAppRuntime.submitMenu(app));
+    try std.testing.expectEqual(@as(usize, if (from_other) 3 else 2), list.rows.len);
+    try std.testing.expect(list.preview == null);
+    if (hover) {
+        app.shell.render_requests = .{};
+        try std.testing.expect(try App.AgentsAppRuntime.moveMenu(app, if (from_other) -1 else 1, 18));
+        try std.testing.expect(app.shell.render_requests.hasReason(.footer));
+        try std.testing.expectEqual(1, app.shell.render_requests.pending_reasons.count());
+        try std.testing.expectEqual(screen, app.agent_on_screen);
+        try std.testing.expectEqualStrings(before, app.shell.notebook.transcript.items);
         const shown = app.agentsMenuProjection();
-        try std.testing.expect(shown.detail.len > 0);
-        for (hints(shown)) |hint| try std.testing.expect(std.mem.find(u8, hint, "enter stop shell") == null);
+        try std.testing.expect(shown.preview != null);
+        try std.testing.expectEqualStrings(shown.preview.?.work.status, shown.rows[shown.selected].state);
+        try std.testing.expectEqualStrings("", shown.rows[shown.selected].last);
+        try std.testing.expectEqual(false, shown.selected_closable);
+        for (@import("ui/footer/agents_menu_presentation.zig").hintVariants(shown)) |hint| {
+            try std.testing.expect(std.mem.find(u8, hint, "delete") == null);
+            try std.testing.expect(std.mem.find(u8, hint, "enter") == null);
+        }
+        try std.testing.expect(try App.AgentsAppRuntime.submitMenu(app));
+        try std.testing.expect(menu.open);
+        try std.testing.expectEqual(screen, app.agent_on_screen);
+        try std.testing.expectEqualStrings(before, app.shell.notebook.transcript.items);
+        try std.testing.expect(app.agentsMenuProjection().preview != null);
     }
     App.AgentsAppRuntime.noteFinishedTurns(app);
     app.shell.render_requests = .{};
-    executions.observeTtyState("shell-1", if (detail) .lost else .{ .stopped = null });
+    executions.observeTtyState("shell-1", if (hover) .lost else .{ .stopped = null });
     try std.testing.expectEqual(0, executions.runningShellCount());
     App.AgentsAppRuntime.noteFinishedTurns(app);
+    const ended = app.agentsMenuProjection();
+    try std.testing.expect(ended.preview == null);
+    try std.testing.expectEqual(@as(usize, if (from_other) 2 else 1), ended.rows.len);
+    try std.testing.expectEqual(@as(usize, @intFromBool(from_other)), ended.selected);
     try std.testing.expect(app.shell.render_requests.hasReason(.footer));
     app.shell.render_requests = .{};
     App.AgentsAppRuntime.noteFinishedTurns(app);

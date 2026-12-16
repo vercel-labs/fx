@@ -669,7 +669,8 @@ pub fn CompletionRuntime(comptime App: type) type {
             if (comptime !@hasDecl(App, "openAgentsMenu")) return false;
             const runtime = app_agents_runtime.Runtime(App);
             if (!runtime.menuActive(app)) return false;
-            return try runtime.moveMenu(app, delta, try inlineMenuRowBudget(app, agent, agents_menu_presentation.max_inline_rows));
+            const budget = try footerRowBudget(app, agent);
+            return try runtime.moveMenuWithBudget(app, delta, .init(app.shell.layout.rows, budget.input_extra, budget.banner_rows));
         }
 
         fn routeForkMenuMove(app: *App, agent: *AppAgent, delta: i32) !bool {

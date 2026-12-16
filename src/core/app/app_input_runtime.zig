@@ -3240,14 +3240,11 @@ pub fn Runtime(comptime App: type) type {
         /// list. Returns whether the list took `event`.
         fn routeAgentsMenuInput(app: *App, event: input_action.TerminalInputEvent, named_key: bool) !bool {
             if (comptime !@hasDecl(App, "openAgentsMenu")) return false;
-            const activity = app_agents_runtime.Runtime(App);
             if (!agentsMenuActive(app)) return false;
             const agent = agents.screenAgentOf(app);
             // The sign-in picker covers the list, and takes the keys.
             if (composer_menus.top(app, agent) != .agents) return false;
-            const detail = activity.activityDetailActive(app);
             const close_key = agentsMenuCloseKey(event);
-            if (detail and close_key != null) return true;
             // Only a key press ends an armed close or a run: a mouse report or
             // a Kitty key release, such as the first Delete's own, is not one.
             if (agentsMenuKeyPress(event, named_key)) {
@@ -3259,7 +3256,7 @@ pub fn Runtime(comptime App: type) type {
                 .paste_byte => return false,
                 .raw => |raw| switch (raw.byte) {
                     '\r' => _ = try submitAgentsMenuSelection(app),
-                    '\t' => if (!detail) activity.cycleActivityTab(app),
+                    '\t' => return false,
                     127, 8 => if (agentsMenuSearching(app)) {
                         noteAgentsMenuSearchEdit(app, .backspace);
                         return false;
@@ -3271,10 +3268,10 @@ pub fn Runtime(comptime App: type) type {
                         _ = try backAgentsMenu(app);
                     },
                     24 => _ = try backAgentsMenu(app),
-                    ' '...'~' => return detail,
+                    ' '...'~' => return false,
                     10 => _ = try completion_rt.routeAgentsMenuMove(app, agent, 1),
                     11 => _ = try completion_rt.routeAgentsMenuMove(app, agent, -1),
-                    else => if (raw.byte >= 0x80) return detail,
+                    else => if (raw.byte >= 0x80) return false,
                 },
                 .action => |decoded| switch (decoded.action) {
                     .cursor_up => _ = try completion_rt.routeAgentsMenuMove(app, agent, -1),
@@ -3285,11 +3282,9 @@ pub fn Runtime(comptime App: type) type {
                     } else {
                         _ = try pressAgentsMenuClose(app, .delete);
                     },
-                    .cursor_left, .cursor_right => return detail,
+                    .cursor_left, .cursor_right => return false,
                     .escape => {
-                        if (!activity.backActivityDetail(app)) {
-                            if (agentsMenuSearching(app)) clearAgentsMenuSearch(app) else _ = try backAgentsMenu(app);
-                        }
+                        if (agentsMenuSearching(app)) clearAgentsMenuSearch(app) else _ = try backAgentsMenu(app);
                         _ = disarmEscapeClear(app);
                     },
                     .open_activity => {
@@ -3301,7 +3296,7 @@ pub fn Runtime(comptime App: type) type {
                         return false;
                     },
                     // Replayed as the byte it stands for, which comes back here.
-                    .remapped_byte, .mouse_wheel, .mouse_pointer => return false,
+                    .toggle_permission_mode, .remapped_byte, .mouse_wheel, .mouse_pointer => return false,
                     else => {},
                 },
             }
@@ -4902,11 +4897,10 @@ pub fn Runtime(comptime App: type) type {
         }
 
         /// `/effort` and `/mcp` own Tab, as `/model` does, though they have
-        /// no tabs, and their queries are never commands to complete. The
-        /// agent list takes Tab itself (`routeAgentsMenuInput`).
+        /// no tabs, and their queries are never commands to complete.
         fn tabComposerMenu(app: *App, agent: *AppAgent, menu: ComposerMenu, delta: i32) !MenuTab {
             const changed = switch (menu) {
-                .agents => false,
+                .agents => if (app_agents_runtime.Runtime(App).cycleActivityTab(app, delta)) true else return .ignored,
                 // The model list open under the Model row cycles its provider tab.
                 .settings => cycleSettingsMenuCategory(app, delta) or cycleModelMenuProvider(app, delta),
                 .model => cycleModelMenuProvider(app, delta),
@@ -5982,10 +5976,7 @@ const RoutingFakeApp = struct {
     upgrader: RoutingUpgradeStatus = .{},
     instances: struct {
         first_open: bool = true,
-        agents_menu: struct {
-            open: bool = false,
-            draft: ?composer_stash.State = null,
-        } = .{},
+        agents_menu: app_agents_runtime.AgentsMenu = .{},
     } = .{},
     main_agent: struct {
         pending_images: std.ArrayList(types.ImageAttachment) = .empty,
@@ -6922,7 +6913,7 @@ const RoutingMenuAnswers = struct {
 /// agent list and `/mcp` take no ↓, ←, or Enter, and `/skills` has no row
 /// for ↓ to move to.
 const routing_menu_answers = std.enums.EnumArray(ComposerMenu, RoutingMenuAnswers).init(.{
-    .agents = .{ .typed_byte_is_search = false, .newline_refused_for = "agents", .ctrl_p_blocked_by = "agents_menu_active", .tab = .passed, .shift_tab = .passed, .down_moves = false, .left_taken = false, .enter_taken = false, .escape_closes = false, .ctrl_c = .passed, .ctrl_d_closes = false },
+    .agents = .{ .typed_byte_is_search = false, .newline_refused_for = "agents", .ctrl_p_blocked_by = "agents_menu_active", .tab = .changed, .shift_tab = .changed, .down_moves = false, .left_taken = false, .enter_taken = false, .escape_closes = false, .ctrl_c = .passed, .ctrl_d_closes = false },
     .settings = .{ .typed_byte_is_search = true, .newline_refused_for = "settings", .ctrl_p_blocked_by = "settings_menu_active", .tab = .changed, .shift_tab = .changed, .down_moves = true, .left_taken = true, .enter_taken = true, .escape_closes = true, .ctrl_c = .closed, .ctrl_d_closes = true },
     .model = .{ .typed_byte_is_search = true, .newline_refused_for = "model", .ctrl_p_blocked_by = null, .tab = .changed, .shift_tab = .changed, .down_moves = true, .left_taken = false, .enter_taken = true, .escape_closes = true, .ctrl_c = .closed, .ctrl_d_closes = true },
     .help = .{ .typed_byte_is_search = true, .newline_refused_for = "help", .ctrl_p_blocked_by = "help_menu_active", .tab = .changed, .shift_tab = .changed, .down_moves = true, .left_taken = false, .enter_taken = true, .escape_closes = true, .ctrl_c = .closed, .ctrl_d_closes = true },
@@ -6937,6 +6928,23 @@ const routing_menu_answers = std.enums.EnumArray(ComposerMenu, RoutingMenuAnswer
 fn expectOptionalString(expected: ?[]const u8, actual: ?[]const u8) !void {
     if (expected) |text| return std.testing.expectEqualStrings(text, actual orelse return error.TestExpectedEqual);
     try std.testing.expectEqual(@as(?[]const u8, null), actual);
+}
+
+test "Activity owns both tab keys on work rows without changing permissions" {
+    var app = try RoutingFakeApp.init(std.testing.allocator);
+    defer app.deinit();
+    const menu = &app.instances.agents_menu;
+    menu.open = true;
+    const mode = app.permission_engine.mode;
+    try feedRoutingBytes(&app, "\x1b[Z");
+    try std.testing.expectEqual(.shells, menu.tab);
+    try std.testing.expectEqual(mode, app.permission_engine.mode);
+    try feedRoutingBytes(&app, "\x1b[Z");
+    try std.testing.expectEqual(.agents, menu.tab);
+    try std.testing.expectEqual(mode, app.permission_engine.mode);
+    try feedRoutingBytes(&app, "\t");
+    try std.testing.expectEqual(.shells, menu.tab);
+    try std.testing.expectEqual(mode, app.permission_engine.mode);
 }
 
 test "every composer menu answers every key and closes" {

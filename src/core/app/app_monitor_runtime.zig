@@ -25,18 +25,17 @@ const app_permission_runtime = @import("app_permission_runtime.zig");
 const app_session_runtime = @import("app_session_runtime.zig");
 const types = @import("../shared/types.zig");
 
-const agents_menu_presentation = @import("../../ui/footer/agents_menu_presentation.zig");
 const render_input = @import("../../ui/footer/render_input.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const event = monitor.event;
 
 pub const ActivityMonitor = struct {
     row: render_input.AgentsMenuRow,
-    command: []const u8,
-    detail: []const []const u8,
+    work: render_input.ActivityWork,
+    counting_down: bool,
 };
 
-fn activityMonitor(arena: std.mem.Allocator, item: monitor.menu.Row, next_ms: ?i64, now_ms: i64, width: u16) !ActivityMonitor {
+fn activityMonitor(arena: std.mem.Allocator, item: monitor.menu.Row, next_ms: ?i64, clock: app_agents_runtime.ActivityClock) !ActivityMonitor {
     const safe = text_utils.terminalSafeTextLine;
     const title = try arena.print("{f}", .{safe(if (item.label.len > 0) item.label else item.body)});
     const events = try arena.print("{d}/{d}", .{ item.events_emitted, monitor.max_events });
@@ -45,23 +44,23 @@ fn activityMonitor(arena: std.mem.Allocator, item: monitor.menu.Row, next_ms: ?i
         .scheduled_command => try arena.print("every {f}", .{safe(item.every orelse "")}),
         .reminder => try arena.print("reminder {f}", .{safe(item.every orelse "")}),
     };
-    const state = if (next_ms) |next| if (next > now_ms) try arena.print("next in {d}s", .{@divCeil(next -| now_ms, 1000)}) else "running" else "running";
-    var lines: std.ArrayList([]const u8) = .empty;
-    const kind = monitor.menu.kindLabel(item.kind);
-    try lines.append(arena, try arena.print("kind      {s}", .{kind}));
-    if (item.every) |every| try lines.append(arena, try arena.print("every     {f}", .{safe(every)}));
-    if (item.until) |until| try lines.append(arena, try arena.print("until     {f}", .{safe(until)}));
-    try lines.append(arena, try arena.print("events    {s}", .{events}));
-    if (item.log_path) |path| try lines.append(arena, try arena.print("log       {f}", .{safe(path)}));
-    try lines.append(arena, "");
-    try lines.append(arena, if (item.kind == .reminder) "prompt" else "command");
-    try lines.appendSlice(arena, try agents_menu_presentation.detailBody(arena, item.body, width));
-    try lines.append(arena, "");
-    try lines.append(arena, try arena.print("Stop monitor      /monitor stop {s}", .{item.id}));
+    const remaining = if (next_ms) |next| clock.remaining(next) else 0;
+    const state = if (remaining > 0) try arena.print("next in {d}s", .{remaining}) else "running";
+    var facts: std.ArrayList(render_input.ActivityWork.Fact) = .empty;
+    if (item.every) |every| try facts.append(arena, .{ .label = "every", .value = every });
+    if (item.until) |until| try facts.append(arena, .{ .label = "until", .value = until });
+    try facts.append(arena, .{ .label = "events", .value = events });
+    if (item.log_path) |path| try facts.append(arena, .{ .label = "log", .value = path });
     return .{
         .row = .{ .kind = .monitor, .name = item.id, .title = title, .state = state, .last = timing },
-        .command = item.body,
-        .detail = lines.items,
+        .work = .{
+            .status = state,
+            .monitor_kind = monitor.menu.kindLabel(item.kind),
+            .facts = facts.items,
+            .command_label = if (item.kind == .reminder) "prompt" else "command",
+            .command = item.body,
+        },
+        .counting_down = remaining > 0,
     };
 }
 
@@ -75,11 +74,16 @@ test "activity monitor reminder rounds up and preserves prompt lines" {
         .label = try arena.dupe(u8, "stretch"),
         .body = try arena.dupe(u8, "stand\nwalk"),
         .every = try arena.dupe(u8, "1m"),
-    }, 2001, 1000, 80);
+    }, 2001, .init(1000));
     try std.testing.expectEqualStrings("next in 2s", result.row.state);
     try std.testing.expectEqualStrings("reminder 1m", result.row.last);
-    try std.testing.expectEqualStrings("prompt", result.detail[4]);
-    try std.testing.expectEqualStrings("walk", result.detail[6]);
+    try std.testing.expectEqualStrings("reminder", result.work.monitor_kind.?);
+    try std.testing.expectEqualStrings("next in 2s", result.work.status);
+    try std.testing.expectEqualStrings("every", result.work.facts[0].label);
+    try std.testing.expectEqualStrings("events", result.work.facts[1].label);
+    try std.testing.expectEqualStrings("prompt", result.work.command_label);
+    try std.testing.expectEqualStrings("stand\nwalk", result.work.command);
+    try std.testing.expect(result.work.output == null);
 }
 const saved = monitor.saved;
 const output_log = monitor.output_log;
@@ -168,13 +172,12 @@ pub fn Runtime(comptime App: type) type {
         }
 
         /// All rows and detail lines live in the caller's Activity arena.
-        pub fn activityRows(agent: *AppAgent, arena: std.mem.Allocator, width: u16) ![]const ActivityMonitor {
+        pub fn activityRows(agent: *AppAgent, arena: std.mem.Allocator, clock: app_agents_runtime.ActivityClock) ![]const ActivityMonitor {
             // Suppress the legacy menu's disk probe on the render path.
             const items = try agent.monitors.snapshotMenuRows(arena, null, null);
             if (items.len == 0) return &.{};
             const seen = try agent.monitors.seen(arena);
             const rows = try arena.alloc(ActivityMonitor, items.len);
-            const now = io_mod.milliTimestamp();
             const home = io_mod.homeDir();
             const session = Session.activeSessionId(agent);
             for (items, rows) |*item, *row| {
@@ -187,7 +190,7 @@ pub fn Runtime(comptime App: type) type {
                 const next = for (seen) |entry| {
                     if (std.mem.eql(u8, entry.id, item.id)) break if (entry.exec_id.len == 0) entry.next_run_ms else null;
                 } else null;
-                row.* = try activityMonitor(arena, item.*, next, now, width);
+                row.* = try activityMonitor(arena, item.*, next, clock);
             }
             return rows;
         }
@@ -991,4 +994,21 @@ test "noticeTarget routes visible notices directly, hidden notices via visitScre
     try std.testing.expectEqual(NoticeRoute.visible_direct, noticeTarget(true, true));
     try std.testing.expectEqual(NoticeRoute.hidden_visit, noticeTarget(false, false));
     try std.testing.expectEqual(NoticeRoute.defer_handoff, noticeTarget(false, true));
+}
+
+test "Activity monitor countdown and shell elapsed change on the same boundary" {
+    var storage = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer storage.deinit();
+    const arena = storage.allocator();
+    const item: monitor.menu.Row = .{ .kind = .reminder, .id = try arena.dupe(u8, "mon-1"), .label = try arena.dupe(u8, "stretch"), .body = try arena.dupe(u8, "walk") };
+    const before = app_agents_runtime.ActivityClock.init(2999);
+    const after = app_agents_runtime.ActivityClock.init(3000);
+    const before_row = try activityMonitor(arena, item, 4200, before);
+    try std.testing.expectEqualStrings("next in 3s", before_row.row.state);
+    try std.testing.expectEqualStrings(before_row.row.state, before_row.work.status);
+    try std.testing.expectEqual(1, before.elapsed(1750));
+    const after_row = try activityMonitor(arena, item, 4200, after);
+    try std.testing.expectEqualStrings("next in 2s", after_row.row.state);
+    try std.testing.expectEqualStrings(after_row.row.state, after_row.work.status);
+    try std.testing.expectEqual(2, after.elapsed(1750));
 }

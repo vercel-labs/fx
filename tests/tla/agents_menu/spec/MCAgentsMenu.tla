@@ -50,19 +50,32 @@ ActivityRefresh ==
            /\ onScreen' = IF target \in Instances \/ (Mutation = "preview_work" /\ target \in Work)
                           THEN target ELSE onScreen
            /\ act' = "list"
-    /\ UNCHANGED <<open, origin, searching, hidden, run, pressed>>
+           /\ open' = TRUE
+           /\ origin' = onScreen
+    /\ UNCHANGED <<searching, hidden, run, pressed>>
+
+\* Hover can start from the original session or a previously previewed agent.
+ActivityHover ==
+    /\ act = "list"
+    /\ sel' \in Range(order) \cap Work
+    /\ origin' = onScreen
+    /\ onScreen' = IF Mutation = "preview_work" THEN sel' ELSE onScreen
+    /\ armed' = None
+    /\ act' = "hover"
+    /\ UNCHANGED <<order, open, searching, hidden, run, pressed>>
 
 ActivityEnter ==
-    /\ act = "list" /\ sel # None
-    /\ act' = IF sel \in Work THEN "details" ELSE "switch"
+    /\ act \in {"list", "hover"} /\ sel # None
+    /\ act' = IF sel \in Work THEN "ignored" ELSE "switch"
+    /\ open' = (sel \in Work)
     /\ armed' = None
-    /\ UNCHANGED <<order, onScreen, open, sel, origin, searching, hidden, run, pressed>>
+    /\ UNCHANGED <<order, onScreen, sel, origin, searching, hidden, run, pressed>>
 
-ActivitySpec == ActivityInit /\ [][ActivityRefresh \/ ActivityEnter]_vars
-ActivityScreen == onScreen = IF sel \in Instances THEN sel ELSE InstanceOrder[1]
+ActivitySpec == ActivityInit /\ [][ActivityRefresh \/ ActivityHover \/ ActivityEnter]_vars
+ActivityScreen == act # "init" => onScreen = IF sel \in Instances THEN sel ELSE origin
 ActivitySelection == act # "init" =>
     /\ IF order = <<>> THEN sel = None ELSE sel \in Range(order)
     /\ armed # None => armed = sel /\ armed \in Work
-    /\ act = "details" => sel \in Work
+    /\ sel \in Work => open /\ act \in {"list", "hover", "ignored"}
     /\ act = "switch" => sel = onScreen
 ====

@@ -143,19 +143,24 @@ const detail_line_max_bytes = 64 * 1024;
 /// Encodes untrusted text (escaping ESC/control bytes while keeping explicit
 /// line breaks) and wraps each line strictly to `cols` terminal columns without
 /// splitting a grapheme or an escape sequence like `\x1b`.
-pub fn wrapTerminalSafeText(arena: Allocator, text: []const u8, cols: usize) ![]const []const u8 {
+fn wrapTerminalSafeText(arena: Allocator, text: []const u8, cols: usize) ![]const []const u8 {
+    return wrapTerminalSafeLines(arena, text, cols, std.math.maxInt(usize));
+}
+
+pub fn wrapTerminalSafeLines(arena: Allocator, text: []const u8, cols: usize, max_lines: usize) ![]const []const u8 {
     var out: std.ArrayList([]const u8) = .empty;
     var raw_lines = std.mem.splitScalar(u8, text, '\n');
     while (raw_lines.next()) |raw_line| {
+        if (out.items.len >= max_lines) break;
         const clean_line = std.mem.trimEnd(u8, raw_line, "\r");
         const safe = try text_utils.encodeTerminalSafeInline(arena, clean_line, detail_line_max_bytes);
         var rest: []const u8 = safe.bytes;
         if (rest.len == 0) continue;
-        while (rest.len > 0) {
+        while (rest.len > 0 and out.items.len < max_lines) {
             const cut = nextWrapped(&rest, cols);
             try out.append(arena, cut);
         }
-        if (safe.truncated) try out.append(arena, "…");
+        if (safe.truncated and out.items.len < max_lines) try out.append(arena, "…");
     }
     if (out.items.len == 0) try out.append(arena, "(empty)");
     return out.items;

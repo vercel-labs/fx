@@ -1335,7 +1335,7 @@ scenario("a monitor's id in the trace holds no label, command, or prompt text, a
   expect(listed).toContain("SECRET_TOKEN=sk_live");
 });
 
-for (const exit of ["external kill in details", "confirmed Delete"] as const) {
+for (const exit of ["external kill while hovered", "confirmed Delete"] as const) {
   scenario(`Activity removes a settled shell without further input: ${exit}`, async (profile) => {
     const pidFile = join(profile.workspace, "shell.pid");
     profile.script("Start a loop.", [
@@ -1351,22 +1351,27 @@ for (const exit of ["external kill in details", "confirmed Delete"] as const) {
     const pid = await pidWrittenTo(pidFile);
     await session.sendText("/shells");
     await session.waitForText("[Shells]", 10_000);
-    if (exit === "external kill in details") {
-      await session.sendKeys("Enter");
-      const detail = await session.waitForText("enter stop shell", 10_000);
-      const elapsed = /^  ran +\S+/m.exec(detail)?.[0];
+    if (exit === "external kill while hovered") {
+      const preview = await session.waitForText("─ $ shell-", 10_000);
+      expect(preview).toContain("delete stop");
+      const header = /^  status: running (\S+)$/m;
+      const elapsed = header.exec(preview)?.[1];
       expect(elapsed).toBeDefined();
-      await session.waitForPane((pane) => /^  ran +\S+/m.test(pane) && /^  ran +\S+/m.exec(pane)?.[0] !== elapsed, 10_000);
+      expect(preview).toMatch(/^  folder: .+\n  command: echo/m);
+      expect(preview).toContain("output: no output yet");
+      expect(preview).not.toContain("quiet:");
+      const tick = await session.waitForPane((pane) => header.test(pane) && header.exec(pane)?.[1] !== elapsed, 10_000);
+      expect(/^  \$ shell-1 .*running (\S+)$/m.exec(tick)?.[1]).toBe(header.exec(tick)?.[1]);
       signalProcess(pid, "SIGKILL");
     } else {
       await session.sendKeys("DC");
-      await session.waitForText("press delete again to close this shell", 10_000);
+      await session.waitForText("press delete again to stop this shell", 10_000);
       await session.sendKeys("DC");
     }
     await waitFor(() => !processAlive(pid), "shell process to exit", 10_000);
     const empty = await session.waitForText("No shells are running.", 10_000);
     expect(empty).toContain("[Shells]");
-    expect(empty).not.toContain("enter stop shell");
+    expect(empty).not.toContain("─ $ shell-");
     expect(empty).not.toMatch(/^  \$ shell-/m);
     await session.sendKeys("Escape");
     await session.waitForPane((pane) => !pane.includes("[Shells]"), 10_000);
@@ -1390,16 +1395,16 @@ scenario("Activity removes a read-only tty shell after its command exits", async
   await session.waitForPane((pane) => footerRow(pane).endsWith("1 shell · main ↓"), 10_000);
   await session.sendText("/shells");
   const list = await session.waitForText("[Shells]", 10_000);
-  expect(list).toMatch(/^  \$ shell-.*running/m);
-  expect(list).not.toContain("delete close");
+  expect(list).toMatch(/^  \$ shell-.*running \d+s$/m);
+  expect(list).toContain("─ $ shell-");
+  expect(list).not.toContain("delete stop");
+  expect(list).not.toContain("enter open");
   await session.sendKeys("DC");
   await session.sendKeys("DC");
   await session.sendKeys("Enter");
-  const detail = await session.waitForText("↑↓ scroll", 10_000);
-  expect(detail).not.toContain("enter stop shell");
+  await session.sendKeys("BTab");
+  await session.waitForText("[Agents]", 10_000);
   expect(processAlive(pid)).toBe(true);
-  await session.sendKeys("Escape");
-  await session.waitForText("[Shells]", 10_000);
   await session.sendKeys("Escape");
   await session.waitForText("1 shell · main ↓", 10_000);
   signalProcess(pid, "SIGKILL");
@@ -1409,6 +1414,37 @@ scenario("Activity removes a read-only tty shell after its command exits", async
   await session.waitForText("No shells are running.", 10_000);
   await session.sendKeys("Escape");
   await session.waitForPane((pane) => !pane.includes("[Shells]"), 10_000);
+  await shell.quit();
+});
+
+scenario("Activity Shift+Tab wraps across empty and searched tabs without switching permission mode", async (profile) => {
+  const shell = await profile.launch();
+  const { session } = shell;
+  await session.sendText("/activity");
+  await session.waitForText("[All]", 10_000);
+  await session.sendKeys("BTab");
+  const monitors = await session.waitForText("[Monitors]", 10_000);
+  expect(monitors).toContain("No monitors are running.");
+  await session.resizeWindow(40, 24, 200);
+  await session.sendKeys("BTab");
+  const narrow = await session.waitForText("[Shells]", 10_000);
+  expect(narrow).toContain("No shells are running.");
+  await session.resizeWindow(100, 24, 200);
+  await session.sendLiteral("main");
+  await session.waitForText("esc clear", 10_000);
+  await session.sendKeys("BTab");
+  const agents = await session.waitForText("[Agents]", 10_000);
+  expect(agents).toContain("Activities 1");
+  expect(agents).toContain("tab category");
+  await session.sendKeys("Tab");
+  const filtered = await session.waitForText("[Shells]", 10_000);
+  expect(filtered).toContain("Activities 0");
+  expect(filtered).toContain("esc clear");
+  expect(filtered).not.toContain("No shells are running.");
+  await session.sendKeys("Escape");
+  await session.waitForText("No shells are running.", 10_000);
+  await session.sendKeys("Escape");
+  await session.waitForPane((pane) => footerRow(pane).startsWith("full access ·"), 10_000);
   await shell.quit();
 });
 
@@ -1429,7 +1465,17 @@ scenario("Activity opens for a shell alone, filters by command, and stops the se
   await session.waitForPane((pane) => footerRow(pane).endsWith("1 shell · main ↓"), 10_000);
   await session.sendKeys("Down");
   const all = await session.waitForPane((pane) => pane.includes("Activities 2") && pane.includes("[All]"), 10_000);
-  expect(all).toMatch(/^  └ \$ shell-1 +echo activityprobe.*running/m);
+  expect(all).toMatch(/^  └ \$ shell-1 +echo activityprobe.*running \d+s$/m);
+  expect(all).not.toContain("─ $ shell-");
+  const transcript = all.slice(0, all.lastIndexOf("┃")).trim();
+  expect(transcript).toContain("JOB_RUNNING");
+  await session.sendKeys("Down");
+  const hovered = await session.waitForText("─ $ shell-", 10_000);
+  expect(hovered.slice(0, hovered.indexOf("─ $ shell-"))).toContain(transcript);
+  expect(hovered.indexOf("─ $ shell-")).toBeLessThan(hovered.indexOf("Activities 2"));
+  expect(hovered).toMatch(/^─ \$ shell-1 ─+\n  status: running \S+$/m);
+  expect(hovered).toContain("delete stop");
+  expect(hovered).not.toContain("enter open");
   await session.sendLiteral("ACTIVITYPROBE");
   const match = await session.waitForPane((pane) => pane.includes("Activities 1") && pane.includes("esc clear"), 10_000);
   expect(match).toMatch(/^  \$ shell-1 /m);
@@ -1439,16 +1485,20 @@ scenario("Activity opens for a shell alone, filters by command, and stops the se
   await session.waitForText("1 shell · main ↓", 10_000);
   await session.sendText("/shells");
   await session.waitForText("[Shells]", 10_000);
+  const preview = await session.waitForText("─ $ shell-", 10_000);
+  expect(preview.replace(/\s+/g, "")).toContain(command.replace(/\s+/g, ""));
+  expect(preview).toMatch(/^  quiet: \S+\n  command: echo/m);
+  expect(preview).toMatch(/^  output:\n  activityprobe *$/m);
+  expect(preview).not.toContain("no output yet");
+  expect(preview).not.toContain("Stop shell");
   await session.sendKeys("Enter");
-  await session.waitForText("enter stop shell", 10_000);
-  for (let i = 0; i < 6; i++) await session.sendKeys("Down");
-  const detail = await session.waitForText("Stop shell", 10_000);
-  expect(detail.replace(/\s+/g, "")).toContain(command.replace(/\s+/g, ""));
-  expect(detail).toMatch(/^  output\s+activityprobe *$/m);
-  await session.sendKeys("Escape");
-  await session.waitForText("[Shells]", 10_000);
   await session.sendKeys("DC");
-  await session.waitForText("press delete again to close this shell", 10_000);
+  await session.waitForText("press delete again to stop this shell", 10_000);
+  const armed = (await session.capturePaneEscapes()).split("\n");
+  // fx-dark's error slot is palette entry 252. tmux can combine bold and color.
+  const warning = /\x1b\[(?:[0-9]+;)*38;5;252m/;
+  expect(armed.slice(armed.findIndex((line) => line.includes("Activities"))).find((line) => line.includes("shell-1"))).toMatch(warning);
+  expect(armed.find((line) => line.includes("press delete again"))).toMatch(warning);
   expect(processAlive(pid)).toBe(true);
   await session.sendKeys("DC");
   await waitFor(() => !processAlive(pid), "shell process to exit after confirmation", 10_000);
@@ -1457,7 +1507,7 @@ scenario("Activity opens for a shell alone, filters by command, and stops the se
   await shell.quit();
 });
 
-scenario("/monitor opens an inline menu with list, 40-column fit, detail, stop action, and empty state", async (profile) => {
+scenario("/monitor opens an inline menu with list, 40-column fit, hover preview, confirmed stop, and empty state", async (profile) => {
   const pidFile = join(profile.workspace, "mon1.pid");
   const longCmd = `echo $$ > '${pidFile}'; msg='sha=$(gh api repos/vercel-labs/fx/commits/main -q .sha) || exit 1; out=$(gh api "repos/vercel-labs/fx/commits/$sha/check-runs?per_page=100" --paginate)'; echo "$msg"; sleep 30`;
   profile.script("Start both monitors.", [
@@ -1499,44 +1549,40 @@ scenario("/monitor opens an inline menu with list, 40-column fit, detail, stop a
   expect(pane100).toContain("reminder 1d");
   expect(pane100).toContain("reminder");
   expect(pane100).not.toContain("monitor: mon-1");
-  expect(pane100).not.toContain("--paginate");
+  expect(pane100).toContain("─ ◎ mon-1 ─");
+  expect(pane100).not.toContain("Stop monitor");
 
   // 2. Narrow 40-column terminal keeps each monitor row on one line without wrapping.
   await shell.session.resizeWindow(40, 24, 200);
   await shell.session.waitForText("Activities 2", 30_000);
   const pane40 = await shell.session.capturePane();
-  const lines40 = pane40.split("\n");
+  const lines40 = pane40.slice(pane40.indexOf("Activities 2")).split("\n");
   const idxMon1 = lines40.findIndex((l) => l.includes("mon-1"));
   const idxMon2 = lines40.findIndex((l) => l.includes("mon-2"));
   expect(idxMon1).toBeGreaterThan(-1);
   expect(idxMon2).toBe(idxMon1 + 1);
   for (const line of lines40) expect(line.length).toBeLessThanOrEqual(40);
 
-  // 3. Resize back to 100 cols, navigate with arrows, and press Enter for detail view.
-  await shell.session.resizeWindow(100, 24, 200);
-  await shell.session.waitForText("Activities 2", 30_000);
+  // Hovering a reminder replaces the command card, not the list.
+  await shell.session.resizeWindow(120, 30, 200);
   await shell.session.sendKeys("Down");
+  const reminder = await shell.session.waitForText("prompt: Review open PRs", 10_000);
+  expect(reminder).toMatch(/^─ ◎ mon-2 ─+\n  kind: reminder\n  status: /m);
+  expect(reminder).not.toContain("output:");
   await shell.session.sendKeys("Up");
+  const preview = await shell.session.waitForText("─ ◎ mon-1 ─", 10_000);
+  expect(preview).toMatch(/^─ ◎ mon-1 ─+\n  kind: schedule\n  status: running$/m);
+  expect(preview).toMatch(/^  log: .+\n  command: echo/m);
+  expect(preview).toContain("every: 5m");
+  expect(preview).toContain("until: ^MAIN GREEN$");
+  expect(preview).toContain("--paginate");
+  expect(preview.replace(/\s+/g, "")).toContain(longCmd.replace(/\s+/g, ""));
+  expect(preview).not.toContain("enter open");
   await shell.session.sendKeys("Enter");
-  await shell.session.waitForText("enter stop monitor", 30_000);
-  const detailPane = await shell.session.capturePane();
-  expect(detailPane).toContain("mon-1");
-  expect(detailPane).toMatch(/kind +schedule/);
-  expect(detailPane).toContain("^MAIN GREEN$");
-  for (let i = 0; i < 5; i++) await shell.session.sendKeys("Down");
-  const commandPane = await shell.session.waitForText("Stop monitor", 30_000);
-  expect(commandPane).toContain("Stop monitor");
-  expect(commandPane).toContain("--paginate");
-  expect(commandPane.replace(/\s+/g, "")).toContain(longCmd.replace(/\s+/g, ""));
-
-  // 4. Esc goes back from detail to list.
-  await shell.session.sendKeys("Escape");
-  await shell.session.waitForText("Activities 2", 30_000);
-
-  // 5. Re-open detail and press Enter to stop mon-1: process dies, row disappears, short notice prints.
-  await shell.session.sendKeys("Enter");
-  await shell.session.waitForText("enter stop monitor", 30_000);
-  await shell.session.sendKeys("Enter");
+  await shell.session.sendKeys("DC");
+  await shell.session.waitForText("press delete again to stop this monitor", 10_000);
+  expect(processAlive(pid)).toBe(true);
+  await shell.session.sendKeys("DC");
   await shell.session.waitForText("Monitor mon-1 stopped.", 30_000);
   await shell.session.waitForText("Activities 1", 30_000);
   await waitFor(() => !processAlive(pid), "mon-1 process to exit after menu stop", 30_000);
@@ -1544,8 +1590,9 @@ scenario("/monitor opens an inline menu with list, 40-column fit, detail, stop a
   const menuLinesAfterStop = afterStopPane.slice(afterStopPane.indexOf("Activities 1"));
   expect(menuLinesAfterStop).not.toContain("mon-1");
   expect(menuLinesAfterStop).toContain("mon-2");
+  expect(afterStopPane).toMatch(/^─ ◎ mon-2 ─+\n  kind: reminder\n  status: /m);
 
-  // 6. Esc closes the menu, typed /monitor stop mon-2 still works, and /monitor list shows the empty state.
+  // Esc closes the menu, typed /monitor stop mon-2 still works, and /monitor list shows the empty state.
   await shell.session.sendKeys("Escape");
   await shell.session.waitForText("1 monitor", 30_000);
   await shell.session.sendText("/monitor stop mon-2");
@@ -1561,7 +1608,7 @@ scenario("/monitor opens an inline menu with list, 40-column fit, detail, stop a
   await shell.quit();
 });
 
-scenario("/monitor menu refreshes event counts live in both list and detail views without closing", async (profile) => {
+scenario("/monitor menu refreshes event counts live in both list and preview without closing", async (profile) => {
   const go1 = join(profile.workspace, "go1");
   const go2 = join(profile.workspace, "go2");
   const cmd = `while [ ! -e '${go1}' ]; do sleep 0.05; done; printf 'ev%s-one\\n' 'ent'; while [ ! -e '${go2}' ]; do sleep 0.05; done; printf 'ev%s-two\\n' 'ent'; sleep 30`;
@@ -1593,20 +1640,12 @@ scenario("/monitor menu refreshes event counts live in both list and detail view
   expect(afterPane).toContain("eventer");
   expect(afterPane).toContain("1/100");
 
-  // Open detail view and trigger event-two without closing detail.
-  await shell.session.sendKeys("Enter");
-  await shell.session.waitForText("Stop monitor", 30_000);
-  const detailBefore = await shell.session.capturePane();
-  expect(detailBefore).toContain("1/100");
-
+  expect(afterPane).toContain("events: 1/100");
   writeFileSync(go2, "");
   await shell.session.waitForReplyAndTurnEnd("SAW_EVENT_TWO", 30_000);
-  await shell.session.waitForText("2/100", 5_000);
-  const detailAfter = await shell.session.capturePane();
-  expect(detailAfter).toContain("Stop monitor");
-  expect(detailAfter).toContain("2/100");
-
-  await shell.session.sendKeys("Escape");
+  const preview = await shell.session.waitForText("events: 2/100", 5_000);
+  expect(preview).toContain("─ ◎ mon-1 ─");
+  expect(preview).toContain("stream 2/100");
   await shell.session.sendKeys("Escape");
   await shell.quit();
 });
