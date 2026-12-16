@@ -11,7 +11,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { FX_BIN } from "../evals/eval-helpers";
 import { owesTerminal, refusalAfterStop, refusalOfStoppedTerminal, requireTerminalScope, stopBusyReader } from "./busy-terminal";
-import { DONE, FRAME_BYTES, PROMPT_ROW, TIMEOUT, TRANSCRIPT_VIEW_HINT, endedFrames, exitStatus, frameFacts, historyWritten, measureResizes, outputEvents, owedFrameTails, paintedRead, progressSent, resumeWithLiveTurn, type OutputEvent } from "./resume-fill-harness";
+import { DONE, FRAME_BYTES, PROMPT_ROW, TIMEOUT, TRANSCRIPT_VIEW_HINT, endedFrames, exitStatus, frameFacts, historyWritten, keyFrameFacts, measureResizes, outputEvents, owedFrameTails, paintedRead, progressSent, resumeWithLiveTurn, type OutputEvent } from "./resume-fill-harness";
 import { composerContains, tmuxAvailable, turnSettled } from "./tmux-helpers";
 
 /// The stress cases run only with `FX_RESUME_FILL_STRESS=1`. They take
@@ -494,6 +494,66 @@ describe.skipIf(!existsSync(FX_BIN))("LiveShown checks the frames that paint, fr
 
   test("a write that changes one cell ends a frame, which must show the live view", () => {
     expect(factsOf(`${SYNC_START}\x1b[1;1Hx${SYNC_END}`)).toMatchObject({ shown: true, hidden: 1, straddled: 1 });
+  });
+
+  describe("keyFrameFacts finds the first frame after a typed key that paints", () => {
+    const KEY = "Q";
+    const LINES = 3000;
+    const SCREEN_ROWS = 6;
+    /// Older than any row a 6-row screen of a 3000-line history shows, so
+    /// only the fill writes it.
+    const CATCH_UP_ROW = "  history line 00010";
+    const ON_SCREEN_ROW = "  history line 02999";
+    const keyRead = () => record(2, Buffer.from(KEY));
+    const output = (text: string) => record(1, Buffer.from(text));
+    const keyFactsOf = (records: Buffer[]) => withTape(records, (tape) => keyFrameFacts(tape, KEY, LINES, SCREEN_ROWS));
+
+    test("the frame that shows the key and the catch-up rows after it are counted, not the ones before the read", () => {
+      expect(keyFactsOf([
+        output(screen([CATCH_UP_ROW, PROMPT_ROW])),
+        keyRead(),
+        output(screen([ON_SCREEN_ROW, `┃ ${KEY}`])),
+        output(screen([CATCH_UP_ROW, CATCH_UP_ROW.replace("00010", "00011")])),
+      ])).toEqual({ key_read: true, key_frame_shows_key: true, key_frame_catch_up_rows: 0, catch_up_rows_after: 2 });
+    });
+
+    test("an empty cursor-probe frame before the key frame paints nothing, so it is skipped", () => {
+      expect(keyFactsOf([
+        keyRead(),
+        output(CURSOR_PROBE),
+        output(screen([CATCH_UP_ROW, `┃ ${KEY}`])),
+      ])).toEqual({ key_read: true, key_frame_shows_key: true, key_frame_catch_up_rows: 1, catch_up_rows_after: 0 });
+    });
+
+    test("a frame of only a three-byte escape such as ESC ( B paints nothing, so it is skipped", () => {
+      expect(keyFactsOf([
+        keyRead(),
+        output(`${SYNC_START}\x1b(B${SYNC_END}`),
+        output(screen([ON_SCREEN_ROW, `┃ ${KEY}`])),
+      ])).toMatchObject({ key_read: true, key_frame_shows_key: true });
+    });
+
+    test("a key fx never read gives no key frame", () => {
+      expect(keyFactsOf([
+        output(screen([CATCH_UP_ROW, `┃ ${KEY}`])),
+      ])).toEqual({ key_read: false, key_frame_shows_key: false, key_frame_catch_up_rows: 0, catch_up_rows_after: 0 });
+    });
+
+    test("a frame cut off before its end is no key frame", () => {
+      expect(keyFactsOf([
+        keyRead(),
+        output(`${SYNC_START}\x1b[H\x1b[2J${CATCH_UP_ROW}\r\n┃ ${KEY}`),
+      ])).toEqual({ key_read: true, key_frame_shows_key: false, key_frame_catch_up_rows: 0, catch_up_rows_after: 0 });
+    });
+
+    test("a tape whose last record is cut keeps the frames before it", () => {
+      const cutRecord = output(screen([CATCH_UP_ROW])).subarray(0, 12);
+      expect(keyFactsOf([
+        keyRead(),
+        output(screen([ON_SCREEN_ROW, `┃ ${KEY}`])),
+        cutRecord,
+      ])).toEqual({ key_read: true, key_frame_shows_key: true, key_frame_catch_up_rows: 0, catch_up_rows_after: 0 });
+    });
   });
 });
 

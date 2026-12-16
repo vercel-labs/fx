@@ -8,6 +8,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { FX_BIN } from "../evals/eval-helpers";
 import { NONBLOCKING_TTY, owedAnywhere, owesTerminal, refusalOfStoppedTerminal, requireTerminalScope, stopBusyReader } from "./busy-terminal";
+import { withoutEscapes } from "./fixtures/shared-helpers";
 import { bunSpawnFx } from "./fx-spawn";
 import { replayGrids } from "./info-panel";
 import { readTapeFrames, type TapeFrame } from "./render-lab/tape";
@@ -563,9 +564,6 @@ export function frameFacts(tapePath: string, framesRoot: string, promptRow = PRO
   return { shown, hidden, first_hidden: firstHidden, blank_bottom: blankBottom, first_blank_bottom: firstBlankBottom, largest_write: largest, straddled };
 }
 
-/// Escape sequences, which paint no character: CSI, OSC, and two-byte ones.
-const ESCAPE_SEQUENCE = /\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[ -~]/g;
-
 /// What fx wrote after it read `key`, from its tape: the catch-up rows of
 /// the first frame after the read that paints a character, the frame that
 /// shows the key, and of the frames after it. A cursor probe paints
@@ -584,7 +582,7 @@ export function keyFrameFacts(tapePath: string, key: string, lines: number, scre
     const end = written.indexOf(SYNC_END, start);
     if (end === -1) break;
     const frame = written.slice(start, end + SYNC_END.length);
-    const painted = frame.replace(ESCAPE_SEQUENCE, "");
+    const painted = withoutEscapes(frame);
     if (painted.trim() === "") continue;
     return {
       key_read: true,
