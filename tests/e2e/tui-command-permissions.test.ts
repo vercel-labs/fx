@@ -3453,6 +3453,57 @@ describe("effect-aware command permissions", () => {
     180_000,
   );
 
+  test.skipIf(!tmuxAvailable())(
+    "TUI trace counts a reply cut off with status 200 as a failed try and names the try that answered",
+    async () => {
+      for (const variant of ["error frame", "no finish"] as const) {
+        const root = createIsolatedRoot();
+        installClipboardFixture(root, "#!/bin/sh\nexit 1\n");
+        const prompt = "Answer the retried request.";
+        let sends = 0;
+        // The first send streams a 200 that does not answer: an error frame,
+        // or text that stops before its finish. fx sends it again, and that
+        // try answers.
+        const gateway = startDynamicFakeGateway(async (body) => {
+          if (!body.includes(prompt)) return finalText("title");
+          sends += 1;
+          if (sends > 1) return finalText("RETRIED_ANSWER");
+          if (variant === "error frame") return sse([{ type: "error", error: { type: "overloaded_error", message: "Overloaded" } }]);
+          return new Response('data: {"type":"text-delta","id":"a","delta":"partial"}\n\n', { headers: { "content-type": "text/event-stream" } });
+        });
+        gateways.push(gateway);
+        activeSession = await TmuxSession.create({
+          cmd: shellQuote(FX_BIN),
+          cwd: root.workspace,
+          env: gatewayEnv(root, gateway, { PATH: hostilePath(root), TMPDIR: root.root, FX_PERMISSION_MODE: "yolo" }),
+          width: 120,
+          height: 40,
+        });
+        await activeSession.waitForComposer(TIMEOUT);
+        await activeSession.sendText(prompt);
+        await activeSession.waitForReplyAndTurnEnd("RETRIED_ANSWER", TIMEOUT);
+        const report = await runTrace(activeSession, root.root);
+        await activeSession.kill();
+        activeSession = null;
+
+        expect(sends, variant).toBe(2);
+        const network = report.one("network");
+        expect(network.errors, variant).toBe(1);
+        expect((network.session as { errors?: number }).errors, variant).toBe(1);
+        const turnCalls = report.all("network_call").filter((call) => call.try !== undefined);
+        expect(turnCalls.map((call) => [call.status, call.try, call.outcome]), variant).toEqual([
+          [200, 1, variant === "error frame" ? "provider_failure" : "interrupted"],
+          [200, 2, undefined],
+        ]);
+        const failed = report.one("failed_network_call");
+        expect(failed, variant).toMatchObject({ status: 200, try: 1, recovered_on_try: 2 });
+        const problems = report.problems("network_call").map((problem) => problem.call);
+        expect(problems, variant).toEqual([expect.objectContaining({ try: 1, recovered_on_try: 2 })]);
+      }
+    },
+    TIMEOUT * 2,
+  );
+
   test.skipIf(!tmuxAvailable() || !existsSync("/dev/shm"))(
     "TUI trace leaves a partial trace whose mtime is out of range, and keeps running",
     async () => {
@@ -3594,7 +3645,7 @@ describe("effect-aware command permissions", () => {
   );
 
   test.skipIf(!tmuxAvailable())(
-    "TUI trace reports a temp folder it cannot write and a last-shutdown report it cannot read",
+    "TUI trace goes to fx's traces folder when the temp folder fails, names the temp folder when both fail, and reads a damaged last-shutdown report",
     async () => {
       const root = createIsolatedRoot();
       const gateway = startFakeGateway([finalText("TRACE_FAULT_READY")]);
@@ -3621,9 +3672,36 @@ describe("effect-aware command permissions", () => {
       await activeSession.sendText("Say ready.");
       await activeSession.waitForReplyAndTurnEnd("TRACE_FAULT_READY", TIMEOUT);
 
-      await runFailingTrace(activeSession, TIMEOUT);
-      expect(await activeSession.captureFullScrollback()).toContain("Could not create trace.");
+      // fx heals a temp folder it cannot write: the trace goes to its own private traces folder.
+      // The helper lists the folder before it sends /trace, so the folder is there, but open to others; fx makes it
+      // private before it writes there.
+      const fallback = join(root.home, ".fx", "traces");
+      mkdirSync(fallback, { mode: 0o755 });
+      const healed = await runTrace(activeSession, fallback, TIMEOUT);
+      expect(healed.path.startsWith(`${fallback}/fx-trace-`)).toBe(true);
+      expect(statSync(fallback).mode & 0o777).toBe(0o700);
+      expect(await activeSession.captureFullScrollback()).not.toContain("Could not create trace");
       expect(existsSync(tmpDir)).toBe(false);
+
+      // With that folder blocked too, the status line names the temp folder's cause, and the transcript keeps the
+      // folder and the fix.
+      rmSync(fallback, { recursive: true, force: true });
+      writeFileSync(fallback, "not a folder");
+      const fix = "Set TMPDIR to a folder that you can write to, then run /trace again.";
+      const compact = (text: string) => text.replace(/\s+/g, "");
+      await runFailingTrace(activeSession, TIMEOUT);
+      let scrollback = await activeSession.captureFullScrollback();
+      expect(scrollback).toContain("Could not create trace: the temp folder does not exist.");
+      expect(compact(scrollback)).toContain(compact(`Could not create trace in ${tmpDir}: the folder does not exist. ${fix}`));
+      expect(existsSync(tmpDir)).toBe(false);
+
+      // A file where the folder should be is named as such.
+      writeFileSync(tmpDir, "not a folder");
+      await runFailingTrace(activeSession, TIMEOUT);
+      scrollback = await activeSession.captureFullScrollback();
+      expect(scrollback).toContain("Could not create trace: the temp path is not a folder.");
+      expect(compact(scrollback)).toContain(compact(`Could not create trace in ${tmpDir}: it is not a folder. ${fix}`));
+      rmSync(tmpDir);
 
       // With the folder there, the same session writes a whole trace, and the
       // damaged report reads as unreadable.
@@ -3649,7 +3727,7 @@ describe("effect-aware command permissions", () => {
       await activeSession.kill();
       activeSession = null;
     },
-    TIMEOUT,
+    TIMEOUT * 3,
   );
 
   test.skipIf(!tmuxAvailable())(
