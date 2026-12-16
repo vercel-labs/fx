@@ -10751,6 +10751,9 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
           // dozen tokens of the running turn, and the turn starts with main's
           // list of subagents, which rides with its step. Then the read is
           // compacted along with the cancelled turn, and the summary has it.
+          // The usage the read's request reports makes the conversation fill
+          // more than 80% of the room the instructions and tools leave, so
+          // the next request is due.
           if (trigger === "automatic" && compactions > 0 && latest.includes("Read the follow-up file") && !hasToolResult(body, "cancelled-history-wait")) {
             expect(summarizedFollowUp).toBe(true);
             readCompacted = true;
@@ -10760,7 +10763,7 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
             expect(toolResultOutput(body, "cancelled-history-wait")).toBe("aborted by user");
             return fakeGatewaySse([
               { type: "tool-call", toolCallId: "cancel-follow-up-read", toolName: "read_file", input: { path: "follow-up.txt" } },
-              { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" }, ...(trigger === "automatic" ? { usage: { inputTokens: { total: 120000 }, outputTokens: { total: 10 } } } : {}) },
+              { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" }, ...(trigger === "automatic" ? { usage: { inputTokens: { total: 124000 }, outputTokens: { total: 10 } } } : {}) },
             ]);
           }
           // The parent waits for its working child's report.
