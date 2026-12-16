@@ -12534,7 +12534,7 @@ test "a command's status shows after its row's own line, dim and cut to the widt
     // A long one is cut so the line fits the transcript's width.
     _ = try runtime.applyToolLifecycle(alloc, .{ .command_status = .{ .id = call, .text = text_utils.repeat("x", 200) } });
     const cut = rawEntryBytesForTest(&runtime, entry_id);
-    try std.testing.expect(std.mem.endsWith(u8, cut, "...\x1b[0m\n"));
+    try std.testing.expect(std.mem.endsWith(u8, cut, "\u{2026}\x1b[0m\n"));
     try std.testing.expect(display_width.visibleWidthIgnoringAnsi(std.mem.trimEnd(u8, cut, "\n")) <= runtime.transcriptWrapCols());
     // Empty shows the row's own line alone again.
     _ = try runtime.applyToolLifecycle(alloc, .{ .command_status = .{ .id = call, .text = "" } });
@@ -12564,6 +12564,41 @@ test "a command's status shows after its row's own line, dim and cut to the widt
     try std.testing.expectEqualStrings(ended, rawEntryBytesForTest(&runtime, entry_id));
     // A status for a call with no row shows nothing and fails nothing.
     _ = try runtime.applyToolLifecycle(alloc, .{ .command_status = .{ .id = lifecycleId(1, "no-such-call"), .text = "lost" } });
+}
+
+test "a call's start takes a command's status away from its streamed row, and the next status shows after the start's line" {
+    const alloc = std.testing.allocator;
+    // The start names the streamed call itself, or the streamed call it
+    // takes over under a new id.
+    for ([_]?[]const u8{ null, "streamed" }) |reconciles| {
+        var runtime = lifecycleTestRuntime();
+        defer runtime.deinit(alloc);
+        const streamed = lifecycleId(1, "streamed");
+        const call = if (reconciles == null) streamed else lifecycleId(1, "shell-1");
+        _ = try runtime.applyToolLifecycle(alloc, .{ .provisional = .{
+            .id = streamed,
+            .tool_name = "shell",
+            .activity_kind = .command,
+        } });
+        _ = try runtime.applyToolLifecycle(alloc, .{ .command_status = .{ .id = streamed, .text = "early" } });
+        _ = try runtime.applyToolLifecycle(alloc, .{ .authoritative_started = .{
+            .id = call,
+            .reconciles_provisional_call_id = reconciles,
+            .tool_name = "shell",
+            .activity_kind = .command,
+            .arguments_json = "{\"action\":\"run\",\"command\":\"make release\"}",
+        } });
+        const entry_id = runtime.toolActivityRecord(call).?.entry_id;
+        const started = try alloc.dupe(u8, rawEntryBytesForTest(&runtime, entry_id));
+        defer alloc.free(started);
+        errdefer std.debug.print("reconciles={?s} started={s}\n", .{ reconciles, started });
+        try std.testing.expect(std.mem.find(u8, started, "early") == null);
+
+        _ = try runtime.applyToolLifecycle(alloc, .{ .command_status = .{ .id = call, .text = "linking 3/7" } });
+        const expected = try std.mem.concat(alloc, u8, &.{ std.mem.trimEnd(u8, started, "\n"), ui_render.dim_style, " \u{00b7} linking 3/7", ui_render.reset_style, "\n" });
+        defer alloc.free(expected);
+        try std.testing.expectEqualStrings(expected, rawEntryBytesForTest(&runtime, entry_id));
+    }
 }
 
 test "late starts and progress leave a row the cancel key showed cancelled as it is" {

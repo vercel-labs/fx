@@ -21,6 +21,7 @@ const full_transcript_page = @import("../../core/output/full_transcript_page.zig
 const diff_mod = @import("../../core/output/diff.zig");
 const worker_status = @import("../../core/output/worker_status.zig");
 const footer_viewport_runtime = @import("../footer/viewport.zig");
+const footer_row_text = @import("../footer/row_text.zig");
 const render_request = @import("../render_request.zig");
 const command_output_runtime = @import("command_output_runtime.zig");
 const input_visual_layout = @import("../input/visual_layout.zig");
@@ -1365,17 +1366,21 @@ test "a direct MCP call's start names its tool by the names its event carries, a
 }
 
 /// `base`, a row's own line, with `status` after it, dim:
-/// `● Running make release · linking 3/7`. The status is cut so the line
-/// fits in `cols` columns, and a row whose own line leaves no room for it, or
-/// an empty status, shows `base` alone. Caller owns the line.
+/// `● Running make release · linking 3/7`. The status is cut with `…`, as a
+/// row is, so the line fits in `cols` columns, and a row whose own line
+/// leaves no room for it, or an empty status, shows `base` alone. Caller
+/// owns the line.
 fn commandStatusLine(alloc: Allocator, base: []const u8, status: []const u8, cols: u16) ![]u8 {
     const separator = " \u{00b7} ";
     const used = display_width.visibleWidthIgnoringAnsi(base) + display_width.visibleWidth(separator);
-    // Room for at least one character and "...".
-    if (status.len == 0 or used + 4 > cols) return lifecycleLine(alloc, base);
-    var clipped_buf: [256]u8 = undefined;
-    const clipped = text_utils.clippedLabel(&clipped_buf, status, cols - used);
-    return alloc.print("{s}{s}{s}{s}{s}\n", .{ base, ui_render.dim_style, separator, clipped, ui_render.reset_style });
+    // Room for at least one character and the cut's mark.
+    if (status.len == 0 or used + 2 > cols) return lifecycleLine(alloc, base);
+    var line: std.ArrayList(u8) = .empty;
+    errdefer line.deinit(alloc);
+    try line.print(alloc, "{s}{s}{s}", .{ base, ui_render.dim_style, separator });
+    try footer_row_text.appendSingleLineEllipsized(alloc, &line, status, cols - used);
+    try line.print(alloc, "{s}\n", .{ui_render.reset_style});
+    return line.toOwnedSlice(alloc);
 }
 
 fn lifecycleLine(alloc: Allocator, text: []const u8) ![]u8 {
@@ -7586,6 +7591,8 @@ pub const TranscriptRuntime = struct {
         mcp_tool: ?types.McpToolName,
     ) ![]u8 {
         if (record.phase == .provisional and std.mem.eql(u8, record.tool_name orelse "", name) and !types.isMcpToolName(name)) {
+            // The label without the status a command showed after it.
+            if (record.command_status_base) |base| return lifecycleLine(alloc, base);
             return self.shownToolLine(alloc, record.entry_id);
         }
         return lifecycleStartLine(alloc, name, mcp_tool);
@@ -7651,6 +7658,7 @@ pub const TranscriptRuntime = struct {
                 line,
                 false,
             )) return error.MissingLifecycleTranscriptEntry;
+            record.dropCommandStatusBase(alloc);
             activity_runtime.replaceToolName(alloc, record, owned_name);
             record.activity_kind = activity_kind;
             self.commitLifecycleToolDetailStart(
@@ -7755,6 +7763,7 @@ pub const TranscriptRuntime = struct {
                         line,
                         place_after_current_transcript,
                     )) return error.MissingLifecycleTranscriptEntry;
+                    self.notebook.lifecycle_state.recordPtr(alias).?.dropCommandStatusBase(alloc);
                 }
                 self.notebook.lifecycle_state.rekeyOwned(
                     alloc,
@@ -7800,6 +7809,7 @@ pub const TranscriptRuntime = struct {
                 line,
                 place_after_current_transcript,
             )) return error.MissingLifecycleTranscriptEntry;
+            record.dropCommandStatusBase(alloc);
             const first_authoritative = self.notebook.lifecycle_state.promoteOwned(
                 alloc,
                 record,
@@ -7872,11 +7882,7 @@ pub const TranscriptRuntime = struct {
             line,
             false,
         )) return error.MissingLifecycleTranscriptEntry;
-        // The row's own new line: a later status shows after this one.
-        if (record.command_status_base) |base| {
-            alloc.free(base);
-            record.command_status_base = null;
-        }
+        record.dropCommandStatusBase(alloc);
         return null;
     }
 

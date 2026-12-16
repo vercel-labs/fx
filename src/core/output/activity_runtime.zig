@@ -37,6 +37,13 @@ pub const ToolPresentationRecord = struct {
     /// row's own replaces it: each status shows after it.
     command_status_base: ?[]u8 = null,
 
+    /// Forgets the row's own line kept for a status: a new line of the
+    /// row's own replaces it, and the next status shows after the new one.
+    pub fn dropCommandStatusBase(self: *ToolPresentationRecord, alloc: std.mem.Allocator) void {
+        if (self.command_status_base) |base| alloc.free(base);
+        self.command_status_base = null;
+    }
+
     /// Whether the row shows the call's end: the call ended, or the cancel
     /// key showed it cancelled. A shown end never changes, so a late start,
     /// progress, or name leaves the row as it is.
