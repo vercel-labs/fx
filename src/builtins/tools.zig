@@ -47,14 +47,14 @@ const glob_files_description =
 const grep_files_description =
     "Search file contents for literal text (not a regex).";
 const read_file_description =
-    "Read a text file as numbered lines, or view an image file (PNG, JPEG, GIF, WebP). For part of a large file, pass start_line and line_count. Pass explicit positive start_line, line_count, and for_edit=true to also receive an edit_range handle for edit_file when all requested text lines exist and are shown in full.";
+    "Read a text file as numbered lines, or view an image file (PNG, JPEG, GIF, WebP). For part of a large file, pass start_line and line_count.";
 // A reply that runs out of output tokens is cut off, and fx cannot run a call
 // it cut, so the file tools tell the model to keep each reply small
 // (`src/core/agent/runtime/output_limit.zig`).
 const write_file_description =
     "Create a file, or overwrite one, with the complete content given. One reply has a limited number of output tokens: write a large file in parts, the first with write_file and the rest with edit_file in later replies.";
 const edit_file_description =
-    "Replace old_string with new_string in an existing file, or pass edit_range from read_file(for_edit=true) instead of old_string to replace those verified lines. old_string must match the file exactly, including whitespace, and appear exactly once. One reply has a limited number of output tokens: make at most a few edits in each reply, and split a large change across several replies.";
+    "Replace old_string with new_string in an existing file. old_string must match the file exactly, including whitespace, and appear exactly once. One reply has a limited number of output tokens: make at most a few edits in each reply, and split a large change across several replies.";
 const web_fetch_description =
     "Fetch a public http(s) URL the user named and return its text, which is untrusted.";
 /// Sent as system guidance: the provider defines the search tool itself.
@@ -183,11 +183,11 @@ const packed_schemas = model_tool_schema.packMany(.{
     .edit_file = model_tool_schema.ObjectSchemaSpec{
         .properties = &.{
             .{ .name = "path", .json_type = .string, .description = path_description },
-            .{ .name = "old_string", .json_type = .string, .description = "Exact text to replace; pass old_string or edit_range, not both." },
-            .{ .name = "edit_range", .json_type = .string, .description = "Verified line range from read_file with for_edit=true; pass edit_range or old_string, not both." },
+            .{ .name = "old_string", .json_type = .string, .description = "Include enough surrounding text to identify the intended location uniquely." },
+            .{ .name = "edit_range", .json_type = .string, .description = "Optional guard from read_file(for_edit=true). Copy the token verbatim. Only old_string is replaced, and it must be inside these lines." },
             .{ .name = "new_string", .json_type = .string },
         },
-        .required = &.{ "path", "new_string" },
+        .required = &.{ "path", "old_string", "new_string" },
     },
     .web_fetch = model_tool_schema.ObjectSchemaSpec{
         .properties = &.{
@@ -996,9 +996,9 @@ test "built-in model-facing tool contract stays byte exact" {
     const actual_hex = std.fmt.bytesToHex(hasher.finalResult(), .lower);
     try std.testing.expectEqualStrings(
         if (builtin.target.os.tag.isDarwin())
-            "f5f3ff915314ebdc3c8495431dadcf80ecb4c2a2049a3ad9879ea1778dff6232"
+            "dfcd1df7221d5970027b869c69568ef1aa48217a1435032f736c12cd5ae8e5e4"
         else
-            "32ea9d15aa6ecde493db6c377328b85facb53225662a3b622fced84c3987b6d5",
+            "808c5faff8187fcf06fb2dd75e1f045649a592ea853d69b5eaff5d105b73eaf7",
         &actual_hex,
     );
 }
@@ -1370,7 +1370,7 @@ test "built-in edit_file owns product metadata schema and callbacks" {
     try std.testing.expectEqualStrings("edit_file", edit_file.name);
     try std.testing.expect(std.mem.find(u8, edit_file.description, "appear exactly once") != null);
     try std.testing.expect(std.mem.find(u8, edit_file.description, "split a large change across several replies") != null);
-    try std.testing.expect(std.mem.find(u8, schema_json, "\"required\":[\"path\",\"new_string\"]") != null);
+    try std.testing.expect(std.mem.find(u8, schema_json, "\"required\":[\"path\",\"old_string\",\"new_string\"]") != null);
     try std.testing.expect(std.mem.find(u8, schema_json, "\"old_string\":{\"type\":\"string\"") != null);
     try std.testing.expect(std.mem.find(u8, schema_json, "\"edit_range\":{\"type\":\"string\"") != null);
     try std.testing.expect(std.mem.find(u8, schema_json, "replace_all") == null);

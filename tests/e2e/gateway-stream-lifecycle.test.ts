@@ -3996,7 +3996,7 @@ describe("gateway stream lifecycle", () => {
           // Before its arguments arrive, a toolbox call shows a pending row
           // immediately without claiming execution ("Using").
           await tui.waitForPane(() => stream !== undefined, 15_000);
-          await tui.waitForPane((pane) => pane.includes("Pending toolbox"), 10_000);
+          await tui.waitForPane((pane) => pane.includes("Preparing a tool call"), 10_000);
           expect(await tui.capturePane()).not.toMatch(/● Using\b/);
           expect(gateway.requestCount()).toBe(heldRequestCount);
 
@@ -4007,7 +4007,7 @@ describe("gateway stream lifecycle", () => {
             type: "tool-call", toolCallId: resourceCallId, toolName: "toolbox",
             input: scenario.resourceFirst ? { resource, open: location } : { open: location, resource },
           });
-          await tui.waitForPane((pane) => pane.includes(`Pending skill resource ${resource}`), 10_000);
+          await tui.waitForPane((pane) => pane.includes(`Preparing to read skill resource ${resource}`), 10_000);
           // Observe a held interval, not just the first render, without releasing finish.
           const heldUntil = Date.now() + 250;
           while (Date.now() < heldUntil) {
@@ -4018,7 +4018,7 @@ describe("gateway stream lifecycle", () => {
           const held = await tui.captureFullScrollback();
           // A row names the skill, never an opaque skill location.
           expect(held).not.toMatch(/skill:[0-9a-f]{16}:/);
-          expect(held).toContain(`Pending skill resource ${resource}`);
+          expect(held).toContain(`Preparing to read skill resource ${resource}`);
           expect(held).not.toContain(`Reading skill resource ${resource}`);
           expect(held).not.toContain(`Read skill resource ${resource}`);
           expect(finishReleased).toBe(false);
@@ -20348,9 +20348,9 @@ async function runHeldThreeToolParity(options: {
     await tui.waitForStableComposer(15_000);
     await tui.sendText(options.prompt);
 
-    await tui.waitForPane((pane) => pane.includes("Pending read one.txt"), 15_000);
+    await tui.waitForPane((pane) => pane.includes("Preparing to read one.txt"), 15_000);
     const afterOne = await tui.captureFullScrollback();
-    expect(afterOne).toContain("Pending read one.txt");
+    expect(afterOne).toContain("Preparing to read one.txt");
     expect(afterOne).not.toContain("Reading one.txt");
     expect(afterOne).not.toContain("two.txt");
     expect(afterOne).not.toContain(options.needle);
@@ -20390,7 +20390,7 @@ async function runHeldThreeToolParity(options: {
 }
 
 test.skipIf(!tmuxAvailable())(
-  "AI Gateway reports three requested tools separately in order before finish for standalone and streamed sequences",
+  "AI Gateway reports three requested tools in order before finish for standalone and streamed sequences",
   async () => {
     const needle = "NEEDLE_S3_TOKEN";
     const calls: ToolSpec[] = [

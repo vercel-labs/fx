@@ -50,6 +50,7 @@ const ToolFinalityIdentity = struct {
     turn_id: u64,
     presentation_group_id: ?types.ToolPresentationGroupId,
     terminal: bool,
+    sealed: bool = false,
 };
 
 const ToolTurnNomination = struct {
@@ -138,6 +139,7 @@ fn collectFinalityNominations(
                 .turn_id = group.turn_id,
                 .presentation_group_id = group,
                 .terminal = group_terminality.get(group).?,
+                .sealed = detail.compact_sealed_group != null,
             }
         else if (detail.lifecycle_id) |lifecycle|
             .{
@@ -171,6 +173,9 @@ fn collectFinalityNominations(
         }
 
         if (tool_identity) |identity| {
+            // The lifecycle pin stays until turn cleanup. A sealed group still
+            // owns its pin, but no longer holds the live turn's first row.
+            if (identity.sealed) continue;
             const result = try turn_nominations.getOrPut(alloc, identity.turn_id);
             if (!result.found_existing) {
                 result.value_ptr.* = .{
@@ -214,6 +219,7 @@ fn collectFinalityNominations(
         }
         if (entry != .raw_bytes or entry.raw_bytes.class != .tool_status) continue;
         const identity = entry_tool_identities.get(entry_id) orelse continue;
+        if (identity.sealed) continue;
         const turn = turn_nominations.get(identity.turn_id).?;
         if (turn.selected_entry_id != entry_id) continue;
         // A later assistant entry closes a concrete group once all of its
@@ -1324,6 +1330,17 @@ fn prepareTranscriptSourceInternal(
             try takeProjectionOmittingEntryFromMemo(self, alloc, focused_entry_id, omitted_entry_id.?, checkpoint)
         else
             try takeProjection(self, alloc, focused_entry_id, checkpoint);
+        if (comptime @hasDecl(@TypeOf(self.*), "sealFullToolGroup")) {
+            if (focused_entry_id == null and omitted_entry_id == null) {
+                if (liveToolRows(self)) |capacity| {
+                    if (self.sealFullToolGroup(projection.?.actions(), capacity)) {
+                        projection.?.deinit(alloc);
+                        projection = null;
+                        projection = try takeProjection(self, alloc, null, checkpoint);
+                    }
+                }
+            }
+        }
     }
     const entry_actions: []const transcript_blocks.EntryRenderAction = if (projection) |*value| value.actions() else &.{};
 
@@ -1834,7 +1851,7 @@ fn buildCompactTranscriptProjectionInterruptible(
         focused_entry_id,
         collapseToolCalls(self),
         transcript_store.replyFollows(self),
-        projectionStyle(),
+        projectionStyle(self),
         self.command_output_render.styles,
         checkpoint,
     );
@@ -1992,7 +2009,7 @@ fn buildCompactTranscriptProjectionOmittingInterruptible(
         omitted_entry_id,
         collapseToolCalls(self),
         transcript_store.replyFollows(self),
-        projectionStyle(),
+        projectionStyle(self),
         self.command_output_render.styles,
         checkpoint,
     );
@@ -2071,7 +2088,7 @@ fn takeProjectionOmittingEntryFromMemo(
         omitted_entry_id,
         collapseToolCalls(self),
         transcript_store.replyFollows(self),
-        projectionStyle(),
+        projectionStyle(self),
         self.command_output_render.styles,
         checkpoint,
     );
@@ -2160,7 +2177,7 @@ fn takeProjectionFromMemo(
         focused_entry_id,
         collapseToolCalls(self),
         transcript_store.replyFollows(self),
-        projectionStyle(),
+        projectionStyle(self),
         self.command_output_render.styles,
         checkpoint,
     );
@@ -2241,8 +2258,19 @@ fn entryIndex(entries: []const transcript_blocks.TranscriptEntry, entry_id: ?u32
     return null;
 }
 
-fn projectionStyle() tool_group_projection.SummaryStyle {
+pub fn liveToolRows(self: anytype) ?u16 {
+    if (comptime !@hasField(@TypeOf(self.*), "tail_preview_max_rows")) return null;
+    const last = self.notebook.tool_details.getLastOrNull() orelse return null;
+    const group = last.presentation_group_id orelse return null;
+    if (last.origin != .live or group.turn_id <= self.finalizedToolTurnWatermark()) return null;
+    const capacity = self.tail_preview_max_rows orelse return null;
+    // The quiet footer also leaves a blank line after a tool block.
+    return @min(capacity, self.layout.content_bottom);
+}
+
+fn projectionStyle(self: anytype) tool_group_projection.SummaryStyle {
     return .{
+        .live_rows = liveToolRows(self),
         .marker_style = user_message_card.promptMarkerStyle(),
         .text_style = ui_render.statusline_style,
         .reset_style = "\x1b[0m",
@@ -2256,7 +2284,7 @@ fn projectionKey(self: anytype) derived.Key {
     var hasher = std.hash.Wyhash.init(0);
     std.hash.autoHashStrat(&hasher, self.command_output_render.styles, .Deep);
     std.hash.autoHashStrat(&hasher, shared_theme.current(), .Deep);
-    std.hash.autoHashStrat(&hasher, projectionStyle(), .Deep);
+    std.hash.autoHashStrat(&hasher, projectionStyle(self), .Deep);
     std.hash.autoHash(&hasher, user_message_card.stylesGeneration());
     for ([_][]const u8{ ui_render.reset_style, ui_render.diff_added_marker_style, ui_render.diff_removed_marker_style }) |style| {
         hasher.update(style);

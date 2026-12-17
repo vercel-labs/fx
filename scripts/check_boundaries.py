@@ -372,6 +372,7 @@ TRANSCRIPT_DETAIL_SETTERS = (
     "keepCancelledSummary",
     "keepShownToolDetail",
     "nameMcpTool",
+    "sealFullToolGroup",
     "setToolCommandMetadataForEntry",
     "setToolDetailEnd",
     "settleToolDetailAfterTerminal",

@@ -1576,41 +1576,36 @@ fn derivePostimage(
         .write => |write| .{
             .content = try alloc.dupe(u8, write.content),
         },
-        .edit => |edit| switch (edit.target) {
-            .old_string => |raw_old| deriveOldStringPostimage(
-                alloc,
-                raw_old,
-                edit.new_string,
-                preimage,
-                failure_detail,
-            ),
-            .edit_range => |raw_range| deriveEditRangePostimage(
-                alloc,
-                raw_range,
-                edit.new_string,
-                canonical_target_path,
-                preimage,
-            ),
-        },
+        .edit => |edit| deriveEditPostimage(alloc, edit, canonical_target_path, preimage, failure_detail),
     };
 }
 
-fn deriveOldStringPostimage(
+fn deriveEditPostimage(
     alloc: Allocator,
-    raw_old: []const u8,
-    raw_new: []const u8,
+    edit: file_mutation_contract.EditInput,
+    canonical_target_path: []const u8,
     preimage: file_mutation_contract.Preimage,
     failure_detail: file_mutation_contract.EditFailureDetail,
 ) error{OutOfMemory}!PostimageResult {
-    if (std.mem.eql(u8, raw_old, raw_new)) {
+    const present = switch (preimage) {
+        .absent => return .{ .semantic_failure = identity_changed_message },
+        .present => |value| value,
+    };
+    const before = present.content;
+    // A range proves freshness, not intent. It may narrow an exact edit, never select its text.
+    const guard = if (edit.edit_range) |raw| blk: {
+        const token = edit_range.parse(raw) orelse return .{ .semantic_failure = edit_range.malformed_message };
+        if (!edit_range.verify(token, canonical_target_path, present.content_hash)) {
+            return .{ .semantic_failure = edit_range_mismatch_message };
+        }
+        break :blk edit_range.locateLineSpan(before, token.start_line, token.line_count) orelse
+            return .{ .semantic_failure = edit_range_bounds_message };
+    } else null;
+    if (std.mem.eql(u8, edit.old_string, edit.new_string)) {
         return .{ .semantic_failure = edit_failed_label ++ identical_words };
     }
-    const before = switch (preimage) {
-        .absent => return .{ .semantic_failure = identity_changed_message },
-        .present => |present| present.content,
-    };
-    var old_string = raw_old;
-    var new_string = raw_new;
+    var old_string: []const u8 = edit.old_string;
+    var new_string: []const u8 = edit.new_string;
     var occurrence_count = countOccurrences(before, old_string);
     // Tool output shows a file's carried tags starting `&lt;` (D93), so an
     // edit copied from it that matches only as the file has them
@@ -1642,6 +1637,16 @@ fn deriveOldStringPostimage(
     ).?;
     const prefix_len = match_start;
     const suffix_start = match_start + old_string.len;
+    if (guard) |span| {
+        // countOccurrences skips overlapping matches, such as both copies of "aba" in "ababa".
+        const overlap_end = @min(before.len, suffix_start + old_string.len - 1);
+        if (std.mem.find(u8, before[match_start + 1 .. overlap_end], old_string) != null) {
+            return .{ .semantic_failure = edit_failed_label ++ "old_string is not unique, provide more context" };
+        }
+        if (match_start < span.start_byte or suffix_start > span.end_byte) {
+            return .{ .semantic_failure = edit_failed_label ++ "old_string is outside edit_range. Re-read the intended location and include unique surrounding text." };
+        }
+    }
     var after_len = std.math.add(
         usize,
         prefix_len,
@@ -1661,41 +1666,6 @@ fn deriveOldStringPostimage(
     const replacement_end = prefix_len + new_string.len;
     @memcpy(after[prefix_len..replacement_end], new_string);
     @memcpy(after[replacement_end..], before[suffix_start..]);
-    return .{ .content = after };
-}
-
-fn deriveEditRangePostimage(
-    alloc: Allocator,
-    raw_range: []const u8,
-    new_string: []const u8,
-    canonical_target_path: []const u8,
-    preimage: file_mutation_contract.Preimage,
-) error{OutOfMemory}!PostimageResult {
-    const parsed = edit_range.parse(raw_range) orelse {
-        return .{ .semantic_failure = edit_range.malformed_message };
-    };
-    const present = switch (preimage) {
-        .absent => return .{ .semantic_failure = identity_changed_message },
-        .present => |value| value,
-    };
-    // Plain failure on mismatch: never quote file lines or hashes, so a failed
-    // range edit cannot disclose an unreadable file.
-    if (!edit_range.verify(parsed, canonical_target_path, present.content_hash)) {
-        return .{ .semantic_failure = edit_range_mismatch_message };
-    }
-    const span = edit_range.locateLineSpan(present.content, parsed.start_line, parsed.line_count) orelse {
-        return .{ .semantic_failure = edit_range_bounds_message };
-    };
-    const after = edit_range.replaceLineSpan(
-        alloc,
-        present.content,
-        span,
-        new_string,
-        max_content_bytes,
-    ) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        error.ResultTooLarge => return .{ .semantic_failure = edited_file_too_large_message },
-    };
     return .{ .content = after };
 }
 
@@ -3003,6 +2973,15 @@ test "prepare enforces independent preimage and postimage caps" {
         edited_file_too_large_message,
         try expectSemanticFailure(arena, postimage_call, postimage_policy),
     );
+    var buf: [edit_range.max_token_bytes]u8 = undefined;
+    const canonical = try io_mod.dirRealpathAlloc(arena, tmp.dir, "maximum.txt");
+    const token = testRangeToken(canonical, maximum_preimage, 1, 1, &buf);
+    const guarded: types.ToolCall = .{
+        .id = "oversized-guarded-postimage",
+        .name = "edit_file",
+        .arguments_json = try editRangeArgumentsJson(arena, "maximum.txt", token, "a", "aa"),
+    };
+    try std.testing.expectEqualStrings(edited_file_too_large_message, try expectSemanticFailure(arena, guarded, try evaluatePolicy(arena, root, guarded)));
 }
 
 test "prepare hashes exact raw JSON bytes" {
@@ -4472,6 +4451,7 @@ fn editRangeArgumentsJson(
     alloc: Allocator,
     path: []const u8,
     range_token: []const u8,
+    old_string: []const u8,
     new_string: []const u8,
 ) ![]u8 {
     var out: std.Io.Writer.Allocating = .init(alloc);
@@ -4481,6 +4461,8 @@ fn editRangeArgumentsJson(
     try text_utils.writeJsonCompact(path, &out.writer);
     try out.writer.writeAll(",\"edit_range\":");
     try text_utils.writeJsonCompact(range_token, &out.writer);
+    try out.writer.writeAll(",\"old_string\":");
+    try text_utils.writeJsonCompact(old_string, &out.writer);
     try out.writer.writeAll(",\"new_string\":");
     try text_utils.writeJsonCompact(new_string, &out.writer);
     try out.writer.writeByte('}');
@@ -4500,14 +4482,70 @@ fn testRangeToken(
     return edit_range.format(token, buf);
 }
 
-test "edit_range prepare and apply replace exact lines, preserve separators, delete on empty, and reject stale or wrong-path tokens without disclosure" {
+test "edit_range guards the exact text only, including line endings and deletion" {
+    const path = "/workspace/note";
+    const Case = struct { content: []const u8, old: []const u8, new: []const u8, want: []const u8 };
+    const lf = "one\ntwo\nthree\n";
+    const crlf = "one\r\ntwo\r\nthree\r\n";
+    for ([_]Case{
+        .{ .content = lf, .old = "two", .new = "TWO", .want = "one\nTWO\nthree\n" },
+        .{ .content = lf, .old = "two\n", .new = "TWO\n", .want = "one\nTWO\nthree\n" },
+        .{ .content = lf, .old = "two\n", .new = "\n", .want = "one\n\nthree\n" },
+        .{ .content = lf, .old = "two\n", .new = "", .want = "one\nthree\n" },
+        .{ .content = crlf, .old = "two", .new = "TWO", .want = "one\r\nTWO\r\nthree\r\n" },
+        .{ .content = crlf, .old = "two\r\n", .new = "TWO\n", .want = "one\r\nTWO\nthree\r\n" },
+        .{ .content = crlf, .old = "two\r\n", .new = "TWO\r\n", .want = "one\r\nTWO\r\nthree\r\n" },
+        .{ .content = crlf, .old = "two\r\n", .new = "", .want = "one\r\nthree\r\n" },
+        .{ .content = "one\ntwo", .old = "two", .new = "TWO", .want = "one\nTWO" },
+        .{ .content = "one\ntwo", .old = "two", .new = "", .want = "one\n" },
+    }) |case| {
+        var hash: types.ContentHash = undefined;
+        std.crypto.hash.sha2.Sha256.hash(case.content, &hash, .{});
+        var buf: [edit_range.max_token_bytes]u8 = undefined;
+        const result = try deriveEditPostimage(std.testing.allocator, .{
+            .path = @constCast(path),
+            .old_string = @constCast(case.old),
+            .new_string = @constCast(case.new),
+            .edit_range = @constCast(testRangeToken(path, case.content, 2, 1, &buf)),
+        }, path, .{ .present = .{ .content = case.content, .content_hash = hash } }, .plain);
+        const after = switch (result) {
+            .content => |bytes| bytes,
+            .semantic_failure => return error.UnexpectedSemanticFailure,
+        };
+        defer std.testing.allocator.free(after);
+        try std.testing.expectEqualStrings(case.want, after);
+    }
+}
+
+test "edit_range rejects overlapping matches even within one verified line" {
+    const content = "ababa";
+    const path = "/workspace/note";
+    var hash: types.ContentHash = undefined;
+    std.crypto.hash.sha2.Sha256.hash(content, &hash, .{});
+    var buf: [edit_range.max_token_bytes]u8 = undefined;
+    const result = try deriveEditPostimage(std.testing.allocator, .{
+        .path = @constCast(path),
+        .old_string = @constCast("aba"),
+        .new_string = @constCast("x"),
+        .edit_range = @constCast(testRangeToken(path, content, 1, 1, &buf)),
+    }, path, .{ .present = .{ .content = content, .content_hash = hash } }, .plain);
+    switch (result) {
+        .content => |after| {
+            std.testing.allocator.free(after);
+            return error.AmbiguousEditApplied;
+        },
+        .semantic_failure => |reason| try std.testing.expect(std.mem.find(u8, reason, "not unique") != null),
+    }
+}
+
+test "edit_range prepare and apply guard unique text, preserve separators, delete on empty, and reject stale or wrong-path tokens without disclosure" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const root = try workspaceRoot(alloc, tmp);
     defer alloc.free(root);
 
-    const dup_lf = "dup();\ndup();\ndup();\n";
+    const dup_lf = "dup();\nsecond: dup();\ndup();\n";
     const crlf_content = "first\r\nsecond\r\nthird\r\n";
     const no_eof_content = "head\ntail";
     const secret_content = "api_key = TOP_SECRET_RANGE_TOKEN\n";
@@ -4525,14 +4563,25 @@ test "edit_range prepare and apply replace exact lines, preserve separators, del
     const crlf_canonical = try io_mod.dirRealpathAlloc(arena, tmp.dir, "crlf.txt");
     const noeof_canonical = try io_mod.dirRealpathAlloc(arena, tmp.dir, "noeof.txt");
 
-    // 1. Disambiguates duplicate lines and commits atomically.
+    // The token cannot make repeated text unique or move a match into its span.
     var dup_buf: [edit_range.max_token_bytes]u8 = undefined;
     const dup_token = testRangeToken(dup_canonical, dup_lf, 2, 1, &dup_buf);
+    for ([_][]const u8{ "dup();", "second: dup();\ndup();", "dup();\nsecond:" }) |old| {
+        const rejected: types.ToolCall = .{
+            .id = "range-ambiguous-or-crossing",
+            .name = "edit_file",
+            .arguments_json = try editRangeArgumentsJson(arena, "dup.txt", dup_token, old, "changed();"),
+        };
+        const policy = try evaluatePolicy(arena, root, rejected);
+        const failure = try expectSemanticFailure(arena, rejected, policy);
+        const reason = if (std.mem.eql(u8, old, "dup();")) "not unique" else "outside edit_range";
+        try std.testing.expect(std.mem.find(u8, failure, reason) != null);
+    }
     {
         const call: types.ToolCall = .{
             .id = "range-dup",
             .name = "edit_file",
-            .arguments_json = try editRangeArgumentsJson(arena, "dup.txt", dup_token, "changed();"),
+            .arguments_json = try editRangeArgumentsJson(arena, "dup.txt", dup_token, "second: dup();", "changed();"),
         };
         const prepared = try prepareForApply(arena, root, call);
         try std.testing.expectEqualStrings("dup();\nchanged();\ndup();\n", prepared.prepared.after_content);
@@ -4549,7 +4598,7 @@ test "edit_range prepare and apply replace exact lines, preserve separators, del
         const call: types.ToolCall = .{
             .id = "range-stale",
             .name = "edit_file",
-            .arguments_json = try editRangeArgumentsJson(arena, "dup.txt", dup_token, "stale();"),
+            .arguments_json = try editRangeArgumentsJson(arena, "dup.txt", dup_token, "changed();", "stale();"),
         };
         const policy = try evaluatePolicy(arena, root, call);
         const failure = try expectSemanticFailureWithDetail(arena, call, policy, .file_lines);
@@ -4562,7 +4611,7 @@ test "edit_range prepare and apply replace exact lines, preserve separators, del
         const call: types.ToolCall = .{
             .id = "range-wrong-path",
             .name = "edit_file",
-            .arguments_json = try editRangeArgumentsJson(arena, "copy.txt", dup_token, "hijack();"),
+            .arguments_json = try editRangeArgumentsJson(arena, "copy.txt", dup_token, "second: dup();", "hijack();"),
         };
         const policy = try evaluatePolicy(arena, root, call);
         const failure = try expectSemanticFailureWithDetail(arena, call, policy, .file_lines);
@@ -4574,7 +4623,7 @@ test "edit_range prepare and apply replace exact lines, preserve separators, del
         const call: types.ToolCall = .{
             .id = "range-no-leak",
             .name = "edit_file",
-            .arguments_json = try editRangeArgumentsJson(arena, "secret.txt", dup_token, "x"),
+            .arguments_json = try editRangeArgumentsJson(arena, "secret.txt", dup_token, "second: dup();", "x"),
         };
         const policy = try evaluatePolicy(arena, root, call);
         const failure = try expectSemanticFailureWithDetail(arena, call, policy, .file_lines);
@@ -4589,7 +4638,7 @@ test "edit_range prepare and apply replace exact lines, preserve separators, del
         const call: types.ToolCall = .{
             .id = "range-crlf",
             .name = "edit_file",
-            .arguments_json = try editRangeArgumentsJson(arena, "crlf.txt", crlf_token, "SECOND"),
+            .arguments_json = try editRangeArgumentsJson(arena, "crlf.txt", crlf_token, "second", "SECOND"),
         };
         const policy = try evaluatePolicy(arena, root, call);
         const prepared = try expectPrepared(arena, call, policy);
@@ -4599,7 +4648,7 @@ test "edit_range prepare and apply replace exact lines, preserve separators, del
         const call: types.ToolCall = .{
             .id = "range-delete",
             .name = "edit_file",
-            .arguments_json = try editRangeArgumentsJson(arena, "crlf.txt", crlf_token, ""),
+            .arguments_json = try editRangeArgumentsJson(arena, "crlf.txt", crlf_token, "second\r\n", ""),
         };
         const policy = try evaluatePolicy(arena, root, call);
         const prepared = try expectPrepared(arena, call, policy);
@@ -4613,7 +4662,7 @@ test "edit_range prepare and apply replace exact lines, preserve separators, del
         const call: types.ToolCall = .{
             .id = "range-noeof",
             .name = "edit_file",
-            .arguments_json = try editRangeArgumentsJson(arena, "noeof.txt", noeof_token, "TAIL"),
+            .arguments_json = try editRangeArgumentsJson(arena, "noeof.txt", noeof_token, "tail", "TAIL"),
         };
         const policy = try evaluatePolicy(arena, root, call);
         const prepared = try expectPrepared(arena, call, policy);
@@ -4625,7 +4674,7 @@ test "edit_range prepare and apply replace exact lines, preserve separators, del
         const call: types.ToolCall = .{
             .id = "range-racy-apply",
             .name = "edit_file",
-            .arguments_json = try editRangeArgumentsJson(arena, "noeof.txt", noeof_token, "TAIL"),
+            .arguments_json = try editRangeArgumentsJson(arena, "noeof.txt", noeof_token, "tail", "TAIL"),
         };
         const prepared = try prepareForApply(arena, root, call);
         try createFile(&tmp, "noeof.txt", "head\nconcurrent_change");
