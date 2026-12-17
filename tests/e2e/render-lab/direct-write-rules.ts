@@ -80,7 +80,6 @@ export const allowlist: AllowRule[] = [
   rule("src/core/auth/google_oauth.zig", "runLoginWithOptions", /fixed_descriptor/, "terminal_probe", "Google login hang-up probe of stdout, and of stdin once it reached end of file"),
   rule("src/core/auth/grok_oauth.zig", "runLogin", /fixed_descriptor/, "terminal_probe", "Grok login hang-up probe of stdout, and of stdin once it reached end of file"),
   rule("src/core/auth/google_oauth.zig", "(?:point|restore)", /fixed_descriptor/, "tests", "test helper that points stdout at a pipe or closed PTY"),
-  rule("src/core/app/app_lifecycle.zig", "(?:pointStdoutForTest|restoreStdoutForTest)", /fixed_descriptor/, "tests", "test helper that points stdout at a pipe or PTY, a compile error outside tests"),
   rule("src/core/slack/install.zig", "writeProgress", /(?:stdio_acquisition_write|fixed_descriptor)/, "noninteractive_output", "Slack CLI installation authorization prompt on stderr, and its hang-up and closed-reader classification"),
   rule("src/core/slack/install.zig", "failIfTerminalsHungUp", /fixed_descriptor/, "terminal_probe", "Slack install hang-up probe of stdin, stdout, and stderr"),
   rule("src/core/mcp_host/verbs.zig", "(?:waitForLogin|login|signInAfterAdd)", /fixed_descriptor/, "terminal_probe", "fx mcp login and add hang-up probe of stdin and stdout"),
