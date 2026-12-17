@@ -19620,7 +19620,7 @@ test.skipIf(!tmuxAvailable())(
 // out-of-credits card, the turn will not resume, so an exit during its end
 // capture stops the turn's captures at once (R2.5).
 test.skipIf(!tmuxAvailable())(
-  "/quit after the out-of-credits card is cancelled stops the turn's captures, with experimental.workspace_capture",
+  "[dev-experiment:workspace_capture] /quit after the out-of-credits card is cancelled stops the turn's captures, with experimental.workspace_capture",
   async () => {
     const fixture = resumeFixture("fx-quit-credits-capture-");
     writeFileSync(
