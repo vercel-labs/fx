@@ -5456,6 +5456,7 @@ pub fn Runtime(comptime App: type) type {
 
         fn shutdownInContext(context: void, app: *App, agent: *agents.Agent) anyerror!void {
             try closeInContext(context, app, agent);
+            app_lifecycle.CloseTrace.begin("worker_cleanup");
             try freeInContext(context, app, agent);
         }
 
@@ -5464,6 +5465,7 @@ pub fn Runtime(comptime App: type) type {
         /// its session closes. It frees nothing a slot thread may still read,
         /// so it also runs for an agent whose slot thread has not let go.
         fn closeInContext(_: void, app: *App, agent: *agents.Agent) anyerror!void {
+            app_lifecycle.CloseTrace.begin("child_worker_stop");
             agent.worker.requestShutdown();
             // Its commands' requests stop waiting for this thread first, so the stop below never waits on them.
             if (comptime agents.hasAgentField(App, "mcp_call")) agent.mcp_call.end();
@@ -5482,6 +5484,7 @@ pub fn Runtime(comptime App: type) type {
             // (`cache_warmer.finishLeftForExit`). A slot thread that has not
             // let go reads the worker, never the warmer.
             agent.session.leaveCacheWarmer();
+            app_lifecycle.CloseTrace.begin("finish_prompt");
             app_worker_runtime.Runtime(App).settleFinishedPromptsForShutdown(app, agent) catch |err| {
                 app_session_runtime.Runtime(App).recordShutdownFailure(agent, err);
             };
