@@ -9660,3 +9660,10 @@ test "an older fx's change to the shared fx login waits for the person to confir
     try std.testing.expect(!failure.retryable());
     try std.testing.expect(!classifyCredentialFailure(.fx_login, error.InvalidGrant).older_fx_changed_login);
 }
+
+test "an issuer outage during an fx login account check is a failure to retry, not a sign-in" {
+    const failure = classifyCredentialFailure(.fx_login, error.UserInfoUnavailable);
+    try std.testing.expectEqual(CredentialFailureReason.temporary_unavailable, failure.reason);
+    try std.testing.expect(failure.retryable());
+    try std.testing.expect(!failure.older_fx_changed_login);
+}

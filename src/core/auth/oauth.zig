@@ -340,8 +340,10 @@ pub fn refreshToken(
 /// The Vercel account `access_token` belongs to: the `sub` the issuer's
 /// userinfo endpoint names for it. It spends no refresh token, so another fx
 /// holding the same login is not disturbed. Null when the issuer advertises
-/// no userinfo endpoint or names no account fx can use; a refused or failed
-/// request is `error.OAuthRequestFailed`.
+/// no userinfo endpoint or names no account fx can use. The issuer refusing
+/// the token, a 401 or a 403, is `error.OAuthRequestFailed`; any other answer,
+/// such as a 429, a 5xx, or a redirect, is `error.UserInfoUnavailable`, which
+/// says nothing about the token.
 pub fn accountOfAccessToken(
     alloc: Allocator,
     transport: oauth_transport.Provider,
@@ -357,7 +359,8 @@ pub fn accountOfAccessToken(
         .authorization = authorization,
     });
     defer response.deinit(alloc);
-    if (response.redirected() or response.disposition != .accepted) return OAuthError.OAuthRequestFailed;
+    if (!response.redirected() and (response.status == 401 or response.status == 403)) return OAuthError.OAuthRequestFailed;
+    if (response.redirected() or response.disposition != .accepted) return error.UserInfoUnavailable;
     var wiping: secret.Wiping = .init(alloc);
     var parsed = std.json.parseFromSlice(std.json.Value, wiping.allocator(), response.body, .{}) catch return null;
     defer parsed.deinit();
@@ -1541,9 +1544,17 @@ test "an access token's account comes from the issuer's userinfo, without a refr
     try std.testing.expect((try accountOfAccessToken(alloc, probe.provider(), metadata, "access")) == null);
     probe.body = "not json";
     try std.testing.expect((try accountOfAccessToken(alloc, probe.provider(), metadata, "access")) == null);
-    probe.status = 401;
     probe.body = "{\"sub\":\"user_x\"}";
-    try std.testing.expectError(error.OAuthRequestFailed, accountOfAccessToken(alloc, probe.provider(), metadata, "access"));
+    for ([_]u16{ 401, 403 }) |status| {
+        probe.status = status;
+        try std.testing.expectError(error.OAuthRequestFailed, accountOfAccessToken(alloc, probe.provider(), metadata, "access"));
+    }
+    // An answer that is not about the token, such as an outage, refuses
+    // nothing.
+    for ([_]u16{ 429, 500, 503 }) |status| {
+        probe.status = status;
+        try std.testing.expectError(error.UserInfoUnavailable, accountOfAccessToken(alloc, probe.provider(), metadata, "access"));
+    }
 
     var without = try parseMetadata(alloc, "{\"issuer\":\"https://vercel.com\",\"device_authorization_endpoint\":\"d\",\"token_endpoint\":\"t\"}");
     defer without.deinit(alloc);

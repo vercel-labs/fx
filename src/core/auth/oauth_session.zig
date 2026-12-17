@@ -5500,10 +5500,10 @@ test "an older fx's team pick reaches a chat on its own team only after fx check
     defer fx_dir.close(std.testing.io);
     const record = "{{\"version\":1,\"issuer\":\"https://vercel.com\",\"client_id\":\"client\",\"access_token\":\"access\",\"refresh_token\":\"refresh\",\"expires_at_ms\":1,\"scope\":\"openid offline_access\",\"token_type\":\"Bearer\",\"team_id\":\"{s}\"{s}}}";
     var buffer: [512]u8 = undefined;
-    try writeTestAuthFile(fx_dir, try std.fmt.bufPrint(&buffer, record, .{ "team_a", ",\"fx_account\":\"user_x\"" }));
+    try writeTestAuthFile(fx_dir, try std.mem.print(&buffer, record, .{ "team_a", ",\"fx_account\":\"user_x\"" }));
     try expectLoadedToken(alloc, "access");
     // The older fx picks team B: the record no longer says whose it is.
-    try writeTestAuthFile(fx_dir, try std.fmt.bufPrint(&buffer, record, .{ "team_b", "" }));
+    try writeTestAuthFile(fx_dir, try std.mem.print(&buffer, record, .{ "team_b", "" }));
     try std.testing.expect((try load(alloc)) == null);
     try std.testing.expect((try loadChecked(alloc)) == .verify);
     {

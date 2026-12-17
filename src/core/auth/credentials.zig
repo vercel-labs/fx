@@ -3580,7 +3580,7 @@ const OldLoginIssuer = struct {
                 break :blk try alloc.dupe(u8, "{}");
             }
             status = self.userinfo_status;
-            break :blk try std.fmt.allocPrint(alloc, "{{\"sub\":\"{s}\"}}", .{self.account});
+            break :blk try alloc.print("{{\"sub\":\"{s}\"}}", .{self.account});
         } else if (std.mem.endsWith(u8, request.url, "/oauth/token")) blk: {
             self.token_calls += 1;
             break :blk try alloc.dupe(u8, rotated_fx_login_body);
@@ -3592,7 +3592,7 @@ const OldLoginIssuer = struct {
 /// The old one-login record, as old fx writes it: tokens and team, and no
 /// account fx checked.
 fn oldFxRecordJson(alloc: std.mem.Allocator, access_token: []const u8, refresh_token: []const u8, team: []const u8, expires_at_ms: i64) ![]u8 {
-    return std.fmt.allocPrint(alloc, "{{\"version\":1,\"issuer\":\"https://vercel.com\",\"client_id\":\"client\",\"access_token\":\"{s}\",\"refresh_token\":\"{s}\",\"expires_at_ms\":{d},\"scope\":\"openid offline_access\",\"token_type\":\"Bearer\",\"team_id\":\"{s}\"}}\n", .{ access_token, refresh_token, expires_at_ms, team });
+    return alloc.print("{{\"version\":1,\"issuer\":\"https://vercel.com\",\"client_id\":\"client\",\"access_token\":\"{s}\",\"refresh_token\":\"{s}\",\"expires_at_ms\":{d},\"scope\":\"openid offline_access\",\"token_type\":\"Bearer\",\"team_id\":\"{s}\"}}\n", .{ access_token, refresh_token, expires_at_ms, team });
 }
 
 /// An old record of `team` past its refresh deadline, so the first read
@@ -3617,10 +3617,7 @@ fn writeOldFxRecord(fixture: *const SavedLoginFixture, access_token: []const u8,
 fn expectRecordHas(fixture: *const SavedLoginFixture, needle: []const u8) !void {
     const saved = try fixture.readSaved();
     defer fixture.alloc.free(saved);
-    if (std.mem.find(u8, saved, needle) == null) {
-        std.debug.print("record lacks {s}: {s}\n", .{ needle, saved });
-        return error.TestUnexpectedResult;
-    }
+    try std.testing.expect(std.mem.find(u8, saved, needle) != null);
 }
 
 /// Renews the fixture's old record, which learns its login's account.
@@ -3812,7 +3809,7 @@ test "a stored read of an old login now holding another account's says so, witho
     var issuer: OldLoginIssuer = .{};
     try learnOldAccount(&issuer);
     // Another process found the older fx's new sign-in is account Y.
-    const text = try std.fmt.allocPrint(alloc, "{{\"version\":1,\"issuer\":\"https://vercel.com\",\"client_id\":\"client\",\"access_token\":\"y-access\",\"refresh_token\":\"y-refresh\",\"expires_at_ms\":{d},\"scope\":\"openid offline_access\",\"token_type\":\"Bearer\",\"team_id\":\"team_a\",\"fx_account\":\"user_y\"}}\n", .{io_mod.milliTimestamp() + hour_ms});
+    const text = try alloc.print("{{\"version\":1,\"issuer\":\"https://vercel.com\",\"client_id\":\"client\",\"access_token\":\"y-access\",\"refresh_token\":\"y-refresh\",\"expires_at_ms\":{d},\"scope\":\"openid offline_access\",\"token_type\":\"Bearer\",\"team_id\":\"team_a\",\"fx_account\":\"user_y\"}}\n", .{io_mod.milliTimestamp() + hour_ms});
     defer alloc.free(text);
     try fixture.writeProfileFile("auth.json", text);
     try std.testing.expectError(error.OldFxLoginChanged, loadStoredSource(alloc, .fx_login));
@@ -3847,5 +3844,27 @@ test "a read after a 401 renews a token userinfo refuses, then keeps the chat's 
     var credential = (try loadFxLoginCredential(alloc, issuer.provider())).?;
     defer credential.deinit(alloc);
     try std.testing.expectEqualStrings("rotated-access", credential.token);
+    try std.testing.expectEqualStrings("team_a", credential.gatewayTeam().?);
+}
+
+test "an issuer outage during an account check spends no refresh token and pauses no chat" {
+    const alloc = std.testing.allocator;
+    var fixture = try installOldFxRecord(alloc, "team_a");
+    defer fixture.deinit();
+    var issuer: OldLoginIssuer = .{};
+    try learnOldAccount(&issuer);
+    try writeOldFxRecord(&fixture, "team-b-access", "team-b-refresh", "team_b");
+    for ([_]u16{ 429, 503 }) |status| {
+        issuer.userinfo_status = status;
+        try std.testing.expectError(error.UserInfoUnavailable, loadFxLoginCredential(alloc, issuer.provider()));
+    }
+    // Only the renewal that learned the account spent a token, and the record
+    // is the older fx's as it wrote it.
+    try std.testing.expectEqual(@as(usize, 1), issuer.token_calls);
+    try expectRecordHas(&fixture, "\"refresh_token\":\"team-b-refresh\"");
+    // Once the issuer answers, the check goes on as before.
+    issuer.userinfo_status = 200;
+    var credential = (try loadFxLoginCredential(alloc, issuer.provider())).?;
+    defer credential.deinit(alloc);
     try std.testing.expectEqualStrings("team_a", credential.gatewayTeam().?);
 }

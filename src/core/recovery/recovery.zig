@@ -830,8 +830,8 @@ fn askSignIn(state: *State, cause_text: ?[]const u8, now_ms: u64) Plan {
 fn waitForSignInAgain(state: *State, now_ms: u64) Plan {
     const kept = if (state.cause == .sign_in) state.cause_text else Text{};
     noteCause(state, .sign_in, null);
-    state.cause_text = kept;
     state.wait_until_ms = now_ms +| sign_in_poll_ms;
+    state.cause_text = kept;
     state.phase = .need_user;
     state.need = .sign_in;
     state.flowing = false;
