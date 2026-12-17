@@ -462,18 +462,19 @@ async function foldedReadAfterReopen(trigger: "auto" | "overflow") {
     await live.waitForPane((pane) => finished(pane, "SEED_DONE") && /^  (?:[^\n]* · )?\d+s(?: \(↑[^\n]*\))?$/m.test(pane), 20_000);
     phase = "turn";
     await live.sendText(PROMPT);
-    await live.waitForText("└ Pending read c.txt", 30_000);
+    await live.waitForText("Preparing to read c.txt · 1 completed", 30_000);
     thirdRead.finish();
     const liveRows = turnRows(await live.waitForPane((pane) => finished(pane, DONE) && /Explored \d files/.test(pane), 30_000));
     expect(bodies.some((entry) => entry.phase === "turn" && entry.summary)).toBe(true);
-    // Live, the compaction's row splits the reads in two, and once c.txt's
-    // pending row paints both post-compaction reads stay on their own rows.
+    // Live, the compaction's row splits the reads in two, and both
+    // post-compaction reads share one compact row just like on resume.
     // fx saves no compaction row, so after reopen all three reads share one.
     const liveAt = (row: string) => liveRows.indexOf(row);
-    const livePostCompactionReads = "● Read files\n├ Read b.txt\n└ Read c.txt";
+    const livePostCompactionReads = "● Read b.txt, c.txt";
     expect(liveAt("● Read a.txt L1-1000")).toBeGreaterThanOrEqual(0);
     expect(liveAt("✓ Context compacted (")).toBeGreaterThan(liveAt("● Read a.txt L1-1000"));
     expect(liveAt(livePostCompactionReads)).toBeGreaterThan(liveAt("✓ Context compacted ("));
+    expect(liveRows).not.toContain("Preparing to read");
     expect(liveRows).not.toContain("Pending read");
     expect(liveRows).toContain("Explored 3 files");
     phase = "next";
@@ -498,6 +499,8 @@ async function foldedReadAfterReopen(trigger: "auto" | "overflow") {
     }
     const full = pages.join("\n");
     expect(full).toContain("● Read a.txt");
+    expect(full).toContain("● Read b.txt");
+    expect(full).toContain("● Read c.txt");
     expect(full).toContain(FOLDED);
     await reopened.sendKeys("Escape");
     await reopened.waitForComposer(5000);
@@ -1486,15 +1489,25 @@ async function readAroundNotice(middle: NoticeMiddle) {
       await live.waitForText("Next turn will use reasoning effort high", 10_000);
       releaseSecondRead();
     }
-    await live.waitForText("└ Pending read c.txt", 15_000);
+    await live.waitForText("Preparing to read c.txt · 1 completed", 15_000);
     thirdRead.finish();
     const livePane = await live.waitForPane(noticeTurnDone, 20_000);
+    expect(livePane).not.toContain("Preparing to read");
     expect(livePane).not.toContain("Pending read");
     const liveRows = noticeTurnRows(livePane.split("\n"));
     await live.sendKeys("C-o");
     await live.waitForText("esc close · pgup/pgdn scroll", 5000);
     await live.sendKeys("End");
     const fullRows = (await live.waitForPane((pane) => pane.includes(NOTICE_DONE) && pane.includes("esc close"), 5000)).split("\n");
+    if (middle === "auto") {
+      // The first file fills several pages of the full transcript.
+      let page = fullRows.join("\n");
+      for (let i = 0; i < 20 && !page.includes("● Read a.txt"); i++) {
+        await live.sendKeys("PageUp");
+        page = await live.waitForPane((pane) => pane !== page, 5000);
+      }
+      fullRows.unshift(...page.split("\n"));
+    }
     await live.sendKeys("C-o");
     await live.waitForComposer(5000);
     await live.sendText("/quit");
@@ -1523,17 +1536,14 @@ async function readAroundNotice(middle: NoticeMiddle) {
 /// Checks that Ctrl+O's page shows each of `marks`, in this order.
 function expectFullTranscriptOrder(rows: string[], marks: string[]) {
   const at = marks.map((mark) => rows.findIndex((row) => row.includes(mark)));
-  expect(at.every((index) => index >= 0)).toBe(true);
+  expect(at.every((index) => index >= 0), rows.join("\n")).toBe(true);
   expect(at).toEqual([...at].sort((left, right) => left - right));
 }
 
 describe.skipIf(!tmuxAvailable())("tui: tool rows around a notice in the middle of a turn", () => {
-  // Live, once c.txt's pending row reaches the screen both post-notice reads
-  // keep their own stable rows instead of folding into one line.
+  // Live, both post-notice reads fold into one compact row, matching resume.
   const postNoticeReadRows = [
-    "● Read files",
-    "├ Read b.txt",
-    "└ Read c.txt",
+    "● Read b.txt, c.txt",
   ];
   const compactedRows = [
     `┃ ${NOTICE_PROMPT}`,
@@ -1551,8 +1561,9 @@ describe.skipIf(!tmuxAvailable())("tui: tool rows around a notice in the middle 
   }, 120_000);
 
   test("auto: the calls after an in-turn compaction draw below its line, and share one row after resume", async () => {
-    const { liveRows, resumedRows } = await readAroundNotice("auto");
+    const { liveRows, fullRows, resumedRows } = await readAroundNotice("auto");
     expect(liveRows).toEqual(compactedRows);
+    expectFullTranscriptOrder(fullRows, ["● Read a.txt", "Context compacted", "● Read b.txt", "● Read c.txt", NOTICE_DONE]);
     // This compaction folds the turn's first step into its summary. The log
     // still saves that step (D87), so resume draws it in the shared row.
     expect(resumedRows).toEqual([`┃ ${NOTICE_PROMPT}`, "● Read a.txt, b.txt, c.txt", `  ${NOTICE_DONE}`]);

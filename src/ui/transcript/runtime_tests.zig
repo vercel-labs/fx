@@ -13652,6 +13652,14 @@ test "streaming assistant finality keeps soft wraps of a partial hard line mutab
 }
 
 test "finality floor holds unfenced tool turn across quiet ticks and settles after the fence" {
+    try expectUnfencedToolGroup(true);
+}
+
+test "a tall live tool group with all results releases on the first paint and not again" {
+    try expectUnfencedToolGroup(false);
+}
+
+fn expectUnfencedToolGroup(first_running: bool) !void {
     const alloc = std.testing.allocator;
     var runtime = TranscriptRuntime{
         .layout = transcriptTestLayout(60, 10, 4),
@@ -13681,6 +13689,7 @@ test "finality floor holds unfenced tool turn across quiet ticks and settles aft
             .tool_name = "read_file",
             .activity_kind = .read,
         } });
+        if (first_running and index == 0) continue;
         _ = try runtime.applyToolLifecycle(alloc, .{ .terminal = .{
             .id = id,
             .outcome = .{ .kind = .completed, .summary = "Read one file" },
@@ -13689,6 +13698,7 @@ test "finality floor holds unfenced tool turn across quiet ticks and settles aft
     try runtime.finishLifecycleBatch(alloc);
     try std.testing.expectEqual(@as(u64, 0), runtime.finalizedToolTurnWatermark());
 
+    if (!first_running) runtime.tail_preview_max_rows = runtime.layout.content_bottom;
     var live_source = try runtime.prepareTranscriptSource(alloc, null);
     defer live_source.deinit(alloc);
     var live_prepared = try prepareTestSourceForCurrentArea(&runtime, alloc, &live_source);
@@ -13696,16 +13706,27 @@ test "finality floor holds unfenced tool turn across quiet ticks and settles aft
     try commitPreparedForTest(&runtime, alloc, &live_source, &live_prepared);
 
     const held = runtime.transcript_commit_state.stable;
-    try std.testing.expect(held.visual_offset > held.history_visual_offset);
+    if (first_running) {
+        try std.testing.expect(held.visual_offset > held.history_visual_offset);
+    } else {
+        try std.testing.expect(held.visual_offset > 0);
+        try std.testing.expectEqual(held.visual_offset, held.history_visual_offset);
+    }
 
-    // Quiet ticks over the unchanged flow release nothing: byte stability
-    // is not finality while the turn is unfenced.
+    // A quiet tick must neither replay finished rows nor release an active call.
     var quiet_source = try runtime.prepareTranscriptSource(alloc, null);
     defer quiet_source.deinit(alloc);
     var quiet_prepared = try prepareTestSourceForCurrentArea(&runtime, alloc, &quiet_source);
     defer quiet_prepared.deinit(alloc);
     const quiet_facts = runtime.planTranscriptScroll(&quiet_prepared);
     try std.testing.expect(quiet_facts.source_compatible);
+    if (!first_running) {
+        try std.testing.expectEqual(@as(u32, 0), quiet_facts.semantic_rows);
+        try std.testing.expect(!quiet_facts.finality_hold);
+        try commitPreparedForTest(&runtime, alloc, &quiet_source, &quiet_prepared);
+        try std.testing.expectEqual(held.visual_offset, runtime.transcript_commit_state.stable.history_visual_offset);
+        return;
+    }
     try std.testing.expectEqual(@as(u32, 0), quiet_facts.semantic_rows);
     try std.testing.expect(quiet_facts.finality_hold);
 
@@ -13735,6 +13756,10 @@ test "finality floor holds unfenced tool turn across quiet ticks and settles aft
     // The fence and the final mutation arrive in one batch: the first
     // post-fence frame is byte-incompatible and must hold (zero release),
     // re-anchoring on the final flow.
+    _ = try runtime.applyToolLifecycle(alloc, .{ .terminal = .{
+        .id = .{ .turn_id = 2, .call_id = "t2-call-00" },
+        .outcome = .{ .kind = .completed, .summary = "Read one file" },
+    } });
     _ = try runtime.applyToolLifecycle(alloc, .{ .turn_finished = .{
         .turn_id = 2,
         .outcome = .completed,
@@ -15922,7 +15947,7 @@ test "omitting a pending file tool hides only the reviewed call and preserves no
     } });
     _ = try runtime.applyToolLifecycle(alloc, .{ .progress = .{
         .id = .{ .turn_id = 1, .call_id = "w1" },
-        .text = "Pending write ./dir/alpha.txt",
+        .text = "Writing ./dir/alpha.txt",
     } });
     // Normalized relative and exact workspace-root absolute paths match;
     // different paths or bare basename suffixes never fall back or false-match.
@@ -15937,7 +15962,7 @@ test "omitting a pending file tool hides only the reviewed call and preserves no
     {
         var normal = try runtime.cachedTranscriptSource(alloc);
         defer normal.deinit(alloc);
-        try std.testing.expect(std.mem.find(u8, normal.bytes, "Pending write") != null);
+        try std.testing.expect(std.mem.find(u8, normal.bytes, "Writing ") != null);
     }
 
     // While file approval owns the screen, omitting w1 leaves the prompt without
@@ -15949,7 +15974,7 @@ test "omitting a pending file tool hides only the reviewed call and preserves no
         defer second.deinit(alloc);
         try std.testing.expectEqual(first.bytes.ptr, second.bytes.ptr);
         try std.testing.expect(std.mem.find(u8, first.bytes, "Update notes") != null);
-        try std.testing.expect(std.mem.find(u8, first.bytes, "Pending write") == null);
+        try std.testing.expect(std.mem.find(u8, first.bytes, "Writing ") == null);
     }
 
     // Adding another call in the same presentation group keeps that call visible when w1 is omitted.
@@ -15962,7 +15987,7 @@ test "omitting a pending file tool hides only the reviewed call and preserves no
     } });
     _ = try runtime.applyToolLifecycle(alloc, .{ .progress = .{
         .id = .{ .turn_id = 1, .call_id = "w2" },
-        .text = "Pending write beta.txt",
+        .text = "Writing beta.txt",
     } });
     try std.testing.expectEqual(w1_id, runtime.pendingFileToolEntryId(alloc, "write_file", "dir/alpha.txt").?);
     const w2_id = runtime.pendingFileToolEntryId(alloc, "write_file", "beta.txt") orelse
@@ -15972,7 +15997,7 @@ test "omitting a pending file tool hides only the reviewed call and preserves no
     {
         var review_ctx = try runtime.cachedTranscriptSourceOmittingEntry(alloc, w1_id);
         defer review_ctx.deinit(alloc);
-        try std.testing.expect(std.mem.find(u8, review_ctx.bytes, "Pending write") != null);
+        try std.testing.expect(std.mem.find(u8, review_ctx.bytes, "Writing ") != null);
         try std.testing.expect(std.mem.find(u8, review_ctx.bytes, "alpha.txt") == null);
         try std.testing.expect(std.mem.find(u8, review_ctx.bytes, "beta.txt") != null);
     }
@@ -16001,9 +16026,9 @@ test "omitting a pending file tool hides only the reviewed call and preserves no
     {
         var settled = try runtime.cachedTranscriptSource(alloc);
         defer settled.deinit(alloc);
-        try std.testing.expect(std.mem.find(u8, settled.bytes, "Pending write ./dir/alpha.txt") == null);
+        try std.testing.expect(std.mem.find(u8, settled.bytes, "Writing ./dir/alpha.txt") == null);
         try std.testing.expect(std.mem.find(u8, settled.bytes, "alpha.txt") != null);
-        try std.testing.expect(std.mem.find(u8, settled.bytes, "Pending write beta.txt") != null);
+        try std.testing.expect(std.mem.find(u8, settled.bytes, "Writing beta.txt") != null);
     }
     try std.testing.expectEqual(@as(?u32, null), runtime.pendingFileToolEntryId(alloc, "write_file", "dir/alpha.txt"));
     try std.testing.expectEqual(w2_id, runtime.pendingFileToolEntryId(alloc, "write_file", "beta.txt").?);

@@ -1311,7 +1311,7 @@ describe("effect-aware command permissions", () => {
       await activeSession.waitForComposer(TIMEOUT);
       await activeSession.sendText("Run the prepared command matrix.");
       try {
-        await activeSession.waitForText("● 3 pending tool calls", TIMEOUT);
+        await activeSession.waitForText("● Writing 3 commands", TIMEOUT);
         batch.sendRaw(sseData({
           type: "finish",
           finishReason: { unified: "tool-calls", raw: "tool-calls" },
@@ -1319,15 +1319,11 @@ describe("effect-aware command permissions", () => {
       } finally {
         batch.close();
       }
-      const runningRows = [
-        "├ Ran ./fxc110-fast.sh",
-        "├ Running ./fxc110-stream.sh",
-        "└ Pending command ./fxc110-failed.sh",
-      ].join("\n");
-      await activeSession.waitForPane(pane => pane.includes(runningRows), TIMEOUT);
+      const runningRow = "● Running ./fxc110-fast.sh, ./fxc110-stream.sh · 2 calls";
+      await activeSession.waitForText(runningRow, TIMEOUT);
       const running = await activeSession.captureFullScrollback();
-      expect(running).toContain(runningRows);
-      expect(running).not.toContain("fxc110-fast.sh, ./fxc110-stream.sh");
+      expect(running).toContain(runningRow);
+      expect(running).not.toContain("└ Writing a command");
       expectNoOutputRows(running);
 
       // The last command failed, so the group ends in ✗, and its row shows
@@ -1336,7 +1332,7 @@ describe("effect-aware command permissions", () => {
       const header = "● Ran commands ✗";
       await activeSession.waitForText(header, TIMEOUT);
       const completed = await activeSession.captureFullScrollback();
-      expect(completed).toContain("├ Ran ./fxc110-fast.sh\n├ Ran ./fxc110-stream.sh\n└ Exited 7 ./fxc110-failed.sh · FXC110_FAILED_STDERR");
+      expect(completed).toContain("├ Ran ./fxc110-fast.sh, ./fxc110-stream.sh · 2 calls\n└ Exited 7 ./fxc110-failed.sh · FXC110_FAILED_STDERR");
       expect(completed).not.toContain("✗ exit 7");
       for (const script of scripts) expect(completed).toContain(script.name);
       expectNoOutputRows(completed);
