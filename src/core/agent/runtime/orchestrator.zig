@@ -764,8 +764,9 @@ fn framedMessage(arena: Allocator, author: worker_runtime.MessageAuthor, text: [
     return switch (author) {
         .user => runtime_execution_memory.steeringMessage(arena, text),
         .parent => runtime_execution_memory.parentSteeringMessage(arena, text),
-        // Framed by the sender, as an untrusted report.
-        .child => arena.dupe(u8, text),
+        // Framed by the sender, as an untrusted report or a linked
+        // session's message (`agent_frame.peerMessage`).
+        .child, .peer => arena.dupe(u8, text),
     };
 }
 

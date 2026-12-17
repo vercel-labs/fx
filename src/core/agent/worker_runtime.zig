@@ -910,8 +910,9 @@ pub const WorkerEvent = union(enum) {
     /// that opened it, so no card is written.
     begin_continued_prompt: RestartedPrompt,
     append_user_feedback: []u8,
-    /// A subagent's report or message a boundary took into the running
-    /// turn. The screen shows it as the subagent's card, never as the user's.
+    /// A subagent's report or message, or a linked session's message, a
+    /// boundary took into the running turn. The screen shows it as that
+    /// agent's card, never as the user's.
     append_agent_message: []u8,
     assistant_presentation: assistant_presentation.Event,
     notification: notification_contract.Notification,
@@ -2915,11 +2916,12 @@ pub const WorkerRuntime = struct {
     /// Every newly submitted user/parent prompt stays visible from admission
     /// until its turn paints it: as steering while it can join the running
     /// turn, or queued once it must wait for a turn of its own. Subagent
-    /// reports/messages (`author == .child`), already-presented turns, and
+    /// reports/messages and linked sessions' messages
+    /// (`author.framedBySender()`), already-presented turns, and
     /// turns that resume a stopped one (`resumed`) are omitted so internal notes
     /// and resumed turns are never shown as fresh user input or painted twice.
     fn previewsAsSteering(prompt: QueuedPrompt) bool {
-        if (prompt.author == .child) return false;
+        if (prompt.author.framedBySender()) return false;
         if (prompt.user_prompt_already_presented or prompt.resumed.checkpoint != null) return false;
         if (prompt.resumed.request != null or prompt.resumed.stop != null) return false;
         return true;
@@ -2927,10 +2929,11 @@ pub const WorkerRuntime = struct {
 
     /// Whether steering `prompt` moves a running shell command to the
     /// background so the turn takes it at once. The user's and a parent
-    /// agent's steering do; a subagent's report waits for the tool, so a
-    /// stream of reports does not detach every command main runs.
+    /// agent's steering do; a subagent's report or a linked session's
+    /// message waits for the tool, so a stream of them does not detach every
+    /// command main runs.
     fn yieldsRunningTools(prompt: QueuedPrompt) bool {
-        return prompt.author != .child;
+        return !prompt.author.framedBySender();
     }
 
     /// Clears a pending tool yield; the caller holds `worker_mutex`.
@@ -3276,7 +3279,7 @@ pub const WorkerRuntime = struct {
             copied += 1;
             // Every steer the turn takes gets its card, a parent's too, so the screen shows what the model read.
             const text = try alloc.dupe(u8, prompt.prompt);
-            events[event_count] = if (prompt.author == .child)
+            events[event_count] = if (prompt.author.framedBySender())
                 .{ .append_agent_message = text }
             else
                 .{ .append_user_feedback = text };
@@ -4497,8 +4500,8 @@ pub const WorkerRuntime = struct {
     fn pendingFeedbackText(event: WorkerEvent) ?[]const u8 {
         return switch (event) {
             .append_user_feedback => |text| text,
-            .begin_prompt => |turn| if (turn.author != .child) turn.text else null,
-            .begin_prompt_with_skill_bindings => |begin| if (begin.prompt.author != .child) begin.prompt.text else null,
+            .begin_prompt => |turn| if (!turn.author.framedBySender()) turn.text else null,
+            .begin_prompt_with_skill_bindings => |begin| if (!begin.prompt.author.framedBySender()) begin.prompt.text else null,
             else => null,
         };
     }
@@ -11099,6 +11102,26 @@ test "a subagent's message a boundary takes shows as the subagent's, not as the 
     defer freeSteeringMessages(alloc, guidance);
     try std.testing.expectEqual(types.MessageAuthor.child, guidance[0].author);
     try std.testing.expectEqualStrings("a report", runtime.worker_events.pending()[0].append_agent_message);
+    try std.testing.expectEqualStrings("a steer", runtime.worker_events.pending()[1].append_user_feedback);
+}
+
+test "a linked session's message a boundary takes shows as the peer's card, and never previews as the user's steering" {
+    const alloc = std.testing.allocator;
+    var runtime = WorkerRuntime{};
+    defer runtime.deinit(alloc);
+    runtime.worker_processing = true;
+    runtime.active_turn_id = 9;
+
+    try runtime.postMail(alloc, try makePrompt(alloc, "a peer's message", "model"));
+    runtime.queued_prompts.items[0].author = .peer;
+    try std.testing.expect(!WorkerRuntime.previewsAsSteering(runtime.queued_prompts.items[0]));
+    try std.testing.expect(!WorkerRuntime.yieldsRunningTools(runtime.queued_prompts.items[0]));
+    try runtime.enqueuePrompt(alloc, try makePrompt(alloc, "a steer", "model"));
+    runtime.queued_prompts.items[1].delivery = .{ .active_turn = 9 };
+    const guidance = try expectContinuedSteering(try runtime.takeSteeringBoundary(alloc, 9, .model));
+    defer freeSteeringMessages(alloc, guidance);
+    try std.testing.expectEqual(types.MessageAuthor.peer, guidance[0].author);
+    try std.testing.expectEqualStrings("a peer's message", runtime.worker_events.pending()[0].append_agent_message);
     try std.testing.expectEqualStrings("a steer", runtime.worker_events.pending()[1].append_user_feedback);
 }
 

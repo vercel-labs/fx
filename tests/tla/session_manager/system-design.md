@@ -3381,6 +3381,54 @@ about 280 ms of CPU at 60,000 sessions and 1 s at 200,000):
   sync, for a cost no measure showed; or keep D3's limit for tool calls.
   No TLA+ change: the specs model a kill, which keeps written bytes, and
   `SessionLog.tla` already models what a sync makes durable.
+- **D125 Decision (amends D103):** a message from the agent of a session
+  that Intercom links to this one (FXC-4541) has its own author, `peer`.
+  It holds only what that agent wrote and what fx knows of its delivery,
+  never words of either person (no `user_typed`, prompt, draft, history,
+  file, or grant). `agent_frame.peerMessage` frames it as the subagent
+  message header, then one JSON line that fx writes:
+  `{"agent":"@<name>","source":"intercom","peer_id":…,"message_id":…,"message":…}`.
+  The sender's text is a JSON string, so it adds no field, frame, or
+  sender, and the frame refuses a field that is not UTF-8 or an empty
+  name, address, or id, so every frame names its sender.
+  - **Saved:** a turn a peer's message opened saves the frame as its user
+    piece and the author item `{"by":"peer"}` after it (D103's item). A
+    message that joins a busy turn saves the frame as steering, which
+    keeps no author, so live and replayed steering both take the peer
+    from the frame (`agent_frame.isPeerFrame`).
+  - **Read back:** no reader takes either for the user's words: not the
+    safety review's trusted requests, not the composer's recall, not
+    `/fork`'s menu, and not an ACP client's replay. The screen shows each
+    as a message from `@<name>`, live and resumed, with no control
+    character. A turn the author item names as a peer's whose text is not
+    a frame fx can name a peer from shows as a message from "a linked
+    session", never as the user's card. A compaction keeps steering after its cut as saved.
+  - **Replay starts no work:** a launch never goes on by itself with a
+    stopped turn a peer's message opened (`interruptedRequest` returns
+    none). The turn stays in the history, and the person goes on from it
+    with a message. A turn that yielded for an upgrade's restart is not
+    exempt.
+  - **Older fx:** the last stable release reads the author item `peer` as
+    a subagent's and the frame as a subagent's message, so it reads the
+    session, shows the sender, and never takes the text for the user's
+    words. It does not know the replay rule, so it can go on with a
+    stopped peer turn as it does with a subagent's (D108).
+  - **Off by default:** no fx writes the record yet; the Intercom sender
+    comes later behind `experimental.intercom`. Reading one back does not
+    depend on that setting.
+
+  **Why:** a peer's words are another agent's untrusted output, and the
+  only words with the user's authority are the user's (R4.4). The
+  subagent message header is the only frame the last stable release
+  already reads as another agent's in steering, which keeps no author;
+  any other header it would read as the user's steering
+  (`tests/tla/intercom/attribution/IntercomAttribution.tla`
+  PeerNeverUser). **Alternative:** a header of the peer's own, which
+  names the sender better to the model but makes the last stable release
+  take a busy peer message for the user's words (`design-a`); the
+  subagent message path a parent reads today, which carries what the
+  sender's person typed (`current`, OnlyExplicit); or no busy delivery,
+  which the Intercom spec does not allow.
 
 ## Design Risks And Failure Behavior
 
