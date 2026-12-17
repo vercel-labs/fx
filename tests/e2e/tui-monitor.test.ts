@@ -823,6 +823,12 @@ scenario("events arrive while the agent is busy without being held or joined, an
   const logged = readFileSync(file, "utf8").split("\n").filter(Boolean);
   expect(logged[0]).toBe("tick-1");
   expect(statSync(file).mode & 0o077).toBe(0);
+  // The events show as the monitor's messages, under a header that names
+  // the monitor, never a subagent.
+  const pane = await shell.session.capturePane();
+  expect(pane).toContain("Message from fast");
+  expect(pane).toContain("Got monitor updates");
+  expect(pane).not.toContain("subagent update");
   signalProcess(pid, "SIGKILL");
 });
 
