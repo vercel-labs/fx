@@ -6158,8 +6158,10 @@ test "gateway_system_prompt: the user chooses the format and the project sets th
     try expectDefaultPromptContains("GitHub-flavored Markdown");
     try expectDefaultPromptContains("tables for comparisons");
     try expectDefaultPromptContains("plain sentences for simple answers");
-    try expectDefaultPromptContains("Ask when a consequential choice is unclear");
-    try expectDefaultPromptContains("Continue any work that does not depend on that choice");
+    try expectDefaultPromptContains("Keep working until the task is done and verified, a real blocker remains, or the user interrupts");
+    try expectDefaultPromptContains("Do not ask for facts you can find yourself");
+    try expectDefaultPromptContains("Ask only before a risky or irreversible step that is still unclear");
+    try expectDefaultPromptDoesNotContain("Ask when a consequential choice is unclear");
     try expectDefaultPromptDoesNotContain("Noninteractively, stop");
     try expectDefaultPromptDoesNotContain("patch, minor and major");
 }

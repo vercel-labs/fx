@@ -182,11 +182,11 @@ pub const TurnFinalizationGuard = struct {
     /// Keeps a settled call's record for every later save of the turn. One
     /// that can't be kept is traced and dropped: it only shows in Ctrl+O. A
     /// record the session would not read back (a model ID it refuses) is one
-    /// of those, so the save never fails on it. A retry cause the session
-    /// would refuse is left out instead, as a read leaves it out, so the
-    /// record and its tries are saved (`types.withShowableRetryCauses`).
+    /// of those, so the save never fails on it. Failure words the session
+    /// would refuse are left out instead, as a read leaves them out, so the
+    /// record and its tries are saved (`types.withShowableFailureWords`).
     pub fn recordModelCall(self: *TurnFinalizationGuard, settled: types.ModelCallRecord) void {
-        const record = types.withShowableRetryCauses(settled);
+        const record = types.withShowableFailureWords(settled);
         if (!session_event.modelCallRecordReadable(record)) {
             debug_trace.logf("agent", "model call record dropped turn={d} model_len={d} dropped=saved_call_record reason=session_would_not_read", .{ self.turn_id, record.model.len });
             return;

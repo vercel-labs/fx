@@ -4,6 +4,7 @@ const testing_allocator = @import("../core/shared/testing_allocator.zig");
 const testing_listener = @import("../core/shared/testing_listener.zig");
 const builtin = @import("builtin");
 const build_options = @import("build_options");
+const experiment_build = @import("../core/config/experiment_build.zig");
 const secret = @import("../core/auth/secret.zig");
 const oauth_transport = @import("../core/auth/oauth_transport.zig");
 const agent_stream_provider = @import("../core/agent/stream_provider.zig");
@@ -2661,7 +2662,7 @@ fn streamGatewayCompletionCoreWithOptions(
             }
         }
         if (cancel_flag.load(.seq_cst)) {
-            keepStoppedReceipt(request.stopped_receipt, &completion);
+            if (comptime experiment_build.included) keepStoppedReceipt(request.stopped_receipt, &completion);
             deinitGatewayCompletion(alloc, &completion);
             return error.Cancelled;
         }
@@ -6504,8 +6505,10 @@ fn consumeSseStreamTracedWithEarly(
             scope.finish_resolved_provider = parseSseResolvedProvider(alloc, root);
             scope.finish_routed_model = try parseSseRoutedModel(alloc, root, requested_model);
             finish_service_tier = parseSseServiceTier(root);
-            finish_debit = gateway_charge.read(root);
-            if (finish_debit == .malformed) debug_trace.logf("sse", "finish gateway_cost=malformed", .{});
+            if (comptime experiment_build.included) {
+                finish_debit = gateway_charge.read(root);
+                if (finish_debit == .malformed) debug_trace.logf("sse", "finish gateway_cost=malformed", .{});
+            }
             traceSseTermination(resolved_model_trace, "valid_finish", finish_reason_holder);
             break;
         }
@@ -6562,7 +6565,9 @@ fn consumeSseStreamTracedWithEarly(
     completion.finish_reason = finish_reason_holder;
     completion.finish_reason_raw = finish_raw;
     completion.usage = finish_usage;
-    completion.price = gateway_charge.price(finish_debit, completion.generation_id != null, generation_metadata_invalid);
+    if (comptime experiment_build.included) {
+        completion.price = gateway_charge.price(finish_debit, completion.generation_id != null, generation_metadata_invalid);
+    }
 
     debug_trace.logf(
         "stream",

@@ -1,4 +1,5 @@
 const std = @import("std");
+const experiment_build = @import("../core/config/experiment_build.zig");
 const collections = @import("../core/shared/collections.zig");
 const observation = @import("../core/agent/runtime/observation.zig");
 const testing_allocator = @import("../core/shared/testing_allocator.zig");
@@ -1387,7 +1388,7 @@ const AcpContext = struct {
             .output_chunk_ctx = @ptrCast(self),
             .on_output_chunk = onCommandOutputChunk,
             .mcp_progress = .{ .context = @ptrCast(self), .show_fn = onMcpProgress },
-            .command_status = .{ .context = @ptrCast(self), .show_fn = onCommandStatus },
+            .command_status = if (comptime experiment_build.included) .{ .context = @ptrCast(self), .show_fn = onCommandStatus } else null,
             .session_child_capability = sessionChildCapability(session),
             .terminal_client = &self.state.terminal_client,
             .managed_executions = &self.state.managed_executions,
@@ -2547,7 +2548,7 @@ fn handleManualCompact(
     };
     defer summary_model.deinit();
 
-    if (comptime !host_target.is_wasm) {
+    if (comptime experiment_build.included and !host_target.is_wasm) {
         if (state.hooksRuntime()) |hooks_runtime| hooks_runtime.refresh();
     }
     var user_hooks = runtime_user_hooks.TurnHooks.init(.{

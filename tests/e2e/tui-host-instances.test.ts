@@ -893,7 +893,7 @@ describe.skipIf(!tmuxAvailable())("shell approval grants across instances", () =
   );
 });
 
-describe.skipIf(!tmuxAvailable())("monitors and host instances", () => {
+describe.skipIf(!tmuxAvailable())("[dev-experiment:monitor] monitors and host instances", () => {
   test(
     "every open TUI instance offers the monitor tool",
     async () => {
@@ -2270,7 +2270,7 @@ describe.skipIf(!tmuxAvailable())("TUI host instances", () => {
   );
 
   test(
-    "an instance /launch adds records the repository at its turn's start and end with experimental.workspace_capture",
+    "[dev-experiment:workspace_capture] an instance /launch adds records the repository at its turn's start and end with experimental.workspace_capture",
     async () => {
       await withHost(answerByLetter, { settings: { experimental: { workspace_capture: true } } }, async ({ home, workspace, session }) => {
         const git = (...args: string[]) => {
@@ -5390,7 +5390,7 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
   );
 
   test(
-    "FX_SESSION_ID identifies the calling session in user and clean shells",
+    "[dev-experiment:child_cooperation] FX_SESSION_ID identifies the calling session in user and clean shells",
     async () => {
       let step = 0;
       const results: string[] = [];
@@ -5422,7 +5422,7 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
   );
 
   test(
-    "a subagent's commands name the chat in FX_SESSION_ID, the subagent in FX_AGENT, and the outer chat in FX_PARENT_SESSION_ID, at every depth",
+    "[dev-experiment:child_cooperation] a subagent's commands name the chat in FX_SESSION_ID, the subagent in FX_AGENT, and the outer chat in FX_PARENT_SESSION_ID, at every depth",
     async () => {
       // Prints `<label>=<FX_SESSION_ID>/<FX_AGENT>/<FX_PARENT_SESSION_ID>`, with `unset` for each one the command lacks.
       const report = (label: string, options: object = { profile: "clean" }) => ({

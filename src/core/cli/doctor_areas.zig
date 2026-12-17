@@ -51,7 +51,7 @@ pub const Area = enum {
     pub fn summary(area: Area) []const u8 {
         return switch (area) {
             .install => "this fx and any other fx on PATH",
-            .config => "settings, .fx.json, env values, hooks",
+            .config => if (@import("../config/experiment_build.zig").included) "settings, .fx.json, env values, hooks" else "settings, .fx.json, env values",
             .auth => "your credential, and the provider's model list",
             .mcp => "MCP config, and each approved server's tools",
             .sessions => std.fmt.comptimePrint("your {d} newest saved sessions", .{sessions_checked_max}),
