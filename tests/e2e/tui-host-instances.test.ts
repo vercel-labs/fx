@@ -479,6 +479,23 @@ function shellRun(id: string, command: string): Response {
   return call(id, "shell", { request: { action: "run", yield_time_ms: 30_000, timeout_ms: 600_000, command } });
 }
 
+// B's held command writes this file in the workspace when it starts. A prompt
+// typed after that waits behind the running command; one typed before the
+// provider admits B's first request joins B's turn and goes out with it
+// (src/core/agent/worker_runtime.zig), so a test waits for the command to
+// start, not for B's text on the screen (FXC-4345).
+const HELD_B_STARTED = "held-b-started";
+
+function heldB(): Response {
+  return shellRun("wait_b", `: > ${HELD_B_STARTED}; while [ ! -f never ]; do sleep 0.2; done`);
+}
+
+async function sendHeldB(session: TmuxSession, workspace: string): Promise<void> {
+  rmSync(join(workspace, HELD_B_STARTED), { force: true });
+  await session.sendText("HOST_B held");
+  await waitForPath(join(workspace, HELD_B_STARTED), 15_000);
+}
+
 // A reply the test holds back until it calls `release`.
 interface Gate {
   promise: Promise<void>;
@@ -1606,15 +1623,14 @@ describe.skipIf(!tmuxAvailable())("TUI host instances", () => {
       // behind the turn in its worker, as a prompt sent while a tool runs does.
       const respond = (body: string) => {
         const request = JSON.parse(body) as { prompt?: Array<{ role?: string }> };
-        if (letterOf(body) === "B" && request.prompt?.at(-1)?.role !== "tool") return shellRun("wait_b", "while [ ! -f never ]; do sleep 0.2; done");
+        if (letterOf(body) === "B" && request.prompt?.at(-1)?.role !== "tool") return heldB();
         return answerByLetter(body);
       };
-      await withHost(respond, { env: { FX_PERMISSION_MODE: "full-access" } }, async ({ session }) => {
+      await withHost(respond, { env: { FX_PERMISSION_MODE: "full-access" } }, async ({ session, workspace }) => {
         await session.sendText("/launch");
         await session.waitForPane((pane) => pane.includes("fx 2/2"), 15_000);
         await session.waitForComposer(15_000);
-        await session.sendText("HOST_B held");
-        await session.waitForPane((pane) => pane.includes("HOST_B held"), 15_000);
+        await sendHeldB(session, workspace);
         session.sendLiteralImmediate("HOST_C behind the turn");
         session.sendKeysImmediate(["Enter"]);
         await session.waitForPane(
@@ -1647,15 +1663,14 @@ describe.skipIf(!tmuxAvailable())("TUI host instances", () => {
         // exit writes it among its last words; once a frame showed it, the exit does not write it again (R3.8).
         const respond = (body: string) => {
           const request = JSON.parse(body) as { prompt?: Array<{ role?: string }> };
-          if (letterOf(body) === "B" && request.prompt?.at(-1)?.role !== "tool") return shellRun("wait_b", "while [ ! -f never ]; do sleep 0.2; done");
+          if (letterOf(body) === "B" && request.prompt?.at(-1)?.role !== "tool") return heldB();
           return answerByLetter(body);
         };
-        await withHost(respond, { env: { FX_PERMISSION_MODE: "full-access", FX_TEST_STEER_YIELD_GRACE_MS: "600000" }, remainOnExit: true }, async ({ session }) => {
+        await withHost(respond, { env: { FX_PERMISSION_MODE: "full-access", FX_TEST_STEER_YIELD_GRACE_MS: "600000" }, remainOnExit: true }, async ({ session, workspace }) => {
           await session.sendText("/launch");
           await session.waitForPane((pane) => pane.includes("fx 2/2"), 15_000);
           await session.waitForComposer(15_000);
-          await session.sendText("HOST_B held");
-          await session.waitForPane((pane) => pane.includes("HOST_B held"), 15_000);
+          await sendHeldB(session, workspace);
           session.sendLiteralImmediate("HOST_C behind the turn");
           session.sendKeysImmediate(["Enter"]);
           await session.waitForPane(
@@ -2101,17 +2116,16 @@ describe.skipIf(!tmuxAvailable())("TUI host instances", () => {
       const workspace = realpathSync(mkdtempSync(join(tmpdir(), "fx-host-unsaved-close-")));
       const respond = (body: string) => {
         const request = JSON.parse(body) as { prompt?: Array<{ role?: string }> };
-        if (letterOf(body) === "B" && request.prompt?.at(-1)?.role !== "tool") return shellRun("wait_b", "while [ ! -f never ]; do sleep 0.2; done");
+        if (letterOf(body) === "B" && request.prompt?.at(-1)?.role !== "tool") return heldB();
         return answerByLetter(body);
       };
       try {
-        await withHost(respond, { env: { FX_HOME: fxHome, FX_PERMISSION_MODE: "full-access" }, reuse: { home, workspace } }, async ({ session }) => {
+        await withHost(respond, { env: { FX_HOME: fxHome, FX_PERMISSION_MODE: "full-access" }, reuse: { home, workspace } }, async ({ session, workspace }) => {
           await session.waitForText("Sessions are not saved", 30_000);
           await session.sendText("/launch");
           await session.waitForPane((pane) => pane.includes("fx 2/2"), 15_000);
           await session.waitForComposer(15_000);
-          await session.sendText("HOST_B held");
-          await session.waitForPane((pane) => pane.includes("HOST_B held"), 15_000);
+          await sendHeldB(session, workspace);
           session.sendLiteralImmediate("HOST_C unsaved queued");
           session.sendKeysImmediate(["Enter"]);
           await session.waitForPane(
@@ -2147,7 +2161,7 @@ describe.skipIf(!tmuxAvailable())("TUI host instances", () => {
     const workspace = realpathSync(mkdtempSync(join(tmpdir(), "fx-host-unsaved-exit-")));
     const respond = (body: string) => {
       const request = JSON.parse(body) as { prompt?: Array<{ role?: string }> };
-      if (letterOf(body) === "B" && request.prompt?.at(-1)?.role !== "tool") return shellRun("wait_b", "while [ ! -f never ]; do sleep 0.2; done");
+      if (letterOf(body) === "B" && request.prompt?.at(-1)?.role !== "tool") return heldB();
       return answerByLetter(body);
     };
     try {
@@ -2160,8 +2174,7 @@ describe.skipIf(!tmuxAvailable())("TUI host instances", () => {
           await session.sendText("/launch");
           await session.waitForPane((pane) => pane.includes("fx 2/2"), 15_000);
           await session.waitForComposer(15_000);
-          await session.sendText("HOST_B held");
-          await session.waitForPane((pane) => pane.includes("HOST_B held"), 15_000);
+          await sendHeldB(session, workspace);
           session.sendLiteralImmediate("HOST_C unsaved queued");
           session.sendKeysImmediate(["Enter"]);
           await session.waitForPane(
