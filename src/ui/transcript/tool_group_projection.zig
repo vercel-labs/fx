@@ -1841,6 +1841,9 @@ const StoryTally = struct {
     /// Reports and messages from subagents, which show as subagent calls
     /// that their details mark (src/core/subagent/reports.zig, Row).
     subagent_updates: usize = 0,
+    /// Messages from monitors, which show as subagents' messages do but
+    /// that their details mark as a monitor's.
+    monitor_updates: usize = 0,
     mcp_calls: usize = 0,
     opens: usize = 0,
     /// Calls that core counts as commands but that ran no shell command, such
@@ -1984,7 +1987,7 @@ const StoryTally = struct {
             .subagent => {
                 self.subagent_calls += 1;
                 if (record.subagent_report) {
-                    self.subagent_updates += 1;
+                    if (record.from_monitor) self.monitor_updates += 1 else self.subagent_updates += 1;
                     return;
                 }
                 // Old records keep no arguments, so they say nothing more.
@@ -2007,6 +2010,11 @@ const StoryTally = struct {
         if (self.search_sites) |read| if (read.at.get(record.entry_id)) |index| return read.sites[index];
         const subject = try webSearchSubject(scratch, record) orelse return null;
         return subject.site;
+    }
+
+    /// The reports and messages that subagents and monitors sent main.
+    fn updates(self: StoryTally) usize {
+        return self.subagent_updates + self.monitor_updates;
     }
 
     fn sessionsFollowed(self: StoryTally) usize {
@@ -2599,8 +2607,8 @@ fn workAmount(tally: StoryTally, kind: WorkKind) usize {
             0
         else if (tally.subagent_rows.starts + tally.subagent_rows.messages > 0)
             tally.subagent_rows.starts + tally.subagent_rows.messages
-        else if (tally.subagent_updates > 0)
-            tally.subagent_updates
+        else if (tally.updates() > 0)
+            tally.updates()
         else if (tally.subagent_names.items.len > 0)
             tally.subagent_names.items.len
         else
@@ -2691,7 +2699,12 @@ fn subagentWorkPhrase(tally: StoryTally, one: bool) []const u8 {
         if (rows.messaging) return if (rows.messages == 1) "messaging a subagent" else "messaging subagents";
         return if (rows.messages == 1) "messaged a subagent" else "messaged subagents";
     }
-    if (tally.subagent_updates > 0) return if (one) "got a subagent update" else "got subagent updates";
+    if (tally.updates() > 0) {
+        // A group with both senders' updates names neither alone.
+        if (tally.monitor_updates == 0) return if (one) "got a subagent update" else "got subagent updates";
+        if (tally.subagent_updates == 0) return if (one) "got a monitor update" else "got monitor updates";
+        return "got updates";
+    }
     if (rows.onlyWaited()) {
         if (rows.waiting) return if (rows.waitedForOne()) "waiting for a subagent" else "waiting for subagents";
         return if (rows.waitedForOne()) "waited for a subagent" else "waited for subagents";
@@ -17219,6 +17232,71 @@ fn reportDetailForTest(entry_id: u32) ToolDetailRecord {
     var report = subagentDetailForTest(entry_id, "{}", .completed);
     report.subagent_report = true;
     return report;
+}
+
+fn monitorEventDetailForTest(entry_id: u32) ToolDetailRecord {
+    var event = reportDetailForTest(entry_id);
+    event.from_monitor = true;
+    return event;
+}
+
+test "a monitor's messages read as monitor updates, never as subagent updates, live and resumed" {
+    const alloc = std.testing.allocator;
+    // Two of a monitor's messages in a row share a group.
+    {
+        const entries = [_]TranscriptEntry{
+            waitChainEntryForTest(1, "from PR 6971 CI · check 1: pending"),
+            waitChainEntryForTest(2, "from PR 6971 CI · check 2: passed"),
+        };
+        const details = [_]ToolDetailRecord{ monitorEventDetailForTest(1), monitorEventDetailForTest(2) };
+        try expectLiveAndResumedRowsForTest(
+            alloc,
+            &entries,
+            &details,
+            "● Got monitor updates\n" ++
+                "├ Message from PR 6971 CI\n" ++
+                "└ Message from PR 6971 CI",
+        );
+    }
+    // One alone keeps its own row, as a subagent's does.
+    {
+        const entries = [_]TranscriptEntry{waitChainEntryForTest(1, "from PR 6971 CI · check 2: passed")};
+        const details = [_]ToolDetailRecord{monitorEventDetailForTest(1)};
+        try expectLiveAndResumedRowsForTest(alloc, &entries, &details, "● Message from PR 6971 CI");
+    }
+    // A subagent's report beside a monitor's message: the header names
+    // neither sender alone.
+    {
+        const entries = [_]TranscriptEntry{
+            waitChainEntryForTest(1, "reviewer completed · Reviewed."),
+            waitChainEntryForTest(2, "from PR 6971 CI · check 2: passed"),
+        };
+        const details = [_]ToolDetailRecord{ reportDetailForTest(1), monitorEventDetailForTest(2) };
+        try expectLiveAndResumedRowsForTest(
+            alloc,
+            &entries,
+            &details,
+            "● Got updates\n" ++
+                "├ reviewer finished\n" ++
+                "└ Message from PR 6971 CI",
+        );
+    }
+    // Subagents' updates alone keep their words.
+    {
+        const entries = [_]TranscriptEntry{
+            waitChainEntryForTest(1, "reviewer completed · Reviewed."),
+            waitChainEntryForTest(2, "from tester · 24 tests passed."),
+        };
+        const details = [_]ToolDetailRecord{ reportDetailForTest(1), reportDetailForTest(2) };
+        try expectLiveAndResumedRowsForTest(
+            alloc,
+            &entries,
+            &details,
+            "● Got subagent updates\n" ++
+                "├ reviewer finished\n" ++
+                "└ Message from tester",
+        );
+    }
 }
 
 test "waits and the messages they took read as one row that counts the messages" {

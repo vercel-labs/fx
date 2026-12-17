@@ -412,7 +412,10 @@ fn buildGatewayRequestBodyValidated(
         };
         if (message.role == .tool) {
             const results = tool_result_prefix(messages[i..]);
-            try write_tool_result_group(alloc, &out.writer, results, budget, &ids);
+            if (options.tool_history_as_text)
+                try writeToolResultsAsText(alloc, &out.writer, results, budget)
+            else
+                try write_tool_result_group(alloc, &out.writer, results, budget, &ids);
             i += results.len;
             if (budget) |active| try active.check();
             continue;
@@ -421,10 +424,18 @@ fn buildGatewayRequestBodyValidated(
             if (override.message_index == i) override.images else null
         else
             null;
+        const calls_as_text = options.tool_history_as_text and message.role == .assistant and message.tool_calls.len > 0;
+        const calls_text = if (calls_as_text) try toolCallsAsText(alloc, message) else null;
+        defer if (calls_text) |text| alloc.free(text);
+        var sent = message;
+        if (calls_text) |text| {
+            sent.content = text;
+            sent.tool_calls = &.{};
+        }
         try writeChatMessageJsonInner(
             std.heap.c_allocator,
             &out.writer,
-            message,
+            sent,
             budget,
             verified_images,
             &ids,
@@ -878,6 +889,46 @@ fn write_tool_result_group(
         try write_tool_result_part(alloc, writer, result, ids);
     }
     try writer.writeAll("]}");
+    try write_tool_image_user_message(writer, results, budget);
+}
+
+/// The longest arguments text a call keeps when its history goes as text.
+const max_text_call_arguments_bytes: usize = 2_000;
+
+/// An assistant message's text with each of its tool calls after it, for a
+/// model that takes no tool calls (`ResolvedProviderOptions.tool_history_as_text`).
+/// Caller owns the result.
+fn toolCallsAsText(alloc: std.mem.Allocator, message: ChatMessage) ![]u8 {
+    var text: std.Io.Writer.Allocating = .init(alloc);
+    errdefer text.deinit();
+    const writer = &text.writer;
+    if (message.content) |content| if (content.len > 0) try writer.writeAll(content);
+    for (message.tool_calls) |call| {
+        if (text.written().len > 0) try writer.writeByte('\n');
+        var cut = @min(call.arguments_json.len, max_text_call_arguments_bytes);
+        // Back up to a character boundary so the text stays UTF-8.
+        while (cut > 0 and cut < call.arguments_json.len and call.arguments_json[cut] & 0xC0 == 0x80) cut -= 1;
+        const marker = if (cut < call.arguments_json.len) " [arguments cut]" else "";
+        try writer.print("[called {s} {s}{s}]", .{ call.name, call.arguments_json[0..cut], marker });
+    }
+    return text.toOwnedSlice();
+}
+
+/// A run of tool results as one user text message, each named by its tool,
+/// for a model that takes no tool results. Their images follow in the same
+/// user message as for any model (`write_tool_image_user_message`).
+fn writeToolResultsAsText(alloc: std.mem.Allocator, writer: *std.Io.Writer, results: []const ChatMessage, budget: ?BuildBudget) !void {
+    var text: std.Io.Writer.Allocating = .init(alloc);
+    defer text.deinit();
+    for (results, 0..) |result, index| {
+        if (budget) |active| try active.check();
+        if (index > 0) try text.writer.writeAll("\n\n");
+        const output = result.content orelse "";
+        try text.writer.print("[result of {s}]\n{s}", .{ result.tool_name orelse "tool", if (output.len > 0) output else "(no output)" });
+    }
+    try writer.writeAll("{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":");
+    try text_utils.writeJsonCompact(text.written(), writer);
+    try writer.writeAll("}]}");
     try write_tool_image_user_message(writer, results, budget);
 }
 
@@ -2964,6 +3015,65 @@ test "gateway request serialization keeps each tool result group together" {
     try std.testing.expectEqualStrings(body, repeated);
     try std.testing.expectEqualStrings("A\n\"quoted\"", messages[2].content.?);
     try std.testing.expectEqualStrings(denial, messages[4].content.?);
+}
+
+test "a model that refuses tools gets its tool history as text and still sees tool images" {
+    const alloc = std.testing.allocator;
+    const images = [_]types.ToolImage{.{ .data = @constCast("cG5n"), .mime_type = @constCast("image/png") }};
+    const denied_images = [_]types.ToolImage{.{ .data = @constCast("c2VjcmV0"), .mime_type = @constCast("image/png") }};
+    const calls = [_]ToolCall{
+        .{ .id = "call_read", .name = "read_file", .arguments_json = "{\"path\":\"logo.png\"}" },
+        .{ .id = "call_shot", .name = "screenshot", .arguments_json = "{}" },
+    };
+    const denial = "{\"error\":{\"type\":\"tool_permission_denied\",\"reason\":\"policy_denied\"}}";
+    const messages = [_]ChatMessage{
+        .{ .role = .user, .content = "Look at the logo" },
+        .{ .role = .assistant, .content = "Opening it.", .tool_calls = &calls },
+        .{ .role = .tool, .tool_call_id = "call_read", .tool_name = "read_file", .content = "Read logo.png", .tool_result_status = .success, .tool_result_memory = .{ .tool_images = &images } },
+        .{ .role = .tool, .tool_call_id = "call_shot", .tool_name = "screenshot", .content = denial, .tool_result_status = .failure, .tool_result_memory = .{ .tool_images = &denied_images } },
+        .{ .role = .assistant, .content = "It is a red square." },
+        .{ .role = .user, .content = "What color?" },
+    };
+    try std.testing.expect(tool_result_errors.toolPermissionDenialReason(denial) != null);
+
+    const body = try buildGatewayRequestBodyWithOptions(alloc, "[]", &messages, .{ .tool_history_as_text = true }, .none);
+    defer alloc.free(body);
+
+    try std.testing.expect(std.mem.find(u8, body, "\"role\":\"tool\"") == null);
+    try std.testing.expect(std.mem.find(u8, body, "\"tool-call\"") == null);
+    try std.testing.expect(std.mem.find(u8, body, "\"tool-result\"") == null);
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, body, .{});
+    defer parsed.deinit();
+    const prompt = parsed.value.object.get("prompt").?.array.items;
+    // user, assistant text, results text, their image, assistant, user.
+    try std.testing.expectEqual(@as(usize, 6), prompt.len);
+    const calls_text = prompt[1].object.get("content").?.array.items[0].object.get("text").?.string;
+    try std.testing.expectEqualStrings("Opening it.\n[called read_file {\"path\":\"logo.png\"}]\n[called screenshot {}]", calls_text);
+    try std.testing.expectEqualStrings("user", prompt[2].object.get("role").?.string);
+    const results_text = prompt[2].object.get("content").?.array.items[0].object.get("text").?.string;
+    try std.testing.expectEqualStrings("[result of read_file]\nRead logo.png\n\n[result of screenshot]\n" ++ denial, results_text);
+    try std.testing.expectEqualStrings("user", prompt[3].object.get("role").?.string);
+    const image_parts = prompt[3].object.get("content").?.array.items;
+    try std.testing.expectEqual(@as(usize, 2), image_parts.len);
+    try std.testing.expectEqualStrings("cG5n", image_parts[1].object.get("data").?.object.get("data").?.string);
+    // The denied result's image never leaves the process.
+    try std.testing.expect(std.mem.find(u8, body, "c2VjcmV0") == null);
+}
+
+test "a long tool call keeps whole characters when its history goes as text" {
+    const alloc = std.testing.allocator;
+    var arguments: [max_text_call_arguments_bytes + 8]u8 = undefined;
+    @memset(&arguments, 'a');
+    // A two-byte character across the cut.
+    arguments[max_text_call_arguments_bytes - 1] = 0xC3;
+    arguments[max_text_call_arguments_bytes] = 0xA9;
+    const calls = [_]ToolCall{.{ .id = "call_write", .name = "write_file", .arguments_json = &arguments }};
+    const text = try toolCallsAsText(alloc, .{ .role = .assistant, .tool_calls = &calls });
+    defer alloc.free(text);
+
+    try std.testing.expect(std.unicode.utf8ValidateSlice(text));
+    try std.testing.expect(std.mem.endsWith(u8, text, " [arguments cut]]"));
+    try std.testing.expect(text.len < max_text_call_arguments_bytes + 48);
 }
 
 test "grouped tool results retain images and individual error status" {

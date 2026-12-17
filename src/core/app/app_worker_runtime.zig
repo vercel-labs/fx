@@ -787,6 +787,9 @@ pub fn Runtime(comptime App: type) type {
                 .route_recovery_status => .drop,
                 // A stopped turn's calls still show where they happened.
                 .model_call => .admit,
+                // Only step-0 root definitive model-rejection cancels hand back
+                // the original prompt during cancelled drain (never overwriting a draft).
+                .restore_cancelled_model_rejection_prompt => .admit,
                 // The check stands for the turns after a stopped one.
                 .launch_effort_settled => .admit,
                 .command_output_complete => |lifecycle_id| if (cancelledCommandCompletionMatches(presenter, lifecycle_id))
@@ -2367,7 +2370,7 @@ pub fn Runtime(comptime App: type) type {
                         app.shell.render_requests.request(.footer);
                         try handlers.error_text(handlers.ctx, notice.*);
                     },
-                    .restore_failed_prompt => |prompt| try restoreFailedPrompt(app, agent, prompt),
+                    .restore_failed_prompt, .restore_cancelled_model_rejection_prompt => |prompt| try restoreFailedPrompt(app, agent, prompt),
                 }
                 applied = true;
             }
@@ -7044,6 +7047,42 @@ test "core.app_worker_runtime cancelled drain preserves notification events" {
             &.{},
         ),
     );
+    try std.testing.expectEqual(
+        CancelledEventAdmission.drop,
+        Runtime(FakeApp).cancelledEventAdmission(
+            NoopBridge.lifecyclePresenter(&app),
+            .{ .restore_failed_prompt = @constCast("failed prompt") },
+            &.{},
+        ),
+    );
+    try std.testing.expectEqual(
+        CancelledEventAdmission.admit,
+        Runtime(FakeApp).cancelledEventAdmission(
+            NoopBridge.lifecyclePresenter(&app),
+            .{ .restore_cancelled_model_rejection_prompt = @constCast("  rejected prompt  ") },
+            &.{},
+        ),
+    );
+}
+
+test "core.app_worker_runtime cancelled drain drops ordinary restore_failed_prompt and restores only cancelled model-rejection prompt" {
+    const alloc = std.testing.allocator;
+    var app = FakeApp.init(alloc);
+    defer app.deinit();
+    app.agent().worker.worker_cancel_requested.store(true, .seq_cst);
+
+    try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .restore_failed_prompt = @constCast("ordinary failed prompt") });
+    try tickNoop(&app);
+    try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
+
+    try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .restore_cancelled_model_rejection_prompt = @constCast("  keep outer spaces  ") });
+    try tickNoop(&app);
+    try std.testing.expectEqualStrings("  keep outer spaces  ", app.input_runtime.edit_state.input.items);
+
+    // An occupied composer is never overwritten by a later restore event.
+    try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .restore_cancelled_model_rejection_prompt = @constCast("do not overwrite") });
+    try tickNoop(&app);
+    try std.testing.expectEqualStrings("  keep outer spaces  ", app.input_runtime.edit_state.input.items);
 }
 
 test "core.app_worker_runtime cancelled drain skips diff block" {

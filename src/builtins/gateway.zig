@@ -4040,6 +4040,11 @@ fn parseModelCatalogEntry(alloc: std.mem.Allocator, entry: std.json.Value) !?Mod
 
     const tags_value = entry.object.get("tags");
     const has_tool_use = optionalTagListContains(tags_value, "tool-use");
+    // A catalog that lists no parameters says nothing about tools.
+    const refuses_tools = if (entry.object.get("supported_parameters")) |parameters|
+        parameters == .array and !tagListContains(parameters, "tools")
+    else
+        false;
     var reasoning_efforts = try parseReasoningEfforts(alloc, entry.object.get("reasoning_options"));
     errdefer reasoning_efforts.deinit(alloc);
     const has_reasoning = optionalTagListContains(tags_value, "reasoning") or reasoning_efforts.items.len > 0;
@@ -4069,6 +4074,7 @@ fn parseModelCatalogEntry(alloc: std.mem.Allocator, entry: std.json.Value) !?Mod
         .model_type = owned_model_type,
         .released = released,
         .has_tool_use = has_tool_use,
+        .refuses_tools = refuses_tools,
         .has_reasoning = has_reasoning,
         .reasoning_efforts = reasoning_efforts,
         .supports_fast_mode = supports_fast_mode,
@@ -4287,6 +4293,24 @@ test "parseSortedModelIds prefers tool-use models over unsupported ones" {
 
     try std.testing.expectEqualStrings("openai/gpt-5-mini", ids.items[0]);
     try std.testing.expectEqualStrings("openai/gpt-5", ids.items[1]);
+}
+
+test "only a parameter list without tools marks a model that refuses tools" {
+    const json_text =
+        \\{"object":"list","data":[
+        \\  {"id":"lab/unlisted","type":"language","tags":["reasoning"]},
+        \\  {"id":"lab/html-only","type":"language","tags":["reasoning","vision"],"supported_parameters":["max_tokens","temperature","reasoning"]},
+        \\  {"id":"lab/agent","type":"language","tags":["tool-use"],"supported_parameters":["max_tokens","tools","tool_choice"]},
+        \\  {"id":"lab/odd","type":"language","supported_parameters":"tools"}
+        \\]}
+    ;
+    var catalog = try parseSortedModelCatalog(std.testing.allocator, json_text);
+    defer freeModelCatalog(std.testing.allocator, &catalog);
+
+    try std.testing.expectEqual(@as(usize, 4), catalog.items.len);
+    for (catalog.items) |entry| {
+        try std.testing.expectEqual(std.mem.eql(u8, entry.id, "lab/html-only"), entry.refuses_tools);
+    }
 }
 
 fn idsContain(ids: []const []const u8, needle: []const u8) bool {

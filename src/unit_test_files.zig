@@ -851,7 +851,6 @@ test {
     _ = @import("mcp/protocol/wire.zig");
     _ = @import("mcp/server.zig");
     _ = @import("napi_fetch_state.zig");
-    _ = @import("protocol/spec/schemas.zig");
     _ = @import("tools/agent/ask_user_question.zig");
     _ = @import("tools/agent/subagent.zig");
     _ = @import("tools/agent/vision.zig");
