@@ -900,6 +900,60 @@ class MoveRuleEdgeTests(RepoTestCase):
                 self.repo.write("src/b/c/-x.zig", self.zig(0, new, *pad))
                 self.assertEqual(["src/b/c/-x.zig: a move PR changes only path lines"], self.report(base, self.repo.commit()))
 
+    def test_planted_case_arm_in_a_detector_the_move_script_keeps_fails(self) -> None:
+        # From the deep review of FXC-5147 (FXC-5164). scripts/arch-move.py
+        # adds a path to a case arm only in a detector that it reads as text
+        # at the detector's own path. It leaves a detector with a NUL byte
+        # after git's binary scan as it is, writes nothing for a rename that
+        # it refuses, and adds no arm to a file renamed to a detector's path,
+        # so none of these may change a line, not even a case arm.
+        detector = "scripts/detect-ci-need.sh"
+        arm = ("  src/acp/*)\n", "  src/acp/* | src/host/x.zig)\n")
+        late_nul = ARMS + "# pad\n" * 1700 + "# \x00\n"
+        for old_path, new_path, text in (
+            (detector, detector, late_nul),
+            # The move script moves no file that the move check runs.
+            (detector, "scripts/detect-macos-need.sh", ARMS),
+            # Nor a file with a part that starts with `-`.
+            ("scripts/-x.sh", detector, ARMS),
+            ("scripts/x.sh", detector, ARMS),
+        ):
+            with self.subTest(old=old_path, new=new_path), tempfile.TemporaryDirectory() as folder:
+                self.repo = GitRepo(pathlib.Path(folder))
+                self.repo.write("src/acp/x.zig", self.zig(0))
+                self.repo.write(old_path, text)
+                base = self.repo.commit()
+                self.repo.move("src/acp/x.zig", "src/host/x.zig")
+                if old_path != new_path:
+                    self.repo.move(old_path, new_path)
+                self.repo.write(new_path, text.replace(*arm))
+                self.assertEqual([f"{new_path}: a move PR changes only path lines"], self.report(base, self.repo.commit()))
+
+    def test_an_edited_submodule_is_judged_the_same_under_any_diff_submodule_setting(self) -> None:
+        # From the deep review of FXC-5147 (FXC-5164). The runner finds an
+        # edited submodule by the patch header that `git diff
+        # --submodule=short` writes, so a `diff.submodule` setting in a git
+        # config must not change what it reads.
+        for kind, problems in (
+            ("in-place change", []),
+            ("move", ["vendor/sub: a move PR changes only path lines"]),
+            ("new code", ["vendor/sub: a new code PR only adds lines to existing files"]),
+            ("delete", ["vendor/sub: a delete PR changes no binary content or file mode", "a delete PR removes more lines than it adds (1 added, 1 removed)"]),
+        ):
+            for setting in ("short", "log", "diff"):
+                with self.subTest(kind=kind, setting=setting), tempfile.TemporaryDirectory() as folder:
+                    self.repo = GitRepo(pathlib.Path(folder))
+                    self.repo.git("config", "diff.submodule", setting)
+                    self.repo.write("src/a.zig", self.zig(0))
+                    self.repo.git("add", "-A")
+                    self.set_submodule("1" * 40)
+                    base = self.repo.commit_index()
+                    if kind == "move":
+                        self.repo.move("src/a.zig", "src/b.zig")
+                    self.set_submodule("2" * 40)
+                    head = self.repo.commit_index()
+                    self.assertEqual(problems, self.report(base, head, GOOD_BODY.replace("Kind: move", f"Kind: {kind}")))
+
 
 class CheckFileTests(RepoTestCase):
     path = "ci/arch-v2/FXC-7.json"
