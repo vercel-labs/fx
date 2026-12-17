@@ -878,7 +878,10 @@ class ModuleMoveRuleTests(RepoTestCase):
             ("src/protocol/protocol.zig", door.replace('    _ = @import("codec.zig");\n', "")),
             ("src/protocol/protocol.zig", door.replace("pub const codec", "pub const extra = 2;\npub const codec")),
             ("src/protocol/protocol.zig", door.replace('pub const codec = @import("codec.zig");\n', "") + 'pub const codec = @import("codec.zig");\n'),
+            ("src/protocol/protocol.zig", door + "pub const extra = 2;\n"),
+            ("src/protocol/protocol.zig", door + "\n"),
             ("src/unit_test_files.zig", listed.replace('    _ = @import("acp/transport.zig");\n', "")),
+            ("src/unit_test_files.zig", listed + "// extra\n"),
             ("src/unit_test_files.zig", self.LIST.replace("acp/codec.zig", "protocol/codec.zig")),
         )
         for path, text in planted:

@@ -860,6 +860,13 @@ class NamedModuleMoveTest(unittest.TestCase):
         self.assertIn('pub const codec = @import("codec.zig");\npub const lone = @import("lone.zig");\n\ntest {\n', door)
         self.assertTrue(door.endswith('    _ = @import("codec.zig");\n    _ = @import("lone.zig");\n}\n'), door)
 
+    def test_a_door_that_has_the_lines_already_gets_none_again(self) -> None:
+        door = '//! The front door.\n\npub const codec = @import("codec.zig");\n\ntest {\n    _ = @import("codec.zig");\n}\n'
+        problems = self.move_and_judge("src/acp/codec.zig -> src/protocol/codec.zig\n", {"src/protocol/protocol.zig": door})
+        self.assertEqual(problems, [])
+        self.assertNotIn("src/protocol/protocol.zig", self.written)
+        self.assertIn('@import("protocol").codec;', self.written["src/acp/transport.zig"])
+
     def test_a_file_moved_into_a_subfolder_gets_only_its_test_line(self) -> None:
         problems = self.move_and_judge("src/acp/lone.zig -> src/protocol/wire/lone.zig\n")
         self.assertEqual(problems, [])

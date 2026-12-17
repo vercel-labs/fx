@@ -1834,6 +1834,13 @@ class NamedModuleTestsTest(unittest.TestCase):
                 src = self.tree(pathlib.Path(tmp), door)
                 self.assertEqual(found, shards.outside_problems(shards.module_tests(src), src=src))
 
+    def test_the_outside_proof_takes_the_module_files_by_default(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(shards.OUTSIDE_FX_TESTS, clear=True):
+            src = self.tree(pathlib.Path(tmp), "test {}\n")
+            found = shards.outside_problems(src=src)
+            self.assertEqual(1, len(found), found)
+            self.assertIn("src/protocol/codec.zig] is not reachable from protocol/protocol.zig", found[0])
+
     def test_a_module_without_a_test_build_fails_the_outside_proof(self) -> None:
         with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(shards.TEST_STEP_BUILDS, clear=True):
             src = self.tree(pathlib.Path(tmp), self.DOOR)
