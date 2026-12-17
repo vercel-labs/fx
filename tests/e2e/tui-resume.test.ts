@@ -8151,9 +8151,9 @@ test.skipIf(!tmuxAvailable())(
       await active.sendHexBytes(["07"]);
 
       const updatedNotice = `✓ fx has been updated to v${version} (notes)`;
-      // The notice opens and closes the replayed conversation, so even when the
-      // conversation is taller than the pane it stays visible on screen without
-      // scrolling up.
+      // The normal welcome header opens the replayed conversation and the
+      // update notice closes it, so even when the conversation is taller than
+      // the pane the update notice stays visible on screen without scrolling up.
       await active.waitForText(updatedNotice, TIMEOUT);
       await active.waitForComposer(TIMEOUT);
       const postUpgradeTrace = readFileSync(tracePath, "utf8");
@@ -8162,7 +8162,7 @@ test.skipIf(!tmuxAvailable())(
       );
       const resumed = await active.waitForStableScrollback(
         (scrollback) =>
-          countOccurrences(scrollback, updatedNotice) === 2 &&
+          scrollback.includes(updatedNotice) &&
           scrollback.includes("UPGRADE_CTRL_G_INITIAL_DONE"),
         TIMEOUT,
         250,
@@ -8172,11 +8172,12 @@ test.skipIf(!tmuxAvailable())(
       for (const marker of conversationMarkers) {
         expect(countOccurrences(resumed, marker)).toBe(1);
       }
-      expect(countOccurrences(resumed, updatedNotice)).toBe(2);
-      expect(resumed.indexOf(updatedNotice)).toBeLessThan(
+      expect(countOccurrences(resumed, updatedNotice)).toBe(1);
+      expect(countOccurrences(resumed, "Run /help for commands")).toBe(1);
+      expect(resumed.indexOf("Run /help for commands")).toBeLessThan(
         resumed.indexOf(conversationMarkers[0]!),
       );
-      expect(resumed.lastIndexOf(updatedNotice)).toBeGreaterThan(
+      expect(resumed.indexOf(updatedNotice)).toBeGreaterThan(
         resumed.indexOf("UPGRADE_CTRL_G_INITIAL_DONE"),
       );
       expect(await active.capturePane()).toContain(updatedNotice);
@@ -12117,7 +12118,7 @@ test.skipIf(!tmuxAvailable())(
       await active.waitForComposer(TIMEOUT);
       const resumed = await active.waitForStableScrollback(
         (scrollback) =>
-          countOccurrences(scrollback, updatedNotice) === 2 &&
+          scrollback.includes(updatedNotice) &&
           scrollback.includes("IDLE_AUTO_LAST_LINE"),
         TIMEOUT,
         250,
@@ -12126,11 +12127,12 @@ test.skipIf(!tmuxAvailable())(
       expect(countOccurrences(resumed, prompt)).toBe(1);
       expect(countOccurrences(resumed, "IDLE_AUTO_FIRST_LINE")).toBe(1);
       expect(countOccurrences(resumed, "IDLE_AUTO_LAST_LINE")).toBe(1);
-      expect(countOccurrences(resumed, updatedNotice)).toBe(2);
-      expect(resumed.indexOf(updatedNotice)).toBeLessThan(
+      expect(countOccurrences(resumed, updatedNotice)).toBe(1);
+      expect(countOccurrences(resumed, "Run /help for commands")).toBe(1);
+      expect(resumed.indexOf("Run /help for commands")).toBeLessThan(
         resumed.indexOf("IDLE_AUTO_FIRST_LINE"),
       );
-      expect(resumed.lastIndexOf(updatedNotice)).toBeGreaterThan(
+      expect(resumed.indexOf(updatedNotice)).toBeGreaterThan(
         resumed.indexOf("IDLE_AUTO_LAST_LINE"),
       );
       expect(await active.capturePane()).toContain(updatedNotice);
