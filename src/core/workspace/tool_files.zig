@@ -41,10 +41,13 @@ pub const Listing = struct {
     /// Relative to the search root, sorted bytewise. Owned by the arena.
     files: []const []const u8,
     candidate_cap: usize,
-    /// The cap or an unreadable folder or rule file left files out.
+    /// The cap, the visited file limit, or an unreadable folder or rule file
+    /// left files out.
     incomplete: bool,
     /// The candidate cap stopped the listing.
     cap_reached: bool,
+    /// The filtered scan reached `indexer.default_max_visited_files`.
+    visit_limit_reached: bool = false,
     skipped_overlong: usize,
     skipped_by_name: SkippedByName,
 };
@@ -60,7 +63,7 @@ pub const SkippedByName = struct {
 pub const Error = Allocator.Error || error{FileNotFound};
 
 fn matchGlobPattern(context: ?*const anyopaque, relative_path: []const u8) bool {
-    const pattern: *const glob_pattern.Pattern = @ptrCast(@alignCast(context orelse return false));
+    const pattern: *const glob_pattern.Pattern = @ptrCast(@alignCast(context.?));
     return pattern.matchesPath(relative_path);
 }
 
@@ -88,7 +91,9 @@ pub fn list(alloc: Allocator, arena: Allocator, workspace_root: []const u8, abso
     };
     defer result.deinit();
     debug_trace.logf("core", "tool files scanned entries={d} incomplete={} cap_reached={}", .{ result.tree.entries.len, result.tree.incomplete, result.tree.cap_reached });
-    return collect(arena, &result.tree, "", options);
+    var collect_options = options;
+    collect_options.file_filter = null;
+    return collect(arena, &result.tree, "", collect_options);
 }
 
 /// `absolute_root` relative to `workspace_root`, "" for the root itself, or
@@ -110,13 +115,15 @@ fn subtreeFromSnapshot(tree: *const indexer.Tree, subtree: []const u8) bool {
     return false;
 }
 
+const FilterState = enum { unfiltered, filtered };
+
 /// Whether the cap lets `tree` answer a search of `subtree`. A tree cut at
 /// the cap holds only the sorted prefix with its first files: a folder past
 /// the cut lost its files, a filtered search may have matching files past it,
 /// and another cap would cut elsewhere. Only an unfiltered search of the whole
 /// workspace with the same cap gets that list from a new scan.
-fn capAllowsReuse(tree: *const indexer.Tree, subtree: []const u8, candidate_cap: usize, filtered: bool) bool {
-    if (filtered and tree.cap_reached) return false;
+fn capAllowsReuse(tree: *const indexer.Tree, subtree: []const u8, candidate_cap: usize, filter_state: FilterState) bool {
+    if (filter_state == .filtered and tree.cap_reached) return false;
     var files: usize = 0;
     for (tree.entries) |entry| files += @intFromBool(entry.kind == .file);
     if (files > candidate_cap) return false;
@@ -129,7 +136,8 @@ fn listFromSnapshot(alloc: Allocator, arena: Allocator, workspace_root: []const 
     var snapshot = (try indexer.loadSnapshot(alloc, path, &roots)) orelse return null;
     defer snapshot.deinit();
     const tree = &snapshot.trees[0];
-    if (!capAllowsReuse(tree, subtree, options.candidate_cap, options.file_filter != null)) return null;
+    const filter_state: FilterState = if (options.file_filter != null) .filtered else .unfiltered;
+    if (!capAllowsReuse(tree, subtree, options.candidate_cap, filter_state)) return null;
     if (!subtreeFromSnapshot(tree, subtree)) return null;
     if (!indexer.isCurrent(tree, workspace_root, options.skipped_names, if (subtree.len == 0) null else subtree)) return null;
     debug_trace.logf("core", "tool files reused snapshot entries={d} subtree_bytes={d}", .{ tree.entries.len, subtree.len });
@@ -205,8 +213,9 @@ fn collect(arena: Allocator, tree: *const indexer.Tree, subtree: []const u8, opt
         // The unused tail belongs to the arena like the rest of the listing.
         .files = files[0..count],
         .candidate_cap = options.candidate_cap,
-        .incomplete = tree.incomplete or tree.cap_reached,
+        .incomplete = tree.incomplete or tree.cap_reached or tree.visit_limit_reached,
         .cap_reached = tree.cap_reached,
+        .visit_limit_reached = tree.visit_limit_reached,
         .skipped_overlong = tree.skipped_overlong,
         .skipped_by_name = try skippedByName(arena, tree, subtree, options.skipped_names, keep_hidden),
     };
@@ -214,10 +223,13 @@ fn collect(arena: Allocator, tree: *const indexer.Tree, subtree: []const u8, opt
 
 /// What a candidate list may have left out, for the notes a file tool appends.
 pub const Completeness = struct {
-    /// The cap or an unreadable folder or git file left files out.
+    /// The cap, the visited file limit, or an unreadable folder or git file
+    /// left files out.
     incomplete: bool = false,
     /// The candidate cap stopped the listing.
     cap_reached: bool = false,
+    /// The filtered scan reached `indexer.default_max_visited_files`.
+    visit_limit_reached: bool = false,
     candidate_cap: usize = default_candidate_cap,
     skipped_overlong: usize = 0,
     skipped_by_name: SkippedByName = .{},
@@ -226,17 +238,21 @@ pub const Completeness = struct {
         return .{
             .incomplete = listing.incomplete,
             .cap_reached = listing.cap_reached,
+            .visit_limit_reached = listing.visit_limit_reached,
             .candidate_cap = listing.candidate_cap,
             .skipped_overlong = listing.skipped_overlong,
             .skipped_by_name = listing.skipped_by_name,
         };
     }
 
-    /// Names the reason files may be missing: the cap, folders and git files
-    /// fx could not read, overlong paths, or entries skipped by name.
+    /// Names the reason files may be missing: the cap, the visited file limit,
+    /// folders and git files fx could not read, overlong paths, or entries
+    /// skipped by name.
     pub fn writeNotes(self: Completeness, writer: *std.Io.Writer) error{OutOfMemory}!void {
         if (self.cap_reached) {
             fmt_rt.print(writer, "... candidate list may be incomplete; candidate cap {d} reached before all files were discovered\n", .{self.candidate_cap}) catch return error.OutOfMemory;
+        } else if (self.visit_limit_reached) {
+            fmt_rt.print(writer, "... candidate list may be incomplete; visited file limit {d} reached before all files were checked\n", .{indexer.default_max_visited_files}) catch return error.OutOfMemory;
         } else if (self.incomplete) {
             writer.writeAll("... candidate list may be incomplete; some folders or git files could not be read\n") catch return error.OutOfMemory;
         }
@@ -501,23 +517,29 @@ test "a tree cut at the cap answers only a whole-workspace search with the same 
     };
     var tree: indexer.Tree = .{ .root = "/w", .root_inode = 1, .scan_started_ns = 0, .repository = true, .incomplete = false, .cap_reached = false, .skipped_overlong = 0, .skipped_names = &.{}, .entries = &entries, .folders = &.{}, .sources = &.{} };
     // Folder rows do not count: two files fit a cap of two.
-    try std.testing.expect(capAllowsReuse(&tree, "", 2, false));
-    try std.testing.expect(capAllowsReuse(&tree, "src", 2, false));
-    try std.testing.expect(capAllowsReuse(&tree, "", 2, true));
-    try std.testing.expect(!capAllowsReuse(&tree, "", 1, false));
+    try std.testing.expect(capAllowsReuse(&tree, "", 2, .unfiltered));
+    try std.testing.expect(capAllowsReuse(&tree, "src", 2, .unfiltered));
+    try std.testing.expect(capAllowsReuse(&tree, "", 2, .filtered));
+    try std.testing.expect(capAllowsReuse(&tree, "src", 2, .filtered));
+    try std.testing.expect(!capAllowsReuse(&tree, "", 1, .unfiltered));
+    try std.testing.expect(!capAllowsReuse(&tree, "", 1, .filtered));
 
     tree.cap_reached = true;
-    try std.testing.expect(capAllowsReuse(&tree, "", 2, false));
-    try std.testing.expect(!capAllowsReuse(&tree, "", 2, true));
-    try std.testing.expect(!capAllowsReuse(&tree, "", 3, false));
-    try std.testing.expect(!capAllowsReuse(&tree, "src", 2, false));
-    try std.testing.expect(!capAllowsReuse(&tree, "tools", 2, false));
+    try std.testing.expect(capAllowsReuse(&tree, "", 2, .unfiltered));
+    try std.testing.expect(!capAllowsReuse(&tree, "", 2, .filtered));
+    try std.testing.expect(!capAllowsReuse(&tree, "", 3, .unfiltered));
+    try std.testing.expect(!capAllowsReuse(&tree, "src", 2, .unfiltered));
+    try std.testing.expect(!capAllowsReuse(&tree, "src", 2, .filtered));
+    try std.testing.expect(!capAllowsReuse(&tree, "", 1, .filtered));
+    try std.testing.expect(!capAllowsReuse(&tree, "tools", 2, .unfiltered));
 }
 
 test "collect applies file_filter to entries from a complete snapshot" {
     const entries = [_]indexer.Entry{
         .{ .path = "aaa.bin", .kind = .file },
+        .{ .path = "other/nested/log.jsonl", .kind = .file },
         .{ .path = "sub/log.jsonl", .kind = .file },
+        .{ .path = "sub/nested/log.jsonl", .kind = .file },
         .{ .path = "sub/other.txt", .kind = .file },
     };
     const tree: indexer.Tree = .{ .root = "/w", .root_inode = 1, .scan_started_ns = 0, .repository = true, .incomplete = false, .cap_reached = false, .skipped_overlong = 0, .skipped_names = &.{}, .entries = &entries, .folders = &.{}, .sources = &.{} };
@@ -528,7 +550,135 @@ test "collect applies file_filter to entries from a complete snapshot" {
     defer pattern.deinit(arena);
 
     const listing = try collect(arena, &tree, "", .{ .file_filter = patternFilter(&pattern) });
-    try std.testing.expectEqual(@as(usize, 1), listing.files.len);
-    try std.testing.expectEqualStrings("sub/log.jsonl", listing.files[0]);
+    try std.testing.expectEqual(@as(usize, 3), listing.files.len);
+    try std.testing.expectEqualStrings("other/nested/log.jsonl", listing.files[0]);
+    try std.testing.expectEqualStrings("sub/log.jsonl", listing.files[1]);
+    try std.testing.expectEqualStrings("sub/nested/log.jsonl", listing.files[2]);
     try std.testing.expect(!listing.cap_reached);
+
+    var slash_pattern = try glob_pattern.Pattern.compile(arena, "nested/*.jsonl");
+    defer slash_pattern.deinit(arena);
+    const sub_listing = try collect(arena, &tree, "sub", .{ .file_filter = patternFilter(&slash_pattern) });
+    try std.testing.expectEqual(@as(usize, 1), sub_listing.files.len);
+    try std.testing.expectEqualStrings("nested/log.jsonl", sub_listing.files[0]);
+    try std.testing.expect(!sub_listing.cap_reached);
+}
+
+test "tool files list runs file_filter once per file on a fresh scan" {
+    const Counter = struct {
+        calls: std.atomic.Value(usize) = .init(0),
+        fn matches(ctx: ?*const anyopaque, rel: []const u8) bool {
+            const self: *const @This() = @ptrCast(@alignCast(ctx.?));
+            _ = @constCast(&self.calls).fetchAdd(1, .monotonic);
+            return std.mem.endsWith(u8, rel, ".txt");
+        }
+    };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = std.testing.io;
+    try tmp.dir.writeFile(io, .{ .sub_path = "a.bin", .data = "x" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "b.txt", .data = "x" });
+
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const root = try @import("../shared/io.zig").dirRealpathAlloc(arena, tmp.dir, ".");
+
+    var counter: Counter = .{};
+    const listing = try list(std.testing.allocator, arena, root, root, .{
+        .file_filter = .{ .context = &counter, .matches = Counter.matches },
+    });
+    try std.testing.expectEqual(@as(usize, 1), listing.files.len);
+    try std.testing.expectEqualStrings("b.txt", listing.files[0]);
+    try std.testing.expectEqual(@as(usize, 2), counter.calls.load(.monotonic));
+}
+
+test "tool files listFromSnapshot filters complete snapshots and skips capped ones" {
+    const io_mod = @import("../shared/io.zig");
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = std.testing.io;
+    try tmp.dir.createDirPath(io, "home");
+    try tmp.dir.createDirPath(io, "work");
+
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const home = try io_mod.dirRealpathAlloc(arena, tmp.dir, "home");
+    const work = try io_mod.dirRealpathAlloc(arena, tmp.dir, "work");
+
+    var work_dir = try std.Io.Dir.openDirAbsolute(io, work, .{});
+    defer work_dir.close(io);
+    const stat = try work_dir.stat(io);
+    const mtime_ns: i64 = @intCast(stat.mtime.nanoseconds);
+    const ctime_ns: i64 = @intCast(stat.ctime.nanoseconds);
+    const inode: u64 = @intCast(stat.inode);
+
+    var env = std.process.Environ.Map.init(alloc);
+    defer env.deinit();
+    try env.put("HOME", home);
+    io_mod.setEnvironMap(&env);
+    defer io_mod.resetEnvironForTest();
+
+    const roots = [_][]const u8{work};
+    const snapshot_path = (try file_index.snapshotPath(arena, &roots)).?;
+    try std.testing.expect(std.mem.startsWith(u8, snapshot_path, home));
+    try std.Io.Dir.cwd().createDirPath(io, std.Io.Dir.path.dirname(snapshot_path).?);
+
+    var pattern = try glob_pattern.Pattern.compile(arena, "*.jsonl");
+    defer pattern.deinit(arena);
+    const folders = [_]indexer.FolderStamp{.{ .rel = "", .inode = inode, .mtime_ns = mtime_ns, .ctime_ns = ctime_ns, .reusable = true }};
+
+    const complete_entries = [_]indexer.Entry{
+        .{ .path = "aaa.bin", .kind = .file },
+        .{ .path = "zzz.jsonl", .kind = .file },
+    };
+    const complete_tree: indexer.Tree = .{
+        .root = work,
+        .root_inode = inode,
+        .scan_started_ns = 0,
+        .repository = false,
+        .incomplete = false,
+        .cap_reached = false,
+        .skipped_overlong = 0,
+        .skipped_names = default_skipped_names,
+        .entries = &complete_entries,
+        .folders = &folders,
+        .sources = &.{},
+    };
+    try indexer.saveSnapshot(arena, snapshot_path, &.{complete_tree});
+    const reused = (try listFromSnapshot(alloc, arena, work, "", .{
+        .file_filter = patternFilter(&pattern),
+    })) orelse return error.TestExpectedEqual;
+    try std.testing.expectEqual(@as(usize, 1), reused.files.len);
+    try std.testing.expectEqualStrings("zzz.jsonl", reused.files[0]);
+
+    const capped_entries = [_]indexer.Entry{.{ .path = "aaa.bin", .kind = .file }};
+    var capped_tree = complete_tree;
+    capped_tree.cap_reached = true;
+    capped_tree.entries = &capped_entries;
+    try indexer.saveSnapshot(arena, snapshot_path, &.{capped_tree});
+    try std.testing.expect((try listFromSnapshot(alloc, arena, work, "", .{ .candidate_cap = 1 })) != null);
+    try std.testing.expect((try listFromSnapshot(alloc, arena, work, "", .{
+        .candidate_cap = 1,
+        .file_filter = patternFilter(&pattern),
+    })) == null);
+}
+
+test "tool files completeness notes visit_limit_reached distinctly" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const listing: Listing = .{
+        .files = &.{},
+        .candidate_cap = default_candidate_cap,
+        .incomplete = true,
+        .cap_reached = false,
+        .visit_limit_reached = true,
+        .skipped_overlong = 0,
+        .skipped_by_name = .{},
+    };
+    const expected = try arena.print("... candidate list may be incomplete; visited file limit {d} reached before all files were checked\n", .{indexer.default_max_visited_files});
+    try std.testing.expectEqualStrings(expected, try testNotes(arena, listing));
 }

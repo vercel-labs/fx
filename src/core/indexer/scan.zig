@@ -25,6 +25,9 @@ const tree_mod = @import("tree.zig");
 const Allocator = std.mem.Allocator;
 
 pub const default_skipped_names = [_][]const u8{ ".git", ".zig-cache", "zig-out", "node_modules", ".next", "dist", "build", "coverage" };
+/// Maximum files inspected when `file_filter` is set, bounding filtered walks
+/// through trees with millions of non-matching files.
+pub const default_max_visited_files: usize = 2_000_000;
 
 pub const Kind = tree_mod.Kind;
 pub const Entry = tree_mod.Entry;
@@ -46,7 +49,13 @@ pub const Options = struct {
     skipped_names: []const []const u8 = &default_skipped_names,
     /// Optional predicate applied before retaining a file or counting it toward
     /// `candidate_cap`. Must be safe to call concurrently from scan workers.
+    /// Do not pass a filtered `Tree` to `saveSnapshot`; `Tree` has no
+    /// `filtered` flag.
     file_filter: ?FileFilter = null,
+    /// Maximum files inspected when `file_filter` is set. Once reached, workers
+    /// stop reading further entries and mark the tree `incomplete` with
+    /// `visit_limit_reached`.
+    max_visited_files: usize = default_max_visited_files,
     max_workers: usize = 8,
     /// When `tree_mod.nowNs()` reaches this, the scan stops with
     /// `error.Canceled`, as when its stop flag is raised. The workers check
@@ -102,6 +111,9 @@ pub const ImmediateFiles = struct {
 const collect_factor: usize = 4;
 /// Helper threads start only once this many folders are waiting.
 const parallel_threshold: usize = 16;
+/// Inline scratch buffer size for joining a relative path before copying it
+/// into `worker.arena`.
+const stack_path_bytes: usize = 2048;
 
 const Rules = struct {
     repository: bool,
@@ -159,7 +171,8 @@ const Listing = struct {
     boundary: bool = false,
     has_entries: bool = false,
     /// Holds content that is not ignored but was not listed (over the path
-    /// limit), which keeps the folder visible.
+    /// limit, rejected by `file_filter`, or stopped by `max_visited_files`),
+    /// which keeps the folder visible.
     unlisted: bool = false,
     stamp: ?tree_mod.FolderStamp = null,
     /// Absolute path of the folder's `.gitignore`, when it has one.
@@ -185,6 +198,7 @@ const Shared = struct {
     stop_at_ns: ?i64 = null,
     file_filter: ?FileFilter = null,
     collect_limit: usize,
+    max_visited_files: usize,
     scan_started_ns: i64,
 
     lock: std.Io.Mutex = .init,
@@ -195,12 +209,29 @@ const Shared = struct {
     failure: ?Error = null,
 
     collected: std.atomic.Value(usize) = .init(0),
+    visited: std.atomic.Value(usize) = .init(0),
     incomplete: std.atomic.Value(bool) = .init(false),
     limit_reached: std.atomic.Value(bool) = .init(false),
+    visit_limit_reached: std.atomic.Value(bool) = .init(false),
     overlong: std.atomic.Value(usize) = .init(0),
     /// `stop_at_ns` passed; sticky, so every later check agrees.
     expired: std.atomic.Value(bool) = .init(false),
     checks: std.atomic.Value(u32) = .init(0),
+
+    fn stopped(self: *const Shared) bool {
+        return self.limit_reached.load(.acquire) or self.visit_limit_reached.load(.acquire);
+    }
+
+    fn tryVisitFile(self: *Shared) bool {
+        if (self.visit_limit_reached.load(.acquire)) return false;
+        if (self.visited.fetchAdd(1, .monotonic) >= self.max_visited_files) {
+            if (!self.visit_limit_reached.swap(true, .acq_rel)) {
+                debug_trace.logf("indexer", "scan visit limit reached limit={d}", .{self.max_visited_files});
+            }
+            return false;
+        }
+        return true;
+    }
 
     fn canceled(self: *Shared) bool {
         if (self.stop) |flag| if (flag.load(.acquire)) return true;
@@ -303,6 +334,7 @@ pub fn scan(alloc: Allocator, root: []const u8, options: Options, stop: ?*const 
         .stop_at_ns = options.stop_at_ns,
         .file_filter = options.file_filter,
         .collect_limit = std.math.mul(usize, options.candidate_cap, collect_factor) catch std.math.maxInt(usize),
+        .max_visited_files = options.max_visited_files,
         .scan_started_ns = scan_started_ns,
     };
     defer shared.queue.deinit(alloc);
@@ -352,7 +384,8 @@ pub fn scan(alloc: Allocator, root: []const u8, options: Options, stop: ?*const 
         cap_reached = true;
     }
     if (shared.limit_reached.load(.acquire)) cap_reached = true;
-    incomplete = incomplete or shared.limit_reached.load(.acquire) or shared.incomplete.load(.acquire);
+    const visit_limit_reached = shared.visit_limit_reached.load(.acquire);
+    incomplete = incomplete or shared.limit_reached.load(.acquire) or shared.incomplete.load(.acquire) or visit_limit_reached;
 
     var folders: std.ArrayList(tree_mod.FolderStamp) = .empty;
     try folders.ensureTotalCapacityPrecise(arena, listings.len);
@@ -391,6 +424,7 @@ pub fn scan(alloc: Allocator, root: []const u8, options: Options, stop: ?*const 
             .repository = rules.repository,
             .incomplete = incomplete,
             .cap_reached = cap_reached,
+            .visit_limit_reached = visit_limit_reached,
             .skipped_overlong = shared.overlong.load(.acquire),
             .skipped_names = skipped_names,
             .skipped = skipped,
@@ -547,7 +581,7 @@ fn listDirectory(shared: *Shared, worker: *Worker, job: Job, children: *std.Arra
     var listing: Listing = .{ .rel = job.rel, .tracked = job.tracked, .excluded = job.excluded };
     defer worker.listings.append(shared.alloc, listing) catch shared.fail(error.OutOfMemory);
     if (shared.canceled()) return error.Canceled;
-    if (shared.limit_reached.load(.acquire)) return;
+    if (shared.stopped()) return;
 
     var dir = shared.root_dir.openDir(io, if (job.rel.len == 0) "." else job.rel, .{ .iterate = true, .follow_symlinks = false }) catch |err| {
         debug_trace.logf("indexer", "scan folder unreadable err={s} bytes={d}", .{ @errorName(err), job.rel.len });
@@ -586,6 +620,10 @@ fn listDirectory(shared: *Shared, worker: *Worker, job: Job, children: *std.Arra
     var child_entries: std.ArrayList(Child) = .empty;
     var skipped: std.ArrayList([]const u8) = .empty;
     var saw_dot_git = false;
+    var rel_scratch: PathScratch = .{};
+    defer rel_scratch.deinit(shared.alloc);
+    var rule_scratch: PathScratch = .{};
+    defer rule_scratch.deinit(shared.alloc);
     var iterator = dir.iterate();
     while (true) {
         if (shared.canceled()) return error.Canceled;
@@ -599,28 +637,29 @@ fn listDirectory(shared: *Shared, worker: *Worker, job: Job, children: *std.Arra
             continue;
         }
         listing.has_entries = true;
+        // A path over the limit is not listed, but it still exists and is not
+        // ignored, so its folder stays visible.
+        const overlong = joinedPathLen(job.rel, entry.name) > rules.max_path_bytes;
         if (!rules.repository and rules.skipped(entry.name)) {
             // Kept so a listing can name what it left out
             // (`tests/tla/indexer/SkipNote.tla` NoteHonest). A path over the
             // limit can't be named, so it counts as overlong instead.
-            const skipped_rel = try joinPath(arena, job.rel, entry.name);
-            if (skipped_rel.len > rules.max_path_bytes) {
+            if (overlong) {
                 _ = shared.overlong.fetchAdd(1, .acq_rel);
             } else {
-                try skipped.append(arena, skipped_rel);
+                try skipped.append(arena, try joinPath(arena, job.rel, entry.name));
             }
             continue;
         }
 
-        const rel = try joinPath(arena, job.rel, entry.name);
-        const rule_path = if (shares_rule_path) rel else try joinPath(arena, job.rule_path, entry.name);
-        // A path over the limit is not listed, but it still exists and is not
-        // ignored, so its folder stays visible.
-        const overlong = rel.len > rules.max_path_bytes;
         var kind = entry.kind;
         if (kind == .unknown) {
             kind = (dir.statFile(io, entry.name, .{ .follow_symlinks = false }) catch continue).kind;
         }
+        if (kind != .file and kind != .sym_link and kind != .directory) continue;
+
+        const rel = try rel_scratch.join(shared.alloc, job.rel, entry.name);
+        const rule_path = if (shares_rule_path) rel else try rule_scratch.join(shared.alloc, job.rule_path, entry.name);
         switch (kind) {
             .file, .sym_link => {
                 const tracked = rules.repository and rules.tracked_files.contains(rule_path);
@@ -631,12 +670,16 @@ fn listDirectory(shared: *Shared, worker: *Worker, job: Job, children: *std.Arra
                     continue;
                 }
                 if (shared.file_filter) |filter| {
+                    if (!shared.tryVisitFile()) {
+                        listing.unlisted = true;
+                        break;
+                    }
                     if (!filter.matches(filter.context, rel)) {
                         listing.unlisted = true;
                         continue;
                     }
                 }
-                try files.append(arena, rel);
+                try files.append(arena, try arena.dupe(u8, rel));
             },
             .directory => {
                 const gitlink = rules.repository and rules.gitlinks.contains(rule_path);
@@ -648,14 +691,16 @@ fn listDirectory(shared: *Shared, worker: *Worker, job: Job, children: *std.Arra
                     listing.unlisted = true;
                     continue;
                 }
+                const owned_rel = try arena.dupe(u8, rel);
                 if (gitlink) {
-                    try child_entries.append(arena, .{ .rel = rel, .state = .boundary });
+                    try child_entries.append(arena, .{ .rel = owned_rel, .state = .boundary });
                     continue;
                 }
-                try children.append(arena, .{ .rel = rel, .rule_path = rule_path, .lists = lists, .excluded = excluded, .tracked = tracked });
-                try child_entries.append(arena, .{ .rel = rel, .state = .entered });
+                const owned_rule_path = if (shares_rule_path) owned_rel else try arena.dupe(u8, rule_path);
+                try children.append(arena, .{ .rel = owned_rel, .rule_path = owned_rule_path, .lists = lists, .excluded = excluded, .tracked = tracked });
+                try child_entries.append(arena, .{ .rel = owned_rel, .state = .entered });
             },
-            // FIFOs, sockets and devices are never listed or opened.
+            // FIFOs, sockets and devices are filtered out above.
             else => {},
         }
     }
@@ -678,12 +723,44 @@ fn listDirectory(shared: *Shared, worker: *Worker, job: Job, children: *std.Arra
             debug_trace.logf("indexer", "scan collection limit reached limit={d} dropped_folders={d}", .{ shared.collect_limit, children.items.len });
         }
         children.clearRetainingCapacity();
+    } else if (shared.visit_limit_reached.load(.acquire)) {
+        children.clearRetainingCapacity();
     }
 }
 
 fn excludedPath(lists: []const *const ignore.PatternList, path: []const u8, is_dir: bool, fold_case: bool) bool {
     return ignore.decide(lists, path, is_dir, fold_case) == .excluded;
 }
+
+fn joinedPathLen(parent: []const u8, name: []const u8) usize {
+    return if (parent.len == 0) name.len else parent.len + 1 + name.len;
+}
+
+/// Reusable per-directory scratch buffer for formatting a joined path without
+/// allocating into `worker.arena` before an entry is retained.
+const PathScratch = struct {
+    stack: [stack_path_bytes]u8 = undefined,
+    heap: std.ArrayList(u8) = .empty,
+
+    fn deinit(self: *PathScratch, alloc: Allocator) void {
+        self.heap.deinit(alloc);
+    }
+
+    fn join(self: *PathScratch, alloc: Allocator, parent: []const u8, name: []const u8) Allocator.Error![]const u8 {
+        if (parent.len == 0) return name;
+        const needed = parent.len + 1 + name.len;
+        const buf = if (needed <= self.stack.len)
+            self.stack[0..needed]
+        else blk: {
+            try self.heap.ensureTotalCapacity(alloc, needed);
+            break :blk self.heap.allocatedSlice()[0..needed];
+        };
+        @memcpy(buf[0..parent.len], parent);
+        buf[parent.len] = '/';
+        @memcpy(buf[parent.len + 1 ..], name);
+        return buf;
+    }
+};
 
 fn joinPath(arena: Allocator, parent: []const u8, name: []const u8) Allocator.Error![]const u8 {
     if (parent.len == 0) return arena.dupe(u8, name);
@@ -1518,4 +1595,255 @@ test "listImmediateFiles bounds work, skips symlinks and hidden or ignored files
     const scratch_capped = try listImmediateFiles(arena, std.testing.allocator, repo_root, "src", .{ .max_scratch_bytes = 64 });
     try std.testing.expect(scratch_capped.incomplete);
     try std.testing.expectEqual(@as(usize, 0), scratch_capped.names.len);
+}
+
+const CountingAllocator = struct {
+    child: Allocator,
+    total_bytes: std.atomic.Value(usize) = .init(0),
+    live_bytes: std.atomic.Value(usize) = .init(0),
+    peak_bytes: std.atomic.Value(usize) = .init(0),
+
+    fn allocator(self: *CountingAllocator) Allocator {
+        return .{
+            .ptr = self,
+            // Refuse in-place resize and remap so `SafeAllocator` bucket state
+            // does not alter counts between identical runs (cannot import
+            // `testing_allocator.zig` across the indexer boundary).
+            .vtable = &.{
+                .alloc = alloc,
+                .resize = std.mem.Allocator.noResize,
+                .remap = std.mem.Allocator.noRemap,
+                .free = free,
+            },
+        };
+    }
+
+    fn recordPeak(self: *CountingAllocator, live: usize) void {
+        var cur = self.peak_bytes.load(.monotonic);
+        while (live > cur) {
+            cur = self.peak_bytes.cmpxchgWeak(cur, live, .monotonic, .monotonic) orelse break;
+        }
+    }
+
+    fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+        const self: *CountingAllocator = @ptrCast(@alignCast(ctx));
+        const ptr = self.child.rawAlloc(len, alignment, ret_addr) orelse return null;
+        _ = self.total_bytes.fetchAdd(len, .monotonic);
+        const live = self.live_bytes.fetchAdd(len, .monotonic) + len;
+        self.recordPeak(live);
+        return ptr;
+    }
+
+    fn free(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
+        const self: *CountingAllocator = @ptrCast(@alignCast(ctx));
+        self.child.rawFree(memory, alignment, ret_addr);
+        _ = self.live_bytes.fetchSub(memory.len, .monotonic);
+    }
+};
+
+fn testMatchTxt(_: ?*const anyopaque, rel: []const u8) bool {
+    return std.mem.endsWith(u8, rel, ".txt");
+}
+
+test "file_filter does not retain memory for rejected files" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tree = try TestTree.init(arena);
+    defer tree.tmp.cleanup();
+
+    const pad: [60]u8 = @splat('x');
+    try tree.file("small/sub/keep.txt", "k");
+    for (0..10) |i| {
+        try tree.file(try arena.print("small/sub/rejected_{d:0>3}_{s}.bin", .{ i, &pad }), "r");
+    }
+    try tree.file("large/sub/keep.txt", "k");
+    for (0..200) |i| {
+        try tree.file(try arena.print("large/sub/rejected_{d:0>3}_{s}.bin", .{ i, &pad }), "r");
+    }
+
+    const small_root = try std.Io.Dir.path.join(arena, &.{ tree.root, "small" });
+    const large_root = try std.Io.Dir.path.join(arena, &.{ tree.root, "large" });
+    const filter: FileFilter = .{ .matches = testMatchTxt };
+
+    var small_counter: CountingAllocator = .{ .child = std.testing.allocator };
+    var small_res = try scan(small_counter.allocator(), small_root, .{ .max_workers = 1, .file_filter = filter }, null);
+    defer small_res.deinit();
+
+    var large_counter: CountingAllocator = .{ .child = std.testing.allocator };
+    var large_res = try scan(large_counter.allocator(), large_root, .{ .max_workers = 1, .file_filter = filter }, null);
+    defer large_res.deinit();
+
+    try std.testing.expectEqual(@as(usize, 1), testFileCount(small_res.tree.entries));
+    try std.testing.expectEqual(@as(usize, 1), testFileCount(large_res.tree.entries));
+    try std.testing.expectEqual(small_counter.total_bytes.load(.monotonic), large_counter.total_bytes.load(.monotonic));
+    try std.testing.expectEqual(small_counter.peak_bytes.load(.monotonic), large_counter.peak_bytes.load(.monotonic));
+
+    var scratch: PathScratch = .{};
+    defer scratch.deinit(std.testing.allocator);
+    try std.testing.expectEqualStrings("b", try scratch.join(std.testing.allocator, "", "b"));
+    try std.testing.expectEqualStrings("a/b", try scratch.join(std.testing.allocator, "a", "b"));
+    const long_parent: [stack_path_bytes]u8 = @splat('a');
+    const first_long = try scratch.join(std.testing.allocator, &long_parent, "file.txt");
+    try std.testing.expectEqual(stack_path_bytes + 1 + "file.txt".len, first_long.len);
+    const heap_cap = scratch.heap.capacity;
+    const second_long = try scratch.join(std.testing.allocator, &long_parent, "next.txt");
+    try std.testing.expectEqual(heap_cap, scratch.heap.capacity);
+    try std.testing.expect(std.mem.endsWith(u8, second_long, "/next.txt"));
+}
+
+test "file_filter preserves untracked git folder visibility and filters symlinks" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tree = try TestTree.init(arena);
+    defer tree.tmp.cleanup();
+
+    try tree.repo(arena, "repo", &.{});
+    try tree.file("repo/.gitignore", "*.log\n");
+    try tree.file("repo/keep.txt", "k");
+    try tree.file("repo/drop.bin", "d");
+    try tree.file("repo/untracked/drop.bin", "d");
+    try tree.file("repo/ignored_only/skip.log", "s");
+    try tree.file("repo/sub/inner.txt", "i");
+    try tree.file("repo/sub/inner.bin", "b");
+    try tree.tmp.dir.symLink(std.testing.io, "keep.txt", "repo/link_keep.txt", .{});
+    try tree.tmp.dir.symLink(std.testing.io, "keep.txt", "repo/link_drop.bin", .{});
+
+    const filter: FileFilter = .{ .matches = testMatchTxt };
+    const repo_root = try std.Io.Dir.path.join(arena, &.{ tree.root, "repo" });
+    var result = try scan(std.testing.allocator, repo_root, .{ .file_filter = filter }, null);
+    defer result.deinit();
+    try std.testing.expect(result.tree.repository);
+    try std.testing.expect(!result.tree.incomplete and !result.tree.cap_reached);
+    try expectEntries(result, &.{
+        .{ .path = "keep.txt", .kind = .file },
+        .{ .path = "link_keep.txt", .kind = .file },
+        .{ .path = "sub", .kind = .directory },
+        .{ .path = "sub/inner.txt", .kind = .file },
+        .{ .path = "untracked", .kind = .directory },
+    });
+
+    // Scanning a subfolder exercises distinct `rel` and `rule_path` scratch buffers.
+    var sub_res = try scan(std.testing.allocator, try std.Io.Dir.path.join(arena, &.{ repo_root, "sub" }), .{ .file_filter = filter }, null);
+    defer sub_res.deinit();
+    try expectEntries(sub_res, &.{.{ .path = "inner.txt", .kind = .file }});
+}
+
+test "file_filter handles parallel walks, zero cap, and non-matching files past collect_limit" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tree = try TestTree.init(arena);
+    defer tree.tmp.cleanup();
+    const filter: FileFilter = .{ .matches = testMatchTxt };
+
+    // Above `parallel_threshold` (16): serial and parallel results match.
+    for (0..24) |i| {
+        try tree.file(try arena.print("wide/d{d:0>2}/drop.bin", .{i}), "d");
+        if (i % 2 == 0) try tree.file(try arena.print("wide/d{d:0>2}/keep.txt", .{i}), "k");
+    }
+    const wide_root = try std.Io.Dir.path.join(arena, &.{ tree.root, "wide" });
+    var serial = try scan(std.testing.allocator, wide_root, .{ .max_workers = 1, .file_filter = filter }, null);
+    defer serial.deinit();
+    var parallel = try scan(std.testing.allocator, wide_root, .{ .max_workers = 8, .file_filter = filter }, null);
+    defer parallel.deinit();
+    try std.testing.expect(!parallel.tree.incomplete and !parallel.tree.cap_reached);
+    try std.testing.expectEqual(@as(usize, 12), testFileCount(parallel.tree.entries));
+    try std.testing.expectEqual(serial.tree.entries.len, parallel.tree.entries.len);
+    for (serial.tree.entries, parallel.tree.entries) |a, b| {
+        try std.testing.expectEqualStrings(a.path, b.path);
+        try std.testing.expectEqual(a.kind, b.kind);
+    }
+
+    // `candidate_cap = 0` stays uncapped when every file is filtered out, and
+    // triggers the cap once a matching file exists.
+    try tree.file("zero/drop1.bin", "d");
+    try tree.file("zero/drop2.bin", "d");
+    const zero_root = try std.Io.Dir.path.join(arena, &.{ tree.root, "zero" });
+    var zero_empty = try scan(std.testing.allocator, zero_root, .{ .candidate_cap = 0, .file_filter = filter }, null);
+    defer zero_empty.deinit();
+    try std.testing.expect(!zero_empty.tree.incomplete and !zero_empty.tree.cap_reached);
+    try std.testing.expectEqual(@as(usize, 0), zero_empty.tree.entries.len);
+
+    try tree.file("zero/keep.txt", "k");
+    var zero_hit = try scan(std.testing.allocator, zero_root, .{ .candidate_cap = 0, .file_filter = filter }, null);
+    defer zero_hit.deinit();
+    try std.testing.expect(zero_hit.tree.cap_reached and zero_hit.tree.incomplete);
+    try std.testing.expectEqual(@as(usize, 0), testFileCount(zero_hit.tree.entries));
+
+    // More than `collect_factor * candidate_cap` non-matching files still yield
+    // the matching file without hitting `cap_reached`.
+    for (0..10) |i| try tree.file(try arena.print("flat/a{d}.bin", .{i}), "d");
+    try tree.file("flat/zzz.txt", "k");
+    const flat_root = try std.Io.Dir.path.join(arena, &.{ tree.root, "flat" });
+    var flat = try scan(std.testing.allocator, flat_root, .{ .candidate_cap = 1, .file_filter = filter }, null);
+    defer flat.deinit();
+    try std.testing.expect(!flat.tree.incomplete and !flat.tree.cap_reached and !flat.tree.visit_limit_reached);
+    try expectEntries(flat, &.{.{ .path = "zzz.txt", .kind = .file }});
+}
+
+test "file_filter stops cleanly at max_visited_files" {
+    const Counter = struct {
+        calls: std.atomic.Value(usize) = .init(0),
+        fn matches(ctx: ?*const anyopaque, rel: []const u8) bool {
+            const self: *const @This() = @ptrCast(@alignCast(ctx.?));
+            _ = @constCast(&self.calls).fetchAdd(1, .monotonic);
+            return std.mem.endsWith(u8, rel, ".txt");
+        }
+    };
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tree = try TestTree.init(arena);
+    defer tree.tmp.cleanup();
+
+    for (0..4) |i| try tree.file(try arena.print("flat/a{d}.bin", .{i}), "d");
+    try tree.file("flat/zzz.txt", "k");
+    const flat_root = try std.Io.Dir.path.join(arena, &.{ tree.root, "flat" });
+
+    var exact_counter: Counter = .{};
+    var exact = try scan(std.testing.allocator, flat_root, .{
+        .candidate_cap = 10,
+        .max_visited_files = 5,
+        .file_filter = .{ .context = &exact_counter, .matches = Counter.matches },
+    }, null);
+    defer exact.deinit();
+    try std.testing.expect(!exact.tree.incomplete and !exact.tree.visit_limit_reached and !exact.tree.cap_reached);
+    try expectEntries(exact, &.{.{ .path = "zzz.txt", .kind = .file }});
+    try std.testing.expectEqual(@as(usize, 5), exact_counter.calls.load(.monotonic));
+
+    var over_counter: Counter = .{};
+    var over = try scan(std.testing.allocator, flat_root, .{
+        .candidate_cap = 10,
+        .max_visited_files = 4,
+        .file_filter = .{ .context = &over_counter, .matches = Counter.matches },
+    }, null);
+    defer over.deinit();
+    try std.testing.expect(over.tree.incomplete and over.tree.visit_limit_reached and !over.tree.cap_reached);
+    try std.testing.expectEqual(@as(usize, 4), over_counter.calls.load(.monotonic));
+
+    var zero_counter: Counter = .{};
+    var zero = try scan(std.testing.allocator, flat_root, .{
+        .candidate_cap = 10,
+        .max_visited_files = 0,
+        .file_filter = .{ .context = &zero_counter, .matches = Counter.matches },
+    }, null);
+    defer zero.deinit();
+    try std.testing.expect(zero.tree.incomplete and zero.tree.visit_limit_reached and !zero.tree.cap_reached);
+    try std.testing.expectEqual(@as(usize, 0), zero_counter.calls.load(.monotonic));
+
+    for (0..2) |d| {
+        for (0..3) |f| try tree.file(try arena.print("nested/d{d}/f{d}.bin", .{ d, f }), "d");
+    }
+    const nested_root = try std.Io.Dir.path.join(arena, &.{ tree.root, "nested" });
+    var nested_counter: Counter = .{};
+    var nested = try scan(std.testing.allocator, nested_root, .{
+        .candidate_cap = 10,
+        .max_visited_files = 2,
+        .file_filter = .{ .context = &nested_counter, .matches = Counter.matches },
+    }, null);
+    defer nested.deinit();
+    try std.testing.expect(nested.tree.incomplete and nested.tree.visit_limit_reached and !nested.tree.cap_reached);
+    try std.testing.expect(nested_counter.calls.load(.monotonic) <= 2);
 }

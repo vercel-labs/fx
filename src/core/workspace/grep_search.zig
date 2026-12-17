@@ -41,6 +41,7 @@ pub const Result = struct {
     candidate_cap: usize = tool_files.default_candidate_cap,
     candidate_incomplete: bool = false,
     candidate_cap_reached: bool = false,
+    candidate_visit_limit_reached: bool = false,
     skipped_overlong: usize = 0,
     skipped_by_name: tool_files.SkippedByName = .{},
 };
@@ -53,6 +54,7 @@ pub const CountResult = struct {
     candidate_cap: usize = tool_files.default_candidate_cap,
     candidate_incomplete: bool = false,
     candidate_cap_reached: bool = false,
+    candidate_visit_limit_reached: bool = false,
     skipped_overlong: usize = 0,
     skipped_by_name: tool_files.SkippedByName = .{},
 };
@@ -226,6 +228,7 @@ const CandidateStats = struct {
     cap: usize = tool_files.default_candidate_cap,
     incomplete: bool = false,
     cap_reached: bool = false,
+    visit_limit_reached: bool = false,
     skipped_overlong: usize = 0,
     skipped_by_name: tool_files.SkippedByName = .{},
 
@@ -235,6 +238,7 @@ const CandidateStats = struct {
             .cap = listing.candidate_cap,
             .incomplete = listing.incomplete,
             .cap_reached = listing.cap_reached,
+            .visit_limit_reached = listing.visit_limit_reached,
             .skipped_overlong = listing.skipped_overlong,
             .skipped_by_name = listing.skipped_by_name,
         };
@@ -249,6 +253,7 @@ fn finishMatches(arena: Allocator, matches: *std.ArrayList(Match), truncated_rea
         .candidate_cap = stats.cap,
         .candidate_incomplete = stats.incomplete,
         .candidate_cap_reached = stats.cap_reached,
+        .candidate_visit_limit_reached = stats.visit_limit_reached,
         .skipped_overlong = stats.skipped_overlong,
         .skipped_by_name = stats.skipped_by_name,
     };
@@ -260,6 +265,7 @@ fn finishCount(result: CountResult, stats: CandidateStats) CountResult {
     out.candidate_cap = stats.cap;
     out.candidate_incomplete = stats.incomplete;
     out.candidate_cap_reached = stats.cap_reached;
+    out.candidate_visit_limit_reached = stats.visit_limit_reached;
     out.skipped_overlong += stats.skipped_overlong;
     out.skipped_by_name = stats.skipped_by_name;
     return out;
@@ -1557,6 +1563,56 @@ test "grep_files include filter applies before candidate cap" {
     try std.testing.expect(capped.candidate_cap_reached);
     try std.testing.expectEqual(@as(usize, 1), capped.matches.len);
     try std.testing.expect(std.mem.endsWith(u8, capped.matches[0].absolute_path, "mmm/log.jsonl"));
+
+    const count_capped = try countDirectoryMatchesWithOptions(
+        std.testing.allocator,
+        arena_state.allocator(),
+        workspace,
+        workspace,
+        "needle",
+        false,
+        tool_files.default_skipped_names,
+        include,
+        .{ .candidate_cap = 1 },
+    );
+    try std.testing.expectEqual(@as(usize, 1), count_capped.candidate_count);
+    try std.testing.expectEqual(@as(usize, 1), count_capped.matching_files);
+    try std.testing.expectEqual(@as(usize, 1), count_capped.matching_lines);
+    try std.testing.expect(count_capped.candidate_cap_reached);
+
+    // A slash-containing include matches relative paths and avoids capping on sibling matches.
+    var slash_include = try glob_pattern.Pattern.compile(arena_state.allocator(), "zzz/*.jsonl");
+    defer slash_include.deinit(arena_state.allocator());
+    const slash_res = try collectDirectoryMatchesWithOptions(
+        std.testing.allocator,
+        arena_state.allocator(),
+        workspace,
+        workspace,
+        "needle",
+        false,
+        tool_files.default_skipped_names,
+        slash_include,
+        .{ .candidate_cap = 1 },
+    );
+    try std.testing.expectEqual(@as(usize, 1), slash_res.candidate_count);
+    try std.testing.expect(!slash_res.candidate_cap_reached);
+    try std.testing.expectEqual(@as(usize, 1), slash_res.matches.len);
+    try std.testing.expect(std.mem.endsWith(u8, slash_res.matches[0].absolute_path, "zzz/log.jsonl"));
+
+    const slash_count = try countDirectoryMatchesWithOptions(
+        std.testing.allocator,
+        arena_state.allocator(),
+        workspace,
+        workspace,
+        "needle",
+        false,
+        tool_files.default_skipped_names,
+        slash_include,
+        .{ .candidate_cap = 1 },
+    );
+    try std.testing.expectEqual(@as(usize, 1), slash_count.candidate_count);
+    try std.testing.expectEqual(@as(usize, 1), slash_count.matching_files);
+    try std.testing.expect(!slash_count.candidate_cap_reached);
 }
 
 test "grep_files path narrowing applies before candidate cap" {
