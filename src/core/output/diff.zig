@@ -59,7 +59,7 @@ pub const DeferredFullDiff = struct {
         return .{
             .call_id = owned_call,
             .content_handle = owned_handle,
-            .lifecycle_id = .{ .turn_id = lifecycle_id.turn_id, .call_id = lifecycle_call },
+            .lifecycle_id = .{ .turn_id = lifecycle_id.turn_id, .step_id = lifecycle_id.step_id, .call_id = lifecycle_call },
         };
     }
 
@@ -70,8 +70,7 @@ pub const DeferredFullDiff = struct {
     }
 
     pub fn matches(self: DeferredFullDiff, lifecycle_id: types.ToolLifecycleId) bool {
-        return self.lifecycle_id.turn_id == lifecycle_id.turn_id and
-            std.mem.eql(u8, self.lifecycle_id.call_id, lifecycle_id.call_id);
+        return self.lifecycle_id.eql(lifecycle_id);
     }
 };
 
@@ -1325,6 +1324,7 @@ pub fn formatFileChangeFullDiff(
         .content = content,
         .lifecycle_id = .{
             .turn_id = snapshot.lifecycle_id.turn_id,
+            .step_id = snapshot.lifecycle_id.step_id,
             .call_id = call_id,
         },
     };
@@ -1526,7 +1526,7 @@ fn formatCapturedFullDiff(
     const call_id = try alloc.dupe(u8, lifecycle_id.call_id);
     return .{
         .content = content,
-        .lifecycle_id = .{ .turn_id = lifecycle_id.turn_id, .call_id = call_id },
+        .lifecycle_id = .{ .turn_id = lifecycle_id.turn_id, .step_id = lifecycle_id.step_id, .call_id = call_id },
     };
 }
 

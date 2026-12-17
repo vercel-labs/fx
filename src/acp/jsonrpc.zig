@@ -4,6 +4,7 @@ const testing_allocator = @import("../core/shared/testing_allocator.zig");
 const io_mod = @import("../core/shared/io.zig");
 const host_target = @import("../core/hosts/target.zig");
 const json_depth = @import("../core/shared/json_depth.zig");
+const protocol = @import("protocol");
 
 const Allocator = std.mem.Allocator;
 
@@ -653,7 +654,7 @@ test "the crash-loop error code is an implementation-defined server error, not i
 
 test "an error code that ACP defines means in fx what ACP names it, and no two fx names share a code" {
     const alloc = std.testing.allocator;
-    const parsed = try std.json.parseFromSlice(std.json.Value, alloc, @embedFile("../protocol/spec/acp/v1/schema.json"), .{});
+    const parsed = try std.json.parseFromSlice(std.json.Value, alloc, protocol.acp_v1_schema_json, .{});
     defer parsed.deinit();
     const defined = parsed.value.object.get("$defs").?.object.get("ErrorCode").?.object.get("anyOf").?.array.items;
     const fx_names = comptime std.meta.declarations(ErrorCode);

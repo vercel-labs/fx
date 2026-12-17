@@ -48,6 +48,10 @@ pub const ResolvedProviderOptions = struct {
     /// empty. Set for a model that writes them
     /// (`vercel_model_policy.writesProgressUpdates`).
     progress_updates: bool = false,
+    /// The model refuses tools (`Capabilities.refuses_tools`), and so also
+    /// tool calls and tool results in its history: the Gateway request
+    /// writes them as text.
+    tool_history_as_text: bool = false,
 };
 
 /// A session's AI Gateway provider routing: the `provider_order` and
@@ -169,6 +173,7 @@ pub const GatewayMetadata = struct {
     supports_fast_mode: bool = false,
     supports_ultrafast_mode: bool = false,
     supports_tool_use: bool = false,
+    refuses_tools: bool = false,
     supports_vision: bool = false,
     supports_file_input: bool = false,
     supports_web_search: bool = false,
@@ -191,6 +196,10 @@ pub const Capabilities = struct {
     catalog_loading: bool = false,
     intrinsic_fast: bool = false,
     supports_tool_use: bool = false,
+    /// True when the catalog lists the parameters the model accepts and
+    /// `tools` is not one of them: a request that offers tools fails, so the
+    /// model gets none and replies in text.
+    refuses_tools: bool = false,
     supports_vision: bool = false,
     supports_file_input: bool = false,
     image_input_support: ImageInputSupport = .unknown,
@@ -238,6 +247,7 @@ pub fn mergeCapabilities(capabilities_value: Capabilities, gateway_metadata: ?Ga
         capabilities.supports_fast_mode = metadata.supports_fast_mode;
         capabilities.supports_ultrafast_mode = metadata.supports_ultrafast_mode;
         capabilities.supports_tool_use = metadata.supports_tool_use;
+        capabilities.refuses_tools = metadata.refuses_tools;
         capabilities.supports_vision = metadata.supports_vision;
         capabilities.supports_file_input = metadata.supports_file_input;
         capabilities.image_input_support = image_route.supportFromCatalog(.{ .listed = .{
@@ -643,6 +653,7 @@ pub fn resolveProviderOptionsForCapabilities(
     const runs_at = effectiveEffort(capabilities, effort);
     if (!runs_at.isDefault()) resolved.reasoning = runs_at;
     resolved.fast = fast_mode and capabilities.supports_fast_mode;
+    resolved.tool_history_as_text = capabilities.refuses_tools;
     return resolved;
 }
 

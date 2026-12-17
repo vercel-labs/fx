@@ -32,6 +32,7 @@ import {
 } from "./tmux-helpers";
 import { replayGrids } from "./info-panel";
 import { createHeldSseStream, gatewayStreamedCall, sseData } from "./fixtures/tool-stream-parity";
+import { completion as chatCompletion, createConfiguredProviderFixture } from "./fixtures/chat-completions";
 import { findFooterBlocks } from "./tui-render-assertions";
 import { writtenBytesHolding, writtenBytesThroughEcho } from "./tape-writes";
 
@@ -458,14 +459,9 @@ function storyEnv(root: StoryRoot, gateway: { baseUrl: string; chatUrl: string }
   };
 }
 
-async function finishVisibleBatch(session: TmuxSession, batch: ReturnType<typeof createHeldSseStream>, count: number) {
+async function finishVisibleBatch(session: TmuxSession, batch: ReturnType<typeof createHeldSseStream>, visible: string) {
   try {
-    await session.waitForPane((pane) => {
-      const lines = paneLines(pane);
-      // Subagent reports can add a second group below the batch.
-      const header = lines.find((line) => line.startsWith("● "));
-      return header !== undefined && treeRows(group(lines, header)).length === count;
-    }, TIMEOUT);
+    await session.waitForText(visible, TIMEOUT);
     batch.sendRaw(sseData(TOOL_CALLS_FINISH) + sseData("[DONE]"));
   } finally {
     batch.close();
@@ -483,15 +479,17 @@ async function runStory(
     childReply?: (task: string) => string | Promise<string>;
     /** Record the bytes fx writes to the returned `tape`. */
     record?: boolean;
-    /** Hold a batch until the specified child rows reach the screen. */
-    showBatch?: { step: number; rows: number };
+    /** Hold a batch until its group shows the last request. */
+    showBatch?: { step: number; visible: string; completed?: string };
   },
 ) {
   const root = createStoryRoot(options.settings);
   roots.push(root);
   const held = options.showBatch;
   const batch = held ? createHeldSseStream() : null;
+  const reply = held?.completed ? heldFakeGatewayFinalText() : null;
   const script = steps.map((step, index) => {
+    if (reply && index === steps.length - 1) return { at: step.at, response: () => reply.response };
     if (!batch || index !== held?.step) return step;
     if (step.text) batch.sendRaw(sseData({ type: "text-delta", id: "intro", delta: step.text }));
     for (const [ordinal, call] of step.calls!.entries()) {
@@ -511,7 +509,14 @@ async function runStory(
   sessions.push(session);
   await session.waitForComposer();
   await session.sendText(options.prompt);
-  if (batch && held) await finishVisibleBatch(session, batch, held.rows);
+  if (batch && held) await finishVisibleBatch(session, batch, held.visible);
+  if (reply && held?.completed) {
+    try {
+      await session.waitForText(held.completed, TIMEOUT);
+    } finally {
+      reply.release(options.finalText);
+    }
+  }
   // The reply's last words show before its turn ends, and the turn-end rows
   // and the saved turn come after them.
   await session.waitForReplyAndTurnEnd(options.finalText, TIMEOUT);
@@ -558,7 +563,7 @@ test.skipIf(!tmuxAvailable())(
   async () => {
     const { root, gateway, session } = await runStory(FAILING_BUILD, {
       prompt: "the desktop build is broken, can you fix it?",
-      showBatch: { step: 0, rows: 3 },
+      showBatch: { step: 0, visible: "● Writing 3 commands" },
       finalText: "Fixed the build.",
     });
     // The turn's recap shows just after its last words.
@@ -566,7 +571,7 @@ test.skipIf(!tmuxAvailable())(
 
     const checks = group(lines, "● Ran commands ✗");
     const failedBuild = expect.stringMatching(/^└ .*sh build\.sh · Expected 1 arguments, but got 3\.$/);
-    expect(treeRows(checks)).toEqual(["├ Ran sh check.sh status", "├ Ran sh check.sh remote", failedBuild]);
+    expect(treeRows(checks)).toEqual(["├ Ran sh check.sh · 2 calls", failedBuild]);
     expect(checks.some((line) => line.includes("✗ exit"))).toBe(false);
 
     // Edits come first; the other kinds tie, and the fourth is "more".
@@ -2476,8 +2481,8 @@ test.skipIf(!tmuxAvailable())(
     await session.sendText("ask the reviewer twice");
     const rowsOf = (pane: string) => paneLines(pane).filter((line) => /^(●|├|└) /.test(line));
     await session.waitForText("Read main.ts", TIMEOUT);
-    // The second message has its own visible row before it finishes.
-    await session.waitForText("└ Pending subagent reviewer", TIMEOUT);
+    // The second message updates the same agent row.
+    await session.waitForText("├ Preparing a request for reviewer · 1 completed", TIMEOUT);
     const frames: string[][] = [];
     for (let i = 0; i < 15; i += 1) {
       frames.push(rowsOf(await session.capturePane()));
@@ -2502,14 +2507,13 @@ test.skipIf(!tmuxAvailable())(
     };
     for (const frame of frames) {
       const group = firstGroupRows(frame);
-      expect(group).toHaveLength(3);
+      expect(group).toHaveLength(2);
       expect(group[0]).toContain("reviewer");
-      expect(group[1]).toContain("Read main.ts");
-      expect(group[2]).toContain("reviewer");
-      expect(group.filter((row) => row.includes("Pending")).length).toBeLessThanOrEqual(1);
+      expect(group[1]).toBe("└ Read main.ts");
+      expect(group.join("\n")).not.toContain("Pending");
     }
-    expect(firstGroupRows(frames[0])[2]).toBe("└ Pending subagent reviewer");
-    expect(frames[frames.length - 1].some((row) => row.includes("Pending"))).toBe(false);
+    expect(firstGroupRows(frames[0])[0]).toBe("├ Preparing a request for reviewer · 1 completed");
+    expect(frames[frames.length - 1].some((row) => row.includes("Preparing"))).toBe(false);
   },
   TIMEOUT * 2,
 );
@@ -2722,10 +2726,10 @@ test.skipIf(!tmuxAvailable())(
     openFirstReply();
     await session.waitForReplyAndTurnEnd("REPORT_READ_1", TIMEOUT);
     const startRows = started.flat().filter((line) => line.includes("scout"));
-    expect(startRows).toContain("● Pending subagent scout");
+    expect(startRows).toContain("● Preparing a request for scout");
     expect(startRows).toContain("● Started scout");
     for (const row of startRows) {
-      expect(["● Pending subagent scout", "● Starting scout", "● Started scout"]).toContain(row);
+      expect(["● Preparing a request for scout", "● Starting scout", "● Started scout"]).toContain(row);
     }
     expect(started.at(-1)).toContain("● Started scout");
 
@@ -2747,7 +2751,7 @@ test.skipIf(!tmuxAvailable())(
     again.release();
     await track((pane) => pane.includes("AGAIN_DONE"));
     const lines = messaged.flat();
-    expect(lines.some((line) => line === "└ Pending subagent scout")).toBe(true);
+    expect(lines.some((line) => line === "└ Preparing a request for scout")).toBe(true);
     for (const line of lines) {
       expect(line).not.toContain("Managing");
       expect(line).not.toContain("scout working");
@@ -2834,7 +2838,7 @@ test.skipIf(!tmuxAvailable())(
     await rowFrames(session, (pane) => pane.includes("REOPEN_DONE"), reopenFrames);
     await session.waitForComposer(TIMEOUT);
     const alphaRows = reopenFrames.flat().filter((line) => line.includes("alpha"));
-    expect(alphaRows).toContain("● Pending subagent alpha");
+    expect(alphaRows).toContain("● Preparing a request for alpha");
     expect(alphaRows.filter((line) => line.includes("● Messaging alpha"))).toEqual([]);
     expect(reopenFrames.at(-1)).toContain("● Started alpha");
   },
@@ -3249,19 +3253,38 @@ test.skipIf(!tmuxAvailable())(
 );
 
 test.skipIf(!tmuxAvailable())(
-  "a repeated label keeps its painted row after a read and counts both calls on resume",
+  "a repeated command label updates the same row after a read, live and on resume",
   async () => {
-    const { root, gateway, session, pane } = await runStory(SAID_AGAIN, {
-      showBatch: { step: 2, rows: 3 },
+    const { root, gateway, session, pane, tape } = await runStory(SAID_AGAIN, {
+      width: 155,
+      // Fill the terminal. A spare child would scroll a row into history
+      // and leave a second blank line above the activity when it folded.
+      height: 14,
+      record: true,
+      showBatch: { step: 2, visible: "├ Writing a command: sed, grep", completed: "├ Ran sed, grep · 2 calls" },
       prompt: "what do the files export?",
       finalText: "Both files export their functions.",
     });
     const header = /^● Ran commands, read a file/;
     expect(treeRows(group(paneLines(pane), header))).toEqual([
-      "├ Ran sed, grep",
-      "├ Read main.ts",
-      "└ Ran sed, grep",
+      "├ Ran sed, grep · 2 calls",
+      "└ Read main.ts",
     ]);
+    const frames = [...replayGrids(FX_BIN, tape!, join(root.root, "replay")).values()];
+    const writing = frames.findIndex((frame) => treeRows(frame).some((line) => line.includes("Writing a command: sed, grep")));
+    const ran = frames.findIndex((frame) => frame.some((line) => line.includes("Ran sed, grep · 2 calls")));
+    expect(writing).toBeGreaterThanOrEqual(0);
+    expect(ran).toBeGreaterThan(writing);
+    const readRow = frames[writing]!.findIndex((line) => line.includes("Read main.ts"));
+    expect(readRow).toBeGreaterThan(0);
+    const composer = findFooterBlocks(frames[writing]!).at(-1)!.input;
+    for (const frame of frames.slice(writing, ran + 1)) {
+      expect(treeRows(frame)).toHaveLength(2);
+      expect(frame[readRow]!.trimEnd()).toBe("└ Read main.ts");
+      expect(frame[readRow + 1]!.trim()).toBe("");
+      expect(frame[readRow + 2]).toContain("Running");
+      expect(findFooterBlocks(frame).at(-1)?.input).toBe(composer);
+    }
     await session.kill();
     sessions.splice(sessions.indexOf(session), 1);
     const saved = await resumeStory(root, gateway, "Both files export their functions.", undefined, { ready: /Ran sed, grep/ });
@@ -3312,17 +3335,16 @@ test.skipIf(!tmuxAvailable())(
 );
 
 test.skipIf(!tmuxAvailable())(
-  "one pattern searched in two folders keeps its rows live and names both folders on resume",
+  "one pattern searched in two folders names both folders live and on resume",
   async () => {
     const { root, gateway, session, pane } = await runStory(SEARCHES, {
-      showBatch: { step: 0, rows: 3 },
+      showBatch: { step: 0, visible: "└ Preparing to match *.ts" },
       prompt: "who calls createWindow?",
       finalText: "Two files use createWindow.",
     });
     const lines = paneLines(pane);
     expect(treeRows(group(lines, "● Searched"))).toEqual([
-      "├ Searched createWindow",
-      "├ Searched createWindow",
+      "├ Searched createWindow in src, desktop",
       "└ Matched *.ts",
     ]);
 
@@ -3341,21 +3363,18 @@ test.skipIf(!tmuxAvailable())(
 );
 
 test.skipIf(!tmuxAvailable())(
-  "reads and searches keep their painted rows and compact on resume",
+  "reads and searches share their rows live and on resume",
   async () => {
     const { root, gateway, session, pane } = await runStory(EXPLORE, {
-      showBatch: { step: 0, rows: 6 },
+      showBatch: { step: 0, visible: "└ Writing a command: sh" },
       prompt: "how is the main window made?",
       finalText: "createWindow builds the main window.",
     });
     const lines = paneLines(pane);
     const header = "● Read files, searched, ran a command ✓";
     expect(treeRows(group(lines, header))).toEqual([
-      "├ Read window.ts L1-5",
-      "├ Searched createWindow",
-      "├ Read main.ts",
-      "├ Read window.ts L6-10",
-      "├ Searched BrowserWindow",
+      "├ Read main.ts, window.ts",
+      "├ Searched createWindow, BrowserWindow",
       "└ Ran sh check.sh status",
     ]);
 
@@ -3377,11 +3396,11 @@ test.skipIf(!tmuxAvailable())(
 );
 
 test.skipIf(!tmuxAvailable())(
-  "subagent waits keep their visible rows and share one row on resume",
+  "subagent waits share one row live and on resume",
   async () => {
     const finalText = "Both subagents finished.";
     const { root, gateway, session, pane } = await runStory(SUBAGENTS, {
-      showBatch: { step: 2, rows: 4 },
+      showBatch: { step: 2, visible: "Preparing a subagent request · 1 completed" },
       prompt: "review the createWindow change with two subagents",
       finalText,
       childReply: (task) => task.includes("Review") ? "No bugs found." : "24 tests passed.",
@@ -3390,11 +3409,11 @@ test.skipIf(!tmuxAvailable())(
     const starts = ["├ Started reviewer", "├ Started tester"];
     const status = expect.stringMatching(/^└ Checked /);
     const rows = (lines: string[]) => treeRows(group(lines, "● Started subagents"));
-    expect(rows(paneLines(pane))).toEqual([...starts, wait, wait, status]);
+    expect(rows(paneLines(pane))).toEqual([...starts, wait, status]);
     expect(pane).not.toContain("Review the createWindow change");
 
     await session.sendText("/quit");
-    await session.waitForSessionEnd(TIMEOUT);
+    expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);
     const saved = await resumeStory(root, gateway, finalText, undefined, { ready: /└ Checked / });
     expect(rows(saved.lines)).toEqual([...starts, wait, status]);
     expect(saved.lines.join("\n")).not.toContain("Review the createWindow change");
@@ -3478,20 +3497,14 @@ for (const [label, replies, ids] of CALL_ID_CASES) {
       sessions.push(session);
       await session.waitForComposer();
       await session.sendText("Join three blocks of g.tse.");
-      if (batch) await finishVisibleBatch(session, batch, 3);
+      if (batch) await finishVisibleBatch(session, batch, "● Writing 3 edits for g.tse");
       await session.waitForText(finalText, TIMEOUT);
       await session.waitForComposer(TIMEOUT);
       const live = paneLines(await session.waitForText(/^ {2}1 file changed /m, TIMEOUT));
 
       expect(readFileSync(join(root.workspace, "g.tse"), "utf8").match(/g joined/g)).toHaveLength(3);
       expect(live.join("\n")).not.toContain("malformed");
-      if (batch) {
-        expect(treeRows(group(live, "● Edited a file"))).toEqual([
-          "├ Edited g.tse +1/-7", "├ Edited g.tse +1/-7", "└ Edited g.tse +1/-7",
-        ]);
-      } else {
-        expect(live).toContain("● Edited g.tse +3/-21 · 3 edits");
-      }
+      expect(live.filter((line) => line.includes("Edited g.tse"))).toEqual(["● Edited g.tse +3/-21 · 3 edits"]);
       expect(live.find((line) => line.startsWith("  1 file changed"))).toStartWith("  1 file changed +3 -21");
       // The model gets each call back under the id fx keeps, with its result.
       expect(promptCallIds(gateway.requests.at(-1)!.body)).toEqual({ calls: ids, results: ids });
@@ -3846,9 +3859,9 @@ for (const mode of ["streamed-start", "complete-call-only"] as const) {
 
       // 1st header: pending write before finish, never claiming execution or writing early.
       if (mode === "streamed-start") {
-        const oneBare = await session.waitForText("● Pending write", TIMEOUT);
+        const oneBare = await session.waitForText("● Writing a file", TIMEOUT);
         expect(oneBare).toContain("Checking files now.");
-        expect(oneBare).not.toContain("Writing");
+        expect(oneBare).not.toContain("Saving");
         expect(oneBare).not.toContain("Wrote");
         expect(existsSync(outPath)).toBe(false);
 
@@ -3861,9 +3874,9 @@ for (const mode of ["streamed-start", "complete-call-only"] as const) {
           input: { content: "hello\n", path: "out.txt" },
         });
       }
-      const oneNamed = await session.waitForText("● Pending write out.txt", TIMEOUT);
+      const oneNamed = await session.waitForText("● Writing out.txt", TIMEOUT);
       expect(oneNamed).toContain("Checking files now.");
-      expect(oneNamed).not.toContain("Writing out.txt");
+      expect(oneNamed).not.toContain("Saving out.txt");
       expect(oneNamed).not.toContain("Wrote out.txt");
       expect(oneNamed).not.toContain("hello");
       expect(existsSync(outPath)).toBe(false);
@@ -3873,9 +3886,9 @@ for (const mode of ["streamed-start", "complete-call-only"] as const) {
         sendEvent!({ type: "tool-input-start", id: "r1", toolName: "read_file" });
         const twoHeld = await session.waitForPane(
           (pane) =>
-            pane.includes("● 2 pending tool calls") &&
-            pane.includes("├ Pending write out.txt") &&
-            pane.includes("└ Pending read"),
+            pane.includes("● Preparing 2 tool calls") &&
+            pane.includes("├ Writing out.txt") &&
+            pane.includes("└ Preparing to read"),
           TIMEOUT,
         );
         expect(twoHeld).toContain("Checking files now.");
@@ -3886,9 +3899,9 @@ for (const mode of ["streamed-start", "complete-call-only"] as const) {
       sendEvent!({ type: "tool-call", toolCallId: "r1", toolName: "read_file", input: { path: "README.md" } });
       const twoNamed = await session.waitForPane(
         (pane) =>
-          pane.includes("● 2 pending tool calls") &&
-          pane.includes("├ Pending write out.txt") &&
-          pane.includes("└ Pending read README.md"),
+          pane.includes("● Preparing 2 tool calls") &&
+          pane.includes("├ Writing out.txt") &&
+          pane.includes("└ Preparing to read README.md"),
         TIMEOUT,
       );
       expect(twoNamed).toContain("Checking files now.");
@@ -3899,10 +3912,10 @@ for (const mode of ["streamed-start", "complete-call-only"] as const) {
         sendEvent!({ type: "tool-input-start", id: "g1", toolName: "grep_files" });
         const threeHeld = await session.waitForPane(
           (pane) =>
-            pane.includes("● 3 pending tool calls") &&
-            pane.includes("├ Pending write out.txt") &&
-            pane.includes("├ Pending read README.md") &&
-            pane.includes("└ Pending search"),
+            pane.includes("● Preparing 3 tool calls") &&
+            pane.includes("├ Writing out.txt") &&
+            pane.includes("├ Preparing to read README.md") &&
+            pane.includes("└ Preparing to search"),
           TIMEOUT,
         );
         expect(threeHeld).toContain("Checking files now.");
@@ -3913,10 +3926,10 @@ for (const mode of ["streamed-start", "complete-call-only"] as const) {
       sendEvent!({ type: "tool-call", toolCallId: "g1", toolName: "grep_files", input: { pattern: "alpha" } });
       const threeNamed = await session.waitForPane(
         (pane) =>
-          pane.includes("● 3 pending tool calls") &&
-          pane.includes("├ Pending write out.txt") &&
-          pane.includes("├ Pending read README.md") &&
-          pane.includes("└ Pending search alpha"),
+          pane.includes("● Preparing 3 tool calls") &&
+          pane.includes("├ Writing out.txt") &&
+          pane.includes("├ Preparing to read README.md") &&
+          pane.includes("└ Preparing to search alpha"),
         TIMEOUT,
       );
       expect(threeNamed).toContain("Checking files now.");
@@ -3953,7 +3966,74 @@ for (const mode of ["streamed-start", "complete-call-only"] as const) {
 }
 
 test.skipIf(!tmuxAvailable())(
-  "a third pending child keeps its row and the composer steady while tools finish",
+  "a streamed edit updates its file row without losing counts or moving the composer",
+  async () => {
+    const root = createStoryRoot();
+    roots.push(root);
+    const path = "desktop/src/main.ts";
+    const file = join(root.workspace, path);
+    writeFileSync(file, "before\nnext\n");
+    const stream = createHeldSseStream();
+    const finalText = "Both changes applied.";
+    const gateway = startFakeGateway([
+      fakeGatewayToolCall("first", "edit_file", { path, old_string: "before", new_string: "after" }),
+      stream.response,
+      fakeGatewayFinalText(finalText),
+    ]);
+    gateways.push(gateway);
+    const tape = join(root.root, "editing.fxtape");
+    const session = await TmuxSession.create({
+      cwd: root.workspace, env: { ...storyEnv(root, gateway), FX_RECORD: tape }, width: 80, height: 24,
+    });
+    sessions.push(session);
+    const rows = (grid: string[]) => grid.filter((line) => /^[●├└] /.test(line)).map((line) => line.trimEnd());
+    const before = "● Edited main.ts +1/-1";
+    const writing = "● Writing an edit for main.ts +1/-1";
+    const done = "● Edited main.ts +2/-2 · 2 edits";
+    try {
+      await session.waitForComposer(TIMEOUT);
+      await session.sendText("Apply two changes to main.ts.");
+      await session.waitForText(before, TIMEOUT);
+      const composer = findFooterBlocks(await session.capturePaneGrid()).at(-1)!.input;
+      stream.sendRaw(sseData({ type: "tool-input-start", id: "second", toolName: "edit_file" }));
+      const bare = await session.waitForText(/Writing an edit|Pending edit/, TIMEOUT);
+      expect(rows(paneLines(bare))).toHaveLength(1);
+      stream.sendRaw(sseData({ type: "tool-input-delta", id: "second", delta: `{"path":"${path}",` }));
+      const held = await session.waitForText(writing, TIMEOUT);
+      expect(rows(paneLines(held))).toEqual([writing]);
+      expect(readFileSync(file, "utf8")).toBe("after\nnext\n");
+      const input = { path, old_string: "next", new_string: "last" };
+      stream.sendRaw([
+        { type: "tool-input-delta", id: "second", delta: '"old_string":"next","new_string":"last"}' },
+        { type: "tool-input-end", id: "second" },
+        { type: "tool-call", toolCallId: "second", toolName: "edit_file", input },
+        TOOL_CALLS_FINISH,
+        "[DONE]",
+      ].map(sseData).join(""));
+      stream.close();
+      const finished = await session.waitForReplyAndTurnEnd(finalText, TIMEOUT);
+      expect(rows(paneLines(finished))).toEqual([done]);
+      expect(readFileSync(file, "utf8")).toBe("after\nlast\n");
+      const frames = [...replayGrids(FX_BIN, tape, join(root.root, "replay")).values()];
+      const start = frames.findIndex((frame) => rows(frame).includes(before));
+      const end = frames.findIndex((frame) => rows(frame).includes(done));
+      expect(start).toBeGreaterThanOrEqual(0);
+      expect(end).toBeGreaterThan(start);
+      expect(frames.slice(start, end).some((frame) => rows(frame).includes(writing))).toBe(true);
+      for (const frame of frames.slice(start, end)) {
+        expect(rows(frame)).toHaveLength(1);
+        expect(rows(frame)[0]).not.toMatch(/Pending|…$|\.\.\.$/);
+        expect(findFooterBlocks(frame).at(-1)?.input).toBe(composer);
+      }
+    } finally {
+      stream.close();
+    }
+  },
+  TIMEOUT,
+);
+
+test.skipIf(!tmuxAvailable())(
+  "a third request joins the read row and keeps the composer steady while tools finish",
   async () => {
     const root = createStoryRoot();
     roots.push(root);
@@ -3981,23 +4061,23 @@ test.skipIf(!tmuxAvailable())(
       stream.sendRaw(gatewayStreamedCall({ id: "one", name: "read_file", args: { path: "one.md" } }));
       stream.sendRaw(gatewayStreamedCall({ id: "search", name: "grep_files", args: { pattern: "needle" } }));
       stream.sendRaw(gatewayStreamedCall({ id: "two", name: "read_file", args: { path: "two.md" } }));
-      await session.waitForText("└ Pending read two.md", TIMEOUT);
+      await session.waitForText("├ Preparing to read one.md, two.md", TIMEOUT);
       const before = await session.capturePaneGrid();
       const composer = findFooterBlocks(before).at(-1)!.input;
-      expect(children(before)).toHaveLength(3);
+      expect(children(before)).toEqual(["├ Preparing to read one.md, two.md", "└ Preparing to search needle"]);
       stream.sendRaw(sseData(TOOL_CALLS_FINISH) + sseData("[DONE]"));
       stream.close();
       await executed.promise;
       await session.sendLiteral("still-typing");
       await session.waitForText("still-typing", TIMEOUT);
       const after = await session.capturePaneGrid();
-      expect(children(after)).toEqual(["├ Read one.md", "├ Searched needle", "└ Read two.md"]);
+      expect(children(after)).toEqual(["├ Read one.md, two.md", "└ Searched needle"]);
       expect(findFooterBlocks(after).at(-1)!.input).toBe(composer);
       const grids = [...replayGrids(FX_BIN, tape, join(root.root, "replay")).values()];
-      const first = grids.findIndex((grid) => children(grid).includes("└ Pending read two.md"));
+      const first = grids.findIndex((grid) => children(grid).includes("├ Preparing to read one.md, two.md"));
       expect(first).toBeGreaterThanOrEqual(0);
       for (const grid of grids.slice(first)) {
-        expect(children(grid)).toHaveLength(3);
+        expect(children(grid)).toHaveLength(2);
         expect(findFooterBlocks(grid).at(-1)?.input).toBe(composer);
       }
       await session.sendKeys("C-u");
@@ -4013,7 +4093,7 @@ test.skipIf(!tmuxAvailable())(
 );
 
 test.skipIf(!tmuxAvailable())(
-  "same tool with distinct ids stays separate while duplicate id updates in place with sanitized targets",
+  "grouped reads count distinct ids once and update in place with sanitized targets",
   async () => {
     const encoder = new TextEncoder();
     const finalText = "SAME_TOOL_PENDING_DONE";
@@ -4068,12 +4148,8 @@ test.skipIf(!tmuxAvailable())(
     await session.sendText("Read both files and search.");
     await streamReady;
 
-    // Two distinct pending read rows appear before arguments arrive.
-    const twoBare = await session.waitForPane(
-      (pane) => pane.includes("● 2 pending tool calls") && pane.includes("├ Pending read") && pane.includes("└ Pending read"),
-      TIMEOUT,
-    );
-    expect(paneLines(twoBare).filter((line) => /^[├└] Pending read$/.test(line))).toHaveLength(2);
+    const twoBare = await session.waitForText("● Preparing to read · 2 calls", TIMEOUT);
+    expect(paneLines(twoBare).filter((line) => /^[●├└] /.test(line))).toEqual(["● Preparing to read · 2 calls"]);
 
     // A repeated start for read_1 updates in place without adding a duplicate row,
     // and a streamed search target carrying a C1 control byte is rendered as escaped text.
@@ -4088,20 +4164,18 @@ test.skipIf(!tmuxAvailable())(
     sendEvent!({ type: "tool-call", toolCallId: "grep_ctrl", toolName: "grep_files", input: { pattern: CONTROL_QUERY } });
     const threeNamed = await session.waitForPane(
       (pane) =>
-        pane.includes("● 3 pending tool calls") &&
-        pane.includes("├ Pending read a.md") &&
-        pane.includes("├ Pending read b.md") &&
-        pane.includes(`└ Pending search ${CONTROL_QUERY_SHOWN}`),
+        pane.includes("● Preparing 3 tool calls") &&
+        pane.includes("├ Preparing to read a.md, b.md") &&
+        pane.includes(`└ Preparing to search ${CONTROL_QUERY_SHOWN}`),
       TIMEOUT,
     );
-    expect(paneLines(threeNamed).filter((line) => /^[├└] /.test(line))).toHaveLength(3);
+    expect(paneLines(threeNamed).filter((line) => /^[├└] /.test(line))).toHaveLength(2);
 
     sendEvent!({ type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } });
     closeStream!();
     const finalPane = paneLines(await session.waitForReplyAndTurnEnd(finalText, TIMEOUT));
     expect(finalPane.filter((line) => line.includes("a.md") || line.includes("b.md"))).toEqual([
-      "├ Read a.md",
-      "├ Read b.md",
+      "├ Read a.md, b.md",
     ]);
     expect(finalPane).toContain(`└ Searched ${CONTROL_QUERY_SHOWN}`);
     expect(finalPane.some((line) => line.includes("Pending"))).toBe(false);
@@ -4190,9 +4264,9 @@ test.skipIf(!tmuxAvailable())(
     await cancelReady;
     const held = await session.waitForPane(
       (pane) =>
-        pane.includes("Pending command") &&
-        pane.includes("Pending toolbox") &&
-        pane.includes("Pending question"),
+        pane.includes("Writing a command") &&
+        pane.includes("Preparing a tool call") &&
+        pane.includes("Writing a question"),
       TIMEOUT,
     );
     expect(held).toContain("Preparing actions.");
@@ -4284,9 +4358,9 @@ test.skipIf(!tmuxAvailable())(
     // without leaking the raw unknown tool name or claiming execution early.
     const held = await session.waitForPane(
       (pane) =>
-        pane.includes("● 2 pending tool calls") &&
-        pane.includes("├ Pending read a.md") &&
-        pane.includes("└ Pending command printf"),
+        pane.includes("● Preparing 2 tool calls") &&
+        pane.includes("├ Preparing to read a.md") &&
+        pane.includes("└ Writing a command: printf"),
       TIMEOUT,
     );
     expect(held).not.toContain(unknownToolName);
@@ -4370,9 +4444,9 @@ test.skipIf(!tmuxAvailable())(
     await session.sendText("Check sessions safely.");
     await streamReady;
 
-    // While partial JSON is held before finish, the pending row shows only bare Pending command.
+    // While partial JSON is held before finish, the pending row shows only bare Writing a command.
     const partialHeld = await session.waitForPane(
-      (pane) => pane.includes("● Pending command"),
+      (pane) => pane.includes("● Writing a command"),
       TIMEOUT,
     );
     expect(partialHeld).not.toContain("Chief");
@@ -4394,7 +4468,7 @@ test.skipIf(!tmuxAvailable())(
       input: { action: "run", command: fullCommand, yield_time_ms: 5000 },
     });
     const completeHeld = await session.waitForPane(
-      (pane) => pane.includes("● Pending command grep"),
+      (pane) => pane.includes("● Writing a command: grep"),
       TIMEOUT,
     );
     expect(completeHeld).not.toContain("Chief Of Staff");
@@ -4415,11 +4489,543 @@ test.skipIf(!tmuxAvailable())(
       .split("\n")
       .map((line) => line.replace(/^\|/, "").replace(/\|$/, "").trimEnd())
       .filter((line) => /^(●|├|└) /.test(line));
-    expect(frameRows.some((row) => row.includes("Pending command grep"))).toBe(true);
+    expect(frameRows.some((row) => row.includes("Writing a command: grep"))).toBe(true);
     expect(frameRows.filter((row) => row.includes("Chief Of Staff"))).toEqual([]);
     expect(frameRows.filter((row) => row.includes("Chief"))).toEqual([]);
     expect(frameRows.filter((row) => row.includes(secret))).toEqual([]);
     expect(frameRows.filter((row) => row.includes(".fx/sessions"))).toEqual([]);
   },
   TIMEOUT * 2,
+);
+
+test.skipIf(!tmuxAvailable())(
+  "same-turn repeated tool calls reconcile distinct step rows without crashing across stream shapes and resume",
+  async () => {
+    const shellArgs = (marker: string) =>
+      JSON.stringify({
+        request: {
+          action: "run",
+          command: `printf '${marker}\\n' >> effects; printf 'RESULT_${marker}\\n'`,
+        },
+      });
+    const argsA = shellArgs("A");
+    const argsB = shellArgs("B");
+    const piece = (index: number, id: string | undefined, name: string | undefined, args?: string) => ({
+      index,
+      id,
+      type: "function",
+      function: { name, arguments: args },
+    });
+    const sse = (model: string, op: number, deltas: unknown[][], cut = false) => {
+      const frame = (delta: unknown, finish_reason: string | null = null) =>
+        `data: ${JSON.stringify({ id: `chat-${op}`, model, choices: [{ index: 0, delta, finish_reason }] })}\n\n`;
+      const body =
+        deltas.map((tool_calls) => frame({ tool_calls })).join("") +
+        (cut ? "" : `${frame({}, "tool_calls")}data: [DONE]\n\n`);
+      return new Response(body, { headers: { "content-type": "text/event-stream" } });
+    };
+
+    const waitForPaneExit = async (session: TmuxSession, timeoutMs: number): Promise<number | null> => {
+      const deadline = Date.now() + timeoutMs;
+      while (Date.now() < deadline) {
+        const status = session.paneStatus();
+        if (status.dead) return status.status;
+        await Bun.sleep(25);
+      }
+      throw new Error(`Timed out waiting for pane to exit; last pane:\n${await session.capturePane()}`);
+    };
+
+    const modes = ["whole", "early", "late", "late-full", "contention", "changed", "retry-same-step"] as const;
+    for (const mode of modes) {
+      let op = 0;
+      const toolHistories: [string, string][] = [];
+      const fixture = createConfiguredProviderFixture(({ model, messages }) => {
+        const has = (needle: string) =>
+          messages.some((m) => m.role === "user" && JSON.stringify(m.content).includes(needle));
+        if (!has("PROBE") && !has("NEXT_TURN")) return chatCompletion(model, "TITLE");
+        op += 1;
+        const toolResults = messages
+          .filter((m) => m.role === "tool")
+          .map((m): [string, string] => [
+            String(m.tool_call_id ?? ""),
+            /RESULT_[AB]/.exec(String(m.content ?? ""))?.[0] ?? "other",
+          ]);
+        if (toolResults.length > 0) toolHistories.push(...toolResults.slice(toolHistories.length));
+        if (has("NEXT_TURN")) return chatCompletion(model, "SECOND_DONE");
+
+        if (op === 1) return sse(model, op, [[piece(0, "same", "shell", argsA)]]);
+        if (mode === "retry-same-step") {
+          if (op === 2) {
+            return new Response("service unavailable", { status: 503, headers: { "retry-after": "0" } });
+          }
+          if (op === 3) {
+            return sse(model, op, [
+              [piece(0, undefined, "shell", argsA.slice(0, 22))],
+              [piece(0, "same", undefined, argsA.slice(22))],
+            ]);
+          }
+          return chatCompletion(model, "FIRST_DONE");
+        }
+        if (op === 2) {
+          if (mode === "whole") return sse(model, op, [[piece(0, "same", "shell", argsA)]]);
+          if (mode === "early") {
+            return sse(model, op, [
+              [piece(0, "same", "shell", argsA.slice(0, 22))],
+              [piece(0, undefined, undefined, argsA.slice(22))],
+            ]);
+          }
+          if (mode === "late") {
+            return sse(model, op, [
+              [piece(0, undefined, "shell", argsA.slice(0, 22))],
+              [piece(0, "same", undefined, argsA.slice(22))],
+            ]);
+          }
+          if (mode === "late-full") {
+            return sse(model, op, [
+              [piece(0, undefined, "shell", argsA)],
+              [{ index: 0, id: "same" }],
+            ]);
+          }
+          if (mode === "contention") {
+            return sse(model, op, [
+              [piece(1, "same", "shell", argsB)],
+              [piece(0, "same", "shell", argsA)],
+            ]);
+          }
+          return sse(model, op, [[piece(0, "same", "shell", argsB)]]);
+        }
+        return chatCompletion(model, "FIRST_DONE");
+      });
+
+      const fxHome = join(fixture.home, ".fx");
+      const stderr1 = join(fixture.home, "err1.log");
+      const stderr2 = join(fixture.home, "err2.log");
+      const env = {
+        ...fixture.env,
+        FX_DISABLE_KEYCHAIN: "1",
+        FX_HOME: fxHome,
+        FX_SOUND: "0",
+        FX_PERMISSION_MODE: "full-access",
+      };
+      const effectsPath = join(fixture.workspace, "effects");
+      const readEffects = () =>
+        existsSync(effectsPath) ? readFileSync(effectsPath, "utf8").split("\n").filter(Boolean) : [];
+
+      let pane: TmuxSession | undefined;
+      try {
+        pane = await TmuxSession.create({
+          cmd: shellQuote(FX_BIN),
+          cwd: fixture.workspace,
+          env,
+          isolated: true,
+          width: 118,
+          height: 42,
+          startupWaitMs: 100,
+          stderrPath: stderr1,
+          remainOnExit: true,
+        });
+        await pane.waitForComposer(TIMEOUT);
+        await pane.sendText("PROBE");
+        const livePane = await pane.waitForReplyAndTurnEnd("FIRST_DONE", TIMEOUT);
+        const expectedCount = mode === "contention" ? 3 : 2;
+        const expectedRow =
+          mode === "contention" || mode === "changed"
+            ? `● Ran printf · ${expectedCount} calls`
+            : `● Ran printf ×${expectedCount}`;
+        expect(livePane).toContain(expectedRow);
+        expect(livePane).toContain(`Ran ${expectedCount} commands`);
+        await pane.sendText("/exit");
+        expect(await waitForPaneExit(pane, TIMEOUT)).toBe(0);
+        await pane.kill();
+        pane = undefined;
+
+        const err1 = existsSync(stderr1) ? readFileSync(stderr1, "utf8") : "";
+        expect(err1).not.toContain("lifecycle reconciliation collision");
+
+        const expectedEffects =
+          mode === "contention" ? ["A", "A", "B"] : mode === "changed" ? ["A", "B"] : ["A", "A"];
+        expect(readEffects().sort()).toEqual(expectedEffects.slice().sort());
+        if (mode === "changed") {
+          expect(toolHistories).toEqual([
+            ["same", "RESULT_A"],
+            ["fx_call_1", "RESULT_B"],
+          ]);
+        } else if (mode === "contention") {
+          expect(toolHistories).toEqual([
+            ["same", "RESULT_A"],
+            ["same", "RESULT_A"],
+            ["fx_call_1", "RESULT_B"],
+          ]);
+        } else {
+          expect(toolHistories).toEqual([
+            ["same", "RESULT_A"],
+            ["same", "RESULT_A"],
+          ]);
+        }
+
+        if (mode === "whole" || mode === "late") {
+          const sessionId = rootSessionIds(fixture.home)[0];
+          expect(sessionId).toBeDefined();
+          pane = await TmuxSession.create({
+            cmd: [FX_BIN, "--resume", sessionId!].map(shellQuote).join(" "),
+            cwd: fixture.workspace,
+            env,
+            isolated: true,
+            width: 118,
+            height: 42,
+            startupWaitMs: 100,
+            stderrPath: stderr2,
+            remainOnExit: true,
+          });
+          await pane.waitForComposer(TIMEOUT);
+          expect(readEffects()).toEqual(["A", "A"]);
+          await pane.sendText("NEXT_TURN");
+          const resumedPane = await pane.waitForReplyAndTurnEnd("SECOND_DONE", TIMEOUT);
+          expect(resumedPane).toContain("● Ran printf ×2");
+          expect(resumedPane).toContain("Ran 2 commands");
+          await pane.sendText("/exit");
+          expect(await waitForPaneExit(pane, TIMEOUT)).toBe(0);
+          expect(readEffects()).toEqual(["A", "A"]);
+          const err2 = existsSync(stderr2) ? readFileSync(stderr2, "utf8") : "";
+          expect(err2).not.toContain("lifecycle reconciliation collision");
+        }
+      } finally {
+        if (pane) await pane.kill();
+        fixture.close();
+      }
+    }
+  },
+  TIMEOUT * 3,
+);
+
+test.skipIf(!tmuxAvailable())(
+  "gateway SSE same-turn repeated tool call keeps canonical id and two live rows",
+  async () => {
+    const root = createStoryRoot("fx-gateway-repeat-");
+    roots.push(root);
+    const argsA = JSON.stringify({
+      action: "run",
+      command: "printf 'G\\n' >> effects; printf 'GW_OK\\n'",
+    });
+    const seenToolIds: string[][] = [];
+    let step = 0;
+    const gateway = startDynamicFakeGateway((body) => {
+      const parsed = JSON.parse(body);
+      const prompt = Array.isArray(parsed.prompt) ? parsed.prompt : [];
+      const hasProbe = prompt.some(
+        (m: { role?: string; content?: unknown }) => m.role === "user" && JSON.stringify(m.content).includes("GW_PROBE"),
+      );
+      if (!hasProbe) return fakeGatewayFinalText("TITLE");
+      step += 1;
+      const results = prompt
+        .filter((m: { role?: string }) => m.role === "tool")
+        .flatMap((m: { content?: { toolCallId?: string }[] }) =>
+          Array.isArray(m.content) ? m.content.map((part) => String(part.toolCallId ?? "")) : [],
+        );
+      if (results.length > 0) seenToolIds.push(results);
+      if (step === 1) {
+        return fakeGatewaySse([
+          { type: "start" },
+          { type: "tool-input-start", id: "same", toolName: "shell" },
+          { type: "tool-input-delta", id: "same", delta: argsA },
+          { type: "tool-input-end", id: "same" },
+          { type: "tool-call", toolCallId: "same", toolName: "shell", input: JSON.parse(argsA) },
+          { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+        ]);
+      }
+      if (step === 2) {
+        // Truncated attempt in Step 2: publishes provisional row ("fx_call_1"), then drops before finish.
+        return fakeGatewaySse([
+          { type: "start" },
+          { type: "tool-input-start", id: "same", toolName: "shell" },
+          { type: "tool-input-delta", id: "same", delta: argsA.slice(0, 16) },
+        ]);
+      }
+      if (step === 3) {
+        // Same-step retry reuses the same provisional id and reconciles cleanly to canonical "same".
+        return fakeGatewaySse([
+          { type: "start" },
+          { type: "tool-input-start", id: "same", toolName: "shell" },
+          { type: "tool-input-delta", id: "same", delta: argsA },
+          { type: "tool-input-end", id: "same" },
+          { type: "tool-call", toolCallId: "same", toolName: "shell", input: JSON.parse(argsA) },
+          { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+        ]);
+      }
+      return fakeGatewayFinalText("GW_DONE");
+    });
+    gateways.push(gateway);
+
+    const stderrPath = join(root.home, "gw-err.log");
+    const session = await TmuxSession.create({
+      cmd: shellQuote(FX_BIN),
+      cwd: root.workspace,
+      env: {
+        ...storyEnv(root, gateway),
+        FX_SOUND: "0",
+        FX_DISABLE_KEYCHAIN: "1",
+      },
+      isolated: true,
+      width: 118,
+      height: 42,
+      startupWaitMs: 100,
+      stderrPath,
+      remainOnExit: true,
+    });
+    sessions.push(session);
+    await session.waitForComposer(TIMEOUT);
+    await session.sendText("GW_PROBE");
+    const pane = await session.waitForReplyAndTurnEnd("GW_DONE", TIMEOUT);
+    expect(pane).toContain("● Ran printf ×2");
+    expect(pane).toContain("Ran 2 commands");
+    await session.sendText("/exit");
+    const deadline = Date.now() + TIMEOUT;
+    while (Date.now() < deadline && !session.paneStatus().dead) await Bun.sleep(25);
+    expect(session.paneStatus().dead).toBe(true);
+    expect(session.paneStatus().status).toBe(0);
+    const stderr = existsSync(stderrPath) ? readFileSync(stderrPath, "utf8") : "";
+    expect(stderr).not.toContain("lifecycle reconciliation collision");
+    const effects = readFileSync(join(root.workspace, "effects"), "utf8").split("\n").filter(Boolean);
+    expect(effects).toEqual(["G", "G"]);
+    expect(seenToolIds).toEqual([["same"], ["same"], ["same", "same"]]);
+  },
+  TIMEOUT * 2,
+);
+
+test.skipIf(!tmuxAvailable())(
+  "streamed write_file and edit_file preserve step_order across single, repeated, denied, cancelled, and resumed flows",
+  async () => {
+    type FileMode =
+      | "single-write"
+      | "single-edit"
+      | "repeat-write"
+      | "repeat-edit"
+      | "deny-write"
+      | "deny-edit"
+      | "cancel-edit";
+    const piece = (index: number, id: string | undefined, name: string | undefined, args: string) => ({
+      index,
+      ...(id !== undefined ? { id } : {}),
+      type: "function",
+      function: { ...(name !== undefined ? { name } : {}), arguments: args },
+    });
+    const sse = (model: string, op: number, chunks: unknown[][]) => {
+      const f = (delta: unknown, finish_reason: string | null = null) =>
+        `data: ${JSON.stringify({ id: `chat-${op}`, model, choices: [{ index: 0, delta, finish_reason }] })}\n\n`;
+      const body = chunks.map((tool_calls) => f({ tool_calls })).join("") + f({}, "tool_calls") + "data: [DONE]\n\n";
+      return new Response(body, { headers: { "content-type": "text/event-stream" } });
+    };
+
+    const runFileCase = async (mode: FileMode) => {
+      let op = 0;
+      const fixture = createConfiguredProviderFixture((body: any) => {
+        const hasPrompt = (t: string) =>
+          (body.messages ?? []).some((m: any) => m.role === "user" && JSON.stringify(m.content).includes(t));
+        if (!hasPrompt("FILE_PROBE")) return chatCompletion(body.model, "TITLE");
+        op += 1;
+        if (mode === "single-write") {
+          if (op === 1) {
+            const args = JSON.stringify({ path: "hello.txt", content: "line 1\nline 2\n" });
+            return sse(body.model, op, [[piece(0, "call-1", "write_file", args)]]);
+          }
+          return chatCompletion(body.model, "FILE_DONE");
+        }
+        if (mode === "deny-write") {
+          if (op === 1) {
+            const args = JSON.stringify({ path: "created.txt", content: "must not be written\n" });
+            return sse(body.model, op, [[piece(0, "call-1", "write_file", args)]]);
+          }
+          return chatCompletion(body.model, "FILE_DONE");
+        }
+        if (mode === "single-edit" || mode === "deny-edit" || mode === "cancel-edit") {
+          if (op === 1) {
+            const args = JSON.stringify({ path: "hello.txt", old_string: "old", new_string: "new" });
+            return sse(body.model, op, [[piece(0, "call-1", "edit_file", args)]]);
+          }
+          return chatCompletion(body.model, "FILE_DONE");
+        }
+        if (mode === "repeat-write") {
+          if (op === 1) {
+            const args1 = JSON.stringify({ path: "hello.txt", content: "step 1\n" });
+            return sse(body.model, op, [[piece(0, "same", "write_file", args1)]]);
+          }
+          if (op === 2) {
+            const args2 = JSON.stringify({ path: "hello.txt", content: "step 2\n" });
+            return sse(body.model, op, [
+              [piece(0, undefined, "write_file", args2.slice(0, 18))],
+              [piece(0, "same", undefined, args2.slice(18))],
+            ]);
+          }
+          return chatCompletion(body.model, "FILE_DONE");
+        }
+        if (op === 1) {
+          const args1 = JSON.stringify({ path: "hello.txt", old_string: "old", new_string: "mid" });
+          return sse(body.model, op, [[piece(0, "same", "edit_file", args1)]]);
+        }
+        if (op === 2) {
+          const args2 = JSON.stringify({ path: "hello.txt", old_string: "mid", new_string: "final" });
+          return sse(body.model, op, [
+            [piece(0, undefined, "edit_file", args2.slice(0, 18))],
+            [piece(0, "same", undefined, args2.slice(18))],
+          ]);
+        }
+        return chatCompletion(body.model, "FILE_DONE");
+      });
+
+      try {
+        writeFileSync(join(fixture.workspace, "hello.txt"), "old\n");
+        const fxHome = join(fixture.home, ".fx");
+        const tracePath = join(fixture.home, "trace.log");
+        const stderrPath = join(fixture.home, "err.log");
+        const needsPrompt = mode === "deny-write" || mode === "deny-edit" || mode === "cancel-edit";
+        const env: Record<string, string | undefined> = {
+          ...fixture.env,
+          AI_GATEWAY_API_KEY: undefined,
+          FX_TEST_PROVIDER_TOKEN: undefined,
+          FX_DISABLE_KEYCHAIN: "1",
+          FX_HOME: fxHome,
+          FX_SOUND: "0",
+          FX_PERMISSION_MODE: needsPrompt ? "ask" : "full-access",
+          FX_TRACE_LOG: tracePath,
+          FX_TRACE_SCOPES: "ui_activity",
+        };
+
+        const pane = await TmuxSession.create({
+          cmd: shellQuote(FX_BIN),
+          cwd: fixture.workspace,
+          env,
+          isolated: true,
+          width: 118,
+          height: 36,
+          startupWaitMs: 90,
+          stderrPath,
+        });
+        sessions.push(pane);
+        await pane.waitForComposer(TIMEOUT);
+        await pane.sendText("FILE_PROBE");
+
+        if (mode === "deny-write" || mode === "deny-edit") {
+          await pane.waitForText("Don't apply", TIMEOUT);
+          await pane.sendKeys("3");
+          await pane.waitForReplyAndTurnEnd("FILE_DONE", TIMEOUT);
+        } else if (mode === "cancel-edit") {
+          await pane.waitForText("Don't apply", TIMEOUT);
+          await pane.sendKeys("Escape");
+          await pane.waitForText("Cancelled", TIMEOUT);
+          await pane.waitForComposer(TIMEOUT);
+        } else {
+          await pane.waitForReplyAndTurnEnd("FILE_DONE", TIMEOUT);
+        }
+
+        const liveScreen = await pane.captureFullScrollback();
+        await pane.sendKeys("C-o");
+        const liveFull = await pane.waitForText("esc close", TIMEOUT);
+        await pane.sendKeys("Escape");
+        await pane.waitForComposer(TIMEOUT);
+
+        await pane.sendText("/exit");
+        await pane.waitForSessionEnd(TIMEOUT);
+
+        const traceText = existsSync(tracePath) ? readFileSync(tracePath, "utf8") : "";
+        const stderrText = existsSync(stderrPath) ? readFileSync(stderrPath, "utf8") : "";
+        expect(stderrText).not.toContain("lifecycle reconciliation collision");
+        expect(traceText).not.toContain("LifecycleReconciliationCollision");
+        expect(traceText).not.toContain("late lifecycle event ignored");
+        expect(liveFull).not.toContain("Tool was not executed");
+        expect(liveFull).not.toContain("Tool completion was not reported");
+
+        const fileContent = readFileSync(join(fixture.workspace, "hello.txt"), "utf8");
+        if (mode === "single-write") {
+          expect(liveScreen).not.toMatch(/· 2 writes/);
+          expect(traceText).not.toContain("kind=authoritative_started turn_id=1 records=2");
+          expect(liveFull).toContain("+ line 1");
+          expect(fileContent).toBe("line 1\nline 2\n");
+        } else if (mode === "single-edit") {
+          expect(liveScreen).not.toMatch(/· 2 edits/);
+          expect(traceText).not.toContain("kind=authoritative_started turn_id=1 records=2");
+          expect(liveFull).toContain("+ new");
+          expect(fileContent).toBe("new\n");
+        } else if (mode === "repeat-write") {
+          expect(liveScreen).not.toMatch(/· [34] writes/);
+          expect(traceText).not.toContain("kind=authoritative_started turn_id=1 records=3");
+          expect(liveFull).toContain("+ step 1");
+          expect(liveFull).toContain("+ step 2");
+          expect(fileContent).toBe("step 2\n");
+        } else if (mode === "repeat-edit") {
+          expect(liveScreen).not.toMatch(/· [34] edits/);
+          expect(traceText).not.toContain("kind=authoritative_started turn_id=1 records=3");
+          expect(liveFull).toContain("+ mid");
+          expect(liveFull).toContain("+ final");
+          expect(fileContent).toBe("final\n");
+        } else if (mode === "deny-write") {
+          expect(liveScreen).not.toMatch(/· 2 writes/);
+          expect(traceText).not.toContain("kind=authoritative_started turn_id=1 records=2");
+          expect(existsSync(join(fixture.workspace, "created.txt"))).toBe(false);
+        } else {
+          expect(liveScreen).not.toMatch(/· 2 edits/);
+          expect(traceText).not.toContain("kind=authoritative_started turn_id=1 records=2");
+          expect(fileContent).toBe("old\n");
+        }
+
+        const sessionId = rootSessionIds(fixture.home)[0];
+        expect(sessionId).toBeDefined();
+        const resumed = await TmuxSession.create({
+          cmd: [FX_BIN, "--resume", sessionId!].map(shellQuote).join(" "),
+          cwd: fixture.workspace,
+          env,
+          isolated: true,
+          width: 118,
+          height: 36,
+          startupWaitMs: 90,
+          stderrPath: join(fixture.home, "err-resume.log"),
+        });
+        sessions.push(resumed);
+        await resumed.waitForComposer(TIMEOUT);
+        const resumedScreen = await resumed.captureFullScrollback();
+        await resumed.sendKeys("C-o");
+        const resumedFull = await resumed.waitForText("esc close", TIMEOUT);
+        await resumed.sendKeys("Escape");
+        await resumed.waitForComposer(TIMEOUT);
+        await resumed.sendText("/exit");
+        await resumed.waitForSessionEnd(TIMEOUT);
+
+        expect(resumedFull).not.toContain("Tool was not executed");
+        expect(resumedFull).not.toContain("Tool completion was not reported");
+        if (mode === "single-write") {
+          expect(resumedScreen).not.toMatch(/· 2 writes/);
+          expect(resumedFull).toContain("+ line 1");
+        } else if (mode === "single-edit") {
+          expect(resumedScreen).not.toMatch(/· 2 edits/);
+          expect(resumedFull).toContain("+ new");
+        } else if (mode === "repeat-write") {
+          expect(resumedScreen).not.toMatch(/· [34] writes/);
+          expect(resumedFull).toContain("+ step 1");
+          expect(resumedFull).toContain("+ step 2");
+        } else if (mode === "repeat-edit") {
+          expect(resumedScreen).not.toMatch(/· [34] edits/);
+          expect(resumedFull).toContain("+ mid");
+          expect(resumedFull).toContain("+ final");
+        } else if (mode === "deny-write") {
+          expect(resumedScreen).not.toMatch(/· 2 writes/);
+        } else {
+          expect(resumedScreen).not.toMatch(/· 2 edits/);
+        }
+      } finally {
+        fixture.close();
+      }
+    };
+
+    for (const mode of [
+      "single-write",
+      "single-edit",
+      "repeat-write",
+      "repeat-edit",
+      "deny-write",
+      "deny-edit",
+      "cancel-edit",
+    ] as const) {
+      await runFileCase(mode);
+    }
+  },
+  TIMEOUT * 7,
 );

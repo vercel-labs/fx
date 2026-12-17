@@ -917,7 +917,7 @@ describe.skipIf(!tmuxAvailable())("monitors and host instances", () => {
   );
 
   test(
-    "/close on the first instance keeps its monitor record, stops its command, and a later resume sends the restart note",
+    "/close on the first instance keeps its monitor record, stops its command, and a legacy record sends the restart note once",
     async () => {
       const reuse = {
         home: createIsolatedTestHome(),
@@ -954,7 +954,11 @@ describe.skipIf(!tmuxAvailable())("monitors and host instances", () => {
           }
         });
 
-        // Resume the closed session and verify the restart note arrives with no command running.
+        // Reopen the same record as written by versions without recovery metadata.
+        const path = join(reuse.home, ".fx", "monitors", `${closedId}.json`);
+        const { next_id, monitors } = JSON.parse(readFileSync(path, "utf8"));
+        const { id, label, command } = monitors[0];
+        writeFileSync(path, JSON.stringify({ next_id, monitors: [{ id, label, command }] }));
         const resumeAnswer = (_body: string): Response => text("monitor_resumed", "MONITOR_CLOSE_RESUMED");
         const resumeBodies = await withHost(resumeAnswer, {
           reuse,
@@ -1096,23 +1100,28 @@ describe.skipIf(!tmuxAvailable())("monitors and host instances", () => {
           expect(saved2.monitors[0].label).toBe("second-job");
         });
 
-        // Resume the closed second instance's session and verify its restart note arrives.
+        // A fresh ask-mode session cannot reuse full-access permission.
+        const marker = join(reuse.workspace, "c2-pid.txt");
+        const previous = readFileSync(marker, "utf8");
         const resumeBodies = await withHost(
-          () => text("resumed2", "SECOND_SESSION_RESUMED"),
+          () => text("unexpected", "UNEXPECTED_RESTART_NOTE"),
           {
             reuse,
-            args: `--resume ${shellQuote(secondId)}`,
-            settings: { experimental: { monitor: true } },
-            env: { FX_PERMISSION_MODE: "full-access" },
+            args: `--ask --resume ${shellQuote(secondId)}`,
+            settings: { experimental: { monitor: true }, session_titles: false },
           },
           async ({ session }) => {
-            await session.waitForReplyAndTurnEnd("SECOND_SESSION_RESUMED", 30_000);
+            await session.sendText("/monitor");
+            const pane = await session.waitForPane(p => p.includes("second-job") && p.includes("paused"), 15_000);
+            const rows = pane.slice(pane.lastIndexOf("Monitors 1"));
+            expect(rows).toContain("mon-1");
+            expect(rows).toContain("second-job");
+            expect(rows).not.toContain("first-job");
+            expect(readFileSync(marker, "utf8")).toBe(previous);
+            await session.sendKeys("Escape");
           },
         );
-        const noteReq = resumeBodies.find((b) => b.includes("were running in this session before it closed"));
-        expect(noteReq).toBeDefined();
-        expect(noteReq).toContain("mon-1");
-        expect(noteReq).toContain("second-job");
+        expect(resumeBodies).toHaveLength(0);
       } finally {
         cleanupIsolatedTestHome(reuse.home);
         rmSync(reuse.workspace, { recursive: true, force: true });
@@ -1154,7 +1163,7 @@ describe.skipIf(!tmuxAvailable())("monitors and host instances", () => {
   );
 
   test(
-    "a crash with monitors in both instances delivers each session its own restart note on resume",
+    "a crash with monitors in both instances keeps each unknown command paused in its own session",
     async () => {
       const reuse = {
         home: createIsolatedTestHome(),
@@ -1218,29 +1227,31 @@ describe.skipIf(!tmuxAvailable())("monitors and host instances", () => {
           }
         }
 
-        // Resuming session 1 restores the two-instance host group; each instance gets its own note.
-        const resumeRespond = (body: string): Response => {
-          if (body.includes("crash-1")) return text("r1", "CRASH_NOTE_1_SEEN");
-          if (body.includes("crash-2")) return text("r2", "CRASH_NOTE_2_SEEN");
-          return text("r_other", "CRASH_NOTE_OTHER");
-        };
-        const resumeBodies = await withHost(resumeRespond, {
+        // Crash recovery must not repeat an interrupted command, even in full access.
+        const resumeBodies = await withHost(() => text("unexpected", "UNEXPECTED_RESTART_NOTE"), {
           reuse,
           args: `--resume ${shellQuote(id1)}`,
-          settings: { experimental: { monitor: true } },
+          settings: { experimental: { monitor: true }, session_titles: false },
           env: { FX_PERMISSION_MODE: "full-access" },
-        }, async ({ session }) => {
-          await session.waitForText("CRASH_NOTE_1_SEEN", 30_000);
-          await switchAgent(session, 2);
-          await session.waitForPane((pane) => pane.includes("fx 2/2"), 15_000);
-          await session.waitForText("CRASH_NOTE_2_SEEN", 30_000);
+        }, async ({ session, workspace }) => {
+          for (const number of [1, 2]) {
+            if (number === 2) {
+              await switchAgent(session, 2);
+              await session.waitForPane((pane) => pane.includes("fx 2/2"), 15_000);
+            }
+            await session.sendText("/monitor");
+            const pane = await session.waitForPane(p => p.includes("Monitors 1") && p.includes("paused"), 15_000);
+            const rows = pane.slice(pane.lastIndexOf("Monitors 1"));
+            expect(rows).toContain("mon-1");
+            expect(rows).toContain(`crash-${number}`);
+            expect(rows).not.toContain(`crash-${3 - number}`);
+            await session.sendKeys("Escape");
+            await session.waitForComposer(15_000);
+          }
+          expect(Number(readFileSync(join(workspace, "cb1-pid.txt"), "utf8"))).toBe(pid1);
+          expect(Number(readFileSync(join(workspace, "cb2-pid.txt"), "utf8"))).toBe(pid2);
         });
-        const note1 = resumeBodies.find((b) => b.includes("were running in this session before it closed") && b.includes("crash-1"));
-        const note2 = resumeBodies.find((b) => b.includes("were running in this session before it closed") && b.includes("crash-2"));
-        expect(note1).toBeDefined();
-        expect(note1).not.toContain("crash-2");
-        expect(note2).toBeDefined();
-        expect(note2).not.toContain("crash-1");
+        expect(resumeBodies).toHaveLength(0);
       } finally {
         cleanupIsolatedTestHome(reuse.home);
         rmSync(reuse.workspace, { recursive: true, force: true });

@@ -6,6 +6,7 @@ const std = @import("std");
 const types = @import("../../shared/types.zig");
 const agent_stream_provider = @import("../stream_provider.zig");
 const served_model = @import("../../config/served_model.zig");
+const text_utils = @import("../../shared/text_utils.zig");
 
 /// Takes each settled request's record from a caller that makes model
 /// requests outside the turn loop, such as compaction. The record borrows
@@ -109,6 +110,40 @@ pub fn ofError(
         .model = model,
         .failure = if (cancelled) null else @errorName(err),
     };
+}
+
+/// The provider's words on a failed call as its record keeps them
+/// (`types.ModelCallRecord.failure_detail`): line breaks and tabs become
+/// spaces, other control characters are left out, and the cut to
+/// `types.model_call_text_max_bytes` keeps no part of a secret it splits.
+/// `words` comes masked (`gateway_step.providerFailureWords`). Null when no
+/// text is left. The result is in `arena`.
+pub fn failureDetail(arena: std.mem.Allocator, words: []const u8) !?[]const u8 {
+    const spaced = try arena.dupe(u8, words);
+    for (spaced) |*byte| switch (byte.*) {
+        '\n', '\r', '\t' => byte.* = ' ',
+        else => {},
+    };
+    const visible = std.mem.trim(u8, try text_utils.dupeWithoutControls(arena, spaced), " ");
+    const kept = visible[0..text_utils.secretSafePrefixLen(visible, types.model_call_text_max_bytes)];
+    return checked(text_utils.utf8PrefixByBytes(kept, types.model_call_text_max_bytes));
+}
+
+test "a failed call's words are kept as one line a record may hold" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try std.testing.expectEqualStrings(
+        "cyber_policy: flagged. Try again.",
+        (try failureDetail(arena, " cyber_policy: flagged.\nTry\tagain.\x1b ")).?,
+    );
+    const cut = (try failureDetail(arena, text_utils.repeat("word ", 80))).?;
+    try std.testing.expect(cut.len <= types.model_call_text_max_bytes);
+    try std.testing.expect(std.mem.startsWith(u8, cut, "word word"));
+    // A token too long to tell from a key is not cut in two.
+    const long_token: [400]u8 = @splat('w');
+    try std.testing.expectEqual(@as(?[]const u8, null), try failureDetail(arena, &long_token));
+    try std.testing.expectEqual(@as(?[]const u8, null), try failureDetail(arena, "\n\x1b\t"));
 }
 
 /// A clock that steps back never makes a negative duration.

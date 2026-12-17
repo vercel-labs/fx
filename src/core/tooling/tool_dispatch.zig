@@ -321,6 +321,7 @@ pub const DispatchContext = struct {
     /// The agent's monitors. Set only where monitors run, the terminal UI's
     /// main agent; a `monitor` call without it says so.
     monitors: ?*monitor.Registry = null,
+    monitor_output: ?monitor.CaptureConfig = null,
     tool_result_dir: ?[]const u8 = null,
     session_child_capability: ?*session_child_store.SessionChildCapability = null,
     ephemeral_command_replay: ?*command_replay_store.EphemeralStore = null,

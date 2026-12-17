@@ -2,6 +2,7 @@ const std = @import("std");
 const fmt_rt = @import("../../shared/fmt_rt.zig");
 const collections = @import("../../shared/collections.zig");
 const toolbox = @import("../../tooling/toolbox.zig");
+const skill_contract = @import("../../skills/skill_contract.zig");
 const testing_allocator = @import("../../shared/testing_allocator.zig");
 const command_admission = @import("../../permissions/command_admission.zig");
 const managed_execution = @import("../../execution/managed_execution.zig");
@@ -127,7 +128,20 @@ pub const ProvisionalToolStatuses = struct {
 
     tracked: std.ArrayList(TrackedStatus) = .empty,
     terminal_ids: std.ArrayList([]u8) = .empty,
+    step_id: u64 = 0,
     presentation_group_id: ?types.ToolPresentationGroupId = null,
+    skill_locations: ?*const skill_contract.Locations = null,
+
+    fn lifecycleId(self: *const ProvisionalToolStatuses, turn_id: u64, call_id: []const u8) types.ToolLifecycleId {
+        return .{ .turn_id = turn_id, .step_id = self.step_id, .call_id = call_id };
+    }
+
+    fn withStepId(self: *const ProvisionalToolStatuses, call: ToolCall) ToolCall {
+        if (call.step_order != null or self.step_id == 0) return call;
+        var scoped = call;
+        scoped.step_order = .{ .step_id = self.step_id, .ordinal = 0 };
+        return scoped;
+    }
 
     pub const StartPreflight = struct {
         action_label: []const u8,
@@ -260,17 +274,27 @@ pub const ProvisionalToolStatuses = struct {
                 break :streamed tool_args.parseToolArgsObject(scratch.allocator(), action orelse break :resource null) catch break :resource null;
             };
             const spec = hooks.tool_registry.lookup(tool_name) orelse break :resource null;
-            const shown = try tooling_presentation.shownAction(scratch.allocator(), hooks.tool_registry, spec, args, .{ .id = "", .name = tool_name, .arguments_json = json });
+            var call = ToolCall{ .id = "", .name = tool_name, .arguments_json = json };
+            // A plain name can refer to a tool or a skill. Use the same catalog
+            // as execution, without opening the file before the call starts.
+            if (hooks.pending_tool_headers) {
+                if (tool_args.optionalStringArg(args, "open")) |target| {
+                    if (try toolbox.skillNamed(scratch.allocator(), self.skill_locations, target) != null) call.toolbox_entry = .skill;
+                }
+            }
+            const shown = try tooling_presentation.shownAction(scratch.allocator(), hooks.tool_registry, spec, args, call);
             const presentation = shown.presentation;
             const raw_value = shown.value orelse break :resource null;
             const masked_value = try text_utils.maskSecrets(scratch.allocator(), raw_value);
             const bounded_value = text_utils.utf8PrefixByBytes(masked_value, provisional_target_max_bytes);
             if (bounded_value.len == 0) break :resource null;
             const encoded = text_utils.encodeTerminalSafe(scratch.allocator(), masked_value, provisional_target_max_bytes) catch break :resource null;
-            const shown_verb = if (hooks.pending_tool_headers)
-                pendingToolboxVerb(presentation)
+            const shown_verb = if (!hooks.pending_tool_headers)
+                presentation.action_label
+            else if (presentation.label_arg_kind == .open and toolbox.openKind(args, call.toolbox_entry, hooks.tool_registry) == .skill)
+                "Reading"
             else
-                presentation.action_label;
+                pendingToolboxVerb(presentation);
             const formatted = formatProvisionalProgressLabel(&buf, shown_verb, encoded.bytes) catch break :resource null;
             observed_label = bounded_value;
             observed_kind = presentation.activity_kind;
@@ -356,7 +380,11 @@ pub const ProvisionalToolStatuses = struct {
             (try text_utils.encodeTerminalSafe(scratch.allocator(), masked, max_target_bytes)).bytes
         else
             null;
-        const label = argument_label orelse try formatProvisionalProgressLabel(&buf, action_label, shown_label);
+        const resolved_action_label = if (hooks.pending_tool_headers and !is_toolbox)
+            tooling_presentation.pendingActionLabelForTarget(action_label, shown_label != null)
+        else
+            action_label;
+        const label = argument_label orelse try formatProvisionalProgressLabel(&buf, resolved_action_label, shown_label);
         const recorded = try self.recordTracked(
             alloc,
             tool_id,
@@ -381,9 +409,14 @@ pub const ProvisionalToolStatuses = struct {
         if (provisional_arguments != null) self.tracked.items[index].arguments_sent = true;
         const tracked = self.tracked.items[index];
         const provider_executed = !is_toolbox and streamStartMayHaveExecutedAtProvider(hooks.tool_registry, shown_tool_name);
+        const lifecycle_id: types.ToolLifecycleId = .{
+            .turn_id = turn_id,
+            .step_id = if (self.step_id != 0) self.step_id else if (tracked.step_order) |order| order.step_id else 0,
+            .call_id = tool_id,
+        };
         hooks.push_tool_lifecycle(hooks.ctx, .{
             .provisional = .{
-                .id = .{ .turn_id = turn_id, .call_id = tool_id },
+                .id = lifecycle_id,
                 .presentation_group_id = self.presentation_group_id,
                 .tool_name = shown_tool_name,
                 .activity_kind = observed_kind,
@@ -398,7 +431,7 @@ pub const ProvisionalToolStatuses = struct {
         };
         hooks.push_tool_lifecycle(hooks.ctx, .{
             .progress = .{
-                .id = .{ .turn_id = turn_id, .call_id = tool_id },
+                .id = lifecycle_id,
                 .text = label,
             },
         }) catch |err| {
@@ -410,11 +443,13 @@ pub const ProvisionalToolStatuses = struct {
         self.tracked.items[index].last_progress_label = owned_progress_label;
     }
 
-    /// Maps `shownAction`'s live toolbox verb to its pending verb, falling
-    /// back to `Pending use` for MCP action verbs until execution starts.
+    /// Maps `shownAction`'s live toolbox verb to its preparing verb, falling
+    /// back to `Preparing to use` for MCP action verbs until execution starts.
     fn pendingToolboxVerb(presentation: tool_dispatch.CallPresentation) []const u8 {
         const mapped = tooling_presentation.pendingToolboxActionLabel(presentation.action_label);
-        if (presentation.activity_kind == .mcp and std.mem.eql(u8, mapped, "Pending toolbox")) return "Pending use";
+        if (presentation.activity_kind == .mcp and std.mem.eql(u8, mapped, tooling_presentation.pending_toolbox_label)) {
+            return tooling_presentation.pending_mcp_label;
+        }
         return mapped;
     }
 
@@ -495,7 +530,7 @@ pub const ProvisionalToolStatuses = struct {
         );
         try hooks.push_tool_lifecycle(hooks.ctx, .{
             .terminal = .{
-                .id = .{ .turn_id = turn_id, .call_id = call_id },
+                .id = self.lifecycleId(turn_id, call_id),
                 .outcome = .{ .kind = .failed, .summary = summary },
             },
         });
@@ -528,7 +563,7 @@ pub const ProvisionalToolStatuses = struct {
                 hooks,
                 arena,
                 turn_id,
-                call,
+                self.withStepId(call),
                 true,
                 null,
                 "Failed",
@@ -748,7 +783,7 @@ pub const ProvisionalToolStatuses = struct {
             errdefer self.forgetTerminal(alloc, status.id);
             const summary = try trackedCancelledSummary(arena, hooks.tool_registry, status.*);
             try hooks.push_tool_lifecycle(hooks.ctx, .{ .terminal = .{
-                .id = .{ .turn_id = turn_id, .call_id = status.id },
+                .id = self.lifecycleId(turn_id, status.id),
                 .outcome = .{ .kind = .cancelled, .summary = summary },
             } });
             self.forget(alloc, status.id);
@@ -819,7 +854,7 @@ pub const ProvisionalToolStatuses = struct {
             );
             const summary = try arena.print(summary_format, .{encoded.bytes});
             try hooks.push_tool_lifecycle(hooks.ctx, .{ .terminal = .{
-                .id = .{ .turn_id = turn_id, .call_id = status.id },
+                .id = self.lifecycleId(turn_id, status.id),
                 .outcome = .{ .kind = .failed, .summary = summary },
             } });
             self.forget(alloc, status.id);
@@ -930,12 +965,13 @@ pub const ProvisionalToolStatuses = struct {
         call: ToolCall,
         authoritative_started: bool,
     ) ?TerminalTarget {
-        const visible_id = self.visibleId(call);
+        const scoped_call = self.withStepId(call);
+        const visible_id = self.visibleId(scoped_call);
         if (authoritative_started) {
-            return .{ .call = call, .tracked_id = visible_id };
+            return .{ .call = scoped_call, .tracked_id = visible_id };
         }
         const provisional_id = visible_id orelse return null;
-        var visible_call = call;
+        var visible_call = scoped_call;
         visible_call.id = provisional_id;
         return .{ .call = visible_call, .tracked_id = provisional_id };
     }
@@ -950,18 +986,19 @@ pub const ProvisionalToolStatuses = struct {
         display_target: ?[]const u8,
         advertised_dynamic_tool_names: []const []const u8,
     ) !?TerminalTarget {
-        if (self.terminalTarget(call, authoritative_started)) |target| return target;
+        const scoped_call = self.withStepId(call);
+        if (self.terminalTarget(scoped_call, authoritative_started)) |target| return target;
         const started = try startToolVisibleLifecycle(
             hooks,
             arena,
             turn_id,
             self.presentation_group_id,
-            call,
+            scoped_call,
             display_target,
             advertised_dynamic_tool_names,
         );
         if (!started) return null;
-        return .{ .call = call, .tracked_id = null };
+        return .{ .call = scoped_call, .tracked_id = null };
     }
 
     fn forget(self: *ProvisionalToolStatuses, alloc: Allocator, id: []const u8) void {
@@ -1166,11 +1203,7 @@ fn toolboxBuiltinRunRow(
         };
     }
     // A toolbox run executes locally through toolbox (never at the provider),
-    // so pending TUI mode always keeps a local Pending verb until execution starts.
-    const action_label = if (pending_tool_headers)
-        tooling_presentation.pendingActionLabel(spec.name, spec.activity_kind, false, spec.action_label)
-    else
-        metadata.action_label;
+    // so pending TUI mode always keeps a local preparing verb until execution starts.
     var activity_kind = metadata.activity_kind;
     const hides_target = spec.executor_kind == .ask_user_question or std.mem.eql(u8, spec.name, "monitor");
     const is_shell = spec.executor_kind == .terminal or spec.executor_kind == .run_command;
@@ -1190,6 +1223,13 @@ fn toolboxBuiltinRunRow(
         if (spec.label_arg_kind == .url) break :blk value;
         break :blk try text_utils.maskSecrets(scratch, value);
     } else null;
+    const action_label = if (pending_tool_headers)
+        tooling_presentation.pendingActionLabelForTarget(
+            tooling_presentation.pendingActionLabel(spec.name, activity_kind, false, spec.action_label),
+            masked_value != null,
+        )
+    else
+        metadata.action_label;
     const masked = masked_value orelse return .{
         .tool_name = shown.name,
         .activity_kind = activity_kind,
@@ -1450,6 +1490,14 @@ pub fn commandPlacementFromAuthority(
     };
 }
 
+fn callLifecycleId(turn_id: u64, call: ToolCall) types.ToolLifecycleId {
+    return .{
+        .turn_id = turn_id,
+        .step_id = if (call.step_order) |order| order.step_id else 0,
+        .call_id = call.id,
+    };
+}
+
 pub noinline fn startToolVisibleLifecycle(
     hooks: *const AgentRuntimeDeps,
     arena: Allocator,
@@ -1479,8 +1527,9 @@ pub noinline fn startToolVisibleLifecycle(
         try cancelledLabel(call),
         advertised_dynamic_tool_names,
     );
+    const lifecycle_id = callLifecycleId(turn_id, call);
     try hooks.push_tool_lifecycle(hooks.ctx, .{ .authoritative_started = .{
-        .id = .{ .turn_id = turn_id, .call_id = call.id },
+        .id = lifecycle_id,
         .presentation_group_id = presentation_group_id,
         .reconciles_provisional_call_id = call.provisional_id,
         .tool_name = call.name,
@@ -1498,7 +1547,7 @@ pub noinline fn startToolVisibleLifecycle(
     } });
     if (activity_line) |line| {
         try hooks.push_tool_lifecycle(hooks.ctx, .{ .progress = .{
-            .id = .{ .turn_id = turn_id, .call_id = call.id },
+            .id = lifecycle_id,
             .text = line,
         } });
     }
@@ -1546,7 +1595,7 @@ fn finishDeferredToolStatus(
         advertised_dynamic_tool_names,
     );
     try hooks.push_tool_lifecycle(hooks.ctx, .{ .terminal = .{
-        .id = .{ .turn_id = turn_id, .call_id = call.id },
+        .id = callLifecycleId(turn_id, call),
         .outcome = .{
             .kind = .deferred,
             .summary = line,
@@ -1587,7 +1636,7 @@ fn finishDeniedToolStatusInternal(
     } else null;
     try hooks.push_tool_lifecycle(hooks.ctx, .{
         .terminal = .{
-            .id = .{ .turn_id = turn_id, .call_id = call.id },
+            .id = callLifecycleId(turn_id, call),
             .outcome = .{
                 .kind = if (std.mem.eql(u8, label, "Cancelled"))
                     .cancelled
@@ -1638,7 +1687,7 @@ pub fn finishCancelledToolStatus(
         break :blk memory;
     } else null;
     try hooks.push_tool_lifecycle(hooks.ctx, .{ .terminal = .{
-        .id = .{ .turn_id = turn_id, .call_id = call.id },
+        .id = callLifecycleId(turn_id, call),
         .outcome = .{
             .kind = .cancelled,
             .summary = line,
@@ -1729,7 +1778,7 @@ pub fn publishSubagentCompletionPreview(
     else
         base_line;
     try hooks.push_tool_lifecycle(hooks.ctx, .{ .progress = .{
-        .id = .{ .turn_id = turn_id, .call_id = call.id },
+        .id = callLifecycleId(turn_id, call),
         .text = line,
     } });
     return true;
@@ -1867,7 +1916,7 @@ pub fn finishExecutedToolStatus(
         null;
     try hooks.push_tool_lifecycle(hooks.ctx, .{
         .terminal = .{
-            .id = .{ .turn_id = turn_id, .call_id = call.id },
+            .id = callLifecycleId(turn_id, call),
             .outcome = .{
                 .kind = if (outcome_decision) |decision|
                     decision.outcome
@@ -2657,7 +2706,7 @@ pub fn finishCommittedFileStatus(
     );
     try hooks.push_tool_lifecycle(hooks.ctx, .{
         .terminal = .{
-            .id = .{ .turn_id = turn_id, .call_id = call.id },
+            .id = callLifecycleId(turn_id, call),
             .outcome = .{
                 .kind = .completed,
                 .summary = line,
@@ -2911,12 +2960,12 @@ test "provisional lifecycle preflight distinguishes unknown and registered tools
     try std.testing.expect(ProvisionalToolStatuses.preflight(test_tool_registry, "unknown_tool", false) == null);
 
     const expected = [_]struct { name: []const u8, label: []const u8, non_tui_emit: bool }{
-        .{ .name = "ask_user_question", .label = "Pending question", .non_tui_emit = false },
-        .{ .name = "write_file", .label = "Pending write", .non_tui_emit = false },
-        .{ .name = "edit_file", .label = "Pending edit", .non_tui_emit = false },
-        .{ .name = "shell", .label = "Pending command", .non_tui_emit = false },
-        .{ .name = "run_command", .label = "Pending command", .non_tui_emit = false },
-        .{ .name = "read_file", .label = "Pending read", .non_tui_emit = true },
+        .{ .name = "ask_user_question", .label = "Writing a question", .non_tui_emit = false },
+        .{ .name = "write_file", .label = "Writing a file", .non_tui_emit = false },
+        .{ .name = "edit_file", .label = "Writing an edit", .non_tui_emit = false },
+        .{ .name = "shell", .label = "Writing a command", .non_tui_emit = false },
+        .{ .name = "run_command", .label = "Writing a command", .non_tui_emit = false },
+        .{ .name = "read_file", .label = "Preparing to read", .non_tui_emit = true },
     };
     for (expected) |case| {
         const tui = ProvisionalToolStatuses.preflight(test_tool_registry, case.name, true) orelse return error.TestExpectedEqual;
@@ -2997,7 +3046,7 @@ test "tool lifecycle uses activity metadata from the supplied registry" {
 
     const preflight = ProvisionalToolStatuses.preflight(hooks.tool_registry, "custom_activity", true) orelse return error.TestExpectedEqual;
     try std.testing.expect(preflight.emit_provisional);
-    try std.testing.expectEqualStrings("Pending open", preflight.action_label);
+    try std.testing.expectEqualStrings("Preparing to open", preflight.action_label);
     try std.testing.expectEqual(types.ToolActivityKind.open, preflight.activity_kind);
 
     try std.testing.expect(try startToolVisibleLifecycle(
@@ -3146,7 +3195,7 @@ test "provisional lifecycle formats labeled and unlabeled eligible tools" {
     }
     switch (capture.events.items[1]) {
         .progress => |event| try std.testing.expectEqualStrings(
-            "● Pending read\x1b[0m " ++ shared_theme.fx_dark.tool_stdout_style ++ "src/main.zig\x1b[0m",
+            "● Preparing to read\x1b[0m " ++ shared_theme.fx_dark.tool_stdout_style ++ "src/main.zig\x1b[0m",
             event.text,
         ),
         else => return error.TestExpectedEqual,
@@ -3156,7 +3205,7 @@ test "provisional lifecycle formats labeled and unlabeled eligible tools" {
         else => return error.TestExpectedEqual,
     }
     switch (capture.events.items[3]) {
-        .progress => |event| try std.testing.expectEqualStrings("● Pending match\x1b[0m", event.text),
+        .progress => |event| try std.testing.expectEqualStrings("● Preparing to match\x1b[0m", event.text),
         else => return error.TestExpectedEqual,
     }
 }
@@ -3193,10 +3242,10 @@ test "a toolbox call's arguments that cannot be whole yet are not parsed on each
     try std.testing.expect(try ProvisionalToolStatuses.toolboxArgumentsNameAction(std.testing.allocator, "{\"search\":\"review\"}"));
 }
 
-test "provisional toolbox labels read as pending toolbox and refine to what the call opens, runs, or searches" {
+test "provisional toolbox labels read as preparing a tool call and refine to what the call opens, runs, or searches" {
     // The stream's hint is the first string in the arguments, which may name
     // what a run runs or what a search looks for, so it never labels the row.
-    // The row starts as Pending toolbox immediately and refines in place as
+    // The row starts as Preparing a tool call immediately and refines in place as
     // the action and target stream in.
     const Case = struct {
         arguments_json: ?[]const u8,
@@ -3206,36 +3255,36 @@ test "provisional toolbox labels read as pending toolbox and refine to what the 
         tool_name: []const u8 = toolbox.tool_name,
     };
     const cases = [_]Case{
-        .{ .arguments_json = null, .label = "Pending toolbox" },
-        .{ .arguments_json = "{\"run\":\"glob", .label = "Pending toolbox" },
-        .{ .arguments_json = "{}", .label = "Pending toolbox" },
-        // A run of a built-in tool shows that tool's pending header as soon as
+        .{ .arguments_json = null, .label = "Preparing a tool call" },
+        .{ .arguments_json = "{\"run\":\"glob", .label = "Preparing a tool call" },
+        .{ .arguments_json = "{}", .label = "Preparing a tool call" },
+        // A run of a built-in tool shows that tool's preparing header as soon as
         // its name arrives, then adds its target once that arrives.
-        .{ .arguments_json = "{\"run\":\"glob_files\",\"argu", .label = "Pending match", .tool_name = "glob_files" },
-        .{ .arguments_json = "{\"run\":\"read_file\",\"arguments\":{\"path\":\"no", .label = "Pending read", .tool_name = "read_file" },
-        .{ .arguments_json = "{\"run\":\"read_file\",\"arguments\":{\"path\":\"a\\\"b\"", .label = "Pending read", .tool_name = "read_file" },
-        .{ .arguments_json = "{\"run\":\"read_file\",\"arguments\":{\"path\":\"notes.txt\",\"off", .label = "Pending read", .value = "notes.txt", .tool_name = "read_file" },
-        .{ .arguments_json = "{\"run\":\"read_file\",\"arguments\":{}}", .label = "Pending read", .tool_name = "read_file" },
-        .{ .arguments_json = "{\"run\":\"mcp_fixture_echo\",\"arguments\":{\"te", .label = "Pending use", .value = "Fixture to echo" },
+        .{ .arguments_json = "{\"run\":\"glob_files\",\"argu", .label = "Preparing to match", .tool_name = "glob_files" },
+        .{ .arguments_json = "{\"run\":\"read_file\",\"arguments\":{\"path\":\"no", .label = "Preparing to read", .tool_name = "read_file" },
+        .{ .arguments_json = "{\"run\":\"read_file\",\"arguments\":{\"path\":\"a\\\"b\"", .label = "Preparing to read", .tool_name = "read_file" },
+        .{ .arguments_json = "{\"run\":\"read_file\",\"arguments\":{\"path\":\"notes.txt\",\"off", .label = "Preparing to read", .value = "notes.txt", .tool_name = "read_file" },
+        .{ .arguments_json = "{\"run\":\"read_file\",\"arguments\":{}}", .label = "Preparing to read", .tool_name = "read_file" },
+        .{ .arguments_json = "{\"run\":\"mcp_fixture_echo\",\"arguments\":{\"te", .label = "Preparing to use", .value = "Fixture to echo" },
         // A name fx doesn't hold keeps toolbox's own row, which names it.
-        .{ .arguments_json = "{\"run\":\"no_such_tool\",\"argu", .label = "Pending run", .value = "no_such_tool" },
-        // A server may follow a search's words, so a search stays Pending
-        // toolbox until its whole call is in.
-        .{ .arguments_json = "{\"search\":\"list files\"", .label = "Pending toolbox" },
-        .{ .arguments_json = "{\"server\":\"fixture\",\"search\":\"echo\"", .label = "Pending toolbox" },
-        .{ .arguments_json = "{\"search\":\"\",\"server\":\"fixture\"}", .label = "Pending list", .value = "Fixture tools" },
-        .{ .arguments_json = "{\"open\":\"fixture\",\"res", .label = "Pending open", .value = "fixture" },
+        .{ .arguments_json = "{\"run\":\"no_such_tool\",\"argu", .label = "Preparing to run", .value = "no_such_tool" },
+        // A server may follow a search's words, so a search stays Preparing a tool call
+        // until its whole call is in.
+        .{ .arguments_json = "{\"search\":\"list files\"", .label = "Preparing a tool call" },
+        .{ .arguments_json = "{\"server\":\"fixture\",\"search\":\"echo\"", .label = "Preparing a tool call" },
+        .{ .arguments_json = "{\"search\":\"\",\"server\":\"fixture\"}", .label = "Preparing to list", .value = "Fixture tools" },
+        .{ .arguments_json = "{\"open\":\"fixture\",\"res", .label = "Preparing to open", .value = "fixture" },
         // A streamed skill location reads as the skill's name, never the
         // opaque location.
-        .{ .arguments_json = "{\"open\":\"skill:0123456789abcdef:6/ste-english\",\"res", .label = "Pending open", .value = "skill ste-english" },
-        .{ .arguments_json = "{\"run\":\"glob_files\",\"arguments\":{\"pattern\":\"*.md\"}}", .label = "Pending match", .value = "*.md", .tool_name = "glob_files" },
-        .{ .arguments_json = "{\"run\":\"read_file\",\"arguments\":\"{\\\"path\\\":\\\"notes.txt\\\"}\"}", .label = "Pending read", .value = "notes.txt", .tool_name = "read_file" },
-        .{ .arguments_json = "{\"run\":\"mcp_fixture_echo\",\"arguments\":{}}", .label = "Pending use", .value = "Fixture to echo" },
-        .{ .arguments_json = "{\"search\":\"list files\"}", .label = "Pending search", .value = "skills and tools for list files" },
-        .{ .arguments_json = "{\"search\":\"echo\",\"server\":\"fixture\"}", .label = "Pending search", .value = "fixture's tools for echo" },
-        .{ .arguments_json = "{\"open\":\"fixture\"}", .label = "Pending open", .value = "fixture" },
+        .{ .arguments_json = "{\"open\":\"skill:0123456789abcdef:6/ste-english\",\"res", .label = "Reading", .value = "skill ste-english" },
+        .{ .arguments_json = "{\"run\":\"glob_files\",\"arguments\":{\"pattern\":\"*.md\"}}", .label = "Preparing to match", .value = "*.md", .tool_name = "glob_files" },
+        .{ .arguments_json = "{\"run\":\"read_file\",\"arguments\":\"{\\\"path\\\":\\\"notes.txt\\\"}\"}", .label = "Preparing to read", .value = "notes.txt", .tool_name = "read_file" },
+        .{ .arguments_json = "{\"run\":\"mcp_fixture_echo\",\"arguments\":{}}", .label = "Preparing to use", .value = "Fixture to echo" },
+        .{ .arguments_json = "{\"search\":\"list files\"}", .label = "Preparing to search", .value = "skills and tools for list files" },
+        .{ .arguments_json = "{\"search\":\"echo\",\"server\":\"fixture\"}", .label = "Preparing to search", .value = "fixture's tools for echo" },
+        .{ .arguments_json = "{\"open\":\"fixture\"}", .label = "Preparing to open", .value = "fixture" },
         // A skill's file reads as that file.
-        .{ .arguments_json = "{\"open\":\"skill:opaque/location\",\"resource\":\"references/types.md\"}", .label = "Pending skill resource", .value = "references/types.md" },
+        .{ .arguments_json = "{\"open\":\"skill:opaque/location\",\"resource\":\"references/types.md\"}", .label = "Preparing to read skill resource", .value = "references/types.md" },
     };
     const alloc = std.testing.allocator;
     for (cases) |case| {
@@ -3257,7 +3306,7 @@ test "provisional toolbox labels read as pending toolbox and refine to what the 
             try std.testing.expect(statuses.tracked.items[0].label_value == null);
         }
         // A run of an MCP tool that a cancel stops says so in its words.
-        if (std.mem.eql(u8, case.label, "Pending use")) {
+        if (std.mem.eql(u8, case.label, "Preparing to use")) {
             try std.testing.expectEqualStrings("Cancelled using Fixture to echo", capture.events.items[0].provisional.cancelled_summary.?);
         }
     }
@@ -3269,9 +3318,9 @@ test "a streaming toolbox run or open of a unicode server's tool never shows its
     // "mcp___n___echo" does, and no host has named it yet.
     const alloc = std.testing.allocator;
     const cases = [_]struct { arguments_json: []const u8, label: []const u8 }{
-        .{ .arguments_json = "{\"run\":\"mcp___n___echo\",\"arguments\":{\"te", .label = "Pending use" },
-        .{ .arguments_json = "{\"run\":\"mcp___n___echo\",\"arguments\":{}}", .label = "Pending use" },
-        .{ .arguments_json = "{\"open\":\"mcp___n___echo\"}", .label = "Pending open" },
+        .{ .arguments_json = "{\"run\":\"mcp___n___echo\",\"arguments\":{\"te", .label = "Preparing to use" },
+        .{ .arguments_json = "{\"run\":\"mcp___n___echo\",\"arguments\":{}}", .label = "Preparing to use" },
+        .{ .arguments_json = "{\"open\":\"mcp___n___echo\"}", .label = "Preparing to open" },
     };
     for (cases) |case| {
         errdefer std.debug.print("arguments: {s}\n", .{case.arguments_json});
@@ -3297,10 +3346,10 @@ test "a streaming toolbox run of a built-in tool shows a pending row and settles
         expected_label: []const u8,
         expected_value: ?[]const u8,
     }{
-        .{ .arguments_json = "{\"run\":\"write_file\",\"argu", .tool = "write_file", .expected_label = "Pending write", .expected_value = null },
-        .{ .arguments_json = "{\"run\":\"edit_file\",\"arguments\":{\"path\":\"a.txt\"}}", .tool = "edit_file", .expected_label = "Pending edit", .expected_value = "a.txt" },
-        .{ .arguments_json = "{\"run\":\"ask_user_question\",\"argu", .tool = "ask_user_question", .expected_label = "Pending question", .expected_value = null },
-        .{ .arguments_json = "{\"run\":\"shell\",\"arguments\":{\"action\":\"run\",\"command\":\"ls\"}}", .tool = "shell", .expected_label = "Pending command", .expected_value = null },
+        .{ .arguments_json = "{\"run\":\"write_file\",\"argu", .tool = "write_file", .expected_label = "Writing a file", .expected_value = null },
+        .{ .arguments_json = "{\"run\":\"edit_file\",\"arguments\":{\"path\":\"a.txt\"}}", .tool = "edit_file", .expected_label = "Writing an edit for", .expected_value = "a.txt" },
+        .{ .arguments_json = "{\"run\":\"ask_user_question\",\"argu", .tool = "ask_user_question", .expected_label = "Writing a question", .expected_value = null },
+        .{ .arguments_json = "{\"run\":\"shell\",\"arguments\":{\"action\":\"run\",\"command\":\"ls\"}}", .tool = "shell", .expected_label = "Writing a command", .expected_value = null },
     };
     for (cases) |case| {
         var capture = ProvisionalStatusTestCapture{ .alloc = alloc };
@@ -3452,9 +3501,9 @@ test "a streaming toolbox run's row shows immediately and refines to its tool an
     var pending_buf: [512]u8 = undefined;
     var tool_buf: [512]u8 = undefined;
     var named_buf: [512]u8 = undefined;
-    const pending_toolbox = try formatProvisionalProgressLabel(&pending_buf, "Pending toolbox", null);
-    const pending_match = try formatProvisionalProgressLabel(&tool_buf, "Pending match", null);
-    const named = try formatProvisionalProgressLabel(&named_buf, "Pending match", "*.md");
+    const pending_toolbox = try formatProvisionalProgressLabel(&pending_buf, "Preparing a tool call", null);
+    const pending_match = try formatProvisionalProgressLabel(&tool_buf, "Preparing to match", null);
+    const named = try formatProvisionalProgressLabel(&named_buf, "Preparing to match", "*.md");
 
     // The call shows a pending toolbox row immediately before arguments arrive.
     try statuses.publish(&hooks, alloc, 7, "toolbox_1", toolbox.tool_name, kind, action, null, null);
@@ -3503,10 +3552,10 @@ test "a toolbox run streamed byte by byte transitions through pending milestones
     const alloc = std.testing.allocator;
     const tools = [_]tool_dispatch.Tool{ test_builtin_tools.toolbox, test_builtin_tools.web_fetch, test_builtin_tools.web_search, test_builtin_tools.read_file };
     const registry: tool_dispatch.Registry = .{ .tools = &tools };
-    const cases = [_]struct { call: []const u8, tool: []const u8, label: []const u8, value: []const u8 }{
-        .{ .call = "{\"run\":\"web_fetch\",\"arguments\":{\"url\":\"http://127.0.0.1/page\"}}", .tool = "web_fetch", .label = "Pending fetch", .value = "http://127.0.0.1/page" },
-        .{ .call = "{\"run\":\"web_search\",\"arguments\":{\"query\":\"zig release notes\"}}", .tool = "web_search", .label = "Pending web search", .value = "zig release notes" },
-        .{ .call = "{\"arguments\":{\"path\":\"notes.txt\"},\"run\":\"read_file\"}", .tool = "read_file", .label = "Pending read", .value = "notes.txt" },
+    const cases = [_]struct { call: []const u8, tool: []const u8, bare_label: []const u8, target_label: []const u8, value: []const u8 }{
+        .{ .call = "{\"run\":\"web_fetch\",\"arguments\":{\"url\":\"http://127.0.0.1/page\"}}", .tool = "web_fetch", .bare_label = "Preparing to fetch", .target_label = "Preparing to fetch", .value = "http://127.0.0.1/page" },
+        .{ .call = "{\"run\":\"web_search\",\"arguments\":{\"query\":\"zig release notes\"}}", .tool = "web_search", .bare_label = "Preparing a web search", .target_label = "Preparing a web search for", .value = "zig release notes" },
+        .{ .call = "{\"arguments\":{\"path\":\"notes.txt\"},\"run\":\"read_file\"}", .tool = "read_file", .bare_label = "Preparing to read", .target_label = "Preparing to read", .value = "notes.txt" },
     };
     for (cases) |case| {
         errdefer std.debug.print("call: {s}\n", .{case.call});
@@ -3520,9 +3569,9 @@ test "a toolbox run streamed byte by byte transitions through pending milestones
         var pending_buf: [512]u8 = undefined;
         var tool_buf: [512]u8 = undefined;
         var named_buf: [512]u8 = undefined;
-        const pending_toolbox = try formatProvisionalProgressLabel(&pending_buf, "Pending toolbox", null);
-        const pending_tool = try formatProvisionalProgressLabel(&tool_buf, case.label, null);
-        const named = try formatProvisionalProgressLabel(&named_buf, case.label, case.value);
+        const pending_toolbox = try formatProvisionalProgressLabel(&pending_buf, "Preparing a tool call", null);
+        const pending_tool = try formatProvisionalProgressLabel(&tool_buf, case.bare_label, null);
+        const named = try formatProvisionalProgressLabel(&named_buf, case.target_label, case.value);
         // Every prefix emits only valid pending milestones, never duplicates.
         for (1..case.call.len + 1) |end| {
             try statuses.observeArguments(&hooks, alloc, 7, "toolbox_1", case.call[0..end]);
@@ -3559,11 +3608,11 @@ test "a streaming subagent call's row names its subagent once the name arrives, 
     const kind = activityKind(hooks.tool_registry, "subagent");
     const action = eligibleActionLabel("subagent");
     var named_buf: [512]u8 = undefined;
-    const named = try formatProvisionalProgressLabel(&named_buf, action, "reviewer");
+    const named = try formatProvisionalProgressLabel(&named_buf, "Preparing a request for", "reviewer");
 
     try statuses.publish(&hooks, alloc, 7, "sub_1", "subagent", kind, action, null, null);
     try std.testing.expectEqual(@as(usize, 2), capture.events.items.len);
-    try std.testing.expectEqualStrings("● Pending subagent\x1b[0m", capture.events.items[1].progress.text);
+    try std.testing.expectEqualStrings("● Preparing a subagent request\x1b[0m", capture.events.items[1].progress.text);
     // Part of the name is not yet a name.
     try statuses.observeArguments(&hooks, alloc, 7, "sub_1", "{\"request\":{\"action\":\"message\",\"agent\":\"revi");
     try std.testing.expectEqual(@as(usize, 2), capture.events.items.len);
@@ -3582,7 +3631,7 @@ test "a streaming subagent call's row names its subagent once the name arrives, 
     // hint would name; the row names its subagent instead.
     try statuses.publish(&hooks, alloc, 7, "sub_2", "subagent", kind, action, "message", "{\"action\":\"message\",\"agent\":\"tester\",\"message\":\"Run it\"}");
     var tester_buf: [512]u8 = undefined;
-    try std.testing.expectEqualStrings(try formatProvisionalProgressLabel(&tester_buf, action, "tester"), capture.events.items[7].progress.text);
+    try std.testing.expectEqualStrings(try formatProvisionalProgressLabel(&tester_buf, "Preparing a request for", "tester"), capture.events.items[7].progress.text);
 
     // Other tools and unknown calls are left alone.
     try statuses.publish(&hooks, alloc, 7, "read_1", "read_file", activityKind(hooks.tool_registry, "read_file"), eligibleActionLabel("read_file"), null, null);
@@ -3605,7 +3654,7 @@ test "provisional toolbox labels decode escaped UTF-8 and encode terminal contro
         try statuses.publish(&hooks, alloc, 7, "toolbox_1", toolbox.tool_name, .read, eligibleActionLabel(toolbox.tool_name), "skill:opaque/location", json);
     }
     try std.testing.expectEqualStrings(
-        "● Pending skill resource\x1b[0m " ++ shared_theme.fx_dark.tool_stdout_style ++ "r/é中\"\\x1b[31m\\x0a\\x0d\\x09\\x00\\u{0080}.md\x1b[0m",
+        "● Preparing to read skill resource\x1b[0m " ++ shared_theme.fx_dark.tool_stdout_style ++ "r/é中\"\\x1b[31m\\x0a\\x0d\\x09\\x00\\u{0080}.md\x1b[0m",
         capture.events.items[1].progress.text,
     );
     try std.testing.expectEqualStrings("r/é中\"\x1b[31m\n\r\t\x00\u{0080}.md", statuses.tracked.items[0].label_value.?);
@@ -3631,7 +3680,7 @@ test "provisional toolbox labels bound long encoded resources without hiding the
         const expected_target = try text_utils.encodeTerminalSafe(alloc, resource, provisional_target_max_bytes);
         defer alloc.free(expected_target.bytes);
         var expected_buf: [512]u8 = undefined;
-        const expected_line = try formatProvisionalProgressLabel(&expected_buf, "Pending skill resource", expected_target.bytes);
+        const expected_line = try formatProvisionalProgressLabel(&expected_buf, "Preparing to read skill resource", expected_target.bytes);
         try std.testing.expectEqualStrings(expected_line, text);
         try std.testing.expect(statuses.has("toolbox_1"));
         const tracked_value = statuses.trackedLabel("toolbox_1") orelse return error.TestExpectedEqual;
@@ -3649,7 +3698,7 @@ test "provisional non-skill labels use hints only when arguments JSON is absent 
         var statuses = ProvisionalToolStatuses{};
         defer statuses.deinit(alloc);
         try statuses.publish(&hooks, alloc, 7, "read_1", "read_file", .read, eligibleActionLabel("read_file"), "original.txt", null);
-        try std.testing.expectEqualStrings("● Pending read\x1b[0m " ++ shared_theme.fx_dark.tool_stdout_style ++ "original.txt\x1b[0m", capture.events.items[1].progress.text);
+        try std.testing.expectEqualStrings("● Preparing to read\x1b[0m " ++ shared_theme.fx_dark.tool_stdout_style ++ "original.txt\x1b[0m", capture.events.items[1].progress.text);
         try std.testing.expectEqualStrings("original.txt", statuses.tracked.items[0].label_value.?);
     }
     {
@@ -3659,7 +3708,7 @@ test "provisional non-skill labels use hints only when arguments JSON is absent 
         var statuses = ProvisionalToolStatuses{};
         defer statuses.deinit(alloc);
         try statuses.publish(&hooks, alloc, 7, "read_2", "read_file", .read, eligibleActionLabel("read_file"), "original.txt", "not JSON");
-        try std.testing.expectEqualStrings("● Pending read\x1b[0m", capture.events.items[1].progress.text);
+        try std.testing.expectEqualStrings("● Preparing to read\x1b[0m", capture.events.items[1].progress.text);
         try std.testing.expect(statuses.tracked.items[0].label_value == null);
     }
     {
@@ -3669,7 +3718,7 @@ test "provisional non-skill labels use hints only when arguments JSON is absent 
         var statuses = ProvisionalToolStatuses{};
         defer statuses.deinit(alloc);
         try statuses.publish(&hooks, alloc, 7, "read_3", "read_file", .read, eligibleActionLabel("read_file"), "original.txt", "{\"path\":\"different.txt\",\"resource\":\"references/types.md\"}");
-        try std.testing.expectEqualStrings("● Pending read\x1b[0m " ++ shared_theme.fx_dark.tool_stdout_style ++ "different.txt\x1b[0m", capture.events.items[1].progress.text);
+        try std.testing.expectEqualStrings("● Preparing to read\x1b[0m " ++ shared_theme.fx_dark.tool_stdout_style ++ "different.txt\x1b[0m", capture.events.items[1].progress.text);
         try std.testing.expectEqualStrings("different.txt", statuses.tracked.items[0].label_value.?);
     }
 }
@@ -3847,7 +3896,7 @@ test "provisional lifecycle keeps a tracked id when progress publication fails" 
     try statuses.publish(&hooks, alloc, 1, "read_1", "read_file", kind, label, null, null);
     try std.testing.expectEqual(@as(usize, 3), capture.events.items.len);
     try std.testing.expect(capture.events.items[1] == .provisional);
-    try std.testing.expectEqualStrings("● Pending read\x1b[0m", capture.events.items[2].progress.text);
+    try std.testing.expectEqualStrings("● Preparing to read\x1b[0m", capture.events.items[2].progress.text);
 
     // A subsequent identical update after success is deduplicated.
     try statuses.publish(&hooks, alloc, 1, "read_1", "read_file", kind, label, null, null);
@@ -4084,6 +4133,128 @@ test "malformed final settlement retains diagnostics and consumes identity once"
         };
         try std.testing.expectEqual(@as(usize, 1), terminal_count);
     }
+}
+
+test "ProvisionalToolStatuses scopes repeated call lifecycle ids by step_id" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var capture = ProvisionalStatusTestCapture{ .alloc = alloc };
+    defer capture.deinit();
+    const hooks = capture.hooks();
+
+    var step1 = ProvisionalToolStatuses{ .step_id = 11 };
+    defer step1.deinit(alloc);
+    try step1.publish(&hooks, alloc, 1, "same", "read_file", .read, "Reading", "p0", null);
+    const call1 = ToolCall{
+        .id = "same",
+        .name = "read_file",
+        .arguments_json = "{\"path\":\"p0\"}",
+        .step_order = .{ .step_id = 11, .ordinal = 0 },
+    };
+    try std.testing.expect(try startToolVisibleLifecycle(&hooks, arena, 1, null, call1, null, &.{}));
+    try std.testing.expect(try step1.finishExecutedCall(&hooks, alloc, arena, 1, call1, true, null, .{ .status = .success, .model_output = "ok" }, "ok", .{}, null, &.{}));
+
+    var step2 = ProvisionalToolStatuses{ .step_id = 12 };
+    defer step2.deinit(alloc);
+    try step2.publish(&hooks, alloc, 1, "fx_stream_1", "read_file", .read, "Reading", "p0", null);
+    const call2 = ToolCall{
+        .id = "same",
+        .provisional_id = "fx_stream_1",
+        .name = "read_file",
+        .arguments_json = "{\"path\":\"p0\"}",
+        .step_order = .{ .step_id = 12, .ordinal = 0 },
+    };
+    try std.testing.expect(try startToolVisibleLifecycle(&hooks, arena, 1, null, call2, null, &.{}));
+    try std.testing.expect(try step2.finishExecutedCall(&hooks, alloc, arena, 1, call2, true, null, .{ .status = .success, .model_output = "ok" }, "ok", .{}, null, &.{}));
+
+    var saw_step1_auth = false;
+    var saw_step2_prov = false;
+    var saw_step2_auth = false;
+    var saw_step2_term = false;
+    for (capture.events.items) |event| switch (event) {
+        .provisional => |started| if (started.id.step_id == 12 and std.mem.eql(u8, started.id.call_id, "fx_stream_1")) {
+            saw_step2_prov = true;
+        },
+        .authoritative_started => |started| {
+            if (started.id.step_id == 11 and std.mem.eql(u8, started.id.call_id, "same")) saw_step1_auth = true;
+            if (started.id.step_id == 12 and std.mem.eql(u8, started.id.call_id, "same") and
+                started.reconciles_provisional_call_id != null and
+                std.mem.eql(u8, started.reconciles_provisional_call_id.?, "fx_stream_1")) saw_step2_auth = true;
+        },
+        .terminal => |terminal| if (terminal.id.step_id == 12 and std.mem.eql(u8, terminal.id.call_id, "same")) {
+            saw_step2_term = true;
+        },
+        else => {},
+    };
+    try std.testing.expect(saw_step1_auth);
+    try std.testing.expect(saw_step2_prov);
+    try std.testing.expect(saw_step2_auth);
+    try std.testing.expect(saw_step2_term);
+}
+
+test "finishCommittedFileStatus scopes lifecycle ids by step_order across repeated steps" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var capture = ProvisionalStatusTestCapture{ .alloc = alloc };
+    defer capture.deinit();
+    const hooks = capture.hooks();
+
+    const step1_call = ToolCall{
+        .id = "same",
+        .name = "write_file",
+        .arguments_json = "{\"path\":\"hello.txt\",\"content\":\"v1\\n\"}",
+        .step_order = .{ .step_id = 21, .ordinal = 0 },
+    };
+    const step2_call = ToolCall{
+        .id = "same",
+        .provisional_id = "fx_stream_1",
+        .name = "write_file",
+        .arguments_json = "{\"path\":\"hello.txt\",\"content\":\"v2\\n\"}",
+        .step_order = .{ .step_id = 22, .ordinal = 0 },
+    };
+    try std.testing.expect(try startToolVisibleLifecycle(&hooks, arena, 1, null, step1_call, null, &.{}));
+    try finishCommittedFileStatus(&hooks, arena, 1, step1_call, true, null, .{
+        .path = "hello.txt",
+        .lines = &.{},
+        .additions = 1,
+        .deletions = 0,
+        .truncated = false,
+    }, "/Users/example/hello.txt", &.{});
+    try std.testing.expect(try startToolVisibleLifecycle(&hooks, arena, 1, null, step2_call, null, &.{}));
+    try finishCommittedFileStatus(&hooks, arena, 1, step2_call, true, null, .{
+        .path = "hello.txt",
+        .lines = &.{},
+        .additions = 1,
+        .deletions = 1,
+        .truncated = false,
+    }, "/Users/example/hello.txt", &.{});
+
+    var step1_auth = false;
+    var step1_term = false;
+    var step2_auth = false;
+    var step2_term = false;
+    for (capture.events.items) |event| switch (event) {
+        .authoritative_started => |started| {
+            if (started.id.step_id == 21 and std.mem.eql(u8, started.id.call_id, "same")) step1_auth = true;
+            if (started.id.step_id == 22 and std.mem.eql(u8, started.id.call_id, "same") and
+                started.reconciles_provisional_call_id != null and
+                std.mem.eql(u8, started.reconciles_provisional_call_id.?, "fx_stream_1")) step2_auth = true;
+        },
+        .terminal => |terminal| {
+            if (terminal.id.step_id == 21 and std.mem.eql(u8, terminal.id.call_id, "same")) step1_term = true;
+            if (terminal.id.step_id == 22 and std.mem.eql(u8, terminal.id.call_id, "same")) step2_term = true;
+        },
+        else => {},
+    };
+    try std.testing.expect(step1_auth);
+    try std.testing.expect(step1_term);
+    try std.testing.expect(step2_auth);
+    try std.testing.expect(step2_term);
 }
 
 test "failed admitted settlement keeps identity when terminal publication fails" {
@@ -5235,13 +5406,13 @@ test "provisional preflight and publish emit pending headers for writes, edits, 
         expected_label: []const u8,
         expected_kind: types.ToolActivityKind,
     }{
-        .{ .tool = "read_file", .expected_label = "Pending read", .expected_kind = .read },
-        .{ .tool = "write_file", .expected_label = "Pending write", .expected_kind = .write },
-        .{ .tool = "edit_file", .expected_label = "Pending edit", .expected_kind = .edit },
-        .{ .tool = "shell", .expected_label = "Pending command", .expected_kind = .command },
-        .{ .tool = "run_command", .expected_label = "Pending command", .expected_kind = .command },
-        .{ .tool = "ask_user_question", .expected_label = "Pending question", .expected_kind = .ask },
-        .{ .tool = toolbox.tool_name, .expected_label = "Pending toolbox", .expected_kind = .read },
+        .{ .tool = "read_file", .expected_label = "Preparing to read", .expected_kind = .read },
+        .{ .tool = "write_file", .expected_label = "Writing a file", .expected_kind = .write },
+        .{ .tool = "edit_file", .expected_label = "Writing an edit", .expected_kind = .edit },
+        .{ .tool = "shell", .expected_label = "Writing a command", .expected_kind = .command },
+        .{ .tool = "run_command", .expected_label = "Writing a command", .expected_kind = .command },
+        .{ .tool = "ask_user_question", .expected_label = "Writing a question", .expected_kind = .ask },
+        .{ .tool = toolbox.tool_name, .expected_label = "Preparing a tool call", .expected_kind = .read },
     };
 
     for (cases) |case| {
@@ -5295,11 +5466,11 @@ test "provisional publish updates write, edit, command, and toolbox rows in plac
     try statuses.observeArguments(&hooks, alloc, 12, "w1", "{\"path\":\"notes/safe\x1b[31m.txt\"");
     try std.testing.expectEqual(@as(usize, 6), capture.events.items.len);
     try std.testing.expectEqualStrings("w1", capture.events.items[4].provisional.id.call_id);
-    try std.testing.expect(std.mem.find(u8, capture.events.items[5].progress.text, "Pending write") != null);
+    try std.testing.expect(std.mem.find(u8, capture.events.items[5].progress.text, "● Writing\x1b[0m ") != null);
     try std.testing.expect(std.mem.find(u8, capture.events.items[5].progress.text, "notes/safe\\x1b[31m.txt") != null);
     try std.testing.expect(std.mem.find(u8, capture.events.items[5].progress.text, "\x1b[31m") == null);
 
-    // Shell pending progress stays bare `Pending command` without exposing raw arguments or secrets.
+    // Shell pending progress stays bare `Writing a command` without exposing raw arguments or secrets.
     const shell_meta = ProvisionalToolStatuses.preflight(hooks.tool_registry, "shell", true) orelse return error.TestExpectedEqual;
     try statuses.publish(&hooks, alloc, 12, "s1", "shell", shell_meta.activity_kind, shell_meta.action_label, null, null);
     try statuses.observeArguments(&hooks, alloc, 12, "s1", "{\"action\":\"run\",\"command\":\"API_KEY=sk-test-1234567890abcdef123456 echo ok\"");
@@ -5307,7 +5478,7 @@ test "provisional publish updates write, edit, command, and toolbox rows in plac
     const last_prov = capture.events.items[capture.events.items.len - 2].provisional;
     const last_progress = capture.events.items[capture.events.items.len - 1].progress;
     try std.testing.expectEqualStrings("s1", last_progress.id.call_id);
-    try std.testing.expectEqualStrings("● Pending command\x1b[0m", last_progress.text);
+    try std.testing.expectEqualStrings("● Writing a command\x1b[0m", last_progress.text);
     try std.testing.expect(std.mem.find(u8, last_progress.text, "sk-test-1234567890abcdef123456") == null);
     try std.testing.expect(std.mem.find(u8, last_progress.text, "echo ok") == null);
     try std.testing.expect(last_prov.arguments_json != null);
@@ -5337,10 +5508,10 @@ test "provisional publish ignores arbitrary first-string hints when arguments JS
     );
     const cmd_prov = capture.events.items[0].provisional;
     const cmd_progress = capture.events.items[1].progress.text;
-    try std.testing.expectEqualStrings("● Pending command\x1b[0m", cmd_progress);
+    try std.testing.expectEqualStrings("● Writing a command\x1b[0m", cmd_progress);
     try std.testing.expect(cmd_prov.arguments_json != null);
     try std.testing.expect(std.mem.find(u8, cmd_progress, "hello world") == null);
-    try std.testing.expect(std.mem.find(u8, cmd_progress, "Pending command\x1b[0m " ++ shared_theme.fx_dark.tool_stdout_style ++ "run") == null);
+    try std.testing.expect(std.mem.find(u8, cmd_progress, "Writing a command\x1b[0m " ++ shared_theme.fx_dark.tool_stdout_style ++ "run") == null);
 
     // 2. Shell complete command with secret: secret and raw arguments absent from progress, tracked label, and cancelled summary; masked in provisional arguments (R4.8).
     try statuses.publish(
@@ -5360,7 +5531,7 @@ test "provisional publish ignores arbitrary first-string hints when arguments JS
     try std.testing.expect(std.mem.find(u8, secret_prov.arguments_json.?, "sk-test-1234567890abcdef123456") == null);
     try std.testing.expect(std.mem.find(u8, secret_prov.cancelled_summary.?, "sk-test-1234567890abcdef123456") == null);
     try std.testing.expect(statuses.trackedLabel("cmd_secret") == null);
-    try std.testing.expectEqualStrings("● Pending command\x1b[0m", secret_prog);
+    try std.testing.expectEqualStrings("● Writing a command\x1b[0m", secret_prog);
 
     // 3. write_file with content first: must show path, never content.
     const write_meta = ProvisionalToolStatuses.preflight(hooks.tool_registry, "write_file", true) orelse return error.TestExpectedEqual;
@@ -5377,12 +5548,12 @@ test "provisional publish ignores arbitrary first-string hints when arguments JS
     );
     const write_prov = capture.events.items[4].provisional;
     const write_prog = capture.events.items[5].progress.text;
-    try std.testing.expect(std.mem.find(u8, write_prog, "notes/out.txt") != null);
+    try std.testing.expectEqualStrings("● Writing\x1b[0m " ++ shared_theme.fx_dark.tool_stdout_style ++ "notes/out.txt\x1b[0m", write_prog);
     try std.testing.expect(std.mem.find(u8, write_prog, "PLACEHOLDER_WRITE_BODY") == null);
     try std.testing.expect(std.mem.find(u8, write_prov.cancelled_summary.?, "PLACEHOLDER_WRITE_BODY") == null);
     try std.testing.expectEqualStrings("notes/out.txt", statuses.trackedLabel("write_reordered").?);
 
-    // 4. write_file with content only (no path): must stay bare "Pending write", never leak content.
+    // 4. write_file with content only (no path): must stay bare "Writing a file", never leak content.
     try statuses.publish(
         &hooks,
         alloc,
@@ -5395,6 +5566,7 @@ test "provisional publish ignores arbitrary first-string hints when arguments JS
         "{\"content\":\"PLACEHOLDER_ONLY_CONTENT\"}",
     );
     const write_bare_prog = capture.events.items[7].progress.text;
+    try std.testing.expectEqualStrings("● Writing a file\x1b[0m", write_bare_prog);
     try std.testing.expect(std.mem.find(u8, write_bare_prog, "PLACEHOLDER_ONLY_CONTENT") == null);
     try std.testing.expect(statuses.trackedLabel("write_content_only") == null);
 
@@ -5412,7 +5584,7 @@ test "provisional publish ignores arbitrary first-string hints when arguments JS
         "{\"old_string\":\"PLACEHOLDER_OLD_TEXT\",\"new_string\":\"PLACEHOLDER_NEW_TEXT\",\"path\":\"src/a.zig\"}",
     );
     const edit_prog = capture.events.items[9].progress.text;
-    try std.testing.expect(std.mem.find(u8, edit_prog, "src/a.zig") != null);
+    try std.testing.expectEqualStrings("● Writing an edit for\x1b[0m " ++ shared_theme.fx_dark.tool_stdout_style ++ "src/a.zig\x1b[0m", edit_prog);
     try std.testing.expect(std.mem.find(u8, edit_prog, "PLACEHOLDER_OLD_TEXT") == null);
     try std.testing.expect(std.mem.find(u8, edit_prog, "PLACEHOLDER_NEW_TEXT") == null);
     try std.testing.expectEqualStrings("src/a.zig", statuses.trackedLabel("edit_reordered").?);
@@ -5501,7 +5673,7 @@ test "pending command labels never leak raw arguments or secrets across shell, r
     );
     const spaced_prov = capture.events.items[capture.events.items.len - 2].provisional;
     const spaced_prog = capture.events.items[capture.events.items.len - 1].progress.text;
-    try std.testing.expectEqualStrings("● Pending command\x1b[0m", spaced_prog);
+    try std.testing.expectEqualStrings("● Writing a command\x1b[0m", spaced_prog);
     try std.testing.expect(spaced_prov.arguments_json != null);
     try std.testing.expect(std.mem.find(u8, spaced_prog, "Chief Of Staff") == null);
     try std.testing.expect(std.mem.find(u8, spaced_prog, ".fx/sessions") == null);
@@ -5516,7 +5688,7 @@ test "pending command labels never leak raw arguments or secrets across shell, r
     try std.testing.expectEqual(events_after_start + 2, capture.events.items.len);
     const partial_prov = capture.events.items[capture.events.items.len - 2].provisional;
     const partial_prog = capture.events.items[capture.events.items.len - 1].progress.text;
-    try std.testing.expectEqualStrings("● Pending command\x1b[0m", partial_prog);
+    try std.testing.expectEqualStrings("● Writing a command\x1b[0m", partial_prog);
     try std.testing.expect(partial_prov.arguments_json != null);
     try std.testing.expect(std.mem.find(u8, partial_prov.arguments_json.?, "sk-test-1234567890abcdef123456") == null);
     try std.testing.expect(std.mem.find(u8, partial_prog, "Chief") == null);
@@ -5534,7 +5706,7 @@ test "pending command labels never leak raw arguments or secrets across shell, r
         "{\"command\":\"python3 -c 'print(\\\"RAW_SECRET_BODY\\\")'\"}",
     );
     const rc_prog = capture.events.items[capture.events.items.len - 1].progress.text;
-    try std.testing.expectEqualStrings("● Pending command\x1b[0m", rc_prog);
+    try std.testing.expectEqualStrings("● Writing a command\x1b[0m", rc_prog);
     try std.testing.expect(std.mem.find(u8, rc_prog, "RAW_SECRET_BODY") == null);
 
     // 4. Toolbox-wrapped shell and run_command (partial and whole JSON): bare progress, inner whole args handed to UI.
@@ -5547,7 +5719,7 @@ test "pending command labels never leak raw arguments or secrets across shell, r
         "{\"run\":\"shell\",\"arguments\":{\"action\":\"run\",\"command\":\"cd /tmp/secret; grep -i \\\"PRIVATE_NEEDLE\\\"",
     );
     const tb_partial = capture.events.items[capture.events.items.len - 1].progress.text;
-    try std.testing.expectEqualStrings("● Pending command\x1b[0m", tb_partial);
+    try std.testing.expectEqualStrings("● Writing a command\x1b[0m", tb_partial);
     try std.testing.expect(std.mem.find(u8, tb_partial, "PRIVATE_NEEDLE") == null);
     try std.testing.expect(std.mem.find(u8, tb_partial, "/tmp/secret") == null);
 
@@ -5564,7 +5736,7 @@ test "pending command labels never leak raw arguments or secrets across shell, r
     );
     const tb_whole_prov = capture.events.items[capture.events.items.len - 2].provisional;
     const tb_whole = capture.events.items[capture.events.items.len - 1].progress.text;
-    try std.testing.expectEqualStrings("● Pending command\x1b[0m", tb_whole);
+    try std.testing.expectEqualStrings("● Writing a command\x1b[0m", tb_whole);
     try std.testing.expect(tb_whole_prov.arguments_json != null);
     try std.testing.expect(std.mem.find(u8, tb_whole_prov.arguments_json.?, "sk-test-1234567890abcdef123456") == null);
     try std.testing.expect(std.mem.find(u8, tb_whole, "SECRET") == null);
@@ -5598,6 +5770,95 @@ test "pending command labels never leak raw arguments or secrets across shell, r
         null,
     );
     const hint_prog = capture.events.items[capture.events.items.len - 1].progress.text;
-    try std.testing.expectEqualStrings("● Pending command\x1b[0m", hint_prog);
+    try std.testing.expectEqualStrings("● Writing a command\x1b[0m", hint_prog);
     try std.testing.expect(std.mem.find(u8, hint_prog, "HINT_SECRET") == null);
+}
+
+test "provisional streaming transitions bare to named preparing labels for edit, write, search, match, fetch, and subagent" {
+    const alloc = std.testing.allocator;
+    const tools = [_]tool_dispatch.Tool{
+        test_builtin_tools.edit_file,
+        test_builtin_tools.write_file,
+        test_builtin_tools.grep_files,
+        test_builtin_tools.glob_files,
+        test_builtin_tools.web_fetch,
+        test_builtin_tools.read_file,
+        test_builtin_tools.subagent,
+        test_builtin_tools.shell,
+        test_builtin_tools.ask_user_question,
+        test_builtin_tools.toolbox,
+    };
+    const registry: tool_dispatch.Registry = .{ .tools = &tools };
+    const cases = [_]struct {
+        id: []const u8,
+        tool: []const u8,
+        bare: []const u8,
+        args: []const u8,
+        named: []const u8,
+    }{
+        .{
+            .id = "e1",
+            .tool = "edit_file",
+            .bare = "● Writing an edit\x1b[0m",
+            .args = "{\"path\":\"main.ts\",\"old_string\":\"a",
+            .named = "● Writing an edit for\x1b[0m " ++ shared_theme.fx_dark.tool_stdout_style ++ "main.ts\x1b[0m",
+        },
+        .{
+            .id = "w1",
+            .tool = "write_file",
+            .bare = "● Writing a file\x1b[0m",
+            .args = "{\"path\":\"main.ts\",\"content\":\"a",
+            .named = "● Writing\x1b[0m " ++ shared_theme.fx_dark.tool_stdout_style ++ "main.ts\x1b[0m",
+        },
+        .{
+            .id = "g1",
+            .tool = "grep_files",
+            .bare = "● Preparing to search\x1b[0m",
+            .args = "{\"pattern\":\"needle\"",
+            .named = "● Preparing to search\x1b[0m " ++ shared_theme.fx_dark.tool_stdout_style ++ "needle\x1b[0m",
+        },
+        .{
+            .id = "m1",
+            .tool = "glob_files",
+            .bare = "● Preparing to match\x1b[0m",
+            .args = "{\"pattern\":\"*.zig\"",
+            .named = "● Preparing to match\x1b[0m " ++ shared_theme.fx_dark.tool_stdout_style ++ "*.zig\x1b[0m",
+        },
+        .{
+            .id = "f1",
+            .tool = "web_fetch",
+            .bare = "● Preparing to fetch\x1b[0m",
+            .args = "{\"url\":\"https://example.com/docs\"",
+            .named = "● Preparing to fetch\x1b[0m " ++ shared_theme.fx_dark.tool_stdout_style ++ "https://example.com/docs\x1b[0m",
+        },
+        .{
+            .id = "r1",
+            .tool = "read_file",
+            .bare = "● Preparing to read\x1b[0m",
+            .args = "{\"path\":\"main.ts\"",
+            .named = "● Preparing to read\x1b[0m " ++ shared_theme.fx_dark.tool_stdout_style ++ "main.ts\x1b[0m",
+        },
+        .{
+            .id = "sa1",
+            .tool = "subagent",
+            .bare = "● Preparing a subagent request\x1b[0m",
+            .args = "{\"action\":\"message\",\"agent\":\"reviewer\"",
+            .named = "● Preparing a request for\x1b[0m " ++ shared_theme.fx_dark.tool_stdout_style ++ "reviewer\x1b[0m",
+        },
+    };
+    for (cases) |case| {
+        var capture = ProvisionalStatusTestCapture{ .alloc = alloc, .tool_registry = registry };
+        defer capture.deinit();
+        const hooks = capture.hooks();
+        var statuses = ProvisionalToolStatuses{};
+        defer statuses.deinit(alloc);
+        const meta = ProvisionalToolStatuses.preflight(registry, case.tool, true) orelse return error.TestExpectedEqual;
+        try statuses.publish(&hooks, alloc, 1, case.id, case.tool, meta.activity_kind, meta.action_label, null, null);
+        try std.testing.expectEqualStrings(case.bare, capture.events.items[1].progress.text);
+        try statuses.observeArguments(&hooks, alloc, 1, case.id, case.args);
+        try std.testing.expectEqualStrings(case.named, capture.events.items[3].progress.text);
+        try std.testing.expectEqualStrings(case.id, capture.events.items[2].provisional.id.call_id);
+        try std.testing.expect(std.mem.find(u8, capture.events.items[1].progress.text, "Pending") == null);
+        try std.testing.expect(std.mem.find(u8, capture.events.items[3].progress.text, "Pending") == null);
+    }
 }

@@ -105,6 +105,10 @@
 //!   `last_progress_at`, and `deadline_at`.
 //! - `last_shutdown`: `status` (`recorded`, `none`, or `unreadable`),
 //!   `total_ms`, `recorded_at`, and `stages`, a list of {`name`, `step_ms`}.
+//!   `finished_prompts_settle`, `children_close` and `session_close` can also
+//!   have `steps` with those fields. They are part of the stage total; times
+//!   for the same operation across multiple children are added together.
+//!   `index_lock_wait` appears only if the file lock was busy.
 //! - `last_crash`: `status` (`recorded`, `none`, `too_large`, `unreadable`, `stale`, `future`, or `undated`), the crash
 //!   report that `writeCrashReport` saved. A missing file is `none`, and a file
 //!   that cannot be read is `unreadable`. When `recorded`: `error`, `message`,
@@ -210,7 +214,13 @@
 //!   cancelled. Web search calls have none of the three.
 //!   A reply that came back with status 200 but did not answer its request
 //!   has `outcome`: `interrupted` (it stopped before its finish),
-//!   `provider_failure`, or `invalid_completion`; it is a failed call. A call
+//!   `provider_failure`, or `invalid_completion`; it is a failed call. A reply
+//!   that a provider error ended has the provider's masked words in
+//!   `gateway_error`, also when its status was 200, and `failure_cause`, the
+//!   gateway's class of that error (`gateway_stream_timeout`,
+//!   `non_retryable`, `rate_limited`, `uncoded_error`, or
+//!   `unexplained_error_finish`), which decides whether fx sends the request
+//!   again: `non_retryable` ends the try with no resend. A call
 //!   that steering cancelled, when the turn went on with the steering, has
 //!   `outcome` `replaced_by_steering` and keeps its `error` (`Cancelled`); it
 //!   is not a failed call, and the `network` record and its `session` count
@@ -1935,6 +1945,17 @@ fn writeLastShutdown(r: *Records, contents: ?[]const u8) !void {
             try r.beginItem();
             if (stage.object.get("name")) |name| if (name == .string) try r.text("name", name.string);
             if (stage.object.get("step_ms")) |step| if (step == .integer) try r.number("step_ms", step.integer);
+            if (stage.object.get("steps")) |steps| if (steps == .array) {
+                try r.beginArray("steps");
+                for (steps.array.items) |item| {
+                    if (item != .object) continue;
+                    const name = item.object.get("name") orelse continue;
+                    const ms = item.object.get("step_ms") orelse continue;
+                    if (name != .string or ms != .integer or ms.integer < 0) continue;
+                    try r.writeItem(.{ .name = textVal(name.string), .step_ms = ms.integer });
+                }
+                try r.endArray();
+            };
             try r.endItem();
         }
         try r.endArray();
@@ -2512,6 +2533,7 @@ noinline fn writeNetworkCallFields(r: *Records, call: *const diagnostics.Network
         .@"error" = optText(call.errorName()),
         .status = nzU64(call.status),
         .outcome = maybeText(if (call.replaced_by_steering) "replaced_by_steering" else if (call.unanswered()) |disposition| @tagName(disposition) else null),
+        .failure_cause = maybeText(if (call.failure_cause) |cause| @tagName(cause) else null),
         .@"try" = nzU64(call.try_number),
         .recovered_on_try = nzU64(recoveredOnTry(call, window) orelse 0),
         .duration_ms = call.duration_ms,
@@ -8416,6 +8438,35 @@ test "a request that steering replaced is not a failed call, and the network rec
     try std.testing.expectEqual(@as(usize, 0), trace.count("problem"));
 }
 
+test "a reply a provider error event ended names the provider's words and the cause that decided its retry" {
+    diagnostics.resetForTest();
+    defer diagnostics.resetForTest();
+    var refused: diagnostics.NetworkCall = .{
+        .started_at_ms = 1_000,
+        .status = 200,
+        .turn_id = 2,
+        .step_id = 4,
+        .try_number = 1,
+        .disposition = .provider_failure,
+        .failure_cause = .non_retryable,
+    };
+    refused.setGatewayErrorMessage("cyber_policy: This content was flagged for possible cybersecurity risk.");
+    diagnostics.recordNetworkCall(refused);
+    // A reply that answered has no cause.
+    diagnostics.recordNetworkCall(.{ .started_at_ms = 2_000, .status = 200, .turn_id = 2, .step_id = 5, .try_number = 1, .disposition = .completed });
+
+    const w = try TestWriter.create();
+    defer w.destroy();
+    try writeNetwork(&w.records, 0, false);
+    var trace = try w.trace();
+    defer trace.deinit();
+    const failed = try trace.one("failed_network_call");
+    try std.testing.expectEqualStrings("provider_failure", try testString(failed, "outcome"));
+    try std.testing.expectEqualStrings("non_retryable", try testString(failed, "failure_cause"));
+    try std.testing.expectEqualStrings("cyber_policy: This content was flagged for possible cybersecurity risk.", try testString(failed, "gateway_error"));
+    try std.testing.expect((try trace.nth("network_call", 1)).get("failure_cause") == null);
+}
+
 test "a reply cut off with status 200 is a failed try, and names the later try that answered" {
     diagnostics.resetForTest();
     defer diagnostics.resetForTest();
@@ -9002,6 +9053,25 @@ test "trace last shutdown reads a report or says why it cannot" {
     try std.testing.expectEqual(@as(i64, 12), try testInt(stages[0].object, "step_ms"));
     try std.testing.expectEqual(@as(usize, 0), stages[1].object.count());
     try std.testing.expectEqualStrings("exit", try testString(stages[2].object, "name"));
+}
+
+test "trace last shutdown reads only the name and elapsed time of a valid close step" {
+    const w = try TestWriter.create();
+    defer w.destroy();
+    try writeLastShutdown(&w.records,
+        \\{"stages":[{"name":"session_close","step_ms":566,"steps":[null,{"name":"bad","step_ms":-1},{"name":"log_sync","step_ms":"x"},{"name":"index_lock_wait","step_ms":563,"extra":"private"}]},{"name":"old","step_ms":1}]}
+    );
+    var trace = try w.trace();
+    defer trace.deinit();
+    const record = try trace.one("last_shutdown");
+    const stages = record.get("stages").?.array.items;
+    try std.testing.expectEqual(@as(usize, 2), stages.len);
+    try expectAbsent(stages[1].object, "steps");
+    const steps = stages[0].object.get("steps").?.array.items;
+    try std.testing.expectEqual(@as(usize, 1), steps.len);
+    try std.testing.expectEqualStrings("index_lock_wait", try testString(steps[0].object, "name"));
+    try std.testing.expectEqual(@as(i64, 563), try testInt(steps[0].object, "step_ms"));
+    try expectAbsent(steps[0].object, "extra");
 }
 
 test "trace failed calls and in-flight arguments mask a secret that a line break splits" {

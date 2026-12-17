@@ -1145,7 +1145,8 @@ pub fn Runtime(comptime App: type) type {
                     (if (waiting_note.len == 0) app.hiddenSubagentsWorking() else 0)
                 else
                     0,
-                .monitors = monitorCount(app, agent),
+                .monitors = subagent_wait.monitors.count,
+                .reminders = subagent_wait.monitors.reminders,
             };
             return .{
                 .slash_registry = app.slashRegistry(),
@@ -1298,6 +1299,7 @@ pub fn Runtime(comptime App: type) type {
                 .background = background,
                 .subagent_wait = subagent_wait.label,
                 .subagent_wait_since_ms = subagent_wait.since_ms,
+                .monitor_wait_active = subagent_wait.monitors.count > 0 and subagent_wait.label.len > 0,
                 .mcp_status = if (comptime @hasField(App, "mcp")) app.mcp.hostStatusText() else "",
                 .hook_status = hookStatusText(app),
                 .trace_status = if (comptime @hasField(App, "trace_job")) app.trace_job.statusText() else "",
@@ -1355,12 +1357,6 @@ pub fn Runtime(comptime App: type) type {
                 }
             }
             return items;
-        }
-
-        /// The running monitors of the agent on screen.
-        fn monitorCount(app: *App, agent: *AppAgent) usize {
-            if (comptime !@hasField(App, "monitor_enabled") or !agents.hasAgentField(App, "monitors")) return 0;
-            return if (app.monitor_enabled) agent.monitors.count() else 0;
         }
 
         /// The speed the open `/model` column previews: the one Enter would
@@ -9225,7 +9221,7 @@ test "core.app_render_runtime file approval omits active pending write so prompt
     } });
     _ = try app.shell.applyToolLifecycle(alloc, .{ .progress = .{
         .id = .{ .turn_id = 1, .call_id = "w_comb" },
-        .text = "Pending write combining-visibility.txt",
+        .text = "Writing combining-visibility.txt",
     } });
 
     // Subagent and command approvals must not hide the active session's pending file row.
@@ -9263,7 +9259,7 @@ test "core.app_render_runtime file approval omits active pending write so prompt
     try std.testing.expectEqual(shell_runtime.AlternateScreenOwner.file_approval, app.terminal.alternate_screen_owner);
     try std.testing.expect(try coordinatorGridContains(app.shell.shadow_vt.?.*, "Create the combining fixture"));
     try std.testing.expect(try coordinatorGridContains(app.shell.shadow_vt.?.*, "visibility-marker"));
-    try std.testing.expect(!try coordinatorGridContains(app.shell.shadow_vt.?.*, "Pending write"));
+    try std.testing.expect(!try coordinatorGridContains(app.shell.shadow_vt.?.*, "Writing combining-visibility.txt"));
 
     // With an assistant reply too, resizing to 70x18 shows prompt, reply, and approval without pending duplication.
     app.agent().approval_prompt.clear(alloc);
@@ -9293,7 +9289,7 @@ test "core.app_render_runtime file approval omits active pending write so prompt
     try std.testing.expect(try coordinatorGridContains(app.shell.shadow_vt.?.*, "Create the combining fixture"));
     try std.testing.expect(try coordinatorGridContains(app.shell.shadow_vt.?.*, "I will write that file now."));
     try std.testing.expect(try coordinatorGridContains(app.shell.shadow_vt.?.*, "visibility-marker"));
-    try std.testing.expect(!try coordinatorGridContains(app.shell.shadow_vt.?.*, "Pending write"));
+    try std.testing.expect(!try coordinatorGridContains(app.shell.shadow_vt.?.*, "Writing combining-visibility.txt"));
 }
 
 test "core.app_render_runtime file approvals commit the alternate screen for each request" {

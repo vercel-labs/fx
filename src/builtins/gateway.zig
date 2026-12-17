@@ -9,6 +9,7 @@ const agent_stream_provider_contract = @import("../core/agent/stream_provider.zi
 const credentials = @import("../core/auth/credentials.zig");
 const oauth_transport = @import("../core/auth/oauth_transport.zig");
 const secret = @import("../core/auth/secret.zig");
+const sign_in_trace = @import("../core/auth/sign_in_trace.zig");
 const collections = @import("../core/shared/collections.zig");
 const debug_trace = @import("../core/shared/debug_trace.zig");
 const gateway_error_format = @import("../core/shared/gateway_error_format.zig");
@@ -1566,6 +1567,7 @@ fn validateApiKey(
     if (gateway_endpoint.isSet()) return .accepted;
     var result = gateway_client.fetchGatewayGetResult(alloc, api_key, models_path) catch |err| {
         debug_trace.logf("auth", "api key validation failed err={s}", .{@errorName(err)});
+        sign_in_trace.record(.api_key_validation, true, "outcome=unavailable err={s}", .{@errorName(err)});
         return .{ .unavailable = err };
     };
     defer result.deinit(alloc);
@@ -1578,6 +1580,23 @@ fn apiKeyValidationForStatus(status: std.http.Status) api_key_validator_contract
         .unauthorized, .forbidden => .refused,
         else => .{ .unavailable = null },
     };
+}
+
+test "trace keeps the DNS error but not the key for failed Gateway API key validation" {
+    sign_in_trace.reset();
+    defer sign_in_trace.reset();
+    const alloc = std.testing.allocator;
+    const env = try raw_answer_testing.Env.install(alloc, &.{.{ gateway_base_url.env_name, "http://localhost:8080" }});
+    defer env.deinit();
+    var lookup = @import("../gateway/stuck_lookup_testing.zig").StuckLookups.install();
+    defer lookup.deinit();
+    lookup.release();
+
+    try std.testing.expectEqual(api_key_validator_contract.Result{ .unavailable = error.UnknownHostName }, api_key_validator.validate(alloc, "private-key"));
+    var events: [1]sign_in_trace.Event = undefined;
+    try std.testing.expectEqual(@as(usize, 1), sign_in_trace.snapshotFailures(&events));
+    try std.testing.expectEqualStrings("api_key_validation", events[0].name());
+    try std.testing.expectEqualStrings("outcome=unavailable err=UnknownHostName", events[0].detail());
 }
 
 test "API key validator preserves Gateway status mapping" {
@@ -3315,7 +3334,9 @@ fn fetchCatalogForProvider(
         input.connected,
     ) catch |err| {
         if (err == error.OutOfMemory) return error.OutOfMemory;
-        return .{ .failure = catalogRequestFailure(err) };
+        var failure = catalogRequestFailure(err);
+        failure.cause = err;
+        return .{ .failure = failure };
     };
     const json_text = switch (response) {
         .success => |body| body,
@@ -3328,7 +3349,7 @@ fn fetchCatalogForProvider(
 
     const catalog = parseModelCatalogForView(alloc, json_text, input.view) catch |err| {
         if (err == error.OutOfMemory) return error.OutOfMemory;
-        return .{ .failure = .{ .category = .malformed_response, .http_status = .ok } };
+        return .{ .failure = .{ .category = .malformed_response, .http_status = .ok, .cause = err } };
     };
     return .{ .catalog = catalog };
 }
@@ -4019,6 +4040,11 @@ fn parseModelCatalogEntry(alloc: std.mem.Allocator, entry: std.json.Value) !?Mod
 
     const tags_value = entry.object.get("tags");
     const has_tool_use = optionalTagListContains(tags_value, "tool-use");
+    // A catalog that lists no parameters says nothing about tools.
+    const refuses_tools = if (entry.object.get("supported_parameters")) |parameters|
+        parameters == .array and !tagListContains(parameters, "tools")
+    else
+        false;
     var reasoning_efforts = try parseReasoningEfforts(alloc, entry.object.get("reasoning_options"));
     errdefer reasoning_efforts.deinit(alloc);
     const has_reasoning = optionalTagListContains(tags_value, "reasoning") or reasoning_efforts.items.len > 0;
@@ -4048,6 +4074,7 @@ fn parseModelCatalogEntry(alloc: std.mem.Allocator, entry: std.json.Value) !?Mod
         .model_type = owned_model_type,
         .released = released,
         .has_tool_use = has_tool_use,
+        .refuses_tools = refuses_tools,
         .has_reasoning = has_reasoning,
         .reasoning_efforts = reasoning_efforts,
         .supports_fast_mode = supports_fast_mode,
@@ -4266,6 +4293,24 @@ test "parseSortedModelIds prefers tool-use models over unsupported ones" {
 
     try std.testing.expectEqualStrings("openai/gpt-5-mini", ids.items[0]);
     try std.testing.expectEqualStrings("openai/gpt-5", ids.items[1]);
+}
+
+test "only a parameter list without tools marks a model that refuses tools" {
+    const json_text =
+        \\{"object":"list","data":[
+        \\  {"id":"lab/unlisted","type":"language","tags":["reasoning"]},
+        \\  {"id":"lab/html-only","type":"language","tags":["reasoning","vision"],"supported_parameters":["max_tokens","temperature","reasoning"]},
+        \\  {"id":"lab/agent","type":"language","tags":["tool-use"],"supported_parameters":["max_tokens","tools","tool_choice"]},
+        \\  {"id":"lab/odd","type":"language","supported_parameters":"tools"}
+        \\]}
+    ;
+    var catalog = try parseSortedModelCatalog(std.testing.allocator, json_text);
+    defer freeModelCatalog(std.testing.allocator, &catalog);
+
+    try std.testing.expectEqual(@as(usize, 4), catalog.items.len);
+    for (catalog.items) |entry| {
+        try std.testing.expectEqual(std.mem.eql(u8, entry.id, "lab/html-only"), entry.refuses_tools);
+    }
 }
 
 fn idsContain(ids: []const []const u8, needle: []const u8) bool {
