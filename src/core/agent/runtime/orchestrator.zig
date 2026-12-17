@@ -15640,6 +15640,7 @@ fn processQueuedPromptLoop(
                 const finish_reason = attempt_completion.finish_reason.?;
                 const diagnostic = attempt_failure_diagnostic orelse
                     try providerCompletionDiagnostic(arena, attempt_completion, finish_reason.label());
+                finalization.noteFailure(diagnostic);
                 const replay_safe = providerFailureReplaySafe(attempt_completion, &stream_ctx);
                 debug_trace.eventf("agent", "provider_completion_failed", step_ctx, "finish_reason={s} content_bytes={d} tool_call_count={d}", .{
                     finish_reason.label(),
@@ -15809,6 +15810,10 @@ fn processQueuedPromptLoop(
                 else
                     try httpFailureDetail(arena, failure, job, request_capabilities, request_recovery.canAskUser());
                 try deps.push_http_error(deps.ctx, failureStatus(failure), http_detail, job.credential_source);
+            }
+            const sent_key: ?[]const u8 = if (job.credential_source == .host_managed or active_api_key.len == 0) null else active_api_key;
+            if (try runtime_gateway_step.providerFailureWords(arena, stream_result, sent_key)) |words| {
+                finalization.noteFailure(try prepareExternalFailureDiagnostic(arena, words, "provider_http_error"));
             }
             // The user's StopFailure hooks see the failed request before the turn ends. A detail that
             // cannot be built is traced and the hooks are skipped, so no exit below changes.

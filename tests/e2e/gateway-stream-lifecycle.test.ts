@@ -13262,6 +13262,68 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
     }
   }, 20_000);
 
+  test("a subagent the provider refuses reports the provider's words to its parent", async () => {
+    const root = createFixtureRoot("subagent-refusal");
+    const task = "SUBAGENT_REFUSAL: review the prepared code once.";
+    let failed: string | undefined;
+    let failedCause = "";
+    let childRequests = 0;
+    // The child answers only once the parent has saved the turn that sent its
+    // message, so its report starts the next turn instead of joining that one.
+    const hold = holdChildAnswerInOrder(root.home);
+    const gateway = startDynamicFakeGateway(async (body) => {
+      if (hasCurrentToolResult(body, "refusal_delegate")) {
+        await hold.childAsked();
+        return fakeGatewayFinalText("SUBAGENT_REFUSAL_SENT");
+      }
+      if (latestUserIsReport(body)) {
+        failed = latestUserText(body);
+        failedCause = JSON.stringify(childLines(root.home, rootSessionIds(root.home)[0]!).at(-1).data);
+        return fakeGatewayFinalText("SUBAGENT_REFUSAL_OBSERVED");
+      }
+      if (body.includes('"name":"subagent"')) {
+        hold.message();
+        return fakeGatewayToolCall("refusal_delegate", "subagent", {
+          request: { action: "message", agent: "reviewer", message: task },
+        });
+      }
+      if (body.includes(task)) {
+        childRequests++;
+        const refused = await hold.answer();
+        if (refused) return refused;
+        // The provider refuses inside a stream that started with status 200.
+        return sse(
+          `data: ${JSON.stringify({ type: "error", error: { code: "cyber_policy", message: CYBER_POLICY_REFUSAL, statusCode: 400 } })}\n\n` +
+            'data: {"type":"finish","finishReason":{"unified":"error"}}\n\n' +
+            "data: [DONE]\n\n",
+        );
+      }
+      return fakeGatewayFinalText("UNEXPECTED_CHILD_REQUEST");
+    }, { classifierDecision: "clear", models: [{ id: MODEL, type: "language", tags: ["tool-use"] }] });
+    try {
+      const run = await runFx(["ask", "--json", "--auto", "Observe the delegated review's outcome."], {
+        cwd: root.workspace,
+        env: { ...fixtureEnv(root, gateway, ""), FX_TRACE_LOG: undefined, FX_TRACE: undefined, FX_TRACE_SCOPES: undefined },
+        timeoutMs: 15_000,
+      });
+      hold.check(1);
+      expect(run.code).toBe(0);
+      expect(run.timedOut).toBe(false);
+      // The refused child sends one request, and its report names the refusal.
+      expect(childRequests).toBe(1);
+      expect(failed).toContain("failed");
+      expect(failed).toContain("cyber_policy: This content was flagged for possible cybersecurity risk.");
+      expect(failed).not.toContain("agent_turn_failed");
+      expect(failed).toContain("Earlier tool calls may have completed");
+      expect(failedCause).toContain("cyber_policy");
+      expect(parseAskJson(run.stdout).output).toContain("SUBAGENT_REFUSAL_OBSERVED");
+      expect(run.stderr).not.toMatch(/panic:|error:|unreachable/);
+    } finally {
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  }, 20_000);
+
   test("subagent replay returns saved success and failure without another worker", async () => {
     const root = createFixtureRoot("subagent-completed-replay");
     const tasks = { ok: "Reply REPLAY_CHILD_DONE without tools.", failed: "Fail REPLAY_CHILD_FAILED before any output." };
