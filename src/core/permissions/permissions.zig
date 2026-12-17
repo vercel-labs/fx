@@ -4036,7 +4036,7 @@ fn testWriteMutationInput(path: []const u8) file_mutation_contract.FileMutationI
 fn testEditMutationInput(path: []const u8) file_mutation_contract.FileMutationInput {
     return .{ .edit = .{
         .path = @constCast(path),
-        .target = .{ .old_string = @constCast("a") },
+        .old_string = @constCast("a"),
         .new_string = @constCast("b"),
     } };
 }

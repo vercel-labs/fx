@@ -330,8 +330,37 @@ describe("verified line range edits", () => {
     return match[1];
   }
 
+  test("edit_range alone cannot overwrite the wrong function after formatting", async () => {
+    const root = createIsolatedRoot("fx-range-guard-");
+    try {
+      const file = join(root.workspace, "queue.rs");
+      const before = "fn first() {\n    emit(42);\n}\nfn second() {\n    emit(42);\n}\n";
+      writeFileSync(file, before);
+      const { result, gateway } = await runWithFakeGateway(root,
+        ["ask", "--auto", "--json", "--no-save", "Change 42 to 43 only in second."],
+        [
+          fakeGatewayToolCall("read", "read_file", { path: "queue.rs", start_line: 2, line_count: 1, for_edit: true }),
+          (body) => fakeGatewayToolCall("blind", "edit_file", {
+            path: "queue.rs",
+            edit_range: extractEditRange(lastToolResultText(body)),
+            new_string: "    emit(43);",
+          }),
+          fakeGatewayFinalText("done"),
+        ],
+      );
+      expect(readFileSync(file, "utf8")).toBe(before);
+      expect(withoutCallDetails(parseFxJson(result).tool_calls)).toEqual([
+        { name: "read_file", status: "success" },
+        { name: "edit_file", status: "error" },
+      ]);
+      expect(lastToolResultText(gateway.requests[2]!.body)).toContain("old_string");
+    } finally {
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  }, TIMEOUT);
+
   test(
-    "edit_file replaces a verified line range",
+    "edit_file restricts a unique replacement to a verified line range",
     async () => {
       const root = createIsolatedRoot("fx-edit-range-");
       try {
@@ -390,7 +419,7 @@ describe("verified line range edits", () => {
         let targetRange = "";
         let deniedRange = "";
         let staleResultText = "";
-        let mixedResultText = "";
+        let blindResultText = "";
         let wrongPathResultText = "";
         let deniedResultText = "";
 
@@ -406,17 +435,18 @@ describe("verified line range edits", () => {
           [
             fakeGatewayToolCall("range_read_target", "read_file", {
               path: "target.rs",
-              start_line: 8,
-              line_count: 4,
+              start_line: 7,
+              line_count: 6,
               for_edit: true,
             }),
             (body) => {
               targetRange = extractEditRange(lastToolResultText(body));
-              expect(targetRange).toMatch(/^v1:8:4:[0-9a-f]{64}$/);
+              expect(targetRange).toMatch(/^v1:7:6:[0-9a-f]{64}$/);
               return fakeGatewayToolCall("range_edit_target", "edit_file", {
                 path: "target.rs",
                 edit_range: targetRange,
-                new_string: "    emit(\n        alpha,\n        gamma,\n    );",
+                old_string: "fn second() {\n    emit(\n        alpha,\n        beta,",
+                new_string: "fn second() {\n    emit(\n        alpha,\n        gamma,",
               });
             },
             () => {
@@ -424,25 +454,26 @@ describe("verified line range edits", () => {
               return fakeGatewayToolCall("range_edit_stale", "edit_file", {
                 path: "target.rs",
                 edit_range: targetRange,
+                old_string: "gamma",
                 new_string: "    stale();",
               });
             },
             (body) => {
               staleResultText = lastToolResultText(body);
               expect(readFileSync(target, "utf8")).toBe(expectedAfterRangeEdit);
-              return fakeGatewayToolCall("range_edit_mixed", "edit_file", {
+              return fakeGatewayToolCall("range_edit_blind", "edit_file", {
                 path: "target.rs",
-                old_string: "gamma",
                 edit_range: targetRange,
                 new_string: "delta",
               });
             },
             (body) => {
-              mixedResultText = lastToolResultText(body);
+              blindResultText = lastToolResultText(body);
               expect(readFileSync(target, "utf8")).toBe(expectedAfterRangeEdit);
               return fakeGatewayToolCall("range_edit_wrong_secret", "edit_file", {
                 path: secretTarget,
                 edit_range: targetRange,
+                old_string: "token",
                 new_string: "token = overwritten",
               });
             },
@@ -462,7 +493,8 @@ describe("verified line range edits", () => {
               return fakeGatewayToolCall("range_edit_denied", "edit_file", {
                 path: deniedTarget,
                 edit_range: deniedRange,
-                new_string: "fn changed() {}\n",
+                old_string: "fn keep()",
+                new_string: "fn changed()",
               });
             },
             (body) => {
@@ -486,8 +518,8 @@ describe("verified line range edits", () => {
         expect(readFileSync(secretTarget, "utf8")).toBe(`token = ${SECRET}\n`);
         expect(readFileSync(deniedTarget, "utf8")).toBe(deniedContent);
         expect(staleResultText).toContain("edit_range does not match");
-        expect(mixedResultText).toContain("old_string");
-        expect(mixedResultText).toContain("edit_range");
+        expect(blindResultText).toContain("old_string");
+        expect(blindResultText).toContain("requires string field");
         expect(wrongPathResultText).toContain("edit_range does not match");
         expect(wrongPathResultText).not.toContain(SECRET);
         expect(deniedResultText).toContain("denied");

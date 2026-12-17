@@ -595,7 +595,7 @@ test "file executor kinds semantic failures preflight and missing authority deni
     };
     const mutation_input: file_mutation_contract.FileMutationInput = .{ .edit = .{
         .path = try call_alloc.dupe(u8, "strategy.ts"),
-        .target = .{ .old_string = try call_alloc.dupe(u8, "  trajectory?: Trajectory;\n}") },
+        .old_string = try call_alloc.dupe(u8, "  trajectory?: Trajectory;\n}"),
         .new_string = try call_alloc.dupe(u8, "}"),
     } };
     var allow_rules = [_]types.PermissionRule{.{
@@ -659,7 +659,7 @@ test "lazy file mutation execution verifies edit_range on commit and rejects sta
     try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
     const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
     defer alloc.free(workspace);
-    const initial = "a();\na();\n";
+    const initial = "a();\nsecond();\n";
     try tmp.dir.writeFile(io_mod.getIo(), .{ .sub_path = "workspace/lazy.rs", .data = initial });
     const canonical = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace/lazy.rs");
     defer alloc.free(canonical);
@@ -693,10 +693,11 @@ test "lazy file mutation execution verifies edit_range on commit and rejects sta
         defer result_arena.deinit();
         const call_alloc = call_arena.allocator();
         const result_alloc = result_arena.allocator();
-        const args = try fmt_rt.allocPrint(call_alloc, "{{\"path\":\"lazy.rs\",\"edit_range\":\"{s}\",\"new_string\":\"{s}\"}}", .{ token_text, case.new_string });
+        const args = try fmt_rt.allocPrint(call_alloc, "{{\"path\":\"lazy.rs\",\"old_string\":\"second();\",\"edit_range\":\"{s}\",\"new_string\":\"{s}\"}}", .{ token_text, case.new_string });
         const mutation_input: file_mutation_contract.FileMutationInput = .{ .edit = .{
             .path = try call_alloc.dupe(u8, "lazy.rs"),
-            .target = .{ .edit_range = try call_alloc.dupe(u8, token_text) },
+            .old_string = try call_alloc.dupe(u8, "second();"),
+            .edit_range = try call_alloc.dupe(u8, token_text),
             .new_string = try call_alloc.dupe(u8, case.new_string),
         } };
         const policy_targets = switch (try permissions.evaluateFileMutationTargets(
