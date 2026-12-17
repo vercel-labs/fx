@@ -746,15 +746,32 @@ class MoveRuleTakesRealMovesTest(unittest.TestCase):
         "scripts/unit_test_weights.json": '{\n  "run_seconds": {\n    "acp/server": 2.0,\n    "core/session": 3.0\n  }\n}\n',
     }
 
-    def move_and_judge(self, map_text: str) -> tuple[set[str], list[str]]:
-        """The files the move changed or renamed, and the rule's problems."""
+    def move_and_judge(self, map_text: str, extra: dict[str, str] | None = None) -> tuple[set[str], list[str]]:
+        """The files the move changed or renamed, and the rule's problems.
+        `extra` adds or replaces fixture files."""
         with tempfile.TemporaryDirectory() as folder:
-            repo = make_repo(pathlib.Path(folder), self.FILES)
+            repo = make_repo(pathlib.Path(folder), self.FILES | (extra or {}))
             head = git(repo, "rev-parse", "HEAD").strip()
             status, _, err = move(repo, map_text)
             self.assertEqual(status, 0, err)
             changed = set(git(repo, "diff", "--cached", "--name-only", "--no-renames").split())
+            self.written = {path: read(repo, path) for path in changed if (repo / path).is_file()}
             return changed, move_rule_problems(repo, head)
+
+    def test_an_arm_line_with_trailing_spaces_passes(self) -> None:
+        # The script adds the new paths before the arm's `)` and keeps the
+        # spaces after it (FXC-5147).
+        for after in ("  ", "\t"):
+            with self.subTest(after=after):
+                detector = FIXTURE_DETECTORS["scripts/detect-ci-need.sh"].replace("    src/acp/*)\n", f"    src/acp/*){after}\n")
+                changed, problems = self.move_and_judge(
+                    "src/acp/server.zig -> src/protocol/acp/server.zig\nsrc/acp/rpc.zig -> src/protocol/acp/rpc.zig\n",
+                    {"scripts/detect-ci-need.sh": detector},
+                )
+                self.assertEqual(problems, [])
+                self.assertIn("scripts/detect-ci-need.sh", changed)
+                arm = next(line for line in self.written["scripts/detect-ci-need.sh"].split("\n") if line.startswith("    src/acp/* | "))
+                self.assertTrue(arm.endswith(f"){after}"), arm)
 
     def test_a_folder_named_in_the_map_passes(self) -> None:
         changed, problems = self.move_and_judge("src/acp/ -> src/protocol/acp/\n")

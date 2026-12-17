@@ -800,6 +800,96 @@ class MovePathRuleTests(RepoTestCase):
             pr_rules.kind_problems("move", changes)
 
 
+class MoveRuleEdgeTests(RepoTestCase):
+    """Edge cases of the move rule from the deep review of FXC-5016
+    (FXC-5147): a text file with a NUL byte after git's binary scan, an edited
+    submodule, a case arm with spaces after its `)`, and a rename that the
+    move script refuses. Each fixture goes through the runner, as CI runs
+    it."""
+
+    def report(self, base: str, head: str, body: str = GOOD_BODY) -> list[str]:
+        _, _, failures = run.architecture_report(self.repo.root, base, head, body)
+        return failures
+
+    def zig(self, n: int, *lines: str) -> str:
+        return "".join(f"{line}\n" for line in lines) + f"const id = {n};\n" * 5
+
+    def test_planted_path_rewrite_in_a_file_with_a_late_nul_byte_fails(self) -> None:
+        # git reads only the first 8000 bytes for a NUL, so it shows the file
+        # as text; scripts/arch-move.py reads it as binary and leaves it as it
+        # is. The rule must neither crash on the NUL nor read `\0<n>\0` as one
+        # of its own marks.
+        padding = "line\n" * 1700
+        for old, new in (
+            ("src/a.zig\nhello\x00world\n", "src/b.zig\nhello\x00world\n"),
+            ('"\x000\x00.txt"\n', '"src/b.zig.txt"\n'),
+        ):
+            with self.subTest(old), tempfile.TemporaryDirectory() as folder:
+                self.repo = GitRepo(pathlib.Path(folder))
+                self.repo.write("src/a.zig", self.zig(0))
+                self.repo.write("docs/big.txt", padding + old)
+                base = self.repo.commit()
+                self.repo.move("src/a.zig", "src/b.zig")
+                self.repo.write("docs/big.txt", padding + new)
+                self.assertEqual(["docs/big.txt: a move PR changes only path lines"], self.report(base, self.repo.commit()))
+
+    def set_submodule(self, commit: str) -> None:
+        self.repo.git("update-index", "--add", "--cacheinfo", f"160000,{commit},vendor/sub")
+
+    def test_an_edited_submodule_is_judged_without_reading_it_as_a_file(self) -> None:
+        # A submodule's patch has a hunk, but the merge base holds a commit
+        # for it, not a file to read.
+        for kind, problems in (("in-place change", []), ("move", ["vendor/sub: a move PR changes only path lines"])):
+            with self.subTest(kind), tempfile.TemporaryDirectory() as folder:
+                self.repo = GitRepo(pathlib.Path(folder))
+                self.repo.write("src/a.zig", self.zig(0))
+                self.repo.git("add", "-A")
+                self.set_submodule("1" * 40)
+                base = self.repo.commit_index()
+                if kind == "move":
+                    self.repo.move("src/a.zig", "src/b.zig")
+                self.set_submodule("2" * 40)
+                head = self.repo.commit_index()
+                self.assertEqual(problems, self.report(base, head, GOOD_BODY.replace("Kind: move", f"Kind: {kind}")))
+
+    def arms_check(self, old_line: str, new_line: str) -> list[str]:
+        detector = "scripts/detect-ci-need.sh"
+        self.repo.write("src/acp/x.zig", self.zig(0))
+        self.repo.write(detector, ARMS.replace("  src/acp/*)\n", f"{old_line}\n"))
+        base = self.repo.commit()
+        self.repo.move("src/acp/x.zig", "src/host/x.zig")
+        self.repo.write(detector, ARMS.replace("  src/acp/*)\n", f"{new_line}\n"))
+        return self.report(base, self.repo.commit())
+
+    def test_a_case_arm_keeps_the_spaces_after_its_parenthesis(self) -> None:
+        # scripts/arch_move_ci.py adds ` | <path>` before the `)` and keeps
+        # what follows it, so the arm's line ends as it did.
+        refused = ["scripts/detect-ci-need.sh: a move PR changes only path lines"]
+        for old, new, problems in (
+            ("  src/acp/*)  ", "  src/acp/* | src/host/x.zig)  ", []),
+            ("  src/acp/*)\t", "  src/acp/* | src/host/x.zig)\t", []),
+            ("  src/acp/*)", "  src/acp/* | src/host/x.zig)   ", refused),
+            ("  src/acp/*)  ", "  src/acp/* | src/host/x.zig)", refused),
+            ("  src/acp/*)  ", "  src/acp/* | src/host/x.zig) ", refused),
+        ):
+            with self.subTest(new=new), tempfile.TemporaryDirectory() as folder:
+                self.repo = GitRepo(pathlib.Path(folder))
+                self.assertEqual(problems, self.arms_check(old, new))
+
+    def test_planted_import_rewritten_for_a_refused_rename_fails(self) -> None:
+        # The move script refuses a part that starts with `-`, so it leaves
+        # x.zig where it is and writes its imports from there, even while it
+        # makes another rename.
+        files = {"src/acp/x.zig": self.zig(0, 'const y = @import("y.zig");'), "src/acp/y.zig": self.zig(1), "src/c.zig": self.zig(2)}
+        for path, text in files.items():
+            self.repo.write(path, text)
+        base = self.repo.commit()
+        self.repo.move("src/acp/x.zig", "src/b/-x.zig")
+        self.repo.move("src/c.zig", "src/d.zig")
+        self.repo.write("src/b/-x.zig", self.zig(0, 'const y = @import("../acp/y.zig");'))
+        self.assertEqual(["src/b/-x.zig: a move PR changes only path lines"], self.report(base, self.repo.commit()))
+
+
 class CheckFileTests(RepoTestCase):
     path = "ci/arch-v2/FXC-7.json"
 
