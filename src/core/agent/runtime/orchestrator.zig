@@ -13184,6 +13184,7 @@ fn processQueuedPromptLoop(
             .response_language_hold_until_completion = false,
             .provisional_statuses = .{
                 .presentation_group_id = presentation_group_id,
+                .skill_locations = if (skills.catalog) |catalog| &catalog.locations else null,
             },
         };
         step_scope.stream_ctx = &stream_ctx;

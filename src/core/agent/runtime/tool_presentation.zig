@@ -2,6 +2,7 @@ const std = @import("std");
 const fmt_rt = @import("../../shared/fmt_rt.zig");
 const collections = @import("../../shared/collections.zig");
 const toolbox = @import("../../tooling/toolbox.zig");
+const skill_contract = @import("../../skills/skill_contract.zig");
 const testing_allocator = @import("../../shared/testing_allocator.zig");
 const command_admission = @import("../../permissions/command_admission.zig");
 const managed_execution = @import("../../execution/managed_execution.zig");
@@ -128,6 +129,7 @@ pub const ProvisionalToolStatuses = struct {
     tracked: std.ArrayList(TrackedStatus) = .empty,
     terminal_ids: std.ArrayList([]u8) = .empty,
     presentation_group_id: ?types.ToolPresentationGroupId = null,
+    skill_locations: ?*const skill_contract.Locations = null,
 
     pub const StartPreflight = struct {
         action_label: []const u8,
@@ -260,17 +262,27 @@ pub const ProvisionalToolStatuses = struct {
                 break :streamed tool_args.parseToolArgsObject(scratch.allocator(), action orelse break :resource null) catch break :resource null;
             };
             const spec = hooks.tool_registry.lookup(tool_name) orelse break :resource null;
-            const shown = try tooling_presentation.shownAction(scratch.allocator(), hooks.tool_registry, spec, args, .{ .id = "", .name = tool_name, .arguments_json = json });
+            var call = ToolCall{ .id = "", .name = tool_name, .arguments_json = json };
+            // A plain name can refer to a tool or a skill. Use the same catalog
+            // as execution, without opening the file before the call starts.
+            if (hooks.pending_tool_headers) {
+                if (tool_args.optionalStringArg(args, "open")) |target| {
+                    if (try toolbox.skillNamed(scratch.allocator(), self.skill_locations, target) != null) call.toolbox_entry = .skill;
+                }
+            }
+            const shown = try tooling_presentation.shownAction(scratch.allocator(), hooks.tool_registry, spec, args, call);
             const presentation = shown.presentation;
             const raw_value = shown.value orelse break :resource null;
             const masked_value = try text_utils.maskSecrets(scratch.allocator(), raw_value);
             const bounded_value = text_utils.utf8PrefixByBytes(masked_value, provisional_target_max_bytes);
             if (bounded_value.len == 0) break :resource null;
             const encoded = text_utils.encodeTerminalSafe(scratch.allocator(), masked_value, provisional_target_max_bytes) catch break :resource null;
-            const shown_verb = if (hooks.pending_tool_headers)
-                pendingToolboxVerb(presentation)
+            const shown_verb = if (!hooks.pending_tool_headers)
+                presentation.action_label
+            else if (presentation.label_arg_kind == .open and toolbox.openKind(args, call.toolbox_entry, hooks.tool_registry) == .skill)
+                "Reading"
             else
-                presentation.action_label;
+                pendingToolboxVerb(presentation);
             const formatted = formatProvisionalProgressLabel(&buf, shown_verb, encoded.bytes) catch break :resource null;
             observed_label = bounded_value;
             observed_kind = presentation.activity_kind;
@@ -3236,7 +3248,7 @@ test "provisional toolbox labels read as preparing a tool call and refine to wha
         .{ .arguments_json = "{\"open\":\"fixture\",\"res", .label = "Preparing to open", .value = "fixture" },
         // A streamed skill location reads as the skill's name, never the
         // opaque location.
-        .{ .arguments_json = "{\"open\":\"skill:0123456789abcdef:6/ste-english\",\"res", .label = "Preparing to open", .value = "skill ste-english" },
+        .{ .arguments_json = "{\"open\":\"skill:0123456789abcdef:6/ste-english\",\"res", .label = "Reading", .value = "skill ste-english" },
         .{ .arguments_json = "{\"run\":\"glob_files\",\"arguments\":{\"pattern\":\"*.md\"}}", .label = "Preparing to match", .value = "*.md", .tool_name = "glob_files" },
         .{ .arguments_json = "{\"run\":\"read_file\",\"arguments\":\"{\\\"path\\\":\\\"notes.txt\\\"}\"}", .label = "Preparing to read", .value = "notes.txt", .tool_name = "read_file" },
         .{ .arguments_json = "{\"run\":\"mcp_fixture_echo\",\"arguments\":{}}", .label = "Preparing to use", .value = "Fixture to echo" },
