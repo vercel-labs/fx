@@ -1045,6 +1045,15 @@ const App = struct {
         );
         app.init_address = @intFromPtr(&app);
         app.terminal_progress.enabled = ui_terminal_progress.supported();
+        // Take over the status record that the fx before an update restart
+        // left in the terminal before anything paints: a first frame that
+        // resets the terminal in full (RIS) removes it, so its report goes
+        // out again (`tests/e2e/tui-program-resume.test.ts` "an idle update
+        // restart on Apple Terminal sends the status record again after each
+        // full reset").
+        if (launch.upgrade_relaunch != null) {
+            if (ui_program_status.relaunchRecord()) |held| app.program_status.continueHeldRecord(held);
+        }
         if (experiments.on(.inline_tool_images) and ui_inline_images.supported()) {
             // Turns on other threads write through it. It writes nothing
             // until the terminal answers the image query that bootstrap
@@ -1141,9 +1150,6 @@ const App = struct {
             } else {
                 SessionAppRuntime.queueInterruptedTurnHint(&app);
             }
-        }
-        if (launch.upgrade_relaunch != null) {
-            if (ui_program_status.relaunchRecord()) |held| app.program_status.continueHeldRecord(held);
         }
         const env_disabled = env_settings.autoUpgradeEnvOff();
         if (env_disabled or !auto_upgrade.shouldEnableForCurrentExecutable()) {
