@@ -1273,7 +1273,7 @@ describe("Google provider (Gemini API key)", () => {
     expect(readFileSync(stderrPath, "utf8")).toBe("");
   }, TIMEOUT);
 
-  test.skipIf(!tmuxAvailable())("TUI a model chosen while a ConfigChange hook checks it drops the older waiting /model <name> at once", async () => {
+  test.skipIf(!tmuxAvailable())("[dev-experiment:hooks] TUI a model chosen while a ConfigChange hook checks it drops the older waiting /model <name> at once", async () => {
     let releaseList!: () => void;
     const listHeld = new Promise<void>((resolve) => (releaseList = resolve));
     const f = createGeminiFixture(() => textTurnResponse("UNUSED"), { holdModelList: listHeld });

@@ -9,6 +9,7 @@ test {
     _ = @import("acp/history_pages.zig");
     _ = @import("acp/input_watch.zig");
     _ = @import("acp/jsonrpc.zig");
+    _ = @import("acp/jsonrpc_codec.zig");
     _ = @import("acp/libfx_hooks.zig");
     _ = @import("acp/libfx_steering.zig");
     _ = @import("acp/mcp_call_lease.zig");

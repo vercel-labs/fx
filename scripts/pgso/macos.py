@@ -19,6 +19,7 @@ from scripts.pgso.model import (
     checked_is_dir,
     checked_is_file,
     make_folder,
+    move_file,
     path_error,
     read_sha256,
     read_text,
@@ -37,7 +38,7 @@ from scripts.pgso.pipeline import (
     parse_llvm_function_name,
     validate_archive_unchanged,
 )
-from scripts.pgso.runner import CommandResult, run_checked
+from scripts.pgso.runner import CommandResult, emit_progress, run_checked
 from scripts.pgso.toolchain import Toolchain, _capture, _resolve_executable, llvm_profile_runtime
 
 TARGET = "aarch64-macos"
@@ -299,6 +300,8 @@ def temporal_candidate_link_argv(
     compiler_runtime: pathlib.Path,
     contract: MacosLinkContract,
     system_stub: pathlib.Path,
+    *,
+    deduplicate: bool = True,
 ) -> tuple[str, ...]:
     return (
         str(toolchain.tools.apple_ld),
@@ -315,7 +318,7 @@ def temporal_candidate_link_argv(
         "-dead_strip",
         "-e",
         "_main",
-        "-deduplicate",
+        "-deduplicate" if deduplicate else "-no_deduplicate",
         "-no_function_starts",
         # fx builds without unwind tables; newer ld otherwise emits ~160 KB.
         "-no_compact_unwind",
@@ -496,6 +499,10 @@ def _ordered_locations_match_order(
     return previous >= 0
 
 
+class _TemporalOrderMismatch(PgsoError):
+    """The map accounts for each symbol, but their addresses violate the order."""
+
+
 def validate_temporal_link_map(
     link_map: str,
     object_path: pathlib.Path,
@@ -581,7 +588,7 @@ def validate_temporal_link_map(
         elif name in removed and name in folded and folded[name] in live_locations:
             ranks_by_location.setdefault(folded[name], []).append(rank)
     if not _ordered_locations_match_order(ranks_by_location):
-        raise PgsoError("linker did not apply the temporal function order")
+        raise _TemporalOrderMismatch("linker did not apply the temporal function order")
     ordered_bytes = sum(sizes[location] for location in locations)
     if ordered_bytes <= 0:
         raise PgsoError("temporal linker map contains no ordered code bytes")
@@ -666,6 +673,21 @@ def _link_temporal_candidate(toolchain: Toolchain, paths: PipelinePaths) -> None
         destination=paths.candidate_binary.parent / "compiler-runtime",
         log_stem="candidate-compiler-runtime",
     )
+    try:
+        _link_with_runtime(toolchain, paths, contract, runtime, runtime_hash, runtime_object)
+    finally:
+        # A later code-generation attempt extracts its own object into the same folder.
+        remove_file(runtime_object, "candidate compiler runtime object", missing_ok=True)
+
+
+def _link_with_runtime(
+    toolchain: Toolchain,
+    paths: PipelinePaths,
+    contract: MacosLinkContract,
+    runtime: pathlib.Path,
+    runtime_hash: str,
+    runtime_object: pathlib.Path,
+) -> None:
     runtime_object_hash = read_sha256(runtime_object, "candidate compiler runtime object")
     system_stub = toolchain.tools.zig_darwin_sdk / "libSystem.tbd"
     _require_nonempty_file(system_stub, "pinned Zig system library stub")
@@ -708,22 +730,39 @@ def _link_temporal_candidate(toolchain: Toolchain, paths: PipelinePaths) -> None
         "candidate order",
     )
     write_text(paths.logs / "candidate-order-mapping.json", json.dumps(mapping, indent=2) + "\n", "candidate order mapping")
-    result = run_checked(
-        temporal_candidate_link_argv(toolchain, paths, runtime_object, contract, linked_stub),
-        cwd=paths.root,
-        env=os.environ.copy(),
-        timeout_s=900,
-        log_path=paths.logs / "link-candidate.json",
-        require_empty_stderr=True,
-    )
-    if result.stdout:
-        raise PgsoError("unexpected temporal linker stdout")
     link_map = paths.logs / "candidate-link.map"
-    # Apple maps include opaque literal bytes outside the named text symbols.
-    layout = validate_temporal_link_map(
-        read_text(link_map, "candidate link map", errors="surrogateescape"),
-        paths.profile_use_object, ordered,
-    )
+    link_log = paths.logs / "link-candidate.json"
+
+    def link(*, deduplicate: bool) -> dict[str, object]:
+        result = run_checked(
+            temporal_candidate_link_argv(
+                toolchain, paths, runtime_object, contract, linked_stub, deduplicate=deduplicate,
+            ),
+            cwd=paths.root,
+            env=os.environ.copy(),
+            timeout_s=900,
+            log_path=link_log,
+            require_empty_stderr=True,
+        )
+        if result.stdout:
+            raise PgsoError("unexpected temporal linker stdout")
+        # Apple maps include opaque literal bytes outside the named text symbols.
+        return validate_temporal_link_map(
+            read_text(link_map, "candidate link map", errors="surrogateescape"),
+            paths.profile_use_object, ordered,
+        )
+
+    fallback = None
+    try:
+        layout = link(deduplicate=True)
+    except _TemporalOrderMismatch as error:
+        # Apple ld can place a folded function at a rank none of its aliases had.
+        fallback = str(error)
+        emit_progress(f"warning: {fallback}; relinking without deduplication")
+        move_file(link_map, paths.logs / "candidate-link-deduplicated.map", "rejected link map")
+        move_file(link_log, paths.logs / "link-candidate-deduplicated.json", "rejected link log")
+        remove_file(paths.candidate_binary, "misordered candidate")
+        layout = link(deduplicate=False)
     linked_contract = read_macos_link_contract(
         toolchain, paths.candidate_binary, paths.logs / "linked-macos-contract.json",
     )
@@ -738,6 +777,8 @@ def _link_temporal_candidate(toolchain: Toolchain, paths: PipelinePaths) -> None
     evidence = {
         "linker": "apple-ld",
         "linker_version": toolchain.tools.apple_ld_version,
+        "deduplicate": fallback is None,
+        "deduplication_fallback": fallback,
         "minimum_macos": contract.min_macos,
         "sdk_version": contract.sdk_version,
         "main_stack_size": contract.stack_size,

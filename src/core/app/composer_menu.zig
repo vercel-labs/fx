@@ -18,6 +18,7 @@
 //! keys act on.
 
 const std = @import("std");
+const monitor = @import("../monitor/monitor.zig");
 const agents = @import("../agents/agents.zig");
 const app_auth_runtime = @import("app_auth_runtime.zig");
 
@@ -208,7 +209,7 @@ pub fn Menus(comptime App: type) type {
                     app.mcp.hostMenuActive()
                 else
                     false,
-                .monitors => if (comptime @hasField(App, "monitor_menu"))
+                .monitors => if (comptime monitor.supported and @hasField(App, "monitor_menu"))
                     app.monitor_menu.active
                 else
                     false,

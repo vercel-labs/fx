@@ -1,4 +1,5 @@
 const std = @import("std");
+const experiment_build = @import("../config/experiment_build.zig");
 const input_loop_guard = @import("../shared/input_loop_guard.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const builtin = @import("builtin");
@@ -255,14 +256,14 @@ pub const HostNote = union(enum) {
 
 /// The note a timeout leaves: only a placed command has one, and only with a timeout set.
 fn timeoutNote(placement: command_environment.Placement, timeout_ms: ?usize) ?HostNote {
-    if (comptime host_target.is_wasm) return null;
+    if (comptime !experiment_build.included or host_target.is_wasm) return null;
     if (placement == .local) return null;
     return .{ .timed_out = timeout_ms orelse return null };
 }
 
 /// The note a force stop leaves: only a placed command has one.
 fn forceStopNote(placement: command_environment.Placement) ?HostNote {
-    if (comptime host_target.is_wasm) return null;
+    if (comptime !experiment_build.included or host_target.is_wasm) return null;
     return if (placement == .local) null else .force_stopped;
 }
 
@@ -2593,7 +2594,7 @@ fn entryCommandContext(
     if (approved.placement_profile) |name| {
         command_ctx.placement_profile = try owned.dupe(u8, name);
     }
-    if (comptime !host_target.is_wasm) {
+    if (comptime experiment_build.included and !host_target.is_wasm) {
         if (input.sandbox) |source| command_ctx.sandbox = try dupeLaunch(owned, source);
     }
     return command_ctx;
