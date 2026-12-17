@@ -13675,6 +13675,67 @@ test "a store write that keeps the shown reply projects the group it closes as t
     try expectGridContains(&h, "The check passed.");
 }
 
+test "a repeated short command label never adds a child while its arguments arrive" {
+    const alloc = std.testing.allocator;
+    for ([_]u16{ 44, 80, 155 }) |cols| {
+        var h = try Harness.init(alloc, cols, 79, 4);
+        defer h.deinit();
+        try h.shell.initViewport(&h.metrics, 1);
+        const group = types.ToolPresentationGroupId{ .turn_id = 1, .anchor_step_id = 1 };
+        const first = types.ToolLifecycleId{ .turn_id = 1, .call_id = "first" };
+        const second = types.ToolLifecycleId{ .turn_id = 1, .call_id = "second" };
+        const prefix = "python3 -c 'print(1)' --input desktop/src/long-path-to-the-source/";
+        const a = prefix ++ "one.txt";
+        const b = prefix ++ "界é.txt";
+        const args = "{\"action\":\"run\",\"command\":\"" ++ b ++ "\"}";
+        _ = try h.shell.applyToolLifecycle(alloc, .{ .authoritative_started = .{
+            .id = first,
+            .presentation_group_id = group,
+            .reconciles_provisional_call_id = null,
+            .tool_name = "shell",
+            .activity_kind = .command,
+            .arguments_json = "{\"action\":\"run\",\"command\":\"" ++ a ++ "\"}",
+        } });
+        try h.shell.setToolCommandMetadata(alloc, first, a, "Ran");
+        _ = try h.shell.applyToolLifecycle(alloc, .{ .terminal = .{ .id = first, .outcome = .{ .kind = .completed, .summary = "Ran " ++ a } } });
+        try applyCompletedReadForGroupFinalityResizeTest(&h, 1, "read", group);
+        try std.testing.expectEqual(@as(usize, 3), try paintCompactGroup(&h, 3));
+        const row = try findRowContaining(&h, "├ Ran python3");
+        for ([_]?[]const u8{ null, args }) |input| {
+            _ = try h.shell.applyToolLifecycle(alloc, .{ .provisional = .{
+                .id = second,
+                .presentation_group_id = group,
+                .tool_name = "shell",
+                .activity_kind = .command,
+                .arguments_json = input,
+            } });
+            _ = try h.shell.applyToolLifecycle(alloc, .{ .progress = .{ .id = second, .text = "● Writing a command" } });
+            try std.testing.expectEqual(@as(usize, 3), try paintCompactGroup(&h, 3));
+            try std.testing.expectEqual(row, try findRowContaining(&h, "Writing a command"));
+            try std.testing.expectEqual(row + 1, try findRowContaining(&h, "└ Read fixed-point fixture"));
+        }
+        try expectGridContains(&h, "Writing a command: python3");
+        _ = try h.shell.applyToolLifecycle(alloc, .{ .authoritative_started = .{
+            .id = second,
+            .presentation_group_id = group,
+            .reconciles_provisional_call_id = null,
+            .tool_name = "shell",
+            .activity_kind = .command,
+            .arguments_json = args,
+        } });
+        try h.shell.setToolCommandMetadata(alloc, second, b, "Ran");
+        try std.testing.expectEqual(@as(usize, 3), try paintCompactGroup(&h, 3));
+        _ = try h.shell.applyToolLifecycle(alloc, .{ .progress = .{ .id = second, .text = "● Running " ++ b } });
+        try std.testing.expectEqual(@as(usize, 3), try paintCompactGroup(&h, 3));
+        try std.testing.expectEqual(row, try findRowContaining(&h, "├ Running python3 · 2 calls"));
+        _ = try h.shell.applyToolLifecycle(alloc, .{ .terminal = .{ .id = second, .outcome = .{ .kind = .completed, .summary = "Ran " ++ b } } });
+        try std.testing.expectEqual(@as(usize, 3), try paintCompactGroup(&h, 3));
+        try std.testing.expectEqual(row, try findRowContaining(&h, "├ Ran python3 · 2 calls"));
+        try h.driveResize(70, 22, 4, true);
+        try expectGridContains(&h, "└ Read fixed-point fixture");
+    }
+}
+
 test "compact tool rows join a plain progress command with an earlier running command before paint" {
     const alloc = std.testing.allocator;
     var h = try Harness.init(alloc, 60, 15, 3);

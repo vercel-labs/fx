@@ -72,6 +72,7 @@ const close_latch = @import("close_latch.zig");
 const child_wait = @import("child_wait.zig");
 const signal_disposition = @import("signal_disposition.zig");
 const child_env = @import("../child_env/child_env.zig");
+const experiments = @import("../config/experiments.zig");
 const process_tree = @import("../execution/process_tree.zig");
 
 /// The `std.process.RunOptions` fields that fx's callers set.
@@ -454,7 +455,7 @@ pub fn spawnOutliving(io: std.Io, given: std.process.SpawnOptions, why: Outlives
 /// the socket and token of this fx's own bridge, which are never the outer
 /// ones. Both copies are made in `arena`. When fx's environment holds the
 /// names and cannot be read, the child does not start (`RULES.md` R4.2).
-/// When it holds neither name, `options` is unchanged, so a start pays
+/// When it holds none of the names, `options` is unchanged, so a start pays
 /// nothing.
 fn withoutInheritedBridgeNames(arena: std.mem.Allocator, options: std.process.SpawnOptions) error{ OutOfMemory, AccessDenied }!std.process.SpawnOptions {
     return withoutBridgeNamesOf(arena, options, io_mod.cloneEnvironMap);
@@ -467,19 +468,32 @@ fn withoutBridgeNamesOf(
     options: std.process.SpawnOptions,
     comptime readOwn: fn (std.mem.Allocator) io_mod.CloneEnvironMapError!std.process.Environ.Map,
 ) error{ OutOfMemory, AccessDenied }!std.process.SpawnOptions {
-    const own_socket = io_mod.getenv(child_env.bridge_socket_name);
-    const own_token = io_mod.getenv(child_env.bridge_token_name);
-    if (own_socket == null and own_token == null) return options;
+    // The names that hold fx's access: `FX_SOCKET` and `FX_TOKEN` while the
+    // experiment is on, or while they hold the older names' values, so a
+    // person's own values pass through while it is off.
+    const names = child_env.bridge_variable_names;
+    const tell: child_env.Tell = .{ .identity = experiments.on(.child_cooperation) };
+    var own: [names.len]?[]const u8 = undefined;
+    for (names, &own) |name, *value| value.* = io_mod.getenv(name);
+    const held = child_env.holdsAccess(tell, &own);
+    var holds_any = false;
+    for (held, own) |flag, value| holds_any = holds_any or (flag and value != null);
+    if (!holds_any) return options;
     // Made in `arena` only when the child's environment changes, so a start
     // that keeps its options allocates nothing.
     var environment: std.process.Environ.Map = undefined;
     if (options.environ_map) |given| {
-        const socket_inherited = holdsValue(given, child_env.bridge_socket_name, own_socket);
-        const token_inherited = holdsValue(given, child_env.bridge_token_name, own_token);
-        if (!socket_inherited and !token_inherited) return options;
+        var inherited: [names.len]bool = undefined;
+        var inherits_any = false;
+        for (names, own, held, &inherited) |name, value, flag, *out| {
+            out.* = flag and holdsValue(given, name, value);
+            inherits_any = inherits_any or out.*;
+        }
+        if (!inherits_any) return options;
         environment = try given.clone(arena);
-        if (socket_inherited) _ = environment.swapRemove(child_env.bridge_socket_name);
-        if (token_inherited) _ = environment.swapRemove(child_env.bridge_token_name);
+        for (names, inherited) |name, flag| {
+            if (flag) _ = environment.swapRemove(name);
+        }
     } else {
         environment = readOwn(arena) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
@@ -488,7 +502,7 @@ fn withoutBridgeNamesOf(
                 return error.AccessDenied;
             },
         };
-        child_env.removeBridgeNames(&environment);
+        child_env.removeBridgeNames(&environment, tell);
     }
     const kept = try arena.create(std.process.Environ.Map);
     kept.* = environment;
@@ -1134,30 +1148,48 @@ const OuterAccess = struct {
         extern "c" fn unsetenv(name: [*:0]const u8) c_int;
     };
     const kept_name = "PROCESS_DOOR_TEST_KEPT";
+    /// `child_env.bridge_variable_names`, each socket before its token.
+    const names = [_][:0]const u8{ "FX_SOCKET", "FX_TOKEN", "FX_MCP_CALL_SOCKET", "FX_MCP_CALL_TOKEN" };
     view: std.process.Environ.Map,
 
+    fn outerValue(index: usize) [:0]const u8 {
+        return if (index % 2 == 0) "/tmp/fx-mcp-outer/s" else "outer-token";
+    }
+
     fn set() !OuterAccess {
-        if (c.setenv(child_env.bridge_socket_name, "/tmp/fx-mcp-outer/s", 1) != 0) return error.SetenvFailed;
-        if (c.setenv(child_env.bridge_token_name, "outer-token", 1) != 0) return error.SetenvFailed;
+        for (names, child_env.bridge_variable_names) |name, bridge_name| std.debug.assert(std.mem.eql(u8, name, bridge_name));
+        for (names, 0..) |name, index| {
+            if (c.setenv(name, outerValue(index), 1) != 0) return error.SetenvFailed;
+        }
         if (c.setenv(kept_name, "kept", 1) != 0) return error.SetenvFailed;
         var view = try io_mod.cloneEnvironMap(std.testing.allocator);
         errdefer view.deinit();
-        try view.put(child_env.bridge_socket_name, "/tmp/fx-mcp-outer/s");
-        try view.put(child_env.bridge_token_name, "outer-token");
+        for (names, 0..) |name, index| try view.put(name, outerValue(index));
         try view.put(kept_name, "kept");
         return .{ .view = view };
+    }
+
+    /// Gives `name` the value `value` in this process's environment and fx's view of it.
+    fn put(self: *OuterAccess, name: [:0]const u8, value: [:0]const u8) !void {
+        try self.view.put(name, value);
+        if (c.setenv(name, value, 1) != 0) return error.SetenvFailed;
+    }
+
+    /// Takes `name` away from this process's environment and fx's view of it.
+    fn drop(self: *OuterAccess, name: [:0]const u8) !void {
+        _ = self.view.swapRemove(name);
+        if (c.unsetenv(name) != 0) return error.UnsetenvFailed;
     }
 
     fn restore(self: *OuterAccess) void {
         io_mod.resetEnvironForTest();
         self.view.deinit();
-        _ = c.unsetenv(child_env.bridge_socket_name);
-        _ = c.unsetenv(child_env.bridge_token_name);
+        for (names) |name| _ = c.unsetenv(name);
         _ = c.unsetenv(kept_name);
     }
 };
 
-const show_access = "printf '%s|%s|%s' \"$FX_MCP_CALL_SOCKET\" \"$FX_MCP_CALL_TOKEN\" \"$PROCESS_DOOR_TEST_KEPT\"";
+const show_access = "printf '%s|%s|%s|%s|%s' \"$FX_SOCKET\" \"$FX_TOKEN\" \"$FX_MCP_CALL_SOCKET\" \"$FX_MCP_CALL_TOKEN\" \"$PROCESS_DOOR_TEST_KEPT\"";
 
 test "a child with no environment of its own gets none of the fx mcp call access fx inherited, and the rest" {
     if (comptime !can_start) return error.SkipZigTest;
@@ -1168,7 +1200,45 @@ test "a child with no environment of its own gets none of the fx mcp call access
     const result = try run(std.testing.allocator, std.testing.io, .{ .argv = &.{ "/bin/sh", "-c", show_access } });
     defer std.testing.allocator.free(result.stdout);
     defer std.testing.allocator.free(result.stderr);
-    try std.testing.expectEqualStrings("||kept", result.stdout);
+    try std.testing.expectEqualStrings("||||kept", result.stdout);
+}
+
+test "while child_cooperation is off, a child loses an outer fx's access under every name, with or without this fx's own, and keeps a person's own FX_SOCKET and FX_TOKEN" {
+    if (comptime !can_start) return error.SkipZigTest;
+    experiments.forceForTest(.child_cooperation, false);
+    defer experiments.forceForTest(.child_cooperation, true);
+    var outer = try OuterAccess.set();
+    defer outer.restore();
+    io_mod.setEnvironMap(&outer.view);
+
+    // An outer fx told its command where it runs, so fx inherited that
+    // command's access under both pairs.
+    const Case = enum { inherited, changed_copy, registered };
+    for ([_]Case{ .inherited, .changed_copy, .registered }) |case| {
+        var given = try io_mod.cloneEnvironMap(std.testing.allocator);
+        defer given.deinit();
+        // As the bridge gives a command it registered: this fx's own access, under the older names only.
+        if (case == .registered) {
+            try given.put("FX_MCP_CALL_SOCKET", "/tmp/fx-mcp-inner/s");
+            try given.put("FX_MCP_CALL_TOKEN", "inner-token");
+        }
+        const result = try run(std.testing.allocator, std.testing.io, .{ .argv = &.{ "/bin/sh", "-c", show_access }, .environ_map = if (case == .inherited) null else &given });
+        defer std.testing.allocator.free(result.stdout);
+        defer std.testing.allocator.free(result.stderr);
+        try std.testing.expectEqualStrings(if (case == .registered) "||/tmp/fx-mcp-inner/s|inner-token|kept" else "||||kept", result.stdout);
+    }
+
+    // A person's own FX_SOCKET and FX_TOKEN, for another tool, hold values of their own.
+    try outer.put("FX_SOCKET", "/tmp/own-tool/s");
+    try outer.put("FX_TOKEN", "own-token");
+    for ([_]bool{ false, true }) |own_map| {
+        var given = try io_mod.cloneEnvironMap(std.testing.allocator);
+        defer given.deinit();
+        const result = try run(std.testing.allocator, std.testing.io, .{ .argv = &.{ "/bin/sh", "-c", show_access }, .environ_map = if (own_map) &given else null });
+        defer std.testing.allocator.free(result.stdout);
+        defer std.testing.allocator.free(result.stderr);
+        try std.testing.expectEqualStrings("/tmp/own-tool/s|own-token|||kept", result.stdout);
+    }
 }
 
 test "a child that outlives fx gets none of the fx mcp call access fx inherited" {
@@ -1184,7 +1254,7 @@ test "a child that outlives fx gets none of the fx mcp call access fx inherited"
     const seen = try reader.interface.allocRemaining(std.testing.allocator, .limited(256));
     defer std.testing.allocator.free(seen);
     _ = try child.wait(io);
-    try std.testing.expectEqualStrings("||kept", seen);
+    try std.testing.expectEqualStrings("||||kept", seen);
 }
 
 test "a child given a changed copy of fx's environment gets none of the fx mcp call access fx inherited, and the rest" {
@@ -1203,9 +1273,10 @@ test "a child given a changed copy of fx's environment gets none of the fx mcp c
     });
     defer std.testing.allocator.free(result.stdout);
     defer std.testing.allocator.free(result.stderr);
-    try std.testing.expectEqualStrings("||kept|given", result.stdout);
+    try std.testing.expectEqualStrings("||||kept|given", result.stdout);
     // The child got a copy: the caller's map still holds what it put there.
-    try std.testing.expectEqualStrings("outer-token", given.get(child_env.bridge_token_name).?);
+    try std.testing.expectEqualStrings("outer-token", given.get("FX_TOKEN").?);
+    try std.testing.expectEqualStrings("outer-token", given.get("FX_MCP_CALL_TOKEN").?);
 }
 
 test "a command given this fx's own fx mcp call access keeps it, though fx inherited an outer fx's" {
@@ -1216,21 +1287,20 @@ test "a command given this fx's own fx mcp call access keeps it, though fx inher
     // As the bridge gives a command it registered: this fx's own socket and token.
     var given = try io_mod.cloneEnvironMap(std.testing.allocator);
     defer given.deinit();
-    try given.put(child_env.bridge_socket_name, "/tmp/fx-mcp-own/s");
-    try given.put(child_env.bridge_token_name, "own-token");
+    for (OuterAccess.names, 0..) |name, index| try given.put(name, if (index % 2 == 0) "/tmp/fx-mcp-own/s" else "own-token");
 
     const result = try run(std.testing.allocator, std.testing.io, .{ .argv = &.{ "/bin/sh", "-c", show_access }, .environ_map = &given });
     defer std.testing.allocator.free(result.stdout);
     defer std.testing.allocator.free(result.stderr);
-    try std.testing.expectEqualStrings("/tmp/fx-mcp-own/s|own-token|kept", result.stdout);
+    try std.testing.expectEqualStrings("/tmp/fx-mcp-own/s|own-token|/tmp/fx-mcp-own/s|own-token|kept", result.stdout);
 }
 
-test "a child loses an outer fx's mcp call token that fx inherited without the socket" {
+test "a child loses an outer fx's mcp call tokens that fx inherited without the sockets" {
     if (comptime !can_start) return error.SkipZigTest;
     var outer = try OuterAccess.set();
     defer outer.restore();
-    _ = outer.view.swapRemove(child_env.bridge_socket_name);
-    if (OuterAccess.c.unsetenv(child_env.bridge_socket_name) != 0) return error.UnsetenvFailed;
+    try outer.drop("FX_SOCKET");
+    try outer.drop("FX_MCP_CALL_SOCKET");
     io_mod.setEnvironMap(&outer.view);
     var given = try io_mod.cloneEnvironMap(std.testing.allocator);
     defer given.deinit();
@@ -1239,7 +1309,7 @@ test "a child loses an outer fx's mcp call token that fx inherited without the s
         const result = try run(std.testing.allocator, std.testing.io, .{ .argv = &.{ "/bin/sh", "-c", show_access }, .environ_map = environment });
         defer std.testing.allocator.free(result.stdout);
         defer std.testing.allocator.free(result.stderr);
-        try std.testing.expectEqualStrings("||kept", result.stdout);
+        try std.testing.expectEqualStrings("||||kept", result.stdout);
     }
 }
 
@@ -1250,7 +1320,8 @@ test "a start whose own environment holds none of the fx mcp call values fx inhe
     // As the bridge gives a command it registered: an environment of its own with this fx's own socket.
     var given = std.process.Environ.Map.init(std.testing.allocator);
     defer given.deinit();
-    try given.put(child_env.bridge_socket_name, "/tmp/fx-mcp-own/s");
+    try given.put("FX_SOCKET", "/tmp/fx-mcp-own/s");
+    try given.put("FX_MCP_CALL_SOCKET", "/tmp/fx-mcp-own/s");
     const options: std.process.SpawnOptions = .{ .argv = &.{"/bin/true"}, .environ_map = &given };
     // Every allocation fails, so a start that keeps its options passes only when it allocates nothing.
     const kept = try withoutBridgeNamesOf(std.testing.failing_allocator, options, io_mod.cloneEnvironMap);
@@ -1272,9 +1343,8 @@ test "a child with no environment of its own does not start when fx's environmen
     const options: std.process.SpawnOptions = .{ .argv = &.{"/bin/true"} };
     try std.testing.expectError(error.AccessDenied, withoutBridgeNamesOf(arena, options, unreadable));
 
-    // With neither name in fx's environment, a start reads nothing and keeps its options.
-    _ = outer.view.swapRemove(child_env.bridge_socket_name);
-    _ = outer.view.swapRemove(child_env.bridge_token_name);
+    // With none of the names in fx's environment, a start reads nothing and keeps its options.
+    for (OuterAccess.names) |name| _ = outer.view.swapRemove(name);
     const kept = try withoutBridgeNamesOf(arena, options, unreadable);
     try std.testing.expect(kept.environ_map == null);
 }

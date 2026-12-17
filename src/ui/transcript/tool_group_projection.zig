@@ -2276,7 +2276,7 @@ fn isShellCommandCall(scratch: std.mem.Allocator, record: *const ToolDetailRecor
     if (record.activity_kind != .command) return false;
     if (std.mem.eql(u8, record.tool_name, "monitor")) return monitorCommandArg(scratch, record) != null;
     if (record.command_display != null) return true;
-    if (std.mem.eql(u8, record.tool_name, "shell") or std.mem.eql(u8, record.tool_name, "run_command")) return true;
+    if (isCommandRequest(record)) return true;
     return storyArgString(scratch, record, "command") != null or storyArgString(scratch, record, "session_id") != null;
 }
 
@@ -3334,6 +3334,9 @@ const StoryRow = struct {
     count: usize = 1,
     /// Calls the model is still writing, included in count but not in the diff.
     preparing: usize = 0,
+    /// A writing label can cover a completed command between two starts
+    /// in a batch. The completed command still joins its earlier repeats.
+    covered_command_key: ?[]const u8 = null,
     /// How many of the calls that share the row failed.
     failures: usize = 0,
     /// The folders a search row looked in, each once, in the order of its
@@ -3409,6 +3412,14 @@ const StoryRow = struct {
     /// to (`groupStaysOpen`), so a command row that ran still reads as
     /// running (`openRowPhrase`).
     group_open: bool = false,
+
+    fn showPreparing(self: *StoryRow, entry: TranscriptEntry, detail: *const ToolDetailRecord, status_index: usize, calls: usize) void {
+        self.entry = entry;
+        self.detail = detail;
+        self.status_index = status_index;
+        self.count += calls;
+        self.preparing += calls;
+    }
 };
 
 /// The name a call adds to a `.read`, `.search`, `.more_output`,
@@ -7112,22 +7123,21 @@ fn collectStoryRows(
             try unshown.put(scratch, entry_id, {});
             continue :calls;
         };
-        const preparing = if (detail) |record| isPendingRequest(record) else false;
+        const preparing = if (detail) |record| try showsPreparingStatus(scratch, entry, record) else false;
         const identity = try liveIdentity(scratch, entry, detail, details, output_sources);
         if (detail) |record| {
-            if (try preparingRow(scratch, rows.items, entry, record, identity)) |row| {
+            const continued = if (preparing) try preparingRow(scratch, rows.items, entry, record, identity) else null;
+            if (continued) |row| {
                 if (rechecksEndedCommand(scratch, row.detail, record)) {
                     try unshown.put(scratch, entry_id, {});
                     continue :calls;
                 }
                 // A queued call must not cover a running command or a failed attempt.
                 if (identity.kind == .session or storyCallFailed(row.detail)) continue :calls;
+                if (identity.kind == .single and row.background != null and isCommandRequest(record)) continue :calls;
                 if (row.detail) |previous| if (previous.outcome == null and !isPendingRequest(previous)) continue :calls;
-                row.entry = entry;
-                row.detail = record;
-                row.status_index = status_index;
-                row.count += 1;
-                row.preparing += 1;
+                if (row.preparing == 0 and isCommandRequest(record)) row.covered_command_key = try repeatKey(scratch, row);
+                row.showPreparing(entry, record, status_index, 1);
                 continue :calls;
             }
             if (!preparing and !shown and waitsForTarget(rows.items, record, identity)) {
@@ -7259,17 +7269,27 @@ fn liveIdentity(scratch: std.mem.Allocator, entry: TranscriptEntry, detail: ?*co
     return reopenedRecordIdentity(scratch, detail, output);
 }
 
+/// Promotion can leave the writing label in place until the first progress
+/// event. Keep the same layout during that frame.
+fn showsPreparingStatus(scratch: std.mem.Allocator, entry: TranscriptEntry, record: *const ToolDetailRecord) !bool {
+    if (isPendingRequest(record)) return true;
+    if (record.outcome != null or record.provider_executed or record.activity_kind != .command) return false;
+    return std.mem.startsWith(u8, try entryStatus(scratch, entry) orelse "", tooling_presentation.pending_command_label);
+}
+
+fn isCommandRequest(record: *const ToolDetailRecord) bool {
+    return std.mem.eql(u8, record.tool_name, "shell") or std.mem.eql(u8, record.tool_name, "run_command");
+}
+
 /// Before the arguments identify a file, show the activity in the last
 /// compatible row. A different target earns its own row once known.
 fn preparingRow(scratch: std.mem.Allocator, rows: []StoryRow, entry: TranscriptEntry, record: *const ToolDetailRecord, identity: StoryIdentity) !?*StoryRow {
-    if (rows.len == 0 or record.outcome != null or record.provider_executed) return null;
-    if (!isPendingRequest(record) and !(record.activity_kind == .command and
-        std.mem.startsWith(u8, try entryStatus(scratch, entry) orelse "", tooling_presentation.pending_command_label))) return null;
+    if (rows.len == 0) return null;
     if (identity.kind == .session) {
         for (rows) |*row| if (sharesStoryRow(row.identity, identity) or std.mem.eql(u8, row.session, identity.key)) return row;
         return sessionRunRow(rows, record);
     }
-    if (std.mem.eql(u8, record.tool_name, "shell") or std.mem.eql(u8, record.tool_name, "run_command")) {
+    if (isCommandRequest(record)) {
         const last = &rows[rows.len - 1];
         const previous = last.detail orelse return null;
         if (identity.kind == .command) {
@@ -7296,6 +7316,34 @@ fn preparingRow(scratch: std.mem.Allocator, rows: []StoryRow, entry: TranscriptE
     return pendingCallRow(scratch, rows, entry, record);
 }
 
+/// Match a new shell request against the same unclipped label its running
+/// row will use. A short command keeps its arguments, so the program alone
+/// is not enough to match it. Exact repeats already joined in preparingRow.
+fn preparingCommandIndex(scratch: std.mem.Allocator, row: *const StoryRow, kept: []const StoryRow, firsts: *const std.StringHashMapUnmanaged(usize)) !?usize {
+    if (row.preparing == 0 or row.preparing != row.count or kept.len == 0) return null;
+    const record = row.detail orelse return null;
+    if (!isCommandRequest(record)) return null;
+    if (row.identity.kind == .command) {
+        const command = row.identity.key;
+        const steps = try shortCommandSteps(scratch, command, command) orelse return null;
+        const key = try formatShortPhrase(scratch, .{ .label = "Ran ", .short = steps }, "");
+        return firsts.get(key);
+    }
+    // Until there is a command, show the writing state in the most recent
+    // command row. A distinct label gets its own row once it is known.
+    if (row.identity.kind != .single or storyHasArgs(record)) return null;
+    var i = kept.len;
+    while (i > 0) {
+        i -= 1;
+        const earlier = &kept[i];
+        switch (earlier.identity.kind) {
+            .command, .commands, .session => if (earlier.failures == 0 and !storyCallFailed(earlier.detail)) return i,
+            else => {},
+        }
+    }
+    return null;
+}
+
 /// Identical successful rows also fold after a paint, as they do on resume.
 fn joinRepeatedRows(scratch: std.mem.Allocator, rows: *std.ArrayList(StoryRow)) !void {
     // Where the first row with each key went among the kept rows.
@@ -7305,6 +7353,14 @@ fn joinRepeatedRows(scratch: std.mem.Allocator, rows: *std.ArrayList(StoryRow)) 
     try firsts.ensureTotalCapacity(scratch, @intCast(rows.items.len));
     var kept: usize = 0;
     for (rows.items) |row| {
+        if (try preparingCommandIndex(scratch, &row, rows.items[0..kept], &firsts)) |index| {
+            const earlier = &rows.items[index];
+            // Leave running work visible. The header already counts queued calls.
+            if (earlier.background == null and earlier.identity.kind != .session and earlier.detail.?.outcome == .completed) {
+                earlier.showPreparing(row.entry, row.detail.?, row.status_index, row.count);
+            }
+            continue;
+        }
         if (try repeatKey(scratch, &row)) |key| {
             const first = try firsts.getOrPut(scratch, key);
             if (first.found_existing) {
@@ -7338,6 +7394,7 @@ const repeat_key_cols = std.math.maxInt(u16);
 /// keeps its own, including failures, retries and background sessions.
 fn repeatKey(scratch: std.mem.Allocator, row: *const StoryRow) !?[]const u8 {
     const record = row.detail orelse return null;
+    if (row.preparing > 0 and isCommandRequest(record)) return row.covered_command_key;
     if (isPendingRequest(record)) return null;
     // A second sequence has already earned a row before its final command
     // makes it look like the first. Do not take that row back.
@@ -7574,7 +7631,7 @@ fn preparingRowText(scratch: std.mem.Allocator, row: *const StoryRow, style: Sum
     current.search_paths = .empty;
     current.group_open = false;
     const text = try singleActionText(scratch, &current, style);
-    const completed = row.count -| row.preparing;
+    const completed = rowCalls(row) -| row.preparing;
     var body = text.body;
     if (row.identity.kind == .edit and completed > 0 and row.named_paths.items.len > 0 and
         (std.mem.eql(u8, body, tooling_presentation.pending_edit_bare_label) or std.mem.eql(u8, body, tooling_presentation.pending_write_bare_label)))
@@ -16394,6 +16451,86 @@ test "a repeat after a read updates the first command row while running and afte
     defer alloc.free(failed);
     try std.testing.expect(std.mem.find(u8, failed, "├ Ran sh check.sh\n├ Read a.txt\n└ Exited 1 sh check.sh") != null);
     try std.testing.expect(std.mem.find(u8, failed, "missing file") != null);
+}
+
+test "only a matching compact command label reuses a completed row across a read" {
+    const alloc = std.testing.allocator;
+    const first = "python3 -c 'print(1)'";
+    const second = "python3 -c 'print(2)'";
+    const long = "python3 -c 'print(1234567890)' --input some/very/long/file/name/input.txt";
+    const next = "python3 -c 'print(1234567890)' --input some/very/long/file/name/other.txt";
+    const Case = struct { before: []const u8, after: []const u8, failed: bool = false, joins: bool };
+    inline for ([_]Case{
+        .{ .before = long, .after = next, .joins = true },
+        .{ .before = long, .after = next, .failed = true, .joins = false },
+        .{ .before = first, .after = second, .joins = false },
+        .{ .before = long, .after = second, .joins = false },
+    }) |case| {
+        const entries = [_]TranscriptEntry{
+            .{ .raw_bytes = .{ .id = 1, .bytes = (if (case.failed) "● Exited 1 " else "● Ran ") ++ case.before ++ "\n", .class = .tool_status } },
+            .{ .raw_bytes = .{ .id = 2, .bytes = "● Read a.txt\n", .class = .tool_status } },
+            .{ .raw_bytes = .{ .id = 3, .bytes = "● Writing a command\n", .class = .tool_status } },
+        };
+        var details = [_]ToolDetailRecord{
+            storyCommandDetail(1, "{\"command\":\"" ++ case.before ++ "\"}", if (case.failed) 1 else 0, null),
+            storyReadDetailForTest(2, "a.txt"),
+            .{ .entry_id = 3, .tool_name = @constCast("run_command"), .activity_kind = .command, .arguments_json = @constCast("{\"command\":\"" ++ case.after ++ "\"}"), .streaming = true },
+        };
+        details[0].command_display = @constCast(case.before);
+        details[0].compact_row_shown = true;
+        const text = try groupTextForTest(alloc, &entries, &details);
+        defer alloc.free(text);
+        if (case.joins) {
+            try std.testing.expectEqualStrings("├ Writing a command: python3 · 1 completed\n└ Read a.txt", childLinesForTest(text));
+        } else {
+            try std.testing.expect(std.mem.endsWith(u8, childLinesForTest(text), "├ Read a.txt\n└ Writing a command: python3"));
+            if (case.failed) try std.testing.expect(std.mem.find(u8, text, "Exited 1 python3") != null);
+        }
+    }
+}
+
+test "a shell check before it names the session leaves the background status visible" {
+    const alloc = std.testing.allocator;
+    const entries = [_]TranscriptEntry{
+        .{ .raw_bytes = .{ .id = 1, .bytes = "● Still running sleep 3\n", .class = .tool_status } },
+        .{ .raw_bytes = .{ .id = 2, .bytes = "● Read a.txt\n", .class = .tool_status } },
+        .{ .raw_bytes = .{ .id = 3, .bytes = "● Writing a command\n", .class = .tool_status } },
+    };
+    var details = [_]ToolDetailRecord{
+        storyCommandDetail(1, "{\"command\":\"sleep 3\"}", 0, null),
+        storyReadDetailForTest(2, "a.txt"),
+        .{ .entry_id = 3, .tool_name = @constCast("shell"), .activity_kind = .command, .streaming = true },
+    };
+    details[0].command_display = @constCast("sleep 3");
+    for ([_]?[]const u8{ null, "{\"action\":\"interact\",\"session_id\":\"shell-1\"}" }) |args| {
+        details[2].arguments_json = @constCast(args);
+        const text = try groupTextForTest(alloc, &entries, &details);
+        defer alloc.free(text);
+        try std.testing.expectEqualStrings("├ Still running sleep 3\n└ Read a.txt", childLinesForTest(text));
+        try std.testing.expect(std.mem.find(u8, text, "preparing 1 call") != null);
+    }
+}
+
+test "a batch keeps the first command row between one completion and the next start" {
+    const alloc = std.testing.allocator;
+    const prefix = "python3 check.py --input desktop/src/long-path-to-the-source/";
+    const entries = [_]TranscriptEntry{
+        .{ .raw_bytes = .{ .id = 1, .bytes = "● Ran " ++ prefix ++ "a.txt\n", .class = .tool_status } },
+        .{ .raw_bytes = .{ .id = 2, .bytes = "● Read a.txt\n", .class = .tool_status } },
+        .{ .raw_bytes = .{ .id = 3, .bytes = "● Ran " ++ prefix ++ "b.txt\n", .class = .tool_status } },
+        .{ .raw_bytes = .{ .id = 4, .bytes = "● Writing a command\n", .class = .tool_status } },
+    };
+    var details = [_]ToolDetailRecord{
+        storyCommandDetail(1, "{\"command\":\"" ++ prefix ++ "a.txt\"}", 0, null),
+        storyReadDetailForTest(2, "a.txt"),
+        storyCommandDetail(3, "{\"command\":\"" ++ prefix ++ "b.txt\"}", 0, null),
+        .{ .entry_id = 4, .tool_name = @constCast("shell"), .activity_kind = .command, .arguments_json = @constCast("{\"command\":\"" ++ prefix ++ "c.txt\"}"), .streaming = true },
+    };
+    details[0].command_display = @constCast(prefix ++ "a.txt");
+    details[2].command_display = @constCast(prefix ++ "b.txt");
+    const text = try groupTextForTest(alloc, &entries, &details);
+    defer alloc.free(text);
+    try std.testing.expectEqualStrings("├ Writing a command: python3 check.py · 2 completed\n└ Read a.txt", childLinesForTest(text));
 }
 
 test "a running pair of git grep calls stays on the earlier git grep row" {

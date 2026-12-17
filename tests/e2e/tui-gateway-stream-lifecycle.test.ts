@@ -23,7 +23,8 @@ import { waitForFileState, waitForPath, withoutEscapes } from "./fixtures/shared
 import { CYBER_POLICY_LINK, CYBER_POLICY_REFUSAL } from "./fixtures/provider-refusals";
 import { traceReportNames, waitForNewTraceReport } from "./trace-report";
 import { paddedPng, solidGif, solidPng } from "./fixtures/image-encoding";
-import { bearer, rotateFxLogin, signInFxLoginToTeam, startFakeIssuer, unauthorized, writeFxLogin } from "./fx-login-fakes";
+import { bearer, FX_LOGIN_TEAM_ID, rotateFxLogin, signInFxLoginToTeam, startFakeIssuer, unauthorized, writeFxLogin } from "./fx-login-fakes";
+import { signInKeyedFxLogin } from "./fx-login-store";
 import { FX_BIN, fxChildEnv, REPO_ROOT } from "../evals/eval-helpers";
 import { closePanel, waitForPanel } from "./info-panel";
 import {
@@ -14720,3 +14721,541 @@ test.skipIf(!tmuxAvailable())("oversized paused code block shows received rows o
     failEndGate.release();
   }
 }, 90_000);
+
+describe("root-chat model-switch recovery after definitive model_not_found", () => {
+  const ALPHA = "alpha-provider/model-alpha";
+  const BETA = "beta-provider/model-beta";
+  const GAMMA = "gamma-provider/model-gamma";
+  const SYNTH_LOGIN_LABEL = "a1";
+  const SYNTH_TOKEN = `tok-${SYNTH_LOGIN_LABEL}-1`;
+
+  function modelEntry(id: string): FakeGatewayModel {
+    return {
+      id,
+      type: "language",
+      tags: ["reasoning", "tool-use"],
+      reasoning_options: [{ type: "effort", values: ["low", "medium", "high"] }],
+      fast_options: [{ type: "toggle" }],
+    };
+  }
+
+  function modelNotFound(model: string): Response {
+    return new Response(
+      JSON.stringify({
+        error: {
+          message: `Model '${model}' not found`,
+          type: "model_not_found",
+          code: "model_not_found",
+        },
+      }),
+      { status: 404, headers: { "content-type": "application/json" } },
+    );
+  }
+
+  function loginLabel(headers: Headers): string {
+    const token = bearer(headers);
+    return token.match(/^tok-([a-z0-9]+)-\d+$/)?.[1] ?? "unknown";
+  }
+
+  async function launchModelRecoveryTui(
+    name: string,
+    options: {
+      denyAlpha: () => boolean;
+      catalogHasAlpha: () => boolean;
+      onRequest?: (req: { body: string; headers: Headers; model: string; team: string; login: string }) => Response | null | undefined;
+    },
+  ) {
+    const dir = realpathSync(mkdtempSync(join(tmpdir(), `fx-model-recovery-${name}-`)));
+    const home = join(dir, "home");
+    const workspace = join(dir, "workspace");
+    const stderrPath = join(dir, "stderr.log");
+    mkdirSync(join(home, ".fx"), { recursive: true });
+    mkdirSync(workspace, { recursive: true });
+    writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ model: ALPHA, auto_upgrade: false }));
+
+    const issuer = startFakeIssuer();
+    writeFxLogin(home, issuer.issuerUrl, SYNTH_TOKEN);
+    const sent: Array<{ model: string; team: string; login: string; status: number; body: string }> = [];
+    let catalogResponsesWithoutAlpha = 0;
+
+    const host = startDynamicFakeGateway(
+      async (body) => {
+        const req = host.requests.at(-1)!;
+        const model = req.headers.get("ai-language-model-id") ?? "";
+        const team = req.headers.get("x-vercel-ai-gateway-team") ?? "";
+        const login = loginLabel(req.headers);
+        const custom = options.onRequest?.({ body, headers: req.headers, model, team, login });
+        if (custom) {
+          sent.push({ model, team, login, status: custom.status, body });
+          return custom;
+        }
+        if (options.denyAlpha() && model === ALPHA) {
+          sent.push({ model, team, login, status: 404, body });
+          return modelNotFound(ALPHA);
+        }
+        sent.push({ model, team, login, status: 200, body });
+        return fakeGatewayFinalText(`REPLY_${sent.length}_${model}`);
+      },
+      {
+        models: () => {
+          const hasAlpha = options.catalogHasAlpha();
+          if (!hasAlpha) catalogResponsesWithoutAlpha += 1;
+          return [
+            ...(hasAlpha ? [modelEntry(ALPHA)] : []),
+            modelEntry(BETA),
+            modelEntry(GAMMA),
+          ];
+        },
+        classifierDecision: "clear",
+      },
+    );
+
+    const tmuxSession = await TmuxSession.create({
+      cmd: `${shellQuote(FX_BIN)} --model ${shellQuote(ALPHA)}`,
+      cwd: workspace,
+      width: 140,
+      height: 40,
+      stderrPath,
+      isolated: true,
+      env: {
+        HOME: home,
+        TMPDIR: dir,
+        FX_DISABLE_KEYCHAIN: "1",
+        FX_E2E_DISABLE_DOTENV: "1",
+        FX_TEST_SKIP_ONBOARDING: "1",
+        FX_AUTO_UPGRADE: "0",
+        FX_SOUND: "0",
+        FX_PERMISSION_MODE: "full-access",
+        FX_GATEWAY_BASE_URL: host.baseUrl,
+        FX_GATEWAY_CHAT_URL: host.chatUrl,
+        FX_TEST_GATEWAY_CHAT_URL: host.chatUrl,
+        FX_TEST_OAUTH_ISSUER_URL: issuer.issuerUrl,
+        FX_OAUTH_CLIENT_ID: "test-client",
+        FX_NO_OPEN_BROWSER: "1",
+      },
+    });
+    await tmuxSession.waitForComposer(TIMEOUT);
+
+    const cleanup = async () => {
+      await tmuxSession.kill();
+      host.stop();
+      issuer.stop();
+      rmSync(dir, { recursive: true, force: true });
+    };
+
+    return {
+      tmuxSession,
+      host,
+      sent,
+      workspace,
+      catalogResponsesWithoutAlpha: () => catalogResponsesWithoutAlpha,
+      stderrPath,
+      cleanup,
+    };
+  }
+
+  test.skipIf(!tmuxAvailable())(
+    "typed /model during definitive 404 model_not_found (alpha absent from catalog) resumes failed call once, handles second 404 without looping, and never sends on same or invalid model",
+    async () => {
+      let denyAlpha = false;
+      let denyBeta = false;
+      const run = await launchModelRecoveryTui("design-b-typed", {
+        denyAlpha: () => denyAlpha,
+        catalogHasAlpha: () => false,
+        onRequest: ({ model }) => {
+          if (denyBeta && model === BETA) return modelNotFound(BETA);
+          return undefined;
+        },
+      });
+      try {
+        // Control: initial turn on team A with alpha succeeds.
+        await run.tmuxSession.sendText("MREC_B_INIT");
+        await run.tmuxSession.waitForReplyAndTurnEnd(`REPLY_1_${ALPHA}`, TIMEOUT);
+
+        // Definitive 404 model_not_found on alpha (also absent from returned catalog).
+        denyAlpha = true;
+        const prompt1 = "MREC_B_TYPED_PROMPT";
+        await run.tmuxSession.sendText(prompt1);
+        await run.tmuxSession.waitForAllText(
+          [`Model '${ALPHA}' not found`, "The provider rejected this request · press Esc"],
+          TIMEOUT,
+        );
+        expect(run.sent).toHaveLength(2);
+
+        // Opening and cancelling /model picker proves catalog without ALPHA was fetched and sends nothing.
+        await run.tmuxSession.sendText("/model");
+        const pickerPane = await run.tmuxSession.waitForAllText(["esc close", BETA, GAMMA], TIMEOUT);
+        expect(run.catalogResponsesWithoutAlpha()).toBeGreaterThanOrEqual(1);
+        const pickerSection = pickerPane.slice(pickerPane.lastIndexOf("models"));
+        expect(pickerSection).toContain(BETA);
+        expect(pickerSection).toContain(GAMMA);
+        expect(pickerSection).not.toContain(ALPHA);
+        await run.tmuxSession.sendKeys("Escape");
+        await run.tmuxSession.waitForPane((pane) => !pane.includes("esc close") && hasEmptyComposer(pane), TIMEOUT);
+        expect(run.sent).toHaveLength(2);
+
+        // Choosing the SAME rejected model or an UNLISTED/INVALID typed model sends NOTHING.
+        await run.tmuxSession.sendText(`/model ${ALPHA}`);
+        await run.tmuxSession.waitForText(`Next turn will use ${ALPHA} (`, TIMEOUT);
+        await run.tmuxSession.sendText("/model invalid-provider/not-in-catalog");
+        await run.tmuxSession.waitForText("Next turn will use invalid-provider/not-in-catalog (", TIMEOUT);
+        expect(run.sent).toHaveLength(2);
+
+        // Deliberate valid DIFFERENT model (beta) resumes the failed call ONCE on the same turn — no Esc, no second Enter!
+        await run.tmuxSession.sendText(`/model ${BETA} low normal`);
+        const resumedPane = await run.tmuxSession.waitForReplyAndTurnEnd(`REPLY_3_${BETA}`, TIMEOUT);
+        expect(resumedPane).toContain(`Continuing with ${BETA} (`);
+        expect(resumedPane).not.toContain(`Next turn will use ${BETA} (`);
+        expect(resumedPane).not.toContain("Waiting request still targets");
+        expect(resumedPane).not.toContain("Model unavailable · Enter retries");
+
+        expect(run.sent.map((c) => `${c.login}/${c.team}/${c.model}/${c.status}`)).toEqual([
+          `${SYNTH_LOGIN_LABEL}/${FX_LOGIN_TEAM_ID}/${ALPHA}/200`,
+          `${SYNTH_LOGIN_LABEL}/${FX_LOGIN_TEAM_ID}/${ALPHA}/404`,
+          `${SYNTH_LOGIN_LABEL}/${FX_LOGIN_TEAM_ID}/${BETA}/200`,
+        ]);
+        expect(run.sent[2]!.body).toContain(prompt1);
+
+        // Second model rejection: beta ALSO fails with 404 -> waits again (no loop!) -> deliberate pick of gamma succeeds once.
+        denyBeta = true;
+        const prompt2 = "MREC_B_SECOND_404";
+        await run.tmuxSession.sendText(prompt2);
+        await run.tmuxSession.waitForAllText(
+          [`Model '${BETA}' not found`, "The provider rejected this request · press Esc"],
+          TIMEOUT,
+        );
+        expect(run.sent).toHaveLength(4);
+        // Picking gamma resumes step 0 once on gamma.
+        await run.tmuxSession.sendText(`/model ${GAMMA} low normal`);
+        const gammaPane = await run.tmuxSession.waitForReplyAndTurnEnd(`REPLY_5_${GAMMA}`, TIMEOUT);
+        expect(gammaPane).toContain(`Continuing with ${GAMMA} (`);
+        expect(gammaPane).not.toContain(`Next turn will use ${GAMMA} (`);
+        expect(run.sent.map((c) => `${c.login}/${c.team}/${c.model}/${c.status}`)).toEqual([
+          `${SYNTH_LOGIN_LABEL}/${FX_LOGIN_TEAM_ID}/${ALPHA}/200`,
+          `${SYNTH_LOGIN_LABEL}/${FX_LOGIN_TEAM_ID}/${ALPHA}/404`,
+          `${SYNTH_LOGIN_LABEL}/${FX_LOGIN_TEAM_ID}/${BETA}/200`,
+          `${SYNTH_LOGIN_LABEL}/${FX_LOGIN_TEAM_ID}/${BETA}/404`,
+          `${SYNTH_LOGIN_LABEL}/${FX_LOGIN_TEAM_ID}/${GAMMA}/200`,
+        ]);
+        expect(run.sent[4]!.body).toContain(prompt2);
+        expect(readFileSync(run.stderrPath, "utf8")).toBe("");
+      } finally {
+        await run.cleanup();
+      }
+    },
+    TIMEOUT * 3,
+  );
+
+  test.skipIf(!tmuxAvailable())(
+    "post-tool 404 via interactive picker runs tool once, plus Esc prompt/draft preservation and ordinary 400 / transient 503 / idle controls",
+    async () => {
+      let denyAlpha = false;
+      let ordinaryBadRequest = false;
+      let transientDropsLeft = 0;
+      let toolPhase: "idle" | "emit_write" | "fail_step1" | "done" = "idle";
+      let writeToolCalls = 0;
+      const run = await launchModelRecoveryTui("design-b-picker-and-controls", {
+        denyAlpha: () => denyAlpha,
+        catalogHasAlpha: () => true,
+        onRequest: ({ body, model }) => {
+          if (toolPhase === "emit_write" && body.includes("MREC_B_TOOL_PROMPT")) {
+            toolPhase = "fail_step1";
+            writeToolCalls += 1;
+            return fakeGatewayToolCall("call_write_once", "write_file", {
+              path: "edited.txt",
+              content: "ATLAS_TITLE_V1\n",
+            });
+          }
+          if (toolPhase === "fail_step1" && model === ALPHA) {
+            return modelNotFound(ALPHA);
+          }
+          if (toolPhase === "fail_step1" && model === BETA) {
+            toolPhase = "done";
+            return fakeGatewayFinalText("POST_TOOL_RESUMED_ON_BETA");
+          }
+          if (ordinaryBadRequest) {
+            ordinaryBadRequest = false;
+            return new Response(
+              JSON.stringify({ error: { message: "unsupported parameter" } }),
+              { status: 400, headers: { "content-type": "application/json" } },
+            );
+          }
+          if (transientDropsLeft > 0) {
+            transientDropsLeft -= 1;
+            return new Response("upstream unavailable", { status: 503 });
+          }
+          return undefined;
+        },
+      });
+      try {
+        // Control 1: idle switch works cleanly.
+        await run.tmuxSession.sendText(`/model ${BETA} low normal`);
+        await run.tmuxSession.waitForText(`Switched to ${BETA} (`, TIMEOUT);
+        await run.tmuxSession.sendText("MREC_B_IDLE");
+        await run.tmuxSession.waitForReplyAndTurnEnd(`REPLY_1_${BETA}`, TIMEOUT);
+        await run.tmuxSession.sendText(`/model ${ALPHA} low normal`);
+        await run.tmuxSession.waitForText(`Switched to ${ALPHA} (`, TIMEOUT);
+
+        // Control 2: ordinary HTTP 400 non-model rejection + /model switch does NOT auto-resume and keeps canonical notice/status.
+        ordinaryBadRequest = true;
+        await run.tmuxSession.sendText("MREC_B_ORDINARY_400");
+        await run.tmuxSession.waitForText("The provider rejected this request · press Esc", TIMEOUT);
+        const callsBeforeOrdinarySwitch = run.sent.length;
+        await run.tmuxSession.sendText(`/model ${BETA} low normal`);
+        await run.tmuxSession.waitForPane(
+          (pane) =>
+            pane.includes(`Next turn will use ${BETA} (`) &&
+            pane.includes("The provider rejected this request · press Esc"),
+          TIMEOUT,
+        );
+        expect(run.sent).toHaveLength(callsBeforeOrdinarySwitch);
+        await run.tmuxSession.sendKeys("Escape");
+        const afterOrdinaryEsc = await run.tmuxSession.waitForPane(
+          (pane) =>
+            !pane.includes("The provider rejected this request · press Esc") &&
+            pane.includes("Cancelled") &&
+            hasEmptyComposer(pane),
+          TIMEOUT,
+        );
+        expect(lastComposerLine(afterOrdinaryEsc)).not.toContain("MREC_B_ORDINARY_400");
+        await run.tmuxSession.sendText(`/model ${ALPHA} low normal`);
+        await run.tmuxSession.waitForText(`Switched to ${ALPHA} (`, TIMEOUT);
+
+        // Control 3: transient 503 recovers normally without model-missing treatment.
+        transientDropsLeft = 1;
+        await run.tmuxSession.sendText("MREC_B_TRANSIENT");
+        await run.tmuxSession.waitForReplyAndTurnEnd(`REPLY_4_${ALPHA}`, TIMEOUT);
+
+        // Post-tool 404 recovery via interactive /model picker: step 0 writes edited.txt ONCE,
+        // step 1 hits 404 on ALPHA, interactive pick of BETA finishes step 1 WITHOUT re-running write_file!
+        toolPhase = "emit_write";
+        const callsBeforeToolTurn = run.sent.length;
+        await run.tmuxSession.sendText("MREC_B_TOOL_PROMPT");
+        await run.tmuxSession.waitForAllText(
+          [`Model '${ALPHA}' not found`, "The provider rejected this request · press Esc"],
+          TIMEOUT,
+        );
+        expect(writeToolCalls).toBe(1);
+        const editedPath = join(run.workspace, "edited.txt");
+        expect(readFileSync(editedPath, "utf8")).toBe("ATLAS_TITLE_V1\n");
+        expect(run.sent).toHaveLength(callsBeforeToolTurn + 2);
+        // Append a sentinel line after step 0's write so any replay of write_file
+        // during recovery would overwrite it.
+        writeFileSync(editedPath, "ATLAS_TITLE_V1\nSENTINEL_AFTER_404\n");
+
+        // Pick BETA via the interactive /model picker with positive stage waits
+        // so no stray Enter can land on an empty composer after the picker closes.
+        await run.tmuxSession.sendText("/model");
+        await run.tmuxSession.waitForAllText(["esc close", BETA], TIMEOUT);
+        await run.tmuxSession.sendLiteral("model-beta");
+        await run.tmuxSession.waitForAllText(["esc close", BETA], TIMEOUT);
+        await run.tmuxSession.sendKeys("Enter");
+        await run.tmuxSession.waitForPane(
+          (pane) => (lastComposerLine(pane)?.includes(`/model ${BETA}`) ?? false) && pane.includes("high"),
+          TIMEOUT,
+        );
+        const effortLine = lastComposerLine(await run.tmuxSession.capturePane()) ?? "";
+        await run.tmuxSession.sendKeys("Enter");
+        await run.tmuxSession.waitForPane(
+          (pane) => ((lastComposerLine(pane) ?? "") !== effortLine) && pane.includes("fast"),
+          TIMEOUT,
+        );
+        await run.tmuxSession.sendKeys("Enter");
+        const postToolPane = await run.tmuxSession.waitForReplyAndTurnEnd("POST_TOOL_RESUMED_ON_BETA", TIMEOUT);
+        expect(postToolPane).toContain(`Continuing with ${BETA} (`);
+        expect(writeToolCalls).toBe(1);
+        expect(readFileSync(editedPath, "utf8")).toBe("ATLAS_TITLE_V1\nSENTINEL_AFTER_404\n");
+        expect(run.sent.slice(callsBeforeToolTurn).map((c) => `${c.model}/${c.status}`)).toEqual([
+          `${ALPHA}/200`,
+          `${ALPHA}/404`,
+          `${BETA}/200`,
+        ]);
+        const resumedPayload = parseGatewayRequest(run.sent.at(-1)!.body);
+        const hasToolResult = resumedPayload.prompt.some(
+          (message) =>
+            message.role === "tool" &&
+            Array.isArray(message.content) &&
+            message.content.some((part) => (part as { toolCallId?: string }).toolCallId === "call_write_once"),
+        );
+        expect(hasToolResult).toBe(true);
+
+        // Esc on step-0 404 keeps prompt in empty composer and never overwrites an existing draft.
+        denyAlpha = true;
+        await run.tmuxSession.sendText(`/model ${ALPHA} low normal`);
+        await run.tmuxSession.waitForText(`Switched to ${ALPHA} (`, TIMEOUT);
+
+        const escPrompt = "MREC_B_ESC_KEEP_PROMPT";
+        await run.tmuxSession.sendText(escPrompt);
+        await run.tmuxSession.waitForText("The provider rejected this request · press Esc", TIMEOUT);
+        await run.tmuxSession.sendKeys("Escape");
+        await run.tmuxSession.waitForPane(
+          (pane) =>
+            !pane.includes("The provider rejected this request · press Esc") &&
+            pane.includes("Cancelled") &&
+            (lastComposerLine(pane)?.includes(escPrompt) ?? false),
+          TIMEOUT,
+        );
+        await run.tmuxSession.sendKeys("C-u");
+        await run.tmuxSession.waitForPane((pane) => hasEmptyComposer(pane), TIMEOUT);
+
+        // Existing draft preserved when Esc ends a 404 wait.
+        await run.tmuxSession.sendText("MREC_B_DRAFT_REJECTED");
+        await run.tmuxSession.waitForText("The provider rejected this request · press Esc", TIMEOUT);
+        await run.tmuxSession.sendLiteral("KEEP_EXISTING_DRAFT");
+        await run.tmuxSession.waitForPane((pane) => lastComposerLine(pane)?.includes("KEEP_EXISTING_DRAFT") ?? false, TIMEOUT);
+        await run.tmuxSession.sendKeys("Escape");
+        const afterDraftEsc = await run.tmuxSession.waitForPane(
+          (pane) =>
+            !pane.includes("The provider rejected this request · press Esc") &&
+            pane.includes("Cancelled") &&
+            (lastComposerLine(pane)?.includes("KEEP_EXISTING_DRAFT") ?? false),
+          TIMEOUT,
+        );
+        expect(lastComposerLine(afterDraftEsc)).not.toContain("MREC_B_DRAFT_REJECTED");
+
+        // Every request stayed on the original synthetic login and team.
+        for (const call of run.sent) {
+          expect(call.login).toBe(SYNTH_LOGIN_LABEL);
+          expect(call.team).toBe(FX_LOGIN_TEAM_ID);
+        }
+        expect(readFileSync(run.stderrPath, "utf8")).toBe("");
+      } finally {
+        await run.cleanup();
+      }
+    },
+    TIMEOUT * 4,
+  );
+
+  test.skipIf(!tmuxAvailable())(
+    "refresh-due fx_login during definitive 404 wait refreshes and resumes for known account_id, and fails closed with prompt restore for unverifiable legacy token rotation",
+    async () => {
+      const cases = [
+        {
+          name: "known",
+          accountId: "acct_x1" as string | undefined,
+          initialToken: "tok-initial-known-1",
+          refreshedToken: (count: number) => `tok-refreshed-known-${count}`,
+          prompt: "MREC_REFRESH_KNOWN_ACCT",
+          expectResumed: true,
+        },
+        {
+          name: "legacy",
+          accountId: undefined as string | undefined,
+          initialToken: "tok-initial-legacy-1",
+          refreshedToken: (count: number) => `tok-unverifiable-legacy-${count}`,
+          prompt: "MREC_REFRESH_LEGACY_FAIL_CLOSED",
+          expectResumed: false,
+        },
+      ];
+
+      for (const tc of cases) {
+        const dir = realpathSync(mkdtempSync(join(tmpdir(), `fx-model-recovery-refresh-${tc.name}-`)));
+        const home = join(dir, "home");
+        const workspace = join(dir, "workspace");
+        const stderrPath = join(dir, "stderr.log");
+        mkdirSync(join(home, ".fx"), { recursive: true });
+        mkdirSync(workspace, { recursive: true });
+        writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ model: ALPHA, auto_upgrade: false }));
+
+        const issuer = startFakeIssuer({ refresh: tc.refreshedToken });
+        // Leave enough margin for slow CI startup so request 1 is fresh before crossing the 60s skew.
+        const refreshDueAtMs = Date.now() + 6_000;
+        if (tc.accountId) {
+          signInKeyedFxLogin(home, {
+            issuer: issuer.issuerUrl,
+            client_id: "test-client",
+            access_token: tc.initialToken,
+            refresh_token: "seeded-refresh-token",
+            expires_at_ms: refreshDueAtMs + 60_000,
+            scope: "openid offline_access use:ai-gateway",
+            token_type: "Bearer",
+            team_id: FX_LOGIN_TEAM_ID,
+            team_slug: "example-team",
+            account_id: tc.accountId,
+          });
+        } else {
+          writeFxLogin(home, issuer.issuerUrl, tc.initialToken, {
+            expiresAtMs: refreshDueAtMs + 60_000,
+          });
+        }
+
+        const sent: Array<{ model: string; team: string; token: string; status: number }> = [];
+        const host = startDynamicFakeGateway(
+          async () => {
+            const req = host.requests.at(-1)!;
+            const model = req.headers.get("ai-language-model-id") ?? "";
+            const team = req.headers.get("x-vercel-ai-gateway-team") ?? "";
+            const token = bearer(req.headers);
+            if (model === ALPHA) {
+              sent.push({ model, team, token, status: 404 });
+              return modelNotFound(ALPHA);
+            }
+            sent.push({ model, team, token, status: 200 });
+            return fakeGatewayFinalText(`REFRESHED_RECOVERY_${model}`);
+          },
+          { models: () => [modelEntry(ALPHA), modelEntry(BETA)], classifierDecision: "clear" },
+        );
+
+        const session = await TmuxSession.create({
+          cmd: `${shellQuote(FX_BIN)} --model ${shellQuote(ALPHA)}`,
+          cwd: workspace,
+          width: 140,
+          height: 36,
+          isolated: true,
+          stderrPath,
+          env: {
+            HOME: home,
+            FX_DISABLE_KEYCHAIN: "1",
+            FX_AUTO_UPGRADE: "0",
+            FX_SOUND: "0",
+            FX_PERMISSION_MODE: "yolo",
+            FX_GATEWAY_BASE_URL: host.baseUrl,
+            FX_GATEWAY_CHAT_URL: host.chatUrl,
+            FX_TEST_GATEWAY_CHAT_URL: host.chatUrl,
+            FX_TEST_OAUTH_ISSUER_URL: issuer.issuerUrl,
+            NO_COLOR: "1",
+          },
+        });
+        try {
+          await session.waitForStableComposer(TIMEOUT);
+          await session.sendText(tc.prompt);
+          await session.waitForAllText(
+            [`Model '${ALPHA}' not found`, "The provider rejected this request · press Esc"],
+            TIMEOUT,
+          );
+          expect(issuer.refreshes.length).toBe(0);
+          expect(sent).toEqual([{ model: ALPHA, team: FX_LOGIN_TEAM_ID, token: tc.initialToken, status: 404 }]);
+
+          await session.waitForPane(() => Date.now() >= refreshDueAtMs + 500, TIMEOUT);
+          await session.sendText(`/model ${BETA} low normal`);
+
+          if (tc.expectResumed) {
+            const resumedPane = await session.waitForReplyAndTurnEnd(`REFRESHED_RECOVERY_${BETA}`, TIMEOUT);
+            expect(resumedPane).toContain(`Continuing with ${BETA} (`);
+            expect(issuer.refreshes.length).toBe(1);
+            expect(sent).toEqual([
+              { model: ALPHA, team: FX_LOGIN_TEAM_ID, token: tc.initialToken, status: 404 },
+              { model: BETA, team: FX_LOGIN_TEAM_ID, token: "tok-refreshed-known-1", status: 200 },
+            ]);
+          } else {
+            await session.waitForPane(
+              (pane) =>
+                !pane.includes("The provider rejected this request · press Esc") &&
+                (lastComposerLine(pane)?.includes(tc.prompt) ?? false),
+              TIMEOUT,
+            );
+            expect(issuer.refreshes.length).toBe(1);
+            expect(sent).toEqual([{ model: ALPHA, team: FX_LOGIN_TEAM_ID, token: tc.initialToken, status: 404 }]);
+          }
+          expect(readFileSync(stderrPath, "utf8")).toBe("");
+        } finally {
+          await session.kill();
+          host.stop();
+          issuer.stop();
+          rmSync(dir, { recursive: true, force: true });
+        }
+      }
+    },
+    TIMEOUT * 4,
+  );
+});

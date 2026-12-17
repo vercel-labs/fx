@@ -479,14 +479,16 @@ async function runStory(
     /** Record the bytes fx writes to the returned `tape`. */
     record?: boolean;
     /** Hold a batch until its group shows the last request. */
-    showBatch?: { step: number; visible: string };
+    showBatch?: { step: number; visible: string; completed?: string };
   },
 ) {
   const root = createStoryRoot(options.settings);
   roots.push(root);
   const held = options.showBatch;
   const batch = held ? createHeldSseStream() : null;
+  const reply = held?.completed ? heldFakeGatewayFinalText() : null;
   const script = steps.map((step, index) => {
+    if (reply && index === steps.length - 1) return { at: step.at, response: () => reply.response };
     if (!batch || index !== held?.step) return step;
     if (step.text) batch.sendRaw(sseData({ type: "text-delta", id: "intro", delta: step.text }));
     for (const [ordinal, call] of step.calls!.entries()) {
@@ -507,6 +509,13 @@ async function runStory(
   await session.waitForComposer();
   await session.sendText(options.prompt);
   if (batch && held) await finishVisibleBatch(session, batch, held.visible);
+  if (reply && held?.completed) {
+    try {
+      await session.waitForText(held.completed, TIMEOUT);
+    } finally {
+      reply.release(options.finalText);
+    }
+  }
   // The reply's last words show before its turn ends, and the turn-end rows
   // and the saved turn come after them.
   await session.waitForReplyAndTurnEnd(options.finalText, TIMEOUT);
@@ -3264,8 +3273,13 @@ test.skipIf(!tmuxAvailable())(
 test.skipIf(!tmuxAvailable())(
   "a repeated command label updates the same row after a read, live and on resume",
   async () => {
-    const { root, gateway, session, pane } = await runStory(SAID_AGAIN, {
-      showBatch: { step: 2, visible: "Writing a command: sed, grep" },
+    const { root, gateway, session, pane, tape } = await runStory(SAID_AGAIN, {
+      width: 155,
+      // Fill the terminal. A spare child would scroll a row into history
+      // and leave a second blank line above the activity when it folded.
+      height: 14,
+      record: true,
+      showBatch: { step: 2, visible: "├ Writing a command: sed, grep", completed: "├ Ran sed, grep · 2 calls" },
       prompt: "what do the files export?",
       finalText: "Both files export their functions.",
     });
@@ -3274,6 +3288,21 @@ test.skipIf(!tmuxAvailable())(
       "├ Ran sed, grep · 2 calls",
       "└ Read main.ts",
     ]);
+    const frames = [...replayGrids(FX_BIN, tape!, join(root.root, "replay")).values()];
+    const writing = frames.findIndex((frame) => treeRows(frame).some((line) => line.includes("Writing a command: sed, grep")));
+    const ran = frames.findIndex((frame) => frame.some((line) => line.includes("Ran sed, grep · 2 calls")));
+    expect(writing).toBeGreaterThanOrEqual(0);
+    expect(ran).toBeGreaterThan(writing);
+    const readRow = frames[writing]!.findIndex((line) => line.includes("Read main.ts"));
+    expect(readRow).toBeGreaterThan(0);
+    const composer = findFooterBlocks(frames[writing]!).at(-1)!.input;
+    for (const frame of frames.slice(writing, ran + 1)) {
+      expect(treeRows(frame)).toHaveLength(2);
+      expect(frame[readRow]!.trimEnd()).toBe("└ Read main.ts");
+      expect(frame[readRow + 1]!.trim()).toBe("");
+      expect(frame[readRow + 2]).toContain("Running");
+      expect(findFooterBlocks(frame).at(-1)?.input).toBe(composer);
+    }
     await session.kill();
     sessions.splice(sessions.indexOf(session), 1);
     const saved = await resumeStory(root, gateway, "Both files export their functions.", undefined, { ready: /Ran sed, grep/ });
