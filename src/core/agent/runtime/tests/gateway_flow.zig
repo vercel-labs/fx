@@ -8114,6 +8114,56 @@ test "processQueuedPrompt sends no tools to a model whose catalog entry refuses 
     try std.testing.expectEqual(@as(usize, 1), try toollessNoticeCount(&hooks));
 }
 
+test "processQueuedPrompt sends earlier tool calls as text to a model that refuses tools" {
+    const alloc = std.testing.allocator;
+    const completions = [_]FakeCompletion{.{ .content = "It logs the user name." }};
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    hooks.capability_overrides = &toolless_overrides;
+    hooks.available_capability_overrides = &toolless_overrides;
+    defer hooks.deinit();
+    var fixture = PromptFixture{};
+    var config = fixture.config();
+    config.advertised_tool_names = &terminal_advertised_names;
+    config.advertised_functions = &terminal_advertised_functions;
+    var job = fixture.job();
+    job.model = @constCast("lab/html-only");
+    // Another model read a file earlier in this chat.
+    var earlier_calls = [_]ToolCall{toolCall("call_read_1", "read_file", "{\"path\":\"main.js\"}")};
+    var earlier_results = [_]types.PersistedToolResult{.{
+        .tool_call_id = @constCast("call_read_1"),
+        .tool_name = @constCast("read_file"),
+        .status = .success,
+        .output = @constCast("console.log(user.name);"),
+        .output_bytes = 23,
+        .stored_output_bytes = 23,
+    }};
+    var earlier_steps = [_]types.ToolExecutionStep{.{
+        .assistant = @constCast("Reading main.js."),
+        .tool_calls = &earlier_calls,
+        .tool_results = &earlier_results,
+    }};
+    var history = [_]HistoryTurn{.{ .assistant = .{
+        .user = .{ .text = @constCast("Read main.js") },
+        .assistant = @constCast("It logs a name."),
+        .execution = .{ .tool_steps = &earlier_steps },
+    } }};
+    job.history = &history;
+    job.prompt = @constCast("What does it log?");
+
+    try runFakePrompt(&gateway, &hooks, config, job);
+
+    try std.testing.expectEqual(@as(usize, 1), gateway.request_bodies.items.len);
+    try expectBodyNotContains(&gateway, 0, "\"role\":\"tool\"");
+    try expectBodyNotContains(&gateway, 0, "\"type\":\"tool-call\"");
+    try expectBodyNotContains(&gateway, 0, "\"type\":\"tool-result\"");
+    try expectBodyContains(&gateway, 0, "[called read_file {\\\"path\\\":\\\"main.js\\\"}]");
+    try expectBodyContains(&gateway, 0, "[result of read_file]");
+    try expectBodyContains(&gateway, 0, "console.log(user.name);");
+    try expectBodyContains(&gateway, 0, "\"tools\":[]");
+}
+
 test "processQueuedPrompt says why it holds an image back from a model without tools or image input" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
