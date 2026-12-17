@@ -223,9 +223,10 @@ fn callStart(ctx: tool_dispatch.DispatchContext, registry: *monitor.Registry, in
     // cancel of this turn leaves it running (`shell.zig` `withoutSteeringYield`).
     const shell_args = try shellArguments(ctx.allocator, .{ .action = "run", .command = input.command, .yield_time_ms = 0 });
     defer ctx.allocator.free(shell_args);
-    // A monitor's output is read once a second, so its command may print more
-    // between two reads than a shell run keeps.
+    var id_buf: [32]u8 = undefined;
+    const reserved_id = registry.reserveStreamId(&id_buf);
     var start_ctx = ctx;
+    start_ctx.monitor_output = .{ .registry = registry, .id = reserved_id, .until = if (input.until.len > 0) input.until else null };
     start_ctx.max_command_output_bytes = monitor.max_unread_output_bytes;
     // The shell's own result never reaches the agent, so its hold on the
     // command's output is kept here instead of in this call's result.
@@ -255,6 +256,7 @@ fn callStart(ctx: tool_dispatch.DispatchContext, registry: *monitor.Registry, in
             if (shell_commit) |token| token.cancel();
             if (try firstLook(ctx, exec_id)) |ended| return .{ .failure = ended };
             var definition = startDefinition(ctx, input);
+            definition.id = reserved_id;
             definition.placement = .local;
             if (ctx.execution_authority) |auth| {
                 if (auth == .run_command) {
@@ -360,6 +362,7 @@ fn callStartScheduledCommand(ctx: tool_dispatch.DispatchContext, registry: *moni
 
     var exec_id_buf: [64]u8 = undefined;
     const exec_id = monitor.launchCommand(runtime, ctx.allocator, &exec_id_buf, input.command, run_cfg, .{
+        .output = .{ .registry = registry, .id = mon_id, .until = if (input.until.len > 0) input.until else null },
         .timeout_ms = monitor.runTimeoutMs(),
         .replay_capability = ctx.session_child_capability,
         .cancel_flag = ctx.cancel_flag,

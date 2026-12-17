@@ -1624,7 +1624,8 @@ scenario("/monitor opens an inline menu with list, 40-column fit, detail, stop a
   for (const line of lines40) expect(line.length).toBeLessThanOrEqual(40);
 
   // 3. Resize back to 100 cols, navigate with arrows, and press Enter for detail view.
-  await shell.session.resizeWindow(100, 24, 200);
+  // The running check writes its log at once, so the log row shows; 30 rows fit the whole command.
+  await shell.session.resizeWindow(100, 30, 200);
   await shell.session.waitForText("Monitors 2", 30_000);
   await shell.session.sendKeys("Down");
   await shell.session.sendKeys("Up");
@@ -2891,6 +2892,122 @@ function monitorMenuSection(pane: string, heading: string): string {
 function monitorMenuRow(pane: string, heading: string, id: string): string {
   return monitorMenuSection(pane, heading).split("\n").find((l) => l.includes(id)) ?? "";
 }
+
+scenario("monitor delivery: a gap in a scheduled check cannot turn a clipped line into a stop", async (profile) => {
+  // Each retained half ends or starts in the middle of a different line.
+  const half = 512 * 1024;
+  const head = "x".repeat(half - 5) + "\nDONE";
+  const tail = "DONE\n" + "y".repeat(half - 6) + "\n";
+  writeFileSync(join(profile.workspace, "status"), head + " LATER\nNOT " + tail);
+  profile.script("Check progress.", [
+    () => fakeGatewayToolCall("watch", "monitor", { action: "start", command: "cat status", every: "1h", until: "^DONE$" }),
+    () => fakeGatewayFinalText("STARTED"),
+    () => fakeGatewayFinalText("ENDED"),
+  ]);
+  const shell = await profile.launch({ env: TRACED });
+  await shell.session.sendText("Check progress.");
+  await shell.session.waitForReplyAndTurnEnd("STARTED", 30_000);
+  const file = recordPath(profile, shell.current()!);
+  await waitFor(() => {
+    if (!existsSync(file)) return false;
+    const state = JSON.parse(readFileSync(file, "utf8"));
+    return state.monitors[0]?.first_run_done || state.recent?.length;
+  }, "first check to finish");
+  const log = join(profile.home, ".fx", "monitors", shell.current()!, "mon-1.log");
+  expect(readFileSync(log).equals(readFileSync(join(profile.workspace, "status")))).toBe(true);
+  expect(JSON.parse(readFileSync(file, "utf8")).monitors).toHaveLength(1);
+  expect(monitorTrace(profile, "event=stop id=mon-1")).toHaveLength(0);
+  writeFileSync(join(profile.workspace, "status"), head + " LATER\nDONE\nNOT " + tail);
+  await shell.session.sendText("/monitor");
+  await shell.session.waitForText("Monitors 1", 10_000);
+  await shell.session.sendKeys("Enter");
+  await shell.session.waitForText("Check now", 10_000);
+  await shell.session.sendKeys("Down");
+  await shell.session.sendKeys("Down");
+  await shell.session.sendKeys("Enter");
+  await shell.session.waitForText("ENDED", 30_000);
+  expect(monitorTrace(profile, "event=stop id=mon-1 reason=until")).toHaveLength(1);
+});
+
+scenario("monitor capture: an early burst reaches the rotated log exactly once", async (profile) => {
+  const bytes = Buffer.alloc(5_000_000, 120);
+  for (const offset of [0, 2_500_000, bytes.length - 12]) bytes.write(`row-${offset}\n`, offset);
+  writeFileSync(join(profile.workspace, "burst"), bytes);
+  profile.script("Watch the burst.", [
+    () => fakeGatewayToolCall("burst", "monitor", { action: "start", command: "cat burst; sleep 60" }),
+    () => fakeGatewayFinalText("WATCHING"),
+    () => fakeGatewayFinalText("RECEIVED"),
+  ]);
+  const shell = await profile.launch({ env: TRACED });
+  await shell.session.sendText("Watch the burst.");
+  await shell.session.waitForText("WATCHING", 30_000);
+  const log = join(profile.home, ".fx", "monitors", shell.current()!, "mon-1.log");
+  await waitFor(() => existsSync(log) && readFileSync(log).includes("row-4999988"), "last row in the log");
+  expect(existsSync(`${log}.1`)).toBe(true);
+  expect(Buffer.concat([readFileSync(`${log}.1`), readFileSync(log)]).equals(bytes)).toBe(true);
+  expect(monitorTrace(profile, "event=stop id=mon-1")).toHaveLength(0);
+});
+
+scenario("monitor capture: a real stop line in the omitted middle of a watch ends it once", async (profile) => {
+  const bytes = Buffer.from("x".repeat(600_000) + "\nNOT DONE\nDONE\n" + "y".repeat(600_000) + "\n");
+  writeFileSync(join(profile.workspace, "status"), bytes);
+  profile.script("Watch progress.", [
+    () => fakeGatewayToolCall("watch", "monitor", { action: "start", command: `${GATE}; cat status; sleep 60`, until: "^DONE$" }),
+    () => fakeGatewayFinalText("WATCHING"),
+    () => fakeGatewayFinalText("ENDED"),
+  ]);
+  const shell = await profile.launch({ env: TRACED });
+  await shell.session.sendText("Watch progress.");
+  await shell.session.waitForReplyAndTurnEnd("WATCHING", 30_000);
+  openGate(profile);
+  await shell.session.waitForReplyAndTurnEnd("ENDED", 30_000);
+  expect(monitorTrace(profile, "event=stop id=mon-1 reason=until")).toHaveLength(1);
+  expect(monitorRequests(profile).at(-1)).toContain("monitor ended: until matched");
+  const path = join(profile.home, ".fx", "monitors", shell.current()!, "mon-1.log");
+  expect(readFileSync(path).equals(bytes)).toBe(true);
+});
+
+scenario("monitor capture: a log write failure is visible and does not disable the stop rule", async (profile) => {
+  profile.script("Check the log.", [
+    () => fakeGatewayToolCall("log", "monitor", { action: "start", command: `${GATE}; printf 'NOT DONE\\nDONE\\n'; sleep 60`, until: "^DONE$" }),
+    () => fakeGatewayFinalText("WAITING"),
+    () => fakeGatewayFinalText("SAW_END"),
+  ]);
+  const shell = await profile.launch({ env: TRACED });
+  await shell.session.sendText("Check the log.");
+  await shell.session.waitForReplyAndTurnEnd("WAITING", 30_000);
+  mkdirSync(join(profile.home, ".fx", "monitors", shell.current()!, "mon-1.log"), { recursive: true });
+  openGate(profile);
+  await shell.session.waitForReplyAndTurnEnd("SAW_END", 30_000);
+  expect(monitorTrace(profile, "event=stop id=mon-1 reason=until")).toHaveLength(1);
+  expect(monitorTrace(profile, "event=log_failed id=mon-1")).toHaveLength(1);
+  expect(await shell.session.capturePane()).toContain("Could not write the log for mon-1");
+  expect(monitorRequests(profile).at(-1)).not.toContain("mon-1.log");
+});
+
+scenario("monitor logs: reusing a slot in a full session keeps the oldest running log", async (profile) => {
+  const start = (n: number) => () => fakeGatewayToolCall(`start${n}`, "monitor", { action: "start", command: `echo sample-${n}`, every: "1h" });
+  profile.script("Start checks.", [
+    ...Array.from({ length: 16 }, (_, i) => start(i + 1)),
+    () => fakeGatewayFinalText("SCHEDULED"),
+  ]);
+  profile.script("Replace the second check.", [
+    () => fakeGatewayToolCall("stop2", "monitor", { action: "stop", id: "mon-2" }),
+    start(17),
+    () => fakeGatewayFinalText("REPLACED"),
+  ]);
+  const shell = await profile.launch({ env: TRACED });
+  await shell.session.sendText("Start checks.");
+  await shell.session.waitForReplyAndTurnEnd("SCHEDULED", 60_000);
+  const log = (n: number) => join(profile.home, ".fx", "monitors", shell.current()!, `mon-${n}.log`);
+  await waitFor(() => Array.from({ length: 16 }, (_, i) => existsSync(log(i + 1))).every(Boolean), "all 16 logs");
+  expect(readFileSync(log(1), "utf8")).toBe("sample-1\n");
+  await shell.session.sendText("Replace the second check.");
+  await shell.session.waitForReplyAndTurnEnd("REPLACED", 30_000);
+  await waitFor(() => existsSync(log(17)) && readFileSync(log(17), "utf8").includes("sample-17"), "new log");
+  expect(existsSync(log(1))).toBe(true);
+  expect(existsSync(log(2))).toBe(false);
+});
 
 scenario("monitor preview keeps the start of a line when a stream writes it in pieces", async (profile) => {
   const command = `${GATE}; printf 'NOT '; while [ ! -e finish ]; do sleep 0.05; done; printf 'DONE\\n'; while [ ! -e end ]; do sleep 0.05; done; echo DONE; sleep 60`;

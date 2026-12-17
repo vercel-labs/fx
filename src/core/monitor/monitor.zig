@@ -32,6 +32,8 @@ pub const event = event_mod;
 pub const schedule = schedule_mod;
 pub const saved = @import("saved.zig");
 pub const output_log = @import("output_log.zig");
+const capture = @import("capture.zig");
+pub const CaptureConfig = capture.Config;
 pub const menu = @import("menu.zig");
 
 /// The browser shell can return a result but cannot keep a process running.
@@ -114,10 +116,8 @@ fn isNumberedId(id: []const u8, prefix: []const u8) bool {
     return true;
 }
 
-/// The output of a monitor's command that the loop has not read yet, at most.
-/// The loop reads about once a second, and a read can come two seconds late
-/// near an event, so this bounds how fast a command can print and still reach
-/// the file whole. A burst past it keeps its first and last halves.
+/// Only the preview and ordinary notifications use this bounded window.
+/// Logging and stop rules consume the original bytes on the command worker.
 pub const max_unread_output_bytes: usize = 1024 * 1024;
 
 /// What a monitor keeps of its command's output between two events. The file
@@ -353,6 +353,7 @@ pub const RunConfigInput = struct {
 };
 
 pub const LaunchOptions = struct {
+    output: ?CaptureConfig = null,
     timeout_ms: ?usize = null,
     replay_capability: @FieldType(managed_execution.StartCapturedInput, "replay_capability") = null,
     cancel_flag: ?*std.atomic.Value(bool) = null,
@@ -380,6 +381,7 @@ pub fn launchCommand(
         .sandbox = run_cfg.sandbox,
         .identity = run_cfg.identity,
         .max_output_bytes = max_unread_output_bytes,
+        .monitor_output = options.output,
         .timeout_ms = options.timeout_ms,
         .command_artifact_dir = run_cfg.command_artifact_dir,
         .replay_capability = options.replay_capability,
@@ -588,7 +590,7 @@ pub const Item = struct {
     pending: std.ArrayList(u8) = .empty,
     /// The matcher and ordinary events share a single unfinished line.
     partial_line: std.ArrayList(u8) = .empty,
-    /// Set when an unterminated line exceeds `max_until_line_bytes`.
+    /// The current line lost bytes at the read boundary or exceeded `max_until_line_bytes`.
     partial_overflow: bool = false,
     /// Explicitly verified safe to stop and restart across an automatic
     /// upgrade by the recovery layer. Never inferred from command text or
@@ -609,6 +611,7 @@ pub const Item = struct {
     latest_output: ?[]u8 = null,
     /// Whether `mon-N.log` has been written for this monitor in the active session.
     has_log_file: bool = false,
+    log_failure_reported: bool = false,
     /// Whether the one-time 10/100 remaining events warning has been emitted.
     low_events_warned: bool = false,
     /// Fingerprint of the latest failure/timeout notice emitted, cleared on exit 0.
@@ -788,10 +791,12 @@ pub const Seen = struct {
 /// verify policy and spawn a fresh 60s `managed_execution` outside the lock.
 pub const ScheduledLaunch = struct {
     command: []u8,
+    until: ?[]u8,
     run_config: StoredRunConfig,
 
     pub fn deinit(self: *ScheduledLaunch, alloc: Allocator) void {
         mem_utils.free(alloc, self.command);
+        if (self.until) |pattern| mem_utils.free(alloc, pattern);
         self.run_config.deinit();
     }
 };
@@ -945,6 +950,17 @@ pub const Registry = struct {
         if (min_next > self.next_id) self.next_id = min_next;
     }
 
+    /// The worker needs a unique log name before the first byte arrives.
+    /// Do not put a watch in the picker until its initial shell check succeeds.
+    pub fn reserveStreamId(self: *Registry, buf: *[32]u8) []const u8 {
+        const io = io_mod.getIo();
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        const number = @max(self.next_id, 1);
+        self.next_id = number +| 1;
+        return std.mem.print(buf, "mon-{d}", .{number}) catch unreachable;
+    }
+
     /// Registers a running command under a newly minted `mon-N` ID. An empty
     /// `until_pattern` counts as no `until`. Caller owns the returned ID copy
     /// allocated with `alloc`.
@@ -1027,6 +1043,7 @@ pub const Registry = struct {
             schedule_mod.parseEvery(definition.every orelse "") catch return error.InvalidSchedule,
         );
         var entry: saved.Entry = .{
+            .id = if (kind == .stream) definition.id else "",
             .kind = kind,
             .label = definition.label,
             .command = definition.command,
@@ -1064,7 +1081,7 @@ pub const Registry = struct {
 
         const minted_num = if (self.next_id == 0) 1 else self.next_id;
         var id_buf: [32]u8 = undefined;
-        const minted_id = std.mem.print(&id_buf, "mon-{d}", .{minted_num}) catch unreachable;
+        const minted_id = if (definition.id.len != 0) definition.id else std.mem.print(&id_buf, "mon-{d}", .{minted_num}) catch unreachable;
         var spec = definition;
         spec.id = minted_id;
         if (spec.started_at_ms <= 0) spec.started_at_ms = io_mod.milliTimestamp();
@@ -1075,7 +1092,7 @@ pub const Registry = struct {
         errdefer mem_utils.free(alloc, caller_id);
 
         try self.items.append(self.alloc, item);
-        self.next_id = minted_num +| 1;
+        if (definition.id.len == 0) self.next_id = minted_num +| 1;
         self.version += 1;
         return caller_id;
     }
@@ -1194,14 +1211,58 @@ pub const Registry = struct {
         return false;
     }
 
-    /// Notes that `mon-N.log` now exists on disk so an open menu refreshes once.
-    /// Updates recent history too when the final read wrote after removal.
-    pub fn noteLogWritten(self: *Registry, id: []const u8) void {
+    /// Paused and stopping monitors still own their logs. Copy IDs before doing file I/O.
+    pub fn protectedLogIds(self: *Registry, session: []const u8) ?[max_monitors]u64 {
         const io = io_mod.getIo();
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
+        if (self.session) |known| if (!std.mem.eql(u8, known, session)) return null;
+        var ids: [max_monitors]u64 = @splat(0);
+        for (self.items.items, 0..) |item, i| ids[i] = saved.parseMonitorNumber(item.id) orelse 0;
+        return ids;
+    }
+
+    pub fn noteLogEvicted(self: *Registry, session: []const u8, number: u64) void {
+        const io = io_mod.getIo();
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        if (self.session) |known| if (!std.mem.eql(u8, known, session)) return;
+        for (self.history.items) |*entry| {
+            if (!entry.has_log_file or saved.parseMonitorNumber(entry.id) != number) continue;
+            entry.has_log_file = false;
+            self.version += 1;
+            self.menu_revision +%= 1;
+            return;
+        }
+    }
+
+    pub fn noteLogFailure(self: *Registry, id: []const u8) bool {
+        const io = io_mod.getIo();
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        const index = self.indexOfLocked(id) orelse return false;
+        const item = &self.items.items[index];
+        if (item.log_failure_reported) return false;
+        item.log_failure_reported = true;
+        return true;
+    }
+
+    /// Notes that `mon-N.log` now exists on disk so an open menu refreshes once.
+    /// Updates recent history too when the final read wrote after removal.
+    pub fn noteLogWritten(self: *Registry, id: []const u8) void {
+        self.noteSessionLogWritten(null, id);
+    }
+
+    pub fn noteSessionLogWritten(self: *Registry, session: ?[]const u8, id: []const u8) void {
+        const io = io_mod.getIo();
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        if (session) |sid| {
+            if (self.session) |known| if (!std.mem.eql(u8, sid, known)) return;
+        }
         if (self.indexOfLocked(id)) |index| {
             const item = &self.items.items[index];
+            item.log_failure_reported = false;
             if (!item.has_log_file) {
                 item.has_log_file = true;
                 self.version += 1;
@@ -1415,6 +1476,8 @@ pub const Registry = struct {
         if (item.stopping) return .already_stopping;
         if (item.paused) return .already_paused;
 
+        const stop_id = if (item.exec_id.len > 0) try dupeText(alloc, item.exec_id) else null;
+
         // Trace discarded buffered output counts without content (R3.8).
         if (item.pending.items.len > 0 or item.partial_line.items.len > 0) {
             debug_trace.logf(
@@ -1431,8 +1494,7 @@ pub const Registry = struct {
             item.stop_error = null;
         }
 
-        if (item.exec_id.len > 0) {
-            const stop_exec_id = try dupeText(alloc, item.exec_id);
+        if (stop_id) |stop_exec_id| {
             item.stopping = true;
             item.paused = false;
             self.version += 1;
@@ -1703,6 +1765,10 @@ pub const Registry = struct {
         return false;
     }
 
+    pub fn ingest(self: *Registry, alloc: Allocator, id: []const u8, bytes: []const u8, state: managed_execution.SnapshotState, now_ms: i64, due: bool, reserved: bool) Allocator.Error!IngestResult {
+        return self.ingestRead(alloc, id, .{ .bytes = bytes }, state, now_ms, due, reserved);
+    }
+
     /// Evaluates one read of monitor `id` atomically under the registry lock:
     /// 1. `until` on whole lines (reassembling split lines and flushing at EOF);
     ///    the first matching line ends the monitor immediately, bypassing the
@@ -1712,11 +1778,11 @@ pub const Registry = struct {
     /// 4. Ends on command exit or on the 100th event (posting as `.report` and
     ///    removing the monitor); otherwise drops on queue full without counting
     ///    against the 100-event cap, or emits one ordinary `.message` event.
-    pub fn ingest(
+    pub fn ingestRead(
         self: *Registry,
         alloc: Allocator,
         id: []const u8,
-        output_delta: []const u8,
+        read: Output,
         state: managed_execution.SnapshotState,
         now_ms: i64,
         due: bool,
@@ -1729,7 +1795,8 @@ pub const Registry = struct {
         const index = self.indexOfLocked(id) orelse return .gone;
         const item = &self.items.items[index];
         if (!isActive(item.*)) return .gone;
-        const result = try self.evaluateStreamReadLocked(alloc, item, output_delta, state, now_ms, due, queue_slot_available);
+        const output_delta = read.bytes;
+        const result = try self.evaluateStreamReadLocked(alloc, item, read, state, now_ms, due, queue_slot_available);
         // Only accepted reads advance the preview. A failed read can be retried.
         if (output_delta.len > 0) {
             item.last_check_ms = now_ms;
@@ -1758,13 +1825,17 @@ pub const Registry = struct {
         self: *Registry,
         alloc: Allocator,
         item: *Item,
-        output_delta: []const u8,
+        read: Output,
         state: managed_execution.SnapshotState,
         now_ms: i64,
         due: bool,
         queue_slot_available: bool,
     ) Allocator.Error!IngestResult {
         const running = state == .running;
+        if (read.captured) |result| {
+            if (result.matched) |line| return untilResult(alloc, item, line, running);
+        }
+        const output_delta = read.bytes;
         const end = if (!running) output_delta.len else if (std.mem.findScalarLast(u8, output_delta, '\n')) |nl| nl + 1 else 0;
         const tail = output_delta[end..];
         if (running and end == 0) {
@@ -1788,14 +1859,17 @@ pub const Registry = struct {
         defer if (joined) |bytes| mem_utils.free(alloc, bytes);
         const complete = joined orelse output_delta[0..end];
         if (item.until_regex) |*re| {
-            if (matchingLine(re, complete, item.partial_overflow)) |line| {
+            if (read.matchingLine(re, complete, prefix.len, item.partial_overflow)) |line| {
                 return untilResult(alloc, item, line, running);
             }
         }
         const result = try self.emitStreamLocked(alloc, item, complete, state, now_ms, due, queue_slot_available);
         item.partial_line.clearRetainingCapacity();
         item.partial_line.appendSliceAssumeCapacity(tail[0..@min(tail.len, max_until_line_bytes)]);
-        item.partial_overflow = tail.len > max_until_line_bytes;
+        item.partial_overflow = tail.len > max_until_line_bytes or if (read.gap) |gap|
+            running and end == gap.tail_start and !gap.tail_starts_line
+        else
+            false;
         return result;
     }
 
@@ -1937,9 +2011,11 @@ pub const Registry = struct {
         const run_cfg = if (item.run_config) |*cfg| cfg else return null;
         const cmd = try dupeText(alloc, item.command);
         errdefer mem_utils.free(alloc, cmd);
+        const until = try dupeOptional(alloc, item.until_pattern);
+        errdefer if (until) |pattern| mem_utils.free(alloc, pattern);
         const cloned = try StoredRunConfig.cloneFrom(alloc, run_cfg.toInput());
         item.in_flight = true;
-        return .{ .command = cmd, .run_config = cloned };
+        return .{ .command = cmd, .until = until, .run_config = cloned };
     }
 
     /// Clears `in_flight` on a scheduled command whose pre-launch persist or
@@ -1975,6 +2051,10 @@ pub const Registry = struct {
         return true;
     }
 
+    pub fn completeScheduledRun(self: *Registry, alloc: Allocator, id: []const u8, bytes: []const u8, exit_code: i64, timed_out: bool, now_ms: i64, reserved: bool) Allocator.Error!IngestResult {
+        return self.completeScheduledRead(alloc, id, .{ .bytes = bytes }, exit_code, timed_out, now_ms, reserved);
+    }
+
     /// Evaluates one completed or timed-out run of scheduled command monitor
     /// `id` atomically under the registry lock (`tests/tla/monitor/MonitorSchedule.tla`):
     /// 1. 60s timeout emits one timeout event, counts toward 100 events, and
@@ -1987,16 +2067,17 @@ pub const Registry = struct {
     /// 4. Subsequent runs wake only when output hash or exit code differs from
     ///    `baseline`; queue full leaves `baseline` unchanged.
     /// 5. The 100th delivered event removes the monitor and posts as `.report`.
-    pub fn completeScheduledRun(
+    pub fn completeScheduledRead(
         self: *Registry,
         alloc: Allocator,
         id: []const u8,
-        output: []const u8,
+        read: Output,
         exit_code: i64,
         timed_out: bool,
         now_ms: i64,
         queue_slot_available: bool,
     ) Allocator.Error!IngestResult {
+        const output = read.bytes;
         // Compute bounded 1 KiB preview outside the lock and best-effort so OOM
         // or multi-MiB output never delays or aborts run completion.
         var preview: ?[]u8 = composeLatestOutputBestEffort(self.alloc, id, output);
@@ -2073,7 +2154,7 @@ pub const Registry = struct {
 
         // 2. `until` checked on every completed non-timeout run, including run 1.
         if (item.until_regex) |*re| {
-            if (matchingLine(re, output, false)) |line| {
+            if (read.matchingLine(re, output, 0, false)) |line| {
                 const result = try untilResult(alloc, item, line, false);
                 const removed = self.items.orderedRemove(index);
                 self.recordEndedLocked(&removed, .until_matched, null, now_ms);
@@ -3140,8 +3221,29 @@ fn appendCapped(list: *std.ArrayList(u8), alloc: Allocator, bytes: []const u8, l
     try list.appendSlice(alloc, bytes[0..@min(bytes.len, room)]);
 }
 
-/// A truncated first line cannot establish a match. The following lines can.
-fn matchingLine(re: *const regex.Regex, complete: []const u8, truncated: bool) ?[]const u8 {
+pub const Output = struct {
+    bytes: []const u8,
+    gap: ?managed_execution.OutputGap = null,
+    captured: ?capture.Result = null,
+
+    pub fn fromSnapshot(snapshot: *const managed_execution.Snapshot) Output {
+        return .{ .bytes = snapshot.output_delta, .gap = snapshot.output_gap, .captured = snapshot.monitor_result };
+    }
+
+    // The marker and any clipped lines stay visible in the log, but only
+    // whole lines from the command may satisfy the stop rule.
+    fn matchingLine(self: Output, re: *const regex.Regex, complete: []const u8, prefix_len: usize, truncated: bool) ?[]const u8 {
+        if (self.captured) |result| return result.matched;
+        const gap = self.gap orelse return matchLines(re, complete, truncated);
+        const head = complete[0 .. prefix_len + gap.head_len];
+        if (std.mem.findScalarLast(u8, head, '\n')) |nl| {
+            if (matchLines(re, head[0 .. nl + 1], truncated)) |line| return line;
+        }
+        return matchLines(re, complete[prefix_len + gap.tail_start ..], !gap.tail_starts_line);
+    }
+};
+
+fn matchLines(re: *const regex.Regex, complete: []const u8, truncated: bool) ?[]const u8 {
     var start: usize = 0;
     while (start < complete.len) {
         const end = std.mem.findScalarPos(u8, complete, start, '\n') orelse complete.len;
@@ -3814,6 +3916,74 @@ test "monitor delivery preserves the partial line across a failed read and stops
     defer last.deinit(alloc);
     try std.testing.expectEqual(EndReason.until, last.post_final.reason);
     try std.testing.expectEqualStrings("DONE\nmonitor ended: until matched", last.post_final.body);
+}
+
+test "monitor delivery ignores clipped lines and synthetic markers but matches intact command output" {
+    const alloc = std.testing.allocator;
+    const marker = "[... 123 bytes truncated ...]\n";
+    const start = "DONE\n" ++ marker;
+    const clipped: Output = .{
+        .bytes = start ++ "DO",
+        .gap = .{ .head_len = 4, .tail_start = start.len, .tail_starts_line = false },
+    };
+    for ([_][]const u8{ "^DONE$", "bytes truncated" }) |pattern| {
+        var registry: Registry = .{ .alloc = alloc };
+        defer registry.deinit();
+        const id = try registry.add(alloc, "shell-1", "build", "tail status", pattern);
+        defer alloc.free(id);
+        const cut = try registry.ingestRead(alloc, id, clipped, .running, 1, false, true);
+        defer cut.deinit(alloc);
+        try std.testing.expect(cut == .buffered);
+        const more = try registry.ingest(alloc, id, "NE\n", .running, 2, false, true);
+        defer more.deinit(alloc);
+        try std.testing.expect(more == .buffered);
+        const real = try registry.ingest(alloc, id, "DONE\n" ++ marker, .running, 3, false, false);
+        defer real.deinit(alloc);
+        try std.testing.expect(real == .post_final);
+        try std.testing.expectEqual(EndReason.until, real.post_final.reason);
+    }
+}
+
+test "monitor delivery matches the first real line on either side of a gap" {
+    const alloc = std.testing.allocator;
+    const head = "NE first\npart";
+    const start = head ++ "\n[... 11 bytes truncated ...]\n";
+    const read: Output = .{
+        .bytes = start ++ "DONE clipped\nDONE second\n",
+        .gap = .{ .head_len = head.len, .tail_start = start.len, .tail_starts_line = false },
+    };
+    for ([_][]const u8{ "DO", "NOT DO" }) |prefix| {
+        var registry: Registry = .{ .alloc = alloc };
+        defer registry.deinit();
+        const id = try registry.add(alloc, "shell-1", "build", "tail status", "^DONE ");
+        defer alloc.free(id);
+        const first = try registry.ingest(alloc, id, prefix, .running, 1, false, true);
+        defer first.deinit(alloc);
+        const result = try registry.ingestRead(alloc, id, read, .running, 2, false, false);
+        defer result.deinit(alloc);
+        try std.testing.expect(result == .post_final);
+        const expected = if (prefix.len == 2) "DONE first\nmonitor ended: until matched" else "DONE second\nmonitor ended: until matched";
+        try std.testing.expectEqualStrings(expected, result.post_final.body);
+    }
+}
+
+test "monitor delivery keeps buffered lines and the stop rule if Pause fails" {
+    const alloc = std.testing.allocator;
+    var registry: Registry = .{ .alloc = alloc };
+    defer registry.deinit();
+    const id = try registry.add(alloc, "shell-1", "build", "tail status", "^DONE$");
+    defer alloc.free(id);
+    const first = try registry.ingest(alloc, id, "checking\nNOT ", .running, 1, false, true);
+    defer first.deinit(alloc);
+    var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = 0 });
+    try std.testing.expectError(error.OutOfMemory, registry.pause(failing.allocator(), id));
+    const next = try registry.ingest(alloc, id, "DONE\n", .running, 2, true, true);
+    defer next.deinit(alloc);
+    try std.testing.expect(next == .post_event);
+    try std.testing.expectEqualStrings("checking\nNOT DONE", next.post_event.body);
+    const done = try registry.ingest(alloc, id, "DONE\n", .running, 3, false, false);
+    defer done.deinit(alloc);
+    try std.testing.expectEqual(EndReason.until, done.post_final.reason);
 }
 
 test "monitor delivery releases the final line exactly once on allocation failure" {

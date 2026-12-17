@@ -982,6 +982,7 @@ fn callRun(
         .extra_environment = if (bridge_registration) |registration| registration.environment() else &.{},
         .end_notice = if (comptime mcp_call_bridge.supported) (if (bridge_registration) |registration| bridgeEndNotice(registration) else null) else null,
         .max_output_bytes = ctx.max_command_output_bytes,
+        .monitor_output = ctx.monitor_output,
         .timeout_ms = timeout_ms,
         .command_artifact_dir = ctx.command_artifact_dir,
         .replay_capability = ctx.session_child_capability,

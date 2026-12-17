@@ -81,7 +81,7 @@ pub fn Runtime(comptime App: type) type {
                         MonitorRt.revokeAndPost(app, agent, registry, mon_id, reason, true);
                         return reportParts(app, agent, mon_id, &.{ "Monitor ", mon_id, " stopped: ", reason, "." }, true, null);
                     }
-                    const ok = MonitorRt.spawnAndAttachScheduledRun(app, agent, registry, mon_id, launch.command, launch.run_config.toInput());
+                    const ok = MonitorRt.spawnAndAttachScheduledRun(app, agent, registry, mon_id, launch.command, launch.until, launch.run_config.toInput());
                     if (ok) debug_trace.logf("monitor", "event=check_now id={s}", .{monitor.traceId(mon_id)});
                     const prefix: []const u8 = if (ok) "Check started for " else "Could not start check for ";
                     reportParts(app, agent, mon_id, &.{ prefix, mon_id, "." }, !ok, null);
@@ -175,7 +175,7 @@ pub fn Runtime(comptime App: type) type {
                 .stream => blk: {
                     if (comptime !@hasField(AppAgent, "managed_executions"))
                         return reportOutcome(app, agent, req.monitor_id, "Command runner is unavailable.", true, null);
-                    const exec_id = monitor.launchCommand(&agent.managed_executions, app.alloc, &id_buf, req.body, result.command, .{}) catch |err| {
+                    const exec_id = monitor.launchCommand(&agent.managed_executions, app.alloc, &id_buf, req.body, result.command, .{ .output = .{ .registry = registry, .id = req.monitor_id, .until = req.until_pattern } }) catch |err| {
                         debug_trace.logf("monitor", "event=control_spawn_failed err={t}", .{err});
                         return reportOutcome(app, agent, req.monitor_id, "Could not start watch command.", true, null);
                     };

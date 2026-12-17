@@ -234,7 +234,7 @@ pub fn Runtime(comptime App: type) type {
                         continue;
                     }
                     var exec_id_buf: [64]u8 = undefined;
-                    const exec_id = monitor.launchCommand(runtime, app.alloc, &exec_id_buf, entry.command, pending.config.toInput(), .{}) catch |err| {
+                    const exec_id = monitor.launchCommand(runtime, app.alloc, &exec_id_buf, entry.command, pending.config.toInput(), .{ .output = .{ .registry = registry, .id = entry.id, .until = entry.until } }) catch |err| {
                         debug_trace.logf("monitor", "event=stream_restore_launch_failed id={s} err={s}", .{ monitor.traceId(entry.id), @errorName(err) });
                         registry.pauseItem(entry.id, "command failed to restart", true);
                         self.notePause("command failed to restart");
@@ -351,7 +351,8 @@ pub fn Runtime(comptime App: type) type {
                 if (runtime.stop(app.alloc, entry.exec_id, false)) |stopped_val| {
                     var stopped = stopped_val;
                     defer stopped.deinit(app.alloc);
-                    finishRead(app, agent, runtime, entry.id, entry.exec_id, stopped.reservation_id, stopped.snapshot.output_delta);
+                    syncLog(app, agent, entry.id, &stopped.snapshot);
+                    commitRead(runtime, entry.exec_id, stopped.reservation_id);
                     const confirmed = stopped.snapshot.state == .completed or stopped.snapshot.state == .stopped;
                     if (entry.kind == .stream and confirmed) {
                         registry.markStreamStoppedForClose(entry.id);
@@ -1247,8 +1248,7 @@ pub fn Runtime(comptime App: type) type {
             const ended = state != .running;
             const waiting = runtime.pendingOutputBytesFor(item.exec_id) orelse 0;
             const due = event.due(now_ms, item.last_event_ms, ended, monitor.gapMs());
-            // Output is read each second so `mon-N.log` keeps all of it and
-            // `until` fires immediately even inside the 10-second gap.
+            // Read the worker's match even inside the ordinary message gap.
             if (ended or waiting > 0 or (due and registry.hasPending(item.id))) {
                 read(app, agent, registry, item, now_ms, due);
             }
@@ -1260,6 +1260,7 @@ pub fn Runtime(comptime App: type) type {
             registry: *monitor.Registry,
             mon_id: []const u8,
             command: []const u8,
+            until: ?[]const u8,
             config: monitor.RunConfigInput,
         ) bool {
             switch (registry.persistNow(app.alloc, io_mod.homeDir(), Session.activeSessionId(agent), monitor.stop_save_max_attempts)) {
@@ -1278,6 +1279,7 @@ pub fn Runtime(comptime App: type) type {
             var exec_id_buf: [64]u8 = undefined;
             const exec_id = monitor.launchCommand(runtime, app.alloc, &exec_id_buf, command, config, .{
                 .timeout_ms = monitor.runTimeoutMs(),
+                .output = .{ .registry = registry, .id = mon_id, .until = until },
             }) catch |err| {
                 debug_trace.logf("monitor", "event=scheduled_launch_failed id={s} err={s}", .{ monitor.traceId(mon_id), @errorName(err) });
                 registry.cancelScheduledInFlight(mon_id);
@@ -1297,7 +1299,7 @@ pub fn Runtime(comptime App: type) type {
             // 1. Settle any active scheduled run that has finished or timed out.
             if (item.exec_id.len > 0) {
                 const state = runtime.stateFor(item.exec_id) orelse {
-                    completeScheduledEntry(app, agent, registry, item.id, "", 1, false, now_ms);
+                    completeScheduledEntry(app, agent, registry, item.id, .{ .bytes = "" }, 1, false, now_ms);
                     return;
                 };
                 if (state != .running) {
@@ -1311,8 +1313,9 @@ pub fn Runtime(comptime App: type) type {
                     else
                         false;
                     const exit_code = exitCodeOf(prepared.snapshot.state);
-                    finishRead(app, agent, runtime, item.id, item.exec_id, prepared.reservation_id, prepared.snapshot.output_delta);
-                    completeScheduledEntry(app, agent, registry, item.id, prepared.snapshot.output_delta, exit_code, timed_out, now_ms);
+                    syncLog(app, agent, item.id, &prepared.snapshot);
+                    commitRead(runtime, item.exec_id, prepared.reservation_id);
+                    completeScheduledEntry(app, agent, registry, item.id, monitor.Output.fromSnapshot(&prepared.snapshot), exit_code, timed_out, now_ms);
                     // Re-check if monitor ended during completion before launching another run.
                     if (!registry.contains(item.id)) return;
                 }
@@ -1328,7 +1331,7 @@ pub fn Runtime(comptime App: type) type {
                 return;
             }
 
-            _ = spawnAndAttachScheduledRun(app, agent, registry, item.id, launch.command, launch.run_config.toInput());
+            _ = spawnAndAttachScheduledRun(app, agent, registry, item.id, launch.command, launch.until, launch.run_config.toInput());
         }
 
         fn completeScheduledEntry(
@@ -1336,7 +1339,7 @@ pub fn Runtime(comptime App: type) type {
             agent: anytype,
             registry: *monitor.Registry,
             mon_id: []const u8,
-            output: []const u8,
+            output: monitor.Output,
             exit_code: i64,
             timed_out: bool,
             now_ms: i64,
@@ -1344,7 +1347,7 @@ pub fn Runtime(comptime App: type) type {
             var reserved = agent.worker.reserveAgentMessage();
             defer if (reserved) agent.worker.releaseAgentMessage();
 
-            var outcome = registry.completeScheduledRun(app.alloc, mon_id, output, exit_code, timed_out, now_ms, reserved) catch |err| {
+            var outcome = registry.completeScheduledRead(app.alloc, mon_id, output, exit_code, timed_out, now_ms, reserved) catch |err| {
                 debug_trace.logf("monitor", "event=scheduled_complete_failed id={s} err={s}", .{ monitor.traceId(mon_id), @errorName(err) });
                 return;
             };
@@ -1357,7 +1360,7 @@ pub fn Runtime(comptime App: type) type {
                     if (registry.noteSaveFailed()) reportSaveFailure(app, agent, err);
                 },
             }
-            postOutcome(app, agent, registry, mon_id, outcome, true, &reserved);
+            postOutcome(app, agent, registry, mon_id, outcome, output.captured == null or output.captured.?.log != .failed, &reserved);
         }
 
         fn pollReminder(app: *App, agent: anytype, registry: *monitor.Registry, item: monitor.Seen, now_ms: i64) void {
@@ -1588,10 +1591,11 @@ pub fn Runtime(comptime App: type) type {
             var reserved = if (running and due) agent.worker.reserveAgentMessage() else false;
             defer if (reserved) agent.worker.releaseAgentMessage();
 
-            var outcome = registry.ingest(
+            syncLog(app, agent, item.id, &prepared.snapshot);
+            var outcome = registry.ingestRead(
                 app.alloc,
                 item.id,
-                prepared.snapshot.output_delta,
+                monitor.Output.fromSnapshot(&prepared.snapshot),
                 prepared.snapshot.state,
                 now_ms,
                 due,
@@ -1604,8 +1608,9 @@ pub fn Runtime(comptime App: type) type {
             defer outcome.deinit(app.alloc);
 
             if (outcome == .gone) return cancelRead(runtime, item.exec_id, prepared.reservation_id);
-            finishRead(app, agent, runtime, item.id, item.exec_id, prepared.reservation_id, prepared.snapshot.output_delta);
-            postOutcome(app, agent, registry, item.id, outcome, true, &reserved);
+            commitRead(runtime, item.exec_id, prepared.reservation_id);
+            const captured = prepared.snapshot.monitor_result;
+            postOutcome(app, agent, registry, item.id, outcome, captured == null or captured.?.log != .failed, &reserved);
         }
 
         /// The path of the file that holds everything monitor `id` printed, or
@@ -1618,13 +1623,10 @@ pub fn Runtime(comptime App: type) type {
 
         fn logOutput(app: *App, agent: *AppAgent, id: []const u8, output: []const u8) void {
             if (output.len == 0) return;
-            const home = io_mod.homeDir() orelse return;
-            const session = Session.activeSessionId(agent) orelse return;
-            if (output_log.append(app.alloc, home, session, id, output)) |_| {
-                agent.monitors.noteLogWritten(id);
-            } else |err| {
+            const home = logHomeDir(app) orelse return;
+            const session = logSessionId(app, agent) orelse return;
+            output_log.appendForRegistry(app.alloc, home, session, id, output, &agent.monitors) catch |err|
                 debug_trace.logf("monitor", "event=log_failed id={s} err={s}", .{ monitor.traceId(id), @errorName(err) });
-            }
         }
 
         /// Gives a read's output back to the entry, so a later read carries it.
@@ -1633,11 +1635,21 @@ pub fn Runtime(comptime App: type) type {
                 debug_trace.logf("monitor", "event=cancel_failed exec_id={s} err={s}", .{ monitor.traceId(exec_id), @errorName(err) });
         }
 
-        /// Writes a read's output to `mon-N.log`, then commits the reservation on
-        /// the backing execution so the file never records a read twice.
-        fn finishRead(app: *App, agent: *AppAgent, runtime: *managed_execution.Runtime, mon_id: []const u8, exec_id: []const u8, reservation_id: u64, output: []const u8) void {
-            logOutput(app, agent, mon_id, output);
-            commitRead(runtime, exec_id, reservation_id);
+        // A delivery can be canceled and retried. The worker already wrote the
+        // bytes; only publish the file or the first failure to the interface.
+        fn syncLog(app: *App, agent: *AppAgent, id: []const u8, snapshot: *const managed_execution.Snapshot) void {
+            const result = snapshot.monitor_result orelse return;
+            switch (result.log) {
+                .pending, .unavailable => {},
+                .written => agent.monitors.noteLogWritten(id),
+                .failed => |err| {
+                    if (!agent.monitors.noteLogFailure(id)) return;
+                    debug_trace.logf("monitor", "event=log_failed id={s} err={s}", .{ monitor.traceId(id), @errorName(err) });
+                    var buf: [192]u8 = undefined;
+                    const msg = std.mem.print(&buf, "Could not write the log for {s} ({s}). Monitoring continues, but the log is incomplete.", .{ id, @errorName(err) }) catch "Could not write the monitor log.";
+                    writeNotice(app, agent, .{ .topic = "monitor", .tone = .warning, .body = msg }, "log_notice_failed");
+                },
+            }
         }
 
         /// Takes a read's output off the entry once kept.
@@ -2022,4 +2034,70 @@ test "short monitor: 80x12 syncs action visibility and until-end leaves read-onl
     try std.testing.expect(try Rt.submitMenu(&app));
     try std.testing.expectEqual(@as(usize, 0), app.main_agent.monitors.pending_actions.items.len);
     try std.testing.expectEqualStrings("original user draft", app.input_runtime.saved_draft.?);
+}
+
+test "log eviction: logOutput evicts ended monitor instead of active, paused, or stopping monitors and clears Recent log_path" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    const io = io_mod.getIo();
+
+    const Agent = struct { monitors: monitor.Registry };
+    const App = struct { alloc: std.mem.Allocator, main_agent: Agent, test_home: ?[]const u8 = null, test_session_id: ?[]const u8 = null };
+    var app: App = .{ .alloc = alloc, .main_agent = .{ .monitors = .{ .alloc = alloc } }, .test_home = home, .test_session_id = "sess-evict" };
+    defer app.main_agent.monitors.deinit();
+    const Rt = Runtime(App);
+
+    var ids: [output_log.max_session_logs][]u8 = undefined;
+    var started: usize = 0;
+    defer for (ids[0..started]) |id| alloc.free(id);
+    for (0..output_log.max_session_logs) |idx| {
+        ids[idx] = try app.main_agent.monitors.add(alloc, if (idx == 2) "" else "shell-1", "w", "tail -f x", null);
+        started += 1;
+        Rt.logOutput(&app, &app.main_agent, ids[idx], "sample\n");
+    }
+    for ([_][]const u8{ ids[0], ids[1] }) |id| {
+        const p = try output_log.filePath(alloc, home, "sess-evict", id);
+        defer alloc.free(p);
+        const rolled = try alloc.print("{s}.1", .{p});
+        defer alloc.free(rolled);
+        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = rolled, .data = "old\n" });
+    }
+
+    const p3 = try app.main_agent.monitors.pause(alloc, ids[2]);
+    defer p3.deinit(alloc);
+    const p4 = try app.main_agent.monitors.pause(alloc, ids[3]);
+    defer p4.deinit(alloc);
+    try std.testing.expect(p3 == .paused and p4 == .stopping);
+    try std.testing.expect(app.main_agent.monitors.removeWithReason(ids[1], .user_stopped, null));
+
+    const id17 = try app.main_agent.monitors.add(alloc, "shell-17", "w", "tail -f x", null);
+    defer alloc.free(id17);
+    Rt.logOutput(&app, &app.main_agent, id17, "sample-17\n");
+
+    const p2 = try output_log.filePath(alloc, home, "sess-evict", ids[1]);
+    defer alloc.free(p2);
+    const p2_rolled = try alloc.print("{s}.1", .{p2});
+    defer alloc.free(p2_rolled);
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(io, p2, .{}));
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(io, p2_rolled, .{}));
+
+    // Late write for ended mon-2 when all 16 others are protected must evict mon-2 itself and keep every protected log.
+    Rt.logOutput(&app, &app.main_agent, ids[1], "late-2\n");
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(io, p2, .{}));
+    for ([_][]const u8{ ids[0], ids[2], ids[3], id17 }) |id| {
+        const p = try output_log.filePath(alloc, home, "sess-evict", id);
+        defer alloc.free(p);
+        _ = try std.Io.Dir.cwd().statFile(io, p, .{});
+    }
+    const rows = try app.main_agent.monitors.snapshotMenuRows(alloc, home, "sess-evict");
+    defer {
+        for (rows) |row| row.deinit(alloc);
+        alloc.free(rows);
+    }
+    for (rows) |row| {
+        if (std.mem.eql(u8, row.id, ids[1])) try std.testing.expect(!row.has_log_file and row.log_path == null) else try std.testing.expect(row.has_log_file and row.log_path != null);
+    }
 }
