@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { pidWrittenTo, processAlive as isProcessAlive, signalProcess } from "./process-alive";
+import { pidWrittenTo, processAlive as isProcessAlive, signalProcess, stopProcess } from "./process-alive";
 import {
   existsSync,
   linkSync,
@@ -7572,7 +7572,7 @@ sys.stdout.write("status=%s reason=%s" % (header["status"], header.get("reason")
       release();
       if (fx.exitCode === null) fx.kill("SIGKILL");
       await fx.exited;
-      for (const pid of pids) if (isProcessAlive(pid)) signalProcess(pid, "SIGKILL");
+      for (const pid of pids) stopProcess(pid);
     }
     expect(toolCalls(root)).toHaveLength(0);
   }, 60_000);

@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { processAlive as processExists } from "./process-alive";
+import { pidWrittenTo, processAlive as processExists } from "./process-alive";
 import {
   chmodSync,
   existsSync,
@@ -847,11 +847,8 @@ while :; do sleep 1; done
       await session.waitForComposer(TIMEOUT);
 
       await session.sendText("Run the held exit command.");
-      await waitForCondition(
-        () => existsSync(pidPath) && readFileSync(pidPath, "utf8").trim().length > 0,
-        "held command start",
-      );
-      const commandPid = Number.parseInt(readFileSync(pidPath, "utf8").trim(), 10);
+      // The script's `echo $$` writes its pid in more than one write.
+      const commandPid = await pidWrittenTo(pidPath);
 
       // One burst, so exit lands while the first press is still cancelling
       // the command and both paths join the same command thread.
@@ -1107,10 +1104,7 @@ while :; do sleep 1; done
       await session.waitForComposer(TIMEOUT);
 
       await session.sendText("Run the held command.");
-      await waitForCondition(
-        () => existsSync(pidPath) && readFileSync(pidPath, "utf8").trim().length > 0,
-        "held command start",
-      );
+      await pidWrittenTo(pidPath);
 
       await session.sendKeys("C-c");
       const cancelledPane = await session.waitForAllText(["What can fx do differently?", "Cancelled ./hold.sh"], TIMEOUT);

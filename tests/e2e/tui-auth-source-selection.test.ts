@@ -47,6 +47,7 @@ import { spawnFx } from "./fx-spawn";
 import { completion } from "./fixtures/chat-completions";
 import { withoutCallDetails } from "./ask-tool-calls";
 import { waitForFileState, waitForPath } from "./fixtures/shared-helpers";
+import { pidWrittenTo, processAlive } from "./process-alive";
 
 const HAS_TMUX = tmuxAvailable();
 if (process.env.FX_REQUIRE_TMUX === "1" && !HAS_TMUX) {
@@ -7868,21 +7869,9 @@ tmuxTest(
     );
     await pickModelFromCard(card);
     const pidFile = join(workspace, "hook.pid");
-    const started = Date.now() + TIMEOUT;
-    while (!existsSync(pidFile) || readFileSync(pidFile, "utf8").trim() === "") {
-      if (Date.now() > started) throw new Error("the PreModelSwitch hook never started");
-      await Bun.sleep(25);
-    }
-    const hookPid = Number(readFileSync(pidFile, "utf8").trim());
-    const alive = (pid: number): boolean => {
-      try {
-        process.kill(pid, 0);
-        return true;
-      } catch {
-        return false;
-      }
-    };
-    expect(alive(hookPid)).toBe(true);
+    // The hook's `echo $$` writes its pid in more than one write.
+    const hookPid = await pidWrittenTo(pidFile, { timeoutMs: TIMEOUT });
+    expect(processAlive(hookPid)).toBe(true);
     // Beta's card waits beside the held pick, so the composer has the keys.
     await session!.waitForText("keep my draft", TIMEOUT);
     expect(await session!.capturePane()).not.toContain(cardOf("beta"));
@@ -7906,8 +7895,8 @@ tmuxTest(
     // The close ends alpha's check: its hook stops, and the drop names the close.
     await session!.waitForText("The model change was dropped: its agent closed while its hooks ran.", TIMEOUT);
     const stopBy = Date.now() + 5_000;
-    while (alive(hookPid) && Date.now() < stopBy) await Bun.sleep(25);
-    expect(alive(hookPid)).toBe(false);
+    while (processAlive(hookPid) && Date.now() < stopBy) await Bun.sleep(25);
+    expect(processAlive(hookPid)).toBe(false);
     await session!.sendKeys("Escape");
     // Nothing holds the view now, so beta's card is lent, and beta still waits.
     await session!.waitForText(cardOf("beta"), TIMEOUT);

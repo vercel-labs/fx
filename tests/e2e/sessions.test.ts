@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { processAlive } from "./process-alive";
+import { pidWrittenTo, processAlive } from "./process-alive";
 import { spawn, type SpawnOptions } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
@@ -8920,8 +8920,8 @@ test("a parent killed while a named child runs a tool records that work interrup
 
     phase = "crash";
     const { child, exited } = spawnAsk(fixture, gateway, ["--resume", id, "Give the worker a long job."]);
-    await until(() => existsSync(started) && readFileSync(started, "utf8").trim() !== "", "the child's tool to start");
-    const toolPid = Number(readFileSync(started, "utf8").trim());
+    // The tool's `echo $$` writes its pid in more than one write.
+    const toolPid = await pidWrittenTo(started);
     child.kill("SIGKILL");
     await exited;
     // fx's own processes go with it.

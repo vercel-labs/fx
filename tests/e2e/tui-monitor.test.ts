@@ -6,7 +6,7 @@ import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSy
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { FX_BIN } from "../evals/eval-helpers";
-import { pidWrittenTo, processAlive, signalProcess } from "./process-alive";
+import { pidWrittenTo, processAlive, signalProcess, stopProcess } from "./process-alive";
 import { Profile } from "./shell-sessions";
 import { fakeGatewayFinalText, fakeGatewayToolCall, heldFakeGatewayFinalText, startUpgradeServer, tmuxAvailable } from "./tmux-helpers";
 
@@ -400,11 +400,7 @@ scenario("a crash leaves the monitors for the agent to start again, and a normal
   await first.crash();
   // Nothing of a killed fx can stop its command, so the test does. The
   // terminal's hang-up may have ended it already.
-  try {
-    signalProcess(oldPid, "SIGKILL");
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error;
-  }
+  stopProcess(oldPid);
 
   // The resumed session tells the agent, which starts the command again.
   profile.script("were running in this session before it closed", [
@@ -444,11 +440,7 @@ scenario("a crashed session opened from the /resume picker tells the agent which
   await waitFor(() => existsSync(recordPath(profile, id)), "the monitor record");
   const oldPid = await pidOf(profile);
   await first.crash();
-  try {
-    signalProcess(oldPid, "SIGKILL");
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error;
-  }
+  stopProcess(oldPid);
 
   // A new fx opens the crashed session from the picker, not with --resume.
   profile.answer("were running in this session before it closed", "NOTE_FROM_PICKER");
