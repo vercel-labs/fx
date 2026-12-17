@@ -992,6 +992,15 @@ class CheckFileReadTests(RepoTestCase):
         expected = [f"ci/arch-v2/FXC-7.json: is larger than {limit:,} bytes, the most a check file may hold"]
         self.assertEqual(([], expected), self.report_in_child())
 
+    def test_a_huge_check_file_is_not_read_whole(self) -> None:
+        if not MEMORY_LIMIT_HOLDS:
+            self.skipTest("without a memory limit, a runner that reads the whole file fills the memory; CI runs this on Linux")
+        with open(self.repo.root / self.path, "wb") as file:
+            file.truncate(4 * CHILD_MEMORY_BYTES)
+        limit = check_files.CHECK_FILE_MAX_BYTES
+        expected = [f"ci/arch-v2/FXC-7.json: is larger than {limit:,} bytes, the most a check file may hold"]
+        self.assertEqual(([], expected), self.report_in_child())
+
     def test_a_check_file_at_the_limit_is_read(self) -> None:
         self.repo.write(self.path, check_file("enforced", PASSING).ljust(check_files.CHECK_FILE_MAX_BYTES))
         self.assertEqual((["FXC-7 (enforced): 1/1 checks pass", "  pass: true"], []), run.check_file_report(self.repo.root, self.base))
