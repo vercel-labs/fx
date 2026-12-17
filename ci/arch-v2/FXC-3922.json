@@ -1,0 +1,11 @@
+{
+  "ticket": "FXC-3922",
+  "state": "pending",
+  "checks": [
+    {
+      "name": "src/protocol/ is its own module: no file outside it imports or embeds a path inside it, its files import only std, builtin and each other, build.zig makes it the module protocol for every root that reaches src/acp/, and src/main.zig and src/acp/ import it by name",
+      "argv": ["python3", "-m", "unittest", "discover", "-s", "ci/arch-v2", "-t", "ci/arch-v2", "-p", "test_protocol_module.py"],
+      "passes": false
+    }
+  ]
+}
