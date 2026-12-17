@@ -275,7 +275,7 @@ fn callStart(ctx: tool_dispatch.DispatchContext, registry: *monitor.Registry, in
                 registry.persistNow(ctx.allocator, io_mod.homeDir(), null, monitor.stop_save_max_attempts),
             );
             defer ctx.allocator.free(persist_note);
-            debug_trace.logf("monitor", "event=start id={f} command_bytes={d}", .{ monitor.traceId(mon_id), input.command.len });
+            debug_trace.logf("monitor", "event=start id={s} command_bytes={d}", .{ monitor.traceId(mon_id), input.command.len });
             return .{ .success = try fmt_rt.allocPrint(
                 ctx.allocator,
                 "Monitor {s} ({s}) started. Its output arrives as messages from it, at most one every {d} seconds, up to {d} events. Read the file each message names with read_file for everything it printed: the newest 4 to 8 MiB. Stop it with action=stop and id={s}.{s}",
@@ -315,7 +315,7 @@ fn callStartReminder(ctx: tool_dispatch.DispatchContext, registry: *monitor.Regi
         registry.persistNow(ctx.allocator, io_mod.homeDir(), null, monitor.stop_save_max_attempts),
     );
     defer ctx.allocator.free(persist_note);
-    debug_trace.logf("monitor", "event=start kind=reminder id={f} every={s} prompt_bytes={d}", .{ monitor.traceId(mon_id), input.every, input.prompt.len });
+    debug_trace.logf("monitor", "event=start kind=reminder id={s} every={s} prompt_bytes={d}", .{ monitor.traceId(mon_id), input.every, input.prompt.len });
     return .{ .success = try fmt_rt.allocPrint(
         ctx.allocator,
         "Monitor {s} ({s}) started as a reminder every {s} (first reminder in {s}), up to {d} events. Stop it with action=stop and id={s}.{s}",
@@ -376,7 +376,7 @@ fn callStartScheduledCommand(ctx: tool_dispatch.DispatchContext, registry: *moni
         stopQuietly(ctx, exec_id);
         return .{ .failure = try ctx.allocator.dupe(u8, "monitor scheduled command was removed during start.") };
     }
-    debug_trace.logf("monitor", "event=start kind=scheduled_command id={f} every={s} command_bytes={d}", .{ monitor.traceId(mon_id), input.every, input.command.len });
+    debug_trace.logf("monitor", "event=start kind=scheduled_command id={s} every={s} command_bytes={d}", .{ monitor.traceId(mon_id), input.every, input.command.len });
     return .{ .success = try fmt_rt.allocPrint(
         ctx.allocator,
         "Monitor {s} ({s}) started, running every {s} (first run started now, 60s timeout per run). Events arrive only when output or exit code changes, up to {d} events. Stop it with action=stop and id={s}.{s}",
@@ -419,7 +419,7 @@ fn firstLook(ctx: tool_dispatch.DispatchContext, id: []const u8) tool_dispatch.D
         },
         else => {
             // No look at it: treat it as running, and the loop reports its end.
-            debug_trace.logf("monitor", "event=first_look_skipped id={f} reason={s}", .{ monitor.traceId(id), @errorName(err) });
+            debug_trace.logf("monitor", "event=first_look_skipped id={s} reason={s}", .{ monitor.traceId(id), @errorName(err) });
             return null;
         },
     };
@@ -427,12 +427,12 @@ fn firstLook(ctx: tool_dispatch.DispatchContext, id: []const u8) tool_dispatch.D
     const snapshot = prepared.snapshot;
     if (snapshot.state == .running) {
         runtime.cancelDelivery(id, prepared.reservation_id) catch |err|
-            debug_trace.logf("monitor", "event=first_look_cancel_failed id={f} err={s}", .{ monitor.traceId(id), @errorName(err) });
+            debug_trace.logf("monitor", "event=first_look_cancel_failed id={s} err={s}", .{ monitor.traceId(id), @errorName(err) });
         return null;
     }
     runtime.commitDelivery(id, prepared.reservation_id) catch |err|
-        debug_trace.logf("monitor", "event=first_look_commit_failed id={f} err={s}", .{ monitor.traceId(id), @errorName(err) });
-    debug_trace.logf("monitor", "event=not_started id={f} reason=ended_at_once output_bytes={d}", .{ monitor.traceId(id), snapshot.output_delta.len });
+        debug_trace.logf("monitor", "event=first_look_commit_failed id={s} err={s}", .{ monitor.traceId(id), @errorName(err) });
+    debug_trace.logf("monitor", "event=not_started id={s} reason=ended_at_once output_bytes={d}", .{ monitor.traceId(id), snapshot.output_delta.len });
     return try endedText(ctx.allocator, snapshot.output_delta, monitor.endedOf(snapshot.state));
 }
 
@@ -525,11 +525,11 @@ fn callStop(ctx: tool_dispatch.DispatchContext, registry: *monitor.Registry, inp
 fn finishToolStop(ctx: tool_dispatch.DispatchContext, registry: *monitor.Registry, id: []const u8) tool_dispatch.DispatchError!tool_dispatch.ToolResult {
     switch (registry.persistNow(ctx.allocator, io_mod.homeDir(), null, monitor.stop_save_max_attempts)) {
         .saved, .unsaved_session => {
-            debug_trace.logf("monitor", "event=stop id={f} reason=agent_stop", .{monitor.traceId(id)});
+            debug_trace.logf("monitor", "event=stop id={s} reason=agent_stop", .{monitor.traceId(id)});
             return .{ .success = try fmt_rt.allocPrint(ctx.allocator, "Monitor {s} stopped.", .{id}) };
         },
         .read_only => {
-            debug_trace.logf("monitor", "event=stop id={f} reason=agent_stop_read_only", .{monitor.traceId(id)});
+            debug_trace.logf("monitor", "event=stop id={s} reason=agent_stop_read_only", .{monitor.traceId(id)});
             return .{ .failure = try fmt_rt.allocPrint(
                 ctx.allocator,
                 "Monitor {s} stopped in this session, but snapshot is read-only; saved record was not updated.",
@@ -537,7 +537,7 @@ fn finishToolStop(ctx: tool_dispatch.DispatchContext, registry: *monitor.Registr
             ) };
         },
         .skipped => {
-            debug_trace.logf("monitor", "event=stop id={f} reason=agent_stop_skipped", .{monitor.traceId(id)});
+            debug_trace.logf("monitor", "event=stop id={s} reason=agent_stop_skipped", .{monitor.traceId(id)});
             return .{ .failure = try fmt_rt.allocPrint(
                 ctx.allocator,
                 "Monitor {s} stopped in this session, but snapshot save was skipped; saved record was not updated.",
@@ -546,7 +546,7 @@ fn finishToolStop(ctx: tool_dispatch.DispatchContext, registry: *monitor.Registr
         },
         .failed => |err| {
             debug_trace.logf("monitor", "event=record_save_failed err={s}", .{@errorName(err)});
-            debug_trace.logf("monitor", "event=stop id={f} reason=agent_stop_unsaved", .{monitor.traceId(id)});
+            debug_trace.logf("monitor", "event=stop id={s} reason=agent_stop_unsaved", .{monitor.traceId(id)});
             return .{ .failure = try fmt_rt.allocPrint(
                 ctx.allocator,
                 "Monitor {s} stopped in this session, but snapshot could not be saved ({s}); saved record was not updated.",
@@ -572,7 +572,7 @@ fn stopQuietly(ctx: tool_dispatch.DispatchContext, id: []const u8) void {
     var stop_commit: ?result_commit.Token = null;
     stop_ctx.result_commit_sink = &stop_commit;
     defer if (stop_commit) |token| token.commit() catch |err|
-        debug_trace.logf("monitor", "event=stop_commit_failed id={f} err={s}", .{ monitor.traceId(id), @errorName(err) });
+        debug_trace.logf("monitor", "event=stop_commit_failed id={s} err={s}", .{ monitor.traceId(id), @errorName(err) });
     const result = runShell(stop_ctx, shell_args) catch return;
     result.deinit(ctx.allocator);
 }

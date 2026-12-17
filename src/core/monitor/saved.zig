@@ -296,14 +296,19 @@ pub fn defaultPauseReason(kind: PauseKind, entry_kind: ?EntryKind) []const u8 {
 pub fn buildCommandStartArgsJson(alloc: Allocator, entry: Entry) Allocator.Error![]u8 {
     var out: std.Io.Writer.Allocating = .init(alloc);
     errdefer out.deinit();
-    std.json.Stringify.value(.{
-        .action = "start",
-        .command = entry.command,
-        .every = entry.every,
-        .until = entry.until,
-        .label = if (entry.label.len > 0) entry.label else null,
-    }, .{ .emit_null_optional_fields = false }, &out.writer) catch return error.OutOfMemory;
+    var json: std.json.Stringify = .{ .writer = &out.writer };
+    writeCommandStartArgs(&json, entry) catch return error.OutOfMemory;
     return out.toOwnedSlice();
+}
+
+fn writeCommandStartArgs(json: *std.json.Stringify, entry: Entry) std.Io.Writer.Error!void {
+    try json.beginObject();
+    try writeField(json, "action", @as([]const u8, "start"));
+    try writeField(json, "command", entry.command);
+    if (entry.every) |v| try writeField(json, "every", v);
+    if (entry.until) |v| try writeField(json, "until", v);
+    if (entry.label.len > 0) try writeField(json, "label", entry.label);
+    try json.endObject();
 }
 
 /// Formats a 64-bit hash as a 16-character lowercase hex string so JSON
@@ -479,6 +484,32 @@ pub fn encodeSnapshot(alloc: Allocator, session_id: ?[]const u8, next_id: u64, e
     return encodeWithHistory(alloc, session_id, next_id, entries, &.{});
 }
 
+noinline fn writeField(json: *std.json.Stringify, name: []const u8, value: anytype) std.Io.Writer.Error!void {
+    try json.objectField(name);
+    try json.write(value);
+}
+
+noinline fn writeNonEmptyStrField(json: *std.json.Stringify, name: []const u8, value: ?[]const u8) std.Io.Writer.Error!void {
+    const s = value orelse return;
+    if (s.len == 0) return;
+    return writeField(json, name, s);
+}
+
+noinline fn writeCappedOptStrField(json: *std.json.Stringify, name: []const u8, value: ?[]const u8, is_v2: bool, limit: usize) std.Io.Writer.Error!void {
+    const raw = value orelse return;
+    const out = if (is_v2) raw else cappedTo(raw, limit);
+    if (out.len == 0) return;
+    return writeField(json, name, out);
+}
+
+fn writeRecord(json: *std.json.Stringify, record: anytype) std.Io.Writer.Error!void {
+    try json.beginObject();
+    inline for (@typeInfo(@TypeOf(record)).@"struct".field_names) |name| {
+        try writeField(json, name, @field(record, name));
+    }
+    try json.endObject();
+}
+
 fn encodeWithHistory(alloc: Allocator, session_id: ?[]const u8, next_id: u64, entries: []const Entry, recent: []const EndedItem) ![]u8 {
     if (recent.len > max_history) return error.RecordTooLarge;
     const is_v2 = session_id != null;
@@ -492,159 +523,94 @@ fn encodeWithHistory(alloc: Allocator, session_id: ?[]const u8, next_id: u64, en
     var json: std.json.Stringify = .{ .writer = &out.writer, .options = .{ .whitespace = .indent_2 } };
     try json.beginObject();
     if (session_id) |sid| {
-        try json.objectField("schema_version");
-        try json.write(current_schema_version);
-        try json.objectField("session_id");
-        try json.write(sid);
+        try writeField(&json, "schema_version", current_schema_version);
+        try writeField(&json, "session_id", sid);
     }
     var min_next: u64 = @max(next_id, 1);
     const bounded = entries[0..@min(entries.len, max_entries)];
     for (bounded) |entry| {
         if (parseMonitorNumber(entry.id)) |number| min_next = @max(min_next, number +| 1);
     }
-    try json.objectField("next_id");
-    try json.write(min_next);
+    try writeField(&json, "next_id", min_next);
     try json.objectField("monitors");
     try json.beginArray();
     for (bounded) |entry| {
         if (is_v2) {
-            if (entry.id.len > max_id_bytes) return error.RecordTooLarge;
-            if (entry.label.len > max_text_bytes) return error.RecordTooLarge;
-            if (entry.command.len > max_command_bytes) return error.RecordTooLarge;
-            if (entry.until) |pattern| if (pattern.len > regex.max_pattern_bytes) return error.RecordTooLarge;
-            if (entry.every) |every| if (every.len > max_every_bytes) return error.RecordTooLarge;
-            if (entry.prompt) |prompt| if (prompt.len > max_prompt_bytes) return error.RecordTooLarge;
-            if (entry.workspace_root) |ws| if (ws.len > max_path_bytes) return error.RecordTooLarge;
-            if (entry.placement_profile) |prof| if (prof.len > max_profile_bytes) return error.RecordTooLarge;
-            if (entry.pause_reason) |reason| if (reason.len > max_pause_reason_bytes) return error.RecordTooLarge;
-            if (entry.start_args_json) |raw_args| if (raw_args.len > max_start_args_bytes) return error.RecordTooLarge;
-        }
-        try json.beginObject();
-        const id_out = if (is_v2) entry.id else cappedTo(entry.id, max_id_bytes);
-        if (id_out.len > 0) {
-            try json.objectField("id");
-            try json.write(id_out);
-        }
-        const inferred_kind: EntryKind = entry.kind orelse if (entry.command.len > 0)
-            (if (entry.every != null) .scheduled_command else .stream)
-        else
-            .reminder;
-        if (is_v2 or entry.kind != null) {
-            try json.objectField("kind");
-            try json.write(@tagName(inferred_kind));
-        }
-        try json.objectField("label");
-        try json.write(if (is_v2) entry.label else capped(entry.label));
-        if (entry.command.len > 0) {
-            try json.objectField("command");
-            try json.write(if (is_v2) entry.command else capped(entry.command));
-        }
-        if (entry.until) |pattern| {
-            const until_out = if (is_v2) pattern else cappedTo(pattern, regex.max_pattern_bytes);
-            if (until_out.len > 0) {
-                try json.objectField("until");
-                try json.write(until_out);
+            if (entry.id.len > max_id_bytes or
+                entry.label.len > max_text_bytes or
+                entry.command.len > max_command_bytes or
+                byteCount(entry.until) > regex.max_pattern_bytes or
+                byteCount(entry.every) > max_every_bytes or
+                byteCount(entry.prompt) > max_prompt_bytes or
+                byteCount(entry.workspace_root) > max_path_bytes or
+                byteCount(entry.placement_profile) > max_profile_bytes or
+                byteCount(entry.pause_reason) > max_pause_reason_bytes or
+                byteCount(entry.start_args_json) > max_start_args_bytes)
+            {
+                return error.RecordTooLarge;
             }
         }
-        if (entry.every) |every| {
-            const every_out = if (is_v2) every else cappedTo(every, max_every_bytes);
-            if (every_out.len > 0) {
-                try json.objectField("every");
-                try json.write(every_out);
-            }
-        }
-        if (entry.prompt) |prompt| {
-            const prompt_out = if (is_v2) prompt else capped(prompt);
-            if (prompt_out.len > 0) {
-                try json.objectField("prompt");
-                try json.write(prompt_out);
-            }
-        }
-        if (is_v2 or entry.started_at_ms > 0) {
-            if (entry.started_at_ms > 0) {
-                try json.objectField("started_at_ms");
-                try json.write(entry.started_at_ms);
-            }
-        }
-        if (entry.next_run_ms) |next_run| {
-            if (next_run > 0) {
-                try json.objectField("next_run_ms");
-                try json.write(next_run);
-            }
-        }
-        if (is_v2 or entry.events_emitted > 0) {
-            try json.objectField("events_emitted");
-            try json.write(entry.events_emitted);
-        }
-        if (is_v2 and inferred_kind == .scheduled_command) {
-            try json.objectField("first_run_done");
-            try json.write(entry.first_run_done);
-        }
-        if (entry.baseline) |base| {
-            var hash_buf: [16]u8 = undefined;
-            try json.objectField("baseline");
-            try json.beginObject();
-            try json.objectField("output_hash");
-            try json.write(formatHexU64(&hash_buf, base.output_hash));
-            try json.objectField("exit_code");
-            try json.write(base.exit_code);
-            try json.endObject();
-        }
-        if (entry.last_hash) |hash| {
-            var hash_buf: [16]u8 = undefined;
-            try json.objectField("last_hash");
-            try json.write(formatHexU64(&hash_buf, hash));
-        }
-        if (entry.workspace_root) |ws| {
-            if (ws.len > 0) {
-                try json.objectField("workspace_root");
-                try json.write(ws);
-            }
-        }
-        if (entry.placement) |placement| {
-            try json.objectField("placement");
-            try json.write(@tagName(placement));
-        }
-        if (entry.placement_profile) |prof| {
-            if (prof.len > 0) {
-                try json.objectField("placement_profile");
-                try json.write(prof);
-            }
-        }
-        if (entry.start_args_json) |raw_args| {
-            if (raw_args.len > 0 and raw_args.len <= max_start_args_bytes) {
-                try json.objectField("start_args_json");
-                try json.write(raw_args);
-            }
-        }
-        if (is_v2 or entry.paused) {
-            try json.objectField("paused");
-            try json.write(entry.paused);
-        }
-        if (entry.pause_reason) |reason| {
-            if (reason.len > 0) {
-                try json.objectField("pause_reason");
-                try json.write(reason);
-            }
-        }
-        if (is_v2 or entry.in_flight) {
-            try json.objectField("in_flight");
-            try json.write(entry.in_flight);
-        }
-        if (is_v2) {
-            try json.objectField("details");
-            try json.write(entry.details);
-        }
-        try json.endObject();
+        try writeEntry(&json, entry, is_v2);
     }
     try json.endArray();
     if (recent.len > 0) {
         try json.objectField("recent");
-        try json.write(recent);
+        try json.beginArray();
+        for (recent) |item| try writeRecord(&json, item);
+        try json.endArray();
     }
     try json.endObject();
     if (out.written().len >= max_file_bytes) return error.RecordTooLarge;
     return out.toOwnedSlice();
+}
+
+fn writeEntry(json: *std.json.Stringify, entry: Entry, is_v2: bool) std.Io.Writer.Error!void {
+    try json.beginObject();
+    const id_out = if (is_v2) entry.id else cappedTo(entry.id, max_id_bytes);
+    if (id_out.len > 0) try writeField(json, "id", id_out);
+
+    const inferred_kind: EntryKind = entry.kind orelse if (entry.command.len > 0)
+        (if (entry.every != null) .scheduled_command else .stream)
+    else
+        .reminder;
+    if (is_v2 or entry.kind != null) try writeField(json, "kind", @tagName(inferred_kind));
+    try writeField(json, "label", if (is_v2) entry.label else capped(entry.label));
+    if (entry.command.len > 0) try writeField(json, "command", if (is_v2) entry.command else capped(entry.command));
+    try writeCappedOptStrField(json, "until", entry.until, is_v2, regex.max_pattern_bytes);
+    try writeCappedOptStrField(json, "every", entry.every, is_v2, max_every_bytes);
+    try writeCappedOptStrField(json, "prompt", entry.prompt, is_v2, max_text_bytes);
+    if (entry.started_at_ms > 0) try writeField(json, "started_at_ms", entry.started_at_ms);
+    if (entry.next_run_ms) |next_run| if (next_run > 0) try writeField(json, "next_run_ms", next_run);
+    if (is_v2 or entry.events_emitted > 0) try writeField(json, "events_emitted", entry.events_emitted);
+    if (is_v2 and inferred_kind == .scheduled_command) try writeField(json, "first_run_done", entry.first_run_done);
+    if (entry.baseline) |base| {
+        var hash_buf: [16]u8 = undefined;
+        try json.objectField("baseline");
+        try json.beginObject();
+        try writeField(json, "output_hash", formatHexU64(&hash_buf, base.output_hash));
+        try writeField(json, "exit_code", base.exit_code);
+        try json.endObject();
+    }
+    if (entry.last_hash) |hash| {
+        var hash_buf: [16]u8 = undefined;
+        try writeField(json, "last_hash", formatHexU64(&hash_buf, hash));
+    }
+    try writeNonEmptyStrField(json, "workspace_root", entry.workspace_root);
+    if (entry.placement) |placement| try writeField(json, "placement", @tagName(placement));
+    try writeNonEmptyStrField(json, "placement_profile", entry.placement_profile);
+    if (entry.start_args_json) |raw_args| {
+        if (raw_args.len > 0 and raw_args.len <= max_start_args_bytes) {
+            try writeField(json, "start_args_json", raw_args);
+        }
+    }
+    if (is_v2 or entry.paused) try writeField(json, "paused", entry.paused);
+    try writeNonEmptyStrField(json, "pause_reason", entry.pause_reason);
+    if (is_v2 or entry.in_flight) try writeField(json, "in_flight", entry.in_flight);
+    if (is_v2) {
+        try json.objectField("details");
+        try writeRecord(json, entry.details);
+    }
+    try json.endObject();
 }
 
 /// Decodes `bytes` into a typed `LoadStatus`. When `expected_session_id` is
@@ -653,399 +619,213 @@ fn encodeWithHistory(alloc: Allocator, session_id: ?[]const u8, next_id: u64, en
 /// unversioned records stay readable as `.legacy` (R3.5).
 pub fn decodeStatus(alloc: Allocator, bytes: []const u8, expected_session_id: ?[]const u8) LoadStatus {
     var loaded: Loaded = .{ .arena = .init(alloc), .entries = &.{} };
-    const arena = loaded.arena.allocator();
-    const root = std.json.parseFromSliceLeaky(std.json.Value, arena, bytes, .{}) catch {
+    var unsupported_version: i64 = 0;
+    decodeInto(&loaded, bytes, expected_session_id, &unsupported_version) catch |err| {
         loaded.arena.deinit();
-        return .malformed;
+        return switch (err) {
+            error.UnsupportedVersion => .{ .unsupported_version = unsupported_version },
+            error.SessionMismatch => .session_mismatch,
+            error.Malformed, error.OutOfMemory => .malformed,
+        };
     };
-    if (root != .object) {
-        loaded.arena.deinit();
-        return .malformed;
-    }
+    return .{ .loaded = loaded };
+}
+
+fn decodeInto(
+    loaded: *Loaded,
+    bytes: []const u8,
+    expected_session_id: ?[]const u8,
+    unsupported_version: *i64,
+) error{ Malformed, SessionMismatch, UnsupportedVersion, OutOfMemory }!void {
+    const arena = loaded.arena.allocator();
+    const root = std.json.parseFromSliceLeaky(std.json.Value, arena, bytes, .{}) catch return error.Malformed;
+    if (root != .object) return error.Malformed;
 
     var schema_version: u32 = 1;
     var format: Format = .legacy;
     if (root.object.get("schema_version")) |ver_val| {
-        if (ver_val != .integer) {
-            loaded.arena.deinit();
-            return .malformed;
-        }
-        if (ver_val.integer <= 0) {
-            loaded.arena.deinit();
-            return .malformed;
-        }
+        if (ver_val != .integer or ver_val.integer <= 0) return error.Malformed;
         if (ver_val.integer > current_schema_version) {
-            loaded.arena.deinit();
-            return .{ .unsupported_version = ver_val.integer };
+            unsupported_version.* = ver_val.integer;
+            return error.UnsupportedVersion;
         }
         schema_version = @intCast(ver_val.integer);
         format = if (schema_version == current_schema_version) .snapshot else .legacy;
     }
+    const strict = format == .snapshot;
 
     var parsed_session_id: ?[]const u8 = null;
-    if (format == .snapshot) {
-        const sid_val = root.object.get("session_id") orelse {
-            loaded.arena.deinit();
-            return .malformed;
-        };
-        if (sid_val != .string or !isValidSessionId(sid_val.string)) {
-            loaded.arena.deinit();
-            return .malformed;
-        }
+    if (strict) {
+        const sid_val = root.object.get("session_id") orelse return error.Malformed;
+        if (sid_val != .string or !isValidSessionId(sid_val.string)) return error.Malformed;
         if (expected_session_id) |expected| {
-            if (!std.mem.eql(u8, sid_val.string, expected)) {
-                loaded.arena.deinit();
-                return .session_mismatch;
-            }
+            if (!std.mem.eql(u8, sid_val.string, expected)) return error.SessionMismatch;
         }
         parsed_session_id = sid_val.string;
     }
 
-    var next_id: u64 = 1;
-    if (root.object.get("next_id")) |value| {
-        if (value == .integer and value.integer > 0) {
-            next_id = @intCast(value.integer);
-        } else if (format == .snapshot) {
-            loaded.arena.deinit();
-            return .malformed;
-        }
-    }
-    const list = root.object.get("monitors") orelse {
-        loaded.arena.deinit();
-        return .malformed;
-    };
-    if (list != .array) {
-        loaded.arena.deinit();
-        return .malformed;
-    }
-    if (format == .snapshot and list.array.items.len > max_entries) {
-        loaded.arena.deinit();
-        return .malformed;
-    }
+    var next_id: u64 = @intCast((try readEntryMinInt(root.object, "next_id", 1, strict)) orelse 1);
+    const list = root.object.get("monitors") orelse return error.Malformed;
+    if (list != .array) return error.Malformed;
+    if (strict and list.array.items.len > max_entries) return error.Malformed;
 
     var entries: std.ArrayList(Entry) = .empty;
     var skipped: usize = 0;
     for (list.array.items) |item| {
         if (entries.items.len >= max_entries) break;
-        if (item != .object) {
-            if (format == .snapshot) {
-                loaded.arena.deinit();
-                return .malformed;
-            }
+        const entry = (try decodeEntry(arena, item, strict, &next_id)) orelse {
             skipped += 1;
             continue;
-        }
-        const obj = item.object;
-        var kind: ?EntryKind = null;
-        if (obj.get("kind")) |kind_val| {
-            if (kind_val != .string) {
-                if (format == .snapshot) {
-                    loaded.arena.deinit();
-                    return .malformed;
-                }
-                skipped += 1;
-                continue;
-            }
-            kind = std.meta.stringToEnum(EntryKind, kind_val.string) orelse {
-                if (format == .snapshot) {
-                    loaded.arena.deinit();
-                    return .malformed;
-                }
-                skipped += 1;
-                continue;
-            };
-        }
-        var events_emitted: u32 = 0;
-        if (obj.get("events_emitted")) |ev_val| {
-            if (ev_val != .integer or ev_val.integer < 0 or ev_val.integer > std.math.maxInt(u32)) {
-                if (format == .snapshot) {
-                    loaded.arena.deinit();
-                    return .malformed;
-                }
-                skipped += 1;
-                continue;
-            }
-            events_emitted = @intCast(ev_val.integer);
-        }
-
-        const command = if (format == .snapshot)
-            (strictTextField(obj, "command", max_command_bytes) catch {
-                loaded.arena.deinit();
-                return .malformed;
-            }) orelse ""
-        else
-            textField(obj, "command", max_text_bytes) orelse "";
-
-        const every_raw = if (format == .snapshot)
-            (strictTextField(obj, "every", max_every_bytes) catch {
-                loaded.arena.deinit();
-                return .malformed;
-            })
-        else
-            textField(obj, "every", max_every_bytes);
-        const every = if (every_raw) |value| (if (value.len > 0) value else null) else null;
-
-        const prompt_raw = if (format == .snapshot)
-            (strictTextField(obj, "prompt", max_prompt_bytes) catch {
-                loaded.arena.deinit();
-                return .malformed;
-            })
-        else
-            textField(obj, "prompt", max_text_bytes);
-        const prompt = if (prompt_raw) |value| (if (value.len > 0) value else null) else null;
-
-        if (command.len == 0 and (prompt == null or every == null)) {
-            if (format == .snapshot) {
-                loaded.arena.deinit();
-                return .malformed;
-            }
-            skipped += 1;
-            continue;
-        }
-
-        const id = if (format == .snapshot)
-            (strictTextField(obj, "id", max_id_bytes) catch {
-                loaded.arena.deinit();
-                return .malformed;
-            }) orelse ""
-        else
-            textField(obj, "id", max_id_bytes) orelse "";
-        if (parseMonitorNumber(id)) |number| {
-            next_id = @max(next_id, number +| 1);
-        }
-
-        const label = if (format == .snapshot)
-            (strictTextField(obj, "label", max_text_bytes) catch {
-                loaded.arena.deinit();
-                return .malformed;
-            }) orelse ""
-        else
-            textField(obj, "label", max_text_bytes) orelse "";
-
-        const until_raw = if (format == .snapshot)
-            (strictTextField(obj, "until", regex.max_pattern_bytes) catch {
-                loaded.arena.deinit();
-                return .malformed;
-            })
-        else
-            textField(obj, "until", regex.max_pattern_bytes);
-        const until = if (until_raw) |pattern| (if (pattern.len > 0) pattern else null) else null;
-
-        var started_at_ms: i64 = 0;
-        if (obj.get("started_at_ms")) |value| {
-            if (value == .integer and value.integer >= 0) {
-                started_at_ms = value.integer;
-            } else if (format == .snapshot) {
-                loaded.arena.deinit();
-                return .malformed;
-            }
-        }
-
-        var next_run_ms: ?i64 = null;
-        if (obj.get("next_run_ms")) |value| {
-            if (value == .integer and value.integer > 0) {
-                next_run_ms = value.integer;
-            } else if (format == .snapshot) {
-                loaded.arena.deinit();
-                return .malformed;
-            }
-        }
-
-        var first_run_done = false;
-        if (obj.get("first_run_done")) |value| {
-            if (value == .bool) {
-                first_run_done = value.bool;
-            } else if (format == .snapshot) {
-                loaded.arena.deinit();
-                return .malformed;
-            }
-        }
-
-        var baseline: ?Baseline = null;
-        if (obj.get("baseline")) |bval| {
-            if (bval != .object) {
-                if (format == .snapshot) {
-                    loaded.arena.deinit();
-                    return .malformed;
-                }
-            } else {
-                const hval = bval.object.get("output_hash");
-                const cval = bval.object.get("exit_code");
-                const parsed_hash = if (hval) |hv| (if (hv == .string) parseHexU64(hv.string) else null) else null;
-                if (parsed_hash != null and cval != null and cval.? == .integer) {
-                    baseline = .{ .output_hash = parsed_hash.?, .exit_code = cval.?.integer };
-                } else if (format == .snapshot) {
-                    loaded.arena.deinit();
-                    return .malformed;
-                }
-            }
-        }
-
-        var last_hash: ?u64 = null;
-        if (obj.get("last_hash")) |hval| {
-            const parsed_hash = if (hval == .string) parseHexU64(hval.string) else null;
-            if (parsed_hash) |h| {
-                last_hash = h;
-            } else if (format == .snapshot) {
-                loaded.arena.deinit();
-                return .malformed;
-            }
-        }
-
-        const ws_raw = if (format == .snapshot)
-            (strictTextField(obj, "workspace_root", max_path_bytes) catch {
-                loaded.arena.deinit();
-                return .malformed;
-            })
-        else
-            textField(obj, "workspace_root", max_path_bytes);
-        const workspace_root = if (ws_raw) |v| (if (v.len > 0) v else null) else null;
-
-        var placement: ?Placement = null;
-        if (obj.get("placement")) |pval| {
-            if (pval == .string) {
-                placement = std.meta.stringToEnum(Placement, pval.string) orelse {
-                    if (format == .snapshot) {
-                        loaded.arena.deinit();
-                        return .malformed;
-                    }
-                    skipped += 1;
-                    continue;
-                };
-            } else if (format == .snapshot) {
-                loaded.arena.deinit();
-                return .malformed;
-            }
-        }
-
-        const prof_raw = if (format == .snapshot)
-            (strictTextField(obj, "placement_profile", max_profile_bytes) catch {
-                loaded.arena.deinit();
-                return .malformed;
-            })
-        else
-            textField(obj, "placement_profile", max_profile_bytes);
-        const placement_profile = if (prof_raw) |v| (if (v.len > 0) v else null) else null;
-
-        const args_raw = if (format == .snapshot)
-            (strictTextField(obj, "start_args_json", max_start_args_bytes) catch {
-                loaded.arena.deinit();
-                return .malformed;
-            })
-        else if (obj.get("start_args_json")) |v|
-            (if (v == .string and v.string.len > 0 and v.string.len <= max_start_args_bytes) v.string else null)
-        else
-            null;
-        const start_args_json = if (args_raw) |v| (if (v.len > 0) v else null) else null;
-
-        var paused = false;
-        if (obj.get("paused")) |pval| {
-            if (pval == .bool) {
-                paused = pval.bool;
-            } else if (format == .snapshot) {
-                loaded.arena.deinit();
-                return .malformed;
-            }
-        }
-
-        const pause_raw = if (format == .snapshot)
-            (strictTextField(obj, "pause_reason", max_pause_reason_bytes) catch {
-                loaded.arena.deinit();
-                return .malformed;
-            })
-        else
-            textField(obj, "pause_reason", max_pause_reason_bytes);
-        const pause_reason = if (pause_raw) |v| (if (v.len > 0) v else null) else null;
-
-        if (format == .snapshot and (!obj.contains("in_flight") or !obj.contains("paused") or !obj.contains("events_emitted") or kind == null or parseMonitorNumber(id) == null)) {
-            loaded.arena.deinit();
-            return .malformed;
-        }
-        var in_flight = false;
-        if (obj.get("in_flight")) |fval| {
-            if (fval == .bool) {
-                in_flight = fval.bool;
-            } else if (format == .snapshot) {
-                loaded.arena.deinit();
-                return .malformed;
-            }
-        }
-
-        var details: Details = .{};
-        if (format == .snapshot) {
-            if (obj.get("details")) |raw| {
-                details = json_decode.parseFromValueLeaky(Details, arena, raw, .{}) catch {
-                    loaded.arena.deinit();
-                    return .malformed;
-                };
-                if (byteCount(details.latest_output) > max_preview_bytes) {
-                    loaded.arena.deinit();
-                    return .malformed;
-                }
-            }
-        }
-        entries.append(arena, .{
-            .details = details,
-            .id = id,
-            .kind = kind,
-            .label = label,
-            .command = command,
-            .until = until,
-            .every = every,
-            .prompt = prompt,
-            .started_at_ms = started_at_ms,
-            .next_run_ms = next_run_ms,
-            .events_emitted = events_emitted,
-            .first_run_done = first_run_done,
-            .baseline = baseline,
-            .last_hash = last_hash,
-            .workspace_root = workspace_root,
-            .placement = placement,
-            .placement_profile = placement_profile,
-            .start_args_json = start_args_json,
-            .paused = paused,
-            .pause_reason = pause_reason,
-            .in_flight = in_flight,
-        }) catch {
-            loaded.arena.deinit();
-            return .malformed;
         };
+        try entries.append(arena, entry);
     }
-    if (format == .snapshot) {
+    if (strict) {
         if (root.object.get("recent")) |raw| {
-            loaded.recent = readHistory(arena, raw, entries.items, &next_id) catch {
-                loaded.arena.deinit();
-                return .malformed;
-            };
+            loaded.recent = try readHistory(arena, raw, entries.items, &next_id);
         }
     }
-    if (entries.items.len == 0 and loaded.recent.len == 0) {
-        loaded.arena.deinit();
-        return .malformed;
-    }
+    if (entries.items.len == 0 and loaded.recent.len == 0) return error.Malformed;
+
     loaded.schema_version = schema_version;
     loaded.format = format;
     loaded.session_id = parsed_session_id;
     loaded.next_id = next_id;
     loaded.entries = entries.items;
     loaded.skipped_entries = skipped;
-    return .{ .loaded = loaded };
+}
+
+fn decodeEntry(arena: Allocator, item: std.json.Value, strict: bool, next_id: *u64) error{ Malformed, OutOfMemory }!?Entry {
+    if (item != .object) {
+        if (strict) return error.Malformed;
+        return null;
+    }
+    const obj = item.object;
+
+    var kind: ?EntryKind = null;
+    if (obj.get("kind")) |kind_val| {
+        if (kind_val != .string) {
+            if (strict) return error.Malformed;
+            return null;
+        }
+        kind = std.meta.stringToEnum(EntryKind, kind_val.string) orelse {
+            if (strict) return error.Malformed;
+            return null;
+        };
+    }
+
+    var events_emitted: u32 = 0;
+    if (obj.get("events_emitted")) |ev_val| {
+        if (ev_val != .integer or ev_val.integer < 0 or ev_val.integer > std.math.maxInt(u32)) {
+            if (strict) return error.Malformed;
+            return null;
+        }
+        events_emitted = @intCast(ev_val.integer);
+    }
+
+    const command = (try readEntryText(obj, "command", max_command_bytes, strict)) orelse "";
+    const every = try readEntryNonEmptyText(obj, "every", max_every_bytes, strict);
+    const prompt = try readEntryNonEmptyText(obj, "prompt", max_prompt_bytes, strict);
+    if (command.len == 0 and (prompt == null or every == null)) {
+        if (strict) return error.Malformed;
+        return null;
+    }
+
+    const id = (try readEntryText(obj, "id", max_id_bytes, strict)) orelse "";
+    if (parseMonitorNumber(id)) |number| {
+        next_id.* = @max(next_id.*, number +| 1);
+    }
+
+    const label = (try readEntryText(obj, "label", max_text_bytes, strict)) orelse "";
+    const until = try readEntryNonEmptyText(obj, "until", regex.max_pattern_bytes, strict);
+    const started_at_ms = (try readEntryMinInt(obj, "started_at_ms", 0, strict)) orelse 0;
+    const next_run_ms = try readEntryMinInt(obj, "next_run_ms", 1, strict);
+    const first_run_done = try readEntryBool(obj, "first_run_done", strict);
+
+    var baseline: ?Baseline = null;
+    if (obj.get("baseline")) |bval| {
+        baseline = parseBaseline(bval) orelse if (strict) return error.Malformed else null;
+    }
+
+    var last_hash: ?u64 = null;
+    if (obj.get("last_hash")) |hval| {
+        last_hash = if (hval == .string) parseHexU64(hval.string) else null;
+        if (last_hash == null and strict) return error.Malformed;
+    }
+
+    const workspace_root = try readEntryNonEmptyText(obj, "workspace_root", max_path_bytes, strict);
+
+    var placement: ?Placement = null;
+    if (obj.get("placement")) |pval| {
+        if (pval == .string) {
+            placement = std.meta.stringToEnum(Placement, pval.string) orelse {
+                if (strict) return error.Malformed;
+                return null;
+            };
+        } else if (strict) {
+            return error.Malformed;
+        }
+    }
+
+    const placement_profile = try readEntryNonEmptyText(obj, "placement_profile", max_profile_bytes, strict);
+    const start_args_json = if (strict)
+        try readEntryNonEmptyText(obj, "start_args_json", max_start_args_bytes, true)
+    else
+        readEntryNonEmptyText(obj, "start_args_json", max_start_args_bytes, true) catch null;
+    const paused = try readEntryBool(obj, "paused", strict);
+    const pause_reason = try readEntryNonEmptyText(obj, "pause_reason", max_pause_reason_bytes, strict);
+
+    if (strict and (!obj.contains("in_flight") or !obj.contains("paused") or !obj.contains("events_emitted") or kind == null or parseMonitorNumber(id) == null)) {
+        return error.Malformed;
+    }
+    const in_flight = try readEntryBool(obj, "in_flight", strict);
+
+    var details: Details = .{};
+    if (strict) {
+        if (obj.get("details")) |raw| {
+            details = json_decode.parseFromValueLeaky(Details, arena, raw, .{}) catch return error.Malformed;
+            if (byteCount(details.latest_output) > max_preview_bytes) return error.Malformed;
+        }
+    }
+
+    return .{
+        .details = details,
+        .id = id,
+        .kind = kind,
+        .label = label,
+        .command = command,
+        .until = until,
+        .every = every,
+        .prompt = prompt,
+        .started_at_ms = started_at_ms,
+        .next_run_ms = next_run_ms,
+        .events_emitted = events_emitted,
+        .first_run_done = first_run_done,
+        .baseline = baseline,
+        .last_hash = last_hash,
+        .workspace_root = workspace_root,
+        .placement = placement,
+        .placement_profile = placement_profile,
+        .start_args_json = start_args_json,
+        .paused = paused,
+        .pause_reason = pause_reason,
+        .in_flight = in_flight,
+    };
 }
 
 fn byteCount(value: ?[]const u8) usize {
     return if (value) |bytes| bytes.len else 0;
 }
 
-fn readHistory(arena: Allocator, raw: std.json.Value, active: []const Entry, next_id: *u64) ![]const EndedItem {
+fn readHistory(arena: Allocator, raw: std.json.Value, active: []const Entry, next_id: *u64) error{ Malformed, OutOfMemory }![]const EndedItem {
     if (raw != .array or raw.array.items.len > max_history) return error.Malformed;
-    const recent = try json_decode.parseFromValueLeaky([]const EndedItem, arena, raw, .{});
+    const recent = json_decode.parseFromValueLeaky([]const EndedItem, arena, raw, .{}) catch return error.Malformed;
     for (recent, 0..) |item, index| {
         const number = parseMonitorNumber(item.id) orelse return error.Malformed;
         if (byteCount(item.start_args_json) > max_start_args_bytes or item.label.len > max_text_bytes or item.body.len == 0 or item.body.len > max_text_bytes or
             byteCount(item.latest_output) > max_preview_bytes or byteCount(item.stop_detail) > max_text_bytes or
             byteCount(item.until_pattern) > regex.max_pattern_bytes or byteCount(item.every_text) > max_every_bytes) return error.Malformed;
         if (item.kind == .stream and item.every_text != null) return error.Malformed;
-        if (item.kind != .stream) _ = try schedule.parseEvery(item.every_text orelse return error.Malformed);
+        if (item.kind != .stream) _ = schedule.parseEvery(item.every_text orelse return error.Malformed) catch return error.Malformed;
         for (active) |other| if (std.mem.eql(u8, other.id, item.id)) return error.Malformed;
         for (recent[0..index]) |other| if (std.mem.eql(u8, other.id, item.id)) return error.Malformed;
         next_id.* = @max(next_id.*, number +| 1);
@@ -1053,11 +833,44 @@ fn readHistory(arena: Allocator, raw: std.json.Value, active: []const Entry, nex
     return recent;
 }
 
-fn strictTextField(object: std.json.ObjectMap, name: []const u8, limit: usize) error{Malformed}!?[]const u8 {
+noinline fn readEntryText(object: std.json.ObjectMap, name: []const u8, limit: usize, strict: bool) error{Malformed}!?[]const u8 {
     const value = object.get(name) orelse return null;
-    if (value != .string) return error.Malformed;
-    if (value.string.len > limit) return error.Malformed;
-    return value.string;
+    if (value != .string) {
+        if (strict) return error.Malformed;
+        return null;
+    }
+    if (strict) {
+        if (value.string.len > limit) return error.Malformed;
+        return value.string;
+    }
+    return cappedTo(value.string, limit);
+}
+
+noinline fn readEntryNonEmptyText(object: std.json.ObjectMap, name: []const u8, limit: usize, strict: bool) error{Malformed}!?[]const u8 {
+    const text = (try readEntryText(object, name, limit, strict)) orelse return null;
+    return if (text.len > 0) text else null;
+}
+
+noinline fn readEntryBool(object: std.json.ObjectMap, name: []const u8, strict: bool) error{Malformed}!bool {
+    const value = object.get(name) orelse return false;
+    if (value == .bool) return value.bool;
+    if (strict) return error.Malformed;
+    return false;
+}
+
+noinline fn readEntryMinInt(object: std.json.ObjectMap, name: []const u8, min_val: i64, strict: bool) error{Malformed}!?i64 {
+    const value = object.get(name) orelse return null;
+    if (value == .integer and value.integer >= min_val) return value.integer;
+    if (strict) return error.Malformed;
+    return null;
+}
+
+fn parseBaseline(bval: std.json.Value) ?Baseline {
+    if (bval != .object) return null;
+    const hval = bval.object.get("output_hash") orelse return null;
+    const cval = bval.object.get("exit_code") orelse return null;
+    if (hval != .string or cval != .integer) return null;
+    return .{ .output_hash = parseHexU64(hval.string) orelse return null, .exit_code = cval.integer };
 }
 
 /// The monitors `bytes` holds, or null when it holds none or is not a
@@ -1068,12 +881,6 @@ fn decode(alloc: Allocator, bytes: []const u8) ?Loaded {
         .loaded => |loaded| loaded,
         else => null,
     };
-}
-
-fn textField(object: std.json.ObjectMap, name: []const u8, limit: usize) ?[]const u8 {
-    const value = object.get(name) orelse return null;
-    if (value != .string) return null;
-    return cappedTo(value.string, limit);
 }
 
 /// `text` cut to the cap on a character boundary, so a cut never splits a
@@ -1093,21 +900,26 @@ fn cappedTo(text: []const u8, limit: usize) []const u8 {
 pub fn note(alloc: Allocator, entries: []const Entry) Allocator.Error![]u8 {
     var out: std.Io.Writer.Allocating = .init(alloc);
     errdefer out.deinit();
-    out.writer.writeAll("These monitors were running in this session before it closed and were stopped. After a crash a command may still be running, so check before you start one again. Start them again with the monitor tool if you still need them:\n") catch return error.OutOfMemory;
-    for (entries) |entry| {
-        out.writer.writeAll("- ") catch return error.OutOfMemory;
-        std.json.Stringify.value(.{
-            .id = if (entry.id.len > 0) entry.id else null,
-            .label = entry.label,
-            .command = if (entry.command.len > 0) entry.command else null,
-            .every = entry.every,
-            .prompt = entry.prompt,
-            .until = entry.until,
-            .next_run_ms = entry.next_run_ms,
-        }, .{ .emit_null_optional_fields = false }, &out.writer) catch return error.OutOfMemory;
-        out.writer.writeByte('\n') catch return error.OutOfMemory;
-    }
+    writeNote(&out.writer, entries) catch return error.OutOfMemory;
     return out.toOwnedSlice();
+}
+
+fn writeNote(writer: *std.Io.Writer, entries: []const Entry) std.Io.Writer.Error!void {
+    try writer.writeAll("These monitors were running in this session before it closed and were stopped. After a crash a command may still be running, so check before you start one again. Start them again with the monitor tool if you still need them:\n");
+    for (entries) |entry| {
+        try writer.writeAll("- ");
+        var json: std.json.Stringify = .{ .writer = writer };
+        try json.beginObject();
+        if (entry.id.len > 0) try writeField(&json, "id", entry.id);
+        try writeField(&json, "label", entry.label);
+        if (entry.command.len > 0) try writeField(&json, "command", entry.command);
+        if (entry.every) |v| try writeField(&json, "every", v);
+        if (entry.prompt) |v| try writeField(&json, "prompt", v);
+        if (entry.until) |v| try writeField(&json, "until", v);
+        if (entry.next_run_ms) |v| try writeField(&json, "next_run_ms", v);
+        try json.endObject();
+        try writer.writeByte('\n');
+    }
 }
 
 test "a record an fx that named monitors after their label saved still reads into the restart note" {
@@ -1745,4 +1557,186 @@ test "v2 snapshot fits all 16 max-valid entries without silent truncation and re
         .unreadable => {},
         else => return error.TestUnexpectedResult,
     }
+}
+
+test "v2 snapshot history and details round-trip losslessly including high-bit fingerprints and history-only records" {
+    const alloc = std.testing.allocator;
+    const high_fingerprint: u64 = 0xfedcba9876543210;
+    const active = [_]Entry{.{
+        .id = "mon-2",
+        .kind = .stream,
+        .label = "ci",
+        .command = "tail -f build.log",
+        .workspace_root = "/Users/example/ws",
+        .placement = .local,
+        .details = .{
+            .last_check_ms = 1_799_000_000_100,
+            .last_event_ms = 1_799_000_000_200,
+            .last_exit_code = -15,
+            .last_timed_out = true,
+            .latest_output = "step failed\nline 2",
+            .has_log_file = true,
+            .low_events_warned = true,
+            .last_notice_fingerprint = high_fingerprint,
+        },
+    }};
+    const recent = [_]EndedItem{
+        .{
+            .kind = .stream,
+            .id = "mon-5",
+            .label = "",
+            .body = "tail -f deploy.log",
+            .until_pattern = "READY",
+            .events_emitted = 7,
+            .started_at_ms = 1_799_000_000_000,
+            .last_check_ms = 1_799_000_000_500,
+            .last_exit_code = 0,
+            .last_timed_out = false,
+            .latest_output = "READY",
+            .has_log_file = true,
+            .stop_reason = .until_matched,
+            .stop_detail = "matched READY",
+            .ended_ms = 1_799_000_000_600,
+        },
+        .{
+            .kind = .scheduled_command,
+            .id = "mon-4",
+            .label = "health",
+            .body = "curl -fs https://example.com/health",
+            .every_text = "5m",
+            .events_emitted = 100,
+            .started_at_ms = 1_799_000_000_010,
+            .last_exit_code = 1,
+            .last_timed_out = true,
+            .stop_reason = .event_limit,
+            .ended_ms = 1_799_000_000_700,
+        },
+        .{
+            .kind = .reminder,
+            .id = "mon-3",
+            .label = "keys",
+            .body = "Rotate keys",
+            .start_args_json = "{\"action\":\"start\",\"every\":\"30d\",\"prompt\":\"Rotate keys\"}",
+            .every_text = "30d",
+            .stop_reason = .policy_denied,
+            .stop_detail = "denied",
+            .ended_ms = 1_799_000_000_800,
+        },
+    };
+
+    // Encoded Details and EndedItem match std.json.Stringify byte for byte.
+    const expected_details = try std.json.Stringify.valueAlloc(alloc, active[0].details, .{ .whitespace = .indent_2 });
+    defer alloc.free(expected_details);
+    var actual_details: std.Io.Writer.Allocating = .init(alloc);
+    defer actual_details.deinit();
+    var details_jw: std.json.Stringify = .{ .writer = &actual_details.writer, .options = .{ .whitespace = .indent_2 } };
+    try writeRecord(&details_jw, active[0].details);
+    try std.testing.expectEqualStrings(expected_details, actual_details.written());
+
+    const expected_recent = try std.json.Stringify.valueAlloc(alloc, recent[0], .{ .whitespace = .indent_2 });
+    defer alloc.free(expected_recent);
+    var actual_recent: std.Io.Writer.Allocating = .init(alloc);
+    defer actual_recent.deinit();
+    var recent_jw: std.json.Stringify = .{ .writer = &actual_recent.writer, .options = .{ .whitespace = .indent_2 } };
+    try writeRecord(&recent_jw, recent[0]);
+    try std.testing.expectEqualStrings(expected_recent, actual_recent.written());
+
+    const text = try encodeWithHistory(alloc, "sess_hist", 1, &active, &recent);
+    defer alloc.free(text);
+    var status = decodeStatus(alloc, text, "sess_hist");
+    defer if (status == .loaded) status.loaded.deinit();
+    try std.testing.expect(status == .loaded);
+    try std.testing.expectEqual(@as(u64, 6), status.loaded.next_id);
+    try std.testing.expectEqualDeep(active[0].details, status.loaded.entries[0].details);
+    try std.testing.expectEqualDeep(@as([]const EndedItem, &recent), status.loaded.recent);
+
+    // History-only snapshot (no active monitors) round-trips cleanly.
+    const hist_only = try encodeWithHistory(alloc, "sess_hist", 1, &.{}, &recent);
+    defer alloc.free(hist_only);
+    var hist_status = decodeStatus(alloc, hist_only, "sess_hist");
+    defer if (hist_status == .loaded) hist_status.loaded.deinit();
+    try std.testing.expect(hist_status == .loaded);
+    try std.testing.expectEqual(@as(usize, 0), hist_status.loaded.entries.len);
+    try std.testing.expectEqual(@as(u64, 6), hist_status.loaded.next_id);
+    try std.testing.expectEqualDeep(@as([]const EndedItem, &recent), hist_status.loaded.recent);
+
+    // buildCommandStartArgsJson matches exact compact JSON layout.
+    const cmd_args = try buildCommandStartArgsJson(alloc, .{
+        .id = "mon-1",
+        .label = "ci",
+        .command = "echo \"ok\"",
+        .every = "5m",
+        .until = "done",
+    });
+    defer alloc.free(cmd_args);
+    try std.testing.expectEqualStrings("{\"action\":\"start\",\"command\":\"echo \\\"ok\\\"\",\"every\":\"5m\",\"until\":\"done\",\"label\":\"ci\"}", cmd_args);
+}
+
+test "v2 snapshot rejects malformed, unknown-field, over-cap, duplicate, and truncated details and history inputs" {
+    const alloc = std.testing.allocator;
+    const valid_entry = "{\"id\":\"mon-1\",\"kind\":\"stream\",\"label\":\"ci\",\"command\":\"true\",\"events_emitted\":0,\"paused\":false,\"in_flight\":false}";
+    const bad_cases = [_][]const u8{
+        // Unknown field in details
+        "{\"schema_version\":2,\"session_id\":\"s1\",\"monitors\":[{\"id\":\"mon-1\",\"kind\":\"stream\",\"label\":\"ci\",\"command\":\"true\",\"events_emitted\":0,\"paused\":false,\"in_flight\":false,\"details\":{\"extra\":1}}]}",
+        // Non-object details
+        "{\"schema_version\":2,\"session_id\":\"s1\",\"monitors\":[{\"id\":\"mon-1\",\"kind\":\"stream\",\"label\":\"ci\",\"command\":\"true\",\"events_emitted\":0,\"paused\":false,\"in_flight\":false,\"details\":null}]}",
+        // Negative / overflowing u64 fingerprint in details
+        "{\"schema_version\":2,\"session_id\":\"s1\",\"monitors\":[{\"id\":\"mon-1\",\"kind\":\"stream\",\"label\":\"ci\",\"command\":\"true\",\"events_emitted\":0,\"paused\":false,\"in_flight\":false,\"details\":{\"last_notice_fingerprint\":-1}}]}",
+        "{\"schema_version\":2,\"session_id\":\"s1\",\"monitors\":[{\"id\":\"mon-1\",\"kind\":\"stream\",\"label\":\"ci\",\"command\":\"true\",\"events_emitted\":0,\"paused\":false,\"in_flight\":false,\"details\":{\"last_notice_fingerprint\":18446744073709551616}}]}",
+        // Null for non-optional bool in details
+        "{\"schema_version\":2,\"session_id\":\"s1\",\"monitors\":[{\"id\":\"mon-1\",\"kind\":\"stream\",\"label\":\"ci\",\"command\":\"true\",\"events_emitted\":0,\"paused\":false,\"in_flight\":false,\"details\":{\"has_log_file\":null}}]}",
+        // Unknown field in recent item
+        "{\"schema_version\":2,\"session_id\":\"s1\",\"monitors\":[],\"recent\":[{\"kind\":\"stream\",\"id\":\"mon-2\",\"label\":\"ci\",\"body\":\"true\",\"stop_reason\":\"user_stopped\",\"extra\":true}]}",
+        // Missing required stop_reason in recent item
+        "{\"schema_version\":2,\"session_id\":\"s1\",\"monitors\":[],\"recent\":[{\"kind\":\"stream\",\"id\":\"mon-2\",\"label\":\"ci\",\"body\":\"true\"}]}",
+        // Empty body in recent item
+        "{\"schema_version\":2,\"session_id\":\"s1\",\"monitors\":[],\"recent\":[{\"kind\":\"stream\",\"id\":\"mon-2\",\"label\":\"ci\",\"body\":\"\",\"stop_reason\":\"user_stopped\"}]}",
+        // Stream item with every_text
+        "{\"schema_version\":2,\"session_id\":\"s1\",\"monitors\":[],\"recent\":[{\"kind\":\"stream\",\"id\":\"mon-2\",\"label\":\"ci\",\"body\":\"true\",\"every_text\":\"5m\",\"stop_reason\":\"user_stopped\"}]}",
+        // Scheduled item without every_text
+        "{\"schema_version\":2,\"session_id\":\"s1\",\"monitors\":[],\"recent\":[{\"kind\":\"scheduled_command\",\"id\":\"mon-2\",\"label\":\"ci\",\"body\":\"true\",\"stop_reason\":\"user_stopped\"}]}",
+        // Duplicate ID between active and recent
+        "{\"schema_version\":2,\"session_id\":\"s1\",\"monitors\":[" ++ valid_entry ++ "],\"recent\":[{\"kind\":\"stream\",\"id\":\"mon-1\",\"label\":\"ci\",\"body\":\"true\",\"stop_reason\":\"command_ended\"}]}",
+        // Duplicate ID within recent
+        "{\"schema_version\":2,\"session_id\":\"s1\",\"monitors\":[],\"recent\":[{\"kind\":\"stream\",\"id\":\"mon-2\",\"label\":\"a\",\"body\":\"true\",\"stop_reason\":\"user_stopped\"},{\"kind\":\"stream\",\"id\":\"mon-2\",\"label\":\"b\",\"body\":\"true\",\"stop_reason\":\"agent_stopped\"}]}",
+        // Invalid stop_reason enum
+        "{\"schema_version\":2,\"session_id\":\"s1\",\"monitors\":[],\"recent\":[{\"kind\":\"stream\",\"id\":\"mon-2\",\"label\":\"a\",\"body\":\"true\",\"stop_reason\":\"unknown\"}]}",
+        // Non-array recent
+        "{\"schema_version\":2,\"session_id\":\"s1\",\"monitors\":[" ++ valid_entry ++ "],\"recent\":{}}",
+        // Truncated JSON inside recent
+        "{\"schema_version\":2,\"session_id\":\"s1\",\"monitors\":[],\"recent\":[{\"kind\":\"stream\",\"id\":\"mon-2\",\"label\":\"a\",\"body\":\"true\",\"stop_reason\":\"user_sto",
+        // Deeply nested untrusted payload inside recent must reject without Stringify depth abort
+        "{\"schema_version\":2,\"session_id\":\"s1\",\"monitors\":[],\"recent\":[" ++ text_utils.repeat("[", 300) ++ text_utils.repeat("]", 300) ++ "]}",
+    };
+    for (bad_cases) |raw| {
+        var st = decodeStatus(alloc, raw, "s1");
+        defer if (st == .loaded) st.loaded.deinit();
+        try std.testing.expectEqual(LoadStatus.malformed, st);
+    }
+
+    // Over-cap latest_output in details is rejected.
+    const over_preview = text_utils.repeat("p", max_preview_bytes + 1);
+    const over_details = "{\"schema_version\":2,\"session_id\":\"s1\",\"monitors\":[{\"id\":\"mon-1\",\"kind\":\"stream\",\"label\":\"ci\",\"command\":\"true\",\"events_emitted\":0,\"paused\":false,\"in_flight\":false,\"details\":{\"latest_output\":\"" ++ over_preview ++ "\"}}]}";
+    var over_st = decodeStatus(alloc, over_details, "s1");
+    defer if (over_st == .loaded) over_st.loaded.deinit();
+    try std.testing.expectEqual(LoadStatus.malformed, over_st);
+
+    // Empty details object {} is valid and fills defaults.
+    const empty_details = "{\"schema_version\":2,\"session_id\":\"s1\",\"monitors\":[{\"id\":\"mon-1\",\"kind\":\"stream\",\"label\":\"ci\",\"command\":\"true\",\"events_emitted\":0,\"paused\":false,\"in_flight\":false,\"details\":{}}]}";
+    var empty_st = decodeStatus(alloc, empty_details, "s1");
+    defer if (empty_st == .loaded) empty_st.loaded.deinit();
+    try std.testing.expect(empty_st == .loaded);
+    try std.testing.expectEqualDeep(Details{}, empty_st.loaded.entries[0].details);
+
+    // Shared json_decode scalar and numeric-enum forms remain accepted in recent and details.
+    const compat = "{\"schema_version\":2,\"session_id\":\"s1\",\"monitors\":[{\"id\":\"mon-1\",\"kind\":\"stream\",\"label\":\"ci\",\"command\":\"true\",\"events_emitted\":0,\"paused\":false,\"in_flight\":false,\"details\":{\"last_exit_code\":\"-2\",\"last_check_ms\":5.0}}],\"recent\":[{\"kind\":0,\"id\":\"mon-2\",\"label\":\"a\",\"body\":\"true\",\"events_emitted\":3.0,\"started_at_ms\":\"42\",\"stop_reason\":\"2\"}]}";
+    var compat_st = decodeStatus(alloc, compat, "s1");
+    defer if (compat_st == .loaded) compat_st.loaded.deinit();
+    try std.testing.expect(compat_st == .loaded);
+    try std.testing.expectEqual(@as(?i64, -2), compat_st.loaded.entries[0].details.last_exit_code);
+    try std.testing.expectEqual(@as(?i64, 5), compat_st.loaded.entries[0].details.last_check_ms);
+    try std.testing.expectEqual(EntryKind.stream, compat_st.loaded.recent[0].kind);
+    try std.testing.expectEqual(@as(u32, 3), compat_st.loaded.recent[0].events_emitted);
+    try std.testing.expectEqual(@as(i64, 42), compat_st.loaded.recent[0].started_at_ms);
+    try std.testing.expectEqual(StopReason.until_matched, compat_st.loaded.recent[0].stop_reason);
 }

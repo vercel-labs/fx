@@ -3336,12 +3336,10 @@ const MonitorUpgradeFakeApp = struct {
     ) std.mem.Allocator.Error!monitor.UpgradeCandidateSnapshot {
         self.candidate_check_count += 1;
         if (self.policy_allows_streams) |allowed| {
-            const streams = try target.monitors.snapshotActiveStreamsForUpgrade(alloc);
-            defer {
-                for (streams) |s| s.deinit(alloc);
-                alloc.free(streams);
-            }
-            for (streams) |s| _ = target.monitors.setRestartSafe(s.id, allowed);
+            var storage = std.heap.ArenaAllocator.init(alloc);
+            defer storage.deinit();
+            const streams = try target.monitors.snapshotActiveStreamsForUpgrade(&storage);
+            for (streams) |s| _ = target.monitors.setRestartSafe(s.entry.id, allowed);
         }
         return target.monitors.upgradeCandidateSnapshot(alloc, target.saved_session_id);
     }

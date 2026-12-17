@@ -5,7 +5,6 @@ const std = @import("std");
 const text_utils = @import("../shared/text_utils.zig");
 const command_admission = @import("../permissions/command_admission.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
-const fmt_rt = @import("../shared/fmt_rt.zig");
 const managed_execution = @import("../execution/managed_execution.zig");
 const monitor = @import("../monitor/monitor.zig");
 const tool_admission = @import("../tooling/tool_admission.zig");
@@ -18,6 +17,20 @@ const Allocator = std.mem.Allocator;
 
 const saved = monitor.saved;
 
+const capacity_reached_msg = std.fmt.comptimePrint(
+    "Monitor limit reached ({d}). Stop a monitor before starting another.",
+    .{monitor.max_monitors},
+);
+
+fn startErrorMessage(err: monitor.Registry.AddError) []const u8 {
+    return switch (err) {
+        error.TooManyMonitors => capacity_reached_msg,
+        error.InvalidSchedule => "Monitor interval is invalid.",
+        error.InvalidUntil, error.UntilTooLong => "Monitor stop pattern is invalid.",
+        error.OutOfMemory => "Out of memory starting monitor.",
+    };
+}
+
 /// A reminder's original bytes, including an omitted label, identify the
 /// saved permission. An edit may change only the requested interval.
 fn buildStartArgsJson(alloc: Allocator, entry: saved.Entry, new_every: ?[]const u8) ![]u8 {
@@ -26,8 +39,6 @@ fn buildStartArgsJson(alloc: Allocator, entry: saved.Entry, new_every: ?[]const 
         start.every = new_every orelse entry.every;
         return saved.buildCommandStartArgsJson(alloc, start);
     }
-    var out: std.Io.Writer.Allocating = .init(alloc);
-    errdefer out.deinit();
     if (entry.start_args_json) |raw| {
         if (!saved.startArgsMatchesReminder(alloc, raw, entry)) return error.InvalidReminder;
         const interval = new_every orelse return alloc.dupe(u8, raw);
@@ -35,15 +46,19 @@ fn buildStartArgsJson(alloc: Allocator, entry: saved.Entry, new_every: ?[]const 
         defer original.deinit();
         const every = original.value.object.getPtr("every") orelse return error.InvalidReminder;
         every.* = .{ .string = interval };
+        var out: std.Io.Writer.Allocating = .init(alloc);
+        errdefer out.deinit();
         try text_utils.writeJsonCompact(original.value, &out.writer);
-    } else {
-        try std.json.Stringify.value(.{
-            .action = "start",
-            .every = new_every orelse entry.every,
-            .prompt = entry.prompt,
-            .label = if (entry.label.len > 0) entry.label else null,
-        }, .{ .emit_null_optional_fields = false }, &out.writer);
+        return out.toOwnedSlice();
     }
+    var out: std.Io.Writer.Allocating = .init(alloc);
+    errdefer out.deinit();
+    try std.json.Stringify.value(.{
+        .action = "start",
+        .every = new_every orelse entry.every,
+        .prompt = entry.prompt,
+        .label = if (entry.label.len > 0) entry.label else null,
+    }, .{ .emit_null_optional_fields = false }, &out.writer);
     return out.toOwnedSlice();
 }
 
@@ -97,48 +112,32 @@ pub fn Runtime(comptime App: type) type {
         fn executeCheckNow(app: *App, agent: *AppAgent, mon_id: []const u8) void {
             const registry = &agent.monitors;
             var res = registry.beginCheckNow(app.alloc, mon_id) catch |err| {
-                debug_trace.logf("monitor", "event=check_now_failed id={f} err={s}", .{ monitor.traceId(mon_id), @errorName(err) });
-                reportOutcome(app, agent, mon_id, "Could not start check.", true, null);
-                return;
+                debug_trace.logf("monitor", "event=check_now_failed id={s} err={t}", .{ monitor.traceId(mon_id), err });
+                return reportOutcome(app, agent, mon_id, "Could not start check.", true, null);
             };
             defer res.deinit(app.alloc);
             switch (res) {
                 .launch => |*launch| {
-                    if (comptime !@hasField(@TypeOf(agent.*), "managed_executions")) {
-                        reportOutcome(app, agent, mon_id, "Command runner is unavailable.", true, null);
-                        return;
+                    if (comptime !@hasField(AppAgent, "managed_executions")) {
+                        return reportOutcome(app, agent, mon_id, "Command runner is unavailable.", true, null);
                     }
                     if (MonitorRt.schedulePolicyDenialReason(app, agent, launch.command, &launch.run_config)) |reason| {
                         MonitorRt.revokeAndPost(app, agent, registry, mon_id, reason, true);
-                        const msg = fmt_rt.allocPrint(app.alloc, "Monitor {s} stopped: {s}.", .{ mon_id, reason }) catch return;
-                        defer app.alloc.free(msg);
-                        reportOutcome(app, agent, mon_id, msg, true, null);
-                        return;
+                        return reportParts(app, agent, mon_id, &.{ "Monitor ", mon_id, " stopped: ", reason, "." }, true, null);
                     }
                     const ok = MonitorRt.spawnAndAttachScheduledRun(app, agent, registry, mon_id, launch.command, launch.run_config.toInput());
-                    if (ok) debug_trace.logf("monitor", "event=check_now id={f}", .{monitor.traceId(mon_id)});
-                    const msg = (if (ok)
-                        fmt_rt.allocPrint(app.alloc, "Check started for {s}.", .{mon_id})
-                    else
-                        fmt_rt.allocPrint(app.alloc, "Could not start check for {s}.", .{mon_id})) catch return;
-                    defer app.alloc.free(msg);
-                    reportOutcome(app, agent, mon_id, msg, !ok, null);
-                },
-                .already_running => {
-                    const msg = fmt_rt.allocPrint(app.alloc, "A check for {s} is already running.", .{mon_id}) catch return;
-                    defer app.alloc.free(msg);
-                    reportOutcome(app, agent, mon_id, msg, true, null);
+                    if (ok) debug_trace.logf("monitor", "event=check_now id={s}", .{monitor.traceId(mon_id)});
+                    const prefix: []const u8 = if (ok) "Check started for " else "Could not start check for ";
+                    reportParts(app, agent, mon_id, &.{ prefix, mon_id, "." }, !ok, null);
                 },
                 .stopping => reportOutcome(app, agent, mon_id, "Wait for this monitor to finish stopping.", true, null),
-                .paused => {
-                    const msg = fmt_rt.allocPrint(app.alloc, "Resume {s} before checking now.", .{mon_id}) catch return;
-                    defer app.alloc.free(msg);
-                    reportOutcome(app, agent, mon_id, msg, true, null);
-                },
-                .not_found, .not_scheduled, .missing_run_config => {
-                    const msg = fmt_rt.allocPrint(app.alloc, "Cannot run check now for {s}.", .{mon_id}) catch return;
-                    defer app.alloc.free(msg);
-                    reportOutcome(app, agent, mon_id, msg, true, null);
+                .already_running, .paused, .not_found, .not_scheduled, .missing_run_config => {
+                    const parts: [2][]const u8 = switch (res) {
+                        .already_running => .{ "A check for ", " is already running." },
+                        .paused => .{ "Resume ", " before checking now." },
+                        else => .{ "Cannot run check now for ", "." },
+                    };
+                    reportParts(app, agent, mon_id, &.{ parts[0], mon_id, parts[1] }, true, null);
                 },
             }
         }
@@ -157,7 +156,7 @@ pub fn Runtime(comptime App: type) type {
                 .name = "monitor",
                 .arguments_json = args,
             }, expected) catch |err| {
-                debug_trace.logf("monitor", "event=readmission_error id={f} err={s}", .{ monitor.traceId(entry.id), @errorName(err) });
+                debug_trace.logf("monitor", "event=readmission_error id={s} err={t}", .{ monitor.traceId(entry.id), err });
                 return Admission.refuse(.permission_required, "Permission check failed. No changes were applied.");
             };
             const verdict: saved.AdmissionVerdict = if (outcome.tool_failure != null)
@@ -204,7 +203,7 @@ pub fn Runtime(comptime App: type) type {
             defer storage.deinit();
             const result = admit(app, agent, storage.allocator(), req.definition(), req.requested_every);
             if (result == .refused) {
-                debug_trace.logf("monitor", "event=control_denied action={s} id={f} reason={s}", .{ @tagName(req.action), monitor.traceId(req.monitor_id), @tagName(result.refused.reason) });
+                debug_trace.logf("monitor", "event=control_denied action={t} id={s} reason={t}", .{ req.action, monitor.traceId(req.monitor_id), result.refused.reason });
                 return reportOutcome(app, agent, req.monitor_id, result.refused.message, true, null);
             }
             switch (req.action) {
@@ -220,49 +219,33 @@ pub fn Runtime(comptime App: type) type {
                         if (result == .reminder) result.reminder else null,
                     ) catch false;
                     if (!applied) return reportOutcome(app, agent, req.monitor_id, "Could not change interval while monitor is unavailable.", true, null);
-                    debug_trace.logf("monitor", "event=interval_changed id={f} kind={s} every={s}", .{ monitor.traceId(req.monitor_id), @tagName(req.kind), every });
-                    const msg = fmt_rt.allocPrint(app.alloc, "Monitor {s} interval changed to {s}.", .{ req.monitor_id, every }) catch return;
-                    defer app.alloc.free(msg);
-                    reportOutcome(app, agent, req.monitor_id, msg, false, null);
+                    debug_trace.logf("monitor", "event=interval_changed id={s} kind={t} every={s}", .{ monitor.traceId(req.monitor_id), req.kind, every });
+                    reportParts(app, agent, req.monitor_id, &.{ "Monitor ", req.monitor_id, " interval changed to ", every, "." }, false, null);
                 },
                 .@"resume", .restart => startAdmitted(app, agent, req, result, now_ms),
             }
         }
 
         fn checkPreconditions(app: *App, agent: *AppAgent, req: monitor.AdmissionRequest) bool {
-            switch (req.action) {
+            const err_msg: ?[]const u8 = switch (req.action) {
                 .restart => switch (agent.monitors.canRestartEnded(req)) {
-                    .ok => return true,
-                    .at_capacity => {
-                        reportCapacityReached(app, agent, req.monitor_id);
-                        return false;
-                    },
-                    .not_found => {
-                        reportOutcome(app, agent, req.monitor_id, "Monitor is no longer in recent history.", true, null);
-                        return false;
-                    },
+                    .ok => null,
+                    .at_capacity => capacity_reached_msg,
+                    .not_found => "Monitor is no longer in recent history.",
                 },
                 .change_interval => switch (agent.monitors.canChangeInterval(req.monitor_id)) {
-                    .ok => return true,
-                    .run_active => {
-                        reportOutcome(app, agent, req.monitor_id, "Wait for the active check to finish before changing the interval.", true, null);
-                        return false;
-                    },
-                    .stopping => {
-                        reportOutcome(app, agent, req.monitor_id, "Wait for this monitor to finish stopping.", true, null);
-                        return false;
-                    },
-                    .not_found => {
-                        reportOutcome(app, agent, req.monitor_id, "Monitor is no longer active.", true, null);
-                        return false;
-                    },
+                    .ok => null,
+                    .run_active => "Wait for the active check to finish before changing the interval.",
+                    .stopping => "Wait for this monitor to finish stopping.",
+                    .not_found => "Monitor is no longer active.",
                 },
-                .@"resume" => {
-                    if (agent.monitors.canResume(req)) return true;
-                    reportOutcome(app, agent, req.monitor_id, "Monitor changed or is no longer paused.", true, null);
-                    return false;
-                },
+                .@"resume" => if (agent.monitors.canResume(req)) null else "Monitor changed or is no longer paused.",
+            };
+            if (err_msg) |msg| {
+                reportOutcome(app, agent, req.monitor_id, msg, true, null);
+                return false;
             }
+            return true;
         }
 
         fn callReadmission(
@@ -302,7 +285,7 @@ pub fn Runtime(comptime App: type) type {
                     definition.placement = monitor.toSavedPlacement(fp.placement);
                     definition.placement_profile = fp.placement_profile;
                     const exec_id = monitor.launchCommand(&agent.managed_executions, app.alloc, &id_buf, req.body, cfg, .{}) catch |err| {
-                        debug_trace.logf("monitor", "event=control_spawn_failed err={s}", .{@errorName(err)});
+                        debug_trace.logf("monitor", "event=control_spawn_failed err={t}", .{err});
                         return reportOutcome(app, agent, req.monitor_id, "Could not start watch command.", true, null);
                     };
                     break :blk .{ .stream = exec_id };
@@ -315,13 +298,11 @@ pub fn Runtime(comptime App: type) type {
             if (req.action == .@"resume") {
                 attached = registry.completeResume(req, input, now_ms) catch false;
                 if (!attached) return reportOutcome(app, agent, req.monitor_id, "Monitor changed or is no longer paused.", true, null);
-                debug_trace.logf("monitor", "event=resume id={f} kind={s}", .{ monitor.traceId(req.monitor_id), @tagName(req.kind) });
-                const msg = fmt_rt.allocPrint(app.alloc, "Monitor {s} resumed.", .{req.monitor_id}) catch return;
-                defer app.alloc.free(msg);
-                return reportOutcome(app, agent, req.monitor_id, msg, false, .stop);
+                debug_trace.logf("monitor", "event=resume id={s} kind={t}", .{ monitor.traceId(req.monitor_id), req.kind });
+                return reportParts(app, agent, req.monitor_id, &.{ "Monitor ", req.monitor_id, " resumed." }, false, .stop);
             }
             const id = registry.start(app.alloc, definition, input, now_ms) catch |err|
-                return reportStartError(app, agent, req.monitor_id, err);
+                return reportOutcome(app, agent, req.monitor_id, startErrorMessage(err), true, null);
             defer app.alloc.free(id);
             attached = true;
             // A restarted schedule runs now, after saving the same pending
@@ -334,28 +315,24 @@ pub fn Runtime(comptime App: type) type {
                     }
                 }
             }
-            debug_trace.logf("monitor", "event=restart id={f} from_id={f} kind={s}", .{ monitor.traceId(id), monitor.traceId(req.monitor_id), @tagName(req.kind) });
-            const msg = fmt_rt.allocPrint(app.alloc, "Monitor {s} started.", .{id}) catch return;
+            debug_trace.logf("monitor", "event=restart id={s} from_id={s} kind={t}", .{ monitor.traceId(id), monitor.traceId(req.monitor_id), req.kind });
+            reportParts(app, agent, req.monitor_id, &.{ "Monitor ", id, " started." }, false, null);
+        }
+
+        noinline fn reportParts(
+            app: *App,
+            agent: *AppAgent,
+            mon_id: []const u8,
+            parts: []const []const u8,
+            is_error: bool,
+            sync_action: ?monitor.menu.Action,
+        ) void {
+            const msg = std.mem.concat(app.alloc, u8, parts) catch return;
             defer app.alloc.free(msg);
-            reportOutcome(app, agent, req.monitor_id, msg, false, null);
+            reportOutcome(app, agent, mon_id, msg, is_error, sync_action);
         }
 
-        fn reportCapacityReached(app: *App, agent: *AppAgent, mon_id: []const u8) void {
-            const msg = fmt_rt.allocPrint(app.alloc, "Monitor limit reached ({d}). Stop a monitor before starting another.", .{monitor.max_monitors}) catch return;
-            defer app.alloc.free(msg);
-            reportOutcome(app, agent, mon_id, msg, true, null);
-        }
-
-        fn reportStartError(app: *App, agent: *AppAgent, mon_id: []const u8, err: monitor.Registry.AddError) void {
-            switch (err) {
-                error.TooManyMonitors => reportCapacityReached(app, agent, mon_id),
-                error.InvalidSchedule => reportOutcome(app, agent, mon_id, "Monitor interval is invalid.", true, null),
-                error.InvalidUntil, error.UntilTooLong => reportOutcome(app, agent, mon_id, "Monitor stop pattern is invalid.", true, null),
-                error.OutOfMemory => reportOutcome(app, agent, mon_id, "Out of memory starting monitor.", true, null),
-            }
-        }
-
-        fn reportOutcome(
+        noinline fn reportOutcome(
             app: *App,
             agent: *AppAgent,
             mon_id: []const u8,

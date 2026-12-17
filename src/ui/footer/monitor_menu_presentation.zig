@@ -5,6 +5,7 @@
 const std = @import("std");
 const display_width = @import("../../core/shared/display_width.zig");
 const fmt_rt = @import("../../core/shared/fmt_rt.zig");
+const mem_utils = @import("../../core/shared/mem_utils.zig");
 const menu = @import("../../core/monitor/menu.zig");
 const monitor = @import("../../core/monitor/monitor.zig");
 const text_utils = @import("../../core/shared/text_utils.zig");
@@ -20,8 +21,13 @@ const title_rows: u16 = 2;
 /// Maximum inline rows the monitor menu reserves before the terminal's own cap.
 pub const max_inline_rows: u16 = 18;
 const row_indent: usize = 2;
+const row_indent_spaces = text_utils.repeat(" ", row_indent);
 /// Where detail fact values start after `kind`, `state`, `warning`, `started`, `every`, `last`, `until`, `events`, `log`.
 const fact_col: usize = 11;
+
+fn bodyCols(width: u16) usize {
+    return @max(@as(usize, width) -| (row_indent + 1), 1);
+}
 
 pub const Projection = struct {
     state: menu.State = .{},
@@ -83,7 +89,15 @@ fn fitLabelCell(buf: []u8, label: []const u8, max_cols: usize) []const u8 {
     return buf[0..len];
 }
 
-fn listSpec(p: Projection, title: []const u8, cell_ctx: *const ListCellCtx) menu_frame.Spec {
+fn listSpec(p: *const Projection, title_buf: *[48]u8, cell_ctx: *const ListCellCtx) menu_frame.Spec {
+    const prefix = switch (p.state.tab) {
+        .active => "Monitors",
+        .recent => "Recent monitors",
+    };
+    const title = if (cell_ctx.rows.len == 0)
+        prefix
+    else
+        fmt_rt.bufPrint(title_buf, "{s} {d}", .{ prefix, cell_ctx.rows.len }) catch prefix;
     const has_filter = std.mem.trim(u8, p.filter, " \t\r\n").len > 0;
     const show_tabs = p.state.hasRecentRows() or p.state.tab == .recent;
     const active_tab: ?[]const u8 = if (show_tabs) switch (p.state.tab) {
@@ -118,38 +132,17 @@ fn listSpec(p: Projection, title: []const u8, cell_ctx: *const ListCellCtx) menu
     };
 }
 
-fn formatListTitle(buf: *[48]u8, tab: menu.Tab, total: usize) []const u8 {
-    return switch (tab) {
-        .active => if (total == 0)
-            "Monitors"
-        else
-            std.mem.print(buf, "Monitors {d}", .{total}) catch "Monitors",
-        .recent => if (total == 0)
-            "Recent monitors"
-        else
-            std.mem.print(buf, "Recent monitors {d}", .{total}) catch "Recent monitors",
-    };
-}
-
 const DetailLine = union(enum) {
     blank,
     fact: struct {
         label: []const u8,
         value: []const u8,
-        style: []const u8 = "",
+        warning: bool = false,
         middle_ellipsize: bool = false,
     },
-    section: []const u8,
+    dim_line: []const u8,
     body_line: []const u8,
-    note_line: []const u8,
     feedback_line: struct { text: []const u8, is_error: bool },
-    action_row: struct {
-        action: menu.Action,
-        kind: monitor.SourceKind,
-        id: []const u8,
-        run_active: bool,
-        selected: bool,
-    },
 };
 
 const BuiltDetail = struct {
@@ -159,7 +152,30 @@ const BuiltDetail = struct {
     action_count: usize = 0,
 };
 
-fn buildDetail(arena: Allocator, p: Projection, r: menu.Row, width: u16) !BuiltDetail {
+noinline fn appendDetailLine(lines: *std.ArrayList(DetailLine), arena: Allocator, line: DetailLine) Allocator.Error!void {
+    try lines.append(arena, line);
+}
+
+noinline fn appendFact(lines: *std.ArrayList(DetailLine), arena: Allocator, label: []const u8, value: []const u8, warning: bool) Allocator.Error!void {
+    try appendDetailLine(lines, arena, .{ .fact = .{ .label = label, .value = value, .warning = warning } });
+}
+
+noinline fn appendFactDupe(lines: *std.ArrayList(DetailLine), arena: Allocator, label: []const u8, value: []const u8, warning: bool) Allocator.Error!void {
+    const owned = try arena.dupe(u8, value);
+    try appendFact(lines, arena, label, owned, warning);
+}
+
+fn appendWrappedBody(lines: *std.ArrayList(DetailLine), arena: Allocator, text: []const u8, cols: usize) Allocator.Error!void {
+    const wrapped = try wrapTerminalSafeText(arena, text, cols);
+    for (wrapped) |line| try appendDetailLine(lines, arena, .{ .body_line = line });
+}
+
+fn appendWrappedFeedback(lines: *std.ArrayList(DetailLine), arena: Allocator, text: []const u8, cols: usize, is_error: bool) Allocator.Error!void {
+    const wrapped = try wrapTerminalSafeText(arena, text, cols);
+    for (wrapped) |line| try appendDetailLine(lines, arena, .{ .feedback_line = .{ .text = line, .is_error = is_error } });
+}
+
+fn buildDetail(arena: Allocator, p: *const Projection, r: *const menu.Row, width: u16) Allocator.Error!BuiltDetail {
     var body: std.ArrayList(DetailLine) = .empty;
     const compact = width <= 44;
     const now_ms = p.state.now_ms;
@@ -171,170 +187,140 @@ fn buildDetail(arena: Allocator, p: Projection, r: menu.Row, width: u16) !BuiltD
         .ended => "ended",
     };
     const kind_value = try fmt_rt.allocPrint(arena, "{s} · {s}", .{ menu.kindLabel(r.kind), status_suffix });
-    try body.append(arena, .{ .fact = .{ .label = "kind", .value = kind_value } });
+    try appendFact(&body, arena, "kind", kind_value, false);
 
-    if (r.status == .ended) {
-        var reason_buf: [128]u8 = undefined;
-        const reason = try arena.dupe(u8, menu.formatStopReason(&reason_buf, r));
-        try body.append(arena, .{ .fact = .{ .label = "reason", .value = reason } });
-    } else if (r.status == .paused) {
-        if (r.stop_detail) |reason| {
-            if (!std.mem.eql(u8, reason, "paused")) try body.append(arena, .{ .fact = .{ .label = "reason", .value = reason } });
-        }
-    } else if (r.status == .stopping) {
-        if (r.stop_detail) |detail| {
-            if (detail.len > 0) try body.append(arena, .{ .fact = .{ .label = "error", .value = detail } });
-        }
-    } else if (r.status == .running) {
-        const live_state = menu.effectiveLiveState(r);
-        const state_value = if (r.kind == .reminder)
-            menu.liveStateLabel(live_state)
-        else
-            try fmt_rt.allocPrint(arena, "{s} · {s}", .{ menu.liveStateLabel(live_state), menu.kindLabel(r.kind) });
-        try body.append(arena, .{ .fact = .{ .label = "state", .value = state_value } });
+    switch (r.status) {
+        .ended => {
+            var reason_buf: [128]u8 = undefined;
+            try appendFactDupe(&body, arena, "reason", menu.formatStopReason(&reason_buf, r.*), false);
+        },
+        .paused => {
+            if (r.stop_detail) |reason| {
+                if (!std.mem.eql(u8, reason, "paused")) try appendFact(&body, arena, "reason", reason, false);
+            }
+        },
+        .stopping => {
+            if (r.stop_detail) |detail| {
+                if (detail.len > 0) try appendFact(&body, arena, "error", detail, false);
+            }
+        },
+        .running => {
+            const live_state = menu.effectiveLiveState(r.*);
+            const state_value = if (r.kind == .reminder)
+                menu.liveStateLabel(live_state)
+            else
+                try fmt_rt.allocPrint(arena, "{s} · {s}", .{ menu.liveStateLabel(live_state), menu.kindLabel(r.kind) });
+            try appendFact(&body, arena, "state", state_value, false);
 
-        var warn_buf: [96]u8 = undefined;
-        const warn_text = menu.formatWarning(&warn_buf, r, compact);
-        if (warn_text.len > 0) {
-            const owned_warn = try arena.dupe(u8, warn_text);
-            try body.append(arena, .{ .fact = .{ .label = "warning", .value = owned_warn, .style = ui_render.warning_style } });
-        }
+            var warn_buf: [96]u8 = undefined;
+            const warn_text = menu.formatWarning(&warn_buf, r.*, compact);
+            if (warn_text.len > 0) try appendFactDupe(&body, arena, "warning", warn_text, true);
+        },
     }
 
     if (r.started_at_ms > 0) {
         var started_buf: [64]u8 = undefined;
         const started_text = menu.formatStarted(&started_buf, r.started_at_ms, now_ms);
-        if (started_text.len > 0) {
-            const owned_started = try arena.dupe(u8, started_text);
-            try body.append(arena, .{ .fact = .{ .label = "started", .value = owned_started } });
-        }
+        if (started_text.len > 0) try appendFactDupe(&body, arena, "started", started_text, false);
     }
 
-    const countdown_text: []const u8 = blk: {
-        if (r.status != .running) break :blk "";
+    var cd_buf: [40]u8 = undefined;
+    const countdown_text: []const u8 = if (r.status == .running) blk: {
         const next_ms = r.next_run_ms orelse break :blk "";
-        var cd_buf: [40]u8 = undefined;
-        const cd = menu.formatCountdown(&cd_buf, next_ms, now_ms);
-        if (cd.len == 0) break :blk "";
-        break :blk try arena.dupe(u8, cd);
-    };
-    if (r.every) |every| {
-        if (every.len > 0) {
-            const every_value = if (countdown_text.len > 0)
-                try fmt_rt.allocPrint(arena, "{s} · next {s}", .{ every, countdown_text })
-            else
-                every;
-            try body.append(arena, .{ .fact = .{ .label = "every", .value = every_value } });
-        } else if (countdown_text.len > 0) {
-            try body.append(arena, .{ .fact = .{ .label = "next", .value = countdown_text } });
-        }
+        break :blk menu.formatCountdown(&cd_buf, next_ms, now_ms);
+    } else "";
+    const every = r.every orelse "";
+    if (every.len > 0) {
+        const every_value = if (countdown_text.len > 0)
+            try fmt_rt.allocPrint(arena, "{s} · next {s}", .{ every, countdown_text })
+        else
+            every;
+        try appendFact(&body, arena, "every", every_value, false);
     } else if (countdown_text.len > 0) {
-        try body.append(arena, .{ .fact = .{ .label = "next", .value = countdown_text } });
+        try appendFactDupe(&body, arena, "next", countdown_text, false);
     }
 
     if (r.status == .running or r.last_check_ms != null) {
         var last_buf: [96]u8 = undefined;
-        const last_text = menu.formatLastCheck(&last_buf, r, now_ms, compact);
-        const owned_last = try arena.dupe(u8, last_text);
+        const last_text = menu.formatLastCheck(&last_buf, r.*, now_ms, compact);
         const last_warn = r.status == .running and (r.last_timed_out or (r.last_exit_code != null and r.last_exit_code.? != 0));
-        try body.append(arena, .{ .fact = .{
-            .label = "last",
-            .value = owned_last,
-            .style = if (last_warn) ui_render.warning_style else "",
-        } });
+        try appendFactDupe(&body, arena, "last", last_text, last_warn);
     }
 
     if (r.until) |until| {
-        if (until.len > 0) try body.append(arena, .{ .fact = .{ .label = "until", .value = until } });
+        if (until.len > 0) try appendFact(&body, arena, "until", until, false);
     }
 
     const remaining = menu.remainingEvents(r.events_emitted);
     const events_text = try fmt_rt.allocPrint(arena, "{d}/{d} ({d} left)", .{ r.events_emitted, monitor.max_events, remaining });
-    try body.append(arena, .{ .fact = .{
-        .label = "events",
-        .value = events_text,
-        .style = if (r.status == .running and remaining <= monitor.low_events_warning_remaining) ui_render.warning_style else "",
-    } });
+    try appendFact(&body, arena, "events", events_text, r.status == .running and remaining <= monitor.low_events_warning_remaining);
 
     if (r.log_path) |path| {
         if (path.len > 0) {
-            try body.append(arena, .{ .fact = .{ .label = "log", .value = path, .middle_ellipsize = true } });
+            try appendDetailLine(&body, arena, .{ .fact = .{ .label = "log", .value = path, .middle_ellipsize = true } });
         }
     }
 
-    try body.append(arena, .{ .section = if (r.kind == .reminder) "prompt" else "command" });
+    try appendDetailLine(&body, arena, .{ .dim_line = if (r.kind == .reminder) "prompt" else "command" });
 
-    const body_cols = @max(@as(usize, width) -| (row_indent + 1), 1);
-    const wrapped = try wrapTerminalSafeText(arena, r.body, body_cols);
-    for (wrapped) |line| {
-        try body.append(arena, .{ .body_line = line });
-    }
+    const body_cols = bodyCols(width);
+    try appendWrappedBody(&body, arena, r.body, body_cols);
 
     if (r.latest_output) |latest| {
         if (latest.len > 0) {
-            try body.append(arena, .blank);
-            try body.append(arena, .{ .section = "latest output" });
-            const out_wrapped = try wrapTerminalSafeText(arena, latest, body_cols);
-            for (out_wrapped) |line| {
-                try body.append(arena, .{ .body_line = line });
-            }
+            try appendDetailLine(&body, arena, .blank);
+            try appendDetailLine(&body, arena, .{ .dim_line = "latest output" });
+            try appendWrappedBody(&body, arena, latest, body_cols);
         }
     }
 
     var feedback: std.ArrayList(DetailLine) = .empty;
     if (p.state.feedback) |fb| {
-        if (fb.len > 0) {
-            const fb_wrapped = try wrapTerminalSafeText(arena, fb, body_cols);
-            for (fb_wrapped) |line| {
-                try feedback.append(arena, .{ .feedback_line = .{ .text = line, .is_error = p.state.feedback_is_error } });
-            }
-        }
+        if (fb.len > 0) try appendWrappedFeedback(&feedback, arena, fb, body_cols, p.state.feedback_is_error);
     }
 
     var out: BuiltDetail = .{
         .body_lines = body.items,
         .feedback_lines = feedback.items,
     };
-    out.action_count = menu.actionsFor(r, &out.actions).len;
+    out.action_count = menu.actionsFor(r.*, &out.actions).len;
     return out;
 }
 
-fn buildEditIntervalLines(arena: Allocator, p: Projection, r: menu.Row, width: u16) ![]const DetailLine {
+fn buildEditIntervalLines(arena: Allocator, p: *const Projection, r: *const menu.Row, width: u16) Allocator.Error![]const DetailLine {
     var lines: std.ArrayList(DetailLine) = .empty;
-    try lines.append(arena, .{ .fact = .{ .label = "monitor", .value = r.label } });
-    try lines.append(arena, .{ .fact = .{ .label = "current", .value = r.every orelse "none" } });
-    try lines.append(arena, .blank);
-    const body_cols = @max(@as(usize, width) -| (row_indent + 1), 1);
-    const prompt_lines = try wrapTerminalSafeText(arena, "Type new interval (30s to 30d, e.g. 30s, 5m, 2h, 1d) and press Enter.", body_cols);
-    for (prompt_lines) |line| try lines.append(arena, .{ .body_line = line });
-    try lines.append(arena, .{ .note_line = "Changing the interval needs a new permission check." });
+    try appendFact(&lines, arena, "monitor", r.label, false);
+    try appendFact(&lines, arena, "current", r.every orelse "none", false);
+    try appendDetailLine(&lines, arena, .blank);
+    const body_cols = bodyCols(width);
+    try appendWrappedBody(&lines, arena, "Type new interval (30s to 30d, e.g. 30s, 5m, 2h, 1d) and press Enter.", body_cols);
+    try appendDetailLine(&lines, arena, .{ .dim_line = "Changing the interval needs a new permission check." });
 
     if (p.state.feedback) |fb| {
         if (fb.len > 0) {
-            try lines.append(arena, .blank);
-            const fb_wrapped = try wrapTerminalSafeText(arena, fb, body_cols);
-            for (fb_wrapped) |line| {
-                try lines.append(arena, .{ .feedback_line = .{ .text = line, .is_error = p.state.feedback_is_error } });
-            }
+            try appendDetailLine(&lines, arena, .blank);
+            try appendWrappedFeedback(&lines, arena, fb, body_cols, p.state.feedback_is_error);
         }
     } else {
         const trimmed = std.mem.trim(u8, p.filter, " \t\r\n");
         if (trimmed.len > 0) {
-            try lines.append(arena, .blank);
+            try appendDetailLine(&lines, arena, .blank);
             if (monitor.schedule.parseEvery(trimmed)) |_| {
                 const msg = try fmt_rt.allocPrint(arena, "Valid interval: {s} (press Enter to continue)", .{trimmed});
-                const wrapped = try wrapTerminalSafeText(arena, msg, body_cols);
-                for (wrapped) |line| try lines.append(arena, .{ .feedback_line = .{ .text = line, .is_error = false } });
-            } else |err| switch (err) {
-                error.InvalidFormat => try lines.append(arena, .{ .feedback_line = .{ .text = "Format: <number><s|m|h|d>, e.g. 5m", .is_error = true } }),
-                error.OutOfRange => try lines.append(arena, .{ .feedback_line = .{ .text = "Interval must be between 30s and 30d.", .is_error = true } }),
+                try appendWrappedFeedback(&lines, arena, msg, body_cols, false);
+            } else |err| {
+                const err_msg = switch (err) {
+                    error.InvalidFormat => "Format: <number><s|m|h|d>, e.g. 5m",
+                    error.OutOfRange => "Interval must be between 30s and 30d.",
+                };
+                try appendDetailLine(&lines, arena, .{ .feedback_line = .{ .text = err_msg, .is_error = true } });
             }
         }
     }
     return lines.items;
 }
 
-fn wrapTerminalSafeText(arena: Allocator, text: []const u8, cols: usize) ![]const []const u8 {
+fn wrapTerminalSafeText(arena: Allocator, text: []const u8, cols: usize) Allocator.Error![]const []const u8 {
     var out: std.ArrayList([]const u8) = .empty;
     var raw_lines = std.mem.splitScalar(u8, text, '\n');
     while (raw_lines.next()) |raw_line| {
@@ -390,7 +376,7 @@ const DetailLayout = struct {
     selected_action_visible: bool = false,
 };
 
-fn detailTotalContentRows(built: BuiltDetail) usize {
+fn detailTotalContentRows(built: *const BuiltDetail) usize {
     const spacer: usize = if (built.action_count > 0 and built.feedback_lines.len == 0) 1 else 0;
     return built.body_lines.len + spacer + built.feedback_lines.len + built.action_count;
 }
@@ -400,7 +386,7 @@ pub fn detailActionsFit(row_budget: u16) bool {
     return row_budget >= 2;
 }
 
-fn layoutDetail(built: BuiltDetail, row: menu.Row, selected_action: ?menu.Action, detail_scroll: usize, row_budget: u16) DetailLayout {
+fn layoutDetail(built: *const BuiltDetail, row: *const menu.Row, selected_action: ?menu.Action, detail_scroll: usize, row_budget: u16) DetailLayout {
     if (row_budget == 0) return .{};
     const total_content = detailTotalContentRows(built);
     const row_count: u16 = @intCast(@min(@as(usize, row_budget), @as(usize, title_rows) + total_content));
@@ -434,7 +420,7 @@ fn layoutDetail(built: BuiltDetail, row: menu.Row, selected_action: ?menu.Action
     const visible_body: usize = body_area -| @intFromBool(spacer);
     const max_scroll = scrollable_total -| visible_body;
     const scroll = @min(detail_scroll, max_scroll);
-    const selected_action_visible = action_slot > 0 and menu.actionIndex(row, selected_action) != null;
+    const selected_action_visible = action_slot > 0 and menu.actionIndex(row.*, selected_action) != null;
 
     return .{
         .row_count = row_count,
@@ -452,13 +438,13 @@ fn layoutDetail(built: BuiltDetail, row: menu.Row, selected_action: ?menu.Action
     };
 }
 
-pub fn inspectDetailViewport(alloc: Allocator, p: Projection, width: u16, row_budget: u16) !DetailViewport {
+pub fn inspectDetailViewport(alloc: Allocator, p: Projection, width: u16, row_budget: u16) Allocator.Error!DetailViewport {
     if (!p.active() or p.state.screen != .detail or width == 0 or row_budget == 0) return .{};
     const r = p.state.openRow() orelse return .{};
     var arena_state: std.heap.ArenaAllocator = .init(alloc);
-    defer arena_state.deinit();
-    const built = try buildDetail(arena_state.allocator(), p, r, width);
-    const lay = layoutDetail(built, r, p.state.selected_action, p.state.detail_scroll, row_budget);
+    defer mem_utils.deinit_arena(arena_state);
+    const built = try buildDetail(arena_state.allocator(), &p, &r, width);
+    const lay = layoutDetail(&built, &r, p.state.selected_action, p.state.detail_scroll, row_budget);
     return .{
         .total_lines = lay.scrollable_total,
         .visible_lines = lay.visible_body,
@@ -485,7 +471,7 @@ pub fn stepDetailNavigation(
     width: u16,
     row_budget: u16,
     delta: i32,
-) !bool {
+) Allocator.Error!bool {
     if (!state.active or state.screen != .detail or delta == 0) return false;
     const r = state.openRow() orelse {
         if (delta < 0) state.detail_scroll -|= @intCast(-delta) else state.detail_scroll +|= @intCast(delta);
@@ -541,7 +527,7 @@ pub fn scrollDetailToFeedback(
     filter: []const u8,
     width: u16,
     row_budget: u16,
-) !void {
+) Allocator.Error!void {
     const vp = try inspectDetailViewport(alloc, .{ .state = state.*, .filter = filter }, width, row_budget);
     if (vp.feedback_first_line) |fb_line| {
         if (fb_line == 0) state.detail_scroll = 0;
@@ -555,8 +541,9 @@ pub const LogStepAction = union(enum) {
     unchanged,
 };
 
-fn logViewBodyCols(width: u16) usize {
-    return @max(@as(usize, width) -| (row_indent + 1), 1);
+fn logViewRowCount(line_count: usize, row_budget: u16) u16 {
+    const total = @as(usize, title_rows) + 1 + @max(line_count, 1);
+    return @intCast(@min(@as(usize, row_budget), total));
 }
 
 fn logViewVisibleLines(row_count: u16) usize {
@@ -584,14 +571,13 @@ pub fn stepLogNavigation(
     row_budget: u16,
     delta: i32,
     page_mode: bool,
-) !LogStepAction {
+) Allocator.Error!LogStepAction {
     if (!state.active or state.screen != .log_view or delta == 0) return .unchanged;
     const bytes = state.log_view.bytes orelse return .unchanged;
     var arena_state: std.heap.ArenaAllocator = .init(alloc);
-    defer arena_state.deinit();
-    const lines = try wrapTerminalSafeText(arena_state.allocator(), bytes, logViewBodyCols(width));
-    const total_rows = @as(usize, title_rows) + 1 + @max(lines.len, 1);
-    const row_count: u16 = @intCast(@min(@as(usize, row_budget), total_rows));
+    defer mem_utils.deinit_arena(arena_state);
+    const lines = try wrapTerminalSafeText(arena_state.allocator(), bytes, bodyCols(width));
+    const row_count = logViewRowCount(lines.len, row_budget);
     const visible = logViewVisibleLines(row_count);
     const max_scroll = lines.len -| visible;
 
@@ -620,30 +606,29 @@ pub fn stepLogNavigation(
     return .unchanged;
 }
 
-pub fn menuRowCount(alloc: Allocator, p: Projection, width: u16, row_budget: u16) !u16 {
+pub fn menuRowCount(alloc: Allocator, p: Projection, width: u16, row_budget: u16) Allocator.Error!u16 {
     if (!p.active() or row_budget == 0) return 0;
+    var arena_state: std.heap.ArenaAllocator = .init(alloc);
+    defer mem_utils.deinit_arena(arena_state);
+    const arena = arena_state.allocator();
     switch (p.state.screen) {
         .list => {
             var buf: [monitor.max_menu_rows]menu.Row = undefined;
             const rows = p.filtered(&buf);
             var title_buf: [48]u8 = undefined;
             const cell_ctx = ListCellCtx{ .rows = rows, .label_cap = maxLabelWidth(width), .now_ms = p.state.now_ms };
-            const spec = listSpec(p, formatListTitle(&title_buf, p.state.tab, rows.len), &cell_ctx);
+            const spec = listSpec(&p, &title_buf, &cell_ctx);
             return menu_frame.layout(spec, row_budget).row_count;
         },
         .detail => {
             const r = p.state.openRow() orelse return @min(row_budget, title_rows + 1);
-            var arena_state: std.heap.ArenaAllocator = .init(alloc);
-            defer arena_state.deinit();
-            const built = try buildDetail(arena_state.allocator(), p, r, width);
-            const total = @as(usize, title_rows) + detailTotalContentRows(built);
+            const built = try buildDetail(arena, &p, &r, width);
+            const total = @as(usize, title_rows) + detailTotalContentRows(&built);
             return @intCast(@min(@as(usize, row_budget), total));
         },
         .edit_interval => {
             const r = p.state.openRow() orelse return @min(row_budget, title_rows + 1);
-            var arena_state: std.heap.ArenaAllocator = .init(alloc);
-            defer arena_state.deinit();
-            const lines = try buildEditIntervalLines(arena_state.allocator(), p, r, width);
+            const lines = try buildEditIntervalLines(arena, &p, &r, width);
             const total = @as(usize, title_rows) + lines.len;
             return @intCast(@min(@as(usize, row_budget), total));
         },
@@ -652,39 +637,60 @@ pub fn menuRowCount(alloc: Allocator, p: Projection, width: u16, row_budget: u16
                 return @min(row_budget, title_rows + 1);
             }
             if (p.state.log_view.error_message) |msg| {
-                var arena_state: std.heap.ArenaAllocator = .init(alloc);
-                defer arena_state.deinit();
-                const wrapped = try wrapTerminalSafeText(arena_state.allocator(), msg, logViewBodyCols(width));
+                const wrapped = try wrapTerminalSafeText(arena, msg, bodyCols(width));
                 return @intCast(@min(@as(usize, row_budget), @as(usize, title_rows) + wrapped.len));
             }
             const bytes = p.state.log_view.bytes orelse return @min(row_budget, title_rows + 2);
-            var arena_state: std.heap.ArenaAllocator = .init(alloc);
-            defer arena_state.deinit();
-            const wrapped = try wrapTerminalSafeText(arena_state.allocator(), bytes, logViewBodyCols(width));
-            const total = @as(usize, title_rows) + 1 + @max(wrapped.len, 1);
-            return @intCast(@min(@as(usize, row_budget), total));
+            const wrapped = try wrapTerminalSafeText(arena, bytes, bodyCols(width));
+            return logViewRowCount(wrapped.len, row_budget);
         },
     }
 }
 
-pub fn composeRows(alloc: Allocator, p: Projection, width: u16, row_count: u16) ![]Row {
+noinline fn deinitRows(alloc: Allocator, rows: []Row, made: u16) void {
+    for (rows[0..made]) |*r| mem_utils.deinitList(alloc, r);
+    mem_utils.free(alloc, rows);
+}
+
+noinline fn fillHeaderRows(alloc: Allocator, out: []Row, made: *u16, header: u16, title: []const u8, width: u16) Allocator.Error!void {
+    if (header >= 1 and made.* < out.len) {
+        out[made.*] = try menu_frame.composeTitleRow(alloc, title, null, width);
+        made.* += 1;
+    }
+    if (header >= 2 and made.* < out.len) {
+        out[made.*] = .empty;
+        made.* += 1;
+    }
+}
+
+noinline fn fillUnavailableRows(alloc: Allocator, out: []Row, made: *u16, title: []const u8, width: u16) Allocator.Error!void {
+    while (made.* < out.len) : (made.* += 1) {
+        out[made.*] = switch (made.*) {
+            0 => try menu_frame.composeTitleRow(alloc, title, null, width),
+            2 => try menu_frame.composeMessageRow(alloc, "This monitor is no longer available.", width),
+            else => .empty,
+        };
+    }
+}
+
+pub fn composeRows(alloc: Allocator, p: Projection, width: u16, row_count: u16) Allocator.Error![]Row {
     const out = try alloc.alloc(Row, row_count);
     var made: u16 = 0;
-    errdefer {
-        for (out[0..made]) |*r| r.deinit(alloc);
-        alloc.free(out);
-    }
+    errdefer deinitRows(alloc, out, made);
     if (!p.active() or width == 0 or row_count == 0) {
         while (made < row_count) : (made += 1) out[made] = .empty;
         return out;
     }
+    var arena_state: std.heap.ArenaAllocator = .init(alloc);
+    defer mem_utils.deinit_arena(arena_state);
+    const arena = arena_state.allocator();
     switch (p.state.screen) {
         .list => {
             var buf: [monitor.max_menu_rows]menu.Row = undefined;
             const rows = p.filtered(&buf);
             var title_buf: [48]u8 = undefined;
             const cell_ctx = ListCellCtx{ .rows = rows, .label_cap = maxLabelWidth(width), .now_ms = p.state.now_ms };
-            const spec = listSpec(p, formatListTitle(&title_buf, p.state.tab, rows.len), &cell_ctx);
+            const spec = listSpec(&p, &title_buf, &cell_ctx);
             const prepared = menu_frame.prepare(spec, width, row_count);
             while (made < row_count) : (made += 1) {
                 out[made] = try menu_frame.composePreparedRow(alloc, spec, prepared, made);
@@ -692,143 +698,80 @@ pub fn composeRows(alloc: Allocator, p: Projection, width: u16, row_count: u16) 
             return out;
         },
         .detail => {
-            var arena_state: std.heap.ArenaAllocator = .init(alloc);
-            defer arena_state.deinit();
-            const arena = arena_state.allocator();
             const r = p.state.openRow() orelse {
-                while (made < row_count) : (made += 1) {
-                    out[made] = switch (made) {
-                        0 => try menu_frame.composeTitleRow(alloc, "Monitor", null, width),
-                        1 => .empty,
-                        2 => try menu_frame.composeMessageRow(alloc, "This monitor is no longer available.", width),
-                        else => .empty,
-                    };
-                }
+                try fillUnavailableRows(alloc, out, &made, "Monitor", width);
                 return out;
             };
             const title = try fmt_rt.allocPrint(arena, "{s} · {s}", .{ r.id, r.label });
-            const built = try buildDetail(arena, p, r, width);
-            const lay = layoutDetail(built, r, p.state.selected_action, p.state.detail_scroll, row_count);
+            const built = try buildDetail(arena, &p, &r, width);
+            const lay = layoutDetail(&built, &r, p.state.selected_action, p.state.detail_scroll, row_count);
             const actions_start_row: usize = @as(usize, row_count) -| lay.action_slot;
             const feedback_start_row: usize = actions_start_row -| lay.feedback_slot;
+            try fillHeaderRows(alloc, out, &made, lay.header, title, width);
             while (made < row_count) : (made += 1) {
-                if (lay.header >= 1 and made == 0) {
-                    out[made] = try menu_frame.composeTitleRow(alloc, title, null, width);
-                    continue;
-                }
-                if (lay.header >= 2 and made == 1) {
-                    out[made] = .empty;
-                    continue;
-                }
                 const row_idx: usize = made;
                 if (lay.action_slot > 0 and row_idx >= actions_start_row) {
-                    const slot_idx = row_idx - actions_start_row;
-                    if (lay.show_all_actions) {
-                        const act = built.actions[slot_idx];
-                        out[made] = try composeDetailLine(alloc, arena, .{ .action_row = .{
-                            .action = act,
-                            .kind = r.kind,
-                            .id = r.id,
-                            .run_active = r.run_active,
-                            .selected = p.state.selected_action == act,
-                        } }, width);
-                    } else {
-                        const pinned_act = if (p.state.selected_action) |sel|
-                            (if (menu.actionIndex(r, sel) != null) sel else built.actions[0])
-                        else
-                            built.actions[0];
-                        out[made] = try composeDetailLine(alloc, arena, .{ .action_row = .{
-                            .action = pinned_act,
-                            .kind = r.kind,
-                            .id = r.id,
-                            .run_active = r.run_active,
-                            .selected = p.state.selected_action == pinned_act,
-                        } }, width);
-                    }
+                    const act = if (lay.show_all_actions)
+                        built.actions[row_idx - actions_start_row]
+                    else if (menu.actionIndex(r, p.state.selected_action) != null)
+                        p.state.selected_action.?
+                    else
+                        built.actions[0];
+                    out[made] = try composeActionRow(alloc, arena, act, r.kind, r.id, r.run_active, p.state.selected_action == act, width);
                     continue;
                 }
                 if (lay.feedback_slot > 0 and row_idx >= feedback_start_row) {
-                    const fb_idx = row_idx - feedback_start_row;
-                    out[made] = try composeDetailLine(alloc, arena, built.feedback_lines[fb_idx], width);
+                    out[made] = try composeDetailLine(alloc, built.feedback_lines[row_idx - feedback_start_row], width);
                     continue;
                 }
                 const rel: usize = @as(usize, made - lay.header);
-                if (rel >= lay.visible_body) {
-                    out[made] = .empty;
-                    continue;
-                }
                 const line_idx = lay.scroll + rel;
-                if (line_idx >= lay.scrollable_total) {
+                if (rel >= lay.visible_body or line_idx >= lay.scrollable_total) {
                     out[made] = .empty;
                     continue;
                 }
-                const line = if (!lay.pin_feedback and line_idx < built.feedback_lines.len)
+                const fb_prefix: usize = if (lay.pin_feedback) 0 else built.feedback_lines.len;
+                const line = if (line_idx < fb_prefix)
                     built.feedback_lines[line_idx]
                 else
-                    built.body_lines[line_idx - (if (lay.pin_feedback) @as(usize, 0) else built.feedback_lines.len)];
-                out[made] = try composeDetailLine(alloc, arena, line, width);
+                    built.body_lines[line_idx - fb_prefix];
+                out[made] = try composeDetailLine(alloc, line, width);
             }
             return out;
         },
         .edit_interval => {
-            var arena_state: std.heap.ArenaAllocator = .init(alloc);
-            defer arena_state.deinit();
-            const arena = arena_state.allocator();
             const r = p.state.openRow() orelse {
-                while (made < row_count) : (made += 1) {
-                    out[made] = switch (made) {
-                        0 => try menu_frame.composeTitleRow(alloc, "Change interval", null, width),
-                        1 => .empty,
-                        2 => try menu_frame.composeMessageRow(alloc, "This monitor is no longer available.", width),
-                        else => .empty,
-                    };
-                }
+                try fillUnavailableRows(alloc, out, &made, "Change interval", width);
                 return out;
             };
             const title = try fmt_rt.allocPrint(arena, "{s} · Change interval", .{r.id});
-            const lines = try buildEditIntervalLines(arena, p, r, width);
-            const show_header = row_count > title_rows;
-            const header: u16 = if (show_header) title_rows else 0;
+            const lines = try buildEditIntervalLines(arena, &p, &r, width);
+            const header: u16 = if (row_count > title_rows) title_rows else 0;
+            try fillHeaderRows(alloc, out, &made, header, title, width);
             while (made < row_count) : (made += 1) {
-                if (show_header and made == 0) {
-                    out[made] = try menu_frame.composeTitleRow(alloc, title, null, width);
-                    continue;
-                }
-                if (show_header and made == 1) {
-                    out[made] = .empty;
-                    continue;
-                }
                 const line_idx = made - header;
-                if (line_idx >= lines.len) {
-                    out[made] = .empty;
-                    continue;
-                }
-                out[made] = try composeDetailLine(alloc, arena, lines[line_idx], width);
+                out[made] = if (line_idx < lines.len)
+                    try composeDetailLine(alloc, lines[line_idx], width)
+                else
+                    .empty;
             }
             return out;
         },
         .log_view => {
-            var arena_state: std.heap.ArenaAllocator = .init(alloc);
-            defer arena_state.deinit();
-            const arena = arena_state.allocator();
             const title = if (p.state.openRow()) |r|
                 try fmt_rt.allocPrint(arena, "{s} · {s} · log", .{ r.id, r.label })
             else if (p.state.open_id) |id|
                 try fmt_rt.allocPrint(arena, "{s} · log", .{id})
             else
                 "Monitor log";
-            const show_header = row_count > title_rows;
-            const header: u16 = if (show_header) title_rows else 0;
-            const lv = p.state.log_view;
+            const header: u16 = if (row_count > title_rows) title_rows else 0;
+            const lv = &p.state.log_view;
+            try fillHeaderRows(alloc, out, &made, header, title, width);
 
             if (lv.loading and lv.bytes == null) {
                 while (made < row_count) : (made += 1) {
-                    out[made] = if (show_header and made == 0)
-                        try menu_frame.composeTitleRow(alloc, title, null, width)
-                    else if (show_header and made == 1)
-                        .empty
-                    else if (made == header)
-                        try menu_frame.composeMessageRowAt(alloc, "Loading log...", width, row_indent)
+                    out[made] = if (made == header)
+                        try menu_frame.composeMessageRow(alloc, "Loading log...", width)
                     else
                         .empty;
                 }
@@ -836,19 +779,11 @@ pub fn composeRows(alloc: Allocator, p: Projection, width: u16, row_count: u16) 
             }
 
             if (lv.error_message) |msg| {
-                const wrapped = try wrapTerminalSafeText(arena, msg, logViewBodyCols(width));
+                const wrapped = try wrapTerminalSafeText(arena, msg, bodyCols(width));
                 while (made < row_count) : (made += 1) {
-                    if (show_header and made == 0) {
-                        out[made] = try menu_frame.composeTitleRow(alloc, title, null, width);
-                        continue;
-                    }
-                    if (show_header and made == 1) {
-                        out[made] = .empty;
-                        continue;
-                    }
                     const rel: usize = @as(usize, made - header);
                     out[made] = if (rel < wrapped.len)
-                        try composeDetailLine(alloc, arena, .{ .feedback_line = .{ .text = wrapped[rel], .is_error = true } }, width)
+                        try composeStyledLine(alloc, ui_render.selected_completion_style, wrapped[rel], width)
                     else
                         .empty;
                 }
@@ -856,41 +791,32 @@ pub fn composeRows(alloc: Allocator, p: Projection, width: u16, row_count: u16) 
             }
 
             const lines: []const []const u8 = if (lv.bytes) |bytes|
-                try wrapTerminalSafeText(arena, bytes, logViewBodyCols(width))
+                try wrapTerminalSafeText(arena, bytes, bodyCols(width))
             else
                 &.{};
             const visible = logViewVisibleLines(row_count);
             const max_scroll = lines.len -| visible;
-            const scroll = effectiveLogScroll(lv, max_scroll);
-            const content_rows: usize = @as(usize, row_count - header);
-            const show_meta = content_rows > 1;
+            const scroll = effectiveLogScroll(lv.*, max_scroll);
+            const show_meta = @as(usize, row_count - header) > 1;
             const meta_text = try formatLogMeta(arena, lv, lines.len, scroll, visible);
 
             while (made < row_count) : (made += 1) {
-                if (show_header and made == 0) {
-                    out[made] = try menu_frame.composeTitleRow(alloc, title, null, width);
-                    continue;
-                }
-                if (show_header and made == 1) {
-                    out[made] = .empty;
-                    continue;
-                }
                 const rel: usize = @as(usize, made - header);
                 if (show_meta and rel == 0) {
-                    out[made] = try menu_frame.composeMessageRowAt(alloc, meta_text, width, row_indent);
+                    out[made] = try menu_frame.composeMessageRow(alloc, meta_text, width);
                     continue;
                 }
-                const line_rel = rel - @as(usize, if (show_meta) 1 else 0);
+                const line_rel = rel - @intFromBool(show_meta);
                 if (lines.len == 0) {
                     out[made] = if (line_rel == 0)
-                        try menu_frame.composeMessageRowAt(alloc, "(empty log)", width, row_indent)
+                        try menu_frame.composeMessageRow(alloc, "(empty log)", width)
                     else
                         .empty;
                     continue;
                 }
                 const line_idx = scroll + line_rel;
                 out[made] = if (line_idx < lines.len)
-                    try composeDetailLine(alloc, arena, .{ .body_line = lines[line_idx] }, width)
+                    try composeStyledLine(alloc, "", lines[line_idx], width)
                 else
                     .empty;
             }
@@ -899,29 +825,31 @@ pub fn composeRows(alloc: Allocator, p: Projection, width: u16, row_count: u16) 
     }
 }
 
-fn formatLogMeta(arena: Allocator, lv: menu.LogView, total_lines: usize, scroll: usize, visible: usize) ![]const u8 {
+fn formatLogMeta(arena: Allocator, lv: *const menu.LogView, total_lines: usize, scroll: usize, visible: usize) Allocator.Error![]const u8 {
     if (lv.total_bytes == 0) return "empty log";
     const files = if (lv.hasRolled()) ".log.1 + .log" else ".log";
     const first_line = if (total_lines == 0) 0 else scroll + 1;
     const last_line = @min(total_lines, scroll + visible);
     const start_byte = if (lv.window_end > lv.window_start) lv.window_start + 1 else lv.window_start;
-    var out: std.Io.Writer.Allocating = .init(arena);
-    try fmt_rt.print(&out.writer, "bytes {d}-{d}/{d} ({s}) · lines {d}-{d}/{d}", .{
-        start_byte,
-        lv.window_end,
-        lv.total_bytes,
-        files,
-        first_line,
-        last_line,
-        total_lines,
-    });
-    if (lv.loading) try out.writer.writeAll(" · loading...");
-    if (lv.hasEarlier()) try out.writer.writeAll(" · ↑ earlier");
-    if (lv.hasLater()) try out.writer.writeAll(" · ↓ newer");
-    return out.toOwnedSlice();
+    return fmt_rt.allocPrint(
+        arena,
+        "bytes {d}-{d}/{d} ({s}) · lines {d}-{d}/{d}{s}{s}{s}",
+        .{
+            start_byte,
+            lv.window_end,
+            lv.total_bytes,
+            files,
+            first_line,
+            last_line,
+            total_lines,
+            if (lv.loading) " · loading..." else "",
+            if (lv.hasEarlier()) " · ↑ earlier" else "",
+            if (lv.hasLater()) " · ↓ newer" else "",
+        },
+    );
 }
 
-fn actionAnnotation(arena: Allocator, act: menu.Action, id: []const u8, run_active: bool) ![]const u8 {
+fn actionAnnotation(arena: Allocator, act: menu.Action, id: []const u8, run_active: bool) Allocator.Error![]const u8 {
     return switch (act) {
         .stop => fmt_rt.allocPrint(arena, "/monitor stop {s}", .{id}),
         .pause => "stops active run",
@@ -933,69 +861,82 @@ fn actionAnnotation(arena: Allocator, act: menu.Action, id: []const u8, run_acti
     };
 }
 
-fn composeMiddleEllipsizedFactRow(alloc: Allocator, label: []const u8, value: []const u8, width: u16, style: []const u8) !Row {
+noinline fn appendBytes(alloc: Allocator, row: *Row, bytes: []const u8) Allocator.Error!void {
+    if (bytes.len == 0) return;
+    try row.appendSlice(alloc, bytes);
+}
+
+fn appendStyledPrefix(alloc: Allocator, row: *Row, style: []const u8, text: []const u8, width: u16) Allocator.Error!void {
+    const budget = @as(usize, width) -| 1;
+    const indent = if (budget > row_indent) row_indent else 0;
+    try appendBytes(alloc, row, style);
+    try appendBytes(alloc, row, row_indent_spaces[0..indent]);
+    try row_text.appendSingleLineEllipsized(alloc, row, text, budget -| indent);
+}
+
+fn composeStyledLine(alloc: Allocator, style: []const u8, text: []const u8, width: u16) Allocator.Error!Row {
     var row: Row = .empty;
-    errdefer row.deinit(alloc);
-    try row.appendSlice(alloc, ui_render.dim_style);
-    if (width > 4) try row.appendNTimes(alloc, ' ', row_indent);
-    const col = @min(fact_col, width);
-    try row_text.appendTerminalSafeSingleLine(alloc, &row, label, col -| row_indent);
-    try row_text.appendSpacesToColumn(alloc, &row, col);
-    try row.appendSlice(alloc, ui_render.reset_style);
-    try row.appendSlice(alloc, style);
-    try row_text.appendTerminalSafeSingleLineMiddleEllipsized(alloc, &row, value, @as(usize, width) -| col);
-    try row.appendSlice(alloc, ui_render.reset_style);
+    errdefer mem_utils.deinitList(alloc, &row);
+    try appendStyledPrefix(alloc, &row, style, text, width);
+    if (style.len > 0) try appendBytes(alloc, &row, ui_render.reset_style);
     return row;
 }
 
-fn composeDetailLine(alloc: Allocator, arena: Allocator, line: DetailLine, width: u16) !Row {
-    const budget = @as(usize, width) -| 1;
-    const indent = if (budget > row_indent) row_indent else 0;
-    const room = budget -| indent;
+fn composeActionRow(
+    alloc: Allocator,
+    arena: Allocator,
+    act: menu.Action,
+    kind: monitor.SourceKind,
+    id: []const u8,
+    run_active: bool,
+    selected: bool,
+    width: u16,
+) Allocator.Error!Row {
+    var row: Row = .empty;
+    errdefer mem_utils.deinitList(alloc, &row);
+    const style = if (selected) ui_render.selected_completion_style else ui_render.dim_style;
+    try appendStyledPrefix(alloc, &row, style, act.label(kind), width);
+    if (width >= 56) {
+        const cmd_col: usize = 22;
+        try row_text.appendSpacesToColumn(alloc, &row, cmd_col);
+        try appendBytes(alloc, &row, ui_render.reset_style);
+        try appendBytes(alloc, &row, ui_render.dim_style);
+        const annotation = try actionAnnotation(arena, act, id, run_active);
+        try row_text.appendTerminalSafeSingleLine(alloc, &row, annotation, (@as(usize, width) -| 1) -| cmd_col);
+    }
+    try appendBytes(alloc, &row, ui_render.reset_style);
+    return row;
+}
+
+fn composeMiddleEllipsizedFactRow(alloc: Allocator, label: []const u8, value: []const u8, width: u16, style: []const u8) Allocator.Error!Row {
+    var row: Row = .empty;
+    errdefer mem_utils.deinitList(alloc, &row);
+    try appendBytes(alloc, &row, ui_render.dim_style);
+    if (width > 4) try appendBytes(alloc, &row, row_indent_spaces);
+    const col = @min(fact_col, width);
+    try row_text.appendTerminalSafeSingleLine(alloc, &row, label, col -| row_indent);
+    try row_text.appendSpacesToColumn(alloc, &row, col);
+    try appendBytes(alloc, &row, ui_render.reset_style);
+    try appendBytes(alloc, &row, style);
+    try row_text.appendTerminalSafeSingleLineMiddleEllipsized(alloc, &row, value, @as(usize, width) -| col);
+    try appendBytes(alloc, &row, ui_render.reset_style);
+    return row;
+}
+
+fn composeDetailLine(alloc: Allocator, line: DetailLine, width: u16) Allocator.Error!Row {
     switch (line) {
         .blank => return .empty,
         .fact => |f| {
             const safe_width: u16 = if (width > 1) width - 1 else width;
+            const style = if (f.warning) ui_render.warning_style else "";
             if (f.middle_ellipsize) {
-                return composeMiddleEllipsizedFactRow(alloc, f.label, f.value, safe_width, f.style);
+                return composeMiddleEllipsizedFactRow(alloc, f.label, f.value, safe_width, style);
             }
-            return row_text.composeFactRow(alloc, f.label, f.value, safe_width, fact_col, f.style, row_indent);
+            return row_text.composeFactRow(alloc, f.label, f.value, safe_width, fact_col, style, row_indent);
         },
-        .section => |label| return menu_frame.composeMessageRowAt(alloc, label, width, row_indent),
-        .body_line => |text| {
-            var row: Row = .empty;
-            errdefer row.deinit(alloc);
-            try row.appendNTimes(alloc, ' ', indent);
-            try row_text.appendSingleLineEllipsized(alloc, &row, text, room);
-            return row;
-        },
-        .note_line => |text| return menu_frame.composeMessageRowAt(alloc, text, width, row_indent),
-        .feedback_line => |fb| {
-            var row: Row = .empty;
-            errdefer row.deinit(alloc);
-            try row.appendSlice(alloc, if (fb.is_error) ui_render.selected_completion_style else ui_render.dim_style);
-            try row.appendNTimes(alloc, ' ', indent);
-            try row_text.appendSingleLineEllipsized(alloc, &row, fb.text, room);
-            try row.appendSlice(alloc, ui_render.reset_style);
-            return row;
-        },
-        .action_row => |act| {
-            var row: Row = .empty;
-            errdefer row.deinit(alloc);
-            try row.appendSlice(alloc, if (act.selected) ui_render.selected_completion_style else ui_render.dim_style);
-            try row.appendNTimes(alloc, ' ', indent);
-            try row_text.appendSingleLineEllipsized(alloc, &row, act.action.label(act.kind), room);
-            if (width >= 56) {
-                const cmd_col: usize = 22;
-                try row_text.appendSpacesToColumn(alloc, &row, cmd_col);
-                try row.appendSlice(alloc, ui_render.reset_style);
-                try row.appendSlice(alloc, ui_render.dim_style);
-                const annotation = try actionAnnotation(arena, act.action, act.id, act.run_active);
-                try row_text.appendTerminalSafeSingleLine(alloc, &row, annotation, budget -| cmd_col);
-            }
-            try row.appendSlice(alloc, ui_render.reset_style);
-            return row;
-        },
+        .dim_line => |text| return menu_frame.composeMessageRow(alloc, text, width),
+        .body_line => |text| return composeStyledLine(alloc, "", text, width),
+        .feedback_line => |fb| return composeStyledLine(alloc, if (fb.is_error) ui_render.selected_completion_style else ui_render.dim_style, fb.text, width),
     }
 }
 
@@ -1003,10 +944,10 @@ pub fn hintVariants(p: Projection) []const []const u8 {
     if (comptime !monitor.supported) return &.{};
     return switch (p.state.screen) {
         .list => blk: {
-            var buf: [monitor.max_menu_rows]menu.Row = undefined;
-            const rows = p.filtered(&buf);
+            var first: [1]menu.Row = undefined;
+            const has_rows = menu.filterTabRows(p.state.rows, p.state.tab, p.filter, &first).len > 0;
             const show_tabs = p.state.hasRecentRows() or p.state.tab == .recent;
-            if (rows.len == 0) {
+            if (!has_rows) {
                 if (show_tabs) {
                     break :blk if (p.state.tab == .active)
                         &.{ "tab recent     esc close", "tab  esc" }

@@ -7,6 +7,8 @@
 //! (`src/core/app/app_monitor_runtime.zig`).
 
 const std = @import("std");
+const collections = @import("../shared/collections.zig");
+const mem_utils = @import("../shared/mem_utils.zig");
 const fmt_rt = @import("../shared/fmt_rt.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const io_mod = @import("../shared/io.zig");
@@ -68,15 +70,15 @@ pub const stop_save_max_attempts: u8 = 3;
 /// Bounded periodic background save retries per registry version.
 pub const periodic_save_max_retries: u8 = 5;
 
-/// Active backing execution info captured before clean shutdown.
+/// A backing execution to reconcile on pause or stop on close.
 pub const ActiveExec = struct {
     id: []u8,
     kind: SourceKind,
     exec_id: []u8,
 
     pub fn deinit(self: ActiveExec, alloc: Allocator) void {
-        alloc.free(self.id);
-        alloc.free(self.exec_id);
+        mem_utils.free(alloc, self.id);
+        mem_utils.free(alloc, self.exec_id);
     }
 };
 
@@ -96,21 +98,12 @@ pub const PersistResult = union(enum) {
 /// a person's report, so it holds no label, command, or prompt text: `mon-N`
 /// and `shell-N` show as they are, and any other id, such as one an older fx
 /// made from a label and a saved session still holds, shows as `mon-?`.
-pub fn traceId(id: []const u8) TraceId {
-    return .{ .id = id };
+pub noinline fn traceId(id: []const u8) []const u8 {
+    return if (isNumberedId(id, "mon-") or isNumberedId(id, "shell-")) id else masked_trace_id;
 }
 
-pub const TraceId = struct {
-    id: []const u8,
-
-    pub fn format(self: TraceId, writer: *std.Io.Writer) std.Io.Writer.Error!void {
-        const shown = if (isNumberedId(self.id, "mon-") or isNumberedId(self.id, "shell-")) self.id else masked_trace_id;
-        try writer.writeAll(shown);
-    }
-};
-
 /// What a trace writes for an id that is not `mon-N` or `shell-N`.
-pub const masked_trace_id = "mon-?";
+const masked_trace_id = "mon-?";
 
 /// Whether `id` is `prefix` and then 1 to 20 decimal digits.
 fn isNumberedId(id: []const u8, prefix: []const u8) bool {
@@ -193,7 +186,7 @@ pub const DeferredAction = union(enum) {
     pub fn deinit(self: DeferredAction, alloc: Allocator) void {
         switch (self) {
             .admission => |req| req.deinit(alloc),
-            .check_now, .confirm_stop => |id| alloc.free(id),
+            .check_now, .confirm_stop => |id| mem_utils.free(alloc, id),
         }
     }
 
@@ -207,8 +200,8 @@ pub const DeferredAction = union(enum) {
     pub fn clone(self: DeferredAction, alloc: Allocator) Allocator.Error!DeferredAction {
         return switch (self) {
             .admission => |req| .{ .admission = try req.clone(alloc) },
-            .check_now => |id| .{ .check_now = try alloc.dupe(u8, id) },
-            .confirm_stop => |id| .{ .confirm_stop = try alloc.dupe(u8, id) },
+            .check_now => |id| .{ .check_now = try dupeText(alloc, id) },
+            .confirm_stop => |id| .{ .confirm_stop = try dupeText(alloc, id) },
         };
     }
 };
@@ -248,42 +241,11 @@ pub const AdmissionRequest = struct {
     }
 
     pub fn deinit(self: AdmissionRequest, alloc: Allocator) void {
-        alloc.free(self.monitor_id);
-        alloc.free(self.label);
-        alloc.free(self.body);
-        if (self.start_args_json) |raw| alloc.free(raw);
-        if (self.current_every) |v| alloc.free(v);
-        if (self.requested_every) |v| alloc.free(v);
-        if (self.until_pattern) |v| alloc.free(v);
+        freeRecordText(alloc, self);
     }
 
     pub fn clone(self: AdmissionRequest, alloc: Allocator) Allocator.Error!AdmissionRequest {
-        const monitor_id = try alloc.dupe(u8, self.monitor_id);
-        errdefer alloc.free(monitor_id);
-        const label = try alloc.dupe(u8, self.label);
-        errdefer alloc.free(label);
-        const body = try alloc.dupe(u8, self.body);
-        errdefer alloc.free(body);
-        const raw_args = if (self.start_args_json) |raw| try alloc.dupe(u8, raw) else null;
-        errdefer if (raw_args) |raw| alloc.free(raw);
-        const current_every: ?[]u8 = if (self.current_every) |v| try alloc.dupe(u8, v) else null;
-        errdefer if (current_every) |v| alloc.free(v);
-        const requested_every: ?[]u8 = if (self.requested_every) |v| try alloc.dupe(u8, v) else null;
-        errdefer if (requested_every) |v| alloc.free(v);
-        const until_pattern: ?[]u8 = if (self.until_pattern) |v| try alloc.dupe(u8, v) else null;
-        errdefer if (until_pattern) |v| alloc.free(v);
-        return .{
-            .action = self.action,
-            .monitor_id = monitor_id,
-            .kind = self.kind,
-            .label = label,
-            .body = body,
-            .start_args_json = raw_args,
-            .current_every = current_every,
-            .requested_every = requested_every,
-            .requested_every_ms = self.requested_every_ms,
-            .until_pattern = until_pattern,
-        };
+        return cloneRecord(alloc, self);
     }
 };
 
@@ -292,18 +254,8 @@ pub const PauseOutcome = struct {
     err_name: ?[]u8 = null,
 
     pub fn deinit(self: PauseOutcome, alloc: Allocator) void {
-        alloc.free(self.id);
-        if (self.err_name) |err| alloc.free(err);
-    }
-};
-
-pub const StoppingExec = struct {
-    id: []u8,
-    exec_id: []u8,
-
-    pub fn deinit(self: StoppingExec, alloc: Allocator) void {
-        alloc.free(self.id);
-        alloc.free(self.exec_id);
+        mem_utils.free(alloc, self.id);
+        if (self.err_name) |err| mem_utils.free(alloc, err);
     }
 };
 
@@ -319,7 +271,7 @@ pub const PauseResult = union(enum) {
 
     pub fn deinit(self: PauseResult, alloc: Allocator) void {
         switch (self) {
-            .stopping => |s| alloc.free(s.stop_exec_id),
+            .stopping => |s| mem_utils.free(alloc, s.stop_exec_id),
             .not_found, .already_paused, .already_stopping, .paused => {},
         }
     }
@@ -359,7 +311,7 @@ pub const CheckNowResult = union(enum) {
 /// Ownership-transferred batch of deferred actions drained with the registry's
 /// own allocator (no clone, no allocation on drain).
 pub const DrainedActions = struct {
-    list: std.ArrayList(DeferredAction) = .empty,
+    list: collections.List(DeferredAction) = .empty,
     alloc: Allocator,
 
     pub fn items(self: *const DrainedActions) []const DeferredAction {
@@ -492,7 +444,7 @@ pub fn launchCommand(
     });
     defer prepared.deinit(alloc);
     runtime.cancelDelivery(exec_id, prepared.reservation_id) catch |err|
-        debug_trace.logf("monitor", "event=cancel_failed exec_id={f} err={s}", .{ traceId(exec_id), @errorName(err) });
+        debug_trace.logf("monitor", "event=cancel_failed exec_id={s} err={s}", .{ traceId(exec_id), @errorName(err) });
     return exec_id;
 }
 
@@ -564,12 +516,12 @@ pub const StoredRunConfig = struct {
         var arena = std.heap.ArenaAllocator.init(backing);
         errdefer arena.deinit();
         const a = arena.allocator();
-        const cwd = try a.dupe(u8, src.cwd);
+        const cwd = try dupeText(a, src.cwd);
         const environment = try cloneEnvironment(a, src.environment);
         const authority = try cloneAuthority(a, src.authority);
         const sandbox = if (src.sandbox) |sb| try sandbox_runner.duplicateLaunch(sb, a) else null;
         const identity = try cloneIdentity(a, src.identity);
-        const command_artifact_dir = if (src.command_artifact_dir) |dir| try a.dupe(u8, dir) else null;
+        const command_artifact_dir = if (src.command_artifact_dir) |dir| try dupeText(a, dir) else null;
         return .{
             .arena = arena,
             .cwd = cwd,
@@ -603,22 +555,22 @@ fn cloneEnvironment(alloc: Allocator, env: command_environment.Environment) Allo
     return switch (env) {
         .legacy => .legacy,
         .workspace_clean => .workspace_clean,
-        .clean => |path| .{ .clean = try alloc.dupe(u8, path) },
-        .user => |path| .{ .user = try alloc.dupe(u8, path) },
+        .clean => |path| .{ .clean = try dupeText(alloc, path) },
+        .user => |path| .{ .user = try dupeText(alloc, path) },
     };
 }
 
 fn cloneFingerprint(alloc: Allocator, fp: command_admission.AdmissionFingerprint) Allocator.Error!command_admission.AdmissionFingerprint {
     return .{
-        .command = try alloc.dupe(u8, fp.command),
-        .resolved_cwd = try alloc.dupe(u8, fp.resolved_cwd),
+        .command = try dupeText(alloc, fp.command),
+        .resolved_cwd = try dupeText(alloc, fp.resolved_cwd),
         .target_os = fp.target_os,
         .environment = try cloneEnvironment(alloc, fp.environment),
         .execution_mode = fp.execution_mode,
         .placement = fp.placement,
-        .placement_profile = if (fp.placement_profile) |prof| try alloc.dupe(u8, prof) else null,
+        .placement_profile = if (fp.placement_profile) |prof| try dupeText(alloc, prof) else null,
         .monitor_kind = fp.monitor_kind,
-        .monitor_every = if (fp.monitor_every) |every| try alloc.dupe(u8, every) else null,
+        .monitor_every = if (fp.monitor_every) |every| try dupeText(alloc, every) else null,
     };
 }
 
@@ -635,9 +587,9 @@ fn cloneAuthority(alloc: Allocator, auth: command_admission.CommandExecutionAuth
 
 fn cloneIdentity(alloc: Allocator, id: child_env.Identity) Allocator.Error!child_env.Identity {
     return .{
-        .session_id = if (id.session_id) |value| try alloc.dupe(u8, value) else null,
-        .agent = if (id.agent) |value| try alloc.dupe(u8, value) else null,
-        .parent_session_id = if (id.parent_session_id) |value| try alloc.dupe(u8, value) else null,
+        .session_id = if (id.session_id) |value| try dupeText(alloc, value) else null,
+        .agent = if (id.agent) |value| try dupeText(alloc, value) else null,
+        .parent_session_id = if (id.parent_session_id) |value| try dupeText(alloc, value) else null,
     };
 }
 
@@ -735,7 +687,7 @@ pub const UnexpectedStop = union(enum) {
 
     pub fn deinit(self: UnexpectedStop, alloc: Allocator) void {
         switch (self) {
-            .policy_denied => |reason| alloc.free(reason),
+            .policy_denied => |reason| mem_utils.free(alloc, reason),
             else => {},
         }
     }
@@ -773,8 +725,8 @@ pub const Notice = struct {
     fingerprint: u64,
 
     pub fn deinit(self: Notice, alloc: Allocator) void {
-        alloc.free(self.monitor_id);
-        alloc.free(self.label);
+        mem_utils.free(alloc, self.monitor_id);
+        mem_utils.free(alloc, self.label);
         self.kind.deinit(alloc);
     }
 };
@@ -801,8 +753,8 @@ pub const UpgradeCandidate = struct {
     exec_id: []u8,
 
     pub fn deinit(self: UpgradeCandidate, alloc: Allocator) void {
-        alloc.free(self.monitor_id);
-        alloc.free(self.exec_id);
+        mem_utils.free(alloc, self.monitor_id);
+        mem_utils.free(alloc, self.exec_id);
     }
 };
 
@@ -816,30 +768,6 @@ pub const UpgradeBlockReason = enum {
     read_only_record,
 };
 
-/// Owned copy of one active (non-paused) streaming monitor's readmission metadata.
-/// Free with `deinit`.
-pub const ActiveStreamMeta = struct {
-    id: []u8,
-    exec_id: []u8,
-    label: []u8,
-    command: []u8,
-    until: ?[]u8 = null,
-    workspace_root: ?[]u8 = null,
-    placement: ?command_environment.Placement = null,
-    placement_profile: ?[]u8 = null,
-    events_emitted: u32 = 0,
-
-    pub fn deinit(self: ActiveStreamMeta, alloc: Allocator) void {
-        alloc.free(self.id);
-        alloc.free(self.exec_id);
-        alloc.free(self.label);
-        alloc.free(self.command);
-        if (self.until) |v| alloc.free(v);
-        if (self.workspace_root) |v| alloc.free(v);
-        if (self.placement_profile) |v| alloc.free(v);
-    }
-};
-
 /// Typed snapshot of active streaming monitors for automatic upgrade readiness.
 /// Owned by the allocator passed to `Registry.upgradeCandidateSnapshot`; free
 /// with `deinit`.
@@ -850,9 +778,9 @@ pub const UpgradeCandidateSnapshot = struct {
     candidates: []UpgradeCandidate = &.{},
 
     pub fn deinit(self: *UpgradeCandidateSnapshot, alloc: Allocator) void {
-        if (self.session_id) |sid| alloc.free(sid);
+        if (self.session_id) |sid| mem_utils.free(alloc, sid);
         for (self.candidates) |candidate| candidate.deinit(alloc);
-        if (self.candidates.len > 0) alloc.free(self.candidates);
+        if (self.candidates.len > 0) mem_utils.free(alloc, self.candidates);
         self.* = .{};
     }
 
@@ -901,16 +829,14 @@ pub const Seen = struct {
     kind: SourceKind,
     id: []u8,
     exec_id: []u8,
-    label: []u8,
     last_event_ms: ?i64,
     next_run_ms: ?i64,
     start_args_json: ?[]u8 = null,
 
     pub fn deinit(self: Seen, alloc: Allocator) void {
-        alloc.free(self.id);
-        alloc.free(self.exec_id);
-        alloc.free(self.label);
-        if (self.start_args_json) |args| alloc.free(args);
+        mem_utils.free(alloc, self.id);
+        mem_utils.free(alloc, self.exec_id);
+        if (self.start_args_json) |args| mem_utils.free(alloc, args);
     }
 };
 
@@ -918,12 +844,10 @@ pub const Seen = struct {
 /// verify policy and spawn a fresh 60s `managed_execution` outside the lock.
 pub const ScheduledLaunch = struct {
     command: []u8,
-    label: []u8,
     run_config: StoredRunConfig,
 
     pub fn deinit(self: *ScheduledLaunch, alloc: Allocator) void {
-        alloc.free(self.command);
-        alloc.free(self.label);
+        mem_utils.free(alloc, self.command);
         self.run_config.deinit();
     }
 };
@@ -963,13 +887,13 @@ pub const IngestResult = union(enum) {
         switch (self) {
             .gone, .buffered, .skipped => {},
             .post_event => |ev| {
-                alloc.free(ev.label);
-                alloc.free(ev.body);
+                mem_utils.free(alloc, ev.label);
+                mem_utils.free(alloc, ev.body);
             },
             .post_final => |ev| {
-                alloc.free(ev.label);
-                alloc.free(ev.body);
-                if (ev.stop_exec_id) |exec_id| alloc.free(exec_id);
+                mem_utils.free(alloc, ev.label);
+                mem_utils.free(alloc, ev.body);
+                if (ev.stop_exec_id) |exec_id| mem_utils.free(alloc, exec_id);
             },
         }
     }
@@ -990,17 +914,15 @@ pub const CompletedLogLoad = struct {
     }
 };
 
-/// A snapshot of active monitors and the monotonic counter to save to disk.
+/// All fields of one save live until the write finishes, including retries.
 pub const Change = struct {
+    storage: std.heap.ArenaAllocator.State,
     next_id: u64,
     entries: []saved.Entry,
-    recent: []EndedItem = &.{},
+    recent: []EndedItem,
 
     pub fn deinit(self: Change, alloc: Allocator) void {
-        freeEntries(alloc, self.entries);
-        alloc.free(self.entries);
-        for (self.recent) |entry| freeEndedItem(alloc, entry);
-        alloc.free(self.recent);
+        mem_utils.deinit_arena(self.storage.promote(alloc));
     }
 };
 
@@ -1014,13 +936,13 @@ pub const Registry = struct {
     /// saves without holding `mutex` across file I/O. Lock order: `save_mutex`
     /// outer, `mutex` inner.
     save_mutex: std.Io.Mutex = .init,
-    items: std.ArrayList(Item) = .empty,
+    items: collections.List(Item) = .empty,
     /// Bounded recent ended monitors (newest first, at most `max_history`).
     history: std.ArrayList(EndedItem) = .empty,
     /// Settled pause-stop outcomes waiting for the main loop to report.
-    pause_outcomes: std.ArrayList(PauseOutcome) = .empty,
+    pause_outcomes: collections.List(PauseOutcome) = .empty,
     /// Owner-bound deferred control actions queued on input and drained on tick.
-    pending_actions: std.ArrayList(DeferredAction) = .empty,
+    pending_actions: collections.List(DeferredAction) = .empty,
     /// Monotonic counter for `mon-N` IDs within the active session.
     next_id: u64 = 1,
     last_poll_ms: i64 = 0,
@@ -1072,7 +994,7 @@ pub const Registry = struct {
     pub const RestoreError = error{ TooManyMonitors, DuplicateId, InvalidId, InvalidSchedule, InvalidUntil, UntilTooLong, EventLimitReached, MissingRunConfig, UnexpectedRunConfig, OutOfMemory };
 
     pub fn deinit(self: *Registry) void {
-        for (self.items.items) |item| freeItem(self.alloc, item);
+        for (self.items.items) |*item| freeItem(self.alloc, item);
         self.items.deinit(self.alloc);
         for (self.history.items) |entry| freeEndedItem(self.alloc, entry);
         self.history.deinit(self.alloc);
@@ -1087,8 +1009,8 @@ pub const Registry = struct {
         self.pending_notices.deinit(self.alloc);
         if (self.completed_log_load) |load| load.deinit(self.alloc);
         self.completed_log_load = null;
-        if (self.restart_note) |text| self.alloc.free(text);
-        if (self.session) |id| self.alloc.free(id);
+        if (self.restart_note) |text| mem_utils.free(self.alloc, text);
+        if (self.session) |id| mem_utils.free(self.alloc, id);
     }
 
     /// Raises the next minted `mon-N` number to at least `min_next`, so a
@@ -1225,9 +1147,9 @@ pub const Registry = struct {
         if (spec.started_at_ms <= 0) spec.started_at_ms = io_mod.milliTimestamp();
 
         const item = try buildItem(self.alloc, spec, exec_id, every_ms, config, false);
-        errdefer freeItem(self.alloc, item);
-        const caller_id = try alloc.dupe(u8, minted_id);
-        errdefer alloc.free(caller_id);
+        errdefer freeItem(self.alloc, &item);
+        const caller_id = try dupeText(alloc, minted_id);
+        errdefer mem_utils.free(alloc, caller_id);
 
         try self.items.append(self.alloc, item);
         self.next_id = minted_num +| 1;
@@ -1266,7 +1188,7 @@ pub const Registry = struct {
         const active_stream = !paused and kind == .stream;
         spec.in_flight = if (paused) entry.in_flight else active_stream;
         const item = try buildItem(self.alloc, spec, "", every_ms, config, true);
-        errdefer freeItem(self.alloc, item);
+        errdefer freeItem(self.alloc, &item);
 
         try self.items.append(self.alloc, item);
         if (number +| 1 > self.next_id) self.next_id = number +| 1;
@@ -1282,8 +1204,8 @@ pub const Registry = struct {
         const index = self.indexOfLocked(id) orelse return false;
         const item = &self.items.items[index];
         if (item.kind != .stream or item.paused) return false;
-        const owned = try self.alloc.dupe(u8, exec_id);
-        self.alloc.free(item.exec_id);
+        const owned = try dupeText(self.alloc, exec_id);
+        mem_utils.free(self.alloc, item.exec_id);
         item.exec_id = owned;
         item.in_flight = exec_id.len > 0;
         return true;
@@ -1299,8 +1221,8 @@ pub const Registry = struct {
         const item = &self.items.items[index];
         item.paused = true;
         if (clear_in_flight) item.in_flight = false;
-        if (self.alloc.dupe(u8, reason)) |owned| {
-            if (item.pause_reason) |old| self.alloc.free(old);
+        if (dupeText(self.alloc, reason)) |owned| {
+            if (item.pause_reason) |old| mem_utils.free(self.alloc, old);
             item.pause_reason = owned;
         } else |_| {}
         self.version += 1;
@@ -1322,7 +1244,7 @@ pub const Registry = struct {
             if (!std.mem.eql(u8, item.id, id)) continue;
             const removed = self.items.orderedRemove(index);
             self.recordEndedLocked(&removed, reason, detail, io_mod.milliTimestamp());
-            freeItem(self.alloc, removed);
+            freeItem(self.alloc, &removed);
             self.version += 1;
             return true;
         }
@@ -1339,10 +1261,10 @@ pub const Registry = struct {
         for (self.items.items, 0..) |item, index| {
             if (!std.mem.eql(u8, item.id, id)) continue;
             self.queueNoticeLocked(item.id, item.label, .{ .unexpected_stop = .unknown }, noticeFingerprint(.unexpected_stop, 0)) catch |err|
-                debug_trace.logf("monitor", "event=notice_dropped id={f} reason={s}", .{ traceId(item.id), @errorName(err) });
+                debug_trace.logf("monitor", "event=notice_dropped id={s} reason={s}", .{ traceId(item.id), @errorName(err) });
             const removed = self.items.orderedRemove(index);
             self.recordEndedLocked(&removed, .command_ended, "entry gone", io_mod.milliTimestamp());
-            freeItem(self.alloc, removed);
+            freeItem(self.alloc, &removed);
             self.version += 1;
             return true;
         }
@@ -1477,8 +1399,8 @@ pub const Registry = struct {
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
         self.items.append(self.alloc, kept) catch |err| {
-            debug_trace.logf("monitor", "event=restore_failed id={f} err={s}", .{ traceId(kept.id), @errorName(err) });
-            freeItem(self.alloc, kept);
+            debug_trace.logf("monitor", "event=restore_failed id={s} err={s}", .{ traceId(kept.id), @errorName(err) });
+            freeItem(self.alloc, &kept);
             return;
         };
         self.version += 1;
@@ -1493,7 +1415,7 @@ pub const Registry = struct {
         self.mutex.lockUncancelable(io);
         self.recordEndedLocked(&kept, reason, detail, io_mod.milliTimestamp());
         self.mutex.unlock(io);
-        freeItem(self.alloc, kept);
+        freeItem(self.alloc, &kept);
     }
 
     pub fn contains(self: *Registry, id: []const u8) bool {
@@ -1513,7 +1435,7 @@ pub const Registry = struct {
         defer self.mutex.unlock(io);
         for (self.items.items) |item| {
             if (std.mem.eql(u8, item.id, exec_or_mon_id) or (item.exec_id.len > 0 and std.mem.eql(u8, item.exec_id, exec_or_mon_id))) {
-                return try alloc.dupe(u8, item.id);
+                return try dupeText(alloc, item.id);
             }
         }
         return null;
@@ -1635,7 +1557,7 @@ pub const Registry = struct {
         if (item.pending.items.len > 0 or item.partial_line.items.len > 0) {
             debug_trace.logf(
                 "monitor",
-                "event=buffer_dropped id={f} reason=pause pending_bytes={d} partial_bytes={d}",
+                "event=buffer_dropped id={s} reason=pause pending_bytes={d} partial_bytes={d}",
                 .{ traceId(item.id), item.pending.items.len, item.partial_line.items.len },
             );
         }
@@ -1643,12 +1565,12 @@ pub const Registry = struct {
         item.partial_line.clearRetainingCapacity();
         item.partial_overflow = false;
         if (item.stop_error) |old| {
-            self.alloc.free(old);
+            mem_utils.free(self.alloc, old);
             item.stop_error = null;
         }
 
         if (item.exec_id.len > 0) {
-            const stop_exec_id = try alloc.dupe(u8, item.exec_id);
+            const stop_exec_id = try dupeText(alloc, item.exec_id);
             item.stopping = true;
             item.paused = false;
             self.version += 1;
@@ -1680,18 +1602,17 @@ pub const Registry = struct {
         if (!item.stopping or !std.mem.eql(u8, item.exec_id, exec_id)) return;
 
         if (err_name) |err_text| {
-            if (item.stop_error) |old| self.alloc.free(old);
-            item.stop_error = self.alloc.dupe(u8, err_text) catch null;
+            if (item.stop_error) |old| mem_utils.free(self.alloc, old);
+            item.stop_error = dupeText(self.alloc, err_text) catch null;
             self.pushPauseOutcomeLocked(id, err_text);
             self.menu_revision +%= 1;
             return;
         }
 
-        const empty_exec = self.alloc.dupe(u8, "") catch return;
-        self.alloc.free(item.exec_id);
-        item.exec_id = empty_exec;
+        mem_utils.free(self.alloc, item.exec_id);
+        item.exec_id = &.{};
         if (item.stop_error) |old| {
-            self.alloc.free(old);
+            mem_utils.free(self.alloc, old);
             item.stop_error = null;
         }
         item.stopping = false;
@@ -1704,15 +1625,15 @@ pub const Registry = struct {
 
     fn pushPauseOutcomeLocked(self: *Registry, id: []const u8, err_name: ?[]const u8) void {
         self.queuePauseOutcomeLocked(id, err_name) catch |err| {
-            debug_trace.logf("monitor", "event=pause_notice_dropped id={f} reason={s}", .{ traceId(id), @errorName(err) });
+            debug_trace.logf("monitor", "event=pause_notice_dropped id={s} reason={s}", .{ traceId(id), @errorName(err) });
         };
     }
 
     fn queuePauseOutcomeLocked(self: *Registry, id: []const u8, err_name: ?[]const u8) Allocator.Error!void {
-        const owned_id = try self.alloc.dupe(u8, id);
-        errdefer self.alloc.free(owned_id);
-        const owned_err: ?[]u8 = if (err_name) |e| try self.alloc.dupe(u8, e) else null;
-        errdefer if (owned_err) |e| self.alloc.free(e);
+        const owned_id = try dupeText(self.alloc, id);
+        errdefer mem_utils.free(self.alloc, owned_id);
+        const owned_err: ?[]u8 = if (err_name) |e| try dupeText(self.alloc, e) else null;
+        errdefer if (owned_err) |e| mem_utils.free(self.alloc, e);
         if (self.pause_outcomes.items.len >= max_monitors) {
             self.pause_outcomes.orderedRemove(0).deinit(self.alloc);
         }
@@ -1721,49 +1642,17 @@ pub const Registry = struct {
 
     /// Returns all currently `.stopping` monitor/exec pairs for reconciliation.
     /// Caller frees each entry with `deinit(alloc)` and the slice with `alloc`.
-    pub fn stoppingExecs(self: *Registry, alloc: Allocator) Allocator.Error![]StoppingExec {
-        const io = io_mod.getIo();
-        self.mutex.lockUncancelable(io);
-        defer self.mutex.unlock(io);
-        var out: std.ArrayList(StoppingExec) = .empty;
-        errdefer {
-            for (out.items) |entry| entry.deinit(alloc);
-            out.deinit(alloc);
-        }
-        for (self.items.items) |item| {
-            if (!item.stopping or item.exec_id.len == 0) continue;
-            const id = try alloc.dupe(u8, item.id);
-            errdefer alloc.free(id);
-            const exec_id = try alloc.dupe(u8, item.exec_id);
-            errdefer alloc.free(exec_id);
-            try out.append(alloc, .{ .id = id, .exec_id = exec_id });
-        }
-        return out.toOwnedSlice(alloc);
+    pub fn stoppingExecs(self: *Registry, alloc: Allocator) Allocator.Error![]ActiveExec {
+        return self.snapshotExecs(alloc, .stopping);
     }
 
-    /// Drains settled pause-stop outcomes. Caller frees each with `deinit(alloc)`
-    /// and the slice with `alloc`.
-    pub fn drainPauseOutcomes(self: *Registry, alloc: Allocator) Allocator.Error![]PauseOutcome {
+    /// Transfer the queued strings without copying. The caller frees the
+    /// entries and their slice with the registry allocator.
+    pub fn drainPauseOutcomes(self: *Registry) Allocator.Error![]PauseOutcome {
         const io = io_mod.getIo();
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
-        if (self.pause_outcomes.items.len == 0) return &.{};
-        var out: std.ArrayList(PauseOutcome) = .empty;
-        errdefer {
-            for (out.items) |o| o.deinit(alloc);
-            out.deinit(alloc);
-        }
-        for (self.pause_outcomes.items) |entry| {
-            const id = try alloc.dupe(u8, entry.id);
-            errdefer alloc.free(id);
-            const err_name: ?[]u8 = if (entry.err_name) |e| try alloc.dupe(u8, e) else null;
-            errdefer if (err_name) |e| alloc.free(e);
-            try out.append(alloc, .{ .id = id, .err_name = err_name });
-        }
-        const owned = try out.toOwnedSlice(alloc);
-        for (self.pause_outcomes.items) |entry| entry.deinit(self.alloc);
-        self.pause_outcomes.clearRetainingCapacity();
-        return owned;
+        return self.pause_outcomes.toOwnedSlice(self.alloc);
     }
 
     fn hasPendingActionLocked(self: *const Registry, id: []const u8) bool {
@@ -1783,7 +1672,7 @@ pub const Registry = struct {
         if (action == .confirm_stop) {
             for (self.pending_actions.items, 0..) |pending, i| {
                 if (!std.mem.eql(u8, pending.monitorId(), action.monitorId())) continue;
-                debug_trace.logf("monitor", "event=control_dropped id={f} reason=user_stop", .{traceId(action.monitorId())});
+                debug_trace.logf("monitor", "event=control_dropped id={s} reason=user_stop", .{traceId(action.monitorId())});
                 self.pending_actions.orderedRemove(i).deinit(self.alloc);
                 break;
             }
@@ -1852,14 +1741,14 @@ pub const Registry = struct {
         if (item.kind != std.meta.activeTag(input)) return false;
         switch (input) {
             .stream => |exec_id| {
-                const owned = try self.alloc.dupe(u8, exec_id);
-                self.alloc.free(item.exec_id);
+                const owned = try dupeText(self.alloc, exec_id);
+                mem_utils.free(self.alloc, item.exec_id);
                 item.exec_id = owned;
                 item.preview_tail.clearRetainingCapacity();
                 item.pending.clearRetainingCapacity();
                 item.partial_line.clearRetainingCapacity();
                 item.partial_overflow = false;
-                if (item.stop_error) |old| self.alloc.free(old);
+                if (item.stop_error) |old| mem_utils.free(self.alloc, old);
                 item.stop_error = null;
             },
             .scheduled_command => |config| {
@@ -1868,12 +1757,12 @@ pub const Registry = struct {
                 item.run_config = fresh;
             },
             .reminder => |args| {
-                const owned = try self.alloc.dupe(u8, args);
-                if (item.start_args_json) |old| self.alloc.free(old);
+                const owned = try dupeText(self.alloc, args);
+                if (item.start_args_json) |old| mem_utils.free(self.alloc, old);
                 item.start_args_json = owned;
             },
         }
-        if (item.pause_reason) |reason| self.alloc.free(reason);
+        if (item.pause_reason) |reason| mem_utils.free(self.alloc, reason);
         item.pause_reason = null;
         item.paused = false;
         item.in_flight = item.kind == .stream;
@@ -1924,19 +1813,19 @@ pub const Registry = struct {
         if (item.kind == .scheduled_command and new_run_config == null) return false;
         if (item.kind == .reminder and new_start_args_json == null) return false;
 
-        const owned_every = try self.alloc.dupe(u8, new_every_text);
-        errdefer self.alloc.free(owned_every);
+        const owned_every = try dupeText(self.alloc, new_every_text);
+        errdefer mem_utils.free(self.alloc, owned_every);
         var fresh_cfg: ?StoredRunConfig = if (item.kind == .scheduled_command)
             try StoredRunConfig.cloneFrom(self.alloc, new_run_config.?)
         else
             null;
         errdefer if (fresh_cfg) |*cfg| cfg.deinit();
         const owned_args: ?[]u8 = if (item.kind == .reminder)
-            try self.alloc.dupe(u8, new_start_args_json.?)
+            try dupeText(self.alloc, new_start_args_json.?)
         else
             null;
 
-        if (item.every_text) |old| self.alloc.free(old);
+        if (item.every_text) |old| mem_utils.free(self.alloc, old);
         item.every_text = owned_every;
         const eff_ms = effectiveIntervalMs(new_every_ms);
         item.every_ms = eff_ms;
@@ -1946,7 +1835,7 @@ pub const Registry = struct {
             item.run_config = cfg;
         }
         if (owned_args) |args| {
-            if (item.start_args_json) |old| self.alloc.free(old);
+            if (item.start_args_json) |old| mem_utils.free(self.alloc, old);
             item.start_args_json = args;
         }
         self.version += 1;
@@ -1968,16 +1857,9 @@ pub const Registry = struct {
         if (item.stopping) return .stopping;
         if (item.paused) return .paused;
         if (item.exec_id.len > 0 or item.in_flight or self.hasPendingActionLocked(id)) return .already_running;
-        const run_cfg = if (item.run_config) |*cfg| cfg else return .missing_run_config;
-        const cmd = try alloc.dupe(u8, item.command);
-        errdefer alloc.free(cmd);
-        const label = try alloc.dupe(u8, item.label);
-        errdefer alloc.free(label);
-        var cloned = try StoredRunConfig.cloneFrom(alloc, run_cfg.toInput());
-        errdefer cloned.deinit();
-        item.in_flight = true;
+        const launch = try prepareLaunch(alloc, item) orelse return .missing_run_config;
         self.version += 1;
-        return .{ .launch = .{ .command = cmd, .label = label, .run_config = cloned } };
+        return .{ .launch = launch };
     }
 
     /// Validates a new `every` duration via `schedule.parseEvery` and returns a
@@ -2042,26 +1924,23 @@ pub const Registry = struct {
         const io = io_mod.getIo();
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
-        var out: std.ArrayList(Seen) = .empty;
+        var out: collections.List(Seen) = .empty;
         errdefer {
             for (out.items) |copy| copy.deinit(alloc);
             out.deinit(alloc);
         }
         for (self.items.items) |item| {
             if (!isActive(item)) continue;
-            const id = try alloc.dupe(u8, item.id);
-            errdefer alloc.free(id);
-            const exec_id = try alloc.dupe(u8, item.exec_id);
-            errdefer alloc.free(exec_id);
-            const label = try alloc.dupe(u8, item.label);
-            errdefer alloc.free(label);
-            const start_args: ?[]u8 = if (item.start_args_json) |raw| try alloc.dupe(u8, raw) else null;
-            errdefer if (start_args) |raw| alloc.free(raw);
+            const id = try dupeText(alloc, item.id);
+            errdefer mem_utils.free(alloc, id);
+            const exec_id = try dupeText(alloc, item.exec_id);
+            errdefer mem_utils.free(alloc, exec_id);
+            const start_args: ?[]u8 = if (item.start_args_json) |raw| try dupeText(alloc, raw) else null;
+            errdefer if (start_args) |raw| mem_utils.free(alloc, raw);
             try out.append(alloc, .{
                 .kind = item.kind,
                 .id = id,
                 .exec_id = exec_id,
-                .label = label,
                 .last_event_ms = item.last_event_ms,
                 .next_run_ms = item.next_run_ms,
                 .start_args_json = start_args,
@@ -2112,7 +1991,7 @@ pub const Registry = struct {
         if (output_delta.len > 0) {
             item.last_check_ms = now_ms;
             updateStreamPreview(self.alloc, item, output_delta, state == .running and result != .post_final) catch |err|
-                debug_trace.logf("monitor", "event=latest_output_dropped id={f} reason={s}", .{ traceId(id), @errorName(err) });
+                debug_trace.logf("monitor", "event=latest_output_dropped id={s} reason={s}", .{ traceId(id), @errorName(err) });
             self.menu_revision +%= 1;
         }
         if (result == .post_final) {
@@ -2126,7 +2005,7 @@ pub const Registry = struct {
             const detail = if (reason == .command_ended) formatEndedDetail(&buf, endedOf(state)) else null;
             const removed = self.items.orderedRemove(index);
             self.recordEndedLocked(&removed, reason, detail, now_ms);
-            freeItem(self.alloc, removed);
+            freeItem(self.alloc, &removed);
             self.version += 1;
         }
         return result;
@@ -2146,14 +2025,14 @@ pub const Registry = struct {
         // Step 1: `until` runs before the 10-second gap, repeat check, and 100-event tie.
         if (item.until_regex) |*re| {
             if (try self.scanUntilLocked(alloc, item, re, output_delta, !running)) |matched_line| {
-                defer alloc.free(matched_line);
+                defer mem_utils.free(alloc, matched_line);
                 const composed = try event_mod.compose(alloc, matched_line);
                 defer composed.deinit(alloc);
                 const body = try appendEnding(alloc, composed.text, .until);
-                errdefer alloc.free(body);
-                const label = try alloc.dupe(u8, item.label);
-                errdefer alloc.free(label);
-                const stop_exec_id: ?[]u8 = if (running) try alloc.dupe(u8, item.exec_id) else null;
+                errdefer mem_utils.free(alloc, body);
+                const label = try dupeText(alloc, item.label);
+                errdefer mem_utils.free(alloc, label);
+                const stop_exec_id: ?[]u8 = if (running) try dupeText(alloc, item.exec_id) else null;
                 return .{ .post_final = .{
                     .label = label,
                     .body = body,
@@ -2172,7 +2051,7 @@ pub const Registry = struct {
 
         // Step 3: compose pending + output_delta.
         var joined: ?[]u8 = null;
-        defer if (joined) |bytes| alloc.free(bytes);
+        defer if (joined) |bytes| mem_utils.free(alloc, bytes);
         const combined = if (item.pending.items.len > 0) blk: {
             joined = try std.mem.concat(alloc, u8, &.{ item.pending.items, output_delta });
             break :blk joined.?;
@@ -2200,9 +2079,9 @@ pub const Registry = struct {
             defer composed.deinit(alloc);
             const ended = endedOf(state);
             const body = try appendEnding(alloc, composed.text, ended);
-            errdefer alloc.free(body);
-            const label = try alloc.dupe(u8, item.label);
-            errdefer alloc.free(label);
+            errdefer mem_utils.free(alloc, body);
+            const label = try dupeText(alloc, item.label);
+            errdefer mem_utils.free(alloc, label);
             self.maybeQueueUnexpectedStopLocked(item, ended);
             return .{ .post_final = .{
                 .label = label,
@@ -2216,11 +2095,11 @@ pub const Registry = struct {
         if (item.events_emitted + 1 >= max_events) {
             defer composed.deinit(alloc);
             const body = try appendEnding(alloc, composed.text, .event_limit);
-            errdefer alloc.free(body);
-            const label = try alloc.dupe(u8, item.label);
-            errdefer alloc.free(label);
-            const stop_exec_id = try alloc.dupe(u8, item.exec_id);
-            errdefer alloc.free(stop_exec_id);
+            errdefer mem_utils.free(alloc, body);
+            const label = try dupeText(alloc, item.label);
+            errdefer mem_utils.free(alloc, label);
+            const stop_exec_id = try dupeText(alloc, item.exec_id);
+            errdefer mem_utils.free(alloc, stop_exec_id);
             self.queueNoticeBestEffortLocked(item.id, item.label, .{ .unexpected_stop = .event_limit }, noticeFingerprint(.unexpected_stop, 1));
             return .{ .post_final = .{
                 .label = label,
@@ -2238,8 +2117,8 @@ pub const Registry = struct {
             return .{ .skipped = .queue_full };
         }
 
-        const label = try alloc.dupe(u8, item.label);
-        errdefer alloc.free(label);
+        const label = try dupeText(alloc, item.label);
+        errdefer mem_utils.free(alloc, label);
         item.events_emitted += 1;
         self.version += 1;
         self.menu_revision +%= 1;
@@ -2285,15 +2164,16 @@ pub const Registry = struct {
         self.version += 1;
         // Skip overlapping tick while the previous run or a pending control action is active.
         if (item.exec_id.len > 0 or item.in_flight or self.hasPendingActionLocked(id)) return null;
+        return prepareLaunch(alloc, item);
+    }
+
+    fn prepareLaunch(alloc: Allocator, item: *Item) Allocator.Error!?ScheduledLaunch {
         const run_cfg = if (item.run_config) |*cfg| cfg else return null;
-        const cmd = try alloc.dupe(u8, item.command);
-        errdefer alloc.free(cmd);
-        const label = try alloc.dupe(u8, item.label);
-        errdefer alloc.free(label);
-        var cloned = try StoredRunConfig.cloneFrom(alloc, run_cfg.toInput());
-        errdefer cloned.deinit();
+        const cmd = try dupeText(alloc, item.command);
+        errdefer mem_utils.free(alloc, cmd);
+        const cloned = try StoredRunConfig.cloneFrom(alloc, run_cfg.toInput());
         item.in_flight = true;
-        return .{ .command = cmd, .label = label, .run_config = cloned };
+        return .{ .command = cmd, .run_config = cloned };
     }
 
     /// Clears `in_flight` on a scheduled command whose pre-launch persist or
@@ -2321,8 +2201,8 @@ pub const Registry = struct {
         const index = self.indexOfLocked(id) orelse return false;
         const item = &self.items.items[index];
         if (item.kind != .scheduled_command or !isActive(item.*) or item.exec_id.len > 0) return false;
-        const owned = try self.alloc.dupe(u8, exec_id);
-        self.alloc.free(item.exec_id);
+        const owned = try dupeText(self.alloc, exec_id);
+        mem_utils.free(self.alloc, item.exec_id);
         item.exec_id = owned;
         self.menu_revision +%= 1;
         item.in_flight = exec_id.len > 0;
@@ -2354,7 +2234,7 @@ pub const Registry = struct {
         // Compute bounded 1 KiB preview outside the lock and best-effort so OOM
         // or multi-MiB output never delays or aborts run completion.
         var preview: ?[]u8 = composeLatestOutputBestEffort(self.alloc, id, output);
-        defer if (preview) |bytes| self.alloc.free(bytes);
+        defer if (preview) |bytes| mem_utils.free(self.alloc, bytes);
 
         const io = io_mod.getIo();
         self.mutex.lockUncancelable(io);
@@ -2366,9 +2246,8 @@ pub const Registry = struct {
 
         // Clear active execution slot and mark settled now that the run finished.
         if (item.exec_id.len > 0) {
-            const empty_id = try self.alloc.dupe(u8, "");
-            self.alloc.free(item.exec_id);
-            item.exec_id = empty_id;
+            mem_utils.free(self.alloc, item.exec_id);
+            item.exec_id = &.{};
             self.menu_revision +%= 1;
         }
         item.in_flight = false;
@@ -2378,7 +2257,7 @@ pub const Registry = struct {
         item.last_check_ms = now_ms;
         item.last_timed_out = timed_out;
         item.last_exit_code = if (timed_out) null else exit_code;
-        if (item.latest_output) |old| self.alloc.free(old);
+        if (item.latest_output) |old| mem_utils.free(self.alloc, old);
         item.latest_output = preview;
         preview = null;
         self.menu_revision +%= 1;
@@ -2389,17 +2268,17 @@ pub const Registry = struct {
             defer composed.deinit(alloc);
             const timeout_ms = runTimeoutMs();
             const raw_body = try event_mod.timeoutBody(alloc, composed.text, timeout_ms);
-            errdefer alloc.free(raw_body);
+            errdefer mem_utils.free(alloc, raw_body);
             if (item.events_emitted + 1 >= max_events) {
-                defer alloc.free(raw_body);
+                defer mem_utils.free(alloc, raw_body);
                 const body = try appendEnding(alloc, raw_body, .event_limit);
-                errdefer alloc.free(body);
-                const label = try alloc.dupe(u8, item.label);
-                errdefer alloc.free(label);
+                errdefer mem_utils.free(alloc, body);
+                const label = try dupeText(alloc, item.label);
+                errdefer mem_utils.free(alloc, label);
                 self.queueNoticeBestEffortLocked(item.id, item.label, .{ .unexpected_stop = .event_limit }, noticeFingerprint(.unexpected_stop, 1));
                 const removed = self.items.orderedRemove(index);
                 self.recordEndedLocked(&removed, .event_limit, null, now_ms);
-                freeItem(self.alloc, removed);
+                freeItem(self.alloc, &removed);
                 self.version += 1;
                 return .{ .post_final = .{
                     .label = label,
@@ -2411,11 +2290,11 @@ pub const Registry = struct {
             }
             self.maybeQueueTimeoutNoticeLocked(item, timeout_ms);
             if (!queue_slot_available) {
-                alloc.free(raw_body);
+                mem_utils.free(alloc, raw_body);
                 return .{ .skipped = .queue_full };
             }
-            const label = try alloc.dupe(u8, item.label);
-            errdefer alloc.free(label);
+            const label = try dupeText(alloc, item.label);
+            errdefer mem_utils.free(alloc, label);
             item.events_emitted += 1;
             item.last_event_ms = now_ms;
             self.maybeWarnLowEventsLocked(item);
@@ -2429,16 +2308,16 @@ pub const Registry = struct {
         // 2. `until` checked on every completed non-timeout run, including run 1.
         if (item.until_regex) |*re| {
             if (try self.scanUntilLocked(alloc, item, re, output, true)) |matched_line| {
-                defer alloc.free(matched_line);
+                defer mem_utils.free(alloc, matched_line);
                 const composed = try event_mod.compose(alloc, matched_line);
                 defer composed.deinit(alloc);
                 const body = try appendEnding(alloc, composed.text, .until);
-                errdefer alloc.free(body);
-                const label = try alloc.dupe(u8, item.label);
-                errdefer alloc.free(label);
+                errdefer mem_utils.free(alloc, body);
+                const label = try dupeText(alloc, item.label);
+                errdefer mem_utils.free(alloc, label);
                 const removed = self.items.orderedRemove(index);
                 self.recordEndedLocked(&removed, .until_matched, null, now_ms);
-                freeItem(self.alloc, removed);
+                freeItem(self.alloc, &removed);
                 self.version += 1;
                 return .{ .post_final = .{
                     .label = label,
@@ -2467,17 +2346,17 @@ pub const Registry = struct {
                 return .{ .skipped = .baseline_ok };
             }
             const raw_body = try event_mod.scheduledRunBody(alloc, composed.text, exit_code);
-            errdefer alloc.free(raw_body);
+            errdefer mem_utils.free(alloc, raw_body);
             if (item.events_emitted + 1 >= max_events) {
-                defer alloc.free(raw_body);
+                defer mem_utils.free(alloc, raw_body);
                 const body = try appendEnding(alloc, raw_body, .event_limit);
-                errdefer alloc.free(body);
-                const label = try alloc.dupe(u8, item.label);
-                errdefer alloc.free(label);
+                errdefer mem_utils.free(alloc, body);
+                const label = try dupeText(alloc, item.label);
+                errdefer mem_utils.free(alloc, label);
                 self.queueNoticeBestEffortLocked(item.id, item.label, .{ .unexpected_stop = .event_limit }, noticeFingerprint(.unexpected_stop, 1));
                 const removed = self.items.orderedRemove(index);
                 self.recordEndedLocked(&removed, .event_limit, null, now_ms);
-                freeItem(self.alloc, removed);
+                freeItem(self.alloc, &removed);
                 self.version += 1;
                 return .{ .post_final = .{
                     .label = label,
@@ -2489,11 +2368,11 @@ pub const Registry = struct {
             }
             self.maybeQueueFailureNoticeLocked(item, exit_code);
             if (!queue_slot_available) {
-                alloc.free(raw_body);
+                mem_utils.free(alloc, raw_body);
                 return .{ .skipped = .queue_full };
             }
-            const label = try alloc.dupe(u8, item.label);
-            errdefer alloc.free(label);
+            const label = try dupeText(alloc, item.label);
+            errdefer mem_utils.free(alloc, label);
             item.first_run_done = true;
             item.baseline = fp;
             item.events_emitted += 1;
@@ -2516,17 +2395,17 @@ pub const Registry = struct {
         }
 
         const raw_body = try event_mod.scheduledRunBody(alloc, composed.text, exit_code);
-        errdefer alloc.free(raw_body);
+        errdefer mem_utils.free(alloc, raw_body);
         if (item.events_emitted + 1 >= max_events) {
-            defer alloc.free(raw_body);
+            defer mem_utils.free(alloc, raw_body);
             const body = try appendEnding(alloc, raw_body, .event_limit);
-            errdefer alloc.free(body);
-            const label = try alloc.dupe(u8, item.label);
-            errdefer alloc.free(label);
+            errdefer mem_utils.free(alloc, body);
+            const label = try dupeText(alloc, item.label);
+            errdefer mem_utils.free(alloc, label);
             self.queueNoticeBestEffortLocked(item.id, item.label, .{ .unexpected_stop = .event_limit }, noticeFingerprint(.unexpected_stop, 1));
             const removed = self.items.orderedRemove(index);
             self.recordEndedLocked(&removed, .event_limit, null, now_ms);
-            freeItem(self.alloc, removed);
+            freeItem(self.alloc, &removed);
             self.version += 1;
             return .{ .post_final = .{
                 .label = label,
@@ -2538,11 +2417,11 @@ pub const Registry = struct {
         }
         if (exit_code != 0) self.maybeQueueFailureNoticeLocked(item, exit_code);
         if (!queue_slot_available) {
-            alloc.free(raw_body);
+            mem_utils.free(alloc, raw_body);
             return .{ .skipped = .queue_full };
         }
-        const label = try alloc.dupe(u8, item.label);
-        errdefer alloc.free(label);
+        const label = try dupeText(alloc, item.label);
+        errdefer mem_utils.free(alloc, label);
         item.baseline = fp;
         item.events_emitted += 1;
         item.last_event_ms = now_ms;
@@ -2589,13 +2468,13 @@ pub const Registry = struct {
 
         if (item.events_emitted + 1 >= max_events) {
             const body = try appendEnding(alloc, safe.bytes, .event_limit);
-            errdefer alloc.free(body);
-            const label = try alloc.dupe(u8, item.label);
-            errdefer alloc.free(label);
+            errdefer mem_utils.free(alloc, body);
+            const label = try dupeText(alloc, item.label);
+            errdefer mem_utils.free(alloc, label);
             self.queueNoticeBestEffortLocked(item.id, item.label, .{ .unexpected_stop = .event_limit }, noticeFingerprint(.unexpected_stop, 1));
             const removed = self.items.orderedRemove(index);
             self.recordEndedLocked(&removed, .event_limit, null, now_ms);
-            freeItem(self.alloc, removed);
+            freeItem(self.alloc, &removed);
             self.version += 1;
             return .{ .post_final = .{
                 .label = label,
@@ -2607,10 +2486,10 @@ pub const Registry = struct {
         }
         if (!queue_slot_available) return .{ .skipped = .queue_full };
 
-        const label = try alloc.dupe(u8, item.label);
-        errdefer alloc.free(label);
-        const body = try alloc.dupe(u8, safe.bytes);
-        errdefer alloc.free(body);
+        const label = try dupeText(alloc, item.label);
+        errdefer mem_utils.free(alloc, label);
+        const body = try dupeText(alloc, safe.bytes);
+        errdefer mem_utils.free(alloc, body);
         item.events_emitted += 1;
         self.menu_revision +%= 1;
         item.last_event_ms = now_ms;
@@ -2634,12 +2513,12 @@ pub const Registry = struct {
         const index = self.indexOfLocked(id) orelse return .gone;
         const item = &self.items.items[index];
         const body = try event_mod.endedText(alloc, .{ .policy_denied = reason });
-        errdefer alloc.free(body);
-        const label = try alloc.dupe(u8, item.label);
-        errdefer alloc.free(label);
-        const stop_exec_id: ?[]u8 = if (item.exec_id.len > 0) try alloc.dupe(u8, item.exec_id) else null;
-        errdefer if (stop_exec_id) |exec_id| alloc.free(exec_id);
-        if (self.alloc.dupe(u8, reason)) |owned_reason| {
+        errdefer mem_utils.free(alloc, body);
+        const label = try dupeText(alloc, item.label);
+        errdefer mem_utils.free(alloc, label);
+        const stop_exec_id: ?[]u8 = if (item.exec_id.len > 0) try dupeText(alloc, item.exec_id) else null;
+        errdefer if (stop_exec_id) |exec_id| mem_utils.free(alloc, exec_id);
+        if (dupeText(self.alloc, reason)) |owned_reason| {
             self.queueNoticeBestEffortLocked(
                 item.id,
                 item.label,
@@ -2647,11 +2526,11 @@ pub const Registry = struct {
                 noticeFingerprint(.unexpected_stop, event_mod.textHash(reason)),
             );
         } else |err| {
-            debug_trace.logf("monitor", "event=notice_dropped id={f} reason={s}", .{ traceId(item.id), @errorName(err) });
+            debug_trace.logf("monitor", "event=notice_dropped id={s} reason={s}", .{ traceId(item.id), @errorName(err) });
         }
         const removed = self.items.orderedRemove(index);
         self.recordEndedLocked(&removed, .policy_denied, reason, io_mod.milliTimestamp());
-        freeItem(self.alloc, removed);
+        freeItem(self.alloc, &removed);
         self.version += 1;
         return .{ .post_final = .{
             .label = label,
@@ -2693,7 +2572,7 @@ pub const Registry = struct {
         if (self.queueNoticeLocked(item.id, item.label, .{ .timed_out = timeout_ms }, fp)) |_| {
             item.last_notice_fingerprint = fp;
         } else |err| {
-            debug_trace.logf("monitor", "event=notice_dropped id={f} reason={s}", .{ traceId(item.id), @errorName(err) });
+            debug_trace.logf("monitor", "event=notice_dropped id={s} reason={s}", .{ traceId(item.id), @errorName(err) });
         }
     }
 
@@ -2703,7 +2582,7 @@ pub const Registry = struct {
         if (self.queueNoticeLocked(item.id, item.label, .{ .failed = exit_code }, fp)) |_| {
             item.last_notice_fingerprint = fp;
         } else |err| {
-            debug_trace.logf("monitor", "event=notice_dropped id={f} reason={s}", .{ traceId(item.id), @errorName(err) });
+            debug_trace.logf("monitor", "event=notice_dropped id={s} reason={s}", .{ traceId(item.id), @errorName(err) });
         }
     }
 
@@ -2714,13 +2593,13 @@ pub const Registry = struct {
         if (self.queueNoticeLocked(item.id, item.label, .{ .low_events = remaining }, noticeFingerprint(.low_events, remaining))) |_| {
             item.low_events_warned = true;
         } else |err| {
-            debug_trace.logf("monitor", "event=notice_dropped id={f} reason={s}", .{ traceId(item.id), @errorName(err) });
+            debug_trace.logf("monitor", "event=notice_dropped id={s} reason={s}", .{ traceId(item.id), @errorName(err) });
         }
     }
 
     fn queueNoticeBestEffortLocked(self: *Registry, mon_id: []const u8, label: []const u8, kind: NoticeKind, fingerprint: u64) void {
         self.queueNoticeLocked(mon_id, label, kind, fingerprint) catch |err| {
-            debug_trace.logf("monitor", "event=notice_dropped id={f} reason={s}", .{ traceId(mon_id), @errorName(err) });
+            debug_trace.logf("monitor", "event=notice_dropped id={s} reason={s}", .{ traceId(mon_id), @errorName(err) });
         };
     }
 
@@ -2735,118 +2614,46 @@ pub const Registry = struct {
         errdefer kind.deinit(self.alloc);
         const new_prio = @backingInt(kind.priority());
 
-        // 1. Terminal stop supersedes all pending lower-priority notices for this monitor.
-        if (kind == .unexpected_stop) {
-            var idx: usize = 0;
-            while (idx < self.pending_notices.items.len) {
-                const existing = &self.pending_notices.items[idx];
-                if (!std.mem.eql(u8, existing.monitor_id, mon_id)) {
-                    idx += 1;
-                    continue;
-                }
-                if (existing.kind == .unexpected_stop and existing.fingerprint == fingerprint) {
-                    kind.deinit(self.alloc);
-                    return;
-                }
-                const removed = self.pending_notices.orderedRemove(idx);
-                removed.deinit(self.alloc);
-            }
-            if (self.pending_notices.items.len >= max_pending_notices) {
-                debug_trace.logf("monitor", "event=notice_dropped id={f} reason=queue_full", .{traceId(mon_id)});
-                kind.deinit(self.alloc);
-                return;
-            }
-            const owned_id = try self.alloc.dupe(u8, mon_id);
-            errdefer self.alloc.free(owned_id);
-            const owned_label = try self.alloc.dupe(u8, label);
-            errdefer self.alloc.free(owned_label);
-            try self.pending_notices.append(self.alloc, .{
-                .monitor_id = owned_id,
-                .label = owned_label,
-                .kind = kind,
-                .fingerprint = fingerprint,
-            });
-            return;
-        }
-
-        // 2. Budget warning (`low_events`): keep alongside retrying health warnings,
-        //    ordered after them; drop only if monitor already stopped or already queued.
-        if (kind == .low_events) {
-            for (self.pending_notices.items) |existing| {
-                if (!std.mem.eql(u8, existing.monitor_id, mon_id)) continue;
-                if (existing.kind == .unexpected_stop or existing.kind == .low_events) {
-                    kind.deinit(self.alloc);
-                    return;
-                }
-            }
-            if (self.pending_notices.items.len >= max_pending_notices) {
-                debug_trace.logf("monitor", "event=notice_dropped id={f} reason=queue_full", .{traceId(mon_id)});
-                kind.deinit(self.alloc);
-                return;
-            }
-            const owned_id = try self.alloc.dupe(u8, mon_id);
-            errdefer self.alloc.free(owned_id);
-            const owned_label = try self.alloc.dupe(u8, label);
-            errdefer self.alloc.free(owned_label);
-            try self.pending_notices.append(self.alloc, .{
-                .monitor_id = owned_id,
-                .label = owned_label,
-                .kind = kind,
-                .fingerprint = fingerprint,
-            });
-            return;
-        }
-
-        // 3. Health warning (`timed_out` or `failed`): rank against existing health/stop
-        //    notices for this monitor, and insert before any pending `low_events`.
-        var low_events_idx: ?usize = null;
-        for (self.pending_notices.items, 0..) |*existing, idx| {
-            if (!std.mem.eql(u8, existing.monitor_id, mon_id)) continue;
-            if (existing.kind == .low_events) {
-                if (low_events_idx == null) low_events_idx = idx;
+        var replace: ?usize = null;
+        var before_budget: ?usize = null;
+        var i: usize = 0;
+        while (i < self.pending_notices.items.len) {
+            const existing = self.pending_notices.items[i];
+            if (!std.mem.eql(u8, existing.monitor_id, mon_id)) {
+                i += 1;
                 continue;
             }
-            const cur_prio = @backingInt(existing.kind.priority());
-            if (new_prio < cur_prio) {
-                kind.deinit(self.alloc);
-                return;
+            if (kind == .unexpected_stop) {
+                if (existing.kind == .unexpected_stop and existing.fingerprint == fingerprint) return kind.deinit(self.alloc);
+                self.pending_notices.orderedRemove(i).deinit(self.alloc);
+                continue;
             }
-            if (new_prio == cur_prio and existing.fingerprint == fingerprint) {
-                kind.deinit(self.alloc);
-                return;
+            if (kind == .low_events) {
+                if (existing.kind == .unexpected_stop or existing.kind == .low_events) return kind.deinit(self.alloc);
+            } else if (existing.kind == .low_events) {
+                before_budget = i;
+            } else {
+                const priority = @backingInt(existing.kind.priority());
+                if (new_prio < priority or (new_prio == priority and existing.fingerprint == fingerprint)) return kind.deinit(self.alloc);
+                replace = i;
+                break;
             }
-            const owned_id = try self.alloc.dupe(u8, mon_id);
-            errdefer self.alloc.free(owned_id);
-            const owned_label = try self.alloc.dupe(u8, label);
-            errdefer self.alloc.free(owned_label);
-            existing.deinit(self.alloc);
-            existing.* = .{
-                .monitor_id = owned_id,
-                .label = owned_label,
-                .kind = kind,
-                .fingerprint = fingerprint,
-            };
-            return;
+            i += 1;
         }
-        if (self.pending_notices.items.len >= max_pending_notices) {
-            debug_trace.logf("monitor", "event=notice_dropped id={f} reason=queue_full", .{traceId(mon_id)});
-            kind.deinit(self.alloc);
-            return;
+        if (replace == null and self.pending_notices.items.len >= max_pending_notices) {
+            debug_trace.logf("monitor", "event=notice_dropped id={s} reason=queue_full", .{traceId(mon_id)});
+            return kind.deinit(self.alloc);
         }
-        const owned_id = try self.alloc.dupe(u8, mon_id);
-        errdefer self.alloc.free(owned_id);
-        const owned_label = try self.alloc.dupe(u8, label);
-        errdefer self.alloc.free(owned_label);
-        const entry: Notice = .{
-            .monitor_id = owned_id,
-            .label = owned_label,
-            .kind = kind,
-            .fingerprint = fingerprint,
-        };
-        if (low_events_idx) |insert_at| {
-            try self.pending_notices.insert(self.alloc, insert_at, entry);
+        const owned_id = try dupeText(self.alloc, mon_id);
+        errdefer mem_utils.free(self.alloc, owned_id);
+        const owned_label = try dupeText(self.alloc, label);
+        errdefer mem_utils.free(self.alloc, owned_label);
+        const entry: Notice = .{ .monitor_id = owned_id, .label = owned_label, .kind = kind, .fingerprint = fingerprint };
+        if (replace) |index| {
+            self.pending_notices.items[index].deinit(self.alloc);
+            self.pending_notices.items[index] = entry;
         } else {
-            try self.pending_notices.append(self.alloc, entry);
+            try self.pending_notices.insert(self.alloc, before_budget orelse self.pending_notices.items.len, entry);
         }
     }
 
@@ -2871,13 +2678,13 @@ pub const Registry = struct {
             }
             if (item.partial_line.items.len == 0 and !item.partial_overflow) {
                 const line = std.mem.trimEnd(u8, chunk, "\r");
-                if (re.matches(line)) return try alloc.dupe(u8, line);
+                if (re.matches(line)) return try dupeText(alloc, line);
             } else {
                 try appendPartial(item, self.alloc, chunk);
                 const line = std.mem.trimEnd(u8, item.partial_line.items, "\r");
                 const matched = re.matches(line);
                 if (matched) {
-                    const owned = try alloc.dupe(u8, line);
+                    const owned = try dupeText(alloc, line);
                     item.partial_line.clearRetainingCapacity();
                     item.partial_overflow = false;
                     return owned;
@@ -2891,7 +2698,7 @@ pub const Registry = struct {
             const line = std.mem.trimEnd(u8, item.partial_line.items, "\r");
             const matched = re.matches(line);
             if (matched) {
-                const owned = try alloc.dupe(u8, line);
+                const owned = try dupeText(alloc, line);
                 item.partial_line.clearRetainingCapacity();
                 item.partial_overflow = false;
                 return owned;
@@ -2976,20 +2783,24 @@ pub const Registry = struct {
     /// Copies active backing executions (`exec_id.len > 0`) for clean shutdown
     /// to stop synchronously and drain final output before flushing the record.
     pub fn snapshotActiveExecsForClose(self: *Registry, alloc: Allocator) Allocator.Error![]ActiveExec {
+        return self.snapshotExecs(alloc, .all);
+    }
+
+    noinline fn snapshotExecs(self: *Registry, alloc: Allocator, which: enum { all, stopping }) Allocator.Error![]ActiveExec {
         const io = io_mod.getIo();
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
-        var out: std.ArrayList(ActiveExec) = .empty;
+        var out: collections.List(ActiveExec) = .empty;
         errdefer {
             for (out.items) |entry| entry.deinit(alloc);
             out.deinit(alloc);
         }
         for (self.items.items) |item| {
-            if (item.exec_id.len == 0) continue;
-            const id = try alloc.dupe(u8, item.id);
-            errdefer alloc.free(id);
-            const exec_id = try alloc.dupe(u8, item.exec_id);
-            errdefer alloc.free(exec_id);
+            if (item.exec_id.len == 0 or (which == .stopping and !item.stopping)) continue;
+            const id = try dupeText(alloc, item.id);
+            errdefer mem_utils.free(alloc, id);
+            const exec_id = try dupeText(alloc, item.exec_id);
+            errdefer mem_utils.free(alloc, exec_id);
             try out.append(alloc, .{ .id = id, .kind = item.kind, .exec_id = exec_id });
         }
         return out.toOwnedSlice(alloc);
@@ -3004,12 +2815,8 @@ pub const Registry = struct {
         const index = self.indexOfLocked(id) orelse return;
         const item = &self.items.items[index];
         if (item.kind != .stream) return;
-        if (item.exec_id.len > 0) {
-            if (self.alloc.dupe(u8, "")) |empty| {
-                self.alloc.free(item.exec_id);
-                item.exec_id = empty;
-            } else |_| {}
-        }
+        mem_utils.free(self.alloc, item.exec_id);
+        item.exec_id = &.{};
         item.in_flight = false;
         self.version += 1;
     }
@@ -3022,12 +2829,8 @@ pub const Registry = struct {
         defer self.mutex.unlock(io);
         const index = self.indexOfLocked(id) orelse return;
         const item = &self.items.items[index];
-        if (item.exec_id.len > 0) {
-            if (self.alloc.dupe(u8, "")) |empty| {
-                self.alloc.free(item.exec_id);
-                item.exec_id = empty;
-            } else |_| {}
-        }
+        mem_utils.free(self.alloc, item.exec_id);
+        item.exec_id = &.{};
         item.in_flight = true;
         self.version += 1;
     }
@@ -3125,82 +2928,16 @@ pub const Registry = struct {
     }
 
     fn snapshotEntriesLocked(self: *Registry, alloc: Allocator) Allocator.Error!Change {
-        var out: std.ArrayList(saved.Entry) = .empty;
-        errdefer {
-            freeEntries(alloc, out.items);
-            out.deinit(alloc);
+        var storage = std.heap.ArenaAllocator.init(alloc);
+        errdefer mem_utils.deinit_arena(storage);
+        const arena = storage.allocator();
+        const entries = try arena.alloc(saved.Entry, self.items.items.len);
+        for (self.items.items, entries) |*item, *entry| {
+            entry.* = try snapshotEntry(arena, item);
         }
-        for (self.items.items) |item| {
-            const id = try alloc.dupe(u8, item.id);
-            errdefer alloc.free(id);
-            const label = try alloc.dupe(u8, item.label);
-            errdefer alloc.free(label);
-            const command = try alloc.dupe(u8, item.command);
-            errdefer alloc.free(command);
-            const until: ?[]u8 = if (item.until_pattern) |pattern| try alloc.dupe(u8, pattern) else null;
-            errdefer if (until) |pattern| alloc.free(pattern);
-            const every: ?[]u8 = if (item.every_text) |value| try alloc.dupe(u8, value) else null;
-            errdefer if (every) |value| alloc.free(value);
-            const prompt: ?[]u8 = if (item.prompt) |value| try alloc.dupe(u8, value) else null;
-            errdefer if (prompt) |value| alloc.free(value);
-            const workspace_root: ?[]u8 = if (item.workspace_root) |value| try alloc.dupe(u8, value) else null;
-            errdefer if (workspace_root) |value| alloc.free(value);
-            const placement_profile: ?[]u8 = if (item.placement_profile) |value| try alloc.dupe(u8, value) else null;
-            errdefer if (placement_profile) |value| alloc.free(value);
-            const start_args_json: ?[]u8 = if (item.start_args_json) |value| try alloc.dupe(u8, value) else null;
-            errdefer if (start_args_json) |value| alloc.free(value);
-            const pause_reason: ?[]u8 = if (item.pause_reason) |value| try alloc.dupe(u8, value) else null;
-            errdefer if (pause_reason) |value| alloc.free(value);
-            const preview = if (item.latest_output) |text| try alloc.dupe(u8, text) else null;
-            errdefer if (preview) |text| alloc.free(text);
-            const baseline: ?saved.Baseline = if (item.baseline) |b|
-                .{ .output_hash = b.output_hash, .exit_code = b.exit_code }
-            else
-                null;
-            try out.append(alloc, .{
-                .id = id,
-                .kind = item.kind,
-                .details = .{
-                    .last_check_ms = item.last_check_ms,
-                    .last_event_ms = item.last_event_ms,
-                    .last_exit_code = item.last_exit_code,
-                    .last_timed_out = item.last_timed_out,
-                    .latest_output = preview,
-                    .has_log_file = item.has_log_file,
-                    .low_events_warned = item.low_events_warned,
-                    .last_notice_fingerprint = item.last_notice_fingerprint,
-                },
-                .label = label,
-                .command = command,
-                .until = until,
-                .every = every,
-                .prompt = prompt,
-                .started_at_ms = item.started_at_ms,
-                .next_run_ms = item.next_run_ms,
-                .events_emitted = item.events_emitted,
-                .first_run_done = item.first_run_done,
-                .baseline = baseline,
-                .last_hash = item.last_hash,
-                .workspace_root = workspace_root,
-                .placement = if (item.placement) |p| toSavedPlacement(p) else null,
-                .placement_profile = placement_profile,
-                .start_args_json = start_args_json,
-                .paused = item.paused or item.stopping,
-                .pause_reason = pause_reason,
-                .in_flight = item.in_flight,
-            });
-        }
-        const recent = try alloc.alloc(EndedItem, self.history.items.len);
-        var copied: usize = 0;
-        errdefer {
-            for (recent[0..copied]) |entry| freeEndedItem(alloc, entry);
-            alloc.free(recent);
-        }
-        for (self.history.items, recent) |entry, *copy| {
-            copy.* = try cloneEndedItem(alloc, entry);
-            copied += 1;
-        }
-        return .{ .next_id = self.next_id, .entries = try out.toOwnedSlice(alloc), .recent = recent };
+        const recent = try arena.alloc(EndedItem, self.history.items.len);
+        for (self.history.items, recent) |entry, *copy| copy.* = try cloneEndedItem(arena, entry);
+        return .{ .storage = storage.state, .next_id = self.next_id, .entries = entries, .recent = recent };
     }
 
     /// Whether the record is out of date, read without copying anything.
@@ -3225,47 +2962,21 @@ pub const Registry = struct {
         return true;
     }
 
-    /// Snapshots metadata of all active (non-paused) streaming monitors so the
-    /// app runtime can re-run exact noninteractive readmission without holding
-    /// `self.mutex`. Caller frees each element with `deinit` and the slice with `alloc`.
-    pub fn snapshotActiveStreamsForUpgrade(self: *Registry, alloc: Allocator) Allocator.Error![]ActiveStreamMeta {
+    pub const ActiveStream = struct { entry: saved.Entry, attached: bool };
+
+    /// The caller owns the arena and checks authority outside the lock.
+    pub fn snapshotActiveStreamsForUpgrade(self: *Registry, storage: *std.heap.ArenaAllocator) Allocator.Error![]const ActiveStream {
+        const arena = storage.allocator();
         const io = io_mod.getIo();
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
-        var out: std.ArrayList(ActiveStreamMeta) = .empty;
-        errdefer {
-            for (out.items) |entry| entry.deinit(alloc);
-            out.deinit(alloc);
-        }
-        for (self.items.items) |item| {
+        var streams: collections.List(ActiveStream) = .empty;
+        for (self.items.items) |*item| {
             if (item.paused or item.kind != .stream) continue;
-            const id = try alloc.dupe(u8, item.id);
-            errdefer alloc.free(id);
-            const exec_id = try alloc.dupe(u8, item.exec_id);
-            errdefer alloc.free(exec_id);
-            const label = try alloc.dupe(u8, item.label);
-            errdefer alloc.free(label);
-            const command = try alloc.dupe(u8, item.command);
-            errdefer alloc.free(command);
-            const until: ?[]u8 = if (item.until_pattern) |v| try alloc.dupe(u8, v) else null;
-            errdefer if (until) |v| alloc.free(v);
-            const workspace_root: ?[]u8 = if (item.workspace_root) |v| try alloc.dupe(u8, v) else null;
-            errdefer if (workspace_root) |v| alloc.free(v);
-            const placement_profile: ?[]u8 = if (item.placement_profile) |v| try alloc.dupe(u8, v) else null;
-            errdefer if (placement_profile) |v| alloc.free(v);
-            try out.append(alloc, .{
-                .id = id,
-                .exec_id = exec_id,
-                .label = label,
-                .command = command,
-                .until = until,
-                .workspace_root = workspace_root,
-                .placement = item.placement,
-                .placement_profile = placement_profile,
-                .events_emitted = item.events_emitted,
-            });
+            const entry = try snapshotDefinition(arena, item);
+            try streams.append(arena, .{ .entry = entry, .attached = item.exec_id.len != 0 });
         }
-        return out.toOwnedSlice(alloc);
+        return streams.items;
     }
 
     /// Typed snapshot of active (non-paused) streaming monitors eligible to
@@ -3351,30 +3062,23 @@ pub const Registry = struct {
             }
         }
 
-        const owned_sid = try alloc.dupe(u8, sid);
-        errdefer alloc.free(owned_sid);
-        var out: std.ArrayList(UpgradeCandidate) = .empty;
+        const owned_sid = try dupeText(alloc, sid);
+        errdefer mem_utils.free(alloc, owned_sid);
+        const out = try alloc.alloc(UpgradeCandidate, stream_count);
+        var copied: usize = 0;
         errdefer {
-            for (out.items) |candidate| candidate.deinit(alloc);
-            out.deinit(alloc);
+            for (out[0..copied]) |candidate| candidate.deinit(alloc);
+            mem_utils.free(alloc, out);
         }
         for (self.items.items) |item| {
             if (item.paused or item.kind != .stream) continue;
-            const monitor_id = try alloc.dupe(u8, item.id);
-            errdefer alloc.free(monitor_id);
-            const exec_id = try alloc.dupe(u8, item.exec_id);
-            errdefer alloc.free(exec_id);
-            try out.append(alloc, .{
-                .monitor_id = monitor_id,
-                .exec_id = exec_id,
-            });
+            const monitor_id = try dupeText(alloc, item.id);
+            errdefer mem_utils.free(alloc, monitor_id);
+            const exec_id = try dupeText(alloc, item.exec_id);
+            out[copied] = .{ .monitor_id = monitor_id, .exec_id = exec_id };
+            copied += 1;
         }
-        return .{
-            .session_id = owned_sid,
-            .saved_version = self.saved_version,
-            .block_reason = null,
-            .candidates = try out.toOwnedSlice(alloc),
-        };
+        return .{ .session_id = owned_sid, .saved_version = self.saved_version, .candidates = out };
     }
 
     /// Whether periodic background saving still has retry budget for the
@@ -3432,7 +3136,7 @@ pub const Registry = struct {
         const io = io_mod.getIo();
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
-        if (self.restart_note) |old| self.alloc.free(old);
+        if (self.restart_note) |old| mem_utils.free(self.alloc, old);
         self.restart_note = text;
     }
 
@@ -3478,9 +3182,9 @@ pub const Registry = struct {
     pub const Followed = struct { departed: ?Departed = null, opened: bool = false };
 
     pub fn freeDeparted(self: *Registry, departed: Departed) void {
-        if (departed.session) |session| self.alloc.free(session);
-        for (departed.exec_ids) |id| self.alloc.free(id);
-        self.alloc.free(departed.exec_ids);
+        if (departed.session) |session| mem_utils.free(self.alloc, session);
+        for (departed.exec_ids) |id| mem_utils.free(self.alloc, id);
+        mem_utils.free(self.alloc, departed.exec_ids);
     }
 
     /// Records `id` as the open session. When monitors of another session
@@ -3494,8 +3198,8 @@ pub const Registry = struct {
         defer self.mutex.unlock(io);
         const same_session = if (self.session) |known| (id != null and std.mem.eql(u8, known, id.?)) else id == null;
         if (same_session and self.conversation == conversation) return .{};
-        const replacement: ?[]u8 = if (same_session) null else if (id) |open| try self.alloc.dupe(u8, open) else null;
-        errdefer if (replacement) |value| self.alloc.free(value);
+        const replacement: ?[]u8 = if (same_session) null else if (id) |open| try dupeText(self.alloc, open) else null;
+        errdefer if (replacement) |value| mem_utils.free(self.alloc, value);
         const departed = try self.takeDeparted();
         for (self.history.items) |entry| freeEndedItem(self.alloc, entry);
         self.history.clearRetainingCapacity();
@@ -3520,13 +3224,13 @@ pub const Registry = struct {
         // `saveChange` never overwrites its saved record before resume loads it.
         self.saved_version = self.version;
         if (!same_session) {
-            if (self.session) |old| self.alloc.free(old);
+            if (self.session) |old| mem_utils.free(self.alloc, old);
             self.session = replacement;
         }
         // A restart note not yet posted belongs to the conversation that closed;
         // its on-disk record stays intact for the next time that session opens.
         if (self.restart_note) |note| {
-            self.alloc.free(note);
+            mem_utils.free(self.alloc, note);
             self.restart_note = null;
             debug_trace.logf("monitor", "event=restart_note_dropped reason=session_changed", .{});
         }
@@ -3542,21 +3246,21 @@ pub const Registry = struct {
     /// loop to stop. Null when none is listed.
     fn takeDeparted(self: *Registry) Allocator.Error!?Departed {
         if (self.items.items.len == 0) return null;
-        const old: ?[]u8 = if (self.session) |known| try self.alloc.dupe(u8, known) else null;
-        errdefer if (old) |value| self.alloc.free(value);
-        var exec_list: std.ArrayList([]u8) = .empty;
+        const old: ?[]u8 = if (self.session) |known| try dupeText(self.alloc, known) else null;
+        errdefer if (old) |value| mem_utils.free(self.alloc, value);
+        var exec_list: collections.List([]u8) = .empty;
         errdefer {
-            for (exec_list.items) |copy| self.alloc.free(copy);
+            for (exec_list.items) |copy| mem_utils.free(self.alloc, copy);
             exec_list.deinit(self.alloc);
         }
         for (self.items.items) |item| {
             if (item.exec_id.len == 0) continue;
-            const copy = try self.alloc.dupe(u8, item.exec_id);
-            errdefer self.alloc.free(copy);
+            const copy = try dupeText(self.alloc, item.exec_id);
+            errdefer mem_utils.free(self.alloc, copy);
             try exec_list.append(self.alloc, copy);
         }
         const exec_ids = try exec_list.toOwnedSlice(self.alloc);
-        for (self.items.items) |item| freeItem(self.alloc, item);
+        for (self.items.items) |*item| freeItem(self.alloc, item);
         self.items.clearRetainingCapacity();
         return .{ .session = old, .exec_ids = exec_ids };
     }
@@ -3589,12 +3293,12 @@ pub const Registry = struct {
 
     fn recordEndedLocked(self: *Registry, item: *const Item, reason: StopReason, detail: ?[]const u8, now_ms: i64) void {
         const ended = buildEndedItem(self.alloc, item, reason, detail, now_ms) catch |err| {
-            debug_trace.logf("monitor", "event=history_drop id={f} reason={s}", .{ traceId(item.id), @errorName(err) });
+            debug_trace.logf("monitor", "event=history_drop id={s} reason={s}", .{ traceId(item.id), @errorName(err) });
             return;
         };
         self.history.insert(self.alloc, 0, ended) catch |err| {
             freeEndedItem(self.alloc, ended);
-            debug_trace.logf("monitor", "event=history_drop id={f} reason={s}", .{ traceId(item.id), @errorName(err) });
+            debug_trace.logf("monitor", "event=history_drop id={s} reason={s}", .{ traceId(item.id), @errorName(err) });
             return;
         };
         self.version += 1;
@@ -3622,86 +3326,50 @@ pub const Registry = struct {
         var built: usize = 0;
         errdefer {
             for (out[0..built]) |row| row.deinit(alloc);
-            alloc.free(out);
+            mem_utils.free(alloc, out);
         }
-        for (self.items.items) |item| {
-            const id = try alloc.dupe(u8, item.id);
-            errdefer alloc.free(id);
-            const label = try alloc.dupe(u8, item.label);
-            errdefer alloc.free(label);
-            const raw_body = if (item.kind == .reminder) (item.prompt orelse "") else item.command;
-            const body = try alloc.dupe(u8, raw_body);
-            errdefer alloc.free(body);
-            const every: ?[]u8 = if (item.every_text) |e| try alloc.dupe(u8, e) else null;
-            errdefer if (every) |e| alloc.free(e);
-            const until: ?[]u8 = if (item.until_pattern) |u| try alloc.dupe(u8, u) else null;
-            errdefer if (until) |u| alloc.free(u);
-            const latest_output: ?[]u8 = if (item.latest_output) |text| try alloc.dupe(u8, text) else null;
-            errdefer if (latest_output) |text| alloc.free(text);
-            const log_path = try derivedLogPath(alloc, item.kind, item.has_log_file, item.id, home, session_id);
-            errdefer if (log_path) |p| alloc.free(p);
-            const reason = if (item.paused) item.pause_reason else item.stop_error;
-            const stop_detail: ?[]u8 = if (reason) |e| try alloc.dupe(u8, e) else null;
-            errdefer if (stop_detail) |e| alloc.free(e);
-            out[built] = .{
-                .id = id,
-                .label = label,
+        for (self.items.items) |*item| {
+            out[built] = try snapshotRow(alloc, home, session_id, .{
+                .id = item.id,
+                .label = item.label,
                 .kind = item.kind,
-                .live_state = liveStateOf(item),
-                .body = body,
-                .every = every,
-                .until = until,
+                .live_state = liveStateOf(item.*),
+                .body = if (item.kind == .reminder) item.prompt orelse "" else item.command,
+                .every = item.every_text,
+                .until = item.until_pattern,
                 .events_emitted = item.events_emitted,
                 .started_at_ms = item.started_at_ms,
                 .last_check_ms = item.last_check_ms,
                 .last_exit_code = item.last_exit_code,
                 .last_timed_out = item.last_timed_out,
                 .next_run_ms = item.next_run_ms,
-                .latest_output = latest_output,
-                .log_path = log_path,
-                .has_log_file = log_path != null,
+                .latest_output = item.latest_output,
+                .has_log_file = item.has_log_file,
                 .status = if (item.stopping) .stopping else if (item.paused) .paused else .running,
-                .stop_detail = stop_detail,
-                .run_active = isActive(item) and item.kind == .scheduled_command and item.exec_id.len > 0,
-            };
+                .stop_detail = if (item.paused) item.pause_reason else item.stop_error,
+                .run_active = isActive(item.*) and item.kind == .scheduled_command and item.exec_id.len > 0,
+            });
             built += 1;
         }
         for (self.history.items) |entry| {
-            const id = try alloc.dupe(u8, entry.id);
-            errdefer alloc.free(id);
-            const label = try alloc.dupe(u8, entry.label);
-            errdefer alloc.free(label);
-            const body = try alloc.dupe(u8, entry.body);
-            errdefer alloc.free(body);
-            const every: ?[]u8 = if (entry.every_text) |e| try alloc.dupe(u8, e) else null;
-            errdefer if (every) |e| alloc.free(e);
-            const until: ?[]u8 = if (entry.until_pattern) |u| try alloc.dupe(u8, u) else null;
-            errdefer if (until) |u| alloc.free(u);
-            const latest_output: ?[]u8 = if (entry.latest_output) |text| try alloc.dupe(u8, text) else null;
-            errdefer if (latest_output) |text| alloc.free(text);
-            const stop_detail: ?[]u8 = if (entry.stop_detail) |d| try alloc.dupe(u8, d) else null;
-            errdefer if (stop_detail) |d| alloc.free(d);
-            const log_path = try derivedLogPath(alloc, entry.kind, entry.has_log_file, entry.id, home, session_id);
-            errdefer if (log_path) |p| alloc.free(p);
-            out[built] = .{
-                .id = id,
-                .label = label,
+            out[built] = try snapshotRow(alloc, home, session_id, .{
+                .id = entry.id,
+                .label = entry.label,
                 .kind = entry.kind,
-                .body = body,
-                .every = every,
-                .until = until,
+                .body = entry.body,
+                .every = entry.every_text,
+                .until = entry.until_pattern,
                 .events_emitted = entry.events_emitted,
                 .started_at_ms = entry.started_at_ms,
                 .last_check_ms = entry.last_check_ms,
                 .last_exit_code = entry.last_exit_code,
                 .last_timed_out = entry.last_timed_out,
-                .latest_output = latest_output,
-                .log_path = log_path,
-                .has_log_file = log_path != null,
+                .latest_output = entry.latest_output,
+                .has_log_file = entry.has_log_file,
                 .status = .ended,
                 .stop_reason = entry.stop_reason,
-                .stop_detail = stop_detail,
-            };
+                .stop_detail = entry.stop_detail,
+            });
             built += 1;
         }
         return out;
@@ -3714,7 +3382,7 @@ pub const Registry = struct {
         const io = io_mod.getIo();
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
-        if (self.items.items.len == 0) return alloc.dupe(u8, "No monitors are running.");
+        if (self.items.items.len == 0) return dupeText(alloc, "No monitors are running.");
         var out: std.Io.Writer.Allocating = .init(alloc);
         errdefer out.deinit();
         for (self.items.items) |item| {
@@ -3774,8 +3442,8 @@ fn appendPartial(item: *Item, alloc: Allocator, bytes: []const u8) Allocator.Err
 
 fn appendEnding(alloc: Allocator, composed_text: []const u8, how: event_mod.Ended) Allocator.Error![]u8 {
     const ending = try event_mod.endedText(alloc, how);
-    defer alloc.free(ending);
-    if (composed_text.len == 0) return alloc.dupe(u8, ending);
+    defer mem_utils.free(alloc, ending);
+    if (composed_text.len == 0) return dupeText(alloc, ending);
     return fmt_rt.allocPrint(alloc, "{s}\n{s}", .{ composed_text, ending });
 }
 
@@ -3813,21 +3481,52 @@ pub fn fromSavedPlacement(placement: saved.Placement) command_environment.Placem
     };
 }
 
-/// Frees the strings of entries `takeChange` copied, not the slice.
-pub fn freeEntries(alloc: Allocator, entries: []const saved.Entry) void {
-    for (entries) |entry| {
-        if (entry.id.len > 0) alloc.free(entry.id);
-        alloc.free(entry.label);
-        alloc.free(entry.command);
-        if (entry.until) |pattern| alloc.free(pattern);
-        if (entry.every) |value| alloc.free(value);
-        if (entry.prompt) |value| alloc.free(value);
-        if (entry.workspace_root) |value| alloc.free(value);
-        if (entry.placement_profile) |value| alloc.free(value);
-        if (entry.start_args_json) |value| alloc.free(value);
-        if (entry.pause_reason) |value| alloc.free(value);
-        if (entry.details.latest_output) |text| alloc.free(text);
-    }
+fn snapshotDefinition(arena: Allocator, item: *const Item) Allocator.Error!saved.Entry {
+    return .{
+        .id = try dupeText(arena, item.id),
+        .label = try dupeText(arena, item.label),
+        .kind = item.kind,
+        .command = try dupeText(arena, item.command),
+        .until = try dupeOptional(arena, item.until_pattern),
+        .workspace_root = try dupeOptional(arena, item.workspace_root),
+        .placement = if (item.placement) |p| toSavedPlacement(p) else null,
+        .placement_profile = try dupeOptional(arena, item.placement_profile),
+        .events_emitted = item.events_emitted,
+    };
+}
+
+fn snapshotEntry(arena: Allocator, item: *const Item) Allocator.Error!saved.Entry {
+    var entry = try snapshotDefinition(arena, item);
+    entry.every = try dupeOptional(arena, item.every_text);
+    entry.prompt = try dupeOptional(arena, item.prompt);
+    entry.started_at_ms = item.started_at_ms;
+    entry.next_run_ms = item.next_run_ms;
+    entry.first_run_done = item.first_run_done;
+    entry.baseline = if (item.baseline) |b| .{ .output_hash = b.output_hash, .exit_code = b.exit_code } else null;
+    entry.last_hash = item.last_hash;
+    entry.start_args_json = try dupeOptional(arena, item.start_args_json);
+    entry.paused = item.paused or item.stopping;
+    entry.pause_reason = try dupeOptional(arena, item.pause_reason);
+    entry.in_flight = item.in_flight;
+    entry.details = .{
+        .last_check_ms = item.last_check_ms,
+        .last_event_ms = item.last_event_ms,
+        .last_exit_code = item.last_exit_code,
+        .last_timed_out = item.last_timed_out,
+        .latest_output = try dupeOptional(arena, item.latest_output),
+        .has_log_file = item.has_log_file,
+        .low_events_warned = item.low_events_warned,
+        .last_notice_fingerprint = item.last_notice_fingerprint,
+    };
+    return entry;
+}
+
+fn snapshotRow(alloc: Allocator, home: ?[]const u8, session_id: ?[]const u8, source: menu.Row) Allocator.Error!menu.Row {
+    var row = try cloneRecord(alloc, source);
+    errdefer row.deinit(alloc);
+    row.log_path = try derivedLogPath(alloc, row.kind, row.has_log_file, row.id, home, session_id);
+    row.has_log_file = row.log_path != null;
+    return row;
 }
 
 fn derivedLogPath(
@@ -3885,34 +3584,11 @@ fn buildEndedItem(
 }
 
 fn cloneEndedItem(alloc: Allocator, item: EndedItem) Allocator.Error!EndedItem {
-    var copy = item;
-    copy.id = try alloc.dupe(u8, item.id);
-    errdefer alloc.free(copy.id);
-    copy.label = try alloc.dupe(u8, item.label);
-    errdefer alloc.free(copy.label);
-    copy.body = try alloc.dupe(u8, item.body);
-    errdefer alloc.free(copy.body);
-    copy.start_args_json = if (item.start_args_json) |raw| try alloc.dupe(u8, raw) else null;
-    errdefer if (copy.start_args_json) |raw| alloc.free(raw);
-    copy.every_text = if (item.every_text) |v| try alloc.dupe(u8, v) else null;
-    errdefer if (copy.every_text) |v| alloc.free(v);
-    copy.until_pattern = if (item.until_pattern) |v| try alloc.dupe(u8, v) else null;
-    errdefer if (copy.until_pattern) |v| alloc.free(v);
-    copy.latest_output = if (item.latest_output) |v| try alloc.dupe(u8, v) else null;
-    errdefer if (copy.latest_output) |v| alloc.free(v);
-    copy.stop_detail = if (item.stop_detail) |v| try alloc.dupe(u8, v) else null;
-    return copy;
+    return cloneRecord(alloc, item);
 }
 
 fn freeEndedItem(alloc: Allocator, entry: EndedItem) void {
-    alloc.free(entry.id);
-    alloc.free(entry.label);
-    alloc.free(entry.body);
-    if (entry.start_args_json) |raw| alloc.free(raw);
-    if (entry.every_text) |e| alloc.free(e);
-    if (entry.until_pattern) |u| alloc.free(u);
-    if (entry.latest_output) |text| alloc.free(text);
-    if (entry.stop_detail) |d| alloc.free(d);
+    freeRecordText(alloc, entry);
 }
 
 fn requestForItem(item: *const Item, action: AdmissionAction) AdmissionRequest {
@@ -3979,13 +3655,13 @@ fn updateStreamPreview(alloc: Allocator, item: *Item, delta: []const u8, running
     const start = if (raw.len == latest_output_scan_bytes) utf8StartAtOrAfter(raw, 0) else 0;
     const end = if (running) raw.len - text_utils.incompleteUtf8Tail(raw) else raw.len;
     const preview = try composeLatestOutput(alloc, raw[start..end]);
-    if (item.latest_output) |old| alloc.free(old);
+    if (item.latest_output) |old| mem_utils.free(alloc, old);
     item.latest_output = preview;
 }
 
 fn composeLatestOutputBestEffort(alloc: Allocator, mon_id: []const u8, output: []const u8) ?[]u8 {
     return composeLatestOutput(alloc, output) catch |err| {
-        debug_trace.logf("monitor", "event=latest_output_dropped id={f} reason={s}", .{ traceId(mon_id), @errorName(err) });
+        debug_trace.logf("monitor", "event=latest_output_dropped id={s} reason={s}", .{ traceId(mon_id), @errorName(err) });
         return null;
     };
 }
@@ -4027,78 +3703,89 @@ pub fn composeLatestOutput(alloc: Allocator, output: []const u8) Allocator.Error
     const tail = std.mem.trimEnd(u8, output[scan_start..], "\r\n");
     if (std.mem.trim(u8, tail, " \t\r\n").len == 0) return null;
 
-    // Collect up to `max_latest_output_lines` trailing lines, newest first.
-    var rev_raw: [max_latest_output_lines][]const u8 = undefined;
-    var raw_count: usize = 0;
-    var end: usize = tail.len;
-    while (raw_count < max_latest_output_lines) {
-        const nl = std.mem.findScalarLast(u8, tail[0..end], '\n');
-        const line_start = if (nl) |pos| pos + 1 else 0;
-        rev_raw[raw_count] = std.mem.trimEnd(u8, tail[line_start..end], "\r");
-        raw_count += 1;
-        if (nl) |pos| {
-            end = pos;
-        } else break;
-    }
-
-    // Encode from newest to oldest within `max_latest_output_bytes`, keeping
-    // the newest line/bytes intact even when an earlier line is huge.
-    var rev_kept: [max_latest_output_lines][]u8 = undefined;
-    var kept_count: usize = 0;
-    errdefer {
-        for (rev_kept[0..kept_count]) |slice| alloc.free(slice);
-    }
-
-    var used_bytes: usize = 0;
-    for (rev_raw[0..raw_count]) |raw_line| {
-        const sep: usize = if (kept_count > 0) 1 else 0;
-        if (used_bytes + sep >= max_latest_output_bytes) break;
-        const budget = max_latest_output_bytes - used_bytes - sep;
-        // `raw_line.len <= latest_output_scan_bytes` (4 KiB), so full escape
-        // encoding is bounded (<= 16 KiB) and lets us slice the exact UTF-8 tail.
-        var safe = try text_utils.encodeTerminalSafe(alloc, raw_line, latest_output_scan_bytes * 4);
+    // Fill backwards so the newest complete bytes win. Only the result escapes.
+    var buf: [max_latest_output_bytes]u8 = undefined;
+    var pos = buf.len;
+    var lines = std.mem.splitBackwardsScalar(u8, tail, '\n');
+    for (0..max_latest_output_lines) |_| {
+        const sep: usize = @intFromBool(pos != buf.len);
+        if (pos <= sep) break;
+        const raw = std.mem.trimEnd(u8, lines.next() orelse break, "\r");
+        var safe = try text_utils.encodeTerminalSafe(alloc, raw, latest_output_scan_bytes * 4);
         defer safe.deinit(alloc);
-        const start = safeEncodedTailStart(safe.bytes, budget);
-        const slice = safe.bytes[start..];
-        if (slice.len == 0 and kept_count > 0) break;
-        rev_kept[kept_count] = try alloc.dupe(u8, slice);
-        kept_count += 1;
-        used_bytes += sep + slice.len;
+        const start = safeEncodedTailStart(safe.bytes, pos - sep);
+        const part = safe.bytes[start..];
+        if (part.len == 0 and sep != 0) break;
+        if (sep != 0) {
+            pos -= 1;
+            buf[pos] = '\n';
+        }
+        pos -= part.len;
+        @memcpy(buf[pos..][0..part.len], part);
         if (start > 0) break;
     }
-    defer {
-        for (rev_kept[0..kept_count]) |slice| alloc.free(slice);
-    }
+    if (std.mem.trim(u8, buf[pos..], " \t\r\n").len == 0) return null;
+    return try dupeText(alloc, buf[pos..]);
+}
 
-    if (kept_count == 0) return null;
-    var out = try alloc.alloc(u8, used_bytes);
-    errdefer alloc.free(out);
-    var pos: usize = 0;
-    var i: usize = kept_count;
-    while (i > 0) {
-        i -= 1;
-        if (pos > 0) {
-            out[pos] = '\n';
-            pos += 1;
+// These flat records own every string. Share one copy loop and one failure
+// path instead of emitting a cleanup ladder for each field of each record.
+fn cloneRecord(alloc: Allocator, value: anytype) Allocator.Error!@TypeOf(value) {
+    const fields = @typeInfo(@TypeOf(value)).@"struct";
+    var texts: [fields.field_names.len]?[]const u8 = undefined;
+    comptime var count = 0;
+    inline for (fields.field_names, fields.field_types) |name, T| {
+        if (T == []const u8 or T == ?[]const u8) {
+            texts[count] = @field(value, name);
+            count += 1;
         }
-        const part = rev_kept[i];
-        @memcpy(out[pos .. pos + part.len], part);
-        pos += part.len;
     }
-    if (std.mem.trim(u8, out[0..pos], " \t\r\n").len == 0) {
-        alloc.free(out);
-        return null;
+    try duplicateStrings(alloc, texts[0..count]);
+    var result = value;
+    comptime var i = 0;
+    inline for (fields.field_names, fields.field_types) |name, T| {
+        if (T == []const u8 or T == ?[]const u8) {
+            @field(result, name) = if (T == []const u8) texts[i].? else texts[i];
+            i += 1;
+        }
     }
-    return out;
+    return result;
+}
+
+noinline fn duplicateStrings(alloc: Allocator, texts: []?[]const u8) Allocator.Error!void {
+    for (texts, 0..) |*text, i| {
+        const src = text.* orelse continue;
+        errdefer for (texts[0..i]) |owned| if (owned) |bytes| mem_utils.free(alloc, bytes);
+        text.* = try dupeText(alloc, src);
+    }
+}
+
+pub fn freeRecordText(alloc: Allocator, value: anytype) void {
+    comptime std.debug.assert(@TypeOf(value) == menu.Row or @TypeOf(value) == AdmissionRequest or @TypeOf(value) == EndedItem);
+    const fields = @typeInfo(@TypeOf(value)).@"struct";
+    inline for (fields.field_names, fields.field_types) |name, T| {
+        if (T == []const u8 or T == ?[]const u8) {
+            const text: ?[]const u8 = @field(value, name);
+            if (text) |bytes| mem_utils.free(alloc, bytes);
+        }
+    }
+}
+
+noinline fn dupeText(alloc: Allocator, text: []const u8) Allocator.Error![]u8 {
+    return alloc.dupe(u8, text);
+}
+
+noinline fn dupeOptional(alloc: Allocator, text: ?[]const u8) Allocator.Error!?[]u8 {
+    return try dupeText(alloc, text orelse return null);
+}
+
+noinline fn dupeNonEmpty(alloc: Allocator, text: ?[]const u8) Allocator.Error!?[]u8 {
+    const value = text orelse return null;
+    if (value.len == 0) return null;
+    return try dupeText(alloc, value);
 }
 
 const BuildError = error{ InvalidUntil, UntilTooLong, OutOfMemory };
-
-fn dupeNonEmpty(alloc: Allocator, text: ?[]const u8) Allocator.Error!?[]u8 {
-    const value = text orelse return null;
-    if (value.len == 0) return null;
-    return try alloc.dupe(u8, value);
-}
 
 /// `spec` is a validated definition. Never copy live authority from disk.
 fn buildItem(alloc: Allocator, spec: saved.Entry, exec_id: []const u8, every_ms: i64, config: ?RunConfigInput, restoring: bool) BuildError!Item {
@@ -4127,8 +3814,14 @@ fn buildItem(alloc: Allocator, spec: saved.Entry, exec_id: []const u8, every_ms:
         .low_events_warned = spec.details.low_events_warned,
         .last_notice_fingerprint = spec.details.last_notice_fingerprint,
     };
-    errdefer freeItem(alloc, item);
+    errdefer freeItem(alloc, &item);
+    try initItemFields(alloc, &item, &spec, exec_id, config, restoring);
+    return item;
+}
 
+// Keep one cleanup site for the partially initialized item, not one large
+// value copy at every allocation failure.
+noinline fn initItemFields(alloc: Allocator, item: *Item, spec: *const saved.Entry, exec_id: []const u8, config: ?RunConfigInput, restoring: bool) BuildError!void {
     if (spec.until) |pattern| {
         if (pattern.len > 0) {
             item.until_regex = regex.compile(alloc, pattern) catch |err| switch (err) {
@@ -4136,11 +3829,11 @@ fn buildItem(alloc: Allocator, spec: saved.Entry, exec_id: []const u8, every_ms:
                 error.InvalidPattern => return error.InvalidUntil,
                 error.PatternTooLong => return error.UntilTooLong,
             };
-            item.until_pattern = try alloc.dupe(u8, pattern);
+            item.until_pattern = try dupeText(alloc, pattern);
         }
     }
-    item.id = try alloc.dupe(u8, spec.id);
-    item.exec_id = try alloc.dupe(u8, exec_id);
+    item.id = try dupeText(alloc, spec.id);
+    item.exec_id = try dupeText(alloc, exec_id);
     if (restoring) {
         const raw_label = if (spec.label.len > 0)
             spec.label
@@ -4150,11 +3843,11 @@ fn buildItem(alloc: Allocator, spec: saved.Entry, exec_id: []const u8, every_ms:
             (spec.prompt orelse spec.id);
         var safe_label = try text_utils.encodeTerminalSafeInline(alloc, raw_label, 48);
         defer safe_label.deinit(alloc);
-        item.label = try alloc.dupe(u8, safe_label.bytes);
+        item.label = try dupeText(alloc, safe_label.bytes);
     } else {
-        item.label = try alloc.dupe(u8, spec.label);
+        item.label = try dupeText(alloc, spec.label);
     }
-    item.command = try alloc.dupe(u8, spec.command);
+    item.command = try dupeText(alloc, spec.command);
     item.every_text = try dupeNonEmpty(alloc, spec.every);
     item.prompt = try dupeNonEmpty(alloc, spec.prompt);
     item.start_args_json = try dupeNonEmpty(alloc, spec.start_args_json);
@@ -4168,27 +3861,26 @@ fn buildItem(alloc: Allocator, spec: saved.Entry, exec_id: []const u8, every_ms:
     if (config) |cfg| {
         item.run_config = try StoredRunConfig.cloneFrom(alloc, cfg);
     }
-    item.latest_output = if (spec.details.latest_output) |text| try alloc.dupe(u8, text) else null;
-    return item;
+    item.latest_output = try dupeOptional(alloc, spec.details.latest_output);
 }
 
-fn freeItem(alloc: Allocator, item: Item) void {
-    alloc.free(item.id);
-    alloc.free(item.exec_id);
-    alloc.free(item.label);
-    alloc.free(item.command);
-    if (item.until_pattern) |pattern| alloc.free(pattern);
+fn freeItem(alloc: Allocator, item: *const Item) void {
+    mem_utils.free(alloc, item.id);
+    mem_utils.free(alloc, item.exec_id);
+    mem_utils.free(alloc, item.label);
+    mem_utils.free(alloc, item.command);
+    if (item.until_pattern) |pattern| mem_utils.free(alloc, pattern);
     if (item.until_regex) |re_val| {
         var re = re_val;
         re.deinit(alloc);
     }
-    if (item.every_text) |value| alloc.free(value);
-    if (item.prompt) |value| alloc.free(value);
-    if (item.start_args_json) |value| alloc.free(value);
-    if (item.latest_output) |value| alloc.free(value);
-    if (item.workspace_root) |value| alloc.free(value);
-    if (item.placement_profile) |value| alloc.free(value);
-    if (item.pause_reason) |value| alloc.free(value);
+    if (item.every_text) |value| mem_utils.free(alloc, value);
+    if (item.prompt) |value| mem_utils.free(alloc, value);
+    if (item.start_args_json) |value| mem_utils.free(alloc, value);
+    if (item.latest_output) |value| mem_utils.free(alloc, value);
+    if (item.workspace_root) |value| mem_utils.free(alloc, value);
+    if (item.placement_profile) |value| mem_utils.free(alloc, value);
+    if (item.pause_reason) |value| mem_utils.free(alloc, value);
     if (item.run_config) |cfg_val| {
         var cfg = cfg_val;
         cfg.deinit();
@@ -4199,7 +3891,7 @@ fn freeItem(alloc: Allocator, item: Item) void {
     tail.deinit(alloc);
     var partial = item.partial_line;
     partial.deinit(alloc);
-    if (item.stop_error) |err_text| alloc.free(err_text);
+    if (item.stop_error) |err_text| mem_utils.free(alloc, err_text);
 }
 
 test "the footer is drawn again only when the number of monitors changes" {
@@ -4236,14 +3928,14 @@ test "a monitor's trace id holds no text of its label, command, or prompt" {
 
     var line: std.Io.Writer.Allocating = .init(alloc);
     defer line.deinit();
-    try line.writer.print("event=start id={f} event=start id={f} exec_id={f}", .{ traceId(reminder), traceId(stream), traceId("shell-4") });
+    try line.writer.print("event=start id={s} event=start id={s} exec_id={s}", .{ traceId(reminder), traceId(stream), traceId("shell-4") });
     try std.testing.expectEqualStrings("event=start id=mon-1 event=start id=mon-2 exec_id=shell-4", line.written());
 
     // An id an older fx made from a label, as a saved session may still hold
     // one, or any other text an id field can carry, shows only as mon-?.
     for ([_][]const u8{ "1-415-867-5309-call-back", "secret-token-sk-live", "fx-main-ci", "mon-", "mon-1x", "shell-", "mon-123456789012345678901", "", "mon-1\x1b[31m" }) |id| {
         line.clearRetainingCapacity();
-        try line.writer.print("{f}", .{traceId(id)});
+        try line.writer.print("{s}", .{traceId(id)});
         try std.testing.expectEqualStrings(masked_trace_id, line.written());
     }
 
@@ -5003,6 +4695,58 @@ test "monitor recovery: an invalid until rule cannot leave a resumable monitor" 
     try std.testing.expectEqual(0, registry.totalCount());
 }
 
+test "monitor save snapshot shares storage across fields and outlives the registry" {
+    const alloc = std.testing.allocator;
+    var counted = std.testing.FailingAllocator.init(testing_allocator.no_resize, .{});
+    const snapshot = blk: {
+        var registry: Registry = .{ .alloc = alloc };
+        defer registry.deinit();
+        for (0..4) |_| {
+            const id = try registry.addReminder(alloc, "status", "check the build", "5m", 300_000, 400_000, "{}");
+            defer alloc.free(id);
+        }
+        try std.testing.expect(registry.remove("mon-4"));
+        break :blk (try registry.takeChange(counted.allocator())).?;
+    };
+    defer snapshot.deinit(counted.allocator());
+    try std.testing.expectEqual(3, snapshot.entries.len);
+    try std.testing.expectEqualStrings("check the build", snapshot.entries[2].prompt.?);
+    try std.testing.expectEqualStrings("{}", snapshot.entries[0].start_args_json.?);
+    try std.testing.expectEqualStrings("mon-4", snapshot.recent[0].id);
+    try std.testing.expectEqualStrings("check the build", snapshot.recent[0].body);
+    try std.testing.expect(counted.alloc_index <= snapshot.entries.len + snapshot.recent.len);
+}
+
+test "monitor snapshots release partial copies on allocation failure" {
+    const Sweep = struct {
+        fn run(alloc: Allocator) !void {
+            const owner = std.testing.allocator;
+            var registry: Registry = .{ .alloc = owner };
+            defer registry.deinit();
+            const id = try registry.add(owner, "shell-1", "stream", "echo status", "ready");
+            defer owner.free(id);
+            registry.noteLogWritten(id);
+            const ended = try registry.addReminder(owner, "build", "check it", "5m", 300_000, 400_000, "{}");
+            defer owner.free(ended);
+            try std.testing.expect(registry.removeWithReason(ended, .user_stopped, "stopped"));
+
+            const rows = try registry.snapshotMenuRows(alloc, "/tmp", "session-1");
+            defer {
+                for (rows) |row| row.deinit(alloc);
+                alloc.free(rows);
+            }
+            try std.testing.expectEqual(2, rows.len);
+            try std.testing.expect(rows[0].log_path != null);
+            try std.testing.expectEqualStrings("stopped", rows[1].stop_detail.?);
+            const snapshot = (try registry.takeChange(alloc)).?;
+            defer snapshot.deinit(alloc);
+            try std.testing.expectEqualStrings("ready", snapshot.entries[0].until.?);
+            try std.testing.expectEqualStrings("5m", snapshot.recent[0].every_text.?);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, Sweep.run, .{});
+}
+
 test "restoreEntry leaves no leaks across allocation failure sweep" {
     const entry: saved.Entry = .{
         .id = "mon-9",
@@ -5426,7 +5170,7 @@ test "monitor controls: pause binds stopping state to active exec, blocks overla
     // Stop failure keeps `.stopping` bound to `shell-1` and records the failure outcome.
     registry.finishPauseStop(stream_id, "shell-1", "StopTimedOut");
     try std.testing.expectEqual(@as(usize, 0), registry.pausedCount());
-    const fail_outcomes = try registry.drainPauseOutcomes(alloc);
+    const fail_outcomes = try registry.drainPauseOutcomes();
     defer {
         for (fail_outcomes) |o| o.deinit(alloc);
         alloc.free(fail_outcomes);
@@ -5438,7 +5182,7 @@ test "monitor controls: pause binds stopping state to active exec, blocks overla
     registry.finishPauseStop(stream_id, "shell-1", null);
     try std.testing.expectEqual(@as(usize, 1), registry.pausedCount());
     try std.testing.expect((try registry.monitorIdForExecution(alloc, "shell-1")) == null);
-    const ok_outcomes = try registry.drainPauseOutcomes(alloc);
+    const ok_outcomes = try registry.drainPauseOutcomes();
     defer {
         for (ok_outcomes) |o| o.deinit(alloc);
         alloc.free(ok_outcomes);
@@ -5457,7 +5201,7 @@ test "monitor controls: pause binds stopping state to active exec, blocks overla
     const p1b = try registry.pause(alloc, stream_id);
     defer p1b.deinit(alloc);
     registry.finishPauseStop(stream_id, "shell-1-new", null);
-    const drained_b = try registry.drainPauseOutcomes(alloc);
+    const drained_b = try registry.drainPauseOutcomes();
     for (drained_b) |o| o.deinit(alloc);
     alloc.free(drained_b);
 

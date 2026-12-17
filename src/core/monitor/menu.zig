@@ -56,37 +56,30 @@ pub const RowWarning = union(enum) {
 };
 
 pub const Row = struct {
-    id: []u8,
-    label: []u8,
+    id: []const u8,
+    label: []const u8,
     kind: monitor.SourceKind,
     live_state: ?LiveState = null,
     /// Command text for `.stream` / `.scheduled_command`, or prompt text for `.reminder`.
-    body: []u8,
-    every: ?[]u8 = null,
-    until: ?[]u8 = null,
+    body: []const u8,
+    every: ?[]const u8 = null,
+    until: ?[]const u8 = null,
     events_emitted: u32 = 0,
     started_at_ms: i64 = 0,
     last_check_ms: ?i64 = null,
     last_exit_code: ?i64 = null,
     last_timed_out: bool = false,
     next_run_ms: ?i64 = null,
-    latest_output: ?[]u8 = null,
-    log_path: ?[]u8 = null,
+    latest_output: ?[]const u8 = null,
+    log_path: ?[]const u8 = null,
     has_log_file: bool = false,
     status: monitor.Status = .running,
     stop_reason: ?monitor.StopReason = null,
-    stop_detail: ?[]u8 = null,
+    stop_detail: ?[]const u8 = null,
     run_active: bool = false,
 
     pub fn deinit(self: Row, alloc: Allocator) void {
-        alloc.free(self.id);
-        alloc.free(self.label);
-        alloc.free(self.body);
-        if (self.every) |v| alloc.free(v);
-        if (self.until) |v| alloc.free(v);
-        if (self.latest_output) |v| alloc.free(v);
-        if (self.log_path) |v| alloc.free(v);
-        if (self.stop_detail) |v| alloc.free(v);
+        monitor.freeRecordText(alloc, self);
     }
 };
 

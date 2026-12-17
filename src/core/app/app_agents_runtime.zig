@@ -3460,7 +3460,7 @@ pub fn Runtime(comptime App: type) type {
                 try menu.setSelectedMonitor(app.alloc, mon_row.id);
                 menu.window_start = agents_menu_presentation.windowStartForCount(menu.window_start, total, menu.selected, row_budget);
                 app.shell.render_requests.request(.footer);
-                debug_trace.eventf("host", "agents_menu_monitor_highlighted", .{}, "position={d} monitor={f}", .{ menu.selected + 1, monitor.traceId(mon_row.id) });
+                debug_trace.eventf("host", "agents_menu_monitor_highlighted", .{}, "position={d} monitor={s}", .{ menu.selected + 1, monitor.traceId(mon_row.id) });
             }
             return true;
         }
@@ -3521,7 +3521,7 @@ pub fn Runtime(comptime App: type) type {
                         .monitor_owner = monitor_owner,
                         .monitor_id = id_copy,
                     };
-                    debug_trace.eventf("host", "agents_menu_monitor_opened", .{}, "monitor={f}", .{monitor.traceId(id_copy)});
+                    debug_trace.eventf("host", "agents_menu_monitor_opened", .{}, "monitor={s}", .{monitor.traceId(id_copy)});
                     return true;
                 }
                 _ = app_commands.Handlers(App).giveBackQueryMenuDraft(app, "monitor_detail_not_opened");
