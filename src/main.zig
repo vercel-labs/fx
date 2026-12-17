@@ -1142,6 +1142,9 @@ const App = struct {
                 SessionAppRuntime.queueInterruptedTurnHint(&app);
             }
         }
+        if (launch.upgrade_relaunch != null) {
+            if (ui_program_status.relaunchRecord()) |held| app.program_status.continueHeldRecord(held);
+        }
         const env_disabled = env_settings.autoUpgradeEnvOff();
         if (env_disabled or !auto_upgrade.shouldEnableForCurrentExecutable()) {
             app.auto_upgrade_enabled = false;
@@ -1602,8 +1605,9 @@ const App = struct {
         }
         // Hand the terminal back first; nothing below renders. Keep close
         // handlers installed until the exit's own save and stop
-        // (`TuiClose.tla` CloseSavesRequest).
-        self.releaseTerminalTraced(&shutdown_trace);
+        // (`TuiClose.tla` CloseSavesRequest). An update restart leaves the
+        // root status record for the next fx.
+        self.releaseTerminalTraced(&shutdown_trace, if (upgrade != null) .keep_root else .clear_all);
         app_lifecycle.noteTerminalGivenBack();
         defer app_lifecycle.uninstallAbnormalExitHandlers();
 
@@ -1975,30 +1979,45 @@ const App = struct {
 
     /// Process exit's first step: hands the terminal back, and names the step in the trace before it can wait.
     /// A terminal an error path already gave back leaves nothing to wait for, so no second begin is written.
-    fn releaseTerminalTraced(self: *App, shutdown_trace: *app_lifecycle.ShutdownStageTrace) void {
+    fn releaseTerminalTraced(self: *App, shutdown_trace: *app_lifecycle.ShutdownStageTrace, records: app_lifecycle.ExitRecords) void {
         if (self.holdsTerminal()) shutdown_trace.begin("terminal_release");
-        self.releaseTerminalForProcessExit();
+        self.releaseTerminalLeaving(records);
     }
 
     pub fn releaseTerminalForProcessExit(self: *App) void {
+        self.releaseTerminalLeaving(.clear_all);
+    }
+
+    fn releaseTerminalLeaving(self: *App, records: app_lifecycle.ExitRecords) void {
         if (!self.holdsTerminal()) return;
         app_lifecycle.shutdownInteractiveShellForProcessExit(
             &self.terminal,
             &self.shell,
             &self.metrics,
             self.terminalTitle(),
+            records,
         );
+    }
+
+    /// The status record the terminal holds from this fx, for the next fx
+    /// that an update restart starts.
+    pub fn programStatusForRelaunch(self: *const App) ?ui_program_status.Held {
+        return self.program_status.heldRecord();
     }
 
     pub fn flushBeforeBlockingExternalWork(self: *App) !void {
         try self.flushRequestedFrame();
     }
 
-    /// fx painted the whole screen again, as after Ctrl+L or a resize. A
-    /// terminal that attached again, as by dtach, holds none of fx's status
+    /// A frame reset the terminal in full (RIS), which removed fx's status
     /// records, so the next reports go out again. A result the user already
-    /// saw goes out as idle, so a resize never notifies again.
-    pub fn noteScreenRepainted(self: *App) void {
+    /// saw goes out as idle. Any other paint, such as after Ctrl+L, a resize,
+    /// or an update restart, keeps the records and sends no report: a
+    /// terminal stamps each report it gets, and Rex sorts sessions by that
+    /// time (`tests/e2e/tui-decision-prompts.test.ts` "an open question box
+    /// and its footer come back after Ctrl+L and a same-size SIGWINCH, and
+    /// the status record stays as the terminal holds it").
+    pub fn noteStatusRecordsReset(self: *App) void {
         self.program_status.invalidate();
         AgentsAppRuntime.resendSubagentStatus(self);
     }
@@ -5567,8 +5586,10 @@ pub fn main(c_argc: c_int, c_argv: [*][*:0]c_char, c_envp: [*:null]?[*:0]c_char)
 }
 
 fn mainC(c_argc: c_int, c_argv: [*][*:0]c_char, c_envp: [*:null]?[*:0]c_char) !void {
-    // Before any mode reads the environment or starts a program, so none inherits the terminal's token.
+    // Before any mode reads the environment or starts a program, so none inherits the terminal's token or the status
+    // record an update restart handed over.
     ui_program_resume.takeToken(c_envp);
+    ui_program_status.takeRelaunchRecord(c_envp);
     if (c_argc > 0) ui_program_resume.rememberProgramName(c_argv[0]);
     const raw_args = rawArgs(c_argc, c_argv);
     const raw_env: RawEnviron = @ptrCast(c_envp);
@@ -7729,7 +7750,7 @@ test "process exit's terminal release writes no second begin once the terminal w
     const trace = try shutdownTraceOf(alloc, struct {
         fn run(app: *App) void {
             var shutdown_trace = app_lifecycle.ShutdownStageTrace.init();
-            app.releaseTerminalTraced(&shutdown_trace);
+            app.releaseTerminalTraced(&shutdown_trace, .clear_all);
         }
     }.run);
     defer alloc.free(trace);

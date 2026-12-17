@@ -3109,8 +3109,9 @@ pub fn Runtime(comptime App: type) type {
             for (app.child_agents.items) |child| child.status_record.invalidate();
         }
 
-        /// fx painted the screen again, so each record the terminal holds is
-        /// reported again, and still cleared when its subagent's work ends.
+        /// A full reset (RIS) removed the terminal's records, so each record
+        /// fx held is reported again, and still cleared when its subagent's
+        /// work ends.
         pub fn resendSubagentStatus(app: *App) void {
             for (app.child_agents.items) |child| child.status_record.resend();
         }
