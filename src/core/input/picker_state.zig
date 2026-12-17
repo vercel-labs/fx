@@ -446,9 +446,14 @@ pub const State = struct {
         return findInlineSkillQuery(editor.input.items, editor.cursor);
     }
 
-    pub fn activeInlineSlashQuery(self: *const State, editor: *const editor_state.State) ?InlineSlashQuery {
+    pub fn activeInlineSlashQuery(self: *const State, editor: *const editor_state.State, command_start: usize) ?InlineSlashQuery {
         if (self.isInlinePickerHidden(editor)) return null;
-        return findInlineSlashQuery(editor.input.items, editor.cursor);
+        const items = editor.input.items;
+        if (editor.cursor != items.len or command_start == 0 or command_start >= items.len) return null;
+        const prefix = items[command_start..];
+        if (prefix.len < 2 or prefix[0] != '/') return null;
+        for (prefix) |byte| if (isFilePickerTerminator(byte)) return null;
+        return .{ .prefix = prefix };
     }
 
     fn rawFilePickerQuery(self: *const State, editor: *const editor_state.State) ?FilePickerQuery {
@@ -468,7 +473,6 @@ pub const State = struct {
         if (rawProviderCommand(editor) != null) return .provider;
         if (self.rawFilePickerQuery(editor) != null) return .file;
         if (findInlineSkillQuery(editor.input.items, editor.cursor) != null) return .skill;
-        if (findInlineSlashQuery(editor.input.items, editor.cursor) != null) return .slash;
         const trimmed = std.mem.trimStart(u8, editor.input.items, " \t\r\n");
         if (trimmed.len > 0 and trimmed[0] == '/') return .slash;
         return null;
@@ -707,19 +711,6 @@ fn findInlineSkillQuery(items: []const u8, cursor: usize) ?InlineSkillQuery {
     return null;
 }
 
-fn findInlineSlashQuery(items: []const u8, cursor: usize) ?InlineSlashQuery {
-    if (cursor != items.len) return null;
-
-    var token_start = cursor;
-    while (token_start > 0 and !isFilePickerTerminator(items[token_start - 1])) {
-        token_start -= 1;
-    }
-    if (token_start == 0 or token_start + 1 >= cursor or items[token_start] != '/') return null;
-    if (std.mem.trim(u8, items[0..token_start], " \t\r\n").len == 0) return null;
-
-    return .{ .prefix = items[token_start..cursor] };
-}
-
 /// True when `token` sits at `start` as a whole word. Without the boundary
 /// check a committed `vercel` would also claim `vercelfoo`, re-anchoring the
 /// picker mid-token in text that no longer names the choice.
@@ -832,8 +823,8 @@ test "picker state resolves model file skill and slash queries" {
     try editor.setText(alloc, "use $blueprint");
     try std.testing.expectEqualStrings("blueprint", state.activeInlineSkillQuery(&editor).?.query);
 
-    try editor.setText(alloc, "then /help");
-    try std.testing.expectEqualStrings("/help", state.activeInlineSlashQuery(&editor).?.prefix);
+    try editor.setText(alloc, "[Image #1]/help");
+    try std.testing.expectEqualStrings("/help", state.activeInlineSlashQuery(&editor, "[Image #1]".len).?.prefix);
 }
 
 test "skill query binds the nearest dollar anywhere at the cursor" {
@@ -1055,7 +1046,6 @@ test "Esc hides a picker list until the next edit, whatever the edit" {
         try editor.setText(alloc, text);
         state.dismissInlinePicker(&editor, state.inlinePickerTriggerKind(&editor).?);
         try std.testing.expect(state.inlinePickerTriggerKind(&editor) != null);
-        try std.testing.expect(state.activeInlineSlashQuery(&editor) == null);
         try std.testing.expect(state.activeModelCommand(&editor) == null);
         try std.testing.expect(state.activeCopyPickerQuery(&editor) == null);
         try std.testing.expect(state.activeFilePickerQuery(&editor) == null);

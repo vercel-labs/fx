@@ -995,10 +995,17 @@ pub fn CompletionRuntime(comptime App: type) type {
             };
         }
 
+        pub fn activeImageSlashQuery(app: *App, agent: *AppAgent) ?picker_state.InlineSlashQuery {
+            if (comptime !agents.hasAgentField(App, "pending_images")) return null;
+            const editor = &app.input_runtime.edit_state;
+            const start = app.input_runtime.entities.pendingImagesPrefixEnd(editor.input.items, null, agent.pending_images.items) orelse return null;
+            return app.input_runtime.picker.activeInlineSlashQuery(editor, start);
+        }
+
         pub fn visibleInlineSlashCompletion(app: *App, agent: *AppAgent) ?InlineSlashCompletion {
             if (!inlineCompletionSurfaceAvailable(app, agent)) return null;
-            if (app.input_runtime.picker.inlinePickerTriggerKind(&app.input_runtime.edit_state) != .slash) return null;
-            const query = app.input_runtime.picker.activeInlineSlashQuery(&app.input_runtime.edit_state) orelse return null;
+            if (app.input_runtime.picker.inlinePickerTriggerKind(&app.input_runtime.edit_state) != null) return null;
+            const query = activeImageSlashQuery(app, agent) orelse return null;
             const command = command_specs.firstSlashCompletion(app.slashRegistry(), query.prefix) orelse return null;
             const suffix = command[query.prefix.len..];
             if (!inlineSuffixCanRender(app, agent, suffix)) return null;
@@ -2547,6 +2554,21 @@ const InlineCompletionTestApp = struct {
         render_requests: render_request.RenderRequestState = .{},
     } = .{},
 
+    fn stageImageDraft(self: *InlineCompletionTestApp, draft: []const u8) !void {
+        const label = "[Image #1]";
+        try self.input_runtime.textReplacementState().replace(self.alloc, draft);
+        try self.agent().pending_images.append(self.alloc, .{
+            .id = 1,
+            .path = @constCast("/tmp/image.png"),
+            .media_type = @constCast("image/png"),
+        });
+        const start = std.mem.find(u8, draft, label).?;
+        try self.input_runtime.entities.image_tokens.append(self.alloc, .{
+            .id = 1,
+            .span = .{ .raw_start = start, .raw_end = start + label.len },
+        });
+    }
+
     fn slashRegistry(_: *const InlineCompletionTestApp) command_specs.SlashRegistry {
         return inline_completion_test_slash_registry;
     }
@@ -2962,12 +2984,38 @@ test "a pick of the level a model runs at keeps the saved effort" {
     try std.testing.expect(rt.pickedEffort(&app, &app.main_agent, capabilities, high).eql(high));
 }
 
+test "inline slash completion rejects prose and typed image labels" {
+    const alloc = std.testing.allocator;
+    const rt = CompletionRuntime(InlineCompletionTestApp);
+    var app = InlineCompletionTestApp{ .alloc = alloc };
+    defer app.deinit();
+    for ([_][]const u8{ "test /mo", "explain /he", "[Image #1] /he" }) |text| {
+        try app.input_runtime.textReplacementState().replace(alloc, text);
+        try std.testing.expect(rt.visibleInlineCompletion(&app, app.agent()) == null);
+        try std.testing.expectEqual(edit_contract.InsertResult.inactive, try rt.autocompleteInlineCompletion(&app, app.agent(), 4096));
+        try std.testing.expectEqualStrings(text, app.input_runtime.edit_state.input.items);
+    }
+}
+
+test "inline slash completion rejects a real image mixed with prose or no longer pending" {
+    const alloc = std.testing.allocator;
+    const rt = CompletionRuntime(InlineCompletionTestApp);
+    for ([_][]const u8{ "text [Image #1] /he", "[Image #1] text /he", "[Image #1] /he" }, 0..) |text, index| {
+        var app = InlineCompletionTestApp{ .alloc = alloc };
+        defer app.deinit();
+        try app.stageImageDraft(text);
+        if (index == 2) app.agent().pending_images.clearRetainingCapacity();
+        try std.testing.expect(rt.visibleInlineCompletion(&app, app.agent()) == null);
+        try std.testing.expectEqual(edit_contract.InsertResult.inactive, try rt.autocompleteInlineCompletion(&app, app.agent(), 4096));
+    }
+}
+
 test "inline slash completion uses the shared visible suffix and acceptance path" {
     const alloc = std.testing.allocator;
     const rt = CompletionRuntime(InlineCompletionTestApp);
     var app = InlineCompletionTestApp{ .alloc = alloc };
     defer app.deinit();
-    try app.input_runtime.textReplacementState().replace(alloc, "explain /he");
+    try app.stageImageDraft("[Image #1] /he");
 
     const completion = rt.visibleInlineCompletion(&app, (&app).agent()).?;
     try std.testing.expectEqualStrings("lp", completion.suffix());
@@ -2979,12 +3027,12 @@ test "inline slash completion uses the shared visible suffix and acceptance path
         edit_contract.InsertResult.limit_exceeded,
         try rt.autocompleteInlineCompletion(&app, (&app).agent(), app.input_runtime.edit_state.input.items.len),
     );
-    try std.testing.expectEqualStrings("explain /he", app.input_runtime.edit_state.input.items);
+    try std.testing.expectEqualStrings("[Image #1] /he", app.input_runtime.edit_state.input.items);
     try std.testing.expectEqual(
         edit_contract.InsertResult.inserted,
         try rt.autocompleteInlineCompletion(&app, (&app).agent(), 4096),
     );
-    try std.testing.expectEqualStrings("explain /help", app.input_runtime.edit_state.input.items);
+    try std.testing.expectEqualStrings("[Image #1] /help", app.input_runtime.edit_state.input.items);
     try std.testing.expectEqual(app.input_runtime.edit_state.input.items.len, app.input_runtime.edit_state.cursor);
 }
 
@@ -2993,9 +3041,9 @@ test "inline slash completion stays inactive when its suffix cannot render" {
     const rt = CompletionRuntime(InlineCompletionTestApp);
     var app = InlineCompletionTestApp{ .alloc = alloc };
     defer app.deinit();
-    try app.input_runtime.textReplacementState().replace(alloc, "x /he");
+    try app.stageImageDraft("[Image #1]/he");
 
-    app.shell.layout.cols = 7;
+    app.shell.layout.cols = 14;
     try std.testing.expectEqual(
         @as(?InlineSlashCompletion, null),
         rt.visibleInlineSlashCompletion(&app, (&app).agent()),
@@ -3004,9 +3052,9 @@ test "inline slash completion stays inactive when its suffix cannot render" {
         edit_contract.InsertResult.inactive,
         try rt.autocompleteInlineCompletion(&app, (&app).agent(), 4096),
     );
-    try std.testing.expectEqualStrings("x /he", app.input_runtime.edit_state.input.items);
+    try std.testing.expectEqualStrings("[Image #1]/he", app.input_runtime.edit_state.input.items);
 
-    app.shell.layout.cols = 8;
+    app.shell.layout.cols = 15;
     try std.testing.expectEqualStrings(
         "lp",
         rt.visibleInlineSlashCompletion(&app, (&app).agent()).?.suffix,
