@@ -1202,6 +1202,7 @@ pub fn Runtime(comptime App: type) type {
                     completion.suffix()
                 else
                     "",
+                .composer_filters_menu = composer_menu.Menus(App).keyMenu(app, agent) != null,
                 .auth_picker = app.auth.pickerView(),
                 .auth_picker_during_turn = app_auth_runtime.Runtime(App).signInPickerShowsDuringTurn(app, agent),
                 .provider_picker_during_turn = provider_picker_during_turn,
@@ -7294,6 +7295,40 @@ test "core.app_render_runtime projects only the visible inline completion suffix
     try std.testing.expectEqualStrings("aged-menu", ctx.inline_completion_suffix);
     try std.testing.expectEqualStrings("explain $man", ctx.input.edit_state.input.items);
     try std.testing.expectEqual(@as(usize, 0), ctx.input.entities.skill_tokens.items.len);
+}
+
+test "core.app_render_runtime marks the composer as a filter only while a composer menu holds it" {
+    const alloc = std.testing.allocator;
+    var app = try CoordinatorTestApp.init(.{
+        .alloc = alloc,
+        .shell = .{},
+    });
+    defer app.deinit();
+    app.shell.layout.cols = 80;
+
+    var upgrade_status_buf: [64]u8 = undefined;
+    var waiting_note_buf: [128]u8 = undefined;
+    const steering: SteeringProjection = .{};
+    const R = Runtime(CoordinatorTestApp);
+
+    const closed = R.footerContext(&app, (&app).agent(), &upgrade_status_buf, &waiting_note_buf, 0, &steering);
+    try std.testing.expect(!closed.composer_filters_menu);
+
+    app.input_runtime.help_menu.active = true;
+    const help = R.footerContext(&app, (&app).agent(), &upgrade_status_buf, &waiting_note_buf, 0, &steering);
+    try std.testing.expect(help.composer_filters_menu);
+    app.input_runtime.help_menu.active = false;
+
+    app.input_runtime.effort_menu.active = true;
+    const effort = R.footerContext(&app, (&app).agent(), &upgrade_status_buf, &waiting_note_buf, 0, &steering);
+    try std.testing.expect(effort.composer_filters_menu);
+    app.input_runtime.effort_menu.active = false;
+
+    // A typed slash command lists completions, but the composer still
+    // writes the message.
+    try app.input_runtime.textReplacementState().replace(alloc, "/he");
+    const slash = R.footerContext(&app, (&app).agent(), &upgrade_status_buf, &waiting_note_buf, 0, &steering);
+    try std.testing.expect(!slash.composer_filters_menu);
 }
 
 test "core.app_render_runtime projects an inline slash completion suffix after text" {

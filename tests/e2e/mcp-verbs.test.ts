@@ -1940,13 +1940,13 @@ describe("/mcp in the shell", () => {
     const enterThenErase = async (left: string) => {
       await tui!.sendKeys("Enter");
       await tui!.sendKeys("BSpace");
-      await tui!.waitForText(new RegExp(`┃ ${left}\\s*\\n`), 5_000);
+      await tui!.waitForText(new RegExp(`≣ ${left}\\s*\\n`), 5_000);
       expect(await tui!.capturePane()).not.toContain(question);
     };
 
     // Typed while the tools load: nothing is selected, and Enter stays in search.
     await tui.sendLiteral("exportx");
-    await tui.waitForText("┃ exportx", 5_000);
+    await tui.waitForText("≣ exportx", 5_000);
     await tui.waitForText("↑↓ navigate     esc back", 5_000);
     await enterThenErase("export");
     // The tools come: the filter's first tool is selected, not Remove.

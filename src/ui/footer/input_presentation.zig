@@ -1138,14 +1138,33 @@ test "slash and effort menu hints keep 'use' while it fits and reach every varia
     }
 }
 
+/// What typing in the composer does, which its first row shows in the bar's
+/// place: write a message, or filter the open list.
+pub const ComposerRole = enum { message, filter };
+
+/// U+2263 avoids the terminal-dependent width of U+2630, which became wide
+/// in Unicode 16 and can misalign the composer cursor.
+pub const filter_marker = "≣";
+const filter_placeholder = "search";
+
+test "the composer's filter marker is one cell, as the bar it replaces is" {
+    try std.testing.expectEqual(@as(usize, 1), display_width.visibleWidth(filter_marker));
+    try std.testing.expectEqual(display_width.visibleWidth("┃"), display_width.visibleWidth(filter_marker));
+}
+
 pub fn composeVisibleInputRows(
     alloc: Allocator,
     source: visual_layout.Source,
     window: visual_layout.VisibleWindow,
+    role: ComposerRole,
 ) !ComposedInputRows {
     var result = ComposedInputRows{};
     errdefer result.deinit(alloc);
     if (window.row_count == 0) return result;
+    const first_row_marker = switch (role) {
+        .message => "┃",
+        .filter => filter_marker,
+    };
 
     const end_row = window.first_row + window.row_count;
     var current: std.ArrayList(u8) = .empty;
@@ -1165,6 +1184,7 @@ pub fn composeVisibleInputRows(
                 source.terminal_cols,
                 unit.row_index,
                 unit.row_index == window.first_row and window.first_row > 0,
+                if (unit.row_index == 0) first_row_marker else "┃",
                 &row_started,
                 &remaining_cells,
             );
@@ -1179,6 +1199,7 @@ pub fn composeVisibleInputRows(
                 source.terminal_cols,
                 row.index,
                 row.index == window.first_row and window.first_row > 0,
+                if (row.index == 0) first_row_marker else "┃",
                 &row_started,
                 &remaining_cells,
             );
@@ -1192,6 +1213,9 @@ pub fn composeVisibleInputRows(
         },
     };
 
+    if (role == .filter and source.input.len == 0 and result.rows.items.len > 0) {
+        try appendStyledSuffix(alloc, &result.rows.items[0], source.terminal_cols, filter_placeholder, ui_render.divider_style);
+    }
     return result;
 }
 
@@ -1201,11 +1225,21 @@ pub fn appendInlineCompletionSuffix(
     width: u16,
     suffix: []const u8,
 ) !void {
+    try appendStyledSuffix(alloc, row, width, suffix, ui_render.dim_style);
+}
+
+fn appendStyledSuffix(
+    alloc: Allocator,
+    row: *std.ArrayList(u8),
+    width: u16,
+    suffix: []const u8,
+    style: []const u8,
+) !void {
     if (suffix.len == 0) return;
     const used_cells = display_width.visibleWidthIgnoringAnsi(row.items);
     if (used_cells >= @as(usize, width)) return;
 
-    try row.appendSlice(alloc, ui_render.dim_style);
+    try row.appendSlice(alloc, style);
     try row_text.appendClipped(
         alloc,
         row,
@@ -1221,6 +1255,7 @@ fn startComposedInputRow(
     width: u16,
     row_index: usize,
     hidden_above: bool,
+    marker: []const u8,
     started: *bool,
     remaining_cells: *usize,
 ) !void {
@@ -1228,7 +1263,7 @@ fn startComposedInputRow(
     started.* = true;
     const prefix = visual_layout.inputPrefix(row_index);
     try row.appendSlice(alloc, ui_render.hint_style);
-    try row_text.appendClipped(alloc, row, if (hidden_above) "┃↑" else "┃", width);
+    try row_text.appendClipped(alloc, row, if (hidden_above) "┃↑" else marker, width);
     try row.appendSlice(alloc, ui_render.reset_style);
     if (!hidden_above and width > 1) try row_text.appendClipped(alloc, row, " ", width - 1);
     const width_usize: usize = width;
@@ -1376,7 +1411,7 @@ test "composer badge labels a later-turn image with its own id" {
     };
     const summary = visual_layout.summarize(source, null);
     const window = visual_layout.visibleWindow(summary.cursor.row_index, summary.total_rows, 4);
-    var composed = try composeVisibleInputRows(alloc, source, window);
+    var composed = try composeVisibleInputRows(alloc, source, window, .message);
     defer composed.deinit(alloc);
 
     try std.testing.expectEqual(@as(usize, 1), composed.rows.items.len);
@@ -1408,7 +1443,7 @@ test "composer rows that run out of memory while an image badge grows are freed"
     var fail_index: usize = 0;
     while (true) : (fail_index += 1) {
         var failing = std.testing.FailingAllocator.init(testing_allocator.no_resize, .{ .fail_index = fail_index });
-        if (composeVisibleInputRows(failing.allocator(), source, window)) |composed| {
+        if (composeVisibleInputRows(failing.allocator(), source, window, .message)) |composed| {
             var rows = composed;
             rows.deinit(failing.allocator());
         } else |err| {
@@ -1437,7 +1472,7 @@ test "composer skill token shows only its name" {
     };
     const summary = visual_layout.summarize(source, null);
     const window = visual_layout.visibleWindow(summary.cursor.row_index, summary.total_rows, 1);
-    var composed = try composeVisibleInputRows(alloc, source, window);
+    var composed = try composeVisibleInputRows(alloc, source, window, .message);
     defer composed.deinit(alloc);
 
     try std.testing.expectEqual(@as(usize, 1), composed.rows.items.len);
@@ -1454,7 +1489,7 @@ test "composer rows draw no control codepoint from the draft" {
     };
     const summary = visual_layout.summarize(source, null);
     const window = visual_layout.visibleWindow(summary.cursor.row_index, summary.total_rows, 1);
-    var composed = try composeVisibleInputRows(alloc, source, window);
+    var composed = try composeVisibleInputRows(alloc, source, window, .message);
     defer composed.deinit(alloc);
     const row = composed.rows.items[0].items;
     for ([_][]const u8{ "\u{85}", "\u{9b}", "\u{80}", "\xff" }) |unsafe| {
@@ -1476,7 +1511,7 @@ test "composer rows cut at a narrow width or painted as a selection draw no cont
             };
             const summary = visual_layout.summarize(source, null);
             const window = visual_layout.visibleWindow(summary.cursor.row_index, summary.total_rows, summary.total_rows);
-            var composed = try composeVisibleInputRows(alloc, source, window);
+            var composed = try composeVisibleInputRows(alloc, source, window, .message);
             defer composed.deinit(alloc);
             for (composed.rows.items) |row| {
                 for ([_][]const u8{ "\u{85}", "\u{9b}", "\u{80}" }) |control| {
@@ -1498,7 +1533,7 @@ test "composeVisibleInputRows avoids clear-to-eol after full-width input" {
     };
     const full_summary = visual_layout.summarize(full_source, null);
     const full_window = visual_layout.visibleWindow(full_summary.cursor.row_index, full_summary.total_rows, 1);
-    var full = try composeVisibleInputRows(alloc, full_source, full_window);
+    var full = try composeVisibleInputRows(alloc, full_source, full_window, .message);
     defer full.deinit(alloc);
     try std.testing.expectEqual(@as(usize, 1), full.rows.items.len);
     try std.testing.expect(std.mem.find(u8, full.rows.items[0].items, "\x1b[K") == null);
@@ -1510,7 +1545,7 @@ test "composeVisibleInputRows avoids clear-to-eol after full-width input" {
     };
     const short_summary = visual_layout.summarize(short_source, null);
     const short_window = visual_layout.visibleWindow(short_summary.cursor.row_index, short_summary.total_rows, 1);
-    var short = try composeVisibleInputRows(alloc, short_source, short_window);
+    var short = try composeVisibleInputRows(alloc, short_source, short_window, .message);
     defer short.deinit(alloc);
     try std.testing.expectEqual(@as(usize, 1), short.rows.items.len);
     try std.testing.expect(std.mem.find(u8, short.rows.items[0].items, "\x1b[K") != null);
@@ -1527,10 +1562,10 @@ test "composeVisibleInputRows paints selected input without changing visible wid
     const summary = visual_layout.summarize(source, null);
     const window = visual_layout.visibleWindow(summary.cursor.row_index, summary.total_rows, 1);
 
-    var plain_rows = try composeVisibleInputRows(alloc, .{ .input = source.input, .cursor = source.cursor, .terminal_cols = source.terminal_cols }, window);
+    var plain_rows = try composeVisibleInputRows(alloc, .{ .input = source.input, .cursor = source.cursor, .terminal_cols = source.terminal_cols }, window, .message);
     defer plain_rows.deinit(alloc);
 
-    var rows = try composeVisibleInputRows(alloc, source, window);
+    var rows = try composeVisibleInputRows(alloc, source, window, .message);
     defer rows.deinit(alloc);
 
     try std.testing.expect(std.mem.find(u8, rows.rows.items[0].items, "\x1b[7ma") != null);
@@ -1584,7 +1619,7 @@ test "clipped composer row marks hidden input above" {
     };
     const summary = visual_layout.summarize(source, null);
     const window = visual_layout.visibleWindow(summary.cursor.row_index, summary.total_rows, 1);
-    var composed = try composeVisibleInputRows(alloc, source, window);
+    var composed = try composeVisibleInputRows(alloc, source, window, .message);
     defer composed.deinit(alloc);
 
     try std.testing.expectEqual(@as(usize, 1), window.first_row);
@@ -1605,7 +1640,7 @@ test "trailing empty clipped composer row remains visibly nonempty" {
     };
     const summary = visual_layout.summarize(source, null);
     const window = visual_layout.visibleWindow(summary.cursor.row_index, summary.total_rows, 1);
-    var rows = try composeVisibleInputRows(alloc, source, window);
+    var rows = try composeVisibleInputRows(alloc, source, window, .message);
     defer rows.deinit(alloc);
 
     try std.testing.expectEqual(@as(usize, 2), window.first_row);

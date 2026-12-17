@@ -559,6 +559,9 @@ pub const RenderContext = struct {
     file_completions_loading: bool = false,
     file_completions_failed: bool = false,
     inline_completion_suffix: []const u8 = "",
+    /// A menu that holds the composer is on top, so typing filters its list
+    /// rather than writing a message (`composer_menu.Menus(App).keyMenu`).
+    composer_filters_menu: bool = false,
     /// A request waits for the sign-in fx opened for it, or for the person's
     /// answer, so the auth picker shows while the turn is active.
     auth_picker_during_turn: bool = false,

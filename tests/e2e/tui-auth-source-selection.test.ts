@@ -5731,7 +5731,7 @@ tmuxTest(
     await session.sendKeys("C-p");
     await session.waitForPane((pane) => !pane.includes("keep my draft") && /^models\s/m.test(pane), TIMEOUT);
     await session.sendLiteral("gpt");
-    await session.waitForPane((pane) => pane.split("\n").some((line) => line.trim() === "┃ gpt"), TIMEOUT);
+    await session.waitForPane((pane) => pane.split("\n").some((line) => line.trim() === "≣ gpt"), TIMEOUT);
     releaseRefresh();
     await waitForTrace(tracePath, "menu closed and its query cleared reason=auth_picker_opened menu=model query_bytes=3");
 
@@ -5867,7 +5867,7 @@ tmuxTest(
     await session.sendText("/help");
     await session.waitForText("Commands ", TIMEOUT);
     await session.sendLiteral("mod");
-    await session.waitForPane((pane) => pane.split("\n").some((line) => line.trim() === "┃ mod"), TIMEOUT);
+    await session.waitForPane((pane) => pane.split("\n").some((line) => line.trim() === "≣ mod"), TIMEOUT);
     releaseRefresh();
     await session.waitForText("Vercel team · Search:", TIMEOUT);
 
@@ -5888,7 +5888,7 @@ tmuxTest(
       (text) => !text.includes("Credential source") && text.includes("/model"),
       TIMEOUT,
     );
-    expect(help.split("\n").some((line) => line.trim() === "┃ mod")).toBe(true);
+    expect(help.split("\n").some((line) => line.trim() === "≣ mod")).toBe(true);
     expect(readFileSync(tracePath, "utf8")).not.toContain("draft cleared reason=ctrl_c");
     expect(session.isAlive()).toBe(true);
     expect(readFileSync(stderrPath, "utf8")).toBe("");
