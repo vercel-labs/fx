@@ -2675,6 +2675,49 @@ test "a paced quoted list draws the rows of the text it paces wherever a tick en
     }
 }
 
+// FXC-4314: the wrap skips only `ESC[0m ESC[2m` in a footnote's or a
+// definition's prefix, since a reset can be its real close. Before #6135 the
+// restore log kept the closed rail and bullet spans of the line before, so a
+// tick that ended inside such a prefix made the next one write them, the
+// skip stopped at their first close, and the prefix's rows lost their
+// hanging indent. The log now forgets a line that ends with no style on, as
+// MarkdownProcessor's lines do, so the restore there is the prefix's own.
+test "a paced footnote or definition keeps its hanging indent wherever a tick ends" {
+    const alloc = std.testing.allocator;
+    const assistant_wrap = @import("../render_engine/assistant_wrap.zig");
+    const rail = "\x1b[2m\xe2\x94\x82 \x1b[22m";
+    const bullet = "\x1b[2m\xe2\x80\xa2 \x1b[22m";
+    const footnote = "\x1b[2m[1] \x1b[22mnote alpha beta gamma delta epsilon";
+    const definition = "\x1b[2m  \x1b[22mdefinition alpha beta gamma delta epsilon";
+    const before_lines = [_][]const u8{ "", rail ++ bullet ++ "first item alpha\n", "\x1b[1mbold\x1b[22m text\n" };
+    for (before_lines) |before| for ([_][]const u8{ footnote, definition, "\x1b[2m[12] \x1b[22mnote alpha beta\n\x1b[2m     \x1b[22mmore alpha beta gamma" }) |line| {
+        const text = try std.mem.concat(alloc, u8, &.{ before, line });
+        defer alloc.free(text);
+        for ([_]u16{ 14, 22 }) |cols| {
+            const want = try assistant_wrap.wrapTranscriptAssistantTextInterruptible(alloc, text, cols, null);
+            defer alloc.free(want);
+            const want_cells = try cellsWithoutEscapes(alloc, want);
+            defer alloc.free(want_cells);
+            for (1..text.len) |split| {
+                if (AssistantPacer.emittablePrefixLenInSlice(text[0..split]) != split) continue;
+                var pacer: AssistantPacer = .{};
+                defer pacer.deinit(alloc);
+                var cap: TestCapture = .{};
+                defer cap.deinit();
+                try pacer.enqueue(alloc, text);
+                try pacer.emitLen(cap.callbacks(), split);
+                try pacer.emitLen(cap.callbacks(), text.len - split);
+                const got = try assistant_wrap.wrapTranscriptAssistantTextInterruptible(alloc, cap.emitted.items, cols, null);
+                defer alloc.free(got);
+                const got_cells = try cellsWithoutEscapes(alloc, got);
+                defer alloc.free(got_cells);
+                errdefer std.debug.print("tick ends after {f} at {d} columns\n", .{ std.zig.fmtString(text[0..split]), cols });
+                try std.testing.expectEqualStrings(want_cells, got_cells);
+            }
+        }
+    };
+}
+
 // From #6084's deep review (FXC-4335): the wrap took the `ESC[22m` of a
 // bold and italic theme's marker close, `ESC[39m ESC[22m ESC[23m`, for the
 // whole close; a tick between two SGRs of such a close dropped the marker;
