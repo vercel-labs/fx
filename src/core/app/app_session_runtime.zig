@@ -7076,7 +7076,7 @@ pub fn Runtime(comptime App: type) type {
                 .labels = &labels,
                 .agent = agent,
             };
-            const visit = try replayResumedHistoryToSink(app, agent, &sink, history, &labels);
+            const visit = (try replayResumedHistoryToSink(app, agent, &sink, history, &labels)).visit;
             try projection.finalize();
             var scratch: transcript_runtime.TranscriptRuntime = .{};
             defer scratch.deinit(app.alloc);
@@ -7095,16 +7095,22 @@ pub fn Runtime(comptime App: type) type {
             syncTranscriptArchiveAvailable(app, agent);
         }
 
+        const ReplayOutcome = struct {
+            visit: session_adapter.Session.CycleVisit = .{},
+            replayed_turns: bool = false,
+        };
+
         /// Whether the replayed turns are the cycle before the newest
-        /// compaction, because no turn finished after it, and whether the
-        /// cycle was cut (`session_adapter.Session.CycleVisit`).
+        /// compaction, because no turn finished after it, whether the cycle
+        /// was cut (`session_adapter.Session.CycleVisit`), and whether any
+        /// visible turn was replayed.
         fn replayResumedHistoryToSink(
             app: *App,
             agent: *AppAgent,
             sink: anytype,
             context_history: []const types.HistoryTurn,
             labels: *HistoricalSessionLabels,
-        ) !session_adapter.Session.CycleVisit {
+        ) !ReplayOutcome {
             if (comptime runtime_profile.allows(App, .durable_sessions)) {
                 // The screen holds the newest compaction cycle; Ctrl+O reads
                 // the older ones from the log.
@@ -7126,18 +7132,23 @@ pub fn Runtime(comptime App: type) type {
                         }
                     };
                     var visitor = Visitor{ .app = app, .agent = agent, .sink = sink, .labels = labels };
-                    return v2.visitHistorySinceCompaction(app.alloc, &visitor);
+                    return .{
+                        .visit = try v2.visitHistorySinceCompaction(app.alloc, &visitor),
+                        .replayed_turns = visitor.has_prior_turns,
+                    };
                 }
             }
-            try replayHistoryToSink(app, agent, sink, context_history, labels);
-            return .{};
+            var has_prior_turns = false;
+            try replayHistoryToSinkIncremental(app, agent, sink, context_history, &has_prior_turns, labels);
+            return .{ .replayed_turns = has_prior_turns };
         }
 
         /// Replays `history` to `sink` with the resume notice. A fork's notice
         /// names the command that reopens its source, so it follows the
-        /// replay, where it stays in view however long the session is; the
-        /// other notices open it. Returns what `replayResumedHistoryToSink`
-        /// returns.
+        /// replay, where it stays in view however long the session is. An
+        /// upgrade notice opens the replay and, when turns were replayed,
+        /// closes it too so it stays in view without scrolling up. Returns
+        /// the cycle visit from `replayResumedHistoryToSink`.
         fn replayWithResumeNotice(
             app: *App,
             agent: *AppAgent,
@@ -7151,10 +7162,14 @@ pub fn Runtime(comptime App: type) type {
             // not count as an existing title, or background title generation
             // would consider the session already named and never run.
             if (display.present) try setCachedSessionTitle(app, agent, display.title);
+            const notice_at_ms = io_mod.milliTimestamp();
             if (notice != .fork) try writeResumeNotice(app, sink, display, notice);
-            const visit = try replayResumedHistoryToSink(app, agent, sink, history, labels);
-            if (notice == .fork) try writeResumeNotice(app, sink, display, notice);
-            return visit;
+            const replay = try replayResumedHistoryToSink(app, agent, sink, history, labels);
+            if (notice == .fork or (notice == .upgrade and replay.replayed_turns)) {
+                sink.setCreatedAtMs(notice_at_ms);
+                try writeResumeNotice(app, sink, display, notice);
+            }
+            return replay.visit;
         }
 
         fn writeResumeNotice(
@@ -13703,7 +13718,7 @@ test "upgrade resume restores active session with the installed version notice" 
     // The relaunch's first frame clears the terminal before it draws.
     try std.testing.expect(app.startup_resume_anchor_saw_reset);
     try std.testing.expectEqual(@as(usize, 3), app.startup_resume_anchor_history_len);
-    try std.testing.expectEqual(@as(usize, 1), app.startup_resume_anchor_notice_count);
+    try std.testing.expectEqual(@as(usize, 2), app.startup_resume_anchor_notice_count);
     try std.testing.expectEqualStrings(session_id, app.agent().session_persistence.v2.?.id());
     try std.testing.expect(app.agent().session_persistence.subagent_host != null);
     try std.testing.expectEqual(@as(usize, 3), app.agent().session.historyLen());
@@ -13713,11 +13728,10 @@ test "upgrade resume restores active session with the installed version notice" 
     try std.testing.expectEqualStrings("hello", context[0].assistant.user.text);
     try std.testing.expectEqualStrings("inspect file", context[1].assistant.user.text);
     try std.testing.expectEqualStrings("run server", context[2].assistant.user.text);
-    try std.testing.expectEqual(@as(usize, 1), app.notices.items.len);
-    try std.testing.expectEqualStrings(
-        "✓ fx has been updated to v9.9.9 (\x1b]8;;https://fx.sh/changelog#v9.9.9\x1b\\\x1b[4mnotes\x1b[24m\x1b]8;;\x1b\\)",
-        app.notices.items[0],
-    );
+    try std.testing.expectEqual(@as(usize, 2), app.notices.items.len);
+    const expected_upgrade_notice = "✓ fx has been updated to v9.9.9 (\x1b]8;;https://fx.sh/changelog#v9.9.9\x1b\\\x1b[4mnotes\x1b[24m\x1b]8;;\x1b\\)";
+    try std.testing.expectEqualStrings(expected_upgrade_notice, app.notices.items[0]);
+    try std.testing.expectEqualStrings(expected_upgrade_notice, app.notices.items[1]);
     try std.testing.expectEqual(@as(usize, 2), app.completed_tool_statuses.items.len);
     try std.testing.expectEqualStrings("● Completed read_file\n", app.completed_tool_statuses.items[0]);
     try std.testing.expectEqualStrings("● Completed read_file\n", app.completed_tool_statuses.items[1]);
@@ -14395,6 +14409,123 @@ test "the resume and fork lines show a saved title as terminal-safe text" {
     try std.testing.expect(std.mem.findScalar(u8, sink.bodies.items, 0x1b) == null);
     try std.testing.expect(std.mem.findScalar(u8, sink.bodies.items, 0x07) == null);
     try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, sink.bodies.items, "InjectedTitle"));
+}
+
+test "upgrade resume shows the update notice before and after replayed turns" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const paths = try testPaths(alloc, &tmp);
+    defer {
+        alloc.free(paths.home);
+        alloc.free(paths.workspace);
+    }
+    var app = try TestApp.init(alloc, paths.workspace);
+    defer app.deinit();
+
+    const display: session_display_metadata.DisplayMetadata = .{ .present = true, .title = @constCast("work session") };
+    const upgrade: ResumeNotice = .{ .upgrade = .{
+        .version = "0.0.20",
+        .channel = .dev,
+        .previous_revision = "1111111111111111111111111111111111111111",
+        .revision = "a828932183c90000000000000000000000000000",
+    } };
+    const historical_time_ms: i64 = 1_000;
+    const history = [_]types.HistoryTurn{
+        .{ .assistant = .{
+            .user = .{ .text = @constCast("hello"), .sent_at_ms = historical_time_ms },
+            .assistant = @constCast("hi there"),
+            .execution = .{ .turn_summary = .{ .completed_at_ms = historical_time_ms + 500 } },
+        } },
+    };
+
+    var source_runtime: transcript_runtime.TranscriptRuntime = .{};
+    defer source_runtime.deinit(alloc);
+
+    // Resumed session with turns: update notice opens and closes the replay
+    // with the upgrade's own timestamp, not the historical turn's.
+    {
+        const before_ms = io_mod.milliTimestamp();
+        var projection = try resume_projection.ResumeProjection.initEmpty(alloc, &source_runtime, before_ms, 1);
+        defer projection.deinit();
+        var labels = Runtime(TestApp).HistoricalSessionLabels{ .workspace_root = app.workspace_root };
+        defer labels.deinit(alloc);
+        var sink = Runtime(TestApp).DetachedHistorySink(@TypeOf(projection)){
+            .app = &app,
+            .projection = &projection,
+            .labels = &labels,
+            .agent = app.agent(),
+        };
+        _ = try Runtime(TestApp).replayWithResumeNotice(&app, app.agent(), &sink, &display, upgrade, &history, &labels);
+        const entries = projection.runtime.notebook.entries.items;
+        try std.testing.expect(entries.len >= 4);
+        try std.testing.expect(entries[0] == .semantic_notice);
+        try std.testing.expect(entries[entries.len - 1] == .semantic_notice);
+        try std.testing.expect(std.mem.startsWith(u8, entries[0].semantic_notice.body, "fx has been updated to dev a828932183c9 (v0.0.20)"));
+        try std.testing.expectEqualStrings(entries[0].semantic_notice.body, entries[entries.len - 1].semantic_notice.body);
+        try std.testing.expect(entries[entries.len - 1].semantic_notice.created_at_ms >= before_ms);
+        try std.testing.expect(entries[1] == .user_turn);
+    }
+
+    // Resumed session with no visible turns: only one update notice, not a duplicate pair.
+    {
+        const empty_visible = [_]types.HistoryTurn{.{ .compacted_summary = .{
+            .summary = @constCast("summary only"),
+            .removed_turn_count = 1,
+            .compaction_count = 1,
+        } }};
+        var projection = try resume_projection.ResumeProjection.initEmpty(alloc, &source_runtime, io_mod.milliTimestamp(), 1);
+        defer projection.deinit();
+        var labels = Runtime(TestApp).HistoricalSessionLabels{ .workspace_root = app.workspace_root };
+        defer labels.deinit(alloc);
+        var sink = Runtime(TestApp).DetachedHistorySink(@TypeOf(projection)){
+            .app = &app,
+            .projection = &projection,
+            .labels = &labels,
+            .agent = app.agent(),
+        };
+        _ = try Runtime(TestApp).replayWithResumeNotice(&app, app.agent(), &sink, &display, upgrade, &empty_visible, &labels);
+        try std.testing.expectEqual(@as(usize, 1), projection.runtime.notebook.entries.items.len);
+        try std.testing.expect(projection.runtime.notebook.entries.items[0] == .semantic_notice);
+    }
+
+    // Ordinary session resume stays at the top only; fork stays at the bottom only.
+    {
+        var projection = try resume_projection.ResumeProjection.initEmpty(alloc, &source_runtime, io_mod.milliTimestamp(), 1);
+        defer projection.deinit();
+        var labels = Runtime(TestApp).HistoricalSessionLabels{ .workspace_root = app.workspace_root };
+        defer labels.deinit(alloc);
+        var sink = Runtime(TestApp).DetachedHistorySink(@TypeOf(projection)){
+            .app = &app,
+            .projection = &projection,
+            .labels = &labels,
+            .agent = app.agent(),
+        };
+        _ = try Runtime(TestApp).replayWithResumeNotice(&app, app.agent(), &sink, &display, .session, &history, &labels);
+        const entries = projection.runtime.notebook.entries.items;
+        try std.testing.expect(entries[0] == .semantic_notice);
+        try std.testing.expectEqualStrings("session resumed", entries[0].semantic_notice.topic);
+        try std.testing.expect(entries[entries.len - 1] != .semantic_notice);
+    }
+    {
+        const before_ms = io_mod.milliTimestamp();
+        var projection = try resume_projection.ResumeProjection.initEmpty(alloc, &source_runtime, before_ms, 1);
+        defer projection.deinit();
+        var labels = Runtime(TestApp).HistoricalSessionLabels{ .workspace_root = app.workspace_root };
+        defer labels.deinit(alloc);
+        var sink = Runtime(TestApp).DetachedHistorySink(@TypeOf(projection)){
+            .app = &app,
+            .projection = &projection,
+            .labels = &labels,
+            .agent = app.agent(),
+        };
+        _ = try Runtime(TestApp).replayWithResumeNotice(&app, app.agent(), &sink, &display, .{ .fork = "src-id" }, &history, &labels);
+        const entries = projection.runtime.notebook.entries.items;
+        try std.testing.expect(entries[0] == .user_turn);
+        try std.testing.expect(entries[entries.len - 2] == .semantic_notice);
+        try std.testing.expectEqualStrings("session forked", entries[entries.len - 2].semantic_notice.topic);
+        try std.testing.expect(entries[entries.len - 2].semantic_notice.created_at_ms >= before_ms);
+    }
 }
 
 test "the app's teardown ends the picker's open before the screen the open serves goes" {

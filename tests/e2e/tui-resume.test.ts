@@ -8151,9 +8151,10 @@ test.skipIf(!tmuxAvailable())(
       await active.sendHexBytes(["07"]);
 
       const updatedNotice = `✓ fx has been updated to v${version} (notes)`;
-      // The notice comes before the replayed conversation, which is taller
-      // than the pane, so it is in the scrollback rather than on screen.
-      await waitForScrollback(active, updatedNotice);
+      // The notice opens and closes the replayed conversation, so even when the
+      // conversation is taller than the pane it stays visible on screen without
+      // scrolling up.
+      await active.waitForText(updatedNotice, TIMEOUT);
       await active.waitForComposer(TIMEOUT);
       const postUpgradeTrace = readFileSync(tracePath, "utf8");
       expect(postUpgradeTrace.slice(traceBeforeUpgrade.length)).not.toContain(
@@ -8161,7 +8162,7 @@ test.skipIf(!tmuxAvailable())(
       );
       const resumed = await active.waitForStableScrollback(
         (scrollback) =>
-          scrollback.includes(updatedNotice) &&
+          countOccurrences(scrollback, updatedNotice) === 2 &&
           scrollback.includes("UPGRADE_CTRL_G_INITIAL_DONE"),
         TIMEOUT,
         250,
@@ -8171,7 +8172,14 @@ test.skipIf(!tmuxAvailable())(
       for (const marker of conversationMarkers) {
         expect(countOccurrences(resumed, marker)).toBe(1);
       }
-      expect(countOccurrences(resumed, updatedNotice)).toBe(1);
+      expect(countOccurrences(resumed, updatedNotice)).toBe(2);
+      expect(resumed.indexOf(updatedNotice)).toBeLessThan(
+        resumed.indexOf(conversationMarkers[0]!),
+      );
+      expect(resumed.lastIndexOf(updatedNotice)).toBeGreaterThan(
+        resumed.indexOf("UPGRADE_CTRL_G_INITIAL_DONE"),
+      );
+      expect(await active.capturePane()).toContain(updatedNotice);
       const noticeEscapes = await active.captureFullScrollbackEscapes();
       expect(noticeEscapes).toContain(
         `(\x1b[4m\x1b]8;;https://fx.sh/changelog#v${version}\x1b\\notes\x1b[0m`,
@@ -12105,11 +12113,11 @@ test.skipIf(!tmuxAvailable())(
 
       // No Ctrl+G is sent; once the update is ready and the quiet window
       // elapses while idle, fx restarts on its own.
-      await waitForScrollback(active, updatedNotice, UPGRADE_TIMEOUT * 2);
+      await active.waitForText(updatedNotice, UPGRADE_TIMEOUT * 2);
       await active.waitForComposer(TIMEOUT);
       const resumed = await active.waitForStableScrollback(
         (scrollback) =>
-          scrollback.includes(updatedNotice) &&
+          countOccurrences(scrollback, updatedNotice) === 2 &&
           scrollback.includes("IDLE_AUTO_LAST_LINE"),
         TIMEOUT,
         250,
@@ -12118,7 +12126,14 @@ test.skipIf(!tmuxAvailable())(
       expect(countOccurrences(resumed, prompt)).toBe(1);
       expect(countOccurrences(resumed, "IDLE_AUTO_FIRST_LINE")).toBe(1);
       expect(countOccurrences(resumed, "IDLE_AUTO_LAST_LINE")).toBe(1);
-      expect(countOccurrences(resumed, updatedNotice)).toBe(1);
+      expect(countOccurrences(resumed, updatedNotice)).toBe(2);
+      expect(resumed.indexOf(updatedNotice)).toBeLessThan(
+        resumed.indexOf("IDLE_AUTO_FIRST_LINE"),
+      );
+      expect(resumed.lastIndexOf(updatedNotice)).toBeGreaterThan(
+        resumed.indexOf("IDLE_AUTO_LAST_LINE"),
+      );
+      expect(await active.capturePane()).toContain(updatedNotice);
       expect(
         readFileSync(argvLogPath, "utf8")
           .trim()
