@@ -7887,7 +7887,7 @@ sys.stdout.write("status=%s reason=%s" % (header["status"], header.get("reason")
     }
   }, 60_000);
 
-  test("a command gets only its own fx mcp call access, never the access an outer fx's command gave this fx, and FX_SOCKET and FX_TOKEN are fx's only with experimental.child_cooperation on", async () => {
+  test("a command gets only its own fx mcp call access, never the access an outer fx's command gave this fx, and FX_SOCKET and FX_TOKEN are fx's only with experimental.child_cooperation on or when they hold an outer fx's access", async () => {
     // An outer fx's command started this fx, so fx's own environment holds that command's access to the outer chat.
     const outer = { FX_SOCKET: "/tmp/fx-mcp-outer/s", FX_TOKEN: "ab".repeat(32), FX_MCP_CALL_SOCKET: "/tmp/fx-mcp-outer/s", FX_MCP_CALL_TOKEN: "ab".repeat(32) };
     // With the experiment off, FX_SOCKET and FX_TOKEN are a person's own, for another tool.
@@ -7906,6 +7906,15 @@ sys.stdout.write("status=%s reason=%s" % (header["status"], header.get("reason")
     }
     const [call] = await runShellCalls(withTools, [{ action: "run", command: callTo("own-socket.txt") }], own);
     expect(call).toContain("exit=0");
+    // An outer fx with the experiment on gave its command the same access
+    // under both pairs: the new names that hold the older names' values are
+    // that fx's, and go with the older names, though this fx gives the
+    // command its own access under the older names.
+    for (const seen of await runShellCalls(withTools, calls, outer)) {
+      expect(seen).toMatch(/socket=\S*fx-mcp-[0-9a-f]+\/s token=[0-9a-f]{64} new=unset\|unset end/);
+      expect(seen).not.toContain(outer.FX_SOCKET);
+      expect(seen).not.toContain(outer.FX_TOKEN);
+    }
 
     // With the experiment on, the same access also goes under FX_SOCKET and
     // FX_TOKEN, and an outer fx's values under them never pass through.
@@ -7924,15 +7933,20 @@ sys.stdout.write("status=%s reason=%s" % (header["status"], header.get("reason")
     for (const seen of await runShellCalls(withoutTools, calls, own)) {
       expect(seen).toContain("socket= token= new=/tmp/own-tool/s|own-token end");
     }
-  }, 180_000);
+    for (const seen of await runShellCalls(withoutTools, calls, outer)) {
+      expect(seen).toContain("socket= token= new=unset|unset end");
+    }
+  }, 240_000);
 
   test.skipIf(!existsSync("/bin/bash"))("a shell's startup files never get the fx mcp call access an outer fx's command gave this fx", async () => {
     // An outer fx's command started this fx. The user's startup files run in the shell fx reads them with, for a
-    // `profile: user` command, and in a terminal's shell before fx's own setup, so each records what it sees.
-    const outer = { FX_MCP_CALL_SOCKET: "/tmp/fx-mcp-outer/s", FX_MCP_CALL_TOKEN: "ab".repeat(32) };
+    // `profile: user` command, and in a terminal's shell before fx's own setup, so each records what it sees. The
+    // outer fx had experimental.child_cooperation on, so its command has the same access under both pairs; this fx
+    // has it off.
+    const outer = { FX_SOCKET: "/tmp/fx-mcp-outer/s", FX_TOKEN: "ab".repeat(32), FX_MCP_CALL_SOCKET: "/tmp/fx-mcp-outer/s", FX_MCP_CALL_TOKEN: "ab".repeat(32) };
     const root = bridgeRoot("bridge-outer-startup-files");
     const seenPath = join(root.workspace, "startup-seen.txt");
-    const record = `printf 'startup socket=%s token=%s end\\n' "$FX_MCP_CALL_SOCKET" "$FX_MCP_CALL_TOKEN" >> '${seenPath}'\n`;
+    const record = `printf 'startup socket=%s token=%s new=%s|%s end\\n' "$FX_MCP_CALL_SOCKET" "$FX_MCP_CALL_TOKEN" "$FX_SOCKET" "$FX_TOKEN" >> '${seenPath}'\n`;
     for (const file of [".bash_profile", ".bashrc"]) writeFileSync(join(root.home, file), record);
     const results = await runShellCalls(root, [
       { action: "run", command: "echo CAPTURED_RAN" },

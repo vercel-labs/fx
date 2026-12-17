@@ -1590,43 +1590,51 @@ test("a process an ended terminal left in its session ends at exit after a full 
   await waitUntilGone([leftPid], Math.max(0, 1_500 - (Date.now() - exitedAt)));
 }, 150_000);
 
-test("a tty command gets its access as FX_SOCKET and FX_TOKEN beside the older names with experimental.child_cooperation on, never an outer fx's, and a person's own FX_SOCKET and FX_TOKEN with it off", async () => {
-  for (const on of [true, false]) {
-    const fixture = createFixture(on ? "fx-tty-names-on-" : "fx-tty-names-off-");
+test("a tty command gets its access as FX_SOCKET and FX_TOKEN beside the older names with experimental.child_cooperation on, never an outer fx's, and with it off a person's own FX_SOCKET and FX_TOKEN, never an outer fx's", async () => {
+  // An outer fx with the experiment on gave its command the same access under
+  // both pairs, and that command started this fx.
+  const outer = { FX_SOCKET: "/tmp/fx-mcp-outer/s", FX_TOKEN: "outer-token", FX_MCP_CALL_SOCKET: "/tmp/fx-mcp-outer/s", FX_MCP_CALL_TOKEN: "outer-token" };
+  // A person's own FX_SOCKET and FX_TOKEN, for another tool.
+  const own = { ...outer, FX_SOCKET: "/tmp/own-tool/s", FX_TOKEN: "own-token" };
+  const cases = [
+    { name: "on", on: true, inherited: outer },
+    { name: "off-own", on: false, inherited: own },
+    { name: "off-outer", on: false, inherited: outer },
+  ];
+  for (const { name, on, inherited } of cases) {
+    const fixture = createFixture(`fx-tty-names-${name}-`);
     if (on) enableChildCooperation(fixture.home);
     const gateway = startFakeGateway([
       ttyRun("shell_tty_names", "printf 'NAMES=%s|%s|%s|%s|\\n' \"${FX_SOCKET-unset}\" \"${FX_TOKEN-unset}\" \"${FX_MCP_CALL_SOCKET-unset}\" \"${FX_MCP_CALL_TOKEN-unset}\""),
       fakeGatewayFinalText("TTY_NAMES_DONE"),
     ]);
     gateways.push(gateway);
-    // On: an outer fx's command started this fx, so fx's own environment
-    // holds that command's access. Off: the new names are a person's own.
-    const inherited = on
-      ? { FX_SOCKET: "/tmp/fx-mcp-outer/s", FX_TOKEN: "outer-token", FX_MCP_CALL_SOCKET: "/tmp/fx-mcp-outer/s", FX_MCP_CALL_TOKEN: "outer-token" }
-      : { FX_SOCKET: "/tmp/own-tool/s", FX_TOKEN: "own-token", FX_MCP_CALL_SOCKET: "/tmp/fx-mcp-outer/s", FX_MCP_CALL_TOKEN: "outer-token" };
     const result = await runFx(["ask", "--json", "Show the terminal's names."], {
       cwd: fixture.workspace,
       env: { ...askEnv(fixture, gateway), ...inherited },
       timeoutMs: TIMEOUT,
     });
-    expect({ on, code: result.code }).toEqual({ on, code: 0 });
+    expect({ name, code: result.code }).toEqual({ name, code: 0 });
     const output = toolResultEnvelope(gateway.requests[1]!.body, "shell_tty_names");
     // The output, not the command's own text, whose values are `%s`.
     const values = output.match(/NAMES=(\/[^|]*|unset)\|([^|]*)\|([^|]*)\|([^|]*)\|/)?.slice(1);
-    expect({ on, found: values !== undefined }).toEqual({ on, found: true });
+    expect({ name, found: values !== undefined }).toEqual({ name, found: true });
     const [socket, token, olderSocket, olderToken] = values!;
     if (on) {
       expect(olderSocket).toStartWith("/");
       expect(olderSocket).not.toBe("/tmp/fx-mcp-outer/s");
       expect(olderToken).toMatch(/^[0-9a-f]{64}$/);
       expect({ socket, token }).toEqual({ socket: olderSocket, token: olderToken });
-    } else {
-      // fx leaves the new names as they are, and with no MCP tools the
-      // bridge registers no command (mcp-stdio.test.ts has the case with tools).
+    } else if (inherited === own) {
+      // fx leaves a person's own new names as they are, and with no MCP tools
+      // the bridge registers no command (mcp-stdio.test.ts has the case with tools).
       expect([socket, token, olderSocket, olderToken]).toEqual(["/tmp/own-tool/s", "own-token", "unset", "unset"]);
+    } else {
+      // New names that hold the older names' values are the outer fx's, and go with them.
+      expect([socket, token, olderSocket, olderToken]).toEqual(["unset", "unset", "unset", "unset"]);
     }
   }
-}, TIMEOUT * 2);
+}, TIMEOUT * 3);
 
 test("FX_SESSION_ID is exported in interactive terminals and cleared for unsaved runs, and the outer chat stays in FX_PARENT_SESSION_ID", async () => {
   const fixture = createFixture("fx-session-id-tty-");

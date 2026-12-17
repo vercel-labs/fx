@@ -12611,7 +12611,7 @@ describe("cli: ask input validation", () => {
     }
   }, 120_000);
 
-  test("with experimental.child_cooperation on, a command gets its access as FX_SOCKET and FX_TOKEN beside the older names, never an outer fx's, and fx session info reads the new pair first, then the older one; with it off, a person's own FX_SOCKET and FX_TOKEN pass through", async () => {
+  test("with experimental.child_cooperation on, a command gets its access as FX_SOCKET and FX_TOKEN beside the older names, never an outer fx's, and fx session info reads the new pair first, then the older one; with it off, a person's own FX_SOCKET and FX_TOKEN pass through, and an outer fx's never do", async () => {
     const home = realpathSync(createIsolatedTestHome());
     const out = join(home, "names");
     mkdirSync(out);
@@ -12639,6 +12639,10 @@ describe("cli: ask input validation", () => {
     const offGateway = startFakeGateway([
       fakeGatewayToolCall("names_off", "shell", { request: { action: "run", command: show("off.txt"), profile: "clean" } }),
       fakeGatewayFinalText("NAMES OFF\n"),
+    ]);
+    const offOuterGateway = startFakeGateway([
+      fakeGatewayToolCall("names_off_outer", "shell", { request: { action: "run", command: show("off-outer.txt"), profile: "clean" } }),
+      fakeGatewayFinalText("NAMES OFF OUTER\n"),
     ]);
     // An outer fx's command started this fx, so fx's own environment holds
     // that command's access under every name.
@@ -12697,9 +12701,17 @@ describe("cli: ask input validation", () => {
       // (mcp-stdio.test.ts has the case with tools), and an outer fx's
       // access under them never passes through.
       expect(names("off.txt")).toEqual({ FX_SOCKET: own.FX_SOCKET, FX_TOKEN: own.FX_TOKEN, FX_MCP_CALL_SOCKET: "unset", FX_MCP_CALL_TOKEN: "unset" });
+
+      // An outer fx with the experiment on gave its command the same access
+      // under both pairs, so the new names that hold the older names' values
+      // are that fx's, and go with the older names.
+      const offOuter = await runFx(["ask", "--json", "Show the names."], { cwd: home, env: envFor(offOuterGateway, outer), timeoutMs: 60_000 });
+      expect({ code: offOuter.code, stderr: offOuter.stderr }).toMatchObject({ code: 0 });
+      expect(names("off-outer.txt")).toEqual({ FX_SOCKET: "unset", FX_TOKEN: "unset", FX_MCP_CALL_SOCKET: "unset", FX_MCP_CALL_TOKEN: "unset" });
     } finally {
       onGateway.stop();
       offGateway.stop();
+      offOuterGateway.stop();
       cleanupIsolatedTestHome(home);
     }
   }, 120_000);
