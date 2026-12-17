@@ -234,6 +234,21 @@ class PlantedPullRequestTests(unittest.TestCase):
             self.problems(),
         )
 
+    def test_planted_same_name_move_with_edits_out_to_a_normal_folder_fails(self) -> None:
+        self.repo.git("switch", "-q", "main")
+        self.repo.write("src/frontend/y.zig", "const y = 1;\n" * 20)
+        self.base = self.repo.commit()
+        self.repo.git("switch", "-q", "pr")
+        self.repo.git("merge", "-q", "--no-edit", "main")
+        self.repo.delete("src/frontend/y.zig")
+        self.repo.write("src/kept/y.zig", "const y = 2;\n")
+        self.repo.git("add", "-A")
+        self.assert_git_sees_no_rename()
+        self.assertEqual(
+            ["src/frontend/y.zig -> src/kept/y.zig: moves a file into or out of src/host/, src/libfx/, src/frontend/, src/bindings/ (deleted, and added with the same name)"],
+            self.problems(),
+        )
+
     def test_planted_same_name_move_with_edits_of_a_map_file_out_of_the_map_fails(self) -> None:
         self.repo.delete("src/old/a.zig")
         self.repo.write("src/kept/a.zig", "const a = 2;\n")
