@@ -8070,7 +8070,7 @@ test "processQueuedPrompt prints no effort notice on Google, Codex, or Grok" {
 
 const toolless_overrides = [_]ModelCapabilityOverride{.{
     .model = "lab/html-only",
-    .capabilities = .{ .catalog_listed = true, .supports_tool_use = false, .context_window = 32_000 },
+    .capabilities = .{ .catalog_listed = true, .refuses_tools = true, .context_window = 32_000 },
 }};
 
 const toolless_notice = "lab/html-only can't use tools, so it replies in text only.";
@@ -8088,7 +8088,7 @@ fn toollessNoticeCount(hooks: *const FakeAgentRuntimeDeps) !usize {
     return count;
 }
 
-test "processQueuedPrompt sends no tools to a model the authoritative catalog lists without tool use" {
+test "processQueuedPrompt sends no tools to a model whose catalog entry refuses them" {
     const alloc = std.testing.allocator;
     const completions = [_]FakeCompletion{.{ .content = "<!DOCTYPE html>" }};
     var gateway = FakeGateway.init(alloc, &completions);
@@ -8099,7 +8099,7 @@ test "processQueuedPrompt sends no tools to a model the authoritative catalog li
     defer hooks.deinit();
     var fixture = PromptFixture{};
     var config = fixture.config();
-    config.provider_capabilities = .{ .authoritative_model_catalog = true, .vision_fallback = true };
+    config.provider_capabilities = .{ .vision_fallback = true };
     config.advertised_tool_names = &terminal_advertised_names;
     config.advertised_functions = &terminal_advertised_functions;
     var job = fixture.job();
@@ -8125,7 +8125,7 @@ test "processQueuedPrompt says why it holds an image back from a model without t
     var images = [_]types.ImageAttachment{image};
     const text_only = [_]ModelCapabilityOverride{.{
         .model = "lab/html-only",
-        .capabilities = .{ .catalog_listed = true, .supports_tool_use = false, .image_input_support = .non_native, .context_window = 32_000 },
+        .capabilities = .{ .catalog_listed = true, .refuses_tools = true, .image_input_support = .non_native, .context_window = 32_000 },
     }};
     var gateway = FakeGateway.init(alloc, &.{});
     defer gateway.deinit();
@@ -8141,7 +8141,7 @@ test "processQueuedPrompt says why it holds an image back from a model without t
     job.images = &images;
     job.authorized_image_catalog = &images;
     var config = fixture.config();
-    config.provider_capabilities = .{ .authoritative_model_catalog = true, .vision_fallback = true };
+    config.provider_capabilities = .{ .vision_fallback = true };
 
     try std.testing.expectError(error.SubscriptionNativeImageUnavailable, runFakePrompt(&gateway, &hooks, config, job));
 
@@ -8153,18 +8153,23 @@ test "processQueuedPrompt says why it holds an image back from a model without t
     try std.testing.expect(said_why);
 }
 
-test "processQueuedPrompt keeps tools when a catalog that is not authoritative lists a model without tool use" {
+test "processQueuedPrompt keeps tools for a model listed without the tool-use tag or a parameter list" {
     const alloc = std.testing.allocator;
     const completions = [_]FakeCompletion{.{ .content = "Done" }};
     var gateway = FakeGateway.init(alloc, &completions);
     defer gateway.deinit();
+    // As SDK and test catalogs list models: a few tags and no parameters.
+    const tagged = [_]ModelCapabilityOverride{.{
+        .model = "lab/html-only",
+        .capabilities = .{ .catalog_listed = true, .supports_tool_use = false, .supports_vision = true, .context_window = 32_000 },
+    }};
     var hooks = FakeAgentRuntimeDeps.init(alloc);
-    hooks.capability_overrides = &toolless_overrides;
-    hooks.available_capability_overrides = &toolless_overrides;
+    hooks.capability_overrides = &tagged;
+    hooks.available_capability_overrides = &tagged;
     defer hooks.deinit();
     var fixture = PromptFixture{};
     var config = fixture.config();
-    config.provider_capabilities = .{};
+    config.provider_capabilities = .{ .authoritative_model_catalog = true };
     config.advertised_tool_names = &terminal_advertised_names;
     config.advertised_functions = &terminal_advertised_functions;
     var job = fixture.job();
@@ -8177,7 +8182,7 @@ test "processQueuedPrompt keeps tools when a catalog that is not authoritative l
     try std.testing.expectEqual(@as(usize, 0), try toollessNoticeCount(&hooks));
 }
 
-test "processQueuedPrompt keeps tools for a model the authoritative catalog lists with tool use" {
+test "processQueuedPrompt keeps tools for a model the catalog lists with tool use" {
     const alloc = std.testing.allocator;
     const completions = [_]FakeCompletion{.{ .content = "Done" }};
     var gateway = FakeGateway.init(alloc, &completions);

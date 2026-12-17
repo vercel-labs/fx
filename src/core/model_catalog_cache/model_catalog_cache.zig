@@ -30,6 +30,7 @@ const StoredEntry = struct {
     model_type: []const u8,
     released: i64 = 0,
     has_tool_use: bool = false,
+    refuses_tools: bool = false,
     has_reasoning: bool = false,
     reasoning_efforts: []const []const u8 = &.{},
     supports_fast_mode: bool = false,
@@ -98,6 +99,7 @@ pub fn encode(alloc: Allocator, writer: *std.Io.Writer, entries: []const Entry) 
             .model_type = entry.model_type,
             .released = entry.released,
             .has_tool_use = entry.has_tool_use,
+            .refuses_tools = entry.refuses_tools,
             .has_reasoning = entry.has_reasoning,
             .reasoning_efforts = efforts,
             .supports_fast_mode = entry.supports_fast_mode,
@@ -167,6 +169,7 @@ fn ownedEntry(alloc: Allocator, stored: StoredEntry) (Allocator.Error || ReadErr
         .model_type = model_type,
         .released = stored.released,
         .has_tool_use = stored.has_tool_use,
+        .refuses_tools = stored.refuses_tools,
         .has_reasoning = stored.has_reasoning,
         .reasoning_efforts = efforts,
         .supports_fast_mode = stored.supports_fast_mode,
@@ -283,6 +286,7 @@ fn fullCatalog(alloc: Allocator) !std.ArrayList(Entry) {
     try rich.reasoning_efforts.append(alloc, types.ReasoningEffort.literal("high"));
     rich.released = 1_765_000_000;
     rich.has_tool_use = true;
+    rich.refuses_tools = true;
     rich.has_reasoning = true;
     rich.supports_fast_mode = true;
     rich.supports_ultrafast_mode = true;
@@ -310,6 +314,7 @@ fn expectSameCatalog(want: []const Entry, got: []const Entry) !void {
         for (a.reasoning_efforts.items, b.reasoning_efforts.items) |x, y| try testing.expect(x.eql(y));
         try testing.expectEqual(a.released, b.released);
         try testing.expectEqual(a.has_tool_use, b.has_tool_use);
+        try testing.expectEqual(a.refuses_tools, b.refuses_tools);
         try testing.expectEqual(a.has_reasoning, b.has_reasoning);
         try testing.expectEqual(a.supports_fast_mode, b.supports_fast_mode);
         try testing.expectEqual(a.supports_ultrafast_mode, b.supports_ultrafast_mode);

@@ -4018,10 +4018,12 @@ fn parseModelCatalogEntry(alloc: std.mem.Allocator, entry: std.json.Value) !?Mod
         0;
 
     const tags_value = entry.object.get("tags");
-    // An entry with no tag list says nothing about tool use, so the model
-    // keeps the tools fx offers; only a tag list without `tool-use` marks a
-    // model that refuses them (`model_capabilities.takesTools`).
-    const has_tool_use = if (tags_value) |tags| tags != .array or tagListContains(tags, "tool-use") else true;
+    const has_tool_use = optionalTagListContains(tags_value, "tool-use");
+    // A catalog that lists no parameters says nothing about tools.
+    const refuses_tools = if (entry.object.get("supported_parameters")) |parameters|
+        parameters == .array and !tagListContains(parameters, "tools")
+    else
+        false;
     var reasoning_efforts = try parseReasoningEfforts(alloc, entry.object.get("reasoning_options"));
     errdefer reasoning_efforts.deinit(alloc);
     const has_reasoning = optionalTagListContains(tags_value, "reasoning") or reasoning_efforts.items.len > 0;
@@ -4051,6 +4053,7 @@ fn parseModelCatalogEntry(alloc: std.mem.Allocator, entry: std.json.Value) !?Mod
         .model_type = owned_model_type,
         .released = released,
         .has_tool_use = has_tool_use,
+        .refuses_tools = refuses_tools,
         .has_reasoning = has_reasoning,
         .reasoning_efforts = reasoning_efforts,
         .supports_fast_mode = supports_fast_mode,
@@ -4271,24 +4274,22 @@ test "parseSortedModelIds prefers tool-use models over unsupported ones" {
     try std.testing.expectEqualStrings("openai/gpt-5", ids.items[1]);
 }
 
-test "a catalog entry without a tag list keeps tool use and a tag list without it does not" {
+test "only a parameter list without tools marks a model that refuses tools" {
     const json_text =
         \\{"object":"list","data":[
-        \\  {"id":"lab/untagged","type":"language"},
-        \\  {"id":"lab/null-tags","type":"language","tags":null},
-        \\  {"id":"lab/no-tags","type":"language","tags":[]},
-        \\  {"id":"lab/html-only","type":"language","tags":["reasoning","vision"]},
-        \\  {"id":"lab/agent","type":"language","tags":["tool-use"]}
+        \\  {"id":"lab/unlisted","type":"language","tags":["reasoning"]},
+        \\  {"id":"lab/html-only","type":"language","tags":["reasoning","vision"],"supported_parameters":["max_tokens","temperature","reasoning"]},
+        \\  {"id":"lab/agent","type":"language","tags":["tool-use"],"supported_parameters":["max_tokens","tools","tool_choice"]},
+        \\  {"id":"lab/odd","type":"language","supported_parameters":"tools"}
         \\]}
     ;
     var catalog = try parseSortedModelCatalog(std.testing.allocator, json_text);
     defer freeModelCatalog(std.testing.allocator, &catalog);
 
-    const takes_none = [_][]const u8{ "lab/no-tags", "lab/html-only" };
+    try std.testing.expectEqual(@as(usize, 4), catalog.items.len);
     for (catalog.items) |entry| {
-        try std.testing.expectEqual(!idsContain(&takes_none, entry.id), entry.has_tool_use);
+        try std.testing.expectEqual(std.mem.eql(u8, entry.id, "lab/html-only"), entry.refuses_tools);
     }
-    try std.testing.expectEqual(@as(usize, 5), catalog.items.len);
 }
 
 fn idsContain(ids: []const []const u8, needle: []const u8) bool {
@@ -4634,7 +4635,7 @@ test "gateway catalog keeps the base model a fast variant names through the pick
 test "gateway catalog controls are explicit ordered and bounded" {
     const json_text =
         \\{"object":"list","data":[
-        \\  {"id":"provider/adversarial","type":"language","tags":["tool-use","reasoning","fast"],"pricing":{"fast":"1"},"reasoning_options":[42,{"type":"toggle","values":["invented"]},{"type":"effort","values":["default","first",7,"bad value","second","third","fourth","fifth","sixth","seventh","eighth","ninth","tenth","eleventh","twelfth","thirteenth","fourteenth","fifteenth","sixteenth","seventeenth"]}],"fast_options":[null,{"type":"budget_tokens"}]},
+        \\  {"id":"provider/adversarial","type":"language","tags":["reasoning","fast"],"pricing":{"fast":"1"},"reasoning_options":[42,{"type":"toggle","values":["invented"]},{"type":"effort","values":["default","first",7,"bad value","second","third","fourth","fifth","sixth","seventh","eighth","ninth","tenth","eleventh","twelfth","thirteenth","fourteenth","fifteenth","sixteenth","seventeenth"]}],"fast_options":[null,{"type":"budget_tokens"}]},
         \\  {"id":"provider/explicit-fast","type":"language","fast_options":[{"type":"toggle"}]},
         \\  {"id":"provider/malformed","type":"language","reasoning_options":{"type":"effort","values":["high"]},"fast_options":{"type":"toggle"}}
         \\ ]}

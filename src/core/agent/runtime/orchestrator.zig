@@ -13385,7 +13385,7 @@ fn processQueuedPromptLoop(
             // The fallback asks the model to call the vision tool, which a
             // model that takes no tools cannot do.
             const vision_fallback = config.provider_capabilities.vision_fallback and deps.tool_registry.lookup("vision") != null and
-                model_capabilities.takesTools(request_capabilities, config.provider_capabilities.authoritative_model_catalog);
+                !request_capabilities.refuses_tools;
             var image_event: image_route.Event = .{ .request_ready = .{
                 .user_images = job.images.len > 0 or user_images.this_turn,
                 .earlier_images = user_images.earlier,
@@ -13441,7 +13441,7 @@ fn processQueuedPromptLoop(
                     diagnostics.recordModelCatalogEvent(true, .image_gate, "model={s} image_support=non_native err=SubscriptionNativeImageUnavailable", .{gateway_model});
                     // A model that takes no tools cannot call the vision tool
                     // either, so the reason is the model, not the provider.
-                    if (!model_capabilities.takesTools(request_capabilities, config.provider_capabilities.authoritative_model_catalog)) {
+                    if (request_capabilities.refuses_tools) {
                         try deps.push_text(deps.ctx, .{ .turn_failure = try overlay_arena.print(toolless_image_line_format, .{gateway_model}) });
                         try deps.push_text(deps.ctx, .{ .turn_failure = "\n" });
                     }
@@ -13625,12 +13625,13 @@ fn processQueuedPromptLoop(
             var sent_effort_labels_buffer: [256]u8 = undefined;
             var sent_effort_labels: std.Io.Writer = .fixed(&sent_effort_labels_buffer);
             const sent_effort_updates = model_capabilities.sentEffortUpdates(provider_opts, request_messages, &sent_effort_labels);
-            // A model the catalog lists without tool use refuses any request
-            // that offers tools, so it gets none and replies in text.
-            // The host shows the notice once in a chat for each model.
-            const takes_tools = model_capabilities.takesTools(request_capabilities, config.provider_capabilities.authoritative_model_catalog);
+            // A model whose catalog entry leaves `tools` out of its parameters
+            // refuses any request that offers tools, so it gets none and
+            // replies in text. The host shows the notice once in a chat for
+            // each model.
+            const takes_tools = !request_capabilities.refuses_tools;
             if (!takes_tools) {
-                debug_trace.eventf("agent", "tools_withheld", step_ctx, "model={s} reason=catalog_lists_no_tool_use", .{gateway_model});
+                debug_trace.eventf("agent", "tools_withheld", step_ctx, "model={s} reason=catalog_refuses_tools", .{gateway_model});
                 if (deps.push_session_notice) |push| try push(deps.ctx, "model", try overlay_arena.print(toolless_notice_format, .{gateway_model}));
             }
             const tool_choice: types.ToolChoice = if (!takes_tools or recovery_strategy == .reconcile_tool)

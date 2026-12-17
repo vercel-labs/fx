@@ -169,6 +169,7 @@ pub const GatewayMetadata = struct {
     supports_fast_mode: bool = false,
     supports_ultrafast_mode: bool = false,
     supports_tool_use: bool = false,
+    refuses_tools: bool = false,
     supports_vision: bool = false,
     supports_file_input: bool = false,
     supports_web_search: bool = false,
@@ -191,6 +192,10 @@ pub const Capabilities = struct {
     catalog_loading: bool = false,
     intrinsic_fast: bool = false,
     supports_tool_use: bool = false,
+    /// True when the catalog lists the parameters the model accepts and
+    /// `tools` is not one of them: a request that offers tools fails, so the
+    /// model gets none and replies in text.
+    refuses_tools: bool = false,
     supports_vision: bool = false,
     supports_file_input: bool = false,
     image_input_support: ImageInputSupport = .unknown,
@@ -238,6 +243,7 @@ pub fn mergeCapabilities(capabilities_value: Capabilities, gateway_metadata: ?Ga
         capabilities.supports_fast_mode = metadata.supports_fast_mode;
         capabilities.supports_ultrafast_mode = metadata.supports_ultrafast_mode;
         capabilities.supports_tool_use = metadata.supports_tool_use;
+        capabilities.refuses_tools = metadata.refuses_tools;
         capabilities.supports_vision = metadata.supports_vision;
         capabilities.supports_file_input = metadata.supports_file_input;
         capabilities.image_input_support = image_route.supportFromCatalog(.{ .listed = .{
@@ -269,24 +275,6 @@ pub fn resolveForApp(comptime App: type, app: *App, model: []const u8) Capabilit
         generic;
     capabilities.intrinsic_fast = capabilities.intrinsic_fast or generic.intrinsic_fast;
     return capabilities;
-}
-
-/// Whether a request may offer tools to the model these capabilities
-/// describe. Only a catalog that lists every model its provider accepts
-/// (`authoritative_model_catalog`) can say a listed model takes none: other
-/// catalogs leave the tag out when they do not know, and their models keep
-/// their tools.
-pub fn takesTools(capabilities: Capabilities, authoritative_catalog: bool) bool {
-    return !(authoritative_catalog and capabilities.catalog_listed and !capabilities.supports_tool_use);
-}
-
-test "only an authoritative catalog listing a model without tool use takes its tools away" {
-    const toolless: Capabilities = .{ .catalog_listed = true, .supports_tool_use = false };
-    try std.testing.expect(!takesTools(toolless, true));
-    try std.testing.expect(takesTools(toolless, false));
-    try std.testing.expect(takesTools(.{ .catalog_listed = true, .supports_tool_use = true }, true));
-    try std.testing.expect(takesTools(.{ .catalog_listed = false, .catalog_loading = true }, true));
-    try std.testing.expect(takesTools(.{}, true));
 }
 
 // A catalog output limit that fills the whole context window cannot bound a real request, and
