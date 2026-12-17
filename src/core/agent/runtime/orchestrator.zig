@@ -5881,30 +5881,34 @@ fn appendProviderExecutedToolResult(
     );
     const prepared = try runtime_execution_memory.prepareToolExecutionOutput(arena, config, max_tool_result_bytes, call, execution, null);
     const safe_tool_output = prepared.model_output;
-    const visible_id = stream_ctx.provisional_statuses.visibleId(call);
+    var scoped_call = call;
+    if (scoped_call.step_order == null and stream_ctx.step_id != 0) {
+        scoped_call.step_order = .{ .step_id = stream_ctx.step_id, .ordinal = 0 };
+    }
+    const visible_id = stream_ctx.provisional_statuses.visibleId(scoped_call);
     const ProviderVisibleLifecycle = struct {
         call: ToolCall,
         status_started: bool,
     };
     var provider_visible_lifecycle: ?ProviderVisibleLifecycle = null;
-    if (stream_ctx.provisional_statuses.hasTerminal(call.id)) {
+    if (stream_ctx.provisional_statuses.hasTerminal(scoped_call.id)) {
         // Its row ended when its result streamed in (`finishStreamedProviderCall`).
     } else if (visible_id) |id| {
-        var visible_call = call;
+        var visible_call = scoped_call;
         visible_call.id = id;
         provider_visible_lifecycle = .{
             .call = visible_call,
             .status_started = true,
         };
-    } else if (runtime_tool_presentation.isProviderSearchAlias(call.name)) {
+    } else if (runtime_tool_presentation.isProviderSearchAlias(scoped_call.name)) {
         provider_visible_lifecycle = .{
-            .call = call,
+            .call = scoped_call,
             .status_started = try runtime_tool_presentation.startToolVisibleLifecycle(
                 deps,
                 arena,
                 turn_id,
                 stream_ctx.provisional_statuses.presentation_group_id,
-                call,
+                scoped_call,
                 null,
                 advertised_dynamic_tool_names,
             ),
@@ -13189,6 +13193,7 @@ fn processQueuedPromptLoop(
             // Each attempt decides it from the request it builds.
             .response_language_hold_until_completion = false,
             .provisional_statuses = .{
+                .step_id = step_ctx.step_id,
                 .presentation_group_id = presentation_group_id,
             },
         };
@@ -18250,6 +18255,7 @@ fn processQueuedPromptLoop(
                 try types.dupeToolCall(call_allocator, tool_call)
             else
                 tool_call;
+            execution_call.step_order = tool_call.step_order;
             const review_attempt_available = action_permission_mode != .auto or
                 turn_review_cache.reviewAttemptAvailable();
             var review_context = buildReviewTurnContext(
@@ -18804,7 +18810,7 @@ fn processQueuedPromptLoop(
                     );
                 };
             }
-            const execution_lifecycle_id = types.ToolLifecycleId{ .turn_id = turn_id, .call_id = execution_call.id };
+            const execution_lifecycle_id = types.ToolLifecycleId{ .turn_id = turn_id, .step_id = step_ctx.step_id, .call_id = execution_call.id };
             const execution_is_command = runtime_tool_presentation.activityKindForCall(deps.tool_registry, tool_call) == .command;
             var execution_error: ?anyerror = null;
             var execution = deps.executeToolCall(.{

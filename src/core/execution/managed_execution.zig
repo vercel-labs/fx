@@ -598,6 +598,7 @@ const Entry = struct {
         const output_chunk_lifecycle_id = if (input.output_chunk_lifecycle_id) |id|
             types.ToolLifecycleId{
                 .turn_id = id.turn_id,
+                .step_id = id.step_id,
                 .call_id = try owned.dupe(u8, id.call_id),
             }
         else

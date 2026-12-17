@@ -169,11 +169,11 @@ pub const StartAdmission = union(enum) {
 
 const LifecycleContext = struct {
     pub fn hash(_: LifecycleContext, id: types.ToolLifecycleId) u64 {
-        return std.hash.Wyhash.hash(id.turn_id, id.call_id);
+        return id.hash();
     }
 
     pub fn eql(_: LifecycleContext, a: types.ToolLifecycleId, b: types.ToolLifecycleId) bool {
-        return a.turn_id == b.turn_id and std.mem.eql(u8, a.call_id, b.call_id);
+        return a.eql(b);
     }
 };
 
@@ -254,9 +254,7 @@ pub const ToolActivityState = struct {
         }
         var iterator = self.records.valueIterator();
         while (iterator.next()) |record_ptr| {
-            if (record_ptr.id.turn_id != id.turn_id or
-                std.mem.eql(u8, record_ptr.id.call_id, id.call_id))
-            {
+            if (record_ptr.id.turn_id != id.turn_id or record_ptr.id.eql(id)) {
                 continue;
             }
             switch (record_ptr.cancellation_presentation) {

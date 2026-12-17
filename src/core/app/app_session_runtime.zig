@@ -5046,6 +5046,7 @@ pub fn Runtime(comptime App: type) type {
             agent.session_persistence.pending_cancelled_command = .{
                 .lifecycle_id = .{
                     .turn_id = id.turn_id,
+                    .step_id = id.step_id,
                     .call_id = call_id,
                 },
             };
