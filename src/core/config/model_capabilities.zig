@@ -48,6 +48,10 @@ pub const ResolvedProviderOptions = struct {
     /// empty. Set for a model that writes them
     /// (`vercel_model_policy.writesProgressUpdates`).
     progress_updates: bool = false,
+    /// The model refuses tools (`Capabilities.refuses_tools`), and so also
+    /// tool calls and tool results in its history: the Gateway request
+    /// writes them as text.
+    tool_history_as_text: bool = false,
 };
 
 /// A session's AI Gateway provider routing: the `provider_order` and
@@ -649,6 +653,7 @@ pub fn resolveProviderOptionsForCapabilities(
     const runs_at = effectiveEffort(capabilities, effort);
     if (!runs_at.isDefault()) resolved.reasoning = runs_at;
     resolved.fast = fast_mode and capabilities.supports_fast_mode;
+    resolved.tool_history_as_text = capabilities.refuses_tools;
     return resolved;
 }
 

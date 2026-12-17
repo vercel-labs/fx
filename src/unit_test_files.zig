@@ -92,7 +92,6 @@ test {
     _ = @import("core/agent/runtime/tool_batch.zig");
     _ = @import("core/agent/runtime/tool_contracts.zig");
     _ = @import("core/agent/runtime/tool_presentation.zig");
-    _ = @import("core/agent/runtime/toolless_history.zig");
     _ = @import("core/agent/runtime/user_hooks.zig");
     _ = @import("core/agent/runtime/vision_contracts.zig");
     _ = @import("core/agent/runtime/vision_executor.zig");

@@ -83,7 +83,6 @@ const image_data = @import("../../images/image_data.zig");
 const runtime_assistant_stream = @import("assistant_stream.zig");
 const runtime_tool_presentation = @import("tool_presentation.zig");
 const runtime_execution_memory = @import("execution_memory.zig");
-const toolless_history = @import("toolless_history.zig");
 const request_image_budget = @import("request_image_budget.zig");
 const execution_memory_helpers = @import("../execution_memory.zig");
 const runtime_agent = @import("agent.zig");
@@ -13569,12 +13568,9 @@ fn processQueuedPromptLoop(
             // The one place context notes join their tool results, before
             // anything measures, observes, or sends the request (D93).
             const noted_messages = try agent_stream_provider.carryContextNotes(overlay_arena, located_messages);
-            // A model that refuses tools also refuses earlier tool calls and
-            // results, as after a switch from a model that used them.
-            const readable_messages = if (request_capabilities.refuses_tools) try toolless_history.asText(overlay_arena, noted_messages) else noted_messages;
-            const request_messages = try with_replyable_conversation_tail(overlay_arena, readable_messages);
-            if (request_messages.ptr != readable_messages.ptr) {
-                debug_trace.eventf("history", "assistant_tail_continued", step_ctx, "messages={d}", .{readable_messages.len});
+            const request_messages = try with_replyable_conversation_tail(overlay_arena, noted_messages);
+            if (request_messages.ptr != noted_messages.ptr) {
+                debug_trace.eventf("history", "assistant_tail_continued", step_ctx, "messages={d}", .{noted_messages.len});
             }
             last_gateway_message_count = gateway_instructions.items.len + request_messages.len;
             var provider_opts = config.requestProviderOptions(try model_capabilities.resolveUltrafastProviderOptions(request_capabilities, job.provider, gateway_model, step_effort, attempt_fast_mode, job.agent_settings.ultrafast_mode), job.agent_settings.gatewayRouting(job.provider));
