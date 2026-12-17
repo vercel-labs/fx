@@ -437,9 +437,8 @@ test {
     _ = @import("core/mods/store.zig");
     _ = @import("core/mods/verbs.zig");
     _ = @import("core/monitor/event.zig");
-    _ = @import("core/monitor/menu.zig");
-    _ = @import("core/monitor/capture.zig");
     _ = @import("core/monitor/line_match.zig");
+    _ = @import("core/monitor/menu.zig");
     _ = @import("core/monitor/monitor.zig");
     _ = @import("core/monitor/output_log.zig");
     _ = @import("core/monitor/saved.zig");
