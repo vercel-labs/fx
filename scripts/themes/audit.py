@@ -28,8 +28,6 @@ The design rules the themes follow:
 - Diffs use the green and red every code tool uses, in every theme. The
   +/- signs carry the meaning, so under deuteranopia the pair only needs to
   stay somewhat apart; on dark the green sits lighter than the red for that.
-- Agent colors stay apart for normal vision and under deuteranopia, since
-  each agent's name is shown with its color.
 - geist uses only Geist color tokens (geist_palette.json, read from
   vercel.com/geist/colors).
 """
@@ -81,7 +79,6 @@ ROLE = {
     "statusline": "quiet", "dim": "quiet",
     "accent": "mark", "list_marker": "mark", "user_card_marker": "mark",
     "diff_added_marker": "mark", "diff_removed_marker": "mark",
-    "agent_1": "read", "agent_2": "read", "agent_3": "read", "agent_4": "read", "agent_5": "read", "agent_6": "read",
     "divider": "edge", "rule": "edge", "quote": "edge",
     "s.keyword": "read", "s.string": "read", "s.number": "read", "s.function": "read", "s.variable": "read",
     "s.type": "read", "s.constant": "read", "s.operator": "read",
@@ -202,10 +199,6 @@ def check(name: str, mode: str, theme: dict) -> list[Finding]:
     pair("diff_added", "diff_removed", "added vs removed", 20, 8)
     pair("green", "red", "success vs error", 20, 8)
     pair("warning", "red", "warning vs error", 10, 10)
-    agents = [f"agent_{i}" for i in range(1, 7) if f"agent_{i}" in s]
-    for i, a in enumerate(agents):
-        for b in agents[i + 1:]:
-            pair(a, b, f"{a} vs {b}", 18, 6)
 
     if "selected_completion" in s and "dim" in s:
         d = color.ciede2000(fg(s["selected_completion"]), fg(s["dim"]))

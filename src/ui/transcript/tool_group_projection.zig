@@ -22,7 +22,6 @@ const toolbox = @import("../../core/tooling/toolbox.zig");
 const tool_result_errors = @import("../../core/tooling/tool_result_errors.zig");
 const file_mutation = @import("../../core/tooling/file_mutation.zig");
 const file_mutation_contract = @import("../../core/tooling/file_mutation_contract.zig");
-const subagent_domain = @import("../../core/subagent/domain.zig");
 const command_replay_store = @import("../../core/session/command_replay_store.zig");
 const read_tool_result_presentation = @import("../../core/tooling/read_tool_result_presentation.zig");
 const mcp_tool_words = @import("../../core/mcp/tool_words.zig");
@@ -3858,7 +3857,6 @@ fn rewordSubagentLead(lead: []const u8, rewordings: []const SubagentRewording) ?
 
 /// A subagent row's phrase in three parts: what comes before the agent
 /// names, the names, one or several joined with ", ", and what follows them.
-/// The parts together are the phrase; only `names` takes agent colors.
 const SubagentRowParts = struct {
     before: []const u8,
     names: []const u8 = "",
@@ -3868,53 +3866,7 @@ const SubagentRowParts = struct {
         if (self.names.len == 0 and self.after.len == 0) return self.before;
         return std.mem.concat(scratch, u8, &.{ self.before, self.names, self.after });
     }
-
-    /// The phrase with each agent name in its theme color, then `restyle`,
-    /// the style around the phrase, so the text after a name keeps its
-    /// color. A theme with no agent colors leaves the phrase as `plain`
-    /// writes it, byte for byte.
-    fn styled(self: SubagentRowParts, scratch: std.mem.Allocator, restyle: []const u8) ![]const u8 {
-        const theme = shared_theme.current();
-        var any = false;
-        var check = std.mem.splitSequence(u8, self.names, ", ");
-        while (check.next()) |name| if (agentNameStyle(theme, name).len > 0) {
-            any = true;
-            break;
-        };
-        if (!any) return self.plain(scratch);
-        var out: std.Io.Writer.Allocating = .init(scratch);
-        writeStyledAgentNames(&out.writer, theme, self, restyle) catch return error.OutOfMemory;
-        return out.toOwnedSlice();
-    }
 };
-
-/// The color of the agent called `name`, or "" for text that is not an
-/// agent's name, such as "subagents", a cut name ("buil..."), or "a
-/// subagent", and for a theme that sets no agent colors.
-fn agentNameStyle(theme: shared_theme.Theme, name: []const u8) []const u8 {
-    if (!subagent_domain.validAgentName(name)) return "";
-    return shared_theme.agentStyle(theme, name);
-}
-
-fn writeStyledAgentNames(writer: *std.Io.Writer, theme: shared_theme.Theme, parts: SubagentRowParts, restyle: []const u8) std.Io.Writer.Error!void {
-    try writer.writeAll(parts.before);
-    var names = std.mem.splitSequence(u8, parts.names, ", ");
-    var first = true;
-    while (names.next()) |name| {
-        if (!first) try writer.writeAll(", ");
-        first = false;
-        const open = agentNameStyle(theme, name);
-        if (open.len == 0) {
-            try writer.writeAll(name);
-            continue;
-        }
-        try writer.writeAll(open);
-        try writer.writeAll(name);
-        try writer.writeAll(shared_theme.closingFor(open));
-        try writer.writeAll(restyle);
-    }
-    try writer.writeAll(parts.after);
-}
 
 /// `lead` split around `agent`, the name the call's arguments give, where
 /// the lead starts or ends with it or is it, as in "reviewer working" or
@@ -3941,9 +3893,7 @@ fn subagentRowPhrase(scratch: std.mem.Allocator, phrase: []const u8, record: *co
     return try parts.plain(scratch);
 }
 
-/// subagentRowPhrase's phrase, in parts, so the row can color the agent
-/// names in it. Core's text, which sessions save and `fx ask` and ACP
-/// print, stays plain; only this row adds color.
+/// subagentRowPhrase's phrase, in parts around the agent names.
 fn subagentRowPhraseParts(scratch: std.mem.Allocator, phrase: []const u8, record: *const ToolDetailRecord, started: bool) !?SubagentRowParts {
     if (!std.mem.eql(u8, record.tool_name, "subagent")) return null;
     if (isPendingRequest(record)) {
@@ -7573,13 +7523,7 @@ fn storyRowText(scratch: std.mem.Allocator, row: *const StoryRow, style: Summary
     const raw_phrase = if (split_failure) |split| split.row else status_phrase;
     const reprojected_phrase = try reprojectTruncatedCommandPhrase(scratch, raw_phrase, row.detail) orelse raw_phrase;
     const full_phrase = try openRowPhrase(scratch, row, try checkRowPhrase(scratch, row, reprojected_phrase) orelse reprojected_phrase);
-    // A subagent row names its agents in their colors. A failed row is in
-    // the failure style, which comes back after each name.
-    const agent_restyle = if (storyCallFailed(row.detail)) style.failure_style else style.text_style;
-    const agent_phrase = if (row.detail) |record| if (try subagentRowPhraseParts(scratch, full_phrase, record, row.starts)) |parts|
-        try parts.styled(scratch, agent_restyle)
-    else
-        null else null;
+    const agent_phrase = if (row.detail) |record| try subagentRowPhrase(scratch, full_phrase, record, row.starts) else null;
     // A web search's row takes its words from the call's arguments, since
     // core's status cuts a long query and names no site (`webSearchRowText`).
     const search_text: ?WebSearchRowText = if (row.web_search) |call| try webSearchRowText(scratch, call, row.web_search_form) else null;
@@ -17640,40 +17584,13 @@ test "repeated bare subagent waits share one row of their own" {
     try std.testing.expectEqualStrings("● Waited for tester", waits.entry_actions.items[0].override.bytes);
 }
 
-/// fx_dark with three agent colors set, for tests that color agent names.
-fn agentColorThemeForTest() shared_theme.Theme {
-    var theme = shared_theme.fx_dark;
-    theme.agent_1_style = "\x1b[38;2;255;0;0m";
-    theme.agent_2_style = "\x1b[1;38;2;0;255;0m";
-    theme.agent_3_style = "\x1b[38;2;0;0;255;48;2;9;9;9m";
-    return theme;
-}
-
-/// `text` without its SGR escapes, in `alloc`.
-fn withoutSgrForTest(alloc: std.mem.Allocator, text: []const u8) ![]u8 {
-    var out: std.ArrayList(u8) = .empty;
-    errdefer out.deinit(alloc);
-    var index: usize = 0;
-    while (index < text.len) {
-        if (std.mem.startsWith(u8, text[index..], "\x1b[")) {
-            if (std.mem.findScalarPos(u8, text, index, 'm')) |end| {
-                index = end + 1;
-                continue;
-            }
-        }
-        try out.append(alloc, text[index]);
-        index += 1;
-    }
-    return out.toOwnedSlice(alloc);
-}
-
 /// The subagent calls of "repeated bare subagent waits share one row of
-/// their own", with a report and a failed message, for agent color tests.
-const AgentColorFixture = struct {
+/// their own", with a report and a failed message.
+const SubagentRowFixture = struct {
     entries: [7]TranscriptEntry,
     details: [7]ToolDetailRecord,
 
-    fn init() AgentColorFixture {
+    fn init() SubagentRowFixture {
         const statuses = [_][]const u8{
             "● sent to reviewer · review the change\n",
             "● sent to tester · run the tests\n",
@@ -17692,7 +17609,7 @@ const AgentColorFixture = struct {
             "{}",
             "{\"action\":\"message\",\"agent\":\"reviewer\",\"message\":\"again\"}",
         };
-        var fixture: AgentColorFixture = undefined;
+        var fixture: SubagentRowFixture = undefined;
         for (&fixture.entries, &fixture.details, statuses, args, 0..) |*entry, *detail, status, arguments_json, index| {
             entry.* = .{ .raw_bytes = .{ .id = @intCast(index + 1), .bytes = status, .class = .tool_status } };
             detail.* = .{
@@ -17707,94 +17624,58 @@ const AgentColorFixture = struct {
     }
 };
 
-test "subagent rows name each agent in its theme color and give the row its style back after it" {
+test "subagent rows show agent names in the row's own style under a shipped theme" {
     const alloc = std.testing.allocator;
-    const style: SummaryStyle = .{ .text_style = "\x1b[2m", .reset_style = "\x1b[0m", .failure_style = "\x1b[31m" };
-    const fixture = AgentColorFixture.init();
-    var builtin = try buildStyled(alloc, &fixture.entries, &fixture.details, 120, style, .{});
-    defer builtin.deinit(alloc);
-
-    const theme = agentColorThemeForTest();
-    shared_theme.activate(theme);
+    var theme_arena = std.heap.ArenaAllocator.init(alloc);
+    defer theme_arena.deinit();
+    shared_theme.activate(try shared_theme.parse(theme_arena.allocator(), shared_theme.namedTheme("geist").?.bytes(false), .{}));
     defer shared_theme.activate(shared_theme.fx_dark);
-    var colored = try buildStyled(alloc, &fixture.entries, &fixture.details, 120, style, .{});
-    defer colored.deinit(alloc);
-    const bytes = colored.entry_actions.items[0].override.bytes;
-    errdefer std.debug.print("group:\n{s}\n", .{bytes});
 
-    const reviewer = shared_theme.agentStyle(theme, "reviewer");
-    const tester = shared_theme.agentStyle(theme, "tester");
-    try std.testing.expect(reviewer.len > 0 and tester.len > 0);
-    const name = struct {
-        fn of(scratch: std.mem.Allocator, open: []const u8, agent: []const u8, restyle: []const u8) ![]const u8 {
-            return std.mem.concat(scratch, u8, &.{ open, agent, shared_theme.closingFor(open), restyle });
-        }
-    }.of;
-    var arena_state = std.heap.ArenaAllocator.init(alloc);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    const expected = [_][]const u8{
-        // Main's message, and its status, which lists several. Reviewer's
-        // row shows its latest message, which failed.
-        try std.mem.concat(arena, u8, &.{ "Messaged ", try name(arena, tester, "tester", style.text_style) }),
-        try std.mem.concat(arena, u8, &.{ "Checked ", try name(arena, reviewer, "reviewer", style.text_style), ", ", try name(arena, tester, "tester", style.text_style) }),
-        // A failed row's words stay in the failure style after the name.
-        try std.mem.concat(arena, u8, &.{ "\x1b[31m", try name(arena, tester, "tester", style.failure_style), " failed" }),
-        try std.mem.concat(arena, u8, &.{ "\x1b[31mCouldn't message ", try name(arena, reviewer, "reviewer", style.failure_style), " (busy)" }),
-    };
-    for (expected) |want| {
+    const style: SummaryStyle = .{ .text_style = "\x1b[2m", .reset_style = "\x1b[0m", .failure_style = "\x1b[31m" };
+    const fixture = SubagentRowFixture.init();
+    var projection = try buildStyled(alloc, &fixture.entries, &fixture.details, 120, style, .{});
+    defer projection.deinit(alloc);
+    const bytes = projection.entry_actions.items[0].override.bytes;
+    errdefer std.debug.print("group:\n{s}\n", .{bytes});
+    for ([_][]const u8{
+        "Messaged tester",
+        "Checked reviewer, tester",
+        "\x1b[31mtester failed",
+        "\x1b[31mCouldn't message reviewer (busy)",
+        "Waited for subagents",
+    }) |want| {
         std.testing.expect(std.mem.find(u8, bytes, want) != null) catch |err| {
             std.debug.print("missing: {f}\n", .{std.zig.fmtString(want)});
             return err;
         };
     }
-    // "subagents" names no agent, so it stays plain.
-    try std.testing.expect(std.mem.find(u8, bytes, "Waited for subagents") != null);
-
-    // The colors change no text and no width.
-    const plain = try withoutSgrForTest(alloc, bytes);
-    defer alloc.free(plain);
-    const builtin_plain = try withoutSgrForTest(alloc, builtin.entry_actions.items[0].override.bytes);
-    defer alloc.free(builtin_plain);
-    try std.testing.expectEqualStrings(builtin_plain, plain);
 }
 
-test "a narrow subagent row clips a colored name without changing its width or leaving the color on" {
+test "subagent rows keep their width and reset styles when clipped under a shipped theme" {
     const alloc = std.testing.allocator;
     const style: SummaryStyle = .{ .text_style = "\x1b[2m", .reset_style = "\x1b[0m", .failure_style = "\x1b[31m" };
-    const fixture = AgentColorFixture.init();
+    const fixture = SubagentRowFixture.init();
+    var theme_arena = std.heap.ArenaAllocator.init(alloc);
+    defer theme_arena.deinit();
+    const geist = try shared_theme.parse(theme_arena.allocator(), shared_theme.namedTheme("geist").?.bytes(false), .{});
+    defer shared_theme.activate(shared_theme.fx_dark);
     for ([_]u16{ 12, 18, 24, 40 }) |cols| {
+        shared_theme.activate(shared_theme.fx_dark);
         var builtin = try buildStyled(alloc, &fixture.entries, &fixture.details, cols, style, .{});
         defer builtin.deinit(alloc);
-        shared_theme.activate(agentColorThemeForTest());
-        const colored = buildStyled(alloc, &fixture.entries, &fixture.details, cols, style, .{});
-        shared_theme.activate(shared_theme.fx_dark);
-        var projection = try colored;
+        shared_theme.activate(geist);
+        var projection = try buildStyled(alloc, &fixture.entries, &fixture.details, cols, style, .{});
         defer projection.deinit(alloc);
+
         var builtin_lines = std.mem.splitScalar(u8, builtin.entry_actions.items[0].override.bytes, '\n');
         var lines = std.mem.splitScalar(u8, projection.entry_actions.items[0].override.bytes, '\n');
         while (lines.next()) |line| {
             const builtin_line = builtin_lines.next().?;
             try std.testing.expect(display_width.visibleWidthIgnoringAnsi(line) <= cols);
             try std.testing.expectEqual(display_width.visibleWidthIgnoringAnsi(builtin_line), display_width.visibleWidthIgnoringAnsi(line));
-            // A styled line ends with a reset, so no color stays on.
             if (std.mem.find(u8, line, "\x1b[") != null) try std.testing.expect(std.mem.endsWith(u8, line, "\x1b[0m"));
         }
         try std.testing.expect(builtin_lines.next() == null);
-    }
-}
-
-test "a builtin theme leaves subagent rows byte for byte as they were" {
-    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    try std.testing.expectEqualStrings("", shared_theme.agentStyle(shared_theme.current(), "reviewer"));
-    const fixture = AgentColorFixture.init();
-    for (fixture.entries, fixture.details) |entry, record| {
-        const phrase = std.mem.trim(u8, entry.raw_bytes.bytes[4..], "\n");
-        const parts = (try subagentRowPhraseParts(arena, phrase, &record, false)).?;
-        try std.testing.expectEqualStrings(try parts.plain(arena), try parts.styled(arena, "\x1b[2m"));
-        try std.testing.expectEqualStrings((try subagentRowPhrase(arena, phrase, &record, false)).?, try parts.styled(arena, "\x1b[2m"));
     }
 }
 
@@ -17835,11 +17716,6 @@ test "subagent row parts find the agent names wherever the row puts them" {
             return err;
         };
     }
-    // A cut roster and a name that is not one stay plain.
-    const theme = agentColorThemeForTest();
-    try std.testing.expectEqualStrings("", agentNameStyle(theme, "buil..."));
-    try std.testing.expectEqualStrings("", agentNameStyle(theme, "a subagent"));
-    try std.testing.expect(agentNameStyle(theme, "builder").len > 0);
 }
 
 test "saved arguments that are not usable leave rows unmerged" {
