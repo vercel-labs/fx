@@ -19173,7 +19173,7 @@ test "processQueuedPrompt sends nothing when the step's credential check finds t
     try std.testing.expectEqualStrings("sub-google-1", hooks.last_credential_refresh_expected_account.?);
 }
 
-test "processQueuedPrompt clears google_sign_in_detail across resend retry so subsequent HTTP error keeps its detail" {
+test "processQueuedPrompt clears sign_in_detail across resend retry so subsequent HTTP error keeps its detail" {
     const alloc = std.testing.allocator;
     const completions = [_]FakeCompletion{
         .{ .status = .unauthorized, .err_body = "{\"error\":{\"message\":\"Invalid token\"}}" },

@@ -715,7 +715,8 @@ pub fn Bindings(comptime App: type) type {
             // only this request sends the login, and the selection stays as
             // it is. Such a login has the request's own account and names no
             // team, so the request keeps its own team.
-            if (decision == .worker_only) return .{ .token = worker_token };
+            const account_checked = refreshed.account_checked;
+            if (decision == .worker_only) return .{ .token = worker_token, .account_checked = account_checked };
             // The login matches the app's current choice, which can be a team
             // the user picked after the request started, so the request sends
             // this team from now on.
@@ -731,6 +732,7 @@ pub fn Bindings(comptime App: type) type {
                 .token = worker_token,
                 .gateway_team = worker_team,
                 .gateway_team_label = worker_team_label,
+                .account_checked = account_checked,
             };
         }
 

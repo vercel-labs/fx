@@ -2255,10 +2255,14 @@ fn missingCredentialResult(
     provider: model_provider.ProviderId,
     preferred: ?credentials.Source,
     definitions: []const configured_provider.Definition,
+    /// Why startup could not load the credential, when it knows, such as an
+    /// older fx that changed the shared fx login.
+    load_failure: ?credentials.LoadFailure,
 ) !PromptRunResult {
     const status = auth_runtime.StatusSnapshot{
         .required_source = auth_runtime.requestedSource(provider, preferred),
         .google_saved_without_active = auth_runtime.googleSavedWithoutActive(alloc, provider),
+        .failure = if (load_failure) |failure| auth_runtime.classifyCredentialFailure(failure.source, failure.err) else null,
     };
     const definition = if (provider == .configured) (configured_provider.Registry{ .definitions = definitions }).get(provider.label()) else null;
     const message = (try status.missingHelpFor(alloc, .cli, definition)).?;
@@ -2470,7 +2474,7 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
             }
             if (auth_runtime.preparationError(auth_runtime.classifyCredentialFailure(failure.source, failure.err))) |err| return err;
         }
-        return missingCredentialResult(alloc, options, startup.provider, startup.credential_source_preference, startup.configured_providers.definitions);
+        return missingCredentialResult(alloc, options, startup.provider, startup.credential_source_preference, startup.configured_providers.definitions, startup.credential_load_failure);
     }
 
     // The presenter outlives the context, so the context joins every subagent before the presenter is freed.
@@ -2669,20 +2673,30 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
             // Startup has usually just read this credential; preparing that
             // read spares a second read of the store, a Keychain helper on macOS.
             var startup_read = startup.takeCredentialRead(ctx.provider, preferred_source, .refresh_if_needed);
-            routed_credential = if (startup_read) |*read|
-                try auth_runtime.prepareReadCredential(alloc, ctx.provider, read)
-            else if (takeStartupRead(&scope, ctx.provider, preferred_source)) |read|
-                try auth_runtime.prepareCredentialRead(alloc, ctx.provider, preferred_source, read.finish())
-            else
-                try auth_runtime.prepareCredential(
+            // Why the read found no credential, when it knows, for the
+            // message: such as an older fx that changed the shared fx login.
+            var read_failure: ?credentials.LoadFailure = null;
+            routed_credential = if (startup_read) |*read| prepared: {
+                read_failure = read.failure;
+                break :prepared try auth_runtime.prepareReadCredential(alloc, ctx.provider, read);
+            } else if (takeStartupRead(&scope, ctx.provider, preferred_source)) |read| prepared: {
+                const finished = read.finish();
+                if (finished) |resolution| read_failure = resolution.failure else |_| {}
+                break :prepared try auth_runtime.prepareCredentialRead(alloc, ctx.provider, preferred_source, finished);
+            } else prepared: {
+                const resolved = credentials.resolveForProvider(
                     alloc,
                     routed_transport.provider(),
                     cfg.secret_store,
+                    .refresh_if_needed,
                     ctx.provider,
                     preferred_source,
                 );
+                if (resolved) |resolution| read_failure = resolution.failure else |_| {}
+                break :prepared try auth_runtime.prepareCredentialRead(alloc, ctx.provider, preferred_source, resolved);
+            };
             if (routed_credential == null) {
-                return missingCredentialResult(alloc, options, ctx.provider, preferred_source, startup.configured_providers.definitions);
+                return missingCredentialResult(alloc, options, ctx.provider, preferred_source, startup.configured_providers.definitions, read_failure);
             }
             break :routed &routed_credential.?;
         };
