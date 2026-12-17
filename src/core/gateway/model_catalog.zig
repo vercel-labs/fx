@@ -57,6 +57,8 @@ pub const Failure = struct {
     category: FailureCategory,
     http_status: ?std.http.Status = null,
     retryable: bool = false,
+    /// For /trace only. The category still decides fallback and the caller's error.
+    cause: ?anyerror = null,
 
     pub fn asError(self: Failure) error{
         AuthenticationRejected,
