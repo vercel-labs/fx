@@ -3795,6 +3795,50 @@ describe("gateway stream lifecycle", () => {
     }
   }, 30_000);
 
+  test.skipIf(!tmuxAvailable())("Ctrl+O escapes a control character in an absolute skill path", async () => {
+    const root = createFixtureRoot("skill-path-heading");
+    const directory = join(root.home, ".fx", "skills", "review\u0085notes");
+    mkdirSync(directory, { recursive: true });
+    writeFileSync(join(directory, "SKILL.md"), "---\nname: review-notes\ndescription: Heading fixture\n---\nSKILL_HEADING_BODY\n");
+    const tape = join(root.root, "heading.fxtape");
+    const gateway = startDynamicFakeGateway((body) => {
+      if (!hasCurrentToolResult(body, "open_notes")) {
+        expect(advertisedSkillOpenKeys(body, "review-notes")).toEqual(["review-notes"]);
+        return fakeGatewayToolCall("open_notes", "toolbox", { open: directory });
+      }
+      expect(toolResultOutput(body, "open_notes")).toContain("SKILL_HEADING_BODY");
+      return fakeGatewayFinalText("SKILL_HEADING_COMPLETE");
+    });
+    let tui: TmuxSession | null = null;
+    try {
+      tui = await TmuxSession.create({
+        cmd: shellQuote(process.env.FX_TEST_PRODUCT_EXE ?? FX_BIN),
+        cwd: root.workspace,
+        env: { ...fixtureEnv(root, gateway, join(root.root, "trace.log")), FX_RECORD: tape },
+        height: 40,
+      });
+      await tui.waitForComposer(15_000);
+      await tui.sendText("Read the review notes skill.");
+      await tui.waitForReplyAndTurnEnd("SKILL_HEADING_COMPLETE", 15_000);
+      const heading = "Read skill review\\u{0085}notes";
+      expect(await tui.captureFullScrollback()).toContain(heading);
+      await tui.sendKeys("C-o");
+      const expanded = await tui.waitForText("esc close", 10_000);
+      await tui.sendKeys("C-o");
+      await tui.waitForComposer(10_000);
+      await tui.sendText("/quit");
+      expect(await tui.waitForSessionEnd(10_000)).toBe(true);
+      tui = null;
+      const written = Buffer.concat(stdoutFrames(tape).map((frame) => frame.payload));
+      expect(written.includes(Buffer.from("\u0085"))).toBe(false);
+      expect(expanded).toContain(heading);
+    } finally {
+      if (tui) await tui.kill();
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  }, 45_000);
+
   test.skipIf(!tmuxAvailable())("skill location calls show names and resource paths in the transcript", async () => {
     const binary = process.env.FX_TEST_PRODUCT_EXE ?? FX_BIN;
     const root = createFixtureRoot("skill-location-labels");

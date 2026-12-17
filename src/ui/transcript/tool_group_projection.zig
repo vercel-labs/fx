@@ -4688,6 +4688,32 @@ test "a group that searches the web, fetches two pages, and searches the saved r
     }
 }
 
+test "skill rows escape C1 in a folder name in compact view and Ctrl+O" {
+    const alloc = std.testing.allocator;
+    const folder = "café\u{0085}notes";
+    const shown = "café\\u{0085}notes";
+    inline for (.{
+        .{ "Loading skill ", "Reading skill ", null },
+        .{ "Loaded skill ", "Read skill ", .completed },
+    }) |case| {
+        const entry = TranscriptEntry{ .raw_bytes = .{ .id = 1, .bytes = "● " ++ case[0] ++ folder ++ "\n", .class = .tool_status } };
+        const detail = ToolDetailRecord{
+            .entry_id = 1,
+            .tool_name = @constCast("toolbox"),
+            .activity_kind = .read,
+            .arguments_json = @constCast("{\"open\":\"/skills/" ++ folder ++ "\"}"),
+            .toolbox_entry = .skill,
+            .outcome = case[2],
+        };
+        const compact = try groupTextForTest(alloc, &.{entry}, &.{detail});
+        defer alloc.free(compact);
+        const expanded = try formatExpandedChild(alloc, entry, &detail);
+        defer alloc.free(expanded);
+        try std.testing.expectEqualStrings("● " ++ case[1] ++ shown, firstLineForTest(compact));
+        try std.testing.expectEqualStrings("● " ++ case[1] ++ shown, expanded);
+    }
+}
+
 test "a row and its Ctrl+O line show a control byte in core's status as its escape, a search's query or a command's" {
     const alloc = std.testing.allocator;
     // Core writes a provider search's query into its status as the model
@@ -7308,8 +7334,8 @@ fn skillReadLabel(reading: bool, count: usize) []const u8 {
     return if (count == 1) "Read skill " else "Read skills ";
 }
 
-/// Use the safe display name, not an opaque location or a path from the
-/// arguments. The stream can name the skill before its arguments are whole.
+/// The display name, not the location or path. Like a file name, it needs
+/// terminal escaping when drawn. It can arrive before the arguments are whole.
 fn skillReadName(scratch: std.mem.Allocator, entry: TranscriptEntry, record: *const ToolDetailRecord) !?[]const u8 {
     if (!toolbox.isCall(record.tool_name) or record.activity_kind != .read) return null;
     if (record.outcome) |outcome| if (outcome != .completed) return null;
@@ -10949,7 +10975,7 @@ pub fn formatExpandedChild(
     const search = if (detail) |record| try webSearchCall(scratch, record) else null;
     const skill = if (detail) |record| try skillReadName(scratch, entry, record) else null;
     const display_phrase = if (skill) |name|
-        try std.mem.concat(scratch, u8, &.{ skillReadLabel(detail.?.outcome == null, 1), name })
+        try scratch.print("{s}{f}", .{ skillReadLabel(detail.?.outcome == null, 1), text_utils.terminalSafe(name) })
     else if (reopened) |call|
         call.phrase
     else if (search) |call|
