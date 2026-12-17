@@ -4205,15 +4205,24 @@ test "only a subagent report's detail carries the report mark" {
         .stored_output_bytes = 9,
     };
     const report_id = try runtime.writeCompletedToolStatusReturningEntryId(alloc, &metrics, .completed, "reviewer completed · Reviewed.", true);
-    try runtime.attachSubagentReportDetail(alloc, report_id, call, result);
+    try runtime.attachSubagentReportDetail(alloc, report_id, call, result, false);
+    const monitor_id = try runtime.writeCompletedToolStatusReturningEntryId(alloc, &metrics, .completed, "from ci · build ok", true);
+    try runtime.attachSubagentReportDetail(alloc, monitor_id, call, result, true);
     const call_id = try runtime.writeCompletedToolStatusReturningEntryId(alloc, &metrics, .failed, "Failed subagent", true);
     try runtime.attachHistoricalToolDetail(alloc, call_id, call, .subagent, result);
 
     const report = runtime.toolDetailForEntry(report_id).?;
     try std.testing.expect(report.subagent_report);
+    try std.testing.expect(!report.from_monitor);
     try std.testing.expectEqual(types.ToolActivityKind.subagent, report.activity_kind.?);
     try std.testing.expectEqualStrings("Reviewed.", report.result.?);
-    try std.testing.expect(!runtime.toolDetailForEntry(call_id).?.subagent_report);
+    // A monitor's message carries the report mark and names its sender.
+    const event = runtime.toolDetailForEntry(monitor_id).?;
+    try std.testing.expect(event.subagent_report);
+    try std.testing.expect(event.from_monitor);
+    const own_call = runtime.toolDetailForEntry(call_id).?;
+    try std.testing.expect(!own_call.subagent_report);
+    try std.testing.expect(!own_call.from_monitor);
 }
 
 test "an MCP call's detail keeps the server and tool core named, live and after a resume" {
@@ -8917,20 +8926,23 @@ pub const TranscriptRuntime = struct {
     }
 
     /// Attaches the detail of a row that shows a subagent's report or
-    /// message to main (src/core/subagent/reports.zig, Row), marked so the
-    /// compact projection never takes it for a call main made.
+    /// message to main, or a monitor's message when `from_monitor`
+    /// (src/core/subagent/reports.zig, Row), marked so the compact
+    /// projection never takes it for a call main made.
     pub fn attachSubagentReportDetail(
         self: *TranscriptRuntime,
         alloc: Allocator,
         entry_id: u32,
         call: types.ToolCall,
         result: types.PersistedToolResult,
+        from_monitor: bool,
     ) !void {
         try self.attachHistoricalToolDetail(alloc, entry_id, call, .subagent, result);
         const detail = self.toolDetailPtr(entry_id) orelse return;
         const detail_before = toolDetailContent(detail);
         defer self.noteToolDetailChange(detail, detail_before);
         detail.subagent_report = true;
+        detail.from_monitor = from_monitor;
         self.markTranscriptContentDirtyFrom(entry_id);
     }
 

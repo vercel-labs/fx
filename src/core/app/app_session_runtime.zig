@@ -6501,7 +6501,7 @@ pub fn Runtime(comptime App: type) type {
                     if (try subagent_reports.row(self.projection.alloc, user)) |shown| {
                         defer shown.deinit(self.projection.alloc);
                         const entry_id = try self.projection.appendToolStatus(shown.outcome, shown.status);
-                        try self.projection.attachSubagentReportDetail(entry_id, subagent_reports.Row.call, shown.result(self.projection.created_at_ms));
+                        try self.projection.attachSubagentReportDetail(entry_id, subagent_reports.Row.call, shown.result(self.projection.created_at_ms), shown.from_monitor);
                         return;
                     }
                     _ = try self.projection.appendUserTurn(user);
@@ -11996,6 +11996,44 @@ test "a resumed cancelled MCP call names the server and tool its session recorde
         try std.testing.expectEqualStrings("echo", detail.mcp_tool.?);
     }
     try std.testing.expectEqual(@as(usize, 1), named);
+}
+
+test "a resumed monitor's messages read as monitor updates, as they do live" {
+    const alloc = std.testing.allocator;
+    var app = try TestApp.init(alloc, "/workspace");
+    defer app.deinit();
+    // The saved turns are all resume has: each a monitor's event, as the
+    // monitor framed it, with no reply between them.
+    const first = agent_frame.monitor_header ++ "{\"agent\":\"PR 6971 CI\",\"child_id\":\"mon-1\",\"source\":\"monitor\",\"message\":\"check 1: pending\"}\n";
+    const second = agent_frame.legacy_monitor_header ++ "{\"agent\":\"PR 6971 CI\",\"child_id\":\"mon-1\",\"source\":\"monitor\",\"message\":\"check 2: passed\"}\n";
+    const history = [_]types.HistoryTurn{
+        .{ .assistant = .{ .user = .{ .text = @constCast(first), .author = .child }, .assistant = @constCast("") } },
+        .{ .assistant = .{ .user = .{ .text = @constCast(second), .author = .child }, .assistant = @constCast("") } },
+    };
+    var source_runtime: transcript_runtime.TranscriptRuntime = .{};
+    defer source_runtime.deinit(alloc);
+    var projection = try resume_projection.ResumeProjection.initEmpty(alloc, &source_runtime, 0, 1);
+    defer projection.deinit();
+    var has_prior_turns = false;
+    try Runtime(TestApp).appendHistoryToDetachedProjection(&app, app.agent(), &projection, &history, &has_prior_turns);
+
+    const details = projection.runtime.notebook.tool_details.items;
+    try std.testing.expectEqual(@as(usize, 2), details.len);
+    for (details) |detail| {
+        try std.testing.expect(detail.subagent_report);
+        try std.testing.expect(detail.from_monitor);
+    }
+    var group = try tool_group_projection.buildStyled(alloc, projection.runtime.notebook.entries.items, details, 120, .{}, .{});
+    defer group.deinit(alloc);
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(alloc);
+    for (group.entry_actions.items) |action| switch (action) {
+        .override => |override| try text.appendSlice(alloc, override.bytes),
+        else => {},
+    };
+    errdefer std.debug.print("rows:\n{s}\n", .{text.items});
+    try std.testing.expect(std.mem.find(u8, text.items, "Got monitor updates") != null);
+    try std.testing.expect(std.mem.find(u8, text.items, "subagent") == null);
 }
 
 test "a resumed fx mcp call row joins its shell call's group with no arguments or result (D99)" {

@@ -411,6 +411,9 @@ pub const Row = struct {
     status: []u8,
     /// The message, or the report's output: the row's full detail. Owned.
     text: []u8,
+    /// Whether a monitor sent it, not a subagent, so a screen names the
+    /// monitor as its sender.
+    from_monitor: bool = false,
 
     /// The call the row shows as: a subagent call with no arguments, so its
     /// detail is the text alone.
@@ -475,7 +478,7 @@ pub fn row(alloc: Allocator, user: types.UserTurn) error{OutOfMemory}!?Row {
         .completed, .cancelled => false,
         .failed, .interrupted, .lost => true,
     } else false;
-    return .{ .outcome = if (failed) .failed else .completed, .status = status, .text = try alloc.dupe(u8, body) };
+    return .{ .outcome = if (failed) .failed else .completed, .status = status, .text = try alloc.dupe(u8, body), .from_monitor = is_monitor };
 }
 
 test "a frame whose agent, outcome, output or message is an array of numbers draws as no row" {
@@ -509,8 +512,28 @@ test "a monitor's event draws as a message from the monitor" {
     try std.testing.expect(std.mem.startsWith(u8, shown.status, "from ci"));
     try std.testing.expectEqualStrings("build ok\nlint ok", shown.text);
     try std.testing.expect(shown.outcome == .completed);
+    // The row says it is a monitor's, so a screen never calls it a subagent's.
+    try std.testing.expect(shown.from_monitor);
     // Typed by the user, the same words are no frame.
     try expectNoRow(alloc, .{ .text = @constCast(frame), .author = .user });
+
+    // Earlier saved sessions wrote another header for command monitors.
+    const legacy = agent_frame.legacy_monitor_header ++ "{\"agent\":\"ci\",\"child_id\":\"shell-1\",\"source\":\"monitor\",\"message\":\"build ok\"}\n";
+    var legacy_row = (try row(alloc, .{ .text = @constCast(legacy), .author = .child })).?;
+    defer legacy_row.deinit(alloc);
+    try std.testing.expect(legacy_row.from_monitor);
+
+    // A subagent's message and report are not a monitor's.
+    const sent = try messageText(alloc, "reviewer", "c1", "need the schema", 4096, null, &.{});
+    defer alloc.free(sent);
+    var note = (try row(alloc, .{ .text = sent, .author = .child })).?;
+    defer note.deinit(alloc);
+    try std.testing.expect(!note.from_monitor);
+    const report = try message(alloc, .{ .agent = "reviewer", .child_id = "c1", .work_id = "w1", .outcome = .completed, .output = "done" }, 4096);
+    defer alloc.free(report);
+    var reported = (try row(alloc, .{ .text = report, .author = .child })).?;
+    defer reported.deinit(alloc);
+    try std.testing.expect(!reported.from_monitor);
 }
 
 test "a completed work the user closed names the close beside the count" {
