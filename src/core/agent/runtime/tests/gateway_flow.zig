@@ -8068,6 +8068,104 @@ test "processQueuedPrompt prints no effort notice on Google, Codex, or Grok" {
     }
 }
 
+const toolless_overrides = [_]ModelCapabilityOverride{.{
+    .model = "lab/html-only",
+    .capabilities = .{ .catalog_listed = true, .supports_tool_use = false, .context_window = 32_000 },
+}};
+
+const toolless_notice = "lab/html-only can't use tools, so it replies in text only.";
+
+/// Counts the session notices about the tools, and fails when the notice also
+/// reached the turn's own text, which repeats in every turn.
+fn toollessNoticeCount(hooks: *const FakeAgentRuntimeDeps) !usize {
+    for (hooks.texts.items) |text| try std.testing.expect(std.mem.find(u8, text, toolless_notice) == null);
+    var count: usize = 0;
+    for (hooks.session_notices.items, hooks.session_notice_topics.items) |text, topic| {
+        if (std.mem.find(u8, text, toolless_notice) == null) continue;
+        try std.testing.expectEqualStrings("model", topic);
+        count += 1;
+    }
+    return count;
+}
+
+test "processQueuedPrompt sends no tools to a model the authoritative catalog lists without tool use" {
+    const alloc = std.testing.allocator;
+    const completions = [_]FakeCompletion{.{ .content = "<!DOCTYPE html>" }};
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    hooks.capability_overrides = &toolless_overrides;
+    hooks.available_capability_overrides = &toolless_overrides;
+    defer hooks.deinit();
+    var fixture = PromptFixture{};
+    var config = fixture.config();
+    config.provider_capabilities = .{ .authoritative_model_catalog = true, .vision_fallback = true };
+    config.advertised_tool_names = &terminal_advertised_names;
+    config.advertised_functions = &terminal_advertised_functions;
+    var job = fixture.job();
+    job.model = @constCast("lab/html-only");
+
+    try runFakePrompt(&gateway, &hooks, config, job);
+
+    try std.testing.expectEqual(@as(usize, 1), gateway.request_bodies.items.len);
+    try expectBodyContains(&gateway, 0, "\"tools\":[]");
+    try expectBodyContains(&gateway, 0, "\"toolChoice\":{\"type\":\"none\"}");
+    try expectBodyNotContains(&gateway, 0, "\"name\":\"shell\"");
+    try std.testing.expectEqual(@as(usize, 1), try toollessNoticeCount(&hooks));
+}
+
+test "processQueuedPrompt keeps tools when a catalog that is not authoritative lists a model without tool use" {
+    const alloc = std.testing.allocator;
+    const completions = [_]FakeCompletion{.{ .content = "Done" }};
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    hooks.capability_overrides = &toolless_overrides;
+    hooks.available_capability_overrides = &toolless_overrides;
+    defer hooks.deinit();
+    var fixture = PromptFixture{};
+    var config = fixture.config();
+    config.provider_capabilities = .{};
+    config.advertised_tool_names = &terminal_advertised_names;
+    config.advertised_functions = &terminal_advertised_functions;
+    var job = fixture.job();
+    job.model = @constCast("lab/html-only");
+
+    try runFakePrompt(&gateway, &hooks, config, job);
+
+    try expectBodyContains(&gateway, 0, "\"name\":\"shell\"");
+    try expectBodyContains(&gateway, 0, "\"toolChoice\":{\"type\":\"auto\"}");
+    try std.testing.expectEqual(@as(usize, 0), try toollessNoticeCount(&hooks));
+}
+
+test "processQueuedPrompt keeps tools for a model the authoritative catalog lists with tool use" {
+    const alloc = std.testing.allocator;
+    const completions = [_]FakeCompletion{.{ .content = "Done" }};
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    const tool_use = [_]ModelCapabilityOverride{.{
+        .model = "lab/html-only",
+        .capabilities = .{ .catalog_listed = true, .supports_tool_use = true, .context_window = 32_000 },
+    }};
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    hooks.capability_overrides = &tool_use;
+    hooks.available_capability_overrides = &tool_use;
+    defer hooks.deinit();
+    var fixture = PromptFixture{};
+    var config = fixture.config();
+    config.provider_capabilities = .{ .authoritative_model_catalog = true };
+    config.advertised_tool_names = &terminal_advertised_names;
+    config.advertised_functions = &terminal_advertised_functions;
+    var job = fixture.job();
+    job.model = @constCast("lab/html-only");
+
+    try runFakePrompt(&gateway, &hooks, config, job);
+
+    try expectBodyContains(&gateway, 0, "\"name\":\"shell\"");
+    try expectBodyContains(&gateway, 0, "\"toolChoice\":{\"type\":\"auto\"}");
+    try std.testing.expectEqual(@as(usize, 0), try toollessNoticeCount(&hooks));
+}
+
 test "processQueuedPrompt notifies once when fast mode drops on a failed catalog" {
     const alloc = std.testing.allocator;
     const completions = [_]FakeCompletion{.{ .content = "Done" }};

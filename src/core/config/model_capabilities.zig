@@ -271,6 +271,24 @@ pub fn resolveForApp(comptime App: type, app: *App, model: []const u8) Capabilit
     return capabilities;
 }
 
+/// Whether a request may offer tools to the model these capabilities
+/// describe. Only a catalog that lists every model its provider accepts
+/// (`authoritative_model_catalog`) can say a listed model takes none: other
+/// catalogs leave the tag out when they do not know, and their models keep
+/// their tools.
+pub fn takesTools(capabilities: Capabilities, authoritative_catalog: bool) bool {
+    return !(authoritative_catalog and capabilities.catalog_listed and !capabilities.supports_tool_use);
+}
+
+test "only an authoritative catalog listing a model without tool use takes its tools away" {
+    const toolless: Capabilities = .{ .catalog_listed = true, .supports_tool_use = false };
+    try std.testing.expect(!takesTools(toolless, true));
+    try std.testing.expect(takesTools(toolless, false));
+    try std.testing.expect(takesTools(.{ .catalog_listed = true, .supports_tool_use = true }, true));
+    try std.testing.expect(takesTools(.{ .catalog_listed = false, .catalog_loading = true }, true));
+    try std.testing.expect(takesTools(.{}, true));
+}
+
 // A catalog output limit that fills the whole context window cannot bound a real request, and
 // omitting the limit lets some providers stop replies at a few thousand tokens.
 const full_window_output_tokens: u32 = 65_536;

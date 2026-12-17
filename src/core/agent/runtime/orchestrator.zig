@@ -198,6 +198,9 @@ const malformed_tool_call_retry_notice = std.fmt.comptimePrint(
     .{ types.malformed_function_call_reason, malformed_tool_call_asking },
 );
 
+/// What fx shows once in a chat for a model that takes no tools, with the model id.
+const toolless_notice_format = "{s} can't use tools, so it replies in text only. Choose another model with /model to read or edit files.";
+
 /// What fx shows once the feedback is spent: the turn failed, and the next
 /// step is the user's.
 const malformed_tool_call_failed_notice = std.fmt.comptimePrint(
@@ -13375,12 +13378,16 @@ fn processQueuedPromptLoop(
             // OneSnapshot).
             const user_images = requestUserImages(recovery_source_messages, current_user_message_index);
             const request_catalog_failure = if (deps.model_catalog_failure) |failure| failure(deps.ctx) else null;
+            // The fallback asks the model to call the vision tool, which a
+            // model that takes no tools cannot do.
+            const vision_fallback = config.provider_capabilities.vision_fallback and deps.tool_registry.lookup("vision") != null and
+                model_capabilities.takesTools(request_capabilities, config.provider_capabilities.authoritative_model_catalog);
             var image_event: image_route.Event = .{ .request_ready = .{
                 .user_images = job.images.len > 0 or user_images.this_turn,
                 .earlier_images = user_images.earlier,
                 .pending_images = pending_image_ids.len > 0,
                 .tool_images = requestHasToolImages(recovery_source_messages),
-                .fallback = config.provider_capabilities.vision_fallback and deps.tool_registry.lookup("vision") != null,
+                .fallback = vision_fallback,
                 .catalog_down = request_catalog_failure != null,
             } };
             var image_decision: ?image_route.Decision = null;
@@ -13608,7 +13615,15 @@ fn processQueuedPromptLoop(
             var sent_effort_labels_buffer: [256]u8 = undefined;
             var sent_effort_labels: std.Io.Writer = .fixed(&sent_effort_labels_buffer);
             const sent_effort_updates = model_capabilities.sentEffortUpdates(provider_opts, request_messages, &sent_effort_labels);
-            const tool_choice: types.ToolChoice = if (recovery_strategy == .reconcile_tool)
+            // A model the catalog lists without tool use refuses any request
+            // that offers tools, so it gets none and replies in text.
+            // The host shows the notice once in a chat for each model.
+            const takes_tools = model_capabilities.takesTools(request_capabilities, config.provider_capabilities.authoritative_model_catalog);
+            if (!takes_tools) {
+                debug_trace.eventf("agent", "tools_withheld", step_ctx, "model={s} reason=catalog_lists_no_tool_use", .{gateway_model});
+                if (deps.push_session_notice) |push| try push(deps.ctx, "model", try overlay_arena.print(toolless_notice_format, .{gateway_model}));
+            }
+            const tool_choice: types.ToolChoice = if (!takes_tools or recovery_strategy == .reconcile_tool)
                 .none
             else if (configured_first_tool_choice_pending and vision_mode != .required)
                 job.agent_settings.first_call_tool_choice
@@ -13619,12 +13634,12 @@ fn processQueuedPromptLoop(
                 .instructions = gateway_instructions.items,
                 .messages = request_messages,
                 .current_turn_messages = within_turn_suffix.items,
-                .tools = .{
+                .tools = if (takes_tools) .{
                     .registry = deps.tool_registry,
                     .advertised_names = config.advertised_tool_names,
                     .advertised_functions = config.advertised_functions,
                     .selected_dynamic = advertised_dynamic_tools,
-                },
+                } else .{},
                 .tool_choice = tool_choice,
                 .vision_mode = vision_mode,
                 .provider_options = provider_opts,
