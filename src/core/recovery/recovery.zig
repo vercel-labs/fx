@@ -236,6 +236,10 @@ pub const State = struct {
     cause: ?Failure.Kind = null,
     /// Its `Failure.cause_text`, empty when it had none. Never saved.
     cause_text: Text = .{},
+    /// fx's own words for why the current sign-in wait started, such as an
+    /// older fx that changed the shared login, which its status names in
+    /// place of "Sign-in expired" through the wait's own resends. Never saved.
+    sign_in_text: Text = .{},
     /// Consecutive failures of `streak_kind`; offline never counts. A
     /// content filter's blocks count here too.
     streak: u8 = 0,
@@ -816,22 +820,23 @@ fn askNotSent(state: *State, cause_text: ?[]const u8, now_ms: u64) Plan {
 }
 
 /// Starts a wait for a sign-in: the status counts from now, names fx's own
-/// words for why when it has them, and `poll` resends once
-/// `sign_in_poll_ms` passes.
+/// words for why when it has them (`State.sign_in_text`), and `poll` resends
+/// once `sign_in_poll_ms` passes.
 fn askSignIn(state: *State, cause_text: ?[]const u8, now_ms: u64) Plan {
     state.asked_ms = now_ms;
-    noteCause(state, .sign_in, cause_text);
+    state.sign_in_text = .{};
+    if (cause_text) |text| if (text.len <= max_cause_text_bytes) {
+        @memcpy(state.sign_in_text.bytes[0..text.len], text);
+        state.sign_in_text.len = @intCast(text.len);
+    };
     return waitForSignInAgain(state, now_ms);
 }
 
 /// Waits for the sign-in again after one of the wait's own resends failed.
-/// It keeps the wait's start and its words for why, so the status counts
-/// the whole wait and names it one way.
+/// It keeps the wait's start, so the status counts the whole wait.
 fn waitForSignInAgain(state: *State, now_ms: u64) Plan {
-    const kept = if (state.cause == .sign_in) state.cause_text else Text{};
     noteCause(state, .sign_in, null);
     state.wait_until_ms = now_ms +| sign_in_poll_ms;
-    state.cause_text = kept;
     state.phase = .need_user;
     state.need = .sign_in;
     state.flowing = false;
@@ -1042,7 +1047,7 @@ fn retryingStatus(state: *const State) Status {
 /// The wait for a sign-in, with how long it has lasted and when it resends.
 fn signInStatus(state: *const State, now_ms: u64) Status {
     const waited = Clock.of(@min((now_ms -| state.asked_ms) / 1000, max_sign_in_wait_seconds));
-    const reason = if (state.cause_text.len > 0) state.cause_text.slice() else "Sign-in expired";
+    const reason = if (state.sign_in_text.len > 0) state.sign_in_text.slice() else "Sign-in expired";
     const text = if (state.polling)
         textOf("{s} · waiting {s} · trying again", .{ reason, waited.slice() })
     else
