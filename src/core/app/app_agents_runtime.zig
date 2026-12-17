@@ -131,6 +131,11 @@ pub const ChildAgent = struct {
     /// that the person last heard waits on them, or 0
     /// (`announceUnansweredApprovals`). Main loop only.
     announced_approval: u64 = 0,
+    /// The `approval_asked` stamp that `approval_reminders` counts follow-up
+    /// reminders for, or 0 (`announceUnansweredApprovals`). Main loop only.
+    reminded_approval: u64 = 0,
+    /// Follow-up reminders sent to the parent for `reminded_approval`. Main loop only.
+    approval_reminders: u8 = 0,
     /// How its last turn ended, which its row and its footer name once none
     /// is going (`LastEnd`). Main loop only.
     last_end: LastEnd = .done,
@@ -2639,9 +2644,12 @@ pub fn Runtime(comptime App: type) type {
                 if (child == app.agent_on_screen) continue;
                 // What this view shows is not asked for again here.
                 if (viewShows(app, child)) continue;
-                // A request main answers is not a wait for the person: the
-                // screen shows no prompt for it and the footer stays quiet.
-                const approval = child.agent.approval_prompt.isActive() and !parentRoutedApproval(app, child);
+                // A request main answers is not a wait for the person while main
+                // can still answer it. Once main left it unanswered after the
+                // reminder (or stopped without completing), show needs approval
+                // so the person can spot it.
+                const approval = child.agent.approval_prompt.isActive() and
+                    (!parentRoutedApproval(app, child) or approvalAbandonedByParent(child));
                 const asks = child.agent.question_prompt.isActive();
                 if (!approval and !asks and !requestWaitsForUser(app, child)) continue;
                 if (!found) {
@@ -4173,17 +4181,25 @@ pub fn Runtime(comptime App: type) type {
             return !parentRoutedApproval(app, child);
         }
 
-        /// Sends the attention signal, once, for each subagent approval its
-        /// parent was to answer but no longer can: the parent was told of it
-        /// and has not answered it, and has no turn going or waiting, no
-        /// event left to apply, and no delivery on its way, so only the
-        /// person can answer it now. Main loop only.
+        /// How many follow-up reminders fx sends when a parent finishes a
+        /// completed turn without answering a pending subagent approval.
+        const max_approval_reminders: u8 = 1;
+
+        fn approvalAbandonedByParent(child: *const ChildAgent) bool {
+            return child.announced_approval != 0 and child.announced_approval == child.approval_asked;
+        }
+
+        /// Reminds a parent once when it ends a completed turn without
+        /// answering a pending subagent approval, then sends the attention
+        /// signal once (and exposes `needs approval` in the footer and list) if
+        /// the parent still leaves it open or stopped without completing. Main
+        /// loop only.
         pub fn announceUnansweredApprovals(app: *App) void {
             for (app.child_agents.items) |child| {
                 const prompt = &child.agent.approval_prompt;
                 if (!prompt.isActive() or prompt.rule_management != null) continue;
                 // Each approval has its own stamp, so one that opens right
-                // after another closed is announced too.
+                // after another closed is reminded and announced too.
                 if (child.announced_approval == child.approval_asked) continue;
                 if (!parentRoutedApproval(app, child)) continue;
                 // The registry, since the prompt stays until the child's next
@@ -4193,7 +4209,27 @@ pub fn Runtime(comptime App: type) type {
                 if (!approvalWaitsNoted(app, child)) continue;
                 if (parentMayAnswer(app, child)) continue;
                 if (!approvalWaitsNoted(app, child)) continue;
+                if (child.reminded_approval != child.approval_asked) {
+                    child.reminded_approval = child.approval_asked;
+                    child.approval_reminders = 0;
+                }
+                const host = hostOf(app, child);
+                const parent = ownerOf(app, host);
+                const parent_completed = if (parent) |owner|
+                    owner.last_turn_outcome == null or owner.last_turn_outcome.? == .completed
+                else
+                    false;
+                if (parent_completed and child.approval_reminders < max_approval_reminders) {
+                    if (host) |parent_host| {
+                        const label = if (prompt.request) |request| request.label else "";
+                        if (parent_host.remindChildApproval(child.id, child.displayName(), label)) {
+                            child.approval_reminders += 1;
+                            continue;
+                        }
+                    }
+                }
                 child.announced_approval = child.approval_asked;
+                if (comptime @hasField(App, "shell")) app.shell.render_requests.request(.footer);
                 if (comptime @hasDecl(App, "dispatchAttentionRequired")) {
                     app.dispatchAttentionRequired(&child.agent, child.agent.worker.activeTurnId(), .permission);
                 }
@@ -4502,8 +4538,9 @@ pub fn Runtime(comptime App: type) type {
                 // (`tests/tla/subagent/ViewWaits.tla` FooterQuietForShown).
                 if (viewShows(app, child)) return .waiting;
                 // A request main answers is main's work, not a wait for the
-                // person, so the list says working, not "needs approval".
-                if (parentRoutedApproval(app, child) and child.agent.approval_prompt.isActive()) return .working;
+                // person, so the list says working until main leaves it
+                // unanswered and we alert the person.
+                if (parentRoutedApproval(app, child) and child.agent.approval_prompt.isActive() and !approvalAbandonedByParent(child)) return .working;
             }
             const last_end: LastEnd = if (target) |child| (if (child.agent.role == .subagent) child.last_end else .done) else .done;
             const state = instanceStateWithMonitors(targetAgent(app, target), requestWaitsForUser(app, target), last_end, worker, monitorsEnabled(app));
@@ -5690,6 +5727,7 @@ pub fn Runtime(comptime App: type) type {
         /// on its way, held by the pacer or not yet drained, so the run ends
         /// when it is saved, or in `settleChildRuns` once nothing is left.
         pub fn noteChildTurnFinished(app: *App, agent: *AppAgent, finished: types.TurnFinished) void {
+            if (comptime @hasField(AppAgent, "last_turn_outcome")) agent.last_turn_outcome = finished.outcome;
             noteLastEnd(app, agent, finished);
             const run = runInFlight(app, agent) orelse userWorkRun(app, agent) orelse return;
             run.ended_as = finished.outcome;
@@ -6729,6 +6767,100 @@ test "an approval main is to answer signals the person only after its note is po
     t.app.main_agent.worker.finishProcessing();
     try std.testing.expectEqual(@as(usize, 1), t.announce());
     try std.testing.expectEqual(@as(usize, 1), t.announce());
+}
+
+test "an approval main leaves unanswered reminds main once before signaling the person" {
+    var t: ApprovalAttentionTest = undefined;
+    try t.init(.parent);
+    defer t.deinit();
+
+    const alloc = std.testing.allocator;
+    var reg = try t.host.managed.state_store.load(alloc);
+    defer reg.deinit(alloc);
+    const work_id_copy = try alloc.dupe(u8, ApprovalAttentionTest.work_id);
+    errdefer alloc.free(work_id_copy);
+    const work_msg_copy = try alloc.dupe(u8, "task");
+    errdefer alloc.free(work_msg_copy);
+    var work = subagent_child_state.ActiveWork{
+        .id = work_id_copy,
+        .message = work_msg_copy,
+        .permission_mode = .ask,
+        .created_at_ms = 1,
+    };
+    defer work.deinit(alloc);
+    try reg.appendPersistent(alloc, "child-1", "worker", "", work);
+    try t.host.managed.state_store.save(alloc, reg);
+    t.child.name = @constCast("worker");
+
+    const Sink = struct {
+        posts: usize = 0,
+        last_text: ?[]u8 = null,
+        fail: bool = false,
+        fn post(raw: ?*anyopaque, _: *subagent_tool_host.Runtime, delivery: subagent_tool_host.Delivery) subagent_tool_host.PostReportError!void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            if (self.fail) return error.AgentGone;
+            self.posts += 1;
+            if (self.last_text) |prev| std.testing.allocator.free(prev);
+            self.last_text = std.testing.allocator.dupe(u8, delivery.message.text) catch return error.OutOfMemory;
+        }
+        fn deinit(self: *@This()) void {
+            if (self.last_text) |prev| std.testing.allocator.free(prev);
+        }
+    };
+    var sink: Sink = .{};
+    defer sink.deinit();
+    t.host.report_sink = .{ .context = &sink, .post_fn = Sink.post };
+
+    try t.register(1);
+    try t.markNoted(1);
+    try t.ask(1);
+
+    // First idle pass after a completed turn posts one reminder and holds the attention signal.
+    try std.testing.expectEqual(@as(usize, 0), t.announce());
+    try std.testing.expectEqual(@as(usize, 1), sink.posts);
+    try std.testing.expect(!ApprovalAttentionTest.Agents.approvalAbandonedByParent(&t.child));
+    try std.testing.expect(std.mem.find(u8, sink.last_text.?, "I still wait for your approval to run: run ls") != null);
+    try std.testing.expect(std.mem.find(u8, sink.last_text.?, "ask_user_question") != null);
+
+    // Second idle pass (main ignored the reminder too) stops reminding and signals the person once.
+    try std.testing.expectEqual(@as(usize, 1), t.announce());
+    try std.testing.expectEqual(@as(usize, 1), sink.posts);
+    try std.testing.expect(ApprovalAttentionTest.Agents.approvalAbandonedByParent(&t.child));
+    try std.testing.expectEqual(@as(usize, 1), t.announce());
+    try std.testing.expectEqual(@as(usize, 1), sink.posts);
+
+    // A second approval gets its own fresh reminder.
+    try t.mainDenies(1);
+    try t.register(2);
+    try t.markNoted(2);
+    try t.ask(2);
+    try std.testing.expect(!ApprovalAttentionTest.Agents.approvalAbandonedByParent(&t.child));
+    try std.testing.expectEqual(@as(usize, 1), t.announce());
+    try std.testing.expectEqual(@as(usize, 2), sink.posts);
+    try std.testing.expectEqual(@as(usize, 2), t.announce());
+    try std.testing.expectEqual(@as(usize, 2), sink.posts);
+
+    // When main's turn was interrupted (e.g. Esc) or failed, do not re-wake main.
+    for ([_]types.TurnPresentationOutcome{ .interrupted, .failed, .paused }, 0..) |outcome, offset| {
+        const id: u64 = 3 + offset;
+        try t.mainDenies(id - 1);
+        t.app.main_agent.last_turn_outcome = outcome;
+        try t.register(id);
+        try t.markNoted(id);
+        try t.ask(id);
+        try std.testing.expectEqual(@as(usize, 3 + offset), t.announce());
+        try std.testing.expectEqual(@as(usize, 2), sink.posts);
+    }
+
+    // When posting a reminder fails, the person hears right away.
+    t.app.main_agent.last_turn_outcome = .completed;
+    sink.fail = true;
+    try t.mainDenies(5);
+    try t.register(6);
+    try t.markNoted(6);
+    try t.ask(6);
+    try std.testing.expectEqual(@as(usize, 6), t.announce());
+    try std.testing.expectEqual(@as(usize, 2), sink.posts);
 }
 
 test "an approval whose note was never posted gives no signal" {
