@@ -3501,9 +3501,9 @@ describe("lean auto mode reliability", () => {
       await activeSession.sendText("Run the marker command.");
       // The 503's Retry-After keeps the wait on screen for three seconds,
       // a warning that counts down to the next try once a second.
-      await activeSession.waitForText("⚠ Waiting for safety review · retrying in 3s (try 2)", TIMEOUT);
-      await activeSession.waitForText("⚠ Waiting for safety review · retrying in 2s (try 2)", TIMEOUT);
-      await activeSession.waitForText("⚠ Waiting for safety review · retrying in 1s (try 2)", TIMEOUT);
+      await activeSession.waitForText("! Waiting for safety review · retrying in 3s (try 2)", TIMEOUT);
+      await activeSession.waitForText("! Waiting for safety review · retrying in 2s (try 2)", TIMEOUT);
+      await activeSession.waitForText("! Waiting for safety review · retrying in 1s (try 2)", TIMEOUT);
       // While the review is sent again, its row is live: its bullet blinks
       // once a second, so the row never looks stuck.
       const resendRow = /^(•| ) Waiting for safety review · retrying \(try 2\)$/;
@@ -3514,7 +3514,7 @@ describe("lean auto mode reliability", () => {
       let lastBullet: string | undefined;
       while (Date.now() < watchUntil) {
         const pane = await activeSession.capturePane();
-        expect(pane).not.toContain("⚠ Waiting for safety review");
+        expect(pane).not.toContain("! Waiting for safety review");
         const matches = pane.split("\n").map((row) => resendRow.exec(row.trimEnd())).filter((match) => match !== null);
         expect(matches).toHaveLength(1);
         const bullet = matches[0]![1];
@@ -3574,7 +3574,7 @@ describe("lean auto mode reliability", () => {
       });
       await activeSession.waitForComposer(TIMEOUT);
       await activeSession.sendText("Run the marker command.");
-      await activeSession.waitForPane((pane) => /⚠ Waiting for safety review · retrying in \d+s \(try 2\)/.test(pane), TIMEOUT);
+      await activeSession.waitForPane((pane) => /! Waiting for safety review · retrying in \d+s \(try 2\)/.test(pane), TIMEOUT);
       // The first Esc arms the stop and the second stops the turn.
       await activeSession.sendKeys("Escape");
       await activeSession.waitForText("esc again to interrupt", TIMEOUT);

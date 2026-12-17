@@ -17226,7 +17226,7 @@ describe("fx ask --json recovery", () => {
           state: "failed",
           attempt: 2,
           cause: "server",
-          message: "⚠ Tool state needs review · malformed tool call during reconciliation · context preserved",
+          message: "! Tool state needs review · malformed tool call during reconciliation · context preserved",
         });
         expect("partial" in json).toBe(false);
       } finally {
@@ -18928,8 +18928,8 @@ describe("cli: ask stream events", () => {
       }
       expect(results.json.code).toBe(1);
       expect(results.stream.code).toBe(1);
-      expect(results.json.stderr).not.toContain("⚠ blocked");
-      expect(results.stream.stderr).not.toContain("⚠ blocked");
+      expect(results.json.stderr).not.toContain("! blocked");
+      expect(results.stream.stderr).not.toContain("! blocked");
       expect(results.stream.stderr).toBe(results.json.stderr);
     },
     TIMEOUT,

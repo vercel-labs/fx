@@ -11997,7 +11997,7 @@ test "processQueuedPrompt rejects content filter before tool execution" {
     try std.testing.expectEqual(@as(usize, 0), hooks.finish_event_count);
     try std.testing.expectEqual(@as(usize, 0), hooks.history_turns.items.len);
     const statuses = hooks.route_recovery_statuses.items;
-    try expectRouteStatus(&hooks, statuses.len - 1, .content_filter, "⚠ blocked · content_filter · content filter");
+    try expectRouteStatus(&hooks, statuses.len - 1, .content_filter, "! blocked · content_filter · content filter");
 }
 
 test "processQueuedPrompt retries replay-safe provider errors before success" {
@@ -13554,7 +13554,7 @@ test "processQueuedPrompt replaces scheduled retry after provider pre-admission 
         &hooks,
         2,
         .terminal_provider_error,
-        "⚠ Network interrupted · test provider serialization failed · stopped after 1 attempt",
+        "! Network interrupted · test provider serialization failed · stopped after 1 attempt",
     );
     try std.testing.expectEqual(@as(usize, 0), hooks.route_recovery_clear_count);
 }
@@ -13869,7 +13869,7 @@ test "processQueuedPrompt ends the turn after three OS errors Zig has no name fo
         &hooks,
         hooks.route_recovery_statuses.items.len - 1,
         .terminal_provider_error,
-        "⚠ Network interrupted · OS error, see /trace · stopped after 3 attempts",
+        "! Network interrupted · OS error, see /trace · stopped after 3 attempts",
     );
 }
 
@@ -13966,7 +13966,7 @@ test "processQueuedPrompt replaces retry status after an invalid replay completi
     try std.testing.expectEqual(@as(usize, 3), hooks.route_recovery_statuses.items.len);
     try expectModuleStatus(&hooks, 0, .waiting, "Connection lost · retrying in ");
     try expectModuleStatus(&hooks, 1, .retrying, "Connection lost · retrying (try 2)");
-    try expectRouteStatus(&hooks, 2, .terminal_provider_error, "⚠ Provider unavailable · invalid provider completion · stopped after 2 attempts");
+    try expectRouteStatus(&hooks, 2, .terminal_provider_error, "! Provider unavailable · invalid provider completion · stopped after 2 attempts");
 }
 
 test "processQueuedPrompt restarts an interrupted response until one completes" {
@@ -14476,7 +14476,7 @@ test "processQueuedPrompt resends a content-filtered request three times when th
     try expectModuleStatus(&hooks, 0, .retrying, "Blocked by the content filter · retrying (1/3)");
     try expectModuleStatus(&hooks, 1, .retrying, "Blocked by the content filter · retrying (2/3)");
     try expectModuleStatus(&hooks, 2, .retrying, "Blocked by the content filter · retrying (3/3)");
-    try expectRouteStatus(&hooks, 3, .content_filter, "⚠ blocked · content_filter: filtered · content filter");
+    try expectRouteStatus(&hooks, 3, .content_filter, "! blocked · content_filter: filtered · content filter");
     try std.testing.expectEqual(@as(usize, 4), hooks.route_recovery_statuses.items[3].attempt);
     try std.testing.expect(needUserText(&hooks) == null);
 }

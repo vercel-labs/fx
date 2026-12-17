@@ -2203,7 +2203,7 @@ test("FXC-1250: turnSettled is false for every live turn row and true once settl
     "• Gateway error · retrying (try 2) · 3s\n\n┃",
     "  Gateway error · retrying (try 2) · 3s\n\n┃",
     "• Gateway error · retrying (try 4) · 1m 20s\n\n┃",
-    "⚠ Connection lost · retrying in 4s (try 2) · 3s\n\n┃",
+    "! Connection lost · retrying in 4s (try 2) · 3s\n\n┃",
     "• Loading skills (3s)\n\n┃",
     "  Refreshing sign-in (12s)\n\n┃",
     "• Working (1m5s)\n\n┃",
@@ -2220,7 +2220,7 @@ test("FXC-1250: turnSettled is false for every live turn row and true once settl
     "• waiting on 3 subagents (12s) · ↓ to view\n\n┃",
     "  waiting on 1 subagent (2s) · ↓ to view\n\n┃",
     "● Running sleep 5\n\n  STARTED\n\n┃",
-    "⚠ Provider unavailable · stopped after 3 attempts\n\n┃",
+    "! Provider unavailable · stopped after 3 attempts\n\n┃",
     "  Thinking about Running a test.\n\n┃",
     "  Starting the server takes a moment.\n\n┃",
     "  Working on the parser takes a moment.\n\n┃",
@@ -2302,14 +2302,14 @@ test("FXC-3826: wrapStaticActivityRow wraps a plain label as wrappedStaticActivi
     // Wider than 3 rows only by its spaces, so its last row draws whole. The Zig test
     // "a static status label wider than its rows only by the spaces at its end draws whole"
     // checks the same label.
-    expect(wrapStaticActivityRow("⚠ aaaa bbbbb ccccc  ", 7, { preserveTrailingContext })).toBe(
-      "⚠ aaaa\n  bbbbb\n  ccccc",
+    expect(wrapStaticActivityRow("! aaaa bbbbb ccccc  ", 7, { preserveTrailingContext })).toBe(
+      "! aaaa\n  bbbbb\n  ccccc",
     );
     // Narrow rows hang no status mark, and at 1 column no indent.
     expect(wrapStaticActivityRow("• abcd", 2, { preserveTrailingContext })).toBe("•\n a\n .");
     expect(wrapStaticActivityRow("• abcd", 1, { preserveTrailingContext })).toBe("•\na\n.");
     // The marker fits the columns after the indent, not the whole row.
-    expect(wrapStaticActivityRow("⚠ Error ", 3, { preserveTrailingContext })).toBe("⚠ E\n  r\n  .");
+    expect(wrapStaticActivityRow("! Error ", 3, { preserveTrailingContext })).toBe("! E\n  r\n  .");
   }
 });
 
@@ -2327,22 +2327,22 @@ test("FXC-2117: turnSettled is false for every recovery.zig live row across blin
   const clocks = ["1s", "1m 12s", "1h 02m"];
 
   const warningRows: Array<{ name: string; label: string; shortLabel?: string }> = [
-    { name: "waiting Offline", label: "⚠ Offline · retrying in 12s (try 2)" },
+    { name: "waiting Offline", label: "! Offline · retrying in 12s (try 2)" },
     ...reasons.flatMap((reason) =>
       clocks.map((clock) => ({
         name: `waiting ${reason} (${clock})`,
-        label: `⚠ ${reason} · retrying in ${clock} (try 3)`,
+        label: `! ${reason} · retrying in ${clock} (try 3)`,
       }))
     ),
     {
       name: "signInStatus polling",
-      label: "⚠ Sign-in expired · waiting 12s · trying again",
-      shortLabel: "⚠ Sign-in expired · waiting 12s",
+      label: "! Sign-in expired · waiting 12s · trying again",
+      shortLabel: "! Sign-in expired · waiting 12s",
     },
     {
       name: "signInStatus waiting",
-      label: "⚠ Sign-in expired · waiting 1m 12s · next try in 4s",
-      shortLabel: "⚠ Sign-in expired · waiting 1m 12s",
+      label: "! Sign-in expired · waiting 1m 12s · next try in 4s",
+      shortLabel: "! Sign-in expired · waiting 1m 12s",
     },
   ];
 
@@ -2392,24 +2392,24 @@ test("FXC-2117: turnSettled is false for every recovery.zig live row across blin
 
 test("FXC-2117: turnSettled is true for recovery.zig stopped need-user and daily-limit rows across narrow wraps", () => {
   const stoppedRows: Array<{ name: string; label: string; shortLabel?: string }> = [
-    { name: "dailyLimitStatus <60s", label: "⚠ Usage limit reached · resets in under a minute" },
-    { name: "dailyLimitStatus h+min", label: "⚠ Usage limit reached · resets in 2 h 15 min", shortLabel: "⚠ Usage limit reached" },
-    { name: "dailyLimitStatus d+h", label: "⚠ Usage limit reached · resets in 26 d 3 h" },
-    { name: "dailyLimitStatus h", label: "⚠ Usage limit reached · resets in 2 h" },
-    { name: "dailyLimitStatus min", label: "⚠ Usage limit reached · resets in 15 min" },
-    { name: "dailyLimitStatus bare", label: "⚠ Usage limit reached" },
-    { name: "needStatus sign_in", label: "⚠ Sign-in expired" },
-    { name: "needStatus quota", label: "⚠ Out of credits" },
+    { name: "dailyLimitStatus <60s", label: "! Usage limit reached · resets in under a minute" },
+    { name: "dailyLimitStatus h+min", label: "! Usage limit reached · resets in 2 h 15 min", shortLabel: "! Usage limit reached" },
+    { name: "dailyLimitStatus d+h", label: "! Usage limit reached · resets in 26 d 3 h" },
+    { name: "dailyLimitStatus h", label: "! Usage limit reached · resets in 2 h" },
+    { name: "dailyLimitStatus min", label: "! Usage limit reached · resets in 15 min" },
+    { name: "dailyLimitStatus bare", label: "! Usage limit reached" },
+    { name: "needStatus sign_in", label: "! Sign-in expired" },
+    { name: "needStatus quota", label: "! Out of credits" },
     {
       name: "needStatus content_filter",
-      label: "⚠ Blocked by the content filter · press Esc and rephrase",
-      shortLabel: "⚠ Blocked by content filter · Esc, then rephrase",
+      label: "! Blocked by the content filter · press Esc and rephrase",
+      shortLabel: "! Blocked by content filter · Esc, then rephrase",
     },
-    { name: "needStatus rejected", label: "⚠ The provider rejected this request · press Esc" },
+    { name: "needStatus rejected", label: "! The provider rejected this request · press Esc" },
     {
       name: "needStatus too_long",
-      label: "⚠ Still too long after compacting · press Esc and shorten your message",
-      shortLabel: "⚠ Still too long · Esc, then shorten it",
+      label: "! Still too long after compacting · press Esc and shorten your message",
+      shortLabel: "! Still too long · Esc, then shorten it",
     },
   ];
 
@@ -2430,29 +2430,29 @@ test("FXC-2117: turnSettled is true for recovery.zig stopped need-user and daily
 
 test("FXC-2117: turnSettled still settles on non-live terminal failure and finished recovery notices", () => {
   const nonLiveTexts = [
-    "⚠ Network interrupted · stopped after 1 attempt\n\n┃",
-    "⚠ Network interrupted · OS error, see /trace · stopped after 3 attempts\n\n┃",
-    "⚠ Connection lost · stopped after 3 attempts\n\n┃",
-    "⚠ Connection lost · stream closed · stopped after 2 attempts\n\n┃",
-    "⚠ Response ended early · stopped after 3 attempts\n\n┃",
-    "⚠ Response ended early · stream interrupted · stopped after 1 attempt\n\n┃",
-    "⚠ Gateway stream timed out · stopped after 2 attempts\n\n┃",
-    "⚠ Provider unavailable · stopped after 3 attempts\n\n┃",
-    "⚠ Provider unavailable · HTTP 503 · no_available_providers: No providers are currently available · stopped after 4 attempts\n\n┃",
-    "⚠ Rate limited · stopped after 2 attempts\n\n┃",
-    "⚠ Rate limited · HTTP 429 · stopped after 3 attempts\n\n┃",
-    "⚠ Authentication expired · stopped after 1 attempt\n\n┃",
-    "⚠ Provider request limit reached · stopped after 1 attempt\n\n┃",
-    "⚠ Saved compaction · stopped after 1 attempt\n\n┃",
-    "⚠ blocked · content filter\n\n┃",
-    "⚠ blocked · content_filter: filtered · content filter\n\n┃",
-    "⚠ Response interrupted · partial output preserved\n\n┃",
-    "⚠ Tool state needs review · context preserved\n\n┃",
-    "⚠ Model response failed\n\n┃",
-    "⚠ Model response recovery ended\n\n┃",
-    "⚠ API access denied · HTTP 403 · Provider: wafer\n\n┃",
-    "⚠ Gateway error · HTTP 502\n\n┃",
-    "⚠ Your team has restricted access to this provider. Contact the owner of the account.\n\n┃",
+    "! Network interrupted · stopped after 1 attempt\n\n┃",
+    "! Network interrupted · OS error, see /trace · stopped after 3 attempts\n\n┃",
+    "! Connection lost · stopped after 3 attempts\n\n┃",
+    "! Connection lost · stream closed · stopped after 2 attempts\n\n┃",
+    "! Response ended early · stopped after 3 attempts\n\n┃",
+    "! Response ended early · stream interrupted · stopped after 1 attempt\n\n┃",
+    "! Gateway stream timed out · stopped after 2 attempts\n\n┃",
+    "! Provider unavailable · stopped after 3 attempts\n\n┃",
+    "! Provider unavailable · HTTP 503 · no_available_providers: No providers are currently available · stopped after 4 attempts\n\n┃",
+    "! Rate limited · stopped after 2 attempts\n\n┃",
+    "! Rate limited · HTTP 429 · stopped after 3 attempts\n\n┃",
+    "! Authentication expired · stopped after 1 attempt\n\n┃",
+    "! Provider request limit reached · stopped after 1 attempt\n\n┃",
+    "! Saved compaction · stopped after 1 attempt\n\n┃",
+    "! blocked · content filter\n\n┃",
+    "! blocked · content_filter: filtered · content filter\n\n┃",
+    "! Response interrupted · partial output preserved\n\n┃",
+    "! Tool state needs review · context preserved\n\n┃",
+    "! Model response failed\n\n┃",
+    "! Model response recovery ended\n\n┃",
+    "! API access denied · HTTP 403 · Provider: wafer\n\n┃",
+    "! Gateway error · HTTP 502\n\n┃",
+    "! Your team has restricted access to this provider. Contact the owner of the account.\n\n┃",
     "✓ Recovered · resumed after provider retry\n\n┃",
     "  Blocked by the content filter. Change your request and send it again.\n\n┃",
     "  Connection lost while inspecting the logs.\n\n┃",
@@ -2595,7 +2595,7 @@ test("FXC-2279: turnSettled keeps without_effort_updates and cause_text live row
     }
 
     for (const clock of clocks) {
-      const causeWait = wrapStaticActivityRow(`⚠ ${causeText} · retrying in ${clock} (try 2)`, cols, {
+      const causeWait = wrapStaticActivityRow(`! ${causeText} · retrying in ${clock} (try 2)`, cols, {
         preserveTrailingContext: true,
       });
       if (turnSettled(`${causeWait}\n\n┃`)) {
@@ -2606,10 +2606,10 @@ test("FXC-2279: turnSettled keeps without_effort_updates and cause_text live row
   expect(liveFailures).toEqual([]);
 
   const terminalRows = [
-    `⚠ ${causeText} for this connection in settings`,
-    `⚠ Gateway stream timed out · ${causeText} for this connection in settings · stopped after 2 attempts`,
+    `! ${causeText} for this connection in settings`,
+    `! Gateway stream timed out · ${causeText} for this connection in settings · stopped after 2 attempts`,
     `✗ Request failed: ${causeText} for this connection in settings`,
-    "⚠ Provider unavailable · stopped after 3 attempts",
+    "! Provider unavailable · stopped after 3 attempts",
   ];
   const unexpectedUnsettled: Array<{ row: string; cols: number; rendered: string }> = [];
   for (const row of terminalRows) {
@@ -2641,14 +2641,14 @@ test.skipIf(!tmuxAvailable())(
       await tui.sendKeys("Enter");
 
       const widePane = await tui.waitForPane(
-        (pane) => /⚠ local did not send a first response within 500 ms; raise timeouts\.first_response_ms · retrying in \d+s \(try \d+\)/.test(pane),
+        (pane) => /! local did not send a first response within 500 ms; raise timeouts\.first_response_ms · retrying in \d+s \(try \d+\)/.test(pane),
         20_000,
       );
       expect(turnSettled(widePane)).toBe(false);
 
       await tui.resizeWindow(60, 30);
       const narrowPane = await tui.waitForPane(
-        (pane) => /⚠ local did not send a first response within 500 ms; raise\s*\n\s*timeouts\.first_response_ms · retrying in \d+s \(try \d+\)/.test(pane),
+        (pane) => /! local did not send a first response within 500 ms; raise\s*\n\s*timeouts\.first_response_ms · retrying in \d+s \(try \d+\)/.test(pane),
         20_000,
       );
       expect(turnSettled(narrowPane)).toBe(false);
@@ -2761,7 +2761,7 @@ test("FXC-2321: turnSettled stays false on live cause_text rows for every connec
       for (const cols of CAUSE_ROW_WIDTHS) {
         const rows = [
           ...["1s", "1m 12s", "1h 02m"].map((clock) =>
-            wrapStaticActivityRow(`⚠ ${cause} · retrying in ${clock} (try 2)`, cols, { preserveTrailingContext: true })
+            wrapStaticActivityRow(`! ${cause} · retrying in ${clock} (try 2)`, cols, { preserveTrailingContext: true })
           ),
           ...[false, true].map((blinkOff) =>
             wrapStaticActivityRow(`• ${cause} · retrying (try 2)`, cols, { preserveTrailingContext: false, blinkOff })
@@ -2787,8 +2787,8 @@ test("FXC-2321: turnSettled stays true on terminal cause_text rows and on a fini
     for (const bound of CAUSE_ROW_BOUNDS) {
       const cause = expiredWaitCause(name, bound);
       const terminalRows = [
-        `⚠ ${cause} for this connection in settings`,
-        `⚠ Gateway stream timed out · ${cause} for this connection in settings · stopped after 2 attempts`,
+        `! ${cause} for this connection in settings`,
+        `! Gateway stream timed out · ${cause} for this connection in settings · stopped after 2 attempts`,
         `✗ Request failed: ${cause} for this connection in settings`,
       ];
       for (const cols of CAUSE_ROW_WIDTHS) {
@@ -2815,7 +2815,7 @@ test.skipIf(!tmuxAvailable())(
     const cases = [
       // Each width breaks the cause row inside its words. A word that ends
       // right at the width stays on its row.
-      { name: "local-test-proxy", firstResponseMs: 1234, width: 60, row: /⚠ local-test-proxy did not send a first response within[\s\S]*· retrying in\s+\d+s\s+\(try \d+\)/ },
+      { name: "local-test-proxy", firstResponseMs: 1234, width: 60, row: /! local-test-proxy did not send a first response within[\s\S]*· retrying in\s+\d+s\s+\(try \d+\)/ },
       { name: "localhost", firstResponseMs: 2000, width: 32, row: /^(?:• |  )localhost did not send a first\s*$/m },
       { name: "local-ollama-node", firstResponseMs: 2000, width: 40, row: /^(?:• |  )local-ollama-node did not send a first\s*$/m },
     ];

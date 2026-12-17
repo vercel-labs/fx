@@ -399,7 +399,7 @@ const LIVE_WAIT_ROW =
 // Fixed-prefix recovery statuses from `src/core/recovery/recovery.zig`.
 const LIVE_TURN_RECOVERY_ROWS = [
   /^(?:•\s+|\s*)(?:Conversation too long ·(?:\s+(?:compacting|retrying)|[ \t]*$)|Resuming the interrupted\b|Signed in · retrying\b|Retrying (?:· retrying\b|\(try \d+\))|Retrying without the effort\b|Blocked by the content filter(?:\s+·|[ \t]*$)|(?:Offline|Connection lost|Unreadable reply|Gateway error|Rate limited) · retrying\b|Gateway refused the login ·(?:\s+retrying|[ \t]*$))/m,
-  /^⚠ (?:(?:Offline|Connection lost|Unreadable reply|Gateway error|Rate limited|Conversation too long|Retrying) · retrying\b|Gateway refused the login ·(?: retrying\b|[ \t]*$)|Sign-in expired · waiting\b)/m,
+  /^! (?:(?:Offline|Connection lost|Unreadable reply|Gateway error|Rate limited|Conversation too long|Retrying) · retrying\b|Gateway refused the login ·(?: retrying\b|[ \t]*$)|Sign-in expired · waiting\b)/m,
 ];
 
 // The cause-text rules read only the status row just above the composer box, never transcript reply text. fx wraps that row to at most `max_static_status_activity_rows` lines (src/ui/footer/render_input.zig).
@@ -455,7 +455,7 @@ function statusRowAboveComposer(pane: string): string[] {
 
 function isLiveCauseStatusRow(row: string[]): boolean {
   const first = row[0];
-  if (first === undefined || !/^(?:⚠ |• |  )/.test(first)) return false;
+  if (first === undefined || !/^(?:! |• |  )/.test(first)) return false;
   // fx breaks a wrapped row at a space, or inside a word wider than the row, so read each break both ways.
   let joined = [first];
   for (const line of row.slice(1)) {

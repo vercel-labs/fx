@@ -5232,7 +5232,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       await session.waitForComposer(TIMEOUT);
       await session.sendText("Recover from provider route failure.");
       // The module's own countdown, refreshed once a second.
-      await session.waitForText("⚠ Gateway error · retrying in 4s (try 2)", TIMEOUT);
+      await session.waitForText("! Gateway error · retrying in 4s (try 2)", TIMEOUT);
       await session.waitForText("retrying in 3s (try 2)", TIMEOUT);
       await session.waitForText("retrying in 2s (try 2)", TIMEOUT);
       await session.waitForText("retrying in 1s (try 2)", TIMEOUT);
@@ -6105,7 +6105,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
 
       await session!.sendText("Keep the canonical fallback through restart.");
       await session!.waitForText(
-        "⚠ Gateway error · retrying in",
+        "! Gateway error · retrying in",
         TIMEOUT,
       );
       expect(queuedGateway.requests).toHaveLength(1);
@@ -6184,7 +6184,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
 
       await session!.sendText("Cancel during provider recovery backoff.");
       await session!.waitForText(
-        /⚠ Gateway error · retrying in \ds \(try 4\)/,
+        /! Gateway error · retrying in \ds \(try 4\)/,
         TIMEOUT,
       );
       await session!.sendInterruptEscapePair(TIMEOUT);

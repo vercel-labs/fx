@@ -38,7 +38,8 @@ pub const NoticeTone = enum {
     warning,
     @"error",
     cancelled,
-    // Renders in the neutral body color so the line reads like a normal response.
+    // Its glyph and topic draw in the notice label slot and its body in the
+    // notice text slot, so the line reads like a normal response.
     neutral,
 };
 
@@ -88,6 +89,10 @@ pub fn noticeGlyph(tone: NoticeTone) []const u8 {
         .neutral => "»",
     };
 }
+
+/// The sign before a warning outside a notice, such as a status row's or a
+/// wait card's: the warning notice's glyph, so every warning reads the same.
+pub const warning_sign = noticeGlyph(.warning) ++ " ";
 
 /// Returns a duplicate with owned topic, body, and detail bytes. The caller frees it
 /// with `freeSemanticNotice` using the same allocator.
@@ -1109,11 +1114,11 @@ pub const RouteRecoveryStatus = struct {
             var words: [ModelFailureDiagnostic.max_bytes]u8 = undefined;
             return std.mem.print(
                 buf,
-                "⚠ {s} · {s} · {s}",
+                warning_sign ++ "{s} · {s} · {s}",
                 .{ cause, diagnostic.humanText(&words), action },
-            ) catch "⚠ Model response failed";
+            ) catch warning_sign ++ "Model response failed";
         }
-        return std.mem.print(buf, "⚠ {s} · {s}", .{ cause, action }) catch "⚠ Model response failed";
+        return std.mem.print(buf, warning_sign ++ "{s} · {s}", .{ cause, action }) catch warning_sign ++ "Model response failed";
     }
 
     fn causeDisplayName(cause: ModelRecoveryCause) []const u8 {
@@ -1137,15 +1142,15 @@ pub const RouteRecoveryStatus = struct {
             var words: [ModelFailureDiagnostic.max_bytes]u8 = undefined;
             return std.mem.print(
                 buf,
-                "⚠ {s} · {s} · stopped after {d} attempt{s}",
+                warning_sign ++ "{s} · {s} · stopped after {d} attempt{s}",
                 .{ name, diagnostic.humanText(&words), self.attempt, plural },
-            ) catch "⚠ Model response recovery ended";
+            ) catch warning_sign ++ "Model response recovery ended";
         }
         return std.mem.print(
             buf,
-            "⚠ {s} · stopped after {d} attempt{s}",
+            warning_sign ++ "{s} · stopped after {d} attempt{s}",
             .{ name, self.attempt, plural },
-        ) catch "⚠ Model response recovery ended";
+        ) catch warning_sign ++ "Model response recovery ended";
     }
 };
 
@@ -1204,7 +1209,7 @@ test "route recovery status carries the module's status and labels with its text
 test "route recovery terminal label names the cause, diagnostic, and attempts" {
     var label_buf: [RouteRecoveryStatus.label_max_bytes]u8 = undefined;
     try std.testing.expectEqualStrings(
-        "⚠ Provider unavailable · HTTP 503 · no_available_providers: No providers are currently available · stopped after 4 attempts",
+        "! Provider unavailable · HTTP 503 · no_available_providers: No providers are currently available · stopped after 4 attempts",
         (RouteRecoveryStatus{
             .kind = .terminal_provider_error,
             .attempt = 4,
@@ -1215,7 +1220,7 @@ test "route recovery terminal label names the cause, diagnostic, and attempts" {
         }).label(&label_buf),
     );
     try std.testing.expectEqualStrings(
-        "⚠ Response ended early · stream interrupted · stopped after 1 attempt",
+        "! Response ended early · stream interrupted · stopped after 1 attempt",
         (RouteRecoveryStatus{
             .kind = .terminal_provider_error,
             .attempt = 1,
@@ -1224,7 +1229,7 @@ test "route recovery terminal label names the cause, diagnostic, and attempts" {
         }).label(&label_buf),
     );
     try std.testing.expectEqualStrings(
-        "⚠ Tool state needs review · context preserved",
+        "! Tool state needs review · context preserved",
         (RouteRecoveryStatus{ .kind = .unsafe_tool_start }).label(&label_buf),
     );
 }
@@ -1251,7 +1256,7 @@ test "recovery reports write the shape fx ask and ACP share" {
         .{ .status = .{ .kind = .failed, .attempt = 2 }, .json = "{\"state\":\"failed\",\"attempt\":2}" },
         .{
             .status = .{ .kind = .unsafe_tool_start, .attempt = 1 },
-            .json = "{\"state\":\"failed\",\"attempt\":1,\"message\":\"⚠ Tool state needs review · context preserved\"}",
+            .json = "{\"state\":\"failed\",\"attempt\":1,\"message\":\"! Tool state needs review · context preserved\"}",
         },
     };
     for (cases) |case| {

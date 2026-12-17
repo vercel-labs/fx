@@ -4539,7 +4539,7 @@ test "core.app_worker_runtime projects route recovery status activity and clears
     switch (app.shell.activityProjection()) {
         .turn_thinking => |thinking| {
             try std.testing.expectEqual(activity_runtime.ActivityProjection.Tone.warning, thinking.tone);
-            try std.testing.expectEqualStrings("⚠ Connection lost · retrying in 4s (try 2) · 3s", thinking.label);
+            try std.testing.expectEqualStrings("! Connection lost · retrying in 4s (try 2) · 3s", thinking.label);
         },
         .none, .tool_slot => return error.TestUnexpectedResult,
     }
@@ -4579,7 +4579,7 @@ test "core.app_worker_runtime clears route recovery activity on clear event but 
     } });
     try tickNoop(&app);
     switch (app.shell.activityProjection()) {
-        .turn_thinking => |thinking| try std.testing.expectEqualStrings("⚠ Provider unavailable · stopped after 3 attempts", thinking.label),
+        .turn_thinking => |thinking| try std.testing.expectEqualStrings("! Provider unavailable · stopped after 3 attempts", thinking.label),
         .none, .tool_slot => return error.TestUnexpectedResult,
     }
 }
@@ -4603,7 +4603,7 @@ test "core.app_worker_runtime replaces a waiting status with its terminal attemp
 
     switch (app.shell.activityProjection()) {
         .turn_thinking => |thinking| try std.testing.expectEqualStrings(
-            "⚠ Provider unavailable · test provider serialization failed · stopped after 1 attempt",
+            "! Provider unavailable · test provider serialization failed · stopped after 1 attempt",
             thinking.label,
         ),
         .none, .tool_slot => return error.TestUnexpectedResult,
@@ -4885,13 +4885,13 @@ test "core.app_worker_runtime projects API status text as sticky status row" {
     var app = FakeApp.init(std.testing.allocator);
     defer app.deinit();
 
-    try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .api_status_text = try std.heap.c_allocator.dupe(u8, "⚠ API access denied · HTTP 403 · Provider: wafer") });
+    try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .api_status_text = try std.heap.c_allocator.dupe(u8, "! API access denied · HTTP 403 · Provider: wafer") });
     try tickNoop(&app);
 
     switch (app.shell.activityProjection()) {
         .turn_thinking => |thinking| {
             try std.testing.expectEqual(activity_runtime.ActivityProjection.Tone.danger, thinking.tone);
-            try std.testing.expectEqualStrings("⚠ API access denied · HTTP 403 · Provider: wafer", thinking.label);
+            try std.testing.expectEqualStrings("! API access denied · HTTP 403 · Provider: wafer", thinking.label);
         },
         .none, .tool_slot => return error.TestUnexpectedResult,
     }

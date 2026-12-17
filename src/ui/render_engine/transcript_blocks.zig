@@ -3544,7 +3544,7 @@ fn renderSemanticNoticeForPresentationInterruptible(
     defer logical.deinit(alloc);
     try logical.appendSlice(alloc, types.noticeGlyph(notice.tone));
     try logical.append(alloc, ' ');
-    // The glyph keeps its slot's weight; the "topic:" after it does not.
+    // The glyph draws bold; the "topic:" after it draws at normal weight.
     const glyph_end = logical.items.len;
     // An empty topic drops the "topic:" label and renders the body alone.
     if (notice.topic.len > 0) {
@@ -5771,7 +5771,9 @@ test "semantic notice renders every tone and resets before following content" {
 test "semantic notice glyph grid regression locks tone markers and lowercase topic" {
     const alloc = std.testing.allocator;
     const styles: Styles = .{
-        .system_notice_label_style = "\x1b[35m",
+        // Bold, as the label slot is by default, so the grid shows that the
+        // topic still draws at normal weight.
+        .system_notice_label_style = "\x1b[1;35m",
         .system_notice_text_style = "\x1b[37m",
         .reset_style = "\x1b[0m",
         .notice_information_style = "\x1b[36m",
@@ -5827,6 +5829,10 @@ test "semantic notice glyph grid regression locks tone markers and lowercase top
         try std.testing.expectEqual(case.glyph_fg, fg_index(grid.cellAt(1, 3).?));
         try std.testing.expectEqual(case.glyph_fg, fg_index(grid.cellAt(1, colon_col).?));
         try std.testing.expectEqual(@as(u8, 7), fg_index(grid.cellAt(1, colon_col + 2).?));
+        // The glyph draws bold in every tone; its topic never does.
+        try std.testing.expect(grid.cellAt(1, 1).?.style.flags.bold);
+        try std.testing.expect(!grid.cellAt(1, 3).?.style.flags.bold);
+        try std.testing.expect(!grid.cellAt(1, colon_col).?.style.flags.bold);
     }
 }
 
@@ -5922,7 +5928,7 @@ test "a warning notice leads with the status line's warning sign" {
         .body = "x",
     }, .{}, 80);
     defer alloc.free(rendered);
-    try std.testing.expect(std.mem.startsWith(u8, rendered, "! "));
+    try std.testing.expect(std.mem.startsWith(u8, rendered, types.warning_sign));
 }
 
 test "semantic notice topics never render the tool-activity bullet or forced capitalization" {

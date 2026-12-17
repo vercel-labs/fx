@@ -15999,7 +15999,7 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
       expect(json.usage).toEqual({ input_tokens: 5, output_tokens: 7 });
       expect(result.signal).toBeNull();
       expect(result.timedOut).toBe(false);
-      expect(json.output).not.toContain("⚠ API error");
+      expect(json.output).not.toContain("! API error");
       expect(json.recovery).toEqual({ state: "recovered", attempt: 3, cause: "server" });
       expect(result.stderr).toMatch(/^\[notice\] Gateway error · retrying in 1s \(try 2\)$/m);
       expect(result.stderr).toMatch(/^\[notice\] Gateway error · retrying \(try 3\)$/m);
@@ -16401,7 +16401,7 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
       expect(json.recovery?.state).toBe("failed");
       expect(json.recovery?.cause).toBe("server");
       expect(json.recovery?.attempt).toBe(2);
-      expect(result.stderr).toContain("[notice] ⚠ Provider unavailable · provider_error: always broken provider · stopped after 2 attempts");
+      expect(result.stderr).toContain("[notice] ! Provider unavailable · provider_error: always broken provider · stopped after 2 attempts");
       expect(gateway.requestCount()).toBe(2);
     } finally {
       gateway.stop();
@@ -17029,7 +17029,7 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
       expect(result.timedOut).toBe(false);
       expect(json.recovery?.state).toBe("failed");
       expect(json.recovery?.message).toContain(
-        "⚠ blocked · content_filter · content filter",
+        "! blocked · content_filter · content filter",
       );
       // Three resends at once, then the fourth block ends the turn.
       expect(gateway.requestCount()).toBe(4);

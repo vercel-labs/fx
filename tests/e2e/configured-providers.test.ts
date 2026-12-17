@@ -1707,7 +1707,7 @@ describe.each(OTHER_PROTOCOLS)("custom connection on $protocol", ({ protocol, fa
       const named = "local did not send a first response within 500 ms; raise timeouts.first_response_ms for this connection in settings";
       // The retry wait is jittered, so the attempt count varies; the text is what is pinned.
       const message: string = JSON.parse(result.stdout).recovery.message;
-      expect(message).toMatch(/^⚠ Network interrupted · .+ · stopped after \d+ attempts$/);
+      expect(message).toMatch(/^! Network interrupted · .+ · stopped after \d+ attempts$/);
       expect(message).toContain(` · ${named} · `);
       expect(result.stderr).toContain(named);
     } finally { f.close(); }
