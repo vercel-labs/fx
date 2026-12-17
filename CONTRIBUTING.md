@@ -73,12 +73,16 @@ Run the tests that cover your change, build fx, and then use `./zig-out/bin/fx` 
 
 ```bash
 zig fmt src/
-zig build
+zig build -Doptimize=ReleaseSafe
+python3 -m scripts.check_stable --run zig-out/bin/fx
 zig build test
+zig build -Dupdate-channel=dev
 cd tests/e2e
 bun install
-bun test cli.test.ts
+FX_E2E_BUILD_CHANNEL=dev bun test cli.test.ts
 ```
+
+`zig build` builds stable fx by default. Use `zig build -Dupdate-channel=dev` to test `experimental.*` settings. The channel you select in your profile affects upgrades only. When you add an experiment, guard its implementation and registration with `src/core/config/experiment_build.zig`'s `included` constant and add a check to `scripts/check_stable.py`. PGSO trains and verifies the stable build. In a mixed test file, prefix a dev-only test name with `[dev-experiment:<name>]` so PGSO excludes that test. The dev CI jobs run the whole file.
 
 Zig unit tests sit in `test` blocks inside the source file they cover, and `zig build test` runs all of them. CI checks formatting with `zig fmt --check src/`. The end-to-end tests run the binary at `zig-out/bin/fx`, so build before you run them. Run only the end-to-end files that cover your change, because CI runs the whole suite on every push. The `tui-*` files drive fx inside tmux.
 
@@ -95,7 +99,7 @@ Every root `tests/e2e/*.test.ts` file needs an entry in the first three files be
 | `tests/e2e/macos-platform-tests.json` | Needed only when the file branches on `process.platform` or `platform()` being `darwin` or `linux` |
 | `tests/e2e/macos-shard-weights.json` | Needed for every root file: the file's macOS run time on CI in seconds, which balances the three pull request macOS shards, for the files in `macos-platform-tests.json`, and the six shards of the scheduled full macOS run (`.github/workflows/macos-e2e.yml`), for every file; `tests/e2e/ci-shards.test.ts` checks that each shard fits its time limit with one retry of its biggest file. A file too long for that sets `"parts"` and imports `describe`, `expect`, and `test` from `./e2e-part` |
 
-The corpus drives the macOS arm64 PGSO build, which profiles fx on the training files, optimizes the code they exercise for speed, and compiles the functions they show to be cold for size. Classify a file as training when it covers common or performance-sensitive behavior. Use verification-only for correctness, recovery, security, or rare behavior that the build must pass without treating it as hot. Use an intentional exclusion only for coverage that is nondeterministic, needs the network or credentials, involves sound, or tests the harness itself, and record the reason. A test added to an existing file inherits that file's classification, and removing a file means removing its entries.
+The corpus drives the macOS arm64 PGSO build, which profiles fx on the training files, optimizes the code they exercise for speed, and compiles the functions they show to be cold for size. Classify a file as training when it covers common or performance-sensitive behavior. Use verification-only for correctness, recovery, security, or rare behavior that the build must pass without treating it as hot. Use an intentional exclusion only for coverage that requires a dev build, is nondeterministic, needs the network or credentials, involves sound, or tests the harness itself, and record the reason. A test added to an existing file inherits that file's classification, and removing a file means removing its entries.
 
 ### Reproduce a rendering bug
 

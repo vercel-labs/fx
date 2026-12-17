@@ -36,8 +36,8 @@ const capture = @import("capture.zig");
 pub const CaptureConfig = capture.Config;
 pub const menu = @import("menu.zig");
 
-/// The browser shell can return a result but cannot keep a process running.
-pub const supported = !@import("../hosts/target.zig").is_wasm;
+/// Stable omits monitors. The browser shell cannot keep a process running.
+pub const supported = @import("../config/experiment_build.zig").included and !@import("../hosts/target.zig").is_wasm;
 
 /// The most monitors one agent runs at once.
 pub const max_monitors = saved.max_entries;

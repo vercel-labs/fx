@@ -16,7 +16,8 @@ const build_options = @import("build_options");
 const config_runtime = @import("../core/config/config_runtime.zig");
 const profile_paths = @import("../core/shared/profile_paths.zig");
 const text_utils = @import("../core/shared/text_utils.zig");
-const mods_mod = if (build_options.libfx) struct {} else @import("../core/mods/mods.zig");
+const mods_included = @import("../core/config/experiment_build.zig").native;
+const mods_mod = if (mods_included) @import("../core/mods/mods.zig") else struct {};
 
 const Allocator = std.mem.Allocator;
 const McpServerConfig = mcp_contract.McpServerConfig;
@@ -35,14 +36,14 @@ pub fn configPathFromHome(alloc: Allocator, home: []const u8) ![]u8 {
 pub const NativeConfigs = struct {
     configs: std.ArrayList(McpServerConfig) = .empty,
     diagnostics: std.ArrayList(project_config.WorkspaceDiagnostic) = .empty,
-    mod_pins: if (build_options.libfx) struct {} else ?mods_mod.ModPins = if (build_options.libfx) .{} else null,
-    mods_root: if (build_options.libfx) struct {} else ?[]u8 = if (build_options.libfx) .{} else null,
+    mod_pins: if (!mods_included) struct {} else ?mods_mod.ModPins = if (!mods_included) .{} else null,
+    mods_root: if (!mods_included) struct {} else ?[]u8 = if (!mods_included) .{} else null,
 
     pub fn deinit(self: *NativeConfigs, alloc: Allocator) void {
         freeConfigs(alloc, &self.configs);
         for (self.diagnostics.items) |*diagnostic| diagnostic.deinit(alloc);
         self.diagnostics.deinit(alloc);
-        if (comptime !build_options.libfx) {
+        if (comptime mods_included) {
             if (self.mod_pins) |*pins| pins.deinit(alloc);
             if (self.mods_root) |root| alloc.free(root);
         }
@@ -59,10 +60,10 @@ pub fn loadModServersForProfile(
     home: []const u8,
     profile: []const McpServerConfig,
     diagnostics: ?*std.ArrayList(project_config.WorkspaceDiagnostic),
-    out_pins: if (build_options.libfx) struct {} else *?mods_mod.ModPins,
-    out_mods_root: if (build_options.libfx) struct {} else *?[]u8,
+    out_pins: if (!mods_included) struct {} else *?mods_mod.ModPins,
+    out_mods_root: if (!mods_included) struct {} else *?[]u8,
 ) error{OutOfMemory}!std.ArrayList(McpServerConfig) {
-    if (comptime build_options.libfx) {
+    if (comptime !mods_included) {
         _ = .{ home, profile, diagnostics, out_pins, out_mods_root };
         return .empty;
     }
@@ -171,7 +172,7 @@ fn loadStampedParts(alloc: Allocator, workspace_root: []const u8, home: ?[]const
         const config_path = try configPathFromHome(alloc, dir);
         defer alloc.free(config_path);
         profile = try readProfileStamped(alloc, config_path, &loaded.diagnostics, &parts.profile);
-        if (comptime !build_options.libfx) {
+        if (comptime mods_included) {
             mod_configs = try loadModServersForProfile(alloc, dir, profile.items, &loaded.diagnostics, &loaded.mod_pins, &loaded.mods_root);
             // The mods as the pins took them; when they could not be pinned, none loads, and the mods stamp as
             // they are now.
@@ -262,7 +263,7 @@ fn keepCancel(err: anyerror) void {
 /// The installed mods as they are now (`mod_pins.computeStamp`), or null where no mod loads: in libfx, or with
 /// `experimental.mods` off.
 fn modsOnDisk(alloc: Allocator, home: []const u8) ?u64 {
-    if (comptime build_options.libfx) return null;
+    if (comptime !mods_included) return null;
     if (!experiments.on(.mods)) return null;
     const mods_dir = profile_paths.modsDir(alloc, home) catch |err| return config_stamp.failure(err);
     defer alloc.free(mods_dir);
@@ -381,9 +382,9 @@ pub fn loadHost(
     if (extras.reuse) |h| reuse: {
         // Only the servers whose config changed restart. The host owns the
         // notes either way.
-        var cloned_pins: if (build_options.libfx) struct {} else ?mods_mod.ModPins = if (build_options.libfx) .{} else null;
-        defer if (comptime !build_options.libfx) if (cloned_pins) |*p| p.deinit(h.gpa);
-        if (comptime !build_options.libfx) {
+        var cloned_pins: if (!mods_included) struct {} else ?mods_mod.ModPins = if (!mods_included) .{} else null;
+        defer if (comptime mods_included) if (cloned_pins) |*p| p.deinit(h.gpa);
+        if (comptime mods_included) {
             // Without its own copy of the pins, the reloaded host would start
             // mod servers that no pin protects, so a new host takes `loaded`'s
             // pins instead (`tests/tla/mods/ModServe.tla` ServersPinned).
@@ -399,8 +400,8 @@ pub fn loadHost(
             loaded.configs.items,
             &inherited,
             try renderNotes(alloc, loaded.diagnostics.items),
-            if (build_options.libfx) .{} else if (cloned_pins != null) &cloned_pins.? else null,
-            if (build_options.libfx) .{} else loaded.mods_root,
+            if (!mods_included) .{} else if (cloned_pins != null) &cloned_pins.? else null,
+            if (!mods_included) .{} else loaded.mods_root,
         )) |_| return h else |err| {
             debug_trace.logf("mcp", "MCP host not reloaded in place, starting a new one err={s}", .{@errorName(err)});
         }
@@ -433,8 +434,8 @@ pub fn loadHost(
         .slash_commands = extras.slash_commands,
         .idle_ms = mcp_host.idleMs(),
         .share = if (fx_home) |path| .{ .fx_home = path } else null,
-        .mod_pins = if (build_options.libfx) .{} else if (loaded.mod_pins != null) &loaded.mod_pins.? else null,
-        .mods_root = if (build_options.libfx) .{} else loaded.mods_root,
+        .mod_pins = if (!mods_included) .{} else if (loaded.mod_pins != null) &loaded.mod_pins.? else null,
+        .mods_root = if (!mods_included) .{} else loaded.mods_root,
         .tool_names_dir = tool_names_dir,
     }, builtins);
     h.notes = notes;
@@ -528,10 +529,10 @@ pub fn inspectLocalConfig(
     defer freeConfigs(alloc, &profile);
     var mod_configs: std.ArrayList(McpServerConfig) = .empty;
     defer freeConfigs(alloc, &mod_configs);
-    var mod_pins: if (build_options.libfx) struct {} else ?mods_mod.ModPins = if (build_options.libfx) .{} else null;
-    defer if (comptime !build_options.libfx) if (mod_pins) |*p| p.deinit(alloc);
-    var mods_root: if (build_options.libfx) struct {} else ?[]u8 = if (build_options.libfx) .{} else null;
-    defer if (comptime !build_options.libfx) if (mods_root) |root| alloc.free(root);
+    var mod_pins: if (!mods_included) struct {} else ?mods_mod.ModPins = if (!mods_included) .{} else null;
+    defer if (comptime mods_included) if (mod_pins) |*p| p.deinit(alloc);
+    var mods_root: if (!mods_included) struct {} else ?[]u8 = if (!mods_included) .{} else null;
+    defer if (comptime mods_included) if (mods_root) |root| alloc.free(root);
 
     // The profile entries fx skips, as the runtime skips them, ahead of the project's notes.
     var profile_notes: std.ArrayList(project_config.WorkspaceDiagnostic) = .empty;
@@ -557,7 +558,7 @@ pub fn inspectLocalConfig(
             profile_diagnostic = .{ .failed = err };
             inspection_error = @errorName(err);
         }
-        if (comptime !build_options.libfx) {
+        if (comptime mods_included) {
             mod_configs = try loadModServersForProfile(alloc, home, profile.items, null, &mod_pins, &mods_root);
         }
     }

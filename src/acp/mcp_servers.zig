@@ -5,12 +5,13 @@ const mcp_contract = @import("../core/mcp/mcp_contract.zig");
 const mcp_host = @import("../core/mcp_host/host.zig");
 const io_mod = @import("../core/shared/io.zig");
 const build_options = @import("build_options");
+const mods_included = @import("../core/config/experiment_build.zig").native;
 const http_config = @import("../core/mcp/http_config.zig");
 const elicitation = @import("../core/mcp/elicitation.zig");
 const tool_mcp_runtime = @import("../core/tooling/tool_mcp_runtime.zig");
 const profile_paths = @import("../core/shared/profile_paths.zig");
 const debug_trace = @import("../core/shared/debug_trace.zig");
-const mods_mod = if (build_options.libfx) struct {} else @import("../core/mods/mods.zig");
+const mods_mod = if (!mods_included) struct {} else @import("../core/mods/mods.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -44,15 +45,15 @@ pub const OwnedServerConfigs = struct {
     /// What fx skipped from the profile and the project, as a host holds it: the notes `/mcp list` shows. Owned, in
     /// `alloc`; `prepare` and `reloadHost` give a host its own copy.
     notes: []const []const u8 = &.{},
-    mod_pins: if (build_options.libfx) struct {} else ?mods_mod.ModPins = if (build_options.libfx) .{} else null,
-    mods_root: if (build_options.libfx) struct {} else ?[]u8 = if (build_options.libfx) .{} else null,
+    mod_pins: if (!mods_included) struct {} else ?mods_mod.ModPins = if (!mods_included) .{} else null,
+    mods_root: if (!mods_included) struct {} else ?[]u8 = if (!mods_included) .{} else null,
 
     pub fn deinit(self: *OwnedServerConfigs, alloc: Allocator) void {
         for (self.items.items) |*config| config.deinit(alloc);
         self.items.deinit(alloc);
         for (self.notes) |note| alloc.free(note);
         alloc.free(self.notes);
-        if (comptime !build_options.libfx) {
+        if (comptime mods_included) {
             if (self.mod_pins) |*pins| pins.deinit(alloc);
             if (self.mods_root) |root| alloc.free(root);
         }
@@ -182,9 +183,9 @@ pub fn prepare(
     defer if (fx_home) |path| alloc.free(path);
     const tool_names_dir: ?[]u8 = if (fx_home != null) try profile_paths.mcpToolNamesDir(alloc, home) else null;
     defer if (tool_names_dir) |path| alloc.free(path);
-    var cloned_pins: if (build_options.libfx) struct {} else ?mods_mod.ModPins = if (build_options.libfx) .{} else null;
-    defer if (comptime !build_options.libfx) if (cloned_pins) |*p| p.deinit(alloc);
-    if (comptime !build_options.libfx) {
+    var cloned_pins: if (!mods_included) struct {} else ?mods_mod.ModPins = if (!mods_included) .{} else null;
+    defer if (comptime mods_included) if (cloned_pins) |*p| p.deinit(alloc);
+    if (comptime mods_included) {
         if (configs.mod_pins) |*p| cloned_pins = p.clone(alloc, mods_mod.realModPinsOps()) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => blk: {
@@ -201,8 +202,8 @@ pub fn prepare(
         .url_completions = url_completions,
         .idle_ms = mcp_host.idleMs(),
         .share = if (fx_home) |path| .{ .fx_home = path } else null,
-        .mod_pins = if (build_options.libfx) .{} else if (cloned_pins != null) &cloned_pins.? else null,
-        .mods_root = if (build_options.libfx) .{} else configs.mods_root,
+        .mod_pins = if (!mods_included) .{} else if (cloned_pins != null) &cloned_pins.? else null,
+        .mods_root = if (!mods_included) .{} else configs.mods_root,
         .tool_names_dir = tool_names_dir,
     }, builtin_tools.registry) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -225,9 +226,9 @@ pub fn reloadHost(alloc: Allocator, host: *mcp_host.Host, configs: *const OwnedS
     // Read only while the host reloads.
     var inherited = try io_mod.cloneEnvironMap(alloc);
     defer inherited.deinit();
-    var cloned_pins: if (build_options.libfx) struct {} else ?mods_mod.ModPins = if (build_options.libfx) .{} else null;
-    defer if (comptime !build_options.libfx) if (cloned_pins) |*p| p.deinit(host.gpa);
-    if (comptime !build_options.libfx) {
+    var cloned_pins: if (!mods_included) struct {} else ?mods_mod.ModPins = if (!mods_included) .{} else null;
+    defer if (comptime mods_included) if (cloned_pins) |*p| p.deinit(host.gpa);
+    if (comptime mods_included) {
         if (configs.mod_pins) |*p| cloned_pins = p.clone(host.gpa, mods_mod.realModPinsOps()) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => blk: {
@@ -241,8 +242,8 @@ pub fn reloadHost(alloc: Allocator, host: *mcp_host.Host, configs: *const OwnedS
         configs.items.items,
         &inherited,
         try copyNotes(alloc, configs.notes),
-        if (build_options.libfx) .{} else if (cloned_pins != null) &cloned_pins.? else null,
-        if (build_options.libfx) .{} else configs.mods_root,
+        if (!mods_included) .{} else if (cloned_pins != null) &cloned_pins.? else null,
+        if (!mods_included) .{} else configs.mods_root,
     );
 }
 
