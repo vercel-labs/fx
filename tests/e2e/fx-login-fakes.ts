@@ -91,6 +91,12 @@ export type FakeIssuerOptions = {
   /// A `/login` sign-in gets a device code that nobody approves, so its
   /// screen stays open with the code until the test ends.
   pendingDeviceSignIn?: boolean;
+  /// A sign-in's device code is approved at once, and its token answer
+  /// issues this access token.
+  deviceSignIn?: { accessToken: string };
+  /// Serves userinfo, as Vercel does: the account an access token belongs
+  /// to, or null for a 401. Discovery advertises it only when set.
+  userinfo?: (accessToken: string) => string | null;
 };
 
 export function startFakeIssuer(options: FakeIssuerOptions = {}) {
@@ -107,7 +113,36 @@ export function startFakeIssuer(options: FakeIssuerOptions = {}) {
           device_authorization_endpoint: `${issuer}/oauth/device`,
           token_endpoint: `${issuer}/oauth/token`,
           revocation_endpoint: `${issuer}/oauth/revoke`,
+          ...(options.userinfo ? { userinfo_endpoint: `${issuer}/userinfo` } : {}),
         });
+      }
+      if (options.userinfo && url.pathname === "/userinfo") {
+        const account = options.userinfo(bearer(request.headers));
+        if (account === null) return Response.json({ error: "invalid_token" }, { status: 401 });
+        return Response.json({ sub: account });
+      }
+      if (options.deviceSignIn && url.pathname === "/oauth/device") {
+        return Response.json({
+          device_code: "device-code",
+          user_code: "TEST-CODE",
+          verification_uri: `${issuer}/verify`,
+          verification_uri_complete: `${issuer}/verify?code=TEST-CODE`,
+          expires_in: 300,
+          interval: 1,
+        });
+      }
+      if (options.deviceSignIn && url.pathname === "/oauth/token") {
+        const form = await request.clone().formData();
+        if (form.get("grant_type") === "urn:ietf:params:oauth:grant-type:device_code") {
+          const accessToken = options.deviceSignIn.accessToken;
+          return Response.json({
+            access_token: accessToken,
+            refresh_token: `${accessToken}-refresh`,
+            expires_in: 3600,
+            scope: "openid offline_access use:ai-gateway",
+            token_type: "Bearer",
+          });
+        }
       }
       if (options.pendingDeviceSignIn && url.pathname === "/oauth/device") {
         return Response.json({

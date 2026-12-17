@@ -407,6 +407,9 @@ pub const Credential = struct {
     team_id: ?[]u8 = null,
     team_slug: ?[]u8 = null,
     refresh_after_ms: ?i64 = null,
+    /// An fx login kept in the old record, whose account fx found to be the
+    /// one it had already checked for the chats (`Session.account_matched`).
+    account_checked: bool = false,
 
     pub fn clone(self: Credential, alloc: std.mem.Allocator) !Credential {
         const token = try alloc.dupe(u8, self.token);
@@ -424,6 +427,7 @@ pub const Credential = struct {
             .team_id = team_id,
             .team_slug = team_slug,
             .refresh_after_ms = self.refresh_after_ms,
+            .account_checked = self.account_checked,
         };
     }
 
@@ -1272,6 +1276,8 @@ fn refreshFxLoginCredentialSteps(
         debug_trace.logf("auth", "fx login refresh skipped reason=saved_login_replaced", .{});
     }
     if (old_login.learn and refreshed_at_ms != null) try learnOldLoginAccount(alloc, transport, &mutation, &session, userinfo);
+    // A check that passed compared with an account fx had already checked.
+    if (old_login.expected != null) session.account_matched = true;
     try mutation.useOldLogin(alloc, &session, old_login);
     sign_in_trace.record(.refresh, false, "mode={t} outcome={s} saved_expired={} ms={d}", .{
         mode,
@@ -1701,6 +1707,7 @@ fn takeCredentialFromSession(session: *oauth_session.Session, refreshed_at_ms: ?
         .team_id = team_id,
         .team_slug = team_slug,
         .refresh_after_ms = credentialRefreshAfterMs(session.expires_at_ms, refreshed_at_ms),
+        .account_checked = session.account_matched,
     };
 }
 
@@ -3621,6 +3628,8 @@ fn learnOldAccount(issuer: *OldLoginIssuer) !void {
     var renewed = (try loadFxLoginCredential(std.testing.allocator, issuer.provider())).?;
     defer renewed.deinit(std.testing.allocator);
     try std.testing.expectEqualStrings("rotated-access", renewed.token);
+    // An account fx learns now was not checked before: it proves nothing yet.
+    try std.testing.expect(!renewed.account_checked);
 }
 
 test "a read never asks the issuer for the old login's account" {
@@ -3651,15 +3660,17 @@ test "a renewal learns the old login's account, and a chat keeps its team when a
     defer second.deinit(alloc);
     try std.testing.expectEqualStrings("team_a", second.gatewayTeam().?);
     try std.testing.expectEqualStrings("rotated-access", second.token);
+    try std.testing.expect(second.account_checked);
     try std.testing.expectEqual(@as(usize, 2), issuer.userinfo_calls);
     try std.testing.expectEqual(@as(usize, 1), issuer.token_calls);
     // The record stays old fx's: its team, now with the account fx checked.
     try expectRecordHas(&fixture, "\"team_id\":\"team_b\"");
     try expectRecordHas(&fixture, "\"fx_account\":\"user_x\"");
-    // The next read needs no check.
+    // The next read needs no check, and still matches the checked account.
     var third = (try oauth_session.load(alloc)).?;
     defer third.deinit(alloc);
     try std.testing.expectEqualStrings("team_a", third.team_id.?);
+    try std.testing.expect(third.account_matched);
 }
 
 test "a chat that never learned the account pauses when an older fx moves the login to another team" {

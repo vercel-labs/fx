@@ -9283,9 +9283,13 @@ fn refreshGatewayCredentialForJobPinned(
     else
         try loadJobCredential(deps, alloc, job.*, mode, rejected_token, trace_ctx)) orelse return false;
     if (pin_gateway_team) {
-        if (job.credential_source == .fx_login and job.account_id == null and !std.mem.eql(u8, refreshed.token, active_api_key.*)) {
+        if (job.credential_source == .fx_login and job.account_id == null and !refreshed.account_checked and
+            !std.mem.eql(u8, refreshed.token, active_api_key.*))
+        {
             // Without an account_id on fx_login we cannot verify a different
             // refreshed token belongs to the original account; fail closed.
+            // An old record's login whose account fx had checked and found
+            // again is that account (`credentials.Credential.account_checked`).
             credential_renewal.free(alloc, refreshed);
             debug_trace.eventf("recovery", "root_model_pick_aborted", trace_ctx, "reason=fx_login_account_unverifiable", .{});
             return error.IdentityChanged;

@@ -394,6 +394,9 @@ pub const Session = struct {
     /// last written by an older fx: a renewal, a sign-in, or a team pick
     /// there (`checkOldLogin`).
     fx_account: ?[]u8 = null,
+    /// This read found the old record's login to be the account fx had
+    /// already checked for the chats, not one it learned now. Never saved.
+    account_matched: bool = false,
 
     pub fn deinit(self: *Session, alloc: Allocator) void {
         alloc.free(self.issuer);
@@ -945,6 +948,7 @@ fn checkOldRecordForProcess(alloc: Allocator, session: Session) CheckedLogin {
         debug_trace.logf("auth", "old login used for the chat's own team reason=same_account", .{});
     }
     if (expected == null and owned.fx_account == null and !oldAccountUncheckable()) return .{ .learn = owned };
+    owned.account_matched = expected != null;
     return .{ .use = owned };
 }
 
@@ -984,6 +988,7 @@ fn checkOldRecordEntry(alloc: Allocator, session: Session, entry_account: ?[]con
     }
     if (expected) |account| {
         if (process_account == null) noteProcessOldAccount(account);
+        owned.account_matched = true;
     } else if (owned.fx_account) |account| {
         noteProcessOldAccount(account);
     } else if (!oldAccountUncheckable()) {
