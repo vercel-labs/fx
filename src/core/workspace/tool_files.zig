@@ -2,7 +2,7 @@
 //! native indexer and current at the time of the call. A search of the
 //! workspace or of an ordinary folder in it reuses the saved `@`-completion
 //! snapshot when the folders and rule files it depended on are unchanged; a
-//! folder search never reuses a snapshot cut at the candidate cap. Any other
+//! folder or filtered search never reuses a snapshot cut at the candidate cap. Any other
 //! search scans its root.
 //! Nothing here saves a snapshot, so searches outside the workspace leave no
 //! trace under `file-index/` under the fx profile folder.
@@ -11,6 +11,7 @@ const std = @import("std");
 const fmt_rt = @import("../shared/fmt_rt.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const file_index = @import("file_index.zig");
+const glob_pattern = @import("glob_pattern.zig");
 const indexer = @import("../indexer/indexer.zig");
 const pathing = @import("pathing.zig");
 const sort_utils = @import("../shared/sort_utils.zig");
@@ -26,6 +27,10 @@ pub const Options = struct {
     /// Folder and file names skipped outside repositories and below an
     /// ignored root. Never applied inside a repository.
     skipped_names: []const []const u8 = default_skipped_names,
+    /// Optional filter applied before counting a file toward `candidate_cap`.
+    /// When set, a cached snapshot cut at its cap is skipped so matching files
+    /// past the unfiltered prefix are still discovered.
+    file_filter: ?indexer.FileFilter = null,
     include_hidden: bool = false,
     /// Keep hidden folders inside a repository, where git's rules alone
     /// decide, as `git grep` did. Outside one, `include_hidden` decides.
@@ -54,6 +59,17 @@ pub const SkippedByName = struct {
 
 pub const Error = Allocator.Error || error{FileNotFound};
 
+fn matchGlobPattern(context: ?*const anyopaque, relative_path: []const u8) bool {
+    const pattern: *const glob_pattern.Pattern = @ptrCast(@alignCast(context orelse return false));
+    return pattern.matchesPath(relative_path);
+}
+
+/// Adapts a compiled glob pattern into a read-only `indexer.FileFilter` that
+/// borrows `pattern` for the duration of the `list` call.
+pub fn patternFilter(pattern: *const glob_pattern.Pattern) indexer.FileFilter {
+    return .{ .context = pattern, .matches = matchGlobPattern };
+}
+
 /// Lists the files under `absolute_root`. `alloc` must be thread-safe; the
 /// result is owned by `arena`.
 pub fn list(alloc: Allocator, arena: Allocator, workspace_root: []const u8, absolute_root: []const u8, options: Options) Error!Listing {
@@ -64,6 +80,7 @@ pub fn list(alloc: Allocator, arena: Allocator, workspace_root: []const u8, abso
         .candidate_cap = options.candidate_cap,
         .max_path_bytes = max_relative_path_bytes,
         .skipped_names = options.skipped_names,
+        .file_filter = options.file_filter,
     }, null) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.RootUnavailable => return error.FileNotFound,
@@ -95,9 +112,11 @@ fn subtreeFromSnapshot(tree: *const indexer.Tree, subtree: []const u8) bool {
 
 /// Whether the cap lets `tree` answer a search of `subtree`. A tree cut at
 /// the cap holds only the sorted prefix with its first files: a folder past
-/// the cut lost its files, and another cap would cut elsewhere. Only a search
-/// of the whole workspace with the same cap gets that list from a new scan.
-fn capAllowsReuse(tree: *const indexer.Tree, subtree: []const u8, candidate_cap: usize) bool {
+/// the cut lost its files, a filtered search may have matching files past it,
+/// and another cap would cut elsewhere. Only an unfiltered search of the whole
+/// workspace with the same cap gets that list from a new scan.
+fn capAllowsReuse(tree: *const indexer.Tree, subtree: []const u8, candidate_cap: usize, filtered: bool) bool {
+    if (filtered and tree.cap_reached) return false;
     var files: usize = 0;
     for (tree.entries) |entry| files += @intFromBool(entry.kind == .file);
     if (files > candidate_cap) return false;
@@ -110,7 +129,7 @@ fn listFromSnapshot(alloc: Allocator, arena: Allocator, workspace_root: []const 
     var snapshot = (try indexer.loadSnapshot(alloc, path, &roots)) orelse return null;
     defer snapshot.deinit();
     const tree = &snapshot.trees[0];
-    if (!capAllowsReuse(tree, subtree, options.candidate_cap)) return null;
+    if (!capAllowsReuse(tree, subtree, options.candidate_cap, options.file_filter != null)) return null;
     if (!subtreeFromSnapshot(tree, subtree)) return null;
     if (!indexer.isCurrent(tree, workspace_root, options.skipped_names, if (subtree.len == 0) null else subtree)) return null;
     debug_trace.logf("core", "tool files reused snapshot entries={d} subtree_bytes={d}", .{ tree.entries.len, subtree.len });
@@ -176,6 +195,9 @@ fn collect(arena: Allocator, tree: *const indexer.Tree, subtree: []const u8, opt
     for (tree.entries) |entry| {
         const path = subtreePath(entry, subtree) orelse continue;
         if (!keep_hidden and pathContainsHiddenDirectoryComponent(path)) continue;
+        if (options.file_filter) |filter| {
+            if (!filter.matches(filter.context, path)) continue;
+        }
         files[count] = try arena.dupe(u8, path);
         count += 1;
     }
@@ -479,13 +501,34 @@ test "a tree cut at the cap answers only a whole-workspace search with the same 
     };
     var tree: indexer.Tree = .{ .root = "/w", .root_inode = 1, .scan_started_ns = 0, .repository = true, .incomplete = false, .cap_reached = false, .skipped_overlong = 0, .skipped_names = &.{}, .entries = &entries, .folders = &.{}, .sources = &.{} };
     // Folder rows do not count: two files fit a cap of two.
-    try std.testing.expect(capAllowsReuse(&tree, "", 2));
-    try std.testing.expect(capAllowsReuse(&tree, "src", 2));
-    try std.testing.expect(!capAllowsReuse(&tree, "", 1));
+    try std.testing.expect(capAllowsReuse(&tree, "", 2, false));
+    try std.testing.expect(capAllowsReuse(&tree, "src", 2, false));
+    try std.testing.expect(capAllowsReuse(&tree, "", 2, true));
+    try std.testing.expect(!capAllowsReuse(&tree, "", 1, false));
 
     tree.cap_reached = true;
-    try std.testing.expect(capAllowsReuse(&tree, "", 2));
-    try std.testing.expect(!capAllowsReuse(&tree, "", 3));
-    try std.testing.expect(!capAllowsReuse(&tree, "src", 2));
-    try std.testing.expect(!capAllowsReuse(&tree, "tools", 2));
+    try std.testing.expect(capAllowsReuse(&tree, "", 2, false));
+    try std.testing.expect(!capAllowsReuse(&tree, "", 2, true));
+    try std.testing.expect(!capAllowsReuse(&tree, "", 3, false));
+    try std.testing.expect(!capAllowsReuse(&tree, "src", 2, false));
+    try std.testing.expect(!capAllowsReuse(&tree, "tools", 2, false));
+}
+
+test "collect applies file_filter to entries from a complete snapshot" {
+    const entries = [_]indexer.Entry{
+        .{ .path = "aaa.bin", .kind = .file },
+        .{ .path = "sub/log.jsonl", .kind = .file },
+        .{ .path = "sub/other.txt", .kind = .file },
+    };
+    const tree: indexer.Tree = .{ .root = "/w", .root_inode = 1, .scan_started_ns = 0, .repository = true, .incomplete = false, .cap_reached = false, .skipped_overlong = 0, .skipped_names = &.{}, .entries = &entries, .folders = &.{}, .sources = &.{} };
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var pattern = try glob_pattern.Pattern.compile(arena, "log.jsonl");
+    defer pattern.deinit(arena);
+
+    const listing = try collect(arena, &tree, "", .{ .file_filter = patternFilter(&pattern) });
+    try std.testing.expectEqual(@as(usize, 1), listing.files.len);
+    try std.testing.expectEqualStrings("sub/log.jsonl", listing.files[0]);
+    try std.testing.expect(!listing.cap_reached);
 }

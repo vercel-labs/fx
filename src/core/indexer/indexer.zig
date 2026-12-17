@@ -20,6 +20,7 @@ const Allocator = std.mem.Allocator;
 
 pub const Kind = scan_mod.Kind;
 pub const Entry = scan_mod.Entry;
+pub const FileFilter = scan_mod.FileFilter;
 pub const ScanResult = scan_mod.Result;
 pub const ScanError = scan_mod.Error;
 pub const ImmediateOptions = scan_mod.ImmediateOptions;

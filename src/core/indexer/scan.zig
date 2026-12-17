@@ -29,14 +29,24 @@ pub const default_skipped_names = [_][]const u8{ ".git", ".zig-cache", "zig-out"
 pub const Kind = tree_mod.Kind;
 pub const Entry = tree_mod.Entry;
 
+/// Thread-safe, allocation-free predicate deciding whether a discovered
+/// file's root-relative path is kept and counted toward `candidate_cap`.
+pub const FileFilter = struct {
+    context: ?*const anyopaque = null,
+    matches: *const fn (context: ?*const anyopaque, relative_path: []const u8) bool,
+};
+
 pub const Options = struct {
-    /// At most this many files are returned. Folder rows do not count;
+    /// At most this many matching files are returned. Folder rows do not count;
     /// the collection limit (`collect_factor`) bounds them.
     candidate_cap: usize = 100_000,
     max_path_bytes: usize = 2048,
     /// Folder and file names skipped outside repositories and below an
     /// ignored root. Never applied inside a repository.
     skipped_names: []const []const u8 = &default_skipped_names,
+    /// Optional predicate applied before retaining a file or counting it toward
+    /// `candidate_cap`. Must be safe to call concurrently from scan workers.
+    file_filter: ?FileFilter = null,
     max_workers: usize = 8,
     /// When `tree_mod.nowNs()` reaches this, the scan stops with
     /// `error.Canceled`, as when its stop flag is raised. The workers check
@@ -173,6 +183,7 @@ const Shared = struct {
     rules: *const Rules,
     stop: ?*const std.atomic.Value(bool),
     stop_at_ns: ?i64 = null,
+    file_filter: ?FileFilter = null,
     collect_limit: usize,
     scan_started_ns: i64,
 
@@ -290,6 +301,7 @@ pub fn scan(alloc: Allocator, root: []const u8, options: Options, stop: ?*const 
         .rules = &rules,
         .stop = stop,
         .stop_at_ns = options.stop_at_ns,
+        .file_filter = options.file_filter,
         .collect_limit = std.math.mul(usize, options.candidate_cap, collect_factor) catch std.math.maxInt(usize),
         .scan_started_ns = scan_started_ns,
     };
@@ -617,6 +629,12 @@ fn listDirectory(shared: *Shared, worker: *Worker, job: Job, children: *std.Arra
                     _ = shared.overlong.fetchAdd(1, .acq_rel);
                     listing.unlisted = true;
                     continue;
+                }
+                if (shared.file_filter) |filter| {
+                    if (!filter.matches(filter.context, rel)) {
+                        listing.unlisted = true;
+                        continue;
+                    }
                 }
                 try files.append(arena, rel);
             },
