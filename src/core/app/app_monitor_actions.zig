@@ -1,5 +1,6 @@
-//! Deferred control-action execution and permission readmission for `/monitor`
-//! menu controls (`resume`, `check_now`, and `confirm_stop`).
+//! Deferred control-action execution for `/monitor` menu controls (`resume`,
+//! `check_now`, and `confirm_stop`), and the check a saved monitor passes
+//! before it starts again.
 
 const std = @import("std");
 const command_admission = @import("../permissions/command_admission.zig");
@@ -28,22 +29,9 @@ pub const Admission = union(enum) {
     }
 };
 
-/// Maps a non-approved `PermissionOutcome` to a short, specific message pointing
-/// to `/permissions` without raw command/prompt text or bypass recommendations.
-pub fn permissionDenialMessage(outcome: command_admission.PermissionOutcome) []const u8 {
-    if (outcome.tool_failure != null) {
-        return "Monitor settings are invalid. No changes were applied.";
-    }
-    return switch (outcome.decision) {
-        .policy_denied => "Blocked by your current permission rules. Review /permissions.",
-        .deny => if (outcome.denial_reason == .review_unavailable)
-            "Needs a saved allow rule in auto mode. Configure /permissions."
-        else
-            "Permission denied. Review /permissions.",
-        .permission_required => "Permission required. Allow this monitor in /permissions, then try again.",
-        .once, .always => "Permission check did not grant authority. Review /permissions.",
-    };
-}
+const invalid_msg = "Monitor settings are invalid. No changes were applied.";
+const denied_msg = "Blocked by your current permission rules. Review /permissions.";
+const placement_msg = "Sandbox placement changed or is unavailable for this monitor.";
 
 pub fn Runtime(comptime App: type) type {
     return struct {
@@ -98,11 +86,12 @@ pub fn Runtime(comptime App: type) type {
             }
         }
 
-        /// Controls, recovery and update checks use the same unattended gate.
-        /// The result borrows arena. A saved placement must still match.
+        /// Restore and Resume use the same unattended check. The approval the
+        /// monitor's start got covers it until it ends (R4.2), so only a deny
+        /// rule, a changed placement, or hooks hold it. The result borrows arena.
         pub fn admit(app: *App, agent: *AppAgent, arena: Allocator, entry: saved.Entry) Admission {
             const args = saved.buildStartArgsJson(arena, entry) catch
-                return Admission.refuse(.uncertain, "Could not prepare monitor request.");
+                return Admission.refuse(.uncertain, invalid_msg);
             const expected: ?tool_admission.ExpectedPlacement = if (entry.placement) |placement| .{
                 .placement = monitor.fromSavedPlacement(placement),
                 .profile = entry.placement_profile,
@@ -113,29 +102,19 @@ pub fn Runtime(comptime App: type) type {
                 .arguments_json = args,
             }, expected) catch |err| {
                 debug_trace.logf("monitor", "event=readmission_error id={s} err={t}", .{ monitor.traceId(entry.id), err });
-                return Admission.refuse(.permission_required, "Permission check failed. No changes were applied.");
+                return Admission.refuse(.uncertain, "Permission check failed. No changes were applied.");
             };
-            const verdict: saved.AdmissionVerdict = if (outcome.tool_failure != null)
-                .hold_invalid
-            else if (outcome.decision == .policy_denied)
-                .denied
-            else if (outcome.decision.isDenied() or outcome.execution_authority == null)
-                .hold_permission
-            else
-                .allowed;
-            switch (saved.planPostAdmission(verdict)) {
-                .keep_paused => |reason| {
-                    if (reason == .permission_required and app_agent_runtime.Runtime(App).monitorNeedsHookCheck(app)) {
-                        return Admission.refuse(.hooks_required, "Ask the agent to start a new monitor so fx can check hooks.");
-                    }
-                    return Admission.refuse(reason, permissionDenialMessage(outcome));
-                },
-                .restore_active => {},
-            }
-            const mismatch = Admission.refuse(.permission_required, "Permission check did not match this monitor.");
-            const authority = outcome.execution_authority orelse return mismatch;
-            if (entry.kind == .reminder) return if (authority == .ordinary) .{ .reminder = args } else mismatch;
-            if (authority != .run_command) return mismatch;
+            if (outcome.tool_failure != null) return Admission.refuse(.uncertain, invalid_msg);
+            if (outcome.decision == .policy_denied) return Admission.refuse(.policy_denied, denied_msg);
+            const held = Admission.refuse(.placement_missing, placement_msg);
+            const authority = (if (outcome.decision.isDenied()) null else outcome.execution_authority) orelse {
+                if (app_agent_runtime.Runtime(App).monitorNeedsHookCheck(app)) {
+                    return Admission.refuse(.hooks_required, "Ask the agent to start a new monitor so fx can check hooks.");
+                }
+                return held;
+            };
+            if (entry.kind == .reminder) return if (authority == .ordinary) .{ .reminder = args } else held;
+            if (authority != .run_command) return held;
             const session_id = if (comptime @hasField(AppAgent, "session_persistence")) Session.activeSessionId(agent) else null;
             const cfg = monitor.RunConfigInput.fromAuthority(
                 arena,
@@ -146,10 +125,7 @@ pub fn Runtime(comptime App: type) type {
                 if (comptime @hasField(App, "sandbox_policy")) app.sandbox_policy else null,
                 .{ .session_id = session_id },
                 null,
-            ) catch |err| switch (err) {
-                error.AuthorityMismatch => return mismatch,
-                else => return Admission.refuse(.permission_required, "Sandbox placement changed or is unavailable for this monitor."),
-            };
+            ) catch return held;
             return .{ .command = cfg };
         }
 
@@ -259,8 +235,9 @@ const ActionTestApp = struct {
     main_agent: ActionTestAgent,
     other_agent: ActionTestAgent,
     monitor_menu: monitor.menu.State = .{},
-    mode: enum { allow, hold, throw_err } = .allow,
+    mode: enum { allow, hold, deny, invalid, throw_err } = .allow,
     readmission_calls: usize = 0,
+    last_expected: ?tool_admission.ExpectedPlacement = null,
     remove_on_readmission_id: ?[]const u8 = null,
 
     pub fn agent(self: *@This()) *ActionTestAgent {
@@ -276,9 +253,10 @@ const ActionTestApp = struct {
         _: *ActionTestAgent,
         arena: Allocator,
         call: types.ToolCall,
-        _: ?tool_admission.ExpectedPlacement,
+        expected: ?tool_admission.ExpectedPlacement,
     ) !command_admission.PermissionOutcome {
         self.readmission_calls += 1;
+        self.last_expected = expected;
         if (self.remove_on_readmission_id) |remove_id| {
             self.remove_on_readmission_id = null;
             _ = self.main_agent.monitors.remove(remove_id);
@@ -286,6 +264,8 @@ const ActionTestApp = struct {
         switch (self.mode) {
             .throw_err => return error.ReadmissionUnavailable,
             .hold => return tool_admission.monitorReadmissionHold(),
+            .deny => return .{ .decision = .policy_denied, .denial_reason = .policy_denied },
+            .invalid => return .{ .decision = .deny, .tool_failure = "bad every" },
             .allow => {},
         }
         const parsed = try std.json.parseFromSlice(std.json.Value, arena, call.arguments_json, .{});
@@ -349,7 +329,7 @@ fn findRow(rows: []const monitor.menu.Row, id: []const u8) ?monitor.menu.Row {
     return null;
 }
 
-test "monitor controls: buildStartArgsJson emits canonical JSON and permissionDenialMessage points to /permissions without recommending full-access" {
+test "monitor controls: buildStartArgsJson emits canonical JSON and keeps an exact saved reminder" {
     const alloc = std.testing.allocator;
     const sched_req: monitor.AdmissionRequest = .{
         .monitor_id = "mon-1",
@@ -386,18 +366,50 @@ test "monitor controls: buildStartArgsJson emits canonical JSON and permissionDe
     var tampered = rem_req.definition();
     tampered.start_args_json = "{\"action\":\"start\",\"prompt\":\"Other\",\"every\":\"1d\"}";
     try std.testing.expectError(error.InvalidReminder, saved.buildStartArgsJson(alloc, tampered));
+}
 
-    for ([_]command_admission.PermissionOutcome{
-        .{ .decision = .policy_denied },
-        .{ .decision = .deny, .denial_reason = .review_unavailable },
-        tool_admission.monitorReadmissionHold(),
-    }) |outcome| {
-        const msg = permissionDenialMessage(outcome);
-        try std.testing.expect(std.mem.find(u8, msg, "/permissions") != null);
-        try std.testing.expect(std.mem.find(u8, msg, "full-access") == null);
-        try std.testing.expect(std.mem.find(u8, msg, "SECRET_99") == null);
+test "monitor controls: admit restarts a saved monitor unless a deny rule, a changed placement, or bad settings hold it" {
+    const alloc = std.testing.allocator;
+    var app = ActionTestApp.init(alloc);
+    defer app.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const Actions = Runtime(ActionTestApp);
+    const sched: saved.Entry = .{
+        .id = "mon-1",
+        .kind = .scheduled_command,
+        .label = "ci",
+        .command = "echo SECRET_99",
+        .every = "5m",
+        .placement = .isolated,
+        .placement_profile = "box",
+    };
+    const reminder: saved.Entry = .{ .id = "mon-2", .kind = .reminder, .label = "daily", .every = "1d", .prompt = "Check PRs" };
+
+    app.mode = .allow;
+    try std.testing.expect(Actions.admit(&app, &app.main_agent, arena, sched) == .command);
+    // The saved placement goes to the check, which holds when it changed.
+    try std.testing.expectEqual(@import("../execution/command_environment.zig").Placement.isolated, app.last_expected.?.placement);
+    try std.testing.expectEqualStrings("box", app.last_expected.?.profile.?);
+    try std.testing.expect(Actions.admit(&app, &app.main_agent, arena, reminder) == .reminder);
+
+    const Case = struct { mode: @TypeOf(app.mode), reason: saved.PauseKind, text: []const u8 };
+    for ([_]Case{
+        .{ .mode = .deny, .reason = .policy_denied, .text = "/permissions" },
+        .{ .mode = .hold, .reason = .placement_missing, .text = "placement" },
+        .{ .mode = .invalid, .reason = .uncertain, .text = "invalid" },
+        .{ .mode = .throw_err, .reason = .uncertain, .text = "failed" },
+    }) |case| {
+        app.mode = case.mode;
+        for ([_]saved.Entry{ sched, reminder }) |entry| {
+            const result = Actions.admit(&app, &app.main_agent, arena, entry);
+            try std.testing.expectEqual(case.reason, result.refused.reason);
+            try std.testing.expect(std.mem.find(u8, result.refused.message, case.text) != null);
+            try std.testing.expect(std.mem.find(u8, result.refused.message, "SECRET_99") == null);
+            try std.testing.expect(std.mem.find(u8, result.refused.message, "Allow this monitor") == null);
+        }
     }
-    try std.testing.expect(std.mem.find(u8, permissionDenialMessage(.{ .decision = .deny, .tool_failure = "bad" }), "invalid") != null);
 }
 
 test "monitor controls: a queued resume only applies to the exact paused definition" {
@@ -451,7 +463,7 @@ test "monitor controls: a queued resume only applies to the exact paused definit
     try std.testing.expectEqualStrings(stale_resume_msg, app.main_agent.notices.items[app.main_agent.notices.items.len - 1]);
 }
 
-test "monitor controls: deferred owner-tick readmission commits resume and preserves paused state on denial or error" {
+test "monitor controls: deferred owner-tick Resume restarts a paused monitor and keeps it paused on a deny or error" {
     const alloc = std.testing.allocator;
     var app = ActionTestApp.init(alloc);
     defer app.deinit();
@@ -470,8 +482,9 @@ test "monitor controls: deferred owner-tick readmission commits resume and prese
 
     const Actions = Runtime(ActionTestApp);
 
-    // 1. Denied and throwing readmission preserve paused state on the owner tick and do not leak.
-    for ([_]@TypeOf(app.mode){ .hold, .throw_err }) |mode| {
+    // 1. A deny rule, a changed placement, and a failed check keep the monitor
+    // paused on the owner tick and do not leak.
+    for ([_]@TypeOf(app.mode){ .deny, .hold, .throw_err }) |mode| {
         app.mode = mode;
         try std.testing.expect((try app.main_agent.monitors.queueResume(sched_id)) == .queued);
         const calls_before = app.readmission_calls;
@@ -479,6 +492,8 @@ test "monitor controls: deferred owner-tick readmission commits resume and prese
         try std.testing.expectEqual(calls_before, app.readmission_calls);
         Actions.drainPending(&app, &app.main_agent, 1_000_000);
         try std.testing.expectEqual(calls_before + 1, app.readmission_calls);
+        // Resume checks the placement the command ran with.
+        try std.testing.expectEqual(@import("../execution/command_environment.zig").Placement.local, app.last_expected.?.placement);
         const rows = try app.main_agent.monitors.snapshotMenuRows(alloc, null, null);
         defer {
             for (rows) |r| r.deinit(alloc);
@@ -489,7 +504,7 @@ test "monitor controls: deferred owner-tick readmission commits resume and prese
         try std.testing.expectEqualStrings("5m", sched_row.every.?);
     }
 
-    // 2. Approved deferred resumes transition paused command and reminder back to running.
+    // 2. Otherwise Resume restarts the paused command and reminder.
     app.mode = .allow;
     try std.testing.expect((try app.main_agent.monitors.queueResume(sched_id)) == .queued);
     try std.testing.expect((try app.main_agent.monitors.queueResume(rem_id)) == .queued);
