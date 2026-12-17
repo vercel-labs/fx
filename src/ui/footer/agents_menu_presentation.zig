@@ -77,9 +77,13 @@ fn indentWidth(width: u16) usize {
     return if (width > 4) 2 else 0;
 }
 
-fn headingRowCount(projection: AgentsMenuProjection, row_budget: u16) u16 {
-    const beside = @min(projection.rows.len, agents_beside_heading);
+fn headingRowCountForCount(row_count: usize, row_budget: u16) u16 {
+    const beside = @min(row_count, agents_beside_heading);
     return if (row_budget >= heading_rows + beside) heading_rows else 0;
+}
+
+fn headingRowCount(projection: AgentsMenuProjection, row_budget: u16) u16 {
+    return headingRowCountForCount(projection.rows.len, row_budget);
 }
 
 pub fn menuRowCount(projection: AgentsMenuProjection, row_budget: u16) u16 {
@@ -87,28 +91,39 @@ pub fn menuRowCount(projection: AgentsMenuProjection, row_budget: u16) u16 {
     return @intCast(@min(row_budget, headingRowCount(projection, row_budget) + projection.rows.len));
 }
 
-/// The first agent shown: `projection.window_start`, moved only as far as it
-/// takes to show the selected one, so the list scrolls at its edges.
-pub fn windowStart(projection: AgentsMenuProjection, row_budget: u16) usize {
+/// The first row shown for a list of `row_count` rows: `current_start`, moved
+/// only as far as it takes to show `selected`, so the list scrolls at its
+/// edges without needing a full projection snapshot.
+pub fn windowStartForCount(current_start: usize, row_count: usize, selected: usize, row_budget: u16) usize {
     return picker_presentation.updateEdgeScrollPickerWindowStart(
-        projection.window_start,
-        projection.rows.len,
-        projection.selected,
-        row_budget - headingRowCount(projection, row_budget),
+        current_start,
+        row_count,
+        selected,
+        row_budget - headingRowCountForCount(row_count, row_budget),
     );
 }
 
-/// Its session's title, else what a subagent is for, else `untitled`. The
-/// purpose is model-written text like the title, and `appendCell` draws both
-/// through the same escaping and display-width cut.
-fn titleOf(row: AgentsMenuRow) []const u8 {
-    if (row.title.len > 0) return row.title;
-    return if (row.purpose.len > 0) row.purpose else untitled;
+/// The first agent shown: `projection.window_start`, moved only as far as it
+/// takes to show the selected one, so the list scrolls at its edges.
+pub fn windowStart(projection: AgentsMenuProjection, row_budget: u16) usize {
+    return windowStartForCount(projection.window_start, projection.rows.len, projection.selected, row_budget);
 }
 
-/// The model as the status line names it, then its effort, such as
-/// "opus 4-7 high"; empty when the model is unknown. May use `buf`.
-fn modelLabel(row: AgentsMenuRow, buf: *[model_label_bytes]u8) []const u8 {
+/// Its session's title, else what a subagent is for, else `untitled` for an
+/// agent (empty for a monitor). The purpose is model-written text like the
+/// title, and `appendCell` draws both through the same escaping and
+/// display-width cut.
+fn titleOf(row: AgentsMenuRow) []const u8 {
+    if (row.title.len > 0) return row.title;
+    if (row.purpose.len > 0) return row.purpose;
+    return if (row.kind == .monitor) "" else untitled;
+}
+
+/// The fourth column: for an agent, its model and effort (such as
+/// "opus 4-7 high"); for a monitor, its explicit `monitor_summary`. May use
+/// `buf`.
+fn detailColumnLabel(row: AgentsMenuRow, buf: *[model_label_bytes]u8) []const u8 {
+    if (row.kind == .monitor) return row.monitor_summary;
     if (row.model.len == 0) return "";
     var compact_buf: [96]u8 = undefined;
     const model = ui_render.compactModelLabel(row.model, &compact_buf);
@@ -143,7 +158,7 @@ const Columns = struct {
             state = @max(state, row_text.terminalSafeSingleLineWidth(row.state));
             profile = @max(profile, row_text.terminalSafeSingleLineWidth(row.profile));
             var model_buf: [model_label_bytes]u8 = undefined;
-            model = @max(model, row_text.terminalSafeSingleLineWidth(modelLabel(row, &model_buf)));
+            model = @max(model, row_text.terminalSafeSingleLineWidth(detailColumnLabel(row, &model_buf)));
         }
         name = @min(name, max_name_width);
         state = @min(state, max_state_width);
@@ -207,8 +222,21 @@ fn appendCell(
 }
 
 fn composeHeadingRow(alloc: Allocator, projection: AgentsMenuProjection, width: u16) !std.ArrayList(u8) {
-    var buf: [32]u8 = undefined;
-    const text = std.mem.print(&buf, "Agents {d}", .{projection.rows.len}) catch "Agents";
+    var agent_count: usize = 0;
+    var monitor_count: usize = 0;
+    for (projection.rows) |row| {
+        switch (row.kind) {
+            .agent => agent_count += 1,
+            .monitor => monitor_count += 1,
+        }
+    }
+    var buf: [48]u8 = undefined;
+    const text = if (monitor_count == 0)
+        std.mem.print(&buf, "Agents {d}", .{projection.rows.len}) catch "Agents"
+    else if (agent_count == 0)
+        std.mem.print(&buf, "Monitors {d}", .{monitor_count}) catch "Monitors"
+    else
+        std.mem.print(&buf, "Agents {d} · Monitors {d}", .{ agent_count, monitor_count }) catch "Agents · Monitors";
     return row_text.composeTextRow(alloc, text, width, ui_render.selected_completion_style, indentWidth(width));
 }
 
@@ -219,12 +247,12 @@ fn composeAgentRow(alloc: Allocator, projection: AgentsMenuProjection, index: us
     const indent = indentWidth(width);
     const columns: Columns = .of(projection, width, indent);
     // Selection is the whole row bold and bright, as in the session list.
-    // An unselected row is dim, with its name in the agent's theme color, or
-    // plain when the theme sets none, what it is doing in plain text, and a
-    // state that waits for the user bright.
+    // An unselected row is dim, with its name in the agent's theme color (plain
+    // for monitors or when the theme sets none), what it is doing in plain
+    // text, and a state that waits for the user bright.
     const dim = if (selected) ui_render.selected_completion_style else ui_render.dim_style;
     const plain = if (selected) ui_render.selected_completion_style else "";
-    const name_style = if (selected) plain else shared_theme.agentStyle(shared_theme.current(), row.name);
+    const name_style = if (selected) plain else if (row.kind == .monitor) "" else shared_theme.agentStyle(shared_theme.current(), row.name);
     const state_style = if (selected) ui_render.selected_completion_style else switch (row.state_tone) {
         .needs_user => ui_render.hint_style,
         .active => "",
@@ -253,7 +281,7 @@ fn composeAgentRow(alloc: Allocator, projection: AgentsMenuProjection, index: us
     try appendCell(alloc, &line, columns.titleStart(indent), titleOf(row), columns.title, dim);
     try appendCell(alloc, &line, columns.stateStart(indent), row.state, columns.state, state_style);
     var model_buf: [model_label_bytes]u8 = undefined;
-    try appendCell(alloc, &line, columns.modelStart(indent), modelLabel(row, &model_buf), columns.model, dim);
+    try appendCell(alloc, &line, columns.modelStart(indent), detailColumnLabel(row, &model_buf), columns.model, dim);
     try appendCell(alloc, &line, columns.profileStart(indent), row.profile, columns.profile, dim);
     if (display_width.visibleWidthIgnoringAnsi(line.items) <= width) return line;
 
@@ -312,9 +340,27 @@ const armed_instance_hint_variants = [_][]const u8{
     "press delete again to close this instance",
 };
 
+const monitor_hint_variants = [_][]const u8{
+    "↑↓ navigate     enter open     esc back",
+    "↑↓ move  enter open  esc back",
+    "↑↓ move  enter open  esc",
+    "enter open  esc back",
+};
+
+const monitor_search_hint_variants = [_][]const u8{
+    "↑↓ navigate     enter open     esc clear",
+    "↑↓ move  enter open  esc clear",
+    "↑↓ move  enter  esc clear",
+    "enter open  esc clear",
+};
+
 /// Delete closes a subagent's or an instance's row after a second press
 /// confirms it; while there is a search, it erases the search instead.
+/// Monitor rows open their detail on Enter and never offer Delete close.
 pub fn hintVariants(projection: AgentsMenuProjection) []const []const u8 {
+    if (projection.selected_monitor) {
+        return if (projection.search.len > 0) &monitor_search_hint_variants else &monitor_hint_variants;
+    }
     if (projection.close_armed) return if (projection.selected_instance) &armed_instance_hint_variants else &armed_hint_variants;
     if (projection.search.len > 0) return &search_hint_variants;
     if (projection.selected_closable) return &closable_hint_variants;
@@ -324,7 +370,13 @@ pub fn hintVariants(projection: AgentsMenuProjection) []const []const u8 {
 test "agents menu hints run strictly widest to narrowest, so every variant can show" {
     // The footer shows the first variant that fits, so a variant no narrower
     // than the one before it never shows.
-    for ([_][]const []const u8{ &hint_variants, &closable_hint_variants, &search_hint_variants }) |variants| {
+    for ([_][]const []const u8{
+        &hint_variants,
+        &closable_hint_variants,
+        &search_hint_variants,
+        &monitor_hint_variants,
+        &monitor_search_hint_variants,
+    }) |variants| {
         for (variants[1..], 0..) |variant, index| {
             try std.testing.expect(display_width.visibleWidth(variant) < display_width.visibleWidth(variants[index]));
         }
@@ -837,4 +889,70 @@ test "a builtin theme leaves agent names plain in the agent list" {
     const plain_name = try std.mem.concat(alloc, u8, &.{ ui_render.reset_style, "tester", ui_render.reset_style });
     defer alloc.free(plain_name);
     try std.testing.expect(std.mem.find(u8, row.items, plain_name) != null);
+}
+
+test "monitor switcher: presentation renders combined heading, aligned monitor rows, narrow clipping, terminal-safe escaping, and monitor hints" {
+    const alloc = std.testing.allocator;
+    const rows = [_]AgentsMenuRow{
+        .{ .name = "main", .title = "Fix auth", .state = "idle", .model = "anthropic/claude-opus-4-7" },
+        .{ .name = "helper", .subagent = true, .title = "Check logs", .state = "working 4s", .state_tone = .active, .model = "openai/gpt-5.4-mini" },
+        .{ .kind = .monitor, .name = "mon-1", .title = "fx CI", .state = "schedule", .state_tone = .active, .monitor_summary = "every 5m · 4/100" },
+        .{ .kind = .monitor, .name = "mon-2", .title = "", .purpose = "echo watch", .state = "watch", .state_tone = .active, .monitor_summary = "0/100" },
+    };
+    const projection: AgentsMenuProjection = .{
+        .rows = &rows,
+        .selected = 2,
+        .selected_monitor = true,
+    };
+    try expectRows(projection, 90, max_inline_rows, &.{
+        "  Agents 2 · Monitors 2",
+        "",
+        "  main      Fix auth    idle        opus 4-7",
+        "  └ helper  Check logs  working 4s  gpt-5.4-mini",
+        "  mon-1     fx CI       schedule    every 5m · 4/100",
+        "  mon-2     echo watch  watch       0/100",
+    });
+
+    // Narrow 40-column width drops the summary column and stays strictly within 40 cells.
+    try expectRows(projection, 40, max_inline_rows, &.{
+        "  Agents 2 · Monitors 2",
+        "",
+        "  main      Fix auth    idle",
+        "  └ helper  Check logs  working 4s",
+        "  mon-1     fx CI       schedule",
+        "  mon-2     echo watch  watch",
+    });
+
+    // Monitor-only filtered projection uses "Monitors N" heading, never "Agents N".
+    const only_mon: AgentsMenuProjection = .{
+        .rows = rows[2..3],
+        .selected = 0,
+        .selected_monitor = true,
+        .search = "ci",
+    };
+    try expectRows(only_mon, 80, max_inline_rows, &.{
+        "  Monitors 1",
+        "",
+        "  mon-1  fx CI  schedule  every 5m · 4/100",
+    });
+
+    // Untrusted monitor labels with ESC bytes, newlines, and wide CJK characters stay terminal-safe on the VT grid.
+    const hostile = [_]AgentsMenuRow{
+        .{ .kind = .monitor, .name = "mon-9", .title = "ci\n\x1b[31m日本語チェック", .state = "watch", .state_tone = .active, .monitor_summary = "0/100" },
+    };
+    const hostile_proj: AgentsMenuProjection = .{ .rows = &hostile, .selected = 0, .selected_monitor = true };
+    const hostile_row = try testRow(hostile_proj, 2, 40, max_inline_rows);
+    defer alloc.free(hostile_row.text);
+    try std.testing.expect(display_width.visibleWidth(hostile_row.text) <= 40);
+    try std.testing.expect(std.mem.find(u8, hostile_row.text, "\x1b") == null);
+    try std.testing.expect(std.mem.find(u8, hostile_row.text, "\\x1b[31m") != null);
+    try std.testing.expect(hostile_row.selected);
+
+    // Monitor hints show open/back (and clear while searching), never delete close or enter switch.
+    const mon_hints = hintVariants(projection);
+    try std.testing.expect(std.mem.find(u8, mon_hints[0], "enter open") != null);
+    try std.testing.expect(std.mem.find(u8, mon_hints[0], "delete close") == null);
+    try std.testing.expect(std.mem.find(u8, mon_hints[0], "enter switch") == null);
+    const mon_search_hints = hintVariants(only_mon);
+    try std.testing.expect(std.mem.find(u8, mon_search_hints[0], "esc clear") != null);
 }
