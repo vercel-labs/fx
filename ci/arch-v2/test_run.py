@@ -3,6 +3,7 @@ fail, next to a fixture that must pass. Run with `run.py --self-test`."""
 
 from __future__ import annotations
 
+import dataclasses
 import io
 import json
 import os
@@ -122,6 +123,11 @@ class KindTests(RepoTestCase):
     def changes(self, base: str) -> list[pr_rules.FileChange]:
         return pr_rules.diff_changes(self.repo.root, base, self.repo.commit())
 
+    def move_problems(self, base: str) -> list[str]:
+        head = self.repo.commit()
+        changes = pr_rules.diff_changes(self.repo.root, base, head)
+        return pr_rules.kind_problems("move", changes, pr_rules.read_base_tree(self.repo.root, base, head, changes))
+
     def move_base(self) -> str:
         self.repo.write("src/a.zig", "const std = @import(\"std\");\nconst x = 1;\n" + "pub fn f() void {}\n" * 20)
         self.repo.write("src/main.zig", "const a = @import(\"a.zig\");\n")
@@ -152,9 +158,8 @@ class KindTests(RepoTestCase):
         base = self.move_base()
         self.repo.move("src/a.zig", "src/host/a.zig")
         self.repo.write("src/main.zig", "const a = @import(\"host/a.zig\");\n")
-        changes = self.changes(base)
-        self.assertEqual({"R", "M"}, {c.status for c in changes})
-        self.assertEqual([], pr_rules.kind_problems("move", changes))
+        self.assertEqual([], self.move_problems(base))
+        self.assertEqual({"R", "M"}, {c.status for c in self.changes(base)})
 
     def test_planted_move_with_an_edited_line_fails(self) -> None:
         base = self.move_base()
@@ -163,7 +168,7 @@ class KindTests(RepoTestCase):
         moved.write_text(moved.read_text().replace("const x = 1;", "const x = 2;"))
         self.assertEqual(
             ["src/host/a.zig: a move PR changes only path lines"],
-            pr_rules.kind_problems("move", self.changes(base)),
+            self.move_problems(base),
         )
 
     def test_planted_move_that_changes_a_number_or_prose_fails(self) -> None:
@@ -175,18 +180,28 @@ class KindTests(RepoTestCase):
                 self.repo.write("src/main.zig", text.replace(old, new))
                 self.assertEqual(
                     ["src/main.zig: a move PR changes only path lines"],
-                    pr_rules.kind_problems("move", self.changes(base)),
+                    self.move_problems(base),
                 )
 
     def test_build_and_ci_path_rewrites_pass_in_a_move(self) -> None:
+        moves = {
+            "src/main.zig": "src/host/main.zig",
+            "src/acp/x.zig": "src/host/serve/x.zig",
+            "src/core/hosts/h.zig": "src/host/h.zig",
+            "src/ui/x.zig": "src/frontend/tui/x.zig",
+        }
+        for n, old in enumerate(moves):
+            self.repo.write(old, f"const id = {n};\n" * 5)
         self.repo.write("build.zig", 'const root = b.path("src/main.zig");\n')
         self.repo.write("scripts/detect-ci-need.sh", "  src/acp/*|src/core/hosts/) need=1 ;;\n")
         self.repo.write("scripts/baseline.json", '{\n  "src/ui/x.zig": 3\n}\n')
         base = self.repo.commit()
+        for old, new in moves.items():
+            self.repo.move(old, new)
         self.repo.write("scripts/baseline.json", '{\n  "src/frontend/tui/x.zig": 3\n}\n')
         self.repo.write("build.zig", 'const root = b.path("src/host/main.zig");\n')
         self.repo.write("scripts/detect-ci-need.sh", "  src/host/serve/*|src/host/) need=1 ;;\n")
-        self.assertEqual([], pr_rules.kind_problems("move", self.changes(base)))
+        self.assertEqual([], self.move_problems(base))
 
     def test_planted_move_that_reorders_lines_fails(self) -> None:
         text = "const a = 1;\nconst b = 2;\nconst c = 3;\n"
@@ -195,7 +210,7 @@ class KindTests(RepoTestCase):
         self.repo.write("src/main.zig", "const b = 2;\nconst a = 1;\nconst c = 3;\n")
         self.assertEqual(
             ["src/main.zig: a move PR changes only path lines"],
-            pr_rules.kind_problems("move", self.changes(base)),
+            self.move_problems(base),
         )
 
     def test_planted_move_with_a_binary_or_mode_change_fails(self) -> None:
@@ -207,7 +222,7 @@ class KindTests(RepoTestCase):
         (self.repo.root / "src/run.sh").chmod(0o755)
         self.assertEqual(
             ["src/data.bin: a move PR changes only path lines", "src/run.sh: a move PR changes only path lines"],
-            pr_rules.kind_problems("move", self.changes(base)),
+            self.move_problems(base),
         )
 
     def test_a_pure_binary_rename_passes_in_a_move(self) -> None:
@@ -215,11 +230,20 @@ class KindTests(RepoTestCase):
         (self.repo.root / "src/data.bin").write_bytes(b"\x00\x01" * 50)
         base = self.repo.commit()
         self.repo.move("src/data.bin", "src/host/data.bin")
-        self.assertEqual([], pr_rules.kind_problems("move", self.changes(base)))
+        self.assertEqual([], self.move_problems(base))
 
     def test_a_long_word_is_scanned_in_linear_time(self) -> None:
         started = time.monotonic()
         pr_rules.without_paths("a" * 40_000)
+        self.assertLess(time.monotonic() - started, 1.0)
+
+    def test_a_long_line_of_folder_paths_is_judged_in_linear_time(self) -> None:
+        # Each folder path may stay or take its new path, which here starts
+        # with the old one, so both ways stay open up to the next part.
+        parts = [("src/a", "src/a/v1"), " "] * 3000
+        started = time.monotonic()
+        self.assertTrue(pr_rules.line_allows(parts, "src/a src/a/v1 " * 1500))
+        self.assertFalse(pr_rules.line_allows(parts, "src/a src/a/v2 " * 1500))
         self.assertLess(time.monotonic() - started, 1.0)
 
     def test_an_empty_pull_request_fails(self) -> None:
@@ -229,7 +253,7 @@ class KindTests(RepoTestCase):
     def test_move_that_adds_a_file_fails(self) -> None:
         base = self.move_base()
         self.repo.write("src/new.zig", "pub fn g() void {}\n")
-        self.assertEqual(["src/new.zig: a move PR adds no file"], pr_rules.kind_problems("move", self.changes(base)))
+        self.assertEqual(["src/new.zig: a move PR adds no file"], self.move_problems(base))
 
     def test_guard_that_changes_product_code_fails(self) -> None:
         base = self.move_base()
@@ -385,8 +409,9 @@ class ArchMoveLineTests(RepoTestCase):
     such a line, which it refuses."""
 
     def base_with(self, files: dict[str, str], moved: tuple[str, ...]) -> str:
+        # Each moved file has a named test, so its unit test group follows it.
         for n, path in enumerate(moved):
-            self.repo.write(path, f"const id = {n};\n" * 5)
+            self.repo.write(path, f"const id = {n};\n" * 5 + f'test "t{n}" {{}}\n')
         for path, text in files.items():
             self.repo.write(path, text)
         return self.repo.commit()
@@ -396,9 +421,10 @@ class ArchMoveLineTests(RepoTestCase):
             self.repo.move(old, new)
         for path, text in writes.items():
             self.repo.write(path, text)
-        changes = pr_rules.diff_changes(self.repo.root, base, self.repo.commit())
+        head = self.repo.commit()
+        changes = pr_rules.diff_changes(self.repo.root, base, head)
         self.assertEqual(set(moves.items()), {(c.old_path, c.new_path) for c in changes if c.status == "R"})
-        return pr_rules.kind_problems("move", changes)
+        return pr_rules.kind_problems("move", changes, pr_rules.read_base_tree(self.repo.root, base, head, changes))
 
     def test_a_moved_file_added_to_a_case_arm_passes(self) -> None:
         # scripts/arch-move.py adds a moved file to the case arm whose glob
@@ -429,6 +455,8 @@ class ArchMoveLineTests(RepoTestCase):
             ("build.zig)", "build.zig | src/host/x.zig)"),
             ("src/*)", "src/* | src/host/x.zig)"),
             ("src/acp/*)", "src/acp/*|src/host/x.zig)"),
+            # The added path is right, but the arm's own pattern changed.
+            ("src/acp/*)", "src/b/* | src/host/x.zig)"),
             ("src/a.txt)", "src/a.txt | src/host/x.zig)"),
         ):
             with self.subTest(new), tempfile.TemporaryDirectory() as folder:
@@ -482,7 +510,7 @@ class ArchMoveLineTests(RepoTestCase):
         arm = arm_with("src/acp/*", *paths)
         addition = pr_rules.ArmAddition(frozenset(paths), arm)
         started = time.monotonic()
-        self.assertTrue(pr_rules.same_but_arm_paths("  src/acp/*)", "  src/acp/* | " + " | ".join(paths) + ")", addition))
+        self.assertTrue(pr_rules.same_but_arm_paths("  src/acp/*)", "  src/acp/* | " + " | ".join(paths) + ")", addition, "  src/acp/*)".__eq__))
         self.assertLess(time.monotonic() - started, 1.0)
 
     def test_planted_case_arm_that_gets_an_edited_file_fails(self) -> None:
@@ -559,6 +587,215 @@ class ArchMoveLineTests(RepoTestCase):
                 {"scripts/unit_test_weights.json": UNIT_TEST_WEIGHTS.replace('"acp/history_pages"', '"protocol/acp"')},
             ),
         )
+
+
+class MovePathRuleTests(RepoTestCase):
+    """A move PR changes a path only to what scripts/arch-move.py writes for
+    its renames (FXC-5016): a renamed file's new path, a wholly moved
+    folder's new path, a Zig import written from the file's new place, and a
+    unit test group renamed only as the move script renames it. Each fixture
+    goes through the runner, as CI runs it."""
+
+    def check(self, files: dict[str, str], moves: dict[str, str], writes: dict[str, str]) -> list[str]:
+        for path, text in files.items():
+            self.repo.write(path, text)
+        base = self.repo.commit()
+        for old, new in moves.items():
+            self.repo.move(old, new)
+        for path, text in writes.items():
+            self.repo.write(path, text)
+        head = self.repo.commit()
+        _, _, failures = run.architecture_report(self.repo.root, base, head, GOOD_BODY)
+        return failures
+
+    def zig(self, n: int, *lines: str) -> str:
+        """A Zig file unlike any other, so git pairs each rename right."""
+        return "".join(f"{line}\n" for line in lines) + f"const id = {n};\n" * 5
+
+    def acp(self) -> dict[str, str]:
+        return {"src/acp/x.zig": self.zig(0), "src/acp/y.zig": self.zig(1)}
+
+    def test_planted_glob_replaced_by_a_moved_files_path_fails(self) -> None:
+        # CI would no longer start the arm's jobs for the rest of src/acp/.
+        detector = "scripts/detect-ci-need.sh"
+        moves = {"src/acp/x.zig": "src/protocol/x.zig"}
+        for path, text, new in (
+            (detector, ARMS, ARMS.replace("src/acp/*)", "src/protocol/x.zig)")),
+            ("docs/notes.md", "Files: src/acp/*\n", "Files: src/protocol/x.zig\n"),
+        ):
+            with self.subTest(path), tempfile.TemporaryDirectory() as folder:
+                self.repo = GitRepo(pathlib.Path(folder))
+                self.assertEqual([f"{path}: a move PR changes only path lines"], self.check({**self.acp(), path: text}, moves, {path: new}))
+
+    def test_planted_path_replaced_by_a_path_no_move_makes_fails(self) -> None:
+        notes = "See `src/acp/x.zig` and `src/acp/y.zig` in `src/acp/`.\n"
+        build = 'const root = b.path("src/main.zig");\n'
+        moves = {"src/acp/x.zig": "src/protocol/x.zig"}
+        for path, new in (
+            # y.zig does not move.
+            ("docs/notes.md", notes.replace("src/acp/y.zig", "src/protocol/y.zig")),
+            ("docs/notes.md", notes.replace("src/acp/x.zig", "src/host/x.zig")),
+            ("docs/notes.md", notes.replace("src/acp/x.zig", "src/protocol/x.zig").replace("src/acp/y.zig", "src/b.zig")),
+            # src/acp/ keeps y.zig, so it is no moved folder.
+            ("docs/notes.md", notes.replace("src/acp/x.zig", "src/protocol/x.zig").replace("`src/acp/`", "`src/protocol/`")),
+            ("docs/notes.md", notes.replace("src/acp/x.zig", "src/protocol/x.zig").replace(".\n", ". More.\n")),
+            # The rule before took a line with spaces added at its end.
+            ("docs/notes.md", notes.replace("src/acp/x.zig", "src/protocol/x.zig").replace(".\n", ".  \n")),
+            ("build.zig", build.replace("src/main.zig", "src/other.zig")),
+        ):
+            with self.subTest(new), tempfile.TemporaryDirectory() as folder:
+                self.repo = GitRepo(pathlib.Path(folder))
+                files = {**self.acp(), "src/main.zig": self.zig(2), "docs/notes.md": notes, "build.zig": build}
+                self.assertEqual([f"{path}: a move PR changes only path lines"], self.check(files, moves, {path: new}))
+        with tempfile.TemporaryDirectory() as folder:
+            self.repo = GitRepo(pathlib.Path(folder))
+            files = {**self.acp(), "docs/notes.md": notes}
+            self.assertEqual([], self.check(files, moves, {"docs/notes.md": notes.replace("src/acp/x.zig", "src/protocol/x.zig")}))
+
+    def test_a_wholly_moved_folders_path_may_stay_or_take_the_new_folder(self) -> None:
+        # The map may name the folder, `src/acp/ -> src/protocol/acp/`, or
+        # each file in it; a renamed file's own path always changes.
+        notes = "See `src/acp/` and `src/acp/x.zig`.\n"
+        moves = {"src/acp/x.zig": "src/protocol/acp/x.zig", "src/acp/y.zig": "src/protocol/acp/y.zig"}
+        for new, problems in (
+            ("See `src/protocol/acp/` and `src/protocol/acp/x.zig`.\n", []),
+            ("See `src/acp/` and `src/protocol/acp/x.zig`.\n", []),
+            ("See `src/protocol/acp/` and `src/acp/x.zig`.\n", ["docs/notes.md: a move PR changes only path lines"]),
+            ("See `src/protocol/` and `src/protocol/acp/x.zig`.\n", ["docs/notes.md: a move PR changes only path lines"]),
+        ):
+            with self.subTest(new), tempfile.TemporaryDirectory() as folder:
+                self.repo = GitRepo(pathlib.Path(folder))
+                self.assertEqual(problems, self.check({**self.acp(), "docs/notes.md": notes}, moves, {"docs/notes.md": new}))
+        # A folder whose files move to two folders is no map entry.
+        split = {"src/acp/x.zig": "src/protocol/acp/x.zig", "src/acp/y.zig": "src/host/acp/y.zig"}
+        for new in ("See `src/protocol/acp/` and `src/protocol/acp/x.zig`.\n", "See `src/host/acp/` and `src/protocol/acp/x.zig`.\n"):
+            with self.subTest(new), tempfile.TemporaryDirectory() as folder:
+                self.repo = GitRepo(pathlib.Path(folder))
+                self.assertEqual(
+                    ["docs/notes.md: a move PR changes only path lines"],
+                    self.check({**self.acp(), "docs/notes.md": notes}, split, {"docs/notes.md": new}),
+                )
+
+    def test_planted_zig_import_that_the_move_script_does_not_write_fails(self) -> None:
+        # The move script writes each import again from the file's new place,
+        # in one spelling, naming the same file.
+        moves = {"src/acp/x.zig": "src/protocol/x.zig"}
+        main = 'const x = @import("acp/x.zig");\n'
+        for new in ('@import("./protocol/x.zig")', '@import("acp/y.zig")', '@import("protocol/../protocol/x.zig")', '@import("host/x.zig")'):
+            with self.subTest(new), tempfile.TemporaryDirectory() as folder:
+                self.repo = GitRepo(pathlib.Path(folder))
+                files = {**self.acp(), "src/main.zig": self.zig(2, main.strip())}
+                writes = {"src/main.zig": self.zig(2, main.strip().replace('@import("acp/x.zig")', new))}
+                self.assertEqual(["src/main.zig: a move PR changes only path lines"], self.check(files, moves, writes))
+        # The moved file's own import is written from its new place too.
+        files = {"src/acp/x.zig": self.zig(0, 'const y = @import("y.zig");'), "src/acp/y.zig": self.zig(1), "src/main.zig": self.zig(2, main.strip())}
+        writes = {
+            "src/main.zig": self.zig(2, 'const x = @import("protocol/x.zig");'),
+            "src/protocol/x.zig": self.zig(0, 'const y = @import("../acp/y.zig");'),
+        }
+        with tempfile.TemporaryDirectory() as folder:
+            self.repo = GitRepo(pathlib.Path(folder))
+            self.assertEqual([], self.check(files, moves, writes))
+
+    def test_planted_group_rename_while_the_old_group_keeps_a_tested_file_fails(self) -> None:
+        # rewrite_weights keeps a group's name while a file with named tests
+        # stays in it; a file with no named test does not keep it.
+        weights = '{\n  "run_seconds": {\n    "acp/sub": 3.0\n  }\n}\n'
+        moves = {"src/acp/sub/a.zig": "src/protocol/sub/a.zig"}
+        renamed = weights.replace('"acp/sub"', '"protocol/sub"')
+        for stays, problems in (
+            (self.zig(1, 'test "b" {}'), ["scripts/unit_test_weights.json: a move PR changes only path lines"]),
+            (self.zig(1), []),
+        ):
+            with self.subTest(problems=problems), tempfile.TemporaryDirectory() as folder:
+                self.repo = GitRepo(pathlib.Path(folder))
+                files = {"src/acp/sub/a.zig": self.zig(0, 'test "a" {}'), "src/acp/sub/b.zig": stays, "scripts/unit_test_weights.json": weights}
+                self.assertEqual(problems, self.check(files, moves, {"scripts/unit_test_weights.json": renamed}))
+
+    def test_planted_group_rename_in_a_moved_weights_file_fails(self) -> None:
+        # The rule before took a group rename only in the weights file at its
+        # own path, and a check only becomes stricter.
+        groups = "".join(f'    "g{n}/x": {n}.0,\n' for n in range(20))
+        weights = '{\n  "run_seconds": {\n' + groups + '    "acp/sub": 3.0\n  }\n}\n'
+        moves = {"src/acp/sub/a.zig": "src/protocol/sub/a.zig", "scripts/unit_test_weights.json": "scripts/timing/unit_test_weights.json"}
+        files = {"src/acp/sub/a.zig": self.zig(0, 'test "a" {}'), "scripts/unit_test_weights.json": weights}
+        writes = {"scripts/timing/unit_test_weights.json": weights.replace('"acp/sub"', '"protocol/sub"')}
+        self.assertEqual(["scripts/timing/unit_test_weights.json: a move PR changes only path lines"], self.check(files, moves, writes))
+
+    def test_planted_change_to_a_file_the_move_script_keeps_fails(self) -> None:
+        moves = {"src/acp/x.zig": "src/protocol/x.zig"}
+        self.assertEqual(
+            ["CHANGELOG.md: a move PR changes only path lines"],
+            self.check({**self.acp(), "CHANGELOG.md": "- Fixed src/acp/x.zig\n"}, moves, {"CHANGELOG.md": "- Fixed src/protocol/x.zig\n"}),
+        )
+        # The move script leaves a symlink's target as it is.
+        with tempfile.TemporaryDirectory() as folder:
+            self.repo = GitRepo(pathlib.Path(folder))
+            for path, text in self.acp().items():
+                self.repo.write(path, text)
+            (self.repo.root / "docs").mkdir()
+            (self.repo.root / "docs/link").symlink_to("../src/acp/x.zig")
+            base = self.repo.commit()
+            self.repo.move("src/acp/x.zig", "src/protocol/x.zig")
+            (self.repo.root / "docs/link").unlink()
+            (self.repo.root / "docs/link").symlink_to("../src/protocol/x.zig")
+            _, _, failures = run.architecture_report(self.repo.root, base, self.repo.commit(), GOOD_BODY)
+            self.assertEqual(["docs/link: a move PR changes only path lines"], failures)
+
+    def test_planted_path_rewrite_in_a_frozen_file_fails_twice(self) -> None:
+        # The move script keeps today's E2E tests as they are, so the change
+        # is both a frozen file changed and a line it does not write.
+        path = "tests/e2e/x.test.ts"
+        failures = self.check({**self.acp(), path: 'const source = "src/acp/x.zig";\n'}, {"src/acp/x.zig": "src/protocol/x.zig"}, {path: 'const source = "src/protocol/x.zig";\n'})
+        self.assertEqual([f"{path}: an existing E2E test or TLA+ model was changed", f"{path}: a move PR changes only path lines"], failures)
+
+    def test_a_patch_that_disagrees_with_the_merge_base_fails(self) -> None:
+        # The patch's removed line must be the merge base's line; else the
+        # rule would judge a line the PR never had.
+        tree = pr_rules.BaseTree({"src/old.zig": "100644", "docs/a.md": "100644"})
+        rule = pr_rules.MoveRule(tree, {"src/old.zig": "src/new.zig"})
+        hunk = (("src/gone.zig",), ("src/new.zig",))
+        change = pr_rules.FileChange("M", "docs/a.md", "docs/a.md", hunk[1], hunk[0], hunks=(hunk,), hunk_starts=(1,), old_text="src/old.zig\n")
+        self.assertFalse(rule.only_paths_changed(change))
+        agreeing = (("src/old.zig",), ("src/new.zig",))
+        self.assertTrue(rule.only_paths_changed(dataclasses.replace(change, hunks=(agreeing,), added=agreeing[1], removed=agreeing[0])))
+
+    def test_planted_path_of_a_rename_the_move_script_refuses_fails(self) -> None:
+        # The move script moves no file to a path with a part that starts
+        # with `-`, and no file that the move check runs, so it never writes
+        # either new path.
+        for old, new in (("src/acp/x.zig", "src/b/-x.zig"), ("scripts/clean-git.sh", "scripts/git.sh")):
+            with self.subTest(new), tempfile.TemporaryDirectory() as folder:
+                self.repo = GitRepo(pathlib.Path(folder))
+                files = {**self.acp(), "scripts/clean-git.sh": "clean_git() {\n  git \"$@\"\n}\n", "docs/notes.md": f"{old}\n"}
+                self.assertEqual(["docs/notes.md: a move PR changes only path lines"], self.check(files, {old: new}, {"docs/notes.md": f"{new}\n"}))
+
+    def test_a_line_that_the_rule_before_refused_stays_refused(self) -> None:
+        # The move script also rewrites a bare top-level file name, which the
+        # rule before took for no path; a check only becomes stricter.
+        files = {"NOTES.md": "".join(f"note {n}\n" for n in range(9)), "docs/a.md": "See NOTES.md first.\n"}
+        self.assertEqual(
+            ["docs/a.md: a move PR changes only path lines"],
+            self.check(files, {"NOTES.md": "docs/NOTES.md"}, {"docs/a.md": "See docs/NOTES.md first.\n"}),
+        )
+        # It renames a group with a `-` in its name, which the rule before
+        # took for no group.
+        weights = '{\n  "run_seconds": {\n    "acp-old/sub": 3.0\n  }\n}\n'
+        with tempfile.TemporaryDirectory() as folder:
+            self.repo = GitRepo(pathlib.Path(folder))
+            files = {"src/acp-old/sub/a.zig": self.zig(0, 'test "a" {}'), "scripts/unit_test_weights.json": weights}
+            self.assertEqual(
+                ["scripts/unit_test_weights.json: a move PR changes only path lines"],
+                self.check(files, {"src/acp-old/sub/a.zig": "src/protocol/sub/a.zig"}, {"scripts/unit_test_weights.json": weights.replace("acp-old/sub", "protocol/sub")}),
+            )
+
+    def test_a_move_is_never_judged_without_its_merge_base(self) -> None:
+        self.repo.write("src/a.zig", self.zig(0))
+        base = self.repo.commit()
+        self.repo.move("src/a.zig", "src/b.zig")
+        changes = pr_rules.diff_changes(self.repo.root, base, self.repo.commit())
+        with self.assertRaises(ValueError):
+            pr_rules.kind_problems("move", changes)
 
 
 class CheckFileTests(RepoTestCase):
