@@ -888,7 +888,7 @@ pub fn SubmitRuntime(comptime App: type) type {
         fn recordDraftAccepted(agent: *AppAgent, draft: *PendingPromptDraft) void {
             if (comptime !agents.hasAgentField(App, "worker")) return;
             if (comptime !@hasDecl(@TypeOf(agent.worker), "acceptUserInput")) return;
-            draft.input_id = if (comptime @hasDecl(@TypeOf(agent.worker), "acceptMentionedUserInput"))
+            draft.input_id = if (comptime runtime_profile.allows(App, .subagents) and @hasDecl(@TypeOf(agent.worker), "acceptMentionedUserInput"))
                 agent.worker.acceptMentionedUserInput(draft.turn_id, draft.prompt, draft.images, draft.agent_refs)
             else
                 agent.worker.acceptUserInput(draft.turn_id, draft.prompt, draft.images);
@@ -1254,13 +1254,14 @@ pub fn SubmitRuntime(comptime App: type) type {
             // prompt, at its place in the text sent; typed or pasted `@name`
             // text is plain (R4.4).
             var raw_ref_storage: [agent_mentions.max_refs_per_prompt]agent_mentions.AgentRef = undefined;
-            const raw_refs = app.input_runtime.entities.agentRefsFor(
+            // A host without subagents has no mentions to send.
+            const raw_refs: []const agent_mentions.AgentRef = if (comptime !runtime_profile.allows(App, .subagents)) &.{} else app.input_runtime.entities.agentRefsFor(
                 app.input_runtime.edit_state.input.items,
                 completion_rt.mentionOrigin(agents.screenAgentOf(app)),
                 &raw_ref_storage,
             );
             var agent_ref_storage: [agent_mentions.max_refs_per_prompt]agent_mentions.AgentRef = undefined;
-            const agent_refs = projectAgentRefsForSubmit(
+            const agent_refs: []const agent_mentions.AgentRef = if (comptime !runtime_profile.allows(App, .subagents)) &.{} else projectAgentRefsForSubmit(
                 app.input_runtime.edit_state.input.items,
                 expanded.text,
                 effective_text,
@@ -1732,6 +1733,7 @@ pub fn SubmitRuntime(comptime App: type) type {
             sent_text: []const u8,
             sent_refs: []const agent_mentions.AgentRef,
         ) void {
+            if (comptime !runtime_profile.allows(App, .subagents)) return;
             const entities = &app.input_runtime.entities;
             if (std.mem.eql(u8, recorded_text, app.input_runtime.edit_state.input.items)) {
                 if (entities.agent_tokens.items.len == 0) return;

@@ -1044,8 +1044,6 @@ fn freeAgentToken(alloc: Allocator, token: AgentTokenSpan) void {
     alloc.free(token.origin);
 }
 
-/// Owned copies of `tokens`, each string its own. Free with
-/// `freeAgentTokenList`.
 /// The mentions `tokens` hold that still read `@name` in `input` and were
 /// picked in conversation `origin`, as `State.agentRefsFor` reads the
 /// composer's own. For a composer a menu or history browsing set aside.
@@ -1065,6 +1063,8 @@ pub fn agentRefsIn(
     return out[0..count];
 }
 
+/// Owned copies of `tokens`, each string its own. Free with
+/// `freeAgentTokenList`.
 pub fn dupeAgentTokens(alloc: Allocator, tokens: []const AgentTokenSpan) Allocator.Error!std.ArrayList(AgentTokenSpan) {
     var copies: std.ArrayList(AgentTokenSpan) = .empty;
     errdefer freeAgentTokenList(alloc, &copies);

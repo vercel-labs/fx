@@ -625,6 +625,8 @@ fn take_steering_boundary(
 /// The note that tells the receiving agent whether each mentioned subagent
 /// is still open, resolved by id now; null without mentions. In `arena`.
 fn agentMentionNote(deps: *const AgentRuntimeDeps, arena: Allocator, refs: []const agent_mentions.AgentRef) Allocator.Error!?[]u8 {
+    // A host without subagents has none to mention.
+    if (comptime !runtime_profile.host.subagents) return null;
     if (refs.len == 0) return null;
     const statuses = try arena.alloc(agent_mentions.Status, refs.len);
     if (deps.resolve_agent_mentions) |resolve| {

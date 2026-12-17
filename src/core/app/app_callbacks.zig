@@ -1048,6 +1048,7 @@ pub fn Bindings(comptime App: type) type {
         }
 
         fn agentResolveAgentMentions(ctx: *anyopaque, refs: []const agent_mentions.AgentRef, statuses: []agent_mentions.Status) void {
+            if (comptime !runtime_profile.allows(App, .subagents)) return @memset(statuses, .unavailable);
             const agent: *AppAgent = @ptrCast(@alignCast(ctx));
             app_agents_runtime.Runtime(App).resolveAgentMentions(appOf(agent), agent, refs, statuses);
         }

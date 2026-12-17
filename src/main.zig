@@ -2472,7 +2472,7 @@ const App = struct {
         // The record the submit gate wrote goes on with the prompt.
         queued.input_id = draft.input_id;
         errdefer releaseUnadmittedPrompt(agent, queued);
-        queued.agent_refs = try agent_mentions.dupeRefs(std.heap.c_allocator, draft.agent_refs);
+        if (comptime selected_host_profile.subagents) queued.agent_refs = try agent_mentions.dupeRefs(std.heap.c_allocator, draft.agent_refs);
         try self.startWorkerForWork(agent);
         try agent.worker.admitInteractivePrompt(std.heap.c_allocator, queued);
         WorkerAppRuntime.syncState(
@@ -2735,7 +2735,7 @@ const App = struct {
             false,
         );
         errdefer releaseUnadmittedPrompt(agent, queued);
-        queued.agent_refs = try agent_mentions.dupeRefs(std.heap.c_allocator, agent_refs);
+        if (comptime selected_host_profile.subagents) queued.agent_refs = try agent_mentions.dupeRefs(std.heap.c_allocator, agent_refs);
         try self.startWorkerForWork(agent);
         try agent.worker.admitInteractivePrompt(std.heap.c_allocator, queued);
         return true;
@@ -2767,7 +2767,7 @@ const App = struct {
         );
         queued.input_id = input_id;
         errdefer releaseUnadmittedPrompt(agent, queued);
-        queued.agent_refs = try agent_mentions.dupeRefs(std.heap.c_allocator, agent_refs);
+        if (comptime selected_host_profile.subagents) queued.agent_refs = try agent_mentions.dupeRefs(std.heap.c_allocator, agent_refs);
         try self.startWorkerForWork(agent);
         try agent.worker.enqueuePrompt(std.heap.c_allocator, queued);
         return true;
