@@ -16094,6 +16094,76 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
     }
   });
 
+  test("fx ask --json with context false suggests the offered built-in tool closest to a name it does not know", async () => {
+    const root = createFixtureRoot("close-tool-hint-context-off");
+    const tracePath = join(root.root, "trace.log");
+    writeFileSync(join(root.workspace, ".fx.json"), JSON.stringify({ context: false }));
+    writeFileSync(join(root.workspace, "notes.txt"), "alpha\n");
+    const responses = [
+      fakeGatewayToolCall("typo_off_1", "read_files", { path: "notes.txt" }),
+      fakeGatewayToolCall("prefix_off_1", "grep", { pattern: "alph" }),
+      fakeGatewayFinalText("Recovered after the hint with context off."),
+    ];
+    const gateway = startGateway(() =>
+      responses.shift() ?? new Response("unexpected request", { status: 500 })
+    );
+    try {
+      const result = await runFx(
+        ["ask", "--json", "--auto", "--no-save", "Read notes.txt."],
+        {
+          cwd: root.workspace,
+          env: fixtureEnv(root, gateway, tracePath),
+          timeoutMs: 15_000,
+        },
+      );
+      const json = parseAskJson(result.stdout);
+
+      expect(result.code).toBe(0);
+      expect(json.final_output).toBe("Recovered after the hint with context off.");
+      expect(gateway.requestCount()).toBe(3);
+      expect(gateway.requests[1]!.body).toContain("Unsupported tool: read_files. Did you mean read_file?");
+      expect(gateway.requests[2]!.body).toContain("Unsupported tool: grep. Did you mean grep_files?");
+      // Neither suggested tool runs: the file's line never reaches the model.
+      expect(gateway.requests[2]!.body).not.toContain("alpha");
+    } finally {
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  });
+
+  test("fx ask --json suggests vision when a text-only model's request offered it", async () => {
+    const root = createFixtureRoot("close-tool-hint-vision");
+    const tracePath = join(root.root, "trace.log");
+    const responses = [
+      fakeGatewayToolCall("vision_typo_1", "visoin", { prompt: "Describe the image." }),
+      fakeGatewayFinalText("Recovered after the vision hint."),
+    ];
+    const gateway = startGateway(() =>
+      responses.shift() ?? new Response("unexpected request", { status: 500 })
+    );
+    try {
+      const result = await runFx(
+        ["ask", "--json", "--auto", "--no-save", "Look at the image."],
+        {
+          cwd: root.workspace,
+          env: fixtureEnv(root, gateway, tracePath),
+          timeoutMs: 15_000,
+        },
+      );
+      const json = parseAskJson(result.stdout);
+
+      expect(result.code).toBe(0);
+      expect(json.final_output).toBe("Recovered after the vision hint.");
+      expect(gateway.requestCount()).toBe(2);
+      const offered = (JSON.parse(gateway.requests[0]!.body) as { tools?: Array<{ name: string }> }).tools ?? [];
+      expect(offered.map((tool) => tool.name)).toContain("vision");
+      expect(gateway.requests[1]!.body).toContain("Unsupported tool: visoin. Did you mean vision?");
+    } finally {
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  });
+
   test("fx ask --json with context false and stdio MCP hints the shell tool when a model calls bash", async () => {
     const root = createFixtureRoot("bash-tool-hint-context-off-mcp");
     const tracePath = join(root.root, "trace.log");

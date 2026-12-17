@@ -4516,6 +4516,37 @@ fn prepareDeferredDynamicCandidate(
     };
 }
 
+/// The built-in tools a step's request offered: the advertised ones, and
+/// `vision` when the request may call it, as the gateway adds it
+/// (`src/gateway/function_tools.zig` select_functions). A request that must
+/// call vision refuses every other call before its name is read. Lives in
+/// `arena` or is `advertised`.
+fn offeredBuiltinToolNames(
+    arena: Allocator,
+    advertised: []const []const u8,
+    vision_mode: runtime_gateway_step.VisionToolMode,
+) Allocator.Error![]const []const u8 {
+    if (vision_mode != .optional or containsString(advertised, "vision")) return advertised;
+    const names = try arena.alloc([]const u8, advertised.len + 1);
+    @memcpy(names[0..advertised.len], advertised);
+    names[advertised.len] = "vision";
+    return names;
+}
+
+test "FXC-4930: a step that may call vision offers it beside the advertised tools" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const advertised = [_][]const u8{ "read_file", "shell" };
+
+    const optional = try offeredBuiltinToolNames(arena, &advertised, .optional);
+    try std.testing.expectEqual(@as(usize, 3), optional.len);
+    try std.testing.expectEqualStrings("vision", optional[2]);
+    try std.testing.expectEqual(@as(usize, 2), (try offeredBuiltinToolNames(arena, &advertised, .unavailable)).len);
+    const with_vision = [_][]const u8{ "read_file", "vision" };
+    try std.testing.expectEqual(@as(usize, 2), (try offeredBuiltinToolNames(arena, &with_vision, .optional)).len);
+}
+
 /// The result a parallel batch records for a call its preparation already
 /// finished: the model's text and, when it differs, the plain text people
 /// see in the TUI, ACP, and the saved session.
@@ -6148,7 +6179,7 @@ fn finishPreparedCallsOnCancellation(
     turn_id: u64,
     prepared_calls: []const PreparedToolCall,
     preparations: []const ?tool_preparation.Result,
-    advertised_dynamic_tool_names: []const []const u8,
+    offered: tool_dispatch.OfferedTools,
 ) !void {
     std.debug.assert(preparations.len == 0 or preparations.len == prepared_calls.len);
 
@@ -6179,7 +6210,7 @@ fn finishPreparedCallsOnCancellation(
                         results[i] = try preparedTerminalExecution(
                             arena,
                             deps.tool_registry,
-                            .{ .builtin = config.advertised_tool_names, .dynamic = advertised_dynamic_tool_names },
+                            offered,
                             call,
                             terminal,
                         );
@@ -6206,7 +6237,7 @@ fn finishPreparedCallsOnCancellation(
         status_started,
         status_terminalized,
         &.{},
-        advertised_dynamic_tool_names,
+        offered.dynamic,
     );
 }
 
@@ -16396,6 +16427,10 @@ fn processQueuedPromptLoop(
         // sent whole, with no streamed arguments to publish this phase, so a
         // steer waits for the step's tools (`tests/tla/sdk/DurableSteer.tla`).
         runtime_assistant_stream.publishTurnPhase(&stream_ctx, .running);
+        const offered_tools: tool_dispatch.OfferedTools = .{
+            .builtin = try offeredBuiltinToolNames(arena, config.advertised_tool_names, successful_vision_mode),
+            .dynamic = advertised_dynamic_tool_names,
+        };
 
         // A direct call of an MCP tool fx didn't send fails and points the
         // model at toolbox run: listing the tool now would change the tools
@@ -16467,7 +16502,7 @@ fn processQueuedPromptLoop(
                         turn_id,
                         prepared_tool_calls[0..tool_call_index],
                         &.{},
-                        advertised_dynamic_tool_names,
+                        offered_tools,
                     );
                     try finishPendingCancelledCalls(
                         deps,
@@ -16600,7 +16635,7 @@ fn processQueuedPromptLoop(
                             turn_id,
                             prepared_tool_calls,
                             preparation_batch.preparations,
-                            advertised_dynamic_tool_names,
+                            offered_tools,
                         );
                         try runtime_interruption.persistInterruptedTurnOnce(
                             deps,
@@ -16748,7 +16783,7 @@ fn processQueuedPromptLoop(
                     turn_id,
                     prepared_tool_calls,
                     preparation_batch.preparations,
-                    advertised_dynamic_tool_names,
+                    offered_tools,
                 );
                 try runtime_interruption.persistInterruptedTurnOnce(
                     deps,
@@ -16957,7 +16992,7 @@ fn processQueuedPromptLoop(
                                 precomputed_results[group_index] = try preparedTerminalExecution(
                                     arena,
                                     deps.tool_registry,
-                                    .{ .builtin = config.advertised_tool_names, .dynamic = advertised_dynamic_tool_names },
+                                    offered_tools,
                                     parallel_call,
                                     terminal,
                                 );
@@ -17232,6 +17267,7 @@ fn processQueuedPromptLoop(
                         .session_grants = local_grants.items,
                         .permission_mode = root_action_permission_mode,
                         .advertised_dynamic_tool_names = advertised_dynamic_tool_names,
+                        .offered_builtin_tool_names = offered_tools.builtin,
                         .agent_settings = job.agent_settings,
                         .toolbox_behind = config.toolbox_behind,
                         .toolbox_mcp_servers = config.toolbox_mcp_servers,
@@ -17537,7 +17573,7 @@ fn processQueuedPromptLoop(
                         const terminal_outputs = try preparedTerminalOutputs(
                             arena,
                             deps.tool_registry,
-                            .{ .builtin = config.advertised_tool_names, .dynamic = advertised_dynamic_tool_names },
+                            offered_tools,
                             tool_call,
                             terminal,
                         );
@@ -18654,6 +18690,7 @@ fn processQueuedPromptLoop(
                 .session_grants = execution_grants,
                 .live_authority = if (live_authority) |resolved| resolved.authority else null,
                 .advertised_dynamic_tool_names = advertised_dynamic_tool_names,
+                .offered_builtin_tool_names = offered_tools.builtin,
                 .agent_settings = job.agent_settings,
                 .toolbox_behind = config.toolbox_behind,
                 .toolbox_mcp_servers = config.toolbox_mcp_servers,

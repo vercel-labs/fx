@@ -281,6 +281,9 @@ pub const Context = struct {
     nested_tool_lifecycle: ?ToolLifecyclePublisher = null,
     subagent_status_renderer: ?types.SubagentStatusRenderer = null,
     advertised_dynamic_tool_names: []const []const u8 = &.{},
+    /// The built-in tools the model's request offered, for the text of a
+    /// call of a tool fx does not know (`ToolExecutionRequest`).
+    offered_builtin_tool_names: []const []const u8 = &.{},
     /// The built-in tools this agent offers through toolbox.
     toolbox_behind: []const []const u8 = &.{},
     /// The MCP servers the toolbox menu lists.
@@ -344,6 +347,12 @@ pub const Context = struct {
         identity.executable = self_exe.programPath();
         identity.terminal_light = shared_theme.backgroundLight();
         return identity;
+    }
+
+    /// The tools the model's request offered, which the text for a call of
+    /// a tool fx does not know may name.
+    fn offeredTools(self: Context) tool_dispatch.OfferedTools {
+        return .{ .builtin = self.offered_builtin_tool_names, .dynamic = self.advertised_dynamic_tool_names };
     }
 
     /// Projects only the borrowed capabilities consumed by admission.
@@ -522,6 +531,7 @@ pub fn executeToolCallAuthorized(
     var execution_ctx = ctx;
     execution_ctx.observer = request.observer orelse ctx.observer;
     execution_ctx.toolbox_behind = request.toolbox_behind;
+    execution_ctx.offered_builtin_tool_names = request.offered_builtin_tool_names;
     execution_ctx.toolbox_mcp_servers = request.toolbox_mcp_servers;
     execution_ctx.skill_locations = request.skill_locations orelse ctx.skill_locations;
     if (request.permission_mode) |permission_mode| {
@@ -843,6 +853,7 @@ pub fn executeToolCall(
         .current_turn_messages = ctx.current_turn_messages,
         .session_grants = ctx.session_grants,
         .advertised_dynamic_tool_names = ctx.advertised_dynamic_tool_names,
+        .offered_builtin_tool_names = ctx.offered_builtin_tool_names,
         .agent_settings = ctx.agent_settings,
     });
 }
@@ -903,13 +914,13 @@ fn executeWorkspaceToolCallInner(
         }
     }
     const spec = registeredToolSpec(ctx, call.name) orelse
-        return semanticFailureTexts(try tool_dispatch.unsupportedToolOutputTexts(arena, ctx.tool_registry, .{ .dynamic = ctx.advertised_dynamic_tool_names }, call.name));
+        return semanticFailureTexts(try tool_dispatch.unsupportedToolOutputTexts(arena, ctx.tool_registry, ctx.offeredTools(), call.name));
     if (ctx.tool_registry.tools.len != 1 or
         !std.mem.eql(u8, spec.name, "shell") or
         spec.executor_kind != .run_command or
         spec.runtime_provider != .run_command)
     {
-        return semanticFailureTexts(try tool_dispatch.unsupportedToolOutputTexts(arena, ctx.tool_registry, .{ .dynamic = ctx.advertised_dynamic_tool_names }, call.name));
+        return semanticFailureTexts(try tool_dispatch.unsupportedToolOutputTexts(arena, ctx.tool_registry, ctx.offeredTools(), call.name));
     }
 
     var command_backend = RunCommandBackendState{ .runtime = ctx };
@@ -964,7 +975,7 @@ fn resolveToolDispatchPrelude(
         ) },
         .unsupported => .{ .completed = semanticFailureTexts(
             if (call.carried_by == null)
-                try tool_dispatch.unsupportedToolOutputTexts(arena, ctx.tool_registry, .{ .dynamic = ctx.advertised_dynamic_tool_names }, call.name)
+                try tool_dispatch.unsupportedToolOutputTexts(arena, ctx.tool_registry, ctx.offeredTools(), call.name)
             else
                 try tool_mcp_registry.unsupportedOutputTexts(arena, call.name, call.carried_by, call.mcp_tool),
         ) },
@@ -4901,6 +4912,49 @@ test "context-off dispatch hints shell for unknown bash and reports unknown foo 
     });
     try std.testing.expectEqual(tool_contracts.ToolExecutionStatus.success, behind_result.status);
     try std.testing.expectEqualStrings("registry-owned install_skill", behind_result.model_output);
+}
+
+test "FXC-4930: a call fx does not know names the closest built-in tool the request offered" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const tools = [_]tool_dispatch.Tool{ test_builtin_tools.shell, test_builtin_tools.read_file };
+    var rt = TestRuntime{ .tool_registry = .{ .tools = &tools } };
+    defer rt.deinit(std.testing.allocator);
+    const offered = [_][]const u8{ "shell", "read_file", "grep_files" };
+
+    const cases = [_]struct { name: []const u8, text: []const u8 }{
+        .{ .name = "read_files", .text = "Unsupported tool: read_files. Did you mean read_file?" },
+        .{ .name = "grep", .text = "Unsupported tool: grep. Did you mean grep_files?" },
+        .{ .name = "summon_wizard", .text = "Unsupported tool: summon_wizard" },
+    };
+    for (cases) |case| {
+        const result = try executeToolCallAuthorized(rt.context(), .{
+            .call_allocator = arena,
+            .result_allocator = arena,
+            .call = .{ .id = "typo-call", .name = case.name, .arguments_json = "{}" },
+            .authority = .ordinary,
+            .session_grants = &.{},
+            .advertised_dynamic_tool_names = &.{},
+            .offered_builtin_tool_names = &offered,
+            .agent_settings = .{ .max_tool_result_bytes = 64 * 1024 },
+        });
+        try std.testing.expectEqual(tool_contracts.ToolExecutionStatus.failure, result.status);
+        try std.testing.expectEqualStrings(case.text, result.model_output);
+    }
+
+    // The workspace path of a host with only the shell tool reads the same names.
+    var workspace_rt = TestRuntime{ .tool_registry = test_browser_workspace_tools.registry };
+    defer workspace_rt.deinit(std.testing.allocator);
+    var workspace_ctx = workspace_rt.context();
+    workspace_ctx.offered_builtin_tool_names = &.{"shell"};
+    const workspace = try executeWorkspaceToolCallInner(workspace_ctx, arena, .{
+        .id = "shel-ws",
+        .name = "shel",
+        .arguments_json = "{}",
+    }, .ordinary, true);
+    try std.testing.expectEqualStrings("Unsupported tool: shel. Did you mean shell?", workspace.model_output);
 }
 
 test "a built-in's toolbox search line is the line the toolbox menu lists for it" {

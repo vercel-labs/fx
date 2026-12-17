@@ -764,7 +764,8 @@ const max_suggested_name_bytes = 128;
 
 /// The one offered tool closest to `name`, a name fx does not know, so the
 /// model can fix its call without another guess. Null when no offered tool
-/// is close, or when two are equally close.
+/// is close, when two are equally close, or when `name` is itself offered,
+/// since another tool would be the wrong fix for that call.
 fn closestOfferedTool(offered: OfferedTools, name: []const u8) ?[]const u8 {
     if (name.len == 0 or name.len > max_suggested_name_bytes) return null;
     var best: ?[]const u8 = null;
@@ -772,7 +773,7 @@ fn closestOfferedTool(offered: OfferedTools, name: []const u8) ?[]const u8 {
     var tied = false;
     for ([_][]const []const u8{ offered.builtin, offered.dynamic }) |names| {
         for (names) |candidate| {
-            if (std.mem.eql(u8, candidate, name)) continue;
+            if (std.mem.eql(u8, candidate, name)) return null;
             const score = nameDistance(name, candidate) orelse continue;
             if (score < best_score) {
                 best = candidate;
@@ -796,7 +797,7 @@ fn nameDistance(name: []const u8, candidate: []const u8) ?usize {
     const limit: usize = if (name.len <= 4) 1 else if (name.len <= 12) 2 else 3;
     if (editDistanceWithin(name, candidate, limit)) |edits| return edits;
     const shorter, const longer = if (name.len < candidate.len) .{ name, candidate } else .{ candidate, name };
-    if (shorter.len < 3 or shorter.len == longer.len or longer[shorter.len] != '_') return null;
+    if (shorter.len < 3 or shorter.len == longer.len or nameByte(longer[shorter.len]) != '_') return null;
     for (shorter, longer[0..shorter.len]) |a, b| {
         if (nameByte(a) != nameByte(b)) return null;
     }
@@ -2157,6 +2158,19 @@ test "FXC-4153: an unknown tool name gets the one offered tool closest to it" {
     const long = text_utils.repeat("r", max_suggested_name_bytes + 1);
     try std.testing.expectEqual(@as(?[]const u8, null), closestOfferedTool(.{ .builtin = &.{long[0..max_suggested_name_bytes]} }, long));
     try std.testing.expectEqual(@as(?[]const u8, null), closestOfferedTool(.{ .builtin = &.{long} }, long[0..max_suggested_name_bytes]));
+}
+
+test "FXC-4930: a start up to - reads like a start up to _" {
+    try std.testing.expectEqualStrings("shell", closestOfferedTool(.{ .builtin = &.{ "shell", "read_file" } }, "shell-exec") orelse return error.TestExpectedSuggestion);
+    try std.testing.expectEqualStrings("search-files", closestOfferedTool(.{ .dynamic = &.{ "search-files", "read_file" } }, "search") orelse return error.TestExpectedSuggestion);
+    try std.testing.expectEqual(@as(?[]const u8, null), closestOfferedTool(.{ .builtin = &.{"shell"} }, "shellexec"));
+}
+
+test "FXC-4930: an offered tool's own name never gets a sibling" {
+    const offered: OfferedTools = .{ .dynamic = &.{ "mcp_a_get", "mcp_a_set" } };
+    try std.testing.expectEqual(@as(?[]const u8, null), closestOfferedTool(offered, "mcp_a_get"));
+    try std.testing.expectEqual(@as(?[]const u8, null), closestOfferedTool(.{ .builtin = &.{"read_file"}, .dynamic = &.{"read_file"} }, "read_file"));
+    try std.testing.expectEqualStrings("mcp_a_get", closestOfferedTool(.{ .dynamic = &.{"mcp_a_get"} }, "mcp_a_gte") orelse return error.TestExpectedSuggestion);
 }
 
 test "FXC-4153: an unknown tool's text names the closest offered tool, encoded for the model" {
