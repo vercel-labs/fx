@@ -263,6 +263,63 @@ pub fn fetchable(url: []const u8, server_url: []const u8) bool {
     return refusal(url, server_url) == null;
 }
 
+/// How many redirects one metadata fetch follows: enough for a well-known
+/// URL that moved once and was then renamed.
+pub const max_redirects: u8 = 3;
+
+/// Why fx stops at a metadata redirect instead of following it.
+pub const RedirectRefusal = enum {
+    /// It points at another origin: only the origin that was asked may answer
+    /// for its own metadata.
+    another_origin,
+    insecure,
+    internal,
+    too_many,
+    /// It names no URL fx can fetch.
+    malformed,
+};
+
+/// Where a metadata answer sends discovery, or why fx won't follow it.
+pub const Redirect = union(enum) {
+    /// Fetch `to` instead. It borrows `location` or `a`.
+    to: []const u8,
+    refused: RedirectRefusal,
+};
+
+/// A metadata fetch of `from` was answered with a redirect to `location`:
+/// follow it to the same origin, to a URL discovery may fetch, and `hops`
+/// redirects deep at most, or refuse it with the reason (RFC 8414 §3.1's
+/// document, fetched as a GET). `a` holds a resolved address.
+pub fn redirect(a: Allocator, from: []const u8, location: []const u8, hops: u8, server_url: []const u8) Allocator.Error!Redirect {
+    const base = parseUrl(from) orelse return .{ .refused = .malformed };
+    const to = (try resolve(a, base, location)) orelse return .{ .refused = .malformed };
+    const moved = parseUrl(to) orelse return .{ .refused = .malformed };
+    if (refusal(to, server_url)) |r| return .{ .refused = switch (r) {
+        .insecure => .insecure,
+        .internal => .internal,
+    } };
+    if (!sameOrigin(base, moved)) return .{ .refused = .another_origin };
+    if (hops >= max_redirects) return .{ .refused = .too_many };
+    return .{ .to = to };
+}
+
+/// `location` as an absolute URL: its own when it names a scheme and host,
+/// else on `base`'s origin when it is a path, else under `base`'s last
+/// directory. Null when it names no URL.
+fn resolve(a: Allocator, base: Url, location: []const u8) Allocator.Error!?[]const u8 {
+    if (parseUrl(location) != null) return location;
+    // A scheme fx doesn't fetch is no path on this origin.
+    if (std.mem.find(u8, location, "://") != null) return null;
+    if (location.len == 0 or elicitation_url.hasSpaceOrControl(location)) return null;
+    // A query or fragment alone names no document, and `//host` names another.
+    if (location[0] == '?' or location[0] == '#') return null;
+    if (location.len > 1 and location[0] == '/' and location[1] == '/')
+        return try std.mem.concat(a, u8, &.{ base.scheme, ":", location });
+    if (location[0] == '/') return try std.mem.concat(a, u8, &.{ base.origin, location });
+    const dir = base.path[0 .. std.mem.findScalarLast(u8, base.path, '/') orelse 0];
+    return try std.mem.concat(a, u8, &.{ base.origin, dir, "/", location });
+}
+
 pub fn isLoopback(host: []const u8) bool {
     if (std.ascii.eqlIgnoreCase(host, "localhost") or std.ascii.endsWithIgnoreCase(host, ".localhost")) return true;
     if (std.mem.eql(u8, host, "::1")) return true;
@@ -532,6 +589,51 @@ test "which URLs may be used or fetched" {
     try testing.expectEqual(@as(?Refusal, null), refusal("https://auth.example.com/x", "https://mcp.example.com/mcp"));
     try testing.expectEqual(@as(?Refusal, .insecure), refusal("http://auth.example.com/x", "https://mcp.example.com/mcp"));
     try testing.expectEqual(@as(?Refusal, .internal), refusal("https://10.0.0.1/x", "https://mcp.example.com/mcp"));
+}
+
+test "a metadata redirect is followed on the same origin only, so many times, and nowhere else" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const server = "https://mcp.example.com/plugin/mcp";
+    const from = "https://mcp.example.com/.well-known/oauth-authorization-server/plugin/mcp";
+    // Its own address as written, a path on the origin, and a sibling.
+    const cases = [_]struct { []const u8, []const u8 }{
+        .{ "https://mcp.example.com/as/metadata", "https://mcp.example.com/as/metadata" },
+        .{ "/as/metadata", "https://mcp.example.com/as/metadata" },
+        .{ "metadata", "https://mcp.example.com/.well-known/oauth-authorization-server/plugin/metadata" },
+    };
+    for (cases) |case| {
+        const moved = try redirect(a, from, case[0], 0, server);
+        try testing.expectEqualStrings(case[1], switch (moved) {
+            .to => |to| to,
+            .refused => return error.TestUnexpectedRefusal,
+        });
+    }
+    // Another origin, plain HTTP, an internal address, a broken value, and
+    // the hop past the limit are refused, each with its reason.
+    const refusals = [_]struct { []const u8, u8, RedirectRefusal }{
+        .{ "https://auth.example.com/metadata", 0, .another_origin },
+        .{ "//auth.example.com/metadata", 0, .another_origin },
+        .{ "http://mcp.example.com/metadata", 0, .insecure },
+        .{ "https://10.0.0.1/metadata", 0, .internal },
+        .{ "?x=1", 0, .malformed },
+        .{ "", 0, .malformed },
+        .{ "ftp://mcp.example.com/metadata", 0, .malformed },
+        .{ "/as/metadata", max_redirects, .too_many },
+    };
+    for (refusals) |case| {
+        const moved = try redirect(a, from, case[0], case[1], server);
+        try testing.expectEqual(case[2], switch (moved) {
+            .refused => |why| why,
+            .to => return error.TestUnexpectedRedirect,
+        });
+    }
+    const deepest = try redirect(a, from, "/as/metadata", max_redirects - 1, server);
+    try testing.expectEqualStrings("https://mcp.example.com/as/metadata", switch (deepest) {
+        .to => |to| to,
+        .refused => return error.TestUnexpectedRefusal,
+    });
 }
 
 test "reads and checks both metadata documents" {
