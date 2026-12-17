@@ -563,7 +563,7 @@ pub fn Runtime(comptime App: type) type {
                             .gateway => credentials.missing_interactive_credential_message,
                             .codex => credentials.missing_chatgpt_interactive_credential_message,
                             .grok => credentials.missing_grok_interactive_credential_message,
-                            .google => "Google authentication is unavailable.",
+                            .google => credentials.missingGoogleInteractiveMessage(app.alloc),
                             .configured => blk: {
                                 configured_body = try configuredMissingText(app, provider);
                                 break :blk configured_body.?;
@@ -601,7 +601,7 @@ pub fn Runtime(comptime App: type) type {
                     .body = if (configured_body) |body|
                         body
                     else if (provider == .google)
-                        "Google authentication is unavailable."
+                        credentials.missingGoogleInteractiveMessage(app.alloc)
                     else if (provider == .grok)
                         credentials.missing_grok_interactive_credential_message
                     else
@@ -745,13 +745,17 @@ pub fn Runtime(comptime App: type) type {
                 if (key_deleted) {
                     try writeAuthNotice(app, .{ .topic = "auth", .tone = .neutral, .body = "Signed out of Google." });
                 }
+                const others_saved = google_oauth.savedWithoutActive(app.alloc);
                 if (local.local_deleted) {
                     try writeAuthNotice(app, .{
                         .topic = "auth",
                         .tone = .neutral,
                         .body = "Signed out on this device. Disconnecting your Google Account...",
                     });
-                } else if (!key_deleted and !key_delete_failed) {
+                }
+                if (others_saved) {
+                    try writeAuthNotice(app, .{ .topic = "auth", .tone = .neutral, .body = credentials.google_others_saved_interactive_message });
+                } else if (!local.local_deleted and !key_deleted and !key_delete_failed) {
                     try writeAuthNotice(app, .{
                         .topic = "auth",
                         .tone = .neutral,
@@ -805,7 +809,12 @@ pub fn Runtime(comptime App: type) type {
                     .body = "Signed out of Google.",
                 });
             }
-            if (!plan_deleted and !key_deleted and !key_delete_failed) {
+            // No account becomes active after a sign-out; the person picks one.
+            const others_saved = google_oauth.savedWithoutActive(app.alloc);
+            if (others_saved) {
+                try writeAuthNotice(app, .{ .topic = "auth", .tone = .neutral, .body = credentials.google_others_saved_interactive_message });
+            }
+            if (!plan_deleted and !key_deleted and !key_delete_failed and !others_saved) {
                 try writeAuthNotice(app, .{
                     .topic = "auth",
                     .tone = .neutral,
@@ -1489,6 +1498,8 @@ pub fn Runtime(comptime App: type) type {
                         var request = taken;
                         defer request.deinit(app.alloc);
                         sign_in_trace.record(.team_sso, true, "outcome=failed err={s}", .{@errorName(err)});
+                    } else {
+                        sign_in_trace.record(.sign_in, true, "outcome=failed source={t} err={s}", .{ sign_in_source, @errorName(err) });
                     }
                     _ = app.auth.popPickerStage(app.alloc);
                     // Requests wait for this sign-in, on screen or hidden, and
@@ -2755,7 +2766,7 @@ pub fn Runtime(comptime App: type) type {
                         else if (target == .grok)
                             "Run fx login grok, then try switching again."
                         else if (target == .google)
-                            "Google authentication is unavailable."
+                            credentials.missingGoogleInteractiveMessage(app.alloc)
                         else
                             credentials.missing_interactive_credential_message,
                     }, true);
@@ -4010,6 +4021,12 @@ pub fn Runtime(comptime App: type) type {
         ) ![]u8 {
             if (failure.source == .google_subscription and failure.damaged_google_session) {
                 return alloc.dupe(u8, credentials.google_session_damaged_message);
+            }
+            if (failure.no_active_google_account) {
+                return alloc.dupe(u8, credentials.no_active_google_account_interactive_message);
+            }
+            if (failure.older_fx_changed_login) {
+                return alloc.dupe(u8, credentials.older_fx_changed_login_interactive_message);
             }
             const source_label = credentials.sourceLabel(failure.source);
             return switch (failure.reason) {
@@ -6731,6 +6748,21 @@ test "team change on an active fx login reloads and remembers the selected crede
     try std.testing.expectEqual(credentials.Source.fx_login, app.last_preference_source.?);
 }
 
+test "trace keeps the DNS error for a failed sign-in" {
+    sign_in_trace.reset();
+    defer sign_in_trace.reset();
+    var app: TestApp = .{};
+    defer app.deinit();
+    app.auth.sign_in_transition = .{ .failed = error.NameServerFailure };
+
+    try Runtime(TestApp).collectSignInFacts(&app, (&app).agent());
+
+    var events: [1]sign_in_trace.Event = undefined;
+    try std.testing.expectEqual(@as(usize, 1), sign_in_trace.snapshotFailures(&events));
+    try std.testing.expectEqualStrings("sign_in", events[0].name());
+    try std.testing.expectEqualStrings("outcome=failed source=fx_login err=NameServerFailure", events[0].detail());
+}
+
 test "teamless direct login does not activate or persist an unvalidated authority" {
     var app: TestApp = .{};
     defer app.deinit();
@@ -7993,6 +8025,62 @@ test "Google sign-in code entry warns on state mismatch and keeps entry open" {
     try std.testing.expect(app.auth.sign_in_entry_active);
     try std.testing.expect(app.auth.sign_in_code_entry_active);
     try std.testing.expect(std.mem.find(u8, app.transcript.items, "different sign-in attempt") != null);
+}
+
+test "/logout google of the active account of two leaves no account active and says how to choose one" {
+    const dpop = @import("../auth/dpop.zig");
+    const google_session = @import("../auth/google_session.zig");
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    var env = try StartupCredentialTestEnv.install(alloc, &.{
+        .{ "HOME", home },
+        .{ "FX_DISABLE_KEYCHAIN", "1" },
+    });
+    defer env.deinit(alloc);
+    const SaveTwo = struct {
+        fn run(a: std.mem.Allocator) !void {
+            const seed: [dpop.seed_bytes]u8 = @splat(0x42);
+            const encoded_key = try dpop.encodeSecretKeyAlloc(a, try dpop.keyPairFromSeed(seed));
+            defer a.free(encoded_key);
+            var mutation = try google_session.beginMutation(a);
+            defer mutation.deinit(a);
+            var record = google_session.Record{};
+            defer record.deinit(a);
+            // A, then B, which the newest sign-in makes active.
+            for ([_][]const u8{ "sub-a", "sub-b" }) |sub| try record.upsertAccount(a, .{
+                .subject = sub,
+                .email = "u@example.com",
+                .client_id = "cid",
+                .refresh_token = "1//refresh-secret",
+                .refresh_token_expires_at_s = 1_900_000_000,
+                .access_token = "ya29.access",
+                .access_token_expires_at_s = 1_900_000_000,
+                .dpop_private_key = encoded_key,
+                .dpop_nonce = null,
+                .granted_scopes = &.{"openid"},
+            }, true);
+            try mutation.save(a, record);
+        }
+    };
+
+    for ([_]bool{ false, true }) |disconnect| {
+        try SaveTwo.run(alloc);
+        var app: TestApp = .{};
+        defer app.deinit();
+        app.auth.active_source = .google_subscription;
+        try Runtime(TestApp).logoutGoogleWithOptions(&app, (&app).agent(), disconnect);
+        try std.testing.expect((try google_session.loadActiveAccount(alloc)) == null);
+        var saved = (try google_session.load(alloc)).?;
+        defer saved.deinit(alloc);
+        try std.testing.expect(saved.findAccount("sub-a") != null);
+        try std.testing.expect(saved.findAccount("sub-b") == null);
+        try std.testing.expect(std.mem.find(u8, app.transcript.items, credentials.google_others_saved_interactive_message) != null);
+        try std.testing.expect(std.mem.find(u8, app.transcript.items, "No Google API key found.") == null);
+        try std.testing.expect(std.mem.find(u8, app.transcript.items, "No Google Account session found.") == null);
+    }
 }
 
 test "logout google reconciles auth and starts remote revocation when Gemini key delete fails" {

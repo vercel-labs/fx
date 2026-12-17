@@ -42,6 +42,7 @@ const builtin = @import("builtin");
 const sm = @import("session_manager");
 /// A line boundary in a session log, for hosts that walk it.
 pub const LogCursor = sm.Cursor;
+pub const CloseTrace = sm.CloseTrace;
 /// The session manager's rule for a session id, for code that may not
 /// import the session manager itself.
 pub const validSessionId = sm.validId;
@@ -2923,6 +2924,7 @@ pub const Session = struct {
     /// A copy of its capability that a background reader still holds keeps
     /// reading, and stores nothing more (D44).
     pub fn close(self: *Session) void {
+        CloseTrace.begin("turn_close");
         // Before the close, which forgets whether the log is on disk.
         const was_saved = self.saved();
         // A failed turn left open is closed as superseded, so readers drop it
@@ -2960,14 +2962,17 @@ pub const Session = struct {
         // own mark comes before the leave, so a session that holds here
         // carries a close mark either way (HeldIsMarked).
         if (self.turn_open and close_latch.marksBegan() and !close_latch.runsClose()) close_latch.holdWhileClosing("session_close");
+        CloseTrace.begin("blob_detach");
         self.host.detach();
         self.handle.close() catch |err| debug_trace.logf("session", "event=sessions_v2_close_failed session={s} err={s}", .{ self.id(), @errorName(err) });
+        CloseTrace.begin("session_cleanup");
         if (self.root) traceWiring("Close", self.id(), "", self.store.pid);
         if (self.turn_open) debug_trace.logf("session", "event=sessions_v2_turn_closed_open session={s} streamed={d}", .{ self.id(), self.streamed.items.len });
         self.traceDroppedCaptures("closed");
         // Before `release`: the id lives in the handle.
         if (!was_saved) self.removeUnsavedFiles();
         self.handle.release();
+        CloseTrace.begin("session_cleanup");
         self.destroyInner();
     }
 
@@ -5448,7 +5453,7 @@ pub const Session = struct {
     /// nothing to the totals. A reply with no counts and no request writes
     /// nothing.
     pub fn recordUsage(self: *Session, reply: session_usage.Reply) !void {
-        if (!experiments.on(.provider_usage)) return self.recordTotals(reply.usage);
+        if (!@import("../config/experiment_build.zig").included or !experiments.on(.provider_usage)) return self.recordTotals(reply.usage);
         if (reply.source == null and std.meta.eql(reply.usage, types.Usage{})) return;
         self.mutex.lockUncancelable(io_mod.getIo());
         defer self.mutex.unlock(io_mod.getIo());
@@ -10658,9 +10663,22 @@ fn decodeToolResultViewCap(a: Allocator, data: []const u8) error{OutOfMemory}!?T
 /// edit's preview; its data is a `FileReview`.
 const file_review_type = "file_review";
 
+const PersistedToolLifecycleId = struct {
+    turn_id: u64,
+    call_id: []const u8,
+
+    fn from(id: types.ToolLifecycleId) PersistedToolLifecycleId {
+        return .{ .turn_id = id.turn_id, .call_id = id.call_id };
+    }
+
+    fn toLifecycleId(self: PersistedToolLifecycleId) types.ToolLifecycleId {
+        return .{ .turn_id = self.turn_id, .call_id = self.call_id };
+    }
+};
+
 const FileReview = struct {
     call_id: []const u8,
-    lifecycle_id: types.ToolLifecycleId,
+    lifecycle_id: PersistedToolLifecycleId,
     rows: []const types.CommittedFilePresentationLine,
 };
 
@@ -10691,7 +10709,7 @@ fn encodeFileReview(a: Allocator, event: Event) !?[]u8 {
     try session_event.validateCommittedFileReview(result.call_id, lifecycle_id, rows);
     var out: std.Io.Writer.Allocating = .init(a);
     errdefer out.deinit();
-    try std.json.Stringify.value(FileReview{ .call_id = result.call_id, .lifecycle_id = lifecycle_id, .rows = rows }, .{}, &out.writer);
+    try std.json.Stringify.value(FileReview{ .call_id = result.call_id, .lifecycle_id = PersistedToolLifecycleId.from(lifecycle_id), .rows = rows }, .{}, &out.writer);
     return try out.toOwnedSlice();
 }
 
@@ -10710,7 +10728,7 @@ fn decodeFileReview(a: Allocator, data: []const u8) Allocator.Error!FileReviewDa
         error.OutOfMemory => return error.OutOfMemory,
         else => return .{ .invalid = @errorName(err) },
     };
-    session_event.validateCommittedFileReview(review.call_id, review.lifecycle_id, review.rows) catch |err| {
+    session_event.validateCommittedFileReview(review.call_id, review.lifecycle_id.toLifecycleId(), review.rows) catch |err| {
         return .{ .invalid = @errorName(err) };
     };
     return .{ .review = review };
@@ -10734,7 +10752,7 @@ fn attachFileReview(src: Source, a: Allocator, builder: *session_log.Conversatio
             return;
         },
     };
-    if (!try builder.attachReviewLines(review.call_id, review.lifecycle_id, review.rows)) {
+    if (!try builder.attachReviewLines(review.call_id, review.lifecycle_id.toLifecycleId(), review.rows)) {
         debug_trace.logf("session", "event=sessions_v2_file_review_unmatched session={s} call_id={s} dropped=file_review", .{ src.id, review.call_id });
     }
 }
@@ -10913,9 +10931,9 @@ fn encodePiece(alloc: Allocator, event: Event) ![]u8 {
 }
 
 /// A call record from the log, or null when it can't be parsed or fails its
-/// checks. A newer fx's extra fields are ignored. Retry causes Ctrl+O may
+/// checks. A newer fx's extra fields are ignored. Failure words Ctrl+O may
 /// not show, as a foreign or damaged file can hold, are left out first, so
-/// the record and its tries still read (`types.withShowableRetryCauses`).
+/// the record and its tries still read (`types.withShowableFailureWords`).
 /// Strings are in `arena`.
 fn decodeModelCall(arena: Allocator, data: []const u8) Allocator.Error!?types.ModelCallRecord {
     const parsed = json_decode.text_only.parseFromSliceLeaky(types.ModelCallRecord, arena, data, .{
@@ -10925,7 +10943,7 @@ fn decodeModelCall(arena: Allocator, data: []const u8) Allocator.Error!?types.Mo
         error.OutOfMemory => return error.OutOfMemory,
         else => return null,
     };
-    const record = types.withShowableRetryCauses(parsed);
+    const record = types.withShowableFailureWords(parsed);
     session_event.validateConversationEventShape(.{ .model_call = record }, session_event.conversation_schema_version) catch return null;
     return record;
 }
@@ -10970,6 +10988,9 @@ test "v2 conversation pieces stay bounded under fuzzed bytes" {
             "{\"at_ms\":1762300000000,\"elapsed_ms\":2140,\"purpose\":\"turn\",\"outcome\":\"completed\",\"provider\":\"gateway\",\"model\":\"anthropic/claude-opus-4.8\",\"served_by\":null,\"generation_id\":\"gen_01JC7P5XQ2M8VZ000000000001\",\"finish\":\"stop\",\"failure\":null,\"retry_after_s\":null,\"input_tokens\":1204,\"output_tokens\":188,\"after_tool_step_count\":0}",
             "{\"at_ms\":1,\"provider\":\"gateway\",\"model\":\"m\",\"cost_usd\":0.01}",
             "{\"at_ms\":1,\"provider\":\"gateway\",\"model\":\"m\",\"generation_id\":\"gen_\\u001b[2J\"}",
+            // A failed call's provider words, and words a read leaves out.
+            "{\"at_ms\":1,\"outcome\":\"failed\",\"provider\":\"gateway\",\"model\":\"m\",\"failure\":\"provider_error\",\"failure_detail\":\"cyber_policy: flagged\"}",
+            "{\"at_ms\":1,\"outcome\":\"failed\",\"provider\":\"gateway\",\"model\":\"m\",\"failure\":\"provider_error\",\"failure_detail\":\"x\\u001b[2J\"}",
             "{\"at_ms\":-5,\"provider\":\"\",\"model\":\"m\",\"outcome\":\"exploded\"}",
             // A subagent start (D101).
             "{\"call_id\":\"call-start\"}",
@@ -11194,7 +11215,7 @@ fn fuzzConversationPiece(_: void, smith: *std.testing.Smith) !void {
     // An edit's review rows pass the checks a tool result's rows do, and a
     // review fx refuses says why.
     switch (try decodeFileReview(a, data)) {
-        .review => |review| try session_event.validateCommittedFileReview(review.call_id, review.lifecycle_id, review.rows),
+        .review => |review| try session_event.validateCommittedFileReview(review.call_id, review.lifecycle_id.toLifecycleId(), review.rows),
         .invalid => |reason| try std.testing.expect(reason.len > 0),
     }
     // A continued turn's marker extends it, and a subagent's report is
@@ -11206,7 +11227,7 @@ fn fuzzConversationPiece(_: void, smith: *std.testing.Smith) !void {
     if (try decodeModelCall(arena_state.allocator(), buffer[0..len])) |record| {
         try std.testing.expect(types.validModelCallText(record.provider));
         try session_event.validateConversationEventShape(.{ .model_call = record }, session_event.conversation_schema_version);
-        inline for (.{ record.served_by, record.served_model, record.routed_model, record.generation_id, record.finish, record.failure, record.retry_cause, record.resent_cause }) |text| {
+        inline for (.{ record.served_by, record.served_model, record.routed_model, record.generation_id, record.finish, record.failure, record.failure_detail, record.retry_cause, record.resent_cause }) |text| {
             if (text) |value| try std.testing.expect(types.validModelCallText(value));
         }
     }
@@ -12939,6 +12960,39 @@ test "a file review item reads as its checked rows, and one fx refuses says why"
     try testing.expect(garbled == .invalid and garbled.invalid.len > 0);
 }
 
+test "encodeFileReview omits runtime step_id from persisted file_review JSON" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const rows = [_]types.CommittedFilePresentationLine{
+        .{ .kind = .addition, .new_line = 3, .text = "x = 1" },
+    };
+    const encoded = (try encodeFileReview(a, .{ .tool_result = .{
+        .call_id = "call-edit",
+        .tool_name = "edit_file",
+        .status = .success,
+        .artifact_ref = "result.txt",
+        .stored_bytes = 0,
+        .completeness = .complete,
+        .committed_file_presentation = .{
+            .path = "src/a.zig",
+            .kind = .edited,
+            .lines = &.{},
+            .additions = 1,
+            .deletions = 0,
+            .truncated = false,
+            .lifecycle_id = .{ .turn_id = 7, .step_id = 42, .call_id = "call-edit" },
+            .review_lines = &rows,
+        },
+    } })).?;
+    try testing.expect(std.mem.find(u8, encoded, "\"step_id\"") == null);
+    try testing.expect(std.mem.find(u8, encoded, "\"lifecycle_id\":{\"turn_id\":7,\"call_id\":\"call-edit\"}") != null);
+    const decoded = try decodeFileReview(a, encoded);
+    try testing.expectEqual(@as(u64, 7), decoded.review.lifecycle_id.turn_id);
+    try testing.expectEqual(@as(u64, 0), decoded.review.lifecycle_id.toLifecycleId().step_id);
+    try testing.expectEqualStrings("call-edit", decoded.review.lifecycle_id.call_id);
+}
+
 test "a saved title, workspace or language that is not a JSON string is not read as its bytes" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
@@ -13351,6 +13405,24 @@ test "an own_resend item keeps its cause through a write and a read, and one wit
     try testing.expectEqual(@as(?[]const u8, null), too_long.cause);
 }
 
+test "a failed call's provider words survive the session log, and unsafe ones are left out of a record that still reads" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const words = "cyber_policy: This content was flagged for possible cybersecurity risk.";
+    const record: types.ModelCallRecord = .{ .at_ms = 1, .outcome = .failed, .provider = "gateway", .model = "m", .failure = "provider_error", .failure_detail = words };
+    var out: std.Io.Writer.Allocating = .init(a);
+    try std.json.Stringify.value(record, .{}, &out.writer);
+    const decoded = (try decodeModelCall(a, out.written())) orelse return error.TestUnexpectedResult;
+    try testing.expectEqualStrings(words, decoded.failure_detail.?);
+    try testing.expectEqualStrings("provider_error", decoded.failure.?);
+
+    const unsafe = (try decodeModelCall(a, "{\"at_ms\":1,\"outcome\":\"failed\",\"provider\":\"gateway\",\"model\":\"m\",\"failure\":\"provider_error\",\"failure_detail\":\"x\\u001b[2J\"}")) orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(@as(?[]const u8, null), unsafe.failure_detail);
+    try testing.expectEqualStrings("provider_error", unsafe.failure.?);
+    try testing.expect(!session_event.modelCallRecordReadable(.{ .at_ms = 1, .provider = "gateway", .model = "m", .failure_detail = "x\x1b[2J" }));
+}
+
 test "a model call record keeps its retry causes through the session log, and an older one without them reads" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
@@ -13389,7 +13461,7 @@ test "a model call record keeps its retry causes through the session log, and an
     try testing.expect((try decodeModelCall(a, "{\"at_ms\":1,\"provider\":\"gateway\",\"model\":\"m\",\"failure\":\"x\\u001b[2J\",\"resent_cause\":\"Gateway error\"}")) == null);
     // A save never holds such words: the write check refuses them.
     try testing.expect(!session_event.modelCallRecordReadable(.{ .at_ms = 1, .provider = "gateway", .model = "m", .resent_cause = "x\x1b[2J" }));
-    try testing.expect(session_event.modelCallRecordReadable(types.withShowableRetryCauses(.{ .at_ms = 1, .provider = "gateway", .model = "m", .resent_cause = "x\x1b[2J" })));
+    try testing.expect(session_event.modelCallRecordReadable(types.withShowableFailureWords(.{ .at_ms = 1, .provider = "gateway", .model = "m", .resent_cause = "x\x1b[2J" })));
 }
 
 test "a resume keeps the tries of calls whose saved retry cause Ctrl+O may not show" {

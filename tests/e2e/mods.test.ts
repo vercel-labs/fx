@@ -12,7 +12,7 @@ import { FAKE_GATEWAY_MODEL, fakeGatewayFinalText, processRuns, shellQuote, star
 import { bunSpawnFx } from "./fx-spawn";
 import { acceptedLineCounts, onlySessionId } from "./saved-sessions";
 import { bearer, fxLoginPath, startFakeIssuer, writeFxLogin } from "./fx-login-fakes";
-import { anyFxLoginStored, fxLoginCredentialPath, storedKeyedFxLogin } from "./fx-login-store";
+import { anyFxLoginStored, storedFxLogin, storedKeyedFxLogin } from "./fx-login-store";
 import { runTrace } from "./trace-report";
 
 const TIMEOUT_MS = 30_000;
@@ -2905,11 +2905,10 @@ describe("mods change a running fx", () => {
 
       await session.sendText("/logout");
       expect(await waitForPane(session, p => p.includes(signOutWaits) || p.includes("Signed out of fx"))).toContain(signOutWaits);
-      // fx moved the saved login into the login store at launch; the refused
-      // sign-out leaves its entry and its credential there, tokens unchanged.
-      expect(existsSync(fxLoginPath(f.home))).toBe(false);
-      expect(existsSync(fxLoginCredentialPath(f.home)!)).toBe(true);
-      expect(storedKeyedFxLogin(f.home)?.access_token).toBe("launch-token");
+      // fx reads the saved login, the old record, in place; the refused
+      // sign-out leaves it there, tokens unchanged.
+      expect(existsSync(fxLoginPath(f.home))).toBe(true);
+      expect(storedFxLogin(f.home)?.access_token).toBe("launch-token");
 
       // With the pins free the skill refresh ends, and the prompt goes out with the login its check chose.
       held.locks.release();
@@ -2945,7 +2944,7 @@ describe("mods change a running fx", () => {
       expect(await waitForPane(session, p => p.includes("No Codex login session found.") || p.includes(signOutWaits))).toContain("No Codex login session found.");
       await session.sendText("/logout");
       expect(await waitForPane(session, p => p.includes(signOutWaits) || p.includes("Signed out of fx"))).toContain(signOutWaits);
-      expect(storedKeyedFxLogin(f.home)?.access_token).toBe("launch-token");
+      expect(storedFxLogin(f.home)?.access_token).toBe("launch-token");
 
       held.locks.release();
       await session.waitForReplyAndTurnEnd("vercel reply before the sign-out", TIMEOUT_MS);

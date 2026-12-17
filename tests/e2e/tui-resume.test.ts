@@ -30,6 +30,8 @@ import { completion as configuredCompletion, createConfiguredProviderFixture, to
 import { replayGrids } from "./info-panel";
 import { catalogMenuItemCount, findFooterBlocks } from "./tui-render-assertions";
 import {
+  buildChannel,
+  expectedBuild,
   composerContains,
   FAKE_GATEWAY_MODEL,
   fakeGatewayFinalText,
@@ -6982,7 +6984,6 @@ test.skipIf(!tmuxAvailable())(
       });
       await active.waitForComposer(TIMEOUT);
       await active.waitForText("update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
-      const version = (await runFx(["--version"])).stdout.trim();
 
       await active.sendText("FIRST_PROMPT run the command");
       await firstAsked.fired;
@@ -6999,7 +7000,7 @@ test.skipIf(!tmuxAvailable())(
       // restarts. Then the turn goes on, and the queued prompt goes out, with
       // nothing typed.
       writeFileSync(releaseFifo, "release\n");
-      await active.waitForText(`✓ fx has been updated to v${version} (notes)`, TIMEOUT);
+      await active.waitForText(`✓ fx has been updated to ${expectedBuild().upgrade}`, TIMEOUT);
       await active.waitForPane((pane) => pane.includes("SECOND_ANSWERED") && hasEmptyComposer(pane) && turnSettled(pane), TIMEOUT);
       expect(continuedAfterRelaunch).toBe(true);
       expect(queuedAfterRelaunch).toBe(true);
@@ -7100,7 +7101,6 @@ for (const blocker of ["queued", "draft", "image"] as const) {
         });
         await active.waitForComposer(TIMEOUT);
         await active.waitForText("update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
-        const version = (await runFx(["--version"])).stdout.trim();
 
         if (blocker !== "draft") {
           await active.sendText("FIRST_PROMPT run the command");
@@ -7143,7 +7143,7 @@ for (const blocker of ["queued", "draft", "image"] as const) {
         } else {
           await active.sendKeys("Enter");
         }
-        await active.waitForText(`✓ fx has been updated to v${version} (notes)`, TIMEOUT);
+        await active.waitForText(`✓ fx has been updated to ${expectedBuild().upgrade}`, TIMEOUT);
         expect(relaunched()).toBe(true);
         // A queued prompt goes out after the relaunch, once the turn goes on.
         await active.waitForPane((pane) => pane.includes("SECOND_ANSWERED") && turnSettled(pane), TIMEOUT);
@@ -7251,7 +7251,6 @@ for (const sent of ["prompt", "/new", "/launch"] as const) {
         await active.waitForComposer(TIMEOUT);
         await active.sendHexBytes(["07"]);
         await active.waitForText("restart pending · ctrl+g to cancel", TIMEOUT);
-        const version = (await runFx(["--version"])).stdout.trim();
 
         if (sent !== "/new") {
           // A prompt sent now goes out at once: the pending restart never holds it.
@@ -7283,7 +7282,7 @@ for (const sent of ["prompt", "/new", "/launch"] as const) {
           // is idle and restarts into the new session with its handoff.
           await active.sendText("/new");
         }
-        await active.waitForText(`✓ fx has been updated to v${version} (notes)`, TIMEOUT);
+        await active.waitForText(`✓ fx has been updated to ${expectedBuild().upgrade}`, TIMEOUT);
         expect(relaunched()).toBe(true);
         expect(promptRequests()).toBe(sent === "/new" ? 0 : 1);
         const stderr = readFileSync(stderrPath, "utf8");
@@ -7384,7 +7383,6 @@ test.skipIf(!tmuxAvailable())(
       await active.waitForText("Waiting for app", TIMEOUT);
       await active.sendHexBytes(["07"]);
       await active.waitForText("restart pending · ctrl+g to cancel", TIMEOUT);
-      const version = (await runFx(["--version"])).stdout.trim();
 
       // Each prompt goes out at once while the loop still runs.
       for (const [prompt, answer] of [["LOOP_PROMPT_ONE", "ANSWER_ONE"], ["LOOP_PROMPT_TWO", "ANSWER_TWO"]] as const) {
@@ -7399,7 +7397,7 @@ test.skipIf(!tmuxAvailable())(
 
       // The loop ends, the subagent reports, and fx restarts on its own.
       writeFileSync(loopDone, "");
-      await active.waitForText(`✓ fx has been updated to v${version} (notes)`, TIMEOUT);
+      await active.waitForText(`✓ fx has been updated to ${expectedBuild().upgrade}`, TIMEOUT);
       expect(relaunched()).toBe(true);
       expect(heldPromptNotices(await active.captureFullScrollback())).toEqual([]);
       const stderr = readFileSync(stderrPath, "utf8");
@@ -7576,7 +7574,6 @@ for (const closed of ["saved /close", "pristine /close", "saved delete", "three 
         });
         await active.waitForComposer(TIMEOUT);
         await active.waitForText("update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
-        const version = (await runFx(["--version"])).stdout.trim();
 
         if (closed !== "pristine /close") {
           await active.sendText("FIRST_INSTANCE_TURN");
@@ -7630,7 +7627,7 @@ for (const closed of ["saved /close", "pristine /close", "saved delete", "three 
         // The working instance's turn ends, and fx restarts into its
         // conversation.
         releaseSecond();
-        await active.waitForText(`✓ fx has been updated to v${version} (notes)`, UPGRADE_TIMEOUT);
+        await active.waitForText(`✓ fx has been updated to ${expectedBuild().upgrade}`, UPGRADE_TIMEOUT);
         expect(readFileSync(argvLogPath, "utf8")).toContain("\t--upgrade-relaunch");
         await active.waitForComposer(TIMEOUT);
         await active.sendText("AFTER_CLOSE_RELAUNCH");
@@ -7747,7 +7744,7 @@ test.skipIf(!tmuxAvailable())(
   UPGRADE_TIMEOUT * 2,
 );
 
-test("manual upgrade keeps the running build and names it when the stable release is older", async () => {
+test("manual upgrade installs an older stable release only when switching from dev", async () => {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-upgrade-older-")));
   const installedFx = join(root, "fx");
   const home = join(root, "home");
@@ -7755,29 +7752,27 @@ test("manual upgrade keeps the running build and names it when the stable releas
   copyFileSync(FX_BIN, installedFx);
   chmodSync(installedFx, 0o755);
   const before = readFileSync(installedFx);
-  const release = Bun.serve({
-    hostname: "127.0.0.1",
-    port: 0,
-    fetch(request) {
-      if (new URL(request.url).pathname === "/latest.txt") return new Response("v0.0.1\n");
-      return new Response("not found", { status: 404 });
-    },
-  });
+  const release = startUpgradeServer(root, join(root, "upgrade-argv.log"), { stableVersion: "0.0.1" });
 
   try {
-    const version = (await runFx(["--version"])).stdout.trim().split(/[\s-]/)[0];
     const upgrade = bunSpawnFx(["upgrade"], {
       bin: installedFx,
-      env: fxChildEnv({ HOME: home, FX_TEST_UPGRADE_BASE_URL: `http://127.0.0.1:${release.port}` }),
+      env: fxChildEnv({ HOME: home, FX_TEST_UPGRADE_BASE_URL: release.baseUrl }),
       stdout: "pipe",
       stderr: "pipe",
     });
     expect(await upgrade.exited).toBe(0);
-    // The older release is refused, and the line names the running version.
-    expect(await new Response(upgrade.stdout).text()).toBe(`fx is already up to date (v${version})\n`);
-    expect(readFileSync(installedFx).equals(before)).toBe(true);
+    const output = await new Response(upgrade.stdout).text();
+    if (buildChannel === "dev") {
+      // A fresh profile selects stable, so this is a channel switch.
+      expect(output).toBe("upgraded to v0.0.1\nnotes: https://fx.sh/changelog#v0.0.1\n");
+      expect(readFileSync(installedFx, "utf8")).toContain("# fake fx release");
+    } else {
+      expect(output).toBe(`fx is already up to date (v${expectedBuild().version})\n`);
+      expect(readFileSync(installedFx).equals(before)).toBe(true);
+    }
   } finally {
-    release.stop(true);
+    release.stop();
     rmSync(root, { recursive: true, force: true });
   }
 }, UPGRADE_TIMEOUT);
@@ -8147,13 +8142,13 @@ test.skipIf(!tmuxAvailable())(
       await fresh.kill();
       fresh = null;
 
-      const version = (await runFx(["--version"])).stdout.trim();
       await active.sendHexBytes(["07"]);
 
-      const updatedNotice = `✓ fx has been updated to v${version} (notes)`;
-      // The notice comes before the replayed conversation, which is taller
-      // than the pane, so it is in the scrollback rather than on screen.
-      await waitForScrollback(active, updatedNotice);
+      const updatedNotice = `✓ fx has been updated to ${expectedBuild().upgrade}`;
+      // The normal welcome header opens the replayed conversation and the
+      // update notice closes it, so even when the conversation is taller than
+      // the pane the update notice stays visible on screen without scrolling up.
+      await active.waitForText(updatedNotice, TIMEOUT);
       await active.waitForComposer(TIMEOUT);
       const postUpgradeTrace = readFileSync(tracePath, "utf8");
       expect(postUpgradeTrace.slice(traceBeforeUpgrade.length)).not.toContain(
@@ -8172,9 +8167,17 @@ test.skipIf(!tmuxAvailable())(
         expect(countOccurrences(resumed, marker)).toBe(1);
       }
       expect(countOccurrences(resumed, updatedNotice)).toBe(1);
+      expect(countOccurrences(resumed, "Run /help for commands")).toBe(1);
+      expect(resumed.indexOf("Run /help for commands")).toBeLessThan(
+        resumed.indexOf(conversationMarkers[0]!),
+      );
+      expect(resumed.indexOf(updatedNotice)).toBeGreaterThan(
+        resumed.indexOf("UPGRADE_CTRL_G_INITIAL_DONE"),
+      );
+      expect(await active.capturePane()).toContain(updatedNotice);
       const noticeEscapes = await active.captureFullScrollbackEscapes();
       expect(noticeEscapes).toContain(
-        `(\x1b[4m\x1b]8;;https://fx.sh/changelog#v${version}\x1b\\notes\x1b[0m`,
+        `(\x1b[4m\x1b]8;;${expectedBuild().notes}\x1b\\${expectedBuild().linkLabel}\x1b[0m`,
       );
       expect(noticeEscapes).toContain("\x1b]8;;\x1b\\)");
       expect(resumed).not.toContain("» session resumed:");
@@ -8274,13 +8277,12 @@ test.skipIf(!tmuxAvailable())(
       await active.waitForText("UPGRADE_FDS_DONE", TIMEOUT);
       await active.waitForComposer(TIMEOUT);
       await active.waitForText("update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
-      const version = (await runFx(["--version"])).stdout.trim();
 
       // The relaunch execs in place, so the fx process keeps its PID.
       const pid = active.processPid();
       const before = devNullFdCount(pid);
       await active.sendHexBytes(["07"]);
-      await active.waitForText(`✓ fx has been updated to v${version}`, UPGRADE_TIMEOUT);
+      await active.waitForText(`✓ fx has been updated to ${expectedBuild().upgrade}`, UPGRADE_TIMEOUT);
       await active.waitForComposer(TIMEOUT);
       expect(active.processPid()).toBe(pid);
       const after = devNullFdCount(pid);
@@ -9092,8 +9094,7 @@ test.skipIf(!tmuxAvailable())(
       await active.waitForText("update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
       expect(countOccurrences(await active.captureFullScrollback(), welcome)).toBe(1);
 
-      const version = (await runFx(["--version"])).stdout.trim();
-      const updatedNotice = `✓ fx has been updated to v${version} (notes)`;
+      const updatedNotice = `✓ fx has been updated to ${expectedBuild().upgrade}`;
       await active.sendHexBytes(["07"]);
       await active.waitForText(updatedNotice, TIMEOUT);
       await active.waitForComposer(TIMEOUT);
@@ -9260,8 +9261,7 @@ async function captureCtrlGRelaunch(options: {
     await active.waitForStableComposer(TIMEOUT, 250);
     const beforeLength = await settledCaptureLength(capturePath);
 
-    const version = (await runFx(["--version"])).stdout.trim();
-    const updatedNotice = `✓ fx has been updated to v${version} (notes)`;
+    const updatedNotice = `✓ fx has been updated to ${expectedBuild().upgrade}`;
     await active.sendHexBytes(["07"]);
     await waitForScrollback(active, updatedNotice);
     await active.waitForComposer(TIMEOUT);
@@ -9901,9 +9901,8 @@ test.skipIf(!tmuxAvailable())(
 
       // The subagent's turn ends with its second answer. Then fx restarts on
       // its own, and main reads its report in the new build.
-      const version = (await runFx(["--version"])).stdout.trim();
       releaseSolo();
-      await active.waitForText(`✓ fx has been updated to v${version} (notes)`, TIMEOUT);
+      await active.waitForText(`✓ fx has been updated to ${expectedBuild().upgrade}`, TIMEOUT);
       expect(relaunched()).toBe(true);
       expect(soloRequests).toBe(2);
       await active.waitForPane((pane) => pane.includes("MAIN_SAW_REPORT") && hasEmptyComposer(pane) && turnSettled(pane), TIMEOUT);
@@ -10060,9 +10059,8 @@ test.skipIf(!tmuxAvailable())(
 
       // Its answer ends the subagent turn; then fx restarts on its own, and main
       // reads its report in the new build.
-      const version = (await runFx(["--version"])).stdout.trim();
       releaseSolo();
-      await active.waitForText(`✓ fx has been updated to v${version} (notes)`, TIMEOUT);
+      await active.waitForText(`✓ fx has been updated to ${expectedBuild().upgrade}`, TIMEOUT);
       expect(relaunched()).toBe(true);
       await active.waitForText("MAIN_SAW_REPORT", TIMEOUT);
 
@@ -10268,7 +10266,6 @@ test.skipIf(!tmuxAvailable())(
       await active.sendKeys("Up");
       await active.sendKeys("Enter");
       await active.waitForPane((pane) => pane.includes("fx 1/2") && !pane.includes(LIST_HINT), TIMEOUT);
-      const version = (await runFx(["--version"])).stdout.trim();
       await active.sendHexBytes(["07"]);
       const pressed = await active.waitForText("fx restarts for the update when idle; Ctrl+G cancels", TIMEOUT);
       expect(pressed).not.toContain("unavailable");
@@ -10278,7 +10275,7 @@ test.skipIf(!tmuxAvailable())(
       // and then fx restarts.
       writeFileSync(releaseFifo, "release\n");
       await toolDone.fired;
-      await active.waitForText(`✓ fx has been updated to v${version} (notes)`, TIMEOUT);
+      await active.waitForText(`✓ fx has been updated to ${expectedBuild().upgrade}`, TIMEOUT);
       expect(relaunched()).toBe(true);
       expect(gateway.requests.some((request) => request.body.includes("QUEUE_SECOND"))).toBe(true);
       await active.waitForComposer(TIMEOUT);
@@ -10410,7 +10407,6 @@ test.skipIf(!tmuxAvailable())(
       // fx waits for idle.
       await show("Down");
       await active.waitForText("SOLO_USER_TURN hold this turn", TIMEOUT);
-      const version = (await runFx(["--version"])).stdout.trim();
       await active.sendHexBytes(["07"]);
       const pressed = await active.waitForText("fx restarts for the update when idle; Ctrl+G cancels", TIMEOUT);
       expect(pressed).not.toContain("fx restarts for the update when the turn pauses");
@@ -10420,7 +10416,7 @@ test.skipIf(!tmuxAvailable())(
       // fx restarts only after it.
       releaseUser();
       await secondRan.fired;
-      await active.waitForText(`✓ fx has been updated to v${version} (notes)`, UPGRADE_TIMEOUT);
+      await active.waitForText(`✓ fx has been updated to ${expectedBuild().upgrade}`, UPGRADE_TIMEOUT);
       expect(secondRanBeforeRelaunch).toBe(true);
       expect(relaunchCount(argvLogPath)).toBe(1);
       expect(readFileSync(stderrPath, "utf8")).not.toContain("relaunch failed");
@@ -10534,9 +10530,8 @@ test.skipIf(!tmuxAvailable())(
 
       // The subagent finishes after main stopped. Its report waits in the
       // session and reaches main in the new build, where main goes on.
-      const version = (await runFx(["--version"])).stdout.trim();
       releaseSolo();
-      await active.waitForText(`✓ fx has been updated to v${version} (notes)`, TIMEOUT);
+      await active.waitForText(`✓ fx has been updated to ${expectedBuild().upgrade}`, TIMEOUT);
       expect(relaunched()).toBe(true);
       await active.waitForText("MAIN_SAW_REPORT", UPGRADE_TIMEOUT);
       // The subagent ran once and was not sent again after the restart.
@@ -10641,9 +10636,8 @@ test.skipIf(!tmuxAvailable())(
       // fx refuses the message, so no subagent opens a worker that the
       // restart did not ask to stop. Main stops between steps, fx restarts,
       // and main reads the refusal in the new build.
-      const version = (await runFx(["--version"])).stdout.trim();
       releaseMain();
-      await active.waitForText(`✓ fx has been updated to v${version} (notes)`, UPGRADE_TIMEOUT);
+      await active.waitForText(`✓ fx has been updated to ${expectedBuild().upgrade}`, UPGRADE_TIMEOUT);
       await active.waitForReplyAndTurnEnd("MAIN_CONTINUED", UPGRADE_TIMEOUT);
       expect(soloAnswer).toBe("refused");
       expect(soloRequests).toBe(0);
@@ -10751,8 +10745,7 @@ test.skipIf(!tmuxAvailable())(
       // The restart now waits for the held start, which the restart refuses once it is released.
       writeFileSync(startRelease, "");
       releaseMain();
-      const version = (await runFx(["--version"])).stdout.trim();
-      await active.waitForText(`✓ fx has been updated to v${version} (notes)`, UPGRADE_TIMEOUT);
+      await active.waitForText(`✓ fx has been updated to ${expectedBuild().upgrade}`, UPGRADE_TIMEOUT);
       await reportSeen.fired;
       expect(reportBody).toContain("could not start the work your message made: fx is restarting for an upgrade. It never ran.");
       expect(reportBody).not.toContain("failure reason unavailable");
@@ -10868,8 +10861,7 @@ test.skipIf(!tmuxAvailable())(
       releaseMain();
       await waitForCondition(() => trace().includes("event=turn_held_for_restart"), "main's turn held for the restart");
       writeFileSync(startRelease, "");
-      const version = (await runFx(["--version"])).stdout.trim();
-      await active.waitForText(`✓ fx has been updated to v${version} (notes)`, UPGRADE_TIMEOUT);
+      await active.waitForText(`✓ fx has been updated to ${expectedBuild().upgrade}`, UPGRADE_TIMEOUT);
       await reportSeen.fired;
       expect(reportBody).toContain("could not start the work your message made: fx is restarting for an upgrade. It never ran.");
       expect(reportBody).not.toContain("fx quit before it finished");
@@ -10985,10 +10977,9 @@ test.skipIf(!tmuxAvailable())(
       // Main's turn has ended, so only the subagent holds the restart. It
       // stops at its next step boundary; the restart does not wait for it.
       await active.waitForText("fx restarts for the update when the turn pauses", TIMEOUT);
-      const version = (await runFx(["--version"])).stdout.trim();
       releaseSolo();
 
-      await active.waitForText(`✓ fx has been updated to v${version} (notes)`, UPGRADE_TIMEOUT);
+      await active.waitForText(`✓ fx has been updated to ${expectedBuild().upgrade}`, UPGRADE_TIMEOUT);
       await active.waitForText("MAIN_SAW_REPORT", UPGRADE_TIMEOUT);
 
       const solo = gateway.requests.map((request) => request.body).filter(isSoloSubagentRequest);
@@ -11094,12 +11085,11 @@ test.skipIf(!tmuxAvailable())(
       await active.waitForComposer(TIMEOUT);
       await active.sendHexBytes(["07"]);
       await active.waitForText("fx restarts for the update when the turn pauses", TIMEOUT);
-      const version = (await runFx(["--version"])).stdout.trim();
       releaseSolo();
 
       // The subagent stops between steps and fx restarts. The new build's
       // start of its held turn fails, and main hears it in this session.
-      await active.waitForText(`✓ fx has been updated to v${version} (notes)`, UPGRADE_TIMEOUT);
+      await active.waitForText(`✓ fx has been updated to ${expectedBuild().upgrade}`, UPGRADE_TIMEOUT);
       await active.waitForReplyAndTurnEnd("MAIN_SAW_FAILURE", UPGRADE_TIMEOUT);
       expect(failureAnswer).toBe("cause and next step");
       // The held turn never made its second request.
@@ -11311,10 +11301,9 @@ test.skipIf(!tmuxAvailable())(
       await mainWaitSent.fired;
       await active.sendHexBytes(["07"]);
       await active.waitForText("fx restarts for the update when the turn pauses", TIMEOUT);
-      const version = (await runFx(["--version"])).stdout.trim();
       releaseSolo();
 
-      await active.waitForText(`✓ fx has been updated to v${version} (notes)`, UPGRADE_TIMEOUT);
+      await active.waitForText(`✓ fx has been updated to ${expectedBuild().upgrade}`, UPGRADE_TIMEOUT);
       await active.waitForText("MAIN_SAW_REPORT", UPGRADE_TIMEOUT);
 
       const solo = gateway.requests.map((request) => request.body).filter(isSoloSubagentRequest);
@@ -11525,7 +11514,6 @@ test.skipIf(!tmuxAvailable())(
       await active.waitForText("Waiting for solo", TIMEOUT);
       await active.sendHexBytes(["07"]);
       await active.waitForText("restart pending · ctrl+g to cancel", TIMEOUT);
-      const version = (await runFx(["--version"])).stdout.trim();
 
       // The prompt puts the restart off, and main's turn goes on.
       await active.sendText("PUT_OFF_PROMPT");
@@ -11539,7 +11527,7 @@ test.skipIf(!tmuxAvailable())(
 
       // Once the subagent reports, fx is idle and restarts.
       releaseSolo();
-      await active.waitForText(`✓ fx has been updated to v${version} (notes)`, TIMEOUT);
+      await active.waitForText(`✓ fx has been updated to ${expectedBuild().upgrade}`, TIMEOUT);
       expect(readFileSync(stderrPath, "utf8")).not.toContain("relaunch failed");
 
       await active.waitForComposer(TIMEOUT);
@@ -12100,12 +12088,11 @@ test.skipIf(!tmuxAvailable())(
         (pane) => pane.includes("IDLE_AUTO_LAST_LINE") && hasEmptyComposer(pane) && turnSettled(pane),
         TIMEOUT,
       );
-      const version = (await runFx(["--version"])).stdout.trim();
-      const updatedNotice = `✓ fx has been updated to v${version} (notes)`;
+      const updatedNotice = `✓ fx has been updated to ${expectedBuild().upgrade}`;
 
       // No Ctrl+G is sent; once the update is ready and the quiet window
       // elapses while idle, fx restarts on its own.
-      await waitForScrollback(active, updatedNotice, UPGRADE_TIMEOUT * 2);
+      await active.waitForText(updatedNotice, UPGRADE_TIMEOUT * 2);
       await active.waitForComposer(TIMEOUT);
       const resumed = await active.waitForStableScrollback(
         (scrollback) =>
@@ -12119,6 +12106,14 @@ test.skipIf(!tmuxAvailable())(
       expect(countOccurrences(resumed, "IDLE_AUTO_FIRST_LINE")).toBe(1);
       expect(countOccurrences(resumed, "IDLE_AUTO_LAST_LINE")).toBe(1);
       expect(countOccurrences(resumed, updatedNotice)).toBe(1);
+      expect(countOccurrences(resumed, "Run /help for commands")).toBe(1);
+      expect(resumed.indexOf("Run /help for commands")).toBeLessThan(
+        resumed.indexOf("IDLE_AUTO_FIRST_LINE"),
+      );
+      expect(resumed.indexOf(updatedNotice)).toBeGreaterThan(
+        resumed.indexOf("IDLE_AUTO_LAST_LINE"),
+      );
+      expect(await active.capturePane()).toContain(updatedNotice);
       expect(
         readFileSync(argvLogPath, "utf8")
           .trim()
@@ -12209,9 +12204,8 @@ test.skipIf(!tmuxAvailable())(
       expect(relaunched()).toBe(false);
       expect(await active.capturePane()).toContain("update ready: ctrl+g to reload");
 
-      const version = (await runFx(["--version"])).stdout.trim();
       await active.sendKeys(Array.from({ length: "HOLD_DRAFT".length }, () => "BSpace").join(" "));
-      await active.waitForText(`✓ fx has been updated to v${version} (notes)`, UPGRADE_TIMEOUT);
+      await active.waitForText(`✓ fx has been updated to ${expectedBuild().upgrade}`, UPGRADE_TIMEOUT);
       expect(relaunched()).toBe(true);
 
       await active.waitForComposer(TIMEOUT);
@@ -12305,9 +12299,8 @@ test.skipIf(!tmuxAvailable())(
       );
       expect(relaunched()).toBe(false);
 
-      const version = (await runFx(["--version"])).stdout.trim();
       releaseSolo();
-      await active.waitForText(`✓ fx has been updated to v${version} (notes)`, UPGRADE_TIMEOUT);
+      await active.waitForText(`✓ fx has been updated to ${expectedBuild().upgrade}`, UPGRADE_TIMEOUT);
       expect(relaunched()).toBe(true);
       await active.waitForText("MAIN_SAW_REPORT", TIMEOUT);
 
@@ -12389,9 +12382,8 @@ test.skipIf(!tmuxAvailable())(
       expect(relaunched()).toBe(false);
       expect(await active.capturePane()).toContain("update ready: ctrl+g to reload");
 
-      const version = (await runFx(["--version"])).stdout.trim();
       writeFileSync(releaseFifo, "done\n");
-      await active.waitForText(`✓ fx has been updated to v${version} (notes)`, UPGRADE_TIMEOUT);
+      await active.waitForText(`✓ fx has been updated to ${expectedBuild().upgrade}`, UPGRADE_TIMEOUT);
       expect(relaunched()).toBe(true);
 
       await active.waitForComposer(TIMEOUT);
@@ -12477,9 +12469,8 @@ test.skipIf(!tmuxAvailable())(
       expect(relaunched()).toBe(false);
       expect(await active.capturePane()).not.toContain("fx restarts for the update when the turn pauses");
 
-      const version = (await runFx(["--version"])).stdout.trim();
       releaseTurn();
-      await active.waitForText(`✓ fx has been updated to v${version} (notes)`, UPGRADE_TIMEOUT);
+      await active.waitForText(`✓ fx has been updated to ${expectedBuild().upgrade}`, UPGRADE_TIMEOUT);
       expect(relaunched()).toBe(true);
       await active.waitForText("RUNNING_TURN_FINISHED_DONE", TIMEOUT);
 
@@ -12581,9 +12572,8 @@ test.skipIf(!tmuxAvailable())(
       );
       expect(relaunched()).toBe(false);
 
-      const version = (await runFx(["--version"])).stdout.trim();
       await active.sendKeys(Array.from({ length: "PICKER_DRAFT".length }, () => "BSpace").join(" "));
-      await active.waitForText(`✓ fx has been updated to v${version} (notes)`, UPGRADE_TIMEOUT);
+      await active.waitForText(`✓ fx has been updated to ${expectedBuild().upgrade}`, UPGRADE_TIMEOUT);
       expect(relaunched()).toBe(true);
 
       await active.waitForComposer(TIMEOUT);
@@ -12669,9 +12659,8 @@ test.skipIf(!tmuxAvailable())(
       expect(catalogMenuItemCount((await active.capturePane()).split("\n"), "models")).not.toBeNull();
 
       // Closing the picker leaves an empty idle composer, so auto-restart happens right away.
-      const version = (await runFx(["--version"])).stdout.trim();
       await active.sendKeys("Escape");
-      await active.waitForText(`✓ fx has been updated to v${version} (notes)`, UPGRADE_TIMEOUT);
+      await active.waitForText(`✓ fx has been updated to ${expectedBuild().upgrade}`, UPGRADE_TIMEOUT);
       expect(relaunched()).toBe(true);
 
       await active.waitForComposer(TIMEOUT);
@@ -12768,9 +12757,8 @@ test.skipIf(!tmuxAvailable())(
       await active.sendKeys("Enter");
       await active.waitForPane((pane) => !pane.includes("enter switch") && pane.includes("[Image 1]"), TIMEOUT);
 
-      const version = (await runFx(["--version"])).stdout.trim();
       await active.sendKeys("BSpace");
-      await active.waitForText(`✓ fx has been updated to v${version} (notes)`, UPGRADE_TIMEOUT);
+      await active.waitForText(`✓ fx has been updated to ${expectedBuild().upgrade}`, UPGRADE_TIMEOUT);
       expect(relaunched()).toBe(true);
 
       await active.waitForComposer(TIMEOUT);
@@ -12852,9 +12840,8 @@ test.skipIf(!tmuxAvailable())(
       expect(relaunched()).toBe(false);
 
       // Clearing the draft leaves nothing waiting, so the restart proceeds.
-      const version = (await runFx(["--version"])).stdout.trim();
       await active.sendKeys(Array.from({ length: "keep this draft".length }, () => "BSpace").join(" "));
-      await active.waitForText(`✓ fx has been updated to v${version} (notes)`, UPGRADE_TIMEOUT);
+      await active.waitForText(`✓ fx has been updated to ${expectedBuild().upgrade}`, UPGRADE_TIMEOUT);
       expect(relaunched()).toBe(true);
 
       await active.waitForComposer(TIMEOUT);
@@ -19644,6 +19631,130 @@ test.skipIf(!tmuxAvailable())(
   TIMEOUT * 3,
 );
 
+// From #6818's deep review (FXC-5038): an exit while a request waits to be
+// sent again leaves the turn for the next launch, so its start capture runs on
+// (D98). Once the request ended, as when the person cancels the
+// out-of-credits card, the turn will not resume, so an exit during its end
+// capture stops the turn's captures at once (R2.5).
+test.skipIf(!tmuxAvailable())(
+  "[dev-experiment:workspace_capture] /quit after the out-of-credits card is cancelled stops the turn's captures, with experimental.workspace_capture",
+  async () => {
+    const fixture = resumeFixture("fx-quit-credits-capture-");
+    writeFileSync(
+      join(fixture.home, ".fx", "settings.json"),
+      JSON.stringify({ sandbox: "none", permission_mode: "auto", permission: {}, experimental: { workspace_capture: true } }),
+    );
+    writeFileSync(join(fixture.workspace, "README.md"), "hello\n");
+    for (const args of [["init", "-q"], ["config", "user.name", "Example"], ["config", "user.email", "example@example.com"], ["add", "README.md"], ["commit", "-q", "-m", "init"]]) {
+      execFileSync("git", args, { cwd: fixture.workspace });
+    }
+    const prompt = "Spend credits";
+    const gateway = startDynamicFakeGateway((body) => (body.includes(prompt) ? creditsGone() : fakeGatewayFinalText("Local title")));
+    // The start capture stays held until the exit was asked for, so the
+    // turn's end waits on it, and the exit decides whether it captures or
+    // records the cancel.
+    const held = join(fixture.root, "start-capture-held");
+    const release = join(fixture.root, "start-capture-release");
+    const tracePath = join(fixture.root, "trace.log");
+    const trace = () => (existsSync(tracePath) ? readFileSync(tracePath, "utf8") : "");
+    let active: TmuxSession | null = null;
+    try {
+      const first = await launchFx(fixture, gateway, "", "first", {
+        FX_TEST_WORKSPACE_CAPTURE_START_HELD: held,
+        FX_TEST_WORKSPACE_CAPTURE_START_RELEASE: release,
+        FX_TRACE_LOG: tracePath,
+        FX_TRACE_SCOPES: "worker,recovery",
+      });
+      active = first.session;
+      await active.sendText(prompt);
+      await active.waitForText("Out of credits. What should fx do?", TIMEOUT);
+      await waitForPath(held, TIMEOUT);
+      await pickCardRow(active, "Cancel this turn");
+      await waitForCondition(() => /event=wait_ended .*reason=request_error/.test(trace()), "the request's end");
+      await active.sendText("/quit");
+      await waitForCondition(() => trace().includes("shutdown requested"), "the exit asked for");
+      writeFileSync(release, "");
+      expect(await active.waitForSessionEnd(TIMEOUT)).toBe(true);
+      expect(readFileSync(first.stderrPath, "utf8")).toBe("");
+
+      const captures = (endedLogLines(fixture.home, onlySessionId(fixture.home)) as any[])
+        .filter((line) => line.kind === "item" && line.type === "workspace_capture")
+        .map((line) => (typeof line.data === "string" ? JSON.parse(line.data) : line.data))
+        .map((record) => [record.phase, record.status, record.reason]);
+      expect(captures).toEqual([["start", "unavailable", "cancelled"], ["end", "unavailable", "cancelled"]]);
+      expect(unfinishedRootTurns(fixture.home)).toEqual([]);
+    } finally {
+      await active?.kill();
+      gateway.stop();
+      rmSync(fixture.root, { recursive: true, force: true });
+    }
+  },
+  TIMEOUT * 2,
+);
+
+// From #6818's deep review (FXC-5038): a resumed turn's prompt goes last in
+// the launch's Up recall, but a prompt with no words, such as an image that
+// `fx ask` sent with only spaces, adds no blank line there, so one Up brings
+// back the prompt before it.
+test.skipIf(!tmuxAvailable())(
+  "a resumed image prompt with no words puts no blank line in Up recall",
+  async () => {
+    const fixture = resumeFixture("fx-resume-image-recall-");
+    const image = join(fixture.workspace, "only-image.png");
+    copyFileSync(join(import.meta.dir, "fixtures", "favicon.png"), image);
+    const imageSent = signal();
+    const gateway = startDynamicFakeGateway(async (body) => {
+      if (body.includes("Generate a short title")) return fakeGatewayFinalText("Local title");
+      if (body.includes(RESUME_NOTE)) return fakeGatewayFinalText("RESUMED_IMAGE_5038");
+      // The image-only turn starts a session of its own.
+      if (!body.includes("OLDER_PROMPT_5038")) {
+        imageSent.fire();
+        return new Promise<Response>(() => {});
+      }
+      return fakeGatewayFinalText("OLDER_REPLY_5038");
+    }, {
+      // The model takes images natively, so fx sends the image itself.
+      models: [{ id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use", "vision"] }],
+    });
+    let active: TmuxSession | null = null;
+    try {
+      const first = await launchFx(fixture, gateway, "", "first");
+      active = first.session;
+      await active.sendText("OLDER_PROMPT_5038");
+      await active.waitForReplyAndTurnEnd("OLDER_REPLY_5038", TIMEOUT);
+      // A window closed after the turn ended, so the history ends with the
+      // prompt rather than a command.
+      await endFx(active, "SIGHUP");
+      active = null;
+
+      const older = onlySessionId(fixture.home);
+      const ask = bunSpawnFx(["ask", "--image", image, "   "], {
+        cwd: fixture.workspace,
+        env: gatewayEnv(fixture.home, gateway),
+        stdout: "ignore",
+        stderr: "ignore",
+      });
+      await imageSent.fired;
+      ask.kill("SIGKILL");
+      await ask.exited;
+
+      const imageOnly = rootSessionIds(fixture.home).find((id) => id !== older)!;
+      const second = await launchFx(fixture, gateway, `--resume ${imageOnly}`, "second");
+      active = second.session;
+      await active.waitForReplyAndTurnEnd("RESUMED_IMAGE_5038", TIMEOUT);
+      await active.waitForPane((pane) => isEmptyComposerLine(liveComposerLine(pane)), TIMEOUT);
+      await active.sendKeys("Up");
+      await active.waitForPane((pane) => liveComposerLine(pane).includes("OLDER_PROMPT_5038"), TIMEOUT);
+      expect(readFileSync(second.stderrPath, "utf8")).toBe("");
+    } finally {
+      await active?.kill();
+      gateway.stop();
+      rmSync(fixture.root, { recursive: true, force: true });
+    }
+  },
+  TIMEOUT * 3,
+);
+
 test("fx ask ends a turn that a failed request ends as failed, not open", async () => {
   const fixture = resumeFixture("fx-ask-ended-turn-");
   const gateway = startFakeGateway([
@@ -19790,7 +19901,7 @@ test.skipIf(!tmuxAvailable())(
 );
 
 test.skipIf(!tmuxAvailable())(
-  "a clean exit after a refused Gemini key with workspace capture leaves no interrupted turn, and fx -c sends nothing again",
+  "[dev-experiment:workspace_capture] a clean exit after a refused Gemini key with workspace capture leaves no interrupted turn, and fx -c sends nothing again",
   async () => {
     const fixture = resumeFixture("fx-gemini-refused-");
     const copy = resumeFixture("fx-gemini-refused-copy-");

@@ -1,4 +1,5 @@
 const std = @import("std");
+const experiment_build = @import("../../core/config/experiment_build.zig");
 const auth_runtime = @import("../../core/auth/auth_runtime.zig");
 const credentials = @import("../../core/auth/credentials.zig");
 const login_flow = @import("../../core/auth/login_flow.zig");
@@ -1318,7 +1319,7 @@ pub fn composePickerStatusRowWithProvider(
         .fork => "nothing to fork yet",
         .agents => "no fx instances open",
         .mcp => "no MCP items available",
-        .monitors => "No monitors are running.",
+        .monitors => if (experiment_build.included) "No monitors are running." else "",
         .usage => usage_presentation.no_matching_models_text,
         .auth => "authentication actions unavailable",
     };

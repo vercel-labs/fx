@@ -17,7 +17,9 @@ import { execFileSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { FX_BIN, fxChildEnv } from "../evals/eval-helpers";
+import { createHeldSseStream, gatewayStreamedCall, sseData } from "./fixtures/tool-stream-parity";
 import {
+  HELP_COMMAND_COUNT,
   FAKE_GATEWAY_MODEL,
   fakeGatewayFinalText,
   fakeGatewaySse,
@@ -2459,6 +2461,103 @@ describe.skipIf(SKIP)("tui: resize", () => {
     expectEmptyStderr(stderrPath);
   }, TIMEOUT * 3);
 
+  test("a tall live tool group keeps each change in native scrollback before the reply", async () => {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-tall-group-")));
+    tempDirs.push(root);
+    const workspace = join(root, "workspace");
+    mkdirSync(workspace);
+    const paths = Array.from({ length: 26 }, (_, i) => `change-${i}.txt`);
+    const write = (path: string) => fakeGatewayToolCall(path, "write_file", { path, content: "sample\n" });
+    const more = Promise.withResolvers<Response>();
+    const held = heldFakeGatewayFinalText();
+    const gateway = startFakeGateway([
+      ...paths.slice(0, 16).map(write), () => more.promise,
+      ...paths.slice(17).map(write), () => held.response,
+    ]);
+    gateways.push(gateway);
+    const stderrPath = join(root, "stderr.log");
+    session = await createResizeSession({
+      cwd: workspace, width: 44, height: 14, minimumHistoryLines: 500, stderrPath,
+      env: {
+        HOME: join(root, "home"), AI_GATEWAY_API_KEY: "fake-tall-group", FX_MODEL: FAKE_GATEWAY_MODEL,
+        FX_PERMISSION_MODE: "full-access", FX_GATEWAY_BASE_URL: gateway.baseUrl,
+        FX_GATEWAY_CHAT_URL: gateway.chatUrl, FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl,
+      },
+    });
+    await session.waitForComposer();
+    await session.sendText("Update these files.");
+    const changes = (scrollback: string) => scrollback.match(/change-\d+\.txt/g) ?? [];
+    try {
+      const first = await session.waitForScrollbackText("Wrote change-15.txt", TIMEOUT);
+      expect(changes(first)).toEqual(paths.slice(0, 16));
+      expect(first).toMatch(/● [^\n]+\n\s*├ Wrote change-0\.txt/);
+      await session.resizeWindow(92, 19);
+      more.resolve(write(paths[16]));
+      await session.waitForText("Wrote change-25.txt", TIMEOUT);
+      expect(changes(await session.captureFullScrollback())).toEqual(paths);
+    } finally {
+      more.resolve(fakeGatewayFinalText("STOP"));
+      held.release("CHANGES_FINISHED");
+    }
+    await session.waitForReplyAndTurnEnd("CHANGES_FINISHED", TIMEOUT);
+    expect(changes(await session.captureFullScrollback())).toEqual(paths);
+    expectEmptyStderr(stderrPath);
+  }, TIMEOUT * 3);
+
+  test("a batch taller than the screen keeps the header and never leaves writing labels in history", async () => {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-tall-batch-")));
+    tempDirs.push(root);
+    const workspace = join(root, "workspace");
+    mkdirSync(workspace);
+    const paths = Array.from({ length: 24 }, (_, i) => `file-${String(i).padStart(2, "0")}.txt`);
+    const first = paths.slice(0, 6);
+    const batch = createHeldSseStream();
+    const held = heldFakeGatewayFinalText();
+    const gateway = startFakeGateway([
+      ...first.map((path) => fakeGatewayToolCall(path, "write_file", { path, content: "ok\n" })),
+      batch.response, () => held.response,
+    ]);
+    gateways.push(gateway);
+    const stderrPath = join(root, "stderr.log");
+    session = await createResizeSession({
+      cwd: workspace, width: 85, height: 16, minimumHistoryLines: 500, stderrPath,
+      env: {
+        HOME: join(root, "home"), AI_GATEWAY_API_KEY: "fake-tall-batch", FX_MODEL: FAKE_GATEWAY_MODEL,
+        FX_PERMISSION_MODE: "full-access", FX_GATEWAY_BASE_URL: gateway.baseUrl,
+        FX_GATEWAY_CHAT_URL: gateway.chatUrl, FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl,
+      },
+    });
+    const files = (text: string) => text.match(/file-\d+\.txt/g) ?? [];
+    try {
+      await session.waitForComposer();
+      await session.sendText("Change the files.");
+      await session.waitForText(`Wrote ${first.at(-1)}`, TIMEOUT);
+      for (const path of paths.slice(first.length)) {
+        batch.sendRaw(gatewayStreamedCall({ name: "write_file", id: path, args: { path, content: "ok\n" } }));
+        const frame = await session.waitForScrollbackText(`Writing ${path}`, TIMEOUT);
+        expect(files(frame).slice(0, first.length)).toEqual(first);
+        expect(frame).not.toMatch(/\n\n[├└]/);
+      }
+      const preview = await session.captureFullScrollback();
+      expect(files(preview).slice(0, first.length)).toEqual(first);
+      expect(preview).toContain("● Preparing 18 tool calls · showing last");
+      expect(preview).toContain("└ Writing file-23.txt");
+      expect(existsSync(join(workspace, paths[6]))).toBe(false);
+      await session.resizeWindow(99, 22);
+      batch.sendRaw(sseData({ type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } }) + sseData("[DONE]"));
+      batch.close();
+      await session.waitForText("Wrote file-23.txt", TIMEOUT);
+    } finally {
+      batch.close();
+      held.release("BATCH_FINISHED");
+    }
+    await session.waitForReplyAndTurnEnd("BATCH_FINISHED", TIMEOUT);
+    const final = await session.captureFullScrollback();
+    expect(files(final)).toEqual(paths);
+    expect(final).not.toMatch(/Writing|Preparing|Pending/);
+    expectEmptyStderr(stderrPath);
+  }, TIMEOUT * 3);
+
   test("streamed tool groups enter native scrollback once and in order", async () => {
     const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-tool-history-")));
     tempDirs.push(root);
@@ -3018,7 +3117,9 @@ describe.skipIf(SKIP)("tui: resize", () => {
           expect(countOccurrences(scrollback, marker)).toBe(1);
         }
       };
-      const beforeResize = await session.captureFullScrollback();
+      const beforeResize = await session.waitForStableScrollback(
+        (text) => text.includes(begin) && text.includes(end),
+      );
       assertMarkersExactlyOnce(beforeResize);
 
       await session.resizeWindow(72, 24, 700);
@@ -3816,7 +3917,7 @@ describe.skipIf(SKIP)("tui: resize", () => {
       await waitForSelectedSlashLabel(session, "/help");
       const shrinkStage = await session.captureFullScrollback();
       expect(shrinkStage).toMatch(/^commands\s*$/m);
-      expect(shrinkStage).toContain("↓ 41 more");
+      expect(shrinkStage).toContain(`↓ ${HELP_COMMAND_COUNT - 3} more`);
       writeFileSync(join(root, "scrollback-after-shrink.txt"), shrinkStage);
 
       await session.resizeWindow(120, 34, 250);
@@ -3828,7 +3929,7 @@ describe.skipIf(SKIP)("tui: resize", () => {
         10_000,
       );
       semanticMarkerRows(growStage, [beforeMarker]);
-      expect(growStage).toContain("↓ 39 more");
+      expect(growStage).toContain(`↓ ${HELP_COMMAND_COUNT - 5} more`);
       writeFileSync(join(root, "scrollback-after-grow.txt"), growStage);
 
       await session.sendKeys("C-u");
@@ -4794,11 +4895,11 @@ describe.skipIf(SKIP)("tui: resize", () => {
     async () => {
       session = await launchAt(120, 40);
       await session.sendText("/help");
-      await session.waitForText("Commands 44", 5_000);
+      await session.waitForText(`Commands ${HELP_COMMAND_COUNT}`, 5_000);
       await session.resizeWindow(76, 24, 400);
 
       const grid = await session.capturePaneGrid();
-      expect(grid.join("\n")).toContain("Commands 44");
+      expect(grid.join("\n")).toContain(`Commands ${HELP_COMMAND_COUNT}`);
       expect(findInlineHelpPicker(grid)).not.toBeNull();
 
       await session.sendKeys("Escape");
@@ -4816,7 +4917,7 @@ describe.skipIf(SKIP)("tui: resize", () => {
     async () => {
       session = await launchAt(120, 40);
       await session.sendText("/help");
-      await session.waitForText("Commands 44", 5_000);
+      await session.waitForText(`Commands ${HELP_COMMAND_COUNT}`, 5_000);
 
       const captureScrollback = () =>
         session!.run(["capture-pane", "-t", session!.name, "-p", "-S", "-"], {
@@ -4824,7 +4925,7 @@ describe.skipIf(SKIP)("tui: resize", () => {
           stdio: "pipe",
         });
       const expectHelpCatalog = (grid: string[]) => {
-        expect(grid.join("\n")).toContain("Commands 44");
+        expect(grid.join("\n")).toContain(`Commands ${HELP_COMMAND_COUNT}`);
         expect(findInlineHelpPicker(grid)).not.toBeNull();
       };
 
@@ -4842,7 +4943,7 @@ describe.skipIf(SKIP)("tui: resize", () => {
       const restored = captureScrollback();
       expect(restored.match(/𝒇x v\d+\.\d+\.\d+\b/g)).toHaveLength(1);
       expect(restored.match(/Run \/help for commands/g)).toHaveLength(1);
-      expect(restored).not.toContain("Commands 44");
+      expect(restored).not.toContain(`Commands ${HELP_COMMAND_COUNT}`);
       expect(findFooter(await session.capturePaneGrid())).not.toBeNull();
     },
     TIMEOUT,
@@ -5411,7 +5512,7 @@ describe.skipIf(SKIP)("tui: resize", () => {
       expect(await session.captureFullScrollback()).toContain(marker);
 
       await session.sendText("/help");
-      await session.waitForText("Commands 44", 5_000);
+      await session.waitForText(`Commands ${HELP_COMMAND_COUNT}`, 5_000);
       await session.resizeWindow(84, 28, 500);
 
       const catalog = await session.capturePaneGrid();
@@ -5425,7 +5526,7 @@ describe.skipIf(SKIP)("tui: resize", () => {
       );
       const scrollback = await session.captureFullScrollback();
       expect(scrollback).not.toContain(marker);
-      expect(scrollback).not.toContain("Commands 44");
+      expect(scrollback).not.toContain(`Commands ${HELP_COMMAND_COUNT}`);
       const finalGrid = await session.capturePaneGrid();
       expect(findFooter(finalGrid), finalGrid.join("\n")).not.toBeNull();
 

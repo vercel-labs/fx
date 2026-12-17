@@ -2028,7 +2028,7 @@ describe("filesystem path handling", () => {
           { name: "edit_file", input: { path: "notes.txt", old_string: "alpha", new_string: "beta" } },
         ]);
         expect(outputs[0]).toBe(
-          'edit_file has no fields "old_text", "new_text"; requires string field "new_string"; requires string field "old_string" or "edit_range"; its fields are path, old_string, edit_range, new_string',
+          'edit_file has no fields "old_text", "new_text"; requires string fields "old_string", "new_string"; its fields are path, old_string, edit_range, new_string',
         );
         expect(readFileSync(join(root.workspace, "notes.txt"), "utf8")).toBe("beta\n");
       } finally {
@@ -2039,7 +2039,7 @@ describe("filesystem path handling", () => {
   );
 
   test(
-    "read, search, monitor, and web tools name every wrong field in one refusal, so one corrected call can pass",
+    "read, search, and web tools name every wrong field in one refusal, so one corrected call can pass",
     async () => {
       const root = createIsolatedRoot();
       try {
@@ -2048,20 +2048,36 @@ describe("filesystem path handling", () => {
           { name: "read_file", input: { file: "notes.txt" }, status: "error" },
           { name: "glob_files", input: { glob: "*.txt" }, status: "error" },
           { name: "grep_files", input: { query: "alpha", glob: "*.txt" }, status: "error" },
-          { name: "monitor", input: { mode: "list" }, status: "error" },
           { name: "web_fetch", input: { link: "https://example.com", format: "md" }, status: "error" },
           { name: "web_search", input: { q: "zig", site: "ziglang.org" }, status: "error" },
           { name: "read_file", input: { path: "notes.txt" } },
         ]);
-        expect(outputs.slice(0, 6)).toEqual([
+        expect(outputs.slice(0, 5)).toEqual([
           'read_file has no field "file"; requires string field "path"; its fields are path, start_line, line_count, for_edit',
           'glob_files has no field "glob"; requires string field "pattern"; its fields are pattern, path, mode',
           'grep_files has no fields "query", "glob"; requires string field "pattern"; its fields are pattern, path, include, case_insensitive, mode, context_lines, head_limit, offset',
-          'monitor has no field "mode"; requires string field "action"; its fields are action, command, every, prompt, until, label, id',
           'web_fetch fields "link", "format" are not allowed; field "url" is required',
           'web_search fields "q", "site" are not supported; field "query" is required',
         ]);
-        expect(outputs[6]).toContain("alpha");
+        expect(outputs[5]).toContain("alpha");
+      } finally {
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "[dev-experiment:monitor] monitor tool names every wrong field in one refusal",
+    async () => {
+      const root = createIsolatedRoot();
+      try {
+        const outputs = await runToolSequence(root, [
+          { name: "monitor", input: { mode: "list" }, status: "error" },
+        ]);
+        expect(outputs).toEqual([
+          'monitor has no field "mode"; requires string field "action"; its fields are action, command, every, prompt, until, label, id',
+        ]);
       } finally {
         rmSync(root.root, { recursive: true, force: true });
       }

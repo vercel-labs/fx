@@ -564,6 +564,7 @@ pub fn Bindings(comptime App: type) type {
                 .push_route_recovery_status = agentPushRouteRecoveryStatus,
                 .save_route_recovery_status = SessionCallbacks.routeRecoveryStatus,
                 .restore_failed_prompt = agentRestoreFailedPrompt,
+                .restore_cancelled_model_rejection_prompt = agentRestoreCancelledModelRejectionPrompt,
                 .withdraw_accepted_input = if (comptime runtime_profile.allows(App, .durable_sessions) and agents.hasAgentField(App, "session_persistence"))
                     if (agent.session_persistence.v2 != null) agentWithdrawAcceptedInput else null
                 else
@@ -583,6 +584,9 @@ pub fn Bindings(comptime App: type) type {
                 else
                     null,
                 .continue_selection = if (comptime provider_runtime.supported(App)) agentContinueSelection else null,
+                .set_missing_model_wait = agentSetMissingModelWait,
+                .clear_missing_model_wait = agentClearMissingModelWait,
+                .take_missing_model_selection = if (comptime provider_runtime.supported(App)) agentTakeMissingModelSelection else null,
                 .stored_sign_in_resumed = if (comptime @hasDecl(@TypeOf(agent.worker), "markBeganWork"))
                     agentStoredSignInResumed
                 else
@@ -713,7 +717,8 @@ pub fn Bindings(comptime App: type) type {
             // only this request sends the login, and the selection stays as
             // it is. Such a login has the request's own account and names no
             // team, so the request keeps its own team.
-            if (decision == .worker_only) return .{ .token = worker_token };
+            const account_checked = refreshed.account_checked;
+            if (decision == .worker_only) return .{ .token = worker_token, .account_checked = account_checked };
             // The login matches the app's current choice, which can be a team
             // the user picked after the request started, so the request sends
             // this team from now on.
@@ -729,6 +734,7 @@ pub fn Bindings(comptime App: type) type {
                 .token = worker_token,
                 .gateway_team = worker_team,
                 .gateway_team_label = worker_team_label,
+                .account_checked = account_checked,
             };
         }
 
@@ -1241,6 +1247,25 @@ pub fn Bindings(comptime App: type) type {
             // A test fake may keep no worker copy: it has none to take.
             if (comptime !@hasDecl(@TypeOf(agent.worker), "takeContinueSelection")) return null;
             const selection = agent.worker.takeContinueSelection() orelse return null;
+            return .{ .provider = selection.provider, .model = try alloc.dupe(u8, selection.modelText()) };
+        }
+
+        fn agentSetMissingModelWait(ctx: *anyopaque, wait: agent_runtime.MissingModelWaitInput) u64 {
+            const agent: *AppAgent = @ptrCast(@alignCast(ctx));
+            if (comptime !@hasDecl(@TypeOf(agent.worker), "beginMissingModelWait")) return 0;
+            return agent.worker.beginMissingModelWait(wait);
+        }
+
+        fn agentClearMissingModelWait(ctx: *anyopaque, generation: u64) void {
+            const agent: *AppAgent = @ptrCast(@alignCast(ctx));
+            if (comptime !@hasDecl(@TypeOf(agent.worker), "clearMissingModelWait")) return;
+            agent.worker.clearMissingModelWait(generation);
+        }
+
+        fn agentTakeMissingModelSelection(ctx: *anyopaque, alloc: std.mem.Allocator, expected_generation: u64) anyerror!?agent_runtime.CurrentSelection {
+            const agent: *AppAgent = @ptrCast(@alignCast(ctx));
+            if (comptime !@hasDecl(@TypeOf(agent.worker), "takeContinueSelectionForGeneration")) return null;
+            const selection = agent.worker.takeContinueSelectionForGeneration(expected_generation) orelse return null;
             return .{ .provider = selection.provider, .model = try alloc.dupe(u8, selection.modelText()) };
         }
 
@@ -1806,6 +1831,12 @@ pub fn Bindings(comptime App: type) type {
             try app_worker_runtime.Runtime(App).pushEvent(app, agent, .{ .restore_failed_prompt = @constCast(prompt) });
         }
 
+        fn agentRestoreCancelledModelRejectionPrompt(ctx: *anyopaque, prompt: []const u8) !void {
+            const agent: *AppAgent = @ptrCast(@alignCast(ctx));
+            const app = appOf(agent);
+            try app_worker_runtime.Runtime(App).pushEvent(app, agent, .{ .restore_cancelled_model_rejection_prompt = @constCast(prompt) });
+        }
+
         fn agentWithdrawAcceptedInput(ctx: *anyopaque, input_id: u64) !void {
             const agent: *AppAgent = @ptrCast(@alignCast(ctx));
             try app_session_runtime.Runtime(App).withdrawAcceptedInput(agent, input_id);
@@ -2353,6 +2384,11 @@ const FakeWorker = struct {
 
     pub fn activeTurnId(self: *FakeWorker) u64 {
         return self.active_turn_id;
+    }
+
+    pub fn activeToolLifecycleId(self: *FakeWorker, call_id: []const u8) ?types.ToolLifecycleId {
+        if (self.active_turn_id == 0 or call_id.len == 0) return null;
+        return .{ .turn_id = self.active_turn_id, .call_id = call_id };
     }
 };
 
@@ -3594,14 +3630,16 @@ test "command output callback drops cancelled late chunks without mutating queue
     var app = FakeApp.init(std.testing.allocator);
     defer app.deinit();
 
-    const lifecycle_id = types.ToolLifecycleId{ .turn_id = 11, .call_id = "command-output-callback" };
+    const lifecycle_id = types.ToolLifecycleId{ .turn_id = 11, .step_id = 3, .call_id = "command-output-callback" };
     try Bindings(FakeApp).onCommandOutputChunk((&app).agent(), lifecycle_id, .stdout, "visible-one");
     try Bindings(FakeApp).onCommandOutputChunk((&app).agent(), lifecycle_id, .stderr, "visible-two");
     try std.testing.expectEqual(@as(usize, 2), app.agent().worker.events.items.len);
-    try std.testing.expectEqual(@as(u64, 11), app.agent().worker.events.items[0].command_output.lifecycle_id.?.turn_id);
+    const queued_id = app.agent().worker.events.items[0].command_output.lifecycleId().?;
+    try std.testing.expectEqual(@as(u64, 11), queued_id.turn_id);
+    try std.testing.expectEqual(@as(u64, 3), queued_id.step_id);
     try std.testing.expectEqualStrings(
         "command-output-callback",
-        app.agent().worker.events.items[0].command_output.lifecycle_id.?.call_id,
+        queued_id.call_id,
     );
     try std.testing.expectEqual(command_output_content.Stream.stdout, app.agent().worker.events.items[0].command_output.stream);
     try std.testing.expectEqualStrings("visible-one", app.agent().worker.events.items[0].command_output.text);

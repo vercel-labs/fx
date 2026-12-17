@@ -1519,7 +1519,7 @@ pub const ConversationTurnBuilder = struct {
         errdefer types.freeCommittedFilePresentationLines(self.alloc, owned_rows);
         const owned_call_id = try self.alloc.dupe(u8, lifecycle_id.call_id);
         presentation.review_lines = owned_rows;
-        presentation.lifecycle_id = .{ .turn_id = lifecycle_id.turn_id, .call_id = owned_call_id };
+        presentation.lifecycle_id = .{ .turn_id = lifecycle_id.turn_id, .step_id = lifecycle_id.step_id, .call_id = owned_call_id };
         return true;
     }
 

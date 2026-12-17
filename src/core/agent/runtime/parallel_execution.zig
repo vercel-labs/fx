@@ -462,7 +462,7 @@ pub fn parallelHookExecute(ctx: *anyopaque, alloc: Allocator, call: ToolCall, in
         .toolbox_mcp_servers = exec_ctx.toolbox_mcp_servers,
         .classification_complete = index < exec_ctx.classification_complete.len and
             exec_ctx.classification_complete[index],
-        .lifecycle_id = .{ .turn_id = exec_ctx.turn_id, .call_id = call.id },
+        .lifecycle_id = .{ .turn_id = exec_ctx.turn_id, .step_id = exec_ctx.step_id, .call_id = call.id },
         .presentation_group_id = exec_ctx.presentation_group_id,
         .trace_turn_id = exec_ctx.turn_id,
         .trace_step_id = exec_ctx.step_id,

@@ -451,7 +451,15 @@ def apply(repo: pathlib.Path, plan: Plan, zig: str | None) -> None:
     if zig is not None and changed_zig:
         run([zig, "fmt", *changed_zig], repo, "zig fmt", ZIG_FMT_SECONDS)
     if plan.texts:
-        git_text(repo, "add", "--", *sorted(plan.texts))
+        # Every rewritten file is tracked, a moved one at its new path. A
+        # plain `git add` fails on a tracked file under a folder that an
+        # ignore rule covers, as a checkout's info/exclude can cover .fx/;
+        # --update stages tracked files only, whatever the ignore rules say.
+        # Git writes the index whole or not at all.
+        try:
+            git_text(repo, "add", "--update", "--", *sorted(plan.texts))
+        except MoveError as error:
+            raise MoveError(f"{error}; the moves stay staged and the rewritten files stay unstaged, so `git status` shows them") from None
     if zig is not None:
         run([zig, "build"], repo, "zig build", ZIG_BUILD_SECONDS)
 

@@ -14,6 +14,20 @@ const signal_storm = @import("testing_signal_storm.zig");
 
 pub const Outcome = enum { ready, timed_out, interrupted };
 
+/// Android x86_64 supports ppoll, not the older poll syscall that musl
+/// otherwise uses. Keep the raw result so connect can record the exact errno.
+pub fn pollRaw(fds: [*]posix.pollfd, count: posix.nfds_t, timeout_ms: i32) @TypeOf(posix.system.poll(fds, count, timeout_ms)) {
+    if (comptime builtin.target.os.tag == .linux and builtin.target.cpu.arch == .x86_64) {
+        if (timeout_ms < 0) return posix.system.ppoll(fds, count, null, null);
+        var timeout: posix.timespec = .{
+            .sec = @divTrunc(timeout_ms, std.time.ms_per_s),
+            .nsec = @rem(timeout_ms, std.time.ms_per_s) * std.time.ns_per_ms,
+        };
+        return posix.system.ppoll(fds, count, &timeout, null);
+    }
+    return posix.system.poll(fds, count, timeout_ms);
+}
+
 /// Waits at most `timeout_ms` for an event on `fds`, in one `poll` call, and
 /// on macOS one `select` call for a descriptor that poll cannot watch. A
 /// negative timeout waits not at all, never forever. Errors are the ones
@@ -21,7 +35,7 @@ pub const Outcome = enum { ready, timed_out, interrupted };
 pub fn pollOnce(fds: []posix.pollfd, timeout_ms: i64) posix.PollError!Outcome {
     const fds_count = std.math.cast(posix.nfds_t, fds.len) orelse return error.SystemResources;
     const timeout: i32 = @intCast(std.math.clamp(timeout_ms, 0, std.math.maxInt(i32)));
-    const rc = posix.system.poll(fds.ptr, fds_count, timeout);
+    const rc = pollRaw(fds.ptr, fds_count, timeout);
     return switch (posix.errno(rc)) {
         .SUCCESS => if (rc == 0)
             .timed_out
@@ -126,6 +140,22 @@ test "pollOnce reports a ready descriptor and a timeout" {
     try std.testing.expectEqual(Outcome.timed_out, try pollOnce(&fds, -5));
     try std.testing.expectEqual(@as(isize, 1), std.c.write(ends[1], "x", 1));
     try std.testing.expectEqual(Outcome.ready, try pollOnce(&fds, 1_000));
+}
+
+test "Termux poll preserves the ready count and reports a closed descriptor" {
+    if (comptime builtin.target.os.tag != .linux or builtin.target.cpu.arch != .x86_64) return error.SkipZigTest;
+    var ends: [2]posix.fd_t = undefined;
+    if (std.c.pipe(&ends) != 0) return error.PipeFailed;
+    defer for (ends) |fd| {
+        _ = std.c.close(fd);
+    };
+    var fds = [_]posix.pollfd{
+        .{ .fd = ends[1], .events = posix.POLL.OUT, .revents = 0 },
+        .{ .fd = std.math.maxInt(posix.fd_t), .events = posix.POLL.IN, .revents = 0 },
+    };
+    try std.testing.expectEqual(2, pollRaw(&fds, fds.len, 1_025));
+    try std.testing.expect(fds[0].revents & posix.POLL.OUT != 0);
+    try std.testing.expect(fds[1].revents & posix.POLL.NVAL != 0);
 }
 
 test "pollOnce hands a signal back instead of restarting its timeout" {

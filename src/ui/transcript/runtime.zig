@@ -1,4 +1,5 @@
 const std = @import("std");
+const experiment_build = @import("../../core/config/experiment_build.zig");
 const testing_allocator = @import("../../core/shared/testing_allocator.zig");
 const debug_trace = @import("../../core/shared/debug_trace.zig");
 const transcript_window_shell = @import("transcript_window_shell.zig");
@@ -323,6 +324,8 @@ pub const TranscriptArchive = struct {
 };
 
 const CommittedTranscriptAnchor = struct {
+    /// The last live header to replace when its finished calls enter history.
+    sealed_header_id: ?u32 = null,
     selection: ViewportSelection,
     visual_offset: u32,
     // Footer reflow can move the logical tail without advancing rows into
@@ -4203,15 +4206,24 @@ test "only a subagent report's detail carries the report mark" {
         .stored_output_bytes = 9,
     };
     const report_id = try runtime.writeCompletedToolStatusReturningEntryId(alloc, &metrics, .completed, "reviewer completed · Reviewed.", true);
-    try runtime.attachSubagentReportDetail(alloc, report_id, call, result);
+    try runtime.attachSubagentReportDetail(alloc, report_id, call, result, false);
+    const monitor_id = try runtime.writeCompletedToolStatusReturningEntryId(alloc, &metrics, .completed, "from ci · build ok", true);
+    try runtime.attachSubagentReportDetail(alloc, monitor_id, call, result, true);
     const call_id = try runtime.writeCompletedToolStatusReturningEntryId(alloc, &metrics, .failed, "Failed subagent", true);
     try runtime.attachHistoricalToolDetail(alloc, call_id, call, .subagent, result);
 
     const report = runtime.toolDetailForEntry(report_id).?;
     try std.testing.expect(report.subagent_report);
+    try std.testing.expect(!report.from_monitor);
     try std.testing.expectEqual(types.ToolActivityKind.subagent, report.activity_kind.?);
     try std.testing.expectEqualStrings("Reviewed.", report.result.?);
-    try std.testing.expect(!runtime.toolDetailForEntry(call_id).?.subagent_report);
+    // A monitor's message carries the report mark and names its sender.
+    const event = runtime.toolDetailForEntry(monitor_id).?;
+    try std.testing.expect(event.subagent_report);
+    try std.testing.expect(event.from_monitor);
+    const own_call = runtime.toolDetailForEntry(call_id).?;
+    try std.testing.expect(!own_call.subagent_report);
+    try std.testing.expect(!own_call.from_monitor);
 }
 
 test "an MCP call's detail keeps the server and tool core named, live and after a resume" {
@@ -6082,6 +6094,13 @@ const CompactTranscriptSourceCache = struct {
 
     entries: [capacity]?CachedCompactTranscriptSource = @splat(null),
     next_replacement: usize = 0,
+    live_rows: ?u16 = null,
+
+    fn setLiveRows(self: *CompactTranscriptSourceCache, alloc: Allocator, rows: ?u16) void {
+        if (self.live_rows == rows) return;
+        self.deinit(alloc);
+        self.live_rows = rows;
+    }
 
     fn deinit(self: *CompactTranscriptSourceCache, alloc: Allocator) void {
         for (&self.entries) |*entry| {
@@ -6417,6 +6436,15 @@ pub const TranscriptSlot = blk: {
 };
 
 pub const max_staged_assistant_tails: usize = 4096;
+
+/// Where the part of a transcript that still changes starts: at entry
+/// `entry_id`, after the first `text_offset` bytes of its text when it is an
+/// assistant entry. Every entry before it is finished
+/// (`TranscriptRuntime.takeTranscriptFrom`).
+pub const KeptTranscript = struct {
+    entry_id: u32 = 0,
+    text_offset: usize = 0,
+};
 
 const StagedTailPrefixState = struct {
     active: bool = false,
@@ -6799,7 +6827,7 @@ pub const TranscriptRuntime = struct {
     pub fn deinit(self: *TranscriptRuntime, alloc: Allocator) void {
         self.disableShadowVt();
         self.terminal_owed.deinit();
-        self.inline_images.deinit(alloc);
+        if (comptime experiment_build.included) self.inline_images.deinit(alloc);
         self.screen_paint_cut.deinit(alloc);
         self.full_transcript_window_load.deinit();
         self.full_transcript_page_load.deinit();
@@ -7420,11 +7448,11 @@ pub const TranscriptRuntime = struct {
                 progress.id,
                 progress.text,
             ),
-            .command_status => |status| self.applyCommandStatusLifecycle(
+            .command_status => |status| if (comptime experiment_build.included) self.applyCommandStatusLifecycle(
                 alloc,
                 status.id,
                 status.text,
-            ),
+            ) else return null,
             .terminal => |terminal| self.applyTerminalLifecycle(
                 alloc,
                 terminal.id,
@@ -7902,7 +7930,9 @@ pub const TranscriptRuntime = struct {
     ) ![]u8 {
         if (record.phase == .provisional and std.mem.eql(u8, record.tool_name orelse "", name) and !types.isMcpToolName(name)) {
             // The label without the status a command showed after it.
-            if (record.command_status_base) |base| return lifecycleLine(alloc, base);
+            if (comptime experiment_build.included) {
+                if (record.command_status_base) |base| return lifecycleLine(alloc, base);
+            }
             return self.shownToolLine(alloc, record.entry_id);
         }
         return lifecycleStartLine(alloc, name, mcp_tool);
@@ -8005,7 +8035,7 @@ pub const TranscriptRuntime = struct {
                 false,
                 false,
             )) return error.MissingLifecycleTranscriptEntry;
-            record.dropCommandStatusBase(alloc);
+            if (comptime experiment_build.included) record.dropCommandStatusBase(alloc);
             activity_runtime.replaceToolName(alloc, record, owned_name);
             record.activity_kind = activity_kind;
             self.commitLifecycleToolDetailStart(
@@ -8061,13 +8091,13 @@ pub const TranscriptRuntime = struct {
 
         const alias_id: ?types.ToolLifecycleId = if (reconciliation_alias) |call_id|
             if (call_id.len > 0)
-                .{ .turn_id = id.turn_id, .call_id = call_id }
+                .{ .turn_id = id.turn_id, .step_id = id.step_id, .call_id = call_id }
             else
                 null
         else
             null;
         const alias_is_distinct = if (alias_id) |alias|
-            alias.turn_id != id.turn_id or !std.mem.eql(u8, alias.call_id, id.call_id)
+            !alias.eql(id)
         else
             false;
 
@@ -8117,12 +8147,12 @@ pub const TranscriptRuntime = struct {
                         place_after_current_transcript,
                         alias_record.phase == .provisional and self.hasVisibleAssistantEntryAfter(alias_record.entry_id),
                     )) return error.MissingLifecycleTranscriptEntry;
-                    self.notebook.lifecycle_state.recordPtr(alias).?.dropCommandStatusBase(alloc);
+                    if (comptime experiment_build.included) self.notebook.lifecycle_state.recordPtr(alias).?.dropCommandStatusBase(alloc);
                 }
                 self.notebook.lifecycle_state.rekeyOwned(
                     alloc,
                     alias,
-                    .{ .turn_id = id.turn_id, .call_id = owned_call_id },
+                    .{ .turn_id = id.turn_id, .step_id = id.step_id, .call_id = owned_call_id },
                     owned_tool_name,
                     if (keeps_row) alias_record.activity_kind else activity_kind,
                 );
@@ -8166,7 +8196,7 @@ pub const TranscriptRuntime = struct {
                 place_after_current_transcript,
                 record.phase == .provisional and self.hasVisibleAssistantEntryAfter(record.entry_id),
             )) return error.MissingLifecycleTranscriptEntry;
-            record.dropCommandStatusBase(alloc);
+            if (comptime experiment_build.included) record.dropCommandStatusBase(alloc);
             const first_authoritative = self.notebook.lifecycle_state.promoteOwned(
                 alloc,
                 record,
@@ -8242,7 +8272,7 @@ pub const TranscriptRuntime = struct {
             false,
             false,
         )) return error.MissingLifecycleTranscriptEntry;
-        record.dropCommandStatusBase(alloc);
+        if (comptime experiment_build.included) record.dropCommandStatusBase(alloc);
         return null;
     }
 
@@ -8403,7 +8433,7 @@ pub const TranscriptRuntime = struct {
             if (keeps_cancelled_row) null else check_found_command_ended,
             &owned_resolved_path,
         );
-        self.showToolImages(alloc, record.entry_id, kept_memory);
+        if (comptime experiment_build.included) self.showToolImages(alloc, record.entry_id, kept_memory);
         return null;
     }
 
@@ -8467,7 +8497,7 @@ pub const TranscriptRuntime = struct {
     /// images apart, so it is owed them again.
     pub fn screenChanged(self: *TranscriptRuntime) void {
         self.forgetScreenPaintCut(.alternate_screen_owner_change);
-        self.inline_images.screenChanged();
+        if (comptime experiment_build.included) self.inline_images.screenChanged();
     }
 
     /// Gives the terminal the images it is owed, before the frame whose
@@ -8481,6 +8511,7 @@ pub const TranscriptRuntime = struct {
     /// shows no image's cells (`terminal_diff` cutCleanup); the images wait
     /// for the frame the cut is retried with.
     fn writeOwedImages(self: *TranscriptRuntime, metrics: *Metrics) bool {
+        if (comptime !experiment_build.included) return true;
         if (!self.inline_images.hasOwed()) return true;
         if (self.terminal_owed.frame_cut_open) return true;
         var buf: [inline_images.max_transmit_bytes]u8 = undefined;
@@ -8762,7 +8793,7 @@ pub const TranscriptRuntime = struct {
             line,
         );
         self.notebook.lifecycle_state.putOwnedRecord(
-            .{ .turn_id = id.turn_id, .call_id = owned_call_id },
+            .{ .turn_id = id.turn_id, .step_id = id.step_id, .call_id = owned_call_id },
             owned_tool_name,
             activity_kind,
             entry_id,
@@ -8899,20 +8930,23 @@ pub const TranscriptRuntime = struct {
     }
 
     /// Attaches the detail of a row that shows a subagent's report or
-    /// message to main (src/core/subagent/reports.zig, Row), marked so the
-    /// compact projection never takes it for a call main made.
+    /// message to main, or a monitor's message when `from_monitor`
+    /// (src/core/subagent/reports.zig, Row), marked so the compact
+    /// projection never takes it for a call main made.
     pub fn attachSubagentReportDetail(
         self: *TranscriptRuntime,
         alloc: Allocator,
         entry_id: u32,
         call: types.ToolCall,
         result: types.PersistedToolResult,
+        from_monitor: bool,
     ) !void {
         try self.attachHistoricalToolDetail(alloc, entry_id, call, .subagent, result);
         const detail = self.toolDetailPtr(entry_id) orelse return;
         const detail_before = toolDetailContent(detail);
         defer self.noteToolDetailChange(detail, detail_before);
         detail.subagent_report = true;
+        detail.from_monitor = from_monitor;
         self.markTranscriptContentDirtyFrom(entry_id);
     }
 
@@ -9288,6 +9322,7 @@ pub const TranscriptRuntime = struct {
                 const owned_call_id = try alloc.dupe(u8, id.call_id);
                 pending.lifecycle_id = .{
                     .turn_id = id.turn_id,
+                    .step_id = id.step_id,
                     .call_id = owned_call_id,
                 };
                 pending.replace_lifecycle = true;
@@ -9607,6 +9642,7 @@ pub const TranscriptRuntime = struct {
             const call_id = try alloc.dupe(u8, id.call_id);
             block.lifecycle_id = .{
                 .turn_id = id.turn_id,
+                .step_id = id.step_id,
                 .call_id = call_id,
             };
         }
@@ -10192,6 +10228,44 @@ pub const TranscriptRuntime = struct {
 
     pub fn hideEntryInline(self: *TranscriptRuntime, entry_id: u32) bool {
         return transcript_store.hideEntryInline(self, entry_id);
+    }
+
+    /// The entry of the first call that has not ended, the earliest row a
+    /// later tool event can still change; null when every call ended.
+    pub fn firstRunningToolEntryId(self: *const TranscriptRuntime) ?u32 {
+        var first: ?u32 = null;
+        for (self.notebook.tool_details.items) |detail| {
+            if (detail.origin == .recorded or detail.outcome != null) continue;
+            first = if (first) |id| @min(id, detail.entry_id) else detail.entry_id;
+        }
+        return first;
+    }
+
+    /// Takes the transcript of `from`, a runtime on another part of the
+    /// screen, into this new one, which has drawn nothing yet. Only what
+    /// starts at `kept` stays on show here: the rows of everything before it
+    /// stay on the terminal as they are. `from` is left with this runtime's
+    /// empty transcript, for its owner to free.
+    pub fn takeTranscriptFrom(self: *TranscriptRuntime, alloc: Allocator, from: *TranscriptRuntime, kept: KeptTranscript) !void {
+        std.debug.assert(!self.has_painted_transcript);
+        std.mem.swap(TranscriptNotebook, &self.notebook, &from.notebook);
+        std.mem.swap(@TypeOf(self.assistant_tail), &self.assistant_tail, &from.assistant_tail);
+        std.mem.swap(@TypeOf(self.staged_assistant_tails), &self.staged_assistant_tails, &from.staged_assistant_tails);
+        std.mem.swap(?Allocator, &self.staged_assistant_tails_alloc, &from.staged_assistant_tails_alloc);
+        std.mem.swap(u64, &self.staged_assistant_tail_id, &from.staged_assistant_tail_id);
+        std.mem.swap(StagedTailPrefixState, &self.staged_tail_prefix, &from.staged_tail_prefix);
+        std.mem.swap(@TypeOf(self.tail_block_previews), &self.tail_block_previews, &from.tail_block_previews);
+        var hidden: usize = 0;
+        for (0..self.notebook.entries.items.len) |index| {
+            const id = self.notebook.entries.items[index].id();
+            if (id >= kept.entry_id) break;
+            if (transcript_store.hideEntryInline(self, id)) hidden += 1;
+        }
+        const dropped = kept.text_offset > 0 and transcript_store.dropAssistantTextStart(self, kept.entry_id, kept.text_offset);
+        try self.rebuildTranscriptCacheAfterStructuredRewrite(alloc, "transcript taken below a split");
+        self.recomputeCursorFromTranscript();
+        self.markTranscriptStructureDirty();
+        debug_trace.logf("transcript", "taken below a split kept_entry={d} hidden={d} dropped_bytes={d}", .{ kept.entry_id, hidden, if (dropped) kept.text_offset else 0 });
     }
 
     /// Removes what the current answer attempt added, so a restarted answer
@@ -12338,7 +12412,7 @@ pub const TranscriptRuntime = struct {
         const fill_yields_to_input = history_behind_viewport and
             !anchor.normal_buffer_recovery_pending and
             self.render_requests.input_awaits_frame;
-        const tail_commit_replay = anchorHasProvisionalBlockTail(anchor);
+        const tail_commit_replay = anchor.sealed_header_id != null or anchorHasProvisionalBlockTail(anchor);
         const owed_slice_end: u32 = if (fill_paused_for_open or fill_yields_to_input)
             anchor.history_visual_offset
         else if (history_behind_viewport or anchor.normal_buffer_recovery_pending or tail_commit_replay)
@@ -13350,6 +13424,10 @@ pub const TranscriptRuntime = struct {
         while (committed_lines > 0 and lines[committed_lines - 1] == .block_separator) {
             committed_lines -= 1;
         }
+        return flowPrefixLines(flow, committed_lines);
+    }
+
+    fn flowPrefixLines(flow: []const u8, committed_lines: usize) []const u8 {
         if (committed_lines == 0) return flow[0..0];
         var pos: usize = 0;
         var count: usize = 0;
@@ -13377,7 +13455,19 @@ pub const TranscriptRuntime = struct {
         // group's count, waits until a frame shows it unchanged. Saved rows
         // owed behind the live view do not change, so they wait for nothing
         // (`tests/tla/flow_ledger/FlowLedger.tla` Completes).
-        const committed_flow = flowPrefixBeforeTail(anchor.flow, anchor.retention_identity.lines);
+        var committed_flow = flowPrefixBeforeTail(anchor.flow, anchor.retention_identity.lines);
+        // The old group header can still say “preparing”. Only on the paint
+        // after sealing, replay its final text instead of scrolling those cells.
+        // The earlier bytes must match and the new rows must all be final.
+        if (anchor.sealed_header_id) |id| {
+            if (target_history_visual_offset == self.finalityReleasableOffset(prepared, anchor.history_visual_offset, target_history_visual_offset)) {
+                for (anchor.retention_identity.lines, 0..) |line, i| {
+                    if (line != .entry or line.entry.projection_part != .group_header or line.entry.entry_id != id) continue;
+                    committed_flow = flowPrefixLines(committed_flow, i);
+                    break;
+                }
+            }
+        }
         return compatibleHistoryReplayRange(
             prepared,
             self.layout.cols,
@@ -13505,6 +13595,7 @@ pub const TranscriptRuntime = struct {
             (geometry_rebase or
                 anchor.normal_buffer_recovery_pending or
                 anchor.history_catchup_pending or
+                anchor.sealed_header_id != null or
                 anchorHasProvisionalBlockTail(anchor));
     }
 
@@ -15020,12 +15111,45 @@ pub const TranscriptRuntime = struct {
         );
     }
 
+    /// Measure the compact block, not the number of calls. A burst can take
+    /// the header off screen without ever painting it at the top first.
+    pub fn sealFullToolGroup(self: *TranscriptRuntime, actions: []const transcript_blocks.EntryRenderAction, capacity: u16) bool {
+        if (self.assistant_tail.items.len > 0 or self.fullTranscriptActive()) return false;
+        var i = actions.len;
+        while (i > 0) {
+            i -= 1;
+            if (actions[i] == .hide) continue;
+            const raw = switch (self.notebook.entries.items[i]) {
+                .raw_bytes => |raw| raw,
+                else => continue,
+            };
+            if (raw.class != .tool_status) continue;
+            if (actions[i] != .override) return false;
+            const lines = actions[i].override.line_provenance;
+            if (lines.len < 2 or lines.len < capacity or lines[0] != .entry or lines[0].entry.projection_part != .group_header) return false;
+            const header_id = lines[0].entry.entry_id;
+            const entries = self.notebook.entries.items;
+            const prefix = tool_group_projection.clippedGroupPrefix(entries, self.notebook.tool_details.items, header_id) orelse return false;
+            if (prefix.group.turn_id <= self.finalizedToolTurnWatermark()) return false;
+            const anchor = entries[prefix.first].id();
+            for (entries[prefix.first..prefix.end]) |entry| {
+                const detail = self.toolDetailPtr(entry.id()) orelse continue;
+                const group = detail.presentation_group_id orelse continue;
+                if (std.meta.eql(group, prefix.group)) detail.compact_sealed_group = anchor;
+            }
+            if (self.transcript_commit_state == .stable) self.transcript_commit_state.stable.sealed_header_id = header_id;
+            derived.noteAt(&self.notebook, prefix.first);
+            self.markTranscriptStructureDirty();
+            return true;
+        }
+        return false;
+    }
+
     fn commitCompactToolRows(self: *TranscriptRuntime, rows: []const transcript_blocks.RowProvenance) void {
         for (rows) |row| {
             if (row.source != .entry or row.source.entry.projection_part != .group_child) continue;
             const detail = self.toolDetailPtr(row.source.entry.entry_id) orelse continue;
-            // Once a child has reached the screen, folding it into another row
-            // would move the composer when arguments or results arrive.
+            // Keep visible failures and status details when later calls join.
             if (detail.origin != .live or detail.compact_row_shown) continue;
             detail.compact_row_shown = true;
             derived.noteEntryId(&self.notebook, detail.entry_id);
@@ -16074,6 +16198,7 @@ pub const TranscriptRuntime = struct {
         omitted_entry_id: u32,
     ) !TranscriptPreparationSource {
         _ = try transcript_store.settleTranscriptPublication(self, alloc, null);
+        self.notebook.compact_transcript_source_cache.setLiveRows(alloc, source_preparation.liveToolRows(self));
         const tail_shown = self.assistant_tail.items.len > 0;
         if (!tail_shown) {
             if (self.notebook.compact_transcript_source_cache.findWithOmitted(
@@ -16115,6 +16240,7 @@ pub const TranscriptRuntime = struct {
         _ = try transcript_store.settleTranscriptPublication(self, alloc, checkpoint);
         // A provisional tail changes without a content revision, so a source
         // built while one shows is neither read from nor stored in the cache.
+        self.notebook.compact_transcript_source_cache.setLiveRows(alloc, source_preparation.liveToolRows(self));
         const tail_shown = self.assistant_tail.items.len > 0;
         if (!tail_shown) {
             if (self.notebook.compact_transcript_source_cache.find(

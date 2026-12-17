@@ -98,22 +98,20 @@ fn applyCommandEnvironment(environment: *std.process.Environ.Map, cfg: Config) !
     for (cfg.extra_environment) |variable| try environment.put(variable.name, variable.value);
 }
 
-test "a command the bridge did not register loses the inherited fx mcp call names, and a registered one gets its own" {
+test "a command the bridge did not register loses the inherited bridge names, and a registered one gets its own" {
     var environment = std.process.Environ.Map.init(std.testing.allocator);
     defer environment.deinit();
     // An outer fx's command started this fx, so fx's own environment holds
-    // that command's access to the outer chat.
-    try environment.put("FX_MCP_CALL_SOCKET", "/tmp/fx-mcp-outer/s");
-    try environment.put("FX_MCP_CALL_TOKEN", "outer-token");
+    // that command's access to the outer chat, under the new and the older names.
+    const names = [_][]const u8{ "FX_SOCKET", "FX_TOKEN", "FX_MCP_CALL_SOCKET", "FX_MCP_CALL_TOKEN" };
+    for (names) |name| try environment.put(name, "outer");
     try environment.put("PATH", "/usr/bin");
 
     try applyCommandEnvironment(&environment, .{ .max_command_output_bytes = 1 });
-    try std.testing.expect(environment.get("FX_MCP_CALL_SOCKET") == null);
-    try std.testing.expect(environment.get("FX_MCP_CALL_TOKEN") == null);
+    for (names) |name| try std.testing.expect(environment.get(name) == null);
     try std.testing.expectEqualStrings("/usr/bin", environment.get("PATH").?);
 
-    try environment.put("FX_MCP_CALL_SOCKET", "/tmp/fx-mcp-outer/s");
-    try environment.put("FX_MCP_CALL_TOKEN", "outer-token");
+    for (names) |name| try environment.put(name, "outer");
     const registered = [_]EnvironmentVariable{
         .{ .name = "FX_MCP_CALL_SOCKET", .value = "/tmp/fx-mcp-inner/s" },
         .{ .name = "FX_MCP_CALL_TOKEN", .value = "inner-token" },
@@ -121,6 +119,9 @@ test "a command the bridge did not register loses the inherited fx mcp call name
     try applyCommandEnvironment(&environment, .{ .max_command_output_bytes = 1, .extra_environment = &registered });
     try std.testing.expectEqualStrings("/tmp/fx-mcp-inner/s", environment.get("FX_MCP_CALL_SOCKET").?);
     try std.testing.expectEqualStrings("inner-token", environment.get("FX_MCP_CALL_TOKEN").?);
+    // A registration that gives only the older names leaves none of an outer fx's new ones.
+    try std.testing.expect(environment.get("FX_SOCKET") == null);
+    try std.testing.expect(environment.get("FX_TOKEN") == null);
 }
 
 test "a command loses fx's secret names but keeps its registered bridge token, and a runner launch keeps every name" {
@@ -130,11 +131,15 @@ test "a command loses fx's secret names but keeps its registered bridge token, a
     try environment.put("AI_GATEWAY_API_KEY", "fx-own-key");
     try environment.put("PATH", "/usr/bin");
     const registered = [_]EnvironmentVariable{
+        .{ .name = "FX_SOCKET", .value = "/tmp/fx-mcp-inner/s" },
+        .{ .name = "FX_TOKEN", .value = "inner-token" },
         .{ .name = "FX_MCP_CALL_SOCKET", .value = "/tmp/fx-mcp-inner/s" },
         .{ .name = "FX_MCP_CALL_TOKEN", .value = "inner-token" },
     };
     try applyCommandEnvironment(&environment, .{ .max_command_output_bytes = 1, .extra_environment = &registered });
     try std.testing.expect(environment.get("AI_GATEWAY_API_KEY") == null);
+    // Both token names look like a secret's, and the bridge's are set after the secrets go.
+    try std.testing.expectEqualStrings("inner-token", environment.get("FX_TOKEN").?);
     try std.testing.expectEqualStrings("inner-token", environment.get("FX_MCP_CALL_TOKEN").?);
     try std.testing.expectEqualStrings("/usr/bin", environment.get("PATH").?);
 

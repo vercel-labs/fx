@@ -1,4 +1,5 @@
 const std = @import("std");
+const experiment_build = @import("../core/config/experiment_build.zig");
 const collections = @import("../core/shared/collections.zig");
 const observation = @import("../core/agent/runtime/observation.zig");
 const testing_allocator = @import("../core/shared/testing_allocator.zig");
@@ -217,8 +218,33 @@ fn promptExecutionFailure(err: anyerror) anyerror!TerminalOutcome {
             .code = ErrorCode.internal_error,
             .message = manualCompactFailureMessage(err),
         } },
+        // The turn's Google account signed out and no account is active.
+        // Choosing one is a sign-in, so the client can offer it, as every
+        // missing sign-in is answered (`server.missingSignInError`).
+        error.GoogleNoActiveAccount => .{ .rpc_error = .{
+            .code = ErrorCode.authentication_required,
+            .message = credentials.no_active_google_account_message,
+        } },
+        // An older fx changed the shared fx login and fx could not check the
+        // account: the turn stops before it sends, and a sign-in confirms it.
+        error.OldFxLoginChanged => .{ .rpc_error = .{
+            .code = ErrorCode.authentication_required,
+            .message = credentials.older_fx_changed_login_message,
+        } },
         else => err,
     };
+}
+
+test "a turn whose shared fx login an older fx changed ends asking the person to confirm their account" {
+    const outcome = try promptExecutionFailure(error.OldFxLoginChanged);
+    try std.testing.expectEqual(ErrorCode.authentication_required, outcome.rpc_error.code);
+    try std.testing.expectEqualStrings(credentials.older_fx_changed_login_message, outcome.rpc_error.message);
+}
+
+test "a turn whose Google account signed out with no account active ends with that message" {
+    const outcome = try promptExecutionFailure(error.GoogleNoActiveAccount);
+    try std.testing.expectEqual(ErrorCode.authentication_required, outcome.rpc_error.code);
+    try std.testing.expectEqualStrings(credentials.no_active_google_account_message, outcome.rpc_error.message);
 }
 
 /// A yielded turn stays open in the journal for its host to resume; ending
@@ -1362,7 +1388,7 @@ const AcpContext = struct {
             .output_chunk_ctx = @ptrCast(self),
             .on_output_chunk = onCommandOutputChunk,
             .mcp_progress = .{ .context = @ptrCast(self), .show_fn = onMcpProgress },
-            .command_status = .{ .context = @ptrCast(self), .show_fn = onCommandStatus },
+            .command_status = if (comptime experiment_build.included) .{ .context = @ptrCast(self), .show_fn = onCommandStatus } else null,
             .session_child_capability = sessionChildCapability(session),
             .terminal_client = &self.state.terminal_client,
             .managed_executions = &self.state.managed_executions,
@@ -2522,7 +2548,7 @@ fn handleManualCompact(
     };
     defer summary_model.deinit();
 
-    if (comptime !host_target.is_wasm) {
+    if (comptime experiment_build.included and !host_target.is_wasm) {
         if (state.hooksRuntime()) |hooks_runtime| hooks_runtime.refresh();
     }
     var user_hooks = runtime_user_hooks.TurnHooks.init(.{
@@ -2871,8 +2897,8 @@ pub fn handlePromptWithInputId(
     const renames = classified == .command and classified.command.renames();
     if (!renames) {
         const selected = server.selectCredentialForProvider(state, session.provider) catch |err|
-            return turnSignInFailure(err, session.provider);
-        if (!selected) return .{ .rpc_error = server.missingSignInError(session.provider) };
+            return turnSignInFailure(alloc, err, session.provider);
+        if (!selected) return .{ .rpc_error = server.missingSignInError(alloc, session.provider) };
         if (!ultrafastPromptAllowed(state, session)) {
             return .{ .rpc_error = .{
                 .code = ErrorCode.invalid_request,
@@ -3450,9 +3476,9 @@ pub fn promptAsksModel(
 /// read is the person's cancel, not a failure (`auth_runtime.prepareCredential`),
 /// so the turn ends cancelled; a missing sign-in is the client's error; any
 /// other error is the caller's.
-fn turnSignInFailure(err: anyerror, provider: model_provider.ProviderId) !TerminalOutcome {
+fn turnSignInFailure(alloc: Allocator, err: anyerror, provider: model_provider.ProviderId) !TerminalOutcome {
     if (err == error.Cancelled) return .{ .stop_reason = .cancelled };
-    return .{ .rpc_error = server.signInRequiredError(err, provider) orelse return err };
+    return .{ .rpc_error = server.signInRequiredError(alloc, err, provider) orelse return err };
 }
 
 /// Whether the session's provider has a model that writes titles, and a
@@ -6462,7 +6488,12 @@ fn pushHttpError(raw_ctx: *anyopaque, status: std.http.Status, detail: []const u
     // The CLI, the TUI, and subagents format the error the same way, which
     // masks every key the provider quotes (R1.4, R4.8).
     const auth_failure = auth_runtime.FailureSnapshot.fromHttp(status, credential_source);
-    const msg = if (auth_failure) |failure|
+    // An older fx changed the shared fx login, and fx could not check the
+    // account: the turn ends asking the person to confirm it, not on the
+    // gateway's refusal of the token it had.
+    const msg = if (std.mem.eql(u8, detail, credentials.older_fx_changed_login_message))
+        try ctx.alloc.dupe(u8, credentials.older_fx_changed_login_cli_message)
+    else if (auth_failure) |failure|
         try failure.renderText(ctx.alloc)
     else
         try gateway_error_format.formatHttpErrorMessage(ctx.alloc, status, detail);
@@ -12884,11 +12915,11 @@ test "ACP isManualCompactParams matches only bare text /compact on native non-jo
 }
 
 test "a turn ends cancelled on a cancelled sign-in read, and fails on a missing one" {
-    const cancelled = try turnSignInFailure(error.Cancelled, .gateway);
+    const cancelled = try turnSignInFailure(std.testing.allocator, error.Cancelled, .gateway);
     try std.testing.expectEqual(acp_types.StopReason.cancelled, cancelled.stop_reason);
-    const missing = try turnSignInFailure(error.StartupCredentialMissing, .gateway);
+    const missing = try turnSignInFailure(std.testing.allocator, error.StartupCredentialMissing, .gateway);
     try std.testing.expect(missing == .rpc_error);
-    try std.testing.expectError(error.OutOfMemory, turnSignInFailure(error.OutOfMemory, .gateway));
+    try std.testing.expectError(error.OutOfMemory, turnSignInFailure(std.testing.allocator, error.OutOfMemory, .gateway));
 }
 
 test "a bare /rename ends cancelled on a cancelled sign-in read, and keeps the title on any other failure" {

@@ -173,6 +173,159 @@ pub fn namesOutOfCredits(alloc: Allocator, detail: []const u8) bool {
     return false;
 }
 
+/// Whether an HTTP error response definitively reports that `rejected_model`
+/// is unavailable or missing: a supported rejection status (400, 404, or 422)
+/// carrying a structured `model_not_found` code/type without a conflicting code,
+/// or an HTTP 404 with no conflicting code whose message names `rejected_model`
+/// directly as missing or unavailable.
+pub fn namesModelNotFound(alloc: Allocator, status: std.http.Status, detail: []const u8, rejected_model: []const u8) bool {
+    switch (status) {
+        .not_found, .bad_request, .unprocessable_entity => {},
+        else => return false,
+    }
+    if (detail.len == 0) return false;
+    var parsed: ?std.json.Parsed(std.json.Value) = std.json.parseFromSlice(std.json.Value, alloc, detail, .{}) catch null;
+    defer if (parsed) |*value| value.deinit();
+
+    if (parsed) |value| {
+        if (errorObjectOf(value.value)) |error_object| {
+            const fields = errorCodeAndMessage(error_object);
+            const err_type = stringField(error_object, "type");
+            if (fields.code) |code| {
+                if (std.mem.eql(u8, code, "model_not_found")) return true;
+                if (status != .not_found or !isGenericNotFoundCode(code)) return false;
+            }
+            if (err_type) |kind| {
+                if (std.mem.eql(u8, kind, "model_not_found")) return true;
+                if (status != .not_found or !isGenericNotFoundType(kind)) return false;
+            }
+            if (status != .not_found) return false;
+            const message = fields.message orelse return false;
+            return isExactModelMissingMessage(message, rejected_model);
+        }
+    }
+    if (status != .not_found) return false;
+    return isExactModelMissingMessage(detail, rejected_model);
+}
+
+fn isGenericNotFoundCode(code: []const u8) bool {
+    return std.mem.eql(u8, code, "not_found") or
+        std.mem.eql(u8, code, "not_found_error") or
+        std.mem.eql(u8, code, "invalid_request_error") or
+        std.mem.eql(u8, code, "error");
+}
+
+fn isGenericNotFoundType(kind: []const u8) bool {
+    return isGenericNotFoundCode(kind) or std.mem.eql(u8, kind, "AI_APICallError");
+}
+
+/// Matches only a precise 404 message naming `rejected_model` as missing
+/// (e.g. `Model '<id>' not found` or `The model <id> does not exist`), never
+/// unrelated sentences such as `Model configuration file not found` or
+/// `Model pricing is not available`.
+fn isExactModelMissingMessage(raw: []const u8, rejected_model: []const u8) bool {
+    if (rejected_model.len == 0) return false;
+    var rest = std.mem.trim(u8, raw, " \t\r\n");
+    if (std.ascii.startsWithIgnoreCase(rest, "the ")) {
+        rest = std.mem.trimStart(u8, rest["the ".len..], " \t");
+    }
+    if (!std.ascii.startsWithIgnoreCase(rest, "model ")) return false;
+    rest = std.mem.trimStart(u8, rest["model ".len..], " \t");
+
+    // Strip optional matching quotes around the model ID.
+    if (rest.len > 0 and (rest[0] == '\'' or rest[0] == '"' or rest[0] == '`')) {
+        const quote = rest[0];
+        rest = rest[1..];
+        if (!std.mem.startsWith(u8, rest, rejected_model)) return false;
+        rest = rest[rejected_model.len..];
+        if (rest.len == 0 or rest[0] != quote) return false;
+        rest = rest[1..];
+    } else {
+        if (!std.mem.startsWith(u8, rest, rejected_model)) return false;
+        rest = rest[rejected_model.len..];
+    }
+
+    if (rest.len == 0 or (rest[0] != ' ' and rest[0] != '\t')) return false;
+    rest = std.mem.trimStart(u8, rest, " \t");
+    const suffixes = [_][]const u8{
+        "not found",
+        "was not found",
+        "does not exist",
+        "is not available",
+        "is unavailable",
+        "no longer available",
+    };
+    for (suffixes) |suffix| {
+        if (std.ascii.startsWithIgnoreCase(rest, suffix)) {
+            const after = rest[suffix.len..];
+            if (after.len == 0 or after[0] == '.' or after[0] == ' ' or after[0] == ',' or after[0] == ';' or after[0] == ':') {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+test "namesModelNotFound matches definitive model_not_found rejections only" {
+    const alloc = std.testing.allocator;
+    const alpha = "alpha-provider/model-alpha";
+    try std.testing.expect(namesModelNotFound(alloc, .not_found,
+        \\{"error":{"message":"Model 'alpha-provider/model-alpha' not found","type":"model_not_found","code":"model_not_found"}}
+    , alpha));
+    try std.testing.expect(namesModelNotFound(alloc, .bad_request,
+        \\{"error":{"code":"model_not_found","message":"Model missing"}}
+    , alpha));
+    try std.testing.expect(namesModelNotFound(alloc, .unprocessable_entity,
+        \\{"error":{"type":"model_not_found","message":"Model unavailable"}}
+    , alpha));
+    try std.testing.expect(namesModelNotFound(alloc, .not_found,
+        \\{"error":{"type":"not_found_error","message":"The model alpha-provider/model-alpha does not exist"}}
+    , alpha));
+    try std.testing.expect(namesModelNotFound(alloc, .not_found, "Model 'alpha-provider/model-alpha' not found.", alpha));
+
+    // Ordinary non-model refusals, non-model 404s, keyword-only 404s, wrong-model 404s, conflicting codes, and 5xx must not match.
+    try std.testing.expect(!namesModelNotFound(alloc, .bad_request,
+        \\{"error":{"message":"unsupported parameter"}}
+    , alpha));
+    try std.testing.expect(!namesModelNotFound(alloc, .bad_request,
+        \\{"error":{"type":"invalid_request_error","message":"Gateway-executed tool(s) are not available for this team"}}
+    , alpha));
+    try std.testing.expect(!namesModelNotFound(alloc, .not_found,
+        \\{"error":{"type":"not_found_error","message":"Endpoint not found"}}
+    , alpha));
+    try std.testing.expect(!namesModelNotFound(alloc, .not_found, "Model configuration file not found", alpha));
+    try std.testing.expect(!namesModelNotFound(alloc, .not_found, "Model pricing is not available", alpha));
+    try std.testing.expect(!namesModelNotFound(alloc, .not_found,
+        \\{"error":{"message":"Model configuration file not found"}}
+    , alpha));
+    try std.testing.expect(!namesModelNotFound(alloc, .not_found,
+        \\{"error":{"message":"Model pricing is not available"}}
+    , alpha));
+    try std.testing.expect(!namesModelNotFound(alloc, .not_found,
+        \\{"error":{"message":"Model catalog endpoint not found"}}
+    , alpha));
+    try std.testing.expect(!namesModelNotFound(alloc, .not_found,
+        \\{"error":{"message":"No route for model list"}}
+    , alpha));
+    try std.testing.expect(!namesModelNotFound(alloc, .not_found,
+        \\{"error":{"message":"Project not found for model alpha-provider/model-alpha"}}
+    , alpha));
+    try std.testing.expect(!namesModelNotFound(alloc, .not_found,
+        \\{"error":{"message":"Model 'other/model' not found"}}
+    , alpha));
+    try std.testing.expect(!namesModelNotFound(alloc, .not_found,
+        \\{"error":{"code":"endpoint_not_found","message":"Model 'alpha-provider/model-alpha' not found"}}
+    , alpha));
+    try std.testing.expect(!namesModelNotFound(alloc, .service_unavailable,
+        \\{"error":{"code":"model_not_found","message":"Model 'alpha-provider/model-alpha' not found"}}
+    , alpha));
+    try std.testing.expect(!namesModelNotFound(alloc, .internal_server_error,
+        \\{"error":{"type":"model_not_found","message":"Model 'alpha-provider/model-alpha' not found"}}
+    , alpha));
+    try std.testing.expect(!namesModelNotFound(alloc, .service_unavailable, "Model temporarily unavailable", alpha));
+    try std.testing.expect(!namesModelNotFound(alloc, .not_found, "", alpha));
+}
+
 test "namesOutOfCredits reads the credits and quota codes only" {
     const alloc = std.testing.allocator;
     try std.testing.expect(namesOutOfCredits(alloc,

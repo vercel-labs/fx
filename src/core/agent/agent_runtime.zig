@@ -28,6 +28,7 @@ pub const AgentRuntimeDeps = runtime_deps.AgentRuntimeDeps;
 pub const HookNoticeTone = runtime_deps.HookNoticeTone;
 pub const HookNotice = runtime_deps.HookNotice;
 pub const CurrentSelection = runtime_deps.CurrentSelection;
+pub const MissingModelWaitInput = runtime_deps.MissingModelWaitInput;
 pub const RefreshedGatewayCredential = runtime_deps.RefreshedGatewayCredential;
 pub const TurnProgress = runtime_deps.TurnProgress;
 pub const TextEmission = runtime_deps.TextEmission;

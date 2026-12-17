@@ -2511,6 +2511,7 @@ pub fn cloneToolDetailForSnapshot(alloc: Allocator, source: ToolDetailRecord) !T
     };
     const lifecycle_id: ?types.ToolLifecycleId = if (source.lifecycle_id) |id| .{
         .turn_id = id.turn_id,
+        .step_id = id.step_id,
         .call_id = try alloc.dupe(u8, id.call_id),
     } else null;
     errdefer if (lifecycle_id) |id| alloc.free(@constCast(id.call_id));
@@ -2550,12 +2551,14 @@ pub fn cloneToolDetailForSnapshot(alloc: Allocator, source: ToolDetailRecord) !T
         .step_order = source.step_order,
         .superseded_by_question_prompt = source.superseded_by_question_prompt,
         .compact_row_shown = source.compact_row_shown,
+        .compact_sealed_group = source.compact_sealed_group,
         .fallback_disposition = source.fallback_disposition,
         .origin = source.origin,
         .lifecycle_id = lifecycle_id,
         .presentation_group_id = source.presentation_group_id,
         .command_output_entry_id = source.command_output_entry_id,
         .subagent_report = source.subagent_report,
+        .from_monitor = source.from_monitor,
         .check_found_command_ended = source.check_found_command_ended,
         .resolved_path = resolved_path,
         .subagent_started = source.subagent_started,
@@ -2572,18 +2575,22 @@ pub fn cloneToolDetailForSnapshot(alloc: Allocator, source: ToolDetailRecord) !T
     };
 }
 
-test "a snapshot copy of a tool detail keeps its subagent report mark" {
+test "a snapshot copy of a tool detail keeps its subagent report mark and whether a monitor sent it" {
     const alloc = std.testing.allocator;
     for ([_]bool{ true, false }) |marked| {
-        var copy = try cloneToolDetailForSnapshot(alloc, .{
-            .entry_id = 3,
-            .tool_name = @constCast("subagent"),
-            .activity_kind = .subagent,
-            .arguments_json = @constCast("{}"),
-            .subagent_report = marked,
-        });
-        defer copy.deinit(alloc);
-        try std.testing.expectEqual(marked, copy.subagent_report);
+        for ([_]bool{ true, false }) |from_monitor| {
+            var copy = try cloneToolDetailForSnapshot(alloc, .{
+                .entry_id = 3,
+                .tool_name = @constCast("subagent"),
+                .activity_kind = .subagent,
+                .arguments_json = @constCast("{}"),
+                .subagent_report = marked,
+                .from_monitor = marked and from_monitor,
+            });
+            defer copy.deinit(alloc);
+            try std.testing.expectEqual(marked, copy.subagent_report);
+            try std.testing.expectEqual(marked and from_monitor, copy.from_monitor);
+        }
     }
 }
 
@@ -2743,6 +2750,7 @@ fn cloneCommandOutputBlocks(
     for (source) |block| {
         const lifecycle_id: ?types.ToolLifecycleId = if (block.lifecycle_id) |id| .{
             .turn_id = id.turn_id,
+            .step_id = id.step_id,
             .call_id = try alloc.dupe(u8, id.call_id),
         } else null;
         errdefer if (lifecycle_id) |id| alloc.free(@constCast(id.call_id));
@@ -2817,6 +2825,27 @@ pub fn markTrailingTextOperational(self: anytype) OperationalMark {
 
 /// Hides the entry with `entry_id` from the inline transcript. Returns
 /// whether the notebook holds it.
+/// Drops the first `len` bytes of assistant entry `entry_id`'s text, which
+/// rows the terminal already holds show. Returns false, changing nothing,
+/// when no assistant entry has that id.
+pub fn dropAssistantTextStart(self: anytype, entry_id: u32, len: usize) bool {
+    var index = self.notebook.entries.items.len;
+    while (index > 0) {
+        index -= 1;
+        if (self.notebook.entries.items[index].id() != entry_id) continue;
+        switch (self.notebook.entries.items[index]) {
+            .assistant_turn => |*turn| {
+                const text = &turn.segments.text;
+                text.replaceRangeAssumeCapacity(0, @min(len, text.items.len), &.{});
+                derived.noteMoved(&self.notebook, index);
+                return true;
+            },
+            else => return false,
+        }
+    }
+    return false;
+}
+
 pub fn hideEntryInline(self: anytype, entry_id: u32) bool {
     var index = self.notebook.entries.items.len;
     while (index > 0) {

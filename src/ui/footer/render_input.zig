@@ -232,11 +232,20 @@ pub const AgentStateTone = enum {
     needs_user,
 };
 
-/// One row of the agent list: an open instance or one of its subagents, and
-/// how it is doing.
+/// Whether a row in the combined agent and monitor list represents an agent or
+/// a running monitor of the originating instance.
+pub const AgentsMenuRowKind = enum {
+    agent,
+    monitor,
+};
+
+/// One row of the agent list: an open instance, one of its subagents, or a
+/// running monitor of the originating instance, and how it is doing.
 pub const AgentsMenuRow = struct {
-    /// How fx names it: "main", "fx 3" while several instances are open, or
-    /// a subagent's own name, such as "reviewer".
+    kind: AgentsMenuRowKind = .agent,
+    /// How fx names it: "main", "fx 3" while several instances are open, a
+    /// subagent's own name such as "reviewer", or a monitor's stable ID such
+    /// as "mon-1".
     name: []const u8,
     /// A subagent, drawn on its instance's branch.
     subagent: bool = false,
@@ -256,15 +265,19 @@ pub const AgentsMenuRow = struct {
     state: []const u8,
     state_tone: AgentStateTone = .idle,
     /// The model its turns use, as the agent's settings name it, such as
-    /// "anthropic/claude-opus-4-7"; empty when unknown.
+    /// "anthropic/claude-opus-4-7"; empty when unknown or for monitor rows.
     model: []const u8 = "",
     /// Its reasoning effort, such as "high", when the model takes one and
     /// it is not the default; else empty.
     effort: []const u8 = "",
+    /// Formatted monitor summary, such as "every 5m · 4/100"; empty for agent
+    /// rows.
+    monitor_summary: []const u8 = "",
 };
 
 /// The agent list ↓ and Ctrl+X open: every open agent in switch order, each
-/// instance followed by its own subagents.
+/// instance followed by its own subagents, then running monitors of the
+/// originating instance.
 pub const AgentsMenuProjection = struct {
     rows: []const AgentsMenuRow = &.{},
     selected: usize = 0,
@@ -274,10 +287,13 @@ pub const AgentsMenuProjection = struct {
     selected_closable: bool = false,
     /// The selected row is an instance's, not a subagent's.
     selected_instance: bool = false,
+    /// The selected row is a monitor row, so Enter opens its detail and Delete
+    /// does not arm or close an agent.
+    selected_monitor: bool = false,
     /// The first Delete armed the selected row's close.
     close_armed: bool = false,
     /// What the user typed in the composer to search the list; `rows` holds
-    /// the agents that match it.
+    /// the rows that match it.
     search: []const u8 = "",
 
     /// A search that matches nothing still shows the list, with no rows.
@@ -488,6 +504,7 @@ pub const max_static_status_activity_rows: u16 = 3;
 pub const BackgroundWork = struct {
     working_subagents: usize = 0,
     monitors: usize = 0,
+    reminders: usize = 0,
 };
 
 pub const RenderContext = struct {
@@ -596,11 +613,15 @@ pub const RenderContext = struct {
     /// shown on the right after the status above it (`input_presentation.composeHintRow`).
     background: BackgroundWork = .{},
     /// The activity row while the agent on screen is idle and its own
-    /// subagents still work, such as "• waiting on 3 subagents · ↓ to view".
+    /// subagents or active monitors still run, such as "• waiting on 1 monitor
+    /// (18m42s) · ↓ to view".
     subagent_wait: []const u8 = "",
     /// When `subagent_wait`'s clock started, 0 without one; its bullet blinks
     /// in step with that clock's seconds.
     subagent_wait_since_ms: i64 = 0,
+    /// Whether `subagent_wait` includes active monitors, so the hint row does
+    /// not duplicate the monitor count while the activity row shows it.
+    monitor_wait_active: bool = false,
     danger_status: []const u8 = "",
     danger_status_compact: []const u8 = "",
     esc_clear_armed: bool = false,
@@ -1080,11 +1101,33 @@ pub fn frameOwnedActivityProjection(
     if (compaction != .none) return compaction;
     const turn = turnActivityProjection(buf, shell, ctx);
     if (turn == .none and ctx.subagent_wait.len > 0) {
-        // Narrow rows drop the key hint rather than wrap onto a second row.
-        const short = if (std.mem.find(u8, ctx.subagent_wait, " · ")) |end| ctx.subagent_wait[0..end] else null;
-        return fitStatusLabel(.{ .label = ctx.subagent_wait, .short_label = short, .tone = .live }, shell.layout.cols);
+        return fitWaitStatusLabel(ctx.subagent_wait, shell.layout.cols);
     }
     return turn;
+}
+
+/// Narrow rows drop the key hint first, and then the elapsed clock if still
+/// wider than `cols` (for example a mixed subagent + monitor label at 40 cols),
+/// rather than wrapping onto a second row.
+fn fitWaitStatusLabel(label: []const u8, cols: u16) ActivityProjection {
+    if (cols == 0 or fitsColumns(label, cols)) {
+        return .{ .turn_thinking = .{ .label = label, .tone = .live } };
+    }
+    const without_hint = if (std.mem.find(u8, label, " · ")) |end| label[0..end] else label;
+    if (fitsColumns(without_hint, cols)) {
+        return .{ .turn_thinking = .{ .label = without_hint, .tone = .live } };
+    }
+    const without_clock = if (std.mem.find(u8, without_hint, " (")) |end| without_hint[0..end] else without_hint;
+    const prefix = "• waiting on ";
+    const compact = if (!fitsColumns(without_clock, cols) and std.mem.startsWith(u8, without_clock, prefix))
+        without_clock[prefix.len..]
+    else
+        without_clock;
+    return .{ .turn_thinking = .{ .label = compact, .tone = .live } };
+}
+
+fn fitsColumns(label: []const u8, cols: u16) bool {
+    return display_width.prefixByWidthIgnoringAnsi(label, cols).len == label.len;
 }
 
 /// A status with a short form shows it when the full label is wider than the
@@ -1222,11 +1265,27 @@ pub fn waitHoldsRow(ctx: RenderContext) bool {
     return waitRow(ctx) != .none;
 }
 
-/// Whether the activity row is the "waiting on N subagents" one: nothing of
+/// Whether the activity row is the "waiting on ..." one: nothing of
 /// the agent's own turn is going on or still being written out.
 fn subagentWaitShown(ctx: RenderContext) bool {
     return ctx.subagent_wait.len > 0 and !ctx.stream.active and !ctx.pending_prompt_activity and
         !ctx.writing_response and !ctx.completed_assistant_presentation_tail;
+}
+
+/// Whether the activity row displays a wait label that already counts active
+/// monitors, so the hint row omits its duplicate monitor count.
+pub fn monitorWaitShown(ctx: RenderContext, approval_active: bool) bool {
+    if (!ctx.monitor_wait_active or !subagentWaitShown(ctx)) return false;
+    if (approval_active or ctx.question != null) return false;
+    if (waitRow(ctx) != .none) return false;
+    switch (ctx.activity) {
+        .turn_thinking => |thinking| if (thinking.tone != .thinking) return false,
+        .none, .tool_slot => {},
+    }
+    if (ctx.compaction.operation) |op| {
+        if (op.visible(ctx.now_ms)) return false;
+    }
+    return true;
 }
 
 fn turnActivityProjection(
@@ -2007,4 +2066,73 @@ test "frame-owned activity uses clipped command activity label" {
         },
         .none, .tool_slot => return error.TestUnexpectedResult,
     }
+}
+
+test "monitor activity: wait label fits 40 cols for single monitor and mixed subagent + monitor, and monitorWaitShown tracks priority" {
+    var input = InputRuntime{};
+    defer input.deinit(std.testing.allocator);
+    var shell = TranscriptRuntime{};
+    defer shell.deinit(std.testing.allocator);
+    var buf: [256]u8 = undefined;
+
+    var ctx: RenderContext = .{
+        .stream = .{},
+        .has_api_key = true,
+        .model = "gpt-5.1",
+        .input = &input,
+        .subagent_wait = "• waiting on 1 monitor (18m42s) · ↓ to view",
+        .subagent_wait_since_ms = 10_000,
+        .monitor_wait_active = true,
+        .now_ms = 10_200,
+    };
+
+    // 80 cols keeps the full label.
+    shell.layout.cols = 80;
+    try std.testing.expectEqualStrings(
+        "• waiting on 1 monitor (18m42s) · ↓ to view",
+        frameOwnedActivityProjection(&buf, &shell, ctx, null).turn_thinking.label,
+    );
+    try std.testing.expect(monitorWaitShown(ctx, false));
+    try std.testing.expectEqual(ActivityBlink.lit, frameActivityBlink(ctx));
+
+    // 40 cols drops the key hint and keeps the elapsed clock for a single monitor.
+    shell.layout.cols = 40;
+    const single_40 = frameOwnedActivityProjection(&buf, &shell, ctx, null).turn_thinking.label;
+    try std.testing.expectEqualStrings("• waiting on 1 monitor (18m42s)", single_40);
+    try std.testing.expect(display_width.visibleWidthIgnoringAnsi(single_40) <= 40);
+
+    // Mixed label drops key hint at 48 cols, and drops clock too at 40 cols so it stays on one row.
+    ctx.subagent_wait = "• waiting on 1 subagent and 1 monitor (18m42s) · ↓ to view";
+    shell.layout.cols = 80;
+    try std.testing.expectEqualStrings(
+        "• waiting on 1 subagent and 1 monitor (18m42s) · ↓ to view",
+        frameOwnedActivityProjection(&buf, &shell, ctx, null).turn_thinking.label,
+    );
+    shell.layout.cols = 48;
+    try std.testing.expectEqualStrings(
+        "• waiting on 1 subagent and 1 monitor (18m42s)",
+        frameOwnedActivityProjection(&buf, &shell, ctx, null).turn_thinking.label,
+    );
+    shell.layout.cols = 40;
+    const mixed_40 = frameOwnedActivityProjection(&buf, &shell, ctx, null).turn_thinking.label;
+    try std.testing.expectEqualStrings("• waiting on 1 subagent and 1 monitor", mixed_40);
+    try std.testing.expect(display_width.visibleWidthIgnoringAnsi(mixed_40) <= 40);
+
+    ctx.subagent_wait = "• waiting on 12 subagents and 16 monitors (18m42s) · ↓ to view";
+    const large = frameOwnedActivityProjection(&buf, &shell, ctx, null).turn_thinking.label;
+    try std.testing.expectEqualStrings("12 subagents and 16 monitors", large);
+    try std.testing.expect(display_width.visibleWidthIgnoringAnsi(large) <= 40);
+
+    // Priority: approval, question, foreground turn, and error status hide the wait row,
+    // so monitorWaitShown becomes false and the hint row can keep showing the monitor count.
+    try std.testing.expect(!monitorWaitShown(ctx, true));
+    var with_question = ctx;
+    with_question.question = .{ .current_entry = null, .current_index = 0, .entry_count = 0 };
+    try std.testing.expect(!monitorWaitShown(with_question, false));
+    var with_stream = ctx;
+    with_stream.stream.active = true;
+    try std.testing.expect(!monitorWaitShown(with_stream, false));
+    var with_error = ctx;
+    with_error.activity = .{ .turn_thinking = .{ .label = "Request failed", .tone = .danger } };
+    try std.testing.expect(!monitorWaitShown(with_error, false));
 }

@@ -1,6 +1,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const build_options = @import("build_options");
+const experiment_build = @import("../config/experiment_build.zig");
 const io_mod = @import("../shared/io.zig");
 const mcp_call_client = @import("../mcp_host/mcp_call_client.zig");
 const terminal_env = @import("../shared/terminal_env.zig");
@@ -88,7 +89,7 @@ const mcp_contract = @import("../mcp/mcp_contract.zig");
 const mcp_health = @import("../mcp/health.zig");
 const mcp_host = @import("../mcp_host/host.zig");
 const mcp_verbs = @import("../mcp_host/verbs.zig");
-const mod_verbs = if (build_options.libfx) struct {} else @import("../mods/verbs.zig");
+const mod_verbs = if (build_options.libfx or !experiment_build.included) struct {} else @import("../mods/verbs.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
 const hooks_host = @import("../hooks_host/hooks_host.zig");
@@ -1010,7 +1011,9 @@ pub fn parse(command_catalog: CommandCatalog, args: []const [:0]const u8) Comman
     switch (command[0]) {
         '-', 'h' => {
             if (command_specs.matchesTopLevel(command_catalog, command, .help)) return .help;
-            if (command_specs.matchesTopLevel(command_catalog, command, .hook)) return .{ .hook = args[1..] };
+            if (comptime experiment_build.included) {
+                if (command_specs.matchesTopLevel(command_catalog, command, .hook)) return .{ .hook = args[1..] };
+            }
             if (command_specs.matchesTopLevel(command_catalog, command, .@"resume") or
                 std.mem.startsWith(u8, command, resume_inline_prefix) or
                 std.mem.startsWith(u8, command, resume_id_alias_prefix))
@@ -1043,7 +1046,9 @@ pub fn parse(command_catalog: CommandCatalog, args: []const [:0]const u8) Comman
         },
         'm' => {
             if (command_specs.matchesTopLevel(command_catalog, command, .mcp)) return .{ .mcp = args[1..] };
-            if (command_specs.matchesTopLevel(command_catalog, command, .mod)) return .{ .mod = args[1..] };
+            if (comptime experiment_build.included) {
+                if (command_specs.matchesTopLevel(command_catalog, command, .mod)) return .{ .mod = args[1..] };
+            }
             if (command_specs.matchesTopLevel(command_catalog, command, .models)) return .{ .models = args[1..] };
         },
         'p' => {
@@ -2216,7 +2221,10 @@ fn activateProviderSelectionFallible(
             switch (target) {
                 .codex => "Codex credential is unavailable",
                 .grok => "Grok credential is unavailable",
-                .google => "configure a Google credential first: run fx login google to use your Google AI Ultra plan, or, for a Gemini API key, run fx login google --api-key or set GEMINI_API_KEY",
+                .google => if (auth_runtime.googleSavedWithoutActive(alloc, .google))
+                    "no Google account is active. Run fx login google to choose the Google account to use"
+                else
+                    "configure a Google credential first: run fx login google to use your Google AI Ultra plan, or, for a Gemini API key, run fx login google --api-key or set GEMINI_API_KEY",
                 .gateway => "configure a Gateway credential first",
                 .configured => blk: {
                     configured_detail = try configuredCredentialDetail(alloc, definition);
@@ -2814,6 +2822,7 @@ fn runNonInteractiveWithDeps(
                     error.NoSession => "fx teams: run fx login first\n",
                     error.TeamNeedsSignIn => "fx teams: the selected team needs its own sign-in, such as SAML single sign-on; choose it with /login in fx\n",
                     error.SessionChanged => "fx teams: authentication changed; try again\n",
+                    error.OldFxLoginChanged => "fx teams: " ++ credentials.older_fx_changed_login_cli_message ++ "\n",
                     error.TeamRequestFailed => "fx teams: failed to list Vercel teams\n",
                     error.InvalidTeamSelection => "fx teams: no team selected\n",
                     error.AccessDenied => "fx teams: authorization denied\n",
@@ -2931,7 +2940,9 @@ fn runNonInteractiveWithDeps(
             // The hooks line reads the same files `fx hook list` reads. Its strings live until this command returns.
             var hooks_arena = std.heap.ArenaAllocator.init(alloc);
             defer hooks_arena.deinit();
-            snapshot.hooks = deps.status_hooks(hooks_arena.allocator(), startup.experimental_hooks, io_mod.homeDir(), startup.workspace_root);
+            if (comptime experiment_build.included) {
+                snapshot.hooks = deps.status_hooks(hooks_arena.allocator(), startup.experimental_hooks, io_mod.homeDir(), startup.workspace_root);
+            }
             if (opts.format == .json) {
                 try writeStatusJsonLine(alloc, deps, snapshot);
                 return .handled_success;
@@ -3020,10 +3031,11 @@ fn runNonInteractiveWithDeps(
             return runTopLevelMcp(alloc, rest, cfg, deps);
         },
         .hook => |rest| {
+            if (comptime !experiment_build.included) return .handled_failure;
             return runTopLevelHook(alloc, rest, cfg, deps);
         },
         .mod => |rest| {
-            if (comptime build_options.libfx) return .handled_failure;
+            if (comptime build_options.libfx or !experiment_build.included) return .handled_failure;
             return runModVerbs(alloc, rest, deps);
         },
         .models => |rest| {
@@ -3140,7 +3152,11 @@ fn runNonInteractiveWithDeps(
                 const declared = try alloc.alloc([]const u8, definition.model_metadata.len);
                 errdefer alloc.free(declared);
                 for (definition.model_metadata, declared) |metadata, *id| id.* = metadata.id;
-                try connections.append(alloc, .{ .name = definition.id, .mod_name = definition.mod_name, .ids = declared });
+                try connections.append(alloc, .{
+                    .name = definition.id,
+                    .mod_name = if (comptime experiment_build.included) definition.mod_name else null,
+                    .ids = declared,
+                });
             }
 
             const text = try (output_contracts.ModelListSnapshot{
@@ -3169,20 +3185,22 @@ fn runNonInteractiveWithDeps(
             }
         },
         .session => |rest| {
-            // While the experiment is off, `info` and `status` are session ids, as `current` is.
-            if (rest.len > 0 and std.mem.eql(u8, rest[0], "info") and experiments.on(.child_cooperation)) {
-                const json = parseSessionInfoArgs(rest[1..]) catch |err| {
-                    try writeUsageOrJsonError(alloc, cfg.command_catalog, deps, .session, "session", err, rest[1..]);
-                    return usage_failure;
-                };
-                return runSessionInfo(alloc, deps, json);
-            }
-            if (rest.len > 0 and std.mem.eql(u8, rest[0], "status") and experiments.on(.child_cooperation)) {
-                const text = parseSessionStatusArgs(rest[1..]) catch |err| {
-                    try writeUsageOrJsonError(alloc, cfg.command_catalog, deps, .session, "session", err, rest[1..]);
-                    return usage_failure;
-                };
-                return runSessionStatus(alloc, deps, text);
+            if (comptime experiment_build.included) {
+                // While the experiment is off, `info` and `status` are session ids, as `current` is.
+                if (rest.len > 0 and std.mem.eql(u8, rest[0], "info") and experiments.on(.child_cooperation)) {
+                    const json = parseSessionInfoArgs(rest[1..]) catch |err| {
+                        try writeUsageOrJsonError(alloc, cfg.command_catalog, deps, .session, "session", err, rest[1..]);
+                        return usage_failure;
+                    };
+                    return runSessionInfo(alloc, deps, json);
+                }
+                if (rest.len > 0 and std.mem.eql(u8, rest[0], "status") and experiments.on(.child_cooperation)) {
+                    const text = parseSessionStatusArgs(rest[1..]) catch |err| {
+                        try writeUsageOrJsonError(alloc, cfg.command_catalog, deps, .session, "session", err, rest[1..]);
+                        return usage_failure;
+                    };
+                    return runSessionStatus(alloc, deps, text);
+                }
             }
             if (rest.len > 0 and std.mem.eql(u8, rest[0], "fork")) {
                 var fork = parseSessionForkArgs(alloc, rest[1..]) catch |err| {
@@ -4142,12 +4160,15 @@ fn runGoogleLogout(
                     "fx logout: local Google session removed, but remote revocation could not be confirmed.\n");
                 try writeStderr(deps, "You can also remove fx at " ++ google_oauth.connections_url ++ ".\n");
             }
+            if (google_oauth.savedWithoutActive(alloc)) try writeStdout(deps, credentials.google_others_saved_message ++ "\n");
             return .handled_success;
         }
         // No saved session to revoke, but an earlier disconnect or a stopped
         // sign-in may have kept one.
         try retryKeptSignOuts(alloc, cfg, deps, hangup_watch, .google);
-        if (!key_deleted) try writeStdout(deps, "No Google Account session found.\n");
+        if (google_oauth.savedWithoutActive(alloc)) {
+            try writeStdout(deps, credentials.google_others_saved_message ++ "\n");
+        } else if (!key_deleted) try writeStdout(deps, "No Google Account session found.\n");
         return .handled_success;
     }
 
@@ -4164,7 +4185,10 @@ fn runGoogleLogout(
     try retryKeptSignOuts(alloc, cfg, deps, hangup_watch, .google);
     if (plan_deleted) try writeStdout(deps, "Signed out of Google AI Ultra plan on this device.\n");
     if (key_deleted) try writeStdout(deps, "Signed out of Google.\n");
-    if (!plan_deleted and !key_deleted) try writeStdout(deps, "No Google API key found.\n");
+    // No account becomes active after a sign-out; the person picks one.
+    const others_saved = google_oauth.savedWithoutActive(alloc);
+    if (others_saved) try writeStdout(deps, credentials.google_others_saved_message ++ "\n");
+    if (!plan_deleted and !key_deleted and !others_saved) try writeStdout(deps, "No Google API key found.\n");
     return .handled_success;
 }
 
@@ -5317,7 +5341,7 @@ fn parsedOptions(kind: TopLevelKind) ?command_specs.PackedOptionList {
         .usage => builtin_commands.usage_options,
         .upgrade => builtin_commands.upgrade_options,
         .workspace => builtin_commands.workspace_options,
-        .hook => builtin_commands.hook_parse_options,
+        .hook => if (comptime experiment_build.included) builtin_commands.hook_parse_options else null,
         .config => builtin_commands.config_parse_options,
         .session => builtin_commands.session_options,
         .acp => builtin_commands.acp_options,
@@ -5900,6 +5924,7 @@ fn runSessionDetail(
             return writeRootDetail(alloc, deps, &store, page.summaries.items[0].id, format, tail);
         },
         .current => {
+            if (comptime !experiment_build.included) return .handled_failure;
             const identity: child_env.Identity = .{
                 .session_id = io_mod.getenv(child_env.session_id_name),
                 .agent = io_mod.getenv(child_env.agent_name),
@@ -7808,7 +7833,7 @@ fn parseSessionDetailArgs(
     const target = parsed.target orelse return options;
     options.target = if (!parsed.exact_id and std.mem.eql(u8, target, "last"))
         .last
-    else if (!parsed.exact_id and std.mem.eql(u8, target, "current") and experiments.on(.child_cooperation))
+    else if (experiment_build.included and !parsed.exact_id and std.mem.eql(u8, target, "current") and experiments.on(.child_cooperation))
         .current
     else
         .{ .id = try alloc.dupe(u8, target) };
@@ -9882,6 +9907,45 @@ test "logout google deletes the saved Gemini key and reports when none is left" 
     try std.testing.expectEqualStrings("No Google API key found.\n", capture.stdout.written());
 }
 
+test "logout google of the active account of two leaves no account active and says how to choose one" {
+    const google_session = @import("../auth/google_session.zig");
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    var environ = std.process.Environ.Map.init(alloc);
+    defer environ.deinit();
+    try putGeminiTestHome(&environ, home);
+    defer io_mod.resetEnvironForTest();
+    try saveTwoGoogleTestAccounts(alloc);
+
+    {
+        var capture = CaptureOutput.init(alloc);
+        defer capture.deinit();
+        const result = try runIfRequestedWithDeps(alloc, &.{ @constCast("logout"), @constCast("google") }, testConfig(), capture.deps());
+        try std.testing.expectEqual(RunResult.handled_success, result);
+        try std.testing.expectEqualStrings("Signed out of Google AI Ultra plan on this device.\n" ++ credentials.google_others_saved_message ++ "\n", capture.stdout.written());
+        try std.testing.expectEqualStrings("", capture.stderr.written());
+    }
+    try std.testing.expect((try google_session.loadActiveAccount(alloc)) == null);
+    {
+        var saved = (try google_session.load(alloc)).?;
+        defer saved.deinit(alloc);
+        try std.testing.expect(saved.findAccount("sub-a") != null);
+    }
+
+    // With no account active there is nothing to sign out of, and A stays.
+    var capture = CaptureOutput.init(alloc);
+    defer capture.deinit();
+    const again = try runIfRequestedWithDeps(alloc, &.{ @constCast("logout"), @constCast("google") }, testConfig(), capture.deps());
+    try std.testing.expectEqual(RunResult.handled_success, again);
+    try std.testing.expectEqualStrings(credentials.google_others_saved_message ++ "\n", capture.stdout.written());
+    var saved = (try google_session.load(alloc)).?;
+    defer saved.deinit(alloc);
+    try std.testing.expect(saved.findAccount("sub-a") != null);
+}
+
 test "fx login vercel and google --api-key explain Keychain value refusal without echoing the key" {
     const alloc = std.testing.allocator;
     const prefix = "vck_fxsentinel-k4-cli-too-long-";
@@ -9953,6 +10017,55 @@ test "provider google without a credential names the plan sign-in first, then th
         capture.stderr.written(),
     );
     try std.testing.expectEqualStrings("", capture.stdout.written());
+}
+
+/// Saves Google accounts sub-a, then sub-b, which is active.
+fn saveTwoGoogleTestAccounts(a: std.mem.Allocator) !void {
+    const dpop = @import("../auth/dpop.zig");
+    const google_session = @import("../auth/google_session.zig");
+    const seed: [dpop.seed_bytes]u8 = @splat(0x42);
+    const encoded_key = try dpop.encodeSecretKeyAlloc(a, try dpop.keyPairFromSeed(seed));
+    defer a.free(encoded_key);
+    var mutation = try google_session.beginMutation(a);
+    defer mutation.deinit(a);
+    var record = google_session.Record{};
+    defer record.deinit(a);
+    for ([_][]const u8{ "sub-a", "sub-b" }) |sub| try record.upsertAccount(a, .{
+        .subject = sub,
+        .email = "u@example.com",
+        .client_id = "cid",
+        .refresh_token = "1//refresh-secret",
+        .refresh_token_expires_at_s = 1_900_000_000,
+        .access_token = "ya29.access",
+        .access_token_expires_at_s = 1_900_000_000,
+        .dpop_private_key = encoded_key,
+        .dpop_nonce = null,
+        .granted_scopes = &.{"openid"},
+    }, true);
+    try mutation.save(a, record);
+}
+
+test "provider google with Google accounts saved but none active says so and fails" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    var environ = std.process.Environ.Map.init(alloc);
+    defer environ.deinit();
+    try putGeminiTestHome(&environ, home);
+    defer io_mod.resetEnvironForTest();
+    try saveTwoGoogleTestAccounts(alloc);
+    try std.testing.expect(try google_oauth.signOutOnDevice(alloc, null));
+
+    var capture = CaptureOutput.init(alloc);
+    defer capture.deinit();
+    const result = try runIfRequestedWithDeps(alloc, &.{ @constCast("provider"), @constCast("google") }, testConfig(), capture.deps());
+    try std.testing.expectEqual(RunResult.handled_failure, result);
+    try std.testing.expectEqualStrings(
+        "fx provider: no Google account is active. Run fx login google to choose the Google account to use\n",
+        capture.stderr.written(),
+    );
 }
 
 test "provider google with a saved key selects Google with its default model" {

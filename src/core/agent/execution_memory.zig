@@ -189,6 +189,7 @@ fn dupeCommittedFilePresentation(
     errdefer if (after_content) |content| alloc.free(content);
     const lifecycle_id: ?types.ToolLifecycleId = if (presentation.lifecycle_id) |id| .{
         .turn_id = id.turn_id,
+        .step_id = id.step_id,
         .call_id = try durableIdentifier(alloc, id.call_id),
     } else null;
     errdefer if (lifecycle_id) |id| alloc.free(@constCast(id.call_id));

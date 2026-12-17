@@ -1,5 +1,6 @@
 const std = @import("std");
 const builtin = @import("builtin");
+const experiment_build = @import("../../core/config/experiment_build.zig");
 const question_state = @import("../../core/agent/question_prompt.zig");
 const debug_trace = @import("../../core/shared/debug_trace.zig");
 const doctor_areas = @import("../../core/cli/doctor_areas.zig");
@@ -793,7 +794,7 @@ pub fn composeFooterFrame(
             for (menu_rows, 0..) |*menu_row, menu_row_index| {
                 try pushFooterBandRow(alloc, &frame, plan, rows.picker_start + @as(u16, @intCast(menu_row_index)), menu_row);
             }
-        } else if (input.picker_kind == .monitors and ctx.monitor_menu.active()) {
+        } else if (experiment_build.included and input.picker_kind == .monitors and ctx.monitor_menu.active()) {
             const menu_rows = try monitor_menu_presentation.composeRows(
                 alloc,
                 ctx.monitor_menu,
@@ -1032,7 +1033,7 @@ pub fn composeFooterFrame(
             ctx.ctrl_c_pending,
             mcp_host_menu_presentation.hintVariants(ctx.mcp_host_menu),
         )
-    else if (input.show_picker and input.picker_kind == .monitors and ctx.monitor_menu.active())
+    else if (input.show_picker and experiment_build.included and input.picker_kind == .monitors and ctx.monitor_menu.active())
         try input_presentation.composeVariantHintRow(
             alloc,
             shell.layout.cols,

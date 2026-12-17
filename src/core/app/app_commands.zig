@@ -1,4 +1,5 @@
 const std = @import("std");
+const experiment_build = @import("../config/experiment_build.zig");
 const input_loop_guard = @import("../shared/input_loop_guard.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
 const build_options = @import("build_options");
@@ -13,13 +14,13 @@ const app_agents_runtime = @import("app_agents_runtime.zig");
 const app_session_runtime = @import("app_session_runtime.zig");
 const app_agent_runtime = @import("app_agent_runtime.zig");
 const app_hook_gate_runtime = @import("app_hook_gate_runtime.zig");
-const app_hook_job_runtime = @import("app_hook_job_runtime.zig");
-const app_monitor_runtime = @import("app_monitor_runtime.zig");
+const app_hook_job_runtime = if (experiment_build.included) @import("app_hook_job_runtime.zig") else struct {};
+const app_monitor_runtime = if (experiment_build.included) @import("app_monitor_runtime.zig") else struct {};
 const app_trace_job_runtime = @import("app_trace_job_runtime.zig");
 const app_host_calls = @import("app_host_calls.zig");
 const app_theme_runtime = @import("app_theme_runtime.zig");
 const app_skills_install_job_runtime = @import("app_skills_install_job_runtime.zig");
-const monitor = @import("../monitor/monitor.zig");
+const monitor = if (experiment_build.included) @import("../monitor/monitor.zig") else struct {};
 const session_display_metadata = @import("../session/session_display_metadata.zig");
 const app_bootstrap_runtime = @import("app_bootstrap_runtime.zig");
 const io_mod = @import("../shared/io.zig");
@@ -39,7 +40,7 @@ const themes = @import("../themes/themes.zig");
 const copy_targets = @import("copy_targets.zig");
 const picker_state = @import("../input/picker_state.zig");
 const config_runtime = @import("../config/config_runtime.zig");
-const runner = @import("../runner/runner.zig");
+const runner = if (experiment_build.included) @import("../runner/runner.zig") else struct {};
 const host_target = @import("../hosts/target.zig");
 const model_capabilities = @import("../config/model_capabilities.zig");
 const core_input_runtime = @import("../input/runtime.zig");
@@ -476,9 +477,9 @@ pub fn Handlers(comptime App: type) type {
                 .show_usage = commandShowUsage,
                 .undo_last = commandUndoLast,
                 .handle_mcp = commandHandleMcp,
-                .handle_hook = commandHandleHook,
+                .handle_hook = if (comptime experiment_build.included) commandHandleHook else commandUnknown,
                 .trust = commandTrustFolder,
-                .handle_mods = commandHandleMods,
+                .handle_mods = if (comptime experiment_build.included) commandHandleMods else commandUnknown,
                 .handle_skills = commandHandleSkills,
                 .copy_last = commandCopyLast,
                 .submit_feedback = commandSubmitFeedback,
@@ -495,8 +496,8 @@ pub fn Handlers(comptime App: type) type {
                 .handle_theme = commandHandleTheme,
                 .handle_workspace = commandHandleWorkspace,
                 .handle_shell = commandHandleShell,
-                .handle_sandbox = commandHandleSandbox,
-                .handle_monitor = commandHandleMonitor,
+                .handle_sandbox = if (comptime experiment_build.included) commandHandleSandbox else commandUnknown,
+                .handle_monitor = if (comptime experiment_build.included) commandHandleMonitor else commandUnknown,
                 .show_version = commandShowVersion,
                 .unknown = commandUnknown,
             };
@@ -505,7 +506,7 @@ pub fn Handlers(comptime App: type) type {
         /// Applies or shows a finished hook check (R2.1). Each kind finishes where its change is applied. The tick calls it,
         /// after the `/hook` job.
         pub fn collectHookGateFacts(app: *App) !void {
-            if (comptime !@hasField(App, "hook_gate")) return;
+            if (comptime !experiment_build.included or !@hasField(App, "hook_gate")) return;
             var taken = app.hook_gate.take() orelse return;
             defer taken.deinit();
             switch (taken.change) {
@@ -519,7 +520,7 @@ pub fn Handlers(comptime App: type) type {
 
         /// Shows what a finished `/hook` job printed, as the verbs always printed it in the transcript. The tick calls it.
         pub fn collectHookVerbFacts(app: *App) !void {
-            if (comptime !@hasField(App, "hook_job")) return;
+            if (comptime !experiment_build.included or !@hasField(App, "hook_job")) return;
             const output = app.hook_job.finished() orelse return;
             defer {
                 const finished_wait = input_loop_guard.beginFinishedWait(app.hook_job.finished() != null);
@@ -560,7 +561,7 @@ pub fn Handlers(comptime App: type) type {
         }
 
         pub fn collectModFacts(app: *App) !void {
-            if (comptime !@hasDecl(App, "takeModNotices")) return;
+            if (comptime !experiment_build.included or !@hasDecl(App, "takeModNotices")) return;
             const notices = app.takeModNotices();
             defer {
                 for (notices) |n| std.heap.c_allocator.free(n.text);
@@ -844,9 +845,10 @@ pub fn Handlers(comptime App: type) type {
                 return true;
             }
             if (app.isModelCacheLoading()) return false;
+            const wait_gen = app.model_cache.heldModelQueryWaitGen();
             const query = app.model_cache.takeHeldModelQuery() orelse return false;
             defer app.alloc.free(query);
-            try session_commands.Commands(App).applyHeldModelQuery(app, agent, query);
+            try session_commands.Commands(App).applyHeldModelQuery(app, agent, query, wait_gen);
             return true;
         }
 
@@ -1271,7 +1273,7 @@ pub fn Handlers(comptime App: type) type {
 
         fn commandHandleMonitor(ctx: *anyopaque, rest: []const u8) !void {
             const app: *App = @ptrCast(@alignCast(ctx));
-            const enabled = if (comptime @hasField(App, "monitor_enabled")) app.monitor_enabled else false;
+            const enabled = if (comptime monitor.supported and @hasField(App, "monitor_enabled")) app.monitor_enabled else false;
             if (!enabled) {
                 try app.writeDomainNotice(.{
                     .topic = "monitor",
@@ -1294,16 +1296,7 @@ pub fn Handlers(comptime App: type) type {
                     try openQueryMenuOverDraft(app, openMonitorMenu, .{});
                 },
                 .stop => |id| {
-                    const stopped = app_monitor_runtime.Runtime(App).stopFromSlash(app, shown, id);
-                    if (stopped) {
-                        const msg = try app.alloc.print("Monitor {s} stopped.", .{id});
-                        defer app.alloc.free(msg);
-                        try app.writeDomainNotice(.{ .topic = "monitor", .tone = .neutral, .body = msg }, true);
-                    } else {
-                        const msg = try app.alloc.print("No running monitor with id {s}.", .{id});
-                        defer app.alloc.free(msg);
-                        try app.writeDomainNotice(.{ .topic = "monitor", .tone = .warning, .body = msg }, true);
-                    }
+                    try app_monitor_runtime.Runtime(App).stopFromSlash(app, shown, id);
                 },
                 .invalid => {
                     try app.writeDomainNotice(.{
@@ -1427,7 +1420,7 @@ pub fn Handlers(comptime App: type) type {
             // person, not fx's own agent, asks.
             if (comptime !@hasField(App, "folder_trust")) return;
             // The hook part runs on its own thread, and the tick shows what it found (collectFolderTrustFacts).
-            try app_folder_trust_runtime.run(app, &app.folder_trust, std.heap.c_allocator, rest, hooksEnabled(app));
+            try app_folder_trust_runtime.run(app, &app.folder_trust, std.heap.c_allocator, rest, if (comptime experiment_build.included) hooksEnabled(app) else false);
             app.shell.render_requests.request(.footer);
         }
 
@@ -1852,7 +1845,7 @@ pub fn Handlers(comptime App: type) type {
                     clearQueryAndGiveBackDraft(app, reason, "mcp");
                 },
                 .monitors => {
-                    if (comptime !@hasField(App, "monitor_menu")) return false;
+                    if (comptime !experiment_build.included or !@hasField(App, "monitor_menu")) return false;
                     app_monitor_runtime.Runtime(App).closeMenu(app);
                     clearQueryAndGiveBackDraft(app, reason, "monitors");
                 },

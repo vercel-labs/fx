@@ -57,6 +57,8 @@ pub const Failure = struct {
     category: FailureCategory,
     http_status: ?std.http.Status = null,
     retryable: bool = false,
+    /// For /trace only. The category still decides fallback and the caller's error.
+    cause: ?anyerror = null,
 
     pub fn asError(self: Failure) error{
         AuthenticationRejected,
@@ -423,6 +425,10 @@ pub const ModelCatalogEntry = struct {
     model_type: []u8,
     released: i64 = 0,
     has_tool_use: bool = false,
+    /// Whether the catalog lists the request parameters the model accepts
+    /// and `tools` is not one of them, so a request that offers tools fails.
+    /// Only AI Gateway's catalog lists them.
+    refuses_tools: bool = false,
     has_reasoning: bool = false,
     reasoning_efforts: std.ArrayList(types.ReasoningEffort) = .empty,
     supports_fast_mode: bool = false,
@@ -504,6 +510,7 @@ fn cloneModelCatalogEntry(alloc: std.mem.Allocator, entry: ModelCatalogEntry) !M
         .model_type = model_type,
         .released = entry.released,
         .has_tool_use = entry.has_tool_use,
+        .refuses_tools = entry.refuses_tools,
         .has_reasoning = entry.has_reasoning,
         .reasoning_efforts = reasoning_efforts,
         .supports_fast_mode = entry.supports_fast_mode,

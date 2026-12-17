@@ -708,9 +708,38 @@ pub const PermissionSnapshot = struct {
 };
 
 pub const CommandOutputChunk = struct {
-    lifecycle_id: ?types.ToolLifecycleId = null,
-    stream: command_output_content.Stream,
+    turn_id: u64 = 0,
+    step_id: u64 = 0,
+    call_id: []const u8 = "",
     text: []u8,
+    stream: command_output_content.Stream,
+    has_lifecycle_id: bool = false,
+
+    pub fn init(lifecycle_id: ?types.ToolLifecycleId, stream: command_output_content.Stream, text: []u8) CommandOutputChunk {
+        if (lifecycle_id) |id| {
+            return .{
+                .turn_id = id.turn_id,
+                .step_id = id.step_id,
+                .call_id = id.call_id,
+                .text = text,
+                .stream = stream,
+                .has_lifecycle_id = true,
+            };
+        }
+        return .{
+            .text = text,
+            .stream = stream,
+        };
+    }
+
+    pub fn lifecycleId(self: CommandOutputChunk) ?types.ToolLifecycleId {
+        if (!self.has_lifecycle_id) return null;
+        return .{
+            .turn_id = self.turn_id,
+            .step_id = self.step_id,
+            .call_id = self.call_id,
+        };
+    }
 };
 
 pub const SteeringPresentationSnapshot = struct {
@@ -941,6 +970,9 @@ pub const WorkerEvent = union(enum) {
     /// A turn that can never recover hands the prompt back to the composer.
     /// Owned by the event; the consumer frees it.
     restore_failed_prompt: []u8,
+    /// A step-0 root definitive model-rejection wait cancelled with Esc hands
+    /// the original user prompt back to an empty composer. Owned by the event.
+    restore_cancelled_model_rejection_prompt: []u8,
 };
 
 /// Each event a push adds wakes the app's loop when it sleeps armed
@@ -1000,9 +1032,57 @@ pub const ContinueSelection = struct {
     provider: model_provider.ProviderId = .gateway,
     model_len: usize = 0,
     model: [continue_model_max_bytes]u8 = undefined,
+    /// Non-zero for a root/instance missing-model wait pick; 0 for subagents.
+    wait_generation: u64 = 0,
 
     pub fn modelText(self: *const ContinueSelection) []const u8 {
         return self.model[0..self.model_len];
+    }
+};
+
+pub const MissingModelWaitInput = struct {
+    turn_id: u64,
+    provider: model_provider.ProviderId,
+    credential_source: ?types.CredentialSource,
+    model: []const u8,
+    account_id: ?[]const u8,
+    gateway_team: ?[]const u8,
+};
+
+pub const MissingModelPick = struct {
+    expected_generation: u64,
+    provider: model_provider.ProviderId,
+    credential_source: ?types.CredentialSource,
+    account_id: ?[]const u8,
+    gateway_team: ?[]const u8,
+    model: []const u8,
+};
+
+const MissingModelWait = struct {
+    generation: u64 = 0,
+    turn_id: u64 = 0,
+    provider: model_provider.ProviderId = .gateway,
+    credential_source: ?types.CredentialSource = null,
+    consumed: bool = false,
+    model_len: usize = 0,
+    model: [continue_model_max_bytes]u8 = undefined,
+    has_account_id: bool = false,
+    account_id_len: usize = 0,
+    account_id: [continue_model_max_bytes]u8 = undefined,
+    has_gateway_team: bool = false,
+    gateway_team_len: usize = 0,
+    gateway_team: [continue_model_max_bytes]u8 = undefined,
+
+    fn modelText(self: *const MissingModelWait) []const u8 {
+        return self.model[0..self.model_len];
+    }
+
+    fn accountId(self: *const MissingModelWait) ?[]const u8 {
+        return if (self.has_account_id) self.account_id[0..self.account_id_len] else null;
+    }
+
+    fn gatewayTeam(self: *const MissingModelWait) ?[]const u8 {
+        return if (self.has_gateway_team) self.gateway_team[0..self.gateway_team_len] else null;
     }
 };
 
@@ -1111,7 +1191,7 @@ pub const WorkerRuntime = struct {
     /// whether a later turn's rows follow a cancel's notice. Guarded by
     /// `worker_mutex`.
     last_begun_turn_id: u64 = 0,
-    active_tool_calls: collections.StringArrayMap(void) = .empty,
+    active_tool_calls: collections.StringArrayMap(u64) = .empty,
     /// Allocator used for active call IDs. Allocator handles are capabilities,
     /// not comparable identities; callers guarantee compatible ownership.
     active_tool_allocator: ?std.mem.Allocator = null,
@@ -1160,6 +1240,10 @@ pub const WorkerRuntime = struct {
     /// view's strings, and taken by that wait's continue only
     /// (`tests/tla/subagent/ViewWaits.tla` PickForItsWaitOnly).
     continue_selection: ?ContinueSelection = null,
+    /// Active root/instance definitive `model_not_found` wait identity and
+    /// generation. Guarded by `worker_mutex`.
+    missing_model_wait: ?MissingModelWait = null,
+    next_missing_model_wait_generation: u64 = 0,
     /// Set when the sign-in fx opened for a waiting request closes without
     /// a new login; the request's recovery reads and clears it
     /// (`RequestRecovery.sign_in_closed_flag`).
@@ -1853,6 +1937,8 @@ pub const WorkerRuntime = struct {
     pub fn requestRecoveryContinue(self: *WorkerRuntime) void {
         self.worker_mutex.lockUncancelable(io_mod.getIo());
         defer self.worker_mutex.unlock(io_mod.getIo());
+        // Do not queue a second answer while a root missing-model pick is being consumed.
+        if (self.missingModelPickPendingLocked()) return;
         self.began_work = true;
         self.recovery_answer_unread.store(true, .seq_cst);
         self.recovery_continue_requested.store(true, .seq_cst);
@@ -4169,13 +4255,13 @@ pub const WorkerRuntime = struct {
 
     const ActiveToolTransition = union(enum) {
         none,
-        started: []u8,
+        started: struct { call_id: []u8, step_id: u64 },
         terminal: []const u8,
         clear,
 
         fn deinit(self: *ActiveToolTransition, alloc: std.mem.Allocator) void {
             switch (self.*) {
-                .started => |call_id| alloc.free(call_id),
+                .started => |started| alloc.free(started.call_id),
                 .none, .terminal, .clear => {},
             }
             self.* = .none;
@@ -4199,13 +4285,18 @@ pub const WorkerRuntime = struct {
                         self.active_tool_allocator = alloc;
                     }
                     try self.active_tool_calls.ensureUnusedCapacity(alloc, 1);
-                    break :blk .{ .started = try alloc.dupe(u8, started.id.call_id) };
+                    break :blk .{ .started = .{
+                        .call_id = try alloc.dupe(u8, started.id.call_id),
+                        .step_id = started.id.step_id,
+                    } };
                 },
-                .terminal => |terminal| if (terminal.id.turn_id == self.active_turn_id and
-                    self.active_tool_calls.contains(terminal.id.call_id))
-                    .{ .terminal = terminal.id.call_id }
-                else
-                    .none,
+                .terminal => |terminal| if (terminal.id.turn_id == self.active_turn_id) blk: {
+                    const active_step_id = self.active_tool_calls.get(terminal.id.call_id) orelse break :blk .none;
+                    break :blk if (active_step_id == terminal.id.step_id)
+                        .{ .terminal = terminal.id.call_id }
+                    else
+                        .none;
+                } else .none,
                 .turn_finished => |finished| if (finished.turn_id == self.active_turn_id) .clear else .none,
                 .provisional, .progress, .command_status => .none,
             },
@@ -4219,8 +4310,8 @@ pub const WorkerRuntime = struct {
     ) void {
         switch (transition) {
             .none => {},
-            .started => |call_id| {
-                self.active_tool_calls.putAssumeCapacity(call_id, {});
+            .started => |started| {
+                self.active_tool_calls.putAssumeCapacity(started.call_id, started.step_id);
             },
             .terminal => |call_id| {
                 const removed = self.active_tool_calls.fetchRemove(call_id) orelse return;
@@ -4435,6 +4526,14 @@ pub const WorkerRuntime = struct {
         self.worker_mutex.lockUncancelable(io_mod.getIo());
         defer self.worker_mutex.unlock(io_mod.getIo());
         return self.active_turn_id;
+    }
+
+    pub fn activeToolLifecycleId(self: *WorkerRuntime, call_id: []const u8) ?types.ToolLifecycleId {
+        self.worker_mutex.lockUncancelable(io_mod.getIo());
+        defer self.worker_mutex.unlock(io_mod.getIo());
+        if (self.active_turn_id == 0 or call_id.len == 0) return null;
+        const step_id = self.active_tool_calls.get(call_id) orelse return null;
+        return .{ .turn_id = self.active_turn_id, .step_id = step_id, .call_id = call_id };
     }
 
     fn pendingFeedbackText(event: WorkerEvent) ?[]const u8 {
@@ -4685,11 +4784,140 @@ pub const WorkerRuntime = struct {
         return selection;
     }
 
+    /// Registers a verified root/instance definitive `model_not_found` wait.
+    /// Returns its monotonic generation, or 0 if any identity string exceeds
+    /// the bounded copy limit (fail closed).
+    pub fn beginMissingModelWait(self: *WorkerRuntime, input: MissingModelWaitInput) u64 {
+        if (input.model.len == 0 or input.model.len > continue_model_max_bytes) return 0;
+        if (input.account_id) |id| if (id.len > continue_model_max_bytes) return 0;
+        if (input.gateway_team) |team| if (team.len > continue_model_max_bytes) return 0;
+
+        self.worker_mutex.lockUncancelable(io_mod.getIo());
+        defer self.worker_mutex.unlock(io_mod.getIo());
+        self.next_missing_model_wait_generation +%= 1;
+        if (self.next_missing_model_wait_generation == 0) self.next_missing_model_wait_generation = 1;
+        const gen = self.next_missing_model_wait_generation;
+
+        var held: MissingModelWait = .{
+            .generation = gen,
+            .turn_id = input.turn_id,
+            .provider = input.provider,
+            .credential_source = input.credential_source,
+            .model_len = input.model.len,
+        };
+        @memcpy(held.model[0..input.model.len], input.model);
+        if (input.account_id) |id| {
+            held.has_account_id = true;
+            held.account_id_len = id.len;
+            @memcpy(held.account_id[0..id.len], id);
+        }
+        if (input.gateway_team) |team| {
+            held.has_gateway_team = true;
+            held.gateway_team_len = team.len;
+            @memcpy(held.gateway_team[0..team.len], team);
+        }
+        self.missing_model_wait = held;
+        self.continue_selection = null;
+        self.recovery_model_picked.store(false, .seq_cst);
+        return gen;
+    }
+
+    pub fn clearMissingModelWait(self: *WorkerRuntime, generation: u64) void {
+        self.worker_mutex.lockUncancelable(io_mod.getIo());
+        defer self.worker_mutex.unlock(io_mod.getIo());
+        if (self.missing_model_wait) |held| {
+            if (generation == 0 or held.generation == generation) {
+                self.missing_model_wait = null;
+            }
+        }
+    }
+
+    /// Whether a root/instance missing-model pick has claimed the active wait
+    /// and is still being consumed by the worker (cleared when the wait exits).
+    pub fn missingModelPickPending(self: *WorkerRuntime) bool {
+        self.worker_mutex.lockUncancelable(io_mod.getIo());
+        defer self.worker_mutex.unlock(io_mod.getIo());
+        return self.missingModelPickPendingLocked();
+    }
+
+    fn missingModelPickPendingLocked(self: *const WorkerRuntime) bool {
+        const held = self.missing_model_wait orelse return false;
+        return held.consumed and held.turn_id == self.active_turn_id;
+    }
+
+    /// Generation of the active unconsumed root/instance missing-model wait for
+    /// the current turn, or 0 when nothing waits. Captured before deferred hooks
+    /// so a late completion cannot resume a different wait.
+    pub fn activeMissingModelWaitGeneration(self: *WorkerRuntime) u64 {
+        self.worker_mutex.lockUncancelable(io_mod.getIo());
+        defer self.worker_mutex.unlock(io_mod.getIo());
+        const held = self.missing_model_wait orelse return 0;
+        if (held.consumed or held.turn_id != self.active_turn_id) return 0;
+        if (self.worker_cancel_requested.load(.seq_cst)) return 0;
+        return held.generation;
+    }
+
+    /// Atomically validates a deliberate model pick against an active
+    /// root/instance missing-model wait for the exact captured generation, turn,
+    /// provider, credential source, account, and team, and signals
+    /// `recovery_model_picked` once. Fails closed on any mismatch, same model,
+    /// overlong model, cancel, pending answer, or repeated pick.
+    pub fn tryContinueMissingModelWait(self: *WorkerRuntime, pick: MissingModelPick) bool {
+        if (pick.expected_generation == 0) return false;
+        if (pick.model.len == 0 or pick.model.len > continue_model_max_bytes) {
+            debug_trace.logf("worker", "missing_model_pick_rejected reason=invalid_model_length bytes={d}", .{pick.model.len});
+            return false;
+        }
+        self.worker_mutex.lockUncancelable(io_mod.getIo());
+        defer self.worker_mutex.unlock(io_mod.getIo());
+        const held = if (self.missing_model_wait) |*active| active else return false;
+        if (held.consumed or held.generation != pick.expected_generation) return false;
+        if (held.turn_id != self.active_turn_id) return false;
+        if (self.worker_cancel_requested.load(.seq_cst)) return false;
+        if (self.recovery_continue_requested.load(.seq_cst) or self.recovery_model_picked.load(.seq_cst)) return false;
+        if (std.mem.eql(u8, held.modelText(), pick.model)) return false;
+        if (!held.provider.same_authority(pick.provider)) return false;
+        if (held.credential_source != pick.credential_source) return false;
+        if (!optionalBytesEqual(held.accountId(), pick.account_id)) return false;
+        if (held.credential_source) |source| switch (source) {
+            .chatgpt_subscription, .grok_subscription, .google_subscription => if (!held.has_account_id) return false,
+            .fx_login => if (!held.has_gateway_team) return false,
+            else => {},
+        };
+        if (!optionalBytesEqual(held.gatewayTeam(), pick.gateway_team)) return false;
+
+        var selection: ContinueSelection = .{
+            .provider = pick.provider,
+            .model_len = pick.model.len,
+            .wait_generation = held.generation,
+        };
+        @memcpy(selection.model[0..pick.model.len], pick.model);
+        held.consumed = true;
+        self.continue_selection = selection;
+        self.began_work = true;
+        self.recovery_answer_unread.store(true, .seq_cst);
+        self.recovery_model_picked.store(true, .seq_cst);
+        return true;
+    }
+
+    /// Takes a generation-matched replacement selection for a root/instance
+    /// missing-model wait, dropping any mismatched selection.
+    pub fn takeContinueSelectionForGeneration(self: *WorkerRuntime, expected_generation: u64) ?ContinueSelection {
+        if (expected_generation == 0) return null;
+        self.worker_mutex.lockUncancelable(io_mod.getIo());
+        defer self.worker_mutex.unlock(io_mod.getIo());
+        const selection = self.continue_selection orelse return null;
+        self.continue_selection = null;
+        if (selection.wait_generation != expected_generation) return null;
+        return selection;
+    }
+
     /// Drops a selection no continue took, so it can never decide a later
     /// request. Called as a turn starts: every path that ends a wait without a
     /// continue, such as a stop, a close or a cancel, ends or leaves the turn,
     /// and a closed worker is deinit'd (`ViewWaits.tla` PickForItsWaitOnly).
     fn dropContinueSelectionLocked(self: *WorkerRuntime) void {
+        self.missing_model_wait = null;
         if (self.continue_selection == null) return;
         self.continue_selection = null;
         debug_trace.logf("worker", "continue selection dropped reason=turn_started", .{});
@@ -6267,6 +6495,196 @@ fn discardQueuedPrompt(
     freeQueuedPrompt(alloc, prompt);
 }
 
+test "tryContinueMissingModelWait validates identity, rejects same/overlong/stale/repeated picks, and claims once" {
+    var runtime = WorkerRuntime{};
+    runtime.active_turn_id = 7;
+
+    try std.testing.expectEqual(@as(u64, 0), runtime.activeMissingModelWaitGeneration());
+    const gen1 = runtime.beginMissingModelWait(.{
+        .turn_id = 7,
+        .provider = .gateway,
+        .credential_source = .fx_login,
+        .model = "alpha-provider/model-alpha",
+        .account_id = "acct-1",
+        .gateway_team = "team-a",
+    });
+    try std.testing.expect(gen1 > 0);
+    try std.testing.expectEqual(gen1, runtime.activeMissingModelWaitGeneration());
+
+    // Wrong generation, same model, overlong model, wrong provider/source/account/team all fail closed.
+    try std.testing.expect(!runtime.tryContinueMissingModelWait(.{
+        .expected_generation = gen1 + 1,
+        .provider = .gateway,
+        .credential_source = .fx_login,
+        .account_id = "acct-1",
+        .gateway_team = "team-a",
+        .model = "beta-provider/model-beta",
+    }));
+    try std.testing.expect(!runtime.tryContinueMissingModelWait(.{
+        .expected_generation = gen1,
+        .provider = .gateway,
+        .credential_source = .fx_login,
+        .account_id = "acct-1",
+        .gateway_team = "team-a",
+        .model = "alpha-provider/model-alpha",
+    }));
+    const overlong: [continue_model_max_bytes + 1]u8 = @splat('x');
+    try std.testing.expect(!runtime.tryContinueMissingModelWait(.{
+        .expected_generation = gen1,
+        .provider = .gateway,
+        .credential_source = .fx_login,
+        .account_id = "acct-1",
+        .gateway_team = "team-a",
+        .model = &overlong,
+    }));
+    try std.testing.expect(!runtime.tryContinueMissingModelWait(.{
+        .expected_generation = gen1,
+        .provider = .codex,
+        .credential_source = .fx_login,
+        .account_id = "acct-1",
+        .gateway_team = "team-a",
+        .model = "beta-provider/model-beta",
+    }));
+    try std.testing.expect(!runtime.tryContinueMissingModelWait(.{
+        .expected_generation = gen1,
+        .provider = .gateway,
+        .credential_source = .ai_gateway_api_key,
+        .account_id = "acct-1",
+        .gateway_team = "team-a",
+        .model = "beta-provider/model-beta",
+    }));
+    try std.testing.expect(!runtime.tryContinueMissingModelWait(.{
+        .expected_generation = gen1,
+        .provider = .gateway,
+        .credential_source = .fx_login,
+        .account_id = "acct-2",
+        .gateway_team = "team-a",
+        .model = "beta-provider/model-beta",
+    }));
+    try std.testing.expect(!runtime.tryContinueMissingModelWait(.{
+        .expected_generation = gen1,
+        .provider = .gateway,
+        .credential_source = .fx_login,
+        .account_id = null,
+        .gateway_team = "team-a",
+        .model = "beta-provider/model-beta",
+    }));
+    try std.testing.expect(!runtime.tryContinueMissingModelWait(.{
+        .expected_generation = gen1,
+        .provider = .gateway,
+        .credential_source = .fx_login,
+        .account_id = "acct-1",
+        .gateway_team = "team-b",
+        .model = "beta-provider/model-beta",
+    }));
+    try std.testing.expect(!runtime.recovery_model_picked.load(.seq_cst));
+
+    // Valid different pick claims once; repeated pick and empty Enter cannot queue a second answer.
+    try std.testing.expect(!runtime.missingModelPickPending());
+    try std.testing.expect(runtime.tryContinueMissingModelWait(.{
+        .expected_generation = gen1,
+        .provider = .gateway,
+        .credential_source = .fx_login,
+        .account_id = "acct-1",
+        .gateway_team = "team-a",
+        .model = "beta-provider/model-beta",
+    }));
+    try std.testing.expect(runtime.recovery_model_picked.load(.seq_cst));
+    try std.testing.expect(runtime.recoveryAnswerUnread());
+    try std.testing.expect(runtime.missingModelPickPending());
+    try std.testing.expectEqual(@as(u64, 0), runtime.activeMissingModelWaitGeneration());
+    runtime.requestRecoveryContinue();
+    try std.testing.expect(!runtime.recoveryContinueRequested());
+    try std.testing.expect(!runtime.tryContinueMissingModelWait(.{
+        .expected_generation = gen1,
+        .provider = .gateway,
+        .credential_source = .fx_login,
+        .account_id = "acct-1",
+        .gateway_team = "team-a",
+        .model = "gamma-provider/model-gamma",
+    }));
+    // Clearing the consumed wait releases missingModelPickPending so later waits can use Enter.
+    runtime.clearMissingModelWait(gen1);
+    try std.testing.expect(!runtime.missingModelPickPending());
+
+    // Subagent waits do not use missing_model_wait: retry after a drained model pick still sets recoveryAnswerUnread.
+    var child_runtime = WorkerRuntime{};
+    child_runtime.requestRecoveryModelPick();
+    child_runtime.noteRecoveryStatusShown();
+    try std.testing.expect(!child_runtime.recoveryAnswerUnread());
+    try std.testing.expect(!child_runtime.missingModelPickPending());
+    child_runtime.requestRecoveryContinue();
+    try std.testing.expect(child_runtime.recoveryAnswerUnread());
+    try std.testing.expect(child_runtime.recoveryContinueRequested());
+
+    // Wrong generation drops stale selection; exact generation takes it once.
+    try std.testing.expect(runtime.takeContinueSelectionForGeneration(gen1 + 1) == null);
+    const gen2 = runtime.beginMissingModelWait(.{
+        .turn_id = 7,
+        .provider = .gateway,
+        .credential_source = .fx_login,
+        .model = "beta-provider/model-beta",
+        .account_id = "acct-1",
+        .gateway_team = "team-a",
+    });
+    try std.testing.expect(gen2 > gen1);
+    // Late answer captured against gen1 cannot claim gen2.
+    try std.testing.expect(!runtime.tryContinueMissingModelWait(.{
+        .expected_generation = gen1,
+        .provider = .gateway,
+        .credential_source = .fx_login,
+        .account_id = "acct-1",
+        .gateway_team = "team-a",
+        .model = "gamma-provider/model-gamma",
+    }));
+    try std.testing.expect(runtime.tryContinueMissingModelWait(.{
+        .expected_generation = gen2,
+        .provider = .gateway,
+        .credential_source = .fx_login,
+        .account_id = "acct-1",
+        .gateway_team = "team-a",
+        .model = "gamma-provider/model-gamma",
+    }));
+    const taken = runtime.takeContinueSelectionForGeneration(gen2) orelse return error.TestExpectedSelection;
+    try std.testing.expectEqualStrings("gamma-provider/model-gamma", taken.modelText());
+    try std.testing.expect(runtime.takeContinueSelectionForGeneration(gen2) == null);
+
+    // Missing team on fx_login and missing account_id on subscription fail closed.
+    const gen3 = runtime.beginMissingModelWait(.{
+        .turn_id = 7,
+        .provider = .gateway,
+        .credential_source = .fx_login,
+        .model = "alpha",
+        .account_id = "acct-1",
+        .gateway_team = null,
+    });
+    try std.testing.expect(!runtime.tryContinueMissingModelWait(.{
+        .expected_generation = gen3,
+        .provider = .gateway,
+        .credential_source = .fx_login,
+        .account_id = "acct-1",
+        .gateway_team = null,
+        .model = "beta",
+    }));
+    const gen4 = runtime.beginMissingModelWait(.{
+        .turn_id = 7,
+        .provider = .codex,
+        .credential_source = .chatgpt_subscription,
+        .model = "alpha",
+        .account_id = null,
+        .gateway_team = null,
+    });
+    try std.testing.expect(!runtime.tryContinueMissingModelWait(.{
+        .expected_generation = gen4,
+        .provider = .codex,
+        .credential_source = .chatgpt_subscription,
+        .account_id = null,
+        .gateway_team = null,
+        .model = "beta",
+    }));
+    try std.testing.expect(!runtime.recovery_model_picked.load(.seq_cst));
+}
+
 test "active prompt snapshot ownership discards every pre-transfer boundary" {
     const boundaries = [_][]const u8{
         "preflight_notice",
@@ -7794,16 +8212,18 @@ test "a command output event's copy frees what it copied when an allocation fail
     // From #5779's deep review: a failed text copy left the call id's copy.
     try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, struct {
         fn run(alloc: std.mem.Allocator) !void {
-            const event: WorkerEvent = .{ .command_output = .{
-                .lifecycle_id = .{ .turn_id = 4, .call_id = "call-1" },
-                .stream = .stderr,
-                .text = @constCast("line\n"),
-            } };
+            const event: WorkerEvent = .{ .command_output = CommandOutputChunk.init(
+                .{ .turn_id = 4, .step_id = 9, .call_id = "call-1" },
+                .stderr,
+                @constCast("line\n"),
+            ) };
             const copy = try dupeWorkerEvent(alloc, event);
             defer freeWorkerEvent(alloc, copy);
             const chunk = copy.command_output;
-            try std.testing.expectEqual(@as(u64, 4), chunk.lifecycle_id.?.turn_id);
-            try std.testing.expectEqualStrings("call-1", chunk.lifecycle_id.?.call_id);
+            const copied_id = chunk.lifecycleId().?;
+            try std.testing.expectEqual(@as(u64, 4), copied_id.turn_id);
+            try std.testing.expectEqual(@as(u64, 9), copied_id.step_id);
+            try std.testing.expectEqualStrings("call-1", copied_id.call_id);
             try std.testing.expectEqual(command_output_content.Stream.stderr, chunk.stream);
             try std.testing.expectEqualStrings("line\n", chunk.text);
         }
@@ -7892,6 +8312,7 @@ fn dupeDiffEntryPayload(alloc: std.mem.Allocator, payload: diff_mod.DiffEntryPay
             .content = content,
             .lifecycle_id = .{
                 .turn_id = source.lifecycle_id.turn_id,
+                .step_id = source.lifecycle_id.step_id,
                 .call_id = call_id,
             },
         };
@@ -7922,16 +8343,13 @@ fn dupeContextCompaction(alloc: std.mem.Allocator, value: ContextCompaction) !Co
 }
 
 fn dupeCommandOutputChunk(alloc: std.mem.Allocator, chunk: CommandOutputChunk) !CommandOutputChunk {
-    const lifecycle_id: ?types.ToolLifecycleId = if (chunk.lifecycle_id) |id| .{
+    const lifecycle_id: ?types.ToolLifecycleId = if (chunk.lifecycleId()) |id| .{
         .turn_id = id.turn_id,
+        .step_id = id.step_id,
         .call_id = try alloc.dupe(u8, id.call_id),
     } else null;
     errdefer if (lifecycle_id) |id| alloc.free(id.call_id);
-    return .{
-        .lifecycle_id = lifecycle_id,
-        .stream = chunk.stream,
-        .text = try alloc.dupe(u8, chunk.text),
-    };
+    return CommandOutputChunk.init(lifecycle_id, chunk.stream, try alloc.dupe(u8, chunk.text));
 }
 
 pub fn dupeWorkerEvent(alloc: std.mem.Allocator, event: WorkerEvent) !WorkerEvent {
@@ -7968,6 +8386,7 @@ pub fn dupeWorkerEvent(alloc: std.mem.Allocator, event: WorkerEvent) !WorkerEven
         .command_output => |chunk| .{ .command_output = try dupeCommandOutputChunk(alloc, chunk) },
         .command_output_complete => |lifecycle_id| .{ .command_output_complete = if (lifecycle_id) |id| .{
             .turn_id = id.turn_id,
+            .step_id = id.step_id,
             .call_id = try alloc.dupe(u8, id.call_id),
         } else null },
         .tool_lifecycle => |lifecycle| .{
@@ -7981,6 +8400,7 @@ pub fn dupeWorkerEvent(alloc: std.mem.Allocator, event: WorkerEvent) !WorkerEven
         .session_grant => |grant| .{ .session_grant = try types.dupePermissionGrant(alloc, grant) },
         .error_text => |notice| .{ .error_text = try boxOrFree(alloc, try types.dupeSemanticNotice(alloc, notice.*), types.freeSemanticNotice) },
         .restore_failed_prompt => |text| .{ .restore_failed_prompt = try alloc.dupe(u8, text) },
+        .restore_cancelled_model_rejection_prompt => |text| .{ .restore_cancelled_model_rejection_prompt = try alloc.dupe(u8, text) },
     };
 }
 
@@ -8005,7 +8425,7 @@ pub fn freeWorkerEvent(alloc: std.mem.Allocator, event: WorkerEvent) void {
         .api_status_text => |text| alloc.free(text),
         .credential_refreshed => |credential| freeBox(alloc, credential, freeCredential),
         .command_output => |chunk| {
-            if (chunk.lifecycle_id) |id| alloc.free(@constCast(id.call_id));
+            if (chunk.lifecycleId()) |id| alloc.free(@constCast(id.call_id));
             alloc.free(chunk.text);
         },
         .command_output_complete => |lifecycle_id| {
@@ -8020,6 +8440,7 @@ pub fn freeWorkerEvent(alloc: std.mem.Allocator, event: WorkerEvent) void {
         },
         .error_text => |notice| freeBox(alloc, notice, types.freeSemanticNotice),
         .restore_failed_prompt => |text| alloc.free(text),
+        .restore_cancelled_model_rejection_prompt => |text| alloc.free(text),
         else => {},
     }
 }
@@ -8039,7 +8460,7 @@ pub fn dupeToolLifecycleEvent(
             const cancelled_summary = if (started.cancelled_summary) |value| try alloc.dupe(u8, value) else null;
             errdefer if (cancelled_summary) |value| alloc.free(value);
             break :blk .{ .provisional = .{
-                .id = .{ .turn_id = started.id.turn_id, .call_id = call_id },
+                .id = .{ .turn_id = started.id.turn_id, .step_id = started.id.step_id, .call_id = call_id },
                 .presentation_group_id = started.presentation_group_id,
                 .tool_name = tool_name,
                 .activity_kind = started.activity_kind,
@@ -8078,7 +8499,7 @@ pub fn dupeToolLifecycleEvent(
             const hint = try alloc.dupe(u8, started.mcp_server_hint);
             errdefer alloc.free(hint);
             break :blk .{ .authoritative_started = .{
-                .id = .{ .turn_id = started.id.turn_id, .call_id = call_id },
+                .id = .{ .turn_id = started.id.turn_id, .step_id = started.id.step_id, .call_id = call_id },
                 .presentation_group_id = started.presentation_group_id,
                 .reconciles_provisional_call_id = alias,
                 .tool_name = tool_name,
@@ -8100,7 +8521,7 @@ pub fn dupeToolLifecycleEvent(
             errdefer alloc.free(call_id);
             const text = try alloc.dupe(u8, progress.text);
             break :blk .{ .progress = .{
-                .id = .{ .turn_id = progress.id.turn_id, .call_id = call_id },
+                .id = .{ .turn_id = progress.id.turn_id, .step_id = progress.id.step_id, .call_id = call_id },
                 .text = text,
             } };
         },
@@ -8109,7 +8530,7 @@ pub fn dupeToolLifecycleEvent(
             errdefer alloc.free(call_id);
             const text = try alloc.dupe(u8, status.text);
             break :blk .{ .command_status = .{
-                .id = .{ .turn_id = status.id.turn_id, .call_id = call_id },
+                .id = .{ .turn_id = status.id.turn_id, .step_id = status.id.step_id, .call_id = call_id },
                 .text = text,
             } };
         },
@@ -8133,7 +8554,7 @@ pub fn dupeToolLifecycleEvent(
             const resolved_path = if (terminal.resolved_path) |path| try alloc.dupe(u8, path) else null;
             errdefer if (resolved_path) |path| alloc.free(path);
             break :blk .{ .terminal = .{
-                .id = .{ .turn_id = terminal.id.turn_id, .call_id = call_id },
+                .id = .{ .turn_id = terminal.id.turn_id, .step_id = terminal.id.step_id, .call_id = call_id },
                 .outcome = .{
                     .kind = terminal.outcome.kind,
                     .summary = summary,
@@ -9406,6 +9827,50 @@ test "sequential tool lifecycle does not inspect compatible allocator context id
     } } });
 
     try std.testing.expect(runtime.active_tool_calls.contains("call_second"));
+}
+
+test "activeToolLifecycleId tracks step_id across repeated call ids and ignores stale step terminals" {
+    const alloc = std.testing.allocator;
+    var runtime = WorkerRuntime{};
+    defer runtime.deinit(alloc);
+    runtime.worker_processing = true;
+    runtime.active_turn_id = 41;
+
+    try runtime.pushEvent(alloc, .{ .tool_lifecycle = &.{ .authoritative_started = .{
+        .id = .{ .turn_id = 41, .step_id = 10, .call_id = "same" },
+        .reconciles_provisional_call_id = null,
+        .tool_name = "web_search",
+        .activity_kind = .read,
+    } } });
+    const step1 = runtime.activeToolLifecycleId("same").?;
+    try std.testing.expectEqual(@as(u64, 41), step1.turn_id);
+    try std.testing.expectEqual(@as(u64, 10), step1.step_id);
+    try std.testing.expectEqualStrings("same", step1.call_id);
+
+    try runtime.pushEvent(alloc, .{ .tool_lifecycle = &.{ .terminal = .{
+        .id = .{ .turn_id = 41, .step_id = 10, .call_id = "same" },
+        .outcome = .{ .kind = .completed, .summary = "done" },
+    } } });
+    try std.testing.expect(runtime.activeToolLifecycleId("same") == null);
+
+    try runtime.pushEvent(alloc, .{ .tool_lifecycle = &.{ .authoritative_started = .{
+        .id = .{ .turn_id = 41, .step_id = 11, .call_id = "same" },
+        .reconciles_provisional_call_id = "fx_stream_1",
+        .tool_name = "web_search",
+        .activity_kind = .read,
+    } } });
+    try runtime.pushEvent(alloc, .{ .tool_lifecycle = &.{ .terminal = .{
+        .id = .{ .turn_id = 41, .step_id = 10, .call_id = "same" },
+        .outcome = .{ .kind = .completed, .summary = "stale" },
+    } } });
+    const step2 = runtime.activeToolLifecycleId("same").?;
+    try std.testing.expectEqual(@as(u64, 11), step2.step_id);
+
+    try runtime.pushEvent(alloc, .{ .tool_lifecycle = &.{ .terminal = .{
+        .id = .{ .turn_id = 41, .step_id = 11, .call_id = "same" },
+        .outcome = .{ .kind = .completed, .summary = "done 2" },
+    } } });
+    try std.testing.expect(runtime.activeToolLifecycleId("same") == null);
 }
 
 test "tool lifecycle decides whether interactive steering interrupts immediately" {

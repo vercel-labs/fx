@@ -800,6 +800,15 @@ pub const FakeAgentRuntimeDeps = struct {
     /// view's picker does (`session_commands.zig` continueWaitingRequest).
     pick_on_need_user: ?*std.atomic.Value(bool) = null,
     pick_on_need_user_text: ?[]const u8 = null,
+    /// Sequence of replacement models picked for root missing-model waits.
+    missing_model_picks: []const []const u8 = &.{},
+    missing_model_pick_index: usize = 0,
+    missing_model_wait_gen: u64 = 0,
+    missing_model_wait_active_gen: u64 = 0,
+    missing_model_wait_sets: usize = 0,
+    missing_model_selected: ?[]const u8 = null,
+    missing_model_selected_gen: u64 = 0,
+    missing_model_force_stale_gen: bool = false,
     /// Presses Esc (sets the flag) when a request waits for the user.
     cancel_on_need_user: ?*std.atomic.Value(bool) = null,
     /// With `cancel_on_need_user`: only a wait whose status names this many
@@ -1243,6 +1252,7 @@ pub const FakeAgentRuntimeDeps = struct {
                 .clear = clearRecoveryCheckpoint,
             } else null,
             .restore_failed_prompt = if (self.capture_restored_prompts or self.record_restored_prompt) restoreFailedPrompt else null,
+            .restore_cancelled_model_rejection_prompt = if (self.capture_restored_prompts or self.record_restored_prompt) restoreCancelledModelRejectionPrompt else null,
             .confirm_session_writer = confirmSessionWriter,
             .propagate_grant = @This().propagateGrant,
             .push_event = pushEvent,
@@ -1261,6 +1271,9 @@ pub const FakeAgentRuntimeDeps = struct {
             .refresh_gateway_credential = refreshGatewayCredential,
             .ask_out_of_credits = askOutOfCredits,
             .continue_selection = if (self.continue_model != null) continueSelection else null,
+            .set_missing_model_wait = setMissingModelWait,
+            .clear_missing_model_wait = clearMissingModelWait,
+            .take_missing_model_selection = takeMissingModelSelection,
             .ask_daily_limit = askDailyLimit,
             .save_recovery_record = if (self.enable_recovery_record) saveRecoveryRecord else null,
             .append_turn_piece = if (self.enable_session_log) appendSessionLogPiece else null,
@@ -1323,6 +1336,15 @@ pub const FakeAgentRuntimeDeps = struct {
     fn restoreFailedPrompt(raw: *anyopaque, prompt: []const u8) !void {
         const self: *FakeAgentRuntimeDeps = @ptrCast(@alignCast(raw));
         if (self.record_restored_prompt) try self.record("restore_failed_prompt:{s}", .{prompt});
+        if (!self.capture_restored_prompts) return;
+        const owned = try self.alloc.dupe(u8, prompt);
+        errdefer self.alloc.free(owned);
+        try self.restored_prompts.append(self.alloc, owned);
+    }
+
+    fn restoreCancelledModelRejectionPrompt(raw: *anyopaque, prompt: []const u8) !void {
+        const self: *FakeAgentRuntimeDeps = @ptrCast(@alignCast(raw));
+        if (self.record_restored_prompt) try self.record("restore_cancelled_model_rejection_prompt:{s}", .{prompt});
         if (!self.capture_restored_prompts) return;
         const owned = try self.alloc.dupe(u8, prompt);
         errdefer self.alloc.free(owned);
@@ -1658,6 +1680,31 @@ pub const FakeAgentRuntimeDeps = struct {
         const self: *FakeAgentRuntimeDeps = @ptrCast(@alignCast(raw));
         const model = self.continue_model orelse return null;
         self.continue_model = null;
+        return .{ .provider = .gateway, .model = try alloc.dupe(u8, model) };
+    }
+
+    fn setMissingModelWait(raw: *anyopaque, _: runtime_deps.MissingModelWaitInput) u64 {
+        const self: *FakeAgentRuntimeDeps = @ptrCast(@alignCast(raw));
+        self.missing_model_wait_gen += 1;
+        self.missing_model_wait_active_gen = self.missing_model_wait_gen;
+        self.missing_model_wait_sets += 1;
+        return self.missing_model_wait_gen;
+    }
+
+    fn clearMissingModelWait(raw: *anyopaque, generation: u64) void {
+        const self: *FakeAgentRuntimeDeps = @ptrCast(@alignCast(raw));
+        if (generation == 0 or self.missing_model_wait_active_gen == generation) {
+            self.missing_model_wait_active_gen = 0;
+        }
+    }
+
+    fn takeMissingModelSelection(raw: *anyopaque, alloc: Allocator, expected_generation: u64) !?runtime_deps.CurrentSelection {
+        const self: *FakeAgentRuntimeDeps = @ptrCast(@alignCast(raw));
+        const model = self.missing_model_selected orelse return null;
+        const gen = self.missing_model_selected_gen;
+        self.missing_model_selected = null;
+        self.missing_model_selected_gen = 0;
+        if (gen != expected_generation) return null;
         return .{ .provider = .gateway, .model = try alloc.dupe(u8, model) };
     }
 
@@ -2602,7 +2649,17 @@ pub const FakeAgentRuntimeDeps = struct {
                 }
             }.holds;
             if (self.continue_on_need_user) |flag| if (says(status, self.continue_on_need_user_text)) flag.store(true, .seq_cst);
-            if (self.pick_on_need_user) |flag| if (says(status, self.pick_on_need_user_text)) flag.store(true, .seq_cst);
+            if (self.pick_on_need_user) |flag| if (says(status, self.pick_on_need_user_text)) {
+                if (self.missing_model_wait_active_gen != 0 and self.missing_model_pick_index < self.missing_model_picks.len) {
+                    self.missing_model_selected = self.missing_model_picks[self.missing_model_pick_index];
+                    self.missing_model_selected_gen = if (self.missing_model_force_stale_gen)
+                        self.missing_model_wait_active_gen + 99
+                    else
+                        self.missing_model_wait_active_gen;
+                    self.missing_model_pick_index += 1;
+                }
+                flag.store(true, .seq_cst);
+            };
             if (self.cancel_on_need_user) |flag| {
                 const attempt_matches = self.cancel_on_need_user_attempt == null or self.cancel_on_need_user_attempt.? == status.attempt;
                 const text_matches = if (self.cancel_on_need_user_text) |text| std.mem.find(u8, status.text.slice(), text) != null else true;

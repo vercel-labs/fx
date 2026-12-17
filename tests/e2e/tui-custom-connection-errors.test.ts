@@ -1,7 +1,8 @@
 import { describe, expect, test } from "bun:test";
 import { completion, createConfiguredProviderFixture as fixture, neverAnswers } from "./fixtures/chat-completions";
 import { FX_BIN, runFx } from "../evals/eval-helpers";
-import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { chatCompletionsCall, chatCompletionsFinishToolCalls } from "./fixtures/tool-stream-parity";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { FAKE_GATEWAY_MODEL, TmuxSession, startFakeGateway, tmuxAvailable, shellQuote } from "./tmux-helpers";
@@ -233,6 +234,49 @@ describe("TUI custom connection errors", () => {
     }
   }, 50000);
 });
+
+test.skipIf(!tmuxAvailable())("Chat Completions keeps out-of-order duplicate IDs on separate tool rows", async () => {
+  let requests = 0;
+  const f = fixture(({ model }) => {
+    if (++requests > 1) return completion(model, "Both reads finished");
+    return new Response(
+      chatCompletionsCall(model, 1, { id: "c1", name: "read_file", args: { path: "b.txt" } }, false) +
+      chatCompletionsCall(model, 0, { id: "c1", name: "read_file", args: { path: "a.txt" } }, false) +
+      chatCompletionsFinishToolCalls(model),
+      { headers: { "content-type": "text/event-stream" } },
+    );
+  });
+  let tui: TmuxSession | null = null;
+  const trace = join(f.home, "trace.log");
+  try {
+    writeFileSync(join(f.workspace, "a.txt"), "alpha-marker");
+    writeFileSync(join(f.workspace, "b.txt"), "bravo-marker");
+    tui = await TmuxSession.create({
+      cwd: f.workspace,
+      env: { ...f.env, FX_TRACE_LOG: trace, FX_TRACE_SCOPES: "ui_activity,core" },
+    });
+    await tui.waitForComposer(15000);
+    await tui.sendText("Read a.txt and b.txt");
+    await tui.waitForReplyAndTurnEnd("Both reads finished", 20000);
+    const chats = f.requests.filter(request => request.path === "/v1/chat/completions");
+    expect(chats).toHaveLength(2);
+    const results = chats[1].body.messages.filter((message: any) => message.role === "tool");
+    expect(results).toHaveLength(2);
+    expect(results[0].tool_call_id).toBe("fx_call_1");
+    expect(results[0].content).toContain("alpha-marker");
+    expect(results[1].tool_call_id).toBe("c1");
+    expect(results[1].content).toContain("bravo-marker");
+    await tui.sendText("/exit");
+    expect(await tui.waitForSessionEnd(15000)).toBe(true);
+    expect(tui.recordedExitStatus()).toBe(0);
+    const log = readFileSync(trace, "utf8");
+    expect(log).toContain("lifecycle_reduced");
+    expect(log).not.toContain("LifecycleReconciliationCollision");
+  } finally {
+    await tui?.kill();
+    f.close();
+  }
+}, 60000);
 
 // A custom connection's reply can name another model. The TUI shows the
 // notice once per session, under its own topic. The notice is a reply's

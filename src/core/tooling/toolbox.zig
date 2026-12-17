@@ -56,7 +56,7 @@ pub const replaced = [_][]const u8{ "capability_search", "mcp_select_tool", "ski
 
 /// Built-in tools fx lists in the menu and runs through toolbox instead of
 /// sending them, unless settings say otherwise.
-pub const default_behind = [_][]const u8{ "install_skill", "monitor" };
+pub const default_behind = if (@import("../config/experiment_build.zig").included) [_][]const u8{ "install_skill", "monitor" } else [_][]const u8{"install_skill"};
 
 /// What a search that names no server looks through, as its row says it.
 pub const all_searched = "skills and tools";
@@ -186,7 +186,7 @@ pub fn lookupOf(
 /// The name of the skill `target` opens, a name or a location, or null when
 /// it names no skill. A location fx can't resolve keeps its own text, so a
 /// rule for every skill still holds.
-fn skillNamed(arena: Allocator, locations: ?*const skill_contract.Locations, target: []const u8) Allocator.Error!?[]const u8 {
+pub fn skillNamed(arena: Allocator, locations: ?*const skill_contract.Locations, target: []const u8) Allocator.Error!?[]const u8 {
     const catalog = if (locations) |value| value.* else skill_contract.Locations{};
     const is_location = std.mem.startsWith(u8, target, "skill:") or std.Io.Dir.path.isAbsolute(target);
     if (!is_location) {

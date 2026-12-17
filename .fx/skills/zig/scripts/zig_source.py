@@ -144,7 +144,8 @@ def zig_files(paths, errors, warnings):
     anything that is not a regular file, such as a FIFO, are skipped and named
     in `warnings`, so a run neither leaves the tree nor blocks on a read. A
     given path that is missing, a symbolic link to a file, or neither a file
-    nor a directory is named in `errors`.
+    nor a directory is named in `errors`. A folder that can be listed but not
+    searched is named in `errors`, and nothing inside it is read.
     """
     for p in paths:
         try:
@@ -170,12 +171,24 @@ def _walk(top, errors, warnings):
         errors.append(f"{display(e.filename or top)}: {e.strerror or e}")
 
     for root, dirs, files in os.walk(top, onerror=failed):
+        try:
+            os.lstat(os.path.join(root, "."))
+        except OSError as e:
+            errors.append(f"{display(root)}: {e.strerror or e}")
+            dirs[:] = []
+            continue
         kept = []
         for d in sorted(dirs):
             if d in SKIP_DIRS:
                 continue
-            if os.path.islink(os.path.join(root, d)):
-                warnings.append(f"{display(os.path.join(root, d))}: skipped a symbolic link")
+            path = os.path.join(root, d)
+            try:
+                mode = os.lstat(path).st_mode
+            except OSError as e:
+                errors.append(f"{display(path)}: {e.strerror or e}")
+                continue
+            if stat.S_ISLNK(mode):
+                warnings.append(f"{display(path)}: skipped a symbolic link")
                 continue
             kept.append(d)
         dirs[:] = kept
