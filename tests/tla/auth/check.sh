@@ -157,7 +157,8 @@
 #
 # With --ci <set> it checks the LoginPerTeam configs CI checks: "pr" is the
 # login store's configs (design-b-legacy, design-b-limit, and the current-*
-# configs but current-hold) and its planted bugs, on each pull request;
+# configs but current-hold), the key per chat's (design-b-chat and the two
+# compared designs), and the planted bugs of both, on each pull request;
 # "main-1", "main-2", and "main-3" together are every LoginPerTeam config, on
 # each push to main. The other auth configs stay local.
 #
@@ -178,16 +179,20 @@ $LPT-mutant-b-legacy-fallback-any-key $LPT-mutant-b-resume-moves-process
 $LPT-mutant-b-renewal-moves-other-chat $LPT-mutant-b-pick-moves-window
 $LPT-mutant-b-ended-reaches-other-key $LPT-mutant-b-chat-renew-no-reread"
 LPT_COMPARED="$LPT-design-b-window $LPT-design-b-chat-renew-chat"
-# The planted bugs of the login store itself, which one login key per fx
-# process already has to catch. The others need a key per chat or a resume.
+# The planted bugs of the login store itself, and those of the key per chat.
+# The resume's (mutant-b-resume-moves-process) waits for the resume binding.
 LPT_STORE_MUTANTS="$LPT-mutant-a-replace-store $LPT-mutant-a-key-lock $LPT-mutant-a-keyed-in-old-item
 $LPT-mutant-b-stale-index $LPT-mutant-b-sign-in-writes-other-account $LPT-mutant-b-copy-legacy
 $LPT-mutant-b-legacy-fallback-any-key $LPT-mutant-b-unreadable-ended
 $LPT-mutant-b-team-pick-copies-token $LPT-mutant-b-switch-all-every-chat"
+LPT_CHAT_MUTANTS="$LPT-mutant-b-watch-one-key $LPT-mutant-b-watch-one-key-live
+$LPT-mutant-b-renewal-moves-other-chat $LPT-mutant-b-pick-moves-window
+$LPT-mutant-b-ended-reaches-other-key $LPT-mutant-b-chat-renew-no-reread"
 if [ "${1:-}" = "--ci" ]; then
     case "${2:-}" in
     pr) configs="$LPT-design-b-legacy $LPT-design-b-limit $LPT-current-stuck $LPT-current-lost
-$LPT-current-move $LPT-current-lines $LPT_STORE_MUTANTS" ;;
+$LPT-current-move $LPT-current-lines $LPT_STORE_MUTANTS
+$LPT-design-b-chat $LPT_COMPARED $LPT_CHAT_MUTANTS" ;;
     main-1) configs="$LPT-design-b-legacy $LPT-current-stuck $LPT-current-lost $LPT-current-move
 $LPT-current-lines $LPT-current-hold $LPT-simulate-ideal $LPT-simulate-nonideal" ;;
     main-2) configs="$LPT-design-a-legacy $LPT-design-b-limit" ;;

@@ -428,6 +428,25 @@ pub fn Bindings(comptime App: type) type {
             return app_agents_runtime.appOf(App, agent);
         }
 
+        /// The fx login key of `agent`'s chat (`App.loginChatOf`), for a read
+        /// on its worker; it names none while the chat has no key yet.
+        fn chatLoginKeyOf(app: *App, agent: *AppAgent) oauth_session.ChatKey {
+            if (comptime !@hasDecl(App, "loginChatOf")) return .{};
+            const chat = app.loginChatOf(agent);
+            const key = chat.login_key.get() orelse return .{};
+            return oauth_session.ChatKey.of(key.slice()) catch .{};
+        }
+
+        fn enterChatLogin(app: *App, agent: *AppAgent) ?*AppAgent {
+            if (comptime !@hasDecl(App, "enterChatLogin")) return null;
+            return app.enterChatLogin(agent);
+        }
+
+        fn leaveChatLogin(app: *App, previous: ?*AppAgent) void {
+            if (comptime !@hasDecl(App, "leaveChatLogin")) return;
+            app.leaveChatLogin(previous);
+        }
+
         pub fn finishPromptPresentation(app: *App, presentation: assistant_pacer.DeferredPresentation) assistant_pacer.FinishResult {
             if (presentation.save_failure) |failure| {
                 app_session_runtime.Runtime(App).writeFinishedSaveFailureNotice(app, failure) catch |err| {
@@ -662,6 +681,13 @@ pub fn Bindings(comptime App: type) type {
                 debug_trace.logf("auth", "credential refresh skipped source={t} reason=verified_recently", .{source});
                 return null;
             }
+            // This worker renews its own chat's login only: its key, named on
+            // this thread for the read, decides which login it reads, and no
+            // other chat's renewal changes it (`LoginPerTeam.tla`
+            // `NoSilentMove`).
+            const chat_key = chatLoginKeyOf(app, agent);
+            const outer_key = oauth_session.useChatKey(chat_key);
+            defer _ = oauth_session.useChatKey(outer_key);
             var refreshed = (try auth_runtime.refreshCredentialForAccount(
                 app.auth.oauthTransport(),
                 std.heap.c_allocator,
@@ -670,9 +696,10 @@ pub fn Bindings(comptime App: type) type {
                 expected_account_id,
                 rejected_token,
             )) orelse {
-                // This process's key holds no login, or still the one the
-                // provider refused; another key's login, such as one saved
-                // before its team is chosen, stays that key's.
+                // The chat's own key, or the process key while the chat names
+                // none, holds no login, or still the one the provider refused;
+                // another key's login, such as one saved before its team is
+                // chosen, stays that key's.
                 if (mode == .stored) {
                     const key = try oauth_session.processKey(alloc);
                     defer if (key) |bytes| alloc.free(bytes);
@@ -690,12 +717,14 @@ pub fn Bindings(comptime App: type) type {
                     return null;
                 }
             }
-            // A worker renews the fx login of this process's own key, which
-            // no selection decides (`LoginPerTeam.tla` `NoSilentMove`). Any
-            // other refreshed login must be the request's own source and
-            // account. The app's selection, read under its lock, also decides
-            // when it is on the same provider; a hidden agent's own provider
-            // can differ from the fork on screen's (R4.8).
+            // A chat's worker renews its own key's fx login, which no other
+            // chat's selection decides (`LoginPerTeam.tla` `NoSilentMove`):
+            // `processKey` gives the chat key named above, or the process key
+            // while the chat names none. Any other refreshed login must be the
+            // request's own source and account. The app's selection, read
+            // under its lock, also decides when it is on the same provider; a
+            // hidden agent's own provider can differ from the fork on screen's
+            // (R4.8).
             const own_key = if (refreshed.source == .fx_login) try oauth_session.processKey(alloc) else null;
             defer if (own_key) |key| alloc.free(key);
             const decision: auth_transition.WorkerRefresh = if (own_key) |key|
@@ -2127,6 +2156,9 @@ pub fn Bindings(comptime App: type) type {
             const app = appOf(agent);
             var owned = try credential.clone(app.alloc);
             defer owned.deinit(app.alloc);
+            // The renewal goes to the slot of its own chat's key.
+            const focus = enterChatLogin(app, agent);
+            defer leaveChatLogin(app, focus);
             switch (app.auth.adoptWorkerRefresh(app.alloc, &owned)) {
                 .adopted => return .taken,
                 // The selection moved to another provider after the worker

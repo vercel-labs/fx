@@ -639,11 +639,52 @@ fn credentialKeychain() CredentialKeychain {
     return native_credential_keychain;
 }
 
-/// The login key of this fx process. It binds to the index's last key on the
-/// first read, and moves only by the person's choice in this process: a
-/// sign-in or team pick here. Another process's sign-in never moves it
-/// (`LoginPerTeam.tla` `NoSilentMove`). It holds for one profile: a read
-/// under another HOME, as each test has, starts unbound.
+/// The login key of the chat a thread reads and changes logins for. Each
+/// chat of an fx window has its own key, and the window names the chat's key
+/// here before it reads, renews, picks, or signs out a chat's login on that
+/// thread (`useChatKey`); a task the window starts for a chat takes the key
+/// with it (`currentChatKey`). While no chat is named, as in `fx ask`, the
+/// process key below serves. A key another chat or process uses never moves
+/// this chat's (`LoginPerTeam.tla` `NoSilentMove`).
+pub const ChatKey = struct {
+    key: login_store.KeyBuffer = .{},
+    named: bool = false,
+
+    /// The chat key `key`, or one that names no chat when `key` is null.
+    pub fn of(key: ?[]const u8) error{InvalidLoginKey}!ChatKey {
+        const value = key orelse return .{};
+        var chat: ChatKey = .{ .named = true };
+        try chat.key.set(value);
+        return chat;
+    }
+
+    pub fn slice(self: *const ChatKey) ?[]const u8 {
+        return if (self.named) self.key.slice() else null;
+    }
+};
+
+threadlocal var chat_key: ChatKey = .{};
+
+/// Names `next` as the chat this thread works for, and returns the chat it
+/// named before, which the caller names again when it is done.
+pub fn useChatKey(next: ChatKey) ChatKey {
+    const previous = chat_key;
+    chat_key = next;
+    return previous;
+}
+
+/// The chat this thread works for, for a task that goes on for it on
+/// another thread.
+pub fn currentChatKey() ChatKey {
+    return chat_key;
+}
+
+/// The login key of an fx process that names no chat, such as `fx ask`. It
+/// binds to the index's last key on the first read, and moves only by the
+/// person's choice in this process: a sign-in or team pick here. Another
+/// process's sign-in never moves it (`LoginPerTeam.tla` `NoSilentMove`). It
+/// holds for one profile: a read under another HOME, as each test has,
+/// starts unbound.
 const ProcessKey = struct {
     mutex: std.Io.Mutex = .init,
     key: login_store.KeyBuffer = .{},
@@ -654,6 +695,10 @@ const ProcessKey = struct {
 var process_key: ProcessKey = .{};
 
 fn boundKey(out: *login_store.KeyBuffer) bool {
+    if (chat_key.named) {
+        out.* = chat_key.key;
+        return true;
+    }
     const home = io_mod.homeDir() orelse return false;
     const io = io_mod.getIo();
     process_key.mutex.lockUncancelable(io);
@@ -664,8 +709,14 @@ fn boundKey(out: *login_store.KeyBuffer) bool {
     return true;
 }
 
-/// Makes `key` this process's login key.
+/// Makes `key` the login key of the chat this thread works for, or of the
+/// process when it names no chat.
 pub fn bindKey(key: []const u8) !void {
+    if (chat_key.named) {
+        try chat_key.key.set(key);
+        debug_trace.logf("auth", "chat login key bound key_bytes={d} account={}", .{ key.len, login_store.hasAccount(key) });
+        return;
+    }
     const home = io_mod.homeDir() orelse return error.HomeNotSet;
     if (home.len > process_key.home.len) return error.NameTooLong;
     var buffer: login_store.KeyBuffer = .{};
@@ -712,8 +763,8 @@ fn loadOldRecordForProcess(alloc: Allocator) !?Session {
     return null;
 }
 
-/// This process's login key; null before the first read. The caller owns
-/// the result.
+/// The login key of the chat this thread works for, or of the process when
+/// it names none; null before the first read. The caller owns the result.
 pub fn processKey(alloc: Allocator) !?[]u8 {
     var key: login_store.KeyBuffer = .{};
     if (!boundKey(&key)) return null;
@@ -1216,6 +1267,14 @@ fn sessionKey(session: Session) !login_store.KeyBuffer {
     var key: login_store.KeyBuffer = .{};
     try login_store.keyFor(&key, session.account_id, session.team_id, session.team_slug);
     return key;
+}
+
+/// The key a login of `session` is filed under, which the caller owns; null
+/// on a host with no login store, where one login serves every chat.
+pub fn loginKeyAlloc(alloc: Allocator, session: Session) !?[]u8 {
+    if (comptime host_target.is_wasm) return null;
+    const key = try sessionKey(session);
+    return try alloc.dupe(u8, key.slice());
 }
 
 /// The credential a new login of `session`'s account uses: the account's
@@ -4227,6 +4286,55 @@ test "a team pick drops the sign-in's no-team entry of its account, and a sign-o
     defer index.deinit(alloc);
     try std.testing.expectEqual(@as(usize, 1), index.keys.items.len);
     try std.testing.expectEqualStrings("acct_y.team_a", index.keys.items[0]);
+}
+
+test "a chat key names the login a thread reads, and a choice under it never moves the process key" {
+    const alloc = std.testing.allocator;
+    var home = try StoreTestHome.init(alloc);
+    defer home.deinit(alloc);
+    home.install();
+    var team_a = try testLogin(alloc, "token-a", "team_a", null, null);
+    defer team_a.deinit(alloc);
+    var team_b = try testLogin(alloc, "token-b", "team_b", null, null);
+    defer team_b.deinit(alloc);
+    try signInAsAnotherFx(alloc, team_a);
+    try signInAsAnotherFx(alloc, team_b);
+    try bindKey("team_a");
+    try expectLoadedToken(alloc, "token-a");
+    {
+        const outer = useChatKey(try ChatKey.of("team_b"));
+        defer _ = useChatKey(outer);
+        try expectLoadedToken(alloc, "token-b");
+        // A pick in this chat binds the chat's key only.
+        try bindKey("team_b");
+        const chat = (try processKey(alloc)).?;
+        defer alloc.free(chat);
+        try std.testing.expectEqualStrings("team_b", chat);
+    }
+    const process = (try processKey(alloc)).?;
+    defer alloc.free(process);
+    try std.testing.expectEqualStrings("team_a", process);
+    try expectLoadedToken(alloc, "token-a");
+}
+
+test "a team pick changes the login its team list came from, whatever key the chat names" {
+    const alloc = std.testing.allocator;
+    var home = try StoreTestHome.init(alloc);
+    defer home.deinit(alloc);
+    home.install();
+    var team_a = try testLogin(alloc, "token-a", "team_a", null, null);
+    defer team_a.deinit(alloc);
+    var signed_in = try testLogin(alloc, "token-new", null, null, null);
+    defer signed_in.deinit(alloc);
+    try signInAsAnotherFx(alloc, team_a);
+    try signInAsAnotherFx(alloc, signed_in);
+    const outer = useChatKey(try ChatKey.of("team_a"));
+    defer _ = useChatKey(outer);
+    var mutation = (try beginSessionMutation(alloc, signed_in)).?;
+    defer mutation.deinit();
+    var loaded = (try mutation.load(alloc)).?;
+    defer loaded.deinit(alloc);
+    try std.testing.expectEqualStrings("token-new", loaded.access_token);
 }
 
 test "logins of two accounts on one team are kept side by side" {

@@ -1049,11 +1049,140 @@ tmuxTest(
 );
 
 // Each chat of one fx window holds its own login key and sends with its own
-// team's login: a resume, a team pick, a renewal and a subagent each stay on
-// the chat's own key (`LoginPerTeam.tla` `NoHeldChat`, `EndedOnlyOwnKey`).
+// team's login: a team pick and a new sign-in each stay on the chat's own key
+// (`LoginPerTeam.tla` `NoSilentMove`, `SignInReachesAll`).
 
-/** A session saved on team A by a real chat (`Q-c1-1`); then team B's login
- * is saved and chosen last. Returns the session id. */
+// The agent list of a process with several fx instances (Ctrl+X): its rows,
+// top to bottom, and which one is selected, which the list draws bold.
+const AGENT_LIST_HINT = "enter switch";
+
+function instanceRows(paneEscapes: string): Array<{ name: string; selected: boolean }> {
+  const rows: Array<{ name: string; selected: boolean }> = [];
+  for (const line of paneEscapes.split("\n")) {
+    const row = /^ {2}(fx \d+) {2,}\S/.exec(line.replace(/\x1b\[[0-9;]*m/g, ""));
+    if (row) rows.push({ name: row[1]!, selected: line.includes("\x1b[1m") });
+  }
+  return rows;
+}
+
+/** Shows instance `number` of the process in `chat`, as a person does with
+ * Ctrl+X and the agent list. */
+async function showInstance(chat: TmuxSession, number: number, of: number): Promise<void> {
+  await chat.sendKeys("C-x");
+  await chat.waitForText(AGENT_LIST_HINT, TIMEOUT);
+  const pane = await chat.capturePaneEscapes();
+  const rows = instanceRows(pane);
+  const from = rows.findIndex((row) => row.selected);
+  const to = rows.findIndex((row) => row.name === `fx ${number}`);
+  if (from < 0 || to < 0) throw new Error(`no fx ${number} row in the agent list:\n${pane}`);
+  for (let step = 0; step < Math.abs(to - from); step += 1) await chat.sendKeys(to > from ? "Down" : "Up");
+  await chat.sendKeys("Enter");
+  await chat.waitForPane((value) => !value.includes(AGENT_LIST_HINT) && value.includes(`fx ${number}/${of}`), TIMEOUT);
+  await chat.waitForComposer(TIMEOUT);
+}
+
+tmuxTest(
+  "a team pick in one chat of a window leaves the window's other chat on its team",
+  async () => {
+    const world = startWorld([TEAM_A, TEAM_B]);
+    await withReport(world, async () => {
+      seedKeyedLogin(world, world.issuer.seed("a1"), TEAM_A);
+      world.acceptedLogins.add("a1");
+      const host = await startChat(world, "host", [], { FX_TEST_INSTANCES: "2" });
+      await host.waitForText("fx 1/2", TIMEOUT);
+      expect(await sendAndWait(host, "Q-c1-1 answer on team A.")).toBe(true);
+      await showInstance(host, 2, 2);
+      expect(await sendAndWait(host, "Q-c2-1 answer on team A.")).toBe(true);
+      expect(lastSent(world, "Q-c1-1")).toEqual({ token: "tok-a1-1", team: TEAM_A.id });
+      expect(lastSent(world, "Q-c2-1")).toEqual({ token: "tok-a1-1", team: TEAM_A.id });
+
+      // The second chat picks team B on the same login.
+      await pickTeamBInChat(world, host, { login: "a1" });
+      const answeredOnB = await sendAndWait(host, "Q-c2-2 answer on team B.");
+      expect(lastSent(world, "Q-c2-2")).toEqual({ token: "tok-a1-1", team: TEAM_B.id });
+      expect(answeredOnB).toBe(true);
+
+      // The first chat's next turn sends its old token and team.
+      await showInstance(host, 1, 2);
+      const answeredOnA = await sendAndWait(host, "Q-c1-2 answer on team A again.");
+      expect(lastSent(world, "Q-c1-2")).toEqual({ token: "tok-a1-1", team: TEAM_A.id });
+      expect(answeredOnA).toBe(true);
+      expect(await host.capturePane()).not.toContain("Changed Vercel team");
+    });
+  },
+  TEST_TIMEOUT,
+);
+
+tmuxTest(
+  "a team A sign-in in another fx reaches the window's waiting team A chat within seconds with no key press, and the team B chat stays on team B",
+  async () => {
+    const world = startWorld([TEAM_A, TEAM_B]);
+    await withReport(world, async () => {
+      // One account's login, so a sign-in of the account renews both of its
+      // teams.
+      const a1 = world.issuer.seed("a1");
+      signInKeyedFxLogin(world.home, {
+        issuer: world.issuer.url,
+        client_id: CLIENT_ID,
+        access_token: a1.access,
+        refresh_token: a1.refresh,
+        expires_at_ms: Date.now() + 60 * 60 * 1000,
+        scope: "openid offline_access use:ai-gateway",
+        token_type: "Bearer",
+        team_id: TEAM_A.id,
+        team_slug: TEAM_A.slug,
+        account_id: "acct_a",
+      });
+      world.acceptedLogins.add("a1");
+      const host = await startChat(world, "host", [], { FX_TEST_INSTANCES: "2" });
+      await host.waitForText("fx 1/2", TIMEOUT);
+      expect(await sendAndWait(host, "Q-c1-1 answer on team A.")).toBe(true);
+      expect(lastSent(world, "Q-c1-1")).toEqual({ token: "tok-a1-1", team: TEAM_A.id });
+
+      // The second chat picks team B, with no resume.
+      await showInstance(host, 2, 2);
+      await pickTeamBInChat(world, host, { login: "a1", account: "acct_a" });
+      expect(await sendAndWait(host, "Q-c2-1 answer on team B.")).toBe(true);
+      expect(lastSent(world, "Q-c2-1")).toEqual({ token: "tok-a1-1", team: TEAM_B.id });
+
+      // AI Gateway now refuses the account's login, also each time fx renews
+      // it, so the team A chat's request waits for a sign-in, on team A. A
+      // renewal the issuer refused would retire the account's credential and
+      // every team entry of it, the team B chat's too.
+      world.acceptedLogins.delete("a1");
+      await showInstance(host, 1, 2);
+      await host.sendText("Q-c1-2 answer once team A signs in again.");
+      await host.waitForText(WAITING_FOR_SIGN_IN, TIMEOUT);
+      expect(sentFor(world, "Q-c1-2").filter((entry) => entry.team !== TEAM_A.id)).toEqual([]);
+
+      // Another fx signs in to team A: the waiting chat takes the new login
+      // on its own, with no key press.
+      world.acceptedLogins.add("a2");
+      let savedAt = 0;
+      const saved = waitUntil(() => storedTokensFor(world, TEAM_A).includes("tok-a2-1"), TIMEOUT).then((ok) => {
+        savedAt = Date.now();
+        return ok;
+      });
+      await signInFromAnotherFx(world, "login-a", { login: "a2", account: "acct_a" }, 1);
+      expect(await saved).toBe(true);
+      expect(await waitUntil(() => sentFor(world, "Q-c1-2").some((entry) => entry.token === "tok-a2-1"), PICKUP_MS)).toBe(true);
+      const woke = sentFor(world, "Q-c1-2").find((entry) => entry.token === "tok-a2-1")!;
+      console.log(`the waiting team A chat took the new login ${woke.at - savedAt} ms after the store held it`);
+      expect(lastSent(world, "Q-c1-2")).toEqual({ token: "tok-a2-1", team: TEAM_A.id });
+      expect(woke.at - savedAt).toBeLessThanOrEqual(WAKE_MS);
+      expect(await host.waitForReplyAndTurnEnd("ANSWER-c1-2", TIMEOUT).then(() => true, () => false)).toBe(true);
+
+      // The team B chat stays on team B, with the account's new login.
+      await showInstance(host, 2, 2);
+      expect(await sendAndWait(host, "Q-c2-2 answer on team B again.")).toBe(true);
+      expect(lastSent(world, "Q-c2-2")).toEqual({ token: "tok-a2-1", team: TEAM_B.id });
+      expect(world.sent.filter((entry) => entry.prompt.startsWith("Q-c1-") && entry.team !== TEAM_A.id)).toEqual([]);
+      expect(world.sent.filter((entry) => entry.prompt.startsWith("Q-c2-") && entry.team !== TEAM_B.id)).toEqual([]);
+    });
+  },
+  TEST_TIMEOUT,
+);
+
 test(
   "fx ask on a profile whose login store cannot open answers with the old record it holds",
   async () => {

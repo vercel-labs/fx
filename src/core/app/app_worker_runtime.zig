@@ -1021,6 +1021,13 @@ pub fn Runtime(comptime App: type) type {
             try agent.worker.pushEvent(std.heap.c_allocator, event);
         }
 
+        /// Whether the chat whose login `agent` uses is the one on screen.
+        fn signInChatOnScreen(app: *App, agent: *AppAgent) bool {
+            const on_screen = agents.onScreenAgentOf(app);
+            if (comptime !@hasDecl(App, "loginChatOf")) return agent == on_screen;
+            return app.loginChatOf(agent) == app.loginChatOf(on_screen);
+        }
+
         pub fn pushOwnedEvent(app: *App, agent: *AppAgent, event: WorkerEvent) !void {
             if (comptime @hasDecl(App, "pushWorkerEvent")) {
                 try app.pushWorkerEvent(event);
@@ -2189,7 +2196,12 @@ pub fn Runtime(comptime App: type) type {
                         // screen and continues the request of the agent there.
                         if (!was_waiting_for_sign_in and app.shell.worker_status_state().waitsForSignIn()) {
                             if (comptime @hasDecl(App, "beginRecoverySignIn")) {
-                                if (agent == app.screenAgent()) try app.beginRecoverySignIn(agent);
+                                // Only for the chat the person sees, not one
+                                // the loop visits: a hidden chat's sign-in
+                                // waits for its own screen. A subagent's login
+                                // is its chat's (`loginChatOf`), so its wait
+                                // opens while that chat or the subagent shows.
+                                if (signInChatOnScreen(app, agent)) try app.beginRecoverySignIn(agent);
                             }
                         }
                         app.shell.render_requests.request(.footer);

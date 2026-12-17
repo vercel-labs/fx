@@ -5672,6 +5672,9 @@ pub fn Runtime(comptime App: type) type {
             if (comptime !@hasDecl(App, "agentStreamProvider")) return;
             if (comptime !@hasDecl(App, "sessionTitleModel")) return;
             if (comptime !provider_runtime.supported(App)) return;
+            // The title is asked with its own chat's login (`App.loginChatOf`).
+            const login_focus = if (comptime @hasDecl(App, "enterChatLogin")) app.enterChatLogin(agent) else null;
+            defer if (comptime @hasDecl(App, "leaveChatLogin")) app.leaveChatLogin(login_focus);
 
             const excerpt = session_title_generation.promptExcerpt(prompt) orelse return;
             const title_model = titleModelFor(app, agent, app.sessionTitleModel(agent));

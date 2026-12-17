@@ -299,9 +299,17 @@ pub fn Runtime(comptime App: type) type {
         fn launchWith(app: *App, profile_name: ?[]const u8, opening: ?Opening, starter: Starter) !*ChildAgent {
             const seed = &app.instances.seed;
             if (!seed.captured) return error.HostNotStarted;
+            // The chat it opens from, read before the new one can take the screen.
+            const opener = agents.screenAgentOf(app);
             const child = try AgentsRuntime.addInstance(app);
             errdefer _ = AgentsRuntime.dropHosted(app, child);
             const agent = &child.agent;
+            // A new instance starts on the team of the chat it opens from.
+            if (comptime @hasDecl(App, "loginChatOf")) {
+                if (app.loginChatOf(opener).login_key.get()) |key| agent.login_key.set(key.slice()) catch |err| {
+                    debug_trace.logf("auth", "instance login key not copied err={s}", .{@errorName(err)});
+                };
+            }
             app_session_runtime.initPersistence(&agent.session_persistence);
             agent.session_persistence.workspace_capture = seed.workspace_capture;
             const name = profile_name orelse seed.profile_name;

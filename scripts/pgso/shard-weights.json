@@ -60,7 +60,7 @@
     "verify-google-sign-in": 33,
     "verify-hooks-ask": 4,
     "verify-hooks-cli": 2,
-    "verify-login-per-team": 89,
+    "verify-login-per-team": 97,
     "verify-mcp-shared": 30,
     "verify-mcp-subagent-bridge": 19,
     "verify-mcp-verbs": 173,

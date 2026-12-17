@@ -25,9 +25,9 @@
 \* old record).
 \* In "B" each chat has its own login key (ckey), also among the chats of one
 \* fx process: a chat sends, renews, refuses and limits only on its key's
-\* login. Planned in fx: until the key per chat and the resume binding land,
-\* fx keeps one login key per process, which every chat of a window shares,
-\* and a resume leaves the chat on that key. A resume of a session saved on key k moves only that chat to k
+\* login, as fx does since the key per chat landed. Planned in fx: until the
+\* resume binding lands, a resume leaves the chat on the key of the chat it
+\* opens in. A resume of a session saved on key k moves only that chat to k
 \* (Resume; planted bug ResumeMovesProcess: every chat of the process moves).
 \* A sign-in or a team pick in a chat moves that chat (PickScope "chat") or
 \* every chat of its window (PickScope "window", the person's choice for the
@@ -39,7 +39,7 @@
 \* RenewNoReread). A refused renewal ends only its key (EndedOnlyOwnKey;
 \* planted bug EndedReachesOther), and a renewal's login reaches only its
 \* key's chats (planted bug RenewMovesOther: the shared app.auth selection).
-\* fx plans PickScope "chat" and RenewScope "key" (design-b-chat); "window"
+\* fx lands PickScope "chat" and RenewScope "key" (design-b-chat); "window"
 \* and per-chat renewals are the designs it was compared with.
 \* Hold is fx at 2d74228a: one process key (pkey) for all chats of a window;
 \* a resume in a window with other chats leaves the resumed chat on its own

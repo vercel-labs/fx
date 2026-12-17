@@ -2,8 +2,8 @@
 %% RenewScope "key"), as the person sees it. The chat has its own login key,
 %% also beside other chats of one fx process. States that behave the same are
 %% merged; each arrow names an event. "k" is this chat's key, "j" another.
-%% The key per chat and the resume binding are planned in fx; until they land,
-%% fx keeps one login key per process, which every chat of a window shares.
+%% fx has the key per chat. The resume binding is planned; until it lands, a
+%% resume leaves the chat on the key of the chat it opens in.
 stateDiagram-v2
     [*] --> Working: new chat opened from chat d, starts on d's key
     [*] --> Working: new window or fx, starts on the key chosen last (index last)
