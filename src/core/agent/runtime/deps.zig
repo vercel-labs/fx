@@ -17,6 +17,7 @@ const tool_admission = @import("../../tooling/tool_admission.zig");
 const tool_dispatch = @import("../../tooling/tool_dispatch.zig");
 const tool_contracts = @import("tool_contracts.zig");
 const close_latch = @import("../../shared/close_latch.zig");
+const debug_trace = @import("../../shared/debug_trace.zig");
 const turn_marks = @import("../../session/turn_marks.zig");
 
 const context_contract = @import("../../workspace/context_contract.zig");
@@ -312,6 +313,14 @@ pub const AgentRuntimeDeps = struct {
     agent_stream_provider: agent_stream_provider.Provider = agent_stream_provider.unavailable_provider,
     flush_assistant_stream_per_content_chunk: bool = false,
     render_assistant_text: bool = true,
+    /// Whether synthesized early tool-request notices (without a separate wire
+    /// start event, such as standalone AI Gateway `tool-call` or Chat
+    /// Completions tool deltas) enter the live provisional lifecycle. Only
+    /// interactive TUI hosts enable this alongside `pending_tool_headers`;
+    /// non-TUI hosts (`fx ask`, ACP, libfx) keep it false while preserving
+    /// genuine wire start events (`tool-input-start`, Responses, Anthropic,
+    /// Gemini).
+    early_tool_request_notices: bool = false,
     cooperative_transport_pulse: ?agent_stream_provider.CooperativePulse = null,
     tool_registry: tool_dispatch.Registry = .{},
     context_registry: ?context_contract.Registry = null,
@@ -407,6 +416,11 @@ pub const AgentRuntimeDeps = struct {
     describe_tool_action_completed: *const fn (ctx: *anyopaque, arena: Allocator, call: ToolCall, display_target: ?[]const u8, advertised_dynamic_tool_names: []const []const u8) anyerror![]const u8,
     describe_tool_action_denied: *const fn (ctx: *anyopaque, arena: Allocator, call: ToolCall, display_target: ?[]const u8, label: []const u8, advertised_dynamic_tool_names: []const []const u8) anyerror![]const u8,
     subagent_status_renderer: ?types.SubagentStatusRenderer = null,
+    /// Interactive TUI hosts enable immediate `Pending ...` provisional rows
+    /// for every known tool call before arguments finish streaming. Non-TUI
+    /// hosts (`fx ask`, ACP, libfx) leave this false to keep their existing
+    /// output and event contracts.
+    pending_tool_headers: bool = false,
     permission_target_for_call: *const fn (ctx: *anyopaque, arena: Allocator, call: ToolCall, advertised_dynamic_tool_names: []const []const u8) anyerror![]const u8,
     /// The names of the MCP tool `call` runs, directly or through a toolbox
     /// run, for the hooks that match it (`tool_admission.mcpPermissionForCall`);
@@ -515,6 +529,7 @@ pub const AgentRuntimeDeps = struct {
     /// Source-limit notices use a session-scoped deduplicating path when the
     /// host provides one; ordinary system notices remain unaffected.
     push_context_notice: ?*const fn (ctx: *anyopaque, text: []const u8) anyerror!void = null,
+    skill_description_notices: enum { show, trace } = .show,
     /// Shows a hook's notice with its tone, under topic `hooks`. Null: the notice goes to `push_system_notice`.
     push_hook_notice: ?*const fn (ctx: *anyopaque, tone: HookNoticeTone, text: []const u8) anyerror!void = null,
     /// A notice the person should see once in a live session, however many
@@ -576,12 +591,18 @@ pub const AgentRuntimeDeps = struct {
     /// cannot tell, and capability drops stay quiet.
     model_catalog_failure: ?*const fn (ctx: *anyopaque) ?model_catalog.FailureCategory = null,
     format_tool_execution_error: *const fn (ctx: *anyopaque, arena: Allocator, tool_name: []const u8, err: anyerror) anyerror![]const u8,
-    record_tool_call_rejected: ?*const fn (ctx: *anyopaque, arena: Allocator, call: ToolCall, model_output: []const u8, display_output: ?[]const u8, command_result_json: ?[]const u8) anyerror!void = null,
+    /// `trace` is the step whose model reply asked for the call, for its trace rows.
+    record_tool_call_rejected: ?*const fn (ctx: *anyopaque, arena: Allocator, call: ToolCall, model_output: []const u8, display_output: ?[]const u8, command_result_json: ?[]const u8, trace: debug_trace.TraceContext) anyerror!void = null,
     /// Records a call that reached the tool's own preflight/content checks and
     /// failed them (never denied, never fully executed its effect). Kept
     /// distinct from record_tool_call_rejected so diagnostics do not report
     /// content failures as permission rejections.
-    record_tool_call_failed: ?*const fn (ctx: *anyopaque, arena: Allocator, call: ToolCall, model_output: []const u8, display_output: ?[]const u8, command_result_json: ?[]const u8) anyerror!void = null,
+    record_tool_call_failed: ?*const fn (ctx: *anyopaque, arena: Allocator, call: ToolCall, model_output: []const u8, display_output: ?[]const u8, command_result_json: ?[]const u8, trace: debug_trace.TraceContext) anyerror!void = null,
+    /// Tells the host's trace that steering cancelled the model request of
+    /// the step `turn_id` and `step_id` name, from the agent `subagent_id`
+    /// names, and the turn went on with it. Null in a host with no trace,
+    /// such as libfx, which then links no network record.
+    note_steering_replaced_request: ?*const fn (ctx: *anyopaque, turn_id: u64, step_id: u64, subagent_id: u64) void = null,
     report_usage: ?*const fn (ctx: *anyopaque, usage: types.Usage) void = null,
     report_inner_tool_usage: ?*const fn (ctx: *anyopaque, tool_name: []const u8, usage: types.ToolUsage) void = null,
     // Accent for the +N / -N counts in a committed file's status line.

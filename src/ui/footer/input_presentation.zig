@@ -2468,7 +2468,7 @@ test "compose hint row keeps the subagent count beside the update notice when it
 
     // No width paints past the row.
     ctx.mcp_status = "";
-    ctx.upgrade_status = "update ready · restarts when the turn stops · ctrl+g cancel · esc esc stop turn · /quit skip";
+    ctx.upgrade_status = "fx restarts for the update when the turn pauses; Ctrl+G cancels";
     for (0..220) |width| {
         var row = try composeHintRow(std.testing.allocator, false, ctx, .hidden, @intCast(width));
         defer row.deinit(std.testing.allocator);

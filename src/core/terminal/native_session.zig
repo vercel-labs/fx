@@ -1462,7 +1462,43 @@ const SupportedRegistry = struct {
         session: *Session,
     };
 
+    /// Gives `session` a free slot, or else the slot of a terminal that has
+    /// gone. A gone terminal that keeps its launcher holds its slot until the
+    /// launcher is collected, so when no slot is left, the kept launchers are
+    /// settled once and the slots looked at again.
     fn reserve(
+        self: *SupportedRegistry,
+        session: *Session,
+    ) ?Reservation {
+        if (self.reserveListed(session)) |reservation| return reservation;
+        self.settleKeptLaunchers();
+        return self.reserveListed(session);
+    }
+
+    /// Collects each kept launcher of an unused terminal whose session has
+    /// emptied since. Listing a session's processes is slow, so it runs
+    /// outside `mutex`, with each such terminal pinned.
+    fn settleKeptLaunchers(self: *SupportedRegistry) void {
+        const zio = io_mod.getIo();
+        var pinned: [max_sessions]?*Session = @splat(null);
+        self.mutex.lockUncancelable(zio);
+        if (!self.exiting) {
+            for (&self.sessions, 0..) |*entry, index| {
+                const session = entry.* orelse continue;
+                if (self.references[index] != 0 or !session.keepsEndedLauncher()) continue;
+                self.references[index] += 1;
+                pinned[index] = session;
+            }
+        }
+        self.mutex.unlock(zio);
+        for (pinned, 0..) |maybe_session, index| {
+            const session = maybe_session orelse continue;
+            session.settleKeptLauncher();
+            self.releaseReference(index, session);
+        }
+    }
+
+    fn reserveListed(
         self: *SupportedRegistry,
         session: *Session,
     ) ?Reservation {
@@ -1671,6 +1707,9 @@ const Session = struct {
     timeout_at_ms: ?i64 = null,
     output_done: std.Io.Event = .unset,
     output_active: std.atomic.Value(bool) = .init(false),
+    /// Set by a start whose control thread did not start, to end the output
+    /// thread before it closes the terminal.
+    output_stop: std.atomic.Value(bool) = .init(false),
     command_boundary_requested: std.atomic.Value(bool) = .init(false),
     command_boundary_done: std.Io.Event = .unset,
     command_start_cursor: ?contracts.RawCursor = null,
@@ -2047,20 +2086,39 @@ const Session = struct {
             return err;
         };
         errdefer {
+            // The output thread reads the terminal until it stops, and a
+            // closed fd's number can name another file at once.
+            self.output_stop.store(true, .release);
+            self.output_thread.?.join();
+            self.output_thread = null;
             self.write_mutex.lockUncancelable(zio);
             self.mutex.lockUncancelable(zio);
             const master_fd = self.master_fd;
             self.master_fd = null;
             self.mutex.unlock(zio);
             self.write_mutex.unlock(zio);
+            if (builtin.is_test) if (test_before_failed_start_closes_terminal) |hook| hook(self);
             if (master_fd) |fd| closeFd(fd);
-            self.output_thread.?.join();
-            self.output_thread = null;
         }
         self.backend_join_mutex.lockUncancelable(zio);
         defer self.backend_join_mutex.unlock(zio);
+        if (builtin.is_test and test_fail_control_thread_start) return error.ThreadQuotaExceeded;
         self.control_thread = try std.Thread.spawn(.{}, controlMain, .{self});
         self.backend_started = true;
+    }
+
+    fn masterFd(self: *Session) ?std.posix.fd_t {
+        const zio = io_mod.getIo();
+        self.mutex.lockUncancelable(zio);
+        defer self.mutex.unlock(zio);
+        return self.master_fd;
+    }
+
+    fn controlFile(self: *Session) ?std.Io.File {
+        const zio = io_mod.getIo();
+        self.mutex.lockUncancelable(zio);
+        defer self.mutex.unlock(zio);
+        return self.control_file;
     }
 
     /// Hands the launcher's input to the session as its liveness pipe and
@@ -2443,8 +2501,8 @@ const Session = struct {
     /// soon as the session leader exits, even while a late child holds the
     /// PTY, so nothing keeps the host from collecting the launcher at once.
     /// The entry is collected by `reapLauncher`, when `settleEndedLauncher`
-    /// finds the session empty, here or when the terminal is closed, or the
-    /// terminal is freed, or the exit path has ended what is left in it
+    /// finds the session empty, here, when the terminal is closed, or when a
+    /// start needs its slot, or once the exit path has ended what is left in it
     /// (`tests/tla/terminal/TerminalLifecycle.tla`
     /// `LauncherHeldWhileSessionHasMembers`).
     fn awaitLauncherEnd(self: *Session) void {
@@ -2480,14 +2538,15 @@ const Session = struct {
         if (!reported and !clean) self.markLost();
     }
 
-    /// Decides what happens to a launcher that has just ended. The exit close
-    /// ends the terminal's session and collects the launcher itself, so while
-    /// it runs this leaves the launcher to it, or collects it when the close
-    /// has already ended the session. That keeps a process list off the exit's
-    /// time budget, and a late child that is still dying after the close
-    /// killed it would show up in one as a member. Otherwise the launcher is
-    /// collected as soon as its session holds no live process: nothing can
-    /// join an empty session, so nothing is left for the entry to prove.
+    /// Decides what happens to a launcher that has just ended. Once the exit
+    /// close has ended the terminal's session, the launcher is collected with
+    /// no process list, whether or not the close hung the terminal up: a late
+    /// child that is still dying after the close killed it would show up in
+    /// one as a member. While the close runs on a terminal it hung up, this
+    /// leaves the launcher to it, which keeps a process list off the exit's
+    /// time budget. Otherwise the launcher is collected as soon as its session
+    /// holds no live process: nothing can join an empty session, so nothing is
+    /// left for the entry to prove.
     fn settleEndedLauncher(self: *Session) void {
         const target = self.launcherTarget() orelse {
             // Without its identity the exit path ends nothing in the session.
@@ -2499,8 +2558,12 @@ const Session = struct {
         const exiting = self.ending_with_owner;
         const swept = self.exit_swept;
         self.mutex.unlock(zio);
+        if (swept) {
+            self.reapLauncher();
+            return;
+        }
         if (exiting) {
-            if (swept) self.reapLauncher() else self.launcherEvent(.kept, target.pid);
+            self.launcherEvent(.kept, target.pid);
             return;
         }
         const empty = process_tree.sessionIsEmpty(self.alloc, target.pid) catch |err| {
@@ -2524,16 +2587,20 @@ const Session = struct {
         self.reapLauncher();
     }
 
-    /// A close collects an ended launcher only as `settleEndedLauncher`
-    /// decides: one kept for what is left in its session stays until the exit
-    /// close ends that (`tests/tla/terminal/TerminalLifecycle.tla`
-    /// ReapLauncher, LauncherHeldWhileSessionHasMembers).
-    fn settleLauncherOnClose(self: *Session) void {
+    /// A close, and a start that needs the terminal's slot, collect an ended
+    /// launcher only as `settleEndedLauncher` decides: one kept for what is
+    /// left in its session stays until the exit close ends that
+    /// (`tests/tla/terminal/TerminalLifecycle.tla` ReapLauncher,
+    /// LauncherHeldWhileSessionHasMembers).
+    fn settleKeptLauncher(self: *Session) void {
+        if (self.keepsEndedLauncher()) self.settleEndedLauncher();
+    }
+
+    fn keepsEndedLauncher(self: *Session) bool {
         const zio = io_mod.getIo();
         self.mutex.lockUncancelable(zio);
-        const ended = self.launcher_ended and self.launcher != null;
-        self.mutex.unlock(zio);
-        if (ended) self.settleEndedLauncher();
+        defer self.mutex.unlock(zio);
+        return self.launcher_ended and self.launcher != null;
     }
 
     /// The only place that collects an ended launcher: it does nothing before
@@ -2643,13 +2710,17 @@ const Session = struct {
         return self.start_failure orelse .session_lost;
     }
 
+    /// Freeing a terminal collects its launcher (`deinit`), so a terminal that
+    /// still holds one keeps its slot (`tests/tla/terminal/TerminalLifecycle.tla`
+    /// ReapLauncher, NoHolderAfterCleanExit).
     fn isRecyclable(self: *Session) bool {
         const zio = io_mod.getIo();
         self.mutex.lockUncancelable(zio);
         defer self.mutex.unlock(zio);
         return (self.lifecycle == .exited or
             self.lifecycle == .lost or
-            self.lifecycle == .closed) and !self.live_counted;
+            self.lifecycle == .closed) and !self.live_counted and
+            self.launcher == null;
     }
 
     fn matchConditionLocked(
@@ -4190,7 +4261,7 @@ fn closeAction(
     session.mutex.unlock(zio);
     session.sendEndNoticeIfEnded();
     session.finalizeBackend();
-    session.settleLauncherOnClose();
+    session.settleKeptLauncher();
     try session.durable.finish_close(io_mod.milliTimestamp());
     if (force_signal_attempted and forceCloseSignalIncomplete(force_tree_complete)) {
         return contracts.OwnedResult.init(
@@ -4481,8 +4552,8 @@ fn outputMain(session: *Session) void {
         session.output_done.set(io_mod.getIo());
     }
     var buffer: [256 * 1024]u8 = undefined;
-    const fd = session.master_fd orelse return;
-    while (true) {
+    const fd = session.masterFd() orelse return;
+    while (!session.output_stop.load(.acquire)) {
         if (session.command_boundary_requested.load(.acquire)) {
             while (readOutputChunk(session, fd, &buffer, 0) catch return) {}
             session.commitStartupBoundary();
@@ -4504,7 +4575,7 @@ fn controlMain(session: *Session) void {
         session.backend_done.set(io_mod.getIo());
         session.markNotLive();
     }
-    const control = session.control_file orelse return;
+    const control = session.controlFile() orelse return;
     while (true) {
         const frame = readControlFile(control) catch {
             const zio = io_mod.getIo();
@@ -4713,6 +4784,15 @@ pub var test_after_stop: if (builtin.is_test) ?*const fn (root: std.posix.pid_t)
 /// session leader exits, even while a late child still holds the PTY, and
 /// Linux does not, so a test sets this to get the macOS order on either OS.
 pub var test_end_before_drain: if (builtin.is_test) bool else void = if (builtin.is_test) false else {};
+
+/// Test builds only: when set, a start fails to start the terminal's control
+/// thread, after it started the output thread.
+pub var test_fail_control_thread_start: if (builtin.is_test) bool else void = if (builtin.is_test) false else {};
+
+/// Test builds only: a test sets it to run code right before a start whose
+/// control thread did not start closes the terminal. It gets the session.
+var test_before_failed_start_closes_terminal: if (builtin.is_test) ?*const fn (session: *Session) void else void =
+    if (builtin.is_test) null else {};
 
 /// Test builds only: when set, the host never writes the release byte that
 /// lets the launcher run the terminal's command, so the launcher keeps waiting
@@ -6519,6 +6599,287 @@ test "a referenced slot is never recycled out from under its holder" {
     const reservation = registry.reserve(&incoming) orelse
         return error.TestExpectedRecycle;
     try std.testing.expectEqual(@as(?*Session, &resident), reservation.evicted);
+}
+
+/// An ended launcher that the host has not collected, as a terminal keeps it
+/// after its command ended. With `keep_member`, it led a session of its own
+/// and left a process in it, which lives until `deinit`.
+const EndedLauncher = struct {
+    child: std.process.Child,
+    member: ?std.posix.pid_t,
+
+    const leader_with_member_script =
+        \\import os, signal, sys
+        \\os.setsid()
+        \\member = os.fork()
+        \\if member == 0:
+        \\    signal.alarm(30)
+        \\    signal.pause()
+        \\    os._exit(0)
+        \\sys.stdout.write("%d\n" % member); sys.stdout.flush()
+        \\os._exit(0)
+    ;
+
+    fn startForTest(io: std.Io, keep_member: bool) !EndedLauncher {
+        const argv: []const []const u8 = if (keep_member)
+            &.{ "python3", "-c", leader_with_member_script }
+        else
+            &.{"true"};
+        var child = try std.process.spawn(io, .{
+            .argv = argv,
+            .stdin = .ignore,
+            .stdout = if (keep_member) .pipe else .ignore,
+            .stderr = .ignore,
+        });
+        errdefer child.kill(io);
+        var member: ?std.posix.pid_t = null;
+        if (child.stdout) |reports| {
+            child.stdout = null;
+            defer reports.close(io);
+            var line: [32]u8 = undefined;
+            const line_len = try std.posix.read(reports.handle, &line);
+            member = try std.fmt.parseInt(std.posix.pid_t, std.mem.trimEnd(u8, line[0..line_len], "\n"), 10);
+        }
+        _ = try process_tree.waitUntilExitedUncollected(child.id.?);
+        return .{ .child = child, .member = member };
+    }
+
+    /// Hands the launcher to `session` as its kept, ended launcher.
+    fn keepIn(self: *EndedLauncher, session: *Session) !void {
+        session.launcher = self.child;
+        session.launcher_ended = true;
+        session.launcher_target = .{
+            .pid = self.child.id.?,
+            .token = try process_identity.ProcessInstanceToken.parse(
+                "linux:00112233445566778899aabbccddeeff:1",
+            ),
+        };
+    }
+
+    /// Ends the member and collects the launcher if `session` still holds it.
+    fn deinit(self: *EndedLauncher, io: std.Io, session: *Session) void {
+        // The member may be gone already; its own alarm ends it anyway.
+        if (self.member) |pid| std.posix.kill(pid, std.posix.SIG.KILL) catch {};
+        if (session.launcher) |*held| held.kill(io);
+        session.launcher = null;
+    }
+};
+
+test "a slot whose terminal keeps its launcher for a process left in its session is never recycled" {
+    if (!isSupported()) return error.SkipZigTest;
+    if (builtin.target.os.tag != .linux and builtin.target.os.tag != .macos) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var fixture = try TestDurableFixture.init(alloc);
+    defer fixture.deinit();
+    var probe: WorkProbe = .{};
+    const id = try alloc.dupe(u8, "terminal-recycle-kept-launcher");
+    var resident = try Session.init(
+        alloc,
+        .{ .context = &probe, .update_fn = WorkProbe.update },
+        &fixture.profile,
+        "test-host",
+        id,
+        .{
+            .cwd = "/workspace",
+            .shell = .{ .executable = .{ .path = "/bin/zsh" } },
+        },
+        testPersistence("/workspace"),
+    );
+    defer resident.deinitUnlaunched();
+    var launcher = try EndedLauncher.startForTest(io, true);
+    defer launcher.deinit(io, &resident);
+    try launcher.keepIn(&resident);
+    resident.lifecycle = .closed;
+
+    const incoming_id = try alloc.dupe(u8, "terminal-recycle-kept-incoming");
+    var incoming = try Session.init(
+        alloc,
+        .{ .context = &probe, .update_fn = WorkProbe.update },
+        &fixture.profile,
+        "test-host",
+        incoming_id,
+        .{
+            .cwd = "/workspace",
+            .shell = .{ .executable = .{ .path = "/bin/zsh" } },
+        },
+        testPersistence("/workspace"),
+    );
+    defer incoming.deinitUnlaunched();
+    var registry = SupportedRegistry{
+        .alloc = alloc,
+        .tracker = .{ .context = &probe, .update_fn = WorkProbe.update },
+        .profile = &fixture.profile,
+        .host_identity = "test-host",
+        .sessions = @splat(&resident),
+        .references = @splat(0),
+    };
+
+    // Freeing the slot would collect the launcher while its session still
+    // holds a process, which the exit close then could not end
+    // (`tests/tla/terminal/TerminalLifecycle.tla` ReapLauncher,
+    // NoHolderAfterCleanExit).
+    if (registry.reserve(&incoming)) |_| {
+        std.debug.print("a start recycled the slot of a terminal that keeps its launcher\n", .{});
+        return error.TestKeptLauncherEvicted;
+    }
+    try std.testing.expect(resident.launcher != null);
+}
+
+test "a start that finds no free slot collects a kept launcher whose session emptied and takes its slot" {
+    if (!isSupported()) return error.SkipZigTest;
+    if (builtin.target.os.tag != .linux and builtin.target.os.tag != .macos) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var fixture = try TestDurableFixture.init(alloc);
+    defer fixture.deinit();
+    var probe: WorkProbe = .{};
+    const id = try alloc.dupe(u8, "terminal-recycle-emptied-launcher");
+    var resident = try Session.init(
+        alloc,
+        .{ .context = &probe, .update_fn = WorkProbe.update },
+        &fixture.profile,
+        "test-host",
+        id,
+        .{
+            .cwd = "/workspace",
+            .shell = .{ .executable = .{ .path = "/bin/zsh" } },
+        },
+        testPersistence("/workspace"),
+    );
+    defer resident.deinitUnlaunched();
+    var launcher = try EndedLauncher.startForTest(io, false);
+    defer launcher.deinit(io, &resident);
+    try launcher.keepIn(&resident);
+    resident.lifecycle = .closed;
+
+    const incoming_id = try alloc.dupe(u8, "terminal-recycle-emptied-incoming");
+    var incoming = try Session.init(
+        alloc,
+        .{ .context = &probe, .update_fn = WorkProbe.update },
+        &fixture.profile,
+        "test-host",
+        incoming_id,
+        .{
+            .cwd = "/workspace",
+            .shell = .{ .executable = .{ .path = "/bin/zsh" } },
+        },
+        testPersistence("/workspace"),
+    );
+    defer incoming.deinitUnlaunched();
+    var registry = SupportedRegistry{
+        .alloc = alloc,
+        .tracker = .{ .context = &probe, .update_fn = WorkProbe.update },
+        .profile = &fixture.profile,
+        .host_identity = "test-host",
+        .sessions = @splat(&resident),
+        .references = @splat(0),
+    };
+
+    const reservation = registry.reserve(&incoming) orelse
+        return error.TestExpectedRecycle;
+    try std.testing.expectEqual(@as(?*Session, &resident), reservation.evicted);
+    if (resident.launcher != null) {
+        std.debug.print("a start recycled a slot before it collected the terminal's launcher\n", .{});
+        return error.TestLauncherNotCollected;
+    }
+}
+
+test "a launcher that ends after the exit close ended its session is collected even when the terminal ended first" {
+    if (!isSupported()) return error.SkipZigTest;
+    if (builtin.target.os.tag != .linux and builtin.target.os.tag != .macos) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var fixture = try TestDurableFixture.init(alloc);
+    defer fixture.deinit();
+    const id = try alloc.dupe(u8, "terminal-swept-before-launcher-end");
+    var session = try Session.init(
+        alloc,
+        .{ .context = null, .update_fn = ignoreWorkUpdate },
+        &fixture.profile,
+        "test-host",
+        id,
+        .{
+            .cwd = "/workspace",
+            .shell = .{ .executable = .{ .path = "/bin/zsh" } },
+        },
+        testPersistence("/workspace"),
+    );
+    defer session.deinitUnlaunched();
+    // The member stands for a late child that the exit close killed and that
+    // is still dying, so the session does not read as empty yet.
+    var launcher = try EndedLauncher.startForTest(io, true);
+    defer launcher.deinit(io, &session);
+    try launcher.keepIn(&session);
+    // The terminal ended before the exit close, so the close did not hang it
+    // up and it is not ending with its owner, but the close's last step
+    // ended its session.
+    session.lifecycle = .exited;
+    session.exit_swept = true;
+
+    session.settleEndedLauncher();
+    // (`tests/tla/terminal/TerminalLifecycle.tla` ReapLauncher, LauncherCollected)
+    if (session.launcher != null) {
+        std.debug.print("the launcher of a terminal whose session the exit close ended was left uncollected\n", .{});
+        return error.TestLauncherNotCollected;
+    }
+}
+
+/// Records whether the output thread had ended when a start whose control
+/// thread did not start closed the terminal.
+const FailedStartClose = struct {
+    var seen = false;
+    var output_ended = false;
+
+    fn record(session: *Session) void {
+        seen = true;
+        output_ended = session.output_done.isSet();
+    }
+};
+
+test "a start whose control thread does not start stops its output thread before it closes the terminal" {
+    if (!isSupported()) return error.SkipZigTest;
+    if (builtin.target.os.tag != .linux and builtin.target.os.tag != .macos) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var fixture = try TestDurableFixture.init(alloc);
+    defer fixture.deinit();
+    const id = try alloc.dupe(u8, "terminal-control-start-failure");
+    var session = try Session.init(
+        alloc,
+        .{ .context = null, .update_fn = ignoreWorkUpdate },
+        &fixture.profile,
+        "test-host",
+        id,
+        .{
+            .cwd = "/workspace",
+            .shell = .{ .executable = .{ .path = "/bin/zsh" } },
+        },
+        testPersistence("/workspace"),
+    );
+    defer session.deinitUnlaunched();
+
+    // The output thread waits on the read end for output that does not come,
+    // as it does on a terminal whose launcher is not released yet.
+    const ends = try std.Io.Threaded.pipe2(.{ .CLOEXEC = true });
+    defer closeFd(ends[1]);
+    session.master_fd = ends[0];
+
+    FailedStartClose.seen = false;
+    FailedStartClose.output_ended = false;
+    test_before_failed_start_closes_terminal = &FailedStartClose.record;
+    defer test_before_failed_start_closes_terminal = null;
+    test_fail_control_thread_start = true;
+    defer test_fail_control_thread_start = false;
+
+    try std.testing.expectError(error.ThreadQuotaExceeded, session.startBackend());
+    try std.testing.expect(FailedStartClose.seen);
+    if (!FailedStartClose.output_ended) {
+        std.debug.print("a failed start closed the terminal while its output thread could still read it\n", .{});
+        return error.TestTerminalClosedUnderReader;
+    }
+    try std.testing.expect(session.master_fd == null);
+    try std.testing.expect(session.output_thread == null);
+    try std.testing.expect(!session.backend_started);
 }
 
 /// Reads whether a start's id is in flight at each point of `start`.

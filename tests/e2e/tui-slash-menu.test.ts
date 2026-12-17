@@ -6644,6 +6644,71 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
   );
 
   test(
+    "a session that started on the Token Pass default goes on with it after a resume",
+    async () => {
+      const fixture = createModelsMenuFixture();
+      const tokenPassDefault = "deepseek/deepseek-v4.1-flash";
+      const usage = (url: URL) => url.pathname === "/coding-agent/v1/credits"
+        ? Response.json({ balance: "12.50", token_pass: { remaining: "79.92906" } })
+        : null;
+      const models = [
+        { id: "provider/plain-model", type: "language", released: 200, tags: ["tool-use"] },
+        { id: tokenPassDefault, type: "language", released: 100, tags: ["tool-use"], token_pass: true, context_window: 1_000_000 },
+      ];
+      const launch = (cmd: string | undefined) => TmuxSession.create({
+        ...(cmd ? { cmd } : {}),
+        cwd: fixture.workspace,
+        stderrPath: fixture.stderrPath,
+        env: {
+          HOME: fixture.home,
+          AI_GATEWAY_API_KEY: "fake-token-pass-start-resume-key",
+          VERCEL_OIDC_TOKEN: undefined,
+          FX_AUTO_UPGRADE: "0",
+          FX_GATEWAY_BASE_URL: gateway!.baseUrl,
+          FX_GATEWAY_CHAT_URL: gateway!.chatUrl,
+          FX_TEST_GATEWAY_MODELS_URL: `${gateway!.baseUrl}/coding-agent/v1/models`,
+          FX_TEST_GATEWAY_CREDITS_URL: `${gateway!.baseUrl}/coding-agent/v1/credits`,
+        },
+        width: 140,
+        height: 32,
+        startupWaitMs: 0,
+      });
+      const sent = () => gateway!.requests.map((request) => request.headers.get("ai-language-model-id"));
+
+      // Nothing chose a model, so the session starts on the Token Pass default.
+      gateway = startFakeGateway([fakeGatewayFinalText("START_MODEL_REPLY")], { models, usage });
+      session = await launch(undefined);
+      await session.waitForComposer(10_000);
+      await session.waitForText("Token Pass is active", 10_000);
+      await session.sendText("which model answers");
+      await session.waitForReplyAndTurnEnd("START_MODEL_REPLY", 15_000);
+      await session.waitForStableComposer();
+      expect(sent()).toEqual([tokenPassDefault]);
+      await session.sendText("/quit");
+      expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);
+      session = null;
+      const sessionIds = savedSessionIds(fixture.home);
+      expect(sessionIds).toHaveLength(1);
+      gateway.stop();
+
+      // The resumed session runs and shows the model it ran.
+      gateway = startFakeGateway([fakeGatewayFinalText("RESUMED_MODEL_REPLY")], { models, usage });
+      session = await launch(`${shellQuote(FX_BIN)} --resume ${sessionIds[0]}`);
+      await session.waitForComposer(10_000);
+      await session.sendText("which model answers now");
+      await session.waitForReplyAndTurnEnd("RESUMED_MODEL_REPLY", 15_000);
+      await session.waitForStableComposer();
+      expect(sent()).toEqual([tokenPassDefault]);
+      expect(await session.capturePane()).toContain("deepseek-v4.1-flash");
+      expect(readFileSync(fixture.stderrPath, "utf8")).toBe("");
+      await session.sendText("/quit");
+      expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);
+      session = null;
+    },
+    TEST_TIMEOUT,
+  );
+
+  test(
     "model picker lines facts up in columns and drops whole columns on a narrow or short terminal",
     async () => {
       const fixture = createModelsMenuFixture();

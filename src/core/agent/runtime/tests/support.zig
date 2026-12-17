@@ -1,5 +1,6 @@
 const std = @import("std");
 const text_utils = @import("../../../shared/text_utils.zig");
+const debug_trace = @import("../../../shared/debug_trace.zig");
 const builtin = @import("builtin");
 const agent_stream_provider = @import("../../stream_provider.zig");
 const command_admission = @import("../../../permissions/command_admission.zig");
@@ -2340,14 +2341,14 @@ pub const FakeAgentRuntimeDeps = struct {
         try self.recorded_sources.append(self.alloc, .{ .provider = provider, .billing = source.billing, .request_id = request_id });
     }
 
-    fn recordRejected(raw: *anyopaque, _: Allocator, call: ToolCall, model_output: []const u8, display_output: ?[]const u8, _: ?[]const u8) !void {
+    fn recordRejected(raw: *anyopaque, _: Allocator, call: ToolCall, model_output: []const u8, display_output: ?[]const u8, _: ?[]const u8, _: debug_trace.TraceContext) !void {
         const self: *FakeAgentRuntimeDeps = @ptrCast(@alignCast(raw));
         try self.rejected_names.append(self.alloc, try self.alloc.dupe(u8, call.name));
         try self.rejected_shown.append(self.alloc, try self.alloc.dupe(u8, display_output orelse model_output));
         try self.record("rejected:{s}", .{call.name});
     }
 
-    fn recordFailed(raw: *anyopaque, _: Allocator, call: ToolCall, model_output: []const u8, display_output: ?[]const u8, _: ?[]const u8) !void {
+    fn recordFailed(raw: *anyopaque, _: Allocator, call: ToolCall, model_output: []const u8, display_output: ?[]const u8, _: ?[]const u8, _: debug_trace.TraceContext) !void {
         const self: *FakeAgentRuntimeDeps = @ptrCast(@alignCast(raw));
         try self.failed_names.append(self.alloc, try self.alloc.dupe(u8, call.name));
         try self.failed_shown.append(self.alloc, try self.alloc.dupe(u8, display_output orelse model_output));
@@ -2511,7 +2512,7 @@ pub const FakeAgentRuntimeDeps = struct {
                 try self.record("status:finished:{s}", .{terminal.outcome.summary});
                 if (self.fail_status_finished) return error.TestStatusPublicationFailure;
             },
-            .progress, .turn_finished => {},
+            .progress, .command_status, .turn_finished => {},
         }
         const owned = try worker_runtime.dupeToolLifecycleEvent(self.alloc, event);
         errdefer worker_runtime.freeToolLifecycleEvent(self.alloc, owned);
@@ -2825,6 +2826,20 @@ pub fn runFakePromptWithLifecycle(
     job: QueuedPrompt,
     lifecycle: runtime_lifecycle.LifecycleContext,
 ) !void {
+    var agent: runtime_agent.Agent = .{};
+    defer agent.deinit(hooks.alloc);
+    try runFakePromptOnAgent(&agent, gateway, hooks, config, job, lifecycle);
+}
+
+/// Runs `job` on `agent`, which keeps what it learned for the next prompt.
+pub fn runFakePromptOnAgent(
+    agent: *runtime_agent.Agent,
+    gateway: *FakeGateway,
+    hooks: *FakeAgentRuntimeDeps,
+    config: Config,
+    job: QueuedPrompt,
+    lifecycle: runtime_lifecycle.LifecycleContext,
+) !void {
     hooks.workspace_root = config.workspace_root;
     var deps = hooks.deps();
     deps.agent_stream_provider = gateway.provider();
@@ -2834,13 +2849,11 @@ pub fn runFakePromptWithLifecycle(
             set_provider(delegate.ctx, deps.agent_stream_provider);
         }
     }
-    var agent: runtime_agent.Agent = .{};
-    defer agent.deinit(hooks.alloc);
     try agent.restoreHistory(hooks.alloc, job.history);
-    hooks.pending_compaction = &agent;
+    hooks.pending_compaction = agent;
     defer hooks.pending_compaction = null;
     try runtime_orchestrator.processAgentPrompt(
-        &agent,
+        agent,
         &deps,
         null,
         lifecycle,

@@ -114,6 +114,8 @@ export interface EvalOptions {
   setup?: (dir: string) => Promise<void>;
   /** Runs on the eval's fx home before fx starts, such as to write its MCP servers. */
   homeSetup?: (home: string) => Promise<void>;
+  /** Replaces the built-in base prompt for this run, as `fx ask --system` does. */
+  system?: string;
 }
 
 const PREFIX = "fx-eval-";
@@ -234,13 +236,14 @@ export function buildEvalProcessEnv(
   );
 }
 
-export function buildEvalArgs(prompt: string, timeoutSec: number): string[] {
+export function buildEvalArgs(prompt: string, timeoutSec: number, system?: string): string[] {
   // fx reads --timeout in seconds.
   return [
     "ask",
     "--auto",
     "--json",
     "--no-save",
+    ...(system === undefined ? [] : ["--system", system]),
     "--timeout",
     String(timeoutSec),
     prompt,
@@ -251,7 +254,7 @@ export async function runEval(
   prompt: string,
   opts: EvalOptions = {},
 ): Promise<EvalResult> {
-  const { timeoutSec = 300, model = EVAL_MODEL, setup, homeSetup } = opts;
+  const { timeoutSec = 300, model = EVAL_MODEL, setup, homeSetup, system } = opts;
 
   const workDir = opts.cwd ?? createWorkDir();
   let home: string | undefined;
@@ -272,7 +275,7 @@ export async function runEval(
       );
     }
 
-    const args = buildEvalArgs(prompt, timeoutSec);
+    const args = buildEvalArgs(prompt, timeoutSec, system);
 
     const result = await new Promise<{
       stdout: string;
@@ -699,6 +702,7 @@ export const DEFAULT_UNSET_ENV_KEYS = [
   // A test that sets one passes it explicitly.
   "FX_TEST_ACP_COMMIT_FAIL",
   "FX_TEST_APPROVAL_SCREEN_FAIL",
+  "FX_TEST_AUTHORITATIVE_START_RELEASE",
   "FX_TEST_AUTH_LOCK_CONTENTION",
   "FX_TEST_CACHE_WARMING_TTL_MS",
   "FX_TEST_CLOSER_FINISH_HELD",
@@ -1103,11 +1107,13 @@ export function canonicalJson(raw: string): string {
  * its input or tool takes them from the input parts with its id; one whose id
  * no input part used joins the ended input parts of the same tool and
  * arguments, which a provider streamed under a provisional id; and input
- * parts that never end in a `tool-call` part are a call of their own.
+ * parts that never end in a `tool-call` part are a call of their own. A part
+ * with the id of a call that a `tool-call` part already ended starts a new
+ * call, which fx keeps under a new id.
  */
 export function parseStreamToolCalls(stream: string): ResponseToolCall[] {
   const calls: Array<ResponseToolCall & { state: "open" | "ended" | "final" }> = [];
-  const withId = (id: string) => calls.find((call) => call.id === id);
+  const withId = (id: string) => calls.find((call) => call.id === id && call.state !== "final");
   for (const line of stream.split("\n")) {
     if (!line.startsWith("data: ") || !line.includes('"tool-')) continue;
     let part: Record<string, unknown>;

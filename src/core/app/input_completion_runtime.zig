@@ -47,7 +47,6 @@ const resume_menu_presentation = @import("../../ui/footer/resume_menu_presentati
 const effort_menu = @import("../input/effort_menu.zig");
 const effort_menu_presentation = @import("../../ui/footer/effort_menu_presentation.zig");
 const fork_menu_presentation = @import("../../ui/footer/fork_menu_presentation.zig");
-const agents_menu_presentation = @import("../../ui/footer/agents_menu_presentation.zig");
 const app_agents_runtime = @import("app_agents_runtime.zig");
 const help_menu_presentation = @import("../../ui/footer/help_menu_presentation.zig");
 const mcp_host_menu_presentation = @import("../../ui/footer/mcp_host_menu_presentation.zig");

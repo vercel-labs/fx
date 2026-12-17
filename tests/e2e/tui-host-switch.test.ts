@@ -6177,7 +6177,9 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
         }, async (session) => {
           await session.sendText("SWITCH_USER start the reviewer and the builder");
           // The name has arrived and the rest of the call has not.
-          await session.waitForText("Starting reviewer", 15_000);
+          const pending = await session.waitForText("Pending subagent reviewer", 15_000);
+          expect(pending).not.toContain("Starting reviewer");
+          expect(pending).not.toContain("Started reviewer");
           nameSent.release();
           await session.waitForText("Started reviewer", 15_000);
           // Both are working when main checks on them and then waits.
