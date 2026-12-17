@@ -4895,7 +4895,7 @@ test "a bare refusal of a request larger than the last one the model took compac
         errdefer std.debug.print("case: {s}\n", .{case.name});
         const completions = [_]FakeCompletion{
             .{ .status = .bad_request, .err_body = case.err_body },
-            .{ .content = "Retain the completed prior turn and continue from it." },
+            .{ .content = test_support.compactionNotes("Retain the completed prior turn and continue from it.") },
             .{ .content = "UNKNOWN_WINDOW_RECOVERED" },
         };
         var gateway = FakeGateway.init(alloc, &completions);
@@ -4938,9 +4938,9 @@ test "a context window learned from a bare refusal compacts the next turn before
     const model = "private/unknown-window";
     const completions = [_]FakeCompletion{
         .{ .status = .bad_request, .err_body = "{\"error\":{\"message\":\"Bad Request\",\"type\":\"AI_APICallError\"}}" },
-        .{ .content = "Retain the completed prior turn and continue from it." },
+        .{ .content = test_support.compactionNotes("Retain the completed prior turn and continue from it.") },
         .{ .content = "FIRST_TURN_RECOVERED" },
-        .{ .content = "Retain the completed prior turn and continue from it." },
+        .{ .content = test_support.compactionNotes("Retain the completed prior turn and continue from it.") },
         .{ .content = "SECOND_TURN_COMPACTED_FIRST" },
     };
     var gateway = FakeGateway.init(alloc, &completions);
@@ -4984,7 +4984,7 @@ test "a resumed conversation compacts before it sends when its saved calls show 
     const alloc = std.testing.allocator;
     const model = "private/unknown-window";
     const completions = [_]FakeCompletion{
-        .{ .content = "Retain the completed prior turn and continue from it." },
+        .{ .content = test_support.compactionNotes("Retain the completed prior turn and continue from it.") },
         .{ .content = "RESUMED_COMPACTED_FIRST" },
     };
     var gateway = FakeGateway.init(alloc, &completions);
@@ -5024,7 +5024,7 @@ test "a learned context window never stops a send that compaction cannot bring u
     const alloc = std.testing.allocator;
     const model = "private/unknown-window";
     const completions = [_]FakeCompletion{
-        .{ .content = "Retain the completed prior turn and continue from it." },
+        .{ .content = test_support.compactionNotes("Retain the completed prior turn and continue from it.") },
         .{ .content = "LARGE_PROMPT_SENT" },
     };
     var gateway = FakeGateway.init(alloc, &completions);
