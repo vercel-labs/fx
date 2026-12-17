@@ -687,9 +687,38 @@ pub const PermissionSnapshot = struct {
 };
 
 pub const CommandOutputChunk = struct {
-    lifecycle_id: ?types.ToolLifecycleId = null,
-    stream: command_output_content.Stream,
+    turn_id: u64 = 0,
+    step_id: u64 = 0,
+    call_id: []const u8 = "",
     text: []u8,
+    stream: command_output_content.Stream,
+    has_lifecycle_id: bool = false,
+
+    pub fn init(lifecycle_id: ?types.ToolLifecycleId, stream: command_output_content.Stream, text: []u8) CommandOutputChunk {
+        if (lifecycle_id) |id| {
+            return .{
+                .turn_id = id.turn_id,
+                .step_id = id.step_id,
+                .call_id = id.call_id,
+                .text = text,
+                .stream = stream,
+                .has_lifecycle_id = true,
+            };
+        }
+        return .{
+            .text = text,
+            .stream = stream,
+        };
+    }
+
+    pub fn lifecycleId(self: CommandOutputChunk) ?types.ToolLifecycleId {
+        if (!self.has_lifecycle_id) return null;
+        return .{
+            .turn_id = self.turn_id,
+            .step_id = self.step_id,
+            .call_id = self.call_id,
+        };
+    }
 };
 
 pub const SteeringPresentationSnapshot = struct {
@@ -8139,16 +8168,18 @@ test "a command output event's copy frees what it copied when an allocation fail
     // From #5779's deep review: a failed text copy left the call id's copy.
     try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, struct {
         fn run(alloc: std.mem.Allocator) !void {
-            const event: WorkerEvent = .{ .command_output = .{
-                .lifecycle_id = .{ .turn_id = 4, .call_id = "call-1" },
-                .stream = .stderr,
-                .text = @constCast("line\n"),
-            } };
+            const event: WorkerEvent = .{ .command_output = CommandOutputChunk.init(
+                .{ .turn_id = 4, .step_id = 9, .call_id = "call-1" },
+                .stderr,
+                @constCast("line\n"),
+            ) };
             const copy = try dupeWorkerEvent(alloc, event);
             defer freeWorkerEvent(alloc, copy);
             const chunk = copy.command_output;
-            try std.testing.expectEqual(@as(u64, 4), chunk.lifecycle_id.?.turn_id);
-            try std.testing.expectEqualStrings("call-1", chunk.lifecycle_id.?.call_id);
+            const copied_id = chunk.lifecycleId().?;
+            try std.testing.expectEqual(@as(u64, 4), copied_id.turn_id);
+            try std.testing.expectEqual(@as(u64, 9), copied_id.step_id);
+            try std.testing.expectEqualStrings("call-1", copied_id.call_id);
             try std.testing.expectEqual(command_output_content.Stream.stderr, chunk.stream);
             try std.testing.expectEqualStrings("line\n", chunk.text);
         }
@@ -8268,17 +8299,13 @@ fn dupeContextCompaction(alloc: std.mem.Allocator, value: ContextCompaction) !Co
 }
 
 fn dupeCommandOutputChunk(alloc: std.mem.Allocator, chunk: CommandOutputChunk) !CommandOutputChunk {
-    const lifecycle_id: ?types.ToolLifecycleId = if (chunk.lifecycle_id) |id| .{
+    const lifecycle_id: ?types.ToolLifecycleId = if (chunk.lifecycleId()) |id| .{
         .turn_id = id.turn_id,
         .step_id = id.step_id,
         .call_id = try alloc.dupe(u8, id.call_id),
     } else null;
     errdefer if (lifecycle_id) |id| alloc.free(id.call_id);
-    return .{
-        .lifecycle_id = lifecycle_id,
-        .stream = chunk.stream,
-        .text = try alloc.dupe(u8, chunk.text),
-    };
+    return CommandOutputChunk.init(lifecycle_id, chunk.stream, try alloc.dupe(u8, chunk.text));
 }
 
 pub fn dupeWorkerEvent(alloc: std.mem.Allocator, event: WorkerEvent) !WorkerEvent {
@@ -8354,7 +8381,7 @@ pub fn freeWorkerEvent(alloc: std.mem.Allocator, event: WorkerEvent) void {
         .api_status_text => |text| alloc.free(text),
         .credential_refreshed => |credential| freeBox(alloc, credential, freeCredential),
         .command_output => |chunk| {
-            if (chunk.lifecycle_id) |id| alloc.free(@constCast(id.call_id));
+            if (chunk.lifecycleId()) |id| alloc.free(@constCast(id.call_id));
             alloc.free(chunk.text);
         },
         .command_output_complete => |lifecycle_id| {

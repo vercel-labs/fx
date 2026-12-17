@@ -1094,11 +1094,11 @@ pub fn Runtime(comptime App: type) type {
                 try app.pushCommandOutput(stream, stream.agent(), chunk);
                 return;
             }
-            try pushEvent(app, agent, .{ .command_output = .{
-                .lifecycle_id = lifecycle_id,
-                .stream = stream,
-                .text = @constCast(chunk),
-            } });
+            try pushEvent(app, agent, .{ .command_output = worker_runtime.CommandOutputChunk.init(
+                lifecycle_id,
+                stream,
+                @constCast(chunk),
+            ) });
         }
 
         pub fn pushCommandOutputComplete(app: *App, agent: *AppAgent, lifecycle_id: ?types.ToolLifecycleId) !void {
@@ -2233,7 +2233,7 @@ pub fn Runtime(comptime App: type) type {
                         };
                     },
                     .command_output => |chunk| {
-                        try handlers.command_output(handlers.ctx, chunk.lifecycle_id, chunk.stream, chunk.text);
+                        try handlers.command_output(handlers.ctx, chunk.lifecycleId(), chunk.stream, chunk.text);
                     },
                     .command_output_complete => |lifecycle_id| {
                         try handlers.command_output_complete(handlers.ctx, lifecycle_id);
