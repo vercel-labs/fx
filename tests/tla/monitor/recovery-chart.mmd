@@ -10,8 +10,7 @@
 %%
 %% Left out of chart: clock ticks, policy changes while idle, busy work/subagent
 %% toggles, failed writes that keep the last valid saved state in place, Design B
-%% journal compaction, separate schedule edits (allowed on ActiveIdle and Paused,
-%% blocked on ActiveRunning), dropped delayed stale deliveries, duplicate ticks
+%% journal compaction, dropped delayed stale deliveries, duplicate ticks
 %% while running, upgrade cancel, and another fx process holding the session lock.
 stateDiagram-v2
     [*] --> Closed
@@ -21,12 +20,12 @@ stateDiagram-v2
     Idle: Open session with no monitor
     LegacyData: Old record queued for agent as data only
     Pending: Start recorded pending on disk before launch
-    ActiveIdle: Active and quiet between runs (upgrades and schedule edits allowed)
-    ActiveRunning: Command in flight (upgrades and schedule edits blocked)
+    ActiveIdle: Active and quiet between runs (upgrades allowed)
+    ActiveRunning: Command in flight (upgrades blocked)
     StreamDrained: Safe stream cleanly stopped and confirmed on disk for upgrade
-    Paused: Paused by user, policy, or uncertain crash (upgrades and schedule edits allowed)
+    Paused: Paused by user, policy, or uncertain crash (upgrades allowed)
     Stopping: Process stopped, confirming stop on disk
-    Stopped: Stop confirmed on disk and reported
+    Stopped: Stop confirmed on disk and reported (stays off; no user restart)
     ForkedClean: Forked session starts clean (source kept on disk)
     BrokenCurrent: RULE BROKEN (SafeWorkRestoredOnReopen) - previous behavior: notify instead of restoring
 

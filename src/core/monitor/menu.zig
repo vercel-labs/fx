@@ -8,11 +8,10 @@ const monitor = @import("monitor.zig");
 const Allocator = std.mem.Allocator;
 
 pub const max_list_rows: u16 = 8;
-pub const max_actions: usize = 5;
 /// Live clock refresh cadence while the `/monitor` menu is open.
 pub const live_refresh_interval_ms: i64 = 1_000;
 
-pub const Screen = enum { list, detail, edit_interval, log_view };
+pub const Screen = enum { list, detail };
 
 pub const Tab = enum { active, recent };
 
@@ -21,23 +20,13 @@ pub const Action = enum {
     pause,
     @"resume",
     check_now,
-    change_interval,
-    restart,
-    view_log,
 
-    pub fn label(self: Action, kind: monitor.SourceKind) []const u8 {
+    pub fn label(self: Action) []const u8 {
         return switch (self) {
             .stop => "Stop monitor",
             .pause => "Pause monitor",
             .@"resume" => "Resume monitor",
             .check_now => "Check now",
-            .change_interval => "Change interval",
-            .restart => switch (kind) {
-                .stream => "Restart watch",
-                .scheduled_command => "Restart schedule",
-                .reminder => "Restart reminder",
-            },
-            .view_log => "View log",
         };
     }
 };
@@ -85,94 +74,28 @@ pub const Row = struct {
 
 /// Returns the keyboard actions available for `row`. Running monitors keep
 /// `.stop` first to preserve Enter-to-stop; stopping allows `.stop` only;
-/// paused puts `.resume` first; ended offers `.restart`.
-pub fn actionsFor(row: Row, out: *[max_actions]Action) []const Action {
-    var n: usize = 0;
-    switch (row.status) {
-        .running => {
-            out[n] = .stop;
-            n += 1;
-            out[n] = .pause;
-            n += 1;
-            if (row.kind == .scheduled_command) {
-                out[n] = .check_now;
-                n += 1;
-            }
-            if (row.kind != .stream) {
-                out[n] = .change_interval;
-                n += 1;
-            }
-        },
-        .stopping => {
-            out[n] = .stop;
-            n += 1;
-        },
-        .paused => {
-            out[n] = .@"resume";
-            n += 1;
-            if (row.kind != .stream) {
-                out[n] = .change_interval;
-                n += 1;
-            }
-            out[n] = .stop;
-            n += 1;
-        },
-        .ended => {
-            out[n] = .restart;
-            n += 1;
-        },
-    }
-    if (row.kind != .reminder and row.has_log_file) {
-        out[n] = .view_log;
-        n += 1;
-    }
-    return out[0..n];
+/// paused puts `.resume` first; ended monitors are read-only with no actions.
+pub fn actionsFor(row: Row) []const Action {
+    return switch (row.status) {
+        .running => if (row.kind == .scheduled_command) &.{ .stop, .pause, .check_now } else &.{ .stop, .pause },
+        .stopping => &.{.stop},
+        .paused => &.{ .@"resume", .stop },
+        .ended => &.{},
+    };
+}
+
+pub fn hasActions(row: Row) bool {
+    return actionsFor(row).len > 0;
 }
 
 pub fn actionIndex(row: Row, action: ?Action) ?usize {
     const wanted = action orelse return null;
-    var buf: [max_actions]Action = undefined;
-    const actions = actionsFor(row, &buf);
+    const actions = actionsFor(row);
     for (actions, 0..) |act, idx| {
         if (act == wanted) return idx;
     }
     return null;
 }
-
-pub const LogView = struct {
-    request_id: u64 = 0,
-    session_id: ?[]u8 = null,
-    loading: bool = false,
-    error_message: ?[]u8 = null,
-    bytes: ?[]u8 = null,
-    window_start: u64 = 0,
-    window_end: u64 = 0,
-    total_bytes: u64 = 0,
-    older_bytes: u64 = 0,
-    current_bytes: u64 = 0,
-    scroll: usize = 0,
-    anchor: monitor.LogAnchor = .tail,
-    anchor_pending: bool = false,
-
-    pub fn deinit(self: *LogView, alloc: Allocator) void {
-        if (self.session_id) |sid| alloc.free(sid);
-        if (self.error_message) |msg| alloc.free(msg);
-        if (self.bytes) |b| alloc.free(b);
-        self.* = .{};
-    }
-
-    pub fn hasEarlier(self: LogView) bool {
-        return self.window_start > 0;
-    }
-
-    pub fn hasLater(self: LogView) bool {
-        return self.window_end < self.total_bytes;
-    }
-
-    pub fn hasRolled(self: LogView) bool {
-        return self.older_bytes > 0;
-    }
-};
 
 pub const State = struct {
     active: bool = false,
@@ -187,7 +110,6 @@ pub const State = struct {
     detail_scroll: usize = 0,
     feedback: ?[]u8 = null,
     feedback_is_error: bool = false,
-    log_view: LogView = .{},
     /// Reference wall-clock ms for live elapsed/countdown rendering while open.
     now_ms: i64 = 0,
     /// Wall-clock ms of the last 1-second live-time redraw tick.
@@ -198,7 +120,6 @@ pub const State = struct {
         self.clearRows(alloc);
         self.clearOpenId(alloc);
         self.clearFeedback(alloc);
-        self.log_view.deinit(alloc);
         self.* = .{};
     }
 
@@ -244,8 +165,8 @@ pub const State = struct {
 
     /// Replaces cached rows while keeping selection pinned to the same monitor
     /// ID within the active filtered list. Keep the selected action by value.
-    /// Only a completed pause selects its inverse. In particular, Stop must
-    /// never become Restart when a monitor ends.
+    /// Only a completed pause selects its inverse. When a monitor ends, its
+    /// detail becomes read-only with no selected action.
     pub fn replaceRows(self: *State, alloc: Allocator, next: []Row, filter: []const u8) void {
         var prev_id_buf: [64]u8 = undefined;
         var tab_buf: [monitor.max_menu_rows]Row = undefined;
@@ -271,17 +192,14 @@ pub const State = struct {
                 } else if (actionIndex(row, self.selected_action) == null) {
                     self.selected_action = null;
                 }
+                if (!hasActions(row)) self.detail_action_visible = false;
                 self.open_status = row.status;
-                if (self.screen == .edit_interval and (row.status == .ended or row.status == .stopping or row.kind == .stream)) {
-                    self.screen = .detail;
-                }
             } else {
                 self.screen = .list;
                 self.clearOpenId(alloc);
                 self.selected_action = null;
                 self.detail_scroll = 0;
                 self.clearFeedback(alloc);
-                self.log_view.deinit(alloc);
             }
         }
         const next_rows = filterTabRows(self.rows, self.tab, filter, &tab_buf);
@@ -309,127 +227,28 @@ pub const State = struct {
         const copy = try alloc.dupe(u8, row.id);
         self.clearOpenId(alloc);
         self.clearFeedback(alloc);
-        self.log_view.deinit(alloc);
         self.open_id = copy;
         self.open_status = row.status;
         self.screen = .detail;
         self.detail_scroll = 0;
-        self.detail_action_visible = true;
-        var act_buf: [max_actions]Action = undefined;
-        const actions = actionsFor(row, &act_buf);
+        const actions = actionsFor(row);
         self.selected_action = if (actions.len > 0) actions[0] else null;
+        self.detail_action_visible = actions.len > 0;
     }
 
     pub fn syncOpenSelection(self: *State, row: Row, preferred: ?Action) void {
         self.open_status = row.status;
         self.selected_action = if (actionIndex(row, preferred) != null) preferred else null;
+        if (!hasActions(row)) self.detail_action_visible = false;
     }
 
     pub fn closeDetail(self: *State, alloc: Allocator) void {
         self.screen = .list;
         self.clearOpenId(alloc);
         self.clearFeedback(alloc);
-        self.log_view.deinit(alloc);
         self.selected_action = null;
         self.detail_action_visible = true;
         self.detail_scroll = 0;
-    }
-
-    pub fn beginLogView(
-        self: *State,
-        alloc: Allocator,
-        request_id: u64,
-        session_id: []const u8,
-        anchor: monitor.LogAnchor,
-        keep_existing_bytes: bool,
-    ) Allocator.Error!void {
-        const sid_copy = try alloc.dupe(u8, session_id);
-        errdefer alloc.free(sid_copy);
-        if (!keep_existing_bytes) {
-            self.log_view.deinit(alloc);
-        } else {
-            if (self.log_view.session_id) |old| alloc.free(old);
-            self.log_view.session_id = null;
-            if (self.log_view.error_message) |msg| alloc.free(msg);
-            self.log_view.error_message = null;
-        }
-        self.log_view.session_id = sid_copy;
-        self.log_view.request_id = request_id;
-        self.log_view.loading = true;
-        self.log_view.anchor = anchor;
-        self.log_view.anchor_pending = false;
-        self.screen = .log_view;
-    }
-
-    /// Applies a completed background log-page load iff `self.screen == .log_view`
-    /// and `load.request_id` matches the active viewer token. Returns true when
-    /// the viewer state changed.
-    pub fn applyLogLoad(self: *State, alloc: Allocator, load: monitor.CompletedLogLoad) Allocator.Error!bool {
-        if (!self.active or self.screen != .log_view or self.log_view.request_id != load.request_id) {
-            return false;
-        }
-        if (self.log_view.error_message) |msg| {
-            alloc.free(msg);
-            self.log_view.error_message = null;
-        }
-        if (self.log_view.bytes) |b| {
-            alloc.free(b);
-            self.log_view.bytes = null;
-        }
-        self.log_view.loading = false;
-        switch (load.result) {
-            .loaded => |page| {
-                self.log_view.bytes = if (page.bytes.len > 0) try alloc.dupe(u8, page.bytes) else null;
-                self.log_view.window_start = page.window_start;
-                self.log_view.window_end = page.window_end;
-                self.log_view.total_bytes = page.total_bytes;
-                self.log_view.older_bytes = page.older_bytes;
-                self.log_view.current_bytes = page.current_bytes;
-                self.log_view.anchor = load.anchor;
-                self.log_view.anchor_pending = true;
-                self.log_view.scroll = 0;
-            },
-            .missing => {
-                self.log_view.window_start = 0;
-                self.log_view.window_end = 0;
-                self.log_view.total_bytes = 0;
-                self.log_view.older_bytes = 0;
-                self.log_view.current_bytes = 0;
-                self.log_view.error_message = try alloc.dupe(u8, "No log output available yet.");
-            },
-            .unsafe_path => {
-                self.log_view.window_start = 0;
-                self.log_view.window_end = 0;
-                self.log_view.total_bytes = 0;
-                self.log_view.older_bytes = 0;
-                self.log_view.current_bytes = 0;
-                self.log_view.error_message = try alloc.dupe(u8, "Log file could not be opened safely (only regular log files are readable).");
-            },
-            .unreadable => {
-                self.log_view.window_start = 0;
-                self.log_view.window_end = 0;
-                self.log_view.total_bytes = 0;
-                self.log_view.older_bytes = 0;
-                self.log_view.current_bytes = 0;
-                self.log_view.error_message = try alloc.dupe(u8, "Log file could not be read.");
-            },
-        }
-        return true;
-    }
-
-    pub fn closeLogView(self: *State, alloc: Allocator) void {
-        self.log_view.deinit(alloc);
-        self.screen = .detail;
-    }
-
-    pub fn beginEditInterval(self: *State, alloc: Allocator) void {
-        self.screen = .edit_interval;
-        self.clearFeedback(alloc);
-    }
-
-    pub fn cancelEditInterval(self: *State, alloc: Allocator) void {
-        self.screen = .detail;
-        self.clearFeedback(alloc);
     }
 
     pub fn close(self: *State, alloc: Allocator) void {
@@ -918,7 +737,6 @@ test "replaceRows keeps selection on the same monitor id when an earlier monitor
 
 test "monitor controls: menu actions, stopping state, filtered selection preservation, and anti-stale-action safety" {
     const alloc = std.testing.allocator;
-    var act_buf: [max_actions]Action = undefined;
     var sum_buf: [256]u8 = undefined;
 
     const stopping_watch = Row{
@@ -929,7 +747,7 @@ test "monitor controls: menu actions, stopping state, filtered selection preserv
         .status = .stopping,
         .stop_detail = @constCast("StopTimedOut"),
     };
-    try std.testing.expectEqualSlices(Action, &.{.stop}, actionsFor(stopping_watch, &act_buf));
+    try std.testing.expectEqualSlices(Action, &.{.stop}, actionsFor(stopping_watch));
     try std.testing.expectEqualStrings("stopping (StopTimedOut) · 0/100", formatSummary(&sum_buf, stopping_watch));
 
     // Preserve selection inside filtered rows when searching.
@@ -951,7 +769,7 @@ test "monitor controls: menu actions, stopping state, filtered selection preserv
     const kept = filterTabRows(state.rows, .active, "prod", &fbuf);
     try std.testing.expectEqualStrings("mon-3", kept[state.selected].id);
 
-    // Anti-stale-action: Stop selected on running mon-3 must NOT turn into Restart if mon-3 ends in background.
+    // Anti-stale-action: Stop selected on running mon-3 clears to null if mon-3 ends in background.
     try state.openDetail(alloc, kept[0]);
     try std.testing.expectEqual(@as(?Action, .stop), state.selected_action);
 
@@ -962,6 +780,7 @@ test "monitor controls: menu actions, stopping state, filtered selection preserv
     state.replaceRows(alloc, ended_update, "prod");
     try std.testing.expectEqual(Screen.detail, state.screen);
     try std.testing.expectEqual(@as(?Action, null), state.selected_action);
+    try std.testing.expect(!state.detail_action_visible);
 
     // If mon-1 had Stop selected while running and becomes paused, Stop stays Stop (never becomes Resume).
     try state.openDetail(alloc, state.rows[0]);
@@ -1116,9 +935,8 @@ test "monitor details: formatListSummary and matchesFilter expose live states, c
     try std.testing.expect(matchesFilter(stream, "watching"));
 }
 
-test "monitor log: View log appears after existing actions for live, paused, stopping, and ended watches with logs, never reminders" {
+test "monitor controls depend on status and ended monitors are read-only" {
     const alloc = std.testing.allocator;
-    var act_buf: [max_actions]Action = undefined;
 
     const live_sched = Row{
         .id = @constCast("mon-1"),
@@ -1128,7 +946,8 @@ test "monitor log: View log appears after existing actions for live, paused, sto
         .status = .running,
         .has_log_file = true,
     };
-    try std.testing.expectEqualSlices(Action, &.{ .stop, .pause, .check_now, .change_interval, .view_log }, actionsFor(live_sched, &act_buf));
+    try std.testing.expectEqualSlices(Action, &.{ .stop, .pause, .check_now }, actionsFor(live_sched));
+    try std.testing.expect(hasActions(live_sched));
 
     const live_stream = Row{
         .id = @constCast("mon-2"),
@@ -1138,29 +957,9 @@ test "monitor log: View log appears after existing actions for live, paused, sto
         .status = .running,
         .has_log_file = true,
     };
-    try std.testing.expectEqualSlices(Action, &.{ .stop, .pause, .view_log }, actionsFor(live_stream, &act_buf));
+    try std.testing.expectEqualSlices(Action, &.{ .stop, .pause }, actionsFor(live_stream));
 
-    const paused_stream = Row{
-        .id = @constCast("mon-2"),
-        .label = @constCast("watch"),
-        .kind = .stream,
-        .body = @constCast("tail -f log"),
-        .status = .paused,
-        .has_log_file = true,
-    };
-    try std.testing.expectEqualSlices(Action, &.{ .@"resume", .stop, .view_log }, actionsFor(paused_stream, &act_buf));
-
-    const ended_stream = Row{
-        .id = @constCast("mon-2"),
-        .label = @constCast("watch"),
-        .kind = .stream,
-        .body = @constCast("tail -f log"),
-        .status = .ended,
-        .has_log_file = true,
-    };
-    try std.testing.expectEqualSlices(Action, &.{ .restart, .view_log }, actionsFor(ended_stream, &act_buf));
-
-    const reminder_row = Row{
+    const live_reminder = Row{
         .id = @constCast("mon-3"),
         .label = @constCast("rem"),
         .kind = .reminder,
@@ -1168,48 +967,46 @@ test "monitor log: View log appears after existing actions for live, paused, sto
         .status = .running,
         .has_log_file = true,
     };
-    try std.testing.expectEqualSlices(Action, &.{ .stop, .pause, .change_interval }, actionsFor(reminder_row, &act_buf));
+    try std.testing.expectEqualSlices(Action, &.{ .stop, .pause }, actionsFor(live_reminder));
 
-    // Stale request ID is ignored by applyLogLoad and closeLogView frees bytes cleanly.
-    var state: State = .{ .active = true, .screen = .detail };
+    for ([_]monitor.SourceKind{ .stream, .scheduled_command, .reminder }) |kind| {
+        const paused = Row{
+            .id = @constCast("mon-p"),
+            .label = @constCast("paused"),
+            .kind = kind,
+            .body = @constCast("echo ok"),
+            .status = .paused,
+            .has_log_file = true,
+        };
+        try std.testing.expectEqualSlices(Action, &.{ .@"resume", .stop }, actionsFor(paused));
+
+        const ended = Row{
+            .id = @constCast("mon-e"),
+            .label = @constCast("ended"),
+            .kind = kind,
+            .body = @constCast("echo ok"),
+            .status = .ended,
+            .stop_reason = .user_stopped,
+            .has_log_file = true,
+        };
+        try std.testing.expectEqualSlices(Action, &.{}, actionsFor(ended));
+        try std.testing.expect(!hasActions(ended));
+        try std.testing.expectEqual(@as(?usize, null), actionIndex(ended, .stop));
+        try std.testing.expectEqual(@as(?usize, null), actionIndex(ended, .@"resume"));
+    }
+
+    // Opening detail on an ended monitor selects no action and marks no action visible.
+    var state: State = .{ .active = true, .tab = .recent };
     defer state.deinit(alloc);
-    try state.beginLogView(alloc, 7, "sess-1", .tail, false);
-    const stale_bytes = try alloc.dupe(u8, "stale");
-    const stale_load: monitor.CompletedLogLoad = .{
-        .request_id = 6,
-        .anchor = .tail,
-        .result = .{ .loaded = .{
-            .bytes = stale_bytes,
-            .window_start = 0,
-            .window_end = stale_bytes.len,
-            .total_bytes = stale_bytes.len,
-            .older_bytes = 0,
-            .current_bytes = stale_bytes.len,
-        } },
-    };
-    defer stale_load.deinit(alloc);
-    try std.testing.expect(!(try state.applyLogLoad(alloc, stale_load)));
-    try std.testing.expect(state.log_view.loading);
-    try std.testing.expect(state.log_view.bytes == null);
-
-    const fresh_bytes = try alloc.dupe(u8, "fresh\n");
-    const fresh_load: monitor.CompletedLogLoad = .{
-        .request_id = 7,
-        .anchor = .tail,
-        .result = .{ .loaded = .{
-            .bytes = fresh_bytes,
-            .window_start = 0,
-            .window_end = fresh_bytes.len,
-            .total_bytes = fresh_bytes.len,
-            .older_bytes = 0,
-            .current_bytes = fresh_bytes.len,
-        } },
-    };
-    defer fresh_load.deinit(alloc);
-    try std.testing.expect(try state.applyLogLoad(alloc, fresh_load));
-    try std.testing.expect(!state.log_view.loading);
-    try std.testing.expectEqualStrings("fresh\n", state.log_view.bytes.?);
-    state.closeLogView(alloc);
+    state.rows = try alloc.alloc(Row, 1);
+    state.rows[0] = try testRow(alloc, "mon-9", "done", .scheduled_command, .ended);
+    state.rows[0].stop_reason = .command_ended;
+    try state.openDetail(alloc, state.rows[0]);
     try std.testing.expectEqual(Screen.detail, state.screen);
-    try std.testing.expect(state.log_view.bytes == null);
+    try std.testing.expectEqual(@as(?Action, null), state.selected_action);
+    try std.testing.expect(!state.detail_action_visible);
+
+    state.syncOpenSelection(state.rows[0], .stop);
+    try std.testing.expectEqual(@as(?Action, null), state.selected_action);
+    try std.testing.expect(!state.detail_action_visible);
 }

@@ -290,23 +290,31 @@ pub fn defaultPauseReason(kind: PauseKind, entry_kind: ?EntryKind) []const u8 {
     };
 }
 
-/// Builds the canonical `monitor` start arguments JSON for a command monitor
-/// (`.stream` or `.scheduled_command`) to pass to noninteractive readmission.
+/// Build start arguments for permission checks. Preserve an original
+/// reminder verbatim because its bytes identify the saved permission.
 /// Caller owns the returned slice.
-pub fn buildCommandStartArgsJson(alloc: Allocator, entry: Entry) Allocator.Error![]u8 {
+pub fn buildStartArgsJson(alloc: Allocator, entry: Entry) ![]u8 {
+    if (entry.kind == .reminder) {
+        if (entry.start_args_json) |raw| {
+            if (!startArgsMatchesReminder(alloc, raw, entry)) return error.InvalidReminder;
+            return alloc.dupe(u8, raw);
+        }
+    }
     var out: std.Io.Writer.Allocating = .init(alloc);
     errdefer out.deinit();
     var json: std.json.Stringify = .{ .writer = &out.writer };
-    writeCommandStartArgs(&json, entry) catch return error.OutOfMemory;
+    writeStartArgs(&json, entry) catch return error.OutOfMemory;
     return out.toOwnedSlice();
 }
 
-fn writeCommandStartArgs(json: *std.json.Stringify, entry: Entry) std.Io.Writer.Error!void {
+fn writeStartArgs(json: *std.json.Stringify, entry: Entry) std.Io.Writer.Error!void {
     try json.beginObject();
     try writeField(json, "action", @as([]const u8, "start"));
-    try writeField(json, "command", entry.command);
+    if (entry.kind != .reminder) try writeField(json, "command", entry.command);
     if (entry.every) |v| try writeField(json, "every", v);
-    if (entry.until) |v| try writeField(json, "until", v);
+    if (entry.kind == .reminder) {
+        if (entry.prompt) |v| try writeField(json, "prompt", v);
+    } else if (entry.until) |v| try writeField(json, "until", v);
     if (entry.label.len > 0) try writeField(json, "label", entry.label);
     try json.endObject();
 }
@@ -1660,8 +1668,8 @@ test "v2 snapshot history and details round-trip losslessly including high-bit f
     try std.testing.expectEqual(@as(u64, 6), hist_status.loaded.next_id);
     try std.testing.expectEqualDeep(@as([]const EndedItem, &recent), hist_status.loaded.recent);
 
-    // buildCommandStartArgsJson matches exact compact JSON layout.
-    const cmd_args = try buildCommandStartArgsJson(alloc, .{
+    // Preserve compact JSON for command permission checks.
+    const cmd_args = try buildStartArgsJson(alloc, .{
         .id = "mon-1",
         .label = "ci",
         .command = "echo \"ok\"",

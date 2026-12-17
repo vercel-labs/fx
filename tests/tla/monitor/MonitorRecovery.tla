@@ -2,8 +2,8 @@
 (***************************************************************************)
 (* Formal model of monitor state recovery and automatic upgrade relaunch   *)
 (* across interleaved close, crash, reopen, duplicate ticks, cancellation, *)
-(* delayed stale delivery, save failure, policy change, schedule edits,    *)
-(* and /fork (R3.3, R3.4, R3.5, R3.6, R3.7, R4.1, R4.4).                   *)
+(* delayed stale delivery, save failure, policy change, and /fork          *)
+(* (R3.3, R3.4, R3.5, R3.6, R3.7, R4.1, R4.4).                             *)
 (*                                                                         *)
 (* Design A models the snapshot in src/core/monitor/saved.zig. The legacy  *)
 (* path in src/core/app/app_monitor_runtime.zig still posts a restart note *)
@@ -53,9 +53,7 @@ Mutants == {
     "overdue_burst",
     "upgrade_during_busy",
     "upgrade_during_inflight",
-    "upgrade_unsafe_stream",
-    "edit_while_inflight",
-    "edit_changes_watch"
+    "upgrade_unsafe_stream"
 }
 
 ASSUME /\ Design \in Designs
@@ -80,24 +78,22 @@ UpgradeStates == {"none", "waiting", "drained_stream"}
 
 EmptyState ==
     [kind |-> "none", watch |-> "none", inFlight |-> FALSE, safe |-> TRUE,
-     nextDue |-> 0, slot |-> 0, ver |-> 0]
+     nextDue |-> 0, slot |-> 0]
 
 LegacyState ==
     [kind |-> "legacy", watch |-> "active", inFlight |-> FALSE, safe |-> FALSE,
-     nextDue |-> 0, slot |-> 0, ver |-> 1]
+     nextDue |-> 0, slot |-> 0]
 
 NoMsg == [gen |-> 0, slot |-> 0]
 
 ApplyOp(st, e) ==
     CASE e.op = "init_pending" ->
             [kind |-> e.kind, watch |-> "pending", inFlight |-> FALSE, safe |-> e.safe,
-             nextDue |-> e.due, slot |-> 0, ver |-> 1]
+             nextDue |-> e.due, slot |-> 0]
       [] e.op = "watch" ->
             [st EXCEPT !.watch = e.watch, !.inFlight = e.inFlight, !.slot = e.slot]
       [] e.op = "tick" ->
             [st EXCEPT !.inFlight = e.inFlight, !.nextDue = e.due, !.slot = e.slot]
-      [] e.op = "edit" ->
-            [st EXCEPT !.ver = e.ver]
       [] e.op = "retire_legacy" ->
             EmptyState
 
@@ -121,12 +117,12 @@ vars == <<live, disk, committed, env, inTransit, obs>>
 
 StateSet ==
     [kind: Kinds, watch: DiskWatchStates, inFlight: BOOLEAN, safe: BOOLEAN,
-     nextDue: 0..(MaxTime + Interval), slot: 0..MaxSlots, ver: 0..2]
+     nextDue: 0..(MaxTime + Interval), slot: 0..MaxSlots]
 
 TypeOK ==
     /\ live \in [sess: Sessions, needsReconcile: BOOLEAN, kind: LiveKinds,
                  watch: WatchStates, inFlight: BOOLEAN, safe: BOOLEAN,
-                 nextDue: 0..(MaxTime + Interval), slot: 0..MaxSlots, ver: 0..2,
+                 nextDue: 0..(MaxTime + Interval), slot: 0..MaxSlots,
                  gen: 0..MaxGen, stopAcked: BOOLEAN, legacyQueued: BOOLEAN,
                  upgrade: UpgradeStates]
     /\ disk.snap \in StateSet
@@ -141,14 +137,14 @@ TypeOK ==
 ClearLive(s) ==
     [live EXCEPT !.sess = s, !.needsReconcile = (s = "S1"), !.kind = "none",
                  !.watch = "none", !.inFlight = FALSE, !.safe = TRUE,
-                 !.nextDue = 0, !.slot = 0, !.ver = 0, !.stopAcked = FALSE,
+                 !.nextDue = 0, !.slot = 0, !.stopAcked = FALSE,
                  !.legacyQueued = FALSE, !.upgrade = "none"]
 
 Init ==
     \E initDisk \in {EmptyState, LegacyState}, initPolicy \in Policies :
         /\ live = [sess |-> "none", needsReconcile |-> FALSE, kind |-> "none",
                    watch |-> "none", inFlight |-> FALSE, safe |-> TRUE,
-                   nextDue |-> 0, slot |-> 0, ver |-> 0, gen |-> 0,
+                   nextDue |-> 0, slot |-> 0, gen |-> 0,
                    stopAcked |-> FALSE, legacyQueued |-> FALSE, upgrade |-> "none"]
         /\ disk = [snap |-> initDisk, base |-> initDisk, journal |-> <<>>]
         /\ committed = initDisk
@@ -202,7 +198,7 @@ ReconcileReopen ==
             IF Mutant = "legacy_auto_restore" THEN
                 /\ live' = [live EXCEPT !.needsReconcile = FALSE, !.kind = "stream",
                                         !.watch = "active", !.inFlight = TRUE,
-                                        !.safe = FALSE, !.ver = 1]
+                                        !.safe = FALSE]
                 /\ obs' = [obs EXCEPT !.activeRuns = IF @ < 2 THEN @ + 1 ELSE 2]
                 /\ UNCHANGED <<disk, committed, env, inTransit>>
             ELSE
@@ -214,13 +210,13 @@ ReconcileReopen ==
                 /\ live' = [live EXCEPT !.needsReconcile = FALSE, !.kind = d.kind,
                                         !.watch = "active", !.inFlight = FALSE,
                                         !.safe = d.safe, !.nextDue = d.nextDue,
-                                        !.slot = d.slot, !.ver = d.ver]
+                                        !.slot = d.slot]
                 /\ UNCHANGED <<disk, committed, env, inTransit, obs>>
             ELSE
                 /\ live' = [live EXCEPT !.needsReconcile = FALSE, !.kind = d.kind,
                                         !.watch = d.watch, !.inFlight = FALSE,
                                         !.safe = d.safe, !.nextDue = d.nextDue,
-                                        !.slot = d.slot, !.ver = d.ver,
+                                        !.slot = d.slot,
                                         !.stopAcked = (d.watch = "stopped")]
                 /\ UNCHANGED <<disk, committed, env, inTransit, obs>>
 
@@ -229,7 +225,7 @@ ReconcileReopen ==
                 /\ live' = [live EXCEPT !.needsReconcile = FALSE, !.kind = d.kind,
                                         !.watch = "active", !.inFlight = TRUE,
                                         !.safe = d.safe, !.nextDue = d.nextDue,
-                                        !.slot = d.slot, !.ver = d.ver]
+                                        !.slot = d.slot]
                 /\ obs' = [obs EXCEPT !.activeRuns = IF @ < 2 THEN @ + 1 ELSE 2]
                 /\ UNCHANGED <<disk, committed, env, inTransit>>
             ELSE
@@ -240,7 +236,7 @@ ReconcileReopen ==
                    /\ live' = [live EXCEPT !.needsReconcile = FALSE, !.kind = d.kind,
                                            !.watch = "paused", !.inFlight = FALSE,
                                            !.safe = d.safe, !.nextDue = d.nextDue,
-                                           !.slot = d.slot, !.ver = d.ver]
+                                           !.slot = d.slot]
                    /\ UNCHANGED <<env, inTransit, obs>>
                 \/ /\ WriteFail
                    /\ UNCHANGED <<live, env, inTransit, obs>>
@@ -250,7 +246,7 @@ ReconcileReopen ==
                 /\ live' = [live EXCEPT !.needsReconcile = FALSE, !.kind = d.kind,
                                         !.watch = "active", !.inFlight = FALSE,
                                         !.safe = d.safe, !.nextDue = d.nextDue,
-                                        !.slot = d.slot, !.ver = d.ver]
+                                        !.slot = d.slot]
                 /\ UNCHANGED <<disk, committed, env, inTransit, obs>>
             ELSE
                 LET op == [op |-> "watch", watch |-> "paused", inFlight |-> FALSE, slot |-> d.slot]
@@ -260,7 +256,7 @@ ReconcileReopen ==
                    /\ live' = [live EXCEPT !.needsReconcile = FALSE, !.kind = d.kind,
                                            !.watch = "paused", !.inFlight = FALSE,
                                            !.safe = d.safe, !.nextDue = d.nextDue,
-                                           !.slot = d.slot, !.ver = d.ver]
+                                           !.slot = d.slot]
                    /\ UNCHANGED <<env, inTransit, obs>>
                 \/ /\ WriteFail
                    /\ UNCHANGED <<live, env, inTransit, obs>>
@@ -278,7 +274,7 @@ ReconcileReopen ==
                        /\ live' = [live EXCEPT !.needsReconcile = FALSE, !.kind = d.kind,
                                                !.watch = "active", !.inFlight = FALSE,
                                                !.safe = TRUE, !.nextDue = d.nextDue,
-                                               !.slot = d.slot, !.ver = d.ver, !.gen = nextGen]
+                                               !.slot = d.slot, !.gen = nextGen]
                        /\ obs' = [obs EXCEPT !.events = IF @ < 10 THEN @ + 1 ELSE 10,
                                              !.reminderEvents = IF @ < 10 THEN @ + 1 ELSE 10,
                                              !.lastAcceptedGen = nextGen]
@@ -292,7 +288,7 @@ ReconcileReopen ==
                           /\ live' = [live EXCEPT !.needsReconcile = FALSE, !.kind = "stream",
                                                   !.watch = "active", !.inFlight = TRUE,
                                                   !.safe = TRUE, !.nextDue = 0,
-                                                  !.slot = nextSlot, !.ver = d.ver, !.gen = nextGen]
+                                                  !.slot = nextSlot, !.gen = nextGen]
                           /\ inTransit' = [gen |-> nextGen, slot |-> nextSlot]
                           /\ obs' = [obs EXCEPT !.activeRuns = IF @ < 2 THEN @ + 1 ELSE 2,
                                                 !.slotDeliveries = 0]
@@ -304,7 +300,7 @@ ReconcileReopen ==
                        /\ live' = [live EXCEPT !.needsReconcile = FALSE, !.kind = d.kind,
                                                !.watch = "active", !.inFlight = FALSE,
                                                !.safe = TRUE, !.nextDue = d.nextDue,
-                                               !.slot = d.slot, !.ver = d.ver, !.gen = nextGen]
+                                               !.slot = d.slot, !.gen = nextGen]
                        /\ UNCHANGED <<disk, committed, env, inTransit, obs>>
 
 \* 3. Deliver legacy old record to agent as data only, retiring it durably.
@@ -337,13 +333,13 @@ RecordPendingStart ==
                nextGen == live.gen + 1
                op == [op |-> "init_pending", kind |-> k, safe |-> isSafe, due |-> due]
                nextState == [kind |-> k, watch |-> "pending", inFlight |-> FALSE,
-                             safe |-> isSafe, nextDue |-> due, slot |-> 0, ver |-> 1]
+                             safe |-> isSafe, nextDue |-> due, slot |-> 0]
            IN
            IF Mutant = "launch_before_record" /\ k \in {"stream", "sched"} THEN
                \* Launches directly without confirming durable "pending" record first.
                /\ live' = [live EXCEPT !.kind = k, !.watch = "active", !.inFlight = TRUE,
                                        !.safe = isSafe, !.nextDue = due, !.slot = 1,
-                                       !.ver = 1, !.gen = nextGen, !.stopAcked = FALSE]
+                                       !.gen = nextGen, !.stopAcked = FALSE]
                /\ inTransit' = [gen |-> nextGen, slot |-> 1]
                /\ obs' = [obs EXCEPT !.activeRuns = IF @ < 2 THEN @ + 1 ELSE 2,
                                      !.slotDeliveries = 0]
@@ -352,7 +348,7 @@ RecordPendingStart ==
                \/ /\ WriteSuccess(op, nextState)
                   /\ live' = [live EXCEPT !.kind = k, !.watch = "pending", !.inFlight = FALSE,
                                           !.safe = isSafe, !.nextDue = due, !.slot = 0,
-                                          !.ver = 1, !.gen = nextGen, !.stopAcked = FALSE]
+                                          !.gen = nextGen, !.stopAcked = FALSE]
                   /\ UNCHANGED <<env, inTransit, obs>>
                \/ /\ WriteFail
                   /\ UNCHANGED <<live, env, inTransit, obs>>
@@ -509,35 +505,7 @@ CompleteCmdRun ==
        \/ /\ WriteFail
           /\ UNCHANGED <<live, env, inTransit, obs>>
 
-\* 8. Separate schedule edit (independent of watch state unless command is in flight).
-EditSchedule ==
-    /\ live.sess = "S1"
-    /\ env.owner = "p1"
-    /\ ~live.needsReconcile
-    /\ live.watch \in {"active", "paused"}
-    /\ live.kind \in {"sched", "reminder"}
-    /\ live.ver < 2
-    /\ LET d == DiskView(disk)
-           nextVer == live.ver + 1
-       IN
-       IF live.inFlight THEN
-           /\ Mutant = "edit_while_inflight"
-           /\ live' = [live EXCEPT !.ver = nextVer]
-           /\ UNCHANGED <<disk, committed, env, inTransit, obs>>
-       ELSE IF Mutant = "edit_changes_watch" /\ live.watch = "paused" THEN
-           /\ live' = [live EXCEPT !.watch = "active", !.ver = nextVer]
-           /\ UNCHANGED <<disk, committed, env, inTransit, obs>>
-       ELSE
-           LET op == [op |-> "edit", ver |-> nextVer]
-               nextState == [d EXCEPT !.ver = nextVer]
-           IN
-           \/ /\ WriteSuccess(op, nextState)
-              /\ live' = [live EXCEPT !.ver = nextVer]
-              /\ UNCHANGED <<env, inTransit, obs>>
-           \/ /\ WriteFail
-              /\ UNCHANGED <<live, env, inTransit, obs>>
-
-\* 9. Automatic upgrade / relaunch flow (separate from schedule edits).
+\* 8. Automatic upgrade / relaunch flow.
 RequestAutoUpgrade ==
     /\ live.sess = "S1"
     /\ env.owner = "p1"
@@ -804,7 +772,6 @@ Next ==
     \/ LaunchPending
     \/ DueTick
     \/ CompleteCmdRun
-    \/ EditSchedule
     \/ RequestAutoUpgrade
     \/ CancelAutoUpgrade
     \/ DrainSafeStreamForUpgrade
@@ -944,8 +911,15 @@ AutoUpgradeSafe ==
            /\ (live.watch = "active" /\ live.kind = "stream" =>
                    live.safe /\ ~DiskView(disk).inFlight) ]_vars
 
-ScheduleEditSafe ==
-    [][ (live.sess = "S1" /\ ~live.needsReconcile /\ live'.sess = "S1" /\
-         live.kind \in {"sched", "reminder"} /\ live'.ver > live.ver)
-        => (~live.inFlight /\ live'.watch = live.watch) ]_vars
+\* No user command or recovery transition restarts a stopped watch without an
+\* ordinary new start from empty state (`RecordPendingStart`).
+StoppedNeverRestarts ==
+    [][ (live.watch = "stopped" \/ DiskView(disk).watch = "stopped")
+        => /\ live'.watch \in {"none", "stopped"}
+           /\ ~live'.inFlight
+           /\ DiskView(disk').watch = "stopped"
+           /\ ~DiskView(disk').inFlight
+           /\ obs'.activeRuns = 0
+           /\ obs'.events = obs.events
+           /\ obs'.reminderEvents = obs.reminderEvents ]_vars
 =============================================================================

@@ -27,7 +27,6 @@ const app_permission_runtime = @import("app_permission_runtime.zig");
 const app_session_runtime = @import("app_session_runtime.zig");
 const monitor_menu_presentation = @import("../../ui/footer/monitor_menu_presentation.zig");
 const picker_presentation = @import("../../ui/footer/picker_presentation.zig");
-const shell_runtime = @import("../../ui/shell_runtime.zig");
 const types = @import("../shared/types.zig");
 
 const event = monitor.event;
@@ -169,7 +168,7 @@ pub fn Runtime(comptime App: type) type {
                         return;
                     },
                     .keep_paused => |why| why,
-                    .needs_admission => switch (app_monitor_actions.Runtime(App).admit(app, agent, arena.allocator(), entry, null)) {
+                    .needs_admission => switch (app_monitor_actions.Runtime(App).admit(app, agent, arena.allocator(), entry)) {
                         .refused => |denial| denial.reason,
                         .reminder => null,
                         .command => |cfg| blk: {
@@ -326,7 +325,7 @@ pub fn Runtime(comptime App: type) type {
             var adm_arena_state = std.heap.ArenaAllocator.init(app.alloc);
             defer adm_arena_state.deinit();
             const adm_arena = adm_arena_state.allocator();
-            return app_monitor_actions.Runtime(App).admit(app, agent, adm_arena, entry, null) == .command;
+            return app_monitor_actions.Runtime(App).admit(app, agent, adm_arena, entry) == .command;
         }
 
         /// Flushes any unsaved monitor record change for `agent`'s `session_id`
@@ -460,12 +459,11 @@ pub fn Runtime(comptime App: type) type {
             const count_changed = agent.monitors.takeCountChange();
             const menu_changed = agent.monitors.takeMenuChange();
             if (agent == agents.screenAgentOf(app)) {
-                const log_changed = drainCompletedLogLoad(app, agent);
                 const hint_changed = syncDetailActionVisibility(app);
                 if (menu_changed and menuActive(app)) {
                     refreshMenuIfOpen(app);
                     requestFooter(app);
-                } else if (log_changed or hint_changed) {
+                } else if (hint_changed) {
                     requestFooter(app);
                 } else if (tickMenuLiveTime(app, now_ms)) {
                     requestFooter(app);
@@ -498,33 +496,6 @@ pub fn Runtime(comptime App: type) type {
                 }
             }
             requestFooter(app);
-        }
-
-        fn drainCompletedLogLoad(app: *App, agent: *AppAgent) bool {
-            if (comptime !has_menu) return false;
-            var changed = false;
-            if (app.monitor_menu.active and app.monitor_menu.screen == .log_view) {
-                const cur_sid = logSessionId(app, agent);
-                const view_sid = app.monitor_menu.log_view.session_id;
-                const session_mismatch = if (view_sid) |vs|
-                    (cur_sid == null or !std.mem.eql(u8, vs, cur_sid.?))
-                else
-                    true;
-                if (session_mismatch) {
-                    agent.monitors.cancelLogRequest();
-                    app.monitor_menu.closeLogView(app.alloc);
-                    changed = true;
-                }
-            }
-            if (agent.monitors.takeCompletedLogLoad()) |load| {
-                defer load.deinit(agent.monitors.alloc);
-                if (app.monitor_menu.active and app.monitor_menu.screen == .log_view) {
-                    if (app.monitor_menu.applyLogLoad(app.alloc, load) catch false) {
-                        changed = true;
-                    }
-                }
-            }
-            return changed;
         }
 
         fn drainPauseNotices(app: *App, agent: *AppAgent) void {
@@ -597,7 +568,6 @@ pub fn Runtime(comptime App: type) type {
             const shown = agents.screenAgentOf(app);
             if (comptime !@hasField(@TypeOf(shown.*), "monitors")) return;
             Agents.clearMonitorDetailReturn(app);
-            shown.monitors.cancelLogRequest();
             app.monitor_menu.close(app.alloc);
             app.monitor_menu.active = true;
             _ = shown.monitors.takeMenuChange();
@@ -612,8 +582,8 @@ pub fn Runtime(comptime App: type) type {
             if (comptime !has_menu) return false;
             const shown = agents.screenAgentOf(app);
             if (comptime !@hasField(@TypeOf(shown.*), "monitors")) return false;
-            const home = io_mod.homeDir();
-            const session_id = Session.activeSessionId(shown);
+            const home = logHomeDir(app);
+            const session_id = logSessionId(app, shown);
             const rows = try shown.monitors.snapshotMenuRows(app.alloc, home, session_id);
             const found_idx: ?usize = for (rows, 0..) |row, idx| {
                 if (row.status != .ended and std.mem.eql(u8, row.id, id)) break idx;
@@ -639,10 +609,6 @@ pub fn Runtime(comptime App: type) type {
 
         pub fn closeMenu(app: *App) void {
             if (comptime !has_menu) return;
-            const shown = agents.screenAgentOf(app);
-            if (comptime @hasField(@TypeOf(shown.*), "monitors")) {
-                shown.monitors.cancelLogRequest();
-            }
             app.monitor_menu.close(app.alloc);
             Agents.clearMonitorDetailReturn(app);
             requestFooter(app);
@@ -674,12 +640,7 @@ pub fn Runtime(comptime App: type) type {
             const home = logHomeDir(app);
             const session_id = logSessionId(app, agent);
             const rows = try agent.monitors.snapshotMenuRows(app.alloc, home, session_id);
-            const was_editing_interval = app.monitor_menu.screen == .edit_interval;
-            const list_filter = if (was_editing_interval) "" else menuFilterText(app);
-            app.monitor_menu.replaceRows(app.alloc, rows, list_filter);
-            if (was_editing_interval and app.monitor_menu.screen != .edit_interval) {
-                clearMenuInput(app);
-            }
+            app.monitor_menu.replaceRows(app.alloc, rows, menuFilterText(app));
             app.monitor_menu.now_ms = now_ms;
             app.monitor_menu.last_time_refresh_ms = now_ms;
             if (app.monitor_menu.active and app.monitor_menu.screen == .list and Agents.hasMonitorDetailReturn(app)) {
@@ -692,7 +653,8 @@ pub fn Runtime(comptime App: type) type {
             if (comptime !has_menu) return false;
             if (!app.monitor_menu.active or app.monitor_menu.screen != .detail) return false;
             const size = detailViewportSize(app);
-            const visible = size.cols > 0 and monitor_menu_presentation.detailActionsFit(size.budget);
+            const has_actions = if (app.monitor_menu.openRow()) |row| monitor.menu.hasActions(row) else false;
+            const visible = has_actions and size.cols > 0 and monitor_menu_presentation.detailActionsFit(size.budget);
             const changed = app.monitor_menu.detail_action_visible != visible;
             app.monitor_menu.detail_action_visible = visible;
             return changed;
@@ -753,12 +715,6 @@ pub fn Runtime(comptime App: type) type {
             }
         }
 
-        fn exitIntervalEdit(app: *App) void {
-            clearMenuInput(app);
-            app.monitor_menu.cancelEditInterval(app.alloc);
-            _ = syncDetailActionVisibility(app);
-        }
-
         pub fn cycleMenuTab(app: *App, delta: i32) bool {
             _ = delta;
             if (comptime !has_menu) return false;
@@ -790,13 +746,7 @@ pub fn Runtime(comptime App: type) type {
                         app.monitor_menu.selected = filtered.len - 1;
                     }
                 },
-                .edit_interval => {
-                    if (app.monitor_menu.feedback_is_error) {
-                        app.monitor_menu.clearFeedback(app.alloc);
-                    }
-                    requestFooter(app);
-                },
-                .detail, .log_view => {},
+                .detail => {},
             }
         }
 
@@ -833,50 +783,9 @@ pub fn Runtime(comptime App: type) type {
                     ) catch return false;
                     _ = syncDetailActionVisibility(app);
                 },
-                .edit_interval => return true,
-                .log_view => {
-                    stepLogView(app, delta, false) catch return false;
-                    return true;
-                },
             }
             requestFooter(app);
             return true;
-        }
-
-        fn stepLogView(app: *App, delta: i32, page_mode: bool) !void {
-            const size = detailViewportSize(app);
-            const action = try monitor_menu_presentation.stepLogNavigation(
-                app.alloc,
-                &app.monitor_menu,
-                size.cols,
-                size.budget,
-                delta,
-                page_mode,
-            );
-            switch (action) {
-                .scrolled => requestFooter(app),
-                .unchanged => {},
-                .load_earlier => |off| {
-                    const shown = agents.screenAgentOf(app);
-                    if (comptime @hasField(@TypeOf(shown.*), "monitors")) {
-                        if (app.monitor_menu.open_id) |id| {
-                            const id_owned = try app.alloc.dupe(u8, id);
-                            defer mem_utils.free(app.alloc, id_owned);
-                            try startLogPageLoad(app, shown, id_owned, .{ .before_offset = off }, .tail, true);
-                        }
-                    }
-                },
-                .load_later => |off| {
-                    const shown = agents.screenAgentOf(app);
-                    if (comptime @hasField(@TypeOf(shown.*), "monitors")) {
-                        if (app.monitor_menu.open_id) |id| {
-                            const id_owned = try app.alloc.dupe(u8, id);
-                            defer mem_utils.free(app.alloc, id_owned);
-                            try startLogPageLoad(app, shown, id_owned, .{ .at_offset = off }, .head, true);
-                        }
-                    }
-                },
-            }
         }
 
         pub fn enterMenuItem(app: *App) !bool {
@@ -901,13 +810,8 @@ pub fn Runtime(comptime App: type) type {
             if (comptime !has_menu) return false;
             if (!app.monitor_menu.active) return false;
             return switch (app.monitor_menu.screen) {
-                .edit_interval => false,
                 .list => if (delta > 0) try enterMenuItem(app) else false,
                 .detail => if (delta < 0) backMenu(app) else false,
-                .log_view => {
-                    try stepLogView(app, delta, true);
-                    return true;
-                },
             };
         }
 
@@ -917,30 +821,11 @@ pub fn Runtime(comptime App: type) type {
             switch (app.monitor_menu.screen) {
                 .list => return false,
                 .detail => {
-                    const shown = agents.screenAgentOf(app);
-                    if (comptime @hasField(@TypeOf(shown.*), "monitors")) {
-                        shown.monitors.cancelLogRequest();
-                    }
                     if (Agents.hasMonitorDetailReturn(app)) {
                         returnToAgentsMenuFromDetail(app);
                         return true;
                     }
                     app.monitor_menu.closeDetail(app.alloc);
-                    requestFooter(app);
-                    return true;
-                },
-                .edit_interval => {
-                    exitIntervalEdit(app);
-                    requestFooter(app);
-                    return true;
-                },
-                .log_view => {
-                    const shown = agents.screenAgentOf(app);
-                    if (comptime @hasField(@TypeOf(shown.*), "monitors")) {
-                        shown.monitors.cancelLogRequest();
-                    }
-                    app.monitor_menu.closeLogView(app.alloc);
-                    _ = syncDetailActionVisibility(app);
                     requestFooter(app);
                     return true;
                 },
@@ -994,33 +879,8 @@ pub fn Runtime(comptime App: type) type {
                             try checkNowFromMenu(app, shown, id_owned);
                             return true;
                         },
-                        .change_interval => {
-                            clearMenuInput(app);
-                            app.monitor_menu.beginEditInterval(app.alloc);
-                            requestFooter(app);
-                            return true;
-                        },
-                        .restart => {
-                            try restartFromMenu(app, shown, id_owned);
-                            return true;
-                        },
-                        .view_log => {
-                            try openLogFromMenu(app, shown, id_owned);
-                            return true;
-                        },
                     }
                 },
-                .edit_interval => {
-                    const shown = agents.screenAgentOf(app);
-                    if (comptime !@hasField(@TypeOf(shown.*), "monitors")) return false;
-                    const id_owned = if (app.monitor_menu.open_id) |id| try app.alloc.dupe(u8, id) else return false;
-                    defer mem_utils.free(app.alloc, id_owned);
-                    const raw_owned = try app.alloc.dupe(u8, menuFilterText(app));
-                    defer mem_utils.free(app.alloc, raw_owned);
-                    try submitIntervalEdit(app, shown, id_owned, raw_owned);
-                    return true;
-                },
-                .log_view => return true,
             }
         }
 
@@ -1033,91 +893,6 @@ pub fn Runtime(comptime App: type) type {
             if (comptime @hasField(App, "test_session_id")) return app.test_session_id;
             if (comptime @hasField(@TypeOf(agent.*), "session_persistence")) return Session.activeSessionId(agent);
             return null;
-        }
-
-        fn openLogFromMenu(app: *App, agent: *AppAgent, id: []const u8) !void {
-            try startLogPageLoad(app, agent, id, .tail, .tail, false);
-        }
-
-        fn startLogPageLoad(
-            app: *App,
-            agent: *AppAgent,
-            id: []const u8,
-            page_req: output_log.PageRequest,
-            anchor: monitor.LogAnchor,
-            keep_existing: bool,
-        ) !void {
-            const home = logHomeDir(app) orelse {
-                try setDetailFeedback(app, "Log file is not available for this monitor.", true);
-                requestFooter(app);
-                return;
-            };
-            const session_id = logSessionId(app, agent) orelse {
-                try setDetailFeedback(app, "Log file is not available for this monitor.", true);
-                requestFooter(app);
-                return;
-            };
-            if (saved.parseMonitorNumber(id) == null) {
-                try setDetailFeedback(app, "Log file is not available for this monitor.", true);
-                requestFooter(app);
-                return;
-            }
-            const registry = &agent.monitors;
-            const request_id = registry.beginLogRequest();
-            try app.monitor_menu.beginLogView(app.alloc, request_id, session_id, anchor, keep_existing);
-            requestFooter(app);
-
-            const reg_alloc = registry.alloc;
-            const home_copy = try reg_alloc.dupe(u8, home);
-            errdefer mem_utils.free(reg_alloc, home_copy);
-            const session_copy = try reg_alloc.dupe(u8, session_id);
-            errdefer mem_utils.free(reg_alloc, session_copy);
-            const id_copy = try reg_alloc.dupe(u8, id);
-            errdefer mem_utils.free(reg_alloc, id_copy);
-
-            if (comptime @hasField(@TypeOf(agent.*), "managed_executions")) {
-                agent.managed_executions.startBackground(loadLogPageTask, .{
-                    registry,
-                    reg_alloc,
-                    request_id,
-                    home_copy,
-                    session_copy,
-                    id_copy,
-                    page_req,
-                    anchor,
-                }) catch |err| {
-                    mem_utils.free(reg_alloc, home_copy);
-                    mem_utils.free(reg_alloc, session_copy);
-                    mem_utils.free(reg_alloc, id_copy);
-                    debug_trace.logf("monitor", "event=log_load_bg_failed id={s} err={s}", .{ monitor.traceId(id), @errorName(err) });
-                    _ = registry.finishLogRequest(request_id, anchor, .unreadable);
-                    requestFooter(app);
-                    return;
-                };
-            } else {
-                loadLogPageTask(registry, reg_alloc, request_id, home_copy, session_copy, id_copy, page_req, anchor);
-            }
-        }
-
-        fn loadLogPageTask(
-            registry: *monitor.Registry,
-            alloc: std.mem.Allocator,
-            request_id: u64,
-            home: []u8,
-            session_id: []u8,
-            monitor_id: []u8,
-            page_req: output_log.PageRequest,
-            anchor: monitor.LogAnchor,
-        ) void {
-            defer {
-                mem_utils.free(alloc, home);
-                mem_utils.free(alloc, session_id);
-                mem_utils.free(alloc, monitor_id);
-            }
-            const result = output_log.readPage(alloc, home, session_id, monitor_id, page_req) catch output_log.PageResult.unreadable;
-            if (registry.finishLogRequest(request_id, anchor, result)) {
-                shell_runtime.wakeLoop();
-            }
         }
 
         fn pauseFromMenu(app: *App, agent: *AppAgent, id: []const u8) !void {
@@ -1163,9 +938,14 @@ pub fn Runtime(comptime App: type) type {
 
         fn resumeFromMenu(app: *App, agent: *AppAgent, id: []const u8) !void {
             const registry = &agent.monitors;
-            const res = try registry.requestResume(app.alloc, id);
-            switch (res) {
-                .needs_admission => |req| try enqueueAdmissionRequest(app, agent, req),
+            switch (try registry.queueResume(id)) {
+                .queued => {
+                    debug_trace.logf("monitor", "event=control_queued action=resume id={s}", .{monitor.traceId(id)});
+                    try setDetailFeedback(app, "Checking permission...", false);
+                },
+                .already_queued => {
+                    try setDetailFeedback(app, "An action for this monitor is already queued.", true);
+                },
                 .stopping => {
                     try refreshMenuRows(app, agent);
                     try setDetailFeedback(app, "Wait for this monitor to finish stopping.", true);
@@ -1195,74 +975,6 @@ pub fn Runtime(comptime App: type) type {
                 try setDetailFeedback(app, msg, true);
             }
             requestFooter(app);
-        }
-
-        fn submitIntervalEdit(app: *App, agent: *AppAgent, id: []const u8, raw_every: []const u8) !void {
-            const registry = &agent.monitors;
-            const res = try registry.requestChangeInterval(app.alloc, id, raw_every);
-            switch (res) {
-                .invalid_format => {
-                    try app.monitor_menu.setFeedback(app.alloc, "Invalid interval: use <number><s|m|h|d>, e.g. 5m.", true);
-                },
-                .out_of_range => {
-                    try app.monitor_menu.setFeedback(app.alloc, "Interval must be between 30s and 30d.", true);
-                },
-                .unchanged => {
-                    exitIntervalEdit(app);
-                    const trimmed = std.mem.trim(u8, raw_every, " \t\r\n");
-                    const msg = try fmt_rt.allocPrint(app.alloc, "Interval is already {s}.", .{trimmed});
-                    defer mem_utils.free(app.alloc, msg);
-                    try setDetailFeedback(app, msg, false);
-                },
-                .needs_admission => |req| {
-                    exitIntervalEdit(app);
-                    try enqueueAdmissionRequest(app, agent, req);
-                },
-                .run_active => {
-                    exitIntervalEdit(app);
-                    try setDetailFeedback(app, "Wait for the active check to finish before changing the interval.", true);
-                },
-                .stopping => {
-                    exitIntervalEdit(app);
-                    try setDetailFeedback(app, "Wait for this monitor to finish stopping.", true);
-                },
-                .not_found, .not_schedulable => {
-                    exitIntervalEdit(app);
-                    try refreshMenuRows(app, agent);
-                    try setDetailFeedback(app, "Cannot change interval for this monitor.", true);
-                },
-            }
-            requestFooter(app);
-        }
-
-        fn restartFromMenu(app: *App, agent: *AppAgent, id: []const u8) !void {
-            const registry = &agent.monitors;
-            const res = try registry.requestRestartEnded(app.alloc, id);
-            switch (res) {
-                .needs_admission => |req| try enqueueAdmissionRequest(app, agent, req),
-                .at_capacity => {
-                    const msg = try fmt_rt.allocPrint(app.alloc, "Monitor limit reached ({d}). Stop a monitor before starting another.", .{monitor.max_monitors});
-                    defer mem_utils.free(app.alloc, msg);
-                    try setDetailFeedback(app, msg, true);
-                },
-                .not_found => {
-                    try refreshMenuRows(app, agent);
-                    try setDetailFeedback(app, "Monitor is no longer in recent history.", true);
-                },
-            }
-            requestFooter(app);
-        }
-
-        fn enqueueAdmissionRequest(app: *App, agent: *AppAgent, request: monitor.AdmissionRequest) !void {
-            defer request.deinit(app.alloc);
-            const queued = try agent.monitors.enqueueDeferredAction(.{ .admission = request });
-            if (queued) {
-                if (request.action == .restart) app.monitor_menu.selected_action = null;
-                debug_trace.logf("monitor", "event=control_queued action={s} id={s}", .{ @tagName(request.action), monitor.traceId(request.monitor_id) });
-                try setDetailFeedback(app, "Checking permission...", false);
-            } else {
-                try setDetailFeedback(app, "An action for this monitor is already queued.", true);
-            }
         }
 
         fn tickMonitors(app: *App, agent: *AppAgent, now_ms: i64) void {
@@ -1996,12 +1708,6 @@ const MenuControlTestInput = struct {
         input: std.ArrayList(u8) = .empty,
         cursor: usize = 0,
     } = .{},
-
-    fn setText(self: *MenuControlTestInput, alloc: std.mem.Allocator, text: []const u8) !void {
-        self.edit_state.input.clearRetainingCapacity();
-        try self.edit_state.input.appendSlice(alloc, text);
-        self.edit_state.cursor = text.len;
-    }
 };
 
 const MenuControlTestApp = struct {
@@ -2051,37 +1757,33 @@ test "monitor controls: menu enqueues real deferred requests, enforces stopping/
     const Rt = Runtime(MenuControlTestApp);
     try Rt.openMenu(&app);
 
-    // An idle schedule pauses immediately and queues Resume on the owner.
+    // A running schedule queues Check now, pauses immediately, and queues Resume once on the owner.
     try std.testing.expect(try Rt.submitMenu(&app));
-    try std.testing.expect(Rt.moveMenu(&app, 1));
-    try std.testing.expect(try Rt.submitMenu(&app));
-    try std.testing.expectEqual(@as(usize, 1), app.main_agent.monitors.count());
+    try std.testing.expect(Rt.moveMenu(&app, 2));
+    try std.testing.expectEqual(@as(?monitor.menu.Action, .check_now), app.monitor_menu.selected_action);
     try std.testing.expect(try Rt.submitMenu(&app));
     {
         var drained = app.main_agent.monitors.drainDeferredActions();
         defer drained.deinit();
         try std.testing.expectEqual(@as(usize, 1), drained.items().len);
-        try std.testing.expectEqual(monitor.AdmissionAction.@"resume", drained.items()[0].admission.action);
-        try std.testing.expectEqual(monitor.SourceKind.scheduled_command, drained.items()[0].admission.kind);
+        try std.testing.expectEqualStrings(sched_id, drained.items()[0].check_now);
     }
 
-    // Change interval rejects out-of-range and enqueues valid 15m onto owner registry.
-    try std.testing.expect(Rt.moveMenu(&app, 1));
+    try std.testing.expect(Rt.moveMenu(&app, -1));
+    try std.testing.expectEqual(@as(?monitor.menu.Action, .pause), app.monitor_menu.selected_action);
     try std.testing.expect(try Rt.submitMenu(&app));
-    try std.testing.expectEqual(monitor.menu.Screen.edit_interval, app.monitor_menu.screen);
-    try app.input_runtime.setText(alloc, "10s");
+    try std.testing.expectEqual(@as(usize, 1), app.main_agent.monitors.count());
+    try std.testing.expectEqual(@as(?monitor.menu.Action, .@"resume"), app.monitor_menu.selected_action);
     try std.testing.expect(try Rt.submitMenu(&app));
-    try std.testing.expectEqual(monitor.menu.Screen.edit_interval, app.monitor_menu.screen);
-
-    try app.input_runtime.setText(alloc, "15m");
+    try std.testing.expect(!app.monitor_menu.feedback_is_error);
     try std.testing.expect(try Rt.submitMenu(&app));
-    try std.testing.expectEqual(monitor.menu.Screen.detail, app.monitor_menu.screen);
+    try std.testing.expect(app.monitor_menu.feedback_is_error);
     {
         var drained = app.main_agent.monitors.drainDeferredActions();
         defer drained.deinit();
         try std.testing.expectEqual(@as(usize, 1), drained.items().len);
-        try std.testing.expectEqual(monitor.AdmissionAction.change_interval, drained.items()[0].admission.action);
-        try std.testing.expectEqualStrings("15m", drained.items()[0].admission.requested_every.?);
+        try std.testing.expectEqualStrings(sched_id, drained.items()[0].admission.monitor_id);
+        try std.testing.expectEqual(monitor.SourceKind.scheduled_command, drained.items()[0].admission.kind);
     }
 
     // Invisible action guard: shrink viewport to 1 row so no action fits; Enter must NOT stop mon-1.
@@ -2092,10 +1794,11 @@ test "monitor controls: menu enqueues real deferred requests, enforces stopping/
     try std.testing.expect(app.main_agent.monitors.contains(sched_id));
     app.test_viewport = .{ .cols = 100, .budget = monitor_menu_presentation.max_inline_rows };
 
-    // Anti-stale guard: when mon-1 ends in background while Stop is selected, Enter must NOT enqueue Restart.
+    // Anti-stale guard: when mon-1 ends in background while Stop is selected, Enter must remain a no-op.
     try std.testing.expect(app.main_agent.monitors.removeWithReason(sched_id, .command_ended, "exit 1"));
     Rt.refreshMenuIfOpen(&app);
     try std.testing.expectEqual(@as(?monitor.menu.Action, null), app.monitor_menu.selected_action);
+    try std.testing.expect(!app.monitor_menu.detail_action_visible);
     try std.testing.expect(try Rt.submitMenu(&app));
     {
         var drained = app.main_agent.monitors.drainDeferredActions();
@@ -2122,8 +1825,8 @@ test "monitor controls: menu enqueues real deferred requests, enforces stopping/
     // A session switch must drop the pending resume, even if a new monitor reuses the ID.
     const queued = app.main_agent.monitors.pending_actions.items;
     try std.testing.expectEqual(1, queued.len);
-    try std.testing.expectEqual(monitor.AdmissionAction.@"resume", queued[0].admission.action);
     try std.testing.expectEqual(monitor.SourceKind.stream, queued[0].admission.kind);
+    try std.testing.expectEqualStrings(stream_id, queued[0].admission.monitor_id);
     try std.testing.expectEqualStrings(stream_id, queued[0].monitorId());
     const switched = try app.main_agent.monitors.followSession("sess-2", 2);
     if (switched.departed) |departed| app.main_agent.monitors.freeDeparted(departed);
@@ -2141,7 +1844,7 @@ test "monitor details: live time refresh runs once per second only when menu is 
     try std.testing.expect(menuTimeRefreshDue(true, 1, 9_500, 10_000));
 }
 
-test "monitor log: runtime opens View log, drains async page, handles Esc/close/session switch without stale output or leaks" {
+test "monitor details: preview and log path survive into scrollable read-only recent details with zero actions" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -2153,7 +1856,7 @@ test "monitor log: runtime opens View log, drains async page, handles Esc/close/
         main_agent: MenuControlTestAgent,
         monitor_menu: monitor.menu.State = .{},
         input_runtime: MenuControlTestInput = .{},
-        test_viewport: struct { cols: u16 = 80, budget: u16 = 10 } = .{},
+        test_viewport: struct { cols: u16 = 80, budget: u16 = 4 } = .{},
         test_home: ?[]const u8 = null,
         test_session_id: ?[]const u8 = null,
 
@@ -2178,43 +1881,66 @@ test "monitor log: runtime opens View log, drains async page, handles Esc/close/
 
     const id = try app.main_agent.monitors.add(alloc, "shell-1", "logs", "tail -f app.log", null);
     defer alloc.free(id);
+    const update = try app.main_agent.monitors.ingest(alloc, id, "first-line\nsecond-line\nthird-line\nfourth-line\n", .running, 100, true, true);
+    defer update.deinit(alloc);
     try output_log.append(alloc, home, "sess-log", id, "first-line\nsecond-line\n");
     app.main_agent.monitors.noteLogWritten(id);
 
     const Rt = Runtime(App);
     try Rt.openMenu(&app);
-    // Enter opens mon-1 detail; actions = [stop, pause, view_log].
+    // Enter opens mon-1 detail; stream actions are [stop, pause] only.
     try std.testing.expect(try Rt.submitMenu(&app));
+    try std.testing.expectEqual(monitor.menu.Screen.detail, app.monitor_menu.screen);
+    try std.testing.expect(app.monitor_menu.detail_action_visible);
+    const active_row = app.monitor_menu.openRow().?;
+    try std.testing.expect(active_row.latest_output != null);
+    try std.testing.expect(std.mem.find(u8, active_row.latest_output.?, "first-line") != null);
+    try std.testing.expect(active_row.log_path != null);
+    try std.testing.expect(std.mem.endsWith(u8, active_row.log_path.?, "mon-1.log"));
+
+    try std.testing.expect(Rt.moveMenu(&app, 1));
+    try std.testing.expectEqual(@as(?monitor.menu.Action, .pause), app.monitor_menu.selected_action);
+    try std.testing.expect(Rt.moveMenu(&app, 1));
+    try std.testing.expectEqual(@as(?monitor.menu.Action, .pause), app.monitor_menu.selected_action);
+    try std.testing.expect(app.monitor_menu.detail_scroll > 0);
+
+    // Ending mon-1 keeps preview and log path on a scrollable read-only detail with zero actions.
+    try std.testing.expect(app.main_agent.monitors.removeWithReason(id, .command_ended, "exit 0"));
+    Rt.refreshMenuIfOpen(&app);
+    try std.testing.expectEqual(monitor.menu.Screen.detail, app.monitor_menu.screen);
+    try std.testing.expectEqual(@as(?monitor.menu.Action, null), app.monitor_menu.selected_action);
+    try std.testing.expect(!app.monitor_menu.detail_action_visible);
+    const ended_row = app.monitor_menu.openRow().?;
+    try std.testing.expectEqual(monitor.Status.ended, ended_row.status);
+    try std.testing.expect(ended_row.latest_output != null);
+    try std.testing.expect(ended_row.log_path != null);
+    try std.testing.expect(std.mem.endsWith(u8, ended_row.log_path.?, "mon-1.log"));
+
+    try std.testing.expect(try Rt.submitMenu(&app));
+    try std.testing.expectEqual(@as(usize, 0), app.main_agent.monitors.pending_actions.items.len);
+
+    app.monitor_menu.detail_scroll = 0;
     try std.testing.expect(Rt.moveMenu(&app, 2));
-    try std.testing.expectEqual(@as(?monitor.menu.Action, .view_log), app.monitor_menu.selected_action);
-    try std.testing.expect(try Rt.submitMenu(&app));
-    try std.testing.expectEqual(monitor.menu.Screen.log_view, app.monitor_menu.screen);
+    try std.testing.expect(app.monitor_menu.detail_scroll > 0);
+    try std.testing.expectEqual(@as(?monitor.menu.Action, null), app.monitor_menu.selected_action);
+    try std.testing.expect(Rt.moveMenu(&app, -2));
+    try std.testing.expectEqual(@as(usize, 0), app.monitor_menu.detail_scroll);
 
-    // Drain completed load into the viewer.
-    try std.testing.expect(Rt.drainCompletedLogLoad(&app, &app.main_agent));
-    try std.testing.expect(!app.monitor_menu.log_view.loading);
-    try std.testing.expectEqualStrings("first-line\nsecond-line\n", app.monitor_menu.log_view.bytes.?);
-
-    // Session switch releases log bytes and closes log_view cleanly.
-    app.test_session_id = "sess-other";
-    try std.testing.expect(Rt.drainCompletedLogLoad(&app, &app.main_agent));
-    try std.testing.expectEqual(monitor.menu.Screen.detail, app.monitor_menu.screen);
-    try std.testing.expect(app.monitor_menu.log_view.bytes == null);
-
-    // Re-open under original session, then Esc returns to detail and frees log bytes.
-    app.test_session_id = "sess-log";
-    try std.testing.expect(try Rt.submitMenu(&app));
-    try std.testing.expect(Rt.drainCompletedLogLoad(&app, &app.main_agent));
-    try std.testing.expect(app.monitor_menu.log_view.bytes != null);
+    // Esc returns to list; Tab -> Recent -> Enter opens the same read-only detail.
     try std.testing.expect(Rt.backMenu(&app));
+    try std.testing.expectEqual(monitor.menu.Screen.list, app.monitor_menu.screen);
+    try std.testing.expect(Rt.cycleMenuTab(&app, 1));
+    try std.testing.expectEqual(monitor.menu.Tab.recent, app.monitor_menu.tab);
+    try std.testing.expect(try Rt.submitMenu(&app));
     try std.testing.expectEqual(monitor.menu.Screen.detail, app.monitor_menu.screen);
-    try std.testing.expect(app.monitor_menu.log_view.bytes == null);
+    try std.testing.expectEqual(@as(?monitor.menu.Action, null), app.monitor_menu.selected_action);
+    try std.testing.expect(!app.monitor_menu.detail_action_visible);
 
     Rt.closeMenu(&app);
     try std.testing.expect(!app.monitor_menu.active);
 }
 
-test "short monitor: auto-leaving Change interval on until-end clears transient input without losing set-aside draft and syncs 80x12 action visibility" {
+test "short monitor: 80x12 syncs action visibility and until-end leaves read-only detail without stale Enter or losing draft" {
     const alloc = std.testing.allocator;
     const DraftTestInput = struct {
         edit_state: struct {
@@ -2222,12 +1948,6 @@ test "short monitor: auto-leaving Change interval on until-end clears transient 
             cursor: usize = 0,
         } = .{},
         saved_draft: ?[]u8 = null,
-
-        fn setText(self: *@This(), a: std.mem.Allocator, text: []const u8) !void {
-            self.edit_state.input.clearRetainingCapacity();
-            try self.edit_state.input.appendSlice(a, text);
-            self.edit_state.cursor = text.len;
-        }
 
         fn saveDraft(self: *@This(), a: std.mem.Allocator, text: []const u8) !void {
             if (self.saved_draft) |old| a.free(old);
@@ -2269,28 +1989,37 @@ test "short monitor: auto-leaving Change interval on until-end clears transient 
 
     const Rt = Runtime(App);
     try Rt.openMenu(&app);
-    // Open mon-1 detail at 80x12 (budget=2): one action is visible and Enter opens Change interval.
+    // Open mon-1 detail at 80x12 (budget=2): actions are [stop, pause, check_now] only.
     try std.testing.expect(try Rt.submitMenu(&app));
     try std.testing.expect(app.monitor_menu.detail_action_visible);
-    try std.testing.expect(Rt.moveMenu(&app, 3));
-    try std.testing.expectEqual(@as(?monitor.menu.Action, .change_interval), app.monitor_menu.selected_action);
-    try std.testing.expect(try Rt.submitMenu(&app));
-    try std.testing.expectEqual(monitor.menu.Screen.edit_interval, app.monitor_menu.screen);
+    try std.testing.expect(Rt.moveMenu(&app, 2));
+    try std.testing.expectEqual(@as(?monitor.menu.Action, .check_now), app.monitor_menu.selected_action);
+    try std.testing.expect(Rt.moveMenu(&app, 1));
+    try std.testing.expectEqual(@as(?monitor.menu.Action, .check_now), app.monitor_menu.selected_action);
+    try std.testing.expect(app.monitor_menu.detail_scroll > 0);
 
-    // Type "5m" into interval editor, then end mon-1 via `until` in background.
-    try app.input_runtime.setText(alloc, "5m");
+    // Shrinking to budget=1 (no room for action) clears detail_action_visible and blocks Enter.
+    app.test_viewport = .{ .cols = 80, .budget = 1 };
+    Rt.refreshMenuIfOpen(&app);
+    try std.testing.expect(!app.monitor_menu.detail_action_visible);
+    try std.testing.expect(try Rt.submitMenu(&app));
+    try std.testing.expectEqual(@as(usize, 0), app.main_agent.monitors.pending_actions.items.len);
+
+    // Restoring budget=2 restores action visibility; ending mon-1 via `until` clears actions and preserves draft.
+    app.test_viewport = .{ .cols = 80, .budget = 2 };
+    Rt.refreshMenuIfOpen(&app);
+    try std.testing.expect(app.monitor_menu.detail_action_visible);
+
     const res = try app.main_agent.monitors.completeScheduledRun(alloc, id, "DONE\n", 0, false, 100_000, true);
     defer res.deinit(alloc);
     try std.testing.expect(res == .post_final);
 
     Rt.refreshMenuIfOpen(&app);
     try std.testing.expectEqual(monitor.menu.Screen.detail, app.monitor_menu.screen);
-    // Transient "5m" interval input must be cleared automatically while the saved original draft stays intact.
-    try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
-    try std.testing.expectEqualStrings("original user draft", app.input_runtime.saved_draft.?);
-
-    // Shrinking to budget=1 (truly no room for action) clears detail_action_visible so hints omit Enter.
-    app.test_viewport = .{ .cols = 80, .budget = 1 };
-    Rt.refreshMenuIfOpen(&app);
+    try std.testing.expectEqual(monitor.Status.ended, app.monitor_menu.openRow().?.status);
+    try std.testing.expectEqual(@as(?monitor.menu.Action, null), app.monitor_menu.selected_action);
     try std.testing.expect(!app.monitor_menu.detail_action_visible);
+    try std.testing.expect(try Rt.submitMenu(&app));
+    try std.testing.expectEqual(@as(usize, 0), app.main_agent.monitors.pending_actions.items.len);
+    try std.testing.expectEqualStrings("original user draft", app.input_runtime.saved_draft.?);
 }

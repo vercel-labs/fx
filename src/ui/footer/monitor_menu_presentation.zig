@@ -1,6 +1,5 @@
 //! Draws the inline `/monitor` menu using fx's shared `menu_frame` and `row_text`
-//! primitives: active/recent lists, detail view with keyboard controls and
-//! full two-end scrolling, and an inline interval editor.
+//! primitives: active/recent lists and a scrollable detail view.
 
 const std = @import("std");
 const display_width = @import("../../core/shared/display_width.zig");
@@ -148,8 +147,7 @@ const DetailLine = union(enum) {
 const BuiltDetail = struct {
     body_lines: []const DetailLine,
     feedback_lines: []const DetailLine,
-    actions: [menu.max_actions]menu.Action = undefined,
-    action_count: usize = 0,
+    actions: []const menu.Action = &.{},
 };
 
 noinline fn appendDetailLine(lines: *std.ArrayList(DetailLine), arena: Allocator, line: DetailLine) Allocator.Error!void {
@@ -283,41 +281,8 @@ fn buildDetail(arena: Allocator, p: *const Projection, r: *const menu.Row, width
         .body_lines = body.items,
         .feedback_lines = feedback.items,
     };
-    out.action_count = menu.actionsFor(r.*, &out.actions).len;
+    out.actions = menu.actionsFor(r.*);
     return out;
-}
-
-fn buildEditIntervalLines(arena: Allocator, p: *const Projection, r: *const menu.Row, width: u16) Allocator.Error![]const DetailLine {
-    var lines: std.ArrayList(DetailLine) = .empty;
-    try appendFact(&lines, arena, "monitor", r.label, false);
-    try appendFact(&lines, arena, "current", r.every orelse "none", false);
-    try appendDetailLine(&lines, arena, .blank);
-    const body_cols = bodyCols(width);
-    try appendWrappedBody(&lines, arena, "Type new interval (30s to 30d, e.g. 30s, 5m, 2h, 1d) and press Enter.", body_cols);
-    try appendDetailLine(&lines, arena, .{ .dim_line = "Changing the interval needs a new permission check." });
-
-    if (p.state.feedback) |fb| {
-        if (fb.len > 0) {
-            try appendDetailLine(&lines, arena, .blank);
-            try appendWrappedFeedback(&lines, arena, fb, body_cols, p.state.feedback_is_error);
-        }
-    } else {
-        const trimmed = std.mem.trim(u8, p.filter, " \t\r\n");
-        if (trimmed.len > 0) {
-            try appendDetailLine(&lines, arena, .blank);
-            if (monitor.schedule.parseEvery(trimmed)) |_| {
-                const msg = try fmt_rt.allocPrint(arena, "Valid interval: {s} (press Enter to continue)", .{trimmed});
-                try appendWrappedFeedback(&lines, arena, msg, body_cols, false);
-            } else |err| {
-                const err_msg = switch (err) {
-                    error.InvalidFormat => "Format: <number><s|m|h|d>, e.g. 5m",
-                    error.OutOfRange => "Interval must be between 30s and 30d.",
-                };
-                try appendDetailLine(&lines, arena, .{ .feedback_line = .{ .text = err_msg, .is_error = true } });
-            }
-        }
-    }
-    return lines.items;
 }
 
 fn wrapTerminalSafeText(arena: Allocator, text: []const u8, cols: usize) Allocator.Error![]const []const u8 {
@@ -377,8 +342,8 @@ const DetailLayout = struct {
 };
 
 fn detailTotalContentRows(built: *const BuiltDetail) usize {
-    const spacer: usize = if (built.action_count > 0 and built.feedback_lines.len == 0) 1 else 0;
-    return built.body_lines.len + spacer + built.feedback_lines.len + built.action_count;
+    const spacer: usize = if (built.actions.len > 0 and built.feedback_lines.len == 0) 1 else 0;
+    return built.body_lines.len + spacer + built.feedback_lines.len + built.actions.len;
 }
 
 /// The smallest detail has one line of context and one selected action.
@@ -402,17 +367,18 @@ fn layoutDetail(built: *const BuiltDetail, row: *const menu.Row, selected_action
 
     // Reserve at least one visible selected action whenever >= 2 content rows fit
     // (1 readable content/feedback line + 1 action row). At <= 1 row, no action fits.
-    const can_show_actions = detailActionsFit(row_count) and built.action_count > 0;
+    const can_show_actions = detailActionsFit(row_count) and built.actions.len > 0;
     const pin_feedback = built.feedback_lines.len > 0 and content_rows >= built.feedback_lines.len + 5;
     const feedback_slot: usize = if (pin_feedback) built.feedback_lines.len else 0;
     const scrollable_total: usize = built.body_lines.len + (if (pin_feedback) @as(usize, 0) else built.feedback_lines.len);
     const remaining_after_fb: usize = content_rows -| feedback_slot;
-    const show_all_actions = can_show_actions and (scrollable_total + @as(usize, if (feedback_slot > 0) 0 else 1) + built.action_count <= remaining_after_fb or
-        remaining_after_fb >= built.action_count + 11);
+    // On a short screen, pin just the selection rather than hide the
+    // end of the command to make room for extra controls.
+    const show_all_actions = can_show_actions and (total_content <= content_rows or row_count >= max_inline_rows);
     const action_slot: usize = if (!can_show_actions or remaining_after_fb == 0)
         0
     else if (show_all_actions)
-        built.action_count
+        built.actions.len
     else
         1;
     const body_area: usize = remaining_after_fb -| action_slot;
@@ -479,8 +445,8 @@ pub fn stepDetailNavigation(
     };
     const vp = try inspectDetailViewport(alloc, .{ .state = state.*, .filter = filter }, width, row_budget);
     state.detail_scroll = vp.scroll;
-    var act_buf: [menu.max_actions]menu.Action = undefined;
-    const actions = menu.actionsFor(r, &act_buf);
+    const actions = menu.actionsFor(r);
+    if (actions.len == 0) state.selected_action = null;
 
     if (delta > 0) {
         var remaining: usize = @intCast(delta);
@@ -534,78 +500,6 @@ pub fn scrollDetailToFeedback(
     }
 }
 
-pub const LogStepAction = union(enum) {
-    scrolled,
-    load_earlier: u64,
-    load_later: u64,
-    unchanged,
-};
-
-fn logViewRowCount(line_count: usize, row_budget: u16) u16 {
-    const total = @as(usize, title_rows) + 1 + @max(line_count, 1);
-    return @intCast(@min(@as(usize, row_budget), total));
-}
-
-fn logViewVisibleLines(row_count: u16) usize {
-    const show_header = row_count > title_rows;
-    const header: u16 = if (show_header) title_rows else 0;
-    const content_rows: usize = @as(usize, row_count - header);
-    // Reserve 1 row for the compact position/status line when content_rows > 1.
-    return if (content_rows > 1) content_rows - 1 else content_rows;
-}
-
-fn effectiveLogScroll(log_view: menu.LogView, max_scroll: usize) usize {
-    if (log_view.anchor_pending) {
-        return if (log_view.anchor == .tail) max_scroll else 0;
-    }
-    return @min(log_view.scroll, max_scroll);
-}
-
-/// Steps scrolling or bounded byte-page navigation inside `.log_view`.
-/// Never performs disk I/O; returns `.load_earlier` / `.load_later` when the
-/// caller should schedule an off-input-path page read.
-pub fn stepLogNavigation(
-    alloc: Allocator,
-    state: *menu.State,
-    width: u16,
-    row_budget: u16,
-    delta: i32,
-    page_mode: bool,
-) Allocator.Error!LogStepAction {
-    if (!state.active or state.screen != .log_view or delta == 0) return .unchanged;
-    const bytes = state.log_view.bytes orelse return .unchanged;
-    var arena_state: std.heap.ArenaAllocator = .init(alloc);
-    defer mem_utils.deinit_arena(arena_state);
-    const lines = try wrapTerminalSafeText(arena_state.allocator(), bytes, bodyCols(width));
-    const row_count = logViewRowCount(lines.len, row_budget);
-    const visible = logViewVisibleLines(row_count);
-    const max_scroll = lines.len -| visible;
-
-    const cur_scroll = effectiveLogScroll(state.log_view, max_scroll);
-    state.log_view.scroll = cur_scroll;
-    state.log_view.anchor_pending = false;
-
-    const step: usize = if (page_mode) @max(visible, 1) else @intCast(@abs(delta));
-    if (delta < 0) {
-        if (cur_scroll > 0) {
-            state.log_view.scroll = cur_scroll -| step;
-            return .scrolled;
-        }
-        if (state.log_view.hasEarlier() and !state.log_view.loading) {
-            return .{ .load_earlier = state.log_view.window_start };
-        }
-        return .unchanged;
-    }
-    if (cur_scroll < max_scroll) {
-        state.log_view.scroll = @min(max_scroll, cur_scroll +| step);
-        return .scrolled;
-    }
-    if (state.log_view.hasLater() and !state.log_view.loading) {
-        return .{ .load_later = state.log_view.window_end };
-    }
-    return .unchanged;
-}
-
 pub fn menuRowCount(alloc: Allocator, p: Projection, width: u16, row_budget: u16) Allocator.Error!u16 {
     if (!p.active() or row_budget == 0) return 0;
     var arena_state: std.heap.ArenaAllocator = .init(alloc);
@@ -626,24 +520,6 @@ pub fn menuRowCount(alloc: Allocator, p: Projection, width: u16, row_budget: u16
             const total = @as(usize, title_rows) + detailTotalContentRows(&built);
             return @intCast(@min(@as(usize, row_budget), total));
         },
-        .edit_interval => {
-            const r = p.state.openRow() orelse return @min(row_budget, title_rows + 1);
-            const lines = try buildEditIntervalLines(arena, &p, &r, width);
-            const total = @as(usize, title_rows) + lines.len;
-            return @intCast(@min(@as(usize, row_budget), total));
-        },
-        .log_view => {
-            if (p.state.log_view.loading and p.state.log_view.bytes == null) {
-                return @min(row_budget, title_rows + 1);
-            }
-            if (p.state.log_view.error_message) |msg| {
-                const wrapped = try wrapTerminalSafeText(arena, msg, bodyCols(width));
-                return @intCast(@min(@as(usize, row_budget), @as(usize, title_rows) + wrapped.len));
-            }
-            const bytes = p.state.log_view.bytes orelse return @min(row_budget, title_rows + 2);
-            const wrapped = try wrapTerminalSafeText(arena, bytes, bodyCols(width));
-            return logViewRowCount(wrapped.len, row_budget);
-        },
     }
 }
 
@@ -663,10 +539,10 @@ noinline fn fillHeaderRows(alloc: Allocator, out: []Row, made: *u16, header: u16
     }
 }
 
-noinline fn fillUnavailableRows(alloc: Allocator, out: []Row, made: *u16, title: []const u8, width: u16) Allocator.Error!void {
+noinline fn fillUnavailableRows(alloc: Allocator, out: []Row, made: *u16, width: u16) Allocator.Error!void {
     while (made.* < out.len) : (made.* += 1) {
         out[made.*] = switch (made.*) {
-            0 => try menu_frame.composeTitleRow(alloc, title, null, width),
+            0 => try menu_frame.composeTitleRow(alloc, "Monitor", null, width),
             2 => try menu_frame.composeMessageRow(alloc, "This monitor is no longer available.", width),
             else => .empty,
         };
@@ -699,7 +575,7 @@ pub fn composeRows(alloc: Allocator, p: Projection, width: u16, row_count: u16) 
         },
         .detail => {
             const r = p.state.openRow() orelse {
-                try fillUnavailableRows(alloc, out, &made, "Monitor", width);
+                try fillUnavailableRows(alloc, out, &made, width);
                 return out;
             };
             const title = try fmt_rt.allocPrint(arena, "{s} · {s}", .{ r.id, r.label });
@@ -717,7 +593,7 @@ pub fn composeRows(alloc: Allocator, p: Projection, width: u16, row_count: u16) 
                         p.state.selected_action.?
                     else
                         built.actions[0];
-                    out[made] = try composeActionRow(alloc, arena, act, r.kind, r.id, r.run_active, p.state.selected_action == act, width);
+                    out[made] = try composeActionRow(alloc, arena, act, r.id, r.run_active, p.state.selected_action == act, width);
                     continue;
                 }
                 if (lay.feedback_slot > 0 and row_idx >= feedback_start_row) {
@@ -739,114 +615,7 @@ pub fn composeRows(alloc: Allocator, p: Projection, width: u16, row_count: u16) 
             }
             return out;
         },
-        .edit_interval => {
-            const r = p.state.openRow() orelse {
-                try fillUnavailableRows(alloc, out, &made, "Change interval", width);
-                return out;
-            };
-            const title = try fmt_rt.allocPrint(arena, "{s} · Change interval", .{r.id});
-            const lines = try buildEditIntervalLines(arena, &p, &r, width);
-            const header: u16 = if (row_count > title_rows) title_rows else 0;
-            try fillHeaderRows(alloc, out, &made, header, title, width);
-            while (made < row_count) : (made += 1) {
-                const line_idx = made - header;
-                out[made] = if (line_idx < lines.len)
-                    try composeDetailLine(alloc, lines[line_idx], width)
-                else
-                    .empty;
-            }
-            return out;
-        },
-        .log_view => {
-            const title = if (p.state.openRow()) |r|
-                try fmt_rt.allocPrint(arena, "{s} · {s} · log", .{ r.id, r.label })
-            else if (p.state.open_id) |id|
-                try fmt_rt.allocPrint(arena, "{s} · log", .{id})
-            else
-                "Monitor log";
-            const header: u16 = if (row_count > title_rows) title_rows else 0;
-            const lv = &p.state.log_view;
-            try fillHeaderRows(alloc, out, &made, header, title, width);
-
-            if (lv.loading and lv.bytes == null) {
-                while (made < row_count) : (made += 1) {
-                    out[made] = if (made == header)
-                        try menu_frame.composeMessageRow(alloc, "Loading log...", width)
-                    else
-                        .empty;
-                }
-                return out;
-            }
-
-            if (lv.error_message) |msg| {
-                const wrapped = try wrapTerminalSafeText(arena, msg, bodyCols(width));
-                while (made < row_count) : (made += 1) {
-                    const rel: usize = @as(usize, made - header);
-                    out[made] = if (rel < wrapped.len)
-                        try composeStyledLine(alloc, ui_render.selected_completion_style, wrapped[rel], width)
-                    else
-                        .empty;
-                }
-                return out;
-            }
-
-            const lines: []const []const u8 = if (lv.bytes) |bytes|
-                try wrapTerminalSafeText(arena, bytes, bodyCols(width))
-            else
-                &.{};
-            const visible = logViewVisibleLines(row_count);
-            const max_scroll = lines.len -| visible;
-            const scroll = effectiveLogScroll(lv.*, max_scroll);
-            const show_meta = @as(usize, row_count - header) > 1;
-            const meta_text = try formatLogMeta(arena, lv, lines.len, scroll, visible);
-
-            while (made < row_count) : (made += 1) {
-                const rel: usize = @as(usize, made - header);
-                if (show_meta and rel == 0) {
-                    out[made] = try menu_frame.composeMessageRow(alloc, meta_text, width);
-                    continue;
-                }
-                const line_rel = rel - @intFromBool(show_meta);
-                if (lines.len == 0) {
-                    out[made] = if (line_rel == 0)
-                        try menu_frame.composeMessageRow(alloc, "(empty log)", width)
-                    else
-                        .empty;
-                    continue;
-                }
-                const line_idx = scroll + line_rel;
-                out[made] = if (line_idx < lines.len)
-                    try composeStyledLine(alloc, "", lines[line_idx], width)
-                else
-                    .empty;
-            }
-            return out;
-        },
     }
-}
-
-fn formatLogMeta(arena: Allocator, lv: *const menu.LogView, total_lines: usize, scroll: usize, visible: usize) Allocator.Error![]const u8 {
-    if (lv.total_bytes == 0) return "empty log";
-    const files = if (lv.hasRolled()) ".log.1 + .log" else ".log";
-    const first_line = if (total_lines == 0) 0 else scroll + 1;
-    const last_line = @min(total_lines, scroll + visible);
-    const start_byte = if (lv.window_end > lv.window_start) lv.window_start + 1 else lv.window_start;
-    return fmt_rt.allocPrint(
-        arena,
-        "bytes {d}-{d}/{d} ({s}) · lines {d}-{d}/{d}{s}{s}{s}",
-        .{
-            start_byte,
-            lv.window_end,
-            lv.total_bytes,
-            files,
-            first_line,
-            last_line,
-            total_lines,
-            if (lv.loading) " · loading..." else "",
-            if (lv.hasEarlier()) " · ↑ earlier" else "",
-            if (lv.hasLater()) " · ↓ newer" else "",
-        },
-    );
 }
 
 fn actionAnnotation(arena: Allocator, act: menu.Action, id: []const u8, run_active: bool) Allocator.Error![]const u8 {
@@ -855,9 +624,6 @@ fn actionAnnotation(arena: Allocator, act: menu.Action, id: []const u8, run_acti
         .pause => "stops active run",
         .@"resume" => "needs permission",
         .check_now => if (run_active) "run in progress" else "keeps next due",
-        .change_interval => "30s-30d · needs permission",
-        .restart => "needs permission",
-        .view_log => "retained output",
     };
 }
 
@@ -886,7 +652,6 @@ fn composeActionRow(
     alloc: Allocator,
     arena: Allocator,
     act: menu.Action,
-    kind: monitor.SourceKind,
     id: []const u8,
     run_active: bool,
     selected: bool,
@@ -895,7 +660,7 @@ fn composeActionRow(
     var row: Row = .empty;
     errdefer mem_utils.deinitList(alloc, &row);
     const style = if (selected) ui_render.selected_completion_style else ui_render.dim_style;
-    try appendStyledPrefix(alloc, &row, style, act.label(kind), width);
+    try appendStyledPrefix(alloc, &row, style, act.label(), width);
     if (width >= 56) {
         const cmd_col: usize = 22;
         try row_text.appendSpacesToColumn(alloc, &row, cmd_col);
@@ -977,11 +742,14 @@ pub fn hintVariants(p: Projection) []const []const u8 {
             };
         },
         .detail => blk: {
-            const can_run = p.state.selected_action != null and
+            const open_row = p.state.openRow();
+            const has_actions = if (open_row) |row| menu.hasActions(row) else false;
+            const can_run = has_actions and
+                p.state.selected_action != null and
                 p.state.detail_action_visible and
-                if (p.state.openRow()) |row| menu.actionIndex(row, p.state.selected_action) != null else false;
+                menu.actionIndex(open_row.?, p.state.selected_action) != null;
             if (!can_run) {
-                break :blk if (!p.state.detail_action_visible) &.{
+                break :blk if (!has_actions or !p.state.detail_action_visible) &.{
                     "↑↓ scroll     esc back",
                     "↑↓ scroll  esc back",
                     "esc back",
@@ -997,17 +765,6 @@ pub fn hintVariants(p: Projection) []const []const u8 {
                 "enter run  esc back",
                 "enter esc",
             };
-        },
-        .edit_interval => &.{
-            "type duration (30s-30d)     enter apply     esc cancel",
-            "enter apply  esc cancel",
-            "enter esc",
-        },
-        .log_view => &.{
-            "↑↓ scroll     ←→ page     esc back",
-            "↑↓ scroll  ←→ page  esc back",
-            "↑↓ scroll  esc back",
-            "esc back",
         },
     };
 }
@@ -1209,17 +966,18 @@ test "monitor controls: VT proof of narrow short detail scroll to both ends with
     const tiny_vp = try inspectDetailViewport(alloc, .{ .state = state }, 40, 1);
     try std.testing.expect(!tiny_vp.selected_action_visible);
 
-    // Step Down all the way to the bottom -> Change interval becomes selected and pinned on the VT grid alongside step10.
+    // Step Down all the way to the bottom -> Check now becomes selected and pinned on the VT grid alongside step10.
     for (0..40) |_| {
         _ = try stepDetailNavigation(alloc, &state, "", 40, 8, 1);
     }
     const bot_vp = try inspectDetailViewport(alloc, .{ .state = state }, 40, 8);
     try std.testing.expect(bot_vp.selected_action_visible);
-    try std.testing.expectEqual(@as(?menu.Action, .change_interval), state.selected_action);
+    try std.testing.expectEqual(@as(?menu.Action, .check_now), state.selected_action);
     const bot_vt = try renderToVtText(alloc, .{ .state = state }, 40, 8);
     defer alloc.free(bot_vt);
     try std.testing.expect(std.mem.find(u8, bot_vt, "step10") != null);
-    try std.testing.expect(std.mem.find(u8, bot_vt, "Change interval") != null);
+    try std.testing.expect(std.mem.find(u8, bot_vt, "Check now") != null);
+    try std.testing.expect(std.mem.find(u8, bot_vt, "Change interval") == null);
 
     // Step Up all the way back to the top -> scroll reaches 0, top facts return, and Stop monitor is selected again.
     for (0..40) |_| {
@@ -1235,7 +993,7 @@ test "monitor controls: VT proof of narrow short detail scroll to both ends with
     try std.testing.expect(std.mem.find(u8, back_vt, "Stop monitor") != null);
 }
 
-test "monitor controls: presentation renders tabs, plain permission wording, and interval editor within width" {
+test "monitor controls: presentation renders tabs, paused controls with plain permission wording, and read-only ended details within width" {
     const alloc = std.testing.allocator;
     const rows_data = [_]menu.Row{
         .{
@@ -1246,6 +1004,7 @@ test "monitor controls: presentation renders tabs, plain permission wording, and
             .every = @constCast("5m"),
             .events_emitted = 1,
             .status = .paused,
+            .has_log_file = true,
         },
         .{
             .id = @constCast("mon-2"),
@@ -1255,6 +1014,9 @@ test "monitor controls: presentation renders tabs, plain permission wording, and
             .events_emitted = 2,
             .status = .ended,
             .stop_reason = .user_stopped,
+            .log_path = @constCast("/Users/example/.fx/monitors/sess-1/mon-2.log"),
+            .latest_output = @constCast("final output line"),
+            .has_log_file = true,
         },
     };
 
@@ -1266,30 +1028,52 @@ test "monitor controls: presentation renders tabs, plain permission wording, and
     try std.testing.expect(std.mem.find(u8, recent_vt, "mon-2") != null);
     try std.testing.expect(std.mem.find(u8, recent_vt, "stopped") != null);
 
-    const ended_vt = try renderToVtText(alloc, .{
+    const paused_vt = try renderToVtText(alloc, .{
         .state = .{
             .active = true,
             .screen = .detail,
-            .open_id = @constCast("mon-2"),
-            .selected_action = .restart,
-            .feedback = @constCast("Restarting this monitor needs a new permission check."),
+            .open_id = @constCast("mon-1"),
+            .open_status = .paused,
+            .selected_action = .@"resume",
+            .feedback = @constCast("Resuming this monitor needs a new permission check."),
             .feedback_is_error = true,
             .rows = @constCast(&rows_data),
         },
     }, 80, 16);
-    defer alloc.free(ended_vt);
-    try std.testing.expect(std.mem.find(u8, ended_vt, "Restart watch") != null);
-    try std.testing.expect(std.mem.find(u8, ended_vt, "needs permission") != null);
-    try std.testing.expect(std.mem.find(u8, ended_vt, "fresh admission") == null);
+    defer alloc.free(paused_vt);
+    try std.testing.expect(std.mem.find(u8, paused_vt, "Resume monitor") != null);
+    try std.testing.expect(std.mem.find(u8, paused_vt, "Stop monitor") != null);
+    try std.testing.expect(std.mem.find(u8, paused_vt, "needs permission") != null);
+    try std.testing.expect(std.mem.find(u8, paused_vt, "fresh admission") == null);
+    try std.testing.expect(std.mem.find(u8, paused_vt, "Change interval") == null);
+    try std.testing.expect(std.mem.find(u8, paused_vt, "View log") == null);
 
-    const edit_vt = try renderToVtText(alloc, .{
-        .state = .{ .active = true, .screen = .edit_interval, .open_id = @constCast("mon-1"), .rows = @constCast(&rows_data) },
-        .filter = "10m",
-    }, 40, 14);
-    defer alloc.free(edit_vt);
-    try std.testing.expect(std.mem.find(u8, edit_vt, "10m") != null);
-    try std.testing.expect(std.mem.find(u8, edit_vt, "cadence") == null);
-    try std.testing.expect(std.mem.find(u8, edit_vt, "admission") == null);
+    const ended_state: menu.State = .{
+        .active = true,
+        .screen = .detail,
+        .tab = .recent,
+        .open_id = @constCast("mon-2"),
+        .open_status = .ended,
+        .selected_action = null,
+        .detail_action_visible = false,
+        .rows = @constCast(&rows_data),
+    };
+    const ended_vp = try inspectDetailViewport(alloc, .{ .state = ended_state }, 80, 16);
+    try std.testing.expect(!ended_vp.selected_action_visible);
+    try std.testing.expectEqual(@as(?usize, null), ended_vp.action_line_start);
+    const ended_vt = try renderToVtText(alloc, .{ .state = ended_state }, 80, 16);
+    defer alloc.free(ended_vt);
+    try std.testing.expect(std.mem.find(u8, ended_vt, "stopped") != null);
+    try std.testing.expect(std.mem.find(u8, ended_vt, "mon-2.log") != null);
+    try std.testing.expect(std.mem.find(u8, ended_vt, "final output line") != null);
+    try std.testing.expect(std.mem.find(u8, ended_vt, "Restart") == null);
+    try std.testing.expect(std.mem.find(u8, ended_vt, "Stop monitor") == null);
+    try std.testing.expect(std.mem.find(u8, ended_vt, "Resume monitor") == null);
+    try std.testing.expect(std.mem.find(u8, ended_vt, "View log") == null);
+    for (hintVariants(.{ .state = ended_state })) |variant| {
+        try std.testing.expect(std.mem.find(u8, variant, "enter") == null);
+        try std.testing.expect(std.mem.find(u8, variant, "select") == null);
+    }
 }
 
 fn renderToVtGrid(alloc: Allocator, p: Projection, width: u16, row_budget: u16) !vt_emulator.Grid {
@@ -1432,60 +1216,98 @@ test "monitor details: VT grid renders live list, detail, warnings, and pinned s
     }
 }
 
-test "monitor log: VT grid renders terminal-safe paged log view across 100 and 40 columns and requests earlier/later pages at bounds" {
+test "monitor details: ended monitor renders read-only stop reason, log path, and escaped preview with zero actions and full two-end scrolling" {
     const alloc = std.testing.allocator;
     const rows_data = [_]menu.Row{.{
         .id = @constCast("mon-1"),
         .label = @constCast("app-logs"),
         .kind = .stream,
-        .body = @constCast("tail -f app.log"),
+        .body = @constCast("step1\nstep2\nstep3\nstep4\nstep5"),
+        .status = .ended,
+        .stop_reason = .command_ended,
+        .stop_detail = @constCast("exit 2"),
+        .log_path = @constCast("/Users/example/very/deep/profile/path/.fx/monitors/session-12345/mon-1.log"),
+        .latest_output = @constCast("out-1\nout-2 \x1b[31mRED\x1b[0m\nout-3\nout-4"),
         .has_log_file = true,
     }};
-    const page_text = "line-01\nline-02 \x1b[31mRED\x1b[0m\nline-03\nline-04\nline-05\nline-06\nline-07\nline-08\nline-09\nline-10\n";
     var state: menu.State = .{
         .active = true,
-        .screen = .log_view,
+        .screen = .detail,
+        .tab = .recent,
         .open_id = @constCast("mon-1"),
+        .open_status = .ended,
+        // Even if a stale action or flag is present, zero-action ended rows never expose or retain it.
+        .selected_action = .stop,
+        .detail_action_visible = true,
         .rows = @constCast(&rows_data),
-        .log_view = .{
-            .request_id = 1,
-            .bytes = @constCast(page_text),
-            .window_start = 100,
-            .window_end = 100 + page_text.len,
-            .total_bytes = 500,
-            .older_bytes = 250,
-            .current_bytes = 250,
-            .anchor = .tail,
-            .anchor_pending = true,
-        },
     };
 
+    for ([_]struct { w: u16, h: u16 }{
+        .{ .w = 100, .h = 12 },
+        .{ .w = 40, .h = 8 },
+        .{ .w = 80, .h = 2 },
+        .{ .w = 80, .h = 1 },
+    }) |dim| {
+        const vp = try inspectDetailViewport(alloc, .{ .state = state }, dim.w, dim.h);
+        try std.testing.expect(!vp.selected_action_visible);
+        try std.testing.expectEqual(@as(?usize, null), vp.action_line_start);
+        try std.testing.expectEqual(@as(?usize, null), vp.selected_action_line);
+        try std.testing.expect(vp.max_scroll > 0);
+    }
+
+    for (hintVariants(.{ .state = state })) |variant| {
+        try std.testing.expect(std.mem.find(u8, variant, "enter") == null);
+        try std.testing.expect(std.mem.find(u8, variant, "select") == null);
+    }
+
     for ([_]u16{ 100, 40 }) |width| {
-        const vt = try renderToVtText(alloc, .{ .state = state }, width, 8);
-        defer alloc.free(vt);
-        try std.testing.expect(std.mem.find(u8, vt, "mon-1 · app-logs · log") != null);
-        try std.testing.expect(std.mem.find(u8, vt, "line-10") != null);
-        try std.testing.expect(std.mem.findScalar(u8, vt, 0x1b) == null);
+        const top_vt = try renderToVtText(alloc, .{ .state = state }, width, 8);
+        defer alloc.free(top_vt);
+        try std.testing.expect(std.mem.find(u8, top_vt, "command ended (exit 2)") != null);
+        try std.testing.expect(std.mem.find(u8, top_vt, "mon-1.log") != null);
+        try std.testing.expect(std.mem.find(u8, top_vt, "Stop monitor") == null);
+        try std.testing.expect(std.mem.find(u8, top_vt, "Pause monitor") == null);
+        try std.testing.expect(std.mem.find(u8, top_vt, "Resume monitor") == null);
+        try std.testing.expect(std.mem.find(u8, top_vt, "Check now") == null);
     }
 
-    // At tail boundary, pressing Down triggers load_later at window_end.
-    const later = try stepLogNavigation(alloc, &state, 80, 8, 1, false);
-    try std.testing.expectEqual(LogStepAction{ .load_later = 100 + page_text.len }, later);
-
-    // Paging up brings line-01 and escaped ANSI line into view, then triggers load_earlier at window_start.
-    var earlier: LogStepAction = .unchanged;
-    for (0..6) |_| {
-        earlier = try stepLogNavigation(alloc, &state, 80, 8, -1, true);
-        if (earlier == .load_earlier) break;
+    // Scrolling Down clears any stale selected_action and reaches the escaped preview tail.
+    for (0..30) |_| {
+        _ = try stepDetailNavigation(alloc, &state, "", 40, 8, 1);
     }
-    try std.testing.expectEqual(LogStepAction{ .load_earlier = 100 }, earlier);
-    const top_vt = try renderToVtText(alloc, .{ .state = state }, 80, 8);
-    defer alloc.free(top_vt);
-    try std.testing.expect(std.mem.find(u8, top_vt, "line-01") != null);
-    try std.testing.expect(std.mem.find(u8, top_vt, "\\x1b") != null);
+    try std.testing.expectEqual(@as(?menu.Action, null), state.selected_action);
+    try std.testing.expect(state.detail_scroll > 0);
+    const bot_vt = try renderToVtText(alloc, .{ .state = state }, 40, 8);
+    defer alloc.free(bot_vt);
+    try std.testing.expect(std.mem.find(u8, bot_vt, "latest output") != null);
+    try std.testing.expect(std.mem.find(u8, bot_vt, "\\x1b") != null);
+    try std.testing.expect(std.mem.find(u8, bot_vt, "out-4") != null);
+    try std.testing.expect(std.mem.findScalar(u8, bot_vt, 0x1b) == null);
+
+    // At 80x2 (row_budget == 2), both rows carry scrollable content with no action slot reserved.
+    const short_vp = try inspectDetailViewport(alloc, .{ .state = state }, 80, 2);
+    try std.testing.expectEqual(@as(usize, 2), short_vp.visible_lines);
+    try std.testing.expect(!short_vp.selected_action_visible);
+    for (0..30) |_| {
+        _ = try stepDetailNavigation(alloc, &state, "", 80, 2, 1);
+    }
+    const short_bot = try renderToVtText(alloc, .{ .state = state }, 80, 2);
+    defer alloc.free(short_bot);
+    try std.testing.expect(std.mem.find(u8, short_bot, "out-3") != null);
+    try std.testing.expect(std.mem.find(u8, short_bot, "out-4") != null);
+
+    // Stepping Up returns to scroll 0 with top facts visible and selected_action still null.
+    for (0..30) |_| {
+        _ = try stepDetailNavigation(alloc, &state, "", 40, 8, -1);
+    }
+    try std.testing.expectEqual(@as(usize, 0), state.detail_scroll);
+    try std.testing.expectEqual(@as(?menu.Action, null), state.selected_action);
+    const back_vt = try renderToVtText(alloc, .{ .state = state }, 40, 8);
+    defer alloc.free(back_vt);
+    try std.testing.expect(std.mem.find(u8, back_vt, "command ended (exit 2)") != null);
 }
 
-test "short monitor: 80x12 detail with interval feedback keeps one visible selected action pinned, feedback readable, and drops enter hint when row_budget <= 1" {
+test "short monitor: 80x12 detail with feedback keeps one visible selected action pinned, feedback readable, and drops enter hint when row_budget <= 1" {
     const alloc = std.testing.allocator;
     const rows_data = [_]menu.Row{.{
         .id = @constCast("mon-1"),
@@ -1501,8 +1323,8 @@ test "short monitor: 80x12 detail with interval feedback keeps one visible selec
         .screen = .detail,
         .open_id = @constCast("mon-1"),
         .open_status = .running,
-        .selected_action = .change_interval,
-        .feedback = @constCast("Changing the interval to 10m needs a new permission check. Allow the new interval in /permissions, then try again."),
+        .selected_action = .pause,
+        .feedback = @constCast("A check for mon-1 is already running in the background. Wait for the current check to finish, then try again."),
         .feedback_is_error = true,
         .rows = @constCast(&rows_data),
     };
@@ -1512,17 +1334,23 @@ test "short monitor: 80x12 detail with interval feedback keeps one visible selec
     try std.testing.expect(vp2.selected_action_visible);
     const vt2 = try renderToVtText(alloc, .{ .state = state }, 80, 2);
     defer alloc.free(vt2);
-    try std.testing.expect(std.mem.find(u8, vt2, "Changing the interval to 10m") != null);
-    try std.testing.expect(std.mem.find(u8, vt2, "Change interval") != null);
+    try std.testing.expect(std.mem.find(u8, vt2, "A check for mon-1 is already running") != null);
+    try std.testing.expect(std.mem.find(u8, vt2, "Pause monitor") != null);
 
     // Stepping Down past the last action keeps one action pinned and scrolls the rest of feedback into view.
     for (0..2) |_| {
         _ = try stepDetailNavigation(alloc, &state, "", 80, 2, 1);
     }
+    try std.testing.expectEqual(@as(?menu.Action, .check_now), state.selected_action);
+    try std.testing.expect(state.detail_scroll > 0);
     const vt2_scrolled = try renderToVtText(alloc, .{ .state = state }, 80, 2);
     defer alloc.free(vt2_scrolled);
     try std.testing.expect(std.mem.find(u8, vt2_scrolled, "then try again.") != null);
-    try std.testing.expect(std.mem.find(u8, vt2_scrolled, "View log") != null);
+    try std.testing.expect(std.mem.find(u8, vt2_scrolled, "Check now") != null);
+
+    // Newly shown feedback on a short screen scrolls back to line 0.
+    try scrollDetailToFeedback(alloc, &state, "", 80, 2);
+    try std.testing.expectEqual(@as(usize, 0), state.detail_scroll);
 
     // At row_budget == 1 (80x11 or smaller), truly no action fits alongside context; hint must not advertise Enter.
     const vp1 = try inspectDetailViewport(alloc, .{ .state = state }, 80, 1);

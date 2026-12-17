@@ -579,7 +579,7 @@ pub fn shellProcessOnlySpec() ToolSpec {
 }
 
 const monitor_description =
-    "Watch CI, PRs, logs, or deploys, run a command on a schedule, or set a recurring reminder. You never poll it with shell or a subagent. Start the monitor as your first step, before any check of your own: it reports errors and the end of the command too. For start, pass command (stream), every + command (runs on a schedule, waking only when output or exit code changes; 60s per run), or every + prompt (reminder). Pass until on commands to stop on the first matching line; every monitor ends after at most 100 events. One-off commands belong to shell. Monitors end when fx closes; start them again on resume.";
+    "Watch CI, PRs, logs, or deploys, run a command on a schedule, or set a recurring reminder. You never poll it with shell or a subagent. Start the monitor as your first step, before any check of your own: it reports errors and the end of the command too. For start, pass command (stream), every + command (runs on a schedule, waking only when output or exit code changes; 60s per run), or every + prompt (reminder). Pass until on commands to stop on the first matching line; every monitor ends after at most 100 events. One-off commands belong to shell. Stream events wait for a complete line or command exit. After resuming, list monitors before starting one to avoid duplicates.";
 
 const monitor_properties = [_]model_tool_schema.Property{
     .{ .name = "action", .json_type = .string, .shape = &.{ .enum_values = &.{ "start", "list", "stop" } } },
@@ -994,9 +994,9 @@ test "built-in model-facing tool contract stays byte exact" {
     const actual_hex = std.fmt.bytesToHex(hasher.finalResult(), .lower);
     try std.testing.expectEqualStrings(
         if (builtin.target.os.tag.isDarwin())
-            "8f4a75ca729e8a01200b8d897e8874f76ec410499822a1e0d614890fcdd9fde9"
+            "3032b3d7b08b294c030452b0c34372d4cbf9a39185472572544ab6ef4cd67632"
         else
-            "5c86ed24cdca37c4c418851e2042980b9c9591848d04cd8a59e18231a70abcbb",
+            "fb57e2222b3009e96dd13b9762fd826f947c9653f41ae92f64bd2eef614b5b2a",
         &actual_hex,
     );
 }

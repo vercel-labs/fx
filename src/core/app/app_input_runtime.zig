@@ -3692,12 +3692,12 @@ pub fn Runtime(comptime App: type) type {
             return folderQuestionShows(agent) or busyRowShows(agent);
         }
 
-        /// Whether `/monitor` is on a non-text screen (`.detail` or `.log_view`)
-        /// where unhandled typing is consumed rather than written to the composer.
+        /// Whether `/monitor` is on `.detail`, where unhandled typing is
+        /// consumed rather than written to the composer.
         fn monitorMenuBlocksTyping(app: *App, agent: *AppAgent) bool {
             if (comptime !@hasField(App, "monitor_menu")) return false;
             if (composer_menus.keyMenu(app, agent) != .monitors) return false;
-            return app.monitor_menu.screen == .detail or app.monitor_menu.screen == .log_view;
+            return app.monitor_menu.screen == .detail;
         }
 
         fn settingsMenuActive(app: *App) bool {
@@ -7048,23 +7048,23 @@ test "every composer menu answers every key and closes" {
     }
 }
 
-test "short monitor: detail and log_view consume unhandled typing while list/edit_interval accept input and Ctrl+C restores original draft" {
+test "short monitor: detail consumes unhandled typing while list accepts search input and Ctrl+C restores original draft" {
     const alloc = std.testing.allocator;
     const Menus = composer_menu.Menus(RoutingFakeApp);
 
-    for ([_]monitor_mod.menu.Screen{ .detail, .log_view }) |screen| {
+    {
         var app = try RoutingFakeApp.init(alloc);
         defer app.deinit();
         try feedRoutingBytes(&app, "keep my draft");
         app.input_runtime.setDraftAsideForQueryMenu();
         app.monitor_menu.active = true;
-        app.monitor_menu.screen = screen;
+        app.monitor_menu.screen = .detail;
 
         // Printable ASCII ('j', 'k', 'q', ' '), UTF-8 ('é'), and Backspace must be consumed without touching composer.
         try feedRoutingBytes(&app, "jkq \xc3\xa9\x7f");
         try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
         try std.testing.expect(app.monitor_menu.active);
-        try std.testing.expectEqual(screen, app.monitor_menu.screen);
+        try std.testing.expectEqual(monitor_mod.menu.Screen.detail, app.monitor_menu.screen);
 
         // Ctrl+C still closes the monitor menu and restores the set-aside original draft.
         try feedRoutingBytes(&app, "\x03");
@@ -7072,19 +7072,20 @@ test "short monitor: detail and log_view consume unhandled typing while list/edi
         try std.testing.expectEqualStrings("keep my draft", app.input_runtime.edit_state.input.items);
     }
 
-    // List search and Change interval still accept typed input normally.
-    for ([_]monitor_mod.menu.Screen{ .list, .edit_interval }) |screen| {
+    // List search still accepts typed input normally and Ctrl+C restores the original draft.
+    {
         var app = try RoutingFakeApp.init(alloc);
         defer app.deinit();
         try feedRoutingBytes(&app, "keep my draft");
         app.input_runtime.setDraftAsideForQueryMenu();
         app.monitor_menu.active = true;
-        app.monitor_menu.screen = screen;
+        app.monitor_menu.screen = .list;
 
-        try feedRoutingBytes(&app, "5m");
-        try std.testing.expectEqualStrings("5m", app.input_runtime.edit_state.input.items);
+        try feedRoutingBytes(&app, "ci");
+        try std.testing.expectEqualStrings("ci", app.input_runtime.edit_state.input.items);
 
         try feedRoutingBytes(&app, "\x03");
+        try std.testing.expectEqual(@as(?ComposerMenu, null), Menus.active(&app, app.agent()));
         try std.testing.expectEqualStrings("keep my draft", app.input_runtime.edit_state.input.items);
     }
 }

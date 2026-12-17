@@ -2,6 +2,7 @@ stateDiagram-v2
     [*] --> Running : monitor start (mints mon-N, validates until)
 
     Running --> Reading : 1s poll sees output or exit
+    Reading --> Running : incomplete line stays in preview until newline or exit
     Reading --> Running : inside 10s gap (buffered) or blank/repeat/queue full
     Reading --> Running : due ordinary event posted (.message, count < 100)
 

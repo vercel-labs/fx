@@ -40,7 +40,7 @@ pub const supported = !@import("../hosts/target.zig").is_wasm;
 /// The most monitors one agent runs at once.
 pub const max_monitors = saved.max_entries;
 
-/// The most recently ended monitors retained for menu inspection and restart.
+/// The number of ended monitors retained for inspection.
 pub const max_history = saved.max_history;
 
 /// Upper bound on total rows returned by `Registry.snapshotMenuRows`.
@@ -125,7 +125,7 @@ pub const max_unread_output_bytes: usize = 1024 * 1024;
 /// next event's words.
 pub const max_pending_bytes: usize = 64 * 1024;
 
-/// The longest incomplete line buffered for `until` matching across reads.
+/// The longest incomplete stream line held between reads.
 pub const max_until_line_bytes: usize = 64 * 1024;
 
 /// The least time between two events of one monitor. `FX_TEST_MONITOR_GAP_MS`
@@ -170,11 +170,7 @@ pub const Status = enum { running, stopping, paused, ended };
 pub const StopReason = saved.StopReason;
 const EndedItem = saved.EndedItem;
 
-pub const AdmissionAction = enum {
-    @"resume",
-    restart,
-    change_interval,
-};
+pub const QueueResumeResult = enum { queued, already_queued, not_found, not_paused, stopping };
 
 /// Typed deferred control request queued on the owning monitor registry during
 /// input and executed on that owner's main-loop tick (R2.1).
@@ -210,15 +206,12 @@ pub const DeferredAction = union(enum) {
 /// Carries only the monitor definition. The caller must obtain fresh authority.
 /// Caller owns all slices and frees with `deinit(alloc)`.
 pub const AdmissionRequest = struct {
-    action: AdmissionAction,
     monitor_id: []const u8,
     kind: SourceKind,
     label: []const u8,
     body: []const u8,
     start_args_json: ?[]const u8 = null,
     current_every: ?[]const u8 = null,
-    requested_every: ?[]const u8 = null,
-    requested_every_ms: ?i64 = null,
     until_pattern: ?[]const u8 = null,
 
     pub fn definition(self: AdmissionRequest) saved.Entry {
@@ -277,20 +270,6 @@ pub const PauseResult = union(enum) {
     }
 };
 
-pub const ResumeResult = union(enum) {
-    not_found,
-    not_paused,
-    stopping,
-    needs_admission: AdmissionRequest,
-
-    pub fn deinit(self: ResumeResult, alloc: Allocator) void {
-        switch (self) {
-            .needs_admission => |req| req.deinit(alloc),
-            .not_found, .not_paused, .stopping => {},
-        }
-    }
-};
-
 pub const CheckNowResult = union(enum) {
     not_found,
     not_scheduled,
@@ -321,41 +300,6 @@ pub const DrainedActions = struct {
     pub fn deinit(self: *DrainedActions) void {
         for (self.list.items) |act| act.deinit(self.alloc);
         self.list.deinit(self.alloc);
-    }
-};
-
-pub const RestartCheck = enum { ok, not_found, at_capacity };
-
-pub const IntervalApplyCheck = enum { ok, not_found, stopping, run_active };
-
-pub const ChangeIntervalResult = union(enum) {
-    not_found,
-    not_schedulable,
-    stopping,
-    run_active,
-    invalid_format,
-    out_of_range,
-    unchanged,
-    needs_admission: AdmissionRequest,
-
-    pub fn deinit(self: ChangeIntervalResult, alloc: Allocator) void {
-        switch (self) {
-            .needs_admission => |req| req.deinit(alloc),
-            else => {},
-        }
-    }
-};
-
-pub const RestartResult = union(enum) {
-    not_found,
-    at_capacity,
-    needs_admission: AdmissionRequest,
-
-    pub fn deinit(self: RestartResult, alloc: Allocator) void {
-        switch (self) {
-            .needs_admission => |req| req.deinit(alloc),
-            .not_found, .at_capacity => {},
-        }
     }
 };
 
@@ -642,7 +586,7 @@ pub const Item = struct {
     /// Output read since the last event, up to `max_pending_bytes`, for the
     /// next event to carry (streaming monitors only).
     pending: std.ArrayList(u8) = .empty,
-    /// Trailing incomplete line buffered across reads for `until` matching.
+    /// The matcher and ordinary events share a single unfinished line.
     partial_line: std.ArrayList(u8) = .empty,
     /// Set when an unterminated line exceeds `max_until_line_bytes`.
     partial_overflow: bool = false,
@@ -899,21 +843,6 @@ pub const IngestResult = union(enum) {
     }
 };
 
-/// Where to anchor line scroll once an async log page lands in the viewer.
-pub const LogAnchor = enum { head, tail };
-
-/// Completed background log-page load transferred from `Registry` to the UI
-/// main loop via `takeCompletedLogLoad`. Free with `deinit(registry.alloc)`.
-pub const CompletedLogLoad = struct {
-    request_id: u64,
-    anchor: LogAnchor,
-    result: output_log.PageResult,
-
-    pub fn deinit(self: CompletedLogLoad, alloc: Allocator) void {
-        self.result.deinit(alloc);
-    }
-};
-
 /// All fields of one save live until the write finishes, including retries.
 pub const Change = struct {
     storage: std.heap.ArenaAllocator.State,
@@ -969,10 +898,6 @@ pub const Registry = struct {
     conversation: u64 = 0,
     /// Bounded queue of visible monitor warning notices waiting for the loop to emit.
     pending_notices: std.ArrayList(Notice) = .empty,
-    /// Monotonic token and single-slot mailbox for async `/monitor` View log loads.
-    log_request_seq: u64 = 0,
-    active_log_request_id: u64 = 0,
-    completed_log_load: ?CompletedLogLoad = null,
     /// Set when the opened session's monitor record uses a newer or malformed
     /// schema we must not rewrite or delete (RULES.md R3.5).
     read_only_record: bool = false,
@@ -1007,8 +932,6 @@ pub const Registry = struct {
         self.pending_actions.deinit(self.alloc);
         for (self.pending_notices.items) |notice| notice.deinit(self.alloc);
         self.pending_notices.deinit(self.alloc);
-        if (self.completed_log_load) |load| load.deinit(self.alloc);
-        self.completed_log_load = null;
         if (self.restart_note) |text| mem_utils.free(self.alloc, text);
         if (self.session) |id| mem_utils.free(self.alloc, id);
     }
@@ -1096,7 +1019,7 @@ pub const Registry = struct {
         }, "", every_ms, null);
     }
 
-    /// Fresh starts and explicit restarts mint a new ID. Only a schedule
+    /// A fresh start mints a new ID. Only a schedule
     /// retains its authority for later checks. No restored progress carries over.
     pub fn start(self: *Registry, alloc: Allocator, definition: saved.Entry, input: StartInput, now_ms: i64) AddError![]u8 {
         const kind = std.meta.activeTag(input);
@@ -1297,67 +1220,6 @@ pub const Registry = struct {
         }
     }
 
-    /// Starts a new monotonic async log-load request and supersedes any prior
-    /// in-flight or unread log load so stale output can never land.
-    pub fn beginLogRequest(self: *Registry) u64 {
-        const io = io_mod.getIo();
-        self.mutex.lockUncancelable(io);
-        defer self.mutex.unlock(io);
-        self.log_request_seq += 1;
-        self.active_log_request_id = self.log_request_seq;
-        if (self.completed_log_load) |old| {
-            old.deinit(self.alloc);
-            self.completed_log_load = null;
-        }
-        return self.active_log_request_id;
-    }
-
-    /// Cancels any active or unread log load (on Back, Close, Quit, or switch).
-    pub fn cancelLogRequest(self: *Registry) void {
-        const io = io_mod.getIo();
-        self.mutex.lockUncancelable(io);
-        defer self.mutex.unlock(io);
-        self.cancelLogRequestLocked();
-    }
-
-    fn cancelLogRequestLocked(self: *Registry) void {
-        self.active_log_request_id = 0;
-        if (self.completed_log_load) |old| {
-            old.deinit(self.alloc);
-            self.completed_log_load = null;
-        }
-    }
-
-    /// Stores `result` (owned by `self.alloc`) only when `request_id` is still
-    /// the active request; otherwise frees `result` immediately and returns false.
-    pub fn finishLogRequest(self: *Registry, request_id: u64, anchor: LogAnchor, result: output_log.PageResult) bool {
-        const io = io_mod.getIo();
-        self.mutex.lockUncancelable(io);
-        defer self.mutex.unlock(io);
-        if (self.active_log_request_id == 0 or self.active_log_request_id != request_id) {
-            result.deinit(self.alloc);
-            return false;
-        }
-        if (self.completed_log_load) |old| old.deinit(self.alloc);
-        self.completed_log_load = .{
-            .request_id = request_id,
-            .anchor = anchor,
-            .result = result,
-        };
-        return true;
-    }
-
-    /// Transfers any completed log load out of the mailbox. Caller frees with
-    /// `load.deinit(registry.alloc)`.
-    pub fn takeCompletedLogLoad(self: *Registry) ?CompletedLogLoad {
-        const io = io_mod.getIo();
-        self.mutex.lockUncancelable(io);
-        defer self.mutex.unlock(io);
-        const load = self.completed_log_load orelse return null;
-        self.completed_log_load = null;
-        return load;
-    }
-
     pub fn hasPendingNotices(self: *Registry) bool {
         const io = io_mod.getIo();
         self.mutex.lockUncancelable(io);
@@ -1542,7 +1404,7 @@ pub const Registry = struct {
 
     /// Pauses monitor `id`. When an execution is active, keeps `exec_id` bound
     /// in `.stopping` state until `finishPauseStop` confirms it exited so
-    /// immediate resume/check/interval actions cannot overlap the old command.
+    /// Resume and Check now cannot overlap the old command.
     pub fn pause(self: *Registry, alloc: Allocator, id: []const u8) Allocator.Error!PauseResult {
         const io = io_mod.getIo();
         self.mutex.lockUncancelable(io);
@@ -1669,6 +1531,10 @@ pub const Registry = struct {
         const io = io_mod.getIo();
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
+        return self.enqueueLocked(action);
+    }
+
+    fn enqueueLocked(self: *Registry, action: DeferredAction) Allocator.Error!bool {
         if (action == .confirm_stop) {
             for (self.pending_actions.items, 0..) |pending, i| {
                 if (!std.mem.eql(u8, pending.monitorId(), action.monitorId())) continue;
@@ -1696,26 +1562,24 @@ pub const Registry = struct {
         return .{ .list = moved, .alloc = self.alloc };
     }
 
-    /// Builds a fresh-permission request to resume a paused monitor (stream,
-    /// scheduled command, or reminder). Blocks while `.stopping`.
-    pub fn requestResume(self: *Registry, alloc: Allocator, id: []const u8) Allocator.Error!ResumeResult {
+    /// Capture the paused definition once under the lock. The queue owns
+    /// the only copy until the owner rechecks it before launch and attach.
+    pub fn queueResume(self: *Registry, id: []const u8) Allocator.Error!QueueResumeResult {
         const io = io_mod.getIo();
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
-
         const index = self.indexOfLocked(id) orelse return .not_found;
         const item = &self.items.items[index];
         if (item.stopping) return .stopping;
         if (!item.paused) return .not_paused;
-
-        return .{ .needs_admission = try requestForItem(item, .@"resume").clone(alloc) };
+        return if (try self.enqueueLocked(.{ .admission = requestForItem(item) })) .queued else .already_queued;
     }
 
     fn pausedForRequestLocked(self: *Registry, req: AdmissionRequest) ?*Item {
         const index = self.indexOfLocked(req.monitor_id) orelse return null;
         const item = &self.items.items[index];
         if (!item.paused or item.stopping or item.exec_id.len != 0) return null;
-        return if (req.matches(requestForItem(item, .@"resume"))) item else null;
+        return if (req.matches(requestForItem(item))) item else null;
     }
 
     pub fn canResume(self: *Registry, req: AdmissionRequest) bool {
@@ -1778,71 +1642,6 @@ pub const Registry = struct {
         return true;
     }
 
-    /// Checks whether monitor `id` may currently accept an interval change
-    /// (must exist, be schedulable, not stopping, and have no active run).
-    pub fn canChangeInterval(self: *Registry, id: []const u8) IntervalApplyCheck {
-        const io = io_mod.getIo();
-        self.mutex.lockUncancelable(io);
-        defer self.mutex.unlock(io);
-        const index = self.indexOfLocked(id) orelse return .not_found;
-        const item = &self.items.items[index];
-        if (item.kind == .stream) return .not_found;
-        if (item.stopping) return .stopping;
-        if (item.exec_id.len > 0) return .run_active;
-        return .ok;
-    }
-
-    /// Commits a freshly admitted interval change to scheduled command or
-    /// reminder `id`, refusing stopping or inflight runs and preserving prior
-    /// state on any refusal or allocation failure.
-    pub fn applyAdmittedInterval(
-        self: *Registry,
-        id: []const u8,
-        new_every_text: []const u8,
-        new_every_ms: i64,
-        now_ms: i64,
-        new_run_config: ?RunConfigInput,
-        new_start_args_json: ?[]const u8,
-    ) Allocator.Error!bool {
-        const io = io_mod.getIo();
-        self.mutex.lockUncancelable(io);
-        defer self.mutex.unlock(io);
-        const index = self.indexOfLocked(id) orelse return false;
-        const item = &self.items.items[index];
-        if (item.kind == .stream or item.stopping or item.exec_id.len > 0) return false;
-        if (item.kind == .scheduled_command and new_run_config == null) return false;
-        if (item.kind == .reminder and new_start_args_json == null) return false;
-
-        const owned_every = try dupeText(self.alloc, new_every_text);
-        errdefer mem_utils.free(self.alloc, owned_every);
-        var fresh_cfg: ?StoredRunConfig = if (item.kind == .scheduled_command)
-            try StoredRunConfig.cloneFrom(self.alloc, new_run_config.?)
-        else
-            null;
-        errdefer if (fresh_cfg) |*cfg| cfg.deinit();
-        const owned_args: ?[]u8 = if (item.kind == .reminder)
-            try dupeText(self.alloc, new_start_args_json.?)
-        else
-            null;
-
-        if (item.every_text) |old| mem_utils.free(self.alloc, old);
-        item.every_text = owned_every;
-        const eff_ms = effectiveIntervalMs(new_every_ms);
-        item.every_ms = eff_ms;
-        item.next_run_ms = now_ms +| @max(eff_ms, 1);
-        if (fresh_cfg) |cfg| {
-            if (item.run_config) |*old| old.deinit();
-            item.run_config = cfg;
-        }
-        if (owned_args) |args| {
-            if (item.start_args_json) |old| mem_utils.free(self.alloc, old);
-            item.start_args_json = args;
-        }
-        self.version += 1;
-        self.menu_revision +%= 1;
-        return true;
-    }
-
     /// Prepares an immediate run for a running scheduled command without
     /// overlapping an active, stopping, or queued-control run and without
     /// modifying `next_run_ms`.
@@ -1860,62 +1659,6 @@ pub const Registry = struct {
         const launch = try prepareLaunch(alloc, item) orelse return .missing_run_config;
         self.version += 1;
         return .{ .launch = launch };
-    }
-
-    /// Validates a new `every` duration via `schedule.parseEvery` and returns a
-    /// typed `AdmissionRequest` without mutating the schedule. Blocks while
-    /// stopping or while a scheduled run or pending control action is active.
-    pub fn requestChangeInterval(self: *Registry, alloc: Allocator, id: []const u8, raw_every: []const u8) Allocator.Error!ChangeIntervalResult {
-        const parsed_ms = schedule_mod.parseEvery(raw_every) catch |err| switch (err) {
-            error.InvalidFormat => return .invalid_format,
-            error.OutOfRange => return .out_of_range,
-        };
-        const trimmed = std.mem.trim(u8, raw_every, " \t\r\n");
-
-        const io = io_mod.getIo();
-        self.mutex.lockUncancelable(io);
-        defer self.mutex.unlock(io);
-
-        const index = self.indexOfLocked(id) orelse return .not_found;
-        const item = &self.items.items[index];
-        if (item.stopping) return .stopping;
-        if (item.kind == .stream) return .not_schedulable;
-        if (item.exec_id.len > 0 or self.hasPendingActionLocked(id)) return .run_active;
-        if (item.every_text) |cur| {
-            if (std.mem.eql(u8, cur, trimmed)) return .unchanged;
-        }
-        var req = requestForItem(item, .change_interval);
-        req.requested_every = trimmed;
-        req.requested_every_ms = parsed_ms;
-        return .{ .needs_admission = try req.clone(alloc) };
-    }
-
-    /// Verifies total capacity (including paused/stopping items) and that the
-    /// exact ended monitor definition is still present in recent history before
-    /// permission checks or process spawn.
-    pub fn canRestartEnded(self: *Registry, req: AdmissionRequest) RestartCheck {
-        const io = io_mod.getIo();
-        self.mutex.lockUncancelable(io);
-        defer self.mutex.unlock(io);
-        if (self.items.items.len >= max_monitors) return .at_capacity;
-        for (self.history.items) |entry| {
-            if (!std.mem.eql(u8, entry.id, req.monitor_id)) continue;
-            return if (req.matches(requestForEnded(entry))) .ok else .not_found;
-        }
-        return .not_found;
-    }
-
-    /// Builds a typed fresh-permission request to restart an ended monitor.
-    pub fn requestRestartEnded(self: *Registry, alloc: Allocator, id: []const u8) Allocator.Error!RestartResult {
-        const io = io_mod.getIo();
-        self.mutex.lockUncancelable(io);
-        defer self.mutex.unlock(io);
-        if (self.items.items.len >= max_monitors) return .at_capacity;
-        for (self.history.items) |*entry| {
-            if (!std.mem.eql(u8, entry.id, id)) continue;
-            return .{ .needs_admission = try requestForEnded(entry.*).clone(alloc) };
-        }
-        return .not_found;
     }
 
     /// Copies every running monitor's loop facts. Caller frees each with `deinit`
@@ -1964,8 +1707,8 @@ pub const Registry = struct {
     /// 1. `until` on whole lines (reassembling split lines and flushing at EOF);
     ///    the first matching line ends the monitor immediately, bypassing the
     ///    gap, repeat check, and 100-event tie.
-    /// 2. If still running and not due, buffers `output_delta` in `pending`.
-    /// 3. Composes `pending + output_delta`; suppresses blank and repeat runs.
+    /// 2. Keep a partial line for the next read. During the gap, queue complete lines.
+    /// 3. Compose the queued and newly completed lines; suppress blanks and repeats.
     /// 4. Ends on command exit or on the 100th event (posting as `.report` and
     ///    removing the monitor); otherwise drops on queue full without counting
     ///    against the 100-event cap, or emits one ordinary `.message` event.
@@ -2022,27 +1765,51 @@ pub const Registry = struct {
         queue_slot_available: bool,
     ) Allocator.Error!IngestResult {
         const running = state == .running;
-        // Step 1: `until` runs before the 10-second gap, repeat check, and 100-event tie.
-        if (item.until_regex) |*re| {
-            if (try self.scanUntilLocked(alloc, item, re, output_delta, !running)) |matched_line| {
-                defer mem_utils.free(alloc, matched_line);
-                const composed = try event_mod.compose(alloc, matched_line);
-                defer composed.deinit(alloc);
-                const body = try appendEnding(alloc, composed.text, .until);
-                errdefer mem_utils.free(alloc, body);
-                const label = try dupeText(alloc, item.label);
-                errdefer mem_utils.free(alloc, label);
-                const stop_exec_id: ?[]u8 = if (running) try dupeText(alloc, item.exec_id) else null;
-                return .{ .post_final = .{
-                    .label = label,
-                    .body = body,
-                    .more_lines = composed.more_lines,
-                    .reason = .until,
-                    .stop_exec_id = stop_exec_id,
-                } };
+        const end = if (!running) output_delta.len else if (std.mem.findScalarLast(u8, output_delta, '\n')) |nl| nl + 1 else 0;
+        const tail = output_delta[end..];
+        if (running and end == 0) {
+            // A due batch can be delivered while the next line is incomplete.
+            const old_len = item.partial_line.items.len;
+            const overflow = item.partial_overflow;
+            errdefer {
+                item.partial_line.items.len = old_len;
+                item.partial_overflow = overflow;
             }
+            try appendPartial(item, self.alloc, tail);
+            if (!due or item.pending.items.len == 0) return .buffered;
+            return self.emitStreamLocked(alloc, item, "", state, now_ms, due, queue_slot_available);
         }
 
+        // Retain the old prefix until the read succeeds. The caller retries a
+        // failed reservation, so a failed allocation must not advance the line.
+        try item.partial_line.ensureTotalCapacity(self.alloc, @min(tail.len, max_until_line_bytes));
+        const prefix = item.partial_line.items;
+        const joined = if (prefix.len > 0) try std.mem.concat(alloc, u8, &.{ prefix, output_delta[0..end] }) else null;
+        defer if (joined) |bytes| mem_utils.free(alloc, bytes);
+        const complete = joined orelse output_delta[0..end];
+        if (item.until_regex) |*re| {
+            if (matchingLine(re, complete, item.partial_overflow)) |line| {
+                return untilResult(alloc, item, line, running);
+            }
+        }
+        const result = try self.emitStreamLocked(alloc, item, complete, state, now_ms, due, queue_slot_available);
+        item.partial_line.clearRetainingCapacity();
+        item.partial_line.appendSliceAssumeCapacity(tail[0..@min(tail.len, max_until_line_bytes)]);
+        item.partial_overflow = tail.len > max_until_line_bytes;
+        return result;
+    }
+
+    fn emitStreamLocked(
+        self: *Registry,
+        alloc: Allocator,
+        item: *Item,
+        output_delta: []const u8,
+        state: managed_execution.SnapshotState,
+        now_ms: i64,
+        due: bool,
+        queue_slot_available: bool,
+    ) Allocator.Error!IngestResult {
+        const running = state == .running;
         // Step 2: still running inside the 10-second gap.
         if (running and !due) {
             try appendCapped(&item.pending, self.alloc, output_delta, max_pending_bytes);
@@ -2058,7 +1825,6 @@ pub const Registry = struct {
         } else output_delta;
 
         const composed = try event_mod.compose(alloc, combined);
-        errdefer composed.deinit(alloc);
 
         if (running and composed.text.len == 0) {
             composed.deinit(alloc);
@@ -2117,8 +1883,8 @@ pub const Registry = struct {
             return .{ .skipped = .queue_full };
         }
 
+        errdefer composed.deinit(alloc);
         const label = try dupeText(alloc, item.label);
-        errdefer mem_utils.free(alloc, label);
         item.events_emitted += 1;
         self.version += 1;
         self.menu_revision +%= 1;
@@ -2307,25 +2073,13 @@ pub const Registry = struct {
 
         // 2. `until` checked on every completed non-timeout run, including run 1.
         if (item.until_regex) |*re| {
-            if (try self.scanUntilLocked(alloc, item, re, output, true)) |matched_line| {
-                defer mem_utils.free(alloc, matched_line);
-                const composed = try event_mod.compose(alloc, matched_line);
-                defer composed.deinit(alloc);
-                const body = try appendEnding(alloc, composed.text, .until);
-                errdefer mem_utils.free(alloc, body);
-                const label = try dupeText(alloc, item.label);
-                errdefer mem_utils.free(alloc, label);
+            if (matchingLine(re, output, false)) |line| {
+                const result = try untilResult(alloc, item, line, false);
                 const removed = self.items.orderedRemove(index);
                 self.recordEndedLocked(&removed, .until_matched, null, now_ms);
                 freeItem(self.alloc, &removed);
                 self.version += 1;
-                return .{ .post_final = .{
-                    .label = label,
-                    .body = body,
-                    .more_lines = composed.more_lines,
-                    .reason = .until,
-                    .stop_exec_id = null,
-                } };
+                return result;
             }
         }
 
@@ -2655,58 +2409,6 @@ pub const Registry = struct {
         } else {
             try self.pending_notices.insert(self.alloc, before_budget orelse self.pending_notices.items.len, entry);
         }
-    }
-
-    /// Scans `output_delta` line-by-line against `re`, reassembling lines split
-    /// across reads in `item.partial_line`. Returns an owned copy of the first
-    /// matching whole line (trailing `\r` stripped), or null if none matched.
-    fn scanUntilLocked(
-        self: *Registry,
-        alloc: Allocator,
-        item: *Item,
-        re: *const regex.Regex,
-        output_delta: []const u8,
-        eof: bool,
-    ) Allocator.Error!?[]u8 {
-        var pos: usize = 0;
-        while (pos < output_delta.len) {
-            const newline = std.mem.findScalarPos(u8, output_delta, pos, '\n');
-            const chunk = output_delta[pos .. newline orelse output_delta.len];
-            if (newline == null) {
-                try appendPartial(item, self.alloc, chunk);
-                break;
-            }
-            if (item.partial_line.items.len == 0 and !item.partial_overflow) {
-                const line = std.mem.trimEnd(u8, chunk, "\r");
-                if (re.matches(line)) return try dupeText(alloc, line);
-            } else {
-                try appendPartial(item, self.alloc, chunk);
-                const line = std.mem.trimEnd(u8, item.partial_line.items, "\r");
-                const matched = re.matches(line);
-                if (matched) {
-                    const owned = try dupeText(alloc, line);
-                    item.partial_line.clearRetainingCapacity();
-                    item.partial_overflow = false;
-                    return owned;
-                }
-                item.partial_line.clearRetainingCapacity();
-                item.partial_overflow = false;
-            }
-            pos = newline.? + 1;
-        }
-        if (eof and item.partial_line.items.len > 0) {
-            const line = std.mem.trimEnd(u8, item.partial_line.items, "\r");
-            const matched = re.matches(line);
-            if (matched) {
-                const owned = try dupeText(alloc, line);
-                item.partial_line.clearRetainingCapacity();
-                item.partial_overflow = false;
-                return owned;
-            }
-            item.partial_line.clearRetainingCapacity();
-            item.partial_overflow = false;
-        }
-        return null;
     }
 
     /// What happens to a session's log folder when that session closes.
@@ -3210,7 +2912,6 @@ pub const Registry = struct {
             for (self.pending_actions.items) |action| action.deinit(self.alloc);
             self.pending_actions.clearRetainingCapacity();
         }
-        self.cancelLogRequestLocked();
         self.menu_revision +%= 1;
         self.conversation = conversation;
         self.next_id = 1;
@@ -3318,10 +3019,20 @@ pub const Registry = struct {
         home: ?[]const u8,
         session_id: ?[]const u8,
     ) Allocator.Error![]menu.Row {
+        return self.snapshotRows(alloc, home, session_id, true);
+    }
+
+    /// The combined picker never shows Recent, even when searching.
+    pub fn snapshotPickerRows(self: *Registry, alloc: Allocator) Allocator.Error![]menu.Row {
+        return self.snapshotRows(alloc, null, null, false);
+    }
+
+    fn snapshotRows(self: *Registry, alloc: Allocator, home: ?[]const u8, session_id: ?[]const u8, include_recent: bool) Allocator.Error![]menu.Row {
         const io = io_mod.getIo();
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
-        const total = self.items.items.len + self.history.items.len;
+        const history = if (include_recent) self.history.items else &.{};
+        const total = self.items.items.len + history.len;
         const out = try alloc.alloc(menu.Row, total);
         var built: usize = 0;
         errdefer {
@@ -3351,7 +3062,7 @@ pub const Registry = struct {
             });
             built += 1;
         }
-        for (self.history.items) |entry| {
+        for (history) |entry| {
             out[built] = try snapshotRow(alloc, home, session_id, .{
                 .id = entry.id,
                 .label = entry.label,
@@ -3427,6 +3138,35 @@ fn appendCapped(list: *std.ArrayList(u8), alloc: Allocator, bytes: []const u8, l
     const room = limit -| list.items.len;
     if (room == 0) return;
     try list.appendSlice(alloc, bytes[0..@min(bytes.len, room)]);
+}
+
+/// A truncated first line cannot establish a match. The following lines can.
+fn matchingLine(re: *const regex.Regex, complete: []const u8, truncated: bool) ?[]const u8 {
+    var start: usize = 0;
+    while (start < complete.len) {
+        const end = std.mem.findScalarPos(u8, complete, start, '\n') orelse complete.len;
+        const line = std.mem.trimEnd(u8, complete[start..end], "\r");
+        if ((start != 0 or !truncated) and re.matches(line)) return line;
+        start = end + 1;
+    }
+    return null;
+}
+
+fn untilResult(alloc: Allocator, item: *const Item, line: []const u8, running: bool) Allocator.Error!IngestResult {
+    const composed = try event_mod.compose(alloc, line);
+    defer composed.deinit(alloc);
+    const body = try appendEnding(alloc, composed.text, .until);
+    errdefer mem_utils.free(alloc, body);
+    const label = try dupeText(alloc, item.label);
+    errdefer mem_utils.free(alloc, label);
+    const stop_exec_id = if (running) try dupeText(alloc, item.exec_id) else null;
+    return .{ .post_final = .{
+        .label = label,
+        .body = body,
+        .more_lines = composed.more_lines,
+        .reason = .until,
+        .stop_exec_id = stop_exec_id,
+    } };
 }
 
 fn appendPartial(item: *Item, alloc: Allocator, bytes: []const u8) Allocator.Error!void {
@@ -3567,7 +3307,6 @@ fn buildEndedItem(
         .id = item.id,
         .label = item.label,
         .body = if (item.kind == .reminder) item.prompt orelse "" else item.command,
-        .start_args_json = item.start_args_json,
         .every_text = item.every_text,
         .until_pattern = item.until_pattern,
         .events_emitted = item.events_emitted,
@@ -3591,9 +3330,8 @@ fn freeEndedItem(alloc: Allocator, entry: EndedItem) void {
     freeRecordText(alloc, entry);
 }
 
-fn requestForItem(item: *const Item, action: AdmissionAction) AdmissionRequest {
+fn requestForItem(item: *const Item) AdmissionRequest {
     return .{
-        .action = action,
         .monitor_id = item.id,
         .kind = item.kind,
         .label = item.label,
@@ -3601,19 +3339,6 @@ fn requestForItem(item: *const Item, action: AdmissionAction) AdmissionRequest {
         .start_args_json = item.start_args_json,
         .current_every = item.every_text,
         .until_pattern = item.until_pattern,
-    };
-}
-
-fn requestForEnded(entry: EndedItem) AdmissionRequest {
-    return .{
-        .action = .restart,
-        .monitor_id = entry.id,
-        .kind = entry.kind,
-        .label = entry.label,
-        .body = entry.body,
-        .start_args_json = entry.start_args_json,
-        .current_every = entry.every_text,
-        .until_pattern = entry.until_pattern,
     };
 }
 
@@ -4039,6 +3764,75 @@ test "monitor preview: every split of a stream has the same terminal-safe previe
     }
 }
 
+test "monitor delivery never turns NOT DONE into a standalone DONE" {
+    const alloc = std.testing.allocator;
+    for ([_]?[]const u8{ null, "^DONE$" }) |until| {
+        var registry: Registry = .{ .alloc = alloc };
+        defer registry.deinit();
+        const id = try registry.add(alloc, "shell-1", "build", "tail -f status", until);
+        defer alloc.free(id);
+        const prefix = try registry.ingest(alloc, id, "NOT ", .running, 1000, true, true);
+        defer prefix.deinit(alloc);
+        try std.testing.expectEqual(IngestResult.buffered, prefix);
+        try std.testing.expectEqual(0, registry.items.items[0].events_emitted);
+        try std.testing.expectEqualStrings("NOT ", registry.items.items[0].latest_output.?);
+        const joined = try registry.ingest(alloc, id, "DONE\r\ncaf\xc3", .running, 12000, true, true);
+        defer joined.deinit(alloc);
+        try std.testing.expectEqualStrings("NOT DONE", joined.post_event.body);
+        const gap = try registry.ingest(alloc, id, "\xa9\nnext", .running, 13000, false, false);
+        defer gap.deinit(alloc);
+        try std.testing.expectEqual(IngestResult.buffered, gap);
+        const due = try registry.ingest(alloc, id, "", .running, 23000, true, true);
+        defer due.deinit(alloc);
+        try std.testing.expectEqualStrings("café", due.post_event.body);
+        try std.testing.expect(!registry.hasPending(id));
+        const eof = try registry.ingest(alloc, id, " step", .{ .completed = .{ .exit_code = 0 } }, 24000, false, false);
+        defer eof.deinit(alloc);
+        try std.testing.expectEqual(EndReason.command_ended, eof.post_final.reason);
+        try std.testing.expect(std.mem.startsWith(u8, eof.post_final.body, "next step\n"));
+    }
+}
+
+test "monitor delivery preserves the partial line across a failed read and stops only on an intact match" {
+    const alloc = std.testing.allocator;
+    var registry: Registry = .{ .alloc = alloc };
+    defer registry.deinit();
+    const id = try registry.add(alloc, "shell-1", "build", "tail -f status", "^DONE$");
+    defer alloc.free(id);
+    try std.testing.expectEqual(IngestResult.buffered, try registry.ingest(alloc, id, "NOT ", .running, 1, true, true));
+    var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = 0 });
+    try std.testing.expectError(error.OutOfMemory, registry.ingest(failing.allocator(), id, "DONE\n", .running, 2, true, true));
+    const replay = try registry.ingest(alloc, id, "DONE\n", .running, 3, true, true);
+    defer replay.deinit(alloc);
+    try std.testing.expectEqualStrings("NOT DONE", replay.post_event.body);
+    const long = try alloc.alloc(u8, max_until_line_bytes + 1);
+    defer alloc.free(long);
+    @memset(long, 'x');
+    try std.testing.expectEqual(IngestResult.buffered, try registry.ingest(alloc, id, long, .running, 4, false, false));
+    try std.testing.expectEqual(max_until_line_bytes, registry.items.items[0].partial_line.items.len);
+    const last = try registry.ingest(alloc, id, "DONE\nDONE\n", .running, 5, false, false);
+    defer last.deinit(alloc);
+    try std.testing.expectEqual(EndReason.until, last.post_final.reason);
+    try std.testing.expectEqualStrings("DONE\nmonitor ended: until matched", last.post_final.body);
+}
+
+test "monitor delivery releases the final line exactly once on allocation failure" {
+    const Sweep = struct {
+        fn run(alloc: Allocator) !void {
+            const owner = std.testing.allocator;
+            var registry: Registry = .{ .alloc = owner };
+            defer registry.deinit();
+            const id = try registry.add(owner, "shell-1", "build", "tail -f status", null);
+            defer owner.free(id);
+            try std.testing.expectEqual(IngestResult.buffered, try registry.ingest(owner, id, "NOT ", .running, 1, true, true));
+            const result = try registry.ingest(alloc, id, "DONE", .{ .completed = .{ .exit_code = 0 } }, 2, true, true);
+            defer result.deinit(alloc);
+            try std.testing.expect(std.mem.startsWith(u8, result.post_final.body, "NOT DONE\n"));
+        }
+    };
+    try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, Sweep.run, .{});
+}
+
 test "monitor preview: a split line keeps its meaning in Active and Recent" {
     const alloc = std.testing.allocator;
     var registry: Registry = .{ .alloc = alloc };
@@ -4072,9 +3866,10 @@ test "monitor preview: rolling past the cap and resuming never splice unrelated 
     const paused = try registry.pause(alloc, id);
     defer paused.deinit(alloc);
     registry.finishPauseStop(id, "shell-1", null);
-    const req = try registry.requestResume(alloc, id);
-    defer req.deinit(alloc);
-    try std.testing.expect(try registry.completeResume(req.needs_admission, .{ .stream = "shell-2" }, 2000));
+    try std.testing.expectEqual(QueueResumeResult.queued, try registry.queueResume(id));
+    var req = registry.drainDeferredActions();
+    defer req.deinit();
+    try std.testing.expect(try registry.completeResume(req.items()[0].admission, .{ .stream = "shell-2" }, 2000));
     try updateStreamPreview(alloc, item, "DONE\n", true);
     try std.testing.expectEqualStrings("DONE", item.latest_output.?);
 }
@@ -4671,9 +4466,10 @@ test "monitor recovery: a paused stream keeps its until rule across an interrupt
         .in_flight = true,
     }, null, "interrupted");
     try std.testing.expectEqual(0, registry.count());
-    const req = try registry.requestResume(alloc, "mon-1");
-    defer req.deinit(alloc);
-    try std.testing.expect(try registry.completeResume(req.needs_admission, .{ .stream = "shell-2" }, 1000));
+    try std.testing.expectEqual(QueueResumeResult.queued, try registry.queueResume("mon-1"));
+    var req = registry.drainDeferredActions();
+    defer req.deinit();
+    try std.testing.expect(try registry.completeResume(req.items()[0].admission, .{ .stream = "shell-2" }, 1000));
     const result = try registry.ingest(alloc, "mon-1", "NOT DONE\nDONE\n", .running, 2000, true, true);
     defer result.deinit(alloc);
     try std.testing.expect(result == .post_final);
@@ -4713,6 +4509,7 @@ test "monitor save snapshot shares storage across fields and outlives the regist
     try std.testing.expectEqualStrings("check the build", snapshot.entries[2].prompt.?);
     try std.testing.expectEqualStrings("{}", snapshot.entries[0].start_args_json.?);
     try std.testing.expectEqualStrings("mon-4", snapshot.recent[0].id);
+    try std.testing.expect(snapshot.recent[0].start_args_json == null);
     try std.testing.expectEqualStrings("check the build", snapshot.recent[0].body);
     try std.testing.expect(counted.alloc_index <= snapshot.entries.len + snapshot.recent.len);
 }
@@ -5163,9 +4960,7 @@ test "monitor controls: pause binds stopping state to active exec, blocks overla
     defer late_stream.deinit(alloc);
     try std.testing.expectEqual(IngestResult.gone, late_stream);
 
-    const blocked_resume = try registry.requestResume(alloc, stream_id);
-    defer blocked_resume.deinit(alloc);
-    try std.testing.expectEqual(ResumeResult.stopping, blocked_resume);
+    try std.testing.expectEqual(QueueResumeResult.stopping, try registry.queueResume(stream_id));
 
     // Stop failure keeps `.stopping` bound to `shell-1` and records the failure outcome.
     registry.finishPauseStop(stream_id, "shell-1", "StopTimedOut");
@@ -5178,7 +4973,7 @@ test "monitor controls: pause binds stopping state to active exec, blocks overla
     try std.testing.expectEqual(@as(usize, 1), fail_outcomes.len);
     try std.testing.expectEqualStrings("StopTimedOut", fail_outcomes[0].err_name.?);
 
-    // Once the execution stops cleanly, `.stopping` settles into `.paused`, then resume returns `.needs_admission`.
+    // Once the execution stops cleanly, `.stopping` settles into `.paused`, then Resume queues a permission check.
     registry.finishPauseStop(stream_id, "shell-1", null);
     try std.testing.expectEqual(@as(usize, 1), registry.pausedCount());
     try std.testing.expect((try registry.monitorIdForExecution(alloc, "shell-1")) == null);
@@ -5190,12 +4985,13 @@ test "monitor controls: pause binds stopping state to active exec, blocks overla
     try std.testing.expectEqual(@as(usize, 1), ok_outcomes.len);
     try std.testing.expect(ok_outcomes[0].err_name == null);
 
-    const r_stream = try registry.requestResume(alloc, stream_id);
-    defer r_stream.deinit(alloc);
-    try std.testing.expect(r_stream == .needs_admission);
-    try std.testing.expectEqual(AdmissionAction.@"resume", r_stream.needs_admission.action);
-    try std.testing.expectEqual(SourceKind.stream, r_stream.needs_admission.kind);
-    try std.testing.expect(try registry.completeResume(r_stream.needs_admission, .{ .stream = "shell-1-new" }, 600_000));
+    try std.testing.expectEqual(QueueResumeResult.queued, try registry.queueResume(stream_id));
+    var r_stream = registry.drainDeferredActions();
+    defer r_stream.deinit();
+    try std.testing.expectEqual(1, r_stream.items().len);
+    try std.testing.expectEqualStrings(stream_id, r_stream.items()[0].admission.monitor_id);
+    try std.testing.expectEqual(SourceKind.stream, r_stream.items()[0].admission.kind);
+    try std.testing.expect(try registry.completeResume(r_stream.items()[0].admission, .{ .stream = "shell-1-new" }, 600_000));
     try std.testing.expectEqual(@as(usize, 2), registry.count());
     // Re-pause stream so count test below matches expected values.
     const p1b = try registry.pause(alloc, stream_id);
@@ -5205,7 +5001,7 @@ test "monitor controls: pause binds stopping state to active exec, blocks overla
     for (drained_b) |o| o.deinit(alloc);
     alloc.free(drained_b);
 
-    // Pause active scheduled command: blocks resume, check_now, change_interval, attach, and late complete while stopping.
+    // Pause active scheduled command: blocks resume, check_now, attach, and late complete while stopping.
     const p2 = try registry.pause(alloc, sched_id);
     defer p2.deinit(alloc);
     try std.testing.expect(p2 == .stopping);
@@ -5214,11 +5010,10 @@ test "monitor controls: pause binds stopping state to active exec, blocks overla
     try std.testing.expect(!registry.takePoll(600_000));
     try std.testing.expect((try registry.beginScheduledLaunch(alloc, sched_id, 600_000)) == null);
     try std.testing.expect(!(try registry.attachScheduledExec(sched_id, "shell-late")));
-    try std.testing.expectEqual(ResumeResult.stopping, try registry.requestResume(alloc, sched_id));
     var blocked_check = try registry.beginCheckNow(alloc, sched_id);
     defer blocked_check.deinit(alloc);
     try std.testing.expect(blocked_check == .stopping);
-    try std.testing.expectEqual(ChangeIntervalResult.stopping, try registry.requestChangeInterval(alloc, sched_id, "10m"));
+    try std.testing.expectEqual(QueueResumeResult.stopping, try registry.queueResume(sched_id));
 
     const late_sched = try registry.completeScheduledRun(alloc, sched_id, "boom\n", 1, false, 600_000, true);
     defer late_sched.deinit(alloc);
@@ -5226,12 +5021,13 @@ test "monitor controls: pause binds stopping state to active exec, blocks overla
 
     // Resume restores polling only after the scheduled process stops.
     registry.finishPauseStop(sched_id, "shell-2", null);
-    const r_sched = try registry.requestResume(alloc, sched_id);
-    defer r_sched.deinit(alloc);
-    try std.testing.expect(r_sched == .needs_admission);
-    try std.testing.expectEqual(AdmissionAction.@"resume", r_sched.needs_admission.action);
-    try std.testing.expectEqual(SourceKind.scheduled_command, r_sched.needs_admission.kind);
-    try std.testing.expect(try registry.completeResume(r_sched.needs_admission, .{ .scheduled_command = testRunConfig() }, 600_000));
+    try std.testing.expectEqual(QueueResumeResult.queued, try registry.queueResume(sched_id));
+    var r_sched = registry.drainDeferredActions();
+    defer r_sched.deinit();
+    try std.testing.expectEqual(1, r_sched.items().len);
+    try std.testing.expectEqualStrings(sched_id, r_sched.items()[0].admission.monitor_id);
+    try std.testing.expectEqual(SourceKind.scheduled_command, r_sched.items()[0].admission.kind);
+    try std.testing.expect(try registry.completeResume(r_sched.items()[0].admission, .{ .scheduled_command = testRunConfig() }, 600_000));
     try std.testing.expectEqual(@as(usize, 1), registry.count());
     try std.testing.expect(registry.takePoll(600_000));
 
@@ -5276,41 +5072,7 @@ test "monitor controls: check now prevents overlap and preserves next_run_ms" {
     try std.testing.expectEqualStrings("shell-check", seen_after[0].exec_id);
 }
 
-test "monitor controls: change interval validates via schedule.parseEvery and returns typed admission request without mutating cadence" {
-    const alloc = std.testing.allocator;
-    var registry: Registry = .{ .alloc = alloc };
-    defer registry.deinit();
-
-    const id = try registry.addScheduledCommand(alloc, "", "ci", "echo ok", "5m", 300_000, 500_000, "^DONE$", testRunConfig());
-    defer alloc.free(id);
-    const watch_id = try registry.add(alloc, "shell-w", "logs", "tail -f log", null);
-    defer alloc.free(watch_id);
-
-    try std.testing.expectEqual(ChangeIntervalResult.invalid_format, try registry.requestChangeInterval(alloc, id, "bogus"));
-    try std.testing.expectEqual(ChangeIntervalResult.out_of_range, try registry.requestChangeInterval(alloc, id, "10s"));
-    try std.testing.expectEqual(ChangeIntervalResult.out_of_range, try registry.requestChangeInterval(alloc, id, "31d"));
-    try std.testing.expectEqual(ChangeIntervalResult.unchanged, try registry.requestChangeInterval(alloc, id, "5m"));
-    try std.testing.expectEqual(ChangeIntervalResult.not_schedulable, try registry.requestChangeInterval(alloc, watch_id, "1m"));
-
-    const req_res = try registry.requestChangeInterval(alloc, id, " 10m ");
-    defer req_res.deinit(alloc);
-    try std.testing.expect(req_res == .needs_admission);
-    try std.testing.expectEqual(AdmissionAction.change_interval, req_res.needs_admission.action);
-    try std.testing.expectEqualStrings("5m", req_res.needs_admission.current_every.?);
-    try std.testing.expectEqualStrings("10m", req_res.needs_admission.requested_every.?);
-    try std.testing.expectEqual(@as(?i64, 600_000), req_res.needs_admission.requested_every_ms);
-    try std.testing.expectEqualStrings("^DONE$", req_res.needs_admission.until_pattern.?);
-
-    // Cadence must remain 5m until fresh admission succeeds.
-    const rows = try registry.snapshotMenuRows(alloc, null, null);
-    defer {
-        for (rows) |row| row.deinit(alloc);
-        alloc.free(rows);
-    }
-    try std.testing.expectEqualStrings("5m", rows[0].every.?);
-}
-
-test "monitor controls: recent ended history is bounded to 16, records stop reasons, clears on session switch, and restart requests fresh admission" {
+test "monitor controls: recent ended history is bounded to 16, records stop reasons, clears on session switch, and never enters the active picker" {
     const alloc = std.testing.allocator;
     var registry: Registry = .{ .alloc = alloc };
     defer registry.deinit();
@@ -5338,57 +5100,22 @@ test "monitor controls: recent ended history is bounded to 16, records stop reas
     try std.testing.expectEqualStrings("mon-5", rows[max_history - 1].id);
     try std.testing.expectEqual(StopReason.agent_stopped, rows[max_history - 1].stop_reason.?);
 
-    // Explicit restart of ended monitor returns typed AdmissionRequest with no prior authority.
-    const restart = try registry.requestRestartEnded(alloc, "mon-20");
-    defer restart.deinit(alloc);
-    try std.testing.expect(restart == .needs_admission);
-    try std.testing.expectEqual(AdmissionAction.restart, restart.needs_admission.action);
-    try std.testing.expectEqualStrings("mon-20", restart.needs_admission.monitor_id);
-    try std.testing.expectEqualStrings("echo hi", restart.needs_admission.body);
-    try std.testing.expectEqual(@as(usize, 0), registry.count());
-
-    // Evicted monitor is not restartable.
-    try std.testing.expectEqual(RestartResult.not_found, try registry.requestRestartEnded(alloc, "mon-1"));
+    const picker = try registry.snapshotPickerRows(alloc);
+    defer alloc.free(picker);
+    try std.testing.expectEqual(0, picker.len);
+    try std.testing.expectEqual(QueueResumeResult.not_found, try registry.queueResume("mon-20"));
+    try std.testing.expectEqual(QueueResumeResult.not_found, try registry.queueResume("mon-1"));
+    try std.testing.expectEqual(0, registry.count());
 
     // Session switch clears history so ended monitors never leak across sessions.
     _ = try registry.followSession("sess-next", 2);
     try std.testing.expectEqual(@as(usize, 0), registry.historyCount());
 }
 
-test "monitor controls: requestChangeInterval and applyAdmittedInterval refuse inflight scheduled run and preserve prior state" {
+test "monitor controls: capacity includes paused monitors" {
     const alloc = std.testing.allocator;
     var registry: Registry = .{ .alloc = alloc };
     defer registry.deinit();
-
-    const id = try registry.addScheduledCommand(alloc, "shell-active", "ci", "echo ok", "5m", 300_000, 500_000, null, testRunConfig());
-    defer alloc.free(id);
-
-    try std.testing.expectEqual(IntervalApplyCheck.run_active, registry.canChangeInterval(id));
-    try std.testing.expectEqual(ChangeIntervalResult.run_active, try registry.requestChangeInterval(alloc, id, "10m"));
-    try std.testing.expect(!(try registry.applyAdmittedInterval(id, "10m", 600_000, 550_000, testRunConfig(), null)));
-
-    const rows = try registry.snapshotMenuRows(alloc, null, null);
-    defer {
-        for (rows) |r| r.deinit(alloc);
-        alloc.free(rows);
-    }
-    try std.testing.expectEqualStrings("5m", rows[0].every.?);
-    try std.testing.expectEqual(@as(?i64, 500_000), rows[0].next_run_ms);
-}
-
-test "monitor controls: restart checks total capacity including paused items and verifies history definition" {
-    const alloc = std.testing.allocator;
-    var registry: Registry = .{ .alloc = alloc };
-    defer registry.deinit();
-
-    // Create and stop mon-1 so it sits in history.
-    const ended_id = try registry.add(alloc, "shell-0", "ended", "echo hi", null);
-    defer alloc.free(ended_id);
-    try std.testing.expect(registry.removeWithReason(ended_id, .user_stopped, null));
-    const req_res = try registry.requestRestartEnded(alloc, ended_id);
-    defer req_res.deinit(alloc);
-    try std.testing.expect(req_res == .needs_admission);
-    try std.testing.expectEqual(RestartCheck.ok, registry.canRestartEnded(req_res.needs_admission));
 
     // Fill registry to max_monitors with running + paused items -> total capacity reached even though active count < max_monitors.
     var buf: [32]u8 = undefined;
@@ -5403,8 +5130,7 @@ test "monitor controls: restart checks total capacity including paused items and
         }
     }
     try std.testing.expect(registry.count() < max_monitors);
-    try std.testing.expectEqual(RestartResult.at_capacity, try registry.requestRestartEnded(alloc, ended_id));
-    try std.testing.expectEqual(RestartCheck.at_capacity, registry.canRestartEnded(req_res.needs_admission));
+    try std.testing.expectError(error.TooManyMonitors, registry.add(alloc, "shell-extra", "cap", "true", null));
 }
 
 test "monitor controls: deferred action enqueue and transfer drain handle allocation failures without leaking" {
@@ -5412,17 +5138,12 @@ test "monitor controls: deferred action enqueue and transfer drain handle alloca
         fn run(alloc: Allocator) !void {
             var registry: Registry = .{ .alloc = alloc };
             defer registry.deinit();
-            const req: AdmissionRequest = .{
-                .action = .change_interval,
-                .monitor_id = @constCast("mon-1"),
-                .kind = .scheduled_command,
-                .label = @constCast("ci"),
-                .body = @constCast("echo ok"),
-                .current_every = @constCast("5m"),
-                .requested_every = @constCast("10m"),
-                .requested_every_ms = 600_000,
-            };
-            try std.testing.expect(try registry.enqueueDeferredAction(.{ .admission = req }));
+            const id = try registry.addReminder(alloc, "ci", "check it", "5m", 300_000, 400_000, "{}");
+            defer alloc.free(id);
+            const held = try registry.pause(alloc, id);
+            defer held.deinit(alloc);
+            try std.testing.expectEqual(QueueResumeResult.queued, try registry.queueResume(id));
+            try std.testing.expectEqual(QueueResumeResult.already_queued, try registry.queueResume(id));
             var drained = registry.drainDeferredActions();
             defer drained.deinit();
             try std.testing.expectEqual(@as(usize, 1), drained.items().len);
@@ -5724,7 +5445,7 @@ test "monitor details: optional preview and notice OOM never drops core delivery
     try std.testing.expect(!registry.contains(c_id));
 }
 
-test "monitor log: snapshot uses has_log_file without disk access, preserves across history, and drops stale or post-switch log loads" {
+test "monitor log: snapshot derives the retained path without disk access and clears it on switch" {
     const alloc = std.testing.allocator;
     var registry: Registry = .{ .alloc = alloc };
     defer registry.deinit();
@@ -5751,7 +5472,7 @@ test "monitor log: snapshot uses has_log_file without disk access, preserves acr
     try std.testing.expect(rows1[0].has_log_file);
     try std.testing.expect(std.mem.endsWith(u8, rows1[0].log_path.?, "mon-1.log"));
 
-    // Stopping the monitor moves it to history while retaining has_log_file for View log on ended watches.
+    // Stopping the monitor moves it to history while retaining the path for ended watches.
     const kept = registry.removeKeeping(id).?;
     registry.freeKeptWithReason(kept, .user_stopped, null);
     const rows2 = try registry.snapshotMenuRows(alloc, "/nonexistent-home-no-disk-io", "sess-1");
@@ -5762,43 +5483,9 @@ test "monitor log: snapshot uses has_log_file without disk access, preserves acr
     try std.testing.expectEqual(Status.ended, rows2[0].status);
     try std.testing.expect(rows2[0].has_log_file);
 
-    // Async log-load mailbox drops stale/superseded/cancelled loads cleanly without leaks.
-    const req1 = registry.beginLogRequest();
-    const req2 = registry.beginLogRequest();
-    try std.testing.expect(req2 > req1);
-
-    const stale_bytes = try alloc.dupe(u8, "stale-log\n");
-    try std.testing.expect(!registry.finishLogRequest(req1, .tail, .{ .loaded = .{
-        .bytes = stale_bytes,
-        .window_start = 0,
-        .window_end = stale_bytes.len,
-        .total_bytes = stale_bytes.len,
-        .older_bytes = 0,
-        .current_bytes = stale_bytes.len,
-    } }));
-    try std.testing.expect(registry.takeCompletedLogLoad() == null);
-
-    const fresh_bytes = try alloc.dupe(u8, "fresh-log\n");
-    try std.testing.expect(registry.finishLogRequest(req2, .tail, .{ .loaded = .{
-        .bytes = fresh_bytes,
-        .window_start = 0,
-        .window_end = fresh_bytes.len,
-        .total_bytes = fresh_bytes.len,
-        .older_bytes = 0,
-        .current_bytes = fresh_bytes.len,
-    } }));
-    // Switching session cancels and frees any unread completed load and rejects late completions.
+    try std.testing.expectEqualStrings(rows1[0].log_path.?, rows2[0].log_path.?);
     _ = try registry.followSession("sess-2", 2);
-    try std.testing.expect(registry.takeCompletedLogLoad() == null);
-    const late_bytes = try alloc.dupe(u8, "post-switch\n");
-    try std.testing.expect(!registry.finishLogRequest(req2, .tail, .{ .loaded = .{
-        .bytes = late_bytes,
-        .window_start = 0,
-        .window_end = late_bytes.len,
-        .total_bytes = late_bytes.len,
-        .older_bytes = 0,
-        .current_bytes = late_bytes.len,
-    } }));
+    try std.testing.expectEqual(0, registry.historyCount());
 }
 
 test {

@@ -230,7 +230,7 @@ async function checkTraceWithTlc(name: string, initLegacy: boolean, observations
       "  NoDuplicateCheckOrEvent",
       "  OverdueCoalesced",
       "  AutoUpgradeSafe",
-      "  ScheduleEditSafe",
+      "  StoppedNeverRestarts",
       "CHECK_DEADLOCK FALSE",
       "",
     ].join("\n"),

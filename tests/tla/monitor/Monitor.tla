@@ -10,7 +10,8 @@
 (*      flushing a trailing partial line at EOF): the first matching line  *)
 (*      ends the monitor at once, bypassing Gap, repeat dedupe, and the    *)
 (*      MaxEvents tie.                                                     *)
-(*   2. Running inside Gap: output is buffered in pending and committed.   *)
+(*   2. A partial line stays in the preview until newline or EOF. Only    *)
+(*      complete lines enter the ordinary event buffer during Gap.         *)
 (*   3. Running and due: blank and repeat output are committed with no     *)
 (*      event (repeat restarts Gap).                                       *)
 (*   4. Command exit or reaching MaxEvents (100 in code) ends the monitor  *)
@@ -42,6 +43,7 @@ Modes == {
     "current_no_cap",
     "mutant_ignore_gap",
     "mutant_wake_quiet",
+    "mutant_wake_fragment",
     "mutant_no_dedupe",
     "mutant_until_waits_gap",
     "mutant_until_deduped",
@@ -350,7 +352,8 @@ Ingest ==
                                  pendingHasUntil, pendingPartial, msgQueue,
                                  cmdStopNeeded, untilSawRead, untilDelayed, tieSaw,
                                  finalDropped>>
-       ELSE IF (resLines = 0 /\ Mode # "mutant_wake_quiet") \/ ~GapDue THEN
+       ELSE IF (resLines = 0 /\ Mode # "mutant_wake_quiet"
+                /\ ~(Mode = "mutant_wake_fragment" /\ resPartial = 1)) \/ ~GapDue THEN
            /\ bufPartial' = nextBufPartial
            /\ UNCHANGED <<cmd, now, printed, pendingLines, pendingVal, pendingHasUntil,
                           pendingPartial, msgQueue, reportQueue, events, hasLast,

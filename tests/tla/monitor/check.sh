@@ -25,6 +25,7 @@ Monitor current-no-until UntilEnds
 Monitor current-no-cap EventCapHeld
 Monitor mutant-ignore-gap GapKept
 Monitor mutant-wake-quiet NoQuietWake
+Monitor mutant-wake-fragment NoQuietWake
 Monitor mutant-no-dedupe NoRepeatWake
 Monitor mutant-until-waits-gap UntilNotDelayed
 Monitor mutant-until-deduped UntilEnds
@@ -73,8 +74,6 @@ MonitorRecovery recovery-mutant-overdue-burst OverdueCoalesced
 MonitorRecovery recovery-mutant-upgrade-during-busy AutoUpgradeSafe
 MonitorRecovery recovery-mutant-upgrade-during-inflight AutoUpgradeSafe
 MonitorRecovery recovery-mutant-upgrade-unsafe-stream AutoUpgradeSafe
-MonitorRecovery recovery-mutant-edit-while-inflight ScheduleEditSafe
-MonitorRecovery recovery-mutant-edit-changes-watch ScheduleEditSafe
 MonitorRecovery recovery-simulate-a-ideal simulate $sim
 MonitorRecovery recovery-simulate-a-nonideal simulate $sim
 MonitorRecovery recovery-simulate-b-ideal simulate $sim

@@ -2416,8 +2416,7 @@ pub fn Runtime(comptime App: type) type {
         fn snapshotOriginMonitors(app: *App, owner: AgentsMenu.MonitorOwner) Allocator.Error![]monitor.menu.Row {
             if (comptime !monitor.supported or !@hasField(AppAgent, "monitors")) return &.{};
             const agent = monitorOwnerAgent(app, owner) orelse return &.{};
-            if (agent.monitors.totalCount() == 0) return &.{};
-            return agent.monitors.snapshotMenuRows(app.alloc, null, null);
+            return agent.monitors.snapshotPickerRows(app.alloc);
         }
 
         fn findMonitorIndex(rows: []const monitor.menu.Row, id: []const u8) ?usize {
