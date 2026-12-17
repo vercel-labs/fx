@@ -10,7 +10,9 @@
 (*   "off"       an interactive fx with Intercom off                       *)
 (*   "headless"  fx ask, fx acp, or libfx, with Intercom on                *)
 (*   "foreign"   a process whose record a reader must skip: another        *)
-(*               machine that shares the profile, or a newer format        *)
+(*               machine that shares the profile, or a newer format. flock *)
+(*               does not reach across machines, so its lock may look free *)
+(*               to a reader here while it holds it.                       *)
 (* A process launches into a fresh session or a saved one, paints its      *)
 (* first frame, renames its chat, takes a turn (the first saves the chat   *)
 (* and names it after its prompt when it has no title),                    *)
@@ -30,8 +32,9 @@
 (*              process takes the lock before it writes the record, and    *)
 (*              lets it go only after it removed the record. A reader      *)
 (*              tries the lock shared, without waiting: when it gets it,   *)
-(*              no process holds the record, so the record is stale and    *)
-(*              the reader removes it.                                     *)
+(*              no process of this machine holds the record, so a record   *)
+(*              of this machine and format is stale and the reader removes *)
+(*              it; any other record stays.                                *)
 (* Sync is the main loop's pass that brings a process's records in line    *)
 (* with the chat it has open (src/core/app/app_intercom_runtime.zig).      *)
 (* Scan is one reader's pass over the records (src/core/intercom/          *)
@@ -66,7 +69,9 @@ CONSTANTS
      no-cleanup       a reader leaves a stale record in place
      no-lock          a process writes its record without taking the lock
      keep-old         a process keeps the record of a chat it switched away from
-     save-on-paint    a process saves its chat so that the index lists it      *)
+     save-on-paint    a process saves its chat so that the index lists it
+     foreign-removed  a reader removes a record of another machine or format
+                      whose lock looks free to it                              *)
 
 Procs == 1..NProcs
 Kind == [p \in Procs |-> IF p = 3 THEN ThirdKind ELSE "on"]
@@ -287,9 +292,20 @@ Sync(p) ==
     /\ act' = [name |-> "Sync", proc |-> p]
     /\ UNCHANGED <<up, epoch, cur, title, used, known, from>>
 
-(* Scan: one pass of scanner r, which cannot read the records under `bad` *)
+(* Scan: one pass of scanner r, which cannot read the records under `bad`: *)
+(* a permission error, or a scan that stopped at its file limit before it   *)
+(* reached them (src/core/intercom/contacts.zig max_scan_files).           *)
 
 Stale(k) == files[k] # NoRec /\ lock[k] = Free /\ Mutant # "no-lock-check"
+\* What a reader here sees: a lock another machine holds looks free.
+LooksStale(k) ==
+    /\ files[k] # NoRec /\ Mutant # "no-lock-check"
+    /\ lock[k] = Free \/ Kind[lock[k]] = "foreign"
+\* A reader removes only a record it can tell this machine's fx wrote in
+\* its format, since it cannot tell whether another machine's lock is held.
+Removable(k) ==
+    /\ LooksStale(k)
+    /\ Kind[files[k].owner] # "foreign" \/ Mutant = "foreign-removed"
 Readable(bad) == {k \in Keys : files[k] # NoRec /\ k \notin bad}
 Offered(bad) ==
     IF Design = "current"
@@ -312,7 +328,7 @@ Status(r, bad, s) ==
          ELSE known[r][s]
 Cleaned(bad) ==
     IF Design = "current" \/ Mutant = "no-cleanup" THEN files
-    ELSE [k \in Keys |-> IF k \in Readable(bad) /\ Stale(k) THEN NoRec ELSE files[k]]
+    ELSE [k \in Keys |-> IF k \in Readable(bad) /\ Removable(k) THEN NoRec ELSE files[k]]
 
 Scan(r, bad) ==
     /\ up[r] = "painted"
@@ -390,10 +406,18 @@ PaintFirst == \A p \in Procs : up[p] = "started" => \A k \in Keys : mine[p][k] =
 SilentWhenIneligible ==
     \A p \in Procs : Kind[p] \in {"off", "headless"} => \A k \in Keys : mine[p][k] = NoRec
 
-\* After a scan, no record it could read is stale.
+\* After a scan, no record of this machine and format it could read is stale.
 StaleCleaned ==
     [][IsScan /\ Design # "current" =>
-        \A k \in Keys : (files'[k] # NoRec /\ k \notin act'.bad) => lock'[k] # Free]_vars
+        \A k \in Keys :
+            (files'[k] # NoRec /\ k \notin act'.bad /\ Kind[files'[k].owner] # "foreign")
+                => lock'[k] # Free]_vars
+
+\* A scan removes only records of process launches that ended, also when the
+\* lock of a process on another machine looks free to it.
+ScanRemovesOnlyDead ==
+    [][IsScan => \A k \in Keys :
+        (files[k] # NoRec /\ files'[k] = NoRec) => ~Holds(At(files[k]))]_vars
 
 \* Discovery saves no chat.
 NoSaveByDiscovery == [][act'.name \in {"Paint", "Sync", "Scan"} => UNCHANGED saved]_vars

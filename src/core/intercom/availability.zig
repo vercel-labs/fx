@@ -5,8 +5,10 @@
 //! permission error or a busy disk is not a closure. It is closed only when
 //! the scan read the folder and found its record gone, as its process
 //! switched away from it or quit (`withdrawn`), or stale and removed, as its
-//! process ended without removing it (`ended`) (ClosedMeansClosed). The
-//! reader forgets its own chat, which is no peer of its own.
+//! process ended without removing it (`ended`) (ClosedMeansClosed). A scan
+//! that stopped at its file limit read only part of the folder, so a chat
+//! it did not find there is lost, as the model's records a scan cannot read
+//! are. The reader forgets its own chat, which is no peer of its own.
 //!
 //! Pure: the result depends only on what it knew and the scan it is given.
 
@@ -44,6 +46,9 @@ pub const View = struct {
     found: []const contact_mod.Contact,
     unreadable: []const []const u8,
     stale: []const []const u8,
+    /// The scan stopped at its file limit, so a record it did not find may
+    /// be one it never reached.
+    truncated: bool = false,
 };
 
 /// The most chats a reader remembers. Past it, the closed ones it found
@@ -83,6 +88,8 @@ pub const Peers = struct {
                 .lost
             else if (listed(view.stale, peer.id))
                 .ended
+            else if (view.truncated)
+                .lost
             else
                 .withdrawn;
             const launch = if (foundIn(view.found, peer.id)) |contact| launchOf(contact) else peer.launch;
@@ -176,6 +183,16 @@ test "a chat is available while offered, lost while unreadable, and closed only 
     try peers.fold(alloc, .{ .found = &.{moved}, .unreadable = &.{}, .stale = &.{} }, "self");
     try expectStatus(&peers, "aaa", .available);
     try std.testing.expectEqual(@as(i32, 99), peers.get("aaa").?.launch.pid);
+}
+
+test "a truncated scan closes no chat it did not find, and still closes the ones it found stale" {
+    const alloc = std.testing.allocator;
+    var peers: Peers = .{};
+    defer peers.deinit(alloc);
+    try peers.fold(alloc, .{ .found = &.{ contactFor("aaa", 1), contactFor("bbb", 2) }, .unreadable = &.{}, .stale = &.{} }, null);
+    try peers.fold(alloc, .{ .found = &.{}, .unreadable = &.{}, .stale = &.{"bbb"}, .truncated = true }, null);
+    try expectStatus(&peers, "aaa", .lost);
+    try expectStatus(&peers, "bbb", .ended);
 }
 
 test "a reader forgets its own chat, also one it found before it switched to it" {

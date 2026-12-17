@@ -71,6 +71,7 @@ IntercomDiscovery discovery-mutant-no-cleanup StaleCleaned
 IntercomDiscovery discovery-mutant-no-lock Complete
 IntercomDiscovery discovery-mutant-keep-old ListedIsOpen
 IntercomDiscovery discovery-mutant-save-on-paint NoSaveByDiscovery
+IntercomDiscovery discovery-mutant-foreign-removed ScanRemovesOnlyDead
 IntercomDiscovery discovery-simulate-ideal simulate $sim
 IntercomDiscovery discovery-simulate-nonideal simulate $sim
 IntercomDiscovery discovery-simulate-foreign simulate $sim

@@ -10,17 +10,26 @@
 //! lock file, then lets the lock go. A second process cannot take the lock
 //! of a chat another one offers (OneOwner).
 //!
-//! A reader tries each lock shared and without waiting. When it gets the
-//! lock, no process holds the record: its process ended without removing
-//! it, so the reader removes it (StaleCleaned). When it cannot, a process
-//! holds it, and the reader reads the record (NoDeadListed). Since a reader
-//! never takes a lock exclusively, two readers never mistake each other for
-//! a live process. The kernel frees a lock however its process ends, so a
-//! record never outlives its process as a live one.
+//! A reader tries each lock shared and without waiting. When it cannot get
+//! it, a process holds the record, and the reader reads it (NoDeadListed).
+//! When it gets it and the path still names the file it locked, no process
+//! holds the record: its process ended without removing it, so the reader
+//! removes it (StaleCleaned), but only a record an fx of this computer
+//! wrote in this format. The kernel frees a lock however its process ends,
+//! so a record never outlives its process as a live one.
 //!
-//! A reader that removes a stale lock file can race a process that opened
-//! the same path to take it; that process checks, after it took the lock,
-//! that the path still names the file it locked, and tries again if not.
+//! Only a holder of the exclusive lock on the file at `<id>.lock` replaces
+//! that file: the process that offers the chat, or a reader that found it
+//! free. So while a reader holds the lock shared at its path, no process
+//! can take the chat and no record can appear, and the reader's removal of
+//! the record does what the model's one scan step does. A reader removes
+//! the lock file only once it holds it exclusively, which waits for no one:
+//! it then leaves it to the next scan when another reader holds it.
+//!
+//! A process that opened the lock file just before a reader removed it
+//! checks, after it took the lock, that the path still names the file it
+//! locked, and tries again if not. A reader opens every file without
+//! following a link or waiting on a FIFO.
 
 const std = @import("std");
 const contact_mod = @import("contact.zig");
@@ -52,7 +61,17 @@ pub fn openFolder(io: Io, home: Io.Dir) !Io.Dir {
 /// The name of this computer, as records name it, in `buf`.
 pub fn hostName(buf: *[contact_mod.max_host_bytes]u8) []const u8 {
     var system: [std.posix.HOST_NAME_MAX]u8 = undefined;
-    const name = std.posix.gethostname(&system) catch "unknown";
+    return recordHost(std.posix.gethostname(&system) catch unknown_host, buf);
+}
+
+const unknown_host = "unknown";
+
+/// `system_name`, the name the system gives this computer, as a record
+/// names it, in `buf`. A name no record can hold, such as the empty name of
+/// a container that set none, is `unknown`, so this computer's records stay
+/// valid.
+fn recordHost(system_name: []const u8, buf: *[contact_mod.max_host_bytes]u8) []const u8 {
+    const name = if (contact_mod.validHost(system_name)) system_name else unknown_host;
     const len = @min(name.len, buf.len);
     @memcpy(buf[0..len], name[0..len]);
     return buf[0..len];
@@ -88,7 +107,11 @@ pub const Offer = struct {
             // A reader that found the file stale may have removed it between
             // the create and the lock; the lock is then on a file no one else
             // can find, so take the one at the path.
-            if (try stillAt(io, dir, file, lock_name)) {
+            const at_path = stillAt(io, dir, file, lock_name) catch |err| {
+                file.close(io);
+                return err;
+            };
+            if (at_path) {
                 var offer: Offer = .{ .lock = file, .id_buf = undefined, .id_len = id.len };
                 @memcpy(offer.id_buf[0..id.len], id);
                 return offer;
@@ -212,41 +235,131 @@ const Read = union(enum) { found: Contact, unreadable, stale, skipped, gone, own
 
 fn readOne(arena: Allocator, io: Io, dir: Io.Dir, id: []const u8, options: ScanOptions) Allocator.Error!Read {
     var name_buf: [name_buffer_bytes]u8 = undefined;
-    const lock = dir.openFile(io, fileName(&name_buf, id, lock_suffix), .{ .allow_directory = false }) catch |err| return switch (err) {
+    const lock = openRegular(io, dir, fileName(&name_buf, id, lock_suffix)) catch |err| return switch (err) {
         // A record with no lock file has no process that can hold it, and
         // no process can be writing it: every process takes the lock first.
         error.FileNotFound => .skipped,
         else => .unreadable,
     };
     defer lock.close(io);
+    return readRecord(arena, io, dir, id, lock, options);
+}
+
+/// Reads chat `id`'s record, given its lock file open as `lock`.
+fn readRecord(arena: Allocator, io: Io, dir: Io.Dir, id: []const u8, lock: Io.File, options: ScanOptions) Allocator.Error!Read {
     const free = lock.tryLock(io, .shared) catch return .unreadable;
-    if (free) {
-        removeFiles(io, dir, id);
-        return .stale;
-    }
-    const bytes = dir.readFileAlloc(io, fileName(&name_buf, id, record_suffix), arena, .limited(contact_mod.max_record_bytes + 1)) catch |err| return switch (err) {
+    if (!free) return readLive(arena, io, dir, id, options);
+    var name_buf: [name_buffer_bytes]u8 = undefined;
+    // Its process withdrew, and perhaps another took the chat, after this
+    // scan opened the lock file: the lock it holds guards nothing now.
+    if (!(stillAt(io, dir, lock, fileName(&name_buf, id, lock_suffix)) catch return .unreadable)) return .gone;
+    return removeIfStale(arena, io, dir, id, lock, options);
+}
+
+/// The record of chat `id`, whose lock a process holds.
+fn readLive(arena: Allocator, io: Io, dir: Io.Dir, id: []const u8, options: ScanOptions) Allocator.Error!Read {
+    const contact = switch (try load(arena, io, dir, id)) {
+        .contact => |contact| contact,
         // Its process removed it after this scan listed the folder.
+        .gone => return .gone,
+        .unreadable => return .unreadable,
+        .not_record => return .skipped,
+    };
+    if (!ownedHere(contact, id, options)) return .skipped;
+    if (options.self_id) |own| if (std.mem.eql(u8, own, id)) return .own;
+    return .{ .found = contact };
+}
+
+/// Removes the record of chat `id` when this computer's fx wrote it: no
+/// process holds its lock, which this reader holds shared, open as `lock`,
+/// at its path. flock does not reach across computers, so the lock of a
+/// process on another computer that shares the folder looks free here, and
+/// a record this fx cannot read may be such a live one; both stay.
+fn removeIfStale(arena: Allocator, io: Io, dir: Io.Dir, id: []const u8, lock: Io.File, options: ScanOptions) Allocator.Error!Read {
+    const contact = switch (try load(arena, io, dir, id)) {
+        .contact => |contact| contact,
+        // Another reader removed it first.
+        .gone => return .gone,
+        .unreadable => return .unreadable,
+        .not_record => return .skipped,
+    };
+    if (!ownedHere(contact, id, options)) return .skipped;
+    // While this reader holds the lock shared at its path, no process can
+    // take it, so no record can appear at the path until it lets go.
+    removeRecordFiles(io, dir, id);
+    removeLockIfFree(io, dir, id, lock);
+    return .stale;
+}
+
+/// Whether `contact`, read from chat `id`'s record, is one an fx on this
+/// computer wrote for that chat.
+fn ownedHere(contact: Contact, id: []const u8, options: ScanOptions) bool {
+    return std.mem.eql(u8, contact.id, id) and std.mem.eql(u8, contact.host, options.host);
+}
+
+const Loaded = union(enum) {
+    contact: Contact,
+    gone,
+    unreadable,
+    /// Not a record of this format: malformed, oversized, of another
+    /// version, or no regular file.
+    not_record,
+};
+
+fn load(arena: Allocator, io: Io, dir: Io.Dir, id: []const u8) Allocator.Error!Loaded {
+    var name_buf: [name_buffer_bytes]u8 = undefined;
+    const bytes = readRegular(arena, io, dir, fileName(&name_buf, id, record_suffix)) catch |err| return switch (err) {
         error.FileNotFound => .gone,
         error.OutOfMemory => error.OutOfMemory,
-        error.StreamTooLong => .skipped,
+        error.StreamTooLong, error.NotRegular => .not_record,
         else => .unreadable,
     };
     const contact = contact_mod.decode(arena, bytes) catch |err| return switch (err) {
         error.OutOfMemory => error.OutOfMemory,
-        error.Invalid, error.Incompatible => .skipped,
+        error.Invalid, error.Incompatible => .not_record,
     };
-    if (!std.mem.eql(u8, contact.id, id)) return .skipped;
-    if (!std.mem.eql(u8, contact.host, options.host)) return .skipped;
-    if (options.self_id) |own| if (std.mem.eql(u8, own, id)) return .own;
-    return .{ .found = contact };
+    return .{ .contact = contact };
+}
+
+const OpenRegularError = error{NotRegular} || std.posix.OpenError || Io.File.StatError;
+
+/// Opens `name` in `dir` to read, and fails at once on anything but a
+/// regular file: it never follows a symbolic link, and never waits on a
+/// FIFO, which a plain open does until a writer opens it (R2.3).
+fn openRegular(io: Io, dir: Io.Dir, name: []const u8) OpenRegularError!Io.File {
+    const fd = try std.posix.openat(dir.handle, name, .{ .ACCMODE = .RDONLY, .NOFOLLOW = true, .NONBLOCK = true, .CLOEXEC = true }, 0);
+    const file: Io.File = .{ .handle = fd, .flags = .{ .nonblocking = true } };
+    errdefer file.close(io);
+    if ((try file.stat(io)).kind != .file) return error.NotRegular;
+    return file;
+}
+
+/// The bytes of regular file `name`, in `arena`; `StreamTooLong` past one
+/// record.
+fn readRegular(arena: Allocator, io: Io, dir: Io.Dir, name: []const u8) (OpenRegularError || Io.File.Reader.Error || error{ OutOfMemory, StreamTooLong })![]u8 {
+    const file = try openRegular(io, dir, name);
+    defer file.close(io);
+    var reader = file.reader(io, &.{});
+    return reader.interface.allocRemaining(arena, .limited(contact_mod.max_record_bytes + 1)) catch |err| switch (err) {
+        error.ReadFailed => reader.err.?,
+        error.OutOfMemory, error.StreamTooLong => |e| e,
+    };
 }
 
 /// Removes chat `id`'s record, a temporary file a write left, and its lock
 /// file. A file already gone is fine; any other failure leaves the file for
 /// the next reader.
 fn removeFiles(io: Io, dir: Io.Dir, id: []const u8) void {
+    removeRecordFiles(io, dir, id);
     var name_buf: [name_buffer_bytes]u8 = undefined;
-    inline for (.{ record_suffix, temp_suffix, lock_suffix }) |suffix| {
+    // One fx can't remove now stays for the next scan, which finds it free.
+    dir.deleteFile(io, fileName(&name_buf, id, lock_suffix)) catch {};
+}
+
+/// Removes chat `id`'s record and a temporary file a write left.
+fn removeRecordFiles(io: Io, dir: Io.Dir, id: []const u8) void {
+    var name_buf: [name_buffer_bytes]u8 = undefined;
+    inline for (.{ record_suffix, temp_suffix }) |suffix| {
         // A file another reader removed first, or one fx can't remove now,
         // stays for the next scan, which finds it stale again.
         dir.deleteFile(io, fileName(&name_buf, id, suffix)) catch {};
@@ -255,14 +368,36 @@ fn removeFiles(io: Io, dir: Io.Dir, id: []const u8) void {
 
 fn removeIfFree(io: Io, dir: Io.Dir, id: []const u8) void {
     var name_buf: [name_buffer_bytes]u8 = undefined;
-    const name = fileName(&name_buf, id, lock_suffix);
-    const lock = dir.openFile(io, name, .{ .allow_directory = false }) catch return;
+    const lock = openRegular(io, dir, fileName(&name_buf, id, lock_suffix)) catch return;
     defer lock.close(io);
-    // A lock a process holds, or one fx can't try, stays as it is.
-    if (!(lock.tryLock(io, .shared) catch false)) return;
+    removeLockIfFree(io, dir, id, lock);
+}
+
+/// Removes chat `id`'s lock file, open as `lock`, when no process and no
+/// other reader holds it, it is still the file at the path, and no record
+/// goes with it. A lock file is removed only under an exclusive lock: a
+/// reader that holds it shared may still remove the record at the path,
+/// so no process may take a new lock there until that reader lets go.
+fn removeLockIfFree(io: Io, dir: Io.Dir, id: []const u8, lock: Io.File) void {
+    var lock_buf: [name_buffer_bytes]u8 = undefined;
+    var record_buf: [name_buffer_bytes]u8 = undefined;
+    const lock_name = fileName(&lock_buf, id, lock_suffix);
+    // A lock a process or a reader holds, or one fx can't try, stays.
+    if (!(lock.tryLock(io, .exclusive) catch false)) return;
+    if (!(stillAt(io, dir, lock, lock_name) catch false)) return;
+    // A process took the lock after this scan listed the folder, wrote its
+    // record, and ended: the record keeps its lock file, so the next scan
+    // finds it stale and removes both.
+    if (present(io, dir, fileName(&record_buf, id, record_suffix))) return;
     // Another reader may have removed it first; one fx can't remove now
     // stays for the next scan, which finds it free again.
-    dir.deleteFile(io, name) catch {};
+    dir.deleteFile(io, lock_name) catch {};
+}
+
+/// Whether `name` is in `dir`; true when fx cannot tell.
+fn present(io: Io, dir: Io.Dir, name: []const u8) bool {
+    _ = dir.statFile(io, name, .{ .follow_symlinks = false }) catch |err| return err != error.FileNotFound;
+    return true;
 }
 
 fn lockOrClose(io: Io, file: Io.File) Io.File.LockError!bool {
@@ -275,17 +410,11 @@ fn lockOrClose(io: Io, file: Io.File) Io.File.LockError!bool {
 }
 
 /// Whether `name` in `dir` is still the file `file` has open.
-fn stillAt(io: Io, dir: Io.Dir, file: Io.File, name: []const u8) !bool {
-    const held = file.stat(io) catch |err| {
-        file.close(io);
-        return err;
-    };
+fn stillAt(io: Io, dir: Io.Dir, file: Io.File, name: []const u8) (Io.File.StatError || Io.Dir.StatFileError)!bool {
+    const held = try file.stat(io);
     const at_path = dir.statFile(io, name, .{ .follow_symlinks = false }) catch |err| switch (err) {
         error.FileNotFound => return false,
-        else => {
-            file.close(io);
-            return err;
-        },
+        else => return err,
     };
     return held.inode == at_path.inode;
 }
@@ -521,6 +650,155 @@ test "a take checks that the lock it holds is still the file at the path" {
     try testing.expect(!try stillAt(testing.io, tmp.dir, file, "c.lock"));
     try writeFile(tmp.dir, "c.lock", "");
     try testing.expect(!try stillAt(testing.io, tmp.dir, file, "c.lock"));
+}
+
+fn expectRead(want: std.meta.Tag(Read), dir: Io.Dir, id: []const u8, lock: Io.File) !void {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const read = try readRecord(arena.allocator(), testing.io, dir, id, lock, .{ .host = "studio" });
+    try testing.expectEqual(want, std.meta.activeTag(read));
+}
+
+/// What a process that ended without withdrawing leaves: its record and its
+/// lock file, which no process holds.
+fn leaveStale(dir: Io.Dir, id: []const u8) !void {
+    var offer = try Offer.take(testing.io, dir, id);
+    try offer.write(testing.allocator, testing.io, dir, sample(id));
+    offer.lock.close(testing.io);
+    offer.written.deinit(testing.allocator);
+}
+
+fn makeFifo(dir: Io.Dir, name: [:0]const u8) !void {
+    const c = struct {
+        extern "c" fn mkfifoat(fd: std.c.fd_t, path: [*:0]const u8, mode: std.c.mode_t) c_int;
+    };
+    if (c.mkfifoat(dir.handle, name, 0o600) != 0) return error.MakeFifoFailed;
+}
+
+test "a reader whose lock file a process withdrew and another took leaves the new record and lock in place" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var first = try Offer.take(testing.io, tmp.dir, "c1");
+    try first.write(testing.allocator, testing.io, tmp.dir, sample("c1"));
+    const opened_before_withdraw = try tmp.dir.openFile(testing.io, "c1.lock", .{});
+    defer opened_before_withdraw.close(testing.io);
+    first.withdraw(testing.allocator, testing.io, tmp.dir);
+    var second = try Offer.take(testing.io, tmp.dir, "c1");
+    defer second.withdraw(testing.allocator, testing.io, tmp.dir);
+    try second.write(testing.allocator, testing.io, tmp.dir, sample("c1"));
+
+    try expectRead(.gone, tmp.dir, "c1", opened_before_withdraw);
+    try testing.expect(exists(tmp.dir, "c1.json"));
+    try testing.expect(exists(tmp.dir, "c1.lock"));
+    // OneOwner: the second process still holds the only lock of the chat.
+    try testing.expectError(error.Busy, Offer.take(testing.io, tmp.dir, "c1"));
+}
+
+test "a stale lock file stays while another reader holds it, so no process can take a lock that reader may still remove" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try leaveStale(tmp.dir, "c1");
+    const other_reader = try tmp.dir.openFile(testing.io, "c1.lock", .{});
+    try testing.expect(try other_reader.tryLock(testing.io, .shared));
+    {
+        var result = try scanOf(tmp.dir, null);
+        defer result.deinit();
+        try testing.expectEqual(@as(usize, 1), result.stale.len);
+    }
+    try testing.expect(!exists(tmp.dir, "c1.json"));
+    try testing.expect(exists(tmp.dir, "c1.lock"));
+    try testing.expectError(error.Busy, Offer.take(testing.io, tmp.dir, "c1"));
+    other_reader.close(testing.io);
+    {
+        var result = try scanOf(tmp.dir, null);
+        defer result.deinit();
+    }
+    try testing.expect(!exists(tmp.dir, "c1.lock"));
+    var again = try Offer.take(testing.io, tmp.dir, "c1");
+    again.withdraw(testing.allocator, testing.io, tmp.dir);
+}
+
+test "a lock file with no record stays while another reader holds it, or when a record appeared since the listing" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try writeFile(tmp.dir, "left.lock", "");
+    const other_reader = try tmp.dir.openFile(testing.io, "left.lock", .{});
+    try testing.expect(try other_reader.tryLock(testing.io, .shared));
+    {
+        var result = try scanOf(tmp.dir, null);
+        defer result.deinit();
+    }
+    try testing.expect(exists(tmp.dir, "left.lock"));
+    other_reader.close(testing.io);
+
+    // A process took the lock after the scan listed the folder, wrote its
+    // record, and ended: the record must keep its lock file, or no later
+    // scan could find the record stale.
+    try leaveStale(tmp.dir, "late");
+    const lock = try tmp.dir.openFile(testing.io, "late.lock", .{});
+    defer lock.close(testing.io);
+    removeLockIfFree(testing.io, tmp.dir, "late", lock);
+    try testing.expect(exists(tmp.dir, "late.lock"));
+}
+
+test "a reader whose lock-only file a process replaced leaves the new lock file in place" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try writeFile(tmp.dir, "c1.lock", "");
+    const opened_before = try tmp.dir.openFile(testing.io, "c1.lock", .{});
+    defer opened_before.close(testing.io);
+    try tmp.dir.deleteFile(testing.io, "c1.lock");
+    var taker = try Offer.take(testing.io, tmp.dir, "c1");
+    defer taker.withdraw(testing.allocator, testing.io, tmp.dir);
+    removeLockIfFree(testing.io, tmp.dir, "c1", opened_before);
+    try testing.expect(exists(tmp.dir, "c1.lock"));
+    try testing.expectError(error.Busy, Offer.take(testing.io, tmp.dir, "c1"));
+}
+
+test "a record of another computer or format whose lock looks free is skipped and kept, not removed as stale" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    // flock does not reach across computers, so the live lock of a process
+    // on another computer that shares the folder looks free here.
+    var other_host = sample("elsewhere");
+    other_host.host = "laptop";
+    var record: Io.Writer.Allocating = .init(testing.allocator);
+    defer record.deinit();
+    try contact_mod.encode(other_host, &record.writer);
+    try writeFile(tmp.dir, "elsewhere.json", record.written());
+    try writeFile(tmp.dir, "elsewhere.lock", "");
+    try writeFile(tmp.dir, "newer.json", "{\"version\":2,\"id\":\"newer\"}");
+    try writeFile(tmp.dir, "newer.lock", "");
+    var result = try scanOf(tmp.dir, null);
+    defer result.deinit();
+    try testing.expectEqual(@as(usize, 0), result.found.len);
+    try testing.expectEqual(@as(usize, 0), result.stale.len);
+    try testing.expectEqual(@as(usize, 2), result.skipped);
+    for ([_][]const u8{ "elsewhere.json", "elsewhere.lock", "newer.json", "newer.lock" }) |name| try testing.expect(exists(tmp.dir, name));
+}
+
+test "a scan never waits on a FIFO where a lock file or a record belongs" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try makeFifo(tmp.dir, "fifo_lock.lock");
+    try writeFile(tmp.dir, "fifo_lock.json", "{}");
+    var held = try Offer.take(testing.io, tmp.dir, "fifo_record");
+    defer held.withdraw(testing.allocator, testing.io, tmp.dir);
+    try makeFifo(tmp.dir, "fifo_record.json");
+    try makeFifo(tmp.dir, "fifo_only.lock");
+    var result = try scanOf(tmp.dir, null);
+    defer result.deinit();
+    try testing.expectEqual(@as(usize, 0), result.found.len);
+    try testing.expectEqual(@as(usize, 0), result.stale.len);
+    try testing.expect(exists(tmp.dir, "fifo_only.lock"));
+}
+
+test "a computer with no usable name is named unknown, so its records stay valid" {
+    var buf: [contact_mod.max_host_bytes]u8 = undefined;
+    try testing.expectEqualStrings("studio", recordHost("studio", &buf));
+    try testing.expectEqualStrings("unknown", recordHost("", &buf));
+    try testing.expectEqualStrings("unknown", recordHost("bad\x01name", &buf));
+    try testing.expectEqualStrings("unknown", recordHost("\xff", &buf));
 }
 
 test "openFolder makes the contacts folder private to the user" {

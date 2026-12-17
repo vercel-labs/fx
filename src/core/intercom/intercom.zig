@@ -51,11 +51,25 @@ pub const Peers = availability.Peers;
 
 /// What `Peers.fold` takes from a scan.
 pub fn view(result: *const Scan) availability.View {
-    return .{ .found = result.found, .unreadable = result.unreadable, .stale = result.stale };
+    return .{ .found = result.found, .unreadable = result.unreadable, .stale = result.stale, .truncated = result.truncated };
 }
 
 test {
     _ = contact;
     _ = contacts;
     _ = availability;
+}
+
+test "a scan that stopped at its file limit leaves the chats it never reached lost, not closed" {
+    const alloc = @import("std").testing.allocator;
+    var peers: Peers = .{};
+    defer peers.deinit(alloc);
+    const offered = [_]Contact{.{ .id = "aaa", .title = "", .folder = "/w", .mode = "ask", .state = .idle, .activity_ms = 0, .pid = 1, .started_ms = 1, .host = "h" }};
+    var first: Scan = .{ .arena = .init(alloc), .found = &offered };
+    defer first.deinit();
+    try peers.fold(alloc, view(&first), null);
+    var truncated: Scan = .{ .arena = .init(alloc), .truncated = true };
+    defer truncated.deinit();
+    try peers.fold(alloc, view(&truncated), null);
+    try @import("std").testing.expectEqual(Status.lost, peers.get("aaa").?.status);
 }
