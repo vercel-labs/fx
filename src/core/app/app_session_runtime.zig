@@ -6054,6 +6054,7 @@ pub fn Runtime(comptime App: type) type {
         }
 
         pub fn finalizePersistence(app: *App, agent: *AppAgent) void {
+            app_lifecycle.CloseTrace.begin("picker_close");
             // The picker's open ends before the screen it serves goes, which
             // `App.deinit` frees next (`tests/tla/session_picker/SessionOpen.tla`
             // ShellOutlivesWorker).
@@ -7548,7 +7549,6 @@ pub fn Runtime(comptime App: type) type {
                     if (findPersistedToolResult(step.tool_results, call.id)) |result| {
                         try writeCompletedToolResult(app, agent, sink, call, result, labels);
                         try writeBridgeCallRows(app, sink, execution.bridge_calls, call.id);
-                        try writePermissionFeedback(sink, result.permission_feedback);
                     } else {
                         var shown_arena = std.heap.ArenaAllocator.init(app.alloc);
                         defer shown_arena.deinit();
@@ -7560,8 +7560,12 @@ pub fn Runtime(comptime App: type) type {
                 for (step.tool_results) |result| {
                     if (!hasPersistedToolCall(step.tool_calls, result.tool_call_id)) {
                         try writeUnpairedToolResult(app, sink, result);
-                        try writePermissionFeedback(sink, result.permission_feedback);
                     }
+                }
+                // A feedback card ends the group. Keep it after the whole step,
+                // in the same order as the live turn and the resumed messages.
+                for (step.tool_results) |result| {
+                    try writePermissionFeedback(sink, result.permission_feedback);
                 }
             }
             while (steering_index < execution.steering.len) : (steering_index += 1) {
@@ -8395,6 +8399,7 @@ pub fn Runtime(comptime App: type) type {
         /// Ends the writable session in the user's hooks runtime before it closes. Every close goes through
         /// this or `finalizePersistenceWithResumeHandoff`, so each session ends once.
         fn endHookedSession(app: *App, agent: *AppAgent) void {
+            app_lifecycle.CloseTrace.begin("session_end_hooks");
             if (comptime !host_target.is_wasm and @hasField(App, "user_hooks")) {
                 if (agent.session_persistence.v2) |v2| {
                     // A close while fx exits reports exit; any other close reports other.
@@ -8414,6 +8419,7 @@ pub fn Runtime(comptime App: type) type {
         }
 
         fn closeWritableSessionWithResumeHandoff(app: *App, agent: *AppAgent) ?ResumeHandoff {
+            app_lifecycle.CloseTrace.begin("detach_hooks");
             // A bare `/rename` belongs to the session it names: it ends with
             // it, so the next session can ask for its own.
             agent.session_persistence.title_generation.dropRename("session_closed");
@@ -8422,8 +8428,10 @@ pub fn Runtime(comptime App: type) type {
             const handoff_intent = agent.session_persistence.resume_handoff_intent;
             agent.session_persistence.resume_handoff_intent = .none;
             agent.session_persistence.resumed_archive_boundary = null;
+            app_lifecycle.CloseTrace.begin("writer_lock");
             agent.session_persistence.write_mutex.lockUncancelable(io_mod.getIo());
             defer agent.session_persistence.write_mutex.unlock(io_mod.getIo());
+            app_lifecycle.CloseTrace.begin("session_prepare");
             // The degraded warning is about this session: the next one that
             // opens, new, resumed, forked, or picked, warns again.
             agent.session_persistence.degraded_warning_emitted = false;
@@ -8454,8 +8462,12 @@ pub fn Runtime(comptime App: type) type {
                 agent.session.clearWebFetchArtifacts();
             }
             if (comptime @hasDecl(App, "flushMonitorRecordForSession")) {
-                if (v2.saved()) app.flushMonitorRecordForSession(agent, v2.id());
+                if (v2.saved()) {
+                    app_lifecycle.CloseTrace.begin("monitor_flush");
+                    app.flushMonitorRecordForSession(agent, v2.id());
+                }
             }
+            app_lifecycle.CloseTrace.begin("subagent_host_close");
             disableSubagentHost(app, agent);
             v2.close();
             agent.session_persistence.v2 = null;

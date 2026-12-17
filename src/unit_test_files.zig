@@ -618,6 +618,7 @@ test {
     _ = @import("core/shared/sort_utils.zig");
     _ = @import("core/shared/terminal_env.zig");
     _ = @import("core/shared/terminal_hangup.zig");
+    _ = @import("core/shared/termux.zig");
     _ = @import("core/shared/test_pty.zig");
     _ = @import("core/shared/testing_allocator.zig");
     _ = @import("core/shared/testing_close_hold.zig");
@@ -848,7 +849,6 @@ test {
     _ = @import("mcp/protocol/wire.zig");
     _ = @import("mcp/server.zig");
     _ = @import("napi_fetch_state.zig");
-    _ = @import("protocol/spec/schemas.zig");
     _ = @import("tools/agent/ask_user_question.zig");
     _ = @import("tools/agent/subagent.zig");
     _ = @import("tools/agent/vision.zig");

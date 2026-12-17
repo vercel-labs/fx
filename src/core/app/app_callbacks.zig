@@ -562,6 +562,7 @@ pub fn Bindings(comptime App: type) type {
                 .push_route_recovery_status = agentPushRouteRecoveryStatus,
                 .save_route_recovery_status = SessionCallbacks.routeRecoveryStatus,
                 .restore_failed_prompt = agentRestoreFailedPrompt,
+                .restore_cancelled_model_rejection_prompt = agentRestoreCancelledModelRejectionPrompt,
                 .withdraw_accepted_input = if (comptime runtime_profile.allows(App, .durable_sessions) and agents.hasAgentField(App, "session_persistence"))
                     if (agent.session_persistence.v2 != null) agentWithdrawAcceptedInput else null
                 else
@@ -581,6 +582,9 @@ pub fn Bindings(comptime App: type) type {
                 else
                     null,
                 .continue_selection = if (comptime provider_runtime.supported(App)) agentContinueSelection else null,
+                .set_missing_model_wait = agentSetMissingModelWait,
+                .clear_missing_model_wait = agentClearMissingModelWait,
+                .take_missing_model_selection = if (comptime provider_runtime.supported(App)) agentTakeMissingModelSelection else null,
                 .stored_sign_in_resumed = if (comptime @hasDecl(@TypeOf(agent.worker), "markBeganWork"))
                     agentStoredSignInResumed
                 else
@@ -1231,6 +1235,25 @@ pub fn Bindings(comptime App: type) type {
             return .{ .provider = selection.provider, .model = try alloc.dupe(u8, selection.modelText()) };
         }
 
+        fn agentSetMissingModelWait(ctx: *anyopaque, wait: agent_runtime.MissingModelWaitInput) u64 {
+            const agent: *AppAgent = @ptrCast(@alignCast(ctx));
+            if (comptime !@hasDecl(@TypeOf(agent.worker), "beginMissingModelWait")) return 0;
+            return agent.worker.beginMissingModelWait(wait);
+        }
+
+        fn agentClearMissingModelWait(ctx: *anyopaque, generation: u64) void {
+            const agent: *AppAgent = @ptrCast(@alignCast(ctx));
+            if (comptime !@hasDecl(@TypeOf(agent.worker), "clearMissingModelWait")) return;
+            agent.worker.clearMissingModelWait(generation);
+        }
+
+        fn agentTakeMissingModelSelection(ctx: *anyopaque, alloc: std.mem.Allocator, expected_generation: u64) anyerror!?agent_runtime.CurrentSelection {
+            const agent: *AppAgent = @ptrCast(@alignCast(ctx));
+            if (comptime !@hasDecl(@TypeOf(agent.worker), "takeContinueSelectionForGeneration")) return null;
+            const selection = agent.worker.takeContinueSelectionForGeneration(expected_generation) orelse return null;
+            return .{ .provider = selection.provider, .model = try alloc.dupe(u8, selection.modelText()) };
+        }
+
         pub fn agentAvailableModelCapabilities(ctx: *anyopaque, model: []const u8) model_capabilities.Capabilities {
             const agent: *AppAgent = @ptrCast(@alignCast(ctx));
             const app = appOf(agent);
@@ -1791,6 +1814,12 @@ pub fn Bindings(comptime App: type) type {
             const app = appOf(agent);
             // pushEvent copies the payload into the queue's ownership.
             try app_worker_runtime.Runtime(App).pushEvent(app, agent, .{ .restore_failed_prompt = @constCast(prompt) });
+        }
+
+        fn agentRestoreCancelledModelRejectionPrompt(ctx: *anyopaque, prompt: []const u8) !void {
+            const agent: *AppAgent = @ptrCast(@alignCast(ctx));
+            const app = appOf(agent);
+            try app_worker_runtime.Runtime(App).pushEvent(app, agent, .{ .restore_cancelled_model_rejection_prompt = @constCast(prompt) });
         }
 
         fn agentWithdrawAcceptedInput(ctx: *anyopaque, input_id: u64) !void {

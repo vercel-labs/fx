@@ -1632,10 +1632,13 @@ const App = struct {
         shutdown_trace.begin("worker_join");
         // The worker mutates session state, so it stops before persistence.
         if (!main_agent.waitWorkerEnded(io_mod.getIo(), handover_ms)) return self.cutProcessExit(&shutdown_trace);
-        shutdown_trace.begin("finished_prompts_settle");
+        const close_trace = shutdown_trace.traceSessionClose();
+        defer close_trace.end();
+        shutdown_trace.beginCloseStage("finished_prompts_settle", "finish_prompt");
         WorkerAppRuntime.settleFinishedPromptsForShutdown(self, main_agent) catch |err| {
             SessionAppRuntime.recordShutdownFailure(main_agent, err);
         };
+        app_lifecycle.CloseTrace.begin("prompt_cleanup");
         // Cancel a /usage or /credits fetch in flight before shutdown continues.
         self.usage_dashboard.deinit();
         self.credits_lookup.leaveForExit();
@@ -1646,10 +1649,10 @@ const App = struct {
         // Process exit skips the model cache's deinit, so a waiting
         // `/model <name>` is dropped and traced here.
         self.model_cache.dropHeldModelQuery("shutdown");
-        shutdown_trace.begin("children_close");
+        shutdown_trace.beginCloseStage("children_close", "children_release");
         // Children close first: they borrow main's session store.
         AgentsAppRuntime.shutdownChildren(self);
-        shutdown_trace.begin("session_close");
+        shutdown_trace.beginCloseStage("session_close", "draft_flush");
         SessionAppRuntime.flushDraftForExit(self, main_agent);
         // The resume command is the first instance's, or the launched
         // instance's the user quit from, which its teardown kept.
@@ -1657,6 +1660,7 @@ const App = struct {
             self.instances.takeExitHandoff();
         const shutdown_failure = main_agent.session_persistence.shutdown_failure;
         // These delete image snapshots and log discarded drafts.
+        app_lifecycle.CloseTrace.begin("worker_cleanup");
         main_agent.worker.deinit(std.heap.c_allocator);
         self.clearPendingImages(main_agent);
         shutdown_trace.begin("transcript_loads_stop");
@@ -1781,7 +1785,9 @@ const App = struct {
         // agent's close left its own warmer's task, which `left_tasks_end`
         // awaits below.
         main_agent.session.closeCacheWarmer();
-        shutdown_trace.begin("finished_prompts_settle");
+        const close_trace = shutdown_trace.traceSessionClose();
+        defer close_trace.end();
+        shutdown_trace.beginCloseStage("finished_prompts_settle", "finish_prompt");
         WorkerAppRuntime.settleFinishedPromptsForShutdown(self, main_agent) catch |err| {
             SessionAppRuntime.recordShutdownFailure(main_agent, err);
         };
@@ -1801,7 +1807,7 @@ const App = struct {
         // freed, and its prompts and their image snapshots go here (R3.9).
         _ = AgentsAppRuntime.discardChildSubmissions(self);
         InputSubmitRuntime.discardLaunchPrompt(self, "shutdown");
-        shutdown_trace.begin("children_close");
+        shutdown_trace.beginCloseStage("children_close", "children_release");
         // Children close first: they borrow main's session store.
         AgentsAppRuntime.shutdownChildren(self);
         // The agents' closes left tasks that this teardown, which the
@@ -1811,9 +1817,10 @@ const App = struct {
         shutdown_trace.begin("left_tasks_end");
         if (comptime mcp_call_bridge.supported) _ = mcp_call_bridge.leaveStopForExit(io_mod.awakeMilliTimestamp() + mcp_call_bridge.clean_end_stop_ms);
         cache_warmer.awaitLeft();
-        shutdown_trace.begin("session_close");
+        shutdown_trace.beginCloseStage("session_close", "draft_flush");
         SessionAppRuntime.flushDraftForExit(self, main_agent);
         SessionAppRuntime.finalizePersistence(self, main_agent);
+        app_lifecycle.CloseTrace.begin("worker_cleanup");
         main_agent.worker.deinit(std.heap.c_allocator);
         self.web_fetch_runtime.deinit(self.alloc);
         self.web_search_runtime.deinit();
@@ -3640,12 +3647,12 @@ const App = struct {
     /// after that, such as in a failed list's retry backoff: the caller
     /// resolves the name at once. `app_commands` `collectHeldModelQueryFacts`
     /// finishes a held name when the load ends.
-    pub fn holdModelQueryForCatalog(self: *App, query: []const u8) !bool {
+    pub fn holdModelQueryForCatalog(self: *App, query: []const u8, wait_gen: u64) !bool {
         // Started first: a load under a new credential resets the catalog,
         // which would leave a query held before it stale.
         if (!self.isModelCacheLoading()) self.startModelCacheWarmup();
         if (!self.isModelCacheLoading()) return false;
-        try self.model_cache.holdModelQuery(query);
+        try self.model_cache.holdModelQueryWithWaitGen(query, wait_gen);
         return true;
     }
 
@@ -5634,7 +5641,8 @@ fn namesNonFolderRaw(path: []const u8) bool {
     @memcpy(buffer[0..trimmed.len], trimmed);
     buffer[trimmed.len] = '/';
     buffer[trimmed.len + 1] = 0;
-    const rc = std.c.access(@ptrCast(&buffer), std.c.F_OK);
+    // Android x86_64 does not support the legacy access and mkdir syscalls.
+    const rc = std.c.faccessat(std.c.AT.FDCWD, @ptrCast(&buffer), std.c.F_OK, 0);
     return rc != 0 and std.posix.errno(rc) == .NOTDIR;
 }
 
@@ -5672,8 +5680,22 @@ fn createFolderPathRaw(path: []const u8) void {
         if (end != path.len and path[end] != '/') continue;
         @memcpy(buffer[0..end], path[0..end]);
         buffer[end] = 0;
-        _ = std.c.mkdir(@ptrCast(&buffer), 0o755);
+        _ = std.c.mkdirat(std.c.AT.FDCWD, @ptrCast(&buffer), 0o755);
     }
+}
+
+test "FX_HOME creates missing parent folders without replacing existing files" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const alloc = std.testing.allocator;
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const parent = try std.Io.Dir.path.join(alloc, &.{ root, "nested", "profiles" });
+    defer alloc.free(parent);
+    createFolderPathRaw(parent);
+    try tmp.dir.writeFile(io_mod.getIo(), .{ .sub_path = "nested/profiles/keep", .data = "x" });
+    createFolderPathRaw(parent);
+    try tmp.dir.access(io_mod.getIo(), "nested/profiles/keep", .{});
 }
 
 fn writeTopLevelHelpFast(raw_env: RawEnviron) !void {
@@ -8825,7 +8847,7 @@ test {
     _ = @import("acp/server.zig");
     _ = @import("acp/libfx_hooks.zig");
     _ = @import("acp/types.zig");
-    _ = @import("protocol/spec/schemas.zig");
+    _ = @import("protocol");
     _ = @import("core/mcp_host/model.zig");
     _ = @import("core/output/activity_status.zig");
     _ = @import("core/agent/agent_runtime.zig");

@@ -8287,9 +8287,6 @@ fn waitForAnswer(request_recovery: *runtime_request_recovery.RequestRecovery) !U
 /// Reads the provider, model and capabilities a subagent's continued request
 /// runs with: the pick its worker holds for this one wait, taken so no later
 /// request can use it (`tests/tla/subagent/ViewWaits.tla` PickForItsWaitOnly).
-/// A root request keeps the copy it started with, so only a non-root origin
-/// calls this, and only for a send that a pick made
-/// (`RequestRecovery.takePickedModel`).
 fn applyContinuedSelection(
     deps: *const AgentRuntimeDeps,
     arena: Allocator,
@@ -8301,6 +8298,25 @@ fn applyContinuedSelection(
     job.provider = selection.provider;
     job.model = selection.model;
     capabilities.* = deps.available_model_capabilities(deps.ctx, job.model);
+}
+
+/// Applies a generation-matched replacement model for a root/instance
+/// definitive `model_not_found` wait. Returns false (fail closed) if absent,
+/// stale, on another provider, or unchanged from the rejected model.
+fn applyRootContinuedSelection(
+    deps: *const AgentRuntimeDeps,
+    arena: Allocator,
+    job: *QueuedPrompt,
+    capabilities: *model_capabilities.Capabilities,
+    expected_generation: u64,
+) !bool {
+    const take = deps.take_missing_model_selection orelse return false;
+    const selection = (try take(deps.ctx, arena, expected_generation)) orelse return false;
+    if (!selection.provider.same_authority(job.provider)) return false;
+    if (selection.model.len == 0 or std.mem.eql(u8, selection.model, job.model)) return false;
+    job.model = selection.model;
+    capabilities.* = deps.available_model_capabilities(deps.ctx, job.model);
+    return true;
 }
 
 /// A subagent's waiting request continues on the model the view's picker
@@ -9231,11 +9247,57 @@ fn refreshGatewayCredentialForJob(
     trace_ctx: TraceContext,
     no_active_google_account: *bool,
 ) !bool {
+    return refreshGatewayCredentialForJobPinned(
+        deps,
+        alloc,
+        job,
+        job_arena,
+        mode,
+        rejected_token,
+        active_api_key,
+        owned_api_key,
+        trace_ctx,
+        no_active_google_account,
+        false,
+    );
+}
+
+fn refreshGatewayCredentialForJobPinned(
+    deps: *const AgentRuntimeDeps,
+    alloc: Allocator,
+    job: *QueuedPrompt,
+    job_arena: Allocator,
+    mode: CredentialRefreshMode,
+    rejected_token: ?[]const u8,
+    active_api_key: *[]const u8,
+    owned_api_key: *?[]u8,
+    trace_ctx: TraceContext,
+    no_active_google_account: *bool,
+    pin_gateway_team: bool,
+) !bool {
     no_active_google_account.* = false;
     const refreshed = (if (rejected_token == null)
         try credential_renewal.loadBeforeRequest(deps, alloc, jobSignIn(job.*), mode, trace_ctx, no_active_google_account)
     else
         try loadJobCredential(deps, alloc, job.*, mode, rejected_token, trace_ctx)) orelse return false;
+    if (pin_gateway_team) {
+        if (job.credential_source == .fx_login and job.account_id == null and !std.mem.eql(u8, refreshed.token, active_api_key.*)) {
+            // Without an account_id on fx_login we cannot verify a different
+            // refreshed token belongs to the original account; fail closed.
+            credential_renewal.free(alloc, refreshed);
+            debug_trace.eventf("recovery", "root_model_pick_aborted", trace_ctx, "reason=fx_login_account_unverifiable", .{});
+            return error.IdentityChanged;
+        }
+        const team_changed = if (refreshed.gateway_team) |team|
+            !optionalBytesEqual(job.gateway_team, team)
+        else
+            job.credential_source == .fx_login and job.gateway_team != null;
+        if (team_changed) {
+            credential_renewal.free(alloc, refreshed);
+            debug_trace.eventf("recovery", "root_model_pick_aborted", trace_ctx, "reason=gateway_team_changed", .{});
+            return error.IdentityChanged;
+        }
+    }
     try adoptJobCredential(alloc, job, job_arena, mode, refreshed, active_api_key, owned_api_key, trace_ctx);
     return true;
 }
@@ -9505,6 +9567,19 @@ fn restorePromptAfterTerminalFailure(
 fn restorePromptAfterSwitch(deps: *const AgentRuntimeDeps, job: QueuedPrompt, origin: runtime_config.TurnOrigin) void {
     debug_trace.logf("recovery", "provider switch ended the waiting request; its prompt goes back to the composer", .{});
     handPromptBack(deps, job, origin);
+}
+
+/// Puts a rejected main-chat prompt back in the composer after the person
+/// cancels a step-0 definitive model-unavailable wait with Esc, without
+/// withdrawing `job.input_id` (the cancelled turn commits as interrupted) and
+/// without trimming the user-authored prompt's leading or trailing whitespace.
+fn restorePromptAfterCancelledModelRejection(deps: *const AgentRuntimeDeps, job: QueuedPrompt, origin: runtime_config.TurnOrigin) void {
+    if (origin != .root or job.author != .user) return;
+    const restore = deps.restore_cancelled_model_rejection_prompt orelse return;
+    if (std.mem.trim(u8, job.prompt, " \t\r\n").len == 0) return;
+    restore(deps.ctx, job.prompt) catch |err| {
+        debug_trace.logf("agent", "failed to restore cancelled model-rejection prompt err={s}", .{@errorName(err)});
+    };
 }
 
 /// Puts the main conversation's prompt back in the composer and withdraws
@@ -13278,6 +13353,7 @@ fn processQueuedPromptLoop(
             }
         }
 
+        var pending_root_model_wait_gen: u64 = 0;
         attempt: while (true) {
             // Every attempt of the request starts here: the first, each
             // resend, and the rebuild after a compaction that finished as
@@ -13306,12 +13382,21 @@ fn processQueuedPromptLoop(
                 call_rows.beginAttempt(&request_recovery);
             }
 
-            // A subagent's send that the person's model pick made, at once or
-            // after the resend it waited on failed, goes out on that model
-            // (`tests/tla/subagent/ViewWaits.tla` ModelChosen). A root request
-            // keeps its own model.
             const picked_model = request_recovery.takePickedModel();
-            if (picked_model and config.origin != .root) try applyContinuedSelection(deps, arena, &job, &request_capabilities);
+            const root_wait_gen = pending_root_model_wait_gen;
+            pending_root_model_wait_gen = 0;
+            var root_model_pick_retry = false;
+            if (picked_model) {
+                if (config.origin != .root) {
+                    try applyContinuedSelection(deps, arena, &job, &request_capabilities);
+                } else {
+                    if (!try applyRootContinuedSelection(deps, arena, &job, &request_capabilities, root_wait_gen)) {
+                        debug_trace.eventf("recovery", "root_model_pick_aborted", step_ctx, "reason=selection_unavailable_or_stale gen={d}", .{root_wait_gen});
+                        return error.ModelError;
+                    }
+                    root_model_pick_retry = true;
+                }
+            }
             gateway_model = job.model;
             // A resend without Fast keeps it off for the rest of this request.
             const attempt_fast_mode = route_fast_mode and !request_recovery.send.no_fast;
@@ -13320,18 +13405,27 @@ fn processQueuedPromptLoop(
                 skip_next_preflight_refresh = false;
             } else {
                 skip_next_preflight_refresh = false;
-                _ = try refreshGatewayCredentialForJob(
+                _ = refreshGatewayCredentialForJobPinned(
                     deps,
                     std.heap.c_allocator,
                     &job,
                     arena,
-                    if (credential_reload_pending) .reload else .if_needed,
+                    if (credential_reload_pending or (root_model_pick_retry and job.credential_source == .fx_login)) .reload else .if_needed,
                     null,
                     &active_api_key,
                     &owned_refreshed_api_key,
                     step_ctx,
                     &preflight_no_active_google_account,
-                );
+                    root_model_pick_retry,
+                ) catch |err| switch (err) {
+                    error.IdentityChanged => {
+                        if (step == 0 and within_turn_suffix.items.len == 0 and stream_ctx.raw_text.items.len == 0 and !stream_ctx.saw_tool_start) {
+                            restorePromptAfterTerminalFailure(deps, job, config);
+                        }
+                        return error.ModelError;
+                    },
+                    else => return err,
+                };
                 credential_reload_pending = false;
             }
             provider_prompt = try build_provider_prompt_with_response_language_control(
@@ -14942,6 +15036,7 @@ fn processQueuedPromptLoop(
             // request unchanged, and Esc ends the turn through the cancel
             // path below. Cancelling the out-of-credits picker, or choosing
             // another model, ends it on the error.
+            var cancelled_model_rejection = false;
             if (response_failure) |failure| if (request_recovery.canAskUser() and
                 !config.cancel_flag.load(.seq_cst))
             {
@@ -14955,6 +15050,28 @@ fn processQueuedPromptLoop(
                     http_failure_notice_shown = true;
                 }
                 if (needsUserFailureKind(arena, failure, job.credential_source)) |kind| {
+                    const model_rejected = kind == .rejected and gateway_error_format.namesModelNotFound(
+                        arena,
+                        failureStatus(failure),
+                        failure.detail orelse "",
+                        gateway_model,
+                    );
+                    const can_resume_root_model_pick = config.origin == .root and
+                        model_rejected and
+                        stream_ctx.raw_text.items.len == 0 and
+                        !stream_ctx.saw_tool_start;
+                    const wait_gen: u64 = if (can_resume_root_model_pick)
+                        if (deps.set_missing_model_wait) |set_wait| set_wait(deps.ctx, .{
+                            .turn_id = turn_id,
+                            .provider = job.provider,
+                            .credential_source = job.credential_source,
+                            .model = gateway_model,
+                            .account_id = job.account_id,
+                            .gateway_team = job.gateway_team,
+                        }) else 0
+                    else
+                        0;
+                    defer if (wait_gen != 0) if (deps.clear_missing_model_wait) |clear_wait| clear_wait(deps.ctx, wait_gen);
                     // The provider's reason stays visible while fx waits, and
                     // after Esc, so the user knows what to change. A wait for
                     // a sign-in resends now and then; for an fx login it shows
@@ -14975,6 +15092,7 @@ fn processQueuedPromptLoop(
                     defer request_recovery.sign_in_renewed = null;
                     switch (try waitForUser(&request_recovery, deps, kind, failure, job)) {
                         .resend => {
+                            pending_root_model_wait_gen = wait_gen;
                             stream_result.deinit(arena);
                             stream_result_set = false;
                             http_failure_notice_shown = false;
@@ -15018,7 +15136,14 @@ fn processQueuedPromptLoop(
                         // back to the composer to send on the new one
                         // (`tests/tla/recovery/Resume.tla` EndFail).
                         .provider_switched => restorePromptAfterSwitch(deps, job, config.origin),
-                        .cancelled => {},
+                        .cancelled => {
+                            cancelled_model_rejection = model_rejected and
+                                step == 0 and
+                                within_turn_suffix.items.len == 0 and
+                                stream_ctx.raw_text.items.len == 0 and
+                                !stream_ctx.saw_tool_start and
+                                job.resumed.checkpoint == null;
+                        },
                     }
                 }
             };
@@ -15063,7 +15188,10 @@ fn processQueuedPromptLoop(
                         steering_joins_step = steering_joins_this_step;
                         continue :agent_steps_loop;
                     },
-                    .interrupted => return,
+                    .interrupted => {
+                        if (cancelled_model_rejection) restorePromptAfterCancelledModelRejection(deps, job, config.origin);
+                        return;
+                    },
                 }
             }
 
