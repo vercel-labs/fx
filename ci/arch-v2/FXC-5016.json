@@ -1,0 +1,16 @@
+{
+  "ticket": "FXC-5016",
+  "state": "pending",
+  "checks": [
+    {
+      "name": "a move PR changes a path only to what arch-move.py writes for its renames, and renames a unit test group only as rewrite_weights does",
+      "argv": ["python3", "-m", "unittest", "discover", "-s", "ci/arch-v2", "-p", "test_run.py", "-k", "MovePathRuleTests"],
+      "passes": false
+    },
+    {
+      "name": "real arch-move.py moves pass the move rule",
+      "argv": ["python3", "-m", "unittest", "scripts.tests.test_arch_move", "-k", "MoveRuleTakesRealMoves"],
+      "passes": false
+    }
+  ]
+}
