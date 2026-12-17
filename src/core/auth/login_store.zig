@@ -101,6 +101,17 @@ pub fn validCredentialId(credential: []const u8) bool {
     return types.validGatewayTeam(credential);
 }
 
+/// The credential id an entry names for the old one-login record, which
+/// stays old fx's: the entry's tokens are that record's, read and renewed in
+/// place, never copied (`tests/tla/auth/LoginPerTeam.tla` `OldLoginKept`).
+/// No account or made id is ever this one (`credentialFor`).
+pub const old_record_credential = "_auth";
+
+/// Whether `credential` names the old one-login record.
+pub fn namesOldRecord(credential: []const u8) bool {
+    return std.mem.eql(u8, credential, old_record_credential);
+}
+
 pub const CredentialBuffer = struct {
     bytes: [128]u8 = undefined,
     len: usize = 0,
@@ -119,7 +130,10 @@ pub const CredentialBuffer = struct {
 /// The credential a login uses: its account's, or a new one of its own,
 /// from `random`, for a login that names no account.
 pub fn credentialFor(buffer: *CredentialBuffer, account_id: ?[]const u8, random: [made_credential_hex_digits / 2]u8) error{InvalidCredentialId}!void {
-    if (account_id) |account| return buffer.set(account);
+    if (account_id) |account| {
+        if (namesOldRecord(account)) return error.InvalidCredentialId;
+        return buffer.set(account);
+    }
     buffer.bytes[0] = made_credential_prefix;
     const hex = std.fmt.bytesToHex(random, .lower);
     @memcpy(buffer.bytes[1..][0..hex.len], &hex);
@@ -132,12 +146,17 @@ pub const Entry = struct {
     team_id: ?[]u8 = null,
     team_slug: ?[]u8 = null,
     account_id: ?[]u8 = null,
+    /// For an entry that names the old record (`old_record_credential`):
+    /// the account fx checked the record's login belongs to when the team
+    /// was picked, which a chat on this entry keeps. Not part of the key.
+    old_record_account: ?[]u8 = null,
     credential: []u8,
 
     pub fn deinit(self: *Entry, alloc: Allocator) void {
         if (self.team_id) |value| alloc.free(value);
         if (self.team_slug) |value| alloc.free(value);
         if (self.account_id) |value| alloc.free(value);
+        if (self.old_record_account) |value| alloc.free(value);
         alloc.free(self.credential);
         self.* = undefined;
     }
@@ -164,6 +183,7 @@ pub fn parseEntry(alloc: Allocator, bytes: []const u8) !Entry {
     entry.team_id = try optionalName(alloc, object, "team_id");
     entry.team_slug = try optionalName(alloc, object, "team_slug");
     entry.account_id = try optionalName(alloc, object, "account_id");
+    entry.old_record_account = try optionalName(alloc, object, "old_record_account");
     return entry;
 }
 
@@ -195,6 +215,7 @@ fn writeEntry(alloc: Allocator, entry: Entry) ![]u8 {
     if (entry.team_id) |value| try writeName(writer, "team_id", value);
     if (entry.team_slug) |value| try writeName(writer, "team_slug", value);
     if (entry.account_id) |value| try writeName(writer, "account_id", value);
+    if (entry.old_record_account) |value| try writeName(writer, "old_record_account", value);
     try writeName(writer, "credential", entry.credential);
     try writer.writeAll("}\n");
     return out.toOwnedSlice();
@@ -468,6 +489,14 @@ test "a login that names no account gets a credential of its own, and one that d
     try std.testing.expect(validCredentialId(credential.slice()));
 }
 
+test "no account's credential is the old record's, and an entry may name the old record" {
+    var credential: CredentialBuffer = .{};
+    try std.testing.expectError(error.InvalidCredentialId, credentialFor(&credential, old_record_credential, @splat(0)));
+    try std.testing.expect(validCredentialId(old_record_credential));
+    try std.testing.expect(namesOldRecord(old_record_credential));
+    try std.testing.expect(!namesOldRecord("c00010203040506ff"));
+}
+
 fn fuzzParseEntry(_: void, smith: *std.testing.Smith) anyerror!void {
     const alloc = std.testing.allocator;
     var buffer: [max_entry_bytes]u8 = undefined;
@@ -504,4 +533,16 @@ test "a login store entry parses or is refused on fuzzed bytes, and what parses 
 
 test "every saved input of the login_entry fuzz target starts with the length of the bytes it holds, within its buffer" {
     try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").login_entry, max_entry_bytes);
+}
+
+test "an entry that names the old record keeps the account fx checked, which is no part of its key" {
+    const alloc = std.testing.allocator;
+    var entry = try parseEntry(alloc, "{\"version\":2,\"team_id\":\"team_b\",\"old_record_account\":\"user_x\",\"credential\":\"_auth\"}");
+    defer entry.deinit(alloc);
+    try std.testing.expectEqualStrings("user_x", entry.old_record_account.?);
+    try std.testing.expect(entry.account_id == null);
+    const written = try stringifyEntry(alloc, entry);
+    defer alloc.free(written);
+    try std.testing.expectEqualStrings("{\"version\":2,\"team_id\":\"team_b\",\"old_record_account\":\"user_x\",\"credential\":\"_auth\"}\n", written);
+    try std.testing.expectError(error.InvalidLoginEntry, parseEntry(alloc, "{\"version\":2,\"old_record_account\":\"a.b\",\"credential\":\"_auth\"}"));
 }

@@ -224,8 +224,20 @@ fn promptExecutionFailure(err: anyerror) anyerror!TerminalOutcome {
             .code = ErrorCode.authentication_required,
             .message = credentials.no_active_google_account_message,
         } },
+        // An older fx changed the shared fx login and fx could not check the
+        // account: the turn stops before it sends, and a sign-in confirms it.
+        error.OldFxLoginChanged => .{ .rpc_error = .{
+            .code = ErrorCode.authentication_required,
+            .message = credentials.older_fx_changed_login_message,
+        } },
         else => err,
     };
+}
+
+test "a turn whose shared fx login an older fx changed ends asking the person to confirm their account" {
+    const outcome = try promptExecutionFailure(error.OldFxLoginChanged);
+    try std.testing.expectEqual(ErrorCode.authentication_required, outcome.rpc_error.code);
+    try std.testing.expectEqualStrings(credentials.older_fx_changed_login_message, outcome.rpc_error.message);
 }
 
 test "a turn whose Google account signed out with no account active ends with that message" {
@@ -6475,7 +6487,12 @@ fn pushHttpError(raw_ctx: *anyopaque, status: std.http.Status, detail: []const u
     // The CLI, the TUI, and subagents format the error the same way, which
     // masks every key the provider quotes (R1.4, R4.8).
     const auth_failure = auth_runtime.FailureSnapshot.fromHttp(status, credential_source);
-    const msg = if (auth_failure) |failure|
+    // An older fx changed the shared fx login, and fx could not check the
+    // account: the turn ends asking the person to confirm it, not on the
+    // gateway's refusal of the token it had.
+    const msg = if (std.mem.eql(u8, detail, credentials.older_fx_changed_login_message))
+        try ctx.alloc.dupe(u8, credentials.older_fx_changed_login_cli_message)
+    else if (auth_failure) |failure|
         try failure.renderText(ctx.alloc)
     else
         try gateway_error_format.formatHttpErrorMessage(ctx.alloc, status, detail);

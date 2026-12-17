@@ -139,6 +139,10 @@ pub const CredentialFailure = struct {
     damaged_google_session: bool = false,
     /// The Google account this fx held signed out and no account is active.
     no_active_google_account: bool = false,
+    /// An older fx changed the fx login this process shares with it, and fx
+    /// could not check it is still the person's account
+    /// (`error.OldFxLoginChanged`): the chat waits for them to confirm it.
+    older_fx_changed_login: bool = false,
     /// Why the gateway endpoint setting or its key file cannot be used,
     /// which names its own fix.
     cause: ?gateway_endpoint.LoadError = null,
@@ -165,6 +169,7 @@ pub fn classifyCredentialFailure(
         .source = source,
         .damaged_google_session = source == .google_subscription and isGoogleSessionDamagedError(err),
         .no_active_google_account = source == .google_subscription and err == error.GoogleNoActiveAccount,
+        .older_fx_changed_login = source == .fx_login and err == error.OldFxLoginChanged,
         .reason = switch (err) {
             error.InvalidGrant,
             error.AccessDenied,
@@ -175,6 +180,7 @@ pub fn classifyCredentialFailure(
             error.CredentialRefreshUnavailable,
             error.GoogleSignInRequired,
             error.GoogleNoActiveAccount,
+            error.OldFxLoginChanged,
             => .invalid_credential,
             error.InvalidAuthSession,
             error.InvalidOAuthKeychainSession,
@@ -2918,6 +2924,10 @@ pub const StatusSnapshot = struct {
             if (failure.no_active_google_account) return switch (surface) {
                 .cli => credentials.no_active_google_account_message,
                 .interactive => credentials.no_active_google_account_interactive_message,
+            };
+            if (failure.older_fx_changed_login) return switch (surface) {
+                .cli => credentials.older_fx_changed_login_cli_message,
+                .interactive => credentials.older_fx_changed_login_interactive_message,
             };
             if (failure.source == .google_subscription and failure.reason == .invalid_credential) {
                 return credentials.google_sign_in_required_message;
@@ -9641,4 +9651,12 @@ test "choosing another Gateway sign-in while the gateway endpoint is set keeps t
         try std.testing.expectEqual(credentials.gateway_endpoint_source, runtime.credentialSource().?);
         try std.testing.expectEqualStrings("vck_endpoint", runtime.apiKey().?);
     }
+}
+
+test "an older fx's change to the shared fx login waits for the person to confirm their account" {
+    const failure = classifyCredentialFailure(.fx_login, error.OldFxLoginChanged);
+    try std.testing.expect(failure.older_fx_changed_login);
+    try std.testing.expect(failure.requiresSignIn());
+    try std.testing.expect(!failure.retryable());
+    try std.testing.expect(!classifyCredentialFailure(.fx_login, error.InvalidGrant).older_fx_changed_login);
 }

@@ -189,7 +189,7 @@ class Run {
   }
 
   // The fx login fx reads now: the login store's last key, else the old
-  // record a new fx has not moved yet; "" when there is none.
+  // record, which a new fx reads in place; "" when there is none.
   savedFxLogin(): string {
     const keyed = storedKeyedFxLogin(this.home);
     return keyed ? JSON.stringify(keyed) : this.saved("auth.json");
