@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { FAKE_GATEWAY_MODEL, fakeGatewaySerializedToolCall, fakeGatewaySse, startFakeGateway } from "../e2e/tmux-helpers";
+import { FAKE_GATEWAY_MODEL, fakeGatewayFinalText, fakeGatewaySerializedToolCall, fakeGatewaySse, startFakeGateway } from "../e2e/tmux-helpers";
 import { FX_BIN, parseStreamToolCalls } from "./eval-helpers";
 import {
   applyVariant,
@@ -663,9 +663,95 @@ describe("tool call counts of a run", () => {
     ]);
   });
 
+  // The deep review of #6736, BLOCKING 2: fx keeps a second call with an id
+  // that an earlier call of the same response took, under a new id
+  // (`src/gateway/client.zig` SseCallIds).
+  test("a second call with the id of a call that ended in the same response counts as a call of its own", () => {
+    const stream = [
+      'data: {"type":"tool-call","toolCallId":"dup","toolName":"read_file","input":"{\\"path\\":\\"notes.txt\\"}"}',
+      'data: {"type":"tool-call","toolCallId":"dup","toolName":"read_file","input":"{\\"path\\":\\"missing.txt\\"}"}',
+      'data: {"type":"tool-input-start","id":"dup","toolName":"shell"}',
+      'data: {"type":"tool-input-delta","id":"dup","delta":"{\\"command\\":\\"ls\\"}"}',
+      'data: {"type":"tool-input-end","id":"dup"}',
+      'data: {"type":"tool-call","toolCallId":"dup"}',
+      "data: [DONE]",
+    ].join("\n");
+    expect(parseStreamToolCalls(stream)).toEqual([
+      { id: "dup", name: "read_file", inputRaw: '{"path":"notes.txt"}', providerExecuted: false },
+      { id: "dup", name: "read_file", inputRaw: '{"path":"missing.txt"}', providerExecuted: false },
+      { id: "dup", name: "shell", inputRaw: '{"command":"ls"}', providerExecuted: false },
+    ]);
+  });
+
   const agentRequest = (prompt: Array<Record<string, unknown>>, responseCalls: RecordedRequest["responseCalls"] = []): RecordedRequest =>
     ({ seq: 1, agent: true, toolsHash: null, toolsBytes: 0, toolProps: {}, prompt, usage: null, providerSearch: false, status: 200, responseCalls });
   const streamedCall = (id: string, name: string, inputRaw: string) => ({ id, name, inputRaw, providerExecuted: false });
+  const toolCall = (id: string, name: string, input: string) => ({ role: "assistant", content: [{ type: "tool-call", toolCallId: id, toolName: name, input }] });
+  const toolResult = (id: string, type: string, value: string) => ({ role: "tool", content: [{ type: "tool-result", toolCallId: id, output: { type, value } }] });
+
+  // The deep review of #6736, BLOCKING 1: fx gives a call whose id an earlier
+  // call took a new `fx_call_<n>` id (`src/gateway/tool_call_ids.zig`
+  // ReplyIds.assign), so the requests and fx's report name it by that id.
+  test("a call fx gave a new id keeps its streamed arguments and its own outcome", () => {
+    const read = '{"path":"notes.txt"}';
+    const failing = '{"action":"run","command":"exit 3"}';
+    const exited = '{"state":"completed","exit_code":3}';
+    const shell = [streamedCall("same_id", "shell", failing)];
+    const turn = [user("task"), toolCall("same_id", "read_file", read), toolResult("same_id", "text", "one")];
+    const requests = [
+      agentRequest([user("task")], [streamedCall("same_id", "read_file", read)]),
+      agentRequest(turn, shell),
+      agentRequest([...turn, toolCall("fx_call_1", "shell", failing), toolResult("fx_call_1", "error-text", exited)], shell),
+      agentRequest(
+        [...turn, toolCall("fx_call_1", "shell", failing), toolResult("fx_call_1", "error-text", exited), toolCall("fx_call_2", "shell", failing), toolResult("fx_call_2", "error-text", exited)],
+        shell,
+      ),
+    ];
+    const fx = [
+      { name: "read_file", status: "success", callId: "same_id", resultText: "one" },
+      ...[1, 2, 3].map((n) => ({ name: "shell", status: "error", callId: `fx_call_${n}`, resultText: exited, commandStarted: true })),
+    ];
+    const calls = runToolCalls(requests, "task", fx);
+    expect(calls.map((c) => [c.id, c.name, c.modelInputRaw, c.error, callFailure(c)])).toEqual([
+      ["same_id", "read_file", read, false, null],
+      ["fx_call_1", "shell", failing, true, "exited"],
+      ["fx_call_2", "shell", failing, true, "exited"],
+      ["same_id", "shell", failing, true, "exited"],
+    ]);
+  });
+
+  test("a call that ended the turn and never ran stays unanswered, even with the id of a call that ran", () => {
+    const read = '{"path":"notes.txt"}';
+    const requests = [
+      agentRequest([user("task")], [streamedCall("same_id", "read_file", read)]),
+      agentRequest([user("task"), toolCall("same_id", "read_file", read), toolResult("same_id", "text", "one")], [streamedCall("same_id", "shell", '{"command":"ls"}')]),
+    ];
+    const calls = runToolCalls(requests, "task", [{ name: "read_file", status: "success", callId: "same_id", resultText: "one" }]);
+    expect(calls.map((c) => [c.id, c.name, c.resultType, c.resultText, c.error])).toEqual([
+      ["same_id", "read_file", "text", "one", false],
+      ["same_id", "shell", null, "", false],
+    ]);
+  });
+
+  test("calls that ended the turn with one id take fx's outcomes in their order", () => {
+    const requests = [
+      agentRequest(
+        [user("task")],
+        [streamedCall("dup", "read_file", '{"path":"notes.txt"}'), streamedCall("dup", "read_file", '{"path":"missing.txt"}'), streamedCall("dup", "toolbox", '{"run":"mcp__tracker__create_ticket","arguments":{}}')],
+      ),
+    ];
+    const fx = [
+      { name: "read_file", status: "success", callId: "dup", resultText: "one" },
+      { name: "read_file", status: "error", callId: "fx_call_1", resultText: "no such file" },
+      { name: "mcp__tracker__create_ticket", status: "success", callId: "fx_call_2", resultText: "created" },
+    ];
+    const calls = runToolCalls(requests, "task", fx);
+    expect(calls.map((c) => [c.inputRaw, c.resultText, c.error])).toEqual([
+      ['{"path":"notes.txt"}', "one", false],
+      ['{"path":"missing.txt"}', "no such file", true],
+      ['{"run":"mcp__tracker__create_ticket","arguments":{}}', "created", false],
+    ]);
+  });
 
   // The deep review of #6623, BLOCKING 2.
   test("a call that sends an earlier id again still counts, with the outcome fx reported last", () => {
@@ -813,6 +899,83 @@ describe("tool call counts of a run", () => {
       else process.env.AI_GATEWAY_API_KEY = savedKey;
       upstream.stop();
     }
+  }, 120_000);
+
+  /** runOne's result for a task that reads notes.txt, with fx's model calls answered by `responses` in order. */
+  const runWithResponses = async (id: string, responses: Response[]): Promise<RunResult> => {
+    const upstream = startFakeGateway(responses);
+    const task: Task = {
+      id,
+      tool: "shell",
+      setup: (repo) => writeFileSync(join(repo, "notes.txt"), "one\ntwo\n"),
+      prompt: () => "Read notes.txt, then run the failing command.",
+      check: () => ({ pass: true, reason: "ok" }),
+    };
+    const savedKey = process.env.AI_GATEWAY_API_KEY;
+    process.env.AI_GATEWAY_API_KEY = "fake-key";
+    try {
+      const arm = { name: "a", bin: FX_BIN, variant: {}, variantPath: "none" };
+      return await runOne(arm, FAKE_GATEWAY_MODEL, task, 1, "fake-key", true, upstream.baseUrl);
+    } finally {
+      if (savedKey === undefined) delete process.env.AI_GATEWAY_API_KEY;
+      else process.env.AI_GATEWAY_API_KEY = savedKey;
+      upstream.stop();
+    }
+  };
+
+  // The deep review of #6736, BLOCKING 2, through the real fx.
+  test("runOne gives each of two calls with one id in one response its own arguments", async () => {
+    const result = await runWithResponses("count-duplicate-id", [
+      fakeGatewaySse([
+        { type: "tool-call", toolCallId: "dup", toolName: "read_file", input: '{"path":"notes.txt"}' },
+        { type: "tool-call", toolCallId: "dup", toolName: "read_file", input: '{"path":"missing.txt"}' },
+        { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+      ]),
+      fakeGatewayFinalText("done"),
+    ]);
+    expect(result.calls.map((c) => [c.name, c.modelInputRaw, c.repaired])).toEqual([
+      ["read_file", '{"path":"notes.txt"}', false],
+      ["read_file", '{"path":"missing.txt"}', false],
+    ]);
+    expect(result.calls[0].id).toBe("dup");
+    expect(result.calls[1].id).toStartWith("fx_call_");
+    expect(result.repairedCalls).toBe(0);
+  }, 120_000);
+
+  // The deep review of #6736, BLOCKING 1, through the real fx.
+  test("runOne counts each failing command whose reused id fx replaced", async () => {
+    const failing = '{"action":"run","command":"exit 3"}';
+    const result = await runWithResponses("count-renamed-id", [
+      fakeGatewaySerializedToolCall("same_id", "read_file", '{"path":"notes.txt"}'),
+      fakeGatewaySerializedToolCall("same_id", "shell", failing),
+      fakeGatewaySerializedToolCall("same_id", "shell", failing),
+      // The third identical failure ends the turn (max_unchanged_shell_failure_steps).
+      fakeGatewaySerializedToolCall("same_id", "shell", failing),
+    ]);
+    expect(result.calls.map((c) => [c.name, c.modelInputRaw, c.error, callFailure(c)])).toEqual([
+      ["read_file", '{"path":"notes.txt"}', false, null],
+      ...Array(3).fill(["shell", failing, true, "exited"]),
+    ]);
+    expect([result.allErrors, result.exitedCalls, result.targetErrors]).toEqual([3, 3, 3]);
+  }, 120_000);
+
+  // The deep review of #6736, BLOCKING 1: fx runs no call of a response that
+  // ends for a reason it does not know, and ends the turn.
+  test("runOne leaves a call that ended the turn unanswered when fx never ran it, even with the id of a call that ran", async () => {
+    const result = await runWithResponses("count-unrun-final-call", [
+      fakeGatewaySerializedToolCall("same_id", "read_file", '{"path":"notes.txt"}'),
+      fakeGatewaySse([
+        { type: "tool-call", toolCallId: "same_id", toolName: "shell", input: '{"action":"run","command":"exit 3"}' },
+        { type: "finish", finishReason: { unified: "other", raw: "other" } },
+      ]),
+    ]);
+    expect(result.fxToolCalls).toEqual([{ name: "read_file", status: "success" }]);
+    expect(result.calls.map((c) => [c.id, c.name, c.resultType, c.error])).toEqual([
+      ["same_id", "read_file", "text", false],
+      ["same_id", "shell", null, false],
+    ]);
+    expect(result.calls[1].resultText).toBe("");
+    expect(result.allErrors).toBe(0);
   }, 120_000);
 
   // The deep review of #6623, FOLLOW-UP 2.

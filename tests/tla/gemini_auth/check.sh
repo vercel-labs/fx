@@ -19,7 +19,7 @@
 # each sign-in-mutant-* config fails the rule named below.
 #
 # GoogleAccountRefresh.tla: fx processes that refresh the Google account they
-# hold while others sign in other accounts. account-design (the account check
+# hold while others sign in or sign out of accounts. account-design (the account check
 # on the record read inside google-auth.lock) holds every rule and Settles;
 # account-today (the check on a read taken before the lock) fails
 # NoForeignRedeem, and each account-mutant-* config fails the rule named below.
@@ -59,7 +59,8 @@ GoogleSignInCancel sign-in-mutant-cli-ignores-cancel ToldMatchesSaved
 GoogleSignInCancel sign-in-mutant-await-save-returns-early ToldMatchesSaved
 GoogleAccountRefresh account-design -
 GoogleAccountRefresh account-today NoForeignRedeem
-GoogleAccountRefresh account-mutant-refresh-expected ActiveOnlyBySignIn
+GoogleAccountRefresh account-mutant-refresh-expected ActiveOnlyByPick
 GoogleAccountRefresh account-mutant-sign-in-saves-peek NoLostAccount
 GoogleAccountRefresh account-mutant-load-outside-lock NoForeignRedeem
+GoogleAccountRefresh account-mutant-sign-out-promotes ActiveOnlyByPick
 EOF

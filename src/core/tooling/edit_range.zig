@@ -1,7 +1,5 @@
 const std = @import("std");
 
-const Allocator = std.mem.Allocator;
-
 const version_prefix = "v1:";
 const digest_len: usize = 32;
 const digest_hex_len: usize = digest_len * 2;
@@ -16,20 +14,6 @@ const binding_domain = "fx-edit-range-v1";
 
 pub const Digest = [digest_len]u8;
 
-const LineSeparator = enum {
-    none,
-    lf,
-    crlf,
-
-    fn bytes(self: LineSeparator) []const u8 {
-        return switch (self) {
-            .none => "",
-            .lf => "\n",
-            .crlf => "\r\n",
-        };
-    }
-};
-
 pub const Token = struct {
     start_line: usize,
     line_count: usize,
@@ -39,7 +23,6 @@ pub const Token = struct {
 const LineSpan = struct {
     start_byte: usize,
     end_byte: usize,
-    final_separator: LineSeparator,
 };
 
 fn computeDigest(
@@ -154,70 +137,12 @@ pub fn locateLineSpan(
         const line_end = if (nl_pos) |pos| pos + 1 else content.len;
         if (line_number == start_line) range_start = line_start;
         if (line_number == end_line) {
-            const sep: LineSeparator = if (nl_pos) |pos|
-                if (pos > line_start and content[pos - 1] == '\r') .crlf else .lf
-            else
-                .none;
-            return .{
-                .start_byte = range_start.?,
-                .end_byte = line_end,
-                .final_separator = sep,
-            };
+            return .{ .start_byte = range_start.?, .end_byte = line_end };
         }
         if (nl_pos == null) break;
         line_start = line_end;
     }
     return null;
-}
-
-/// Replaces `span` in `content` with `new_string`, deleting the range on empty
-/// `new_string` and preserving `span.final_separator` for non-empty replacements.
-/// Caller owns the returned slice.
-pub fn replaceLineSpan(
-    alloc: Allocator,
-    content: []const u8,
-    span: LineSpan,
-    new_string: []const u8,
-    max_bytes: usize,
-) error{ OutOfMemory, ResultTooLarge }![]u8 {
-    var body: []const u8 = "";
-    var trailing_sep: []const u8 = "";
-    if (new_string.len > 0) {
-        switch (span.final_separator) {
-            .none => {
-                body = new_string;
-                trailing_sep = "";
-            },
-            .lf, .crlf => {
-                body = stripSingleTrailingNewline(new_string);
-                trailing_sep = span.final_separator.bytes();
-            },
-        }
-    }
-
-    const prefix_len = span.start_byte;
-    const suffix_len = content.len - span.end_byte;
-    var after_len = std.math.add(usize, prefix_len, body.len) catch return error.ResultTooLarge;
-    after_len = std.math.add(usize, after_len, trailing_sep.len) catch return error.ResultTooLarge;
-    after_len = std.math.add(usize, after_len, suffix_len) catch return error.ResultTooLarge;
-    if (after_len > max_bytes) return error.ResultTooLarge;
-
-    const after = try alloc.alloc(u8, after_len);
-    var offset: usize = 0;
-    @memcpy(after[offset .. offset + prefix_len], content[0..prefix_len]);
-    offset += prefix_len;
-    @memcpy(after[offset .. offset + body.len], body);
-    offset += body.len;
-    @memcpy(after[offset .. offset + trailing_sep.len], trailing_sep);
-    offset += trailing_sep.len;
-    @memcpy(after[offset..], content[span.end_byte..]);
-    return after;
-}
-
-fn stripSingleTrailingNewline(text: []const u8) []const u8 {
-    if (std.mem.endsWith(u8, text, "\r\n")) return text[0 .. text.len - 2];
-    if (std.mem.endsWith(u8, text, "\n")) return text[0 .. text.len - 1];
-    return text;
 }
 
 fn parseCanonicalPositive(text: []const u8) ?usize {
@@ -310,46 +235,17 @@ test "edit_range parse rejects malformed, non-canonical, and overflowing tokens"
     try testing.expectEqual(@as(?Token, null), create("/a", sha256("x"), std.math.maxInt(usize), 2));
 }
 
-test "edit_range locateLineSpan and replaceLineSpan distinguish LF, CRLF, EOF without newline, and deletion" {
-    const alloc = testing.allocator;
+test "edit_range locateLineSpan includes exactly the guarded bytes" {
     const lf = "one\ntwo\nthree\n";
     const crlf = "one\r\ntwo\r\nthree\r\n";
     const no_eof = "one\ntwo";
-
-    const Case = struct {
-        content: []const u8,
-        start: usize,
-        count: usize,
-        sep: LineSeparator,
-        new_string: []const u8,
-        want: []const u8,
-    };
-    for ([_]Case{
-        .{ .content = lf, .start = 2, .count = 1, .sep = .lf, .new_string = "TWO", .want = "one\nTWO\nthree\n" },
-        .{ .content = lf, .start = 2, .count = 1, .sep = .lf, .new_string = "TWO\n", .want = "one\nTWO\nthree\n" },
-        .{ .content = lf, .start = 2, .count = 1, .sep = .lf, .new_string = "\n", .want = "one\n\nthree\n" },
-        .{ .content = lf, .start = 2, .count = 1, .sep = .lf, .new_string = "", .want = "one\nthree\n" },
-        .{ .content = crlf, .start = 2, .count = 1, .sep = .crlf, .new_string = "TWO", .want = "one\r\nTWO\r\nthree\r\n" },
-        .{ .content = crlf, .start = 2, .count = 1, .sep = .crlf, .new_string = "TWO\n", .want = "one\r\nTWO\r\nthree\r\n" },
-        .{ .content = crlf, .start = 2, .count = 1, .sep = .crlf, .new_string = "TWO\r\n", .want = "one\r\nTWO\r\nthree\r\n" },
-        .{ .content = crlf, .start = 2, .count = 1, .sep = .crlf, .new_string = "", .want = "one\r\nthree\r\n" },
-        .{ .content = no_eof, .start = 2, .count = 1, .sep = .none, .new_string = "TWO", .want = "one\nTWO" },
-        .{ .content = no_eof, .start = 2, .count = 1, .sep = .none, .new_string = "", .want = "one\n" },
-    }) |case| {
-        const span = locateLineSpan(case.content, case.start, case.count) orelse return error.TestUnexpectedResult;
-        try testing.expectEqual(case.sep, span.final_separator);
-        const replaced = try replaceLineSpan(alloc, case.content, span, case.new_string, 1024);
-        defer alloc.free(replaced);
-        try testing.expectEqualStrings(case.want, replaced);
-    }
-
+    try testing.expectEqual(LineSpan{ .start_byte = 4, .end_byte = 8 }, locateLineSpan(lf, 2, 1).?);
+    try testing.expectEqual(LineSpan{ .start_byte = 5, .end_byte = 10 }, locateLineSpan(crlf, 2, 1).?);
+    try testing.expectEqual(LineSpan{ .start_byte = 4, .end_byte = 7 }, locateLineSpan(no_eof, 2, 1).?);
     try testing.expectEqual(@as(?LineSpan, null), locateLineSpan("", 1, 1));
     try testing.expectEqual(@as(?LineSpan, null), locateLineSpan(lf, 4, 1));
     try testing.expectEqual(@as(?LineSpan, null), locateLineSpan(lf, 3, 2));
     try testing.expectEqual(@as(?LineSpan, null), locateLineSpan(no_eof, 2, 2));
-
-    const lf_span = locateLineSpan(lf, 2, 1) orelse return error.TestUnexpectedResult;
-    try testing.expectError(error.ResultTooLarge, replaceLineSpan(alloc, lf, lf_span, "0123456789", 10));
 }
 
 const fuzz_buffer_bytes = 256;

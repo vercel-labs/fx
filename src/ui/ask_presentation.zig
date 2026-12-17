@@ -41,8 +41,43 @@ const cancel_sequence: u8 = 0x18;
 /// The transient row under the answer: hidden, or the turn's word while its
 /// model works or thinks, as the TUI says it (R1.4).
 const ActivityRow = enum { hidden, working, thinking };
+
+/// Where the hidden cursor rests between frames. A resize moves the rows the
+/// terminal holds, and only these two places keep their meaning when it
+/// moves them to a new width, so a resize finds the split from the cursor
+/// (`Runtime.splitAtNewSize`).
+const CursorRest = enum {
+    /// No frame went out in this live area yet.
+    nothing_drawn,
+    /// At the start of the first row that can still change.
+    first_unfinished_row,
+    /// Just after the last cell of the last row, which is finished. A
+    /// terminal that moves that row to a narrower width can put the cursor
+    /// on the row after it, so the split leaves one blank row there.
+    last_finished_row,
+};
+
+/// What a resize keeps of the live area: the rows from `rest` on are drawn
+/// again at the new size, with the transcript from `kept` on.
+const Split = struct {
+    rest: CursorRest = .nothing_drawn,
+    kept: transcript_runtime.KeptTranscript = .{},
+};
+
+const Cell = struct { row: u16, col: u16 };
+
+/// Where the cursor rests after a frame, what a resize then keeps, and where
+/// the cursor goes for a prompt, the end, or a signal's give-back: the end
+/// of the transcript the frame shows.
+const Resting = struct {
+    at: Cell,
+    split: Split,
+    end: Cell,
+};
 /// Autowrap is on only while an outside prompt prints; see `beginOutsidePrompt`.
 const outside_prompt_terminal_sequence = "\x1b[?7h";
+/// Frames keep the cursor hidden where it rests (`CursorRest`); a prompt shows it.
+const show_cursor_sequence = "\x1b[?25h";
 
 /// What fx ask gives the terminal back when a signal ends or stops it, as
 /// its normal end does: read in signal context, so atomic. The presentation
@@ -80,6 +115,10 @@ const giveback = struct {
     /// on while it waits for its line (`beginPasteMode`), or -1. A close
     /// signal and a suspend turn it off, and a resume on again.
     var paste_mode_fd = std.atomic.Value(std.posix.fd_t).init(-1);
+    /// Where the cursor goes before the give-back, `row << 16 | col`, while
+    /// it rests above what the last frame shows; 0 while it is there
+    /// already, such as during a prompt (`Runtime.moveCursorToEnd`).
+    var end_cell = std.atomic.Value(u32).init(0);
     /// While `suspendHandler` is installed: the action it replaced, and the
     /// forecast for the stop it raises. The forecast is read at the install,
     /// before any raise; the handler cannot trace, so `restartAfterResume`
@@ -196,9 +235,33 @@ pub fn giveBackTerminal() void {
     const paste_fd = giveback.paste_mode_fd.load(.acquire);
     if (paste_fd >= 0) _ = std.c.write(paste_fd, paste_mode_off.ptr, paste_mode_off.len);
     if (!giveback.prepared.load(.acquire)) return;
+    const end = giveback.end_cell.load(.acquire);
+    if (end != 0) {
+        var buf: [cursor_move_max_bytes]u8 = undefined;
+        const move = cursorMove(&buf, .{ .row = @truncate(end >> 16), .col = @truncate(end) });
+        // Signal context cannot recover from a failed write.
+        _ = std.c.write(std.posix.STDOUT_FILENO, move.ptr, move.len);
+    }
     const bytes = giveback.sequence(giveback.colors.load(.acquire));
     // Signal context cannot recover from a failed write.
     _ = std.c.write(std.posix.STDOUT_FILENO, bytes.ptr, bytes.len);
+}
+
+const cursor_move_max_bytes = "\x1b[65535;65535H".len;
+
+/// The bytes that move the cursor to `cell`, written into `buf`. Allocates
+/// nothing and takes no lock, so a signal handler may call it.
+fn cursorMove(buf: *[cursor_move_max_bytes]u8, cell: Cell) []const u8 {
+    var writer = std.Io.Writer.fixed(buf);
+    // The buffer holds the longest move, so the print cannot fail.
+    writer.print("\x1b[{d};{d}H", .{ cell.row, cell.col }) catch unreachable;
+    return writer.buffered();
+}
+
+test "a cursor move names its row and column, up to the largest" {
+    var buf: [cursor_move_max_bytes]u8 = undefined;
+    try std.testing.expectEqualStrings("\x1b[3;14H", cursorMove(&buf, .{ .row = 3, .col = 14 }));
+    try std.testing.expectEqualStrings("\x1b[65535;65535H", cursorMove(&buf, .{ .row = 65535, .col = 65535 }));
 }
 
 /// fx ask's terminal goes back to the shell at exit only once no paste
@@ -533,6 +596,11 @@ pub const Runtime = struct {
     /// Where the live area's next frame goes. Only at a known place does a
     /// frame go out; elsewhere pushes stay pending.
     live_place: LivePlace = .known,
+    /// What a resize keeps of the live area, as the last frame left it.
+    split: Split = .{},
+    /// Where the last frame's end is, while the cursor rests above it
+    /// (`Resting.end`); null once the cursor went there.
+    end: ?Cell = null,
     // Who owns the terminal's output, all under `mutex`: the takers, which
     // wait for the terminal themselves, and the room task's life
     // (`tests/tla/ask_presentation/RoomOwner.tla`). Only one record says it,
@@ -615,7 +683,7 @@ pub const Runtime = struct {
         cursor: shell_runtime.CursorPosition,
         sync_updates_enabled: bool,
     ) !Runtime {
-        var self = try initBare(alloc, no_color, stdout_file, layout, cursor, sync_updates_enabled, .{});
+        var self = try initBare(alloc, no_color, stdout_file, layout, cursor, sync_updates_enabled, .{}, null);
         errdefer self.deinit();
         self.activity_row = .working;
         // `self` moves when it returns, so no task may hold its address yet:
@@ -645,7 +713,8 @@ pub const Runtime = struct {
     }
 
     /// A presentation whose live area starts at `cursor`, with no transcript
-    /// yet, on a terminal that holds `held`.
+    /// yet, on a terminal that holds `held`. With `owed`, the new area takes
+    /// what the terminal is still owed, so its own first bytes go after it.
     fn initBare(
         alloc: Allocator,
         no_color: bool,
@@ -654,6 +723,7 @@ pub const Runtime = struct {
         cursor: shell_runtime.CursorPosition,
         sync_updates_enabled: bool,
         held: HeldColors,
+        owed: ?*transcript_io.OwedBytes,
     ) !Runtime {
         var self = Runtime{
             .alloc = alloc,
@@ -687,6 +757,7 @@ pub const Runtime = struct {
         self.shell.cursor_row = start.row;
         self.shell.cursor_col = start.col;
 
+        if (owed) |queue| std.mem.swap(transcript_io.OwedBytes, &self.shell.terminal_owed, queue);
         self.terminal_prepared = true;
         try self.writeTerminalBytes(prepare_terminal_sequence);
         if (self.shell.stdout_file.handle == std.posix.STDOUT_FILENO) {
@@ -1232,6 +1303,15 @@ pub const Runtime = struct {
             self.startRoomWait();
             return;
         }
+        // The terminal took every byte of the last frame, so it shows it whole
+        // at whatever size it has now.
+        if (self.resizedLayout()) |layout| {
+            try self.splitAtNewSize(layout);
+            if (!try self.shell.frameMayGoOut(&self.metrics)) {
+                self.startRoomWait();
+                return;
+            }
+        }
         var attempt = (try self.shell.render_requests.beginAttempt()) orelse return;
         defer attempt.deinit();
 
@@ -1293,17 +1373,14 @@ pub const Runtime = struct {
         else
             .none;
 
+        const resting = self.restingPlace(paint, target, activity_placement);
         var plan = fixed.layout.toPaintPlan(.{
             .footer_rows = zeroFooterRows(self.shell.layout.rows),
             .viewport = target.selection(),
             .activity = activity_placement,
             .invalidation = invalidations,
             .synchronized_update = self.shell.sync_updates_enabled,
-            .cursor_target = .{
-                .row = activity_placement.row() orelse target.cursorRow(),
-                .col = if (activity_placement.row() != null) 1 else target.cursorCol(),
-                .visible = self.activity_row == .hidden,
-            },
+            .cursor_target = .{ .row = resting.at.row, .col = resting.at.col, .visible = false },
             .preserve_scrollback = !self.shell.pending_scroll_compact,
             .reset_terminal = false,
         });
@@ -1355,9 +1432,170 @@ pub const Runtime = struct {
         self.shell.terminal_reset_pending = false;
         self.shell.transcript_band_dirty = false;
         attempt.commit(0, render_request.animation_interval_ms, false);
+        self.split = resting.split;
+        self.noteEnd(resting.end, resting.at);
         // A frame that went out only in part commits with its tail owed;
         // the task sends the tail once the terminal takes bytes again.
         if (self.shell.owedOutputHandle() != null) self.startRoomWait();
+    }
+
+    /// The window's size when it is not the one the live area draws at. Only
+    /// fx ask's own terminal resizes; a size fx cannot read leaves the area
+    /// as it is.
+    fn resizedLayout(self: *const Runtime) ?types.Layout {
+        const raw = ui_terminal.queryLayout(self.shell.stdout_file.handle, 0) catch return null;
+        const layout = zeroFooterLayout(raw);
+        if (layout.rows == self.shell.layout.rows and layout.cols == self.shell.layout.cols) return null;
+        return layout;
+    }
+
+    /// Splits the live area at its last finished row after a resize, which
+    /// moved the rows the terminal holds. Those rows stay as the terminal
+    /// moved them, and fx ask never draws them again. It erases what is
+    /// below them, from the cursor that rests there (`CursorRest`), never the
+    /// screen or its scrollback, and goes on at the new size with the
+    /// transcript that is not finished. Called once the terminal took the
+    /// last frame (`tests/e2e/ask-presentation.test.ts` "a resize while the
+    /// stopped terminal owes a cut frame keeps every row once and in order").
+    fn splitAtNewSize(self: *Runtime, layout: types.Layout) !void {
+        const erase: []const u8 = switch (self.split.rest) {
+            .nothing_drawn => "",
+            .first_unfinished_row => "\x1b[0m\r\x1b[0J",
+            .last_finished_row => "\x1b[0m\r\n\x1b[0J",
+        };
+        try self.writeTerminalBytes(erase);
+        // The new area starts on the bottom row, below every row the erase
+        // leaves, so it never asks the terminal where the cursor went: a
+        // question would make the draw wait for an answer (R2.1) and read
+        // input outside the paste guard (vercel-labs/fx/246). When the
+        // answer does not fill the window, blank rows stay above the area.
+        const start = shell_runtime.CursorPosition{ .row = layout.rows, .col = 1 };
+        debug_trace.logf("ask", "split at a resize rest={s} kept_entry={d} kept_offset={d} layout={d}x{d}->{d}x{d}", .{
+            @tagName(self.split.rest), self.split.kept.entry_id, self.split.kept.text_offset,
+            self.shell.layout.cols,    self.shell.layout.rows,   layout.cols,
+            layout.rows,
+        });
+        var next = try initBare(self.alloc, self.no_color, self.shell.stdout_file, layout, start, self.shell.sync_updates_enabled, self.heldColors(), &self.shell.terminal_owed);
+        errdefer next.shell.deinit(self.alloc);
+        try next.shell.takeTranscriptFrom(self.alloc, &self.shell, self.split.kept);
+        self.shell.deinit(self.alloc);
+        self.shell = next.shell;
+        self.metrics = next.metrics;
+        self.split = .{};
+        self.end = null;
+        self.publishEnd();
+        self.shell.render_requests.request(.transcript);
+    }
+
+    /// Where this frame leaves the hidden cursor, and what a resize keeps:
+    /// the first row that can still change is a call that has not ended, the
+    /// answer's open line, or the activity row, in that order.
+    fn restingPlace(
+        self: *const Runtime,
+        paint: *const transcript_painter.PreparedTranscriptSurfacePaint,
+        target: transcript_runtime.TranscriptRuntime.ResolvedTranscriptTarget,
+        activity: render_engine.activity_overlay.ActivityPlacement,
+    ) Resting {
+        const end: Cell = .{ .row = target.cursorRow(), .col = target.cursorCol() };
+        const top = @max(self.shell.owned_top_row, 1);
+        if (self.shell.firstRunningToolEntryId()) |id| {
+            // The first entry on screen from that call on: a row the screen
+            // no longer shows stays in the scrollback, so it is not drawn
+            // again.
+            const rows = if (paint.row_provenance.items.len > 0) paint.row_provenance.items else self.shell.committedRowProvenance();
+            for (rows) |item| switch (item.source) {
+                .entry => |entry| if (entry.entry_id >= id) return .{
+                    .at = .{ .row = @max(item.row, top), .col = 1 },
+                    .split = .{ .rest = .first_unfinished_row, .kept = .{ .entry_id = entry.entry_id } },
+                    .end = end,
+                },
+                else => {},
+            };
+        }
+        if (self.openLine()) |kept| {
+            const visual = paint.sourceVisualRows();
+            const open_rows: u16 = if (visual.len > 0) @max(visual[visual.len - 1], 1) else 1;
+            return .{
+                .at = .{ .row = @max(end.row +| 1 -| open_rows, top), .col = 1 },
+                .split = .{ .rest = .first_unfinished_row, .kept = kept },
+                .end = end,
+            };
+        }
+        const finished = self.finishedTranscript();
+        if (activity.reservedTopRow()) |row| return .{
+            .at = .{ .row = @max(row, top), .col = 1 },
+            .split = .{ .rest = .first_unfinished_row, .kept = finished },
+            .end = end,
+        };
+        return .{
+            .at = end,
+            .split = .{ .rest = .last_finished_row, .kept = finished },
+            .end = end,
+        };
+    }
+
+    /// Where the answer's open line starts, when its last line has not
+    /// ended: in the last assistant entry, after its last line break, or in
+    /// the assistant tail.
+    fn openLine(self: *const Runtime) ?transcript_runtime.KeptTranscript {
+        const tail_open = self.shell.assistant_tail.items.len > 0;
+        const last = self.lastAssistantText();
+        if (last) |assistant| {
+            const cut = if (std.mem.findScalarLast(u8, assistant.text, '\n')) |at| at + 1 else 0;
+            if (cut < assistant.text.len or tail_open) return .{ .entry_id = assistant.id, .text_offset = cut };
+            return null;
+        }
+        if (tail_open) return .{ .entry_id = self.shell.notebook.next_entry_id };
+        return null;
+    }
+
+    /// The transcript after everything this frame shows: text that comes
+    /// later into the last assistant entry, and every later entry.
+    fn finishedTranscript(self: *const Runtime) transcript_runtime.KeptTranscript {
+        if (self.lastAssistantText()) |assistant| return .{ .entry_id = assistant.id, .text_offset = assistant.text.len };
+        return .{ .entry_id = self.shell.notebook.next_entry_id };
+    }
+
+    /// The text of the last entry, when it is an assistant entry, which
+    /// streamed text still extends.
+    fn lastAssistantText(self: *const Runtime) ?struct { id: u32, text: []const u8 } {
+        const count = self.shell.notebook.entries.items.len;
+        if (count == 0) return null;
+        return switch (self.shell.notebook.entries.items[count - 1]) {
+            .assistant_turn => |turn| .{ .id = turn.id, .text = turn.segments.text.items },
+            else => null,
+        };
+    }
+
+    /// Records where the last frame ends while the cursor rests elsewhere,
+    /// for a prompt, the end, and a signal's give-back.
+    fn noteEnd(self: *Runtime, end: Cell, at: Cell) void {
+        const elsewhere = end.row != at.row or end.col != at.col;
+        self.end = if (elsewhere) end else null;
+        self.publishEnd();
+    }
+
+    /// Publishes `end` for the signal give-back, as `publishColors` does
+    /// the colors: only for fx ask's own terminal.
+    fn publishEnd(self: *const Runtime) void {
+        if (self.shell.stdout_file.handle != std.posix.STDOUT_FILENO) return;
+        giveback.end_cell.store(if (self.end) |cell| @as(u32, cell.row) << 16 | cell.col else 0, .release);
+    }
+
+    /// Moves the cursor where the last frame ends, before something else
+    /// writes below the live area: a prompt, or the give-back at the end.
+    fn moveCursorToEnd(self: *Runtime) !void {
+        const end = self.end orelse return;
+        self.end = null;
+        self.publishEnd();
+        var move: [cursor_move_max_bytes]u8 = undefined;
+        try self.writeTerminalBytes(cursorMove(&move, end));
+    }
+
+    /// Moves the cursor where the last frame ends and shows it, for a prompt.
+    fn showCursorAtEnd(self: *Runtime) !void {
+        try self.moveCursorToEnd();
+        try self.writeTerminalBytes(show_cursor_sequence);
     }
 
     /// Writes a control sequence through the one tty writer: after what a
@@ -1375,6 +1613,7 @@ pub const Runtime = struct {
 
     fn restoreTerminal(self: *Runtime) !void {
         if (!self.terminal_prepared) return;
+        try self.moveCursorToEnd();
         self.terminal_prepared = false;
         // A theme's default text color and background go back to the
         // terminal's own; the shadow records what the frames gave it.
@@ -1409,6 +1648,7 @@ pub const Runtime = struct {
         }
         // The prompt writes below what the screen shows, so a busy terminal
         // takes all of it first.
+        self.showCursorAtEnd() catch |err| return self.failWith(err);
         self.waitForTerminal() catch |err| return self.failWith(err);
         // The prompt reads the terminal and echoes what it reads, so the
         // probe's late answers go first.
@@ -1467,6 +1707,7 @@ pub const Runtime = struct {
         // As for an outside prompt: the prompt writes below what the screen
         // shows, and reads and echoes the terminal, so a busy terminal takes
         // the screen first and the probe's late answers are read before.
+        self.showCursorAtEnd() catch |err| return self.failWith(err);
         self.waitForTerminal() catch |err| return self.failWith(err);
         settleLateAnswers("request_prompt");
         if (self.shell.shadow_vt.?.cursor_col > 1) self.writeTerminalBytes("\r\n") catch |err| return self.failWith(err);
@@ -1552,11 +1793,14 @@ pub const Runtime = struct {
     /// changes. The lock, the pending error and the shared flags stay as they
     /// are, so the caller's lock still covers the new area.
     fn restartBelow(self: *Runtime, layout: types.Layout, cursor: shell_runtime.CursorPosition, held: HeldColors) !void {
-        const next = try initBare(self.alloc, self.no_color, self.shell.stdout_file, layout, cursor, self.shell.sync_updates_enabled, held);
+        const next = try initBare(self.alloc, self.no_color, self.shell.stdout_file, layout, cursor, self.shell.sync_updates_enabled, held, null);
         self.shell.deinit(self.alloc);
         self.shell = next.shell;
         self.metrics = next.metrics;
         self.restarted_below_prompt = true;
+        self.split = .{};
+        self.end = null;
+        self.publishEnd();
     }
 };
 
@@ -1646,6 +1890,9 @@ const PaintContext = struct {
             surface,
             self.prepared,
         );
+        // The paint names the transcript's end; fx ask's cursor rests where
+        // its plan says (`CursorRest`).
+        surface.cursor_target = surface.plan.cursor_target;
     }
 
     fn paintActivity(raw: *anyopaque, surface: *render_engine.frame_surface.FrameSurface) !void {

@@ -10,6 +10,8 @@
 \*                           startup load, which takes the account active
 \*                           under the lock and holds it from then on
 \*   signed_in {account}     a sign-in of `account` completed: saved and active
+\*   signed_out {account}    a sign-out removed `account`; when it was active,
+\*                           no account is active until the next sign-in
 \*   final {accounts, active} the saved file at the end of the run
 \* TLC walks the log once; each rule is an invariant of that walk.
 EXTENDS Naturals, Sequences, TraceObs
@@ -43,6 +45,12 @@ TokenReq ==
               /\ UNCHANGED holds
     /\ UNCHANGED <<lastActive, signedIn, lost, swapped>>
 
+SignedOut ==
+    /\ Ev.event = "signed_out"
+    /\ signedIn' = signedIn \ {Ev.data.account}
+    /\ lastActive' = IF lastActive = Ev.data.account THEN "none" ELSE lastActive
+    /\ UNCHANGED <<holds, foreign, lost, swapped>>
+
 SignedIn ==
     /\ Ev.event = "signed_in"
     /\ lastActive' = Ev.data.account
@@ -58,12 +66,12 @@ Final ==
 TraceNext ==
     /\ i < Len(ObsTrace)
     /\ i' = i + 1
-    /\ (Start \/ TokenReq \/ SignedIn \/ Final)
+    /\ (Start \/ TokenReq \/ SignedIn \/ SignedOut \/ Final)
 
 \* GoogleAccountRefresh.tla's rules on the run.
 NoForeignRedeem == ~foreign
 NoLostAccount == ~lost
-ActiveOnlyBySignIn == ~swapped
+ActiveOnlyByPick == ~swapped
 \* Every record was one the walk knows.
 Consumed == (i < Len(ObsTrace)) => ENABLED TraceNext
 ====

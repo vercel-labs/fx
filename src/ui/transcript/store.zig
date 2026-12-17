@@ -2550,6 +2550,7 @@ pub fn cloneToolDetailForSnapshot(alloc: Allocator, source: ToolDetailRecord) !T
         .step_order = source.step_order,
         .superseded_by_question_prompt = source.superseded_by_question_prompt,
         .compact_row_shown = source.compact_row_shown,
+        .compact_sealed_group = source.compact_sealed_group,
         .fallback_disposition = source.fallback_disposition,
         .origin = source.origin,
         .lifecycle_id = lifecycle_id,
@@ -2817,6 +2818,27 @@ pub fn markTrailingTextOperational(self: anytype) OperationalMark {
 
 /// Hides the entry with `entry_id` from the inline transcript. Returns
 /// whether the notebook holds it.
+/// Drops the first `len` bytes of assistant entry `entry_id`'s text, which
+/// rows the terminal already holds show. Returns false, changing nothing,
+/// when no assistant entry has that id.
+pub fn dropAssistantTextStart(self: anytype, entry_id: u32, len: usize) bool {
+    var index = self.notebook.entries.items.len;
+    while (index > 0) {
+        index -= 1;
+        if (self.notebook.entries.items[index].id() != entry_id) continue;
+        switch (self.notebook.entries.items[index]) {
+            .assistant_turn => |*turn| {
+                const text = &turn.segments.text;
+                text.replaceRangeAssumeCapacity(0, @min(len, text.items.len), &.{});
+                derived.noteMoved(&self.notebook, index);
+                return true;
+            },
+            else => return false,
+        }
+    }
+    return false;
+}
+
 pub fn hideEntryInline(self: anytype, entry_id: u32) bool {
     var index = self.notebook.entries.items.len;
     while (index > 0) {
