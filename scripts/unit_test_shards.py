@@ -15,7 +15,9 @@ leaves out a file with named tests, which a filtered local run would skip,
 names a file that is gone, which breaks every test build, or a file without
 named tests, or imports anything outside its list, since the module boundary
 checks skip this file. Files whose tests run
-in another build are listed in OUTSIDE_FX_TESTS. `check` also fails on a byte
+in another build are listed in OUTSIDE_FX_TESTS, and so are the files in the
+folder of a named module (scripts/named_modules.py), whose own test build runs
+them. `check` also fails on a byte
 in src/ that Python's str.splitlines() takes as a line break and Zig does
 not, such as U+2028.
 
@@ -46,6 +48,7 @@ from collections import defaultdict
 from collections.abc import Iterable, Mapping
 
 from scripts import child_process, zig_facts, zig_text
+from scripts.named_modules import module_of, present
 from scripts.zig_imports import WHITESPACE, display, show_error, string_value
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
@@ -133,7 +136,8 @@ TEST_OTHER_SNIPPETS = (
 )
 
 # Files with named tests that fx's own test binary does not build, each with
-# the build that runs them.
+# the build that runs them. The files of a named module come from
+# scripts/named_modules.py instead (module_tests).
 OUTSIDE_FX_TESTS = {
     "core/session_manager/api": "zig build test-session-manager",
     "core/session_manager/catalog": "zig build test-session-manager",
@@ -149,7 +153,6 @@ OUTSIDE_FX_TESTS = {
     "core/session_manager/testing_corpus": "zig build test-session-manager",
     "core/session_manager/trace": "zig build test-session-manager (hooks)",
     "fuzz_seed": "its own module in zig build test",
-    "protocol/spec/schemas": "the protocol module's own tests in zig build test",
     "core/flight_recorder/lab": "zig build test-flight-recorder-lab",
     "core/flight_recorder/lab_script": "zig build test-flight-recorder-lab",
 }
@@ -254,10 +257,11 @@ def test_names(src: pathlib.Path = SRC, line_breaks: list[str] | None = None) ->
     character Python takes as a line break and Zig does not, in the same one
     read of each file."""
     names = {}
+    modules = _modules_in(src)
     for path in sorted(src.rglob("*.zig")):
         namespace = path.relative_to(src).with_suffix("").as_posix()
         shown = f"src/{path.relative_to(src).as_posix()}"
-        if namespace in OUTSIDE_FX_TESTS:
+        if namespace in OUTSIDE_FX_TESTS or module_of(shown, modules) is not None:
             if line_breaks is not None:
                 line_breaks += _line_breaks(shown, zig_text.read(path))
             continue
@@ -265,6 +269,26 @@ def test_names(src: pathlib.Path = SRC, line_breaks: list[str] | None = None) ->
         if found:
             names[namespace] = found
     return names
+
+
+def _modules_in(src: pathlib.Path):
+    """The named modules whose front door `src`, a tree's src/, holds."""
+    return present(lambda door: door.startswith("src/") and (src / door[len("src/") :]).is_file())
+
+
+def module_tests(src: pathlib.Path = SRC) -> dict[str, str]:
+    """Each file with named tests in the folder of a named module, as its
+    path from src/ without `.zig`, with the build in TEST_STEP_BUILDS whose
+    root is the module's door, which runs its tests. A module without such a
+    build gets a name that is none, so outside_problems names it."""
+    found = {}
+    for module in _modules_in(src):
+        door = module.door[len("src/") :]
+        build = next((name for name, (root, _) in TEST_STEP_BUILDS.items() if root == door), f"no build: none in TEST_STEP_BUILDS has the root {door}")
+        for path in sorted((src / module.folder[len("src/") :]).rglob("*.zig")):
+            if _named_tests(path):
+                found[path.relative_to(src).with_suffix("").as_posix()] = build
+    return found
 
 
 def test_files(src: pathlib.Path = SRC) -> dict[str, int]:
@@ -582,7 +606,7 @@ _OTHER_ENTRY = re.compile(r'^[ \t]*- shard: other[ \t]*\n[ \t]+label: "other bui
 
 
 def outside_problems(
-    outside: dict[str, str] = OUTSIDE_FX_TESTS,
+    outside: dict[str, str] | None = None,
     *,
     src: pathlib.Path = SRC,
     build_zig_text: str | None = None,
@@ -592,7 +616,9 @@ def outside_problems(
     test` runs and that reaches that file, and that CI runs those builds:
     ci.yml's unit job has its `other` matrix entry, whose branch runs `zig build
     test-other`, and build.zig makes that step from every build of `test` that
-    `test-fx` lacks."""
+    `test-fx` lacks. By default it proves OUTSIDE_FX_TESTS and module_tests."""
+    if outside is None:
+        outside = OUTSIDE_FX_TESTS | module_tests(src)
     build_text = zig_text.read(BUILD_ZIG) if build_zig_text is None else build_zig_text
     ci_text = CI_YML.read_text(encoding="utf-8") if ci_yml_text is None else ci_yml_text
     normalized_build = " ".join(_without_comments(build_text, _ZIG_COMMENT).split())

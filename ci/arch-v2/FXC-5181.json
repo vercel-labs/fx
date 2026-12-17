@@ -1,21 +1,21 @@
 {
   "ticket": "FXC-5181",
-  "state": "pending",
+  "state": "enforced",
   "checks": [
     {
       "name": "arch-move.py imports a file it moves into a named module (scripts/named_modules.py) by the module's name from outside the folder, adds it to the module's front door and its test block, drops it from src/unit_test_files.zig, stops a move that cannot go through the door, and the move rule takes the result",
       "argv": ["python3", "-m", "unittest", "scripts.tests.test_arch_move", "-k", "NamedModuleMoveTest"],
-      "passes": false
+      "passes": true
     },
     {
       "name": "for a move into a named module, the move rule takes the lines arch-move.py writes and refuses every other line",
       "argv": ["python3", "-m", "unittest", "discover", "-s", "ci/arch-v2", "-p", "test_run.py", "-k", "ModuleMoveRuleTests"],
-      "passes": false
+      "passes": true
     },
     {
       "name": "the files in a named module's folder run in the module's own test build, which must reach each one from the door, and never in fx's own test binary",
       "argv": ["python3", "-m", "unittest", "scripts.tests.test_unit_test_shards", "-k", "NamedModuleTestsTest"],
-      "passes": false
+      "passes": true
     }
   ]
 }
