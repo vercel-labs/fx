@@ -66,7 +66,8 @@ TOP_FOLDERS = ("src", "sdk", "tests", "scripts", "ci", "docs", "benchmarks", ".g
 #   gets ` | <new path>` before its `)` when its glob misses the new path, so
 #   CI starts the same jobs for it (scripts/arch_move_ci.py).
 # - In the unit test weights, a group whose tested files all move to one new
-#   group gets that group's name, and its seconds stay as they are.
+#   group gets that group's name, and its seconds stay as they are. As
+#   before, only while the weights file stays where it is.
 ARM_FILES = (*DETECTORS, *ARM_DETECTORS)
 HUNK_START = re.compile(r"^@@ -([0-9]+)")
 GROUP_FILES = (arch_move.WEIGHTS,)
@@ -365,7 +366,7 @@ class MoveRule:
             def same(line: int, removed: str, added: str) -> bool:
                 return same_but_arm_paths(removed, added, additions.get(line), lambda text: allows(line, removed, text))
 
-        elif change.old_path in GROUP_FILES:
+        elif change.old_path in GROUP_FILES and change.new_path in GROUP_FILES:
             weights = self._weights_lines(change.old_text)
             renames = _group_renames(self.renamed)
 
@@ -491,7 +492,7 @@ def read_base_tree(repo: pathlib.Path, base: str, head: str, changes: list[FileC
         if entry:
             info, path = entry.split("\t", 1)
             modes[path] = info.split(" ", 1)[0]
-    if not any(c.old_path in GROUP_FILES and c.hunks for c in changes) or not any(path.startswith("src/") for path in modes):
+    if not any(c.old_path in GROUP_FILES and c.new_path in GROUP_FILES and c.hunks for c in changes) or not any(path.startswith("src/") for path in modes):
         return BaseTree(modes)
     with tempfile.TemporaryDirectory(prefix="arch-v2-") as folder:
         archive = subprocess.run(["git", "archive", "--format=tar", fork, "src"], cwd=repo, check=True, capture_output=True).stdout

@@ -712,6 +712,16 @@ class MovePathRuleTests(RepoTestCase):
                 files = {"src/acp/sub/a.zig": self.zig(0, 'test "a" {}'), "src/acp/sub/b.zig": stays, "scripts/unit_test_weights.json": weights}
                 self.assertEqual(problems, self.check(files, moves, {"scripts/unit_test_weights.json": renamed}))
 
+    def test_planted_group_rename_in_a_moved_weights_file_fails(self) -> None:
+        # The rule before took a group rename only in the weights file at its
+        # own path, and a check only becomes stricter.
+        groups = "".join(f'    "g{n}/x": {n}.0,\n' for n in range(20))
+        weights = '{\n  "run_seconds": {\n' + groups + '    "acp/sub": 3.0\n  }\n}\n'
+        moves = {"src/acp/sub/a.zig": "src/protocol/sub/a.zig", "scripts/unit_test_weights.json": "scripts/timing/unit_test_weights.json"}
+        files = {"src/acp/sub/a.zig": self.zig(0, 'test "a" {}'), "scripts/unit_test_weights.json": weights}
+        writes = {"scripts/timing/unit_test_weights.json": weights.replace('"acp/sub"', '"protocol/sub"')}
+        self.assertEqual(["scripts/timing/unit_test_weights.json: a move PR changes only path lines"], self.check(files, moves, writes))
+
     def test_planted_change_to_a_file_the_move_script_keeps_fails(self) -> None:
         moves = {"src/acp/x.zig": "src/protocol/x.zig"}
         self.assertEqual(
