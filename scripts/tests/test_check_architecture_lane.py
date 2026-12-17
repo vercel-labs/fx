@@ -199,6 +199,69 @@ class PlantedPullRequestTests(unittest.TestCase):
         self.repo.write("src/kept/a.zig", "const a = 1;\n" * 19 + "const z = 0;\n")
         self.assertEqual(["src/old/a.zig -> src/kept/a.zig: moves a file on the move map, scripts/architecture_move_map.txt"], self.problems())
 
+    def assert_git_sees_no_rename(self) -> None:
+        statuses = self.repo.git("diff", "--name-status", "-M", "--cached", self.base).split()
+        self.assertFalse([field for field in statuses if field.startswith("R")], statuses)
+
+    def test_planted_same_name_move_with_edits_into_an_existing_new_folder_fails(self) -> None:
+        self.repo.git("switch", "-q", "main")
+        self.repo.write("src/host/host.zig")
+        self.base = self.repo.commit()
+        self.repo.git("switch", "-q", "pr")
+        self.repo.git("merge", "-q", "--no-edit", "main")
+        self.repo.delete("src/kept/c.zig")
+        self.repo.write("src/host/c.zig", "const c = 4;\n")
+        self.repo.git("add", "-A")
+        self.assert_git_sees_no_rename()
+        self.assertEqual(
+            ["src/kept/c.zig -> src/host/c.zig: moves a file into or out of src/host/, src/libfx/, src/frontend/, src/bindings/ (deleted, and added with the same name)"],
+            self.problems(),
+        )
+
+    def test_planted_same_name_move_with_edits_out_of_a_new_folder_fails(self) -> None:
+        self.repo.git("switch", "-q", "main")
+        self.repo.write("src/libfx/agent/x.zig", "const x = 1;\n" * 20)
+        self.repo.write("src/libfx/other/keep.zig")
+        self.base = self.repo.commit()
+        self.repo.git("switch", "-q", "pr")
+        self.repo.git("merge", "-q", "--no-edit", "main")
+        self.repo.delete("src/libfx/agent/x.zig")
+        self.repo.write("src/libfx/other/x.zig", "const x = 2;\n")
+        self.repo.git("add", "-A")
+        self.assert_git_sees_no_rename()
+        self.assertEqual(
+            ["src/libfx/agent/x.zig -> src/libfx/other/x.zig: moves a file into or out of src/host/, src/libfx/, src/frontend/, src/bindings/ (deleted, and added with the same name)"],
+            self.problems(),
+        )
+
+    def test_planted_same_name_move_with_edits_of_a_map_file_out_of_the_map_fails(self) -> None:
+        self.repo.delete("src/old/a.zig")
+        self.repo.write("src/kept/a.zig", "const a = 2;\n")
+        self.repo.git("add", "-A")
+        self.assert_git_sees_no_rename()
+        self.assertEqual(
+            ["src/old/a.zig -> src/kept/a.zig: moves a file on the move map, scripts/architecture_move_map.txt (deleted, and added with the same name)"],
+            self.problems(),
+        )
+
+    def test_planted_same_name_move_names_every_added_file_with_the_name(self) -> None:
+        # A second file with the same name cannot hide the move.
+        self.repo.delete("src/one_file.zig")
+        self.repo.write("src/kept/one_file.zig", "const b = 3;\n")
+        self.repo.write("src/kept/sub/one_file.zig", "const b = 4;\n")
+        self.assertEqual(
+            [
+                "src/one_file.zig -> src/kept/one_file.zig: moves a file on the move map, scripts/architecture_move_map.txt (deleted, and added with the same name)",
+                "src/one_file.zig -> src/kept/sub/one_file.zig: moves a file on the move map, scripts/architecture_move_map.txt (deleted, and added with the same name)",
+            ],
+            self.problems(),
+        )
+
+    def test_a_same_name_move_with_edits_off_the_map_passes(self) -> None:
+        self.repo.delete("src/kept/c.zig")
+        self.repo.write("src/kept/sub/c.zig", "const c = 4;\n")
+        self.assertEqual([], self.problems())
+
     def test_a_move_of_a_file_off_the_map_passes(self) -> None:
         self.repo.move("src/kept/c.zig", "src/kept/sub/c.zig")
         self.assertEqual([], self.problems())
