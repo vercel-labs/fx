@@ -12611,7 +12611,7 @@ describe("cli: ask input validation", () => {
     }
   }, 120_000);
 
-  test("with experimental.child_cooperation on, a command gets its access as FX_SOCKET and FX_TOKEN beside the older names, and fx session info reads the new pair first, then the older one; with it off and no MCP tools, none, and never an outer fx's", async () => {
+  test("with experimental.child_cooperation on, a command gets its access as FX_SOCKET and FX_TOKEN beside the older names, never an outer fx's, and fx session info reads the new pair first, then the older one; with it off, a person's own FX_SOCKET and FX_TOKEN pass through", async () => {
     const home = realpathSync(createIsolatedTestHome());
     const out = join(home, "names");
     mkdirSync(out);
@@ -12629,6 +12629,7 @@ describe("cli: ask input validation", () => {
       ask("old", "env -u FX_SOCKET -u FX_TOKEN "),
       ask("old-wrong", "FX_MCP_CALL_SOCKET=/nonexistent/s FX_MCP_CALL_TOKEN=00 "),
       ask("new-wrong", "FX_SOCKET=/nonexistent/s "),
+      ask("new-no-token", "env -u FX_TOKEN "),
       ask("none", "env -u FX_SOCKET -u FX_TOKEN -u FX_MCP_CALL_SOCKET -u FX_MCP_CALL_TOKEN "),
     ].join("; ");
     const onGateway = startFakeGateway([
@@ -12645,11 +12646,13 @@ describe("cli: ask input validation", () => {
       FX_SOCKET: "/tmp/fx-mcp-outer/s", FX_TOKEN: "outer-token",
       FX_MCP_CALL_SOCKET: "/tmp/fx-mcp-outer/s", FX_MCP_CALL_TOKEN: "outer-token",
     };
-    const envFor = (gateway: ReturnType<typeof startFakeGateway>) => ({
+    // A person's own FX_SOCKET and FX_TOKEN, for another tool.
+    const own = { ...outer, FX_SOCKET: "/tmp/own-tool/s", FX_TOKEN: "own-token" };
+    const envFor = (gateway: ReturnType<typeof startFakeGateway>, inherited: Record<string, string>) => ({
       HOME: home, FX_HOME: join(home, ".fx"), AI_GATEWAY_API_KEY: "names-fake-gateway-key", FX_MODEL: FAKE_GATEWAY_MODEL,
       FX_PERMISSION_MODE: "full-access", FX_DISABLE_KEYCHAIN: "1", FX_AUTO_UPGRADE: "0", FX_SOUND: "0",
       FX_GATEWAY_BASE_URL: gateway.baseUrl, FX_GATEWAY_CHAT_URL: gateway.chatUrl, FX_TEST_GATEWAY_MODELS_URL: "http://127.0.0.1:9/coding-agent/v1/models",
-      ...outer,
+      ...inherited,
     });
     const names = (file: string) => Object.fromEntries(
       readFileSync(join(out, file), "utf8").trim().split("\n").map((line) => [line.slice(0, line.indexOf("=")), line.slice(line.indexOf("=") + 1)]),
@@ -12661,7 +12664,7 @@ describe("cli: ask input validation", () => {
     });
     try {
       enableChildCooperation(home);
-      const on = await runFx(["ask", "--json", "Show the names."], { cwd: home, env: envFor(onGateway), timeoutMs: 60_000 });
+      const on = await runFx(["ask", "--json", "Show the names."], { cwd: home, env: envFor(onGateway, outer), timeoutMs: 60_000 });
       expect({ code: on.code, stderr: on.stderr }).toMatchObject({ code: 0 });
       const given = names("on.txt");
       // The same access under both pairs, this fx's own, never the outer one.
@@ -12677,19 +12680,23 @@ describe("cli: ask input validation", () => {
         expect({ name, session: JSON.parse(answer.stdout).session_id }).toEqual({ name, session: chat });
       }
       // A wrong new pair is not passed over for the older one, and with no pair fx is out of reach.
-      for (const name of ["new-wrong", "none"]) {
+      for (const name of ["new-wrong", "new-no-token", "none"]) {
         const answer = read(name);
         expect({ name, code: answer.code }).toEqual({ name, code: 3 });
         expect(answer.stderr).toStartWith("fx session info: ");
       }
+      // A socket with no token names the missing variable.
+      expect(read("new-no-token").stderr).toStartWith("fx session info: FX_TOKEN is missing or is not a token fx gave this command.");
 
       writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ experimental: { child_cooperation: false } }));
-      const off = await runFx(["ask", "--json", "Show the names."], { cwd: home, env: envFor(offGateway), timeoutMs: 60_000 });
+      const off = await runFx(["ask", "--json", "Show the names."], { cwd: home, env: envFor(offGateway, own), timeoutMs: 60_000 });
       expect({ code: off.code, stderr: off.stderr }).toMatchObject({ code: 0 });
-      // With the experiment off and no MCP tools, the bridge registers no
-      // command (mcp-stdio.test.ts has the case with tools), and none of the
-      // outer fx's access passes through.
-      expect(names("off.txt")).toEqual({ FX_SOCKET: "unset", FX_TOKEN: "unset", FX_MCP_CALL_SOCKET: "unset", FX_MCP_CALL_TOKEN: "unset" });
+      // With the experiment off, fx leaves FX_SOCKET and FX_TOKEN as they
+      // are, so a person's own reach the command, and it owns only the older
+      // names: with no MCP tools the bridge registers no command
+      // (mcp-stdio.test.ts has the case with tools), and an outer fx's
+      // access under them never passes through.
+      expect(names("off.txt")).toEqual({ FX_SOCKET: own.FX_SOCKET, FX_TOKEN: own.FX_TOKEN, FX_MCP_CALL_SOCKET: "unset", FX_MCP_CALL_TOKEN: "unset" });
     } finally {
       onGateway.stop();
       offGateway.stop();

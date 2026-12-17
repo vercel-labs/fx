@@ -34,6 +34,7 @@ const testing_allocator = @import("../shared/testing_allocator.zig");
 const capability_mod = @import("../tool_bridge/tool_bridge.zig").capability;
 const mcp_call = @import("../tool_bridge/tool_bridge.zig").core;
 const wire = @import("../tool_bridge/tool_bridge.zig").wire;
+const experiments = @import("../config/experiments.zig");
 
 const Allocator = std.mem.Allocator;
 const Writer = std.Io.Writer;
@@ -319,9 +320,9 @@ pub fn run(arena: Allocator, io: std.Io, out: *Writer, err: *Writer, command: Co
         .search => |query| .{ .search = query },
         .help => |tool| .{ .help = tool },
     };
-    const access = wire.commandAccess() orelse return unavailable(err);
+    const access = wire.commandAccess(clientTell()) orelse return unavailable(err);
     const socket_path = access.socket_path;
-    const token = wire.parseToken(access.token_text) orelse return unavailable(err);
+    const token = wire.parseToken(access.token_text) orelse return noToken(err, null, access.token_name);
 
     const reply = call(arena, io, socket_path, token, operation) catch |e| switch (e) {
         error.OutOfMemory => return e,
@@ -375,9 +376,9 @@ const SessionAnswer = union(enum) { answer: []const u8, exit: u8 };
 /// session <op>`. Allocates in `arena`.
 fn askSession(arena: Allocator, io: std.Io, err: *Writer, operation: wire.Operation) !SessionAnswer {
     const verb = @tagName(operation);
-    const access = wire.commandAccess() orelse return .{ .exit = try sessionUnavailable(err, verb) };
+    const access = wire.commandAccess(clientTell()) orelse return .{ .exit = try sessionUnavailable(err, verb) };
     const socket_path = access.socket_path;
-    const token = wire.parseToken(access.token_text) orelse return .{ .exit = try sessionUnavailable(err, verb) };
+    const token = wire.parseToken(access.token_text) orelse return .{ .exit = try noToken(err, verb, access.token_name) };
     const reply = call(arena, io, socket_path, token, operation) catch |e| switch (e) {
         error.OutOfMemory => return e,
         error.UnsupportedReply => return .{ .exit = try olderSession(err, verb) },
@@ -618,6 +619,22 @@ fn repeatedValues(items: []const std.json.Value, key: []const u8, out: *[max_hin
     return out[0..distinct];
 }
 
+/// The names a client reads its command's access from: `FX_SOCKET` and
+/// `FX_TOKEN` too only while the `child_cooperation` experiment is on, as
+/// fx gives them (`child_env.givenBridgeNames`).
+fn clientTell() @import("../child_env/child_env.zig").Tell {
+    return .{ .identity = experiments.on(.child_cooperation) };
+}
+
+/// The command's socket is set, but its token, `token_name`, is missing or
+/// is no token fx gave: for `fx session <verb>`, or `fx mcp call` when `verb`
+/// is null.
+fn noToken(err: *Writer, verb: ?[]const u8, token_name: []const u8) !u8 {
+    if (verb) |name| try err.print("fx session {s}: ", .{name}) else try err.writeAll("fx mcp call: ");
+    try err.print("{s} is missing or is not a token fx gave this command. It works only in a command that fx's shell tool runs, until that command ends.\n", .{token_name});
+    return exit.unavailable;
+}
+
 fn unavailable(err: *Writer) !u8 {
     try err.writeAll("fx mcp call: no running fx shell command to reach. It works only in a command that fx's shell tool runs, until that command ends.\n");
     return exit.unavailable;
@@ -658,7 +675,7 @@ test "fx mcp call outside a shell command reports it is unavailable" {
     defer arena_state.deinit();
     var out: std.Io.Writer.Allocating = .init(arena_state.allocator());
     var err: std.Io.Writer.Allocating = .init(arena_state.allocator());
-    if (wire.commandAccess() != null) return error.SkipZigTest;
+    if (wire.commandAccess(.{ .identity = true }) != null) return error.SkipZigTest;
     try std.testing.expectEqual(exit.unavailable, try run(arena_state.allocator(), std.testing.io, &out.writer, &err.writer, .{ .call = .{ .tool = "mcp_s_t", .arguments = null } }));
     try std.testing.expectEqual(@as(usize, 0), out.written().len);
     try std.testing.expect(std.mem.find(u8, err.written(), "no running fx shell command") != null);

@@ -22,6 +22,7 @@ const builtin = @import("builtin");
 const debug_trace = @import("../shared/debug_trace.zig");
 const io_mod = @import("../shared/io.zig");
 const child_env = @import("../child_env/child_env.zig");
+const experiments = @import("../config/experiments.zig");
 const packed_words = @import("../shared/packed_words.zig");
 const poll_once = @import("../shared/poll_once.zig");
 const text_utils = @import("../shared/text_utils.zig");
@@ -871,7 +872,7 @@ pub fn parsePayload(generation: *Generation, payload: []const u8, nonce: []const
                 const value = entry[separator + 1 ..];
                 // The capture shell gets no bridge names, but a startup file
                 // can set them; a snapshot never carries them to a command.
-                if (isShellOwned(key) or child_env.isBridgeName(key)) continue;
+                if (isShellOwned(key) or child_env.isBridgeName(key, .{ .identity = experiments.on(.child_cooperation) })) continue;
                 if (std.mem.eql(u8, key, "ZDOTDIR") and value.len != 0) {
                     generation.zdotdir = try alloc.dupe(u8, value);
                 }
@@ -939,7 +940,7 @@ fn captureWithShellChecked(request: CaptureRequest) !CaptureOutcome {
     // The user's startup files run in this shell, so it never gets the
     // `fx mcp call` access an outer fx's command gave this fx.
     var environment = if (request.environ) |given| try given.clone(scratch) else try io_mod.cloneEnvironMap(scratch);
-    child_env.removeBridgeNames(&environment);
+    child_env.removeBridgeNames(&environment, .{ .identity = experiments.on(.child_cooperation) });
 
     // The capture runs an interactive login shell. Without its own session
     // it would share fx's controlling terminal, stop on job control, and its

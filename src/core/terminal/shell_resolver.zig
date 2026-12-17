@@ -1000,7 +1000,7 @@ test "unsupported login shell profiles fall back for captured and persistent exe
     );
 }
 
-test "while child_cooperation is off, a terminal's shell unsets the chat, agent, outer chat, and fx path" {
+test "while child_cooperation is off, a terminal's shell unsets the chat, agent, outer chat, and fx path, and leaves a person's own FX_SOCKET and FX_TOKEN" {
     experiments.forceForTest(.child_cooperation, false);
     defer experiments.forceForTest(.child_cooperation, true);
     const bootstrap = try buildBootstrap(
@@ -1015,7 +1015,7 @@ test "while child_cooperation is off, a terminal's shell unsets the chat, agent,
     );
     defer std.testing.allocator.free(bootstrap);
     try std.testing.expectEqualStrings(
-        "set +x +v\nexport AI_AGENT='fx'; unset FX_SESSION_ID; unset FX_AGENT; unset FX_PARENT_SESSION_ID; unset FX_BIN; unset FX_SOCKET; unset FX_TOKEN; unset FX_MCP_CALL_SOCKET; unset FX_MCP_CALL_TOKEN; '/tmp/fx' '--fx-internal-terminal-control' " ++
+        "set +x +v\nexport AI_AGENT='fx'; unset FX_SESSION_ID; unset FX_AGENT; unset FX_PARENT_SESSION_ID; unset FX_BIN; unset FX_MCP_CALL_SOCKET; unset FX_MCP_CALL_TOKEN; '/tmp/fx' '--fx-internal-terminal-control' " ++
             "'/tmp/control' 'nonce' 'shell-ready' || exit 125\n",
         bootstrap,
     );
