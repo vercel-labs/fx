@@ -19,7 +19,11 @@ const Entry = model_catalog.ModelCatalogEntry;
 pub const max_file_bytes: usize = 4 * 1024 * 1024;
 const max_entries: usize = 10_000;
 const max_text_bytes: usize = 1024;
-const format_version: u32 = 1;
+/// Version 2 added `refuses_tools`. A version 1 copy cannot tell a model
+/// that refuses tools from one that takes them, so it is refused, and the
+/// turn waits for the live catalog instead of sending tools that model
+/// refuses.
+const format_version: u32 = 2;
 
 pub const ReadError = error{InvalidCopy};
 pub const WriteError = error{NotStorable};
@@ -346,12 +350,13 @@ test "a catalog copy refuses another version, unsafe text, and bad effort names 
     const refused = [_][]const u8{
         "",
         "[]",
-        "{\"version\":2,\"models\":[]}",
-        "{\"version\":1,\"models\":[{\"id\":\"\",\"model_type\":\"language\"}]}",
-        "{\"version\":1,\"models\":[{\"id\":\"a\\u001b[2J\",\"model_type\":\"language\"}]}",
-        "{\"version\":1,\"models\":[{\"id\":\"a\",\"model_type\":\"language\",\"reasoning_efforts\":[\"x y\"]}]}",
-        "{\"version\":1,\"models\":[{\"id\":\"a\",\"model_type\":\"language\"},{\"id\":\"b\"}]}",
-        "{\"version\":1,\"models\":[{\"id\":\"a\",\"model_type\":\"language\",\"fast_variant_of\":\"\"}]}",
+        "{\"version\":1,\"models\":[{\"id\":\"a\",\"model_type\":\"language\"}]}",
+        "{\"version\":3,\"models\":[]}",
+        "{\"version\":2,\"models\":[{\"id\":\"\",\"model_type\":\"language\"}]}",
+        "{\"version\":2,\"models\":[{\"id\":\"a\\u001b[2J\",\"model_type\":\"language\"}]}",
+        "{\"version\":2,\"models\":[{\"id\":\"a\",\"model_type\":\"language\",\"reasoning_efforts\":[\"x y\"]}]}",
+        "{\"version\":2,\"models\":[{\"id\":\"a\",\"model_type\":\"language\"},{\"id\":\"b\"}]}",
+        "{\"version\":2,\"models\":[{\"id\":\"a\",\"model_type\":\"language\",\"fast_variant_of\":\"\"}]}",
     };
     for (refused) |bytes| try testing.expectError(error.InvalidCopy, decode(alloc, bytes));
 }
@@ -542,11 +547,12 @@ test "a model catalog copy decodes or is refused on fuzzed bytes, and what decod
         .corpus = &(@import("fuzz_seed").slices(.{
             "",
             "{\"version\":1,\"models\":[]}",
-            "{\"version\":1,\"models\":[{\"id\":\"lab/model-a\",\"model_type\":\"language\",\"reasoning_efforts\":[\"auto\",\"high\"],\"context_window\":400000}]}",
-            "{\"version\":1,\"models\":[{\"id\":\"a\",\"model_type\":\"language\",\"name\":\"\\u0000\\ud800\"}]}",
-            "{\"version\":1,\"models\":[{\"id\":\"a\",\"model_type\":\"language\",\"context_window\":-1}]}",
-            "{\"version\":1,\"models\":[{\"id\":\"a\",\"model_type\":\"language\",\"id\":\"b\"}]}",
             "{\"version\":2,\"models\":[]}",
+            "{\"version\":2,\"models\":[{\"id\":\"lab/model-a\",\"model_type\":\"language\",\"reasoning_efforts\":[\"auto\",\"high\"],\"context_window\":400000}]}",
+            "{\"version\":2,\"models\":[{\"id\":\"a\",\"model_type\":\"language\",\"name\":\"\\u0000\\ud800\"}]}",
+            "{\"version\":2,\"models\":[{\"id\":\"a\",\"model_type\":\"language\",\"context_window\":-1}]}",
+            "{\"version\":2,\"models\":[{\"id\":\"a\",\"model_type\":\"language\",\"id\":\"b\"}]}",
+            "{\"version\":3,\"models\":[]}",
         }) ++ @import("fuzz_corpus").model_catalog_copy.*),
     });
 }

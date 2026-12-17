@@ -8088,6 +8088,33 @@ fn toollessNoticeCount(hooks: *const FakeAgentRuntimeDeps) !usize {
     return count;
 }
 
+test "processQueuedPrompt loads an unknown model's capabilities before its first request, so a model that refuses tools never gets them" {
+    const alloc = std.testing.allocator;
+    const completions = [_]FakeCompletion{.{ .content = "<!DOCTYPE html>" }};
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    // Nothing is known at the turn's start, as with no catalog copy yet:
+    // the live catalog then says the model refuses tools.
+    const unknown = [_]ModelCapabilityOverride{.{ .model = "lab/html-only", .capabilities = .{} }};
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    hooks.available_capability_overrides = &unknown;
+    hooks.capability_overrides = &toolless_overrides;
+    defer hooks.deinit();
+    var fixture = PromptFixture{};
+    var config = fixture.config();
+    config.advertised_tool_names = &terminal_advertised_names;
+    config.advertised_functions = &terminal_advertised_functions;
+    var job = fixture.job();
+    job.model = @constCast("lab/html-only");
+
+    try runFakePrompt(&gateway, &hooks, config, job);
+
+    try std.testing.expectEqual(@as(usize, 1), hooks.capability_queries.items.len);
+    try std.testing.expectEqual(@as(usize, 1), gateway.request_bodies.items.len);
+    try expectBodyContains(&gateway, 0, "\"tools\":[]");
+    try expectBodyNotContains(&gateway, 0, "\"name\":\"shell\"");
+}
+
 test "processQueuedPrompt sends no tools to a model whose catalog entry refuses them" {
     const alloc = std.testing.allocator;
     const completions = [_]FakeCompletion{.{ .content = "<!DOCTYPE html>" }};
