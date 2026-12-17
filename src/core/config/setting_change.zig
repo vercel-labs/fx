@@ -19,6 +19,9 @@ pub const PickedModel = struct {
     /// The model list was not read, so the pick's effort stands as typed
     /// though no levels are known (`model_capabilities.effortVerdict`).
     effort_stands: bool = false,
+    /// Active root/instance missing-model wait generation captured when the
+    /// user submitted the pick (0 means no wait existed at submission).
+    expected_missing_model_wait_gen: u64 = 0,
 };
 
 /// A setting change: which setting, the hook fields it presents (`source`, `old_value`, `new_value`, and the key, which

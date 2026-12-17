@@ -3640,12 +3640,12 @@ const App = struct {
     /// after that, such as in a failed list's retry backoff: the caller
     /// resolves the name at once. `app_commands` `collectHeldModelQueryFacts`
     /// finishes a held name when the load ends.
-    pub fn holdModelQueryForCatalog(self: *App, query: []const u8) !bool {
+    pub fn holdModelQueryForCatalog(self: *App, query: []const u8, wait_gen: u64) !bool {
         // Started first: a load under a new credential resets the catalog,
         // which would leave a query held before it stale.
         if (!self.isModelCacheLoading()) self.startModelCacheWarmup();
         if (!self.isModelCacheLoading()) return false;
-        try self.model_cache.holdModelQuery(query);
+        try self.model_cache.holdModelQueryWithWaitGen(query, wait_gen);
         return true;
     }
 
