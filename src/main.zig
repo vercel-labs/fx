@@ -1530,7 +1530,7 @@ const App = struct {
     /// thread blocked on the network or a disk scan cannot hold the prompt.
     /// The caller must end the process without further teardown; the returned
     /// handoff is owned by the caller.
-    pub fn shutdownForProcessExit(self: *App, upgrade: ?app_entry_runtime.Upgrade) app_session_runtime.ShutdownOutcome {
+    pub fn shutdownForProcessExit(self: *App, restart: app_entry_runtime.Restart) app_session_runtime.ShutdownOutcome {
         // The process ends here, so every session closed below reports exit, whatever brought it here. A hangup
         // closes without setting should_exit, and its SessionEnd hooks would otherwise run as a switch.
         self.should_exit = true;
@@ -1570,7 +1570,7 @@ const App = struct {
         const resume_id = self.exitResumeId();
         var restart_arena = std.heap.ArenaAllocator.init(self.alloc);
         defer restart_arena.deinit();
-        const restart = app_entry_runtime.deadlineRestart(restart_arena.allocator(), upgrade, resume_id, main_agent.session_persistence.shutdown_failure);
+        const restart_plan = app_entry_runtime.deadlineRestart(restart_arena.allocator(), restart, resume_id, self.exitSaveFailure());
         // One deadline bounds the whole exit. Each wait below ends by its
         // handover, and past it the closer cuts the exit: it saves and stops,
         // and the turn this exit did not finish stays open for the next
@@ -1583,7 +1583,7 @@ const App = struct {
             .owed_notices = owed_notices,
             .dropped_prompts = dropped_prompts,
             .resume_line = if (resume_id) |id| ui_render.formatOwnResumeHandoff(&resume_line_buffer, id) catch null else null,
-            .restart = restart,
+            .restart = restart_plan,
         });
         const handover_ms = closer.exitHandoverMs() orelse io_mod.awakeMilliTimestamp();
         if (comptime !host_target.is_wasm) {
@@ -1655,7 +1655,7 @@ const App = struct {
         // instance's the user quit from, which its teardown kept.
         const resume_handoff = SessionAppRuntime.finalizePersistenceWithResumeHandoff(self, main_agent) orelse
             self.instances.takeExitHandoff();
-        const shutdown_failure = main_agent.session_persistence.shutdown_failure;
+        const shutdown_failure: ?anyerror = main_agent.session_persistence.shutdown_failure orelse self.instances.exit_failure;
         // These delete image snapshots and log discarded drafts.
         main_agent.worker.deinit(std.heap.c_allocator);
         self.clearPendingImages(main_agent);
@@ -1944,6 +1944,14 @@ const App = struct {
     fn exitResumeId(self: *App) ?[]const u8 {
         const holder = AgentsAppRuntime.resumeIntentHolder(self) orelse return null;
         return SessionAppRuntime.exitResumeSessionId(holder);
+    }
+
+    /// The save failure that stops a restart as the exit begins: main's, or that of the instance whose session the
+    /// exit names (`resumeIntentHolder`), whose own close keeps it for the exit's end (`instances.exit_failure`).
+    fn exitSaveFailure(self: *App) ?anyerror {
+        if (self.main_agent.session_persistence.shutdown_failure) |err| return err;
+        const holder = AgentsAppRuntime.resumeIntentHolder(self) orelse return null;
+        return holder.session_persistence.shutdown_failure;
     }
 
     /// A wait of the exit ran out at its handover: the closer cuts the exit
@@ -10341,6 +10349,43 @@ test "the exit's own close and a cut of it name the same session to resume, from
         }
         // Each case names a session: the second instance's, or, where it saved nothing, the first's.
         try std.testing.expectEqualStrings(if (case == .two_holders) first_id else second_id, close_named orelse return error.TestExpectedResumeSession);
+    }
+}
+
+test "a save failure of the launched instance that holds the resume request stops a restart, as one of main's does, before the exit and after its own close" {
+    const alloc = std.testing.allocator;
+    const session_adapter_mod = @import("core/session/session_adapter.zig");
+    // Where the save failed before the exit: the instance whose session the exit names, or another one.
+    const Case = enum { holder, other_instance };
+    for (std.meta.tags(Case)) |case| {
+        errdefer std.debug.print("case: {t}\n", .{case});
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+        defer alloc.free(home);
+        var store = try session_adapter_mod.Store.open(alloc, home);
+        defer store.deinit(alloc);
+        var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+        defer sink.close(io_mod.getIo());
+        var app = closingAppForTest(alloc, sink);
+        defer deinitClosingApp(&app);
+        const first = try addTestInstanceAgent(&app, "first");
+        const second = try addTestInstanceAgent(&app, "second");
+        first.agent.session_persistence.v2 = try testExitSession(alloc, &store, home, true);
+        second.agent.session_persistence.v2 = try testExitSession(alloc, &store, home, true);
+        second.agent.session_persistence.resume_handoff_intent = .requested;
+        // A finished turn's save failed while fx ran (`commitV2HistoryTurn`).
+        App.SessionAppRuntime.recordShutdownFailure(if (case == .holder) &second.agent else &first.agent, error.InputOutput);
+        const expected: ?anyerror = if (case == .holder) error.InputOutput else null;
+
+        // What a cut at the deadline reads as the exit begins (`shutdownForProcessExit`).
+        App.AgentsAppRuntime.liftResumeIntent(&app);
+        try std.testing.expectEqual(expected, app.exitSaveFailure());
+        // What the exit's own end reads once its close of the instances freed them.
+        App.AgentsAppRuntime.shutdownChildren(&app);
+        var handoff = app.instances.takeExitHandoff();
+        defer if (handoff) |*value| value.deinit(alloc);
+        try std.testing.expectEqual(expected, app.instances.exit_failure);
     }
 }
 

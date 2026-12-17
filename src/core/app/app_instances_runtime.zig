@@ -167,6 +167,9 @@ pub const State = struct {
     /// The resume command a launched instance's teardown made at exit, for
     /// when the user quit from its screen. Owned.
     exit_handoff: ?app_session_runtime.ResumeHandoff = null,
+    /// The save failure of the launched instance whose teardown made the exit's resume command, which then stops a
+    /// restart into its session as main's does.
+    exit_failure: ?anyerror = null,
     /// This host's group id, named by its record file once two instances
     /// are open, or the restored group's.
     group_id: [host_record.group_id_len]u8 = undefined,

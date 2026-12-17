@@ -12,7 +12,7 @@
 # limit-*.cfg and hangup-limit-*.cfg are known limits: the rule named breaks.
 # simulate-*.cfg run random behaviors in ideal and non-ideal conditions;
 # SIM_RUNS sets how many (default 20000).
-# relaunch-*.cfg (TuiRelaunch.tla) check the upgrade relaunch at the exit:
+# relaunch-*.cfg (TuiRelaunch.tla) check the upgrade or folder relaunch at the exit:
 # relaunch-current-cut is today's cut, which never execs; relaunch-design-a
 # passes; the two witnesses must be violated; each mutant names its rule.
 #
