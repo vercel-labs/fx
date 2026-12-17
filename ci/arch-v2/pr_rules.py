@@ -333,13 +333,10 @@ class MoveRule:
             return arch_move.rewrite_zig(text, code, change.old_path, change.new_path, self.moves, self.tracked, self.rewriter)
         return self.rewriter.rewrite(text)
 
-    def _line_parts(self, change: FileChange) -> list[list[LinePart]]:
+    def _line_parts(self, written: str) -> list[list[LinePart]]:
         """The parts of each line, from 0, of the file as the move script
-        writes it. A renamed file's path is always rewritten; a whole
-        folder's path may stay, when the map names each file in it."""
-        written = self._written(change)
-        if written is None:
-            return [[line] for line in change.old_text.split("\n")]
+        writes it (_written). A renamed file's path is always rewritten; a
+        whole folder's path may stay, when the map names each file in it."""
         lines: list[list[LinePart]] = [[]]
         for n, piece in enumerate(written.split(MARK)):
             if n % 2:
@@ -368,13 +365,20 @@ class MoveRule:
         script's own lines were checked, so the rule only became stricter."""
         if change.opaque or len(change.hunk_starts) != len(change.hunks):
             return False
+        written = self._written(change)
+        if written is None:
+            # The move script keeps the file as it is: it adds no case arm
+            # path and renames no unit test group in it either.
+            return not change.hunks
         old_lines = change.old_text.split("\n")
-        parts = self._line_parts(change)
+        parts = self._line_parts(written)
 
         def allows(line: int, removed: str, added: str) -> bool:
             return _same_but_paths(removed, added) and line_allows(parts[line], added)
 
-        if change.new_path in ARM_FILES:
+        # The move script adds case arm paths only to a detector at its own
+        # path, as it does with unit test groups.
+        if change.old_path in ARM_FILES and change.new_path in ARM_FILES:
             additions = _arm_additions(change.old_text, change.new_text, self.files)
 
             def same(line: int, removed: str, added: str) -> bool:
@@ -456,10 +460,12 @@ def diff_changes(repo: pathlib.Path, base: str, head: str) -> list[FileChange]:
     the files in the same order. git lists a type change, such as a file that
     became a symlink, once by name but writes it as two patches, the old file
     deleted and the new one added, so it takes both. `-l0` lifts the limit on
-    rename detection, so a large move is still a move."""
+    rename detection, so a large move is still a move. `--submodule=short`
+    writes an edited submodule as the patch that changed_lines reads, whatever
+    `diff.submodule` a git config sets."""
     common = ["--no-color", "--no-ext-diff", "-M", "-l0", "--end-of-options", f"{base}...{head}"]
     names = git(repo, "diff", "--name-status", "-z", *common)
-    patch = git(repo, "diff", "-U0", "--src-prefix=a/", "--dst-prefix=b/", *common)
+    patch = git(repo, "diff", "-U0", "--submodule=short", "--src-prefix=a/", "--dst-prefix=b/", *common)
     entries = parse_name_status(names)
     blocks = [block for block in re.split(r"(?m)^(?=diff --git )", patch) if block.startswith("diff --git ")]
     wanted = sum(2 if status == "T" else 1 for status, _, _ in entries)

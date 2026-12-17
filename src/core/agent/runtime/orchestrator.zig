@@ -8343,10 +8343,12 @@ fn waitForUser(
     kind: runtime_request_recovery.Failure.Kind,
     failure: agent_stream_provider.Failure,
     job: QueuedPrompt,
+    cause_text: ?[]const u8,
 ) !UserAnswer {
     var send = try request_recovery.failed(.{
         .kind = kind,
         .retry_after_ms = if (kind == .daily_limit) retryAfterMs(failure.retry_after_seconds) else null,
+        .cause_text = cause_text,
     });
     // fx compacts a request that is too long before it reports one, so the
     // module's compacted send would repeat the same request. That send fails
@@ -9288,9 +9290,13 @@ fn refreshGatewayCredentialForJobPinned(
     else
         try loadJobCredential(deps, alloc, job.*, mode, rejected_token, trace_ctx)) orelse return false;
     if (pin_gateway_team) {
-        if (job.credential_source == .fx_login and job.account_id == null and !std.mem.eql(u8, refreshed.token, active_api_key.*)) {
+        if (job.credential_source == .fx_login and job.account_id == null and !refreshed.account_checked and
+            !std.mem.eql(u8, refreshed.token, active_api_key.*))
+        {
             // Without an account_id on fx_login we cannot verify a different
             // refreshed token belongs to the original account; fail closed.
+            // An old record's login whose account fx had checked and found
+            // again is that account (`credentials.Credential.account_checked`).
             credential_renewal.free(alloc, refreshed);
             debug_trace.eventf("recovery", "root_model_pick_aborted", trace_ctx, "reason=fx_login_account_unverifiable", .{});
             return error.IdentityChanged;
@@ -9402,7 +9408,7 @@ fn renewRejectedCredentialForJob(
     job_arena: Allocator,
     active_api_key: *[]const u8,
     owned_api_key: *?[]u8,
-    google_sign_in_detail: *?[]const u8,
+    sign_in_detail: *?[]const u8,
     trace_ctx: TraceContext,
 ) !bool {
     // A host can free the active key while it loads the stored one, such as
@@ -9411,7 +9417,7 @@ fn renewRejectedCredentialForJob(
     const rejected = try alloc.dupe(u8, active_api_key.*);
     defer secret.zeroAndFree(alloc, rejected);
     const renewal = try credential_renewal.renewRejected(deps, alloc, jobSignIn(job.*), rejected, trace_ctx);
-    google_sign_in_detail.* = renewal.google_sign_in_detail;
+    sign_in_detail.* = renewal.sign_in_detail;
     // Adopt the stored one even when it is the rejected token: the job then
     // owns the bytes it holds if the forced refresh gives nothing.
     if (renewal.stored) |stored| adoptJobCredential(alloc, job, job_arena, .reload, stored, active_api_key, owned_api_key, trace_ctx) catch |err| {
@@ -13264,7 +13270,7 @@ fn processQueuedPromptLoop(
         // The next send reads the stored credential again, after a sign-in.
         var credential_reload_pending = false;
         var auth_retry_used = false;
-        var google_sign_in_detail: ?[]const u8 = null;
+        var sign_in_detail: ?[]const u8 = null;
         // The gateway's reason for refusing this request's login is on
         // screen; its resends do not repeat it.
         var auth_reason_shown = false;
@@ -13382,7 +13388,7 @@ fn processQueuedPromptLoop(
                 },
                 .interrupted => return,
             };
-            google_sign_in_detail = null;
+            sign_in_detail = null;
             if (reset_stream_for_next_attempt) {
                 try stream_ctx.beginRecoveryAttempt();
                 reset_stream_for_next_attempt = false;
@@ -14604,7 +14610,7 @@ fn processQueuedPromptLoop(
                     arena,
                     &active_api_key,
                     &owned_refreshed_api_key,
-                    &google_sign_in_detail,
+                    &sign_in_detail,
                     step_ctx,
                 );
                 if (renewed) {
@@ -15103,7 +15109,16 @@ fn processQueuedPromptLoop(
                     // a sign-in resends now and then; for an fx login it shows
                     // the gateway's reason once, and for another provider
                     // none, as on main, since fx opens the sign-in.
-                    if (kind != .sign_in or (gatewayLogin(job.credential_source) and !auth_reason_shown)) {
+                    // An older fx changed the shared fx login, and fx could not
+                    // check the account: the wait says so, in place of the
+                    // gateway's refusal of the token this chat had.
+                    const older_fx_changed_login = kind == .sign_in and
+                        if (sign_in_detail) |detail| std.mem.eql(u8, detail, credentials.older_fx_changed_login_message) else false;
+                    if (older_fx_changed_login) {
+                        if (!auth_reason_shown) try deps.pushWarningNotice(credentials.older_fx_changed_login_message);
+                        http_failure_notice_shown = true;
+                        auth_reason_shown = true;
+                    } else if (kind != .sign_in or (gatewayLogin(job.credential_source) and !auth_reason_shown)) {
                         try pushWaitingHttpFailureReason(deps, arena, failure, job, request_capabilities);
                         http_failure_notice_shown = true;
                         if (kind == .sign_in) auth_reason_shown = true;
@@ -15116,13 +15131,13 @@ fn processQueuedPromptLoop(
                         request_recovery.sign_in_renewed = .{ .ctx = &stored_sign_in, .check = StoredSignInWatch.renewed };
                     }
                     defer request_recovery.sign_in_renewed = null;
-                    switch (try waitForUser(&request_recovery, deps, kind, failure, job)) {
+                    switch (try waitForUser(&request_recovery, deps, kind, failure, job, if (older_fx_changed_login) credentials.older_fx_changed_login_reason else null)) {
                         .resend => {
                             pending_root_model_wait_gen = wait_gen;
                             stream_result.deinit(arena);
                             stream_result_set = false;
                             http_failure_notice_shown = false;
-                            google_sign_in_detail = null;
+                            sign_in_detail = null;
                             // The resend uses the credential the sign-in stored.
                             if (kind == .sign_in) credential_reload_pending = true;
                             recovery_strategy = resend_strategy.select(.definitely_unsent, .none);
@@ -15147,7 +15162,7 @@ fn processQueuedPromptLoop(
                                 stream_result.deinit(arena);
                                 stream_result_set = false;
                                 http_failure_notice_shown = false;
-                                google_sign_in_detail = null;
+                                sign_in_detail = null;
                                 recovery_strategy = resend_strategy.select(.definitely_unsent, .none);
                                 reset_stream_for_next_attempt = true;
                                 continue;
@@ -15733,7 +15748,7 @@ fn processQueuedPromptLoop(
                 if (config.recovery_retry_budget_exhausted) |out| out.* = true;
             }
             if (!http_failure_notice_shown) {
-                const http_detail = if (google_sign_in_detail) |detail|
+                const http_detail = if (sign_in_detail) |detail|
                     detail
                 else
                     try httpFailureDetail(arena, failure, job, request_capabilities, request_recovery.canAskUser());
