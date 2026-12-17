@@ -44,7 +44,6 @@ const subagent_reports = @import("../subagent/reports.zig");
 const subagent_delivery_test_controls = @import("../subagent/delivery_test_controls.zig");
 const subagent_child_state = @import("../subagent/child_state.zig");
 const worker_runtime = @import("../agent/worker_runtime.zig");
-const permission_prompter = @import("../permissions/permission_prompter.zig");
 const permission_request = @import("../permissions/permission_request.zig");
 const io_mod = @import("../shared/io.zig");
 const cond_wait = @import("../shared/cond_wait.zig");
