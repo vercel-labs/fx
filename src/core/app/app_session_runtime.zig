@@ -7165,8 +7165,10 @@ pub fn Runtime(comptime App: type) type {
             const notice_at_ms = io_mod.milliTimestamp();
             if (notice != .fork) try writeResumeNotice(app, sink, display, notice);
             const replay = try replayResumedHistoryToSink(app, agent, sink, history, labels);
-            if (notice == .fork or (notice == .upgrade and replay.replayed_turns)) {
+            if (notice == .upgrade and replay.replayed_turns) {
                 sink.setCreatedAtMs(notice_at_ms);
+                try writeResumeNotice(app, sink, display, notice);
+            } else if (notice == .fork) {
                 try writeResumeNotice(app, sink, display, notice);
             }
             return replay.visit;
@@ -14508,8 +14510,7 @@ test "upgrade resume shows the update notice before and after replayed turns" {
         try std.testing.expect(entries[entries.len - 1] != .semantic_notice);
     }
     {
-        const before_ms = io_mod.milliTimestamp();
-        var projection = try resume_projection.ResumeProjection.initEmpty(alloc, &source_runtime, before_ms, 1);
+        var projection = try resume_projection.ResumeProjection.initEmpty(alloc, &source_runtime, io_mod.milliTimestamp(), 1);
         defer projection.deinit();
         var labels = Runtime(TestApp).HistoricalSessionLabels{ .workspace_root = app.workspace_root };
         defer labels.deinit(alloc);
@@ -14524,7 +14525,7 @@ test "upgrade resume shows the update notice before and after replayed turns" {
         try std.testing.expect(entries[0] == .user_turn);
         try std.testing.expect(entries[entries.len - 2] == .semantic_notice);
         try std.testing.expectEqualStrings("session forked", entries[entries.len - 2].semantic_notice.topic);
-        try std.testing.expect(entries[entries.len - 2].semantic_notice.created_at_ms >= before_ms);
+        try std.testing.expectEqual(historical_time_ms + 500, entries[entries.len - 2].semantic_notice.created_at_ms);
     }
 }
 
