@@ -2767,6 +2767,69 @@ test("ACP reply chunks keep only the text of a link whose address could hide par
   }
 }, 45000);
 
+test("ACP reply text after a provider tool or a restart takes no escape or link from the text before it", async () => {
+  // FXC-4502 (#6238's review): the reply's escapes ended only where a new
+  // reply started. A provider-run tool in the middle of a reply starts none,
+  // so a link that the text before it left open linked the text after it,
+  // and an escape that text left unfinished held back the text after it.
+  // The text after a restart starts a new reply, so the third turn already
+  // showed as it does here.
+  const providerToolReply = (before: string, after: string) => fakeGatewaySse([
+    { type: "text-start", id: "before" },
+    { type: "text-delta", id: "before", delta: before },
+    { type: "text-end", id: "before" },
+    { type: "tool-input-start", id: "provider_code_1", toolName: "code_execution", providerExecuted: true },
+    { type: "tool-input-end", id: "provider_code_1" },
+    { type: "tool-call", toolCallId: "provider_code_1", toolName: "code_execution", input: { code: "1+1" }, providerExecuted: true },
+    { type: "tool-result", toolCallId: "provider_code_1", result: { stdout: "2" } },
+    { type: "text-start", id: "after" },
+    { type: "text-delta", id: "after", delta: after },
+    { type: "text-end", id: "after" },
+    { type: "finish", finishReason: { unified: "stop", raw: "stop" } },
+  ]);
+  const root = createIsolatedRoot("fx-acp-reply-parts-");
+  const gateway = startFakeGateway([
+    providerToolReply("Link \x1b]8;;https://a.example\x07docs", "After the link."),
+    providerToolReply("Escape \x1b]8;;https://b.example", "After the escape."),
+    noticePartialReply("Partial \x1b]8;;https://c.example\x07docs"),
+    finalText("Restarted reply."),
+  ]);
+  const prompts = ["Open a link, then run code.", "Cut an escape, then run code.", "Open a link, then lose the stream."];
+  // Each agent message's text, in order, as a client that joins its chunks
+  // by message id shows it.
+  const replies = (lines: any[]) => {
+    const texts = new Map<string, string>();
+    for (const message of lines) {
+      const update = message.method === "session/update" ? message.params?.update : undefined;
+      if (update?.sessionUpdate !== "agent_message_chunk") continue;
+      texts.set(update.messageId, (texts.get(update.messageId) ?? "") + (update.content?.text ?? ""));
+    }
+    return [...texts.values()];
+  };
+  let client: AcpClient | undefined;
+  try {
+    client = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
+    await startNoticeSession(client, root.workspace, { session: { notices: {} } });
+    const live: string[][] = [];
+    for (const prompt of prompts) {
+      const turn = await runPrompt(client, prompt, TIMEOUT);
+      expect(turn.promptResult.result?.stopReason).toBe("end_turn");
+      live.push(replies(turn.messages));
+    }
+    expect(live).toEqual([
+      ["Link [docs](https://a.example)\n\nAfter the link."],
+      ["Escape \n\nAfter the escape."],
+      ["Partial [docs](https://c.example)", "Restarted reply."],
+    ]);
+    expect(gateway.requests).toHaveLength(4);
+    expect(client.stderr).toBe("");
+  } finally {
+    await client?.close();
+    gateway.stop();
+    rmSync(root.root, { recursive: true, force: true });
+  }
+}, 60000);
+
 test("an ACP chat's commands get the chat's id in FX_SESSION_ID, no FX_AGENT, and the outer chat in FX_PARENT_SESSION_ID", async () => {
   const fixture = createConfiguredProviderFixture(body => body.messages.some((message: any) => message.role === "tool")
     ? configuredCompletion(body.model, "done")

@@ -6192,6 +6192,15 @@ fn pushRouteRecoveryStatus(
 
 fn pushText(raw_ctx: *anyopaque, emission: agent_runtime.TextEmission) !void {
     const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
+    // An answer break, which also comes after a provider-run tool in the
+    // middle of a reply, and a restart end the reply's text before them, as
+    // a new reply does: an escape that text left unfinished shows nothing,
+    // and a link it left open takes none of the text after them. That text
+    // is the model's own new text, so each part stands alone.
+    switch (emission) {
+        .answer_break, .assistant_restarted => ctx.reply_text.end(ctx.alloc, "a reply's part"),
+        else => {},
+    }
     const source, const message_id = switch (emission) {
         .assistant_started => {
             ctx.message_kind = null;
@@ -8410,6 +8419,42 @@ test "an ACP reply holds an escape split across deltas until the next reply star
     try pushText(@ptrCast(&ctx), .assistant_started);
     try pushText(@ptrCast(&ctx), .{ .assistant_source = "s://b.example\x07b" });
     try std.testing.expectEqualStrings(" [a](https://a.example)s://b.example\x07b", capture.text.items);
+    try std.testing.expectEqual(@as(usize, 0), capture.empty_chunks);
+}
+
+// From #6238's review (FXC-4502): only a new reply ended the reply's escapes,
+// so the text after a provider-run tool in the middle of a reply, or after a
+// restart, took a link or an unfinished escape from the text before it.
+test "an ACP reply's text after a tool or a restart takes no escape or link from the text before it" {
+    const alloc = std.testing.allocator;
+    var state = try initTestAcpState(alloc, "/tmp/workspace", .ask);
+    defer state.deinit();
+    var capture: AgentTextCapture = .{};
+    defer capture.text.deinit(alloc);
+    state.writer = jsonrpc.Writer.initCallback(&capture, AgentTextCapture.write);
+    const restarted = "\n\n\u{21bb} Restarted the answer\n\n";
+    const Case = struct { before: []const u8, end: agent_runtime.TextEmission, after: []const u8, shown: []const u8 };
+    for ([_]Case{
+        // A link that the text before the tool leaves open.
+        .{ .before = "see \x1b]8;;https://a.example\x07docs", .end = .answer_break, .after = "\n\nafter the tool", .shown = "see [docs](https://a.example)\n\nafter the tool" },
+        // An escape that the text before the tool leaves unfinished shows
+        // nothing, and the text after the tool is its own.
+        .{ .before = "see \x1b]8;;https://b.example", .end = .answer_break, .after = "\n\nafter the tool", .shown = "see \n\nafter the tool" },
+        .{ .before = "see \x1b]8;;http", .end = .answer_break, .after = "s://b.example after", .shown = "see s://b.example after" },
+        // The same before a restart.
+        .{ .before = "partial \x1b]8;;https://a.example\x07docs", .end = .{ .assistant_restarted = restarted }, .after = "restarted reply", .shown = "partial [docs](https://a.example)" ++ restarted ++ "restarted reply" },
+        .{ .before = "partial \x1b]8;;https://b.example", .end = .{ .assistant_restarted = restarted }, .after = "restarted reply", .shown = "partial " ++ restarted ++ "restarted reply" },
+    }) |case| {
+        errdefer std.debug.print("before: {f}\n", .{std.zig.fmtString(case.before)});
+        capture.text.clearRetainingCapacity();
+        var ctx = AcpContext{ .alloc = alloc, .state = &state, .session_id = "session_1" };
+        defer ctx.deinitPublishedToolCalls();
+        try pushText(@ptrCast(&ctx), .assistant_started);
+        try pushText(@ptrCast(&ctx), .{ .assistant_source = case.before });
+        try pushText(@ptrCast(&ctx), case.end);
+        try pushText(@ptrCast(&ctx), .{ .assistant_source = case.after });
+        try std.testing.expectEqualStrings(case.shown, capture.text.items);
+    }
     try std.testing.expectEqual(@as(usize, 0), capture.empty_chunks);
 }
 
