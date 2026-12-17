@@ -257,6 +257,34 @@ class PlantedPullRequestTests(unittest.TestCase):
             self.problems(),
         )
 
+    def test_planted_same_name_move_with_a_renamed_copy_left_behind_fails(self) -> None:
+        # git pairs the deleted file with its copy, so the deletion shows as
+        # a rename; the new file with its name in src/host/ is still a move.
+        self.repo.git("switch", "-q", "main")
+        self.repo.write("src/host/host.zig")
+        self.base = self.repo.commit()
+        self.repo.git("switch", "-q", "pr")
+        self.repo.git("merge", "-q", "--no-edit", "main")
+        self.repo.move("src/one_file.zig", "src/kept/sub/one_file.zig")
+        self.repo.write("src/host/one_file.zig", "const b = 3;\n")
+        self.assertEqual(
+            [
+                "src/one_file.zig -> src/host/one_file.zig: moves a file into or out of src/host/, src/libfx/, src/frontend/, src/bindings/ (deleted, and added with the same name)",
+                "src/one_file.zig -> src/host/one_file.zig: moves a file on the move map, scripts/architecture_move_map.txt (deleted, and added with the same name)",
+                "src/one_file.zig -> src/kept/sub/one_file.zig: moves a file on the move map, scripts/architecture_move_map.txt",
+            ],
+            self.problems(),
+        )
+
+    def test_same_name_files_off_the_guarded_areas_make_no_pairs(self) -> None:
+        # Pairs are made only where a rule can refuse them, so many files
+        # with one name in a normal change cost no square of pairs.
+        found = [lane.Change("D", f"src/kept/d{n}/index.zig", f"src/kept/d{n}/index.zig") for n in range(3)]
+        found += [lane.Change("A", f"src/kept/a{n}/index.zig", f"src/kept/a{n}/index.zig") for n in range(3)]
+        found += [lane.Change("A", "src/host/index.zig", "src/host/index.zig")]
+        expected = [(f"src/kept/d{n}/index.zig", "src/host/index.zig") for n in range(3)]
+        self.assertEqual(expected, lane.same_name_moves(found, ["src/old/"]))
+
     def test_a_same_name_move_with_edits_off_the_map_passes(self) -> None:
         self.repo.delete("src/kept/c.zig")
         self.repo.write("src/kept/sub/c.zig", "const c = 4;\n")
