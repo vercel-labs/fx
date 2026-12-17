@@ -227,9 +227,9 @@ if [ "${1:-}" = "--ci" ]; then
     pr) configs="$LPT-design-b-legacy $LPT-design-b-legacy-account $LPT-design-b-limit $LPT-current-stuck $LPT-current-lost
 $LPT-current-move $LPT-current-lines $LPT_STORE_MUTANTS" ;;
     main-1) configs="$LPT-design-b-legacy $LPT-current-stuck $LPT-current-lost $LPT-current-move
-$LPT-current-lines $LPT-current-hold $LPT-simulate-ideal $LPT-simulate-nonideal" ;;
+$LPT-current-lines $LPT-current-hold $LPT-simulate-ideal $LPT-simulate-nonideal $LPT-design-a-limit" ;;
     main-2) configs="$LPT-design-a-legacy $LPT-design-b-limit" ;;
-    main-3) configs="$LPT-design-a $LPT-design-a-limit $LPT-design-b-chat $LPT_COMPARED $LPT_REFUSAL $LPT_ACCOUNT $LPT_MUTANTS" ;;
+    main-3) configs="$LPT-design-a $LPT-design-b-chat $LPT_COMPARED $LPT_REFUSAL $LPT_ACCOUNT $LPT_MUTANTS" ;;
     *)
         echo "usage: ./check.sh --ci pr|main-1|main-2|main-3" >&2
         exit 2
