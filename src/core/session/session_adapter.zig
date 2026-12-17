@@ -4307,8 +4307,9 @@ pub const Session = struct {
         _ = self.unsaved_revision.fetchAdd(1, .release);
     }
 
-    /// Forgets the prompts whose records a write withdrew.
+    /// Forgets the prompts whose records a write withdrew or delivered.
     fn dropUnsavedInputs(self: *Session, ids: []const u64) void {
+        if (ids.len == 0) return;
         self.unsaved_mutex.lockUncancelable(io_mod.getIo());
         defer self.unsaved_mutex.unlock(io_mod.getIo());
         var index: usize = 0;
@@ -4803,6 +4804,8 @@ pub const Session = struct {
         const displays = try a.alloc(?[]u8, events.len);
         for (events, displays) |event, *display| display.* = try encodeToolDisplayOutput(a, event);
         var batch: std.ArrayList(sm.Event) = .empty;
+        // The prompts this write marks delivered (`unsavedPrompts`).
+        var delivered: std.ArrayList(u64) = .empty;
         const opens = !self.turn_open;
         var marked = false;
         if (opens) {
@@ -4834,10 +4837,14 @@ pub const Session = struct {
             }
             try batch.append(a, .{ .item = try self.item(a, std.meta.activeTag(event), bytes) });
             if (comptime durable_sessions_enabled) {
-                switch (event) {
-                    .user => |u| if (u.input_id) |input_id| try batch.append(a, .{ .input_delivered = .{ .id = input_id } }),
-                    .steering => |s| if (s.input_id) |input_id| try batch.append(a, .{ .input_delivered = .{ .id = input_id } }),
-                    else => {},
+                const delivered_id: ?u64 = switch (event) {
+                    .user => |u| u.input_id,
+                    .steering => |s| s.input_id,
+                    else => null,
+                };
+                if (delivered_id) |input_id| {
+                    try batch.append(a, .{ .input_delivered = .{ .id = input_id } });
+                    try delivered.append(a, input_id);
                 }
             }
             if (review) |data| try batch.append(a, .{ .item = try self.itemAs(a, file_review_type, data) });
@@ -4862,6 +4869,10 @@ pub const Session = struct {
         }
         try batch.appendSlice(a, tail);
         if (batch.items.len == 0) return;
+        // A turn carries these prompts now, so a crash no longer loses them
+        // unsent, and a later launch must not give them back, though this
+        // write fail, as a first publish to a read-only folder does.
+        defer self.dropUnsavedInputs(delivered.items);
         _ = try self.writeHeld(admitted, batch.items);
         if (!self.turn_open) {
             self.startedTurn(opener, marked);
@@ -28747,6 +28758,34 @@ test "FXC-2841: a new session's accepted prompts are the unsaved ones until turn
     try testing.expectEqual(third, pending.ids[0]);
     try testing.expectEqualStrings("third held prompt", pending.texts[0]);
     try testing.expectEqualStrings("accepted once on disk", pending.texts[1]);
+}
+
+test "FXC-2841: a prompt a turn sent leaves the unsaved ones though its first save fails" {
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    var model = "m".*;
+    const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
+    defer s.close();
+    const sent = try s.recordInputAccepted("sent prompt");
+    _ = try s.recordInputAccepted("waiting prompt");
+
+    // A read-only store refuses the publish of turn 1 (D2).
+    const io = io_mod.getIo();
+    try std.Io.Dir.cwd().createDirPath(io, t.store.manager.root_path);
+    var root = try std.Io.Dir.openDirAbsolute(io, t.store.manager.root_path, .{ .iterate = true });
+    defer root.close(io);
+    try root.setPermissions(io, .fromMode(0o500));
+    defer root.setPermissions(io, .fromMode(0o700)) catch {};
+    if (writesWhateverTheMode(root)) return error.SkipZigTest;
+    const committed = s.commitTurn(.{ .assistant = .{
+        .user = .{ .text = @constCast("sent prompt"), .input_id = sent },
+        .assistant = @constCast("ok"),
+    } }, types.ConversationLanguage.default());
+    try testing.expect(std.meta.isError(committed));
+    try testing.expect(!s.saved());
+    // The model had the sent prompt, so no launch gives it back; the other still waits.
+    try expectUnsavedPrompts(s, &.{"waiting prompt"});
 }
 
 var test_read_to_count: if (builtin.is_test) std.atomic.Value(usize) else void = if (builtin.is_test) .init(0) else {};
