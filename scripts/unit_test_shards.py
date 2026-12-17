@@ -15,9 +15,7 @@ leaves out a file with named tests, which a filtered local run would skip,
 names a file that is gone, which breaks every test build, or a file without
 named tests, or imports anything outside its list, since the module boundary
 checks skip this file. Files whose tests run
-in another build are listed in OUTSIDE_FX_TESTS, and so are the files in the
-folder of a named module (scripts/named_modules.py), whose own test build runs
-them. `check` also fails on a byte
+in another build are listed in OUTSIDE_FX_TESTS. `check` also fails on a byte
 in src/ that Python's str.splitlines() takes as a line break and Zig does
 not, such as U+2028.
 
