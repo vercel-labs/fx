@@ -981,6 +981,18 @@ class CheckFileReadTests(RepoTestCase):
         expected = ["ci/arch-v2/FXC-7.json: is a symlink; a check file must be a regular file"]
         self.assertEqual(([], expected), run.check_file_report(self.repo.root, self.base))
 
+    def test_a_symlink_swapped_in_after_the_symlink_check_is_not_followed(self) -> None:
+        # The symlink check sees a regular file; a symlink to a good check
+        # file takes its place before the open, which must not follow it.
+        self.repo.write("ci/arch-v2/good.json", check_file("enforced", PASSING))
+        (self.repo.root / self.path).symlink_to("good.json")
+        with mock.patch.object(pathlib.Path, "is_symlink", return_value=False):
+            lines, failures = run.check_file_report(self.repo.root, self.base)
+        self.assertEqual([], lines)
+        self.assertEqual(1, len(failures), failures)
+        self.assertTrue(failures[0].startswith("ci/arch-v2/FXC-7.json: cannot be read: "), failures)
+        self.assertNotIn("\n", failures[0])
+
     def test_planted_folder_named_like_a_check_file_fails_with_one_line(self) -> None:
         (self.repo.root / self.path).mkdir()
         expected = ["ci/arch-v2/FXC-7.json: is not a regular file"]
