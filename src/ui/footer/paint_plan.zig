@@ -662,6 +662,12 @@ fn signInOnScreen(input: FooterPlannerInput) input_presentation.SignInOnScreen {
     return if (shown) .shown else .hidden;
 }
 
+/// The marker shows only while the list it filters is the footer's menu: an
+/// approval, a question, a wait card, or a compact panel draws in its place.
+fn composerRole(ctx: render_input.RenderContext, prompt_covers_menu: bool) input_presentation.ComposerRole {
+    return if (ctx.composer_filters_menu and !prompt_covers_menu) .filter else .message;
+}
+
 pub fn composeFooterFrame(
     alloc: Allocator,
     shell: *TranscriptRuntime,
@@ -720,7 +726,7 @@ pub fn composeFooterFrame(
             .image_tokens = ctx.input.entities.image_tokens.items,
             .skill_tokens = ctx.input.entities.skill_tokens.items,
             .selection = standalone_selection,
-        }, ctx.inline_completion_suffix);
+        }, ctx.inline_completion_suffix, composerRole(ctx, approval_active or question_active or wait_card_active or compact_command_active));
         cursor_row = cursor.row;
         cursor_col = cursor.col;
     }
@@ -1183,6 +1189,7 @@ fn composeAndPushVisibleInputRows(
     window: visual_layout.VisibleWindow,
     source: visual_layout.Source,
     inline_completion_suffix: []const u8,
+    role: input_presentation.ComposerRole,
 ) !InputCursorPlacement {
     const visible_count_u16: u16 = @intCast(@min(window.row_count, std.math.maxInt(u16)));
     var placement = InputCursorPlacement{ .row = base_row, .col = visual_layout.terminalColumn(summary.cursor, source.terminal_cols) };
@@ -1191,7 +1198,7 @@ fn composeAndPushVisibleInputRows(
         placement.row = base_row - (visible_count_u16 - 1 - cursor_index);
     }
 
-    var rows = try input_presentation.composeVisibleInputRows(alloc, source, window);
+    var rows = try input_presentation.composeVisibleInputRows(alloc, source, window, role);
     defer rows.deinit(alloc);
     if (inline_completion_suffix.len > 0 and
         summary.cursor.row_index >= window.first_row and
@@ -1764,6 +1771,120 @@ test "footer paints an inline completion suffix without moving the composer curs
         frame.cursor.col,
         .{ .indexed = 245 },
     );
+}
+
+/// The filter marker takes the first cell alone, as the bar does, so the
+/// query and the cursor start where they do after the bar on any terminal.
+fn expectFrameMarkerOneCell(frame: *const footer_viewport.ComposedFooterFrame, row_number: u16, width: u16) !void {
+    for (frame.rows.items) |row| {
+        if (row.row != row_number) continue;
+        var grid = try vt_emulator.Grid.init(std.testing.allocator, width, 1);
+        defer grid.deinit();
+        try grid.feed(row.text.items);
+        const marker = grid.cellAt(1, 1) orelse return error.TestUnexpectedResult;
+        const gap = grid.cellAt(1, 2) orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqual(@as(u21, '≣'), marker.codepoint);
+        try std.testing.expectEqual(@as(u8, 1), marker.width);
+        try std.testing.expectEqual(@as(u21, ' '), gap.codepoint);
+        return;
+    }
+    return error.TestUnexpectedResult;
+}
+
+fn composeFilterComposerTestFrame(
+    alloc: Allocator,
+    query: []const u8,
+    composer_filters_menu: bool,
+) !struct { frame: footer_viewport.ComposedFooterFrame, input_row: u16, cursor_col: u16 } {
+    var input = InputRuntime{};
+    defer input.deinit(alloc);
+    try input.textReplacementState().replace(alloc, query);
+
+    var shell = TranscriptRuntime{
+        .layout = .{
+            .rows = 18,
+            .cols = 40,
+            .content_bottom = 12,
+            .divider_top_row = 13,
+            .input_row = 14,
+            .divider_bottom_row = 15,
+            .hint_row = 16,
+        },
+        .owned_top_row = 1,
+        .viewport_top_row = 1,
+        .cursor_row = 8,
+        .cursor_col = 1,
+    };
+    defer shell.deinit(alloc);
+
+    var ctx = testContext(&input);
+    ctx.composer_filters_menu = composer_filters_menu;
+    const geometry = input_presentation.measureRawInputGeometry(ctx, shell.layout.cols, shell.layout.content_bottom, true, false, false, false);
+    const planner_input: FooterPlannerInput = .{
+        .active_label = null,
+        .ctx = ctx,
+        .place_mid_line_active = false,
+        .input_extra = geometry.input_extra,
+        .input_visible = true,
+        .composer_top_chrome_rows = composerTopChromeRows(),
+        .picker_rows = 0,
+        .banner_active = false,
+        .input_summary = geometry.summary,
+        .input_window = geometry.window,
+        .total_lines = geometry.total_lines,
+    };
+    const frame_plan = planFooterPaint(&shell, planner_input);
+    const frame = try composeFooterFrame(alloc, &shell, planner_input, frame_plan.paint);
+    return .{
+        .frame = frame,
+        .input_row = frame_plan.paint.footer.input_base,
+        .cursor_col = visual_layout.terminalColumn(geometry.summary.cursor, shell.layout.cols),
+    };
+}
+
+test "a composer that filters an open list shows the filter marker and its placeholder" {
+    const alloc = std.testing.allocator;
+    defer ui_render.initTheme(false, null);
+    const cols: u16 = 40;
+
+    for ([_]bool{ true, false }) |light| {
+        ui_render.initTheme(light, null);
+        var empty = try composeFilterComposerTestFrame(alloc, "", true);
+        defer empty.frame.deinit(alloc);
+        try expectFrameRowTextTrimmed(&empty.frame, empty.input_row, cols, "≣ search options");
+        try expectFrameMarkerOneCell(&empty.frame, empty.input_row, cols);
+        try expectFrameCellForeground(&empty.frame, empty.input_row, cols, 1, .{ .indexed = if (light) 235 else 255 });
+        try expectFrameCellForeground(&empty.frame, empty.input_row, cols, 3, .{ .indexed = if (light) 250 else 240 });
+        try std.testing.expectEqual(@as(u16, 3), empty.frame.cursor.col);
+    }
+
+    // A query, matching or not, follows the marker, and the placeholder goes.
+    for ([_][]const u8{ "mo", "no-such-option" }) |query| {
+        var typed = try composeFilterComposerTestFrame(alloc, query, true);
+        defer typed.frame.deinit(alloc);
+        var want_buf: [64]u8 = undefined;
+        const want = try std.mem.print(&want_buf, "≣ {s}", .{query});
+        try expectFrameRowTextTrimmed(&typed.frame, typed.input_row, cols, want);
+        try std.testing.expectEqual(@as(u16, @intCast(3 + query.len)), typed.frame.cursor.col);
+        try std.testing.expectEqual(typed.cursor_col, typed.frame.cursor.col);
+    }
+}
+
+test "a composer that writes a message keeps its bar and shows no filter placeholder" {
+    const alloc = std.testing.allocator;
+    ui_render.initTheme(false, null);
+    defer ui_render.initTheme(false, null);
+    const cols: u16 = 40;
+
+    var empty = try composeFilterComposerTestFrame(alloc, "", false);
+    defer empty.frame.deinit(alloc);
+    try expectFrameRowTextTrimmed(&empty.frame, empty.input_row, cols, "┃");
+    try std.testing.expectEqual(@as(u16, 3), empty.frame.cursor.col);
+
+    var typed = try composeFilterComposerTestFrame(alloc, "mo", false);
+    defer typed.frame.deinit(alloc);
+    try expectFrameRowTextTrimmed(&typed.frame, typed.input_row, cols, "┃ mo");
+    try std.testing.expectEqual(@as(u16, 5), typed.frame.cursor.col);
 }
 
 test "steering banner keeps two clean lines and a composer gap in both delivery modes" {

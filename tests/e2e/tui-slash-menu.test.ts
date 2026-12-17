@@ -8029,7 +8029,7 @@ describe.skipIf(SKIP)("tui: custom shortcuts", () => {
       // Help opens with an empty query, so the draft is not its search.
       await session.sendHexBytes(["06"]);
       await session.waitForPane(
-        (pane) => pane.includes("Commands ") && liveComposer(pane).trim().length === 1,
+        (pane) => pane.includes("Commands ") && liveComposer(pane).trim() === "≣ search options",
         TIMEOUT,
       );
       await session.sendLiteral("mo");
