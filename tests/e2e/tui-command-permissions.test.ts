@@ -916,9 +916,13 @@ describe("effect-aware command permissions", () => {
       await activeSession.waitForReplyAndTurnEnd("history feedback live complete", TIMEOUT);
 
       const scrollback = await activeSession.captureFullScrollback();
-      const commands = "● Ran commands ✓\n├ Ran touch, printf\n└ Ran touch, printf";
-      expect(scrollback).toContain(commands);
-      expect(scrollback.indexOf(feedback)).toBeGreaterThan(scrollback.indexOf(commands) + commands.length);
+      const expectBatchBeforeFeedback = (text: string) => {
+        const lines = text.split("\n");
+        const batch = "● Ran touch, printf · 2 calls ✓";
+        expect(lines.filter((line) => /^[●├└] Ran /.test(line))).toEqual([batch]);
+        expect(lines.findIndex((line) => line.includes(feedback))).toBeGreaterThan(lines.indexOf(batch));
+      };
+      expectBatchBeforeFeedback(scrollback);
       const rawAnsiScrollback = await activeSession.captureFullScrollbackEscapes();
       expect(rawAnsiScrollback).toContain(feedback);
       expect(existsSync(join(root.workspace, "history-feedback-first.txt"))).toBe(true);
@@ -973,9 +977,7 @@ describe("effect-aware command permissions", () => {
       await activeSession.sendKeys("Enter");
       await activeSession.waitForReplyAndTurnEnd("history feedback cli resume complete", TIMEOUT);
       const pickerScrollback = await activeSession.captureFullScrollback();
-      const pickerCommandsRow = pickerScrollback.indexOf("● Ran touch, printf");
-      expect(pickerCommandsRow).toBeGreaterThanOrEqual(0);
-      expect(pickerScrollback.indexOf(feedback)).toBeGreaterThan(pickerCommandsRow);
+      expectBatchBeforeFeedback(pickerScrollback);
       await activeSession.sendText("Continue through interactive resume.");
       await activeSession.waitForText("history feedback picker resume complete", TIMEOUT);
       expect(pickerGateway.requests).toHaveLength(1);
