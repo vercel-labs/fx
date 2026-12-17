@@ -102,6 +102,16 @@ function createRoot() {
   return { root, home: realpathSync(home), workspace: realpathSync(workspace) };
 }
 
+/// A PATH whose `osascript` fails, so `/trace` on macOS saves its report and
+/// names the file, as on Linux, instead of copying it to the clipboard.
+function pathWithFailingOsascript(root: string): string {
+  const bin = join(root, "clipboard-bin");
+  mkdirSync(bin);
+  writeFileSync(join(bin, "osascript"), "#!/bin/sh\nexit 1\n");
+  chmodSync(join(bin, "osascript"), 0o755);
+  return `${bin}:${process.env.PATH}`;
+}
+
 function createShortRoot() {
   const root = realpathSync(mkdtempSync("/tmp/fx-ask-terminal-"));
   roots.push(root);
@@ -1328,14 +1338,14 @@ describe("fx ask presentation", () => {
       .filter((message) => message.role === "system")
       .map((message) => typeof message.content === "string" ? message.content : "")
       .join("\n");
-    expect(firstPrompt).toContain(
-      "Before the first tool call, state the goal and next step in one short update.",
-    );
-    expect(firstPrompt).toContain("After failure, diagnose and explain what failed");
-    expect(firstPrompt).toContain(
-      "explain what failed and what's next before another call. Retry only with new evidence.",
-    );
-    expect(firstPrompt).toContain("Update again only for major phases, plan changes or failures.");
+    expect(firstPrompt).toContain("verify its outcome before repeating it");
+    expect(firstPrompt).toContain("Continue work that does not need a user decision");
+    expect(firstPrompt).toContain("Before the first tool call, always send one short update");
+    expect(firstPrompt).toContain("tell the user what changed and what comes next");
+    expect(firstPrompt).not.toContain("Retry only with new evidence");
+    expect(firstPrompt).not.toContain("Do not write there");
+    expect(firstPrompt).not.toContain("Use named skills and clearly matching skills");
+    expect(firstPrompt).not.toContain("never for the repository you are working in");
 
     const output = JSON.parse(result.stdout) as {
       output: string;
@@ -1601,9 +1611,13 @@ describe("fx ask presentation", () => {
       expect(scrollback).not.toContain("Run /help for commands");
       expect(scrollback).not.toContain("Inspect fixture.txt and render the response.");
       // Each group's only call is its header, and the failed read is marked.
-      expect(pane).toContain("● Reading fixture.txt");
-      expect(pane).toContain("Between groups.");
-      expect(pane).toContain("● Failed: Reading missing.txt: Path not found: missing.txt");
+      // These rows came before the resize, and the reply after it starts on
+      // the window's bottom row, so they can be above the screen now: each
+      // shows once in the scrollback (FXC-3849).
+      const once = (text: string) => scrollback.split(text).length - 1;
+      expect(once("● Reading fixture.txt")).toBe(1);
+      expect(once("Between groups.")).toBe(1);
+      expect(once("● Failed: Reading missing.txt: Path not found: missing.txt")).toBe(1);
       expect(pane).toContain("Ask presentation");
       expect(pane).toContain("bold and docs");
       expect(pane).toContain("first item");
@@ -2971,6 +2985,146 @@ describe("fx ask presentation", () => {
     TIMEOUT,
   );
 
+  // A window resize while fx ask writes: the terminal moves the rows it
+  // already has, so fx ask must not paint them again at the old row numbers.
+  // It keeps every finished row as the terminal moved it and goes on below
+  // the last one at the new size, and never clears the screen (FXC-3849).
+  const resizeRow = (part: string, n: number) => `${part}${n}_ROW ${"word ".repeat(10).trimEnd()}`;
+  const resizeRows = (part: string, count: number) =>
+    Array.from({ length: count }, (_, n) => resizeRow(part, n)).join("\n\n") + "\n\n";
+  const shellRows = 30;
+  /// Starts fx ask after `shellRows` rows of the shell's own, in a
+  /// `width`x`height` window, with the given replies.
+  async function startResizeAsk(width: number, height: number, replies: Parameters<typeof startFakeGateway>[0]) {
+    const root = createRoot();
+    writeFileSync(join(root.workspace, "resize-fixture.txt"), "ok\n");
+    const gateway = startFakeGateway(replies);
+    gateways.push(gateway);
+    const stderrPath = join(root.root, "stderr.log");
+    writeFileSync(stderrPath, "");
+    const fxCmd = [FX_BIN, "ask", "--auto", "--no-save", "Write rows."].map(shellQuote).join(" ");
+    const shell = Array.from({ length: shellRows }, (_, n) => `SHELL${n}_ROW`).join("\\n");
+    const script = `printf '${shell}\\n'; ${fxCmd}; code=$?; printf '\\n__FX_EXIT_%s__\\n' "$code"; exit "$code"`;
+    const session = await TmuxSession.create({
+      isolated: true,
+      cmd: `/bin/sh -c ${shellQuote(script)}`,
+      cwd: root.workspace,
+      env: { ...gatewayEnv(root.home, gateway), NO_COLOR: undefined },
+      width,
+      height,
+      minimumHistoryLines: 500,
+      remainOnExit: true,
+      stderrPath,
+    });
+    sessions.push(session);
+    return { session, stderrPath };
+  }
+  /// Each of `tags` shows exactly once in `scrollback`, in this order.
+  function expectEachOnceInOrder(scrollback: string, tags: string[]) {
+    const counts = tags.filter((tag) => scrollback.split(tag).length - 1 !== 1).map((tag) => `${tag} x${scrollback.split(tag).length - 1}`);
+    expect(counts).toEqual([]);
+    const at = tags.map((tag) => scrollback.indexOf(tag));
+    expect(at).toEqual([...at].sort((a, b) => a - b));
+  }
+  const shellTags = Array.from({ length: shellRows }, (_, n) => `SHELL${n}_ROW`);
+  const rowTags = (part: string, count: number) => Array.from({ length: count }, (_, n) => `${part}${n}_ROW `);
+
+  test.skipIf(!tmuxAvailable())(
+    "a narrower window while a line is open keeps every row once and draws the open line once at the new width",
+    async () => {
+      const held = heldFakeGatewayFinalText();
+      const { session, stderrPath } = await startResizeAsk(100, 20, [() => held.response]);
+      held.send(`${resizeRows("A", 25)}OPEN_LINE_START ${"word ".repeat(8)}`);
+      await session.waitForText("OPEN_LINE_START", TIMEOUT);
+      await session.resizeWindow(60, 16);
+      held.release(`${"more ".repeat(8)}OPEN_LINE_END\n\n${resizeRows("B", 25)}`);
+      await session.waitForText("__FX_EXIT_0__", TIMEOUT);
+      const scrollback = await session.captureFullScrollback();
+      expectEachOnceInOrder(scrollback, [
+        ...shellTags,
+        ...rowTags("A", 25),
+        "OPEN_LINE_START",
+        "OPEN_LINE_END",
+        ...rowTags("B", 25),
+        "__FX_EXIT_0__",
+      ]);
+      expect(scrollback.split(FAKE_GATEWAY_MODEL)).toHaveLength(2);
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+    },
+    TIMEOUT * 2,
+  );
+
+  test.skipIf(!tmuxAvailable())(
+    "a wider and taller window keeps every row once",
+    async () => {
+      const held = heldFakeGatewayFinalText();
+      const { session, stderrPath } = await startResizeAsk(60, 16, [() => held.response]);
+      held.send(resizeRows("A", 25));
+      await session.waitForText("A24_ROW", TIMEOUT);
+      await session.resizeWindow(100, 24);
+      held.release(resizeRows("B", 25));
+      await session.waitForText("__FX_EXIT_0__", TIMEOUT);
+      const scrollback = await session.captureFullScrollback();
+      expectEachOnceInOrder(scrollback, [...shellTags, ...rowTags("A", 25), ...rowTags("B", 25), "__FX_EXIT_0__"]);
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+    },
+    TIMEOUT * 2,
+  );
+
+  test.skipIf(!tmuxAvailable())(
+    "a shorter window after a call, while the next reply waits, keeps every row once and leaves no Working row",
+    async () => {
+      let releaseFinal: (() => void) | undefined;
+      const finalGate = new Promise<void>((resolve) => {
+        releaseFinal = resolve;
+      });
+      const { session, stderrPath } = await startResizeAsk(100, 24, [
+        fakeGatewaySerializedToolCall("read_resize", "read_file", JSON.stringify({ path: "resize-fixture.txt" }), resizeRows("A", 25)),
+        async () => {
+          await finalGate;
+          return fakeGatewayFinalText(resizeRows("B", 25));
+        },
+      ]);
+      try {
+        await session.waitForText("● Reading resize-fixture.txt", TIMEOUT);
+        await session.resizeWindow(100, 12);
+        releaseFinal!();
+        await session.waitForText("__FX_EXIT_0__", TIMEOUT);
+      } finally {
+        releaseFinal!();
+      }
+      const scrollback = await session.captureFullScrollback();
+      expectEachOnceInOrder(scrollback, [
+        ...shellTags,
+        ...rowTags("A", 25),
+        "● Reading resize-fixture.txt",
+        ...rowTags("B", 25),
+        "__FX_EXIT_0__",
+      ]);
+      expect(scrollback).not.toContain("Working");
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+    },
+    TIMEOUT * 2,
+  );
+
+  test.skipIf(!tmuxAvailable())(
+    "a shorter window while the Working row shows keeps every row once and leaves no Working row",
+    async () => {
+      const held = heldFakeGatewayFinalText();
+      const { session, stderrPath } = await startResizeAsk(100, 24, [() => held.response]);
+      await session.waitForText("Working", TIMEOUT);
+      await session.resizeWindow(100, 12);
+      held.release(resizeRows("B", 25));
+      await session.waitForText("__FX_EXIT_0__", TIMEOUT);
+      const scrollback = await session.captureFullScrollback();
+      expectEachOnceInOrder(scrollback, [...shellTags, ...rowTags("B", 25), "__FX_EXIT_0__"]);
+      expect(scrollback.split(FAKE_GATEWAY_MODEL)).toHaveLength(2);
+      expect(scrollback).not.toContain("Working");
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+    },
+    TIMEOUT * 2,
+  );
+
   // From #4644's deep review: a reply with a letter that carries more marks
   // than the terminal engine keeps for one cell ended a TTY `fx ask` with
   // "combining pool capacity exceeded", and the TUI after it on a resize. The
@@ -3995,10 +4149,6 @@ describe("fx ask shell startup files", () => {
       const root = createRoot();
       const secret = `FX_SENTINEL_${crypto.randomUUID()}`;
       writeStartupFiles(root.home, `export FX_E2E_SECRET=${secret}\n`);
-      const clipboardBin = join(root.root, "clipboard-bin");
-      mkdirSync(clipboardBin);
-      writeFileSync(join(clipboardBin, "osascript"), "#!/bin/sh\nexit 1\n");
-      chmodSync(join(clipboardBin, "osascript"), 0o755);
       const tracePath = join(root.root, "fx-trace.log");
       const gateway = startFakeGateway([
         userShellRun("secret", "test -n \"$FX_E2E_SECRET\" && printf FX_SECRET_VISIBLE"),
@@ -4017,7 +4167,7 @@ describe("fx ask shell startup files", () => {
           FX_AUTO_UPGRADE: "0",
           FX_TRACE_LOG: tracePath,
           FX_TRACE_SCOPES: "core,tool,agent,session",
-          PATH: `${clipboardBin}:${process.env.PATH}`,
+          PATH: pathWithFailingOsascript(root.root),
           TMPDIR: root.root,
         },
       });
@@ -4319,7 +4469,7 @@ describe("fx ask web_fetch URLs", () => {
         width: 110,
         height: 34,
         stderrPath: join(root.root, "stderr.log"),
-        env: { ...gatewayEnv(root.home, gateway), FX_SOUND: "0", FX_AUTO_UPGRADE: "0", TMPDIR: root.root },
+        env: { ...gatewayEnv(root.home, gateway), FX_SOUND: "0", FX_AUTO_UPGRADE: "0", TMPDIR: root.root, PATH: pathWithFailingOsascript(root.root) },
       });
       try {
         await session.waitForComposer(TIMEOUT);
@@ -4592,6 +4742,48 @@ describe.skipIf(!tmuxAvailable())("fx ask on a terminal that stops reading", () 
       // terminal, so tmux has every row once it shows.
       await ask.session.waitForText("__FX_EXIT_0__", TIMEOUT);
       expect(rowsShown(await ask.session.captureFullScrollback())).toEqual(Array.from({ length: ROWS }, (_, i) => i + 1));
+    } finally {
+      if (stopped) process.kill(ask.serverPid, "SIGCONT");
+    }
+  }, TIMEOUT * 4);
+
+  // A resize after a stopped terminal read again the frame it had cut: fx
+  // ask sends what it owes first, and the next frame splits at the last
+  // finished row at the new size (FXC-3849). A terminal that resizes before
+  // it reads a frame already in flight still lands that frame's rows at the
+  // old row numbers, which no choice of fx's can undo; only frames that
+  // never draw finished rows at fixed rows would.
+  test("a resize after the stopped terminal took its cut frame keeps every row once and in order", async () => {
+    const rows = 400;
+    const ask = await startBusyAsk({ held: true });
+    const reply = ask.held!;
+    let stopped = false;
+    try {
+      writeFileSync(ask.files.go, "");
+      reply.send(rowChunks(1, 20)[0]!);
+      expect(await waitForCondition(() => /\[frame_commit\] wire_frame /.test(ask.trace()), TIMEOUT)).toBe(true);
+      stoppedServers.push(ask.serverPid);
+      const { stoppedAt } = await stopBusyReader(ask.serverPid, ask.trace, SCOPES);
+      stopped = true;
+      for (const chunk of rowChunks(21, rows / 2)) reply.send(chunk);
+      expect(await waitForCondition(() => mostOwedSince(ask.trace(), stoppedAt) > 0, TIMEOUT)).toBe(true);
+      process.kill(ask.serverPid, "SIGCONT");
+      stopped = false;
+      // The terminal read the last frame before the window changes: fx owes
+      // it nothing, and the screen shows the last row that frame drew.
+      expect(await waitForCondition(() => !owesTerminal(ask.trace()), TIMEOUT)).toBe(true);
+      await ask.session.waitForText(busyRow(rows / 2), TIMEOUT);
+      await ask.session.resizeWindow(60, 14);
+      for (const chunk of rowChunks(rows / 2 + 1, rows)) reply.send(chunk);
+      reply.end();
+      const exit = await waitForFileState(ask.files.exit, (state) => state !== null && state.trim() !== "", {
+        timeoutMs: TIMEOUT * 2,
+        describe: "fx ask's exit status",
+      });
+      expect(exit?.trim()).toBe("0");
+      expect(readFileSync(ask.files.stderr, "utf8")).toBe("");
+      await ask.session.waitForText("__FX_EXIT_0__", TIMEOUT);
+      expect(rowsShown(await ask.session.captureFullScrollback())).toEqual(Array.from({ length: rows }, (_, i) => i + 1));
     } finally {
       if (stopped) process.kill(ask.serverPid, "SIGCONT");
     }
@@ -4995,6 +5187,29 @@ describe("fx ask's late probe answers and pasted text", () => {
     const exit = await pty.waitForExit(TIMEOUT);
     expect(exit).toEqual({ code: 0, signal: null });
   }
+
+  // A resize splits fx ask's live area without a question to the terminal,
+  // so it reads no input: a paste that started before it keeps its start
+  // marker for the paste guard, and a "y" in the paste's late rest answers
+  // no question (vercel-labs/fx/246, FXC-3849).
+  test("a paste that starts before a resize and ends after the approval prompt shows approves nothing", async () => {
+    const ask = await startOnTestTerminal();
+    await answerProbe(ask.pty);
+    // The header comes after the startup probe's read, so the paste reaches
+    // no probe.
+    expect(await ask.pty.waitForOutput((output) => output.includes("fx ask --help"), TIMEOUT)).toBe(true);
+    ask.pty.write("\x1b[200~pasted words ");
+    ask.pty.resize(60, 20);
+    ask.release();
+    expect(await waitForCondition(() => ask.pty.stderr().includes("Approve? [y/N]"), TIMEOUT)).toBe(true);
+    ask.pty.write("y\r\x1b[201~");
+    await pressEnterAtLineWait(ask.pty);
+    await exitsZero(ask.pty);
+    expect(existsSync(ask.files.approved)).toBe(false);
+    // The only cursor questions are the startup probe's and the one after
+    // the prompt: the resize asked none.
+    expect(ask.pty.output().split("\x1b[6n").length - 1).toBe(2);
+  });
 
   const OPEN_LINE_NOTICE = "Waiting for the end of a line before fx exits. Press Enter to go on.";
 

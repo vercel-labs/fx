@@ -14,6 +14,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { FX_BIN, runFx } from "../evals/eval-helpers";
 import { endPending, untilStopped } from "./fixtures/held-replies";
+import { createHeldSseStream, sseData } from "./fixtures/tool-stream-parity";
 import {
   findFooterBlocks,
   isDividerRow,
@@ -160,35 +161,52 @@ function sse(events: object[], done = true) {
   );
 }
 
-function outerToolCalls(calls: Array<{ id: string; name: string; input: object }>) {
-  return sse(
-    [
-      ...calls.map((call) => ({
-        type: "tool-call",
-        toolCallId: call.id,
-        toolName: call.name,
-        input: call.input,
-      })),
-      {
-        type: "finish",
-        finishReason: { unified: "tool-calls", raw: "tool-calls" },
-      },
-    ],
-  );
-}
+type ToolCallSpec = { id: string; name: string; input: object };
+const TOOL_CALLS_FINISH = { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } };
 
-// Each call arrives as a provider streams it: its start, its arguments, and
-// then the whole call.
-function streamedToolCalls(calls: Array<{ id: string; name: string; input: object }>) {
-  return sse([
-    ...calls.flatMap((call) => [
+function toolCallEvents(calls: ToolCallSpec[], streamed = false): object[] {
+  return streamed
+    ? calls.flatMap((call) => [
       { type: "tool-input-start", id: call.id, toolName: call.name },
       { type: "tool-input-delta", id: call.id, delta: JSON.stringify(call.input) },
       { type: "tool-input-end", id: call.id },
       { type: "tool-call", toolCallId: call.id, toolName: call.name, input: call.input },
-    ]),
-    { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
-  ]);
+    ])
+    : calls.map((call) => ({
+      type: "tool-call",
+      toolCallId: call.id,
+      toolName: call.name,
+      input: call.input,
+    }));
+}
+
+function outerToolCalls(calls: ToolCallSpec[]) {
+  return sse([...toolCallEvents(calls), TOOL_CALLS_FINISH]);
+}
+
+// Each call arrives as a provider streams it: its start, its arguments, and
+// then the whole call.
+function streamedToolCalls(calls: ToolCallSpec[]) {
+  return sse([...toolCallEvents(calls, true), TOOL_CALLS_FINISH]);
+}
+
+// Holds a tool-call step open after its call events until the caller sees
+// `waitFor` painted, then releases `finish` (`commitCompactToolRows`).
+function heldToolCalls(calls: ToolCallSpec[], waitFor: string, streamed = false, beforeQuestions = false) {
+  const held = createHeldSseStream();
+  held.sendRaw(toolCallEvents(calls, streamed).map(sseData).join(""));
+  return {
+    response: held.response,
+    waitFor,
+    beforeQuestions,
+    release() {
+      held.sendRaw(sseData(TOOL_CALLS_FINISH) + sseData("[DONE]"));
+      held.close();
+    },
+    close() {
+      held.close();
+    },
+  };
 }
 
 function outerCommandCall() {
@@ -1218,18 +1236,41 @@ async function expectAnsweredQuestionOrder(
   expected: string[],
   questions = 1,
   settings: Record<string, unknown> = {},
+  heldGate?: ReturnType<typeof heldToolCalls>,
 ) {
   const ctx = await launchScenario(responses, "input", {}, "auto", undefined, {}, settings);
-  for (const name of ORDER_FILES) writeFileSync(join(ctx.root.workspace, name), `${name}\n`);
-  await ctx.session.sendText(ORDER_PROMPT);
-  await answerQuestions(ctx.session, questions);
+  try {
+    for (const name of ORDER_FILES) writeFileSync(join(ctx.root.workspace, name), `${name}\n`);
+    await ctx.session.sendText(ORDER_PROMPT);
+    if (heldGate?.beforeQuestions) {
+      await ctx.session.waitForText(heldGate.waitFor, TIMEOUT);
+      heldGate.release();
+    }
+    await answerQuestions(ctx.session, questions);
+    if (heldGate && !heldGate.beforeQuestions) {
+      await ctx.session.waitForText(heldGate.waitFor, TIMEOUT);
+      heldGate.release();
+    }
+  } finally {
+    heldGate?.close();
+  }
   const live = await waitForGridState(ctx.session, "live answered question order", hasOrderSummary, TIMEOUT);
   expect(answeredQuestionRows(live)).toEqual(expected);
+  if (questions > 1) await ctx.session.resizeWindow(120, 60);
+  const full = await fullTranscriptRows(ctx.session, ORDER_DONE);
+  expect(full.filter((row) => row.startsWith("● Read "))).toEqual(ORDER_FILES.map((name) => `● Read ${name}`));
+  await ctx.session.sendKeys("C-o");
+  await waitForGridState(
+    ctx.session,
+    "live transcript closed",
+    (grid) => !grid.some((row) => row.includes("esc close")) && hasOrderSummary(grid),
+    TIMEOUT,
+  );
   await assertProcessAliveAndClean(ctx);
 
   session = await resumeLastSession(ctx);
   const resumed = await waitForGridState(session, "resumed answered question order", hasOrderSummary, TIMEOUT);
-  expect(answeredQuestionRows(resumed)).toEqual(answeredQuestionRows(live));
+  expect(answeredQuestionRows(resumed)).toEqual(expected);
   expect(readFileSync(ctx.stderrPath, "utf8")).toBe("");
 }
 
@@ -5152,15 +5193,15 @@ sys.stdin.read()
     },
     TIMEOUT,
   );
-
   test(
     "calls after an answered question draw below it, live and after resume",
     async () => {
+      const heldThird = heldToolCalls([readCall("read_3", "third.txt")], "Preparing to read third.txt · 1 completed");
       await expectAnsweredQuestionOrder([
         outerToolCalls([readCall("read_1", "first.txt")]),
         outerQuestionCall(),
         outerToolCalls([readCall("read_2", "second.txt")]),
-        outerToolCalls([readCall("read_3", "third.txt")]),
+        heldThird.response,
         outerText(ORDER_DONE),
       ], [
         `┃ ${ORDER_PROMPT}`,
@@ -5169,7 +5210,7 @@ sys.stdin.read()
         "     Run tests",
         "● Read second.txt, third.txt",
         `  ${ORDER_DONE}`,
-      ]);
+      ], 1, {}, heldThird);
     },
     TIMEOUT * 2,
   );
@@ -5177,11 +5218,12 @@ sys.stdin.read()
   test(
     "a question asked through toolbox draws as a direct one, live and after resume",
     async () => {
+      const heldThird = heldToolCalls([readCall("read_3", "third.txt")], "Preparing to read third.txt · 1 completed");
       await expectAnsweredQuestionOrder([
         outerToolCalls([readCall("read_1", "first.txt")]),
         outerToolCalls([TOOLBOX_QUESTION_CALL]),
         outerToolCalls([readCall("read_2", "second.txt")]),
-        outerToolCalls([readCall("read_3", "third.txt")]),
+        heldThird.response,
         outerText(ORDER_DONE),
       ], [
         `┃ ${ORDER_PROMPT}`,
@@ -5190,7 +5232,7 @@ sys.stdin.read()
         "     Run tests",
         "● Read second.txt, third.txt",
         `  ${ORDER_DONE}`,
-      ], 1, TOOLBOX_QUESTION_SETTINGS);
+      ], 1, TOOLBOX_QUESTION_SETTINGS, heldThird);
       await expectResumedFullTranscriptQuestion();
     },
     TIMEOUT * 2,
@@ -5199,11 +5241,12 @@ sys.stdin.read()
   test(
     "a question streamed through toolbox draws as a direct one, live and after resume",
     async () => {
+      const heldThird = heldToolCalls([readCall("read_3", "third.txt")], "Preparing to read third.txt · 1 completed", true);
       await expectAnsweredQuestionOrder([
         streamedToolCalls([readCall("read_1", "first.txt")]),
         streamedToolCalls([TOOLBOX_QUESTION_CALL]),
         streamedToolCalls([readCall("read_2", "second.txt")]),
-        streamedToolCalls([readCall("read_3", "third.txt")]),
+        heldThird.response,
         outerText(ORDER_DONE),
       ], [
         `┃ ${ORDER_PROMPT}`,
@@ -5212,7 +5255,7 @@ sys.stdin.read()
         "     Run tests",
         "● Read second.txt, third.txt",
         `  ${ORDER_DONE}`,
-      ], 1, TOOLBOX_QUESTION_SETTINGS);
+      ], 1, TOOLBOX_QUESTION_SETTINGS, heldThird);
       await expectResumedFullTranscriptQuestion();
     },
     TIMEOUT * 2,
@@ -5482,6 +5525,7 @@ sys.stdin.read()
   test(
     "prose before the calls after an answered question keeps them below it, live and after resume",
     async () => {
+      const heldThird = heldToolCalls([readCall("read_3", "third.txt")], "Preparing to read third.txt · 1 completed");
       await expectAnsweredQuestionOrder([
         outerToolCalls([readCall("read_1", "first.txt")]),
         outerQuestionCall(),
@@ -5490,7 +5534,7 @@ sys.stdin.read()
           { type: "tool-call", toolCallId: "read_2", toolName: "read_file", input: { path: "second.txt" } },
           { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
         ]),
-        outerToolCalls([readCall("read_3", "third.txt")]),
+        heldThird.response,
         outerText(ORDER_DONE),
       ], [
         `┃ ${ORDER_PROMPT}`,
@@ -5500,7 +5544,7 @@ sys.stdin.read()
         "  Reading the second file.",
         "● Read second.txt, third.txt",
         `  ${ORDER_DONE}`,
-      ]);
+      ], 1, {}, heldThird);
     },
     TIMEOUT * 2,
   );
@@ -5533,11 +5577,12 @@ sys.stdin.read()
   test(
     "streamed calls after an answered question draw below it, live and after resume",
     async () => {
+      const heldThird = heldToolCalls([readCall("read_3", "third.txt")], "Preparing to read third.txt · 1 completed", true);
       await expectAnsweredQuestionOrder([
         streamedToolCalls([readCall("read_1", "first.txt")]),
         streamedToolCalls([QUESTION_CALL]),
         streamedToolCalls([readCall("read_2", "second.txt")]),
-        streamedToolCalls([readCall("read_3", "third.txt")]),
+        heldThird.response,
         outerText(ORDER_DONE),
       ], [
         `┃ ${ORDER_PROMPT}`,
@@ -5546,7 +5591,7 @@ sys.stdin.read()
         "     Run tests",
         "● Read second.txt, third.txt",
         `  ${ORDER_DONE}`,
-      ]);
+      ], 1, {}, heldThird);
     },
     TIMEOUT * 2,
   );
@@ -5554,9 +5599,15 @@ sys.stdin.read()
   test(
     "a call before the question in the same step stays above the answered question, live and after resume",
     async () => {
+      const heldSecond = heldToolCalls(
+        [readCall("read_2", "second.txt"), QUESTION_CALL],
+        "Preparing to read second.txt",
+        false,
+        true,
+      );
       await expectAnsweredQuestionOrder([
         outerToolCalls([readCall("read_1", "first.txt")]),
-        outerToolCalls([readCall("read_2", "second.txt"), QUESTION_CALL]),
+        heldSecond.response,
         outerToolCalls([readCall("read_3", "third.txt")]),
         outerText(ORDER_DONE),
       ], [
@@ -5566,12 +5617,11 @@ sys.stdin.read()
         "     Run tests",
         "● Read third.txt",
         `  ${ORDER_DONE}`,
-      ]);
+      ], 1, {}, heldSecond);
     },
     TIMEOUT * 2,
   );
 });
-
 describe("terminal status signals on a direct PTY", () => {
   test(
     "Ghostty PTY keeps the OSC 0 title plain and emits OSC 9;4 progress and OSC 7501 across approval and clears on exit",

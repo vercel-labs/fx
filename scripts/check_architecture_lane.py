@@ -11,7 +11,10 @@ its way, so this check fails a change that:
 - moves a file on the move map, scripts/architecture_move_map.txt.
 
 Edits, deletions, and new files in folders that exist pass. A move is a
-rename that git finds, with no limit on the number of files. The move map is
+rename that git finds, with no limit on the number of files, or a file that
+leaves its place (deleted, or paired by git with another file) and an added
+file with the same name, which is how git shows a move with many edits. A deleted file and an added file with another name that
+git does not pair are new code, not a move. The move map is
 read from the base and the head commit, so a change cannot take a path off
 the map and move its file at the same time.
 
@@ -152,6 +155,48 @@ def created_folder(path: str, folders: set[str]) -> str | None:
     return next((folder for folder in candidates if in_new_folder(folder) and folder not in folders), None)
 
 
+def file_name(path: str) -> str:
+    return path.rpartition("/")[2]
+
+
+def same_name_moves(found: list[Change], entries: list[str]) -> list[tuple[str, str]]:
+    """Each file that left its place paired with each added file of the same
+    name that a rule could refuse, as (old path, new path). git finds a
+    rename only while most of the file stays the same, so a move with more
+    edits shows as a deletion and a new file; the same name still marks it
+    as a move. A file leaves its place when it is deleted, or when git pairs
+    it with another file, such as a copy left behind. Every added file with
+    the name counts, so a second one cannot hide the move. A file off the map
+    and outside NEW_FOLDERS pairs only with added files in NEW_FOLDERS, so
+    many files with one name in a normal change make no pairs."""
+    added: dict[str, list[str]] = {}
+    added_in_new_folder: dict[str, list[str]] = {}
+    for change in found:
+        if change.status == "A":
+            name = file_name(change.new_path)
+            added.setdefault(name, []).append(change.new_path)
+            if in_new_folder(change.new_path):
+                added_in_new_folder.setdefault(name, []).append(change.new_path)
+    pairs = []
+    for change in found:
+        if change.status not in ("D", "R"):
+            continue
+        guarded = in_new_folder(change.old_path) or on_move_map(change.old_path, entries)
+        targets = added if guarded else added_in_new_folder
+        pairs += [(change.old_path, new_path) for new_path in targets.get(file_name(change.old_path), [])]
+    return pairs
+
+
+def move_reasons(old_path: str, new_path: str, entries: list[str]) -> list[str]:
+    """Why moving `old_path` to `new_path` needs the `architecture` label."""
+    reasons = []
+    if crosses_new_folder(old_path, new_path):
+        reasons.append(f"moves a file into or out of {', '.join(NEW_FOLDERS)}")
+    if on_move_map(old_path, entries):
+        reasons.append(f"moves a file on the move map, {MOVE_MAP}")
+    return reasons
+
+
 def problems(root: pathlib.Path, base: str, head: str) -> list[str]:
     """Every way the change from `base` to `head` does work that only a pull
     request with the `architecture` label may do, sorted."""
@@ -160,12 +205,11 @@ def problems(root: pathlib.Path, base: str, head: str) -> list[str]:
     entries = move_map(root, base, head)
     lines = []
     created: dict[str, str] = {}
+    for old_path, new_path in same_name_moves(found, entries):
+        lines += [f"{old_path} -> {new_path}: {reason} (deleted, and added with the same name)" for reason in move_reasons(old_path, new_path, entries)]
     for change in found:
-        moved = f"{change.old_path} -> {change.new_path}"
-        if change.status == "R" and crosses_new_folder(change.old_path, change.new_path):
-            lines.append(f"{moved}: moves a file into or out of {', '.join(NEW_FOLDERS)}")
-        if change.status == "R" and on_move_map(change.old_path, entries):
-            lines.append(f"{moved}: moves a file on the move map, {MOVE_MAP}")
+        if change.status == "R":
+            lines += [f"{change.old_path} -> {change.new_path}: {reason}" for reason in move_reasons(change.old_path, change.new_path, entries)]
         if change.status in ("A", "R"):
             folder = created_folder(change.new_path, folders)
             if folder is not None:

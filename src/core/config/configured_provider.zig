@@ -1,4 +1,5 @@
 const std = @import("std");
+const token_file = @import("../gateway_endpoint/gateway_endpoint.zig");
 const fmt_rt = @import("../shared/fmt_rt.zig");
 const request_fragment = @import("request_fragment.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
@@ -93,6 +94,7 @@ pub const OutputLimitField = enum { max_tokens, max_completion_tokens };
 pub const Auth = union(enum) {
     none,
     bearer: []const u8,
+    bearer_file: []const u8,
     /// The helper program and its arguments, run without a shell, that prints the connection's token; it holds the argv, never a token.
     command: []const []const u8,
 };
@@ -233,6 +235,7 @@ pub const Definition = struct {
         switch (self.auth) {
             .none => {},
             .bearer => |env| hash_part(&hash, env),
+            .bearer_file => |name| hash_part(&hash, name),
             .command => |argv| {
                 var count: [4]u8 = undefined;
                 std.mem.writeInt(u32, &count, @intCast(argv.len), .little);
@@ -329,7 +332,7 @@ pub fn failure_advice(err: anyerror) ?[]const u8 {
         error.InvalidProtocol => "the protocol is openai-chat-completions, openai-responses, or anthropic-messages",
         error.InvalidBaseUrl => "base_url is an http or https URL with no user, query, or fragment",
         error.InsecureBaseUrl => "base_url uses https, or http only for localhost, 127.0.0.1, or [::1]",
-        error.InvalidAuth => "auth is {\"type\": \"none\"}, {\"type\": \"bearer\", \"env\": \"VARIABLE\"}, or {\"type\": \"command\", \"command\": [\"program\", \"argument\"]} where program is a bare name or an absolute path",
+        error.InvalidAuth => "auth is {\"type\": \"none\"}, {\"type\": \"bearer\", \"env\": \"VARIABLE\"}, or {\"type\": \"command\", \"command\": [\"program\", \"argument\"]} where program is a bare name or an absolute path. For bearer auth, use either env or file (a .key filename in the profile).",
         error.InvalidEnvironmentName => "a variable's name uses letters, digits, and _, and does not start with a digit",
         error.InvalidProviderId => "a connection's name starts with a letter and uses letters, digits, _, and -",
         error.ReservedProviderId => reserved_provider_advice,
@@ -577,6 +580,11 @@ fn optional_model(owned: Allocator, parent: std.json.Value, key: []const u8, at:
 
 /// `owned` is the registry's arena; the returned slices live there.
 fn parse_auth(owned: Allocator, value: std.json.Value, at: ?*FailurePath, mod_dir: ?[]const u8) ParseError!Auth {
+    if (value == .object and value.object.contains("file")) {
+        if (mod_dir != null or @import("build_options").libfx) return error.InvalidAuth;
+        const name = token_file.parseBearerFile(value) orelse return error.InvalidAuth;
+        return .{ .bearer_file = try owned.dupe(u8, name) };
+    }
     try check_fields(value, &.{ "type", "env", "command" }, at);
     const kind = try required(value, "type");
     if (kind != .string) return error.InvalidAuth;
@@ -1593,10 +1601,39 @@ test "configured provider options release everything on any allocation failure" 
     try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, test_option_allocations, .{});
 }
 
+test "a bearer token file belongs only to a profile and identifies the connection" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const auth = try std.json.parseFromSliceLeaky(std.json.Value, alloc, "{\"type\":\"bearer\",\"file\":\"work.key\"}", .{});
+    try std.testing.expectError(error.InvalidAuth, parse_auth(alloc, auth, null, "/mod"));
+    if (comptime @import("build_options").libfx) return std.testing.expectError(error.InvalidAuth, parse_auth(alloc, auth, null, null));
+    const file = try parse_auth(alloc, auth, null, null);
+    try std.testing.expectEqualStrings("work.key", file.bearer_file);
+    var def: Definition = .{ .id = "local", .protocol = .@"openai-responses", .base_url = "http://127.0.0.1:1234", .auth = file };
+    const before = def.binding_identity();
+    def.auth = .{ .bearer_file = "other.key" };
+    try std.testing.expect(!std.mem.eql(u8, &before, &def.binding_identity()));
+    for ([_][]const u8{
+        \\{"type":"bearer","env":"WORK_TOKEN","file":"work.key"}
+        ,
+        \\{"type":"bearer","file":"../work.key"}
+        ,
+        \\{"type":"command","file":"work.key"}
+        ,
+        \\{"type":"bearer","file":123}
+        ,
+    }) |invalid| {
+        const value = try std.json.parseFromSliceLeaky(std.json.Value, alloc, invalid, .{});
+        try std.testing.expectError(error.InvalidAuth, parse_auth(alloc, value, null, null));
+    }
+}
+
 test "configured provider settings parse or are refused on fuzzed bytes" {
     try std.testing.fuzz({}, fuzzDefinition, .{
         .corpus = &(@import("fuzz_seed").slices(.{
             "{\"local\":{\"protocol\":\"openai-chat-completions\",\"base_url\":\"http://127.0.0.1:11434/v1\",\"auth\":{\"type\":\"none\"}}}",
+            "{\"local\":{\"protocol\":\"openai-chat-completions\",\"base_url\":\"http://127.0.0.1:11434/v1\",\"auth\":{\"type\":\"bearer\",\"file\":\"work.key\"}}}",
             test_options_json,
             "{\"a\":{\"protocol\":\"anthropic-messages\",\"base_url\":\"https://example.com/v1\",\"auth\":{\"type\":\"none\"},\"headers\":{\"x-api-key\":{\"env\":\"KEY\"}},\"model_metadata\":{\"m\":{\"reasoning_efforts\":{\"high\":{\"thinking\":{\"type\":\"enabled\",\"budget_tokens\":2048}}}}}}}",
             "{\"r\":{\"protocol\":\"openai-responses\",\"base_url\":\"https://example.com/v1\",\"auth\":{\"type\":\"none\"},\"model_metadata\":{\"m\":{\"request\":{\"input\":1}}}}}",
@@ -1629,6 +1666,7 @@ fn fuzzDefinition(_: void, smith: *std.testing.Smith) anyerror!void {
     };
     defer registry.deinit(alloc);
     for (registry.definitions) |definition| {
+        if (definition.auth == .bearer_file) try std.testing.expect(token_file.isKeyFileName(definition.auth.bearer_file));
         const owned = definition.protocol.owned_request_fields();
         if (definition.model_defaults) |defaults| try expectWithinLimits(defaults, owned);
         for (definition.model_metadata) |metadata| {

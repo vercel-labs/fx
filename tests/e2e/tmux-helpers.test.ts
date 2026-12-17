@@ -112,6 +112,9 @@ const UNIT_ONLY_TEST_ENV_KEYS = new Set<string>([
   "FX_TEST_MCP_OAUTH_CREDENTIALS_V1",
   "FX_TEST_MOD_HEADER_UNSET",
   "FX_TEST_MOD_VAULT_UNSET",
+  // The Keychain service prefix of the login store's items in unit tests
+  // (`native_keychain.zig` `test_login_entry_service_prefix`), not a switch.
+  "FX_TEST_OAUTH_LOGIN_V2",
   "FX_TEST_SETTINGS_TEAM",
   "FX_TEST_SHELL_PARITY_ALL_SHELLS",
   "FX_TEST_SNAPSHOT_MARKER",
@@ -1440,7 +1443,7 @@ function fxEnvReads(src: string): Set<string> {
 }
 
 /// Adds to `constants` each constant of `file` made of the pub name `name`,
-/// such as `pub const socket_env = child_env.bridge_socket_name;`, with each
+/// such as `pub const socket_env = child_env.socket_name;`, with each
 /// FX_ name in `fxNames`, and hands each new pub one to `queuePub` for the
 /// next round. A constant it has already covers a new one, but a pub one is
 /// new beside one that is not, since only a pub one reaches other files.
@@ -1478,7 +1481,7 @@ test("every FX_ name fx reads from the environment is in DEFAULT_UNSET_ENV_KEYS,
   expect(reads).toContain("FX_SYNC_UPDATES");
   expect(reads).toContain("FX_HOME");
   expect(reads).toContain("FX_GATEWAY_BASE_URL");
-  for (const name of ["FX_SESSION_ID", "FX_AGENT", "FX_MCP_CALL_SOCKET", "FX_MCP_CALL_TOKEN"]) expect(reads).toContain(name);
+  for (const name of ["FX_SESSION_ID", "FX_AGENT", "FX_SOCKET", "FX_TOKEN", "FX_MCP_CALL_SOCKET", "FX_MCP_CALL_TOKEN"]) expect(reads).toContain(name);
   const unset = new Set<string>(DEFAULT_UNSET_ENV_KEYS);
   const passed = (name: string) => PASSED_FX_ENV_KEYS.has(name) || UNIT_ONLY_FX_ENV_KEYS.has(name);
   // The FX_TEST_ switches have their own test below.

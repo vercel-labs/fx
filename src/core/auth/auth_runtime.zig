@@ -18,6 +18,7 @@ const team_readiness = @import("../team_readiness/team_readiness.zig");
 const pending_revocation = @import("pending_revocation.zig");
 const mcp_kept_sign_outs = @import("../mcp_host/kept_sign_outs.zig");
 const oauth_session = @import("oauth_session.zig");
+const login_store = @import("login_store.zig");
 const oauth = @import("oauth.zig");
 const model_provider = @import("../config/model_provider.zig");
 const gateway_provider = @import("../gateway/gateway_provider.zig");
@@ -136,6 +137,8 @@ pub const CredentialFailure = struct {
     source: credentials.Source,
     reason: CredentialFailureReason,
     damaged_google_session: bool = false,
+    /// The Google account this fx held signed out and no account is active.
+    no_active_google_account: bool = false,
     /// Why the gateway endpoint setting or its key file cannot be used,
     /// which names its own fix.
     cause: ?gateway_endpoint.LoadError = null,
@@ -161,6 +164,7 @@ pub fn classifyCredentialFailure(
     return .{
         .source = source,
         .damaged_google_session = source == .google_subscription and isGoogleSessionDamagedError(err),
+        .no_active_google_account = source == .google_subscription and err == error.GoogleNoActiveAccount,
         .reason = switch (err) {
             error.InvalidGrant,
             error.AccessDenied,
@@ -170,6 +174,7 @@ pub fn classifyCredentialFailure(
             error.CredentialRefreshRejected,
             error.CredentialRefreshUnavailable,
             error.GoogleSignInRequired,
+            error.GoogleNoActiveAccount,
             => .invalid_credential,
             error.InvalidAuthSession,
             error.InvalidOAuthKeychainSession,
@@ -212,6 +217,23 @@ pub fn classifyCredentialFailure(
             else => .temporary_unavailable,
         },
     };
+}
+
+/// Why a sign-in or an API key check could not finish, such as "DNS lookup
+/// failed", for a failure that is not the account's, its saved login's, or a
+/// changed authority's. Null when fx has no fixed words for `err`, so a name
+/// fx cannot explain never reaches the person.
+pub fn signInFailureReason(source: credentials.Source, err: anyerror) ?[]const u8 {
+    if (classifyCredentialFailure(source, err).reason != .temporary_unavailable) return null;
+    return types.knownErrorText(@errorName(err));
+}
+
+test "a sign-in failure names a network reason and nothing for a denial or an unknown error" {
+    try std.testing.expectEqualStrings("DNS lookup failed", signInFailureReason(.fx_login, error.NameServerFailure).?);
+    try std.testing.expectEqualStrings("connection refused", signInFailureReason(.stored_key, error.ConnectionRefused).?);
+    // A denied sign-in is the account's answer, not a missing permission.
+    try std.testing.expect(signInFailureReason(.fx_login, error.AccessDenied) == null);
+    try std.testing.expect(signInFailureReason(.fx_login, error.OAuthRequestFailed) == null);
 }
 
 pub const FailureReason = enum {
@@ -659,6 +681,7 @@ pub fn preparationFailureNotice(err: anyerror) ?[]const u8 {
         error.CredentialRefreshPersistenceUncertain => "Credential could not be saved. Check authentication storage before signing in again.",
         error.CredentialAuthorityChanged => "The credential account or team changed. Review authentication before retrying.",
         error.GoogleSignInRequired => credentials.google_sign_in_required_message,
+        error.GoogleNoActiveAccount => credentials.no_active_google_account_message,
         error.GoogleSessionDamaged,
         error.InvalidGoogleSession,
         error.GoogleSessionTooLarge,
@@ -672,12 +695,19 @@ pub fn preparationFailureNotice(err: anyerror) ?[]const u8 {
 /// Returns an owned, secret-free explanation shared by activation surfaces.
 pub fn preparationFailureText(alloc: Allocator, provider: model_provider.ProviderId, err: anyerror) ![]u8 {
     if (err == error.GoogleSignInRequired) return alloc.dupe(u8, credentials.google_sign_in_required_message);
+    if (err == error.GoogleNoActiveAccount) return alloc.dupe(u8, credentials.no_active_google_account_message);
     if (isGoogleSessionDamagedError(err)) return alloc.dupe(u8, credentials.google_session_damaged_message);
     const label = provider_catalog.label(provider);
     if (gateway_endpoint.failureText(err)) |text| return std.mem.concat(alloc, u8, &.{ label, ": ", text });
     if (err == error.ConfiguredProviderChanged or err == error.ConfiguredProviderRemoved) return alloc.print("{s}: {s}", .{ label, preparationFailureNotice(err).? });
     const failure = classifyCredentialFailure(provider_catalog.find(provider).login_source, err);
     const normalized = preparationError(failure) orelse return alloc.print("{s} requires a new sign-in.", .{label});
+    // A login index that fx leaves as it is says which file and what to do,
+    // which only a look at the file can tell.
+    if (normalized == error.CredentialStorageUnavailable and failure.source == .fx_login) {
+        var buffer: [store_file.fix_text_bytes]u8 = undefined;
+        if (oauth_session.loginIndexRefusalText(&buffer)) |why| return alloc.print("{s}: {s}", .{ label, why });
+    }
     return alloc.print("{s}: {s}", .{ label, preparationFailureNotice(normalized).? });
 }
 
@@ -910,7 +940,9 @@ pub const ApiKeySaveResult = union(enum) {
     empty,
     saved: SavedApiKey,
     gateway_refused,
-    gateway_unavailable,
+    /// The error that kept the key check from an answer, as
+    /// `api_key_validator.Result.unavailable` gives it.
+    gateway_unavailable: ?anyerror,
     store_unsupported_for_keychain,
     store_failed,
     reload_failed,
@@ -961,7 +993,7 @@ pub const SavedApiKey = struct {
 /// adopt, keeping `selected_credential` single-threaded.
 pub const ApiKeySaveOutcome = union(enum) {
     gateway_refused,
-    gateway_unavailable,
+    gateway_unavailable: ?anyerror,
     store_unsupported_for_keychain,
     store_failed,
     reload_failed,
@@ -998,7 +1030,7 @@ fn performApiKeySave(alloc: Allocator, key: []const u8, deps: ApiKeySaveDeps) Ap
             switch (deps.validator.validate(alloc, key)) {
                 .accepted => {},
                 .refused => return .gateway_refused,
-                .unavailable => return .gateway_unavailable,
+                .unavailable => |cause| return .{ .gateway_unavailable = cause },
             }
             deps.store(deps.ctx, alloc, key) catch |err| {
                 debug_trace.logf("auth", "api key save failed step=store err={s}", .{@errorName(err)});
@@ -1170,6 +1202,7 @@ const SourceInventory = struct {
     unavailable: SourceSet = .empty,
     google_email_buf: [256]u8 = undefined,
     google_email_len: usize = 0,
+    google_saved_without_active: bool = false,
 
     fn detect(alloc: Allocator, ctx: ?*anyopaque, probe: SourceProbeFn) !SourceInventory {
         var inventory: SourceInventory = .{};
@@ -1188,6 +1221,9 @@ const SourceInventory = struct {
             if (google_oauth.activeEmailInto(alloc, &inventory.google_email_buf)) |email| {
                 inventory.google_email_len = email.len;
             }
+        }
+        if (probe == probeCredentialSource and !inventory.available.contains(.google_subscription)) {
+            inventory.google_saved_without_active = googleSavedWithoutActive(alloc, .google);
         }
         return inventory;
     }
@@ -2552,6 +2588,10 @@ pub const google_plan_linked_details = [_][]const u8{
     "Help: " ++ google_oauth.plan_help_url,
 };
 
+/// The Google plan row while Google accounts are saved but none is active:
+/// choosing it signs in, which picks the account to use.
+pub const google_plan_none_active_label = "No Google account active · Sign in with Google (AI Ultra)";
+
 pub const PickerView = struct {
     active: bool,
     available_sources: SourceSet,
@@ -2577,6 +2617,8 @@ pub const PickerView = struct {
     api_key_backend_label: []const u8 = credentials.stored_key_backend_label,
     google_plan_label: []const u8 = "",
     google_plan_current_label: []const u8 = "",
+    /// Google accounts are saved but none is active.
+    google_saved_without_active: bool = false,
 
     pub fn activeSourceLabel(self: PickerView) []const u8 {
         return sourceLabelOrMissing(self.active_source);
@@ -2584,14 +2626,14 @@ pub const PickerView = struct {
 
     pub fn googlePlanLabel(self: PickerView) []const u8 {
         if (!self.available_sources.contains(.google_subscription)) {
-            return "Sign in with Google (AI Ultra)";
+            return if (self.google_saved_without_active) google_plan_none_active_label else "Sign in with Google (AI Ultra)";
         }
         return if (self.google_plan_label.len > 0) self.google_plan_label else "Google AI Ultra plan";
     }
 
     pub fn googlePlanCurrentLabel(self: PickerView) []const u8 {
         if (!self.available_sources.contains(.google_subscription)) {
-            return "Sign in with Google (AI Ultra)";
+            return if (self.google_saved_without_active) google_plan_none_active_label else "Sign in with Google (AI Ultra)";
         }
         return if (self.google_plan_current_label.len > 0) self.google_plan_current_label else "Google AI Ultra plan · current";
     }
@@ -2836,6 +2878,9 @@ pub const StatusSnapshot = struct {
     chatgpt_connected: bool = false,
     grok_connected: bool = false,
     google_connected: bool = false,
+    /// Google accounts are saved but none is active: the active one signed
+    /// out and the person has not picked another.
+    google_saved_without_active: bool = false,
     /// The active credential is past its refresh deadline. Distinct from `refreshable`,
     /// which answers whether this source type can refresh at all.
     expired: bool = false,
@@ -2870,6 +2915,10 @@ pub const StatusSnapshot = struct {
             return credentials.unreadableStoreMessage();
         }
         if (self.failure) |failure| {
+            if (failure.no_active_google_account) return switch (surface) {
+                .cli => credentials.no_active_google_account_message,
+                .interactive => credentials.no_active_google_account_interactive_message,
+            };
             if (failure.source == .google_subscription and failure.reason == .invalid_credential) {
                 return credentials.google_sign_in_required_message;
             }
@@ -2878,6 +2927,13 @@ pub const StatusSnapshot = struct {
             }
             if (preparationError(failure)) |err| return preparationFailureNotice(err);
         }
+        if (self.google_saved_without_active) if (self.required_source) |required| switch (required) {
+            .google_subscription, .gemini_api_key => return switch (surface) {
+                .cli => credentials.no_active_google_account_message,
+                .interactive => credentials.no_active_google_account_interactive_message,
+            },
+            else => {},
+        };
         const automatic_help: []const u8 = switch (surface) {
             .cli => credentials.missing_credential_message,
             .interactive => credentials.missing_interactive_credential_message,
@@ -3018,6 +3074,7 @@ pub fn loadStatusSnapshotForProvider(
         else => false,
     };
     const google_connected = google_plan_connected or google_key_connected;
+    const google_saved_without_active = !google_plan_connected and google_oauth.savedWithoutActive(alloc);
     // Resolves in `.stored` mode: a diagnostic must not refresh, because refreshing
     // rewrites the session file and performs network I/O. It reports the expired state
     // instead of repairing it.
@@ -3092,7 +3149,14 @@ pub fn loadStatusSnapshotForProvider(
         .chatgpt_connected = chatgpt_connected,
         .grok_connected = grok_connected,
         .google_connected = google_connected,
+        .google_saved_without_active = google_saved_without_active,
     };
+}
+
+/// Whether a request for `provider` would find Google accounts saved while
+/// none is active (`google_oauth.savedWithoutActive`).
+pub fn googleSavedWithoutActive(alloc: Allocator, provider: model_provider.ProviderId) bool {
+    return provider == .google and google_oauth.savedWithoutActive(alloc);
 }
 
 pub const View = struct {
@@ -3160,6 +3224,9 @@ pub const Runtime = struct {
     } = null,
     source_inventory: SourceSet = .empty,
     unavailable_sources: SourceSet = .empty,
+    /// Google accounts are saved but none is active, as the last inventory
+    /// refresh read.
+    google_saved_without_active: bool = false,
     stored_key_status: credentials.StoredKeyReadStatus = .not_attempted,
     fx_login_status: credentials.FxLoginReadStatus = .not_attempted,
     onboarding_skipped: bool = false,
@@ -3268,7 +3335,7 @@ pub const Runtime = struct {
         auth_mode: credentials.AuthMode,
     ) void {
         comptime {
-            if (@typeInfo(Self).@"struct".field_names.len != 49) {
+            if (@typeInfo(Self).@"struct".field_names.len != 50) {
                 @compileError("update Runtime.initInto for the changed field set");
             }
         }
@@ -3283,6 +3350,7 @@ pub const Runtime = struct {
         storage.credential_failure = null;
         storage.source_inventory = .empty;
         storage.unavailable_sources = .empty;
+        storage.google_saved_without_active = false;
         storage.stored_key_status = .not_attempted;
         storage.fx_login_status = .not_attempted;
         storage.onboarding_skipped = false;
@@ -3554,6 +3622,7 @@ pub const Runtime = struct {
             .chatgpt_connected = chatgpt_connected,
             .grok_connected = grok_connected,
             .google_connected = google_connected,
+            .google_saved_without_active = provider == .google and self.google_saved_without_active,
         };
         return .{
             .active_source = credential.source,
@@ -3855,6 +3924,7 @@ pub const Runtime = struct {
         self.source_inventory = inventory.available;
         self.unavailable_sources = inventory.unavailable;
         self.fx_login_session_available = inventory.available.contains(.fx_login);
+        self.google_saved_without_active = inventory.google_saved_without_active;
         self.setGooglePlanEmail(inventory.googleEmail());
         if (!inventory.available.contains(.stored_key) and !inventory.unavailable.contains(.stored_key)) {
             self.stored_key_status = .not_found;
@@ -3941,6 +4011,7 @@ pub const Runtime = struct {
                 credentials.storedKeyBackendLabel(),
             .google_plan_label = self.google_plan_label_buf[0..self.google_plan_label_len],
             .google_plan_current_label = self.google_plan_current_label_buf[0..self.google_plan_current_label_len],
+            .google_saved_without_active = self.google_saved_without_active,
         };
     }
 
@@ -4438,7 +4509,7 @@ pub const Runtime = struct {
         const switch_provider = current and ticket != null and ticket.?.switch_provider;
         return switch (outcome) {
             .gateway_refused => .gateway_refused,
-            .gateway_unavailable => .gateway_unavailable,
+            .gateway_unavailable => |cause| .{ .gateway_unavailable = cause },
             .store_unsupported_for_keychain => .store_unsupported_for_keychain,
             .store_failed => .store_failed,
             .reload_failed => .reload_failed,
@@ -4838,7 +4909,7 @@ pub const Runtime = struct {
     pub fn adoptWorkerRefresh(self: *Self, alloc: Allocator, credential: *credentials.Credential) WorkerAdoption {
         const selected = self.selected_credential orelse return .authority_changed;
         if (!credentialAuthorityFacts(selected).provider.same_authority(credentialAuthorityFacts(credential.*).provider)) return .other_provider;
-        if (self.preparedCredentialChange(credential.*) == .authority) return .authority_changed;
+        if (self.storedCredentialChange(credential.*) == .authority) return .authority_changed;
         _ = self.adoptPreparedCredential(alloc, credential);
         return .adopted;
     }
@@ -4856,6 +4927,31 @@ pub const Runtime = struct {
             )
         else
             .authority;
+    }
+
+    /// How a login read again from the store differs from the selected one.
+    /// It is the selected login once more, so not a change of authority,
+    /// only when it is of the same account and the same team: the same team
+    /// id, or the same slug when one of them names no id, as an old login
+    /// saved with only the slug that a sign-in saved again with the id. Any
+    /// other team or account is a change of authority, which fx never takes
+    /// without the person's choice (`LoginPerTeam.tla` `NoSilentMove`).
+    pub fn storedCredentialChange(
+        self: *const Self,
+        credential: credentials.Credential,
+    ) auth_transition.CredentialChange {
+        const change = self.preparedCredentialChange(credential);
+        if (change != .authority) return change;
+        const selected = self.selected_credential orelse return change;
+        if (selected.source != .fx_login or credential.source != .fx_login) return change;
+        if (!sameGatewayTeam(selected, credential)) return change;
+        // An account fx learned since the selected login was read is the
+        // same login; a different one is not.
+        if (selected.accountId()) |account| {
+            const other = credential.accountId() orelse return change;
+            if (!std.mem.eql(u8, account, other)) return change;
+        }
+        return .secret_only;
     }
 
     fn selectSourceWithLoader(
@@ -5358,10 +5454,10 @@ test "host-managed runtime exposes authority without local credential state" {
     try std.testing.expectEqual(@as(usize, 0), runtime.source_inventory.count());
 }
 
-fn probeCredentialSource(raw_context: ?*anyopaque, _: Allocator, source: credentials.Source) !bool {
+fn probeCredentialSource(raw_context: ?*anyopaque, alloc: Allocator, source: credentials.Source) !bool {
     const self: *Runtime = @ptrCast(@alignCast(raw_context.?));
     if (self.auth_mode == .host_managed) return false;
-    return switch (credentials.sourcePresence(self.secret_store, source)) {
+    return switch (credentials.credentialPresence(alloc, self.secret_store, source)) {
         .present => true,
         .missing => false,
         .unavailable => error.CredentialStorageUnavailable,
@@ -5483,6 +5579,38 @@ fn gatewaySourceAtIndex(sources: SourceSet, wanted_index: usize) ?credentials.So
         index += 1;
     }
     return null;
+}
+
+/// Whether `credential` is the fx login of login key `key`: the key its team
+/// and account file it under, by its team's id or by the slug an old login
+/// was saved under, with or without the account an old login lacks. A login
+/// of any other key never serves it (`LoginPerTeam.tla` `NoSilentMove`).
+pub fn credentialServesKey(credential: credentials.Credential, key: []const u8) bool {
+    if (credential.source != .fx_login) return false;
+    const account = credential.accountId();
+    const accounts = [_]?[]const u8{ account, null };
+    for (accounts, 0..) |owner, round| {
+        if (round == 1 and (account == null or login_store.hasAccount(key))) break;
+        var own: login_store.KeyBuffer = .{};
+        if (login_store.keyFor(&own, owner, credential.team_id, credential.team_slug)) |_| {
+            if (std.mem.eql(u8, own.slice(), key)) return true;
+        } else |_| {}
+        if (credential.team_slug) |slug| {
+            if (login_store.keyFor(&own, owner, null, slug)) |_| {
+                if (std.mem.eql(u8, own.slice(), key)) return true;
+            } else |_| {}
+        }
+    }
+    return false;
+}
+
+/// Whether two fx logins name one team: the same team id, or the same slug
+/// when one of them names no id.
+fn sameGatewayTeam(left: credentials.Credential, right: credentials.Credential) bool {
+    if (left.team_id != null and right.team_id != null) return std.mem.eql(u8, left.team_id.?, right.team_id.?);
+    const left_slug = left.team_slug orelse return false;
+    const right_slug = right.team_slug orelse return false;
+    return std.mem.eql(u8, left_slug, right_slug);
 }
 
 /// Marks an absent value apart from an empty one, and each value's end, so
@@ -6018,6 +6146,41 @@ test "a Google refresh for one account never redeems another account another fx 
     }
 }
 
+test "the Google plan row says no account is active and offers the sign-in while accounts are saved but none is active" {
+    const none_active: PickerView = .{ .active = true, .available_sources = .empty, .selected_choice = null, .active_source = null, .include_skip = false, .google_saved_without_active = true };
+    try std.testing.expectEqualStrings(google_plan_none_active_label, none_active.googlePlanLabel());
+    try std.testing.expectEqualStrings(google_plan_none_active_label, none_active.googlePlanCurrentLabel());
+    const none_saved: PickerView = .{ .active = true, .available_sources = .empty, .selected_choice = null, .active_source = null, .include_skip = false };
+    try std.testing.expectEqualStrings("Sign in with Google (AI Ultra)", none_saved.googlePlanLabel());
+    const signed_in: PickerView = .{ .active = true, .available_sources = SourceSet.initOne(.google_subscription), .selected_choice = null, .active_source = null, .include_skip = false, .google_plan_label = "Google AI Ultra plan · a@example.com" };
+    try std.testing.expectEqualStrings("Google AI Ultra plan · a@example.com", signed_in.googlePlanLabel());
+}
+
+test "a Google request with accounts saved but none active says no Google account is active and how to choose one" {
+    const saved_without_active: StatusSnapshot = .{ .required_source = .gemini_api_key, .google_saved_without_active = true };
+    try std.testing.expectEqualStrings(credentials.no_active_google_account_message, saved_without_active.missingHelp(.cli).?);
+    try std.testing.expectEqualStrings(credentials.no_active_google_account_interactive_message, saved_without_active.missingHelp(.interactive).?);
+    const plan: StatusSnapshot = .{ .required_source = .google_subscription, .google_saved_without_active = true };
+    try std.testing.expectEqualStrings(credentials.no_active_google_account_message, plan.missingHelp(.cli).?);
+    // Another provider's help is unchanged.
+    const gateway: StatusSnapshot = .{ .required_source = .fx_login, .google_saved_without_active = true };
+    try std.testing.expect(std.mem.find(u8, gateway.missingHelp(.cli).?, "Google") == null);
+    // No saved account: the help is as before.
+    const none: StatusSnapshot = .{ .required_source = .gemini_api_key };
+    try std.testing.expect(std.mem.find(u8, none.missingHelp(.cli).?, "No Google account is active") == null);
+
+    // A held account's refresh that found no account active.
+    const failure = classifyCredentialFailure(.google_subscription, error.GoogleNoActiveAccount);
+    try std.testing.expect(failure.no_active_google_account);
+    try std.testing.expectEqual(CredentialFailureReason.invalid_credential, failure.reason);
+    const refused: StatusSnapshot = .{ .required_source = .google_subscription, .failure = failure };
+    try std.testing.expectEqualStrings(credentials.no_active_google_account_message, refused.missingHelp(.cli).?);
+    try std.testing.expectEqualStrings(credentials.no_active_google_account_message, preparationFailureNotice(error.GoogleNoActiveAccount).?);
+    const text = try preparationFailureText(std.testing.allocator, .google, error.GoogleNoActiveAccount);
+    defer std.testing.allocator.free(text);
+    try std.testing.expectEqualStrings(credentials.no_active_google_account_message, text);
+}
+
 test "auth failure snapshot names every selected source without exposing styling" {
     const sources = [_]credentials.Source{
         .vercel_oidc_token,
@@ -6265,6 +6428,76 @@ test "auth runtime adoption distinguishes secret rotation from authority change"
         auth_transition.CredentialChange.authority,
         runtime.adoptPreparedCredential(alloc, &moved_team),
     );
+}
+
+test "a login read again from the store keeps its key when only how its team reads changed, and nothing else" {
+    const alloc = std.testing.allocator;
+    var runtime: Runtime = .{};
+    defer runtime.deinit(alloc);
+    // An old login saved with only the team slug.
+    var old = try makeTestCredential(alloc, "token-a", .fx_login, null, "example-team");
+    defer old.deinit(alloc);
+    _ = runtime.adoptCredential(alloc, &old);
+
+    // The same key read again after a sign-in saved the team id too.
+    var same_key = try makeTestCredential(alloc, "token-b", .fx_login, "team_123", "example-team");
+    defer same_key.deinit(alloc);
+    try std.testing.expectEqual(auth_transition.CredentialChange.authority, runtime.preparedCredentialChange(same_key));
+    try std.testing.expectEqual(auth_transition.CredentialChange.secret_only, runtime.storedCredentialChange(same_key));
+
+    // Another source is still a change of authority.
+    var key = try makeTestCredential(alloc, "token-c", .stored_key, null, null);
+    defer key.deinit(alloc);
+    try std.testing.expectEqual(auth_transition.CredentialChange.authority, runtime.storedCredentialChange(key));
+}
+
+test "a login read again from the store of another team or another account is a change of authority" {
+    const alloc = std.testing.allocator;
+    var runtime: Runtime = .{};
+    defer runtime.deinit(alloc);
+    var selected = try makeTestCredential(alloc, "token-a", .fx_login, "team_a", "a-slug");
+    defer selected.deinit(alloc);
+    selected.account_id = try alloc.dupe(u8, "user_x");
+    _ = runtime.adoptCredential(alloc, &selected);
+
+    // Team B's login of the same account: never sent for team A's chats.
+    var team_b = try makeTestCredential(alloc, "token-b", .fx_login, "team_b", "b-slug");
+    defer team_b.deinit(alloc);
+    team_b.account_id = try alloc.dupe(u8, "user_x");
+    try std.testing.expectEqual(auth_transition.CredentialChange.authority, runtime.storedCredentialChange(team_b));
+
+    // Team A's login of another account.
+    var other_account = try makeTestCredential(alloc, "token-y", .fx_login, "team_a", "a-slug");
+    defer other_account.deinit(alloc);
+    other_account.account_id = try alloc.dupe(u8, "user_y");
+    try std.testing.expectEqual(auth_transition.CredentialChange.authority, runtime.storedCredentialChange(other_account));
+
+    // Team A's login that names no account, such as an old record.
+    var no_account = try makeTestCredential(alloc, "token-old", .fx_login, "team_a", "a-slug");
+    defer no_account.deinit(alloc);
+    try std.testing.expectEqual(auth_transition.CredentialChange.authority, runtime.storedCredentialChange(no_account));
+
+    // Team A's renewed login of the same account.
+    var renewed = try makeTestCredential(alloc, "token-a2", .fx_login, "team_a", "a-slug");
+    defer renewed.deinit(alloc);
+    renewed.account_id = try alloc.dupe(u8, "user_x");
+    try std.testing.expectEqual(auth_transition.CredentialChange.secret_only, runtime.storedCredentialChange(renewed));
+}
+
+test "an fx login serves only its own login key" {
+    const alloc = std.testing.allocator;
+    var credential = try makeTestCredential(alloc, "token-a", .fx_login, "team_a", "a-slug");
+    defer credential.deinit(alloc);
+    credential.account_id = try alloc.dupe(u8, "user_x");
+    try std.testing.expect(credentialServesKey(credential, "user_x.team_a"));
+    try std.testing.expect(credentialServesKey(credential, "user_x.a-slug"));
+    // A key saved before accounts names none.
+    try std.testing.expect(credentialServesKey(credential, "team_a"));
+    try std.testing.expect(!credentialServesKey(credential, "user_x.team_b"));
+    try std.testing.expect(!credentialServesKey(credential, "user_y.team_a"));
+    var key = try makeTestCredential(alloc, "key", .stored_key, null, null);
+    defer key.deinit(alloc);
+    try std.testing.expect(!credentialServesKey(key, "team_a"));
 }
 
 test "auth runtime exposes one current Gateway credential for prompt admission" {
@@ -8063,7 +8296,7 @@ test "api key stage zeroes its allocation on every exit path" {
         const alloc = fixed.allocator();
         var runtime: Runtime = .{};
         defer runtime.deinit(alloc);
-        var fixture: ApiKeySaveFixture = .{ .validation = .unavailable };
+        var fixture: ApiKeySaveFixture = .{ .validation = .{ .unavailable = error.NameServerFailure } };
         try enterTestApiKey(&runtime, alloc, sentinel);
 
         var outcome = performApiKeySave(alloc, runtime.api_key_input.items, .{
@@ -8075,7 +8308,7 @@ test "api key stage zeroes its allocation on every exit path" {
         defer outcome.deinit(alloc);
         runtime.exitApiKeyStage(alloc, .saved);
         const result = apiKeySaveResultForTest(outcome);
-        try std.testing.expect(result == .gateway_unavailable);
+        try std.testing.expectEqual(ApiKeySaveResult{ .gateway_unavailable = error.NameServerFailure }, result);
         try std.testing.expectEqual(@as(usize, 0), fixture.store_calls);
         try expectApiKeyAllocationCleared(&runtime, &backing, sentinel);
     }
@@ -9148,7 +9381,7 @@ fn apiKeySaveResultForTest(outcome: ApiKeySaveOutcome) ApiKeySaveResult {
     return switch (outcome) {
         .loaded => .{ .saved = .{ .changed = true } },
         .gateway_refused => .gateway_refused,
-        .gateway_unavailable => .gateway_unavailable,
+        .gateway_unavailable => |cause| .{ .gateway_unavailable = cause },
         .store_unsupported_for_keychain => .store_unsupported_for_keychain,
         .store_failed => .store_failed,
         .reload_failed => .reload_failed,

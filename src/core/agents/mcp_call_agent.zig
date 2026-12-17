@@ -204,7 +204,7 @@ test "an agent's close on the input loop whose running command is the bridge's l
     };
     const registration = try mcp_call_bridge.register(.{ .context = &agent, .id = agent.agentId(), .open_fn = NoRequests.open }, null, "", .{});
     var socket_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    const socket = registration.environment()[0].value;
+    const socket = registration.environment(.{ .identity = false })[0].value;
     const socket_path = socket_buffer[0..socket.len];
     @memcpy(socket_path, socket);
     // The shell call returned while its command still runs, as a background

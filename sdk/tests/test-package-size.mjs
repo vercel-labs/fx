@@ -116,10 +116,11 @@ for (const { text, source } of leftOutOfLibfx) {
 }
 const withLeftOut = [];
 const nativeFeatureTexts = [
+  { text: "fx-edit-range-v1", source: "src/core/tooling/edit_range.zig" },
   { text: "the login shell could not start", source: "src/core/terminal/shell_snapshot.zig" },
   { text: "UnsupportedTerminalSchema", source: "src/core/terminal/store.zig" },
   { text: "Runtime context: your subagents. Each keeps its own conversation until you close it.", source: "src/core/subagent/tool_host.zig" },
-  { text: "Skills provide task instructions. Use named skills and clearly matching skills before substantive work.", source: "src/core/skills/skill_runtime.zig" },
+  { text: "Descriptions may be shortened; metadata is not loaded instructions.", source: "src/core/skills/skill_runtime.zig" },
   { text: "UnsupportedIndex", source: "src/core/workspace/capture_store.zig" },
   { text: "fx did not run this command: the shell startup files changed after it was approved. Request it again to ask for approval.", source: "src/core/execution/command_runner.zig" },
   { text: "--decorate=short", source: "src/core/shell_command/command_effect.zig" },

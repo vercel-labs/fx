@@ -33,6 +33,7 @@ const capability_mod = @import("capability.zig");
 const mcp_call = @import("core.zig");
 const wire = @import("wire.zig");
 const sweep = @import("sweep.zig");
+const child_env = @import("../child_env/child_env.zig");
 
 const Allocator = std.mem.Allocator;
 const posix = std.posix;
@@ -148,14 +149,18 @@ pub const Registration = struct {
     /// or another agent's, never wait for these.
     prompt: std.Io.Mutex = .init,
     token_hex: [wire.token_hex_len]u8,
-    variables: [2]command_runner.EnvironmentVariable = undefined,
+    /// The socket and the token under every pair of `child_env.bridge_names`,
+    /// in that order.
+    variables: [child_env.bridge_variable_names.len]command_runner.EnvironmentVariable = undefined,
     /// What `hello` and `info` answer, with owned copies of the strings.
     facts: Facts = .{},
 
-    /// The variables a command needs to reach the bridge as this owner.
-    /// Valid while the command runs or a shell call follows it.
-    pub fn environment(self: *const Registration) []const command_runner.EnvironmentVariable {
-        return &self.variables;
+    /// The variables a command needs to reach the bridge as this owner,
+    /// under the names `tell` gives it (`child_env.givenBridgeNames`). Valid
+    /// while the command runs or a shell call follows it.
+    pub fn environment(self: *const Registration, tell: child_env.Tell) []const command_runner.EnvironmentVariable {
+        const given = child_env.givenBridgeNames(tell);
+        return self.variables[self.variables.len - 2 * given.len ..];
     }
 };
 
@@ -280,10 +285,10 @@ pub fn register(agent: capability_mod.AgentCapability, row: ?capability_mod.RowT
         .token_hex = wire.tokenHex(token),
         .facts = owned,
     };
-    registration.variables = .{
-        .{ .name = wire.socket_env, .value = bridge.socket_path.? },
-        .{ .name = wire.token_env, .value = &registration.token_hex },
-    };
+    for (child_env.bridge_names, 0..) |names, index| {
+        registration.variables[2 * index] = .{ .name = names.socket, .value = bridge.socket_path.? };
+        registration.variables[2 * index + 1] = .{ .name = names.token, .value = &registration.token_hex };
+    }
     bridge.registrations.appendAssumeCapacity(registration);
     bridge.owner_ended = false;
     _ = step(.{ .owner_added = .{ .owner = registration.owner, .token = token, .agent = @fromBackingInt(agent.id), .session = session } });
@@ -1862,6 +1867,8 @@ fn waitFor(flag: *const std.atomic.Value(bool)) !void {
 }
 
 const client = @import("../mcp_host/mcp_call_client.zig");
+/// A command not told where it runs: its access under the older names only.
+const untold: child_env.Tell = .{ .identity = false };
 
 /// Ends the command and its shell call's following, then settles the bridge.
 fn endCommandAndUnfollow(registration: *Registration) void {
@@ -1878,6 +1885,25 @@ fn settle() !void {
     if (!collectStop(io_mod.awakeMilliTimestamp() + 5_000, .test_wait)) return error.TestTimedOut;
 }
 
+test "a registered command told where it runs gets its access as FX_SOCKET and FX_TOKEN and under the older names, and one not told only under the older names" {
+    if (!supported) return error.SkipZigTest;
+    var tool: FakeTool = .{};
+    const registration = try register(tool.agentCapability(), null, "", .{});
+    defer endCommandAndUnfollow(registration);
+    const told = registration.environment(.{ .identity = true });
+    try std.testing.expectEqual(@as(usize, 4), told.len);
+    const names = [_][]const u8{ "FX_SOCKET", "FX_TOKEN", "FX_MCP_CALL_SOCKET", "FX_MCP_CALL_TOKEN" };
+    for (told, names) |variable, name| try std.testing.expectEqualStrings(name, variable.name);
+    try std.testing.expectEqualStrings(told[0].value, told[2].value);
+    try std.testing.expectEqualStrings(told[1].value, told[3].value);
+    try std.testing.expect(wire.parseToken(told[1].value) != null);
+    const not_told = registration.environment(untold);
+    try std.testing.expectEqual(@as(usize, 2), not_told.len);
+    try std.testing.expectEqualStrings("FX_MCP_CALL_SOCKET", not_told[0].name);
+    try std.testing.expectEqualStrings("FX_MCP_CALL_TOKEN", not_told[1].name);
+    try std.testing.expectEqualStrings(told[0].value, not_told[0].value);
+}
+
 test "a shell call's command reaches its MCP tool, and a forged token reaches nothing" {
     if (!supported) return error.SkipZigTest;
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
@@ -1886,8 +1912,8 @@ test "a shell call's command reaches its MCP tool, and a forged token reaches no
     var tool: FakeTool = .{};
     const registration = try register(tool.agentCapability(), null, "", .{});
     defer endCommandAndUnfollow(registration);
-    const variables = registration.environment();
-    try std.testing.expectEqualStrings(wire.socket_env, variables[0].name);
+    const variables = registration.environment(untold);
+    try std.testing.expectEqualStrings("FX_MCP_CALL_SOCKET", variables[0].name);
     const socket_path = variables[0].value;
     const token = wire.parseToken(variables[1].value).?;
 
@@ -1953,7 +1979,7 @@ test "a reply that waits for its client holds one copy of its result, and nothin
     var tool: FakeTool = .{ .result_bytes = result_bytes, .work_bytes = 8 * result_bytes };
     const registration = try register(tool.agentCapability(), null, "", .{});
     defer endCommandAndUnfollow(registration);
-    const variables = registration.environment();
+    const variables = registration.environment(untold);
     const token = wire.parseToken(variables[1].value).?;
 
     const io = std.testing.io;
@@ -1992,7 +2018,7 @@ test "a denied call does not run" {
     var tool: FakeTool = .{ .allow = false };
     const registration = try register(tool.agentCapability(), null, "", .{});
     defer endCommandAndUnfollow(registration);
-    const variables = registration.environment();
+    const variables = registration.environment(untold);
     const reply = try client.call(arena, std.testing.io, variables[0].value, wire.parseToken(variables[1].value).?, .{ .call = .{ .tool = "mcp_s_t", .arguments_json = "{}" } });
     try std.testing.expectEqual(wire.Status.denied, reply.header.status);
     try std.testing.expectEqualStrings("Denied by the test.", reply.bytes);
@@ -2007,7 +2033,7 @@ test "a failed permission check names the tool as visible escapes, not raw bytes
     var tool: FakeTool = .{ .fail = true };
     const registration = try register(tool.agentCapability(), null, "", .{});
     defer endCommandAndUnfollow(registration);
-    const variables = registration.environment();
+    const variables = registration.environment(untold);
     // The name is a word from a command line, so it can hold any byte.
     const reply = try client.call(arena, std.testing.io, variables[0].value, wire.parseToken(variables[1].value).?, .{ .call = .{ .tool = "mcp_s_\x1b]0;x\x07\x00t", .arguments_json = "{}" } });
     try std.testing.expectEqual(wire.Status.denied, reply.header.status);
@@ -2026,7 +2052,7 @@ test "a lookup answers without a permission check, and a forged token gets none"
     defer tool.gate.store(false, .release);
     const registration = try register(tool.agentCapability(), null, "", .{});
     defer endCommandAndUnfollow(registration);
-    const variables = registration.environment();
+    const variables = registration.environment(untold);
     const token = wire.parseToken(variables[1].value).?;
     for ([_]wire.Operation{ .{ .list = "linear" }, .{ .search = "open issues" }, .{ .help = "mcp_linear_list_issues" } }) |operation| {
         const reply = try client.call(arena, std.testing.io, variables[0].value, token, operation);
@@ -2053,9 +2079,9 @@ test "hello and info answer at once for the token's own command, with no check, 
     const subagent = try register(tool.agentCapability(), null, "", .{ .chat = "chat-b", .agent = "reviewer", .fx_version = "9.9.9" });
     var subagent_running = true;
     defer if (subagent_running) endCommandAndUnfollow(subagent);
-    const socket_path = try arena.dupe(u8, main_chat.environment()[0].value);
-    const main_token = wire.parseToken(main_chat.environment()[1].value).?;
-    const sub_token = wire.parseToken(subagent.environment()[1].value).?;
+    const socket_path = try arena.dupe(u8, main_chat.environment(untold)[0].value);
+    const main_token = wire.parseToken(main_chat.environment(untold)[1].value).?;
+    const sub_token = wire.parseToken(subagent.environment(untold)[1].value).?;
     const limits = try arena.print(",\"limits\":{{\"request_bytes\":{d},\"status_bytes\":{d},\"calls_in_flight\":{d},\"entries\":{d}}}", .{ wire.max_request_bytes, max_status_bytes, mcp_call.default_capacity, mcp_call.max_entries });
 
     // Each command hears about its own chat and agent, and only a session with MCP tools lists them.
@@ -2096,8 +2122,8 @@ test "a status shows, cleaned, on the row of the shell call that follows its com
     const registration = try register(tool.agentCapability(), .{ .shell_call = .{ .turn_id = 4, .call_id = "shell-1" } }, "", .{ .chat = "chat-a" });
     var running = true;
     defer if (running) endCommandAndUnfollow(registration);
-    const socket_path = try arena.dupe(u8, registration.environment()[0].value);
-    const token = wire.parseToken(registration.environment()[1].value).?;
+    const socket_path = try arena.dupe(u8, registration.environment(untold)[0].value);
+    const token = wire.parseToken(registration.environment(untold)[1].value).?;
 
     // Escapes show as text, line breaks as spaces, and the line is cut on a whole character.
     const set = try client.call(arena, std.testing.io, socket_path, token, .{ .status = "linking\n3/7 \x1b[31mred" });
@@ -2180,8 +2206,8 @@ test "a status or a call keeps its own copy of its row's shell call id, which th
         errdefer commandEnded(id);
         var request: PendingCall = .{
             .arena_state = .init(std.testing.allocator),
-            .socket_path = registration.environment()[0].value,
-            .token = wire.parseToken(registration.environment()[1].value).?,
+            .socket_path = registration.environment(untold)[0].value,
+            .token = wire.parseToken(registration.environment(untold)[1].value).?,
             .operation = operation,
         };
         defer request.arena_state.deinit();
@@ -2258,8 +2284,8 @@ test "a call after its command ended says why" {
     const first = try register(tool.agentCapability(), null, "", .{});
     const second = try register(tool.agentCapability(), null, "", .{});
     defer endCommandAndUnfollow(second);
-    const socket_path = try arena.dupe(u8, first.environment()[0].value);
-    const token = wire.parseToken(first.environment()[1].value).?;
+    const socket_path = try arena.dupe(u8, first.environment(untold)[0].value);
+    const token = wire.parseToken(first.environment(untold)[1].value).?;
     endCommandAndUnfollow(first);
     const reply = try client.call(arena, std.testing.io, socket_path, token, .{ .call = .{ .tool = "mcp_s_t", .arguments_json = "{}" } });
     try std.testing.expectEqual(wire.Status.refused, reply.header.status);
@@ -2290,7 +2316,7 @@ test "a command that leaves while its call waits for permission runs nothing" {
     var tool: FakeTool = .{};
     tool.gate.store(true, .release);
     const registration = try register(tool.agentCapability(), null, "", .{});
-    const variables = registration.environment();
+    const variables = registration.environment(untold);
     const address = try std.Io.net.UnixAddress.init(variables[0].value);
     const stream = try address.connect(io);
     var buffer: [512]u8 = undefined;
@@ -2316,8 +2342,8 @@ test "the bridge removes its socket after the last command ends" {
     const second = try register(tool.agentCapability(), null, "", .{});
     const id1 = commandId(first);
     const id2 = commandId(second);
-    const socket_path = try arena_state.allocator().dupe(u8, first.environment()[0].value);
-    try std.testing.expectEqualStrings(socket_path, second.environment()[0].value);
+    const socket_path = try arena_state.allocator().dupe(u8, first.environment(untold)[0].value);
+    try std.testing.expectEqualStrings(socket_path, second.environment(untold)[0].value);
     unfollow(first);
     unfollow(second);
     try std.Io.Dir.cwd().access(io, socket_path, .{});
@@ -2339,7 +2365,7 @@ test "a command that ends after its owner collected the bridge's stop starts no 
     // join at exit missed.
     const late = try register(tool.agentCapability(), null, "", .{});
     const late_id = commandId(late);
-    const socket_path = try arena_state.allocator().dupe(u8, late.environment()[0].value);
+    const socket_path = try arena_state.allocator().dupe(u8, late.environment(untold)[0].value);
     unfollow(late);
     try std.testing.expect(leaveStopForExit(io_mod.awakeMilliTimestamp() + 5_000));
     // The exit's stop of every child ends it after the collect.
@@ -2347,7 +2373,7 @@ test "a command that ends after its owner collected the bridge's stop starts no 
     try std.testing.expect(!closerLeftForTest());
     try std.Io.Dir.cwd().access(io, socket_path, .{});
     const next = try register(tool.agentCapability(), null, "", .{});
-    try std.testing.expectEqualStrings(socket_path, next.environment()[0].value);
+    try std.testing.expectEqualStrings(socket_path, next.environment(untold)[0].value);
     endCommandAndUnfollow(next);
     try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, socket_path, .{}));
 }
@@ -2391,7 +2417,7 @@ test "the bridge stops at once, and ends a silent client's connection with it" {
     const io = std.testing.io;
     var tool: FakeTool = .{};
     const registration = try register(tool.agentCapability(), null, "", .{});
-    const address = try std.Io.net.UnixAddress.init(registration.environment()[0].value);
+    const address = try std.Io.net.UnixAddress.init(registration.environment(untold)[0].value);
     const stream = try address.connect(io);
     defer stream.close(io);
     // The stop must find the connection inside its request-line wait, so wait
@@ -2418,7 +2444,7 @@ test "a client that stays connected after its lookup does not hold the bridge's 
     const registration = try register(tool.agentCapability(), null, "", .{});
     var stopped = false;
     errdefer if (!stopped) endCommandAndUnfollow(registration);
-    const variables = registration.environment();
+    const variables = registration.environment(untold);
     const address = try std.Io.net.UnixAddress.init(variables[0].value);
     const stream = try address.connect(io);
     defer stream.close(io);
@@ -2497,8 +2523,8 @@ test "a command's call runs after its shell call returns, and only a shell call 
     const registration = try register(tool.agentCapability(), null, "", .{});
     const id = commandId(registration);
     errdefer commandEnded(id);
-    const socket_path = try arena.dupe(u8, registration.environment()[0].value);
-    const token = wire.parseToken(registration.environment()[1].value).?;
+    const socket_path = try arena.dupe(u8, registration.environment(untold)[0].value);
+    const token = wire.parseToken(registration.environment(untold)[1].value).?;
     unfollow(registration);
 
     // No shell call follows the command, and no turn runs: the call runs (B13).
@@ -2660,7 +2686,7 @@ test "a request that waits for a turn runs nothing when its command ends or its 
 
     const leaving = try register(tool.agentCapability(), null, "", .{});
     defer endCommandAndUnfollow(leaving);
-    const variables = leaving.environment();
+    const variables = leaving.environment(untold);
     const address = try std.Io.net.UnixAddress.init(variables[0].value);
     const stream = try address.connect(io);
     var buffer: [512]u8 = undefined;
@@ -2703,8 +2729,8 @@ test "an agent that ends before its commands lets their requests go, refuses lat
     unfollow(second);
     const first_id = commandId(first);
     const second_id = commandId(second);
-    const socket_path = try arena.dupe(u8, first.environment()[0].value);
-    const first_token = wire.parseToken(first.environment()[1].value).?;
+    const socket_path = try arena.dupe(u8, first.environment(untold)[0].value);
+    const first_token = wire.parseToken(first.environment(untold)[1].value).?;
     var calls: [2]PendingCall = undefined;
     var threads: [2]std.Thread = undefined;
     try startCalls(calls[0..1], threads[0..1], first);
@@ -2737,7 +2763,7 @@ test "an agent that ends before its commands lets their requests go, refuses lat
     try std.testing.expectEqual(@as(u32, 0), waiting.calls.load(.acquire));
 
     // Another agent's command still runs its calls.
-    const kept = try client.call(arena, io, socket_path, wire.parseToken(keeper.environment()[1].value).?, .{ .call = .{ .tool = "mcp_s_t", .arguments_json = "{}" } });
+    const kept = try client.call(arena, io, socket_path, wire.parseToken(keeper.environment(untold)[1].value).?, .{ .call = .{ .tool = "mcp_s_t", .arguments_json = "{}" } });
     try std.testing.expectEqual(wire.Status.ok, kept.header.status);
 }
 
@@ -2773,7 +2799,7 @@ test "a command that ends while its request is in its check returns at once, and
     tool.gate.store(true, .release);
     const registration = try register(tool.agentCapability(), null, "", .{});
     const id = commandId(registration);
-    const socket_path = try arena_state.allocator().dupe(u8, registration.environment()[0].value);
+    const socket_path = try arena_state.allocator().dupe(u8, registration.environment(untold)[0].value);
     var calls: [1]PendingCall = undefined;
     var threads: [1]std.Thread = undefined;
     try startCalls(&calls, &threads, registration);
@@ -2802,7 +2828,7 @@ test "a shell call that stops following its ended command waits for the command'
     tool.long_call.store(true, .release);
     tool.linger.store(true, .release);
     const registration = try register(tool.agentCapability(), null, "", .{});
-    const socket_path = try arena_state.allocator().dupe(u8, registration.environment()[0].value);
+    const socket_path = try arena_state.allocator().dupe(u8, registration.environment(untold)[0].value);
     var calls: [1]PendingCall = undefined;
     var threads: [1]std.Thread = undefined;
     try startCalls(&calls, &threads, registration);
@@ -2836,7 +2862,7 @@ test "a shell call that stops following an ended command returns at once while t
     var tool: FakeTool = .{};
     tool.gate.store(true, .release);
     const registration = try register(tool.agentCapability(), null, "", .{});
-    const socket_path = try arena_state.allocator().dupe(u8, registration.environment()[0].value);
+    const socket_path = try arena_state.allocator().dupe(u8, registration.environment(untold)[0].value);
     var calls: [1]PendingCall = undefined;
     var threads: [1]std.Thread = undefined;
     try startCalls(&calls, &threads, registration);
@@ -2994,7 +3020,7 @@ test "each check of a command's request is given the user's requests that its sh
     defer endCommandAndUnfollow(registration);
     // The bridge keeps its own copy.
     @memset(&intent_buffer, 'x');
-    const reply = try client.call(arena, std.testing.io, registration.environment()[0].value, wire.parseToken(registration.environment()[1].value).?, .{ .call = .{ .tool = "mcp_s_t", .arguments_json = "{}" } });
+    const reply = try client.call(arena, std.testing.io, registration.environment(untold)[0].value, wire.parseToken(registration.environment(untold)[1].value).?, .{ .call = .{ .tool = "mcp_s_t", .arguments_json = "{}" } });
     try std.testing.expectEqual(wire.Status.ok, reply.header.status);
     try std.testing.expectEqualStrings("current_request: post the summary\n", tool.last_intent[0..tool.last_intent_len.load(.acquire)]);
 }
@@ -3021,8 +3047,8 @@ fn startCalls(calls: []PendingCall, threads: []std.Thread, registration: *Regist
     const io = io_mod.getIo();
     for (calls) |*pending| pending.* = .{
         .arena_state = .init(std.testing.allocator),
-        .socket_path = registration.environment()[0].value,
-        .token = wire.parseToken(registration.environment()[1].value).?,
+        .socket_path = registration.environment(untold)[0].value,
+        .token = wire.parseToken(registration.environment(untold)[1].value).?,
     };
     errdefer for (calls) |*pending| pending.arena_state.deinit();
     var started: usize = 0;
@@ -3189,7 +3215,7 @@ test "a client past the most connections the bridge serves waits until one ends,
     var tool: FakeTool = .{};
     const registration = try register(tool.agentCapability(), null, "", .{});
     defer endCommandAndUnfollow(registration);
-    const variables = registration.environment();
+    const variables = registration.environment(untold);
     const address = try std.Io.net.UnixAddress.init(variables[0].value);
     // Silent clients take every connection while they wait to send.
     var silent: [max_connections]std.Io.net.Stream = undefined;
@@ -3225,7 +3251,7 @@ test "a reply its client stops reading is given up after the stall limit, and fr
     var tool: FakeTool = .{ .result_bytes = 8 * 1024 * 1024 };
     const registration = try register(tool.agentCapability(), null, "", .{});
     defer endCommandAndUnfollow(registration);
-    const variables = registration.environment();
+    const variables = registration.environment(untold);
     const address = try std.Io.net.UnixAddress.init(variables[0].value);
     const stream = try address.connect(io);
     defer stream.close(io);
@@ -3291,7 +3317,7 @@ test "a queued request whose client leaves gives up its place and never runs" {
     defer releaseHold(&tool);
     try waitForAtLeast(&tool.calls, mcp_call.default_capacity);
 
-    const variables = registration.environment();
+    const variables = registration.environment(untold);
     const address = try std.Io.net.UnixAddress.init(variables[0].value);
     const stream = try address.connect(io);
     var buffer: [512]u8 = undefined;
@@ -3330,7 +3356,7 @@ test "a queued call let go after the core starts it, but before its task runs it
     defer releaseHold(&tool);
     try waitForAtLeast(&tool.calls, mcp_call.default_capacity);
 
-    const variables = registration.environment();
+    const variables = registration.environment(untold);
     const address = try std.Io.net.UnixAddress.init(variables[0].value);
     const stream = try address.connect(io);
     var open = true;
@@ -3366,7 +3392,7 @@ test "the bridge holds the lock on its live file while it runs, and removes the 
     var ended = false;
     defer if (!ended) endCommandAndUnfollow(registration);
     var path_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    const live_path = wire.livePath(&path_buffer, registration.environment()[0].value).?;
+    const live_path = wire.livePath(&path_buffer, registration.environment(untold)[0].value).?;
     const live = try std.Io.Dir.cwd().openFile(io, live_path, .{});
     defer live.close(io);
     // A client's shared lock fails while fx runs.

@@ -563,7 +563,7 @@ pub fn Runtime(comptime App: type) type {
                             .gateway => credentials.missing_interactive_credential_message,
                             .codex => credentials.missing_chatgpt_interactive_credential_message,
                             .grok => credentials.missing_grok_interactive_credential_message,
-                            .google => "Google authentication is unavailable.",
+                            .google => credentials.missingGoogleInteractiveMessage(app.alloc),
                             .configured => blk: {
                                 configured_body = try configuredMissingText(app, provider);
                                 break :blk configured_body.?;
@@ -601,7 +601,7 @@ pub fn Runtime(comptime App: type) type {
                     .body = if (configured_body) |body|
                         body
                     else if (provider == .google)
-                        "Google authentication is unavailable."
+                        credentials.missingGoogleInteractiveMessage(app.alloc)
                     else if (provider == .grok)
                         credentials.missing_grok_interactive_credential_message
                     else
@@ -745,13 +745,17 @@ pub fn Runtime(comptime App: type) type {
                 if (key_deleted) {
                     try writeAuthNotice(app, .{ .topic = "auth", .tone = .neutral, .body = "Signed out of Google." });
                 }
+                const others_saved = google_oauth.savedWithoutActive(app.alloc);
                 if (local.local_deleted) {
                     try writeAuthNotice(app, .{
                         .topic = "auth",
                         .tone = .neutral,
                         .body = "Signed out on this device. Disconnecting your Google Account...",
                     });
-                } else if (!key_deleted and !key_delete_failed) {
+                }
+                if (others_saved) {
+                    try writeAuthNotice(app, .{ .topic = "auth", .tone = .neutral, .body = credentials.google_others_saved_interactive_message });
+                } else if (!local.local_deleted and !key_deleted and !key_delete_failed) {
                     try writeAuthNotice(app, .{
                         .topic = "auth",
                         .tone = .neutral,
@@ -805,7 +809,12 @@ pub fn Runtime(comptime App: type) type {
                     .body = "Signed out of Google.",
                 });
             }
-            if (!plan_deleted and !key_deleted and !key_delete_failed) {
+            // No account becomes active after a sign-out; the person picks one.
+            const others_saved = google_oauth.savedWithoutActive(app.alloc);
+            if (others_saved) {
+                try writeAuthNotice(app, .{ .topic = "auth", .tone = .neutral, .body = credentials.google_others_saved_interactive_message });
+            }
+            if (!plan_deleted and !key_deleted and !key_delete_failed and !others_saved) {
                 try writeAuthNotice(app, .{
                     .topic = "auth",
                     .tone = .neutral,
@@ -1489,6 +1498,8 @@ pub fn Runtime(comptime App: type) type {
                         var request = taken;
                         defer request.deinit(app.alloc);
                         sign_in_trace.record(.team_sso, true, "outcome=failed err={s}", .{@errorName(err)});
+                    } else {
+                        sign_in_trace.record(.sign_in, true, "outcome=failed source={t} err={s}", .{ sign_in_source, @errorName(err) });
                     }
                     _ = app.auth.popPickerStage(app.alloc);
                     // Requests wait for this sign-in, on screen or hidden, and
@@ -1777,11 +1788,19 @@ pub fn Runtime(comptime App: type) type {
                     .tone = .@"error",
                     .body = "The AI Gateway refused that API key. Nothing was stored.",
                 }, true),
-                .gateway_unavailable => try app.writeDomainNotice(.{
-                    .topic = "auth",
-                    .tone = .@"error",
-                    .body = "Could not verify that API key with AI Gateway. Nothing was stored.",
-                }, true),
+                .gateway_unavailable => |cause| {
+                    const reason = if (cause) |err| auth_runtime.signInFailureReason(.stored_key, err) else null;
+                    const body = if (reason) |text|
+                        try app.alloc.print("Could not verify that API key with AI Gateway: {s}. Nothing was stored.", .{text})
+                    else
+                        try app.alloc.dupe(u8, "Could not verify that API key with AI Gateway. Nothing was stored.");
+                    defer app.alloc.free(body);
+                    try app.writeDomainNotice(.{
+                        .topic = "auth",
+                        .tone = .@"error",
+                        .body = body,
+                    }, true);
+                },
                 .store_unsupported_for_keychain => try app.writeDomainNotice(.{
                     .topic = "auth",
                     .tone = .@"error",
@@ -2747,7 +2766,7 @@ pub fn Runtime(comptime App: type) type {
                         else if (target == .grok)
                             "Run fx login grok, then try switching again."
                         else if (target == .google)
-                            "Google authentication is unavailable."
+                            credentials.missingGoogleInteractiveMessage(app.alloc)
                         else
                             credentials.missing_interactive_credential_message,
                     }, true);
@@ -3466,7 +3485,7 @@ pub fn Runtime(comptime App: type) type {
         /// A renewal that switched account authority is dropped; the next
         /// prompt's own check then reports the change.
         pub fn adoptRenewedCredential(app: *App, renewed: *const credentials.Credential) !void {
-            if (app.auth.preparedCredentialChange(renewed.*) == .authority) {
+            if (app.auth.storedCredentialChange(renewed.*) == .authority) {
                 debug_trace.logf("auth", "renewed credential dropped reason=authority_changed source={t}", .{renewed.source});
                 return;
             }
@@ -4003,6 +4022,9 @@ pub fn Runtime(comptime App: type) type {
             if (failure.source == .google_subscription and failure.damaged_google_session) {
                 return alloc.dupe(u8, credentials.google_session_damaged_message);
             }
+            if (failure.no_active_google_account) {
+                return alloc.dupe(u8, credentials.no_active_google_account_interactive_message);
+            }
             const source_label = credentials.sourceLabel(failure.source);
             return switch (failure.reason) {
                 .invalid_credential => alloc.print(
@@ -4091,13 +4113,13 @@ pub fn Runtime(comptime App: type) type {
                 switch (err) {
                     error.ChatGptAuthorizationFailed => .{ .topic = "auth", .tone = .@"error", .body = "Codex sign-in was denied. The current credential is unchanged." },
                     error.ChatGptLoginTimedOut, error.LoginTimedOut => .{ .topic = "auth", .tone = .warning, .body = "Codex sign-in expired. The current credential is unchanged; run /login to try again." },
-                    else => .{ .topic = "auth", .tone = .@"error", .body = "Codex sign-in failed. The current credential is unchanged." },
+                    else => return writeSignInFailed(app, "Codex", source, err),
                 }
             else if (source == .grok_subscription)
                 switch (err) {
                     error.GrokAuthorizationFailed => .{ .topic = "auth", .tone = .@"error", .body = "Grok sign-in was denied. The current credential is unchanged." },
                     error.GrokLoginTimedOut, error.LoginTimedOut => .{ .topic = "auth", .tone = .warning, .body = "Grok sign-in expired. The current credential is unchanged; run /login to try again." },
-                    else => .{ .topic = "auth", .tone = .@"error", .body = "Grok sign-in failed. The current credential is unchanged." },
+                    else => return writeSignInFailed(app, "Grok", source, err),
                 }
             else if (source == .google_subscription)
                 switch (err) {
@@ -4106,16 +4128,27 @@ pub fn Runtime(comptime App: type) type {
                     error.GoogleOAuthStateMismatch => .{ .topic = "auth", .tone = .@"error", .body = "Google sign-in could not be verified. The current credential is unchanged." },
                     error.GoogleAuthorizationFailed => .{ .topic = "auth", .tone = .@"error", .body = "Google sign-in was denied. The current credential is unchanged." },
                     error.LoginTimedOut => .{ .topic = "auth", .tone = .warning, .body = "Google sign-in timed out. The current credential is unchanged; run /login to try again." },
-                    else => .{ .topic = "auth", .tone = .@"error", .body = "Google sign-in failed. The current credential is unchanged." },
+                    else => return writeSignInFailed(app, "Google", source, err),
                 }
             else switch (err) {
                 error.ClientIdMissing => .{ .topic = "auth", .tone = .@"error", .body = "fx login is not configured yet. The current credential is unchanged." },
                 error.AccessDenied => .{ .topic = "auth", .tone = .@"error", .body = "Vercel sign-in was denied. The current credential is unchanged." },
                 error.TeamRequestFailed => .{ .topic = "auth", .tone = .@"error", .body = "Your Vercel teams could not be loaded. The current credential is unchanged." },
                 error.ExpiredToken, error.LoginTimedOut => .{ .topic = "auth", .tone = .warning, .body = "The Vercel sign-in code expired. The current credential is unchanged; run /login to try again." },
-                else => .{ .topic = "auth", .tone = .@"error", .body = "Vercel sign-in failed. The current credential is unchanged." },
+                else => return writeSignInFailed(app, "Vercel", source, err),
             };
             try writeAuthNotice(app, notice);
+        }
+
+        /// "<label> sign-in failed", with the reason when fx has words for it
+        /// (`auth_runtime.signInFailureReason`).
+        fn writeSignInFailed(app: *App, label: []const u8, source: credentials.Source, err: anyerror) !void {
+            const body = if (auth_runtime.signInFailureReason(source, err)) |reason|
+                try app.alloc.print("{s} sign-in failed: {s}. The current credential is unchanged.", .{ label, reason })
+            else
+                try app.alloc.print("{s} sign-in failed. The current credential is unchanged.", .{label});
+            defer app.alloc.free(body);
+            try writeAuthNotice(app, .{ .topic = "auth", .tone = .@"error", .body = body });
         }
 
         fn writeAuthNotice(app: *App, notice: types.SemanticNotice) !void {
@@ -6712,6 +6745,21 @@ test "team change on an active fx login reloads and remembers the selected crede
     try std.testing.expectEqual(credentials.Source.fx_login, app.last_preference_source.?);
 }
 
+test "trace keeps the DNS error for a failed sign-in" {
+    sign_in_trace.reset();
+    defer sign_in_trace.reset();
+    var app: TestApp = .{};
+    defer app.deinit();
+    app.auth.sign_in_transition = .{ .failed = error.NameServerFailure };
+
+    try Runtime(TestApp).collectSignInFacts(&app, (&app).agent());
+
+    var events: [1]sign_in_trace.Event = undefined;
+    try std.testing.expectEqual(@as(usize, 1), sign_in_trace.snapshotFailures(&events));
+    try std.testing.expectEqualStrings("sign_in", events[0].name());
+    try std.testing.expectEqualStrings("outcome=failed source=fx_login err=NameServerFailure", events[0].detail());
+}
+
 test "teamless direct login does not activate or persist an unvalidated authority" {
     var app: TestApp = .{};
     defer app.deinit();
@@ -6775,6 +6823,40 @@ test "cancelled login and rejected API key do not persist a source" {
 
     try std.testing.expectEqual(@as(usize, 0), app.preference_write_count);
     try std.testing.expectEqual(credentials.Source.ai_gateway_api_key, app.auth.active_source.?);
+}
+
+test "a Vercel sign-in that could not look up its server says DNS lookup failed" {
+    var app: TestApp = .{};
+    defer app.deinit();
+    app.auth.sign_in_transition = .{ .failed = error.NameServerFailure };
+
+    try Runtime(TestApp).collectSignInFacts(&app, (&app).agent());
+
+    try std.testing.expect(std.mem.find(u8, app.transcript.items, "Vercel sign-in failed: DNS lookup failed. The current credential is unchanged.") != null);
+}
+
+test "an API key check that could not look up AI Gateway says DNS lookup failed and stores nothing" {
+    var app: TestApp = .{};
+    defer app.deinit();
+
+    try Runtime(TestApp).applyApiKeySaveResult(&app, (&app).agent(), .{ .gateway_unavailable = error.NameServerFailure });
+    try std.testing.expect(std.mem.find(u8, app.transcript.items, "Could not verify that API key with AI Gateway: DNS lookup failed. Nothing was stored.") != null);
+
+    try Runtime(TestApp).applyApiKeySaveResult(&app, (&app).agent(), .{ .gateway_unavailable = null });
+    try std.testing.expect(std.mem.find(u8, app.transcript.items, "Could not verify that API key with AI Gateway. Nothing was stored.") != null);
+    try std.testing.expectEqual(@as(usize, 0), app.preference_write_count);
+}
+
+test "a denied Vercel sign-in and one fx has no words for keep their notices" {
+    var app: TestApp = .{};
+    defer app.deinit();
+    app.auth.sign_in_transition = .{ .failed = error.AccessDenied };
+    try Runtime(TestApp).collectSignInFacts(&app, (&app).agent());
+    try std.testing.expect(std.mem.find(u8, app.transcript.items, "Vercel sign-in was denied. The current credential is unchanged.") != null);
+
+    app.auth.sign_in_transition = .{ .failed = error.OAuthRequestFailed };
+    try Runtime(TestApp).collectSignInFacts(&app, (&app).agent());
+    try std.testing.expect(std.mem.find(u8, app.transcript.items, "Vercel sign-in failed. The current credential is unchanged.") != null);
 }
 
 test "gemini API key save writes notice, remembers gemini_api_key preference, and reports store failure" {
@@ -7940,6 +8022,62 @@ test "Google sign-in code entry warns on state mismatch and keeps entry open" {
     try std.testing.expect(app.auth.sign_in_entry_active);
     try std.testing.expect(app.auth.sign_in_code_entry_active);
     try std.testing.expect(std.mem.find(u8, app.transcript.items, "different sign-in attempt") != null);
+}
+
+test "/logout google of the active account of two leaves no account active and says how to choose one" {
+    const dpop = @import("../auth/dpop.zig");
+    const google_session = @import("../auth/google_session.zig");
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    var env = try StartupCredentialTestEnv.install(alloc, &.{
+        .{ "HOME", home },
+        .{ "FX_DISABLE_KEYCHAIN", "1" },
+    });
+    defer env.deinit(alloc);
+    const SaveTwo = struct {
+        fn run(a: std.mem.Allocator) !void {
+            const seed: [dpop.seed_bytes]u8 = @splat(0x42);
+            const encoded_key = try dpop.encodeSecretKeyAlloc(a, try dpop.keyPairFromSeed(seed));
+            defer a.free(encoded_key);
+            var mutation = try google_session.beginMutation(a);
+            defer mutation.deinit(a);
+            var record = google_session.Record{};
+            defer record.deinit(a);
+            // A, then B, which the newest sign-in makes active.
+            for ([_][]const u8{ "sub-a", "sub-b" }) |sub| try record.upsertAccount(a, .{
+                .subject = sub,
+                .email = "u@example.com",
+                .client_id = "cid",
+                .refresh_token = "1//refresh-secret",
+                .refresh_token_expires_at_s = 1_900_000_000,
+                .access_token = "ya29.access",
+                .access_token_expires_at_s = 1_900_000_000,
+                .dpop_private_key = encoded_key,
+                .dpop_nonce = null,
+                .granted_scopes = &.{"openid"},
+            }, true);
+            try mutation.save(a, record);
+        }
+    };
+
+    for ([_]bool{ false, true }) |disconnect| {
+        try SaveTwo.run(alloc);
+        var app: TestApp = .{};
+        defer app.deinit();
+        app.auth.active_source = .google_subscription;
+        try Runtime(TestApp).logoutGoogleWithOptions(&app, (&app).agent(), disconnect);
+        try std.testing.expect((try google_session.loadActiveAccount(alloc)) == null);
+        var saved = (try google_session.load(alloc)).?;
+        defer saved.deinit(alloc);
+        try std.testing.expect(saved.findAccount("sub-a") != null);
+        try std.testing.expect(saved.findAccount("sub-b") == null);
+        try std.testing.expect(std.mem.find(u8, app.transcript.items, credentials.google_others_saved_interactive_message) != null);
+        try std.testing.expect(std.mem.find(u8, app.transcript.items, "No Google API key found.") == null);
+        try std.testing.expect(std.mem.find(u8, app.transcript.items, "No Google Account session found.") == null);
+    }
 }
 
 test "logout google reconciles auth and starts remote revocation when Gemini key delete fails" {

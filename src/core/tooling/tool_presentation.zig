@@ -226,6 +226,116 @@ pub fn subagentStreamedAction(json: []const u8) ?[]const u8 {
     return streamedStringField(json, "action", 1, 2);
 }
 
+/// The `agent` a `subagent` call names in parsed JSON arguments: top-level or
+/// inside `request`.
+pub fn parsedSubagentAgent(args: std.json.ObjectMap) ?[]const u8 {
+    return parsedFieldInObjectOrRequest(args, "agent");
+}
+
+fn parsedFieldInObjectOrRequest(args: std.json.ObjectMap, key: []const u8) ?[]const u8 {
+    if (tool_args.optionalStringArg(args, key)) |value| {
+        const trimmed = std.mem.trim(u8, value, " \t\r\n");
+        if (trimmed.len > 0) return trimmed;
+    }
+    if (args.get("request")) |request_value| {
+        if (request_value == .object) {
+            if (tool_args.optionalStringArg(request_value.object, key)) |value| {
+                const trimmed = std.mem.trim(u8, value, " \t\r\n");
+                if (trimmed.len > 0) return trimmed;
+            }
+        }
+    }
+    return null;
+}
+
+pub const pending_read_label = "Preparing to read";
+pub const pending_write_bare_label = "Writing a file";
+const pending_write_target_label = "Writing";
+pub const pending_edit_bare_label = "Writing an edit";
+pub const pending_edit_target_label = "Writing an edit for";
+const pending_match_label = "Preparing to match";
+const pending_search_label = "Preparing to search";
+pub const pending_fetch_label = "Preparing to fetch";
+const pending_web_search_bare_label = "Preparing a web search";
+const pending_web_search_target_label = "Preparing a web search for";
+pub const pending_command_label = "Writing a command";
+const pending_monitor_label = "Preparing to monitor";
+pub const pending_toolbox_label = "Preparing a tool call";
+const pending_skill_install_bare_label = "Preparing to install a skill";
+const pending_skill_install_target_label = "Preparing to install skill";
+pub const pending_subagent_bare_label = "Preparing a subagent request";
+pub const pending_subagent_target_label = "Preparing a request for";
+const pending_question_label = "Writing a question";
+const pending_vision_label = "Preparing to inspect";
+const pending_output_read_bare_label = "Preparing to read output";
+
+const pending_open_label = "Preparing to open";
+const pending_skill_resource_label = "Preparing to read skill resource";
+const pending_run_label = "Preparing to run";
+const pending_list_label = "Preparing to list";
+pub const pending_mcp_label = "Preparing to use";
+
+/// The model is preparing the request. A provider-run call is already active.
+pub fn pendingActionLabel(
+    tool_name: []const u8,
+    activity_kind: ?types.ToolActivityKind,
+    provider_executed: bool,
+    active_label: ?[]const u8,
+) []const u8 {
+    if (provider_executed) return active_label orelse "Searching";
+    if (std.mem.eql(u8, tool_name, "read_file")) return pending_read_label;
+    if (std.mem.eql(u8, tool_name, "write_file")) return pending_write_bare_label;
+    if (std.mem.eql(u8, tool_name, "edit_file")) return pending_edit_bare_label;
+    if (std.mem.eql(u8, tool_name, "glob_files")) return pending_match_label;
+    if (std.mem.eql(u8, tool_name, "grep_files")) return pending_search_label;
+    if (std.mem.eql(u8, tool_name, "web_fetch")) return pending_fetch_label;
+    if (std.mem.eql(u8, tool_name, "web_search")) return pending_web_search_bare_label;
+    if (std.mem.eql(u8, tool_name, "shell") or std.mem.eql(u8, tool_name, "run_command")) return pending_command_label;
+    if (std.mem.eql(u8, tool_name, "monitor")) return pending_monitor_label;
+    if (toolbox.isCall(tool_name)) return pending_toolbox_label;
+    if (std.mem.eql(u8, tool_name, "install_skill")) return pending_skill_install_bare_label;
+    if (std.mem.eql(u8, tool_name, "subagent")) return pending_subagent_bare_label;
+    if (std.mem.eql(u8, tool_name, "ask_user_question")) return pending_question_label;
+    if (std.mem.eql(u8, tool_name, "vision")) return pending_vision_label;
+    if (std.mem.eql(u8, tool_name, "read_tool_result")) return pending_output_read_bare_label;
+    return switch (activity_kind orelse return pending_toolbox_label) {
+        .read => pending_read_label,
+        .list => pending_match_label,
+        .write => pending_write_bare_label,
+        .edit => pending_edit_bare_label,
+        .open => pending_open_label,
+        .command => pending_command_label,
+        .subagent => pending_subagent_bare_label,
+        .mcp => pending_mcp_label,
+        .ask => pending_question_label,
+    };
+}
+
+/// Adapts a bare preparing label (such as from `preflight`) when a target
+/// arrives in place, leaving non-pending executing labels untouched.
+pub fn pendingActionLabelForTarget(action_label: []const u8, has_target: bool) []const u8 {
+    if (!has_target) return action_label;
+    if (std.mem.eql(u8, action_label, pending_edit_bare_label)) return pending_edit_target_label;
+    if (std.mem.eql(u8, action_label, pending_write_bare_label)) return pending_write_target_label;
+    if (std.mem.eql(u8, action_label, pending_subagent_bare_label)) return pending_subagent_target_label;
+    if (std.mem.eql(u8, action_label, pending_web_search_bare_label)) return pending_web_search_target_label;
+    if (std.mem.eql(u8, action_label, pending_skill_install_bare_label)) return pending_skill_install_target_label;
+    if (std.mem.eql(u8, action_label, pending_output_read_bare_label)) return pending_read_label;
+    return action_label;
+}
+
+/// Preparing verb for a `toolbox` call once its action (`open`, `run`, `search`)
+/// is known, before execution starts.
+pub fn pendingToolboxActionLabel(action_label: []const u8) []const u8 {
+    if (std.mem.eql(u8, action_label, "Opening") or std.mem.eql(u8, action_label, "Loading")) return pending_open_label;
+    if (std.mem.eql(u8, action_label, "Reading skill resource")) return pending_skill_resource_label;
+    if (std.mem.eql(u8, action_label, mcp_using_label)) return pending_mcp_label;
+    if (std.mem.eql(u8, action_label, "Running")) return pending_run_label;
+    if (std.mem.eql(u8, action_label, "Listing")) return pending_list_label;
+    if (std.mem.eql(u8, action_label, "Searching")) return pending_search_label;
+    return pending_toolbox_label;
+}
+
 /// The value a builtin call's row names, read from its arguments while they
 /// still stream in: the top-level string its label kind names, such as a
 /// read's `path` or a web search's `query`. Null until that value is a
@@ -3728,5 +3838,69 @@ test "formatShortSafeTarget names a fetch's URL without a password or a credenti
         });
         defer alloc.free(target);
         try std.testing.expectEqualStrings(case.shown, target);
+    }
+}
+
+test "tool requests use action labels with and without a target, without trailing dots" {
+    const cases = [_]struct {
+        tool: []const u8,
+        kind: ?types.ToolActivityKind = null,
+        bare: []const u8,
+        with_target: []const u8,
+    }{
+        .{ .tool = "edit_file", .bare = "Writing an edit", .with_target = "Writing an edit for" },
+        .{ .tool = "write_file", .bare = "Writing a file", .with_target = "Writing" },
+        .{ .tool = "shell", .bare = "Writing a command", .with_target = "Writing a command" },
+        .{ .tool = "run_command", .bare = "Writing a command", .with_target = "Writing a command" },
+        .{ .tool = "read_file", .bare = "Preparing to read", .with_target = "Preparing to read" },
+        .{ .tool = "grep_files", .bare = "Preparing to search", .with_target = "Preparing to search" },
+        .{ .tool = "glob_files", .bare = "Preparing to match", .with_target = "Preparing to match" },
+        .{ .tool = "web_fetch", .bare = "Preparing to fetch", .with_target = "Preparing to fetch" },
+        .{ .tool = "web_search", .bare = "Preparing a web search", .with_target = "Preparing a web search for" },
+        .{ .tool = "subagent", .bare = "Preparing a subagent request", .with_target = "Preparing a request for" },
+        .{ .tool = toolbox.tool_name, .bare = "Preparing a tool call", .with_target = "Preparing a tool call" },
+        .{ .tool = "ask_user_question", .bare = "Writing a question", .with_target = "Writing a question" },
+        .{ .tool = "monitor", .bare = "Preparing to monitor", .with_target = "Preparing to monitor" },
+        .{ .tool = "install_skill", .bare = "Preparing to install a skill", .with_target = "Preparing to install skill" },
+        .{ .tool = "vision", .bare = "Preparing to inspect", .with_target = "Preparing to inspect" },
+        .{ .tool = "read_tool_result", .bare = "Preparing to read output", .with_target = "Preparing to read" },
+        .{ .tool = "custom_unknown", .kind = null, .bare = "Preparing a tool call", .with_target = "Preparing a tool call" },
+        .{ .tool = "custom_mcp", .kind = .mcp, .bare = "Preparing to use", .with_target = "Preparing to use" },
+        .{ .tool = "custom_edit", .kind = .edit, .bare = "Writing an edit", .with_target = "Writing an edit for" },
+        .{ .tool = "custom_write", .kind = .write, .bare = "Writing a file", .with_target = "Writing" },
+        .{ .tool = "custom_subagent", .kind = .subagent, .bare = "Preparing a subagent request", .with_target = "Preparing a request for" },
+    };
+    for (cases) |case| {
+        const bare = pendingActionLabel(case.tool, case.kind, false, null);
+        const target = pendingActionLabelForTarget(bare, true);
+        try std.testing.expectEqualStrings(case.bare, bare);
+        try std.testing.expectEqualStrings(case.with_target, target);
+        try std.testing.expectEqualStrings(bare, pendingActionLabelForTarget(bare, false));
+        try std.testing.expect(!std.mem.startsWith(u8, bare, "Pending"));
+        try std.testing.expect(!std.mem.startsWith(u8, target, "Pending"));
+        try std.testing.expect(!std.mem.endsWith(u8, bare, "."));
+        try std.testing.expect(!std.mem.endsWith(u8, target, "."));
+        try std.testing.expect(!std.mem.endsWith(u8, bare, "…"));
+        try std.testing.expect(!std.mem.endsWith(u8, target, "…"));
+    }
+    try std.testing.expectEqualStrings("Searching", pendingActionLabel("exa_search", .read, true, "Searching"));
+    try std.testing.expectEqualStrings("Writing", pendingActionLabelForTarget("Writing", true));
+    try std.testing.expectEqualStrings("Reading", pendingActionLabelForTarget("Reading", false));
+
+    const toolbox_cases = [_]struct { active: []const u8, pending: []const u8 }{
+        .{ .active = "Opening", .pending = "Preparing to open" },
+        .{ .active = "Loading", .pending = "Preparing to open" },
+        .{ .active = "Reading skill resource", .pending = "Preparing to read skill resource" },
+        .{ .active = mcp_using_label, .pending = "Preparing to use" },
+        .{ .active = "Running", .pending = "Preparing to run" },
+        .{ .active = "Listing", .pending = "Preparing to list" },
+        .{ .active = "Searching", .pending = "Preparing to search" },
+        .{ .active = "Other", .pending = "Preparing a tool call" },
+    };
+    for (toolbox_cases) |case| {
+        const got = pendingToolboxActionLabel(case.active);
+        try std.testing.expectEqualStrings(case.pending, got);
+        try std.testing.expect(!std.mem.startsWith(u8, got, "Pending"));
+        try std.testing.expect(!std.mem.endsWith(u8, got, "."));
     }
 }

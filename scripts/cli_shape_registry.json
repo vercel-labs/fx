@@ -149,6 +149,14 @@
       "job": "integration",
       "stability": "experimental"
     },
+    "FX_SOCKET": {
+      "job": "integration",
+      "stability": "experimental"
+    },
+    "FX_TOKEN": {
+      "job": "integration",
+      "stability": "experimental"
+    },
     "FX_SKILL_SYMLINK_AUTHORITIES": {
       "job": "setting-override",
       "stability": "internal",
@@ -188,6 +196,10 @@
       "stability": "internal"
     },
     "FX_TEST_APPROVAL_SCREEN_FAIL": {
+      "job": "test",
+      "stability": "internal"
+    },
+    "FX_TEST_AUTHORITATIVE_START_RELEASE": {
       "job": "test",
       "stability": "internal"
     },
@@ -659,6 +671,7 @@
     "LC_TERMINAL_VERSION",
     "NO_COLOR",
     "PATH",
+    "PREFIX",
     "REX_BIN_DIR",
     "REX_BLOCK",
     "REX_SERVER",

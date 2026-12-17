@@ -629,6 +629,7 @@ const PendingToolProgress = struct {
     tool_name: []u8,
     text: ?[]u8 = null,
     visible: bool = false,
+    provisional_only: bool = false,
     stream_started: bool = false,
     /// When plain text output last showed the call's command's status line,
     /// on the awake clock, or 0 before the first (`writeCommandStatusLine`).
@@ -2257,6 +2258,7 @@ fn missingCredentialResult(
 ) !PromptRunResult {
     const status = auth_runtime.StatusSnapshot{
         .required_source = auth_runtime.requestedSource(provider, preferred),
+        .google_saved_without_active = auth_runtime.googleSavedWithoutActive(alloc, provider),
     };
     const definition = if (provider == .configured) (configured_provider.Registry{ .definitions = definitions }).get(provider.label()) else null;
     const message = (try status.missingHelpFor(alloc, .cli, definition)).?;
@@ -2412,7 +2414,9 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
             pool.init(alloc);
             scope.gateway_pool = pool;
             cfg.provider_set.useGatewayHttpPool(pool);
-            if (startup.provider == .gateway) pool.warmAsync(gateway_client.resolveChatUrlForWarmup(cfg.gateway_chat_url));
+            if (startup.provider == .gateway) {
+                if (gateway_client.resolveChatUrlForWarmup(cfg.gateway_chat_url)) |url| pool.warmAsync(url);
+            }
         } else |_| {}
     }
 
@@ -4857,13 +4861,13 @@ fn pushToolLifecycle(raw_ctx: *anyopaque, event: types.ToolLifecycleEvent) !void
     switch (event) {
         .provisional => |provisional| if (!ctx.output_mode.isTerminal()) {
             if (provisional.tool_name) |tool_name| {
-                try beginPendingToolProgress(ctx, provisional.id.call_id, tool_name);
+                try beginPendingToolProgress(ctx, provisional.id.call_id, tool_name, true);
             }
         },
         .authoritative_started => |started| {
             ctx.step_count += 1;
             if (!ctx.output_mode.isTerminal()) {
-                try beginPendingToolProgress(ctx, started.id.call_id, started.tool_name);
+                try beginPendingToolProgress(ctx, started.id.call_id, started.tool_name, false);
             }
             if (ctx.output_mode.capturesJson()) {
                 const started_ms = try noteToolCallStarted(ctx, started.id.call_id);
@@ -4874,6 +4878,8 @@ fn pushToolLifecycle(raw_ctx: *anyopaque, event: types.ToolLifecycleEvent) !void
         .progress => |progress| if (!ctx.output_mode.isTerminal()) {
             try publishPendingToolProgress(ctx, progress.id.call_id, progress.text);
         },
+        // The other modes show a status from `onCommandStatus`.
+        .command_status => {},
         .turn_finished => {
             if (ctx.output_mode.streamsEvents() and !ctx.processInterruptRequested()) {
                 try flushUnclosedStreamToolEnds(ctx, .cancelled, null);
@@ -5137,7 +5143,7 @@ fn flushUnclosedStreamToolEnds(
     }
 }
 
-fn beginPendingToolProgress(ctx: *AskContext, call_id: []const u8, tool_name: []const u8) !void {
+fn beginPendingToolProgress(ctx: *AskContext, call_id: []const u8, tool_name: []const u8, provisional_only: bool) !void {
     ctx.pending_tool_progress_mutex.lockUncancelable(io_mod.getIo());
     defer ctx.pending_tool_progress_mutex.unlock(io_mod.getIo());
     const already_started = if (findPendingToolProgressLocked(ctx, call_id)) |existing|
@@ -5153,6 +5159,7 @@ fn beginPendingToolProgress(ctx: *AskContext, call_id: []const u8, tool_name: []
     try ctx.pending_tool_progress.append(ctx.alloc, .{
         .call_id = owned_id,
         .tool_name = owned_name,
+        .provisional_only = provisional_only,
         .stream_started = already_started,
     });
 }
@@ -5162,6 +5169,11 @@ fn publishPendingToolProgress(ctx: *AskContext, call_id: []const u8, text: []con
     defer ctx.pending_tool_progress_mutex.unlock(io_mod.getIo());
 
     const pending = findPendingToolProgressLocked(ctx, call_id) orelse return;
+    // Non-terminal ask modes print plain authoritative execution progress to
+    // stderr, never TUI-styled provisional labels from early tool starts.
+    if (pending.provisional_only and (ctx.output_mode.capturesJson() or
+        ctx.output_mode == .quiet or
+        std.mem.findScalar(u8, text, 0x1b) != null)) return;
     const owned_text = try ctx.alloc.dupe(u8, text);
     if (pending.text) |previous| ctx.alloc.free(previous);
     pending.text = owned_text;
@@ -5547,20 +5559,26 @@ fn onMcpProgress(raw_ctx: *anyopaque, lifecycle_id: types.ToolLifecycleId, text:
 /// stderr, so a command that sets its status in a loop cannot flood it.
 const command_status_min_interval_ms: i64 = 1000;
 
-/// A command's status line (`fx session status`), from a bridge task. Plain
-/// text output shows it on stderr, at most once a second for each command;
+/// A command's status line (`fx session status`), from a bridge task. The
+/// terminal view shows it on the call's row, as the TUI does; plain text
+/// output shows it on stderr, at most once a second for each command;
 /// `--stream-events` emits a `command_status` event; `--json` and `--quiet`
-/// show nothing, and the terminal view shows none yet. A status that is not
-/// shown is traced (R3.8).
+/// show nothing. A status that is not shown is traced (R3.8).
 fn onCommandStatus(raw_ctx: *anyopaque, lifecycle_id: types.ToolLifecycleId, text: []const u8) void {
     const ctx: *AskContext = @ptrCast(@alignCast(raw_ctx));
     const shown = switch (ctx.output_mode) {
         .raw => writeCommandStatusLine(ctx, lifecycle_id.call_id, text),
         .stream_events => emitCommandStatusEvent(ctx, lifecycle_id.call_id, text),
-        .terminal, .terminal_no_color => error.TerminalViewShowsNoStatus,
+        .terminal, .terminal_no_color => showCommandStatusOnRow(ctx, lifecycle_id, text),
         .quiet, .json => return,
     };
     shown catch |err| debug_trace.logf("cli_ask", "command status not shown err={s} dropped=status bytes={d}", .{ @errorName(err), text.len });
+}
+
+/// The terminal view's row of the call shows the status after its own line.
+fn showCommandStatusOnRow(ctx: *AskContext, lifecycle_id: types.ToolLifecycleId, text: []const u8) !void {
+    const presenter = ctx.presenter orelse return error.NoTerminalView;
+    try presenter.pushToolLifecycle(.{ .command_status = .{ .id = lifecycle_id, .text = text } });
 }
 
 /// The status line of the command that the call `call_id` runs or follows,
@@ -13623,6 +13641,49 @@ test "CLI nonterminal progress preserves distinct not-run labels without duplica
     );
 }
 
+test "CLI nonterminal modes omit TUI-styled provisional tool progress lines and keep authoritative progress" {
+    const alloc = std.testing.allocator;
+    for ([_]OutputMode{ .json, .stream_events, .quiet, .raw }) |mode| {
+        var stdout_capture: TestCapture = .{};
+        defer stdout_capture.deinit(alloc);
+        var stderr_capture: TestCapture = .{};
+        defer stderr_capture.deinit(alloc);
+        var ctx = AskContext.init(
+            alloc,
+            testConfig(),
+            testPromptRunDeps(&stdout_capture, &stderr_capture, testPresentKeyStartup),
+            "/tmp/workspace",
+        );
+        defer ctx.deinit();
+        ctx.output_mode = mode;
+
+        const deps = agentRuntimeDeps(&ctx);
+        try deps.push_tool_lifecycle(deps.ctx, .{ .provisional = .{
+            .id = .{ .turn_id = 1, .call_id = "read_1" },
+            .tool_name = "read_file",
+            .activity_kind = .read,
+        } });
+        try deps.push_tool_lifecycle(deps.ctx, .{ .progress = .{
+            .id = .{ .turn_id = 1, .call_id = "read_1" },
+            .text = "\xe2\x97\x8f Reading\x1b[0m \x1b[38;5;000245ma.txt\x1b[0m",
+        } });
+        try std.testing.expectEqualStrings("", stderr_capture.bytes.items);
+
+        try deps.push_tool_lifecycle(deps.ctx, .{ .authoritative_started = .{
+            .id = .{ .turn_id = 1, .call_id = "read_1" },
+            .reconciles_provisional_call_id = null,
+            .tool_name = "read_file",
+            .activity_kind = .read,
+        } });
+        try deps.push_tool_lifecycle(deps.ctx, .{ .progress = .{
+            .id = .{ .turn_id = 1, .call_id = "read_1" },
+            .text = "Reading a.txt",
+        } });
+        try std.testing.expectEqualStrings("Reading a.txt\n", stderr_capture.bytes.items);
+        try std.testing.expect(!deps.early_tool_request_notices);
+    }
+}
+
 test "CLI output mode selection preserves machine output precedence" {
     try std.testing.expectEqual(OutputMode.json, selectOutputMode(true, true, true, true));
     try std.testing.expectEqual(OutputMode.stream_events, selectAskOutputMode(.{
@@ -15514,9 +15575,10 @@ test "fx ask goes on with its setup while a slow Keychain read of the fx login r
     var home: @import("../auth/stored_login_testing.zig").StoredLoginHome = undefined;
     try home.install(alloc);
     defer home.deinit();
-    var keychain: oauth_session.FakeOAuthKeychain = .{ .alloc = alloc, .value = try alloc.dupe(u8, oauth_session.test_keychain_login_json), .hold_loads = .init(true) };
+    var keychain: oauth_session.FakeOAuthKeychain = .{ .alloc = alloc, .hold_loads = .init(true) };
     defer keychain.deinit();
     keychain.install();
+    try oauth_session.seedLoginForTest(alloc, &keychain, oauth_session.test_keychain_login_json);
     defer oauth_session.FakeOAuthKeychain.uninstall();
     setup_keychain = &keychain;
     defer setup_keychain = null;
@@ -15571,9 +15633,10 @@ test "fx ask reads the fx login from the store once, and every later read still 
     const login = "{\"version\":1,\"issuer\":\"https://vercel.com\",\"client_id\":\"client\"," ++
         "\"access_token\":\"keychain-access\",\"refresh_token\":\"refresh\",\"expires_at_ms\":4102444800000," ++
         "\"scope\":\"openid offline_access\",\"token_type\":\"Bearer\",\"team_id\":\"team_fixture\"}";
-    var keychain: oauth_session.FakeOAuthKeychain = .{ .alloc = alloc, .value = try alloc.dupe(u8, login) };
+    var keychain: oauth_session.FakeOAuthKeychain = .{ .alloc = alloc };
     defer keychain.deinit();
     keychain.install();
+    try oauth_session.seedLoginForTest(alloc, &keychain, login);
     defer oauth_session.FakeOAuthKeychain.uninstall();
 
     // The run's own startup: the profile in HOME, the sign-in in the Keychain.
@@ -15609,13 +15672,15 @@ test "fx ask reads the fx login from the store once, and every later read still 
     var after_login = (try auth_runtime.prepareCredential(alloc, transport, cfg.secret_store, .gateway, null)).?;
     defer after_login.deinit(alloc);
     try std.testing.expectEqualStrings("next-access", after_login.token);
-    try std.testing.expect(keychain.load_calls > reads_before_login_read);
+    try std.testing.expectEqual(reads_before_login_read + 1, keychain.load_calls);
 
     // After a logout deletes it, the next read finds none.
-    var logout = (try oauth_session.beginExistingMutation()).?;
+    var logout = (try oauth_session.beginExistingMutation(alloc)).?;
     _ = try logout.delete(alloc);
     logout.deinit();
     const reads_before_logout_read = keychain.load_calls;
     try std.testing.expect(try auth_runtime.prepareCredential(alloc, transport, cfg.secret_store, .gateway, null) == null);
-    try std.testing.expect(keychain.load_calls > reads_before_logout_read);
+    // The login store's index answers that no login is left, so the read
+    // asks the Keychain nothing.
+    try std.testing.expectEqual(reads_before_logout_read, keychain.load_calls);
 }

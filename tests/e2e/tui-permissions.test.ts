@@ -745,10 +745,15 @@ describe.skipIf(!tmuxAvailable())("tui: file permissions", () => {
       );
 
       await session.sendText("Run the file approval pacing fixture.");
-      await waitForFileApproval(session, {
+      const approval = await waitForFileApproval(session, {
         required: ["pacer-gate.txt", "+ must not be written"],
         timeoutMs: 5_000,
       });
+      // Committed assistant output before a tool call stays visible as review
+      // context while the file approval owns the alternate screen, once and
+      // without duplicating the active pending write row.
+      expect(approval.split(marker)).toHaveLength(2);
+      expect(approval).not.toMatch(/Writing (a file|pacer-gate\.txt)/);
       const initialReview = normalizeVolatileStatusRows(await session.capturePaneGrid());
       await session.sendKeys("Down");
       await session.sendKeys("Up");
@@ -766,12 +771,7 @@ describe.skipIf(!tmuxAvailable())("tui: file permissions", () => {
       const approvalEnter = stdoutBeforeDecision.indexOf("\x1b[?1049h");
       expect(approvalEnter).toBeGreaterThanOrEqual(0);
       expect(stdoutBeforeDecision.indexOf("\x1b[?1049l")).toBe(-1);
-      const publishedBeforeApproval = withoutEscapes(stdoutBeforeDecision.slice(0, approvalEnter)).includes(marker);
-      // Complete blocks may publish before approval and be repainted as review
-      // context. Only text not yet published must stay out of the owned screen.
-      if (!publishedBeforeApproval) {
-        expect(withoutEscapes(stdoutBeforeDecision.slice(approvalEnter))).not.toContain(marker);
-      }
+      expect(withoutEscapes(stdoutBeforeDecision.slice(approvalEnter))).toContain(marker);
 
       const approvalExitFrameStart = (await readWholeStdoutFrames(tapePath, TIMEOUT)).length;
       await decide(session, 3);
@@ -783,9 +783,6 @@ describe.skipIf(!tmuxAvailable())("tui: file permissions", () => {
       ).toString();
       const approvalExit = stdoutAfterDecision.indexOf("\x1b[?1049l", approvalEnter);
       expect(approvalExit).toBeGreaterThan(approvalEnter);
-      if (!publishedBeforeApproval) {
-        expect(withoutEscapes(stdoutAfterDecision.slice(approvalEnter, approvalExit))).not.toContain(marker);
-      }
       expect((await session.capturePane()).split(marker)).toHaveLength(2);
       expect(gateway.requests).toHaveLength(2);
       expect(gateway.requests[1]!.body.split(marker)).toHaveLength(2);

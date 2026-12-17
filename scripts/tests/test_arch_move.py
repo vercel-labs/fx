@@ -14,6 +14,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import unittest.mock
 
 from scripts import arch_move_ci, zig_text
 from scripts.clean_git import clean_git_environment, git_command
@@ -146,6 +147,16 @@ def move(repo: pathlib.Path, map_text: str) -> tuple[int, str, str]:
 
 def read(repo: pathlib.Path, path: str) -> str:
     return (repo / path).read_text(encoding="utf-8")
+
+
+def move_rule_problems(repo: pathlib.Path, head: str) -> list[str]:
+    """What the arch-v2 rules find wrong with the staged move as a `Kind:
+    move` PR on `head`. The commit is made with plumbing: `git commit` can
+    start git's maintenance in the background, which writes into the clone
+    while the folder is removed."""
+    moved = git(repo, "commit-tree", git(repo, "write-tree").strip(), "-p", head, "-m", "move").strip()
+    changes = pr_rules.diff_changes(repo, head, moved)
+    return pr_rules.kind_problems("move", changes, pr_rules.read_base_tree(repo, head, moved, changes))
 
 
 def detector_jobs(detector: str, script: str, helper: str, path: str) -> frozenset[str]:
@@ -356,8 +367,7 @@ class RootPathsTest(unittest.TestCase):
             self.assertEqual(status, 0, err)
             self.assertEqual(read(repo, "scripts/unit_test_weights.json"), weights.replace("core/flight_recorder", "core/rec_new"))
             # The arch-v2 rules take the renamed group as a `Kind: move` PR.
-            moved = git(repo, "commit-tree", git(repo, "write-tree").strip(), "-p", head, "-m", "move").strip()
-            self.assertEqual(pr_rules.kind_problems("move", pr_rules.diff_changes(repo, head, moved)), [])
+            self.assertEqual(move_rule_problems(repo, head), [])
 
     def test_a_weights_file_that_is_not_json_is_refused_cleanly(self) -> None:
         with tempfile.TemporaryDirectory() as folder:
@@ -713,6 +723,111 @@ class MapTest(unittest.TestCase):
             self.assertIn("the tree has changes", err)
 
 
+def padded(n: int, *lines: str) -> str:
+    """Zig source unlike any other fixture's, and long enough that git still
+    takes it for a rename once its imports change."""
+    return "".join(f"{line}\n" for line in lines) + "".join(f"const pad_{n}_{i} = {i};\n" for i in range(20))
+
+
+class MoveRuleTakesRealMovesTest(unittest.TestCase):
+    """The arch-v2 move rule (ci/arch-v2/pr_rules.py) takes exactly what this
+    script writes (FXC-5016): for a folder named in the map, for each file of
+    that folder named instead, and for files whose unit test group follows
+    them or stays."""
+
+    FILES = {
+        "src/acp/server.zig": padded(0, 'const rpc = @import("rpc.zig");', 'const s = @import("../core/session/s.zig");', 'test "server" {}'),
+        "src/acp/rpc.zig": padded(1, 'const std = @import("std");', 'test "rpc" {}'),
+        "src/core/session/s.zig": padded(2, 'const server = @import("../../acp/server.zig");', 'test "s" {}'),
+        "src/core/session/t.zig": padded(3, 'test "t" {}'),
+        "src/main.zig": padded(4, 'const acp = @import("acp/server.zig");', 'const s = @import("core/session/s.zig");'),
+        "build.zig": 'const root = b.path("src/main.zig");\nconst acp = b.path("src/acp/server.zig");\n',
+        "docs/notes.md": "The server is in `src/acp/`, see `src/acp/server.zig` and `src/core/session/s.zig`.\n",
+        "scripts/unit_test_weights.json": '{\n  "run_seconds": {\n    "acp/server": 2.0,\n    "core/session": 3.0\n  }\n}\n',
+    }
+
+    def move_and_judge(self, map_text: str) -> tuple[set[str], list[str]]:
+        """The files the move changed or renamed, and the rule's problems."""
+        with tempfile.TemporaryDirectory() as folder:
+            repo = make_repo(pathlib.Path(folder), self.FILES)
+            head = git(repo, "rev-parse", "HEAD").strip()
+            status, _, err = move(repo, map_text)
+            self.assertEqual(status, 0, err)
+            changed = set(git(repo, "diff", "--cached", "--name-only", "--no-renames").split())
+            return changed, move_rule_problems(repo, head)
+
+    def test_a_folder_named_in_the_map_passes(self) -> None:
+        changed, problems = self.move_and_judge("src/acp/ -> src/protocol/acp/\n")
+        self.assertEqual(problems, [])
+        self.assertLessEqual({"docs/notes.md", "build.zig", "src/main.zig", "scripts/unit_test_weights.json"}, changed)
+
+    def test_each_file_of_a_folder_named_in_the_map_passes(self) -> None:
+        changed, problems = self.move_and_judge("src/acp/server.zig -> src/protocol/acp/server.zig\nsrc/acp/rpc.zig -> src/protocol/acp/rpc.zig\n")
+        self.assertEqual(problems, [])
+        self.assertLessEqual({"docs/notes.md", "scripts/detect-ci-need.sh", "scripts/unit_test_weights.json"}, changed)
+
+    def test_a_file_whose_group_keeps_a_tested_file_passes(self) -> None:
+        changed, problems = self.move_and_judge("src/core/session/s.zig -> src/journal/s.zig\n")
+        self.assertEqual(problems, [])
+        self.assertIn("scripts/detect-ci-need.sh", changed)
+        self.assertNotIn("scripts/unit_test_weights.json", changed)
+
+    def test_files_whose_group_follows_them_pass(self) -> None:
+        changed, problems = self.move_and_judge("src/core/session/s.zig -> src/core/journal/s.zig\nsrc/core/session/t.zig -> src/core/journal/t.zig\n")
+        self.assertEqual(problems, [])
+        self.assertIn("scripts/unit_test_weights.json", changed)
+
+
+def ignore_folder(repo: pathlib.Path, folder: str) -> None:
+    """Ignores `folder` in the checkout only, as a shared info/exclude can
+    ignore .fx/ while git tracks .fx/skills/. A fresh clone has no such rule."""
+    exclude = repo / ".git" / "info" / "exclude"
+    exclude.parent.mkdir(parents=True, exist_ok=True)
+    with exclude.open("a", encoding="utf-8") as file:
+        file.write(f"{folder}\n")
+
+
+class IgnoreRulesTest(unittest.TestCase):
+    def test_a_tracked_file_under_an_ignored_folder_is_rewritten_and_staged(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            repo = make_repo(
+                pathlib.Path(folder),
+                {"src/a.zig": "", ".fx/skills/s/ref.md": "See src/a.zig.\n", "kept/x.zig": "// See src/a.zig.\n", "docs/x.md": "See kept/x.zig.\n"},
+            )
+            # A file that stays and a file that moves in, both rewritten.
+            ignore_folder(repo, ".fx/")
+            ignore_folder(repo, "moved/")
+            status, _, err = move(repo, "src/a.zig -> src/b.zig\nkept/x.zig -> moved/x.zig\n")
+            self.assertEqual(status, 0, err)
+            self.assertEqual(read(repo, ".fx/skills/s/ref.md"), "See src/b.zig.\n")
+            self.assertEqual(read(repo, "moved/x.zig"), "// See src/b.zig.\n")
+            self.assertEqual(read(repo, "docs/x.md"), "See moved/x.zig.\n")
+            staged = git(repo, "diff", "--cached", "--name-status", "-z").split("\0")
+            self.assertIn(".fx/skills/s/ref.md", staged)
+            self.assertIn("moved/x.zig", staged)
+            self.assertEqual(git(repo, "diff", "--name-only"), "", "every change is staged")
+
+    def test_a_failed_stage_says_what_it_left(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            repo = make_repo(pathlib.Path(folder), {"src/a.zig": "", "docs/x.md": "See src/a.zig.\n"})
+            real_git_text = arch_move.git_text
+
+            def git_text_with_locked_index(where: pathlib.Path, *args: str) -> str:
+                if args[0] == "add":
+                    (where / ".git" / "index.lock").touch()
+                return real_git_text(where, *args)
+
+            with unittest.mock.patch.object(arch_move, "git_text", git_text_with_locked_index):
+                status, _, err = move(repo, "src/a.zig -> src/b.zig\n")
+            (repo / ".git" / "index.lock").unlink()
+            self.assertEqual(status, 1)
+            self.assertIn("git add failed", err)
+            self.assertIn("the moves stay staged and the rewritten files stay unstaged", err)
+            self.assertEqual(git(repo, "diff", "--cached", "--name-status"), "R100\tsrc/a.zig\tsrc/b.zig\n")
+            self.assertEqual(git(repo, "diff", "--name-only"), "docs/x.md\n")
+            self.assertEqual(read(repo, "docs/x.md"), "See src/b.zig.\n")
+
+
 def zig_paths(repo: pathlib.Path) -> set[tuple[str, str]]:
     """Each (file, target) for a relative `@import` or `@embedFile` in the
     repository's Zig files whose target is a tracked file."""
@@ -793,12 +908,8 @@ class RealMoveTest(unittest.TestCase):
                 if text is not None and rewriter.mention_lines(text):
                     left.append(path)
             self.assertEqual(left, [])
-            # The arch-v2 rules take the result as a `Kind: move` PR. The
-            # commit is made with plumbing: `git commit` can start git's
-            # maintenance in the background, which writes into the clone
-            # while the folder is removed.
-            moved_commit = git(repo, "commit-tree", git(repo, "write-tree").strip(), "-p", head, "-m", "move").strip()
-            self.assertEqual(pr_rules.kind_problems("move", pr_rules.diff_changes(repo, head, moved_commit)), [])
+            # The arch-v2 rules take the result as a `Kind: move` PR.
+            self.assertEqual(move_rule_problems(repo, head), [])
 
 
 if __name__ == "__main__":

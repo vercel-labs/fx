@@ -13,6 +13,7 @@ const stream_provider = @import("../agent/stream_provider.zig");
 const host_target = @import("../hosts/target.zig");
 const auth_runtime = @import("../auth/auth_runtime.zig");
 const credentials = @import("../auth/credentials.zig");
+const gateway_endpoint = @import("../gateway_endpoint/gateway_endpoint.zig");
 const oauth_session = @import("../auth/oauth_session.zig");
 const oauth_transport = @import("../auth/oauth_transport.zig");
 const host_api = @import("../hosts/host.zig");
@@ -72,14 +73,17 @@ fn io(_: ?*anyopaque) std.Io {
 /// A newer token for a sign-in the provider refused, which another fx process
 /// saved since this one read it: the stored fx login for the same team, or
 /// the stored Codex or Grok sign-in for the same account. Never refreshes the
-/// sign-in; an API key has nothing to renew.
+/// sign-in. Only a file-backed API key can change after a refusal.
 fn renewFromStore(_: ?*anyopaque, alloc: Allocator, renewal: usage.Renewal) ?[]u8 {
     const sign_in: auth_runtime.SharedSignIn = switch (renewal.scope) {
         .member => .{ .source = .fx_login, .team = renewal.team },
         .codex => .{ .source = .chatgpt_subscription, .account_id = renewal.account_id },
         .grok => .{ .source = .grok_subscription, .account_id = renewal.account_id },
         .google => .{ .source = .google_subscription, .account_id = renewal.account_id },
-        .api_key => return null,
+        .api_key => {
+            const name = gateway_endpoint.requestFile() orelse return null;
+            return gateway_endpoint.replacement(alloc, name, renewal.rejected) catch null;
+        },
     };
     var stored = (auth_runtime.storedReplacement(alloc, sign_in, renewal.rejected) catch return null) orelse {
         debug_trace.logf("usage", "refused sign-in has no newer stored token scope={t}", .{renewal.scope});
@@ -264,7 +268,8 @@ fn readSignIn(
     preferred: ?credentials.Source,
 ) Allocator.Error!SignIns.Found {
     const id = providerId(provider);
-    if (active) |current| if (current.source != .host_managed and model_provider.authorizesCredential(id, current.source)) {
+    const read_file = id == .gateway and gateway_endpoint.requestFile() != null;
+    if (active) |current| if (!read_file and current.source != .host_managed and model_provider.authorizesCredential(id, current.source)) {
         return .{ .credential = try current.clone(alloc) };
     };
     const resolution = credentials.resolveForProvider(alloc, oauth_transport.unavailable_provider, secret_store, .stored, id, preferred) catch |err| {
@@ -458,7 +463,6 @@ test "the usage label names a login's team only by a valid team name" {
 }
 
 test "the usage label names the gateway endpoint's key as the endpoint's" {
-    const gateway_endpoint = @import("../gateway_endpoint/gateway_endpoint.zig");
     var env_buf: LabelBuffer = undefined;
     try std.testing.expectEqualStrings("API key (AI_GATEWAY_API_KEY)", fromParts(.ai_gateway_api_key, "key", null, null, null, &env_buf).?.label);
     defer gateway_endpoint.resetForTest();
