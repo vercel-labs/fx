@@ -22,6 +22,8 @@ MARKERS = (
     b"applyCommandStatusLifecycle",
     b"fx could not show the status: out of memory.",
     b"Run the matching hooks for an event",
+    b"session_end_hooks",
+    b"monitor_flush",
     b"Watch CI, PRs, logs, or deploys",
     b"__fx_runner__",
     b"provider_usage",

@@ -105,6 +105,10 @@
 //!   `last_progress_at`, and `deadline_at`.
 //! - `last_shutdown`: `status` (`recorded`, `none`, or `unreadable`),
 //!   `total_ms`, `recorded_at`, and `stages`, a list of {`name`, `step_ms`}.
+//!   `finished_prompts_settle`, `children_close` and `session_close` can also
+//!   have `steps` with those fields. They are part of the stage total; times
+//!   for the same operation across multiple children are added together.
+//!   `index_lock_wait` appears only if the file lock was busy.
 //! - `last_crash`: `status` (`recorded`, `none`, `too_large`, `unreadable`, `stale`, `future`, or `undated`), the crash
 //!   report that `writeCrashReport` saved. A missing file is `none`, and a file
 //!   that cannot be read is `unreadable`. When `recorded`: `error`, `message`,
@@ -1935,6 +1939,17 @@ fn writeLastShutdown(r: *Records, contents: ?[]const u8) !void {
             try r.beginItem();
             if (stage.object.get("name")) |name| if (name == .string) try r.text("name", name.string);
             if (stage.object.get("step_ms")) |step| if (step == .integer) try r.number("step_ms", step.integer);
+            if (stage.object.get("steps")) |steps| if (steps == .array) {
+                try r.beginArray("steps");
+                for (steps.array.items) |item| {
+                    if (item != .object) continue;
+                    const name = item.object.get("name") orelse continue;
+                    const ms = item.object.get("step_ms") orelse continue;
+                    if (name != .string or ms != .integer or ms.integer < 0) continue;
+                    try r.writeItem(.{ .name = textVal(name.string), .step_ms = ms.integer });
+                }
+                try r.endArray();
+            };
             try r.endItem();
         }
         try r.endArray();
@@ -9002,6 +9017,25 @@ test "trace last shutdown reads a report or says why it cannot" {
     try std.testing.expectEqual(@as(i64, 12), try testInt(stages[0].object, "step_ms"));
     try std.testing.expectEqual(@as(usize, 0), stages[1].object.count());
     try std.testing.expectEqualStrings("exit", try testString(stages[2].object, "name"));
+}
+
+test "trace last shutdown reads only the name and elapsed time of a valid close step" {
+    const w = try TestWriter.create();
+    defer w.destroy();
+    try writeLastShutdown(&w.records,
+        \\{"stages":[{"name":"session_close","step_ms":566,"steps":[null,{"name":"bad","step_ms":-1},{"name":"log_sync","step_ms":"x"},{"name":"index_lock_wait","step_ms":563,"extra":"private"}]},{"name":"old","step_ms":1}]}
+    );
+    var trace = try w.trace();
+    defer trace.deinit();
+    const record = try trace.one("last_shutdown");
+    const stages = record.get("stages").?.array.items;
+    try std.testing.expectEqual(@as(usize, 2), stages.len);
+    try expectAbsent(stages[1].object, "steps");
+    const steps = stages[0].object.get("steps").?.array.items;
+    try std.testing.expectEqual(@as(usize, 1), steps.len);
+    try std.testing.expectEqualStrings("index_lock_wait", try testString(steps[0].object, "name"));
+    try std.testing.expectEqual(@as(i64, 563), try testInt(steps[0].object, "step_ms"));
+    try expectAbsent(steps[0].object, "extra");
 }
 
 test "trace failed calls and in-flight arguments mask a secret that a line break splits" {
