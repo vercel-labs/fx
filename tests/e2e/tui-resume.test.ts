@@ -19614,6 +19614,130 @@ test.skipIf(!tmuxAvailable())(
   TIMEOUT * 3,
 );
 
+// From #6818's deep review (FXC-5038): an exit while a request waits to be
+// sent again leaves the turn for the next launch, so its start capture runs on
+// (D98). Once the request ended, as when the person cancels the
+// out-of-credits card, the turn will not resume, so an exit during its end
+// capture stops the turn's captures at once (R2.5).
+test.skipIf(!tmuxAvailable())(
+  "/quit after the out-of-credits card is cancelled stops the turn's captures, with experimental.workspace_capture",
+  async () => {
+    const fixture = resumeFixture("fx-quit-credits-capture-");
+    writeFileSync(
+      join(fixture.home, ".fx", "settings.json"),
+      JSON.stringify({ sandbox: "none", permission_mode: "auto", permission: {}, experimental: { workspace_capture: true } }),
+    );
+    writeFileSync(join(fixture.workspace, "README.md"), "hello\n");
+    for (const args of [["init", "-q"], ["config", "user.name", "Example"], ["config", "user.email", "example@example.com"], ["add", "README.md"], ["commit", "-q", "-m", "init"]]) {
+      execFileSync("git", args, { cwd: fixture.workspace });
+    }
+    const prompt = "Spend credits";
+    const gateway = startDynamicFakeGateway((body) => (body.includes(prompt) ? creditsGone() : fakeGatewayFinalText("Local title")));
+    // The start capture stays held until the exit was asked for, so the
+    // turn's end waits on it, and the exit decides whether it captures or
+    // records the cancel.
+    const held = join(fixture.root, "start-capture-held");
+    const release = join(fixture.root, "start-capture-release");
+    const tracePath = join(fixture.root, "trace.log");
+    const trace = () => (existsSync(tracePath) ? readFileSync(tracePath, "utf8") : "");
+    let active: TmuxSession | null = null;
+    try {
+      const first = await launchFx(fixture, gateway, "", "first", {
+        FX_TEST_WORKSPACE_CAPTURE_START_HELD: held,
+        FX_TEST_WORKSPACE_CAPTURE_START_RELEASE: release,
+        FX_TRACE_LOG: tracePath,
+        FX_TRACE_SCOPES: "worker,recovery",
+      });
+      active = first.session;
+      await active.sendText(prompt);
+      await active.waitForText("Out of credits. What should fx do?", TIMEOUT);
+      await waitForPath(held, TIMEOUT);
+      await pickCardRow(active, "Cancel this turn");
+      await waitForCondition(() => /event=wait_ended .*reason=request_error/.test(trace()), "the request's end");
+      await active.sendText("/quit");
+      await waitForCondition(() => trace().includes("shutdown requested"), "the exit asked for");
+      writeFileSync(release, "");
+      expect(await active.waitForSessionEnd(TIMEOUT)).toBe(true);
+      expect(readFileSync(first.stderrPath, "utf8")).toBe("");
+
+      const captures = (endedLogLines(fixture.home, onlySessionId(fixture.home)) as any[])
+        .filter((line) => line.kind === "item" && line.type === "workspace_capture")
+        .map((line) => (typeof line.data === "string" ? JSON.parse(line.data) : line.data))
+        .map((record) => [record.phase, record.status, record.reason]);
+      expect(captures).toEqual([["start", "unavailable", "cancelled"], ["end", "unavailable", "cancelled"]]);
+      expect(unfinishedRootTurns(fixture.home)).toEqual([]);
+    } finally {
+      await active?.kill();
+      gateway.stop();
+      rmSync(fixture.root, { recursive: true, force: true });
+    }
+  },
+  TIMEOUT * 2,
+);
+
+// From #6818's deep review (FXC-5038): a resumed turn's prompt goes last in
+// the launch's Up recall, but a prompt with no words, such as an image that
+// `fx ask` sent with only spaces, adds no blank line there, so one Up brings
+// back the prompt before it.
+test.skipIf(!tmuxAvailable())(
+  "a resumed image prompt with no words puts no blank line in Up recall",
+  async () => {
+    const fixture = resumeFixture("fx-resume-image-recall-");
+    const image = join(fixture.workspace, "only-image.png");
+    copyFileSync(join(import.meta.dir, "fixtures", "favicon.png"), image);
+    const imageSent = signal();
+    const gateway = startDynamicFakeGateway(async (body) => {
+      if (body.includes("Generate a short title")) return fakeGatewayFinalText("Local title");
+      if (body.includes(RESUME_NOTE)) return fakeGatewayFinalText("RESUMED_IMAGE_5038");
+      // The image-only turn starts a session of its own.
+      if (!body.includes("OLDER_PROMPT_5038")) {
+        imageSent.fire();
+        return new Promise<Response>(() => {});
+      }
+      return fakeGatewayFinalText("OLDER_REPLY_5038");
+    }, {
+      // The model takes images natively, so fx sends the image itself.
+      models: [{ id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use", "vision"] }],
+    });
+    let active: TmuxSession | null = null;
+    try {
+      const first = await launchFx(fixture, gateway, "", "first");
+      active = first.session;
+      await active.sendText("OLDER_PROMPT_5038");
+      await active.waitForReplyAndTurnEnd("OLDER_REPLY_5038", TIMEOUT);
+      // A window closed after the turn ended, so the history ends with the
+      // prompt rather than a command.
+      await endFx(active, "SIGHUP");
+      active = null;
+
+      const older = onlySessionId(fixture.home);
+      const ask = bunSpawnFx(["ask", "--image", image, "   "], {
+        cwd: fixture.workspace,
+        env: gatewayEnv(fixture.home, gateway),
+        stdout: "ignore",
+        stderr: "ignore",
+      });
+      await imageSent.fired;
+      ask.kill("SIGKILL");
+      await ask.exited;
+
+      const imageOnly = rootSessionIds(fixture.home).find((id) => id !== older)!;
+      const second = await launchFx(fixture, gateway, `--resume ${imageOnly}`, "second");
+      active = second.session;
+      await active.waitForReplyAndTurnEnd("RESUMED_IMAGE_5038", TIMEOUT);
+      await active.waitForPane((pane) => isEmptyComposerLine(liveComposerLine(pane)), TIMEOUT);
+      await active.sendKeys("Up");
+      await active.waitForPane((pane) => liveComposerLine(pane).includes("OLDER_PROMPT_5038"), TIMEOUT);
+      expect(readFileSync(second.stderrPath, "utf8")).toBe("");
+    } finally {
+      await active?.kill();
+      gateway.stop();
+      rmSync(fixture.root, { recursive: true, force: true });
+    }
+  },
+  TIMEOUT * 3,
+);
+
 test("fx ask ends a turn that a failed request ends as failed, not open", async () => {
   const fixture = resumeFixture("fx-ask-ended-turn-");
   const gateway = startFakeGateway([

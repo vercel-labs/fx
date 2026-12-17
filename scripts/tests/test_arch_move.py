@@ -14,6 +14,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import unittest.mock
 
 from scripts import arch_move_ci, zig_text
 from scripts.clean_git import clean_git_environment, git_command
@@ -711,6 +712,56 @@ class MapTest(unittest.TestCase):
             status, _, err = move(repo, "src/a.zig -> src/b.zig\n")
             self.assertEqual(status, 1)
             self.assertIn("the tree has changes", err)
+
+
+def ignore_folder(repo: pathlib.Path, folder: str) -> None:
+    """Ignores `folder` in the checkout only, as a shared info/exclude can
+    ignore .fx/ while git tracks .fx/skills/. A fresh clone has no such rule."""
+    exclude = repo / ".git" / "info" / "exclude"
+    exclude.parent.mkdir(parents=True, exist_ok=True)
+    with exclude.open("a", encoding="utf-8") as file:
+        file.write(f"{folder}\n")
+
+
+class IgnoreRulesTest(unittest.TestCase):
+    def test_a_tracked_file_under_an_ignored_folder_is_rewritten_and_staged(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            repo = make_repo(
+                pathlib.Path(folder),
+                {"src/a.zig": "", ".fx/skills/s/ref.md": "See src/a.zig.\n", "kept/x.zig": "// See src/a.zig.\n", "docs/x.md": "See kept/x.zig.\n"},
+            )
+            # A file that stays and a file that moves in, both rewritten.
+            ignore_folder(repo, ".fx/")
+            ignore_folder(repo, "moved/")
+            status, _, err = move(repo, "src/a.zig -> src/b.zig\nkept/x.zig -> moved/x.zig\n")
+            self.assertEqual(status, 0, err)
+            self.assertEqual(read(repo, ".fx/skills/s/ref.md"), "See src/b.zig.\n")
+            self.assertEqual(read(repo, "moved/x.zig"), "// See src/b.zig.\n")
+            self.assertEqual(read(repo, "docs/x.md"), "See moved/x.zig.\n")
+            staged = git(repo, "diff", "--cached", "--name-status", "-z").split("\0")
+            self.assertIn(".fx/skills/s/ref.md", staged)
+            self.assertIn("moved/x.zig", staged)
+            self.assertEqual(git(repo, "diff", "--name-only"), "", "every change is staged")
+
+    def test_a_failed_stage_says_what_it_left(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            repo = make_repo(pathlib.Path(folder), {"src/a.zig": "", "docs/x.md": "See src/a.zig.\n"})
+            real_git_text = arch_move.git_text
+
+            def git_text_with_locked_index(where: pathlib.Path, *args: str) -> str:
+                if args[0] == "add":
+                    (where / ".git" / "index.lock").touch()
+                return real_git_text(where, *args)
+
+            with unittest.mock.patch.object(arch_move, "git_text", git_text_with_locked_index):
+                status, _, err = move(repo, "src/a.zig -> src/b.zig\n")
+            (repo / ".git" / "index.lock").unlink()
+            self.assertEqual(status, 1)
+            self.assertIn("git add failed", err)
+            self.assertIn("the moves stay staged and the rewritten files stay unstaged", err)
+            self.assertEqual(git(repo, "diff", "--cached", "--name-status"), "R100\tsrc/a.zig\tsrc/b.zig\n")
+            self.assertEqual(git(repo, "diff", "--name-only"), "docs/x.md\n")
+            self.assertEqual(read(repo, "docs/x.md"), "See src/b.zig.\n")
 
 
 def zig_paths(repo: pathlib.Path) -> set[tuple[str, str]]:

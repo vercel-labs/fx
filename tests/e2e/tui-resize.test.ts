@@ -17,6 +17,7 @@ import { execFileSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { FX_BIN, fxChildEnv } from "../evals/eval-helpers";
+import { createHeldSseStream, gatewayStreamedCall, sseData } from "./fixtures/tool-stream-parity";
 import {
   HELP_COMMAND_COUNT,
   FAKE_GATEWAY_MODEL,
@@ -2457,6 +2458,103 @@ describe.skipIf(SKIP)("tui: resize", () => {
       held.release("REPEAT_FINISHED");
     }
     await session.waitForReplyAndTurnEnd("REPEAT_FINISHED", TIMEOUT);
+    expectEmptyStderr(stderrPath);
+  }, TIMEOUT * 3);
+
+  test("a tall live tool group keeps each change in native scrollback before the reply", async () => {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-tall-group-")));
+    tempDirs.push(root);
+    const workspace = join(root, "workspace");
+    mkdirSync(workspace);
+    const paths = Array.from({ length: 26 }, (_, i) => `change-${i}.txt`);
+    const write = (path: string) => fakeGatewayToolCall(path, "write_file", { path, content: "sample\n" });
+    const more = Promise.withResolvers<Response>();
+    const held = heldFakeGatewayFinalText();
+    const gateway = startFakeGateway([
+      ...paths.slice(0, 16).map(write), () => more.promise,
+      ...paths.slice(17).map(write), () => held.response,
+    ]);
+    gateways.push(gateway);
+    const stderrPath = join(root, "stderr.log");
+    session = await createResizeSession({
+      cwd: workspace, width: 44, height: 14, minimumHistoryLines: 500, stderrPath,
+      env: {
+        HOME: join(root, "home"), AI_GATEWAY_API_KEY: "fake-tall-group", FX_MODEL: FAKE_GATEWAY_MODEL,
+        FX_PERMISSION_MODE: "full-access", FX_GATEWAY_BASE_URL: gateway.baseUrl,
+        FX_GATEWAY_CHAT_URL: gateway.chatUrl, FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl,
+      },
+    });
+    await session.waitForComposer();
+    await session.sendText("Update these files.");
+    const changes = (scrollback: string) => scrollback.match(/change-\d+\.txt/g) ?? [];
+    try {
+      const first = await session.waitForScrollbackText("Wrote change-15.txt", TIMEOUT);
+      expect(changes(first)).toEqual(paths.slice(0, 16));
+      expect(first).toMatch(/● [^\n]+\n\s*├ Wrote change-0\.txt/);
+      await session.resizeWindow(92, 19);
+      more.resolve(write(paths[16]));
+      await session.waitForText("Wrote change-25.txt", TIMEOUT);
+      expect(changes(await session.captureFullScrollback())).toEqual(paths);
+    } finally {
+      more.resolve(fakeGatewayFinalText("STOP"));
+      held.release("CHANGES_FINISHED");
+    }
+    await session.waitForReplyAndTurnEnd("CHANGES_FINISHED", TIMEOUT);
+    expect(changes(await session.captureFullScrollback())).toEqual(paths);
+    expectEmptyStderr(stderrPath);
+  }, TIMEOUT * 3);
+
+  test("a batch taller than the screen keeps the header and never leaves writing labels in history", async () => {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-tall-batch-")));
+    tempDirs.push(root);
+    const workspace = join(root, "workspace");
+    mkdirSync(workspace);
+    const paths = Array.from({ length: 24 }, (_, i) => `file-${String(i).padStart(2, "0")}.txt`);
+    const first = paths.slice(0, 6);
+    const batch = createHeldSseStream();
+    const held = heldFakeGatewayFinalText();
+    const gateway = startFakeGateway([
+      ...first.map((path) => fakeGatewayToolCall(path, "write_file", { path, content: "ok\n" })),
+      batch.response, () => held.response,
+    ]);
+    gateways.push(gateway);
+    const stderrPath = join(root, "stderr.log");
+    session = await createResizeSession({
+      cwd: workspace, width: 85, height: 16, minimumHistoryLines: 500, stderrPath,
+      env: {
+        HOME: join(root, "home"), AI_GATEWAY_API_KEY: "fake-tall-batch", FX_MODEL: FAKE_GATEWAY_MODEL,
+        FX_PERMISSION_MODE: "full-access", FX_GATEWAY_BASE_URL: gateway.baseUrl,
+        FX_GATEWAY_CHAT_URL: gateway.chatUrl, FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl,
+      },
+    });
+    const files = (text: string) => text.match(/file-\d+\.txt/g) ?? [];
+    try {
+      await session.waitForComposer();
+      await session.sendText("Change the files.");
+      await session.waitForText(`Wrote ${first.at(-1)}`, TIMEOUT);
+      for (const path of paths.slice(first.length)) {
+        batch.sendRaw(gatewayStreamedCall({ name: "write_file", id: path, args: { path, content: "ok\n" } }));
+        const frame = await session.waitForScrollbackText(`Writing ${path}`, TIMEOUT);
+        expect(files(frame).slice(0, first.length)).toEqual(first);
+        expect(frame).not.toMatch(/\n\n[├└]/);
+      }
+      const preview = await session.captureFullScrollback();
+      expect(files(preview).slice(0, first.length)).toEqual(first);
+      expect(preview).toContain("● Preparing 18 tool calls · showing last");
+      expect(preview).toContain("└ Writing file-23.txt");
+      expect(existsSync(join(workspace, paths[6]))).toBe(false);
+      await session.resizeWindow(99, 22);
+      batch.sendRaw(sseData({ type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } }) + sseData("[DONE]"));
+      batch.close();
+      await session.waitForText("Wrote file-23.txt", TIMEOUT);
+    } finally {
+      batch.close();
+      held.release("BATCH_FINISHED");
+    }
+    await session.waitForReplyAndTurnEnd("BATCH_FINISHED", TIMEOUT);
+    const final = await session.captureFullScrollback();
+    expect(files(final)).toEqual(paths);
+    expect(final).not.toMatch(/Writing|Preparing|Pending/);
     expectEmptyStderr(stderrPath);
   }, TIMEOUT * 3);
 

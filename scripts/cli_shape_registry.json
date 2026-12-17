@@ -651,6 +651,7 @@
     "LC_TERMINAL_VERSION",
     "NO_COLOR",
     "PATH",
+    "PREFIX",
     "REX_BIN_DIR",
     "REX_BLOCK",
     "REX_SERVER",

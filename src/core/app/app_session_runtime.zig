@@ -7549,7 +7549,6 @@ pub fn Runtime(comptime App: type) type {
                     if (findPersistedToolResult(step.tool_results, call.id)) |result| {
                         try writeCompletedToolResult(app, agent, sink, call, result, labels);
                         try writeBridgeCallRows(app, sink, execution.bridge_calls, call.id);
-                        try writePermissionFeedback(sink, result.permission_feedback);
                     } else {
                         var shown_arena = std.heap.ArenaAllocator.init(app.alloc);
                         defer shown_arena.deinit();
@@ -7561,8 +7560,12 @@ pub fn Runtime(comptime App: type) type {
                 for (step.tool_results) |result| {
                     if (!hasPersistedToolCall(step.tool_calls, result.tool_call_id)) {
                         try writeUnpairedToolResult(app, sink, result);
-                        try writePermissionFeedback(sink, result.permission_feedback);
                     }
+                }
+                // A feedback card ends the group. Keep it after the whole step,
+                // in the same order as the live turn and the resumed messages.
+                for (step.tool_results) |result| {
+                    try writePermissionFeedback(sink, result.permission_feedback);
                 }
             }
             while (steering_index < execution.steering.len) : (steering_index += 1) {

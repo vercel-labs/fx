@@ -324,6 +324,8 @@ pub const TranscriptArchive = struct {
 };
 
 const CommittedTranscriptAnchor = struct {
+    /// The last live header to replace when its finished calls enter history.
+    sealed_header_id: ?u32 = null,
     selection: ViewportSelection,
     visual_offset: u32,
     // Footer reflow can move the logical tail without advancing rows into
@@ -6083,6 +6085,13 @@ const CompactTranscriptSourceCache = struct {
 
     entries: [capacity]?CachedCompactTranscriptSource = @splat(null),
     next_replacement: usize = 0,
+    live_rows: ?u16 = null,
+
+    fn setLiveRows(self: *CompactTranscriptSourceCache, alloc: Allocator, rows: ?u16) void {
+        if (self.live_rows == rows) return;
+        self.deinit(alloc);
+        self.live_rows = rows;
+    }
 
     fn deinit(self: *CompactTranscriptSourceCache, alloc: Allocator) void {
         for (&self.entries) |*entry| {
@@ -6418,6 +6427,15 @@ pub const TranscriptSlot = blk: {
 };
 
 pub const max_staged_assistant_tails: usize = 4096;
+
+/// Where the part of a transcript that still changes starts: at entry
+/// `entry_id`, after the first `text_offset` bytes of its text when it is an
+/// assistant entry. Every entry before it is finished
+/// (`TranscriptRuntime.takeTranscriptFrom`).
+pub const KeptTranscript = struct {
+    entry_id: u32 = 0,
+    text_offset: usize = 0,
+};
 
 const StagedTailPrefixState = struct {
     active: bool = false,
@@ -10198,6 +10216,44 @@ pub const TranscriptRuntime = struct {
         return transcript_store.hideEntryInline(self, entry_id);
     }
 
+    /// The entry of the first call that has not ended, the earliest row a
+    /// later tool event can still change; null when every call ended.
+    pub fn firstRunningToolEntryId(self: *const TranscriptRuntime) ?u32 {
+        var first: ?u32 = null;
+        for (self.notebook.tool_details.items) |detail| {
+            if (detail.origin == .recorded or detail.outcome != null) continue;
+            first = if (first) |id| @min(id, detail.entry_id) else detail.entry_id;
+        }
+        return first;
+    }
+
+    /// Takes the transcript of `from`, a runtime on another part of the
+    /// screen, into this new one, which has drawn nothing yet. Only what
+    /// starts at `kept` stays on show here: the rows of everything before it
+    /// stay on the terminal as they are. `from` is left with this runtime's
+    /// empty transcript, for its owner to free.
+    pub fn takeTranscriptFrom(self: *TranscriptRuntime, alloc: Allocator, from: *TranscriptRuntime, kept: KeptTranscript) !void {
+        std.debug.assert(!self.has_painted_transcript);
+        std.mem.swap(TranscriptNotebook, &self.notebook, &from.notebook);
+        std.mem.swap(@TypeOf(self.assistant_tail), &self.assistant_tail, &from.assistant_tail);
+        std.mem.swap(@TypeOf(self.staged_assistant_tails), &self.staged_assistant_tails, &from.staged_assistant_tails);
+        std.mem.swap(?Allocator, &self.staged_assistant_tails_alloc, &from.staged_assistant_tails_alloc);
+        std.mem.swap(u64, &self.staged_assistant_tail_id, &from.staged_assistant_tail_id);
+        std.mem.swap(StagedTailPrefixState, &self.staged_tail_prefix, &from.staged_tail_prefix);
+        std.mem.swap(@TypeOf(self.tail_block_previews), &self.tail_block_previews, &from.tail_block_previews);
+        var hidden: usize = 0;
+        for (0..self.notebook.entries.items.len) |index| {
+            const id = self.notebook.entries.items[index].id();
+            if (id >= kept.entry_id) break;
+            if (transcript_store.hideEntryInline(self, id)) hidden += 1;
+        }
+        const dropped = kept.text_offset > 0 and transcript_store.dropAssistantTextStart(self, kept.entry_id, kept.text_offset);
+        try self.rebuildTranscriptCacheAfterStructuredRewrite(alloc, "transcript taken below a split");
+        self.recomputeCursorFromTranscript();
+        self.markTranscriptStructureDirty();
+        debug_trace.logf("transcript", "taken below a split kept_entry={d} hidden={d} dropped_bytes={d}", .{ kept.entry_id, hidden, if (dropped) kept.text_offset else 0 });
+    }
+
     /// Removes what the current answer attempt added, so a restarted answer
     /// streams in its place. That works only while none of it is final: the
     /// attempt added at most the writable assistant entry at the tail, and
@@ -12342,7 +12398,7 @@ pub const TranscriptRuntime = struct {
         const fill_yields_to_input = history_behind_viewport and
             !anchor.normal_buffer_recovery_pending and
             self.render_requests.input_awaits_frame;
-        const tail_commit_replay = anchorHasProvisionalBlockTail(anchor);
+        const tail_commit_replay = anchor.sealed_header_id != null or anchorHasProvisionalBlockTail(anchor);
         const owed_slice_end: u32 = if (fill_paused_for_open or fill_yields_to_input)
             anchor.history_visual_offset
         else if (history_behind_viewport or anchor.normal_buffer_recovery_pending or tail_commit_replay)
@@ -13354,6 +13410,10 @@ pub const TranscriptRuntime = struct {
         while (committed_lines > 0 and lines[committed_lines - 1] == .block_separator) {
             committed_lines -= 1;
         }
+        return flowPrefixLines(flow, committed_lines);
+    }
+
+    fn flowPrefixLines(flow: []const u8, committed_lines: usize) []const u8 {
         if (committed_lines == 0) return flow[0..0];
         var pos: usize = 0;
         var count: usize = 0;
@@ -13381,7 +13441,19 @@ pub const TranscriptRuntime = struct {
         // group's count, waits until a frame shows it unchanged. Saved rows
         // owed behind the live view do not change, so they wait for nothing
         // (`tests/tla/flow_ledger/FlowLedger.tla` Completes).
-        const committed_flow = flowPrefixBeforeTail(anchor.flow, anchor.retention_identity.lines);
+        var committed_flow = flowPrefixBeforeTail(anchor.flow, anchor.retention_identity.lines);
+        // The old group header can still say “preparing”. Only on the paint
+        // after sealing, replay its final text instead of scrolling those cells.
+        // The earlier bytes must match and the new rows must all be final.
+        if (anchor.sealed_header_id) |id| {
+            if (target_history_visual_offset == self.finalityReleasableOffset(prepared, anchor.history_visual_offset, target_history_visual_offset)) {
+                for (anchor.retention_identity.lines, 0..) |line, i| {
+                    if (line != .entry or line.entry.projection_part != .group_header or line.entry.entry_id != id) continue;
+                    committed_flow = flowPrefixLines(committed_flow, i);
+                    break;
+                }
+            }
+        }
         return compatibleHistoryReplayRange(
             prepared,
             self.layout.cols,
@@ -13509,6 +13581,7 @@ pub const TranscriptRuntime = struct {
             (geometry_rebase or
                 anchor.normal_buffer_recovery_pending or
                 anchor.history_catchup_pending or
+                anchor.sealed_header_id != null or
                 anchorHasProvisionalBlockTail(anchor));
     }
 
@@ -15024,12 +15097,45 @@ pub const TranscriptRuntime = struct {
         );
     }
 
+    /// Measure the compact block, not the number of calls. A burst can take
+    /// the header off screen without ever painting it at the top first.
+    pub fn sealFullToolGroup(self: *TranscriptRuntime, actions: []const transcript_blocks.EntryRenderAction, capacity: u16) bool {
+        if (self.assistant_tail.items.len > 0 or self.fullTranscriptActive()) return false;
+        var i = actions.len;
+        while (i > 0) {
+            i -= 1;
+            if (actions[i] == .hide) continue;
+            const raw = switch (self.notebook.entries.items[i]) {
+                .raw_bytes => |raw| raw,
+                else => continue,
+            };
+            if (raw.class != .tool_status) continue;
+            if (actions[i] != .override) return false;
+            const lines = actions[i].override.line_provenance;
+            if (lines.len < 2 or lines.len < capacity or lines[0] != .entry or lines[0].entry.projection_part != .group_header) return false;
+            const header_id = lines[0].entry.entry_id;
+            const entries = self.notebook.entries.items;
+            const prefix = tool_group_projection.clippedGroupPrefix(entries, self.notebook.tool_details.items, header_id) orelse return false;
+            if (prefix.group.turn_id <= self.finalizedToolTurnWatermark()) return false;
+            const anchor = entries[prefix.first].id();
+            for (entries[prefix.first..prefix.end]) |entry| {
+                const detail = self.toolDetailPtr(entry.id()) orelse continue;
+                const group = detail.presentation_group_id orelse continue;
+                if (std.meta.eql(group, prefix.group)) detail.compact_sealed_group = anchor;
+            }
+            if (self.transcript_commit_state == .stable) self.transcript_commit_state.stable.sealed_header_id = header_id;
+            derived.noteAt(&self.notebook, prefix.first);
+            self.markTranscriptStructureDirty();
+            return true;
+        }
+        return false;
+    }
+
     fn commitCompactToolRows(self: *TranscriptRuntime, rows: []const transcript_blocks.RowProvenance) void {
         for (rows) |row| {
             if (row.source != .entry or row.source.entry.projection_part != .group_child) continue;
             const detail = self.toolDetailPtr(row.source.entry.entry_id) orelse continue;
-            // Once a child has reached the screen, folding it into another row
-            // would move the composer when arguments or results arrive.
+            // Keep visible failures and status details when later calls join.
             if (detail.origin != .live or detail.compact_row_shown) continue;
             detail.compact_row_shown = true;
             derived.noteEntryId(&self.notebook, detail.entry_id);
@@ -16078,6 +16184,7 @@ pub const TranscriptRuntime = struct {
         omitted_entry_id: u32,
     ) !TranscriptPreparationSource {
         _ = try transcript_store.settleTranscriptPublication(self, alloc, null);
+        self.notebook.compact_transcript_source_cache.setLiveRows(alloc, source_preparation.liveToolRows(self));
         const tail_shown = self.assistant_tail.items.len > 0;
         if (!tail_shown) {
             if (self.notebook.compact_transcript_source_cache.findWithOmitted(
@@ -16119,6 +16226,7 @@ pub const TranscriptRuntime = struct {
         _ = try transcript_store.settleTranscriptPublication(self, alloc, checkpoint);
         // A provisional tail changes without a content revision, so a source
         // built while one shows is neither read from nor stored in the cache.
+        self.notebook.compact_transcript_source_cache.setLiveRows(alloc, source_preparation.liveToolRows(self));
         const tail_shown = self.assistant_tail.items.len > 0;
         if (!tail_shown) {
             if (self.notebook.compact_transcript_source_cache.find(

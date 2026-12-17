@@ -561,41 +561,41 @@ describe("modern MCP stdio compatibility", () => {
       await tui.waitForComposer(15_000);
       await tui.sendText("Call the MCP fixture three times.");
       try {
-        await tui.waitForText(`├ Used ${TOOL_ROW}\n└ Pending use ${TOOL_ROW}`, 20_000);
+        await tui.waitForText(`└ Preparing to use ${TOOL_ROW} · 1 completed`, 20_000);
         second.sendRaw(sseData({ type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } }) + sseData("[DONE]"));
       } finally {
         second.close();
       }
       // The tool's own rows; the load before them names the tool definition.
       const toolRows = (pane: string) => pane.split("\n").filter((line) => /^[●├└] /.test(line) && line.includes(TOOL_ROW));
-      const completedRows = [`├ Used ${TOOL_ROW}`, `├ Used ${TOOL_ROW}`];
-      // Before any arguments arrive, the third request shows Pending toolbox
+      // Before any arguments arrive, the third request shows Preparing a tool call
       // without claiming execution or altering the two completed calls.
       const beforeTarget = await tui.waitForPane(
-        (pane) => sendTarget !== undefined && pane.includes("Pending toolbox"),
+        (pane) => sendTarget !== undefined && pane.includes("Preparing a tool call"),
         20_000,
       );
-      expect(toolRows(beforeTarget)).toEqual(completedRows);
+      expect(beforeTarget).toContain("└ Preparing a tool call · 2 completed");
+      expect(toolRows(beforeTarget)).toEqual([]);
       expect(beforeTarget.split("\n").filter((line) => /^[●├└] Using\b/.test(line))).toEqual([]);
 
       // Once arguments name the MCP tool, that same pending row updates in
       // place to the resolved MCP label without leaving a separate toolbox row
       // or claiming execution before finish.
       sendTarget?.();
-      await tui.waitForPane((pane) => sendRest !== undefined && pane.includes(`Pending use ${TOOL_ROW}`), 20_000);
+      await tui.waitForPane((pane) => sendRest !== undefined && pane.includes(`Preparing to use ${TOOL_ROW}`), 20_000);
       for (let sample = 0; sample < 6; sample += 1) {
         const pane = await tui.capturePane();
-        expect(pane).toContain("· 1 pending");
-        expect(pane.split("\n").filter((line) => /^[●├└] Pending\b/.test(line))).toEqual([`└ Pending use ${TOOL_ROW}`]);
+        expect(pane).toContain("· preparing 1 call");
+        expect(pane.split("\n").filter((line) => /^[●├└] Preparing\b/.test(line))).toEqual([`└ Preparing to use ${TOOL_ROW} · 2 completed`]);
         expect(pane.split("\n").filter((line) => /^[●├└] Using\b/.test(line))).toEqual([]);
-        expect(toolRows(pane)).toEqual([...completedRows, `└ Pending use ${TOOL_ROW}`]);
+        expect(toolRows(pane)).toEqual([`└ Preparing to use ${TOOL_ROW} · 2 completed`]);
         expect(pane).not.toContain(`MCP ${TOOL_NAME}`);
         await Bun.sleep(100);
       }
 
       sendRest?.();
       const done = await tui.waitForText("MCP_STREAMED_RUN_DONE", 20_000);
-      expect(toolRows(done)).toEqual([...completedRows, `└ Used ${TOOL_ROW}`]);
+      expect(toolRows(done)).toEqual([`└ Used ${TOOL_ROW} ×3`]);
       expect(done).not.toContain(`MCP ${TOOL_NAME}`);
       expect(done).not.toContain("Pending");
       expect(readFileSync(stderrPath, "utf8")).toBe("");

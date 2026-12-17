@@ -753,7 +753,7 @@ describe.skipIf(!tmuxAvailable())("tui: file permissions", () => {
       // context while the file approval owns the alternate screen, once and
       // without duplicating the active pending write row.
       expect(approval.split(marker)).toHaveLength(2);
-      expect(approval).not.toContain("Pending write");
+      expect(approval).not.toMatch(/Writing (a file|pacer-gate\.txt)/);
       const initialReview = normalizeVolatileStatusRows(await session.capturePaneGrid());
       await session.sendKeys("Down");
       await session.sendKeys("Up");

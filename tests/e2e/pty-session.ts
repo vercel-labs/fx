@@ -141,6 +141,12 @@ export class PtySession {
     this.terminal.write(text);
   }
 
+  /// Gives the terminal a new size, as a window resize does: the program
+  /// in front gets SIGWINCH.
+  resize(cols: number, rows: number): void {
+    this.terminal.resize(cols, rows);
+  }
+
   /// revoke(2) on the slave: every open descriptor for it stops working.
   revoke(): void {
     revokeTerminal(this.ttyPath);

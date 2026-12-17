@@ -5638,7 +5638,8 @@ fn namesNonFolderRaw(path: []const u8) bool {
     @memcpy(buffer[0..trimmed.len], trimmed);
     buffer[trimmed.len] = '/';
     buffer[trimmed.len + 1] = 0;
-    const rc = std.c.access(@ptrCast(&buffer), std.c.F_OK);
+    // Android x86_64 does not support the legacy access and mkdir syscalls.
+    const rc = std.c.faccessat(std.c.AT.FDCWD, @ptrCast(&buffer), std.c.F_OK, 0);
     return rc != 0 and std.posix.errno(rc) == .NOTDIR;
 }
 
@@ -5676,8 +5677,22 @@ fn createFolderPathRaw(path: []const u8) void {
         if (end != path.len and path[end] != '/') continue;
         @memcpy(buffer[0..end], path[0..end]);
         buffer[end] = 0;
-        _ = std.c.mkdir(@ptrCast(&buffer), 0o755);
+        _ = std.c.mkdirat(std.c.AT.FDCWD, @ptrCast(&buffer), 0o755);
     }
+}
+
+test "FX_HOME creates missing parent folders without replacing existing files" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const alloc = std.testing.allocator;
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const parent = try std.Io.Dir.path.join(alloc, &.{ root, "nested", "profiles" });
+    defer alloc.free(parent);
+    createFolderPathRaw(parent);
+    try tmp.dir.writeFile(io_mod.getIo(), .{ .sub_path = "nested/profiles/keep", .data = "x" });
+    createFolderPathRaw(parent);
+    try tmp.dir.access(io_mod.getIo(), "nested/profiles/keep", .{});
 }
 
 fn writeTopLevelHelpFast(raw_env: RawEnviron) !void {
