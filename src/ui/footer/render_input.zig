@@ -141,12 +141,15 @@ pub const SessionMenuProjection = struct {
         refused: bool = false,
     };
 
-    /// Whether a row under the list speaks for the selected session: why
-    /// its open failed, or the folder question. A session open elsewhere
-    /// says so in the footer instead, beside the keys that answer it.
-    pub fn hasFeedback(self: SessionMenuProjection) bool {
-        const failure_below = if (self.selection_failure) |failure| failure != .open_elsewhere else false;
-        return failure_below or self.folder_question != null;
+    pub fn feedbackFailure(self: SessionMenuProjection) ?session_catalog.ResumeFailure {
+        if (self.selectionIsBusy()) return .open_elsewhere;
+        const failure = self.selection_failure orelse return null;
+        return if (failure == .open_elsewhere) null else failure;
+    }
+
+    pub fn selectionIsBusy(self: SessionMenuProjection) bool {
+        return self.active and self.load_state == .ready and self.opening_id == null and
+            session_catalog.selectionIsBusy(self.summaries, self.query, self.selected_index, self.selection_failure);
     }
 
     pub fn filteredItemCount(self: SessionMenuProjection) usize {

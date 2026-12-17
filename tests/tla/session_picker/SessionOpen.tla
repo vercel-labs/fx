@@ -569,17 +569,16 @@ ClosePicker ==
     /\ UNCHANGED extra
     /\ UNCHANGED folder
 
-(* "f" on the busy row: the row whose open failed because another fx has *)
-(* the session open. A new read forks that session and opens the fork,   *)
-(* which no other fx holds and which works where the session does. The   *)
-(* model lets any failed row fork; fx offers it only on a busy one.      *)
+(* "f" on the highlighted busy row copies its session without taking its *)
+(* lock. Abstract the listing's advisory snapshot as the current holder.  *)
+(* The model does not distinguish different reasons for a failed open.   *)
 Fork ==
     /\ Mode = "design-b"
     /\ KeysTaken
     /\ pickerOpen
     /\ installed = 0
     /\ phase = "idle"
-    /\ failMark = <<sel, sel>>
+    /\ (failMark = <<sel, sel>> \/ (failMark = NoMark /\ sel \in othersHold))
     /\ nextReq <= MaxRequests
     /\ LET r == nextReq IN
        /\ nextReq' = nextReq + 1

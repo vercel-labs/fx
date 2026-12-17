@@ -2797,39 +2797,55 @@ test.skipIf(!tmuxAvailable())("the picker lists v2 sessions, /rename sticks, and
 
 test.skipIf(!tmuxAvailable())("the picker shows a session open in another fx as busy at once, and opens it once the owner quits", async () => {
   const fixture = createFixture("fx-v2-app-picker-busy-");
-  const gateway = replyToLatest([["Hold this session open.", "PICKER_BUSY_SAVED"]]);
-  const busy = "Session is open elsewhere. Close it first, or fork it.";
+  const gateway = replyToLatest([["Free session.", "PICKER_FREE_SAVED"], ["Hold this session open.", "PICKER_BUSY_SAVED"]]);
+  const busy = "Session open elsewhere. Fork it, or close it and retry.";
   let contender: TmuxSession | null = null;
   try {
+    expect((await ask(fixture, gateway, ["Free session."])).code).toBe(0);
+    const freeId = onlySessionId(fixture.home);
     const owner = await startApp(fixture, gateway, []);
     await owner.session.sendText("Hold this session open.");
     await owner.session.waitForReplyAndTurnEnd("PICKER_BUSY_SAVED", TIMEOUT);
-    const id = onlySessionId(fixture.home);
+    const id = savedSessionIds(fixture.home).find((id) => id !== freeId)!;
+    expect(id).toBeDefined();
 
     const contenderStderr = join(fixture.root, "contender-stderr.log");
+    const contenderTrace = join(fixture.root, "contender-trace.log");
     writeFileSync(contenderStderr, "");
+    writeFileSync(contenderTrace, "");
     contender = await TmuxSession.create({
       cmd: `${shellQuote(FX_BIN)} -r`,
       cwd: fixture.workspace,
-      env: { ...env(fixture, gateway), NO_COLOR: "1" },
+      env: { ...env(fixture, gateway), NO_COLOR: "1", FX_TRACE_LOG: contenderTrace, FX_TRACE_SCOPES: "session" },
       stderrPath: contenderStderr,
     });
-    await contender.waitForPane((pane) => pane.includes("Hold this session open.") && pane.includes("enter resume"), TIMEOUT);
-    // The row's glyph says so before Enter tries the session.
-    const listed = await contender.capturePane();
-    expect(listed.split("\n").find((line) => line.includes("Hold this session open."))).toMatch(/^ {2}◷ Hold this session open\./);
-    expect(listed).not.toContain(busy);
-    // v1's picker takes no lock wait, and neither does v2's (D38).
-    const pressed = Date.now();
+    const listed = await contender.waitForPane((pane) => pane.includes("Hold this session open."), TIMEOUT);
+    expect(listed.split("\n").find((line) => line.includes("Hold this session open."))).toMatch(/^ {2}Hold this session open\./);
+    expect(listed).not.toContain("◷");
+    const lines = listed.split("\n");
+    const header = lines.findIndex((line) => line.startsWith("Sessions 2"));
+    expect(header).toBeGreaterThanOrEqual(0);
+    expect(lines[header + 1]?.trim()).toBe(busy);
+    expect(lines.filter((line) => line.includes(busy))).toHaveLength(1);
+    expect(lines).toContain("↑↓ navigate     tab scope     f fork     enter retry");
+    await contender.sendKeys("Down");
+    const free = await contender.waitForPane((pane) => pane.includes("Free session.") && pane.includes("enter resume"), TIMEOUT);
+    expect(free).not.toContain(busy);
+    expect(free).not.toContain("◷");
+    await contender.sendKeys("Up");
+    await contender.waitForPane((pane) => pane.includes(busy), TIMEOUT);
+    await contender.sendKeys("Tab");
+    await contender.waitForPane((pane) => pane.includes("[All workspaces]") && pane.includes(busy), TIMEOUT);
+    await contender.resizeWindow(57, 24);
+    const narrow = await contender.capturePane();
+    const narrowLines = narrow.split("\n");
+    const narrowHeader = narrowLines.findIndex((line) => line.startsWith("Sessions 2"));
+    expect(narrowHeader).toBeGreaterThanOrEqual(0);
+    expect(narrowLines[narrowHeader + 1]?.trim()).toBe(busy);
+    expect(narrowLines).toContain("↑↓ navigate     tab scope     f fork     enter retry");
+    expect(readFileSync(contenderTrace, "utf8")).not.toContain("event=picker_open_failed");
     await contender.sendKeys("Enter");
-    const refused = await contender.waitForPane((pane) => pane.includes(busy), 1_000);
-    expect(Date.now() - pressed).toBeLessThan(1_000);
-    // The footer keeps the keys on the left and the error on the right.
-    expect(refused.split("\n").find((line) => line.includes(busy))).toMatch(/^enter retry {5}f fork {5}esc back +◷ Session is open elsewhere\. Close it first, or fork it\.$/);
-    // Narrower, the error starts one key gap after the keys and ends in "…".
-    await contender.resizeWindow(80, 24);
-    const cut = await contender.waitForPane((pane) => pane.includes("esc back     ◷ Session is open elsewhere."), TIMEOUT);
-    expect(cut.split("\n").find((line) => line.includes("esc back     ◷"))).toMatch(/^enter retry {5}f fork {5}esc back {5}◷ Session is open elsewhere\.[^.]*…$/);
+    await contender.waitForPane(() => /event=picker_open_failed .*err=SessionBusy/.test(readFileSync(contenderTrace, "utf8")), 1_000);
     expect(owner.session.isPaneAlive()).toBe(true);
 
     await quitApp(owner);
@@ -2839,7 +2855,7 @@ test.skipIf(!tmuxAvailable())("the picker shows a session open in another fx as 
     await contender.sendText("/quit");
     expect(await contender.waitForSessionEnd()).toBe(true);
     expect(readFileSync(contenderStderr, "utf8")).toBe("");
-    expect(onlySessionId(fixture.home)).toBe(id);
+    expect(savedSessionIds(fixture.home).sort()).toEqual([freeId, id].sort());
     expectWholeLog(fixture, id);
     expectNoV1Sessions(fixture);
   } finally {
@@ -9787,13 +9803,13 @@ const REAL_FULL_DISK = process.platform === "darwin";
 
 /// The row the app's picker shows for a session another fx holds, which a
 /// launch that names that session opens on.
-const GRID_BUSY_ROW = "Session is open elsewhere. Close it first, or fork it.";
+const GRID_BUSY_ROW = "Session open elsewhere. Fork it, or close it and retry.";
 
 /// What each host says when it refuses, by cause.
 const GRID_SAYS: Record<"damaged" | "denied" | "busy" | "full", Record<GridHost, RegExp>> = {
   damaged: { ask: /InvalidSessionFormat/, app: /saved session is unreadable/, acp: /^Session could not be loaded$/ },
   denied: { ask: /AccessDenied/, app: /permission denied|AccessDenied/, acp: /permission denied/ },
-  busy: { ask: /SessionBusy/, app: /^Session is open elsewhere\./, acp: /^Session is busy$/ },
+  busy: { ask: /SessionBusy/, app: /^Session open elsewhere\./, acp: /^Session is busy$/ },
   // The app's pattern leaves out the terminal recording's line, which names
   // the same fault: a recording that started on the full disk is a leak from
   // the environment, not the session's refusal this row checks.

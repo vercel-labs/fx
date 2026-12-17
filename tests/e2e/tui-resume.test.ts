@@ -5335,7 +5335,7 @@ test.skipIf(!tmuxAvailable())(
   TIMEOUT * 2,
 );
 
-const BUSY_ROW = "Session is open elsewhere. Close it first, or fork it.";
+const BUSY_ROW = "Session open elsewhere. Fork it, or close it and retry.";
 
 test.skipIf(!tmuxAvailable())(
   "a launch resume of a session another fx holds shows the picker's busy row and opens the session once the owner quits",
@@ -5391,10 +5391,6 @@ test.skipIf(!tmuxAvailable())(
       // Typed text does not edit the search while the row asks: an "x"
       // search would list no row for the Enters below to retry.
       await contender.sendLiteralText("x");
-      // Esc goes back to the list, and Enter while the owner still holds the
-      // session shows the busy row again.
-      await contender.sendKeys("Escape");
-      await contender.waitForPane((pane) => !pane.includes(BUSY_ROW) && pane.includes("enter resume") && pane.includes(savedTitle), TIMEOUT);
       await contender.sendKeys("Enter");
       await contender.waitForPane((pane) => pane.includes(BUSY_ROW), TIMEOUT);
 
@@ -5432,7 +5428,7 @@ test.skipIf(!tmuxAvailable())(
 );
 
 test.skipIf(!tmuxAvailable())(
-  "fx -c on a session another fx holds forks it with f and continues in the fork while the owner keeps the session",
+  "fx -r forks a highlighted busy session with f before Enter while the owner keeps the session",
   async () => {
     const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-tui-continue-fork-")));
     const home = join(root, "home");
@@ -5467,7 +5463,7 @@ test.skipIf(!tmuxAvailable())(
 
       writeFileSync(contenderStderrPath, "");
       contender = await TmuxSession.create({
-        cmd: `${shellQuote(FX_BIN)} -c`,
+        cmd: `${shellQuote(FX_BIN)} -r`,
         cwd: workspaceRoot,
         env: gatewayEnv(home, contenderGateway),
         stderrPath: contenderStderrPath,
@@ -5569,7 +5565,7 @@ test.skipIf(!tmuxAvailable())(
       await contender.sendKeys("Enter");
       await contender.waitForPane(
         (pane) => stripAnsi(pane).includes(
-          "Session is open elsewhere. Close it first, or fork it.",
+          "Session open elsewhere. Fork it, or close it and retry.",
         ),
         1_000,
       );
@@ -5578,7 +5574,7 @@ test.skipIf(!tmuxAvailable())(
       const contendedPicker = stripAnsi(await contender.capturePane());
       expect(contendedPicker).toContain(savedTitle);
       expect(contendedPicker).toContain(
-        "Session is open elsewhere. Close it first, or fork it.",
+        "Session open elsewhere. Fork it, or close it and retry.",
       );
       expect(contendedPicker).not.toContain("SessionBusy");
       const contendedEntries = visibleSessionPickerEntries(

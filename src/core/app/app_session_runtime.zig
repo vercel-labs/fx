@@ -2734,12 +2734,17 @@ pub fn Runtime(comptime App: type) type {
             return agent.session_persistence.session_picker.offersFork();
         }
 
-        /// `f` on the busy row: the open forks the selected session, which
-        /// another fx has open, and opens the fork, off the UI thread as
-        /// Enter's open does. The fork works where the session does, so its
-        /// open asks about that folder as any open does (D112).
+        pub fn sessionPickerCanFork(app: *App, agent: *const AppAgent) bool {
+            const picker = &agent.session_persistence.session_picker;
+            const open = &agent.session_persistence.session_picker_open;
+            return picker.active and picker.load_state == .ready and open.openingId() == null and open.question == null and
+                session_catalog.selectionIsBusy(picker.summaries.items, app.input_runtime.edit_state.input.items, picker.selected, picker.selection_failure);
+        }
+
+        /// Forks the selected busy session and opens the fork off the UI thread.
+        /// The fork asks about its working folder as any open does (D112).
         pub fn forkSelectedSession(app: *App, agent: *AppAgent) !void {
-            if (!sessionPickerOffersFork(agent)) return;
+            if (!sessionPickerCanFork(app, agent)) return;
             const picker = &agent.session_persistence.session_picker;
             const selected_id = picker.selectedId(app.input_runtime.edit_state.input.items) orelse return;
             const v2_store = agent.session_persistence.v2_store orelse return;
@@ -14249,7 +14254,7 @@ test "a failed open shows on its row while that row is selected, and in a notice
     // The selected row is another session, which did not fail.
     try std.testing.expectEqual(@as(?session_catalog.ResumeFailure, null), picker.selection_failure);
     try std.testing.expectEqual(notices_before + 1, app.notices.items.len);
-    try std.testing.expect(std.mem.find(u8, app.notices.items[notices_before], "Session is open elsewhere.") != null);
+    try std.testing.expect(std.mem.find(u8, app.notices.items[notices_before], "Session open elsewhere.") != null);
 
     try std.testing.expect(picker.moveVisibleItems("", -1, 5));
     try std.testing.expect(try Runtime(TestApp).resumeSelectedSession(&app, (&app).agent()));
@@ -14325,7 +14330,7 @@ test "a failure notice that names a moved-from session shows its saved title as 
     try std.testing.expect(std.mem.findScalar(u8, body, 0x1b) == null);
     try std.testing.expect(std.mem.findScalar(u8, body, 0x07) == null);
     // A joined emoji keeps its joiner.
-    try std.testing.expect(std.mem.find(u8, body, "InjectedTitle \u{1f469}\u{200d}\u{1f4bb}: Session is open elsewhere.") != null);
+    try std.testing.expect(std.mem.find(u8, body, "InjectedTitle \u{1f469}\u{200d}\u{1f4bb}: Session open elsewhere.") != null);
 }
 
 test "a conversion's notices, problem, and exit reason show v1 file names as terminal-safe text" {

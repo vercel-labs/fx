@@ -812,6 +812,7 @@ pub fn CompletionRuntime(comptime App: type) type {
                 .window_start = picker.window_start,
                 .query = app.input_runtime.edit_state.input.items,
                 .selection_failure = picker.selection_failure,
+                .opening_id = agent.session_persistence.session_picker_open.openingId(),
             };
             return resume_menu_presentation.visibleNavigationItemsForBudget(
                 projection,

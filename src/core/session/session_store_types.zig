@@ -68,7 +68,7 @@ pub const SessionSummary = struct {
     has_checkpoint: bool = false,
     has_managed_children: bool = false,
     /// Another fx held the session's lock when the picker's listing read
-    /// it, so its row says so (`session_adapter.listSummariesWith`). A
+    /// it, so highlighting it shows a warning (`session_adapter.listSummariesWith`). A
     /// listing fact, never saved: the open's own lock try stays the authority.
     busy: bool = false,
 
