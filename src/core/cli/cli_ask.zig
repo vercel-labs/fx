@@ -511,6 +511,12 @@ pub const PromptRunResult = struct {
         return self.exit_code != 0 and self.has_model_output and self.final_output.len == 0;
     }
 
+    /// Whether the run found its terminal hung up, by a write or by a question. Every caller ends
+    /// such a run with `error.TerminalHungUp` (`tests/tla/cli_hangup/CliHangup.tla` `GoneIsQuiet`).
+    fn terminalHungUp(self: PromptRunResult) bool {
+        return self.output_terminal_hung_up or self.mcp_terminal_hung_up;
+    }
+
     pub fn deinit(self: PromptRunResult, alloc: Allocator) void {
         subagent_usage.freeEntries(alloc, self.subagents);
         alloc.free(self.assistant_output);
@@ -1510,7 +1516,7 @@ const AskContext = struct {
             .user_turn_id = self.user_turn_id,
         };
         if (self.mcp_host) |h| h.catalog.wire(&tc);
-        tc.mcp_input_responder = askInputResponder(@ptrCast(self), self.mcp_elicitation_capabilities, &self.mcp_terminal_hung_up);
+        tc.mcp_input_responder = askInputResponder(@ptrCast(self), self.mcp_elicitation_capabilities);
         tc.mcp_call_agent = self.mcpCallAgent();
         return tc;
     }
@@ -1587,6 +1593,16 @@ const AskContext = struct {
         return self.output_terminal_hung_up.load(.acquire) or self.mcp_terminal_hung_up.load(.acquire);
     }
 
+    /// `terminalHungUp`, after asking stdout itself when nothing has found the
+    /// hang-up yet: `--json`, `--stream-events`, and `--quiet` draw nothing,
+    /// so no write to stdout may have failed (`RunDeps.stdout_hung_up`).
+    fn probeTerminalHungUp(self: *AskContext) bool {
+        if (self.terminalHungUp()) return true;
+        if (!self.deps.stdout_hung_up(self.deps.stdout_ctx)) return false;
+        self.output_terminal_hung_up.store(true, .release);
+        return true;
+    }
+
     fn writeStdout(self: *AskContext, text: []const u8) !void {
         self.deps.write_stdout(self.deps.stdout_ctx, text) catch |err| {
             if (err == error.OutputReaderGone or err == error.BrokenPipe) {
@@ -1610,7 +1626,11 @@ const AskContext = struct {
     /// A pipe can merge stdout and stderr, so a stderr line that follows
     /// an answer line left open starts a line of its own. The swap lets
     /// only one writer add that break.
+    /// Every line `fx ask` writes to stderr, a notice or an error, asks first
+    /// whether its terminal hung up, and then writes nothing
+    /// (`tests/tla/cli_hangup/CliHangup.tla` `GoneIsQuiet`).
     fn writeStderr(self: *AskContext, text: []const u8) !void {
+        if (self.probeTerminalHungUp()) return error.TerminalHungUp;
         if (text.len > 0 and self.answer_line_open.swap(false, .acq_rel) and text[0] != '\n') {
             try self.deps.write_stderr(self.deps.stderr_ctx, "\n");
         }
@@ -1814,7 +1834,6 @@ fn askElicitationCapabilities(
 fn askInputResponder(
     context: *anyopaque,
     capabilities: mcp_elicitation.Capabilities,
-    hung_up: *const std.atomic.Value(bool),
 ) ?tool_mcp_runtime.InputResponder {
     if (!capabilities.any()) return null;
     return .{
@@ -1823,8 +1842,15 @@ fn askInputResponder(
         .legacy_url_manual_completion = true,
         .callback = respondToAskMcpInput,
         .declined_notice = tellAskMcpDeclined,
-        .hung_up = hung_up,
+        .hung_up = askTerminalHungUp,
     };
+}
+
+/// The responder's hang-up check is the ask's own, so a shell command's
+/// `fx mcp call` sees a hang-up that a write found as well as one a question found.
+fn askTerminalHungUp(context: *anyopaque) bool {
+    const ctx: *const AskContext = @ptrCast(@alignCast(context));
+    return ctx.terminalHungUp();
 }
 
 fn checkHeadlessCancellation(deps: RunDeps) !void {
@@ -2133,7 +2159,7 @@ fn runWithParsedOptions(
     }
     // The answer is in the saved session, but the reader never got it.
     if (result.output_reader_gone) return error.OutputReaderGone;
-    if (result.mcp_terminal_hung_up or result.output_terminal_hung_up) return error.TerminalHungUp;
+    if (result.terminalHungUp()) return error.TerminalHungUp;
     if (result.output_write_failed) return error.OutputWriteFailed;
 
     if (options.json_output or options.stream_events) {
@@ -2211,13 +2237,20 @@ pub fn runPrompt(alloc: Allocator, prompt: []const u8, agent: agent_run_flags.Ov
     const result = try runPromptWithRunFlags(alloc, prompt, agent, cfg, context_registry, tool_set, .raw);
     defer result.deinit(alloc);
     if (result.output_reader_gone) return error.OutputReaderGone;
-    if (result.mcp_terminal_hung_up or result.output_terminal_hung_up) return error.TerminalHungUp;
+    if (result.terminalHungUp()) return error.TerminalHungUp;
     if (result.output_write_failed) return error.OutputWriteFailed;
     return result.exit_code;
 }
 
+/// Caller owns the result. A run that found its terminal hung up returns
+/// `error.TerminalHungUp` instead, as `runPrompt` does.
 pub fn runPromptCapture(alloc: Allocator, prompt: []const u8, agent: agent_run_flags.Overrides, cfg: Config, context_registry: context_contract.Registry, tool_set: tool_set_contract.ToolSet) !PromptRunResult {
-    return runPromptWithRunFlags(alloc, prompt, agent, cfg, context_registry, tool_set, .json);
+    const result = try runPromptWithRunFlags(alloc, prompt, agent, cfg, context_registry, tool_set, .json);
+    if (result.terminalHungUp()) {
+        result.deinit(alloc);
+        return error.TerminalHungUp;
+    }
+    return result;
 }
 
 /// Runs `prompt` with the run flags a caller parsed, such as `fx pr` or
@@ -5377,6 +5410,10 @@ fn beginRouteRecoveryRequest(raw_ctx: *anyopaque) void {
 
 fn pushRouteRecoveryStatus(raw_ctx: *anyopaque, status: types.RouteRecoveryStatus) !void {
     const ctx: *AskContext = @ptrCast(@alignCast(raw_ctx));
+    // A wait or a resend after the terminal hung up is work for nobody, and
+    // `--quiet` writes no notice that could find it, so the error ends the
+    // request here (`tests/tla/cli_hangup/CliHangupAsk.tla` `NoResendAfterGone`).
+    if (ctx.probeTerminalHungUp()) return error.TerminalHungUp;
     ctx.last_recovery_status = status;
     const notice = switch (status.kind) {
         .waiting, .retrying, .need_user => notice: {
@@ -5444,14 +5481,9 @@ fn pushHttpError(raw_ctx: *anyopaque, status: std.http.Status, detail: []const u
             if (err == error.TerminalHungUp) ctx.output_terminal_hung_up.store(true, .release);
         };
     }
-    // `--json`, `--stream-events`, and `--quiet` draw nothing, so no write to
-    // stdout may have found the hang-up yet: ask stdout itself.
-    if (!ctx.terminalHungUp() and ctx.deps.stdout_hung_up(ctx.deps.stdout_ctx)) {
-        ctx.output_terminal_hung_up.store(true, .release);
-    }
     // An HTTP error after the terminal hung up prints nothing; the ask ends
     // 129 (`tests/tla/cli_hangup/CliHangupAsk.tla` `RefusedAfterGoneIsQuiet`).
-    if (ctx.terminalHungUp()) {
+    if (ctx.probeTerminalHungUp()) {
         debug_trace.logf("cli_ask", "dropped the http error line status={d} reason=terminal_hung_up", .{@backingInt(status)});
     } else {
         if (breaks_line) try ctx.writeStderr("\n");
@@ -9665,16 +9697,15 @@ test "fx ask's prompt channel needs a terminal, not an MCP host" {
         .{ .mode = .terminal, .stdin_tty = false, .stderr_tty = true, .expected = false },
         .{ .mode = .terminal, .stdin_tty = true, .stderr_tty = false, .expected = false },
     };
-    var hung_up = std.atomic.Value(bool).init(false);
     for (cases) |case| {
         const capabilities = askElicitationCapabilities(case.mode, case.stdin_tty, case.stderr_tty);
-        const responder = askInputResponder(&anchor, capabilities, &hung_up);
+        const responder = askInputResponder(&anchor, capabilities);
         try std.testing.expectEqual(case.expected, responder != null);
         if (responder) |value| {
             try std.testing.expect(value.capabilities.form);
             try std.testing.expect(value.legacy_url_manual_completion);
             try std.testing.expect(value.context == @as(*anyopaque, &anchor));
-            try std.testing.expect(value.hung_up == &hung_up);
+            try std.testing.expect(value.hung_up.? == &askTerminalHungUp);
         }
     }
 }
@@ -13921,6 +13952,98 @@ test "a model request refused in --json, --stream-events, or --quiet after stdou
             }
         }
     }
+}
+
+test "a retry status in --json, --stream-events, or --quiet after stdout hung up writes no notice and ends the request on the hang-up" {
+    // A retryable failure waits and sends again; with the terminal gone neither may happen.
+    const alloc = std.testing.allocator;
+    for ([_]OutputMode{ .json, .stream_events, .quiet }) |mode| {
+        errdefer std.debug.print("failed mode: {s}\n", .{@tagName(mode)});
+        for ([_]bool{ true, false }) |hung_up| {
+            var stdout_capture: TestCapture = .{};
+            defer stdout_capture.deinit(alloc);
+            var stderr_capture: TestCapture = .{};
+            defer stderr_capture.deinit(alloc);
+            var deps = testPromptRunDeps(&stdout_capture, &stderr_capture, testPresentKeyStartup);
+            if (hung_up) deps.stdout_hung_up = StdoutHungUp.yes;
+            var ctx = AskContext.init(alloc, testConfig(), deps, "/tmp/workspace");
+            defer ctx.deinit();
+            ctx.output_mode = mode;
+            ctx.presenter = null;
+            const waiting: types.RouteRecoveryStatus = .{ .kind = .waiting, .text = testRecoveryText("Gateway error · retrying in 1s (try 2) · 0s"), .attempt = 1 };
+
+            if (hung_up) {
+                try std.testing.expectError(error.TerminalHungUp, pushRouteRecoveryStatus(@ptrCast(&ctx), waiting));
+                try std.testing.expectEqualStrings("", stderr_capture.bytes.items);
+                try std.testing.expect(ctx.output_terminal_hung_up.load(.acquire));
+            } else {
+                // On a stdout that did not hang up, the wait goes on and says so.
+                try pushRouteRecoveryStatus(@ptrCast(&ctx), waiting);
+                const notice = if (mode == .quiet) "" else "[notice] Gateway error · retrying in 1s (try 2) · 0s\n";
+                try std.testing.expectEqualStrings(notice, stderr_capture.bytes.items);
+            }
+        }
+    }
+}
+
+fn timedOutShellSnapshotCapture(_: shell_snapshot.CaptureRequest) shell_snapshot.CaptureOutcome {
+    return .{ .failed = .timed_out };
+}
+
+test "a shell notice in --json, --stream-events, --quiet, or raw output after stdout hung up writes nothing" {
+    const alloc = std.testing.allocator;
+    defer shell_snapshot.resetProcessOwnerForTest(shell_snapshot.real_capture_fn);
+    for ([_]OutputMode{ .json, .stream_events, .quiet, .raw }) |mode| {
+        errdefer std.debug.print("failed mode: {s}\n", .{@tagName(mode)});
+        for ([_]bool{ true, false }) |hung_up| {
+            errdefer std.debug.print("hung up: {}\n", .{hung_up});
+            // A capture that times out leaves one fallback notice pending.
+            shell_snapshot.resetProcessOwnerForTest(timedOutShellSnapshotCapture);
+            try std.testing.expect((try shell_snapshot.processOwner().acquire("/bin/zsh", "/tmp", .{})) == .full_startup);
+            var stdout_capture: TestCapture = .{};
+            defer stdout_capture.deinit(alloc);
+            var stderr_capture: TestCapture = .{};
+            defer stderr_capture.deinit(alloc);
+            var deps = testPromptRunDeps(&stdout_capture, &stderr_capture, testPresentKeyStartup);
+            if (hung_up) deps.stdout_hung_up = StdoutHungUp.yes;
+            var ctx = AskContext.init(alloc, testConfig(), deps, "/tmp/workspace");
+            defer ctx.deinit();
+            ctx.output_mode = mode;
+            ctx.presenter = null;
+
+            writeShellSnapshotNotice(&ctx);
+            writeShellRunNotice(&ctx, .{ .notice = "the command ran in its own shell" });
+
+            if (hung_up) {
+                try std.testing.expectEqualStrings("", stderr_capture.bytes.items);
+                try std.testing.expect(ctx.output_terminal_hung_up.load(.acquire));
+            } else {
+                try std.testing.expect(std.mem.startsWith(u8, stderr_capture.bytes.items, "fx ask: warning: "));
+                const run_notice_shown = mode == .raw or mode == .quiet;
+                try std.testing.expectEqual(run_notice_shown, std.mem.endsWith(u8, stderr_capture.bytes.items, "the command ran in its own shell\n"));
+            }
+        }
+    }
+}
+
+test "a shell command's MCP check sees a hang-up that a write to stdout found, as one a question found" {
+    const alloc = std.testing.allocator;
+    var stdout_capture: TestCapture = .{};
+    defer stdout_capture.deinit(alloc);
+    var stderr_capture: TestCapture = .{};
+    defer stderr_capture.deinit(alloc);
+    var deps = testPromptRunDeps(&stdout_capture, &stderr_capture, testPresentKeyStartup);
+    deps.write_stdout = HungUpStdout.write;
+    var ctx = AskContext.init(alloc, testConfig(), deps, "/tmp/workspace");
+    defer ctx.deinit();
+    ctx.presenter = null;
+    const responder = askInputResponder(@ptrCast(&ctx), .{ .form = true }).?;
+    try std.testing.expect(!responder.terminalHungUp());
+
+    try std.testing.expectError(error.TerminalHungUp, ctx.writeStdout("answer"));
+    try std.testing.expect(!ctx.mcp_terminal_hung_up.load(.acquire));
+    // The shell tool reads this before it hands a command's result back (`shell.zig` `finishPrepared`).
+    try std.testing.expect(responder.terminalHungUp());
 }
 
 test "a hang-up that a write to stdout found closes the subagent tree, as one a question found does" {

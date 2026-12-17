@@ -2849,12 +2849,10 @@ fn finishTerminalTtyStop(
     return finishPrepared(ctx, runtime, &prepared, .stop);
 }
 
-/// Whether the terminal behind the turn's MCP questions has hung up. The flag is set on the bridge's task
-/// by the question that found the terminal gone, so an acquire load is the only read the turn needs.
+/// Whether the terminal behind the turn's MCP questions has hung up, found by a question or by a write.
 fn mcpTerminalHungUp(ctx: tool_dispatch.DispatchContext) bool {
     const responder = ctx.mcp_input_responder orelse return false;
-    const hung_up = responder.hung_up orelse return false;
-    return hung_up.load(.acquire);
+    return responder.terminalHungUp();
 }
 
 fn finishPrepared(

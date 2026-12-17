@@ -1406,26 +1406,36 @@ describe("cli: closed terminal", () => {
    * know, but only once the terminal has closed. So fx learns of the refusal,
    * if it asked at all, after its terminal is gone. The terminal closes at
    * fx's startup probe, or once fx sends its model request. `flags` go before
-   * the prompt, such as `--json`.
+   * the prompt, such as `--json`. `command` replaces `ask --auto`, such as
+   * `issue --create`. `refusal` is the reply, a 401 unless a test asks for
+   * another; `requests` counts the model requests fx sent, title requests aside.
    */
-  async function askRefusedAfterHangUp(closeAt: "startup_probe" | "model_request", flags: string[] = []): Promise<{ status: number; stderr: string }> {
+  async function askRefusedAfterHangUp(
+    closeAt: "startup_probe" | "model_request",
+    flags: string[] = [],
+    opts: { command?: string[]; withoutSessions?: boolean; refusal?: () => Response; env?: Record<string, string>; requests?: { count: number } } = {},
+  ): Promise<{ status: number; stderr: string }> {
     const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-ask-pty-refused-")));
     const home = join(root, "home");
     const workspace = join(root, "workspace");
     mkdirSync(join(home, ".fx"), { recursive: true });
     mkdirSync(workspace, { recursive: true });
     writeFileSync(join(home, ".fx", "settings.json"), "{}");
+    // A file where the sessions folder belongs: fx warns and runs without saving, so no subagent host starts.
+    if (opts.withoutSessions) writeFileSync(join(home, ".fx", "sessions"), "not a folder\n");
     const asked = settleable();
     const closed = settleable();
-    const gateway = startDynamicFakeGateway(async () => {
+    const gateway = startDynamicFakeGateway(async (body: string) => {
+      if (body.includes(TITLE_GENERATION_MARKER)) return fakeGatewayFinalText("Refused after hang-up");
+      if (opts.requests) opts.requests.count += 1;
       asked.settle();
       await closed.promise;
-      return Response.json({ error: { message: "Invalid API key", type: "authentication_error" } }, { status: 401 });
+      return opts.refusal?.() ?? Response.json({ error: { message: "Invalid API key", type: "authentication_error" } }, { status: 401 });
     });
     try {
       return await runInPty({
         mode: "wait_needle",
-        argv: ["ask", "--auto", ...flags, "Say hi."],
+        argv: [...(opts.command ?? ["ask", "--auto"]), ...flags, "Say hi."],
         cwd: workspace,
         needle: closeAt === "startup_probe" ? "\x1b[6n" : "NEVER-PRINTED",
         closeWhen: closeAt === "model_request" ? asked.promise : undefined,
@@ -1443,6 +1453,7 @@ describe("cli: closed terminal", () => {
           FX_GATEWAY_CHAT_URL: gateway.chatUrl,
           FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl,
           FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+          ...opts.env,
         },
       });
     } finally {
@@ -1480,6 +1491,36 @@ describe("cli: closed terminal", () => {
       TIMEOUT,
     );
   }
+
+  // A retryable failure would make fx say it waits, then send again. With the
+  // terminal gone it does neither: no notice, no second request.
+  for (const flag of ["--json", "--stream-events", "--quiet"]) {
+    test.skipIf(!Bun.which("python3"))(
+      `fx ask ${flag} whose terminal closes while its model request waits exits 129 with empty stderr and sends nothing more when the request then fails with a retryable 500`,
+      async () => {
+        const requests = { count: 0 };
+        const result = await askRefusedAfterHangUp("model_request", [flag], {
+          refusal: () => Response.json({ error: { message: "upstream failure", type: "server_error" } }, { status: 500 }),
+          env: { FX_TEST_RECOVERY_RETRY_BUDGET_MS: "2500" },
+          requests,
+        });
+        expect({ ...result, requests: requests.count }).toEqual({ status: 129, stderr: "", requests: 1 });
+      },
+      TIMEOUT,
+    );
+  }
+
+  test.skipIf(!Bun.which("python3"))(
+    "fx issue --create without saved sessions, whose terminal closes while its model request waits, exits 129 when the key is then refused",
+    async () => {
+      // With no session store no subagent host starts, so only the run's own result can carry the hang-up.
+      const result = await askRefusedAfterHangUp("model_request", [], { command: ["issue", "--create"], withoutSessions: true });
+      expect(result.status).toBe(129);
+      // The warning is from startup, before the terminal closed; nothing follows it.
+      expect(result.stderr).toMatch(/^fx ask: warning: session persistence unavailable; error=\w+; continuing without saving\n$/);
+    },
+    TIMEOUT,
+  );
 
   test.skipIf(!Bun.which("python3"))(
     "fx ask whose terminal closes while a subagent runs stops the subagent and sends no request after the key is refused",
