@@ -14429,6 +14429,334 @@ fn expectPromptRestored(hooks: *FakeAgentRuntimeDeps, job: QueuedPrompt) !void {
     try std.testing.expect(logIndex(hooks, restored) != null);
 }
 
+fn needUserStatus(hooks: *const FakeAgentRuntimeDeps) ?types.RouteRecoveryStatus {
+    for (hooks.route_recovery_statuses.items) |status| {
+        if (status.kind == .need_user) return status;
+    }
+    return null;
+}
+
+test "processQueuedPrompt marks definitive 404 model_not_found and restores step-0 prompt on cancel" {
+    const alloc = std.testing.allocator;
+    const completions = [_]FakeCompletion{
+        .{
+            .status = .not_found,
+            .err_body = "{\"error\":{\"message\":\"Model 'alpha-provider/model-alpha' not found\",\"type\":\"model_not_found\",\"code\":\"model_not_found\"}}",
+        },
+    };
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    hooks.record_restored_prompt = true;
+    var fixture = PromptFixture{};
+    var continue_flag: std.atomic.Value(bool) = .init(false);
+    var config = fixture.config();
+    config.recovery_continue_flag = &continue_flag;
+    hooks.continue_on_need_user = config.cancel_flag;
+    var job = fixture.job();
+    job.model = @constCast("alpha-provider/model-alpha");
+    job.prompt = @constCast("  indented rejected prompt  ");
+
+    try runFakePrompt(&gateway, &hooks, config, job);
+
+    try std.testing.expectEqual(@as(usize, 1), hooks.missing_model_wait_sets);
+    try std.testing.expectEqual(@as(u64, 0), hooks.missing_model_wait_active_gen);
+    try std.testing.expect(logIndex(&hooks, "restore_cancelled_model_rejection_prompt:  indented rejected prompt  ") != null);
+    try std.testing.expect(logIndex(&hooks, "restore_failed_prompt:  indented rejected prompt  ") == null);
+    try std.testing.expectEqual(@as(usize, 1), gateway.request_models.items.len);
+}
+
+test "processQueuedPrompt does not restore prompt on cancel for ordinary 400 non-model refusal" {
+    const alloc = std.testing.allocator;
+    const completions = [_]FakeCompletion{
+        .{
+            .status = .bad_request,
+            .err_body = "{\"error\":{\"message\":\"unsupported parameter\"}}",
+        },
+    };
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    hooks.record_restored_prompt = true;
+    var fixture = PromptFixture{};
+    var continue_flag: std.atomic.Value(bool) = .init(false);
+    var config = fixture.config();
+    config.recovery_continue_flag = &continue_flag;
+    hooks.continue_on_need_user = config.cancel_flag;
+    const job = fixture.job();
+
+    try runFakePrompt(&gateway, &hooks, config, job);
+
+    try std.testing.expectEqual(@as(usize, 0), hooks.missing_model_wait_sets);
+    var restored_buf: [256]u8 = undefined;
+    const restored_failed = try std.mem.print(&restored_buf, "restore_failed_prompt:{s}", .{std.mem.trim(u8, job.prompt, " \t\r\n")});
+    try std.testing.expect(logIndex(&hooks, restored_failed) == null);
+    var cancelled_buf: [256]u8 = undefined;
+    const restored_cancelled = try std.mem.print(&cancelled_buf, "restore_cancelled_model_rejection_prompt:{s}", .{job.prompt});
+    try std.testing.expect(logIndex(&hooks, restored_cancelled) == null);
+}
+
+test "processQueuedPrompt does not restore prompt on step-1 404 cancel after prior tool work" {
+    const alloc = std.testing.allocator;
+    const tool_calls = [_]types.ToolCall{.{
+        .id = @constCast("call_step0_1"),
+        .name = @constCast("read_file"),
+        .arguments_json = @constCast("{\"path\":\"README.md\"}"),
+    }};
+    const completions = [_]FakeCompletion{
+        .{ .tool_calls = &tool_calls },
+        .{
+            .status = .not_found,
+            .err_body = "{\"error\":{\"message\":\"Model 'alpha-provider/model-alpha' not found\",\"type\":\"model_not_found\",\"code\":\"model_not_found\"}}",
+        },
+    };
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    hooks.record_restored_prompt = true;
+    var fixture = PromptFixture{};
+    var continue_flag: std.atomic.Value(bool) = .init(false);
+    var config = fixture.config();
+    config.recovery_continue_flag = &continue_flag;
+    hooks.continue_on_need_user = config.cancel_flag;
+    var job = fixture.job();
+    job.model = @constCast("alpha-provider/model-alpha");
+
+    try runFakePrompt(&gateway, &hooks, config, job);
+
+    try std.testing.expectEqual(@as(usize, 1), hooks.missing_model_wait_sets);
+    var restored_buf: [256]u8 = undefined;
+    const restored_failed = try std.mem.print(&restored_buf, "restore_failed_prompt:{s}", .{std.mem.trim(u8, job.prompt, " \t\r\n")});
+    try std.testing.expect(logIndex(&hooks, restored_failed) == null);
+    var cancelled_buf: [256]u8 = undefined;
+    const restored_cancelled = try std.mem.print(&cancelled_buf, "restore_cancelled_model_rejection_prompt:{s}", .{job.prompt});
+    try std.testing.expect(logIndex(&hooks, restored_cancelled) == null);
+    try std.testing.expectEqual(@as(usize, 2), gateway.request_models.items.len);
+}
+
+test "processQueuedPrompt resumes root 404 model_not_found once on replacement model and handles second 404 without looping" {
+    const alloc = std.testing.allocator;
+    const completions = [_]FakeCompletion{
+        .{
+            .status = .not_found,
+            .err_body = "{\"error\":{\"message\":\"Model 'alpha' not found\",\"type\":\"model_not_found\",\"code\":\"model_not_found\"}}",
+        },
+        .{
+            .status = .not_found,
+            .err_body = "{\"error\":{\"message\":\"Model 'beta' not found\",\"type\":\"model_not_found\",\"code\":\"model_not_found\"}}",
+        },
+        .{ .content = "gamma answer" },
+    };
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    var fixture = PromptFixture{};
+    var continue_flag: std.atomic.Value(bool) = .init(false);
+    var pick_flag: std.atomic.Value(bool) = .init(false);
+    var config = fixture.config();
+    config.recovery_continue_flag = &continue_flag;
+    config.recovery_model_pick_flag = &pick_flag;
+    hooks.pick_on_need_user = &pick_flag;
+    hooks.missing_model_picks = &.{ "beta", "gamma" };
+    var job = fixture.job();
+    job.model = @constCast("alpha");
+
+    try runFakePrompt(&gateway, &hooks, config, job);
+
+    try std.testing.expectEqual(@as(usize, 2), hooks.missing_model_wait_sets);
+    try std.testing.expectEqual(@as(u64, 0), hooks.missing_model_wait_active_gen);
+    try std.testing.expectEqual(@as(usize, 3), gateway.request_models.items.len);
+    try std.testing.expectEqualStrings("alpha", gateway.request_models.items[0]);
+    try std.testing.expectEqualStrings("beta", gateway.request_models.items[1]);
+    try std.testing.expectEqualStrings("gamma", gateway.request_models.items[2]);
+    try std.testing.expectEqual(types.TurnPresentationOutcome.completed, hooks.finalized_outcome.?);
+}
+
+test "processQueuedPrompt resumes post-tool root step-1 404 model_not_found without re-running step-0 tool" {
+    const alloc = std.testing.allocator;
+    const tool_calls = [_]types.ToolCall{.{
+        .id = @constCast("call_step0_once"),
+        .name = @constCast("read_file"),
+        .arguments_json = @constCast("{\"path\":\"README.md\"}"),
+    }};
+    const completions = [_]FakeCompletion{
+        .{ .tool_calls = &tool_calls },
+        .{
+            .status = .not_found,
+            .err_body = "{\"error\":{\"message\":\"Model 'alpha' not found\",\"type\":\"model_not_found\",\"code\":\"model_not_found\"}}",
+        },
+        .{ .content = "post-tool beta answer" },
+    };
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    var fixture = PromptFixture{};
+    var continue_flag: std.atomic.Value(bool) = .init(false);
+    var pick_flag: std.atomic.Value(bool) = .init(false);
+    var config = fixture.config();
+    config.recovery_continue_flag = &continue_flag;
+    config.recovery_model_pick_flag = &pick_flag;
+    hooks.pick_on_need_user = &pick_flag;
+    hooks.missing_model_picks = &.{"beta"};
+    var job = fixture.job();
+    job.model = @constCast("alpha");
+
+    try runFakePrompt(&gateway, &hooks, config, job);
+
+    try std.testing.expectEqual(@as(usize, 3), gateway.request_models.items.len);
+    try std.testing.expectEqualStrings("alpha", gateway.request_models.items[0]);
+    try std.testing.expectEqualStrings("alpha", gateway.request_models.items[1]);
+    try std.testing.expectEqualStrings("beta", gateway.request_models.items[2]);
+    try std.testing.expectEqual(types.TurnPresentationOutcome.completed, hooks.finalized_outcome.?);
+}
+
+test "processQueuedPrompt fails closed on stale root model_picked selection without resending old model" {
+    const alloc = std.testing.allocator;
+    const completions = [_]FakeCompletion{
+        .{
+            .status = .not_found,
+            .err_body = "{\"error\":{\"message\":\"Model 'alpha' not found\",\"type\":\"model_not_found\",\"code\":\"model_not_found\"}}",
+        },
+        .{ .content = "MUST_NOT_SEND" },
+    };
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    var fixture = PromptFixture{};
+    var continue_flag: std.atomic.Value(bool) = .init(false);
+    var pick_flag: std.atomic.Value(bool) = .init(false);
+    var config = fixture.config();
+    config.recovery_continue_flag = &continue_flag;
+    config.recovery_model_pick_flag = &pick_flag;
+    hooks.pick_on_need_user = &pick_flag;
+    hooks.missing_model_picks = &.{"beta"};
+    hooks.missing_model_force_stale_gen = true;
+    var job = fixture.job();
+    job.model = @constCast("alpha");
+
+    try std.testing.expectError(error.ModelError, runFakePrompt(&gateway, &hooks, config, job));
+
+    try std.testing.expectEqual(@as(usize, 1), gateway.request_models.items.len);
+    try std.testing.expectEqualStrings("alpha", gateway.request_models.items[0]);
+}
+
+test "processQueuedPrompt fails closed when preflight refresh changes gateway_team on root model_picked retry" {
+    const alloc = std.testing.allocator;
+    const completions = [_]FakeCompletion{
+        .{
+            .status = .not_found,
+            .err_body = "{\"error\":{\"message\":\"Model 'alpha' not found\",\"type\":\"model_not_found\",\"code\":\"model_not_found\"}}",
+        },
+        .{ .content = "MUST_NOT_SEND_ON_TEAM_B" },
+    };
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    hooks.credential_refresh_tokens = &.{ "tok-team-a", "tok-team-b" };
+    hooks.credential_refresh_teams = &.{ "team_a", "team_b" };
+    var fixture = PromptFixture{};
+    var continue_flag: std.atomic.Value(bool) = .init(false);
+    var pick_flag: std.atomic.Value(bool) = .init(false);
+    var config = fixture.config();
+    config.recovery_continue_flag = &continue_flag;
+    config.recovery_model_pick_flag = &pick_flag;
+    hooks.pick_on_need_user = &pick_flag;
+    hooks.missing_model_picks = &.{"beta"};
+    var job = fixture.job();
+    job.model = @constCast("alpha");
+    job.credential_source = .fx_login;
+    job.account_id = @constCast("acct_1");
+    var team_a = "team_a".*;
+    job.gateway_team = &team_a;
+
+    try std.testing.expectError(error.ModelError, runFakePrompt(&gateway, &hooks, config, job));
+
+    try std.testing.expectEqual(@as(usize, 1), gateway.request_models.items.len);
+}
+
+test "processQueuedPrompt fails closed when preflight refresh runs on fx_login without account_id during root model_picked retry" {
+    const alloc = std.testing.allocator;
+    const completions = [_]FakeCompletion{
+        .{
+            .status = .not_found,
+            .err_body = "{\"error\":{\"message\":\"Model 'alpha' not found\",\"type\":\"model_not_found\",\"code\":\"model_not_found\"}}",
+        },
+        .{ .content = "MUST_NOT_SEND_UNVERIFIED_ACCOUNT" },
+    };
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    hooks.record_restored_prompt = true;
+    hooks.credential_refresh_tokens = &.{ "tok-a1", "tok-a2" };
+    hooks.credential_refresh_teams = &.{ "team_a", "team_a" };
+    var fixture = PromptFixture{};
+    var continue_flag: std.atomic.Value(bool) = .init(false);
+    var pick_flag: std.atomic.Value(bool) = .init(false);
+    var config = fixture.config();
+    config.recovery_continue_flag = &continue_flag;
+    config.recovery_model_pick_flag = &pick_flag;
+    hooks.pick_on_need_user = &pick_flag;
+    hooks.missing_model_picks = &.{"beta"};
+    var job = fixture.job();
+    job.model = @constCast("alpha");
+    job.credential_source = .fx_login;
+    job.account_id = null;
+    var team_a = "team_a".*;
+    job.gateway_team = &team_a;
+
+    try std.testing.expectError(error.ModelError, runFakePrompt(&gateway, &hooks, config, job));
+
+    try std.testing.expectEqual(@as(usize, 1), gateway.request_models.items.len);
+    var restored_buf: [256]u8 = undefined;
+    const restored_failed = try std.mem.print(&restored_buf, "restore_failed_prompt:{s}", .{std.mem.trim(u8, job.prompt, " \t\r\n")});
+    try std.testing.expect(logIndex(&hooks, restored_failed) != null);
+}
+
+test "processQueuedPrompt allows identical refreshed fx_login token without account_id on root model_picked retry" {
+    const alloc = std.testing.allocator;
+    const completions = [_]FakeCompletion{
+        .{
+            .status = .not_found,
+            .err_body = "{\"error\":{\"message\":\"Model 'alpha' not found\",\"type\":\"model_not_found\",\"code\":\"model_not_found\"}}",
+        },
+        .{ .content = "SAME_TOKEN_OK" },
+    };
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    hooks.credential_refresh_tokens = &.{ "tok-same", "tok-same" };
+    hooks.credential_refresh_teams = &.{ "team_a", "team_a" };
+    var fixture = PromptFixture{};
+    var continue_flag: std.atomic.Value(bool) = .init(false);
+    var pick_flag: std.atomic.Value(bool) = .init(false);
+    var config = fixture.config();
+    config.recovery_continue_flag = &continue_flag;
+    config.recovery_model_pick_flag = &pick_flag;
+    hooks.pick_on_need_user = &pick_flag;
+    hooks.missing_model_picks = &.{"beta"};
+    var job = fixture.job();
+    job.model = @constCast("alpha");
+    job.credential_source = .fx_login;
+    job.account_id = null;
+    var team_a = "team_a".*;
+    job.gateway_team = &team_a;
+
+    try runFakePrompt(&gateway, &hooks, config, job);
+
+    try std.testing.expectEqual(@as(usize, 2), gateway.request_models.items.len);
+    try std.testing.expectEqualStrings("beta", gateway.request_models.items[1]);
+    try std.testing.expectEqual(types.TurnPresentationOutcome.completed, hooks.finalized_outcome.?);
+}
+
 test "processQueuedPrompt hands the prompt back when a provider switch ends a content-filter wait" {
     const alloc = std.testing.allocator;
     const blocked: FakeCompletion = .{

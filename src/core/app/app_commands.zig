@@ -844,9 +844,10 @@ pub fn Handlers(comptime App: type) type {
                 return true;
             }
             if (app.isModelCacheLoading()) return false;
+            const wait_gen = app.model_cache.heldModelQueryWaitGen();
             const query = app.model_cache.takeHeldModelQuery() orelse return false;
             defer app.alloc.free(query);
-            try session_commands.Commands(App).applyHeldModelQuery(app, agent, query);
+            try session_commands.Commands(App).applyHeldModelQuery(app, agent, query, wait_gen);
             return true;
         }
 

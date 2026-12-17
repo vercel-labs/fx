@@ -920,6 +920,9 @@ pub const WorkerEvent = union(enum) {
     /// A turn that can never recover hands the prompt back to the composer.
     /// Owned by the event; the consumer frees it.
     restore_failed_prompt: []u8,
+    /// A step-0 root definitive model-rejection wait cancelled with Esc hands
+    /// the original user prompt back to an empty composer. Owned by the event.
+    restore_cancelled_model_rejection_prompt: []u8,
 };
 
 /// Each event a push adds wakes the app's loop when it sleeps armed
@@ -979,9 +982,57 @@ pub const ContinueSelection = struct {
     provider: model_provider.ProviderId = .gateway,
     model_len: usize = 0,
     model: [continue_model_max_bytes]u8 = undefined,
+    /// Non-zero for a root/instance missing-model wait pick; 0 for subagents.
+    wait_generation: u64 = 0,
 
     pub fn modelText(self: *const ContinueSelection) []const u8 {
         return self.model[0..self.model_len];
+    }
+};
+
+pub const MissingModelWaitInput = struct {
+    turn_id: u64,
+    provider: model_provider.ProviderId,
+    credential_source: ?types.CredentialSource,
+    model: []const u8,
+    account_id: ?[]const u8,
+    gateway_team: ?[]const u8,
+};
+
+pub const MissingModelPick = struct {
+    expected_generation: u64,
+    provider: model_provider.ProviderId,
+    credential_source: ?types.CredentialSource,
+    account_id: ?[]const u8,
+    gateway_team: ?[]const u8,
+    model: []const u8,
+};
+
+const MissingModelWait = struct {
+    generation: u64 = 0,
+    turn_id: u64 = 0,
+    provider: model_provider.ProviderId = .gateway,
+    credential_source: ?types.CredentialSource = null,
+    consumed: bool = false,
+    model_len: usize = 0,
+    model: [continue_model_max_bytes]u8 = undefined,
+    has_account_id: bool = false,
+    account_id_len: usize = 0,
+    account_id: [continue_model_max_bytes]u8 = undefined,
+    has_gateway_team: bool = false,
+    gateway_team_len: usize = 0,
+    gateway_team: [continue_model_max_bytes]u8 = undefined,
+
+    fn modelText(self: *const MissingModelWait) []const u8 {
+        return self.model[0..self.model_len];
+    }
+
+    fn accountId(self: *const MissingModelWait) ?[]const u8 {
+        return if (self.has_account_id) self.account_id[0..self.account_id_len] else null;
+    }
+
+    fn gatewayTeam(self: *const MissingModelWait) ?[]const u8 {
+        return if (self.has_gateway_team) self.gateway_team[0..self.gateway_team_len] else null;
     }
 };
 
@@ -1139,6 +1190,10 @@ pub const WorkerRuntime = struct {
     /// view's strings, and taken by that wait's continue only
     /// (`tests/tla/subagent/ViewWaits.tla` PickForItsWaitOnly).
     continue_selection: ?ContinueSelection = null,
+    /// Active root/instance definitive `model_not_found` wait identity and
+    /// generation. Guarded by `worker_mutex`.
+    missing_model_wait: ?MissingModelWait = null,
+    next_missing_model_wait_generation: u64 = 0,
     /// Set when the sign-in fx opened for a waiting request closes without
     /// a new login; the request's recovery reads and clears it
     /// (`RequestRecovery.sign_in_closed_flag`).
@@ -1832,6 +1887,9 @@ pub const WorkerRuntime = struct {
     pub fn requestRecoveryContinue(self: *WorkerRuntime) void {
         self.worker_mutex.lockUncancelable(io_mod.getIo());
         defer self.worker_mutex.unlock(io_mod.getIo());
+        // Do not queue a second answer while a model pick is already being consumed.
+        if (self.recovery_model_picked.load(.seq_cst)) return;
+        if (self.missing_model_wait) |held| if (held.consumed) return;
         self.began_work = true;
         self.recovery_answer_unread.store(true, .seq_cst);
         self.recovery_continue_requested.store(true, .seq_cst);
@@ -4642,11 +4700,127 @@ pub const WorkerRuntime = struct {
         return selection;
     }
 
+    /// Registers a verified root/instance definitive `model_not_found` wait.
+    /// Returns its monotonic generation, or 0 if any identity string exceeds
+    /// the bounded copy limit (fail closed).
+    pub fn beginMissingModelWait(self: *WorkerRuntime, input: MissingModelWaitInput) u64 {
+        if (input.model.len == 0 or input.model.len > continue_model_max_bytes) return 0;
+        if (input.account_id) |id| if (id.len > continue_model_max_bytes) return 0;
+        if (input.gateway_team) |team| if (team.len > continue_model_max_bytes) return 0;
+
+        self.worker_mutex.lockUncancelable(io_mod.getIo());
+        defer self.worker_mutex.unlock(io_mod.getIo());
+        self.next_missing_model_wait_generation +%= 1;
+        if (self.next_missing_model_wait_generation == 0) self.next_missing_model_wait_generation = 1;
+        const gen = self.next_missing_model_wait_generation;
+
+        var held: MissingModelWait = .{
+            .generation = gen,
+            .turn_id = input.turn_id,
+            .provider = input.provider,
+            .credential_source = input.credential_source,
+            .model_len = input.model.len,
+        };
+        @memcpy(held.model[0..input.model.len], input.model);
+        if (input.account_id) |id| {
+            held.has_account_id = true;
+            held.account_id_len = id.len;
+            @memcpy(held.account_id[0..id.len], id);
+        }
+        if (input.gateway_team) |team| {
+            held.has_gateway_team = true;
+            held.gateway_team_len = team.len;
+            @memcpy(held.gateway_team[0..team.len], team);
+        }
+        self.missing_model_wait = held;
+        self.continue_selection = null;
+        self.recovery_model_picked.store(false, .seq_cst);
+        return gen;
+    }
+
+    pub fn clearMissingModelWait(self: *WorkerRuntime, generation: u64) void {
+        self.worker_mutex.lockUncancelable(io_mod.getIo());
+        defer self.worker_mutex.unlock(io_mod.getIo());
+        if (self.missing_model_wait) |held| {
+            if (generation == 0 or held.generation == generation) {
+                self.missing_model_wait = null;
+            }
+        }
+    }
+
+    /// Generation of the active unconsumed root/instance missing-model wait for
+    /// the current turn, or 0 when nothing waits. Captured before deferred hooks
+    /// so a late completion cannot resume a different wait.
+    pub fn activeMissingModelWaitGeneration(self: *WorkerRuntime) u64 {
+        self.worker_mutex.lockUncancelable(io_mod.getIo());
+        defer self.worker_mutex.unlock(io_mod.getIo());
+        const held = self.missing_model_wait orelse return 0;
+        if (held.consumed or held.turn_id != self.active_turn_id) return 0;
+        if (self.worker_cancel_requested.load(.seq_cst)) return 0;
+        return held.generation;
+    }
+
+    /// Atomically validates a deliberate model pick against an active
+    /// root/instance missing-model wait for the exact captured generation, turn,
+    /// provider, credential source, account, and team, and signals
+    /// `recovery_model_picked` once. Fails closed on any mismatch, same model,
+    /// overlong model, cancel, pending answer, or repeated pick.
+    pub fn tryContinueMissingModelWait(self: *WorkerRuntime, pick: MissingModelPick) bool {
+        if (pick.expected_generation == 0) return false;
+        if (pick.model.len == 0 or pick.model.len > continue_model_max_bytes) {
+            debug_trace.logf("worker", "missing_model_pick_rejected reason=invalid_model_length bytes={d}", .{pick.model.len});
+            return false;
+        }
+        self.worker_mutex.lockUncancelable(io_mod.getIo());
+        defer self.worker_mutex.unlock(io_mod.getIo());
+        const held = if (self.missing_model_wait) |*active| active else return false;
+        if (held.consumed or held.generation != pick.expected_generation) return false;
+        if (held.turn_id != self.active_turn_id) return false;
+        if (self.worker_cancel_requested.load(.seq_cst)) return false;
+        if (self.recovery_continue_requested.load(.seq_cst) or self.recovery_model_picked.load(.seq_cst)) return false;
+        if (std.mem.eql(u8, held.modelText(), pick.model)) return false;
+        if (!held.provider.same_authority(pick.provider)) return false;
+        if (held.credential_source != pick.credential_source) return false;
+        if (!optionalBytesEqual(held.accountId(), pick.account_id)) return false;
+        if (held.credential_source) |source| switch (source) {
+            .chatgpt_subscription, .grok_subscription, .google_subscription => if (!held.has_account_id) return false,
+            .fx_login => if (!held.has_gateway_team) return false,
+            else => {},
+        };
+        if (!optionalBytesEqual(held.gatewayTeam(), pick.gateway_team)) return false;
+
+        var selection: ContinueSelection = .{
+            .provider = pick.provider,
+            .model_len = pick.model.len,
+            .wait_generation = held.generation,
+        };
+        @memcpy(selection.model[0..pick.model.len], pick.model);
+        held.consumed = true;
+        self.continue_selection = selection;
+        self.began_work = true;
+        self.recovery_answer_unread.store(true, .seq_cst);
+        self.recovery_model_picked.store(true, .seq_cst);
+        return true;
+    }
+
+    /// Takes a generation-matched replacement selection for a root/instance
+    /// missing-model wait, dropping any mismatched selection.
+    pub fn takeContinueSelectionForGeneration(self: *WorkerRuntime, expected_generation: u64) ?ContinueSelection {
+        if (expected_generation == 0) return null;
+        self.worker_mutex.lockUncancelable(io_mod.getIo());
+        defer self.worker_mutex.unlock(io_mod.getIo());
+        const selection = self.continue_selection orelse return null;
+        self.continue_selection = null;
+        if (selection.wait_generation != expected_generation) return null;
+        return selection;
+    }
+
     /// Drops a selection no continue took, so it can never decide a later
     /// request. Called as a turn starts: every path that ends a wait without a
     /// continue, such as a stop, a close or a cancel, ends or leaves the turn,
     /// and a closed worker is deinit'd (`ViewWaits.tla` PickForItsWaitOnly).
     fn dropContinueSelectionLocked(self: *WorkerRuntime) void {
+        self.missing_model_wait = null;
         if (self.continue_selection == null) return;
         self.continue_selection = null;
         debug_trace.logf("worker", "continue selection dropped reason=turn_started", .{});
@@ -6221,6 +6395,181 @@ fn discardQueuedPrompt(
         image_attachments.deleteUnreferencedImageSnapshots(prompt.images, retained_images);
     }
     freeQueuedPrompt(alloc, prompt);
+}
+
+test "tryContinueMissingModelWait validates identity, rejects same/overlong/stale/repeated picks, and claims once" {
+    var runtime = WorkerRuntime{};
+    runtime.active_turn_id = 7;
+
+    try std.testing.expectEqual(@as(u64, 0), runtime.activeMissingModelWaitGeneration());
+    const gen1 = runtime.beginMissingModelWait(.{
+        .turn_id = 7,
+        .provider = .gateway,
+        .credential_source = .fx_login,
+        .model = "alpha-provider/model-alpha",
+        .account_id = "acct-1",
+        .gateway_team = "team-a",
+    });
+    try std.testing.expect(gen1 > 0);
+    try std.testing.expectEqual(gen1, runtime.activeMissingModelWaitGeneration());
+
+    // Wrong generation, same model, overlong model, wrong provider/source/account/team all fail closed.
+    try std.testing.expect(!runtime.tryContinueMissingModelWait(.{
+        .expected_generation = gen1 + 1,
+        .provider = .gateway,
+        .credential_source = .fx_login,
+        .account_id = "acct-1",
+        .gateway_team = "team-a",
+        .model = "beta-provider/model-beta",
+    }));
+    try std.testing.expect(!runtime.tryContinueMissingModelWait(.{
+        .expected_generation = gen1,
+        .provider = .gateway,
+        .credential_source = .fx_login,
+        .account_id = "acct-1",
+        .gateway_team = "team-a",
+        .model = "alpha-provider/model-alpha",
+    }));
+    const overlong: [continue_model_max_bytes + 1]u8 = @splat('x');
+    try std.testing.expect(!runtime.tryContinueMissingModelWait(.{
+        .expected_generation = gen1,
+        .provider = .gateway,
+        .credential_source = .fx_login,
+        .account_id = "acct-1",
+        .gateway_team = "team-a",
+        .model = &overlong,
+    }));
+    try std.testing.expect(!runtime.tryContinueMissingModelWait(.{
+        .expected_generation = gen1,
+        .provider = .codex,
+        .credential_source = .fx_login,
+        .account_id = "acct-1",
+        .gateway_team = "team-a",
+        .model = "beta-provider/model-beta",
+    }));
+    try std.testing.expect(!runtime.tryContinueMissingModelWait(.{
+        .expected_generation = gen1,
+        .provider = .gateway,
+        .credential_source = .ai_gateway_api_key,
+        .account_id = "acct-1",
+        .gateway_team = "team-a",
+        .model = "beta-provider/model-beta",
+    }));
+    try std.testing.expect(!runtime.tryContinueMissingModelWait(.{
+        .expected_generation = gen1,
+        .provider = .gateway,
+        .credential_source = .fx_login,
+        .account_id = "acct-2",
+        .gateway_team = "team-a",
+        .model = "beta-provider/model-beta",
+    }));
+    try std.testing.expect(!runtime.tryContinueMissingModelWait(.{
+        .expected_generation = gen1,
+        .provider = .gateway,
+        .credential_source = .fx_login,
+        .account_id = null,
+        .gateway_team = "team-a",
+        .model = "beta-provider/model-beta",
+    }));
+    try std.testing.expect(!runtime.tryContinueMissingModelWait(.{
+        .expected_generation = gen1,
+        .provider = .gateway,
+        .credential_source = .fx_login,
+        .account_id = "acct-1",
+        .gateway_team = "team-b",
+        .model = "beta-provider/model-beta",
+    }));
+    try std.testing.expect(!runtime.recovery_model_picked.load(.seq_cst));
+
+    // Valid different pick claims once; repeated pick and empty Enter cannot queue a second answer.
+    try std.testing.expect(runtime.tryContinueMissingModelWait(.{
+        .expected_generation = gen1,
+        .provider = .gateway,
+        .credential_source = .fx_login,
+        .account_id = "acct-1",
+        .gateway_team = "team-a",
+        .model = "beta-provider/model-beta",
+    }));
+    try std.testing.expect(runtime.recovery_model_picked.load(.seq_cst));
+    try std.testing.expect(runtime.recoveryAnswerUnread());
+    try std.testing.expectEqual(@as(u64, 0), runtime.activeMissingModelWaitGeneration());
+    runtime.requestRecoveryContinue();
+    try std.testing.expect(!runtime.recoveryContinueRequested());
+    try std.testing.expect(!runtime.tryContinueMissingModelWait(.{
+        .expected_generation = gen1,
+        .provider = .gateway,
+        .credential_source = .fx_login,
+        .account_id = "acct-1",
+        .gateway_team = "team-a",
+        .model = "gamma-provider/model-gamma",
+    }));
+
+    // Wrong generation drops stale selection; exact generation takes it once.
+    try std.testing.expect(runtime.takeContinueSelectionForGeneration(gen1 + 1) == null);
+    const gen2 = runtime.beginMissingModelWait(.{
+        .turn_id = 7,
+        .provider = .gateway,
+        .credential_source = .fx_login,
+        .model = "beta-provider/model-beta",
+        .account_id = "acct-1",
+        .gateway_team = "team-a",
+    });
+    try std.testing.expect(gen2 > gen1);
+    // Late answer captured against gen1 cannot claim gen2.
+    try std.testing.expect(!runtime.tryContinueMissingModelWait(.{
+        .expected_generation = gen1,
+        .provider = .gateway,
+        .credential_source = .fx_login,
+        .account_id = "acct-1",
+        .gateway_team = "team-a",
+        .model = "gamma-provider/model-gamma",
+    }));
+    try std.testing.expect(runtime.tryContinueMissingModelWait(.{
+        .expected_generation = gen2,
+        .provider = .gateway,
+        .credential_source = .fx_login,
+        .account_id = "acct-1",
+        .gateway_team = "team-a",
+        .model = "gamma-provider/model-gamma",
+    }));
+    const taken = runtime.takeContinueSelectionForGeneration(gen2) orelse return error.TestExpectedSelection;
+    try std.testing.expectEqualStrings("gamma-provider/model-gamma", taken.modelText());
+    try std.testing.expect(runtime.takeContinueSelectionForGeneration(gen2) == null);
+
+    // Missing team on fx_login and missing account_id on subscription fail closed.
+    const gen3 = runtime.beginMissingModelWait(.{
+        .turn_id = 7,
+        .provider = .gateway,
+        .credential_source = .fx_login,
+        .model = "alpha",
+        .account_id = "acct-1",
+        .gateway_team = null,
+    });
+    try std.testing.expect(!runtime.tryContinueMissingModelWait(.{
+        .expected_generation = gen3,
+        .provider = .gateway,
+        .credential_source = .fx_login,
+        .account_id = "acct-1",
+        .gateway_team = null,
+        .model = "beta",
+    }));
+    const gen4 = runtime.beginMissingModelWait(.{
+        .turn_id = 7,
+        .provider = .codex,
+        .credential_source = .chatgpt_subscription,
+        .model = "alpha",
+        .account_id = null,
+        .gateway_team = null,
+    });
+    try std.testing.expect(!runtime.tryContinueMissingModelWait(.{
+        .expected_generation = gen4,
+        .provider = .codex,
+        .credential_source = .chatgpt_subscription,
+        .account_id = null,
+        .gateway_team = null,
+        .model = "beta",
+    }));
+    try std.testing.expect(!runtime.recovery_model_picked.load(.seq_cst));
 }
 
 test "active prompt snapshot ownership discards every pre-transfer boundary" {
@@ -7937,6 +8286,7 @@ pub fn dupeWorkerEvent(alloc: std.mem.Allocator, event: WorkerEvent) !WorkerEven
         .session_grant => |grant| .{ .session_grant = try types.dupePermissionGrant(alloc, grant) },
         .error_text => |notice| .{ .error_text = try boxOrFree(alloc, try types.dupeSemanticNotice(alloc, notice.*), types.freeSemanticNotice) },
         .restore_failed_prompt => |text| .{ .restore_failed_prompt = try alloc.dupe(u8, text) },
+        .restore_cancelled_model_rejection_prompt => |text| .{ .restore_cancelled_model_rejection_prompt = try alloc.dupe(u8, text) },
     };
 }
 
@@ -7976,6 +8326,7 @@ pub fn freeWorkerEvent(alloc: std.mem.Allocator, event: WorkerEvent) void {
         },
         .error_text => |notice| freeBox(alloc, notice, types.freeSemanticNotice),
         .restore_failed_prompt => |text| alloc.free(text),
+        .restore_cancelled_model_rejection_prompt => |text| alloc.free(text),
         else => {},
     }
 }
