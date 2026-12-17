@@ -3718,10 +3718,9 @@ fn renderEntryToBlockForPresentationInterruptible(
             break :blk try normalizeOwnedRenderedBlock(alloc, kind, rendered);
         },
         .user_turn => |e| blk: {
-            const card = try user_message_card.buildUserPromptCardWithSkillTokensForTerminalPresentationInterruptible(
+            const card = try user_message_card.buildTranscriptPromptCard(
                 alloc,
-                e.turn.text,
-                e.turn.images,
+                e.turn,
                 cols,
                 e.skill_tokens,
                 checkpoint,

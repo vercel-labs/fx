@@ -149,13 +149,13 @@ pub const ConversationUser = struct {
     text: []const u8,
     images: []const types.ImageAttachment = &.{},
     work_id: ?[]const u8 = null,
+    /// Written in the separate `author` item, not the user piece.
+    sender_name: ?[]const u8 = null,
     /// In-memory only: carried to `Session.writePieces` to emit `input_delivered`
     /// in the same batch; never written into item JSON.
     input_id: ?u64 = null,
 
-    /// The frame: every field but `input_id`, so a frame that names it is
-    /// refused as any unknown field.
-    const Wire = WithoutFields(ConversationUser, &.{"input_id"});
+    const Wire = WithoutFields(ConversationUser, &.{ "input_id", "sender_name" });
 
     pub fn jsonParse(alloc: Allocator, source: anytype, options: std.json.ParseOptions) !ConversationUser {
         const wire = try json_decode.text_only.innerParse(Wire, alloc, source, options);
@@ -178,13 +178,15 @@ pub const ConversationUser = struct {
 
 pub const ConversationSteering = struct {
     text: []const u8,
+    author: ?types.MessageAuthor = null,
+    sender_name: ?[]const u8 = null,
     /// In-memory only: carried to `Session.writePieces` to emit `input_delivered`
     /// in the same batch; never written into item JSON.
     input_id: ?u64 = null,
 
     /// The frame: its text alone, so a frame that names `input_id` is refused
     /// as any unknown field.
-    const Wire = WithoutFields(ConversationSteering, &.{"input_id"});
+    const Wire = WithoutFields(ConversationSteering, &.{ "input_id", "author", "sender_name" });
 
     pub fn jsonParse(alloc: Allocator, source: anytype, options: std.json.ParseOptions) !ConversationSteering {
         const wire = try json_decode.text_only.innerParse(Wire, alloc, source, options);
@@ -812,6 +814,7 @@ pub fn appendHistoryTurnConversationEvents(
                 .text = entry.user.text,
                 .images = entry.user.images,
                 .work_id = entry.user.work_id,
+                .sender_name = entry.user.sender_name,
                 .input_id = entry.user.input_id,
             } });
             try appendExecutionConversationEvents(alloc, events, entry.execution);
@@ -830,6 +833,7 @@ pub fn appendHistoryTurnConversationEvents(
                 .text = entry.user.text,
                 .images = entry.user.images,
                 .work_id = entry.user.work_id,
+                .sender_name = entry.user.sender_name,
                 .input_id = entry.user.input_id,
             } });
             try appendExecutionConversationEvents(alloc, events, entry.execution);
@@ -1077,7 +1081,12 @@ fn appendSteeringConversationEvents(
         if (assistant.len > 0) try events.append(alloc, .{ .assistant = .{ .text = assistant } });
     }
     if (steering.text.len > 0) {
-        try events.append(alloc, .{ .steering = .{ .text = steering.text, .input_id = steering.input_id } });
+        try events.append(alloc, .{ .steering = .{
+            .text = steering.text,
+            .input_id = steering.input_id,
+            .author = steering.author,
+            .sender_name = steering.sender_name,
+        } });
     }
 }
 

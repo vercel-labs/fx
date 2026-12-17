@@ -22,6 +22,7 @@ const default_background_style = "\x1b[49m";
 /// fill which set a text color of its own.
 const default_colors_style = "\x1b[39;49m";
 const user_turn_rail = "┃";
+const parent_turn_rail = "┇";
 const osc8_prefix = "\x1b]8;;";
 const osc8_terminator = "\x1b\\";
 const osc8_close = osc8_prefix ++ osc8_terminator;
@@ -47,6 +48,10 @@ const fill_style_capacity = @max("\x1b[48;2;255;255;255m".len, guessed_dark_fill
 const CardStyles = struct {
     marker: []const u8,
     accent: []const u8,
+    rail: []const u8 = user_turn_rail,
+    sender_dot: []const u8 = shared_theme.fx_dark.accent_style,
+    sender_label: []const u8 = shared_theme.fx_dark.dim_style,
+    sender_name: []const u8 = shared_theme.fx_dark.system_notice_text_style,
     /// The `message_background` setting. Off draws the card as it was
     /// before the fill: the rail and the text, with no fill bytes at all.
     filled: bool = false,
@@ -95,6 +100,9 @@ pub fn applyTheme(theme: shared_theme.Theme, terminal_bg: ?Rgb, truecolor: bool)
     // the terminal draws it.
     styles.fill_sets_foreground = terminal_bg == null;
     styles.palette_only = theme.palette_only;
+    styles.sender_dot = theme.accent_style;
+    styles.sender_label = theme.dim_style;
+    styles.sender_name = theme.system_notice_text_style;
     styles_mutex.lockUncancelable(io_mod.getIo());
     defer styles_mutex.unlock(io_mod.getIo());
     const filled = active_styles.filled;
@@ -365,6 +373,26 @@ pub fn buildUserPromptCardWithSkillTokens(
     );
 }
 
+pub fn buildTranscriptPromptCard(
+    alloc: std.mem.Allocator,
+    user: types.UserTurn,
+    cols: u16,
+    skill_tokens: []const visual_layout.SkillTokenSpan,
+    checkpoint: ?*build_checkpoint.BuildCheckpoint,
+) ![]u8 {
+    return buildUserPromptCardWithSkillTokensAndLinksInterruptible(
+        alloc,
+        user.text,
+        user.images,
+        cols,
+        skill_tokens,
+        true,
+        checkpoint,
+        null,
+        if (user.author == .parent) user.sender_name orelse "parent agent" else null,
+    );
+}
+
 pub fn buildUserPromptCardWithSkillTokensForTerminalPresentation(
     alloc: std.mem.Allocator,
     text: []const u8,
@@ -402,6 +430,7 @@ pub fn buildUserPromptCardWithSkillTokensForTerminalPresentationInterruptible(
         true,
         checkpoint,
         null,
+        null,
     );
 }
 
@@ -425,6 +454,7 @@ pub fn buildUserPromptCardTailForTerminalPresentationInterruptible(
         true,
         checkpoint,
         max_rows,
+        null,
     );
 }
 
@@ -445,6 +475,7 @@ fn buildUserPromptCardWithSkillTokensAndLinks(
         linked_images,
         null,
         null,
+        null,
     ) catch |err| switch (err) {
         error.InputPending => unreachable,
         else => |other| return other,
@@ -460,8 +491,10 @@ fn buildUserPromptCardWithSkillTokensAndLinksInterruptible(
     linked_images: bool,
     checkpoint: ?*build_checkpoint.BuildCheckpoint,
     max_rows: ?usize,
+    sender: ?[]const u8,
 ) ![]u8 {
     var styles = currentStyles();
+    if (sender != null) styles.rail = parent_turn_rail;
     // The fill leaves one clear column on each side of the text, so it needs
     // a screen wide enough for a text column between them. A narrower screen
     // draws the card without it, exactly as it draws with the setting off.
@@ -535,11 +568,28 @@ fn buildUserPromptCardWithSkillTokensAndLinksInterruptible(
         max_rows,
     );
 
+    if (sender) |name| try writeSenderHeading(&out.writer, cols, &styles, name);
     for (rows.items) |content| {
         try emitRow(&out.writer, content, cols, &styles);
     }
 
     return out.toOwnedSlice();
+}
+
+fn writeSenderHeading(writer: *std.Io.Writer, cols: u16, styles: *const CardStyles, name: []const u8) !void {
+    const label = " sent by ";
+    if (cols <= 1 + label.len) return;
+    var safe_buf: [256]u8 = undefined;
+    const safe = text_utils.writeTerminalSafePrefix(&safe_buf, if (name.len > 0) name else "parent agent");
+    const width = cols - 1 - label.len;
+    const clipped = safe.len < name.len or display_width.visibleWidthIgnoringAnsi(safe) > width;
+    const prefix = display_width.prefixByWidth(safe, width - @intFromBool(clipped));
+    try writer.print("{s}●{s}{s}{s}{s}{s}{s}{s}{s}\n", .{
+        styles.sender_dot,  reset_style, styles.sender_label, label, reset_style,
+        styles.sender_name, prefix,
+        if (clipped) "…" else "",
+        reset_style,
+    });
 }
 
 /// A prompt's text ready to draw, with its skill tokens moved to match.
@@ -644,7 +694,7 @@ fn appendVisibleRow(
 // column right after it.
 fn writeRowPrefix(writer: *std.Io.Writer, styles: *const CardStyles) !void {
     try writer.writeAll(styles.marker);
-    try writer.writeAll(user_turn_rail);
+    try writer.writeAll(styles.rail);
     try writer.writeAll(reset_style);
     try writer.writeAll(styles.fill());
     try writer.writeByte(' ');
@@ -2754,4 +2804,44 @@ test "a card row breaks only at a space outside a sequence, and keeps the sequen
     const tab_cut = wrapCut(tabbed, 2);
     try std.testing.expectEqualStrings("ab\x1b\t", tabbed[0..tab_cut.keep_bytes]);
     try std.testing.expectEqual(@as(usize, 5), tab_cut.skip_bytes);
+}
+
+test "transcript parent prompt shows typed sender and heavy dashed rail" {
+    const alloc = std.testing.allocator;
+    defer resetCardStyles();
+    resetCardStyles();
+    const text = @constCast("check retries\ncheck cancellation");
+    const parent = try buildTranscriptPromptCard(alloc, .{
+        .text = text,
+        .author = .parent,
+        .sender_name = "cool-agent",
+    }, 48, &.{}, null);
+    defer alloc.free(parent);
+    try std.testing.expect(std.mem.startsWith(u8, parent, shared_theme.fx_dark.accent_style ++ "●"));
+    try std.testing.expect(std.mem.find(u8, parent, shared_theme.fx_dark.dim_style ++ " sent by ") != null);
+    try std.testing.expect(std.mem.find(u8, parent, shared_theme.fx_dark.system_notice_text_style ++ "cool-agent") != null);
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, parent, parent_turn_rail ++ reset_style ++ " " ++ prompt_text_style));
+
+    const human = try buildTranscriptPromptCard(alloc, .{ .text = text, .sender_name = "cool-agent" }, 48, &.{}, null);
+    defer alloc.free(human);
+    const unchanged = try buildUserPromptCardWithSkillTokensForTerminalPresentation(alloc, text, &.{}, 48, &.{});
+    defer alloc.free(unchanged);
+    try std.testing.expectEqualStrings(unchanged, human);
+}
+
+test "transcript parent prompt bounds and sanitizes the sender heading" {
+    const alloc = std.testing.allocator;
+    const unknown = try buildTranscriptPromptCard(alloc, .{ .text = @constCast("retry"), .author = .parent }, 48, &.{}, null);
+    defer alloc.free(unknown);
+    try std.testing.expect(std.mem.find(u8, unknown, "parent agent") != null);
+    const card = try buildTranscriptPromptCard(alloc, .{
+        .text = @constCast("retry"),
+        .author = .parent,
+        .sender_name = "bad\x1b[2J\nextra-long-name",
+    }, 22, &.{}, null);
+    defer alloc.free(card);
+    const heading = card[0..std.mem.findScalar(u8, card, '\n').?];
+    try std.testing.expect(display_width.visibleWidthIgnoringAnsi(heading) <= 22);
+    try std.testing.expect(std.mem.find(u8, heading, "\x1b[2J") == null);
+    try std.testing.expect(std.mem.endsWith(u8, heading, "…" ++ reset_style));
 }

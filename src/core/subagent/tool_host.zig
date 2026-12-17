@@ -587,6 +587,8 @@ pub const Runtime = struct {
     /// Whether this host's owner is itself a subagent, so a message to its
     /// parent has somewhere to go. Set by its runtime.
     owner_has_parent: bool = false,
+    prompt_sender_name: [domain.max_agent_name_bytes]u8 = undefined,
+    prompt_sender_name_len: usize = 0,
     /// `teamNote`'s copy for the owner's turn `team_turn`, null when it
     /// had no subagents. Under `team_mutex`. Owned.
     team_note: ?[]u8 = null,
@@ -1085,7 +1087,7 @@ pub const Runtime = struct {
                             // Read before `steer`, so a change of the start
                             // after it ends the wait below.
                             var seen = self.managed.startChanges();
-                            var result = try self.managed.steer(target.child_id, target.work_id, operation_id, fingerprint, request.message.message, request.message.report);
+                            var result = try self.managed.steer(target.child_id, target.work_id, operation_id, fingerprint, request.message.message, request.message.report, self.promptSenderName());
                             // The work main started has not begun its turn: wait
                             // for it with the lock released, so other calls and
                             // ends go on, then send the message into that turn
@@ -1130,7 +1132,7 @@ pub const Runtime = struct {
                                         result = .waiting;
                                         break;
                                     }
-                                    result = try self.managed.steer(target.child_id, target.work_id, operation_id, fingerprint, request.message.message, request.message.report);
+                                    result = try self.managed.steer(target.child_id, target.work_id, operation_id, fingerprint, request.message.message, request.message.report, self.promptSenderName());
                                 }
                             }
                             switch (result) {
@@ -1680,6 +1682,18 @@ pub const Runtime = struct {
             return .{ .decision = .deny, .feedback = why, .reason_tag = if (std.mem.eql(u8, reason_tag, "allow")) "deny" else reason_tag };
         }
         return .{ .decision = .once, .feedback = null, .reason_tag = reason_tag };
+    }
+
+    /// Snapshots the TUI's name before the host can dispatch work.
+    pub fn setPromptSenderName(self: *Runtime, name: []const u8) void {
+        if (name.len > self.prompt_sender_name.len) return;
+        @memcpy(self.prompt_sender_name[0..name.len], name);
+        self.prompt_sender_name_len = name.len;
+    }
+
+    fn promptSenderName(self: *const Runtime) ?[]const u8 {
+        if (self.prompt_sender_name_len == 0) return null;
+        return self.prompt_sender_name[0..self.prompt_sender_name_len];
     }
 
     /// How trace lines name this host's owner: `main` for a root host, as the

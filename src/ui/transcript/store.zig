@@ -201,7 +201,7 @@ fn entryRetainedBytes(entry: TranscriptEntry) usize {
         },
         .semantic_notice => |e| e.topic.len + e.body.len + e.detail.len,
         .user_turn => |e| blk: {
-            var total = e.turn.text.len;
+            var total = e.turn.text.len +| if (e.turn.sender_name) |name| name.len else 0;
             for (e.turn.images) |img| {
                 total += img.path.len;
                 total += img.media_type.len;
@@ -3147,12 +3147,12 @@ pub fn writeUserPromptCard(
         );
     }
 
-    const card = try user_message_card.buildUserPromptCardWithSkillTokensForTerminalPresentation(
+    const card = try user_message_card.buildTranscriptPromptCard(
         alloc,
-        user.text,
-        user.images,
+        user,
         shadow.layout.cols,
         skill_tokens,
+        null,
     );
     defer alloc.free(card);
     try shadow.writeTranscriptBytes(alloc, metrics, card, true);

@@ -63,7 +63,7 @@ pub fn steeringMessage(alloc: Allocator, text: []const u8) ![]u8 {
 /// in, or restored from a saved turn without it. A parent's steering, a
 /// subagent's report, and fx's own prompts are not.
 pub fn isUserSteering(message: ChatMessage) bool {
-    if (message.role != .user or message.recovery_prompt) return false;
+    if (message.role != .user or message.recovery_prompt or message.steering_author == .parent) return false;
     const content = message.content orelse return false;
     if (inUserSteeringEnvelope(content)) return true;
     return message.restored_steering and isBareSteering(content) and !std.mem.startsWith(u8, content, parent_steering_label);
@@ -503,10 +503,7 @@ pub fn buildExecutionMemory(alloc: Allocator, within_turn_suffix: []const ChatMe
 
     var steering: std.ArrayList(types.PersistedSteering) = .empty;
     errdefer {
-        for (steering.items) |item| {
-            alloc.free(item.text);
-            if (item.assistant_prefix) |prefix| alloc.free(prefix);
-        }
+        for (steering.items) |item| types.freePersistedSteeringFields(alloc, item);
         steering.deinit(alloc);
     }
     var context_notes: std.ArrayList(types.PersistedContextNote) = .empty;
@@ -552,23 +549,20 @@ pub fn buildExecutionMemory(alloc: Allocator, within_turn_suffix: []const ChatMe
                 };
             break :copy try alloc.dupe(u8, text);
         };
-        const prefix_copy = if (assistant_prefix) |prefix|
-            alloc.dupe(u8, prefix) catch |err| {
-                alloc.free(copy);
-                return err;
-            }
-        else
-            null;
-        steering.append(alloc, .{
+        errdefer alloc.free(copy);
+        const prefix_copy = if (assistant_prefix) |prefix| try alloc.dupe(u8, prefix) else null;
+        errdefer if (prefix_copy) |prefix| alloc.free(prefix);
+        const sender_name = if (message.steering_author == .parent) message.steering_sender_name else null;
+        const name_copy = if (sender_name) |name| try alloc.dupe(u8, name) else null;
+        errdefer if (name_copy) |name| alloc.free(name);
+        try steering.append(alloc, .{
             .text = copy,
             .assistant_prefix = prefix_copy,
             .after_tool_step_count = tool_step_count,
             .input_id = message.input_id,
-        }) catch |err| {
-            alloc.free(copy);
-            if (prefix_copy) |prefix| alloc.free(prefix);
-            return err;
-        };
+            .author = message.steering_author,
+            .sender_name = name_copy,
+        });
         assistant_prefix = null;
     }
     std.debug.assert(tool_step_count == execution.tool_steps.len);
@@ -664,9 +658,10 @@ test "retained standalone cut rebuilds exactly the selected execution suffix" {
 /// restored back in the envelope the model saw when the turn took it. A saved
 /// turn keeps steering without its envelope (`steeringText`), so a resumed
 /// turn, and every turn after the one a steer joined, would otherwise show it
-/// as a plain user message instead of a live update. A parent agent's steering
-/// keeps its sender label in the saved text, which tells the two envelopes
-/// apart. Empty entries only mark a checkpoint boundary, and an entry already
+/// as a plain user message instead of a live update. Typed parent steering
+/// uses the parent envelope. A legacy sender label preserves the model's
+/// authority boundary without giving that message a typed author. Empty entries
+/// only mark a checkpoint boundary, and an entry already
 /// in its envelope and fx's own `resume_notice` stay as they are. Returns
 /// `messages` itself when nothing changes; the copy and its text live in
 /// `arena`.
@@ -717,6 +712,8 @@ pub fn projectUserMessages(arena: Allocator, messages: []const ChatMessage, shor
             try std.mem.concat(arena, u8, &.{ text, suffix })
         else if (short and isUserSteering(message))
             try std.mem.concat(arena, u8, &.{ steering_open, envelopeBody(text, steering_open, steering_close) orelse text, suffix, steering_close })
+        else if (message.restored_steering and message.steering_author == .parent)
+            try parentSteeringMessage(arena, parentSteeringText(text) orelse text)
         else if (message.restored_steering and isBareSteering(text))
             if (std.mem.startsWith(u8, text, parent_steering_label))
                 try std.mem.concat(arena, u8, &.{ parent_steering_open, text, parent_steering_close })
@@ -741,6 +738,7 @@ test "restored steering reaches the request in the envelope the model saw" {
     const parent = try parentSteeringMessage(arena, "review this change");
     const live = [_]ChatMessage{
         .{ .role = .user, .content = user },
+        .{ .role = .user, .content = parent, .steering_author = .parent, .steering_sender_name = "main" },
         .{ .role = .user, .content = parent },
     };
     const memory = try buildExecutionMemory(alloc, &live);
@@ -748,12 +746,21 @@ test "restored steering reaches the request in the envelope the model saw" {
     // A saved turn comes back as steering's bare text, flagged as steering.
     var restored: std.ArrayList(ChatMessage) = .empty;
     try session.appendExecutionMemoryChatMessages(arena, &restored, memory);
-    try std.testing.expectEqual(@as(usize, 2), restored.items.len);
+    try std.testing.expectEqual(@as(usize, 3), restored.items.len);
+    try std.testing.expectEqual(types.MessageAuthor.parent, memory.steering[1].author.?);
+    try std.testing.expectEqualStrings("main", memory.steering[1].sender_name.?);
+    try std.testing.expect(memory.steering[2].author == null);
+    try std.testing.expectEqual(types.MessageAuthor.parent, restored.items[1].steering_author.?);
+    try std.testing.expectEqualStrings("main", restored.items[1].steering_sender_name.?);
+    try std.testing.expect(restored.items[2].steering_author == null);
+    try std.testing.expect(!isUserSteering(restored.items[1]));
+    try std.testing.expect(!isUserSteering(restored.items[2]));
     try std.testing.expect(restored.items[0].restored_steering and steeringText(restored.items[0].content.?) == null);
 
     const projected = try rewrapRestoredSteering(arena, restored.items);
     try std.testing.expectEqualStrings(user, projected[0].content.?);
     try std.testing.expectEqualStrings(parent, projected[1].content.?);
+    try std.testing.expectEqualStrings(parent, projected[2].content.?);
     // The session's own messages keep the bare text a saved turn holds.
     try std.testing.expectEqualStrings("focus on rendering", restored.items[0].content.?);
 

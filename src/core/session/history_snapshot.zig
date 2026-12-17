@@ -179,8 +179,10 @@ fn decodeAny(comptime T: type, alloc: Allocator, cur: *ByteCursor) DecodeError!T
 /// list staying exact.
 fn absentFromCaches(comptime T: type, comptime field_name: []const u8) bool {
     return (T == types.CommittedFilePresentation and std.mem.eql(u8, field_name, "review_lines")) or
-        (T == session_event.ConversationUser and std.mem.eql(u8, field_name, "input_id")) or
-        (T == session_event.ConversationSteering and std.mem.eql(u8, field_name, "input_id"));
+        (T == session_event.ConversationUser and (std.mem.eql(u8, field_name, "input_id") or
+            std.mem.eql(u8, field_name, "sender_name"))) or
+        (T == session_event.ConversationSteering and (std.mem.eql(u8, field_name, "input_id") or
+            std.mem.eql(u8, field_name, "author") or std.mem.eql(u8, field_name, "sender_name")));
 }
 
 /// Frees a decoded value tree. Only needed when decoding without an arena.
@@ -690,10 +692,12 @@ test "history snapshot decodes released cache user and steering frames with null
     const first = (try cursor.next(arena.allocator())).?;
     try std.testing.expectEqualStrings("released prompt", first.event.user.text);
     try std.testing.expectEqual(@as(?u64, null), first.event.user.input_id);
+    try std.testing.expect(first.event.user.sender_name == null);
 
     const second = (try cursor.next(arena.allocator())).?;
     try std.testing.expectEqualStrings("released steer", second.event.steering.text);
     try std.testing.expectEqual(@as(?u64, null), second.event.steering.input_id);
+    try std.testing.expect(second.event.steering.author == null and second.event.steering.sender_name == null);
 
     try std.testing.expect((try cursor.next(arena.allocator())) == null);
 }
