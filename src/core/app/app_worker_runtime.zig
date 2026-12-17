@@ -2,6 +2,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const session_notices = @import("../session/session.zig");
 const agents = @import("../agents/agents.zig");
+const monitor_supported = @import("../monitor/monitor.zig").supported;
 const turn_marks = @import("../session/turn_marks.zig");
 const question_ui = @import("../../ui/footer/question_ui.zig");
 const credentials = @import("../auth/credentials.zig");
@@ -525,8 +526,7 @@ fn batchContainsTerminalClosure(
         };
         switch (lifecycle.*) {
             .terminal => |terminal| {
-                if (terminal.id.turn_id == id.turn_id and
-                    std.mem.eql(u8, terminal.id.call_id, id.call_id)) return true;
+                if (terminal.id.eql(id)) return true;
             },
             .turn_finished => |finished| {
                 if (finished.turn_id == id.turn_id) return true;
@@ -1095,11 +1095,11 @@ pub fn Runtime(comptime App: type) type {
                 try app.pushCommandOutput(stream, stream.agent(), chunk);
                 return;
             }
-            try pushEvent(app, agent, .{ .command_output = .{
-                .lifecycle_id = lifecycle_id,
-                .stream = stream,
-                .text = @constCast(chunk),
-            } });
+            try pushEvent(app, agent, .{ .command_output = worker_runtime.CommandOutputChunk.init(
+                lifecycle_id,
+                stream,
+                @constCast(chunk),
+            ) });
         }
 
         pub fn pushCommandOutputComplete(app: *App, agent: *AppAgent, lifecycle_id: ?types.ToolLifecycleId) !void {
@@ -1142,37 +1142,35 @@ pub fn Runtime(comptime App: type) type {
         }
 
         pub fn pushWebSearchProgress(app: *App, agent: *AppAgent, call_id: []const u8, progress: types.WebSearchProgress) !void {
-            const turn_id = agent.worker.activeTurnId();
-            if (turn_id == 0 or call_id.len == 0) {
+            const id = agent.worker.activeToolLifecycleId(call_id) orelse {
                 debug_trace.logf(
                     "ui_activity",
                     "web search progress missing active lifecycle identity",
                     .{},
                 );
                 return;
-            }
+            };
             const label = try formatWebSearchProgress(std.heap.c_allocator, progress);
             defer std.heap.c_allocator.free(label);
             try pushToolLifecycle(app, agent, .{ .progress = .{
-                .id = .{ .turn_id = turn_id, .call_id = call_id },
+                .id = id,
                 .text = label,
             } });
         }
 
         pub fn pushWebFetchProgress(app: *App, agent: *AppAgent, call_id: []const u8, progress: types.WebFetchProgress) !void {
-            const turn_id = agent.worker.activeTurnId();
-            if (turn_id == 0 or call_id.len == 0) {
+            const id = agent.worker.activeToolLifecycleId(call_id) orelse {
                 debug_trace.logf(
                     "ui_activity",
                     "web fetch progress missing active lifecycle identity",
                     .{},
                 );
                 return;
-            }
+            };
             const label = try formatWebFetchProgress(std.heap.c_allocator, progress);
             defer std.heap.c_allocator.free(label);
             try pushToolLifecycle(app, agent, .{ .progress = .{
-                .id = .{ .turn_id = turn_id, .call_id = call_id },
+                .id = id,
                 .text = label,
             } });
         }
@@ -1376,9 +1374,17 @@ pub fn Runtime(comptime App: type) type {
             return app.approvalWaitsOnPerson(agent);
         }
 
-        fn runWorkBesidesScreen(app: *App) bool {
-            if (comptime !@hasDecl(App, "runWorkBesidesScreen")) return false;
-            return app.runWorkBesidesScreen();
+        fn activeWatchOnAgent(app: *App, agent: *AppAgent) bool {
+            if (comptime !monitor_supported or !agents.hasAgentField(App, "monitors")) return false;
+            if (comptime @hasField(App, "monitor_enabled")) {
+                if (!app.monitor_enabled) return false;
+            }
+            return agent.monitors.activity().count > 0;
+        }
+
+        fn runWorkBesidesScreen(app: *App, agent: *AppAgent) bool {
+            if (comptime @hasDecl(App, "runWorkBesidesScreen")) return app.runWorkBesidesScreen();
+            return activeWatchOnAgent(app, agent);
         }
 
         /// Whether the screen agent's reply is still paced out.
@@ -1424,7 +1430,7 @@ pub fn Runtime(comptime App: type) type {
                 .{ .blocked = .{ .kind = .permission, .message = permissionMessage(agent, &message) } }
             else if (agent.question_prompt.isActive())
                 .{ .blocked = .{ .kind = .question, .message = questionMessage(agent, &message) } }
-            else if (busy or runWorkBesidesScreen(app))
+            else if (busy or runWorkBesidesScreen(app, agent))
                 .working
             else
                 .settled;
@@ -1741,9 +1747,9 @@ pub fn Runtime(comptime App: type) type {
         }
 
         /// Keeps frames coming while the idle agent on screen shows "waiting
-        /// on N subagents", so its bullet blinks like a turn's.
+        /// on ..." for subagents or active monitors, so its bullet blinks and
+        /// its elapsed clock ticks like a turn's.
         fn advanceSubagentWaitBlink(app: *App, agent: *AppAgent, now_ms: i64) bool {
-            if (comptime !@hasDecl(App, "subagentWaitCount")) return false;
             if (offScreen(app, agent)) return false;
             if (agent.approval_prompt.isActive() or agent.question_prompt.isActive() or !app.shell.shimmer_active) return false;
             // A worker status, such as a failed request, shows in its place.
@@ -1751,9 +1757,10 @@ pub fn Runtime(comptime App: type) type {
                 .turn_thinking => |status| if (!status.tone.blinks()) return false,
                 .none, .tool_slot => {},
             }
-            // Counting walks every subagent, so wait until a frame is due.
+            // Counting walks subagents and locks the monitor registry, so wait until a frame is due.
             if (!app.shell.render_requests.animationDue(now_ms)) return false;
-            if (app.subagentWaitCount() == 0) return false;
+            const has_subagents = if (comptime @hasDecl(App, "subagentWaitCount")) app.subagentWaitCount() > 0 else false;
+            if (!has_subagents and !activeWatchOnAgent(app, agent)) return false;
             return app.shell.render_requests.requestAnimationDue(now_ms);
         }
 
@@ -2236,7 +2243,7 @@ pub fn Runtime(comptime App: type) type {
                         };
                     },
                     .command_output => |chunk| {
-                        try handlers.command_output(handlers.ctx, chunk.lifecycle_id, chunk.stream, chunk.text);
+                        try handlers.command_output(handlers.ctx, chunk.lifecycleId(), chunk.stream, chunk.text);
                     },
                     .command_output_complete => |lifecycle_id| {
                         try handlers.command_output_complete(handlers.ctx, lifecycle_id);
@@ -9211,4 +9218,70 @@ test "restore_failed_prompt over /usage keeps a draft history browsing set aside
     defer alloc.free(trace);
     try std.testing.expect(std.mem.find(u8, trace, "event=restore_failed_prompt_skipped reason=composer_occupied prompt_bytes=11") != null);
     try std.testing.expect(std.mem.find(u8, trace, "fix the bug") == null);
+}
+
+test "monitor activity: worker runtime keeps program_status working and blinks wait row for live watches only" {
+    const alloc = std.testing.allocator;
+    const MonitorFakeApp = struct {
+        alloc: std.mem.Allocator,
+        main_agent: agents.Agent,
+        shell: transcript_runtime.TranscriptRuntime = .{},
+        pacer: assistant_pacer.AssistantPacer = .{},
+        program_status: program_status.Reporter = .{},
+        program_status_reports: std.ArrayList(u8) = .empty,
+        monitor_enabled: bool = true,
+
+        fn writeProgramStatus(self: *@This(), report: []const u8) void {
+            self.program_status_reports.appendSlice(self.alloc, report) catch unreachable;
+        }
+    };
+
+    var app: MonitorFakeApp = .{
+        .alloc = alloc,
+        .main_agent = .{ .monitors = .{ .alloc = alloc } },
+    };
+    defer {
+        app.main_agent.monitors.deinit();
+        app.main_agent.approval_prompt.deinit(alloc);
+        app.shell.deinit(alloc);
+        app.pacer.deinit(alloc);
+        app.program_status_reports.deinit(alloc);
+    }
+    const RT = Runtime(MonitorFakeApp);
+
+    // Reminder alone settles program_status and does not blink the wait row.
+    const rem_id = try app.main_agent.monitors.addReminder(alloc, "daily", "Check CI", "1d", 86_400_000, 999_000, null);
+    defer alloc.free(rem_id);
+    RT.reportProgramStatus(&app, &app.main_agent, false, .{}, 10_000);
+    try std.testing.expectEqualStrings("\x1b]7501;state=idle:app=fx\x1b\\", app.program_status_reports.items);
+    app.program_status_reports.clearRetainingCapacity();
+    app.shell.shimmer_active = true;
+    app.shell.render_requests.animation_visible = true;
+    app.shell.render_requests.animation_next_deadline_ms = 10_000;
+    try std.testing.expect(!RT.advanceSubagentWaitBlink(&app, &app.main_agent, 10_000));
+
+    // Adding a live stream monitor switches program_status to working and drives wait-row blink.
+    const mon_id = try app.main_agent.monitors.add(alloc, "shell-1", "poll", "sleep 60", null);
+    defer alloc.free(mon_id);
+    RT.reportProgramStatus(&app, &app.main_agent, false, .{}, 10_100);
+    try std.testing.expectEqualStrings("\x1b]7501;state=working:app=fx\x1b\\", app.program_status_reports.items);
+    app.program_status_reports.clearRetainingCapacity();
+    app.shell.render_requests.animation_next_deadline_ms = 10_100;
+    try std.testing.expect(RT.advanceSubagentWaitBlink(&app, &app.main_agent, 10_100));
+
+    // An approval prompt outranks monitoring in program_status and stops wait-row blink.
+    try std.testing.expect(try app.main_agent.approval_prompt.syncRequest(alloc, .{ .label = "shell.run echo hi" }));
+    RT.reportProgramStatus(&app, &app.main_agent, false, .{}, 10_200);
+    try std.testing.expect(std.mem.find(u8, app.program_status_reports.items, "state=blocked:kind=permission") != null);
+    app.program_status_reports.clearRetainingCapacity();
+    app.shell.render_requests.animation_next_deadline_ms = 10_500;
+    try std.testing.expect(!RT.advanceSubagentWaitBlink(&app, &app.main_agent, 10_500));
+    app.main_agent.approval_prompt.clear(alloc);
+
+    // Stopping the stream monitor clears program_status back to settled and stops wait-row blink.
+    try std.testing.expect(app.main_agent.monitors.remove(mon_id));
+    RT.reportProgramStatus(&app, &app.main_agent, false, .{}, 10_600);
+    try std.testing.expectEqualStrings("\x1b]7501;state=idle:app=fx\x1b\\", app.program_status_reports.items);
+    app.shell.render_requests.animation_next_deadline_ms = 11_000;
+    try std.testing.expect(!RT.advanceSubagentWaitBlink(&app, &app.main_agent, 11_000));
 }

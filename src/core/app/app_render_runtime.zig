@@ -1,5 +1,5 @@
 const std = @import("std");
-const experiment_build = @import("../config/experiment_build.zig");
+const monitor_supported = @import("../monitor/monitor.zig").supported;
 const agents = @import("../agents/agents.zig");
 const question_prompt = @import("../agent/question_prompt.zig");
 const wait_card = @import("../agent/wait_card.zig");
@@ -1146,7 +1146,8 @@ pub fn Runtime(comptime App: type) type {
                     (if (waiting_note.len == 0) app.hiddenSubagentsWorking() else 0)
                 else
                     0,
-                .monitors = monitorCount(app, agent),
+                .monitors = subagent_wait.monitors.count,
+                .reminders = subagent_wait.monitors.reminders,
             };
             return .{
                 .slash_registry = app.slashRegistry(),
@@ -1219,7 +1220,7 @@ pub fn Runtime(comptime App: type) type {
                     .marker_phase = shimmer_pos,
                     .reloading = app.mcp.reloading(),
                 } else .{},
-                .monitor_menu = if (comptime experiment_build.included and @hasField(App, "monitor_menu")) .{
+                .monitor_menu = if (comptime monitor_supported and @hasField(App, "monitor_menu")) .{
                     .state = app.monitor_menu,
                     .filter = app.input_runtime.edit_state.input.items,
                 } else .{},
@@ -1299,6 +1300,7 @@ pub fn Runtime(comptime App: type) type {
                 .background = background,
                 .subagent_wait = subagent_wait.label,
                 .subagent_wait_since_ms = subagent_wait.since_ms,
+                .monitor_wait_active = subagent_wait.monitors.count > 0 and subagent_wait.label.len > 0,
                 .mcp_status = if (comptime @hasField(App, "mcp")) app.mcp.hostStatusText() else "",
                 .hook_status = hookStatusText(app),
                 .trace_status = if (comptime @hasField(App, "trace_job")) app.trace_job.statusText() else "",
@@ -1356,12 +1358,6 @@ pub fn Runtime(comptime App: type) type {
                 }
             }
             return items;
-        }
-
-        /// The running monitors of the agent on screen.
-        fn monitorCount(app: *App, agent: *AppAgent) usize {
-            if (comptime !experiment_build.included or !@hasField(App, "monitor_enabled") or !agents.hasAgentField(App, "monitors")) return 0;
-            return if (app.monitor_enabled) agent.monitors.count() else 0;
         }
 
         /// The speed the open `/model` column previews: the one Enter would

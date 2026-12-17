@@ -253,6 +253,9 @@ pub const RefreshedGatewayCredential = struct {
     gateway_team: ?[]u8 = null,
     /// That team's slug, which fx shows the user.
     gateway_team_label: ?[]u8 = null,
+    /// An fx login with no account of its own, whose account fx found to be
+    /// the one it had already checked (`credentials.Credential.account_checked`).
+    account_checked: bool = false,
 };
 
 /// The tone a hook's notice shows with. A failure or a dropped answer is a warning; the rest are neutral.

@@ -4879,6 +4879,9 @@ pub fn signInRequiredError(alloc: Allocator, err: anyerror, provider: model_prov
         // The account signed out with no account active: choosing one is a sign-in.
         error.GoogleNoActiveAccount => credentials.no_active_google_account_message,
         error.GoogleSessionDamaged => credentials.google_session_damaged_message,
+        // An older fx changed the fx login this one shares, and fx could not
+        // check it is still the person's account: a sign-in confirms it.
+        error.OldFxLoginChanged => credentials.older_fx_changed_login_message,
         else => return null,
     };
     return .{ .code = ErrorCode.authentication_required, .message = message };
@@ -8692,9 +8695,9 @@ test "a Keychain fx login that initialize reads for --fast and finds unusable st
     try fixture.init();
     defer fixture.deinit();
     fixture.keychain.hold_loads.store(false, .release);
-    // A login with no team sends no request, so it is no sign-in.
-    if (fixture.keychain.value) |value| secret.zeroAndFree(alloc, value);
-    fixture.keychain.value = try alloc.dupe(u8, "{\"version\":1,\"issuer\":\"https://vercel.com\",\"client_id\":\"client\"," ++
+    // A login with no team sends no request, so it is no sign-in. A new
+    // fx's sign-in saves it as the last login, which a new process takes.
+    try HeldKeychainFixture.oauth_session.seedLoginForTest(alloc, &fixture.keychain, "{\"version\":1,\"issuer\":\"https://vercel.com\",\"client_id\":\"client\"," ++
         "\"access_token\":\"keychain-access\",\"refresh_token\":\"refresh\",\"expires_at_ms\":4102444800000," ++
         "\"scope\":\"openid offline_access\",\"token_type\":\"Bearer\"}");
     fixture.state.cfg.fast_override = true;

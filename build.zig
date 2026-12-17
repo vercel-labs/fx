@@ -128,6 +128,7 @@ pub fn build(b: *std.Build) void {
     session_manager.sanitize_thread = sanitize_thread;
 
     attachColdBlobs(b, exe.root_module);
+    attachProtocol(b, exe.root_module);
     b.installArtifact(exe);
 
     // A single-threaded build that reaches the gateway's cancel watcher must
@@ -149,6 +150,7 @@ pub fn build(b: *std.Build) void {
     watcher_check.root_module.addImport("fuzz_seed", fuzz_seed);
     _ = addSessionManager(b, watcher_check.root_module, target, .debug, null, fuzz_corpora);
     attachColdBlobs(b, watcher_check.root_module);
+    attachProtocol(b, watcher_check.root_module);
     watcher_check.expect_errors = .{ .contains = "a gateway request's watcher runs beside the request, so a single-threaded build cannot send one" };
     const watcher_check_step = b.step("check-single-threaded-watcher", "Check that a single-threaded build refuses the gateway's cancel watcher");
     watcher_check_step.dependOn(&watcher_check.step);
@@ -253,6 +255,14 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_session_manager_hook_tests.step);
     test_step.dependOn(&run_session_manager_hook_surface_tests.step);
     test_step.dependOn(&runTests(b, b.addTest(.{ .root_module = fuzz_seed })).step);
+    // The protocol module's tests (attachProtocol). Zig runs a test only in
+    // the build whose root module holds its file, so fx's own tests skip them.
+    const protocol_tests = b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = b.path("src/protocol/protocol.zig"),
+        .target = target,
+        .optimize = optimize,
+    }) });
+    test_step.dependOn(&runTests(b, protocol_tests).step);
     test_step.dependOn(&runTests(b, b.addTest(.{ .root_module = b.createModule(.{
         .root_source_file = b.path("build_test_env.zig"),
         .target = target,
@@ -270,6 +280,7 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
     });
     attachColdBlobs(b, fuzz_root);
+    attachProtocol(b, fuzz_root);
     fuzz_root.addImport("build_options", build_options.createModule());
     fuzz_root.addImport("fuzz_corpus", fuzz_corpus);
     fuzz_root.addImport("fuzz_seed", fuzz_seed);
@@ -338,6 +349,7 @@ pub fn build(b: *std.Build) void {
     test_flight_recorder_lab_step.dependOn(&run_flight_recorder_lab_tests.step);
 
     attachColdBlobs(b, benchmark_exports_mod);
+    attachProtocol(b, benchmark_exports_mod);
     const run_bench = b.addRunArtifact(file_index_bench);
     run_bench.step.dependOn(&install_bench.step);
     run_bench.addPassthruArgs();
@@ -631,6 +643,7 @@ fn addWasmArtifact(
 
     const install_wasm = b.addInstallArtifact(wasm_exe, .{});
     attachColdBlobs(b, wasm_exe.root_module);
+    attachProtocol(b, wasm_exe.root_module);
     const wasm_step = b.step(name ++ "-wasm", description);
     wasm_step.dependOn(&install_wasm.step);
     b.getInstallStep().dependOn(&install_wasm.step);
@@ -708,6 +721,7 @@ fn addNapiArtifact(
     lib.root_module.addImport("node_api", node_api.createModule());
     lib.linker_allow_shlib_undefined = true;
     attachColdBlobs(b, lib.root_module);
+    attachProtocol(b, lib.root_module);
 
     const install = b.addInstallArtifact(lib, .{ .dest_sub_path = "libfx.node" });
     const step = b.step("libfx-napi", "Build the libfx Node-API core addon");
@@ -1175,4 +1189,21 @@ fn attachColdBlobs(b: *std.Build, mod: *std.Build.Module) void {
         break :blk created;
     };
     mod.addImport("cold_blobs", cold_blobs);
+}
+
+var cached_protocol: ?*std.Build.Module = null;
+
+/// Gives `mod` the module `protocol`, src/protocol/, which fx's files import
+/// by name. A module's files can import only files in its own folder, so a
+/// file in src/protocol/ that imports one outside it does not build. The
+/// module takes its target and options from each root module that imports it.
+fn attachProtocol(b: *std.Build, mod: *std.Build.Module) void {
+    const protocol = cached_protocol orelse blk: {
+        const created = b.createModule(.{
+            .root_source_file = b.path("src/protocol/protocol.zig"),
+        });
+        cached_protocol = created;
+        break :blk created;
+    };
+    mod.addImport("protocol", protocol);
 }

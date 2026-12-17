@@ -1273,7 +1273,7 @@ pub fn Handlers(comptime App: type) type {
 
         fn commandHandleMonitor(ctx: *anyopaque, rest: []const u8) !void {
             const app: *App = @ptrCast(@alignCast(ctx));
-            const enabled = if (comptime @hasField(App, "monitor_enabled")) app.monitor_enabled else false;
+            const enabled = if (comptime monitor.supported and @hasField(App, "monitor_enabled")) app.monitor_enabled else false;
             if (!enabled) {
                 try app.writeDomainNotice(.{
                     .topic = "monitor",
@@ -1296,16 +1296,7 @@ pub fn Handlers(comptime App: type) type {
                     try openQueryMenuOverDraft(app, openMonitorMenu, .{});
                 },
                 .stop => |id| {
-                    const stopped = app_monitor_runtime.Runtime(App).stopFromSlash(app, shown, id);
-                    if (stopped) {
-                        const msg = try app.alloc.print("Monitor {s} stopped.", .{id});
-                        defer app.alloc.free(msg);
-                        try app.writeDomainNotice(.{ .topic = "monitor", .tone = .neutral, .body = msg }, true);
-                    } else {
-                        const msg = try app.alloc.print("No running monitor with id {s}.", .{id});
-                        defer app.alloc.free(msg);
-                        try app.writeDomainNotice(.{ .topic = "monitor", .tone = .warning, .body = msg }, true);
-                    }
+                    try app_monitor_runtime.Runtime(App).stopFromSlash(app, shown, id);
                 },
                 .invalid => {
                     try app.writeDomainNotice(.{

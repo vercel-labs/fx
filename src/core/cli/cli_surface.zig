@@ -2822,6 +2822,7 @@ fn runNonInteractiveWithDeps(
                     error.NoSession => "fx teams: run fx login first\n",
                     error.TeamNeedsSignIn => "fx teams: the selected team needs its own sign-in, such as SAML single sign-on; choose it with /login in fx\n",
                     error.SessionChanged => "fx teams: authentication changed; try again\n",
+                    error.OldFxLoginChanged => "fx teams: " ++ credentials.older_fx_changed_login_cli_message ++ "\n",
                     error.TeamRequestFailed => "fx teams: failed to list Vercel teams\n",
                     error.InvalidTeamSelection => "fx teams: no team selected\n",
                     error.AccessDenied => "fx teams: authorization denied\n",

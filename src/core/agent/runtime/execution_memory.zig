@@ -1770,6 +1770,7 @@ pub fn captureCommittedFilePresentation(
     // The lifecycle id names the full diff, so it exists only with the rows.
     const lifecycle_id: ?types.ToolLifecycleId = if (review_lines != null) .{
         .turn_id = handoff.full_view.?.lifecycle_id.turn_id,
+        .step_id = handoff.full_view.?.lifecycle_id.step_id,
         .call_id = try alloc.dupe(u8, handoff.full_view.?.lifecycle_id.call_id),
     } else null;
     errdefer if (lifecycle_id) |id| alloc.free(@constCast(id.call_id));

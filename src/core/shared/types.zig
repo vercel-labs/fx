@@ -310,7 +310,25 @@ test "a turn that a cut reply failed reports the output limit" {
 
 pub const ToolLifecycleId = struct {
     turn_id: u64,
+    /// Model step within the turn (0 when unset or replayed from a saved
+    /// session). Keeps a same-turn repeated tool call separate from an earlier
+    /// step's completed row while preserving the canonical `call_id`.
+    /// In-memory only; saved sessions never write it (R3.5).
+    step_id: u64 = 0,
     call_id: []const u8,
+
+    pub fn eql(self: ToolLifecycleId, other: ToolLifecycleId) bool {
+        return self.turn_id == other.turn_id and
+            self.step_id == other.step_id and
+            std.mem.eql(u8, self.call_id, other.call_id);
+    }
+
+    pub fn hash(self: ToolLifecycleId) u64 {
+        var hasher = std.hash.Wyhash.init(self.turn_id);
+        hasher.update(std.mem.asBytes(&self.step_id));
+        hasher.update(self.call_id);
+        return hasher.final();
+    }
 };
 
 pub const ToolPresentationGroupId = struct {
@@ -4921,6 +4939,7 @@ pub fn dupeCommittedFilePresentation(
     errdefer if (after_content) |content| alloc.free(content);
     const lifecycle_id: ?ToolLifecycleId = if (presentation.lifecycle_id) |id| .{
         .turn_id = id.turn_id,
+        .step_id = id.step_id,
         .call_id = try alloc.dupe(u8, id.call_id),
     } else null;
     errdefer if (lifecycle_id) |id| alloc.free(@constCast(id.call_id));
@@ -5223,6 +5242,7 @@ test "dupeToolCall drops action scoped bindings" {
         .toolbox_lookup = .{ .permission = "skill", .target = "workflow" },
         .resolved_display_target = "more output from zig build test",
         .command_placement = .remote,
+        .step_order = .{ .step_id = 3, .ordinal = 1 },
         .mcp_tool = .{ .server = "fixture", .tool = "echo" },
     };
     const copy = try dupeToolCall(std.testing.allocator, source);
@@ -5230,6 +5250,7 @@ test "dupeToolCall drops action scoped bindings" {
     try std.testing.expect(copy.toolbox_lookup == null);
     try std.testing.expect(copy.resolved_display_target == null);
     try std.testing.expect(copy.command_placement == null);
+    try std.testing.expect(copy.step_order == null);
     try std.testing.expect(copy.mcp_tool == null);
     try std.testing.expectEqualStrings(source.arguments_json, copy.arguments_json);
 }

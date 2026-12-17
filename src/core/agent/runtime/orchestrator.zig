@@ -199,6 +199,13 @@ const malformed_tool_call_retry_notice = std.fmt.comptimePrint(
     .{ types.malformed_function_call_reason, malformed_tool_call_asking },
 );
 
+/// What fx shows once in a chat for a model that takes no tools, with the model id.
+const toolless_notice_format = "{s} can't use tools, so it replies in text only. Choose a model that supports tools to read or edit files.";
+
+/// What fx shows when it cannot send images to a model that takes no tools
+/// and has no image input, with the model id.
+const toolless_image_line_format = "{s} can't read images or use tools, so fx didn't send this message. Choose a model that supports images.";
+
 /// What fx shows once the feedback is spent: the turn failed, and the next
 /// step is the user's.
 const malformed_tool_call_failed_notice = std.fmt.comptimePrint(
@@ -5875,30 +5882,34 @@ fn appendProviderExecutedToolResult(
     );
     const prepared = try runtime_execution_memory.prepareToolExecutionOutput(arena, config, max_tool_result_bytes, call, execution, null);
     const safe_tool_output = prepared.model_output;
-    const visible_id = stream_ctx.provisional_statuses.visibleId(call);
+    var scoped_call = call;
+    if (scoped_call.step_order == null and stream_ctx.step_id != 0) {
+        scoped_call.step_order = .{ .step_id = stream_ctx.step_id, .ordinal = 0 };
+    }
+    const visible_id = stream_ctx.provisional_statuses.visibleId(scoped_call);
     const ProviderVisibleLifecycle = struct {
         call: ToolCall,
         status_started: bool,
     };
     var provider_visible_lifecycle: ?ProviderVisibleLifecycle = null;
-    if (stream_ctx.provisional_statuses.hasTerminal(call.id)) {
+    if (stream_ctx.provisional_statuses.hasTerminal(scoped_call.id)) {
         // Its row ended when its result streamed in (`finishStreamedProviderCall`).
     } else if (visible_id) |id| {
-        var visible_call = call;
+        var visible_call = scoped_call;
         visible_call.id = id;
         provider_visible_lifecycle = .{
             .call = visible_call,
             .status_started = true,
         };
-    } else if (runtime_tool_presentation.isProviderSearchAlias(call.name)) {
+    } else if (runtime_tool_presentation.isProviderSearchAlias(scoped_call.name)) {
         provider_visible_lifecycle = .{
-            .call = call,
+            .call = scoped_call,
             .status_started = try runtime_tool_presentation.startToolVisibleLifecycle(
                 deps,
                 arena,
                 turn_id,
                 stream_ctx.provisional_statuses.presentation_group_id,
-                call,
+                scoped_call,
                 null,
                 advertised_dynamic_tool_names,
             ),
@@ -8338,10 +8349,12 @@ fn waitForUser(
     kind: runtime_request_recovery.Failure.Kind,
     failure: agent_stream_provider.Failure,
     job: QueuedPrompt,
+    cause_text: ?[]const u8,
 ) !UserAnswer {
     var send = try request_recovery.failed(.{
         .kind = kind,
         .retry_after_ms = if (kind == .daily_limit) retryAfterMs(failure.retry_after_seconds) else null,
+        .cause_text = cause_text,
     });
     // fx compacts a request that is too long before it reports one, so the
     // module's compacted send would repeat the same request. That send fails
@@ -9283,9 +9296,13 @@ fn refreshGatewayCredentialForJobPinned(
     else
         try loadJobCredential(deps, alloc, job.*, mode, rejected_token, trace_ctx)) orelse return false;
     if (pin_gateway_team) {
-        if (job.credential_source == .fx_login and job.account_id == null and !std.mem.eql(u8, refreshed.token, active_api_key.*)) {
+        if (job.credential_source == .fx_login and job.account_id == null and !refreshed.account_checked and
+            !std.mem.eql(u8, refreshed.token, active_api_key.*))
+        {
             // Without an account_id on fx_login we cannot verify a different
             // refreshed token belongs to the original account; fail closed.
+            // An old record's login whose account fx had checked and found
+            // again is that account (`credentials.Credential.account_checked`).
             credential_renewal.free(alloc, refreshed);
             debug_trace.eventf("recovery", "root_model_pick_aborted", trace_ctx, "reason=fx_login_account_unverifiable", .{});
             return error.IdentityChanged;
@@ -9397,7 +9414,7 @@ fn renewRejectedCredentialForJob(
     job_arena: Allocator,
     active_api_key: *[]const u8,
     owned_api_key: *?[]u8,
-    google_sign_in_detail: *?[]const u8,
+    sign_in_detail: *?[]const u8,
     trace_ctx: TraceContext,
 ) !bool {
     // A host can free the active key while it loads the stored one, such as
@@ -9406,7 +9423,7 @@ fn renewRejectedCredentialForJob(
     const rejected = try alloc.dupe(u8, active_api_key.*);
     defer secret.zeroAndFree(alloc, rejected);
     const renewal = try credential_renewal.renewRejected(deps, alloc, jobSignIn(job.*), rejected, trace_ctx);
-    google_sign_in_detail.* = renewal.google_sign_in_detail;
+    sign_in_detail.* = renewal.sign_in_detail;
     // Adopt the stored one even when it is the rejected token: the job then
     // owns the bytes it holds if the forced refresh gives nothing.
     if (renewal.stored) |stored| adoptJobCredential(alloc, job, job_arena, .reload, stored, active_api_key, owned_api_key, trace_ctx) catch |err| {
@@ -13178,6 +13195,7 @@ fn processQueuedPromptLoop(
             // Each attempt decides it from the request it builds.
             .response_language_hold_until_completion = false,
             .provisional_statuses = .{
+                .step_id = step_ctx.step_id,
                 .presentation_group_id = presentation_group_id,
             },
         };
@@ -13259,7 +13277,7 @@ fn processQueuedPromptLoop(
         // The next send reads the stored credential again, after a sign-in.
         var credential_reload_pending = false;
         var auth_retry_used = false;
-        var google_sign_in_detail: ?[]const u8 = null;
+        var sign_in_detail: ?[]const u8 = null;
         // The gateway's reason for refusing this request's login is on
         // screen; its resends do not repeat it.
         var auth_reason_shown = false;
@@ -13377,7 +13395,7 @@ fn processQueuedPromptLoop(
                 },
                 .interrupted => return,
             };
-            google_sign_in_detail = null;
+            sign_in_detail = null;
             if (reset_stream_for_next_attempt) {
                 try stream_ctx.beginRecoveryAttempt();
                 reset_stream_for_next_attempt = false;
@@ -13471,12 +13489,16 @@ fn processQueuedPromptLoop(
             // OneSnapshot).
             const user_images = requestUserImages(recovery_source_messages, current_user_message_index);
             const request_catalog_failure = if (deps.model_catalog_failure) |failure| failure(deps.ctx) else null;
+            // The fallback asks the model to call the vision tool, which a
+            // model that takes no tools cannot do.
+            const vision_fallback = config.provider_capabilities.vision_fallback and deps.tool_registry.lookup("vision") != null and
+                !request_capabilities.refuses_tools;
             var image_event: image_route.Event = .{ .request_ready = .{
                 .user_images = job.images.len > 0 or user_images.this_turn,
                 .earlier_images = user_images.earlier,
                 .pending_images = pending_image_ids.len > 0,
                 .tool_images = requestHasToolImages(recovery_source_messages),
-                .fallback = config.provider_capabilities.vision_fallback and deps.tool_registry.lookup("vision") != null,
+                .fallback = vision_fallback,
                 .catalog_down = request_catalog_failure != null,
             } };
             var image_decision: ?image_route.Decision = null;
@@ -13524,6 +13546,12 @@ fn processQueuedPromptLoop(
                 },
                 .no_native_image => {
                     diagnostics.recordModelCatalogEvent(true, .image_gate, "model={s} image_support=non_native err=SubscriptionNativeImageUnavailable", .{gateway_model});
+                    // A model that takes no tools cannot call the vision tool
+                    // either, so the reason is the model, not the provider.
+                    if (request_capabilities.refuses_tools) {
+                        try deps.push_text(deps.ctx, .{ .turn_failure = try overlay_arena.print(toolless_image_line_format, .{gateway_model}) });
+                        try deps.push_text(deps.ctx, .{ .turn_failure = "\n" });
+                    }
                     return error.SubscriptionNativeImageUnavailable;
                 },
             };
@@ -13704,7 +13732,16 @@ fn processQueuedPromptLoop(
             var sent_effort_labels_buffer: [256]u8 = undefined;
             var sent_effort_labels: std.Io.Writer = .fixed(&sent_effort_labels_buffer);
             const sent_effort_updates = model_capabilities.sentEffortUpdates(provider_opts, request_messages, &sent_effort_labels);
-            const tool_choice: types.ToolChoice = if (recovery_strategy == .reconcile_tool)
+            // A model whose catalog entry leaves `tools` out of its parameters
+            // refuses any request that offers tools, so it gets none and
+            // replies in text. The host shows the notice once in a chat for
+            // each model.
+            const takes_tools = !request_capabilities.refuses_tools;
+            if (!takes_tools) {
+                debug_trace.eventf("agent", "tools_withheld", step_ctx, "model={s} reason=catalog_refuses_tools", .{gateway_model});
+                if (deps.push_session_notice) |push| try push(deps.ctx, "model", try overlay_arena.print(toolless_notice_format, .{gateway_model}));
+            }
+            const tool_choice: types.ToolChoice = if (!takes_tools or recovery_strategy == .reconcile_tool)
                 .none
             else if (configured_first_tool_choice_pending and vision_mode != .required)
                 job.agent_settings.first_call_tool_choice
@@ -13715,12 +13752,12 @@ fn processQueuedPromptLoop(
                 .instructions = gateway_instructions.items,
                 .messages = request_messages,
                 .current_turn_messages = within_turn_suffix.items,
-                .tools = .{
+                .tools = if (takes_tools) .{
                     .registry = deps.tool_registry,
                     .advertised_names = config.advertised_tool_names,
                     .advertised_functions = config.advertised_functions,
                     .selected_dynamic = advertised_dynamic_tools,
-                },
+                } else .{},
                 .tool_choice = tool_choice,
                 .vision_mode = vision_mode,
                 .provider_options = provider_opts,
@@ -14580,7 +14617,7 @@ fn processQueuedPromptLoop(
                     arena,
                     &active_api_key,
                     &owned_refreshed_api_key,
-                    &google_sign_in_detail,
+                    &sign_in_detail,
                     step_ctx,
                 );
                 if (renewed) {
@@ -15079,7 +15116,16 @@ fn processQueuedPromptLoop(
                     // a sign-in resends now and then; for an fx login it shows
                     // the gateway's reason once, and for another provider
                     // none, as on main, since fx opens the sign-in.
-                    if (kind != .sign_in or (gatewayLogin(job.credential_source) and !auth_reason_shown)) {
+                    // An older fx changed the shared fx login, and fx could not
+                    // check the account: the wait says so, in place of the
+                    // gateway's refusal of the token this chat had.
+                    const older_fx_changed_login = kind == .sign_in and
+                        if (sign_in_detail) |detail| std.mem.eql(u8, detail, credentials.older_fx_changed_login_message) else false;
+                    if (older_fx_changed_login) {
+                        if (!auth_reason_shown) try deps.pushWarningNotice(credentials.older_fx_changed_login_message);
+                        http_failure_notice_shown = true;
+                        auth_reason_shown = true;
+                    } else if (kind != .sign_in or (gatewayLogin(job.credential_source) and !auth_reason_shown)) {
                         try pushWaitingHttpFailureReason(deps, arena, failure, job, request_capabilities);
                         http_failure_notice_shown = true;
                         if (kind == .sign_in) auth_reason_shown = true;
@@ -15092,13 +15138,13 @@ fn processQueuedPromptLoop(
                         request_recovery.sign_in_renewed = .{ .ctx = &stored_sign_in, .check = StoredSignInWatch.renewed };
                     }
                     defer request_recovery.sign_in_renewed = null;
-                    switch (try waitForUser(&request_recovery, deps, kind, failure, job)) {
+                    switch (try waitForUser(&request_recovery, deps, kind, failure, job, if (older_fx_changed_login) credentials.older_fx_changed_login_reason else null)) {
                         .resend => {
                             pending_root_model_wait_gen = wait_gen;
                             stream_result.deinit(arena);
                             stream_result_set = false;
                             http_failure_notice_shown = false;
-                            google_sign_in_detail = null;
+                            sign_in_detail = null;
                             // The resend uses the credential the sign-in stored.
                             if (kind == .sign_in) credential_reload_pending = true;
                             recovery_strategy = resend_strategy.select(.definitely_unsent, .none);
@@ -15123,7 +15169,7 @@ fn processQueuedPromptLoop(
                                 stream_result.deinit(arena);
                                 stream_result_set = false;
                                 http_failure_notice_shown = false;
-                                google_sign_in_detail = null;
+                                sign_in_detail = null;
                                 recovery_strategy = resend_strategy.select(.definitely_unsent, .none);
                                 reset_stream_for_next_attempt = true;
                                 continue;
@@ -15709,7 +15755,7 @@ fn processQueuedPromptLoop(
                 if (config.recovery_retry_budget_exhausted) |out| out.* = true;
             }
             if (!http_failure_notice_shown) {
-                const http_detail = if (google_sign_in_detail) |detail|
+                const http_detail = if (sign_in_detail) |detail|
                     detail
                 else
                     try httpFailureDetail(arena, failure, job, request_capabilities, request_recovery.canAskUser());
@@ -18211,6 +18257,7 @@ fn processQueuedPromptLoop(
                 try types.dupeToolCall(call_allocator, tool_call)
             else
                 tool_call;
+            execution_call.step_order = tool_call.step_order;
             const review_attempt_available = action_permission_mode != .auto or
                 turn_review_cache.reviewAttemptAvailable();
             var review_context = buildReviewTurnContext(
@@ -18765,7 +18812,7 @@ fn processQueuedPromptLoop(
                     );
                 };
             }
-            const execution_lifecycle_id = types.ToolLifecycleId{ .turn_id = turn_id, .call_id = execution_call.id };
+            const execution_lifecycle_id = types.ToolLifecycleId{ .turn_id = turn_id, .step_id = step_ctx.step_id, .call_id = execution_call.id };
             const execution_is_command = runtime_tool_presentation.activityKindForCall(deps.tool_registry, tool_call) == .command;
             var execution_error: ?anyerror = null;
             var execution = deps.executeToolCall(.{

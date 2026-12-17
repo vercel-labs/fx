@@ -39,7 +39,7 @@ src/
 sdk/                JavaScript side of the bindings
 ```
 
-Only `src/protocol/spec/` exists today. The other target folders do not exist yet.
+Only `src/protocol/` exists today: the `protocol` module, with its front door `protocol.zig` and the specification in `spec/`. fx's files import it by name. The other target folders do not exist yet.
 
 ## Import rules
 

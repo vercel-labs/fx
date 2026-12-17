@@ -50,7 +50,7 @@ import {
   type SharedProvider,
 } from "./shared-login-fakes";
 import { bunSpawnFx } from "./fx-spawn";
-import { anyFxLoginStored, fxLoginStoreSnapshot, signInKeyedFxLogin, storedKeyedFxLogin } from "./fx-login-store";
+import { anyFxLoginStored, fxLoginStoreSnapshot, oldFxRecord, signInKeyedFxLogin, storedFxLogin, storedKeyedFxLogin } from "./fx-login-store";
 
 // What a test here starts or makes is stopped or removed after the test, also
 // when the test throws before its own try reaches its finally or times out,
@@ -856,7 +856,7 @@ test(
       expect(oauth.requests[3].body).toContain("client_id=test-client");
       expect(oauth.requests[3].body).toContain("refresh_token=first-rotated-refresh-token");
 
-      const persisted = storedKeyedFxLogin(home)!;
+      const persisted = storedFxLogin(home)!;
       expect(persisted.access_token).toBe(RETRY_REFRESH_TOKEN);
       expect(persisted.refresh_token).toBe("second-rotated-refresh-token");
       expect(result.stdout).not.toContain(EXPIRED_REFRESH_TOKEN);
@@ -964,7 +964,8 @@ test(
       expect(issuer.refreshes[0]!.body).not.toContain("other-team-token");
       expect(storedFxLoginToken(home)).toBe("other-team-token");
       expect(storedKeyedFxLogin(home, "team_other")?.refresh_token).toBe("other-team-token-refresh");
-      expect(storedKeyedFxLogin(home, FX_LOGIN_TEAM_ID)?.access_token).toBe("own-team-refresh");
+      // This team's login is the old record, renewed in place.
+      expect(oldFxRecord(home)?.access_token).toBe("own-team-refresh");
     } finally {
       gateway.stop();
       issuer.stop();
@@ -1235,7 +1236,7 @@ test(
       );
       expect(teams.stderr).toBe("");
 
-      const persisted = storedKeyedFxLogin(home);
+      const persisted = storedFxLogin(home);
       expect(persisted).toMatchObject({
         issuer: issuerA.issuerUrl,
         access_token: ISSUER_A_ACCESS_TOKEN,
@@ -2244,7 +2245,7 @@ test(
         const exitCode = await proc.exited;
         const elapsedMs = Date.now() - interruptedAt;
         expect(exitCode).toBe(130);
-        const saved = storedKeyedFxLogin(home)!;
+        const saved = storedFxLogin(home)!;
         expect(saved.refresh_token).toBe("rotated-refresh-token");
         const trace = readFileSync(tracePath, "utf8");
         expect(trace).not.toContain("abandoned_warm_flight");
@@ -2570,7 +2571,7 @@ test(
     expect(`${first.stdout}${first.stderr}`.toLowerCase(), described).not.toContain("sign in");
     expect(gateway.requests).toHaveLength(0);
     // fx moved the login into the login store, with its tokens as saved.
-    expect(storedKeyedFxLogin(home)).toMatchObject({
+    expect(storedFxLogin(home)).toMatchObject({
       access_token: saved.access_token,
       refresh_token: saved.refresh_token,
       expires_at_ms: saved.expires_at_ms,
@@ -2635,7 +2636,7 @@ for (const { lifetime, extra } of fxLoginUnusableLifetimes) {
       expect({ code: first.code, signal: first.signal }, described).toEqual({ code: 1, signal: null });
       expect(JSON.parse(first.stdout).error, described).toBe("CredentialTemporarilyUnavailable");
       expect(gateway.requests).toHaveLength(0);
-      const kept = storedKeyedFxLogin(home)!;
+      const kept = storedFxLogin(home)!;
       expect(kept.refresh_token).toBe("fx-rotated-refresh");
       expect(kept.access_token).toBe("expired-access-token");
 

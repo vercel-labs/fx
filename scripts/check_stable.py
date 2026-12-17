@@ -24,6 +24,8 @@ MARKERS = (
     b"Run the matching hooks for an event",
     b"session_end_hooks",
     b"monitor_flush",
+    b"agents_menu_monitor_opened",
+    b"No recently ended monitors.",
     b"Watch CI, PRs, logs, or deploys",
     b"__fx_runner__",
     b"provider_usage",

@@ -120,6 +120,7 @@ pub const CommittedFileHandoff = struct {
             .after_content = owned_after_content,
             .lifecycle_id = .{
                 .turn_id = lifecycle_id.turn_id,
+                .step_id = lifecycle_id.step_id,
                 .call_id = owned_call_id,
             },
         };
